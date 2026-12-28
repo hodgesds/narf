@@ -1556,7 +1556,7 @@ impl RenderFile {
                 self.gem.create_with_pat(
                     u64_at(&request, 0),
                     None,
-                    crate::intel_gpu_gem::Placement::System,
+                    crate::intel_gpu_gem::Placement::Shmem,
                     pat,
                     |handle, size| {
                         put64(&mut request, 0, size);

@@ -1027,7 +1027,7 @@ Requests below the arena base, a metadata-allocation or overlap failure, and a
 failed tail teardown return the previous break as required by the Linux syscall
 ABI. `RLIMIT_DATA` includes the main executable's file-backed data span and is
 checked against the byte-precise request before page alignment; `RLIMIT_AS`
-charges page-rounded VMA growth but not NARF's synthetic stack-guard entry.
+charges page-rounded VMA growth.
 A shrink unmaps the tail as Linux's `do_vmi_align_munmap` does: a mapping
 that refuses splits (a perf ring) and that the tail cuts fails the call with
 the break unchanged, checked under `mapped_file::with_unsplittable_lock`
@@ -1061,8 +1061,8 @@ therefore clears an older future policy, FUTURE-only leaves current VMA lock
 bits unchanged, and `munlockall` clears both in one address-space transaction.
 Fork children start with neither current nor future memory locks. Eager
 population performed for CURRENT or inherited FUTURE locking is best-effort
-after the lock flags are published, matching Linux; stack guards and hardware
-huge mappings are lock-exempt.
+after the lock flags are published, matching Linux; hardware huge mappings are
+lock-exempt.
 
 The family enforces the caller's process-shared `RLIMIT_MEMLOCK` against
 virtual locked bytes, including lazy ONFAULT pages. Invalid flags precede the
@@ -1103,9 +1103,13 @@ atomically snapshots the old value with any successful update. Raising a hard
 limit, by `setrlimit` or `prlimit64`, takes `CAP_SYS_RESOURCE` in the initial
 user namespace (`capable`) and is `EPERM` without. Automatic
 stack expansion uses the faulting task's process-shared `RLIMIT_STACK`,
-`RLIMIT_AS`, and `RLIMIT_MEMLOCK`; limit failure leaves its guard and PTEs
+`RLIMIT_AS`, and `RLIMIT_MEMLOCK`; limit failure leaves the stack and PTEs
 unchanged and reaches userspace through the Linux stack-fault `ENOMEM`/SIGSEGV
-path.
+path. The stack of a new program is that of `setup_arg_pages`: it ends up to 16 GiB
+(x86_64) or 1 GiB (aarch64) below `DEFAULT_USER_STACK_TOP`, holds the arguments and
+128 KiB more, or up to `RLIMIT_STACK`, and has pages only where the loader wrote. It
+counts in `vm_committed_as` with the size it has. A private anonymous mapping with
+`MAP_GROWSDOWN` is a stack, too. `mremap` treats one as other anonymous memory.
 
 Linux job-control state is process-shared. `setsid(2)` rejects an existing
 process-group leader with `EPERM` without mutation; otherwise SID, PGID, and
@@ -4199,7 +4203,7 @@ identities. Request-only controls such as `MAP_FIXED` are not leaked as VMA
 flags. The ELF loader retains the exact committed PT_LOAD address, rounded
 length, file offset, protection, and PIE/interpreter bias until the shared
 exec commit emits initial program and interpreter records. The committed
-main-stack VMA is emitted as `[stack]`; guard and kernel-private TLS mappings
+main-stack VMA is emitted as `[stack]`; kernel-private TLS mappings
 are not exposed.
 Unsupported sample layouts and platforms without a routed PMU overflow IRQ
 fail explicitly.
@@ -5699,9 +5703,8 @@ an address space of its own class (`load_elf_into_at_file` answers
 - The interpreter must be ELF32 and takes the next span of the mmap cursor
   (`load_elf_interp` through `get_unmapped_area`). The kernel applies no
   relocation to an ELF32 interpreter (`Elf32_Rel` addends are in place).
-- The stack is the 8 MiB reservation ending at `COMPAT32_USER_STACK_TOP` =
-  `TASK_SIZE_32` (`COMPAT32_USER_STACK_BASE` below it), jittered like the
-  64-bit one. The startup block is `create_elf_tables` with `Elf32_Addr`
+- The stack ends at `COMPAT32_USER_STACK_TOP` = `TASK_SIZE_32`, or up to 8 MiB
+  below it, and is as large as the 64-bit one of the same program. The startup block is `create_elf_tables` with `Elf32_Addr`
   words: 4-byte argc/argv/envp, 8-byte `Elf32_auxv_t`, AT_PHENT 32, AT_PLATFORM
   "i686", AT_EXECFN, `esp` 16-byte aligned. No vDSO is mapped and neither
   AT_SYSINFO nor AT_SYSINFO_EHDR is emitted (Linux with `vdso32=0`); no TLS is

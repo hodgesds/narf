@@ -46,6 +46,7 @@ use alloc_crate::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
+use crate::reclaim::ReclaimCtx;
 use crate::swap::{SwapBackend, SwapError, SwapSlot};
 use crate::zpool::{Zpool, ZpoolHandle, ZPAGE_SIZE};
 use crate::PhysAddr;
@@ -256,6 +257,12 @@ impl<B: SwapBackend> ZswapBackend<B> {
     /// A staging-frame or block-write failure stops the batch with
     /// the remaining pages still cached — never lost.
     pub fn writeback_batch(&self, max_pages: usize) -> usize {
+        self.writeback_batch_on(&ReclaimCtx::global(max_pages), max_pages)
+    }
+
+    /// [`Self::writeback_batch`], with a node in `ctx` only of pages whose compressed
+    /// copy lies there.
+    fn writeback_batch_on(&self, ctx: &ReclaimCtx, max_pages: usize) -> usize {
         if max_pages == 0 {
             return 0;
         }
@@ -270,14 +277,21 @@ impl<B: SwapBackend> ZswapBackend<B> {
             if !inner.config.shrinker_enabled {
                 return 0;
             }
+            // The place in `order`; before it are pages of other nodes.
+            let mut at = 0;
             while staged.len() < max_pages {
-                let Some(&slot) = inner.order.front() else {
+                let Some(&slot) = inner.order.get(at) else {
                     break;
                 };
                 let Some(handle) = inner.cached(slot) else {
-                    inner.order.pop_front();
+                    inner.order.remove(at);
                     continue;
                 };
+                let copy = inner.pool.block(handle);
+                if copy.is_some_and(|copy| !crate::slab::is_on_node(ctx, copy)) {
+                    at += 1;
+                    continue;
+                }
                 let Ok(frame) = crate::alloc_frame() else {
                     break;
                 };
@@ -288,7 +302,7 @@ impl<B: SwapBackend> ZswapBackend<B> {
                     crate::free_frame(frame);
                     break;
                 }
-                inner.order.pop_front();
+                inner.order.remove(at);
                 staged.push((SwapSlot(slot), frame));
             }
             if staged.is_empty() {
@@ -482,8 +496,8 @@ impl<B: SwapBackend> SwapBackend for ZswapBackend<B> {
         }
     }
 
-    fn shrink(&self, max_pages: usize) -> usize {
-        self.writeback_batch(max_pages)
+    fn shrink(&self, ctx: &ReclaimCtx, max_pages: usize) -> usize {
+        self.writeback_batch_on(ctx, max_pages)
     }
 }
 
@@ -684,14 +698,14 @@ mod tests {
             if backend.reclaimable_pages() != 4 {
                 return TestResult::Fail("shrinker count is not the pool size");
             }
-            if backend.shrink(3) != 3 || backend.reclaimable_pages() != 1 {
+            if backend.shrink(&ReclaimCtx::global(3), 3) != 3 || backend.reclaimable_pages() != 1 {
                 return TestResult::Fail("shrinker scan did not demote 3");
             }
             if backend
                 .set_sysfs_parameter("shrinker_enabled", "N")
                 .is_err()
                 || backend.reclaimable_pages() != 0
-                || backend.shrink(1) != 0
+                || backend.shrink(&ReclaimCtx::global(1), 1) != 0
             {
                 return TestResult::Fail("shrinker_enabled=N must disable the shrinker");
             }

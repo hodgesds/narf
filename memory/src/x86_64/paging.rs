@@ -2606,6 +2606,17 @@ pub unsafe fn mark_soft_clean_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
     .is_some()
 }
 
+/// What [`lazyfree_take_clean_4kb_range`] does with a page that MADV_FREE gave up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LazyFree {
+    /// Retire it.
+    Take,
+    /// It is in use after all: it stays, and is not given up any more.
+    Keep,
+    /// Leave it for another pass.
+    Leave,
+}
+
 /// Retire the still-clean [`PtFlags::LAZYFREE`] leaves in the run: each such
 /// leaf is atomically swapped to EMPTY and reported through `take(phys, va)`;
 /// a leaf whose DIRTY bit came back (the page was stored to after MADV_FREE)
@@ -2615,11 +2626,11 @@ pub unsafe fn mark_soft_clean_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
 /// that starts after the swap finds the leaf empty and takes the ordinary
 /// demand-fault path instead of writing. Non-LAZYFREE leaves are untouched.
 ///
-/// A clean leaf at a page index (from `base`) that `discardable` rejects is
-/// never retired: its LAZYFREE bit is cleared and it stays mapped, as for a
-/// dirty leaf. The address-space caller rejects frames pinned for device
-/// access; like `markable` above, the predicate runs under the root lock and
-/// must take no lock. Linux backs off such a page in `try_to_unmap_one`
+/// What becomes of the clean leaf at a page index (from `base`) is for `verdict` to
+/// say. With [`LazyFree::Keep`] it is never retired: its LAZYFREE bit is cleared and
+/// it stays mapped, as for a dirty leaf. The address-space caller has frames kept that
+/// are pinned for device access; like `markable` above, the callback runs under the
+/// root lock and must take no lock. Linux backs off such a page in `try_to_unmap_one`
 /// (`ref_count != 1 + map_count`) and relies on the pinner marking the folio
 /// dirty; a device write never sets this leaf's DIRTY bit and NARF pins
 /// carry no dirty mark, so the mark is dropped instead.
@@ -2636,7 +2647,7 @@ pub unsafe fn lazyfree_take_clean_4kb_range(
     pml4_phys: PhysAddr,
     base: VirtAddr,
     pages: u64,
-    mut discardable: impl FnMut(u64) -> bool,
+    mut verdict: impl FnMut(u64) -> LazyFree,
     mut take: impl FnMut(PhysAddr, VirtAddr),
 ) -> Result<u64, MapError> {
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -2712,13 +2723,17 @@ pub unsafe fn lazyfree_take_clean_4kb_range(
         let slot = unsafe {
             &*(core::ptr::addr_of_mut!(pt.entries[idx.pt]) as *mut u64 as *const AtomicU64)
         };
-        if !discardable(page) {
-            // Possibly written by a device since MADV_FREE: keep it. Clear
-            // only the software bit atomically, so a concurrent D-assist on
-            // this clean leaf is not lost. Bit 9 is ignored by the MMU, so
-            // no cached translation needs invalidating.
-            slot.fetch_and(!PtFlags::LAZYFREE.bits(), Ordering::AcqRel);
-            continue;
+        match verdict(page) {
+            LazyFree::Take => {}
+            LazyFree::Keep => {
+                // Possibly written by a device since MADV_FREE: keep it. Clear
+                // only the software bit atomically, so a concurrent D-assist on
+                // this clean leaf is not lost. Bit 9 is ignored by the MMU, so
+                // no cached translation needs invalidating.
+                slot.fetch_and(!PtFlags::LAZYFREE.bits(), Ordering::AcqRel);
+                continue;
+            }
+            LazyFree::Leave => continue,
         }
         let old = PageTableEntry::from_raw(slot.swap(0, Ordering::AcqRel));
         if old.flags().contains(PtFlags::DIRTY) {
@@ -3374,6 +3389,41 @@ pub unsafe fn translate(pml4_phys: PhysAddr, virt: VirtAddr) -> Option<PhysAddr>
         return None;
     }
     Some(e.addr()) // 4 KiB
+}
+
+/// Whether no page of `[lo, hi)`, both page aligned, is mapped. An entry without a
+/// table is passed over as a whole, so a large empty range is cheap.
+///
+/// # Safety
+/// As [`translate`].
+pub unsafe fn range_is_unmapped(pml4_phys: PhysAddr, lo: u64, hi: u64) -> bool {
+    let mut at = lo;
+    while at < hi {
+        let idx = WalkIndices::from_virt(VirtAddr::new(at));
+        let mut table = pml4_phys;
+        let absent = 'walk: {
+            for (index, bytes) in [
+                (idx.pml4, 1u64 << 39),
+                (idx.pdpt, 1 << 30),
+                (idx.pd, 1 << 21),
+                (idx.pt, 1 << 12),
+            ] {
+                // SAFETY: the root by the caller's contract, and below it a table that
+                // a present entry of the one above names.
+                let entry = unsafe { &*table.kernel_ptr::<PageTable>() }.entries[index];
+                if !entry.is_present() {
+                    break 'walk bytes;
+                }
+                if entry.flags().contains(PtFlags::HUGE_PAGE) {
+                    return false;
+                }
+                table = entry.addr();
+            }
+            return false;
+        };
+        at = (at & !(absent - 1)).saturating_add(absent);
+    }
+    true
 }
 
 /// Ensure the entry at `slot` references a present, non-huge

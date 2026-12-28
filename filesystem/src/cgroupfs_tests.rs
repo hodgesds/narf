@@ -34,7 +34,7 @@ use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::cgroupfs::{fork_inherit, task_exited, CgroupFs};
+use crate::cgroupfs::{fork_inherit, CgroupFs};
 use crate::{DirOps, FileType, FsError, FsInstance};
 
 #[cfg(feature = "cgroup-hugetlb")]
@@ -44,6 +44,15 @@ mod hugetlb;
 #[cfg(feature = "cgroup-io")]
 #[path = "cgroupfs_io_tests.rs"]
 mod io_throttle;
+
+#[path = "cgroupfs_task_tests.rs"]
+mod tasks;
+
+/// The process `pid` exits and is reaped.
+fn task_exited(pid: u64) {
+    crate::cgroupfs::task_exited(pid);
+    crate::cgroupfs::task_released(pid);
+}
 
 // Single-poll future driver — every cgroupfs future is Ready on first
 // poll (no external await points).
@@ -98,9 +107,22 @@ fn write_attr(dir: &Arc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), ()> 
     }
 }
 
-/// Move a pid into `dir`'s cgroup via a cgroup.procs write.
+/// Move a pid into `dir`'s cgroup via a cgroup.procs write. No task has the pids of
+/// these tests, so a new one is first put where every process starts.
 fn attach_pid(dir: &Arc<dyn DirOps>, pid: u64) -> Result<(), ()> {
+    if !crate::cgroupfs::names_a_process(pid) {
+        crate::cgroupfs::attach_to_root(pid);
+    }
     write_attr(dir, "cgroup.procs", pid.to_string().as_bytes())
+}
+
+/// Run `body` where a pid is a process's only if a cgroup knows it. Without the
+/// process table, every number would be one.
+fn without_other_processes<R>(body: impl FnOnce() -> R) -> R {
+    fn nobody(_pid: u64) -> Option<u64> {
+        None
+    }
+    narf_scheduler::cgroup::with_process_task_resolver_for_test(nobody, body)
 }
 
 /// Run `body` with the credential of an ordinary user, [`USER_ID`], who may write
@@ -263,10 +285,10 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_procs_roundtrip);
 fn smoke_cgroup_refuses_a_bound_kernel_task() -> TestResult {
     // A kernel-test boot has no resolver, and every number then counts as that
     // of a process.
-    narf_scheduler::cgroup::with_process_task_resolver_for_test(|_| None, bound_kernel_task)
+    without_other_processes(refuses_a_bound_kernel_task)
 }
 
-fn bound_kernel_task() -> TestResult {
+fn refuses_a_bound_kernel_task() -> TestResult {
     let root = root_dir();
     let name = "t_bound";
     let Some(Ok(child)) = poll_once(root.mkdir(name)) else {
@@ -306,6 +328,61 @@ fn bound_kernel_task() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_refuses_a_bound_kernel_task
+);
+
+/// `cgroup_procs_write_start`: a number that no process has is `ESRCH`, also in the
+/// first pid namespace, and leaves nobody in the cgroup; what no pid can be is
+/// `EINVAL`. The files that take 0 or 1 are `ERANGE` for another number.
+fn smoke_cgroup_write_of_a_pid_that_nobody_has() -> TestResult {
+    without_other_processes(write_of_a_pid_that_nobody_has)
+}
+
+fn write_of_a_pid_that_nobody_has() -> TestResult {
+    let root = root_dir();
+    let name = "t_nobody";
+    let Some(Ok(child)) = poll_once(root.mkdir(name)) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let write = |file: &str, text: &str| {
+        let file = child.lookup(file)?;
+        poll_once(file.write(0, text.as_bytes()))?.err()
+    };
+    let nobody = (2_000_000_000u64..2_000_001_000)
+        .find(|&pid| !crate::cgroupfs::names_a_process(pid))
+        .map(|pid| pid.to_string());
+    let result = (|| {
+        let nobody = nobody.ok_or("a thousand pids are all taken")?;
+        for file in ["cgroup.procs", "cgroup.threads"] {
+            if write(file, &nobody) != Some(FsError::NoSuchProcess) {
+                return Err("a pid that nobody has was not ESRCH");
+            }
+            for text in ["-1", " ", "one", "2147483648", "0x"] {
+                if write(file, text) != Some(FsError::InvalidData) {
+                    return Err("what is no pid was not EINVAL");
+                }
+            }
+        }
+        if read_attr(&child, "cgroup.events").is_none_or(|text| !text.contains("populated 0")) {
+            return Err("a pid that nobody has is in the cgroup");
+        }
+        for file in ["cgroup.freeze", "cgroup.kill", "cgroup.max.depth"] {
+            if write(file, "-1") != Some(FsError::OutOfRange)
+                || write(file, "x") != Some(FsError::InvalidData)
+            {
+                return Err("a number out of range was not ERANGE");
+            }
+        }
+        Ok(())
+    })();
+    let _ = poll_once(root.rmdir(name));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_write_of_a_pid_that_nobody_has
 );
 
 // ── 4. cgroup.events populated tracking ─────────────────────────────
@@ -2043,6 +2120,7 @@ fn smoke_cgroup_memory_high_queues_reclaim() -> TestResult {
     // Arm a mock shrinker only to prove that the charge hook does not call it.
     if !narf_memory::reclaim::__register_shrinker_first_for_test(narf_memory::reclaim::Shrinker {
         name: "cgroup-high-test",
+        holds: narf_memory::reclaim::Holds::Other,
         count: high_reclaim_count,
         scan: high_reclaim_scan,
     }) {
@@ -2145,6 +2223,7 @@ fn smoke_cgroup_memory_max_queues_without_inline_oom() -> TestResult {
 
     if !narf_memory::reclaim::__register_shrinker_first_for_test(narf_memory::reclaim::Shrinker {
         name: "cgroup-max-test",
+        holds: narf_memory::reclaim::Holds::Other,
         count: max_reclaim_count,
         scan: max_reclaim_scan,
     }) {
@@ -5234,10 +5313,13 @@ struct FrameReclaimer;
 impl narf_memory::reclaim::AnonReclaimer for FrameReclaimer {
     fn reclaim_anon(&self, ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
         let mut freed = 0;
+        let mut tally = narf_memory::vmstat::ReclaimTally::new(ctx, false);
         while ctx.memcg != 0 && freed < ctx.target_pages {
             let Some(frame) = MEMCG_TEST_FRAMES.lock().pop() else {
                 break;
             };
+            tally.scanned(frame.start_address(), 1);
+            tally.stolen(frame.start_address(), 1);
             narf_memory::frame::free_frame(frame);
             freed += 1;
         }
@@ -5349,6 +5431,131 @@ kernel_test_in!(
     "filesystem/cgroupfs/memcg",
     smoke_memcg_reclaim_at_the_limit
 );
+
+/// A task whose page the limit of its cgroup refused takes some back there itself. The
+/// `memory.stat` of the cgroup and of the one above it says who took how many: the task,
+/// kswapd for a request that is left to it, or `memory.reclaim`.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_counts_who_reclaims() -> TestResult {
+    use narf_memory::direct_reclaim::{direct_reclaim, Caller};
+    use narf_memory::FrameAllocError;
+
+    static RECLAIMER: FrameReclaimer = FrameReclaimer;
+    const LIMIT_PAGES: usize = 16;
+
+    fn fill(pages: usize) -> Result<(), &'static str> {
+        for _ in 0..pages {
+            let frame = narf_memory::frame::alloc_user_frame().map_err(|_| "a page was refused")?;
+            MEMCG_TEST_FRAMES.lock().push(frame);
+        }
+        Ok(())
+    }
+
+    /// What kswapd, tasks and `memory.reclaim` took, and all together.
+    fn stolen(cg: &Arc<dyn DirOps>) -> Option<[u64; 4]> {
+        let stat = read_attr(cg, "memory.stat")?;
+        let taken = [
+            stat_value(&stat, "pgsteal_kswapd")?,
+            stat_value(&stat, "pgsteal_direct")?,
+            stat_value(&stat, "pgsteal_proactive")?,
+            stat_value(&stat, "pgsteal")?,
+        ];
+        // Each was looked at once.
+        let looked_at = [
+            stat_value(&stat, "pgscan_kswapd")?,
+            stat_value(&stat, "pgscan_direct")?,
+            stat_value(&stat, "pgscan_proactive")?,
+            stat_value(&stat, "pgscan")?,
+        ];
+        (taken == looked_at).then_some(taken)
+    }
+
+    fn run(
+        parent: &Arc<dyn DirOps>,
+        child: &Arc<dyn DirOps>,
+        pid: u64,
+    ) -> Result<(), &'static str> {
+        const PAGES: u64 = LIMIT_PAGES as u64;
+        set_test_pid(pid);
+        write_attr(child, "memory.max", b"64K").map_err(|()| "set memory.max failed")?;
+        fill(LIMIT_PAGES)?;
+        let Err(FrameAllocError::ReservePressure(ticket)) = narf_memory::frame::alloc_user_frame()
+        else {
+            return Err("a page over memory.max was not refused with a ticket");
+        };
+        let task = Caller {
+            may_swap: true,
+            kernel_thread: false,
+        };
+        // It asks for more than there is, so that all goes.
+        if !ticket.memcg || direct_reclaim(ticket, task) != LIMIT_PAGES || read_current(child) != 0
+        {
+            return Err("a task did not take pages back in its cgroup itself");
+        }
+        fill(1)?;
+        if stolen(child) != Some([0, PAGES, 0, PAGES]) {
+            return Err("memory.stat does not show what a task took back itself");
+        }
+        if direct_reclaim(ticket, task) != 0 {
+            return Err("a task reclaimed in a cgroup that has room");
+        }
+        // The request of the refused page is done with.
+        narf_memory::memcg::__run_requests_for_test();
+        fill(LIMIT_PAGES - 1)?;
+        if narf_memory::frame::alloc_user_frame().is_ok() {
+            return Err("a page over memory.max was admitted");
+        }
+        narf_memory::memcg::__run_requests_for_test();
+        let [by_kswapd, direct, _, _] = stolen(child).ok_or("memory.stat lacks a counter")?;
+        if by_kswapd == 0 || direct != PAGES {
+            return Err("memory.stat does not show what kswapd took back");
+        }
+        let left = read_current(child) / 4096;
+        write_attr(child, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        fill(4)?;
+        write_attr(child, "memory.reclaim", b"16K").map_err(|()| "memory.reclaim failed")?;
+        if read_current(child) / 4096 != left {
+            return Err("memory.reclaim did not take four pages");
+        }
+        let all = Some([by_kswapd, PAGES, 4, by_kswapd + PAGES + 4]);
+        if stolen(child) != all || stolen(parent) != all {
+            return Err("memory.stat does not show what memory.reclaim took back");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    narf_memory::memcg::__run_requests_for_test();
+    narf_memory::reclaim::register_anon_reclaimer(&RECLAIMER);
+    let result = with_root_controller("memory", "t_memcg_who", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enable memory on the parent failed");
+        }
+        let pid: u64 = 4_200_000_139;
+        let outcome = match poll_once(parent.mkdir("leaf")) {
+            Some(Ok(child)) if attach_pid(&child, pid).is_ok() => {
+                with_test_pid_provider(|| run(parent, &child, pid))
+            }
+            _ => Err("could not set the cgroup up"),
+        };
+        let left = core::mem::take(&mut *MEMCG_TEST_FRAMES.lock());
+        for frame in left {
+            narf_memory::frame::free_frame(frame);
+        }
+        task_exited(pid);
+        narf_memory::memcg::__run_requests_for_test();
+        let _ = poll_once(parent.rmdir("leaf"));
+        let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    });
+    narf_memory::reclaim::__reset_anon_reclaimer_for_test();
+    result
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_counts_who_reclaims);
 
 /// How many processes [`PickingOomKiller`] took.
 #[cfg(feature = "cgroup-memory")]
@@ -6455,8 +6662,12 @@ fn smoke_cgroup_deep_tree() -> TestResult {
             return Err("cpu.stat cannot be read");
         }
         if write_attr(&top, "cgroup.freeze", b"1").is_err()
-            || !says(leaf, "cgroup.events", "frozen 1")
+            || !says(&top, "cgroup.events", "frozen 0")
         {
+            return Err("a tree is frozen before the process in its last level");
+        }
+        crate::cgroupfs::enter_frozen(pid);
+        if !says(leaf, "cgroup.events", "frozen 1") || !says(&top, "cgroup.events", "frozen 1") {
             return Err("freezing the first level does not freeze the last");
         }
         if write_attr(&top, "cgroup.freeze", b"0").is_err()

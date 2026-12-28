@@ -130,6 +130,7 @@ pub mod ioctl_domain;
 pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
+mod node_stat;
 pub mod ntty;
 pub mod overlay_access;
 pub mod overlay_redirect;
@@ -141,6 +142,7 @@ pub mod pipe_buffer;
 /// Sleepable pipe ownership and lockless readiness snapshots.
 pub mod pipe_queue;
 pub mod posix_acl;
+mod proactive_reclaim;
 pub mod procfs;
 pub mod propagation;
 mod pstore;

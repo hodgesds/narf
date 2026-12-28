@@ -650,6 +650,9 @@ async fn kswapd_kthread(node: usize) {
         // deficit until high. Gross eviction is not the stop condition because
         // compressed swap payload and metadata consume part of every batch.
         let mut balance_to_high = narf_memory::reclaim::under_low_watermark_node(node);
+        if explicit_remaining > 0 || balance_to_high {
+            narf_memory::vmstat::count_event(narf_memory::vmstat::VmEvent::Pageoutrun, 1);
+        }
         while pass < MAX_PASSES
             && (explicit_remaining > 0
                 || (balance_to_high && narf_memory::reclaim::reclaim_goal_node(node) > 0))
@@ -6616,6 +6619,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     narf_filesystem::install_caller_capable_hook(narf_userspace::handlers::caller_capable);
     narf_filesystem::install_in_group_hook(narf_userspace::handlers::caller_in_group_or_capable);
     narf_filesystem::install_caller_file_hook(narf_userspace::handlers::caller_file);
+    narf_userspace::commit_log::install();
+    if let Some(pages) = narf_boot::args().parse_value::<u64>("stack_guard_gap") {
+        narf_memory::set_stack_guard_gap(pages);
+    }
 
     // Run the kernel-test harness instead of the async demo when the
     // `kernel-test` feature is on. `run_all_and_exit` never returns.

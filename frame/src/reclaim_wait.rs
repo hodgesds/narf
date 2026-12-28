@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Allocation-free backpressure for anonymous user demand faults.
+//! What a task does whose user memory was refused: reclaim, then wait.
 //!
 //! `memory` reports reserve pressure only after retiring its page claim and
-//! dropping allocator/address-space locks. A stackful fault handler can then
-//! install its existing executor waker here and switch out until kswapd makes
-//! (or finishes attempting) progress. A page fault must never grow a
+//! dropping allocator/address-space locks. The task then takes some pages back
+//! itself ([`narf_memory::direct_reclaim`]) and tries again. When that frees
+//! nothing, and every other time in any case, it installs its executor waker here
+//! and switches out until kswapd makes (or finishes attempting) progress: so it
+//! gives up the CPU, and kswapd sees a waiter, without which it asks for no OOM
+//! kill. A page fault must never grow a
 //! collection or allocate while handling a trap, so each waiting fault links
 //! an entry from its own kernel stack into its node's wait queue, as Linux's
 //! `reclaim_throttle` sleeps on `pgdat->reclaim_wait` with an on-stack entry:
@@ -21,6 +24,7 @@ use core::task::Waker;
 
 use narf_lib::intrusive::{IntrusiveList, Node};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::direct_reclaim::{direct_reclaim, Caller};
 use narf_memory::reclaim::{Constraint, ReclaimTicket};
 use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr, FRAME_MAX_NUMA_NODES};
 
@@ -31,6 +35,10 @@ static RECLAIM_COMPLETED: [AtomicU32; FRAME_MAX_NUMA_NODES] =
 /// limit before it fails (Linux `MAX_RECLAIM_RETRIES`). When the machine is short
 /// of memory neither a system call nor a page fault has such a bound.
 const MAX_RECLAIM_RETRIES: usize = 16;
+
+/// The least of its stack that a task must have left to reclaim itself: pages may go
+/// through several block devices, one above the other. With less it waits for kswapd.
+const RECLAIM_STACK: usize = narf_scheduler::stackful::DEFAULT_KERNEL_STACK_BYTES / 2;
 
 /// Wakers a completion takes out of a queue per pass. They are woken after
 /// the queue lock drops; the pass repeats until no matching entry is left
@@ -374,6 +382,67 @@ fn park_until_reclaim(ticket: ReclaimTicket) -> bool {
     }
 }
 
+/// What is left of the stack of the current task; 0 for one without its own.
+fn stack_left() -> usize {
+    let marker = 0u8;
+    let here = core::ptr::from_ref(&marker) as usize;
+    match narf_scheduler::stackful::current_stack_range() {
+        Some((bottom, top)) if (bottom..top).contains(&here) => here - bottom,
+        _ => 0,
+    }
+}
+
+/// Run `f` with interrupts on, for a caller that may sleep and so depends on no state
+/// of its CPU. A page fault begins with them off, and Linux turns them on for the rest
+/// of it too: other CPUs wait for this one to invalidate its translations. On aarch64
+/// the hardware does that, and `f` does not swap, so there they stay as they are.
+fn with_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    let masked = cfg!(target_arch = "x86_64") && !narf_arch::interrupts_enabled();
+    if masked {
+        // SAFETY: as [`park_until_reclaim`], which lets interrupts in on this CPU while
+        // the task is switched out: the trap frame is on the task's own stack, and no
+        // lock is held.
+        unsafe { narf_arch::enable_interrupts() };
+    }
+    let result = f();
+    if masked {
+        // SAFETY: back to how the caller had them.
+        unsafe { narf_arch::disable_interrupts() };
+    }
+    result
+}
+
+/// `__alloc_pages_direct_reclaim` and its part of `try_charge_memcg`: take pages back
+/// for the allocation that was refused with `ticket`. Returns whether to try it again at
+/// once. `may_swap`: the task holds no lock that writing to a swap device may need.
+#[inline(never)]
+fn reclaim_here(ticket: ReclaimTicket, may_swap: bool) -> bool {
+    if !may_sleep() || stack_left() < RECLAIM_STACK {
+        return false;
+    }
+    let kernel_thread = narf_scheduler::stackful::current_user_context().is_null();
+    let caller = Caller {
+        // The swap device may wait for what a thread of the kernel does.
+        may_swap: may_swap && !kernel_thread,
+        kernel_thread,
+    };
+    let stall = narf_scheduler::psi::memstall_enter();
+    let freed = with_interrupts(|| direct_reclaim(ticket, caller));
+    drop(stall);
+    freed != 0
+}
+
+/// Between two tries of an allocation: `reclaim` every other time, beginning with the
+/// first, which says whether to try again at once, and `wait` otherwise.
+fn reclaim_or_wait(
+    reclaimed: &mut bool,
+    reclaim: impl FnOnce() -> bool,
+    wait: impl FnOnce() -> bool,
+) -> bool {
+    *reclaimed = !*reclaimed;
+    (*reclaimed && reclaim()) || wait()
+}
+
 fn try_demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
     narf_userspace::publish_mempolicy_for_fault(vaddr.as_u64());
     // SAFETY: callers are the architecture page-fault/data-abort paths with
@@ -415,8 +484,8 @@ fn retry_after_pressure(
     }
 }
 
-/// Resolve one demand fault, parking only for reserve pressure and at a memory
-/// cgroup's limit, and retrying after completed reclaim cycles until there is
+/// Resolve one demand fault, reclaiming and parking only for reserve pressure and at a
+/// memory cgroup's limit, and retrying after that until there is
 /// room or the task is killed. No-stackful paths terminate immediately; none
 /// busy-yield.
 ///
@@ -427,8 +496,10 @@ fn retry_after_pressure(
 /// returned and the copy fails.
 ///
 /// `user`: the access was made in user mode, so that any signal ends the wait;
-/// see [`refused_for_now`]. The access of a process that is
-/// exiting waits only once: its memory may be what the others wait for
+/// see [`refused_for_now`]. The task then holds no lock at all, and may swap pages out
+/// itself; a system call that copies may be inside the driver of the very device. The
+/// access of a process that is
+/// exiting reclaims and waits only once: its memory may be what the others wait for
 /// (`task_is_dying` in `try_charge_memcg`).
 pub(crate) fn demand_page(
     aspace: &AddressSpace,
@@ -436,9 +507,16 @@ pub(crate) fn demand_page(
     user: bool,
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
+    let mut reclaimed = false;
     let result = retry_after_pressure(
         || try_demand_page(aspace, vaddr),
-        park_until_reclaim,
+        |ticket| {
+            reclaim_or_wait(
+                &mut reclaimed,
+                || reclaim_here(ticket, user),
+                || park_until_reclaim(ticket),
+            )
+        },
         |_| wait_is_over(user, &mut asked),
     );
     if result.is_ok() {
@@ -453,7 +531,7 @@ fn wait_is_over(user: bool, asked: &mut u32) -> bool {
     *asked += 1;
     narf_userspace::handlers::current_task_fatal_signal_pending()
         || (user && narf_userspace::handlers::current_task_signal_pending())
-        || (*asked > 2 && narf_userspace::handlers::current_process_exiting())
+        || (*asked > 4 && narf_userspace::handlers::current_process_exiting())
 }
 
 /// Give the task that writes to a shared private page at `vaddr` its own copy
@@ -469,6 +547,7 @@ pub(crate) fn split_shared_page(
     user: bool,
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
+    let mut reclaimed = false;
     let split = retry_after_pressure(
         || {
             // SAFETY: callers are the architecture's write-fault paths: the direct
@@ -476,7 +555,13 @@ pub(crate) fn split_shared_page(
             // the active user address space.
             unsafe { aspace.cow_split_on_write(vaddr) }
         },
-        park_until_reclaim,
+        |ticket| {
+            reclaim_or_wait(
+                &mut reclaimed,
+                || reclaim_here(ticket, user),
+                || park_until_reclaim(ticket),
+            )
+        },
         |_| wait_is_over(user, &mut asked),
     );
     narf_filesystem::page_cache::unmap_left_pages();
@@ -507,17 +592,27 @@ pub(crate) fn throttle_over_high() {
 
 /// `narf_memory`'s wait for a cgroup below its limit, or for free memory above
 /// the reserve, for user memory that the kernel touches or prepares on a task's
-/// behalf without a page fault. Returns whether to try again after `waits` waits
-/// before this one.
-pub(crate) fn wait_at_limit(ticket: ReclaimTicket, waits: u32) -> bool {
+/// behalf without a page fault. Reclaims itself first, as [`demand_page`]. Returns
+/// whether to try again after `waits` waits before this one. `may_swap`: the caller
+/// holds no lock that writing to a swap device may need.
+pub(crate) fn wait_at_limit(ticket: ReclaimTicket, waits: u32, may_swap: bool) -> bool {
     let killed = narf_userspace::handlers::current_task_fatal_signal_pending;
     // A single page is tried for until there is one or the task is killed
     // (`__alloc_pages_slowpath`). A bound near the number of rounds after which
     // kswapd asks for a kill would fail the call just before that. See
     // `demand_page` on an exiting process.
     let give_up = (ticket.memcg && waits as usize >= MAX_RECLAIM_RETRIES)
-        || (waits != 0 && narf_userspace::handlers::current_process_exiting());
-    !give_up && !killed() && park_until_reclaim(ticket) && !killed()
+        || (waits > 1 && narf_userspace::handlers::current_process_exiting());
+    if give_up || killed() {
+        return false;
+    }
+    let mut reclaimed = waits % 2 != 0;
+    let again = reclaim_or_wait(
+        &mut reclaimed,
+        || reclaim_here(ticket, may_swap),
+        || park_until_reclaim(ticket),
+    );
+    again && !killed()
 }
 
 #[cfg(feature = "kernel-test")]
@@ -528,6 +623,51 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     static WAKES: AtomicUsize = AtomicUsize::new(0);
+
+    /// A refused task reclaims itself first and tries again at once if that freed
+    /// something. The next time it waits, however much it could free, and it waits at
+    /// once when it freed nothing.
+    fn smoke_reclaim_wait_takes_turns() -> TestResult {
+        use core::cell::RefCell;
+
+        let run = |frees: bool| {
+            let steps = RefCell::new(alloc::vec::Vec::new());
+            let mut tries = 0;
+            let mut reclaimed = false;
+            let result = retry_after_pressure(
+                || {
+                    tries += 1;
+                    match tries {
+                        5 => Ok(()),
+                        _ => Err(AddressSpaceError::ReclaimPressure(next_ticket(0))),
+                    }
+                },
+                |_| {
+                    reclaim_or_wait(
+                        &mut reclaimed,
+                        || {
+                            steps.borrow_mut().push('r');
+                            frees
+                        },
+                        || {
+                            steps.borrow_mut().push('w');
+                            true
+                        },
+                    )
+                },
+                |_| false,
+            );
+            (result, steps.into_inner())
+        };
+        if run(true) != (Ok(()), alloc::vec!['r', 'w', 'r', 'w']) {
+            return TestResult::Fail("a task that frees memory does not reclaim and wait in turn");
+        }
+        if run(false) != (Ok(()), alloc::vec!['r', 'w', 'w', 'r', 'w', 'w']) {
+            return TestResult::Fail("a task that frees nothing does not wait at once");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("frame/reclaim_wait", smoke_reclaim_wait_takes_turns);
 
     unsafe fn clone_raw(data: *const ()) -> RawWaker {
         RawWaker::new(data, &TEST_VTABLE)

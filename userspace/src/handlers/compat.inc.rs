@@ -4634,7 +4634,7 @@ pub fn __test_open_dir_fd(task: u64, path: &str) -> Option<u32> {
 // POSIX `brk(2)` shape: arg0 carries the requested new break, or 0
 // to query. The per-task break starts at a fixed default well above
 // the mmap cursor (`MMAP_CURSOR` starts at 0x4080..) and below the
-// user stack (`DEFAULT_USER_STACK_BASE = 0x7FFF_FFFC_0000`). Growing
+// user stack (`DEFAULT_USER_STACK_BASE`). Growing
 // the heap allocates frames + maps them R+W. Shrinking walks the
 // per-grow Region list and calls `unmap_region` on every Region whose
 // base falls in [new_break_aligned, cur_aligned) — the PTE walk inside
@@ -17855,8 +17855,7 @@ fn signal_delivery_with(
     // stop to take part in. Avoid locking the task's sharded B-tree until a
     // writer has published a non-empty pending bitmap.
     if SIGNAL_PENDING_TASKS.load(Ordering::Acquire) == 0
-        && crate::jobctl::flags(task) & (crate::jobctl::PENDING_MASK | crate::jobctl::TRAP_FREEZE)
-            == 0
+        && crate::jobctl::flags(task) & crate::jobctl::WORK_MASK == 0
         && !crate::jobctl::notify_pending(task)
     {
         return false;
@@ -17916,6 +17915,7 @@ fn signal_delivery_loop(
         // with a thread that an exec ends.
         if crate::group_exec::condemned(task) {
             crate::task_events::signal_delivered(9, || [0; 128], || None);
+            crate::jobctl::leave_frozen(task, true);
             exit_condemned_thread(ctx);
             return true;
         }
@@ -17925,7 +17925,10 @@ fn signal_delivery_loop(
         // A fatal signal ends a stop and is taken before one (`get_signal`
         // tests `fatal_signal_pending` first). Stopping first made a SIGSTOPped
         // task that was blocked in a syscall immortal.
-        if !task_fatal_signal_pending(task) {
+        if task_fatal_signal_pending(task) {
+            // The way out of the freezer, whatever the cgroup says.
+            crate::jobctl::leave_frozen(task, true);
+        } else {
             let state = crate::jobctl::flags(task);
             if state & crate::jobctl::STOP_PENDING != 0 {
                 // `do_signal_stop(0)`: a stop of the process that another
@@ -17962,6 +17965,12 @@ fn signal_delivery_loop(
                     StopTaken::Stays => return true,
                     StopTaken::Not => {}
                 }
+            }
+            if crate::jobctl::flags(task) & crate::jobctl::COUNTS_AS_FROZEN != 0 {
+                // It slept and goes on, unless its cgroup is to be frozen: then
+                // there is a freezer trap to take first.
+                crate::jobctl::leave_frozen(task, false);
+                continue;
             }
         }
         // Private and group-shared pending together (`dequeue_signal` reads
@@ -18096,9 +18105,12 @@ fn stop_current(ctx: &mut dyn TrapContext, task: u64, signum: u32) -> StopTaken 
             if last {
                 notify_cldstop(task, None, CLD_STOPPED);
             }
+            // Counted out by the loop that comes back to this.
+            crate::jobctl::enter_frozen(task);
             if crate::user_task::stop_sleep(ctx, crate::jobctl::STOPPED) {
                 StopTaken::Stopped
             } else {
+                crate::jobctl::leave_frozen(task, true);
                 StopTaken::Stays
             }
         }
@@ -18112,10 +18124,12 @@ fn freeze_current(ctx: &mut dyn TrapContext, task: u64) -> StopTaken {
     if !crate::jobctl::enter_freezer(task) {
         return StopTaken::Not;
     }
+    crate::jobctl::enter_frozen(task);
     if crate::user_task::stop_sleep(ctx, crate::jobctl::CGROUP_FROZEN) {
         crate::jobctl::leave_freezer(task);
         StopTaken::Stopped
     } else {
+        crate::jobctl::leave_frozen(task, true);
         StopTaken::Stays
     }
 }

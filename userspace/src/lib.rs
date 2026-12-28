@@ -52,6 +52,7 @@ pub mod anon_reclaim;
 pub(crate) mod bpf_iter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
+pub mod commit_log;
 /// IA-32 (i386) system calls: the `int 0x80` dispatch hook, TLS and the
 /// i386 table.
 #[cfg(target_arch = "x86_64")]
@@ -572,6 +573,9 @@ pub fn release_pid(pid: ProcessId) {
     // state that already says `exited`. See `pidfd::forget_pid`.
     pidfd::forget_pid(raw);
     handlers::cad_pid_released(raw);
+    // `release_task`: the process had its pid until now, and counted for `pids.max`.
+    #[cfg(feature = "cgroup")]
+    narf_filesystem::cgroupfs::task_released(raw);
     PID_IDR.lock().remove(raw);
 }
 

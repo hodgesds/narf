@@ -1137,7 +1137,7 @@ mod allocation_failure_tests {
     use crate::heap_backend::HeapBackend;
     use crate::reclaim::{
         __register_shrinker_first_for_test, __unregister_shrinker_for_test, take_reclaim_request,
-        Shrinker,
+        Holds, Shrinker,
     };
 
     const NODE: usize = crate::frame::MAX_NUMA_NODES - 1;
@@ -1177,6 +1177,7 @@ mod allocation_failure_tests {
         SHRINKER_CALLS.store(0, Ordering::Relaxed);
         if !__register_shrinker_first_for_test(Shrinker {
             name: SHRINKER_NAME,
+            holds: Holds::Other,
             count: shrinker_count,
             scan: shrinker_scan,
         }) {

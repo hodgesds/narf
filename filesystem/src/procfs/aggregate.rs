@@ -62,9 +62,10 @@ use core::fmt::Write as _;
 
 use narf_interrupts::{snapshot_counters, PERCPU_FIRES_MAX};
 use narf_lib::smp::cpu_count;
+use narf_memory::vmstat::VmEvent;
 
 use super::{register_proc, ProcFile};
-use crate::writeback::NodeStat;
+use crate::node_stat::NodeUse;
 use crate::FsError;
 
 // NUMA node count via a weak hook (see sysfs.rs for why filesystem
@@ -680,68 +681,16 @@ fn gen_narf_slab() -> Vec<u8> {
 // ── /proc/vmstat ─────────────────────────────────────────────────────
 //
 // Linux: mm/vmstat.c vmstat_show
-// ~80 counters. NARF tracks only a handful today.
-// DEFERRED: add tracking atomics in narf-memory for each counter.
-
-/// `global_node_page_state_pages` for a page-cache counter.
-fn node_stat(item: NodeStat) -> u64 {
-    crate::writeback::node_page_state_snapshot(item)
-}
 
 fn gen_vmstat() -> Vec<u8> {
     let mut s = String::new();
     let fs = narf_memory::frame_stats();
+    let used = NodeUse::of(None);
 
-    // The counts we CAN populate from existing APIs.
     let _ = writeln!(s, "nr_free_pages {}", fs.free);
-    let _ = writeln!(s, "nr_zone_active_anon 0");
-    let _ = writeln!(s, "nr_zone_inactive_anon 0");
-    let _ = writeln!(s, "nr_zone_active_file 0");
-    let _ = writeln!(s, "nr_zone_inactive_file 0");
-    let _ = writeln!(s, "nr_zone_unevictable 0");
-    let _ = writeln!(s, "nr_zone_write_pending 0");
-    let _ = writeln!(s, "nr_mlock 0");
-    let _ = writeln!(s, "nr_bounce 0");
-    // NARF does not yet maintain Linux's reclaimable-cache classification.
-    // Conservatively classify every heap-owned frame as unreclaimable, but
-    // preserve Linux's ABI unit: both counters are base pages, not allocation
-    // objects. `large_in_use` counts objects and made one 32 KiB task stack
-    // look identical to one 8 KiB allocation.
-    let _ = writeln!(s, "nr_slab_reclaimable 0");
-    let _ = writeln!(
-        s,
-        "nr_slab_unreclaimable {}",
-        narf_memory::slab::frames_held()
-    );
-    let _ = writeln!(s, "nr_page_table_pages 0");
-    // Kernel-stack pages from the kstack allocator's mapped-byte
-    // accounting (Linux NR_KERNEL_STACK_KB in page units), not 0.
-    let _ = writeln!(
-        s,
-        "nr_kernel_stack {}",
-        narf_memory::kstack::mapped_bytes() / narf_memory::PAGE_SIZE as usize
-    );
-    let _ = writeln!(s, "nr_anon_pages 0");
-    let _ = writeln!(s, "nr_mapped {}", node_stat(NodeStat::FileMapped));
-    // The filesystem page cache's counters (`crate::writeback`); the
-    // mapped-file fallback cache above this crate keeps its own.
-    let _ = writeln!(s, "nr_file_pages {}", node_stat(NodeStat::FilePages));
-    let _ = writeln!(s, "nr_dirty {}", node_stat(NodeStat::FileDirty));
-    let _ = writeln!(s, "nr_writeback {}", node_stat(NodeStat::Writeback));
-    let _ = writeln!(s, "nr_writeback_temp 0");
-    let _ = writeln!(s, "nr_shmem 0");
-    let _ = writeln!(s, "nr_shmem_hugepages 0");
-    let _ = writeln!(s, "nr_shmem_pmdmapped 0");
-    let _ = writeln!(s, "nr_file_hugepages 0");
-    let _ = writeln!(s, "nr_file_pmdmapped 0");
-    let _ = writeln!(s, "nr_anon_transparent_hugepages 0");
-    let _ = writeln!(s, "nr_vmscan_write 0");
-    let _ = writeln!(s, "nr_vmscan_immediate_reclaim 0");
-    let _ = writeln!(s, "nr_dirtied {}", node_stat(NodeStat::Dirtied));
-    let _ = writeln!(s, "nr_written {}", node_stat(NodeStat::Written));
-    let _ = writeln!(s, "nr_kernel_misc_reclaimable 0");
-    let _ = writeln!(s, "nr_foll_pin_acquired 0");
-    let _ = writeln!(s, "nr_foll_pin_released 0");
+    for (name, value) in used.zone_items().iter().chain(&used.items()) {
+        let _ = writeln!(s, "{name} {value}");
+    }
     // Linux `vmstat` NUMA counters are the global sums of the per-node
     // counters zoneinfo/numastat publish (`global_node_page_state` over
     // `numa_hit` &c). NARF tracks them per node in narf-memory; sum
@@ -780,8 +729,13 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "pgalloc_device 0");
     let _ = writeln!(s, "allocstall_dma 0");
     let _ = writeln!(s, "allocstall_dma32 0");
-    let _ = writeln!(s, "allocstall_normal 0");
-    let _ = writeln!(s, "allocstall_movable 0");
+    let event = narf_memory::vmstat::events;
+    let _ = writeln!(s, "allocstall_normal {}", event(VmEvent::AllocstallNormal));
+    let _ = writeln!(
+        s,
+        "allocstall_movable {}",
+        event(VmEvent::AllocstallMovable)
+    );
     let _ = writeln!(s, "allocstall_device 0");
     let _ = writeln!(s, "pgskip_dma 0");
     let _ = writeln!(s, "pgskip_dma32 0");
@@ -798,28 +752,50 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "pgmajfault {major_faults}");
     let _ = writeln!(s, "pgrefill 0");
     let _ = writeln!(s, "pgreuse 0");
-    let _ = writeln!(s, "pgsteal_kswapd 0");
-    let _ = writeln!(s, "pgsteal_direct 0");
-    let _ = writeln!(s, "pgdemote_kswapd 0");
-    let _ = writeln!(s, "pgdemote_direct 0");
-    let _ = writeln!(s, "pgscan_kswapd 0");
-    let _ = writeln!(s, "pgscan_direct 0");
-    let _ = writeln!(s, "pgscan_direct_throttle 0");
-    let _ = writeln!(s, "pgscan_anon 0");
-    let _ = writeln!(s, "pgscan_file 0");
-    let _ = writeln!(s, "pgsteal_anon 0");
-    let _ = writeln!(s, "pgsteal_file 0");
-    let _ = writeln!(s, "zone_reclaim_failed 0");
+    // By whom, then by what the pages held. khugepaged reclaims nothing itself.
+    for (name, by) in [
+        (
+            "pgsteal",
+            [
+                VmEvent::PgstealKswapd,
+                VmEvent::PgstealDirect,
+                VmEvent::PgstealProactive,
+            ],
+        ),
+        (
+            "pgscan",
+            [
+                VmEvent::PgscanKswapd,
+                VmEvent::PgscanDirect,
+                VmEvent::PgscanProactive,
+            ],
+        ),
+    ] {
+        let [kswapd, direct, proactive] = by.map(event);
+        let _ = writeln!(s, "{name}_kswapd {kswapd}\n{name}_direct {direct}");
+        let _ = writeln!(s, "{name}_khugepaged 0\n{name}_proactive {proactive}");
+    }
+    for (name, which) in [
+        ("pgscan_direct_throttle", VmEvent::PgscanDirectThrottle),
+        ("pgscan_anon", VmEvent::PgscanAnon),
+        ("pgscan_file", VmEvent::PgscanFile),
+        ("pgsteal_anon", VmEvent::PgstealAnon),
+        ("pgsteal_file", VmEvent::PgstealFile),
+        ("zone_reclaim_success", VmEvent::ZoneReclaimSuccess),
+        ("zone_reclaim_failed", VmEvent::ZoneReclaimFailed),
+    ] {
+        let _ = writeln!(s, "{name} {}", event(which));
+    }
     let _ = writeln!(s, "pginodesteal 0");
-    let _ = writeln!(s, "slabs_scanned 0");
+    let _ = writeln!(s, "slabs_scanned {}", event(VmEvent::SlabsScanned));
     let _ = writeln!(s, "kswapd_inodesteal 0");
     let _ = writeln!(s, "kswapd_low_wmark_hit_quickly 0");
     let _ = writeln!(s, "kswapd_high_wmark_hit_quickly 0");
-    let _ = writeln!(s, "pageoutrun 0");
+    let _ = writeln!(s, "pageoutrun {}", event(VmEvent::Pageoutrun));
     let _ = writeln!(s, "pgrotated 0");
-    let _ = writeln!(s, "drop_pagecache 0");
-    let _ = writeln!(s, "drop_slab 0");
-    let _ = writeln!(s, "oom_kill 0");
+    let _ = writeln!(s, "drop_pagecache {}", event(VmEvent::DropPagecache));
+    let _ = writeln!(s, "drop_slab {}", event(VmEvent::DropSlab));
+    let _ = writeln!(s, "oom_kill {}", event(VmEvent::OomKill));
     let _ = writeln!(s, "thp_fault_alloc 0");
     let _ = writeln!(s, "thp_fault_fallback 0");
     let _ = writeln!(s, "thp_collapse_alloc 0");
@@ -846,49 +822,10 @@ fn gen_vmstat() -> Vec<u8> {
 // Linux: mm/vmstat.c zoneinfo_show_print
 // NARF uses SRAT-derived NUMA topology. Its zones are DMA32 and Normal.
 
-/// The part of a node with a page-cache counter in it, in Linux's order: the ones
-/// that are kept for each node. Everything in the caches is on the inactive list:
-/// their CLOCK has one ring for a node.
-fn zoneinfo_node_stats(s: &mut String, node: usize) {
-    let on_node = |item: NodeStat| crate::writeback::node_page_state_on(Some(node), item);
+/// The part of a node.
+fn zoneinfo_node_stats(s: &mut String, used: &NodeUse) {
     let _ = writeln!(s, "\n  per-node stats");
-    // Slab frames are kept system-wide: all of it shows on node 0, matching
-    // vmstat's nr_slab_unreclaimable instead of contradicting it with a per-node
-    // 0 (#3705).
-    let slab = if node == 0 {
-        narf_memory::slab::frames_held() as u64
-    } else {
-        0
-    };
-    let file = on_node(NodeStat::FilePages);
-    for (name, value) in [
-        ("nr_inactive_anon", 0),
-        ("nr_active_anon", 0),
-        ("nr_inactive_file", file),
-        ("nr_active_file", 0),
-        ("nr_unevictable", 0),
-        ("nr_slab_reclaimable", 0),
-        ("nr_slab_unreclaimable", slab),
-        ("nr_isolated_anon", 0),
-        ("nr_isolated_file", 0),
-        ("workingset_nodes", 0),
-        ("nr_anon_pages", 0),
-        ("nr_mapped", on_node(NodeStat::FileMapped)),
-        ("nr_file_pages", file),
-        ("nr_dirty", on_node(NodeStat::FileDirty)),
-        ("nr_writeback", on_node(NodeStat::Writeback)),
-        ("nr_writeback_temp", 0),
-        ("nr_shmem", 0),
-        ("nr_shmem_hugepages", 0),
-        ("nr_shmem_pmdmapped", 0),
-        ("nr_file_hugepages", 0),
-        ("nr_file_pmdmapped", 0),
-        ("nr_anon_transparent_hugepages", 0),
-        ("nr_vmscan_write", 0),
-        ("nr_vmscan_immediate_reclaim", 0),
-        ("nr_dirtied", on_node(NodeStat::Dirtied)),
-        ("nr_written", on_node(NodeStat::Written)),
-    ] {
+    for (name, value) in used.items() {
         let _ = writeln!(s, "      {name:<12} {value}");
     }
 }
@@ -912,6 +849,7 @@ fn gen_zoneinfo() -> Vec<u8> {
             continue;
         }
         let nv = narf_memory::numa_node_stats(node);
+        let used = NodeUse::of(Some(node));
         let mut first_populated = true;
         for (zone, name) in [
             (narf_memory::Zone::Dma32, "DMA32"),
@@ -922,7 +860,7 @@ fn gen_zoneinfo() -> Vec<u8> {
             let _ = write!(s, "Node {node}, zone {name:>8}");
             if managed != 0 && first_populated {
                 first_populated = false;
-                zoneinfo_node_stats(&mut s, node);
+                zoneinfo_node_stats(&mut s, &used);
             } else {
                 let _ = writeln!(s);
             }
@@ -1920,31 +1858,90 @@ fn smoke_slabinfo_version_header() -> TestResult {
 kernel_test_in!("filesystem/procfs/aggregate", smoke_slabinfo_version_header);
 
 /// Linux's nr_slab_* vmstat fields are base-page counts. Pin NARF's aggregate
-/// to the heap's frame accounting so a large allocation is not reported as one
+/// to the pages the heap took, so a large allocation is not reported as one
 /// page merely because it is one allocation object.
-fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
+fn smoke_vmstat_slab_uses_page_units() -> TestResult {
     // Other tasks, and the rendering itself, take and return slab frames.
-    let before = narf_memory::slab::frames_held();
+    let slab = || NodeUse::of(None).slab;
+    let before = slab();
     let bytes = gen_vmstat();
-    let after = narf_memory::slab::frames_held();
+    let after = slab();
     let Ok(text) = core::str::from_utf8(&bytes) else {
         return TestResult::Fail("vmstat is not valid UTF-8");
     };
-    let reported = text.lines().find_map(|line| {
-        line.strip_prefix("nr_slab_unreclaimable ")
-            .and_then(|value| value.parse::<usize>().ok())
-    });
+    let value = |name: &str| {
+        text.lines().find_map(|line| {
+            line.strip_prefix(name)
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+    };
+    let reported = value("nr_slab_reclaimable ")
+        .zip(value("nr_slab_unreclaimable "))
+        .map(|(back, kept)| back + kept);
     let held = before.min(after)..=before.max(after);
     if reported.is_some_and(|frames| held.contains(&frames)) {
         TestResult::Pass
     } else {
-        TestResult::Fail("vmstat nr_slab_unreclaimable is not a base-page count")
+        TestResult::Fail("vmstat's nr_slab_* are not the pages of the heap")
     }
 }
 kernel_test_in!(
     "filesystem/procfs/aggregate",
-    smoke_vmstat_slab_unreclaimable_uses_page_units
+    smoke_vmstat_slab_uses_page_units
 );
+
+/// `/proc/vmstat` has what reclaim counted, under Linux's names.
+fn smoke_vmstat_counts_reclaim() -> TestResult {
+    const LINES: [(&str, VmEvent); 20] = [
+        ("allocstall_normal ", VmEvent::AllocstallNormal),
+        ("allocstall_movable ", VmEvent::AllocstallMovable),
+        ("pgsteal_kswapd ", VmEvent::PgstealKswapd),
+        ("pgsteal_direct ", VmEvent::PgstealDirect),
+        ("pgsteal_proactive ", VmEvent::PgstealProactive),
+        ("pgscan_kswapd ", VmEvent::PgscanKswapd),
+        ("pgscan_direct ", VmEvent::PgscanDirect),
+        ("pgscan_proactive ", VmEvent::PgscanProactive),
+        ("pgscan_direct_throttle ", VmEvent::PgscanDirectThrottle),
+        ("pgscan_anon ", VmEvent::PgscanAnon),
+        ("pgscan_file ", VmEvent::PgscanFile),
+        ("pgsteal_anon ", VmEvent::PgstealAnon),
+        ("pgsteal_file ", VmEvent::PgstealFile),
+        ("zone_reclaim_success ", VmEvent::ZoneReclaimSuccess),
+        ("zone_reclaim_failed ", VmEvent::ZoneReclaimFailed),
+        ("slabs_scanned ", VmEvent::SlabsScanned),
+        ("pageoutrun ", VmEvent::Pageoutrun),
+        ("drop_pagecache ", VmEvent::DropPagecache),
+        ("drop_slab ", VmEvent::DropSlab),
+        ("oom_kill ", VmEvent::OomKill),
+    ];
+    // So that there is something to count.
+    narf_memory::reclaim::drop_caches(2);
+    let counts = || LINES.map(|(_, event)| narf_memory::vmstat::events(event));
+    let before = counts();
+    let bytes = gen_vmstat();
+    let after = counts();
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return TestResult::Fail("vmstat is not valid UTF-8");
+    };
+    let held = before.iter().zip(&after);
+    for ((name, _), (&before, &after)) in LINES.iter().zip(held) {
+        let value = (text.lines())
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| value.parse::<u64>().ok());
+        if !value.is_some_and(|value| (before..=after).contains(&value)) {
+            return TestResult::Fail("vmstat does not show what reclaim counted");
+        }
+    }
+    let dropped = LINES
+        .iter()
+        .zip(&after)
+        .find(|((name, _), _)| *name == "drop_slab ");
+    if dropped.is_none_or(|(_, count)| *count == 0) {
+        return TestResult::Fail("dropping the kernel's caches is not counted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/aggregate", smoke_vmstat_counts_reclaim);
 
 /// `/proc/vmstat` publishes the allocator-deadlock counters.
 fn smoke_vmstat_publishes_alloc_deadlock_counters() -> TestResult {
@@ -1992,16 +1989,14 @@ fn smoke_vmstat_numa_counters_sum_per_node() -> TestResult {
     if !reported.is_some_and(|hit| (before..=after).contains(&hit)) {
         return TestResult::Fail("vmstat numa_hit is not the per-node sum");
     }
-    // nr_kernel_stack is the kstack mapped-page count, and
-    // zoneinfo's node-0 slab/watermark lines agree with the
-    // system-wide counters instead of hardcoded 0 (#3705).
-    let stack_pages = narf_memory::kstack::mapped_bytes() / narf_memory::PAGE_SIZE as usize;
-    let reported_stack = text.lines().find_map(|line| {
+    // nr_kernel_stack is in KiB, and all of it that of the nodes.
+    let stack_kb = text.lines().find_map(|line| {
         line.strip_prefix("nr_kernel_stack ")
-            .and_then(|value| value.parse::<usize>().ok())
+            .and_then(|value| value.parse::<u64>().ok())
     });
-    if reported_stack != Some(stack_pages) {
-        return TestResult::Fail("vmstat nr_kernel_stack is not the kstack page count");
+    let mapped_kb = narf_memory::kstack::mapped_bytes() as u64 / 1024;
+    if !stack_kb.is_some_and(|kb| kb != 0 && kb <= mapped_kb + 1024) {
+        return TestResult::Fail("vmstat nr_kernel_stack is not the KiB of the stacks");
     }
     let zone_bytes = gen_zoneinfo();
     let Ok(zone_text) = core::str::from_utf8(&zone_bytes) else {

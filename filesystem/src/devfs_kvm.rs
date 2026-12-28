@@ -215,6 +215,10 @@ impl narf_virt::backend::BridgePageSource for KernelPageSource {
     fn alloc_pages(&mut self, pages: usize) -> Option<narf_virt::backend::BridgePages> {
         let order = pages.next_power_of_two().trailing_zeros() as u8;
         let frame = narf_memory::alloc_pages(order).ok()?;
+        if pages == narf_virt::backend::BRIDGE_SLAT_PAGES {
+            // The one block of this size has the page tables of a guest.
+            narf_memory::vmstat::count_secondary_tables(frame.start_address(), 1 << order, false);
+        }
         let pa = frame.start_address().raw();
         let ptr = narf_memory::PhysAddr::new(pa).kernel_mut_ptr::<u8>();
         // SAFETY: buddy allocation of `1 << order >= pages`
@@ -225,10 +229,11 @@ impl narf_virt::backend::BridgePageSource for KernelPageSource {
 
     fn free_pages(&mut self, pages: narf_virt::backend::BridgePages) {
         let order = pages.pages().next_power_of_two().trailing_zeros() as u8;
-        narf_memory::free_pages(
-            narf_memory::PhysFrame::new(narf_memory::PhysAddr::new(pages.pa())),
-            order,
-        );
+        let phys = narf_memory::PhysAddr::new(pages.pa());
+        if pages.pages() == narf_virt::backend::BRIDGE_SLAT_PAGES {
+            narf_memory::vmstat::count_secondary_tables(phys, -(1 << order), false);
+        }
+        narf_memory::free_pages(narf_memory::PhysFrame::new(phys), order);
     }
 }
 

@@ -2234,13 +2234,17 @@ and non-root-only controller files follow the Linux cftype placement rules.
 The root owns state for every registered controller even before delegation, so
 hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
-`IN_MODIFY` whenever its `populated` value changes, including changes caused
-by descendants. Kernel-side content changes cross the filesystem/userspace
+`IN_MODIFY` whenever its `populated` or `frozen` value changes, including changes
+caused by descendants. Kernel-side content changes cross the filesystem/userspace
 dependency boundary through `set_modify_notifier(ModifyNotifier)`; the
 boot-installed notifier gets a `ModifiedFile` (the hierarchy's `inode_identity`,
 the inode numbers of the directory and the file, and the file's name) once for all
 mounts and queues the event for watches on that inode and on its directory.
-The callback runs after the filesystem notifier lock is released.
+The callback runs after the filesystem notifier lock is released. `pids.events` and
+`pids.events.local` tell their watchers in both ways of a fork that `pids.max` refused
+(`pids_event`); the first one from a cgroup is logged.
+`cgroup.stat` has, for each controller, in how many cgroups from this one down it is on
+(`nr_subsys_*`), as `cgroup_stat_show` does.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
 the limits of `simple_xattr`.
@@ -2253,7 +2257,8 @@ children have (`ControllerState::on_enable`), and one that is turned off leaves
 them to the levels above, whose limits hold on (`on_disable`). One change of the
 hierarchy goes on at a time, as under Linux's `cgroup_mutex`: `mkdir`, `rmdir`,
 and the writes to the `cgroup.*`, `cpu.*` and `cpuset.*` files. Forks and exits
-do not wait for it, but for the lock described below, which is taken after it.
+do not wait for it, but for the lock described below, which is taken after it. Only
+`clone_into` takes both.
 Cgroup-namespace paths are relative to the namespace root and use `..` components
 for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
@@ -2264,21 +2269,39 @@ thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
 call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
 `EAGAIN` when a controller of `dst` takes no more tasks. `attach_by_path` and `attach_thread_by_path` are
 the kernel's own moves and ask no permission. `thread_exited(tid)`
-removes per-thread membership and controller charges, and
+removes per-thread membership and controller charges. `task_exited(pid)` does so for a
+process, but the levels that had it in `pids.current` count it until
+`task_released(pid)`, when it was reaped and its pid goes back (`pids_release`).
 `thread_becomes_leader(tid, pid)` puts a process where the thread is that runs
 its new program (`de_thread`). Automatic threaded-subtree type propagation is not
 yet provided.
 
+`cgroup.freeze` tells each thread of the cgroups that it changes to sleep at its next
+return to user mode, or to go on (`install_freeze_hook`). `frozen` of `cgroup.events` is
+1 once all threads of a cgroup sleep and every cgroup below it is frozen
+(`cgroupfs/freezer.rs`, `kernel/cgroup/freezer.c`): `enter_frozen(tid)` counts a thread
+that is about to sleep in the freezer, in a stop, in a trap or for its vfork child, and
+`leave_frozen(tid, always)` one that goes on. A thread whose cgroup is to be frozen counts
+on until it is back asleep, unless it goes on `always`, to die or because its tracer let it
+go. A main thread that exits before the others is not waited for (`leader_exited`,
+`leader_replaced`), nor is it in `cgroup.threads`, though its process is in
+`cgroup.procs`. `cgroup.stat.local` has how long the cgroup was to be frozen. Forks do not
+wait for a write to `cgroup.freeze`: a new thread looks at its cgroup in `post_fork`.
+
 A process is moved with all its threads (`cgroup_threadgroup_rwsem`,
 `cgroupfs/threadgroup.rs`). A thread or process enters its first cgroup, leaves
 its last one or takes the leader's place under the shared side of one lock; a
-write to `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control` or
-`cgroup.freeze` takes effect under the side that is held alone. A thread that is
+write to `cgroup.procs`, `cgroup.threads` or `cgroup.subtree_control` takes effect under
+the side that is held alone. A thread that is
 being made is either moved with its process or starts where the process went, and
 each level of a controller hears once of a task that comes and once of one that
-goes, whatever else happens to the hierarchy. The lock
-does not sleep and is not taken in an interrupt, a page fault or a signal's
-delivery. Permissions are asked before it is taken, and again if the task has
+goes, whatever else happens to the hierarchy. The side held alone keeps out the forks,
+execs and exits of every process, or, for a move once the mount option `favordynmods` was
+given, those of the process that is moved. Its holder goes through the tasks a few at a
+time and lets others run in between; a fork or an exec that it keeps out sleeps. An exit
+never waits: the holder takes the task out of its cgroup before it lets go, and until then
+nothing new gets the task's id. The lock is not taken in an interrupt, a page fault or a
+signal's delivery. Permissions are asked before it is taken, and again if the task has
 been moved since. `post_fork` binds a new task to the CPUs, the memory nodes and
 the freezer of its cgroup under the same lock. `install_exiting_hook` tells which
 processes and threads have exited and are not reaped: a write that names one
@@ -2300,7 +2323,11 @@ descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
 `EAGAIN` (`cgroup_check_hierarchy_limits`). A move that
 fails leaves the task charged where it was. No controller refuses a move, as in
 Linux: `pids.current` may pass `pids.max` that way. Moving a task that exits
-meanwhile is `ESRCH`.
+meanwhile is `ESRCH`. So is, in every pid namespace, a number that no process
+has; `0` is the writer itself, and what no pid can be is `EINVAL`. `cgroup.freeze`,
+`cgroup.kill`, `cgroup.pressure` and the two `cgroup.max` files take a number as
+`kstrtoint` reads it and are `ERANGE` for one they have no meaning for. A file of a
+removed cgroup that is still open is `ENODEV`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
@@ -2318,8 +2345,10 @@ opened inside a cgroup namespace gets `EPERM` for a write to any of its namespac
 root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
 source or destination cgroup is outside its namespace. `favordynmods` and
-`memory_recursiveprot` are recorded and shown only (no move waits for a grace
-period; `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
+`memory_recursiveprot` are recorded and shown only (`cgroup_threadgroup_rwsem` is
+one lock, as in Linux v6.17, and no move waits for a grace
+period; `memory.min`/`memory.low` are not enforced). `cgroup_favordynmods=` on the
+kernel command line sets `favordynmods` for every mount. `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
 A new cgroup's directory and interface files belong to who made it
@@ -2390,9 +2419,9 @@ needs. Hierarchical counters use atomic reservation with rollback, so concurrent
 charges cannot individually pass a stale max check and overrun the limit.
 
 Breaching `memory.max` bumps the `max` event and refuses the charge. For a user
-page, kswapd then reclaims from the cgroup that refused it and those below it
-(`narf_memory::memcg`), while the faulting task waits and then retries
-(`ReservePressure`). When several rounds in a row free nothing, a memory-cgroup
+page, the task then reclaims from the cgroup that refused it and those below it
+(`narf_memory::memcg`) and retries (`ReservePressure`). If that frees nothing or
+others take it, kswapd does so while the task waits. When several rounds in a row free nothing, a memory-cgroup
 OOM (Linux `mem_cgroup_out_of_memory`) runs in the OOM reaper: it kills one
 process of the cgroup's subtree chosen by the OOM policy, or, if none is
 eligible, the task whose charge was refused, and bumps `oom`/`oom_kill`. A
@@ -2408,8 +2437,13 @@ Crossing `memory.high` commits the charge, bumps `high` and requests reclaim fro
 the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
 `memory.high` below the usage reclaims before the write returns, and
 `memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
-optional `swappiness=`, and is `EAGAIN` when less could be reclaimed
-(`FsError::TryAgain`, which never waits).
+optional `swappiness=` (0 to 200, or `max` for anonymous memory alone), and is
+`EAGAIN` when less could be reclaimed
+(`FsError::TryAgain`, which never waits). The pages that reclaim looked at and took
+count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
+who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
+needed memory or lowered a limit, and `proactive` for `memory.reclaim`. Shared memory
+is `unevictable` there, as it has no swap.
 
 Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
 by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
@@ -2430,8 +2464,8 @@ accounted. Limits take a `K`, `M`, `G` or `T` suffix.
 huge-page region's effective policy, resident base-page equivalents grouped
 by SRAT node, and actual translation-leaf size.
 `/sys/devices/system/node/nodeN/{meminfo,numastat,vmstat}` exposes stable
-managed totals, live free/used pages, and the corresponding node-local
-event counters. Each node directory exposes Linux-compatible `cpuM` symlinks,
+managed totals, live free/used pages, what the pages are used for, and the
+corresponding node-local event counters. Each node directory exposes Linux-compatible `cpuM` symlinks,
 with reciprocal `cpuM/nodeN` links under `/sys/devices/system/cpu`; consumers
 such as `perf stat --per-node` use the symlink type and name to construct the
 CPU-to-node aggregation map. If firmware supplies no CPU-affinity table and
@@ -2449,10 +2483,26 @@ uses this note to identify kernel samples in persisted `perf.data`.
 `/proc/buddyinfo` reports live per-order free-block counts, while
 `/proc/zoneinfo` has the zones `DMA32` and `Normal` of each node with their
 managed totals, free pages and shares of the watermarks, and live NUMA events.
-The page-cache counters (`nr_file_pages`, `nr_dirty`, `nr_writeback`,
-`nr_mapped`) are kept for each node there, in `nodeN/vmstat` and in
-`nodeN/meminfo`. The page cache has one CLOCK ring for each node, and reclaim
-for a node takes the pages that lie on it alone.
+The counters of `enum node_stat_item` are kept for each node: file pages (shared
+memory among them), dirty, written and mapped ones, anonymous memory, shared
+memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in
+KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
+`nr_mlock` is counted when a file asks for it, at most once a second: each page that
+some mapping has locked, once. Those of them that are no shared memory, and all shared
+memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymous
+memory and of the page cache is on the inactive lists.
+`/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
+`/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
+Reclaimable slab is what the caches in the kernel heap could give back.
+`MemAvailable` is `si_mem_available`: free pages, and page cache and reclaimable
+slab but for a part of them, above what the kernel keeps. The page cache has one CLOCK ring for each node, and reclaim
+for a node takes the pages that lie on it alone. A write of a size, and `swappiness=`
+as in `memory.reclaim`, to `nodeN/reclaim` reclaims that much there
+(`filesystem/src/proactive_reclaim.rs`); every failure is `EAGAIN`.
+`/proc/vmstat` has the events of reclaim (`narf_memory::vmstat::VmEvent`) by Linux's
+names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
+`pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`. `vm.drop_caches` tells the
+pages of files (1) from the kernel's caches (2).
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 

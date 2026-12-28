@@ -217,6 +217,21 @@ impl<const N: usize> StackSlots<N> {
         self.len -= 1;
         self.slots[self.len].take()
     }
+    /// The stacks that lie on `node`; all of them for `None`.
+    fn count_on(&self, node: Option<usize>) -> usize {
+        (self.slots[..self.len].iter().flatten())
+            .filter(|stack| node.is_none_or(|node| stack.node() == node))
+            .count()
+    }
+    /// [`Self::pop`] for one of [`Self::count_on`].
+    fn pop_on(&mut self, node: Option<usize>) -> Option<KernelStack> {
+        let at = (self.slots[..self.len].iter()).rposition(|slot| {
+            let stack = slot.as_ref();
+            stack.is_some_and(|stack| node.is_none_or(|node| stack.node() == node))
+        })?;
+        self.slots.swap(at, self.len - 1);
+        self.pop()
+    }
 }
 
 #[repr(align(64))]
@@ -258,13 +273,9 @@ fn try_acquire_kernel_stack(
             let mag = unsafe { &mut *STACK_MAGS[cpu].inner.get() };
             mag.pop()
         });
-        if let Some(stack) = local {
-            KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
-            return Ok(stack);
-        }
         // Tier 2: global depot.
-        if let Some(stack) = STACK_DEPOT.lock().pop() {
-            KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
+        if let Some(stack) = local.or_else(|| STACK_DEPOT.lock().pop()) {
+            count_spare_stack(&stack, false);
             return Ok(stack);
         }
     }
@@ -360,7 +371,7 @@ fn recycle_kernel_stack(mut stack: KernelStack, used: usize) {
     stack[..STACK_CANARY_WORDS * 8].fill(0);
     // Counted as cached before it becomes reachable, so a concurrent pop's
     // decrement never runs ahead of it; undone below if it frees instead.
-    KSTACK_CACHED_BYTES.fetch_add(len, Ordering::Relaxed);
+    count_spare_stack(&stack, true);
 
     // Tier 1: this CPU's magazine.
     let overflow = narf_lib::sync::without_interrupts(|| {
@@ -376,13 +387,14 @@ fn recycle_kernel_stack(mut stack: KernelStack, used: usize) {
     // if the depot is full too, the handed-back `Box` drops below, freeing to
     // the buddy outside the lock.
     let buddy = STACK_DEPOT.lock().push(stack);
-    if buddy.is_some() {
-        KSTACK_CACHED_BYTES.fetch_sub(len, Ordering::Relaxed);
+    if let Some(stack) = buddy {
+        count_spare_stack(&stack, false);
     } else if !STACK_SHRINKER_REGISTERED.swap(true, Ordering::AcqRel) {
         // First stack parked in the depot: let reclaim and drop_caches
         // empty it. Registration writes a fixed array; it never allocates.
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "kstack-depot",
+            holds: narf_memory::reclaim::Holds::Other,
             count: stack_depot_count,
             scan: stack_depot_scan,
         });
@@ -392,6 +404,16 @@ fn recycle_kernel_stack(mut stack: KernelStack, used: usize) {
 /// Bytes of zeroed, still-mapped stacks parked in the per-CPU magazines and
 /// the depot.
 static KSTACK_CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// `stack` goes into the magazines or the depot, or out of them.
+fn count_spare_stack(stack: &KernelStack, spare: bool) {
+    if spare {
+        KSTACK_CACHED_BYTES.fetch_add(stack.len(), Ordering::Relaxed);
+    } else {
+        KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
+    }
+    stack.set_spare(spare);
+}
 
 /// `(live, cached)` kernel-stack bytes for `/proc/meminfo`'s `KernelStack`
 /// and stack-cache lines: every mapped stack (`kstack::mapped_bytes`) is
@@ -409,21 +431,22 @@ static STACK_SHRINKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// Base pages per default-size kernel stack.
 const STACK_PAGES: usize = DEFAULT_KERNEL_STACK_BYTES / 4096;
 
-/// Shrinker `count`: base pages of stacks in the global depot. The per-CPU
-/// magazines (Linux's per-CPU cached vmapped stacks) stay.
-fn stack_depot_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
-    STACK_DEPOT.lock().len * STACK_PAGES
+/// Shrinker `count`: base pages of stacks in the global depot, on one node if the
+/// pass is for one. The per-CPU magazines (Linux's per-CPU cached vmapped stacks)
+/// stay.
+fn stack_depot_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+    STACK_DEPOT.lock().count_on(ctx.node) * STACK_PAGES
 }
 
 /// Shrinker `scan`: unmap and free depot stacks, at most `nr_pages` pages'
 /// worth. Each is taken under the depot lock and dropped after it.
-fn stack_depot_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize {
+fn stack_depot_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize {
     let mut freed = 0usize;
     while freed + STACK_PAGES <= nr_pages {
-        let Some(stack) = STACK_DEPOT.lock().pop() else {
+        let Some(stack) = STACK_DEPOT.lock().pop_on(ctx.node) else {
             break;
         };
-        KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
+        count_spare_stack(&stack, false);
         drop(stack);
         freed += STACK_PAGES;
     }
@@ -828,7 +851,7 @@ fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32, u32)> {
 }
 
 /// Whether preempting the interrupted continuation now would switch it out
-/// inside a QSBR read section or holding an IRQ-safe spinlock.
+/// inside a QSBR read section or a memalloc scope, or holding an IRQ-safe spinlock.
 ///
 /// A preempted task is requeued and may be stolen, so it can resume on another
 /// CPU and drop its guard there. Unlike a voluntary park this is nobody's bug:
@@ -842,6 +865,7 @@ fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32, u32)> {
 fn preempt_would_carry_cpu_local_state() -> bool {
     narf_rcu::reader_nesting() != 0
         || narf_lib::sync::irq_safe_locks_held().is_some_and(|held| held != 0)
+        || narf_memory::context::in_memalloc_scope()
 }
 
 #[cold]
@@ -5688,6 +5712,9 @@ unsafe fn yield_current_stackful_from(
         unsafe { (*p).resume_irqs_masked.store(true, Ordering::Release) };
         MASKED_EXCEPTION_RETURN.inner[cpu].store(true, Ordering::Release);
     }
+    // What the task's allocations may do is its own (Linux `current->flags`). The
+    // scopes of a frame around a nested round are not this task's to take.
+    let scopes = (!crate::in_nested_round(cpu)).then(narf_memory::context::leave_scopes);
     // Reuse the task/cpu identity validated above. No migration is possible
     // until kernel_switch hands control to the executor.
     // SAFETY: `p` is the live current task required by this function's contract.
@@ -5770,6 +5797,9 @@ unsafe fn yield_current_stackful_from(
         if masked_trap_park {
             (*p).resume_irqs_masked.store(false, Ordering::Release);
         }
+    }
+    if let Some(scopes) = scopes {
+        narf_memory::context::return_to_scopes(scopes);
     }
     // The task may have migrated while switched out, so use the freshly-read
     // resume CPU with the same still-live task.
@@ -13432,6 +13462,66 @@ pub mod tests {
     kernel_test_in!(
         "scheduler/stackful",
         smoke_declared_stackful_scope_spans_sync_yield
+    );
+
+    /// What the allocations of a task may do goes with it when it gives up the CPU
+    /// in the middle of reclaim, and is not left to who runs there next.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_memalloc_scope_goes_with_the_task() -> TestResult {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        use narf_memory::context::{
+            explicit_alloc_flags, in_memalloc_scope, AllocFlags, MemallocScope,
+        };
+
+        // bit0: in reclaim before the switch; bit1: after it; bit2: also after an
+        // inner scope; bit3: none left at the end.
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        SEEN.store(0, Ordering::Release);
+        let mut task = KernelTask::new(async {
+            let reclaims = || explicit_alloc_flags().contains(AllocFlags::MEMALLOC);
+            let see = |bit: u8, seen: bool| {
+                SEEN.fetch_or(u8::from(seen) << bit, Ordering::AcqRel);
+            };
+            let scope = MemallocScope::reclaim();
+            see(0, reclaims());
+            {
+                let _inner = MemallocScope::atomic();
+                cooperative_yield();
+                see(1, reclaims() && explicit_alloc_flags().is_atomic());
+            }
+            see(2, reclaims() && !explicit_alloc_flags().is_atomic());
+            drop(scope);
+            see(
+                3,
+                !in_memalloc_scope() && explicit_alloc_flags() == AllocFlags::NONE,
+            );
+        });
+        let mut exec_ctx = KernelContext::default();
+        let waker = KernelTask::no_op_waker();
+        if in_memalloc_scope() {
+            return TestResult::Fail("the test starts inside a scope");
+        }
+        // SAFETY: single test-owned task/context, no concurrent poll.
+        if unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Pending {
+            return TestResult::Fail("the task did not give up the CPU");
+        }
+        let left = in_memalloc_scope() || explicit_alloc_flags() != AllocFlags::NONE;
+        // SAFETY: same live task/context as the first round-trip.
+        if unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Ready(()) {
+            return TestResult::Fail("the task did not complete");
+        }
+        if left {
+            return TestResult::Fail("the scope of a task stayed on the CPU");
+        }
+        if SEEN.load(Ordering::Acquire) != 0b1111 || in_memalloc_scope() {
+            return TestResult::Fail("a task came back without its scopes");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_memalloc_scope_goes_with_the_task
     );
     #[cfg(target_arch = "aarch64")]
     kernel_test_in!(

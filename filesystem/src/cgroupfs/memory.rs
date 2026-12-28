@@ -58,8 +58,11 @@
 //!   and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
 //!   With no per-cgroup
 //!   LRU aging every page reads as active. Keys NARF does not track per
-//!   cgroup (dirty/writeback, THP, slab, workingset, reclaim and fault
-//!   counters) read `0`, in Linux's order.
+//!   cgroup (dirty/writeback, THP, slab, workingset and fault counters) read
+//!   `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
+//!   takes (`pgsteal`) count in the cgroup they are charged to and its
+//!   ancestors, by who reclaims: kswapd, a task that needs the memory or
+//!   lowers a limit (`direct`), or `memory.reclaim` (`proactive`).
 //! * **`memory.events` / `memory.events.local` — Linux split.** An event
 //!   counts in `.local` of the cgroup it happened in and in `memory.events`
 //!   of that cgroup and every ancestor (`memcg_memory_event`). `oom_kill`
@@ -95,6 +98,8 @@ use narf_lib::tcb_arena::TcbVec;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
 use narf_memory::memcg::{MemcgOps, MemcgUsage, ReclaimRounds};
+use narf_memory::reclaim::ReclaimFlags;
+use narf_memory::vmstat::Reclaimer;
 use narf_memory::MemcgPageKind;
 
 use super::controller::{Controller, ControllerState};
@@ -138,10 +143,8 @@ const STAT_ZERO_MID: &[&str] = &[
     "shmem_thp",
 ];
 
-/// `memory.stat` keys after the LRU lists: untracked state, then the event
-/// counters Linux appends (`memcg_vm_event_stat`).
+/// `memory.stat` keys after the LRU lists: untracked state.
 const STAT_ZERO_TAIL: &[&str] = &[
-    "unevictable",
     "slab_reclaimable",
     "slab_unreclaimable",
     "slab",
@@ -157,14 +160,11 @@ const STAT_ZERO_TAIL: &[&str] = &[
     "pgdemote_direct",
     "pgdemote_khugepaged",
     "pgpromote_success",
-    "pgscan",
-    "pgsteal",
-    "pgscan_kswapd",
-    "pgscan_direct",
-    "pgscan_khugepaged",
-    "pgsteal_kswapd",
-    "pgsteal_direct",
-    "pgsteal_khugepaged",
+];
+
+/// The untracked event counters after those of reclaim, which Linux appends too
+/// (`memcg_vm_event_stat`).
+const STAT_ZERO_EVENTS: &[&str] = &[
     "pgfault",
     "pgmajfault",
     "pgrefill",
@@ -195,7 +195,6 @@ const NUMA_ZERO_MID: &[&str] = &[
 
 /// `memory.numa_stat` keys after the LRU lists.
 const NUMA_ZERO_TAIL: &[&str] = &[
-    "unevictable",
     "slab_reclaimable",
     "slab_unreclaimable",
     "hugetlb",
@@ -742,6 +741,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     sock_uncharge: uncharge_sock,
     sock_pressure,
     note_sock_pressure,
+    count_reclaim,
 };
 
 /// `mem_cgroup_is_descendant`.
@@ -911,6 +911,16 @@ fn swap_failed(id: u32, pages: u64) {
             m.memory_events(MemoryEvent::SwapFail, pages);
         }
     }
+}
+
+/// `count_memcg_events` for `pgscan_*` and `pgsteal_*`. Runs with any lock held.
+fn count_reclaim(id: u32, by: Reclaimer, scanned: u64, stolen: u64) {
+    walk_levels(id, |m| {
+        let [looked_at, taken] = &m.reclaim[by as usize];
+        looked_at.fetch_add(scanned, Ordering::Relaxed);
+        taken.fetch_add(stolen, Ordering::Relaxed);
+        true
+    });
 }
 
 // ── Socket memory (`narf_memory::sock_memcg`) ────────────────────────────
@@ -1230,6 +1240,7 @@ impl Controller for MemoryController {
                 events: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
+                reclaim: [const { [const { AtomicU64::new(0) }; 2] }; Reclaimer::COUNT],
                 oom_group: AtomicBool::new(false),
                 oom_victim: IrqSafeSpinLock::new(None),
                 zswap_writeback: AtomicBool::new(true),
@@ -1285,6 +1296,9 @@ pub struct MemoryState {
     /// Charged user-page bytes by node and [`MemcgPageKind`], this cgroup's
     /// and every descendant's: `memory.stat` and `memory.numa_stat`.
     pages: [[AtomicU64; PAGE_KINDS]; MAX_NUMA_NODES],
+    /// Pages charged here and below that reclaim looked at and that it took, by
+    /// [`Reclaimer`].
+    reclaim: [[AtomicU64; 2]; Reclaimer::COUNT],
     /// `memory.oom.group` — kill the cgroup as a unit on OOM
     /// (systemd `OOMPolicy=kill`). Acted on in
     /// [`memcg_oom_hook`]: every member is queued for the OOM
@@ -1325,7 +1339,11 @@ const MEMORY_EVENTS: usize = MemoryEvent::SwapFail as usize + 1;
 const PAGE_KINDS: usize = 3;
 
 fn kind_index(kind: MemcgPageKind) -> usize {
-    kind as usize
+    match kind {
+        MemcgPageKind::Anon => 0,
+        MemcgPageKind::File => 1,
+        MemcgPageKind::Shmem => 2,
+    }
 }
 
 /// `narf_memory` page-statistics hook: a charged user page of `kind` on
@@ -1644,28 +1662,13 @@ impl MemoryState {
         }
     }
 
-    /// `memory_reclaim`: "<size>[ swappiness=<0..=200>]". `EAGAIN` when less
-    /// than that much could be reclaimed.
+    /// `memory_reclaim` ([`crate::proactive_reclaim`]). `EAGAIN` when less
+    /// than what was asked for could be reclaimed.
     fn write_reclaim(&self, buf: &[u8]) -> Result<(), FsError> {
-        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-        let mut words = text.split_whitespace();
-        let bytes = words
-            .next()
-            .filter(|size| *size != "max")
-            .and_then(memory_parse_limit)
-            .ok_or(FsError::InvalidData)?;
-        let mut swappiness = None;
-        for word in words {
-            let value = word
-                .strip_prefix("swappiness=")
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|value| *value <= 200)
-                .ok_or(FsError::InvalidData)?;
-            swappiness = Some(value);
-        }
-        let mut left = usize::try_from(bytes / narf_memory::PAGE_SIZE).unwrap_or(usize::MAX);
+        let (mut left, swappiness) = crate::proactive_reclaim::parse(buf)?;
         let signals = SignalWatch::new();
-        let mut rounds = ReclaimRounds::new(self.memcg_id(), swappiness);
+        let mut rounds =
+            ReclaimRounds::new(self.memcg_id(), swappiness).with_flags(ReclaimFlags::PROACTIVE);
         while left != 0 {
             if signals.interrupted() {
                 return Err(FsError::Interrupted);
@@ -1798,16 +1801,36 @@ impl MemoryState {
             line(key, 0);
         }
         // No per-cgroup LRU aging: every charged page reads as active, so the
-        // working set (usage minus inactive_file) stays the usage. Shmem is
-        // swap-backed and sits on the anon lists, as in Linux.
+        // working set (usage minus inactive_file) stays the usage. Every tmpfs is
+        // mounted with `noswap`, so shmem is unevictable, as it is on Linux then.
         line("inactive_anon", 0);
-        line("active_anon", anon + shmem);
+        line("active_anon", anon);
         line("inactive_file", 0);
         line("active_file", file_only);
+        line("unevictable", shmem);
         for key in STAT_ZERO_TAIL {
             line(key, 0);
         }
+        for (which, key) in ["pgscan", "pgsteal"].into_iter().enumerate() {
+            line(key, self.reclaimed(which).iter().sum());
+        }
+        for (which, key) in ["pgscan", "pgsteal"].into_iter().enumerate() {
+            let [kswapd, direct, proactive] = self.reclaimed(which);
+            line(&format!("{key}_kswapd"), kswapd);
+            line(&format!("{key}_direct"), direct);
+            line(&format!("{key}_khugepaged"), 0);
+            line(&format!("{key}_proactive"), proactive);
+        }
+        for key in STAT_ZERO_EVENTS {
+            line(key, 0);
+        }
         s
+    }
+
+    /// The pages that reclaim looked at (0) or that it took (1), by [`Reclaimer`].
+    fn reclaimed(&self, which: usize) -> [u64; Reclaimer::COUNT] {
+        [Reclaimer::Kswapd, Reclaimer::Direct, Reclaimer::Proactive]
+            .map(|by| self.reclaim[by as usize][which].load(Ordering::Relaxed))
     }
 
     /// `memory.numa_stat`: each node-level `memory.stat` key, one ` N<nid>=`
@@ -1838,9 +1861,10 @@ impl MemoryState {
             line(key, &|_| 0);
         }
         line("inactive_anon", &|_| 0);
-        line("active_anon", &|nid| anon(nid) + shmem(nid));
+        line("active_anon", &anon);
         line("inactive_file", &|_| 0);
         line("active_file", &file_only);
+        line("unevictable", &shmem);
         for key in NUMA_ZERO_TAIL {
             line(key, &|_| 0);
         }

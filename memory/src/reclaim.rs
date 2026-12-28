@@ -104,6 +104,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use crate::buddy::{Zone, NUM_ZONES};
+use crate::vmstat::{count_event, VmEvent};
 use crate::{PhysAddr, VirtAddr};
 
 // ── Free-memory watermarks (Linux-shaped, per zone) ─────────────
@@ -680,6 +681,9 @@ pub fn __set_lowmem_reserve_pages_for_test(pages: u64) {
 
 /// Upper clamp on swappiness — Linux's `vm.swappiness` ceiling.
 const SWAPPINESS_MAX: u64 = 200;
+/// A swappiness for one pass alone (`swappiness=max`): nothing but anonymous memory
+/// goes, however little of it there is.
+pub const SWAPPINESS_ANON_ONLY: u64 = SWAPPINESS_MAX + 1;
 /// Default swappiness, matching Linux's `vm.swappiness` default.
 const SWAPPINESS_DEFAULT: u64 = 60;
 static SWAPPINESS: AtomicU64 = AtomicU64::new(SWAPPINESS_DEFAULT);
@@ -717,10 +721,12 @@ pub fn split_reclaim_target(target: usize, swappiness: u64) -> (usize, usize) {
 // node, count configurable, work partitioned by hashing address
 // ranges across workers so scans are disjoint by construction.
 // Linux runs one kswapd per pgdat and gets reclaim parallelism from
-// direct reclaim in allocating tasks; NARF deliberately keeps
-// allocation-failure reclaim out of the allocator (it only publishes
-// a request), so the parallelism has to live in kswapd itself —
-// this is deliberately beyond the Linux shape.
+// direct reclaim in allocating tasks. So does NARF for the memory of
+// programs (`crate::direct_reclaim`). The allocator itself, whose
+// caller may hold any lock, has the heap give back empty frames at
+// most and publishes a request, so for the kernel's own memory the
+// parallelism lives in kswapd. That is deliberately beyond the Linux
+// shape.
 //
 // Partitioning: an address maps to one of KSWAPD_HASH_BUCKETS buckets
 // via Fibonacci hashing of its page frame number; buckets are dealt
@@ -1256,13 +1262,18 @@ pub(crate) fn request_reclaim_ticket(
 /// `false` when it asked for none, when the caller cannot wait, or when it is to
 /// give up: after a fatal signal, or at a memory cgroup's limit after
 /// `MAX_RECLAIM_RETRIES`. For free memory it waits however long it takes, as an
-/// allocation of a single page does in Linux. Call it with no lock held.
+/// allocation of a single page does in Linux. Before it waits for kswapd the task
+/// reclaims itself ([`crate::direct_reclaim`]). Call it with no lock held.
 pub fn wait_to_retry(error: crate::FrameAllocError, waits: u32) -> bool {
+    wait_for_room(error, waits, true)
+}
+
+fn wait_for_room(error: crate::FrameAllocError, waits: u32, may_swap: bool) -> bool {
     let crate::FrameAllocError::ReservePressure(ticket) = error else {
         return false;
     };
     // The hook looks at the rest of what keeps a task from sleeping.
-    !crate::context::may_hold_spinlock() && wait_for_cycle(ticket, waits)
+    !crate::context::may_hold_spinlock() && wait_for_cycle(ticket, waits, may_swap)
 }
 
 /// How often a system call waited for a page that something else then has to take
@@ -1276,7 +1287,10 @@ pub struct PageWaits {
 
 impl PageWaits {
     /// `probe`: whether there is a page now. If not, wait for reclaim
-    /// ([`wait_to_retry`]). `false`: give up. Call it with no lock held.
+    /// ([`wait_to_retry`]). `false`: give up. Call it with no spinlock held.
+    ///
+    /// The task drops caches itself, but leaves swapping to kswapd: the file can be
+    /// what a loop device keeps its data in, and the swap area be on that device.
     pub fn again(&mut self, probe: Result<(), crate::FrameAllocError>) -> bool {
         const MAX_TRIES: u32 = 16;
         match probe {
@@ -1287,15 +1301,17 @@ impl PageWaits {
             Err(error) => {
                 self.tries = 0;
                 self.waits = self.waits.saturating_add(1);
-                wait_to_retry(error, self.waits - 1)
+                wait_for_room(error, self.waits - 1, false)
             }
         }
     }
 }
 
-/// `fn(ticket, waits) -> again`: wait for the cycle of `ticket` to complete, after
-/// `waits` such waits. `false` when the caller cannot wait, or is to give up.
-pub type LimitWaitHook = fn(ReclaimTicket, u32) -> bool;
+/// `fn(ticket, waits, may_swap) -> again`: reclaim for the allocation that was refused
+/// with `ticket`, or wait for its cycle to complete, after `waits` such calls. `false`
+/// when the caller cannot wait, or is to give up. `may_swap` is
+/// [`crate::direct_reclaim::Caller::may_swap`].
+pub type LimitWaitHook = fn(ReclaimTicket, u32, bool) -> bool;
 
 static LIMIT_WAIT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
@@ -1305,16 +1321,16 @@ pub fn set_limit_wait_hook(hook: LimitWaitHook) {
     LIMIT_WAIT_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// Wait with the installed hook for the cycle of `ticket`, after `waits` such
+/// Reclaim or wait with the installed hook for `ticket`, after `waits` such
 /// waits. Whether to try again.
-fn wait_for_cycle(ticket: ReclaimTicket, waits: u32) -> bool {
+fn wait_for_cycle(ticket: ReclaimTicket, waits: u32, may_swap: bool) -> bool {
     let hook = LIMIT_WAIT_HOOK.load(Ordering::Acquire);
     if hook == 0 {
         return false;
     }
     // SAFETY: only `set_limit_wait_hook` stores, a `LimitWaitHook`.
     let hook: LimitWaitHook = unsafe { core::mem::transmute(hook) };
-    hook(ticket, waits)
+    hook(ticket, waits, may_swap)
 }
 
 /// Bring in a user page for the kernel itself, outside a page fault. While a
@@ -1332,7 +1348,7 @@ pub(crate) fn retry_at_limit(
             Err(crate::AddressSpaceError::ReclaimPressure(ticket)) => ticket,
             _ => return result,
         };
-        if !wait_for_cycle(ticket, waits) {
+        if !wait_for_cycle(ticket, waits, true) {
             return result;
         }
         waits += 1;
@@ -1368,7 +1384,7 @@ pub fn alloc_user_frame_waiting() -> Result<crate::PhysFrame, crate::FrameAllocE
         let Err(crate::FrameAllocError::ReservePressure(ticket)) = result else {
             return result;
         };
-        if !wait_for_cycle(ticket, waits) {
+        if !wait_for_cycle(ticket, waits, true) {
             return result;
         }
         waits += 1;
@@ -1664,12 +1680,57 @@ pub fn set_min_unmapped_ratio(percent: u64) {
     MIN_UNMAPPED_RATIO.store(percent.min(100), Ordering::Relaxed);
 }
 
+/// `vm.min_slab_ratio`: the same for what the heap could give back there.
+static MIN_SLAB_RATIO: AtomicU64 = AtomicU64::new(5);
+
+/// The live `vm.min_slab_ratio`.
+pub fn min_slab_ratio() -> u64 {
+    MIN_SLAB_RATIO.load(Ordering::Relaxed)
+}
+
+/// Set `vm.min_slab_ratio`, at most 100.
+pub fn set_min_slab_ratio(percent: u64) {
+    MIN_SLAB_RATIO.store(percent.min(100), Ordering::Relaxed);
+}
+
 /// The nodes that [`node_reclaim`] works on (`PGDAT_RECLAIM_LOCKED`), as a mask.
 static NODES_IN_RECLAIM: AtomicU64 = AtomicU64::new(0);
 
+/// Whether `node`, which `ctx` is for, has more cache of some kind than
+/// [`node_reclaim`] leaves there (`NODE_RECLAIM_FULL` if not).
+fn node_has_cache_to_spare(ctx: &ReclaimCtx, node: usize) -> bool {
+    let hundredth = crate::frame::node_total(node) as u64 / 100;
+    let has_over = |holds, ratio: u64| shrinkable_pages_of(ctx, holds) as u64 > hundredth * ratio;
+    has_over(Holds::File, min_unmapped_ratio()) || has_over(Holds::Heap, min_slab_ratio())
+}
+
+/// `__node_reclaim`: have `reclaim` make the pass of `ctx` over `node`, if that has more
+/// cache than is left there. Returns the pages freed; `None` when another task makes
+/// such a pass there now.
+pub(crate) fn reclaim_alone(
+    ctx: &ReclaimCtx,
+    node: usize,
+    reclaim: impl FnOnce() -> usize,
+) -> Option<usize> {
+    let bit = 1u64 << node;
+    if NODES_IN_RECLAIM.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+        return None;
+    }
+    let freed = if node_has_cache_to_spare(ctx, node) {
+        // `memalloc_noreclaim_save`: what this allocates does not reclaim.
+        let _scope = crate::context::MemallocScope::reclaim();
+        reclaim()
+    } else {
+        0
+    };
+    NODES_IN_RECLAIM.fetch_and(!bit, Ordering::AcqRel);
+    Some(freed)
+}
+
 /// `node_reclaim`: with `vm.zone_reclaim_mode` set, make room on `node`, which
-/// `zone` ran low on, before the allocation goes to another node. For a caller that
-/// holds no lock; does nothing for others. Takes clean cache at once, and leaves
+/// `zone` ran low on, before the allocation goes to another node, if it has more
+/// cache than `vm.min_unmapped_ratio` or `vm.min_slab_ratio` leaves there. For a caller
+/// that holds no lock; does nothing for others. Takes clean cache at once, and leaves
 /// what it must write or unmap to the flusher and to kswapd. Returns the pages freed.
 #[cold]
 #[inline(never)]
@@ -1680,6 +1741,8 @@ pub fn node_reclaim(node: usize, zone: Zone) -> usize {
     // Nothing to do but for the node of a task that may wait (`NODE_RECLAIM_NOSCAN`).
     if mode == 0
         || node >= crate::frame::MAX_NUMA_NODES
+        // The CPUs of another node make room there themselves.
+        || (node != crate::frame::local_node() && crate::frame::node_has_cpus(node))
         || !under_low_watermark_node_zone(node, zone)
         || narf_lib::context::in_irq()
         || crate::context::may_hold_spinlock()
@@ -1688,23 +1751,24 @@ pub fn node_reclaim(node: usize, zone: Zone) -> usize {
         return 0;
     }
     let ctx = ReclaimCtx {
-        flags: ReclaimFlags::DIRECT,
+        flags: ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP),
         ..ReclaimCtx::for_node(node, PAGES)
     };
-    let bit = 1u64 << node;
-    if NODES_IN_RECLAIM.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+    let reclaimed = reclaim_alone(&ctx, node, || {
+        let freed = shrink_all_ctx(&ctx);
+        count_event(
+            if freed != 0 {
+                VmEvent::ZoneReclaimSuccess
+            } else {
+                VmEvent::ZoneReclaimFailed
+            },
+            1,
+        );
+        freed
+    });
+    let Some(freed) = reclaimed else {
         return 0;
-    }
-    let least = crate::frame::node_total(node) as u64 * min_unmapped_ratio() / 100;
-    // Below that: `NODE_RECLAIM_FULL`.
-    let freed = if shrinkable_pages_ctx(&ctx) as u64 > least {
-        // `memalloc_noreclaim_save`: what this allocates does not reclaim.
-        let _scope = crate::context::MemallocScope::reclaim();
-        shrink_all_ctx(&ctx)
-    } else {
-        0
     };
-    NODES_IN_RECLAIM.fetch_and(!bit, Ordering::AcqRel);
     if freed < PAGES {
         if mode & RECLAIM_WRITE != 0 {
             wake_flushers();
@@ -1715,6 +1779,68 @@ pub fn node_reclaim(node: usize, zone: Zone) -> usize {
     }
     freed
 }
+
+/// `vm.min_slab_ratio` and `vm.min_unmapped_ratio` each decide for their own kind of
+/// cache whether a node is reclaimed from before another is used.
+fn smoke_reclaim_node_ratios() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    fn cached(_ctx: &ReclaimCtx) -> usize {
+        // Two hundredths of the node, whatever its size.
+        crate::frame::node_total(crate::frame::local_node()) / 100 * 2
+    }
+    fn free_all(_ctx: &ReclaimCtx, pages: usize) -> usize {
+        pages
+    }
+    let node = crate::frame::local_node();
+    let ctx = ReclaimCtx::for_node(node, 32);
+    let (unmapped, slab) = (min_unmapped_ratio(), min_slab_ratio());
+    let mut wrong = None;
+    if slab != 5 {
+        wrong = Some("vm.min_slab_ratio is not 5 at boot");
+    }
+    for (holds, name) in [(Holds::File, "ratio-file"), (Holds::Heap, "ratio-heap")] {
+        let before = shrinkable_pages_of(&ctx, holds) as u64;
+        let of_other = |holds| match holds {
+            Holds::File => Holds::Heap,
+            _ => Holds::File,
+        };
+        let other = shrinkable_pages_of(&ctx, of_other(holds)) as u64;
+        if !__register_shrinker_first_for_test(Shrinker {
+            name,
+            holds,
+            count: cached,
+            scan: free_all,
+        }) {
+            wrong = Some("test shrinker registry was full");
+            break;
+        }
+        let grown = shrinkable_pages_of(&ctx, holds) as u64;
+        let others = shrinkable_pages_of(&ctx, of_other(holds)) as u64;
+        // One hundredth for this kind, and all of the node for the other.
+        let (file, heap) = match holds {
+            Holds::File => (1, 100),
+            _ => (100, 1),
+        };
+        set_min_unmapped_ratio(file);
+        set_min_slab_ratio(heap);
+        let over = node_has_cache_to_spare(&ctx, node);
+        set_min_unmapped_ratio(100);
+        set_min_slab_ratio(100);
+        let none = node_has_cache_to_spare(&ctx, node);
+        __unregister_shrinker_for_test(name);
+        let least = cached(&ctx) as u64;
+        if grown < before / 2 + least || others > other + least / 2 {
+            wrong = Some("a cache counts as another kind");
+        } else if !over || none {
+            wrong = Some("the ratio of a kind of cache does not decide");
+        }
+    }
+    set_min_unmapped_ratio(unmapped);
+    set_min_slab_ratio(slab);
+    wrong.map_or(TestResult::Pass, TestResult::Fail)
+}
+narf_kernel_test::kernel_test_in!("memory/reclaim", smoke_reclaim_node_ratios);
 
 /// Nodes whose kswapd wake is pending: bit `node` set means a wake was
 /// requested but the hook has not run for it yet. `wake_kswapd` only sets
@@ -2081,17 +2207,21 @@ impl ReclaimFlags {
     pub const GLOBAL: ReclaimFlags = ReclaimFlags(1 << 0);
     /// Background pass from a per-node kswapd.
     pub const KSWAPD: ReclaimFlags = ReclaimFlags(1 << 1);
-    /// Foreground/direct reclaim by the allocating context.
-    /// [`node_reclaim`] alone: GlobalAlloc still only publishes a request
-    /// and never reclaims inline (see `GLOBAL_ALLOC_RUNS_SHRINKERS`).
+    /// Reclaim by the task that needs the memory: [`crate::direct_reclaim`],
+    /// [`node_reclaim`], and what lowers the limit of a memory cgroup. GlobalAlloc
+    /// only publishes a request and never reclaims inline (see
+    /// `GLOBAL_ALLOC_RUNS_SHRINKERS`).
     pub const DIRECT: ReclaimFlags = ReclaimFlags(1 << 2);
     /// `drop_caches`: shed everything reclaimable, not a target.
     pub const DROP_CACHES: ReclaimFlags = ReclaimFlags(1 << 3);
-    /// Nothing may be swapped out: only pages that need no swap space go.
+    /// Nothing may be swapped out: only pages that need no swap space go. With
+    /// [`Self::DIRECT`] the pass writes nothing at all itself.
     pub const NO_SWAP: ReclaimFlags = ReclaimFlags(1 << 4);
     /// The last try before the pass's caller gives up: pages in active use go
     /// too, and every place that may hold a page is looked at.
     pub const LAST_TRY: ReclaimFlags = ReclaimFlags(1 << 5);
+    /// A program asked for it, nobody is short of memory (`memory.reclaim`).
+    pub const PROACTIVE: ReclaimFlags = ReclaimFlags(1 << 6);
 
     /// Empty flag set.
     #[inline]
@@ -2211,6 +2341,9 @@ pub struct AnonScan {
     pub used: bool,
     /// Pages to look at.
     pub max_pages: usize,
+    /// The flags of the pass that the scan is for, by which its pages count
+    /// ([`crate::vmstat::ReclaimTally`]).
+    pub by: ReclaimFlags,
 }
 
 impl AnonScan {
@@ -2220,7 +2353,18 @@ impl AnonScan {
         node: None,
         used: false,
         max_pages: usize::MAX,
+        by: ReclaimFlags::empty(),
     };
+
+    /// The counter for the pages that the scan looks at.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn tally(&self) -> crate::vmstat::ReclaimTally {
+        let ctx = ReclaimCtx {
+            flags: self.by,
+            ..ReclaimCtx::for_memcg(self.memcg, 0)
+        };
+        crate::vmstat::ReclaimTally::new(&ctx, false)
+    }
 
     /// Whether to look at the page in frame `phys` at all.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -2259,11 +2403,25 @@ impl AnonScan {
 // registers module-level functions that act on its own global cache
 // registry. This keeps the registry `'static` and lock-simple.
 
+/// What the pages of a [`Shrinker`] are.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// Cached pages of files, which `vm.min_unmapped_ratio` is about.
+    File,
+    /// Memory of the kernel heap (`SLAB_RECLAIM_ACCOUNT`), which
+    /// `vm.min_slab_ratio` is about. It counts as reclaimable slab.
+    Heap,
+    /// Neither.
+    Other,
+}
+
 /// A registered reclaimable cache.
 #[derive(Copy, Clone, Debug)]
 pub struct Shrinker {
     /// Stable identifier for diagnostics (`"page-cache"`, `"dentry"`, …).
     pub name: &'static str,
+    /// What the pages are.
+    pub holds: Holds,
     /// Upper bound on the number of reclaimable base pages the cache
     /// holds within `ctx`'s scope. Node-blind caches report their
     /// global total for every ctx (the scan token prevents the
@@ -2344,6 +2502,17 @@ pub fn shrinkable_pages_ctx(ctx: &ReclaimCtx) -> usize {
         .fold(0usize, |a, c| a.saturating_add(c))
 }
 
+/// Reclaimable base pages of the shrinkers whose pages are `holds`, within `ctx`'s
+/// scope. Allocation-free.
+pub fn shrinkable_pages_of(ctx: &ReclaimCtx, holds: Holds) -> usize {
+    let snap = *SHRINKERS.lock();
+    snap.iter()
+        .flatten()
+        .filter(|s| s.holds == holds)
+        .map(|s| (s.count)(ctx))
+        .fold(0usize, |a, c| a.saturating_add(c))
+}
+
 /// Compatibility alias for callers that predate the page-denominated
 /// shrinker contract.
 pub fn shrinkable_objects() -> usize {
@@ -2404,8 +2573,32 @@ pub fn shrink_all_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usi
     shrink_snapshot(&snap, ctx)
 }
 
-/// `echo 2 > /proc/sys/vm/drop_caches` (`mm/vmscan.c::drop_slab`): run every
-/// registered shrinker until a pass frees nothing, then return every empty
+/// A write of `what` to `vm.drop_caches` (`drop_caches_sysctl_handler`): with 1 the
+/// clean pages of files go, with 2 what the caches of the kernel can give back
+/// ([`drop_slab`]), and with 3 both. The kernel log says who did it, until somebody
+/// writes 4. Returns the base pages released.
+///
+/// Sleepable task context with no locks held: the caches take their own.
+pub fn drop_caches(what: u64) -> usize {
+    static QUIET: AtomicBool = AtomicBool::new(false);
+    let mut freed = 0;
+    if what & 1 != 0 {
+        freed += drop_all_that(|holds| holds == Holds::File);
+        count_event(VmEvent::DropPagecache, 1);
+    }
+    if what & 2 != 0 {
+        freed += drop_slab();
+        count_event(VmEvent::DropSlab, 1);
+    }
+    if !QUIET.load(Ordering::Relaxed) {
+        crate::commit::log(crate::commit::Message::DroppedCaches { what });
+    }
+    QUIET.fetch_or(what & 4 != 0, Ordering::Relaxed);
+    freed
+}
+
+/// `mm/vmscan.c::drop_slab`: run every registered shrinker, but those of files'
+/// pages, until a pass frees nothing, then return every empty
 /// heap frame to the buddy ([`crate::slab::shrink`]) — the objects those
 /// shrinkers freed only leave `Slab` once their frames do. Returns the base
 /// pages released. Global scope: drop_caches sheds every node.
@@ -2413,6 +2606,11 @@ pub fn shrink_all_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usi
 /// Sleepable task context with no locks held: the shrinkers take their own
 /// locks and the slab release calls the buddy.
 pub fn drop_slab() -> usize {
+    drop_all_that(|holds| holds != Holds::File).saturating_add(crate::slab::shrink())
+}
+
+/// Run the shrinkers whose pages are `wanted` until a pass frees nothing.
+fn drop_all_that(wanted: fn(Holds) -> bool) -> usize {
     // Linux repeats `drop_slab_node` while a pass frees more than a trickle;
     // a fixed cap keeps a cache that refills as fast as it is shrunk from
     // pinning the writer.
@@ -2423,17 +2621,24 @@ pub fn drop_slab() -> usize {
             flags: ReclaimFlags::GLOBAL.union(ReclaimFlags::DROP_CACHES),
             ..ReclaimCtx::global(0)
         };
-        let reclaimable = shrinkable_pages_ctx(&probe);
+        let mut snap = *SHRINKERS.lock();
+        let mut reclaimable = 0usize;
+        for entry in &mut snap {
+            *entry = entry.filter(|shrinker| wanted(shrinker.holds));
+            if let Some(shrinker) = entry {
+                reclaimable = reclaimable.saturating_add((shrinker.count)(&probe));
+            }
+        }
         if reclaimable == 0 {
             break;
         }
-        let n = shrink_all_ctx(&probe.with_target(reclaimable));
+        let n = shrink_snapshot(&snap, &probe.with_target(reclaimable));
         freed = freed.saturating_add(n);
         if n == 0 {
             break;
         }
     }
-    freed.saturating_add(crate::slab::shrink())
+    freed
 }
 
 fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -> usize {
@@ -2493,6 +2698,10 @@ fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -
         debug_assert!(scanned <= share, "shrinker exceeded its page budget");
         freed += scanned.min(share);
         release_scan_token(slot);
+        // Those of files count their pages themselves.
+        if shrinker.holds != Holds::File {
+            count_event(VmEvent::SlabsScanned, share as u64);
+        }
     }
     freed
 }
@@ -2674,6 +2883,7 @@ pub fn could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool {
 /// For kswapd: it does I/O and may allocate.
 pub fn reclaim_last_try(constraint: Constraint, target: usize) -> usize {
     let mut ctx = ReclaimCtx::global(target).last_try();
+    ctx.flags = ctx.flags.union(ReclaimFlags::KSWAPD);
     if !crate::swap::has_free_slots() {
         // Pages userspace gave up with MADV_FREE still go.
         ctx.flags = ctx.flags.union(ReclaimFlags::NO_SWAP);
@@ -3190,9 +3400,10 @@ mod range_planner_tests {
 mod shrinker_tests {
     use super::{
         __register_shrinker_first_for_test, __reset_shrinkers_for_test,
-        __unregister_shrinker_for_test, claim_scan_token, register_shrinker, release_scan_token,
-        shrink_snapshot, ReclaimCtx, Shrinker, MAX_SHRINKERS,
+        __unregister_shrinker_for_test, claim_scan_token, drop_caches, register_shrinker,
+        release_scan_token, shrink_snapshot, Holds, ReclaimCtx, Shrinker, MAX_SHRINKERS,
     };
+    use crate::vmstat::{events, VmEvent};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -3220,10 +3431,45 @@ mod shrinker_tests {
         freed
     }
 
+    /// 1 written to `vm.drop_caches` drops the pages of files, and 2 what the caches of
+    /// the kernel have.
+    fn smoke_drop_caches_by_kind() -> TestResult {
+        for (what, holds, other, event) in [
+            (1, Holds::File, Holds::Heap, VmEvent::DropPagecache),
+            (2, Holds::Heap, Holds::File, VmEvent::DropSlab),
+        ] {
+            let before = events(event);
+            let mut left = [0usize; 2];
+            for (left, holds) in left.iter_mut().zip([holds, other]) {
+                MOCK_AVAIL.store(50, Ordering::Relaxed);
+                if !__register_shrinker_first_for_test(Shrinker {
+                    name: "drop-caches-test",
+                    holds,
+                    count: mock_count,
+                    scan: mock_scan,
+                }) {
+                    return TestResult::Fail("test shrinker registry was full");
+                }
+                drop_caches(what);
+                __unregister_shrinker_for_test("drop-caches-test");
+                *left = MOCK_AVAIL.load(Ordering::Relaxed);
+            }
+            if left != [0, 50] {
+                return TestResult::Fail("vm.drop_caches does not tell the caches apart");
+            }
+            if events(event) != before + 2 {
+                return TestResult::Fail("a write to vm.drop_caches is not counted");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/reclaim", smoke_drop_caches_by_kind);
+
     fn smoke_reclaim_shrinker_page_budget() -> TestResult {
         MOCK_AVAIL.store(100, Ordering::Relaxed);
         let mock = Shrinker {
             name: "memory-mock-test",
+            holds: Holds::Other,
             count: mock_count,
             scan: mock_scan,
         };
@@ -3261,11 +3507,13 @@ mod shrinker_tests {
         const TEST: &str = "memory-registry-test";
         register_shrinker(Shrinker {
             name: LIVE,
+            holds: Holds::Other,
             count: production_count,
             scan: production_scan,
         });
         if !__register_shrinker_first_for_test(Shrinker {
             name: TEST,
+            holds: Holds::Other,
             count: mock_count,
             scan: mock_scan,
         }) {
@@ -3314,11 +3562,13 @@ mod shrinker_tests {
         let mut snap = [None; MAX_SHRINKERS];
         snap[0] = Some(Shrinker {
             name: "memory-mock-test",
+            holds: Holds::Other,
             count: mock_count,
             scan: mock_scan,
         });
         snap[1] = Some(Shrinker {
             name: "memory-second-test",
+            holds: Holds::Other,
             count: second_count,
             scan: second_scan,
         });

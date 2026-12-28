@@ -31,20 +31,24 @@ static TASK_ANON_RECLAIMER: TaskAnonReclaimer = TaskAnonReclaimer;
 #[cfg(target_arch = "x86_64")]
 impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
+        if ctx.flags.contains(ReclaimFlags::NO_SWAP) {
+            // What programs gave up with MADV_FREE, which their address spaces know.
+            return reclaim_from_cgroup(ctx);
+        }
         if let Some(node) = one_of_several_nodes(ctx) {
             return reclaim_from_node(ctx, node, 0, 1);
         }
         if ctx.memcg != 0 || ctx.flags.contains(ReclaimFlags::LAST_TRY) {
             return reclaim_from_cgroup(ctx);
         }
-        self.reclaim_anon_partitioned(ctx.target_pages, None)
+        self.reclaim_anon_partitioned(ctx, None)
     }
 
     fn reclaim_anon_worker(&self, ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
         if let Some(node) = one_of_several_nodes(ctx) {
             return reclaim_from_node(ctx, node, worker, workers);
         }
-        self.reclaim_anon_partitioned(ctx.target_pages, Some((worker, workers)))
+        self.reclaim_anon_partitioned(ctx, Some((worker, workers)))
     }
 }
 
@@ -84,11 +88,13 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
 
     let target = ctx.target_pages;
     let last_try = ctx.flags.contains(ReclaimFlags::LAST_TRY);
+    let direct = ctx.flags.contains(ReclaimFlags::DIRECT);
     let scan = AnonScan {
         memcg: 0,
         node: Some(node),
         used: last_try,
         max_pages: usize::MAX,
+        by: ctx.flags,
     };
     let ranges = narf_memory::frame::node_ranges(node);
     let cursor = &NODE_CURSORS[node][worker.min(KSWAPD_THREADS_MAX - 1)];
@@ -113,13 +119,15 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
         .flat_map(|(_, start, end)| (start..end).step_by(4096));
     let budget = if last_try {
         usize::MAX
+    } else if direct {
+        LEAST
     } else {
         (narf_memory::node_total(node) / 16).max(LEAST)
     };
     // While nothing was found that is not in use, the look goes on around the
-    // node: the caller takes a call that frees nothing for a sign that it has
-    // nothing to give.
-    let swap = !ctx.flags.contains(ReclaimFlags::NO_SWAP) && narf_memory::swap::has_free_slots();
+    // node: kswapd takes a call that frees nothing for a sign that it has
+    // nothing to give. A task that reclaims itself leaves that to kswapd.
+    let whole_node = !direct && narf_memory::swap::has_free_slots();
     let init = init_address_space();
     // Address spaces that had pages in this call, by root and in order.
     let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
@@ -130,7 +138,7 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
     }
     let mut freed = 0usize;
     let mut looked = 0usize;
-    while freed < target && (looked < budget || (swap && freed == 0)) {
+    while freed < target && (looked < budget || (whole_node && freed == 0)) {
         found.clear();
         let mut last = None;
         for phys in frames.by_ref().take(LOOK) {
@@ -198,7 +206,7 @@ fn swap_out_pages(
     // As in `reclaim_anon_partitioned`: what costs no write goes first.
     let freed = if first {
         aspace.flush_deferred();
-        aspace.discard_lazyfree_pages_on(scan.node, wanted)
+        aspace.discard_lazyfree_pages_for(&ctx.with_target(wanted))
     } else {
         0
     };
@@ -214,7 +222,7 @@ fn swap_out_pages(
     }
     // SAFETY: `aspace` is a live identity-reachable root pinned by the `Arc`; the
     // executor validates every range against it.
-    let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+    let report = unsafe { aspace.swap_out_reclaim_plan(&plan, ctx) };
     freed + report.swapped_pages
 }
 
@@ -225,7 +233,8 @@ const CGROUP_SCAN_PAGES: usize = 4096;
 
 /// Take up to `ctx.target_pages` pages back that are charged to the cgroup of
 /// `ctx` or to one below it; from everybody without one, for the last try before
-/// the OOM killer runs. With a node in `ctx`, only pages that lie there.
+/// the OOM killer runs, and for a pass that swaps nothing out and only takes what
+/// programs gave up. With a node in `ctx`, only pages that lie there.
 ///
 /// They are mostly those of the cgroup's own processes, which are looked at
 /// first. A process that moved away left its pages charged here, and finding
@@ -245,6 +254,7 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
         node: ctx.node,
         used: last_try,
         max_pages: CGROUP_SCAN_PAGES,
+        by: ctx.flags,
     };
     let tasks = crate::task::snapshot_identities();
     // Address spaces that were looked at, by root and in order: threads share
@@ -278,11 +288,8 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
             seen.insert(at, root);
             if members {
                 aspace.flush_deferred();
-                let given_up = aspace.discard_lazyfree_pages(target - freed);
-                // They may lie on another node than the one that is full.
-                if ctx.node.is_none() {
-                    freed = freed.saturating_add(given_up);
-                }
+                let given_up = aspace.discard_lazyfree_pages_for(&ctx.with_target(target - freed));
+                freed = freed.saturating_add(given_up);
             }
             // A part at a time, and all of it once if need be: a second look at
             // a page would find it unused only because the first one was just now.
@@ -297,7 +304,7 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
                 }
                 // SAFETY: `aspace` is a live identity-reachable root pinned by
                 // the `Arc`; the executor validates every range against it.
-                let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+                let report = unsafe { aspace.swap_out_reclaim_plan(&plan, ctx) };
                 freed = freed.saturating_add(report.swapped_pages);
             }
         }
@@ -314,12 +321,17 @@ impl TaskAnonReclaimer {
     /// unpartitioned) — they are cheap and not range-partitioned.
     fn reclaim_anon_partitioned(
         &self,
-        target_pages: usize,
+        ctx: &ReclaimCtx,
         partition: Option<(usize, usize)>,
     ) -> usize {
         use narf_memory::reclaim::plan_reclaim_ranges;
         use narf_scheduler::TaskId;
 
+        let target_pages = ctx.target_pages;
+        let scan = AnonScan {
+            by: ctx.flags,
+            ..AnonScan::ALL
+        };
         let mut freed = 0usize;
         for (tid, pid) in crate::task::snapshot_identities() {
             if freed >= target_pages {
@@ -352,7 +364,8 @@ impl TaskAnonReclaimer {
             // disposable. Linux reclaims lazyfree pages before swapping for
             // the same reason.
             if partition.is_none_or(|(worker, _)| worker == 0) {
-                freed = freed.saturating_add(aspace.discard_lazyfree_pages(remaining));
+                let given_up = aspace.discard_lazyfree_pages_for(&ctx.with_target(remaining));
+                freed = freed.saturating_add(given_up);
             }
             if freed >= target_pages {
                 break;
@@ -370,7 +383,8 @@ impl TaskAnonReclaimer {
                 Some((_, workers)) => remaining.saturating_mul(workers.max(1)),
                 None => remaining,
             };
-            aspace.collect_anon_reclaim_candidates(&mut candidates, collect);
+            let mut walk = AnonWalk::default();
+            aspace.collect_anon_reclaim_candidates_in(&mut candidates, collect, scan, &mut walk);
             if let Some((worker, workers)) = partition {
                 candidates.retain(|c| {
                     narf_memory::reclaim::kswapd_worker_owns_addr(c.base.as_u64(), worker, workers)
@@ -387,7 +401,7 @@ impl TaskAnonReclaimer {
             // `Arc`; the swap executor's per-page transition table keeps each
             // selected page owned by this space for the transaction even under
             // a concurrent fault on a sibling thread.
-            let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+            let report = unsafe { aspace.swap_out_reclaim_plan(&plan, ctx) };
             freed = freed.saturating_add(report.swapped_pages);
         }
         freed

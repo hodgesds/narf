@@ -1899,6 +1899,42 @@ pub unsafe fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
     Some(e.addr())
 }
 
+/// Whether no page of `[lo, hi)`, both page aligned, is mapped. An entry without a
+/// table is passed over as a whole, so a large empty range is cheap.
+///
+/// # Safety
+/// As [`translate`].
+pub unsafe fn range_is_unmapped(root: PhysAddr, lo: u64, hi: u64) -> bool {
+    let mut at = lo;
+    while at < hi {
+        let idx = WalkIndices::from_virt(VirtAddr::new(at));
+        let mut table = root;
+        let absent = 'walk: {
+            for (index, bytes) in [
+                (idx.l0, 1u64 << 39),
+                (idx.l1, 1 << 30),
+                (idx.l2, 1 << 21),
+                (idx.l3, 1 << 12),
+            ] {
+                // SAFETY: the root by the caller's contract, and below it a table that
+                // a valid entry of the one above names.
+                let entry = unsafe { &*table.kernel_ptr::<PageTable>() }.entries[index];
+                if !entry.is_valid() {
+                    break 'walk bytes;
+                }
+                if (entry.0 & 0b11) != 0b11 {
+                    // A block.
+                    return false;
+                }
+                table = entry.addr();
+            }
+            return false;
+        };
+        at = (at & !(absent - 1)).saturating_add(absent);
+    }
+    true
+}
+
 /// Flags of whichever descriptor actually maps `virt` — 1 GiB or 2 MiB block,
 /// or 4 KiB page — together with that leaf's size in bytes.
 ///

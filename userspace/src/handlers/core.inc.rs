@@ -16413,6 +16413,9 @@ pub(crate) fn vfork_parent_wait(ctx: &mut dyn TrapContext, child_pid: u64, paren
         // interruptible signal rule (see `UserTaskCtx::vfork_wait_child`).
         uc.vfork_wait_child
             .store(child_pid, core::sync::atomic::Ordering::Release);
+        // `wait_for_vfork_done`: it runs nothing until the child is done, so its
+        // cgroup need not wait for it to freeze.
+        crate::jobctl::enter_frozen(parent_task);
         loop {
             // Arm before inspecting the row: vfork_child_release removes the
             // row before waking us, so this closes the final check-to-sleep
@@ -16430,6 +16433,7 @@ pub(crate) fn vfork_parent_wait(ctx: &mut dyn TrapContext, child_pid: u64, paren
             }
             crate::user_task::own_stack_park();
         }
+        crate::jobctl::leave_frozen(parent_task, false);
         uc.vfork_wait_child
             .store(0, core::sync::atomic::Ordering::Release);
         uc.sleep_deadline_ns
@@ -20771,6 +20775,8 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     // The thread goes on as the leader, traced as it was, with its stops.
     crate::ptrace::exec_transfer(task_to_linux_tid_raw(task).unwrap_or(task), pid);
     crate::jobctl::exec_transfer(task, leader);
+    #[cfg(feature = "cgroup")]
+    narf_filesystem::cgroupfs::leader_replaced(pid);
     crate::perf_event::exec_transfer(task, leader);
     TRACED_THREAD_EXIT.lock().remove(&leader);
     // The leader's own exit(2) status is not the process's any more.
@@ -21707,7 +21713,15 @@ pub fn task_to_pid_raw(task_raw: u64) -> Option<u64> {
 /// TaskId, so a `CLONE_THREAD` sibling releases its OWN fd-table ref
 /// and job-control state; the shared fd table (one `Arc` per thread)
 /// frees when the last sibling detaches.
-fn on_thread_exit(_pid: u64, tid: u64) {
+fn on_thread_exit(pid: u64, tid: u64) {
+    // Before the others can be the last: a main thread that goes first leaves a process
+    // that its cgroup can freeze without it.
+    #[cfg(feature = "cgroup")]
+    if thread_group_live_count(pid) > 1 && pid_to_task_raw(pid) == Some(tid) {
+        narf_filesystem::cgroupfs::leader_exited(pid);
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = pid;
     // A task that ran its own exit gave its descriptor table up there
     // (`group_exec::finish_exit`). One that the executor dropped did not, and
     // has no stack to wait on a filesystem with.

@@ -676,6 +676,14 @@ impl DmaBuffer {
         self.cpu_mut_ptr::<u8>()
     }
 
+    /// The buffer is one of a graphics driver whose buffers are files in tmpfs on
+    /// Linux: its pages count as shared memory (`NR_SHMEM`) until it goes.
+    pub fn count_as_shmem(&self) {
+        if self.pool.is_none() {
+            narf_memory::frame::count_as_shmem(PhysFrame::new(self.phys), self.order);
+        }
+    }
+
     /// Whether this buffer came from a reserved coherent pool (mapped
     /// non-cacheable) rather than the buddy allocator's write-back RAM.
     #[inline]

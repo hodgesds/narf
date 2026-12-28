@@ -591,7 +591,7 @@ mod tests {
     kernel_test_in!("userspace", smoke_brk_shrink_failure_rolls_back_break);
 
     /// RLIMIT_DATA is checked on the byte-precise request before page-aligning
-    /// it; RLIMIT_AS charges VMA pages but excludes NARF's synthetic guard.
+    /// it; RLIMIT_AS charges VMA pages.
     fn smoke_brk_enforces_linux_data_and_as_limits() -> TestResult {
         let data_as = AddressSpace::empty();
         data_as.set_program_data_bytes(0x1800);
@@ -607,7 +607,6 @@ mod tests {
 
         let as_as = AddressSpace::empty();
         let ordinary = VirtAddr::new(AddressSpace::MMAP_CURSOR_BASE);
-        let guard = VirtAddr::new(AddressSpace::MMAP_CURSOR_BASE + 0x2000);
         if as_as
             .map_region(Region {
                 base: ordinary,
@@ -616,20 +615,12 @@ mod tests {
                 phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
             })
             .is_err()
-            || as_as
-                .map_region(Region {
-                    base: guard,
-                    len: 0x1000,
-                    perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-                    phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
-                })
-                .is_err()
         {
             return TestResult::Fail("RLIMIT_AS setup mapping failed");
         }
         let one_page = BRK_DEFAULT_BASE + 0x1000;
         if brk_core_limited(&as_as, one_page, u64::MAX, 0x2000, u64::MAX, true) != one_page {
-            return TestResult::Fail("synthetic guard was charged to RLIMIT_AS");
+            return TestResult::Fail("brk growth within RLIMIT_AS was refused");
         }
         if brk_core_limited(&as_as, one_page + 0x1000, u64::MAX, 0x2000, u64::MAX, true) != one_page
         {

@@ -23,8 +23,7 @@ use crate::{PhysAddr, VirtAddr};
 /// Pages looked at with the region lock held: one leaf page table, Linux's
 /// `PAGEMAP_WALK_SIZE`.
 const BATCH: usize = 512;
-/// Slots without a page that [`AddressSpace::next_populated`] passes over in
-/// one go, as it holds the region lock.
+/// Slots that a walk passes over in one go, as it holds the region lock.
 const SCAN: usize = 64 * BATCH;
 const PAGE: u64 = 4096;
 
@@ -63,6 +62,14 @@ impl PageView {
     pub fn is(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
+}
+
+/// A page that mlock(2) keeps in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockedPage {
+    pub frame: PhysAddr,
+    /// Another mapping may have the page too, and may be locked as well.
+    pub shared: bool,
 }
 
 /// What to write to `/proc/<pid>/clear_refs`, `enum clear_refs_types`.
@@ -275,6 +282,44 @@ impl AddressSpace {
             }
         }
         next
+    }
+
+    /// Put the pages from `at` on that are locked in memory here (`PG_mlocked`) into
+    /// `out`, which has room and does not grow. Where to go on, or `None` at the end.
+    pub fn locked_pages(&self, at: u64, out: &mut Vec<LockedPage>) -> Option<u64> {
+        let regions = self.regions.lock();
+        if regions.locked_bytes() == 0 {
+            return None;
+        }
+        let mut left = SCAN;
+        for region in regions.overlapping(at, Self::USER_HALF_END) {
+            let base = region.base.as_u64();
+            if left == 0 {
+                return Some(base);
+            }
+            left -= 1;
+            if !region.perms.contains(RegionPerms::LOCKED)
+                || region.perms.contains(RegionPerms::LOCK_EXEMPT)
+            {
+                continue;
+            }
+            let first = (at.saturating_sub(base) / PAGE) as usize;
+            for (index, phys) in region.phys.indexed_range(first, region.phys.len()) {
+                if left == 0 || out.len() == out.capacity() {
+                    return Some(base + index as u64 * PAGE);
+                }
+                left -= 1;
+                if phys.raw() != 0 {
+                    let shared = region.perms.contains(RegionPerms::SHARED)
+                        || crate::frame::cow::count(*phys) > 1;
+                    out.push(LockedPage {
+                        frame: *phys,
+                        shared,
+                    });
+                }
+            }
+        }
+        None
     }
 
     fn page_view_batch(&self, lo: u64, out: &mut [PageView]) {

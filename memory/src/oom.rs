@@ -452,12 +452,16 @@ fn enqueue_victim(mut victim: OomVictim) -> Option<u64> {
     // for the final task detach is event-driven and does not decrement it.
     victim.retries_left = REAP_MAX_RETRIES;
     let mut q = REAP_QUEUE.lock();
+    let known = (q.as_ref()).is_some_and(|queue| queue.iter().any(|v| v.tid == tid));
+    if !known {
+        crate::vmstat::count_event(crate::vmstat::VmEvent::OomKill, 1);
+    }
     if let Some(queue) = q.as_mut() {
         // Dedupe by tid so repeated pressure ticks don't stack the same
         // victim; drop silently if the bounded backlog is full (the victim's
         // own exit teardown still reclaims it). `push` stays within the
         // reserved capacity, so it never reallocates.
-        if !queue.iter().any(|v| v.tid == tid) && queue.len() < REAP_BACKLOG {
+        if !known && queue.len() < REAP_BACKLOG {
             queue.push_back(victim);
             REAP_PENDING.store(true, Ordering::Release);
         }

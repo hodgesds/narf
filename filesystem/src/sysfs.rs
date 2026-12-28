@@ -127,7 +127,6 @@ use narf_lib::readiness::Readiness;
 use narf_lib::smp;
 
 use crate::uevent::UeventAction;
-use crate::writeback::NodeStat;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
 
 // ── NUMA topology weak hooks ──────────────────────────────────────────
@@ -4551,7 +4550,7 @@ fn kstrtouint10(buf: &[u8]) -> Result<u32, crate::FsError> {
 }
 
 /// `lib/kstrtox.c::kstrtobool` — the first character (two for `on`/`of`).
-fn kstrtobool(buf: &[u8]) -> Result<bool, crate::FsError> {
+pub(crate) fn kstrtobool(buf: &[u8]) -> Result<bool, crate::FsError> {
     match buf.first() {
         Some(b'e' | b'E' | b'y' | b'Y' | b't' | b'T' | b'1') => Ok(true),
         Some(b'd' | b'D' | b'n' | b'N' | b'f' | b'F' | b'0') => Ok(false),
@@ -4777,10 +4776,13 @@ fn node_cpulist_string(node: u32) -> String {
 ///
 /// Per-node attributes:
 /// - `distance`  — space-separated SLIT row (`node_distance(n, j)`).
-/// - `meminfo`   — `Node N MemTotal/MemFree:` lines from the per-node
-///   buddy free counts.
+/// - `meminfo`   — how much memory the node has and what it is used for
+///   ([`crate::node_stat`]).
 /// - `numastat`  — Linux-compatible per-node placement events.
-/// - `vmstat`    — per-node free-page and placement counters.
+/// - `vmstat`    — the same and the placement counters, by the names of
+///   `/proc/vmstat`.
+/// - `reclaim`   — write a size to have that much memory reclaimed there
+///   ([`crate::proactive_reclaim`]).
 /// - `cpulist` / `cpumap` — the CPUs in this proximity domain.
 ///
 /// Linux ref: `drivers/base/node.c` (`register_node`,
@@ -4865,29 +4867,8 @@ fn populate_numa_node(node_dir: &Arc<Kobject>, node: u32) -> Arc<Kobject> {
 
     let node_idx = node as usize;
     crate::writeback::init_node_stats(node_idx);
-    let on_node = move |item: NodeStat| crate::writeback::node_page_state_on(Some(node_idx), item);
     kobject_add_attr(&kobj, "meminfo", move || {
-        let total_pages = narf_memory::node_total(node_idx);
-        let free_pages = narf_memory::node_free(node_idx).min(total_pages);
-        let used_pages = total_pages.saturating_sub(free_pages);
-        format!(
-            "Node {n} MemTotal:       {tot} kB\n\
-             Node {n} MemFree:        {free} kB\n\
-             Node {n} MemUsed:        {used} kB\n\
-             Node {n} Inactive(file): {file} kB\n\
-             Node {n} Dirty:          {dirty} kB\n\
-             Node {n} Writeback:      {writeback} kB\n\
-             Node {n} FilePages:      {file} kB\n\
-             Node {n} Mapped:         {mapped} kB\n",
-            n = node_idx,
-            file = on_node(NodeStat::FilePages) * 4,
-            dirty = on_node(NodeStat::FileDirty) * 4,
-            writeback = on_node(NodeStat::Writeback) * 4,
-            mapped = on_node(NodeStat::FileMapped) * 4,
-            tot = (total_pages as u64) * 4,
-            free = (free_pages as u64) * 4,
-            used = (used_pages as u64) * 4,
-        )
+        crate::node_stat::node_meminfo(node_idx)
     });
 
     kobject_add_attr(&kobj, "numastat", move || {
@@ -4904,36 +4885,10 @@ fn populate_numa_node(node_dir: &Arc<Kobject>, node: u32) -> Arc<Kobject> {
     });
 
     kobject_add_attr(&kobj, "vmstat", move || {
-        let v = narf_memory::numa_node_stats(node_idx);
-        format!(
-            "nr_free_pages {}\n\
-             numa_hit {}\n\
-             numa_miss {}\n\
-             numa_foreign {}\n\
-             numa_interleave {}\n\
-             numa_local {}\n\
-             numa_other {}\n\
-             nr_mapped {}\n\
-             nr_file_pages {}\n\
-             nr_dirty {}\n\
-             nr_writeback {}\n\
-             nr_dirtied {}\n\
-             nr_written {}\n",
-            narf_memory::node_free(node_idx),
-            v.numa_hit,
-            v.numa_miss,
-            v.numa_foreign,
-            v.interleave_hit,
-            v.local_node,
-            v.other_node,
-            on_node(NodeStat::FileMapped),
-            on_node(NodeStat::FilePages),
-            on_node(NodeStat::FileDirty),
-            on_node(NodeStat::Writeback),
-            on_node(NodeStat::Dirtied),
-            on_node(NodeStat::Written),
-        )
+        crate::node_stat::node_vmstat(node_idx)
     });
+
+    crate::proactive_reclaim::register_node(&kobj, node_idx);
 
     kobject_add_attr(&kobj, "cpulist", move || node_cpulist_string(node));
     kobject_add_attr(&kobj, "cpumap", move || node_cpumap_string(node));

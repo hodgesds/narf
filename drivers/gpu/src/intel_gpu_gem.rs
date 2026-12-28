@@ -57,6 +57,8 @@ struct GemBacking {
     suspend_backup: Option<SuspendBackup>,
     /// `size` is charged to the system-memory LIVE_BYTES bound.
     charged: bool,
+    /// What `frames` count in `vm_committed_as` ([`Placement::Shmem`]).
+    commit: narf_memory::commit::Committed,
 }
 
 /// A pinned VRAM object's saved contents (`xe_bo_evict_pinned`): the data
@@ -210,6 +212,9 @@ struct PrimeState {
 pub(crate) enum Placement<'a> {
     /// Write-back system pages.
     System,
+    /// The same as a `shmem` object of i915 has them: they count in `vm_committed_as`
+    /// from when the object gets them until they go (its file has `VM_NORESERVE`).
+    Shmem,
     /// System pages every kernel alias maps write-combining.
     SystemWc,
     /// Zeroed VRAM, tried first; `true` permits write-back system memory when
@@ -317,6 +322,7 @@ impl GemObject {
                 foreign_generation: 0,
                 suspend_backup: None,
                 charged: true,
+                commit: narf_memory::commit::Committed::new(),
             }),
             storage: AtomicU8::new(STORAGE_SYSTEM),
             vram_page_sz: AtomicU64::new(PAGE),
@@ -583,7 +589,7 @@ impl GemObject {
         {
             return 0;
         }
-        let (frames, charged) = {
+        let (frames, charged, commit) = {
             let mut backing = self.backing.lock();
             if backing.vram.is_some()
                 || !backing.foreign.is_empty()
@@ -597,11 +603,14 @@ impl GemObject {
             // WILLNEED must not report retained over freed storage.
             self.purgeable.store(2, Ordering::Release);
             let charged = core::mem::replace(&mut backing.charged, false);
-            (core::mem::take(&mut backing.frames), charged)
+            // i915_gem_object_truncate: the pages leave the shmem file.
+            let commit = core::mem::take(&mut backing.commit);
+            (core::mem::take(&mut backing.frames), charged, commit)
         };
         for frame in frames {
             free_frame(frame);
         }
+        drop(commit);
         if charged {
             LIVE_BYTES.fetch_sub(self.size, Ordering::AcqRel);
         }
@@ -2131,7 +2140,7 @@ impl GemState {
         // against the reclaimed charge. (The per-open capacity bound
         // above no longer gates admission, so the charge bound is the
         // pressure signal that remains.)
-        if matches!(placement, Placement::System | Placement::SystemWc)
+        if !matches!(placement, Placement::Vram(..))
             && LIVE_BYTES
                 .load(Ordering::Acquire)
                 .checked_add(size)
@@ -2157,7 +2166,13 @@ impl GemState {
                     Err(error) => return Err(error),
                 }
             }
-            Placement::System | Placement::SystemWc => None,
+            Placement::System | Placement::Shmem | Placement::SystemWc => None,
+        };
+        // shmem_sg_alloc_table answers ENOMEM for the ENOSPC of a shmem file.
+        let commit = match placement {
+            Placement::Shmem => narf_memory::commit::Committed::of_shared_pages(size / PAGE)
+                .map_err(|_| FsError::OutOfMemory)?,
+            _ => narf_memory::commit::Committed::new(),
         };
         let mut track_pool = None;
         let mut object = match (local, placement) {
@@ -2181,6 +2196,15 @@ impl GemState {
             (None, _) => GemObject::allocate(size, offset)?,
         };
         object.vm_owner = owner;
+        {
+            let mut backing = object.backing.lock();
+            if matches!(placement, Placement::Shmem) {
+                for frame in backing.frames.iter() {
+                    narf_memory::frame::count_as_shmem(*frame, 0);
+                }
+            }
+            backing.commit = commit;
+        }
         if let Some(p) = pat {
             object.pat_index = Some(p);
         }
@@ -2899,6 +2923,59 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_gem",
         smoke_purgeable_shrinker_reclaims_dontneed
+    );
+
+    /// The pages of an i915 object count in `vm_committed_as` and as shared memory, as
+    /// those of its shmem file, until they are purged or the object goes; those of TTM
+    /// do not.
+    fn smoke_shmem_object_counts_as_committed() -> TestResult {
+        use narf_memory::commit::memory_committed;
+        use narf_memory::vmstat::{node_pages, NodeItem};
+        /// More than the shared memory of others may change by meanwhile.
+        const PAGES: u64 = 512;
+        let gem = GemState::new();
+        let shmem = node_pages(None, NodeItem::Shmem);
+        let large = gem
+            .create_placed(PAGES * PAGE, None, Placement::Shmem, |_, _| Ok(()))
+            .unwrap();
+        let grown = node_pages(None, NodeItem::Shmem).saturating_sub(shmem);
+        gem.close(large).unwrap();
+        let left = node_pages(None, NodeItem::Shmem).saturating_sub(shmem);
+        if grown < PAGES / 2 || left > PAGES / 2 {
+            return TestResult::Fail("a shmem object does not count as shared memory");
+        }
+        let before = memory_committed();
+        let make = |placement| {
+            gem.create_placed(3 * PAGE, None, placement, |_, _| Ok(()))
+                .unwrap()
+        };
+        let plain = make(Placement::System);
+        if memory_committed() != before {
+            return TestResult::Fail("pages that are of no shmem file count");
+        }
+        let (first, second) = (make(Placement::Shmem), make(Placement::Shmem));
+        if memory_committed() != before + 6 {
+            return TestResult::Fail("the pages of a shmem object do not count");
+        }
+        assert!(gem.object(first).unwrap().madvise_purgeable(true));
+        {
+            let mut handles = gem.handles.lock();
+            assert_eq!(GemState::shrink_purgeable_locked(&mut handles), 3 * PAGE);
+        }
+        if memory_committed() != before + 3 {
+            return TestResult::Fail("purged pages count");
+        }
+        for handle in [plain, first, second] {
+            gem.close(handle).unwrap();
+        }
+        if memory_committed() != before {
+            return TestResult::Fail("the pages of a closed object count");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_gem",
+        smoke_shmem_object_counts_as_committed
     );
 
     /// A purged object keeps its handle and size and has no pages: CPU

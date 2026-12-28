@@ -482,9 +482,6 @@ fn mremap_core_limited(
                         EFAULT
                     });
                 }
-                if source_perms.contains(RegionPerms::STACK_SEGMENT) {
-                    return Err(EFAULT);
-                }
                 split_refusal(as_ref, old_addr, old_len, new_len, flags, new_addr)?;
                 if new_addr < super::handler_sys_mmap::user_fixed_floor(as_ref) {
                     return Err(EPERM);
@@ -654,9 +651,6 @@ fn mremap_core_limited(
                 } else {
                     EFAULT
                 });
-            }
-            if source_perms.contains(RegionPerms::STACK_SEGMENT) {
-                return Err(EFAULT);
             }
             split_refusal(as_ref, old_addr, old_len, new_len, flags, 0)?;
             if source_shared {
@@ -1279,43 +1273,52 @@ mod tests {
     }
     kernel_test_in!("userspace", smoke_mremap_maymove_at_user_ceiling_relocates);
 
-    fn smoke_mremap_stack_rejection_preserves_guard() -> TestResult {
-        const GUARD: u64 = AddressSpace::MMAP_CURSOR_BASE + 0x40_0000;
-        const STACK: u64 = GUARD + 0x1000;
+    /// A stack is moved as other anonymous memory, and a part of it has no room to
+    /// grow in place. By that a C library finds out how large the stack is that the
+    /// program was started with: it asks for each page of it, downwards, until there
+    /// is none.
+    fn smoke_mremap_of_a_stack() -> TestResult {
+        const STACK: u64 = AddressSpace::MMAP_CURSOR_BASE + 0x40_0000;
+        const PAGE: u64 = 0x1000;
         let aspace = AddressSpace::empty();
         if aspace
             .map_region(Region {
-                base: VirtAddr::new(GUARD),
-                len: 0x1000,
-                perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-                phys: alloc::vec![PhysAddr::new(0)].into(),
+                base: VirtAddr::new(STACK),
+                len: 4 * PAGE,
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT,
+                phys: alloc::vec![PhysAddr::new(0); 4].into(),
             })
             .is_err()
-            || aspace
-                .map_region(Region {
-                    base: VirtAddr::new(STACK),
-                    len: 0x1000,
-                    perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT,
-                    phys: alloc::vec![PhysAddr::new(0)].into(),
-                })
-                .is_err()
         {
             return TestResult::Fail("stack mremap setup failed");
         }
-        if mremap_core(&aspace, STACK, 0x1000, 0x2000, MREMAP_MAYMOVE, 0) == Err(EFAULT)
-            && aspace
-                .lookup(VirtAddr::new(GUARD))
-                .is_some_and(|region| region.perms.contains(RegionPerms::STACK_GUARD))
-            && aspace.lookup(VirtAddr::new(STACK)).is_some_and(|region| {
-                region.len == 0x1000 && region.perms.contains(RegionPerms::STACK_SEGMENT)
-            })
+        let grow = |at| mremap_core(&aspace, at, PAGE, 2 * PAGE, 0, 0);
+        if (0..3).any(|page| grow(STACK + page * PAGE) != Err(ENOMEM))
+            || grow(STACK - PAGE) != Err(EFAULT)
         {
-            TestResult::Pass
-        } else {
-            TestResult::Fail("unsupported stack remap changed the stack/guard pair")
+            return TestResult::Fail("a program cannot find out the size of its stack");
         }
+        let at = STACK + PAGE;
+        let Ok(moved) = mremap_core(&aspace, at, PAGE, 2 * PAGE, MREMAP_MAYMOVE, 0) else {
+            return TestResult::Fail("a part of a stack could not be moved");
+        };
+        let is_stack = |base, pages| {
+            aspace.lookup(VirtAddr::new(base)).is_some_and(|region| {
+                region.base.as_u64() == base
+                    && region.len == pages * PAGE
+                    && region.perms.contains(RegionPerms::STACK_SEGMENT)
+            })
+        };
+        if aspace.lookup(VirtAddr::new(at)).is_some()
+            || !is_stack(moved, 2)
+            || !is_stack(STACK, 1)
+            || !is_stack(at + PAGE, 2)
+        {
+            return TestResult::Fail("moving a part of a stack left the wrong mappings");
+        }
+        TestResult::Pass
     }
-    kernel_test_in!("userspace", smoke_mremap_stack_rejection_preserves_guard);
+    kernel_test_in!("userspace", smoke_mremap_of_a_stack);
 
     fn smoke_mremap_dontunmap_moves_backing_and_lazies_source() -> TestResult {
         const SOURCE: u64 = AddressSpace::MMAP_CURSOR_BASE;

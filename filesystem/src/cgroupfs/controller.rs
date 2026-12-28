@@ -116,14 +116,33 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
     /// member of this level, can be reached now and has not run yet.
     fn post_fork(&self, _tid: u64) {}
 
-    /// A fork was refused, by this level (`here`) or by one below it.
-    fn fork_refused(&self, _here: bool) {}
+    /// A fork was refused, by this level (`here`) or by one below it. Returns the files
+    /// that say something new now.
+    fn fork_refused(&self, _here: bool) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// A fork from this level, or from one below it that does not have the controller,
+    /// was refused by some level. Returns whether that is to be logged.
+    fn fork_failed(&self) -> bool {
+        false
+    }
 
     /// Commit: a process joined this cgroup level. Charge counters here.
     fn on_attach(&self, _pid: u64) {}
 
     /// A process left this cgroup level. Uncharge counters here.
     fn on_detach(&self, _pid: u64) {}
+
+    /// Whether a process that exits is counted here until it is reaped, and hears of
+    /// [`Self::on_release`] then in place of [`Self::on_detach`].
+    fn counts_zombies(&self) -> bool {
+        false
+    }
+
+    /// Linux `cgroup_subsys::release`: a process that was counted here when it exited
+    /// was reaped. The controller may have been turned off for this level since.
+    fn on_release(&self, _pid: u64) {}
 
     /// The controller was turned on for this level, which is new, and the task
     /// `id` is in it: `cgroup_update_dfl_csses` moves the tasks over. The levels
