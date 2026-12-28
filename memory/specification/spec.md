@@ -3217,13 +3217,18 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `frame::alloc_pages_gfp` / `try_alloc_pages_atomic[_zoned]`.
   Atomic guarantees: no sleeping, reclaim, compaction, writeback,
   deferred-drain waits, shootdown waits, or lock acquisition that can
-  spin on a holder the caller interrupted — per-CPU magazines,
-  central/domain lists under try-locks, and pre-grown reserves only,
-  all bounded work. Reserves (sleepable allocations may not draw
+  spin without a bound on a holder the caller interrupted — per-CPU
+  magazines, central/domain lists and the buddy under bounded
+  try-locks, and pre-grown reserves, all bounded work. A shared class
+  whose central list is empty takes one page from the buddy, and a
+  shared large request whose reserve is empty one block (Linux
+  `GFP_ATOMIC`), so a lock holder is served before the first
+  maintenance drain too. Reserves (sleepable allocations may not draw
   them; maintenance drain refills in sleepable context): one page per
   `(domain, class)` plus one pre-mapped large block per order 1..=3
   per own-slab domain (charged to that domain, carved/popped under
-  owner rights), one central page per shared size class, and shared
+  owner rights; its pages must be mapped, so an atomic caller gets no
+  more than these), one central page per shared size class, and shared
   large blocks orders 1..=4 counts [4,2,1,1]; frame allocations draw
   the atomic watermark headroom under a zone try-lock. Exhaustion is
   a fallible `None`/`NoMemory`; an infallible `Box`/`Vec` panics only
