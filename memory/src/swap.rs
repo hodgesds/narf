@@ -2328,6 +2328,7 @@ pub(crate) unsafe fn swap_out_shared_owned(
     #[cfg(feature = "kernel-test")]
     run_after_swap_commit();
 
+    count_event(VmEvent::Nrswpout, 1);
     if let Err(error) = backend.write_batch(&slot, &[phys]) {
         restore(0..owners.len());
         release_slots(swap_type, &slot);
@@ -2347,6 +2348,10 @@ pub(crate) unsafe fn swap_out_shared_owned(
             restore(index..index + 1);
             swap_discard_batch_noalloc(&mut [entry], &mut [SwapSlot::NONE]);
         }
+    }
+    if gone != 0 {
+        // Before the frame can be somebody else's.
+        count_node_event(node_for_phys(phys.raw()), VmEvent::VmscanWrite, 1);
     }
     for _ in 0..gone {
         crate::frame::free_frame(crate::frame::PhysFrame::new(phys));

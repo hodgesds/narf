@@ -361,9 +361,10 @@ fn unused(
     tally: &mut ReclaimTally,
 ) -> bool {
     tally.scanned(phys, 1);
-    let mut unused = true;
+    let mut accessed = Some(false);
     for (space, va) in pages {
-        unused &= scan.takes(space.shared_page_used(*va));
+        let here = space.shared_page_used(*va);
+        accessed = accessed.zip(here).map(|(before, here)| before | here);
     }
-    unused
+    scan.takes(phys, accessed)
 }
