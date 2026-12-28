@@ -158,15 +158,15 @@ impl Drop for LifetimeRig {
         REPLACE_ON_EVENT.store(0, Ordering::Release);
     }
 }
-fn register(case: u8, ready: bool) -> (Arc<HeldSme>, u32) {
-    let iface = Arc::new(HeldSme::new(case, ready));
+fn register(case: u8, ready: bool) -> (narf_lib::tcb_arena::TcbArc<HeldSme>, u32) {
+    let iface = narf_lib::tcb_arena::TcbArc::new(HeldSme::new(case, ready));
     narf_net::iface::register(NAME, SME_MAC, |_, _| Ok(()));
     narf_net::iface::set_link_state(NAME, true);
     crate::registry::register(iface.clone());
     let index = narf_net::netlink_route::ifindex_for_name(NAME).unwrap();
     (iface, index)
 }
-fn replacement(case: u8) -> (Arc<HeldSme>, u32) {
+fn replacement(case: u8) -> (narf_lib::tcb_arena::TcbArc<HeldSme>, u32) {
     narf_net::iface::unregister(NAME);
     let (iface, index) = register(case, true);
     station::set_owner_for_link(NAME, 0, index, REPLACEMENT_OWNER, Some(SME_MAC)).unwrap();

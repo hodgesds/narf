@@ -814,7 +814,7 @@ fn smoke_mvm_scheduled_cache_callback_is_linearized_with_native_uid_retirement()
             false,
         )?;
         control.start()?;
-        let weak = Arc::downgrade(&control.h().device);
+        let weak = TcbArc::downgrade(&control.h().device);
         let audit = Arc::new(super::super::super::scheduled_epoch::Audit::new(
             control.h().device.scan_generation.clone(),
             move || weak.upgrade().is_some_and(|d| d.state.try_lock().is_some()),

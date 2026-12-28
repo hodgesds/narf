@@ -1782,11 +1782,11 @@ pub(crate) fn smoke_rtl8188ee_native_watchdog_runs_as_delayed_work() -> TestResu
         }
         done(h)
     };
-    let weak = Arc::weak_count(&h.device);
+    let weak = TcbArc::weak_count(&h.device);
     // A one-jiffy period so the test does not wait out RTL_WATCH_DOG_TIME;
     // the station's own 2 s gate still holds until the clock advances.
     crate::watchdog_work::start_jiffies(&h.device, 1);
-    if Arc::weak_count(&h.device) != weak + 1 {
+    if TcbArc::weak_count(&h.device) != weak + 1 {
         return TestResult::Fail("the watchdog work does not hold the device weakly");
     }
     let mut phy = [0u8; 28];
@@ -1824,7 +1824,7 @@ pub(crate) fn smoke_rtl8188ee_native_watchdog_runs_as_delayed_work() -> TestResu
     if !complete(h.device.remove()) {
         return TestResult::Fail("EE removal did not reclaim DMA");
     }
-    if !wait(&h, &|h| Arc::weak_count(&h.device) == weak) {
+    if !wait(&h, &|h| TcbArc::weak_count(&h.device) == weak) {
         return TestResult::Fail("the watchdog work outlived rtl_pci_remove");
     }
     TestResult::Pass

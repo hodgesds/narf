@@ -75,7 +75,7 @@ fn send_in(command: u8, attrs: &[u8], context: RequestContext<'_>) -> i32 {
 fn check() -> Result<(), &'static str> {
     register();
     const MON_NAME: &str = "wlan-monitor-control";
-    let monitor = Arc::new(MonitorIface {
+    let monitor = narf_lib::tcb_arena::TcbArc::new(MonitorIface {
         base: InterfaceStub {
             name: MON_NAME,
             rx: IrqSafeSpinLock::new(None),

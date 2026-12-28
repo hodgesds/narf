@@ -560,7 +560,7 @@ fn final_policy_boundaries() -> Result<(), &'static str> {
         }
         let hit = Arc::new(AtomicBool::new(false));
         let unlocked = Arc::new(AtomicBool::new(true));
-        let weak = Arc::downgrade(&h.device);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&h.device);
         let seen = hit.clone();
         let free = unlocked.clone();
         *h.device.receive_hook.lock() = Some(Arc::new(move |at| {

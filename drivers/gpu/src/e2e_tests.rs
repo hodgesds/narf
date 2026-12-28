@@ -1263,7 +1263,7 @@ fn smoke_drm_render_node_device_link_matches_card() -> TestResult {
     };
     if !drm_dir
         .get_child(&names.render)
-        .is_some_and(|node| alloc::sync::Arc::ptr_eq(&node, &render))
+        .is_some_and(|node| narf_lib::tcb_arena::TcbArc::ptr_eq(&node, &render))
     {
         return TestResult::Fail("device/drm/ does not list the render minor");
     }

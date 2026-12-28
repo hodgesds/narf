@@ -797,7 +797,7 @@ fn smoke_sc_scheduled_cache_callback_is_linearized_with_native_uid_retirement() 
     check(|| {
         let control = Control::new(configured(false))?;
         control.start()?;
-        let weak = Arc::downgrade(control.device());
+        let weak = TcbArc::downgrade(control.device());
         let audit = Arc::new(super::super::super::scheduled_epoch::Audit::new(
             control.device().scan_generation.clone(),
             move || weak.upgrade().is_some_and(|d| d.state.try_lock().is_some()),
@@ -922,7 +922,7 @@ fn smoke_sc_scheduled_forced_transport_stop_retires_held_passive_publication() -
                 .is_err(),
             "forced transport stop left old private scan epoch current",
         )?;
-        let weak = Arc::downgrade(control.device());
+        let weak = TcbArc::downgrade(control.device());
         let audit = Arc::new(super::super::super::scheduled_epoch::Audit::new(
             control.device().scan_generation.clone(),
             move || weak.upgrade().is_some_and(|d| d.state.try_lock().is_some()),

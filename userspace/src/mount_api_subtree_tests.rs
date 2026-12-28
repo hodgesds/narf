@@ -230,7 +230,7 @@ fn smoke_detached_absolute_link_uses_caller_root() -> TestResult {
         {
             return Err("absolute link used detached root instead of caller root");
         }
-        if !(selected.active.as_ref()).is_some_and(|active| Arc::ptr_eq(active, &mounted)) {
+        if !(selected.active.as_ref()).is_some_and(|active| TcbArc::ptr_eq(active, &mounted)) {
             return Err("a copy made through an absolute link does not keep its superblock");
         }
         let link = base
