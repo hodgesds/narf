@@ -52,9 +52,12 @@ fn uhd() -> Timing {
         v_sync_positive: true,
     }
 }
+/// The registers of a DSC, and a picture parameter set.
+type Compressed = (Vec<(u64, u32)>, [u8; 128]);
+
 /// The registers of a DSC for a 4K stream, and the whole picture's parameter
 /// set.
-fn compressed(odm: bool) -> Option<(Vec<(u64, u32)>, [u8; 128])> {
+fn compressed(odm: bool) -> Option<Compressed> {
     let config = DscConfig {
         slices_h: 4,
         slices_v: 20,
