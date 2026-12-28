@@ -87,7 +87,7 @@ fn protect(addr: u64, pages: u64, prot: u64) -> Option<i64> {
 /// Puts `vm.overcommit_*` back.
 struct Overcommit {
     mode: u8,
-    ratio: u64,
+    ratio: i32,
     kbytes: u64,
 }
 

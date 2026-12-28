@@ -14,7 +14,7 @@
 //! The count is kept in batches for each CPU, like Linux's `percpu_counter`: a
 //! mapping made or removed touches a shared cache line only now and then.
 
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::OnceLock;
@@ -32,7 +32,7 @@ static COMMITTED: AtomicI64 = AtomicI64::new(0);
 static CPU_COMMITTED: [CpuCell; MAX_CPUS] = [const { CpuCell(AtomicI64::new(0)) }; MAX_CPUS];
 
 /// `sysctl_overcommit_ratio`, in hundredths.
-static RATIO: AtomicU64 = AtomicU64::new(50);
+static RATIO: AtomicI32 = AtomicI32::new(50);
 /// `sysctl_overcommit_kbytes`; 0 uses the ratio.
 static KBYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -42,12 +42,13 @@ static ADMIN_RESERVE: AtomicU64 = AtomicU64::new(UNSET);
 static USER_RESERVE: AtomicU64 = AtomicU64::new(UNSET);
 
 /// `vm.overcommit_ratio`.
-pub fn overcommit_ratio() -> u64 {
+pub fn overcommit_ratio() -> i32 {
     RATIO.load(Ordering::Relaxed)
 }
 
-/// `overcommit_ratio_handler`: the ratio counts from now on.
-pub fn set_overcommit_ratio(percent: u64) {
+/// `overcommit_ratio_handler`: the ratio counts from now on. It can be any int
+/// (`proc_dointvec`).
+pub fn set_overcommit_ratio(percent: i32) {
     RATIO.store(percent, Ordering::Relaxed);
     KBYTES.store(0, Ordering::Relaxed);
 }
@@ -206,7 +207,8 @@ pub fn commit_limit() -> u64 {
         0 => {
             let huge = crate::hugetlb::hugetlb_total_bytes() / crate::PAGE_SIZE;
             let ram = (crate::frame::managed_pages()).saturating_sub(huge);
-            (u128::from(ram) * u128::from(overcommit_ratio()) / 100) as u64
+            // An int among unsigned longs: one below 0 is no limit in effect.
+            ram.wrapping_mul(i64::from(overcommit_ratio()) as u64) / 100
         }
         kbytes => kbytes >> KB_SHIFT,
     };
@@ -484,7 +486,7 @@ pub(crate) mod tests {
     /// Puts the settings of `vm.overcommit_*` back.
     pub(crate) struct Settings {
         mode: OvercommitMode,
-        ratio: u64,
+        ratio: i32,
         kbytes: u64,
     }
 
@@ -759,6 +761,14 @@ pub(crate) mod tests {
         let half = crate::frame::managed_pages().saturating_sub(huge) / 2;
         if commit_limit() != half + swap || overcommit_kbytes() != 0 {
             return TestResult::Fail("the limit is not half of the memory and swap");
+        }
+        // More than there can be, and no less than that for a task without rights.
+        set_overcommit_ratio(-1);
+        if overcommit_ratio() != -1
+            || commit_limit() < (i64::MAX / 100) as u64
+            || commit_limit() > i64::MAX as u64
+        {
+            return TestResult::Fail("a ratio below 0 does not lift the limit");
         }
         TestResult::Pass
     }
