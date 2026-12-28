@@ -14,6 +14,7 @@
 //! use only FRAMES (and a retire, backing frames -> FRAMES). No registry lock
 //! spans a VM call, user callback, GPU operation or await.
 use super::*;
+use crate::tcb_map::make_room;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -42,6 +43,22 @@ static BACKINGS: IrqSafeSpinLock<
     narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbWeak<CpuBacking>>,
 > = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
+/// Drop the rows of `backing` whose frame `stale` names, none of which any
+/// alias uses.
+fn remove_rows(
+    frames: &mut FrameOwners,
+    backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>,
+    stale: impl Fn(u64) -> bool,
+) {
+    frames.retain(|&phys, (owner, count)| {
+        if !narf_lib::tcb_arena::TcbArc::ptr_eq(owner, backing) || !stale(phys) {
+            return true;
+        }
+        assert_eq!(*count, 0, "CPU alias census did not move every alias");
+        false
+    });
+}
+
 fn retire(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) {
     if backing.owners.load(Ordering::Acquire) != 0 || backing.moving.load(Ordering::Acquire) {
         return;
@@ -60,13 +77,9 @@ fn retire(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) {
         return;
     }
     backing.retired.store(true, Ordering::Release);
-    for phys in keys.iter() {
-        let (owner, count) = frames.remove(phys).expect("registered Intel CPU frame");
-        assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&owner, backing) && count == 0);
-        // The argument's Arc retains this backing/object while row Arcs are
-        // removed. Final BO/backing destruction occurs outside FRAMES.
-        drop(owner);
-    }
+    // The argument's Arc retains this backing/object while row Arcs are
+    // removed. Final BO/backing destruction occurs outside FRAMES.
+    remove_rows(&mut frames, backing, |_| true);
 }
 impl Drop for CpuMap {
     fn drop(&mut self) {
@@ -180,12 +193,71 @@ pub(crate) fn retire_object(
         return Err(FsError::Busy);
     }
     backing.retired.store(true, Ordering::Release);
-    for phys in keys.iter() {
-        let (owner, count) = frames.remove(phys).expect("registered Intel CPU frame");
-        assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&owner, &backing) && count == 0);
-        drop(owner);
-    }
+    remove_rows(&mut frames, &backing, |_| true);
     Ok(())
+}
+
+/// A backing's key list for the frames `whole`.
+fn key_list(whole: &[u64]) -> Result<narf_lib::tcb_arena::TcbVec<u64>, FsError> {
+    let mut keys = narf_lib::tcb_arena::TcbVec::new();
+    keys.try_reserve_exact(whole.len())
+        .map_err(|()| FsError::OutOfMemory)?;
+    keys.extend_from_slice(whole);
+    Ok(keys)
+}
+
+/// Count a new CPU mapping of `object`, whose frames are `whole`: on its live
+/// backing, or else on `fresh`. `None` when the backing retired or another
+/// mapping took the room made for this one; the caller starts again.
+fn register(
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    whole: &[u64],
+    fresh: &narf_lib::tcb_arena::TcbArc<CpuBacking>,
+) -> Result<Option<narf_lib::tcb_arena::TcbArc<CpuBacking>>, FsError> {
+    let mut index = BACKINGS.lock();
+    index.retain(|weak| weak.strong_count() != 0);
+    let existing = index.iter().filter_map(|weak| weak.upgrade()).find(|b| {
+        narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object) && !b.retired.load(Ordering::Acquire)
+    });
+    let backing = match existing {
+        Some(backing) => backing,
+        None => {
+            if index.try_reserve(1).is_err() {
+                return Ok(None);
+            }
+            index.push(narf_lib::tcb_arena::TcbArc::downgrade(fresh));
+            fresh.clone()
+        }
+    };
+    let keys = backing.frames.lock();
+    let mut registry = FRAMES.lock();
+    if backing.retired.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    // A relocation in flight would publish the old frames.
+    if backing.moving.load(Ordering::Acquire) || keys.as_slice() != whole {
+        return Err(FsError::Busy);
+    }
+    // All of a backing's rows come and go together.
+    let mut missing = false;
+    for phys in whole {
+        match registry.get(phys) {
+            None => missing = true,
+            Some((owner, _)) if narf_lib::tcb_arena::TcbArc::ptr_eq(owner, &backing) => {}
+            Some(_) => return Err(FsError::Busy),
+        }
+    }
+    if missing {
+        let rows = whole.iter().map(|&phys| (phys, (backing.clone(), 0)));
+        if registry.insert_run(rows).is_err() {
+            return Ok(None);
+        }
+    }
+    backing.owners.fetch_add(1, Ordering::AcqRel);
+    backing.pending.fetch_add(1, Ordering::AcqRel);
+    drop(registry);
+    drop(keys);
+    Ok(Some(backing))
 }
 
 pub(super) fn backing(
@@ -207,57 +279,22 @@ pub(super) fn backing(
     }
     let whole = object.cpu_frames(0, object.size as usize)?;
     narf_filesystem::mmap_relocation::register_alias_hooks(retain_cpu_frame, release_cpu_frame)?;
-    let mut index = BACKINGS.lock();
-    index.retain(|weak| weak.strong_count() != 0);
     let backing = loop {
-        let existing = index.iter().filter_map(|weak| weak.upgrade()).find(|b| {
-            narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, &object)
-                && !b.retired.load(Ordering::Acquire)
+        // As long as the object: built before any lock is taken.
+        let fresh = narf_lib::tcb_arena::TcbArc::new(CpuBacking {
+            object: object.clone(),
+            frames: IrqSafeSpinLock::new(key_list(&whole)?),
+            owners: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
+            moving: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
-        let backing = match existing {
-            Some(backing) => backing,
-            None => {
-                let keys: narf_lib::tcb_arena::TcbVec<u64> = whole.iter().copied().collect();
-                let backing = narf_lib::tcb_arena::TcbArc::new(CpuBacking {
-                    object: object.clone(),
-                    frames: IrqSafeSpinLock::new(keys),
-                    owners: AtomicUsize::new(0),
-                    pending: AtomicUsize::new(0),
-                    moving: AtomicBool::new(false),
-                    retired: AtomicBool::new(false),
-                });
-                index.push(narf_lib::tcb_arena::TcbArc::downgrade(&backing));
-                backing
-            }
-        };
-        let keys = backing.frames.lock();
-        let mut registry = FRAMES.lock();
-        if backing.retired.load(Ordering::Acquire) {
-            continue;
+        make_room(&FRAMES, whole.len()).map_err(|()| FsError::OutOfMemory)?;
+        make_room(&BACKINGS, 1).map_err(|()| FsError::OutOfMemory)?;
+        if let Some(backing) = register(&object, &whole, &fresh)? {
+            break backing;
         }
-        // A relocation in flight would publish the old frames.
-        if backing.moving.load(Ordering::Acquire)
-            || keys.as_slice() != whole.as_slice()
-            || whole.iter().any(|phys| {
-                registry
-                    .get(phys)
-                    .is_some_and(|(owner, _)| !narf_lib::tcb_arena::TcbArc::ptr_eq(owner, &backing))
-            })
-        {
-            return Err(FsError::Busy);
-        }
-        for &phys in &whole {
-            if !registry.contains_key(&phys) {
-                registry.insert(phys, (backing.clone(), 0));
-            }
-        }
-        backing.owners.fetch_add(1, Ordering::AcqRel);
-        backing.pending.fetch_add(1, Ordering::AcqRel);
-        drop(registry);
-        drop(keys);
-        break backing;
     };
-    drop(index);
     let memory_type = if object.is_vram() || object.is_wc() {
         narf_memory::MemoryType::WriteCombining
     } else {
@@ -322,13 +359,11 @@ pub(crate) fn relocate(
     if current.len() != new.len() {
         return Err(FsError::InvalidData);
     }
-    // Everything the settle step stores is allocated here.
-    let next: narf_lib::tcb_arena::TcbVec<u64> = new.iter().copied().collect();
-    let mut retired = Vec::new();
-    retired
-        .try_reserve_exact(new.len())
-        .map_err(|_| FsError::OutOfMemory)?;
-    let old = {
+    // Everything stored under the locks is allocated here.
+    let mut next = key_list(new)?;
+    let moved = crate::tcb_map::sorted(new).map_err(|()| FsError::OutOfMemory)?;
+    make_room(&FRAMES, new.len()).map_err(|()| FsError::OutOfMemory)?;
+    {
         let keys = backing.frames.lock();
         let mut frames = FRAMES.lock();
         if backing.retired.load(Ordering::Acquire) {
@@ -348,25 +383,28 @@ pub(crate) fn relocate(
         {
             return Err(FsError::Busy);
         }
-        for &key in new {
-            frames.insert(key, (backing.clone(), 0));
-        }
-        keys.to_vec()
-    };
-    let result = narf_filesystem::mmap_relocation::relocate(&old, new, alias_count, commit);
+        // Another mapping may have used the room.
+        frames
+            .insert_run(new.iter().map(|&key| (key, (backing.clone(), 0))))
+            .map_err(|()| FsError::Busy)?;
+    }
+    let result = narf_filesystem::mmap_relocation::relocate(&current, new, alias_count, commit);
     let stale = {
         let mut keys = backing.frames.lock();
         let mut frames = FRAMES.lock();
-        for key in if result.is_ok() { &old[..] } else { new } {
-            let (owner, count) = frames.remove(key).expect("registered Intel CPU frame");
-            assert_eq!(count, 0, "CPU alias census did not move every alias");
-            retired.push(owner);
+        // Of this backing's rows, only the new frames' stay after a move and
+        // only the old ones' after a refused one. `moving` holds the backing,
+        // so no row's Arc is its last.
+        remove_rows(&mut frames, &backing, |phys| {
+            moved.binary_search(&phys).is_ok() != result.is_ok()
+        });
+        if result.is_ok() {
+            core::mem::swap(&mut *keys, &mut next);
         }
-        result.is_ok().then(|| core::mem::replace(&mut *keys, next))
+        next
     };
-    // Row and key releases run outside the registry locks.
+    // The key release runs outside the registry locks.
     drop(stale);
-    drop(retired);
     drop(moving);
     result.map(|()| true)
 }

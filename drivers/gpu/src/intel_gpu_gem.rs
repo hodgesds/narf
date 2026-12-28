@@ -1876,29 +1876,27 @@ pub(crate) fn reserve_gpu(
     {
         return Err(FsError::WouldBlock);
     }
-    let retired: Vec<_> = {
+    // As many as the submission names, so allocated before the gate.
+    let mut retired = Vec::with_capacity(objects.len());
+    {
         let _gate = RESERVATIONS.lock();
         if snapshots.iter().any(|snapshot| !snapshot.is_current()) {
             return Err(FsError::WouldBlock);
         }
-        objects
-            .iter()
-            .zip(&snapshots)
-            .map(|((object, write), snapshot)| {
-                object.dma_buf.resv.add_prepared(
-                    snapshot,
-                    &[(
-                        prepared.clone(),
-                        if *write {
-                            DmaResvUsage::Write
-                        } else {
-                            DmaResvUsage::Read
-                        },
-                    )],
-                )
-            })
-            .collect()
-    };
+        for ((object, write), snapshot) in objects.iter().zip(&snapshots) {
+            retired.push(object.dma_buf.resv.add_prepared(
+                snapshot,
+                &[(
+                    prepared.clone(),
+                    if *write {
+                        DmaResvUsage::Write
+                    } else {
+                        DmaResvUsage::Read
+                    },
+                )],
+            ));
+        }
+    }
     drop(retired);
     Ok(())
 }
@@ -1916,26 +1914,24 @@ pub(crate) fn reserve_gpu_explicit(
         .iter()
         .map(|(object, _)| object.dma_buf.resv.snapshot())
         .collect();
-    let retired: Vec<_> = {
+    // As many as the submission names, so allocated before the gate.
+    let mut retired = Vec::with_capacity(objects.len());
+    {
         let _gate = RESERVATIONS.lock();
-        objects
-            .iter()
-            .zip(&snapshots)
-            .map(|((object, write), snapshot)| {
-                object.dma_buf.resv.add_prepared(
-                    snapshot,
-                    &[(
-                        prepared.clone(),
-                        if *write {
-                            DmaResvUsage::Write
-                        } else {
-                            DmaResvUsage::Read
-                        },
-                    )],
-                )
-            })
-            .collect()
-    };
+        for ((object, write), snapshot) in objects.iter().zip(&snapshots) {
+            retired.push(object.dma_buf.resv.add_prepared(
+                snapshot,
+                &[(
+                    prepared.clone(),
+                    if *write {
+                        DmaResvUsage::Write
+                    } else {
+                        DmaResvUsage::Read
+                    },
+                )],
+            ));
+        }
+    }
     drop(retired);
 }
 

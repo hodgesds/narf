@@ -407,13 +407,12 @@ impl Vram {
         &self,
         object: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
     ) {
-        let mut resident = self.resident.lock();
+        // As many as programs create objects: grow with the lock free.
+        let mut resident =
+            crate::tcb_map::lock_with_room(&self.resident, 1).expect("list of VRAM objects");
         resident.retain(|weak| weak.strong_count() != 0);
-        if !resident
-            .iter()
-            .filter_map(|weak| weak.upgrade())
-            .any(|live| narf_lib::tcb_arena::TcbArc::ptr_eq(&live, object))
-        {
+        let this = narf_lib::tcb_arena::TcbArc::as_ptr(object);
+        if !resident.iter().any(|weak| weak.as_ptr() == this) {
             resident.push(narf_lib::tcb_arena::TcbArc::downgrade(object));
         }
     }
@@ -424,11 +423,9 @@ impl Vram {
         min_bytes: u64,
         allow_scanout: bool,
     ) -> alloc::vec::Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> {
-        let mut resident = self.resident.lock();
-        resident.retain(|weak| weak.strong_count() != 0);
         let mut chosen = alloc::vec::Vec::new();
         let mut gathered = 0u64;
-        for object in resident.iter().filter_map(|weak| weak.upgrade()) {
+        for object in self.resident_objects() {
             if !object.in_vram_pool(self) {
                 continue;
             }
@@ -453,9 +450,14 @@ impl Vram {
     fn resident_objects(
         &self,
     ) -> alloc::vec::Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> {
-        let mut resident = self.resident.lock();
-        resident.retain(|weak| weak.strong_count() != 0);
-        resident.iter().filter_map(|weak| weak.upgrade()).collect()
+        self.resident.lock().retain(|weak| weak.strong_count() != 0);
+        crate::tcb_map::snapshot(
+            &self.resident,
+            |resident| resident.len(),
+            |resident, objects| {
+                objects.extend(resident.iter().filter_map(|weak| weak.upgrade()));
+            },
+        )
     }
 
     /// `xe->pinned.late.external`: this pool's VRAM objects a dma-buf

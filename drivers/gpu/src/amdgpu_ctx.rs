@@ -242,21 +242,20 @@ impl CtxState {
         if id == 0 {
             return Err(FsError::NoSpace);
         }
+        let context = (
+            Context {
+                priority,
+                stable_pstate: uapi::AMDGPU_CTX_STABLE_PSTATE_NONE,
+                reset_epoch: recoveries(),
+                reset_queried: recoveries(),
+                hang_reported: false,
+            },
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+        );
         let mut g = self.contexts.lock();
-        g.get_or_insert_with(crate::tcb_map::TcbSortedMap::new)
-            .insert(
-                id,
-                (
-                    Context {
-                        priority,
-                        stable_pstate: uapi::AMDGPU_CTX_STABLE_PSTATE_NONE,
-                        reset_epoch: recoveries(),
-                        reset_queried: recoveries(),
-                        hang_reported: false,
-                    },
-                    narf_lib::tcb_arena::TcbArc::new(Health::default()),
-                ),
-            );
+        let contexts = g.get_or_insert_with(crate::tcb_map::TcbSortedMap::new);
+        contexts.try_reserve(1).map_err(|()| FsError::OutOfMemory)?;
+        contexts.insert(id, context);
         Ok(id)
     }
 

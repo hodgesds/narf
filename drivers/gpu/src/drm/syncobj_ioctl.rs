@@ -575,15 +575,18 @@ impl EventFds {
         self.0.is_empty()
     }
     pub fn insert(&mut self, event: EventFd) -> Result<(), FsError> {
-        // The arena has no fallible reserve; allocation failure is fatal
-        // there, as for the other arena registries.
-        if self.0.get_mut(&event.point).is_none() {
-            self.0
-                .insert(event.point, narf_lib::tcb_arena::TcbVec::new());
-        }
+        // Under the syncobj's lock, and a program decides how many there are.
+        self.0.try_reserve(1).map_err(|()| FsError::OutOfMemory)?;
         if let Some(group) = self.0.get_mut(&event.point) {
+            group.try_reserve(1).map_err(|()| FsError::OutOfMemory)?;
             group.push(event);
+            return Ok(());
         }
+        let mut group = narf_lib::tcb_arena::TcbVec::new();
+        group.try_reserve(1).map_err(|()| FsError::OutOfMemory)?;
+        let point = event.point;
+        group.push(event);
+        self.0.insert(point, group);
         Ok(())
     }
 

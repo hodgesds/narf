@@ -975,6 +975,7 @@ impl SyncObjTable {
         if self.objs.len() >= SYNCOBJ_TABLE_MAX {
             return Err(SyncError::Full);
         }
+        self.objs.try_reserve(1).map_err(|()| SyncError::Full)?;
         let id = self.alloc_id();
         self.objs.push(SyncObj { id, core });
         Ok(id)

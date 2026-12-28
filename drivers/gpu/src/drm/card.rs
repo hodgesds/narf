@@ -591,7 +591,9 @@ impl DrmEventWait {
     /// Let the flip logs wake this queue until the registration drops (at the
     /// file's release, in task context).
     pub(crate) fn register(this: &narf_lib::tcb_arena::TcbArc<Self>) -> DrmEventWaitRegistration {
-        EVENT_WAITS.lock().push(this.clone());
+        crate::tcb_map::lock_with_room(&EVENT_WAITS, 1)
+            .expect("list of event waits")
+            .push(this.clone());
         DrmEventWaitRegistration(this.clone())
     }
 

@@ -695,11 +695,15 @@ impl VirtGpuRenderState {
     }
 
     fn bind(&self, handle: u32, resource: Arc<VirtGpuResource>, attached: bool) {
-        self.resources.lock().push(VirtGpuHandle {
-            handle,
-            resource,
-            attached,
-        });
+        // A program decides how many handles there are: grow with the lock free.
+        narf_lib::sync::vec_push_pre_reserved(
+            &self.resources,
+            VirtGpuHandle {
+                handle,
+                resource,
+                attached,
+            },
+        );
     }
 
     pub(crate) fn import_resource(
@@ -1726,20 +1730,16 @@ fn dispatch_virtgpu_render_inner(
             // so the IRQ-safe table lock is never held while waiting for GPU
             // completion or for a pipeline slot.
             let input_fences: Vec<Arc<dyn crate::drm::syncobj::DmaFence>> = {
+                let mut fences = Vec::with_capacity(in_syncobjs.len());
                 let table = state.syncobjs.lock();
                 for dep in &out_syncobjs {
                     table.get(dep.handle).map_err(|_| invalid_at(line!()))?;
                 }
-                in_syncobjs
-                    .iter()
-                    .map(|dep| {
-                        table
-                            .get(dep.handle)
-                            .map_err(|_| invalid_at(line!()))?
-                            .fence()
-                            .ok_or_else(|| invalid_at(line!()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
+                for dep in &in_syncobjs {
+                    let input = table.get(dep.handle).map_err(|_| invalid_at(line!()))?;
+                    fences.push(input.fence().ok_or_else(|| invalid_at(line!()))?);
+                }
+                fences
             };
             // Linux skips a synchronous wait when the dependency belongs to
             // this exact ordered fence context; queue order already provides
@@ -1907,9 +1907,12 @@ pub(crate) fn virtgpu_frames(resource: &VirtGpuResource, len: usize) -> Result<V
     }
     // Guest-backed resources map their coherent DMA pages; host-visible blobs
     // map a slice of the host-visible PCI window. `page_phys` hides the split.
-    Ok((0..len / 4096)
-        .map(|page| resource.page_phys(page))
-        .collect())
+    let mut frames = Vec::new();
+    frames
+        .try_reserve_exact(len / 4096)
+        .map_err(|_| FsError::OutOfMemory)?;
+    frames.extend((0..len / 4096).map(|page| resource.page_phys(page)));
+    Ok(frames)
 }
 
 /// Read `len` bytes from a user pointer into a kernel `Vec<u8>`.
@@ -5394,6 +5397,9 @@ fn handle_getpropblob(
     let _copy_budget = reserve_property_blob_copy(mode_state, reserved_len)?;
     // A userspace blob (MODE_ID, CTM, GAMMA_LUT, HDR_OUTPUT_METADATA), or a
     // connector's EDID.
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(reserved_len)
+        .map_err(|_| FsError::OutOfMemory)?;
     let edid = {
         let card = mode_state.lock();
         // A native plane's IN_FORMATS blob (amdgpu native card only).
@@ -5408,9 +5414,6 @@ fn handle_getpropblob(
                 if data.len() > reserved_len {
                     return Err(invalid_at(line!()));
                 }
-                let mut copy = Vec::new();
-                copy.try_reserve_exact(data.len())
-                    .map_err(|_| FsError::OutOfMemory)?;
                 copy.extend_from_slice(data);
                 copy
             }

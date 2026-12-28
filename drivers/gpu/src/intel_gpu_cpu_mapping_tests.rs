@@ -59,6 +59,36 @@ fn map(space: &AddressSpace, va: u64, frames: &[u64], memory_type: MemoryType) {
     unsafe { space.materialize_range(VirtAddr::new(va), frames.len() as u64 * PAGE) }.unwrap();
 }
 
+/// The registry's lists for 16 MiB are far longer than what a spinlock's
+/// holder may allocate for certain: every frame gets its row and gives it back.
+fn smoke_intel_cpu_mapping_of_many_frames() -> TestResult {
+    const PAGES: u64 = 4096;
+    let gem = GemState::new();
+    let (_, low) = create(&gem, 2);
+    let (_, object) = create(&gem, PAGES);
+    let beside = GemObject::backing(&low, 0, PAGE as usize).unwrap();
+    let map = GemObject::backing(&object, 0, (PAGES * PAGE) as usize).unwrap();
+    assert_eq!(map.frames.len(), PAGES as usize);
+    {
+        let rows = FRAMES.lock();
+        assert!(map.frames.iter().all(|phys| rows.contains_key(phys)));
+    }
+    let again = GemObject::backing(&object, 0, PAGE as usize).unwrap();
+    assert_eq!(counts(&object), Some((2, 2)));
+    let frames = map.frames.clone();
+    drop((map, again));
+    assert!(tracked(&object).is_none());
+    let rows = FRAMES.lock();
+    assert!(frames.iter().all(|phys| !rows.contains_key(phys)));
+    assert!(beside.frames.iter().all(|phys| rows.contains_key(phys)));
+    drop(rows);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_cpu_mapping",
+    smoke_intel_cpu_mapping_of_many_frames
+);
+
 fn smoke_intel_cpu_mapping_pending_publication_and_retired_generation() -> TestResult {
     let gem = GemState::new();
     let (handle, object) = create(&gem, 2);

@@ -128,6 +128,8 @@ impl BoListTable {
 
     /// `idr_alloc(.., 1, 0)`: the lowest free handle from 1.
     fn insert(&self, list: BoList) -> u32 {
+        // A program decides how many lists there are: grow with the lock free.
+        narf_lib::sync::vec_reserve_outside_shared_lock(&self.lists, 1);
         let mut lists = self.lists.lock();
         let mut handle = 1;
         while lists.iter().any(|(h, _)| *h == handle) {
