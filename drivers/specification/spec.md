@@ -990,7 +990,7 @@ installed (`acpi_s2idle_ops`):
 
 `acpi.ec_no_wakeup` (0644, also set by Linux's DMI list) keeps the EC's GPE off
 for the sleep. On a machine without an EC the first GPE with a `\_GPE._Ixx`
-method takes the EC's part (`acpi_setup_ixx_gpes`). LINUX-GAP: there is no
+method takes the EC's part (`acpi_setup_ixx_gpes`). There is no
 `acpi_register_wakeup_handler`, as no driver shares the SCI's line.
 
 Each button and lid has a platform device bound to `acpi-button`, with a

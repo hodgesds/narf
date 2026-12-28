@@ -21,8 +21,8 @@
 //! For that time the suspend path holds the deferred ACPI work
 //! ([`narf_power::acpi_work`]).
 //!
-//! LINUX-GAP: no `acpi_register_wakeup_handler`. It is for a driver whose device
-//! shares the SCI's line, and no driver here does.
+//! There is no `acpi_register_wakeup_handler`: in Linux only the driver of the
+//! `INT0002` virtual GPIO uses it, whose device shares the SCI's line.
 
 use super::*;
 

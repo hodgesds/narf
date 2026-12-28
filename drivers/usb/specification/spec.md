@@ -403,7 +403,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     the resume (`usb_audio_suspend`, `usb_audio_resume`).
   - Hibernation leaves the buses up, since the image may go to a USB disk:
     the controllers only halt and run around the snapshot. The resumed image
-    resets every controller. A power-off that failed runs them again
+    resets every controller, and USB persist sets the devices up again as after
+    a sleep. A power-off that failed runs them again
     instead, because the image that is then dropped may be on a USB disk.
   - A module's driver goes on after a reset if it registered with
     `DRIVER_RESET_RESUME`, no request of it runs and it selected no alternate
@@ -416,8 +417,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     it cannot clear a stall that the question may cause. If the medium was
     changed, the driver is bound anew (`module_usb::rebind`).
   - LINUX-GAP: of the built-in drivers only those of hubs and disks have a
-    `reset_resume`. After hibernation, and on a controller other than xHCI,
-    there is no USB persist, and every device is enumerated again. If the
+    `reset_resume`. A controller other than xHCI has no USB persist, and every
+    device behind it is enumerated again. If the
     medium of one logical unit was changed, all units of the device are bound
     anew. A SuperSpeed device that comes back at the other SuperSpeed rate
     counts as another device, and a hub port gets no warm reset. Of a module's
