@@ -21,8 +21,8 @@
 //! For that time the suspend path holds the deferred ACPI work
 //! ([`narf_power::acpi_work`]).
 //!
-//! There is no `acpi_register_wakeup_handler`: in Linux only the driver of the
-//! `INT0002` virtual GPIO uses it, whose device shares the SCI's line.
+//! A driver whose device shares the SCI's line says itself whether that device
+//! woke the machine ([`narf_acpi::wakeup`]).
 
 use super::*;
 
@@ -234,6 +234,8 @@ trait Sci {
     fn armed(&self) -> bool;
     /// `acpi_any_fixed_event_status_set`.
     fn fixed_event(&self) -> bool;
+    /// `acpi_check_wakeup_handlers`.
+    fn custom_handler(&self) -> bool;
     /// [`dispatch_gpe`].
     fn dispatch_gpe(&self) -> bool;
     /// [`run_events`], up to the first wakeup, and whether there was one.
@@ -251,6 +253,9 @@ impl Sci for AcpiSci {
     }
     fn fixed_event(&self) -> bool {
         narf_acpi::events::any_fixed_event_status_set()
+    }
+    fn custom_handler(&self) -> bool {
+        narf_acpi::wakeup::acpi_check_wakeup_handlers()
     }
     fn dispatch_gpe(&self) -> bool {
         dispatch_gpe()
@@ -286,6 +291,10 @@ fn wake_up(sci: &impl Sci) -> bool {
         }
         if sci.fixed_event() {
             debug_log("PM: ACPI fixed event wakeup\n");
+            return true;
+        }
+        if sci.custom_handler() {
+            debug_log("PM: ACPI custom handler wakeup\n");
             return true;
         }
         if sci.dispatch_gpe() {

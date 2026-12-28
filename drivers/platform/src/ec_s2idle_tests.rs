@@ -27,6 +27,8 @@ struct Model {
     handled: RefCell<Vec<Event>>,
     armed: Cell<bool>,
     fixed: bool,
+    /// A device that shares the SCI's line.
+    shared: bool,
     other_gpe: bool,
     rearmed: Cell<u32>,
 }
@@ -39,6 +41,7 @@ impl Model {
             handled: RefCell::new(Vec::new()),
             armed: Cell::new(true),
             fixed: false,
+            shared: false,
             other_gpe: false,
             rearmed: Cell::new(0),
         }
@@ -57,6 +60,9 @@ impl Sci for Model {
     }
     fn fixed_event(&self) -> bool {
         self.fixed
+    }
+    fn custom_handler(&self) -> bool {
+        self.shared
     }
     fn dispatch_gpe(&self) -> bool {
         if self.other_gpe {
@@ -97,6 +103,9 @@ impl Sci for ToldOnce {
         true
     }
     fn fixed_event(&self) -> bool {
+        false
+    }
+    fn custom_handler(&self) -> bool {
         false
     }
     fn dispatch_gpe(&self) -> bool {
@@ -163,6 +172,11 @@ fn smoke_s2idle_other_wakeups_need_no_ec() -> TestResult {
     if !wakes(&button, true) || !wakes(&gpe, true) {
         return TestResult::Fail("a fixed event or another GPE did not wake the machine");
     }
+    let mut touchpad = Model::new(&[&[Event::Battery]]);
+    touchpad.shared = true;
+    if !wakes(&touchpad, true) {
+        return TestResult::Fail("a device that shares the SCI's line did not wake the machine");
+    }
     // A key: the keyboard's own interrupt, with the SCI still armed.
     let key = Model::new(&[&[Event::Battery]]);
     pm_wakeup_clear();
@@ -175,7 +189,7 @@ fn smoke_s2idle_other_wakeups_need_no_ec() -> TestResult {
     if !wake_up(&ToldOnce) {
         return TestResult::Fail("an event that the first look consumed was lost");
     }
-    if [&button, &gpe, &key]
+    if [&button, &gpe, &touchpad, &key]
         .iter()
         .any(|model| !model.handled.borrow().is_empty())
     {

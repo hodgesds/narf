@@ -1013,8 +1013,11 @@ installed (`acpi_s2idle_ops`):
 
 `acpi.ec_no_wakeup` (0644, also set by Linux's DMI list) keeps the EC's GPE off
 for the sleep. On a machine without an EC the first GPE with a `\_GPE._Ixx`
-method takes the EC's part (`acpi_setup_ixx_gpes`). There is no
-`acpi_register_wakeup_handler`, as no driver shares the SCI's line.
+method takes the EC's part (`acpi_setup_ixx_gpes`). A driver whose device shares
+the SCI's line registers a check with `narf_acpi::wakeup`
+(`acpi_register_wakeup_handler`), which ends the sleep if its device woke the
+machine. The AMD GPIO controller does, and joins the SCI's vector instead of
+routing the line to one of its own.
 
 Each button and lid has a platform device bound to `acpi-button`, with a
 `power/wakeup` file that is `enabled` by default (`button_pm`). A press

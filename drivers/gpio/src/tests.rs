@@ -403,6 +403,37 @@ fn smoke_amd_gpio_rearm_in_the_sleep_is_kept() -> TestResult {
 }
 kernel_test_in!("drivers-gpio", smoke_amd_gpio_rearm_in_the_sleep_is_kept);
 
+/// `amd_gpio_check_wake`: on a machine where the controller shares the line of
+/// the SCI, a pin with its wake status set woke the system. An interrupt alone
+/// did not, and the look changes nothing.
+fn smoke_amd_gpio_tells_which_wakeup_is_its_own() -> TestResult {
+    const INTERRUPT: u32 = 1 << 28;
+    const WAKE: u32 = 1 << 29;
+    const SUMMARY_LOW: usize = 0x2f8 / 4;
+    const PIN: usize = 9;
+    let (p, l) = make_synthetic_mmio();
+    let drv = AmdFchGpio::new("wake".to_string(), p, l, None);
+    let base = p.kernel_mut_ptr::<u32>();
+    // SAFETY: in-bounds dwords of the leaked 256-dword buffer.
+    let write = |at: usize, value: u32| unsafe { core::ptr::write_volatile(base.add(at), value) };
+    if drv.caused_wake() {
+        return TestResult::Fail("a quiet controller woke the system");
+    }
+    write(SUMMARY_LOW, 1 << (PIN / 4));
+    write(PIN, INTERRUPT);
+    if drv.caused_wake() {
+        return TestResult::Fail("an interrupt that may not wake woke the system");
+    }
+    write(PIN, INTERRUPT | WAKE);
+    // SAFETY: an in-bounds dword of the same buffer.
+    let pin = || unsafe { core::ptr::read_volatile(base.add(PIN)) };
+    if !drv.caused_wake() || pin() != INTERRUPT | WAKE {
+        return TestResult::Fail("the pin that woke the system was not seen, or was changed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-gpio", smoke_amd_gpio_tells_which_wakeup_is_its_own);
+
 static FIRE_COUNT: AtomicU32 = AtomicU32::new(0);
 static FIRE_PIN: AtomicU32 = AtomicU32::new(u32::MAX);
 fn fire_handler(pin: u16) {

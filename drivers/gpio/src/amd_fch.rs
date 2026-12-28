@@ -504,6 +504,14 @@ impl narf_power::lps0::Handler for Lps0Check {
     }
 }
 
+/// `amd_gpio_check_wake`.
+impl narf_acpi::wakeup::WakeupHandler for Lps0Check {
+    fn wakeup(&self) -> bool {
+        let controller = CONTROLLER.lock().clone();
+        controller.is_some_and(|controller| controller.caused_wake())
+    }
+}
+
 // ── ISR dispatch ───────────────────────────────────────────────────
 //
 // Every AmdFchGpio that registers any pin's IRQ also registers
@@ -562,6 +570,27 @@ fn shared_isr(_cookie: u64) -> IrqStatus {
 }
 
 impl AmdFchGpio {
+    /// The groups of four pins with a pending interrupt or wakeup, a bit for
+    /// each. None in a window without the summary registers.
+    fn summary(&self) -> u64 {
+        if self.mmio_len < SUMMARY_HIGH + 4 {
+            return 0;
+        }
+        // SAFETY: both summary registers are within the retained mapping.
+        let bits = unsafe {
+            u64::from(self.read_reg(SUMMARY_LOW)) | (u64::from(self.read_reg(SUMMARY_HIGH)) << 32)
+        };
+        bits & ((1u64 << 46) - 1)
+    }
+
+    /// `do_amd_gpio_irq_handler` with a negative `irq`: whether a pin woke the
+    /// system. Its status stays for the interrupt handler.
+    pub(crate) fn caused_wake(&self) -> bool {
+        let groups = self.summary();
+        self.pending()
+            .any(|(pin, value)| value & BIT_WAKE_STATUS != 0 && groups & (1 << (pin / 4)) != 0)
+    }
+
     /// Demultiplex the controller summary, then clear RW1C status after
     /// handlers and signal the controller EOI (in addition to the APIC EOI).
     /// Returns whether a registered pin had fired.
@@ -573,10 +602,7 @@ impl AmdFchGpio {
         let debug = narf_power::pm_debug::debug_messages()
             && narf_power::suspend::current_phase() != narf_power::suspend::SuspendPhase::Idle;
         let mut handled = false;
-        // SAFETY: both summary registers are within the retained mapping.
-        let mut pending = unsafe {
-            u64::from(self.read_reg(SUMMARY_LOW)) | (u64::from(self.read_reg(SUMMARY_HIGH)) << 32)
-        } & ((1u64 << 46) - 1);
+        let mut pending = self.summary();
         while pending != 0 {
             let first = pending.trailing_zeros() as u16 * 4;
             pending &= pending - 1;
@@ -705,6 +731,17 @@ fn route_shared_gsi(gsi: u32, acpi_flags: u8) -> Option<u8> {
     if GSI_ROUTED.load(Ordering::Acquire) {
         return None;
     }
+    // On some machines it is the line of the SCI, which has its vector by now
+    // (`IRQF_SHARED`).
+    if let Some(sci) = narf_acpi::sci_vector() {
+        // SAFETY: the SCI was routed through the same live MADT IOAPICs.
+        let route = unsafe { narf_acpi::ioapic::gsi_route(gsi) };
+        if route.is_some_and(|(vector, _, _)| vector == sci) {
+            narf_interrupts::install_handler_named(sci, "pinctrl_amd", 0, shared_isr);
+            GSI_ROUTED.store(true, Ordering::Release);
+            return Some(sci);
+        }
+    }
     let v = narf_interrupts::vector::alloc().ok()?;
     let pol = if acpi_flags & (1 << 2) != 0 {
         narf_acpi::ioapic::POLARITY_LOW
@@ -805,6 +842,9 @@ fn probe_one(path: &str) -> Option<()> {
     narf_power::device_pm::register_device_pm_ops(path, driver.clone());
     if CONTROLLER.lock().replace(driver).is_none() {
         narf_power::lps0::register(&LPS0_CHECK);
+    }
+    if let Some(vector) = irq_vec {
+        narf_acpi::wakeup::acpi_register_wakeup_handler(vector, &LPS0_CHECK);
     }
 
     let _ = writeln!(
