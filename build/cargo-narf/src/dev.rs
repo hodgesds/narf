@@ -20613,6 +20613,7 @@ mod dma_addr_source_guard {
             .expect("cargo narf manifest dir has a workspace grandparent")
             .to_path_buf();
         let mut files = Vec::new();
+        rust_sources(&root.join("bus/src"), &mut files);
         rust_sources(&root.join("drivers"), &mut files);
         assert!(files.len() > 100, "the source walk found nothing");
         let mut offenders = Vec::new();
