@@ -790,12 +790,18 @@ impl FanoutReport {
 /// [`resume_all_devices`] (`dpm_resume_end`) then resumes the devices
 /// that did suspend.
 pub fn suspend_all_devices() -> FanoutReport {
-    suspend_transition(SLEEP)
+    suspend_transition(SLEEP, true)
+}
+/// `dpm_suspend_start(PMSG_SUSPEND)` alone: every `suspend`, and no late or
+/// noirq phase. `pm_test` `devices` ends there, before the platform has any part
+/// in the sleep. [`resume_all_devices`] resumes the devices.
+pub(crate) fn suspend_devices_start() -> FanoutReport {
+    suspend_transition(SLEEP, false)
 }
 /// `dpm_suspend(PMSG_FREEZE)` + `dpm_suspend_end(PMSG_FREEZE)` before the
 /// hibernation snapshot, in reverse registration order.
 pub fn freeze_all_devices() -> FanoutReport {
-    suspend_transition(FREEZE)
+    suspend_transition(FREEZE, true)
 }
 /// `dpm_resume_start(PMSG_THAW)` + `dpm_resume(PMSG_THAW)` +
 /// `dpm_complete(PMSG_THAW)` after the snapshot, or after a failed image
@@ -806,7 +812,7 @@ pub fn thaw_all_devices() -> FanoutReport {
 /// `dpm_suspend_start(PMSG_HIBERNATE)` + `dpm_suspend_end` before the
 /// platform's S4 entry, in reverse order.
 pub fn poweroff_all_devices() -> FanoutReport {
-    suspend_transition(HIBERNATE)
+    suspend_transition(HIBERNATE, true)
 }
 /// `dpm_resume_start(PMSG_RESTORE)` + `dpm_resume_end(PMSG_RESTORE)` in the
 /// restored image, in forward order.
@@ -1008,9 +1014,11 @@ fn async_allowed() -> bool {
     crate::pm_sync::pm_async_enabled() != 0 && !crate::pm_trace::enabled()
 }
 
-fn suspend_transition(t: Transition) -> FanoutReport {
+/// The suspend side of `t`: `dpm_suspend_start`, and with `end` also
+/// `dpm_suspend_end`.
+fn suspend_transition(t: Transition, end: bool) -> FanoutReport {
     if async_allowed() {
-        if let Some(report) = dpm_async::suspend_transition(t) {
+        if let Some(report) = dpm_async::suspend_transition(t, end) {
             return report;
         }
     }
@@ -1052,6 +1060,9 @@ fn suspend_transition(t: Transition) -> FanoutReport {
             return report;
         }
         entry.set(SUSPENDED, true);
+    }
+    if !end {
+        return report;
     }
     // The late / noirq unwind is dpm_resume_early / dpm_resume_noirq with
     // resume_event(state): PMSG_RECOVER for PMSG_FREEZE, so

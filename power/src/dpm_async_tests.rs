@@ -272,6 +272,29 @@ fn smoke_dpm_async_off_keeps_list_order() -> TestResult {
 }
 kernel_test_in!("power/dpm_async", smoke_dpm_async_off_keeps_list_order);
 
+/// `dpm_suspend_start` alone, with and without async devices: every device
+/// suspends and resumes, and no late or noirq callback runs.
+fn smoke_dpm_suspend_start_ends_before_late() -> TestResult {
+    for pm_async in [0, 1] {
+        let _isolated = __test_isolate_registry();
+        let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let addrs = chain_fixture(&log);
+        let _restore = Restore::new(pm_async, &addrs);
+        let suspended = suspend_devices_start().ok();
+        let resumed = resume_all_devices().ok();
+        let log = log.lock();
+        let count = |phase| log.iter().filter(|s| s.phase == phase).count();
+        if !suspended || !resumed || count("suspend") != 7 || count("resume") != 7 {
+            return TestResult::Fail("not every device suspended and resumed");
+        }
+        if log.len() != 7 + 7 + count("complete") {
+            return TestResult::Fail("a late or noirq callback ran");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/dpm_async", smoke_dpm_suspend_start_ends_before_late);
+
 /// `async_error`: a failing suspend stops new suspends; the failing
 /// device's parent never suspends; what did suspend resumes; nothing else
 /// does.

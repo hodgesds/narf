@@ -536,10 +536,7 @@ fn s2idle_after_claim(
     // `platform_suspend_begin`.
     crate::lps0::begin();
     suspend::set_no_platform(true);
-    // Linux tests `devices` before the platform's prepare. The devices' late
-    // and noirq suspend run here all the same: the fan-out is one pass.
-    let platform = crate::pm_debug::test_level() != crate::pm_debug::PmTestLevel::Devices;
-    crate::device_pm::set_platform_noirq(platform.then_some(crate::device_pm::PlatformNoirq {
+    crate::device_pm::set_platform_noirq(Some(crate::device_pm::PlatformNoirq {
         prepare: platform_prepare,
         restore: platform_restore,
     }));
@@ -558,10 +555,16 @@ fn s2idle_devices(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit
     // device that fails, so nothing parks with an outstanding DMA/mailbox
     // transaction; dpm_resume_end resumes the devices that did suspend and
     // the caller can retry later.
-    let suspended = crate::device_pm::suspend_all_devices().ok();
+    let devices_test = crate::pm_debug::test_level() == crate::pm_debug::PmTestLevel::Devices;
+    let suspended = if devices_test {
+        crate::device_pm::suspend_devices_start().ok()
+    } else {
+        crate::device_pm::suspend_all_devices().ok()
+    };
     let result = if !suspended {
         (Err(SuspendError::Aborted), ParkExit::NotParked)
-    } else if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices) {
+    } else if devices_test {
+        crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices);
         (Ok(()), ParkExit::NotParked)
     } else {
         suspend::invoke_fb_suspend();

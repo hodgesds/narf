@@ -357,15 +357,22 @@ fn suspend_devices_and_enter(
     // Recover_platform -> Resume_devices' dpm_resume_end then resumes the
     // devices that did suspend before returning to the caller, who can retry
     // later.
-    if !crate::device_pm::suspend_all_devices().ok() {
+    let devices_test = crate::pm_debug::test_level() == crate::pm_debug::PmTestLevel::Devices;
+    let suspended = if devices_test {
+        crate::device_pm::suspend_devices_start().ok()
+    } else {
+        crate::device_pm::suspend_all_devices().ok()
+    };
+    if !suspended {
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         return Err(SuspendError::Aborted);
     }
     // suspend_devices_and_enter: `if (suspend_test(TEST_DEVICES))
     // goto Resume_devices` — devices suspended, wait, resume them,
-    // report success.
-    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices) {
+    // report success. Their late and noirq phases come after it.
+    if devices_test {
+        crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices);
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         return Ok(());

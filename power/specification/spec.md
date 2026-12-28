@@ -1251,9 +1251,8 @@ The order is `suspend_enter`'s: the devices' suspend and late suspend, the
 platform's `prepare`, the devices' noirq suspend, the LPS0 entry, the
 `pm_test` level `platform`, the loop, and all of it back in reverse
 (`device_pm::set_platform_noirq` puts `prepare` and `restore` between the late
-and the noirq phase). `pm_test` `devices` leaves the platform alone.
-LINUX-GAP: the devices' phases are one pass, so that level also runs their
-late and noirq suspend.
+and the noirq phase). `pm_test` `devices` ends after the devices' suspend, for
+S3 too: their late and noirq suspend do not run, and the platform is left alone.
 
 Every CPU stays online in the loop and waits in its deepest idle state, without
 which the package does not reach its own (`s2idle_cpus.rs`). The tasks of the

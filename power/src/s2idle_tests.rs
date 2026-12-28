@@ -139,8 +139,8 @@ fn smoke_s2idle_loop_asks_the_platform() -> TestResult {
 }
 kernel_test_in!("power/s2idle", smoke_s2idle_loop_asks_the_platform);
 
-/// `pm_test`: `devices` stays off the platform, `platform` prepares and
-/// restores it, and neither reaches the loop.
+/// `pm_test`: `devices` ends before the late phase and stays off the platform,
+/// `platform` prepares and restores it, and neither reaches the loop.
 fn smoke_s2idle_pm_test_levels() -> TestResult {
     REFUSALS.store(0, SeqCst);
     let (devices, devices_exit, devices_log) = run(PmTestLevel::Devices);
@@ -152,8 +152,8 @@ fn smoke_s2idle_pm_test_levels() -> TestResult {
     if (devices_exit, platform_exit) != (ParkExit::NotParked, ParkExit::NotParked) {
         return TestResult::Fail("a pm_test run parked");
     }
-    if devices_log.contains(&"prepare") || devices_log.contains(&"restore") {
-        return TestResult::Fail("pm_test devices called the platform");
+    if devices_log != ["suspend", "resume"] {
+        return TestResult::Fail("pm_test devices went past the devices' suspend");
     }
     let platform_order = [
         "suspend",

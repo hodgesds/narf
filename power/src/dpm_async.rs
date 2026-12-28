@@ -527,7 +527,7 @@ fn async_graph() -> Option<(Vec<DevicePmEntry>, Arc<Graph>)> {
 }
 
 /// `dpm_suspend` + `dpm_suspend_end` with async devices.
-pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
+pub(super) fn suspend_transition(t: Transition, end: bool) -> Option<FanoutReport> {
     let (_, graph) = async_graph()?;
     let mut report = FanoutReport {
         outcomes: Vec::with_capacity(graph.entries.len()),
@@ -542,7 +542,7 @@ pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
         return Some(report);
     }
     // dpm_suspend.
-    if !phase(&graph, t.suspend[0], SUSPENDED, true, 0, true, &mut report) {
+    if !phase(&graph, t.suspend[0], SUSPENDED, true, 0, true, &mut report) || !end {
         return Some(report);
     }
     // The late / noirq unwinds run as resume_event(state): PMSG_RECOVER for
