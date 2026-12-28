@@ -34,6 +34,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsiz
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbSet;
 
 use crate::address_space::{ksm_compatible, AddressSpace, KsmCursor, RegionPerms};
 use crate::frame::{free_frame, PhysFrame};
@@ -76,27 +77,14 @@ pub static ADVISOR_TARGET_SCAN_TIME: AtomicU64 = AtomicU64::new(200);
 
 /// Address spaces with `MMF_VM_MERGE_ANY`, by identity. A leaf lock: the
 /// mmap path consults it with the region transaction held.
-static MERGE_ANY: IrqSafeSpinLock<TcbVec<u64>> = IrqSafeSpinLock::new(TcbVec::new());
+static MERGE_ANY: IrqSafeSpinLock<TcbSet<u64>> = IrqSafeSpinLock::new(TcbSet::new());
 
 fn merge_any_insert(id: u64) -> bool {
-    let mut set = MERGE_ANY.lock();
-    if set.contains(&id) {
-        false
-    } else {
-        set.push(id);
-        true
-    }
+    MERGE_ANY.lock().insert(id)
 }
 
 fn merge_any_remove(id: u64) -> bool {
-    let mut set = MERGE_ANY.lock();
-    match set.iter().position(|&x| x == id) {
-        Some(at) => {
-            set.remove(at);
-            true
-        }
-        None => false,
-    }
+    MERGE_ANY.lock().remove(&id)
 }
 static MERGE_ANY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
