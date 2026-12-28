@@ -2630,6 +2630,14 @@ place and goes to the accept queue at once. Dead accept-queue ids are pruned by
 `accept`/`listen_has_pending`, and removing a listener (close, shutdown,
 disconnect) resets and reaps every not-yet-accepted child while accepted
 connections are untouched.
+Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
+disjoint runs, each charged the memory it takes plus the 576 bytes of an skb's
+own structures (`SKB_TRUESIZE_OVERHEAD`). Together with the in-order data they
+stay within `sk_rcvbuf` (`RecvBuf::can_ingest`), and the same sum counts against
+`tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch
+(`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
+runs furthest from the gap (`tcp_prune_ofo_queue`), and no SACK block names what
+was dropped. The peer's FIN drops all of them.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
 IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
@@ -2779,9 +2787,10 @@ had it; with DF that one has to fit the egress MTU. Queues are keyed by
 one wholly inside an existing run is a dropped duplicate, a non-final
 fragment's length is truncated to a multiple of 8, and a datagram longer
 than 65535 bytes fails. Over `IPFRAG_HIGH_THRESH` (4 MiB per namespace) every
-fragment is refused. A queue older than `IPFRAG_TIME_NS` (30 s) is freed by
-`ip_fragment::tick` from the net timer pump, sending ICMP Time Exceeded code 1
-quoting the first fragment when offset 0 had arrived.
+fragment is refused. The runs of a queue are an ordered map, so a fragment
+costs one lookup whatever is queued. A queue older than `IPFRAG_TIME_NS` (30 s)
+is freed by `ip_fragment::tick` from the net timer pump, sending ICMP Time
+Exceeded code 1 quoting the first fragment when offset 0 had arrived.
 `ip_fragment::ip_defrag_csum(ns, iface, packet, csum_unnecessary) ->
 Option<Reassembled { packet, csum_unnecessary }>` carries each fragment's
 checksum state: as in `inet_frag_reasm_finish`, the datagram keeps
@@ -3433,9 +3442,10 @@ alone, as `ping_prot` and `raw_prot`.
 A TCP connection (`tcp::mem`) holds pages for the storage of its two buffers. A
 send without memory queues what fits, and up to `tcp_wmem[0]` in any case; a
 writer that got nothing tries again after an ACK or at most 200 ms
-(`Tcb::mem_wait_deadline_cycles`). An arriving segment without memory costs the
-out-of-order data after it and is then dropped with an ACK that closes the
-window, unless there is nothing at all to read. `tcp::core::set_memcg` names the cgroup:
+(`Tcb::mem_wait_deadline_cycles`). An arriving segment without memory, or without
+room in `sk_rcvbuf`, costs the out-of-order data after it and is then dropped
+with an ACK that closes the window, unless there is nothing at all to read.
+`tcp::core::set_memcg` names the cgroup:
 that of the socket which connected or listened, and for an accepted one that of
 the task that accepts it, with what it holds by then. A closed connection past
 `net.ipv4.tcp_max_orphans`, or with data past `tcp_mem[2]`, is reset. A loopback
@@ -3794,11 +3804,11 @@ an echoed timestamp from before the retransmission, or a D-SACK for every
 retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
 
 The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
-`tcp_dsack` is 0: data below `RCV.NXT`, or the first range held out of order
-that a segment overlaps. It is the first SACK block of the next segment sent,
-and of no other. The blocks after it are ranges the receive buffer holds; data
-dropped for want of a window is not SACKed. The ACK for data that fills a gap,
-or part of one, is not delayed.
+`tcp_dsack` is 0: what of a segment lies below `RCV.NXT` or is held out of order
+already, as far as that is one range (`tcp_dsack_extend`). It is the first SACK
+block of the next segment sent, and of no other. The blocks after it are ranges
+the receive buffer holds; data dropped for want of a window is not SACKed. The
+ACK for data that fills a gap, or part of one, is not delayed.
 
 `tcp::mib` counts these events per network namespace under Linux's names;
 `/proc/net/netstat` shows all of Linux's `TcpExt` columns, 0 where NARF

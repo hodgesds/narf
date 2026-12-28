@@ -2316,6 +2316,163 @@ fn smoke_peek_leaves_data_queued() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_peek_leaves_data_queued);
 
+/// A receive buffer full of data past a gap makes room by dropping what lies
+/// furthest from the gap, reports none of that as held, takes nothing further
+/// out, and counts each step in `TcpExt`.
+fn smoke_full_out_of_order_queue_is_pruned() -> TestResult {
+    use crate::tcp::mib::{get, Mib};
+    const IFACE: &str = "tcp-rob-prune";
+    let local = [10, 0, 130, 1];
+    let peer = reset(IFACE, local);
+    let id = established(local, 40_014, peer, 80);
+    // `sk_rcvbuf` 8192: 14 one-byte pieces of 577 bytes each.
+    __with_tcb_mut(id, |t| t.recv_buf.limit = 4_096);
+    let rcv_nxt = __with_tcb(id, |t| t.rcv_nxt).unwrap_or(0);
+    let piece = |off: u32| {
+        inject(Seg {
+            src: peer,
+            dst: local,
+            sport: 80,
+            dport: 40_014,
+            seq: rcv_nxt.wrapping_add(off),
+            ack: 0x10000,
+            flags: FLAG_ACK,
+            window: 65535,
+            options: Vec::new(),
+            payload: b"x",
+        });
+    };
+    let counted = || {
+        let mem = crate::sk_mem::mib_in(0);
+        [
+            mem.tcp_prune_called,
+            mem.tcp_ofo_pruned,
+            mem.tcp_rcv_pruned,
+            mem.tcp_ofo_drop,
+            get(0, Mib::OfoQueue),
+            get(0, Mib::OfoMerge),
+        ]
+    };
+    let before = counted();
+    // Ever nearer the gap: the fifteenth takes the place of the first two.
+    for k in 0..15 {
+        piece(200 - 2 * k);
+    }
+    // The nearest again, one nearer still, and one beyond all with no room.
+    for off in [172, 170, 1_000] {
+        piece(off);
+    }
+    let after = counted();
+    let reach = __with_tcb(id, |t| {
+        let furthest = t.sack_book.blocks().iter().map(|b| b.right);
+        let named = furthest.map(|right| right.wrapping_sub(rcv_nxt)).max();
+        (t.recv_buf.ooo_span(), named)
+    });
+    let _ = drain();
+    tcp_core::remove_tcb(id);
+    iface::unregister(IFACE);
+    let grown: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+    if grown != [2, 1, 1, 1, 17, 1] {
+        return TestResult::Fail("the TcpExt counters of the out-of-order queue are wrong");
+    }
+    if !matches!(reach, Some((197, Some(named))) if named <= 197) {
+        return TestResult::Fail("dropped data is held or reported as held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_full_out_of_order_queue_is_pruned);
+
+/// Pieces past a gap that touch are joined when the receive buffer is full of
+/// them, before any is dropped (`tcp_collapse_ofo_queue`).
+fn smoke_pieces_that_touch_are_joined_first() -> TestResult {
+    use crate::tcp::mib::{get, Mib};
+    const IFACE: &str = "tcp-rob-collapse";
+    let local = [10, 0, 146, 1];
+    let peer = reset(IFACE, local);
+    let id = established(local, 40_017, peer, 80);
+    // `sk_rcvbuf` 8192: 14 one-byte pieces of 577 bytes each.
+    __with_tcb_mut(id, |t| t.recv_buf.limit = 4_096);
+    let rcv_nxt = __with_tcb(id, |t| t.rcv_nxt).unwrap_or(0);
+    let counted = || {
+        let mem = crate::sk_mem::mib_in(0);
+        [
+            mem.tcp_prune_called,
+            mem.tcp_ofo_pruned,
+            mem.tcp_ofo_drop,
+            get(0, Mib::RcvCollapsed),
+        ]
+    };
+    let before = counted();
+    // Ever nearer the gap, without a gap between them.
+    for off in (1..=20).rev() {
+        inject(Seg {
+            src: peer,
+            dst: local,
+            sport: 80,
+            dport: 40_017,
+            seq: rcv_nxt.wrapping_add(off),
+            ack: 0x10000,
+            flags: FLAG_ACK,
+            window: 65535,
+            options: Vec::new(),
+            payload: b"x",
+        });
+    }
+    let after = counted();
+    let held = __with_tcb(id, |t| (t.recv_buf.queued(), t.recv_buf.ooo_span()));
+    let _ = drain();
+    tcp_core::remove_tcb(id);
+    iface::unregister(IFACE);
+    let grown: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+    if grown != [1, 0, 0, 13] {
+        return TestResult::Fail("the pieces were not joined once, and none dropped");
+    }
+    if held != Some((20, 21)) {
+        return TestResult::Fail("joined pieces are not all held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_pieces_that_touch_are_joined_first);
+
+/// The peer's FIN is the end of its data: what lies past it is dropped, and
+/// neither held nor reported any more (`tcp_fin`).
+fn smoke_fin_drops_data_past_it() -> TestResult {
+    let local = [10, 0, 143, 1];
+    let peer = reset("tcp-rob-finofo", local);
+    let id = established(local, 40_016, peer, 80);
+    let rcv_nxt = __with_tcb(id, |t| t.rcv_nxt).unwrap_or(0);
+    let segment = |off: u32, flags, payload| {
+        inject(Seg {
+            src: peer,
+            dst: local,
+            sport: 80,
+            dport: 40_016,
+            seq: rcv_nxt.wrapping_add(off),
+            ack: 0x10000,
+            flags,
+            window: 65535,
+            options: Vec::new(),
+            payload,
+        });
+        let _ = drain();
+        __with_tcb(id, |t| {
+            let held = (t.recv_buf.queued(), t.sack_book.is_empty(), t.mem.pages());
+            (t.state, held)
+        })
+    };
+    let past_gap = segment(100, FLAG_ACK, b"late".as_slice());
+    let closed = segment(0, FLAG_ACK | FLAG_FIN, &[]);
+    tcp_core::remove_tcb(id);
+    if past_gap != Some((TcpState::Established, (4, false, 1))) {
+        return TestResult::Fail("setup: data past a gap was not kept");
+    }
+    if closed != Some((TcpState::CloseWait, (0, true, 0))) {
+        return TestResult::Fail("data past the FIN is still held or reported");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_fin_drops_data_past_it);
+
 // ── Wakeups in the half-closed states ───────────────────────────────────
 
 /// Data or a FIN arriving after our own FIN (FIN-WAIT-1 / FIN-WAIT-2) must

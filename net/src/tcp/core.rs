@@ -5890,7 +5890,7 @@ fn mstamp_us() -> u64 {
 fn rcv_space_adjust(t: &mut Tcb, copied: usize) {
     t.rcv_space.copied = t.rcv_space.copied.wrapping_add(copied as u32);
     let inq = t.recv_buf.in_order_len().min(u32::MAX as usize) as u32;
-    let ooo_span = t.recv_buf.ooo_span(t.rcv_nxt);
+    let ooo_span = t.recv_buf.ooo_span();
     let advmss = u32::from(t.opts.our_mss.max(MIN_MSS));
     let limit = t.recv_buf.limit.min(u32::MAX as usize) as u32;
     let Some(grown) = t
@@ -9221,26 +9221,6 @@ fn old_data_seen(t: &mut Tcb, seq: u32, end: u32) {
     }
 }
 
-/// What of the arriving `[seq, end)` is here already, as `tcp_data_queue`,
-/// `tcp_data_queue_ofo` and `tcp_ofo_queue` report it: the part below RCV.NXT,
-/// else the first range held out of order that it overlaps.
-fn arrived_before(t: &Tcb, seq: u32, end: u32) -> Option<SackBlock> {
-    let next = t.rcv_nxt;
-    if seq_lt(seq, next) {
-        let right = if seq_lt(next, end) { next } else { end };
-        return Some(SackBlock { left: seq, right });
-    }
-    if seq_geq(seq, next.wrapping_add(t.recv_buf.window())) {
-        // Out of the window: it is dropped unseen.
-        return None;
-    }
-    t.recv_buf
-        .sack_blocks()
-        .iter()
-        .filter_map(|held| held.overlap(seq, end))
-        .min_by_key(|part| part.left.wrapping_sub(next))
-}
-
 /// Queue an arrived payload. Returns `true` if it advanced `rcv_nxt`
 /// (in-order new data); `false` for out-of-order or duplicate data.
 fn enqueue_recv(
@@ -9254,20 +9234,35 @@ fn enqueue_recv(
         rcv_rtt_measure_ts(&mut t, tsecr, payload.len());
     }
     if !super::mem::may_queue_segment(&mut t, seq, payload.len()) {
-        // A D-SACK is about the latest segment.
+        // A D-SACK is about the latest segment. What of this one was here
+        // already is named all the same.
         t.sack_book.set_dsack(None);
+        let next = t.rcv_nxt;
+        if seq_lt(seq, next) {
+            let old = SackBlock {
+                left: seq,
+                right: next,
+            };
+            dsack_set(&mut t, old);
+        }
         return false;
     }
     let before = t.rcv_nxt;
     let end = seq.wrapping_add(payload.len() as u32);
     // `TCP_SKB_CB(skb)->has_rxtstamp`: `skb->tstamp` / `skb_hwtstamps`.
     super::tstamp::note_rx(&mut t, seq, payload.len());
-    let twice = arrived_before(&t, seq, end);
     // `tp->rx_opt.dsack = 0`: a D-SACK is about the latest segment.
     t.sack_book.set_dsack(None);
-    let gap = !t.sack_book.is_empty();
-    let new_rcv = t.recv_buf.accept(seq, payload, before);
+    let gap = t.recv_buf.ooo_span() != 0;
+    let queued = t.recv_buf.queue(seq, payload, before);
+    let new_rcv = queued.rcv_nxt;
     super::mem::settle(&mut t);
+    if queued.sack.is_some() {
+        mib::count(&t, Mib::OfoQueue, 1);
+    }
+    if queued.ofo_merged != 0 {
+        mib::count(&t, Mib::OfoMerge, queued.ofo_merged);
+    }
     if new_rcv != before {
         // "RFC5681. 4.2. SHOULD send immediate ACK, when gap in queue is
         // filled", in part too (`__tcp_ack_snd_check`).
@@ -9279,19 +9274,16 @@ fn enqueue_recv(
         // window of in-sequence data takes at least a round trip to arrive.
         let wnd = t.rcv_wnd;
         t.rcv_space.measure_window(new_rcv, wnd, mstamp_us());
-    } else {
-        // Out-of-order segment: report the range it is held in. One dropped
-        // for want of a window is held nowhere, and is not SACKed.
-        let blocks = t.recv_buf.sack_blocks();
-        if let Some(held) = blocks.iter().find(|held| held.contains(seq)) {
-            t.sack_book.add_range(held.left, held.right);
-        }
+    } else if let Some((left, right)) = queued.sack {
+        // Out-of-order segment: report what is held of it. One dropped for
+        // want of a window or of memory is held nowhere, and is not SACKed.
+        t.sack_book.add_range(left, right);
     }
     t.rcv_nxt = new_rcv;
     if !seq_lt(before, end) {
         old_data_seen(&mut t, seq, end);
-    } else if let Some(block) = twice {
-        dsack_set(&mut t, block);
+    } else if let Some((left, right)) = queued.dup {
+        dsack_set(&mut t, SackBlock { left, right });
     }
     // `tcp_measure_rcv_mss`: `rcv_mss` grows to the largest segment seen,
     // capped at our advertised MSS. A GRO-merged segment carries many wire
@@ -9324,6 +9316,10 @@ fn process_fin(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: us
     }
     t.fin_received = true;
     t.rcv_nxt = t.rcv_nxt.wrapping_add(1);
+    // `tcp_fin`: what lies past the end of the stream is dropped.
+    t.recv_buf.purge_out_of_order();
+    t.sack_book.clear();
+    super::mem::settle(&mut t);
     // FSM transitions: ESTABLISHED → CLOSE-WAIT; the FIN-WAIT callers
     // handle their own transitions.
     if matches!(t.state, TcpState::Established | TcpState::SynReceived) {
