@@ -5928,7 +5928,8 @@ fn smoke_shared_record_is_no_round_trip() -> TestResult {
     let shared = __with_tcb_mut(id, |t| {
         age(t, RECORDS - 1, RTT_NS / 1_000_000);
         t.rtt.srtt_ns = RTT_NS;
-        t.rtt.min_rtt_ns = RTT_NS;
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        t.rtt.update_min(RTT_NS, u64::MAX, now);
         // It has seen reordering: three SACKed segments are no proof.
         t.rack.reord_seen = 1;
         let records = t.retx_queue.len();

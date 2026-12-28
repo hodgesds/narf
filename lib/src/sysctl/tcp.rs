@@ -249,6 +249,26 @@ tunables! {
     /// `tcp_mtu_probing`: not 0, a connection whose segments never get through tries
     /// smaller ones.
     mtu_probing = 0;
+    /// `tcp_slow_start_after_idle`: not 0, the congestion window of a connection that
+    /// did not send for a while, or does not fill it, gets smaller (RFC 2861).
+    slow_start_after_idle = 1;
+    /// `tcp_pacing_ss_ratio` and `tcp_pacing_ca_ratio`: how fast a connection sends in
+    /// slow start and after it, in percent of a window for each round trip.
+    pacing_ss_ratio = 200;
+    pacing_ca_ratio = 120;
+    /// `tcp_min_rtt_wlen`: for how many seconds the shortest round trip counts.
+    min_rtt_wlen = 300;
+    /// `tcp_min_tso_segs`, `tcp_tso_rtt_log`: the fewest segments that a device cuts out
+    /// of one piece, and the round trip, as a power of two in microseconds, for which
+    /// that is as large as the device takes.
+    min_tso_segs = 2;
+    tso_rtt_log = 9;
+    /// `tcp_tso_win_divisor`: which part of the window makes a piece that does not wait
+    /// for more room.
+    tso_win_divisor = 3;
+    /// `tcp_autocorking`: not 0, short writes go together while earlier segments wait in
+    /// the device.
+    autocorking = 1;
     /// `tcp_moderate_rcvbuf`: not 0, the receive buffer grows with what the
     /// application reads in a round trip.
     moderate_rcvbuf = 1;

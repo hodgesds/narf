@@ -18,6 +18,7 @@
 //! - [`mem`] — what the buffers of a connection may take.
 //! - `metrics` — what connections found out about the path, for the next ones.
 //! - [`metrics_genl`] — `ip tcp_metrics`.
+//! - [`rate`] — how fast a connection sends, and how much at a time.
 //! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
@@ -41,6 +42,7 @@ pub mod mib;
 pub mod options;
 pub mod port_users;
 pub mod rack;
+pub mod rate;
 pub mod recovery;
 pub mod retransmit;
 pub mod sack;

@@ -156,12 +156,20 @@ pub(crate) fn install() {
         "ipv4/tcp_moderate_rcvbuf", moderate_rcvbuf, 0, U8_MAX;
         "ipv4/tcp_no_metrics_save", no_metrics_save, 0, U8_MAX;
         "ipv4/tcp_no_ssthresh_metrics_save", no_ssthresh_metrics_save, 0, 1;
+        "ipv4/tcp_slow_start_after_idle", slow_start_after_idle, 0, U8_MAX;
+        "ipv4/tcp_min_tso_segs", min_tso_segs, 1, U8_MAX;
+        "ipv4/tcp_tso_rtt_log", tso_rtt_log, 0, U8_MAX;
+        "ipv4/tcp_tso_win_divisor", tso_win_divisor, 0, U8_MAX;
+        "ipv4/tcp_autocorking", autocorking, 0, 1;
         "ipv4/tcp_early_retrans", early_retrans, 0, 4;
         // `MAX_TCP_SYNCNT`.
         "ipv4/tcp_syn_retries", syn_retries, 1, 127;
         "ipv4/tcp_syn_linear_timeouts", syn_linear_timeouts, 0, 127;
         "ipv4/tcp_ecn", ecn, 0, 2;
         // `proc_dointvec_minmax`.
+        "ipv4/tcp_pacing_ss_ratio", pacing_ss_ratio, 0, 1000;
+        "ipv4/tcp_pacing_ca_ratio", pacing_ca_ratio, 0, 1000;
+        "ipv4/tcp_min_rtt_wlen", min_rtt_wlen, 0, 24 * 60 * 60;
         "ipv4/tcp_rto_min_us", rto_min_us, 1, INT_MAX;
         "ipv4/tcp_rto_max_ms", rto_max_ms, 1000, 120_000;
         // `proc_douintvec`, `proc_douintvec_minmax`.

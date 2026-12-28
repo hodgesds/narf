@@ -3666,9 +3666,11 @@ On such an egress `tcp::core::pump_send` sends one segment at a time:
   the connection's bytes still in the device (`txq::TxAccount`, charged to
   each owned frame and returned when the frame is destroyed) may not exceed
   `txq::tsq_limit` — the larger of two segments and about 1 ms at the pacing
-  rate (`cwnd / srtt`, 200% in slow start, 120% after), capped by
-  `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most one segment is
-  outstanding.
+  rate, capped by `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most
+  one segment is outstanding.
+- A short write waits for the completion of what the connection has in the device,
+  and goes with the next ones (`tcp::rate::autocorks`, `net.ipv4.tcp_autocorking`,
+  counted as `TCPAutoCorking`).
 - The segment is marked sent and offered with `try_xmit`. `Err(Busy)` undoes
   the mark: `snd_nxt` and the send-buffer offset return to the segment's
   start, nothing enters the retransmit queue, no timer is armed and the
@@ -3731,8 +3733,9 @@ buffers from a `system_wq` work (`txq::tx_pool_grow`, counted in
 may register a pool that starts small.
 
 New TCP data is EDT-stamped from the connection's pacing rate
-(`txq::pacing_rate`, `tcp_update_pacing_rate`: 200% of cwnd/srtt in slow
-start, 120% after, capped by `SO_MAX_PACING_RATE` through
+(`tcp::rate::pacing_rate`, `tcp_update_pacing_rate`:
+`net.ipv4.tcp_pacing_ss_ratio` percent of cwnd/srtt in slow start, 200, and
+`tcp_pacing_ca_ratio` after, 120, capped by `SO_MAX_PACING_RATE` through
 `tcp::core::set_max_pacing_rate`) into `TxSkbInfo::edt_ns`
 (`txq::edt_stamp`, `tcp_wstamp_ns`). With the `fq` qdisc grafted
 (`net/src/fq.rs`, Linux `sch_fq.c`: per-flow DRR, `TC_PRIO_CONTROL`
@@ -3744,6 +3747,21 @@ bounding what pacing holds; other qdiscs ignore the stamp, as in Linux.
 rate from its bottleneck-bandwidth model instead of cwnd/srtt, so its
 EDT stamps are spaced by `pacing_gain * bw` on this qdisc; CUBIC
 remains the default and unimplemented names are refused.
+
+A device that cuts segments gets what the connection sends in about a millisecond,
+at least `net.ipv4.tcp_min_tso_segs` segments, and more on a short way: as much as it
+takes for a round trip below `2 ^ tcp_tso_rtt_log` microseconds, half of that for each
+time that again (`tcp::rate::piece`, `tcp_tso_autosize`). Data for which there is
+little room waits for the next ACK if that comes soon (`tcp::rate::waits_for_ack`,
+`tcp_tso_should_defer`, `tcp_tso_win_divisor`). The shortest round trip is that of the
+last `tcp_min_rtt_wlen` seconds, 300 (`RttEstimator::update_min`).
+
+An ACK makes the congestion window larger only if the connection filled it, or half of
+it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With
+`net.ipv4.tcp_slow_start_after_idle`, which is on, a connection that sent nothing for
+longer than its timeout goes on with half of the window for each timeout, and one that
+does not fill its window for that time loses half of what it does not use; neither gets
+less than a new connection has. This does not hold for BBR.
 
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3; the

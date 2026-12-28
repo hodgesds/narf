@@ -524,6 +524,14 @@ pub(crate) struct Delivered {
 }
 
 impl Delivered {
+    /// `FLAG_ACK_MAYBE_DELAYED`: an ACK of `acked` bytes tells of nothing but one
+    /// segment smaller than `mss`, with none before it on the way. `total` is
+    /// `tp->delivered` now.
+    pub(crate) fn may_be_delayed(&self, acked: u32, mss: u32, total: u32) -> bool {
+        let alone = |(_, _, before): (u64, u32, u32)| before.wrapping_add(1) == total;
+        (1..mss).contains(&acked) && !self.retrans_acked && self.newest.is_some_and(alone)
+    }
+
     /// `tcp_rate_skb_delivered`.
     fn note(&mut self, r: &OutSeg) {
         let newer = self.newest.is_none_or(|(sent, end, _)| {
@@ -1834,7 +1842,7 @@ pub(crate) fn simple_retransmit(t: &mut Tcb, mss: u32) -> bool {
 }
 
 /// `tcp_current_ssthresh`.
-fn current_ssthresh(t: &Tcb) -> u32 {
+pub(super) fn current_ssthresh(t: &Tcb) -> u32 {
     if matches!(t.loss.ca_state, CaState::Cwr | CaState::Recovery) {
         t.cong.ssthresh
     } else {
@@ -2114,6 +2122,7 @@ fn note_attempt(t: &mut Tcb, segs: u32, now: u64) {
 pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
     fragment(t, start);
     fragment(t, end);
+    super::rate::sent(t, false);
     let now = now_cycles();
     let delivered = t.loss.delivered;
     let fin = t.fin_sent && end == t.fin_seq.wrapping_add(1);
@@ -2216,6 +2225,7 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     };
     if let Some(rtt) = rtt {
         let (una, high) = (t.snd_una, t.snd_nxt);
+        super::rate::measured(t, rtt, false);
         t.rtt.sample_acked(rtt, una, high);
     }
     t.loss.marked = false;

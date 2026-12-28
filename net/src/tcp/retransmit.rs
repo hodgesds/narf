@@ -83,11 +83,13 @@ pub struct RttEstimator {
     /// Number of timeout backoffs since the last usable RTT sample
     /// (`icsk_backoff`).
     pub backoff_count: u32,
-    /// Minimum RTT sample seen (`RACK.min_RTT`, RFC 8985 §6.1; Linux
-    /// `tcp_min_rtt`). 0 until the first sample. Linux windows this
-    /// estimate (`minmax` over the connection); NARF keeps the plain
-    /// minimum, so the RACK reordering window only ever shrinks.
+    /// The shortest round trip of the last `tcp_min_rtt_wlen` seconds
+    /// (`tcp_min_rtt`, `RACK.min_RTT` of RFC 8985 §6.1). 0 until the first sample.
     pub min_rtt_ns: u64,
+    /// When that was measured, in nanoseconds since the start.
+    min_rtt_at: u64,
+    /// The next best ones after it, each with its time (`struct minmax`).
+    min_rtt_later: [(u64, u64); 2],
 }
 
 impl Default for RttEstimator {
@@ -111,7 +113,39 @@ impl RttEstimator {
             valid: false,
             backoff_count: 0,
             min_rtt_ns: 0,
+            min_rtt_at: 0,
+            min_rtt_later: [(0, 0); 2],
         }
+    }
+
+    /// `minmax_running_min` (lib/win_minmax.c): a round trip of `rtt_ns` was measured
+    /// `now` nanoseconds after the start. The shortest one of the last `window`
+    /// nanoseconds counts; of the ones after it, the best of the last three quarters and
+    /// of the last half of the window are kept for when it is too old.
+    pub fn update_min(&mut self, rtt_ns: u64, window: u64, now: u64) {
+        let new = (rtt_ns.max(1), now);
+        let [second, third] = &mut self.min_rtt_later;
+        let mut first = (self.min_rtt_ns, self.min_rtt_at);
+        if first.0 == 0 || new.0 <= first.0 || now.saturating_sub(third.1) > window {
+            (first, *second, *third) = (new, new, new);
+        } else if new.0 <= second.0 {
+            (*second, *third) = (new, new);
+        } else if new.0 <= third.0 {
+            *third = new;
+        }
+        // `minmax_subwin_update`.
+        let age = now.saturating_sub(first.1);
+        if age > window {
+            (first, *second, *third) = (*second, *third, new);
+            if now.saturating_sub(first.1) > window {
+                (first, *second, *third) = (*second, *third, new);
+            }
+        } else if second.1 == first.1 && age > window / 4 {
+            (*second, *third) = (new, new);
+        } else if third.1 == second.1 && age > window / 2 {
+            *third = new;
+        }
+        (self.min_rtt_ns, self.min_rtt_at) = first;
     }
 
     /// Returns the RTO in nanoseconds. Use this when arming the retransmit
@@ -134,6 +168,8 @@ impl RttEstimator {
     /// [`Self::sample_acked`] without sequence numbers: the round trip that
     /// bounds `rttvar`'s decay never ends.
     pub fn sample(&mut self, rtt_ns: u64) {
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        self.update_min(rtt_ns, u64::MAX, now);
         self.sample_acked(rtt_ns, 0, 0);
     }
 
@@ -143,9 +179,6 @@ impl RttEstimator {
     pub fn sample_acked(&mut self, rtt_ns: u64, snd_una: u32, snd_nxt: u32) {
         // `min(mrtt_us, TCP_RTT_MAX_US)`, and `max(1U, srtt)`.
         let rtt_ns = rtt_ns.clamp(1, RTO_MAX_NS);
-        if self.min_rtt_ns == 0 || rtt_ns < self.min_rtt_ns {
-            self.min_rtt_ns = rtt_ns;
-        }
         if self.valid {
             let shorter = rtt_ns < self.srtt_ns;
             let err = rtt_ns.abs_diff(self.srtt_ns);
@@ -321,6 +354,36 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/retransmit", min_rtt_tracks_smallest_sample);
+
+    /// `net.ipv4.tcp_min_rtt_wlen`: a round trip that is older than the window does not
+    /// count any more, and the best one since then takes its place.
+    fn an_old_shortest_round_trip_is_forgotten() -> narf_kernel_test::TestResult {
+        let mut e = RttEstimator::new();
+        // One sample every ten seconds, of a window of 100 s: 50 ms at first, then
+        // 80 ms, and 90 ms from the path that is longer now.
+        let mut seen = alloc::vec::Vec::new();
+        for (at, rtt) in [
+            50, 80, 80, 80, 80, 80, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            e.update_min(rtt * MS, 100_000 * MS, 1 + at as u64 * 10_000 * MS);
+            seen.push(e.min_rtt_ns / MS);
+        }
+        // 100 s after it was measured, 50 ms still counts, and one sample later not.
+        narf_kernel_test::kt_assert!(seen[..11].iter().all(|&rtt| rtt == 50));
+        narf_kernel_test::kt_assert_eq!(seen[11], 80);
+        narf_kernel_test::kt_assert_eq!(seen[16], 90);
+        // A shorter one counts at once.
+        e.update_min(20 * MS, 100_000 * MS, 180_000 * MS);
+        narf_kernel_test::kt_assert_eq!(e.min_rtt_ns, 20 * MS);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!(
+        "net/tcp/retransmit",
+        an_old_shortest_round_trip_is_forgotten
+    );
 
     /// The 200 ms floor is on the deviation, not on the RTO: a steady
     /// 300 ms path keeps 200 ms of slack. With the floor on the RTO alone it

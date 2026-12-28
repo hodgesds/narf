@@ -147,6 +147,9 @@ pub enum Mib {
     /// `TCPSpuriousRtxHostQueues`: retransmissions left out because the
     /// device still had the segment.
     SpuriousRtxHostQueues,
+    /// `TCPAutoCorking`: short writes held for the next one while earlier segments
+    /// were in the device.
+    AutoCorking,
     /// `TCPRetransFail`: retransmissions the device refused.
     RetransFail,
     /// `TCPSynRetrans`: SYNs and SYN-ACKs resent.
@@ -220,6 +223,7 @@ const NAMES: [&str; COUNT] = [
     "TCPACKSkippedTimeWait",
     "TCPACKSkippedChallenge",
     "TCPSpuriousRtxHostQueues",
+    "TCPAutoCorking",
     "TCPRetransFail",
     "TCPSynRetrans",
     "TCPKeepAlive",

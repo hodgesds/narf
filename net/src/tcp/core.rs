@@ -81,6 +81,7 @@ use super::options::{
     encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy, MIN_MSS,
 };
 use super::port_users::{self, PortSharing};
+use super::rate;
 use super::recovery::{
     self, AckFlags, CaState, Delivered, LossProbe, LossState, ProbeAction, Rexmit, RtoAction,
     XmitTimer,
@@ -227,6 +228,8 @@ pub struct Tcb {
     pub ctl: Namespace,
     /// The metrics of the route.
     pub(super) dst: crate::route::metrics::Held,
+    /// How far it fills its congestion window.
+    pub(super) usage: rate::Usage,
     /// [`remove_tcb`] ran: the connection is in no table any more.
     pub removed: bool,
     /// Address family discriminator. IPv4 addresses remain in the compact
@@ -903,22 +906,7 @@ fn emit_tcb_frame_on(
     let mut wstamp_before = None;
     if charge && queued.is_some() {
         let mut tcb = arc.lock();
-        // BBR sets `sk_pacing_rate` from its model
-        // (`bbr_set_pacing_rate`); other algorithms keep the generic
-        // `tcp_update_pacing_rate`. `SO_MAX_PACING_RATE` caps both.
-        let cc_rate = {
-            let t: &Tcb = &tcb;
-            t.cc.pacing_rate(&t.cong)
-        };
-        let rate = match cc_rate {
-            Some(rate) => rate.min(tcb.max_pacing_rate),
-            None => crate::txq::pacing_rate(
-                tcb.cong.effective_cwnd(),
-                tcb.cong.ssthresh,
-                tcb.rtt.srtt_ns / 1000,
-                tcb.max_pacing_rate,
-            ),
-        };
+        let rate = rate::pacing_rate(&tcb);
         tcb.pacing_rate = rate;
         wstamp_before = Some(tcb.wstamp_ns);
         info.edt_ns = crate::txq::edt_stamp(
@@ -1313,6 +1301,7 @@ impl Tcb {
             net_ns_id: 0,
             ctl: Namespace::Initial,
             dst: Default::default(),
+            usage: Default::default(),
             removed: false,
             is_ipv6: false,
             v4_mapped: false,
@@ -4374,6 +4363,7 @@ fn send_now(
             return Err(errno::EAGAIN as i32);
         }
         let room = (lowat - queued) as usize;
+        rate::restart_after_idle(&mut t);
         let n = super::mem::queue_to_send(&mut t, &buf[..buf.len().min(room)]);
         if let (true, Some((sk, sockc))) = (n > 0, tstamp) {
             let write_seq = t
@@ -4381,6 +4371,9 @@ fn send_now(
                 .unacked_head_seq
                 .wrapping_add(t.send_buf.len() as u32);
             super::tstamp::tcp_tx_timestamp(&arc, &mut t, sk, sockc, write_seq.wrapping_sub(1));
+        }
+        if n > 0 && rate::autocorks(&mut t) {
+            return Ok(n);
         }
         n
     };
@@ -6114,6 +6107,8 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
     let seq_len = end.wrapping_sub(seq);
     let now = narf_scheduler::narf_time::now_cycles();
     t.flightsize = t.flightsize.saturating_add(seq_len);
+    let first = t.retx_queue.is_empty();
+    rate::sent(t, first);
     recovery::count_prr_out(t, seq_len);
     if share_record(t, seq, seq_len, flags, now) {
         if let Some(back) = t.retx_queue.back_mut() {
@@ -6142,7 +6137,6 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
     while at > 0 && seq_gt(t.retx_queue[at - 1].seq, seq) {
         at -= 1;
     }
-    let first = t.retx_queue.is_empty();
     t.retx_queue.insert(at, seg);
     recovery::new_data_sent(t, first);
 }
@@ -6725,9 +6719,9 @@ fn usable_window(t: &Tcb, probe: bool, mss: u32) -> u32 {
 /// window / MSS. Called on each `tcp_send` and after each ACK. It sends new
 /// data only; [`retransmit_lost`] resends.
 pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let (id, writable_before) = {
+    let (id, writable_before, first) = {
         let t = arc.lock();
-        (t.id, t.user_can_write())
+        (t.id, t.user_can_write(), t.snd_nxt)
     };
     // Cache the selected interface before segment sizing below. Otherwise the
     // first call to `send_data` resolves it only after this loop chose MSS
@@ -6741,7 +6735,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     // cannot take.
     if let Some(driver) = egress.dev.tx_backpressure() {
         pump_send_queued(arc, &egress, driver.as_ref());
-        let writable_after = arc.lock().user_can_write();
+        let writable_after = sender_stops(arc, first);
         if !writable_before && writable_after {
             crate::readiness::notify(id as u64);
         }
@@ -6767,11 +6761,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     .as_ref()
                     .map_or(0u32, |e| e.dev.offloads.max_tso_bytes)
             };
-            let seg_cap = if tso_max > 0 {
-                tso_max.saturating_sub(128).max(mss)
-            } else {
-                mss
-            };
+            let seg_cap = rate::piece(&t, tso_max, mss);
             let tso_arg = if tso_max > 0 { Some(mss as u16) } else { None };
             if usable == 0 {
                 // Arm persist only when the RECEIVER's window is closed.
@@ -6789,6 +6779,9 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // A probe does not wait for more data (`TCP_NAGLE_OFF`).
             let hold = !probe && !t.loss.nagle_off;
             if (t.nagle_enabled || t.cork_enabled) && small && in_flight > 0 && hold {
+                break;
+            }
+            if hold && rate::waits_for_ack(&t, usable, seg_cap, mss) {
                 break;
             }
             if unsent == 0 {
@@ -6884,10 +6877,19 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             break;
         }
     }
-    let writable_after = arc.lock().user_can_write();
+    let writable_after = sender_stops(arc, first);
     if !writable_before && writable_after {
         crate::readiness::notify(id as u64);
     }
+}
+
+/// `pump_send`, which found SND.NXT at `first`, is done for now. Whether there is
+/// room for more to send.
+fn sender_stops(arc: &Arc<IrqSafeSpinLock<Tcb>>, first: u32) -> bool {
+    let mut t = arc.lock();
+    let sent = t.snd_nxt != first;
+    rate::validate(&mut t, sent);
+    t.user_can_write()
 }
 
 /// The local queue dropped the first of `chunks`, which start at `seq` and
@@ -6976,11 +6978,7 @@ fn pump_send_queued_once(
             } else {
                 egress.dev.offloads.max_tso_bytes
             };
-            let seg_cap = if tso_max > 0 {
-                tso_max.saturating_sub(128).max(mss)
-            } else {
-                mss
-            };
+            let seg_cap = rate::piece(&t, tso_max, mss);
             if usable == 0 {
                 // Same rule as the batch sender: persist only for a closed
                 // receive window.
@@ -6994,6 +6992,9 @@ fn pump_send_queued_once(
             if (t.nagle_enabled || t.cork_enabled) && unsent < mss && in_flight > 0 && hold {
                 return;
             }
+            if hold && rate::waits_for_ack(&t, usable, seg_cap, mss) {
+                return;
+            }
             let fin_only = unsent == 0;
             if fin_only && !(t.fin_sent && t.snd_nxt == t.fin_seq) {
                 return;
@@ -7003,9 +7004,7 @@ fn pump_send_queued_once(
                 let throttled = t.tx_bind.as_ref().is_some_and(|bind| {
                     let limit = crate::txq::tsq_limit(
                         take,
-                        t.cong.effective_cwnd(),
-                        t.cong.ssthresh,
-                        t.rtt.srtt_ns / 1000,
+                        rate::pacing_rate(&t),
                         t.ctl.limit_output_bytes.unsigned(),
                     );
                     // "Always send skb if rtx queue is empty or has one
@@ -9351,6 +9350,9 @@ fn handle_ack(
         .filter(|&rtt| rtt > 0);
     if let Some(rtt) = sample_rtt_ns.filter(|_| ack_in_range) {
         let high = t.snd_nxt;
+        let acked = ack.wrapping_sub(prior_una);
+        let delayed = delivered.may_be_delayed(acked, mss, t.loss.delivered);
+        rate::measured(&mut t, rtt, delayed);
         t.rtt.sample_acked(rtt, ack, high);
     }
     flags.dupack = dup_candidate
@@ -9401,8 +9403,10 @@ fn handle_ack(
             now_cycles: now,
         };
         let tcb: &mut Tcb = &mut t;
-        tcb.cc.on_ack_sample(&mut tcb.cong, sample);
-        tcb.cong.clamp();
+        if tcb.cc.has_cong_control() || rate::is_limited(tcb) {
+            tcb.cc.on_ack_sample(&mut tcb.cong, sample);
+            tcb.cong.clamp();
+        }
     }
     // `tcp_check_space` → `tcp_new_space`: a writer that ran out of
     // buffer gets room for twice the congestion window

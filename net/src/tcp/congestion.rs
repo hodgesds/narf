@@ -468,7 +468,7 @@ pub trait CongestionControl: Send + Sync + 'static {
 
     /// The policy's own pacing rate in bytes/s (`sk_pacing_rate`),
     /// when it has one: BBR's `pacing_gain * bottleneck_bw`. `None`
-    /// keeps the generic `tcp_update_pacing_rate` (200%/120% of
+    /// keeps the generic `tcp_update_pacing_rate` (a percentage of
     /// cwnd/srtt). The caller still caps by `SO_MAX_PACING_RATE`.
     fn pacing_rate(&self, _state: &CcState) -> Option<u64> {
         None
