@@ -2713,7 +2713,9 @@ older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
-limit) a second for the network namespace. TIME-WAIT answers every segment but a reset and a
+limit) a second for the network namespace: from half the limit to one and a half
+times it, drawn for each second, in the arithmetic of a `u32` as in Linux, so that 0
+stands for a number of all of them. TIME-WAIT answers every segment but a reset and a
 bare ACK at `RCV.NXT` under the same limit, and a reset that fails PAWS does not
 end it (`tcp_timewait_state_process`). `tcp::mib` counts refusals, challenge
 ACKs and the answers held back. The advertised window ends at the furthest edge
