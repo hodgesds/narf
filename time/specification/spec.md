@@ -567,6 +567,11 @@ on this path (that is §3.5's smear), and PPS.
   must not allocate, free, block or cancel their own timer. Sleeper expiry
   wakes by reference only, so no `Arc` is released in IRQ context: the
   `Waker` is dropped by the sleeper's owner, in task context.
+- A queued timer is a link that every domain follows (arm, cancel and expiry
+  walk the CPU's queue under its base lock), so the timer inside a sleep or a
+  timeout is a shared (FRAME-keyed) allocation, never one from the keyed slab
+  window of the domain whose task sleeps. An owner that embeds a timer in an
+  object of its own allocates that object the same way.
 - Each CPU's timer interrupt expires only its own base and its clockevent
   carries only its own next event: a CPU that is stuck (interrupts masked,
   or never returning to its executor) delays only timers queued on it. No

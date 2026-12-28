@@ -39,6 +39,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_lib::tracepoint::{self, Tp};
+use narf_memory::SharedAlloc;
 
 /// `HZ`: jiffies per second.
 pub const HZ: u64 = 1000;
@@ -1297,7 +1298,10 @@ fn process_timeout(r: TimerRef) {
 }
 
 /// `schedule_timeout`-style coarse timeout handle.
-pub struct TimeoutHandle(Box<TimeoutNode>);
+///
+/// The node is a shared (FRAME-keyed) allocation: arming or expiring another
+/// timer of the same bucket writes its links, from whatever domain runs.
+pub struct TimeoutHandle(Box<TimeoutNode, SharedAlloc>);
 
 impl core::fmt::Debug for TimeoutHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1310,12 +1314,15 @@ impl core::fmt::Debug for TimeoutHandle {
 impl TimeoutHandle {
     /// A new, idle timeout. `flags` as for [`TimerList::new`].
     pub fn new(flags: u32) -> Self {
-        Self(Box::new(TimeoutNode {
-            timer: TimerList::new(process_timeout, flags),
-            waker: IrqSafeSpinLock::new(None),
-            owner_task: AtomicU64::new(0),
-            site: AtomicPtr::new(ptr::null_mut()),
-        }))
+        Self(Box::new_in(
+            TimeoutNode {
+                timer: TimerList::new(process_timeout, flags),
+                waker: IrqSafeSpinLock::new(None),
+                owner_task: AtomicU64::new(0),
+                site: AtomicPtr::new(ptr::null_mut()),
+            },
+            SharedAlloc,
+        ))
     }
 
     /// (Re)arm to wake `waker` at jiffy `expires`; the caller is recorded as
@@ -1353,6 +1360,13 @@ impl TimeoutHandle {
     /// Whether the timeout is still pending.
     pub fn is_pending(&self) -> bool {
         self.0.timer.is_pending()
+    }
+
+    /// Address of the wheel node (tests: it must not sit in a domain slab
+    /// window).
+    #[doc(hidden)]
+    pub fn __node_addr_for_test(&self) -> usize {
+        &*self.0 as *const TimeoutNode as usize
     }
 }
 
