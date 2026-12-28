@@ -1133,6 +1133,9 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
             return Ok(());
         }
         let message = build_newlink(&link, d.seq, 0, d.net_admin, ext_mask);
+        if ext_mask & super::RTEXT_FILTER_NAME_ONLY != 0 {
+            return d.push_checked(message, flags);
+        }
         d.push_target(message, flags, IFLA_TARGET_NETNSID)
     });
     // A pass holds no lock over all devices: what changed meanwhile marks the

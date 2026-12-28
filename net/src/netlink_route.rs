@@ -124,10 +124,14 @@ pub const IFLA_TXQLEN: u16 = 13;
 pub const IFLA_OPERSTATE: u16 = 16;
 pub const IFLA_LINKMODE: u16 = 17;
 pub const IFLA_STATS64: u16 = 23;
+/// `struct rtnl_link_stats`: the same in 32 bits each.
+pub const IFLA_STATS: u16 = 7;
 pub const IFLA_GROUP: u16 = 27;
 pub const IFLA_AF_SPEC: u16 = 26;
 /// In `IFLA_EXT_MASK`: a link message is to be without statistics.
 const RTEXT_FILTER_SKIP_STATS: u32 = 1 << 3;
+/// A link message has the names of the device and nothing else.
+const RTEXT_FILTER_NAME_ONLY: u32 = 1 << 8;
 pub const IFLA_CARRIER: u16 = 33;
 /// `IFLA_XDP` and its nested `IFLA_XDP_*`.
 pub const IFLA_XDP: u16 = 43;
@@ -415,6 +419,18 @@ fn link_stats64(stats: Option<&crate::iface::IfaceCounterSnapshot>) -> Vec<u8> {
     bytes
 }
 
+/// `copy_rtnl_link_stats`: the lower half of each number of [`link_stats64`] but the last,
+/// `rx_otherhost_dropped`, which `struct rtnl_link_stats` has not.
+fn link_stats(stats64: &[u8]) -> Vec<u8> {
+    const NUMBERS: usize = 24;
+    let numbers = stats64.chunks_exact(8).take(NUMBERS);
+    let halves = numbers.flat_map(|number| {
+        let number = number.first_chunk().map_or(0, |n| u64::from_ne_bytes(*n));
+        (number as u32).to_ne_bytes()
+    });
+    halves.collect()
+}
+
 /// The number of the master of the device `name` (`netdev_master_upper_dev_get`).
 fn master_ifindex(name: &str) -> Option<u32> {
     let dev = crate::iface::uid_of(name)?;
@@ -448,6 +464,9 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool, ext_mask:
     let mut name_bytes = link.ifname.as_bytes().to_vec();
     name_bytes.push(0);
     push_rtattr(&mut body, IFLA_IFNAME, &name_bytes);
+    if ext_mask & RTEXT_FILTER_NAME_ONLY != 0 {
+        return frame_message(RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body);
+    }
     if !link.mac.is_empty() {
         push_rtattr(&mut body, IFLA_ADDRESS, &link.mac);
         push_rtattr(&mut body, IFLA_BROADCAST, &[0xFF; 6]);
@@ -467,7 +486,9 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool, ext_mask:
     push_rtattr(&mut body, IFLA_GROUP, &link.netdev_group.to_ne_bytes());
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
     if ext_mask & RTEXT_FILTER_SKIP_STATS == 0 {
-        push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
+        let stats = link_stats64(link.stats.as_ref());
+        push_rtattr(&mut body, IFLA_STATS64, &stats);
+        push_rtattr(&mut body, IFLA_STATS, &link_stats(&stats));
     }
     // `put_master_ifindex`: the master upper device (`netdev_master_upper_dev_get`).
     if let Some(master) = master_ifindex(&link.name) {
@@ -1490,7 +1511,8 @@ pub(crate) fn build_get_in(
                 let ext_mask = tb[dump::IFLA_EXT_MASK].map_or(0, |attr| dump::attr_u32(req, attr));
                 let mut message = build_newlink(link, seq, pid, net_admin, ext_mask);
                 clear_multipart(&mut message);
-                if let Some((_, id)) = &target {
+                let brief = ext_mask & RTEXT_FILTER_NAME_ONLY != 0;
+                if let Some((_, id)) = target.as_ref().filter(|_| !brief) {
                     let kind = link_ops::IFLA_TARGET_NETNSID;
                     prepend_attr(&mut message, 16, kind, &id.to_ne_bytes());
                 }

@@ -113,6 +113,52 @@ narf_kernel_test::kernel_test_in!(
     getlink_dump_has_loopback_and_terminates
 );
 
+/// `rtnl_fill_stats`, `RTEXT_FILTER_NAME_ONLY`: the statistics are there with 32 bits as well,
+/// and a reader that wants the names of the devices alone gets nothing else.
+fn getlink_has_both_statistics_or_names_alone() -> narf_kernel_test::TestResult {
+    let links = |ext_mask: u32| {
+        let mut body = vec![0; 16];
+        push_rtattr(
+            &mut body,
+            dump::IFLA_EXT_MASK as u16,
+            &ext_mask.to_ne_bytes(),
+        );
+        build_dump(&frame_message(
+            RTM_GETLINK,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            43,
+            0,
+            &body,
+        ))
+    };
+    let all = links(0);
+    let wide = find_rtattr(&all[0], 16, IFLA_STATS64).expect("link has IFLA_STATS64");
+    let narrow = find_rtattr(&all[0], 16, IFLA_STATS).expect("link has IFLA_STATS");
+    narf_kernel_test::kt_assert_eq!(narrow.len(), 24 * 4);
+    let halves: Vec<u8> = wide
+        .chunks_exact(8)
+        .take(24)
+        .flat_map(|n| (u64::from_ne_bytes(n.try_into().unwrap()) as u32).to_ne_bytes())
+        .collect();
+    narf_kernel_test::kt_assert_eq!(narrow, halves);
+    // SKIP_STATS, NAME_ONLY.
+    let brief = links(1 << 3);
+    narf_kernel_test::kt_assert!(find_rtattr(&brief[0], 16, IFLA_STATS).is_none());
+    let names = links(1 << 8);
+    narf_kernel_test::kt_assert_eq!(names.len(), all.len());
+    // The header, `struct ifinfomsg`, and `lo` with its end.
+    narf_kernel_test::kt_assert_eq!(names[0].len(), NLMSG_HDRLEN + 16 + 8);
+    narf_kernel_test::kt_assert_eq!(
+        find_rtattr(&names[0], 16, IFLA_IFNAME).as_deref(),
+        Some(&b"lo\0"[..])
+    );
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    getlink_has_both_statistics_or_names_alone
+);
+
 fn getlink_point_query_returns_one_non_multipart_link() -> narf_kernel_test::TestResult {
     let mut body = vec![0, 0];
     body.extend_from_slice(&0u16.to_ne_bytes());
