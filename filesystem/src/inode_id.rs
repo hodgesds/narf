@@ -131,9 +131,43 @@ pub enum PseudoFs {
 }
 
 impl PseudoFs {
+    const ALL: [Self; 8] = [
+        Self::Pipe,
+        Self::Sock,
+        Self::AnonInode,
+        Self::Pid,
+        Self::Ns,
+        Self::DmaBuf,
+        Self::Shm,
+        Self::SecretMem,
+    ];
+
     fn slot(self) -> &'static AtomicU64 {
         static DEVS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
         &DEVS[self as usize]
+    }
+
+    /// The superblock that has the `st_dev` `dev`, if it is one of these.
+    pub fn of_dev(dev: u64) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|fs| dev != 0 && fs.slot().load(Ordering::Acquire) == dev)
+    }
+
+    /// The id of the mount that `kern_mount` made of it, allocated on first
+    /// use. That mount is in no mount namespace.
+    pub fn mount_id(self) -> u64 {
+        static IDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+        let slot = &IDS[self as usize];
+        let id = slot.load(Ordering::Acquire);
+        if id != 0 {
+            return id;
+        }
+        let fresh = crate::alloc_mount_id();
+        match slot.compare_exchange(0, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => fresh,
+            Err(existing) => existing,
+        }
     }
 
     /// The superblock's `st_dev`, allocated on first use.
@@ -210,6 +244,16 @@ mod tests {
         }
         if PseudoFs::Pipe.dev() == PseudoFs::Sock.dev() {
             return TestResult::Fail("two pseudo superblocks share an st_dev");
+        }
+        if PseudoFs::of_dev(PseudoFs::Sock.dev()) != Some(PseudoFs::Sock)
+            || PseudoFs::of_dev(0).is_some()
+            || PseudoFs::of_dev(alloc_anon_dev()).is_some()
+        {
+            return TestResult::Fail("an st_dev names the wrong pseudo superblock");
+        }
+        let mount = PseudoFs::Pipe.mount_id();
+        if mount == 0 || mount != PseudoFs::Pipe.mount_id() || mount == PseudoFs::Sock.mount_id() {
+            return TestResult::Fail("a pseudo superblock's mount id is 0, unstable or shared");
         }
         if alloc_anon_dev() == PseudoFs::Pipe.dev() {
             return TestResult::Fail("a new anonymous device reused pipefs's st_dev");

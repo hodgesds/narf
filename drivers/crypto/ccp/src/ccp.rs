@@ -99,7 +99,7 @@ use narf_bus::{BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch, ProbeEr
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::amd_ccp::{
     passthru_function, queue_reg, CcpError, CcpMmio, Desc, COMMANDS_PER_QUEUE, DESC_SIZE_BYTES,
@@ -210,7 +210,7 @@ pub struct CcpDevice {
     name: String,
     variant: Variant,
     queues: Vec<QueueInfo>,
-    hw: IrqSafeSpinLock<Hw>,
+    hw: SharedRegistryLock<Hw>,
     /// Completion arrives by interrupt: waiters sleep until the
     /// handler wakes them instead of re-polling the status registers.
     irq_driven: AtomicBool,
@@ -483,7 +483,7 @@ impl CcpDevice {
             name,
             variant,
             queues,
-            hw: IrqSafeSpinLock::new(Hw {
+            hw: SharedRegistryLock::new(Hw {
                 mmio,
                 q: states,
                 cmd: VecDeque::new(),
@@ -687,6 +687,9 @@ impl CcpDevice {
             if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
                 return v;
             }
+            // In a module the flow reads the clock, which answers too.
+            #[cfg(feature = "builtin")]
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
     }

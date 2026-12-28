@@ -2,16 +2,17 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+use super::handler_sys_statmount::MNT_UNIQUE_ID_OFFSET;
 #[allow(unused_imports)]
 use super::*;
-use crate::file_handle::{self, FileHandle};
+use crate::file_handle::{self, Exports, FileHandle};
 use crate::fsnotify::object::Inode;
+use narf_filesystem::inode_id::PseudoFs;
 
 /// `name_to_handle_at(dirfd, pathname, handle, mount_id, flags)`.
 pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
     const AT_EMPTY_PATH: u64 = 0x1000;
     const AT_SYMLINK_FOLLOW: u64 = 0x400;
-    const AT_HANDLE_CONNECTABLE: u64 = 0x002;
     let a = *ctx.args();
     let flags = a.arg4;
     if flags
@@ -61,61 +62,6 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok((-EBADF) as u64));
             return;
         }
-        // An ns-fd encodes to an nsfs handle, not to the generic inode one.
-        // `nsfs_encode_fh` carries id, type AND inode: the id alone would
-        // locate the namespace, and the other two are what let the decoder
-        // notice that a handle kept across a reboot now names a different
-        // one.
-        #[cfg(feature = "container")]
-        {
-            let held = fd::with_table(task, |t| {
-                t.get(dirfd).and_then(|e| {
-                    e.ops
-                        .as_any()
-                        .and_then(|x| x.downcast_ref::<crate::namespaces::NsFd>())
-                        .map(|nsfd| nsfd.held().clone())
-                })
-            })
-            .flatten();
-            if let Some(held) = held {
-                use super::handler_nsfs::{encode_handle, FILEID_NSFS, NSFS_FILE_HANDLE_SIZE};
-                let mut cap = [0u8; 4];
-                // SAFETY: copy_from_user validates the 4-byte read.
-                if unsafe { copy_from_user(&mut cap, a.arg2) }.is_err() {
-                    ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-                    return;
-                }
-                let need = NSFS_FILE_HANDLE_SIZE as u32;
-                if u32::from_ne_bytes(cap) < need {
-                    // `*max_len = NSFS_FID_SIZE_U32_LATEST; return
-                    // FILEID_INVALID;` — report the size and fail, so the
-                    // caller retries with a big enough buffer.
-                    // SAFETY: copy_to_user validates the 4-byte destination.
-                    let _ = unsafe { copy_to_user(a.arg2, &need.to_ne_bytes()) };
-                    ctx.set_return(SyscallReturn::ok((-EOVERFLOW) as u64));
-                    return;
-                }
-                let mut hdr = [0u8; 8];
-                hdr[0..4].copy_from_slice(&need.to_ne_bytes());
-                hdr[4..8].copy_from_slice(&FILEID_NSFS.to_ne_bytes());
-                // SAFETY: copy_to_user validates the 8-byte header.
-                let h1 = unsafe { copy_to_user(a.arg2, &hdr) };
-                // SAFETY: copy_to_user validates the 16-byte body.
-                let h2 = unsafe { copy_to_user(a.arg2 + 8, &encode_handle(&held)) };
-                if h1.is_err() || h2.is_err() {
-                    ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-                    return;
-                }
-                if a.arg3 != 0 {
-                    // nsfs is its own mount; NARF has no id for it, and
-                    // Linux's is not stable across boots either.
-                    // SAFETY: copy_to_user validates the 4-byte destination.
-                    let _ = unsafe { copy_to_user(a.arg3, &0i32.to_ne_bytes()) };
-                }
-                ctx.set_return(SyscallReturn::ok(0));
-                return;
-            }
-        }
         let named = if dirfd as i32 == AT_FDCWD {
             walk_empty_path(task, i64::from(AT_FDCWD))
                 .map_err(|errno| -errno)
@@ -123,7 +69,7 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
         } else {
             fd::lookup(task, dirfd)
                 .ok_or(EBADF)
-                .and_then(|file| handle_of_file(&*file.ops, &file.description))
+                .and_then(|file| handle_of_file(&file.ops, &file.description))
         };
         ctx.set_return(give_handle(named, flags, a.arg2, a.arg3));
         return;
@@ -139,6 +85,19 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
     // `lookup_flags = (flag & AT_SYMLINK_FOLLOW) ? LOOKUP_FOLLOW : 0;` — a
     // final symlink is encoded as itself unless the caller asks otherwise.
     let follow = flags & AT_SYMLINK_FOLLOW != 0;
+    // No name leads to the namespace that a link of `/proc/<pid>/ns` does.
+    #[cfg(feature = "container")]
+    if follow {
+        let named = match namespace_at(task, dirfd_i, &raw) {
+            Ok(None) => None,
+            Ok(Some(namespace)) => Some(handle_of_kernel_file(&namespace).ok_or(EOPNOTSUPP)),
+            Err(errno) => Some(Err(errno)),
+        };
+        if let Some(named) = named {
+            ctx.set_return(give_handle(named, flags, a.arg2, a.arg3));
+            return;
+        }
+    }
     let walked = walk_path_at(task, dirfd_i, &raw).and_then(|path| {
         if follow {
             path.follow_to_open_file(false)
@@ -160,7 +119,7 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
         return;
     }
     let named = match open_file_at(&path) {
-        Some((file, opened)) => handle_of_file(&*file, &opened),
+        Some((file, opened)) => handle_of_file(&file, &opened),
         None => handle_of_path(task, &path),
     };
     ctx.set_return(give_handle(named, flags, a.arg2, a.arg3));
@@ -168,35 +127,76 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
 
 const AT_HANDLE_FID: u64 = 0x200;
 const AT_HANDLE_MNT_ID_UNIQUE: u64 = 0x001;
+const AT_HANDLE_CONNECTABLE: u64 = 0x002;
 
 /// What a handle is asked for.
 struct Named {
     handle: FileHandle,
-    /// The filesystem finds the file again by it (`exportfs_can_decode_fh`).
-    can_decode: bool,
+    exports: Exports,
+    is_dir: bool,
     mount_id: u64,
 }
 
-fn decodes(superblock: &narf_filesystem::SuperActive) -> bool {
+fn exports_of(superblock: &narf_filesystem::SuperActive) -> Exports {
     let fs = superblock.filesystem();
-    fs.is_some_and(|fs| file_handle::can_decode(fs.fs_type()))
+    fs.map_or(Exports::Identity, |fs| file_handle::exports(&**fs))
 }
 
-/// The handle of the open file `file`. A pipe, a socket or a memfd is on a
-/// filesystem that has none.
+/// The handle of `file` if it is on a mount of the kernel's own (`kern_mount`),
+/// whatever led to it.
+fn handle_of_kernel_file(file: &Arc<dyn narf_filesystem::FileOps>) -> Option<Named> {
+    let on = PseudoFs::of_dev(file.inode_attrs().dev)?;
+    let number = || FileHandle::of_number(file.ino());
+    let (handle, exports) = match on {
+        // `nsfs_encode_fh` has the type and the inode beside the id, by which the
+        // decoder tells a handle that was kept across a reboot.
+        #[cfg(feature = "container")]
+        PseudoFs::Ns => {
+            use super::handler_nsfs::{encode_handle, FILEID_NSFS};
+            let namespace = file
+                .as_any()
+                .and_then(|file| file.downcast_ref::<crate::namespaces::NsFd>())?;
+            let handle = FileHandle::new(FILEID_NSFS as u8, &encode_handle(namespace.held()));
+            (handle, Exports::File)
+        }
+        // `pidfs_encode_fh`.
+        PseudoFs::Pid => {
+            let handle = FileHandle::new(file_handle::FILEID_KERNFS, &file.ino().to_ne_bytes());
+            (handle, Exports::File)
+        }
+        // `shmem_export_ops`, as on any other tmpfs.
+        PseudoFs::Shm => {
+            file_handle::note_memfd(file);
+            (number(), Exports::File)
+        }
+        _ => (number(), Exports::Identity),
+    };
+    Some(Named {
+        handle,
+        exports,
+        is_dir: false,
+        mount_id: on.mount_id(),
+    })
+}
+
+/// The handle of the open file `file`.
 fn handle_of_file(
-    file: &dyn narf_filesystem::FileOps,
+    file: &Arc<dyn narf_filesystem::FileOps>,
     description: &fd::OpenFileDescription,
 ) -> Result<Named, i64> {
+    if let Some(named) = handle_of_kernel_file(file) {
+        return Ok(named);
+    }
     let superblock = description.mount_reference().ok_or(EOPNOTSUPP)?;
-    let inode = Inode::of(file, Some(&superblock));
+    let inode = Inode::of(&**file, Some(&superblock));
     let name = description.name();
     if let Some(name) = name.as_ref().filter(|name| name.leads_there()) {
         file_handle::note_place(inode, &name.path);
     }
     Ok(Named {
         handle: FileHandle::of(&inode),
-        can_decode: decodes(&superblock),
+        exports: exports_of(&superblock),
+        is_dir: file.stat().mode.file_type == narf_filesystem::FileType::Dir,
         mount_id: name.and_then(|name| name.mount_id).unwrap_or(0),
     })
 }
@@ -208,7 +208,8 @@ fn handle_of_path(task: u64, path: &str) -> Result<Named, i64> {
     file_handle::note_place(inode, path);
     Ok(Named {
         handle: FileHandle::of(&inode),
-        can_decode: decodes(&superblock),
+        exports: exports_of(&superblock),
+        is_dir: resolve_dir_absolute(path).is_some(),
         mount_id,
     })
 }
@@ -217,7 +218,14 @@ fn handle_of_path(task: u64, path: &str) -> Result<Named, i64> {
 /// to `mount_to`.
 fn give_handle(named: Result<Named, i64>, flags: u64, to: u64, mount_to: u64) -> SyscallReturn {
     let written = named.and_then(|named| {
-        if flags & AT_HANDLE_FID == 0 && !named.can_decode {
+        // `exportfs_can_encode_fh`.
+        let connectable = flags & AT_HANDLE_CONNECTABLE != 0;
+        let can_encode = match named.exports {
+            Exports::Identity => flags & AT_HANDLE_FID != 0,
+            Exports::File => !connectable,
+            Exports::Connected => true,
+        };
+        if !can_encode {
             return Err(EOPNOTSUPP);
         }
         let mut room = [0u8; 4];
@@ -230,18 +238,26 @@ fn give_handle(named: Result<Named, i64>, flags: u64, to: u64, mount_to: u64) ->
         let bytes = named.handle.bytes();
         // The size and the mount id are told also if the handle does not fit.
         let fits = bytes.len() <= room;
-        let kind = if fits {
+        let mut kind = i32::from(if fits {
             named.handle.kind
         } else {
             file_handle::FILEID_INVALID
-        };
+        });
+        // The handle tells how it is to be looked up.
+        if fits && connectable {
+            kind |= file_handle::FILEID_IS_CONNECTABLE;
+            if named.is_dir {
+                kind |= file_handle::FILEID_IS_DIR;
+            }
+        }
         let mut out = alloc::vec::Vec::with_capacity(8 + bytes.len());
         out.extend_from_slice(&(bytes.len() as u32).to_ne_bytes());
-        out.extend_from_slice(&i32::from(kind).to_ne_bytes());
+        out.extend_from_slice(&kind.to_ne_bytes());
         if fits {
             out.extend_from_slice(bytes);
         }
-        let id = named.mount_id.to_ne_bytes();
+        // The id that `statmount(2)` takes, and the one in `mountinfo`.
+        let id = (named.mount_id + MNT_UNIQUE_ID_OFFSET).to_ne_bytes();
         let short_id = (named.mount_id as i32).to_ne_bytes();
         let id: &[u8] = if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
             &id
@@ -249,7 +265,7 @@ fn give_handle(named: Result<Named, i64>, flags: u64, to: u64, mount_to: u64) ->
             &short_id
         };
         // SAFETY: copy_to_user validates the destination.
-        let told_mount = mount_to == 0 || unsafe { copy_to_user(mount_to, id) }.is_ok();
+        let told_mount = unsafe { copy_to_user(mount_to, id) }.is_ok();
         // SAFETY: copy_to_user validates the destination.
         let told_handle = told_mount && unsafe { copy_to_user(to, &out) }.is_ok();
         if !told_handle {

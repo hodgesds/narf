@@ -1775,3 +1775,25 @@ fn smoke_fs_fuse_directory_without_a_position() -> TestResult {
     })())
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_directory_without_a_position);
+
+/// A server says whether its files have handles that find them
+/// (`FUSE_NO_EXPORT_SUPPORT`), and whether it looks one up that is not in use
+/// (`FUSE_EXPORT_SUPPORT`).
+fn smoke_fs_fuse_handles_are_up_to_the_server() -> TestResult {
+    let conn = Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-handles", Arc::clone(&conn));
+    let lookup = FuseInitFlag::ExportSupport as u64;
+    for (flags, want) in [
+        (0, (true, false)),
+        (lookup, (true, true)),
+        (FUSE_NO_EXPORT_SUPPORT, (false, false)),
+        (lookup | FUSE_NO_EXPORT_SUPPORT, (false, false)),
+    ] {
+        conn.negotiated_flags.store(flags, Ordering::Release);
+        if (fs.finds_by_handle(), fs.looks_up_handles()) != want {
+            return TestResult::Fail("a FUSE server's word on file handles was not taken");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_handles_are_up_to_the_server);

@@ -212,6 +212,14 @@ impl Sha1 {
     }
 }
 
+/// Linux `sha1_transform` on the initial state: the state after the one block `data`,
+/// without the padding of a digest. RFC 7217 identifiers and the like are made of it.
+pub fn sha1_transform(data: &[u8; 64]) -> [u32; 5] {
+    let mut sha1 = Sha1::new();
+    sha1.process_block(data);
+    sha1.state
+}
+
 /// One-shot SHA-1: returns the 20-byte digest of `data`.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h = Sha1::new();
