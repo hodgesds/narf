@@ -12,9 +12,11 @@
 //!   event (`hci_hardware_error_evt`), 0 before one.
 //! - `device_id` (0444): `0000:0000:0000:0000` — NARF's mgmt has no
 //!   SET_DEVICE_ID, so the Device ID record is never set.
-//! - `device_list`, `blacklist`, `blocked_keys`, `uuids` (0444): empty;
-//!   the ADD_DEVICE and BLOCK_DEVICE registries are not exported here
-//!   yet, and NARF's mgmt has no SET_BLOCKED_KEYS or ADD_UUID.
+//! - `device_list`, `blacklist`, `uuids` (0444): empty; the ADD_DEVICE and
+//!   BLOCK_DEVICE registries are not exported here yet, and NARF's mgmt
+//!   has no ADD_UUID.
+//! - `blocked_keys` (0444): SET_BLOCKED_KEYS' keys with their types, newest
+//!   first.
 //! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's LE (P-256) data, `present`
 //!   2 and zero P-192 values as `hci_add_remote_oob_data` keeps an LE entry.
 //! - `use_debug_keys`, `sc_only_mode` (0444): `N` — NARF has no
@@ -23,19 +25,17 @@
 //! - `dev_class` (0444): the Class of Device (`0x%.2x%.2x%.2x`).
 //! - `identity` (0400): `hci_copy_identity_address`, the local IRK and the
 //!   current RPA; `random_address`, `static_address` (0444).
-//! - `identity_resolving_keys` (0400): LOAD_IRKS' keys, newest first as
-//!   `hci_add_irk`'s `list_add_rcu` leaves them; `rpa` is `BDADDR_ANY`, as
-//!   for every mgmt-loaded IRK in Linux until the host resolves an address
-//!   with it (NARF resolves in the controller's resolving list).
+//! - `identity_resolving_keys` (0400): the peers' keys, loaded or from a
+//!   pairing, newest first as `hci_add_irk`'s `list_add_rcu` leaves them,
+//!   each with the private address its peer was last seen under.
+//! - `rpa_timeout` (0644, `%llu`): for how many seconds a private address of
+//!   this side is used, 30 to 86400 (EINVAL otherwise), from the next one on.
 //!
 //! LINUX-GAP: not created — `features` (the bring-up reads no LMP / LE
 //! feature pages), `voice_setting`, `inquiry_cache`, `white_list*` /
 //! `resolv_list*` (sizes never read), `link_keys` (no BR/EDR link-key
-//! store), `long_term_keys` (bond records keep no LTK type, role or
-//! encryption key size), pairing-distributed IRKs in
-//! `identity_resolving_keys` (they live in the bond store without the RPA
-//! they resolved), and the tunables (`conn_info_*_age`, encryption-key
-//! sizes, `auto_accept_delay`, sniff/idle timeouts, `rpa_timeout`,
+//! store), `long_term_keys`, and the other tunables (`conn_info_*_age`,
+//! encryption-key sizes, `auto_accept_delay`, sniff/idle timeouts,
 //! `force_static_address`, LE connection and advertising parameters,
 //! `min/max_key_size`, `auth_payload_timeout`, `force_*`, `quirk_*`):
 //! NARF's pump uses fixed values for them, and a store nothing follows
@@ -51,6 +51,7 @@ use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;
 
 use crate::controller::{self, ControllerInfo};
+use crate::identity::{self, BlockedKey, Irk};
 
 /// `"%llu\n"`, the `debugfs_create_u8`/`u16` format.
 pub(crate) fn unsigned_text(value: u64) -> String {
@@ -137,20 +138,28 @@ pub(crate) fn identity_text(bd_addr: &[u8; 6], state: &crate::mgmt::DebugState) 
 }
 
 /// `identity_resolving_keys_show`, newest first.
-pub(crate) fn irks_text(irks: &[([u8; 7], [u8; 16])]) -> String {
+pub(crate) fn irks_text(irks: &[Irk]) -> String {
     let mut out = String::new();
-    for (peer, irk) in irks.iter().rev() {
+    for irk in irks.iter().rev() {
         let mut addr = [0u8; 6];
-        addr.copy_from_slice(&peer[1..7]);
+        addr.copy_from_slice(&irk.identity[1..]);
         out.push_str(&format!(
             "{} (type {}) {} {}\n",
             bdaddr_r(&addr),
-            peer[0],
-            hex(irk),
-            bdaddr_r(&[0; 6])
+            irk.identity[0],
+            hex(&irk.key),
+            bdaddr_r(&irk.rpa)
         ));
     }
     out
+}
+
+/// `blocked_keys_show`, newest first.
+pub(crate) fn blocked_keys_text(keys: &[BlockedKey]) -> String {
+    keys.iter()
+        .rev()
+        .map(|(kind, key)| format!("{kind} {}\n", hex(key)))
+        .collect()
 }
 
 /// A text file of controller `index`.
@@ -165,6 +174,16 @@ fn state(index: usize) -> Result<crate::mgmt::DebugState, FsError> {
     Ok(crate::mgmt::debug_state(
         u16::try_from(index).map_err(|_| FsError::NoDevice)?,
     ))
+}
+
+/// `rpa_timeout_set`.
+fn store_rpa_timeout(index: u16, text: &[u8]) -> Result<(), FsError> {
+    core::str::from_utf8(text)
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .filter(|seconds| identity::set_rpa_timeout(index, *seconds))
+        .map(drop)
+        .ok_or(FsError::InvalidData)
 }
 
 /// The `hci_debugfs.c` text files NARF backs, with their modes.
@@ -182,7 +201,10 @@ const FILES: [(&str, u16, Show); 14] = [
     }),
     ("device_list", 0o444, |i, _| live(i).map(drop)),
     ("blacklist", 0o444, |i, _| live(i).map(drop)),
-    ("blocked_keys", 0o444, |i, _| live(i).map(drop)),
+    ("blocked_keys", 0o444, |i, out| {
+        out.push_str(&blocked_keys_text(&state(i)?.blocked_keys));
+        Ok(())
+    }),
     ("uuids", 0o444, |i, _| live(i).map(drop)),
     ("remote_oob", 0o400, |i, out| {
         out.push_str(&remote_oob_text(&state(i)?.remote_oob));
@@ -236,17 +258,17 @@ fn refresh() {
     let Some(bt) = bt_dir() else {
         return;
     };
-    let live = controller::live_indices();
+    let indices = controller::live_indices();
     let stale: Vec<String> = bt
         .names()
         .into_iter()
-        .filter(|name| index_of(name).is_some_and(|i| !live.contains(&i)))
+        .filter(|name| index_of(name).is_some_and(|i| !indices.contains(&i)))
         .collect();
     for name in stale {
         bt.remove(&name);
     }
-    HW_ERROR.lock().retain(|index, _| live.contains(index));
-    for index in live {
+    HW_ERROR.lock().retain(|index, _| indices.contains(index));
+    for index in indices {
         let Some(dir) = bt.dir(&format!("hci{index}")) else {
             continue;
         };
@@ -263,6 +285,18 @@ fn refresh() {
         for (name, mode, show) in FILES {
             dir.ensure_file(name, || DebugFile::show(mode, move |out| show(index, out)));
         }
+        dir.ensure_file("rpa_timeout", || {
+            DebugFile::show(0o644, move |out| {
+                live(index)?;
+                let seconds = identity::rpa_timeout(index as u16);
+                out.push_str(&unsigned_text(seconds.into()));
+                Ok(())
+            })
+            .store(move |text| {
+                live(index)?;
+                store_rpa_timeout(index as u16, text)
+            })
+        });
     }
 }
 
@@ -394,17 +428,29 @@ mod tests {
             return TestResult::Fail("LE-only static identity");
         }
         let irks = [
-            ([0, 1, 2, 3, 4, 5, 6], [0x01; 16]),
-            ([1, 6, 5, 4, 3, 2, 0xc1], [0x02; 16]),
+            Irk {
+                identity: [0, 1, 2, 3, 4, 5, 6],
+                key: [0x01; 16],
+                rpa: [1, 2, 3, 4, 5, 0x46],
+            },
+            Irk {
+                identity: [1, 6, 5, 4, 3, 2, 0xc1],
+                key: [0x02; 16],
+                rpa: [0; 6],
+            },
         ];
         let want = format!(
             "c1:02:03:04:05:06 (type 1) {} 00:00:00:00:00:00\n\
-             06:05:04:03:02:01 (type 0) {} 00:00:00:00:00:00\n",
+             06:05:04:03:02:01 (type 0) {} 46:05:04:03:02:01\n",
             "02".repeat(16),
             "01".repeat(16)
         );
         if irks_text(&irks) != want {
             return TestResult::Fail("identity_resolving_keys order/format");
+        }
+        let want = format!("2 {}\n0 {}\n", "02".repeat(16), "01".repeat(16));
+        if blocked_keys_text(&[(0, [0x01; 16]), (2, [0x02; 16])]) != want {
+            return TestResult::Fail("blocked_keys order/format");
         }
         TestResult::Pass
     }
@@ -447,6 +493,12 @@ mod tests {
                     && read("identity")?
                         == format!("11:22:33:44:55:66 (type 0) {zero} 00:00:00:00:00:00\n")
                     && read("remote_oob")?.is_empty()
+                    && read("blocked_keys")?.is_empty()
+                    && read("rpa_timeout")? == "900\n"
+                    && store_rpa_timeout(index as u16, b"29\n").is_err()
+                    && store_rpa_timeout(index as u16, b"60\n").is_ok()
+                    && read("rpa_timeout")? == "60\n"
+                    && mode("rpa_timeout")? == 0o644
                     && mode("identity")? == 0o400
                     && mode("remote_oob")? == 0o400
                     && mode("dev_class")? == 0o444,
