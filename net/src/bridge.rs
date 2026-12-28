@@ -1178,7 +1178,19 @@ fn br_handle_frame(
             return Consumed;
         }
     }
-    let local = forward(&bridge, frame, port.uid, crate::TxMeta::plain());
+    // A frame that GRO made of several is forwarded as those again.
+    let mut local = false;
+    let cut = meta.gro_segs > 1 && {
+        let protocol = crate::raw_sock::tx_protocol(frame);
+        let l3 = crate::pkt::ETH_HDR_LEN;
+        crate::gso::unmerge(frame, l3, protocol, meta.gro_segs, &mut |segment| {
+            local = forward(&bridge, &segment, port.uid, crate::TxMeta::plain());
+        })
+        .is_some()
+    };
+    if !cut {
+        local = forward(&bridge, frame, port.uid, crate::TxMeta::plain());
+    }
     if local && dev.link_up {
         let multicast = frame.first().is_some_and(|b| b & 1 != 0);
         let bytes = frame.len().saturating_sub(crate::pkt::ETH_HDR_LEN) as u64;

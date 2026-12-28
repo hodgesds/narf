@@ -4557,6 +4557,9 @@ LINUX-GAP, not there: `TUNSETIFINDEX`, `TUNGETSNDBUF` / `TUNSETSNDBUF`,
 `SIOCGSKNS` on the file (-EINVAL), and the sysfs files `tun_flags`, `owner` and
 `group`.
 
+A packet that software GRO merged is cut into as many segments again
+(`gso::unmerge`) when it is routed or bridged (`ip_finish_output_gso`).
+
 `iface::try_register*` refuse a `%d` template whose name would pass `IFNAMSIZ`
 with -ENFILE.
 

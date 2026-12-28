@@ -660,6 +660,9 @@ struct RxCsum {
     /// (`skb_record_rx_queue`), which a forwarded packet's transmit queue
     /// follows (`skb_tx_hash`).
     rx_queue: Option<u16>,
+    /// The segments that GRO made the packet of, if more than one. It is cut
+    /// into as many again if it is forwarded (`ip_finish_output_gso`).
+    gro_segs: u16,
 }
 
 impl RxCsum {
@@ -669,6 +672,7 @@ impl RxCsum {
         Self {
             l4: meta.csum_unnecessary(),
             rx_queue: None,
+            gro_segs: meta.gro_segs,
         }
     }
 }
@@ -740,10 +744,23 @@ fn dispatch_l3_proto(
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer
                 // multicast/broadcast.
-                let _ = crate::ip_forward::try_forward6_csum(net_ns_id, iface, body, csum.l4);
+                forward_unmerged(body, ETHERTYPE_IPV6, csum.gro_segs, |packet| {
+                    let _ = crate::ip_forward::try_forward6_csum(net_ns_id, iface, packet, csum.l4);
+                });
             }
         }
         _ => {}
+    }
+}
+
+/// Hand the IP packet `packet` to `forward`, or the `segs` segments that GRO
+/// made it of: what leaves the machine is no longer than what came in.
+fn forward_unmerged(packet: &[u8], protocol: u16, segs: u16, mut forward: impl FnMut(&[u8])) {
+    let cut = segs > 1
+        && crate::gso::unmerge(packet, 0, protocol, segs, &mut |segment| forward(&segment))
+            .is_some();
+    if !cut {
+        forward(packet);
     }
 }
 
@@ -973,15 +990,17 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             if !crate::ip_local::deliver_locally_in(to_ns, ip.dst_ip)
                 && !is_dhcp_client_datagram(decided)
             {
-                crate::ip_forward::try_forward_from(
-                    to_ns,
-                    to_dev,
-                    decided,
-                    ctx.mark,
-                    csum.rx_queue,
-                    ctx.frag_max_size,
-                    ctx.ct.clone(),
-                );
+                forward_unmerged(decided, ETHERTYPE_IPV4, csum.gro_segs, |packet| {
+                    crate::ip_forward::try_forward_from(
+                        to_ns,
+                        to_dev,
+                        packet,
+                        ctx.mark,
+                        csum.rx_queue,
+                        ctx.frag_max_size,
+                        ctx.ct.clone(),
+                    );
+                });
                 return;
             }
         }
@@ -1089,6 +1108,7 @@ pub(crate) fn xfrm_rcv_ipv4(
     let csum = RxCsum {
         l4: csum_unnecessary,
         rx_queue: None,
+        gro_segs: 0,
     };
     handle_ipv4(body, net_ns_id, iface_in, eth, csum);
 }

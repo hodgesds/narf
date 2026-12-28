@@ -949,6 +949,46 @@ fn smoke_tun_packets_wake_readers() -> TestResult {
 }
 kernel_test_in!("net/tun", smoke_tun_packets_wake_readers);
 
+/// A bridge gives another tap the segments that GRO merged, one by one: its
+/// reader said nothing of TSO.
+fn smoke_tun_merged_frames_are_cut_for_a_bridge() -> TestResult {
+    use crate::netlink_route::link_ops::LinkReq;
+    const BRIDGE: &str = "tunvnetbr0";
+    const IN: &str = "tunvnetb1";
+    const OUT: &str = "tunvnetb2";
+    let result = with(&[IN, OUT], || {
+        let bridge = LinkReq {
+            ifname: Some(BRIDGE),
+            ..LinkReq::default()
+        };
+        (crate::bridge::BRIDGE_LINK_OPS.newlink)(&bridge, None).map_err(|_| "no bridge")?;
+        let writer = attach(IN, TAP | IFF_NAPI)?;
+        let reader = attach(OUT, TAP)?;
+        for port in [IN, OUT] {
+            crate::bridge::add_port(BRIDGE, port).map_err(|_| "not a port")?;
+        }
+        for name in [IN, OUT, BRIDGE] {
+            iface::set_link_state(name, true);
+        }
+        let _ = read_all(reader);
+        let big = frame(false, IP_PROTO_TCP, ACK_PSH, 2500);
+        let packet = [&header(&big, GSO_TCPV4, 1000).encode(true)[..], &big].concat();
+        tun_write(writer, &packet).map_err(|_| "write")?;
+        let mut got = read_all(reader);
+        got.retain(|p| p.get(HDR_LEN + 6..HDR_LEN + 12) == Some(&FROM[..]));
+        let parts: Option<Vec<&[u8]>> = got.iter().map(|p| sound_frame(&p[HDR_LEN..])).collect();
+        if got.len() != 3 || parts.map(|parts| parts.concat()) != Some(payload(2500)) {
+            return Err("the other port did not get the three segments");
+        }
+        Ok(())
+    });
+    if let Some(dellink) = crate::bridge::BRIDGE_LINK_OPS.dellink {
+        let _ = dellink(BRIDGE);
+    }
+    result
+}
+kernel_test_in!("net/tun", smoke_tun_merged_frames_are_cut_for_a_bridge);
+
 /// A filter that shortens a frame takes with it what no longer applies.
 fn smoke_tun_shortened_frames_keep_no_offload() -> TestResult {
     #[derive(Debug)]

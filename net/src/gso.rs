@@ -616,6 +616,28 @@ fn fragment_udp(
     Some(())
 }
 
+/// Cut the packet that software GRO made of `segs` TCP segments into as many
+/// again, for a way out of the machine. The arguments are those of [`segment`].
+pub(crate) fn unmerge(
+    packet: &[u8],
+    l3: usize,
+    protocol: u16,
+    segs: u16,
+    out: &mut dyn FnMut(Vec<u8>),
+) -> Option<()> {
+    let at = headers_at(packet, l3, protocol)?;
+    let hdr_len = at.tcp_payload(packet)?;
+    let size = (packet.len() - hdr_len).div_ceil(usize::from(segs.max(1)));
+    let gso = Gso {
+        kind: if at.v6 { GsoKind::Tcp6 } else { GsoKind::Tcp4 },
+        size: u16::try_from(size).ok()?,
+        ecn: false,
+        hdr_len,
+        tunnel: None,
+    };
+    segment(packet, l3, protocol, &gso, out)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod gso_tests {
     use super::*;
