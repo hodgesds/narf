@@ -526,8 +526,7 @@ impl AdminHandle {
         if iface.link_up {
             crate::ipv6::mcast::up(net_ns_id, name);
         }
-        let own = crate::ipv6::addrs::list_iface_in(net_ns_id, name);
-        let known = own.iter().any(|own| own.addr == addr);
+        let known = crate::ipv6::addrs::find_in(net_ns_id, &addr, Some(name)).is_some();
         let add = || {
             // `inet6addr_validator_chain`, for a new address: EADDRINUSE.
             if !known && crate::ipvlan::addr6_busy(name, addr) {

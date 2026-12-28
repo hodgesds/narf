@@ -45,6 +45,9 @@ pub enum Key {
     AcceptRaDefrtr = 17,
     AcceptRaPinfo = 18,
     AcceptRaRtrPref = 19,
+    /// Seconds.
+    RtrProbeInterval = 20,
+    AcceptRaRtInfoMaxPlen = 21,
     OptimisticDad = 23,
     DisableIpv6 = 26,
     AcceptDad = 27,
@@ -65,6 +68,7 @@ pub enum Key {
     RtrSolicitMaxInterval = 43,
     EnhancedDad = 46,
     AddrGenMode = 47,
+    AcceptRaRtInfoMinPlen = 49,
     RaDefrtrMetric = 52,
     NdiscEvictNocarrier = 56,
     AcceptUntrackedNa = 57,
@@ -148,6 +152,19 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::RaHonorPioLife, "ra_honor_pio_life", 0, BOOL),
     (Key::RaHonorPioPflag, "ra_honor_pio_pflag", 0, BOOL),
     (Key::AcceptRaRtrPref, "accept_ra_rtr_pref", 1, ANY),
+    (Key::RtrProbeInterval, "router_probe_interval", 60, ANY),
+    (
+        Key::AcceptRaRtInfoMinPlen,
+        "accept_ra_rt_info_min_plen",
+        0,
+        ANY,
+    ),
+    (
+        Key::AcceptRaRtInfoMaxPlen,
+        "accept_ra_rt_info_max_plen",
+        0,
+        ANY,
+    ),
     (Key::OptimisticDad, "optimistic_dad", 0, ANY),
     (Key::UseOptimistic, "use_optimistic", 0, ANY),
     (Key::DisableIpv6, "disable_ipv6", 0, ANY),
@@ -412,7 +429,7 @@ pub fn device_in(net_ns_id: u64, iface: &str, key: Key) -> i32 {
 }
 
 /// Every value of the device by its `DEVCONF_*` number (`ipv6_store_devconf`): the
-/// times of router solicitation in milliseconds.
+/// times of router solicitation and of the probes of routers in milliseconds.
 pub fn devconf(net_ns_id: u64, iface: &str) -> [i32; DEVCONF_MAX] {
     let state = STATE.lock();
     let conf = match state.devices.get(&*key_of(net_ns_id, iface)) {
@@ -426,6 +443,7 @@ pub fn devconf(net_ns_id: u64, iface: &str) -> [i32; DEVCONF_MAX] {
         Key::RtrSolicitInterval,
         Key::RtrSolicitMaxInterval,
         Key::RtrSolicitDelay,
+        Key::RtrProbeInterval,
     ] {
         out[key as usize] = out[key as usize].saturating_mul(1000);
     }

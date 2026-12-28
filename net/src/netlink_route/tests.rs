@@ -1139,13 +1139,14 @@ fn getaddrlabel_reports_the_default_table() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!("net/netlink_route", getaddrlabel_reports_the_default_table);
 
 /// `ipv6_addr_label`: the longest prefix decides, each namespace has a table of its own
-/// (RTM_NEWADDRLABEL), which is not longer than it may be and ends with it.
+/// (RTM_NEWADDRLABEL), which ends with it.
 fn an_address_has_the_label_of_its_longest_prefix() -> narf_kernel_test::TestResult {
     const NET: u64 = 0x6e73_616c;
     let address = |text: &str| -> [u8; 16] {
         text.parse::<core::net::Ipv6Addr>()
             .map_or([0; 16], |addr| addr.octets())
     };
+    let label_of = |net: u64, addr: &[u8; 16]| addrlabel::label_of(net, addr, 0);
     let labels = [
         ("::1", 0),
         ("2001:db8::1", 1),
@@ -1156,30 +1157,24 @@ fn an_address_has_the_label_of_its_longest_prefix() -> narf_kernel_test::TestRes
         ("2001::1", 6),
         ("2001:10::1", 7),
         ("fec0::1", 11),
+        ("::", 1),
     ];
     for (text, label) in labels {
-        narf_kernel_test::kt_assert_eq!(addrlabel_of(NET, &address(text)), label);
+        narf_kernel_test::kt_assert_eq!(label_of(NET, &address(text)), label);
     }
     let own = address("fd00:77::1");
-    let add = |prefix: [u8; 16]| {
-        // `struct ifaddrlblmsg`, IFAL_ADDRESS and IFAL_LABEL.
-        let mut body = vec![AF_INET6, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        push_rtattr(&mut body, 1, &prefix);
-        push_rtattr(&mut body, 2, &99u32.to_ne_bytes());
-        request_in(NET, 72, NLM_F_CREATE, &body)
-    };
-    let answer = add(address("fd00:77::"));
-    let (there, elsewhere) = (addrlabel_of(NET, &own), addrlabel_of(0, &own));
-    let mut prefix = address("fd01::");
-    let full = (0..=u8::MAX).find_map(|n| {
-        prefix[3] = n;
-        Some(add(prefix)).filter(|errno| *errno != 0)
-    });
-    addrlabel_remove_namespace(NET);
+    // `struct ifaddrlblmsg`, IFAL_ADDRESS and IFAL_LABEL.
+    let mut body = vec![AF_INET6, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    push_rtattr(&mut body, 1, &address("fd00:77::"));
+    push_rtattr(&mut body, 2, &99u32.to_ne_bytes());
+    let answer = request_in(NET, 72, NLM_F_CREATE, &body);
+    let (there, elsewhere) = (label_of(NET, &own), label_of(0, &own));
+    // Those of the defaults that nobody touched are the same in a table of its own.
+    let kept = labels.map(|(text, label)| label_of(NET, &address(text)) == label);
+    addrlabel::remove_namespace(NET);
     narf_kernel_test::kt_assert_eq!((answer, there, elsewhere), (0, 99, 5));
-    // ENOBUFS.
-    narf_kernel_test::kt_assert_eq!(full.map(i32::abs), Some(105));
-    narf_kernel_test::kt_assert_eq!(addrlabel_of(NET, &own), 5);
+    narf_kernel_test::kt_assert_eq!(kept, [true; 10]);
+    narf_kernel_test::kt_assert_eq!(label_of(NET, &own), 5);
     narf_kernel_test::TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!(
@@ -1723,7 +1718,24 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
             };
         frame_message(kind, flags, 205, 1, &body)
     };
+    // `inet6_ifa_notify`: the change tells of the address itself.
+    static TOLD: narf_lib::sync::IrqSafeSpinLock<Vec<u32>> =
+        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    fn hear(_net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        let addr = find_rtattr(message, 8, IFA_ADDRESS).unwrap_or_default();
+        if hdr_of(message).1 == RTM_NEWADDR && addr.starts_with(&[0x20, 1, 0x0d, 0xb8, 0, 6]) {
+            TOLD.lock().push(group_mask);
+        }
+    }
+    let prior = install_event_sink(hear);
     let add_addr = build_replies_authorized(&addr_request(RTM_NEWADDR), Some(&admin)).unwrap();
+    match prior {
+        Some(sink) => {
+            install_event_sink(sink);
+        }
+        None => clear_event_sink(),
+    }
+    let told = core::mem::take(&mut *TOLD.lock());
     narf_kernel_test::kt_assert_eq!(
         i32::from_ne_bytes(
             add_addr[0][NLMSG_HDRLEN..NLMSG_HDRLEN + 4]
@@ -1734,8 +1746,8 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
     );
     narf_kernel_test::kt_assert!(crate::ipv6::addrs::is_local_on(name, &addr));
     let addr_events = successful_mutation_notifications(&addr_request(RTM_NEWADDR), &add_addr);
-    narf_kernel_test::kt_assert_eq!(addr_events.len(), 1);
-    narf_kernel_test::kt_assert_eq!(addr_events[0].0, 1u32 << (9 - 1));
+    narf_kernel_test::kt_assert!(addr_events.is_empty());
+    narf_kernel_test::kt_assert_eq!(told, [1u32 << (9 - 1)]);
 
     crate::iface::set_link_state(name, true);
     let route_request = |kind| {
@@ -1830,10 +1842,10 @@ fn ipv6_address_events_follow_duplicate_detection() -> narf_kernel_test::TestRes
     push_rtattr(&mut body, IFA_ADDRESS, &addr);
     let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
     let request = frame_message(RTM_NEWADDR, flags, 214, 1, &body);
-    let replies = build_replies_authorized(&request, Some(&admin)).unwrap_or_default();
-    let added = successful_mutation_notifications(&request, &replies);
     CAPTURED.lock().clear();
     let prior = install_event_sink(capture);
+    let _ = build_replies_authorized(&request, Some(&admin));
+    let added = core::mem::take(&mut *CAPTURED.lock());
     crate::ipv6::slaac::dad_failed(name, &addr);
     match prior {
         Some(sink) => {

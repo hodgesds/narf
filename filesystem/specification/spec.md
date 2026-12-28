@@ -5505,16 +5505,16 @@ coverage are recorded in
 
 ### 3.12a Network sysctls
 
-`procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
-device's, and those that the socket layer registers for itself
+`procfs::sys_net` serves `/proc/sys/net`. Those that the socket layer registers for itself
 (`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
 `net/vsock/child_ns_mode`) are its reader's network
-namespace's; the others hold for the machine, where Linux has them once for each
-network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:
+namespace's. `net/ipv4/conf`, `net/ipv4/ip_forward` and `net/ipv6/conf` are those of the
+namespace whose task opens a file:
 its `all`, `default` and `lo` too, which a new namespace starts with as
 `net/core/devconf_inherit_init_net` says, and which its root may write
-(`narf_lib::sysctl::ipv6`). Of the rest the initial namespace may write everything,
-another one the keys of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+(`narf_lib::sysctl::{ipv4_conf, ipv6}`). The others hold for the machine, where Linux has
+them once for each network namespace, and only the initial namespace writes them. Any
+other write is `EPERM`, and one to a
 device that is gone is `ENOENT`; reads are not restricted. `conf` has the
 directories of the devices of the reader's namespace, `all`, `default` and `lo`
 only: `install_device_names(DeviceNames { net, key, shown })` tells the namespace of a

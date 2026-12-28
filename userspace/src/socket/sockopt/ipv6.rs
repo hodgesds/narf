@@ -138,8 +138,7 @@ impl SocketFile {
                 }
                 match addr_preferences(o.ext.ipv6_srcprefs, val as u32) {
                     Some(p) => {
-                        // LINUX-GAP: ip6_sock_set_addr_preferences — stored and
-                        // reported; source selection does not consult it.
+                        // The next choice of a source looks at it.
                         o.ext.ipv6_srcprefs = p;
                         OK
                     }

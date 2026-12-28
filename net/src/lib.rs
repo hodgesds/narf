@@ -59,6 +59,7 @@ pub fn create_network_namespace(net_ns_id: u64) {
 /// new one may start with (`net.core.devconf_inherit_init_net`).
 pub fn create_network_namespace_from(net_ns_id: u64, creator: u64) {
     if net_ns_id != 0 {
+        narf_lib::sysctl::ipv4_conf::init_namespace(net_ns_id, creator);
         narf_lib::sysctl::ipv6::init_namespace(net_ns_id, creator);
     }
     iface::create_namespace_loopback(net_ns_id);
@@ -94,6 +95,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
+    narf_lib::sysctl::ipv4_conf::remove_namespace(net_ns_id);
     ipv6::addrs::remove_namespace(net_ns_id);
     ipv6::route::remove_namespace(net_ns_id);
     ipv6::ndp::remove_namespace(net_ns_id);
@@ -104,7 +106,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     iface::release_namespace(net_ns_id);
     ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
-    netlink_route::addrlabel_remove_namespace(net_ns_id);
+    netlink_route::addrlabel::remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
     netlink_route::nsid::removed_namespace(net_ns_id);
 }
@@ -143,7 +145,11 @@ pub mod ip_fragment;
 pub mod ip_local;
 pub mod ip_output;
 pub mod ipv4;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv4_conf_tests;
 pub mod ipv6;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_addr_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_anycast_tests;
 #[cfg(any(test, feature = "kernel-test"))]

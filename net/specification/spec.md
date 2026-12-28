@@ -1751,6 +1751,21 @@ lists that are walked with interrupts off (§3.6e). The settings of a device
 below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
 moves to another namespace or returns to the initial one.
 
+The settings of IPv4 on a device are `narf_lib::sysctl::ipv4_conf`'s, by the numbers of
+IPV4_DEVCONF_*; those that the stack obeys have a file below `net.ipv4.conf`. Each network
+namespace has its `all`, its `default` and its `lo`, and starts with what
+`net.core.devconf_inherit_init_net` says (`devinet_init_net`); `forwarding` for all, which
+is `ip_forward`, is written to its devices. A write to
+`conf.default` reaches those too whose value nobody has set, until they have an
+address (`devinet_copy_dflt_conf`, `ipv4_devconf_setall`). IFLA_AF_SPEC of a link message
+has all 33 in the nest of AF_INET, before that of AF_INET6, and a link request sets them
+after everything in the attribute has been checked (`netlink_route::af_spec`).
+RTM_GETNETCONF for AF_INET (`netlink_route::netconf4`) answers for a device, `all` or
+`default`, and `RTNLGRP_IPV4_NETCONF` hears of `forwarding`, `rp_filter`, `proxy_arp` and
+`ignore_routes_with_linkdown` when a file changes them, and of a device that comes, gets
+another name or goes; a dump for no family has IPv4 and then IPv6. A device whose MTU is
+below 68 has no IPv4: its addresses and settings go.
+
 Every device of a link kind goes with its network namespace, through its kind's
 `dellink` (`default_device_exit_batch`), so a `veth` pair goes with the namespace
 of either end, and a `vxlan` device goes with the one that it sends in. The other
@@ -5338,7 +5353,7 @@ References (public-only, all IETF documents):
 - Routes from Router Advertisements stand beside configured ones; a
   configured route to the same prefix and interface replaces them until the
   next advertisement. An interface keeps `net.ipv6.conf.<dev>.max_addresses`
-  default routers and as many on-link prefixes (never less than
+  default routers, as many on-link prefixes and as many prefixes behind routers (never less than
   `route::MAX_LEARNED` = 16; 0 is no limit), each until its lifetime ends;
   lifetime 0 removes it, and so does a Neighbor Advertisement of the router
   without the Router flag (`route::clean_tohost_in`).
@@ -5347,14 +5362,16 @@ References (public-only, all IETF documents):
   first (`find_rr_leaf`); an expired route does not count. On a host, a route
   whose router did not answer three solicitations (`route::neighbours_failed`)
   is used only while no other route covers the destination, not even a less
-  specific one; the router is asked again at most once a minute
-  (`rt6_probe`).
+  specific one; the router is asked again at most every `router_probe_interval` seconds
+  (60, `rt6_probe`).
 - The settings of a device are `narf_lib::sysctl::ipv6`'s (`Key`, with the
   numbers of DEVCONF_*), for `all`, `default` and each device of each network
   namespace; a write goes through `ipv6::conf::write`, which does what belongs to
   it. `disable_ipv6` takes the addresses and routes of the device away, which then
   takes no IPv6 packet, sends none and refuses an address with EACCES (`lo` may have
-  one), and sets it up again. A device whose MTU is below 1280 has no IPv6. `forwarding` for all is
+  one), and sets it up again. A device whose MTU is below 1280 has no IPv6: its addresses,
+  settings and counters go with their files, it is in no dump of links or settings of
+  AF_INET6, and it starts as a new one when the MTU is large enough. `forwarding` for all is
   written to every device, makes routers of them (the Router flag, the groups ff02::2,
   ff01::2 and ff05::2, no default route of others) and is told to
   `RTNLGRP_IPV6_NETCONF`; RTM_GETNETCONF answers for `all`, `default` or a device,
@@ -5369,7 +5386,17 @@ References (public-only, all IETF documents):
 - An advertisement (`ipv6::ra`) gives a device whose `accept_ra` is 2, or 1 while it
   is no router, what the `accept_ra_*` let it: a default route with
   `ra_defrtr_metric`, the hop limit, the MTU of IPv6, the times of neighbours, on-link
-  prefixes and addresses. RTNLGRP_IPV6_IFINFO, _PREFIX and _ROUTE tell of them.
+  prefixes and addresses. RTNLGRP_IPV6_IFINFO, _PREFIX and _ROUTE tell of them. One with an
+  option that does not end within it is dropped (`ndisc_parse_options`).
+- A Route Information option (RFC 4191 §2.3, `ipv6::ra::route_info`, `rt6_route_rcv`) makes
+  a route to its prefix through the router, with metric 1024 and its preference, changes
+  the preference and the end of one that is there, and with lifetime 0 ends it; without a
+  prefix it is a default route. `accept_ra_rtr_pref` must be on, the length of the prefix be
+  within `accept_ra_rt_info_min_plen` and `_max_plen` (0 at first: no such route), and
+  the lifetime be `accept_ra_min_lft` at least.
+- RTNLGRP_ND_USEROPT hears of the options that are for programs (RTM_NEWNDUSEROPT,
+  `netlink_route::nduseropt`): prefixes, name servers and search lists, 6CO, the captive
+  portal and PREF64, each as it was, with the device and the router.
 - SLAAC stops at `net.ipv6.conf.<dev>.max_addresses` addresses
   (16) and refreshes the lifetimes of those it has
   (RFC 4862 §5.5.3 e, `ra_honor_pio_life`). An address with
@@ -5392,9 +5419,22 @@ References (public-only, all IETF documents):
   `IFA_F_TENTATIVE | IFA_F_DADFAILED`. A configured address takes the lifetimes
   it is given, and its prefix gets an on-link route (metric 256 or
   IFA_RT_PRIORITY, `RTPROT_KERNEL`) that ends with the last address that needs
-  it (`check_cleanup_prefix_route`), and RTM_NEWROUTE and RTM_DELROUTE tell of it;
-  there is none with `IFA_F_NOPREFIXROUTE`, or beside a route that somebody else
-  installed for the prefix and interface.
+  it (`check_cleanup_prefix_route`), and RTM_NEWROUTE and RTM_DELROUTE tell of it, also
+  when a route ends (`fib6_age`);
+  there is none with `IFA_F_NOPREFIXROUTE`. It stands beside routes with another metric,
+  and a route that has no end gets none from an address that has one.
+- RTM_NEWADDR, RTM_DELADDR and RTM_GETADDR for AF_INET6 are `netlink_route::addr6`'s, with
+  the checks, texts and errnos of `inet6_rtm_newaddr`, `inet6_rtm_deladdr` and
+  `inet6_rtm_getaddr` in their order; RTM_GETADDR without NLM_F_DUMP asks for one address,
+  and for IPv6 only. Beside another IFA_LOCAL, IFA_ADDRESS is the peer of the address: a
+  route to it (/128) comes when the address is in use and goes with it, a change to
+  another peer or metric moves the routes (`inet6_addr_modify`), and messages have both.
+  A multicast address needs `IFA_F_MCAUTOJOIN`, with which the device is in the group
+  while it has the address. `ipv6::addrs` tells of every address from its own state:
+  tentative when it is new, when it comes into use, when it changes and when it goes,
+  before its routes.
+- `::1` of `lo` can be taken away, or changed, as any other address
+  (`ipv6::addrs::loopback`), and is there again when `lo` is set up; both are told of.
   There is no detection with `IFA_F_NODAD`, on a device without neighbours, or
   where `accept_dad` is below 1 for the device and for `all`; with 2 a duplicate of
   the link-local address of the MAC disables IPv6 on the device. The
@@ -5420,10 +5460,22 @@ References (public-only, all IETF documents):
   reaches every device (`addrconf_fixup_linkdown`).
 - `addrs::source_for(ns, dev, dst)` is `ipv6_dev_get_saddr`: of the addresses of all
   devices, or of `dev` alone for a neighbour or a group, the first by the rules of
-  RFC 6724 §5 (`pick_source_in` looks at `dev` alone always). The labels are those of
-  the namespace's table (RTM_NEWADDRLABEL, `addrlabel_of`; 64 at most in one other than
-  the initial, then ENOBUFS), and `use_tempaddr` and `use_optimistic` those of the
-  device that has the address.
+  RFC 6724 §5 (`pick_source_in` looks at `dev` alone always), and `::1` where none
+  reaches as far as the destination. The labels are those of
+  the namespace's table, and `use_tempaddr` and `use_optimistic` those of the
+  device that has the address. The preferences of a socket
+  (`IPV6_ADDR_PREFERENCES`, RFC 5014) go into `addrs::source_preferring` and come
+  before `use_tempaddr`, in the choice at connect(2) and for each datagram, and in that of
+  a route whose addresses decide (`Flow6::prefs`).
+- The addresses of a namespace are kept, listed and compared in the order of
+  `ipv6_link_dev_addr`: by device, those with a larger scope first, and of one scope the
+  newest first.
+- The address labels of a namespace (`netlink_route::addrlabel`) are changed by
+  RTM_NEWADDRLABEL and RTM_DELADDRLABEL and shown by RTM_GETADDRLABEL, for one address
+  or in a dump in Linux's order. `ifal_index` names the one device whose addresses an
+  entry is for; it comes before that for every device with a prefix of the same length,
+  and stays when the device goes. Each entry is charged to the memory cgroup of whoever
+  adds it (ENOMEM); there is no other limit.
 - `ipv6::mib` counts the packets and messages of each device and namespace
   (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, and `mib::render` is
   `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>`.

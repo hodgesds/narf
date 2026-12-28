@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! What IPv6 has to say about a device (`inet6_ops`, `inet6_fill_ifinfo`,
-//! net/ipv6/addrconf.c): `IFLA_AF_SPEC` of a link message, and the messages to
+//! net/ipv6/addrconf.c): its part of `IFLA_AF_SPEC` of a link message, and the messages to
 //! `RTNLGRP_IPV6_IFINFO`.
 
 use alloc::vec::Vec;
@@ -32,7 +32,7 @@ const IPV6_IFINFO_GROUP: u32 = 1 << (12 - 1);
 const IPV6_PREFIX_GROUP: u32 = 1 << (18 - 1);
 
 /// `inet6_fill_ifla6_attrs` for the device `name`, empty if it has no IPv6.
-fn fill_attrs(net_ns_id: u64, name: &str) -> Vec<u8> {
+pub(super) fn fill_attrs(net_ns_id: u64, name: &str) -> Vec<u8> {
     let mut out = Vec::new();
     if !conf::is_there(net_ns_id, name) {
         return out;
@@ -72,16 +72,6 @@ fn fill_attrs(net_ns_id: u64, name: &str) -> Vec<u8> {
     out
 }
 
-/// `rtnl_fill_link_af`: the payload of `IFLA_AF_SPEC`.
-pub(super) fn fill_link_af(link: &LinkInfo) -> Vec<u8> {
-    let mut out = Vec::new();
-    let attrs = fill_attrs(link.nets.0, &link.name);
-    if !attrs.is_empty() {
-        push_rtattr(&mut out, u16::from(AF_INET6), &attrs);
-    }
-    out
-}
-
 /// `inet6_fill_ifinfo`.
 pub(super) fn fill_ifinfo(link: &LinkInfo, seq: u32, flags: u16) -> Vec<u8> {
     let mut body = Vec::new();
@@ -114,7 +104,7 @@ pub(super) fn fill_ifinfo(link: &LinkInfo, seq: u32, flags: u16) -> Vec<u8> {
 
 /// `inet6_ifinfo_notify`: something of IPv6 on the device `name` is another now.
 pub(crate) fn notify(net_ns_id: u64, name: &str) {
-    if super::ROUTE_EVENT_SINK.lock().is_none() {
+    if super::ROUTE_EVENT_SINK.lock().is_none() || !conf::is_there(net_ns_id, name) {
         return;
     }
     let links = enumerate_in(net_ns_id).0;
@@ -148,14 +138,8 @@ pub(crate) fn notify_prefix(net_ns_id: u64, name: &str, pio: &crate::ipv6::ndp::
     multicast(net_ns_id, IPV6_PREFIX_GROUP, &message);
 }
 
-/// What a link request has for IPv6 in its `IFLA_AF_SPEC`.
-/// LINUX-GAP: `inet_set_link_af`, for what it has for IPv4.
-pub(super) fn of_link(af_spec: &[u8]) -> Option<&[u8]> {
-    find_nla(af_spec, u16::from(AF_INET6))
-}
-
 /// `inet6_validate_link_af`, before anything of the request is done.
-pub(super) fn validate<'a>(net_ns_id: u64, name: &str, raw: &'a [u8]) -> Result<&'a [u8], i32> {
+pub(super) fn validate(net_ns_id: u64, name: &str, raw: &[u8]) -> Result<(), i32> {
     let token = find_nla(raw, IFLA_INET6_TOKEN);
     let mode = find_nla(raw, IFLA_INET6_ADDR_GEN_MODE);
     if !conf::is_there(net_ns_id, name) {
@@ -172,7 +156,7 @@ pub(super) fn validate<'a>(net_ns_id: u64, name: &str, raw: &'a [u8]) -> Result<
         let mode = i32::from(*mode.first().ok_or(EINVAL)?);
         conf::check_gen_mode(net_ns_id, name, mode)?;
     }
-    Ok(raw)
+    Ok(())
 }
 
 /// `inet6_set_link_af`: the next address that is made for the device follows the mode;

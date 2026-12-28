@@ -294,6 +294,7 @@ fn install_net_stack() {
         narf_lib::sysctl::ipv6::configure_for_tests();
         narf_net::ipv6::mcast::configure_for_tests();
     }
+    narf_net::netlink_route::netconf4::init();
     narf_net::ipv6::conf::init();
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed

@@ -19,7 +19,7 @@ use crate::FsError;
 
 /// The directory below `conf/`.
 #[derive(Clone, Debug)]
-enum Dir {
+pub(super) enum Dir {
     All,
     Default,
     /// The kernel's own name of the device.
@@ -35,7 +35,7 @@ impl Dir {
         }
     }
 
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         match self {
             Self::All => "all",
             Self::Default => "default",

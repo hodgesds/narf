@@ -352,7 +352,11 @@ fn disabling_takes_the_addresses_away() -> TestResult {
         if !within(name, &[]).is_empty() || configure(name, addr, 0) != Err(22) {
             return Err("a device whose MTU is too small has IPv6");
         }
+        // With it, the device starts anew.
+        let mode = sysctl::default_value(0, Key::AddrGenMode);
+        sysctl::set_default(0, Key::AddrGenMode, sysctl::GEN_MODE_EUI64);
         iface::set_mtu(name, 1500);
+        sysctl::set_default(0, Key::AddrGenMode, mode);
         if within(name, &LINK_LOCAL).len() != 1 || sysctl::device(name, Key::Mtu) != 1500 {
             return Err("IPv6 did not start with an MTU that is large enough");
         }
@@ -405,8 +409,8 @@ fn each_mode_makes_its_link_local_address() -> TestResult {
             .collect();
         if states
             != [
-                (&STABLE[..], AddrState::Duplicate),
                 (&SECOND[..], AddrState::Tentative),
+                (&STABLE[..], AddrState::Duplicate),
             ]
         {
             return Err("the next identifier did not take the place of one that is taken");
@@ -991,7 +995,7 @@ fn temporary_addresses_come_and_go() -> TestResult {
             return Err("the next one came too early");
         }
         let _ = addrs::age_tick(start + 3596 * SECOND_NS);
-        if temporary() != [(3600, 7200), (7196, 10_796)] {
+        if temporary() != [(7196, 10_796), (3600, 7200)] {
             return Err("the next one did not come before the first is deprecated");
         }
         let _ = addrs::age_tick(start + 3700 * SECOND_NS);
@@ -1000,16 +1004,16 @@ fn temporary_addresses_come_and_go() -> TestResult {
             .map(|ifa| (ifa.addr.temporary, ifa.addr.state))
             .collect();
         let expected = [
-            (false, AddrState::Preferred),
-            (true, AddrState::Deprecated),
             (true, AddrState::Preferred),
+            (true, AddrState::Deprecated),
+            (false, AddrState::Preferred),
         ];
         if states != expected {
             return Err("the first one alone is not deprecated");
         }
         // Advertisements prolong none beyond the sysctls.
         let _ = advertise(3700);
-        if temporary() != [(3600, 7200), (7196, 10_796)] {
+        if temporary() != [(7196, 10_796), (3600, 7200)] {
             return Err("an advertisement prolonged a temporary address");
         }
         if !addrs::remove(name, &public) || !temporary().is_empty() {

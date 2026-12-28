@@ -1329,7 +1329,8 @@ fn a_device_that_is_down_keeps_what_its_sysctl_says() -> TestResult {
         };
 
         configure();
-        if ndp::neigh_lookup(iface, &global(28, 9)).is_none() || routes().len() != 3 {
+        // Two of them to one prefix, by the metrics of their addresses.
+        if ndp::neigh_lookup(iface, &global(28, 9)).is_none() || routes().len() != 4 {
             return Err("the addresses did not bring their routes");
         }
         if told(RTM_NEWROUTE) < 3 {

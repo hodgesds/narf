@@ -138,7 +138,7 @@ impl ProcFile for SysctlProcFile {
             None => return Err(FsError::ReadOnly),
         };
         if self.net {
-            super::sys_net::may_write(None)?;
+            super::sys_net::may_write()?;
         }
         // Convert the byte slice to UTF-8, stripping a trailing newline
         // if present (Linux userspace writes "value\n").

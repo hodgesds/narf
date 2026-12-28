@@ -238,24 +238,16 @@ fn dev_mtu_v6(ns: u64, ifindex: u32) -> u32 {
         .map_or_else(lo_default, |i| narf_net::ipv6::conf::mtu(&i))
 }
 
-/// The address a multicast leaving device `ifindex` carries: ::1 out lo,
-/// else the device's first (link-local preferred) address.
-fn mc_source_v6(ns: u64, ifindex: u32) -> [u8; 16] {
+/// The address that a multicast to `dst` leaving device `ifindex` carries: ::1 out lo,
+/// else the device's best one, by the preferences `prefs` of the socket.
+fn mc_source_v6(ns: u64, ifindex: u32, dst: &[u8; 16], prefs: u32) -> [u8; 16] {
     if ifindex == super::sockopt::LOOPBACK_IFINDEX {
         return LOOPBACK;
     }
     let Some(name) = super::sockopt::ifindex_name(ns, ifindex) else {
         return UNSPEC;
     };
-    let addrs: Vec<_> = narf_net::ipv6::addrs::list_all_in(ns)
-        .into_iter()
-        .filter(|a| a.iface == name)
-        .collect();
-    addrs
-        .iter()
-        .find(|a| a.addr[0] == 0xfe && a.addr[1] & 0xc0 == 0x80)
-        .or_else(|| addrs.first())
-        .map_or(UNSPEC, |a| a.addr)
+    narf_net::ipv6::addrs::source_preferring(ns, &name, dst, prefs).unwrap_or(UNSPEC)
 }
 
 pub(super) fn v4_mapped(v4: u32) -> [u8; 16] {
@@ -316,7 +308,8 @@ fn select_source_v6(
         }
         iface
     };
-    let src = narf_net::ipv6::addrs::source_for(ns, &iface, &dst).ok_or(SockError::NetUnreach)?;
+    let src = narf_net::ipv6::addrs::source_preferring(ns, &iface, &dst, sent.prefs)
+        .ok_or(SockError::NetUnreach)?;
     let src_scope =
         if narf_net::ipv6::addrs::scope_of(&src) == narf_net::ipv6::addrs::AddrScope::LinkLocal {
             narf_net::iface::ifindex_of(&iface).unwrap_or(0)
@@ -327,15 +320,15 @@ fn select_source_v6(
 }
 
 /// Whether this host has `dest` as an anycast address (`ipv6_chk_acast_addr_src`), and the
-/// source of its own that packets for it get, if it has one.
-fn own_anycast(ns: u64, dest: &Inet6Peer, bound_dev: u32) -> Option<Option<[u8; 16]>> {
+/// source of its own that packets for it get by the preferences `prefs`, if it has one.
+fn own_anycast(ns: u64, dest: &Inet6Peer, bound_dev: u32, prefs: u32) -> Option<Option<[u8; 16]>> {
     if !narf_net::ipv6::anycast::is_any_held() {
         return None;
     }
     let dev = if dest.2 != 0 { dest.2 } else { bound_dev };
     let dev = super::sockopt::ifindex_name(ns, dev).unwrap_or_else(|| String::from("lo"));
     narf_net::ipv6::anycast::is_for(ns, &dev, &dest.0)
-        .then(|| narf_net::ipv6::addrs::source_for(ns, &dev, &dest.0))
+        .then(|| narf_net::ipv6::addrs::source_preferring(ns, &dev, &dest.0, prefs))
 }
 
 impl SocketFile {
@@ -354,6 +347,7 @@ impl SocketFile {
             proto: narf_net::pkt::IP_PROTO_UDP,
             sport,
             dport,
+            prefs: options.ext.ipv6_srcprefs,
             ..Flow6::default()
         }
     }
@@ -803,7 +797,7 @@ impl SocketFile {
         };
         let on_host = source == LOOPBACK || narf_net::ipv6::addrs::is_local_in(ns, &source);
         let ours = (on_host && !is_elsewhere(ns, &source, dev))
-            || own_anycast(ns, &(source, 0, dev), 0).is_some();
+            || own_anycast(ns, &(source, 0, dev), 0, 0).is_some();
         if (ours || any) && !nowhere {
             Ok(())
         } else {
@@ -996,7 +990,12 @@ impl SocketFile {
         let options = self.options.lock().clone();
         let hop_limit = options.ipv6_unicast_hops;
         // One that this host shares with others is no source.
-        let shared = own_anycast(self.net_ns_id(), &dest, options.bindtodevice_index);
+        let shared = own_anycast(
+            self.net_ns_id(),
+            &dest,
+            options.bindtodevice_index,
+            options.ext.ipv6_srcprefs,
+        );
         let is_local = dest.0 == LOOPBACK
             || shared.is_some()
             || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), &dest.0);
@@ -1034,6 +1033,7 @@ impl SocketFile {
                     route_src,
                     mark: options.ext.mark,
                     uid: self.sk_uid,
+                    prefs: options.ext.ipv6_srcprefs,
                     device_hop_limit: hop_limit < 0,
                 },
                 tstamp.clone(),
@@ -1217,7 +1217,7 @@ impl SocketFile {
         let hops = options.ext.ipv6_mcast_hops;
         let source = match src_override {
             Some(s) => s,
-            None if local == UNSPEC => mc_source_v6(ns, egress),
+            None if local == UNSPEC => mc_source_v6(ns, egress, &dest.0, options.ext.ipv6_srcprefs),
             None => local,
         };
         let hears = || super::sockopt::host_joined_v6(ns, egress, &dest.0, &source);
@@ -1297,6 +1297,7 @@ impl SocketFile {
                 route_src,
                 mark: options.ext.mark,
                 uid: self.sk_uid,
+                prefs: options.ext.ipv6_srcprefs,
                 device_hop_limit: false,
             },
             tstamp,

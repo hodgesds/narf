@@ -31,26 +31,30 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::addr_groups::{self, RTM_GETANYCAST, RTM_GETMULTICAST};
+use super::addrlabel;
 use super::devices::{self, Device, Numbers};
 use super::link_ops::{LinkNet, LinkNets};
 use super::nsid::{self, net_by_id_capable};
 use super::{
-    append_attr, build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink,
-    build_newneigh, build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
-    builtin_loopback_ipv6, frame_message, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule,
-    Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT,
-    EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE,
-    NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
+    build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh,
+    build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
+    builtin_loopback_ipv6, frame_message, nlmsg_align, parse_hdr, prepend_attr, push_rtattr,
+    rta_align, rule, Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL,
+    ENODEV, ENOENT, EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE,
+    NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
     RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
     RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
 
 use super::netconf::{self, RTM_GETNETCONF};
+use super::netconf4;
 use super::stats::{self, RTM_GETSTATS};
 use crate::fib_rules;
 use crate::iface::walk::{base_seq, Counted};
+use crate::ipv6::conf;
 use crate::netlink_dump::{self, Callback, Reader, Skb, Walk};
 use crate::prefix_trie as trie;
+use narf_lib::sysctl::ipv4_conf::Target;
 
 pub use crate::netlink_dump::ExtAck;
 
@@ -429,7 +433,7 @@ const IFA_IPV4_POLICY: Policy = Policy {
 };
 
 /// `ifa_ipv6_policy` (net/ipv6/addrconf.c).
-const IFA_IPV6_POLICY: Policy = Policy {
+pub const IFA_IPV6_POLICY: Policy = Policy {
     maxtype: 11,
     strict_start: 0,
     entry: |ty| match ty {
@@ -586,7 +590,9 @@ enum Table {
     Nsid,
     /// `rtnl_stats_dump`.
     Stats,
-    /// `inet6_netconf_dump_devconf`, which `rtnl_dump_all` runs too.
+    /// `inet_netconf_dump_devconf`.
+    Netconf4,
+    /// `inet6_netconf_dump_devconf`.
     Netconf6,
 }
 
@@ -623,7 +629,9 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => &[Table::Nexthop],
         (RTM_GETNSID, 0) => &[Table::Nsid],
         (RTM_GETSTATS, 0) => &[Table::Stats],
-        (RTM_GETNETCONF, 0 | AF_INET6) => &[Table::Netconf6],
+        (RTM_GETNETCONF, 0) => &[Table::Netconf4, Table::Netconf6],
+        (RTM_GETNETCONF, AF_INET) => &[Table::Netconf4],
+        (RTM_GETNETCONF, AF_INET6) => &[Table::Netconf6],
         _ => return None,
     })
 }
@@ -691,6 +699,8 @@ struct Place {
     device: Option<alloc::string::String>,
     /// The last id of a namespace.
     nsid: Option<i32>,
+    /// The last address label.
+    label: Option<addrlabel::Place>,
     /// The first part of a listing with two is done.
     begun: bool,
 }
@@ -705,6 +715,7 @@ impl Default for Place {
             last: None,
             device: None,
             nsid: None,
+            label: None,
             begun: false,
         }
     }
@@ -770,7 +781,7 @@ impl Dump<'_> {
     }
 
     /// [`Self::push_checked`] with the id of [`Self::set_target`] as attribute
-    /// `kind`.
+    /// `kind`, which is the first.
     fn push_target(
         &mut self,
         mut message: Vec<u8>,
@@ -778,7 +789,12 @@ impl Dump<'_> {
         kind: usize,
     ) -> Result<(), i32> {
         if let Some((_, id)) = &self.target {
-            append_attr(&mut message, kind as u16, &id.to_ne_bytes());
+            // `struct ifaddrmsg` and `struct ifinfomsg`.
+            let head = match kind {
+                IFA_TARGET_NETNSID => IFADDRMSG_LEN,
+                _ => 16,
+            };
+            prepend_attr(&mut message, head, kind as u16, &id.to_ne_bytes());
         }
         self.push_checked(message, extra_flags)
     }
@@ -846,9 +862,9 @@ impl Walk for Listing {
             | Table::Neigh
             | Table::Rule
             | Table::Stats
+            | Table::Netconf4
+            | Table::Netconf6
             | Table::Nexthop] => false,
-            // With `PF_UNSPEC` it is `rtnl_dump_all`.
-            [Table::Netconf6] => self.family != AF_INET6,
             _ => true,
         }
     }
@@ -892,7 +908,8 @@ impl Table {
             Self::Nexthop => dump_nexthop(d),
             Self::Nsid => dump_nsid(d),
             Self::Stats => dump_stats(d),
-            Self::Netconf6 => dump_netconf6(d),
+            Self::Netconf4 => dump_netconf(d, false),
+            Self::Netconf6 => dump_netconf(d, true),
         }
     }
 }
@@ -1139,34 +1156,60 @@ fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
     result
 }
 
-/// `inet6_netconf_dump_devconf`: the settings of each device, and then those for all
-/// and for new ones. Whether the devices changed meanwhile is not told of.
-fn dump_netconf6(d: &mut Dump<'_>) -> Result<(), i32> {
+/// `inet_netconf_dump_devconf`, or for `v6` `inet6_netconf_dump_devconf`: the settings of
+/// each device that has the family, and then those for all and for new ones. Whether the
+/// devices changed meanwhile is not told of.
+fn dump_netconf(d: &mut Dump<'_>, v6: bool) -> Result<(), i32> {
     /// `sizeof(struct netconfmsg)`.
     const NETCONFMSG_LEN: usize = 1;
     if d.strict {
+        let (header, data) = if v6 {
+            (
+                "ipv6: Invalid header for netconf dump request",
+                "ipv6: Invalid data after header in netconf dump request",
+            )
+        } else {
+            (
+                "ipv4: Invalid header for netconf dump request",
+                "ipv4: Invalid data after header in netconf dump request",
+            )
+        };
         if !has_payload(d.req, NETCONFMSG_LEN) {
-            d.cb.extack
-                .set("ipv6: Invalid header for netconf dump request");
+            d.cb.extack.set(header);
             return Err(EINVAL);
         }
         if has_attrs(d.req, NETCONFMSG_LEN) {
-            d.cb.extack
-                .set("ipv6: Invalid data after header in netconf dump request");
+            d.cb.extack.set(data);
             return Err(EINVAL);
         }
     }
     let (net_ns_id, seq) = (d.net_ns_id, d.seq);
     d.for_each_device(|d, device| {
-        let place = netconf::Place::Device(device.name());
-        let message = netconf::dumped(net_ns_id, place, device.ifindex() as i32, seq);
+        let (name, ifindex) = (device.name(), device.ifindex() as i32);
+        let message = if v6 && conf::is_there(net_ns_id, name) {
+            netconf::dumped(net_ns_id, netconf::Place::Device(name), ifindex, seq)
+        } else if !v6 && netconf4::is_there(net_ns_id, name) {
+            netconf4::dumped(net_ns_id, Target::Device(name), ifindex, seq)
+        } else {
+            return Ok(());
+        };
         d.push(message, 0)
     })?;
-    let rest = [
-        (netconf::Place::All, netconf::NETCONFA_IFINDEX_ALL),
-        (netconf::Place::Default, netconf::NETCONFA_IFINDEX_DEFAULT),
-    ];
-    let messages = rest.map(|(place, ifindex)| netconf::dumped(net_ns_id, place, ifindex, seq));
+    let (all, default) = (
+        netconf::NETCONFA_IFINDEX_ALL,
+        netconf::NETCONFA_IFINDEX_DEFAULT,
+    );
+    let messages = if v6 {
+        [
+            netconf::dumped(net_ns_id, netconf::Place::All, all, seq),
+            netconf::dumped(net_ns_id, netconf::Place::Default, default, seq),
+        ]
+    } else {
+        [
+            netconf4::dumped(net_ns_id, Target::All, all, seq),
+            netconf4::dumped(net_ns_id, Target::Default, default, seq),
+        ]
+    };
     d.push_rest(messages.into_iter(), 0)
 }
 
@@ -1190,6 +1233,10 @@ fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         }
     }
     d.for_each_device(|d, device| {
+        // `__in6_dev_get`: one whose MTU is below 1280 has no IPv6.
+        if !conf::is_there(d.net_ns_id, device.name()) {
+            return Ok(());
+        }
         let message = super::inet6_link::fill_ifinfo(&d.link(device), d.seq, NLM_F_MULTI);
         d.push(message, 0)
     })
@@ -1384,25 +1431,35 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     let net = d.net();
     d.cb.seq = base_seq(net, Counted::Ipv6);
-    if !d.place.begun {
-        if crate::ipv6::addrs::has_loopback(net) && (ifindex == 0 || ifindex == 1) {
+    // `::1`, which the table does not have, is the last of the addresses of `lo`.
+    let loopback = |d: &mut Dump<'_>| -> Result<(), i32> {
+        if d.place.begun {
+            return Ok(());
+        }
+        if crate::ipv6::addrs::has_built_in_loopback(net) && (ifindex == 0 || ifindex == 1) {
             let message = build_newaddr_v6(&builtin_loopback_ipv6(), 1, d.seq, 0);
             d.push_target(message, flags, IFA_TARGET_NETNSID)?;
         }
         d.place.begun = true;
-    }
+        Ok(())
+    };
     // `inet6_dump_addr` walks the devices of one namespace only.
     let mut numbers = Numbers::new(net);
     loop {
         let addrs = crate::ipv6::addrs::list_from(net, d.place.index, d.place.last);
         if addrs.is_empty() {
+            loopback(d)?;
             // As in `dump_ifinfo`.
             d.cb.seq = base_seq(net, Counted::Ipv6);
             return Ok(());
         }
         for (at, ifa) in addrs {
             let addr = &ifa.addr;
-            let shown = numbers.of(&addr.iface).filter(|number| {
+            let number = numbers.of(&addr.iface);
+            if number.is_some_and(|number| number > 1) {
+                loopback(d)?;
+            }
+            let shown = number.filter(|number| {
                 addr.state != crate::ipv6::addrs::AddrState::Invalid
                     && (ifindex == 0 || ifindex == *number)
             });
@@ -2267,148 +2324,17 @@ fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
             return Err(EINVAL);
         }
     }
-    let messages: Vec<Vec<u8>> = addrlabel_table(d.net())
-        .into_iter()
-        .map(|(prefix, prefixlen, label)| {
-            let mut body = vec![AF_INET6, 0, prefixlen, 0];
-            body.extend_from_slice(&0i32.to_ne_bytes());
-            body.extend_from_slice(&0u32.to_ne_bytes());
-            push_rtattr(&mut body, 1, &prefix); // IFAL_ADDRESS
-            push_rtattr(&mut body, 2, &label.to_ne_bytes()); // IFAL_LABEL
-            frame_message(72, NLM_F_MULTI, d.seq, 0, &body) // RTM_NEWADDRLABEL
-        })
-        .collect();
-    d.push_rest(messages.into_iter(), 0)
-}
-/// One address-label entry: prefix, prefix length, label.
-type AddrLabel = ([u8; 16], u8, u32);
-
-/// The address-label tables (`ip6addrlbl_table` of each namespace),
-/// keyed by namespace id.
-type AddrLabelTables = crate::tcb_map::TcbMap<u64, narf_lib::tcb_arena::TcbVec<AddrLabel>>;
-
-static ADDRLABELS: narf_lib::sync::IrqSafeSpinLock<AddrLabelTables> =
-    narf_lib::sync::IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-
-/// Linux's default label table (`ip6addrlbl_init_table`).
-static ADDRLABEL_DEFAULTS: [AddrLabel; 10] = {
-    /// The prefix that begins with the words `a` and `b` and goes on with zeros.
-    const fn of(a: u16, b: u16, prefixlen: u8, label: u32) -> AddrLabel {
-        let prefix = core::net::Ipv6Addr::new(a, b, 0, 0, 0, 0, 0, 0);
-        (prefix.octets(), prefixlen, label)
-    }
-    let v4_mapped = core::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0);
-    [
-        of(0, 0, 0, 1),            // ::/0
-        of(0xfc00, 0, 7, 5),       // fc00::/7
-        of(0xfec0, 0, 10, 11),     // fec0::/10
-        of(0x2002, 0, 16, 2),      // 2002::/16
-        of(0x3ffe, 0, 16, 12),     // 3ffe::/16
-        of(0x2001, 0, 32, 6),      // 2001::/32
-        of(0x2001, 0x0010, 28, 7), // 2001:10::/28
-        (v4_mapped.octets(), 96, 4),
-        of(0, 0, 96, 3), // ::/96
-        (crate::ipv6::addrs::LOOPBACK, 128, 0),
-    ]
-};
-
-fn addrlabel_defaults() -> narf_lib::tcb_arena::TcbVec<AddrLabel> {
-    ADDRLABEL_DEFAULTS.into()
-}
-
-/// `ipv6_addr_label`: the label of the longest prefix that `addr` is in. A destination and
-/// a good source for it have the same (RFC 6724 §5). A namespace whose table nobody has
-/// asked for has the defaults.
-/// LINUX-GAP: a label for one device alone (`ifal_index`).
-pub(crate) fn addrlabel_of(net_ns_id: u64, addr: &[u8; 16]) -> u32 {
-    /// `IPV6_ADDR_LABEL_DEFAULT`.
-    const NO_LABEL: u32 = u32::MAX;
-    let tables = ADDRLABELS.lock();
-    let entries: &[AddrLabel] = match tables.get(&net_ns_id) {
-        Some(table) => table,
-        None => &ADDRLABEL_DEFAULTS,
-    };
-    entries
-        .iter()
-        .filter(|(prefix, len, _)| crate::ipv6::route::match_prefix(addr, prefix, *len))
-        .max_by_key(|(_, len, _)| *len)
-        .map_or(NO_LABEL, |(_, _, label)| *label)
-}
-
-/// `ip6addrlbl_net_exit`: namespace `net_ns_id` ended.
-pub(crate) fn addrlabel_remove_namespace(net_ns_id: u64) {
-    let table = ADDRLABELS.lock().remove(&net_ns_id);
-    // Freed without the lock.
-    drop(table);
-}
-
-/// The address-label table of a namespace, seeded with the defaults
-/// when first asked.
-fn addrlabel_table(net_ns_id: u64) -> Vec<AddrLabel> {
-    ADDRLABELS
-        .lock()
-        .entry(net_ns_id)
-        .or_insert_with(addrlabel_defaults)
-        .clone()
-        .into()
-}
-
-/// How many labels a namespace other than the initial one can have: each choice of a
-/// source looks through them, with interrupts off.
-const MAX_ADDRLABELS: usize = 64;
-
-/// `ip6addrlbl_add` / `ip6addrlbl_del`: one entry of the table.
-pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
-    const ENOBUFS: i32 = 105;
-    if !has_payload(request, IFADDRLBLMSG_LEN) || request[NLMSG_HDRLEN] != AF_INET6 {
-        return Err(EINVAL);
-    }
-    let prefixlen = request[NLMSG_HDRLEN + 2];
-    if prefixlen > 128 {
-        return Err(EINVAL);
-    }
-    let mut prefix = None;
-    let mut label = None;
-    let mut at = NLMSG_HDRLEN + IFADDRLBLMSG_LEN;
-    while at + 4 <= request.len() {
-        let len = usize::from(u16::from_ne_bytes([request[at], request[at + 1]]));
-        let kind = u16::from_ne_bytes([request[at + 2], request[at + 3]]);
-        if len < 4 || at + len > request.len() {
-            return Err(EINVAL);
+    let (net_ns_id, seq) = (d.net(), d.seq);
+    loop {
+        let entries = addrlabel::dumped(net_ns_id, d.place.label, seq, NLM_F_MULTI);
+        if entries.is_empty() {
+            return Ok(());
         }
-        let payload = &request[at + 4..at + len];
-        match kind {
-            1 if payload.len() == 16 => prefix = <[u8; 16]>::try_from(payload).ok(),
-            2 if payload.len() == 4 => {
-                label = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
-            }
-            _ => {}
+        for (place, message) in entries {
+            d.push(message, 0)?;
+            d.place.label = Some(place);
         }
-        at += len.next_multiple_of(4);
-    }
-    let prefix = prefix.ok_or(EINVAL)?;
-    let mut tables = ADDRLABELS.lock();
-    let entries = tables.entry(net_ns_id).or_insert_with(addrlabel_defaults);
-    if add {
-        let label = label.ok_or(EINVAL)?;
-        let full = net_ns_id != 0 && entries.len() >= MAX_ADDRLABELS;
-        match entries
-            .iter_mut()
-            .find(|(p, len, _)| *p == prefix && *len == prefixlen)
-        {
-            Some(entry) => entry.2 = label,
-            None if full => return Err(ENOBUFS),
-            None => entries.push((prefix, prefixlen, label)),
-        }
-        Ok(())
-    } else {
-        let before = entries.len();
-        entries.retain(|(p, len, _)| !(*p == prefix && *len == prefixlen));
-        if entries.len() == before {
-            Err(ENOENT)
-        } else {
-            Ok(())
-        }
+        d.reader.cond_resched();
     }
 }
 

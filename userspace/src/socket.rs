@@ -11912,6 +11912,7 @@ impl SocketFile {
                         by: self.route_by6(&options),
                         src: local_addr,
                         proto: IPPROTO_ICMPV6 as u8,
+                        prefs: options.ext.ipv6_srcprefs,
                         ..Default::default()
                     };
                     let (iface_name, nexthop) = match iface_name {
@@ -11940,15 +11941,15 @@ impl SocketFile {
                     };
                     let source = if local_addr != [0u8; 16] {
                         local_addr
-                    } else if dest.0[0] == 0xff || (dest.0[0] == 0xfe && dest.0[1] & 0xc0 == 0x80) {
-                        narf_net::ipv6::addrs::list_iface_in(net_ns_id, &iface_name)
-                            .into_iter()
-                            .find(|a| a.addr[0] == 0xfe && a.addr[1] & 0xc0 == 0x80)
-                            .map(|a| a.addr)
-                            .unwrap_or([0u8; 16])
                     } else {
-                        narf_net::ipv6::addrs::source_for(net_ns_id, &iface_name, &dest.0)
-                            .unwrap_or([0u8; 16])
+                        let prefs = options.ext.ipv6_srcprefs;
+                        narf_net::ipv6::addrs::source_preferring(
+                            net_ns_id,
+                            &iface_name,
+                            &dest.0,
+                            prefs,
+                        )
+                        .unwrap_or([0u8; 16])
                     };
                     let hop_limit = if !buf.is_empty() && (133..=137).contains(&buf[0]) {
                         255

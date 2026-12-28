@@ -24,7 +24,7 @@
 //!
 //! | Key                            | Obeyed by                              |
 //! |--------------------------------|----------------------------------------|
-//! | `ip_forward`                   | `net::ip_forward::try_forward`         |
+//! | `ip_forward`                   | `net::ip_forward::try_forward`; it and `conf/*` have a value for each network namespace |
 //! | `conf/<dev>/forwarding`        | ditto, per ingress interface           |
 //! | `conf/<dev>/send_redirects`    | `net::ip_forward` redirect generation  |
 //! | `conf/{all,<dev>}/rp_filter`   | `net::tcp_stack` `reverse_path_ok`     |
@@ -35,7 +35,7 @@
 //! | `conf/<dev>/ignore_routes_with_linkdown` | `net::route` lookups         |
 //! | `ipv6/conf/{all,default,<dev>}/*` | `net::ipv6`, a value for each network namespace |
 //! | `ipv6/mld_{max_msf,qrv}`       | `net::ipv6::mcast`, socket filters     |
-//! | `net/core/devconf_inherit_init_net` | what `ipv6/conf` of a new namespace starts with |
+//! | `net/core/devconf_inherit_init_net` | what `ipv{4,6}/conf` of a new namespace starts with |
 //! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
 //! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
@@ -100,6 +100,7 @@
 
 extern crate alloc;
 
+mod conf4;
 mod conf6;
 
 use alloc::format;
@@ -277,20 +278,6 @@ fn read_atomic(a: &'static AtomicU32) -> String {
 fn write_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
     let v = parse_u32(s)?;
     a.store(v, Ordering::Relaxed);
-    Ok(())
-}
-
-/// Write `ip_forward` / `conf.all.forwarding`, which is not a plain store:
-/// Linux's `inet_forward_change` stamps `conf.default` and overwrites every
-/// interface's setting. See `narf_lib::sysctl::ipv4::set_all_forwarding`.
-fn write_all_forwarding(s: &str) -> Result<(), FsError> {
-    // `devinet_sysctl_forward` runs `proc_dointvec`: no 0/1 bound, any
-    // non-zero means on.
-    let v = parse_u32(s)?;
-    if v > i32::MAX as u32 {
-        return Err(FsError::InvalidData);
-    }
-    narf_lib::sysctl::ipv4::set_all_forwarding(v != 0);
     Ok(())
 }
 
@@ -577,15 +564,11 @@ pub(super) fn is_here(path: &[&str]) -> bool {
     }
 }
 
-/// Linux has these settings once for each network namespace. Here all but the
-/// ones of a device (`conf/<device>/`) and those of [`conf6`] hold for the machine, and `lo`'s for that
-/// of every namespace: only the initial namespace changes those, and a device's
-/// are changed from the namespace that the device is in as well. `EPERM`
-/// otherwise, as `proc_sys_call_handler` says.
-pub(super) fn may_write(device: Option<&str>) -> Result<(), FsError> {
-    let net = callers_net();
-    let own = |name: &str| name != "lo" && device_net(name) == Some(net);
-    if net == 0 || device.is_some_and(own) {
+/// Linux has these settings once for each network namespace. Here all but those of
+/// [`conf4`] and [`conf6`] hold for the machine: only the initial namespace changes them.
+/// `EPERM` otherwise, as `proc_sys_call_handler` says.
+pub(super) fn may_write() -> Result<(), FsError> {
+    if callers_net() == 0 {
         Ok(())
     } else {
         Err(FsError::OperationNotPermitted)
@@ -733,111 +716,7 @@ pub fn register_all() {
 
     // ── net.ipv4 ─────────────────────────────────────────────────────────
 
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/ip_forward",
-        read: || read_atomic(&IP_FORWARD),
-        write: Some(write_all_forwarding),
-        perms: 0o644,
-    });
-    // Linux presents the same value under both names.
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/forwarding",
-        read: || read_atomic(&IP_FORWARD),
-        write: Some(write_all_forwarding),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/send_redirects",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/send_redirects",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_DEFAULT, s)),
-        perms: 0o644,
-    });
-    // `devinet_conf_proc` is `proc_dointvec`: any int is stored, and every
-    // value but 0 and 1 filters loosely (`rpf == 1` is the strict test).
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/rp_filter",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/rp_filter",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/src_valid_mark",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/src_valid_mark",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/accept_local",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/accept_local",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/route_localnet",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/route_localnet",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/log_martians",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/log_martians",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/ignore_routes_with_linkdown",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/ignore_routes_with_linkdown",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/forwarding",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::IP_FORWARD_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IP_FORWARD_DEFAULT, s)),
-        perms: 0o644,
-    });
+    conf4::register(None);
     register_sysctl(SysctlEntry {
         path: "net/ipv4/ip_default_ttl",
         read: || read_atomic(&IP_DEFAULT_TTL),
@@ -1731,163 +1610,52 @@ fn smoke_mld_keys_rw() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/sys_net", smoke_mld_keys_rw);
 
-// ── Per-interface net.ipv4.conf.<dev>.* ─────────────────────────────────
-//
-// These cannot be `SysctlEntry`s: that struct carries a `&'static str` path
-// and zero-argument read/write fns, so an entry has no way to know which
-// interface it belongs to. A `ProcFile` implementation can hold the name,
-// and `register_proc` takes a runtime path, so the per-device keys are
-// registered directly against the procfs registry instead.
+// ── Per-interface net.{ipv4,ipv6}.conf.<dev>.* ──────────────────────────
 //
 // Registration is driven from `narf-net`, which is where interfaces appear,
 // through a hook installed in `frame::cross_crate_init` — procfs cannot see
-// the net stack to enumerate them itself.
+// the net stack to enumerate them itself. The files are [`conf4`]'s and [`conf6`]'s.
 
-/// Which per-interface key a [`DevConfFile`] serves.
-#[derive(Copy, Clone, Debug)]
-enum DevKey {
-    Forwarding,
-    SendRedirects,
-    RpFilter,
-    AcceptLocal,
-    SrcValidMark,
-    RouteLocalnet,
-    LogMartians,
-    IgnoreLinkdown,
-}
-
-impl DevKey {
-    const ALL: [Self; 8] = [
-        DevKey::Forwarding,
-        DevKey::SendRedirects,
-        DevKey::RpFilter,
-        DevKey::AcceptLocal,
-        DevKey::SrcValidMark,
-        DevKey::RouteLocalnet,
-        DevKey::LogMartians,
-        DevKey::IgnoreLinkdown,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            DevKey::Forwarding => "forwarding",
-            DevKey::SendRedirects => "send_redirects",
-            DevKey::RpFilter => "rp_filter",
-            DevKey::AcceptLocal => "accept_local",
-            DevKey::SrcValidMark => "src_valid_mark",
-            DevKey::RouteLocalnet => "route_localnet",
-            DevKey::LogMartians => "log_martians",
-            DevKey::IgnoreLinkdown => "ignore_routes_with_linkdown",
+/// The interface `iface` has IPv4, or with `v6` IPv6, now (`present`), or no more:
+/// `devinet_sysctl_register`, or `addrconf_sysctl_register` and `snmp6_register_dev`, or
+/// their `unregister`.
+pub fn dev_conf_event(iface: &str, v6: bool, present: bool) {
+    match (v6, present) {
+        (false, true) => register_dev_conf4(iface),
+        (true, true) => register_dev_conf6(iface),
+        (false, false) => {
+            super::unregister_proc(&alloc::format!("sys/net/ipv4/conf/{iface}"));
+            narf_lib::sysctl::ipv4::forget_device_conf(iface);
         }
-    }
-
-    fn get(self, iface: &str) -> u32 {
-        match self {
-            DevKey::Forwarding => narf_lib::sysctl::ipv4::device_forwarding_value(iface),
-            DevKey::SendRedirects => narf_lib::sysctl::ipv4::device_send_redirects_value(iface),
-            DevKey::RpFilter => narf_lib::sysctl::ipv4::device_rp_filter_value(iface),
-            DevKey::AcceptLocal => narf_lib::sysctl::ipv4::device_accept_local_value(iface),
-            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::device_src_valid_mark_value(iface),
-            DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::device_route_localnet_value(iface),
-            DevKey::LogMartians => narf_lib::sysctl::ipv4::device_log_martians_value(iface),
-            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::device_ignore_linkdown_value(iface),
-        }
-    }
-
-    fn set(self, iface: &str, v: u32) {
-        match self {
-            DevKey::Forwarding => narf_lib::sysctl::ipv4::set_device_forwarding(iface, v != 0),
-            DevKey::SendRedirects => {
-                narf_lib::sysctl::ipv4::set_device_send_redirects(iface, v != 0)
-            }
-            DevKey::RpFilter => narf_lib::sysctl::ipv4::set_device_rp_filter(iface, v),
-            DevKey::AcceptLocal => narf_lib::sysctl::ipv4::set_device_accept_local(iface, v),
-            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::set_device_src_valid_mark(iface, v),
-            DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::set_device_route_localnet(iface, v),
-            DevKey::LogMartians => narf_lib::sysctl::ipv4::set_device_log_martians(iface, v),
-            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::set_device_ignore_linkdown(iface, v),
+        (true, false) => {
+            super::net::dev_snmp6_event(iface, false);
+            super::unregister_proc(&alloc::format!("sys/net/ipv6/conf/{iface}"));
+            narf_lib::sysctl::ipv6::forget_device_conf(iface);
         }
     }
 }
 
-/// `grab_header`: the device of an open file may be gone (-ENOENT).
-fn device_is_there(iface: &str) -> Result<(), FsError> {
-    if narf_lib::sysctl::ipv4::has_device_conf(iface) {
-        Ok(())
-    } else {
-        Err(FsError::NotFound)
-    }
-}
-
-#[derive(Debug)]
-struct DevConfFile {
-    iface: alloc::string::String,
-    key: DevKey,
-}
-
-impl super::ProcFile for DevConfFile {
-    fn read(&self) -> alloc::vec::Vec<u8> {
-        let v = self.key.get(&self.iface);
-        alloc::format!("{v}\n").into_bytes()
-    }
-
-    fn writable(&self) -> bool {
-        true
-    }
-
-    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
-        may_write(Some(&self.iface))?;
-        device_is_there(&self.iface)?;
-        let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-        let v = parse_u32(s.trim())?;
-        // `devinet_conf_proc` is `proc_dointvec`: no 0/1 bound here either.
-        if v > i32::MAX as u32 {
-            return Err(FsError::InvalidData);
-        }
-        self.key.set(&self.iface, v);
-        Ok(buf.len())
-    }
-}
-
-fn dev_conf_path(iface: &str, key: DevKey) -> alloc::string::String {
-    let k = key.name();
-    alloc::format!("sys/net/ipv4/conf/{iface}/{k}")
-}
-
-/// The interface `iface` came (`present`) or went: `devinet_sysctl_register`,
-/// `addrconf_sysctl_register` and `snmp6_register_dev`, or their `unregister`.
-pub fn dev_conf_event(iface: &str, present: bool) {
-    if present {
-        register_dev_conf(iface);
-        return;
-    }
-    super::net::dev_snmp6_event(iface, false);
-    for family in ["ipv4", "ipv6"] {
-        super::unregister_proc(&alloc::format!("sys/net/{family}/conf/{iface}"));
-    }
-    narf_lib::sysctl::ipv4::forget_device_conf(iface);
-    narf_lib::sysctl::ipv6::forget_device_conf(iface);
-}
-
-/// Publish `/proc/sys/net/ipv4/conf/<iface>/*` and seed the interface's
-/// settings from the matching `conf.default` keys.
+/// The interface `iface` is there with both.
 pub fn register_dev_conf(iface: &str) {
-    narf_lib::sysctl::ipv4::init_device_conf(iface);
-    // `ipv6_add_dev`: the device's IPv6 conf, seeded from conf.default. Its `mtu`
-    // starts at the Ethernet default until the stack sets it.
+    register_dev_conf4(iface);
+    register_dev_conf6(iface);
+}
+
+/// `ipv6_add_dev`: the device's IPv6 conf, seeded from conf.default. Its `mtu` starts at
+/// the Ethernet default until the stack sets it.
+fn register_dev_conf6(iface: &str) {
     let net_ns_id = device_net(iface).unwrap_or(0);
     narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface, 1500);
     conf6::register(Some(iface));
     super::net::dev_snmp6_event(iface, true);
-    for key in DevKey::ALL {
-        super::register_proc(
-            &dev_conf_path(iface, key),
-            alloc::sync::Arc::new(DevConfFile {
-                iface: alloc::string::String::from(iface),
-                key,
-            }),
-        );
-    }
+}
+
+/// Publish `/proc/sys/net/ipv4/conf/<iface>/*` and seed the interface's
+/// settings from the matching `conf.default` keys.
+fn register_dev_conf4(iface: &str) {
+    let net_ns_id = device_net(iface).unwrap_or(0);
+    narf_lib::sysctl::ipv4::init_device_conf(net_ns_id, iface);
+    conf4::register(Some(iface));
 }
 
 // The per-device conf keys are not `SysctlEntry`s, so they bypass
@@ -1969,20 +1737,24 @@ kernel_test_in!(
 /// writes nothing, and the next device of the name starts at `conf.default`.
 fn smoke_conf_of_a_gone_device_is_not_written() -> TestResult {
     const DEV: &str = "smoke-gone0";
+    let forget = || {
+        dev_conf_event(DEV, false, false);
+        dev_conf_event(DEV, true, false);
+    };
     register_dev_conf(DEV);
     let open = |family| match lookup_registry(&["sys", "net", family, "conf", DEV, "forwarding"]) {
         Some(ProcNodeSnapshot::File(f)) => Some(f),
         _ => None,
     };
     let (Some(v4), Some(v6)) = (open("ipv4"), open("ipv6")) else {
-        dev_conf_event(DEV, false);
+        forget();
         return TestResult::Fail("conf/<dev>/forwarding not registered");
     };
-    dev_conf_event(DEV, false);
+    forget();
     let refused = [v4, v6].map(|f| matches!(f.write(b"1\n"), Err(FsError::NotFound)));
     let gone = open("ipv4").is_none() && open("ipv6").is_none();
-    let kept = narf_lib::sysctl::ipv4::has_device_conf(DEV);
-    dev_conf_event(DEV, false);
+    let kept = narf_lib::sysctl::ipv4_conf::has_device(0, DEV);
+    forget();
     if refused != [true, true] || kept {
         return TestResult::Fail("the conf of a device that is gone was written");
     }
