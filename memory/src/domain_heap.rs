@@ -121,18 +121,44 @@ const BLOCKS_PER_PAGE: usize = (PAGE / BLOCK) as usize;
 /// kernel's low-memory reserve, and freeing it unmaps the pages wholly inside it
 /// when they are this many.
 const LARGE_PAGES: usize = 64;
-/// Pages mapped per hold of the pool lock.
+/// Pages claimed per batch of a window growth. The batch is claimed
+/// under the pool lock and mapped after dropping it (see [`grow`]), so
+/// this bounds claim bookkeeping per lock hold, not mapping work.
 const GROW_BATCH: usize = 64;
+/// Bounded waits for a page another CPU has claimed but not yet
+/// mapped, in re-checks of the claim state. The claimer maps with no
+/// lock held and IRQs as its caller left them, so it makes progress
+/// while a waiter spins; the bound exists so a claimer that died or
+/// was descheduled indefinitely turns into a counted `MapFailed`
+/// refusal instead of an unbounded spin. A claim owned by this CPU
+/// never waits at all (see [`grow`]).
+const CLAIM_WAIT_CHECKS: usize = 4096;
+/// Spin iterations between claim-state re-checks, so waiters do not
+/// hammer the pool lock the claimer needs to publish.
+const CLAIM_WAIT_SPINS: usize = 1024;
 const NUM_DOMAINS: usize = 16;
 
-/// Bitmap bytes of one domain.
-const BITMAP_BYTES: usize = (WORDS + PAGE_WORDS) * 8;
+/// Bitmap and claim-owner bytes of one domain: block bits, mapped
+/// bits, claiming bits, then one owner CPU per page.
+const BITMAP_BYTES: usize = (WORDS + 2 * PAGE_WORDS) * 8 + PAGES * 2;
+/// `claim_owner` value for a page nobody has claimed.
+const NO_CLAIM_OWNER: u16 = u16::MAX;
 
 struct DomainPool {
     /// One bit per 64-byte block; 1 = in use.
     used: &'static mut [u64],
-    /// One bit per page; 1 = mapped and protected.
+    /// One bit per page; 1 = mapped and protected. Published only
+    /// after the mapping exists, under the pool lock.
     mapped_pages: &'static mut [u64],
+    /// One bit per page; 1 = claimed by a growth that is mapping it
+    /// outside the pool lock. Disjoint from `mapped_pages`: publish
+    /// sets the mapped bit and clears the claim in one lock hold.
+    claiming_pages: &'static mut [u64],
+    /// CPU that claimed each page, or [`NO_CLAIM_OWNER`]. Lets a
+    /// waiter tell "another CPU is mapping this" (wait, bounded)
+    /// from "this CPU already claimed it and re-entered" (refuse at
+    /// once — waiting would deadlock against itself).
+    claim_owner: &'static mut [u16],
 }
 
 /// Give `domain` its bitmaps if it has none. They are allocated without the
@@ -148,16 +174,30 @@ fn ensure_pool(domain: u8) -> bool {
     };
     let words = memory.cast::<u64>().as_ptr();
     // SAFETY: `memory` is a page-aligned allocation of `BITMAP_BYTES`, ours
-    // alone, and it is zeroed before the slices are made.
-    let (used, mapped_pages) = unsafe {
-        core::ptr::write_bytes(words, 0, WORDS + PAGE_WORDS);
-        core::slice::from_raw_parts_mut(words, WORDS + PAGE_WORDS).split_at_mut(WORDS)
+    // alone, and it is initialised before the slices are made: bitmaps
+    // zeroed, claim owners set to `NO_CLAIM_OWNER`. The owner array
+    // follows the bitmaps at an 8-byte boundary, so its `u16`
+    // alignment is met.
+    let (used, mapped_pages, claiming_pages, claim_owner) = unsafe {
+        core::ptr::write_bytes(words, 0, WORDS + 2 * PAGE_WORDS);
+        let owners = words.add(WORDS + 2 * PAGE_WORDS).cast::<u16>();
+        core::ptr::write_bytes(owners, 0xFF, PAGES);
+        let (used, rest) =
+            core::slice::from_raw_parts_mut(words, WORDS + 2 * PAGE_WORDS).split_at_mut(WORDS);
+        let (mapped_pages, claiming_pages) = rest.split_at_mut(PAGE_WORDS);
+        let claim_owner = core::slice::from_raw_parts_mut(owners, PAGES);
+        (used, mapped_pages, claiming_pages, claim_owner)
     };
     {
         let mut g = POOLS.lock();
         let slot = &mut g[domain as usize];
         if slot.is_none() {
-            *slot = Some(DomainPool { used, mapped_pages });
+            *slot = Some(DomainPool {
+                used,
+                mapped_pages,
+                claiming_pages,
+                claim_owner,
+            });
             return true;
         }
     }
@@ -317,7 +357,10 @@ pub fn owner(ptr: *const u8) -> Option<DomainId> {
 /// lands; capacity is not footprint.
 ///
 /// # Safety
-/// Caller holds the pool lock and has established the page is unmapped.
+/// Caller has claimed the page in `claiming_pages` (so no other
+/// growth maps it) and established it is unmapped. No pool lock is
+/// held: mapping allocates frames and page tables and may wait on
+/// other CPUs, none of which may happen under that lock.
 unsafe fn map_page(domain: u8, protection: Protection, page: usize) -> bool {
     let Ok(frame) = crate::frame::alloc_frame() else {
         return false;
@@ -495,11 +538,96 @@ fn find_run(used: &[u64], need: usize, step: usize) -> Option<usize> {
     }
 }
 
-/// Map and protect the pages of `pages` that `domain`'s window lacks. The pool
-/// lock is held for [`GROW_BATCH`] pages at a time, because it masks interrupts
-/// and every module allocation waits for it. The caller has claimed the blocks;
-/// a page that a neighbouring allocation shares is mapped by whichever comes
-/// first.
+/// Claim up to `out.len()` unmapped, unclaimed pages of `pages` for
+/// `cpu`, marking them claiming. Returns how many were claimed into
+/// `out`, and the owner of the first page in the range that another
+/// growth has claimed but not yet mapped, if any. Pure bitmap work:
+/// the caller holds the pool lock, and mapping happens after it is
+/// dropped.
+fn claim_batch(
+    mapped_pages: &[u64],
+    claiming_pages: &mut [u64],
+    claim_owner: &mut [u16],
+    pages: core::ops::Range<usize>,
+    cpu: u16,
+    out: &mut [usize],
+) -> (usize, Option<u16>) {
+    let mut claimed = 0;
+    let mut pending = None;
+    for page in pages {
+        if bit(mapped_pages, page) {
+            continue;
+        }
+        if bit(claiming_pages, page) {
+            if pending.is_none() {
+                pending = Some(claim_owner[page]);
+            }
+            continue;
+        }
+        if claimed == out.len() {
+            // Batch full; a later round claims the rest. Still note
+            // a pending claim only if nothing was claimed, which is
+            // the one case the caller waits on.
+            if claimed > 0 {
+                break;
+            }
+            continue;
+        }
+        write_bits(claiming_pages, true, page, page + 1);
+        claim_owner[page] = cpu;
+        out[claimed] = page;
+        claimed += 1;
+    }
+    (claimed, pending)
+}
+
+/// Publish a claimed batch after mapping outside the lock: pages in
+/// `mapped` become mapped, every claim in `batch` is cleared. A page
+/// whose mapping failed returns to plain unmapped, so a later growth
+/// retries it rather than waiting on a dead claim.
+fn publish_batch(
+    mapped_pages: &mut [u64],
+    claiming_pages: &mut [u64],
+    claim_owner: &mut [u16],
+    batch: &[usize],
+    mapped: &[usize],
+) {
+    for &page in mapped {
+        write_bits(mapped_pages, true, page, page + 1);
+    }
+    for &page in batch {
+        write_bits(claiming_pages, false, page, page + 1);
+        claim_owner[page] = NO_CLAIM_OWNER;
+    }
+}
+
+/// Map and protect the pages of `pages` that `domain`'s window lacks.
+/// The caller has claimed the blocks; a page that a neighbouring
+/// allocation shares is mapped by whichever comes first.
+///
+/// Claim before map, grow outside the lock: a batch of pages is
+/// claimed in `claiming_pages` under the pool lock, the lock is
+/// dropped, the batch is mapped, and the result is published under
+/// the lock again. Mapping must not run under `POOLS`: it is an
+/// IRQ-masking lock every module allocation waits for, while
+/// `map_page` allocates frames and page tables — paths that can
+/// reclaim, re-enter the allocator, and wait on other CPUs (TLB
+/// shootdown acknowledgements among them). A CPU spinning for
+/// `POOLS` with IRQs masked cannot acknowledge a shootdown, so
+/// mapping under the lock is a cross-CPU deadlock shape, not just
+/// latency. The claim bits are what make dropping the lock sound:
+/// no second growth maps a claimed page, and nobody is handed a
+/// pointer into it until the mapped bit is published.
+///
+/// A page claimed by another CPU is waited on, bounded by
+/// [`CLAIM_WAIT_CHECKS`]; expiry is a refusal, not a hang. A page
+/// claimed by *this* CPU means the growth re-entered itself — an IRQ
+/// allocation sharing an edge page with the growth it interrupted,
+/// or a synchronous allocator re-entry out of frame allocation —
+/// and waiting would deadlock against the interrupted claimer, so it
+/// refuses at once. Either refusal surfaces as the counted
+/// `MapFailed`; the blocks are released by the caller and a later
+/// allocation retries against the by-then-mapped page.
 ///
 /// A large growth is refused before it takes a page when free memory, page
 /// tables included, would fall below the `high` watermark, as
@@ -524,30 +652,110 @@ fn grow(domain: u8, protection: Protection, pages: core::ops::Range<usize>) -> b
     if large && missing + tables > crate::frame::frames_above_high_watermark() {
         return false;
     }
-    let mut next = pages.start;
-    while next < pages.end {
+    let cpu = u16::try_from(narf_lib::percpu::current_cpu()).unwrap_or(NO_CLAIM_OWNER - 1);
+    let mut waits = 0usize;
+    // Scan cursor: batches claim forward from here so a large growth
+    // does not rescan its whole range under the lock per batch. When
+    // the cursor reaches the end, one verification scan of the full
+    // range settles pages another growth had claimed ahead of it.
+    let mut cursor = pages.start;
+    loop {
         // Other CPUs allocate at the same time.
         if large && crate::frame::frames_above_high_watermark() == 0 {
             return false;
         }
-        let stop = (next + GROW_BATCH).min(pages.end);
-        let mut g = POOLS.lock();
-        let Some(pool) = &mut g[domain as usize] else {
-            return false;
-        };
-        for page in next..stop {
-            if bit(pool.mapped_pages, page) {
-                continue;
-            }
-            // SAFETY: lock held and the page's bit says unmapped.
-            if !unsafe { map_page(domain, protection, page) } {
+        let mut batch = [0usize; GROW_BATCH];
+        let (claimed, pending) = {
+            let mut g = POOLS.lock();
+            let Some(pool) = &mut g[domain as usize] else {
                 return false;
+            };
+            let scan = if cursor < pages.end {
+                cursor..pages.end
+            } else {
+                pages.clone()
+            };
+            claim_batch(
+                pool.mapped_pages,
+                pool.claiming_pages,
+                pool.claim_owner,
+                scan,
+                cpu,
+                &mut batch,
+            )
+        };
+        if claimed == 0 {
+            match pending {
+                // The scan found nothing to claim and nothing
+                // pending. From the cursor that only proves the
+                // tail; verify the full range once before success.
+                None if cursor < pages.end => {
+                    cursor = pages.end;
+                    continue;
+                }
+                // Every page is mapped: another growth finished the
+                // range while this one waited or mapped.
+                None => return true,
+                // This CPU holds the claim and re-entered; waiting
+                // deadlocks against itself. Refuse, counted.
+                Some(owner) if owner == cpu => return false,
+                Some(_) => {
+                    waits += 1;
+                    if waits > CLAIM_WAIT_CHECKS {
+                        return false;
+                    }
+                    for _ in 0..CLAIM_WAIT_SPINS {
+                        core::hint::spin_loop();
+                    }
+                    continue;
+                }
             }
-            write_bits(pool.mapped_pages, true, page, page + 1);
         }
-        next = stop;
+        // Advance past this batch; a partial batch means the scan
+        // reached the end, so the next round verifies in full.
+        cursor = if claimed == GROW_BATCH {
+            batch[claimed - 1] + 1
+        } else {
+            pages.end
+        };
+        // Map outside the lock. Stop at the first failure; pages
+        // already mapped stay mapped (they are the window's now,
+        // whoever's blocks cover them), the rest are unclaimed by
+        // the publish below.
+        let batch = &batch[..claimed];
+        let mut mapped = [0usize; GROW_BATCH];
+        let mut n_mapped = 0;
+        let mut failed = false;
+        for &page in batch {
+            // SAFETY: the page is claimed by this growth and was
+            // unmapped when claimed; no other growth maps it, and
+            // the blocks covering it stay claimed by their owners.
+            if unsafe { map_page(domain, protection, page) } {
+                mapped[n_mapped] = page;
+                n_mapped += 1;
+            } else {
+                failed = true;
+                break;
+            }
+        }
+        {
+            let mut g = POOLS.lock();
+            let Some(pool) = &mut g[domain as usize] else {
+                return false;
+            };
+            publish_batch(
+                pool.mapped_pages,
+                pool.claiming_pages,
+                pool.claim_owner,
+                batch,
+                &mapped[..n_mapped],
+            );
+        }
+        if failed {
+            return false;
+        }
+        // Loop: claim the next batch, or observe the range complete.
     }
-    true
 }
 
 /// Take the next run of mapped pages in `from..end` off the books, for the
@@ -935,6 +1143,49 @@ fn smoke_domain_heap_bitmap_runs() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory/domain_heap", smoke_domain_heap_bitmap_runs);
+
+/// Claim-before-map bookkeeping: a claimed page is neither mapped nor
+/// claimable by a second growth, publish makes exactly the mapped
+/// prefix mapped and frees every claim, and a failed page is
+/// claimable again rather than wedged behind a dead claim.
+fn smoke_domain_heap_claim_before_map() -> TestResult {
+    let mut mapped = [0u64; 4];
+    let mut claiming = [0u64; 4];
+    let mut owner = [NO_CLAIM_OWNER; 256];
+    write_bits(&mut mapped, true, 0, 2);
+    let mut batch = [0usize; 4];
+    // Pages 0..2 mapped, so the batch claims 2..6 for cpu 3.
+    let (claimed, pending) = claim_batch(&mapped, &mut claiming, &mut owner, 0..16, 3, &mut batch);
+    if claimed != 4 || batch != [2, 3, 4, 5] || pending.is_some() {
+        return TestResult::Fail("claim_batch did not claim the first unmapped pages");
+    }
+    if (2..6).any(|page| bit(&mapped, page) || !bit(&claiming, page) || owner[page] != 3) {
+        return TestResult::Fail("claimed pages are not marked claiming under their owner");
+    }
+    // A second growth over the claimed range claims nothing there and
+    // is told who holds it — the wait/refuse decision in `grow`.
+    let mut second = [0usize; 4];
+    let (claimed2, pending2) =
+        claim_batch(&mapped, &mut claiming, &mut owner, 2..6, 5, &mut second);
+    if claimed2 != 0 || pending2 != Some(3) {
+        return TestResult::Fail("second growth was not told the claim owner");
+    }
+    // Publish a partial mapping (failure at page 4): 2..4 mapped,
+    // every claim cleared, 4..6 plain unmapped and re-claimable.
+    publish_batch(&mut mapped, &mut claiming, &mut owner, &batch, &batch[..2]);
+    if claiming != [0; 4] || owner.iter().any(|&o| o != NO_CLAIM_OWNER) {
+        return TestResult::Fail("publish left a claim behind");
+    }
+    if !(0..4).all(|page| bit(&mapped, page)) || bit(&mapped, 4) || bit(&mapped, 5) {
+        return TestResult::Fail("publish mapped the wrong prefix");
+    }
+    let (reclaimed, _) = claim_batch(&mapped, &mut claiming, &mut owner, 0..16, 5, &mut second);
+    if reclaimed != 4 || second != [4, 5, 6, 7] {
+        return TestResult::Fail("failed pages were not re-claimable after publish");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/domain_heap", smoke_domain_heap_claim_before_map);
 
 /// The first fit skips runs that are too short, keeps the alignment step, and
 /// never runs past the end.
