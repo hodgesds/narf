@@ -58,7 +58,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -4463,7 +4463,34 @@ impl narf_power::system_pm::AsyncSystemPm
 /// All PCI netdevs live under their one physical radio.  The stack's
 /// function-pointer hooks are context-dispatched, so an Ethernet frame can
 /// never fall through to a sibling virtual interface.
-static ACTIVE: IrqSafeSpinLock<Vec<Arc<PciNetdev>>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Arena-backed `AsyncSystemPm` handle for a PCI netdev: the registry
+/// payload is the wrapper; the device object itself stays driver-private.
+struct PciSystemPm(Arc<PciNetdev>);
+
+impl narf_power::system_pm::AsyncSystemPm for PciSystemPm {
+    // Trait methods on the device are called through the trait in scope below.
+    fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        {
+            self.0.prepare_suspend()
+        }
+    }
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        {
+            self.0.prepare_suspend_target(target)
+        }
+    }
+    fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        {
+            self.0.resume_from_suspend()
+        }
+    }
+}
+
+static ACTIVE: IrqSafeSpinLock<TcbVec<Arc<PciNetdev>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Snapshot the still-live netdevs bound to one physical WCN6855.  The
 /// snapshot is deliberately taken before any awaits: drivers then serialize
@@ -4951,7 +4978,8 @@ fn register_pci_netdev(
     let cookie = dev.dispatch_cookie();
     ACTIVE.lock().push(dev.clone());
     let system_pm = system_pm_owner.then(|| {
-        let pm: TcbArc<dyn narf_power::system_pm::AsyncSystemPm> = dev.clone();
+        let pm: TcbArc<dyn narf_power::system_pm::AsyncSystemPm> =
+            TcbArc::new(PciSystemPm(dev.clone()));
         pm
     });
     register_netdev(

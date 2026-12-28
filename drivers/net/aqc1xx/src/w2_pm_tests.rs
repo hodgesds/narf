@@ -13,6 +13,7 @@
 //! bits 1:0, PME_En bit 8, PME_Status bit 15 W1C).
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 
 use narf_bus::pci::PciError;
@@ -231,7 +232,7 @@ fn smoke_aqc_w2_pm_ops_behind_pci_bus_layer() -> TestResult {
     let Some(pm) = f.nic.pdev.as_ref().map(|p| p.pm.clone()) else {
         return TestResult::Fail("fixture NIC has no PCI function");
     };
-    let ops: Arc<dyn DevicePmOps> = Arc::new(crate::pci::AqPmOps(Arc::downgrade(&f.nic)));
+    let ops: TcbArc<dyn DevicePmOps> = Arc::new(crate::pci::AqPmOps(Arc::downgrade(&f.nic)));
     let layer = PciSystemPm::new(pm.clone(), ops);
     // The PM core's order for one device: normal, late, noirq callbacks;
     // resume noirq, early, normal (Linux dpm_suspend_start/end,

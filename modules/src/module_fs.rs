@@ -91,6 +91,7 @@
 //! the root mount path never calls it, so root never autoloads.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1621,7 +1622,7 @@ fn blk_lookup(owner: u64, id: u64) -> Result<(TcbArc<dyn BlockDeviceSync>, bool)
         .lock()
         .iter()
         .find(|h| h.owner == owner && h.id == id)
-        .map(|h| (Arc::clone(&h.dev), h.writable))
+        .map(|h| (h.dev.clone(), h.writable))
         .ok_or(EINVAL)
 }
 

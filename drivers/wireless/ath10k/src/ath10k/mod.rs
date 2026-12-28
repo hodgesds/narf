@@ -129,7 +129,7 @@ pub fn register() {
     register_pci_driver();
     // Linux `ath10k_pci_pm_ops` + mac80211 stop/start; the retire step is
     // async, so it runs before the interrupt-gated device fan-out.
-    narf_power::system_pm::register_async_system_pm("ath10k", alloc::sync::Arc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm("ath10k", narf_lib::tcb_arena::TcbArc::new(SystemPm));
 }
 
 #[cfg(feature = "builtin")]

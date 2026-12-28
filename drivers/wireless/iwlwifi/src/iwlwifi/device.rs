@@ -7,6 +7,7 @@
 //! waits drain RX themselves and never depend on another executor task.
 
 use super::connection::{Beacon, Connection};
+use narf_lib::tcb_arena::TcbArc;
 use super::progress::{PendingTx, Transmit, Work};
 use super::{runtime::Hardware, scan_api, station_api};
 use alloc::{
@@ -586,7 +587,7 @@ impl Device {
         })?;
         narf_power::system_pm::register_async_system_pm(
             "iwlwifi-mld",
-            Arc::new(SystemPm(self.clone())),
+            TcbArc::new(SystemPm(self.clone())),
         );
         super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
         let device = self.clone();

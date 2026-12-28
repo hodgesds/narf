@@ -16,6 +16,7 @@
 //! when netlink made it.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -78,7 +79,7 @@ pub struct Device {
     pub name: &'static str,
     state: IrqSafeSpinLock<DeviceState>,
     /// Held while a set-up is changed or given up. Whoever takes it may wait.
-    config_lock: Mutex<Option<Arc<Disk>>>,
+    config_lock: Mutex<Option<TcbArc<Disk>>>,
 }
 
 impl core::fmt::Debug for Device {
@@ -474,7 +475,7 @@ impl Device {
     fn connect_locked(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         setup: Setup,
     ) -> Result<(), FsError> {
         config.with(|st, _| st.bound = true);
@@ -496,7 +497,7 @@ impl Device {
     fn reconfigure_locked(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         setup: Setup,
     ) -> Result<(), FsError> {
         let (running, backend) = config.read(|st| (st.bound && st.pid != 0, st.backend.clone()));
@@ -531,7 +532,7 @@ impl Device {
     fn apply(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         setup: &Setup,
     ) -> Result<(), FsError> {
         // `nbd_genl_size_set`.
@@ -568,7 +569,7 @@ impl Device {
     fn set_size(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         bytes: u64,
         block_size: u64,
     ) -> Result<(), FsError> {
@@ -594,7 +595,7 @@ impl Device {
     }
 
     /// Publish the disk, or its new size.
-    fn show(self: &Arc<Self>, config: &Arc<Config>, disk: &mut Option<Arc<Disk>>) {
+    fn show(self: &Arc<Self>, config: &Arc<Config>, disk: &mut Option<TcbArc<Disk>>) {
         let (bytes, block_size) = config.read(|st| (st.bytes, st.block_size));
         match disk {
             Some(disk) if disk.block_size() == block_size => {
@@ -629,7 +630,7 @@ impl Device {
     fn start(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         pid: u32,
     ) -> Result<(), FsError> {
         let sessions = config.with(|st, after| {
@@ -700,7 +701,7 @@ impl Device {
 
     /// `nbd_bdev_reset`: the disk has no size any more, unless someone else is
     /// at it.
-    fn reset(&self, disk: &mut Option<Arc<Disk>>) {
+    fn reset(&self, disk: &mut Option<TcbArc<Disk>>) {
         if self.state.lock().opens > 1 {
             return;
         }

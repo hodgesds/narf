@@ -9,6 +9,7 @@
 //! `drivers/pci/pci-driver.c`, `include/uapi/linux/pci_regs.h`).
 
 extern crate alloc;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -153,7 +154,7 @@ struct Fixture {
     log: Log,
     model: Arc<Model>,
     pci: Arc<PciDevPm>,
-    driver: Arc<Driver>,
+    driver: TcbArc<Driver>,
     layer: PciSystemPm,
 }
 
@@ -223,12 +224,12 @@ fn fixture_with_log(slot: u8, pmc: Option<u16>, pmcsr: u16, platform: bool, log:
     };
     let io: Arc<dyn PciSleepIo> = model.clone();
     let pci = PciDevPm::with_io(cap, device(slot), io, platform, true);
-    let driver = Arc::new(Driver {
+    let driver = TcbArc::new(Driver {
         log: log.clone(),
         mode: AtomicU8::new(OK),
         pci: IrqSafeSpinLock::new(Some(pci.clone())),
     });
-    let ops: Arc<dyn DevicePmOps> = driver.clone();
+    let ops: TcbArc<dyn DevicePmOps> = driver.clone();
     let layer = PciSystemPm::new(pci.clone(), ops);
     Fixture {
         cap,
@@ -509,10 +510,10 @@ fn smoke_power_pci_pm_every_suspend_before_any_noirq() -> TestResult {
     let b = fixture_with_log(31, Some(pmc(0b01001)), 0x0000, false, log.clone());
     let _isolated = crate::device_pm::__test_isolate_registry();
     for (name, f) in [("pci-a", &a), ("pci-b", &b)] {
-        let ops: Arc<dyn DevicePmOps> = f.driver.clone();
+        let ops: TcbArc<dyn DevicePmOps> = f.driver.clone();
         crate::device_pm::register_device_pm_ops(
             name,
-            Arc::new(PciSystemPm::new(f.pci.clone(), ops)),
+            TcbArc::new(PciSystemPm::new(f.pci.clone(), ops)),
         );
     }
     let _ = taken(&log);
@@ -821,7 +822,7 @@ fn shim_fixture(slot: u8, pme: u16, wake_valid: bool) -> ShimFixture {
     let pci = PciDevPm::with_io(cap, device(slot), io, platform, true);
     let wow = Arc::new(core::sync::atomic::AtomicBool::new(false));
     let wow_read = wow.clone();
-    let shim = Arc::new(super::AsyncPreparedPm {
+    let shim = TcbArc::new(super::AsyncPreparedPm {
         cap,
         device: *pci.device(),
         pci: pci.clone(),

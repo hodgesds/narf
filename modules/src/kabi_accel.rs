@@ -290,7 +290,7 @@ pub(crate) fn register(owner: u64, token: u64, units: u32, callback: usize) -> i
     // SAFETY: this is in the caller's live module image and it supplies the
     // documented function signature. The call gate pins the module for each upcall.
     let callback = unsafe { core::mem::transmute::<usize, JobCallback>(callback) };
-    let device = Arc::new(ModuleAccel {
+    let device = TcbArc::new(ModuleAccel {
         owner,
         token,
         compute_units: units,
@@ -332,7 +332,7 @@ pub(crate) fn retire_token(owner: u64, token: u64) {
     };
     if let Some(device) = device {
         device.retire();
-        let device: Arc<dyn AccelDeviceTrait> = device;
+        let device: TcbArc<dyn AccelDeviceTrait> = device;
         registry::unregister(&device);
     }
 }

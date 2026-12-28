@@ -12,6 +12,7 @@
 //! (Linux codec core, GPL-2.0-only). Subsystem identity follows its root
 //! parameter then function-group verb fallback before codec quirk selection.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use crate::{
     hda_codec::Codec,
     native_irq::{Kind, Route, State},
@@ -3166,7 +3167,7 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     // System power management (#779): one registry entry fans out
     // over every probed controller. Registration is idempotent on
     // the name, so re-probe is safe.
-    narf_power::device_pm::register_device_pm_ops("hda", Arc::new(HdaSystemPm));
+    narf_power::device_pm::register_device_pm_ops("hda", TcbArc::new(HdaSystemPm));
     Ok(())
 }
 

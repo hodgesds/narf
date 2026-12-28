@@ -12,7 +12,6 @@
 //!    load-bearing proof that this driver is real, not paperware.
 
 use alloc::string::String;
-use narf_lib::tcb_arena::{TcbArc};
 use alloc::vec;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -10054,8 +10053,8 @@ struct CountingMemDisk {
 }
 
 impl CountingMemDisk {
-    fn new(image: Vec<u8>) -> alloc::sync::Arc<Self> {
-        alloc::sync::Arc::new(Self {
+    fn new(image: Vec<u8>) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             bytes: narf_lib::sync::IrqSafeSpinLock::new(image),
             writes: core::sync::atomic::AtomicUsize::new(0),
         })
@@ -10124,11 +10123,11 @@ fn mount_through_boot_only_guard(
         alloc::sync::Arc<crate::volume::Ext2Volume<narf_block::SyncBlock>>,
         narf_filesystem::FsError,
     >,
-    alloc::sync::Arc<CountingMemDisk>,
+    narf_lib::tcb_arena::TcbArc<CountingMemDisk>,
 ) {
     use narf_block::disk_policy::{DiskPolicy, PolicyGuard};
     let disk = CountingMemDisk::new(image);
-    let guard = alloc::sync::Arc::new(PolicyGuard::new(
+    let guard = narf_lib::tcb_arena::TcbArc::new(PolicyGuard::new(
         "ext-ro-test",
         u64::MAX - 0x5afe,
         disk.clone() as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,

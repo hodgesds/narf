@@ -6,6 +6,7 @@
 //! path at `pm_async` 0, the error abort, and `power/async`.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -120,7 +121,7 @@ impl Drop for Restore {
 fn register(log: &Log, name: &'static str, fail_suspend: bool) {
     register_device_pm_ops(
         name,
-        Arc::new(Dev {
+        TcbArc::new(Dev {
             name,
             log: log.clone(),
             fail_suspend,

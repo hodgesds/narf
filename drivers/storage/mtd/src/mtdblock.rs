@@ -40,6 +40,7 @@
 //! goes, not on the last close.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -290,11 +291,11 @@ pub fn wants(mtd: &MtdInfo) -> bool {
 
 struct Disk {
     mtd: Arc<MtdInfo>,
-    dev: Arc<MtdBlock>,
+    dev: TcbArc<MtdBlock>,
     name: &'static str,
 }
 
-static DISKS: IrqSafeSpinLock<Vec<Disk>> = IrqSafeSpinLock::new(Vec::new());
+static DISKS: IrqSafeSpinLock<TcbVec<Disk>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `mtdblock_add_mtd()`: register `mtdblockN` for a new MTD device.
 pub(crate) fn device_added(mtd: &Arc<MtdInfo>) {
@@ -310,7 +311,7 @@ pub(crate) fn device_added(mtd: &Arc<MtdInfo>) {
             mtd.name()
         );
     }
-    let dev = Arc::new(MtdBlock::new(mtd.clone()));
+    let dev = TcbArc::new(MtdBlock::new(mtd.clone()));
     // Registry names are 'static; a device index comes back only
     // after its device went, so this leaks one short string per
     // re-registration.

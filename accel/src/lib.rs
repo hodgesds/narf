@@ -77,24 +77,24 @@ pub trait AccelDeviceTrait: Send + Sync {
 #[cfg(feature = "builtin")]
 pub mod registry {
     use super::*;
-    use alloc::sync::Arc;
     use alloc::vec::Vec;
     use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
-    static REGISTRY: IrqSafeSpinLock<Vec<Arc<dyn AccelDeviceTrait>>> =
-        IrqSafeSpinLock::new(Vec::new());
+    static REGISTRY: IrqSafeSpinLock<TcbVec<TcbArc<dyn AccelDeviceTrait>>> =
+        IrqSafeSpinLock::new(TcbVec::new());
 
-    pub fn register(device: Arc<dyn AccelDeviceTrait>) {
+    pub fn register(device: TcbArc<dyn AccelDeviceTrait>) {
         REGISTRY.lock().push(device);
     }
 
     /// Withdraw this registration. Existing references must handle device removal.
-    pub fn unregister(device: &Arc<dyn AccelDeviceTrait>) {
-        REGISTRY.lock().retain(|entry| !Arc::ptr_eq(entry, device));
+    pub fn unregister(device: &TcbArc<dyn AccelDeviceTrait>) {
+        REGISTRY.lock().retain(|entry| !TcbArc::ptr_eq(entry, device));
     }
 
-    pub fn list() -> Vec<Arc<dyn AccelDeviceTrait>> {
-        REGISTRY.lock().clone()
+    pub fn list() -> Vec<TcbArc<dyn AccelDeviceTrait>> {
+        REGISTRY.lock().iter().cloned().collect()
     }
 }
 
@@ -317,7 +317,8 @@ mod tests {
     fn smoke_accel_registry_register_and_list() -> TestResult {
         use crate::registry;
         let before = registry::list().len();
-        let dev = Arc::new(MockAccel::new()) as Arc<dyn AccelDeviceTrait>;
+        let dev = narf_lib::tcb_arena::TcbArc::new(MockAccel::new())
+            as narf_lib::tcb_arena::TcbArc<dyn AccelDeviceTrait>;
         registry::register(dev);
         if registry::list().len() != before + 1 {
             return TestResult::Fail("register didn't bump list length");

@@ -18,7 +18,7 @@
 //! the last one goes builds a fresh instance from disk.
 
 use alloc::sync::{Arc, Weak};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
 use alloc::vec::Vec;
 
 use narf_block::{BlockDeviceSync, DiskIdentity, SyncBlock};
@@ -64,7 +64,7 @@ impl Live {
     /// Whether the instance came up from a mount that named `dev`.
     fn was_named(&self, dev: &TcbArc<dyn BlockDeviceSync>) -> bool {
         let (named, place) = &self.named;
-        named.ptr_eq(&Arc::downgrade(dev))
+        named.ptr_eq(&TcbArc::downgrade(dev))
             || place
                 .as_ref()
                 .is_some_and(|named| place_of(dev).is_some_and(|dev| same_place(named, &dev)))
@@ -74,7 +74,7 @@ impl Live {
     /// another disk with the same contents (Linux compares `device->devt`).
     fn runs_on(&self, dev: &TcbArc<dyn BlockDeviceSync>) -> bool {
         let members = self.core.member_devices();
-        if members.iter().any(|member| Arc::ptr_eq(&member.0, dev)) {
+        if members.iter().any(|member| TcbArc::ptr_eq(&member.0, dev)) {
             return true;
         }
         // A disk that was removed or replaced since is no member any more
@@ -120,7 +120,7 @@ fn same_disk(one: &DiskIdentity, other: &DiskIdentity) -> bool {
 fn place_of(dev: &TcbArc<dyn BlockDeviceSync>) -> Option<Place> {
     let entry = narf_block::block_devices()
         .into_iter()
-        .find(|entry| Arc::ptr_eq(&entry.dev, dev))?;
+        .find(|entry| TcbArc::ptr_eq(&entry.dev, dev))?;
     // A device stacked on a disk carries the disk's identity too.
     if entry.parent.is_some() != entry.partno.is_some() {
         return None;
@@ -130,7 +130,7 @@ fn place_of(dev: &TcbArc<dyn BlockDeviceSync>) -> Option<Place> {
 }
 
 /// Live filesystem instances by fsid.
-static CORES: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static CORES: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Serialises lookup-or-create, so two concurrent first mounts of one
 /// filesystem cannot each build an instance (Linux holds `uuid_mutex` and the
@@ -174,7 +174,7 @@ fn register(core: &Arc<VolCore<SyncBlock>>, source: &TcbArc<dyn BlockDeviceSync>
         .iter()
         .filter_map(|member| Some((Arc::downgrade(member), place_of(&member.0)?)))
         .collect();
-    let named = (Arc::downgrade(source), place_of(source));
+    let named = (TcbArc::downgrade(source), place_of(source));
     let mut cores = CORES.lock();
     cores.retain(|entry| entry.core.strong_count() > 0 && entry.fsid != fsid);
     cores.push(Entry {
@@ -242,7 +242,7 @@ pub async fn mount_with(
 fn registered_device_name(source: &TcbArc<dyn BlockDeviceSync>) -> Option<alloc::string::String> {
     narf_block::block_devices()
         .into_iter()
-        .find(|entry| Arc::ptr_eq(&entry.dev, source))
+        .find(|entry| TcbArc::ptr_eq(&entry.dev, source))
         .map(|entry| alloc::format!("/dev/{}", entry.name))
 }
 

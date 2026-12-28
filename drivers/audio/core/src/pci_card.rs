@@ -6,6 +6,7 @@
 //! or a port BAR, an interrupt pin, and one system sleep hook per card.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -260,7 +261,7 @@ impl<T: PciCard, C> Cards<T, C> {
     /// The hook runs with interrupts on, since codecs take up to a second to
     /// wake.
     pub fn add(&self, at: PcieAddr, card: Arc<T>, line: Line<C>) {
-        register_async_system_pm(&self.sleeper(at), Arc::new(Sleeper(card.clone())));
+        register_async_system_pm(&self.sleeper(at), TcbArc::new(Sleeper(card.clone())));
         self.bound.lock().push(Bound { at, card, line });
     }
 

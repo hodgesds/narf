@@ -7,6 +7,7 @@
 //! `sysfs.c` attributes, each errno in Linux's order.
 
 extern crate alloc;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -80,7 +81,7 @@ impl RtcHardware for FakeRtc {
 /// Swaps the fake in and restores the real RTC (and clock) on drop.
 struct Fixture {
     fake: Arc<FakeRtc>,
-    old: Option<Arc<dyn RtcHardware>>,
+    old: Option<TcbArc<dyn RtcHardware>>,
 }
 
 impl Fixture {
@@ -97,7 +98,7 @@ impl Fixture {
             irq: AtomicBool::new(false),
             clock: AtomicI64::new(T0),
         });
-        let hw: Option<Arc<dyn RtcHardware>> = match max_ahead {
+        let hw: Option<TcbArc<dyn RtcHardware>> = match max_ahead {
             Some(_) => Some(fake.clone()),
             None => None,
         };
@@ -618,7 +619,7 @@ fn smoke_rtc_set_time_round_trip() -> TestResult {
 kernel_test_in!("filesystem/rtc_class", smoke_rtc_set_time_round_trip);
 
 fn smoke_rtc_secondary_registry() -> TestResult {
-    let mk = |clock: i64| -> Arc<dyn RtcHardware> {
+    let mk = |clock: i64| -> TcbArc<dyn RtcHardware> {
         Arc::new(FakeRtc {
             max_ahead: 86_399,
             programmed: IrqSafeSpinLock::new(Vec::new()),

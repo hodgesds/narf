@@ -46,6 +46,7 @@
 //! Out of scope: enrolment, matching, image decoding, any vendor command.
 
 extern crate alloc;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -626,7 +627,7 @@ impl narf_power::system_pm::AsyncSystemPm for FpSystemPm {
 /// crate's Stage::Subsys initcalls; registration is idempotent
 /// on the hook name.
 pub fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("usb-fp", alloc::sync::Arc::new(FpSystemPm));
+    narf_power::system_pm::register_async_system_pm("usb-fp", narf_lib::tcb_arena::TcbArc::new(FpSystemPm));
 }
 
 /// Registry probe that never claims: fingerprint binds through

@@ -114,7 +114,7 @@ pub(crate) fn discover_members(
         if !narf_block::disk_policy::automount_allowed(entry.name) {
             continue;
         }
-        if !Arc::ptr_eq(&source, &entry.dev) {
+        if !TcbArc::ptr_eq(&source, &entry.dev) {
             devices.push(SyncBlock::new(entry.dev));
         }
     }

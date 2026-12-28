@@ -623,7 +623,7 @@ fn smoke_msc_detach_replug_publication() -> TestResult {
     narf_block::register_partition_device(
         child,
         &disk,
-        Arc::new(DummyPartition) as TcbArc<dyn narf_block::BlockDeviceSync>,
+        TcbArc::new(DummyPartition) as TcbArc<dyn narf_block::BlockDeviceSync>,
         None,
     );
     if narf_block::find_block_device(child).is_none() {

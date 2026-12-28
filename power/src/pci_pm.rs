@@ -1263,7 +1263,7 @@ impl PciDevPm {
 /// Linux `pci_bus_type.pm` around one driver's `dev_pm_ops`.
 pub struct PciSystemPm {
     pci: Arc<PciDevPm>,
-    driver: Arc<dyn DevicePmOps>,
+    driver: TcbArc<dyn DevicePmOps>,
     /// The driver prepared in the async phase ([`AsyncPreparedPm`]) and
     /// may have left the function in a low-power state of its own; the
     /// bus layer still owns PME/_DSW and the target D-state, so the
@@ -1280,14 +1280,14 @@ impl fmt::Debug for PciSystemPm {
 }
 
 impl PciSystemPm {
-    pub fn new(pci: Arc<PciDevPm>, driver: Arc<dyn DevicePmOps>) -> Self {
+    pub fn new(pci: Arc<PciDevPm>, driver: TcbArc<dyn DevicePmOps>) -> Self {
         Self {
             pci,
             driver,
             async_prepared: false,
         }
     }
-    pub fn new_async_prepared(pci: Arc<PciDevPm>, driver: Arc<dyn DevicePmOps>) -> Self {
+    pub fn new_async_prepared(pci: Arc<PciDevPm>, driver: TcbArc<dyn DevicePmOps>) -> Self {
         Self {
             pci,
             driver,
@@ -1571,7 +1571,7 @@ pub fn register_async_prepared_pci_pm(
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Arc<PciSystemPm> {
+) -> TcbArc<PciSystemPm> {
     register_prepared_pci_pm(name, cap, device, wow_armed, None)
 }
 
@@ -1586,7 +1586,7 @@ pub fn register_sync_pci_pm(
     suspend: PmFn,
     resume: PmFn,
     wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Arc<PciSystemPm> {
+) -> TcbArc<PciSystemPm> {
     register_prepared_pci_pm(name, cap, device, wow_armed, Some((suspend, resume, None)))
 }
 
@@ -1603,7 +1603,7 @@ pub fn register_sync_pci_pm_hibernation(
     resume: PmFn,
     hibernation: HibernationFns,
     wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Arc<PciSystemPm> {
+) -> TcbArc<PciSystemPm> {
     register_prepared_pci_pm(
         name,
         cap,
@@ -1619,9 +1619,9 @@ fn register_prepared_pci_pm(
     device: BusDevice,
     wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
     sync: Option<(PmFn, PmFn, Option<HibernationFns>)>,
-) -> Arc<PciSystemPm> {
+) -> TcbArc<PciSystemPm> {
     let pci = PciDevPm::new(cap, device);
-    let shim = Arc::new(AsyncPreparedPm {
+    let shim = TcbArc::new(AsyncPreparedPm {
         cap,
         device,
         pci: pci.clone(),
@@ -1629,7 +1629,7 @@ fn register_prepared_pci_pm(
         sync,
         wake_owned: AtomicBool::new(false),
     });
-    let layer = Arc::new(PciSystemPm::new_async_prepared(pci, shim));
+    let layer = TcbArc::new(PciSystemPm::new_async_prepared(pci, shim));
     crate::device_pm::register_device_pm_ops(name, layer.clone());
     layer
 }
@@ -1640,9 +1640,9 @@ fn register_prepared_pci_pm(
 pub fn register_pci_driver_pm(
     name: &str,
     pci: Arc<PciDevPm>,
-    driver: Arc<dyn DevicePmOps>,
-) -> Arc<PciSystemPm> {
-    let layer = Arc::new(PciSystemPm::new(pci, driver));
+    driver: TcbArc<dyn DevicePmOps>,
+) -> TcbArc<PciSystemPm> {
+    let layer = TcbArc::new(PciSystemPm::new(pci, driver));
     crate::device_pm::register_device_pm_ops(name, layer.clone());
     layer
 }

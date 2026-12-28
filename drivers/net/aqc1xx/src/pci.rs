@@ -21,6 +21,7 @@
 #![allow(dead_code)]
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -1536,7 +1537,7 @@ pub fn aq_pci_probe(
         narf_power::pci_pm::register_pci_driver_pm(
             nic.ifname(),
             p.pm.clone(),
-            Arc::new(AqPmOps(Arc::downgrade(&nic))),
+            TcbArc::new(AqPmOps(Arc::downgrade(&nic))),
         );
     }
 

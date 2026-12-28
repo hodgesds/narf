@@ -8,6 +8,7 @@
 //! its interrupt.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use narf_bus::of_cpu::FdtBuilder;
@@ -213,14 +214,14 @@ fn wall() -> i64 {
 
 /// Restores the class core's hardware and clock on drop.
 struct ClassFixture {
-    old: Option<Arc<dyn RtcHardware>>,
+    old: Option<TcbArc<dyn RtcHardware>>,
 }
 
 impl ClassFixture {
     fn install(dev: Arc<Pl031>) -> Self {
         WALL.store(T0, Ordering::Release);
         rtc_class::__set_clock_for_test(Some(wall));
-        let old = rtc_class::__swap_hardware_for_test(Some(dev as Arc<dyn RtcHardware>));
+        let old = rtc_class::__swap_hardware_for_test(Some(dev as TcbArc<dyn RtcHardware>));
         Self { old }
     }
 }

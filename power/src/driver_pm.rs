@@ -14,7 +14,7 @@ use crate::{
 };
 use alloc::{
     boxed::Box,
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};

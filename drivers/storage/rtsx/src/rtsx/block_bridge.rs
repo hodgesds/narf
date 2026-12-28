@@ -205,7 +205,7 @@ impl BlockDeviceSync for RtsxBlockDevice {
 /// Linux ref: `mmc_add_card` → `device_add` in
 /// `drivers/mmc/core/bus.c:mmc_add_card` (GPL-2.0-or-later).
 pub fn register_card(info: SdCardInfo) {
-    let dev = Arc::new(RtsxBlockDevice::new(info));
+    let dev = TcbArc::new(RtsxBlockDevice::new(info));
 
     // Register as the primary MMC block device.
     register_block_device("mmcblk0", dev.clone() as TcbArc<dyn BlockDeviceSync>);

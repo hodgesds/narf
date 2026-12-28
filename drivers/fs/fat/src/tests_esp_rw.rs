@@ -151,7 +151,7 @@ fn gpt_disk(esp_partuuid: &str, data_partuuid: &str) -> Vec<u8> {
 
 /// Register `disk` as `name` and its scanned GPT partitions (`{name}p1`,
 /// `{name}p2`), as a storage driver does.
-fn register(name: &'static str, disk: &Arc<RamDisk>) -> Result<(), &'static str> {
+fn register(name: &'static str, disk: &TcbArc<RamDisk>) -> Result<(), &'static str> {
     let dev = disk.clone() as TcbArc<dyn BlockDeviceSync>;
     narf_block::register_block_device(name, dev.clone());
     let report = narf_block::partition::scan_and_register_partitions(dev, name)
@@ -163,8 +163,8 @@ fn register(name: &'static str, disk: &Arc<RamDisk>) -> Result<(), &'static str>
     }
 }
 
-fn ram_disk(esp_partuuid: &str, data_partuuid: &str) -> Arc<RamDisk> {
-    Arc::new(RamDisk {
+fn ram_disk(esp_partuuid: &str, data_partuuid: &str) -> TcbArc<RamDisk> {
+    TcbArc::new(RamDisk {
         data: IrqSafeSpinLock::new(gpt_disk(esp_partuuid, data_partuuid)),
         flushes: AtomicUsize::new(0),
     })
@@ -200,9 +200,9 @@ fn stage(root: &Arc<dyn DirOps>, payload: &[u8]) -> Result<(), &'static str> {
 
 /// Read `IMAGE_NAME` back from the ESP's bytes on `disk` through a FAT
 /// volume of its own, below the policy guard and the VFS.
-fn read_back(disk: &Arc<RamDisk>) -> Result<Vec<u8>, &'static str> {
+fn read_back(disk: &TcbArc<RamDisk>) -> Result<Vec<u8>, &'static str> {
     let raw = disk.clone() as TcbArc<dyn BlockDeviceSync>;
-    let window = Arc::new(narf_block::partition::PartitionBlockDevice::new(
+    let window = TcbArc::new(narf_block::partition::PartitionBlockDevice::new(
         raw,
         ESP_START,
         ESP_SECTORS,

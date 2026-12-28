@@ -140,8 +140,8 @@ impl ModuleDevicePm {
     /// A registration for `(owner, token)`. Publication into the system
     /// registries is separate ([`publish`]) so tests can drive the object
     /// without making it part of real transitions.
-    pub fn new(owner: u64, token: u64, callback: ModulePmFn, cookie: u64) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(owner: u64, token: u64, callback: ModulePmFn, cookie: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             owner,
             token,
             callback,

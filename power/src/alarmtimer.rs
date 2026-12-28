@@ -12,7 +12,7 @@
 //! event of the device's own source, so that whoever asked for the suspend
 //! keeps off it long enough for the alarm to be handled.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::wakeup::{self, WakeupDevice};
 use narf_filesystem::rtc_class;
@@ -79,7 +79,7 @@ pub fn rtc_add_device() -> bool {
     if !rtc_class::alarmtimer_rtcdev() || wakeup::platform_device_init_wakeup(DEVICE).is_err() {
         return false;
     }
-    device_pm::register_device_pm_ops(DEVICE, Arc::new(AlarmTimer));
+    device_pm::register_device_pm_ops(DEVICE, TcbArc::new(AlarmTimer));
     narf_filesystem::sysfs::add_alarmtimer_device(DEVICE);
     true
 }

@@ -61,7 +61,7 @@ impl core::fmt::Debug for NbdFile {
 impl NbdFile {
     fn block_file(&self) -> BlockFile {
         let name = self.device.name;
-        let dev = narf_block::find_block_device(name).unwrap_or_else(|| Arc::new(NoDisk));
+        let dev = narf_block::find_block_device(name).unwrap_or_else(|| TcbArc::new(NoDisk));
         let mut file = BlockFile::from_dev(dev);
         file.rdev = self.rdev();
         file.name = Some(name.to_string());

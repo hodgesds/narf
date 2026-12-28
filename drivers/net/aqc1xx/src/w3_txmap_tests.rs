@@ -368,7 +368,10 @@ fn tstamp_setup(
     Some((nic, name, socket))
 }
 
-fn tstamp_teardown(name: &str, socket: &Arc<narf_net::raw_sock::PacketSock>) {
+fn tstamp_teardown(
+    name: &str,
+    socket: &narf_lib::tcb_arena::TcbArc<narf_net::raw_sock::PacketSock>,
+) {
     socket.release();
     narf_net::iface::unregister(name);
     *TSTAMP_NIC.lock() = None;

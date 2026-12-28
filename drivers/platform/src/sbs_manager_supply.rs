@@ -13,6 +13,7 @@ use super::{
     CMD_SELECTOR_STATE,
 };
 use alloc::{format, string::String, sync::Arc};
+use narf_lib::tcb_arena::TcbArc;
 use narf_filesystem::sysfs::{
     acpi_bus, class_glue, kobject_add_attr, kobject_add_fallible_attr, kobject_add_uevent_attr,
     Kobject,
@@ -144,7 +145,7 @@ pub(super) fn publish(path: &str, ltc1760: bool) {
     if let Some(node) = node {
         attach(&node, ltc1760, read_manager);
     }
-    register_source(Arc::new(ManagerMains));
+    register_source(TcbArc::new(ManagerMains));
 }
 
 #[cfg(feature = "kernel-test")]

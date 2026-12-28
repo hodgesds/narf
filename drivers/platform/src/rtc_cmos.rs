@@ -29,7 +29,7 @@
 //! the CMOS may run in UTC or local time, so an alarm is written at
 //! `cmos_now + (alarm − wall_now)`.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -464,9 +464,9 @@ pub fn init() -> bool {
     narf_filesystem::sysfs::add_rtc_device(DEVICE);
     // "RTC always wakes from S1/S2/S3, and often S4/STD"
     let _ = wakeup::platform_device_init_wakeup(DEVICE);
-    device_pm::register_device_pm_ops(DEVICE, Arc::new(rtc));
+    device_pm::register_device_pm_ops(DEVICE, TcbArc::new(rtc));
     BOUND.store(true, Ordering::Release);
-    rtc_class::register_hardware(Arc::new(rtc));
+    rtc_class::register_hardware(TcbArc::new(rtc));
     // `rtc_hctosys`: rtc0's time sets the system clock (again: the boot
     // path's CMOS anchor is the persistent clock, not hctosys).
     narf_time::hctosys::rtc_hctosys("rtc_cmos rtc_cmos", rtc.read_time());

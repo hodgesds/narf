@@ -14,6 +14,7 @@ use super::{
     },
 };
 use crate::platform::lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::tcb_arena::TcbArc;
 use crate::platform::net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use crate::platform::wireless::WirelessNetIface;
 use alloc::{
@@ -2298,7 +2299,7 @@ pub(super) fn publish(device: Arc<Native>) -> Result<(), Error> {
     {
         crate::platform::net::iface::install_rx_drain(drain);
         narf_wireless::registry::register(device.clone());
-        let pm = Arc::new(system_sleep::SystemPm {
+        let pm = TcbArc::new(system_sleep::SystemPm {
             device: Arc::downgrade(&device),
             config: IrqSafeSpinLock::new(None),
             wake: IrqSafeSpinLock::new(None),

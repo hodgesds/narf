@@ -21,6 +21,7 @@
 //! and listen to the status endpoint.
 
 use alloc::collections::VecDeque;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -252,11 +253,11 @@ pub struct Port {
 }
 
 /// Every bound adapter. Cookies are never used twice.
-static PORTS: IrqSafeSpinLock<Vec<Arc<Port>>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: IrqSafeSpinLock<TcbVec<Arc<Port>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(0);
 
 pub fn ports() -> Vec<Arc<Port>> {
-    PORTS.lock().clone()
+    PORTS.lock().iter().cloned().collect()
 }
 
 fn by_cookie(cookie: u64) -> Option<Arc<Port>> {
@@ -1170,6 +1171,20 @@ impl AsyncSystemPm for Port {
     }
 }
 
+
+/// Arena-backed `AsyncSystemPm` handle for a port; the port object itself
+/// stays driver-private.
+struct PortSystemPm(Arc<Port>);
+
+impl AsyncSystemPm for PortSystemPm {
+    fn prepare_suspend(&self) -> SystemPmFuture<'_> {
+        self.0.prepare_suspend()
+    }
+    fn resume_from_suspend(&self) -> SystemPmFuture<'_> {
+        self.0.resume_from_suspend()
+    }
+}
+
 impl DeviceControl for Port {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32> {
         let old = self.wanted.lock().clone();
@@ -1421,7 +1436,10 @@ pub fn publish_port(chip: Chip, place: Option<Place>, bus_info: String) -> Arc<P
     let _ = iface::set_tx_backpressure(&name, port.clone());
     let _ = iface::set_device_control(&name, port.clone());
     let _ = iface::set_open_stop(&name, admin_hook);
-    narf_power::system_pm::register_async_system_pm(&name, port.clone());
+    narf_power::system_pm::register_async_system_pm(
+        &name,
+        TcbArc::new(PortSystemPm(port.clone())),
+    );
 
     let status = port.bus.has_status();
     narf_scheduler::spawn(

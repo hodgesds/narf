@@ -1398,10 +1398,10 @@ impl Published {
     fn register(&self) {
         let handle = ScsiBlock::new(Arc::clone(&self.disk));
         self.medium.store(handle.medium, Ordering::Release);
-        let surface: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(handle);
+        let surface: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(handle);
         narf_block::register_block_device_with_identity(
             self.name,
-            Arc::clone(&surface),
+            surface.clone(),
             self.identity.clone(),
         );
         // As Linux: no partitions on optical media.

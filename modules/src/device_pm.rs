@@ -27,11 +27,11 @@ impl narf_power::driver_pm::DriverPowerOps for Driver {
 struct Entry {
     owner: u64,
     token: u64,
-    pm: Arc<narf_power::driver_pm::DriverPm>,
+    pm: narf_lib::tcb_arena::TcbArc<narf_power::driver_pm::DriverPm>,
 }
 static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
-pub fn lookup(owner: u64, token: u64) -> Option<Arc<narf_power::driver_pm::DriverPm>> {
+pub fn lookup(owner: u64, token: u64) -> Option<narf_lib::tcb_arena::TcbArc<narf_power::driver_pm::DriverPm>> {
     DEVICES
         .lock()
         .iter()

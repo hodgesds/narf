@@ -5,6 +5,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 use alloc::{sync::Arc, vec::Vec};
+use narf_lib::tcb_arena::TcbArc;
 use narf_bus::{pci, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
 use narf_firmware::FirmwareBlob;
@@ -20,7 +21,7 @@ use super::{
 
 static CONTROLLER: IrqSafeSpinLock<Option<Arc<IntelNpu>>> = IrqSafeSpinLock::new(None);
 pub(super) static STOPPED: IrqSafeSpinLock<bool> = IrqSafeSpinLock::new(false);
-static RUNNING: IrqSafeSpinLock<Option<Arc<jobs::Accelerator>>> = IrqSafeSpinLock::new(None);
+static RUNNING: IrqSafeSpinLock<Option<TcbArc<jobs::Accelerator>>> = IrqSafeSpinLock::new(None);
 
 struct CopyImage(FirmwareLayout);
 
@@ -87,7 +88,7 @@ async fn start_runtime(npu: Arc<IntelNpu>, device: BusDevice, cap: Cap<BusDevice
                     .raw(),
             );
             let tiles = 2u32.saturating_sub(npu.disabled_tile_count().unwrap_or(0));
-            let accelerator = Arc::new(jobs::Accelerator::new(session, id, tiles));
+            let accelerator = TcbArc::new(jobs::Accelerator::new(session, id, tiles));
             let stopped = STOPPED.lock();
             if !*stopped {
                 crate::registry::register(accelerator.clone());
@@ -119,7 +120,7 @@ fn stop_runtime(device: BusDevice, cap: Cap<BusDeviceCap, Write>) {
         RUNNING.lock().take()
     };
     if let Some(accelerator) = accelerator {
-        let registered: Arc<dyn crate::AccelDeviceTrait> = accelerator.clone();
+        let registered: TcbArc<dyn crate::AccelDeviceTrait> = accelerator.clone();
         crate::registry::unregister(&registered);
         narf_scheduler::spawn(async move { accelerator.withdraw().await });
     }

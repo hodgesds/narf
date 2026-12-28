@@ -434,8 +434,8 @@ fn publish_disk(d: Disk, at: &Place) {
         identity.model
     );
     let (channel, dev) = (Arc::clone(&d.channel), d.dev);
-    let surface: TcbArc<dyn narf_block::BlockDeviceSync> = Arc::new(d);
-    narf_block::register_block_device_with_identity(name, Arc::clone(&surface), identity);
+    let surface: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(d);
+    narf_block::register_block_device_with_identity(name, surface.clone(), identity);
     publish_unit(&channel, dev, name, at);
     let _ = narf_block::partition::scan_and_register_partitions(surface, name);
     narf_drivers::record_bound(narf_drivers::BoundDriver {

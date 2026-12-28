@@ -105,6 +105,7 @@
 //! where an I2C-backed transport would attach.
 
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -1396,7 +1397,7 @@ pub fn init() {
         }
         let name = NAMES.get(bat.slot() as usize).copied().unwrap_or("SBSX");
         pack_supply::publish(&dev.path, name, bat.slot(), bat.info());
-        register_source(Arc::new(SbsPowerSource {
+        register_source(TcbArc::new(SbsPowerSource {
             slot: bat.slot(),
             name,
         }));

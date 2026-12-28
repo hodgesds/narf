@@ -648,6 +648,7 @@ impl FrameMjpeg {
 // uncompressed payload decode) is a follow-up.
 
 extern crate alloc;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::boxed::Box;
 
@@ -2998,7 +2999,7 @@ impl narf_power::system_pm::AsyncSystemPm for UvcSystemPm {
 /// Stage::Subsys initcalls; both registrations are idempotent on
 /// the hook name.
 pub fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("uvcvideo", alloc::sync::Arc::new(UvcSystemPm));
+    narf_power::system_pm::register_async_system_pm("uvcvideo", narf_lib::tcb_arena::TcbArc::new(UvcSystemPm));
     narf_power::device_pm::register_device_pm_ops("uvcvideo", alloc::sync::Arc::new(UvcPm));
 }
 

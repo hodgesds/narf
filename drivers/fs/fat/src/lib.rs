@@ -155,7 +155,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatMount<B> {
     fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
         self.0.statfs()
     }
-    fn bdi(&self) -> Option<Arc<narf_filesystem::writeback::BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<narf_filesystem::writeback::BackingDevInfo>> {
         self.0.bdi()
     }
     fn backing_identity(&self) -> usize {

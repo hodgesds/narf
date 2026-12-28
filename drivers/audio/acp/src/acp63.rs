@@ -13,6 +13,7 @@ use crate::{
     native_pcm::Ring,
 };
 use alloc::{boxed::Box, sync::Arc};
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
@@ -767,7 +768,7 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     // System power management (#779): one registry entry for the
     // single PDM controller. Registration is idempotent on the
     // name, so re-probe is safe.
-    narf_power::device_pm::register_device_pm_ops("acp63-pdm", Arc::new(AcpSystemPm));
+    narf_power::device_pm::register_device_pm_ops("acp63-pdm", TcbArc::new(AcpSystemPm));
     Ok(())
 }
 pub fn register_pci_driver() {
@@ -1139,7 +1140,7 @@ mod tests {
             old: CONTROLLER.lock().clone(),
         };
         *CONTROLLER.lock() = Some((dev.clone(), 0));
-        narf_power::device_pm::register_device_pm_ops("acp63-pdm", Arc::new(AcpSystemPm));
+        narf_power::device_pm::register_device_pm_ops("acp63-pdm", TcbArc::new(AcpSystemPm));
         if !narf_power::device_pm::suspend_all_devices().ok()
             || !dev.suspended.load(Ordering::Acquire)
         {

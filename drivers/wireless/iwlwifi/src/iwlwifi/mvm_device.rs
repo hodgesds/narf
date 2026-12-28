@@ -11,6 +11,7 @@ use super::{
     runtime::Hardware,
 };
 use crate::firmware_asset::Asset;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
@@ -1877,7 +1878,7 @@ impl Device {
         if worker {
             narf_power::system_pm::register_async_system_pm(
                 "iwlwifi-mvm",
-                Arc::new(SystemPm(self.clone())),
+                TcbArc::new(SystemPm(self.clone())),
             );
             super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
             let device = self.clone();

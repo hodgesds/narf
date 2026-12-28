@@ -6,6 +6,7 @@
 //! the RTC is programmed for, and when the suspend is refused.
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -93,7 +94,7 @@ impl Drop for Queued {
 /// in progress for the device. Both are as before on drop.
 struct Fixture {
     fake: Arc<FakeRtc>,
-    old: Option<Arc<dyn RtcHardware>>,
+    old: Option<TcbArc<dyn RtcHardware>>,
     /// The machine has the device already.
     live: bool,
     class: Option<wakeup::ClassHook>,

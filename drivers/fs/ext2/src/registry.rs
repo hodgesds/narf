@@ -32,9 +32,8 @@
 //!   overwrite.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc};
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -68,10 +67,10 @@ struct Entry {
     registered: Registration,
 }
 
-static MOUNTED: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static MOUNTED: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn device_key(dev: &TcbArc<dyn BlockDeviceSync>) -> usize {
-    Arc::as_ptr(dev) as *const () as usize
+    TcbArc::as_ptr(dev) as *const () as usize
 }
 
 enum Lookup {
