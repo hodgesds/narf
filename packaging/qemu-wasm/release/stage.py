@@ -22,6 +22,7 @@ NOTICE = ("LICEN[CS]E*", "COPYING*", "COPYRIGHT*", "NOTICE*", "UNLICENSE*", "lic
 # is its own directory.
 ROOT = ("index.html", "isolation.js")
 COMPONENTS = [
+    ("Rust's core, alloc and compiler_builtins", "linked into the kernel", "MIT OR Apache-2.0", "rust", ""),
     ("QEMU 8.2.0 with ktock's WebAssembly port", "out.js, qemu-system-x86_64.wasm, "
      "qemu-system-x86_64.worker.js, kvmvapic.bin, linuxboot_dma.bin, pvh.bin",
      "GPL-2.0-only, with files under other compatible licenses", "qemu", "qemu-wasm.tar.xz"),
@@ -142,6 +143,11 @@ def stage(args):
 
     tree = kernel_source(args.work.resolve(), source.resolve(), commit)
     crate_notices(tree, notices / "crates")
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], cwd=REPOSITORY, text=True).strip()
+    rust = Path(sysroot) / "share/doc/rust"
+    (notices / "rust").mkdir()
+    for path in (rust / "COPYRIGHT-library.html", rust / "licenses/MIT.txt", rust / "licenses/Apache-2.0.txt"):
+        shutil.copyfile(path, notices / "rust" / path.name)
     shutil.copytree(REPOSITORY / "LICENSES", notices / "narf")
     for name in ("LICENSE", "LICENSES.md", "REUSE.toml"):
         shutil.copyfile(REPOSITORY / name, notices / "narf" / (name if "." in name else name + ".txt"))
