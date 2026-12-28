@@ -11,7 +11,8 @@
 //!
 //! Each output segment gets its own IPv4 total-length / identification (for v4)
 //! or IPv6 payload-length, its TCP sequence number advanced by the bytes that
-//! precede it, PSH/FIN cleared on every segment but the last, and freshly
+//! precede it, PSH/FIN cleared on every segment but the last, CWR on every
+//! segment but the first, and freshly
 //! computed L3 (v4) and L4 checksums. Input must be a complete
 //! Ethernet+IPv4/IPv6+TCP frame.
 
@@ -22,14 +23,21 @@ use alloc::vec::Vec;
 use crate::pkt::{ETH_HDR_LEN, IP_PROTO_TCP};
 use crate::pkt_tcp::{ipv4_pseudo_checksum, FLAG_FIN, FLAG_PSH};
 
-/// Clear PSH/FIN on a non-final segment; the final segment keeps the original
-/// flags (so a pushed/closing super-frame still pushes/closes at its end).
-fn segment_flags(base: u8, is_last: bool) -> u8 {
-    if is_last {
-        base
-    } else {
-        base & !(FLAG_PSH | FLAG_FIN)
+/// TCP's congestion window reduced flag.
+pub(crate) const FLAG_CWR: u8 = 0x80;
+
+/// The flags of one segment (`tcp_gso_segment`): PSH and FIN are the last
+/// one's, so that a pushed or closing super-frame pushes or closes at its end,
+/// and CWR, which answers one congestion mark, is the first one's.
+fn segment_flags(base: u8, is_first: bool, is_last: bool) -> u8 {
+    let mut flags = base;
+    if !is_last {
+        flags &= !(FLAG_PSH | FLAG_FIN);
     }
+    if !is_first {
+        flags &= !FLAG_CWR;
+    }
+    flags
 }
 
 /// `hdr_len` of `qdisc_pkt_len_segs_init` (`skb_transport_offset` +
@@ -118,7 +126,7 @@ pub fn segment_ipv4_tcp(frame: &[u8], mss: usize) -> Option<Vec<Vec<u8>>> {
         // TCP: sequence, flags, checksum (field zeroed before the sum).
         let seq = base_seq.wrapping_add(off as u32);
         seg[tcp_off + 4..tcp_off + 8].copy_from_slice(&seq.to_be_bytes());
-        seg[tcp_off + 13] = segment_flags(base_flags, is_last);
+        seg[tcp_off + 13] = segment_flags(base_flags, off == 0, is_last);
         seg[tcp_off + 16] = 0;
         seg[tcp_off + 17] = 0;
         let cs = ipv4_pseudo_checksum(src_ip, dst_ip, &seg[tcp_off..]);
@@ -174,7 +182,7 @@ pub fn segment_ipv6_tcp(frame: &[u8], mss: usize) -> Option<Vec<Vec<u8>>> {
         seg[eth + 4..eth + 6].copy_from_slice(&plen.to_be_bytes());
         let seq = base_seq.wrapping_add(off as u32);
         seg[tcp_off + 4..tcp_off + 8].copy_from_slice(&seq.to_be_bytes());
-        seg[tcp_off + 13] = segment_flags(base_flags, is_last);
+        seg[tcp_off + 13] = segment_flags(base_flags, off == 0, is_last);
         seg[tcp_off + 16] = 0;
         seg[tcp_off + 17] = 0;
         let cs = crate::pkt_ipv6::pseudo_checksum(
@@ -285,4 +293,18 @@ mod gso_tests {
         }
     }
     kernel_test_in!("net/gso", smoke_gso_ipv4_tcp_segments);
+
+    /// `tcp_gso_segment`: CWR answers one mark, so one segment has it.
+    fn smoke_gso_cwr_is_on_the_first_segment() -> TestResult {
+        let flags = FLAG_ACK | FLAG_PSH | FLAG_CWR;
+        let frame = super_frame_v4([10, 0, 0, 1], [10, 0, 0, 2], 1, flags, &[7; 250]);
+        let got: Option<Vec<u8>> =
+            segment_ipv4_tcp(&frame, 100).map(|segs| segs.iter().map(|s| s[34 + 13]).collect());
+        let want = [FLAG_ACK | FLAG_CWR, FLAG_ACK, FLAG_ACK | FLAG_PSH];
+        if got.as_deref() != Some(&want[..]) {
+            return TestResult::Fail("CWR or PSH on another segment than the one it is for");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/gso", smoke_gso_cwr_is_on_the_first_segment);
 }
