@@ -16,6 +16,10 @@ extern crate alloc;
 mod pci_pme;
 
 #[cfg(feature = "kernel-test")]
+#[path = "pci_state_tests.rs"]
+mod pci_state;
+
+#[cfg(feature = "kernel-test")]
 #[path = "pci_probe_tests.rs"]
 mod pci_probe;
 

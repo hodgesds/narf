@@ -38,6 +38,7 @@ pub(crate) mod exp {
     pub const SLTCTL: u64 = 0x18;
     pub const SLTSTA: u64 = 0x1a;
     pub const RTCTL: u64 = 0x1c;
+    pub const RTSTA: u64 = 0x20;
     pub const DEVCAP2: u64 = 0x24;
     pub const DEVCTL2: u64 = 0x28;
     pub const LNKCAP2: u64 = 0x2c;
@@ -162,6 +163,26 @@ pub(crate) fn find_cap(device: &BusDevice, id: u8) -> Option<u64> {
     None
 }
 
+/// Linux `pci_find_ext_capability`: the extended capability list, bounded to
+/// the entries the 4 KiB window can hold. Offset 0 never holds one.
+pub(crate) fn find_ext_cap(device: &BusDevice, id: u16) -> Option<u64> {
+    let mut pos = 0x100u64;
+    for _ in 0..(4096 - 256) / 8 {
+        let header = read32(device, pos)?;
+        if header == 0 || header == u32::MAX {
+            return None;
+        }
+        if header & 0xffff == u32::from(id) {
+            return Some(pos);
+        }
+        pos = u64::from(header >> 20) & !3;
+        if pos < 0x100 {
+            return None;
+        }
+    }
+    None
+}
+
 /// The PCI Express capability offset (`pdev->pcie_cap`), `None` for a
 /// conventional PCI function.
 pub(crate) fn pcie_cap(device: &BusDevice) -> Option<u64> {
@@ -172,6 +193,14 @@ pub(crate) fn pcie_cap(device: &BusDevice) -> Option<u64> {
 pub(crate) fn pcie_type(device: &BusDevice) -> Option<u8> {
     let cap = pcie_cap(device)?;
     Some(((read16(device, cap + exp::FLAGS)? >> 4) & 0xf) as u8)
+}
+
+/// `pcie_downstream_port`: the function sits above its link.
+pub(crate) fn is_downstream_port(device: &BusDevice) -> bool {
+    matches!(
+        pcie_type(device),
+        Some(port_type::ROOT_PORT | port_type::DOWNSTREAM | port_type::PCIE_BRIDGE)
+    )
 }
 
 /// `pcie_cap_version`.
@@ -207,7 +236,7 @@ fn reg_implemented(device: &BusDevice, cap: u64, reg: u64) -> bool {
         exp::FLAGS | exp::DEVCAP | exp::DEVCTL | exp::DEVSTA => true,
         exp::LNKCAP | exp::LNKCTL | exp::LNKSTA => has_link,
         exp::SLTCAP | exp::SLTCTL | exp::SLTSTA => has_slot,
-        exp::RTCTL => has_root,
+        exp::RTCTL | exp::RTSTA => has_root,
         exp::DEVCTL2 => v2,
         exp::LNKCAP2 | exp::LNKCTL2 => v2 && has_link,
         exp::SLTCTL2 => v2 && has_slot,
