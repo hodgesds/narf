@@ -4,6 +4,7 @@
 
 //! Where tasks go when their CPU goes offline, and an AP that really does.
 
+use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, Invoke};
@@ -113,6 +114,17 @@ fn runs_again() -> bool {
     wait(|| ROUNDS.load(Ordering::Acquire) >= before + 2)
 }
 
+/// [`cpu_up`] once the CPU is off. On aarch64 that may be later than Linux waits
+/// for it (`cpu_psci_cpu_kill`), if the machine is slow.
+fn start_when_off(cpu: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError> {
+    let result = Cell::new(Err(HotPlugError::Firmware));
+    let _ = wait(|| {
+        result.set(cpu_up(cpu, cap));
+        result.get() != Err(HotPlugError::Firmware)
+    });
+    result.get()
+}
+
 /// An AP stops and starts again. A kernel task that is bound to it runs elsewhere
 /// meanwhile, and on it afterwards.
 fn smoke_cpu_down_and_up() -> TestResult {
@@ -150,7 +162,7 @@ fn smoke_cpu_down_and_up() -> TestResult {
     let away = crate::task_affinity(task);
     let ran_away = runs_again() && RAN_ON.load(Ordering::Acquire) != cpu;
 
-    let up = cpu_up(there, &cap);
+    let up = start_when_off(there, &cap);
     let up_again = cpu_up(there, &cap);
     let back = crate::task_affinity(task);
     let came_back = wait(|| RAN_ON.load(Ordering::Acquire) == cpu) && runs_again();
@@ -208,3 +220,42 @@ fn smoke_cpu_down_refuses_the_boot_cpu() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/hotplug", smoke_cpu_down_refuses_the_boot_cpu);
+
+/// `op_cpu_disable`: what the architecture answers for a CPU that it cannot stop,
+/// which stays as it is.
+fn smoke_cpu_down_asks_the_architecture() -> TestResult {
+    let online = narf_lib::smp::online_bitmap();
+    let (Some(hooks), Some(cpu)) = (cpu_lifecycle::physical_hooks(), online.last()) else {
+        return TestResult::Skip("no CPU of this machine can go offline");
+    };
+    let there = CpuId(cpu as u32);
+    if !hotpluggable(there) {
+        return TestResult::Skip("no CPU of this machine can go offline");
+    }
+    let cap: Cap<CpuLifecycle, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let refused = [
+        (|_| Err(HotPlugError::Unsupported)) as fn(u32) -> Result<(), HotPlugError>,
+        |_| Err(HotPlugError::Denied),
+    ]
+    .map(|disable| {
+        cpu_lifecycle::set_physical_hooks(PhysicalHooks { disable, ..hooks });
+        let can = hotpluggable(there) || cpu_lifecycle::can_stop(there);
+        (can, cpu_down(there, &cap))
+    });
+    cpu_lifecycle::set_physical_hooks(hooks);
+
+    if refused
+        != [
+            (false, Err(HotPlugError::Unsupported)),
+            (false, Err(HotPlugError::Denied)),
+        ]
+    {
+        return TestResult::Fail("a CPU that the architecture cannot stop goes offline");
+    }
+    if narf_lib::smp::online_bitmap() != online || !crate::cpu_schedulable(cpu) {
+        return TestResult::Fail("a CPU that was refused did not stay as it was");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/hotplug", smoke_cpu_down_asks_the_architecture);

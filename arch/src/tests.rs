@@ -3386,13 +3386,14 @@ fn fake_psci_trap(
     [0, 0, 0, 0]
 }
 
-/// Restore live firmware after a fake-trap smoke: clear the fake,
-/// select HVC, re-negotiate against the real firmware.
+/// Restore live firmware after a fake-trap smoke: clear the fake, select the
+/// conduit that the smoke found, re-negotiate against the real firmware. Later
+/// smokes turn CPUs off and on through it.
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
-fn restore_live_psci() {
+fn restore_live_psci(conduit: crate::aarch64::psci::Conduit) {
     use crate::aarch64::psci;
     psci::set_fake_trap(None);
-    psci::set_conduit(psci::Conduit::Hvc);
+    psci::set_conduit(conduit);
     let _ = psci::init();
 }
 
@@ -3416,6 +3417,7 @@ kernel_test_in!("arch/psci", smoke_psci_conduit_from_method);
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
 fn smoke_psci_fake_trap_both_conduits() -> TestResult {
     use crate::aarch64::psci::{self, Conduit};
+    let live = psci::conduit();
     let mut result = TestResult::Pass;
     psci::set_fake_trap(Some(fake_psci_trap));
     psci::set_conduit(Conduit::Smc);
@@ -3440,7 +3442,7 @@ fn smoke_psci_fake_trap_both_conduits() -> TestResult {
             }
         }
     }
-    restore_live_psci();
+    restore_live_psci(live);
     result
 }
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
@@ -3449,6 +3451,7 @@ kernel_test_in!("arch/psci", smoke_psci_fake_trap_both_conduits);
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
 fn smoke_psci_negotiation_under_fake() -> TestResult {
     use crate::aarch64::psci::{self, Conduit};
+    let live = psci::conduit();
     psci::set_fake_trap(Some(fake_psci_trap));
     psci::set_conduit(Conduit::Hvc);
     let report = psci::init();
@@ -3462,7 +3465,7 @@ fn smoke_psci_negotiation_under_fake() -> TestResult {
     } else if !psci::cpu_suspend_supported() || !psci::cpu_on_supported() {
         result = TestResult::Fail("supported() accessors disagree with the report");
     }
-    restore_live_psci();
+    restore_live_psci(live);
     result
 }
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
@@ -3507,6 +3510,7 @@ fn fake_trusted_os_trap(
 fn smoke_psci_cpu_off_and_trusted_os() -> TestResult {
     use crate::aarch64::psci::{self, Conduit};
     const THERE: u64 = 0x81_0000_0203;
+    let live = psci::conduit();
     psci::set_fake_trap(Some(fake_trusted_os_trap));
     psci::set_conduit(Conduit::Hvc);
     let probe = |version: u64, kind: i32, cpu: u64| {
@@ -3535,7 +3539,7 @@ fn smoke_psci_cpu_off_and_trusted_os() -> TestResult {
     let denied = psci::cpu_off();
     let state = FAKE_TRUSTED_OS.lock().3;
     let levels = [psci::affinity_info(THERE, 0), psci::affinity_info(0x203, 0)];
-    restore_live_psci();
+    restore_live_psci(live);
 
     if !old.cpu_off || !old.affinity_info || !everywhere || too_old {
         return TestResult::Fail("PSCI 0.2 has CPU_OFF and AFFINITY_INFO, and 0.1 has not");
@@ -3590,6 +3594,7 @@ fn fake_smccc_trap(
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
 fn smoke_psci_smccc_and_power_state_format() -> TestResult {
     use crate::aarch64::psci::{self, Conduit};
+    let live = psci::conduit();
     psci::set_fake_trap(Some(fake_smccc_trap));
     psci::set_conduit(Conduit::Hvc);
     let report = psci::init();
@@ -3629,7 +3634,7 @@ fn smoke_psci_smccc_and_power_state_format() -> TestResult {
     } else {
         result
     };
-    restore_live_psci();
+    restore_live_psci(live);
     legacy
 }
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]

@@ -33,6 +33,8 @@ use narf_console::Writer;
 
 use narf_memory::alloc_pages_on;
 
+use super::cpu_hotplug;
+
 /// AP kernel stack order (64 KiB). An AP comes up on this stack and leaves it
 /// for a guarded one as large as the boot CPU's
 /// (`run_executor_on_guarded_stack`). Without memory for that it runs the full
@@ -57,12 +59,12 @@ const AP_STACK_PAGES: u64 = 1 << AP_STACK_ORDER;
 //
 // See `.ap_boot_syms` in `build/linker/aarch64.ld`.
 unsafe extern "C" {
-    static __ap_boot_syms: [u64; 4];
+    static __ap_boot_syms: [u64; 7];
 }
 
 /// Link-time physical address `index` of `.ap_boot_syms`, converted to
 /// where the running image is: `_ap_start`, `AP_STACKS`, `_ap_spin_start`,
-/// `ap_spin_logical`.
+/// `ap_spin_logical`, `l0_lo`, `__boot_start`, `__boot_end`.
 #[inline]
 fn ap_boot_sym(index: usize) -> u64 {
     // SAFETY: a linker-populated word inside the image, read-only.
@@ -72,7 +74,7 @@ fn ap_boot_sym(index: usize) -> u64 {
 
 /// Physical address of the AP trampoline entry (`_ap_start`).
 #[inline]
-fn ap_entry_phys() -> u64 {
+pub(super) fn ap_entry_phys() -> u64 {
     // The linker recorded where `_ap_start` was LINKED. If the image was
     // physically relocated, the copy is what runs and the original is still
     // sitting there looking valid, so an AP sent to the link-time address boots
@@ -101,6 +103,33 @@ fn ap_spin_entry_phys() -> u64 {
 #[inline]
 fn ap_spin_logical_phys() -> u64 {
     ap_boot_sym(3)
+}
+
+/// Physical address of `l0_lo`, the TTBR0 of the kernel. It maps nothing once
+/// `drop_boot_identity_map` has run.
+#[inline]
+pub(super) fn kernel_ttbr0() -> u64 {
+    ap_boot_sym(4)
+}
+
+/// Write back what the AP `logical` reads before its MMU and caches are on: the
+/// `.boot` code and its slot of `AP_STACKS`.
+pub(super) fn clean_ap_entry(logical: u32) {
+    let slot = ap_stacks_phys() + u64::from(logical) * 8;
+    for (start, end) in [(ap_boot_sym(5), ap_boot_sym(6)), (slot, slot + 8)] {
+        let va = narf_memory::PhysAddr::new(start).kernel_ptr::<u8>() as usize;
+        // SAFETY: inside the kernel image, which the direct map covers.
+        unsafe { narf_arch::aarch64::cache::clean_inval_to_poc(va, (end - start) as usize) };
+    }
+}
+
+/// The MPIDR of the CPU `logical` (`cpu_logical_map`), which discovery recorded
+/// from the devicetree `/cpus` `reg` (QEMU virt with GICv3 numbers CPU n as
+/// Aff1 = n / 16, Aff0 = n % 16, so CPU 16 is 0x100). Without one, the logical
+/// id itself: right for Aff0-only layouts of up to 16 CPUs.
+pub(super) fn mpidr_of(logical: u32) -> u64 {
+    narf_arch::aarch64::cpu::mpidr_aff_of(logical)
+        .map_or(u64::from(logical), narf_arch::aarch64::cpu::mpidr_of_aff)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -254,13 +283,7 @@ pub unsafe fn start_aps(psci_present: bool, dtb_phys: Option<u64>) -> u32 {
 
     let mut started = 0u32;
     for logical in 1..total {
-        // Target: the MPIDR discovery recorded for this logical id from
-        // the devicetree `/cpus` `reg` (QEMU virt with GICv3 numbers CPU n
-        // as Aff1 = n / 16, Aff0 = n % 16, so CPU 16 is 0x100). Without
-        // one, the logical id itself, as before: right for Aff0-only
-        // layouts of up to 16 CPUs.
-        let target_aff = narf_arch::aarch64::cpu::mpidr_aff_of(logical)
-            .map_or(u64::from(logical), narf_arch::aarch64::cpu::mpidr_of_aff);
+        let target_aff = mpidr_of(logical);
 
         let method = blob.and_then(|b| narf_firmware_fdt::cpus::enable_method(b, target_aff));
         let start = match start_method(method, psci_present) {
@@ -307,6 +330,7 @@ pub unsafe fn start_aps(psci_present: bool, dtb_phys: Option<u64>) -> u32 {
 
         let released = match start {
             StartMethod::Psci => {
+                cpu_hotplug::note_psci_cpu(logical);
                 // Entry address: physical pointer to _ap_start (which lives
                 // in .text, identity-mapped at low PA).
                 let entry = ap_entry_phys();
@@ -350,6 +374,8 @@ pub unsafe fn start_aps(psci_present: bool, dtb_phys: Option<u64>) -> u32 {
         }
     }
     finalize_cpu_features();
+    // Hibernation and CPU hotplug stop APs and start them again through these.
+    cpu_hotplug::install();
     started
 }
 
@@ -362,8 +388,7 @@ fn finalize_cpu_features() {
 }
 
 /// `check_local_cpu_capabilities`: whether this CPU, not online yet, can run what
-/// the others run. One that cannot stays out for good, as in Linux
-/// `cpu_die_early`.
+/// the others run. One that cannot stays out (`cpu_hotplug::die_early`).
 fn can_join() -> bool {
     let cpu = narf_lib::percpu::current_cpu();
     if !narf_memory::aarch64::context::cpu_has_enough_asids() {
@@ -410,16 +435,38 @@ mod tests {
     kernel_test_in!("frame/smp", smoke_smp_start_method);
 }
 
-/// Per-AP entry from `smp_entry.S`. Runs in EL1 with the MMU on
-/// + the same TTBRs the BSP installed. Stack is set; FP/SIMD
+/// `cpu_uninstall_idmap`: leave the identity map that `_ap_start` runs on for the
+/// kernel's own TTBR0.
+///
+/// # Safety
+/// On an AP that has just entered the kernel half, where all it uses is.
+unsafe fn uninstall_idmap() {
+    // SAFETY: `l0_lo` is a translation table for good, and the caller uses
+    // nothing below the kernel half.
+    unsafe {
+        core::arch::asm!(
+            "msr ttbr0_el1, {root}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            root = in(reg) kernel_ttbr0(),
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// Per-AP entry from `smp_entry.S`, each time that the CPU starts. Runs in EL1
+/// with the MMU on + the TTBR1 the BSP installed. Stack is set; FP/SIMD
 /// + ATA enabled.
 #[unsafe(no_mangle)]
 pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
+    // SAFETY: the first thing here, on a stack in the direct map.
+    unsafe { uninstall_idmap() };
     // 1. Register MPIDR mapping so current_cpu() returns logical_id
     //    for this CPU.
     let aff = narf_arch::aarch64::cpu::mpidr_aff();
-    // SAFETY: per-CPU registration, called exactly once on this
-    // CPU during bring-up.
+    // SAFETY: per-CPU registration on this CPU during bring-up.
     // SAFETY: Valid memory or trusted environment
     unsafe {
         narf_arch::aarch64::cpu::set_current_cpu(aff, logical_id as u32);
@@ -432,7 +479,7 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
         narf_arch::speculation::configure_current_cpu(narf_arch::speculation::Policy::Protected)
     };
     if speculation_state == narf_arch::speculation::State::Failed {
-        narf_arch::halt_forever();
+        cpu_hotplug::die_early();
     }
 
     // 2. Zero TPIDR_EL1 (UNKNOWN at reset) so entry code's
@@ -456,13 +503,16 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
     }
     // SAFETY: EL1, and this CPU is not online yet, so runs no user task.
     unsafe { narf_arch::aarch64::el0_access::init_current_cpu() };
+    // Its breakpoint registers are unknown (`hw_breakpoint_reset`).
+    // SAFETY: EL1 on this CPU, with interrupts masked.
+    unsafe { narf_arch::aarch64::debug::restore(logical_id as usize) };
     // 2b. This CPU's overflow and IRQ stacks (TPIDR_EL1), before it can
     //     run a task on a guarded stack or unmask IRQs.
     crate::aarch64::trap::init_percpu_stacks();
 
     // 2c. Whether user tasks can run here as on the others.
     if !can_join() {
-        narf_arch::halt_forever();
+        cpu_hotplug::die_early();
     }
 
     // 3. Per-CPU GIC init (v2 or v3): cpu interface + SGI/PPI bank +
