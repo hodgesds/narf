@@ -3161,7 +3161,14 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   arbitrary kernel lock. In IRQ context it is magazine-only
   (`try_alloc_atomic`, null on a miss): the full backend path takes central
   locks, grows through the buddy, and can enter reclaim, each of which can
-  spin on a lock the interrupted context holds. An IRQ-context free parks in
+  spin on a lock the interrupted context holds. Inside a domain scope the
+  atomic path pops that domain's central list under a try-lock instead of
+  the shared magazine; one reserve page per `(domain, class)` is pre-grown
+  when domains become ready and refilled by the maintenance drain (reclaim
+  keeps the reserve floor), so a cold domain's first gated allocation —
+  which may not grow, since mapping the window page takes `pt_lock` —
+  succeeds from the reserve rather than failing with memory plentiful.
+  An IRQ-context free parks in
   the magazine or queues on the freeing CPU's bounded deferred-free ring
   (overflow leaks, counted), completed by the executor maintenance drain —
   never inline, where a large/domain free would unmap under `pt_lock`.

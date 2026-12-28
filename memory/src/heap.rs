@@ -638,12 +638,14 @@ unsafe impl GlobalAlloc for BumpAllocator {
             None => return core::ptr::null_mut(),
         };
         if narf_lib::context::in_irq() {
-            // IRQ context: magazine-only. The full backend path takes
-            // central locks, grows through the buddy, and can enter
+            // IRQ context: atomic-only (shared magazine, or the
+            // current domain's pre-grown central reserve). The full
+            // backend path takes central locks, grows through the
+            // buddy, and can enter
             // reclaim — each can spin on a lock the interrupted
             // context holds (the `pt_lock` -> alloc -> reclaim ->
             // domain-unmap cycle is the concrete instance). A
-            // magazine miss returns null and publishes background
+            // atomic miss returns null and publishes background
             // reclaim; it never retries, grows, or reports through
             // the console from IRQ context.
             return match backend.try_alloc_atomic(layout) {

@@ -1352,11 +1352,15 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
     if layout.align() > PAGE_SIZE_USIZE {
         return None;
     }
-    // Domain slab has no magazines yet, so there is no lock-free atomic
-    // path inside a domain scope; refuse rather than serve a shared block
-    // that would silently break segregation. Callers defer to sleepable.
+    // Inside a domain scope the block must come from that domain's
+    // own pages, never the shared magazine. The domain central list
+    // is the atomic path there: one reserve page per class is
+    // pre-grown at ready and refilled by the maintenance drain, so a
+    // cold domain's first IRQ/spinlock-held allocation pops the
+    // reserve under a try-lock instead of failing on a grow it may
+    // not perform.
     if domain::enabled() && domain::has_own_slab(narf_lib::assert::current_domain()) {
-        return None;
+        return domain::try_alloc_atomic(layout, narf_lib::assert::current_domain());
     }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     let c = class_for(need)?;
@@ -1430,8 +1434,19 @@ pub unsafe fn try_dealloc_atomic(
         return Err(AtomicDeallocFull);
     }
     if domain::ever_used() {
-        if let Some((dom, _)) = domain::owner(ptr) {
+        if let Some((dom, owner_class)) = domain::owner(ptr) {
             if dom.raw() != 0 {
+                // Owner-scope free: push straight back onto the
+                // domain central list under a try-lock, replenishing
+                // the atomic reserve. A foreign scope may be keyed
+                // against the owner page, so cross-domain frees defer.
+                if dom == narf_lib::assert::current_domain() {
+                    // SAFETY: owner recovered from the frame record;
+                    // caller contract as above.
+                    if unsafe { domain::try_dealloc_atomic(ptr, dom, owner_class) } {
+                        return Ok(());
+                    }
+                }
                 return Err(AtomicDeallocFull);
             }
         }

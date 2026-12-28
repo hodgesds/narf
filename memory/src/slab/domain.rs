@@ -92,10 +92,15 @@
 //!     such an allocation before ready fails closed with `NoMemory`
 //!     rather than silently landing in the shared heap; FRAME and
 //!     USERSPACE_K allocations are unaffected in every phase.
-//!   * Small-machine footprint budget: domain pages are lazy (nothing is
-//!     preallocated per domain; an unused domain costs only its static
-//!     accounting), empty pages are reclaimed on watermark drain, quota
-//!     pressure and shrink, and the defaults are tight — 2 MiB limit /
+//!   * Small-machine footprint budget: one reserve page per
+//!     `(domain, class)` is pre-grown when domains become ready (see
+//!     [`prewarm_atomic_reserve`]) so a cold allocation from IRQ or
+//!     spinlock-held context — where growing would take `pt_lock`
+//!     against a possible holder and is refused — hits the central
+//!     list instead of failing; pages beyond the reserve are lazy,
+//!     empty pages above the reserve floor are reclaimed on watermark
+//!     drain, quota pressure and shrink, and the defaults are tight —
+//!     2 MiB limit /
 //!     1 MiB watermark per domain with its own slab and a 16 MiB global domain
 //!     footprint budget — all root-raisable through sysfs when a driver
 //!     legitimately needs more (`quota_rejects` shows when it does).
@@ -113,8 +118,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::central;
 use super::{
-    canary_arm, canary_clear_fresh, canary_matches, canary_on_alloc, canary_set_fresh, canary_word,
-    class_for, class_size, pages_to_order, CentralList, FreeBlock, SlabError, MIN_BLOCK, N_CLASSES,
+    canary_arm, canary_matches, canary_on_alloc, canary_set_fresh, canary_word, class_for,
+    class_size, pages_to_order, CentralList, FreeBlock, SlabError, MIN_BLOCK, N_CLASSES,
     PAGE_SIZE_USIZE,
 };
 use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, PhysFrame};
@@ -192,113 +197,35 @@ pub fn phys_of(ptr: NonNull<u8>) -> Option<crate::PhysAddr> {
     Some(crate::PhysAddr::new(page_phys.raw() + offset))
 }
 
-/// First run of `n` clear bits in `used[..total]`, first fit, word
-/// at a time. The bit-at-a-time scan this replaces ran under the
-/// IRQ-masking `SLAB_VA_USED` lock over a 16K-page window: a nearly
-/// full window cost a lock hold proportional to pages scanned, paid
-/// by every concurrent grow of the domain spinning with IRQs masked.
-/// Whole clear words extend the current run in O(1); a mixed word is
-/// walked segment by segment with trailing-zero/one counts, so the
-/// scan is O(words + segments), never O(bits).
-fn find_clear_run(used: &[u64], total: usize, n: usize) -> Option<usize> {
-    if n == 0 || n > total {
-        return None;
-    }
-    // Clear run ending at the previous bit examined, if any.
-    let mut run_start = 0usize;
-    let mut run_len = 0usize;
-    for (wi, &word) in used.iter().enumerate() {
-        let base = wi * 64;
-        if base >= total {
-            break;
-        }
-        // Bits past `total` read as claimed, so a run never crosses
-        // the end of the window.
-        let valid = (total - base).min(64);
-        let tail_mask = if valid == 64 {
-            u64::MAX
-        } else {
-            (1u64 << valid) - 1
-        };
-        let mut clear = !word & tail_mask;
-        if clear == tail_mask {
-            if run_len == 0 {
-                run_start = base;
-            }
-            run_len += valid;
-            if run_len >= n {
-                return Some(run_start);
-            }
-            continue;
-        }
-        while clear != 0 {
-            let skip = clear.trailing_zeros() as usize;
-            let seg = (clear >> skip).trailing_ones() as usize;
-            // A segment at the word's first bit continues the run
-            // from the previous word; any other segment starts fresh
-            // (the claimed bits before it broke the run).
-            let (start, len) = if skip == 0 && run_len > 0 {
-                (run_start, run_len + seg)
-            } else {
-                (base + skip, seg)
-            };
-            if len >= n {
-                return Some(start);
-            }
-            // Only a segment reaching the word's end can continue
-            // into the next word.
-            if skip + seg == valid {
-                run_start = start;
-                run_len = len;
-            } else {
-                run_len = 0;
-            }
-            if seg == 64 {
-                break;
-            }
-            clear &= !(((1u64 << seg) - 1) << skip);
-        }
-        if clear == 0 && word & tail_mask == tail_mask {
-            // Fully claimed word: any run is broken.
-            run_len = 0;
-        }
-    }
-    None
-}
-
-/// Set or clear the bits `start..start + n`, word at a time.
-fn write_va_bits(used: &mut [u64], value: bool, start: usize, n: usize) {
-    let mut i = start;
-    let end = start + n;
-    while i < end {
-        let take = (64 - i % 64).min(end - i);
-        let mask = if take == 64 {
-            u64::MAX
-        } else {
-            ((1u64 << take) - 1) << (i % 64)
-        };
-        if value {
-            used[i / 64] |= mask;
-        } else {
-            used[i / 64] &= !mask;
-        }
-        i += take;
-    }
-}
-
 /// Claim a run of `n` consecutive window pages for `domain`, first
 /// fit. Returns the first page index, or `None` when the sub-window
 /// has no such run (capacity exhausted — a refusal, not a fallback).
-/// The claim is the reservation: mapping happens after this returns,
-/// with no VA lock held, and no second grow can claim the same pages.
 fn claim_va_pages(domain: DomainId, n: usize) -> Option<usize> {
     if n == 0 || n > SLAB_PAGES_PER_DOMAIN {
         return None;
     }
     let mut used = SLAB_VA_USED[usize::from(domain.raw()) % N_DOMAINS].lock();
-    let start = find_clear_run(&*used, SLAB_PAGES_PER_DOMAIN, n)?;
-    write_va_bits(&mut *used, true, start, n);
-    Some(start)
+    let mut start = 0usize;
+    while start + n <= SLAB_PAGES_PER_DOMAIN {
+        // First claimed page at or after `start` inside the run.
+        let mut blocked = None;
+        for i in start..start + n {
+            if used[i / 64] & (1u64 << (i % 64)) != 0 {
+                blocked = Some(i);
+                break;
+            }
+        }
+        match blocked {
+            None => {
+                for i in start..start + n {
+                    used[i / 64] |= 1u64 << (i % 64);
+                }
+                return Some(start);
+            }
+            Some(i) => start = i + 1,
+        }
+    }
+    None
 }
 
 /// Release a claim from [`claim_va_pages`]. The pages must already be
@@ -306,7 +233,9 @@ fn claim_va_pages(domain: DomainId, n: usize) -> Option<usize> {
 /// grow claim and map the same VA over a live leaf.
 fn release_va_pages(domain: DomainId, start: usize, n: usize) {
     let mut used = SLAB_VA_USED[usize::from(domain.raw()) % N_DOMAINS].lock();
-    write_va_bits(&mut *used, false, start, n);
+    for i in start..start + n {
+        used[i / 64] &= !(1u64 << (i % 64));
+    }
 }
 
 /// Page index of canonical window VA `va` inside `domain`'s sub-window.
@@ -395,25 +324,7 @@ fn release_slab_page(va: usize) {
 /// unkeyed and `f` runs as-is. PCID is deliberately not entered: its
 /// pages here are unkeyed, and a CR3 swap inside reclaim would be
 /// cost and risk for nothing.
-///
-/// The flip is pinned: IRQs are masked for the whole enter/run/exit,
-/// which also pins preemption and migration on this CPU (the timer
-/// that would preempt cannot fire). Unpinned, an IRQ handler would
-/// run under FRAME+owner rights the trap path did not grant it, and
-/// a preemption mid-flip would let the scheduler save the flipped
-/// PKRS/TCF as this task's domain state — or restore the caller's
-/// original rights on resume, leaving `f` to fault on the owner key
-/// it was entered to reach. `f` must therefore be bounded and
-/// non-allocating, and callers with bulk work chunk it (the
-/// deferred drain runs [`DRAIN_CHUNK`] entries per flip) so the
-/// mask is never held for a whole ring. The class locks `f` takes
-/// are IRQ-safe and nest inside the mask.
 fn with_owner_rights<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
-    narf_lib::sync::without_interrupts(|| with_owner_rights_pinned(domain, f))
-}
-
-/// [`with_owner_rights`] with the IRQ/preempt pin already held.
-fn with_owner_rights_pinned<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
     if !crate::domain_heap::is_protected() {
         return f();
     }
@@ -502,6 +413,9 @@ pub fn mark_domains_ready() {
     {
         debug_assert_eq!(slab_pages_held(), 0, "domain pages before ready");
         PHASE.store(2, Ordering::Release);
+        if enabled() {
+            prewarm_atomic_reserve();
+        }
     }
 }
 
@@ -514,6 +428,9 @@ pub fn set_enabled(on: bool) {
         EVER_USED.store(true, Ordering::Relaxed);
     }
     ENABLED.store(on, Ordering::Relaxed);
+    if on && phase() == BootstrapPhase::Ready {
+        prewarm_atomic_reserve();
+    }
 }
 
 /// Whether allocations made in `domain` come from slab pages of its own.
@@ -584,12 +501,6 @@ static DOMAIN_CLASSES: [[DomainClass; N_CLASSES]; N_DOMAINS] =
 /// the block, so it stays sound when slice 4 keys the owner page
 /// against the freeing domain.
 const DEFERRED_CAP: usize = 128;
-
-/// Deferred frees drained per [`with_owner_rights`] flip. The flip
-/// masks IRQs (see there), so a full 128-entry ring drains as eight
-/// bounded chunks with the caller's rights and IRQ state restored
-/// between them, never one ring-long mask.
-const DRAIN_CHUNK: usize = 16;
 
 #[derive(Copy, Clone)]
 struct DeferredFree {
@@ -664,25 +575,21 @@ pub fn drain_deferred(domain: DomainId) -> usize {
         n
     };
     // The push writes the free-list link into the owner page, which
-    // is keyed/tagged against whoever called the drain. Chunked:
-    // each flip masks IRQs, so no chunk holds the mask for the
-    // whole ring.
-    for chunk in batch[..n].chunks(DRAIN_CHUNK) {
-        with_owner_rights(domain, || {
-            for entry in chunk {
-                // SAFETY: queued exactly once by dealloc_in_domain under
-                // its contract; accounting was settled at enqueue.
-                unsafe {
-                    dealloc_direct(
-                        NonNull::new_unchecked(entry.ptr as *mut u8),
-                        domain,
-                        usize::from(entry.class),
-                        true,
-                    )
-                };
-            }
-        });
-    }
+    // is keyed/tagged against whoever called the drain.
+    with_owner_rights(domain, || {
+        for entry in &batch[..n] {
+            // SAFETY: queued exactly once by dealloc_in_domain under
+            // its contract; accounting was settled at enqueue.
+            unsafe {
+                dealloc_direct(
+                    NonNull::new_unchecked(entry.ptr as *mut u8),
+                    domain,
+                    usize::from(entry.class),
+                    true,
+                )
+            };
+        }
+    });
     if n > 0 {
         state(domain)
             .deferred_drained
@@ -1189,49 +1096,59 @@ fn is_driver(domain: DomainId) -> bool {
     (DomainId::DRIVER_0..=DomainId::DRIVER_4).contains(&domain)
 }
 
-fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
+/// Pop one central block for `domain`/`c`, charging usage first.
+/// `try_lock` selects the atomic form: a contended class lock is a
+/// miss, never a spin against a holder this context interrupted.
+fn pop_central(domain: DomainId, c: usize, try_lock: bool) -> Option<NonNull<u8>> {
     let d = usize::from(domain.raw()) % N_DOMAINS;
     let class = &DOMAIN_CLASSES[d][c];
     let block = class_size(c);
     if !charge_usage(domain, block) {
-        // Live objects cannot be reclaimed, so do not try on every refusal;
-        // the background drain sheds the empty pages.
         state(domain).wants_reclaim.store(true, Ordering::Relaxed);
-        return Err(SlabError::NoMemory);
+        return None;
     }
-    // Fast path: pop from the domain's central list. The lock is per
-    // (domain, class), so domains never contend with each other.
-    {
-        let mut g = class.head.lock();
-        // SAFETY: the class lock covers the tracked central list.
-        if let Some(head) = unsafe { g.front() } {
-            // SAFETY: `head` is the live central queue head under the lock;
-            // `pop_front` re-verifies its canary.
+    let popped = {
+        let guard = if try_lock {
+            class.head.try_lock()
+        } else {
+            Some(class.head.lock())
+        };
+        guard.and_then(|mut g| {
+            // SAFETY: the class lock covers the tracked central list.
+            let head = unsafe { g.front() }?;
+            // SAFETY: `head` is the live central queue head under the
+            // lock; `pop_front` re-verifies its canary.
             let blk = unsafe { g.pop_front() }.expect("head present");
             debug_assert!(core::ptr::eq(blk.as_ptr(), head.as_ptr()));
             // SAFETY: just popped; sole reference.
             unsafe { canary_on_alloc(blk, c) };
             class.central_free.fetch_sub(1, Ordering::Relaxed);
-            drop(g);
+            Some(blk)
+        })
+    };
+    match popped {
+        Some(blk) => {
             let st = state(domain);
             st.live_objects.fetch_add(1, Ordering::Relaxed);
             st.allocs.fetch_add(1, Ordering::Relaxed);
-            return Ok(blk.cast());
+            Some(blk.cast())
+        }
+        None => {
+            uncharge_usage(domain, block);
+            None
         }
     }
-    // Grow maps a fresh window page, which takes `pt_lock`: under a
-    // spinlock/IRQ that deadlocks against the holder, so a central
-    // miss in such a context refuses instead of growing. (A central
-    // hit above only took the class lock and stays available.)
-    if crate::context::inline_reclaim_unsafe() {
-        uncharge_usage(domain, block);
-        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
-        return Err(SlabError::NoMemory);
-    }
-    // Grow: reserve footprint, pull a frame with no lock held (the buddy
-    // can re-enter the allocator), then carve it into this domain's class.
+}
+
+/// Grow one fresh slab page for `domain`/`c` and park every block on
+/// the central list. Sleepable, lock-free context only: mapping the
+/// window page takes `pt_lock` and pulling the frame takes the buddy
+/// lock, either of which a spinlock/IRQ caller may already hold.
+fn grow_class_page(domain: DomainId, c: usize) -> Result<(), SlabError> {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let class = &DOMAIN_CLASSES[d][c];
+    let block = class_size(c);
     if !charge_slab_page(domain) {
-        uncharge_usage(domain, block);
         return Err(SlabError::NoMemory);
     }
     let frame: PhysFrame = match alloc_frame() {
@@ -1241,17 +1158,15 @@ fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
                 .slab_footprint_bytes
                 .fetch_sub(PAGE_SIZE_USIZE, Ordering::Relaxed);
             uncharge_global(PAGE_SIZE_USIZE);
-            uncharge_usage(domain, block);
             return Err(SlabError::from(e));
         }
     };
-    // Every grow failure below unwinds the same three charges.
+    // Every grow failure below unwinds the footprint charges.
     let unwind = |domain: DomainId| {
         state(domain)
             .slab_footprint_bytes
             .fetch_sub(PAGE_SIZE_USIZE, Ordering::Relaxed);
         uncharge_global(PAGE_SIZE_USIZE);
-        uncharge_usage(domain, block);
     };
     if !central::frame_tracked(frame.start_address()) {
         // A domain page without a PFN record could never be routed home on
@@ -1283,29 +1198,153 @@ fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
     // owned by this grow, reached through its keyed window mapping;
     // the grow runs in the owner's scope or FRAME, both of which the
     // key/tag admits.
-    let ret = unsafe {
+    unsafe {
         let mut g = class.head.lock();
         let registered = g.frames.register_domain(base as usize, d, c);
         assert!(registered, "tracked frame refused registration");
-        for i in 0..(n_blocks - 1) {
+        for i in 0..n_blocks {
             let blk = NonNull::new_unchecked(base.add(i * block) as *mut FreeBlock);
             canary_set_fresh(blk);
             // SAFETY: freshly carved, exclusively owned, registered above.
             g.push_back(blk);
         }
-        class
-            .central_free
-            .fetch_add(n_blocks - 1, Ordering::Relaxed);
+        class.central_free.fetch_add(n_blocks, Ordering::Relaxed);
         class.grown.fetch_add(n_blocks, Ordering::Relaxed);
-        drop(g);
-        let ret = NonNull::new_unchecked(base.add((n_blocks - 1) * block) as *mut FreeBlock);
-        canary_clear_fresh(ret);
-        ret
+    }
+    Ok(())
+}
+
+fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
+    if let Some(p) = pop_central(domain, c, false) {
+        return Ok(p);
+    }
+    // Grow maps a fresh window page, which takes `pt_lock`: under a
+    // spinlock/IRQ that deadlocks against the holder, so a central
+    // miss in such a context refuses instead of growing. The reserve
+    // pre-grown at ready (and refilled by the maintenance drain) is
+    // what makes that refusal unreachable for a cold domain: the
+    // first gated allocation hits the central list above.
+    if crate::context::inline_reclaim_unsafe() {
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        return Err(SlabError::NoMemory);
+    }
+    grow_class_page(domain, c)?;
+    pop_central(domain, c, false).ok_or(SlabError::NoMemory)
+}
+
+/// Whether the atomic reserve has been pre-grown. Reclaim keeps a
+/// reserve floor only once it has, so explicit shrink/reclaim in a
+/// harness that never armed it keeps its old exact semantics.
+static RESERVE_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Central blocks kept per `(domain, class)` as the atomic reserve:
+/// one page worth, the unit grow/reclaim move in.
+fn reserve_blocks(c: usize) -> usize {
+    PAGE_SIZE_USIZE / class_size(c)
+}
+
+/// Pre-grow one reserve page per `(domain, class)` for every domain
+/// with its own slab. Called when domains become ready (and when the
+/// slab is enabled after that), in sleepable boot/init context.
+///
+/// Why: a gated context (IRQ, spinlock held) may not grow — mapping
+/// the window page takes `pt_lock` against a possible holder — so
+/// without a reserve the first allocation in a cold domain from such
+/// a context fails although memory is plentiful, and an infallible
+/// `Box`/`Vec` allocation panics the kernel (the 64-byte DRIVER_3
+/// panic at PID 1 spawn after #5569 gated the grow). One page per
+/// class bounds the cost at 14 domains × 9 classes × 4 KiB = 504 KiB
+/// of footprint, charged against each domain's limit and the global
+/// budget like any other domain page; a domain whose quota refuses
+/// the page simply has no reserve for that class. Idempotent.
+pub fn prewarm_atomic_reserve() {
+    if phase() != BootstrapPhase::Ready || !enabled() {
+        return;
+    }
+    if RESERVE_ARMED.swap(true, Ordering::AcqRel) {
+        refill_atomic_reserve();
+        return;
+    }
+    refill_atomic_reserve();
+}
+
+/// Top every `(domain, class)` central list back up to its reserve
+/// floor. Sleepable, lock-free context only (the maintenance drain);
+/// a quota/buddy refusal leaves that class short until the next tick.
+pub fn refill_atomic_reserve() {
+    if phase() != BootstrapPhase::Ready || !enabled() || !RESERVE_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    for (d, classes) in DOMAIN_CLASSES.iter().enumerate() {
+        let domain = DomainId::new(d as u8);
+        if !has_own_slab(domain) {
+            continue;
+        }
+        for (c, class) in classes.iter().enumerate() {
+            while class.central_free.load(Ordering::Relaxed) < reserve_blocks(c) {
+                if grow_class_page(domain, c).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Atomic-context domain allocation: pop the reserve/central list
+/// under a try-lock, never grow, never reclaim. `None` on a cold or
+/// contended class; the maintenance drain refills the reserve.
+pub fn try_alloc_atomic(layout: Layout, domain: DomainId) -> Option<NonNull<u8>> {
+    if phase() != BootstrapPhase::Ready {
+        return None;
+    }
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    let c = class_for(need)?;
+    let p = pop_central(domain, c, true);
+    if p.is_none() {
+        // Arm the maintenance drain: it refills the reserve in a
+        // sleepable context before reclaiming above the floor.
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+    }
+    p
+}
+
+/// Atomic-context domain free: push back onto the owner's central
+/// list under a try-lock. Only sound from the owner's own scope —
+/// the push writes the free-list link into the owner page, which a
+/// foreign scope may be keyed against; cross-domain frees defer.
+///
+/// # Safety
+/// Same contract as [`dealloc_in_domain`], plus `domain` is the
+/// block's owner and the current domain.
+pub unsafe fn try_dealloc_atomic(ptr: NonNull<u8>, domain: DomainId, c: usize) -> bool {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let class = &DOMAIN_CLASSES[d][c];
+    let blk = ptr.cast::<FreeBlock>();
+    let Some(mut g) = class.head.try_lock() else {
+        return false;
     };
+    // SAFETY: caller owns the block being freed; word 1 is in bounds.
+    unsafe {
+        let w1 = canary_word(blk).read();
+        if canary_matches(blk, w1) && g.frames.contains(blk) {
+            panic!(
+                "domain slab: double free of block {:p} (domain {}, class {} B)",
+                blk.as_ptr(),
+                d,
+                class_size(c),
+            );
+        }
+        canary_arm(blk);
+        // SAFETY: exclusively owned free block; class lock held.
+        g.push_back(blk);
+    }
+    class.central_free.fetch_add(1, Ordering::Relaxed);
+    drop(g);
     let st = state(domain);
-    st.live_objects.fetch_add(1, Ordering::Relaxed);
-    st.allocs.fetch_add(1, Ordering::Relaxed);
-    Ok(ret.cast())
+    st.live_objects.fetch_sub(1, Ordering::Relaxed);
+    st.frees.fetch_add(1, Ordering::Relaxed);
+    uncharge_usage(domain, class_size(c));
+    true
 }
 
 /// Owning `(domain, class)` of a slab block, from its frame record.
@@ -1638,18 +1677,30 @@ pub fn reclaim_domain(domain: DomainId, target_pages: usize) -> usize {
     let _ = drain_deferred(domain);
     let d = usize::from(domain.raw()) % N_DOMAINS;
     let mut freed = 0usize;
-    for c in (0..N_CLASSES).rev() {
+    for (c, class) in DOMAIN_CLASSES[d].iter().enumerate().rev() {
         if freed >= target_pages {
             break;
         }
-        let class = &DOMAIN_CLASSES[d][c];
         let n_blocks = PAGE_SIZE_USIZE / class_size(c);
         loop {
             if freed >= target_pages {
                 break;
             }
             let mut frames = [0usize; 64];
-            let want = (target_pages - freed).min(frames.len());
+            let mut want = (target_pages - freed).min(frames.len());
+            if RESERVE_ARMED.load(Ordering::Relaxed) {
+                // Keep the atomic reserve floor: detaching a page
+                // removes `n_blocks` central blocks, and the reserve
+                // must survive reclaim or the next gated cold
+                // allocation fails exactly as it did before the
+                // reserve existed.
+                let central = class.central_free.load(Ordering::Relaxed);
+                let floor = reserve_blocks(c);
+                want = want.min(central.saturating_sub(floor) / n_blocks);
+                if want == 0 {
+                    break;
+                }
+            }
             // Detach validates the page's canary chain, which lives
             // behind the owner's key/tag; reclaim runs from any scope.
             let detached = with_owner_rights(domain, || {
@@ -1784,6 +1835,10 @@ pub fn finish_reclaim_claim(domain: DomainId) {
 /// claims keep them on disjoint domains. Returns pages freed by this
 /// caller. Called from the slab maintenance tick.
 pub fn drain_over_watermark() -> usize {
+    // Refill the atomic reserve first: this maintenance point is the
+    // sleepable context a gated allocation that missed the reserve
+    // armed `wants_reclaim` for. Reclaim below keeps the floor.
+    refill_atomic_reserve();
     let mut freed = 0usize;
     while freed < DOMAIN_DRAIN_RECLAIM_PAGES {
         let Some(domain) = claim_reclaim_work() else {
@@ -2548,51 +2603,40 @@ kernel_test_in!(
     smoke_domain_slab_parallel_reclaim_claims
 );
 
-/// The word-wise VA claim scan agrees with a bit-by-bit first fit,
-/// across word edges and a ragged window end, and claim/release
-/// round-trips through the word-wise bit writer.
-fn smoke_domain_slab_va_claim_word_scan() -> TestResult {
-    // Deterministic pseudo-random claimed sets at several densities.
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
+/// A gated (spinlock-held) allocation in a domain scope pops the
+/// pre-grown reserve instead of failing on a grow it may not perform
+/// — the cold-domain 64-byte panic at PID 1 spawn. The atomic free
+/// from the owner scope replenishes the reserve.
+fn smoke_domain_atomic_reserve_serves_gated_alloc() -> TestResult {
+    mark_domains_ready();
+    let was_enabled = enabled();
+    set_enabled(true);
+    prewarm_atomic_reserve();
+    let domain = DomainId::DRIVER_3;
+    let layout = Layout::from_size_align(64, 8).expect("layout");
+    let lock = IrqSafeSpinLock::new(());
+    let (ptr, freed) = {
+        let _guard = lock.lock();
+        let previous = narf_arch::enter_domain_scope(domain.raw());
+        let ptr = super::try_alloc_atomic(layout);
+        // SAFETY: matching layout, freed exactly once.
+        let freed = ptr.is_some_and(|p| unsafe { super::try_dealloc_atomic(p, layout) }.is_ok());
+        narf_arch::exit_domain_scope(previous);
+        (ptr, freed)
     };
-    for total in [1usize, 63, 64, 65, 130, 256, 300] {
-        for density in 0..3 {
-            let mut used = [0u64; 5];
-            for word in &mut used {
-                *word = match density {
-                    0 => next() & next() & next(),
-                    1 => next(),
-                    _ => next() | next(),
-                };
-            }
-            for n in [1usize, 2, 17, 64, 65, 129, 300] {
-                let brute = (0..=total.saturating_sub(n)).find(|&start| {
-                    n <= total && (start..start + n).all(|i| used[i / 64] & (1u64 << (i % 64)) == 0)
-                });
-                if find_clear_run(&used, total, n) != brute {
-                    return TestResult::Fail("find_clear_run disagrees with first fit");
-                }
-            }
-        }
+    set_enabled(was_enabled);
+    let Some(ptr) = ptr else {
+        return TestResult::Fail("gated domain allocation missed the reserve");
+    };
+    if owner(ptr).map(|(d, _)| d) != Some(domain) {
+        return TestResult::Fail("reserve block is not owned by the domain");
     }
-    // Claim then release a run crossing a word edge restores the set.
-    let mut used = [0u64; 4];
-    write_va_bits(&mut used, true, 60, 130);
-    if find_clear_run(&used, 256, 60) != Some(0)
-        || find_clear_run(&used, 256, 61) != Some(190)
-        || find_clear_run(&used, 256, 67).is_some()
-    {
-        return TestResult::Fail("write_va_bits claimed the wrong run");
-    }
-    write_va_bits(&mut used, false, 60, 130);
-    if used != [0; 4] {
-        return TestResult::Fail("write_va_bits did not release the run");
+    if !freed {
+        return TestResult::Fail("owner-scope atomic free did not replenish the reserve");
     }
     TestResult::Pass
 }
-kernel_test_in!("memory/slab/domain", smoke_domain_slab_va_claim_word_scan);
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_atomic_reserve_serves_gated_alloc
+);
