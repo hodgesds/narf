@@ -48,6 +48,16 @@ mod io_throttle;
 #[path = "cgroupfs_task_tests.rs"]
 mod tasks;
 
+/// The number that `cgroup.stat` of `dir` has for `key`.
+fn stat_count(dir: &Arc<dyn DirOps>, key: &str) -> u64 {
+    let text = read_attr(dir, "cgroup.stat").unwrap_or_default();
+    let number = text.lines().find_map(|line| {
+        let (name, number) = line.split_once(' ')?;
+        (name == key).then(|| number.parse().ok())?
+    });
+    number.unwrap_or(u64::MAX / 2)
+}
+
 /// The process `pid` exits and is reaped.
 fn task_exited(pid: u64) {
     crate::cgroupfs::task_exited(pid);
@@ -6548,9 +6558,13 @@ fn smoke_memcg_socket_memory() -> TestResult {
         if !memcg.charge(1, false) {
             return Err("a charge below memory.max was refused");
         }
+        let before = stat_count(&root_dir(), "nr_dying_subsys_memory");
         task_exited(MEMCG_SOCK_PID);
         if poll_once(root_dir().rmdir(NAME)) != Some(Ok(())) {
             return Err("a cgroup with a socket cannot be removed");
+        }
+        if stat_count(&root_dir(), "nr_dying_subsys_memory") != before + 1 {
+            return Err("a removed cgroup with a socket is not dying");
         }
         let clone = memcg.clone();
         drop(memcg);
@@ -6558,6 +6572,10 @@ fn smoke_memcg_socket_memory() -> TestResult {
             return Err("a removed cgroup does not keep its limit");
         }
         clone.uncharge(2);
+        drop(clone);
+        if stat_count(&root_dir(), "nr_dying_subsys_memory") != before {
+            return Err("a removed cgroup is dying without a socket");
+        }
         Ok(())
     };
     with_root_controller("memory", NAME, |cg| {

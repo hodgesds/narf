@@ -103,6 +103,7 @@ use narf_memory::vmstat::Reclaimer;
 use narf_memory::MemcgPageKind;
 
 use super::controller::{Controller, ControllerState};
+use super::{Css, CssRef};
 use crate::killable::SignalWatch;
 use crate::FsError;
 
@@ -525,10 +526,18 @@ fn register_memcg(state: &Arc<dyn ControllerState>, parent: Option<&Arc<dyn Cont
 /// Take `state`'s cgroup offline: it has been removed from the hierarchy.
 /// Its id is released now if nothing is charged to it, else by the uncharge
 /// that brings it to zero.
-pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>) {
+///
+/// `css` says that the cgroup is dying and not gone. The sockets that are charged to it
+/// keep that so (`mem_cgroup_sk_alloc`). The pages do not: on Linux they are its parent's
+/// from now on (`memcg_reparent_objcgs`), which counts them already.
+pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>, css: Option<Arc<Css>>) {
     let Some(memory) = state.as_any().downcast_ref::<MemoryState>() else {
         return;
     };
+    {
+        *memory.dying.lock() = css;
+    }
+    memory.gone_without_sockets();
     let id = memory.memcg_id();
     let Some(slots) = memcg_slots() else {
         return;
@@ -1219,6 +1228,7 @@ impl Controller for MemoryController {
             .and_then(|p| p.me.upgrade());
         let state: Arc<dyn ControllerState> =
             Arc::new_cyclic(|me: &Weak<MemoryState>| MemoryState {
+                css: CssRef::new(),
                 id: AtomicU32::new(0),
                 me: me.clone(),
                 parent: above,
@@ -1228,6 +1238,7 @@ impl Controller for MemoryController {
                 swap_peak: AtomicU64::new(0),
                 sock: AtomicU64::new(0),
                 pins: AtomicU64::new(0),
+                dying: IrqSafeSpinLock::new(None),
                 sock_pressure_until: AtomicU64::new(0),
                 zswap_current: AtomicU64::new(0),
                 min: IrqSafeSpinLock::new(0),
@@ -1252,6 +1263,7 @@ impl Controller for MemoryController {
 
 #[derive(Debug)]
 pub struct MemoryState {
+    css: CssRef,
     /// This cgroup's `MemcgId` (0 = none: id table full, or released).
     id: AtomicU32,
     /// This state, for a child that is made to refer to it.
@@ -1270,6 +1282,8 @@ pub struct MemoryState {
     /// Sockets charged here or below, each of which keeps the id
     /// (`css_tryget`).
     pins: AtomicU64,
+    /// Once the cgroup was removed: that these sockets keep it from being gone.
+    dying: IrqSafeSpinLock<Option<Arc<Css>>>,
     /// `memcg->socket_pressure` (`CLOCK_MONOTONIC`, ns).
     sock_pressure_until: AtomicU64,
     /// `memory.zswap.current` — accounting-only (no zswap seam in the
@@ -1565,6 +1579,16 @@ impl MemoryState {
 
     fn unpin(&self) {
         self.pins.fetch_sub(1, Ordering::AcqRel);
+        self.gone_without_sockets();
+    }
+
+    /// Nothing says any more that a removed cgroup is dying, unless sockets are charged
+    /// to it. Asked after either has changed, so that the later one finds it.
+    fn gone_without_sockets(&self) {
+        if self.pins.load(Ordering::Acquire) == 0 {
+            let css = { self.dying.lock().take() };
+            drop(css);
+        }
     }
 
     /// Charge `amount` bytes of swap to this level, or return how many still
@@ -1989,6 +2013,10 @@ impl ControllerState for MemoryState {
                 | "memory.zswap.max"
                 | "memory.zswap.writeback"
         )
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

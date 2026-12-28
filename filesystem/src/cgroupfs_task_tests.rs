@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use super::{attach_pid, poll_once, read_attr, root_dir, task_exited, write_attr};
+use super::{attach_pid, poll_once, read_attr, root_dir, stat_count, task_exited, write_attr};
 use crate::cgroupfs::{
     __test_swap_freeze_hook, enter_frozen, fork_thread_inherit, leader_exited, leave_frozen,
     thread_exited,
@@ -510,4 +510,72 @@ fn smoke_cgroup_of_a_process_that_is_not_reaped() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_of_a_process_that_is_not_reaped
+);
+
+/// `nr_dying_descendants` and `nr_dying_subsys_*`: a process that is not reaped keeps its
+/// cgroup from being gone, and what a controller had for it, at every level above. An open
+/// directory does not.
+#[cfg(feature = "cgroup-pids")]
+fn smoke_cgroup_stat_counts_what_is_dying() -> TestResult {
+    use crate::cgroupfs::task_released;
+
+    const PID: u64 = 4_100_000_171;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    super::with_root_controller("pids", "t_dying", |cg| {
+        let result = (|| {
+            write_attr(cg, "cgroup.subtree_control", b"+pids")
+                .map_err(|()| "enabling pids failed")?;
+            let child = mkdir(cg, "child")?;
+            let dying = |dir: &Arc<dyn DirOps>| {
+                [
+                    "nr_dying_descendants",
+                    "nr_dying_subsys_pids",
+                    "nr_dying_subsys_perf_event",
+                ]
+                .map(|key| stat_count(dir, key))
+            };
+            attach_pid(&child, PID).map_err(|()| "attaching the pid failed")?;
+            crate::cgroupfs::task_exited(PID);
+            if dying(cg) != [0; 3] || dying(&child) != [0; 3] {
+                return Err("something is dying that nobody removed");
+            }
+            // Turned off and on again: the process has the old one still.
+            write_attr(cg, "cgroup.subtree_control", b"-pids").map_err(|()| "-pids failed")?;
+            write_attr(cg, "cgroup.subtree_control", b"+pids").map_err(|()| "+pids failed")?;
+            if dying(cg) != [0, 1, 0] || dying(&child) != [0, 1, 0] {
+                return Err("a controller that was turned off is gone before its last process");
+            }
+            if !matches!(poll_once(cg.rmdir("child")), Some(Ok(()))) {
+                return Err("rmdir failed");
+            }
+            if dying(cg) != [1, 1, 1] || stat_count(cg, "nr_descendants") != 0 {
+                return Err("a removed cgroup is gone before its last process is reaped");
+            }
+            if !matches!(
+                poll_once(
+                    child
+                        .lookup("cgroup.stat")
+                        .ok_or("no file")?
+                        .read(0, &mut [0; 8])
+                ),
+                Some(Err(crate::FsError::NoDevice))
+            ) {
+                return Err("a file of a removed cgroup can be read");
+            }
+            task_released(PID);
+            if dying(cg) != [0; 3] {
+                return Err("a removed cgroup that only an open directory shows is dying");
+            }
+            Ok(())
+        })();
+        task_exited(PID);
+        let _ = write_attr(cg, "cgroup.subtree_control", b"-pids");
+        let _ = poll_once(cg.rmdir("child"));
+        done(result)
+    })
+}
+#[cfg(feature = "cgroup-pids")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_stat_counts_what_is_dying
 );

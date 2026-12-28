@@ -2244,7 +2244,13 @@ The callback runs after the filesystem notifier lock is released. `pids.events` 
 `pids.events.local` tell their watchers in both ways of a fork that `pids.max` refused
 (`pids_event`); the first one from a cgroup is logged.
 `cgroup.stat` has, for each controller, in how many cgroups from this one down it is on
-(`nr_subsys_*`), as `cgroup_stat_show` does.
+(`nr_subsys_*`), as `cgroup_stat_show` does. `nr_dying_descendants` and
+`nr_dying_subsys_*` count the removed cgroups below, and the controllers turned off or
+removed with a cgroup from this one down, that others keep from being gone
+(`cgroupfs/dying.rs`): a process that is not reaped, a cgroup or the same controller
+below, a cgroup namespace, and for `memory` a socket. Pages do not, since Linux v7.4 hands
+them to the parent (`memcg_reparent_objcgs`), nor does an open file. A controller's state
+says so through `ControllerState::css`.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
 the limits of `simple_xattr`.

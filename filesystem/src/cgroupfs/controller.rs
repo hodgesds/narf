@@ -40,6 +40,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::CssRef;
 use crate::FsError;
 
 /// A globally-registered resource controller. Stateless itself; it is
@@ -155,6 +156,12 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
     /// It belongs to the levels above from now on.
     fn on_disable(&self, id: u64) {
         self.on_detach(id);
+    }
+
+    /// Where the state keeps the reference that says how long it is there for
+    /// `cgroup.stat`. `None` for a controller that is not told there.
+    fn css(&self) -> Option<&CssRef> {
+        None
     }
 
     /// Downcast hook for parent-state inheritance (see module docs).

@@ -74,6 +74,7 @@ use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -250,6 +251,7 @@ impl Controller for CpuSetController {
             .and_then(|p| p.as_any().downcast_ref::<CpuSetState>())
             .and_then(|p| p.me.upgrade());
         let state = Arc::new_cyclic(|me: &Weak<CpuSetState>| CpuSetState {
+            css: CssRef::new(),
             is_root,
             me: me.clone(),
             parent,
@@ -276,6 +278,7 @@ impl Controller for CpuSetController {
 
 #[derive(Debug)]
 pub struct CpuSetState {
+    css: CssRef,
     /// The hierarchy root: its parent set is "every online CPU", resolved
     /// when read (Linux's top_cpuset tracks hot-plug), so a root created
     /// before the APs came up does not stay narrowed to the boot CPU.
@@ -969,6 +972,10 @@ impl ControllerState for CpuSetState {
                 push_mems(pid, narf_scheduler::ALL_NUMA_NODES);
             }
         }
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -38,6 +38,7 @@ use core::any::Any;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -93,6 +94,7 @@ impl Controller for DmemController {
 
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         Arc::new(DmemState {
+            css: CssRef::new(),
             limits: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
@@ -100,6 +102,7 @@ impl Controller for DmemController {
 
 #[derive(Debug)]
 pub struct DmemState {
+    css: CssRef,
     limits: IrqSafeSpinLock<TcbMap<&'static str, DmemLimits>>,
 }
 
@@ -172,6 +175,10 @@ impl ControllerState for DmemState {
 
     fn writable(&self, file: &str) -> bool {
         matches!(file, "dmem.min" | "dmem.low" | "dmem.max")
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -32,6 +32,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState, ForkCharge};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -55,6 +56,7 @@ impl Controller for PidsController {
 
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         Arc::new(PidsState {
+            css: CssRef::new(),
             current: AtomicI64::new(0),
             peak: AtomicU64::new(0),
             limit: IrqSafeSpinLock::new(None),
@@ -67,6 +69,7 @@ impl Controller for PidsController {
 
 #[derive(Debug)]
 pub struct PidsState {
+    css: CssRef,
     /// Below zero for a moment when a move and an exit take the same task out, before
     /// the move finds that out.
     current: AtomicI64,
@@ -209,6 +212,10 @@ impl ControllerState for PidsState {
 
     fn on_detach(&self, _pid: u64) {
         self.uncharge();
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {
