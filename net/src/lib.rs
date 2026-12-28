@@ -130,6 +130,7 @@ pub mod ifaddr;
 pub mod ip_forward;
 pub mod ip_fragment;
 pub mod ip_local;
+pub mod ip_options;
 pub mod ip_output;
 pub mod ip_sysctl;
 pub mod ipv4;

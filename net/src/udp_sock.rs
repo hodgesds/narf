@@ -121,6 +121,9 @@ pub struct UdpOptions {
     pub uid: u32,
     /// SO_DONTROUTE (`SOCK_LOCALROUTE`): only a route without a gateway.
     pub dontroute: bool,
+    /// `cork->opt`: the options of the IP header, and the destination in the end:
+    /// with a source route the datagram is sent to its first node.
+    pub ip_options: Option<(Arc<crate::ip_options::IpOptions>, [u8; 4])>,
 }
 
 impl Default for UdpOptions {
@@ -145,6 +148,7 @@ impl Default for UdpOptions {
             mark: 0,
             dontroute: false,
             uid: 0,
+            ip_options: None,
         }
     }
 }
@@ -677,6 +681,7 @@ fn udp_send_inner(
     options: &UdpOptions,
     inet_id: Option<&AtomicU16>,
 ) -> Result<usize, UdpError> {
+    let optlen = options.ip_options.as_ref().map_or(0, |(opt, _)| opt.len());
     // The largest datagram IPv4 can carry: `__ip_append_data`
     // (`net/ipv4/ip_output.c:992`) refuses `length > IP_MAX_MTU(0xFFFF) -
     // sizeof(iphdr)` with EMSGSIZE, and `length` includes the 8-byte UDP
@@ -748,22 +753,24 @@ fn udp_send_inner(
     // A GSO send is appended against `IP_MAX_MTU`, not the path MTU
     // (`__ip_append_data`: `mtu = cork->gso_size ? IP_MAX_MTU : fragsize`).
     let appended = if options.gso_size != 0 {
-        crate::ip_output::append_check_gso(mtu, udp_len)
+        crate::ip_output::append_check_gso(mtu, udp_len + optlen)
     } else {
-        crate::ip_output::append_check(ip_pmtudisc, mtu, udp_len)
+        crate::ip_output::append_check(ip_pmtudisc, mtu, udp_len + optlen)
     };
     match appended {
         Ok(()) => {}
         Err(crate::ip_output::AppendError::NetUnreach) => return Err(UdpError::NoInterface),
         Err(crate::ip_output::AppendError::MsgSize { info }) => {
-            return Err(UdpError::LocalMsgSize { info })
+            return Err(UdpError::LocalMsgSize {
+                info: info - optlen as u32,
+            })
         }
     }
     // `udp_send_skb`: the GSO checks run on the built skb, before
     // `ip_send_skb` reaches the neighbour layer.
     let segment = if options.gso_size != 0 {
         match crate::udp_gso::gso_check(
-            IPV4_HDR_LEN,
+            IPV4_HDR_LEN + optlen,
             payload.len(),
             options.gso_size,
             mtu,
@@ -817,6 +824,7 @@ fn udp_send_inner(
     let mut pooled = if !segment
         && !matches!(pending_neighbor, Some(Err(_)))
         && ip_total <= mtu as usize
+        && options.ip_options.is_none()
         && iface.zero_copy_tx()
     {
         let flow = crate::iface::Ipv4Flow {
@@ -868,7 +876,7 @@ fn udp_send_inner(
         net_ns_id,
         &mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN],
         ip_pmtudisc,
-        mtu,
+        mtu - optlen as u32,
         inet_id,
     );
     set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
@@ -900,6 +908,13 @@ fn udp_send_inner(
         frame[udp_off + 6..udp_off + 8].copy_from_slice(&cs.to_be_bytes());
     }
 
+    if let Some((opt, destination)) = &options.ip_options {
+        built = opt.insert(frame, ETH_HDR_LEN, *destination);
+    }
+    let frame = match pooled.as_mut() {
+        Some(f) => f.payload_mut(),
+        None => &mut built[..],
+    };
     // LOCAL_OUT / POST_ROUTING see the whole datagram; `ip_finish_output`
     // fragments after them.
     let verdict =

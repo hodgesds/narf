@@ -179,12 +179,15 @@ impl SocketFile {
                 OK
             }
             IP_OPTIONS => {
-                if value.len() > 40 {
-                    return Some(EINVAL_R);
-                }
-                // LINUX-GAP: ip_options_get — the options are stored and read
-                // back, not compiled/validated or emitted on the wire.
-                o.ext.ip_options = value.to_vec();
+                drop(o);
+                // LINUX-GAP: inet_opt of a stream socket — checked and read back;
+                // its segments have none.
+                let options = match self.ip_options_get(value) {
+                    Ok(options) => options,
+                    Err(e) => return Some(SocketOpResult::Err(e)),
+                };
+                let options = (!options.is_empty()).then(|| Arc::new(options));
+                self.options.lock().ext.ip_options = options;
                 OK
             }
             IP_UNICAST_IF => {
@@ -389,7 +392,9 @@ impl SocketFile {
                 return Some(put_bytes(buf, &o.ext.ip_mc_addr.to_be_bytes()));
             }
             IP_OPTIONS => {
-                return Some(put_bytes(buf, &o.ext.ip_options));
+                let options = o.ext.ip_options.as_ref();
+                let given = options.map_or_else(Vec::new, |options| options.given());
+                return Some(put_bytes(buf, &given));
             }
             IP_PKTOPTIONS => {
                 if self.kind != SOCK_STREAM {

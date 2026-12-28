@@ -148,8 +148,9 @@ pub struct EchoRxMeta {
     pub hwtstamp_ns: Option<u64>,
 }
 
-/// The per-send routing inputs `ping_v4_sendmsg` takes from the socket.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What `ping_v4_sendmsg` takes from the socket and the control messages for one
+/// message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EchoSendOpts {
     /// `inet->inet_saddr` (a bound address); `None` lets the route choose.
     pub src: Option<[u8; 4]>,
@@ -158,11 +159,24 @@ pub struct EchoSendOpts {
     /// `skb->priority`: `ipc.sockc.priority` (`sk_priority`, or this send's
     /// `SO_PRIORITY` cmsg; `ip_setup_cork` → `__ip_make_skb`).
     pub priority: u32,
-    /// `sk_mark`, `sk_uid` and `ipc.tos`, by which the rules route the message.
+    /// `sk_mark`, `sk_uid` and `ipc.tos`, by which the rules route the message. The
+    /// header has that type of service.
     pub route_by: crate::route::RouteBy,
+    /// `ipc.ttl` (`IP_TTL`), else that of `net.ipv4.ip_default_ttl`.
+    pub ttl: Option<u8>,
+    /// `RT_SCOPE_LINK` (`SO_DONTROUTE`): only a route without a gateway.
+    pub onlink: bool,
+    /// `ipc.opt`, and the destination in the end: with a source route the message is
+    /// sent to its first node.
+    pub ip_options: Option<(Arc<crate::ip_options::IpOptions>, [u8; 4])>,
 }
 
 impl EchoSendOpts {
+    /// `opt->optlen`.
+    fn optlen(&self) -> usize {
+        self.ip_options.as_ref().map_or(0, |(opt, _)| opt.len())
+    }
+
     /// The packets of `proto` that are sent so.
     fn flow(&self, proto: u8) -> crate::route::SocketFlow {
         crate::route::SocketFlow {
@@ -466,20 +480,26 @@ pub fn icmp_echo_send_tstamped(
         src,
     } = {
         let sent = opts.flow(IP_PROTO_ICMP);
-        let flow = crate::route::Flow4::sent(sock.net_ns_id, target, &sent);
+        let flow = crate::route::Flow4 {
+            onlink: opts.onlink,
+            ..crate::route::Flow4::sent(sock.net_ns_id, target, &sent)
+        };
         iface::ethernet_route_for(flow, opts.oif).map_err(IcmpError2::Route)?
     };
     let src_ip = opts.src.filter(|s| *s != [0; 4]).unwrap_or(src);
     // `ip_append_data` (`ip_setup_cork` + `__ip_append_data`), before the
     // neighbour is resolved.
     let mtu = crate::ip_output::fragsize(pmtudisc, iface.mtu);
-    match crate::ip_output::append_check(pmtudisc, mtu, icmp_len) {
+    let optlen = opts.optlen();
+    match crate::ip_output::append_check(pmtudisc, mtu, icmp_len + optlen) {
         Ok(()) => {}
         Err(crate::ip_output::AppendError::NetUnreach) => {
             return Err(IcmpError2::NetworkUnreachable)
         }
         Err(crate::ip_output::AppendError::MsgSize { info }) => {
-            return Err(IcmpError2::LocalMsgSize { info })
+            return Err(IcmpError2::LocalMsgSize {
+                info: info - optlen as u32,
+            })
         }
     }
     // The route's next hop, not the target — see `udp_sock.rs` and Linux's
@@ -497,7 +517,7 @@ pub fn icmp_echo_send_tstamped(
     // a resolved neighbour, in memory otherwise.
     let ip_total = IPV4_HDR_LEN + icmp_len;
     let frame_len = ETH_HDR_LEN + ip_total;
-    let mut frame = if dst_mac.is_some() && ip_total <= mtu as usize {
+    let mut frame = if dst_mac.is_some() && ip_total <= mtu as usize && optlen == 0 {
         let probe = crate::rss::flow_probe_ipv4(src_ip, target, IP_PROTO_ICMP, sock.identifier, 0);
         iface.tx_buf(frame_len, &probe, info)
     } else {
@@ -517,12 +537,16 @@ pub fn icmp_echo_send_tstamped(
         src_ip,
         target,
     );
+    frame[ETH_HDR_LEN + 1] = opts.route_by.tos;
+    if let Some(ttl) = opts.ttl {
+        frame[ETH_HDR_LEN + 8] = ttl;
+    }
     // `__ip_make_skb`: DF from IP_MTU_DISCOVER, then `ip_select_ident`.
     crate::ip_output::make_header(
         sock.net_ns_id,
         &mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN],
         pmtudisc,
-        mtu,
+        mtu - optlen as u32,
         inet_id,
     );
     set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
@@ -539,6 +563,9 @@ pub fn icmp_echo_send_tstamped(
     }
     let cs = ip_checksum(&frame[icmp_off..icmp_off + icmp_len]);
     frame[icmp_off + 2..icmp_off + 4].copy_from_slice(&cs.to_be_bytes());
+    if let Some((opt, destination)) = &opts.ip_options {
+        frame = iface::TxBuf::Mem(opt.insert(&frame, ETH_HDR_LEN, *destination));
+    }
 
     let verdict = nf_tx_filter_in(sock.net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..]);
     if verdict != crate::netfilter::Verdict::Accept {
@@ -854,7 +881,7 @@ fn handle_echo_request(
             },
             ..Default::default()
         };
-        match raw::route(net_ns_id, src_ip, 0, &asked.flow(IP_PROTO_ICMP)) {
+        match raw::route(net_ns_id, src_ip, 0, false, &asked.flow(IP_PROTO_ICMP)) {
             Ok(route) => route,
             Err(_) => return,
         }

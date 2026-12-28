@@ -5207,6 +5207,28 @@ with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
 (`ipv6_recv_error`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
 `bind`).
 
+The `SOL_IP` and `SOL_IPV6` control messages of `sendmsg` count for the one
+message of a datagram, raw or ping socket (`socket/send_ctl.rs`). They are read
+once it is known where the message goes, those of the other version not at all.
+Over IPv4 (`ip_cmsg_send`): `IP_TTL`, `IP_TOS`, which is its priority too,
+`IP_PKTINFO`, `IP_RETOPTS` and `IP_PROTOCOL`. Over IPv6
+(`ip6_datagram_send_ctl`): `IPV6_HOPLIMIT`, `IPV6_TCLASS`, `IPV6_DONTFRAG`,
+`IPV6_FLOWINFO`, `IPV6_PKTINFO`, and the extension headers `IPV6_HOPOPTS`,
+`IPV6_DSTOPTS`, `IPV6_RTHDRDSTOPTS` and `IPV6_RTHDR` of type 2, which need
+CAP_NET_RAW (`EPERM`) but for the last; the RFC 2292 names do as well. Another
+length, a value out of range, hop-by-hop options twice or an unknown message is
+`EINVAL`. `SO_MARK` as a message is the mark of the send and needs CAP_NET_RAW or
+CAP_NET_ADMIN.
+
+`IP_OPTIONS` gives every packet of such a socket options (`narf_net::ip_options`:
+checked, `EINVAL`, and compiled as `ip_options_compile`), and the options with the
+names of the extension headers give it those (`ipv6_set_opt_hdr`), unless a message
+of the send has its own. A stream socket checks `IP_OPTIONS` and reads them back,
+its segments have none, and it has no such extension headers. With
+`IPV6_FLOWINFO_SEND` the flow label is that of the `sockaddr` of the send or of the
+connect, for TCP too. A packet that is not bound to a device leaves by that of
+`IPV6_PKTINFO`, then by `IPV6_MULTICAST_IF` or `IPV6_UNICAST_IF`.
+
 `IPV6_ADDRFORM` with AF_INET makes a TCP or UDP socket that is connected to a
 v4-mapped address an AF_INET one for good (`socket/addrform.rs`).
 `SocketFile::family` is the family that a socket has now, `domain` the one it was

@@ -2525,7 +2525,8 @@ payload.
 `ping_v4_sendmsg`'s routing: with an `oif` (SO_BINDTODEVICE, else
 IP_UNICAST_IF) only that device's routes count and its neighbour table
 resolves the next hop (`tcp_stack::neigh_output_on`), and a bound address
-is the source. `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
+is the source; `ttl`, `route_by.tos` and `ip_options` are what the header has,
+`onlink` leaves out routes with a gateway (`SO_DONTROUTE`). `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
 arrival device and destination (`EchoRxMeta`), which
 `icmp_echo_recv_reply_meta` returns for `ip_cmsg_recv` (IP_TTL, IP_TOS,
 IP_PKTINFO).
@@ -3600,7 +3601,8 @@ limit never shrinks, a send limit only for want of memory
 #### IP headers of TCP segments (`tcp::ip_fields`)
 
 `IpFields` is what a socket says for the IP headers of its segments: `IP_TTL`,
-`IP_TOS`, `IP_MTU_DISCOVER`, and over IPv6 `IPV6_UNICAST_HOPS` and `IPV6_TCLASS`.
+`IP_TOS`, `IP_MTU_DISCOVER`, and over IPv6 `IPV6_UNICAST_HOPS`, `IPV6_TCLASS` and
+the flow label of the address that it was connected to (`IPV6_FLOWINFO_SEND`).
 `ConnectOptions::ip` has it for the SYN, `tcp::core::set_ip_fields` for every
 segment after a `setsockopt`, and a child takes that of its listener, SYN-ACK
 included. An IPv4 connection of an AF_INET6 socket goes by the options of IPv4.
@@ -5338,6 +5340,19 @@ References (public-only, all IETF documents):
   enabled. Control records use Linux `put_cmsg` truncation: a record prefix is
   copied when its header fits, `msg_controllen` reports consumed bytes, and
   `MSG_CTRUNC` reports omitted data.
+- `ipv6::tx_headers::TxHeaders` is what a send adds to the IPv6 header: the flow
+  label and the extension headers (`struct ipv6_txoptions`), each whole.
+  `send_udp_tstamped` and `send_icmp6_headers_in` write them in the order of
+  RFC 8200 §4.1. Hop-by-hop options, the destination options for the nodes of a
+  routing header and that header are in every fragment, those for the destination
+  in the payload that is cut (`ipv6_push_nfrag_opts`, `ipv6_push_frag_opts`); all
+  count for the MTU. With a routing header the packet is routed to the node that it
+  names (`fl6_update_dst`), and the checksum is for the final destination.
+  Netfilter sees the packet with its headers, before it is cut.
+- `ip_options::IpOptions` is `struct ip_options` for IPv4: `compile` checks what a
+  socket gave, and the frame builders of UDP, ping and raw sockets put it behind the
+  header with the address of this host, the time and the last destination in their
+  places (`ip_options_build`). With a source route `dst` is the first node.
 - Neighbour discovery is taken only with hop limit 255 and unfragmented
   (RFC 4861 §7.1, RFC 6980). A Neighbor Advertisement updates an entry of the
   neighbour table and creates none; it replaces a known address only with the

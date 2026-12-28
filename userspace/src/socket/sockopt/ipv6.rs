@@ -28,6 +28,20 @@ impl SocketFile {
                     .map_or_else(SocketOpResult::Err, |()| OK),
             );
         }
+        // LINUX-GAP: np->opt of a stream socket — its segments have no extension
+        // headers, and the options that set them are refused.
+        let sticky = self.kind != SOCK_STREAM;
+        if sticky
+            && matches!(
+                name,
+                IPV6_HOPOPTS | IPV6_RTHDRDSTOPTS | IPV6_RTHDR | IPV6_DSTOPTS
+            )
+        {
+            return Some(
+                self.set_sticky_header(name, value)
+                    .map_or_else(SocketOpResult::Err, |()| OK),
+            );
+        }
         let mut o = self.options.lock();
         let r = match name {
             super::IPV6_UNICAST_HOPS => {
@@ -261,8 +275,8 @@ impl SocketFile {
                 if bound != 0 && bound != ifindex {
                     return Some(EINVAL_R);
                 }
-                // LINUX-GAP: sticky IPV6_PKTINFO — stored; the IPv6 output
-                // path does not use it for source/interface selection.
+                // The device is that of what is sent (`SocketFile::oif6`); the
+                // address counts for nothing, as in Linux.
                 o.ext.ipv6_sticky_pktinfo = (read_in6_at(value, 0), ifindex);
                 OK
             }
@@ -410,6 +424,10 @@ impl SocketFile {
                 info[28..32].copy_from_slice(&mtu.to_ne_bytes());
                 return Some(put_bytes(buf, &info));
             }
+            IPV6_HOPOPTS | IPV6_RTHDRDSTOPTS | IPV6_RTHDR | IPV6_DSTOPTS => {
+                let headers = o.ext.ipv6_headers.clone().unwrap_or_default();
+                return Some(put_bytes(buf, sticky_header(&headers, name)));
+            }
             IPV6_2292PKTOPTIONS => {
                 if self.kind != SOCK_STREAM {
                     return Some(ENOPROTOOPT_R);
@@ -478,5 +496,15 @@ impl SocketFile {
         };
         // `len = min_t(unsigned int, sizeof(int), len)`: no one-byte form.
         Some(put_int(buf, v))
+    }
+}
+
+/// `ipv6_getsockopt_sticky`: the extension header of `headers` that option `name` sets.
+fn sticky_header(headers: &TxHeaders, name: u32) -> &[u8] {
+    match name {
+        IPV6_HOPOPTS => &headers.hop,
+        IPV6_RTHDRDSTOPTS => &headers.dst0,
+        IPV6_RTHDR => &headers.routing,
+        _ => &headers.dst1,
     }
 }

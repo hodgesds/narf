@@ -21,6 +21,7 @@ use super::mib::{self, Mib};
 use super::state_machine::TcpState;
 use crate::ip_output::{ip_dont_fragment, IP_PMTUDISC_WANT};
 use crate::ip_sysctl::{self, Key};
+use crate::ipv6::tx_headers::flowinfo;
 use crate::pkt::{set_ipv4_checksum, ETH_HDR_LEN, IPV4_HDR_LEN};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::pkt_tcp::FLAG_SYN;
@@ -46,6 +47,9 @@ pub struct IpFields {
     pub tclass: u8,
     /// `np->min_hopcount` (`IPV6_MINHOPCOUNT`).
     pub min_hop_limit: u8,
+    /// `np->flow_label`: that of the address which the socket was connected to
+    /// (`IPV6_FLOWINFO_SEND`).
+    pub flow_label: u32,
 }
 
 impl Default for IpFields {
@@ -58,6 +62,7 @@ impl Default for IpFields {
             hop_limit: None,
             tclass: 0,
             min_hop_limit: 0,
+            flow_label: 0,
         }
     }
 }
@@ -71,6 +76,7 @@ impl IpFields {
             let own = if v6 { &mut self.tclass } else { &mut self.tos };
             *own = (tos & !ECN_MASK) | (*own & ECN_MASK);
         }
+        self.flow_label = 0;
         self
     }
 
@@ -86,7 +92,7 @@ impl IpFields {
     /// Write them into the IP header of `packet`, one of a handshake.
     pub(super) fn write(&self, packet: &mut [u8]) {
         match packet.first().map(|byte| byte >> 4) {
-            Some(6) => write6(packet, self.tclass, self.hop_limit),
+            Some(6) => write6(packet, (self.tclass, self.flow_label), self.hop_limit),
             _ => write4(packet, self.tos, self.ttl, true, 0),
         }
     }
@@ -215,11 +221,16 @@ pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
         None
     };
     if let Some(tos) = unowned {
-        stamp_answer(tos, packet);
+        if t.is_ipv6 && !answers {
+            // `tw_flowlabel`; that of a request is 0.
+            write6(packet, (tos, t.ip.flow_label), None);
+        } else {
+            stamp_answer(tos, packet);
+        }
         return;
     }
     if t.is_ipv6 {
-        write6(packet, own, t.ip.hop_limit);
+        write6(packet, (own, t.ip.flow_label), t.ip.hop_limit);
         return;
     }
     // `ip_build_and_send_pkt`: a SYN-ACK of a request is never fragmented and
@@ -248,7 +259,7 @@ fn take_ident(t: &Tcb, packet: &[u8]) -> u16 {
 pub(super) fn stamp_answer(tos: u8, packet: &mut [u8]) {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) => write4(packet, tos, None, true, 0),
-        Some(6) => write6(packet, tos, None),
+        Some(6) => write6(packet, (tos, 0), None),
         _ => {}
     }
 }
@@ -268,12 +279,12 @@ fn write4(packet: &mut [u8], tos: u8, ttl: Option<u8>, whole: bool, id: u16) {
     set_ipv4_checksum(header);
 }
 
-fn write6(packet: &mut [u8], tclass: u8, hop_limit: Option<u8>) {
+fn write6(packet: &mut [u8], (tclass, flow_label): (u8, u32), hop_limit: Option<u8>) {
     let Some(header) = packet.get_mut(..IPV6_HDR_LEN) else {
         return;
     };
-    header[0] = (6 << 4) | (tclass >> 4);
-    header[1] = (tclass << 4) | (header[1] & 0xf);
+    let word = (6 << 28) | flowinfo(tclass, flow_label);
+    header[..4].copy_from_slice(&word.to_be_bytes());
     if let Some(hop_limit) = hop_limit {
         header[7] = hop_limit;
     }

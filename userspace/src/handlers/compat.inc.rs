@@ -20196,6 +20196,7 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
     const SCM_CREDENTIALS: i32 = 2;
     const SCM_TXTIME: i32 = 61;
     const SO_PRIORITY: i32 = 12;
+    const SO_MARK: i32 = 36;
     const CAP_NET_ADMIN: u32 = 12;
     const CAP_NET_RAW: u32 = 13;
     const SCM_MAX_FD: usize = 253;
@@ -20322,6 +20323,20 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
                     }
                     out.priority = Some(prio);
                 }
+                SO_MARK => {
+                    // `__sock_cmsg_send`: CAP_NET_RAW or CAP_NET_ADMIN before the
+                    // length, `CMSG_LEN(sizeof(u32))`.
+                    if !crate::handlers::capable(CAP_NET_RAW)
+                        && !crate::handlers::capable(CAP_NET_ADMIN)
+                    {
+                        return Err(EPERM);
+                    }
+                    if cmsg_len != 20 {
+                        return Err(EINVAL);
+                    }
+                    let mark = u32::from_ne_bytes(ctrl[off + 16..off + 20].try_into().unwrap());
+                    out.ip.mark = Some(mark);
+                }
                 _ => return Err(EINVAL),
             }
         } else if level == SOL_UDP {
@@ -20349,43 +20364,8 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
                     },
                 );
             }
-        } else if level == 0 {
-            let data = &ctrl[off + 16..end];
-            out.ip.header = out.ip.header.and_then(|header| header.with(ctype, data));
-            // SOL_IP / IP_PKTINFO: struct in_pktinfo { int ipi_ifindex;
-            // in_addr ipi_spec_dst; in_addr ipi_addr; } = 12 bytes.
-            // `ip_cmsg_send`: a nonzero `ipi_ifindex` is the output device
-            // (`ipc->oif`) and `ipi_spec_dst` the source; a zero spec_dst
-            // means "no override".
-            if ctype == 8 && cmsg_len >= 16 + 12 {
-                let ifindex = u32::from_ne_bytes(ctrl[off + 16..off + 20].try_into().unwrap());
-                let mut addr = [0u8; 16];
-                addr[..4].copy_from_slice(&ctrl[off + 20..off + 24]);
-                if addr[..4] != [0, 0, 0, 0] || ifindex != 0 {
-                    out.ip.pktinfo = Some(crate::socket::SendPktInfo {
-                        v6: false,
-                        addr,
-                        ifindex,
-                    });
-                }
-            }
-        } else if level == 41 && ctype == 50 {
-            // SOL_IPV6 / IPV6_PKTINFO: struct in6_pktinfo { in6_addr ipi6_addr;
-            // int ipi6_ifindex; } = 20 bytes. `ip6_datagram_send_ctl`: a
-            // nonzero `ipi6_ifindex` is the output device
-            // (`fl6->flowi6_oif`) and `ipi6_addr` the source.
-            if cmsg_len >= 16 + 20 {
-                let mut addr = [0u8; 16];
-                addr.copy_from_slice(&ctrl[off + 16..off + 32]);
-                let ifindex = u32::from_ne_bytes(ctrl[off + 32..off + 36].try_into().unwrap());
-                // One without either still counts for a send to an IPv4
-                // address, whose source has to be a v4-mapped one.
-                out.ip.pktinfo = Some(crate::socket::SendPktInfo {
-                    v6: true,
-                    addr,
-                    ifindex,
-                });
-            }
+        } else {
+            out.ip.push(level, ctype, &ctrl[off + 16..end]);
         }
         // Advance to the next cmsg (CMSG_ALIGN to 8 bytes).
         off += (cmsg_len + 7) & !7;

@@ -24,6 +24,7 @@
 //! lock while holding a socket's `state`. Which sockets may share a port is for
 //! `inet_port` to say.
 
+use super::send_ctl::{HeaderOptions, Ipc4};
 use super::udp_demux::{copies4, lookup4, Arrival, BindView, DgramMap};
 use super::*;
 use narf_net::netlink_diag::UserUdpPlace;
@@ -176,7 +177,6 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
 }
 
 /// The addresses of a datagram that a socket sends over IPv4.
-#[derive(Clone, Copy)]
 pub(super) struct Inet4Send {
     /// The address that the socket is bound to, INADDR_ANY for none, and its
     /// port.
@@ -184,13 +184,8 @@ pub(super) struct Inet4Send {
     pub(super) dest: (u32, u16),
     /// `inet_daddr` and `inet_dport` of a connected socket.
     pub(super) connected: Option<(u32, u16)>,
-    /// The output device that the send's IP_PKTINFO names, 0 for none
-    /// (`ipc->oif`).
-    pub(super) oif: u32,
-    /// The source that it names (`ipc->addr`).
-    pub(super) source: Option<u32>,
-    /// What its IP_TTL and IP_TOS say.
-    pub(super) header: Result<super::SendIpHeader, SockError>,
+    /// What its control messages say.
+    pub(super) ipc: Ipc4,
 }
 
 /// `inet->inet_saddr` of a socket that is bound to `addr`: none for a group or a
@@ -874,12 +869,9 @@ impl SocketFile {
         }) {
             return result;
         }
-        // This send's control messages (`ip_cmsg_send`), taken before any early
-        // return so they never outlive the sendmsg that carried them. A nonzero
-        // `ipi_ifindex` is the output device (`ipc->oif`, which otherwise
-        // starts as `sk_bound_dev_if`); `ipi_spec_dst` the source.
+        // This send's control messages, taken before any early return so they
+        // never outlive the sendmsg that carried them.
         let cmsg = self.take_send_ip_cmsg();
-        let pktinfo = cmsg.pktinfo.filter(|pi| !pi.v6);
         // `inet_send_prepare` autobinds first; failure → EAGAIN
         // (`net/ipv4/af_inet.c:838-840`).
         {
@@ -925,17 +917,18 @@ impl SocketFile {
                 None => return SocketOpResult::Err(SockError::DestAddrReq),
             },
         };
-        self.udp_sendmsg4(
-            buf,
-            Inet4Send {
-                local,
-                dest,
-                connected,
-                oif: pktinfo.map_or(0, |pi| pi.ifindex),
-                source: pktinfo.and_then(|pi| pi.src_v4()),
-                header: cmsg.header,
-            },
-        )
+        match self.ip_cmsg_send(&cmsg) {
+            Ok(ipc) => self.udp_sendmsg4(
+                buf,
+                Inet4Send {
+                    local,
+                    dest,
+                    connected,
+                    ipc,
+                },
+            ),
+            Err(e) => SocketOpResult::Err(e),
+        }
     }
 
     /// The rest of `udp_sendmsg`, once it has the addresses: for an AF_INET
@@ -944,19 +937,22 @@ impl SocketFile {
         let ns = self.net_ns_id();
         let Inet4Send {
             local: (bound_addr, local_port),
+            dest,
             connected,
-            oif: cmsg_oif,
-            source: src_override,
-            header,
-            ..
+            ipc,
         } = send;
-        let header = match header {
-            Ok(header) => header,
+        // A nonzero `ipi_ifindex` is the output device (`ipc->oif`, which
+        // otherwise starts as `sk_bound_dev_if`); `ipi_spec_dst` the source.
+        let (cmsg_oif, src_override) = (ipc.oif, ipc.source);
+        // With a source route the datagram goes to its first node.
+        let (first_hop, ip_options) = match ipc.route_to(dest.0) {
+            Ok(route) => route,
             Err(e) => return SocketOpResult::Err(e),
         };
+        let source_routed = first_hop != dest.0;
         let local_addr = source_of(ns, bound_addr);
         let source = src_override.unwrap_or(local_addr);
-        let dest = (this_host_if_any(source, send.dest.0), send.dest.1);
+        let dest = (this_host_if_any(source, first_hop), dest.1);
         // `ipc.gso_size = up->gso_size`, overridden by a `UDP_SEGMENT` cmsg;
         // a malformed SOL_UDP cmsg is EINVAL (`udp_cmsg_send`).
         let gso_size = match self.udp_send_gso_size() {
@@ -977,12 +973,18 @@ impl SocketFile {
             return SocketOpResult::Err(SockError::NoDevice);
         }
         if super::sockopt::is_multicast_v4(dest.0) {
-            let local = (local_addr, local_port);
-            return self.inet_dgram_send_mcast(buf, Inet4Send { local, ..send }, gso_size, edt_ns);
+            let send = Inet4Send {
+                local: (local_addr, local_port),
+                dest,
+                connected,
+                ipc,
+            };
+            return self.inet_dgram_send_mcast(buf, send, ip_options, gso_size, edt_ns);
         }
         let mut sent = self.udp_flow(&self.options.lock(), source, local_port, dest.1);
         // `get_rttos(&ipc, inet)`.
-        sent.by.tos = header.tos.unwrap_or(sent.by.tos);
+        sent.by.tos = ipc.tos.unwrap_or(sent.by.tos);
+        sent.by.mark = ipc.mark.unwrap_or(sent.by.mark);
         let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check, priority, dontroute) = {
             let o = self.options.lock();
             (
@@ -992,15 +994,15 @@ impl SocketFile {
                     unicast_oif(&o)
                 },
                 o.broadcast,
-                u32::from(header.ttl.unwrap_or_else(|| o.ttl())),
-                header.tos.map_or(o.ip_tos, u32::from),
+                u32::from(ipc.ttl.unwrap_or_else(|| o.ttl())),
+                ipc.tos.map_or(o.ip_tos, u32::from),
                 o.ext.ip_pmtudisc,
                 o.ext.no_check,
                 o.ext.priority,
-                o.ext.dontroute,
+                o.ext.dontroute || ipc.is_strict(),
             )
         };
-        let priority = self.send_priority4(header, priority);
+        let priority = self.send_priority4(ipc.tos, priority);
         // Route lookup: no route → ENETUNREACH (`net/ipv4/udp.c:1238-1244`);
         // a broadcast route without SO_BROADCAST → EACCES
         // (`net/ipv4/udp.c:1247-1250`).
@@ -1044,6 +1046,7 @@ impl SocketFile {
             (dev, &sent),
             ip_pmtudisc,
             buf.len(),
+            &ip_options,
             connected,
             gso_size != 0,
         ) {
@@ -1088,6 +1091,11 @@ impl SocketFile {
         // leaves on the wire.
         let dest_local = dest.0.to_be_bytes()[0] == 127
             || narf_net::iface::is_local_addr_in(ns, dest.0.to_be_bytes());
+        if dest_local && source_routed {
+            // `ip_options_rcv_srr`: it is for the next node, and this host
+            // forwards nothing that came through `lo`.
+            return SocketOpResult::Ok(buf.len() as u64);
+        }
         if dest_is_broadcast {
             // The looped copy arrives on the output device carrying the
             // sent header; its spec_dst is the route back to the sender,
@@ -1151,6 +1159,7 @@ impl SocketFile {
                 mark: sent.by.mark,
                 uid: self.sk_uid,
                 dontroute,
+                ip_options,
                 ..Default::default()
             };
             let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
@@ -1271,11 +1280,12 @@ impl SocketFile {
         SocketOpResult::Ok(buf.len() as u64)
     }
 
-    /// `ipc.sockc.priority` of a send with the control messages `header`: that of
-    /// its SO_PRIORITY, else that of its IP_TOS, else `sk_priority`, which is
-    /// `own` (`ipcm_init_sk`, `__sock_cmsg_send`, `ip_cmsg_send`).
-    fn send_priority4(&self, header: super::SendIpHeader, own: u32) -> u32 {
-        let by_tos = header.tos.map(narf_net::txq::rt_tos2priority);
+    /// `ipc.sockc.priority` of a send whose control message says the type of
+    /// service `tos`: that of its SO_PRIORITY, else that of its IP_TOS, else
+    /// `sk_priority`, which is `own` (`ipcm_init_sk`, `__sock_cmsg_send`,
+    /// `ip_cmsg_send`).
+    pub(super) fn send_priority4(&self, tos: Option<u8>, own: u32) -> u32 {
+        let by_tos = tos.map(narf_net::txq::rt_tos2priority);
         self.take_send_priority().or(by_tos).unwrap_or(own)
     }
 
@@ -1312,6 +1322,7 @@ impl SocketFile {
         (bound_dev, sent): (u32, &SocketFlow),
         pmtudisc: i32,
         len: usize,
+        ip_options: &Option<HeaderOptions>,
         connected: Option<(u32, u16)>,
         gso: bool,
     ) -> Result<u32, SockError> {
@@ -1321,7 +1332,8 @@ impl SocketFile {
             return Err(SockError::NetUnreach);
         };
         let mtu = narf_net::ip_output::fragsize(pmtudisc, dev_mtu);
-        let length = narf_net::pkt_udp::UDP_HDR_LEN + len;
+        let optlen = ip_options.as_ref().map_or(0, |(options, _)| options.len());
+        let length = narf_net::pkt_udp::UDP_HDR_LEN + len + optlen;
         let checked = if gso {
             narf_net::ip_output::append_check_gso(mtu, length)
         } else {
@@ -1335,7 +1347,7 @@ impl SocketFile {
                     errno::EMSGSIZE as u32,
                     dest.0,
                     connected.map_or(0, |c| c.1),
-                    info,
+                    info - optlen as u32,
                 );
                 Err(SockError::MsgSize)
             }
@@ -1349,7 +1361,7 @@ impl SocketFile {
     /// out lo comes back in through lo whatever the flag says (the lo route
     /// outputs through plain `ip_output`).
     ///
-    /// `send.oif` and `send.source` are the send's IP_PKTINFO
+    /// `send.ipc.oif` and `send.ipc.source` are the send's IP_PKTINFO
     /// `ipi_ifindex` and `ipi_spec_dst`: `udp_sendmsg` takes `mc_index` only
     /// when `ipc.oif` is 0, and `mc_addr` only when no source was given.
     /// avahi names every mDNS packet's interface this way and never sets
@@ -1358,6 +1370,7 @@ impl SocketFile {
         self: &Arc<Self>,
         buf: &[u8],
         send: Inet4Send,
+        ip_options: Option<HeaderOptions>,
         gso_size: u16,
         edt_ns: u64,
     ) -> SocketOpResult {
@@ -1366,12 +1379,10 @@ impl SocketFile {
             local: (local_addr, local_port),
             dest,
             connected,
-            oif: cmsg_oif,
-            source: src_override,
-            header,
+            ipc,
         } = send;
-        let header = header.unwrap_or_default();
-        let (egress, mc_loop, mc_ttl, ip_tos, ip_pmtudisc, no_check, priority) = {
+        let (cmsg_oif, src_override) = (ipc.oif, ipc.source);
+        let (egress, mc_loop, mc_ttl, ip_tos, ip_pmtudisc, no_check, priority, mark) = {
             let o = self.options.lock();
             (
                 if cmsg_oif != 0 {
@@ -1380,14 +1391,15 @@ impl SocketFile {
                     super::sockopt::mc_egress_v4(ns, &o, dest.0)
                 },
                 o.ext.ip_mc_loop,
-                header.ttl.map_or(o.ip_multicast_ttl, u32::from),
-                header.tos.map_or(o.ip_tos, u32::from),
+                ipc.ttl.map_or(o.ip_multicast_ttl, u32::from),
+                ipc.tos.map_or(o.ip_tos, u32::from),
                 o.ext.ip_pmtudisc,
                 o.ext.no_check,
                 o.ext.priority,
+                ipc.mark.unwrap_or(o.ext.mark),
             )
         };
-        let priority = self.send_priority4(header, priority);
+        let priority = self.send_priority4(ipc.tos, priority);
         let Some(egress) = egress else {
             return SocketOpResult::Err(SockError::NetUnreach);
         };
@@ -1398,6 +1410,7 @@ impl SocketFile {
             (egress, &SocketFlow::default()),
             ip_pmtudisc,
             buf.len(),
+            &ip_options,
             connected,
             gso_size != 0,
         ) {
@@ -1487,8 +1500,9 @@ impl SocketFile {
             priority,
             tstamp,
             edt_ns,
-            mark: self.options.lock().ext.mark,
+            mark,
             uid: self.sk_uid,
+            ip_options,
             ..Default::default()
         };
         let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);

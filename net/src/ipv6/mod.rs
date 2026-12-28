@@ -19,6 +19,7 @@
 //! - `mld`    — MLDv2 report builder (skeleton).
 //! - `exception` — per-destination path MTUs and redirects, bounded.
 //! - `timer`  — what retransmits, expires and collects the state above.
+//! - `tx_headers` — the flow label and the extension headers of a send.
 
 pub mod addrs;
 pub mod dhcpv6;
@@ -29,3 +30,4 @@ pub mod ndp;
 pub mod route;
 pub mod slaac;
 pub(crate) mod timer;
+pub mod tx_headers;

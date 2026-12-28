@@ -3796,7 +3796,9 @@ fn smoke_v6_netfilter_hooks_see_every_packet() -> TestResult {
     let answers = || {
         let _ = drain_v6();
         ipv6_stack::rx_frame(IFACE, &request[ETH_HDR_LEN..]);
-        let local = ipv6_stack::udp_passes_loopback(0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, b"x");
+        let plain = crate::ipv6::tx_headers::TxHeaders::default();
+        let local =
+            ipv6_stack::udp_passes_loopback(0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, &plain, b"x");
         (drain_v6().len(), local)
     };
     let refused = Err(ipv6_stack::Udp6SendError::NotPermitted);

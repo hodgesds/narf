@@ -65,6 +65,7 @@ mod optmem;
 mod queue_limit_tests;
 mod rtnl_net;
 mod scm;
+mod send_ctl;
 mod send_room;
 mod sockmap;
 #[cfg(feature = "kernel-test")]
@@ -92,6 +93,7 @@ pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
 };
 pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
+pub(crate) use send_ctl::SendIpCmsg;
 pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
 pub use sockopt::{timeo_ns, SockOptExt};
 use tcp_port::TcpAddr;
@@ -1331,87 +1333,6 @@ impl ExtSockError6 {
     }
 }
 
-/// The output device and source address an `IP_PKTINFO` / `IPV6_PKTINFO`
-/// send control message (`sendmsg`) names. QUIC uses the address to pin a
-/// reply's source to the one the peer saw; avahi names each mDNS packet's
-/// interface with the ifindex. `addr` holds an IPv4 `ipi_spec_dst` in its
-/// first 4 bytes, or a full IPv6 `ipi6_addr`; zero means no override.
-/// `ifindex` is `ipi_ifindex` / `ipi6_ifindex`, which `ip_cmsg_send` and
-/// `ip6_datagram_send_ctl` make the flow's output device (`ipc->oif`,
-/// `fl6->flowi6_oif`) when it is not 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SendPktInfo {
-    pub v6: bool,
-    pub addr: [u8; 16],
-    pub ifindex: u32,
-}
-
-impl SendPktInfo {
-    /// The IPv4 source override (`ipi_spec_dst`), host order, if one was
-    /// given.
-    pub(crate) fn src_v4(&self) -> Option<u32> {
-        let a = u32::from_be_bytes([self.addr[0], self.addr[1], self.addr[2], self.addr[3]]);
-        (!self.v6 && a != 0).then_some(a)
-    }
-
-    /// The IPv6 source override (`ipi6_addr`), if one was given.
-    pub(crate) fn src_v6(&self) -> Option<[u8; 16]> {
-        (self.v6 && self.addr != [0; 16]).then_some(self.addr)
-    }
-}
-
-/// The TTL and the TOS that IP_TTL and IP_TOS give one datagram over IPv4
-/// (`ipc->ttl`, `ipc->tos`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SendIpHeader {
-    pub ttl: Option<u8>,
-    pub tos: Option<u8>,
-}
-
-impl SendIpHeader {
-    /// `ip_cmsg_send`: this and what the SOL_IP message `kind` says by `data`,
-    /// or why it is refused.
-    pub(crate) fn with(mut self, kind: i32, data: &[u8]) -> Result<Self, SockError> {
-        const IP_TOS: i32 = 1;
-        const IP_TTL: i32 = 2;
-        const IP_RETOPTS: i32 = 7;
-        const IP_PKTINFO: i32 = 8;
-        const IP_PROTOCOL: i32 = 52;
-        let int = <[u8; 4]>::try_from(data).ok().map(i32::from_ne_bytes);
-        let int8 = |value: i32| u8::try_from(value).ok();
-        match (kind, data) {
-            (IP_TTL, _) => {
-                let ttl = int.and_then(int8).filter(|ttl| *ttl != 0);
-                self.ttl = Some(ttl.ok_or(SockError::InvalidArg)?);
-            }
-            (IP_TOS, [tos]) => self.tos = Some(*tos),
-            (IP_TOS, _) => self.tos = Some(int.and_then(int8).ok_or(SockError::InvalidArg)?),
-            (IP_PKTINFO, _) if data.len() == 12 => {}
-            // IP options, and the protocol of a raw socket.
-            (IP_RETOPTS | IP_PROTOCOL, _) => {}
-            _ => return Err(SockError::InvalidArg),
-        }
-        Ok(self)
-    }
-}
-
-/// The SOL_IP and SOL_IPV6 control messages of one sendmsg(2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SendIpCmsg {
-    pub pktinfo: Option<SendPktInfo>,
-    /// For a datagram over IPv4 alone, also where one of them is refused.
-    pub header: Result<SendIpHeader, SockError>,
-}
-
-impl Default for SendIpCmsg {
-    fn default() -> Self {
-        Self {
-            pktinfo: None,
-            header: Ok(SendIpHeader::default()),
-        }
-    }
-}
-
 // ── SocketFile (FileOps impl, lives in fd table) ────────────────
 
 pub struct SocketFile {
@@ -1903,6 +1824,7 @@ impl SockOptions {
             hop_limit: u8::try_from(self.ipv6_unicast_hops).ok(),
             tclass: self.ext.ipv6_tclass as u8,
             min_hop_limit: self.ext.ipv6_minhopcount as u8,
+            flow_label: self.ext.ipv6_flow_label,
         }
     }
 
@@ -4524,6 +4446,12 @@ impl SocketFile {
         self.inet_err_ancillary
             .lock()
             .remove(&crate::handlers::current_task_id())
+    }
+
+    /// Whether the sends of this socket look at control messages at `SOL_IP` and
+    /// `SOL_IPV6`: datagram, raw and ping sockets.
+    pub(crate) fn takes_ip_cmsg(&self) -> bool {
+        matches!(self.domain, AF_INET | AF_INET6) && matches!(self.kind, SOCK_DGRAM | SOCK_RAW)
     }
 
     /// Stash the `SOL_IP` and `SOL_IPV6` control messages of this task's
@@ -11425,6 +11353,7 @@ impl SocketFile {
                 // `ping_sendmsg` accepts an ICMP Echo Request including its
                 // eight-byte header. The kernel owns the checksum and echo
                 // identifier; userspace supplies the sequence and payload.
+                let cmsg = self.take_send_ip_cmsg();
                 if buf.len() < 8 || buf[0] != narf_net::pkt::ICMP_ECHO_REQUEST || buf[1] != 0 {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
@@ -11445,6 +11374,14 @@ impl SocketFile {
                     Some(target) => target,
                     None => return SocketOpResult::Err(SockError::DestAddrReq),
                 };
+                let ipc = match self.ip_cmsg_send(&cmsg) {
+                    Ok(ipc) => ipc,
+                    Err(e) => return SocketOpResult::Err(e),
+                };
+                let (target, ip_options) = match ipc.route_to(target) {
+                    Ok(route) => route,
+                    Err(e) => return SocketOpResult::Err(e),
+                };
                 if target == u32::MAX && !self.options.lock().broadcast {
                     return SocketOpResult::Err(SockError::Access);
                 }
@@ -11463,30 +11400,19 @@ impl SocketFile {
                 // A connected ping socket numbers its datagrams from
                 // `inet_id` (`ip_select_ident_segs` keys on `inet_daddr`).
                 let connected = self.icmp_echo.lock().peer.is_some();
-                // `ping_v4_sendmsg`: `ipc.sockc.priority` (`sk_priority` or
-                // the `SO_PRIORITY` cmsg), taken before the options lock.
-                let priority = self.send_priority();
-                // `ping_v4_sendmsg`: `ipc.oif = sk_bound_dev_if`, else
-                // IP_UNICAST_IF; the source is the bound address.
                 // `ip_setup_cork` → `sock_tx_timestamp` with the send's
                 // `sockc`, and the key `__ip_append_data` takes.
                 let sockc = self.send_sockc();
                 let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
-                let opts = {
-                    let o = self.options.lock();
+                let bound = {
                     let state = self.icmp_echo.lock();
-                    narf_net::icmp_sock::EchoSendOpts {
-                        src: (state.bound && state.local_addr != 0)
-                            .then(|| state.local_addr.to_be_bytes()),
-                        oif: if o.bindtodevice_index != 0 {
-                            o.bindtodevice_index
-                        } else {
-                            o.ext.ip_uc_index
-                        },
-                        priority,
-                        route_by: self.route_by(&o),
+                    if state.bound {
+                        state.local_addr
+                    } else {
+                        0
                     }
                 };
+                let opts = self.raw_send_opts(&ipc, bound, target, ip_options);
                 let sent = narf_net::icmp_sock::icmp_echo_send_tstamped(
                     &echo,
                     target.to_be_bytes(),
@@ -11830,6 +11756,7 @@ impl SocketFile {
                     Ok(parsed) => parsed,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                self.note_flow_label(&addr);
                 let mut state = self.state.lock();
                 if let SocketState::Inet6Raw { peer, .. } = &mut *state {
                     *peer = Some((ip, port));
@@ -11839,6 +11766,8 @@ impl SocketFile {
                 }
             }
             SocketOp::Send { buf, flags, addr } => {
+                let cmsg = self.take_send_ip_cmsg();
+                let flowinfo = self.flowinfo_to(addr.as_ref());
                 if buf.len() > 0xFFFF {
                     return SocketOpResult::Err(SockError::MsgSize);
                 }
@@ -11886,13 +11815,31 @@ impl SocketFile {
                         _ => return SocketOpResult::Err(SockError::InvalidArg),
                     }
                 };
+                let oif = self.oif6(dest.2);
+                let ipc = match self.ip6_datagram_send_ctl(&cmsg, oif, flowinfo) {
+                    Ok(ipc) => ipc,
+                    Err(e) => return SocketOpResult::Err(e),
+                };
+                let mut options = self.options.lock().clone();
+                ipc.apply(&mut options);
+                let local_addr = ipc.source.unwrap_or(local_addr);
+                let first_hop = ipc.headers.first_hop(&dest.0);
+                let multicast = sockopt::is_multicast_v6(&first_hop);
                 const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                if first_hop == LOOPBACK_V6 && first_hop != dest.0 {
+                    // `ipv6_rthdr_rcv`: this host does not send on what came
+                    // through `lo`.
+                    return SocketOpResult::Ok(buf.len() as u64);
+                }
                 if dest.0 == LOOPBACK_V6 {
+                    let hop_limit = u8::try_from(options.ipv6_unicast_hops).unwrap_or(64);
+                    let fields = (hop_limit, options.ext.ipv6_tclass as u8);
                     match narf_net::ipv6_stack::raw_passes_loopback(
                         self.net_ns_id(),
                         LOOPBACK_V6,
                         protocol as u8,
-                        64,
+                        fields,
+                        &ipc.headers,
                         buf,
                     ) {
                         Ok(true) => {}
@@ -11913,18 +11860,19 @@ impl SocketFile {
                             buf,
                         );
                     }
-                    return self.deliver_icmp6_loopback(buf, dest);
+                    return self.deliver_icmp6_loopback(buf, dest, fields);
                 }
                 if protocol == IPPROTO_ICMPV6 {
                     let net_ns_id = self.net_ns_id();
-                    let options = self.options.lock().clone();
-                    let iface_name = if dest.2 != 0 {
-                        sockopt::ifindex_name(net_ns_id, dest.2)
-                    } else if options.bindtodevice_index != 0 {
-                        sockopt::ifindex_name(net_ns_id, options.bindtodevice_index)
+                    let last_oif = if multicast {
+                        options.ext.ipv6_mcast_oif
                     } else {
-                        None
+                        options.ext.ipv6_ucast_oif
                     };
+                    let iface_name = [ipc.oif, last_oif]
+                        .into_iter()
+                        .find(|dev| *dev != 0)
+                        .and_then(|dev| sockopt::ifindex_name(net_ns_id, dev));
                     // `rawv6_sendmsg`.
                     let flow = narf_net::ipv6::route::Flow6 {
                         by: self.route_by6(&options),
@@ -11935,9 +11883,10 @@ impl SocketFile {
                     let (iface_name, nexthop) = match iface_name {
                         Some(name) => (name, None),
                         None => {
-                            match narf_net::ipv6::route::find_in(net_ns_id, &dest.0, None, &flow) {
+                            match narf_net::ipv6::route::find_in(net_ns_id, &first_hop, None, &flow)
+                            {
                                 Ok(narf_net::ipv6::route::NextHop::Direct(iface)) => {
-                                    (iface, Some(dest.0))
+                                    (iface, Some(first_hop))
                                 }
                                 Ok(narf_net::ipv6::route::NextHop::Gateway { iface, gateway }) => {
                                     (iface, Some(gateway))
@@ -11968,14 +11917,18 @@ impl SocketFile {
                         narf_net::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &dest.0)
                             .unwrap_or([0u8; 16])
                     };
-                    let hop_limit = if !buf.is_empty() && (133..=137).contains(&buf[0]) {
+                    let hop_limit = if let Some(named) = ipc.hop_limit {
+                        named
+                    } else if !buf.is_empty() && (133..=137).contains(&buf[0]) {
                         255
+                    } else if multicast {
+                        options.ext.ipv6_mcast_hops as u8
                     } else if options.ipv6_unicast_hops >= 0 {
                         options.ipv6_unicast_hops as u8
                     } else {
                         64
                     };
-                    match narf_net::ipv6_stack::send_icmp6_prio_in(
+                    match narf_net::ipv6_stack::send_icmp6_headers_in(
                         net_ns_id,
                         &iface_name,
                         source,
@@ -11993,6 +11946,7 @@ impl SocketFile {
                             by: flow.by,
                             nexthop,
                         },
+                        &ipc.headers,
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
                             SocketOpResult::Ok(buf.len() as u64)
@@ -12083,7 +12037,12 @@ impl SocketFile {
         }
     }
 
-    fn deliver_icmp6_loopback(&self, buf: &[u8], dest: ([u8; 16], u16, u32)) -> SocketOpResult {
+    fn deliver_icmp6_loopback(
+        &self,
+        buf: &[u8],
+        dest: ([u8; 16], u16, u32),
+        (hop_limit, traffic_class): (u8, u8),
+    ) -> SocketOpResult {
         let limit = self.options.lock().rcvbuf as usize;
         let mut state = self.state.lock();
         if let SocketState::Inet6Raw {
@@ -12102,8 +12061,8 @@ impl SocketFile {
                 scope_id: dest.2,
                 ifindex: inet6_dgram::local_arrival_ifindex(self.net_ns_id(), &dest.0, dest.2),
                 destination: dest.0,
-                hop_limit: 64,
-                traffic_class: 0,
+                hop_limit: i32::from(hop_limit),
+                traffic_class,
                 payload: buf.to_vec(),
                 gso_size: 0,
                 tstamp_ns: rx_tstamp_now_ns(),
@@ -14426,6 +14385,7 @@ impl SocketFile {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                self.note_flow_label(&addr);
                 self.tcp_connect6(ip, port, scope_id)
             }
             SocketOp::Send {
