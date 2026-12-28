@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_bus::ProbeError;
+use narf_bus::{of_cpu, ProbeError};
 use narf_firmware::scmi::ScmiError;
 use narf_firmware_fdt as fdt;
 use narf_interrupts::dispatch::IrqStatus;
@@ -58,23 +58,24 @@ pub(crate) fn map(blob: &[u8], path: &str, least: u64) -> Result<Arc<dyn Registe
     Ok(Arc::new(Mmio { va: mapping.va() }))
 }
 
-/// The property `name` of the node at `path`, as cells.
-pub(crate) fn cells(blob: &[u8], path: &str, name: &str) -> Option<Vec<u32>> {
+/// The property `name` of the node at `path`.
+pub(crate) fn property(blob: &[u8], path: &str, name: &str) -> Option<Vec<u8>> {
     let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     let mut found = None;
     fdt::walk_nodes(blob, |node, props| {
-        if found.is_some() || !node.matches(&segments) {
-            return;
+        if found.is_none() && node.matches(&segments) {
+            found = of_cpu::prop(props, name).map(Vec::from);
         }
-        let value = props.into_iter().find(|(key, _)| *key == name);
-        found = value.map(|(_, value)| {
-            let words = value.chunks_exact(4);
-            words
-                .map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
-                .collect()
-        });
     });
     found
+}
+
+/// The property `name` of the node at `path`, as cells.
+pub(crate) fn cells(blob: &[u8], path: &str, name: &str) -> Option<Vec<u32>> {
+    let value = property(blob, path, name)?;
+    let words = value.chunks_exact(4);
+    let cell = |word: &[u8]| u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    Some(words.map(cell).collect())
 }
 
 /// The one value of the property `name`.

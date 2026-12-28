@@ -22,6 +22,7 @@
 //! share a table, and the table.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::of_cpu;
@@ -129,7 +130,7 @@ pub struct CpuGroup {
     pub cpu: u32,
     pub path: String,
     pub cpus: CpuMask,
-    pub table: OppTable,
+    pub table: Arc<OppTable>,
     /// `dynamic-power-coefficient`.
     pub coefficient: Option<u32>,
 }

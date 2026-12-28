@@ -85,6 +85,9 @@ pub mod bcm2835_mbox;
 pub mod bcm2835_pwm;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;
+/// cpufreq for CPUs with a clock, a voltage and operating points in the devicetree,
+/// and for the Raspberry Pi.
+pub mod cpufreq_dt;
 #[cfg(target_arch = "x86_64")]
 mod creator;
 /// EC uses x86 I/O ports (`narf_arch::x86_64::io_port`); not present
@@ -411,6 +414,11 @@ pub fn register_initcalls() {
     // find the provider registered.
     #[cfg(not(feature = "bcm2835-aux-clk-module-only"))]
     bcm2835_aux_clk::register_dt_driver();
+    // cpufreq-dt: after the walks of Stage::Device, which bring the
+    // clocks and regulators of the CPUs, and before `narf-power` gives
+    // the CPUs their policies.
+    #[cfg(target_arch = "aarch64")]
+    narf_init::register(Stage::Late, "cpufreq-dt", cpufreq_dt::init);
     // bcm2835-dma: claim the DMA engine node on DT boards
     // (Pi 4); binds nothing where absent. Consumers claim
     // channels through `bcm2835_dma::engine()`.

@@ -365,12 +365,12 @@ impl PerfDomain {
 
 /// `of_cpu_node_to_id`, by the packed MPIDR affinity.
 #[cfg(target_arch = "aarch64")]
-pub(super) fn logical_cpu(affinity: u32) -> Option<u32> {
+pub(crate) fn logical_cpu(affinity: u32) -> Option<u32> {
     let of = narf_arch::aarch64::cpu::mpidr_aff_of;
     (0..narf_lib::smp::cpu_count()).find(|&cpu| of(cpu) == Some(affinity))
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-pub(super) fn logical_cpu(_affinity: u32) -> Option<u32> {
+pub(crate) fn logical_cpu(_affinity: u32) -> Option<u32> {
     None
 }
