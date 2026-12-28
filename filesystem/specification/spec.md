@@ -3177,6 +3177,8 @@ CPU sysfs exposes the online logical CPU list and, for each CPU, its
 package-relative core ID, physical package ID and sibling masks in Linux
 hexadecimal and CPU-list formats. `thread_siblings` aliases `core_cpus`;
 `core_siblings` aliases `package_cpus`. Both include online members only.
+A CPU that can be taken offline has a writable `online` (scheduler §3.5), and a
+CPU that cannot, such as the boot CPU, has none.
 On x86 with extended CPUID topology and a complete MADT logical CPU map,
 socket, die and SMT membership follow the hardware APIC address layout.
 `die_id` is the system-wide APIC die ID. `die_cpus` and `die_cpus_list`
@@ -3267,7 +3269,7 @@ arm64 it is `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to
 1024, or with ACPI the highest performance in the CPUs' `_CPC`, scaled alike.
 `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
 registers the CPU recorded, by the first of which perf finds its event tables;
-`smidr_el1` is absent. The global `cpufreq/` exists with no driver.
+`regs/` is there while the CPU is online, and `smidr_el1` is absent. The global `cpufreq/` exists with no driver.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
