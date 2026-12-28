@@ -32,6 +32,7 @@ use core::fmt::Write;
 use narf_console::Writer;
 
 use narf_memory::alloc_pages_on;
+use narf_scheduler::cpu_lifecycle::{set_physical_hooks, HotPlugError, PhysicalHooks};
 
 /// Where the AP trampoline lives at runtime. SIPI vector = 0x08
 /// → linear address 0x8000.
@@ -659,14 +660,14 @@ pub unsafe fn start_aps() -> u32 {
         }
     }
     // Hibernation and CPU hotplug stop APs and start them again through these.
-    narf_scheduler::cpu_lifecycle::set_physical_hooks(
-        narf_scheduler::cpu_lifecycle::PhysicalHooks {
-            stop: stop_ap,
-            restart: restart_ap,
-            dying: ap_dying,
-            starting: ap_starting,
-        },
-    );
+    set_physical_hooks(PhysicalHooks {
+        disable: |_| Ok(()),
+        die: None,
+        stop: stop_ap,
+        restart: restart_ap,
+        dying: ap_dying,
+        starting: ap_starting,
+    });
     started
 }
 
@@ -690,18 +691,15 @@ fn viable_aps(limit: u32) -> impl Iterator<Item = (u32, u32)> {
     })
 }
 
-/// INIT a parked AP: it stops wherever its park left it and waits for a
-/// SIPI, the state firmware left it in. Linux takes the same route for the
-/// non-boot CPUs around a hibernation restore. The AP is marked offline,
-/// so TLB shootdowns and IPIs stop waiting on it.
+/// INIT an AP: it stops wherever it is and waits for a SIPI, the state
+/// firmware left it in. Linux takes the same route for the non-boot CPUs
+/// around a hibernation restore.
 ///
 /// # Safety
-/// `logical` is an AP parked between polls (`cpu_lifecycle::cpu_park`),
-/// holding no lock and running no task.
+/// `logical` is an AP that is offline and between two polls, holding no lock
+/// and running no task.
 unsafe fn stop_ap(logical: u32) {
     let apic = narf_acpi::apic_id_of_cpu(logical as usize).unwrap_or(logical);
-    narf_lib::smp::mark_offline(logical);
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: a valid APIC id; INIT resets only that core.
     unsafe { narf_interrupts::x86_64::apic::send_init_ipi(apic) };
     delay_us(10_000);
@@ -728,7 +726,7 @@ fn ap_starting(logical: u32) {
 /// # Safety
 /// `logical` was stopped by [`stop_ap`], in this kernel or in the one an
 /// image was taken from; its `AP_STACKS` slot still holds its stack.
-unsafe fn restart_ap(logical: u32) -> bool {
+unsafe fn restart_ap(logical: u32) -> Result<(), HotPlugError> {
     let apic = narf_acpi::apic_id_of_cpu(logical as usize).unwrap_or(logical);
     // SAFETY: the caller's contract; the trampoline page is reserved for it.
     unsafe { install_trampoline() };
@@ -759,7 +757,10 @@ unsafe fn restart_ap(logical: u32) -> bool {
         // SAFETY: no CPU is in the trampoline.
         unsafe { narf_memory::mmu::unmap_ap_trampoline_window(pml4) };
     }
-    online
+    match online {
+        true => Ok(()),
+        false => Err(HotPlugError::DidNotStart),
+    }
 }
 
 /// Crude TSC-based microsecond delay. Enough for the SIPI timing

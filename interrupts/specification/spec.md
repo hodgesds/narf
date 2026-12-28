@@ -361,7 +361,13 @@ pub mod its_fw;   // FDT / MADT / IORT parsing, RID → DeviceID
 // GIC SPIs (aarch64, GICv2 + GICv3): devicetree platform devices
 // (Qualcomm SoCs).
 #[cfg(target_arch = "aarch64")]
+pub fn gic::activate_spi(intid: u32, trigger: gic::SpiTrigger, enable: bool)
+    -> Result<(), gic::SpiError>;            // a device's: the core places and moves it
+#[cfg(target_arch = "aarch64")]
 pub fn gic::configure_spi(intid: u32, trigger: gic::SpiTrigger) -> Result<(), gic::SpiError>;
+                                             // one that belongs to the calling CPU
+#[cfg(target_arch = "aarch64")]
+pub fn gic::spi_cpu(intid: u32) -> Option<usize>; // where the distributor sends it
 #[cfg(target_arch = "aarch64")]
 pub fn gic::{mask_spi, unmask_spi, pend_spi}(intid: u32) -> Result<(), gic::SpiError>;
 #[cfg(target_arch = "aarch64")]
@@ -369,7 +375,9 @@ pub fn gic::spi_limit() -> u32;              // 32 * (ITLinesNumber + 1), <= 102
 #[cfg(target_arch = "aarch64")]
 pub const fn gic::spi_vector(intid: u32) -> u8; // intid & 0xFF (the trap's dispatch slot)
 pub enum gic::SpiTrigger { Level, Edge }
-pub enum gic::SpiError { OutOfRange(u32) }
+pub enum gic::SpiError { OutOfRange(u32), NoTarget(u32) }
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn gic::cpu_dying();              // on a CPU about to go off: timer, PMU, SGIs
 
 pub fn vector::reserve(vector: u8) -> Result<(), VectorError>; // claim one fixed slot
 pub fn vector::alloc() -> Result<u8, VectorError>;
@@ -385,7 +393,8 @@ pub fn vector::free(vector: u8) -> Result<(), VectorError>;
 /// chose (irq_setup_affinity: IRQD_AFFINITY_SET mask with an online CPU,
 /// else irq_default_affinity; ∩ online; narrowed to the node; x86
 /// matrix_find_best_cpu with the assign_irq_vector_any_locked fallbacks /
-/// ITS least-loaded; managed: matrix_find_best_cpu_managed within its mask,
+/// ITS least-loaded / GIC SPI the first; managed:
+/// matrix_find_best_cpu_managed within its mask,
 /// IRQ_STARTUP_ABORT → masked "managed shutdown" without an online CPU).
 pub struct affinity::IrqAffinityDesc { pub mask: CpuMask, pub is_managed: bool }
 pub enum affinity::AffinityError { NoVector, NotSettable, NoOnlineCpu, Chip, NoSpace }
@@ -435,7 +444,8 @@ pub fn affinity::irq_default_affinity() -> CpuMask;
 pub fn affinity::set_irq_default_affinity(mask: &CpuMask) -> Result<(), AffinityError>;
 /// irq_can_set_affinity_usr: settable and not managed (/proc 0644 vs 0444, -EPERM).
 pub fn affinity::irq_can_set_affinity_usr(vector: u8) -> bool;
-/// CPU hotplug (kernel/irq/cpuhotplug.c), called by power/ hibernation
+/// CPU hotplug (kernel/irq/cpuhotplug.c), called by the architecture's
+/// `PhysicalHooks` and by power/ hibernation
 /// around stopping / restarting a secondary CPU: migrate_one_irq for every
 /// vector on `cpu` (managed with no online CPU left → masked shutdown), and
 /// irq_restore_affinity_of_irq for managed vectors of a returning CPU.
@@ -497,8 +507,10 @@ CPU is online and in the mask, else `irq_matrix_alloc` /
 `matrix_find_best_cpu` picks the CPU with the most free vectors (lowest on a
 tie, `-ENOSPC` when none has one); aarch64 `its_set_affinity` uncounts the
 event and picks the least-loaded CPU (`cpumask_pick_least_loaded`, lowest on
-a tie), moving only when that differs. The chip moves the vector there under
-the descriptor lock, `-EIO` if it cannot, and the mask becomes the affinity. `irq_set_affinity_and_hint` (and the deprecated
+a tie), moving only when that differs. An SPI goes to the first CPU of the mask
+that is online and counts in no matrix (`gic_set_affinity`). The chip moves the
+vector there under the descriptor lock, `-EIO` if it cannot, and the mask becomes
+the affinity. `irq_set_affinity_and_hint` (and the deprecated
 `irq_set_affinity_hint`) records the hint and applies a non-`None` mask,
 ignoring its result as `__irq_apply_affinity_hint` does. `vector::free`
 drops the descriptor (hint, affinity, chip). The MSI-X chip
@@ -506,7 +518,9 @@ drops the descriptor (hint, affinity, chip). The MSI-X chip
 (entry masked around the write) and issues ITS `MOVI` + `SYNC` on aarch64;
 the first move to an AP brings that CPU's redistributor up for LPIs (shared
 property table, own pending table) and maps collection `cpu` to it (MAPC,
-INVALL, SYNC). User space drives it through `/proc/irq/<n>/smp_affinity{,_list}`
+INVALL, SYNC). A CPU that was off and starts again has that collection mapped
+once more, and its redistributor kept the tables (`its_cpu_init`). User space
+drives it through `/proc/irq/<n>/smp_affinity{,_list}`
 (`filesystem/` §3.16): a vector's directory comes with its allocation
 (Linux creates it at `__setup_irq`, but NARF drivers wait on vectors without
 an `irqaction`) and goes at `vector::free`, which also restores
@@ -571,14 +585,19 @@ level, ..)` binds an edge or level SPI (a masked edge SPI stays pending);
 IOAPIC GSI with the firmware's polarity (`bind_spi` / `bind_exclusive` keep
 level / active-low).
 
-SPI contract (aarch64). `configure_spi` disables the INTID, clears its
-pending state, sets priority 0xA0, programs `GICD_ICFGR` (edge/level),
-routes it to the calling CPU and enables it; INTIDs outside
-`32..spi_limit()` are refused (`spi_limit` is `GICD_TYPER.ITLinesNumber`
-on both versions). GICv3 routes with `GICD_IROUTER` = the caller's
-affinity (IRM = 0) and puts the INTID in Group 1 NS; GICv2 writes the
-caller's CPU-interface bit into `GICD_ITARGETSR` and leaves the group as
-firmware configured it (Linux `irq-gic.c` behaviour). The API is identical
+SPI contract (aarch64). `activate_spi` binds a device's SPI through the
+interrupt core (`irq_startup`), which chooses its CPU: it disables the INTID,
+clears its pending state, sets priority 0xA0, programs `GICD_ICFGR`
+(edge/level), routes it and, unless it is to stay masked, enables it. INTIDs
+outside `32..spi_limit()` are refused (`spi_limit` is
+`GICD_TYPER.ITLinesNumber` on both versions). GICv3 routes with `GICD_IROUTER`
+= the CPU's affinity (IRM = 0) and puts the INTID in Group 1 NS; GICv2 writes
+the CPU's interface bit into `GICD_ITARGETSR` and leaves the group as
+firmware configured it (Linux `irq-gic.c` behaviour). To move one,
+`gic_set_affinity` disables it, waits for the distributor to have done so
+(`GICD_CTLR.RWP`), and enables it again if it was; a lock keeps a mask from an
+interrupt handler out of that. `configure_spi` does the same for good for the
+calling CPU, for a PMU's SPI, which no hotplug moves. The API is identical
 on both backends. The trap dispatches SPIs on
 `intid & 0xFF`, so a driver binding a fixed SPI first claims that slot
 with `vector::reserve` (refused with `Exhausted` when an MSI/LPI or
@@ -670,7 +689,7 @@ CPU in `interrupt-affinity`. A node with several PPIs, with PPIs and SPIs, or
 with two SPIs for one CPU registers nothing. A PMU whose node has no interrupt
 counts and cannot sample; no default is assumed. Every CPU resets its PMU in
 its GIC initialisation and then enables its interrupt (`arm_perf_starting_cpu`),
-level-triggered. perf installs one handler per interrupt number, once.
+level-triggered, and one that goes off disables it (`arm_perf_teardown_cpu`). perf installs one handler per interrupt number, once.
 
 **Oneshot level INTx** (`oneshot::Line`, x86_64). For a device whose
 interrupt source only its owning task can clear (Linux
@@ -690,7 +709,7 @@ handlers would stall them). On aarch64, `unsafe Line::bind_spi(intid, name,
 notify)` is the GIC backend: SPI INTIDs below 256 only (dispatch slots are
 `INTID & 0xff`), a reserved slot refuses with `Error::Shared`, the SPI is
 configured level-triggered and masked before the handler is installed, and
-the hard half masks it with ICENABLER (lock-free). EOI also deactivates
+the hard half masks it with ICENABLER. EOI also deactivates
 (EOImode 0), so a level SPI masked before EOI stays pending and is delivered
 on unmask. Each constructor returns `Error::Unsupported` on the other
 architecture.

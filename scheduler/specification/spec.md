@@ -2441,17 +2441,19 @@ pub fn register_step(step: Step);
 
 - `cpu_down` unplugs a CPU from the running system and `cpu_up` starts it again:
   a write to `/sys/devices/system/cpu/cpu<N>/online` (`power/src/cpu_online.rs`).
-  The boot CPU stays, as does every CPU of a machine whose architecture installed
-  no `PhysicalHooks` (`hotpluggable`). `Busy` means that a realtime reservation is
-  bound to the CPU, that every other CPU is isolated, that the other CPUs have too
-  little bandwidth for the deadline tasks (`dl_bw_deactivate`), or that the CPU's
-  executor stayed in one poll for 2 s; then the CPU goes on as before.
+  The boot CPU stays, as does every CPU that the architecture cannot stop
+  (`hotpluggable`, `PhysicalHooks::disable`). `Busy` means that a realtime
+  reservation is bound to the CPU, that every other CPU is isolated, that the
+  other CPUs have too little bandwidth for the deadline tasks
+  (`dl_bw_deactivate`), or that the CPU's executor stayed in one poll for 2 s;
+  then the CPU goes on as before.
 - The order is Linux's. The steps' `offline` runs while the CPU still runs tasks
   (cpufreq). The caller leaves the CPU, whose executor then stops between two
   polls. Its tasks move, its device interrupts move (`PhysicalHooks::dying`), and
   it leaves the online CPUs. After a grace period of RCU nobody waits for it for a
   call or a TLB flush any more. It gives back its slab magazines, masks its
-  interrupts for good and says so (`cpuhp_report_idle_dead`); it is stopped, its
+  interrupts for good and says so (`cpuhp_report_idle_dead`, for which the caller
+  waits up to 10 s); it turns itself off (`PhysicalHooks::die`) or is stopped, its
   timers and RCU callbacks go to the caller, and the page caches are drained. The
   steps' `dead` is last. `cpu_up` starts the CPU, takes its managed interrupts
   back and calls the steps' `online`.
@@ -2523,12 +2525,16 @@ control callback.
 pub fn cpu_park(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
 pub fn cpu_unpark(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
 pub struct PhysicalHooks {
-    pub stop: unsafe fn(u32), pub restart: unsafe fn(u32) -> bool,
+    pub disable: fn(u32) -> Result<(), HotPlugError>,  // op_cpu_disable: can it be stopped?
+    pub die: Option<fn(u32)>,                          // cpu_die: the CPU turns itself off
+    pub stop: unsafe fn(u32),                          // arch_cpuhp_cleanup_dead_cpu
+    pub restart: unsafe fn(u32) -> Result<(), HotPlugError>,  // __cpu_up
     pub dying: fn(u32), pub starting: fn(u32),         // cpu_down and cpu_up alone
 }
 pub fn set_physical_hooks(hooks: PhysicalHooks);       // installed by frame/ after start_aps
-pub unsafe fn stop_parked(id: CpuId) -> bool;          // x86_64: INIT, then smp::mark_offline
-pub unsafe fn restart_parked(id: CpuId) -> bool;       // x86_64: trampoline again, INIT-SIPI-SIPI
+pub fn can_stop(id: CpuId) -> bool;
+pub unsafe fn stop_parked(id: CpuId) -> bool;          // smp::mark_offline, die, stop
+pub unsafe fn restart_parked(id: CpuId) -> bool;
 ```
 
 This is hibernation's `freeze_secondary_cpus`, without a hot-unplug.
@@ -2541,11 +2547,24 @@ callback. The online mask is untouched.
 A CPU does the `deferred_wake` work that is left to it before it acknowledges
 (`smpcfd_dying_cpu`), and again when it is offline, but not in between, where
 it may be stopped. So a parked CPU holds no lock and runs no task.
-`stop_parked` INITs it there, and `restart_parked` starts it from the top.
+`stop_parked` takes it offline there and stops it as `cpu_down` does, and
+`restart_parked` starts it from the top.
 `run_forever` clears the park's idle marks (`CPU_HALTED`, the TLB-shootdown
 idle bit) on entry, and the restarted executor picks up its queue. A restart
-works in a restored hibernation image too: the trampoline is reinstalled
-first, because low memory may hold the boot kernel's copy.
+works in a restored hibernation image too: on x86_64 the trampoline is
+reinstalled first, because low memory may hold the boot kernel's copy, and on
+aarch64 the entry code is cleaned to memory, where a CPU without caches reads it.
+
+How a CPU stops and starts is up to the architecture. On x86_64 every CPU can:
+another one stops it with INIT and starts it with INIT-SIPI-SIPI. On aarch64
+(`frame/src/aarch64/cpu_hotplug.rs`) a CPU that PSCI started turns itself off with
+`CPU_OFF`, after it has disabled its timer, its PMU interrupt and its SGIs. The one
+that asked polls `AFFINITY_INFO` for up to 100 ms, and `CPU_ON` starts it, for
+which a CPU that is still on its way off gets another 5 s. The firmware's refusals
+are `HotPlugError::Denied` (`-EPERM`), `Unsupported` (`-EOPNOTSUPP`) and `Firmware`
+(`-EINVAL`); a CPU that does not come online in 5 s is `DidNotStart` (`-EIO`). A CPU
+that came out of a spin table cannot go back into it, and the one that a trusted OS
+is resident on may not go off, so these two stay.
 
 ### 3.6 Workqueues (`narf_scheduler::workqueue`, Linux `kernel/workqueue.c`)
 
@@ -3060,8 +3079,8 @@ parameters (`set_user_scheduling_lent`; "Inheritance" below).
 - `WFI` in idle, `SEV` to wake remote CPUs.
 - Topology discovery: `MPIDR_EL1` + ACPI PPTT / devicetree
   `cpu-map` nodes.
-- Hot-plug: PSCI `CPU_ON` / `CPU_OFF` where firmware supports it;
-  otherwise fall back to parked-with-SGI wake.
+- Hot-plug: PSCI `CPU_ON` / `CPU_OFF` for the CPUs that PSCI starts
+  (§3.5.1). A CPU that cannot be stopped is only parked for a system sleep.
 
 ## 6. Dependencies
 

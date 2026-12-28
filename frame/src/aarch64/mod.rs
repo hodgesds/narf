@@ -21,6 +21,7 @@ core::arch::global_asm!(
 );
 
 pub mod boot_stack;
+mod cpu_hotplug;
 pub mod psci;
 mod signal;
 pub mod smp;

@@ -10,6 +10,7 @@
 //! trap state and ends in the panic sequence.
 
 use core::fmt::Write;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use narf_arch::aarch64::sysreg;
 use narf_console::{TrapWriter, Writer};
@@ -1136,6 +1137,10 @@ const _: () = assert!(core::mem::offset_of!(PerCpuStacks, irq_entries) == 40);
 const _: () = assert!(core::mem::offset_of!(PerCpuStacks, irq_overflows) == 48);
 const _: () = assert!(IRQ_MAX_NESTING == 8);
 
+/// Each CPU's block, which outlasts the time that the CPU is off.
+static PERCPU_STACKS: [AtomicPtr<PerCpuStacks>; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; narf_lib::percpu::MAX_CPUS];
+
 /// This CPU's [`PerCpuStacks`], or `None` before
 /// [`init_percpu_stacks`] published it (`TPIDR_EL1` is zeroed by
 /// `init_traps` / the AP vector install, so the null check is
@@ -1225,8 +1230,30 @@ pub fn irq_stack_report() -> Option<IrqStackReport> {
 /// (logged) rather than failing bring-up: IRQ dispatch then keeps
 /// the old on-task-stack behaviour, and the overflow path hangs
 /// instead of reporting — both strictly no worse than not having
-/// the stack. Call exactly once per CPU.
+/// the stack. Call once whenever a CPU starts: one that was off gets
+/// the stacks back that it had.
 pub fn init_percpu_stacks() {
+    let slot = &PERCPU_STACKS[narf_lib::percpu::current_cpu()];
+    let mut stacks = slot.load(Ordering::Relaxed);
+    if stacks.is_null() {
+        stacks = new_percpu_stacks();
+        slot.store(stacks, Ordering::Relaxed);
+    }
+    // Publish last: before this write TPIDR_EL1 is zero and every
+    // entry path takes its no-stack fallback.
+    // SAFETY: TPIDR_EL1 is an EL1 software register no other NARF
+    // code writes; `stacks` is leaked for the life of the CPU.
+    unsafe {
+        core::arch::asm!(
+            "msr tpidr_el1, {p}",
+            p = in(reg) stacks as u64,
+            options(nomem, nostack)
+        );
+    }
+}
+
+/// The stacks of a CPU that starts for the first time, never freed.
+fn new_percpu_stacks() -> *mut PerCpuStacks {
     let stacks: &'static mut PerCpuStacks =
         alloc::boxed::Box::leak(alloc::boxed::Box::new(PerCpuStacks {
             overflow_top: 0,
@@ -1259,7 +1286,7 @@ pub fn init_percpu_stacks() {
             // Paint for the high-water scan: canary at the base
             // word, paint above it. The stack is not in use yet —
             // the shim cannot switch to it until TPIDR_EL1 is
-            // published below.
+            // published.
             // SAFETY: [base, top) is the fresh guarded stack just
             // allocated for this CPU and nothing else references it.
             unsafe {
@@ -1282,17 +1309,7 @@ pub fn init_percpu_stacks() {
             );
         }
     }
-    // Publish last: before this write TPIDR_EL1 is zero and every
-    // entry path takes its no-stack fallback.
-    // SAFETY: TPIDR_EL1 is an EL1 software register no other NARF
-    // code writes; `stacks` is leaked for the life of the CPU.
-    unsafe {
-        core::arch::asm!(
-            "msr tpidr_el1, {p}",
-            p = in(reg) stacks as *mut PerCpuStacks as u64,
-            options(nomem, nostack)
-        );
-    }
+    stacks
 }
 
 /// `vec.S` `__narf_kstack_overflow`: an exception was taken with SP below the

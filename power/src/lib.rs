@@ -100,7 +100,6 @@ pub mod watchdog;
 #[cfg(target_arch = "x86_64")]
 pub mod cppc;
 
-#[cfg(target_arch = "x86_64")]
 pub mod cpu_online;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
@@ -669,7 +668,6 @@ pub fn register_initcalls() {
         Err(_) => InitResult::Ok,
     });
     // /sys/devices/system/cpu/cpu<N>/online.
-    #[cfg(target_arch = "x86_64")]
     narf_init::register(
         Stage::Late,
         "cpu-hotplug-sysfs",

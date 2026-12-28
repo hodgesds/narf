@@ -3072,14 +3072,14 @@ narf.resume_offset=<block>` (4 KiB units), Linux's `resume=` and
 pub const DEFAULT_IMAGE_PATH: &str = "/hibernate.img";      // narf.hibernate_file= overrides
 pub fn policy() -> PolicyLevel;                              // narf.hibernate_policy=off, else Tpm
 pub fn available() -> bool;                                  // hibernation_available: arch restore + (TPM or off)
-pub enum HibernateError { AuthorityRevoked, Busy, SecondaryCpus(u32), NoTpm, ImageFile(..), Freeze(..),
+pub enum HibernateError { AuthorityRevoked, Busy, SecondaryCpus(u32), NoCpuHotplug, NoTpm, ImageFile(..), Freeze(..),
                           Devices, Snapshot(..), Arch(..), Seal(..) }
 pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError>;  // hibernate()
 pub enum ResumeSkip { NotConfigured, SecondaryCpus(u32), NoDevice(String), NoImage, Refused(..),
                       Payload(..), MemoryMapChanged, OffPolicyRefused, Stale, Arch(..), Devices, Store }
 pub fn software_resume() -> ResumeSkip;                      // a Stage::Late initcall
 // narf_power::hibernate::arch
-pub const SUPPORTED: bool;                                   // x86_64 today
+pub const SUPPORTED: bool;                                   // x86_64 and aarch64
 pub struct ArchRecord { pub entry: u64, pub page_table: u64 }  // in PayloadHeader::arch
 pub unsafe fn capture<R>(snapshot: impl FnOnce(ArchRecord) -> R) -> Result<Captured<R>, ArchError>;
 pub unsafe fn restore(record, ram, first_pb_phys, safe: &mut dyn SafeFrames) -> Result<Infallible, ArchError>;
@@ -3172,11 +3172,12 @@ After the devices freeze, no task begins a firmware method any more and those
 that run end (`narf_aml::sync::stop_evaluations`; `FirmwareBusy` if one does not
 within `pm_freeze_timeout`). Then each secondary CPU is parked between polls with
 its queue intact and stopped (`cpu_lifecycle::cpu_park`, `stop_parked`,
-scheduler §3.5.1). The image is written on the boot CPU alone. The
-restored image restarts the CPUs before its devices' restore callbacks;
-a failure restarts them before thawing. The resume stops the boot kernel's
-own secondary CPUs before the jump, so none of them runs code the image
-overwrites.
+scheduler §3.5.1). If one of them cannot be stopped, as an aarch64 CPU of a spin
+table, there is no hibernation (`NoCpuHotplug`, Linux `cpus_are_stuck_in_kernel`).
+The image is written on the boot CPU alone. The restored image restarts the CPUs
+before its devices' restore callbacks; a failure restarts them before thawing. The
+resume stops the boot kernel's own secondary CPUs before the jump, so none of them
+runs code the image overwrites.
 
 Every CPU leaves its perf counters before it loses them
 (`narf_lib::perf::cpu_down`): the boot CPU in the syscore phase of S3 and
@@ -3185,9 +3186,6 @@ before it stops. `cpu_up` puts its events back on counters. For S3 and
 hibernation the secondary CPUs are unplugged, which ends the perf events of
 those CPUs as Linux's CPU hotplug does; s2idle, where Linux keeps them online,
 keeps their events (`disable_nonboot_cpus(unplug)`).
-
-aarch64 has no restore yet: `SUPPORTED` is false there, and both entry
-points refuse up front.
 
 #### 3.6.1 Power-off paths vs Linux
 

@@ -433,7 +433,7 @@ _start:
     mov  x1, #0
 1:  str  xzr, [x0, x1]
     add  x1, x1, #8
-    cmp  x1, #(4096 * 8)    /* + l1_img, l2_img for the image window */
+    cmp  x1, #(4096 * 9)    /* l0_lo .. ap_idmap */
     b.ne 1b
 
     /* lo_L0[0] -> lo_L1 */
@@ -443,6 +443,9 @@ _start:
     mov  x2, #0x3           /* Table descriptor */
     orr  x1, x1, x2
     str  x1, [x0, #0]
+    /* The same map for a CPU that starts after this one has been dropped. */
+    adrp x3, ap_idmap
+    str  x1, [x3, #:lo12:ap_idmap]
     
     /* lo_L1[0] = 0x0 (Device: AttrIndx=0), lo_L1[1] = 0x4000_0000 (Normal: AttrIndx=1)
      *
@@ -1387,6 +1390,7 @@ stack_bottom:
 stack_top:
 
 .align 12
+.global l0_lo
 l0_lo:
     .skip 4096
 l1_lo:
@@ -1396,7 +1400,7 @@ l0_hi:
 l1_hi:
     .skip 4096
 /* L2 demotions of the two 1 GiB RAM blocks. Zeroed by the same loop at
- * the top of `_start`, which is why its bound says `4096 * 6`. */
+ * the top of `_start`, which counts the pages up to `ap_idmap`. */
 l2_lo_1:
     .skip 4096
 l2_hi_1:
@@ -1408,6 +1412,12 @@ l2_hi_1:
 l1_img:
     .skip 4096
 l2_img:
+    .skip 4096
+/* Linux `idmap_pg_dir`: the identity map that an AP turns its MMU on with
+ * (`_ap_start`). `mmu::drop_boot_identity_map` empties `l0_lo` after boot, and a
+ * CPU that comes back from CPU_OFF starts with its MMU off again. */
+.global ap_idmap
+ap_idmap:
     .skip 4096
 
 .align 4

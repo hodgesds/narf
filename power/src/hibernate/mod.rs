@@ -30,7 +30,7 @@
 //! A refused or failed image boots on normally.
 //!
 //! Both run on the boot CPU and stop the others first. Each is parked
-//! between polls with its queue intact and stopped (INIT), and restarted
+//! between polls with its queue intact and stopped (`stop_parked`), and restarted
 //! afterwards, in the restored image or after a failure.
 
 pub mod arch;
@@ -480,8 +480,9 @@ fn test_resume(
 
 /// The secondary CPUs a hibernation or a resume stopped
 /// (`freeze_secondary_cpus`). Each is parked between polls with its run
-/// queue intact, then stopped (INIT on x86_64). [`Self::restart`] starts
-/// them again; their executors pick their queues back up.
+/// queue intact, then stopped (INIT on x86_64, PSCI `CPU_OFF` on aarch64).
+/// [`Self::restart`] starts them again; their executors pick their queues
+/// back up.
 #[derive(Debug)]
 struct Secondary {
     cpus: alloc::vec::Vec<u32>,
@@ -505,11 +506,16 @@ impl Secondary {
         let me = narf_lib::percpu::current_cpu() as u32;
         let cap: Cap<CpuLifecycle, Invoke> =
             Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+        let others = || {
+            (0..narf_lib::percpu::MAX_CPUS as u32)
+                .filter(move |&cpu| cpu != me && narf_lib::smp::is_online(cpu))
+        };
+        // `cpus_are_stuck_in_kernel`, before any CPU is parked.
+        if !others().all(|cpu| cpu_lifecycle::can_stop(narf_scheduler::CpuId(cpu))) {
+            return Err(HibernateError::NoCpuHotplug);
+        }
         let mut cpus = alloc::vec::Vec::new();
-        for cpu in 0..narf_lib::percpu::MAX_CPUS as u32 {
-            if cpu == me || !narf_lib::smp::is_online(cpu) {
-                continue;
-            }
+        for cpu in others() {
             if cpu_lifecycle::cpu_park(narf_scheduler::CpuId(cpu), &cap).is_err() {
                 for &p in &cpus {
                     let _ = cpu_lifecycle::cpu_unpark(narf_scheduler::CpuId(p), &cap);
@@ -518,7 +524,7 @@ impl Secondary {
             }
             cpus.push(cpu);
         }
-        for (k, &cpu) in cpus.iter().enumerate() {
+        for &cpu in &cpus {
             // `take_cpu_down` → `fixup_irqs`: the device interrupts the CPU
             // takes move to the CPUs that stay (managed ones whose whole
             // mask goes away shut down), then `mdelay(1)` lets the ones
@@ -527,17 +533,8 @@ impl Secondary {
             // `perf_event_exit_cpu`: the CPU's events end.
             narf_lib::perf::cpu_down(cpu as usize, true);
             // SAFETY: parked above, between polls.
-            if !unsafe { cpu_lifecycle::stop_parked(narf_scheduler::CpuId(cpu)) } {
-                // No way to stop them on this machine: only the first can
-                // fail this way, so every CPU is merely parked.
-                debug_assert_eq!(k, 0);
-                narf_lib::perf::cpu_up(cpu as usize);
-                let _ = narf_interrupts::affinity::irq_affinity_online_cpu(cpu as usize);
-                for &p in &cpus {
-                    let _ = cpu_lifecycle::cpu_unpark(narf_scheduler::CpuId(p), &cap);
-                }
-                return Err(HibernateError::NoCpuHotplug);
-            }
+            let stopped = unsafe { cpu_lifecycle::stop_parked(narf_scheduler::CpuId(cpu)) };
+            debug_assert!(stopped, "every CPU can be stopped");
         }
         Ok(Self { cpus })
     }

@@ -65,6 +65,10 @@ pub enum HotPlugError {
     Busy,
     /// The CPU cannot be stopped and started on this machine.
     Unsupported,
+    /// The firmware does not let the CPU go off, or on (`-EPERM`).
+    Denied,
+    /// The firmware could not start the CPU (`-EINVAL`).
+    Firmware,
     /// The CPU was started and does not answer.
     DidNotStart,
 }
@@ -289,16 +293,24 @@ pub fn cpu_unpark(
     Ok(())
 }
 
-/// How the architecture stops and restarts a CPU: INIT and
-/// INIT-SIPI-SIPI on x86_64. The boot code installs them once it has
-/// started the secondary CPUs. `dying` and `starting` are for a hot-unplug
-/// ([`crate::cpu_hotplug`]) alone.
+/// How the architecture stops and restarts a CPU: INIT and INIT-SIPI-SIPI on
+/// x86_64, PSCI `CPU_OFF` and `CPU_ON` on aarch64. The boot code installs them
+/// once it has started the secondary CPUs. `dying` and `starting` are for a
+/// hot-unplug ([`crate::cpu_hotplug`]) alone.
 #[derive(Clone, Copy, Debug)]
 pub struct PhysicalHooks {
-    /// Stop a parked CPU wherever it is, and mark it offline.
+    /// `arch_cpu_is_hotpluggable` and `op_cpu_disable`: whether the CPU can be
+    /// stopped and started, or why not. The answer stays the same.
+    pub disable: fn(u32) -> Result<(), HotPlugError>,
+    /// `cpu_die`: the CPU turns itself off. It is the last thing that the CPU
+    /// does, with interrupts masked, and does not return. `None` where only
+    /// another CPU can stop it: then it waits for that.
+    pub die: Option<fn(u32)>,
+    /// `arch_cpuhp_cleanup_dead_cpu`: stop a CPU that is offline, or see to it
+    /// that it has turned itself off.
     pub stop: unsafe fn(u32),
-    /// Start a stopped CPU again; `true` once it is online.
-    pub restart: unsafe fn(u32) -> bool,
+    /// `__cpu_up`: start a stopped CPU again, and wait until it is online.
+    pub restart: unsafe fn(u32) -> Result<(), HotPlugError>,
     /// `fixup_irqs`: the CPU, which still takes interrupts, is about to go
     /// offline. Give those of devices to others.
     pub dying: fn(u32),
@@ -318,19 +330,32 @@ pub(crate) fn physical_hooks() -> Option<PhysicalHooks> {
     *PHYSICAL.lock()
 }
 
-/// Stop a parked CPU. `false` without physical hooks: it stays parked.
+/// The hooks, if `cpu` can be stopped and started with them.
+fn usable_hooks(cpu: CpuId) -> Option<PhysicalHooks> {
+    physical_hooks().filter(|hooks| (hooks.disable)(cpu.0).is_ok())
+}
+
+/// Whether [`stop_parked`] can stop `cpu`.
+pub fn can_stop(cpu: CpuId) -> bool {
+    usable_hooks(cpu).is_some()
+}
+
+/// Stop a parked CPU. `false` if it cannot be stopped ([`can_stop`]): it stays
+/// parked.
 ///
 /// # Safety
 /// `cpu` is [`cpu_park`]ed: between polls, holding no lock and running no
 /// task, so stopping it loses nothing.
 pub unsafe fn stop_parked(cpu: CpuId) -> bool {
-    let Some(hooks) = physical_hooks() else {
+    let Some(hooks) = usable_hooks(cpu) else {
         return false;
     };
     // It may lose its counters: whoever has events on them folds them now.
     narf_lib::perf::cpu_down(cpu.0 as usize, false);
-    // SAFETY: the caller's contract.
-    unsafe { (hooks.stop)(cpu.0) };
+    // TLB shootdowns and IPIs stop waiting on it.
+    narf_lib::smp::mark_offline(cpu.0);
+    // SAFETY: the caller's contract, and it is offline.
+    unsafe { crate::cpu_hotplug::stop(cpu, &hooks) };
     true
 }
 
@@ -341,11 +366,11 @@ pub unsafe fn stop_parked(cpu: CpuId) -> bool {
 /// `cpu` was [`stop_parked`], in this kernel or in the one an image was
 /// taken from.
 pub unsafe fn restart_parked(cpu: CpuId) -> bool {
-    let Some(hooks) = physical_hooks() else {
+    let Some(hooks) = usable_hooks(cpu) else {
         return false;
     };
     // SAFETY: the caller's contract.
-    let online = unsafe { (hooks.restart)(cpu.0) };
+    let online = unsafe { crate::cpu_hotplug::start(cpu, &hooks) }.is_ok();
     if online {
         narf_lib::perf::cpu_up(cpu.0 as usize);
     }
