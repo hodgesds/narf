@@ -309,6 +309,7 @@ fn snapshot_and_write(
     let acpi = platform.then(|| {
         crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S4)
     });
+    crate::pci_bus_pm::attach();
     if !device_pm::freeze_all_devices().ok() {
         device_pm::set_hibernate_recovering(true);
         let _ = device_pm::thaw_all_devices();
@@ -463,6 +464,7 @@ fn power_down<T>(
         // hibernation_platform_enter: `hibernation_ops->begin` again.
         let _acpi =
             crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S4);
+        crate::pci_bus_pm::attach();
         let report = device_pm::poweroff_all_devices();
         if !report.ok() {
             let _ = device_pm::restore_all_devices();
@@ -856,6 +858,7 @@ fn resume_from(device: &str, offset: u64, live: bool) -> ResumeSkip {
     };
     // `resume_target_kernel`: quiesce, interrupts off, jump.
     let _transition = device_pm::TransitionTask::enter();
+    crate::pci_bus_pm::attach();
     if !device_pm::freeze_all_devices().ok() {
         recover();
         loader.abandon();

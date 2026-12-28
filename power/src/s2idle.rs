@@ -554,6 +554,7 @@ fn s2idle_devices(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit
     // device that fails, so nothing parks with an outstanding DMA/mailbox
     // transaction; dpm_resume_end resumes the devices that did suspend and
     // the caller can retry later.
+    crate::pci_bus_pm::attach();
     let suspended = crate::device_pm::suspend_all_devices().ok();
     let result = if !suspended {
         (Err(SuspendError::Aborted), ParkExit::NotParked)

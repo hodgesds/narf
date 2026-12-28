@@ -1244,6 +1244,16 @@ impl AcpiPm {
         0
     }
 
+    /// `acpi_dev_power_state_for_wake(adev)`: the deepest state from which the
+    /// device can wake the running system (`_S0W`). `None` without an answer
+    /// (`ACPI_STATE_UNKNOWN`).
+    pub fn acpi_dev_power_state_for_wake(&self, dev: &AcpiDevice) -> Option<u8> {
+        match self.fw.evaluate(&dev.method("_S0W")) {
+            Ok(Some(Value::Integer(state))) => u8::try_from(state).ok(),
+            _ => None,
+        }
+    }
+
     /// `acpi_dev_pm_get_state(dev, adev, target_state, &d_min, &d_max)`:
     /// `may_wakeup` is `device_may_wakeup(dev)` of the physical device and
     /// `wake_irq` whether it has a wake IRQ (`dev->power.wakeirq`), which

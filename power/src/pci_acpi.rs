@@ -35,7 +35,7 @@ use narf_capabilities::{Cap, Grant, Write};
 
 use crate::acpi_device_pm::{
     AcpiDevice, AcpiFirmware, AcpiPm, ACPI_STATE_D0, ACPI_STATE_D1, ACPI_STATE_D2,
-    ACPI_STATE_D3_COLD, ACPI_STATE_D3_HOT, ACPI_STATE_UNKNOWN,
+    ACPI_STATE_D3_COLD, ACPI_STATE_D3_HOT, ACPI_STATE_S0, ACPI_STATE_UNKNOWN,
 };
 use crate::pci_pm::{PciPlatformWake, PciState};
 use crate::pci_wake::{self, Namespace, PowerOp, Topology, WakeError};
@@ -181,6 +181,23 @@ impl AcpiPciPlatform {
         );
     }
 
+    /// The `HotPlugSupportInD3` property of a root port's `_DSD`.
+    fn hotplug_in_d3(&self, port: &AcpiDevice) -> bool {
+        let dsd = self
+            .pm
+            .fw()
+            .evaluate(&alloc::format!("{}._DSD", port.path()))
+            .ok()
+            .flatten();
+        dsd.is_some_and(|dsd| {
+            narf_aml::serial_bus::dsd_device_properties(&dsd)
+                .iter()
+                .any(|(name, value)| {
+                    name == "HotPlugSupportInD3" && matches!(value, Value::Integer(1))
+                })
+        })
+    }
+
     /// `acpi_pci_propagate_wakeup(dev->bus, enable)`: the nearest upstream
     /// bridge whose companion can wake, else the host bridge's; 0 when
     /// none can.
@@ -320,6 +337,57 @@ impl PciPlatformWake for AcpiPciPlatform {
         if let Some(adev) = self.companion.as_ref() {
             self.with_power((), || self.pm.acpi_remove_pm_notifier(adev));
         }
+    }
+
+    /// `acpi_pci_bridge_d3`.
+    fn bridge_d3(&self) -> bool {
+        self.with_power(false, || {
+            let shallow = |adev: &AcpiDevice| {
+                self.pm
+                    .acpi_dev_power_state_for_wake(adev)
+                    .is_some_and(|state| state <= ACPI_STATE_D2)
+            };
+            if let Some(adev) = self.companion.as_deref() {
+                // With `_S0W`, that object decides.
+                if shallow(adev) {
+                    return false;
+                }
+                if adev.power_manageable() {
+                    return true;
+                }
+            }
+            // `pcie_find_root_port`: the last bridge below the host bridge,
+            // or the port itself.
+            let bridges = &self.upstream[..self.upstream.len().saturating_sub(1)];
+            let root = match bridges.last() {
+                Some(root) if shallow(root) => return false,
+                Some(root) => root,
+                None => match self.companion.as_ref() {
+                    Some(adev) => adev,
+                    None => return false,
+                },
+            };
+            // Without a wakeup GPE it cannot report a card from D3.
+            root.can_wakeup() && self.hotplug_in_d3(root)
+        })
+    }
+
+    /// `acpi_pci_need_resume`.
+    fn need_resume(&self, bridge: bool, may_wakeup: bool) -> bool {
+        let asleep = crate::acpi_device_pm::acpi_target_system_state() != ACPI_STATE_S0;
+        // Firmware may be confused by a bridge that sleeps before S3.
+        if bridge && asleep {
+            return true;
+        }
+        let Some(adev) = self.companion.as_ref().filter(|c| c.power_manageable()) else {
+            return false;
+        };
+        if let Some(wakeup) = adev.wakeup() {
+            if may_wakeup != (wakeup.prepare_count != 0) {
+                return true;
+            }
+        }
+        asleep && adev.dsw_present()
     }
 
     fn d3cold_supported(&self) -> bool {
@@ -498,6 +566,13 @@ impl PciPlatformWake for DeferredAcpiPciPlatform {
     }
     fn d3cold_supported(&self) -> bool {
         self.get().is_some_and(|p| p.d3cold_supported())
+    }
+    fn bridge_d3(&self) -> bool {
+        self.get().is_some_and(|p| p.bridge_d3())
+    }
+    fn need_resume(&self, bridge: bool, may_wakeup: bool) -> bool {
+        self.get()
+            .is_some_and(|p| p.need_resume(bridge, may_wakeup))
     }
     fn pr3_present(&self) -> Option<bool> {
         if pci_wake::delegated_authority().is_err() {

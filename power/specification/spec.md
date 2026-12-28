@@ -965,7 +965,7 @@ device (`narf_bus::device_link::probing_device`), or named by
 `device_pm_add_device`, acts for that bus device. The first registration of
 a device is its own: its parent is the registration of the nearest PCI
 bridge above it, and its device links' suppliers (`narf_bus::device_link`)
-come before it too. A later registration of the same device is the first's
+come before it too, as does the bus's registration of a PCI function (§3.5a). A later registration of the same device is the first's
 child. `set_device_pm_parent` names a parent for any registration. Each
 transition orders the registrations into a `dpm_list` (superiors first,
 registration order otherwise; a cycle drops its open edges). A registration
@@ -2393,8 +2393,10 @@ fails with EPERM as `pcie_aspm_set_policy` does then.
 // narf_power::pci_pm — Linux pci_bus_type.pm (drivers/pci/pci-driver.c)
 pub enum PciState { D0, D1, D2, D3Hot, D3Cold, Unknown }   // pci_power_t order
 pub trait PciSleepIo: Send + Sync { pmc, read_pmcsr, write_pmcsr, save_state,
-                                    restore_state, delay_us }
-pub struct EcamSleepIo;                 // bus::pci::pme registers, type-0 header + enabled MSI / MSI-X
+    restore_state, delay_us, /* with defaults: */ read_command, suspend_ptm,
+    resume_ptm, clear_root_pme_status, clear_command, disable_enabled_device,
+    reenable_device, wait_for_secondary_bus, port_power }
+pub struct EcamSleepIo;                 // bus::pci::pme registers + bus::pci_state
 pub trait PciPlatformWake: Send + Sync {   // platform_pci_* (drivers/pci/pci.c)
     fn set_wakeup(&self, enable: bool) -> i32;                  // acpi_pci_wakeup
     fn wakeup_valid(&self) -> bool { false }                    // pci_acpi_setup
@@ -2403,6 +2405,8 @@ pub trait PciPlatformWake: Send + Sync {   // platform_pci_* (drivers/pci/pci.c)
     fn get_power_state(&self) -> PciState { PciState::Unknown }
     fn refresh_power_state(&self) {}
     fn choose_state(&self, may_wakeup: bool, d3cold_allowed: bool) -> Option<PciState> { None }
+    fn bridge_d3(&self) -> bool { false }                       // acpi_pci_bridge_d3
+    fn need_resume(&self, bridge: bool, may_wakeup: bool) -> bool { false } // acpi_pci_need_resume
 }
 // narf_power::pci_acpi — drivers/pci/pci-acpi.c
 pub struct AcpiPciPlatform;             // impl PciPlatformWake
@@ -2466,6 +2470,7 @@ pub struct AcpiPmTransition;          // begin(state) .. Drop = acpi_pm_end
 pub struct PciDevPm;                    // struct pci_dev's PM fields
 impl PciDevPm {
     pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self>;  // + pci_pm_init
+    pub fn find(device: &BusDevice) -> Option<Arc<Self>>;       // of a function set up before
     pub fn with_io(cap, device, io, platform, power_manageable) -> Arc<Self>;
     pub fn pci_save_state(&self) -> i32;
     pub fn pci_restore_state(&self);
@@ -2483,7 +2488,44 @@ impl PciDevPm {
 pub struct PciSystemPm;                 // DevicePmOps around a driver's DevicePmOps
 pub fn register_pci_driver_pm(name: &str, pci: Arc<PciDevPm>,
                               driver: Arc<dyn DevicePmOps>) -> Arc<PciSystemPm>;
+// narf_power::pci_bus_pm: the same callbacks for every other function
+pub fn start();                         // Stage::Late: a PciDevPm for every function
 ```
+
+`pci_bus_pm` gives the bus layer to every PCI function whose driver does not
+use `PciSystemPm` (a registration with `DevicePmOps::handles_pci_power`).
+`attach()` runs before each fan-out (suspend, s2idle, and the freeze and
+poweroff of hibernation). It gives each function a registration of the bus in
+front of all others in `device_pm` (`set_bus_entries`), ports first. The
+driver's registration is its child, so in each phase of a suspend the driver
+runs first and the function after it, and in each phase of a resume the other
+way round. A driver needs no change for it: it finds its function in D0 with
+its configuration in every callback. `prepare` clears `state_saved` and
+`skip_bus_pm`, so a driver may call `PciDevPm::find(..)` and `pci_save_state`
+in its suspend to keep the power of its function to itself. The kinds:
+
+| Function | Sleep |
+| --- | --- |
+| PCIe port or event collector (not with `pcie_ports=compat`) | `narf_bus::pcie_port::{suspend_services, resume_noirq_services, resume_services}`, saved, D3 with `bridge_d3` |
+| with a registration of a driver | saved, `pci_prepare_to_sleep`; left alone when the driver put it into a low-power state |
+| without one | bus mastering off, saved, stays in D0 (`pci_pm_default_suspend`) |
+| without one, but its driver still masters the bus | left alone in D0, its ports too |
+| display class with a driver | the driver's; its ports stay in D0 while it is in D0 |
+
+`bridge_d3` (`pci_bridge_d3_possible`, `pci_bridge_d3_update`): a root,
+upstream or downstream port may enter D3 when the BIOS is from 2015 or later
+and the board is not on Linux's list, a hot-plug port only when `_OSC` gave
+hot-plug to the system and `acpi_pci_bridge_d3` agrees (`_S0W`, `_PR0`/`_PS0`,
+the root port's `HotPlugSupportInD3`) or it is Intel Thunderbolt;
+`pcie_port_pm=off|force` decides for all. Every function below it must be
+allowed into D3cold and, when it may wake the system, signal PME from there.
+In suspend-to-idle a function that stays in D0 is not touched on either way
+(`pm_suspend_no_platform`), and its port stays in D0. A port that comes out of
+D3cold waits for the functions below it (`pci_bridge_wait_for_secondary_bus`);
+when they do not come up, they are disconnected and nothing touches their
+power again. `pci_fixup` holds the quirks that change a function's sleep: D3hot
+and D3cold delays, `PCI_DEV_FLAGS_NO_D3`, PME states that do not work, and
+`amd_rp_pme_suspend` for the USB4 routers of Rembrandt, Phoenix and Hawk Point.
 
 `PciDevPm::new` reads PMC once (`pm_cap`, `pme_support`, D1/D2) and runs
 `pci_pm_init`'s tail: a PME-capable function becomes wakeup-capable
@@ -2499,6 +2541,7 @@ driver's callback of the same phase:
   suspend_late / poweroff_late: the driver. suspend_noirq / poweroff_noirq:
   the driver (an error ends the callback; a driver that left the function
   in a low-power state unsaved skips the bus layer), then `pci_save_state`
+  (`narf_bus::pci_state`: the header, the PCI Express capabilities, MSI, MSI-X)
   unless the driver saved, and `pci_prepare_to_sleep` (`pci_target_state`,
   `pci_enable_wake`, the D-state with its 10 ms settle; wake undone if that
   fails); suspend_noirq then marks a D0 function's state unknown.
@@ -2615,11 +2658,11 @@ exit without No_Soft_Reset runs `pci_dev_wait(PCIE_RESET_READY_POLL_MS)`
 (Command register until not all-ones, 1/2/4… ms, `-ENOTTY`; failure leaves
 the function D3cold and `pci_power_up` `-EIO`); `PciSleepIo::read_command`
 defaults to ready. Direct-complete is the `device_pm` prepare phase
-above; `PciSystemPm::complete` still forwards to the driver's alone (no
-`pci_dev_complete_resume`). Not modelled: smart-suspend, PTM, RRS
-Software Visibility and
-link retraining in `pci_dev_wait`, the poll list's bridge check,
-`pci_restore_bars`, and the PCIe parts of `pci_save_state`.
+above: `PciSystemPm::prepare` refuses it when `pci_dev_need_resume` says that
+the function cannot stay as it is, and `complete` runs `pci_pm_complete`.
+Not modelled: smart-suspend, RRS Software Visibility and
+link retraining in `pci_dev_wait`, the poll list's bridge check, and
+`pci_restore_bars`.
 
 ### 3.5b PCI interrupt pins
 

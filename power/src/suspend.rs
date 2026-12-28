@@ -357,6 +357,7 @@ fn suspend_devices_and_enter(
     // Recover_platform -> Resume_devices' dpm_resume_end then resumes the
     // devices that did suspend before returning to the caller, who can retry
     // later.
+    crate::pci_bus_pm::attach();
     if !crate::device_pm::suspend_all_devices().ok() {
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();

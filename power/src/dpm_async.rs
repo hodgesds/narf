@@ -13,8 +13,9 @@
 //! registration bound to a bus device, the parent is the registration of
 //! the nearest PCI bridge above that device. For a second registration of
 //! one device (a class device its probe created), the parent is the
-//! device's first registration. For a named one, it is the parent
-//! [`super::set_device_pm_parent`] gave. The suppliers come from the
+//! device's first registration, whose parent in turn is the bus's own
+//! registration of the function, if there is one. For a named one, it is the
+//! parent [`super::set_device_pm_parent`] gave. The suppliers come from the
 //! device links of [`narf_bus::device_link`].
 //!
 //! LINUX-GAP: a registration with no device and no named parent has no
@@ -74,9 +75,18 @@ pub(super) struct Graph {
     pub(super) is_async: TcbVec<bool>,
 }
 
-/// The registration naming `addr` first: the device's own `dev_pm_ops`.
+/// The bus's own registration of `addr` ([`crate::pci_bus_pm`]).
+fn bus_of(snap: &[DevicePmEntry], addr: BusAddr) -> Option<usize> {
+    snap.iter()
+        .position(|e| e.topo.bus && e.topo.devices.contains(&addr))
+}
+
+/// The registration naming `addr` first: the device's own `dev_pm_ops`. For a
+/// device without a driver, that of its bus.
 fn primary_of(snap: &[DevicePmEntry], addr: BusAddr) -> Option<usize> {
-    snap.iter().position(|e| e.topo.devices.contains(&addr))
+    snap.iter()
+        .position(|e| !e.topo.bus && e.topo.devices.contains(&addr))
+        .or_else(|| bus_of(snap, addr))
 }
 
 /// The registration of `addr` (with `include_self`) or of the nearest PCI
@@ -132,8 +142,12 @@ pub(super) fn build(snap: &[DevicePmEntry]) -> Graph {
             known[i] = true;
             match primary_of(snap, addr) {
                 // Another registration of the same device: its child.
-                Some(p) if p != i => push_unique(&mut sup[i], p, i),
+                Some(p) if p != i && !e.topo.bus => push_unique(&mut sup[i], p, i),
                 _ => {
+                    // The driver's half of a device goes with the bus's.
+                    if let Some(bus) = bus_of(snap, addr) {
+                        push_unique(&mut sup[i], bus, i);
+                    }
                     // dev->parent: the bridge above it.
                     if let Some(j) = nearest_registered(snap, &devices, addr, false) {
                         push_unique(&mut sup[i], j, i);
@@ -180,10 +194,10 @@ pub(super) fn build(snap: &[DevicePmEntry]) -> Graph {
             if e.topo.devices.is_empty() {
                 known[i] && e.topo.async_opt_in
             } else {
-                e.topo
-                    .devices
-                    .iter()
-                    .all(|&a| primary_of(snap, a) == Some(i) && device_async_suspend_enabled(a))
+                e.topo.devices.iter().all(|&a| {
+                    (e.topo.bus || primary_of(snap, a) == Some(i))
+                        && device_async_suspend_enabled(a)
+                })
             }
         })
         .collect();
