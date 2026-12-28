@@ -6617,6 +6617,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     narf_filesystem::install_in_group_hook(narf_userspace::handlers::caller_in_group_or_capable);
     narf_filesystem::install_caller_file_hook(narf_userspace::handlers::caller_file);
     narf_userspace::commit_log::install();
+    if let Some(pages) = narf_boot::args().parse_value::<u64>("stack_guard_gap") {
+        narf_memory::set_stack_guard_gap(pages);
+    }
 
     // Run the kernel-test harness instead of the async demo when the
     // `kernel-test` feature is on. `run_all_and_exit` never returns.

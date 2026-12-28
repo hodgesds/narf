@@ -47,6 +47,8 @@ mod region_index;
 mod remote_access;
 #[path = "shared_relocation.rs"]
 mod shared_relocation;
+#[path = "stack_growth.rs"]
+mod stack_growth;
 #[path = "vma_advice.rs"]
 mod vma_advice;
 #[path = "vma_lock.rs"]
@@ -70,6 +72,7 @@ pub(crate) use shared_relocation::{
     __shared_alias_census, __test_fail_shared_revocation_prepare_at,
 };
 pub use shared_relocation::{migrate_shared_frame_locked, with_revoked_shared_frames};
+pub use stack_growth::{set_stack_guard_gap, stack_guard_gap};
 pub use vma_advice::VmaAdvice;
 pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
 
@@ -669,17 +672,6 @@ impl RegionPerms {
     /// `materialize` flag-translation paths.
     pub const LOCKED: RegionPerms = RegionPerms(1 << 8);
 
-    /// Internal flag: this region is a stack guard page. Carries
-    /// no POSIX prot bits — `materialize` skips installing a PTE
-    /// so a user-mode access faults with P=0 — but the trap path
-    /// recognises the bit, expands stack metadata down to the fault,
-    /// demand-backs that page, and installs a *new* one-page guard
-    /// region directly below. Implements POSIX-style automatic stack
-    /// extension on first access below the stack.
-    /// Bit 9, separate from LOCKED (bit 8); the POSIX prot mask
-    /// strips it the same way.
-    pub const STACK_GUARD: RegionPerms = RegionPerms(1 << 9);
-
     /// Internal flag: this region's frames are *borrowed*, not owned directly
     /// by the address space. A VMA-level object or an external frame registry
     /// owns their lifetime. Two regions in the same AS may legitimately alias
@@ -733,9 +725,8 @@ impl RegionPerms {
     /// must not enter.
     pub const LOCK_EXEMPT: RegionPerms = RegionPerms(1 << 15);
 
-    /// Internal provenance marker for growable user-stack fragments. A guard
-    /// may survive replacement of the VMA above it, so lock-mode inheritance
-    /// is allowed only from a fragment carrying this marker.
+    /// `VM_GROWSDOWN`: a stack. An access below it makes it grow down to there
+    /// ([`AddressSpace::try_grow_stack_with_limits`]).
     pub const STACK_SEGMENT: RegionPerms = RegionPerms(1 << 16);
 
     /// Internal provenance marker for ordinary private anonymous `mmap`
@@ -834,7 +825,6 @@ impl RegionPerms {
         self.contains(Self::WRITE)
             && !self.contains(Self::SHARED)
             && !self.contains(Self::NORESERVE)
-            && !self.contains(Self::STACK_GUARD)
     }
 
     #[inline]
@@ -888,17 +878,6 @@ pub struct StackGrowthLimits {
     pub stack_bytes: u64,
     pub address_space_bytes: u64,
     pub bypass_memlock: bool,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct StackGrowthPlan {
-    v_page: u64,
-    guard_base: u64,
-    new_guard_base: u64,
-    npages: u64,
-    grown_perms: RegionPerms,
-    total_stack_bytes: u64,
-    total_mapped_bytes: u64,
 }
 
 impl StackGrowthLimits {
@@ -1455,10 +1434,6 @@ struct RegionTable {
     /// between [`Self::enough_memory`] and [`Self::settle_commit`]. It goes with
     /// the table.
     commit: Committed,
-    /// Cumulative bytes in the exact-adjacent stack chain at `base`.
-    /// Automatic growth moves the chain base monotonically downward and can
-    /// update this in O(1); any other VMA mutation invalidates it.
-    stack_chain_cache: Cell<Option<(u64, u64)>>,
     /// Counts the calls that may change a VMA or the table's topology.
     changes: Cell<u64>,
     /// For the check against `vm.max_map_count` ([`map_count`]).
@@ -1501,10 +1476,7 @@ struct RegionEntry {
 struct RegionAcct {
     /// Sum of every region's `len` (Linux `mm->total_vm`, in bytes).
     mapped_bytes: u64,
-    /// Bytes in synthetic STACK_GUARD entries — excluded from
-    /// `accounted_mapped_bytes` (Linux's guard gap is not a VMA).
-    guard_bytes: u64,
-    /// Bytes in LOCKED regions, excluding LOCK_EXEMPT/STACK_GUARD
+    /// Bytes in LOCKED regions, excluding LOCK_EXEMPT
     /// (Linux `mm->locked_vm`, in bytes).
     locked_bytes: u64,
     /// Bytes in writable, non-executable regions (Linux `mm->data_vm`).
@@ -1570,13 +1542,11 @@ impl RegionAcct {
         perms.contains(RegionPerms::SHARED)
             && (!perms.contains(RegionPerms::LOCK_EXEMPT)
                 || perms.contains(RegionPerms::PINNABLE_RAM))
-            && !perms.contains(RegionPerms::STACK_GUARD)
     }
 
     fn data_stack_accountable(perms: RegionPerms) -> bool {
-        !perms.contains(RegionPerms::STACK_GUARD)
-            && (perms.contains(RegionPerms::STACK_SEGMENT)
-                || (perms.contains(RegionPerms::WRITE) && !perms.contains(RegionPerms::SHARED)))
+        perms.contains(RegionPerms::STACK_SEGMENT)
+            || (perms.contains(RegionPerms::WRITE) && !perms.contains(RegionPerms::SHARED))
     }
 
     fn add_resident(&mut self, perms: RegionPerms, pages: u64) {
@@ -1625,7 +1595,7 @@ impl RegionAcct {
     /// `is_stack_mapping`.
     #[inline]
     fn stack_accountable(perms: RegionPerms) -> bool {
-        perms.contains(RegionPerms::STACK_SEGMENT) && !perms.contains(RegionPerms::STACK_GUARD)
+        perms.contains(RegionPerms::STACK_SEGMENT)
     }
 
     /// `is_exec_mapping`.
@@ -1641,7 +1611,6 @@ impl RegionAcct {
     fn exchange(&mut self, add: &Self, sub: &Self) {
         for (field, add, sub) in [
             (&mut self.mapped_bytes, add.mapped_bytes, sub.mapped_bytes),
-            (&mut self.guard_bytes, add.guard_bytes, sub.guard_bytes),
             (&mut self.locked_bytes, add.locked_bytes, sub.locked_bytes),
             (&mut self.wnx_bytes, add.wnx_bytes, sub.wnx_bytes),
             (
@@ -1673,9 +1642,7 @@ impl RegionAcct {
 
     #[inline]
     fn locked_accountable(perms: RegionPerms) -> bool {
-        perms.contains(RegionPerms::LOCKED)
-            && !perms.contains(RegionPerms::LOCK_EXEMPT)
-            && !perms.contains(RegionPerms::STACK_GUARD)
+        perms.contains(RegionPerms::LOCKED) && !perms.contains(RegionPerms::LOCK_EXEMPT)
     }
 
     #[inline]
@@ -1687,9 +1654,6 @@ impl RegionAcct {
     #[inline]
     fn add_flat(&mut self, perms: RegionPerms, len: u64) {
         self.mapped_bytes = self.mapped_bytes.saturating_add(len);
-        if perms.contains(RegionPerms::STACK_GUARD) {
-            self.guard_bytes = self.guard_bytes.saturating_add(len);
-        }
         if Self::locked_accountable(perms) {
             self.locked_bytes = self.locked_bytes.saturating_add(len);
         }
@@ -1715,9 +1679,6 @@ impl RegionAcct {
         // `update_hiwater_vm`.
         self.peak_mapped_bytes = self.peak_mapped_bytes.max(self.mapped_bytes);
         self.mapped_bytes = self.mapped_bytes.saturating_sub(len);
-        if perms.contains(RegionPerms::STACK_GUARD) {
-            self.guard_bytes = self.guard_bytes.saturating_sub(len);
-        }
         if Self::locked_accountable(perms) {
             self.locked_bytes = self.locked_bytes.saturating_sub(len);
         }
@@ -1789,7 +1750,6 @@ impl RegionTable {
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             commit: Committed::new(),
-            stack_chain_cache: Cell::new(None),
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
             #[cfg(target_arch = "x86_64")]
@@ -1823,7 +1783,6 @@ impl RegionTable {
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             commit: Committed::new(),
-            stack_chain_cache: Cell::new(None),
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
             #[cfg(target_arch = "x86_64")]
@@ -1833,7 +1792,6 @@ impl RegionTable {
 
     #[inline]
     fn invalidate_region_caches(&self) {
-        self.stack_chain_cache.set(None);
         self.changes.set(self.changes.get().wrapping_add(1));
     }
 
@@ -1995,7 +1953,6 @@ impl RegionTable {
             let region = &entry.region;
             if !region.perms.contains(RegionPerms::LOCKED)
                 || region.perms.contains(RegionPerms::LOCK_ONFAULT)
-                || region.perms.contains(RegionPerms::STACK_GUARD)
                 || region.perms.contains(RegionPerms::LOCK_EXEMPT)
                 || region.perms.prot_only().0 == 0
             {
@@ -2164,7 +2121,6 @@ impl RegionTable {
             | RegionPerms::FILE_DEMAND.0
             | RegionPerms::BRK_HEAP.0
             | RegionPerms::LOCK_EXEMPT.0
-            | RegionPerms::STACK_GUARD.0
             | RegionPerms::STACK_SEGMENT.0;
         // Linux VM_IGNORE_MERGE has VM_SOFTDIRTY too.
         let ignored = RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0;
@@ -2416,7 +2372,6 @@ impl RegionTable {
         self.for_each_overlapping(lo, hi, |region| {
             if region.perms.contains(RegionPerms::LOCKED)
                 && !region.perms.contains(RegionPerms::LOCK_EXEMPT)
-                && !region.perms.contains(RegionPerms::STACK_GUARD)
             {
                 let begin = lo.max(region.base.as_u64());
                 let end = hi.min(region.base.as_u64().saturating_add(region.len));
@@ -2426,19 +2381,9 @@ impl RegionTable {
         total
     }
 
+    /// `total_vm` in bytes, without the hugetlb mappings.
     fn mapped_bytes(&self) -> u64 {
         self.acct.mapped_bytes
-    }
-
-    /// Bytes represented by Linux-style VMAs for resource-limit accounting.
-    ///
-    /// NARF keeps a synthetic inaccessible stack-guard entry in the region
-    /// table. Linux's stack guard gap is not a VMA and therefore contributes
-    /// neither to `mm->total_vm` (`RLIMIT_AS`) nor to the bytes charged by
-    /// `mlockall(MCL_CURRENT)`. Keep the raw `mapped_bytes` statistic intact,
-    /// but exclude that internal sentinel at admission boundaries.
-    fn accounted_mapped_bytes(&self) -> u64 {
-        self.acct.mapped_bytes.saturating_sub(self.acct.guard_bytes)
     }
 
     /// `security_vm_enough_memory_mm` for `bytes` more in mappings with `perms`,
@@ -2453,7 +2398,7 @@ impl RegionTable {
         let mut charge = Committed::new();
         if perms.contains(RegionPerms::ACCOUNT) {
             charge
-                .charge(bytes >> 12, Some(self.accounted_mapped_bytes() >> 12))
+                .charge(bytes >> 12, Some(self.mapped_bytes() >> 12))
                 .map_err(|_| AddressSpaceError::AllocationFailed)?;
         }
         Ok(charge)
@@ -2473,26 +2418,6 @@ impl RegionTable {
         self.acct
             .data_stack_bytes
             .saturating_sub(self.acct.stack_bytes)
-    }
-
-    /// Bytes in the exact-adjacent stack chain beginning at `base`.
-    fn contiguous_stack_bytes_from(&self, base: u64) -> u64 {
-        if let Some((cached_base, bytes)) = self.stack_chain_cache.get() {
-            if cached_base == base {
-                return bytes;
-            }
-        }
-        let mut cursor = base;
-        let mut total = 0u64;
-        while let Some(region) = self.get(cursor) {
-            if !region.perms.contains(RegionPerms::STACK_SEGMENT) {
-                break;
-            }
-            total = total.saturating_add(region.len);
-            cursor = cursor.saturating_add(region.len);
-        }
-        self.stack_chain_cache.set(Some((base, total)));
-        total
     }
 }
 
@@ -3583,11 +3508,11 @@ impl AddressSpace {
     pub const MMAP_CURSOR_BASE: u64 = 0x0000_4080_0000_0000;
 
     /// Ceiling of the no-hint mmap window. The user stack lives at the
-    /// TOP of the user half (`DEFAULT_USER_STACK_BASE` = 0x7FFF_FFFC_0000)
+    /// TOP of the user half (below `DEFAULT_USER_STACK_TOP`)
     /// and grows down, so the mmap arena must stop well below it: this
     /// leaves ~1 TiB of stack-growth headroom above the window while
     /// still giving mmap a ~63 TiB arena. `bump_mmap_cursor_past`
-    /// ignores regions at/above this ceiling (the stack + its guard), so
+    /// ignores regions at/above this ceiling (the stack), so
     /// registering the high-addressed stack region can't drag the cursor
     /// up into the stack. Without that, the cursor climbed to the stack
     /// top and subsequent no-hint mmaps (notably 2nd+ thread stacks)
@@ -3613,11 +3538,11 @@ impl AddressSpace {
     /// 64-bit one out bottom-up from [`Self::MMAP_CURSOR_BASE`].
     pub const COMPAT32_MMAP_BASE: u64 = 0x5555_5000;
 
-    /// Ceiling of an IA-32 address space's no-hint mmap window. The 8 MiB
-    /// RLIMIT_STACK reservation ends at [`Self::COMPAT32_TASK_SIZE`] and its
-    /// guard page sits below that; this leaves the gap between the two
-    /// (`stack_guard_gap`'s role) free of kernel-chosen mappings.
-    pub const COMPAT32_MMAP_WINDOW_TOP: u64 = 0xFF00_0000;
+    /// Ceiling of an IA-32 address space's no-hint mmap window. The stack begins
+    /// below [`Self::COMPAT32_TASK_SIZE`] and grows down; this leaves the default
+    /// RLIMIT_STACK of 8 MiB free of kernel-chosen mappings, whatever the stack
+    /// was randomized by, and `stack_guard_gap` with it.
+    pub const COMPAT32_MMAP_WINDOW_TOP: u64 = 0xFE00_0000;
 
     /// Linux's default `vm.mmap_min_addr` (`CONFIG_DEFAULT_MMAP_MIN_ADDR`):
     /// the lowest address a user `MAP_FIXED` may name in an IA-32 address
@@ -3915,7 +3840,7 @@ impl AddressSpace {
 
     /// Linux `mm->total_vm`, in pages.
     pub fn total_vm(&self) -> u64 {
-        self.regions.lock().accounted_mapped_bytes() >> 12
+        self.regions.lock().mapped_bytes() >> 12
     }
 
     /// [`Self::total_vm`] as the last operation on the mappings left it, for a caller
@@ -3929,7 +3854,7 @@ impl AddressSpace {
     fn settle_commit(&self, regions: &mut RegionTable, charge: Committed) {
         regions.settle_commit(charge);
         self.total_vm_pages.store(
-            regions.accounted_mapped_bytes() >> 12,
+            regions.mapped_bytes() >> 12,
             core::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -4254,7 +4179,9 @@ impl AddressSpace {
             if rb == lo && re == hi {
                 return Ok(covering.perms);
             }
-            if !covering.perms.contains(RegionPerms::ANON_MERGEABLE) {
+            if !covering.perms.contains(RegionPerms::ANON_MERGEABLE)
+                && !covering.perms.contains(RegionPerms::STACK_SEGMENT)
+            {
                 return Err(AddressSpaceError::Unmapped);
             }
             // Build the detached backing fragments before any structural
@@ -4536,7 +4463,7 @@ impl AddressSpace {
     /// mapped into the mmap window, so the next `reserve_mmap_va` can't
     /// hand back a colliding VA. No-op for regions that live outside the
     /// window: below it (program image / interp / brk) OR at/above it
-    /// (the user stack + its guard, which sit at the very top of the
+    /// (the user stack, which sits at the very top of the
     /// user half). The latter exclusion is load-bearing — without it,
     /// registering the high-addressed stack region dragged the cursor up
     /// to the stack top, so subsequent (e.g. thread-stack) mmaps climbed
@@ -4696,7 +4623,7 @@ impl AddressSpace {
             let huge_bytes = huge
                 .iter()
                 .fold(0u64, |total, region| total.saturating_add(region.len));
-            let accounted_pages = regions.accounted_mapped_bytes().saturating_add(huge_bytes) >> 12;
+            let accounted_pages = regions.mapped_bytes().saturating_add(huge_bytes) >> 12;
             drop(regions);
             drop(huge);
             if accounted_pages.saturating_add(pages) > (address_space_limit_bytes >> 12) {
@@ -5154,13 +5081,15 @@ impl AddressSpace {
         let forbidden = RegionPerms::SHARED.0
             | RegionPerms::FILE_DEMAND.0
             | RegionPerms::BRK_HEAP.0
-            | RegionPerms::LOCK_EXEMPT.0
-            | RegionPerms::STACK_GUARD.0
-            | RegionPerms::STACK_SEGMENT.0;
+            | RegionPerms::LOCK_EXEMPT.0;
         if region.perms.0 & forbidden != 0 {
             return Err(AddressSpaceError::NotImplemented);
         }
-        region.perms = region.perms | RegionPerms::ANON_MERGEABLE;
+        // A stack that somebody maps (`MAP_GROWSDOWN`) stays one mapping, which can
+        // grow.
+        if !region.perms.contains(RegionPerms::STACK_SEGMENT) {
+            region.perms = region.perms | RegionPerms::ANON_MERGEABLE;
+        }
         Ok(())
     }
 
@@ -5310,8 +5239,14 @@ impl AddressSpace {
                 .containing(candidate)
                 .or_else(|| regions.successor(candidate))
                 .map(|region| {
+                    // `vm_start_gap`: room for a stack to grow.
+                    let gap = if region.perms.contains(RegionPerms::STACK_SEGMENT) {
+                        stack_guard_gap()
+                    } else {
+                        0
+                    };
                     (
-                        region.base.as_u64().max(candidate),
+                        region.base.as_u64().saturating_sub(gap).max(candidate),
                         region.base.as_u64().saturating_add(region.len),
                     )
                 })
@@ -5661,9 +5596,7 @@ impl AddressSpace {
                 return Err(AddressSpaceError::LockLimit);
             }
         }
-        if !region.perms.contains(RegionPerms::STACK_GUARD)
-            && !region.perms.contains(RegionPerms::LOCK_EXEMPT)
-        {
+        if !region.perms.contains(RegionPerms::LOCK_EXEMPT) {
             match mode {
                 FutureLockPolicy::None => {}
                 FutureLockPolicy::Eager => {
@@ -5677,7 +5610,6 @@ impl AddressSpace {
         }
         let eager = region.perms.contains(RegionPerms::LOCKED)
             && !region.perms.contains(RegionPerms::LOCK_ONFAULT)
-            && !region.perms.contains(RegionPerms::STACK_GUARD)
             && !region.perms.contains(RegionPerms::LOCK_EXEMPT)
             && region.perms.prot_only().0 != 0;
         let (base, rb, rl) = (region.base, region.base.as_u64(), region.len);
@@ -6453,14 +6385,13 @@ impl AddressSpace {
         let huge_mapped = huge
             .iter()
             .fold(0u64, |total, region| total.saturating_add(region.len));
-        let mapped_pages = regions.accounted_mapped_bytes().saturating_add(huge_mapped) >> 12;
+        let mapped_pages = regions.mapped_bytes().saturating_add(huge_mapped) >> 12;
         if mapped_pages.saturating_add(charge_bytes >> 12) > (limits.address_space_bytes >> 12) {
             return Err(AddressSpaceError::MappingLimit);
         }
         let data_mapping = source_perms.contains(RegionPerms::WRITE)
             && !source_perms.contains(RegionPerms::SHARED)
-            && !source_perms.contains(RegionPerms::STACK_SEGMENT)
-            && !source_perms.contains(RegionPerms::STACK_GUARD);
+            && !source_perms.contains(RegionPerms::STACK_SEGMENT);
         if data_mapping {
             let huge_data = huge
                 .iter()
@@ -7142,9 +7073,7 @@ impl AddressSpace {
         if !source_perms.contains(RegionPerms::SHARED) {
             return Err(AddressSpaceError::SharedMapping);
         }
-        if source_perms.contains(RegionPerms::STACK_SEGMENT)
-            || source_perms.contains(RegionPerms::STACK_GUARD)
-        {
+        if source_perms.contains(RegionPerms::STACK_SEGMENT) {
             return Err(AddressSpaceError::NotImplemented);
         }
         if new_len > old_len {
@@ -7473,9 +7402,7 @@ impl AddressSpace {
         if !source.perms.contains(RegionPerms::SHARED) {
             return Err(AddressSpaceError::SharedMapping);
         }
-        if source.perms.contains(RegionPerms::STACK_SEGMENT)
-            || source.perms.contains(RegionPerms::STACK_GUARD)
-        {
+        if source.perms.contains(RegionPerms::STACK_SEGMENT) {
             return Err(AddressSpaceError::NotImplemented);
         }
         if new_len > old_len {
@@ -7650,9 +7577,7 @@ impl AddressSpace {
         if source_perms.contains(RegionPerms::SHARED) {
             return Err(AddressSpaceError::SharedMapping);
         }
-        if source_perms.contains(RegionPerms::LOCK_EXEMPT)
-            || source_perms.contains(RegionPerms::STACK_SEGMENT)
-        {
+        if source_perms.contains(RegionPerms::LOCK_EXEMPT) {
             return Err(AddressSpaceError::NotImplemented);
         }
         // DONTUNMAP retains the old VMA, so AS/DATA charge the complete new
@@ -7675,6 +7600,7 @@ impl AddressSpace {
         let pages = usize::try_from(len >> 12).map_err(|_| AddressSpaceError::AllocationFailed)?;
         let mut lazy_source = RegionBacking::new();
         let sparse_source = source_perms.contains(RegionPerms::BRK_HEAP)
+            || source_perms.contains(RegionPerms::STACK_SEGMENT)
             || source_perms.contains(RegionPerms::ANON_MERGEABLE);
         if !sparse_source {
             lazy_source.resize(pages, PhysAddr::new(0));
@@ -7826,9 +7752,7 @@ impl AddressSpace {
         if source_perms.contains(RegionPerms::SHARED) {
             return Err(AddressSpaceError::SharedMapping);
         }
-        if source_perms.contains(RegionPerms::LOCK_EXEMPT)
-            || source_perms.contains(RegionPerms::STACK_SEGMENT)
-        {
+        if source_perms.contains(RegionPerms::LOCK_EXEMPT) {
             return Err(AddressSpaceError::NotImplemented);
         }
         if self.root.as_u64() != 0 && source_perms.prot_only().0 != 0 {
@@ -7958,7 +7882,6 @@ impl AddressSpace {
             && source_perms.contains(RegionPerms::LOCK_EXEMPT)
             && !source_perms.contains(RegionPerms::FILE_DEMAND))
             || source_perms.contains(RegionPerms::STACK_SEGMENT)
-            || source_perms.contains(RegionPerms::STACK_GUARD)
         {
             return Err(AddressSpaceError::NotImplemented);
         }
@@ -8389,7 +8312,6 @@ impl AddressSpace {
             && source.perms.contains(RegionPerms::LOCK_EXEMPT)
             && !source.perms.contains(RegionPerms::FILE_DEMAND))
             || source.perms.contains(RegionPerms::STACK_SEGMENT)
-            || source.perms.contains(RegionPerms::STACK_GUARD)
         {
             return Err(AddressSpaceError::NotImplemented);
         }
@@ -10818,11 +10740,7 @@ impl AddressSpace {
         let (index, phys, perms) = {
             let region = regions.containing(v).ok_or(AddressSpaceError::Unmapped)?;
             let rb = region.base.as_u64();
-            // A stack guard is never backed, forced or not: the remote path
-            // grows the stack instead (Linux `expand_stack`).
-            if region.perms.prot_only().0 == 0
-                && (!force || region.perms.contains(RegionPerms::STACK_GUARD))
-            {
+            if region.perms.prot_only().0 == 0 && !force {
                 return Err(AddressSpaceError::Unmapped);
             }
             // `handle_pte_marker` -> VM_FAULT_SIGSEGV. Checked before the
@@ -12558,293 +12476,6 @@ impl AddressSpace {
         Err(AddressSpaceError::NotImplemented)
     }
 
-    /// Plan stack auto-extension for the user-mode #PF / data-abort path.
-    /// The fault may hit the explicit `STACK_GUARD` or skip downward by at
-    /// most `MAX_GROW`; a successful caller publishes lazy stack metadata
-    /// across that complete interval and moves the guard below the fault.
-    /// POSIX.1-2017 §2.2.2 leaves this automatic growth implementation-
-    /// defined, while the limit checks below mirror Linux `expand_downwards`.
-    ///
-    /// Rejects (`Overlap`) if the expansion or its replacement guard would
-    /// collide with an existing region; the caller surfaces this as a SEGV.
-    ///
-    /// Returns `Unmapped` if `vaddr` is outside every region or
-    /// the containing region is not flagged `STACK_GUARD` (real
-    /// access violation — the caller takes the SEGV path).
-    ///
-    /// # Safety
-    /// - The low-4-GiB identity map must be live (used to zero
-    ///   the fresh frame).
-    /// - `self.root` must be a valid page-table root for the AS
-    ///   currently active on this CPU.
-    /// - Frame allocator must be initialised.
-    fn stack_guard_for_fault(regions: &RegionTable, v_page: u64) -> Option<u64> {
-        const MAX_GROW: u64 = 256 * 1024;
-
-        regions
-            .containing(v_page)
-            .or_else(|| regions.successor(v_page))
-            .filter(|region| {
-                region.perms.contains(RegionPerms::STACK_GUARD) && {
-                    let base = region.base.as_u64();
-                    base >= v_page && base - v_page <= MAX_GROW
-                }
-            })
-            .map(|region| region.base.as_u64())
-    }
-
-    fn stack_growth_plan(
-        regions: &RegionTable,
-        huge_mapped_bytes: u64,
-        v_page: u64,
-        limits: StackGrowthLimits,
-    ) -> Result<StackGrowthPlan, AddressSpaceError> {
-        let guard_base =
-            Self::stack_guard_for_fault(regions, v_page).ok_or(AddressSpaceError::Unmapped)?;
-        let new_guard_base = v_page
-            .checked_sub(0x1000)
-            .ok_or(AddressSpaceError::OutOfRange)?;
-
-        if guard_base >= Self::MMAP_WINDOW_TOP && new_guard_base < Self::MMAP_WINDOW_TOP {
-            return Err(AddressSpaceError::OutOfRange);
-        }
-        if regions.has_overlap(new_guard_base, guard_base) {
-            return Err(AddressSpaceError::Overlap);
-        }
-
-        let above_base = guard_base
-            .checked_add(0x1000)
-            .ok_or(AddressSpaceError::OutOfRange)?;
-        let mut grown_perms = RegionPerms::READ
-            | RegionPerms::WRITE
-            | RegionPerms::STACK_SEGMENT
-            | RegionPerms::ACCOUNT;
-        if let Some(above) = regions
-            .containing(above_base)
-            .filter(|above| above.base.as_u64() == above_base)
-        {
-            grown_perms.0 |= above.perms.0 & RegionPerms::EXEC.0;
-            if above.perms.contains(RegionPerms::STACK_SEGMENT) {
-                // On Linux it is that mapping which grows, flags and all.
-                grown_perms.0 |= above.perms.0
-                    & (RegionPerms::LOCKED.0
-                        | RegionPerms::LOCK_ONFAULT.0
-                        | RegionPerms::DONT_FORK.0
-                        | RegionPerms::WIPE_ON_FORK.0
-                        | RegionPerms::DONT_DUMP.0);
-            }
-        }
-
-        let npages = guard_base
-            .checked_sub(v_page)
-            .and_then(|bytes| bytes.checked_div(0x1000))
-            .and_then(|pages| pages.checked_add(1))
-            .ok_or(AddressSpaceError::OutOfRange)?;
-        let growth_bytes = npages
-            .checked_mul(0x1000)
-            .ok_or(AddressSpaceError::OutOfRange)?;
-
-        let existing_stack_bytes = regions.contiguous_stack_bytes_from(above_base);
-        let total_stack_bytes = existing_stack_bytes.saturating_add(growth_bytes);
-        if total_stack_bytes > limits.stack_bytes {
-            return Err(AddressSpaceError::StackLimit);
-        }
-        let total_mapped_bytes = regions.mapped_bytes().saturating_add(growth_bytes);
-        if total_mapped_bytes.saturating_add(huge_mapped_bytes) > limits.address_space_bytes {
-            return Err(AddressSpaceError::StackLimit);
-        }
-        if grown_perms.contains(RegionPerms::LOCKED)
-            && !limits.bypass_memlock
-            && regions.locked_bytes().saturating_add(growth_bytes) > limits.memlock_bytes
-        {
-            return Err(AddressSpaceError::LockLimit);
-        }
-
-        Ok(StackGrowthPlan {
-            v_page,
-            guard_base,
-            new_guard_base,
-            npages,
-            grown_perms,
-            total_stack_bytes,
-            total_mapped_bytes,
-        })
-    }
-
-    /// Verify that lazy stack metadata would not annex an orphaned hardware
-    /// leaf. Linux can rely on page-table reachability through its VMA tree;
-    /// NARF keeps this stronger explicit PTE/Region ownership check.
-    unsafe fn stack_growth_range_is_unmapped(&self, plan: StackGrowthPlan) -> bool {
-        for index in 0..=plan.npages {
-            let page = VirtAddr::new(plan.new_guard_base + index * 0x1000);
-            #[cfg(target_arch = "x86_64")]
-            {
-                // SAFETY: forwarded live-root contract; translation performs
-                // a read-only walk of this address space's user page tables.
-                if unsafe { crate::x86_64::paging::translate(self.root, page) }.is_some() {
-                    return false;
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                // SAFETY: same contract for the live TTBR0 root.
-                if unsafe { crate::aarch64::paging::translate(self.root, page) }.is_some() {
-                    return false;
-                }
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                let _ = page;
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Grow a stack without Linux task-specific resource limits.
-    ///
-    /// # Safety
-    /// The low-memory kernel alias and `self.root` must be live, and the frame
-    /// allocator must be initialized.
-    pub unsafe fn try_grow_stack(&self, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
-        // SAFETY: caller's contract is forwarded with no effective limit for
-        // kernel-internal/tests that do not have Linux task credentials.
-        unsafe { self.try_grow_stack_limited(vaddr, StackGrowthLimits::UNLIMITED) }
-    }
-
-    /// Grow a stack after admitting the expansion against Linux task limits.
-    ///
-    /// Like Linux `expand_downwards`, this publishes lazy VMA coverage for the
-    /// complete gap but backs only the faulting page. An eagerly locked stack
-    /// is the exception: its complete newly-grown interval is populated on a
-    /// best-effort basis before the faulting page receives its final attempt.
-    ///
-    /// # Safety
-    /// Same live-root, kernel-alias, and allocator requirements as
-    /// [`Self::try_grow_stack`].
-    pub unsafe fn try_grow_stack_limited(
-        &self,
-        vaddr: VirtAddr,
-        limits: StackGrowthLimits,
-    ) -> Result<(), AddressSpaceError> {
-        // SAFETY: forward the caller's live-root/alias/allocator contract.
-        unsafe { self.try_grow_stack_with_limits(vaddr, || limits) }
-    }
-
-    /// Resolve task limits only for faults near a real stack guard.
-    ///
-    /// Invalid user addresses need no credential or resource-limit lookup.
-    /// `limits` runs once, outside every VMA/page-table lock, after a read-only
-    /// candidate lookup. Both subsequent transactions still validate the full
-    /// topology and returned limits; the candidate is never admission authority.
-    ///
-    /// # Safety
-    /// Same requirements as [`Self::try_grow_stack`]. The provider must return
-    /// the limits applicable to the faulting task for this growth attempt.
-    pub unsafe fn try_grow_stack_with_limits(
-        &self,
-        vaddr: VirtAddr,
-        limits: impl FnOnce() -> StackGrowthLimits,
-    ) -> Result<(), AddressSpaceError> {
-        let v_page = vaddr.as_u64() & !0xFFFu64;
-        {
-            let regions = self.regions.lock();
-            Self::stack_guard_for_fault(&regions, v_page).ok_or(AddressSpaceError::Unmapped)?;
-        }
-        let limits = limits();
-        // Preflight under the VMA transaction. The final transaction repeats
-        // every limit/topology check because a CLONE_VM peer may mutate the
-        // stack between these critical sections.
-        let plan = {
-            let _vma_guard = self.vma_transaction.lock();
-            let huge = self.huge_regions.lock();
-            let regions = self.regions.lock();
-            let huge_bytes = huge
-                .iter()
-                .fold(0u64, |total, region| total.saturating_add(region.len));
-            Self::stack_growth_plan(&regions, huge_bytes, v_page, limits)?
-        };
-
-        let _vma_guard = self.vma_transaction.lock();
-        // Deferred-flush publisher gate (see `map_region_inner`): the grown
-        // interval, new guard page included, is published below with no
-        // invalidation of its own, and a mapping that used to sit under the
-        // stack may have an unmap still parked there. The held VMA
-        // transaction keeps a new unmap from parking in it before
-        // publication. Linux `expand_downwards` relies on the earlier
-        // munmap having finished its `tlb_finish_mmu`.
-        self.flush_deferred_if_overlapping(plan.new_guard_base, plan.npages.saturating_add(1));
-        let huge = self.huge_regions.lock();
-        let mut regions = self.regions.lock();
-        let huge_bytes = huge
-            .iter()
-            .fold(0u64, |total, region| total.saturating_add(region.len));
-        let current = Self::stack_growth_plan(&regions, huge_bytes, v_page, limits);
-        if current != Ok(plan) {
-            return Err(current.err().unwrap_or(AddressSpaceError::Unmapped));
-        }
-
-        // The VMA topology says this interval is empty. Reject an unexpected
-        // present leaf without replacing or unmapping it.
-        // SAFETY: caller supplies the live root; the region lock excludes
-        // concurrent demand publication while the page tables are inspected.
-        if !unsafe { self.stack_growth_range_is_unmapped(plan) } {
-            return Err(AddressSpaceError::NotImplemented);
-        }
-
-        // Removal plus two insertions grows the VMA index by one. Reserve both
-        // publications before mutation so neither can fail after the old guard
-        // is removed, and reuse that guard's zero backing vector.
-        regions.try_reserve_nodes(2)?;
-        // `acct_stack_growth`.
-        let charge = regions.enough_memory(plan.grown_perms, plan.npages * 0x1000)?;
-        let mut guard = regions
-            .remove(plan.guard_base)
-            .expect("stack guard disappeared under region lock");
-        debug_assert!(guard.phys.indexed().all(|(_, phys)| phys.raw() == 0));
-        guard.base = VirtAddr::new(plan.new_guard_base);
-        guard.len = 0x1000;
-        guard.perms = RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT;
-
-        assert!(regions
-            .insert_reserved(Region {
-                base: VirtAddr::new(plan.v_page),
-                len: plan.npages * 0x1000,
-                perms: plan.grown_perms,
-                // Metadata-only expansion: `finish_demand_page` grows this
-                // materialized prefix when individual pages are touched.
-                phys: Vec::new().into(),
-            })
-            .is_none());
-        assert!(regions.insert_reserved(guard).is_none());
-        self.settle_commit(&mut regions, charge);
-        // Both insertions invalidated the stack-chain cache. The new chain is
-        // exactly the admitted old chain plus this interval; publish that
-        // identity while the VMA transaction still excludes mutation. (The
-        // mm-counters need no help — the guard remove/reinsert and the grown
-        // region's insert maintained them.)
-        regions
-            .stack_chain_cache
-            .set(Some((plan.new_guard_base + 0x1000, plan.total_stack_bytes)));
-        drop(regions);
-        drop(huge);
-        // `expand_downwards` moves the start of the VMA, which keeps its policy.
-        crate::mempolicy::stack_grew(self.identity(), plan.guard_base + 0x1000, plan.v_page);
-        drop(_vma_guard);
-
-        if plan.grown_perms.contains(RegionPerms::LOCKED)
-            && !plan.grown_perms.contains(RegionPerms::LOCK_ONFAULT)
-        {
-            self.populate_locked_range_best_effort(plan.v_page, plan.v_page + plan.npages * 0x1000);
-        }
-        // Where a fault on the page would put it.
-        crate::mempolicy::with_mapping_policy(self.identity(), plan.v_page, || {
-            // SAFETY: the lazy stack VMA now owns this address and the caller
-            // supplied the live root/kernel alias/allocator contract.
-            unsafe { self.demand_alloc_page(VirtAddr::new(plan.v_page)) }
-        })
-    }
-
     /// Return whether base-page regions cover every byte in `[lo, hi)`.
     ///
     /// The region table is ordered by base, so coverage starts at the one
@@ -12951,8 +12582,7 @@ impl AddressSpace {
             regions.for_each_overlapping(lo, hi, |region| {
                 let rb = region.base.as_u64();
                 let re = rb.saturating_add(region.len);
-                let exempt = (region.perms.contains(RegionPerms::LOCK_EXEMPT)
-                    || region.perms.contains(RegionPerms::STACK_GUARD))
+                let exempt = region.perms.contains(RegionPerms::LOCK_EXEMPT)
                     && (flag == RegionPerms::LOCKED || flag == RegionPerms::LOCK_ONFAULT);
                 if !exempt && region.perms.contains(flag) != set {
                     let split_lo = lo.max(rb);
@@ -12980,8 +12610,7 @@ impl AddressSpace {
         for region in regions.overlapping(lo, hi) {
             let rb = region.base.as_u64();
             let re = rb.saturating_add(region.len);
-            let exempt = (region.perms.contains(RegionPerms::LOCK_EXEMPT)
-                || region.perms.contains(RegionPerms::STACK_GUARD))
+            let exempt = region.perms.contains(RegionPerms::LOCK_EXEMPT)
                 && (flag == RegionPerms::LOCKED || flag == RegionPerms::LOCK_ONFAULT);
             if exempt || region.perms.contains(flag) == set {
                 continue;
@@ -13025,8 +12654,7 @@ impl AddressSpace {
         let mut locked_add = 0u64;
         let mut locked_sub = 0u64;
         regions.for_each_overlapping_mut(lo, hi, |region| {
-            let exempt = (region.perms.contains(RegionPerms::LOCK_EXEMPT)
-                || region.perms.contains(RegionPerms::STACK_GUARD))
+            let exempt = region.perms.contains(RegionPerms::LOCK_EXEMPT)
                 && (flag == RegionPerms::LOCKED || flag == RegionPerms::LOCK_ONFAULT);
             if exempt || region.perms.contains(flag) == set {
                 return;
@@ -13130,7 +12758,7 @@ impl AddressSpace {
                 let huge_bytes = huge
                     .iter()
                     .fold(0u64, |total, region| total.saturating_add(region.len));
-                if regions.accounted_mapped_bytes().saturating_add(huge_bytes) > limit_bytes {
+                if regions.mapped_bytes().saturating_add(huge_bytes) > limit_bytes {
                     return Err(AddressSpaceError::LockLimit);
                 }
             }
@@ -13143,9 +12771,7 @@ impl AddressSpace {
                 let mut locked_add = 0u64;
                 let mut locked_sub = 0u64;
                 regions.for_each_mut(|region| {
-                    if region.perms.contains(RegionPerms::STACK_GUARD)
-                        || region.perms.contains(RegionPerms::LOCK_EXEMPT)
-                    {
+                    if region.perms.contains(RegionPerms::LOCK_EXEMPT) {
                         return;
                     }
                     let was = region.perms.contains(RegionPerms::LOCKED);
@@ -13607,9 +13233,8 @@ impl AddressSpace {
     /// 4. Re-materialise the affected (post-split) region's PTEs.
     ///
     /// `new_perms` is interpreted as a POSIX-prot mask only — any
-    /// internal flags (LOCKED, STACK_GUARD) in `new_perms.0` are
-    /// stripped before the assignment, so a stack-guard region
-    /// stays a stack guard even if user code mprotects across it.
+    /// internal flags (LOCKED, STACK_SEGMENT) in `new_perms.0` are
+    /// stripped before the assignment.
     /// The head and tail fragments preserve the original region's
     /// full perms field including those flags.
     ///
@@ -14064,9 +13689,6 @@ impl AddressSpace {
     ///   is a hint; an mlock'd page must stay resident). The region
     ///   is treated as "touched" for the return value but no frames
     ///   are released.
-    /// - STACK_GUARD pages stay guard pages — they were never
-    ///   backed, so there is nothing to release; the routine is a
-    ///   no-op for those.
     ///
     /// Returns:
     /// - `Ok(())` on a successful pass or zero-length no-op.
@@ -14887,7 +14509,7 @@ impl AddressSpace {
         // them together are allowed.
         let account = RegionPerms::ACCOUNT;
         let mut charge = Committed::new();
-        let total_vm = Some(parent.accounted_mapped_bytes() >> 12);
+        let total_vm = Some(parent.mapped_bytes() >> 12);
         if charge
             .try_charge(parent.acct.account_bytes >> 12, total_vm)
             .is_err()
@@ -18817,7 +18439,7 @@ fn smoke_memory_region_accounting_caches_track_mutation() -> TestResult {
         })
         .expect("cache test RegionIndex reservation")
         .is_none());
-    if table.mapped_bytes() != 0x1000 || table.contiguous_stack_bytes_from(base) != 0x1000 {
+    if table.mapped_bytes() != 0x1000 {
         return TestResult::Fail("initial VMA accounting is wrong");
     }
     if table.acct.resident_pages != 0 || !consistent(&table) {
@@ -18825,7 +18447,7 @@ fn smoke_memory_region_accounting_caches_track_mutation() -> TestResult {
     }
 
     // Backing-slot publication (the demand-fault shape): the flat counters
-    // and the stack chain are untouched; resident accounting is the fault
+    // are untouched; resident accounting is the fault
     // path's job (`finish_demand_page` — exercised at the AddressSpace layer).
     let region = table
         .containing_backing_mut(base)
@@ -18835,7 +18457,7 @@ fn smoke_memory_region_accounting_caches_track_mutation() -> TestResult {
         .expect("cache test backing reservation");
     region.store_backing(0, PhysAddr::new(0x4000));
     table.acct.resident_pages += 1; // what finish_demand_page does
-    if table.stack_chain_cache.get() != Some((base, 0x1000)) || !consistent(&table) {
+    if !consistent(&table) {
         return TestResult::Fail("backing-only mutation broke topology accounting");
     }
 
@@ -18847,11 +18469,7 @@ fn smoke_memory_region_accounting_caches_track_mutation() -> TestResult {
         .insert(grown)
         .expect("cache test regrow reservation")
         .is_none());
-    if table.mapped_bytes() != 0x2000
-        || table.contiguous_stack_bytes_from(base) != 0x2000
-        || table.acct.resident_pages != 1
-        || !consistent(&table)
-    {
+    if table.mapped_bytes() != 0x2000 || table.acct.resident_pages != 1 || !consistent(&table) {
         return TestResult::Fail("VMA length mutation retained stale accounting");
     }
     assert!(table
@@ -18863,7 +18481,7 @@ fn smoke_memory_region_accounting_caches_track_mutation() -> TestResult {
         })
         .expect("cache test successor reservation")
         .is_none());
-    if table.mapped_bytes() != 0x3000 || table.contiguous_stack_bytes_from(base) != 0x3000 {
+    if table.mapped_bytes() != 0x3000 {
         return TestResult::Fail("VMA insertion retained stale accounting");
     }
     if table.acct.wnx_bytes != 0x3000 || !consistent(&table) {
@@ -18876,9 +18494,6 @@ fn smoke_memory_region_accounting_caches_track_mutation() -> TestResult {
         .insert(successor)
         .expect("cache test reperm reservation")
         .is_none());
-    if table.contiguous_stack_bytes_from(base) != 0x2000 {
-        return TestResult::Fail("permission mutation retained a stale stack chain");
-    }
     if table.acct.wnx_bytes != 0x2000 || !consistent(&table) {
         return TestResult::Fail("permission mutation retained stale wnx accounting");
     }

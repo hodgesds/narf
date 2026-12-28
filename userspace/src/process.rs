@@ -30,46 +30,32 @@ use crate::{
     loader::LoadBytesError, AuxEntry, EntryPoint, ProcessId,
 };
 
-/// Eagerly-committed top-of-stack window: 128 KiB of real frames at the
-/// high end of the reserved stack region. argv/envp/auxv/AT_RANDOM are
-/// laid out here at load time, and ordinary startup call chains run
-/// inside it. Everything below is reserved-but-lazy (see
-/// `DEFAULT_USER_STACK_RESERVED`) and demand-zeroes on first access.
+/// What the stack of a new program has below its arguments (`setup_arg_pages`:
+/// "randomly 32*4k (or 2*64k) pages"), if RLIMIT_STACK allows it. None of it has a page
+/// before it is touched. The stack grows from there, up to RLIMIT_STACK
+/// (`AddressSpace::try_grow_stack_with_limits`).
 pub const DEFAULT_USER_STACK_BYTES: u64 = 128 * 1024;
 
-/// Reserved virtual extent of the main-thread stack region: a full
-/// RLIMIT_STACK (8 MiB, matching `sys_getrlimit`). This must be the
-/// *reserved* span, not just the committed window, because musl's
-/// main-thread `pthread_getattr_np` reports the stack size by probing
-/// downward with `mremap` until it reaches the stack region's base
-/// (the one address where `grow_region` returns Ok) — so the reported
-/// size equals the region's VA length. Qt/QML's V4 engine derives its
-/// C++ recursion limit from that value; if the region were only 128 KiB
-/// V4 computes a ~128 KiB budget and throws "Maximum call stack size
-/// exceeded" on modest recursion (e.g. plasmashell's desktop-layout.js).
-/// Only the top `DEFAULT_USER_STACK_BYTES` are physically backed up
-/// front; the rest costs one lazy `phys 0` slot each (no RAM until
-/// touched).
+/// RLIMIT_STACK of a program that nobody gave another one (`_STK_LIM`).
 pub const DEFAULT_USER_STACK_RESERVED: u64 = 8 * 1024 * 1024;
 
-/// Exclusive top of the user stack region (highest byte + 1). RSP starts
-/// just below here; argv/auxv are laid downward from it. Sits just below
+/// Exclusive top of the user stack region (highest byte + 1) without
+/// randomization, which moves it down by up to
+/// [`USER_STACK_RANDOM_BITS`](narf_memory::kaslr::USER_STACK_RANDOM_BITS). RSP starts
+/// just below it; argv/auxv are laid downward from it. Sits just below
 /// the 128-TiB low-half canonical boundary, inside PML4[255].
 pub const DEFAULT_USER_STACK_TOP: u64 = 0x0000_7FFF_FFFE_0000;
 
-/// Low (base) virtual address of the user stack region — `TOP - RESERVED`.
-/// Stage-4 refinement will let the loader pick per-process.
-pub const DEFAULT_USER_STACK_BASE: u64 = DEFAULT_USER_STACK_TOP - DEFAULT_USER_STACK_RESERVED;
+/// The lowest address of any stack with the default RLIMIT_STACK.
+pub const DEFAULT_USER_STACK_BASE: u64 = DEFAULT_USER_STACK_TOP
+    - (1 << narf_memory::kaslr::USER_STACK_RANDOM_BITS)
+    - DEFAULT_USER_STACK_RESERVED;
 
 /// Exclusive top of an IA-32 task's stack region: `STACK_TOP` is
 /// `TASK_SIZE_LOW` = `IA32_PAGE_OFFSET` for a `TIF_ADDR32` task
 /// (`arch/x86/include/asm/page_64_types.h`), the end of its 32-bit
 /// address space.
 pub const COMPAT32_USER_STACK_TOP: u64 = narf_memory::AddressSpace::COMPAT32_TASK_SIZE;
-
-/// Base of an IA-32 task's stack region: the same RLIMIT_STACK reservation
-/// as the 64-bit one, under [`COMPAT32_USER_STACK_TOP`].
-pub const COMPAT32_USER_STACK_BASE: u64 = COMPAT32_USER_STACK_TOP - DEFAULT_USER_STACK_RESERVED;
 
 #[derive(Clone, Debug)]
 pub struct LoadedMapping {
@@ -222,7 +208,7 @@ impl From<LoadBytesError> for ProcessLoadError {
 }
 
 /// Parse + load `bytes` into a fresh `UserProcess` with a mapped
-/// stack at `DEFAULT_USER_STACK_BASE ..+ DEFAULT_USER_STACK_BYTES`.
+/// stack below `DEFAULT_USER_STACK_TOP`.
 /// `stack_top` points at the highest mapped byte; nothing is laid
 /// out on the stack — `_start` reads zeroes if it tries to fetch
 /// argc.
@@ -687,66 +673,38 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         }
     }
 
-    // Allocate + map a user stack. The region reserves a full
-    // RLIMIT_STACK of VA (`DEFAULT_USER_STACK_RESERVED`) but only
-    // eagerly backs the top `DEFAULT_USER_STACK_BYTES` — where argv/
-    // envp/auxv live and startup runs. The lower pages are lazy
-    // (`phys 0`): demand-zeroed on first access exactly like anonymous
-    // mmap, so a deep recursion grows the committed footprint on demand
-    // without pinning 8 MiB of RAM per process. Reserving the full VA
-    // extent is what lets musl's main-thread `pthread_getattr_np` report
-    // a real 8 MiB stack (see `DEFAULT_USER_STACK_RESERVED`). Frames come
-    // from the global freelist (not contiguous), so they are named page by
-    // page, low→high; index 0 == region base.
-    // Stack-top jitter, mirroring Linux's `randomize_stack_top()`: the high
-    // end moves *down* by a random page-aligned amount inside the reserved
-    // window, so `DEFAULT_USER_STACK_BASE ..= DEFAULT_USER_STACK_TOP` still
-    // bounds the stack and only the entry RSP varies.
+    // Map the user stack as `setup_arg_pages` leaves it. Its end moves down by a
+    // random number of pages (`randomize_stack_top`). An IA-32 task's stack ends
+    // below `TASK_SIZE_32` (`STACK_TOP` = `IA32_PAGE_OFFSET` under `TIF_ADDR32`).
     //
-    // This has to be picked BEFORE the backing is laid out. The loader
-    // writes argv/envp/auxv (and the AT_RANDOM block) straight through the
-    // direct map rather than by faulting, so those pages must already have
-    // frames — which means the eagerly-committed window has to end at the
-    // jittered top, not at the region end. Jittering after the fact put the
-    // top in the lazy `phys 0` range and the writes silently found nothing.
-    //
-    // An IA-32 task's region is the same reservation ending at
-    // `TASK_SIZE_32` (`STACK_TOP` = `IA32_PAGE_OFFSET` under `TIF_ADDR32`).
-    let (stack_region_top, stack_region_base) = if compat32 {
-        (COMPAT32_USER_STACK_TOP, COMPAT32_USER_STACK_BASE)
+    // What the loader writes there itself, the arguments, the AT_RANDOM block and
+    // the auxv, goes through the direct map rather than by faulting. So those pages
+    // are allocated here, and no others.
+    let nominal_top = if compat32 {
+        COMPAT32_USER_STACK_TOP
     } else {
-        (DEFAULT_USER_STACK_TOP, DEFAULT_USER_STACK_BASE)
+        DEFAULT_USER_STACK_TOP
     };
     let stack_top_v = if crate::handlers::randomize_user_layout() {
-        narf_memory::kaslr::user_stack_top(stack_region_top)
+        narf_memory::kaslr::user_stack_top(nominal_top, compat32)
     } else {
-        stack_region_top
+        nominal_top
     };
     // Publish it for `/proc/<pid>/stat`'s startstack, which used to report
     // the fixed nominal top.
     address_space.set_stack_top(stack_top_v);
+    let stack_size = InitialStack::of(
+        argv,
+        envp,
+        execfn,
+        crate::handlers::current_stack_growth_limits().stack_bytes,
+    )
+    .ok_or(ProcessLoadError::StackOverflow)?;
+    let stack_region_base = stack_top_v - stack_size.pages * PAGE_BYTES;
 
-    let total_pages = (DEFAULT_USER_STACK_RESERVED >> 12) as usize;
-    // The argument block is written through the direct map, so all of it
-    // must be committed: the usual window plus the strings and pointer
-    // arrays (execve bounds them at 6 MiB, `bprm_stack_limits`). Never past
-    // the jittered top's share of the region; a block that cannot fit fails
-    // as `StackOverflow` in `init_sysv_stack`.
-    let jitter_pages = ((stack_region_top - stack_top_v) >> 12) as usize;
-    let commit_pages = core::cmp::min(
-        ((DEFAULT_USER_STACK_BYTES + arg_block_bytes(argv, envp, execfn) + 0xFFF) >> 12) as usize,
-        total_pages.saturating_sub(jitter_pages),
-    );
-    // Pages above the jittered top: reserved VA that the initial stack never
-    // uses. Clamped so a future widening of the jitter window can't eat into
-    // the committed window.
-    let lazy_high = core::cmp::min(
-        ((stack_region_top - stack_top_v) >> 12) as usize,
-        total_pages.saturating_sub(commit_pages),
-    );
-    let lazy_low = total_pages - commit_pages - lazy_high;
-
-    let mut stack_perms = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT;
+    // `VM_STACK_FLAGS`, which has VM_ACCOUNT.
+    let mut stack_perms =
+        RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT | RegionPerms::ACCOUNT;
     if let Some(flags) = image.stack_flags {
         if flags.contains(crate::SegmentFlags::EXEC) {
             stack_perms = stack_perms | RegionPerms::EXEC;
@@ -756,16 +714,11 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         stack_perms = stack_perms | RegionPerms::EXEC;
     }
 
-    map_stack(
-        &address_space,
-        stack_region_base,
-        lazy_low..lazy_low + commit_pages,
-        stack_perms,
-    )?;
+    map_stack(&address_space, stack_region_base, &stack_size, stack_perms)?;
     loaded_mappings.push(LoadedMapping {
         addr: stack_region_base,
         file_len: 0,
-        len: DEFAULT_USER_STACK_RESERVED,
+        len: stack_size.pages * PAGE_BYTES,
         pgoff: 0,
         prot: if stack_perms.contains(RegionPerms::EXEC) {
             7
@@ -776,27 +729,6 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         inode: 0,
         filename: Some(alloc::string::String::from("[stack]")),
     });
-
-    // Stack guard: a single STACK_GUARD region one page BELOW
-    // the stack base. Carries no POSIX prot bits so materialize()
-    // skips installing a PTE — a stack-overflow access faults
-    // with P=0 and the user-mode #PF handler routes it into
-    // `AddressSpace::try_grow_stack`, which expands lazy stack
-    // metadata through the fault and moves the one-page guard below it
-    // (POSIX.1-2017 §2.2.2 leaves stack auto-extension
-    // implementation-defined). When the new guard would collide
-    // with an existing region the grow fails and the user gets
-    // a real SEGV — the explicit interval keeps the stack arena
-    // distinct from heap / mmap.
-    let guard_base = stack_region_base - 0x1000;
-    address_space
-        .map_region(Region {
-            base: VirtAddr::new(guard_base),
-            len: 0x1000,
-            perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![PhysAddr::new(0)].into(),
-        })
-        .map_err(stack_map_error)?;
 
     // Map the vDSO (+ its vvar page) read-only / RX into the process, so
     // libc can read the clock without a syscall. `vdso_base` (the ELF
@@ -823,10 +755,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         _ => ProcessLoadError::StackMaterializeFailed,
     })?;
 
-    // Extent of the stack below the (jittered) top — what
-    // `init_sysv_stack` treats as the writable window
-    // `[stack_top_v - stack_bytes, stack_top_v)`.
-    let stack_bytes = stack_top_v - stack_region_base;
+    // The part of the stack that has pages — what `init_sysv_stack` treats as
+    // the writable window `[stack_top_v - stack_bytes, stack_top_v)`.
+    let stack_bytes = stack_size.written * PAGE_BYTES;
 
     // AT_RANDOM: 16 bytes of CSPRNG-grade entropy living at the top
     // of the user stack. musl's __init_libc reads these for ASLR
@@ -1220,30 +1151,58 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
 // process-title helpers use the span from argv[0] through the final
 // environment string as one contiguous, positively sized buffer.
 
-/// Map the main stack's region at `base`, with zeroed pages behind `committed`
-/// of its pages: the argv/auxv block and the first calls. The others are
-/// reserved, and get a page at the first access or, above the jittered top,
-/// never.
+const PAGE_BYTES: u64 = narf_memory::PAGE_SIZE;
+
+/// Room for what the loader writes besides the arguments: argc, the auxv, the
+/// AT_RANDOM block and AT_PLATFORM's string, and what aligns them.
+const STACK_TABLES_BYTES: u64 = 4096;
+
+/// How large the stack of a new program is, in pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InitialStack {
+    pages: u64,
+    /// The last ones, which the loader writes.
+    written: u64,
+}
+
+impl InitialStack {
+    /// `setup_arg_pages` with an RLIMIT_STACK of `limit` bytes: the pages of the
+    /// argument strings and 128 KiB more, or up to the limit. `None` if the limit has no
+    /// room for what is to be written (`create_elf_tables`, which gets EFAULT).
+    fn of(argv: &[&str], envp: &[&str], execfn: Option<&str>, limit: u64) -> Option<Self> {
+        let strings = arg_string_bytes(argv, envp, execfn);
+        let pointers = (argv.len() as u64 + envp.len() as u64 + 2) * 8;
+        let written = (strings + pointers + STACK_TABLES_BYTES).div_ceil(PAGE_BYTES);
+        // `bprm->p` starts below a last word that stays zero.
+        let strings = (strings + 8).div_ceil(PAGE_BYTES);
+        let limit = limit / PAGE_BYTES;
+        let expanded = (strings + DEFAULT_USER_STACK_BYTES / PAGE_BYTES).min(limit);
+        let pages = expanded.max(strings).max(written);
+        (written <= limit.max(strings)).then_some(Self { pages, written })
+    }
+}
+
+/// Map the main stack at `base`, with zeroed pages where the loader writes. The others
+/// get theirs at the first access.
 #[inline(never)]
 fn map_stack(
     space: &AddressSpace,
     base: u64,
-    committed: core::ops::Range<usize>,
+    size: &InitialStack,
     perms: RegionPerms,
 ) -> Result<(), ProcessLoadError> {
     let mut frames = NewFrames::default();
-    for index in committed {
+    for index in size.pages - size.written..size.pages {
         frames
-            .add(index)
+            .add(index as usize)
             .map_err(|_| ProcessLoadError::StackAllocFailed)?;
     }
-    let pages = (DEFAULT_USER_STACK_RESERVED >> 12) as usize;
     frames
-        .map(space, base, pages, perms)
+        .map(space, base, size.pages as usize, perms)
         .map_err(stack_map_error)
 }
 
-/// Why the stack's region or its guard could not be mapped.
+/// Why the stack could not be mapped.
 fn stack_map_error(error: AddressSpaceError) -> ProcessLoadError {
     match error {
         AddressSpaceError::AllocationFailed => ProcessLoadError::StackAllocFailed,
@@ -1251,18 +1210,12 @@ fn stack_map_error(error: AddressSpaceError) -> ProcessLoadError {
     }
 }
 
-/// Bytes of the initial argument block below the stack top: every argv and
-/// envp string with its NUL, `AT_EXECFN`'s copy, and the two NULL-terminated
-/// pointer arrays at native width. The auxv and the AT_RANDOM block are a few
-/// hundred bytes and come out of the committed window's headroom.
-fn arg_block_bytes(argv: &[&str], envp: &[&str], execfn: Option<&str>) -> u64 {
-    let strings: u64 = argv
-        .iter()
-        .chain(envp)
-        .chain(execfn.as_ref())
+/// Bytes of the argument strings: every argv and envp string with its NUL, and
+/// `AT_EXECFN`'s copy.
+fn arg_string_bytes(argv: &[&str], envp: &[&str], execfn: Option<&str>) -> u64 {
+    (argv.iter().chain(envp).chain(execfn.as_ref()))
         .map(|s| s.len() as u64 + 1)
-        .sum();
-    strings + (argv.len() as u64 + envp.len() as u64 + 2) * 8
+        .sum()
 }
 
 /// Errors `init_sysv_stack` can surface.
@@ -2024,4 +1977,32 @@ mod closes_fork_exec_wiring_tests {
         assert!(!c.followons.drop_post_interp_materialize);
         assert_eq!(c.gap, GapVerdict::ClockOnly);
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod stack_size_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// How large `setup_arg_pages` makes a stack under a limit.
+    fn smoke_exec_stack_size_follows_the_limit() -> TestResult {
+        const PAGES: u64 = DEFAULT_USER_STACK_BYTES / PAGE_BYTES;
+        let long = "x".repeat(2 * PAGE_BYTES as usize);
+        let size = |argv: &[&str], limit_pages: u64| {
+            InitialStack::of(argv, &["a=b"], Some("/bin/x"), limit_pages * PAGE_BYTES)
+        };
+        let of = |pages, written| Some(InitialStack { pages, written });
+        if size(&["x"], 2048) != of(1 + PAGES, 2) || size(&[&long], 2048) != of(3 + PAGES, 4) {
+            return TestResult::Fail("a stack is not its arguments and 128 KiB");
+        }
+        if size(&["x"], 20) != of(20, 2) || size(&["x"], u64::MAX / PAGE_BYTES) != of(1 + PAGES, 2)
+        {
+            return TestResult::Fail("RLIMIT_STACK does not cap the first stack");
+        }
+        if size(&["x"], 1).is_some() || size(&[&long], 4) != of(4, 4) {
+            return TestResult::Fail("a stack that does not fit was made");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/exec", smoke_exec_stack_size_follows_the_limit);
 }

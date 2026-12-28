@@ -396,8 +396,9 @@ kernel_test_in!(
 const TASK_SIZE_32: u64 = 0xFFFF_E000;
 /// `TASK_UNMAPPED_BASE` for a 32-bit task: `PAGE_ALIGN(TASK_SIZE_32 / 3)`.
 const COMPAT_MMAP_BASE: u64 = 0x5555_5000;
-/// RLIMIT_STACK-sized stack reservation under `TASK_SIZE_32`.
-const COMPAT_STACK_RESERVED: u64 = 8 * 1024 * 1024;
+/// How far below `TASK_SIZE_32` the first stack pointer is at most: 8 MiB of
+/// randomization, and what the arguments take.
+const COMPAT_STACK_WINDOW: u64 = 9 * 1024 * 1024;
 
 const AT_PHDR: u32 = 3;
 const AT_PHENT: u32 = 4;
@@ -547,7 +548,7 @@ fn unload(proc: crate::UserProcess) {
 ///
 ///   * the image maps where an ET_EXEC asks, below `TASK_SIZE_32`;
 ///   * `STACK_TOP` is `TASK_SIZE_LOW` = `IA32_PAGE_OFFSET`, so `esp` sits in
-///     the RLIMIT_STACK window under 0xFFFFe000, 16-byte aligned
+///     the randomization window under 0xFFFFe000, 16-byte aligned
 ///     (`STACK_ROUND`);
 ///   * `create_elf_tables` writes `elf_addr_t` = `Elf32_Addr` words: a 4-byte
 ///     `argc`, 4-byte `argv`/`envp` pointers and 8-byte `Elf32_auxv_t`;
@@ -572,7 +573,7 @@ fn smoke_compat32_static_image_loads_in_a_32bit_layout() -> TestResult {
             return Err("i386 text is not mapped at 0x08048000");
         }
         let esp = proc.stack_top.as_u64();
-        if !(TASK_SIZE_32 - COMPAT_STACK_RESERVED..TASK_SIZE_32).contains(&esp) {
+        if !(TASK_SIZE_32 - COMPAT_STACK_WINDOW..TASK_SIZE_32).contains(&esp) {
             return Err("startup esp is not in the stack window under TASK_SIZE_32");
         }
         if esp & 0xF != 0 {

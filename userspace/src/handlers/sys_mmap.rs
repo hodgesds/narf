@@ -866,6 +866,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     if no_reserve {
         perms = perms | RegionPerms::NORESERVE;
     }
+    // The switch above lets only a private anonymous mapping have it. A hugetlb
+    // one does not grow (`expand_stack_locked` is not for a file).
+    if flags & MAP_GROWSDOWN != 0 && !shared && file.is_none() && huge_size.is_none() {
+        perms = perms | RegionPerms::STACK_SEGMENT;
+    }
     // `VM_MAYWRITE` and `VM_MAYEXEC`, which every branch below publishes with
     // the mapping: "if (!(file->f_mode & FMODE_WRITE)) vm_flags &=
     // ~(VM_MAYWRITE | VM_SHARED);", "if (path_noexec(&file->f_path)) vm_flags

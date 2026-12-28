@@ -12,7 +12,7 @@ use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr};
 use crate::abi_test_support::*;
 use crate::elf::ExecBytes;
 use crate::loader::LoadError;
-use crate::process::DEFAULT_USER_STACK_BASE;
+use crate::process::DEFAULT_USER_STACK_TOP;
 use crate::{ElfError, LoadBytesError, ProcessLoadError, TlsError, UserProcess, TLS_REGION_BASE};
 
 const ET_EXEC: u16 = 2;
@@ -176,7 +176,7 @@ fn smoke_exec_load_failure_gives_the_pages_back() -> TestResult {
         ET_EXEC,
         &[
             TEXT,
-            header(PT_LOAD, TEXT_OFF, DEFAULT_USER_STACK_BASE, PAGE),
+            header(PT_LOAD, TEXT_OFF, DEFAULT_USER_STACK_TOP - PAGE, PAGE),
         ],
         TEXT_OFF + PAGE,
     );
@@ -204,10 +204,13 @@ fn smoke_exec_load_failure_gives_the_pages_back() -> TestResult {
                 .ok_or("an unreadable segment did not fail as such")
         }),
         pages_lost(|| {
-            (failure(load(&on_the_stack[..], &[argument.as_str()]))
-                == Some(ProcessLoadError::StackMapFailed))
-            .then_some(())
-            .ok_or("a segment in the place of the stack did not fail as such")
+            // The stack is where the segment is only if it is not randomized.
+            let randomized = narf_memory::kaslr::set_user_aslr(false);
+            let failed = failure(load(&on_the_stack[..], &[argument.as_str()]));
+            narf_memory::kaslr::set_user_aslr(randomized);
+            (failed == Some(ProcessLoadError::StackMapFailed))
+                .then_some(())
+                .ok_or("a segment in the place of the stack did not fail as such")
         }),
         pages_lost(|| {
             (failure(load(&on_the_tls[..], &["x"]))
@@ -489,7 +492,7 @@ fn smoke_exec_load_is_charged_to_the_memory_cgroup() -> TestResult {
             let during = user_charged_bytes();
             unload(loaded.map_err(|_| "the program did not load")?);
             let after = user_charged_bytes();
-            if during < before + SIZE + crate::process::DEFAULT_USER_STACK_BYTES {
+            if during < before + SIZE + PAGE {
                 return Err("the segment and the stack were not charged");
             }
             if after > before {
@@ -587,4 +590,63 @@ fn smoke_exec_load_tells_no_memory_from_a_bad_image() -> TestResult {
 kernel_test_in!(
     "userspace/exec",
     smoke_exec_load_tells_no_memory_from_a_bad_image
+);
+
+/// `setup_arg_pages`: the stack of a new program is its arguments and 128 KiB more, of
+/// which only what the loader wrote has pages. All of it counts as committed, and it
+/// grows to RLIMIT_STACK as it is used.
+fn smoke_exec_stack_begins_small_and_grows_to_its_limit() -> TestResult {
+    let program = image(ET_EXEC, &[TEXT], TEXT_OFF + PAGE);
+    let argument = "a".repeat(3 * PAGE as usize);
+    let Ok(process) = load(&program[..], &[argument.as_str()]) else {
+        return TestResult::Fail("the program did not load");
+    };
+    let result = (|| {
+        let space = &process.address_space;
+        let top = space.stack_top();
+        let stack = || {
+            space
+                .lookup(VirtAddr::new(top - 1))
+                .ok_or("there is no stack")
+        };
+        let first = stack()?;
+        // The word at the top makes the strings reach into a fourth page.
+        if first.base.as_u64() != top - (4 + 32) * PAGE || first.len != (4 + 32) * PAGE {
+            return Err("the stack is not the arguments and 128 KiB");
+        }
+        if !first.perms.contains(narf_memory::RegionPerms::ACCOUNT) {
+            return Err("the stack does not count as committed");
+        }
+        let backed = (first.phys.indexed()).filter(|(_, phys)| phys.raw() != 0);
+        if !(4..=6).contains(&backed.count()) {
+            return Err("more of the stack has pages than was written");
+        }
+        let limits = narf_memory::StackGrowthLimits {
+            stack_bytes: crate::process::DEFAULT_USER_STACK_RESERVED,
+            ..narf_memory::StackGrowthLimits::UNLIMITED
+        };
+        // SAFETY: the loaded address space has a live root, and the allocator and the
+        // direct map are up.
+        let grow = |to| unsafe { space.try_grow_stack_limited(VirtAddr::new(to), limits) };
+        let lowest = top - crate::process::DEFAULT_USER_STACK_RESERVED;
+        let before = space.committed_pages();
+        if grow(lowest - 8) != Err(AddressSpaceError::StackLimit) {
+            return Err("the stack grew past RLIMIT_STACK");
+        }
+        grow(lowest).map_err(|_| "the stack does not grow to RLIMIT_STACK")?;
+        let grown = (stack()?.len - first.len) / PAGE;
+        if stack()?.base.as_u64() != lowest || space.committed_pages() != before + grown {
+            return Err("what the stack grew by does not count as committed");
+        }
+        Ok(())
+    })();
+    unload(process);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "userspace/exec",
+    smoke_exec_stack_begins_small_and_grows_to_its_limit
 );

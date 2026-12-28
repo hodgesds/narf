@@ -3374,6 +3374,41 @@ pub unsafe fn translate(pml4_phys: PhysAddr, virt: VirtAddr) -> Option<PhysAddr>
     Some(e.addr()) // 4 KiB
 }
 
+/// Whether no page of `[lo, hi)`, both page aligned, is mapped. An entry without a
+/// table is passed over as a whole, so a large empty range is cheap.
+///
+/// # Safety
+/// As [`translate`].
+pub unsafe fn range_is_unmapped(pml4_phys: PhysAddr, lo: u64, hi: u64) -> bool {
+    let mut at = lo;
+    while at < hi {
+        let idx = WalkIndices::from_virt(VirtAddr::new(at));
+        let mut table = pml4_phys;
+        let absent = 'walk: {
+            for (index, bytes) in [
+                (idx.pml4, 1u64 << 39),
+                (idx.pdpt, 1 << 30),
+                (idx.pd, 1 << 21),
+                (idx.pt, 1 << 12),
+            ] {
+                // SAFETY: the root by the caller's contract, and below it a table that
+                // a present entry of the one above names.
+                let entry = unsafe { &*table.kernel_ptr::<PageTable>() }.entries[index];
+                if !entry.is_present() {
+                    break 'walk bytes;
+                }
+                if entry.flags().contains(PtFlags::HUGE_PAGE) {
+                    return false;
+                }
+                table = entry.addr();
+            }
+            return false;
+        };
+        at = (at & !(absent - 1)).saturating_add(absent);
+    }
+    true
+}
+
 /// Ensure the entry at `slot` references a present, non-huge
 /// intermediate table. Allocates a zeroed frame if the slot is empty.
 /// Returns the physical address of the next-level table.

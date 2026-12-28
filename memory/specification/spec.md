@@ -1250,7 +1250,7 @@ impl RegionPerms {
     pub const fn may(self, prot: RegionPerms) -> bool;
     /// Linux VM_SPECIAL analogue; never memory-lock eligible.
     pub const LOCK_EXEMPT: RegionPerms;
-    /// Provenance for growable user-stack fragments.
+    /// `VM_GROWSDOWN`: a stack, which grows down to an access below it.
     pub const STACK_SEGMENT: RegionPerms;
     /// Provenance for ordinary private anonymous mappings eligible for
     /// exact-adjacent metadata coalescing.
@@ -1422,7 +1422,7 @@ impl AddressSpace {
     pub const USER_HALF_END: u64;
     pub const COMPAT32_TASK_SIZE: u64;       // 0xFFFF_E000
     pub const COMPAT32_MMAP_BASE: u64;       // PAGE_ALIGN(TASK_SIZE_32 / 3)
-    pub const COMPAT32_MMAP_WINDOW_TOP: u64; // below the 8 MiB stack reservation
+    pub const COMPAT32_MMAP_WINDOW_TOP: u64; // below 8 MiB of stack, wherever it is
     pub const COMPAT32_MMAP_MIN_ADDR: u64;   // default vm.mmap_min_addr, 64 KiB
     /// Lifetime process PCID/ASID, or zero for the flushing fallback.
     pub fn translation_tag(&self) -> u16;
@@ -2047,22 +2047,21 @@ impl AddressSpace {
         -> Result<(), FixedRelocationError>;
     pub unsafe fn alias_shared_region_fixed_locked_limited(/* ... */)
         -> Result<Option<(u64, u64)>, FixedRelocationError>;
-    /// Fault-time stack growth checks all task-specific memory limits, then
-    /// publishes Linux-style lazy coverage for the gap and backs only the
-    /// faulting page. Eagerly VM_LOCKED growth best-effort populates the gap;
-    /// VM_LOCKONFAULT remains lazy. Pre-publication rejection changes nothing,
-    /// while post-publication backing failure retains the admitted VMA.
+    /// The stack above `fault`, which is in no mapping, begins at `fault` from now
+    /// on if `limits` allow it, and has a page there. A refusal changes nothing;
+    /// without memory for the page (`ReclaimPressure`) the stack has grown.
     pub unsafe fn try_grow_stack_limited(
         &self, fault: VirtAddr, limits: StackGrowthLimits,
     ) -> Result<(), AddressSpaceError>;
-    /// Reject non-stack faults before resolving task credentials or limits.
-    /// The provider runs once outside VMA locks for a nearby real guard.
-    /// Candidate discovery grants no admission: preflight and final mutation
-    /// still revalidate topology, all returned limits, and PTE ownership.
+    /// The same with limits that are asked for only if there is a stack above
+    /// `fault`, once and with no lock held.
     pub unsafe fn try_grow_stack_with_limits(
         &self, fault: VirtAddr, limits: impl FnOnce() -> StackGrowthLimits,
     ) -> Result<(), AddressSpaceError>;
 }
+/// `stack_guard_gap`, in bytes; set in pages.
+pub fn stack_guard_gap() -> u64;
+pub fn set_stack_guard_gap(pages: u64);
 
 /// Install the external shared-page owner's per-alias lifetime hooks.
 /// Every SHARED|EXTERNAL_REFS map retains each non-zero backing frame; unmap,
@@ -2888,7 +2887,7 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   separate. Merge preparation reserves by source block counts, and preserves
   every frame's page offset without allocating the gap. Reserve failure leaves
   the VMAs separate.
-  File, shared, heap, stack, guard, and special mappings never carry ordinary
+  File, shared, heap, stack, and special mappings never carry ordinary
   anonymous provenance. A region-wide COW marker is ignored only for
   compatibility and ORed into a complete-logical-prefix merge; virtual addresses, PTEs,
   backing order, per-page COW refcounts, and lock accounting are unchanged.
@@ -2997,29 +2996,30 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   The periodic NUMA sampler seeks to the VMA containing or succeeding its
   page-aligned cursor and stops at the first eligible resident slot, rather
   than rescanning all preceding VMAs/pages under the IRQ-safe region lock.
-- Down-growing user stacks admit the complete page-aligned interval against
-  RLIMIT_STACK, RLIMIT_AS, and inherited RLIMIT_MEMLOCK before moving the
-  synthetic guard. As in Linux `expand_downwards`, ordinary and
-  VM_LOCKONFAULT expansion publishes lazy VMA coverage and demand-backs only
-  touched pages; eagerly VM_LOCKED expansion best-effort populates the new
-  interval. The VMA transaction revalidates CLONE_VM topology and limits, VMA
-  index capacity is reserved before guard removal, and every hardware leaf in
-  the gap and replacement guard must be absent before metadata may claim it.
-  The mapped-byte and contiguous-stack totals are cached under the region
-  lock: insertion, removal, or structural/permission mutation invalidates the
-  relevant value, backing-only publication cannot change it, and successful
-  monotonic growth advances both totals by the admitted interval. A cache miss
-  recomputes from the authoritative ordered VMA index before any limit decision.
+- A stack (`STACK_SEGMENT`, `VM_GROWSDOWN`) is one mapping that is as large as the
+  program has used it. An access to an address without a mapping, whose next mapping
+  above is a stack, moves the start of that one down to the page accessed, as
+  `expand_downwards` does: within RLIMIT_STACK, RLIMIT_AS and, for a locked one,
+  RLIMIT_MEMLOCK of the task, if `vm.overcommit_memory` allows the pages, which then
+  count in `vm_committed_as`, and no closer than `stack_guard_gap` (256 pages; the
+  boot parameter of that name) to an accessible mapping below that is no stack. An
+  address that the kernel chooses for a mapping keeps the same distance from a stack
+  above it. The skipped pages stay lazy; an eagerly locked stack gets what it can of
+  them. All of it is checked and done under the VMA transaction and the lock of the
+  region table, after the limits were read with neither held, and nothing is changed
+  before everything is known to succeed: the index node is reserved, the pages are
+  committed, and no page of the interval may have a translation. The backing of the
+  mapping keeps its slots in place (`RegionBacking::prepend`), so growth page by page
+  costs the same however large the stack is. The page accessed is backed by the normal
+  demand-page ticket transaction; if that finds no memory the stack has grown all the
+  same, and the access is made again.
   VMA splits for locking or protection retain logical fragment lengths even
-  when their physical-backing prefixes are shorter. The faulting page is
-  zero-filled and gains rmap/PTE ownership only through the normal demand-page
-  ticket transaction. A backing failure after publication leaves the admitted
-  stack VMA in place, matching Linux fault semantics.
+  when their physical-backing prefixes are shorter.
 - An address space has at most `vm.max_map_count` mappings, give or take the one
   that `do_mmap`'s `>` lets through. Each Linux call that adds or splits a
   base-page region, and `Bootstrap`, asks under the VMA transaction, before it
   changes anything, and is refused whole with `MappingLimit`. Base-page and
-  hugetlb regions count; the stack guard and the pieces of a grown stack do not.
+  hugetlb regions count.
   Regions that Linux would have merged (compatible private anonymous neighbours,
   which are kept apart while they are sparse) are joined when the table reaches
   the limit, before anything is refused. A pass over the table stops joining once it has moved a bounded

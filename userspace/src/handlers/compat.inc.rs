@@ -4634,7 +4634,7 @@ pub fn __test_open_dir_fd(task: u64, path: &str) -> Option<u32> {
 // POSIX `brk(2)` shape: arg0 carries the requested new break, or 0
 // to query. The per-task break starts at a fixed default well above
 // the mmap cursor (`MMAP_CURSOR` starts at 0x4080..) and below the
-// user stack (`DEFAULT_USER_STACK_BASE = 0x7FFF_FFFC_0000`). Growing
+// user stack (`DEFAULT_USER_STACK_BASE`). Growing
 // the heap allocates frames + maps them R+W. Shrinking walks the
 // per-grow Region list and calls `unmap_region` on every Region whose
 // base falls in [new_break_aligned, cur_aligned) — the PTE walk inside
