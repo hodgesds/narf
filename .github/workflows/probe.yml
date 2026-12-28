@@ -1,0 +1,36 @@
+name: demo-probe
+on:
+  push:
+    branches: [claude/project-thread-b1tekw]
+    paths: [".github/workflows/probe.yml"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    name: probe ${{ matrix.v }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [musl, gnu, musl-home]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          gh run download 52401828059 --name demo-kernel --dir k & 
+          gh run download 52401828059 --name demo-parts --dir p &
+          wait
+          sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends busybox-static cpio musl-tools
+          pip install -q playwright; python3 -m playwright install --with-deps chromium >/dev/null
+          case ${{ matrix.v }} in
+            gnu) b=/bin/busybox ;;
+            *) b=p/demo-busybox/busybox; chmod +x $b ;;
+          esac
+          [ ${{ matrix.v }} = musl-home ] && sed -i 's|^export PATH=/bin|export PATH=/bin HOME=/tmp|' packaging/qemu-wasm/init.sh
+          dpkg-query -W -f '${Package} ${Version} ${Built-Using} ${Static-Built-Using}\n' busybox-static musl-dev
+          file $b
+          python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox $b --qemu p/demo-qemu --output site
+          python3 packaging/qemu-wasm/smoke.py site --timeout 120

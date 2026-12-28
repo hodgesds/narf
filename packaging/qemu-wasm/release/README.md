@@ -64,14 +64,23 @@ An update is unpacked over the old copy. The page is checked for changes on
 each visit and names the directory with the new files, so no cache has to be
 cleared. Directories of older builds can be removed after a day or so.
 
-With Cloudflare in front, only the `.js`, `.css` and `.bin` files are cached by
-default, and the default browser lifetime of four hours replaces
-shorter ones. A cache rule for the path covers the rest:
+## Behind Cloudflare
 
-- **Expression:** `(http.request.uri.path eq "/narf" or starts_with(http.request.uri.path, "/narf/"))`
+Cloudflare's proxy passes the headers on. Set the zone's encryption mode to **Full
+(strict)**. With **Flexible**, Caddy's redirect to HTTPS never ends.
+
+`check.py https://example.org/narf --connect 127.0.0.1` checks Caddy by itself on
+the server, and the same without `--connect` the whole way.
+
+Cloudflare caches only the `.js`, `.css` and `.bin` files by default, and its
+default browser lifetime of four hours replaces shorter ones. A cache rule for
+the path covers the rest:
+
+- **Expression:** `starts_with(http.request.uri.path, "/narf/")`
 - **Cache eligibility:** eligible for cache
 - **Edge TTL:** use the cache-control header if present
 - **Browser TTL:** respect origin
 
 `narf.caddy` sends `no-transform`, so that Cloudflare does not add its scripts to
-the page.
+the page. Cloudflare's terms for plans below Enterprise let it limit sites that
+serve mostly large files through its cache.
