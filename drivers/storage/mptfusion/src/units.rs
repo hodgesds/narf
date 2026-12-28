@@ -29,7 +29,7 @@ use narf_drivers_storage_core::scsi_disk::{
 use narf_drivers_storage_core::{scsi_scan, scsi_unit};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::adapter::{Adapter, Gate, Host, Pass, MEMBER};
 
@@ -41,7 +41,7 @@ pub(crate) const DEPTH_HIGH: u16 = 64;
 /// How long a unit may take to say what it is.
 const INQUIRY_MS: u64 = 5_000;
 
-static ADAPTERS: IrqSafeSpinLock<Vec<Arc<Adapter>>> = IrqSafeSpinLock::new(Vec::new());
+static ADAPTERS: SharedRegistryLock<Vec<Arc<Adapter>>> = SharedRegistryLock::new(Vec::new());
 
 /// Every live adapter.
 pub fn adapters() -> Vec<Arc<Adapter>> {

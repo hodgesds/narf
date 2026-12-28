@@ -153,7 +153,7 @@ const SCRATCH_DATA_OFF: usize = 0x600;
 /// out-of-bounds write reachable from any ≥6-sector registry read.
 const SCRATCH_DATA_MAX: usize = 4096 - SCRATCH_DATA_OFF;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 pub const AHCI_VENDOR: u16 = 0x8086;
 /// QEMU q35 ICH9 AHCI.
@@ -4928,8 +4928,8 @@ fn publish_atapi(ctrl: &'static Ahci, first_host_no: u32, first_print_id: u32) {
 /// `vec_box` suggestion of `Vec<Ahci>` would reintroduce the
 /// move-on-grow hazard.)
 #[allow(clippy::vec_box)]
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<alloc::boxed::Box<Ahci>>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static CONTROLLERS: SharedRegistryLock<alloc::vec::Vec<alloc::boxed::Box<Ahci>>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// The first probed HBA, WITHOUT holding the registry lock for the
 /// caller's use of it.

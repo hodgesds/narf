@@ -23,7 +23,7 @@ use narf_bus::{BarKind, BusAddr, BusDevice, BusDeviceCap, ProbeError};
 use narf_capabilities::{Cap, Write};
 use narf_interrupts::shared_intx::{SharedLine, Trigger};
 use narf_interrupts::IrqStatus;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_power::pci_intx::Intx;
 
 use crate::channel::{Channel, Host};
@@ -217,7 +217,7 @@ impl core::fmt::Debug for Controller {
     }
 }
 
-static CONTROLLERS: IrqSafeSpinLock<Vec<Arc<Controller>>> = IrqSafeSpinLock::new(Vec::new());
+static CONTROLLERS: SharedRegistryLock<Vec<Arc<Controller>>> = SharedRegistryLock::new(Vec::new());
 
 /// Every installed controller.
 pub fn controllers() -> Vec<Arc<Controller>> {

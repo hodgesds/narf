@@ -43,7 +43,7 @@ use narf_drivers_storage_core::scsi_disk::{
 use narf_drivers_storage_core::scsi_unit;
 use narf_io::{DmaBuffer, DmaDevice, IoError};
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::ring::{self, state, Completion, PAGE};
 
@@ -225,7 +225,7 @@ impl core::fmt::Debug for Adapter {
     }
 }
 
-static ADAPTERS: IrqSafeSpinLock<Vec<Arc<Adapter>>> = IrqSafeSpinLock::new(Vec::new());
+static ADAPTERS: SharedRegistryLock<Vec<Arc<Adapter>>> = SharedRegistryLock::new(Vec::new());
 
 /// Every probed adapter, in probe order.
 pub fn adapters() -> Vec<Arc<Adapter>> {
