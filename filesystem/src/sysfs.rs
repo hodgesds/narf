@@ -1263,18 +1263,23 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
 /// writes the `/run/udev/data` entry userspace (libinput, kwin's DRM seat
 /// lookup) depends on. The `Weak` ref avoids a closure↔kobject refcount cycle.
 pub fn kobject_add_uevent_attr(kobj: &Arc<Kobject>, body: String) {
+    kobject_add_live_uevent_attr(kobj, move || body.clone());
+}
+
+/// [`kobject_add_uevent_attr`] for a device whose variables change
+/// (`uevent_ops->uevent` runs for each event and each read): `body` makes
+/// them.
+pub fn kobject_add_live_uevent_attr<F>(kobj: &Arc<Kobject>, body: F)
+where
+    F: Fn() -> String + Send + Sync + 'static,
+{
     let weak = Arc::downgrade(kobj);
-    kobject_add_writable_attr(
-        kobj,
-        "uevent",
-        move || body.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(kobj, "uevent", body, move |data: &[u8]| {
+        if let Some(k) = weak.upgrade() {
+            kobject_emit_uevent_from_write(&k, data);
+        }
+        Ok(())
+    });
 }
 
 /// Emit a uevent for `kobj` with `action`.
