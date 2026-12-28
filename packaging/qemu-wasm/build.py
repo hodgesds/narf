@@ -130,6 +130,28 @@ def patch(path, before, after):
     path.write_text(source.replace(before, after))
 
 
+def check_busybox(busybox):
+    """Refuse a BusyBox that QEMU's CPU cannot run. A distribution that builds
+    for x86-64-v4 has AVX-512 in it, and init would die of an illegal
+    instruction, which panics the kernel."""
+    advice = "use one built for baseline x86-64, such as Debian's busybox-static"
+    notes = subprocess.check_output(["readelf", "-hlnW", busybox], text=True)
+    if "X86-64" not in notes or "INTERP" in notes:
+        raise ValueError(f"{busybox} is not a static x86_64 program, {advice}")
+    if any("ISA needed" in line and "x86-64-v4" in line for line in notes.splitlines()):
+        raise ValueError(f"{busybox} needs an x86-64-v4 CPU, which QEMU does not emulate, {advice}")
+    # Few builds have that note. QEMU's user mode emulates the same CPU.
+    emulator = shutil.which("qemu-x86_64") or shutil.which("qemu-x86_64-static")
+    if not emulator:
+        print("Install qemu-user to have BusyBox tried on the CPU that QEMU emulates.")
+        return
+    result = subprocess.run([emulator, "-cpu", "max", busybox, "sh", "-c", "echo $((6*7))"],
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode or result.stdout.strip() != "42":
+        raise ValueError(f"{busybox} does not run on the CPU that QEMU emulates "
+                         f"(exit status {result.returncode}), {advice}")
+
+
 def initramfs(busybox, root, output):
     for directory in ["bin", "dev", "proc", "sys", "tmp"]:
         (root / directory).mkdir()
@@ -152,6 +174,7 @@ def prepare(args):
         header = src.read(20)
     if header[:6] != b"\x7fELF\x02\x01" or header[18:] != b"\x3e\x00":
         raise ValueError("expected a little endian x86_64 ELF")
+    check_busybox(args.busybox)
     notes = subprocess.check_output(["readelf", "-n", args.kernel])
     if b"Xen" not in notes:
         raise ValueError("expected an x86_64 NARF ELF with a Xen PVH note")

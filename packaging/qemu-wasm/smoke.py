@@ -81,32 +81,40 @@ def smoke(url, engine, executable, timeout):
             if response.status >= 400:
                 raise RuntimeError(f"HTTP {response.status} for {response.url}")
         terminal = page.locator(".xterm-rows")
-        expect(terminal).to_contain_text("narf / #", timeout=timeout)
-        print("BusyBox prompt visible, testing keyboard input", flush=True)
-        page.locator(".xterm-helper-textarea").focus()
-        # Let xterm answer ash's initial cursor-position query.
-        page.wait_for_timeout(2000)
-        page.keyboard.type("echo NARF-$((6*7)); uname -r", delay=55)
-        page.keyboard.press("Enter")
-        expect(terminal).to_contain_text("NARF-42", timeout=timeout)
-        # The typed text does not contain the answer. Check the
-        # kernel identity in the response after the evaluated marker.
-        output = terminal.inner_text().split("NARF-42", 1)[1]
-        if "-narf" not in output:
-            page.wait_for_function(
-                """() => document.querySelector('.xterm-rows').innerText
-                   .split('NARF-42').at(-1).includes('-narf')""",
-                timeout=timeout,
-            )
-        # Let the input queue drain. A second, slowly typed command
-        # exercises nonblocking reads between individual keystrokes.
-        page.wait_for_timeout(3000)
-        page.keyboard.type("cd /tmp && echo AGAIN-$((23+19))", delay=100)
-        page.keyboard.press("Enter")
-        expect(terminal).to_contain_text("AGAIN-42", timeout=timeout)
-        expect(terminal).to_contain_text("narf /tmp #", timeout=timeout)
+        try:
+            use_shell(page, terminal, timeout)
+        except Exception:
+            print(f"terminal:\n{terminal.inner_text()}", flush=True)
+            raise
         print("PASS: NARF BusyBox returned uname -r and accepted a second command")
         browser.close()
+
+
+def use_shell(page, terminal, timeout):
+    expect(terminal).to_contain_text("narf / #", timeout=timeout)
+    print("BusyBox prompt visible, testing keyboard input", flush=True)
+    page.locator(".xterm-helper-textarea").focus()
+    # Let xterm answer ash's initial cursor-position query.
+    page.wait_for_timeout(2000)
+    page.keyboard.type("echo NARF-$((6*7)); uname -r", delay=55)
+    page.keyboard.press("Enter")
+    expect(terminal).to_contain_text("NARF-42", timeout=timeout)
+    # The typed text does not contain the answer. Check the
+    # kernel identity in the response after the evaluated marker.
+    output = terminal.inner_text().split("NARF-42", 1)[1]
+    if "-narf" not in output:
+        page.wait_for_function(
+            """() => document.querySelector('.xterm-rows').innerText
+               .split('NARF-42').at(-1).includes('-narf')""",
+            timeout=timeout,
+        )
+    # Let the input queue drain. A second, slowly typed command
+    # exercises nonblocking reads between individual keystrokes.
+    page.wait_for_timeout(3000)
+    page.keyboard.type("cd /tmp && echo AGAIN-$((23+19))", delay=100)
+    page.keyboard.press("Enter")
+    expect(terminal).to_contain_text("AGAIN-42", timeout=timeout)
+    expect(terminal).to_contain_text("narf /tmp #", timeout=timeout)
 
 
 if __name__ == "__main__":

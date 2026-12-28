@@ -13,6 +13,12 @@ GNU binutils, GNU cpio, curl, a static x86_64 BusyBox, and QEMU's
 `pvh.bin` option ROM. On Debian the last two come from `busybox-static`
 and `qemu-system-data`. Run these commands at the repository root.
 
+BusyBox has to be built for baseline x86-64. The emulated CPU has no AVX-512,
+which distributions that build for x86-64-v4, such as CachyOS, use everywhere.
+Such a BusyBox dies of an illegal instruction as init, and the kernel panics.
+The packager refuses it if `qemu-user` is installed to try it, or if the file
+says so itself.
+
 ```sh
 cargo narf build bzimage --arch=x86_64 --append='console=ttyS0 init=/bin/busybox -- sh /init.sh'
 python3 packaging/qemu-wasm/build.py \

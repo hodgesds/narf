@@ -38,7 +38,9 @@ jobs:
         id: cache
         uses: actions/cache@v5
         with:
-          path: target/x86_64-unknown-none/release/narf-frame
+          path: |
+            target/x86_64-unknown-none/release/narf-frame
+            target/x86_64-unknown-none/release/narf-frame.commit
           key: ${{ steps.tree.outputs.key }}
       - name: TEMPORARY take the kernel of run 52401828059
         id: earlier
@@ -50,6 +52,7 @@ jobs:
           test "$(git ls-tree FETCH_HEAD | grep -vP '\t(packaging|\.github|.*\.md)$' | sha256sum)" = \
             "$(git ls-tree HEAD | grep -vP '\t(packaging|\.github|.*\.md)$' | sha256sum)"
           gh run download 52401828059 --name demo-kernel --dir target/x86_64-unknown-none/release
+          echo fe6864e45980ab9565dde696e7534b3747fb50d1 >target/x86_64-unknown-none/release/narf-frame.commit
           echo done=true >>"$GITHUB_OUTPUT"
 
       - name: Set up Rust + shared compiler cache
@@ -68,14 +71,17 @@ jobs:
 
       - name: Build the kernel
         if: steps.cache.outputs.cache-hit != 'true' && steps.earlier.outputs.done != 'true'
-        run: >
-          cargo narf build bzimage --arch=x86_64
-          --append='console=ttyS0 init=/bin/busybox -- sh /init.sh'
+        run: |
+          cargo narf build bzimage --arch=x86_64 \
+            --append='console=ttyS0 init=/bin/busybox -- sh /init.sh'
+          git rev-parse HEAD >target/x86_64-unknown-none/release/narf-frame.commit
 
       - uses: actions/upload-artifact@v4
         with:
           name: demo-kernel
-          path: target/x86_64-unknown-none/release/narf-frame
+          path: |
+            target/x86_64-unknown-none/release/narf-frame
+            target/x86_64-unknown-none/release/narf-frame.commit
           if-no-files-found: error
           retention-days: 3
 
@@ -93,18 +99,25 @@ jobs:
           path: |
             target/demo-sources
             target/demo-qemu
-            target/demo-busybox
-          key: browser-demo-${{ hashFiles('packaging/qemu-wasm/release/sources.py', 'packaging/qemu-wasm/release/Dockerfile', 'packaging/qemu-wasm/release/busybox.sh') }}
+          key: browser-demo-emulator-${{ hashFiles('packaging/qemu-wasm/release/sources.py', 'packaging/qemu-wasm/release/Dockerfile') }}
+      - name: TEMPORARY take the emulator of run 52401828059
+        id: earlier
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52401828059 --name demo-parts --dir target
+          rm -r target/demo-busybox
+          echo done=true >>"$GITHUB_OUTPUT"
 
       - name: Collect the sources
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && steps.earlier.outputs.done != 'true'
         run: |
           pipx install meson==1.5.0
           python3 packaging/qemu-wasm/release/sources.py target/demo-sources
           ls -l target/demo-sources
 
       - name: Build BusyBox
-        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools linux-libc-dev
@@ -112,7 +125,7 @@ jobs:
           packaging/qemu-wasm/release/busybox.sh target/demo-sources target/demo-busybox
 
       - name: Build QEMU Wasm
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && steps.earlier.outputs.done != 'true'
         run: |
           docker build --progress=plain --output type=local,dest=target/demo-qemu \
             --file packaging/qemu-wasm/release/Dockerfile target/demo-sources
@@ -144,7 +157,7 @@ jobs:
       - name: Stage the site as the README says
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends busybox-static qemu-system-data cpio
+          sudo apt-get install -y --no-install-recommends busybox-static qemu-system-data qemu-user cpio
           python3 packaging/qemu-wasm/build.py --kernel target/demo-kernel/narf-frame --busybox /bin/busybox
           du -sh target/qemu-wasm
       - name: Boot it in Chromium
@@ -177,12 +190,12 @@ jobs:
       - name: Stage the site
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cpio brotli
+          sudo apt-get install -y --no-install-recommends cpio brotli qemu-user
           python3 packaging/qemu-wasm/build.py --kernel target/demo-kernel/narf-frame \
             --busybox target/demo-busybox/busybox --qemu target/demo-qemu
           python3 packaging/qemu-wasm/release/stage.py --site target/qemu-wasm \
             --sources target/demo-sources --qemu target/demo-qemu --busybox target/demo-busybox \
-            --work target/demo-work --output target/narf-demo
+            --kernel-commit "$(cat target/demo-kernel/narf-frame.commit)" --work target/demo-work --output target/narf-demo
           find target/narf-demo -type f -size +8k -printf '%s %P\n' | sort -rn | head -50
           # The page comes last, so that unpacking an update never leaves it
           # pointing at files that are not there yet.
@@ -240,4 +253,4 @@ jobs:
           python3 -m playwright install --with-deps ${{ matrix.browser }}
           # The bare path, so that the redirect is part of the test.
           python3 packaging/qemu-wasm/smoke.py http://localhost:8080/narf \
-            --browser ${{ matrix.browser }} --timeout 1200
+            --browser ${{ matrix.browser }} --timeout 420

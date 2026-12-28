@@ -37,7 +37,7 @@ COMPONENTS = [
      "MIT, and Apache-2.0 WITH LLVM-exception", "emscripten", ""),
     ("BusyBox 1.36.1", "initramfs.cpio", "GPL-2.0-only", "busybox",
      "busybox-1.36.1.tar.bz2 and busybox.config"),
-    ("musl 1.2.4", "linked into BusyBox", "MIT", "musl", ""),
+    ("musl @MUSL@", "linked into BusyBox", "MIT", "musl", ""),
     ("xterm.js 5.3.0", "xterm.js, xterm.css", "MIT", "xterm", ""),
     ("xterm-pty 0.11.1, and 0.10.1 in QEMU", "pty.js", "MIT", "xterm-pty", ""),
 ]
@@ -83,7 +83,7 @@ def crate_notices(tree, notices):
         "\n\n".join(f"{'=' * 78}\n{chr(10).join(names)}\n{'=' * 78}\n\n{text}" for text, names in texts.items()))
 
 
-def notice_page(output, commit, notices):
+def notice_page(output, commit, kernel_commit, notices, musl):
     rows = []
     for name, files, license_name, directory, source in COMPONENTS:
         texts = " ".join(f'<a href="./licenses/{path.relative_to(notices)}">{html.escape(path.name)}</a>'
@@ -96,7 +96,8 @@ def notice_page(output, commit, notices):
         f'<li><a href="./source/{path.name}">{path.name}</a> ({path.stat().st_size / 2**20:.1f} MiB)'
         for path in sorted((output / "source").iterdir()))
     page = (HERE / "notice.html").read_text()
-    for key, value in {"@COMMIT@": commit, "@ROWS@": "\n".join(rows), "@ARCHIVES@": archives}.items():
+    for key, value in {"@COMMIT@": commit, "@KERNEL@": kernel_commit, "@MUSL@": musl,
+                       "@ROWS@": "\n".join(rows), "@ARCHIVES@": archives}.items():
         page = page.replace(key, value)
     (output / "notice.html").write_text(page)
 
@@ -124,6 +125,8 @@ def brotli_kernel(build):
 
 
 def stage(args):
+    # The kernel may come from an earlier commit with the same kernel.
+    kernel_commit = args.kernel_commit
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPOSITORY, text=True).strip()
     args.output.mkdir(parents=True)
     build = args.output / "build"
@@ -137,6 +140,7 @@ def stage(args):
     shutil.copyfile(args.busybox / "busybox.config", source / "busybox.config")
     shutil.copytree(args.qemu / "licenses", notices)
     shutil.copytree(args.busybox / "licenses", notices, dirs_exist_ok=True)
+    musl = (args.busybox / "musl-version").read_text().strip()
     for name, directory in (("xterm.LICENSE", "xterm"), ("pty.LICENSE", "xterm-pty")):
         (notices / directory).mkdir()
         (build / name).rename(notices / directory / "LICENSE.txt")
@@ -151,7 +155,7 @@ def stage(args):
     shutil.copytree(REPOSITORY / "LICENSES", notices / "narf")
     for name in ("LICENSE", "LICENSES.md", "REUSE.toml"):
         shutil.copyfile(REPOSITORY / name, notices / "narf" / (name if "." in name else name + ".txt"))
-    notice_page(build, commit, notices)
+    notice_page(build, commit, kernel_commit or commit, notices, musl)
 
     for name in ROOT:
         (build / name).rename(args.output / name)
@@ -162,11 +166,11 @@ def stage(args):
     name = digest.hexdigest()[:12]
     page = args.output / "index.html"
     text = page.read_text()
-    for before, after in (('"./xterm.css"', f'"./{name}/xterm.css"'), ('"./boot.js"', f'"./{name}/boot.js"'),
-                          ("</footer>", f'  <a href="./{name}/notice.html">Licenses and source</a>\n</footer>')):
-        if text.count(before) != 1:
-            raise SystemExit(f"check {before} in index.html")
-        text = text.replace(before, after)
+    for path in build.iterdir():
+        text = text.replace(f'"./{path.name}"', f'"./{name}/{path.name}"')
+    if text.count(f'"./{name}/boot.js"') != 1 or text.count("</footer>") != 1:
+        raise SystemExit("check boot.js and the footer in index.html")
+    text = text.replace("</footer>", f'  <a href="./{name}/notice.html">Licenses and source</a>\n</footer>')
     page.write_text(text)
     with ThreadPoolExecutor() as pool:
         list(pool.map(compress, [path for path in build.iterdir()
@@ -183,6 +187,7 @@ if __name__ == "__main__":
     parser.add_argument("--sources", type=Path, required=True, help="output of sources.py")
     parser.add_argument("--qemu", type=Path, required=True, help="output of the Dockerfile")
     parser.add_argument("--busybox", type=Path, required=True, help="output of busybox.sh")
+    parser.add_argument("--kernel-commit", help="commit that the kernel was built at, if not the current one")
     parser.add_argument("--work", type=Path, required=True, help="new directory for the kernel's source")
     parser.add_argument("--output", type=Path, required=True, help="new directory for the public copy")
     stage(parser.parse_args())
