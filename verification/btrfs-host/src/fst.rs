@@ -18,6 +18,7 @@
 //! extent tree and fails on any difference) with and without data checksums,
 //! `dump-tree` to confirm the shape was really reached, and a NARF remount.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -186,7 +187,7 @@ fn run_large(args: &Args, nodesize: u32, files: usize) -> Result<String, String>
     let before = fst_shape(&img)?;
     let (fsid, node, _) = dev::image_identity(&img);
     let mount = || -> Result<Arc<dyn FsInstance>, String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, node));
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, node));
         narf::register_root(dev, &fsid)?;
         Ok(narf::mount_root_rw(&fsid, "@", &[])?.remove(0))
     };
@@ -237,7 +238,7 @@ fn run_bitmap(args: &Args) -> Result<String, String> {
     }
     let (fsid, node, _) = dev::image_identity(&img);
     let mount = || -> Result<Arc<dyn FsInstance>, String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, node));
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, node));
         narf::register_root(dev, &fsid)?;
         // Not a production-root shape (mixed block groups): mounted under
         // the default policy, where the gate accepts what the writer can

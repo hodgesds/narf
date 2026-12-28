@@ -18,7 +18,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 

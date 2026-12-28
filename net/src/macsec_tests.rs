@@ -20,7 +20,6 @@ use super::*;
 use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::tcb_arena::TcbArc;
-use narf_lib::tcb_arena::TcbArc;
 
 fn hex(text: &str) -> Vec<u8> {
     let d = |v: u8| {

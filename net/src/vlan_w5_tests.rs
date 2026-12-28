@@ -722,7 +722,7 @@ fn vlan_tag_in(frame: &[u8], tpid: u16, tci: u16) -> Vec<u8> {
 }
 
 /// The frames a tap on `ifindex` saw going out.
-fn outgoing(tap: &alloc::sync::Arc<crate::raw_sock::PacketSock>) -> Vec<Vec<u8>> {
+fn outgoing(tap: &crate::raw_sock::PacketSock) -> Vec<Vec<u8>> {
     let mut seen = Vec::new();
     while let Ok(r) = tap.recv(false) {
         if r.pkttype == crate::raw_sock::PACKET_OUTGOING {

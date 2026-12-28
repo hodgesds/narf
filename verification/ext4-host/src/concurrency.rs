@@ -155,7 +155,7 @@ fn mount_count(image: &std::path::Path) -> u32 {
 }
 
 fn mount(
-    dev: &Arc<RacingDev>,
+    dev: &TcbArc<RacingDev>,
 ) -> Result<Arc<narf_drivers_fs_ext2::volume::Ext2Volume<narf_block::SyncBlock>>, String> {
     let dev: TcbArc<dyn BlockDeviceSync> = dev.clone();
     crate::host::block_on(narf_drivers_fs_ext2::registry::mount_async(dev, false))
@@ -163,7 +163,7 @@ fn mount(
 }
 
 /// Two first mounts of one device at once.
-fn racing_first_mounts(image: &std::path::Path, dev: &Arc<RacingDev>) -> Result<(), String> {
+fn racing_first_mounts(image: &std::path::Path, dev: &TcbArc<RacingDev>) -> Result<(), String> {
     let before = mount_count(image);
     let start = Arc::new(std::sync::Barrier::new(2));
     let mut threads = Vec::new();
@@ -198,7 +198,7 @@ fn racing_first_mounts(image: &std::path::Path, dev: &Arc<RacingDev>) -> Result<
 }
 
 /// A mount while the device's last unmount is still writing.
-fn mount_during_teardown(image: &std::path::Path, dev: &Arc<RacingDev>) -> Result<(), String> {
+fn mount_during_teardown(image: &std::path::Path, dev: &TcbArc<RacingDev>) -> Result<(), String> {
     let before = mount_count(image);
     let old = mount(dev)?;
     let unmount = {
@@ -242,7 +242,7 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     let fx = fixture::build(&o.workdir, &name, &spec, seed);
     narf_drivers_fs_ext2::registry::__reset_for_test();
     narf_block::disk_policy::__set_policy_for_test(Some(narf_block::disk_policy::DiskPolicy::All));
-    let dev = Arc::new(RacingDev {
+    let dev = TcbArc::new(RacingDev {
         image: ImageDev::open(&fx.image, 512),
         reads: AtomicUsize::new(0),
         arrival: Mutex::new(0),

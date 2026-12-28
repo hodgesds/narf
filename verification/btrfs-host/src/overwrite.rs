@@ -37,6 +37,7 @@
 //! written, in the session and after a remount, and `btrfs check` (with data
 //! checksums) judges the image.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -374,8 +375,8 @@ pub fn run(args: &Args) -> Result<String, String> {
         },
     )?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let open = |img: &Path| -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
-        let dev = Arc::new(RecDev::open(img, 512, fsid, nodesize));
+    let open = |img: &Path| -> Result<(TcbArc<RecDev>, Arc<dyn FsInstance>), String> {
+        let dev = TcbArc::new(RecDev::open(img, 512, fsid, nodesize));
         narf::register_root(dev.clone(), &fsid)?;
         Ok((
             dev.clone(),

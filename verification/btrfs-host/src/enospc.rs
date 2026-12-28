@@ -27,6 +27,7 @@
 //! In none of them may the filesystem abort: every later operation would
 //! then fail read-only. `btrfs check` judges each final image.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -61,7 +62,7 @@ fn mkfs(args: &Args, name: &str, size: u64, tag: u64) -> Result<std::path::PathB
 
 fn mount(img: &Path) -> Result<Arc<dyn FsInstance>, String> {
     let (fsid, node, _) = dev::image_identity(img);
-    let dev = Arc::new(RecDev::open(img, 512, fsid, node));
+    let dev = TcbArc::new(RecDev::open(img, 512, fsid, node));
     narf::register_root(dev, &fsid)?;
     Ok(narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0))
 }

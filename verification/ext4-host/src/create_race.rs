@@ -32,7 +32,6 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use narf_block::BlockDeviceSync;
 use narf_filesystem::{DirOps, FsError, FsInstance};
 
 use crate::dir_race::leaves;
@@ -218,8 +217,8 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
         .map(|n| n.3.clone())
         .ok_or("an empty leaf")?;
 
-    let dev = Arc::new(ImageDev::open(&fx.image, 512));
-    let fs: Arc<dyn FsInstance> = crate::narf::mount(dev as TcbArc<dyn BlockDeviceSync>)?;
+    let dev = TcbArc::new(ImageDev::open(&fx.image, 512));
+    let fs: Arc<dyn FsInstance> = crate::narf::mount(dev)?;
     // Each phase reports on its own, so one failing does not hide another.
     let mut passed = Vec::new();
     let mut failed = Vec::new();

@@ -5,7 +5,7 @@
 //! Raw monitor capture, bound-hook invalidation and namespace ownership.
 use crate::iface::{self, LinkLayer, MonitorRxToken};
 use crate::raw_sock::{self, PacketSock};
-use alloc::{string::String, sync::Arc, vec, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::tcb_arena::TcbArc;
 

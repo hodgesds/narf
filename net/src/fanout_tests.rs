@@ -348,7 +348,7 @@ kernel_test_in!("net/fanout", smoke_fanout_defrag);
 /// (`packet_do_bind`'s `need_rehook`).
 fn smoke_fanout_hooks_run_newest_first() -> TestResult {
     let ifindex = setup();
-    let id = |s: &TcbArc<PacketSock>| (false, Arc::as_ptr(s) as usize);
+    let id = |s: &TcbArc<PacketSock>| (false, TcbArc::as_ptr(s) as usize);
     let a = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), 212_992);
     let b = open(ifindex, 212_992);
     let c = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), 212_992);

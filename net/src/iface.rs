@@ -4533,6 +4533,9 @@ impl NetIfaceSnapshot {
 
 /// The skb `__dev_queue_xmit` takes: lent by a sender that built it in
 /// memory, or owned (a pool or DMA buffer).
+// `Owned` carries the frame by value for the xmit path (no allocation
+// on the owned path), like `txq::QdiscXmit`.
+#[allow(clippy::large_enum_variant)]
 enum TxSkb<'a> {
     Lent(&'a [u8]),
     Owned(TcbBox<crate::Frame>),

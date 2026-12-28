@@ -294,7 +294,8 @@ fn smoke_io_reserved_pool_maps_normal_nc() -> TestResult {
             CoherentPool::reserved(BASE + PAGE_SIZE, SIZE),
         )
     };
-    if !again.is_ok_and(|p| Arc::ptr_eq(&p, &pool)) || overlap.unwrap_err() != IoError::PoolRejected
+    if !again.is_ok_and(|p| TcbArc::ptr_eq(&p, &pool))
+        || overlap.unwrap_err() != IoError::PoolRejected
     {
         return TestResult::Fail("pool not shared or overlap accepted");
     }

@@ -60,13 +60,13 @@ struct Gate {
 /// An [`ImageDev`] whose next write, once armed, is held until the peer
 /// finishes or [`HOLD`] runs out.
 struct GateDev {
-    image: Arc<ImageDev>,
+    image: TcbArc<ImageDev>,
     gate: Mutex<Gate>,
     changed: Condvar,
 }
 
 impl GateDev {
-    fn new(image: Arc<ImageDev>) -> Self {
+    fn new(image: TcbArc<ImageDev>) -> Self {
         Self {
             image,
             gate: Mutex::new(Gate::default()),
@@ -184,17 +184,17 @@ fn write_all(file: &Arc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), St
 }
 
 struct Mounted {
-    dev: Arc<GateDev>,
+    dev: TcbArc<GateDev>,
     fs: Arc<dyn FsInstance>,
     dir: Arc<dyn DirOps>,
 }
 
 impl Mounted {
     fn new(image: &std::path::Path) -> Result<Self, String> {
-        let image = Arc::new(ImageDev::open(image, 512));
+        let image = TcbArc::new(ImageDev::open(image, 512));
         image.set_recording(true);
-        let dev = Arc::new(GateDev::new(image));
-        let fs = crate::narf::mount(dev.clone() as TcbArc<dyn BlockDeviceSync>)?;
+        let dev = TcbArc::new(GateDev::new(image));
+        let fs = crate::narf::mount(dev.clone())?;
         let dir = run_io("mkdir /stall", fs.root().mkdir("stall"))?;
         Ok(Self { dev, fs, dir })
     }

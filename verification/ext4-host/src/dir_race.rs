@@ -29,7 +29,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use narf_block::BlockDeviceSync;
 use narf_drivers_fs_ext2::htree;
 use narf_drivers_fs_ext2::volume::dir_seq::test_hooks;
 use narf_filesystem::{DirOps, FsError, ReaddirEntry, DIR_POS_FIRST};
@@ -267,8 +266,8 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     let other = 1;
     let readdir_names = names_into(&hash_seed, version, leaves[other].start, end(other), "r")?;
 
-    let image = Arc::new(ImageDev::open(&fx.image, 512));
-    let fs = crate::narf::mount(image as TcbArc<dyn BlockDeviceSync>)?;
+    let image = TcbArc::new(ImageDev::open(&fx.image, 512));
+    let fs = crate::narf::mount(image)?;
     let result = (|| -> Result<String, String> {
         let lib = run_io("open /usr/lib", crate::narf::dir_at(&fs.root(), "/usr/lib"))?;
         // Unraced first: the name is there.

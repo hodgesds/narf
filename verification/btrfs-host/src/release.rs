@@ -39,6 +39,7 @@
 //! file's `O_TRUNC`, mid-extent or not — must commit exactly once: old state
 //! or new, nothing in between.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -253,8 +254,8 @@ fn reservation(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release");
     let img = mkfs(&dir, 6 << 30, 1, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let mount = || -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let mount = || -> Result<(TcbArc<RecDev>, Arc<dyn FsInstance>), String> {
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev.clone(), &fsid)?;
         Ok((
             dev,
@@ -634,8 +635,8 @@ fn crash_case(args: &Args, case: &Case) -> Result<String, String> {
         case.features,
     )?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let open = |recording: bool| -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let open = |recording: bool| -> Result<(TcbArc<RecDev>, Arc<dyn FsInstance>), String> {
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         dev.set_recording(recording);
         narf::register_root(dev.clone(), &fsid)?;
         Ok((
@@ -861,7 +862,7 @@ fn dir_orphan(args: &Args) -> Result<String, String> {
     let img = mkfs(&dir, 512 << 20, 0x0d1, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
     let mount = || -> Result<Arc<dyn FsInstance>, String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev, &fsid)?;
         Ok(narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0))
     };
@@ -928,7 +929,7 @@ fn readonly_snapshot(args: &Args) -> Result<String, String> {
     let (fsid, nodesize, _) = dev::image_identity(&img);
     // Files to snapshot, committed; the image the replay starts from.
     {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         let fs = narf::mount_default(dev, &fsid, "@")?;
         let top = block_on(fs.root().mkdir("data")).map_err(err("mkdir"))?;
         drop(build(&top, "pages", 60, PAGE)?);
@@ -942,7 +943,7 @@ fn readonly_snapshot(args: &Args) -> Result<String, String> {
     linux::clone_file(&img, &base);
     let base_gen = dev::image_identity(&base).2;
 
-    let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
     dev.set_recording(true);
     let fs = narf::mount_default(dev.clone(), &fsid, "@")?;
     let root = fs.root();
@@ -1152,7 +1153,7 @@ fn no_free_space_tree(args: &Args) -> Result<String, String> {
         },
     )?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
     let fs = narf::mount_default(dev, &fsid, "@")?;
     let top = block_on(fs.root().mkdir("churn")).map_err(err("mkdir"))?;
     let mut done = 0usize;
@@ -1221,7 +1222,7 @@ fn two_handles(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release-two-handles");
     let img = mkfs(&dir, 512 << 20, 0x2b, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
     narf::register_root(dev, &fsid)?;
     let fs = narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0);
     let root = fs.root();
@@ -1366,8 +1367,8 @@ fn group_commit(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release-group-commit");
     let img = mkfs(&dir, 512 << 20, 0x6c, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let open = |recording: bool| -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let open = |recording: bool| -> Result<(TcbArc<RecDev>, Arc<dyn FsInstance>), String> {
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         dev.set_recording(recording);
         narf::register_root(dev.clone(), &fsid)?;
         Ok((

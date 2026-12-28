@@ -25,6 +25,7 @@
 //! `NARF_BTRFS_LINUX_LOG_ONLY=1`); there is no such fixture in-tree yet,
 //! so this scenario covers the NARF-written half only.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -71,7 +72,7 @@ pub fn run(args: &Args) -> Result<String, String> {
     linux::check(&img, true).map_err(|e| format!("pristine FST fixture: {e}"))?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
     let mount = |path: &Path| -> Result<Arc<dyn FsInstance>, String> {
-        let dev = Arc::new(RecDev::open(path, 512, fsid, nodesize));
+        let dev = TcbArc::new(RecDev::open(path, 512, fsid, nodesize));
         narf::register_root(dev, &fsid)?;
         // Not a production-root shape (mixed block groups): mounted under
         // the default policy, where the gate accepts what the writer can
