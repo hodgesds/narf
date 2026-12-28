@@ -104,6 +104,7 @@ mod irq;
 #[cfg(feature = "kernel-test")]
 #[path = "isoch_tests.rs"]
 mod isoch_tests;
+mod l1;
 #[cfg(feature = "kernel-test")]
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
@@ -116,6 +117,7 @@ mod supervisor_wake_tests;
 pub use bulk_owner::{
     Direction as BulkDirection, Token as BulkToken, Token as IsochToken, ISOCH_PIPELINE_DEPTH,
 };
+pub(crate) use l1::L1Port;
 pub mod cap;
 pub mod cmd_ring;
 pub mod dcbaa;
@@ -570,6 +572,8 @@ pub struct Xhci {
     /// PORTSC array, so a naive 1..=max_ports walk would try the
     /// USB3 sibling and then fail Address Device.
     port_protocols: [u8; 256],
+    /// What each root port can do with USB 2 link power management.
+    l1_ports: [L1Port; 256],
     /// Highest Minor Revision of the USB 3 Supported Protocol
     /// Capabilities (Linux `usb3_rhub.min_rev`): 0x10 / 0x20 for USB 3.1
     /// / 3.2 hosts, or 0x1 on early 3.1 hosts.
@@ -1635,6 +1639,7 @@ impl Xhci {
         // for cap id 2 (Supported Protocol) which describes a
         // contiguous range of port numbers + their USB version.
         let mut port_protocols = [0u8; 256];
+        let mut l1_ports = [L1Port::None; 256];
         let mut usb3_min_rev = 0u8;
         let mut port_siblings = [0u8; 256];
         // Up to four Supported Protocol caps in practice (USB2 +
@@ -1732,6 +1737,7 @@ impl Xhci {
                             let p = port_off + i;
                             if p > 0 && p < 256 {
                                 port_protocols[p] = major;
+                                l1_ports[p] = l1::port_of(major, pinfo);
                             }
                         }
                         if proto_caps_n < proto_caps.len() {
@@ -2255,6 +2261,7 @@ impl Xhci {
             csz_64byte,
             max_psa_size,
             port_protocols,
+            l1_ports,
             usb3_min_rev,
             port_siblings,
             dcbaa,
@@ -4881,11 +4888,37 @@ impl Xhci {
         multi_tt: bool,
         tt_think_time: u8,
     ) -> Result<(), XhciError> {
+        self.change_slot_context(slot_id, TRB_TYPE_CONFIGURE_ENDPOINT_CMD, |speed, words| {
+            words[0] |= slot::SLOT_CTX_HUB_BIT;
+            if multi_tt {
+                words[0] |= slot::SLOT_CTX_MTT_BIT;
+            } else {
+                words[0] &= !slot::SLOT_CTX_MTT_BIT;
+            }
+            words[1] = (words[1] & 0x00FF_FFFF) | (u32::from(num_ports) << 24);
+            words[2] &= !(0x3 << 16);
+            if matches!(speed, PortSpeed::High) {
+                words[2] |= (u32::from(tt_think_time) & 0x3) << 16;
+            }
+            true
+        })
+        .await
+    }
+
+    /// Give the controller the current slot context of `slot_id` with a
+    /// `change`, by the command `trb_type`. Nothing is sent if `change` says
+    /// that there is none.
+    async fn change_slot_context(
+        &self,
+        slot_id: u8,
+        trb_type: u32,
+        change: impl FnOnce(PortSpeed, &mut [u32; 4]) -> bool,
+    ) -> Result<(), XhciError> {
         if slot_id == 0 || slot_id > self.caps.max_slots {
             return Err(XhciError::CmdFailed(0xFD));
         }
         let mut claim = self.begin_context(slot_id)?;
-        let (speed, current) = {
+        let (speed, mut words) = {
             let g = self.devices.lock();
             let d = g
                 .get(slot_id as usize)
@@ -4902,6 +4935,9 @@ impl Xhci {
             }
             (d.speed, words)
         };
+        if !change(speed, &mut words) {
+            return Ok(());
+        }
 
         let input =
             dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
@@ -4912,23 +4948,12 @@ impl Xhci {
         }
         let slot_ctx = input_phys + self.context_stride();
 
-        let mut slot_d0 = current[0] | slot::SLOT_CTX_HUB_BIT;
-        if multi_tt {
-            slot_d0 |= slot::SLOT_CTX_MTT_BIT;
-        } else {
-            slot_d0 &= !slot::SLOT_CTX_MTT_BIT;
-        }
-        let slot_d1 = (current[1] & 0x00FF_FFFF) | (u32::from(num_ports) << 24);
-        let mut slot_d2 = current[2] & !(0x3 << 16);
-        if matches!(speed, PortSpeed::High) {
-            slot_d2 |= (u32::from(tt_think_time) & 0x3) << 16;
-        }
         // Add Slot only (A0=1), drop mask 0, slot state zeroed
         // (`slot_ctx->dev_state = 0`).
         // SAFETY: identity-mapped DMA; all offsets are inside the page.
         unsafe {
             core::ptr::write_volatile(input.cpu_mut_ptr_at::<u32>(4), 1 << 0);
-            for (index, value) in [slot_d0, slot_d1, slot_d2, 0].into_iter().enumerate() {
+            for (index, value) in [words[0], words[1], words[2], 0].into_iter().enumerate() {
                 core::ptr::write_volatile(
                     (input).cpu_mut_ptr_at::<u32>(
                         (slot_ctx + index as u64 * 4) - (input).dma_addr().raw(),
@@ -4939,8 +4964,7 @@ impl Xhci {
         }
         compiler_fence(Ordering::SeqCst);
 
-        self.submit_input_context(input, &mut claim, TRB_TYPE_CONFIGURE_ENDPOINT_CMD)
-            .await
+        self.submit_input_context(input, &mut claim, trb_type).await
     }
 
     pub async fn evaluate_context_ep0_mps(

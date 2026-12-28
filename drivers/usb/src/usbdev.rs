@@ -106,6 +106,8 @@ pub struct UsbDev {
     /// The BOS descriptor set (`udev->bos`), read when bcdUSB is 0x0201
     /// or later.
     pub bos: Option<crate::bos::Bos>,
+    /// Link power management in L1, if the device and its port can do it.
+    pub(crate) usb2_lpm: Option<crate::usb2_lpm::Usb2Lpm>,
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial: Option<String>,
@@ -607,6 +609,7 @@ pub fn root_hub_record(hub: &RootHub) -> UsbDev {
         configs: alloc::vec![blob[18..].to_vec()],
         parsed: None,
         bos: None,
+        usb2_lpm: None,
         manufacturer: None,
         product: None,
         serial: None,
@@ -763,6 +766,14 @@ pub async fn register(
             b.lpm_capable = crate::bos::supports_lpm(at.speed, q, Some(b), parent_lpm);
         }
     }
+    let usb2_lpm = crate::usb2_lpm::of_new_device(
+        xhci,
+        at.parent_slot.is_none(),
+        at.root_port,
+        at.speed,
+        descriptor[4],
+        bos.as_ref(),
+    );
     // hub_port_connect: a DELAY_INIT device gets 2 s before usb_new_device.
     if q & quirks::DELAY_INIT != 0 {
         narf_time::sleep_ms(2000).await;
@@ -814,6 +825,7 @@ pub async fn register(
         parsed: parse_configs(&descriptor, q, &configs),
         configs,
         bos,
+        usb2_lpm,
         manufacturer,
         product,
         serial,
@@ -824,6 +836,8 @@ pub async fn register(
             alts: Vec::new(),
         }),
     });
+    // Without it the device works as well.
+    let _ = crate::usb2_lpm::enable(xhci, &dev).await;
     // The decision is final before anyone can see the device.
     crate::usb_authorization::confirm(&dev);
     DEVICES.lock().push(dev.clone());
@@ -886,6 +900,7 @@ pub(crate) async fn register_legacy(
         parsed: parse_configs(&descriptor, q, &configs),
         configs,
         bos,
+        usb2_lpm: None,
         manufacturer,
         product,
         serial,
@@ -916,6 +931,7 @@ pub fn remove(controller: u8, slot: u8) -> Option<Arc<UsbDev>> {
             .position(|d| d.controller == controller && d.slot == slot)?;
         g.remove(i)
     };
+    crate::usb2_lpm::device_removed(&removed);
     free_devnum(removed.busnum, removed.devnum);
     crate::usbfs::device_removed(&removed);
     Some(removed)
@@ -1103,6 +1119,7 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
         ),
         configs: spec.configs,
         bos: None,
+        usb2_lpm: None,
         manufacturer: None,
         product: None,
         serial: None,

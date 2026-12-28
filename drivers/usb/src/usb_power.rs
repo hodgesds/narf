@@ -428,11 +428,13 @@ pub(crate) async fn resume_root_device(xhci: &crate::xhci::Xhci, root_port: u8) 
         |e: &Entry| e.key.0 == xhci.id() && e.hub_port.is_none() && e.root_port == root_port;
     for e in matching(on_port) {
         crate::usbfs::notify_resume(xhci.id(), Some(e.slot));
-        if !e.reset_resume {
-            continue;
+        if e.reset_resume {
+            if let Some(_turn) = crate::reset_resume::ResumeTurn::take(xhci.id(), e.slot) {
+                crate::reset_resume::after_port_resume(xhci, e.slot).await;
+            }
         }
-        if let Some(_turn) = crate::reset_resume::ResumeTurn::take(xhci.id(), e.slot) {
-            crate::reset_resume::after_port_resume(xhci, e.slot).await;
+        if let Some(dev) = crate::usbdev::find(xhci.id(), e.slot) {
+            let _ = crate::usb2_lpm::enable(xhci, &dev).await;
         }
     }
 }
@@ -720,6 +722,7 @@ pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
             Arc::new(move || Arc::new(UsbRpm { dev: dev.clone() }) as Arc<dyn RuntimePmSysfs>),
         );
     }
+    crate::usb2_lpm::publish_device(&power, dev);
     let key = key_of(dev);
     // wakeup_sysfs_add: only a device that can wake has the files.
     if let Some(e) = entry(key).filter(|e| e.remote_wakeup) {

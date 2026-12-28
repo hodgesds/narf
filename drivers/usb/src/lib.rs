@@ -78,6 +78,7 @@ pub mod uas_transport;
 pub mod uhci;
 pub mod uhci_schedule;
 pub mod uhci_td;
+mod usb2_lpm;
 pub mod usb_authorization;
 #[cfg(feature = "kernel-test")]
 mod usb_authorization_tests;
@@ -819,6 +820,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // A written `disable` switches its port's power once the
             // child is gone (usb_port).
             usb_port::apply_root_power(c).await;
+            usb2_lpm::run_pending(c).await;
             // Written `authorized` values (usb_authorization): root hubs,
             // devices and interfaces are (un)configured and (un)bound in
             // place.
@@ -1301,8 +1303,10 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     break;
                 }
                 // A sysfs write left work for the supervisor: an
-                // `authorized`, a port's `disable` or `early_stop`.
+                // `authorized`, a port's `disable` or `early_stop`, a
+                // device's `usb2_hardware_lpm`.
                 if usb_authorization::supervisor_work_pending(c.id())
+                    || usb2_lpm::has_pending(c.id())
                     || usb_port::has_pending(c.id())
                     || attach::hub_walk_pending(c.id())
                 {

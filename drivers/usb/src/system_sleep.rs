@@ -34,7 +34,7 @@ use crate::attach::HUBS;
 use crate::hub::UsbHub;
 use crate::usb_power::Sleeper;
 use crate::xhci::{self, Xhci};
-use crate::{attach, control, legacy, msc, reset_resume, usb_power};
+use crate::{attach, control, legacy, msc, reset_resume, usb2_lpm, usb_power};
 
 /// `USB_RESUME_TIMEOUT` and TRSMRCY: a hub port signals the resume, then
 /// the device has time to recover (`usb_port_resume`).
@@ -238,6 +238,7 @@ async fn go_down(xhci: &Xhci, wakes: bool) -> Result<Armed, DevicePmError> {
         let _user = xhci.sleep_user();
         resume_idle_devices(xhci).await;
         if msc::flush_for_sleep(xhci).await {
+            usb2_lpm::disable_all(xhci).await;
             Some(arm(xhci, wakes).await)
         } else {
             None
@@ -267,6 +268,10 @@ async fn come_up(xhci: &Xhci, armed: &Armed) {
         // The class drivers resume next. They must not find a device that lost
         // its state.
         Box::pin(reset_resume::run(xhci, kept)).await;
+    }
+    if !xhci.needs_recovery() {
+        let _user = xhci.sleep_user();
+        usb2_lpm::enable_all(xhci).await;
     }
 }
 

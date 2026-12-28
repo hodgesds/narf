@@ -249,8 +249,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   allocations, const-asserted overfetch-safe against the VL805's
   four-TRB prefetch, so Linux's `XHCI_TRB_OVERFETCH` dummy page
   is not needed; `XHCI_LPM_SUPPORT` remains unimplemented with
-  the rest of U1/U2 LPM (no PORTPMSC programming on any
-  controller).
+  the rest of U1/U2 LPM (no USB 3 port gets a PORTPMSC timeout).
 - Each supervisor waits between cycles in `supervisor_wait::park`, which
   ends on a kick of its controller: `Xhci::kick_supervisor()` (an API
   caller with work for the supervisor's pumps), and internally every Port
@@ -1930,7 +1929,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     unless `USB_QUIRK_NO_BOS` (`usb_get_bos_descriptor`: 5-byte header,
     then the set, capped at one page; the walk stops at a capability
     shorter than `bos_desc_len`) and keeps `Bos::lpm_capable`
-    (`usb_device_supports_lpm`; LINUX-GAP: no USB LPM uses it yet).
+    (`usb_device_supports_lpm`).
   - **Quirks (`usb_quirks`, tables in `usb_quirks_table`):**
     `usbdev::register` sets `udev->quirks` from drivers/usb/core/quirks.c's
     `usb_quirk_list` (plus `usb_amd_resume_quirk_list` on an AMD Taishan
@@ -1949,8 +1948,22 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     raw descriptors keep them. Behind a hub with
     SHORT_SET_ADDRESS_REQ_TIMEOUT a device on an EHCI, OHCI or UHCI
     controller has 500 ms to take its address, not 5 s. An xHCI gives up
-    after 250 ms behind any hub.
-    LINUX-GAP (recorded only): NO_LPM.
+    after 250 ms behind any hub. NO_LPM makes the device one without link
+    power management (`bos::supports_lpm`).
+  - **USB 2 link power management (`usb2_lpm`, `xhci/l1.rs`):** the xHCI lets
+    the link of a device go into L1 between two transfers
+    (`xhci_set_usb2_hardware_lpm`). It takes a full or high speed device on a
+    root port that is not a hub and is `lpm_capable`, an xHCI 1.0 controller,
+    and a port whose Supported Protocol Capability has HLC. The port gets HIRD,
+    or with BLC a BESL, PORTHLPMC and the Max Exit Latency of the slot. It is
+    on from the enumeration if the BOS says BESL. A port that is built in
+    counts in Linux too, but its `connect_type` is unknown here. It goes off
+    before the port suspends, in a system sleep, with the configuration and
+    with the device, and comes back when the device resumes. `power/` has
+    `usb2_hardware_lpm`, `usb2_lpm_l1_timeout` and `usb2_lpm_besl` for such a
+    device; the supervisor carries out a written `usb2_hardware_lpm`.
+    LINUX-GAP: no USB 3 link goes into U1 or U2 (`usb_enable_lpm` in hub.c,
+    `xhci_enable_usb3_lpm_timeout` in xhci.c).
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,

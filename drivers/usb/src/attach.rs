@@ -577,9 +577,15 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
             // suspend — wake-on-connect/disconnect still arms.
             let _ = xhci_dev.control_out(slot, 0x00, 3, 1, 0, &[]).await;
         }
+        let dev = crate::usbdev::find(xhci_dev.id(), slot);
+        if let Some(dev) = &dev {
+            crate::usb2_lpm::disable(xhci_dev, dev).await;
+        }
         if xhci_dev.root_port_suspend(root_port) {
             crate::usb_power::note_root_port_suspend(xhci_dev.id(), root_port, true);
             suspended += 1;
+        } else if let Some(dev) = &dev {
+            let _ = crate::usb2_lpm::enable(xhci_dev, dev).await;
         }
     }
     suspended
@@ -1678,6 +1684,7 @@ pub(crate) async fn unconfigure_in_place(
     crate::usb_port::remove_hub_ports(dev);
     let dcis = xhci_dev.configured_dcis(dev.slot, dev.generation);
     drop_endpoints(xhci_dev, dev, &dcis).await?;
+    crate::usb2_lpm::disable(xhci_dev, dev).await;
     // The device is unconfigured whatever it answers (usb_set_configuration
     // "All the old state is gone").
     let _ = xhci_dev

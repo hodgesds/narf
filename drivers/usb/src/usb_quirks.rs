@@ -57,9 +57,9 @@
 //!   - `SHORT_SET_ADDRESS_REQ_TIMEOUT`: a device behind such a hub has 500 ms
 //!     to take its address (`hub_set_address`). On an xHCI every device has
 //!     less than that already (`xhci::event_wait::Wait`).
-//! - Recorded only (LINUX-GAP):
-//!   - `NO_LPM`: it forces the device's LPM capability to "no", and NARF
-//!     enables no USB link power management.
+//!   - `NO_LPM`: the device counts as one without link power management
+//!     (`usb_device_supports_lpm`), so its link never goes into L1
+//!     ([`crate::usb2_lpm`]). No link goes into U1 or U2, with or without it.
 
 use alloc::format;
 use alloc::string::String;
