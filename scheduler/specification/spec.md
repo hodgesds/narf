@@ -164,6 +164,12 @@ pub fn spawn_stackful_with_spec(
 /// bar is in `scheduler/src/domain_scope.rs`: no escaping
 /// allocations, no foreign tagged heap, no cross-domain/shutdown
 /// callbacks; registration state is built before the spawn.
+/// The future is dropped in `domain` too, by the executor and by the
+/// RCU callback that frees a stackful task: what it captured, and what
+/// a cancelled task still holds, is that domain's memory.
+/// `DomainTask::new(f, domain)` is the wrapper itself. Code of another
+/// domain awaits it for a future of `domain`; the output comes back by
+/// value, and a stackful task may sleep in such a poll.
 pub fn spawn_in_domain<F: Future<Output=()> + Send + 'static>(
     f: F, domain: DomainId,
 ) -> TaskId;

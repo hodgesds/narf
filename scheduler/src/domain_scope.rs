@@ -730,25 +730,38 @@ impl Drop for ResumedWindows<'_> {
 /// sleeping inside a poll while the scope pins preemption — a
 /// poll that awaits is fine, the scope ends at `Pending`.
 ///
-/// Not for stackful tasks: a stackful poll switches stacks and
-/// may sleep or be preempted inside the switch, while this guard
-/// and its per-CPU preemption pin live on the executor's stack.
+/// Not a stackful task's own declaration: a stackful poll switches
+/// stacks and may sleep or be preempted inside the switch, while a
+/// scope around it would live on the executor's stack.
 /// Stackful work declares its domain with
 /// `spawn_stackful_in_domain` / `StackfulOptions::declared_domain`,
 /// which enters [`StackfulDomainScope`] on the task's own stack
 /// around each poll. `StackfulOptions::domain` alone still only
 /// stamps the reported domain (the `USERSPACE_K` user-task case).
+/// A stackful task may await a `DomainTask`, though: the scope is
+/// then entered on that task's stack ([`NestedDomainScope`]), with
+/// no preemption pin.
+///
+/// The future is dropped inside `domain` as well. What it captured before the
+/// spawn, a future it was boxed as, and all that a cancelled task still
+/// holds are the domain's memory, while the executor drops a finished task
+/// under its own rights.
 #[derive(Debug)]
 pub struct DomainTask<F> {
     domain: DomainId,
     windows: CarriedWindows,
-    inner: Pin<narf_lib::tcb_arena::TcbBox<F>>,
+    inner: Pin<narf_lib::tcb_arena::TcbBox<DropInDomain<F>>>,
 }
 
 impl<F> DomainTask<F> {
     /// Wrap `f` to run each poll inside `domain`. `FRAME` is a
     /// no-op scope, so an undeclared task runs exactly as before.
+    ///
+    /// Code of another domain that has to await a future of `domain`
+    /// awaits it through this too, a stackful task included: the scope is
+    /// per poll, and the output comes back by value.
     pub fn new(f: F, domain: DomainId) -> Self {
+        let f = DropInDomain::new(f, domain);
         Self {
             domain,
             windows: CarriedWindows::new(),
@@ -763,17 +776,78 @@ impl<F> DomainTask<F> {
     }
 }
 
-impl<F: Future<Output = ()>> Future for DomainTask<F> {
-    type Output = ();
+impl<F: Future> Future for DomainTask<F> {
+    type Output = F::Output;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         // SAFETY: `inner` is never moved out of the pinned
         // `DomainTask`; projecting the pin to it is the
         // standard structural pinning of the future field.
         let this = unsafe { self.get_unchecked_mut() };
-        let _scope = BuiltinDomainScope::enter(this.domain);
+        let _scope = declared_scope(this.domain);
         let _windows = this.windows.resume();
         this.inner.as_mut().poll(cx)
+    }
+}
+
+/// The scope of one poll, or of the drop, of a declared future. `FRAME`
+/// opens none. On a stackful task, which may await a [`DomainTask`], a poll
+/// can sleep, so the scope must be the kind that holds no preemption pin.
+fn declared_scope(domain: DomainId) -> Option<NestedDomainScope> {
+    (domain != DomainId::FRAME).then(|| NestedDomainScope::enter(domain))
+}
+
+/// A future dropped inside `domain`, for the reason that [`DomainTask`]
+/// gives; its polls are the holder's to scope. A stackful task that declares
+/// a domain is one: [`StackfulDomainScope`] covers its polls, and its memory
+/// goes back through RCU, in whatever domain the grace period ends.
+pub(crate) struct DropInDomain<F> {
+    future: core::mem::ManuallyDrop<F>,
+    domain: DomainId,
+}
+
+impl<F> DropInDomain<F> {
+    #[inline]
+    pub(crate) fn new(future: F, domain: DomainId) -> Self {
+        Self {
+            future: core::mem::ManuallyDrop::new(future),
+            domain,
+        }
+    }
+
+    /// The future back, before it was ever polled.
+    pub(crate) fn into_inner(self) -> F {
+        let mut this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so the future is
+        // moved out once.
+        unsafe { core::mem::ManuallyDrop::take(&mut this.future) }
+    }
+}
+
+impl<F: Future> Future for DropInDomain<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: `future` is structurally pinned: it is moved only by
+        // `into_inner`, which takes an unpinned `Self`, and dropped in place.
+        let future = unsafe { self.map_unchecked_mut(|this| &mut *this.future) };
+        future.poll(cx)
+    }
+}
+
+impl<F> core::fmt::Debug for DropInDomain<F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DropInDomain")
+            .field("domain", &self.domain)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F> Drop for DropInDomain<F> {
+    fn drop(&mut self) {
+        let _scope = declared_scope(self.domain);
+        // SAFETY: dropped once, here; `into_inner` forgets `self`.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.future) };
     }
 }
 
@@ -1054,6 +1128,71 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/domain", smoke_domain_task_enters_per_poll);
+
+    /// What a declared task captured, or still holds when it is cancelled,
+    /// is dropped inside its domain by both kinds of task, and a future of
+    /// another domain gives its output back by value.
+    fn smoke_domain_task_drops_in_its_domain() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use core::task::{Context, Poll};
+
+        struct Recorder(Arc<AtomicU64>);
+        impl Drop for Recorder {
+            fn drop(&mut self) {
+                self.0.store(
+                    u64::from(narf_arch::current_domain_byte()),
+                    Ordering::Release,
+                );
+            }
+        }
+        let expected = u64::from(DomainId::DRIVER_2.raw());
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        let held = Recorder(seen.clone());
+        let mut parked = alloc::boxed::Box::pin(DomainTask::new(
+            async move {
+                let _held = held;
+                core::future::pending::<()>().await;
+            },
+            DomainId::DRIVER_2,
+        ));
+        if parked.as_mut().poll(&mut cx) != Poll::Pending {
+            return TestResult::Fail("the task did not park");
+        }
+        drop(parked);
+        if seen.load(Ordering::Acquire) != expected {
+            return TestResult::Fail("a cancelled task was dropped outside its domain");
+        }
+
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        drop(DropInDomain::new(
+            Recorder(seen.clone()),
+            DomainId::DRIVER_2,
+        ));
+        if seen.load(Ordering::Acquire) != expected {
+            return TestResult::Fail("a stackful task's future was dropped outside its domain");
+        }
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        drop(DropInDomain::new(Recorder(seen.clone()), DomainId::DRIVER_2).into_inner());
+        if seen.load(Ordering::Acquire) != u64::from(DomainId::FRAME.raw()) {
+            return TestResult::Fail("a future taken back was not the caller's");
+        }
+
+        let mut answer = alloc::boxed::Box::pin(DomainTask::new(
+            async { narf_arch::current_domain_byte() },
+            DomainId::DRIVER_2,
+        ));
+        if answer.as_mut().poll(&mut cx) != Poll::Ready(DomainId::DRIVER_2.raw()) {
+            return TestResult::Fail("the output of a domain's future did not come back");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("a drop left its scope open");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/domain", smoke_domain_task_drops_in_its_domain);
     /// Even a gate record claiming every prerequisite cannot close
     /// FRAME on a stack that is not keyed to the domain: the gated
     /// entry verifies the executing stack itself (and then the
