@@ -39,11 +39,18 @@ use crate::netlink_dump::behind;
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 
-use super::route::{self, Route};
+use super::route;
 use super::tempaddr::{self, Ends};
-use crate::netlink_route::{
-    addrlabel, RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE, RTN_UNICAST,
+use crate::netlink_route::{addrlabel, RTM_NEWADDR};
+
+mod events;
+mod loopback;
+
+pub use events::IFA_F_MCAUTOJOIN;
+pub(crate) use loopback::{
+    came_or_went as loopback_came_or_went, is_built_in as has_built_in_loopback,
 };
+pub use loopback::{has_loopback, is_loopback_in};
 
 /// IPv6 address state (RFC 4862 §5.5.4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -109,6 +116,10 @@ pub(super) struct NamespacedAddr {
     pub(super) flags: u32,
     /// It ends with the token of its device.
     tokenized: bool,
+    /// It was kept while the device was down, and comes into use again when that is up.
+    restarts: bool,
+    /// `ifp->peer_addr`: the one address at the other end of the link.
+    peer: Option<[u8; 16]>,
     /// `ifp->rt_priority`: the metric of its prefix route, 0 for the usual one.
     rt_priority: u32,
     /// Who gave it (`IFAPROT_*`), 0 for nobody in particular.
@@ -132,6 +143,8 @@ pub(super) struct NamespacedAddr {
 #[derive(Clone, Debug)]
 pub(crate) struct Ifa {
     pub(crate) addr: Ipv6IfAddr,
+    /// `ifp->peer_addr`.
+    pub(crate) peer: Option<[u8; 16]>,
     /// `ifp->flags`, all of them.
     pub(crate) flags: u32,
     /// `ifp->rt_priority`, 0 for none.
@@ -173,6 +186,8 @@ impl NamespacedAddr {
             nodad: false,
             flags: 0,
             tokenized: false,
+            restarts: false,
+            peer: None,
             rt_priority: 0,
             proto: 0,
             cstamp_ns: 0,
@@ -187,6 +202,7 @@ impl NamespacedAddr {
     pub(super) fn shown(&self) -> Ifa {
         Ifa {
             addr: self.addr.clone(),
+            peer: self.peer,
             flags: ifa_flags(&self.addr) | self.flags,
             rt_priority: self.rt_priority,
             proto: self.proto,
@@ -212,6 +228,7 @@ impl NamespacedAddr {
 impl From<Ipv6IfAddr> for Ifa {
     fn from(addr: Ipv6IfAddr) -> Self {
         Self {
+            peer: None,
             flags: ifa_flags(&addr),
             rt_priority: 0,
             proto: if addr.addr == LOOPBACK {
@@ -249,6 +266,9 @@ pub struct Ifa6Config {
     pub rt_priority: u32,
     /// `IFA_PROTO`: who gives the address.
     pub proto: u8,
+    /// IFA_ADDRESS beside another IFA_LOCAL: the address at the other end of the link, all
+    /// 0 for none. `None` leaves a known address the one that it has.
+    pub peer: Option<[u8; 16]>,
 }
 
 impl Default for Ifa6Config {
@@ -259,6 +279,7 @@ impl Default for Ifa6Config {
             valid_lft: u32::MAX,
             rt_priority: 0,
             proto: 0,
+            peer: None,
         }
     }
 }
@@ -295,7 +316,8 @@ const IFA_F_KEPT: u32 = IFA_F_NODAD
     | IFA_F_HOMEADDRESS
     | IFA_F_STABLE_PRIVACY
     | IFA_F_OPTIMISTIC
-    | IFA_F_MANAGETEMPADDR;
+    | IFA_F_MANAGETEMPADDR
+    | IFA_F_MCAUTOJOIN;
 
 /// Duplicate address detection of a tentative address (RFC 4862 §5.4).
 #[derive(Copy, Clone, Debug)]
@@ -450,6 +472,7 @@ pub fn multicast_mac(group: &[u8; 16]) -> [u8; 6] {
 /// Loopback has no Ethernet filter and is skipped. A device
 /// that is not (yet) registered simply has nowhere to record
 /// the group; address configuration itself must not fail.
+/// An address that is a group itself ([`IFA_F_MCAUTOJOIN`]) is joined too.
 fn mc_hw_addr(net_ns_id: u64, iface: &str, addr: &[u8; 16], add: bool) {
     if iface == "lo" || *addr == LOOPBACK {
         return;
@@ -457,7 +480,9 @@ fn mc_hw_addr(net_ns_id: u64, iface: &str, addr: &[u8; 16], add: bool) {
     let Some(dev) = crate::iface::lookup_in(net_ns_id, iface) else {
         return;
     };
-    for group in [ALL_NODES_MULTICAST, solicited_node_multicast(addr)] {
+    let own = Some(*addr).filter(|addr| addr[0] == 0xff);
+    let groups = [ALL_NODES_MULTICAST, solicited_node_multicast(addr)];
+    for group in groups.into_iter().chain(own) {
         let mac = multicast_mac(&group);
         if add {
             let _ = crate::iface::dev_hw_addr_add(net_ns_id, dev.ifindex, mac, false);
@@ -482,25 +507,16 @@ pub fn add(addr: Ipv6IfAddr) {
 }
 
 pub fn add_in(net_ns_id: u64, addr: Ipv6IfAddr) {
-    insert_in(net_ns_id, addr, ObjMemory::default());
+    insert_in(net_ns_id, addr);
 }
 
-/// [`add_in`] for a program: `ENOBUFS` when the memory cgroup of the task has no
-/// room for the address.
-pub(crate) fn add_for_task_in(net_ns_id: u64, addr: Ipv6IfAddr) -> Result<(), i32> {
-    let memory = ObjMemory::take(size_of::<NamespacedAddr>(), ENOBUFS as i32)?;
-    insert_in(net_ns_id, addr, memory);
-    Ok(())
-}
-
-fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
+fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr) {
     let new = NamespacedAddr {
         addr: addr.clone(),
         announce: false,
         // Its owner installs its routes.
         noprefixroute: true,
         nodad: true,
-        _memory: memory,
         ..NamespacedAddr::new(net_ns_id, addr.clone(), None, monotonic_ns())
     };
     let existed = {
@@ -524,15 +540,32 @@ fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
 /// is tentative until nobody on the link claims it, or used at once with
 /// [`IFA_F_NODAD`]; a known one takes the new lifetimes and keeps its prefix
 /// length and what the detection found. Its prefix is on the link while it is
-/// valid, unless [`IFA_F_NOPREFIXROUTE`] is given. `ENOBUFS` when the memory
+/// valid, unless [`IFA_F_NOPREFIXROUTE`] is given, and so is its peer while it is
+/// in use. The listeners are told. `ENOBUFS` when the memory
 /// cgroup of the task has no room for a new one.
-#[inline(never)]
 pub(crate) fn configure_in(
     net_ns_id: u64,
     iface: &str,
     addr: [u8; 16],
     prefix_len: u8,
     config: Ifa6Config,
+) -> Result<(), i32> {
+    if iface == "lo" && addr == LOOPBACK {
+        loopback::enter_in_table(net_ns_id);
+    }
+    configure(net_ns_id, iface, addr, prefix_len, config, true)
+}
+
+/// [`configure_in`], or where not `by_hand` `addrconf_add_linklocal`, which tells of an
+/// address only once it is in use.
+#[inline(never)]
+fn configure(
+    net_ns_id: u64,
+    iface: &str,
+    addr: [u8; 16],
+    prefix_len: u8,
+    config: Ifa6Config,
+    by_hand: bool,
 ) -> Result<(), i32> {
     super::conf::may_have_addresses(net_ns_id, iface)?;
     let memory = ObjMemory::take(ADDR_MEMORY, ENOBUFS as i32)?;
@@ -554,12 +587,11 @@ pub(crate) fn configure_in(
     if let Some(dad) = dad.as_mut().filter(|_| flags & IFA_F_OPTIMISTIC != 0) {
         dad.next_ns = 0;
     }
-    let noprefixroute = flags & IFA_F_NOPREFIXROUTE != 0;
     let ends = Ends {
         valid_ns: deadline(config.valid_lft),
         preferred_ns: deadline(config.preferred_lft),
     };
-    let mut entry = Ipv6IfAddr {
+    let entry = Ipv6IfAddr {
         iface: String::from(iface),
         addr,
         prefix_len,
@@ -571,51 +603,80 @@ pub(crate) fn configure_in(
     };
     let new = NamespacedAddr {
         announce: false,
-        noprefixroute,
+        noprefixroute: flags & IFA_F_NOPREFIXROUTE != 0,
         nodad: flags & IFA_F_NODAD != 0,
         flags,
+        peer: config.peer,
         rt_priority: config.rt_priority,
         proto: config.proto,
         _memory: memory,
-        ..NamespacedAddr::new(net_ns_id, entry.clone(), dad, now_ns)
+        ..NamespacedAddr::new(net_ns_id, entry, dad, now_ns)
     };
-    let known = add_configured(new, &mut entry, now_ns)?;
-    let had_prefix_route = known.map(|known| known.had_prefix_route);
-    if !noprefixroute {
-        // A device that is down has no route (`fib6_nh_init`); that of an
-        // address without an end comes when it is up ([`device_up`]).
-        if crate::iface::lookup_in(net_ns_id, iface).is_none_or(|dev| dev.link_up) {
-            add_prefix_route(net_ns_id, &entry, config.rt_priority);
+    let (ifa, known) = add_configured(new, now_ns)?;
+    match &known {
+        Some(before) => events::modified(net_ns_id, &ifa, before),
+        // Linux says nothing of these two before they are in use.
+        None => {
+            let tells = by_hand && flags & (IFA_F_OPTIMISTIC | IFA_F_NODAD) == 0;
+            added(net_ns_id, &ifa, dad, tells);
         }
-    } else if had_prefix_route == Some(true) {
-        drop_prefix_route(net_ns_id, &entry);
     }
-    if entry.preferred_deadline_ns != u64::MAX || entry.valid_deadline_ns != u64::MAX {
+    if ends.preferred_ns != u64::MAX || ends.valid_ns != u64::MAX {
         super::timer::arm_tick();
-        super::timer::arm_gc();
     }
     let managing = flags & IFA_F_MANAGETEMPADDR != 0;
     let managed = known.is_some_and(|known| known.managed);
     if managing {
         tempaddr::manage(net_ns_id, iface, &addr, ends, !managed, now_ns);
     } else if managed {
-        end_temporaries(net_ns_id, iface, &addr, now_ns);
+        end_temporaries(net_ns_id, iface, &addr);
     }
-    if known.is_some() {
-        return Ok(());
+    Ok(())
+}
+
+/// The rest of `inet6_addr_add`, and `addrconf_dad_begin`: `ifa` is in the table now. The
+/// listeners are told of it as a tentative one where `tells`.
+#[inline(never)]
+fn added(net_ns_id: u64, ifa: &Ifa, dad: Option<Dad>, tells: bool) {
+    let iface = &ifa.addr.iface;
+    mc_hw_addr(net_ns_id, iface, &ifa.addr.addr, true);
+    // Without a route now, that of an address without an end comes when the device is up
+    // ([`device_up`]).
+    if ifa.flags & IFA_F_NOPREFIXROUTE == 0 && events::takes_routes(net_ns_id, iface) {
+        events::add_prefix_route(net_ns_id, &ifa.addr, ifa.rt_priority);
     }
-    mc_hw_addr(net_ns_id, iface, &addr, true);
+    if tells {
+        let flags = ifa.flags | IFA_F_TENTATIVE;
+        let ifa = Ifa {
+            flags,
+            ..ifa.clone()
+        };
+        events::tell(net_ns_id, RTM_NEWADDR, &ifa);
+    }
     match dad {
         // The link may have become ready since it was looked at.
         Some(dad) if dad.held => dad_run(net_ns_id, iface),
-        Some(dad) => super::timer::arm_at(dad.next_ns),
-        // `addrconf_dad_begin`: it is in use now.
-        None if entry.scope == AddrScope::LinkLocal && link_ready(net_ns_id, iface) => {
-            super::conf::solicit_routers(net_ns_id, iface);
+        Some(dad) => {
+            if used_while_asked_for(net_ns_id, ifa) {
+                events::came_into_use(net_ns_id, ifa);
+            }
+            super::timer::arm_at(dad.next_ns);
         }
-        None => {}
+        // `addrconf_dad_begin`: it is in use now.
+        None => {
+            events::came_into_use(net_ns_id, ifa);
+            if ifa.addr.scope == AddrScope::LinkLocal && link_ready(net_ns_id, iface) {
+                super::conf::solicit_routers(net_ns_id, iface);
+            }
+        }
     }
-    Ok(())
+}
+
+/// `ipv6_use_optimistic_addr` for an address whose duplicate address detection begins: the
+/// listeners are told of it as one in use.
+fn used_while_asked_for(net_ns_id: u64, ifa: &Ifa) -> bool {
+    ifa.flags & IFA_F_OPTIMISTIC != 0
+        && sysctl::is_on(net_ns_id, &ifa.addr.iface, Key::UseOptimistic)
 }
 
 /// What an address that is configured again was before.
@@ -625,73 +686,75 @@ struct Known {
     had_prefix_route: bool,
     /// It had temporary addresses made for it.
     managed: bool,
+    /// The peer it had, if it has another one now, or none.
+    other_peer: Option<[u8; 16]>,
 }
 
-/// Enter `new`, whose address is `entry`, or change the one that is known to it,
-/// and bring `entry` up to what the table holds then. For a known one, returns
-/// what it was. EINVAL where temporary addresses are asked for without a /64 to make
-/// them in.
-fn add_configured(
-    mut new: NamespacedAddr,
-    entry: &mut Ipv6IfAddr,
-    now_ns: u64,
-) -> Result<Option<Known>, i32> {
+/// Enter `new`, or change the one that is known to it. Returns the address as the table
+/// has it then, and for a known one what it was. EINVAL where temporary addresses are asked
+/// for without a /64 to make them in.
+fn add_configured(mut new: NamespacedAddr, now_ns: u64) -> Result<(Ifa, Option<Known>), i32> {
     let managing = new.flags & IFA_F_MANAGETEMPADDR != 0;
     let addrs = ADDRS.of_mut(new.net_ns_id);
     let mut g = addrs.lock();
     changed(new.net_ns_id, Counted::Ipv6);
     let known = g
         .iter_mut()
-        .find(|e| e.addr.iface == entry.iface && e.addr.addr == entry.addr);
+        .find(|e| e.addr.iface == new.addr.iface && e.addr.addr == new.addr.addr);
     if let Some(e) = known {
-        entry.prefix_len = e.addr.prefix_len;
-        entry.temporary = e.addr.temporary;
-        if managing && (entry.temporary || entry.prefix_len != 64) {
+        // `inet6_addr_modify`.
+        if managing && (e.addr.temporary || e.addr.prefix_len != 64) {
             return Err(EINVAL as i32);
         }
-        entry.state = match e.addr.state {
-            AddrState::Preferred | AddrState::Deprecated => entry.usable_state(now_ns),
-            detecting => detecting,
+        let peer = e.peer.unwrap_or_default();
+        let another = new.peer.filter(|asked| *asked != peer);
+        let before = Known {
+            had_prefix_route: e.addr.permanent() && !e.noprefixroute,
+            managed: e.flags & IFA_F_MANAGETEMPADDR != 0,
+            other_peer: another.and(e.peer),
         };
-        let had_prefix_route = e.addr.permanent() && !e.noprefixroute;
-        let managed = e.flags & IFA_F_MANAGETEMPADDR != 0;
-        e.addr = entry.clone();
+        if let Some(peer) = another {
+            e.peer = Some(peer).filter(|peer| *peer != [0; 16]);
+        }
+        if e.addr.state != AddrState::Tentative {
+            new.flags &= !IFA_F_OPTIMISTIC;
+        }
+        e.addr.preferred_deadline_ns = new.addr.preferred_deadline_ns;
+        e.addr.valid_deadline_ns = new.addr.valid_deadline_ns;
+        if matches!(e.addr.state, AddrState::Preferred | AddrState::Deprecated) {
+            e.addr.state = e.addr.usable_state(now_ns);
+        }
         e.noprefixroute = new.noprefixroute;
-        // `inet6_addr_modify`.
-        e.flags = new.flags | (e.flags & IFA_F_STABLE_PRIVACY);
-        e.rt_priority = new.rt_priority;
+        e.nodad = new.nodad;
+        let stay = IFA_F_STABLE_PRIVACY | IFA_F_OPTIMISTIC | IFA_F_MCAUTOJOIN;
+        e.flags = new.flags | (e.flags & stay);
+        if new.rt_priority != 0 {
+            e.rt_priority = new.rt_priority;
+        }
         e.proto = new.proto;
         e.tstamp_ns = now_ns;
-        return Ok(Some(Known {
-            had_prefix_route,
-            managed,
-        }));
+        return Ok((e.shown(), Some(before)));
     }
-    if managing && entry.prefix_len != 64 {
+    if managing && new.addr.prefix_len != 64 {
         return Err(EINVAL as i32);
     }
     // `ipv6_add_addr`. Under the lock, which whoever disables IPv6 takes the addresses
     // away with after that.
-    if super::conf::takes_none(new.net_ns_id, &entry.iface) {
+    if super::conf::takes_none(new.net_ns_id, &new.addr.iface) {
         return Err(EACCES as i32);
     }
     if new.dad.is_none() {
-        entry.state = entry.usable_state(now_ns);
-        new.addr.state = entry.state;
         new.flags &= !IFA_F_OPTIMISTIC;
     }
+    new.peer = new.peer.filter(|peer| *peer != [0; 16]);
+    let ifa = new.shown();
     enter(&mut g, new);
-    Ok(None)
+    Ok((ifa, None))
 }
 
-/// The temporary addresses that were made for `public` end with it (`inet6_addr_del`).
-fn end_temporaries(net_ns_id: u64, iface: &str, public: &[u8; 16], now_ns: u64) {
-    let ends = Ends {
-        valid_ns: now_ns,
-        preferred_ns: now_ns,
-    };
-    tempaddr::manage(net_ns_id, iface, public, ends, false, now_ns);
-    let _ = age_tick(now_ns);
+/// `delete_tempaddrs`: the temporary addresses that were made for `public` end with it.
+fn end_temporaries(net_ns_id: u64, iface: &str, public: &[u8; 16]) {
+    remove_where(net_ns_id, iface, |e| e.public.as_ref() == Some(public));
 }
 
 /// The first `prefix_len` bits of `addr`.
@@ -699,98 +762,6 @@ pub(crate) fn prefix_of(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
     let host_bits = 128 - u32::from(prefix_len.min(128));
     let mask = u128::MAX.checked_shl(host_bits).unwrap_or(0);
     (u128::from_be_bytes(*addr) & mask).to_be_bytes()
-}
-
-/// The routes to the prefix of `addr` out of its interface: the kernel's own
-/// (`addrconf_get_prefix_route`), and whether there is one of somebody else.
-fn prefix_routes(net_ns_id: u64, addr: &Ipv6IfAddr) -> (Option<Route>, bool) {
-    let prefix = prefix_of(&addr.addr, addr.prefix_len);
-    let (own, others): (Vec<Route>, Vec<Route>) =
-        route::list_prefix_in(net_ns_id, &prefix, addr.prefix_len)
-            .into_iter()
-            .filter(|r| r.iface == addr.iface)
-            .partition(|r| r.protocol == route::RTPROT_KERNEL && r.gateway.is_none());
-    (own.into_iter().next(), !others.is_empty())
-}
-
-/// `addrconf_prefix_route`: the prefix of `addr` is on the link for as long as
-/// the address is valid. The table has one configured route for a prefix and
-/// interface, and one that somebody asked for stays. The listeners are told of a
-/// new one.
-#[inline(never)]
-fn add_prefix_route(net_ns_id: u64, addr: &Ipv6IfAddr, metric: u32) {
-    /// `IP6_RT_PRIO_ADDRCONF`.
-    const ADDRCONF_METRIC: u32 = 256;
-    let (own, others) = prefix_routes(net_ns_id, addr);
-    if others {
-        return;
-    }
-    let new = Route {
-        prefix: prefix_of(&addr.addr, addr.prefix_len),
-        prefix_len: addr.prefix_len,
-        gateway: None,
-        iface: addr.iface.clone(),
-        metric: if metric == 0 { ADDRCONF_METRIC } else { metric },
-        valid_deadline_ns: route_deadline(addr.valid_deadline_ns),
-        protocol: route::RTPROT_KERNEL,
-        pref: route::PREF_MEDIUM,
-    };
-    route::add_in(net_ns_id, new.clone());
-    if own.as_ref().is_some_and(|own| own.metric == new.metric) {
-        return;
-    }
-    // `modify_prefix_route`: the one with the old metric is gone.
-    if let Some(own) = own {
-        tell_prefix_route(net_ns_id, RTM_DELROUTE, own);
-    }
-    tell_prefix_route(net_ns_id, RTM_NEWROUTE, new);
-}
-
-/// `inet6_rt_notify` for the kernel's own route to the prefix of an address.
-fn tell_prefix_route(net_ns_id: u64, msg_type: u16, own: Route) {
-    let group = route::Group::of_one(crate::route::TABLE_MAIN, RTN_UNICAST, own);
-    crate::netlink_route::rtmsg_routes6(net_ns_id, msg_type, &[group]);
-}
-
-/// An address's deadline as a route's, where 0 is none.
-fn route_deadline(deadline_ns: u64) -> u64 {
-    if deadline_ns == u64::MAX {
-        0
-    } else {
-        deadline_ns
-    }
-}
-
-/// `check_cleanup_prefix_route`, `cleanup_prefix_route`: `addr` is gone, or has
-/// no prefix route any more. The route stays while another address in the
-/// prefix needs it, and no longer than that one is valid.
-#[inline(never)]
-fn drop_prefix_route(net_ns_id: u64, addr: &Ipv6IfAddr) {
-    let mut needed_until = None;
-    for e in ADDRS.of(net_ns_id).lock().iter().filter(|e| {
-        e.addr.iface == addr.iface
-            && e.addr.prefix_len == addr.prefix_len
-            && e.addr.addr != addr.addr
-            && route::match_prefix(&e.addr.addr, &addr.addr, addr.prefix_len)
-    }) {
-        if e.addr.permanent() || e.noprefixroute {
-            return;
-        }
-        needed_until = needed_until.max(Some(e.addr.valid_deadline_ns));
-    }
-    let (Some(own), _) = prefix_routes(net_ns_id, addr) else {
-        return;
-    };
-    match needed_until {
-        None => {
-            route::own_prefix_route_in(net_ns_id, &own, None);
-            tell_prefix_route(net_ns_id, RTM_DELROUTE, own);
-        }
-        Some(valid_deadline_ns) => {
-            route::own_prefix_route_in(net_ns_id, &own, Some(valid_deadline_ns));
-            super::timer::arm_gc();
-        }
-    }
 }
 
 /// `addrconf_dad_run`: `iface` may have become ready; start duplicate address
@@ -801,6 +772,7 @@ pub(super) fn dad_run(net_ns_id: u64, iface: &str) {
     }
     let kick = Dad::kick(net_ns_id, iface);
     let mut first = None;
+    let mut optimistic = Vec::new();
     for e in ADDRS
         .of(net_ns_id)
         .lock()
@@ -816,7 +788,14 @@ pub(super) fn dad_run(net_ns_id: u64, iface: &str) {
                 dad.next_ns = 0;
             }
             first = first.into_iter().chain([dad.next_ns]).min();
+            if e.flags & IFA_F_OPTIMISTIC != 0 {
+                optimistic.push(e.shown());
+            }
         }
+    }
+    optimistic.retain(|ifa| used_while_asked_for(net_ns_id, ifa));
+    for ifa in &optimistic {
+        events::came_into_use(net_ns_id, ifa);
     }
     if let Some(first) = first {
         super::timer::arm_at(first);
@@ -856,36 +835,49 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
             if dad.is_some() && !e.nodad {
                 e.dad = dad;
                 e.addr.state = AddrState::Tentative;
+            } else {
+                e.restarts = true;
             }
             at += 1;
         }
     }
     changed(net_ns_id, Counted::Ipv6);
     for ifa in &gone {
-        mc_hw_addr(net_ns_id, iface, &ifa.addr.addr, false);
-        crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_DELADDR, ifa);
+        events::left(net_ns_id, ifa);
     }
 }
 
 /// `addrconf_notify` for NETDEV_UP: the prefixes of the addresses without an end
-/// are on the link again (`addrconf_permanent_addr`), and next hops out of `iface`
+/// are on the link again (`addrconf_permanent_addr`), those that were kept come into use
+/// again, and next hops out of `iface`
 /// are used again. The rest of it is [`super::conf`]'s.
 #[inline(never)]
 pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
     route::device_up(net_ns_id, iface);
-    let kept: Vec<(Ipv6IfAddr, u32)> = ADDRS
+    if iface == "lo" {
+        loopback::set_up(net_ns_id);
+    }
+    let mut restarted = false;
+    let mut kept: Vec<(Ipv6IfAddr, u32)> = Vec::new();
+    for e in ADDRS
         .of(net_ns_id)
         .lock()
-        .iter()
-        .filter(|e| e.addr.iface == iface && e.addr.permanent() && !e.noprefixroute)
-        .map(|e| (e.addr.clone(), e.rt_priority))
-        .collect();
-    for (addr, metric) in &kept {
-        // Another address may have brought the same one.
-        if prefix_routes(net_ns_id, addr).0.is_some() {
-            continue;
+        .iter_mut()
+        .filter(|e| e.addr.iface == iface && e.addr.permanent())
+    {
+        if core::mem::take(&mut e.restarts) {
+            e.announce = true;
+            restarted = true;
         }
-        add_prefix_route(net_ns_id, addr, *metric);
+        if !e.noprefixroute {
+            kept.push((e.addr.clone(), e.rt_priority));
+        }
+    }
+    for (addr, metric) in &kept {
+        events::add_prefix_route(net_ns_id, addr, *metric);
+    }
+    if restarted {
+        super::timer::arm_at(0);
     }
 }
 
@@ -902,18 +894,7 @@ pub(super) fn add_link_local(net_ns_id: u64, iface: &str, addr: [u8; 16], flags:
         ..Ifa6Config::default()
     };
     // Without memory it comes when the device is up the next time.
-    let _ = configure_in(net_ns_id, iface, addr, 64, config);
-    // Of one that others are asked for the listeners are told once it is in use, but
-    // for an optimistic one that is used from the start (`addrconf_dad_begin`).
-    let used_now = sysctl::is_on(net_ns_id, iface, Key::UseOptimistic);
-    let told_now = |e: &NamespacedAddr| {
-        let used = e.addr.state != AddrState::Tentative || (used_now && e.optimistic());
-        (used && known(e)).then(|| e.shown())
-    };
-    let new = ADDRS.of(net_ns_id).lock().iter().find_map(told_now);
-    if let Some(new) = new {
-        crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_NEWADDR, &new);
-    }
+    let _ = configure(net_ns_id, iface, addr, 64, config, false);
 }
 
 /// Take the addresses of `iface` away that `gone` says, and tell of it.
@@ -930,11 +911,10 @@ fn remove_where(net_ns_id: u64, iface: &str, gone: impl Fn(&NamespacedAddr) -> b
         changed(net_ns_id, Counted::Ipv6);
     }
     for (ifa, has_route) in &taken {
-        mc_hw_addr(net_ns_id, iface, &ifa.addr.addr, false);
+        events::left(net_ns_id, ifa);
         if *has_route {
-            drop_prefix_route(net_ns_id, &ifa.addr);
+            events::drop_prefix_route(net_ns_id, &ifa.addr);
         }
-        crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_DELADDR, ifa);
     }
 }
 
@@ -959,20 +939,6 @@ pub(crate) fn link_local_of(net_ns_id: u64, iface: &str) -> Option<[u8; 16]> {
             && matches!(a.state, AddrState::Preferred | AddrState::Deprecated)
     });
     usable.map(|a| a.addr)
-}
-
-/// Whether the `lo` of the namespace has `::1` (`init_loopback` on NETDEV_UP,
-/// `addrconf_ifdown` on NETDEV_DOWN): it is up, as that of the initial namespace always
-/// is, and IPv6 is not disabled on it.
-pub fn has_loopback(net_ns_id: u64) -> bool {
-    let up = net_ns_id == 0 || crate::iface::namespace_loopback(net_ns_id).is_none_or(|lo| lo.up);
-    up && !super::conf::is_disabled(net_ns_id, "lo")
-}
-
-/// Whether `addr` is `::1` and that is an address in the namespace: IPv6 is not disabled
-/// on its `lo`.
-pub fn is_loopback_in(net_ns_id: u64, addr: &[u8; 16]) -> bool {
-    *addr == LOOPBACK && !super::conf::is_disabled(net_ns_id, "lo")
 }
 
 /// Take an address from an advertised prefix, or refresh the lifetimes of
@@ -1133,7 +1099,7 @@ impl Completed {
 fn dad_completed(done: &Completed) {
     let (net_ns_id, addr) = (done.net_ns_id, &done.ifa.addr);
     changed(net_ns_id, Counted::Ipv6);
-    crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_NEWADDR, &done.ifa);
+    events::came_into_use(net_ns_id, &done.ifa);
     if done.announce && sysctl::is_on(net_ns_id, &addr.iface, Key::NdiscNotify) {
         let _ = crate::ipv6_stack::send_unsolicited_na_for_in(net_ns_id, &addr.iface, addr.addr);
     }
@@ -1254,8 +1220,7 @@ fn dad_stop(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
         }
         g.remove(at)
     };
-    mc_hw_addr(net_ns_id, iface, addr, false);
-    crate::netlink_route::rtmsg_ifaddr6(net_ns_id, RTM_DELADDR, &gone.shown());
+    events::left(net_ns_id, &gone.shown());
     if let Some(public) = gone.public {
         tempaddr::make(net_ns_id, iface, &public, monotonic_ns());
     }
@@ -1297,8 +1262,16 @@ pub fn remove(iface: &str, addr: &[u8; 16]) -> bool {
 }
 
 /// `ipv6_del_addr`: the kernel's route to its prefix goes with a configured
-/// address, unless another one needs it.
+/// address, unless another one needs it, and so does that to its peer. The listeners are
+/// told.
 pub fn remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
+    if iface == "lo" && *addr == LOOPBACK {
+        loopback::enter_in_table(net_ns_id);
+    }
+    let known = find_in(net_ns_id, addr, Some(iface));
+    if known.is_some_and(|ifa| ifa.flags & IFA_F_MANAGETEMPADDR != 0) {
+        end_temporaries(net_ns_id, iface, addr);
+    }
     let removed = {
         let addrs = ADDRS.of(net_ns_id);
         let mut g = addrs.lock();
@@ -1313,12 +1286,9 @@ pub fn remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
     let Some(gone) = removed else {
         return false;
     };
-    mc_hw_addr(net_ns_id, iface, addr, false);
+    events::left(net_ns_id, &gone.shown());
     if gone.addr.permanent() && !gone.noprefixroute {
-        drop_prefix_route(net_ns_id, &gone.addr);
-    }
-    if gone.flags & IFA_F_MANAGETEMPADDR != 0 {
-        end_temporaries(net_ns_id, iface, addr, monotonic_ns());
+        events::drop_prefix_route(net_ns_id, &gone.addr);
     }
     true
 }
@@ -1383,6 +1353,19 @@ pub(crate) fn list_from(net_ns_id: u64, index: usize, last: Option<[u8; 16]>) ->
     let from = last.map_or(0, |last| behind(&addrs, index, |e| e.addr.addr == last));
     let next = addrs.iter().enumerate().skip(from).take(TAKEN);
     next.map(|(at, e)| (at, e.shown())).collect()
+}
+
+/// `ipv6_get_ifaddr`: the address `addr` of `iface`, or of any device.
+pub(crate) fn find_in(net_ns_id: u64, addr: &[u8; 16], iface: Option<&str>) -> Option<Ifa> {
+    let is_of = |name: &str| iface.is_none_or(|iface| iface == name);
+    if *addr == LOOPBACK && is_of("lo") && has_built_in_loopback(net_ns_id) {
+        return Some(loopback_ifaddr().into());
+    }
+    let table = ADDRS.of(net_ns_id);
+    let table = table.lock();
+    let mut known = table.iter();
+    let found = known.find(|e| e.addr.addr == *addr && is_of(&e.addr.iface));
+    found.map(NamespacedAddr::shown)
 }
 
 /// How many addresses namespace `net_ns_id` has.
@@ -1453,6 +1436,9 @@ pub fn rt_scope(ifa_scope: u8) -> u8 {
     }
 }
 
+/// Duplicate address detection runs, or found another node with the address.
+const IFA_F_TENTATIVE: u32 = 0x40;
+
 /// The 32-bit `inet6_ifaddr.flags` (IFA_F_*) of an address: TENTATIVE (0x40)
 /// while DAD runs, with DADFAILED (0x08) once that found another node with the
 /// address, DEPRECATED (0x20) past its preferred lifetime, TEMPORARY
@@ -1464,7 +1450,6 @@ pub fn ifa_flags(addr: &Ipv6IfAddr) -> u32 {
     const IFA_F_TEMPORARY: u32 = 0x01;
     const IFA_F_DADFAILED: u32 = 0x08;
     const IFA_F_DEPRECATED: u32 = 0x20;
-    const IFA_F_TENTATIVE: u32 = 0x40;
     const IFA_F_PERMANENT: u32 = 0x80;
     let mut flags = match addr.state {
         AddrState::Tentative => IFA_F_TENTATIVE,
@@ -1472,6 +1457,11 @@ pub fn ifa_flags(addr: &Ipv6IfAddr) -> u32 {
         AddrState::Deprecated => IFA_F_DEPRECATED,
         AddrState::Preferred | AddrState::Invalid => 0,
     };
+    // Its preferred lifetime does not wait for the detection.
+    let ends = addr.preferred_deadline_ns < FOREVER_NS;
+    if ends && flags & IFA_F_TENTATIVE != 0 && addr.preferred_deadline_ns <= monotonic_ns() {
+        flags |= IFA_F_DEPRECATED;
+    }
     if addr.temporary {
         flags |= IFA_F_TEMPORARY;
     }
@@ -1507,7 +1497,7 @@ pub fn snapshot() -> Vec<Ipv6IfAddrSnapshot> {
 pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6IfAddrSnapshot> {
     // Copy the table out before resolving ifindexes: the interface registry
     // has its own lock, which is never taken under ADDRS.
-    let entries: Vec<Ifa> = has_loopback(net_ns_id)
+    let entries: Vec<Ifa> = has_built_in_loopback(net_ns_id)
         .then(|| loopback_ifaddr().into())
         .into_iter()
         .chain(ADDRS.of(net_ns_id).lock().iter().map(NamespacedAddr::shown))
@@ -1635,8 +1625,7 @@ pub fn age_tick(now_ns: u64) -> Option<u64> {
     // explicit remove; the iface lock is never taken under ADDRS.
     for (net_ns_id, ifa) in &ended {
         changed(*net_ns_id, Counted::Ipv6);
-        mc_hw_addr(*net_ns_id, &ifa.addr.iface, &ifa.addr.addr, false);
-        crate::netlink_route::rtmsg_ifaddr6(*net_ns_id, RTM_DELADDR, ifa);
+        events::left(*net_ns_id, ifa);
     }
     (next < FOREVER_NS).then_some(next)
 }
@@ -1759,7 +1748,7 @@ fn best_source(
     // and where nothing reaches as far as the destination.
     let reaches = best.is_some_and(|((_, scope, ..), _)| scope > -100);
     let lo_counts = if this_device { iface == "lo" } else { !reaches };
-    if lo_counts && has_loopback(net_ns_id) {
+    if lo_counts && has_built_in_loopback(net_ns_id) {
         let lo = NamespacedAddr {
             ifindex: 1,
             ..NamespacedAddr::detached(net_ns_id, loopback_ifaddr())
@@ -1774,6 +1763,7 @@ fn best_source(
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     ADDRS.remove(net_ns_id);
+    loopback::remove_namespace(net_ns_id);
 }
 
 /// Forget the addresses of an interface that is unregistered. The multicast

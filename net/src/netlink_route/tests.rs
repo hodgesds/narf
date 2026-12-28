@@ -1718,7 +1718,24 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
             };
         frame_message(kind, flags, 205, 1, &body)
     };
+    // `inet6_ifa_notify`: the change tells of the address itself.
+    static TOLD: narf_lib::sync::IrqSafeSpinLock<Vec<u32>> =
+        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    fn hear(_net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        let addr = find_rtattr(message, 8, IFA_ADDRESS).unwrap_or_default();
+        if hdr_of(message).1 == RTM_NEWADDR && addr.starts_with(&[0x20, 1, 0x0d, 0xb8, 0, 6]) {
+            TOLD.lock().push(group_mask);
+        }
+    }
+    let prior = install_event_sink(hear);
     let add_addr = build_replies_authorized(&addr_request(RTM_NEWADDR), Some(&admin)).unwrap();
+    match prior {
+        Some(sink) => {
+            install_event_sink(sink);
+        }
+        None => clear_event_sink(),
+    }
+    let told = core::mem::take(&mut *TOLD.lock());
     narf_kernel_test::kt_assert_eq!(
         i32::from_ne_bytes(
             add_addr[0][NLMSG_HDRLEN..NLMSG_HDRLEN + 4]
@@ -1729,8 +1746,8 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
     );
     narf_kernel_test::kt_assert!(crate::ipv6::addrs::is_local_on(name, &addr));
     let addr_events = successful_mutation_notifications(&addr_request(RTM_NEWADDR), &add_addr);
-    narf_kernel_test::kt_assert_eq!(addr_events.len(), 1);
-    narf_kernel_test::kt_assert_eq!(addr_events[0].0, 1u32 << (9 - 1));
+    narf_kernel_test::kt_assert!(addr_events.is_empty());
+    narf_kernel_test::kt_assert_eq!(told, [1u32 << (9 - 1)]);
 
     crate::iface::set_link_state(name, true);
     let route_request = |kind| {
@@ -1825,10 +1842,10 @@ fn ipv6_address_events_follow_duplicate_detection() -> narf_kernel_test::TestRes
     push_rtattr(&mut body, IFA_ADDRESS, &addr);
     let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
     let request = frame_message(RTM_NEWADDR, flags, 214, 1, &body);
-    let replies = build_replies_authorized(&request, Some(&admin)).unwrap_or_default();
-    let added = successful_mutation_notifications(&request, &replies);
     CAPTURED.lock().clear();
     let prior = install_event_sink(capture);
+    let _ = build_replies_authorized(&request, Some(&admin));
+    let added = core::mem::take(&mut *CAPTURED.lock());
     crate::ipv6::slaac::dad_failed(name, &addr);
     match prior {
         Some(sink) => {

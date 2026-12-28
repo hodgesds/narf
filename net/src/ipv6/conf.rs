@@ -15,7 +15,6 @@ use narf_lib::tcb_arena::TcbString;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{addrs, ifid};
-use crate::iface::walk::{changed, Counted};
 use crate::iface::{self, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::inet6_link;
@@ -738,7 +737,6 @@ fn set_disabled(net_ns_id: u64, target: Target<'_>, v: i32) {
 
 /// `dev_disable_change`.
 fn disabled_changed(net_ns_id: u64, name: &str, disabled: bool) {
-    use crate::netlink_route::{rtmsg_ifaddr6, RTM_DELADDR, RTM_NEWADDR};
     let Some(dev) = iface::lookup_in(net_ns_id, name) else {
         return;
     };
@@ -755,9 +753,7 @@ fn disabled_changed(net_ns_id: u64, name: &str, disabled: bool) {
     }
     if name == "lo" {
         // `init_loopback`.
-        changed(net_ns_id, Counted::Ipv6);
-        let kind = if disabled { RTM_DELADDR } else { RTM_NEWADDR };
-        rtmsg_ifaddr6(net_ns_id, kind, &addrs::loopback_ifaddr().into());
+        addrs::loopback_came_or_went(net_ns_id, !disabled);
     }
 }
 

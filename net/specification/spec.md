@@ -5316,9 +5316,22 @@ References (public-only, all IETF documents):
   `IFA_F_TENTATIVE | IFA_F_DADFAILED`. A configured address takes the lifetimes
   it is given, and its prefix gets an on-link route (metric 256 or
   IFA_RT_PRIORITY, `RTPROT_KERNEL`) that ends with the last address that needs
-  it (`check_cleanup_prefix_route`), and RTM_NEWROUTE and RTM_DELROUTE tell of it;
-  there is none with `IFA_F_NOPREFIXROUTE`, or beside a route that somebody else
-  installed for the prefix and interface.
+  it (`check_cleanup_prefix_route`), and RTM_NEWROUTE and RTM_DELROUTE tell of it, also
+  when a route ends (`fib6_age`);
+  there is none with `IFA_F_NOPREFIXROUTE`. It stands beside routes with another metric,
+  and a route that has no end gets none from an address that has one.
+- RTM_NEWADDR, RTM_DELADDR and RTM_GETADDR for AF_INET6 are `netlink_route::addr6`'s, with
+  the checks, texts and errnos of `inet6_rtm_newaddr`, `inet6_rtm_deladdr` and
+  `inet6_rtm_getaddr` in their order; RTM_GETADDR without NLM_F_DUMP asks for one address,
+  and for IPv6 only. Beside another IFA_LOCAL, IFA_ADDRESS is the peer of the address: a
+  route to it (/128) comes when the address is in use and goes with it, a change to
+  another peer or metric moves the routes (`inet6_addr_modify`), and messages have both.
+  A multicast address needs `IFA_F_MCAUTOJOIN`, with which the device is in the group
+  while it has the address. `ipv6::addrs` tells of every address from its own state:
+  tentative when it is new, when it comes into use, when it changes and when it goes,
+  before its routes.
+- `::1` of `lo` can be taken away, or changed, as any other address
+  (`ipv6::addrs::loopback`), and is there again when `lo` is set up; both are told of.
   There is no detection with `IFA_F_NODAD`, on a device without neighbours, or
   where `accept_dad` is below 1 for the device and for `all`; with 2 a duplicate of
   the link-local address of the MAC disables IPv6 on the device. The

@@ -65,8 +65,8 @@ mod query;
 pub(crate) use change::list_groups_in;
 pub use change::Flow6;
 pub(crate) use change::{
-    delete_in, device_of_in, gateway_device_in, groups_from, insert_in, own_prefix_route_in, Group,
-    RouteKey,
+    add_own_in, delete_in, device_of_in, gateway_device_in, groups_from, insert_in,
+    own_prefix_route_in, Group, RouteKey,
 };
 pub(crate) use query::taken_in;
 
@@ -854,17 +854,30 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6RouteSnapshot> {
     out
 }
 
-/// Walk routes and drop any whose deadline has elapsed. Returns whether a
-/// route that expires is left.
+/// Walk routes and drop any whose deadline has elapsed (`fib6_age`), of which the
+/// listeners are told. Returns whether a route that expires is left.
 pub fn age_tick(now_ns: u64) -> bool {
     let mut left = false;
+    let mut gone: Vec<(u64, Group)> = Vec::new();
     ROUTES.for_each(|tables| {
-        for g in tables.all_mut() {
-            g.retain(|r| r.route.valid_deadline_ns == 0 || now_ns < r.route.valid_deadline_ns);
+        let Tables { main, others, .. } = tables;
+        let others = others.iter_mut().map(|(id, table)| (*id, table));
+        for (id, g) in core::iter::once((TABLE_MAIN, main)).chain(others) {
+            g.retain(|r| {
+                let stays = r.route.valid_deadline_ns == 0 || now_ns < r.route.valid_deadline_ns;
+                if !stays {
+                    let group = Group::of_one(id, r.kind, r.route.clone());
+                    gone.push((r.net_ns_id, group));
+                }
+                stays
+            });
             left |= g.inner_first().any(|r| r.route.valid_deadline_ns != 0);
         }
     });
     forget_orphaned_redirects();
+    for (net_ns_id, group) in &gone {
+        crate::netlink_route::rtmsg_routes6(*net_ns_id, RTM_DELROUTE, core::slice::from_ref(group));
+    }
     left
 }
 

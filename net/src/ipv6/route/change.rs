@@ -118,7 +118,7 @@ pub(crate) fn insert_in(
             .iter_mut()
             .find(|r| r.route.iface == entry.route.iface && r.route.gateway == entry.route.gateway);
         if let Some(twin) = twin {
-            twin.route.valid_deadline_ns = entry.route.valid_deadline_ns;
+            twin.route.end_with(&entry.route);
             return Err(EEXIST as i32);
         }
     }
@@ -244,6 +244,45 @@ fn on_link(g: &Fib6, gateway: &[u8; 16], oif: Option<&str>) -> Option<Option<Str
         up = g.shorter(node);
     }
     None
+}
+
+impl Route {
+    /// `fib6_add_rt2node` for a route that is there already: it ends when the same one that
+    /// comes now does, unless it has no end.
+    fn end_with(&mut self, new: &Self) {
+        if self.valid_deadline_ns != 0 {
+            self.valid_deadline_ns = new.valid_deadline_ns;
+        }
+    }
+}
+
+/// `addrconf_prefix_route`: `route` is one that the kernel makes for an address, which
+/// stands beside those with another metric or out of another device. Returns whether it is
+/// new; one that is there keeps who made it.
+pub(crate) fn add_own_in(net_ns_id: u64, route: Route) -> bool {
+    let iface = route.iface.clone();
+    let linkdown = super::without_carrier(net_ns_id, &iface);
+    {
+        let routes = ROUTES.of_mut(net_ns_id);
+        let mut tables = routes.lock();
+        let g = &mut tables.main;
+        let twin = super::position(g, &route.prefix, route.prefix_len, |r| {
+            r.route.iface == route.iface
+                && r.route.metric == route.metric
+                && r.route.gateway.is_none()
+        });
+        if let Some((node, at)) = twin {
+            g.items_mut(node)[at].route.end_with(&route);
+            return false;
+        }
+        let entry = NamespacedRoute {
+            linkdown,
+            ..NamespacedRoute::new(net_ns_id, route, false)
+        };
+        insert_sorted(g, entry);
+    }
+    super::recheck_carrier(net_ns_id, &iface, linkdown);
+    true
 }
 
 /// The kernel's own route to the prefix of an address: the address is valid

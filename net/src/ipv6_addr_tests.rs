@@ -9,9 +9,12 @@
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
 use crate::ipv6::addrs::{self, AddrState, Ifa6Config, Ipv6IfAddr};
+use crate::ipv6::route;
 use crate::netlink_route::{self as rt, addrlabel, ReplyOptions, AF_INET6};
 
 type Outcome = Result<(), &'static str>;
@@ -114,6 +117,47 @@ fn address(text: &str) -> [u8; 16] {
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 const ESRCH: i32 = 3;
+const ENODEV: i32 = 19;
+const EOPNOTSUPP: i32 = 95;
+const EADDRNOTAVAIL: i32 = 99;
+
+const SECOND_NS: u64 = 1_000_000_000;
+
+/// The messages of the kernel's own while a test listens, with their namespace.
+static TOLD: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+
+fn hear(net_ns_id: u64, _groups: u32, message: &[u8]) {
+    TOLD.lock().push((net_ns_id, message.to_vec()));
+}
+
+/// What the listeners of the namespace are told while `body` runs.
+fn told(net: u64, body: impl FnOnce()) -> Vec<Vec<u8>> {
+    TOLD.lock().clear();
+    let prior = rt::install_event_sink(hear);
+    body();
+    match prior {
+        Some(prior) => {
+            rt::install_event_sink(prior);
+        }
+        None => rt::clear_event_sink(),
+    }
+    let mut messages = core::mem::take(&mut *TOLD.lock());
+    messages.retain(|(ns, _)| *ns == net);
+    messages.into_iter().map(|(_, message)| message).collect()
+}
+
+/// `nlmsg_type`.
+fn kind_of(message: &[u8]) -> u16 {
+    u16::from_ne_bytes([message[4], message[5]])
+}
+
+/// The types of those of `messages` that have `part`, a prefix or an address.
+fn kinds_with(messages: &[Vec<u8>], part: &[u8]) -> Vec<u16> {
+    let about = messages
+        .iter()
+        .filter(|m| m.windows(part.len()).any(|bytes| bytes == part));
+    about.map(|m| kind_of(m)).collect()
+}
 
 /// `struct ifaddrlblmsg`, IFAL_ADDRESS and IFAL_LABEL.
 fn label_request(prefix: &str, len: u8, ifindex: u32, label: Option<u32>) -> Vec<u8> {
@@ -330,3 +374,301 @@ fn a_source_is_chosen_by_the_preferences() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_addr", a_source_is_chosen_by_the_preferences);
+
+/// `struct ifaddrmsg`, and the attributes `attrs`.
+fn addr_request(len: u8, ifindex: u32, attrs: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut body = alloc::vec![AF_INET6, len, 0, 0];
+    body.extend_from_slice(&ifindex.to_ne_bytes());
+    for (kind, payload) in attrs {
+        put(&mut body, *kind, payload);
+    }
+    body
+}
+
+/// IFA_FLAGS with IFA_F_NODAD: the address is in use at once.
+const NODAD: (u16, &[u8]) = (rt::IFA_FLAGS, &2u32.to_ne_bytes());
+
+/// `extract_addr`, `__ipv6_ifa_notify`, `inet6_addr_modify`: beside another IFA_LOCAL,
+/// IFA_ADDRESS is the peer, which is on the link while the address is in use, with its
+/// metric.
+fn a_peer_is_on_the_link_with_its_address() -> TestResult {
+    const NET: u64 = 0x7636_0023;
+    with_devices(NET, ["v6peer-a"], |net, [dev]| {
+        iface::set_link_state("v6peer-a", true);
+        let [own, first, second] = ["fd00:78::1", "fd00:78::2", "fd00:78::3"].map(address);
+        let request = |peer: Option<&[u8; 16]>, metric: u32| {
+            let metric = metric.to_ne_bytes();
+            let mut attrs = alloc::vec![(rt::IFA_LOCAL, &own[..]), NODAD];
+            attrs.extend(peer.map(|peer| (rt::IFA_ADDRESS, &peer[..])));
+            if metric != [0; 4] {
+                attrs.push((rt::IFA_RT_PRIORITY, &metric[..]));
+            }
+            addr_request(128, dev, &attrs)
+        };
+        // The metric of the route to each.
+        let routes = || {
+            [own, first, second].map(|to| {
+                let routes = route::list_prefix_in(net, &to, 128);
+                routes.first().map(|route| route.metric)
+            })
+        };
+        let mut added = i32::MIN;
+        let messages = told(net, || {
+            added = change(net, rt::RTM_NEWADDR, 0, &request(Some(&first), 0));
+        });
+        let kinds_told = kinds_with(&messages, &own[..8]);
+        if added != 0 || routes() != [Some(256), Some(256), None] {
+            return Err("an address with a peer did not bring its two routes");
+        }
+        if kinds_told != [rt::RTM_NEWROUTE, rt::RTM_NEWADDR, rt::RTM_NEWROUTE] {
+            return Err("the address and its routes were not told of in order");
+        }
+        let shown = || {
+            let listed = ask(net, rt::RTM_GETADDR, rt::NLM_F_DUMP, false, &[AF_INET6]);
+            let ours = |m: &&Vec<u8>| attr(m, 8, rt::IFA_LOCAL) == Some(&own[..]);
+            let found = listed.iter().find(ours)?;
+            let peer = attr(found, 8, rt::IFA_ADDRESS)?
+                .first_chunk::<16>()
+                .copied();
+            Some((peer?, word(found, 8, rt::IFA_RT_PRIORITY)))
+        };
+        if shown() != Some((first, None)) {
+            return Err("a listing has not the peer in IFA_ADDRESS");
+        }
+        let replace = |peer: Option<&[u8; 16]>, metric: u32| {
+            let request = request(peer, metric);
+            change(net, rt::RTM_NEWADDR, rt::NLM_F_REPLACE, &request)
+        };
+        if replace(Some(&second), 60) != 0 || routes() != [Some(60), None, Some(60)] {
+            return Err("another peer and metric did not take the place of the first");
+        }
+        if replace(None, 0) != 0 || shown() != Some((second, Some(60))) {
+            return Err("the peer or the metric went although the request does not name them");
+        }
+        let messages = told(net, || {
+            let _ = change(net, rt::RTM_DELADDR, 0, &request(None, 0));
+        });
+        let peer_told = messages.first().and_then(|m| attr(m, 8, rt::IFA_ADDRESS));
+        if peer_told != Some(&second[..]) {
+            return Err("the end of the address was not told with its peer");
+        }
+        let kinds_told = kinds_with(&messages, &own[..8]);
+        if kinds_told != [rt::RTM_DELADDR, rt::RTM_DELROUTE, rt::RTM_DELROUTE] {
+            return Err("the end of the address and its routes were not told of in order");
+        }
+        if routes() != [None; 3] {
+            return Err("a route outlived the address");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_addr", a_peer_is_on_the_link_with_its_address);
+
+/// `inet6_rtm_newaddr`, `inet6_addr_add`, `ipv6_add_addr`, `inet6_addr_del`: what a device
+/// may have as an address, and which of several faults is told. A group is an address only
+/// with IFA_F_MCAUTOJOIN, and the device is in it then.
+fn an_address_is_checked_as_linux_does() -> TestResult {
+    const NET: u64 = 0x7636_0024;
+    const NONE: u32 = 0x7fff_fff0;
+    with_devices(NET, ["v6chk-a"], |net, [dev]| {
+        let add = |addr: &str, len: u8, dev: u32, flags: u32, lft: Option<[u32; 2]>| {
+            let (addr, flags) = (address(addr), flags.to_ne_bytes());
+            let mut times = [0u8; 16];
+            if let Some([preferred, valid]) = lft {
+                times[..4].copy_from_slice(&preferred.to_ne_bytes());
+                times[4..8].copy_from_slice(&valid.to_ne_bytes());
+            }
+            let mut attrs = alloc::vec![(rt::IFA_ADDRESS, &addr[..]), (rt::IFA_FLAGS, &flags[..])];
+            if lft.is_some() {
+                attrs.push((rt::IFA_CACHEINFO, &times[..]));
+            }
+            change(net, rt::RTM_NEWADDR, 0, &addr_request(len, dev, &attrs))
+        };
+        const MANAGED: u32 = addrs::IFA_F_MANAGETEMPADDR;
+        const JOINS: u32 = addrs::IFA_F_MCAUTOJOIN;
+        let refused = [
+            // The lifetimes come before the device, and that before the prefix.
+            (add("fd00:79::1", 64, NONE, 0, Some([0, 0])), EINVAL),
+            (add("fd00:79::1", 200, NONE, 0, Some([10, 20])), ENODEV),
+            (add("fd00:79::1", 64, dev, 0, Some([20, 10])), EINVAL),
+            (add("fd00:79::1", 129, dev, 0, None), EINVAL),
+            (add("fd00:79::1", 48, dev, MANAGED, None), EINVAL),
+            (add("fd00:79::1", 64, dev, JOINS, None), EINVAL),
+            (add("::", 64, dev, 0, None), EADDRNOTAVAIL),
+            (add("ff02::79", 128, dev, 0, None), EADDRNOTAVAIL),
+            (add("::1", 128, dev, 0, None), EADDRNOTAVAIL),
+        ];
+        if refused.iter().any(|(got, expected)| got != expected) {
+            return Err("an address was not refused with Linux's errno");
+        }
+        let group = address("ff02::79");
+        let joined = || {
+            let groups = crate::ipv6::mcast::own_groups(net, "v6chk-a");
+            groups.contains_key(&group)
+        };
+        if add("ff02::79", 128, dev, JOINS, None) != 0 || !joined() {
+            return Err("IFA_F_MCAUTOJOIN did not join the group");
+        }
+        if add("ff02::79", 128, dev, JOINS, None) != EEXIST {
+            return Err("an address was added twice");
+        }
+        if addrs::source_for(net, "v6chk-a", &address("ff02::1")).is_some() {
+            return Err("a group is the source of a packet");
+        }
+        let del = |len: u8, dev: u32| {
+            let request = addr_request(len, dev, &[(rt::IFA_ADDRESS, &group[..])]);
+            change(net, rt::RTM_DELADDR, 0, &request)
+        };
+        if [del(200, NONE), del(200, dev), del(64, dev)] != [ENODEV, EINVAL, EADDRNOTAVAIL] {
+            return Err("RTM_DELADDR has not Linux's errnos");
+        }
+        if del(128, dev) != 0 || joined() {
+            return Err("the group was not left with the address");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_addr", an_address_is_checked_as_linux_does);
+
+/// `inet6_rtm_getaddr`: one address is asked for by itself, on one device or on any. There
+/// is no such request for IPv4.
+fn one_address_is_asked_for() -> TestResult {
+    const NET: u64 = 0x7636_0025;
+    with_devices(NET, ["v6get-a", "v6get-b"], |net, [first, second]| {
+        let own = address("fd00:7a::1");
+        give(net, "v6get-b", own, false);
+        let get = |strict: bool, body: &[u8]| {
+            let replies = ask(net, rt::RTM_GETADDR, 0, strict, body);
+            replies.first().cloned().unwrap_or_default()
+        };
+        let asked: (u16, &[u8]) = (rt::IFA_ADDRESS, &own[..]);
+        for ifindex in [0, second] {
+            let reply = get(true, &addr_request(0, ifindex, &[asked]));
+            let shown = attr(&reply, 8, rt::IFA_ADDRESS) == Some(&own[..]);
+            // One answer has no NLM_F_MULTI, and names the device.
+            if !shown || reply[6..8] != [0; 2] || reply[20..24] != second.to_ne_bytes() {
+                return Err("an address was not told of on its own");
+            }
+        }
+        let errno = |strict: bool, body: &[u8]| error_of(&get(strict, body));
+        if errno(true, &addr_request(0, first, &[asked])) != EADDRNOTAVAIL {
+            return Err("an address was found on another device");
+        }
+        if errno(true, &addr_request(64, 0, &[asked])) != EINVAL
+            || errno(false, &addr_request(64, 0, &[asked])) != 0
+        {
+            return Err("a strict request alone must leave the prefix length out");
+        }
+        if errno(true, &addr_request(0, 0, &[asked, NODAD])) != EINVAL {
+            return Err("a strict request may have an attribute that means nothing");
+        }
+        if errno(false, &addr_request(0, 0, &[])) != EINVAL {
+            return Err("a request without an address was answered");
+        }
+        let mut v4 = addr_request(0, 0, &[]);
+        v4[0] = rt::AF_INET;
+        if errno(false, &v4) != EOPNOTSUPP {
+            return Err("RTM_GETADDR without a dump was answered for IPv4");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_addr", one_address_is_asked_for);
+
+/// `init_loopback`: `::1` is an address as any other: it can be taken from `lo` or be
+/// given an end, and is there again when `lo` is set up. The listeners hear of all of it.
+fn the_address_of_lo_can_be_taken_away() -> TestResult {
+    const NET: u64 = 0x7636_0026;
+    with_devices(NET, [], |net, []| {
+        let link = |up: bool| {
+            let _ = iface::change_namespace_loopback(net, iface::LoopbackChange::Link(up));
+        };
+        let own: (u16, &[u8]) = (rt::IFA_ADDRESS, &addrs::LOOPBACK);
+        let heard = |messages: Vec<Vec<u8>>| kinds_with(&messages, own.1);
+        if heard(told(net, || link(true))) != [rt::RTM_NEWADDR] {
+            return Err("nobody was told that lo has ::1");
+        }
+        let request = addr_request(128, 1, &[own]);
+        let messages = told(net, || {
+            let _ = change(net, rt::RTM_DELADDR, 0, &request);
+        });
+        if heard(messages) != [rt::RTM_DELADDR] || addrs::has_loopback(net) {
+            return Err("::1 was not taken from lo");
+        }
+        if addrs::is_loopback_in(net, &addrs::LOOPBACK) || !addrs::snapshot_in(net).is_empty() {
+            return Err("::1 is still an address of the namespace");
+        }
+        if change(net, rt::RTM_DELADDR, 0, &request) != EADDRNOTAVAIL {
+            return Err("::1 was taken from lo twice");
+        }
+        link(false);
+        if heard(told(net, || link(true))) != [rt::RTM_NEWADDR] || !addrs::has_loopback(net) {
+            return Err("::1 did not come back with lo");
+        }
+        let mut times = [0u8; 16];
+        times[0] = 50;
+        times[4] = 100;
+        let ends = addr_request(128, 1, &[own, (rt::IFA_CACHEINFO, &times)]);
+        if change(net, rt::RTM_NEWADDR, 0, &ends) != EEXIST
+            || change(net, rt::RTM_NEWADDR, rt::NLM_F_REPLACE, &ends) != 0
+        {
+            return Err("::1 could not be given an end");
+        }
+        let listed = ask(net, rt::RTM_GETADDR, rt::NLM_F_DUMP, false, &[AF_INET6]);
+        let of_lo = |m: &&Vec<u8>| attr(m, 8, rt::IFA_ADDRESS) == Some(own.1);
+        let ends_in: Vec<u8> = listed
+            .iter()
+            .filter(of_lo)
+            .filter_map(|m| attr(m, 8, rt::IFA_CACHEINFO)?.get(4).copied())
+            .collect();
+        if !matches!(ends_in[..], [99 | 100]) || !addrs::has_loopback(net) {
+            return Err("::1 is not listed once with its end");
+        }
+        let _ = addrs::age_tick(monotonic_ns() + 101 * SECOND_NS);
+        if addrs::has_loopback(net) {
+            return Err("::1 outlived its end");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_addr", the_address_of_lo_can_be_taken_away);
+
+/// `addrconf_dad_begin`, `addrconf_dad_stop`, `addrconf_ifdown`: an address with an end that
+/// a device gets while it is down waits for that to be up, and goes when it is down again.
+fn an_address_with_an_end_waits_for_its_device() -> TestResult {
+    const NET: u64 = 0x7636_0027;
+    with_devices(NET, ["v6wait-a"], |net, [dev]| {
+        iface::set_link_state("v6wait-a", false);
+        let own = address("fd00:7b::1");
+        let mut times = [0u8; 16];
+        times[..4].copy_from_slice(&1800u32.to_ne_bytes());
+        times[4..8].copy_from_slice(&3600u32.to_ne_bytes());
+        let attrs = [(rt::IFA_ADDRESS, &own[..]), (rt::IFA_CACHEINFO, &times[..])];
+        if change(net, rt::RTM_NEWADDR, 0, &addr_request(64, dev, &attrs)) != 0 {
+            return Err("a device that is down got no address");
+        }
+        let state = || {
+            let known = addrs::find_in(net, &own, Some("v6wait-a"));
+            known.map(|ifa| ifa.addr.state)
+        };
+        let has_route = || !route::list_prefix_in(net, &address("fd00:7b::"), 64).is_empty();
+        if state() != Some(AddrState::Tentative) || has_route() {
+            return Err("the address is in use although the device is down");
+        }
+        iface::set_link_state("v6wait-a", true);
+        let now = monotonic_ns();
+        for second in 0..4 {
+            let _ = addrs::dad_pass(now + (10 + second) * SECOND_NS);
+        }
+        // As on Linux: only addresses without an end bring their prefix then.
+        if state() != Some(AddrState::Preferred) || has_route() {
+            return Err("the address did not come into use with the device");
+        }
+        iface::set_link_state("v6wait-a", false);
+        if state().is_some() {
+            return Err("an address with an end outlived the device being up");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_addr", an_address_with_an_end_waits_for_its_device);

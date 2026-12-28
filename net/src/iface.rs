@@ -3087,6 +3087,13 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
         }
         _ => {}
     }
+    let link = match change {
+        LoopbackChange::Link(up) if changed => Some(up),
+        _ => None,
+    };
+    if let Some(up) = link.filter(|_| !crate::ipv6::conf::is_disabled(net_ns_id, "lo")) {
+        crate::ipv6::addrs::loopback_came_or_went(net_ns_id, up);
+    }
     Ok(changed)
 }
 

@@ -35,12 +35,12 @@ use super::devices::{self, Device, Numbers};
 use super::link_ops::{LinkNet, LinkNets};
 use super::nsid::{self, net_by_id_capable};
 use super::{
-    append_attr, build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink,
-    build_newneigh, build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
-    builtin_loopback_ipv6, frame_message, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule,
-    Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT,
-    EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE,
-    NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
+    build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh,
+    build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
+    builtin_loopback_ipv6, frame_message, nlmsg_align, parse_hdr, prepend_attr, push_rtattr,
+    rta_align, rule, Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL,
+    ENODEV, ENOENT, EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE,
+    NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
     RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
     RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
@@ -429,7 +429,7 @@ const IFA_IPV4_POLICY: Policy = Policy {
 };
 
 /// `ifa_ipv6_policy` (net/ipv6/addrconf.c).
-const IFA_IPV6_POLICY: Policy = Policy {
+pub const IFA_IPV6_POLICY: Policy = Policy {
     maxtype: 11,
     strict_start: 0,
     entry: |ty| match ty {
@@ -767,7 +767,7 @@ impl Dump<'_> {
     }
 
     /// [`Self::push_checked`] with the id of [`Self::set_target`] as attribute
-    /// `kind`.
+    /// `kind`, which is the first.
     fn push_target(
         &mut self,
         mut message: Vec<u8>,
@@ -775,7 +775,12 @@ impl Dump<'_> {
         kind: usize,
     ) -> Result<(), i32> {
         if let Some((_, id)) = &self.target {
-            append_attr(&mut message, kind as u16, &id.to_ne_bytes());
+            // `struct ifaddrmsg` and `struct ifinfomsg`.
+            let head = match kind {
+                IFA_TARGET_NETNSID => IFADDRMSG_LEN,
+                _ => 16,
+            };
+            prepend_attr(&mut message, head, kind as u16, &id.to_ne_bytes());
         }
         self.push_checked(message, extra_flags)
     }
@@ -1385,7 +1390,7 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
         if d.place.begun {
             return Ok(());
         }
-        if crate::ipv6::addrs::has_loopback(net) && (ifindex == 0 || ifindex == 1) {
+        if crate::ipv6::addrs::has_built_in_loopback(net) && (ifindex == 0 || ifindex == 1) {
             let message = build_newaddr_v6(&builtin_loopback_ipv6(), 1, d.seq, 0);
             d.push_target(message, flags, IFA_TARGET_NETNSID)?;
         }

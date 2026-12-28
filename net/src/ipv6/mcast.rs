@@ -35,6 +35,12 @@ pub fn own_groups(net_ns_id: u64, name: &str) -> BTreeMap<[u8; 16], u32> {
     if device_in(net_ns_id, name, Key::Forwarding) != 0 && name != "lo" {
         groups.extend(ALL_ROUTERS.into_iter().map(|group| (group, 1)));
     }
+    // `ipv6_mc_config`: an address that is a group is there only with IFA_F_MCAUTOJOIN.
+    for addr in addrs::list_iface_in(net_ns_id, name) {
+        if addr.addr[0] == 0xff {
+            *groups.entry(addr.addr).or_default() += 1;
+        }
+    }
     // `addrconf_join_solict`.
     if name != "lo" && !addrs::asks_nobody(name) {
         for addr in addrs::list_iface_in(net_ns_id, name) {
