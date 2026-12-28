@@ -41,14 +41,19 @@ pub enum DomainError {
 
 /// Frame-confinement gate (#4011 S5, docs/FRAME_CONFINEMENT.md).
 ///
-/// Off by default and set once from the `frame_confinement` boot flag
-/// in the modules initcall. Slice 1 is the key reclaim only: with the
-/// gate on, key 15 stops being a module placement (`SCRATCH`) and is
-/// reserved as `DomainId::FRAME_TCB`. Tagging TCB pages with it, the
-/// direct-map alias audit, and the ABI-window narrowing are later
-/// slices, and the perf gate in the design doc must pass on PKS
-/// hardware before this can become a default -- no performance
-/// numbers are claimed for any of it yet.
+/// On by default and set once from the `frame_confinement` boot flag
+/// in the modules initcall (`frame_confinement=off` opts out).
+/// Slice 1 is the key reclaim: with the gate on, key 15 stops
+/// being a module placement (`SCRATCH`) and is reserved as
+/// `DomainId::FRAME_TCB`. Trap-table tagging with it has landed
+/// (IDT/GDT/TSS, guarded trap stacks, entry statics — see
+/// `frame/src/x86_64/tcb.rs`); the remaining tagging (GS block,
+/// page/capability tables, registries), its direct-map alias
+/// audit, and closure are later slices, and the perf gate in the
+/// design doc must pass on PKS hardware before closure becomes a
+/// default -- neither the placement discipline nor the tagging
+/// ran the gate. No performance numbers are claimed for any of
+/// it.
 static FRAME_CONFINEMENT: AtomicBool = AtomicBool::new(false);
 
 /// Turn the frame-confinement key reclaim on or off. Boot-time only

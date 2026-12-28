@@ -4223,8 +4223,9 @@ pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocErr
 }
 
 /// GFP_ATOMIC page allocation: try-lock the preferred node's zone
-/// (then fallback nodes), draw the atomic reserve headroom, never
-/// reclaim/compact/drain/spin. `None` on contention or exhaustion.
+/// (then fallback nodes) for a moment, draw the atomic reserve
+/// headroom, never reclaim/compact/drain or wait without a bound.
+/// `None` on lasting contention or exhaustion.
 /// This is the DMA-reachable atomic building block; coherent-pool
 /// refills that must not block should preallocate in sleepable
 /// context and draw this only as a bounded fallback.
@@ -4251,7 +4252,7 @@ pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<Phys
         1
     };
     for &node in &nodes[..n] {
-        let Some(mut buddy_zone) = try_lock_zone(node, zone) else {
+        let Some(mut buddy_zone) = crate::context::try_briefly(|| try_lock_zone(node, zone)) else {
             continue;
         };
         let hit = if ceil == u64::MAX {

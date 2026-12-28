@@ -137,9 +137,10 @@ fn block_size(layout: Layout) -> usize {
 /// buffer, flagged, rather than failing the registration.
 ///
 /// Called with the arena lock held. Keying allocates nothing
-/// (static registry in `pageattr`), so there is no recursion
-/// into this lock; the frame allocator and CPA path are the
-/// same ones trap-table tagging already runs under.
+/// (`pageattr::key_fresh_frames`: a static registry, and page
+/// numbers on the stack), so there is no recursion into this
+/// lock; the frame allocator and CPA path are the same ones
+/// trap-table tagging already runs under.
 fn carve_chunk(arena: &mut Arena) -> bool {
     let Ok(base) = crate::frame::alloc_pages(CHUNK_ORDER) else {
         return false;
@@ -158,10 +159,7 @@ fn carve_chunk(arena: &mut Arena) -> bool {
         // arena storage allows key 15 or runs all-allow today,
         // the same contract as the trap tables.
         if unsafe {
-            crate::pageattr::set_pages_protection_key(
-                &pages,
-                narf_lib::id::DomainId::FRAME_TCB.raw(),
-            )
+            crate::pageattr::key_fresh_frames(&pages, narf_lib::id::DomainId::FRAME_TCB.raw())
         }
         .is_err()
         {
@@ -213,8 +211,9 @@ fn alloc_run(arena: &mut Arena, layout: Layout) -> *mut u8 {
         let total = 1usize << order;
         let mut done = 0;
         while done < total {
-            let batch = (total - done).min(16);
-            let mut pages = [crate::frame::PhysFrame::containing(crate::PhysAddr::new(0)); 16];
+            let batch = (total - done).min(crate::pageattr::FRESH_BATCH);
+            let mut pages = [crate::frame::PhysFrame::containing(crate::PhysAddr::new(0));
+                crate::pageattr::FRESH_BATCH];
             for (i, page) in pages.iter_mut().take(batch).enumerate() {
                 *page = crate::frame::PhysFrame::containing(crate::PhysAddr::new(
                     base.start_address().raw() + ((done + i) * PAGE) as u64,
@@ -222,7 +221,7 @@ fn alloc_run(arena: &mut Arena, layout: Layout) -> *mut u8 {
             }
             // SAFETY: as `carve_chunk`.
             if unsafe {
-                crate::pageattr::set_pages_protection_key(
+                crate::pageattr::key_fresh_frames(
                     &pages[..batch],
                     narf_lib::id::DomainId::FRAME_TCB.raw(),
                 )
