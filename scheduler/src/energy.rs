@@ -57,7 +57,7 @@ use crate::pelt::{Usage, WakeLoad};
 use crate::topology::SchedTopology;
 
 #[cfg(feature = "kernel-test")]
-mod tests;
+pub(crate) mod tests;
 
 const SCALE: u64 = SCHED_CAPACITY_SCALE as u64;
 

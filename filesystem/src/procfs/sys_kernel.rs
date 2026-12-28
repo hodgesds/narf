@@ -2389,8 +2389,8 @@ fn smoke_kernel_sched_energy_aware() -> TestResult {
     if read_sys("kernel/sched_energy_aware").as_deref() != Some("1\n") {
         return TestResult::Fail("it is not on where it can be");
     }
-    for (value, shown) in [(&b"0\n"[..], "0\n"), (b"1\n", "1\n"), (b"0x0\n", "0\n")] {
-        if f.write(value).is_err()
+    for (value, shown) in [("0\n", "0\n"), ("1\n", "1\n"), ("0x0\n", "0\n")] {
+        if f.write(value.as_bytes()).is_err()
             || read_sys("kernel/sched_energy_aware").as_deref() != Some(shown)
         {
             return TestResult::Fail("a 0 or a 1 does not read back");
