@@ -37,7 +37,7 @@ use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::affinity::{Affinity, CpuId, CpuSet};
-use crate::cpu_lifecycle::{self, CpuLifecycle, HotPlugError};
+use crate::cpu_lifecycle::{self, CpuLifecycle, HotPlugError, PhysicalHooks};
 use crate::policy::{self, CpuState};
 use crate::{TaskAffinityEntry, TASK_AFFINITY, TASK_AFFINITY_GENERATION};
 
@@ -45,7 +45,7 @@ use crate::{TaskAffinityEntry, TASK_AFFINITY, TASK_AFFINITY_GENERATION};
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// CPUs that are to stop: their executor does not go on ([`play_dead`]).
 static DYING: AtomicCpuMask = AtomicCpuMask::new();
-/// Those of them that will not touch memory again (`cpuhp_ap_report_dead`).
+/// Those of them that are past the point of no return (`cpuhp_ap_report_dead`).
 static DEAD: AtomicCpuMask = AtomicCpuMask::new();
 /// What a CPU's time was charged to before it stopped.
 static CONTEXT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
@@ -53,7 +53,8 @@ static CONTEXT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CP
 /// How long [`cpu_down`] waits for another change to end, for the CPU to stop,
 /// and [`cpu_up`] for its executor.
 const LOCK_MS: u64 = 10_000;
-const DEAD_MS: u64 = 1_000;
+/// `cpuhp_wait_for_sync_state`.
+const DEAD_MS: u64 = 10_000;
 const ACTIVE_MS: u64 = 1_000;
 /// How often [`cpu_down`] asks a CPU whose executor is in a long poll. Each time
 /// takes 100 ms.
@@ -125,9 +126,17 @@ impl Drop for Change {
 /// Whether `cpu` can be taken down (`cpu->hotpluggable`): not the boot CPU, one
 /// that has run, and only where the architecture can stop and start it.
 pub fn hotpluggable(cpu: CpuId) -> bool {
-    cpu != CpuId::BOOT
-        && narf_lib::smp::ever_online_bitmap().contains(cpu.0 as usize)
-        && cpu_lifecycle::physical_hooks().is_some()
+    hooks_for(cpu).is_ok()
+}
+
+/// What stops and starts `cpu`, or why nothing does.
+fn hooks_for(cpu: CpuId) -> Result<PhysicalHooks, HotPlugError> {
+    let has_run = narf_lib::smp::ever_online_bitmap().contains(cpu.0 as usize);
+    let hooks = cpu_lifecycle::physical_hooks()
+        .filter(|_| cpu != CpuId::BOOT && has_run)
+        .ok_or(HotPlugError::Unsupported)?;
+    (hooks.disable)(cpu.0)?;
+    Ok(hooks)
 }
 
 /// Change every task's entry that `change` says it changed, and move the task
@@ -291,9 +300,7 @@ pub fn cpu_down(cpu: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPl
     if !narf_lib::smp::is_online(cpu.0) {
         return Err(HotPlugError::NoChange);
     }
-    let Some(hooks) = cpu_lifecycle::physical_hooks().filter(|_| hotpluggable(cpu)) else {
-        return Err(HotPlugError::Unsupported);
-    };
+    let hooks = hooks_for(cpu)?;
     // `cpu_down_maps_locked`: a CPU for the kernel's own tasks has to stay.
     let isolated = crate::isolation::isolated_cpus();
     let rest = narf_lib::smp::online_bitmap()
@@ -322,17 +329,8 @@ pub fn cpu_down(cpu: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPl
     // are through.
     narf_rcu::sync();
     let _ = evacuate(cpu);
-    DYING.set(id, Ordering::SeqCst);
-    crate::resched_remote(cpu.0);
-    let dead = || {
-        narf_lib::sync::service_masked_spin();
-        DEAD.contains(id, Ordering::Acquire)
-    };
-    // `cpuhp_bp_sync_dead`: a CPU that does not answer is stopped where it is.
-    let _ = crate::responsive_spin_until(dead, narf_time::Deadline::after_ms(DEAD_MS));
-    // SAFETY: the CPU is quiet and offline, and has masked its interrupts; at
-    // worst it halts with them on.
-    unsafe { (hooks.stop)(cpu.0) };
+    // SAFETY: the CPU is quiet, and nothing waits for it any more.
+    unsafe { stop(cpu, &hooks) };
     cpu_lifecycle::take_over(id);
     crate::deadline::nothing_runs(id);
     crate::deadline::refresh_bandwidth();
@@ -346,6 +344,41 @@ pub fn cpu_down(cpu: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPl
     Ok(())
 }
 
+/// `cpuhp_bp_sync_dead`: send `cpu` to [`play_dead`], and stop it for good.
+///
+/// # Safety
+/// The CPU is offline and its executor between two polls, where it stays.
+pub(crate) unsafe fn stop(cpu: CpuId, hooks: &PhysicalHooks) {
+    let id = cpu.0 as usize;
+    DYING.set(id, Ordering::SeqCst);
+    crate::resched_remote(cpu.0);
+    let dead = || {
+        narf_lib::sync::service_masked_spin();
+        DEAD.contains(id, Ordering::Acquire)
+    };
+    if !crate::responsive_spin_until(dead, narf_time::Deadline::after_ms(DEAD_MS)) {
+        narf_console::klog!("CPU{} failed to report dead state", cpu.0);
+        // Whether it still turns itself off, nobody knows. Where another CPU
+        // stops it, it is stopped where it is.
+        if hooks.die.is_some() {
+            return;
+        }
+    }
+    // SAFETY: the CPU has masked its interrupts; at worst it halts with them on,
+    // as the caller's contract says.
+    unsafe { (hooks.stop)(cpu.0) };
+}
+
+/// Start `cpu`, which [`stop`] stopped, and wait until it is online.
+///
+/// # Safety
+/// It was stopped in this kernel or in the one that an image was taken from.
+pub(crate) unsafe fn start(cpu: CpuId, hooks: &PhysicalHooks) -> Result<(), HotPlugError> {
+    DYING.clear(cpu.0 as usize, Ordering::SeqCst);
+    // SAFETY: the caller's contract.
+    unsafe { (hooks.restart)(cpu.0) }
+}
+
 /// Start `cpu` again after [`cpu_down`]: Linux `cpu_up`. In a task that holds no
 /// lock.
 pub fn cpu_up(cpu: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError> {
@@ -357,17 +390,14 @@ pub fn cpu_up(cpu: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlug
     if narf_lib::smp::is_online(cpu.0) {
         return Err(HotPlugError::NoChange);
     }
-    let Some(hooks) = cpu_lifecycle::physical_hooks().filter(|_| hotpluggable(cpu)) else {
-        return Err(HotPlugError::Unsupported);
-    };
+    let hooks = hooks_for(cpu)?;
     let id = cpu.0 as usize;
     crate::prepare_cpu(id);
-    DYING.clear(id, Ordering::SeqCst);
     policy::notify_cpu_state(cpu, CpuState::Starting, None);
     // SAFETY: `cpu_down` stopped it.
-    if !unsafe { (hooks.restart)(cpu.0) } {
+    if let Err(error) = unsafe { start(cpu, &hooks) } {
         policy::notify_cpu_state(cpu, CpuState::Offline, None);
-        return Err(HotPlugError::DidNotStart);
+        return Err(error);
     }
     // Its executor says that it takes tasks (`run_forever`).
     let runs = || crate::cpu_schedulable(id);
@@ -391,7 +421,7 @@ pub(crate) fn is_dying(cpu: usize) -> bool {
 
 /// `cpuhp_report_idle_dead` and `play_dead`: the last thing that an offline CPU
 /// does. It holds no lock, and takes no interrupt from here on, so that it can be
-/// stopped at any instruction.
+/// stopped at any instruction, or turn itself off (`cpu_die`).
 #[cold]
 #[inline(never)]
 pub(crate) fn play_dead(cpu: usize) -> ! {
@@ -414,9 +444,13 @@ pub(crate) fn play_dead(cpu: usize) -> ! {
     // What it retired waits on with the CPU that stops this one.
     narf_rcu::reenter_idle();
     narf_memory::tlb_shootdown::mark_idle(cpu as u32);
+    let die = cpu_lifecycle::physical_hooks().and_then(|hooks| hooks.die);
     CONTEXT[cpu].store(crate::cputime::idle_enter(), Ordering::Relaxed);
     crate::CPU_HALTED[cpu].store(true, Ordering::SeqCst);
     DEAD.set(cpu, Ordering::Release);
+    if let Some(die) = die {
+        die(cpu as u32);
+    }
     loop {
         core::hint::spin_loop();
     }
