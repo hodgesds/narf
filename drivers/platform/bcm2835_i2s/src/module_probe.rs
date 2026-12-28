@@ -10,6 +10,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_module_rt::sync::SleepingLock;
+
 use crate::dt::{clk, register_dt, DtDevice, Lock};
 use crate::{program, Config, REG_WINDOW};
 
@@ -42,7 +44,8 @@ struct State {
 struct I2s {
     dev: DtDevice,
     clock: Option<(u32, Vec<u32>)>,
-    state: Lock<State>,
+    /// Held while the clock is prepared, which may sleep.
+    state: SleepingLock<State>,
 }
 
 impl core::fmt::Debug for I2s {
@@ -165,7 +168,7 @@ extern "C" fn probe(token: u64, _reserved: u64) -> i32 {
     let i2s = Arc::new(I2s {
         dev,
         clock,
-        state: Lock::new(State::default()),
+        state: SleepingLock::new(State::default()),
     });
     // Quiesce: interrupts masked, latched errors cleared, block
     // disabled until a consumer configures a stream.

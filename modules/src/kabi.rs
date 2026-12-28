@@ -941,7 +941,8 @@ kernel_abi! {
     /// never module-supplied. `callback` is
     /// `extern "C" fn(cookie, op, spec, spec_len, value) -> i32`
     /// with ops 0 rate / 1 set_rate / 2 round_rate (value in/out,
-    /// Hz) / 3 prepare / 4 unprepare / 5 enable / 6 disable;
+    /// Hz) / 3 prepare / 4 unprepare / 5 enable / 6 disable, where 5
+    /// follows a 3 that succeeded and 6 precedes a 4;
     /// `spec` is the consumer's specifier cells. Returns 0,
     /// `-ENODEV` for a foreign/non-DT token, `-EINVAL` for a null
     /// callback or a node without a phandle, `-EBUSY` when another

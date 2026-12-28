@@ -38,13 +38,15 @@
   returns `ClockError::RateUnknown`; consumers keep
   firmware-programmed settings or defer. (Pi 4 UARTCLK stays
   unresolved until a CPRMAN/firmware provider registers.)
-- Provider prepare/enable work is bounded register or firmware
-  work, run under the handle's counts lock. That is a
-  `narf_scheduler::device_lock::DeviceLock`: interrupts stay on
-  while a mailbox answers, and the provider must not yield or
-  park. A provider must not re-enter the same `Clock` handle;
-  reaching a parent clock is fine. Gating is not for interrupt
-  handlers.
+- Provider `prepare`/`unprepare` may sleep. They run under a
+  `narf_scheduler::device_lock::SleepingLock` of the clock.
+- Provider `enable`/`disable` do not wait. They run under a
+  spin lock of the clock that masks interrupts, so a consumer
+  may gate a prepared clock in an interrupt handler, also while
+  a task prepares it. A provider whose gate is behind firmware
+  or in a loadable module moves it in `prepare`/`unprepare`.
+- A provider must not re-enter the same `Clock` handle; the
+  same call on a parent clock is fine.
 - Registration order is not guaranteed: resolution before the
   provider registers is `ClockError::Deferred`
   (`-EPROBE_DEFER`), never a guessed clock.
@@ -113,7 +115,7 @@ consumer probes run the fixed-clock scan before resolving.
 
 ## 6. Dependencies
 
-`narf-lib` (sync), `narf-scheduler` (`DeviceLock`),
+`narf-lib` (sync), `narf-scheduler` (`SleepingLock`),
 `narf-capabilities` (`CapKind::Clock`),
 `narf-firmware-fdt` (tree walk for the fixed-clock scan),
 `narf-kernel-test` (smokes).

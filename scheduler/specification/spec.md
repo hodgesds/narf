@@ -820,6 +820,7 @@ impl<T: ?Sized> DeviceLock<T> {
 pub struct device_lock::SleepingLock<T: ?Sized>;
 impl<T: ?Sized> SleepingLock<T> {
     pub fn lock(&self) -> SleepingGuard<'_, T>;
+    pub fn lock_chained(&self) -> SleepingGuard<'_, T>;      // child, then parent
     pub fn try_lock(&self) -> Option<SleepingGuard<'_, T>>;
     pub fn lock_until(&self, deadline: Deadline) -> Option<SleepingGuard<'_, T>>;
 }
@@ -831,6 +832,7 @@ pub struct sleep_pumps::NestedBlock;             // from block_nested()
 
 pub mod lock_order {                             // for narf_lib::lockdep
     pub fn before(map: &LockMap, nest: u8);
+    pub fn chained(map: &LockMap) -> u8;
     pub fn taken(map: &LockMap, nest: u8, waited: bool) -> HeldSleeping<'_>;
 }
 ```
