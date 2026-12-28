@@ -145,12 +145,16 @@ fn count_locked(spaces: &[Arc<AddressSpace>]) -> Vec<Locked> {
 /// The pages that reclaim may take and those it may not (the lists of a `lruvec`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Lists {
-    /// `NR_INACTIVE_ANON`: what swap would take. That is no shared memory: every tmpfs
-    /// is mounted with `noswap`. What programs and caches hold is on no list by age but
-    /// found by its accessed bit, so all that reclaim may take counts as inactive.
+    /// `NR_INACTIVE_ANON`: what swap would take first. That is no shared memory: every
+    /// tmpfs is mounted with `noswap`.
     pub(crate) inactive_anon: u64,
+    /// `NR_ACTIVE_ANON`: what was used again since it was seen used
+    /// (`narf_memory::active`).
+    pub(crate) active_anon: u64,
     /// `NR_INACTIVE_FILE`: the pages of files that reclaim may drop.
     pub(crate) inactive_file: u64,
+    /// `NR_ACTIVE_FILE`: those that were used more than once.
+    pub(crate) active_file: u64,
     /// `NR_UNEVICTABLE`: what reclaim leaves alone. That is what is locked, and the
     /// files that have no swap (`mapping_set_unevictable`), the segments of `SHM_LOCK`
     /// and the pages of ramfs and of graphics buffers among them.
@@ -171,9 +175,14 @@ impl Lists {
             file: locked.file.min(cache),
             shmem: locked.shmem.min(shmem),
         };
+        // Whether a locked page was active before does not count.
+        let active_anon = pages(NodeItem::ActiveAnon).min(anon - locked.anon);
+        let active_file = pages(NodeItem::ActiveFile).min(cache - locked.file);
         Self {
-            inactive_anon: anon - locked.anon,
-            inactive_file: cache - locked.file,
+            inactive_anon: anon - locked.anon - active_anon,
+            active_anon,
+            inactive_file: cache - locked.file - active_file,
+            active_file,
             unevictable: shmem + locked.anon + locked.file,
             mlocked: locked.pages(),
         }
@@ -208,9 +217,9 @@ pub(crate) fn zone_items(node: Option<usize>, zone: Option<Zone>) -> Vec<(&'stat
         ("nr_free_pages", free as u64),
         ("nr_free_pages_blocks", in_blocks),
         ("nr_zone_inactive_anon", lists.inactive_anon),
-        ("nr_zone_active_anon", 0),
+        ("nr_zone_active_anon", lists.active_anon),
         ("nr_zone_inactive_file", lists.inactive_file),
-        ("nr_zone_active_file", 0),
+        ("nr_zone_active_file", lists.active_file),
         ("nr_zone_unevictable", lists.unevictable),
         (
             "nr_zone_write_pending",
@@ -313,9 +322,9 @@ impl NodeUse {
         let files = |item| node_page_state_on(self.node, item);
         alloc::vec![
             ("nr_inactive_anon", self.lists.inactive_anon),
-            ("nr_active_anon", 0),
+            ("nr_active_anon", self.lists.active_anon),
             ("nr_inactive_file", self.lists.inactive_file),
-            ("nr_active_file", 0),
+            ("nr_active_file", self.lists.active_file),
             ("nr_unevictable", self.lists.unevictable),
             ("nr_slab_reclaimable", self.slab_reclaimable),
             ("nr_slab_unreclaimable", self.slab - self.slab_reclaimable),
@@ -380,7 +389,7 @@ impl NodeUse {
             ("pgscan_file", event(VmEvent::PgscanFile)),
             ("pgrotate_anon", 0),
             ("pgrotate_file", 0),
-            ("pgrefill", 0),
+            ("pgrefill", event(VmEvent::Pgrefill)),
             ("nr_hugetlb", self.hugetlb()),
             ("nr_balloon_pages", self.balloon),
             ("nr_kernel_file_pages", 0),
@@ -402,11 +411,11 @@ pub(crate) fn node_meminfo(node: usize) -> String {
         ("MemFree:", free),
         ("MemUsed:", total - free),
         ("SwapCached:", 0),
-        ("Active:", 0),
+        ("Active:", lists.active_anon + lists.active_file),
         ("Inactive:", lists.inactive_anon + lists.inactive_file),
-        ("Active(anon):", 0),
+        ("Active(anon):", lists.active_anon),
         ("Inactive(anon):", lists.inactive_anon),
-        ("Active(file):", 0),
+        ("Active(file):", lists.active_file),
         ("Inactive(file):", lists.inactive_file),
         ("Unevictable:", lists.unevictable),
         ("Mlocked:", lists.mlocked),
@@ -471,7 +480,8 @@ pub(crate) fn available_pages() -> u64 {
     let used = NodeUse::of(None);
     let low = watermark_low();
     let spare = |pages: u64| pages - (pages / 2).min(low);
-    (free + spare(used.lists.inactive_file) + spare(used.slab_reclaimable))
+    let files = used.lists.inactive_file + used.lists.active_file;
+    (free + spare(files) + spare(used.slab_reclaimable))
         .saturating_sub(watermark_high() + lowmem_reserve_pages())
 }
 
@@ -637,8 +647,8 @@ mod tests {
         let used = NodeUse::with_locked(None, expected);
         if used.lists.mlocked != PAGES
             || used.lists.unevictable != used.shmem + PAGES
-            || used.lists.inactive_anon + PAGES != used.anon
-            || used.lists.inactive_file != used.cache
+            || used.lists.inactive_anon + used.lists.active_anon + PAGES != used.anon
+            || used.lists.inactive_file + used.lists.active_file != used.cache
             || free.lists.unevictable != free.shmem
         {
             return TestResult::Fail("locked pages are not told from the others");

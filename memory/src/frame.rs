@@ -2908,10 +2908,12 @@ pub fn user_charged_bytes() -> u64 {
 /// original cgroup.
 pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
     count_event(VmEvent::PgmigrateSuccess, 1);
-    let Some((id, kind)) = crate::vmstat::split_frame_word(cow::transfer_frame_memcg(old, new))
-    else {
+    let word = cow::transfer_frame_memcg(old, new);
+    let Some((id, kind)) = crate::vmstat::split_frame_word(word) else {
         return;
     };
+    crate::active::count_word(old, word, -1);
+    crate::active::count_word(new, word, 1);
     // Migration moves one base page, and its counts with it.
     let (from, to) = (phys_to_node(old.raw()), phys_to_node(new.raw()));
     crate::vmstat::count_kind(from, old, kind, -1);
@@ -3159,9 +3161,11 @@ fn record_user_block(head: PhysAddr, id: u32, kind: PageKind, bytes: u64) {
 /// memory-cgroup charge recorded on it. Allocation-free.
 #[inline]
 fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
-    let Some((id, kind)) = crate::vmstat::split_frame_word(cow::take_frame_memcg(head)) else {
+    let word = cow::take_frame_memcg(head);
+    let Some((id, kind)) = crate::vmstat::split_frame_word(word) else {
         return;
     };
+    crate::active::count_word(head, word, -((bytes / PAGE_SIZE) as i64));
     let node = phys_to_node(head.raw());
     crate::vmstat::count_kind(node, head, kind, -((bytes / PAGE_SIZE) as i64));
     #[cfg(feature = "cgroup")]
@@ -6559,6 +6563,25 @@ pub mod cow {
                     .map(|&(_, id)| id)
             })
             .unwrap_or(0)
+    }
+
+    /// Set flags in the word of `phys` as `change` says, or leave it if that gives `None`.
+    /// Returns the word before and after.
+    pub(crate) fn change_frame_word(
+        phys: PhysAddr,
+        change: fn(u32) -> Option<u32>,
+    ) -> Option<(u32, u32)> {
+        let before = if let Some(word) = memcg_word(phys.raw()) {
+            word.fetch_update(Ordering::AcqRel, Ordering::Acquire, change)
+                .ok()?
+        } else {
+            let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
+            let slot = guard.as_mut()?.iter_mut().find(|(p, _)| *p == phys.raw())?;
+            let before = slot.1;
+            slot.1 = change(before)?;
+            before
+        };
+        change(before).map(|after| (before, after))
     }
 
     /// Move the word of `old` to `new` (page migration: Linux

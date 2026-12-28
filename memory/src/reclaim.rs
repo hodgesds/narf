@@ -2190,14 +2190,11 @@ impl AnonScan {
         })
     }
 
-    /// Whether to take a page whose accessed bit was as given; `None` is a page
-    /// without a leaf.
+    /// Whether to take the page at `phys`, whose accessed bit was as given; `None` is a
+    /// page without a leaf. One that is active stays for this time ([`crate::active`]).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    pub(crate) fn takes(&self, accessed: Option<bool>) -> bool {
-        match accessed {
-            Some(accessed) => self.used || !accessed,
-            None => false,
-        }
+    pub(crate) fn takes(&self, phys: PhysAddr, accessed: Option<bool>) -> bool {
+        accessed.is_some_and(|accessed| self.used || crate::active::may_go(phys, accessed))
     }
 }
 
@@ -2460,6 +2457,7 @@ fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -
     if target_pages == 0 {
         return 0;
     }
+    crate::active::look_at_lists(ctx.node);
     // Count every shrinker WITHOUT its scan token: `count` is a
     // read-only size probe, and holding the token across it (and
     // across every earlier shrinker's scan, as claiming all tokens
@@ -2844,6 +2842,7 @@ pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
     if ctx.target_pages == 0 {
         return 0;
     }
+    crate::active::look_at_lists(ctx.node);
     // `&'static dyn AnonReclaimer` is Copy, so drop the registry lock before
     // calling into the (possibly allocating) policy.
     let reclaimer = match *ANON_RECLAIMER.lock() {
@@ -2860,6 +2859,7 @@ pub fn reclaim_anon_pages_worker(ctx: &ReclaimCtx, worker: usize, workers: usize
     if ctx.target_pages == 0 || worker >= workers.max(1) {
         return 0;
     }
+    crate::active::look_at_lists(ctx.node);
     let reclaimer = match *ANON_RECLAIMER.lock() {
         Some(r) => r,
         None => return 0,

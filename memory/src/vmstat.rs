@@ -45,6 +45,10 @@ pub enum NodeItem {
     /// Those of the page cache count there. A driver maps the pages of a graphics
     /// buffer without that (`vmf_insert_pfn`).
     ShmemMapped,
+    /// `NR_ACTIVE_ANON`: the part of [`Self::AnonPages`] that is active ([`crate::active`]).
+    ActiveAnon,
+    /// `NR_ACTIVE_FILE`: the same of [`Self::File`].
+    ActiveFile,
     /// `NR_FILE_MAPPED` for the pages of [`Self::File`] that a mapping brought in and no
     /// cache of a filesystem has. Those caches count their own.
     FileMapped,
@@ -220,7 +224,11 @@ impl PageKind {
 const KIND_SHIFT: u32 = 30;
 /// The page belongs to a graphics buffer.
 const GRAPHICS: u32 = 1 << (KIND_SHIFT - 1);
-const MEMCG_MASK: u32 = GRAPHICS - 1;
+/// `PG_active`: the page was used more than once ([`crate::active`]).
+pub(crate) const ACTIVE: u32 = 1 << 28;
+/// `PG_referenced`: it was used once.
+pub(crate) const REFERENCED: u32 = 1 << 27;
+const MEMCG_MASK: u32 = REFERENCED - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
@@ -289,6 +297,8 @@ pub enum VmEvent {
     PgstealAnon,
     /// `PGSTEAL_FILE`.
     PgstealFile,
+    /// `PGREFILL`: active pages that reclaim looked at to make them inactive.
+    Pgrefill,
     /// `NR_VMSCAN_WRITE`: pages that reclaim wrote to swap.
     VmscanWrite,
     // Counted for the whole machine.
@@ -320,6 +330,10 @@ pub enum VmEvent {
     DropSlab,
     /// `OOM_KILL`: processes killed for lack of memory.
     OomKill,
+    /// `PGACTIVATE`: pages that became active.
+    Pgactivate,
+    /// `PGDEACTIVATE`: active pages that reclaim made inactive.
+    Pgdeactivate,
     /// `PGMIGRATE_SUCCESS`: pages that moved to another frame.
     PgmigrateSuccess,
     /// `PGMIGRATE_FAIL`: those that were to and could not.

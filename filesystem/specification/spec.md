@@ -2475,7 +2475,11 @@ KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
 `nr_mlock` is counted when a file asks for it, at most once a second: each page that
 some mapping has locked, once. Those of them that are no shared memory, and all shared
 memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymous
-memory and of the page cache is on the inactive lists.
+memory and of the page cache is active or inactive: active is what was used again after
+its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
+accessed bit of an anonymous page in two passes of reclaim one after the other, until
+reclaim meets it while inactive ones are few (`inactive_is_low`). `pgactivate`,
+`pgdeactivate` and `pgrefill` count that (`memory/src/active.rs`).
 `/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
 Reclaimable slab is what the caches in the kernel heap could give back.
@@ -3779,7 +3783,8 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
 - Opt-out: `MountOpts { direct: true }` bypasses the cache for that
   mount — useful for virtiofs-backed host passthrough where the host
   already caches.
-- Cache eviction: LRU-ish with a "recently used" second chance;
+- Cache eviction: LRU-ish with a "recently used" second chance, and one more
+  for a folio that is active (`narf_memory::active`);
   explicit pressure hook from `memory/`.
 
 ### 3.7a Writeback (buffered writes)

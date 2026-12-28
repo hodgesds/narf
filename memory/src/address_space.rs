@@ -11052,7 +11052,7 @@ impl AddressSpace {
                         let cold = unsafe {
                             crate::x86_64::paging::test_and_clear_accessed(root, VirtAddr::new(va))
                         };
-                        if !scan.takes(cold) {
+                        if !scan.takes(region.phys[i], cold) {
                             i += 1;
                             continue;
                         }
@@ -11075,7 +11075,7 @@ impl AddressSpace {
                                     VirtAddr::new(cva),
                                 )
                             };
-                            if !scan.takes(cold) {
+                            if !scan.takes(region.phys[i], cold) {
                                 // Warm page: its A-bit was just cleared (second
                                 // chance). Consume it so the outer loop doesn't
                                 // re-examine the now-cold bit and wrongly include it.
@@ -11193,7 +11193,7 @@ impl AddressSpace {
                 let cold = unsafe {
                     crate::x86_64::paging::test_and_clear_accessed(self.root, VirtAddr::new(va))
                 };
-                if !scan.takes(cold) {
+                if !scan.takes(region.phys[index], cold) {
                     continue;
                 }
                 let follows = |run: &crate::reclaim::ReclaimRangeCandidate| {

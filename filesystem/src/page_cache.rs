@@ -853,6 +853,9 @@ struct Inner {
     towrite: TcbSet<PageKey>,
     /// `PAGECACHE_TAG_WRITEBACK`: the folios under writeback.
     writeback: TcbSet<PageKey>,
+    /// The folio of the last hit. The next ones on it are the same use of it, as when a
+    /// file is read in small pieces (`filemap_read` marks a folio once then).
+    last_hit: Option<PageKey>,
 }
 
 /// Why a resident folio left the index, for [`Inner::untag`].
@@ -862,6 +865,14 @@ struct Untagged {
 }
 
 impl Inner {
+    /// The folio at `base` was found for a user of it (`folio_mark_accessed`).
+    fn mark_accessed(&mut self, base: PageKey, folio: &CacheFolio) {
+        if self.last_hit != Some(base) {
+            self.last_hit = Some(base);
+            narf_memory::active::mark_accessed(folio.frame.start_address(), folio.page_count());
+        }
+    }
+
     /// `removed` folios just left the index, and their entries are still in the
     /// rings. Drop stale entries once there are more of them than live ones, with
     /// about as much work as the removal took, so that the rings do not outgrow
@@ -1309,6 +1320,7 @@ impl PageCache {
                 dirty: TcbSet::new(),
                 towrite: TcbSet::new(),
                 writeback: TcbSet::new(),
+                last_hit: None,
             }),
             max_pages,
             next_ticket: AtomicU64::new(1),
@@ -1355,10 +1367,12 @@ impl PageCache {
                 .expect("containing key is indexed");
             return match &slot.state {
                 SlotState::Resident { folio, .. } => {
+                    let folio = folio.clone();
                     slot.referenced = true;
+                    inner.mark_accessed(base, &folio);
                     Probe::Hit(FolioRef {
                         base,
-                        data: folio.clone(),
+                        data: folio,
                         page_index: (want.page_off - base.page_off) as usize,
                     })
                 }
@@ -1399,10 +1413,12 @@ impl PageCache {
         // search plus head lookup.
         if let Some(slot) = g.folios.get_mut(&key) {
             if let SlotState::Resident { folio, .. } = &slot.state {
+                let folio = folio.clone();
                 slot.referenced = true;
+                g.mark_accessed(key, &folio);
                 return Some(FolioRef {
                     base: key,
-                    data: folio.clone(),
+                    data: folio,
                     page_index: 0,
                 });
             }
@@ -1413,10 +1429,12 @@ impl PageCache {
         let SlotState::Resident { folio, .. } = &slot.state else {
             return None;
         };
+        let folio = folio.clone();
         slot.referenced = true;
+        g.mark_accessed(base, &folio);
         Some(FolioRef {
             base,
-            data: folio.clone(),
+            data: folio,
             page_index: usize::try_from(key.page_off - base.page_off).ok()?,
         })
     }
@@ -1877,16 +1895,15 @@ impl PageCache {
                 Some(slot) if !Self::evictable(slot, max_pages) => {
                     ring.push_back((k, queued)); // not currently evictable — keep
                 }
-                Some(slot) if slot.referenced => {
-                    // Second chance: clear the bit, requeue, remember it
-                    // as a clean fallback if the window yields no cold page.
-                    slot.referenced = false;
+                Some(slot) => {
+                    if !Self::stays(slot) {
+                        victim = Some(k); // cold + clean → evict
+                        break;
+                    }
+                    // Second chance: requeue, remember it as a clean fallback
+                    // if the window yields no cold page.
                     fallback_clean.get_or_insert((k, queued));
                     ring.push_back((k, queued));
-                }
-                Some(_) => {
-                    victim = Some(k); // cold + clean → evict
-                    break;
                 }
             }
         }
@@ -1901,6 +1918,15 @@ impl PageCache {
             }
         }
         victim.map_or((0, None), |key| Self::evict(inner, key, tally))
+    }
+
+    /// Whether the folio of `slot` has another chance: it was used since the last sweep,
+    /// which clears the bit, or it is active.
+    fn stays(slot: &mut Slot) -> bool {
+        let active = slot.folio().is_some_and(|folio| {
+            narf_memory::active::passes_over(folio.frame.start_address(), folio.page_count())
+        });
+        core::mem::take(&mut slot.referenced) || active
     }
 
     /// The clean folio at `key`, which no ring holds any more, leaves the index
@@ -2760,9 +2786,7 @@ impl PageCache {
                         tally.scanned(folio.frame.start_address(), folio.page_count());
                     }
                     let takes = within && Self::evictable(slot, nr - freed);
-                    if takes && slot.referenced && priority != 0 {
-                        slot.referenced = false;
-                    } else if takes {
+                    if takes && (priority == 0 || !Self::stays(slot)) {
                         let (pages, slot) = Self::evict(g, key, tally);
                         evicted = slot;
                         freed += pages;

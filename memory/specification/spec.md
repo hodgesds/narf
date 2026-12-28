@@ -789,6 +789,13 @@ pub fn make_room_for_fault(space: u64, va: u64);
 /// filesystems, and to unmap clean pages of files for a pass.
 pub fn set_node_files_hook(hook: fn(usize) -> NodeFiles);
 pub fn set_unmap_files_hook(hook: fn(&ReclaimCtx) -> usize);
+/// Active pages (`folio_mark_accessed`, `folio_check_references`, `shrink_active_list`).
+/// There are no lists: two bits in the word of a frame say that it was used once, and
+/// that it was used again and so is active. Reclaim passes over an active page, and makes
+/// it inactive if the inactive ones of its kind are few on the node.
+pub fn active::mark_accessed(phys: PhysAddr, pages: usize);
+pub fn active::passes_over(phys: PhysAddr, pages: usize) -> bool;
+pub fn active::is_active(phys: PhysAddr) -> bool;
 /// `nr_mapped`, `nr_dirty` and `nr_writeback` of pages that only mappings of a file
 /// brought in.
 pub fn vmstat::count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse);

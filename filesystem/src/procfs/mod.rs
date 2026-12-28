@@ -3982,12 +3982,13 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
     let lists = used.lists;
     let (anon, file) = (lists.inactive_anon * 4, lists.inactive_file * 4);
+    let (active_anon, active_file) = (lists.active_anon * 4, lists.active_file * 4);
     for (name, kb) in [
-        ("Active:", 0),
+        ("Active:", active_anon + active_file),
         ("Inactive:", anon + file),
-        ("Active(anon):", 0),
+        ("Active(anon):", active_anon),
         ("Inactive(anon):", anon),
-        ("Active(file):", 0),
+        ("Active(file):", active_file),
         ("Inactive(file):", file),
         ("Unevictable:", lists.unevictable * 4),
         ("Mlocked:", lists.mlocked * 4),
