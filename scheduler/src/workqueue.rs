@@ -1486,6 +1486,7 @@ fn drive<F: Future>(f: F) -> F::Output {
         // A nested executor round: it runs this CPU's workers (and expires
         // its timers), whose completion `f` is waiting for.
         let _ = crate::poll_one_round_nested();
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }

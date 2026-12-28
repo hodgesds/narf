@@ -154,6 +154,7 @@ impl TxQueue {
     /// interrupt or polling.
     pub fn wait(&mut self) -> Result<Vec<Vec<u8>>, i32> {
         while self.err == 0 && self.pending() != 0 {
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
         self.ready()
@@ -225,6 +226,7 @@ impl RxBatch {
     /// in namespace `ns` (`tls_decrypt_done`).
     pub fn wait(&mut self, ns: u64) -> Vec<Result<Opened, i32>> {
         while self.pending() != 0 {
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
         self.recs

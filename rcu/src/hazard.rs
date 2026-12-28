@@ -198,6 +198,7 @@ impl RetireList {
             .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
         RetireGuard { list: self }

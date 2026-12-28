@@ -107,6 +107,7 @@ pub fn allocator_init() {
         }
         Err(1) => {
             while INIT_STATE.load(Ordering::Acquire) != 2 {
+                narf_lib::sync::service_masked_spin();
                 core::hint::spin_loop();
             }
         }

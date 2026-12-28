@@ -15185,8 +15185,10 @@ pub mod sleep_pumps {
     /// Full run: IO/timer pumps + nested-only pumps. Called from nested
     /// sync-waits (boot-init, blocking syscalls) where the executor loop is
     /// blocked and cannot advance peers itself. While a [`NestedBlock`] is
-    /// live on this CPU, only the IO/timer pumps run.
+    /// live on this CPU, only the IO/timer pumps run. The wait may be for
+    /// another CPU, so its flush and barrier requests are answered first.
     pub fn run() {
+        narf_lib::sync::service_masked_spin();
         run_slots(&SLOTS);
         if !nested_blocked() {
             run_slots(&NESTED_SLOTS);
@@ -15354,6 +15356,9 @@ pub fn responsive_spin_until<F: FnMut() -> bool>(
         }
         if i & 0xFFF == 0 {
             bridge_pump();
+        }
+        if i & 0xFF == 0 {
+            narf_lib::sync::service_masked_spin();
         }
         core::hint::spin_loop();
         i = i.wrapping_add(1);

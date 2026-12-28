@@ -1202,7 +1202,11 @@ impl<S: CreatorScope> CreatorCell<S> {
                     }
                 }
                 Self::FAILED => panic!("creator scope {} claim failed (#1538)", S::SCOPE_ID),
-                _ => core::hint::spin_loop(),
+                _ => {
+                    // The claimer mints, which can grow a table.
+                    narf_lib::sync::service_masked_spin();
+                    core::hint::spin_loop();
+                }
             }
         }
     }
