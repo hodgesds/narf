@@ -83,14 +83,6 @@ pub(crate) fn forward(transit: Transit<'_>) -> bool {
         ref ct,
         source_routed,
     } = transit;
-    let Some(len) = packet.get(4..6) else {
-        return false;
-    };
-    // The link may have padded it.
-    let len = IPV6_HDR_LEN + usize::from(u16::from_be_bytes([len[0], len[1]]));
-    let Some(packet) = packet.get(..len) else {
-        return false;
-    };
     let counters = mib::of(net_ns_id, iface_in);
     let (src, dst) = (addr_at(packet, 8), addr_at(packet, 24));
     let tell = |kind| ipf::ip6_forward_error(net_ns_id, iface_in, packet, kind);

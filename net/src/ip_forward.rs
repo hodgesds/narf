@@ -879,6 +879,17 @@ pub(crate) fn try_forward6_csum(
         counters.ip(Ip6::InHdrErrors, 1);
         return false;
     }
+    let total = 40 + usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let Some(packet) = packet.get(..total) else {
+        counters.ip(Ip6::InTruncatedPkts, 1);
+        return false;
+    };
+    let l2_dst = crate::ipv6_stack::L2Dst::Unicast;
+    let looked_at = crate::ipv6::exthdrs::hop_by_hop(net_ns_id, iface_in, packet, l2_dst);
+    let Some(packet) = looked_at else {
+        return false;
+    };
+    let packet = &*packet;
     // `ipv6_rcv`: the first hook comes before the routing decision.
     let first = [crate::netfilter::HookPoint::PreRouting];
     let Some(ct) = crate::netfilter::ipv6_hooks(

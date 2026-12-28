@@ -44,6 +44,7 @@
 //! per-CPU slot ([`SecPathScope`]) and is what [`policy_check4`] /
 //! the IPv6 equivalent compare with the policy's templates.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -101,6 +102,12 @@ pub(crate) fn without_sec_path<R>(receive: impl FnOnce() -> R) -> R {
     let cpu = current_cpu().min(MAX_CPUS - 1);
     let prev = CURRENT[cpu].swap(ptr::null_mut(), Ordering::Relaxed);
     let _scope = SecPathScope { cpu, prev };
+    receive()
+}
+
+/// Run `receive` for a packet with the security path `sp`.
+pub(crate) fn with_sec_path<R>(mut sp: Box<SecPath>, receive: impl FnOnce() -> R) -> R {
+    let _scope = SecPathScope::enter(&mut sp);
     receive()
 }
 

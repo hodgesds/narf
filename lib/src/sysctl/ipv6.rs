@@ -49,6 +49,8 @@ pub enum Key {
     /// The device answers for proxy neighbours.
     ProxyNdp = 22,
     OptimisticDad = 23,
+    /// Which source routes the device follows: below 0 none of those that mobile nodes use.
+    AcceptSourceRoute = 24,
     /// How many programs route multicast packets, which nobody writes.
     McForwarding = 25,
     DisableIpv6 = 26,
@@ -136,6 +138,7 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::AcceptRaRtrPref, "accept_ra_rtr_pref", 1, ANY),
     (Key::RtrProbeInterval, "router_probe_interval", 60, ANY),
     (Key::ProxyNdp, "proxy_ndp", 0, ANY),
+    (Key::AcceptSourceRoute, "accept_source_route", 0, ANY),
     (Key::OptimisticDad, "optimistic_dad", 0, ANY),
     (Key::UseOptimistic, "use_optimistic", 0, ANY),
     (Key::McForwarding, "mc_forwarding", 0, ANY),

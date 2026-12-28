@@ -29,6 +29,7 @@
 extern crate alloc;
 
 use crate::tcb_map::TcbMap;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -40,6 +41,7 @@ use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use narf_lib::sysctl::neigh6;
 
 use crate::arp_cache::{NeighCont, PendingTable};
+use crate::ipv6::exthdrs::{self, Chain, Step};
 use crate::ipv6::mib::{self, Icmp6, Ip6, Udp6};
 use crate::ipv6::{icmp6_sock, icmp_limit, ndp, slaac};
 use crate::netfilter::HOOKS_IN;
@@ -52,6 +54,10 @@ use crate::pkt_ipv6::{
     NEXT_HEADER_DESTINATION_OPTIONS, NEXT_HEADER_FRAGMENT, NEXT_HEADER_HBH, NEXT_HEADER_ICMPV6,
     NEXT_HEADER_ROUTING, NEXT_HEADER_TCP, NEXT_HEADER_UDP,
 };
+
+const IPPROTO_ESP: u8 = 50;
+const IPPROTO_AH: u8 = 51;
+const IPPROTO_COMP: u8 = 108;
 
 /// Result of walking the next-header chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2610,6 +2616,31 @@ pub fn send_icmp6_error_in(
     )
 }
 
+/// `icmpv6_send` about `packet`, whole as it came in on `iface` in a frame to `l2_dst`: from
+/// the address that it was sent to, if that is one of this host, else from the best one.
+pub(crate) fn answer_error(
+    net_ns_id: u64,
+    iface: &str,
+    l2_dst: L2Dst,
+    kind: Icmp6ErrorKind,
+    packet: &[u8],
+) {
+    if l2_dst == L2Dst::Multicast && !kind.allows_multicast_dst() {
+        return;
+    }
+    let Ok(ip) = Ipv6Header::decode(packet) else {
+        return;
+    };
+    let source = if crate::ipv6::addrs::is_local_in(net_ns_id, &ip.dst_ip) {
+        Some(ip.dst_ip)
+    } else {
+        crate::ipv6::addrs::source_for(net_ns_id, iface, &ip.src_ip)
+    };
+    if let Some(source) = source {
+        let _ = send_icmp6_error_in(net_ns_id, iface, source, kind, packet);
+    }
+}
+
 // ── Inbound dispatch ────────────────────────────────────────────────
 //
 // #1727 RX-triggered ICMPv6 error generation points (each goes through
@@ -2789,17 +2820,20 @@ fn rx_frame_l2_at_csum(
         counters.ip(Ip6::InTruncatedPkts, 1);
         return false;
     }
-    let received = Received {
+    let whole = &frame_after_eth[..IPV6_HDR_LEN + ip.payload_length as usize];
+    let Some(packet) = exthdrs::hop_by_hop(net_ns_id, iface, whole, l2_dst) else {
+        return false;
+    };
+    local_input(Received {
         net_ns_id,
         iface,
         hooks_at,
         points: &HOOKS_IN,
-        packet: &frame_after_eth[..IPV6_HDR_LEN + ip.payload_length as usize],
+        packet,
         l2_dst,
         now_ns,
         csum_unnecessary,
-    };
-    local_input(received, ip)
+    })
 }
 
 /// A packet for this host.
@@ -2811,7 +2845,7 @@ struct Received<'a> {
     /// The hooks that it has yet to meet.
     points: &'a [crate::netfilter::HookPoint],
     /// It, without what the link may have padded it with.
-    packet: &'a [u8],
+    packet: Cow<'a, [u8]>,
     l2_dst: L2Dst,
     now_ns: u64,
     csum_unnecessary: bool,
@@ -2820,148 +2854,147 @@ struct Received<'a> {
 /// `ip6_input` for `packet`, a whole one that was on its way to another host and is for
 /// this one after all.
 pub(crate) fn input(net_ns_id: u64, iface: &str, packet: &[u8]) -> bool {
-    let Ok(ip) = Ipv6Header::decode(packet) else {
-        return false;
-    };
-    let received = Received {
+    local_input(Received {
         net_ns_id,
         iface,
         hooks_at: None,
         points: &[crate::netfilter::HookPoint::LocalIn],
-        packet,
+        packet: Cow::Borrowed(packet),
         l2_dst: L2Dst::Unicast,
         now_ns: narf_scheduler::narf_time::monotonic_ns(),
         csum_unnecessary: false,
-    };
-    local_input(received, ip)
+    })
 }
 
-/// `ip6_input` for a packet with the header `ip`.
-fn local_input(received: Received<'_>, ip: Ipv6Header) -> bool {
+/// `ip6_input`, `ip6_protocol_deliver_rcu`: the headers of a packet are looked at one after
+/// another, until one is for a protocol above IPv6.
+fn local_input(received: Received<'_>) -> bool {
     let Received {
         net_ns_id,
         iface,
         hooks_at,
         points,
-        packet: whole,
+        packet,
         l2_dst,
         now_ns,
-        csum_unnecessary,
+        mut csum_unnecessary,
     } = received;
-    let counters = mib::of(net_ns_id, iface);
-    let payload = &whole[IPV6_HDR_LEN..];
-    // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
-    let nh = ip.next_header;
     let (hooks_ns, hooks_dev) = hooks_at.unwrap_or((net_ns_id, iface));
-    let passes_in = |packet: &[u8], csum_unnecessary: bool| {
-        let passed = crate::netfilter::ipv6_hooks(
-            hooks_ns,
-            points,
-            hooks_dev,
-            "",
-            packet,
-            csum_unnecessary,
-            None,
-        )
-        .is_some();
-        if passed && hooks_at.is_some() {
-            crate::ipvlan::nf_input(iface, packet.len());
-        }
-        passed
-    };
+    let mut fragmented = false;
+    let mut chain = Chain::new(net_ns_id, iface, packet, l2_dst);
     // The chains see fragments, unless connections are tracked: then they see
     // the datagram once it is whole (`ipv6_defrag`).
-    let defrag = nh == NEXT_HEADER_FRAGMENT && crate::netfilter::filter::tracks_ipv6(hooks_ns);
-    if !defrag && !passes_in(whole, csum_unnecessary) {
+    if crate::netfilter::filter::tracks_ipv6(hooks_ns) {
+        if let Some(place) = exthdrs::fragment_header(&chain.packet) {
+            (chain.nhoff, chain.at) = place;
+            match reassemble(&mut chain, now_ns, csum_unnecessary) {
+                Ok(right) => (csum_unnecessary, fragmented) = (right, true),
+                Err(taken) => return taken,
+            }
+            (chain.nhoff, chain.at) = (6, IPV6_HDR_LEN);
+        }
+    }
+    let passed = crate::netfilter::ipv6_hooks(
+        hooks_ns,
+        points,
+        hooks_dev,
+        "",
+        &chain.packet,
+        csum_unnecessary,
+        None,
+    )
+    .is_some();
+    if !passed {
         return false;
     }
-    // Handle a single Fragment header up front (RFC 8200 §4.5).
-    if nh == NEXT_HEADER_FRAGMENT {
-        if payload.len() < 8 {
-            return false;
-        }
-        let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
-        let (assembled, expired) = process_fragment_in(
-            now_ns,
-            Fragment6 {
-                net_ns_id,
-                iface,
-                ifindex,
-                src: ip.src_ip,
-                dst: ip.dst_ip,
-                header: &payload[..8],
-                payload: &payload[8..],
-                // A frame received as link-layer multicast or broadcast is
-                // owed no error (§2.4(e.4)/(e.5)).
-                invoking: if l2_dst == L2Dst::Multicast {
-                    &[]
-                } else {
-                    whole
-                },
-                csum_unnecessary,
+    if hooks_at.is_some() {
+        crate::ipvlan::nf_input(iface, chain.packet.len());
+    }
+    if chain.next_header() == NEXT_HEADER_HBH {
+        // [`exthdrs::hop_by_hop`] has looked at them.
+        let len = (usize::from(chain.packet[IPV6_HDR_LEN + 1]) + 1) * 8;
+        chain.pass(len);
+    }
+    loop {
+        let step = match chain.next_header() {
+            NEXT_HEADER_DESTINATION_OPTIONS => chain.destination_options(),
+            NEXT_HEADER_ROUTING => chain.routing(),
+            NEXT_HEADER_FRAGMENT => match reassemble(&mut chain, now_ns, csum_unnecessary) {
+                Ok(right) => {
+                    (csum_unnecessary, fragmented) = (right, true);
+                    Step::Next
+                }
+                Err(taken) => return taken,
             },
-        );
-        send_reassembly_timeouts(&expired);
-        counters.ip(Ip6::ReasmReqds, 1);
-        let (next_nh, body, reasm_csum_unnecessary) = match assembled {
-            Some(t) => {
-                counters.ip(Ip6::ReasmOKs, 1);
-                t
-            }
-            None => return true, // got the fragment, waiting for more
+            _ => break,
         };
-        // Reconstruct the invoking (reassembled) packet for the L4
-        // handlers: the decoded header with the reassembled length
-        // and next-header, plus the reassembled body.
-        let mut hdr = ip;
-        hdr.payload_length = body.len() as u16;
-        hdr.next_header = next_nh;
-        let mut invoking = hdr.encode().to_vec();
-        invoking.extend_from_slice(&body);
-        if defrag && !passes_in(&invoking, reasm_csum_unnecessary) {
-            return false;
+        if step == Step::Done {
+            return true;
         }
-        return dispatch_l4(
+    }
+    let sec_path = chain.sec_path.take();
+    let ctx = Icmp6ErrorCtx {
+        invoking: &chain.packet,
+        l2_dst,
+        csum_unnecessary,
+        fragmented,
+        care_of: chain.care_of,
+        nhoff: chain.nhoff,
+    };
+    Chain::within_sec_path(sec_path, || dispatch_l4(net_ns_id, iface, chain.at, ctx))
+}
+
+/// `ipv6_frag_rcv`: the Fragment header is next in `chain`. `Ok` once the packet is whole:
+/// it takes the place of the fragment, with what was before that header, and whether its
+/// transport checksum is known to be right is returned. Else whether the fragment was
+/// taken.
+#[inline(never)]
+fn reassemble(chain: &mut Chain<'_>, now_ns: u64, csum_unnecessary: bool) -> Result<bool, bool> {
+    const HEADER_LEN: usize = 8;
+    let (net_ns_id, iface) = (chain.net_ns_id, chain.iface);
+    let counters = mib::of(net_ns_id, iface);
+    counters.ip(Ip6::ReasmReqds, 1);
+    let Some(header) = chain.packet.get(chain.at..chain.at + HEADER_LEN) else {
+        counters.ip(Ip6::InHdrErrors, 1);
+        return Err(false);
+    };
+    let as_sent = chain.as_sent();
+    let (assembled, expired) = process_fragment_in(
+        now_ns,
+        Fragment6 {
             net_ns_id,
             iface,
-            ip.src_ip,
-            ip.dst_ip,
-            crate::udp_sock::RxIpMeta {
-                ttl: ip.hop_limit,
-                tos: ip.traffic_class,
+            ifindex: crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0),
+            src: chain.src(),
+            dst: chain.dst(),
+            header,
+            payload: &chain.packet[chain.at + HEADER_LEN..],
+            // A frame received as link-layer multicast or broadcast is
+            // owed no error (§2.4(e.4)/(e.5)).
+            invoking: if chain.l2_dst == L2Dst::Multicast {
+                &[]
+            } else {
+                &as_sent
             },
-            next_nh,
-            &body,
-            Icmp6ErrorCtx {
-                invoking: &invoking,
-                l2_dst,
-                csum_unnecessary: reasm_csum_unnecessary,
-                fragmented: true,
-            },
-        );
-    }
-    let l4 = match skip_extension_headers(nh, payload) {
-        Some(l) => l,
-        None => return false,
-    };
-    dispatch_l4(
-        net_ns_id,
-        iface,
-        ip.src_ip,
-        ip.dst_ip,
-        crate::udp_sock::RxIpMeta {
-            ttl: ip.hop_limit,
-            tos: ip.traffic_class,
-        },
-        l4.proto,
-        &payload[l4.offset..],
-        Icmp6ErrorCtx {
-            invoking: whole,
-            l2_dst,
             csum_unnecessary,
-            fragmented: l4.fragmented,
         },
-    )
+    );
+    drop(as_sent);
+    send_reassembly_timeouts(&expired);
+    // Without it, more is to come.
+    let (next_header, body, csum_unnecessary) = assembled.ok_or(true)?;
+    let len = chain.at - IPV6_HDR_LEN + body.len();
+    let Ok(len) = u16::try_from(len) else {
+        counters.ip(Ip6::ReasmFails, 1);
+        return Err(false);
+    };
+    counters.ip(Ip6::ReasmOKs, 1);
+    let mut whole = chain.packet[..chain.at].to_vec();
+    whole[4..6].copy_from_slice(&len.to_be_bytes());
+    whole[chain.nhoff] = next_header;
+    whole.extend_from_slice(&body);
+    chain.packet = Cow::Owned(whole);
+    Ok(csum_unnecessary)
 }
 
 /// The context an L4 handler needs to originate an ICMPv6 error in
@@ -2978,20 +3011,26 @@ struct Icmp6ErrorCtx<'a> {
     csum_unnecessary: bool,
     /// The packet had a Fragment header (`IP6SKB_FRAGMENTED`).
     fragmented: bool,
+    /// [`Chain::care_of`].
+    care_of: Option<usize>,
+    /// Where the packet says which protocol it is for.
+    nhoff: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_l4(
-    net_ns_id: u64,
-    iface: &str,
-    src_ip: [u8; 16],
-    dst_ip: [u8; 16],
-    meta: crate::udp_sock::RxIpMeta,
-    proto: u8,
-    l4: &[u8],
-    err_ctx: Icmp6ErrorCtx<'_>,
-) -> bool {
+/// `ip6_protocol_deliver_rcu` for the packet of `err_ctx`, whose headers up to `at` are done
+/// with.
+fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_>) -> bool {
     let csum_unnecessary = err_ctx.csum_unnecessary;
+    let whole = err_ctx.invoking;
+    let Ok(ip) = Ipv6Header::decode(whole) else {
+        return false;
+    };
+    let (src_ip, dst_ip) = (ip.src_ip, ip.dst_ip);
+    let meta = crate::udp_sock::RxIpMeta {
+        ttl: ip.hop_limit,
+        tos: ip.traffic_class,
+    };
+    let (proto, l4) = (whole[err_ctx.nhoff], whole.get(at..).unwrap_or_default());
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active() {
         let packet = err_ctx.invoking;
@@ -3000,10 +3039,15 @@ fn dispatch_l4(
             return done;
         }
     }
-    // `ip6_protocol_deliver_rcu`.
     let known = matches!(
         proto,
-        NEXT_HEADER_ICMPV6 | NEXT_HEADER_UDP | NEXT_HEADER_TCP
+        NEXT_HEADER_ICMPV6
+            | NEXT_HEADER_UDP
+            | NEXT_HEADER_TCP
+            | exthdrs::NEXTHDR_NONE
+            | IPPROTO_ESP
+            | IPPROTO_AH
+            | IPPROTO_COMP
     );
     let what = if known {
         Ip6::InDelivers
@@ -3017,7 +3061,17 @@ fn dispatch_l4(
         }
         NEXT_HEADER_UDP => handle_udp6(net_ns_id, iface, src_ip, dst_ip, meta, l4, err_ctx),
         NEXT_HEADER_TCP => handle_tcp6(net_ns_id, iface, src_ip, dst_ip, l4, csum_unnecessary),
-        _ => false,
+        // `ipv6_nodata_rcv`.
+        exthdrs::NEXTHDR_NONE => true,
+        // `xfrm6_rcv` without any state.
+        IPPROTO_ESP | IPPROTO_AH | IPPROTO_COMP => false,
+        _ => {
+            // `ICMPV6_UNK_NEXTHDR`.
+            let kind = Icmp6ErrorKind::ParameterProblem(1, err_ctx.nhoff as u32);
+            let sent = exthdrs::as_sent(whole, err_ctx.care_of);
+            answer_error(net_ns_id, iface, err_ctx.l2_dst, kind, &sent);
+            false
+        }
     }
 }
 
@@ -3117,7 +3171,7 @@ fn handle_udp6(
             iface,
             dst_ip,
             Icmp6ErrorKind::DestinationUnreachable(4),
-            err_ctx.invoking,
+            &exthdrs::as_sent(err_ctx.invoking, err_ctx.care_of),
         );
     }
     true

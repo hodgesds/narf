@@ -1525,6 +1525,14 @@ pub fn is_local_in(net_ns_id: u64, addr: &[u8; 16]) -> bool {
         .any(|e| &e.addr.addr == addr && e.in_use())
 }
 
+/// `ipv6_chk_home_addr`: whether `addr` is the home address of this host, a mobile node.
+pub(super) fn is_home_address(net_ns_id: u64, addr: &[u8; 16]) -> bool {
+    let table = ADDRS.of(net_ns_id);
+    let table = table.lock();
+    let is = |e: &NamespacedAddr| e.addr.addr == *addr && e.flags & IFA_F_HOMEADDRESS != 0;
+    table.iter().any(is)
+}
+
 /// True iff `addr` is bound to a specific interface, or will be unless another
 /// node turns out to have it.
 pub fn is_local_on(iface: &str, addr: &[u8; 16]) -> bool {
