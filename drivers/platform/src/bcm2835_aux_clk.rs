@@ -406,8 +406,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // claim (the bus DT-match registry binds a node at
     // most once) and `reg` is the firmware-described
     // register window, at least the binding's 0x8 bytes.
-    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
-        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
     let _ = writeln!(
         narf_console::Writer,
         "  bcm2835-aux-clk {}: bound at {:#x}, parent rate {}",

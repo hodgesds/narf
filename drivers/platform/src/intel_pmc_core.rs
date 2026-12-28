@@ -733,10 +733,14 @@ pub fn init() -> Result<(), PmcError> {
     let base = narf_acpi::lpit::residency_count_address().map_or(PMC_BASE_ADDR_DEFAULT, |addr| {
         addr - u64::from(map.slp_s0_offset)
     });
-    // SAFETY: PWRMBASE is PMC MMIO that no other driver maps; Device
-    // attributes keep the accesses uncached and ordered.
+    // Not reserved, as in Linux (`get_primary_reg_base`, plain `ioremap`):
+    // firmware may describe a part of this block as a device of its own,
+    // whose driver reserves it.
+    // SAFETY: PWRMBASE is PMC MMIO, and this driver uses the residency and
+    // status registers, which are nobody else's. Device attributes keep the
+    // accesses uncached and ordered.
     let mapping =
-        unsafe { narf_bus::claim_mmio(base, map.regmap_length) }.map_err(|_| PmcError::Map)?;
+        unsafe { narf_bus::map_mmio_shared(base, map.regmap_length) }.map_err(|_| PmcError::Map)?;
     let regs = Box::new(Mmio {
         va: mapping.virt,
         len: map.regmap_length,

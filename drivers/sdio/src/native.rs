@@ -1264,8 +1264,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // match registry binds a node at most once) and `reg` is the
     // firmware-described register window.
-    let region = unsafe { narf_bus::claim_mmio(host.reg, host.reg_size) }
+    let claim = unsafe { narf_bus::claim_mmio(host.reg, host.reg_size, path) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = claim.region();
     let mmio = PlatformMmio {
         region,
         base_clock_hz,
@@ -1297,6 +1298,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     PLATFORM_POWER
         .lock()
         .push(PlatformPower { clock, vmmc, vqmmc });
+    claim.keep();
     PLATFORM_BOUND.lock().push(host.reg);
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "sdhci-platform".into(),

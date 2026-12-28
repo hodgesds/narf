@@ -633,6 +633,8 @@ pub struct Tpm {
     /// Kernel VA of the ioremap'd control-area / locality window at
     /// `base`. All register access for this device goes through it.
     regs_va: u64,
+    /// The window is this device's until it drops.
+    _window: narf_bus::MmioClaim,
     /// Host-owned CRB command buffer (CRB kind only). Allocated at
     /// probe and programmed into the `CMD_*` registers; kept alive
     /// for the device's lifetime.
@@ -679,22 +681,17 @@ impl Tpm {
         // control area in memory the firmware set aside, often ACPI NVS,
         // so this is the claim that takes both and refuses kernel memory.
         // SAFETY: caller-asserted window of this device.
-        let window =
-            unsafe { narf_memory::ioremap_cap::claim_firmware_window(base, TPM_LOCALITY_LEN) }
-                .map_err(|_| TpmError::NotPresent)?;
-        // SAFETY: claimed above; mapped Device (uncached) for the
-        // device's lifetime.
-        let mapped = unsafe {
-            narf_memory::ioremap::ioremap_window(&window, narf_memory::ioremap::MmioAttrs::Device)
-        }
-        .map_err(|_| TpmError::NotPresent)?;
-        let regs = MmioCrbRegs { va: mapped.va() };
+        let window = unsafe { narf_bus::claim_firmware(base, TPM_LOCALITY_LEN, "MSFT0101") }
+            .map_err(|_| TpmError::NotPresent)?;
+        let regs_va = window.region().virt;
+        let regs = MmioCrbRegs { va: regs_va };
         let kind = identify(&regs)?;
         match kind {
             TpmKind::Tis => Ok(Self {
                 base,
                 kind,
-                regs_va: mapped.va(),
+                regs_va,
+                _window: window,
                 cmd_buf: None,
                 rsp_buf: None,
                 info: IrqSafeSpinLock::new(UNQUERIED_INFO),
@@ -722,7 +719,8 @@ impl Tpm {
                 Ok(Self {
                     base,
                     kind,
-                    regs_va: mapped.va(),
+                    regs_va,
+                    _window: window,
                     cmd_buf: Some(cmd_buf),
                     rsp_buf: Some(rsp_buf),
                     info: IrqSafeSpinLock::new(UNQUERIED_INFO),

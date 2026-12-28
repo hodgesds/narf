@@ -1164,8 +1164,14 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let mapping =
-        unsafe { crate::claim_mmio(host.reg, host.reg_size) }.map_err(|_| ProbeError::BadDevice)?;
+    let claim = match unsafe { crate::claim_mmio(host.reg, host.reg_size, path) } {
+        Ok(claim) => claim,
+        Err(_) => {
+            PROBED.store(false, Ordering::Release);
+            return Err(ProbeError::BadDevice);
+        }
+    };
+    let mapping = claim.region();
     let mut regs = MmioRegs { va: mapping.virt };
     if setup(&mut regs, &host).is_err() {
         PROBED.store(false, Ordering::Release);
@@ -1202,6 +1208,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
         PROBED.store(false, Ordering::Release);
         return Err(ProbeError::BadDevice);
     }
+    claim.keep();
     program_bridge(&mut regs, &host);
     // BAR allocation pool over the outbound window, with the
     // CPU↔PCI offset: BARs get PCI addresses, drivers map CPU

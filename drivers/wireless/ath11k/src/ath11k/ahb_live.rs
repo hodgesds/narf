@@ -34,7 +34,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::btree_map::{BTreeMap, Entry};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -112,8 +112,15 @@ where
     type Dma: DmaAllocator + Send + 'static;
     type Bus: GlinkBus + Send + Sync + 'static;
 
-    /// `devm_ioremap(phys, len)` (Device memory).
+    /// `devm_ioremap(phys, len)` (Device memory). The blocks of the SoC that
+    /// this reaches are syscons and mailboxes, which several drivers use.
     fn map(&mut self, phys: u64, len: u64) -> Result<&'static Self::Regs, AhbError>;
+    /// The register window of the radio, for this driver alone
+    /// (`devm_platform_get_and_ioremap_resource`), until the environment
+    /// drops.
+    fn claim(&mut self, phys: u64, len: u64) -> Result<&'static Self::Regs, AhbError> {
+        self.map(phys, len)
+    }
     /// The remoteproc `memory-region` carve-out, mapped for loading.
     fn carveout(&mut self, phys: u64, len: u64) -> Result<&'static mut [u8], AhbError>;
     fn delay(&self) -> &'static Self::Delay;
@@ -589,7 +596,7 @@ impl<E: AhbEnv> AhbBringUp for LiveAhb<E> {
             return Ok(());
         }
         let (base, len) = res.mem.ok_or(failed(EINVAL))?;
-        let mem = self.env.map(base, len)?;
+        let mem = self.env.claim(base, len)?;
         let ce = match res.params.ce_remap {
             Some(r) => Some(self.env.map(r.base as u64, r.size as u64)?),
             None => None,
@@ -948,6 +955,8 @@ impl GlinkBus for AhbGlinkBus {
 #[derive(Debug, Default)]
 pub struct NarfAhbEnv {
     maps: BTreeMap<(u64, u64), &'static narf_drivers_qcom_soc::io::MmioRegs>,
+    /// The windows [`AhbEnv::claim`] reserved.
+    claims: BTreeMap<(u64, u64), narf_memory::iomem::Reservation>,
 }
 
 static NARF_DELAY: narf_drivers_qcom_soc::io::NarfDelay = narf_drivers_qcom_soc::io::NarfDelay;
@@ -969,6 +978,15 @@ impl AhbEnv for NarfAhbEnv {
         let r: &'static _ = Box::leak(Box::new(r));
         self.maps.insert((phys, len), r);
         Ok(r)
+    }
+    fn claim(&mut self, phys: u64, len: u64) -> Result<&'static Self::Regs, AhbError> {
+        // A second bring-up over the same environment has it already.
+        if let Entry::Vacant(free) = self.claims.entry((phys, len)) {
+            let held =
+                narf_memory::iomem::reserve(phys, len, "ath11k").map_err(|_| failed(EBUSY))?;
+            free.insert(held);
+        }
+        self.map(phys, len)
     }
     fn carveout(&mut self, phys: u64, len: u64) -> Result<&'static mut [u8], AhbError> {
         let n = usize::try_from(len).map_err(|_| failed(EINVAL))?;

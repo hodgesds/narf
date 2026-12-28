@@ -13,7 +13,7 @@
 //!   /proc/softirqs      — per-softirq-type per-CPU counters
 //!   /proc/swaps         — swap area list (capacity-bounded areas)
 //!   /proc/modules       — loadable kernel modules (deferred: LKM agent)
-//!   /proc/iomem         — physical memory layout (deferred: MM wiring)
+//!   /proc/iomem         — RAM and held register windows (`super::iomem`)
 //!   /proc/ioports       — I/O port allocations (deferred: IO crate)
 //!   /proc/slabinfo      — slab allocator class breakdown
 //!   /proc/vmstat        — VM counter dump (mostly zeroed — deferred)
@@ -49,9 +49,7 @@
 //! /proc/modules is an empty body until Wave-21 (LKM agent) registers its
 //! module list through `register_modules_snapshot_hook`.
 //!
-//! /proc/iomem and /proc/ioports use placeholder "00000000-00000000 :
-//! System RAM" lines pending real E820 / ACPI region export from the MM
-//! and IO subsystems.
+//! /proc/ioports has fixed lines, because port allocations are not tracked.
 
 extern crate alloc;
 
@@ -113,7 +111,7 @@ pub fn register_all() {
     register_proc("softirqs", agg(gen_softirqs));
     register_proc("swaps", Arc::new(super::swaps::SwapsNode));
     register_proc("modules", agg(gen_modules));
-    register_proc("iomem", agg(gen_iomem));
+    register_proc("iomem", Arc::new(super::iomem::IomemNode));
     register_proc("ioports", agg(gen_ioports));
     register_proc("slabinfo", agg(gen_slabinfo));
     register_proc("narf/slab", agg(gen_narf_slab));
@@ -328,29 +326,6 @@ fn gen_modules() -> Vec<u8> {
     // Empty body — no loadable modules yet.
     // See deferred note in module header.
     Vec::new()
-}
-
-// ── /proc/iomem ──────────────────────────────────────────────────────
-//
-// Linux: kernel/resource.c iomem_init_list / proc_iomem_show
-// Format: "start-end : Region name\n" (hex, no 0x prefix)
-//
-// DEFERRED: narf-memory's E820 / ACPI memmap export and the PCIe BAR
-// layout haven't been plumbed into a snapshot API yet.
-// Placeholder matches the Linux minimal-boot look (single System RAM
-// region). Real wiring will land when MM region snapshot is available.
-
-fn gen_iomem() -> Vec<u8> {
-    let mut s = String::new();
-    let fs = narf_memory::frame_stats();
-    // Approximate: total frames * 4 KiB starting at physical 0.
-    let end = (fs.total as u64) * 4096;
-    if end > 0 {
-        let _ = writeln!(s, "00000000-{:08x} : System RAM", end.saturating_sub(1));
-    } else {
-        let _ = writeln!(s, "00000000-00000000 : System RAM");
-    }
-    s.into_bytes()
 }
 
 // ── /proc/ioports ────────────────────────────────────────────────────
@@ -2089,7 +2064,7 @@ fn smoke_consoles_format() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/aggregate", smoke_consoles_format);
 
-/// /proc/iomem: default placeholder line exists.
+/// /proc/iomem is registered and lists the RAM.
 fn smoke_iomem_default_line() -> TestResult {
     register_all();
     let body = match read_registered(&["iomem"]) {
@@ -2103,7 +2078,7 @@ fn smoke_iomem_default_line() -> TestResult {
     if text.contains("System RAM") {
         TestResult::Pass
     } else {
-        TestResult::Fail("iomem: expected 'System RAM' placeholder")
+        TestResult::Fail("iomem: no 'System RAM' line")
     }
 }
 kernel_test_in!("filesystem/procfs/aggregate", smoke_iomem_default_line);

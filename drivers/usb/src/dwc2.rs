@@ -1321,13 +1321,15 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window, at least the
     // accepted `REG_WINDOW` bytes.
-    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
+    let claim = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = claim.region();
     let io = Mmio {
         va: region.virt as usize,
     };
     let core = identify(&io).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let fifo = fifo_plan(&node, &core).map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    claim.keep();
     // Host takeover is best-effort at probe: a core that
     // cannot host, or a tree with no FIFO partition, stays
     // bound-and-identified with `host: None` rather than

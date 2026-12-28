@@ -922,6 +922,8 @@ pub fn pmc_usb_remove(pmc: &Arc<PmcUsb>) {
 struct MmioIom {
     va: u64,
     len: u64,
+    /// Given back with the mux, for one that did not bind.
+    _claim: narf_bus::MmioClaim,
 }
 
 impl IomIo for MmioIom {
@@ -959,12 +961,14 @@ fn probe_iom_acpi() -> Result<PmcUsbIom, i64> {
     }
     // SAFETY: `_CRS` hands the IOM block to this driver; Device attributes
     // keep the status registers uncached.
-    let mapping = unsafe { narf_bus::claim_mmio(base, len) }.map_err(|_| ENOMEM)?;
+    let claim =
+        unsafe { narf_bus::claim_mmio(base, len, &path) }.map_err(intel_scu_ipc::claim_errno)?;
     Ok(PmcUsbIom {
         hid: hid.to_string(),
         io: Arc::new(MmioIom {
-            va: mapping.virt,
+            va: claim.region().virt,
             len,
+            _claim: claim,
         }),
         port_status_offset: iom_port_status_regs_offset(regs),
         port_status_size: iom_port_status_regs_size(regs),

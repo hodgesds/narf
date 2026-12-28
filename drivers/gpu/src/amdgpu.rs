@@ -3487,10 +3487,11 @@ pub(crate) fn boot_clock_ready() -> bool {
             let phys = narf_time::hpet::base_phys_for_ioremap();
             // SAFETY: exclusive boot-time clock setup; this is the same
             // platform HPET window used by frame's later timer installation.
-            if let Ok(mapping) = unsafe { narf_bus::claim_mmio(phys, 0x1000) } {
+            if let Ok(claim) = unsafe { narf_bus::claim_mmio(phys, 0x1000, "HPET 0") } {
+                let counter = claim.region().virt;
                 // SAFETY: permanent device mapping, before IRQ timer setup;
                 // no other CPU or HPET owner accesses the counter here.
-                if let Some(measured) = unsafe { narf_time::hpet::calibrate_tsc_at(mapping.virt) }
+                if let Some(measured) = unsafe { narf_time::hpet::calibrate_tsc_at(counter) }
                     .filter(|hz| (1_000_000_000..=6_500_000_000).contains(hz))
                 {
                     narf_arch::x86_64::tsc::set_hz_via_hpet(measured);

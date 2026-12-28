@@ -140,17 +140,35 @@ this entry point from their first mapping. Identical ready mappings reuse
 their VA; conflicting prior mappings still fail closed. Its exclusive
 device/config-space ownership contract is the same as `map_bar`.
 
-`unsafe claim_mmio(phys, len) -> Result<MmioRegion, BarError>` is the same for
-a window firmware describes instead of a BAR: a devicetree `reg`, an ACPI
+`unsafe claim_mmio(phys, len, holder) -> Result<MmioClaim, BarError>` is the same
+for a window firmware describes instead of a BAR: a devicetree `reg`, an ACPI
 `_CRS` memory range, a chipset base read from configuration space (Linux
-`devm_platform_ioremap_resource`). The window is claimed, mapped Device, and
-refused when it is empty, wraps, or covers System RAM. A driver's constructor
-takes the returned region, not the physical address: the kernel maps no MMIO at
-its physical address, so `MmioRegion::virt` is never `phys`. Two host checks in
-`cargo-narf` hold this: no register access or `virt` takes a `PhysAddr`'s raw
-value, and no driver maps Device memory with the unchecked `ioremap`. Memory the
-firmware kept back (a PCC subspace, a firmware TPM's control area) is claimed
-with `narf_memory::ioremap_cap::claim_firmware_window` instead.
+`devm_platform_ioremap_resource`). The window is reserved for `holder`, mapped
+Device, and refused when it is empty, wraps, or covers System RAM. A driver's
+constructor takes `claim.region()`, not the physical address: the kernel maps no
+MMIO at its physical address, so `MmioRegion::virt` is never `phys`.
+
+While an `MmioClaim` lives, nobody else gets any byte of its range: a second
+`claim_mmio`, and a `map_bar` of a BAR that covers part of it, end with
+`BarError::Busy(holder)`, and the bus prints both names. Dropping the claim gives
+the range back, so a probe that fails after it can be repeated or followed by
+another driver. A driver keeps the claim with its device, or calls
+`claim.keep()` once a device is bound that it never unbinds. A loadable
+module's window is held by its device context, until unload. `map_bar` records
+the BAR under the name of its function, which may map it again;
+`registry::remove_device` forgets it.
+
+`unsafe map_mmio_shared(phys, len) -> Result<MmioRegion, BarError>` maps without
+reserving (Linux `devm_ioremap`). It is for registers in a range that several
+drivers use: a function's own BAR, the mailbox page of an SMU, a chipset block of
+which each driver has registers of its own. `claim_firmware` and
+`map_firmware_shared` are the two forms for memory the firmware kept back (a
+firmware TPM's control area, a PCC subspace), and also take ACPI memory.
+
+Three host checks in `cargo-narf` hold this: no register access or `virt` takes a
+`PhysAddr`'s raw value, no driver maps Device memory with the unchecked
+`ioremap`, and the drivers that map registers without reserving them are the ones
+in a list.
 
 `unsafe pci_rom::read_image(device, max) -> Result<Vec<u8>, PciOpError>` gives
 the driver that owns a function its expansion ROM: the decoder is turned on,

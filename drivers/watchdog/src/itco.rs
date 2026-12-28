@@ -168,8 +168,9 @@ pub enum NoReboot {
     /// In TCO1_CNT: TCO version 6.
     Control,
     /// In the General Control and Status register, which this region
-    /// holds: TCO version 2.
-    Gcs(MmioRegion),
+    /// holds: TCO version 2. The claim goes with the watchdog; a test's
+    /// register has none.
+    Gcs(MmioRegion, Option<narf_bus::MmioClaim>),
 }
 
 /// Intel TCO watchdog device over a [`PortIo`] backend.
@@ -223,7 +224,7 @@ impl<P: PortIo> ItcoWatchdog<P> {
                 }
                 (self.read_cnt1() ^ new) & CNT1_NO_REBOOT == 0
             }
-            NoReboot::Gcs(gcs) => {
+            NoReboot::Gcs(gcs, _) => {
                 // SAFETY: the region is the one 32-bit register, and this
                 // device is the only one to write it.
                 unsafe {

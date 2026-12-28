@@ -532,8 +532,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the bus
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window.
-    let mmio = unsafe { narf_bus::claim_mmio(host.reg, host.reg_size) }
+    let claim = unsafe { narf_bus::claim_mmio(host.reg, host.reg_size, path) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let mmio = claim.region();
     let irq_va = mmio.virt;
     let io = alloc::sync::Arc::new(Iproc32Transport::new(MmioTransport { region: mmio }));
     // DMA admission: EMMC2 inside its parsed `dma-ranges`
@@ -572,6 +573,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    claim.keep();
     // Bind the DT interrupt masked (NO_AUTOEN; bring-up already
     // masked the signal enables and polled), then unmask for
     // IRQ-driven completion: signal enables first (stale status

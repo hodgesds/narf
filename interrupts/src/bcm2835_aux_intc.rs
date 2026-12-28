@@ -292,7 +292,8 @@ fn probe_dt(blob: &'static [u8]) -> bool {
     // is once-only under STATE) and `reg` is its
     // register window. The aux clock node maps the
     // same window for `AUX_ENABLES`; this mapping only
-    // reads `AUX_IRQ`, so the overlap is read-only.
+    // reads `AUX_IRQ`, so the overlap is read-only and
+    // the window is left for the clock driver to claim.
     let Ok(mapping) = (unsafe {
         narf_memory::ioremap::ioremap(reg, size, narf_memory::ioremap::MmioAttrs::Device)
     }) else {

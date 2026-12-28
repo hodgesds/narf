@@ -141,8 +141,9 @@ pub mod aarch64;
 
 pub use addr::{BusAddr, PcieAddr};
 pub use bar::{
-    allocate_pci_mmio, assign_unprogrammed_bars, claim_mmio, init_mmio_pool, init_mmio_pool_window,
-    map_bar, map_bar_control, read_bar, AssignError, Bar, BarError, BarKind, MmioRegion, NUM_BARS,
+    allocate_pci_mmio, assign_unprogrammed_bars, claim_firmware, claim_mmio, init_mmio_pool,
+    init_mmio_pool_window, map_bar, map_bar_control, map_firmware_shared, map_mmio_shared,
+    read_bar, AssignError, Bar, BarError, BarKind, MmioClaim, MmioRegion, NUM_BARS,
 };
 pub use device::{BusDevice, BusKind, DeviceId};
 pub use driver_match::{

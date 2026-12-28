@@ -529,8 +529,8 @@ fn probe_one(path: &str) -> Option<()> {
         return None;
     }
     // SAFETY: the serialized platform probe owns this firmware CRS window.
-    let regs = match unsafe { narf_bus::claim_mmio(res.mmio_base, res.mmio_len) } {
-        Ok(regs) => regs,
+    let regs = match unsafe { narf_bus::claim_mmio(res.mmio_base, res.mmio_len, path) } {
+        Ok(claim) => claim.keep(),
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,

@@ -264,10 +264,12 @@ pub struct MmioMailbox {
 impl MmioMailbox {
     /// `devm_ioremap` of the window at `phys`.
     pub fn map(phys: u64) -> Option<Self> {
+        // Not reserved, as in Linux: the drivers of one SMU map the same page
+        // and each uses message registers of its own.
         // SAFETY: the SMU mailbox window is device MMIO; Device attributes
         // keep the accesses uncached and ordered. The ioremap cache hands
         // a second driver the same mapping of the shared page.
-        let mapping = unsafe { narf_bus::claim_mmio(phys, MAPPING_SIZE) }.ok()?;
+        let mapping = unsafe { narf_bus::map_mmio_shared(phys, MAPPING_SIZE) }.ok()?;
         Some(Self {
             regs: mapping.virt,
             wait: WaitMode::Spin,

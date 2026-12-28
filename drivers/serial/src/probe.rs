@@ -117,7 +117,13 @@ pub fn register_aml_pl011s() {
                     ControllerNode::Acpi(dev.path.clone()),
                 );
             }
-            if crate::pl011::register_pl011(base, 0, 115_200, "acpi-armh0011") {
+            if crate::pl011::register_pl011(
+                base,
+                crate::pl011::PL011_MAP_LEN,
+                0,
+                115_200,
+                "acpi-armh0011",
+            ) {
                 let _ = writeln!(
                     narf_console::Writer,
                     "  serial-acpi: ARMH0011 PL011 at {base:#x} gsi={:?} ({})",
@@ -237,7 +243,13 @@ pub fn register_spcr_uart() {
             {
                 // Clock 0: SPCR states no UARTCLK and none is
                 // invented; the firmware baud stands.
-                if crate::pl011::register_pl011(base, 0, baud, "acpi-spcr") {
+                if crate::pl011::register_pl011(
+                    base,
+                    crate::pl011::PL011_MAP_LEN,
+                    0,
+                    baud,
+                    "acpi-spcr",
+                ) {
                     let _ = writeln!(
                         narf_console::Writer,
                         "  serial-acpi: SPCR PL011 at {base:#x} baud={baud}"

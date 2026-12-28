@@ -156,6 +156,7 @@ fn probe_dt(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
 
     let node = parse_node(blob, path).map_err(|_| ProbeError::BadDevice)?;
     let mut maps: Vec<Arc<dyn CfiMap>> = Vec::with_capacity(node.banks.len());
+    let mut claims = Vec::with_capacity(node.banks.len());
     for &(phys, len) in &node.banks {
         narf_console::klog!(
             "physmap-flash {}: physmap platform flash device: [mem {:#010x}-{:#010x}]",
@@ -168,19 +169,22 @@ fn probe_dt(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         // window. The mapping is never torn down: the device it backs
         // stays registered for the life of the kernel, like the devm
         // mapping of a bound platform device.
-        let mapping = unsafe { narf_bus::claim_mmio(phys, size) }
+        let claim = unsafe { narf_bus::claim_mmio(phys, size, &node.dev_name) }
             .map_err(|_| ProbeError::Other("physmap-flash: ioremap failed"))?;
         // SAFETY: the mapping covers `size` bytes from `virt` and is
         // kept for good; the bank width was checked by `parse_node`.
-        let map = unsafe { cfi::MmioMap::new(mapping.virt, size, node.bankwidth) };
+        let map = unsafe { cfi::MmioMap::new(claim.region().virt, size, node.bankwidth) };
         maps.push(Arc::new(map));
+        claims.push(claim);
     }
-    build(&node, maps, Some((blob, path)))
-        .map(|_| ())
-        .map_err(|e| match e {
-            MtdError::NoDevice => ProbeError::Other("physmap-flash: no CFI chip found"),
-            _ => ProbeError::BadDevice,
-        })
+    build(&node, maps, Some((blob, path))).map_err(|e| match e {
+        MtdError::NoDevice => ProbeError::Other("physmap-flash: no CFI chip found"),
+        _ => ProbeError::BadDevice,
+    })?;
+    for claim in claims {
+        claim.keep();
+    }
+    Ok(())
 }
 
 /// Register the `cfi-flash` DT match. Called from the storage facade

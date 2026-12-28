@@ -6734,7 +6734,10 @@ fn init_hpet_and_calibrate_tsc() {
             narf_memory::ioremap::MmioAttrs::Device,
         )
     } {
-        Ok(m) => narf_time::hpet::set_base_phys(m.virt),
+        Ok(m) => {
+            narf_memory::iomem::note_fixed(m.phys, m.len, "HPET 0");
+            narf_time::hpet::set_base_phys(m.virt);
+        }
         Err(e) => {
             let _ = writeln!(console::Writer, "  hpet: ioremap failed: {e:?}");
         }

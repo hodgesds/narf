@@ -678,8 +678,9 @@ pub(crate) unsafe fn map_doorbells(
             }
             // SAFETY: bounded pages of exclusively owned BAR2. Use Device even for
             // prefetchable BARs: a doorbell is a side effect, never a WC buffer.
-            // The mapping persists; the GPU owns it until reset.
-            unsafe { narf_bus::claim_mmio(bar.phys.raw(), DOORBELL_BYTES) }
+            // The mapping persists; the GPU owns it until reset. It is part of
+            // the function's own BAR, which is held as a BAR.
+            unsafe { narf_bus::map_mmio_shared(bar.phys.raw(), DOORBELL_BYTES) }
                 .map_err(|_| Error::Allocation)
         }))
         .map_err(|_| Error::Revoked)?

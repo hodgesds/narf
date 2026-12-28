@@ -133,6 +133,7 @@ impl MmioRegs {
             narf_memory::ioremap::ioremap(phys, 0x1_0000, narf_memory::ioremap::MmioAttrs::Device)
         }
         .ok()?;
+        narf_memory::iomem::note_fixed(phys, m.len, "arm-smmu-v3");
         Some(Self { va: m.va() })
     }
 }

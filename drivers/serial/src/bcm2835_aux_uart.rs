@@ -557,8 +557,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // most once) and `reg` is the firmware-described
     // register window, at least the binding's 0x40
     // bytes.
-    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
+    let claim = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = claim.region();
     let baud = node
         .current_speed
         .filter(|&speed| speed != 0)
@@ -573,6 +574,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let achieved = port
         .configure(baud)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    claim.keep();
     let _ = writeln!(
         narf_console::Writer,
         "  bcm2835-aux-uart {}: bound at {:#x}, clock {clock_hz} Hz, \

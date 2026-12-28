@@ -20771,7 +20771,7 @@ mod dma_addr_source_guard {
     /// `ioremap` maps what it is told to, System RAM included. A driver's
     /// register window comes from a devicetree, ACPI or a BAR, so it goes
     /// through `claim_mmio` or `map_bar`, which refuse a description that
-    /// names RAM.
+    /// names RAM or registers that another driver holds.
     #[test]
     fn drivers_claim_the_register_windows_they_map() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -20794,9 +20794,85 @@ mod dma_addr_source_guard {
         assert!(
             offenders.is_empty(),
             "map a register window with narf_bus::claim_mmio or narf_bus::map_bar, and \
-             memory the firmware kept with ioremap_cap::claim_firmware_window, not \
-             with ioremap:\n{}",
+             memory the firmware kept with narf_bus::claim_firmware, not with \
+             ioremap:\n{}",
             offenders.join("\n")
+        );
+    }
+
+    /// The drivers whose registers lie in a range that another driver holds
+    /// or maps as well, so that they may not reserve it. Each says at the
+    /// call who the others are.
+    const MAPS_REGISTERS_UNRESERVED: [&str; 10] = [
+        "drivers/gpu/src/amdgpu_cp_navi22.rs",
+        "drivers/gpu/src/amdgpu_mes12_hw.rs",
+        "drivers/gpu/src/intel_gpu_lt_phy.rs",
+        "drivers/platform/src/amd_pmc.rs",
+        "drivers/platform/src/amd_pmc_debugfs.rs",
+        "drivers/platform/src/amd_smu.rs",
+        "drivers/platform/src/edac/igen6.rs",
+        "drivers/platform/src/intel_pmc_core.rs",
+        "drivers/platform/src/pcc.rs",
+        "drivers/soc/qcom/src/io.rs",
+    ];
+
+    /// Whether a source maps a register window without reserving it.
+    fn maps_registers_unreserved(src: &str) -> bool {
+        let text = decomment(src);
+        [
+            concat!("map_mmio_", "shared("),
+            concat!("map_firmware_", "shared("),
+            concat!("claim_device_", "window("),
+            concat!("claim_firmware_", "window("),
+        ]
+        .iter()
+        .any(|call| text.contains(call))
+    }
+
+    #[test]
+    fn an_unreserved_mapping_is_recognised() {
+        for bad in [
+            concat!("unsafe { narf_bus::map_mmio_", "shared(phys, 4) }"),
+            concat!("ioremap_cap::claim_device_", "window(phys, 4)"),
+        ] {
+            assert!(maps_registers_unreserved(bad), "{bad}");
+        }
+        for good in [
+            "unsafe { narf_bus::claim_mmio(phys, 4, path) }",
+            concat!("// not map_mmio_", "shared(phys, 4)"),
+        ] {
+            assert!(!maps_registers_unreserved(good), "{good}");
+        }
+    }
+
+    /// Two drivers that get the same registers work against each other, and
+    /// neither can tell. A driver that maps a window without reserving it has
+    /// to be in the list, and leaves the list when it no longer does.
+    #[test]
+    fn drivers_reserve_the_register_windows_they_map() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut found = Vec::new();
+        for f in &files {
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            if maps_registers_unreserved(&raw) {
+                found.push(f.strip_prefix(&root).unwrap_or(f).display().to_string());
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found, MAPS_REGISTERS_UNRESERVED,
+            "a register window is reserved with narf_bus::claim_mmio or \
+             narf_bus::claim_firmware. Only a range that several drivers use is \
+             mapped without, and its driver is in MAPS_REGISTERS_UNRESERVED"
         );
     }
 

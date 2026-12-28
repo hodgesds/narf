@@ -8682,12 +8682,14 @@ pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
     // SAFETY: the DT node is the claiming driver's exclusive
     // claim and `base`/`len` are its firmware-described
     // register window.
-    let mmio =
-        unsafe { narf_bus::claim_mmio(base, len) }.map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    // SAFETY: caller owns the window exclusively (above).
-    let dev = unsafe { Xhci::bring_up_mmio(&device, &cap, mmio) }
+    let claim = unsafe { narf_bus::claim_mmio(base, len, "xhci-hcd") }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    register_controller(dev, &device, &cap)
+    // SAFETY: caller owns the window exclusively (above).
+    let dev = unsafe { Xhci::bring_up_mmio(&device, &cap, claim.region()) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    register_controller(dev, &device, &cap)?;
+    claim.keep();
+    Ok(())
 }
 
 /// xHCI suspend handler — halts the controller (R/S bit cleared

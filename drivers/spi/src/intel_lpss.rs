@@ -536,8 +536,8 @@ fn probe_one(path: &str, variant: LpssVariant) -> Option<()> {
     }
     // SAFETY: the range is this device's `_CRS` memory resource, and the
     // serialized platform probe is its only owner.
-    let regs = match unsafe { narf_bus::claim_mmio(base, len) } {
-        Ok(regs) => regs,
+    let claim = match unsafe { narf_bus::claim_mmio(base, len, path) } {
+        Ok(claim) => claim,
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -546,10 +546,11 @@ fn probe_one(path: &str, variant: LpssVariant) -> Option<()> {
             return None;
         }
     };
-    let drv = Arc::new(IntelLpssSpi::new(path.to_string(), regs, variant));
+    let drv = Arc::new(IntelLpssSpi::new(path.to_string(), claim.region(), variant));
     if drv.init().is_err() {
         return None;
     }
+    claim.keep();
     crate::registry::register_unique(drv);
     let _ = writeln!(
         narf_console::Writer,

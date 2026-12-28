@@ -742,8 +742,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window, at least the binding's
     // 0xf00 bytes.
-    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
-        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
     let engine = Arc::new(Engine::new(
         Mmio {
             va: region.virt as usize,

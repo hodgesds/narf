@@ -88,10 +88,11 @@ impl Doorbells {
         {
             return Err(Error::Unsupported);
         }
+        // Part of the function's own BAR, which is held as a BAR.
         // SAFETY: the BAR window belongs to this device; doorbells require
         // uncached device memory so each 64-bit store reaches the NBIF.
-        let map =
-            unsafe { narf_bus::claim_mmio(phys, DOORBELL_BYTES) }.map_err(|_| Error::Allocation)?;
+        let map = unsafe { narf_bus::map_mmio_shared(phys, DOORBELL_BYTES) }
+            .map_err(|_| Error::Allocation)?;
         Ok(Self { map, bus: phys })
     }
     #[cfg(feature = "kernel-test")]

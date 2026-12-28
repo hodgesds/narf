@@ -268,7 +268,9 @@ fn map(base: u64, len: u64) -> Option<Register> {
     }
     // SAFETY: firmware describes the window as this device's register, and
     // each device is bound once.
-    let region = unsafe { narf_bus::claim_mmio(base, len) }.ok()?;
+    let region = unsafe { narf_bus::claim_mmio(base, len, "pvpanic") }
+        .ok()?
+        .keep();
     Some(Register::Memory(region))
 }
 

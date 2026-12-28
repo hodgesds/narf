@@ -588,8 +588,8 @@ fn probe_one(path: &str, version: AmdSpiVersion) -> Option<()> {
     }
     // SAFETY: the range is this device's `_CRS` memory resource, and the
     // serialized platform probe is its only owner.
-    let regs = match unsafe { narf_bus::claim_mmio(base, len) } {
-        Ok(regs) => regs,
+    let regs = match unsafe { narf_bus::claim_mmio(base, len, path) } {
+        Ok(claim) => claim.keep(),
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,

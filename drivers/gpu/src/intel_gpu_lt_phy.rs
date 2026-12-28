@@ -112,27 +112,24 @@ pub(crate) fn probe_firmware_primary(
         }
         // SAFETY: the probe owns this native PCI function. The stable assigned
         // non-prefetchable BAR0 is decoded in D0; the source-defined root
-        // register block fits in its first 16 MiB. No PCI BAR is resized. The
-        // claim refuses a base inside System RAM.
-        let regs = unsafe { narf_bus::claim_mmio(bar.0, ROOT_REGISTERS) }.map_err(|_| no_device)?;
+        // register block fits in its first 16 MiB. No PCI BAR is resized. It
+        // is the function's own BAR, so nothing is reserved here, and a base
+        // inside System RAM is refused.
+        let regs =
+            unsafe { narf_bus::map_mmio_shared(bar.0, ROOT_REGISTERS) }.map_err(|_| no_device)?;
         let window = crate::intel_gpu_gt_hw::AuthorizedWindow::new(regs, *cap);
         // VF_CAP_REG is read-only; a VF or an inaccessible function cannot
         // expose a host display snapshot. Recheck the firmware mapping after
         // both register samples while the probe still owns the function.
-        let result = (|| {
-            if bar_base()? != bar || window.read32(0x1901f8) & 1 != 0 {
-                return Err(no_device);
-            }
-            let primary = display_route(platform, true, &window)?;
-            if bar_base()? != bar || window.read32(0x1901f8) & 1 != 0 {
-                return Err(no_device);
-            }
-            Ok(primary)
-        })();
-        // SAFETY: the owning PCI probe is the only user of this ephemeral
-        // window. The returned primary carries numbers, not a BAR alias.
-        unsafe { narf_memory::ioremap::iounmap(mapping) };
-        result
+        if bar_base()? != bar || window.read32(0x1901f8) & 1 != 0 {
+            return Err(no_device);
+        }
+        let primary = display_route(platform, true, &window)?;
+        if bar_base()? != bar || window.read32(0x1901f8) & 1 != 0 {
+            return Err(no_device);
+        }
+        // The returned primary carries numbers, not a BAR alias.
+        Ok(primary)
     })
 }
 

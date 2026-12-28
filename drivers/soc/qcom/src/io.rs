@@ -86,7 +86,8 @@ pub struct MmioRegs {
 }
 
 impl MmioRegs {
-    /// `devm_ioremap(phys, len)`. The address is the devicetree's, or the
+    /// `devm_ioremap(phys, len)`: nothing is reserved, because a syscon or a
+    /// mailbox has several users. The address is the devicetree's, or the
     /// remote firmware's (the BAR WLFW reports), so a range that is System
     /// RAM is refused, as Linux's `ioremap` does. A `/reserved-memory` node
     /// (SMEM, the command database) is not System RAM: the boot map leaves

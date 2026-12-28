@@ -523,17 +523,9 @@ impl Mailbox for Mmio {
         // claim refuses one that names memory the kernel uses.
         // SAFETY: PMFW owns the table at `phys` and hands its address out
         // for exactly this read-only use.
-        let Ok(window) =
-            (unsafe { narf_memory::ioremap_cap::claim_firmware_window(phys, METRICS_SIZE) })
-        else {
-            return false;
-        };
-        // SAFETY: claimed above; Device attributes keep it uncached.
-        match unsafe {
-            narf_memory::ioremap::ioremap_window(&window, narf_memory::ioremap::MmioAttrs::Device)
-        } {
-            Ok(mapping) => {
-                self.table = Some(mapping.va());
+        match unsafe { narf_bus::claim_firmware(phys, METRICS_SIZE, "amd_pmc metrics") } {
+            Ok(claim) => {
+                self.table = Some(claim.keep().virt);
                 true
             }
             Err(_) => false,
@@ -558,10 +550,13 @@ impl Mailbox for Mmio {
     }
     fn clear_fch_scratch_bit0(&mut self) {
         use crate::amd_pmc_quirks::FCH_PM_SCRATCH;
-        // SAFETY: the FCH PM scratch byte is chipset MMIO no other NARF owner
-        // maps; one byte is read and written back, as Linux does.
-        if let Ok(scratch) = unsafe { narf_bus::claim_mmio(FCH_PM_SCRATCH, 1) } {
-            // SAFETY: the byte just mapped.
+        // Held for the one access, like `request_mem_region_muxed`: other
+        // bytes of the PM block are the SMBus driver's.
+        // SAFETY: the FCH PM scratch byte is chipset MMIO of this driver's;
+        // one byte is read and written back, as Linux does.
+        if let Ok(claim) = unsafe { narf_bus::claim_mmio(FCH_PM_SCRATCH, 1, "amd_pmc_pm80") } {
+            let scratch = claim.region();
+            // SAFETY: the byte just claimed.
             unsafe { scratch.write8(0, scratch.read8(0) & !1) };
         }
     }
@@ -787,10 +782,13 @@ pub fn init() -> Result<(), PmcError> {
     let lo = narf_bus::amd_smn::read(cfg_phys, BASE_ADDR_LO).ok_or(PmcError::Absent)?;
     let hi = narf_bus::amd_smn::read(cfg_phys, BASE_ADDR_HI).ok_or(PmcError::Absent)?;
     let phys = amd_smu::window(lo, hi);
-    // SAFETY: the PMC's mailbox window is device MMIO that no other owner
-    // maps; Device attributes keep the accesses uncached and ordered.
+    // Not reserved, as in Linux (`devm_ioremap` in `amd_pmc_probe`): the
+    // platform management framework driver uses the same page.
+    // SAFETY: the window is the SMU's mailbox MMIO, and the message
+    // registers of the PMC in it are this driver's alone. Device attributes
+    // keep the accesses uncached and ordered.
     let mapping =
-        unsafe { narf_bus::claim_mmio(phys, MAPPING_SIZE) }.map_err(|_| PmcError::Absent)?;
+        unsafe { narf_bus::map_mmio_shared(phys, MAPPING_SIZE) }.map_err(|_| PmcError::Absent)?;
     let options = Options::parse(&narf_boot::args());
     let quirk = if options.disable_workarounds {
         crate::amd_pmc_quirks::Quirk::default()

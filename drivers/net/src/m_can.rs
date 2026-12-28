@@ -854,8 +854,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim
     // (the bus DT-match registry binds a node at most once)
     // and `reg` is the firmware-described register window.
-    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
+    let claim = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = claim.region();
     let io = MmioIo {
         va: region.virt as usize,
     };
@@ -869,6 +870,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let controller = Arc::new(controller);
     let (name, _) = can::register_device("can%d", "m_can", fd_capable, controller.clone())
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    claim.keep();
     let dev = narf_net::iface::uid_of(&name).unwrap_or(DevUid::NONE);
     controller.dev.store(dev.raw(), Ordering::Relaxed);
     let cookie = {

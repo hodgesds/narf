@@ -926,6 +926,32 @@ fn probe_refused(name: &str, device: &BusDevice) {
     f(w.as_str());
 }
 
+/// Print that `name` did not get `phys..phys + len`, and who holds it
+/// (`__devm_ioremap_resource`'s "can't request region for resource").
+pub(crate) fn claim_refused(
+    name: &str,
+    phys: u64,
+    len: u64,
+    holder: narf_memory::iomem::HolderName,
+) {
+    let h = PROBE_LOG_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if h == 0 {
+        return;
+    }
+    // SAFETY: `h` was stored as `ProbeLogHook as usize` via
+    // `set_probe_log_hook`.
+    let f: ProbeLogHook = unsafe { core::mem::transmute(h) };
+    let mut buf = [0u8; 256];
+    let mut w = TruncatingWriter::new(&mut buf);
+    use core::fmt::Write;
+    let _ = write!(
+        &mut w,
+        "{name}: can't claim [mem {phys:#010x}-{:#010x}]: held by {holder}",
+        phys.saturating_add(len - 1),
+    );
+    f(w.as_str());
+}
+
 struct TruncatingWriter<'a> {
     buf: &'a mut [u8],
     cur: usize,
@@ -1354,6 +1380,8 @@ struct DeviceCtx {
     /// is pre-mapped as BAR handle 1, so every MMIO/DMA/netif/poller
     /// export works on a DT token exactly as on a PCI token.
     dt: Option<DtCtxInfo>,
+    /// The register window of `dt`, held until the context is torn down.
+    _window: Option<crate::bar::MmioClaim>,
 }
 
 /// What a module DT context remembers about its node: enough to answer
@@ -1514,6 +1542,7 @@ fn install_device_ctx(owner: u64, token: u64, device: BusDevice, cap: Cap<BusDev
         net_rx_frames: 0,
         enabled_bits: 0,
         dt: None,
+        _window: None,
     });
 }
 
@@ -1534,11 +1563,15 @@ pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
     if info.reg_len == 0 || info.reg_len > 16 * 1024 * 1024 {
         return None;
     }
+    let token = info.reg_phys;
+    // A reprobe replaces the old record, which still holds the window.
+    remove_device_ctx(token);
     // SAFETY: the DT node is this driver's exclusive claim (the bus
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window, translated by the caller.
-    let region = unsafe { crate::claim_mmio(info.reg_phys, info.reg_len) }.ok()?;
-    let token = info.reg_phys;
+    let window =
+        unsafe { crate::claim_mmio(info.reg_phys, info.reg_len, info.path.as_str()) }.ok()?;
+    let region = window.region();
     let device = BusDevice {
         addr: BusAddr::Mmio(narf_memory::PhysAddr::new(info.reg_phys)),
         id: crate::device::DeviceId {
@@ -1564,6 +1597,7 @@ pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
     let mut info = info;
     info.reg_virt = region.virt;
     ctx.dt = Some(info);
+    ctx._window = Some(window);
     Some(token)
 }
 

@@ -653,6 +653,8 @@ pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
     // the empty ones.
     let windows: Vec<_> = res.communities.iter().filter(|w| w.mmio_len > 0).collect();
     let mut regs = Vec::with_capacity(soc.communities.len());
+    // Given back when no controller comes of it.
+    let mut claims = Vec::with_capacity(soc.communities.len());
     for c in soc.communities {
         let Some(w) = windows.get(usize::from(c.barno)) else {
             regs.push(None);
@@ -661,8 +663,8 @@ pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
         // SAFETY: firmware-declared MMIO for this GPIO community from the
         // device's `_CRS`, owned by this serialized probe. Device mappings
         // persist for the controller's lifetime.
-        let mapping = match unsafe { narf_bus::claim_mmio(w.mmio_base, w.mmio_len) } {
-            Ok(mapping) => mapping,
+        let claim = match unsafe { narf_bus::claim_mmio(w.mmio_base, w.mmio_len, path) } {
+            Ok(claim) => claim,
             Err(error) => {
                 let _ = writeln!(
                     narf_console::Writer,
@@ -673,8 +675,9 @@ pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
                 continue;
             }
         };
-        // SAFETY: `mapping` covers `mmio_len` bytes of device memory.
-        regs.push(unsafe { probe_regs(mapping.virt, w.mmio_len) });
+        // SAFETY: the claim covers `mmio_len` bytes of device memory.
+        regs.push(unsafe { probe_regs(claim.region().virt, w.mmio_len) });
+        claims.push(claim);
     }
     let live = regs.iter().filter(|r| r.is_some()).count();
     if live == 0 {
@@ -693,6 +696,9 @@ pub fn probe(hid: &str, path: &str, soc: &'static IntelSocDesc) -> usize {
             "  intel-pinctrl: {path}: a GPIO controller is already registered under this name"
         );
         return 0;
+    }
+    for claim in claims {
+        claim.keep();
     }
     ctrl.mask_all();
     let _ = writeln!(

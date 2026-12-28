@@ -591,8 +591,8 @@ fn probe_one(hid: &str, path: &str) -> usize {
     for (idx, c) in res.communities.iter().enumerate() {
         // SAFETY: the range is a memory resource of this device's `_CRS`,
         // and the serialized platform probe is its only owner.
-        let regs = match unsafe { narf_bus::claim_mmio(c.mmio_base, c.mmio_len) } {
-            Ok(regs) => regs,
+        let regs = match unsafe { narf_bus::claim_mmio(c.mmio_base, c.mmio_len, path) } {
+            Ok(claim) => claim.keep(),
             Err(error) => {
                 let _ = writeln!(
                     narf_console::Writer,

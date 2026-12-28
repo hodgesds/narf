@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Who holds which physical register window (Linux `kernel/resource.c`,
+//! the busy regions of `iomem_resource`).
+//!
+//! `ioremap` says how a range may be mapped and [`crate::ioremap_cap`] what
+//! the range is. Neither says whose it is, so without this table two drivers
+//! that firmware points at the same registers both get them.
+//!
+//! - [`reserve`] is `request_mem_region`: one holder per byte, and the
+//!   refusal names the holder. The range is free again when the
+//!   [`Reservation`] drops, which is what makes a failed probe repeatable.
+//! - [`note_bar`] is `pci_request_region`: a function maps its own BAR as
+//!   often as it likes, and nobody else may reserve registers inside it.
+//! - [`note_fixed`] is for the windows the kernel itself runs on (interrupt
+//!   controllers, configuration space), which are never given back.
+//!
+//! The table is storage of the TCB: rows are plain data, in the arena of
+//! [`narf_lib::tcb_arena`], so any protection domain can ask and no driver
+//! owns a row. It grows with the lock released.
+
+use core::fmt;
+
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
+
+/// Longest holder name a row keeps.
+const NAME_LEN: usize = 48;
+
+/// The name of a holder, kept in the row itself. A name that is too long
+/// loses its beginning: the end of a devicetree or ACPI path is the part that
+/// tells two devices apart.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct HolderName {
+    len: u8,
+    bytes: [u8; NAME_LEN],
+}
+
+impl HolderName {
+    pub fn new(name: &str) -> Self {
+        let mut start = name.len().saturating_sub(NAME_LEN);
+        while !name.is_char_boundary(start) {
+            start += 1;
+        }
+        let tail = &name.as_bytes()[start..];
+        let mut bytes = [0; NAME_LEN];
+        bytes[..tail.len()].copy_from_slice(tail);
+        Self {
+            len: tail.len() as u8,
+            bytes,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("<BAD>")
+    }
+}
+
+impl fmt::Debug for HolderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for HolderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a range was not reserved.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReserveError {
+    /// Empty, or past the end of the address space.
+    BadRange,
+    /// Somebody holds part of the range (`-EBUSY`).
+    Busy(HolderName),
+    /// The table could not grow.
+    NoMemory,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    /// One [`Reservation`].
+    Claim,
+    /// BAR `index` of the PCI function `owner`.
+    Bar { owner: u64, index: u8 },
+    /// A window of the kernel's own.
+    Fixed,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Row {
+    id: u64,
+    start: u64,
+    /// One past the last byte.
+    end: u64,
+    kind: Kind,
+    name: HolderName,
+}
+
+#[derive(Debug)]
+struct Table {
+    rows: TcbVec<Row>,
+    next: u64,
+}
+
+impl Table {
+    const fn new() -> Self {
+        Self {
+            rows: TcbVec::new(),
+            next: 0,
+        }
+    }
+
+    /// The first row that keeps `kind` from having `start..end`. Only a
+    /// claim excludes, and is excluded by, everything else. Two BARs do not:
+    /// bus code hands out their addresses, and a function may have left an old
+    /// one behind. Nor do a BAR and a window of the kernel: the configuration
+    /// space below a VMD bridge lies in the BAR of the bridge.
+    fn conflict(&self, start: u64, end: u64, kind: Kind) -> Option<HolderName> {
+        self.rows
+            .iter()
+            .filter(|row| kind == Kind::Claim || row.kind == Kind::Claim)
+            .find(|row| start < row.end && row.start < end)
+            .map(|row| row.name)
+    }
+
+    fn insert(&mut self, start: u64, end: u64, kind: Kind, name: HolderName) -> u64 {
+        self.next += 1;
+        self.rows.push(Row {
+            id: self.next,
+            start,
+            end,
+            kind,
+            name,
+        });
+        self.next
+    }
+}
+
+type Lock = IrqSafeSpinLock<Table>;
+
+static TABLE: Lock = IrqSafeSpinLock::new(Table::new());
+
+/// Run `edit` on the table with room for one more row. The room is made with
+/// the lock released, because growing allocates.
+fn with_room<R>(table: &Lock, edit: impl FnOnce(&mut Table) -> R) -> Result<R, ReserveError> {
+    loop {
+        let wanted = {
+            let mut held = table.lock();
+            let capacity = held.rows.capacity();
+            if held.rows.len() < capacity {
+                return Ok(edit(&mut held));
+            }
+            capacity.saturating_mul(2).max(64)
+        };
+        let mut larger = TcbVec::new();
+        larger
+            .try_reserve_exact(wanted)
+            .map_err(|()| ReserveError::NoMemory)?;
+        {
+            let mut held = table.lock();
+            // Another CPU may have made the room first.
+            if held.rows.capacity() < wanted {
+                larger.append(&mut held.rows);
+                core::mem::swap(&mut held.rows, &mut larger);
+            }
+        }
+        // The old buffer goes back here, after the lock.
+        drop(larger);
+    }
+}
+
+fn range(phys: u64, len: u64) -> Result<(u64, u64), ReserveError> {
+    match phys.checked_add(len) {
+        Some(end) if len != 0 => Ok((phys, end)),
+        _ => Err(ReserveError::BadRange),
+    }
+}
+
+/// The hold of one driver on one range. Dropping it gives the range back.
+#[derive(Debug)]
+#[must_use = "dropping the reservation gives the range back"]
+pub struct Reservation {
+    table: &'static Lock,
+    id: u64,
+}
+
+impl Reservation {
+    /// Hold the range until the kernel stops: for a device that is bound for
+    /// good, whose driver has no unbind.
+    pub fn keep(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.table.lock().rows.retain(|row| row.id != self.id);
+    }
+}
+
+/// Reserve `phys..phys + len` for `holder` alone (`request_mem_region`).
+pub fn reserve(phys: u64, len: u64, holder: &str) -> Result<Reservation, ReserveError> {
+    reserve_in(&TABLE, phys, len, holder)
+}
+
+fn reserve_in(
+    table: &'static Lock,
+    phys: u64,
+    len: u64,
+    holder: &str,
+) -> Result<Reservation, ReserveError> {
+    let (start, end) = range(phys, len)?;
+    let name = HolderName::new(holder);
+    let id = with_room(table, |t| match t.conflict(start, end, Kind::Claim) {
+        Some(other) => Err(ReserveError::Busy(other)),
+        None => Ok(t.insert(start, end, Kind::Claim, name)),
+    })??;
+    Ok(Reservation { table, id })
+}
+
+/// Record that the PCI function `owner` maps its BAR `index` at
+/// `phys..phys + len`. The function may map it again, and a BAR that was
+/// moved replaces its old place. Refused when a driver of another kind
+/// reserved part of it.
+pub fn note_bar(
+    owner: u64,
+    index: u8,
+    phys: u64,
+    len: u64,
+    function: &str,
+) -> Result<(), ReserveError> {
+    note_bar_in(&TABLE, owner, index, phys, len, function)
+}
+
+fn note_bar_in(
+    table: &'static Lock,
+    owner: u64,
+    index: u8,
+    phys: u64,
+    len: u64,
+    function: &str,
+) -> Result<(), ReserveError> {
+    let (start, end) = range(phys, len)?;
+    let name = HolderName::new(function);
+    let kind = Kind::Bar { owner, index };
+    with_room(table, |t| {
+        if let Some(other) = t.conflict(start, end, kind) {
+            return Err(ReserveError::Busy(other));
+        }
+        if let Some(row) = t.rows.iter_mut().find(|row| row.kind == kind) {
+            row.start = start;
+            row.end = end;
+        } else {
+            t.insert(start, end, kind, name);
+        }
+        Ok(())
+    })?
+}
+
+/// The PCI function `owner` left the bus: its BARs decode nothing any more.
+pub fn forget_bars(owner: u64) {
+    forget_bars_in(&TABLE, owner);
+}
+
+fn forget_bars_in(table: &'static Lock, owner: u64) {
+    table
+        .lock()
+        .rows
+        .retain(|row| !matches!(row.kind, Kind::Bar { owner: of, .. } if of == owner));
+}
+
+/// Record a window that the kernel itself runs on, for good. It is in use
+/// whatever the table says, so this never fails. Recording it again changes
+/// nothing.
+pub fn note_fixed(phys: u64, len: u64, name: &str) {
+    note_fixed_in(&TABLE, phys, len, name);
+}
+
+fn note_fixed_in(table: &'static Lock, phys: u64, len: u64, name: &str) {
+    let Ok((start, end)) = range(phys, len) else {
+        return;
+    };
+    let name = HolderName::new(name);
+    let _ = with_room(table, |t| {
+        // The same window again, or more of it (VT-d maps its first page, reads
+        // how long the block is, and maps the whole).
+        let known = t
+            .rows
+            .iter_mut()
+            .find(|row| row.kind == Kind::Fixed && row.start <= start && start < row.end);
+        if let Some(row) = known {
+            row.end = row.end.max(end);
+        } else {
+            t.insert(start, end, Kind::Fixed, name);
+        }
+    });
+}
+
+/// One line of `/proc/iomem`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub start: u64,
+    /// The last byte, as Linux prints it.
+    pub last: u64,
+    pub name: HolderName,
+}
+
+/// Every held range, by address.
+pub fn snapshot() -> alloc::vec::Vec<Region> {
+    snapshot_of(&TABLE)
+}
+
+fn snapshot_of(table: &Lock) -> alloc::vec::Vec<Region> {
+    let mut regions = alloc::vec::Vec::new();
+    loop {
+        let rows = table.lock().rows.len();
+        // Room first, because nothing may allocate under the lock.
+        regions.reserve(rows);
+        let held = table.lock();
+        if held.rows.len() > regions.capacity() {
+            continue;
+        }
+        regions.extend(held.rows.iter().map(|row| Region {
+            start: row.start,
+            last: row.end - 1,
+            name: row.name,
+        }));
+        break;
+    }
+    // Of two that start together the larger comes first.
+    regions.sort_unstable_by_key(|region| (region.start, core::cmp::Reverse(region.last)));
+    regions
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "iomem_tests.rs"]
+mod tests;

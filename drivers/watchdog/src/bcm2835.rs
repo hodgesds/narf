@@ -297,8 +297,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let mmio = unsafe { narf_bus::claim_mmio(dt.reg, dt.reg_size) }
-        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let mmio = unsafe { narf_bus::claim_mmio(dt.reg, dt.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
     // SAFETY: mmio is the exclusively-claimed window above.
     let dev = Arc::new(Bcm2835Watchdog::new(unsafe { RealMmio::new(mmio) }));
     let _ = writeln!(

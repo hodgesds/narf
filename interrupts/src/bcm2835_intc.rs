@@ -331,6 +331,7 @@ fn probe_dt(blob: &'static [u8]) -> bool {
     }) else {
         return false;
     };
+    narf_memory::iomem::note_fixed(reg, size, &path);
     let mut state = State {
         va: mapping.va(),
         children: narf_lib::tcb_arena::TcbVec::new(),

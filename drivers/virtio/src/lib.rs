@@ -239,6 +239,9 @@ pub struct VirtioMmioDevice {
     device_id: u32,
     vendor_id: u32,
     version: u32,
+    /// The window is this transport's until it drops. `None` for registers
+    /// that [`Self::probe_raw`] was handed.
+    _window: Option<narf_bus::MmioClaim>,
 }
 
 impl VirtioMmioDevice {
@@ -293,11 +296,13 @@ impl VirtioMmioDevice {
         // own description of the device, and we own it while mapped.
         // `ioremap` handles the sub-page length (a virtio-mmio window is 0x200
         // bytes) and `va()` gives back the window's first byte.
-        let mapping =
-            unsafe { narf_bus::claim_mmio(base.raw(), len) }.map_err(|_| ProbeError::MapFailed)?;
-        // SAFETY: `va()` is a live register window, which is exactly
+        let window = unsafe { narf_bus::claim_mmio(base.raw(), len, "virtio-mmio") }
+            .map_err(|_| ProbeError::MapFailed)?;
+        // SAFETY: the claim is a live register window, which is exactly
         // probe_raw's requirement.
-        unsafe { Self::probe_raw(mapping.virt) }
+        let mut device = unsafe { Self::probe_raw(window.region().virt) }?;
+        device._window = Some(window);
+        Ok(device)
     }
 
     /// Probe a virtio-mmio transport at a raw physical/identity-mapped base.
@@ -345,6 +350,7 @@ impl VirtioMmioDevice {
                 device_id,
                 vendor_id,
                 version,
+                _window: None,
             })
         }
     }

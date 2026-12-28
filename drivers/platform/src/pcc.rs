@@ -225,18 +225,16 @@ fn reg_bytes(gas: &PccGas) -> Option<usize> {
 
 /// Map a range the PCCT names: `acpi_os_ioremap`. It is device registers or
 /// memory the firmware kept, which may be ACPI RAM; a table that names
-/// memory the kernel uses is refused.
+/// memory the kernel uses is refused. Nothing is reserved, as in Linux:
+/// subspaces may share a doorbell register, each writing its own bits, and
+/// [`CHANNELS`] is what gives a subspace one user.
 ///
 /// # Safety
 /// The PCCT gives `phys..phys + len` to this subspace.
-unsafe fn map_pcct(phys: u64, len: u64) -> Option<narf_memory::ioremap::IoMapping> {
+unsafe fn map_pcct(phys: u64, len: u64) -> Option<u64> {
     // SAFETY: forwarded.
-    let window = unsafe { narf_memory::ioremap_cap::claim_firmware_window(phys, len) }.ok()?;
-    // SAFETY: claimed above.
-    unsafe {
-        narf_memory::ioremap::ioremap_window(&window, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .ok()
+    let region = unsafe { narf_bus::map_firmware_shared(phys, len) }.ok()?;
+    Some(region.virt)
 }
 
 impl MappedIo {
@@ -267,14 +265,14 @@ impl MappedIo {
                     // this subspace.
                     let m = unsafe { map_pcct(gas.address, len as u64) }
                         .ok_or(PccError::Unsupported)?;
-                    regs.push((gas.address, m.va()));
+                    regs.push((gas.address, m));
                 }
                 GAS_SYSTEM_IO if cfg!(target_arch = "x86_64") && len <= 4 => {}
                 _ => return Err(PccError::Unsupported),
             }
         }
         Ok(Self {
-            shmem: shmem.va(),
+            shmem,
             shmem_len: sub.shmem_length as usize,
             regs,
         })

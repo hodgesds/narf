@@ -138,8 +138,8 @@ fn probe_one(path: &str) -> Option<()> {
     }
     // SAFETY: the range is this device's `_CRS` memory resource, and the
     // serialized platform probe is its only owner.
-    let regs = match unsafe { narf_bus::claim_mmio(base, len) } {
-        Ok(regs) => regs,
+    let claim = match unsafe { narf_bus::claim_mmio(base, len, path) } {
+        Ok(claim) => claim,
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -148,6 +148,8 @@ fn probe_one(path: &str) -> Option<()> {
             return None;
         }
     };
+
+    let regs = claim.region();
 
     // IRQ routing.
     let irq_vec = gsi.and_then(try_route_gsi);
@@ -164,6 +166,7 @@ fn probe_one(path: &str) -> Option<()> {
         return None;
     }
 
+    claim.keep();
     let utype = drv.uart.lock().uart_type;
     let _ = writeln!(
         narf_console::Writer,

@@ -29,7 +29,9 @@
 
 use core::sync::atomic::Ordering;
 
+use narf_memory::iomem::{self, HolderName, Reservation, ReserveError};
 use narf_memory::ioremap::MmioAttrs;
+use narf_memory::ioremap_cap::{MmioClaimError, MmioWindow};
 use narf_memory::PhysAddr;
 
 use crate::device::{BusDevice, BusKind};
@@ -76,6 +78,9 @@ pub enum BarError {
     Unimplemented,
     /// Kernel mapping failed, including a conflicting memory attribute.
     MappingFailed,
+    /// Another driver holds part of the window (`-EBUSY` of
+    /// `devm_request_mem_region`): the one named here.
+    Busy(HolderName),
     /// Command decoding could not be disabled/restored, or a BAR did not
     /// restore. A failed BAR restoration leaves decoding disabled.
     ConfigFailed,
@@ -108,7 +113,7 @@ mod probe_tests;
 #[path = "bar_fixture.rs"]
 mod fixture;
 #[cfg(feature = "test-ram-bars")]
-pub use fixture::{TestRamBars, __test_ram_bars};
+pub use fixture::{__test_ram_bars, TestRamBars};
 
 trait Config {
     fn read16(&mut self, offset: u64) -> u16;
@@ -324,7 +329,7 @@ pub unsafe fn map_bar(device: &BusDevice, idx: u8) -> Result<MmioRegion, BarErro
         _ => MmioAttrs::Device,
     };
     // SAFETY: the caller owns this decoded BAR and its config space.
-    unsafe { map_decoded_bar(bar, attrs) }
+    unsafe { map_decoded_bar(device, bar, attrs) }
 }
 
 /// Map a BAR containing control registers with Device attributes.
@@ -342,7 +347,7 @@ pub unsafe fn map_bar_control(device: &BusDevice, idx: u8) -> Result<MmioRegion,
     let bar = unsafe { read_bar(device, idx)? };
     check_vmd_aperture(device, &bar)?;
     // SAFETY: this decoded BAR belongs to the caller's device.
-    unsafe { map_decoded_bar(bar, MmioAttrs::Device) }
+    unsafe { map_decoded_bar(device, bar, MmioAttrs::Device) }
 }
 
 /// VMD aperture gate (issue #933 item 3): a child behind a VMD
@@ -369,7 +374,11 @@ fn check_vmd_aperture(device: &BusDevice, bar: &Bar) -> Result<(), BarError> {
 }
 
 /// Install one typed mapping for a decoded, exclusively owned device BAR.
-unsafe fn map_decoded_bar(bar: Bar, attrs: MmioAttrs) -> Result<MmioRegion, BarError> {
+unsafe fn map_decoded_bar(
+    device: &BusDevice,
+    bar: Bar,
+    attrs: MmioAttrs,
+) -> Result<MmioRegion, BarError> {
     if matches!(bar.kind, BarKind::Io) {
         // I/O-port BARs aren't MMIO; callers wanting them go through
         // `read_bar` and use `outb/inb` directly.
@@ -384,59 +393,197 @@ unsafe fn map_decoded_bar(bar: Bar, attrs: MmioAttrs) -> Result<MmioRegion, BarE
     if let Some(region) = fixture::region(&bar) {
         return Ok(region);
     }
+    // The BAR is this function's (`pci_request_region`): no driver of a
+    // described window has registers inside it, and none gets them now.
+    if let BusKind::Pcie { addr, .. } = device.kind {
+        iomem::note_bar(
+            bar_owner(addr),
+            bar.idx,
+            phys,
+            bar.size,
+            &crate::pci_cfg::pci_name(addr),
+        )
+        .map_err(|error| reserve_error(phys, bar.size, &crate::pci_cfg::pci_name(addr), error))?;
+    }
     // Capability-scoped mapping (#4016): claim the BAR window first,
-    // which refuses a BAR decoding over System RAM — a firmware/
+    // which refuses a BAR decoding over System RAM: a firmware/
     // device-derived address must not become a writable RAM alias. A BAR
     // base is naturally aligned to its size (>= 16 bytes) but not
     // necessarily to a page; the mapping rounds out to whole pages and
     // `va()` gives the first byte.
     // SAFETY: `device` ownership is the caller's contract (see fn safety).
-    unsafe { claim_window(bar.phys, bar.size, bar.kind, attrs) }
+    let window = unsafe { narf_memory::ioremap_cap::claim_device_window(phys, bar.size) };
+    // SAFETY: as above.
+    unsafe { map_window(window, bar.kind, attrs) }
+}
+
+/// The key of a function's BARs in the table of held ranges.
+fn bar_owner(addr: crate::PcieAddr) -> u64 {
+    (u64::from(addr.segment) << 16)
+        | (u64::from(addr.bus) << 8)
+        | (u64::from(addr.device) << 3)
+        | u64::from(addr.function)
+}
+
+/// The function at `addr` left the bus, and its BARs with it.
+pub(crate) fn forget_bars(addr: crate::BusAddr) {
+    if let crate::BusAddr::Pcie(addr) = addr {
+        iomem::forget_bars(bar_owner(addr));
+    }
+}
+
+/// The error of a refused reservation. A conflict is printed as well
+/// (`can't request region for resource`), because the probe above usually
+/// passes on only that the device is bad.
+fn reserve_error(phys: u64, len: u64, name: &str, error: ReserveError) -> BarError {
+    match error {
+        ReserveError::BadRange => BarError::Unimplemented,
+        ReserveError::Busy(holder) => {
+            crate::driver_match::claim_refused(name, phys, len, holder);
+            BarError::Busy(holder)
+        }
+        ReserveError::NoMemory => BarError::MappingFailed,
+    }
+}
+
+fn reserve(phys: u64, len: u64, holder: &str) -> Result<Reservation, BarError> {
+    iomem::reserve(phys, len, holder).map_err(|error| reserve_error(phys, len, holder, error))
+}
+
+/// A register window that one driver holds, and its mapping.
+///
+/// While the claim lives, no other driver gets any byte of the range
+/// (`devm_ioremap_resource`). A probe that fails lets it drop, and the
+/// range is free for the next driver or the next attempt. A driver that has
+/// bound its device keeps the claim with the device, or calls
+/// [`MmioClaim::keep`] when it never unbinds. The mapping itself stays in the
+/// cache of `ioremap` either way, so a region read from a claim that dropped
+/// still points at the registers, but they are no longer this driver's to
+/// use.
+#[derive(Debug)]
+#[must_use = "dropping the claim gives the register window back"]
+pub struct MmioClaim {
+    region: MmioRegion,
+    reservation: Reservation,
+}
+
+impl MmioClaim {
+    /// The mapped window, for as long as the claim is held.
+    pub fn region(&self) -> MmioRegion {
+        self.region
+    }
+
+    /// Hold the window until the kernel stops.
+    pub fn keep(self) -> MmioRegion {
+        self.reservation.keep();
+        self.region
+    }
 }
 
 /// Claim a register window firmware describes — a devicetree `reg`, an
 /// ACPI `_CRS` memory range, a chipset base read from configuration
 /// space — and map it as Device memory: the platform-device counterpart
 /// of [`map_bar_control`] (Linux `devm_platform_ioremap_resource`).
+/// `holder` names the device, for the driver that comes second and for
+/// `/proc/iomem`.
 ///
 /// The address in the description is physical, and the kernel maps no
 /// MMIO at its physical address, so a driver keeps the returned region
 /// and never the address. Like a BAR, the window is refused when it is
 /// empty, wraps, or covers System RAM: firmware naming RAM as a device
-/// must not hand a driver a writable alias of it.
+/// must not hand a driver a writable alias of it. It is refused as
+/// [`BarError::Busy`] when another driver holds part of it.
 ///
 /// # Safety
 /// The caller must own the device `phys..phys + len` belongs to, for as
 /// long as it uses the region. The mapping is cache-owned and persists.
-pub unsafe fn claim_mmio(phys: u64, len: u64) -> Result<MmioRegion, BarError> {
-    if len == 0 {
-        return Err(BarError::Unimplemented);
-    }
-    let kind = BarKind::Mmio64 {
-        prefetchable: false,
-    };
+pub unsafe fn claim_mmio(phys: u64, len: u64, holder: &str) -> Result<MmioClaim, BarError> {
+    let reservation = reserve(phys, len, holder)?;
     // SAFETY: forwarded ownership of the described device window.
-    unsafe { claim_window(PhysAddr::new(phys), len, kind, MmioAttrs::Device) }
+    let region = unsafe { map_mmio_shared(phys, len) }?;
+    Ok(MmioClaim {
+        region,
+        reservation,
+    })
 }
 
+/// Map registers that are part of a range somebody else holds, or that
+/// several drivers use, without reserving them (Linux `devm_ioremap`). It
+/// refuses the same addresses as [`claim_mmio`], but neither asks who holds
+/// the range nor keeps anybody out.
+///
+/// This is for a window that more than one driver has to reach: registers in
+/// a function's own BAR, a mailbox that two drivers of one chipset share, a
+/// block of which each driver uses its own registers. Say at the call which
+/// of these it is.
+///
+/// # Safety
+/// As [`claim_mmio`], except that others may use the range. The caller must
+/// touch only registers that are its own, or that it and the others may use
+/// at the same time.
+pub unsafe fn map_mmio_shared(phys: u64, len: u64) -> Result<MmioRegion, BarError> {
+    // SAFETY: ownership of the window is the caller's contract; the claim
+    // itself checks what the range is.
+    let window = unsafe { narf_memory::ioremap_cap::claim_device_window(phys, len) };
+    // SAFETY: as above.
+    unsafe { map_window(window, DESCRIBED, MmioAttrs::Device) }
+}
+
+/// [`claim_mmio`] for a window that may lie in memory the firmware kept back,
+/// such as the shared memory of a PCC channel or the control area of a
+/// firmware TPM: ACPI memory is accepted, and memory the kernel uses is
+/// refused ([`narf_memory::ioremap_cap::claim_firmware_window`]).
+///
+/// # Safety
+/// As [`claim_mmio`].
+pub unsafe fn claim_firmware(phys: u64, len: u64, holder: &str) -> Result<MmioClaim, BarError> {
+    let reservation = reserve(phys, len, holder)?;
+    // SAFETY: forwarded.
+    let region = unsafe { map_firmware_shared(phys, len) }?;
+    Ok(MmioClaim {
+        region,
+        reservation,
+    })
+}
+
+/// [`map_mmio_shared`] for a window that may lie in memory the firmware kept
+/// back (Linux `acpi_os_ioremap`).
+///
+/// # Safety
+/// As [`map_mmio_shared`].
+pub unsafe fn map_firmware_shared(phys: u64, len: u64) -> Result<MmioRegion, BarError> {
+    // SAFETY: as for `map_mmio_shared`.
+    let window = unsafe { narf_memory::ioremap_cap::claim_firmware_window(phys, len) };
+    // SAFETY: as above.
+    unsafe { map_window(window, DESCRIBED, MmioAttrs::Device) }
+}
+
+/// The kind of a window that is described and not decoded by a BAR.
+const DESCRIBED: BarKind = BarKind::Mmio64 {
+    prefetchable: false,
+};
+
 /// The one place a device-described physical range becomes a region.
-unsafe fn claim_window(
-    phys: PhysAddr,
-    len: u64,
+///
+/// # Safety
+/// The caller must own the window, or share it as [`map_mmio_shared`] says.
+unsafe fn map_window(
+    window: Result<MmioWindow, MmioClaimError>,
     kind: BarKind,
     attrs: MmioAttrs,
 ) -> Result<MmioRegion, BarError> {
-    // SAFETY: ownership of the window is the caller's contract; the claim
-    // itself checks what the range is.
-    let window = unsafe { narf_memory::ioremap_cap::claim_device_window(phys.raw(), len) }
-        .map_err(|_| BarError::MappingFailed)?;
-    // SAFETY: the claim above verified the window is device MMIO.
+    let window = window.map_err(|error| match error {
+        MmioClaimError::BadLen => BarError::Unimplemented,
+        MmioClaimError::SystemRam => BarError::MappingFailed,
+    })?;
+    // SAFETY: the claim that made `window` checked what the range is, and
+    // whose it is is the caller's contract.
     let mapping = unsafe { narf_memory::ioremap::ioremap_window(&window, attrs) }
         .map_err(|_| BarError::MappingFailed)?;
     Ok(MmioRegion {
-        phys,
+        phys: PhysAddr::new(window.phys()),
         virt: mapping.va(),
-        len,
+        len: window.len(),
         kind,
     })
 }

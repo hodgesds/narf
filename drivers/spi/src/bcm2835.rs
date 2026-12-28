@@ -478,8 +478,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
-        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
     // SAFETY: region.virt is the live mapping just made; the
     // mapping is cache-owned and outlives the registered bus.
     let regs = unsafe { MmioRegs::new(region.virt) };

@@ -465,9 +465,10 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
     }
     // SAFETY: the window is the PL031's `reg` as the devicetree describes
     // it; this probe is its only user.
-    let map = unsafe { narf_bus::claim_mmio(node.base, node.size) }.map_err(|_| ProbeError::Map)?;
+    let claim = unsafe { narf_bus::claim_mmio(node.base, node.size, &node.bus_id) }
+        .map_err(|_| ProbeError::Map)?;
     let io = Box::new(Mmio {
-        va: map.virt as usize,
+        va: claim.region().virt as usize,
     });
     let periphid = node
         .periphid
@@ -506,6 +507,7 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
         *BOUND.lock() = None;
         return Err(ProbeError::Irq(e.errno()));
     }
+    claim.keep();
     dev.vector
         .store(u16::from(line.vector()) + 1, Ordering::Release);
     // `devm_pm_set_wake_irq` on a wakeup-enabled device.

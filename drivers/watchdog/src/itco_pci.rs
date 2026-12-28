@@ -8,7 +8,7 @@
 
 //! Which chipset the TCO timer sits in, and so where its NO_REBOOT bit is.
 
-use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
+use narf_bus::{BusDevice, BusDeviceCap, MmioClaim};
 use narf_capabilities::{Cap, Write};
 
 use crate::itco::NoReboot;
@@ -94,12 +94,12 @@ pub(crate) fn no_reboot() -> Option<NoReboot> {
         .find_map(|d| Some((version(d.id.vendor, d.id.device)?, d)))
         .and_then(|(v, d)| match v {
             Version::V6 => Some(NoReboot::Control),
-            Version::V2 => gcs(d).map(NoReboot::Gcs),
+            Version::V2 => gcs(d).map(|claim| NoReboot::Gcs(claim.region(), Some(claim))),
         })
 }
 
 /// `lpc_ich_init_wdt`, the version 2 part.
-fn gcs(lpc: &BusDevice) -> Option<MmioRegion> {
+fn gcs(lpc: &BusDevice) -> Option<MmioClaim> {
     let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
         .expect("creator-gated mint (#1538)");
     let rcba = narf_bus::pci::read_config32(&cap, lpc, RCBA).ok()?;
@@ -109,5 +109,5 @@ fn gcs(lpc: &BusDevice) -> Option<MmioRegion> {
     let phys = u64::from(rcba & 0xFFFF_C000) + GCS;
     // SAFETY: the chipset decodes its own registers here while the enable
     // bit is set; nothing else in the kernel writes GCS.
-    unsafe { narf_bus::claim_mmio(phys, 4) }.ok()
+    unsafe { narf_bus::claim_mmio(phys, 4, "iTCO_wdt") }.ok()
 }

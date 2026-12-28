@@ -666,8 +666,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // extends the mapping to the BCM2711 pull registers the DT
     // size (0xb4) stops short of, as Linux's page-rounded mapping
     // does.
-    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size.max(REG_WINDOW)) }
-        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size.max(REG_WINDOW), path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
     // SAFETY: region.virt is the live mapping just made, of at
     // least REG_WINDOW bytes; it is leaked into the registered
     // mapping is cache-owned and outlives the registered

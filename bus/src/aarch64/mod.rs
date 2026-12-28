@@ -438,7 +438,9 @@ unsafe fn probe_virtio_mmio(base_addr: u64, len: u64) -> Option<BusDevice> {
     // A transport slot is 0x200 bytes; `ioremap` rounds sub-page requests up
     // and caches by range, so the 32 slots sharing a page share one mapping.
     // SAFETY: a virtio-mmio window the machine describes; ours while mapped.
-    let regs = unsafe { crate::claim_mmio(base_addr, len) }.ok()?;
+    // Not claimed: this only reads who is there, before the transport driver
+    // claims the slot and again whenever the machine is enumerated anew.
+    let regs = unsafe { crate::map_mmio_shared(base_addr, len) }.ok()?;
     if !regs.contains(VIRTIO_MMIO_DEVICE_ID, 4) {
         return None;
     }

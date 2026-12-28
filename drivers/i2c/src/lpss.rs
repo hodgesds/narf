@@ -747,8 +747,8 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     }
     // SAFETY: this serial platform probe owns the controller's CRS window;
     // the mapping covers every driver register and remains cache-owned.
-    let mapping = match unsafe { narf_bus::claim_mmio(res.mmio_base, res.mmio_len) } {
-        Ok(mapping) => mapping,
+    let claim = match unsafe { narf_bus::claim_mmio(res.mmio_base, res.mmio_len, path) } {
+        Ok(claim) => claim,
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -757,6 +757,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
             return None;
         }
     };
+    let mapping = claim.region();
 
     let irq_vec = res.gsi.and_then(|gsi| try_route_irq(gsi, res.irq_flags));
 
@@ -799,6 +800,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     // i2c_dw_probe: `adap->dev.parent = dev->dev`, the controller's
     // platform device.
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
+    claim.keep();
     let driver = Arc::new(driver);
     let registered = crate::registry::register_unique(driver.clone());
     let _ = writeln!(

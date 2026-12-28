@@ -1011,8 +1011,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let mmio = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size) }
+    let claim = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let mmio = claim.region();
     // SAFETY: boot reserved every enabled shared-dma-pool in this DTB.
     let dma = unsafe { narf_bus::dma::platform_from_dt(blob, path, GENET_DMA_MASK) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
@@ -1031,6 +1032,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    claim.keep();
     *PHY_SUPPLY.lock() = phy_rail;
     // Publish the register window for the hard-IRQ handler
     // before binding: the handler services INTRL2 through it,
