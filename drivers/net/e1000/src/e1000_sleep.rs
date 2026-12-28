@@ -33,6 +33,7 @@ const REG_FEXTNVM6: u64 = 0x00010;
 const REG_FEXTNVM5: u64 = 0x00014;
 const REG_CTRL_EXT: u64 = 0x00018;
 const REG_FEXTNVM: u64 = 0x00028;
+const REG_KMRNCTRLSTA: u64 = 0x00034;
 const REG_FEXTNVM3: u64 = 0x0003C;
 const REG_FEXTNVM7: u64 = 0x000E4;
 const REG_LEDCTL: u64 = 0x00E00;
@@ -46,9 +47,9 @@ const PACKET_BUFFER_POINTERS: [u64; 10] = [
 const REG_KABGTXD: u64 = 0x03004;
 const REG_MTA: u64 = 0x05200;
 const REG_RAL: u64 = 0x05400;
-const REG_WUC: u64 = 0x05800;
-const REG_WUFC: u64 = 0x05808;
-const REG_WUS: u64 = 0x05810;
+pub(super) const REG_WUC: u64 = 0x05800;
+pub(super) const REG_WUFC: u64 = 0x05808;
+pub(super) const REG_WUS: u64 = 0x05810;
 const REG_MANC: u64 = 0x05820;
 const REG_H2ME: u64 = 0x05B50;
 const REG_EXFWSM: u64 = 0x05B58;
@@ -56,6 +57,9 @@ const REG_FEXTNVM8: u64 = 0x05BB0;
 const REG_FEXTNVM9: u64 = 0x05BB4;
 const REG_FEXTNVM12: u64 = 0x05BC0;
 
+const CTRL_SPD_100: u32 = 0x0000_0100;
+const CTRL_SPD_1000: u32 = 0x0000_0200;
+const CTRL_FRCSPD: u32 = 0x0000_0800;
 const CTRL_LANPHYPC_OVERRIDE: u32 = 0x0001_0000;
 const CTRL_LANPHYPC_VALUE: u32 = 0x0002_0000;
 const CTRL_ADVD3WUC: u32 = 0x0010_0000;
@@ -66,6 +70,7 @@ const STATUS_PHYRA: u32 = 0x0000_0400;
 const CTRL_EXT_LPCD: u32 = 0x0000_0004;
 const CTRL_EXT_DPG_EN: u32 = 0x0000_0008;
 const CTRL_EXT_FORCE_SMBUS: u32 = 0x0000_0800;
+const CTRL_EXT_SPD_BYPS: u32 = 0x0000_8000;
 const CTRL_EXT_DMA_DYN_CLK_EN: u32 = 0x0008_0000;
 const EXTCNF_GATE_PHY_CFG: u32 = 0x0000_0080;
 const PHY_CTRL_D0A_LPLU: u32 = 0x0000_0002;
@@ -79,6 +84,10 @@ const FEXTNVM6_REQ_PLL_CLK: u32 = 0x0000_0100;
 const FEXTNVM7_DISABLE_SMB_PERST: u32 = 0x0000_0020;
 const FEXTNVM12_PHYPD_CTRL_MASK: u32 = 0x00C0_0000;
 const FEXTNVM12_PHYPD_CTRL_P1: u32 = 0x0080_0000;
+const KMRNCTRLSTA_OFFSET_SHIFT: u32 = 16;
+const KMRNCTRLSTA_REN: u32 = 0x0020_0000;
+const KMRNCTRLSTA_K1_CONFIG: u32 = 0x7;
+const KMRNCTRLSTA_K1_ENABLE: u16 = 0x0002;
 const KABGTXD_BGSQLBIAS: u32 = 0x0005_0000;
 const FWSM_RSPCIPHY: u32 = 0x0000_0040;
 const FWSM_ULP_CFG_DONE: u32 = 0x0000_0400;
@@ -271,6 +280,27 @@ impl Part {
     }
 }
 
+/// `disable_k1_list`: the machines on which K1, the idle state of the link
+/// between the MAC and the PHY, loses packets. The vendor, and what the
+/// product name or the product version contains.
+const K1_OFF_NAMES: [(&str, &str); 1] = [("Dell Inc.", "Dell Pro 16 Plus PB16250")];
+const K1_OFF_VERSIONS: [(&str, &str); 1] = [("LENOVO", "ThinkPad P14s Gen 5")];
+
+/// Whether K1 stays off for the part `did` in the machine `system`.
+pub fn k1_stays_off(did: u16, system: &narf_firmware_smbios::SmbiosSystem) -> bool {
+    // `DMI_MATCH` looks for a part of the string.
+    fn contains(text: &[u8], part: &str) -> bool {
+        text.windows(part.len()).any(|w| w == part.as_bytes())
+    }
+    let listed = |list: &[(&str, &str)], text: &[u8]| {
+        list.iter()
+            .any(|(vendor, part)| contains(&system.manufacturer, vendor) && contains(text, part))
+    };
+    matches!(Part::of(did), Some(Part::Pch(pch)) if pch >= Pch::Mtp)
+        && (listed(&K1_OFF_NAMES, &system.product_name)
+            || listed(&K1_OFF_VERSIONS, &system.version))
+}
+
 /// The register file, so that a test can put a model in its place.
 pub trait Regs {
     fn read32(&self, offset: u64) -> u32;
@@ -315,6 +345,8 @@ pub struct Nic<R: Regs> {
     did: u16,
     /// `phy->id` with the revision, as probe read it; 0 when it could not.
     phy_id: u32,
+    /// `FLAG2_DISABLE_K1`.
+    k1_off: bool,
     /// `phy->retry_enabled`.
     retry: Cell<bool>,
 }
@@ -327,8 +359,15 @@ impl<R: Regs> Nic<R> {
             part: Part::of(did)?,
             did,
             phy_id,
+            k1_off: false,
             retry: Cell::new(true),
         })
+    }
+
+    /// Keep K1 off, see [`k1_stays_off`].
+    pub fn without_k1(mut self, k1_off: bool) -> Self {
+        self.k1_off = k1_off;
+        self
     }
 
     fn pch(&self) -> Option<Pch> {
@@ -1144,7 +1183,43 @@ impl<R: Regs> Nic<R> {
             FEXTNVM12_PHYPD_CTRL_P1,
         );
         self.msleep(1);
+        if self.k1_off {
+            self.disable_k1();
+            return Ok(());
+        }
         self.phy_update(PHY_TIMEOUTS, TIMEOUTS_K1_EXIT_TO_MASK, 0xF00)
+    }
+
+    /// `e1000_configure_k1_ich8lan` with K1 off, by the owner of the PHY.
+    fn disable_k1(&self) {
+        let offset = KMRNCTRLSTA_K1_CONFIG << KMRNCTRLSTA_OFFSET_SHIFT;
+        self.regs.write32(REG_KMRNCTRLSTA, offset | KMRNCTRLSTA_REN);
+        let _ = self.regs.read32(REG_STATUS);
+        self.regs.delay_us(2);
+        let config = self.regs.read32(REG_KMRNCTRLSTA) as u16 & !KMRNCTRLSTA_K1_ENABLE;
+        self.regs
+            .write32(REG_KMRNCTRLSTA, offset | u32::from(config));
+        let _ = self.regs.read32(REG_STATUS);
+        self.regs.delay_us(2 + 20);
+        // The MAC takes the setting when its speed changes: force one for a
+        // moment.
+        let ctrl_ext = self.regs.read32(REG_CTRL_EXT);
+        let ctrl = self.regs.read32(REG_CTRL);
+        let forced = ctrl & !(CTRL_SPD_1000 | CTRL_SPD_100) | CTRL_FRCSPD;
+        for (ctrl, ctrl_ext) in [(forced, ctrl_ext | CTRL_EXT_SPD_BYPS), (ctrl, ctrl_ext)] {
+            self.regs.write32(REG_CTRL, ctrl);
+            self.regs.write32(REG_CTRL_EXT, ctrl_ext);
+            let _ = self.regs.read32(REG_STATUS);
+            self.regs.delay_us(20);
+        }
+    }
+
+    /// The K1 step of `e1000_init_hw_ich8lan`, after every reset of the MAC.
+    /// The parts before the Meteor Lake have none.
+    pub fn init_k1(&self) {
+        if self.is_pch_from(Pch::Mtp) {
+            let _ = self.owned(|| self.reconfigure_k1());
+        }
     }
 
     /// `e1000_init_phy_workarounds_pchlan`: whatever state the sleep left the
@@ -1305,7 +1380,7 @@ impl<R: Regs> Nic<R> {
             self.update(REG_CTRL_EXT, CTRL_EXT_DPG_EN, 0);
         }
         // The first step of `e1000_init_hw_ich8lan` that a sleep undoes.
-        let _ = self.owned(|| self.reconfigure_k1());
+        self.init_k1();
         true
     }
 }
@@ -1331,6 +1406,9 @@ mod tests {
         nvm: BTreeMap<u32, u16>,
         flash_done: bool,
         phy_resets: usize,
+        /// `KMRNCTRLSTA_K1_CONFIG`, and whether the MAC has taken it.
+        k1: u16,
+        k1_taken: bool,
     }
 
     #[derive(Default)]
@@ -1395,6 +1473,9 @@ mod tests {
             if value & CTRL_RST != 0 {
                 self.mac.insert(REG_EXTCNF_CTRL, 0);
                 self.mac.insert(REG_PHY_CTRL, 0);
+                // K1 is on after a reset.
+                self.k1 = KMRNCTRLSTA_K1_ENABLE;
+                self.k1_taken = false;
             }
             self.mac
                 .insert(REG_CTRL, value & !(CTRL_RST | CTRL_PHY_RST));
@@ -1430,6 +1511,22 @@ mod tests {
                     state.mac.insert(REG_MDIC, word);
                 }
                 REG_CTRL => state.ctrl(value),
+                REG_KMRNCTRLSTA => {
+                    // The model has one register behind this window.
+                    if value & KMRNCTRLSTA_REN == 0 {
+                        state.k1 = value as u16;
+                        state.k1_taken = false;
+                    }
+                    let word = value & !0xFFFF | u32::from(state.k1);
+                    state.mac.insert(offset, word);
+                }
+                REG_CTRL_EXT => {
+                    let forced = state.mac(REG_CTRL) & CTRL_FRCSPD != 0;
+                    if forced && value & CTRL_EXT_SPD_BYPS != 0 {
+                        state.k1_taken = true;
+                    }
+                    state.mac.insert(offset, value);
+                }
                 _ if offset == FLASH_BASE_ADDR + FLASH_HSFSTS => {
                     if value & u32::from(HSFSTS_DONE) != 0 {
                         state.flash_done = false;
@@ -1609,6 +1706,66 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/e1000", smoke_e1000e_phy_wakes_from_ulp);
+
+    /// `disable_k1_list` and `e1000_configure_k1_ich8lan`: the machines of the
+    /// list, and K1 off again after every reset.
+    fn smoke_e1000e_k1_stays_off() -> TestResult {
+        let machine = |vendor: &str, name: &str, version: &str| {
+            let mut system = narf_firmware_smbios::SmbiosSystem::ZERO;
+            system.manufacturer[..vendor.len()].copy_from_slice(vendor.as_bytes());
+            system.product_name[..name.len()].copy_from_slice(name.as_bytes());
+            system.version[..version.len()].copy_from_slice(version.as_bytes());
+            system
+        };
+        let dell = machine("Dell Inc.", "Dell Pro 16 Plus PB16250", "");
+        let lenovo = machine("LENOVO", "21ME", "ThinkPad P14s Gen 5 Intel");
+        for (did, system, off) in [
+            (E1000E_DEV_I219LM18, &dell, true),
+            (E1000E_DEV_I219LM18, &lenovo, true),
+            // Older than the Meteor Lake.
+            (E1000E_DEV_I219LM16, &dell, false),
+            (
+                E1000E_DEV_I219LM18,
+                &machine("LENOVO", "ThinkPad P14s Gen 5", ""),
+                false,
+            ),
+            (
+                E1000E_DEV_I219LM18,
+                &machine("Dell Inc.", "Latitude", ""),
+                false,
+            ),
+        ] {
+            if k1_stays_off(did, system) != off {
+                return TestResult::Fail("the wrong machines keep K1 off");
+            }
+        }
+        for off in [true, false] {
+            let bars = model(0);
+            let Some(nic) = Nic::new(&bars, E1000E_DEV_I219LM18, PHY_ID) else {
+                return TestResult::Fail("the I219 is not a PCH part");
+            };
+            let nic = nic.without_k1(off);
+            if !nic.reset() {
+                return TestResult::Fail("the model did not come out of its reset");
+            }
+            let state = bars.0.borrow();
+            if (state.k1 & KMRNCTRLSTA_K1_ENABLE == 0) != off || state.k1_taken != off {
+                return TestResult::Fail("K1 is not as the machine needs it");
+            }
+            if state.mac(REG_CTRL) & CTRL_FRCSPD != 0
+                || state.mac(REG_CTRL_EXT) & CTRL_EXT_SPD_BYPS != 0
+            {
+                return TestResult::Fail("the forced speed stayed");
+            }
+            if state.mac(REG_FEXTNVM12) & FEXTNVM12_PHYPD_CTRL_MASK != FEXTNVM12_PHYPD_CTRL_P1
+                || (state.phy((1, 770, 21)) == 0xF00) == off
+            {
+                return TestResult::Fail("the K1 power state or its timeout is wrong");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/e1000", smoke_e1000e_k1_stays_off);
 
     /// `e1000_sw_lcd_config_ich8lan`: after a reset the PHY gets the settings
     /// from the valid bank of the NVM.

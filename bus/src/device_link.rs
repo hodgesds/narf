@@ -201,10 +201,15 @@ fn is_pci_ancestor(devices: &[BusDevice], ancestor: BusAddr, addr: BusAddr) -> b
     false
 }
 
-/// The PCI bridge above `addr` among `devices` (`pci_upstream_bridge`).
+/// The PCI bridge above `addr` among `devices` (`pci_upstream_bridge`). For a
+/// function on the root bus of a VMD domain it is the VMD function, which is the
+/// parent of that bus.
 pub fn pci_parent_in(devices: &[BusDevice], addr: BusAddr) -> Option<BusAddr> {
     let device = devices.iter().find(|d| d.addr == addr)?;
-    crate::pci::upstream_bridge(device).map(|b| b.addr)
+    match crate::pci::upstream_bridge(device) {
+        Some(bridge) => Some(bridge.addr),
+        None => crate::vmd_domain::domain_for_device(device).map(|d| d.bridge),
+    }
 }
 
 // ── PCI final fixups (drivers/pci/quirks.c) ──────────────────────────

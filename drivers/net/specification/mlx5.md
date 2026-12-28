@@ -635,6 +635,23 @@ logged and skipped. On a failed required command or a timeout the
 16-dword health buffer is read once and printed only if it is nonzero;
 it is never read on the hot path.
 
+### 10.4a System sleep
+
+`Mlx5::suspend` is `mlx5_unload_one`: PAOS down, then the command that
+undoes each step of the bring-up, last step first (every bring-up step
+records its own in `undo`), `TEARDOWN_HCA`, MANAGE_PAGES (take) until the
+firmware holds no page or gives none for 5 s, and `DISABLE_HCA`. After
+that the queues and the command page are freed. `Mlx5::resume` is
+`mlx5_load_one`: the bring-up of §10.2 again. The shared platform keeps
+the poller, transmits and ethtool out between the two. A refused
+`TEARDOWN_HCA` or a timed-out command leaves the device failed with its
+memory pinned, and the system goes on to sleep.
+
+The built-in driver has no `INIT_HCA` to undo. Its `Mlx5Hca::suspend`
+destroys the TIR, the TIS, the queue pair, the CQ, the EQ, the memory keys,
+the PD and the UAR, and `Mlx5Hca::resume` hands the command queue over and
+runs `setup_datapath` again.
+
 ### 10.5 DMA contract
 
 All buffers come from `narf_dma_alloc_mapped` with 64-bit addressing.
@@ -643,7 +660,7 @@ memory the device may still own: command mailboxes are freed only after
 the device returns the entry, a timed-out command's mailboxes stay
 pinned, and firmware pages, queues, doorbell records and packet
 buffers stay pinned for the life of the module, including on every
-probe error path. Reclaimed firmware pages return to a pinned pool and
+probe error path; only a completed `DISABLE_HCA` (§10.4a) frees them. Reclaimed firmware pages return to a pinned pool and
 are reused. MANAGE_PAGES is batched at 512 pages per command (one
 mailbox chain); the pool is capped at 1 Mi pages.
 
@@ -683,11 +700,13 @@ offsets in `src/module_tests.rs`.
 `mlx5_function_enable`, `mlx5_function_open`, `mlx5_load`,
 `mlx5_core_enable_hca`, `mlx5_core_set_issi`, `set_hca_ctrl`,
 `handle_hca_cap`, `mlx5_core_get_caps`, `mlx5_set_driver_version`,
-`mlx5_query_hca_caps`),
+`mlx5_query_hca_caps`, `mlx5_unload_one`, `mlx5_load_one`,
+`mlx5_function_teardown`, `mlx5_core_disable_hca`), `fw.c`
+(`mlx5_cmd_teardown_hca`),
 `cmd.c` (`mlx5_cmd_init`, `cmd_exec`, `cmd_alloc_index`, `get_inst`,
 `cmd_work_handler`, `mlx5_copy_to_msg`, `mlx5_cmd_check`),
 `pagealloc.c` (`mlx5_satisfy_startup_pages`, `give_pages`,
-`reclaim_pages`, `free_4k`, `req_pages_handler`, `page_notify_fail`),
+`reclaim_pages`, `mlx5_reclaim_root_pages`, `free_4k`, `req_pages_handler`, `page_notify_fail`),
 `transobj.c` (`mlx5_core_query_sq_state`), `en/health.c`
 (`mlx5e_health_sq_to_ready`),
 `eq.c` (`create_map_eq`), `lib/eq.h` (`eq_update_ci`), `health.c`
@@ -732,7 +751,9 @@ carrier sampling and preservation, a stuck command (bounded, terminal,
 mailboxes pinned), a required command failure aborting the probe,
 ISSI-0 refusal, a runtime timeout withdrawing the carrier, and firmware
 holding CREATE_SQ until a PAGE_REQUEST raised meanwhile is answered
-through the page entry. The model accepts MANAGE_PAGES only in the last
+through the page entry. A sleep runs the whole unload and load: the
+model checks that every object is named as created and outlives its users,
+and that every page is back before DISABLE_HCA. The model accepts MANAGE_PAGES only in the last
 command entry and everything else only in entry 0, returns reclaimed
 page addresses with low bits set, and checks SET_DRIVER_VERSION
 (sent only with the capability, failure ignored) and the PAOS

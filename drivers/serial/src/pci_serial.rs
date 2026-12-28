@@ -193,6 +193,27 @@ pub struct PciUart {
     pub uart_type: UartType,
     /// Quirks that apply to this port.
     pub quirks: UartQuirks,
+    /// The PCI function, for its power management.
+    function: BusDevice,
+}
+
+impl PciUart {
+    /// The port that [`probe`] programmed.
+    pub fn uart(&self) -> Uart8250 {
+        uart_at(self.base, self.uart_type)
+    }
+}
+
+/// A handle of a port with the byte stride and the clock of `pbn_default`.
+fn uart_at(base: UartBase, uart_type: UartType) -> Uart8250 {
+    let mut uart = match base {
+        UartBase::Io(port) => Uart8250::new(port, None),
+        // A memory-mapped PCI UART uses a byte stride unless the
+        // board says otherwise; Linux's `pbn_default` does the same.
+        UartBase::Mmio(addr) => Uart8250::new_mmio(addr, None, 0, crate::uart_8250::UART_CLOCK_HZ),
+    };
+    uart.uart_type = uart_type;
+    uart
 }
 
 /// Decode the prog-IF byte out of a device's packed class triple.
@@ -233,13 +254,7 @@ fn bring_up(device: &BusDevice) -> Result<PciUart, PciSerialError> {
         BarKind::Mmio32 { .. } | BarKind::Mmio64 { .. } => UartBase::Mmio(bar.phys),
     };
 
-    let mut uart = match base {
-        UartBase::Io(port) => Uart8250::new(port, None),
-        // A memory-mapped PCI UART uses a byte stride unless the
-        // board says otherwise; Linux's `pbn_default` does the same.
-        UartBase::Mmio(addr) => Uart8250::new_mmio(addr, None, 0, crate::uart_8250::UART_CLOCK_HZ),
-    };
-
+    let mut uart = uart_at(base, UartType::NotDetected);
     if !uart.init(DEFAULT_BAUD) {
         return Err(PciSerialError::NotDetected);
     }
@@ -251,10 +266,30 @@ fn bring_up(device: &BusDevice) -> Result<PciUart, PciSerialError> {
         base,
         uart_type: uart.uart_type,
         quirks: quirks_for(device),
+        function: *device,
     })
 }
 
 // ── Driver-match registration ───────────────────────────────────────
+
+/// `pciserial_suspend_one` and `pciserial_resume_one` need `narf-power`, which
+/// this crate cannot depend on. It gives this function each port, with the PCI
+/// function that has it.
+pub type PortPm = fn(Uart8250, BusDevice);
+
+static PORT_PM: IrqSafeSpinLock<Option<PortPm>> = IrqSafeSpinLock::new(None);
+
+/// Call `register` for each port that was probed, and for each later one.
+pub fn set_port_pm(register: PortPm) {
+    let present: Vec<_> = {
+        let ports = PORTS.lock();
+        *PORT_PM.lock() = Some(register);
+        ports.iter().map(|p| (p.uart(), p.function)).collect()
+    };
+    for (uart, device) in present {
+        register(uart, device);
+    }
+}
 
 static PORTS: IrqSafeSpinLock<Vec<PciUart>> = IrqSafeSpinLock::new(Vec::new());
 
@@ -326,7 +361,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         domain: narf_drivers::BoundKind::Other.default_domain(),
     });
 
-    PORTS.lock().push(port);
+    let uart = port.uart();
+    let register = {
+        let mut ports = PORTS.lock();
+        ports.push(port);
+        *PORT_PM.lock()
+    };
+    if let Some(register) = register {
+        register(uart, device);
+    }
     Ok(())
 }
 

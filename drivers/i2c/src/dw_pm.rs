@@ -89,9 +89,22 @@ impl AdapterSleep {
         Err(I2cError::Suspended)
     }
 
-    fn mark(&self, suspended: bool) {
+    pub(crate) fn mark(&self, suspended: bool) {
         self.suspended.store(suspended, Ordering::Release);
     }
+}
+
+/// The bus, once the transfer in progress is over.
+pub(crate) fn hold_bus(mutex: &AsyncMutex<()>) -> Option<MutexGuard<'_, ()>> {
+    let mut bus = None;
+    responsive_spin_until(
+        || {
+            bus = mutex.try_lock();
+            bus.is_some()
+        },
+        Deadline::after_ms(TRANSFER_MS),
+    );
+    bus
 }
 
 /// A driver of a DesignWare controller, for [`DwPm`].
@@ -343,22 +356,9 @@ impl<C: DwSleep> DwPm<C> {
         self.controller.runtime().get()
     }
 
-    /// The bus, once the transfer in progress is over.
-    fn hold_bus(&self) -> Option<MutexGuard<'_, ()>> {
-        let mut bus = None;
-        responsive_spin_until(
-            || {
-                bus = self.controller.bus().try_lock();
-                bus.is_some()
-            },
-            Deadline::after_ms(TRANSFER_MS),
-        );
-        bus
-    }
-
     /// `i2c_dw_suspend`.
     fn stop(&self) -> Result<(), DevicePmError> {
-        let _bus = self.hold_bus().ok_or(DevicePmError::Busy)?;
+        let _bus = hold_bus(self.controller.bus()).ok_or(DevicePmError::Busy)?;
         self.controller.sleep().mark(true);
         block_on_spin(with_lock(&*self.controller, || self.controller.stop()));
         Ok(())
@@ -368,7 +368,7 @@ impl<C: DwSleep> DwPm<C> {
     /// suspended, so that transfers fail at once.
     fn start(&self) -> Result<(), DevicePmError> {
         // No transfer runs now, and none can start.
-        let _bus = self.hold_bus();
+        let _bus = hold_bus(self.controller.bus());
         block_on_spin(with_lock(&*self.controller, || self.controller.start()))
             .map_err(|_| DevicePmError::DriverError)?;
         self.controller.sleep().mark(false);

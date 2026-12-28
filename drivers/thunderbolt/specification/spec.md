@@ -418,7 +418,8 @@ all below it, to sleep first and wakes it last.
 
 The loadable module owns ring zero alone and no tunnels. Its sleep callback
 (`narf_register_device_pm`) stops the ring, the interrupts and bus mastering,
-and starts them again on resume.
+and starts them again on resume. The host test `src/module_tests.rs` runs it
+against a model of the NHI.
 
 Host-to-host XDomain runs inside the CM task under the XDomain `_OSC`
 grant: the engine probes each depth-1 router (a peer host) by UUID

@@ -104,13 +104,6 @@ pub const VMD_MEMBAR2: u8 = 4;
 /// Vendor capability header (VMCAP) offset in the bridge's config
 /// space; VMCONFIG immediately follows it.
 pub const VMD_VMCAP_OFFSET: u16 = 0x40;
-/// VMCONFIG register offset.
-pub const VMD_VMCONFIG_OFFSET: u16 = 0x44;
-/// VMCONFIG bit 1 — MSI_RMP_DIS. When set, child MSIs bypass the
-/// remap indexing; remapping (this driver's only mode) keeps it
-/// clear. Default after reset is clear, but a previous OS can leave
-/// it set across a soft reboot, so probe writes it explicitly.
-pub const VMD_VMCONFIG_MSI_REMAP_DISABLE: u32 = 1 << 1;
 
 /// Cap on the host vectors one bridge's remap domain owns. A client
 /// bridge's table can advertise far more entries than the host has
@@ -393,31 +386,6 @@ unsafe fn decode_membar(device: &BusDevice, idx: u8, reserve_head: u64) -> Optio
     }
 }
 
-/// Set or clear VMCONFIG's MSI_RMP_DIS bit. Read-modify-write: the
-/// register also carries the BIOS-owned DID_ASSIGN and
-/// BUS_RESTRICTIONS fields, which must survive untouched.
-///
-/// # Safety
-/// Caller owns the bridge's cfg space.
-unsafe fn set_msi_remapping(
-    cap: &Cap<BusDeviceCap, Write>,
-    device: &BusDevice,
-    enable: bool,
-) -> Result<(), VmdError> {
-    let cur = narf_bus::pci::read_config32(cap, device, VMD_VMCONFIG_OFFSET)
-        .map_err(|_| VmdError::ConfigAccessFailed)?;
-    let new = if enable {
-        cur & !VMD_VMCONFIG_MSI_REMAP_DISABLE
-    } else {
-        cur | VMD_VMCONFIG_MSI_REMAP_DISABLE
-    };
-    if new != cur {
-        narf_bus::pci::write_config32(cap, device, VMD_VMCONFIG_OFFSET, new)
-            .map_err(|_| VmdError::ConfigAccessFailed)?;
-    }
-    Ok(())
-}
-
 /// Program the bridge's own MSI-X table with one host vector per
 /// entry, enable remapping in VMCONFIG, and register the demux
 /// domain. Returns the number of bridge entries the domain owns.
@@ -473,9 +441,8 @@ unsafe fn setup_irq_domain(
             unsafe { table.activate_vector(i as u16, v, None) }
                 .map_err(|_| VmdError::IrqSetupFailed)?;
         }
-        // SAFETY: caller owns the bridge's cfg space.
-        // SAFETY: Valid memory or trusted environment
-        unsafe { set_msi_remapping(cap, device, true) }?;
+        narf_bus::vmd_irq::enable_msi_remapping(cap, device)
+            .map_err(|_| VmdError::ConfigAccessFailed)?;
         narf_bus::register_vmd_irq_domain(segment, first_vec, &vectors)
             .map_err(|_| VmdError::IrqSetupFailed)?;
         registered = true;
@@ -532,6 +499,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         Err(_) => return Err(ProbeError::BadDevice),
     };
     vmd.install_children();
+    narf_power::vmd_pm::register(cap, device, vmd.segment);
 
     // Stage-0 announce, extended with the domain shape. Mirrors
     // the i915 / nvme probe announce lines.

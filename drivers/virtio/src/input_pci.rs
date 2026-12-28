@@ -34,6 +34,7 @@ use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::device_pm::DevicePmError;
 
 use narf_input::evdev::{
     dispatch_abs_pointer_to_node, dispatch_pointer_to_node, DeviceCaps, DeviceNode, EvdevEvent,
@@ -56,6 +57,7 @@ use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::sleep::{park, pm_error, unpark, Parked, QueueSlot, VirtioSleep};
 
 pub const VIRTIO_INPUT_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_INPUT_PCI_DEVICE: u16 = 0x1052;
@@ -470,6 +472,8 @@ pub struct VirtioInputPci {
     axis_info: [Option<narf_input::AxisInfo>; ABS_BOUNDS_LEN],
     notify_off_multiplier: u32,
     queues: IrqSafeSpinLock<Option<Queues>>,
+    negotiated: u64,
+    parked: IrqSafeSpinLock<Option<(Parked, Option<Virtqueue>)>>,
     rx_buf: DmaBuffer,
     _status_buf: DmaBuffer,
     _q0_layout_buf: DmaBuffer,
@@ -751,6 +755,8 @@ impl VirtioInputPci {
             axis_info,
             notify_off_multiplier,
             queues: IrqSafeSpinLock::new(Some(Queues { event_q, status_q })),
+            negotiated,
+            parked: IrqSafeSpinLock::new(None),
             rx_buf,
             _status_buf: q1_buf,
             _q0_layout_buf: q0_buf,
@@ -1285,6 +1291,88 @@ impl VirtioInputPci {
     }
 }
 
+impl VirtioInputPci {
+    /// `virtinput_freeze`. The driver has no queue until the restore, and the
+    /// LEDs that the device was not told of are forgotten.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        let mut queues = self.queues.lock();
+        let Some(Queues { event_q, status_q }) = queues.take() else {
+            return Ok(());
+        };
+        let event = IrqSafeSpinLock::new(Some(event_q));
+        let status = IrqSafeSpinLock::new(Some(status_q));
+        // SAFETY: the driver owns the device, and its users wait for `queues`.
+        match unsafe { park(&self.common, &self.used(&event, &status)) } {
+            Ok(parked) => {
+                // With the status queue here when the device has none.
+                *self.parked.lock() = Some((parked, status.into_inner()));
+                Ok(())
+            }
+            Err(error) => {
+                if let (Some(event_q), Some(status_q)) = (event.into_inner(), status.into_inner()) {
+                    *queues = Some(Queues { event_q, status_q });
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// `virtinput_restore`.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let Some((parked, status)) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        let event = IrqSafeSpinLock::new(None);
+        let status = IrqSafeSpinLock::new(status);
+        // SAFETY: the driver owns the device and the queue memory.
+        unsafe {
+            unpark(
+                &self.common,
+                self.negotiated,
+                parked,
+                &self.used(&event, &status),
+            )
+        }?;
+        let (Some(mut event_q), Some(status_q)) = (event.into_inner(), status.into_inner()) else {
+            return Err(VirtioPciError::NoQueues);
+        };
+        let count = event_q.capacity();
+        event_q.post_receive(self.rx_buf.dma_addr().raw(), count, EVENT_SIZE as u32);
+        *self.queues.lock() = Some(Queues { event_q, status_q });
+        let off = u64::from(self.event_q_notify_off) * u64::from(self.notify_off_multiplier);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // SAFETY: identity-mapped notify region.
+        unsafe { self.notify.write16(off, 0) };
+        Ok(())
+    }
+
+    /// The queues that the device has.
+    fn used<'a>(
+        &self,
+        event: &'a QueueSlot,
+        status: &'a QueueSlot,
+    ) -> alloc::vec::Vec<(u16, &'a QueueSlot)> {
+        let status = self.status_q_notify_off.map(|_| (1, status));
+        core::iter::once((0, event)).chain(status).collect()
+    }
+}
+
+/// The controller of an index in a system sleep.
+struct Sleep(usize);
+
+impl VirtioSleep for Sleep {
+    fn freeze(&self) -> Result<(), DevicePmError> {
+        with_at(self.0, VirtioInputPci::freeze)
+            .unwrap_or(Ok(()))
+            .map_err(pm_error)
+    }
+    fn restore(&self) -> Result<(), DevicePmError> {
+        with_at(self.0, VirtioInputPci::restore)
+            .unwrap_or(Ok(()))
+            .map_err(pm_error)
+    }
+}
+
 /// Bound virtio-input devices. A modern desktop config can attach
 /// keyboard + tablet + mouse simultaneously and the dispatcher binds
 /// each one to its own controller — `Vec` rather than `Option` so
@@ -1317,6 +1405,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         i
     };
     let bound_name = alloc::format!("vinput{}", idx);
+    crate::sleep::register(&bound_name, cap, device, Sleep(idx));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: bound_name,
         kind: narf_drivers::BoundKind::Input,

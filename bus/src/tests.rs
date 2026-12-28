@@ -4503,6 +4503,41 @@ fn smoke_vmd_irq_remap_msix_and_demux() -> TestResult {
         return TestResult::Fail("demux on entries 3/1 dispatched the wrong child vectors");
     }
 
+    // System sleep: a suspended bridge delivers nothing, and a resumed one
+    // turns remapping on again and delivers as before. A resume alone installs
+    // no second handler.
+    let bridge_cfg = FakeWindow::new(0x1000);
+    // SAFETY: fixture-owned window.
+    if !unsafe { crate::ecam::map_segment(narf_memory::PhysAddr::new(bridge_cfg.phys), 0x1000) } {
+        return TestResult::Fail("could not map the bridge cfg segment");
+    }
+    let bridge = fake_pcie(0, 28, 0x8086, 0x9A0B, 0x010400, bridge_cfg.phys);
+    let config = crate::vmd_irq::VMCONFIG_OFFSET as usize;
+    bridge_cfg.write32(config, 0xAB02);
+    crate::vmd_irq::suspend_bridge_domain(SEG);
+    dispatch::on_irq(bv3);
+    if vmd_fixture_count(1) != 1 {
+        return TestResult::Fail("a suspended bridge delivered an interrupt");
+    }
+    if crate::vmd_irq::enable_msi_remapping(&cap1, &bridge).is_err()
+        || bridge_cfg.read32(config) != 0xAB00
+    {
+        return TestResult::Fail("remapping stayed off, or another field changed");
+    }
+    crate::vmd_irq::resume_bridge_domain(SEG);
+    crate::vmd_irq::resume_bridge_domain(SEG);
+    dispatch::on_irq(bv3);
+    if vmd_fixture_count(1) != 2 || entry_for_child(SEG, child1.addr, 1) != Some(3) {
+        return TestResult::Fail("a resumed bridge did not deliver as before");
+    }
+    // The children, on a root bus, sleep before the bridge.
+    let devices = [child1, child2, bridge];
+    if crate::device_link::pci_parent_in(&devices, child1.addr) != Some(bridge.addr)
+        || crate::device_link::pci_parent_in(&devices, bridge.addr).is_some()
+    {
+        return TestResult::Fail("the bridge is not the parent of its domain");
+    }
+
     // Detach composition: bind child1 through probe_all, detach
     // it, and its mappings must be gone (demux no longer reaches
     // its vectors) while child2's stay live.

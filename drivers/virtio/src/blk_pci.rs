@@ -27,6 +27,7 @@ use crate::pci::{
     CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{Virtqueue, VirtqueueLayout};
+use crate::sleep::{park, unpark, wait_until, Calls, Parked, QueueSlot};
 use crate::{
     VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -286,6 +287,7 @@ pub struct VirtioBlkPci {
     extra_mqs: alloc::vec::Vec<alloc::sync::Arc<crate::blk_mq::BlkQueue>>,
     _extra_q_bufs: alloc::vec::Vec<DmaBuffer>,
     next_queue: AtomicUsize,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     features: BlkFeatures,
     /// Bytes in a logical block.
     lbs: u32,
@@ -678,6 +680,7 @@ impl VirtioBlkPci {
             extra_mqs,
             _extra_q_bufs: extra_q_bufs,
             next_queue: AtomicUsize::new(0),
+            parked: IrqSafeSpinLock::new(None),
             features,
             lbs,
             _q_buf: q_buf,
@@ -688,6 +691,59 @@ impl VirtioBlkPci {
             flush_supported,
             discard,
         })
+    }
+
+    fn queues(&self) -> impl Iterator<Item = &alloc::sync::Arc<crate::blk_mq::BlkQueue>> {
+        core::iter::once(&self.mq).chain(&self.extra_mqs)
+    }
+
+    fn slots(&self) -> alloc::vec::Vec<(u16, &QueueSlot)> {
+        self.queues()
+            .map(|q| (q.queue_idx(), q.virtqueue()))
+            .collect()
+    }
+
+    /// `virtblk_freeze`, after the requests in progress. A new one waits.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        self.queues().for_each(|q| q.quiesce());
+        let idle = wait_until(
+            || self.queues().all(|q| q.is_idle()),
+            narf_time::Deadline::after_ms(crate::blk_mq::STALL_REPORT_MS),
+        );
+        let parked = if idle {
+            // SAFETY: the driver owns the device, which has no request.
+            unsafe { park(&self.common, &self.slots()) }
+        } else {
+            Err(VirtioPciError::CompletionTimeout)
+        };
+        match parked {
+            Ok(parked) => {
+                *self.parked.lock() = Some(parked);
+                Ok(())
+            }
+            Err(error) => {
+                self.queues().for_each(|q| q.unquiesce());
+                Err(error)
+            }
+        }
+    }
+
+    /// `virtblk_restore`. On an error a request gets an error, too.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        // SAFETY: the driver owns the device and the queue memory.
+        let started = unsafe {
+            unpark(
+                &self.common,
+                self.features.negotiated,
+                parked,
+                &self.slots(),
+            )
+        };
+        self.queues().for_each(|q| q.unquiesce());
+        started
     }
 
     /// VirtIO 1.2 §5.2.4: the first little-endian u64 in block config is
@@ -1383,6 +1439,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             dev: core::cell::UnsafeCell::new(dev),
         }));
     *CONTROLLER.lock() = Some(slot);
+    let sleep = Calls {
+        freeze: || probed_device_ref().map_or(Ok(()), VirtioBlkPci::freeze),
+        restore: || probed_device_ref().map_or(Ok(()), VirtioBlkPci::restore),
+    };
+    crate::sleep::register("vblk0", cap, device, sleep);
     // The disk's sysfs parent, `<pci>/virtio<N>` (Linux
     // `register_virtio_device`), named before the disk registers.
     if let narf_bus::BusAddr::Pcie(pci) = device.addr {

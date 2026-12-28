@@ -330,8 +330,9 @@ semaphore (10-second deadline), issue reset, wait one second without device
 access, wait up to two seconds for vendor ID, restore PCIe Device/Link
 Control and the type-0 header with Command last. Callers must own a fresh,
 parked D0 function without live DMA/IRQ resources. The module entry
-`driver_match::module_mlx4_reset(owner, token)` enforces the fresh-resource
-condition and exact owner/token lookup; `narf_mlx4_reset` exposes it through
+`driver_match::module_mlx4_reset(owner, token, resuming)` enforces the
+fresh-resource condition, except for a device whose RESUME callback runs, and
+exact owner/token lookup; `narf_mlx4_reset` exposes it through
 the KABI. Saved configuration remains kernel-owned, and no arbitrary PCI
 header writes become available to modules. Waits hold no context spinlock
 and block nested executor polling. Successful ownership is retained for
@@ -935,6 +936,13 @@ the demux re-dispatches each recorded child vector through
 `interrupts::dispatch::on_irq`; an entry with no children reports
 spurious. Legacy MSI collapses onto one entry, as the remap
 ignores message data — MSI's only per-vector signal.
+
+System sleep: `narf_power::vmd_pm` gives the bridge of the built-in driver and of
+the module its callbacks. In the suspend the bridge vectors lose their demux
+(`vmd_suspend`); in the resume `enable_msi_remapping` clears `MSI_RMP_DIS` again
+and the demux comes back (`vmd_resume`). The children keep their entries. The
+bridge is the parent of the functions on the root bus of its domain
+(`device_link::pci_parent_in`), so they suspend before it and resume after it.
 
 ### 3.12 Loadable wireless host services
 

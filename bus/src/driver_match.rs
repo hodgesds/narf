@@ -43,7 +43,8 @@ pub use module_power::{module_pci_power, module_power_device};
 #[path = "module_vmd.rs"]
 mod module_vmd;
 pub use module_vmd::{
-    module_vmd_child_bus_publish, module_vmd_child_bus_unpublish, unregister_module_vmd_child_buses,
+    module_vmd_bridge, module_vmd_child_bus_publish, module_vmd_child_bus_unpublish,
+    unregister_module_vmd_child_buses,
 };
 
 #[path = "module_poll.rs"]
@@ -1801,7 +1802,7 @@ pub fn module_device_publish<T>(
 }
 
 /// Claim/reset a fresh ConnectX-3 PF while retaining kernel-owned PCI state.
-pub fn module_mlx4_reset(owner: u64, token: u64) -> i32 {
+pub fn module_mlx4_reset(owner: u64, token: u64, resuming: bool) -> i32 {
     let (device, cap) = {
         let contexts = DEVICE_CTXS.lock();
         let Some(ctx) = contexts
@@ -1810,12 +1811,12 @@ pub fn module_mlx4_reset(owner: u64, token: u64) -> i32 {
         else {
             return -19;
         };
-        if !ctx.bars.is_empty()
+        let live = !ctx.bars.is_empty()
             || !ctx.dmabufs.is_empty()
             || ctx.msix.is_some()
             || ctx.poller.is_some()
-            || ctx.net_iface.is_some()
-        {
+            || ctx.net_iface.is_some();
+        if live && !resuming {
             return -16;
         }
         (ctx.device, ctx.cap)

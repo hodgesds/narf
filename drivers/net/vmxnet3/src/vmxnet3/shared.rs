@@ -176,6 +176,85 @@ pub struct Vmxnet3DriverShared {
     // it; the device only reads it when negotiated revision ≥ 6.
 }
 
+// ── Wake-up filters (Vmxnet3_PMConf) ──────────────────────────────
+
+/// `VMXNET3_PM_WAKEUP_MAGIC`: wake on a magic packet.
+pub const VMXNET3_PM_WAKEUP_MAGIC: u16 = 0x01;
+/// `VMXNET3_PM_WAKEUP_FILTER`: wake on a frame that matches a filter.
+pub const VMXNET3_PM_WAKEUP_FILTER: u16 = 0x02;
+
+/// `Vmxnet3_PM_PktFilter`: bit n of the mask says whether byte n of a frame
+/// has to be that of the pattern.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct Vmxnet3PMPktFilter {
+    pub maskSize: u8,
+    pub patternSize: u8,
+    pub mask: [u8; 16],
+    pub pattern: [u8; 128],
+    pub pad: [u8; 6],
+}
+const _: () = assert!(core::mem::size_of::<Vmxnet3PMPktFilter>() == 152);
+
+/// `Vmxnet3_PMConf`: what wakes the machine while the function sleeps.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct Vmxnet3PMConf {
+    pub wakeUpEvents: u16,
+    pub numFilters: u8,
+    pub pad: [u8; 5],
+    pub filters: [Vmxnet3PMPktFilter; 6],
+}
+const _: () = assert!(core::mem::size_of::<Vmxnet3PMConf>() == 920);
+
+impl Vmxnet3PMConf {
+    /// The filters that `vmxnet3_suspend` makes: a frame to the station
+    /// address `unicast`, an ARP request for `arp`, and a magic packet.
+    pub fn new(unicast: Option<[u8; 6]>, arp: Option<[u8; 4]>, magic: bool) -> Self {
+        let empty = Vmxnet3PMPktFilter {
+            maskSize: 0,
+            patternSize: 0,
+            mask: [0; 16],
+            pattern: [0; 128],
+            pad: [0; 6],
+        };
+        let mut conf = Self {
+            wakeUpEvents: 0,
+            numFilters: 0,
+            pad: [0; 5],
+            filters: [empty; 6],
+        };
+        let mut events = 0;
+        if let Some(mac) = unicast {
+            let filter = &mut conf.filters[usize::from(conf.numFilters)];
+            filter.patternSize = 6;
+            filter.maskSize = 1;
+            filter.pattern[..6].copy_from_slice(&mac);
+            filter.mask[0] = 0x3F;
+            events |= VMXNET3_PM_WAKEUP_FILTER;
+            conf.numFilters += 1;
+        }
+        if let Some(ip) = arp {
+            let filter = &mut conf.filters[usize::from(conf.numFilters)];
+            // The Ethernet and ARP headers, two addresses of each kind.
+            filter.patternSize = 14 + 8 + 2 * 6 + 2 * 4;
+            filter.maskSize = (filter.patternSize - 1) / 8 + 1;
+            // `ETH_P_ARP`, `ARPOP_REQUEST` and the target address.
+            filter.pattern[12..14].copy_from_slice(&[0x08, 0x06]);
+            filter.pattern[20..22].copy_from_slice(&[0, 1]);
+            filter.pattern[38..42].copy_from_slice(&ip);
+            filter.mask[..6].copy_from_slice(&[0, 0x30, 0x30, 0, 0xC0, 0x03]);
+            events |= VMXNET3_PM_WAKEUP_FILTER;
+            conf.numFilters += 1;
+        }
+        if magic {
+            events |= VMXNET3_PM_WAKEUP_MAGIC;
+        }
+        conf.wakeUpEvents = events.to_le();
+        conf
+    }
+}
+
 // ── Queue descriptors (TxQueueDesc + RxQueueDesc) ─────────────────
 
 #[repr(C)]

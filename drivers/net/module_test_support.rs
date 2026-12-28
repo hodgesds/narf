@@ -46,6 +46,8 @@ pub struct Model {
     pub csi: u32,
     pub rtl_xid: u32,
     pub pm_callback: usize,
+    /// `narf_register_device_pm`: callback and cookie.
+    pub sleep_callback: (usize, u64),
     pub saved_irq: bool,
     pub bus_master: bool,
     pub firmware_names: Vec<std::string::String>,
@@ -1763,6 +1765,25 @@ pub extern "C" fn narf_pci_power(_dev: u64, op: u32, arg: u32) -> i32 {
         _ => return -22,
     }
     0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn narf_register_device_pm(_dev: u64, callback: usize, cookie: u64) -> i32 {
+    MODEL.lock().unwrap().sleep_callback = (callback, cookie);
+    0
+}
+fn sleep_event(event: u32) -> i32 {
+    let (callback, cookie) = MODEL.lock().unwrap().sleep_callback;
+    assert_ne!(callback, 0);
+    // SAFETY: the driver registered exactly this C callback signature.
+    let callback: extern "C" fn(u64, u32, u32) -> i32 = unsafe { core::mem::transmute(callback) };
+    callback(cookie, event, 0)
+}
+/// SUSPEND and RESUME, as the kernel sends them around a system sleep.
+pub fn suspend() -> i32 {
+    sleep_event(1)
+}
+pub fn resume() -> i32 {
+    sleep_event(2)
 }
 pub fn pm(token: u64, event: u32) -> i32 {
     let callback = MODEL.lock().unwrap().pm_callback;

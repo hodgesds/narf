@@ -35,10 +35,20 @@
 
 use alloc::vec::Vec;
 
+use narf_capabilities::{Cap, Write};
 use narf_interrupts::dispatch::{self, IrqStatus};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::BusAddr;
+use crate::pci::PciError;
+use crate::{BusAddr, BusDevice, BusDeviceCap};
+
+/// VMCONFIG register offset.
+pub const VMCONFIG_OFFSET: u16 = 0x44;
+/// VMCONFIG bit 1, MSI_RMP_DIS. When set, child MSIs bypass the
+/// remap indexing; remapping (the driver's only mode) keeps it
+/// clear. Default after reset is clear, but a previous OS can leave
+/// it set across a soft reboot, so probe writes it explicitly.
+pub const VMCONFIG_MSI_REMAP_DISABLE: u32 = 1 << 1;
 
 /// One child MSI/MSI-X vector bound to a bridge entry.
 struct ChildVector {
@@ -109,6 +119,48 @@ pub fn register_bridge_domain(
         dispatch::install_handler_named(v, "vmd-demux", demux_cookie(segment, i as u16), demux);
     }
     Ok(())
+}
+
+/// Turn the remapping of child interrupts on (Linux `vmd_set_msi_remapping`).
+/// Read-modify-write: the register also carries the BIOS-owned DID_ASSIGN and
+/// BUS_RESTRICTIONS fields, which must survive untouched.
+pub fn enable_msi_remapping(
+    cap: &Cap<BusDeviceCap, Write>,
+    bridge: &BusDevice,
+) -> Result<(), PciError> {
+    let cur = crate::pci::read_config32(cap, bridge, VMCONFIG_OFFSET)?;
+    let new = cur & !VMCONFIG_MSI_REMAP_DISABLE;
+    if new != cur {
+        crate::pci::write_config32(cap, bridge, VMCONFIG_OFFSET, new)?;
+    }
+    Ok(())
+}
+
+/// The vectors of the bridge entries of `segment`.
+fn bridge_vectors(segment: u16) -> Vec<u8> {
+    IRQ_DOMAINS
+        .lock()
+        .iter()
+        .find(|d| d.segment == segment)
+        .map(|d| d.entries.iter().map(|e| e.bridge_vector).collect())
+        .unwrap_or_default()
+}
+
+/// Linux `vmd_suspend`: the bridge's interrupts have no handler until
+/// [`resume_bridge_domain`]. The children keep their entries.
+pub fn suspend_bridge_domain(segment: u16) {
+    for v in bridge_vectors(segment) {
+        dispatch::clear_handler(v);
+    }
+}
+
+/// Linux `vmd_resume`, after [`enable_msi_remapping`].
+pub fn resume_bridge_domain(segment: u16) {
+    for (i, v) in bridge_vectors(segment).into_iter().enumerate() {
+        // A resume without a suspend must not install a second one.
+        dispatch::clear_handler(v);
+        dispatch::install_handler_named(v, "vmd-demux", demux_cookie(segment, i as u16), demux);
+    }
 }
 
 /// Tear down a bridge's remap domain: drop every child mapping,

@@ -34,6 +34,7 @@ use crate::pci::{
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
+use crate::sleep::{park, unpark, Calls, Parked};
 
 pub const VIRTIO_PMEM_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_PMEM_PCI_DEVICE: u16 = 0x105B;
@@ -70,6 +71,8 @@ pub fn flush_succeeded(resp: &[u8]) -> bool {
 pub struct VirtioPmemPci {
     dma: DmaDevice,
     common: VirtioRegion,
+    negotiated: u64,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
     queue: IrqSafeSpinLock<Option<Virtqueue>>,
@@ -168,6 +171,8 @@ impl VirtioPmemPci {
         Ok(Self {
             dma,
             common,
+            negotiated,
+            parked: IrqSafeSpinLock::new(None),
             notify,
             notify_off_multiplier,
             queue: IrqSafeSpinLock::new(Some(queue)),
@@ -275,6 +280,29 @@ impl VirtioPmemPci {
     }
 }
 
+impl VirtioPmemPci {
+    /// `virtio_pmem_freeze`, after the flush in progress. A flush gets an error
+    /// until the restore.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        let _gate = ReqGate::acquire(&self.req_gate);
+        // SAFETY: the driver owns the device, and the gate keeps flushes out.
+        let parked = unsafe { park(&self.common, &[(0, &self.queue)]) }?;
+        *self.parked.lock() = Some(parked);
+        Ok(())
+    }
+
+    /// `virtio_pmem_restore`.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let _gate = ReqGate::acquire(&self.req_gate);
+        if let Some(parked) = self.parked.lock().take() {
+            // SAFETY: the driver owns the device and the queue memory.
+            unsafe { unpark(&self.common, self.negotiated, parked, &[(0, &self.queue)]) }?;
+            self.ready.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
 static CONTROLLER: IrqSafeSpinLock<Option<VirtioPmemPci>> = IrqSafeSpinLock::new(None);
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -295,6 +323,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
     *CONTROLLER.lock() = Some(dev);
+    let sleep = Calls {
+        freeze: || with_controller(VirtioPmemPci::freeze).unwrap_or(Ok(())),
+        restore: || with_controller(VirtioPmemPci::restore).unwrap_or(Ok(())),
+    };
+    crate::sleep::register("virtio-pmem", cap, device, sleep);
     Ok(())
 }
 

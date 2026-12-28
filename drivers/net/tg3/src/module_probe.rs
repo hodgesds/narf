@@ -25,10 +25,15 @@
 //!   registers through the MAC's MI_COM engine, and the vendor config
 //!   registers (`MISC_HOST_CTRL`, `PCISTATE`) through the KABI config
 //!   window.
+//!
+//! The system sleep and Wake-on-LAN are in `module_power.rs`.
 
 use crate::platform::{self, ffi, network, time::Deadline, BusDevice, DmaBuffer, Lock, MmioRegion};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
+
+#[path = "module_power.rs"]
+mod power;
 
 unsafe extern "C" {
     /// KSYMTAB: read the aligned config dword `offset` (0x40..=0xffc).
@@ -336,6 +341,7 @@ const NIC_SRAM_FW_DRV_STATE_MBOX: u32 = 0x0c04;
 const NIC_SRAM_MAC_ADDR_HIGH_MBOX: u32 = 0x0c14;
 const NIC_SRAM_MAC_ADDR_LOW_MBOX: u32 = 0x0c18;
 const NIC_SRAM_DATA_CFG_2: u32 = 0x0d38;
+const NIC_SRAM_DATA_CFG_3: u32 = 0x0d3c;
 const NIC_SRAM_RX_BUFFER_DESC: u32 = 0x6000;
 const NIC_SRAM_FIRMWARE_MBOX_MAGIC1: u32 = 0x4b65_7654;
 const NIC_SRAM_DATA_SIG_MAGIC: u32 = 0x4b65_7654;
@@ -343,9 +349,13 @@ const NIC_SRAM_MAC_ADDR_SIG: u32 = 0x484b;
 const DATA_CFG_LED_MODE_MASK: u32 = 0x0000_000c;
 const DATA_CFG_PHY_TYPE_MASK: u32 = 0x0000_0030;
 const DATA_CFG_PHY_TYPE_FIBER: u32 = 0x0000_0020;
+const DATA_CFG_WOL_ENABLE: u32 = 0x0000_0040;
 const DATA_CFG_ASF_ENABLE: u32 = 0x0000_0080;
 const DATA_CFG_EEPROM_WP: u32 = 0x0000_0100;
+const DATA_CFG_NO_GPIO2: u32 = 0x0010_0000;
 const DATA_CFG_APE_ENABLE: u32 = 0x0020_0000;
+const DATA_CFG_3_LNK_FLAP_AVOID: u32 = 0x0040_0000;
+const DATA_CFG_3_1G_ON_VAUX_OK: u32 = 0x0080_0000;
 const SHASTA_EXT_LED_MODE_MASK: u32 = 0x0001_8000;
 const DRV_STATE_START: u32 = 0x0000_0001;
 const DRV_STATE_START_DONE: u32 = 0x8000_0001;
@@ -480,6 +490,8 @@ const MAX_WAIT_CNT: u32 = 1000;
 const RUNNING: u8 = 0;
 const FAILED: u8 = 1;
 const STOPPED: u8 = 2;
+/// From `tg3_suspend` to `tg3_resume`.
+const SUSPENDED: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -517,6 +529,14 @@ struct Board {
     eeprom_wp: bool,
     /// Linux `IS_NIC`: an add-in card, not a LOM.
     is_nic: bool,
+    /// Linux `NIC_SRAM_DATA_CFG_NO_GPIO2`.
+    no_gpio2: bool,
+    /// The board starts with Wake-on-LAN (Linux `WOL_ENABLE`).
+    wol: bool,
+    /// Linux `TG3_PHYFLG_KEEP_LINK_ON_PWRDN`.
+    keep_link: bool,
+    /// Linux `TG3_PHYFLG_1G_ON_VAUX_OK`.
+    gigabit_on_vaux: bool,
 }
 
 /// Register state Linux keeps in `struct tg3` under `tp->lock`.
@@ -787,12 +807,16 @@ fn detect_pcie(io: &Io) -> Result<bool, i32> {
 }
 
 /// Linux `tg3_get_eeprom_hw_cfg` for the claimed parts: LED mode, EEPROM
-/// write protect and LOM-vs-NIC; refuses SerDes and APE boards.
-fn read_board(io: &Io, rev_id: u32) -> Result<Board, i32> {
+/// write protect, LOM-vs-NIC and Wake-on-LAN; refuses SerDes and APE boards.
+fn read_board(io: &Io, chip: &Chip) -> Result<Board, i32> {
     let mut board = Board {
         led_ctrl: LED_CTRL_MODE_PHY_1,
         eeprom_wp: true,
         is_nic: false,
+        no_gpio2: false,
+        wol: false,
+        keep_link: false,
+        gigabit_on_vaux: false,
     };
     if io.mem_read(NIC_SRAM_DATA_SIG) != NIC_SRAM_DATA_SIG_MAGIC {
         return Ok(board);
@@ -816,7 +840,7 @@ fn read_board(io: &Io, rev_id: u32) -> Result<Board, i32> {
         0x0000_0000 => LED_CTRL_MODE_MAC,
         0x0000_0008 => LED_CTRL_MODE_PHY_2,
         // 5750 A0 (refused in `identify`) and A1 keep the PHY bits clear.
-        0x0000_8000 if rev_id == CHIPREV_ID_5750_A1 => LED_CTRL_MODE_SHARED,
+        0x0000_8000 if chip.rev_id == CHIPREV_ID_5750_A1 => LED_CTRL_MODE_SHARED,
         0x0000_8000 => LED_CTRL_MODE_SHARED | LED_CTRL_MODE_PHY_1 | LED_CTRL_MODE_PHY_2,
         0x0001_0000 => LED_CTRL_MODE_SHASTA_MAC,
         0x0001_8000 => LED_CTRL_MODE_COMBO | LED_CTRL_MODE_PHY_1 | LED_CTRL_MODE_PHY_2,
@@ -825,6 +849,13 @@ fn read_board(io: &Io, rev_id: u32) -> Result<Board, i32> {
     if nic_cfg & DATA_CFG_EEPROM_WP == 0 {
         board.eeprom_wp = false;
         board.is_nic = true;
+    }
+    board.no_gpio2 = nic_cfg & DATA_CFG_NO_GPIO2 != 0;
+    board.wol = nic_cfg & DATA_CFG_WOL_ENABLE != 0;
+    if chip.pcie {
+        let cfg3 = io.mem_read(NIC_SRAM_DATA_CFG_3);
+        board.keep_link = cfg3 & DATA_CFG_3_LNK_FLAP_AVOID != 0;
+        board.gigabit_on_vaux = cfg3 & DATA_CFG_3_1G_ON_VAUX_OK != 0;
     }
     Ok(board)
 }
@@ -940,6 +971,9 @@ struct Tg3 {
     needs_reset: AtomicBool,
     /// RX_MODE_KEEP_VLAN_TAG, for the lock-free RX path.
     keep_vlan: AtomicBool,
+    /// Linux `device_can_wakeup` and `WOL_ENABLE`.
+    can_wake: AtomicBool,
+    wol: AtomicBool,
     carrier: AtomicBool,
     /// Speed in Mbps << 1 | full duplex.
     link_info: AtomicU32,
@@ -971,6 +1005,10 @@ fn log_event(counter: &AtomicU32) -> Option<u32> {
 impl Tg3 {
     fn running(&self) -> bool {
         self.state.load(Ordering::Acquire) == RUNNING
+    }
+
+    fn suspended(&self) -> bool {
+        self.state.load(Ordering::Acquire) == SUSPENDED
     }
 
     fn sblk(&self, off: u64) -> u32 {
@@ -1146,16 +1184,18 @@ impl Tg3 {
     }
 
     /// Linux `tg3_nvram_lock`: the reset must not race the bootcode's
-    /// NVRAM access. The chip reset itself drops the grant.
-    fn nvram_lock(&self) {
+    /// NVRAM access. The chip reset itself drops the grant. Returns whether
+    /// it was given.
+    fn nvram_lock(&self) -> bool {
         self.io.w32(NVRAM_SWARB, SWARB_REQ_SET1);
         for _ in 0..8000 {
             if self.io.r32(NVRAM_SWARB) & SWARB_GNT1 != 0 {
-                return;
+                return true;
             }
             udelay(20);
         }
         self.io.w32(NVRAM_SWARB, SWARB_REQ_CLR1);
+        false
     }
 
     /// Linux `tg3_poll_fw`: up to one second for the bootcode to finish.
@@ -1177,7 +1217,7 @@ impl Tg3 {
     /// owned by the kernel.
     fn chip_reset(&self, hw: &mut Hw) -> Result<(), i32> {
         let io = &self.io;
-        self.nvram_lock();
+        let _ = self.nvram_lock();
         // tg3_save_pci_state.
         let command = io.pci_command(0, 0)?;
         if self.chip.asic == ASIC_REV_5752 || self.chip.is_5755_plus() {
@@ -1351,20 +1391,32 @@ impl Tg3 {
     }
 
     /// Linux `tg3_init_hw`.
-    fn init_hw(&self, rx: &mut RxRing, tx: &mut TxRing, hw: &mut Hw) -> Result<(), i32> {
+    fn init_hw(
+        &self,
+        rx: &mut RxRing,
+        tx: &mut TxRing,
+        hw: &mut Hw,
+        reset_phy: bool,
+    ) -> Result<(), i32> {
         // tg3_enable_register_access.
         self.io
             .cfg_write(TG3PCI_MISC_HOST_CTRL, self.misc_host_ctrl)?;
         self.poll_fw();
         hw.pci_clock_ctrl = self.io.switch_clocks();
         self.io.w32(REG_MEM_WIN_BASE_ADDR, 0);
-        self.reset_hw(rx, tx, hw)?;
+        self.reset_hw(rx, tx, hw, reset_phy)?;
         hw.init_complete = true;
         Ok(())
     }
 
-    /// Linux `tg3_reset_hw` with `reset_phy` set, for the claimed parts.
-    fn reset_hw(&self, rx: &mut RxRing, tx: &mut TxRing, hw: &mut Hw) -> Result<(), i32> {
+    /// Linux `tg3_reset_hw` for the claimed parts.
+    fn reset_hw(
+        &self,
+        rx: &mut RxRing,
+        tx: &mut TxRing,
+        hw: &mut Hw,
+        reset_phy: bool,
+    ) -> Result<(), i32> {
         let io = &self.io;
         let chip = self.chip;
         self.disable_ints(hw);
@@ -1373,7 +1425,7 @@ impl Tg3 {
         if hw.init_complete {
             let _ = self.abort_hw(hw);
         }
-        if self.phy_reset().is_err() {
+        if reset_phy && self.phy_reset().is_err() {
             narf_module_rt::printkln!("tg3: PHY reset failed");
         }
         self.chip_reset(hw)?;
@@ -1520,7 +1572,7 @@ impl Tg3 {
         io.w32_f(MAC_RX_MODE, hw.rx_mode);
         udelay(10);
         io.w32(MAC_LOW_WMARK_MAX_RX_FRAME, 2);
-        self.setup_phy(hw);
+        self.setup_phy(hw, false);
         // Clear the PHY's CRC counters.
         if let Ok(test1) = io.readphy(MII_TG3_TEST1) {
             let _ = io.writephy(MII_TG3_TEST1, test1 | TEST1_CRC_EN);
@@ -1618,17 +1670,23 @@ impl Tg3 {
     }
 
     /// Linux `tg3_phy_copper_begin` / `tg3_phy_autoneg_cfg`: advertise
-    /// every supported mode plus symmetric pause, and restart autoneg.
-    fn copper_begin(&self) {
+    /// every supported mode plus symmetric pause, and restart autoneg. For a
+    /// sleep (`low_power`) the speeds are those that the auxiliary supply can
+    /// carry, unless the board wants its link left alone.
+    fn copper_begin(&self, low_power: bool) {
         let io = &self.io;
+        let keep_link = low_power && self.board.keep_link;
+        let gigabit = !low_power || keep_link || self.board.gigabit_on_vaux;
         let _ = io.writephy(
             MII_ADVERTISE,
             ADVERTISE_CSMA | ADVERTISE_ALL | ADVERTISE_PAUSE_CAP,
         );
         if !self.chip.ten_hundred_only {
-            let _ = io.writephy(MII_CTRL1000, ADVERTISE_1000);
+            let _ = io.writephy(MII_CTRL1000, if gigabit { ADVERTISE_1000 } else { 0 });
         }
-        let _ = io.writephy(MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
+        if !keep_link {
+            let _ = io.writephy(MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
+        }
     }
 
     /// Linux `tg3_phy_copper_an_config_ok`; returns the local advertisement.
@@ -1652,8 +1710,9 @@ impl Tg3 {
     }
 
     /// Linux `tg3_setup_phy` -> `tg3_setup_copper_phy`, then the link
-    /// report. Caller holds the `hw` lock.
-    fn setup_phy(&self, hw: &mut Hw) {
+    /// report. `low_power` is Linux `TG3_PHYFLG_IS_LOW_POWER`. Caller holds
+    /// the `hw` lock.
+    fn setup_phy(&self, hw: &mut Hw, low_power: bool) {
         let io = &self.io;
         // tg3_clear_mac_status.
         io.w32(MAC_EVENT, 0);
@@ -1727,8 +1786,8 @@ impl Tg3 {
                 }
             }
         }
-        if !up {
-            self.copper_begin();
+        if !up || low_power {
+            self.copper_begin(low_power);
             up = io.bmsr().is_ok_and(|bmsr| bmsr & BMSR_LSTATUS != 0);
         }
         hw.mac_mode &= !MAC_MODE_PORT_MODE_MASK;
@@ -1793,7 +1852,10 @@ impl Tg3 {
     }
 
     fn fail(&self, why: &str) {
-        if self.state.swap(FAILED, Ordering::AcqRel) == RUNNING {
+        let failed =
+            self.state
+                .compare_exchange(RUNNING, FAILED, Ordering::AcqRel, Ordering::Acquire);
+        if failed.is_ok() {
             narf_module_rt::printkln!("tg3: {why}; interface down, DMA retained");
             self.io.w32(
                 REG_MISC_HOST_CTRL,
@@ -1849,7 +1911,7 @@ impl Tg3 {
         );
         let mut hw = self.hw.lock();
         if self.running() {
-            self.setup_phy(&mut hw);
+            self.setup_phy(&mut hw, false);
         }
     }
 
@@ -1880,7 +1942,7 @@ impl Tg3 {
         hw.next_link_check = Deadline::after_ms(LINK_CHECK_MS);
         if let Ok(bmsr) = self.io.bmsr() {
             if (bmsr & BMSR_LSTATUS != 0) != self.carrier.load(Ordering::Acquire) {
-                self.setup_phy(&mut hw);
+                self.setup_phy(&mut hw, false);
             }
         }
     }
@@ -2116,7 +2178,7 @@ impl Tg3 {
             self.needs_reset.store(false, Ordering::Release);
             let ok = self.running()
                 && self.halt(&mut hw, Kind::Shutdown).is_ok()
-                && self.init_hw(&mut rx, &mut tx, &mut hw).is_ok();
+                && self.init_hw(&mut rx, &mut tx, &mut hw, true).is_ok();
             if ok && self.intx.load(Ordering::Acquire) {
                 self.enable_ints(&mut hw);
             }
@@ -2134,6 +2196,10 @@ impl Tg3 {
     /// context by the bound line; the work is the NAPI pass Linux
     /// schedules from it.
     fn interrupt(&self) -> i32 {
+        if self.suspended() {
+            // Of another function on the line: this one's are masked.
+            return self.open_line();
+        }
         if !self.running() {
             return 1;
         }
@@ -2151,10 +2217,15 @@ impl Tg3 {
             if !self.service() {
                 self.int_reenable();
             }
-            if !self.running() {
+            if !self.running() && !self.suspended() {
                 return 1;
             }
         }
+        self.open_line()
+    }
+
+    /// Let the next interrupt of the line come.
+    fn open_line(&self) -> i32 {
         // SAFETY: this module bound the device's INTx line in probe.
         if unsafe { ffi::narf_pci_intx_unmask(self.device.token) } != 0 {
             narf_module_rt::printkln!("tg3: INTx unmask failed; polling");
@@ -2336,7 +2407,19 @@ impl network::Nic for Tg3 {
     }
 
     fn failed(&self) -> bool {
-        !self.running() || self.io.mmio.failed()
+        !(self.running() || self.suspended()) || self.io.mmio.failed()
+    }
+
+    fn sleeps(&self) -> bool {
+        true
+    }
+
+    fn suspend(&self) {
+        self.power_off();
+    }
+
+    fn resume(&self) -> Result<(), i32> {
+        self.power_on()
     }
 }
 
@@ -2416,7 +2499,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
     let (chip, misc_host_ctrl) = identify(&io, device.device)?;
     let memarb = io.r32(MEMARB_MODE);
     io.w32(MEMARB_MODE, memarb | MODE_ENABLE);
-    let board = read_board(&io, chip.rev_id)?;
+    let board = read_board(&io, &chip)?;
     // Linux `tp->grc_local_ctrl`, then `tg3_pwrsrc_switch_to_vmain`.
     let mut grc_local_ctrl = GRC_LCLCTRL_INT_ON_ATTN | GRC_LCLCTRL_AUTO_SEEPROM;
     if board.eeprom_wp {
@@ -2494,6 +2577,8 @@ fn bring_up(token: u64) -> Result<(), i32> {
         irq_off: AtomicBool::new(false),
         needs_reset: AtomicBool::new(false),
         keep_vlan: AtomicBool::new(true),
+        can_wake: AtomicBool::new(false),
+        wol: AtomicBool::new(false),
         carrier: AtomicBool::new(false),
         link_info: AtomicU32::new(0),
         rx_ret_pos: AtomicU32::new(0),
@@ -2513,7 +2598,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
             let _ = nic.halt(&mut hw, Kind::Shutdown);
         }
         io.w32(REG_DMA_RW_CTRL, nic.dma_rwctrl);
-        nic.init_hw(&mut rx, &mut tx, &mut hw)
+        nic.init_hw(&mut rx, &mut tx, &mut hw, true)
     };
     if let Err(error) = started {
         nic.fail("chip start failed");
@@ -2525,6 +2610,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
         DEVICES.lock().retain(|other| !Arc::ptr_eq(other, &nic));
         return Err(error);
     }
+    nic.offer_wol();
     nic.bind_intx();
     narf_module_rt::printkln!(
         "tg3: {:04x}:{:04x} chip {:#06x}{}, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",

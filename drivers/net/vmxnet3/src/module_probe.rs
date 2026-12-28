@@ -461,34 +461,37 @@ impl Vmxnet3 {
             self.failed.store(true, Ordering::Release);
             return false;
         }
-        let activated = {
-            let mut rx = self.rx.lock();
-            let mut tx = self.tx.lock();
-            if self.removed.load(Ordering::Acquire) {
-                false
-            } else {
-                self.command(VMXNET3_CMD_QUIESCE_DEV);
-                self.disable_interrupts();
-                self.command(VMXNET3_CMD_RESET_DEV);
-                let ok = self.init_rings(&mut tx, &mut rx).is_ok() && {
-                    self.write_shared();
-                    self.activate(&rx)
-                };
-                if ok {
-                    self.open_interrupt_gate();
-                }
-                ok
-            }
-        };
-        if activated {
-            self.update_link();
-        }
+        let activated = self.restart();
         let restarted = network::tx_reset(token, activated).is_ok();
         if !activated || !restarted {
             narf_module_rt::printkln!("vmxnet3: reset failed; interface down, DMA retained");
             self.failed.store(true, Ordering::Release);
             return false;
         }
+        true
+    }
+
+    /// Quiesce, reset and activate the device with empty rings.
+    fn restart(&self) -> bool {
+        {
+            let mut rx = self.rx.lock();
+            let mut tx = self.tx.lock();
+            if self.removed.load(Ordering::Acquire) {
+                return false;
+            }
+            self.command(VMXNET3_CMD_QUIESCE_DEV);
+            self.disable_interrupts();
+            self.command(VMXNET3_CMD_RESET_DEV);
+            if self.init_rings(&mut tx, &mut rx).is_err() {
+                return false;
+            }
+            self.write_shared();
+            if !self.activate(&rx) {
+                return false;
+            }
+            self.open_interrupt_gate();
+        }
+        self.update_link();
         true
     }
 
@@ -725,6 +728,30 @@ impl network::Nic for Vmxnet3 {
             }
         }
         true
+    }
+
+    fn sleeps(&self) -> bool {
+        true
+    }
+
+    /// `vmxnet3_suspend` of a device without Wake-on-LAN, which the module does
+    /// not offer.
+    fn suspend(&self) {
+        // Whoever was in the datapath is out after these.
+        let _rx = self.rx.lock();
+        let _tx = self.tx.lock();
+        self.disable_interrupts();
+    }
+
+    /// `vmxnet3_resume`.
+    fn resume(&self) -> Result<(), i32> {
+        self.reset_requested.store(false, Ordering::Release);
+        if self.restart() {
+            return Ok(());
+        }
+        narf_module_rt::printkln!("vmxnet3: no restart after a sleep; interface down");
+        self.failed.store(true, Ordering::Release);
+        Err(-5)
     }
 
     fn irq_vector(&self) -> Option<u16> {

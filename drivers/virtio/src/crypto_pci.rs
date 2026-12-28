@@ -182,6 +182,8 @@ pub fn log_device(dev: &CryptoDevice) {
 fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     let dev = attach(device, cap).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     log_device(&dev);
+    let name = format!("virtio-crypto.{}", dev.index);
+    crate::sleep::register(&name, cap, device, dev.pci.clone());
     if dev.index == 0 {
         narf_drivers::record_bound(narf_drivers::BoundDriver {
             name: String::from("vcrypto0"),

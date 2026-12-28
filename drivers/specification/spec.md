@@ -366,6 +366,11 @@ mode and clock under the controller's `registry::BusLock`, so devices share
 a bus; `/dev/spidev<B>.0` takes the same lock and is `EBUSY` while a driver
 has that chip select. The lock is a spin lock that turns preemption off
 and leaves interrupts alone: never take it from an interrupt handler.
+The Intel LPSS controller waits up to 500 ms for a message in progress when the
+system goes to sleep, then turns the port off and answers `SpiError::Suspended`
+(`pxa2xx_spi_suspend`). The late suspend keeps its private registers and turns
+its ACPI device off, and the early resume undoes both (`acpi_lpss_suspend`,
+`acpi_lpss_resume`).
 
 SPI NOR (`jedec,spi-nor` and Linux's `spi_nor_dev_ids`) and SPI NAND
 (`spi-nand`) bind this way (`narf_drivers_storage_mtd::spi_drivers`), as
@@ -391,6 +396,13 @@ tells the tty layer to make no `/dev/ttyS<N>` for a port with a device.
 `narf_bluetooth::serdev_driver` binds Bluetooth chips: Devicetree nodes on
 plain H4, and the Broadcom ACPI IDs of `hci_bcm` at the baud rate of their
 `UartSerialBus` after their shutdown and device-wakeup GPIOs are driven.
+
+A PCI serial port (`pci_serial`) is in D3 in a system sleep. Its suspend turns
+the modem lines and the interrupts off, gives the transmitter 30 ms to empty and
+clears the FIFOs; its resume programs the speed, the format, the FIFO, the modem
+lines and the interrupts that the tty had set (`uart_suspend_port`,
+`uart_resume_port`). The callbacks are in `narf_power::serial_pm`, because
+`narf-power` depends on this crate; `pci_serial::set_port_pm` hands it the ports.
 
 LINUX-GAP: no `/sys/bus/serial`, no Apple `baud` property, no DMI table of
 tablets whose UART devices are bogus
@@ -531,7 +543,9 @@ registration, and the register cache across suspend.
   (`acpi_subsys_suspend_late`). A PCI function goes through
   `pci_pm::register_pci_driver_pm`. An Intel LPSS controller also keeps its
   private registers and is in reset meanwhile. A transfer in the sleep fails with
-  `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log.
+  `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log. The i801
+  gives the firmware its `SMBHSTCFG` and `SMBHSTCNT` back in its suspend and
+  takes the host over again in its resume (`i801_pm_ops`).
 - They have runtime power management (`narf_power::runtime_pm`), with an
   autosuspend delay of 1000 ms. A transfer holds a usage reference, which it takes
   before the bus. An idle controller stops, and its ACPI device goes into the

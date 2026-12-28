@@ -44,6 +44,8 @@ working.
 - [`queue.rs`](./src/queue.rs) — split-virtqueue layout
   (`VirtqueueLayout`), descriptor / avail / used helpers, fence wrapper
   for consistent in/out memory ordering.
+- [`sleep.rs`](./src/sleep.rs): the system sleep of a virtio-PCI device,
+  with `park` and `unpark` for its queues.
 
 ## MSI-X
 

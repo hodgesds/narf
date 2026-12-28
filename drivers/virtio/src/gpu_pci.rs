@@ -47,6 +47,7 @@ use crate::pci::{
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
+use crate::sleep::{park, unpark, Calls, Parked, QueueSlot};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -259,6 +260,9 @@ fn programmed_scanout_mode(width: u32, height: u32) -> DisplayMode {
 #[doc(hidden)]
 pub struct VirtioGpuPci {
     dma: DmaDevice,
+    common: VirtioRegion,
+    negotiated: u64,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
     pub irq_vector: Option<u8>,
@@ -473,6 +477,9 @@ impl VirtioGpuPci {
 
         let me = Self {
             dma,
+            common,
+            negotiated,
+            parked: IrqSafeSpinLock::new(None),
             notify,
             notify_off_multiplier,
             irq_vector,
@@ -1436,17 +1443,8 @@ impl VirtioGpuPci {
         } else {
             (FALLBACK_SCANOUT_W, FALLBACK_SCANOUT_H)
         };
-        let scanout_bytes = (width * height * 4) as usize;
         // SAFETY: queues + buffers prepared.
-        unsafe {
-            self.resource_create_2d(1, FMT_B8G8R8X8_UNORM, width, height)?;
-            self.resource_attach_backing(
-                1,
-                self.scanout_buf.dma_addr().raw(),
-                scanout_bytes as u32,
-            )?;
-            self.set_scanout(0, 1, width, height)?;
-        }
+        unsafe { self.program_scanout(width, height) }?;
 
         // A successful SET_SCANOUT activates scanout 0 with this resource.
         // Publish that fact only after the command completes: consumers such
@@ -1455,6 +1453,83 @@ impl VirtioGpuPci {
         *self.mode.lock() = programmed_scanout_mode(width, height);
         self.ready.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Make resource 1 over the scanout buffer and show it.
+    ///
+    /// # Safety
+    /// Caller holds the request gate; the size fits the scanout buffer.
+    unsafe fn program_scanout(&self, width: u32, height: u32) -> Result<(), VirtioPciError> {
+        // SAFETY: queues + buffers prepared.
+        unsafe {
+            self.resource_create_2d(1, FMT_B8G8R8X8_UNORM, width, height)?;
+            self.resource_attach_backing(1, self.scanout_buf.dma_addr().raw(), width * height * 4)?;
+            self.set_scanout(0, 1, width, height)
+        }
+    }
+
+    fn queues(&self) -> [(u16, &QueueSlot); 2] {
+        [(0, &self.ctrl_q), (1, &self._cursor_q)]
+    }
+
+    /// `virtgpu_freeze`, after the submissions in progress. A request gets
+    /// `NoQueues` until the restore.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        // virtio_gpu_wait_queue. The gate is free between two looks: the cursor
+        // may paint meanwhile.
+        let deadline = narf_time::Deadline::after_ms(5_000);
+        narf_scheduler::responsive_spin_until(
+            || {
+                self.reap_fenced_completions();
+                !self.has_fenced_in_flight()
+            },
+            deadline,
+        );
+        let _gate = ReqGate::acquire(&self.req_gate);
+        self.reap_fenced_locked();
+        if self.has_fenced_in_flight() {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
+        // SAFETY: the driver owns the device, and the gate keeps requests out.
+        let parked = self.without_nested_flush(|| unsafe { park(&self.common, &self.queues()) })?;
+        *self.parked.lock() = Some(parked);
+        Ok(())
+    }
+
+    /// `virtgpu_restore`. The reset has cost the device its resources, so the
+    /// scanout is made again and shows what it did.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let _gate = ReqGate::acquire(&self.req_gate);
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        self.without_nested_flush(|| {
+            // SAFETY: the driver owns the device and the queue memory.
+            unsafe { unpark(&self.common, self.negotiated, parked, &self.queues()) }
+        })?;
+        if !self.is_ready() {
+            return Ok(());
+        }
+        let mode = self.mode();
+        // SAFETY: the gate is held, and the mode was checked against the buffer.
+        unsafe {
+            self.program_scanout(mode.width, mode.height)?;
+            self.flush_inner()
+        }
+    }
+
+    fn has_fenced_in_flight(&self) -> bool {
+        self.fence_slots.lock().iter().any(|slot| slot.in_flight)
+    }
+
+    /// Run `f`, which may tick the sleep pumps, with the request gate held. A
+    /// flush of the cursor pump skips, as in [`submit`](Self::submit).
+    fn without_nested_flush<R>(&self, f: impl FnOnce() -> R) -> R {
+        let cpu = &self.req_gate_submit_cpu;
+        let before = cpu.swap(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
+        let result = f();
+        cpu.store(before, Ordering::Relaxed);
+        result
     }
 
     /// Physical base address of the scanout DMA buffer. On x86_64
@@ -1979,6 +2054,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
     *CONTROLLER.lock() = Some(dev);
+    let sleep = Calls {
+        freeze: || probed_device().map_or(Ok(()), VirtioGpuPci::freeze),
+        restore: || probed_device().map_or(Ok(()), VirtioGpuPci::restore),
+    };
+    crate::sleep::register("virtio-gpu", cap, device, sleep);
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vgpu0"),
         kind: narf_drivers::BoundKind::Graphics,

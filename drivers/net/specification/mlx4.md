@@ -97,6 +97,19 @@ Linux `mlx4_en_process_tx_cq`. Every page of the shared CQ and combined
 SQ/RQ buffer has an MTT entry. Send publication writes the data segment address and key,
 then the byte count, then the owner/opcode, before ringing the doorbell.
 
+## System sleep (`suspend`, `resume`)
+
+As in `mlx4_suspend`, the driver takes everything down that the bring-up
+built (`mlx4_unload_one`): `CLOSE_PORT`, the QP to reset, the CQ, the EQ and
+the memory region back to software, `CLOSE_HCA`, `UNMAP_ICM` for each table,
+`UNMAP_ICM_AUX` and `UNMAP_FA`. A command that fails is left out. The pages
+stay with the driver until the resume, which resets the PF first
+(`mlx4_reset`) and so proves that the HCA has none of them. Then it frees them
+and runs the bring-up sequence again. If the firmware reports other
+capabilities than before, or a step fails, the interface stays down. While the
+device sleeps, the pumps and the link poll find no datapath and give no
+command. The module does the same through its SUSPEND and RESUME callback.
+
 ## Test coverage (`src/mlx4/tests.rs`, group `drivers/net/mlx4`)
 
 The kernel wire-format tests cover:
@@ -115,6 +128,8 @@ The kernel wire-format tests cover:
 - Borrowed 65,536-byte and sub-2-KiB TSO submissions through the TX queue,
   with a VLAN tag and maximum TCP header. A RAM-backed SQ, doorbell and CQ
   exercise payload DMA, socket charge lifetime and BQL completion accounting.
+- The commands of a suspend, in their order, and a sleeping device that gets
+  none. The module test runs a whole sleep against the firmware model.
 - TX staging-slot recycle; PCI match table.
 
 ## Silicon validation

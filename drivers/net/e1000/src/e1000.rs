@@ -367,9 +367,7 @@ const EXTCNF_CTRL_SWFLAG: u32 = 1 << 5;
 // bits 25:21, opcode in bits 27:26 (01 = write, 10 = read), READY in
 // bit 28, ERROR in bit 30. Values match Linux `e1000_hw.h`
 // (`E1000_MDIC_*`) and the igb crate's in-tree MDIC constants
-// (`drivers/net/igb/src/igb.rs`); the internal copper PHY lives at
-// PHY address 1 on every bound part (Linux classic e1000 uses
-// phy_addr 1 for all non-CE4100 parts; igb hardcodes the same).
+// (`drivers/net/igb/src/igb.rs`). [`phy_addr`] gives the PHY address.
 /// `E1000_MDIC` — MDI Control.
 const REG_MDIC: u64 = 0x0020;
 /// `E1000_MDIC_DATA_MASK` — data field of an MDIC word.
@@ -378,8 +376,6 @@ const MDIC_DATA_MASK: u32 = 0x0000_FFFF;
 const MDIC_REG_SHIFT: u32 = 16;
 /// `E1000_MDIC_PHY_SHIFT` — PHY-address field shift.
 const MDIC_PHY_SHIFT: u32 = 21;
-/// Internal-PHY address (1) placed in the MDIC PHY field.
-const MDIC_PHY_ADDR: u32 = 1 << MDIC_PHY_SHIFT;
 /// `E1000_MDIC_OP_WRITE` — MDIC write opcode.
 const MDIC_OP_WRITE: u32 = 0x0400_0000;
 /// `E1000_MDIC_OP_READ` — MDIC read opcode.
@@ -1219,6 +1215,10 @@ pub use rx_mode::RxMode;
 #[path = "e1000_sleep.rs"]
 pub mod sleep;
 
+/// The same for a classic 8254x.
+#[path = "e1000_wol.rs"]
+mod wol;
+
 /// LINUX-GAP: the stack does not put every multicast group it listens to on the
 /// device's list, so all of them are received.
 const ALWAYS_ALL_MULTICAST: bool = !narf_net::iface::STACK_REGISTERS_MC_GROUPS;
@@ -1755,14 +1755,27 @@ fn release_phy_swflag(mmio: &MmioRegion, owned: bool) {
     }
 }
 
-/// Build an MDIC read command word for `reg` (internal PHY address 1).
-fn mdic_read_cmd(reg: u32) -> u32 {
-    ((reg & 0x1F) << MDIC_REG_SHIFT) | MDIC_PHY_ADDR | MDIC_OP_READ
+/// Where the registers 0 to 15 of the PHY are. The PHY of a PCH part has
+/// them, its page 0, at address 2, and the pages from 768 on at address 1
+/// (Linux `e1000_get_phy_addr_for_hv_page`). Every other bound part has one
+/// PHY, at address 1.
+fn phy_addr(did: u16) -> u32 {
+    if is_pch_part(did) {
+        2
+    } else {
+        1
+    }
 }
 
-/// Build an MDIC write command word for `reg` carrying `data`.
-fn mdic_write_cmd(reg: u32, data: u16) -> u32 {
-    (data as u32) | ((reg & 0x1F) << MDIC_REG_SHIFT) | MDIC_PHY_ADDR | MDIC_OP_WRITE
+/// Build an MDIC read command word for `reg` of the PHY at `addr`.
+fn mdic_read_cmd(addr: u32, reg: u32) -> u32 {
+    ((reg & 0x1F) << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_READ
+}
+
+/// Build an MDIC write command word for `reg` of the PHY at `addr`, carrying
+/// `data`.
+fn mdic_write_cmd(addr: u32, reg: u32, data: u16) -> u32 {
+    (data as u32) | ((reg & 0x1F) << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_WRITE
 }
 
 /// Extract the 16-bit data field from a completed MDIC word.
@@ -2085,12 +2098,12 @@ pub fn flow_control_watermarks(pba_rxa_kb: u32, max_frame: u32) -> Option<(u32, 
 /// `responsive_spin_until` bound, strictly looser), then fail on
 /// the ERROR bit and return the low 16 bits. No SWFLAG scoping
 /// here — callers (`E1000::phy_read`) own the per-access handshake.
-fn mdic_read(mmio: &MmioRegion, reg: u32) -> Result<u16, E1000Error> {
+fn mdic_read(mmio: &MmioRegion, addr: u32, reg: u32) -> Result<u16, E1000Error> {
     // SAFETY: identity-mapped MMIO; MDIC is inside the e1000 BAR0
     // register window on every bound part.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     unsafe {
-        mmio.write32(REG_MDIC, mdic_read_cmd(reg));
+        mmio.write32(REG_MDIC, mdic_read_cmd(addr, reg));
     }
     let ready = narf_scheduler::responsive_spin_until(
         // SAFETY: identity-mapped MMIO.
@@ -2117,12 +2130,12 @@ fn mdic_read(mmio: &MmioRegion, reg: u32) -> Result<u16, E1000Error> {
 /// path). The write path checks READY only — Linux does not test
 /// the ERROR bit here either. No SWFLAG scoping here — callers
 /// (`E1000::phy_write`) own the per-access handshake.
-fn mdic_write(mmio: &MmioRegion, reg: u32, data: u16) -> Result<(), E1000Error> {
+fn mdic_write(mmio: &MmioRegion, addr: u32, reg: u32, data: u16) -> Result<(), E1000Error> {
     // SAFETY: identity-mapped MMIO; MDIC is inside the e1000 BAR0
     // register window on every bound part.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     unsafe {
-        mmio.write32(REG_MDIC, mdic_write_cmd(reg, data));
+        mmio.write32(REG_MDIC, mdic_write_cmd(addr, reg, data));
     }
     let ready = narf_scheduler::responsive_spin_until(
         // SAFETY: identity-mapped MMIO.
@@ -2148,12 +2161,12 @@ fn mdic_write(mmio: &MmioRegion, reg: u32, data: u16) -> Result<(), E1000Error> 
 /// IPCNFG/EEER only (exactly Linux's `e1000_set_eee_pchlan`),
 /// so no MMD write helper is provided — an unused one would be
 /// dead code, and inventing a use for it would diverge from Linux.
-fn mmd_read(mmio: &MmioRegion, dev: u16, reg: u16) -> Result<u16, E1000Error> {
-    mdic_write(mmio, PHY_MMDAC, dev)?;
-    mdic_write(mmio, PHY_MMDAAD, reg)?;
-    mdic_write(mmio, PHY_MMDAC, dev | MMDAC_FUN_DATA)?;
-    let result = mdic_read(mmio, PHY_MMDAAD);
-    let cleanup = mdic_write(mmio, PHY_MMDAC, 0);
+fn mmd_read(mmio: &MmioRegion, addr: u32, dev: u16, reg: u16) -> Result<u16, E1000Error> {
+    mdic_write(mmio, addr, PHY_MMDAC, dev)?;
+    mdic_write(mmio, addr, PHY_MMDAAD, reg)?;
+    mdic_write(mmio, addr, PHY_MMDAC, dev | MMDAC_FUN_DATA)?;
+    let result = mdic_read(mmio, addr, PHY_MMDAAD);
+    let cleanup = mdic_write(mmio, addr, PHY_MMDAC, 0);
     cleanup?;
     result
 }
@@ -2166,13 +2179,13 @@ fn mmd_read(mmio: &MmioRegion, dev: u16, reg: u16) -> Result<u16, E1000Error> {
 /// it calls this directly), and `E1000::autoneg_setup` takes it
 /// for the sequence. Must NOT be called with no SWFLAG held on a
 /// PCH part with an active ME.
-fn autoneg_setup_mmio(mmio: &MmioRegion) -> Result<(), E1000Error> {
-    let anar = mdic_read(mmio, PHY_ANAR)?;
-    mdic_write(mmio, PHY_ANAR, aneg_anar_next(anar))?;
-    let gbcr = mdic_read(mmio, PHY_GBCR)?;
-    mdic_write(mmio, PHY_GBCR, aneg_gbcr_next(gbcr))?;
-    let bmcr = mdic_read(mmio, PHY_BMCR)?;
-    mdic_write(mmio, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
+fn autoneg_setup_mmio(mmio: &MmioRegion, addr: u32) -> Result<(), E1000Error> {
+    let anar = mdic_read(mmio, addr, PHY_ANAR)?;
+    mdic_write(mmio, addr, PHY_ANAR, aneg_anar_next(anar))?;
+    let gbcr = mdic_read(mmio, addr, PHY_GBCR)?;
+    mdic_write(mmio, addr, PHY_GBCR, aneg_gbcr_next(gbcr))?;
+    let bmcr = mdic_read(mmio, addr, PHY_BMCR)?;
+    mdic_write(mmio, addr, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
     Ok(())
 }
 
@@ -2207,10 +2220,15 @@ fn disable_eee_pchlan(mmio: &MmioRegion) {
 struct WakeState {
     /// The `WUFC_*` filters to arm (`adapter->wol`).
     wufc: u32,
+    /// The filters that the EEPROM of a classic 8254x asks for
+    /// (`adapter->eeprom_wol`).
+    eeprom_wol: u32,
     /// The PHY wakes the MAC (`FLAG2_HAS_PHY_WAKEUP`).
     phy_wakeup: bool,
     /// PHY identifier with its revision, 0 when it did not answer.
     phy_id: u32,
+    /// K1 stays off in this machine (`FLAG2_DISABLE_K1`).
+    k1_off: bool,
     /// Low power idle was on when the sleep began.
     eee: bool,
     /// The PCI function, or `None` for a register model.
@@ -2630,7 +2648,7 @@ impl E1000 {
         //    SWFLAG is already held (step 0) on PCH parts, so the
         //    raw mmio sequence is correct here; the `E1000`
         //    method must NOT be used (it would release early).
-        let _ = autoneg_setup_mmio(&mmio);
+        let _ = autoneg_setup_mmio(&mmio, phy_addr(device.id.device));
 
         // 2. Read MAC from RAL/RAH.
         // SAFETY: `mmio` was mapped from BAR0; `REG_RAL0` is a valid 32-bit
@@ -3925,8 +3943,8 @@ impl E1000 {
     // differing: (1) no PCI power-state transition — the bus layer
     // owns PCI config, this driver never power-gates the function;
     // (2) no PHY power-down on suspend, so its autoneg advertisement
-    // persists; (3) a classic 8254x arms no Wake-on-LAN. The 82574L
-    // and the PCH parts follow Linux in (2) and (3): see `sleep`.
+    // persists. The 82574L and the PCH parts follow Linux in this: see
+    // `sleep`.
     // The function sleeps in D3, so resume is a full reset and rebuild.
     //
     // Flag ordering matters: suspend sets `suspended` BEFORE the
@@ -4034,6 +4052,13 @@ impl E1000 {
             let may_wake = wake.function.is_none_or(|function| function.may_wake());
             let wufc = if may_wake { wake.wufc } else { 0 };
             nic.suspend(wufc, wake.phy_wakeup, rctl, wake.eee);
+        } else {
+            let wake = *self.wake.lock();
+            self.classic().suspend(wake.wufc, rctl);
+            // The last word is ethtool's here, not that of sysfs.
+            if let Some(function) = wake.function {
+                function.set(wake.wufc != 0);
+            }
         }
         self.lsc_pending.store(false, Ordering::Release);
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
@@ -4067,6 +4092,9 @@ impl E1000 {
             let _ = self.autoneg_setup();
             let _ = self.set_pause(self.pause());
         }
+        if nic.is_none() {
+            self.classic().resume();
+        }
         self.suspended.store(false, Ordering::Release);
         Ok(())
     }
@@ -4077,7 +4105,19 @@ impl E1000 {
             mmio: &self.mmio,
             flash: self.flash.as_ref(),
         };
-        sleep::Nic::new(bars, self.did, self.wake.lock().phy_id)
+        let wake = *self.wake.lock();
+        Some(sleep::Nic::new(bars, self.did, wake.phy_id)?.without_k1(wake.k1_off))
+    }
+
+    /// The registers of a classic 8254x, as `wol` drives them.
+    fn classic(&self) -> wol::Classic<sleep::Bars<'_>> {
+        wol::Classic {
+            regs: sleep::Bars {
+                mmio: &self.mmio,
+                flash: None,
+            },
+            did: self.did,
+        }
     }
 
     /// Whether the driver lets the link go to low power idle.
@@ -4087,17 +4127,33 @@ impl E1000 {
     }
 
     /// The Wake-on-LAN half of `e1000_probe`: the magic packet wakes when the
-    /// NVM says so.
+    /// NVM says so. And K1 as the machine needs it, which every later reset
+    /// asks for.
     fn init_wake(&self, function: crate::wake::WakeFunction) {
+        let mut system = [narf_firmware_smbios::SmbiosSystem::ZERO];
+        let k1_off = narf_firmware_smbios::copy_system(&mut system) > 0
+            && sleep::k1_stays_off(self.did, &system[0]);
+        self.wake.lock().k1_off = k1_off;
         let Some(nic) = self.sleep_nic() else {
+            let eeprom_wol = self.classic().eeprom_wol();
+            *self.wake.lock() = WakeState {
+                wufc: eeprom_wol,
+                eeprom_wol,
+                function: Some(function),
+                ..WakeState::default()
+            };
+            function.set(eeprom_wol != 0);
             return;
         };
+        nic.init_k1();
         let (magic, phy_wakeup) = nic.wake_config();
         let wufc = if magic { sleep::WUFC_MAG } else { 0 };
         *self.wake.lock() = WakeState {
             wufc,
+            eeprom_wol: 0,
             phy_wakeup,
             phy_id: nic.read_phy_id(),
+            k1_off,
             eee: false,
             function: Some(function),
         };
@@ -4106,16 +4162,33 @@ impl E1000 {
         }
     }
 
-    /// Linux `e1000_get_wol` (e1000e): the supported and the armed `WAKE_*`
-    /// options. LINUX-GAP: a classic 8254x (`e1000_get_wol` of e1000) reports
-    /// none, for the driver cannot read its NVM.
+    /// Whether the function can wake the machine (`device_can_wakeup`).
+    fn can_wake(&self) -> bool {
+        let function = self.wake.lock().function;
+        function.is_none_or(|function| function.can_wake())
+    }
+
+    /// Linux `e1000_get_wol` of e1000e and of e1000: the supported and the
+    /// armed `WAKE_*` options. Only an e1000e wakes on a link change.
     pub fn wol(&self) -> (u32, u32) {
         use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
         let wake = *self.wake.lock();
-        let can_wake = wake.function.is_none_or(|function| function.can_wake());
-        if sleep::Part::of(self.did).is_none() || !can_wake {
-            return (0, 0);
-        }
+        let can_wake = self.can_wake();
+        let frames = WAKE_UCAST | WAKE_MCAST | WAKE_BCAST | WAKE_MAGIC;
+        let supported = if sleep::Part::of(self.did).is_some() {
+            if !can_wake {
+                return (0, 0);
+            }
+            frames | WAKE_PHY
+        } else {
+            if self.classic().excluded(wake.eeprom_wol) {
+                return (0, 0);
+            }
+            if !can_wake {
+                return (frames, 0);
+            }
+            frames
+        };
         let mut wolopts = 0;
         for (filter, option) in [
             (sleep::WUFC_EX, WAKE_UCAST),
@@ -4128,16 +4201,21 @@ impl E1000 {
                 wolopts |= option;
             }
         }
-        let supported = WAKE_UCAST | WAKE_MCAST | WAKE_BCAST | WAKE_MAGIC | WAKE_PHY;
         (supported, wolopts)
     }
 
-    /// Linux `e1000_set_wol` (e1000e): the next system sleep arms these.
+    /// Linux `e1000_set_wol` of e1000e and of e1000: the next system sleep
+    /// arms these.
     pub fn set_wol(&self, wolopts: u32) -> Result<(), i32> {
         use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
         const EOPNOTSUPP: i32 = 95;
         let (supported, _) = self.wol();
-        if supported == 0 || wolopts & !supported != 0 {
+        if supported == 0 || !self.can_wake() {
+            // A classic 8254x that cannot wake takes the wish not to.
+            let refused = wolopts != 0 || sleep::Part::of(self.did).is_some();
+            return if refused { Err(EOPNOTSUPP) } else { Ok(()) };
+        }
+        if wolopts & !supported != 0 {
             return Err(EOPNOTSUPP);
         }
         let mut wufc = 0;
@@ -4298,6 +4376,9 @@ impl E1000 {
         if !cleared {
             return Err(E1000Error::Other("e1000 reset did not self-clear"));
         }
+        if let Some(nic) = self.sleep_nic().filter(|_| slept.is_none()) {
+            nic.init_k1();
+        }
         // Zero the TX ring: a descriptor the reset abandoned keeps
         // whatever DD state it had, and a later frame's DD bit on
         // the same slot must not stand in for a dropped one. (The
@@ -4451,8 +4532,8 @@ impl E1000 {
 // power-state transition — the bus layer owns PCI config and puts the
 // function into D3 (`narf_power::pci_bus_pm`), so resume is a full
 // reset and rebuild. The PHY and Wake-on-LAN of the 82574L and of the
-// PCH parts follow in `sleep`; a classic 8254x keeps its PHY up and arms
-// no Wake-on-LAN.
+// PCH parts follow in `sleep`, the Wake-on-LAN of a classic 8254x in
+// `wol`. A classic 8254x keeps its PHY up.
 mod pm {
     use super::{MmioRegion, REG_ICR, REG_IMC, REG_RCTL, REG_TCTL};
     use crate::e1000::E1000;
@@ -5600,7 +5681,7 @@ impl E1000 {
         } else {
             false
         };
-        let r = mdic_read(&self.mmio, reg);
+        let r = mdic_read(&self.mmio, phy_addr(self.did), reg);
         if self.pch_part {
             release_phy_swflag(&self.mmio, owned);
         }
@@ -5616,7 +5697,7 @@ impl E1000 {
         } else {
             false
         };
-        let r = mdic_write(&self.mmio, reg, data);
+        let r = mdic_write(&self.mmio, phy_addr(self.did), reg, data);
         if self.pch_part {
             release_phy_swflag(&self.mmio, owned);
         }
@@ -5677,8 +5758,9 @@ impl E1000 {
         // SAFETY: STATUS (0x0008) is a 32-bit read-only status register
         // inside the mapped BAR0 window on every PCH part.
         let status = unsafe { self.mmio.read32(REG_STATUS) };
-        let partner = mmd_read(&self.mmio, EEE_MMD_DEV, EEE_MMD_LP_ADV)?;
-        let partner2 = mmd_read(&self.mmio, EEE_MMD_DEV, EEE_MMD_LP_ADV2)?;
+        let addr = phy_addr(self.did);
+        let partner = mmd_read(&self.mmio, addr, EEE_MMD_DEV, EEE_MMD_LP_ADV)?;
+        let partner2 = mmd_read(&self.mmio, addr, EEE_MMD_DEV, EEE_MMD_LP_ADV2)?;
         let advertised = (if ipcnfg & IPCNFG_EEE_100M_AN != 0 {
             EEE_ADV_100M
         } else {
@@ -5741,8 +5823,9 @@ impl E1000 {
             self.mmio.write32(REG_IPCNFG, ipcnfg_next);
             self.mmio.write32(REG_EEER, eeer_next);
         }
-        let bmcr = mdic_read(&self.mmio, PHY_BMCR)?;
-        mdic_write(&self.mmio, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
+        let addr = phy_addr(self.did);
+        let bmcr = mdic_read(&self.mmio, addr, PHY_BMCR)?;
+        mdic_write(&self.mmio, addr, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
         Ok(())
     }
 
@@ -5786,7 +5869,7 @@ impl E1000 {
         } else {
             false
         };
-        let r = autoneg_setup_mmio(&self.mmio);
+        let r = autoneg_setup_mmio(&self.mmio, phy_addr(self.did));
         if self.pch_part {
             release_phy_swflag(&self.mmio, owned);
         }
@@ -6528,17 +6611,25 @@ mod tests {
     );
     fn smoke_mdic_command_words() -> TestResult {
         // Read of PHYSID1 (reg 2): OP_READ | phy 1 | reg 2.
-        if super::mdic_read_cmd(super::PHY_ID1) != 0x0822_0000 {
+        let addr = super::phy_addr(super::E1000_DEV_82540EM);
+        if super::mdic_read_cmd(addr, super::PHY_ID1) != 0x0822_0000 {
             return TestResult::Fail("e1000 MDIC read command word wrong");
         }
         // Write of 0x1140 to reg 0: OP_WRITE | phy 1 | data.
-        if super::mdic_write_cmd(0, 0x1140) != 0x0420_1140 {
+        if super::mdic_write_cmd(addr, 0, 0x1140) != 0x0420_1140 {
             return TestResult::Fail("e1000 MDIC write command word wrong");
         }
         // Register field is 5 bits: reg 0x3F masks to 0x1F.
-        if super::mdic_read_cmd(0x3F) != (super::MDIC_OP_READ | super::MDIC_PHY_ADDR | (0x1F << 16))
-        {
+        if super::mdic_read_cmd(addr, 0x3F) != 0x083F_0000 {
             return TestResult::Fail("e1000 MDIC register field not masked to 5 bits");
+        }
+        // Page 0 of the PHY of a PCH part answers at address 2.
+        let addr = super::phy_addr(super::E1000E_DEV_I219LM);
+        if super::mdic_read_cmd(addr, super::PHY_ID1) != 0x0842_0000
+            || super::mdic_write_cmd(addr, 0, 0x1140) != 0x0440_1140
+            || super::phy_addr(super::E1000E_DEV_82574L) != 1
+        {
+            return TestResult::Fail("e1000 asked the wrong PHY address for page 0");
         }
         // Data extraction masks off READY/ERROR/opcode bits.
         if super::mdic_data(0x5000_1234) != 0x1234 {
@@ -7793,15 +7884,64 @@ mod tests {
     }
     kernel_test_in!("drivers/net/e1000", smoke_e1000_resume_from_d3);
 
+    /// `e1000_get_wol`, `e1000_set_wol`, `__e1000_shutdown` and
+    /// `e1000_resume` of a classic 8254x.
+    fn smoke_e1000_classic_wol() -> TestResult {
+        use super::sleep::{REG_WUC, REG_WUFC, REG_WUS, WUC_PME_EN, WUFC_MAG, WUFC_MC};
+        use crate::wake::{WAKE_MAGIC, WAKE_MCAST, WAKE_PHY};
+        let mut fixture = TxTimeoutFixture::new();
+        let device = fixture.device.as_mut().expect("fixture device");
+        if device.wol().0 & (WAKE_MAGIC | WAKE_PHY) != WAKE_MAGIC
+            || device.set_wol(WAKE_PHY) != Err(95)
+            || device.set_wol(WAKE_MAGIC | WAKE_MCAST).is_err()
+            || device.wol().1 != WAKE_MAGIC | WAKE_MCAST
+        {
+            return TestResult::Fail("ethtool did not change what the 82540EM arms");
+        }
+        if device.suspend().is_err() {
+            return TestResult::Fail("e1000 fixture suspend failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let read = |device: &E1000, reg| unsafe { device.mmio.read32(reg) };
+        let receiver = super::RCTL_EN | super::RCTL_MPE;
+        // `E1000_CTRL_ADVD3WUC` and `E1000_CTRL_EN_PHY_PWR_MGMT`.
+        let power = 0x0030_0000;
+        if read(device, REG_WUFC) != WUFC_MAG | WUFC_MC
+            || read(device, REG_WUC) != WUC_PME_EN
+            || read(device, super::REG_RCTL) & receiver != receiver
+            || read(device, super::REG_CTRL) & power != power
+        {
+            return TestResult::Fail("the 82540EM sleeps without its wake-up filters");
+        }
+        if device.resume().is_err() || read(device, REG_WUC) != 0 || read(device, REG_WUS) != !0 {
+            return TestResult::Fail("the 82540EM kept its wake-up state after the sleep");
+        }
+        if device.set_wol(0).is_err()
+            || device.suspend().is_err()
+            || read(device, REG_WUFC) != 0
+            || read(device, super::REG_RCTL) & super::RCTL_EN != 0
+            || device.resume().is_err()
+        {
+            return TestResult::Fail("the 82540EM looks for frames that nobody asked for");
+        }
+        // `e1000_wol_exclusion`.
+        device.did = super::E1000_DEV_82545EM;
+        if device.wol() != (0, 0)
+            || device.set_wol(WAKE_MAGIC) != Err(95)
+            || device.set_wol(0).is_err()
+        {
+            return TestResult::Fail("the 82545EM took a Wake-on-LAN option");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/e1000", smoke_e1000_classic_wol);
+
     /// `e1000_get_wol` and `e1000_set_wol` of e1000e.
     fn smoke_e1000e_ethtool_wol() -> TestResult {
         use super::sleep::{WUFC_LNKC, WUFC_MAG};
         use crate::wake::{WAKE_MAGIC, WAKE_PHY};
         let mut fixture = TxTimeoutFixture::new();
         let device = fixture.device.as_mut().expect("fixture device");
-        if device.wol() != (0, 0) || device.set_wol(WAKE_MAGIC) != Err(95) {
-            return TestResult::Fail("a classic 8254x took a Wake-on-LAN option");
-        }
         device.did = super::E1000E_DEV_82574L;
         if device.wol().0 & (WAKE_MAGIC | WAKE_PHY) != WAKE_MAGIC | WAKE_PHY
             || device.set_wol(WAKE_MAGIC | WAKE_PHY).is_err()
