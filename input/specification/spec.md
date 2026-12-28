@@ -322,7 +322,10 @@ All code is derived strictly from the references below.
   nothing. A transport without input processing of its own calls
   `HidDevice::bind`, which offers the device to the driver installed with
   `set_probe`; a bound `HidDriver` gets every report after the
-  subscribers and is dropped on `unregister`.
+  subscribers and is dropped on `unregister`. One report runs at a time and one
+  that comes meanwhile is lost, as with `driver_input_lock`; `unregister` drops
+  the driver after the report that runs. It waits for that if its caller may
+  sleep, and leaves the drop to a task if not.
   The one change hook (`set_change_hook`, installed by the
   filesystem's hidraw publisher) sees `Added` / `Removed`, with
   devices registered before it replayed; it runs with no registry

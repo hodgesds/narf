@@ -32,11 +32,13 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::task::Poll;
 
 use async_trait::async_trait;
 use narf_lib::id::DomainId;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, SharedRegistryLock};
-use narf_scheduler::domain_scope::NestedDomainScope;
+use narf_lib::waker_list::WakerSlot;
+use narf_scheduler::domain_scope::{finish_release, NestedDomainScope};
 
 /// `HID_MAX_DESCRIPTOR_SIZE`: the largest report descriptor accepted.
 pub const HID_MAX_DESCRIPTOR_SIZE: usize = 4096;
@@ -131,7 +133,7 @@ pub trait HidTransport: Send + Sync + core::fmt::Debug {
 }
 
 /// What takes a device's reports apart (`struct hid_driver`, bound).
-/// Dropping it is `hid_driver::remove`.
+/// Dropping it is `hid_driver::remove`; no report runs then.
 pub trait HidDriver: Send + Sync {
     /// One input report, as received.
     fn report(&self, data: &[u8]);
@@ -177,6 +179,50 @@ pub struct HidDevice {
     driver: IrqSafeSpinLock<Option<Arc<dyn HidDriver>>>,
     /// `hdev->ll_open_count`.
     opens: IrqSafeSpinLock<u32>,
+    input: InputTurn,
+    /// [`unregister`] has begun.
+    removed: AtomicBool,
+}
+
+/// `hdev->driver_input_lock`: one report at a time, and none while the driver
+/// is removed.
+struct InputTurn {
+    taken: AtomicBool,
+    /// The removal that waits for the report that runs.
+    free: WakerSlot,
+}
+
+impl InputTurn {
+    const fn new() -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            free: WakerSlot::new(),
+        }
+    }
+
+    /// `down_trylock`.
+    fn take(&self) -> bool {
+        !self.taken.swap(true, Ordering::AcqRel)
+    }
+
+    /// `up`.
+    fn give_back(&self) {
+        self.taken.store(false, Ordering::Release);
+        self.free.wake();
+    }
+
+    /// `down`, for the one removal of the device.
+    async fn wait(&self) {
+        core::future::poll_fn(|cx| {
+            self.free.set(cx.waker());
+            if self.take() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
 }
 
 impl core::fmt::Debug for HidDevice {
@@ -222,11 +268,22 @@ impl HidDevice {
 
     /// Hand one input report, exactly as received (report ID first
     /// when the device uses IDs), to every subscriber
-    /// (`hid_input_report` → `hidraw_report_event`).
+    /// (`hid_input_report` → `hidraw_report_event`). A report that comes
+    /// while another one runs is lost (`-EBUSY`), as in Linux.
     pub fn report_in(&self, data: &[u8]) {
-        if !self.is_alive() {
+        if !self.input.take() {
             return;
         }
+        // Asked with the turn taken: `unregister` says that the device is gone
+        // and then waits for the turn.
+        if self.is_alive() {
+            self.deliver(data);
+        }
+        self.input.give_back();
+    }
+
+    /// [`Self::report_in`] with the turn taken.
+    fn deliver(&self, data: &[u8]) {
         // Snapshot so a sink runs without the lock (it may wake a
         // poller, which may subscribe or unsubscribe).
         let sinks: Vec<ReportSink> = self.sinks.lock().iter().map(|(_, s)| s.clone()).collect();
@@ -368,17 +425,28 @@ pub fn register(mut info: HidInfo, transport: Arc<dyn HidTransport>) -> Arc<HidD
         next_sink: AtomicU32::new(1),
         driver: IrqSafeSpinLock::new(None),
         opens: IrqSafeSpinLock::new(0),
+        input: InputTurn::new(),
+        removed: AtomicBool::new(false),
     });
     DEVICES.lock().push(dev.clone());
     notify(&dev, Change::Added);
     dev
 }
 
-/// Remove a device (`hid_destroy_device`): it stops delivering reports, its
-/// driver and subscribers are dropped, it is closed, and the publisher is
-/// told. Opens that
-/// still hold the `Arc` see [`HidDevice::is_alive`] go false.
+/// Remove a device (`hid_destroy_device`): it stops delivering reports, is
+/// closed, its subscribers and its driver are dropped, and the publisher is
+/// told. Opens that still hold the `Arc` see [`HidDevice::is_alive`] go false.
+///
+/// The driver goes when no report runs in it, as `hid_device_remove` takes
+/// `driver_input_lock`. A caller that may sleep waits for that. For another one,
+/// if a report is under way, a task drops the driver and tells the publisher
+/// after it ([`finish_release`]).
+///
+/// A second call does nothing. Not to be called from a report of this device.
 pub fn unregister(dev: &Arc<HidDevice>) {
+    if dev.removed.swap(true, Ordering::AcqRel) {
+        return;
+    }
     {
         // With the lock, so that no open or close is under way or follows.
         let mut opens = dev.opens.lock();
@@ -389,6 +457,23 @@ pub fn unregister(dev: &Arc<HidDevice>) {
     }
     DEVICES.lock().retain(|d| !Arc::ptr_eq(d, dev));
     dev.sinks.lock().clear();
+    if dev.input.take() {
+        remove_driver(dev);
+        return;
+    }
+    let dev = dev.clone();
+    let _ = finish_release(
+        async move {
+            dev.input.wait().await;
+            remove_driver(&dev);
+        },
+        DomainId::DRIVER_3,
+    );
+}
+
+/// `hid_device_remove` with the turn taken. It is not given back: the device
+/// takes no more reports.
+fn remove_driver(dev: &Arc<HidDevice>) {
     let driver = dev.driver.lock().take();
     in_driver(|| drop(driver));
     notify(dev, Change::Removed);
@@ -488,4 +573,106 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("input/hid", smoke_hid_driver_runs_in_the_input_domain);
+
+    /// Reports that have begun and ended, and whether the driver went between.
+    #[derive(Default)]
+    struct Course {
+        begun: AtomicU32,
+        ended: AtomicU32,
+        cut: AtomicBool,
+        dropped: AtomicBool,
+    }
+    /// A driver whose reports take a while.
+    struct Slow(Arc<Course>);
+    impl HidDriver for Slow {
+        fn report(&self, _data: &[u8]) {
+            self.0.begun.fetch_add(1, Ordering::AcqRel);
+            narf_scheduler::block_on_any(narf_time::sleep_ms(20));
+            self.0.ended.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            let runs = self.0.begun.load(Ordering::Acquire) != self.0.ended.load(Ordering::Acquire);
+            self.0.cut.store(runs, Ordering::Release);
+            self.0.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    fn rounds_until(done: impl Fn() -> bool) -> bool {
+        let end = narf_time::Deadline::after_ms(2_000);
+        while !done() {
+            if end.expired() {
+                return false;
+            }
+            let _ = narf_scheduler::poll_one_round();
+            core::hint::spin_loop();
+        }
+        true
+    }
+
+    fn on_a_stack(work: impl FnOnce() + Send + 'static) {
+        narf_scheduler::spawn_stackful_with_spec(
+            async move { work() },
+            narf_scheduler::TaskSpec::kernel_any(),
+            narf_scheduler::StackfulOptions::default(),
+        );
+    }
+
+    /// The driver of a removed device goes after the report that runs in it:
+    /// `unregister` waits where it can sleep, and leaves it to a task where it
+    /// cannot.
+    fn smoke_hid_removal_waits_for_a_report() -> TestResult {
+        for sleeps in [true, false] {
+            let course = narf_lib::sync::shared_arc(Course::default());
+            let info = HidInfo {
+                bus: 3,
+                name: String::from("Removal test"),
+                ..HidInfo::default()
+            };
+            let dev = register(info, narf_lib::sync::shared_arc(Nowhere));
+            *dev.driver.lock() = Some(narf_lib::sync::shared_arc(Slow(course.clone())));
+
+            let reported = dev.clone();
+            on_a_stack(move || reported.report_in(&[1]));
+            if !rounds_until(|| course.begun.load(Ordering::Acquire) == 1) {
+                return TestResult::Fail("the report did not reach the driver");
+            }
+            // As `down_trylock` in `hid_input_report` has it.
+            dev.report_in(&[2]);
+            if course.begun.load(Ordering::Acquire) != 1 {
+                return TestResult::Fail("two reports ran in a driver at once");
+            }
+
+            let returned = Arc::new(AtomicU32::new(0));
+            if sleeps {
+                let (gone, seen, back) = (dev.clone(), course.clone(), returned.clone());
+                on_a_stack(move || {
+                    unregister(&gone);
+                    let over = seen.dropped.load(Ordering::Acquire);
+                    back.store(if over { 1 } else { 2 }, Ordering::Release);
+                });
+                if !rounds_until(|| returned.load(Ordering::Acquire) != 0) {
+                    return TestResult::Fail("the removal did not return");
+                }
+                if returned.load(Ordering::Acquire) != 1 {
+                    return TestResult::Fail("the removal returned before the driver was gone");
+                }
+            } else {
+                unregister(&dev);
+            }
+            if !rounds_until(|| course.dropped.load(Ordering::Acquire)) {
+                return TestResult::Fail("the driver was never dropped");
+            }
+            if course.cut.load(Ordering::Acquire) {
+                return TestResult::Fail("the driver was dropped under its report");
+            }
+            dev.report_in(&[3]);
+            if dev.is_alive() || course.begun.load(Ordering::Acquire) != 1 {
+                return TestResult::Fail("a removed device took a report");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("input/hid", smoke_hid_removal_waits_for_a_report);
 }
