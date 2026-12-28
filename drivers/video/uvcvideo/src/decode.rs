@@ -24,6 +24,7 @@ use crate::negotiate::negotiated_frame_limit;
 use crate::payload::{
     append_within, ReassemblyConfig, BFH_EOF, BFH_ERR, BFH_FID, FRAMING_EOF, FRAMING_FID,
 };
+use crate::quirks;
 use crate::streaming::{PixelFmt, StreamFormat};
 
 /// The parameter `hwtimestamps`: a frame has the time that the camera's clock
@@ -72,11 +73,13 @@ pub struct DecoderConfig {
     /// `dwMaxPayloadTransferSize`. A payload may take several bulk transfers,
     /// and it is over when it has this many bytes.
     pub max_payload: u32,
+    /// Those of [`quirks::DECODING`] that the camera has.
+    pub quirks: u32,
 }
 
 impl DecoderConfig {
     /// For the stream that the camera is committed to.
-    pub fn for_stream(formats: &[StreamFormat], control: &VsProbeCommit) -> Self {
+    pub fn for_stream(formats: &[StreamFormat], control: &VsProbeCommit, quirks: u32) -> Self {
         let mut formats_of = formats
             .iter()
             .filter(|f| f.format_index == control.format_index);
@@ -92,6 +95,10 @@ impl DecoderConfig {
             bounds,
             frame_bytes: raw.then_some(bounds.max_frame_size),
             max_payload: control.max_payload_transfer_size,
+            quirks: match pixels {
+                Some(PixelFmt::Mjpeg) => quirks & quirks::DECODING,
+                _ => quirks & quirks::DECODING & !quirks::MJPEG_NO_EOF,
+            },
         }
     }
 
@@ -222,6 +229,16 @@ impl Decoder {
         if begins && !self.frame.data.is_empty() {
             self.finish(done);
         }
+        // This camera marks no end, but a picture begins with an SOI.
+        let quirks = self.config.quirks;
+        if quirks & quirks::MJPEG_NO_EOF != 0
+            && !self.frame.data.is_empty()
+            && data.starts_with(&[0xff, 0xd8])
+        {
+            self.frame.damaged = true;
+            self.finish(done);
+            begins = true;
+        }
         // Only the segments of a stream follow each other without a mark.
         begins |= bounds.stream_based && !self.active;
         if begins {
@@ -230,12 +247,17 @@ impl Decoder {
             self.frame.timestamp = host.now();
         }
         let empty = self.frame.data.is_empty();
-        self.pts = self.clock.learn(payload, empty, host).or(self.pts);
+        let steady = quirks & quirks::INVALID_DEVICE_SOF == 0;
+        let pts = self.clock.learn(payload, empty, steady, host);
+        self.pts = pts.or(self.pts);
         self.frame.damaged |= flags & BFH_ERR != 0;
         self.last_fid = Some(fid);
         if !self.active {
             // The rest of a frame that is over already.
             if !begins {
+                if flags & BFH_EOF != 0 {
+                    self.expect_next();
+                }
                 return None;
             }
             self.active = true;
@@ -263,8 +285,20 @@ impl Decoder {
         let bounds = self.config.bounds;
         let marks = !bounds.stream_based || bounds.framing_info & FRAMING_EOF != 0;
         let marked = marks && flags & BFH_EOF != 0;
-        if self.full || (marked && !self.frame.data.is_empty()) {
+        let marked = marked && !self.frame.data.is_empty();
+        if marked {
+            self.expect_next();
+        }
+        if self.full || marked {
             self.finish(done);
+        }
+    }
+
+    /// For a camera whose FID does not toggle, the frame after an EOF is the
+    /// next one all the same.
+    fn expect_next(&mut self) {
+        if self.config.quirks & quirks::STREAM_NO_FID != 0 {
+            self.last_fid = self.last_fid.map(|fid| !fid);
         }
     }
 

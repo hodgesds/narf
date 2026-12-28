@@ -62,6 +62,8 @@ use narf_bus::module_usb::{self, Completion, VideoFrameInfo};
 use narf_drivers_video::devfs_bridge;
 use narf_drivers_video::uvc::commit::VsProbeCommit;
 use narf_drivers_video::uvc::decode::DecoderConfig;
+use narf_drivers_video::uvc::negotiate::Bandwidth;
+use narf_drivers_video::uvc::quirks;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
     ControlHookFuture, ControlOps, ProbeHookFuture, StreamHookFuture, StreamOps,
@@ -79,9 +81,9 @@ const ETIMEDOUT: i32 = -110;
 pub const VIDEO_OP_START: u32 = 1;
 /// `narf_usb_video_request` op: stop streaming.
 pub const VIDEO_OP_STOP: u32 = 2;
-/// `narf_usb_video_request` op: [`VIDEO_OP_START`] for a stream whose frames
-/// all have as many bytes as the request says.
-pub const VIDEO_OP_START_FIXED: u32 = 3;
+/// With [`VIDEO_OP_START`]: all frames have as many bytes as the request says.
+/// The bits of [`quirks::DECODING`] go with it too.
+pub const VIDEO_START_FIXED: u32 = 1 << 8;
 
 /// How long STREAMON/STREAMOFF wait for the module's answer. `SET_INTERFACE`
 /// is a control transfer; five seconds is far past any device's answer and
@@ -187,6 +189,13 @@ static MODULE_CONTROL_OPS: ControlOps = ControlOps {
     set: control_set,
 };
 
+/// What the USB stack knows of a module's camera.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct DeviceFacts {
+    pub(crate) known: quirks::Known,
+    pub(crate) high_speed: bool,
+}
+
 /// Publish `/dev/video<N>` for the streaming interface `vs_iface` of a
 /// module-driven device whose configuration descriptor is `config`.
 /// `-EINVAL` when `vs_iface` is not the device's UVC VideoStreaming
@@ -195,6 +204,7 @@ pub(crate) fn register(
     owner: u64,
     token: u64,
     config: &[u8],
+    device: DeviceFacts,
     vs_iface: u8,
     event: Completion,
 ) -> Result<u32, i32> {
@@ -207,7 +217,9 @@ pub(crate) fn register(
     }
     // The port keeps these.
     let stream_formats = with_shared_alloc(|| {
-        narf_drivers_video::uvc::parse_streaming_descriptors(&probe.vs_cs_blob)
+        let mut formats = narf_drivers_video::uvc::parse_streaming_descriptors(&probe.vs_cs_blob)?;
+        quirks::restrict_formats(device.known, &mut formats);
+        Ok::<_, narf_drivers_video::uvc::StreamingError>(formats)
     })
     .map_err(|_| EINVAL)?;
     let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&stream_formats);
@@ -224,8 +236,15 @@ pub(crate) fn register(
     let header = crate::uvc::VcHeader::parse(&probe.vc_cs_blob);
     let streaming = StreamingInterface {
         formats: stream_formats,
-        uvc_version: header.map_or(0x0100, |header| header.bcd_uvc),
-        max_payload: crate::uvc::max_isochronous_payload(&endpoints, vs_iface),
+        uvc_version: match device.known.version {
+            0 => header.map_or(0x0100, |header| header.bcd_uvc),
+            version => version,
+        },
+        bandwidth: Bandwidth {
+            most: crate::uvc::max_isochronous_payload(&endpoints, vs_iface),
+            high_speed: device.high_speed,
+            quirks: device.known.quirks,
+        },
     };
     let node = devfs_bridge::register_video_with_formats("USB Video Device", formats, None);
     // No synthetic default table: the controls the camera really has are
@@ -300,7 +319,20 @@ async fn start_from_defaults(node: u32) {
         return; // withdrawn
     };
     let pipe = RelayPipe::new(node);
-    devfs_bridge::set_default_stream(node as usize, streaming.defaults(&pipe)).await;
+    let mut silent = false;
+    let defaults = async {
+        let control = streaming.defaults(&pipe).await;
+        // As long as the module carries requests, it is the camera that does
+        // not answer.
+        silent = control.is_none() && !pipe.dead.load(Ordering::Relaxed);
+        control
+    };
+    devfs_bridge::set_default_stream(node as usize, defaults).await;
+    if silent {
+        // Such a camera is of no use, and gets no node (`uvc_register_video`).
+        PORTS.lock().retain(|p| p.node != node);
+        devfs_bridge::unregister_video(node as usize);
+    }
 }
 
 /// The streaming interface of `node`.
@@ -646,10 +678,11 @@ fn start(node: usize, control: VsProbeCommit) -> StreamHookFuture {
         let streaming = streaming_of(node)?;
         let pipe = RelayPipe::new(node as u32);
         streaming.commit(&pipe, &control).await?;
-        let config = DecoderConfig::for_stream(&streaming.formats, &control);
+        let config =
+            DecoderConfig::for_stream(&streaming.formats, &control, streaming.bandwidth.quirks);
         // A frame of any other length goes as far as the buffers.
         let (op, frame) = match config.frame_bytes {
-            Some(bytes) => (VIDEO_OP_START_FIXED, bytes),
+            Some(bytes) => (VIDEO_OP_START | VIDEO_START_FIXED, bytes),
             None => {
                 let device = devfs_bridge::get_device(node);
                 let longest = device.map_or(0, |device| device.lock().longest_buffer());
@@ -657,7 +690,7 @@ fn start(node: usize, control: VsProbeCommit) -> StreamHookFuture {
                 (VIDEO_OP_START, bounds.max_frame_size)
             }
         };
-        ask(node, op, [config.max_payload, frame]).await
+        ask(node, op | config.quirks, [config.max_payload, frame]).await
     })
 }
 
@@ -746,7 +779,7 @@ pub fn __register_for_test() -> u32 {
         StreamingInterface {
             formats: Vec::new(),
             uvc_version: 0x0100,
-            max_payload: None,
+            bandwidth: Bandwidth::default(),
         },
     );
     node

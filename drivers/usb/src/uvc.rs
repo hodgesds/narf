@@ -654,6 +654,7 @@ use alloc::boxed::Box;
 use core::future::Future;
 
 use narf_drivers_video::uvc::decode::{Decoder, DecoderConfig, Frame};
+use narf_drivers_video::uvc::negotiate::Bandwidth;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uvc_probe::StreamingInterface;
@@ -756,6 +757,10 @@ pub struct UvcDevice {
     /// Device clock frequency in Hz from the VC HEADER descriptor
     /// (0 when unknown).
     pub clock_frequency: u32,
+    /// What is known of this camera (`narf_drivers_video::uvc::quirks`).
+    pub quirks: u32,
+    /// It is on a bus of 480 Mbit/s or more.
+    pub high_speed: bool,
     /// Index of the xHCI controller the camera is on
     /// ([`UvcTransport::controller_id`]); `slot_id` is only unique within it.
     pub controller: u8,
@@ -816,7 +821,7 @@ impl UvcDevice {
     pub(crate) fn decoder_config(&self) -> DecoderConfig {
         self.negotiated
             .map_or_else(DecoderConfig::default, |negotiated| {
-                DecoderConfig::for_stream(&self.formats, &negotiated)
+                DecoderConfig::for_stream(&self.formats, &negotiated, self.quirks)
             })
     }
 }
@@ -848,6 +853,10 @@ pub trait UvcTransport: Sync {
     /// The number of the current USB frame, if the controller tells it.
     fn frame_number(&self) -> Option<u16> {
         None
+    }
+    /// Whether the device is on a bus of 480 Mbit/s or more.
+    fn high_speed(&self, _slot_id: u8) -> bool {
+        true
     }
     /// Host-to-device control transfer with an OUT data stage.
     fn control_out<'a>(
@@ -949,6 +958,12 @@ impl UvcTransport for crate::xhci::Xhci {
 
     fn frame_number(&self) -> Option<u16> {
         Some(crate::xhci::Xhci::frame_number(self))
+    }
+
+    fn high_speed(&self, slot_id: u8) -> bool {
+        use crate::xhci::PortSpeed;
+        let device = self.device_info(slot_id);
+        !device.is_some_and(|(_, speed, _)| matches!(speed, PortSpeed::Low | PortSpeed::Full))
     }
 
     fn control_out<'a>(
@@ -1283,6 +1298,22 @@ pub async fn control_set_with<T: UvcTransport>(
     crate::uvc_ctrl::set_value(&pipe, control_id, len, pu_unit_id, ct_unit_id, value).await
 }
 
+/// What is known of the camera, by its device descriptor. Nothing if it does
+/// not tell that.
+async fn known_camera<T: UvcTransport>(
+    transport: &T,
+    slot_id: u8,
+) -> narf_drivers_video::uvc::quirks::Known {
+    const GET_DESCRIPTOR: u8 = 6;
+    let mut device = [0u8; 18];
+    let answer = transport.control_in(slot_id, 0x80, GET_DESCRIPTOR, 0x0100, 0, &mut device);
+    if answer.await != Ok(18) {
+        return Default::default();
+    }
+    let word = |at: usize| u16::from_le_bytes([device[at], device[at + 1]]);
+    narf_drivers_video::uvc::quirks::lookup(word(8), word(10), word(12))
+}
+
 /// Transport-generic core of [`try_bind_video_already_addressed`]:
 /// SET_CONFIGURATION, then record the slot/interface pair, the parsed
 /// streaming format table, and register the `/dev/video<N>` node.
@@ -1318,7 +1349,8 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
     // VideoStreaming class-specific descriptors; fall back to the default table
     // (inside register_video_with_formats) if the probe or parse yields nothing.
     let probe = narf_drivers_video::uvc::probe_uvc(cfg).ok();
-    let stream_formats = probe
+    let known = known_camera(transport, slot_id).await;
+    let mut stream_formats = probe
         .as_ref()
         .map(|p| {
             narf_drivers_video::uvc::parse_streaming_descriptors(&p.vs_cs_blob).unwrap_or_default()
@@ -1331,6 +1363,11 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         .and_then(|p| VcHeader::parse(&p.vc_cs_blob).ok())
         .map(|h| (h.bcd_uvc, h.clock_frequency))
         .unwrap_or((0x0100, 0));
+    let uvc_version = match known.version {
+        0 => uvc_version,
+        version => version,
+    };
+    narf_drivers_video::uvc::quirks::restrict_formats(known, &mut stream_formats);
     let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&stream_formats);
     // Build the V4L2 control list from the device's real PU/CT
     // descriptors, with ranges read from the hardware (#809). The
@@ -1345,7 +1382,11 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         None => (Vec::new(), 0, 0),
     };
     let vs = StreamingInterface {
-        max_payload: max_isochronous_payload(&streaming_endpoints, vs_iface),
+        bandwidth: Bandwidth {
+            most: max_isochronous_payload(&streaming_endpoints, vs_iface),
+            high_speed: transport.high_speed(slot_id),
+            quirks: known.quirks,
+        },
         formats: stream_formats,
         uvc_version,
     };
@@ -1357,11 +1398,14 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         slot_id,
         interface: vs_iface,
     };
-    let control = vs.defaults(&pipe).await;
+    // A camera that does not say what it streams is of no use.
+    let Some(control) = vs.defaults(&pipe).await else {
+        return Err(UvcError::ProbeFailed);
+    };
     let video_node = narf_drivers_video::devfs_bridge::register_video_with_formats(
         "USB Video Device",
         formats,
-        control,
+        Some(control),
     );
     narf_drivers_video::devfs_bridge::set_controls(
         video_node,
@@ -1384,6 +1428,8 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         capture_stop_requested: false,
         uvc_version,
         clock_frequency,
+        quirks: known.quirks,
+        high_speed: vs.bandwidth.high_speed,
         controller: transport.controller_id(),
         pu_unit_id,
         ct_unit_id,
@@ -1661,7 +1707,7 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
     idx: usize,
     required_payload: u32,
 ) -> Result<UvcStreamingEndpoint, UvcError> {
-    let (slot_id, endpoint) = {
+    let (slot_id, endpoint, quirks) = {
         let devices = UVC_DEVICES.lock();
         let device = devices
             .get(idx)
@@ -1686,7 +1732,7 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
             required_payload,
         )
         .ok_or(UvcError::NoStreamingEndpoint)?;
-        (device.slot_id, selected)
+        (device.slot_id, selected, device.quirks)
     };
 
     let endpoint_config = crate::xhci::EndpointConfig {
@@ -1705,6 +1751,11 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
         .await
         .map_err(|_| UvcError::ConfigureEndpointFailed)?;
     let (interface, setting) = (endpoint.interface_number, endpoint.alternate_setting);
+    if quirks & narf_drivers_video::uvc::quirks::WAKE_AUTOSUSPEND != 0 {
+        // The camera does not come back from a suspend otherwise.
+        let _ = select_alternate_setting(transport, slot_id, interface, setting).await;
+        let _ = select_alternate_setting(transport, slot_id, interface, 0).await;
+    }
     select_alternate_setting(transport, slot_id, interface, setting).await?;
 
     let mut devices = UVC_DEVICES.lock();
@@ -1787,7 +1838,11 @@ fn streaming_interface(idx: usize) -> Result<(u8, u8, StreamingInterface), UvcEr
     let vs = StreamingInterface {
         formats: device.formats.clone(),
         uvc_version: device.uvc_version,
-        max_payload: max_isochronous_payload(&device.streaming_endpoints, device.vs_iface),
+        bandwidth: Bandwidth {
+            most: max_isochronous_payload(&device.streaming_endpoints, device.vs_iface),
+            high_speed: device.high_speed,
+            quirks: device.quirks,
+        },
     };
     Ok((device.slot_id, device.vs_iface, vs))
 }

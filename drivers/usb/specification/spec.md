@@ -1223,8 +1223,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   (`uvc_video_init`: alternate setting 0, GET_DEF, SET_CUR and GET_CUR of
   PROBE). `VIDIOC_TRY_FMT`, `VIDIOC_S_FMT` and `VIDIOC_S_PARM` await the
   probe hook (`stream_probe_with`, `uvc_probe_video`) and report the camera's
-  answer, corrected by `uvc::negotiate::fixup_control`; `EIO` if it gives
-  none, `ENOSPC` if it wants more than any alternate setting carries.
+  answer, corrected by `uvc::negotiate::fixup_control` and held to what an
+  alternate setting carries (`fit_bandwidth`); `EIO` if it gives none, for
+  GET_MIN and GET_MAX too. A camera that does not answer GET_CUR at bind gets no
+  node. What is known of single cameras (`uvc::quirks`, `uvc_ids` of Linux
+  v7.4) goes by the ids of the device descriptor.
   `VIDIOC_STREAMON` awaits the start hook — which commits the camera to its
   last answer (`commit_and_activate_video_stream_with`) — *before* the device
   is marked streaming; a negotiation or activation failure fails the ioctl

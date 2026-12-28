@@ -3964,6 +3964,8 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
         capture_stop_requested: false,
         uvc_version: 0x0150,
         clock_frequency: 48_000_000,
+        quirks: 0,
+        high_speed: true,
         controller: 0,
         pu_unit_id: 0,
         ct_unit_id: 0,
@@ -10060,6 +10062,10 @@ struct FixtureState {
     /// Answers to GET_MIN, GET_MAX and GET_DEF(PROBE), if there are any.
     limits: Option<[crate::uvc::VsProbeCommit; 2]>,
     defaults: Option<crate::uvc::VsProbeCommit>,
+    /// The camera answers nothing to GET_CUR(PROBE).
+    silent: bool,
+    /// `idVendor` and `idProduct`, if the camera tells them.
+    ids: [u16; 2],
     /// More than alternate setting 1 carries is what the camera sends
     /// unless `wKeyFrameRate` tells it otherwise.
     wants_more: bool,
@@ -10096,8 +10102,10 @@ impl FixtureTransport {
                 versions: None,
                 framing_info: 0,
                 max_video_frame_size: None,
-                limits: None,
+                limits: Some([Default::default(); 2]),
                 defaults: None,
+                silent: false,
+                ids: [0; 2],
                 wants_more: false,
                 fail_probe,
                 fail_set_interface,
@@ -10324,7 +10332,12 @@ impl crate::uvc::UvcTransport for FixtureTransport {
             && (w_index >> 8) == 0
         {
             state.log.push(FixtureXfer::GetCurProbe);
-            let mut accepted = state.probe.clone().unwrap_or_default();
+            if state.silent {
+                return Ok(0);
+            }
+            // Without a PROBE before, it is in no format that it describes.
+            let unset = || alloc::vec![0; out.len()];
+            let mut accepted = state.probe.clone().unwrap_or_else(unset);
             // The device fills in its own frame size + payload size.
             let max_frame_size = state.max_video_frame_size.unwrap_or(614_400);
             if accepted.len() >= 26 {
@@ -10414,6 +10427,12 @@ impl crate::uvc::UvcTransport for FixtureTransport {
             request: b_request,
             value: w_value,
         });
+        if (b_request, w_value, out.len()) == (6, 0x0100, 18) && state.ids != [0; 2] {
+            let [vendor, product] = state.ids.map(u16::to_le_bytes);
+            out[8..10].copy_from_slice(&vendor);
+            out[10..12].copy_from_slice(&product);
+            return Ok(18);
+        }
         Ok(0)
     }
 
@@ -13367,9 +13386,8 @@ fn smoke_uac_bind_outcome_reaches_card() -> TestResult {
 kernel_test_in!("drivers/usb/uac", smoke_uac_bind_outcome_reaches_card);
 kernel_test_in!("drivers/usb/uvc", smoke_uvc_probe_failure_fails_s_fmt);
 
-/// A camera that wants to send more than any alternate setting carries is asked
-/// to compress as far as it can, and one that does not say how far that is
-/// gives `ENOSPC`.
+/// The camera is held to what an alternate setting carries, and has to tell its
+/// limits.
 fn smoke_uvc_probe_fits_the_bandwidth() -> TestResult {
     use crate::uvc::VsProbeCommit;
     let (transport, idx, _dev, _ctx, _events) = match uvc_fixture_bound(false, false) {
@@ -13382,8 +13400,9 @@ fn smoke_uvc_probe_fits_the_bandwidth() -> TestResult {
         narf_scheduler::block_on(answer)
     };
     transport.state.lock().wants_more = true;
-    if probe() != Err(28) {
-        return TestResult::Fail("a camera without limits should be ENOSPC");
+    transport.state.lock().limits = None;
+    if probe() != Err(5) {
+        return TestResult::Fail("a camera that does not tell its limits should be EIO");
     }
     let [min, max] =
         [(1, 2, 3, 4), (10, 20, 30, 40)].map(|(key, p, quality, window)| VsProbeCommit {
@@ -13394,17 +13413,13 @@ fn smoke_uvc_probe_fits_the_bandwidth() -> TestResult {
             ..uvc_fixture_wish()
         });
     transport.state.lock().limits = Some([min, max]);
-    let compressed = VsProbeCommit {
-        comp_quality: 30,
-        ..min
-    };
+    // It asks for 3000 bytes in an interval, and there are 1024.
     let want = VsProbeCommit {
-        max_video_frame_size: 614_400,
-        max_payload_transfer_size: 1024,
-        ..compressed
+        comp_quality: 30,
+        ..uvc_fixture_answer()
     };
     if probe() != Ok(want) {
-        return TestResult::Fail("the camera should be asked to compress");
+        return TestResult::Fail("the bandwidth should be held to what there is");
     }
     transport.state.lock().wants_more = false;
     let want = VsProbeCommit {
@@ -15238,3 +15253,98 @@ fn smoke_uvc_frames_keep_their_numbers_e2e() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/uvc", smoke_uvc_frames_keep_their_numbers_e2e);
+
+/// A camera that does not say what it streams gets no node, and one that is
+/// known not to answer for its limits is not asked for them.
+fn smoke_uvc_bind_knows_its_cameras() -> TestResult {
+    use narf_drivers_video::devfs_bridge::device_count;
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    let blob = uvc_fixture_config_blob();
+    let transport = FixtureTransport::new(false, false, Vec::new());
+    transport.state.lock().silent = true;
+    let bind = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    if narf_scheduler::block_on(bind).is_ok()
+        || device_count() != 0
+        || crate::uvc::attached_uvc_count() != 0
+    {
+        return TestResult::Fail("a silent camera should not be bound");
+    }
+    // 0416:a91a has the quirk PROBE_MINMAX.
+    let transport = FixtureTransport::new(false, false, Vec::new());
+    {
+        let mut state = transport.state.lock();
+        state.ids = [0x0416, 0xa91a];
+        state.limits = None;
+        state.wants_more = true;
+    }
+    let bind = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    let Ok(idx) = narf_scheduler::block_on(bind) else {
+        return TestResult::Fail("bind failed");
+    };
+    let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
+    let probe =
+        |wish| narf_scheduler::block_on(crate::uvc::stream_probe_with(&transport, node, wish));
+    if probe(uvc_fixture_wish()) != Ok(uvc_fixture_answer()) {
+        return TestResult::Fail("a camera without limits should be probed all the same");
+    }
+    // In a frame that it does not describe, nothing says what is too much.
+    let unknown = crate::uvc::VsProbeCommit {
+        frame_index: 9,
+        ..uvc_fixture_wish()
+    };
+    if probe(unknown) != Err(28) {
+        return TestResult::Fail("too much bandwidth without limits should be ENOSPC");
+    }
+    let asked = |x: &FixtureXfer| {
+        matches!(
+            x,
+            FixtureXfer::GetControl {
+                request: 0x82 | 0x83,
+                unit: 0,
+                selector: 1
+            }
+        )
+    };
+    if transport.log().iter().any(asked) {
+        return TestResult::Fail("the quirk says not to ask for the limits");
+    }
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uvc", smoke_uvc_bind_knows_its_cameras);
+
+/// A camera whose own figure is known to be wrong gets an estimate.
+fn smoke_uvc_bandwidth_is_estimated() -> TestResult {
+    use narf_drivers_video::uvc::negotiate::{fit_bandwidth, Bandwidth};
+    use narf_drivers_video::uvc::quirks::FIX_BANDWIDTH;
+    let blob = uvc_fixture_config_blob();
+    let formats = narf_drivers_video::uvc::probe_uvc(&blob)
+        .ok()
+        .and_then(|p| narf_drivers_video::uvc::parse_streaming_descriptors(&p.vs_cs_blob).ok())
+        .unwrap_or_default();
+    // 640 x 480 x 2 bytes at 31 frames a second, and 12 for the header.
+    for (quirks, high_speed, most, want) in [
+        (0, true, 3072, 500),
+        (FIX_BANDWIDTH, true, 3072, 2392),
+        (FIX_BANDWIDTH, true, 2000, 2000),
+        (FIX_BANDWIDTH, false, 20_000, 19_058),
+    ] {
+        let mut control = crate::uvc::VsProbeCommit {
+            max_payload_transfer_size: 500,
+            ..uvc_fixture_answer()
+        };
+        let limits = Bandwidth {
+            most: Some(most),
+            high_speed,
+            quirks,
+        };
+        fit_bandwidth(&formats, limits, &mut control);
+        if control.max_payload_transfer_size != want {
+            return TestResult::Fail("wrong bandwidth");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uvc", smoke_uvc_bandwidth_is_estimated);

@@ -31,6 +31,7 @@
 //! - [`xfer`] — Isochronous transfer depth scheduler + bulk fallback.
 //! - [`negotiate`] — format, frame and alternate-setting selection for
 //!   STREAMON, shared by both drivers.
+//! - [`quirks`] — what is known of single cameras.
 //! - [`format`] — Pixel-format decoders (YUYV→RGBA, NV12→RGBA, MJPEG
 //!   passthrough).
 //!
@@ -68,6 +69,7 @@ pub mod format;
 pub mod negotiate;
 pub mod payload;
 pub mod probe;
+pub mod quirks;
 pub mod streaming;
 pub mod xfer;
 

@@ -15,7 +15,8 @@ use narf_drivers_video::uvc::commit::VsProbeCommit;
 use narf_drivers_video::uvc::control::{
     GET_CUR, GET_DEF, GET_MAX, GET_MIN, VS_COMMIT_CONTROL, VS_PROBE_CONTROL,
 };
-use narf_drivers_video::uvc::negotiate::fixup_control;
+use narf_drivers_video::uvc::negotiate::{fit_bandwidth, fixup_control, Bandwidth};
+use narf_drivers_video::uvc::quirks::{PROBE_DEF, PROBE_MINMAX, SHIFTED_FORMAT};
 use narf_drivers_video::uvc::StreamFormat;
 
 use crate::uvc_ctrl::UvcControlPipe;
@@ -31,10 +32,8 @@ pub(crate) struct StreamingInterface {
     pub(crate) formats: Vec<StreamFormat>,
     /// `bcdUVC` of the VideoControl header, which sizes the controls.
     pub(crate) uvc_version: u16,
-    /// The most bytes that an alternate setting carries in an interval
-    /// (`uvc_streaming::maxpsize`). `None` where the camera streams over a bulk
-    /// endpoint, which has no such limit.
-    pub(crate) max_payload: Option<u32>,
+    /// What there is to carry its frames.
+    pub(crate) bandwidth: Bandwidth,
 }
 
 impl StreamingInterface {
@@ -68,15 +67,27 @@ impl StreamingInterface {
             return None;
         }
         let mut control = VsProbeCommit::decode(data.get(..len)?).ok()?;
+        if self.has(SHIFTED_FORMAT) && control.hint > 255 {
+            [_, control.format_index] = control.hint.to_le_bytes();
+            control.hint = 1;
+        }
         fixup_control(&self.formats, &mut control);
+        fit_bandwidth(&self.formats, self.bandwidth, &mut control);
         Some(control)
     }
 
+    fn has(&self, quirk: u32) -> bool {
+        self.bandwidth.quirks & quirk != 0
+    }
+
     /// `uvc_video_init`: what the camera streams unless it is told otherwise.
+    /// `None` if it does not say, which is no camera to work with.
     pub(crate) async fn defaults<P: UvcControlPipe>(&self, pipe: &P) -> Option<VsProbeCommit> {
         // Not every camera has defaults; the others keep what they have.
-        if let Some(control) = self.get(pipe, GET_DEF).await {
-            let _ = self.set(pipe, VS_PROBE_CONTROL, &control).await;
+        if !self.has(PROBE_DEF) {
+            if let Some(control) = self.get(pipe, GET_DEF).await {
+                let _ = self.set(pipe, VS_PROBE_CONTROL, &control).await;
+            }
         }
         self.get(pipe, GET_CUR).await
     }
@@ -91,10 +102,13 @@ impl StreamingInterface {
         self.get(pipe, GET_CUR).await.ok_or(EIO)
     }
 
-    /// `uvc_probe_video`: what the camera streams when it is asked for `wish`.
-    /// If no alternate setting carries as much as it wants to send, it is
-    /// asked once more, to compress as far as it can. `ENOSPC` where it does
-    /// not say how far that is.
+    /// `uvc_probe_video`: what the camera streams when it is asked for `wish`,
+    /// with the best quality that it has. An answer in a format of the camera
+    /// is held to what an alternate setting carries. If it wants more in one
+    /// that its descriptors do not name, it is asked once more, to compress as
+    /// far as it can. `EIO` if it does not answer, for its limits too unless
+    /// it is known not to tell them (`PROBE_MINMAX`), and then `ENOSPC` in
+    /// place of the second time.
     pub(crate) async fn probe<P: UvcControlPipe>(
         &self,
         pipe: &P,
@@ -102,29 +116,26 @@ impl StreamingInterface {
     ) -> Result<VsProbeCommit, i64> {
         // The limits hold for what the camera was asked for last.
         self.set(pipe, VS_PROBE_CONTROL, &wish).await?;
-        let min = self.get(pipe, GET_MIN).await;
-        let max = match min {
-            Some(_) => self.get(pipe, GET_MAX).await,
-            None => None,
-        };
-        let limits = min.zip(max);
-        if let Some((_, max)) = limits {
+        let mut limits = None;
+        if !self.has(PROBE_MINMAX) {
+            let min = self.get(pipe, GET_MIN).await.ok_or(EIO)?;
+            let max = self.get(pipe, GET_MAX).await.ok_or(EIO)?;
             wish.comp_quality = max.comp_quality;
+            limits = Some((min, max));
         }
-        let mut control = self.exchange(pipe, &wish).await?;
-        let fits = |control: &VsProbeCommit| {
-            let max_payload = self.max_payload.unwrap_or(u32::MAX);
-            control.max_payload_transfer_size <= max_payload
-        };
-        if !fits(&control) {
+        let most = self.bandwidth.most.unwrap_or(u32::MAX);
+        for _ in 0..2 {
+            wish = self.exchange(pipe, &wish).await?;
+            if wish.max_payload_transfer_size <= most {
+                break;
+            }
             let (min, max) = limits.ok_or(ENOSPC)?;
-            control.key_frame_rate = min.key_frame_rate;
-            control.p_frame_rate = min.p_frame_rate;
-            control.comp_quality = max.comp_quality;
-            control.comp_window_size = min.comp_window_size;
-            control = self.exchange(pipe, &control).await?;
+            wish.key_frame_rate = min.key_frame_rate;
+            wish.p_frame_rate = min.p_frame_rate;
+            wish.comp_quality = max.comp_quality;
+            wish.comp_window_size = min.comp_window_size;
         }
-        Ok(control)
+        Ok(wish)
     }
 
     /// `uvc_commit_video`: have the camera stream `control`, an answer of its.

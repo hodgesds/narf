@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 
 use crate::commit::VsProbeCommit;
 use crate::payload::MAX_FRAME_BYTES;
+use crate::quirks;
 use crate::streaming::{FrameMode, PixelFmt, StreamFormat};
 
 /// The most a frame of the stream `accepted` may hold (Linux's
@@ -75,6 +76,54 @@ pub fn fixup_control(formats: &[StreamFormat], control: &mut VsProbeCommit) {
     if control.max_payload_transfer_size >> 16 == 0xffff {
         control.max_payload_transfer_size &= 0xffff;
     }
+}
+
+/// What the bandwidth of a stream depends on beside its format.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Bandwidth {
+    /// The most that an alternate setting carries in an interval
+    /// (`uvc_streaming::maxpsize`). `None` where there is only one setting, for
+    /// a bulk endpoint, which has no such limit.
+    pub most: Option<u32>,
+    /// The device is on a bus of 480 Mbit/s or more, with 8000 intervals a
+    /// second. A slower one has 1000.
+    pub high_speed: bool,
+    pub quirks: u32,
+}
+
+/// `uvc_fixup_video_ctrl`: hold the bandwidth that `control` asks for to what
+/// there is, and estimate it for a camera that is known to ask for a wrong one.
+pub fn fit_bandwidth(formats: &[StreamFormat], limits: Bandwidth, control: &mut VsProbeCommit) {
+    let Some(most) = limits.most else {
+        return;
+    };
+    let mut formats = formats.iter();
+    let format = formats.find(|f| f.format_index == control.format_index);
+    let frame = format.and_then(|f| {
+        let mut frames = f.frames.iter();
+        frames.find(|m| m.frame_index == control.frame_index)
+    });
+    let (Some(format), Some(frame)) = (format, frame) else {
+        return;
+    };
+    if limits.quirks & quirks::FIX_BANDWIDTH != 0 && !format.pixel_fmt.is_compressed() {
+        let first = frame.frame_intervals.first().copied();
+        let first = first.or(frame.continuous_min).unwrap_or(1).max(1);
+        let interval = match control.frame_interval {
+            told @ 100_001.. => told,
+            _ => first,
+        };
+        let bytes = u64::from(negotiated_frame_limit(
+            core::slice::from_ref(format),
+            control,
+        ));
+        let intervals = if limits.high_speed { 8000 } else { 1000 };
+        // A header takes 12 bytes. Less than 1024 is too little for many
+        // cameras.
+        let needed = bytes * u64::from(10_000_000 / interval + 1) / intervals + 12;
+        control.max_payload_transfer_size = u32::try_from(needed.max(1024)).unwrap_or(u32::MAX);
+    }
+    control.max_payload_transfer_size = control.max_payload_transfer_size.min(most);
 }
 
 fn pixels(frame: &FrameMode) -> u64 {

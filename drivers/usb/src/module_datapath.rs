@@ -1209,15 +1209,25 @@ fn wait(owner: u64, token: u64, id: u64, timeout_ns: u64) -> i32 {
 // ── Module-backed video node ────────────────────────────────────────
 
 fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Result<u32, i32> {
-    let config = {
+    let (config, device) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
         if ctx.video.is_some() {
             return Err(EBUSY);
         }
-        ctx.config.clone()
+        let device = &ctx.device;
+        let slow = matches!(
+            device.speed(),
+            crate::xhci::PortSpeed::Low | crate::xhci::PortSpeed::Full
+        );
+        let (vendor, product) = (device.vendor_id(), device.product_id());
+        let facts = crate::module_video::DeviceFacts {
+            known: narf_drivers_video::uvc::quirks::lookup(vendor, product, 0),
+            high_speed: !slow,
+        };
+        (ctx.config.clone(), facts)
     };
-    let node = crate::module_video::register(owner, token, &config, vs_iface, event)?;
+    let node = crate::module_video::register(owner, token, &config, device, vs_iface, event)?;
     let mut contexts = CONTEXTS.lock();
     match find(&mut contexts, owner, token) {
         Ok(ctx) if ctx.video.is_none() => {

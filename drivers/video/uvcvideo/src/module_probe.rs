@@ -60,6 +60,7 @@ use crate::decode::{self, Decoder, DecoderConfig, Frame};
 use crate::negotiate::{self, StreamingAlt};
 use crate::payload::ReassemblyConfig;
 use crate::probe::probe_uvc;
+use crate::quirks;
 use crate::streaming::parse_streaming_descriptors;
 
 const NAME: &[u8] = b"uvcvideo-module";
@@ -79,8 +80,9 @@ const RT_CLASS_INTERFACE_IN: u8 = 0xA1;
 /// `narf_usb_video_request` operations.
 const VIDEO_OP_START: u32 = 1;
 const VIDEO_OP_STOP: u32 = 2;
-/// Every frame of the stream has as many bytes as the request says.
-const VIDEO_OP_START_FIXED: u32 = 3;
+/// With a start: every frame of the stream has as many bytes as the request
+/// says. [`quirks::DECODING`] goes with it too.
+const VIDEO_START_FIXED: u32 = 1 << 8;
 
 /// `narf_usb_video_frame` flags.
 const FRAME_DAMAGED: u64 = 1;
@@ -354,6 +356,8 @@ struct State {
     max_frame: u32,
     /// Every frame has `max_frame` bytes.
     fixed: bool,
+    /// What the camera is known for, as far as its frames go.
+    quirks: u32,
     alt: Option<StreamingAlt>,
     td_len: usize,
     /// Streaming transfers, oldest first: payloads are fed in submission
@@ -595,11 +599,13 @@ impl Device {
             return;
         };
         state.seq = seq;
-        match op {
-            VIDEO_OP_START | VIDEO_OP_START_FIXED => {
+        let details = op & (VIDEO_START_FIXED | quirks::DECODING);
+        match op & !details {
+            VIDEO_OP_START => {
                 state.max_payload = max_payload;
                 state.max_frame = max_frame;
-                state.fixed = op == VIDEO_OP_START_FIXED;
+                state.fixed = details & VIDEO_START_FIXED != 0;
+                state.quirks = details & quirks::DECODING;
                 self.start(state);
             }
             // Already stopped.
@@ -658,6 +664,7 @@ impl Device {
                     bounds: ReassemblyConfig::bounded(state.max_frame),
                     frame_bytes: state.fixed.then_some(state.max_frame),
                     max_payload: state.max_payload,
+                    quirks: state.quirks,
                 });
                 state.stream_errors = 0;
                 if let Err(error) = self.refill(state) {
@@ -918,6 +925,7 @@ fn probe(token: u64) -> Result<(), i32> {
             max_payload: 0,
             max_frame: 0,
             fixed: false,
+            quirks: 0,
             alt: None,
             td_len: 0,
             tds: VecDeque::new(),

@@ -46,6 +46,7 @@ fn decoder(frame_bytes: Option<u32>, max_payload: u32) -> Decoder {
         bounds: ReassemblyConfig::bounded(8),
         frame_bytes,
         max_payload,
+        quirks: 0,
     })
 }
 
@@ -199,6 +200,46 @@ kernel_test_in!(
     smoke_uvc_bulk_payload_takes_several_transfers
 );
 
+/// Cameras that are known not to toggle the FID, or not to mark the end of an
+/// MJPEG picture.
+fn smoke_uvc_known_cameras_are_decoded() -> TestResult {
+    use crate::uvc::quirks::{lookup, MJPEG_NO_EOF, STREAM_NO_FID};
+    let decoder = |quirks| {
+        Decoder::new(DecoderConfig {
+            bounds: ReassemblyConfig::bounded(8),
+            quirks,
+            ..Default::default()
+        })
+    };
+    let end = NO_FID | BFH_EOF;
+    let same: [(u8, &[u8]); 3] = [(end, b"a"), (end, b"b"), (end, b"c")];
+    if decode(&mut decoder(0), &same).len() != 1
+        || decode(&mut decoder(STREAM_NO_FID), &same).len() != 3
+    {
+        return TestResult::Fail("without a new FID there is a next frame only by the quirk");
+    }
+    let frames = decode(
+        &mut decoder(MJPEG_NO_EOF),
+        &[
+            (NO_FID, b"\xff\xd8a"),
+            (NO_FID, b"b"),
+            (NO_FID, b"\xff\xd8c"),
+        ],
+    );
+    if frames != [(0, 0, true, b"\xff\xd8ab".to_vec())] {
+        return TestResult::Fail("an SOI ends the picture before it");
+    }
+    if lookup(0x03f0, 0xe207, 0).quirks != STREAM_NO_FID
+        || lookup(0x19ab, 0x1000, 0x0126) == lookup(0x19ab, 0x1000, 0x0127)
+        || lookup(0x0408, 0x4033, 0).version != 0x010a
+        || lookup(1, 2, 0) != Default::default()
+    {
+        return TestResult::Fail("wrong facts about a camera");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_known_cameras_are_decoded);
+
 /// The parameter `nodrop`.
 fn smoke_uvc_nodrop_leaves_damaged_frames_out() -> TestResult {
     let packets: [(u8, &[u8]); 2] = [(NO_FID | BFH_EOF | BFH_ERR, b"a"), (FID | BFH_EOF, b"b")];
@@ -243,7 +284,7 @@ fn smoke_uvc_camera_clock_stamps_frames() -> TestResult {
             let frame = first.wrapping_add(ms as u16) & 2047;
             let packet = stamped(0, 0, clock_at(start, ms), frame.wrapping_sub(behind) & 2047);
             let host = At(START + u64::from(ms) * 1_000_000, Some(frame));
-            let _ = clock.learn(&packet, false, &host);
+            let _ = clock.learn(&packet, false, true, &host);
             // Too little is known in the first 100 ms.
             if sample == 5 && clock.time_of(clock_at(start, 45)).is_some() {
                 return TestResult::Fail("50 ms are too few for a time");

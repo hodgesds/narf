@@ -95,8 +95,15 @@ impl Clock {
 
     /// `uvc_video_clock_decode`: learn from the header of `packet`, and answer
     /// the frame's PTS if it has one. `empty` says that nothing of the frame
-    /// came before this packet.
-    pub fn learn(&mut self, packet: &[u8], empty: bool, host: &impl Host) -> Option<u32> {
+    /// came before this packet, and `steady` that the camera counts the USB
+    /// frames as it should.
+    pub fn learn(
+        &mut self,
+        packet: &[u8],
+        empty: bool,
+        steady: bool,
+        host: &impl Host,
+    ) -> Option<u32> {
         let flags = *packet.get(1)?;
         let word = |at: usize| {
             let bytes = packet.get(at..at + 4)?;
@@ -127,6 +134,7 @@ impl Clock {
         let Some(host_frame) = host.frame_number() else {
             return pts;
         };
+        let raw = if steady { raw } else { host_frame };
         // A camera may count the frames itself, from where it likes. A small
         // difference is the time that the packet took.
         let offset = *self
