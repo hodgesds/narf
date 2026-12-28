@@ -497,25 +497,28 @@ fn this_cpu() -> usize {
     narf_lib::percpu::current_cpu().min(MAX_CPUS - 1)
 }
 
-/// The calling CPU's base, allocating it on first use outside hard IRQ.
-/// A CPU with no base in hard-IRQ context borrows CPU 0's (prepared at boot).
+/// The calling CPU's base. Bases are prepared at CPU bring-up;
+/// allocating one here is only a fallback for an unprepared CPU,
+/// and never in atomic context (hard IRQ, or a spinlock held --
+/// hrtimer start is called under caller locks). A CPU with no
+/// base in atomic context borrows CPU 0's (prepared at boot).
 fn this_cpu_base() -> &'static HrTimerCpuBase {
     let cpu = this_cpu();
     if let Some(b) = cpu_base(cpu) {
         return b;
     }
-    if !narf_lib::context::in_irq() {
+    if narf_lib::context::may_sleep() {
         hrtimers_prepare_cpu(cpu);
         if let Some(b) = cpu_base(cpu) {
             return b;
         }
     }
     hrtimers_prepare_cpu_boot();
-    cpu_base(0).expect("CPU 0 hrtimer base")
+    cpu_base(0).expect("CPU 0 hrtimer base (prepared at boot)")
 }
 
 fn hrtimers_prepare_cpu_boot() {
-    if cpu_base(0).is_none() && !narf_lib::context::in_irq() {
+    if cpu_base(0).is_none() && narf_lib::context::may_sleep() {
         hrtimers_prepare_cpu(0);
     }
 }

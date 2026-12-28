@@ -113,6 +113,12 @@ pub fn cpu_bring_up(
     {
         return Err(HotPlugError::Busy);
     }
+    // Prepare the CPU's queues, workqueue pools and timer bases
+    // before publishing it online: once online, wakes and work can
+    // be routed here from atomic context, where none of that may
+    // allocate. Idempotent; also covers a CPU that was started by
+    // boot without this call and is only now being recorded.
+    crate::prepare_cpu(id as usize);
     if ONLINE_MASK.set(id as usize, Ordering::AcqRel) {
         Err(HotPlugError::NoChange)
     } else {

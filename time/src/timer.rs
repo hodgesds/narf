@@ -456,17 +456,22 @@ fn this_cpu() -> usize {
 
 fn this_cpu_bases() -> &'static CpuTimerBases {
     let cpu = this_cpu();
-    if cpu_bases(cpu).is_none() && !narf_lib::context::in_irq() {
+    // Bases are prepared at CPU bring-up; this lazy path is only a
+    // fallback for an unprepared CPU, and it must not allocate in
+    // atomic context (hard IRQ, or a spinlock held -- `mod_timer`
+    // is called under caller locks). There it borrows CPU 0's
+    // bases, prepared at boot, as the IRQ path always has.
+    if cpu_bases(cpu).is_none() && narf_lib::context::may_sleep() {
         timers_prepare_cpu(cpu);
     }
     cpu_bases(cpu)
         .or_else(|| {
-            if !narf_lib::context::in_irq() {
+            if narf_lib::context::may_sleep() {
                 timers_prepare_cpu(0);
             }
             cpu_bases(0)
         })
-        .expect("CPU 0 timer bases")
+        .expect("CPU 0 timer bases (prepared at boot)")
 }
 
 // ── wheel primitives (base lock held) ───────────────────────────────────

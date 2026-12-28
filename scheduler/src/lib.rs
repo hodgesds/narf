@@ -5596,6 +5596,17 @@ pub fn init() {
         RUNNABLE_STATE[cpu].class_mask.store(0, Ordering::Release);
         let _ = URGENT_WAKE[cpu].take_task();
     }
+    // Per-CPU preparation for every CPU already online (the boot
+    // CPU, and any AP that came up before the scheduler): queue
+    // ring floors, workqueue pools, timer/hrtimer bases -- all
+    // allocated now, in sleepable context, so first use on those
+    // CPUs never allocates under a lock. APs that come up later
+    // prepare themselves in `run_forever` before going Active.
+    for cpu in narf_lib::smp::online_bitmap().iter() {
+        prepare_cpu(cpu);
+    }
+    prepare_cpu(narf_lib::percpu::current_cpu());
+    prepare_cpu(0);
     // Wire the default policy into the policy slot
     // before any `run_until_empty` call dispatches. Idempotent — if a
     // smoke installed an alternative impl ahead of init, leave it.
@@ -5612,9 +5623,10 @@ pub fn init() {
     // byte-for-byte. Idempotent for the same reason the wave D/E
     // installs are.
     steal::install_default_if_unset();
-    // `workqueue_init`: the boot CPU's worker pools and the system
-    // workqueues. Other CPUs' pools are created on first use; workers are
-    // created when work is queued.
+    // `workqueue_init`: the boot CPU's worker pools (already
+    // prepared above) and the system workqueues. Other CPUs' pools
+    // are prepared at their bring-up; workers are created when work
+    // is queued.
     workqueue::workqueue_init();
 }
 
@@ -7023,6 +7035,153 @@ static WAKE_INBOX: [IrqSafeSpinLock<VecDeque<(TaskSlot, policy::TaskEnqueueReaso
 static WAKE_INBOX_LEN: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicUsize::new(0) }; narf_lib::percpu::MAX_CPUS];
 
+/// Ring capacity each online CPU's `READY` / `WAKE_INBOX` is given at
+/// bring-up (`prepare_cpu_queues`), so the wake/enqueue paths -- which
+/// run under the queue lock, in IRQ-adjacent contexts, and on behalf
+/// of allocator-lock holders -- never allocate. Growth past the
+/// floor is still possible, but only from sleepable context and
+/// only outside the queue lock (`ensure_ready_capacity` /
+/// `ensure_wake_capacity` swap in a larger ring allocated unlocked;
+/// the old ring is freed after the lock drops). A push that would
+/// grow the ring under its lock is a bug and asserts
+/// (`push_ready_no_grow`), instead of taking the allocator lock
+/// under a scheduler lock -- the lock-order inversion behind the
+/// allocator deadlock.
+const READY_PREALLOC: usize = 64;
+const WAKE_INBOX_PREALLOC: usize = 64;
+
+/// Push onto `READY[cpu]`; the caller must have ensured capacity
+/// (`ensure_ready_capacity`, a bring-up floor, or a net-zero move).
+#[inline]
+fn push_ready_no_grow(queue: &mut VecDeque<TaskSlot>, slot: TaskSlot) {
+    assert!(
+        queue.len() < queue.capacity(),
+        "scheduler: READY push would grow the ring under its lock (len {} cap {});          ensure capacity outside the lock first",
+        queue.len(),
+        queue.capacity()
+    );
+    queue.push_back(slot);
+}
+
+/// Head-of-queue form of [`push_ready_no_grow`] (donation placement).
+#[inline]
+fn push_ready_front_no_grow(queue: &mut VecDeque<TaskSlot>, slot: TaskSlot) {
+    assert!(
+        queue.len() < queue.capacity(),
+        "scheduler: READY push_front would grow the ring under its lock (len {} cap {})",
+        queue.len(),
+        queue.capacity()
+    );
+    queue.push_front(slot);
+}
+
+/// Make room for `extra` more slots in `READY[cpu]` without
+/// allocating under its lock. No-op when the ring already fits
+/// them (the steady state after bring-up). Growth allocates the
+/// new ring unlocked, moves the slots under the lock, and frees
+/// the old ring after dropping it. Growth from atomic context
+/// (IRQ, or a spinlock held) panics: that caller is exactly the
+/// one that must never allocate here, and the bring-up floor is
+/// what it was given to stay inside.
+fn ensure_ready_capacity(cpu: usize, extra: usize) {
+    loop {
+        let (len, cap) = {
+            let queue = READY[cpu].lock();
+            match queue.as_ref() {
+                Some(queue) => (queue.len(), queue.capacity()),
+                // Before init there is no queue to grow; enqueue
+                // panics on that itself, with its own message.
+                None => return,
+            }
+        };
+        if len + extra <= cap {
+            return;
+        }
+        assert!(
+            narf_lib::context::may_sleep(),
+            "scheduler: READY[{cpu}] would grow in atomic context (len {len} cap {cap}              extra {extra}); bring-up preallocation exhausted"
+        );
+        let want = (len + extra).max(cap.saturating_mul(2)).max(READY_PREALLOC);
+        let mut fresh = VecDeque::with_capacity(want);
+        let old = {
+            let mut queue = READY[cpu].lock();
+            let queue = queue.as_mut().expect("scheduler: READY vanished");
+            if queue.len() + extra <= queue.capacity() || queue.len() > fresh.capacity() {
+                None
+            } else {
+                fresh.extend(queue.drain(..));
+                Some(core::mem::replace(queue, fresh))
+            }
+        };
+        // Free the old ring (or the unused fresh one) unlocked.
+        drop(old);
+    }
+}
+
+/// [`ensure_ready_capacity`] for `WAKE_INBOX[cpu]`.
+fn ensure_wake_capacity(cpu: usize, extra: usize) {
+    loop {
+        let (len, cap) = {
+            let inbox = WAKE_INBOX[cpu].lock();
+            (inbox.len(), inbox.capacity())
+        };
+        if len + extra <= cap {
+            return;
+        }
+        assert!(
+            narf_lib::context::may_sleep(),
+            "scheduler: WAKE_INBOX[{cpu}] would grow in atomic context (len {len} cap {cap}              extra {extra}); bring-up preallocation exhausted"
+        );
+        let want = (len + extra)
+            .max(cap.saturating_mul(2))
+            .max(WAKE_INBOX_PREALLOC);
+        let mut fresh = VecDeque::with_capacity(want);
+        let old = {
+            let mut inbox = WAKE_INBOX[cpu].lock();
+            if inbox.len() + extra <= inbox.capacity() || inbox.len() > fresh.capacity() {
+                None
+            } else {
+                fresh.extend(inbox.drain(..));
+                Some(core::mem::replace(&mut *inbox, fresh))
+            }
+        };
+        drop(old);
+    }
+}
+
+/// Per-CPU queue preparation at bring-up: give `cpu`'s `READY` and
+/// `WAKE_INBOX` their preallocated floors before the CPU is
+/// published Active, so no wake or enqueue on it allocates under a
+/// queue lock. Sleepable context only (boot, AP entry, hotplug);
+/// idempotent, and a no-op once the floors are in place.
+pub(crate) fn prepare_cpu_queues(cpu: usize) {
+    if cpu >= narf_lib::percpu::MAX_CPUS {
+        return;
+    }
+    ensure_ready_capacity(cpu, READY_PREALLOC);
+    ensure_wake_capacity(cpu, WAKE_INBOX_PREALLOC);
+}
+
+/// Everything per-CPU that must exist before `cpu` runs work, so
+/// that no first use allocates under a lock: the scheduler queues'
+/// ring floors, the workqueue pools, and the timer-wheel and
+/// hrtimer bases. Called at boot for the online CPUs, on AP entry
+/// (`run_forever`, before the CPU is published Active), and from
+/// `cpu_bring_up` before a hotplugged CPU is published online.
+/// Sleepable context; every step is idempotent. The lazy
+/// first-use paths that remain (`pool_for`, `this_cpu_bases`,
+/// `this_cpu_base`) are fallbacks for a CPU that somehow was not
+/// prepared, and they refuse to allocate in atomic context.
+pub(crate) fn prepare_cpu(cpu: usize) {
+    if cpu >= narf_lib::percpu::MAX_CPUS {
+        return;
+    }
+    prepare_cpu_queues(cpu);
+    workqueue::workqueue_prepare_cpu(cpu);
+    narf_time::timer::timers_prepare_cpu(cpu);
+    narf_time::hrtimer::hrtimers_prepare_cpu(cpu);
+}
+
 /// False→true wake transitions for tasks owned by [`PARKED`]. The raw waker
 /// cannot move a `TaskSlot` itself because it may run in IRQ context; it stages
 /// its task-owned intrusive node and the owning CPU performs activation at an
@@ -7229,7 +7388,7 @@ fn try_activate_parked_local(cell: &WakeCell) -> bool {
         publish_class_fifo_shape(cpu, &mut entry.slot);
         note_runnable_peer(cpu as u32, entry.slot.id.raw());
         blocking::note_queued(cpu, &entry.slot.awake);
-        queue.push_back(entry.slot);
+        push_ready_no_grow(queue, entry.slot);
         true
     })
     .unwrap_or(false)
@@ -7349,8 +7508,15 @@ fn reset_parked_wakes(cpu: usize) {
 /// `true` when the inbox was empty before this push (mirrors `llist_add`'s
 /// "first entry" signal). Holds the inbox lock only for the `push_back`.
 fn wake_list_push(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason) -> bool {
+    ensure_wake_capacity(cpu, 1);
     let mut q = WAKE_INBOX[cpu].lock();
     let was_empty = q.is_empty();
+    assert!(
+        q.len() < q.capacity(),
+        "scheduler: WAKE_INBOX push would grow the ring under its lock (len {} cap {})",
+        q.len(),
+        q.capacity()
+    );
     q.push_back((slot, reason));
     WAKE_INBOX_LEN[cpu].store(q.len(), Ordering::Release);
     was_empty
@@ -7384,6 +7550,9 @@ fn activate_wake_list(cpu: usize) -> usize {
     let mut activated = 0;
     // Bound this batch; new arrivals retain WAKE_PENDING for the next pass.
     let count = WAKE_INBOX_LEN[cpu].load(Ordering::Acquire);
+    // The whole batch lands in READY: make room before taking any
+    // queue lock, so the fold never allocates under one.
+    ensure_ready_capacity(cpu, count);
     for _ in 0..count {
         let item = {
             let mut q = WAKE_INBOX[cpu].lock();
@@ -7406,10 +7575,12 @@ fn activate_wake_list(cpu: usize) -> usize {
             let mut ready = READY[cpu].lock();
             fold_before_queueing(&mut slot, cpu);
             blocking::note_queued(cpu, &slot.awake);
-            ready
-                .as_mut()
-                .expect("scheduler: wake-inbox drain before init")
-                .push_back(slot);
+            push_ready_no_grow(
+                ready
+                    .as_mut()
+                    .expect("scheduler: wake-inbox drain before init"),
+                slot,
+            );
             if let Some(scheduler) =
                 scheduler.filter(|policy| policy::observes_queue_events(*policy))
             {
@@ -7770,12 +7941,13 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     // remote target the slot is uncontended. No cross-core IPI is needed for the
     // local case (`resched_remote` no-ops for the current CPU); a quiesced remote
     // target is driven by its lifecycle controller, not a wake kick.
+    ensure_ready_capacity(cpu, 1);
     let qlen = policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
         let mut q = READY[cpu].lock();
         let queue = q.as_mut().expect("scheduler: spawn before init");
         fold_before_queueing(&mut slot, cpu);
         blocking::note_queued(cpu, &slot.awake);
-        queue.push_back(slot);
+        push_ready_no_grow(queue, slot);
         let len = queue.len();
         if let Some(scheduler) = scheduler.filter(|policy| policy::observes_queue_events(*policy)) {
             let slot = queue.back().expect("scheduler slot was just enqueued");
@@ -9015,6 +9187,13 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
     let mut any_initialised = false;
 
     for (cpu, q) in READY.iter().enumerate() {
+        // A parked target re-enters READY here: make room outside
+        // the locks first (online CPUs only -- an offline queue was
+        // never prepared, and growing every one of them for a
+        // donation would allocate floors for CPUs that may never run).
+        if narf_lib::smp::is_online(cpu as u32) {
+            ensure_ready_capacity(cpu, 1);
+        }
         let result = policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
             let mut g = q.lock();
             let ready = match g.as_mut() {
@@ -9040,7 +9219,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                 // The only entry into this queue on this path: the moves
                 // below take the slot out and put it back under one lock.
                 blocking::note_queued(cpu, &entry.slot.awake);
-                ready.push_back(entry.slot);
+                push_ready_no_grow(ready, entry.slot);
                 ready.len() - 1
             };
             // Build a donor-meta snapshot. If the donor is on the
@@ -9152,7 +9331,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                         publish_possible_class(cpu, slot.spec.class.rank());
                         publish_class_fifo_shape(cpu, &mut slot);
                         note_runnable_peer(cpu as u32, slot.id.raw());
-                        ready.push_back(slot);
+                        push_ready_no_grow(ready, slot);
                         if let Some(scheduler) =
                             scheduler.filter(|policy| policy::observes_queue_events(*policy))
                         {
@@ -9220,8 +9399,8 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                 publish_class_fifo_shape(cpu, &mut slot);
             }
             match placement {
-                crate::donation::EnqueueDonee::HeadOfQueue => ready.push_front(slot),
-                crate::donation::EnqueueDonee::BackOfQueue => ready.push_back(slot),
+                crate::donation::EnqueueDonee::HeadOfQueue => push_ready_front_no_grow(ready, slot),
+                crate::donation::EnqueueDonee::BackOfQueue => push_ready_no_grow(ready, slot),
                 // Refuse handled above.
                 crate::donation::EnqueueDonee::Refuse => unreachable!(),
             }
@@ -13324,6 +13503,11 @@ pub fn run_forever() -> ! {
     // executor leaves RCU idle before every poll.)
     CPU_HALTED[cpu].store(false, Ordering::SeqCst);
     narf_memory::tlb_shootdown::mark_busy(cpu as u32);
+    // Prepare this CPU's queues, workqueue pools and timer bases
+    // before it is published Active: after that, wakes and work
+    // can land here from any context, and none of them may
+    // allocate under a lock. Idempotent for a restarted AP.
+    prepare_cpu(cpu);
     // APs enter the scheduler here after architecture bring-up. Publish
     // execution availability even if the first queue is empty; the first
     // run_until_empty pass then emits the matching Idle edge before halt.
@@ -13854,9 +14038,10 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
 /// caller, whose stack frames the kernel's frame budget bounds.
 #[inline(never)]
 fn sleeping_wait_enter() -> bool {
-    let unmask = !narf_arch::interrupts_enabled()
-        && !narf_lib::context::in_irq()
-        && !narf_lib::context::in_trap_handler();
+    // Never unmask under a held spinlock: `block_on` gates on
+    // `might_sleep` before reaching here, and this is the belt to
+    // that brace for any other caller.
+    let unmask = !narf_arch::interrupts_enabled() && narf_lib::context::may_sleep();
     if unmask {
         note_masked_bridge();
         // SAFETY: process context (not in a handler), no IRQ-unsafe lock
@@ -13934,6 +14119,17 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
     // documented callers (panic dump, IRQ handlers, lock holders,
     // SMP startup, sleep_pump re-entry) may legitimately observe
     // CURRENT_TASK != 0.
+    // The halting bridge is a sleeping wait, and it unmasks IRQs
+    // for its duration (`sleeping_wait_enter`): entered with a
+    // spinlock held, that unmask lets a handler spin on the lock
+    // the waiter holds, and the wait itself deadlocks against the
+    // completion that needs it. `might_sleep` names the bug at
+    // entry; `block_on_spin` is the lock-held variant. (Masked
+    // entry with no lock held -- the kernel-test harness -- is
+    // not atomic by this measure and still unmasks as before.)
+    if allow_halt {
+        narf_lib::context::might_sleep("block_on");
+    }
     if allow_halt && current_task_slot().load(Ordering::Acquire) != 0 {
         panic!(
             "narf_scheduler::block_on called from inside executor poll \

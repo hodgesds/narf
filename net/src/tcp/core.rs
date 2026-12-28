@@ -1334,7 +1334,7 @@ impl Tcb {
             rack: super::rack::Rack::with_reordering(
                 narf_lib::sysctl::ipv4::TCP_REORDERING.load(Ordering::Relaxed),
             ),
-            sack_book: SackBook::new(),
+            sack_book: SackBook::with_capacity(),
             opts: OptionsState::new(),
             delayed_ack_deadline_cycles: 0,
             rcv_wup: 0,
@@ -6166,8 +6166,12 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     break;
                 }
             } else {
-                let mut chunks: Vec<Vec<u8>> = Vec::new();
                 let mut remaining = unsent.min(usable);
+                // Pre-reserved to the segment count: the pushes
+                // below run under the TCB lock and must not grow
+                // the vec there.
+                let mut chunks: Vec<Vec<u8>> =
+                    Vec::with_capacity((remaining.div_ceil(seg_cap.max(1))) as usize);
                 let starting_seq = t.send_buf.seq_at_sent_offset();
                 while remaining > 0 {
                     let take = remaining.min(seg_cap);
@@ -9020,15 +9024,31 @@ pub fn tick_all() {
     {
         return;
     }
-    let ids: Vec<u32> = {
-        let mut ids = Vec::new();
-        for shard in TCB_TABLE.iter() {
-            if let Some(m) = shard.lock().as_ref() {
-                ids.extend(m.keys().copied());
+    // Count first, reserve outside the shard locks, then fill:
+    // extending a growing vec under a shard lock allocates there,
+    // on a pump path every CPU runs. A table that grows between
+    // the count and the fill re-reserves unlocked per shard, so
+    // the fill itself never grows the vec under a lock.
+    let counted: usize = TCB_TABLE
+        .iter()
+        .map(|shard| shard.lock().as_ref().map_or(0, |m| m.len()))
+        .sum();
+    let mut ids: Vec<u32> = Vec::with_capacity(counted);
+    for shard in TCB_TABLE.iter() {
+        loop {
+            let guard = shard.lock();
+            let Some(m) = guard.as_ref() else { break };
+            if ids.len() + m.len() > ids.capacity() {
+                let want = ids.len() + m.len();
+                drop(guard);
+                ids.reserve(want - ids.len());
+                continue;
             }
+            assert!(ids.len() + m.len() <= ids.capacity());
+            ids.extend(m.keys().copied());
+            break;
         }
-        ids
-    };
+    }
     for id in ids {
         if let Some(arc) = lookup_tcb(id) {
             tick_retransmit(&arc);

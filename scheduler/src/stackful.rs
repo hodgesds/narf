@@ -713,14 +713,17 @@ pub(crate) fn current_preemptible_in_kernel() -> bool {
 /// A stackful continuation gave up its CPU while holding state that belongs
 /// to that CPU.
 ///
-/// Two kinds of state are counted on the CPU that took them: QSBR read guards
-/// (`narf_rcu::pin`) and preempt-disable depth ([`preempt_disable`]). A
-/// continuation that parks or yields with either held leaves its CPU pinned or
-/// unpreemptible while other tasks run there, and, once an idle CPU takes the
-/// sleeping task, runs without that protection itself. `ReadGuard` and
-/// [`PreemptGuard`] are `!Send`, which protects `async fn` state machines; a
-/// stackful continuation is switched as a stack and is never checked by the
-/// compiler.
+/// Three kinds of state are counted on the CPU that took them: QSBR read
+/// guards (`narf_rcu::pin`), preempt-disable depth ([`preempt_disable`]),
+/// and IRQ-safe spinlocks held. A continuation that parks or yields with
+/// any of them held leaves its CPU pinned, unpreemptible, or locked while
+/// other tasks run there, and, once an idle CPU takes the sleeping task,
+/// runs without that protection itself -- for a spinlock, whoever needs
+/// it (the wake, reclaim or completion path included) spins or sleeps
+/// behind a holder that is itself asleep: the `might_sleep` deadlock.
+/// `ReadGuard`, [`PreemptGuard`] and the spinlock guards are `!Send`,
+/// which protects `async fn` state machines; a stackful continuation is
+/// switched as a stack and is never checked by the compiler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParkViolation {
     /// Task that gave up the CPU.
@@ -731,6 +734,8 @@ pub struct ParkViolation {
     pub rcu_readers: usize,
     /// Preempt-disable depth of that CPU at that moment.
     pub preempt_depth: u32,
+    /// IRQ-safe spinlocks held on that CPU at that moment.
+    pub spinlocks_held: u32,
     /// Source location that requested the park or yield.
     pub site: &'static core::panic::Location<'static>,
 }
@@ -774,8 +779,9 @@ pub fn __test_expect_park_violation(expected: bool) {
 }
 
 /// What `cpu` holds that a continuation leaving it must not take along:
-/// `(QSBR read guards, preempt-disable depth)`, or `None` when it holds
-/// neither. Two loads of this CPU's own counters. The switch holds one
+/// `(QSBR read guards, preempt-disable depth, IRQ-safe spinlocks held)`,
+/// or `None` when it holds none of them. Loads of this CPU's own
+/// counters only. The switch holds one
 /// preempt-disable guard itself (see [`yield_current_stackful_from`]), which it
 /// drops before it leaves; that one is not counted.
 ///
@@ -785,27 +791,34 @@ pub fn __test_expect_park_violation(expected: bool) {
 /// CPU with its frame, so there is nothing to report and no way to tell the
 /// two apart; nested rounds are skipped.
 #[inline]
-fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32)> {
+fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32, u32)> {
     let rcu_readers = narf_rcu::reader_nesting();
     let preempt_depth = PREEMPT_DEPTH[cpu].load(Ordering::Relaxed).saturating_sub(1);
-    if (rcu_readers == 0 && preempt_depth == 0) || crate::in_nested_round(cpu) {
+    // Counted on both architectures now; the caller runs on `cpu`.
+    let spinlocks_held = narf_lib::sync::irq_safe_locks_held().unwrap_or(0);
+    if (rcu_readers == 0 && preempt_depth == 0 && spinlocks_held == 0)
+        || crate::in_nested_round(cpu)
+    {
         return None;
     }
-    Some((rcu_readers, preempt_depth))
+    Some((rcu_readers, preempt_depth, spinlocks_held))
 }
 
 /// Whether preempting the interrupted continuation now would switch it out
-/// inside a QSBR read section.
+/// inside a QSBR read section or holding an IRQ-safe spinlock.
 ///
 /// A preempted task is requeued and may be stolen, so it can resume on another
 /// CPU and drop its guard there. Unlike a voluntary park this is nobody's bug:
-/// read sections do not disable preemption. The timer simply does not switch
-/// until the section ends, which is how Linux's non-preemptible RCU treats
-/// `rcu_read_lock()`; the reschedule request stays pending and the next tick
-/// acts on it. The callers check the preempt-disable depth.
+/// read sections do not disable preemption, and a holder that re-enabled
+/// IRQs inside its spinlock section can take the tick. The timer simply
+/// does not switch until the section ends, which is how Linux's
+/// non-preemptible RCU treats `rcu_read_lock()` and its preempt count
+/// treats a held spinlock; the reschedule request stays pending and the
+/// next tick acts on it. The callers check the preempt-disable depth.
 #[inline]
-fn preempt_would_carry_rcu_readers() -> bool {
+fn preempt_would_carry_cpu_local_state() -> bool {
     narf_rcu::reader_nesting() != 0
+        || narf_lib::sync::irq_safe_locks_held().is_some_and(|held| held != 0)
 }
 
 #[cold]
@@ -819,11 +832,12 @@ fn report_park_violation(violation: ParkViolation) {
         }
         panic!(
             "task {} gave up cpu {} holding CPU-local state: {} QSBR read guard(s), \
-             preempt-disable depth {} (requested at {})",
+             preempt-disable depth {}, {} IRQ-safe spinlock(s) (requested at {})",
             violation.task,
             violation.cpu,
             violation.rcu_readers,
             violation.preempt_depth,
+            violation.spinlocks_held,
             violation.site
         );
     }
@@ -855,11 +869,13 @@ fn report_park_violation(violation: ParkViolation) {
         };
         narf_console::klog!(
             "BUG: scheduler: task {} gave up cpu {} holding CPU-local state: {} QSBR read \
-             guard(s), preempt-disable depth {}; requested at {}; syscall nr={} user_pc={:#x}{}",
+             guard(s), preempt-disable depth {}, {} IRQ-safe spinlock(s); requested at {}; \
+             syscall nr={} user_pc={:#x}{}",
             violation.task,
             violation.cpu,
             violation.rcu_readers,
             violation.preempt_depth,
+            violation.spinlocks_held,
             violation.site,
             syscall[0],
             syscall[8],
@@ -5088,7 +5104,7 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
         }
         return false;
     }
-    if preempt_would_carry_rcu_readers() {
+    if preempt_would_carry_cpu_local_state() {
         return false;
     }
     // SAFETY: Same live-`KernelTask` invariant as above.
@@ -5318,7 +5334,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
         }
         return false;
     }
-    if preempt_would_carry_rcu_readers() {
+    if preempt_would_carry_cpu_local_state() {
         return false;
     }
     let exec_ctx = task.exec_ctx.load(Ordering::Acquire);
@@ -5596,12 +5612,13 @@ unsafe fn yield_current_stackful_from(
     // Every voluntary switch-out comes through here, and the sleeping task
     // may be resumed by any allowed CPU. It must not take this CPU's read
     // guards or preempt-disable depth with it (see `ParkViolation`).
-    if let Some((rcu_readers, preempt_depth)) = cpu_local_state_held(cpu) {
+    if let Some((rcu_readers, preempt_depth, spinlocks_held)) = cpu_local_state_held(cpu) {
         report_park_violation(ParkViolation {
             task: crate::current_task_id_on(cpu).raw(),
             cpu: cpu as u32,
             rcu_readers,
             preempt_depth,
+            spinlocks_held,
             site: core::panic::Location::caller(),
         });
     }

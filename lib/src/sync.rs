@@ -583,10 +583,19 @@ pub fn plain_spinlocks_held() -> Option<u32> {
     None
 }
 
-/// How many locks that disable IRQs each CPU holds. Counted on aarch64 alone: a
-/// system call runs there with IRQs off from its entry on, so that the flag does
-/// not tell a caller that holds a lock from one that may sleep.
-#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+/// How many locks that disable IRQs each CPU holds. Counted on both
+/// architectures: the IRQ flag alone does not tell a caller that holds a
+/// lock from one that may sleep -- an aarch64 system call runs with IRQs
+/// off from its entry on, and on x86_64 a masked entry (the kernel-test
+/// harness, a trap continuation) is indistinguishable from a held lock,
+/// while a holder that re-enables IRQs inside its section looks
+/// sleepable. The count is what `context::might_sleep` gates on; the
+/// guard remembers its CPU so release needs no second CPU-id read.
+#[cfg(all(
+    not(test),
+    target_os = "none",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 static IRQ_LOCKS_HELD: [HeldCount; crate::percpu::MAX_CPUS] =
     [const { HeldCount(AtomicU32::new(0)) }; crate::percpu::MAX_CPUS];
 
@@ -598,7 +607,11 @@ struct HeldCount(AtomicU32);
 /// A guard's part in the count of its CPU. It keeps the CPU's id, so that taking
 /// the lock and letting it go count on the same one.
 struct HeldLock {
-    #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+    #[cfg(all(
+        not(test),
+        target_os = "none",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     cpu: usize,
 }
 
@@ -606,35 +619,57 @@ impl HeldLock {
     /// Call it with IRQs off and the lock taken.
     #[inline(always)]
     fn take() -> Self {
-        #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+        #[cfg(all(
+            not(test),
+            target_os = "none",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         {
             let cpu = crate::percpu::current_cpu();
             IRQ_LOCKS_HELD[cpu].0.fetch_add(1, Ordering::Relaxed);
             Self { cpu }
         }
-        #[cfg(not(all(not(test), target_os = "none", target_arch = "aarch64")))]
+        #[cfg(not(all(
+            not(test),
+            target_os = "none",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         Self {}
     }
 
     /// Call it with IRQs still off.
     #[inline(always)]
     fn release(&self) {
-        #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+        #[cfg(all(
+            not(test),
+            target_os = "none",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         IRQ_LOCKS_HELD[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-/// How many [`IrqSafeSpinLock`]s and [`IrqSafeTicketSpinLock`]s this CPU holds,
-/// or `None` where that is not counted, because there IRQs are off whenever one
-/// is held and on in a system call. Ask with IRQs off.
+/// How many [`IrqSafeSpinLock`]s and [`IrqSafeTicketSpinLock`]s this CPU
+/// holds, or `None` where that is not counted (host builds, where many
+/// threads share the one notional CPU). Plain locks are counted
+/// separately ([`plain_spinlocks_held`]). Ask with IRQs off, or accept
+/// that the answer may name the CPU the caller has just left.
 #[inline]
 pub fn irq_safe_locks_held() -> Option<u32> {
-    #[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
+    #[cfg(all(
+        not(test),
+        target_os = "none",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         let cpu = crate::percpu::current_cpu();
         Some(IRQ_LOCKS_HELD[cpu].0.load(Ordering::Relaxed))
     }
-    #[cfg(not(all(not(test), target_os = "none", target_arch = "aarch64")))]
+    #[cfg(not(all(
+        not(test),
+        target_os = "none",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     None
 }
 
