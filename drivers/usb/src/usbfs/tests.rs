@@ -41,6 +41,8 @@ struct Model {
     recovered: Vec<u8>,
     control_reply: Vec<u8>,
     control_stall: bool,
+    /// How long the controller takes to stop a TD.
+    stop_ms: u64,
 }
 
 struct FakePipe(IrqSafeSpinLock<Model>);
@@ -106,6 +108,10 @@ impl Pipe for FakePipe {
     }
 
     async fn stop(&self, receipt: u64) -> Result<(), UsbError> {
+        let ms = self.0.lock().stop_ms;
+        if ms != 0 {
+            narf_time::sleep_ms(ms).await;
+        }
         self.0.lock().posted.retain(|p| p.0 != receipt);
         Ok(())
     }
@@ -1378,3 +1384,55 @@ fn smoke_usbfs_file_crosses_domains() -> TestResult {
     verdict(r)
 }
 kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_file_crosses_domains);
+
+/// A close with a request on the controller returns when the request is over,
+/// and until then nobody else gets the interface (`releaseintf`,
+/// `destroy_all_async`).
+fn smoke_usbfs_close_waits_for_its_requests() -> TestResult {
+    use core::sync::atomic::AtomicU32;
+    const ENDED: u32 = 1;
+    const EARLY: u32 = 2;
+
+    let fx = fixture();
+    let baseline = __memory_used_for_test();
+    urb(&fx, URB_TYPE_BULK, 0x84, 0, DATA, 64);
+    if fx.ioctl(USBDEVFS_SUBMITURB, URB).is_err() || fx.dev.owner(2).is_none() {
+        return verdict(Err("a request claims its interface"));
+    }
+    fx.pipe.0.lock().stop_ms = 20;
+    let Fx {
+        file, pipe, dev, ..
+    } = fx;
+    let closed = shared_arc(AtomicU32::new(0));
+    let (task, busy) = (closed.clone(), pipe.clone());
+    narf_scheduler::spawn_stackful_with_spec(
+        async move {
+            drop(file);
+            let over = busy.0.lock().posted.is_empty();
+            task.store(if over { ENDED } else { EARLY }, Ordering::Release);
+        },
+        narf_scheduler::TaskSpec::kernel_any(),
+        narf_scheduler::StackfulOptions::default(),
+    );
+    let end = narf_time::Deadline::after_ms(2_000);
+    let mut free_early = false;
+    while closed.load(Ordering::Acquire) == 0 && !end.expired() {
+        // In this order: it is given back after the last request.
+        let free = dev.owner(2).is_none();
+        free_early |= free && !pipe.0.lock().posted.is_empty();
+        let _ = narf_scheduler::poll_one_round();
+        core::hint::spin_loop();
+    }
+    verdict(match closed.load(Ordering::Acquire) {
+        ENDED if free_early => Err("the interface was free with a request still on it"),
+        ENDED if dev.owner(2).is_some() => Err("the close kept the interface"),
+        ENDED if __memory_used_for_test() != baseline => Err("the close kept the request"),
+        ENDED => Ok(()),
+        EARLY => Err("the close did not wait for its request"),
+        _ => Err("the close did not return"),
+    })
+}
+kernel_test_in!(
+    "drivers/usb/usbfs",
+    smoke_usbfs_close_waits_for_its_requests
+);
