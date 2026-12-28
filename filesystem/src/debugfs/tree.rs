@@ -44,6 +44,9 @@ pub type ReadAtFn = dyn Fn(u64, &mut [u8]) -> Result<usize, FsError> + Send + Sy
 /// A binary file's positioned write; the bytes it took.
 pub type WriteAtFn = dyn Fn(u64, &[u8]) -> Result<usize, FsError> + Send + Sync;
 
+/// Takes the whole content of a binary file.
+pub type CaptureFn = dyn Fn() -> FsFuture<'static, Vec<u8>> + Send + Sync;
+
 enum Show {
     Sync(Box<ShowFn>),
     Async(Box<ShowAsyncFn>),
@@ -61,6 +64,8 @@ enum Body {
         read: Box<ReadAtFn>,
         write: Option<Box<WriteAtFn>>,
     },
+    /// A binary file taken whole, as a text file is rendered.
+    Capture(Box<CaptureFn>),
 }
 
 /// A file to create with [`DebugDir::create_file`]: its mode (Linux
@@ -142,6 +147,20 @@ impl DebugFile {
                 read: Box::new(read),
                 write: None,
             },
+        }
+    }
+
+    /// A binary file with an `open` that fills a buffer and a `read` from it.
+    /// `capture` runs on a read at offset 0, and may wait. Later offsets
+    /// continue what it took.
+    pub fn capture<F>(mode: u16, capture: F) -> Self
+    where
+        F: Fn() -> FsFuture<'static, Vec<u8>> + Send + Sync + 'static,
+    {
+        Self {
+            mode,
+            size: 0,
+            body: Body::Capture(Box::new(capture)),
         }
     }
 
@@ -516,14 +535,15 @@ impl DirOps for TreeDir {
 }
 
 /// One open of a tree file. A text file keeps the rendering its read at
-/// offset 0 made, so reading on continues the same text (`seq_read`).
+/// offset 0 made, so reading on continues the same text (`seq_read`). A
+/// captured file keeps its content in the same way.
 struct OpenFile {
     node: Arc<FileNode>,
-    text: IrqSafeSpinLock<Option<Arc<String>>>,
+    text: IrqSafeSpinLock<Option<Arc<Vec<u8>>>>,
 }
 
 impl OpenFile {
-    async fn rendered(&self, offset: u64) -> Result<Arc<String>, FsError> {
+    async fn rendered(&self, offset: u64) -> Result<Arc<Vec<u8>>, FsError> {
         let cached = if offset == 0 {
             None
         } else {
@@ -532,18 +552,24 @@ impl OpenFile {
         if let Some(text) = cached {
             return Ok(text);
         }
-        let Body::Text { show, .. } = &self.node.body else {
-            return Err(FsError::InvalidData);
-        };
-        let text = match show {
-            Some(Show::Sync(show)) => {
+        let text = match &self.node.body {
+            Body::Text {
+                show: Some(Show::Sync(show)),
+                ..
+            } => {
                 let mut text = String::new();
                 show(&mut text)?;
-                text
+                text.into_bytes()
             }
-            Some(Show::Async(show)) => show().await?,
+            Body::Text {
+                show: Some(Show::Async(show)),
+                ..
+            } => show().await?.into_bytes(),
+            Body::Capture(capture) => capture().await?,
             // Linux: a fops without .read fails the read with EINVAL.
-            None => return Err(FsError::InvalidData),
+            Body::Text { show: None, .. } | Body::Binary { .. } => {
+                return Err(FsError::InvalidData);
+            }
         };
         let text = Arc::new(text);
         *self.text.lock() = Some(text.clone());
@@ -565,7 +591,7 @@ impl FileOps for OpenFile {
         }
         Box::pin(async move {
             let text = self.rendered(offset).await?;
-            Ok(copy_at(text.as_bytes(), offset, buf))
+            Ok(copy_at(&text, offset, buf))
         })
     }
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {

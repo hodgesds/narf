@@ -28,11 +28,14 @@ pub trait Mailbox: amd_smu::SmuMailbox {                          // metrics tab
     // SmuMailbox: read32, write32, now_ns, set_wait_mode(WaitMode), usleep_range(min_us, max_us)
     fn map_table(&mut self, phys: u64) -> bool; fn table_read32(&mut self, offset: u64) -> u32; fn table_zero(&mut self);
     fn clear_fch_scratch_bit0(&mut self);
+    // the smart trace buffer
+    fn smn_write(&mut self, address: u32, value: u32) -> bool; fn smn_read(&mut self, address: u32) -> Option<u32>;
+    fn map_stb(&mut self, phys: u64, len: u64) -> bool; fn copy_stb(&mut self, offset: u64, out: &mut [u8]);
 }
 pub fn send(mb, info, arg, msg) -> Result<(), PmcError>;          // amd_pmc_send_cmd
 pub fn send_read(mb, info, arg, msg) -> Result<u32, PmcError>;    // ... with a data reply
 pub struct Options { pub delay_suspend: i8, pub disable_workarounds: bool }  // amd_pmc.delay_suspend, amd_pmc.disable_workarounds
-pub struct State { pub info, pub cpu, pub version, pub active_ips, pub table, pub first_check, pub quirk, pub options }
+pub struct State { pub info, pub cpu, pub version, pub active_ips, pub table, pub first_check, pub quirk, pub options, pub stb }
 pub fn smu_version(mb, st) -> Result<[u8; 4], PmcError>;         // program, major, minor, revision
 pub fn setup_logging(mb, st) -> Result<(), PmcError>;            // amd_pmc_setup_smu_logging
 pub struct Metrics { pub s0i3_last_entry_status: u32, pub timein_s0i3_lastcapture: u64 }
@@ -81,6 +84,21 @@ timestamps and the residency in µs) and, on a CPU with an idle-mask scratch
 register, `amd_pmc_idlemask` (`SMU idlemask : 0x<mask>`). Each read is live.
 `smu_fw_info` and `amd_pmc_idlemask` are async shows: the read awaits
 `pmc.lock` and sleeps in its mailbox waits.
+
+**Smart trace buffer** (`amd_pmc_stb.rs`, `mp1_stb.c`). `prepare` (after a hint
+that went out), `check` and `restore` each write a mark into the firmware's log,
+SMN register 0x03E30600, always. The parameters
+`amd_pmc.enable_stb` and `amd_pmc.dump_custom_stb` are off by default and are in
+`/sys/module/amd_pmc/parameters` (0644). With the first one set at the probe there
+is `stb_read` (0644) in the debugfs directory:
+- on Picasso, Cezanne, Van Gogh and 1Ah M80h it is the FIFO, 4096 words;
+- on Rembrandt, Raphael, Phoenix and 1Ah M20h/M60h the firmware spills the log to
+  DRAM. The probe asks for its place on a mailbox of its own (0xA20/0xA88/0xA80,
+  or 0x524/0xA40/0x570 on model 44h of family 1Ah). A read gives the last 1 MiB,
+  the oldest byte first, or with `dump_custom_stb` all but the last 1 MiB of that
+  DRAM.
+
+A failure at the probe is logged, and the driver goes on without the file.
 
 **Locking.** `pmc.lock` is a `narf_lib::mutex::Mutex` (Linux `dev->lock`);
 no mailbox transaction runs with interrupts masked for it. Its users:
@@ -152,7 +170,6 @@ Stage 5 (Silicon): real S0ix on the AMD laptops and Raphael.
 
 ## 8. Open questions
 
-- STB is off by default in Linux (`enable_stb`) and is not ported.
 - The 2.5 s `check` delay busy-waits (interrupts on) where Linux's
   `msleep` idles the CPU: the hooks run in an executor poll during the
   park, with no timer that could end a sleep.
