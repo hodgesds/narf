@@ -78,6 +78,7 @@ mod imp;
 mod imp;
 
 pub use imp::{
-    acquire, before, before_sleeping, holds, irqs_on, pause, release, resume, set_report_hook,
-    take_report, taken, taken_sleeping, HeldSleeping, LockMap, Report, SleepingStack, CHECKED,
+    acquire, before, before_sleeping, chained, holds, irqs_on, pause, release, resume,
+    set_report_hook, take_report, taken, taken_sleeping, HeldSleeping, LockMap, Report,
+    SleepingStack, CHECKED,
 };

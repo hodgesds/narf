@@ -662,6 +662,21 @@ pub fn holds(map: &LockMap) -> bool {
     on_cpu(|cpu, _, _| cpu.held.view().find(map.address()).is_some())
 }
 
+/// How many locks made where this one is the CPU holds: the nesting level for the
+/// next of a chain of locks, however long, that has no circles.
+pub fn chained(map: &LockMap) -> u8 {
+    let held = on_cpu(|cpu, _, _| {
+        let same = |held: &Held| {
+            // SAFETY: the address of the `LockMap` of a lock that this CPU holds,
+            // and whose guard borrows it.
+            let other = unsafe { &*(held.lock as *const LockMap) };
+            other.site == map.site
+        };
+        cpu.held.view().newest_first().filter(same).count()
+    });
+    held.min(usize::from(u8::MAX)) as u8
+}
+
 /// The caller, whose stack holds the sleeping locks `stack`, is about to wait for
 /// another one. As [`before`].
 ///

@@ -183,7 +183,7 @@ impl<T: ?Sized> DeviceLock<T> {
     /// The lock, or the CPU mark of who has it, and this CPU's. `waited` is
     /// whether the caller waits for it.
     #[track_caller]
-    fn attempt(&self, waited: bool) -> Result<DeviceGuard<'_, T>, (u32, u32)> {
+    fn attempt(&self, nest: u8, waited: bool) -> Result<DeviceGuard<'_, T>, (u32, u32)> {
         let cpu = KeepCpu::new();
         let mark = narf_lib::percpu::current_cpu() as u32 + 1;
         match self
@@ -191,7 +191,7 @@ impl<T: ?Sized> DeviceLock<T> {
             .compare_exchange(0, mark, Ordering::Acquire, Ordering::Relaxed)
         {
             Ok(_) => {
-                lockdep::taken(&self.map, 0, waited);
+                lockdep::taken(&self.map, nest, waited);
                 Ok(DeviceGuard {
                     lock: self,
                     _cpu: cpu,
@@ -211,7 +211,20 @@ impl<T: ?Sized> DeviceLock<T> {
     /// itself.
     #[track_caller]
     pub fn lock(&self) -> DeviceGuard<'_, T> {
-        match self.lock_unless_here() {
+        self.lock_nested(0)
+    }
+
+    /// [`Self::lock`] for one of a chain of locks made at the same place, each
+    /// taken with the one before it held, as a clock's and its parent's. The caller
+    /// says with this that the chain has no circles ([`narf_lib::lockdep`]).
+    #[track_caller]
+    pub fn lock_chained(&self) -> DeviceGuard<'_, T> {
+        self.lock_nested(lockdep::chained(&self.map))
+    }
+
+    #[track_caller]
+    fn lock_nested(&self, nest: u8) -> DeviceGuard<'_, T> {
+        match self.wait_unless_here(nest) {
             Some(guard) => guard,
             None => panic!("DeviceLock taken again on the CPU of its holder"),
         }
@@ -221,12 +234,17 @@ impl<T: ?Sized> DeviceLock<T> {
     /// pump or a timer callback does: `None` if this CPU has the lock already.
     #[track_caller]
     pub fn lock_unless_here(&self) -> Option<DeviceGuard<'_, T>> {
+        self.wait_unless_here(0)
+    }
+
+    #[track_caller]
+    fn wait_unless_here(&self, nest: u8) -> Option<DeviceGuard<'_, T>> {
         if !lockdep::holds(&self.map) {
-            lockdep::before(&self.map, 0);
+            lockdep::before(&self.map, nest);
         }
         let mut spins = 0;
         loop {
-            match self.attempt(true) {
+            match self.attempt(nest, true) {
                 Ok(guard) => return Some(guard),
                 Err((holder, mark)) if holder == mark => return None,
                 Err(_) => wait_step(&mut spins),
@@ -237,7 +255,7 @@ impl<T: ?Sized> DeviceLock<T> {
     /// Take the lock if it is free.
     #[track_caller]
     pub fn try_lock(&self) -> Option<DeviceGuard<'_, T>> {
-        self.attempt(false).ok()
+        self.attempt(0, false).ok()
     }
 
     /// [`Self::lock`] for a task that would rather let others run than spin

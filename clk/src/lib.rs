@@ -234,7 +234,7 @@ impl Clock {
 
     /// Prepare this clock (Linux `clk_prepare`), refcounted.
     pub fn prepare(&self) -> Result<(), ClockError> {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.prepare == 0 {
             self.inner.provider.prepare(&self.inner.specifier)?;
         }
@@ -246,7 +246,7 @@ impl Clock {
     /// unmatched unprepare is a no-op rather than an underflow:
     /// teardown paths stay total.
     pub fn unprepare(&self) {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.prepare == 0 {
             return;
         }
@@ -259,7 +259,7 @@ impl Clock {
     /// Enable this clock's gate (Linux `clk_enable`),
     /// refcounted. Requires a held prepare, as in Linux.
     pub fn enable(&self) -> Result<(), ClockError> {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.prepare == 0 {
             return Err(ClockError::NotPrepared);
         }
@@ -272,7 +272,7 @@ impl Clock {
 
     /// Drop one enable reference (Linux `clk_disable`).
     pub fn disable(&self) {
-        let mut counts = self.inner.counts.lock();
+        let mut counts = self.inner.counts.lock_chained();
         if counts.enable == 0 {
             return;
         }
