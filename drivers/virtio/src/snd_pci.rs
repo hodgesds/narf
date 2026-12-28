@@ -1731,7 +1731,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             playback_count: 1,
             capture_count: u32::from(dev.capture_info.is_some()),
         },
-        Arc::new(sound_card::Card(dev)),
+        narf_lib::sync::shared_arc(sound_card::Card(dev)),
         Some(device.addr),
     );
     *CARD_INDEX.lock() = Some(card);
