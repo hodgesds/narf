@@ -448,13 +448,39 @@ pub fn freeze_workqueues_busy() -> bool {
 /// `thaw_workqueues`: restore each freezable workqueue's `max_active` and
 /// start the work that waited.
 pub fn thaw_workqueues() {
-    let list = FREEZABLE.lock();
-    WQ_FREEZING.store(false, Ordering::Release);
-    for wq in list.iter() {
-        let mut wg = wq.inner.lock();
-        wg.limit = wq.max_active;
-        while wg.nr_active < wg.limit && wg.inactive.len > 0 {
-            activate_inactive(&mut wg);
+    // Snapshot the registry (buffer sized outside its lock) so no
+    // registry or workqueue lock is held across a kick wake. The
+    // freezing flag clears under the registry lock, ordering
+    // against a workqueue created during the thaw: one made after
+    // the snapshot sees the flag clear and starts unfrozen itself.
+    let mut list: Vec<&'static Workqueue> = Vec::new();
+    loop {
+        let len = FREEZABLE.lock().len();
+        if list.capacity() < len {
+            list = Vec::with_capacity(len);
+        }
+        let registry = FREEZABLE.lock();
+        if registry.len() > list.capacity() {
+            continue;
+        }
+        WQ_FREEZING.store(false, Ordering::Release);
+        list.extend_from_slice(&registry);
+        break;
+    }
+    for wq in list {
+        {
+            let mut wg = wq.inner.lock();
+            wg.limit = wq.max_active;
+        }
+        loop {
+            let wake = {
+                let mut wg = wq.inner.lock();
+                if wg.nr_active >= wg.limit || wg.inactive.len == 0 {
+                    break;
+                }
+                activate_inactive(&mut wg)
+            };
+            wake_kicked(wake);
         }
     }
 }
@@ -582,24 +608,29 @@ fn pool_idle_fn(r: TimerRef) {
         &*((r.as_ptr() as *const u8).sub(core::mem::offset_of!(Pool, idle_timer)) as *const Pool)
     };
     let now = wheel::jiffies();
-    let rearm = {
-        let mut g = pool.inner.lock();
-        let mut rearm = None;
-        while g.too_many_workers() {
+    // One reap per lock acquisition: the wake runs after dropping
+    // the pool lock (scheduler/allocator locks never nest inside
+    // it), and the worker is marked `woken` under the lock so the
+    // next round picks a different one. By reference: the worker
+    // drops its own entry when it runs.
+    let rearm = loop {
+        let wake = {
+            let mut g = pool.inner.lock();
+            if !g.too_many_workers() {
+                break None;
+            }
             let Some(w) = g.idle.iter_mut().find(|w| !w.woken) else {
-                break;
+                break None;
             };
             let due = w.since + idle_timeout();
             if now < due {
-                rearm = Some(due);
-                break;
+                break Some(due);
             }
             w.reap = true;
             w.woken = true;
-            // By reference: the worker drops its own entry when it runs.
-            w.waker.wake_by_ref();
-        }
-        rearm
+            w.waker.clone()
+        };
+        wake_kicked(Some(wake));
     };
     if let Some(due) = rearm {
         // SAFETY: the timer lives in a leaked pool.
@@ -776,27 +807,43 @@ fn create_worker(pool: &'static Pool) {
 const HIGHPRI_NICE_LEVEL: i8 = -20;
 
 /// `kick_pool`: queued work the pool's running workers will not get to —
-/// wake an idle worker. Returns whether the pool needs a new worker instead
-/// (none idle).
+/// pick an idle worker to wake. Returns whether the pool needs a new
+/// worker instead (none idle), and the waker to wake once the caller
+/// has dropped the pool lock (and any workqueue lock outside it).
+///
+/// The wake itself never runs under the pool lock: it takes scheduler
+/// locks and may allocate, and queueing reaches `kick_pool` from
+/// interrupt context and under the workqueue lock, so waking inline
+/// would order scheduler/allocator locks inside both. The worker is
+/// marked `woken` here, under the lock, so a racing kick picks a
+/// different worker; the clone is woken by reference by the caller
+/// and dropped after, against the still-registered original in the
+/// idle list (refcount-only, IRQ-safe).
 ///
 /// `need_more_worker`: a concurrency-managed (per-CPU) pool needs one only
 /// with no running or starting worker. The unbound pool is not concurrency
 /// managed — Linux's unbound workers carry `WORKER_UNBOUND`, part of
 /// `WORKER_NOT_RUNNING`, so they never count in `nr_running` — and needs
 /// one whenever work is queued; concurrency there is the scheduler's job.
-fn kick_pool(g: &mut PoolInner, managed: bool) -> bool {
+fn kick_pool(g: &mut PoolInner, managed: bool) -> (bool, Option<Waker>) {
     if g.worklist.len == 0 || (managed && (g.nr_running != 0 || g.nr_starting != 0)) {
-        return false;
+        return (false, None);
     }
     if let Some(w) = g.idle.iter_mut().rev().find(|w| !w.woken) {
         // The most recently idle (Linux `first_idle_worker` is the list
         // head, where workers are added).
         w.woken = true;
-        // By reference: no `Waker` is dropped here (IRQ-safe).
-        w.waker.wake_by_ref();
-        return false;
+        return (false, Some(w.waker.clone()));
     }
-    true
+    (true, None)
+}
+
+/// Deliver a [`kick_pool`] wake. Call only with no pool or workqueue
+/// lock held.
+fn wake_kicked(wake: Option<Waker>) {
+    if let Some(w) = wake {
+        w.wake_by_ref();
+    }
 }
 
 /// Queued work found no worker: create one now, or — in interrupt context,
@@ -826,7 +873,7 @@ fn insert_work(wq: &'static Workqueue, pool: &'static Pool, w: &WorkStruct) {
         return;
     }
     wg.nr_active += 1;
-    let need = {
+    let (need, wake) = {
         let mut pg = pool.inner.lock();
         // SAFETY: as above.
         unsafe { pg.worklist.push_back(w) };
@@ -834,6 +881,8 @@ fn insert_work(wq: &'static Workqueue, pool: &'static Pool, w: &WorkStruct) {
         kick_pool(&mut pg, pool.concurrency_managed())
     };
     drop(wg);
+    // Wake with neither the pool nor the workqueue lock held.
+    wake_kicked(wake);
     if need {
         need_worker(pool);
     }
@@ -1126,7 +1175,10 @@ fn try_to_grab_pending(w: &WorkStruct, timer: Option<&TimerList>) -> Grab {
                 unsafe { rl.unlink(w) };
                 w.flags.fetch_and(!ON_RESCUER, Ordering::AcqRel);
                 wg.nr_active -= 1;
-                activate_inactive(&mut wg);
+                let wake = activate_inactive(&mut wg);
+                drop(rl);
+                drop(wg);
+                wake_kicked(wake);
                 return Grab::Grabbed(true);
             }
         }
@@ -1139,32 +1191,34 @@ fn try_to_grab_pending(w: &WorkStruct, timer: Option<&TimerList>) -> Grab {
         w.flags.fetch_and(!ON_POOL, Ordering::AcqRel);
         drop(pg);
         wg.nr_active -= 1;
-        activate_inactive(&mut wg);
+        let wake = activate_inactive(&mut wg);
+        drop(wg);
+        wake_kicked(wake);
         return Grab::Grabbed(true);
     }
     Grab::Retry
 }
 
 /// One inactive work becomes active, if `max_active` allows
-/// (`pwq_activate_first_inactive`). Workqueue lock held.
-fn activate_inactive(wg: &mut WqInner) {
+/// (`pwq_activate_first_inactive`). Workqueue lock held; returns the
+/// kick wake for the caller to deliver after dropping that lock
+/// ([`wake_kicked`]).
+fn activate_inactive(wg: &mut WqInner) -> Option<Waker> {
     // Called right after an active slot was released, or by the thaw. A
     // frozen workqueue (`limit` 0) keeps its work inactive.
     if wg.nr_active >= wg.limit {
-        return;
+        return None;
     }
-    let Some(w) = wg.inactive.pop_front() else {
-        return;
-    };
+    let w = wg.inactive.pop_front()?;
     w.flags.fetch_and(!INACTIVE, Ordering::AcqRel);
     let pool = w.pool.load(Ordering::Acquire);
     if pool.is_null() {
-        return;
+        return None;
     }
     // SAFETY: pools are leaked.
     let pool: &'static Pool = unsafe { &*pool };
     wg.nr_active += 1;
-    let need_worker = {
+    let (need_worker, wake) = {
         let mut pg = pool.inner.lock();
         // SAFETY: just unlinked; still pending and owned by its queueing.
         unsafe { pg.worklist.push_back(w) };
@@ -1176,6 +1230,7 @@ fn activate_inactive(wg: &mut WqInner) {
         // manager timer does on the next jiffy.
         arm_mayday(pool);
     }
+    wake
 }
 
 /// Whether an instance of `w` queued at or before `seq` is executing on
@@ -1387,11 +1442,12 @@ impl Future for Tracked {
             Poll::Ready(()) => Poll::Ready(()),
             Poll::Pending => {
                 self.asleep = true;
-                let need_worker = {
+                let (need_worker, wake) = {
                     let mut g = pool.inner.lock();
                     g.nr_running -= 1;
                     kick_pool(&mut g, pool.concurrency_managed())
                 };
+                wake_kicked(wake);
                 if need_worker {
                     worker_needed(pool);
                 }
@@ -1405,16 +1461,24 @@ impl Future for Tracked {
 /// or past the limit send its rescuer-backed work to the rescuers
 /// (`send_mayday`). Task or timer context.
 fn worker_needed(pool: &'static Pool) {
-    let (at_limit, starting) = {
+    let (at_limit, starting, wake) = {
         let mut g = pool.inner.lock();
         if let Some(w) = g.idle.iter_mut().rev().find(|w| !w.woken) {
-            // An idle worker takes it.
+            // An idle worker takes it; woken after the lock drops.
             w.woken = true;
-            w.waker.wake_by_ref();
-            return;
+            (false, false, Some(w.waker.clone()))
+        } else {
+            (
+                g.nr_workers >= MAX_WORKERS_PER_POOL,
+                g.nr_starting != 0,
+                None,
+            )
         }
-        (g.nr_workers >= MAX_WORKERS_PER_POOL, g.nr_starting != 0)
     };
+    if wake.is_some() {
+        wake_kicked(wake);
+        return;
+    }
     if starting {
         // One is on its way and will take the work.
         return;
@@ -1520,9 +1584,12 @@ async fn process_one(pool: &'static Pool, w: &'static WorkStruct) {
     }
     pool.nr_done.fetch_add(1, Ordering::Relaxed);
     if let Some(wq) = wq {
-        let mut wg = wq.inner.lock();
-        wg.nr_active -= 1;
-        activate_inactive(&mut wg);
+        let wake = {
+            let mut wg = wq.inner.lock();
+            wg.nr_active -= 1;
+            activate_inactive(&mut wg)
+        };
+        wake_kicked(wake);
     }
     wake_flushers();
 }
@@ -1634,7 +1701,8 @@ async fn worker_main(pool: &'static Pool, id: u64) {
         // remaining queued works onto other workers instead of this one
         // running them in turn.
         if !pool.concurrency_managed() {
-            let need = kick_pool(&mut pool.inner.lock(), false);
+            let (need, wake) = kick_pool(&mut pool.inner.lock(), false);
+            wake_kicked(wake);
             if need {
                 worker_needed(pool);
             }

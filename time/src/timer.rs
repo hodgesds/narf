@@ -1280,7 +1280,13 @@ fn process_timeout(r: TimerRef) {
     // SAFETY: only `TimeoutNode` uses this callback; `timer` is its first
     // field (repr(C)); its owner frees it only after `del_timer_sync`.
     let n = unsafe { &*(r.as_ptr() as *const TimeoutNode) };
-    if let Some(w) = n.waker.lock().as_ref() {
+    // Clone under the lock, wake after dropping it: a wake takes
+    // scheduler locks and may allocate, which must not nest inside
+    // the sleeper's waker lock. The registered original stays in
+    // the node, so dropping the clone after the wake is a refcount
+    // decrement, not a free in timer context.
+    let waker = n.waker.lock().clone();
+    if let Some(w) = waker {
         w.wake_by_ref();
     }
 }

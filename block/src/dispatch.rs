@@ -91,7 +91,10 @@
 //! that finds a tag free, not one of its hardware queue's.
 //!
 //! Lock order: `Stage::st` → `Entry::st` → `WakeList::wakers`. No lock is
-//! held across a driver call or a poll.
+//! held across a driver call or a poll, and no wake, allocation or
+//! waker drop runs under `WakeList::wakers` (snapshot-clone, unlock,
+//! then wake): the scheduler and allocator locks a wake reaches
+//! never nest inside it.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -563,25 +566,95 @@ struct WakeList {
 
 impl WakeList {
     fn set(&self, idx: usize, waker: Option<&Waker>) {
-        let mut w = self.wakers.lock();
-        if w.len() <= idx {
-            w.resize(idx + 1, None);
+        // Clone the incoming waker and pre-grow the list outside the
+        // lock: neither an allocation nor the replaced waker's drop
+        // (a possible free) may run under `wakers`, whose wake path
+        // reaches the scheduler and the allocator. The grow loop
+        // re-checks under the lock; a racing `set` that grew first
+        // just leaves the spare buffer to drop here, unlocked.
+        let mut incoming = waker.cloned();
+        loop {
+            let spare = {
+                let w = self.wakers.lock();
+                if w.len() > idx {
+                    None
+                } else {
+                    Some(w.capacity())
+                }
+            };
+            let Some(capacity) = spare else { break };
+            if capacity > idx {
+                // Capacity suffices; only the length needs extending,
+                // which allocates nothing.
+                let mut w = self.wakers.lock();
+                if w.len() <= idx {
+                    w.resize(idx + 1, None);
+                }
+                break;
+            }
+            let mut grown: Vec<Option<Waker>> = Vec::with_capacity(idx + 1);
+            let mut w = self.wakers.lock();
+            if w.len() > idx {
+                break;
+            }
+            if w.capacity() > idx {
+                w.resize(idx + 1, None);
+                break;
+            }
+            grown.append(&mut w);
+            grown.resize(idx + 1, None);
+            // Swap, not assign: the old buffer leaves in `grown` and
+            // drops after the guard (reverse declaration order), so
+            // its free also runs unlocked.
+            core::mem::swap(&mut *w, &mut grown);
+            break;
         }
-        match (&mut w[idx], waker) {
-            (Some(old), Some(new)) if old.will_wake(new) => {}
-            (slot, new) => *slot = new.cloned(),
-        }
+        let old = {
+            let mut w = self.wakers.lock();
+            match (&w[idx], &incoming) {
+                (Some(old), Some(new)) if old.will_wake(new) => None,
+                _ => core::mem::replace(&mut w[idx], incoming.take()),
+            }
+        };
+        // Replaced (or redundant) wakers drop unlocked.
+        drop(old);
+        drop(incoming);
     }
 
     /// Wake every part per `rq_affinity`, but for `but`, whose task is here.
     /// Returns whether any waits.
+    ///
+    /// The wakers are snapshot-cloned under the lock and woken after
+    /// dropping it: `complete_wake` reaches the scheduler (and, on
+    /// the `wake_on` path, an IPI), which may allocate — none of
+    /// that nests inside `wakers`. The snapshot buffer is sized
+    /// outside the lock so cloning into it allocates nothing under
+    /// it either; a list that grew in between retries with a bigger
+    /// buffer. Registered originals stay in the list, so dropping
+    /// the clones after the wakes is refcount-only.
     fn wake_parts(&self, but: Option<usize>) -> bool {
-        let wakers = self.wakers.lock();
-        let waiting = wakers.iter().enumerate().filter(|(i, _)| Some(*i) != but);
-        let mut any = false;
-        for waker in waiting.filter_map(|(_, w)| w.as_ref()) {
+        let mut snapshot: Vec<Waker> = Vec::new();
+        loop {
+            let len = self.wakers.lock().len();
+            if snapshot.capacity() < len {
+                snapshot = Vec::with_capacity(len);
+            }
+            let wakers = self.wakers.lock();
+            if wakers.len() > snapshot.capacity() {
+                continue;
+            }
+            snapshot.extend(
+                wakers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| Some(*i) != but)
+                    .filter_map(|(_, w)| w.clone()),
+            );
+            break;
+        }
+        let any = !snapshot.is_empty();
+        for waker in &snapshot {
             complete_wake(waker, &self.knobs, self.cpu);
-            any = true;
         }
         any
     }
