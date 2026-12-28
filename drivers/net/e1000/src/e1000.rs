@@ -267,7 +267,6 @@ const STATUS_LU: u32 = 1 << 1;
 const STATUS_SPEED_MASK: u32 = 0b11 << 6;
 const STATUS_SPEED_100: u32 = 0b01 << 6;
 const STATUS_SPEED_1000: u32 = 0b10 << 6;
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const REG_EERD: u64 = 0x0014;
 /// Interrupt Cause Read — reading this register returns the set of
 /// pending causes and clears them all (8254x SDM §13.4.17). The ISR
@@ -1215,6 +1214,10 @@ fn vlan_reinsert_tag(buf: &mut [u8], len: usize, tci: u16) -> Option<usize> {
 #[path = "e1000_rx_mode.rs"]
 mod rx_mode;
 pub use rx_mode::RxMode;
+
+/// What a system sleep asks of an 82574L or of a MAC in a PCH.
+#[path = "e1000_sleep.rs"]
+pub mod sleep;
 
 /// LINUX-GAP: the stack does not put every multicast group it listens to on the
 /// device's list, so all of them are received.
@@ -2199,6 +2202,21 @@ fn disable_eee_pchlan(mmio: &MmioRegion) {
     }
 }
 
+/// What a system sleep needs to know, from probe and from ethtool.
+#[derive(Copy, Clone, Debug, Default)]
+struct WakeState {
+    /// The `WUFC_*` filters to arm (`adapter->wol`).
+    wufc: u32,
+    /// The PHY wakes the MAC (`FLAG2_HAS_PHY_WAKEUP`).
+    phy_wakeup: bool,
+    /// PHY identifier with its revision, 0 when it did not answer.
+    phy_id: u32,
+    /// Low power idle was on when the sleep began.
+    eee: bool,
+    /// The PCI function, or `None` for a register model.
+    function: Option<crate::wake::WakeFunction>,
+}
+
 /// Live e1000 controller. Holds the MMIO mapping and descriptor/buffer rings.
 /// `true` for parts with the SYSTIM PTP clock block (Linux
 /// `e1000e_ptp_init`): 82574 and the PCH I217/I218/I219 family.
@@ -2319,6 +2337,10 @@ impl PtpState {
 
 pub struct E1000 {
     mmio: MmioRegion,
+    /// The flash registers of an I217 or I218 (BAR 1), which hold its NVM.
+    flash: Option<MmioRegion>,
+    /// Wake-on-LAN and what the sleep has to know of the PHY.
+    wake: IrqSafeSpinLock<WakeState>,
     /// TX descriptor-ring DMA buffer.
     tx_ring: DmaBuffer,
     /// Persistent TX frame buffers, one per descriptor slot
@@ -2881,8 +2903,17 @@ impl E1000 {
         // pool as backpressure instead of allocating in its send path.
         let _ = tx_zc_pool.prefill(TX_RING_LEN);
 
+        // From the Sunrise Point on, the flash registers are in BAR 0.
+        let flash = match sleep::Part::of(device.id.device) {
+            // SAFETY: caller owns the device.
+            Some(sleep::Part::Pch(sleep::Pch::Lpt)) => unsafe { map_bar(device, 1) }.ok(),
+            _ => None,
+        };
+
         let e1000 = Self {
             mmio,
+            flash,
+            wake: IrqSafeSpinLock::new(WakeState::default()),
             tx_ring,
             tx_pool,
             tx_zc_pool,
@@ -3894,9 +3925,8 @@ impl E1000 {
     // differing: (1) no PCI power-state transition — the bus layer
     // owns PCI config, this driver never power-gates the function;
     // (2) no PHY power-down on suspend, so its autoneg advertisement
-    // persists; (3) no WoL arming on suspend — WoL (audit gap 6)
-    // needs this contract first and lands as its own item, so suspend
-    // is always unarmed (no WUC/WUFC programming exists to clear).
+    // persists; (3) a classic 8254x arms no Wake-on-LAN. The 82574L
+    // and the PCH parts follow Linux in (2) and (3): see `sleep`.
     // The function sleeps in D3, so resume is a full reset and rebuild.
     //
     // Flag ordering matters: suspend sets `suspended` BEFORE the
@@ -3992,7 +4022,19 @@ impl E1000 {
         // finds the runtime receive mode in RCTL.
         // SAFETY: identity-mapped MMIO; RCTL is a valid 32-bit register.
         let live = unsafe { self.mmio.read32(REG_RCTL) };
-        pm::suspend_plan(&mut pm::MmioBank::new(&self.mmio), self.rctl_config(live));
+        let rctl = self.rctl_config(live);
+        pm::suspend_plan(&mut pm::MmioBank::new(&self.mmio), rctl);
+        if let Some(nic) = self.sleep_nic() {
+            let wake = {
+                let mut wake = self.wake.lock();
+                wake.eee = self.eee_enabled();
+                *wake
+            };
+            // `device_may_wakeup`: sysfs can switch it off behind ethtool.
+            let may_wake = wake.function.is_none_or(|function| function.may_wake());
+            let wufc = if may_wake { wake.wufc } else { 0 };
+            nic.suspend(wufc, wake.phy_wakeup, rctl, wake.eee);
+        }
         self.lsc_pending.store(false, Ordering::Release);
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
@@ -4013,16 +4055,119 @@ impl E1000 {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.recover_inner()?;
+        let nic = self.sleep_nic();
+        let wake = *self.wake.lock();
+        if let Some(nic) = &nic {
+            nic.resume(wake.phy_wakeup);
+        }
+        self.recover_inner(nic.as_ref().filter(|_| self.pch_part))?;
+        if self.pch_part {
+            // The PHY came out of its reset with its own advertisement.
+            let _ = self.set_eee(wake.eee);
+            let _ = self.autoneg_setup();
+            let _ = self.set_pause(self.pause());
+        }
         self.suspended.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// The parts whose sleep `sleep` knows.
+    fn sleep_nic(&self) -> Option<sleep::Nic<sleep::Bars<'_>>> {
+        let bars = sleep::Bars {
+            mmio: &self.mmio,
+            flash: self.flash.as_ref(),
+        };
+        sleep::Nic::new(bars, self.did, self.wake.lock().phy_id)
+    }
+
+    /// Whether the driver lets the link go to low power idle.
+    fn eee_enabled(&self) -> bool {
+        // SAFETY: identity-mapped MMIO; EEER is a register of every PCH part.
+        self.pch_part && unsafe { self.mmio.read32(REG_EEER) } & EEER_LPI_MASK != 0
+    }
+
+    /// The Wake-on-LAN half of `e1000_probe`: the magic packet wakes when the
+    /// NVM says so.
+    fn init_wake(&self, function: crate::wake::WakeFunction) {
+        let Some(nic) = self.sleep_nic() else {
+            return;
+        };
+        let (magic, phy_wakeup) = nic.wake_config();
+        let wufc = if magic { sleep::WUFC_MAG } else { 0 };
+        *self.wake.lock() = WakeState {
+            wufc,
+            phy_wakeup,
+            phy_id: nic.read_phy_id(),
+            eee: false,
+            function: Some(function),
+        };
+        if wufc != 0 || nic.manageability() {
+            function.set(true);
+        }
+    }
+
+    /// Linux `e1000_get_wol` (e1000e): the supported and the armed `WAKE_*`
+    /// options. LINUX-GAP: a classic 8254x (`e1000_get_wol` of e1000) reports
+    /// none, for the driver cannot read its NVM.
+    pub fn wol(&self) -> (u32, u32) {
+        use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
+        let wake = *self.wake.lock();
+        let can_wake = wake.function.is_none_or(|function| function.can_wake());
+        if sleep::Part::of(self.did).is_none() || !can_wake {
+            return (0, 0);
+        }
+        let mut wolopts = 0;
+        for (filter, option) in [
+            (sleep::WUFC_EX, WAKE_UCAST),
+            (sleep::WUFC_MC, WAKE_MCAST),
+            (sleep::WUFC_BC, WAKE_BCAST),
+            (sleep::WUFC_MAG, WAKE_MAGIC),
+            (sleep::WUFC_LNKC, WAKE_PHY),
+        ] {
+            if wake.wufc & filter != 0 {
+                wolopts |= option;
+            }
+        }
+        let supported = WAKE_UCAST | WAKE_MCAST | WAKE_BCAST | WAKE_MAGIC | WAKE_PHY;
+        (supported, wolopts)
+    }
+
+    /// Linux `e1000_set_wol` (e1000e): the next system sleep arms these.
+    pub fn set_wol(&self, wolopts: u32) -> Result<(), i32> {
+        use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
+        const EOPNOTSUPP: i32 = 95;
+        let (supported, _) = self.wol();
+        if supported == 0 || wolopts & !supported != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let mut wufc = 0;
+        for (option, filter) in [
+            (WAKE_UCAST, sleep::WUFC_EX),
+            (WAKE_MCAST, sleep::WUFC_MC),
+            (WAKE_BCAST, sleep::WUFC_BC),
+            (WAKE_MAGIC, sleep::WUFC_MAG),
+            (WAKE_PHY, sleep::WUFC_LNKC),
+        ] {
+            if wolopts & option != 0 {
+                wufc |= filter;
+            }
+        }
+        let function = {
+            let mut wake = self.wake.lock();
+            wake.wufc = wufc;
+            wake.function
+        };
+        if let Some(function) = function {
+            function.set(wufc != 0);
+        }
         Ok(())
     }
 
     /// Device half of detach: set the datapath gate and drop the
     /// ISR's MMIO base first (so no new datapath work or late
     /// interrupt can race the teardown), then mask interrupts and
-    /// stop the TX/RX units. There is no WoL arming to clear: this
-    /// driver never programs WUC/WUFC. The registry half lives in
+    /// stop the TX/RX units. There is no WoL arming to clear: only a
+    /// suspend programs WUC/WUFC. The registry half lives in
     /// [`e1000_detach`].
     fn detach_device(&self) {
         self.detached.store(true, Ordering::Release);
@@ -4106,7 +4251,7 @@ impl E1000 {
         if self.recovering.swap(true, Ordering::AcqRel) {
             return Err(E1000Error::Other("e1000 TX recovery already in progress"));
         }
-        let result = self.recover_inner();
+        let result = self.recover_inner(None);
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
             self.tx_resets.fetch_add(1, Ordering::Relaxed);
@@ -4114,7 +4259,9 @@ impl E1000 {
         result
     }
 
-    fn recover_inner(&self) -> Result<(), E1000Error> {
+    /// `slept` is the PCH part that comes back from a system sleep: its PHY
+    /// is reset together with the MAC.
+    fn recover_inner(&self, slept: Option<&sleep::Nic<sleep::Bars<'_>>>) -> Result<(), E1000Error> {
         // CTRL.RST clears CTRL.VME (and VET); keep whether VLAN
         // tag strip/insert was on so it is restored with VET below.
         // SAFETY: identity-mapped MMIO.
@@ -4135,15 +4282,19 @@ impl E1000 {
         // 2. Master reset (CTRL.RST = 1; cleared by hardware after
         // reset). 8254x SDM §13.3.1: RST self-clears within ~10 ms;
         // 100 ms is the wedge threshold (same bound as bring-up).
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write32(REG_CTRL, CTRL_RST);
-        }
-        let cleared = narf_scheduler::responsive_spin_until(
+        let cleared = if let Some(nic) = slept {
+            nic.reset()
+        } else {
             // SAFETY: identity-mapped MMIO.
-            || unsafe { self.mmio.read32(REG_CTRL) } & CTRL_RST == 0,
-            narf_time::Deadline::after_ms(100),
-        );
+            unsafe {
+                self.mmio.write32(REG_CTRL, CTRL_RST);
+            }
+            narf_scheduler::responsive_spin_until(
+                // SAFETY: identity-mapped MMIO.
+                || unsafe { self.mmio.read32(REG_CTRL) } & CTRL_RST == 0,
+                narf_time::Deadline::after_ms(100),
+            )
+        };
         if !cleared {
             return Err(E1000Error::Other("e1000 reset did not self-clear"));
         }
@@ -4299,8 +4450,9 @@ impl E1000 {
 // Deliberate deltas (unchanged from the methods above): no PCI
 // power-state transition — the bus layer owns PCI config and puts the
 // function into D3 (`narf_power::pci_bus_pm`), so resume is a full
-// reset and rebuild; no PHY power-down; no WoL arming — WoL (audit
-// gap 6) lands as its own item.
+// reset and rebuild. The PHY and Wake-on-LAN of the 82574L and of the
+// PCH parts follow in `sleep`; a classic 8254x keeps its PHY up and arms
+// no Wake-on-LAN.
 mod pm {
     use super::{MmioRegion, REG_ICR, REG_IMC, REG_RCTL, REG_TCTL};
     use crate::e1000::E1000;
@@ -4423,6 +4575,18 @@ impl narf_net::iface::DeviceControl for E1000MtuControl {
 }
 
 impl narf_net::nic::NicControl for E1000MtuControl {
+    fn wol(&self) -> narf_net::nic::Result<narf_net::nic::WolInfo> {
+        let (supported, wolopts) = self.controller.wol();
+        Ok(narf_net::nic::WolInfo {
+            supported,
+            wolopts,
+            sopass: [0; 6],
+        })
+    }
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> narf_net::nic::Result<()> {
+        self.controller.set_wol(wol.wolopts)
+    }
+
     /// Linux `e1000e_get_pauseparam`: the configured policy.
     fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {
         let p = self.controller.pause();
@@ -4564,6 +4728,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Ok(t) => t,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
+    dev_inner.init_wake(crate::wake::WakeFunction::new(cap, device));
     *dev_inner.rx_ipc_prod.lock() = Some(rx_prod);
     let dev = Arc::new(dev_inner);
     // Retain before any ring DMA address reaches the device; the
@@ -6986,6 +7151,8 @@ mod tests {
             let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
             let device = E1000 {
                 mmio: csr,
+                flash: None,
+                wake: IrqSafeSpinLock::new(super::WakeState::default()),
                 tx_ring,
                 tx_pool,
                 tx_zc_pool,
@@ -7625,6 +7792,30 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/e1000", smoke_e1000_resume_from_d3);
+
+    /// `e1000_get_wol` and `e1000_set_wol` of e1000e.
+    fn smoke_e1000e_ethtool_wol() -> TestResult {
+        use super::sleep::{WUFC_LNKC, WUFC_MAG};
+        use crate::wake::{WAKE_MAGIC, WAKE_PHY};
+        let mut fixture = TxTimeoutFixture::new();
+        let device = fixture.device.as_mut().expect("fixture device");
+        if device.wol() != (0, 0) || device.set_wol(WAKE_MAGIC) != Err(95) {
+            return TestResult::Fail("a classic 8254x took a Wake-on-LAN option");
+        }
+        device.did = super::E1000E_DEV_82574L;
+        if device.wol().0 & (WAKE_MAGIC | WAKE_PHY) != WAKE_MAGIC | WAKE_PHY
+            || device.set_wol(WAKE_MAGIC | WAKE_PHY).is_err()
+            || device.wake.lock().wufc != WUFC_MAG | WUFC_LNKC
+            || device.wol().1 != WAKE_MAGIC | WAKE_PHY
+        {
+            return TestResult::Fail("ethtool did not change what the 82574L arms");
+        }
+        if device.set_wol(1 << 4) != Err(95) || device.wake.lock().wufc != WUFC_MAG | WUFC_LNKC {
+            return TestResult::Fail("an option without a filter changed the armed ones");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/e1000", smoke_e1000e_ethtool_wol);
 
     fn smoke_rctl_bsize_lpe_follows_mtu() -> TestResult {
         // Standard MTU: 2K step (0), LPE clear — the bring-up word.

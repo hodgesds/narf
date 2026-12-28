@@ -57,9 +57,8 @@
 //!
 //! Not modelled, each a no-op here: `pm_runtime_resume` before the driver's
 //! callback and smart-suspend, legacy PCI PM (no driver uses it), the poll
-//! list's bridge `pm_runtime_get_if_active`, Configuration RRS Software
-//! Visibility and link retraining in `pci_dev_wait`, and `pci_restore_bars`
-//! (the saved header carries the BARs).
+//! list's bridge `pm_runtime_get_if_active`, and `pci_restore_bars` (the saved
+//! header carries the BARs).
 
 extern crate alloc;
 
@@ -69,6 +68,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_bus::pci::PciError;
+use narf_bus::pci_fixup::Pass;
 use narf_bus::pci_state::{PortPower, SavedPciState};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -136,6 +136,17 @@ pub trait PciSleepIo: Send + Sync {
     fn read_command(&self) -> u32 {
         0
     }
+    /// The function answers config requests (the test of `pci_dev_wait`).
+    fn answers(&self) -> bool {
+        self.read_command() != u32::MAX
+    }
+    /// `pcie_failed_link_retrain` of the link above the function: whether it
+    /// was trained again.
+    fn retrain_link(&self) -> bool {
+        false
+    }
+    /// `pci_fixup_device(pass, dev)`.
+    fn fixup(&self, _pass: Pass) {}
     /// `pci_suspend_ptm`, `pci_resume_ptm`.
     fn suspend_ptm(&self) {}
     fn resume_ptm(&self) {}
@@ -235,6 +246,20 @@ pub trait PciPlatformWake: Send + Sync {
     fn storage_d3(&self) -> bool {
         false
     }
+    /// `pci_acpi_optimize_delay`: the delays that the firmware shortens.
+    fn delays(&self) -> FirmwareDelays {
+        FirmwareDelays::default()
+    }
+}
+
+/// How long the firmware says that a function needs after a power change, where
+/// that is less than the specification asks for. `None` leaves the default.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FirmwareDelays {
+    /// `d3hot_delay`.
+    pub d3hot_ms: Option<u64>,
+    /// `d3cold_delay`.
+    pub d3cold_ms: Option<u64>,
 }
 
 /// ECAM-backed [`PciSleepIo`]: PMC/PMCSR through `narf_bus::pci::pme`, and the
@@ -306,6 +331,15 @@ impl PciSleepIo for EcamSleepIo {
     fn read_command(&self) -> u32 {
         narf_bus::pci::read_config32(&self.cap, &self.device, 0x04).unwrap_or(u32::MAX)
     }
+    fn answers(&self) -> bool {
+        narf_bus::pci_ready::answers(&self.device)
+    }
+    fn retrain_link(&self) -> bool {
+        narf_bus::pci_ready::retrain_link_above(&self.cap, &self.device)
+    }
+    fn fixup(&self, pass: Pass) {
+        narf_bus::pci_fixup::run(pass, &self.device);
+    }
     fn suspend_ptm(&self) {
         *self.ptm.lock() = narf_bus::pci_state::suspend_ptm(&self.cap, &self.device);
     }
@@ -330,7 +364,7 @@ impl PciSleepIo for EcamSleepIo {
         narf_bus::pci_state::reenable_device(&self.cap, &self.device, master);
     }
     fn wait_for_secondary_bus(&self, delay_ms: u64) -> bool {
-        narf_bus::pci_state::wait_for_secondary_bus(&self.cap, &self.device, delay_ms)
+        narf_bus::pci_ready::wait_for_secondary_bus(&self.cap, &self.device, delay_ms)
     }
     fn port_power(&self) -> PortPower {
         narf_bus::pci_state::port_power(&self.cap, &self.device)
@@ -340,6 +374,8 @@ impl PciSleepIo for EcamSleepIo {
 /// `PCIE_RESET_READY_POLL_MS`: how long `pci_dev_wait` waits for a function
 /// to answer config requests after a reset.
 pub const PCIE_RESET_READY_POLL_MS: u64 = 60_000;
+/// `PCI_RESET_WAIT`: how long a healthy function may take.
+const PCI_RESET_WAIT_MS: u64 = 1_000;
 
 /// Every `PciDevPm`, for the `bus->self` / subordinate-bus walks
 /// (`pci_no_d1d2`, `skip_bus_pm`, `__pci_bus_set_current_state`).
@@ -559,6 +595,7 @@ impl PciDevPm {
         let no_d1d2 = narf_bus::pci::upstream_bridge(&device)
             .and_then(|b| pci_dev_of(&b))
             .is_some_and(|b| b.no_d1d2.load(Ordering::Acquire));
+        crate::pci_fixup::note_slow_chipset(&device);
         let pmc = io.pmc().filter(|pmc| pmc & 7 <= 3);
         let caps = pmc.map(|pmc| Caps {
             d1: !no_d1d2 && pmc & (1 << 9) != 0,
@@ -584,9 +621,9 @@ impl PciDevPm {
             skip_bus_pm: AtomicBool::new(false),
             current: IrqSafeSpinLock::new(PciState::Unknown),
             pme_poll: AtomicBool::new(false),
-            no_d1d2: AtomicBool::new(false),
+            no_d1d2: AtomicBool::new(crate::pci_fixup::no_d1d2(&device)),
             no_d3: AtomicBool::new(crate::pci_fixup::no_d3(&device)),
-            d3cold_allowed: AtomicBool::new(true),
+            d3cold_allowed: AtomicBool::new(!crate::pci_fixup::no_d3cold(&device)),
             runtime_suspended: AtomicBool::new(false),
             runtime: IrqSafeSpinLock::new(None),
             resume_request: IrqSafeSpinLock::new(None),
@@ -642,21 +679,26 @@ impl PciDevPm {
         self.skip_bus_pm.load(Ordering::Acquire)
     }
 
-    /// `pci_dev_wait(dev, reset_type, timeout)` without Configuration RRS
-    /// Software Visibility: the Command register is read until it is not
-    /// all-ones, sleeping 1, 2, 4 … ms; `-ENOTTY` once the delay passed
-    /// `timeout_ms`.
+    /// `pci_dev_wait(dev, reset_type, timeout)`: until the function answers,
+    /// sleeping 1, 2, 4 … ms; `-ENOTTY` once the delay passed `timeout_ms`. A
+    /// function that is silent for a second gets its link trained again, once.
     pub fn pci_dev_wait(&self, timeout_ms: u64) -> i32 {
         let mut delay = 1u64;
+        let mut retrain = true;
         loop {
             if self.disconnected() {
                 return -ENOTTY;
             }
-            if self.io.read_command() != u32::MAX {
+            if self.io.answers() {
                 return 0;
             }
             if delay > timeout_ms {
                 return -ENOTTY;
+            }
+            if delay > PCI_RESET_WAIT_MS && core::mem::take(&mut retrain) && self.io.retrain_link()
+            {
+                delay = 1;
+                continue;
             }
             self.io.delay_us(delay * 1000);
             delay *= 2;
@@ -1242,9 +1284,10 @@ impl PciDevPm {
 
     /// `pci_dev_d3_sleep`.
     fn d3hot_sleep(&self) {
-        let us = crate::pci_fixup::d3hot_delay_us(&self.device);
-        if us != 0 {
-            self.io.delay_us(us);
+        let firmware = self.platform.as_ref().and_then(|p| p.delays().d3hot_ms);
+        let ms = crate::pci_fixup::d3hot_delay_ms(&self.device, firmware);
+        if ms != 0 {
+            self.io.delay_us(ms * 1_000);
         }
     }
 
@@ -1433,6 +1476,7 @@ impl PciDevPm {
     /// `pci_pm_default_resume`: the resume fixup (`amd_rp_pme_resume`), then
     /// wake disabled again.
     fn pci_pm_default_resume(&self) {
+        self.io.fixup(Pass::Resume);
         if crate::pci_fixup::breaks_root_port_pme(&self.device) {
             if let Some(root) = self.root_port() {
                 let pme = root.io.pmc().map_or(0, |pmc| ((pmc >> 11) & 0x1f) as u8);
@@ -1562,6 +1606,7 @@ impl PciDevPm {
         if !(skip && crate::suspend::pm_suspend_no_platform()) {
             self.pci_pm_default_resume_early();
         }
+        self.io.fixup(Pass::ResumeEarly);
         self.io.clear_root_pme_status();
         if !skip && before == PciState::D3Cold {
             self.pci_pm_bridge_power_up_actions();
@@ -1573,9 +1618,16 @@ impl PciDevPm {
         let skip = self.skip_bus_pm();
         let before = self.current_state();
         self.pci_pm_default_resume_early();
+        self.io.fixup(Pass::ResumeEarly);
         if !skip && before == PciState::D3Cold {
             self.pci_pm_bridge_power_up_actions();
         }
+    }
+
+    /// `dev->d3cold_delay`.
+    fn d3cold_delay_ms(&self) -> u64 {
+        let firmware = self.platform.as_ref().and_then(|p| p.delays().d3cold_ms);
+        crate::pci_fixup::d3cold_delay_ms(&self.device, firmware)
     }
 
     /// `pci_pm_bridge_power_up_actions`: the functions below a bridge that got
@@ -1585,9 +1637,15 @@ impl PciDevPm {
             return;
         }
         let below = self.below();
+        // pci_bus_max_d3cold_delay: only the functions right below.
+        let secondary = narf_bus::pci::bridge_bus_range(&self.device).map(|(bus, _)| bus);
         let delay = below
             .iter()
-            .map(|d| crate::pci_fixup::d3cold_delay_ms(&d.device))
+            .filter(|d| match d.device.kind {
+                narf_bus::BusKind::Pcie { addr, .. } => Some(addr.bus) == secondary,
+                _ => false,
+            })
+            .map(|d| d.d3cold_delay_ms())
             .max()
             .unwrap_or(0);
         if !self.io.wait_for_secondary_bus(delay) {
@@ -1609,6 +1667,11 @@ impl PciDevPm {
         }
         self.io.resume_ptm();
         self.pci_pm_default_resume();
+    }
+
+    /// The fixups of a resume, for a function whose power another owner has.
+    pub(crate) fn fixup(&self, pass: Pass) {
+        self.io.fixup(pass);
     }
 
     /// `pci_pm_restore` before the driver's `.restore`.

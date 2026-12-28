@@ -39,7 +39,7 @@ use narf_modules::kabi_crypto::{self as kc, STATE_LIVE, STATE_PENDING};
 use crate::algs::{self, ALGS};
 use crate::amd_ccp::{
     queue_reg, AesAction, AesMode, CcpError, CcpMmio, Des3Mode, ShaType, Variant, BOUNCE_BYTES,
-    DMA_MASK, P256_A_BE, P256_P_BE, Q_CONTROL, Q_HEAD_LO, Q_TAIL_LO,
+    CMD5_CONFIG_0, DMA_MASK, P256_A_BE, P256_P_BE, Q_CONTROL, Q_HEAD_LO, Q_INT_ENABLE, Q_TAIL_LO,
 };
 use crate::ccp::CcpDevice;
 use crate::ccp_model::{CcpModel, ModelHandle};
@@ -130,6 +130,47 @@ fn builtin_dev(variant: Variant) -> Option<(alloc::sync::Arc<CcpDevice>, ModelHa
     let d = CcpDevice::init(Box::new(h.clone()), variant, String::from("ccp-model")).ok()?;
     Some((d, h))
 }
+
+/// `ccp_dev_suspend` and `ccp_dev_resume` of the module's engine: a sleep
+/// takes no request, and the registers that D3 lost are there again.
+fn smoke_ccp_engine_sleeps() -> TestResult {
+    if !identity_dma() {
+        return REMAPPED;
+    }
+    let Some((eng, h)) = model_engine(Q_MASK, LSB_MASK, Variant::V5b) else {
+        return TestResult::Fail("engine init failed on the model");
+    };
+    kt_assert!(eng.suspend());
+    kt_assert!(matches!(eng.acquire(), Err(CcpError::QueueFull)));
+    kt_assert_eq!(eng.trng_word(), Some(0));
+    {
+        let mut m = h.0.lock();
+        for q in eng.queues() {
+            for reg in [Q_CONTROL, Q_TAIL_LO, Q_HEAD_LO, Q_INT_ENABLE] {
+                m.write(queue_reg(q.id, reg), 0);
+            }
+        }
+    }
+    eng.resume();
+    {
+        let m = h.0.lock();
+        for q in eng.queues() {
+            kt_assert_eq!(m.reg(queue_reg(q.id, Q_TAIL_LO)), q.ring as u32);
+            kt_assert_eq!(m.reg(queue_reg(q.id, Q_HEAD_LO)), q.ring as u32);
+            kt_assert_eq!(m.reg(queue_reg(q.id, Q_INT_ENABLE)), 3);
+        }
+        kt_assert_eq!(m.reg(CMD5_CONFIG_0), 3);
+    }
+    kt_assert!(
+        eng.memcpy_selftest(),
+        "the engine does not copy after a sleep"
+    );
+    // A removal in the sleep still gives everything back.
+    kt_assert!(eng.suspend());
+    kt_assert!(retire(eng), "engine buffers leaked after a sleep");
+    TestResult::Pass
+}
+kernel_test_in!("drivers/crypto", smoke_ccp_engine_sleeps);
 
 /// Stop the engine and give its buffers back; whether every one went.
 fn retire(mut e: ModelEngine) -> bool {

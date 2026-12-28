@@ -36,15 +36,11 @@
 //! Linux ignores the `enable_mc_magic_wake` status in the suspend
 //! path.
 //!
-//! The board record (`WolBoard`) is the platform-supplied input
-//! for the gates, mirroring ixgbe's `WolBoardCap` pattern: the
-//! NVM word, the partition-1 flag and the MC-magic-wake capability
-//! are discovered by a future NVM / function-capabilities lane
-//! (`aq_read_nvm` `0x0701` for word `0x19`; `num_ports` from the
-//! `PRTGEN_CNF` port-enable count), and until that lane lands the
-//! default record reports WoL unsupported rather than claiming
-//! support the driver cannot prove. The pure gate logic and the
-//! AQ / PFPM wire formats are fixture-tested here; the live
+//! The board record (`WolBoard`) is the input for the gates: the
+//! NVM word, whether this PF is partition 1 of its port, and the
+//! MC-magic-wake capability. `Hardware::wol_board` reads it at probe.
+//! The default record reports WoL unsupported. The pure gate logic and
+//! the AQ / PFPM wire formats are fixture-tested here; the live
 //! `Hardware` methods only run them against firmware.
 
 // ── ethtool WAKE_* (include/uapi/linux/ethtool.h) ───────────────────
@@ -82,13 +78,10 @@ pub const AQC_WRITE_TYPE_LAA_WOL: u16 = 0x4000;
 /// `I40E_AQC_WRITE_TYPE_UPDATE_MC_MAG`.
 pub const AQC_WRITE_TYPE_UPDATE_MC_MAG: u16 = 0xC000;
 
-// ── Board record (platform-supplied gates) ──────────────────────────
+// ── Board record ────────────────────────────────────────────────────
 
-/// What the platform layer knows about this PF's WoL posture.
-/// Mirrors ixgbe's `WolBoardCap`: the record is supplied
-/// explicitly (via `I40eNic::set_wol_board`) and defaults to
-/// unsupported — fail closed until the NVM / capabilities lane
-/// populates it.
+/// Whether this PF can wake the system, as `Hardware::wol_board` found it.
+/// The default is that it cannot.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WolBoard {
     /// `partition_id == 1` (the controlling PF), from
@@ -108,7 +101,7 @@ pub struct WolBoard {
 pub struct WolState {
     /// WoL enabled via `set_wol`.
     pub enabled: bool,
-    /// Platform-supplied gates.
+    /// The gates of the board.
     pub board: WolBoard,
 }
 

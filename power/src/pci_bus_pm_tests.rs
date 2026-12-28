@@ -89,6 +89,10 @@ fn address(slot: u8) -> PcieAddr {
 }
 
 fn fixture(slot: u8, kind: Kind, driven: bool, command: u16) -> Fixture {
+    fixture_of(slot, kind, driven.then_some("driver"), command)
+}
+
+fn fixture_of(slot: u8, kind: Kind, driver: Option<&str>, command: u16) -> Fixture {
     let addr = address(slot);
     let device = BusDevice {
         addr: BusAddr::Pcie(addr),
@@ -113,7 +117,7 @@ fn fixture(slot: u8, kind: Kind, driven: bool, command: u16) -> Fixture {
     });
     let io: Arc<dyn PciSleepIo> = model.clone();
     let pci = PciDevPm::with_io(authority(), device, io, None, kind != Kind::Port);
-    let node = Arc::new(FunctionPm::new(pci, kind, driven));
+    let node = Arc::new(FunctionPm::new(pci, kind, driver));
     let _ = taken(&log);
     Fixture { model, log, node }
 }
@@ -189,14 +193,19 @@ kernel_test_in!(
     smoke_pci_bus_pm_driver_may_keep_the_function
 );
 
-/// Without PM callbacks the function stays in D0 without bus mastering. One
-/// whose driver still masters the bus is left alone, and its port must not
-/// enter D3 above it.
+/// Without PM callbacks the function stays in D0 without bus mastering, also
+/// with a driver that has none in Linux. One whose driver lacks them here and
+/// still masters the bus is left alone, and its port must not enter D3 above
+/// it.
 fn smoke_pci_bus_pm_bare_function_stays_in_d0() -> TestResult {
     let f = fixture(3, Kind::Bare, false, 0x0006);
     kt_assert_eq!(f.suspend(|_| {}), [Op::Disable, Op::Save]);
     kt_assert_eq!(f.state(), 0);
     kt_assert_eq!(f.resume(), [Op::Restore, Op::Reenable]);
+
+    let plain = fixture_of(8, Kind::Bare, Some("cxgb4"), 0x0006);
+    kt_assert_eq!(plain.suspend(|_| {}), [Op::Disable, Op::Save]);
+    kt_assert_eq!(plain.resume(), [Op::Restore, Op::Reenable]);
 
     let busy = fixture(4, Kind::Bare, true, 0x0006);
     kt_assert!(busy.suspend(|_| {}).is_empty());

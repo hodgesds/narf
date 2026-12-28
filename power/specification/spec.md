@@ -2562,9 +2562,9 @@ in its suspend to keep the power of its function to itself. The kinds:
 | --- | --- |
 | PCIe port or event collector (not with `pcie_ports=compat`) | `narf_bus::pcie_port::{suspend_services, resume_noirq_services, resume_services}`, saved, D3 with `bridge_d3` |
 | with a registration of a driver | saved, `pci_prepare_to_sleep`; left alone when the driver put it into a low-power state |
-| without one | bus mastering off, saved, stays in D0 (`pci_pm_default_suspend`) |
+| without one: no driver, or one that has no PM callbacks in Linux either (`cxgb4`, `enic`) | bus mastering off, saved, stays in D0 (`pci_pm_default_suspend`) |
 | without one, but its driver put it into a low-power state through `driver_pm` | left alone, its ports may enter D3 |
-| without one, but its driver still masters the bus | left alone in D0, its ports too |
+| without one, but Linux has callbacks for its driver, and it still masters the bus | left alone in D0, its ports too |
 | display class with a driver | the driver's; its ports stay in D0 while it is in D0 |
 
 `bridge_d3` (`pci_bridge_d3_possible`, `pci_bridge_d3_update`): a root,
@@ -2581,6 +2581,11 @@ when they do not come up, they are disconnected and nothing touches their
 power again. `pci_fixup` holds the quirks that change a function's sleep: D3hot
 and D3cold delays, `PCI_DEV_FLAGS_NO_D3`, PME states that do not work, and
 `amd_rp_pme_suspend` for the USB4 routers of Rembrandt, Phoenix and Hawk Point.
+The firmware may shorten both delays (`pci_acpi_optimize_delay`: `_DSM`
+functions 8 of the host bridge and 9 of the function). The fixups that write
+registers again after a sleep run from `narf_bus::pci_fixup`, for every function
+with or without a driver, at the two places of `pci_pm_resume_noirq` and
+`pci_pm_default_resume`.
 
 `PciDevPm::new` reads PMC once (`pm_cap`, `pme_support`, D1/D2) and runs
 `pci_pm_init`'s tail: a PME-capable function becomes wakeup-capable

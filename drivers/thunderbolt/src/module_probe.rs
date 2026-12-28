@@ -34,6 +34,12 @@
 //!    a live control channel without claiming tunnels it cannot yet
 //!    program safely.
 //!
+//! System sleep (`narf_register_device_pm`): ring 0, the interrupts and
+//! bus mastering stop before the bus puts the function into D3, as
+//! `nhi_suspend_noirq` does through `tb_ctl_stop`, and start again on
+//! resume, which reads the host router once more. The slice owns no
+//! tunnels, so there are none to restore.
+//!
 //! Lifecycle identity: each claim stamps a monotonic generation in
 //! the poller cookie; a stale generation retires itself. Unload
 //! stops the rings, and only when hardware proves both enables
@@ -58,6 +64,12 @@ const EINVAL: i32 = -22;
 const ENOSPC: i32 = -28;
 const ENOMEM: i32 = -12;
 const EIO: i32 = -5;
+const EBUSY: i32 = -16;
+
+/// `narf_register_device_pm` events.
+const PM_SUSPEND: u32 = 1;
+const PM_RESUME: u32 = 2;
+const PM_SHUTDOWN: u32 = 3;
 
 unsafe extern "C" {
     fn narf_printk(ptr: *const u8, len: usize) -> i32;
@@ -93,6 +105,7 @@ unsafe extern "C" {
     fn narf_usb4_native_control(dev: u64, out_mask: *mut u32) -> i32;
     fn narf_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32;
     fn narf_udelay(ns: u64) -> i32;
+    fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
 }
 
 struct Device {
@@ -100,6 +113,8 @@ struct Device {
     generation: AtomicU64,
     busy: AtomicBool,
     running: AtomicBool,
+    /// The rings stand still for a system sleep, and the poller waits.
+    asleep: AtomicBool,
     bar: AtomicU64,
     hops: AtomicU32,
     intel: AtomicBool,
@@ -125,6 +140,7 @@ impl Device {
             generation: AtomicU64::new(0),
             busy: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            asleep: AtomicBool::new(false),
             bar: AtomicU64::new(0),
             hops: AtomicU32::new(0),
             intel: AtomicBool::new(false),
@@ -515,14 +531,82 @@ extern "C" fn poller(cookie: u64) -> i32 {
     };
     if dev.token.load(Ordering::Acquire) == 0
         || dev.generation.load(Ordering::Acquire) != generation
-        || !dev.running.load(Ordering::Acquire)
     {
-        return 1; // Retire: stale generation or stopped ring.
+        return 1; // Retire: stale generation.
     }
     dev.lock();
-    drain_rx(dev);
+    // In a sleep the registers do not answer.
+    let asleep = dev.asleep.load(Ordering::Acquire);
+    let running = dev.running.load(Ordering::Acquire);
+    if running && !asleep {
+        drain_rx(dev);
+    }
     dev.unlock();
-    0
+    // Retire with a stopped ring.
+    i32::from(!running && !asleep)
+}
+
+/// Stop ring 0 and bus mastering (`tb_ctl_stop`, `nhi_shutdown`). `false`,
+/// with bus mastering still on, when the ring did not stop.
+fn quiet(dev: &Device) -> bool {
+    if !ring_stop(dev) {
+        return false;
+    }
+    let mut cmd = 0u16;
+    // SAFETY: cmd writable; clearing BUS_MASTER on our device.
+    unsafe { narf_pci_command(dev.token.load(Ordering::Acquire), BUS_MASTER, 0, &mut cmd) == 0 }
+}
+
+/// Bus mastering and ring 0 on again, and the host router read once more.
+fn wake(dev: &Device) -> bool {
+    let token = dev.token.load(Ordering::Acquire);
+    // SAFETY: this module's live device token.
+    if unsafe { narf_pci_enable(token, MEM_SPACE | BUS_MASTER) } != 0 || !ring_start(dev) {
+        return false;
+    }
+    dev.host_router_done.store(false, Ordering::Release);
+    if !ring_send(dev, 1, &codec::host_router_read_words(1, 4)) {
+        log(b"usb4-nhi: host-router read could not be posted\n");
+    }
+    true
+}
+
+/// System sleep and shutdown of slot `cookie`.
+extern "C" fn power(cookie: u64, event: u32, _arg: u32) -> i32 {
+    let Some(dev) = usize::try_from(cookie).ok().and_then(|i| DEVICES.get(i)) else {
+        return EINVAL;
+    };
+    dev.lock();
+    let running = dev.running.load(Ordering::Acquire);
+    let asleep = dev.asleep.load(Ordering::Acquire);
+    let rc = match event {
+        PM_SUSPEND if running => {
+            if quiet(dev) {
+                dev.asleep.store(true, Ordering::Release);
+                0
+            } else {
+                // The system stays awake, and so does the ring.
+                let _ = wake(dev);
+                EBUSY
+            }
+        }
+        PM_RESUME if asleep => {
+            let up = wake(dev);
+            dev.asleep.store(false, Ordering::Release);
+            if up {
+                0
+            } else {
+                EIO
+            }
+        }
+        PM_SHUTDOWN if running => {
+            let _ = quiet(dev);
+            0
+        }
+        _ => 0,
+    };
+    dev.unlock();
+    rc
 }
 
 fn release(dev: &Device, stopped: bool) {
@@ -656,6 +740,11 @@ fn probe_locked(dev: &Device, slot: usize, dev_token: u64) -> i32 {
         let stopped = ring_stop(dev);
         release(dev, stopped);
         return EIO;
+    }
+    // SAFETY: `power` has the callback signature and stays mapped until
+    // unload retires the context.
+    if unsafe { narf_register_device_pm(dev_token, power as usize, slot as u64) } != 0 {
+        log(b"usb4-nhi: no system sleep callbacks\n");
     }
     log_num(
         b"usb4-nhi: module ring 0 running, hops ",

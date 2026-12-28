@@ -93,6 +93,7 @@ fn usb4_cm_pm_state_checked_fanout() -> TestResult {
         &mut model,
         &domain,
         &mut tunnels,
+        tunnel::Quiesce::All,
     ))
     .is_err()
         || !tunnels.is_empty()

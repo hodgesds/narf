@@ -46,6 +46,8 @@ pub mod acp63_sdw;
 #[cfg(feature = "builtin")]
 pub mod acp63_sdw_dma;
 #[cfg(feature = "builtin")]
+mod sleep;
+#[cfg(feature = "builtin")]
 pub mod soundwire;
 #[cfg(feature = "builtin")]
 pub mod soundwire_rt1316;

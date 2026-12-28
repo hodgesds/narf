@@ -78,6 +78,8 @@ pub const MASTER_CTRL_CLK_SEL_DIS: u32 = 1 << 12;
 
 /// `GPHY_CTRL_EXT_RESET` — bit 0.
 pub const GPHY_CTRL_EXT_RESET: u32 = 1 << 0;
+/// `GPHY_CTRL_GATE_25M_EN` — bit 5.
+pub const GPHY_CTRL_GATE_25M_EN: u32 = 1 << 5;
 /// `GPHY_CTRL_PHY_IDDQ` — bit 7.
 pub const GPHY_CTRL_PHY_IDDQ: u32 = 1 << 7;
 /// `GPHY_CTRL_HIB_EN` — bit 10.
@@ -165,6 +167,10 @@ pub const MII_ISR: u8 = 0x13;
 pub const MII_LPA: u8 = 0x05;
 /// `MII_ADVERTISE` — autoneg advertisement.
 pub const MII_ADVERTISE: u8 = 0x04;
+/// `MII_CTRL1000` — gigabit advertisement.
+pub const MII_CTRL1000: u8 = 0x09;
+/// `ADVERTISE_1000HALF | ADVERTISE_1000FULL`.
+pub const ADVERTISE_1000_ALL: u16 = 0x0300;
 /// `LPA_10HALF` / `ADVERTISE_10HALF`.
 pub const LPA_10HALF: u16 = 0x0020;
 /// `LPA_10FULL` / `ADVERTISE_10FULL`.
@@ -368,6 +374,25 @@ pub fn apply_power_saving(bank: &mut impl RegBank, program: &PowerSavingProgram)
     bank.write32(REG_MAC_CTRL, program.mac);
     bank.write32(REG_GPHY_CTRL, program.gphy);
     bank.write32(REG_WOL_CTRL, program.wol);
+}
+
+/// `10 * GPHY_CTRL_EXT_RST_TO`: how long the PHY needs after its reset.
+pub const PHY_RESET_WAIT_US: u64 = 800;
+
+/// The PHY core reset of `atl1c_phy_reset`: the `GPHY_CTRL` word that holds
+/// the PHY in reset with its power back on, and the one that lets it go.
+/// [`power_saving_program`] is what it undoes.
+pub const fn phy_reset_words(gphy: u32) -> (u32, u32) {
+    let hold = (gphy
+        & !(GPHY_CTRL_EXT_RESET
+            | GPHY_CTRL_PHY_IDDQ
+            | GPHY_CTRL_GATE_25M_EN
+            | GPHY_CTRL_PWDOWN_HW
+            | GPHY_CTRL_CLS))
+        | GPHY_CTRL_SEL_ANA_RST
+        | GPHY_CTRL_HIB_EN
+        | GPHY_CTRL_HIB_PULSE;
+    (hold, hold | GPHY_CTRL_EXT_RESET)
 }
 
 /// Whether the WUFC word needs the PHY-side wake setup: link-change
@@ -702,6 +727,62 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/atheros", smoke_atheros_wol_power_saving);
+
+    /// A PHY that a sleep without Wake-on-LAN powered down comes back.
+    fn smoke_atheros_resume_powers_the_phy() -> TestResult {
+        let asleep = power_saving_program(0, 0, 0, 0, false, false, false).gphy;
+        if asleep & (GPHY_CTRL_PHY_IDDQ | GPHY_CTRL_PWDOWN_HW) == 0 {
+            return TestResult::Fail("the sleep left the PHY powered");
+        }
+        let (hold, release) = phy_reset_words(asleep | GPHY_CTRL_GATE_25M_EN);
+        // SEL_ANA_RST | HIB_PULSE | HIB_EN, then EXT_RESET on top.
+        if (hold, release) != (0x1c00, 0x1c01) {
+            return TestResult::Fail("the PHY reset is not that of atl1c_phy_reset");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/atheros", smoke_atheros_resume_powers_the_phy);
+
+    /// The filters of a chip, as ethtool changes them.
+    #[derive(Debug)]
+    struct Filters(narf_lib::sync::IrqSafeSpinLock<WolFilters>);
+
+    impl crate::wake::WakeOnLan for Filters {
+        fn wol(&self) -> (u32, u32) {
+            (wol_supported_opts(), wol_opts(*self.0.lock()))
+        }
+        fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+            let filters = wol_filters_from_opts(wolopts).map_err(|_| 95)?;
+            *self.0.lock() = filters;
+            Ok(filters.to_wufc() != 0)
+        }
+    }
+
+    /// `atl1c_get_wol` and `atl1c_set_wol` through the device control.
+    fn smoke_atheros_ethtool_wol() -> TestResult {
+        use narf_net::iface::DeviceControl;
+        use narf_net::nic::WolInfo;
+        let filters = Filters(narf_lib::sync::IrqSafeSpinLock::new(WolFilters::default()));
+        let control = crate::wake::WolControl::new(alloc::sync::Arc::new(filters), None);
+        let Some(nic) = control.nic() else {
+            return TestResult::Fail("the interface has no ethtool operations");
+        };
+        let ask = |wolopts| WolInfo {
+            wolopts,
+            ..WolInfo::default()
+        };
+        if nic.set_wol(ask(WAKE_UCAST)) != Err(95) {
+            return TestResult::Fail("a filter that the chip lacks was accepted");
+        }
+        if nic.set_wol(ask(WAKE_MAGIC)).is_err() {
+            return TestResult::Fail("the magic packet was refused");
+        }
+        match nic.wol() {
+            Ok(w) if w.supported == 0x21 && w.wolopts == 0x20 => TestResult::Pass,
+            _ => TestResult::Fail("ethtool does not read back what it set"),
+        }
+    }
+    kernel_test_in!("drivers/net/atheros", smoke_atheros_ethtool_wol);
 
     fn smoke_atheros_wol_ps_link() -> TestResult {
         let down = ps_link_target(false, 0);

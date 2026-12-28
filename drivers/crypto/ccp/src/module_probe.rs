@@ -36,7 +36,11 @@
 //!   requests drain, the queues halt, and only then are the DMA
 //!   buffers released. A device whose queues did not stop keeps its
 //!   buffers retained past teardown rather than freeing memory the
-//!   hardware may still write.
+//!   hardware may still write;
+//! - system sleep (`sp_pci_suspend`, `sp_pci_resume`): the running
+//!   requests finish, new ones are refused, and resume programs the
+//!   queues again. A function with a PSP and no CCP binds for its
+//!   sleep alone.
 //!
 //! All state is fixed-size: [`MAX_DEVICES`] slots, each holding one
 //! [`Engine`] in place. No allocator, no futures: every request runs to
@@ -54,7 +58,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::algs::{self, crypto_abi, dma_abi, ALGS};
-use crate::amd_ccp::{variant_for, CCP_BAR, CCP_PCI_TABLE, CCP_REG_SPAN};
+use crate::amd_ccp::{variant_for, CCP_BAR, CCP_PCI_TABLE, CCP_REG_SPAN, PSP_PCI_TABLE};
 use crate::engine::{DmaRegion, Engine, InitError, Platform, ACQUIRE_TIMEOUT_NS, CMD_TIMEOUT_NS};
 
 /// CCPs one module instance binds.
@@ -110,6 +114,7 @@ unsafe extern "C" {
     fn narf_monotonic_ns() -> u64;
     fn narf_pci_register_remove(dev: u64, callback: usize, cookie: u64) -> i32;
     fn narf_pci_register_shutdown(dev: u64, callback: usize, cookie: u64) -> i32;
+    fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
     fn narf_crypto_register_alg(
         version: u32,
         desc: *const u8,
@@ -430,6 +435,34 @@ extern "C" fn shutdown_c(cookie: u64, _state: u32) -> i32 {
     remove_c(cookie)
 }
 
+/// `narf_register_device_pm` events.
+const PM_SUSPEND: u32 = 1;
+const PM_RESUME: u32 = 2;
+
+/// `sp_pci_suspend` and `sp_pci_resume` of a function with a CCP.
+extern "C" fn power_c(cookie: u64, event: u32, _arg: u32) -> i32 {
+    let done = with_slot(cookie as usize, |e| match event {
+        PM_SUSPEND => e.suspend(),
+        PM_RESUME => {
+            e.resume();
+            true
+        }
+        // `shutdown_c` stops the engine.
+        _ => true,
+    });
+    if done == Some(false) {
+        EBUSY
+    } else {
+        0
+    }
+}
+
+/// The same of a function with a PSP alone: `sp_suspend` has no work, and the
+/// bus puts the function into D3.
+extern "C" fn power_psp_c(_cookie: u64, _event: u32, _arg: u32) -> i32 {
+    0
+}
+
 // Signature checks against the shared ABI.
 const _: crypto_abi::AlgCallback = alg_c;
 const _: crypto_abi::RngCallback = rng_c;
@@ -561,6 +594,11 @@ extern "C" fn probe_c(dev: u64, _reserved: u64) -> i32 {
     if vendor != AMD_VENDOR {
         return ENODEV;
     }
+    if PSP_PCI_TABLE.contains(&(vendor, device)) {
+        // SAFETY: `power_psp_c` has the callback signature and lives as long
+        // as the module; `dev` is the token this probe was called with.
+        return unsafe { narf_register_device_pm(dev, power_psp_c as usize, 0) };
+    }
     let Some(variant) = variant_for(device) else {
         return ENODEV;
     };
@@ -636,6 +674,7 @@ fn bring_up(
     unsafe {
         let _ = narf_pci_register_remove(dev, remove_c as usize, i as u64);
         let _ = narf_pci_register_shutdown(dev, shutdown_c as usize, i as u64);
+        let _ = narf_register_device_pm(dev, power_c as usize, i as u64);
     }
     let algs = register_algs();
     let rng = register_rng(i, ordinal);
@@ -718,13 +757,14 @@ fn teardown(i: usize) {
     }
 }
 
-/// Register the PCI match entries for every v5 CCP (`sp_pci_table`).
+/// Register the PCI match entries for every v5 CCP and for the PSPs without
+/// one (`sp_pci_table`).
 pub fn register() -> i32 {
     // Not the built-in driver's "ccp": the bus keys matches by name and
     // id, so a shared name would replace the built-in rows on load and
     // take its bound devices with them on unload.
     const NAME: &[u8] = MATCH_NAME.as_bytes();
-    for &(vendor, device) in CCP_PCI_TABLE {
+    for &(vendor, device) in CCP_PCI_TABLE.iter().chain(PSP_PCI_TABLE) {
         // SAFETY: `NAME` is 'static; `probe_c` has the `ModuleProbeFn`
         // signature and lives as long as the module.
         let rc = unsafe {

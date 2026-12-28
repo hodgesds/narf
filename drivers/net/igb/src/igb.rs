@@ -57,6 +57,8 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 
+use crate::wake;
+
 /// SR-IOV / VMDq state: VF pools, VF MAC/VLAN filters, and the
 /// PF↔VF mailbox dispatcher (issue #1253). Pure register math and
 /// shadow state; the wiring below seeds the shadows from live MMIO
@@ -71,6 +73,9 @@ pub mod eee;
 /// Per-family MTU policy (issue #802): maxima, frame accounting and
 /// the register program for a requested MTU. Pure — no MMIO.
 pub(crate) mod mtu;
+
+/// Which ports can wake the system, from the NVM and the board.
+pub mod nvm;
 
 // ── PCI device IDs ──────────────────────────────────────────────────
 //
@@ -107,6 +112,9 @@ pub const IGB_I350_COPPER: u16 = 0x1521;
 
 const REG_CTRL: u64 = 0x0000;
 const REG_STATUS: u64 = 0x0008;
+const REG_CTRL_EXT: u64 = 0x0018;
+/// CTRL_EXT: the PF's reset is done (`E1000_CTRL_EXT_PFRSTD`).
+const CTRL_EXT_PFRSTD: u32 = 0x0000_4000;
 /// MDIC — MDI Control register (PHY register access via MDIO).
 const REG_MDIC: u64 = 0x0020;
 /// ICR — Interrupt Cause Read. Reading clears all pending cause bits.
@@ -704,10 +712,8 @@ pub fn strip_vlan_tag_in_place(frame: &mut [u8], len: usize) -> Option<usize> {
 // filter fired (write-1-to-clear; Linux clears it with ~0 on resume).
 // The live device does not arm WoL at bring-up: arming belongs to
 // the suspend sequence (`Igb::suspend` programs WUC/WUFC via
-// `wol_suspend_program`), and the EEPROM support probe
-// below still needs NVM access NARF's igb does not have yet — the
-// support decode is provided so the suspend path can use it the
-// moment NVM reads land, not as a claim that probe knows it today.
+// `wol_suspend_program`). Probe asks `nvm::wol_board` whether the
+// port can wake at all, and ethtool changes the filters.
 
 /// WUC — Wakeup Control.
 const REG_WUC: u64 = 0x5800;
@@ -749,6 +755,38 @@ pub struct WolFilters {
 }
 
 impl WolFilters {
+    /// Every `WAKE_*` option that has a filter.
+    pub const ALL_WOLOPTS: u32 =
+        wake::WAKE_PHY | wake::WAKE_UCAST | wake::WAKE_MCAST | wake::WAKE_BCAST | wake::WAKE_MAGIC;
+
+    /// The filters for `ethtool_wolinfo.wolopts`. `None` when an option has
+    /// none.
+    pub const fn from_wolopts(wolopts: u32) -> Option<Self> {
+        if wolopts & !Self::ALL_WOLOPTS != 0 {
+            return None;
+        }
+        Some(Self {
+            link_change: wolopts & wake::WAKE_PHY != 0,
+            magic: wolopts & wake::WAKE_MAGIC != 0,
+            directed_exact: wolopts & wake::WAKE_UCAST != 0,
+            multicast: wolopts & wake::WAKE_MCAST != 0,
+            broadcast: wolopts & wake::WAKE_BCAST != 0,
+        })
+    }
+
+    /// The filters as `ethtool_wolinfo.wolopts`.
+    pub const fn wolopts(&self) -> u32 {
+        (if self.link_change { wake::WAKE_PHY } else { 0 })
+            | (if self.magic { wake::WAKE_MAGIC } else { 0 })
+            | (if self.directed_exact {
+                wake::WAKE_UCAST
+            } else {
+                0
+            })
+            | (if self.multicast { wake::WAKE_MCAST } else { 0 })
+            | (if self.broadcast { wake::WAKE_BCAST } else { 0 })
+    }
+
     /// Magic-packet-only, Linux's default when WoL is supported.
     pub const fn magic_only() -> Self {
         Self {
@@ -861,8 +899,8 @@ pub const fn wus_clear_word() -> u32 {
 // statistics set — rather than a wire protocol. Counters are real:
 // the RX drain and the TX completion paths below bump them, so the
 // snapshot reports observed traffic, not constants. Set-side ops
-// (set_wol, set_rxfh, set_coalesce, set_ringparam) are deliberately
-// absent (pause is wired through NicControl, #4075): changing rings or the RETA table on a live device needs
+// (set_rxfh, set_coalesce, set_ringparam) are deliberately
+// absent (pause and WoL are wired through NicControl, #4075): changing rings or the RETA table on a live device needs
 // the stop/reconfigure sequence the PM commit adds, and advertising
 // setters before it would be a lie. EEE set is the exception (see
 // `Igb::set_eee`): it programs PHY advertisement + MAC LPI live
@@ -945,9 +983,8 @@ pub struct EthtoolInfo {
     pub rings: EthtoolRings,
     pub coalesce: EthtoolCoalesce,
     pub pause: EthtoolPause,
-    /// WoL support: `None` while NVM access (hence the EEPROM APME
-    /// probe) is unavailable — unknown, not false.
-    pub wol_supported: Option<bool>,
+    /// The port can wake the system (`IGB_FLAG_WOL_SUPPORTED`).
+    pub wol_supported: bool,
     pub wol: WolFilters,
     pub rss_indir_size: usize,
     pub rss_key_size: usize,
@@ -1823,6 +1860,8 @@ pub struct Igb {
     stats: IgbStats,
     /// WoL filters the suspend sequence will arm (default: none).
     wol_filters: IrqSafeSpinLock<WolFilters>,
+    /// `IGB_FLAG_WOL_SUPPORTED`, set once at probe.
+    wol_supported: AtomicBool,
     /// Configured pause policy (`igb_get/set_pauseparam`),
     /// programmed into CTRL.RFCE/TFCE, FCRTL/FCRTH and the PHY
     /// advertisement by [`Igb::set_pause`].
@@ -2235,6 +2274,7 @@ impl Igb {
             sriov_auth: IrqSafeSpinLock::new(Some((*device, *cap))),
             stats: IgbStats::default(),
             wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+            wol_supported: AtomicBool::new(false),
             pause: IrqSafeSpinLock::new(EthtoolPause::default()),
             suspended: AtomicBool::new(false),
             detached: AtomicBool::new(false),
@@ -2382,6 +2422,48 @@ impl Igb {
         *self.wol_filters.lock() = filters;
     }
 
+    /// The Wake-on-LAN half of `igb_probe`. Returns whether the function may
+    /// wake the system with the filters it starts with.
+    fn init_wol(&self, id: narf_bus::DeviceId, func: u8, can_wake: bool) -> bool {
+        let board = nvm::wol_board(
+            &pm::MmioBank::new(&self.mmio),
+            id.device,
+            func,
+            (id.subsystem_vendor, id.subsystem_id),
+            can_wake,
+        );
+        self.wol_supported.store(board.supported, Ordering::Release);
+        if board.magic {
+            self.set_wol_filters(WolFilters::magic_only());
+        }
+        board.supported
+    }
+
+    /// Linux `igb_get_wol`: the supported and the armed `WAKE_*` options.
+    pub fn wol(&self) -> (u32, u32) {
+        if self.wol_supported.load(Ordering::Acquire) {
+            (WolFilters::ALL_WOLOPTS, self.wol_filters.lock().wolopts())
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Linux `igb_set_wol`: the next system sleep arms these filters. Returns
+    /// whether the port may wake the system with them.
+    pub fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        const EOPNOTSUPP: i32 = 95;
+        let filters = WolFilters::from_wolopts(wolopts).ok_or(EOPNOTSUPP)?;
+        if !self.wol_supported.load(Ordering::Acquire) {
+            return if wolopts == 0 {
+                Ok(false)
+            } else {
+                Err(EOPNOTSUPP)
+            };
+        }
+        self.set_wol_filters(filters);
+        Ok(wolopts != 0)
+    }
+
     /// Whole ethtool read surface for this device, from live state.
     pub fn ethtool_info(&self) -> EthtoolInfo {
         let link_up = self.link_up();
@@ -2403,7 +2485,7 @@ impl Igb {
                 tx_usecs: eitr_to_usecs(EITR_START | EITR_CNT_IGNR),
             },
             pause: *self.pause.lock(),
-            wol_supported: None,
+            wol_supported: self.wol_supported.load(Ordering::Acquire),
             wol: *self.wol_filters.lock(),
             rss_indir_size: RETA_SIZE,
             rss_key_size: RSS_KEY_SIZE,
@@ -2808,13 +2890,47 @@ impl Igb {
             // allocation is about to replace.
             state.pre_mrqc = self.mmio.read32(REG_MRQC);
             state.pre_rxcsum = self.mmio.read32(REG_RXCSUM);
+            state.pre_vt_ctl = self.mmio.read32(vmdq::REG_VT_CTL);
+            match vmdq::switch_family_for_device(self.device_id) {
+                Some(vmdq::SwitchFamily::Dtxswc82576) => {
+                    state.pre_dtxctl = self.mmio.read32(vmdq::REG_DTXCTL);
+                    state.pre_rplolr = self.mmio.read32(vmdq::REG_RPLOLR);
+                    state.pre_dtxswc = self.mmio.read32(vmdq::REG_DTXSWC);
+                }
+                Some(vmdq::SwitchFamily::TxswcI350) => {
+                    state.pre_txswc = self.mmio.read32(vmdq::REG_TXSWC);
+                }
+                _ => {}
+            }
+        }
+        self.program_vt_switch(num_vfs);
+        // SAFETY: mapped MMIO, as above.
+        unsafe {
+            // Mailbox interrupts (Linux `igb_irq_enable`, MSI-X
+            // branch, `vfs_allocated_count != 0`): unmask every VF
+            // in MBVFIMR and add VMMB to the legacy cause mask so
+            // the ISR sees VF mail and flags it for the pump.
+            self.mmio.write32(vmdq::REG_MBVFIMR, vmdq::MBVFIMR_ALL_VFS);
+            let ims = self.mmio.read32(REG_IMS);
+            self.mmio.write32(REG_IMS, ims | IMS_VMMB);
+        }
+        *vt_guard = Some(state);
+        Ok(())
+    }
+
+    /// The pool and switch registers for `num_vfs` VFs (Linux
+    /// `igb_setup_mrqc` and `igb_vmm_control`).
+    fn program_vt_switch(&self, num_vfs: usize) {
+        let family = vmdq::switch_family_for_device(self.device_id);
+        // SAFETY: mapped MMIO throughout; every address is a
+        // documented igb register for this device family.
+        unsafe {
             // VT_CTL: PF default pool + replication (replication only
             // for families whose switch programming exists — see
             // `igb_vmm_control`'s early return for I210/I211).
             let vt_ctl = self.mmio.read32(vmdq::REG_VT_CTL);
-            state.pre_vt_ctl = vt_ctl;
             let vt_ctl = vmdq::vt_ctl_default_pool_word(vt_ctl, vmdq::pf_pool(num_vfs));
-            let vt_ctl = match vmdq::switch_family_for_device(self.device_id) {
+            let vt_ctl = match family {
                 Some(vmdq::SwitchFamily::Dtxswc82576) | Some(vmdq::SwitchFamily::TxswcI350) => {
                     vmdq::vt_ctl_replication_word(vt_ctl, true)
                 }
@@ -2822,25 +2938,21 @@ impl Igb {
             };
             self.mmio.write32(vmdq::REG_VT_CTL, vt_ctl);
             // Per-family switch programming.
-            match vmdq::switch_family_for_device(self.device_id) {
+            match family {
                 Some(vmdq::SwitchFamily::Dtxswc82576) => {
                     let dtxctl = self.mmio.read32(vmdq::REG_DTXCTL);
-                    state.pre_dtxctl = dtxctl;
                     self.mmio
                         .write32(vmdq::REG_DTXCTL, dtxctl | vmdq::DTXCTL_VLAN_ADDED);
                     let rplolr = self.mmio.read32(vmdq::REG_RPLOLR);
-                    state.pre_rplolr = rplolr;
                     self.mmio
                         .write32(vmdq::REG_RPLOLR, rplolr | vmdq::RPLOLR_STRVLAN);
                     let dtxswc = self.mmio.read32(vmdq::REG_DTXSWC);
-                    state.pre_dtxswc = dtxswc;
                     let dtxswc = vmdq::switch_loopback_word(dtxswc, true);
                     let dtxswc = vmdq::switch_antispoof_word(dtxswc, vmdq::pf_pool(num_vfs));
                     self.mmio.write32(vmdq::REG_DTXSWC, dtxswc);
                 }
                 Some(vmdq::SwitchFamily::TxswcI350) => {
                     let txswc = self.mmio.read32(vmdq::REG_TXSWC);
-                    state.pre_txswc = txswc;
                     let txswc = vmdq::switch_loopback_word(txswc, true);
                     let txswc = vmdq::switch_antispoof_word(txswc, vmdq::pf_pool(num_vfs));
                     self.mmio.write32(vmdq::REG_TXSWC, txswc);
@@ -2852,18 +2964,99 @@ impl Igb {
             // register; RXCSUM keeps its current bits.
             self.mmio
                 .write32(REG_MRQC, mrqc_word(false, false, true, 1));
-            let rxcsum = state.pre_rxcsum;
+            let rxcsum = self.mmio.read32(REG_RXCSUM);
             self.mmio.write32(REG_RXCSUM, rxcsum_rss_word(rxcsum));
-            // Mailbox interrupts (Linux `igb_irq_enable`, MSI-X
-            // branch, `vfs_allocated_count != 0`): unmask every VF
-            // in MBVFIMR and add VMMB to the legacy cause mask so
-            // the ISR sees VF mail and flags it for the pump.
-            self.mmio.write32(vmdq::REG_MBVFIMR, vmdq::MBVFIMR_ALL_VFS);
-            let ims = self.mmio.read32(REG_IMS);
-            self.mmio.write32(REG_IMS, ims | IMS_VMMB);
         }
-        *vt_guard = Some(state);
-        Ok(())
+    }
+
+    /// Before a reset or a sleep (Linux `igb_reset`): no VF is clear to send
+    /// any more, each VF's driver hears so, and the VFs' receive and transmit
+    /// go off. Nothing without VFs.
+    fn vt_down(&self) {
+        let num_vfs = {
+            let mut guard = self.vt.lock();
+            let Some(vt) = guard.as_mut() else {
+                return;
+            };
+            for vf in 0..vt.num_vfs {
+                vt.revoke_cts(vf);
+            }
+            vt.vfre = 0;
+            vt.vfte = 0;
+            vt.num_vfs
+        };
+        self.vt_ping(num_vfs);
+        // SAFETY: mapped MMIO.
+        unsafe {
+            self.mmio.write32(vmdq::REG_VFRE, 0);
+            self.mmio.write32(vmdq::REG_VFTE, 0);
+        }
+    }
+
+    /// The VFs after a reset, which took the pools, the switch and the VLAN
+    /// pool filters (Linux `igb_configure` and `igb_up`). Each VF keeps what
+    /// the administrator set for it. Its driver hears that it is not clear to
+    /// send and sends RESET, which programs its address and switches it on
+    /// ([`vmdq::VtState::vf_reset_msg`]). Nothing without VFs.
+    fn vt_up(&self) {
+        let num_vfs = {
+            let mut guard = self.vt.lock();
+            let Some(vt) = guard.as_mut() else {
+                return;
+            };
+            self.program_vt_switch(vt.num_vfs);
+            vt.dvmolr = [0; 8];
+            // SAFETY: mapped MMIO; every address is a documented igb
+            // register for this device family.
+            unsafe {
+                self.mmio.write32(vmdq::REG_VFRE, 0);
+                self.mmio.write32(vmdq::REG_VFTE, 0);
+                for (pool, word) in vt.vmolr.iter_mut().enumerate() {
+                    *word = self.mmio.read32(vmdq::vmolr_addr(pool));
+                }
+                for (index, entry) in vt.vlvf.entries.iter().enumerate() {
+                    self.mmio.write32(vmdq::vlvf_addr(index), *entry);
+                }
+            }
+            let mut filter = self.vlan_filter.lock();
+            for vf in 0..vt.num_vfs {
+                // Fails only for a VF that is not there or a full VLAN table;
+                // the VF's own RESET then answers with the same error.
+                if let Ok(program) = vt.vf_reset(vf, vmdq::pf_filter_contains(&filter)) {
+                    self.apply_vt_program(&program, &mut filter);
+                }
+            }
+            let _ = self.vt_flush_mta_and_restore_vf_multicasts(vt, &mut filter);
+            vt.num_vfs
+        };
+        self.vt_link_changed();
+        // SAFETY: mapped MMIO. Tells the VFs that the PF's reset is over.
+        unsafe {
+            let ctrl_ext = self.mmio.read32(REG_CTRL_EXT);
+            self.mmio.write32(REG_CTRL_EXT, ctrl_ext | CTRL_EXT_PFRSTD);
+        }
+        self.vt_ping(num_vfs);
+    }
+
+    /// Tell each VF's driver to look at the PF (Linux `igb_ping_all_vfs`).
+    fn vt_ping(&self, num_vfs: usize) {
+        for vf in 0..num_vfs {
+            let cts = self.vt.lock().as_ref().is_some_and(|vt| vt.vfs[vf].cts);
+            let ping = if cts {
+                vmdq::PF_CONTROL_MSG | vmdq::VT_MSGTYPE_CTS
+            } else {
+                vmdq::PF_CONTROL_MSG
+            };
+            // A VF that holds its mailbox misses the ping, as in Linux.
+            let _ = self.mailbox_write_reply(vf, &[ping]);
+        }
+    }
+
+    /// The VFs' rate limits once the link is up (Linux `igb_watchdog_task`).
+    fn vt_link_changed(&self) {
+        if self.link_up() && self.vt.lock().is_some() {
+            let _ = self.vt_check_vf_rate_limit();
+        }
     }
 
     /// Free the VT allocation (device-side half of SR-IOV disable,
@@ -3170,9 +3363,7 @@ impl Igb {
 
     /// Re-apply every VF's stored TX rate limit after a link-speed
     /// change (Linux `igb_check_vf_rate_limit`, the watchdog half
-    /// of rate limiting). No-op when no rate was ever set. NARF
-    /// has no link watchdog yet; call this from the link-change
-    /// path when one lands.
+    /// of rate limiting). No-op when no rate was ever set.
     pub fn vt_check_vf_rate_limit(&self) -> Result<(), IgbError> {
         let status = self.read_status();
         let link_speed_mbps = match status & STATUS_SPEED_MASK {
@@ -3494,6 +3685,7 @@ impl Igb {
         // bank (issue #793); the live path runs it via `MmioBank`.
         // Suspend keeps the programmed BSIZE (issue #802) so resume
         // restores the jumbo program, not the 1500 default.
+        self.vt_down();
         let program = wol_suspend_program(*self.wol_filters.lock(), self.link_up(), runtime);
         pm::suspend_plan(
             &pm::MmioBank::new(&self.mmio),
@@ -3564,6 +3756,7 @@ impl Igb {
             },
         )
         .map_err(|_| IgbError::QueueEnableTimeout)?;
+        self.vt_up();
         self.suspended.store(false, Ordering::Release);
         crate::publish::publish_link(self.ifname(), igb_link_sample(self));
         Ok(())
@@ -3692,9 +3885,8 @@ impl Igb {
     /// will never complete. A reset that never self-clears reports
     /// `ResetTimeout`; a queue whose ENABLE never reflects reports
     /// `QueueEnableTimeout`; a concurrent recovery reports `Other`
-    /// without touching the device. VT state is left untouched,
-    /// matching `resume()`: a VF reset event arriving mid-recovery
-    /// is handled by the mailbox pump once the queues are back.
+    /// without touching the device. The VFs go down before the reset
+    /// and come back through their own RESET, as on `resume()`.
     pub fn recover(&self) -> Result<(), IgbError> {
         if self.detached.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return Err(IgbError::Other("igb device detached or suspended"));
@@ -3760,6 +3952,7 @@ impl Igb {
 
     fn recover_inner(&self) -> Result<(), IgbError> {
         let q0 = queue_regs(0);
+        self.vt_down();
         // 1. Stop the queue-0 DMA engines and the TX/RX units, and
         // mask interrupts (suspend order).
         // SAFETY: mapped MMIO.
@@ -3929,6 +4122,7 @@ impl Igb {
             *head = 0;
             self.rx_discarding.store(false, Ordering::Relaxed);
         }
+        self.vt_up();
         crate::publish::publish_link(self.ifname(), igb_link_sample(self));
         Ok(())
     }
@@ -4574,6 +4768,8 @@ impl Igb {
 #[derive(Debug)]
 pub struct IgbMtuControl {
     controller: Arc<Igb>,
+    /// `None` for a register model.
+    wake: Option<wake::WakeFunction>,
 }
 
 impl narf_net::iface::DeviceControl for IgbMtuControl {
@@ -4586,6 +4782,25 @@ impl narf_net::iface::DeviceControl for IgbMtuControl {
 }
 
 impl narf_net::nic::NicControl for IgbMtuControl {
+    /// Linux `igb_get_wol`.
+    fn wol(&self) -> narf_net::nic::Result<narf_net::nic::WolInfo> {
+        let (supported, wolopts) = self.controller.wol();
+        Ok(narf_net::nic::WolInfo {
+            supported,
+            wolopts,
+            sopass: [0; 6],
+        })
+    }
+
+    /// Linux `igb_set_wol`.
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> narf_net::nic::Result<()> {
+        let may_wake = self.controller.set_wol(wol.wolopts)?;
+        if let Some(function) = &self.wake {
+            function.set(may_wake);
+        }
+        Ok(())
+    }
+
     /// Linux `igb_get_pauseparam`: the configured policy.
     fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {
         let p = self.controller.pause();
@@ -5106,10 +5321,17 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         g.push(dev.clone());
         g.len() - 1
     };
+    let func = match device.addr {
+        narf_bus::BusAddr::Pcie(pci) => pci.function,
+        narf_bus::BusAddr::Mmio(_) => 0,
+    };
+    let wake = wake::WakeFunction::new(cap, device);
+    wake.set(dev.init_wol(device.id, func, wake.can_wake()));
     // MTU hook (issue #802): clone for the hook before `dev` is
     // shared; installed after `iface::register` below.
     let mtu_control = Arc::new(IgbMtuControl {
         controller: dev.clone(),
+        wake: Some(wake),
     });
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from(name_for(device.id.device)),
@@ -5446,6 +5668,7 @@ async fn igb_rx_pump(
         // or on the 10 ms fallback, so this adds no polling loop.
         if device.lsc_pending.swap(false, Ordering::AcqRel) {
             crate::publish::publish_link(device.ifname(), igb_link_sample(&device));
+            device.vt_link_changed();
         }
         // Mailbox drain (issue #1253): the ISR flagged a VF
         // mailbox event; run the pump step in task context. The
@@ -5673,6 +5896,7 @@ mod tests {
             sriov_auth: IrqSafeSpinLock::new(None),
             stats: IgbStats::default(),
             wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+            wol_supported: AtomicBool::new(false),
             pause: IrqSafeSpinLock::new(EthtoolPause::default()),
             suspended: AtomicBool::new(false),
             detached: AtomicBool::new(false),
@@ -5730,6 +5954,7 @@ mod tests {
         }
         let control = super::IgbMtuControl {
             controller: igb.clone(),
+            wake: None,
         };
         if control.clock_index() != -1 || control.timestamp_info() != (0x47, 3, 3) {
             return TestResult::Fail("igb ts_info/clock_index wrong before registration");
@@ -6110,6 +6335,100 @@ mod tests {
         }
     }
 
+    /// A sleep takes the VT registers. The resume programs them again, keeps
+    /// a VF's port VLAN and address, and has each VF start with RESET.
+    fn smoke_igb_vfs_come_back_after_a_sleep() -> TestResult {
+        let Some((igb, _backing)) = fixture_igb_vt() else {
+            return TestResult::Fail("VT fixture allocation failed");
+        };
+        if igb.vt_allocate(2).is_err() {
+            return TestResult::Fail("vt_allocate failed on the fixture");
+        }
+        let mac = [0x02, 0, 0, 0, 0, 0x22];
+        {
+            let mut vt = igb.vt.lock();
+            let mut filter = igb.vlan_filter.lock();
+            let Some(vt) = vt.as_mut() else {
+                return TestResult::Fail("no VT state");
+            };
+            let set_mac = vt.set_vf_mac_admin(0, mac);
+            let set_vlan = vt.set_vf_vlan_admin(0, 100, 0, |_| false);
+            let (Ok(set_mac), Ok(set_vlan)) = (set_mac, set_vlan) else {
+                return TestResult::Fail("administrator's settings refused");
+            };
+            igb.apply_vt_program(&set_mac, &mut filter);
+            igb.apply_vt_program(&set_vlan, &mut filter);
+        }
+        let reset = |vf: usize| {
+            // SAFETY: fixture-owned MMIO backing.
+            unsafe {
+                igb.mmio.write32(vmdq::vmbmem_addr(vf, 0), vmdq::VF_RESET);
+                igb.mmio.write32(vmdq::REG_MBVFICR, 1 << vf);
+            }
+            igb.vt_mailbox_pump_step().msgs == 1 << vf
+        };
+        // SAFETY: fixture-owned MMIO backing.
+        let read = |at: u64| unsafe { igb.mmio.read32(at) };
+        if !reset(0) || read(vmdq::REG_VFRE) != 1 {
+            return TestResult::Fail("VF 0 did not start");
+        }
+        let kept = [
+            vmdq::REG_VT_CTL,
+            vmdq::REG_TXSWC,
+            REG_MRQC,
+            REG_RXCSUM,
+            vmdq::vmvir_addr(0),
+        ];
+        let before = kept.map(read);
+        if igb.suspend(false).is_err() {
+            return TestResult::Fail("suspend with VFs");
+        }
+        if read(vmdq::REG_VFRE) != 0
+            || read(vmdq::REG_VFTE) != 0
+            || read(vmdq::vmbmem_addr(0, 0)) != vmdq::PF_CONTROL_MSG
+        {
+            return TestResult::Fail("the VFs must hear of the sleep and stop");
+        }
+        // SAFETY: fixture-owned MMIO backing; D3 takes every register.
+        unsafe {
+            for at in (0..0x10000u64).step_by(4) {
+                igb.mmio.write32(at, 0);
+            }
+        }
+        if igb.resume().is_err() {
+            return TestResult::Fail("resume with VFs");
+        }
+        if kept.map(read) != before {
+            return TestResult::Fail("pools, switch or port VLAN not programmed again");
+        }
+        let vlan = (0..32).any(|i| {
+            let entry = read(vmdq::vlvf_addr(i));
+            entry & vmdq::VLVF_VLANID_MASK == 100
+                && entry & vmdq::VLVF_VLANID_ENABLE != 0
+                && entry & vmdq::VlvfTable::pool_bit(0) != 0
+        });
+        if !vlan {
+            return TestResult::Fail("the port VLAN lost its pool filter");
+        }
+        if read(super::REG_CTRL_EXT) & super::CTRL_EXT_PFRSTD == 0
+            || read(vmdq::vmbmem_addr(0, 0)) != vmdq::PF_CONTROL_MSG
+            || read(vmdq::REG_VFRE) != 0
+        {
+            return TestResult::Fail("the VFs must hear that the reset is over");
+        }
+        // The VF's driver answers with RESET and gets its address back.
+        if !reset(0)
+            || read(vmdq::REG_VFRE) != 1
+            || read(vmdq::REG_VFTE) != 1
+            || read(vmdq::vmbmem_addr(0, 0)) != vmdq::VF_RESET | vmdq::VT_MSGTYPE_ACK
+            || read(vmdq::vmbmem_addr(0, 2)) != 0x2200
+        {
+            return TestResult::Fail("VF 0 did not start again");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_vfs_come_back_after_a_sleep);
+
     fn smoke_igb_sriov_admin_enable_disable() -> TestResult {
         let Some((igb, _backing)) = fixture_igb_vt() else {
             return TestResult::Fail("mailbox pump fixture allocation failed");
@@ -6399,6 +6718,7 @@ mod tests {
         };
         let ctl = super::IgbMtuControl {
             controller: alloc::sync::Arc::new(igb),
+            wake: None,
         };
         if DeviceControl::nic(&ctl).is_none() {
             return TestResult::Fail("IgbMtuControl does not expose NicControl");
@@ -6425,6 +6745,7 @@ mod tests {
         igb._msix = None;
         let ctl = super::IgbMtuControl {
             controller: alloc::sync::Arc::new(igb),
+            wake: None,
         };
         if ctl.set_sriov_num_vfs(2) != Err(95) {
             return TestResult::Fail("enable without MSI-X was not EOPNOTSUPP");
@@ -7065,6 +7386,52 @@ mod tests {
     }
     kernel_test_in!("drivers/net/igb", smoke_igb_wol_filters_and_registers);
 
+    /// `igb_get_wol` and `igb_set_wol` through the control.
+    fn smoke_igb_ethtool_wol() -> TestResult {
+        use crate::wake::{WAKE_MAGIC, WAKE_PHY};
+        use narf_net::nic::{NicControl, WolInfo};
+        let Some((igb, _backing)) = fixture_igb_vt() else {
+            return TestResult::Fail("alloc igb WoL fixture");
+        };
+        let ask = |wolopts| WolInfo {
+            supported: 0,
+            wolopts,
+            sopass: [0; 6],
+        };
+        let ctl = super::IgbMtuControl {
+            controller: alloc::sync::Arc::new(igb),
+            wake: None,
+        };
+        // A port that cannot wake says so, and takes no option.
+        if ctl.wol().map(|w| (w.supported, w.wolopts)) != Ok((0, 0))
+            || ctl.set_wol(ask(WAKE_MAGIC)) != Err(95)
+            || ctl.set_wol(ask(0)) != Ok(())
+        {
+            return TestResult::Fail("a port without Wake-on-LAN took an option");
+        }
+        let id = narf_bus::DeviceId {
+            vendor: 0x8086,
+            device: super::IGB_I350_COPPER,
+            class: 0x02_0000,
+            subsystem_vendor: 0x8086,
+            subsystem_id: 1,
+        };
+        if !ctl.controller.init_wol(id, 0, true)
+            || ctl.wol().map(|w| (w.supported, w.wolopts))
+                != Ok((WolFilters::ALL_WOLOPTS, WAKE_MAGIC))
+        {
+            return TestResult::Fail("port A does not start with the magic packet");
+        }
+        if ctl.set_wol(ask(WAKE_MAGIC | WAKE_PHY)) != Ok(())
+            || ctl.controller.wol_filters.lock().to_wufc() != WUFC_MAG | WUFC_LNKC
+            || ctl.set_wol(ask(1 << 4)) != Err(95)
+        {
+            return TestResult::Fail("ethtool did not change what the sleep arms");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_ethtool_wol);
+
     fn smoke_igb_wol_suspend_and_status() -> TestResult {
         // System suspend with magic-only arms PME + MAG, keeps the
         // link powered (wake needs it).
@@ -7412,6 +7779,7 @@ mod tests {
                 sriov_auth: IrqSafeSpinLock::new(None),
                 stats: IgbStats::default(),
                 wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+                wol_supported: AtomicBool::new(false),
                 pause: IrqSafeSpinLock::new(EthtoolPause::default()),
                 suspended: AtomicBool::new(false),
                 detached: AtomicBool::new(false),

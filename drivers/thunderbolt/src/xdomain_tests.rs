@@ -1283,6 +1283,30 @@ fn xdomain_auto_data_binding() -> TestResult {
         return TestResult::Fail("frame did not cross after rebind");
     }
 
+    // `tbnet_suspend` on A: the session and its transport end, and no
+    // login comes before the resume.
+    {
+        let mut chan = FactoryChannel {
+            inner: a.channel(&b),
+            state: fa.clone(),
+        };
+        let mut engine = a.engine.borrow_mut();
+        narf_scheduler::block_on_spin(engine.suspend(&mut chan, &a.domain));
+    }
+    let connected = |side: &Side| side.peer_info().is_some_and(|p| p.login_connected);
+    if connected(&a) || fa.events.borrow().as_slice() != [true, false, true, false] {
+        return TestResult::Fail("a sleep left the XDomain session up");
+    }
+    drive_auto(&a, &b, &fa, &fb, 4);
+    if connected(&a) {
+        return TestResult::Fail("a sleeping host logged in");
+    }
+    a.engine.borrow_mut().resume();
+    drive_auto(&a, &b, &fa, &fb, 10);
+    if !connected(&a) || !connected(&b) {
+        return TestResult::Fail("the XDomain session did not come back after the sleep");
+    }
+
     drop(a);
     drop(b);
     forget_domain(98);

@@ -30,6 +30,7 @@ pub mod dim;
 pub mod phy;
 pub mod publish;
 pub mod rtl_phy;
+pub mod wake;
 
 use narf_ipc::{Consumer, Producer};
 use narf_lib::sync::IrqSafeSpinLock;

@@ -25,8 +25,10 @@
 //!   does one that puts it into a low-power state.
 //! - A function without a driver, or whose driver has no registration
 //!   ([`Kind::Bare`]), stays in D0, as in Linux. It is saved and restored, and
-//!   may not master the bus. When such a driver has left bus mastering on, it
-//!   may still have transfers to it, and the function is left alone.
+//!   may not master the bus, whatever its driver left on. Only where the
+//!   driver has callbacks in Linux that it lacks here ([`needs_callbacks`]) and
+//!   bus mastering is on, the function is left alone: nobody stopped its
+//!   transfers.
 //! - A display function with a driver ([`Kind::Left`]) is its driver's
 //!   business, and so is one that its driver put to sleep before the bus ever
 //!   saw it. Its ports stay in D0 while it does.
@@ -43,6 +45,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_bus::pci_fixup::Pass;
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, PcieAddr};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -67,12 +70,21 @@ enum Kind {
     Layered,
 }
 
+/// Whether a driver without a registration should have one. The Linux drivers
+/// of these cards have no PM callbacks either, so the bus stops their functions
+/// (`pci_pm_default_suspend`) and that is all.
+fn needs_callbacks(driver: &str) -> bool {
+    !matches!(driver, "cxgb4" | "enic")
+}
+
 /// One PCI function in the fan-out.
 struct FunctionPm {
     pci: Arc<PciDevPm>,
     kind: Kind,
     /// It is bound to a driver.
     driven: bool,
+    /// Its driver should have callbacks, and has none.
+    unprepared: bool,
     /// Another owner has the function in this transition: a driver that left
     /// it in a low-power state, or one that may still use it.
     hands_off: AtomicBool,
@@ -88,11 +100,13 @@ impl fmt::Debug for FunctionPm {
 }
 
 impl FunctionPm {
-    fn new(pci: Arc<PciDevPm>, kind: Kind, driven: bool) -> Self {
+    /// `driver` is the name of the driver that the function is bound to.
+    fn new(pci: Arc<PciDevPm>, kind: Kind, driver: Option<&str>) -> Self {
         Self {
             pci,
             kind,
-            driven,
+            driven: driver.is_some(),
+            unprepared: driver.is_some_and(needs_callbacks),
             hands_off: AtomicBool::new(false),
         }
     }
@@ -109,7 +123,7 @@ impl FunctionPm {
     fn quiesce(&self) {
         match self.kind {
             Kind::Port => narf_bus::pcie_port::suspend_services(self.addr()),
-            Kind::Bare if self.driven && self.pci.is_bus_master() => {
+            Kind::Bare if self.unprepared && self.pci.is_bus_master() => {
                 self.hands_off.store(true, Ordering::Release);
             }
             Kind::Bare => self.pci.pci_pm_default_suspend(),
@@ -184,14 +198,18 @@ impl DevicePmOps for FunctionPm {
         Ok(())
     }
     fn resume_noirq(&self) -> PmResult {
-        if !self.hands_off() {
+        if self.hands_off() {
+            self.pci.fixup(Pass::ResumeEarly);
+        } else {
             self.pci.bus_resume_noirq();
             self.restart_noirq();
         }
         Ok(())
     }
     fn resume(&self) -> PmResult {
-        if !self.hands_off() {
+        if self.hands_off() {
+            self.pci.fixup(Pass::Resume);
+        } else {
             self.pci.bus_resume();
             self.restart();
         }
@@ -234,14 +252,18 @@ impl DevicePmOps for FunctionPm {
         Ok(())
     }
     fn restore_noirq(&self) -> PmResult {
-        if !self.hands_off() {
+        if self.hands_off() {
+            self.pci.fixup(Pass::ResumeEarly);
+        } else {
             self.pci.bus_restore_noirq();
             self.restart_noirq();
         }
         Ok(())
     }
     fn restore(&self) -> PmResult {
-        if !self.hands_off() {
+        if self.hands_off() {
+            self.pci.fixup(Pass::Resume);
+        } else {
             self.pci.bus_restore();
             self.restart();
         }
@@ -255,8 +277,8 @@ fn asleep(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> bool {
     power_state(cap, device).is_ok_and(|state| state != Some(PciPowerState::D0))
 }
 
-/// A function that is its driver's business. Only its ports have to know
-/// whether it still runs.
+/// A function that is its driver's business. Its ports have to know whether it
+/// still runs, and it gets the fixups of the resume.
 #[derive(Debug)]
 struct LeftAlone {
     cap: Cap<BusDeviceCap, Write>,
@@ -276,11 +298,16 @@ impl DevicePmOps for LeftAlone {
     fn suspend(&self) -> PmResult {
         Ok(())
     }
-    fn resume(&self) -> PmResult {
-        Ok(())
-    }
     fn suspend_noirq(&self) -> PmResult {
         self.tell_the_port()
+    }
+    fn resume_noirq(&self) -> PmResult {
+        narf_bus::pci_fixup::run(Pass::ResumeEarly, &self.device);
+        Ok(())
+    }
+    fn resume(&self) -> PmResult {
+        narf_bus::pci_fixup::run(Pass::Resume, &self.device);
+        Ok(())
     }
 }
 
@@ -345,7 +372,11 @@ pub(crate) fn attach() {
     let functions: Vec<_> = devices
         .into_iter()
         .map(|(addr, device)| {
-            let driven = bound.iter().any(|(d, _)| d.addr == device.addr);
+            let driver = bound
+                .iter()
+                .find(|(d, _)| d.addr == device.addr)
+                .map(|&(_, name)| name);
+            let driven = driver.is_some();
             let port = ports && narf_bus::pci_state::is_port_function(&device);
             let owners = device_pm::owners(device.addr);
             let kind = match kind_of(port, device.id.class, &owners, driven) {
@@ -359,7 +390,7 @@ pub(crate) fn attach() {
                 kind => kind,
             };
             let pci = (kind != Kind::Left).then(|| PciDevPm::of(cap, device));
-            (addr, device, kind, driven, pci)
+            (addr, device, kind, driver, pci)
         })
         .collect();
     let states = || functions.iter().filter_map(|(.., pci)| pci.as_ref());
@@ -375,9 +406,9 @@ pub(crate) fn attach() {
     let entries = functions
         .into_iter()
         .filter(|(_, _, kind, ..)| *kind != Kind::Layered)
-        .map(|(addr, device, kind, driven, pci)| {
+        .map(|(addr, device, kind, driver, pci)| {
             let ops: Arc<dyn DevicePmOps> = match pci {
-                Some(pci) => Arc::new(FunctionPm::new(pci, kind, driven)),
+                Some(pci) => Arc::new(FunctionPm::new(pci, kind, driver)),
                 None => Arc::new(LeftAlone { cap, device }),
             };
             (narf_bus::pci_name(addr), device.addr, ops)

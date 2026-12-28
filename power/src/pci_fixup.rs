@@ -3,17 +3,25 @@
 // Linux sources for this file:
 // - drivers/pci/quirks.c (GPL-2.0): quirk_d3hot_delay, quirk_radeon_pm,
 //   quirk_nvidia_hda_pm, quirk_ryzen_xhci_d3hot, quirk_remove_d3hot_delay,
-//   quirk_no_ata_d3, quirk_plx_pex_no_d3, pci_fixup_no_d0_pme,
+//   quirk_intel_pcie_pm, quirk_no_ata_d3, quirk_plx_pex_no_d3,
+//   pci_fixup_no_d0_pme,
 //   pci_fixup_no_msi_no_pme, pci_fixup_d3cold_delay_1sec.
 // - arch/x86/pci/fixup.c (GPL-2.0): pci_fixup_amd_ehci_pme,
-//   pci_fixup_amd_fch_xhci_pme, amd_rp_pme_suspend, amd_rp_pme_resume.
+//   pci_fixup_amd_fch_xhci_pme, amd_rp_pme_suspend, amd_rp_pme_resume,
+//   asus_disable_nvme_d3cold, quirk_tuxeo_rp_d3.
 // Linux kernel credits: see LICENSES.md.
 
 //! The PCI fixups that change how a function sleeps: how long it needs after
 //! a power change, whether it may enter D3 and from which states its PME
-//! works.
+//! works. The fixups that write registers are in `narf_bus::pci_fixup`.
+
+use alloc::format;
+use alloc::string::String;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_bus::BusDevice;
+
+use crate::pci_bridge_d3::text;
 
 const INTEL: u16 = 0x8086;
 const AMD: u16 = 0x1022;
@@ -27,12 +35,14 @@ const PLX: u16 = 0x10b5;
 const ASMEDIA: u16 = 0x1b21;
 const PERICOM: u16 = 0x12d8;
 
-/// `PCI_CLASS_STORAGE_IDE`, `PCI_CLASS_MULTIMEDIA_HD_AUDIO`.
+/// `PCI_CLASS_STORAGE_IDE`, `PCI_CLASS_BRIDGE_PCI`,
+/// `PCI_CLASS_MULTIMEDIA_HD_AUDIO`.
 const CLASS_IDE: u32 = 0x0101;
+const CLASS_PCI_BRIDGE: u32 = 0x0604;
 const CLASS_HD_AUDIO: u32 = 0x0403;
 
 /// `PCI_PM_D3HOT_WAIT` and `PCI_PM_D3COLD_WAIT`.
-const D3HOT_WAIT_US: u64 = crate::pci_pm::PCI_PM_D3HOT_WAIT_US;
+const D3HOT_WAIT_MS: u64 = crate::pci_pm::PCI_PM_D3HOT_WAIT_US / 1_000;
 const D3COLD_WAIT_MS: u64 = 100;
 
 /// PME support bits, D0 to D3cold, of `pme_support`.
@@ -46,25 +56,111 @@ const NO_D3HOT_DELAY: [u16; 23] = [
     0x8c3d, 0x8c4e, 0x2280, 0x2298, 0x229c, 0x22b0, 0x22b5, 0x22b7, 0x22b8, 0x22d8, 0x22dc,
 ];
 
-/// `dev->d3hot_delay`.
-pub(crate) fn d3hot_delay_us(dev: &BusDevice) -> u64 {
-    let id = &dev.id;
-    match (id.vendor, id.device) {
-        (INTEL, device) if NO_D3HOT_DELAY.contains(&device) => 0,
-        // Needs longer to reset itself on the way to D0.
-        (ATI, 0x6741) if (id.subsystem_vendor, id.subsystem_id) == (APPLE, 0x00e2) => 20_000,
-        (NVIDIA, _) if id.class >> 8 == CLASS_HD_AUDIO => 20_000,
-        (AMD, 0x15e0 | 0x15e1 | 0x1639) => 20_000,
-        _ => D3HOT_WAIT_US,
+/// `pci_pm_d3hot_delay`: the least delay for every function, in ms.
+static D3HOT_MIN_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The ports of the Intel 5000 chipsets and of ICH6 (`quirk_intel_pcie_pm`),
+/// whose downstream functions have trouble with power changes.
+fn slow_chipset(dev: &BusDevice) -> bool {
+    dev.id.vendor == INTEL
+        && matches!(dev.id.device, 0x25e2..=0x25e7 | 0x25f7..=0x25fa | 0x2601..=0x260b)
+}
+
+/// `quirk_intel_pcie_pm`: its effect on the whole machine.
+pub(crate) fn note_slow_chipset(dev: &BusDevice) {
+    if slow_chipset(dev) {
+        D3HOT_MIN_MS.store(120, Ordering::Release);
     }
 }
 
+/// `dev->no_d1d2`.
+pub(crate) fn no_d1d2(dev: &BusDevice) -> bool {
+    slow_chipset(dev)
+}
+
+/// The delay of `pci_dev_d3_sleep`: `dev->d3hot_delay`, with what the firmware
+/// says in place of the default.
+pub(crate) fn d3hot_delay_ms(dev: &BusDevice, firmware: Option<u64>) -> u64 {
+    let id = &dev.id;
+    let default = firmware.unwrap_or(D3HOT_WAIT_MS);
+    let own = match (id.vendor, id.device) {
+        (INTEL, device) if NO_D3HOT_DELAY.contains(&device) => 0,
+        // Needs longer to reset itself on the way to D0.
+        (ATI, 0x6741) if (id.subsystem_vendor, id.subsystem_id) == (APPLE, 0x00e2) => {
+            default.max(20)
+        }
+        (NVIDIA, _) if id.class >> 8 == CLASS_HD_AUDIO => default.max(20),
+        (AMD, 0x15e0 | 0x15e1 | 0x1639) => default.max(20),
+        _ => default,
+    };
+    own.max(D3HOT_MIN_MS.load(Ordering::Acquire))
+}
+
 /// `dev->d3cold_delay`.
-pub(crate) fn d3cold_delay_ms(dev: &BusDevice) -> u64 {
+pub(crate) fn d3cold_delay_ms(dev: &BusDevice, firmware: Option<u64>) -> u64 {
     match (dev.id.vendor, dev.id.device) {
         (0x5555, 0x0004) => 1_000,
-        _ => D3COLD_WAIT_MS,
+        _ => firmware.unwrap_or(D3COLD_WAIT_MS),
     }
+}
+
+/// The names in the firmware that a fixup asks for.
+#[derive(Clone, Debug, Default)]
+struct Machine {
+    system_vendor: String,
+    board_name: String,
+    bios_version: String,
+}
+
+impl Machine {
+    fn read() -> Self {
+        use narf_firmware_smbios as smbios;
+        let mut system = [smbios::SmbiosSystem::ZERO];
+        let mut board = [smbios::SmbiosBaseboard::ZERO];
+        let mut bios = [smbios::SmbiosBios::ZERO];
+        let mut machine = Self::default();
+        if smbios::copy_system(&mut system) > 0 {
+            machine.system_vendor = text(&system[0].manufacturer);
+        }
+        if smbios::copy_baseboard(&mut board) > 0 {
+            machine.board_name = text(&board[0].product);
+        }
+        if smbios::copy_bios(&mut bios) > 0 {
+            machine.bios_version = text(&bios[0].version);
+        }
+        machine
+    }
+
+    /// `asus_nvme_broken_d3cold_table`.
+    fn breaks_nvme_d3cold(&self) -> bool {
+        self.system_vendor.contains("ASUSTeK COMPUTER INC.")
+            && ["304", "305", "306", "307"]
+                .iter()
+                .any(|v| self.bios_version.contains(&format!("B1400CEAE.{v}")))
+    }
+
+    /// `quirk_tuxeo_rp_d3_dmi_table`.
+    fn hangs_with_ports_in_d3(&self) -> bool {
+        self.system_vendor == "TUXEDO"
+            && self.board_name == "APX958"
+            && self.bios_version == "V1.00A00_20240108"
+    }
+}
+
+/// `asus_disable_nvme_d3cold`: the port above the disk of the ASUS B1400 does
+/// not get its power back with this firmware.
+pub(crate) fn no_d3cold(dev: &BusDevice) -> bool {
+    (dev.id.vendor, dev.id.device) == (INTEL, 0x9a09) && Machine::read().breaks_nvme_d3cold()
+}
+
+/// `quirk_tuxeo_rp_d3`: the root port above the signal processor, on a machine
+/// that hangs when it wakes up with that port in D3.
+fn above_tuxedo_processor(dev: &BusDevice) -> bool {
+    Machine::read().hangs_with_ports_in_d3()
+        && narf_bus::registry::devices()
+            .iter()
+            .filter(|d| (d.id.vendor, d.id.device) == (AMD, 0x1502))
+            .any(|d| narf_bus::pci::root_port(d).is_some_and(|root| root.addr == dev.addr))
 }
 
 /// `PCI_DEV_FLAGS_NO_D3`: the function breaks in D3.
@@ -77,6 +173,7 @@ pub(crate) fn no_d3(dev: &BusDevice) -> bool {
             matches!(id.device, 0x8532 | 0x8533 | 0x8548)
                 && narf_bus::pci_state::is_switch_downstream_port(dev)
         }
+        AMD if id.class >> 8 == CLASS_PCI_BRIDGE => above_tuxedo_processor(dev),
         _ => false,
     }
 }
@@ -125,16 +222,23 @@ mod tests {
     }
 
     fn sleep_fixups_by_id() -> TestResult {
+        let nvme = function(0x144d, 0xa80a, 0x01_08_02);
+        let hda = function(NVIDIA, 0x228b, 0x04_03_00);
+        kt_assert_eq!(d3hot_delay_ms(&nvme, None), 10);
+        kt_assert_eq!(d3hot_delay_ms(&nvme, Some(2)), 2);
         kt_assert_eq!(
-            d3hot_delay_us(&function(0x144d, 0xa80a, 0x01_08_02)),
-            10_000
+            d3hot_delay_ms(&function(AMD, 0x1639, 0x0c_03_30), Some(2)),
+            20
         );
-        kt_assert_eq!(d3hot_delay_us(&function(AMD, 0x1639, 0x0c_03_30)), 20_000);
+        kt_assert_eq!(d3hot_delay_ms(&hda, None), 20);
         kt_assert_eq!(
-            d3hot_delay_us(&function(NVIDIA, 0x228b, 0x04_03_00)),
-            20_000
+            d3hot_delay_ms(&function(INTEL, 0x22b5, 0x0c_03_30), None),
+            0
         );
-        kt_assert_eq!(d3hot_delay_us(&function(INTEL, 0x22b5, 0x0c_03_30)), 0);
+        kt_assert_eq!(d3cold_delay_ms(&nvme, None), 100);
+        kt_assert_eq!(d3cold_delay_ms(&nvme, Some(0)), 0);
+        kt_assert_eq!(no_d1d2(&function(INTEL, 0x25e2, 0x06_04_00)), true);
+        kt_assert_eq!(no_d1d2(&function(INTEL, 0x2640, 0x06_01_00)), false);
         kt_assert_eq!(no_d3(&function(VIA, 0x0571, 0x01_01_8a)), true);
         kt_assert_eq!(no_d3(&function(VIA, 0x3483, 0x0c_03_30)), false);
         kt_assert_eq!(pme_support(&function(AMD, 0x7914, 0x0c_03_30), 0x19), 0x18);
@@ -151,4 +255,20 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/pci_pm", sleep_fixups_by_id);
+
+    fn sleep_fixups_by_machine() -> TestResult {
+        let machine = |vendor: &str, board: &str, bios: &str| Machine {
+            system_vendor: String::from(vendor),
+            board_name: String::from(board),
+            bios_version: String::from(bios),
+        };
+        let asus = |bios| machine("ASUSTeK COMPUTER INC.", "", bios).breaks_nvme_d3cold();
+        kt_assert_eq!(asus("B1400CEAE.306"), true);
+        kt_assert_eq!(asus("B1400CEAE.308"), false);
+        let tuxedo = |bios| machine("TUXEDO", "APX958", bios).hangs_with_ports_in_d3();
+        kt_assert_eq!(tuxedo("V1.00A00_20240108"), true);
+        kt_assert_eq!(tuxedo("V1.00A00_20240109"), false);
+        TestResult::Pass
+    }
+    kernel_test_in!("power/pci_pm", sleep_fixups_by_machine);
 }

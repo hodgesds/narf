@@ -2164,18 +2164,44 @@ pub mod mac {
         }
     }
 
-    /// `rtl_set_d3_pll_down` (r8169_main.c:1595), 8168 arms.
+    /// `rtl_set_d3_pll_down` (r8169_main.c).
     ///
     /// # Safety
     /// The caller owns the register window.
     pub unsafe fn set_d3_pll_down<R: RegFile>(regs: &mut R, ver: u32, enable: bool) {
         match ver {
             2..=24 | 28 | 31 | 38 => {}
+            80 => {
+                // SAFETY: forwarded contract.
+                unsafe { mod_reg8_cond(regs, PMCH, D3HOT_NO_PLL_DOWN | D3COLD_NO_PLL_DOWN, true) }
+            }
             // SAFETY: forwarded contract.
             _ => unsafe {
                 mod_reg8_cond(regs, PMCH, D3HOT_NO_PLL_DOWN, true);
                 mod_reg8_cond(regs, PMCH, D3COLD_NO_PLL_DOWN, !enable);
             },
+        }
+    }
+
+    /// `rtl_wol_enable_rx` (r8169_main.c): keep the receiver open for the
+    /// frames that wake the system.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn wol_enable_rx<R: RegFile>(regs: &mut R, ver: u32) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            if ver >= 25 {
+                mod32(
+                    regs,
+                    RX_CONFIG,
+                    0,
+                    ACCEPT_BROADCAST | ACCEPT_MULTICAST | ACCEPT_MY_PHYS,
+                );
+            }
+            if ver >= 40 {
+                disable_rxdvgate(regs);
+            }
         }
     }
 
@@ -3112,6 +3138,10 @@ pub mod gphy {
     pub const MII_BMSR: u16 = 0x01;
     /// `MII_ADVERTISE`.
     pub const MII_ADVERTISE: u16 = 0x04;
+    /// `MII_LPA`.
+    pub const MII_LPA: u16 = 0x05;
+    /// `MII_STAT1000`.
+    pub const MII_STAT1000: u16 = 0x0a;
     /// `MII_CTRL1000`.
     pub const MII_CTRL1000: u16 = 0x09;
     /// `MII_ESTATUS`.
@@ -3150,6 +3180,107 @@ pub mod gphy {
             _ => 0,
         };
         full_duplex && adv & lp & bit != 0
+    }
+
+    /// The emulated 10GBASE-T AN control register (`rtl822x_config_aneg`):
+    /// the 2.5, 5 and 10 Gbit/s modes.
+    pub const OCP_MULTIGIG_ADV: u32 = 0xa5d4;
+    /// `MDIO_AN_10GBT_CTRL_ADV2_5G | ADV5G | ADV10G`.
+    pub const MULTIGIG_ADV: u16 = 0x0080 | 0x0100 | 0x1000;
+
+    /// What a PHY advertised before [`speed_down`].
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct FullSpeed {
+        advertise: u16,
+        ctrl1000: u16,
+        multigig: Option<u16>,
+    }
+
+    /// `phy_speed_down`: while the system sleeps, the link needs no more than
+    /// the slowest full-duplex mode that both ends have. Drops the faster ones
+    /// and negotiates again. `multigig` for a PHY with the modes above
+    /// 1 Gbit/s. `None` when the link stays as it is: autoneg is off, there is
+    /// no link, or nothing faster is advertised.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn speed_down<R: RegFile>(
+        regs: &mut R,
+        multigig: bool,
+    ) -> Result<Option<FullSpeed>, PhyError> {
+        const LINK_AND_ANEG_COMPLETE: u16 = 0x0004 | 0x0020;
+        // SAFETY: forwarded contract (every access below).
+        unsafe {
+            let bmcr = read(regs, MII_BMCR)?;
+            if bmcr & BMCR_ANENABLE == 0
+                || read(regs, MII_BMSR)? & LINK_AND_ANEG_COMPLETE != LINK_AND_ANEG_COMPLETE
+            {
+                return Ok(None);
+            }
+            let advertise = read(regs, MII_ADVERTISE)?;
+            let ctrl1000 = read(regs, MII_CTRL1000)?;
+            let multigig = if multigig {
+                Some(ocp_read(regs, OCP_MULTIGIG_ADV)?)
+            } else {
+                None
+            };
+            let common = advertise & read(regs, MII_LPA)?;
+            // The modes to give up of ADVERTISE and CTRL1000. The full-duplex
+            // bit of the partner in STAT1000 is two above the one of CTRL1000.
+            let (slow, slow1000) = if common & 0x0040 != 0 {
+                (0x0180, 0x0300)
+            } else if common & 0x0100 != 0 {
+                (0, 0x0300)
+            } else if ctrl1000 & (read(regs, MII_STAT1000)? >> 2) & 0x0200 != 0 {
+                (0, 0)
+            } else {
+                return Ok(None);
+            };
+            let full = FullSpeed {
+                advertise,
+                ctrl1000,
+                multigig,
+            };
+            let slowed = FullSpeed {
+                advertise: advertise & !slow,
+                ctrl1000: ctrl1000 & !slow1000,
+                multigig: multigig.map(|m| m & !MULTIGIG_ADV),
+            };
+            if slowed == full {
+                return Ok(None);
+            }
+            advertise_modes(regs, slowed)?;
+            write(
+                regs,
+                MII_BMCR,
+                (bmcr & !BMCR_ISOLATE) | BMCR_ANENABLE | BMCR_ANRESTART,
+            )?;
+            Ok(Some(full))
+        }
+    }
+
+    /// `phy_speed_up`: advertise again what [`speed_down`] took back. The
+    /// caller restarts autoneg.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn speed_up<R: RegFile>(regs: &mut R, full: FullSpeed) -> Result<(), PhyError> {
+        // SAFETY: forwarded contract.
+        unsafe { advertise_modes(regs, full) }
+    }
+
+    /// # Safety
+    /// The caller owns the register window.
+    unsafe fn advertise_modes<R: RegFile>(regs: &mut R, to: FullSpeed) -> Result<(), PhyError> {
+        // SAFETY: forwarded contract.
+        unsafe {
+            write(regs, MII_ADVERTISE, to.advertise)?;
+            write(regs, MII_CTRL1000, to.ctrl1000)?;
+            if let Some(multigig) = to.multigig {
+                ocp_write(regs, OCP_MULTIGIG_ADV, multigig)?;
+            }
+        }
+        Ok(())
     }
 
     /// `MDIO_EEE_100TX | MDIO_EEE_1000T`.
@@ -4034,6 +4165,13 @@ mod mac_tests {
         if p.peek(0x6f, 1) != 0xc0 {
             return TestResult::Fail("D3 PLL down(false) did not set D3COLD_NO_PLL_DOWN");
         }
+        // VER_80 keeps the PLL up in any case.
+        p.preset(0x6f, 1, 0);
+        // SAFETY: as above.
+        unsafe { mac::set_d3_pll_down(&mut p, 80, true) };
+        if p.peek(0x6f, 1) != 0xc0 {
+            return TestResult::Fail("VER_80 may stop its PLL in D3");
+        }
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_mac_address_and_reset);
@@ -4541,6 +4679,57 @@ mod mac_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_gphy_resume_reset_aneg);
+
+    /// `phy_speed_down` and `phy_speed_up`: only the slowest common mode stays
+    /// advertised over a sleep, and all of them after it.
+    fn smoke_r8169_sleep_slows_the_link() -> TestResult {
+        use super::gphy;
+        let phy = |lpa: u16, stat1000: u16| {
+            let mut f = Fake8168::new(0x502);
+            f.set_phy_ocp(0xa400, 0x1000);
+            f.set_phy_ocp(0xa402, 0x796d); // link and autoneg complete
+            f.set_phy_ocp(0xa408, 0x0de0);
+            f.set_phy_ocp(0xa40a, lpa);
+            f.set_phy_ocp(0xa412, 0x0200);
+            f.set_phy_ocp(0xa414, stat1000);
+            f.set_phy_ocp(0xa5d4, 0x0180);
+            f
+        };
+        let modes = |f: &Fake8168| (f.phy_ocp(0xa408), f.phy_ocp(0xa412), f.phy_ocp(0xa5d4));
+        for (lpa, stat1000, slowed) in [
+            // 10 Mbit/s full duplex at both ends.
+            (0x01e0, 0x0800, (0x0c60, 0, 0)),
+            // 100 Mbit/s is the slowest one.
+            (0x0100, 0x0800, (0x0de0, 0, 0)),
+            // Only 1 Gbit/s in common.
+            (0x0000, 0x0800, (0x0de0, 0x0200, 0)),
+        ] {
+            let mut f = phy(lpa, stat1000);
+            // SAFETY: register model.
+            let full = match unsafe { gphy::speed_down(&mut f, true) } {
+                Ok(Some(full)) => full,
+                _ => return TestResult::Fail("the link was not slowed down"),
+            };
+            if modes(&f) != slowed || f.phy_ocp(0xa400) & 0x0200 == 0 {
+                return TestResult::Fail("the link does not run at the slowest common mode");
+            }
+            // SAFETY: as above.
+            if unsafe { gphy::speed_up(&mut f, full) }.is_err()
+                || modes(&f) != (0x0de0, 0x0200, 0x0180)
+            {
+                return TestResult::Fail("the fast modes did not come back");
+            }
+        }
+        // No link: nothing to change.
+        let mut f = phy(0x01e0, 0);
+        f.set_phy_ocp(0xa402, 0x7949);
+        // SAFETY: as above.
+        if unsafe { gphy::speed_down(&mut f, true) } != Ok(None) || modes(&f).0 != 0x0de0 {
+            return TestResult::Fail("a PHY without a link was changed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_sleep_slows_the_link);
 
     fn smoke_r8169_ver51_tx_lpi() -> TestResult {
         // rtl_enable_tx_lpi (r8169_main.c:4924-4938): EEE_LED low 3 bits

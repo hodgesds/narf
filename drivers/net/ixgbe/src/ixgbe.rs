@@ -217,6 +217,8 @@ pub(crate) const REG_LINKS: u64 = 0x042A4;
 
 // CTRL_EXT bits.
 pub(crate) const CTRL_EXT_DRV_LOAD: u32 = 1 << 28;
+/// The PF's reset is done, for its VFs (`IXGBE_CTRL_EXT_PFRSTD`).
+const CTRL_EXT_PFRSTD: u32 = 0x0000_4000;
 pub(crate) const CTRL_EXT_NS_DIS: u32 = 1 << 16;
 
 // FCTRL bits.
@@ -1033,6 +1035,9 @@ pub struct Ixgbe {
     pub(crate) atr_sample_rate: AtomicU32,
     /// Armed WoL config, if `configure_wol` ran and was not disarmed.
     pub wol_armed: IrqSafeSpinLock<Option<wol::WolConfig>>,
+    /// The filters that a system sleep arms (`adapter->wol`): what ethtool
+    /// asked for last, the magic packet before that.
+    pub wol: IrqSafeSpinLock<wol::WolConfig>,
     /// Programmed EEE state, if `configure_eee` ran. Always `None`
     /// on the non-capable in-tree device ids (82599EB, X540,
     /// X550, X550EM_X): Linux marks none of them
@@ -1637,6 +1642,7 @@ impl Ixgbe {
             fdir_state: IrqSafeSpinLock::new(fdir::FdirState::default()),
             atr_sample_rate: AtomicU32::new(fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
+            wol: IrqSafeSpinLock::new(wol::WolConfig::default()),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(wol_board_cap),
             quiesced: IrqSafeSpinLock::new(false),
@@ -3052,6 +3058,39 @@ impl Ixgbe {
         Ok(())
     }
 
+    /// `ixgbe_wol_supported` for this port.
+    pub fn wol_supported(&self) -> bool {
+        let board = *self.wol_board_cap.lock();
+        wol::wol_allowed(self.did, self.subsystem_id, self.lan_id, board)
+    }
+
+    /// Linux `ixgbe_set_wol` and, for the E610, `ixgbe_set_wol_e610`: keep the
+    /// filters for the next system sleep. Returns whether the port may wake
+    /// the system with them.
+    pub fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        const EOPNOTSUPP: i32 = 95;
+        let mut cfg = wol::WolConfig::from_wolopts(wolopts).ok_or(EOPNOTSUPP)?;
+        if !self.wol_supported() {
+            return if wolopts == 0 {
+                Ok(false)
+            } else {
+                Err(EOPNOTSUPP)
+            };
+        }
+        if wol::is_e610(self.did) && wolopts & !crate::wake::WAKE_MAGIC != 0 {
+            // `ixgbe_set_wol_acpi`: these filters exclude the wake by APM and
+            // the magic packet with it.
+            cfg.magic = false;
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            bank.clear_bits(wol::REG_GRC_X550EM_A, wol::GRC_APME);
+            bank.write32(wol::REG_WUFC, 0);
+            bank.write32(wol::REG_WUC, wol::WUC_PME_EN);
+            bank.write32(wol::REG_WUFC, cfg.wufc_word());
+        }
+        *self.wol.lock() = cfg;
+        Ok(cfg.wufc_word() != 0)
+    }
+
     /// Whether this device is EEE-capable, exactly Linux's
     /// `ixgbe_set_eee_capable` switch (see `eee.rs`). False for
     /// every in-tree device id.
@@ -3175,10 +3214,12 @@ impl Ixgbe {
             ) {
                 return Err(IxgbeError::UnsupportedDevice);
             }
+            self.vfs_down();
             let mut bank = queues::MmioBank::new(&self.mmio);
             pm::suspend_plan(&mut bank, Some(cfg));
             *self.wol_armed.lock() = Some(cfg);
         } else {
+            self.vfs_down();
             let mut bank = queues::MmioBank::new(&self.mmio);
             pm::suspend_plan(&mut bank, None);
         }
@@ -3353,6 +3394,7 @@ impl Ixgbe {
         let vlan = self.vlan_filter.lock().clone();
         let dcb = self.dcb_cfg.lock().clone();
         let eee_enabled = self.eee_state.lock().as_ref().map(|s| s.enabled());
+        self.vfs_down();
         // 1. Mask interrupts, stop the receiver at the master
         // enable, and disable every TX/RX queue.
         {
@@ -3593,6 +3635,8 @@ impl Ixgbe {
         // SAFETY: identity-mapped MMIO.
         let links = unsafe { self.mmio.read32(REG_LINKS) };
         self.note_links(links);
+        // 11. The VFs, whose drivers reset themselves now.
+        self.vfs_up();
         crate::publish::publish_link(self.ifname(), ixgbe_link_sample(links));
         Ok(())
     }
@@ -3650,6 +3694,36 @@ impl Ixgbe {
         state.need_link_update = false;
         let msix = self.link_vector.load(Ordering::Acquire) != 0;
         link::arm_other_causes(&mut queues::MmioBank::new(&self.mmio), &info, &state, msix);
+    }
+
+    /// The VFs stop before a reset or a sleep. Nothing without SR-IOV.
+    fn vfs_down(&self) {
+        let num_vfs = usize::from(self.sriov_num_vfs());
+        if num_vfs != 0 {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            vmdq::vfs_down(&mut bank, &mut self.vf_table.lock(), num_vfs);
+        }
+    }
+
+    /// The VFs come back after a reset (Linux `ixgbe_up_complete`). Nothing
+    /// without SR-IOV.
+    fn vfs_up(&self) {
+        let num_vfs = usize::from(self.sriov_num_vfs());
+        if num_vfs != 0 {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            bank.set_bits(REG_CTRL_EXT, CTRL_EXT_PFRSTD);
+            vmdq::vfs_up(&mut bank, &self.vf_table.lock(), num_vfs);
+        }
+    }
+
+    /// The VFs' drivers look at the link after it changed (Linux
+    /// `ixgbe_watchdog_link_is_up` and `ixgbe_watchdog_link_is_down`).
+    fn vfs_link_changed(&self) {
+        let num_vfs = usize::from(self.sriov_num_vfs());
+        if num_vfs != 0 {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            vmdq::ping_vfs(&mut bank, &self.vf_table.lock(), num_vfs);
+        }
     }
 
     /// Record a reset path's LINKS read as the current link, for
@@ -3956,12 +4030,9 @@ impl Ixgbe {
 
 impl narf_power::device_pm::DevicePmOps for Ixgbe {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
-        // System suspend with no WoL arming: the `suspend` plan
-        // disarms the wake filters. Arming a configured WoL policy
-        // on system suspend is a follow-up (e1000's gap-6 shape);
-        // the runtime `suspend(Some(cfg))` path stays for callers
-        // that already hold a `WolConfig`.
-        self.suspend(None)
+        // `__ixgbe_shutdown`: with no filter the plan disarms the wake-up.
+        let cfg = *self.wol.lock();
+        self.suspend((cfg.wufc_word() != 0).then_some(cfg))
             .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)
     }
     fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -3999,6 +4070,7 @@ impl ipsec::IpsecPort for IxgbeIpsecPort {
 #[derive(Debug)]
 pub struct IxgbeMtuControl {
     controller: Arc<Ixgbe>,
+    wake: Option<crate::wake::WakeFunction>,
 }
 
 impl narf_net::iface::DeviceControl for IxgbeMtuControl {
@@ -4014,6 +4086,32 @@ impl narf_net::iface::DeviceControl for IxgbeMtuControl {
 /// EOPNOTSUPP, as it was with no `NicControl`: the trait's defaults,
 /// and the two defaults that would otherwise succeed.
 impl narf_net::nic::NicControl for IxgbeMtuControl {
+    /// Linux `ixgbe_get_wol`.
+    fn wol(&self) -> narf_net::nic::Result<narf_net::nic::WolInfo> {
+        let supported = if self.controller.wol_supported() {
+            wol::WAKE_MODES
+        } else {
+            0
+        };
+        let can_wake = self.wake.is_none_or(|function| function.can_wake());
+        Ok(narf_net::nic::WolInfo {
+            supported,
+            wolopts: if can_wake {
+                self.controller.wol.lock().wolopts() & supported
+            } else {
+                0
+            },
+            sopass: [0; 6],
+        })
+    }
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> narf_net::nic::Result<()> {
+        let wake = self.controller.set_wol(wol.wolopts)?;
+        if let Some(function) = &self.wake {
+            function.set(wake);
+        }
+        Ok(())
+    }
+
     /// Only the ESP offload bits toggle (`esp-hw-offload`,
     /// `esp-tx-csum-hw-offload`): the xfrm layer reads them per packet,
     /// so the device needs no reprogramming (Linux `ixgbe_set_features`
@@ -4583,10 +4681,20 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         narf_bus::BusAddr::Mmio(_) => alloc::string::String::new(),
     };
     narf_net::iface::set_driver_info(&name, "ixgbe", Some("0.1.0"), bus_info);
+    // `ixgbe_probe`: a port that can wake does so by the magic packet until
+    // ethtool says otherwise.
+    let wake = crate::wake::WakeFunction::new(cap, device);
+    let magic = if dev.wol_supported() {
+        crate::wake::WAKE_MAGIC
+    } else {
+        0
+    };
+    wake.set(dev.set_wol(magic).unwrap_or(false));
     narf_net::iface::set_device_control(
         &name,
         Arc::new(IxgbeMtuControl {
             controller: dev.clone(),
+            wake: Some(wake),
         }),
     );
     narf_net::iface::set_offloads(
@@ -4609,7 +4717,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     dev.init_ipsec_offload();
 
     // Device-PM registration (#793): system suspend fans out
-    // through `Ixgbe::suspend(None)` / `Ixgbe::resume` via the
+    // through `Ixgbe::suspend` / `Ixgbe::resume` via the
     // `DevicePmOps` impl above. The registry is idempotent on the
     // interface name; detach withdraws the entry. The suspend/resume
     // register plans are fixture-pinned in `ixgbe::pm` (`tests.rs`).
@@ -4794,6 +4902,7 @@ async fn ixgbe_link_task(device: Arc<Ixgbe>) {
                 device.ifname(),
                 link_sample(state.link_up, state.link_speed),
             );
+            device.vfs_link_changed();
         }
         if irq.reset_requested {
             narf_console::klog!("ixgbe {}: {}", device.ifname(), link::ECC_RESET_MSG);
@@ -4901,6 +5010,7 @@ async fn ixgbe_rx_pump(device: Arc<Ixgbe>, q: usize, observe_link: bool) {
             if sample != last_sample {
                 last_sample = sample;
                 crate::publish::publish_link(device.ifname(), sample);
+                device.vfs_link_changed();
             }
         }
         match device.rx_recv_frame_xfrm_on_queue(q) {

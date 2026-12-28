@@ -294,6 +294,9 @@ PME_Status bit 2), WUS at 0x05810 (RW1C, same bits + MNG 8),
 IP4AT at 0x05840 + 8*n (n = 0..3) and IP6AT at 0x05880 + 4*n.
 `Ixgbe::configure_wol` arms (clear status, program WUFC, set
 PME_En) and records the config; `wol_status` decodes WUS.
+ethtool reaches it through `Ixgbe::set_wol` (Linux `ixgbe_set_wol`, and
+`ixgbe_set_wol_e610` for the E610): it keeps the filters, and the system
+suspend arms them.
 Per-part rule (Linux `ixgbe_wol_supported`): 82599 by device and
 PCI subsystem ID — 0x10FB on the listed boards (560FLR, LOM SNAP6,
 SFP WOL0 and SFP 2OCP on function 0 only; SP 560FLR, SFP, RNDC,
@@ -301,7 +304,8 @@ ECNA DP, SFP 1OCP and the two LOM OEM boards on any function),
 0x1557 on the OCP1 board, 0x10F8 except the KX4/KR mezzanine, and
 every 0x10F7; X540/X550/X550EM_x only when the board record
 permits (Linux EEPROM-cap rule — see §13g). A port allowed to wake
-keeps its current AUTOC link mode across resets (§13m). Nothing arms by default: without a permitting record,
+keeps its current AUTOC link mode across resets (§13m). Such a port starts
+with the magic packet, as `ixgbe_probe` leaves it. Without a permitting record,
 X540+ stays unarmed, and X550's LOM/board gating IS the record.
 IPAV is programmed (§13h): the datasheet
 prints its address as 0x5838 (leading zero dropped in
@@ -911,18 +915,13 @@ rejection and the mask-then-compare order (so 0x14 masks to
 0x4 and permits). The default record permits nothing;
 `configure_wol` and `suspend` gate on `wol_allowed`, and the
 ethtool snapshot's `wol_supported` reflects the gated verdict.
-Setting a record arms nothing by itself. One deliberate
-difference from Linux: Linux arms magic-packet-only by default
-at probe when `wol_enabled` (`adapter->wol = IXGBE_WUFC_MAG`
-at `:11916-11917`); NARF arms only on an explicit
-`configure_wol` / suspend-with-config call — no probe-time
-default arming.
+Probe fills the record from EEPROM word 0x2c and, when the port may
+wake, keeps magic-packet-only for the system suspend
+(`adapter->wol = IXGBE_WUFC_MAG` at `:11916-11917`). Setting a record
+later arms nothing by itself. The rule covers X550EM_A and the E610.
 
-Remainders: X540/X550 datasheet re-grounding (this section is
-Linux-only); an EEPROM word-0x2c reader via the existing EERD
-helper so the record can one day come from hardware instead of
-board configuration; X550EM_A / E610 DIDs (same Linux rule
-applies when they land). The 82599 per-subsystem-ID table is
+Remainder: X540/X550 datasheet re-grounding (this section is
+Linux-only). The 82599 per-subsystem-ID table is
 ported (§12); a port it allows to wake sets `MacInfo::wol_enabled`,
 which keeps the link mode across resets as Linux's
 `hw->wol_enabled` does.
@@ -1032,6 +1031,13 @@ Director, IPsec and MSI-X routing come back from the recorded
 state, and the link task redoes the SFP+ / AUTOC / PHY setup.
 The link task and the RX pump's link sampling keep off the
 registers while the device sleeps.
+
+VFs stop before the sleep and before every reset (`vmdq::vfs_down`:
+no VF is clear to send, VFRE / VFTE go off, each driver gets
+`PF_CONTROL_MSG`). Afterwards CTRL_EXT.PFRSTD is set and each driver
+is told again (`vmdq::vfs_up`); it answers with RESET, which programs
+its pool and address from the VF table. A link change tells them too.
+The PCI layer restores the SR-IOV capability (`pci_state`).
 
 Deliberate differences from Linux, each documented so the
 maintainer can overrule:

@@ -40,7 +40,8 @@ const DENIED: [(&str, &str, &str); 3] = [
     ("Hewlett-Packard", "1972", "95.33"),
 ];
 
-fn text(bytes: &[u8]) -> String {
+/// A string of the firmware, without the padding.
+pub(crate) fn text(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).trim().into()
 }

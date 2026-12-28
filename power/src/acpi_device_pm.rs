@@ -111,6 +111,17 @@ pub trait AcpiFirmware: Send + Sync {
     fn evaluate(&self, path: &str) -> Result<Option<Value>, ()>;
     /// Run method `path` with `args`: `Ok(false)` for `AE_NOT_FOUND`.
     fn execute(&self, path: &str, args: &[Value]) -> Result<bool, ()>;
+    /// `acpi_evaluate_dsm(device, guid, revision, function, NULL)`; `None`
+    /// without the method, or when it fails.
+    fn evaluate_dsm(
+        &self,
+        _device: &str,
+        _guid: [u8; 16],
+        _revision: u64,
+        _function: u64,
+    ) -> Option<Value> {
+        None
+    }
     /// `PowerResource(…, SystemLevel, ResourceOrder)` of `path`; `None`
     /// when `path` is not a power resource.
     fn power_resource(&self, path: &str) -> Option<(u8, u16)>;
@@ -161,6 +172,17 @@ impl AcpiFirmware for Firmware {
         narf_aml::eval::strict::evaluate_method(path, args)
             .map(|_| true)
             .map_err(|_| ())
+    }
+    fn evaluate_dsm(
+        &self,
+        device: &str,
+        guid: [u8; 16],
+        revision: u64,
+        function: u64,
+    ) -> Option<Value> {
+        narf_aml::find_node(&alloc::format!("{device}._DSM"))?;
+        let none = Value::Package(narf_aml::shared_vec());
+        narf_aml::eval::evaluate_dsm(device, guid, revision, function, none).ok()
     }
     fn power_resource(&self, path: &str) -> Option<(u8, u16)> {
         narf_aml::power_resource_info(path)

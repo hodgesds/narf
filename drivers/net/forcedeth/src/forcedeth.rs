@@ -1526,10 +1526,10 @@ impl ForcedethNic {
     /// The WoL program runs after the path stop, so on the live path
     /// (PHY left powered) it re-arms RX with the wake filter — the
     /// stop is a drain, not a final state — while TX stays stopped.
-    /// Idempotent: a second suspend is a no-op success. The PCI PME
-    /// enable is the platform power layer's job
-    /// (`narf_bus::pci_pme`); this programs only the device-side
-    /// wake filtering.
+    /// Idempotent: a second suspend is a no-op success. The bus layer
+    /// arms PME, as [`crate::wake::WolControl`] marked the function as
+    /// one that may wake; this programs only the device-side wake
+    /// filtering.
     pub fn suspend(&self) -> Result<(), NicError> {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -1888,6 +1888,16 @@ impl ForcedethNic {
     }
 }
 
+impl crate::wake::WakeOnLan for ForcedethNic {
+    fn wol(&self) -> (u32, u32) {
+        self.get_wol()
+    }
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        self.set_wol(wolopts);
+        Ok(self.wol_enabled.load(Ordering::Acquire))
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for ForcedethNic {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         self.suspend()
@@ -2001,6 +2011,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // withdraw the entry from yet — the CONTROLLER slot is never
     // drained either, so the entry lives as long as the device does.
     narf_power::device_pm::register_device_pm_ops(nic.ifname(), nic.clone());
+
+    // `nv_probe`: Wake-on-LAN is off until ethtool asks for it.
+    let function = crate::wake::WakeFunction::new(cap, device);
+    function.set(false);
+    let _ = narf_net::iface::set_device_control(
+        nic.ifname(),
+        Arc::new(crate::wake::WolControl::new(nic.clone(), Some(function))),
+    );
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {
@@ -3308,4 +3326,36 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/forcedeth", smoke_forcedeth_resume_from_d3);
+
+    /// `nv_set_wol` arms the magic packet, a sleep keeps it armed with the
+    /// receiver on, and `nv_get_wol` reads it back.
+    fn smoke_forcedeth_ethtool_wol() -> TestResult {
+        use crate::wake::{WakeOnLan, WAKE_MAGIC};
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        if WakeOnLan::wol(device) != (WAKE_MAGIC, 0) {
+            return TestResult::Fail("Wake-on-LAN is not off at first");
+        }
+        if WakeOnLan::set_wol(device, WAKE_MAGIC) != Ok(true)
+            || WakeOnLan::wol(device) != (WAKE_MAGIC, WAKE_MAGIC)
+        {
+            return TestResult::Fail("ethtool did not arm the magic packet");
+        }
+        if device.suspend().is_err() {
+            return TestResult::Fail("forcedeth suspend failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let read = |reg| unsafe { device.mmio.read32(reg) };
+        if read(crate::wol::REG_WAKEUP_FLAGS) != 0x1111 || read(REG_RCV_CTL) & RCV_CTL_START == 0 {
+            return TestResult::Fail("the sleep left the magic packet unarmed");
+        }
+        if device.resume().is_err() || WakeOnLan::set_wol(device, 0) != Ok(false) {
+            return TestResult::Fail("ethtool did not turn Wake-on-LAN off");
+        }
+        if read(crate::wol::REG_WAKEUP_FLAGS) != 0 {
+            return TestResult::Fail("the wake flags stayed set");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/forcedeth", smoke_forcedeth_ethtool_wol);
 }

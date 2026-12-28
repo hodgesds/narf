@@ -2133,6 +2133,8 @@ dependencies = [
 name = "narf-drivers-net-core"
 version = "7.0.0"
 dependencies = [
+ "narf-bus",
+ "narf-capabilities",
  "narf-io",
  "narf-ipc",
  "narf-lib",
@@ -2599,6 +2601,7 @@ version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
+ "narf-boot",
  "narf-bus",
  "narf-capabilities",
  "narf-console",

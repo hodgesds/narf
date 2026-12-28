@@ -67,6 +67,7 @@
 //!   never arms X550 WoL on its own.
 //!
 use super::queues::RegBank;
+use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_UCAST};
 
 /// Wake-up registers (datasheet §8.2.3.24).
 pub const REG_WUC: u64 = 0x05800;
@@ -184,6 +185,41 @@ impl WolConfig {
         bank.write32(REG_WUS, 0xFFFF_FFFF);
     }
 }
+
+/// The `WAKE_*` modes of `ixgbe_get_wol`: no link change, no ARP.
+pub const WAKE_MODES: u32 = WAKE_UCAST | WAKE_MCAST | WAKE_BCAST | WAKE_MAGIC;
+
+impl WolConfig {
+    /// The filters of ethtool's `wolopts` (`ixgbe_set_wol`). `None` for a mode
+    /// that this family does not have.
+    pub const fn from_wolopts(wolopts: u32) -> Option<Self> {
+        if wolopts & !WAKE_MODES != 0 {
+            return None;
+        }
+        Some(Self {
+            link_change: false,
+            magic: wolopts & WAKE_MAGIC != 0,
+            exact: wolopts & WAKE_UCAST != 0,
+            multicast: wolopts & WAKE_MCAST != 0,
+            broadcast: wolopts & WAKE_BCAST != 0,
+            arp: false,
+            ipv4: false,
+            ipv6: false,
+        })
+    }
+
+    /// What `ixgbe_get_wol` reports for these filters.
+    pub const fn wolopts(&self) -> u32 {
+        (if self.magic { WAKE_MAGIC } else { 0 })
+            | (if self.exact { WAKE_UCAST } else { 0 })
+            | (if self.multicast { WAKE_MCAST } else { 0 })
+            | (if self.broadcast { WAKE_BCAST } else { 0 })
+    }
+}
+
+/// `IXGBE_GRC_X550EM_a`, and the APM enable from the EEPROM in it.
+pub const REG_GRC_X550EM_A: u64 = 0x15F64;
+pub const GRC_APME: u32 = 1 << 1;
 
 /// Decode a WUS word into the filters that fired.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -321,11 +357,21 @@ impl WolBoardCap {
 }
 
 /// X540-and-newer parts in this driver's match table (mac.type >=
-/// ixgbe_mac_X540 in Linux's enum, ixgbe_type.h:3218-3220).
+/// ixgbe_mac_X540 in Linux's enum).
 pub fn is_x540_or_newer(device_id: u16) -> bool {
     super::link::mac_kind(device_id) == super::link::MacKind::X540
-        || device_id == super::IXGBE_DEV_X550
-        || device_id == super::IXGBE_DEV_X550EM_X
+        || super::BUILTIN_ONLY_DEV_IDS.contains(&device_id)
+}
+
+/// `ixgbe_mac_e610`.
+pub const fn is_e610(device_id: u16) -> bool {
+    matches!(
+        device_id,
+        super::IXGBE_DEV_E610_BACKPLANE
+            | super::IXGBE_DEV_E610_SFP
+            | super::IXGBE_DEV_E610_10G_T
+            | super::IXGBE_DEV_E610_2_5G_T
+    )
 }
 
 /// Linux `ixgbe_wol_supported`: X540-and-newer when the board

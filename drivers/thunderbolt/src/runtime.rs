@@ -9,6 +9,7 @@ use super::{
     nhi::{reset_host_router, HostReset, Nhi, OwnedRegs},
     ring::{Error, IoOp, Ring},
 };
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -103,9 +104,9 @@ pub(crate) fn start() -> narf_init::InitResult {
         },
     );
     // Join the device-PM fan-out with the state-checked handlers in
-    // `pm.rs`: system sleep is refused only while tunnels are live
-    // or a fault left path writes unrolled-back — an idle or stopped
-    // CM never vetoes suspend (#1028).
+    // `pm.rs`: system sleep is refused only when a fault left path
+    // writes unrolled-back — an idle or stopped CM never vetoes
+    // suspend (#1028), and live tunnels come up again on resume.
     super::pm::register();
     narf_power::system_pm::register_async_system_pm(
         super::pm::PM_NAME,
@@ -114,6 +115,7 @@ pub(crate) fn start() -> narf_init::InitResult {
     for (domain, pending) in native {
         // The registration acts for this function, so the PCI bus puts it
         // into D3 in a system sleep.
+        super::firmware::retain_host(pending.device);
         narf_power::device_pm::device_pm_add_device(super::pm::PM_NAME, pending.device.addr);
         // `nhi_probe` ends with `device_wakeup_enable`. The function may
         // have no wakeup, which is no fault there either.
@@ -125,104 +127,107 @@ pub(crate) fn start() -> narf_init::InitResult {
         // PCIe/USB/DP devices bind in their own families, and
         // tbnet payload staging labels DRIVER_0 at its own seam.
         narf_scheduler::spawn_in_domain(
-            async move {
-                // Dropped last, when the controller has been shut down.
-                let _attached = attached;
-                let Pending { device, cap, nhi } = pending;
-                let Ok(dma) = narf_bus::dma::configure_masked(&device, u64::MAX) else {
-                    return;
-                };
-                // SAFETY: probe owns this PCI function; platform granted native CM.
-                let mut ring = match unsafe {
-                    Ring::new_for(dma, nhi.bar0, nhi.hop_count, device.id.vendor == 0x8086)
-                } {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = writeln!(
-                            narf_console::Writer,
-                            "usb4: domain {domain} ring allocation: {e:?}"
-                        );
+            super::sleep::run(
+                domain as u32,
+                Box::pin(async move {
+                    // Dropped last, when the controller has been shut down.
+                    let _attached = attached;
+                    let Pending { device, cap, nhi } = pending;
+                    let Ok(dma) = narf_bus::dma::configure_masked(&device, u64::MAX) else {
                         return;
-                    }
-                };
-                ring.bind_authority(cap);
-                // Native-CM controllers only: firmware-managed fabrics were
-                // stood down above and are never reset or started.
-                let started =
-                    bring_up(&mut Controller::new(&mut ring, &device, &cap, nhi.bar0)).await;
-                let msix = matches!(started, Ok(Started { irq: Ok(()), .. }));
-                match started {
-                    Ok(started) => {
-                        match started.reset {
-                            HostReset::Done => {
-                                let _ = writeln!(
-                                    narf_console::Writer,
-                                    "usb4: domain {domain} host router reset successful"
-                                );
-                            }
-                            HostReset::Timeout => {
-                                let _ = writeln!(
-                                    narf_console::Writer,
-                                    "usb4: domain {domain} timeout resetting host router"
-                                );
-                            }
-                            HostReset::NotSupported | HostReset::Failed(_) => {}
-                        }
-                        if let Err(e) = started.irq {
+                    };
+                    // SAFETY: probe owns this PCI function; platform granted native CM.
+                    let mut ring = match unsafe {
+                        Ring::new_for(dma, nhi.bar0, nhi.hop_count, device.id.vendor == 0x8086)
+                    } {
+                        Ok(r) => r,
+                        Err(e) => {
                             let _ = writeln!(
+                                narf_console::Writer,
+                                "usb4: domain {domain} ring allocation: {e:?}"
+                            );
+                            return;
+                        }
+                    };
+                    ring.bind_authority(cap);
+                    // Native-CM controllers only: firmware-managed fabrics were
+                    // stood down above and are never reset or started.
+                    let started =
+                        bring_up(&mut Controller::new(&mut ring, &device, &cap, nhi.bar0)).await;
+                    let msix = matches!(started, Ok(Started { irq: Ok(()), .. }));
+                    match started {
+                        Ok(started) => {
+                            match started.reset {
+                                HostReset::Done => {
+                                    let _ = writeln!(
+                                        narf_console::Writer,
+                                        "usb4: domain {domain} host router reset successful"
+                                    );
+                                }
+                                HostReset::Timeout => {
+                                    let _ = writeln!(
+                                        narf_console::Writer,
+                                        "usb4: domain {domain} timeout resetting host router"
+                                    );
+                                }
+                                HostReset::NotSupported | HostReset::Failed(_) => {}
+                            }
+                            if let Err(e) = started.irq {
+                                let _ = writeln!(
                             narf_console::Writer,
                             "usb4: domain {domain} MSI-X unavailable ({e:?}), using timed polling"
                         );
+                            }
+                        }
+                        Err(StartError::OldRingsRunning) => {
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "usb4: domain {domain} did not stop its old rings"
+                            );
+                            return;
+                        }
+                        Err(StartError::Quarantined) => {
+                            // Bus mastering could not be revoked: keep the DMA
+                            // memory (and the IRQ route) owned forever.
+                            core::mem::forget(ring);
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "usb4: domain {domain} bring-up failed; DMA quarantined"
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = writeln!(
+                                narf_console::Writer,
+                                "usb4: domain {domain} bring-up failed: {e:?}"
+                            );
+                            return;
                         }
                     }
-                    Err(StartError::OldRingsRunning) => {
-                        let _ = writeln!(
-                            narf_console::Writer,
-                            "usb4: domain {domain} did not stop its old rings"
-                        );
-                        return;
+                    let mut ctl = Control::new(ring);
+                    let mut recovery = ResumeHardware {
+                        device: &device,
+                        cap: &cap,
+                        bar: nhi.bar0,
+                    };
+                    let result =
+                        super::topology::run(domain as u32, control, &mut ctl, &mut recovery).await;
+                    // Stop interrupt generation even if subsequent capability-checked
+                    // PCI bus-master revocation fails and DMA must stay quarantined;
+                    // revoke bus mastering before dropping DMA memory on every exit.
+                    let disabled = shut_down(
+                        &mut Controller::new(&mut ctl.ring, &device, &cap, nhi.bar0),
+                        msix,
+                    );
+                    if !disabled {
+                        core::mem::forget(ctl);
                     }
-                    Err(StartError::Quarantined) => {
-                        // Bus mastering could not be revoked: keep the DMA
-                        // memory (and the IRQ route) owned forever.
-                        core::mem::forget(ring);
-                        let _ = writeln!(
-                            narf_console::Writer,
-                            "usb4: domain {domain} bring-up failed; DMA quarantined"
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = writeln!(
-                            narf_console::Writer,
-                            "usb4: domain {domain} bring-up failed: {e:?}"
-                        );
-                        return;
-                    }
-                }
-                let mut ctl = Control::new(ring);
-                let mut recovery = ResumeHardware {
-                    device: &device,
-                    cap: &cap,
-                    bar: nhi.bar0,
-                };
-                let result =
-                    super::topology::run(domain as u32, control, &mut ctl, &mut recovery).await;
-                // Stop interrupt generation even if subsequent capability-checked
-                // PCI bus-master revocation fails and DMA must stay quarantined;
-                // revoke bus mastering before dropping DMA memory on every exit.
-                let disabled = shut_down(
-                    &mut Controller::new(&mut ctl.ring, &device, &cap, nhi.bar0),
-                    msix,
-                );
-                if !disabled {
-                    core::mem::forget(ctl);
-                }
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "usb4: domain {domain} stopped: {result:?}"
-                );
-            },
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "usb4: domain {domain} stopped: {result:?}"
+                    );
+                }),
+            ),
             narf_lib::id::DomainId::HOST,
         );
     }
