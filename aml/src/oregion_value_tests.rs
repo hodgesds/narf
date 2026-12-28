@@ -117,8 +117,8 @@ fn actual_field_value_and_method_preserve_type() -> TestResult {
     let unaligned = read_field_value("\\UNAL");
     narf_memory::frame::free_frame(frame);
     if parsed.is_err()
-        || wide != Ok(Value::Buffer(bytes[..16].to_vec()))
-        || method != Ok(Value::Buffer(bytes[..16].to_vec()))
+        || wide != Ok(Value::Buffer(crate::shared::shared_bytes(&bytes[..16])))
+        || method != Ok(Value::Buffer(crate::shared::shared_bytes(&bytes[..16])))
     {
         return TestResult::Fail("typed wide Field or method return");
     }

@@ -116,6 +116,9 @@ impl SharedString {
     /// An ordinary `String` copy, for a caller that owns the
     /// result in its own domain. Allocates in the caller's
     /// domain; the shared original is untouched.
+    // Inherent on purpose: callers in every domain convert without
+    // importing `ToString` (or paying Display formatting) in no_std.
+    #[allow(clippy::inherent_to_string_shadow_display)]
     pub fn to_string(&self) -> String {
         String::from(self.as_str())
     }

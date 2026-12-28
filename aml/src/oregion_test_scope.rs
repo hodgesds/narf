@@ -26,16 +26,28 @@ pub(crate) struct TestRegions {
 impl TestRegions {
     pub(crate) fn capture() -> Self {
         Self {
-            regions: core::mem::take(&mut *super::REGIONS.lock()),
-            fields: core::mem::take(&mut *super::FIELDS.lock()),
-            deferred: core::mem::take(&mut *super::DEFERRED_REGIONS.lock()),
-            connections: core::mem::take(&mut *super::FIELD_CONNECTIONS.lock()),
+            regions: core::mem::replace(&mut *super::REGIONS.lock(), crate::shared::shared_vec()),
+            fields: core::mem::replace(&mut *super::FIELDS.lock(), crate::shared::shared_vec()),
+            deferred: core::mem::replace(
+                &mut *super::DEFERRED_REGIONS.lock(),
+                crate::shared::shared_vec(),
+            ),
+            connections: core::mem::replace(
+                &mut *super::FIELD_CONNECTIONS.lock(),
+                crate::shared::shared_vec(),
+            ),
             gpio_handler: super::GPIO_REGION_HANDLER.lock().take(),
-            attribs: core::mem::take(&mut *super::FIELD_ATTRIBS.lock()),
+            attribs: core::mem::replace(
+                &mut *super::FIELD_ATTRIBS.lock(),
+                crate::shared::shared_vec(),
+            ),
             smbus_handler: super::SMBUS_REGION_HANDLER.lock().take(),
             ipmi_handler: super::IPMI_REGION_HANDLER.lock().take(),
             pcc_handler: super::PCC_REGION_HANDLER.lock().take(),
-            pcc_buffers: core::mem::take(&mut *super::PCC_BUFFERS.lock()),
+            pcc_buffers: core::mem::replace(
+                &mut *super::PCC_BUFFERS.lock(),
+                crate::shared::shared_vec(),
+            ),
         }
     }
 }
