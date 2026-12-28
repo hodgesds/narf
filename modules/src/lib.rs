@@ -107,7 +107,6 @@ pub mod kabi_pci_firmware;
 pub mod kabi_pci_firmware_abi;
 pub mod kabi_platform;
 pub mod kabi_ptp;
-pub mod kabi_relocator;
 pub mod kabi_sound;
 pub mod lifecycle;
 pub mod loader;
