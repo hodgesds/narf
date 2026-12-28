@@ -296,6 +296,54 @@ fn smoke_usb3_lpm_behind_a_hub() -> TestResult {
 }
 kernel_test_in!("drivers/usb/usb3-lpm", smoke_usb3_lpm_behind_a_hub);
 
+/// `usb_port_shutdown`: U1 and U2 go off at the port and in the device, those far
+/// from the root hub first, and nothing turns them on again.
+fn smoke_usb3_lpm_goes_off_at_shutdown() -> TestResult {
+    let links = Model::new(None);
+    let mut near = usbdev::__spec_for_test(spec(SLOT, 0, "5"));
+    near.usb3_lpm = Some(on_root(LpmHost::Intel));
+    start(&links, &near);
+    links.took();
+    block_on_spin(turn_off(&links, &near));
+    let feature = |feature| Did::Request(SLOT, (0x00, 1, feature, 0), Vec::new());
+    if links.took()
+        != [
+            Did::Root(5, LowState::U1, 0),
+            Did::MaxExit(SLOT, 503),
+            Did::Root(5, LowState::U2, 0),
+            Did::MaxExit(SLOT, 0),
+            feature(48),
+            feature(49),
+        ]
+    {
+        return TestResult::Fail("U1 and U2 do not go off as in Linux");
+    }
+    block_on_spin(set_up(&links, &near, false));
+    if !links.took().is_empty() {
+        return TestResult::Fail("U1 and U2 came back");
+    }
+    let mut far = usbdev::__spec_for_test(spec(SLOT + 1, 3, "5.3"));
+    far.usb3_lpm = Some(on_root(LpmHost::Intel));
+    let mut suspended = usbdev::__spec_for_test(spec(SLOT + 2, 4, "5.4"));
+    suspended.usb3_lpm = Some(on_root(LpmHost::Intel));
+    let plain = usbdev::__spec_for_test(spec(SLOT + 3, 2, "5.2"));
+    let all: Vec<_> = [near, far, suspended, plain]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let slots = |controller| -> Vec<u8> {
+        usb_port::children_to_shut_down(all.clone(), controller, &[SLOT + 2])
+            .iter()
+            .map(|dev| dev.slot)
+            .collect()
+    };
+    if slots(CONTROLLER) != [SLOT + 1, SLOT] || !slots(CONTROLLER + 1).is_empty() {
+        return TestResult::Fail("other devices, or in another order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/usb3-lpm", smoke_usb3_lpm_goes_off_at_shutdown);
+
 fn smoke_usb3_lpm_files() -> TestResult {
     const PCI: &str = "devices/pci0000:c7/0000:c7:00.3";
     let mut dev = usbdev::__spec_for_test(spec(SLOT, 0, "5"));
