@@ -564,25 +564,34 @@ pub static AER_NONFATAL_COUNT: core::sync::atomic::AtomicU64 =
 pub static AER_CORRECTABLE_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// AER ISR — runs in IRQ context. Reads Root Error Status from
-/// every root port that carries an AER cap, increments the
-/// correctable / non-fatal / fatal counters, and clears the
-/// status bits via W1C.
+/// Reads Root Error Status from every root port that carries an
+/// AER cap, increments the correctable / non-fatal / fatal
+/// counters, clears the status bits via W1C, and then drives
+/// recovery of what failed. Linux `aer_isr`, the threaded half:
+/// recovery calls drivers and trains links, so the interrupt
+/// (`pcie_port::port_isr`) leaves all of it to a worker.
 ///
 /// The full per-bridge state walk is deliberately stateless +
 /// global: there's no persistent registry of root-port AER
-/// blocks today, so the ISR re-walks the bus device list each
-/// fire. Acceptable because AER fires rarely (errors are by
+/// blocks today, so this re-walks the bus device list each
+/// time. Acceptable because AER fires rarely (errors are by
 /// definition exceptional).
 ///
 /// Per-port aggregation: each root port returns its decoded
 /// [`RootErrorStatus`] snapshot plus the Error Source ID (BDF of
 /// the offending downstream device). Caller routes recovery via
 /// [`crate::pcie_recovery::do_recovery`] using this aggregation.
-pub fn aer_isr() {
+///
+/// Not for an interrupt handler. The caller holds
+/// `pcie_port::PORT_SERVICE_WORK`.
+pub fn service_root_ports() {
     use crate::devices;
     use core::sync::atomic::Ordering;
-    for d in devices().iter() {
+    let devices = devices();
+    // Each status is cleared before anything is recovered, so an error
+    // meanwhile raises the interrupt again.
+    let mut failed = alloc::vec::Vec::new();
+    for d in devices.iter() {
         let cfg_phys = match d.kind {
             crate::BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
             _ => continue,
@@ -644,9 +653,7 @@ pub fn aer_isr() {
             // then drive recovery (#1844): Error Source ID names
             // the offending function; do_recovery broadcasts to its
             // registered ErrorCallback (igc today), with link
-            // retrain on this root port as the reset arm. Inline in
-            // IRQ context, like hotplug_isr's dispatch; threaded
-            // deferral (Linux aer_isr_one_error) is the remainder.
+            // retrain on this root port as the reset arm.
             let fatal = sts & root_sts::FIRST_UNCORRECTABLE_FATAL != 0;
             if fatal {
                 AER_FATAL_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -659,24 +666,8 @@ pub fn aer_isr() {
                     (cfg_phys + aer + regs::ERROR_SOURCE_IDENTIFICATION as u64) as *const u32,
                 )
             };
-            // Threaded deferral (#1844, Linux
-            // `aer_isr_one_error` runs in a thread): latch
-            // the event and let the recovery worker drive
-            // `do_recovery` outside IRQ context. Inline
-            // fallback when the queue is full.
-            if !enqueue_recovery(
-                d.addr,
-                cfg_phys,
-                decode_error_source_ids(source_id).uncorrectable,
-                fatal,
-            ) {
-                drive_recovery(
-                    d,
-                    cfg_phys,
-                    decode_error_source_ids(source_id).uncorrectable,
-                    fatal,
-                );
-            }
+            let source = decode_error_source_ids(source_id).uncorrectable;
+            failed.push((d, cfg_phys, source, fatal));
         }
         crate::pcie_aer_stats::record_rootport(d.addr, sts);
         // Clear the consumed status bits (W1C).
@@ -689,6 +680,9 @@ pub fn aer_isr() {
                 );
             }
         }
+    }
+    for (root, cfg_phys, source_id, fatal) in failed {
+        drive_recovery(root, cfg_phys, source_id, fatal);
     }
 }
 
@@ -740,7 +734,7 @@ pub unsafe fn collect_events() -> alloc::vec::Vec<AerEvent> {
             Some(o) => o as u64,
             None => continue,
         };
-        // As in `aer_isr`: every access below goes through the mapped
+        // As in `service_root_ports`: every access below goes through the mapped
         // ECAM window, not the raw physical address.
         let cfg_phys = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
         // SAFETY: AER block is 0x40 bytes inside the same page.
@@ -989,7 +983,7 @@ pub unsafe fn retrain_link_live(
     )
 }
 
-/// Recovery outcomes driven from `aer_isr` (#1844), by result.
+/// Recovery outcomes driven from `service_root_ports` (#1844), by result.
 pub static AER_RECOVERY_RECOVERED_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 pub static AER_RECOVERY_NO_DRIVER_COUNT: core::sync::atomic::AtomicU64 =
@@ -1069,7 +1063,7 @@ pub const fn source_id_to_addr(segment: u16, source_id: u16) -> crate::BusAddr {
 }
 
 /// Correctable-error statuses cleared on source functions
-/// by `aer_isr` (#1844).
+/// by `service_root_ports` (#1844).
 pub static AER_CE_CLEARED_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
@@ -1106,51 +1100,6 @@ fn clear_correctable_status(source: crate::BusAddr) {
 /// The subtree is the source function plus every other
 /// callback-registered function downstream of the root port
 /// (#1844, `pcie_recovery::recovery_subtree`).
-/// Deferred AER recovery queue (#1844): (root addr, cfg,
-/// source id, fatal). Bounded; overflow falls back inline.
-static RECOVERY_QUEUE: narf_lib::sync::IrqSafeSpinLock<
-    narf_lib::tcb_arena::TcbVec<(crate::BusAddr, u64, u16, bool)>,
-> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
-static RECOVERY_WORKER_RUNNING: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-/// Events driven by the deferred worker (diagnostic).
-pub static AER_DEFERRED_RECOVERY_COUNT: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-
-fn enqueue_recovery(root: crate::BusAddr, cfg_phys: u64, source_id: u16, fatal: bool) -> bool {
-    {
-        let mut queue = RECOVERY_QUEUE.lock();
-        if queue.len() >= 16 {
-            return false;
-        }
-        queue.push((root, cfg_phys, source_id, fatal));
-    }
-    if !RECOVERY_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        narf_scheduler::spawn(async move {
-            loop {
-                let next = {
-                    let mut queue = RECOVERY_QUEUE.lock();
-                    if queue.is_empty() {
-                        RECOVERY_WORKER_RUNNING.store(false, core::sync::atomic::Ordering::Release);
-                        None
-                    } else {
-                        Some(queue.remove(0))
-                    }
-                };
-                let Some((addr, cfg, source, fatal)) = next else {
-                    break;
-                };
-                if let Some(root) = crate::devices().into_iter().find(|d| d.addr == addr) {
-                    let _work = crate::pcie_port::PORT_SERVICE_WORK.lock().await;
-                    drive_recovery(&root, cfg, source, fatal);
-                    AER_DEFERRED_RECOVERY_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                }
-            }
-        });
-    }
-    true
-}
-
 fn drive_recovery(root: &crate::BusDevice, cfg_phys: u64, source_id: u16, fatal: bool) {
     use crate::pcie_recovery::{
         do_recovery, PciChannelState, PciErrSeverity, RecoveryOutcome, ResetResult,
@@ -1179,7 +1128,7 @@ fn drive_recovery(root: &crate::BusDevice, cfg_phys: u64, source_id: u16, fatal:
     } else {
         (PciErrSeverity::NonFatal, PciChannelState::Normal)
     };
-    // SAFETY: cfg_phys is the mapped ECAM window aer_isr validated.
+    // SAFETY: cfg_phys is the mapped ECAM window `service_root_ports` validated.
     let pcie_off = unsafe { crate::hotplug::find_pcie_cap_offset(cfg_phys) };
     let source_addr = source_id_to_addr(segment, source_id);
     let outcome = do_recovery(&subtree, severity, state, &mut || {
