@@ -14555,7 +14555,7 @@ impl SocketFile {
     fn inet6_local_device(&self, ip: &[u8; 16], oif: u32) -> Option<u32> {
         if *ip == IN6ADDR_LOOPBACK {
             let on_lo = oif == 0 || oif == sockopt::LOOPBACK_IFINDEX;
-            return (on_lo && narf_net::ipv6::addrs::is_loopback_in(ns, ip))
+            return (on_lo && narf_net::ipv6::addrs::is_loopback_in(self.net_ns_id(), ip))
                 .then_some(sockopt::LOOPBACK_IFINDEX);
         }
         narf_net::ipv6::addrs::snapshot_in(self.net_ns_id())
