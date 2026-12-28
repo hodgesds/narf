@@ -1849,6 +1849,10 @@ impl FsInstance for IdmappedFs {
         self.inner.fs_type()
     }
 
+    fn finds_by_handle(&self) -> bool {
+        self.inner.finds_by_handle()
+    }
+
     fn magic(&self) -> u64 {
         self.inner.magic()
     }

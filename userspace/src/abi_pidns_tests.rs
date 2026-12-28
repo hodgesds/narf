@@ -2189,7 +2189,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         // open_by_handle_at gives back an fd naming the same namespace.
         let reopened = match call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, handle.as_ptr() as u64, 0),
+            a2(fd as u64, handle.as_ptr() as u64, 0),
         ) {
             Some(f) if f >= 0 => f as u64,
             _ => return Err("open_by_handle_at should reopen an nsfs handle"),
@@ -2210,7 +2210,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[16..20].copy_from_slice(&ns_type::NET.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle whose type contradicts its id must be -ESTALE");
@@ -2220,7 +2220,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[20..24].copy_from_slice(&0xdead_beefu32.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle whose inode contradicts its id must be -ESTALE");
@@ -2230,7 +2230,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[20..24].copy_from_slice(&0u32.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle with a type but no inode must be -ESTALE");
@@ -2240,7 +2240,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[8..16].copy_from_slice(&u64::MAX.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle naming no namespace must be -ESTALE");
