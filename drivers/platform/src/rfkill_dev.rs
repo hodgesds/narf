@@ -15,14 +15,15 @@
 //!   open queue.
 //! - `read` returns one `struct rfkill_event_ext` (`idx`, `type`, `op`,
 //!   `soft`, `hard`, `hard_block_reasons`, 9 bytes), truncated to the
-//!   caller's count and to `RFKILL_IOCTL_MAX_SIZE`. It blocks on an empty
+//!   caller's count and to `RFKILL_IOCTL_MAX_SIZE`, which is 8 bytes (no
+//!   `hard_block_reasons`) until a program sets it. It blocks on an empty
 //!   queue; `O_NONBLOCK` gets `EAGAIN`.
 //! - `write` takes an event of at least 7 bytes. `RFKILL_OP_CHANGE` sets the
 //!   soft block of radio `idx` when its type matches (or the type is
 //!   `RFKILL_TYPE_ALL`). `RFKILL_OP_CHANGE_ALL` sets it on every radio of
 //!   that type. Other ops are `EINVAL`. A hard block is reported but never
 //!   cleared from here.
-//! - `poll` is always writable and readable while the queue holds events.
+//! - `poll` is readable while the queue holds events, and writable otherwise.
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
@@ -42,7 +43,7 @@ pub const OP_CHANGE_ALL: u8 = 3;
 /// `RFKILL_TYPE_ALL`.
 pub const TYPE_ALL: u8 = 0;
 /// `NUM_RFKILL_TYPES`.
-const NUM_TYPES: u8 = 9;
+pub(crate) const NUM_TYPES: u8 = 9;
 /// `sizeof(struct rfkill_event_ext)`.
 pub const EVENT_SIZE: usize = 9;
 /// `RFKILL_EVENT_SIZE_V1`.
@@ -53,8 +54,9 @@ pub const HARD_BLOCK_SIGNAL: u8 = 1;
 const IOCTL_NOINPUT: u32 = 0x5201;
 /// `RFKILL_IOCTL_MAX_SIZE` = `_IOW('R', 2, __u32)`.
 const IOCTL_MAX_SIZE: u32 = 0x4004_5202;
-/// Events a reader may have outstanding; the oldest is dropped beyond it.
-const QUEUE_LIMIT: usize = 1024;
+/// `MAX_RFKILL_EVENT`: with more than these outstanding, a reader gets no new
+/// event until it has read some.
+const QUEUE_LIMIT: usize = 1000;
 
 /// `struct rfkill_event_ext`, host byte order as Linux copies it.
 pub fn encode(idx: u32, rtype: u8, op: u8, soft: bool, hard: bool) -> [u8; EVENT_SIZE] {
@@ -89,10 +91,10 @@ impl RfkillFile {
             readiness: Readiness::new(if initial.is_empty() {
                 POLL_OUT
             } else {
-                POLL_IN | POLL_OUT
+                POLL_IN
             }),
             queue: SharedRegistryLock::new(initial.into_iter().collect()),
-            max_size: AtomicUsize::new(EVENT_SIZE),
+            max_size: AtomicUsize::new(EVENT_SIZE_V1),
         });
         let mut readers = READERS.lock();
         readers.retain(|reader| reader.strong_count() > 0);
@@ -103,19 +105,20 @@ impl RfkillFile {
     fn push(&self, event: [u8; EVENT_SIZE]) {
         {
             let mut queue = self.queue.lock();
-            if queue.len() >= QUEUE_LIMIT {
-                queue.pop_front();
+            if queue.len() > QUEUE_LIMIT {
+                return;
             }
             queue.push_back(event);
+            // With the queue locked, as in `pop`: the level is of this queue.
+            self.readiness.set(POLL_IN, POLL_OUT);
         }
-        self.readiness.set(POLL_IN, 0);
     }
 
     fn pop(&self, buf: &mut [u8]) -> Option<usize> {
         let mut queue = self.queue.lock();
         let event = queue.pop_front()?;
         if queue.is_empty() {
-            self.readiness.set(0, POLL_IN);
+            self.readiness.set(POLL_OUT, POLL_IN);
         }
         let size = buf
             .len()
@@ -123,6 +126,17 @@ impl RfkillFile {
             .min(self.max_size.load(Ordering::Relaxed));
         buf[..size].copy_from_slice(&event[..size]);
         Some(size)
+    }
+
+    /// `RFKILL_IOC_MAX_SIZE`: the most that a read or write of this file
+    /// transfers.
+    pub(crate) fn set_max_size(&self, size: u32) -> Result<(), FsError> {
+        let size = size as usize;
+        if !(EVENT_SIZE_V1..=usize::from(u8::MAX)).contains(&size) {
+            return Err(FsError::InvalidData);
+        }
+        self.max_size.store(size, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Test-only: whether every domain can read this reader and its queue.
@@ -191,10 +205,12 @@ impl FileOps for RfkillFile {
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         let __inner = {
             Box::pin(async move {
-                let (idx, rtype, op, soft) =
-                    parse_write(buf, self.max_size.load(Ordering::Relaxed))?;
+                let max_size = self.max_size.load(Ordering::Relaxed);
+                let (idx, rtype, op, soft) = parse_write(buf, max_size)?;
                 crate::rfkill::apply_user_change(idx, rtype, op == OP_CHANGE_ALL, soft);
-                Ok(buf.len())
+                // What was taken, so that a program sees which version of the
+                // event this kernel knows.
+                Ok(buf.len().min(EVENT_SIZE).min(max_size))
             })
         };
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
@@ -255,11 +271,7 @@ impl FileOps for RfkillFile {
                 IOCTL_MAX_SIZE => {
                     let mut size = [0u8; 4];
                     context.read(arg, &mut size)?;
-                    let size = u32::from_ne_bytes(size) as usize;
-                    if size < EVENT_SIZE_V1 - 1 {
-                        return Err(FsError::InvalidData);
-                    }
-                    self.max_size.store(size, Ordering::Relaxed);
+                    self.set_max_size(u32::from_ne_bytes(size))?;
                     Ok(0)
                 }
                 _ => Err(FsError::Unsupported),

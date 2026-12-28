@@ -4853,7 +4853,7 @@ fn smoke_dev_rfkill_events_and_control() -> TestResult {
     use crate::rfkill::{self, RadioType};
     use crate::rfkill_dev::{encode, OP_ADD, OP_CHANGE, OP_CHANGE_ALL, OP_DEL, TYPE_ALL};
     use core::task::Poll;
-    use narf_filesystem::{FileOps, FsError, POLL_IN};
+    use narf_filesystem::{FileOps, FsError, POLL_IN, POLL_OUT};
 
     rfkill::__test_reset();
     FX_INDEXED_SWITCH.lock().clear();
@@ -4873,10 +4873,24 @@ fn smoke_dev_rfkill_events_and_control() -> TestResult {
         Poll::Ready(result) => result,
         Poll::Pending => Err(FsError::Busy),
     };
-    if next(&reader) != Some(encode(wlan as u32, 1, OP_ADD, false, false).to_vec())
-        || next(&reader) != Some(encode(bt as u32, 2, OP_ADD, false, false).to_vec())
+    // Readable, and not writable meanwhile (`rfkill_fop_poll`).
+    if reader.poll_readiness() != POLL_IN {
+        return TestResult::Fail("poll with an event waiting");
+    }
+    // Until a program sets RFKILL_IOCTL_MAX_SIZE it gets the first version
+    // of the event, 8 bytes, whatever it asks for.
+    if next(&reader) != Some(encode(wlan as u32, 1, OP_ADD, false, false)[..8].to_vec()) {
+        return TestResult::Fail("the first read, or its size");
+    }
+    if reader.set_max_size(7).is_ok()
+        || reader.set_max_size(256).is_ok()
+        || reader.set_max_size(9).is_err()
+    {
+        return TestResult::Fail("RFKILL_IOCTL_MAX_SIZE limits");
+    }
+    if next(&reader) != Some(encode(bt as u32, 2, OP_ADD, false, false).to_vec())
         || next(&reader).is_some()
-        || reader.poll_readiness() & POLL_IN != 0
+        || reader.poll_readiness() != POLL_OUT
     {
         return TestResult::Fail("open did not queue exactly one ADD per radio");
     }
@@ -4926,12 +4940,42 @@ fn smoke_dev_rfkill_events_and_control() -> TestResult {
     }
     // A later open sees only the live radio; the index is not reused.
     let late = rfkill::open_reader();
+    let _ = late.set_max_size(9);
     let again = rfkill::register_radio_indexed("fx-phy1", RadioType::Wlan, fx_indexed_switch);
     if next(&late) != Some(encode(bt as u32, 2, OP_ADD, false, true).to_vec())
         || again == wlan
         || next(&late) != Some(encode(again as u32, 1, OP_ADD, false, false).to_vec())
     {
         return TestResult::Fail("reader opened after DEL, or index reuse");
+    }
+    // A radio that comes while its type is blocked as a whole is blocked
+    // before a reader that opens now is told of it; another type is not.
+    let _ = write(&late, &encode(0, 1, OP_CHANGE_ALL, true, false));
+    let blocked = rfkill::register_radio("fx-phy2", RadioType::Wlan, None);
+    let gps = rfkill::register_radio("fx-gps", RadioType::Gps, None);
+    drop(rfkill::open_reader());
+    if !rfkill::radio_state(blocked).is_some_and(|s| s.soft_blocked)
+        || rfkill::radio_state(gps).is_some_and(|s| s.soft_blocked)
+    {
+        return TestResult::Fail("a new radio does not follow the state of its type");
+    }
+    // A reader that does not read keeps the oldest events: beyond
+    // MAX_RFKILL_EVENT the new ones are dropped.
+    let slow = rfkill::open_reader();
+    let _ = slow.set_max_size(9);
+    let listed = 4;
+    for round in 0..1100u32 {
+        rfkill::set_hard_block(gps, round % 2 == 0);
+    }
+    let mut events = Vec::new();
+    while let Some(event) = next(&slow) {
+        events.push(event);
+    }
+    if events.len() != 1001
+        || events[listed - 1] != encode(gps as u32, 6, OP_ADD, false, false)
+        || events[listed] != encode(gps as u32, 6, OP_CHANGE, false, true)
+    {
+        return TestResult::Fail("a full event queue");
     }
     rfkill::__test_reset();
     TestResult::Pass

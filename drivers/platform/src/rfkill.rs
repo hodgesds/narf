@@ -135,6 +135,9 @@ struct Radio {
     state: RadioState,
     set_block: Option<Switch>,
     published: bool,
+    /// `rfkill->need_sync`: registered while its type was blocked as a whole,
+    /// and not switched yet.
+    need_sync: bool,
     /// Unregistered (`rfkill_unregister`): its index is never reused, as
     /// Linux never reuses an rfkill idx.
     removed: bool,
@@ -156,6 +159,35 @@ impl Radio {
 /// and `/dev/rfkill` read it from others.
 static RADIOS: SharedRegistryLock<Vec<Radio>> = SharedRegistryLock::new(Vec::new());
 static SYSFS_PUBLISHED: AtomicBool = AtomicBool::new(false);
+/// `rfkill_global_states[].cur`: what the last change of all radios of a type
+/// asked for, by [`RadioType::uapi`]. A radio that comes later follows it.
+static GLOBAL_BLOCKED: [AtomicBool; crate::rfkill_dev::NUM_TYPES as usize] =
+    [const { AtomicBool::new(false) }; crate::rfkill_dev::NUM_TYPES as usize];
+
+/// `rfkill_update_global_state`; `rtype` may be `RFKILL_TYPE_ALL`.
+fn update_global_state(rtype: u8, blocked: bool) {
+    for (index, state) in GLOBAL_BLOCKED.iter().enumerate() {
+        if rtype == crate::rfkill_dev::TYPE_ALL || usize::from(rtype) == index {
+            state.store(blocked, Ordering::Release);
+        }
+    }
+}
+
+/// `rfkill_sync`: give a radio that is new the state of its type. A new radio
+/// starts unblocked, so only a blocked type has something to do.
+fn sync(idx: usize) {
+    let blocked = {
+        let mut radios = RADIOS.lock();
+        let Some(radio) = radios.get_mut(idx).filter(|r| r.need_sync && !r.removed) else {
+            return;
+        };
+        radio.need_sync = false;
+        GLOBAL_BLOCKED[usize::from(radio.rtype.uapi())].load(Ordering::Acquire)
+    };
+    if blocked {
+        let _ = set_soft_block(idx, true);
+    }
+}
 
 // ── Registry API ──────────────────────────────────────────────────────
 
@@ -177,17 +209,21 @@ pub fn register_radio_indexed(name: &str, rtype: RadioType, set_block: SetIndexe
 fn register(name: &str, rtype: RadioType, set_block: Option<Switch>) -> usize {
     // The sysfs node outlives this call and is read from other domains.
     let _shared = SharedAllocScope::enter();
+    let need_sync = GLOBAL_BLOCKED[usize::from(rtype.uapi())].load(Ordering::Acquire);
+    let mut fresh = false;
     let idx = {
         let mut radios = RADIOS.lock();
         if let Some(i) = radios.iter().position(|r| r.name == name && !r.removed) {
             i
         } else {
+            fresh = true;
             radios.push(Radio {
                 name: String::from(name),
                 rtype,
                 state: RadioState::default(),
                 set_block,
                 published: false,
+                need_sync,
                 removed: false,
             });
             let idx = radios.len() - 1;
@@ -197,6 +233,11 @@ fn register(name: &str, rtype: RadioType, set_block: Option<Switch>) -> usize {
     };
     if SYSFS_PUBLISHED.load(Ordering::Acquire) {
         publish_one(idx);
+    }
+    if fresh && need_sync {
+        // `schedule_work(&rfkill->sync_work)`: the switch may need locks that
+        // the registering driver holds.
+        narf_scheduler::spawn(async move { sync(idx) });
     }
     idx
 }
@@ -298,6 +339,7 @@ pub fn set_soft_block(idx: usize, blocked: bool) -> bool {
 /// Set the software block on every registered radio. Used by the
 /// airplane-mode key path and by a global `soft` store.
 pub fn set_all_soft_blocked(blocked: bool) {
+    update_global_state(crate::rfkill_dev::TYPE_ALL, blocked);
     for i in 0..radio_count() {
         let _ = set_soft_block(i, blocked);
     }
@@ -320,6 +362,9 @@ pub fn toggle_all() {
 /// A new `/dev/rfkill` reader, its queue holding one `ADD` per live radio
 /// (`rfkill_fop_open`), subscribed under the registry lock.
 pub(crate) fn open_reader() -> alloc::sync::Arc<crate::rfkill_dev::RfkillFile> {
+    for idx in 0..radio_count() {
+        sync(idx);
+    }
     let radios = RADIOS.lock();
     let initial = radios
         .iter()
@@ -334,6 +379,9 @@ pub(crate) fn open_reader() -> alloc::sync::Arc<crate::rfkill_dev::RfkillFile> {
 /// with `all` every radio, whose type is `rtype` or any for
 /// `RFKILL_TYPE_ALL`.
 pub(crate) fn apply_user_change(idx: u32, rtype: u8, all: bool, soft: bool) {
+    if all {
+        update_global_state(rtype, soft);
+    }
     let targets: Vec<usize> = {
         let radios = RADIOS.lock();
         radios
@@ -439,5 +487,6 @@ pub fn __is_shared() -> bool {
 #[doc(hidden)]
 pub fn __test_reset() {
     RADIOS.lock().clear();
+    update_global_state(crate::rfkill_dev::TYPE_ALL, false);
     SYSFS_PUBLISHED.store(false, Ordering::Relaxed);
 }

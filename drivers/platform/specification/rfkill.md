@@ -53,10 +53,18 @@ is published from the same registry.
   and readiness cell. Opening snapshots the `ADD` events and subscribes
   under the registry lock, so no event is lost or doubled.
 - An event is emitted only for an actual state change.
-- A reader holds at most 1024 queued events; the oldest is dropped
-  beyond that.
+- The registry, the reader list, each reader and its queue are shared
+  memory: radios are registered by drivers of several domains, and
+  `/dev/rfkill` runs in the network drivers' domain.
+- A reader holds at most 1001 queued events (Linux's `MAX_RFKILL_EVENT`);
+  beyond that it gets no new one until it has read some.
+- A radio that registers while its type is blocked as a whole (the last
+  `RFKILL_OP_CHANGE_ALL`) is blocked too, from a task of its own or before
+  the next open of `/dev/rfkill` lists it.
 
 ## 5. Tests
 
 `drivers/platform/rfkill` (`smoke_dev_rfkill_events_and_control`) covers
-`/dev/rfkill`. `drivers/platform/wmi1086` covers sysfs.
+`/dev/rfkill`, and `smoke_rfkill_memory_is_shared_across_domains` what is
+registered and queued from other domains. `drivers/platform/wmi1086` covers
+sysfs.
