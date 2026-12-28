@@ -1331,3 +1331,50 @@ fn smoke_usbfs_authorization() -> TestResult {
     verdict(r)
 }
 kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_authorization);
+
+// ── protection domains ──────────────────────────────────────────────────
+
+/// The transfers of an open file are the USB domain's: the hub's task, which
+/// takes the device away, and the process, which closes the file, reach them
+/// with other rights.
+fn smoke_usbfs_file_crosses_domains() -> TestResult {
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    let fx = fixture();
+    let baseline = __memory_used_for_test();
+    let r = (|| {
+        let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        if !narf_memory::is_shared(&*fx.file) || !narf_memory::is_shared(&*fx.file.0) {
+            return Err("an open file is the USB domain's own memory");
+        }
+        {
+            // As the syscall layer calls a file of that domain.
+            let _instance = BuiltinDomainScope::enter(fx.file.ioctl_domain());
+            urb(&fx, URB_TYPE_BULK, 0x84, 0, DATA, 64);
+            fx.ioctl(USBDEVFS_SUBMITURB, URB).map_err(|_| "submit")?;
+            if __memory_used_for_test() == baseline {
+                return Err("the URB is not charged");
+            }
+            fx.pipe.respond(0x84, &[1, 2, 3]);
+            if reap(&fx) != Ok((0, 3)) {
+                return Err("the URB does not complete");
+            }
+        }
+        Ok(())
+    })();
+    let Fx { file, .. } = fx;
+    let shared = Arc::downgrade(&file.0);
+    {
+        let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        drop(file);
+    }
+    let r = r.and_then(|()| {
+        if shared.strong_count() == 0 && __memory_used_for_test() == baseline {
+            Ok(())
+        } else {
+            Err("a close from another domain left something of the file")
+        }
+    });
+    verdict(r)
+}
+kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_file_crosses_domains);

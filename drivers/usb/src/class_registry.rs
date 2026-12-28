@@ -21,7 +21,7 @@
 //!
 //! ## Design
 //!
-//! - Registry is a global `IrqSafeSpinLock<Vec<_>>` capped at
+//! - Registry is a global `SharedRegistryLock<Vec<_>>` capped at
 //!   `MAX_DRIVERS` entries. Held only during registration and the
 //!   initial VID/PID scan, never across a `.await`.
 //! - `probe_fn` is a plain sync fn. The probe stores the device Arc
@@ -53,7 +53,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::device::USBDevice;
 
@@ -231,7 +231,7 @@ struct DriverEntry {
 }
 
 /// The global USB class-driver registry.
-static REGISTRY: IrqSafeSpinLock<Vec<DriverEntry>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: SharedRegistryLock<Vec<DriverEntry>> = SharedRegistryLock::new(Vec::new());
 
 struct SuspendEntry {
     name: &'static str,
@@ -242,7 +242,7 @@ struct SuspendEntry {
 /// [`REGISTRY`]: suspend hooks are addressed by hub port, not by
 /// VID/PID match, and they run in the supervisor's idle-suspend
 /// pass rather than at attach time.
-static SUSPEND_HOOKS: IrqSafeSpinLock<Vec<SuspendEntry>> = IrqSafeSpinLock::new(Vec::new());
+static SUSPEND_HOOKS: SharedRegistryLock<Vec<SuspendEntry>> = SharedRegistryLock::new(Vec::new());
 
 /// Bound on match entries registered by loadable modules (all modules
 /// together). Separate from [`MAX_DRIVERS`]: a module's id table must not
@@ -262,7 +262,8 @@ struct ModuleDriverEntry {
     probe: narf_bus::ModuleProbeFn,
 }
 
-static MODULE_DRIVERS: IrqSafeSpinLock<Vec<ModuleDriverEntry>> = IrqSafeSpinLock::new(Vec::new());
+static MODULE_DRIVERS: SharedRegistryLock<Vec<ModuleDriverEntry>> =
+    SharedRegistryLock::new(Vec::new());
 
 // ── Public API ──────────────────────────────────────────────────────
 
@@ -497,7 +498,7 @@ pub fn dispatch_unbind(controller: u8, slot_id: u8) -> UnbindReport {
 
 /// `(controller, slot)` of every device whose bind is running in a task
 /// ([`spawn_probe`]).
-static PROBING: IrqSafeSpinLock<Vec<(u8, u8)>> = IrqSafeSpinLock::new(Vec::new());
+static PROBING: SharedRegistryLock<Vec<(u8, u8)>> = SharedRegistryLock::new(Vec::new());
 /// Woken when one of [`PROBING`] ends.
 static PROBE_DONE: WaitQueue = WaitQueue::new();
 static NEXT_PROBE_WAITER: AtomicU64 = AtomicU64::new(1);

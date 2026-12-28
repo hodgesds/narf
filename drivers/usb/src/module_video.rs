@@ -61,7 +61,7 @@ use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
     ControlHookFuture, ControlOps, PixFormat, StreamHookFuture, StreamOps,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
@@ -137,7 +137,7 @@ struct Port {
     controls: Vec<(ControlId, u8)>,
 }
 
-static PORTS: IrqSafeSpinLock<Vec<Port>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: SharedRegistryLock<Vec<Port>> = SharedRegistryLock::new(Vec::new());
 
 static MODULE_STREAM_OPS: StreamOps = StreamOps { start, stop };
 

@@ -79,7 +79,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -1374,7 +1373,10 @@ impl narf_power::system_pm::AsyncSystemPm for UsbSerialPm {
 /// the USB crate's Stage::Subsys initcalls; registration is
 /// idempotent on the hook name.
 pub fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("usb-serial", Arc::new(UsbSerialPm));
+    narf_power::system_pm::register_async_system_pm(
+        "usb-serial",
+        narf_lib::sync::shared_arc(UsbSerialPm),
+    );
 }
 
 /// (hub index, port) pairs with a live vendor-serial binding —

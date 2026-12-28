@@ -6122,7 +6122,10 @@ impl Xhci {
                 return Err(XhciError::CmdFailed(0xFB));
             }
             let stream_state = if usable != 0 {
-                Some(alloc_stream_endpoint(&self.dma, usable, self.max_psa_size)?)
+                // Used by every task that has a tag, freed by the detach.
+                Some(narf_lib::sync::with_shared_alloc(|| {
+                    alloc_stream_endpoint(&self.dma, usable, self.max_psa_size)
+                })?)
             } else {
                 None
             };
@@ -6363,14 +6366,18 @@ impl Xhci {
         // The originating command's Success event proves the Input Context
         // was consumed; endpoint DMA remains retained in dev.eps.
         let (input, new_eps) = retained.complete();
-        for ep in new_eps {
-            let dci = ep.dci as usize;
-            let need = dci.saturating_sub(2) + 1;
-            while dev.eps.len() < need {
-                dev.eps.push(None);
+        // A usbfs program, a class driver or the enumeration configures the
+        // endpoints, and the interrupt and every other user read the table.
+        narf_lib::sync::with_shared_alloc(|| {
+            for ep in new_eps {
+                let dci = ep.dci as usize;
+                let need = dci.saturating_sub(2) + 1;
+                while dev.eps.len() < need {
+                    dev.eps.push(None);
+                }
+                dev.eps[dci - 2] = Some(ep);
             }
-            dev.eps[dci - 2] = Some(ep);
-        }
+        });
         dev.endpoint_configuration = false;
         claim.published = false;
         let _ = input;
