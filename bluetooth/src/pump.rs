@@ -22307,6 +22307,52 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_silent_pairing_ends_the_link);
 
+    /// A user who does not say whether to pair has as long as a peer has to
+    /// answer. Then the link ends, and a late answer is for no pairing.
+    fn smoke_pump_unanswered_question_ends_the_link() -> TestResult {
+        run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            smp888_bring_up_connect(&fake)?;
+            let (peer_px, peer_py) = peer_public(SMP888_PEER_PRIV);
+            let mut public_key = fe_to_wire(&peer_px).to_vec();
+            public_key.extend_from_slice(&fe_to_wire(&peer_py));
+            for acl in [
+                smp888_request_acl(SMP888_HANDLE, 0x06, 0x06),
+                smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_PUBLIC_KEY, &public_key),
+                smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_RANDOM, &[0xAA; 16]),
+            ] {
+                smp888_replenish(&fake, SMP888_HANDLE);
+                let _ = smp888_step_acls(&fake, &[acl], SMP888_HANDLE);
+            }
+            let asked = with_core(0, |core| {
+                let session = core.connection(SMP888_HANDLE).and_then(|c| c.smp.as_ref());
+                session.is_some_and(SmpSession::awaits_confirm)
+            });
+            if asked != Some(true) || fake.sent_opcodes().contains(&op::HCI_DISCONNECT) {
+                return Err("the pairing does not wait for its user");
+            }
+            expire_link_timeouts();
+            if !dropped_for_security(&fake, SMP888_HANDLE) {
+                return Err("a question without an answer kept the link");
+            }
+            let [lo, hi] = SMP888_HANDLE.to_le_bytes();
+            fake.enqueue_event(Event {
+                code: EventCode::DisconnectionComplete as u8,
+                params: alloc::vec![0x00, lo, hi, 0x16],
+            });
+            let _ = pump_once(0);
+            if smp_user_confirm(0, &SMP888_PEER_ADDR, true) != Some(false) {
+                return Err("a late answer was taken");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_unanswered_question_ends_the_link
+    );
+
     /// SMP PDUs sent on `handle`.
     fn sent_smp(fake: &ScriptedTransport, handle: u16) -> Vec<Vec<u8>> {
         fake.sent_acl_frames()
