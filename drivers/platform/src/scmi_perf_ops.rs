@@ -39,7 +39,7 @@ pub trait FastWindow: Send + Sync + core::fmt::Debug {
 }
 
 /// Gives the window at a physical address, of so many bytes.
-pub type MapWindow = dyn Fn(u64, usize) -> Option<Arc<dyn FastWindow>>;
+pub type MapWindow<'a> = dyn Fn(u64, usize) -> Option<Arc<dyn FastWindow>> + 'a;
 
 /// `struct scmi_fc_db_info`.
 #[derive(Clone, Debug)]
@@ -112,7 +112,7 @@ impl FastChannels {
 /// does not say so.
 fn open(
     handle: &ScmiHandle,
-    map: &MapWindow,
+    map: &MapWindow<'_>,
     id: u32,
     (message, size, known): (u8, u32, bool),
 ) -> Option<FastChannel> {
@@ -134,7 +134,7 @@ fn open(
 
 fn describe(
     handle: &ScmiHandle,
-    map: &MapWindow,
+    map: &MapWindow<'_>,
     id: u32,
     (message, size): (u8, u32),
 ) -> Option<FastChannel> {
@@ -184,7 +184,7 @@ impl PerfDomain {
 
 impl Performance {
     /// `scmi_perf_domain_init_fc` for every domain that has fast channels.
-    pub fn open_fast_channels(&mut self, map: &MapWindow) {
+    pub fn open_fast_channels(&mut self, map: &MapWindow<'_>) {
         let (handle, quirk) = (&*self.handle, self.level_get_quirk);
         for domain in &mut self.domains {
             let attributes = domain.attributes;
@@ -255,7 +255,7 @@ impl Performance {
         }
         let wire = |value: u32| match value {
             0 => Ok(0),
-            value if domain.level_indexing => Ok(domain.level_of(value)?.level_index),
+            value if domain.level_indexing => domain.level_of(value).map(|level| level.level_index),
             value => Ok(value),
         };
         let (min, max) = (wire(min)?, wire(max)?);

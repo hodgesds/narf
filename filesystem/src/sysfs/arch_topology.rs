@@ -144,7 +144,8 @@ pub fn policy_created(cpus: &CpuMask, khz: u32) {
         let Some(topology) = known.as_mut() else {
             return;
         };
-        for cpu in cpus.iter().filter(|&cpu| cpu < topology.reference.len()) {
+        let count = topology.reference.len();
+        for cpu in cpus.iter().filter(|&cpu| cpu < count) {
             topology.reference[cpu] = khz;
             topology.waiting.clear(cpu);
         }

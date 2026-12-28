@@ -159,12 +159,12 @@ struct Machine {
     speaks: Arc<ScpPeer>,
 }
 
+/// What the kernel found, the node of the protocol, the firmware, and its memory.
+type Found = (Performance, perf::PerfNode, Arc<ScpPeer>, Arc<Memory>);
+
 /// The performance protocol of firmware that says `performance`, for the CPUs of
 /// `blob`.
-fn discover(
-    blob: &[u8],
-    performance: PeerPerformance,
-) -> Result<(Performance, perf::PerfNode, Arc<ScpPeer>, Arc<Memory>), &'static str> {
+fn discover(blob: &[u8], performance: PeerPerformance) -> Result<Found, &'static str> {
     let node = parse_dt(blob, "/firmware/scmi").map_err(|_| "the tree is not parsed")?;
     let peer = ScpPeer::new(alloc::vec![protocol::PERFORMANCE]);
     peer.inner.lock().performance = performance;

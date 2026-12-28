@@ -974,12 +974,12 @@ impl Core {
 
     /// `cpufreq_suspend`: no governor changes a frequency any more, for the devices
     /// that this takes go to sleep. A policy may have one for that time.
-    fn suspend(&self) {
+    async fn suspend(&self) {
         for policy in self.all_policies() {
             if policy.is_inactive() {
                 continue;
             }
-            let mut state = policy.lock();
+            let mut state = policy.state.lock().await;
             policy.stop_governor(&mut state);
             // `cpufreq_generic_suspend`.
             if policy.suspend_khz != 0 {
@@ -996,7 +996,7 @@ impl Core {
     }
 
     /// `cpufreq_resume`.
-    fn resume(&self) {
+    async fn resume(&self) {
         if !self.suspended.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -1004,7 +1004,8 @@ impl Core {
             if policy.is_inactive() {
                 continue;
             }
-            if policy.start_governor(&mut policy.lock()).is_err() {
+            let mut state = policy.state.lock().await;
+            if policy.start_governor(&mut state).is_err() {
                 say(format_args!(
                     "cpufreq: Failed to start governor for CPU{}'s policy",
                     policy.cpu()
@@ -1240,7 +1241,7 @@ impl crate::system_pm::AsyncSystemPm for SystemPm {
     fn prepare_suspend<'a>(&'a self) -> crate::system_pm::SystemPmFuture<'a> {
         Box::pin(async {
             if let Some(core) = current() {
-                core.suspend();
+                core.suspend().await;
             }
             Ok(())
         })
@@ -1249,7 +1250,7 @@ impl crate::system_pm::AsyncSystemPm for SystemPm {
     fn resume_from_suspend<'a>(&'a self) -> crate::system_pm::SystemPmFuture<'a> {
         Box::pin(async {
             if let Some(core) = current() {
-                core.resume();
+                core.resume().await;
             }
             Ok(())
         })

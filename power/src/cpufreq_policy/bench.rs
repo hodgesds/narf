@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use narf_filesystem::sync_wait::wait_sync;
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
 use narf_lib::cpumask::CpuMask;
@@ -145,11 +146,11 @@ impl Bench {
     }
 
     pub fn suspend(&self) {
-        self.core.suspend();
+        wait_sync(self.core.suspend());
     }
 
     pub fn resume(&self) {
-        self.core.resume();
+        wait_sync(self.core.resume());
     }
 }
 
