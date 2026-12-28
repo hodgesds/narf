@@ -1025,7 +1025,10 @@ retains those independent providers and includes the wake tests as well.
 `lps0` is Linux's `drivers/acpi/x86/s2idle.c` LPS0 half:
 
 ```rust
-pub trait Dsm { fn call(&mut self, uuid: [u8; 16], revision: u64, function: u32) -> Option<narf_aml::Value>; }
+pub trait Dsm {
+    fn path(&self) -> &str;
+    fn call(&mut self, uuid: [u8; 16], revision: u64, function: u32) -> Option<narf_aml::Value>;
+}
 pub struct Lps0 { pub amd: bool, pub vendor: Option<u32>, pub microsoft: Option<u32> }
 impl Lps0 {
     pub fn attach(dsm: &mut impl Dsm, amd: bool, hid: Option<&str>) -> Option<Self>;
@@ -1037,7 +1040,9 @@ pub fn setup() -> bool;              // lps0_device_attach, x86_64 Subsys initca
 pub fn attached() -> bool;
 pub fn register(handler: &'static dyn Handler);   // acpi_register_lps0_dev
 pub fn has_handler(name: &str) -> bool;
+pub fn begin();                      // acpi_s2idle_begin_lps0
 pub fn prepare_late(); pub fn check(); pub fn restore_early();
+pub fn set_display_off(off: bool);   // by the graphics driver
 ```
 
 `setup` attaches the first device whose `_HID` or `_CID` is `PNP0D80`. The
@@ -1064,8 +1069,16 @@ framebuffer blank, before the other CPUs stop:
 - the Microsoft exit, display-on intent and Modern Standby exit;
 - screen on.
 
-Without an attached device all three do nothing. The constraint checks
-(`lpi_check_constraints`, which only log) are not done.
+Without an attached device all three do nothing, nor with
+`acpi.sleep_no_lps0=1`. The handler registered last runs first.
+
+With `acpi.check_lps0_constraints=1` the first `begin` reads the vendor's list of
+device constraints (function 1), in AMD's shape or in Intel's. `prepare_late`
+compares it with the devices before the screen-off call. A device in a lighter
+power state than its minimum keeps the machine from its deepest state and is
+named in the log: `LPI: Constraint not met; min power state:D3hot current power
+state:D0`. One whose power the firmware does not control is named once. With
+`pm_debug_messages` each `_DSM` transition is logged.
 
 ### 3.3a Typed PCI firmware policy metadata
 
@@ -1260,6 +1273,11 @@ clocks running then, since a halt enables interrupts; NARF stops them all the
 same, as the handlers of the devices are held back in the wait.
 `scheduler::touch_stall_watchdog` tells the stall watchdog that no CPU was to
 serve its tasks up to then.
+
+`can_reach_deepest_state()` says whether the hardware can reach its deepest state
+in this sleep: every CPU has such an idle state, and the graphics driver has said
+in its suspend that the display engine is off (`lps0::set_display_off`). Each
+sleep begins with the display engine on.
 
 From the devices' noirq suspend to their noirq resume no device interrupt runs a
 handler (`narf_interrupts::wake::suspend_device_irqs`), and what arrives is

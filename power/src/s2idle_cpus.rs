@@ -161,6 +161,13 @@ pub(super) fn touched() {
     narf_scheduler::touch_stall_watchdog();
 }
 
+/// Whether every CPU can wait in a deep state, without which the hardware does
+/// not reach its deepest one.
+pub(super) fn all_have_a_deep_state() -> bool {
+    let mut online = narf_lib::smp::online_bitmap().iter();
+    online.all(narf_power_core::executor::has_s2idle_state)
+}
+
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
 #[path = "s2idle_cpus_tests.rs"]
 mod tests;

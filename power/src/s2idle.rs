@@ -533,6 +533,8 @@ fn s2idle_after_claim(
     let ops = if max_halts.is_some() { &TEST_OPS } else { &OPS };
     let ops = *ops.lock();
     *ACTIVE_OPS.lock() = ops;
+    // `platform_suspend_begin`.
+    crate::lps0::begin();
     suspend::set_no_platform(true);
     // Linux tests `devices` before the platform's prepare. The devices' late
     // and noirq suspend run here all the same: the fan-out is one pass.
@@ -740,6 +742,13 @@ fn entered() -> bool {
 fn __test_set_entered(on: bool) {
     let state = if on { STATE_ENTER } else { STATE_NONE };
     STATE.store(state, Ordering::SeqCst);
+}
+
+/// Whether this sleep is one in which the hardware can reach its deepest state:
+/// every CPU has a deep idle state, and graphics has given up the display engine
+/// ([`crate::lps0::set_display_off`]).
+pub fn can_reach_deepest_state() -> bool {
+    cpus::all_have_a_deep_state() && crate::lps0::display_off()
 }
 
 #[path = "s2idle_cpus.rs"]
