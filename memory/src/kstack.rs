@@ -72,8 +72,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::leaf_lock::LeafLock;
 use crate::{PhysAddr, PhysFrame, VirtAddr};
 
 /// Top-level (PML4 / L0) slot holding every kernel stack. Free in both
@@ -118,7 +118,7 @@ struct SlotMap {
     hint: usize,
 }
 
-static MAP: IrqSafeSpinLock<SlotMap> = IrqSafeSpinLock::new(SlotMap {
+static MAP: LeafLock<SlotMap> = LeafLock::new(SlotMap {
     // Slot 0 is permanently reserved: it is the guard under slot 1.
     words: {
         let mut w = [0u64; WORDS];
@@ -489,7 +489,10 @@ impl KernelStack {
         // drain unmaps them; under churn, drain before slots run
         // out, and once more on exhaustion before refusing.
         crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
-        let slot = match MAP.lock().take() {
+        // Bound first: a guard in the `match` head would live to the end of
+        // the `match`, and the drain takes this lock.
+        let taken = MAP.lock().take();
+        let slot = match taken {
             Some(slot) => slot,
             None => {
                 crate::deferred_free::drain();
@@ -831,3 +834,33 @@ fn smoke_kstack_domain_keyed() -> TestResult {
     }
 }
 kernel_test_in!("memory/kstack", smoke_kstack_domain_keyed);
+
+/// With every slot taken a new stack is refused. Regression: the second look,
+/// after a drain, waited for the map lock that the first still held.
+fn smoke_kstack_refuses_when_no_slot_is_free() -> TestResult {
+    crate::deferred_free::drain();
+    // Take the free slots by their bits and give the same ones back: stacks
+    // that other CPUs free meanwhile keep their slots free.
+    let mut taken = [0u64; WORDS];
+    {
+        let mut map = MAP.lock();
+        for (word, taken) in map.words.iter_mut().zip(&mut taken) {
+            *taken = !*word;
+            *word = u64::MAX;
+        }
+    }
+    let stack = KernelStack::alloc(4096);
+    {
+        let mut map = MAP.lock();
+        for (word, taken) in map.words.iter_mut().zip(&taken) {
+            *word &= !*taken;
+        }
+    }
+    match stack {
+        Err(KstackError::NoSlot) => TestResult::Pass,
+        Err(_) => TestResult::Fail("refused for another reason than the slots"),
+        // A stack that another CPU freed in between.
+        Ok(_) => TestResult::Skip("a slot became free during the test"),
+    }
+}
+kernel_test_in!("memory/kstack", smoke_kstack_refuses_when_no_slot_is_free);

@@ -34,6 +34,14 @@
 //! a churn loop, still makes progress and the sequestered frames/VA
 //! stay bounded by [`CAPACITY`] entries.
 //!
+//! Neither runs where waiting is unsafe: [`drain`] does nothing in an
+//! interrupt or with a spinlock held, because the unmap would take the
+//! page-table lock and wait for CPUs under whatever the caller holds. A
+//! free that finds the ring full there goes on the overflow list, which
+//! has room for every range because its links are in the freed memory
+//! itself (Linux `vfree_atomic`). The bound then waits for the next drain
+//! from a context that may do the work.
+//!
 //! Until an entry drains, its VA stays mapped and unreused and its
 //! frames stay out of the buddy: a stale translation on any CPU still
 //! names memory nobody else owns, which is exactly the property the
@@ -45,8 +53,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
-
+use crate::leaf_lock::LeafLock;
 use crate::module_text::ModuleImage;
 
 /// Entries the ring holds. Each entry sequesters its frames and VA
@@ -140,7 +147,7 @@ impl Queue {
     }
 }
 
-static QUEUE: IrqSafeSpinLock<Queue> = IrqSafeSpinLock::new(Queue::new());
+static QUEUE: LeafLock<Queue> = LeafLock::new(Queue::new());
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 /// One drainer at a time, system-wide: two CPUs unmapping queued
 /// ranges concurrently is safe for the page tables (their own lock)
@@ -150,6 +157,98 @@ static DRAINING: AtomicBool = AtomicBool::new(false);
 static DEFERRED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DRAINED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static INLINE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static OVERFLOWED: AtomicU64 = AtomicU64::new(0);
+
+/// Ranges retired while the ring was full and nobody could drain it, as a
+/// stack linked through their own first pages. Holds the physical address
+/// of the newest [`Overflow`], 0 for none. Pushed with a compare-exchange
+/// and only ever emptied whole, so no entry can come back under a push.
+static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+/// What the overflow list keeps of an entry, at the start of the range's
+/// first frame. Written through the direct map: the range's own mapping
+/// may carry the key of a domain that the freeing CPU has no rights to.
+struct Overflow {
+    next: u64,
+    base: u64,
+    len: usize,
+    stack: bool,
+}
+
+/// Put `entry` on the overflow list, or hand it back when it has no memory
+/// to link through. Takes no lock and waits for nothing.
+fn overflow(entry: DeferredFree) -> Result<(), DeferredFree> {
+    let (base, len, stack) = match entry {
+        DeferredFree::Valloc { base, size } => (base, size, false),
+        DeferredFree::Kstack { base, len } => (base, len, true),
+        // Read-only text by now, and freed by module unload alone, which
+        // holds no lock.
+        DeferredFree::ModuleText(_) => return Err(entry),
+    };
+    let first = crate::bpf_text::kernel_root_for_mapping()
+        // SAFETY: read-only walk of the live kernel root. The range is
+        // still mapped: only a drain unmaps it.
+        .and_then(|root| unsafe { crate::paging::translate(root, crate::VirtAddr::new(base)) });
+    let Some(first) = first else {
+        return Err(entry);
+    };
+    let node = first.kernel_mut_ptr::<Overflow>();
+    let mut next = OVERFLOW.load(Ordering::Relaxed);
+    loop {
+        // SAFETY: the page-aligned first frame of a retired range, which
+        // nothing references any more and no drain can see yet.
+        unsafe {
+            node.write(Overflow {
+                next,
+                base,
+                len,
+                stack,
+            })
+        };
+        match OVERFLOW.compare_exchange_weak(
+            next,
+            first.raw(),
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(newest) => next = newest,
+        }
+    }
+    PENDING.fetch_add(1, Ordering::AcqRel);
+    DEFERRED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    OVERFLOWED.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Unmap and free everything on the overflow list. Drain context only.
+fn drain_overflow() -> usize {
+    let mut at = OVERFLOW.swap(0, Ordering::Acquire);
+    let mut drained = 0;
+    while at != 0 {
+        // SAFETY: written by `overflow` before it published the address;
+        // the swap above made this list ours. Read out before the frame
+        // that holds it is freed.
+        let node = unsafe { crate::PhysAddr::new(at).kernel_ptr::<Overflow>().read() };
+        at = node.next;
+        PENDING.fetch_sub(1, Ordering::AcqRel);
+        let entry = if node.stack {
+            DeferredFree::Kstack {
+                base: node.base,
+                len: node.len,
+            }
+        } else {
+            DeferredFree::Valloc {
+                base: node.base,
+                size: node.len,
+            }
+        };
+        entry.execute();
+        drained += 1;
+        DRAINED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+    drained
+}
 
 /// Snapshot of the queue for diagnostics and tests.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -164,6 +263,9 @@ pub struct DeferredFreeStats {
     /// CPU already held the drain claim. Non-zero means the pump is
     /// not keeping up; the free still happened, just synchronously.
     pub inline_fallbacks: u64,
+    /// Entries put on the overflow list: the ring was full where a
+    /// drain may not run.
+    pub overflowed: u64,
 }
 
 /// Current queue counters.
@@ -173,6 +275,7 @@ pub fn stats() -> DeferredFreeStats {
         deferred_total: DEFERRED_TOTAL.load(Ordering::Relaxed),
         drained_total: DRAINED_TOTAL.load(Ordering::Relaxed),
         inline_fallbacks: INLINE_FALLBACKS.load(Ordering::Relaxed),
+        overflowed: OVERFLOWED.load(Ordering::Relaxed),
     }
 }
 
@@ -187,33 +290,38 @@ pub fn pending() -> usize {
 /// is full even after draining what this CPU can. The caller then
 /// frees inline as a last resort: leaking a mapped range is worse
 /// than the synchronous shootdown the queue exists to avoid, and
-/// the fallback is counted so a starved pump is visible.
+/// the fallback is counted so a starved pump is visible. In an
+/// interrupt or under a spinlock a full ring overflows instead.
 pub(crate) fn defer(entry: DeferredFree) -> Result<(), DeferredFree> {
-    match QUEUE.lock().push(entry) {
-        Ok(()) => {
-            PENDING.fetch_add(1, Ordering::AcqRel);
-            DEFERRED_TOTAL.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-        Err(entry) => {
-            // Full: make room ourselves if no other CPU is already
-            // draining. If one is, it is emptying the ring and the
-            // retry below usually lands; only a ring that stays full
-            // through a whole drain falls back to inline.
-            drain();
-            match QUEUE.lock().push(entry) {
-                Ok(()) => {
-                    PENDING.fetch_add(1, Ordering::AcqRel);
-                    DEFERRED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                }
-                Err(entry) => {
-                    INLINE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                    Err(entry)
-                }
-            }
-        }
+    let Err(entry) = enqueue(entry) else {
+        return Ok(());
+    };
+    let refused = if crate::context::inline_reclaim_unsafe() {
+        overflow(entry)
+    } else {
+        // Full: make room ourselves if no other CPU is already
+        // draining. If one is, it is emptying the ring and the
+        // retry usually lands; only a ring that stays full through
+        // a whole drain falls back to inline.
+        drain();
+        enqueue(entry)
+    };
+    if refused.is_err() {
+        INLINE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
     }
+    refused
+}
+
+/// Put `entry` in the ring, or hand it back when that is full. A function
+/// of its own so that the ring's lock is released when the answer is looked
+/// at: a full ring is drained next, which takes the lock again.
+fn enqueue(entry: DeferredFree) -> Result<(), DeferredFree> {
+    let pushed = QUEUE.lock().push(entry);
+    if pushed.is_ok() {
+        PENDING.fetch_add(1, Ordering::AcqRel);
+        DEFERRED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+    pushed
 }
 
 /// Enqueue, freeing inline only on the counted last-resort path.
@@ -229,12 +337,17 @@ pub(crate) fn defer_or_free(entry: DeferredFree) {
 /// drained. A no-op returning 0 when another CPU holds the drain
 /// claim — that CPU is already doing this work.
 ///
-/// Safe to call from any context that may wait for a TLB shootdown
-/// acknowledgement: task context with no lock held is the intended
-/// one (the executor sleep pump). Entries enqueued while draining
+/// Also a no-op in an interrupt or with a spinlock held, where the
+/// unmap could wait for the caller itself: the entries stay for a
+/// drain from task context with no lock held, which the executor's
+/// sleep pump is. Entries enqueued while draining
 /// (a module image's bookkeeping vectors freeing through the slab's
 /// large path, say) are picked up by the same drain.
 pub fn drain() -> usize {
+    crate::leaf_lock::assert_none_held("deferred frees drained");
+    if crate::context::inline_reclaim_unsafe() {
+        return 0;
+    }
     crate::frame::flush_pending_console_report();
     if PENDING.load(Ordering::Acquire) == 0 {
         return 0;
@@ -248,7 +361,17 @@ pub fn drain() -> usize {
     let mut drained = 0usize;
     loop {
         let entry = QUEUE.lock().pop();
-        let Some(entry) = entry else { break };
+        let Some(entry) = entry else {
+            // The overflow list only holds what the ring had no room
+            // for. Unmapping can retire more, so look at both again.
+            match drain_overflow() {
+                0 => break,
+                more => {
+                    drained += more;
+                    continue;
+                }
+            }
+        };
         PENDING.fetch_sub(1, Ordering::AcqRel);
         // No queue lock held across the unmap/shootdown.
         entry.execute();
@@ -312,6 +435,70 @@ fn smoke_deferred_free_sequesters_until_drain() -> TestResult {
 }
 kernel_test_in!("memory", smoke_deferred_free_sequesters_until_drain);
 
+/// Retire more ranges than the ring holds, with `lock` held around the frees
+/// when it is given, and check that a drain unmaps every one.
+fn retire_past_capacity(lock: Option<&narf_lib::sync::IrqSafeSpinLock<()>>) -> TestResult {
+    const RANGES: usize = CAPACITY + 8;
+    const SIZE: usize = 8192;
+    let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
+        return TestResult::Skip("no kernel root");
+    };
+    let mut ranges = [None; RANGES];
+    for range in &mut ranges {
+        *range = crate::vmalloc::valloc(SIZE);
+    }
+    let served = ranges.iter().all(Option::is_some);
+    let inline = stats().inline_fallbacks;
+    {
+        let _held = lock.map(|lock| lock.lock());
+        for &range in ranges.iter().flatten() {
+            // SAFETY: matching valloc pointer and size, freed once.
+            unsafe { crate::vmalloc::vfree(range, SIZE) };
+        }
+    }
+    let unmapped_inline = stats().inline_fallbacks != inline;
+    // Another CPU's pump may hold the drain claim; it does the same work.
+    let mapped = |at: &core::ptr::NonNull<u8>| {
+        // SAFETY: read-only walk of the live kernel root.
+        unsafe { crate::paging::translate(root, crate::VirtAddr::new(at.as_ptr() as u64)) }
+            .is_some()
+    };
+    let mut left = RANGES;
+    for _ in 0..1_000_000 {
+        drain();
+        left = ranges.iter().flatten().filter(|at| mapped(at)).count();
+        if left == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !served {
+        return TestResult::Skip("vmalloc window or memory exhausted");
+    }
+    if left != 0 {
+        return TestResult::Fail("a retired range was never unmapped");
+    }
+    if lock.is_some() && unmapped_inline {
+        return TestResult::Fail("a range was unmapped with a spinlock held");
+    }
+    TestResult::Pass
+}
+
+/// Regression: with the ring full, the free drained it while it still held
+/// the ring's lock, and the CPU waited for itself with interrupts masked.
+fn smoke_deferred_free_full_ring_makes_room() -> TestResult {
+    retire_past_capacity(None)
+}
+kernel_test_in!("memory", smoke_deferred_free_full_ring_makes_room);
+
+/// A full ring under a spinlock takes the overflow list. Unmapping there
+/// would wait for every CPU, one of which may wait for that lock.
+fn smoke_deferred_free_overflows_under_a_spinlock() -> TestResult {
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    retire_past_capacity(Some(&lock))
+}
+kernel_test_in!("memory", smoke_deferred_free_overflows_under_a_spinlock);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +543,20 @@ mod tests {
             q.pop(),
             Some(DeferredFree::Kstack { base: 0x1000, .. })
         ));
+    }
+
+    /// Regression: the retry after a full ring ran with the ring's lock
+    /// still held and waited for itself. The ranges lie outside the vmalloc
+    /// window, so executing them is refused before anything is unmapped.
+    #[test]
+    fn a_full_ring_is_drained_and_takes_the_entry() {
+        for _ in 0..CAPACITY + 1 {
+            defer_or_free(DeferredFree::Valloc {
+                base: 0,
+                size: 4096,
+            });
+        }
+        drain();
+        assert_eq!(QUEUE.lock().len, 0);
     }
 }
