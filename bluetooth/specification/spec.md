@@ -420,12 +420,14 @@ identity and complete firmware/protocol enable before generic HCI commands.
   waits for the user, whoever asked for it, PAIR_DEVICE included:
   USER_CONFIRM_REQUEST with `confirm_hint` 1 and the g2 value. A peer that
   wants to bond is refused (Pairing Not Supported) until SET_BONDABLE.
-  Every bond a pairing makes is reported with NEW_LONG_TERM_KEY
+  Every long term key a pairing makes is reported with NEW_LONG_TERM_KEY
   (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back (types 0x00 and 0x01
   for the keys of legacy pairing, one event for each side's), after the
   peer's identity, if it handed out a valid one, with NEW_IRK (0x0018)
   in the entry LOAD_IRKS takes, and the signing keys of both sides
-  with NEW_CSRK (0x0019). A failed LE pairing is an AUTH_FAILED. A link is
+  with NEW_CSRK (0x0019). `store_hint` is 0 in all of them when the two sides
+  did not bond, and for a key under a private address. A failed LE pairing is
+  an AUTH_FAILED. A link is
   reported with DEVICE_CONNECTED (0x000b), carrying what the peer
   advertised if this side called it over LE after having seen that, or the
   name and class of a BR/EDR peer as far as they are known then, and with
@@ -755,11 +757,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   resolved (address types 0x02 and 0x03) is taken as the identity.
   Connecting to an identity address calls the private address its peer was
   last seen under. A peer that pairs from a private address goes by the
-  identity address it hands out (public or static random) from then on. An
-  identity whose bond or IRK is held already is refused to a peer that is
-  not known by it (Pairing Failed 0x0F, Key Rejected), also when the keys
-  came from another link while the pairing was under way, and a blocked IRK
-  is refused (0x0A). A bond or IRK that is replaced or removed is
+  identity address it hands out (public or static random) from then on. The
+  keys of an identity that is held already are replaced when the pairing is
+  complete (Linux `hci_add_irk`, `hci_add_ltk`), and a blocked IRK or LTK
+  is refused (0x0A). Of two identities with one IRK an address stands for the
+  one whose key came last. A bond or IRK that is replaced or removed is
   overwritten.
   This side's own identity is its public address, or the static address
   where that is in use. With privacy (SET_PRIVACY) it scans, connects and
@@ -950,12 +952,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   link (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the
   Central, in LTK / EDIV and Rand / IRK / identity-address / CSRK order. A
   completed
-  bonded pairing persists in the per-controller `BondStore`
+  pairing persists in the per-controller `BondStore`
   (the peer's identity address + LTK, its size and the side of a link it
   is for (`KeyRole`: both for SC, one for a legacy key) + EDIV/Rand,
-  both zero for SC, + peer IRK / identity address / CSRK). The store holds
-  as many keys as one LOAD_LONG_TERM_KEYS carries; when it is full a new
-  peer's bonding is refused and no other bond goes. LE LTK Requests are
+  both zero for SC, + peer IRK / identity address / CSRK). The key of a
+  pairing without bonding is held in the same way until it is replaced or
+  removed, but is in no sealed image. As in Linux only the keys of one load
+  command are limited. LE LTK Requests are
   answered from the in-progress AuthComplete session first, then from the
   store on exact peer + EDIV/Rand match, else negative-replied. The pump
   exposes `smp_initiate_pairing` (application trigger, IO

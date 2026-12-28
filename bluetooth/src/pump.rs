@@ -4712,8 +4712,6 @@ pub enum SmpInitiateError {
     /// `smp_initiate_pairing_with_io` was given an IO capability
     /// byte outside the §3.5.1 set (0..=4).
     InvalidIoCap,
-    /// As many bonds are held as there can be, and none with this peer.
-    NoRoom,
 }
 
 /// Errors starting encryption from a stored bond.
@@ -4735,7 +4733,7 @@ pub enum SmpEncryptError {
 /// session borrow ends before any `queue_frame` / bond-store call.
 struct SmpFeedOutcome {
     outs: Vec<smp::Pdu>,
-    /// Bond to store when the session completed bonded.
+    /// What to hold and to report when the session completed.
     bond: Option<Paired>,
     /// Pairing Failed reason to send when the session errored
     /// (`None` on the silent PeerFailed path).
@@ -4829,14 +4827,6 @@ impl SmpSession {
         }
     }
 
-    /// The identity address the peer has handed out, if it has.
-    fn peer_identity(&self) -> Option<[u8; 7]> {
-        match self {
-            SmpSession::Responder(r) => r.peer_identity_addr,
-            SmpSession::Initiator(i) => i.peer_identity_addr,
-        }
-    }
-
     /// Whether nothing is left to do for the pairing.
     fn is_done(&self) -> bool {
         match self {
@@ -4887,7 +4877,7 @@ impl SmpSession {
                 let done = r.state == smp::ResponderState::Done;
                 SmpFeedOutcome {
                     outs,
-                    bond: (done && r.bonded).then(|| Paired::with_initiator(r, peer_addr)),
+                    bond: done.then(|| Paired::with_initiator(r, peer_addr)),
                     fail_reason: None,
                     clear: done,
                     failed: false,
@@ -4900,7 +4890,7 @@ impl SmpSession {
                 let done = i.state == smp::PairingState::Done;
                 SmpFeedOutcome {
                     outs,
-                    bond: (done && i.bonded).then(|| Paired::with_responder(i, peer_addr)),
+                    bond: done.then(|| Paired::with_responder(i, peer_addr)),
                     fail_reason: None,
                     clear: done,
                     failed: false,
@@ -4937,7 +4927,6 @@ fn smp_fail_reason(err: &PairingError) -> u8 {
         PairingError::BlockedKey | PairingError::InvalidParameters => {
             smp::SMP_FAILED_INVALID_PARAMETERS
         }
-        PairingError::KnownIdentity => smp::SMP_FAILED_KEY_REJECTED,
         _ => smp::SMP_FAILED_UNSPECIFIED,
     }
 }
@@ -5049,9 +5038,6 @@ impl PumpCore {
             }
             (conn.peer_addr, conn.on_air, conn.own_on_air)
         };
-        if !self.bonds.has_room_for(&peer) {
-            return Err(SmpInitiateError::NoRoom);
-        }
         let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, on_air, io);
         initiator.offer(self.key_offer());
         if let Some(oob) = crate::mgmt::remote_oob(self.index as u16, &peer) {
@@ -5355,7 +5341,7 @@ impl PumpCore {
                         key,
                         rpa: [0; 6],
                     };
-                    let _ = identity::add(self.index as u16, irk);
+                    identity::add(self.index as u16, irk);
                 }
                 self.refresh_sealed_bonds();
                 true
@@ -6260,13 +6246,13 @@ impl PumpCore {
                     let (outs, bond, initiator_done) = match conn.smp.as_mut().unwrap() {
                         SmpSession::Responder(r) => {
                             let outs = r.begin_distribution();
-                            let bond = (r.state == smp::ResponderState::Done && r.bonded)
+                            let bond = (r.state == smp::ResponderState::Done)
                                 .then(|| Paired::with_initiator(r, conn.peer_addr));
                             (outs, bond, None)
                         }
                         SmpSession::Initiator(i) => {
                             let outs = i.begin_distribution();
-                            let bond = (i.state == smp::PairingState::Done && i.bonded)
+                            let bond = (i.state == smp::PairingState::Done)
                                 .then(|| Paired::with_responder(i, conn.peer_addr));
                             // Done here is terminal (nothing was
                             // expected from the peer). When the peer
@@ -6610,7 +6596,7 @@ impl PumpCore {
         }
         // Feed the session; the outcome ends the session borrow
         // before any queue/store call.
-        let refused = self.refuse_identity(conn_idx, pdu);
+        let refused = self.refuse_blocked(conn_idx, pdu);
         let conn = &mut self.connections[conn_idx];
         let peer = conn.peer_addr;
         let Some(session) = conn.smp.as_mut() else {
@@ -6623,34 +6609,18 @@ impl PumpCore {
         self.apply_smp_outcome(conn_idx, outcome);
     }
 
-    /// Why the identity that a pairing hands out is not taken: its IRK is
-    /// blocked (Linux `smp_cmd_ident_info`), or this controller holds keys of
-    /// the peer it names. The sender, under a private address nobody here
-    /// knows, is not shown to be that peer, whose keys stay as they are until
-    /// userspace removes them. Asked for the PDU that names the identity and
-    /// for those after it: the keys may have come from another link's pairing
-    /// in between.
-    fn refuse_identity(&self, conn_idx: usize, pdu: &smp::Pdu) -> Option<PairingError> {
-        let index = self.index as u16;
-        let conn = &self.connections[conn_idx];
-        let session = conn.smp.as_ref().filter(|s| s.keys_the_link())?;
+    /// Why a key that a pairing hands out is not taken: userspace has blocked
+    /// it (Linux `smp_cmd_encrypt_info`, `smp_cmd_ident_info`).
+    fn refuse_blocked(&self, conn_idx: usize, pdu: &smp::Pdu) -> Option<PairingError> {
         let kind = match pdu.code {
-            smp::SMP_IDENTITY_INFORMATION => Some(KeyKind::Identity),
-            smp::SMP_ENCRYPTION_INFORMATION => Some(KeyKind::LongTerm),
-            _ => None,
+            smp::SMP_IDENTITY_INFORMATION => KeyKind::Identity,
+            smp::SMP_ENCRYPTION_INFORMATION => KeyKind::LongTerm,
+            _ => return None,
         };
-        if let Some(kind) = kind {
-            let key = pdu.payload.first_chunk::<16>()?;
-            return identity::is_blocked(index, kind, key).then_some(PairingError::BlockedKey);
-        }
-        let named = match pdu.code {
-            smp::SMP_IDENTITY_ADDRESS_INFORMATION => pdu.payload.first_chunk::<7>().copied(),
-            _ => session.peer_identity(),
-        }
-        .filter(|_| !is_identity(&conn.peer_addr))?;
-        let held = self.bonds.lookup(&named, KeyRole::Both).is_some()
-            || identity::by_address(index, &named).is_some();
-        held.then_some(PairingError::KnownIdentity)
+        let conn = &self.connections[conn_idx];
+        conn.smp.as_ref().filter(|s| s.keys_the_link())?;
+        let key = pdu.payload.first_chunk::<16>()?;
+        identity::is_blocked(self.index as u16, kind, key).then_some(PairingError::BlockedKey)
     }
 
     /// A PDU on a link with no pairing session. True when it opened a
@@ -6669,7 +6639,7 @@ impl PumpCore {
             smp::SMP_PAIRING_REQUEST => {
                 // The session refuses one that is too short.
                 let asked = smp::PairingFeatureExchange::decode(pdu);
-                self.refuse_unbondable(conn_idx, asked.map_or(0, |a| a.auth_req))
+                self.refuse_unbondable(asked.map_or(0, |a| a.auth_req))
             }
             smp::SMP_SECURITY_REQUEST => {
                 let auth_req = pdu.payload.first().copied().unwrap_or(0);
@@ -6680,7 +6650,7 @@ impl PumpCore {
                 } else if self.reuse_bond(conn_idx, auth_req) {
                     return false;
                 } else {
-                    self.refuse_unbondable(conn_idx, auth_req)
+                    self.refuse_unbondable(auth_req)
                 }
             }
             smp::SMP_PAIRING_FAILED => {
@@ -6746,14 +6716,11 @@ impl PumpCore {
     }
 
     /// The reason to refuse a pairing that wants to bond while the
-    /// controller is not bondable, or has no room for another bond.
-    fn refuse_unbondable(&self, conn_idx: usize, auth_req: u8) -> Option<u8> {
-        let bonding = auth_req & 0x03 == smp::AUTH_BONDING;
-        let can = crate::mgmt::bondable(self.index as u16)
-            && self
-                .bonds
-                .has_room_for(&self.connections[conn_idx].peer_addr);
-        (bonding && !can).then_some(smp::SMP_FAILED_PAIRING_NOT_SUPPORTED)
+    /// controller is not bondable.
+    fn refuse_unbondable(&self, auth_req: u8) -> Option<u8> {
+        let bonding = auth_req & smp::AUTH_BONDING != 0;
+        (bonding && !crate::mgmt::bondable(self.index as u16))
+            .then_some(smp::SMP_FAILED_PAIRING_NOT_SUPPORTED)
     }
 
     /// Answer a Security Request from what is there already (Linux
@@ -8627,7 +8594,7 @@ pub fn unpair(index: usize, peer_addr: &[u8; 7]) -> Option<bool> {
 
 /// Store a bond for controller `index`, replacing any bond for
 /// the same peer. Returns `None` when the controller has no pump,
-/// `Some(false)` when it has no room for another peer.
+/// `Some(true)` when it took the place of another with the same peer.
 pub fn store_bond(index: usize, bond: Bond) -> Option<bool> {
     with_core(index, |core| core.bonds.store(bond))
 }
@@ -19228,6 +19195,7 @@ mod tests {
             rand: [0x22; 8],
             authenticated: true,
             debug: false,
+            bonding: true,
             peer_irk: Some([0x33; 16]),
             peer_identity_addr: Some([0x00, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5]),
             peer_csrk: Some([0x44; 16]),
@@ -19241,6 +19209,7 @@ mod tests {
             rand: [0; 8],
             authenticated: false,
             debug: false,
+            bonding: true,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,
@@ -19779,6 +19748,7 @@ mod tests {
             rand: [0; 8],
             authenticated: false,
             debug: false,
+            bonding: true,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,
@@ -22195,6 +22165,7 @@ mod tests {
                     rand: [0; 8],
                     authenticated: false,
                     debug: false,
+                    bonding: true,
                     peer_irk: None,
                     peer_identity_addr: None,
                     peer_csrk: None,
@@ -22395,6 +22366,7 @@ mod tests {
                 rand: [0; 8],
                 authenticated: false,
                 debug: false,
+                bonding: true,
                 peer_irk: None,
                 peer_identity_addr: None,
                 peer_csrk: None,
@@ -23143,6 +23115,7 @@ mod tests {
                         rand: [0; 8],
                         authenticated: false,
                         debug: false,
+                        bonding: true,
                         peer_irk: None,
                         peer_identity_addr: None,
                         peer_csrk: None,
@@ -23511,6 +23484,7 @@ mod tests {
             rand: [0; 8],
             authenticated: false,
             debug: false,
+            bonding: true,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,
@@ -23533,9 +23507,7 @@ mod tests {
         run_fixture(|| {
             let fake = Arc::new(ScriptedTransport::new());
             central_bring_up(fake.clone())?;
-            if !identity::add(0, id_irk(ID_PEER)) {
-                return Err("the key was not kept");
-            }
+            identity::add(0, id_irk(ID_PEER));
             let _ = store_bond(0, id_bond(ID_PEER, [0x5C; 16]));
 
             fake.enqueue_event(random_connection(ID_HANDLE, ID_RPA, 0x01));
@@ -23626,7 +23598,7 @@ mod tests {
         run_fixture(|| {
             let fake = Arc::new(ScriptedTransport::new());
             central_bring_up(fake.clone())?;
-            let _ = identity::add(0, id_irk(ID_PEER));
+            identity::add(0, id_irk(ID_PEER));
             let other = [0xAB, 0xFB, 0x0D, 0x94, 0x81, 0x70];
             let _ = with_core(0, |core| {
                 core.central.note_parameters_sent();
@@ -23768,35 +23740,15 @@ mod tests {
                 return Err("the signing keys were not reported");
             }
 
-            // Another device under a private address claims to be that peer.
+            // A blocked IRK ends another device's pairing.
             let stranger = [0x01, 0x02, 0x03, 0x04, 0x05, 0x46];
             let handle = ID_HANDLE + 1;
             fake.enqueue_event(random_connection(handle, stranger, 0x00));
             let _ = with_core(0, |core| core.central.note_connecting());
             let _ = pump_once(0);
             pair_to_distribution(&fake, handle)?;
-            let acls = identity_acls(handle, &[0x66; 16], &ID_PEER);
-            let out = smp888_step_acls(&fake, &acls, handle);
-            if out
-                != [alloc::vec![
-                    smp::SMP_PAIRING_FAILED,
-                    smp::SMP_FAILED_KEY_REJECTED
-                ]]
-            {
-                return Err("another peer's identity was taken");
-            }
-            if !reported(0x0011, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x46, 0x02, 0x05]) {
-                return Err("the failed pairing was not reported");
-            }
-            let kept = identity::by_address(0, &ID_PEER).map(|irk| irk.key);
-            if kept != Some(ID_IRK) || bond_count(0) != Some(1) {
-                return Err("a pairing changed another peer's keys");
-            }
-
-            // A blocked IRK ends the pairing as well.
             identity::set_blocked(0, [(KeyKind::Identity as u8, [0x66; 16])].into_iter());
-            pair_to_distribution(&fake, handle)?;
-            let acls = identity_acls(handle, &[0x66; 16], &[0, 9, 9, 9, 9, 9, 9]);
+            let acls = identity_acls(handle, &[0x66; 16], &ID_PEER);
             let out = smp888_step_acls(&fake, &acls[..1], handle);
             if out
                 != [alloc::vec![
@@ -23805,6 +23757,13 @@ mod tests {
                 ]]
             {
                 return Err("a blocked key was taken from a peer");
+            }
+            if !reported(0x0011, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x46, 0x02, 0x05]) {
+                return Err("the failed pairing was not reported");
+            }
+            let kept = identity::by_address(0, &ID_PEER).map(|irk| irk.key);
+            if kept != Some(ID_IRK) || bond_count(0) != Some(1) {
+                return Err("a pairing that failed changed another peer's keys");
             }
 
             // Unpairing takes everything, and only once.
@@ -23824,9 +23783,9 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_pairing_gives_an_identity);
 
-    /// Of two peers that name one identity at the same time, the first to end
-    /// its pairing has it. The other's ends without a key.
-    fn smoke_pump_an_identity_is_given_once() -> TestResult {
+    /// Of two pairings that name one identity, the keys of the last to end are
+    /// held, in place of the other's.
+    fn smoke_pump_an_identity_is_replaced() -> TestResult {
         run_fixture(|| {
             test_entropy::install_stream(0x0123_4567_89AB_CDEF);
             let fake = Arc::new(ScriptedTransport::new());
@@ -23852,22 +23811,20 @@ mod tests {
             }
             smp888_replenish(&fake, ID_HANDLE);
             let out = smp888_step_acls(&fake, &[csrk], late);
-            if out
-                != [alloc::vec![
-                    smp::SMP_PAIRING_FAILED,
-                    smp::SMP_FAILED_KEY_REJECTED
-                ]]
-            {
-                return Err("an identity was given twice");
+            if out.iter().any(|pdu| pdu[0] == smp::SMP_PAIRING_FAILED) {
+                return Err("an identity that is held already was refused");
             }
-            let kept = identity::by_address(0, &ID_PEER).map(|irk| irk.key);
-            if kept != Some(ID_IRK) || bond_count(0) != Some(1) || peer_of(late) == Some(ID_PEER) {
-                return Err("a pairing changed another peer's keys");
+            let held = identity::by_address(0, &ID_PEER).map(|irk| irk.key);
+            if held != Some([0x66; 16])
+                || bond_count(0) != Some(1)
+                || peer_of(late) != Some(ID_PEER)
+            {
+                return Err("a new pairing did not take the place of the old one");
             }
             Ok(())
         })
     }
-    kernel_test_in!("bluetooth/pump", smoke_pump_an_identity_is_given_once);
+    kernel_test_in!("bluetooth/pump", smoke_pump_an_identity_is_replaced);
 
     /// With privacy, scans and connects go out under one resolvable private
     /// address, which pairings are computed over, and take a new one when it
@@ -23961,9 +23918,9 @@ mod tests {
         smoke_pump_goes_out_under_a_private_address
     );
 
-    /// A full bond store refuses a new peer's pairing and takes a bonded
-    /// one's. A legacy key serves one side of the link, next to the key for
-    /// the other.
+    /// A new bond takes the place of the same peer's and of no other's. A
+    /// legacy key serves one side of the link, next to the key for the other.
+    /// What was not to be kept is held, and in no image.
     fn smoke_bond_store_keeps_what_it_has() -> TestResult {
         let peer = |n: usize| {
             let mut addr = [0u8; 7];
@@ -23988,17 +23945,21 @@ mod tests {
         if store.len() != 1 || ltk(&store, KeyRole::Central) != Some([3; 16]) {
             return TestResult::Fail("a new key did not replace both old ones");
         }
-        let full =
-            (0..crate::bond_store::MAX_BONDS).all(|n| store.store(id_bond(peer(n), [n as u8; 16])));
-        let one_more = peer(crate::bond_store::MAX_BONDS);
-        if !full
-            || store.has_room_for(&one_more)
-            || store.store(id_bond(one_more, [9; 16]))
-            || !store.has_room_for(&peer(7))
-            || !store.store(id_bond(peer(7), [9; 16]))
-            || store.len() != crate::bond_store::MAX_BONDS
+        let replaced = store.store(id_bond(peer(0), [4; 16]));
+        let added = !store.store(id_bond(peer(1), [5; 16]));
+        // Without bonding, a key is held but in no image.
+        let _ = store.store(Bond {
+            bonding: false,
+            ..id_bond(peer(2), [6; 16])
+        });
+        let image = BondStore::decode(&store.encode());
+        if !replaced
+            || !added
+            || store.len() != 3
+            || image.map(|b| (b.len(), b.lookup(&peer(2), KeyRole::Both).is_some()))
+                != Some((2, false))
         {
-            return TestResult::Fail("a full store did not keep what it has");
+            return TestResult::Fail("the store holds or keeps the wrong bonds");
         }
         TestResult::Pass
     }

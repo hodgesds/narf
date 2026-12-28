@@ -790,10 +790,6 @@ pub enum PairingError {
     /// pump maps this to Pairing Failed 0x0A (Invalid Parameters), as
     /// Linux's `smp_cmd_ident_info` and `smp_cmd_encrypt_info` do.
     BlockedKey,
-    /// The peer names an identity whose keys are held already, and is
-    /// not known to be that peer. The pump maps this to Pairing Failed
-    /// 0x0F (Key Rejected).
-    KnownIdentity,
 }
 
 /// Who this side is, as Phase 3 tells the peer.
@@ -1174,9 +1170,9 @@ pub struct Initiator<C: SmpCrypto> {
     /// the user or generates a display passkey; the pump drains
     /// it with [`Self::take_attention`].
     attention_pending: Option<SmpAttention>,
-    /// True when both sides negotiated bonding (both Bonding_Flags
-    /// == 01). The pump stores a bond only when this is set; a
-    /// non-bonded pairing's LTK lives for the connection only.
+    /// True when both sides negotiated bonding (the bonding bit of
+    /// both). The keys of any other pairing are held until they are
+    /// replaced, and userspace is told not to keep them.
     pub bonded: bool,
     /// Keys this side sends in Phase 3, negotiated as (own byte) ∩
     /// (peer byte).
@@ -2066,8 +2062,8 @@ pub struct Responder<C: SmpCrypto> {
     /// the user or generates a display passkey; the pump drains
     /// it with [`Self::take_attention`].
     attention_pending: Option<SmpAttention>,
-    /// True when both sides negotiated bonding (both Bonding_Flags
-    /// == 01). Same rule as [`Initiator::bonded`].
+    /// True when both sides negotiated bonding. Same rule as
+    /// [`Initiator::bonded`].
     pub bonded: bool,
     /// Keys this side sends in Phase 3, negotiated as (own byte) ∩
     /// (peer byte).

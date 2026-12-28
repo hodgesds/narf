@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::tests::{
     run_fixture, smp888_acl, smp888_bring_up_connect, smp888_encryption_change_event,
@@ -183,3 +184,82 @@ fn smoke_pump_secure_connections_only() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_secure_connections_only);
+
+/// Two sides that do not bond pair all the same: the key is reported, with
+/// the hint that it is not to be stored, and opens the next encryption for as
+/// long as nothing takes its place.
+fn smoke_pump_pairing_without_bonding() -> TestResult {
+    KEYS_REPORTED.lock().clear();
+    let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(note_new_keys);
+    let result = run_fixture(|| {
+        test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let fake = Arc::new(ScriptedTransport::new());
+        smp888_bring_up_connect(&fake)?;
+        let mut peer = Initiator::new(NarfSmpCrypto, SMP888_PEER_ADDR, SMP888_LOCAL_ADDR);
+        peer.offer(KeyOffer {
+            bonding: false,
+            ..KeyOffer::default()
+        });
+        pair_securely(&fake, &mut peer)?;
+        let held = bond_for(KeyRole::Both).ok_or("the key of the pairing is not held")?;
+        if held.bonding || held.ltk != peer.ltk {
+            return Err("the key counts as one of a bond");
+        }
+        // NEW_LONG_TERM_KEY: not to be stored, the address, MGMT_LTK_P256_UNAUTH.
+        let hinted = KEYS_REPORTED.lock().clone();
+        if hinted != [(0x000a, 0)] {
+            return Err("the key was not reported as one not to be stored");
+        }
+        fake.enqueue_event(smp888_ltk_request_event(SMP888_HANDLE, 0, 0));
+        let _ = pump_once(0);
+        if last_ltk_reply(&fake).as_deref() != Some(&held.ltk[..]) {
+            return Err("the key does not open the next encryption");
+        }
+        Ok(())
+    });
+    if let Some(previous) = previous {
+        narf_filesystem::bluetooth::install_mgmt_event_sink(previous);
+    }
+    result
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_pairing_without_bonding);
+
+/// Event and `store_hint` of the NEW_*_KEY events since the last clear.
+static KEYS_REPORTED: IrqSafeSpinLock<Vec<(u16, u8)>> = IrqSafeSpinLock::new(Vec::new());
+
+fn note_new_keys(event: &[u8]) {
+    let code = u16::from_le_bytes([event[0], event[1]]);
+    // NEW_LINK_KEY, NEW_LONG_TERM_KEY, NEW_IRK, NEW_CSRK.
+    if [0x0009, 0x000a, 0x0018, 0x0019].contains(&code) && event.len() > 6 {
+        KEYS_REPORTED.lock().push((code, event[6]));
+    }
+}
+
+/// Run a Just Works pairing with Secure Connections that `peer` starts, as
+/// far as the peer's last PDU.
+fn pair_securely(
+    fake: &ScriptedTransport,
+    peer: &mut Initiator<NarfSmpCrypto>,
+) -> Result<(), &'static str> {
+    let request = peer.start();
+    let mut to_pump = alloc::vec![request];
+    // Features, public keys with the confirm value, randoms.
+    for _ in 0..3 {
+        let answer = send(fake, &to_pump);
+        to_pump = receive(peer, &answer)?;
+    }
+    let check = peer
+        .confirm_numeric_comparison(true)
+        .map_err(|_| "the peer was not asked whether to pair")?;
+    if smp_user_confirm(0, &SMP888_PEER_ADDR, true) != Some(true) {
+        return Err("the pairing did not wait for its user");
+    }
+    let answer = send(fake, &check);
+    let _ = receive(peer, &answer)?;
+    let on = smp888_encryption_change_event(SMP888_HANDLE, 0, 1);
+    let keys = decode(smp888_step_event(fake, on, SMP888_HANDLE));
+    let mut own = peer.begin_distribution();
+    own.extend(receive(peer, &keys)?);
+    let _ = send(fake, &own);
+    Ok(())
+}

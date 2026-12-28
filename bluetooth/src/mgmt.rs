@@ -163,7 +163,6 @@ const STATUS_NOT_CONNECTED: u8 = 0x02;
 pub(crate) const STATUS_FAILED: u8 = 0x03;
 pub(crate) const STATUS_AUTH_FAILED: u8 = 0x05;
 const STATUS_NOT_PAIRED: u8 = 0x06;
-const STATUS_NO_RESOURCES: u8 = 0x07;
 const STATUS_TIMEOUT: u8 = 0x08;
 const STATUS_BUSY: u8 = 0x0a;
 const STATUS_REJECTED: u8 = 0x0b;
@@ -1361,9 +1360,6 @@ fn pair_device(index: u16, params: &[u8]) -> Vec<u8> {
             // `IoCapability::from_u8` above, but the pump refuses
             // out-of-range bytes with this error.
             cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS)
-        }
-        Some(Err(crate::pump::SmpInitiateError::NoRoom)) => {
-            cmd_status(index, OP_PAIR_DEVICE, STATUS_NO_RESOURCES)
         }
         None => cmd_status(index, OP_PAIR_DEVICE, STATUS_FAILED),
     }
@@ -3486,6 +3482,7 @@ fn load_long_term_keys(index: u16, params: &[u8]) -> Vec<u8> {
             rand,
             authenticated,
             debug: false,
+            bonding: true,
             peer_irk: identity::by_address(index, &peer).map(|i| i.key),
             peer_identity_addr: None,
             peer_csrk: None,
@@ -3835,7 +3832,8 @@ pub fn new_link_key(index: usize, key: &crate::classic_security::LinkKey, store_
 
 /// NEW_LONG_TERM_KEY event (0x000a, Linux `mgmt_new_ltk`):
 /// `store_hint (1)` + the 36-byte key entry LOAD_LONG_TERM_KEYS takes
-/// back. bluetoothd writes the key to disk when `store_hint` is set. A
+/// back. bluetoothd writes the key to disk when `store_hint` is set, which
+/// it is only when the two sides have bonded. A
 /// key for a resolvable or non-resolvable private address is not worth
 /// keeping, as the peer will not come back under it; a peer that pairs
 /// from one is reported under the identity address it named.
@@ -3851,7 +3849,8 @@ pub(crate) fn new_long_term_key(index: usize, bond: &crate::bond_store::Bond) {
     addr.copy_from_slice(&peer[1..7]);
     let random = peer[0] != 0;
     let mut data = Vec::with_capacity(37);
-    data.push(u8::from(!random || is_static_random(&addr)));
+    let lasting = !random || is_static_random(&addr);
+    data.push(u8::from(bond.bonding && lasting));
     data.extend_from_slice(&addr);
     data.push(if random {
         ADDR_LE_RANDOM
@@ -3885,14 +3884,13 @@ pub(crate) fn new_long_term_key(index: usize, bond: &crate::bond_store::Bond) {
 /// NEW_IRK event (0x0018, Linux `mgmt_new_irk`): the identity a peer
 /// handed out in a pairing. `store_hint (1)` + the private address it
 /// paired from (6, zero when that was no resolvable one) + the 23-byte
-/// entry LOAD_IRKS takes back. Every pairing reported here bonded, so the
-/// key is to be kept.
+/// entry LOAD_IRKS takes back. The hint is on when the two sides bonded.
 pub(crate) fn new_irk(index: usize, bond: &crate::bond_store::Bond) {
     let (Some(identity), Some(irk)) = (bond.peer_identity_addr, bond.peer_irk) else {
         return;
     };
     let mut data = Vec::with_capacity(30);
-    data.push(1);
+    data.push(u8::from(bond.bonding));
     if bond.peer_addr[0] == 1 && bond.peer_addr[6] & 0xc0 == 0x40 {
         data.extend_from_slice(&bond.peer_addr[1..7]);
     } else {
@@ -3909,9 +3907,9 @@ pub(crate) fn new_irk(index: usize, bond: &crate::bond_store::Bond) {
 }
 
 /// NEW_CSRK events (0x0019, Linux `mgmt_new_csrk`) for the signing keys of
-/// a pairing that bonded, the peer's and `own`: `store_hint (1)` + address
-/// and type + key type (1) + the key (16). The hint is off for a private
-/// address, under which nothing is to be kept.
+/// a pairing, the peer's and `own`: `store_hint (1)` + address
+/// and type + key type (1) + the key (16). The hint is off without bonding,
+/// and for a private address, under which nothing is to be kept.
 pub(crate) fn new_csrks(index: usize, bond: &crate::bond_store::Bond, own: Option<[u8; 16]>) {
     const REMOTE: u8 = 0x01;
     const AUTHENTICATED: u8 = 0x02;
@@ -3921,7 +3919,8 @@ pub(crate) fn new_csrks(index: usize, bond: &crate::bond_store::Bond, own: Optio
             continue;
         };
         let mut data = Vec::with_capacity(25);
-        data.push(u8::from(identity::is_identity(&bond.peer_addr)));
+        let lasting = identity::is_identity(&bond.peer_addr);
+        data.push(u8::from(bond.bonding && lasting));
         data.extend_from_slice(&le_addr_info(&bond.peer_addr));
         data.push(owner | from_mitm);
         data.extend_from_slice(&key);
@@ -8036,7 +8035,7 @@ mod tests {
             0x02, 0xEC,
         ];
         let known = [0, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
-        let _ = identity::add(
+        identity::add(
             index,
             Irk {
                 identity: known,
@@ -8171,6 +8170,7 @@ mod tests {
                 rand: [0; 8],
                 authenticated: false,
                 debug: false,
+                bonding: true,
                 peer_irk: Some([0x7A; 16]),
                 peer_identity_addr: Some(named),
                 peer_csrk: None,

@@ -13,7 +13,7 @@ use crate::bond_store::{Bond, KeyRole};
 use crate::identity::{self, Irk};
 use crate::smp::{EncKey, Initiator, PairingMethod, Responder};
 
-/// What a completed session that bonds leaves: the keys to store, and the
+/// What a completed session leaves: the keys to store, and the
 /// CSRK this side handed out, which only userspace keeps.
 pub(super) struct Paired {
     /// The peer, its identity and its CSRK, with the long term key of a
@@ -48,6 +48,7 @@ impl Paired {
                 key_size: r.key_size,
                 authenticated: r.method != PairingMethod::JustWorks,
                 debug: r.debug_key && r.is_secure(),
+                bonding: r.bonded,
                 peer_irk: r.peer_irk,
                 peer_identity_addr: r.peer_identity_addr,
                 peer_csrk: r.peer_csrk,
@@ -70,6 +71,7 @@ impl Paired {
                 key_size: i.key_size,
                 authenticated: i.method != PairingMethod::JustWorks,
                 debug: i.debug_key && i.is_secure(),
+                bonding: i.bonded,
                 peer_irk: i.peer_irk,
                 peer_identity_addr: i.peer_identity_addr,
                 peer_csrk: i.peer_csrk,
@@ -97,6 +99,7 @@ fn bonds(bond: Bond, legacy: Option<[Option<(KeyRole, EncKey)>; 2]>) -> Vec<Bond
             key_size: bond.key_size,
             authenticated: bond.authenticated,
             debug: false,
+            bonding: bond.bonding,
             peer_irk: bond.peer_irk,
             peer_identity_addr: bond.peer_identity_addr,
             peer_csrk: bond.peer_csrk,
@@ -105,9 +108,11 @@ fn bonds(bond: Bond, legacy: Option<[Option<(KeyRole, EncKey)>; 2]>) -> Vec<Bond
 }
 
 impl PumpCore {
-    /// Keep the bond a pairing on the link has completed, and hand the
+    /// Hold the keys that a pairing on the link has given, in place of what
+    /// was held for the same peer (`hci_add_ltk`, `hci_add_irk`), and hand the
     /// peer's identity and the keys to userspace (NEW_IRK, NEW_CSRK,
-    /// NEW_LONG_TERM_KEY). A peer that has said who it is goes by its
+    /// NEW_LONG_TERM_KEY), which keeps them if the two sides have bonded. A
+    /// peer that has said who it is goes by its
     /// identity address from here on (Linux `smp_notify_keys`); an identity
     /// that cannot be one is forgotten with its key. A debug key ends with
     /// the pairing unless userspace has debug keys kept, and so does the key
@@ -124,25 +129,17 @@ impl PumpCore {
             rpa.copy_from_slice(&on_air[1..]);
         }
         let named = bond.peer_identity_addr.filter(|_| bond.identity_valid());
-        let known = match (named, bond.peer_irk) {
-            (Some(identity), Some(key)) => {
-                identity::add(self.index as u16, Irk { identity, key, rpa })
-            }
-            _ => false,
-        };
-        match named {
-            Some(identity) if known => {
+        match named.zip(bond.peer_irk) {
+            Some((identity, key)) => {
+                identity::add(self.index as u16, Irk { identity, key, rpa });
                 crate::mgmt::new_irk(self.index, &bond);
                 bond.peer_addr = identity;
                 self.identify_peer(conn_idx, identity);
             }
-            _ => {
+            None => {
                 bond.peer_irk = None;
                 bond.peer_identity_addr = None;
             }
-        }
-        if !self.bonds.has_room_for(&bond.peer_addr) {
-            return;
         }
         crate::mgmt::new_csrks(self.index, &bond, own_csrk);
         for bond in bonds(bond, legacy) {

@@ -94,8 +94,8 @@ pub const LK_AUTH_COMBINATION_P256: u8 = 0x08;
 
 // ── Link key store ──────────────────────────────────────────────────
 
-/// Most link keys one controller holds: as many as one LOAD_LINK_KEYS can
-/// carry (Linux `load_link_keys`, `max_key_count`).
+/// Most link keys that one LOAD_LINK_KEYS takes (Linux `load_link_keys`,
+/// `max_key_count`).
 pub const MAX_LINK_KEYS: usize = (u16::MAX as usize - 3) / 25;
 
 /// One BR/EDR link key, in the shape mgmt `mgmt_link_key_info`
@@ -161,16 +161,14 @@ impl LinkKeyStore {
     }
 
     /// Store `key`, replacing any key for the same peer. Returns the
-    /// replaced key's type. At [`MAX_LINK_KEYS`] the oldest key goes.
+    /// replaced key's type. Only the keys of one load command are limited
+    /// (Linux `hci_add_link_key`).
     pub fn store(&mut self, key: LinkKey) -> Option<u8> {
         let old = self
             .keys
             .iter()
             .position(|k| k.bd_addr == key.bd_addr)
             .map(|i| self.keys.remove(i).key_type);
-        if self.keys.len() >= MAX_LINK_KEYS {
-            self.keys.remove(0);
-        }
         self.keys.push(key);
         old
     }
@@ -709,8 +707,8 @@ mod tests {
             k.bd_addr = [(i >> 8) as u8, i as u8, 0, 0, 0, 0];
             store.store(k);
         }
-        if store.len() != MAX_LINK_KEYS || store.lookup(&[0, 0, 0, 0, 0, 0]).is_some() {
-            return TestResult::Fail("link key store did not evict the oldest key");
+        if store.len() != MAX_LINK_KEYS + 1 || store.lookup(&[0; 6]).is_none() {
+            return TestResult::Fail("a pairing cost another peer its link key");
         }
         if mgmt_status_for(0x05) != mgmt_status::AUTH_FAILED
             || mgmt_status_for(0x04) != mgmt_status::CONNECT_FAILED

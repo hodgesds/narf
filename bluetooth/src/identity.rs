@@ -28,10 +28,6 @@ use zeroize::Zeroize;
 
 use crate::smp::SmpCrypto;
 
-/// How many IRKs a controller keeps: as many as one LOAD_IRKS can carry
-/// (Linux `load_irks`, `max_irk_count`).
-pub(crate) const MAX_IRKS: usize = (u16::MAX as usize - 2) / 23;
-
 /// For how many seconds a resolvable private address of this side is used
 /// (Linux `DEFAULT_RPA_TIMEOUT`), and the bounds of another setting (Linux
 /// `rpa_timeout_set`).
@@ -294,16 +290,21 @@ pub(crate) fn resolve(index: u16, addr: &[u8; 7]) -> [u8; 7] {
 fn find_by_rpa(index: u16, addr: &[u8; 7]) -> Option<Irk> {
     let mut rpa = [0u8; 6];
     rpa.copy_from_slice(&addr[1..]);
-    let known = with(index, |c| c.irks.iter().find(|i| i.rpa == rpa).cloned());
+    let known = with(index, |c| c.irks.iter().rfind(|i| i.rpa == rpa).cloned());
     let found = known.or_else(|| search(index, &rpa))?;
     (!is_blocked(index, KeyKind::Identity, &found.key)).then_some(found)
 }
 
-/// The IRK that made `rpa`, which is remembered with it.
+/// The IRK that made `rpa`, which is remembered with it. Of two peers with
+/// one key it is the one whose key came last (Linux `hci_add_irk` puts a new
+/// one first).
 fn search(index: u16, rpa: &[u8; 6]) -> Option<Irk> {
     // One key at a time, so that the lock is free during the computations.
-    let mut pos = 0;
-    while let Some(irk) = with(index, |c| c.irks.get(pos).cloned()) {
+    let mut left = with(index, |c| c.irks.len());
+    while let Some(irk) = left
+        .checked_sub(1)
+        .and_then(|pos| with(index, |c| c.irks.get(pos).cloned()))
+    {
         if irk_matches(&irk.key, rpa) {
             with(index, |c| {
                 let held = c.irks.iter_mut().find(|i| i.identity == irk.identity);
@@ -313,7 +314,7 @@ fn search(index: u16, rpa: &[u8; 6]) -> Option<Irk> {
             });
             return Some(irk);
         }
-        pos += 1;
+        left -= 1;
     }
     None
 }
@@ -340,23 +341,19 @@ pub(crate) fn address_to_call(index: u16, peer: &[u8; 7]) -> [u8; 7] {
     }
 }
 
-/// Keep `irk`, in place of the one its identity had (Linux `hci_add_irk`).
-/// False when there is no room for another peer's.
-pub(crate) fn add(index: u16, irk: Irk) -> bool {
+/// Keep `irk`, in place of the one its identity had (Linux `hci_add_irk`,
+/// which has no limit; one LOAD_IRKS has).
+pub(crate) fn add(index: u16, irk: Irk) {
     with(index, |c| {
         if let Some(held) = c.irks.iter_mut().find(|i| i.identity == irk.identity) {
             *held = irk;
-            return true;
-        }
-        if c.irks.len() >= MAX_IRKS {
-            return false;
+            return;
         }
         if c.irks.len() == c.irks.capacity() {
             rebuild(&mut c.irks, |_| true);
         }
         c.irks.push(irk);
-        true
-    })
+    });
 }
 
 /// Replace all of controller `index`'s IRKs (Linux `load_irks`). Blocked
@@ -368,7 +365,7 @@ pub(crate) fn load(index: u16, irks: &[Irk]) {
     });
     for irk in irks {
         if !is_blocked(index, KeyKind::Identity, &irk.key) {
-            let _ = add(index, irk.clone());
+            add(index, irk.clone());
         }
     }
 }
@@ -452,9 +449,8 @@ mod tests {
         if resolve(INDEX, &on_air) != on_air {
             return Err("an address resolved without a key");
         }
-        if !add(INDEX, irk(BOB, [7; 16])) || !add(INDEX, irk(ALICE, KEY)) {
-            return Err("there was no room for two keys");
-        }
+        add(INDEX, irk(BOB, [7; 16]));
+        add(INDEX, irk(ALICE, KEY));
         if address_to_call(INDEX, &ALICE) != ALICE {
             return Err("a peer not seen yet is reached at its identity address");
         }
@@ -536,35 +532,34 @@ mod tests {
     }
     kernel_test_in!("bluetooth/identity", smoke_identity_resolves_known_peers);
 
-    /// A full table takes no further peer, and still a new key for one it
-    /// holds.
-    fn smoke_identity_table_is_bounded() -> TestResult {
+    /// A peer has one key, which a new one takes the place of, however many
+    /// peers there are, and of two peers with the same key an address stands
+    /// for the one that came last.
+    fn smoke_identity_newest_key_counts() -> TestResult {
         forget(INDEX);
-        let peer = |n: usize| {
-            let mut identity = [0u8; 7];
-            identity[1..3].copy_from_slice(&(n as u16).to_le_bytes());
-            Irk {
-                identity,
-                key: [n as u8; 16],
-                rpa: [0; 6],
-            }
+        let on_air = random(RPA);
+        let irk = |identity, key| Irk {
+            identity,
+            key,
+            rpa: [0; 6],
         };
-        let filled = (0..MAX_IRKS).all(|n| add(INDEX, peer(n)));
-        let refused = !add(INDEX, peer(MAX_IRKS));
-        let renewed = add(
-            INDEX,
-            Irk {
-                key: [0xEE; 16],
-                ..peer(0)
-            },
-        );
-        let held = by_address(INDEX, &peer(0).identity).map(|i| i.key);
+        add(INDEX, irk(BOB, KEY));
+        add(INDEX, irk(ALICE, KEY));
+        let both = resolve(INDEX, &on_air);
+        // The address seen last is looked up without the key.
+        let again = resolve(INDEX, &on_air);
+        add(INDEX, irk(ALICE, [0xEE; 16]));
+        let renewed = by_address(INDEX, &ALICE).map(|i| i.key);
+        let left = resolve(INDEX, &on_air);
         let len = irks(INDEX).len();
         forget(INDEX);
-        if !filled || !refused || !renewed || held != Some([0xEE; 16]) || len != MAX_IRKS {
-            return TestResult::Fail("the table did not stop at its limit");
+        if [both, again] != [ALICE, ALICE] || left != BOB {
+            return TestResult::Fail("an address does not stand for the peer whose key came last");
+        }
+        if renewed != Some([0xEE; 16]) || len != 2 {
+            return TestResult::Fail("a new key did not take the place of the old one");
         }
         TestResult::Pass
     }
-    kernel_test_in!("bluetooth/identity", smoke_identity_table_is_bounded);
+    kernel_test_in!("bluetooth/identity", smoke_identity_newest_key_counts);
 }
