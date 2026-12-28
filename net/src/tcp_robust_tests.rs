@@ -5237,9 +5237,9 @@ fn smoke_segment_long_in_its_device_queue_is_resent() -> TestResult {
         return TestResult::Fail("setup: the device does not hold the segment");
     }
     let _ = __with_tcb_mut(id, |t| age(t, 1, 2_000));
+    let _ = drain();
     force_rto(id);
-    let held = nic.held();
-    if held.len() != 2 || tcp_parts(&held[1]).0 != 0x10000 {
+    if data_sent() != [(0x10000, 1000)] {
         return TestResult::Fail("a segment the device never completed was not resent");
     }
     TestResult::Pass

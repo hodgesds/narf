@@ -46,9 +46,10 @@
 //! PKS is absent, **PCID** (AMD / pre-SPR Intel), which swaps `CR3` to the BPF
 //! domain's PML4 on entry — a byte-clone of the bootstrap tables, so every BPF
 //! kernel-VA region (per-CPU stack, arena, JIT text) stays mapped, while the
-//! domain's private VA range is its own. On aarch64 that is **MTE**, currently a
-//! structural `SCTLR_EL1`/`GCR_EL1` save (real tag-fault enforcement pairs with
-//! the MTE-tag-aware allocator, a Stage-3 task). Each is entered through the
+//! domain's private VA range is its own. On aarch64 that is **MTE**
+//! (`SCTLR_EL1`/`GCR_EL1` save/restore around the run; tag-fault
+//! enforcement reaches only memory the allocator actually tagged,
+//! and FRAME is untagged). Each is entered through the
 //! same unified `enter_domain` seam. Where no primitive is live the guard is
 //! inert and execution is unconfined exactly as before. As with PKS, the
 //! *mechanism* is complete on every backend; the isolation *strength* grows as

@@ -7036,7 +7036,7 @@ fn run_async_demo() -> ! {
 
     // IOMMU init moved before the initcall stages (see "IOMMU probe
     // before any initcall" above) so no driver holds a physical DMA
-    // address when the `iommu.passthrough=0` opt-in is evaluated.
+    // address when translated-by-default is evaluated.
 
     // NOTE: do NOT call narf_scheduler::init() here. It already
     // ran before AP bring-up (line ~1247) and the queues survive.

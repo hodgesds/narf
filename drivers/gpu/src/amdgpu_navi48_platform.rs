@@ -4165,6 +4165,13 @@ impl Outputs {
 static OUTPUTS: narf_lib::sync::IrqSafeSpinLock<Outputs> =
     narf_lib::sync::IrqSafeSpinLock::new(Outputs::new());
 
+/// The MST root ports ([`Outputs::mst_ports`]), with OUTPUTS released on
+/// return. `for port in OUTPUTS.lock().mst_ports()` would hold the lock
+/// through the loop's body, which takes it again to drop a branch.
+fn mst_root_ports() -> Vec<usize> {
+    OUTPUTS.lock().mst_ports()
+}
+
 /// The connector set: every lightable board port, then each `mst` root's
 /// end-device slots that hold a device (drm_dp_mst adds a connector per
 /// end device found, not per pipe).
@@ -4997,7 +5004,7 @@ fn reconcile_mst_outputs(boot: &boot::ColdBoot, port: usize) {
     let Some(link) = boot.display_mst(port) else {
         return;
     };
-    let mst = OUTPUTS.lock().mst_ports();
+    let mst = mst_root_ports();
     set_connector_shape(boot, &mst);
     let mut outputs = OUTPUTS.lock();
     for (slot, output) in link.outputs.iter().enumerate() {
@@ -7943,7 +7950,7 @@ pub async unsafe fn monitor_displays(
     // Keep a connected branch's connectors and DRM requests even when its
     // CRTCs are off. Only the root's physical removal drops them, once no
     // stream on that branch remains.
-    for port in OUTPUTS.lock().mst_ports() {
+    for port in mst_root_ports() {
         if boot.display_hpd(port) != Ok(false) {
             continue;
         }
@@ -7954,14 +7961,14 @@ pub async unsafe fn monitor_displays(
             .any(|m| m.selection.port == port && m.selection.mst.is_some());
         if !streaming {
             boot.forget_unplugged_display_mst(port)?;
-            let mut left = OUTPUTS.lock().mst_ports();
+            let mut left = mst_root_ports();
             left.retain(|&p| p != port);
             set_connector_shape(boot, &left);
             displays.considered = 0;
             publish_outputs();
         }
     }
-    let mst_ports = OUTPUTS.lock().mst_ports();
+    let mst_ports = mst_root_ports();
     let wants: [(bool, Option<Timing>, SurfaceFormat, boot::PlaneSetup); 4] = {
         let outputs = OUTPUTS.lock();
         core::array::from_fn(|k| {
@@ -8028,7 +8035,7 @@ pub async unsafe fn monitor_displays(
         // connector carrying no sink, as a lighting would start it.
         // SAFETY: as above; no stream runs on the port.
         if crate::out_of_line::boxed!(unsafe { start_plugged_mst(boot, port) }).await? {
-            let mut ports = OUTPUTS.lock().mst_ports();
+            let mut ports = mst_root_ports();
             ports.push(port);
             ports.sort_unstable();
             set_connector_shape(boot, &ports);
@@ -9527,6 +9534,32 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/navi48-kms",
         navi48_outputs_route_connectors_to_any_crtc
+    );
+
+    /// The monitor drops an unplugged branch from inside its loop over the
+    /// MST root ports, so OUTPUTS has to be free in that loop's body.
+    fn navi48_mst_root_loop_leaves_outputs_unlocked() -> TestResult {
+        let saved = core::mem::replace(&mut OUTPUTS.lock().mst, alloc::vec![0, 2]);
+        let (mut seen, mut free) = (Vec::new(), true);
+        for port in mst_root_ports() {
+            seen.push(port);
+            match OUTPUTS.try_lock() {
+                Some(mut outputs) => outputs.mst.retain(|&p| p != port),
+                None => free = false,
+            }
+        }
+        let left = core::mem::replace(&mut OUTPUTS.lock().mst, saved);
+        if !free {
+            return TestResult::Fail("the loop holds OUTPUTS");
+        }
+        if seen != [0, 2] || !left.is_empty() {
+            return TestResult::Fail("the loop missed a root port");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/navi48-kms",
+        navi48_mst_root_loop_leaves_outputs_unlocked
     );
 
     /// A frame the native display cannot take still completes its
