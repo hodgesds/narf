@@ -50,12 +50,11 @@ static DEAD: AtomicCpuMask = AtomicCpuMask::new();
 /// What a CPU's time was charged to before it stopped.
 static CONTEXT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 
-/// How long [`cpu_down`] waits for another change to end, for the CPU to stop,
-/// and [`cpu_up`] for its executor.
+/// How long [`cpu_down`] waits for another change to end, for the CPU to stop
+/// (`cpuhp_wait_for_sync_state`), and [`cpu_up`] for its executor.
 const LOCK_MS: u64 = 10_000;
-/// `cpuhp_wait_for_sync_state`.
 const DEAD_MS: u64 = 10_000;
-const ACTIVE_MS: u64 = 1_000;
+const ACTIVE_MS: u64 = 10_000;
 /// How often [`cpu_down`] asks a CPU whose executor is in a long poll. Each time
 /// takes 100 ms.
 const TRIES: u32 = 20;

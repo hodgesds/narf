@@ -139,17 +139,21 @@ fn boot_error(status: PsciError) -> (HotPlugError, i32) {
 }
 
 /// `__cpu_up` with `cpu_psci_cpu_boot`: start a CPU that is off, and wait up to
-/// 5 s for it to come online.
+/// 5 s for it to come online. One that took longer to turn itself off than [`kill`]
+/// waited gets that time too, where Linux fails at once.
 ///
 /// # Safety
 /// `cpu` was stopped with [`die`], in this kernel or in the one that an image was
 /// taken from; its `AP_STACKS` slot still holds its stack.
 unsafe fn restart(cpu: u32) -> Result<(), HotPlugError> {
+    let mpidr = smp::mpidr_of(cpu);
+    let off = || psci::affinity_info(mpidr, 0) != psci::AFFINITY_LEVEL_ON;
+    let _ = responsive_spin_until(off, Deadline::after_ms(5_000));
     // A hibernation restore may have left it in the caches.
     smp::clean_ap_entry(cpu);
     BOOT_STATUS.store(CPU_MMU_OFF, Ordering::Release);
     // SAFETY: the entry of the APs, with the logical id that it expects.
-    let started = unsafe { smp::cpu_on(smp::mpidr_of(cpu), smp::ap_entry_phys(), cpu.into()) };
+    let started = unsafe { smp::cpu_on(mpidr, smp::ap_entry_phys(), cpu.into()) };
     if let Err(status) = started {
         let (error, errno) = boot_error(status);
         if error != HotPlugError::Denied {

@@ -4,7 +4,6 @@
 
 //! Where tasks go when their CPU goes offline, and an AP that really does.
 
-use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, Invoke};
@@ -114,17 +113,6 @@ fn runs_again() -> bool {
     wait(|| ROUNDS.load(Ordering::Acquire) >= before + 2)
 }
 
-/// [`cpu_up`] once the CPU is off. On aarch64 that may be later than Linux waits
-/// for it (`cpu_psci_cpu_kill`), if the machine is slow.
-fn start_when_off(cpu: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError> {
-    let result = Cell::new(Err(HotPlugError::Firmware));
-    let _ = wait(|| {
-        result.set(cpu_up(cpu, cap));
-        result.get() != Err(HotPlugError::Firmware)
-    });
-    result.get()
-}
-
 /// An AP stops and starts again. A kernel task that is bound to it runs elsewhere
 /// meanwhile, and on it afterwards.
 fn smoke_cpu_down_and_up() -> TestResult {
@@ -162,7 +150,7 @@ fn smoke_cpu_down_and_up() -> TestResult {
     let away = crate::task_affinity(task);
     let ran_away = runs_again() && RAN_ON.load(Ordering::Acquire) != cpu;
 
-    let up = start_when_off(there, &cap);
+    let up = cpu_up(there, &cap);
     let up_again = cpu_up(there, &cap);
     let back = crate::task_affinity(task);
     let came_back = wait(|| RAN_ON.load(Ordering::Acquire) == cpu) && runs_again();

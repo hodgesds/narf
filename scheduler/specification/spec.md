@@ -2557,11 +2557,12 @@ How a CPU stops and starts is up to the architecture. On x86_64 every CPU can:
 another one stops it with INIT and starts it with INIT-SIPI-SIPI. On aarch64
 (`frame/src/aarch64/cpu_hotplug.rs`) a CPU that PSCI started turns itself off with
 `CPU_OFF`, after it has disabled its timer, its PMU interrupt and its SGIs. The one
-that asked polls `AFFINITY_INFO` for up to 100 ms, and `CPU_ON` starts it. The
-firmware's refusals are `HotPlugError::Denied` (`-EPERM`), `Unsupported`
-(`-EOPNOTSUPP`) and `Firmware` (`-EINVAL`); a CPU that does not come online in 5 s
-is `DidNotStart` (`-EIO`). A CPU that came out of a spin table cannot go back into
-it, and the one that a trusted OS is resident on may not go off, so these two stay.
+that asked polls `AFFINITY_INFO` for up to 100 ms, and `CPU_ON` starts it, for
+which a CPU that is still on its way off gets another 5 s. The firmware's refusals
+are `HotPlugError::Denied` (`-EPERM`), `Unsupported` (`-EOPNOTSUPP`) and `Firmware`
+(`-EINVAL`); a CPU that does not come online in 5 s is `DidNotStart` (`-EIO`). A CPU
+that came out of a spin table cannot go back into it, and the one that a trusted OS
+is resident on may not go off, so these two stay.
 
 ### 3.6 Workqueues (`narf_scheduler::workqueue`, Linux `kernel/workqueue.c`)
 

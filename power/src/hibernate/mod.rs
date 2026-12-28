@@ -30,7 +30,7 @@
 //! A refused or failed image boots on normally.
 //!
 //! Both run on the boot CPU and stop the others first. Each is parked
-//! between polls with its queue intact and stopped (INIT), and restarted
+//! between polls with its queue intact and stopped (`stop_parked`), and restarted
 //! afterwards, in the restored image or after a failure.
 
 pub mod arch;

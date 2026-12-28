@@ -14,21 +14,6 @@ use super::*;
 #[cfg(target_arch = "x86_64")]
 use crate::cpufreq::{self, Backend};
 
-/// What `write` answers once the CPU is off. On aarch64 that may be later than
-/// Linux waits for it (`cpu_psci_cpu_kill`), if the machine is slow. Until then the
-/// firmware says that the CPU is on, which is `-EINVAL`.
-fn start_when_off(write: impl Fn() -> Option<Result<(), FsError>>) -> Option<Result<(), FsError>> {
-    let mut answer = None;
-    let _ = narf_scheduler::responsive_spin_until(
-        || {
-            answer = write();
-            answer != Some(Err(FsError::InvalidData))
-        },
-        narf_time::Deadline::after_ms(20_000),
-    );
-    answer
-}
-
 /// `online_store` and `online_show` on a real CPU.
 fn smoke_sysfs_cpu_goes_offline_and_comes_back() -> TestResult {
     let before = narf_lib::smp::online_bitmap();
@@ -48,7 +33,7 @@ fn smoke_sysfs_cpu_goes_offline_and_comes_back() -> TestResult {
     let down = write(b"0\n");
     let is_down = shows("0\n") && !narf_lib::smp::is_online(cpu as u32);
     let down_again = write(b"off");
-    let up = start_when_off(|| write(b"on\n"));
+    let up = write(b"on\n");
     let is_up = shows("1\n") && narf_lib::smp::online_bitmap() == before;
 
     if invalid != Some(Err(FsError::InvalidData)) || !was_online {
