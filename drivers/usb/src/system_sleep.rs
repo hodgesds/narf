@@ -7,7 +7,7 @@
 //   finish_port_resume.
 // Linux kernel credits: see LICENSES.md.
 
-//! System sleep of the USB buses: suspend-to-idle and S3.
+//! System sleep of the USB buses: suspend-to-idle, S3 and hibernation.
 //!
 //! This runs once every class driver has prepared, and undoes itself before
 //! the first one resumes. Each xHCI controller is held first, so that its
@@ -16,7 +16,11 @@
 //! (`xhci::sleep`). The controllers themselves follow in the device phase.
 //! EHCI, OHCI and UHCI controllers do the same in `legacy::sleep`.
 //!
-//! Hibernation leaves the buses up, because the image may go to a USB disk.
+//! Hibernation takes the buses down twice, for the snapshot and for the
+//! power-off, and has them up in between, because the image may go to a USB
+//! disk. That is why this only holds the controllers then, and their disks go
+//! on. The device phase takes each bus down with its controller ([`take_down`],
+//! [`bring_up`]).
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -66,6 +70,29 @@ pub(crate) fn ports_above(slots: &[u8], port_of: impl Fn(u8) -> Option<(u8, u8)>
     ports.into_iter().map(|(_, port)| port).collect()
 }
 
+/// What [`arm`] did on each controller whose bus sleeps.
+static ARMED: IrqSafeSpinLock<Vec<(u8, Armed)>> = IrqSafeSpinLock::new(Vec::new());
+
+pub(crate) fn keep_armed(controller: u8, armed: Armed) {
+    ARMED.lock().push((controller, armed));
+}
+
+pub(crate) fn take_armed(controller: u8) -> Armed {
+    let mut all = ARMED.lock();
+    let found = all.iter().position(|(id, _)| *id == controller);
+    found.map_or_else(Armed::default, |at| all.swap_remove(at).1)
+}
+
+/// The root ports of `controller` with a device behind them that wakes the
+/// system.
+pub(crate) fn armed_root_ports(controller: u8) -> Vec<u8> {
+    let all = ARMED.lock();
+    let armed = all.iter().filter(|(id, _)| *id == controller);
+    armed
+        .flat_map(|(_, armed)| armed.devices.iter().map(|device| device.root_port))
+        .collect()
+}
+
 fn hub(xhci: &Xhci, slot: u8) -> Option<UsbHub> {
     let hubs = HUBS.of(xhci.id()).lock();
     hubs.iter().find(|h| h.hub.slot_id == slot).map(|h| h.hub)
@@ -106,12 +133,17 @@ async fn resume_idle_devices(xhci: &Xhci) {
 }
 
 /// `usb_port_suspend` for every device. One whose `power/wakeup` allows it may
-/// wake the system. Many USB 2 hubs pass a wakeup on only from a suspended
-/// port, so the ports above such a device suspend. The other USB 2 ports
-/// follow the root hub's (global suspend).
-async fn arm(xhci: &Xhci) -> Armed {
+/// wake the system, if anything `wakes` it. Many USB 2 hubs pass a wakeup on
+/// only from a suspended port, so the ports above such a device suspend. The
+/// other USB 2 ports follow the root hub's (global suspend).
+async fn arm(xhci: &Xhci, wakes: bool) -> Armed {
     let mut armed = Armed::default();
-    for device in usb_power::wakeup_devices(xhci.id()) {
+    let devices = if wakes {
+        usb_power::wakeup_devices(xhci.id())
+    } else {
+        Vec::new()
+    };
+    for device in devices {
         // A device that refuses does not prevent the suspend.
         if set_remote_wakeup(xhci, &device, true).await {
             if let Some(hub) = hub(xhci, device.slot).filter(UsbHub::is_super_speed) {
@@ -190,30 +222,41 @@ async fn disarm(xhci: &Xhci, armed: &Armed) {
 
 async fn suspend(xhci: &Xhci) -> Result<Armed, DevicePmError> {
     xhci.hold_for_sleep().await?;
+    let result = go_down(xhci, true).await;
+    if result.is_err() {
+        release(xhci);
+    }
+    result
+}
+
+/// Put the bus of a controller to sleep that is held. After an error it is
+/// awake.
+async fn go_down(xhci: &Xhci, wakes: bool) -> Result<Armed, DevicePmError> {
     let armed = if xhci.needs_recovery() {
         Some(Armed::default())
     } else {
         let _user = xhci.sleep_user();
         resume_idle_devices(xhci).await;
         if msc::flush_for_sleep(xhci).await {
-            Some(arm(xhci).await)
+            Some(arm(xhci, wakes).await)
         } else {
             None
         }
     };
     let Some(armed) = armed else {
         // The bus is still up, and nothing is armed.
-        resume(xhci, &Armed::default()).await;
+        come_up(xhci, &Armed::default()).await;
         return Err(DevicePmError::DriverError);
     };
-    if let Err(error) = xhci.suspend_bus().await {
-        resume(xhci, &armed).await;
+    if let Err(error) = xhci.suspend_bus(wakes).await {
+        come_up(xhci, &armed).await;
         return Err(error);
     }
     Ok(armed)
 }
 
-async fn resume(xhci: &Xhci, armed: &Armed) {
+/// Wake the bus of a controller that stays held.
+async fn come_up(xhci: &Xhci, armed: &Armed) {
     let slept = xhci.bus_sleeps();
     let kept = xhci.resume_bus().await;
     if kept {
@@ -225,6 +268,9 @@ async fn resume(xhci: &Xhci, armed: &Armed) {
         // its state.
         Box::pin(reset_resume::run(xhci, kept)).await;
     }
+}
+
+fn release(xhci: &Xhci) {
     crate::usbfs::notify_resume(xhci.id(), None);
     // hub_activate(HUB_RESUME) looks at every port of every hub.
     for hub in HUBS.of(xhci.id()).lock().iter_mut() {
@@ -233,24 +279,62 @@ async fn resume(xhci: &Xhci, armed: &Armed) {
     xhci.release_after_sleep();
 }
 
-struct UsbSystemPm {
-    armed: IrqSafeSpinLock<Vec<(u8, Armed)>>,
+/// Hold a controller for a hibernation. Its supervisor and the drivers start
+/// nothing new, and its disks go on.
+async fn hold_for_image(xhci: &Xhci) -> Result<(), DevicePmError> {
+    xhci.hold_for_sleep().await?;
+    if !xhci.needs_recovery() {
+        let _user = xhci.sleep_user();
+        resume_idle_devices(xhci).await;
+    }
+    xhci.let_disks_run(true);
+    Ok(())
 }
 
-impl UsbSystemPm {
-    async fn resume_all(&self) {
-        let armed = core::mem::take(&mut *self.armed.lock());
-        for xhci in xhci::controllers() {
-            if !xhci.held_for_sleep() {
-                continue;
-            }
-            match armed.iter().find(|(id, _)| *id == xhci.id()) {
-                Some((_, armed)) => resume(&xhci, armed).await,
-                None => resume(&xhci, &Armed::default()).await,
-            }
-        }
-        legacy::sleep::resume_all(&armed).await;
+/// The bus's part of the freeze and of the power-off in a hibernation.
+pub(crate) async fn take_down(xhci: &Xhci, wakes: bool) -> Result<(), DevicePmError> {
+    if !xhci.quiet_in_sleep().await {
+        return Err(DevicePmError::Busy);
     }
+    keep_armed(xhci.id(), go_down(xhci, wakes).await?);
+    Ok(())
+}
+
+/// The bus's part of the thaw.
+pub(crate) async fn bring_up(xhci: &Xhci) {
+    come_up(xhci, &take_armed(xhci.id())).await;
+}
+
+struct UsbSystemPm;
+
+async fn resume_all() {
+    for xhci in xhci::controllers() {
+        if xhci.held_for_sleep() {
+            bring_up(&xhci).await;
+            release(&xhci);
+        }
+    }
+    legacy::sleep::resume_all().await;
+}
+
+/// Prepare every controller for `target`. After an error some of them are.
+async fn prepare_all(target: SystemSleepState) -> Result<(), DevicePmError> {
+    let image = target == SystemSleepState::S4;
+    for xhci in xhci::controllers() {
+        if image {
+            hold_for_image(&xhci).await?;
+        } else {
+            keep_armed(xhci.id(), suspend(&xhci).await?);
+        }
+    }
+    for controller in legacy::controllers() {
+        if image {
+            legacy::sleep::hold_for_image(&controller).await?;
+        } else {
+            keep_armed(controller.id(), legacy::sleep::suspend(&controller).await?);
+        }
+    }
+    Ok(())
 }
 
 impl AsyncSystemPm for UsbSystemPm {
@@ -260,46 +344,30 @@ impl AsyncSystemPm for UsbSystemPm {
 
     fn prepare_suspend_target<'a>(&'a self, target: SystemSleepState) -> SystemPmFuture<'a> {
         Box::pin(async move {
-            if !matches!(target, SystemSleepState::S0Idle | SystemSleepState::S3) {
+            if !matches!(
+                target,
+                SystemSleepState::S0Idle | SystemSleepState::S3 | SystemSleepState::S4
+            ) {
                 return Ok(());
             }
-            for xhci in xhci::controllers() {
-                match suspend(&xhci).await {
-                    Ok(armed) => self.armed.lock().push((xhci.id(), armed)),
-                    Err(error) => {
-                        self.resume_all().await;
-                        return Err(error);
-                    }
-                }
+            let result = prepare_all(target).await;
+            if result.is_err() {
+                resume_all().await;
             }
-            for controller in legacy::controllers() {
-                match legacy::sleep::suspend(&controller).await {
-                    Ok(armed) => self.armed.lock().push((controller.id(), armed)),
-                    Err(error) => {
-                        self.resume_all().await;
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(())
+            result
         })
     }
 
     fn resume_from_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
         Box::pin(async move {
-            self.resume_all().await;
+            resume_all().await;
             Ok(())
         })
     }
 }
 
 pub(crate) fn register() {
-    narf_power::system_pm::register_async_system_pm(
-        "usb-bus",
-        Arc::new(UsbSystemPm {
-            armed: IrqSafeSpinLock::new(Vec::new()),
-        }),
-    );
+    narf_power::system_pm::register_async_system_pm("usb-bus", Arc::new(UsbSystemPm));
 }
 
 #[cfg(feature = "kernel-test")]

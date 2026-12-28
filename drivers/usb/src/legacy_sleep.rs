@@ -25,13 +25,16 @@
 //! The "usb-bus" hook (`system_sleep`) holds each controller, so that its
 //! supervisor starts nothing new, arms the devices that may wake the system,
 //! and puts the bus to sleep. The controller itself follows in the device
-//! phase ([`ControllerPm`]), below which the PCI layer uses D3.
+//! phase ([`ControllerPm`]), below which the PCI layer uses D3. In a
+//! hibernation the hook only holds the controller, and the device phase takes
+//! the bus down with it.
 //!
 //! What was queued stays queued, and goes on after the sleep. A controller
 //! that lost its state starts again with all ports off. The devices that can go
 //! on after a reset are then set up again (`super::persist`). The supervisor
 //! sees that the others are gone, and enumerates them anew.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
@@ -50,7 +53,9 @@ use super::{
 use crate::device::USBDevice;
 use crate::ehci::{self, op_regs, UsbSts};
 use crate::ohci::{self, HcControl, HcRhPortStatus, Hcfs};
-use crate::system_sleep::{ports_above, Armed, PORT_RESUME_MS, PORT_SUSPEND_MS};
+use crate::system_sleep::{
+    keep_armed, ports_above, take_armed, Armed, PORT_RESUME_MS, PORT_SUSPEND_MS,
+};
 use crate::uhci::{self, UsbCmd as UhciCmd};
 use crate::usb_power::Sleeper;
 use crate::{attach, control, hub, usb_power, usbdev};
@@ -124,6 +129,11 @@ pub(super) struct Sleep {
     bus_suspended: AtomicBool,
     /// The controller has to start anew.
     lost: AtomicBool,
+    /// Its transfers are stopped in a boot that restores an image.
+    paused: AtomicBool,
+    /// This kernel took the controller down to power the machine off. Not set
+    /// in a hibernation image, which is taken before.
+    powered_off: AtomicBool,
     /// EHCI ports that this suspend put to sleep (`bus_suspended`).
     ports: IrqSafeSpinLock<Vec<u8>>,
     /// EHCI ports that a companion had at the suspend (`owned_ports`).
@@ -142,6 +152,8 @@ impl Sleep {
             stopped: AtomicBool::new(false),
             bus_suspended: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            powered_off: AtomicBool::new(false),
             ports: IrqSafeSpinLock::new(Vec::new()),
             companion_ports: IrqSafeSpinLock::new(Vec::new()),
             frame_interval: AtomicU32::new(0),
@@ -425,10 +437,11 @@ impl LegacyController {
     }
 
     /// `hcd_bus_suspend` on a held controller. After an error
-    /// [`Self::resume_bus`] brings the bus back.
-    async fn suspend_bus(&self) -> Result<(), DevicePmError> {
+    /// [`Self::resume_bus`] brings the bus back. The root hub does not wake the
+    /// system if `wakes` is false.
+    async fn suspend_bus(&self, wakes: bool) -> Result<(), DevicePmError> {
         let sleep = &self.sleep;
-        let hub_wakes = self.root_hub_wakes();
+        let hub_wakes = wakes && self.root_hub_wakes();
         sleep.hub_wakes.store(hub_wakes, Ordering::SeqCst);
         if self.halted() {
             // It does not work. The resume starts it anew.
@@ -980,10 +993,12 @@ impl LegacyController {
         }
     }
 
-    /// Stop the transfers for the snapshot of a hibernation. The bus does not
-    /// suspend, except on UHCI, which has nothing less.
+    /// Stop the transfers in a boot that restores an image, where nobody holds
+    /// the controller. The bus does not suspend, except on UHCI, which has
+    /// nothing less.
     fn pause(&self) -> Result<(), DevicePmError> {
         self.hold();
+        self.sleep.paused.store(true, Ordering::SeqCst);
         if self.halted() {
             return Ok(());
         }
@@ -1011,6 +1026,7 @@ impl LegacyController {
     }
 
     fn unpause(&self) {
+        self.sleep.paused.store(false, Ordering::SeqCst);
         if self.sleep.stopped.swap(false, Ordering::SeqCst) {
             match self.kind {
                 Kind::Ehci => self.regs.write32(self.op(op_regs::USBCMD), EHCI_COMMAND),
@@ -1028,8 +1044,7 @@ impl LegacyController {
         self.release();
     }
 
-    /// The restored image finds a controller that the boot kernel used, and
-    /// a power-off that failed one that was in D3 with its bus awake. The
+    /// The restored image finds a controller that the boot kernel used. The
     /// "usb-bus" hook starts it anew.
     fn restore(&self) {
         self.hold();
@@ -1039,6 +1054,35 @@ impl LegacyController {
         }
         self.sleep.lost.store(true, Ordering::SeqCst);
     }
+}
+
+/// Put the bus and the controller to sleep in the device phase of a
+/// hibernation. After an error both are awake.
+fn take_down(
+    controller: &Arc<LegacyController>,
+    bus_wakes: bool,
+    wakes: bool,
+) -> Result<(), DevicePmError> {
+    let result =
+        narf_scheduler::block_on_spin(Box::pin(go_down(controller, bus_wakes))).and_then(|armed| {
+            keep_armed(controller.id, armed);
+            controller.suspend_controller(wakes)
+        });
+    if result.is_err() {
+        bring_up(controller);
+    }
+    result
+}
+
+/// The other way round. The controller stays held. The end of the sleep looks
+/// after devices that lost their state ([`resume_all`]): their supervisor does
+/// not run here.
+fn bring_up(controller: &Arc<LegacyController>) {
+    if controller.regs.asleep.load(Ordering::SeqCst) {
+        controller.resume_controller();
+    }
+    let armed = take_armed(controller.id);
+    narf_scheduler::block_on_spin(Box::pin(resume(controller, &armed)));
 }
 
 /// `usb_hcd_pci_pm_ops` over one controller.
@@ -1056,17 +1100,47 @@ impl DevicePmOps for ControllerPm {
         self.controller.resume_controller();
         Ok(())
     }
+    /// `hcd_pci_freeze`: nothing wakes the system during the snapshot.
     fn freeze(&self) -> Result<(), DevicePmError> {
-        self.controller.pause()
+        if self.controller.sleep.held() {
+            take_down(&self.controller, false, false)
+        } else {
+            self.controller.pause()
+        }
     }
     fn thaw(&self) -> Result<(), DevicePmError> {
-        self.controller.unpause();
+        if self.controller.sleep.paused.load(Ordering::SeqCst) {
+            self.controller.unpause();
+        } else {
+            bring_up(&self.controller);
+        }
         Ok(())
     }
+    /// `hcd_pci_suspend`: a device or a port may wake the machine from S4.
     fn poweroff(&self) -> Result<(), DevicePmError> {
-        self.controller.pause()
+        if self.controller.sleep.held() {
+            let wakes = narf_bus::wakeup::device_may_wakeup(&self.device);
+            take_down(&self.controller, true, wakes)?;
+        } else {
+            self.controller.pause()?;
+        }
+        self.controller
+            .sleep
+            .powered_off
+            .store(true, Ordering::SeqCst);
+        Ok(())
     }
+    /// In the restored image, or after a power-off that failed, which left the
+    /// controller as [`Self::poweroff`] did.
     fn restore(&self) -> Result<(), DevicePmError> {
+        if self
+            .controller
+            .sleep
+            .powered_off
+            .swap(false, Ordering::SeqCst)
+        {
+            return self.thaw();
+        }
         self.controller.restore();
         Ok(())
     }
@@ -1162,9 +1236,14 @@ async fn port_woke(controller: &Arc<LegacyController>, (slot, port): (u8, u8)) -
 /// `usb_port_suspend` for the devices that may wake the system, and
 /// `usb_port_disable` for those that end every sleep. The other devices follow
 /// their root port.
-async fn arm(controller: &Arc<LegacyController>) -> Armed {
+async fn arm(controller: &Arc<LegacyController>, wakes: bool) -> Armed {
     let mut armed = Armed::default();
-    for device in usb_power::wakeup_devices(controller.id) {
+    let devices = if wakes {
+        usb_power::wakeup_devices(controller.id)
+    } else {
+        Vec::new()
+    };
+    for device in devices {
         // A device that refuses does not prevent the suspend.
         if set_remote_wakeup(controller, &device, true).await {
             armed.devices.push(device);
@@ -1206,22 +1285,38 @@ async fn disarm(controller: &Arc<LegacyController>, armed: &Armed) {
     }
 }
 
+/// Hold `controller` for a hibernation: its supervisor starts nothing new.
+pub(crate) async fn hold_for_image(
+    controller: &Arc<LegacyController>,
+) -> Result<(), DevicePmError> {
+    controller.hold();
+    if controller.sleep.drained().await {
+        return Ok(());
+    }
+    controller.release();
+    Err(DevicePmError::Busy)
+}
+
 /// Put the bus of `controller` to sleep. After an error it is awake.
 pub(crate) async fn suspend(controller: &Arc<LegacyController>) -> Result<Armed, DevicePmError> {
-    controller.hold();
-    if !controller.sleep.drained().await {
+    hold_for_image(controller).await?;
+    let result = go_down(controller, true).await;
+    if result.is_err() {
+        persist(core::slice::from_ref(controller)).await;
         controller.release();
-        return Err(DevicePmError::Busy);
     }
+    result
+}
+
+/// The same for a controller that is held, which it stays.
+async fn go_down(controller: &Arc<LegacyController>, wakes: bool) -> Result<Armed, DevicePmError> {
     let armed = if controller.halted() {
         Armed::default()
     } else {
-        arm(controller).await
+        arm(controller, wakes).await
     };
-    if let Err(error) = controller.suspend_bus().await {
+    if let Err(error) = controller.suspend_bus(wakes).await {
         resume(controller, &armed).await;
-        persist(core::slice::from_ref(controller)).await;
-        controller.release();
         return Err(error);
     }
     Ok(armed)
@@ -1265,17 +1360,15 @@ async fn persist(held: &[Arc<LegacyController>]) {
     settles(PERSIST_MS, || asked.iter().all(|c| done(c))).await;
 }
 
-/// Wake every bus that sleeps; `armed` is what [`suspend`] gave for each. An
-/// EHCI controller comes after its companions (`ehci_wait_for_companions`):
-/// one that starts anew takes all ports first.
-pub(crate) async fn resume_all(armed: &[(u8, Armed)]) {
+/// Wake every bus that sleeps, and let go of the controllers. An EHCI
+/// controller comes after its companions (`ehci_wait_for_companions`): one that
+/// starts anew takes all ports first.
+pub(crate) async fn resume_all() {
     let mut held = controllers();
     held.retain(|controller| controller.sleep.held());
     held.sort_by_key(|controller| controller.kind == Kind::Ehci);
     for controller in &held {
-        let nothing = Armed::default();
-        let armed = armed.iter().find(|(id, _)| *id == controller.id);
-        resume(controller, armed.map_or(&nothing, |(_, armed)| armed)).await;
+        resume(controller, &take_armed(controller.id)).await;
     }
     // Once each port is with the controller that has it.
     persist(&held).await;

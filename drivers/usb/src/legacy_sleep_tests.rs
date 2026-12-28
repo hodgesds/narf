@@ -350,6 +350,53 @@ kernel_test_in!(
     smoke_legacy_sleep_uhci_controller
 );
 
+/// The snapshot and the power-off of a hibernation put the bus to sleep with
+/// its controller. In between it is awake, and still held. A boot that restores
+/// an image only stops the lists.
+fn smoke_legacy_sleep_around_an_image() -> TestResult {
+    let Some((c, _window)) = rig(Kind::Ohci) else {
+        return TestResult::Skip("no DMA memory");
+    };
+    let c = Arc::new(c);
+    c.ohci_start_lists();
+    if block_on_spin(hold_for_image(&c)).is_err() || c.halted() {
+        return TestResult::Fail("the bus is not awake for the memory of the image");
+    }
+    for _ in 0..2 {
+        if take_down(&c, false, false).is_err() || !c.regs.asleep.load(Ordering::SeqCst) {
+            return TestResult::Fail("the controller did not sleep");
+        }
+        // The register window is open again to look at the bus.
+        c.regs.asleep.store(false, Ordering::SeqCst);
+        let control = c.hc_control();
+        c.regs.asleep.store(true, Ordering::SeqCst);
+        if control.hcfs() != Hcfs::Suspend || !ohci_kept(control.0) {
+            return TestResult::Fail("the bus did not sleep");
+        }
+        bring_up(&c);
+        if c.regs.asleep.load(Ordering::SeqCst)
+            || c.halted()
+            || c.hc_control().0 & OHCI_LISTS != OHCI_LISTS
+            || !c.sleep.held()
+        {
+            return TestResult::Fail("the bus is not awake for the image");
+        }
+    }
+    c.release();
+    if c.pause().is_err() || c.halted() || c.hc_control().0 & OHCI_LISTS != 0 {
+        return TestResult::Fail("the lists run while the image comes back");
+    }
+    c.unpause();
+    if c.sleep.held() || c.hc_control().0 & OHCI_LISTS != OHCI_LISTS {
+        return TestResult::Fail("the controller did not go on without an image");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/legacy-sleep",
+    smoke_legacy_sleep_around_an_image
+);
+
 /// A companion keeps the port that it got until the hardware takes it back.
 fn smoke_legacy_companion_keeps_its_port() -> TestResult {
     let Some((c, _window)) = rig(Kind::Ehci) else {

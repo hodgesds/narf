@@ -3691,7 +3691,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
     fn held_back(&self) -> Option<narf_block::registry::HeldBack> {
         let (xhci, dev) = self.transport_snapshot().ok()?;
         let (controller, slot_id) = (dev.controller, dev.slot_id);
-        if !has_long_command(controller, slot_id) && !xhci.held_for_sleep() {
+        if !has_long_command(controller, slot_id) && !xhci.holds_disks() {
             return None;
         }
         let waiting = Waiting::new(controller, slot_id);

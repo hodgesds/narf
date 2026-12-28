@@ -426,11 +426,19 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     until they resume or prepare them, which selects the interface and the
     rate again (`StreamState::need_setup`). The mixer gets its values back at
     the resume (`usb_audio_suspend`, `usb_audio_resume`).
-  - Hibernation leaves the buses up, since the image may go to a USB disk:
-    the controllers only halt and run around the snapshot. The resumed image
-    resets every controller, and USB persist sets the devices up again as after
-    a sleep. A power-off that failed runs them again
-    instead, because the image that is then dropped may be on a USB disk.
+  - Hibernation: the hook only holds the controllers and waits for the work in
+    progress, since memory for the image may still go to a USB disk. Disks go
+    on (`Sleep::disks_run`). The callbacks of the device phase take the bus
+    down with its controller, as above. For the snapshot nothing is armed
+    (`hcd_pci_freeze`). The thaw wakes the bus, and the image may go to a USB
+    disk. For the power-off the devices and root hubs that may wake the
+    machine are armed (`hcd_pci_suspend` as `.poweroff`), and the `power/wakeup`
+    of the controller decides about it. The resumed image resets every
+    controller, and USB persist sets the devices up again as after a sleep
+    (`hcd_pci_restore`). A power-off that failed wakes the bus instead, because
+    the image that is then dropped may be on a USB disk. In a boot that
+    restores an image nobody holds the controllers: they halt before the jump,
+    and run again if there is none.
   - A module's driver goes on after a reset if it registered with
     `DRIVER_RESET_RESUME`, no request of it runs and it selected no alternate
     setting (`module_datapath::reset_resumes`). Its endpoints are configured
@@ -495,9 +503,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     and the drivers go on: hubs, HID, the network adapters and modules that say
     so. The port of any other device that lost its state goes off, and the
     supervisor detaches the device and enumerates what is there.
-  - For the snapshot of a hibernation EHCI and OHCI stop their lists and keep
-    the bus awake, and UHCI goes into Global Suspend. The restored image
-    starts all of them anew.
+  - Hibernation goes as on xHCI (`take_down`, `bring_up`), and the restored
+    image starts all of them anew. In the boot that restores it, EHCI and OHCI
+    only stop their lists, and UHCI goes into Global Suspend. A controller that
+    loses its state between the snapshot and the power-off starts at once, but
+    its devices are set up again only at the end, by the supervisor.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.
