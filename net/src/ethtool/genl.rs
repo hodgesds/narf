@@ -1542,6 +1542,7 @@ mod notify_tests {
     use super::*;
     use core::sync::atomic::{AtomicBool, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::sync::SharedRegistryLock;
 
     const NAME: &str = "ethntf0";
     static CAPTURE: AtomicBool = AtomicBool::new(false);
