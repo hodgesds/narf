@@ -2012,7 +2012,8 @@ impl Shared {
             sync: 0,
             out,
         };
-        if let Err(e) = self.state.lock().engine.submit(submit) {
+        let submitted = self.state.lock().engine.submit(submit);
+        if let Err(e) = submitted {
             uncharge(charge_bytes);
             return Err(e);
         }

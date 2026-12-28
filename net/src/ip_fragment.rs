@@ -862,7 +862,8 @@ pub fn stats_in(net_ns_id: u64) -> ReasmStats {
 
 /// `fqdir_exit`: a dead namespace's queues are freed without ICMP.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    if let Some(dir) = FQDIRS.lock().remove(&net_ns_id) {
+    let dir = FQDIRS.lock().remove(&net_ns_id);
+    if let Some(dir) = dir {
         QUEUE_COUNT.fetch_sub(dir.queues.len(), Ordering::Relaxed);
     }
 }

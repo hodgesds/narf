@@ -12775,7 +12775,9 @@ impl SocketFile {
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
-                        if let Some(namespace) = self.net_namespace.lock().clone() {
+                        let namespace = self.net_namespace.lock().clone();
+                        #[cfg(feature = "container")]
+                        if let Some(namespace) = namespace {
                             child.set_net_namespace(namespace);
                         }
                         // `inet_csk_accept` hands back the child sock whose
@@ -13050,7 +13052,9 @@ impl SocketFile {
                     server_end.set_device_option(bound);
                 }
                 #[cfg(feature = "container")]
-                if let Some(namespace) = listener.net_namespace.lock().clone() {
+                let namespace = listener.net_namespace.lock().clone();
+                #[cfg(feature = "container")]
+                if let Some(namespace) = namespace {
                     server_end.set_net_namespace(namespace);
                 }
                 {
@@ -14592,7 +14596,9 @@ impl SocketFile {
                     server_end.set_device_option(local_dev);
                 }
                 #[cfg(feature = "container")]
-                if let Some(namespace) = listener.net_namespace.lock().clone() {
+                let namespace = listener.net_namespace.lock().clone();
+                #[cfg(feature = "container")]
+                if let Some(namespace) = namespace {
                     server_end.set_net_namespace(namespace);
                 }
                 {
@@ -15557,7 +15563,8 @@ impl Drop for SocketFile {
                 narf_net::netlink_generic::notify_release(self.net_ns_id(), portid);
             }
         }
-        if let Some(echo) = self.icmp_echo.lock().socket.take() {
+        let echo = self.icmp_echo.lock().socket.take();
+        if let Some(echo) = echo {
             narf_net::icmp_sock::icmp_echo_close(&echo);
         }
         if let SocketState::Packet { sock } = &*self.state.lock() {

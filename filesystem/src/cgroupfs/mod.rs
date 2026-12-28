@@ -2146,7 +2146,8 @@ fn cgroup_path_relative(cg: &Arc<Cgroup>, nsroot: &Arc<Cgroup>) -> String {
 /// `Type=notify` service timed out.
 pub fn proc_pid_cgroup(pid: u64, reader_pid: u64) -> Vec<u8> {
     let cg = cgroup_of(pid);
-    let path = match TASK_NS_ROOT.lock().get(&reader_pid).cloned() {
+    let namespace = TASK_NS_ROOT.lock().get(&reader_pid).cloned();
+    let path = match namespace {
         Some(namespace) => cgroup_path_relative(&cg, &namespace.root),
         None => cgroup_path(&cg),
     };
@@ -3640,7 +3641,8 @@ fn check_limits_for_new_child(parent: &Arc<Cgroup>) -> Result<(), FsError> {
                 return Err(FsError::TryAgain);
             }
         }
-        if let Some(maxn) = *c.max_descendants.lock() {
+        let maxn = *c.max_descendants.lock();
+        if let Some(maxn) = maxn {
             if c.nr_descendants() + 1 > maxn {
                 return Err(FsError::TryAgain);
             }

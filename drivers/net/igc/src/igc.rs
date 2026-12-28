@@ -1325,11 +1325,11 @@ impl Igc {
         }
         let mut stamped = false;
         if let Some(cookie) = timing.timestamp_cookie {
-            if let Ok(command) = self
+            let reserved = self
                 .ptp
                 .lock()
-                .reserve(q, cookie, narf_time::monotonic_ns())
-            {
+                .reserve(q, cookie, narf_time::monotonic_ns());
+            if let Ok(command) = reserved {
                 options.command = command;
                 stamped = true;
                 // The timestamp is collected by maintenance, which now runs

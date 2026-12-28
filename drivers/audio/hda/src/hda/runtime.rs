@@ -2644,7 +2644,8 @@ impl Drop for IntelHda {
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         let stopped = wait(|| unsafe { self.bar0.read32(REG_GCTL) } & 1 == 0, 100);
         for stream in &self.streams {
-            if let Some(ring) = stream.lock().ring.take() {
+            let ring = stream.lock().ring.take();
+            if let Some(ring) = ring {
                 if !stopped {
                     core::mem::forget(ring);
                 }

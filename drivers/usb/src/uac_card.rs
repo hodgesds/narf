@@ -294,7 +294,8 @@ impl UacCardState {
                 shared.invalidate_generation();
             }
         }
-        if let Some(idx) = self.card_index.lock().take() {
+        let idx = self.card_index.lock().take();
+        if let Some(idx) = idx {
             sound::unregister_hardware_card(idx);
         }
     }

@@ -546,7 +546,8 @@ fn publish_with_control(
         });
         control.generation.fetch_add(1, Ordering::Release);
     }
-    if let Some(cell) = control.cell.lock().upgrade() {
+    let cell = control.cell.lock().upgrade();
+    if let Some(cell) = cell {
         cell.user_rt
             .store(config.policy.needs_authority(), Ordering::Release);
         cell.rt_priority.store(

@@ -2013,7 +2013,8 @@ pub(crate) fn remove_scan_iface() {
     iface.withdraw_p2p_metadata();
     iface.clear_scan_cache();
     narf_wireless::registry::unregister(&iface.name);
-    if let Some(cap) = iface.registration_cap.lock().take() {
+    let cap = iface.registration_cap.lock().take();
+    if let Some(cap) = cap {
         narf_net::registry().unregister_for_handle(&cap);
     }
     narf_net::iface::unregister(&iface.name);

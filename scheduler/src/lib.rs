@@ -9388,7 +9388,8 @@ pub fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
         }
     }
     for slot in ACTIVE_USER_AS.iter() {
-        if let Some(addr_space) = slot.lock().clone() {
+        let current_addr_space = slot.lock().clone();
+        if let Some(addr_space) = current_addr_space {
             push_unique(addr_space);
         }
     }

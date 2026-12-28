@@ -299,7 +299,8 @@ impl Mailbox {
             .submit_user_batch(now, pending.context.clone(), pending.batch)
             .unwrap();
         *pending.reply.result.lock() = Some(Ok(fence.clone()));
-        if let Some(waker) = pending.reply.waker.lock().take() {
+        let waker = pending.reply.waker.lock().take();
+        if let Some(waker) = waker {
             waker.wake();
         }
         (pending.context, fence)

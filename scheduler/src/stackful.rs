@@ -263,7 +263,8 @@ fn try_acquire_kernel_stack(
             return Ok(stack);
         }
         // Tier 2: global depot.
-        if let Some(stack) = STACK_DEPOT.lock().pop() {
+        let depot = STACK_DEPOT.lock().pop();
+        if let Some(stack) = depot {
             KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
             return Ok(stack);
         }
@@ -7984,7 +7985,8 @@ pub mod tests {
         }
         let lost = !DONE.load(Ordering::Acquire);
         STOP.store(true, Ordering::Release);
-        if let Some(w) = RESCUE.lock().take() {
+        let w = RESCUE.lock().take();
+        if let Some(w) = w {
             w.wake_by_ref();
         }
         for _ in 0..8 {
@@ -10628,7 +10630,8 @@ pub mod tests {
         impl Future for Revoker {
             type Output = ();
             fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-                if let Some(c) = self.slot.lock().take() {
+                let c = self.slot.lock().take();
+                if let Some(c) = c {
                     c.revoke();
                 }
                 DONE_REV.store(true, Ordering::Release);

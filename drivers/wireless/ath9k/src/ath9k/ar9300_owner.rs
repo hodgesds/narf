@@ -1968,7 +1968,9 @@ fn wow_resume(o: &mut Owner) -> Result<(), narf_power::device_pm::DeviceSuspendE
     );
     // cfg80211_report_wowlan_wakeup on the configuring netdev.
     #[cfg(feature = "builtin")]
-    if let Some(name) = *WOW_NETDEV.lock() {
+    let name = *WOW_NETDEV.lock();
+    #[cfg(feature = "builtin")]
+    if let Some(name) = name {
         narf_wireless::nl80211::report_wowlan_wakeup(name, wakeup.cfg80211().as_ref());
     }
     // The RF-kill switch may have moved while asleep.

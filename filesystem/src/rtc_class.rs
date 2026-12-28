@@ -569,7 +569,8 @@ pub fn register_hardware(hw: Arc<dyn RtcHardware>) {
     if !WORKER_SPAWNED.swap(true, Ordering::AcqRel) {
         narf_scheduler::spawn(worker());
     }
-    if let Some(rtc0) = RTC0.lock().clone() {
+    let rtc0 = RTC0.lock().clone();
+    if let Some(rtc0) = rtc0 {
         add_name_attr(&rtc0);
         if can_wake {
             add_wakealarm_attr(&rtc0);
@@ -587,7 +588,8 @@ pub fn unregister_hardware() {
     core.hw = None;
     core.irq_freq = 1;
     drop(core);
-    if let Some(rtc0) = RTC0.lock().clone() {
+    let rtc0 = RTC0.lock().clone();
+    if let Some(rtc0) = rtc0 {
         kobject_remove_attr(&rtc0, "wakealarm");
         add_name_attr(&rtc0);
     }

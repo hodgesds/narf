@@ -198,7 +198,8 @@ impl HwQueue {
             }
         }
         if n > 0 {
-            for w in self.space.lock().drain(..) {
+            let waiting = core::mem::take(&mut *self.space.lock());
+            for w in waiting {
                 w.wake();
             }
         }
@@ -286,7 +287,8 @@ impl HwQueue {
         for st in &posted {
             st.finish(FAILED);
         }
-        for w in self.space.lock().drain(..) {
+        let waiting = core::mem::take(&mut *self.space.lock());
+        for w in waiting {
             w.wake();
         }
         drop(posted);
@@ -905,7 +907,8 @@ impl VirtioCryptoPci {
         // After the reset completes the device no longer reads or
         // writes any ring or buffer (§2.4).
         let _ = reset(&self.regs.common);
-        if let Some(mut st) = self.irq.lock().take() {
+        let st = self.irq.lock().take();
+        if let Some(mut st) = st {
             // SAFETY: the driver owns the device; handlers are removed
             // and synchronised below before their state is freed.
             unsafe { st.table.disable() };

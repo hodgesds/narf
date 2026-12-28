@@ -550,7 +550,8 @@ pub fn __reset_for_test() {
             .collect()
     };
     for shard in &ANONYMOUS_PAGES {
-        if let Some(refs) = core::mem::take(&mut *shard.refs.lock()) {
+        let refs = core::mem::take(&mut *shard.refs.lock());
+        if let Some(refs) = refs {
             frames.extend(refs.into_keys());
         }
     }

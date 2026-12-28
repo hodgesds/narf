@@ -2685,7 +2685,8 @@ fn subscribe_event(
         }
     }
     if ev_type == V4L2_EVENT_CTRL && flags & V4L2_EVENT_SUB_FL_SEND_INITIAL != 0 {
-        if let Some(c) = dev.lock().controls.iter().find(|c| c.id == id).copied() {
+        let c = dev.lock().controls.iter().find(|c| c.id == id).copied();
+        if let Some(c) = c {
             emit_ctrl_event(events, &c);
         }
     }

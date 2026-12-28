@@ -1098,11 +1098,13 @@ pub fn aq_pci_probe_numvecs(caps: &AqHwCaps, online_cpus: u32) -> u32 {
 /// `aq_pci_free_irq_vectors` (`pci_free_irq_vectors`): MSI-X / MSI off,
 /// INTx disabled again, every vector returned.
 pub fn aq_pci_free_irq_vectors(p: &AqPciDev) {
-    if let Some(mut t) = p.msix.lock().take() {
+    let t = p.msix.lock().take();
+    if let Some(mut t) = t {
         // SAFETY: the driver owns the function's MSI-X table.
         unsafe { t.disable() };
     }
-    if let Some(cfg) = p.msi.lock().take() {
+    let cfg = p.msi.lock().take();
+    if let Some(cfg) = cfg {
         // SAFETY: the driver owns the function's configuration space.
         let _ = unsafe { narf_bus::msi::disable(&cfg) };
     }
@@ -1115,7 +1117,8 @@ pub fn aq_pci_free_irq_vectors(p: &AqPciDev) {
     free_irq_legacy(p);
     let line = p.intx_line.lock().take();
     let owned = line.as_ref().map(|l| l.vector());
-    for v in core::mem::take(&mut *p.vectors.lock()) {
+    let vectors = core::mem::take(&mut *p.vectors.lock());
+    for v in vectors {
         if Some(v) != owned {
             let _ = narf_interrupts::vector::free(v);
         }

@@ -86,7 +86,8 @@ impl ClearBackend {
         assert!(request.object.in_vram_pool(&self.pool));
         let fence = gt.clear_vram(now, request.object, request.epoch).unwrap();
         *request.reply.result.lock() = Some(Ok(fence.clone()));
-        if let Some(waker) = request.reply.waker.lock().take() {
+        let waker = request.reply.waker.lock().take();
+        if let Some(waker) = waker {
             waker.wake();
         }
         (fence, weak)

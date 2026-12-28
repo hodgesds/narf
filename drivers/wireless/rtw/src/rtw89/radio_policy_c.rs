@@ -835,7 +835,8 @@ impl Qualification {
                         .active_envelope()
                         .map_err(|_| super::power::Error::Access)?;
                     check_envelope(&domain, envelope).map_err(|_| super::power::Error::Access)?;
-                    match *q.active.lock() {
+                    let active = *q.active.lock();
+                    match active {
                         (active, None) if active == Profile::INITIAL => (self.operation)(),
                         (active, six) => match q.channel(active, six) {
                             Some(record) => record.invoke(self.operation),

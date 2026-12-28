@@ -3509,7 +3509,8 @@ fn smoke_pci_config_save_restore_round_trip_via_ops() -> TestResult {
         fn resume(&self) -> Result<(), DevicePmError> {
             self.resumes.fetch_add(1, Ordering::SeqCst);
             // Re-apply the saved cfg.
-            if let Some(snap) = *self.saved.lock() {
+            let snap = *self.saved.lock();
+            if let Some(snap) = snap {
                 *self.live.lock() = snap;
             }
             Ok(())
@@ -4304,7 +4305,7 @@ kernel_test_in!(
 /// An interrupt-context `power_off()` request is served by the worker as
 /// the kernel power-off the caller asked for: no poweroff command, no sync.
 fn smoke_orderly_irq_request_is_kernel_power_off() -> TestResult {
-    use crate::orderly::{OrderlyOutcome, OrderlyReason, __swap_usermode_helper_for_test};
+    use crate::orderly::{__swap_usermode_helper_for_test, OrderlyOutcome, OrderlyReason};
     let saved_helper = __swap_usermode_helper_for_test(Some(helper_starts));
     HELPER_CALLS.lock().clear();
     let (outcome, steps) = run_orderly_work(OrderlyReason::IrqContextRequest, true);

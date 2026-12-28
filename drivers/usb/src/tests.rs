@@ -6227,7 +6227,8 @@ impl crate::fingerprint::FpTransport for FakeFpTransport {
             dci,
             data: data_vec.clone(),
         });
-        let n = match *self.bulk_out_short.lock() {
+        let short = *self.bulk_out_short.lock();
+        let n = match short {
             Some(short) => short.min(data_vec.len()),
             None => data_vec.len(),
         };
@@ -6400,13 +6401,14 @@ fn fp_ctrl_arg(bm: u8, req: u8, val: u16, idx: u16, len: u32, ptr: u64) -> [u8; 
 /// reports the controller gone.
 fn smoke_fp_ctrl_transfer_ioctl() -> TestResult {
     use crate::fingerprint::{
-        FpVendor, __reset_fp_for_test, __test_fp_node, __test_register_device, FP_DEVICES,
+        __reset_fp_for_test, __test_fp_node, __test_register_device, FpVendor, FP_DEVICES,
         FP_IOC_CTRL_TRANSFER, FP_IOC_GET_INFO,
     };
     use narf_filesystem::FsError;
     __reset_fp_for_test();
     let idx = __test_register_device(7, FpVendor::Goodix, 3, 2);
-    let dev = match FP_DEVICES.lock().get(idx).cloned() {
+    let registered = FP_DEVICES.lock().get(idx).cloned();
+    let dev = match registered {
         Some(d) => d,
         None => {
             __reset_fp_for_test();
@@ -7142,7 +7144,7 @@ kernel_test_in!(
 /// WBDI-bridged readers and their provider nodes on controller recovery.
 #[cfg(feature = "kernel-test")]
 fn smoke_fp_unbind_all_clears() -> TestResult {
-    use crate::fingerprint::{FpVendor, __test_make_device, __test_push};
+    use crate::fingerprint::{__test_make_device, __test_push, FpVendor};
     crate::fingerprint::__reset_fp_for_test();
     __test_push(__test_make_device(5, FpVendor::Goodix, false));
     __test_push(__test_make_device(7, FpVendor::Synaptics, false));
