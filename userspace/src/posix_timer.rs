@@ -2251,8 +2251,12 @@ impl RealTimer {
     /// One expiry check at `now`. Returns whether SIGALRM is due. A deadline
     /// still ahead is one that `setitimer` stored while the old one's callback
     /// was on its way.
+    fn is_due(&self, now: u64) -> bool {
+        self.next_fire_ns != 0 && !self.raised && now >= self.next_fire_ns
+    }
+
     fn expire(&mut self, now: u64) -> bool {
-        if self.next_fire_ns == 0 || self.raised || now < self.next_fire_ns {
+        if !self.is_due(now) {
             return false;
         }
         if self.interval_ns == 0 {
@@ -2694,26 +2698,55 @@ fn posix_timer_pump_at(now: u64) {
 /// every ITIMER_REAL at `itimer_now`.
 fn pump_timers(timer_now: impl Fn(&Clock) -> Option<u64>, itimer_now: u64) {
     let due = |timer: &PosixTimer| timer_now(&timer.clock) >= Some(timer.next_fire_ns);
-    let expired: Vec<(u64, u32, Destination)> = with_timers(|timers| {
-        let all = timers.tables.iter();
-        all.flat_map(|(&owner, table)| table.by_id.iter().map(move |(&id, t)| (owner, id, t)))
-            .filter(|(_, _, timer)| timer.status == Status::Armed && due(timer))
-            .map(|(owner, id, timer)| (owner, id, timer.signal))
-            .collect()
-    });
+    // A program decides how many timers expire together: the list gets its room
+    // with the timers' lock free, and is made anew if it was too short.
+    let mut expired: Vec<(u64, u32, Destination)> = Vec::new();
+    loop {
+        let complete = with_timers(|timers| {
+            let all = timers.tables.iter();
+            all.flat_map(|(&owner, table)| table.by_id.iter().map(move |(&id, t)| (owner, id, t)))
+                .filter(|(_, _, timer)| timer.status == Status::Armed && due(timer))
+                .all(|(owner, id, timer)| {
+                    let room = expired.len() < expired.capacity();
+                    if room {
+                        expired.push((owner, id, timer.signal));
+                    }
+                    room
+                })
+        });
+        if complete {
+            break;
+        }
+        expired.clear();
+        expired.reserve((2 * expired.capacity()).max(16));
+    }
     for (owner, id, signal) in expired {
         expire_timer(owner, id, signal, due);
     }
-    let expired: Vec<Destination> = {
+    // One that has expired is not due again at the same time, so what does not
+    // fit is left for another round.
+    loop {
+        let room = {
+            let table = IT_REAL.lock();
+            table
+                .values()
+                .filter(|real| real.is_due(itimer_now))
+                .count()
+        };
+        if room == 0 {
+            return;
+        }
+        let mut expired: Vec<Destination> = Vec::with_capacity(room);
         let mut table = IT_REAL.lock();
         let due = table.values_mut().filter_map(|real| {
             let due = real.expire(itimer_now);
             due.then_some(real.node.signal)
         });
-        due.collect()
-    };
-    for signal in expired {
-        raise_sigalrm(signal);
+        expired.extend(due.take(room));
+        drop(table);
+        for signal in expired {
+            raise_sigalrm(signal);
+        }
     }
 }
 

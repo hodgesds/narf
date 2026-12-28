@@ -393,11 +393,15 @@ fn file_mappers(identity: usize) -> Vec<u64> {
     if mapped_filter(identity).load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
-    mapper_shard(identity)
-        .lock()
-        .range((identity, 0)..=(identity, u64::MAX))
-        .map(|((_, space), _)| *space)
-        .collect()
+    let of_file = (identity, 0)..=(identity, u64::MAX);
+    narf_lib::sync::snapshot_pre_reserved(
+        || mapper_shard(identity).lock(),
+        |rows| rows.range(of_file.clone()).count(),
+        |rows, spaces| {
+            let rows = rows.range(of_file.clone());
+            spaces.extend(rows.map(|((_, space), _)| *space));
+        },
+    )
 }
 
 /// Every user mapping of the given pages of file `anchor`: per address
@@ -664,20 +668,36 @@ pub(crate) fn proc_mappings_snapshot(address_space_id: u64) -> Vec<ProcMapping> 
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return Vec::new();
     };
-    let owners = bucket.lock();
+    copy_rows(&bucket, |owners| 0..owners.len())
+}
+
+/// The rows of `bucket` that `which` picks, for procfs. They are as many as a
+/// program maps, so the room is made with the table's lock free.
+fn copy_rows(
+    bucket: &MappingOwnerTable,
+    which: impl Fn(&[MappingOwner]) -> core::ops::Range<usize>,
+) -> Vec<ProcMapping> {
     let mut snapshot = Vec::new();
-    if snapshot.try_reserve_exact(owners.len()).is_err() {
-        return Vec::new();
+    loop {
+        let owners = bucket.lock();
+        let rows = &owners[which(&owners)];
+        let most = rows.len();
+        if most <= snapshot.capacity() {
+            snapshot.extend(rows.iter().map(|owner| ProcMapping {
+                base: owner.base,
+                len: owner.len,
+                file_offset: owner.file_offset,
+                provenance: owner.provenance.clone(),
+                vm_flags: owner.vm_flags,
+                madvise: owner.madvise,
+            }));
+            return snapshot;
+        }
+        drop(owners);
+        if snapshot.try_reserve_exact(most).is_err() {
+            return snapshot;
+        }
     }
-    snapshot.extend(owners.iter().map(|owner| ProcMapping {
-        base: owner.base,
-        len: owner.len,
-        file_offset: owner.file_offset,
-        provenance: owner.provenance.clone(),
-        vm_flags: owner.vm_flags,
-        madvise: owner.madvise,
-    }));
-    snapshot
 }
 
 /// [`proc_mappings_snapshot`] cut to the owners a bounded maps chunk
@@ -695,29 +715,17 @@ pub(crate) fn proc_mappings_snapshot_range(
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return Vec::new();
     };
-    let owners = bucket.lock();
-    let mut start = owners.partition_point(|owner| owner.base <= lo);
-    if start > 0 {
-        let predecessor = &owners[start - 1];
-        if lo < predecessor.base.saturating_add(predecessor.len) {
-            start -= 1;
+    copy_rows(&bucket, |owners| {
+        let mut start = owners.partition_point(|owner| owner.base <= lo);
+        if start > 0 {
+            let predecessor = &owners[start - 1];
+            if lo < predecessor.base.saturating_add(predecessor.len) {
+                start -= 1;
+            }
         }
-    }
-    let end = owners.partition_point(|owner| owner.base < hi).max(start);
-    let rows = &owners[start..end];
-    let mut snapshot = Vec::new();
-    if snapshot.try_reserve_exact(rows.len()).is_err() {
-        return Vec::new();
-    }
-    snapshot.extend(rows.iter().map(|owner| ProcMapping {
-        base: owner.base,
-        len: owner.len,
-        file_offset: owner.file_offset,
-        provenance: owner.provenance.clone(),
-        vm_flags: owner.vm_flags,
-        madvise: owner.madvise,
-    }));
-    snapshot
+        let end = owners.partition_point(|owner| owner.base < hi).max(start);
+        start..end
+    })
 }
 
 /// The driver `vm_flags` of the owner row covering `va`; none without one.
@@ -784,6 +792,41 @@ impl MappingOwnerTable {
             unsplittable: IrqSafeSpinLock::new(()),
             has_files: AtomicBool::new(false),
             has_lifetimes: AtomicBool::new(false),
+        }
+    }
+
+    /// Room for the rows that one operation adds, made with the lock free: a
+    /// program decides how many mappings it has, and under the lock the longer
+    /// list would have to be one piece of free memory. Without memory for it the
+    /// operation asks again under the lock.
+    fn make_room(&self) {
+        // A new row, and the second part of one that it splits; the others are
+        // for whoever comes between.
+        const SPARE: usize = 4;
+        loop {
+            let (len, capacity) = {
+                let owners = self.lock();
+                (owners.len(), owners.capacity())
+            };
+            if capacity - len >= SPARE {
+                return;
+            }
+            let mut longer = Vec::new();
+            if longer
+                .try_reserve_exact((2 * len).max(len + 2 * SPARE))
+                .is_err()
+            {
+                return;
+            }
+            let mut owners = self.lock_mut();
+            if owners.len() + SPARE > longer.capacity() {
+                continue;
+            }
+            longer.append(&mut owners);
+            let old = core::mem::replace(&mut *owners, longer);
+            drop(owners);
+            drop(old);
+            return;
         }
     }
 
@@ -1346,6 +1389,7 @@ fn publish_mapping_owner(
         .and_then(Weak::upgrade);
     let mapper = FileMapper::new(ops.as_ref(), address_space_id);
     let owner_bucket = mapping_owners(address_space_id);
+    owner_bucket.make_room();
     let mut owners = owner_bucket.lock_mut();
     let receipt = publish()?;
     if replace {
@@ -3324,22 +3368,28 @@ pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) 
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
-    let owners: Vec<(u64, u64, u64, Arc<dyn FileOps>)> = {
-        let owners = bucket.lock();
-        owners
-            .iter()
-            .filter(|mapping| mapping.writeback.is_some() && !mapping.private_copy)
-            .map(|mapping| {
+    let end = base.saturating_add(len);
+    // Those that the range meets.
+    let covers = |mapping: &&MappingOwner| {
+        mapping.writeback.is_some()
+            && !mapping.private_copy
+            && mapping.base < end
+            && base < mapping.base.saturating_add(mapping.len)
+    };
+    let owners = narf_lib::sync::snapshot_pre_reserved(
+        || bucket.lock(),
+        |owners| owners.iter().filter(covers).count(),
+        |owners, out: &mut Vec<(u64, u64, u64, Arc<dyn FileOps>)>| {
+            out.extend(owners.iter().filter(covers).map(|mapping| {
                 (
                     mapping.base,
                     mapping.len,
                     mapping.file_offset,
                     Arc::clone(&mapping.ops),
                 )
-            })
-            .collect()
-    };
-    let end = base.saturating_add(len);
+            }));
+        },
+    );
     for (owner_base, owner_len, file_offset, ops) in owners {
         let start = base.max(owner_base);
         let stop = end.min(owner_base.saturating_add(owner_len));
@@ -3487,18 +3537,17 @@ pub(crate) fn record_advice_range(address_space_id: u64, base: u64, len: u64) {
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
-    let intersections: Vec<(u64, u64, Arc<dyn FileOps>)> = {
-        let owners = bucket.lock();
-        owners
-            .iter()
-            .filter(|mapping| mapping.writeback.is_some() && !mapping.private_copy)
-            .filter_map(|mapping| {
-                let start = base.max(mapping.base);
-                let stop = end.min(mapping.base.saturating_add(mapping.len));
-                (start < stop).then(|| (start, stop - start, Arc::clone(&mapping.ops)))
-            })
-            .collect()
+    let covered = |mapping: &MappingOwner| {
+        let start = base.max(mapping.base);
+        let stop = end.min(mapping.base.saturating_add(mapping.len));
+        (mapping.writeback.is_some() && !mapping.private_copy && start < stop)
+            .then(|| (start, stop - start, Arc::clone(&mapping.ops)))
     };
+    let intersections = narf_lib::sync::snapshot_pre_reserved(
+        || bucket.lock(),
+        |owners| owners.iter().filter_map(covered).count(),
+        |owners, out| out.extend(owners.iter().filter_map(covered)),
+    );
     if intersections.is_empty() {
         return;
     }
@@ -3568,7 +3617,11 @@ pub(crate) fn scrub_advice_range(address_space_id: u64, base: u64, len: u64) {
 /// guarantee.
 fn trim_advice_records_for_file(identity: usize) {
     for shard in &ADVICE_RECORD_BUCKETS {
-        let spaces: Vec<AdviceRecords> = shard.buckets.lock().values().map(Arc::clone).collect();
+        let spaces = narf_lib::sync::snapshot_pre_reserved(
+            || shard.buckets.lock(),
+            |spaces| spaces.len(),
+            |spaces, out: &mut Vec<AdviceRecords>| out.extend(spaces.values().map(Arc::clone)),
+        );
         for records in spaces {
             records
                 .lock()
@@ -4526,6 +4579,7 @@ fn register(
     let futex_identity = Some(SharedFutexIdentity::of(ops.as_ref()));
     let mapper = FileMapper::new(ops.as_ref(), address_space_id);
     let owner_bucket = mapping_owners(address_space_id);
+    owner_bucket.make_room();
     let mut owners = owner_bucket.lock_mut();
     insert_owner_sorted(
         &mut owners,
@@ -4995,26 +5049,24 @@ fn commit_prepared_punch_locked(
 }
 
 /// Punch `[base, base + len)` out of the bucket, splitting a straddled
-/// row into a prefix and a suffix. Rebuilds in order — survivors keep
-/// their relative order and a split row's suffix follows its prefix —
-/// so the base-sorted order [`find_owner`] relies on is preserved. A row
-/// that is covered whole is set aside for [`release_retired`].
+/// row into a prefix and a suffix. Only the rows that the range meets are
+/// touched, and what is left of them goes back in their place, so the
+/// base-sorted order [`find_owner`] relies on is preserved. A row that is
+/// covered whole is set aside for [`release_retired`].
 fn punch_locked(owners: &mut MappingOwnerGuard<'_>, base: u64, len: u64) {
     let Some(end) = base.checked_add(len) else {
         return;
     };
     owners.view.invalidate();
     let (owners, mut retired) = owners.rows.split();
-    let old = core::mem::take(owners);
-    for mut mapping in old {
-        let Some(mapping_end) = mapping.base.checked_add(mapping.len) else {
-            retired.push(mapping);
-            continue;
-        };
-        if mapping_end <= base || mapping.base >= end {
-            owners.push(mapping);
-            continue;
-        }
+    let from = owners.partition_point(|row| row.base.saturating_add(row.len) <= base);
+    let to = owners.partition_point(|row| row.base < end).max(from);
+    // What is left of the first row before the range and of the last one after
+    // it; both are the same row when the range is inside it.
+    let mut before = None;
+    let mut after = None;
+    for mut mapping in owners.drain(from..to) {
+        let mapping_end = mapping.base.saturating_add(mapping.len);
         if mapping.base < base {
             let original_base = mapping.base;
             let suffix = if mapping_end > end {
@@ -5052,10 +5104,8 @@ fn punch_locked(owners: &mut MappingOwnerGuard<'_>, base: u64, len: u64) {
             if let Some(wb) = mapping.writeback.as_mut() {
                 wb.phys.truncate((mapping.len / 4096) as usize);
             }
-            owners.push(mapping);
-            if let Some(suffix) = suffix {
-                owners.push(suffix);
-            }
+            before = Some(mapping);
+            after = suffix;
         } else if mapping_end > end {
             let skipped = end - mapping.base;
             mapping.base = end;
@@ -5066,10 +5116,75 @@ fn punch_locked(owners: &mut MappingOwnerGuard<'_>, base: u64, len: u64) {
                 wb.offset = wb.offset.saturating_add(skipped);
                 wb.phys = wb.phys.get(pages..).unwrap_or_default().to_vec();
             }
-            owners.push(mapping);
+            after = Some(mapping);
         } else {
             retired.push(mapping);
         }
+    }
+    for left in [after, before].into_iter().flatten() {
+        owners.insert(from, left);
+    }
+}
+
+/// The rows of `parent` for the address space `child_id` forked from it, and
+/// the ranges that it does not get. A program decides how many rows there are,
+/// and how many pages a shared one lists: they are copied one by one, and what
+/// a row needs is allocated with the lock free.
+fn inherited_rows(
+    parent: &MappingOwnerTable,
+    child_id: u64,
+) -> (Vec<MappingOwner>, Vec<(u64, u64)>) {
+    let mut inherited = Vec::with_capacity(parent.lock().len());
+    let mut skipped = Vec::new();
+    let mut phys = Vec::new();
+    let mut next = 0;
+    loop {
+        inherited.reserve(1);
+        skipped.reserve(1);
+        let owners = parent.lock();
+        let at = owners.partition_point(|mapping| mapping.base < next);
+        let Some(mapping) = owners.get(at) else {
+            return (inherited, skipped);
+        };
+        // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
+        // child's tree and never duplicated. Its range is removed from
+        // the child's region copy by `finish_fork_address_space`.
+        if mapping.vm_flags.dont_copy {
+            skipped.push((mapping.base, mapping.len));
+            next = mapping.base + 1;
+            continue;
+        }
+        let pages = mapping.writeback.as_ref().map_or(0, |wb| wb.phys.len());
+        if pages > phys.capacity() {
+            drop(owners);
+            phys.reserve_exact(pages);
+            continue;
+        }
+        let writeback = mapping.writeback.as_ref().map(|wb| {
+            phys.extend_from_slice(&wb.phys);
+            FileWriteback {
+                offset: wb.offset,
+                phys: core::mem::take(&mut phys),
+            }
+        });
+        inherited.push(MappingOwner {
+            mapper: mapping.mapper.for_space(child_id),
+            base: mapping.base,
+            len: mapping.len,
+            file_offset: mapping.file_offset,
+            ops: Arc::clone(&mapping.ops),
+            futex_identity: mapping.futex_identity,
+            lifetime: mapping.lifetime.clone(),
+            private_copy: mapping.private_copy,
+            zero_from: mapping.zero_from,
+            file: mapping.file.clone(),
+            provenance: mapping.provenance.clone(),
+            pfn: mapping.pfn,
+            vm_flags: mapping.vm_flags,
+            madvise: mapping.madvise,
+            writeback,
+        });
+        next = mapping.base + 1;
     }
 }
 
@@ -5077,48 +5192,23 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
     if parent_id == child_id {
         return;
     }
-    let mut skipped = Vec::new();
     let parent_bucket = existing_mapping_owners(parent_id);
     let has_files = (parent_bucket.as_ref())
         .is_some_and(|parent_bucket| parent_bucket.has_files.load(Ordering::Acquire));
-    let inherited: Vec<MappingOwner> = match parent_bucket {
-        None => Vec::new(),
-        Some(parent_bucket) => parent_bucket
-            .lock()
-            .iter()
-            .filter(|mapping| {
-                // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
-                // child's tree and never duplicated. Its range is removed from
-                // the child's region copy by `finish_fork_address_space`.
-                let dont_copy = mapping.vm_flags.dont_copy;
-                if dont_copy {
-                    skipped.push((mapping.base, mapping.len));
-                }
-                !dont_copy
-            })
-            .map(|mapping| MappingOwner {
-                mapper: mapping.mapper.for_space(child_id),
-                base: mapping.base,
-                len: mapping.len,
-                file_offset: mapping.file_offset,
-                ops: Arc::clone(&mapping.ops),
-                futex_identity: mapping.futex_identity,
-                lifetime: mapping.lifetime.clone(),
-                private_copy: mapping.private_copy,
-                zero_from: mapping.zero_from,
-                file: mapping.file.clone(),
-                provenance: mapping.provenance.clone(),
-                pfn: mapping.pfn,
-                vm_flags: mapping.vm_flags,
-                madvise: mapping.madvise,
-                writeback: mapping.writeback.clone(),
-            })
-            .collect(),
-    };
+    let (inherited, skipped) = parent_bucket
+        .as_ref()
+        .map_or_else(Default::default, |parent| inherited_rows(parent, child_id));
     // Most of what a driver takes back is VM_DONTCOPY and not here.
     let has_lifetimes = inherited.iter().any(|mapping| mapping.lifetime.is_some());
     let child_bucket = mapping_owners(child_id);
-    child_bucket.lock().extend(inherited);
+    {
+        let mut owners = child_bucket.lock();
+        if owners.is_empty() {
+            *owners = inherited;
+        } else {
+            owners.extend(inherited);
+        }
+    }
     if has_files {
         child_bucket.has_files.store(true, Ordering::Release);
     }
@@ -5303,12 +5393,15 @@ fn next_row_for_advice(
 /// len)`: `vma_dump_size` writes none of their contents.
 pub(crate) fn dont_dump_ranges(space: &narf_memory::AddressSpace) -> Vec<(u64, u64)> {
     let mut out = existing_mapping_owners(space.identity()).map_or_else(Vec::new, |bucket| {
-        bucket
-            .lock()
-            .iter()
-            .filter(|m| m.vm_flags.dont_dump || m.vm_flags.io)
-            .map(|m| (m.base, m.len))
-            .collect::<Vec<_>>()
+        let withheld = |m: &&MappingOwner| m.vm_flags.dont_dump || m.vm_flags.io;
+        narf_lib::sync::snapshot_pre_reserved(
+            || bucket.lock(),
+            |owners| owners.iter().filter(withheld).count(),
+            |owners, out| {
+                let owners = owners.iter().filter(withheld);
+                out.extend(owners.map(|m| (m.base, m.len)));
+            },
+        )
     });
     out.extend(
         mappings_with(space, RegionPerms::DONT_DUMP).map(|(start, end)| (start, end - start)),

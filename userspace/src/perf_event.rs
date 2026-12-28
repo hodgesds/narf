@@ -4394,11 +4394,13 @@ impl PerfEventFile {
     }
 
     fn member_files(&self) -> Vec<Arc<dyn FileOps>> {
-        self.group_members
-            .lock()
-            .iter()
-            .filter_map(|sibling| sibling.file.upgrade())
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.group_members.lock(),
+            |members| members.len(),
+            |members, files| {
+                files.extend(members.iter().filter_map(|sibling| sibling.file.upgrade()));
+            },
+        )
     }
 
     /// `event`, which the open file `file` is, joins this leader's group.
@@ -5979,17 +5981,22 @@ impl DrainSnapshot {
     fn refresh(&mut self, source: Option<(usize, u64)>) -> &[Arc<PerfEventFile>] {
         let current = PERF_REGISTRY_GENERATION.load(Ordering::Acquire);
         if self.taken != Some((current, source)) {
-            let registry = PERF_EVENT_REGISTRY.lock();
-            // Read under the lock that publish bumps it under.
+            // As many as programs open; one published after the generation was
+            // read has the next look take them again.
             let generation = PERF_REGISTRY_GENERATION.load(Ordering::Acquire);
-            let events: Vec<_> = match source {
-                Some((cpu, task)) => registry
-                    .visible_to(task, cpu)
-                    .filter_map(Weak::upgrade)
-                    .collect(),
-                None => registry.all().filter_map(Weak::upgrade).collect(),
-            };
-            drop(registry);
+            let events = narf_lib::sync::snapshot_pre_reserved(
+                || PERF_EVENT_REGISTRY.lock(),
+                |registry| match source {
+                    Some((cpu, task)) => registry.visible_to(task, cpu).count(),
+                    None => registry.all().count(),
+                },
+                |registry, events| match source {
+                    Some((cpu, task)) => {
+                        events.extend(registry.visible_to(task, cpu).filter_map(Weak::upgrade));
+                    }
+                    None => events.extend(registry.all().filter_map(Weak::upgrade)),
+                },
+            );
             // The previous snapshot's references drop outside the lock.
             self.events = events;
             self.taken = Some((generation, source));

@@ -279,21 +279,24 @@ pub(super) fn collect(ring: &Arc<Key>, now: i64) {
     if ring.has(INVALIDATED | REVOKED) {
         return;
     }
-    let dead: Vec<Arc<Key>> = {
-        let mut body = ring.body.lock();
-        let dead: Vec<Index> = body
-            .links
-            .iter()
-            .filter(|(_, key)| key.is_dead(now))
-            .map(|(index, _)| index.clone())
-            .collect();
-        let dead = dead
-            .iter()
-            .filter_map(|index| body.links.remove(index))
-            .collect::<Vec<_>>();
-        refund(ring, &mut body, dead.len());
-        dead
-    };
+    let dying = narf_lib::sync::snapshot_pre_reserved(
+        || ring.body.lock(),
+        |body| body.links.values().filter(|key| key.is_dead(now)).count(),
+        |body, dying| {
+            let links = body.links.iter().filter(|(_, key)| key.is_dead(now));
+            dying.extend(links.map(|(index, _)| index.clone()));
+        },
+    );
+    let mut dead = Vec::with_capacity(dying.len());
+    let mut body = ring.body.lock();
+    for index in &dying {
+        // One that lives on may have been linked in its place.
+        if body.links.get(index).is_some_and(|key| key.is_dead(now)) {
+            dead.extend(body.links.remove(index));
+        }
+    }
+    refund(ring, &mut body, dead.len());
+    drop(body);
     drop(dead);
 }
 
@@ -452,17 +455,19 @@ impl Walk<'_> {
 
 /// The key in `ring` with that name, and the keyrings in it if `nested`.
 fn links_of(ring: &Key, index: &Index, nested: bool) -> (Option<Arc<Key>>, Vec<Arc<Key>>) {
-    let body = ring.body.lock();
-    let found = body.links.get(index).cloned();
-    let nested = match nested {
-        true => body
-            .links
-            .iter()
-            .take_while(|(index, _)| index.kind == Kind::Keyring)
-            .map(|(_, ring)| ring.clone())
-            .collect(),
-        false => Vec::new(),
-    };
+    let found = ring.body.lock().links.get(index).cloned();
+    if !nested {
+        return (found, Vec::new());
+    }
+    let is_ring = |link: &(&Index, &Arc<Key>)| link.0.kind == Kind::Keyring;
+    let nested = narf_lib::sync::snapshot_pre_reserved(
+        || ring.body.lock(),
+        |body| body.links.iter().take_while(is_ring).count(),
+        |body, rings| {
+            let links = body.links.iter().take_while(is_ring);
+            rings.extend(links.map(|(_, ring)| ring.clone()));
+        },
+    );
     (found, nested)
 }
 
@@ -580,11 +585,15 @@ pub(super) fn forget_name(ring: &Key) {
 pub(super) fn find_named(name: &[u8], cred: &Cred) -> Result<Arc<Key>, i64> {
     let ns = super::process::ns_id(cred);
     let name: Arc<[u8]> = Arc::from(name);
-    let named: Vec<Arc<Key>> = NAMES
-        .lock()
-        .range((name.clone(), ns, 0)..=(name, ns, u64::MAX))
-        .filter_map(|(_, ring)| ring.upgrade())
-        .collect();
+    let these = (name.clone(), ns, 0)..=(name, ns, u64::MAX);
+    let named = narf_lib::sync::snapshot_pre_reserved(
+        || NAMES.lock(),
+        |names| names.range(these.clone()).count(),
+        |names, out| {
+            let named = names.range(these.clone());
+            out.extend(named.filter_map(|(_, ring)| ring.upgrade()));
+        },
+    );
     named
         .into_iter()
         .find(|ring| {

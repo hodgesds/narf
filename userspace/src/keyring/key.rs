@@ -674,7 +674,11 @@ pub(super) fn find(serial: i32) -> Result<Arc<Key>, i64> {
 
 /// Every key there is, by serial number.
 pub(super) fn all() -> Vec<Arc<Key>> {
-    INDEX.lock().values().filter_map(Weak::upgrade).collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || INDEX.lock(),
+        |index| index.len(),
+        |index, keys| keys.extend(index.values().filter_map(Weak::upgrade)),
+    )
 }
 
 // ── the users ────────────────────────────────────────────────────

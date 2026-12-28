@@ -73,7 +73,11 @@ impl Group {
 
     /// All marks, in the order of what they are on.
     pub(crate) fn all_marks(&self) -> Vec<Arc<Mark>> {
-        self.marks.lock().values().cloned().collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.marks.lock(),
+            |marks| marks.len(),
+            |marks, all| all.extend(marks.values().cloned()),
+        )
     }
 
     /// `ops->freeing_mark`: `mark` has just ended.
