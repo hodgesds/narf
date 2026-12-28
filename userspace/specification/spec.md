@@ -5350,6 +5350,7 @@ requires `CAP_NET_RAW` in the network namespace's owning user namespace.
 
 AF_INET6 registers `SOCK_RAW` with `IPPROTO_ICMPV6` (58) and other raw protocols;
 opening one requires `CAP_NET_RAW` authority and must not return `EAFNOSUPPORT`.
+The port in the local name of a raw socket is its protocol (`inet_create`).
 Native IPv6 raw sockets retain 128-bit local and peer addresses, link-local /
 scope-id routing, and Linux RFC 3542 input filtering via `setsockopt`/`getsockopt`
 with `IPPROTO_ICMPV6` level and `ICMP6_FILTER` (256-bit type mask where bit 0

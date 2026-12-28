@@ -3637,7 +3637,8 @@ segment after a `setsockopt`, and a child takes that of its listener, SYN-ACK
 included. An IPv4 connection of an AF_INET6 socket goes by the options of IPv4.
 IPv4 segments are numbered one after another from a random start (`inet_id`), one
 number for each segment that the device makes of a large one, and only
-`IP_PMTUDISC_DO` and `IP_PMTUDISC_WANT` set DF. A SYN-ACK has DF and no number.
+`IP_PMTUDISC_DO` and `IP_PMTUDISC_WANT` set DF. The SYN-ACK of a
+listener has DF and no number.
 
 What no socket sends has DF, no number and the default TTL or hop limit: a reset
 that answers a segment, with the segment's type of service or traffic class; an ACK
@@ -5359,6 +5360,9 @@ References (public-only, all IETF documents):
   only, by what `set_place` says that they are bound and connected to
   (`raw_v6_match`). They see Echo Requests too, which the kernel answers with the
   traffic class of the request.
+  Such a socket sees every ICMPv6 message for its host whose checksum is right,
+  those of neighbour discovery and those that the host does not take included
+  (`raw6_local_deliver`).
 - `ipv6::echo` gives Echo Replies to ping sockets (`ping_rcv`), and `Within` takes an
   ICMPv6 message to an address of this host, or the copy of one to a group, through the
   netfilter hooks to the raw and ping sockets, and answers an Echo Request.

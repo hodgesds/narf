@@ -2768,7 +2768,7 @@ impl SocketFile {
     }
 
     /// `ipv6_iface_scope_id(addr, sk->sk_bound_dev_if)`: the `sin6_scope_id`
-    /// of a stream socket's name is the device it is bound to when the
+    /// of a stream or raw socket's name is the device it is bound to when the
     /// address is link-local, else 0.
     fn stream_sockaddr_in6(&self, addr: [u8; 16], port: u16) -> SockAddr {
         let scope_id = if inet6_is_link_local(&addr) {
@@ -4683,8 +4683,13 @@ impl SocketFile {
                 *local_port,
                 *local_scope_id,
             )),
-            SocketState::InetRaw { local_addr, .. } => Some(make_sockaddr_in(*local_addr, 0)),
-            SocketState::Inet6Raw { local_addr, .. } => Some(make_sockaddr_in6(*local_addr, 0)),
+            // `inet_sport` of a raw socket is its protocol (`inet_create`).
+            SocketState::InetRaw { local_addr, .. } => {
+                Some(make_sockaddr_in(*local_addr, self.protocol as u16))
+            }
+            SocketState::Inet6Raw { local_addr, .. } => {
+                Some(self.stream_sockaddr_in6(*local_addr, self.protocol as u16))
+            }
             SocketState::UnixBound { addr } | SocketState::UnixListener { addr, .. } => {
                 Some(SockAddr {
                     family: AF_UNIX,

@@ -26,6 +26,7 @@ mod original_dst;
 mod path_mtu;
 mod ping6;
 mod pkt_options;
+mod raw;
 mod receive_headers;
 mod send_messages;
 

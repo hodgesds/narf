@@ -258,11 +258,18 @@ pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
     }
     // `ip_build_and_send_pkt`: a SYN-ACK of a request is never fragmented and
     // needs no identification.
-    let synack = syn && t.state != TcpState::SynSent;
+    let synack = syn && t.state != TcpState::SynSent && is_passive(t);
     let whole = synack || super::pmtu::dont_fragment(t);
     // `ip_select_ident_segs`.
     let id = if synack { 0 } else { take_ident(t, packet) };
     write4(packet, own, t.ip.ttl_in(t.net_ns_id), whole, id);
+}
+
+/// Whether `t` is the child of a listener. Where both ends connect to each other, the
+/// SYN-ACK is a segment like any other (`tcp_send_synack`). A child that is answered with
+/// a SYN cookie alone has no id.
+fn is_passive(t: &Tcb) -> bool {
+    t.parent_listener.is_some() || t.id == 0
 }
 
 /// The identification of the segment `packet`, or of the first of those that the

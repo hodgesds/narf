@@ -324,6 +324,35 @@ fn smoke_abi_tcp_min_ttl() -> TestResult {
 }
 kernel_test_in!("syscall_abi/tcp-header", smoke_abi_tcp_min_ttl);
 
+/// `tcp_send_synack`: where both ends connect to each other, the SYN-ACK is a segment of
+/// the connection like any other, with the socket's header and a number of its own.
+fn both_connect() -> Result<(), &'static str> {
+    const PORT: u16 = 46_257;
+    let ports = (80, PORT);
+    let fd = bound(At::Inet(NIC_ADDR), SOCK_STREAM, PORT)?;
+    set_ip(fd, so::IP_TTL, 42)?;
+    let _ = left()?;
+    if connect_at(fd, At::Inet(PEER), 80) != Some(EINPROGRESS) {
+        return Err("connect failed");
+    }
+    let syn = one_left()?;
+    arrive(ports, 500, 0, SYN, &[], (0, 64));
+    let answer = one_left()?;
+    if (answer.flags, answer.ttl, answer.whole) != (SYN | ACK, 42, true) {
+        return Err("a SYN from the peer is not answered with a SYN-ACK of the socket");
+    }
+    if answer.id != syn.id.wrapping_add(1) {
+        return Err("the SYN-ACK is not numbered after the SYN");
+    }
+    arrive(ports, 501, 0, RST, &[], (0, 64));
+    sockopt_close(&[fd]);
+    Ok(())
+}
+fn smoke_abi_tcp_both_connect() -> TestResult {
+    with_nic(both_connect)
+}
+kernel_test_in!("syscall_abi/tcp-header", smoke_abi_tcp_both_connect);
+
 const DEFAULT_TTL: &[u8] = b"/proc/sys/net/ipv4/ip_default_ttl\0";
 
 /// What a write to `net.ipv4.ip_default_ttl` returns.

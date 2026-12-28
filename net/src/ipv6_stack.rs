@@ -1223,7 +1223,6 @@ pub fn send_udp_tstamped(
         }
         udps.push(udp);
     }
-    let hop_limit = if hop_limit == 0 { 64 } else { hop_limit };
     // Before the neighbour is looked up: nobody is asked for the address of a
     // datagram that does not go out, and what waits for one has passed.
     let passes = udps.iter().all(|udp| {
@@ -3150,6 +3149,13 @@ fn handle_icmp6(
         };
         icmp6_sock::deliver(net_ns_id, &rx, body);
     };
+    // Also what the host does not take below.
+    if matches!(
+        hdr.typ,
+        ICMPV6_NEIGHBOR_SOLICITATION | ICMPV6_NEIGHBOR_ADVERTISEMENT | ICMPV6_REDIRECT
+    ) {
+        deliver_raw();
+    }
     match hdr.typ {
         ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_TIME_EXCEEDED | ICMPV6_PARAMETER_PROBLEM => {
             let segment = quoted_segment6(body).filter(|(local, peer, _)| {
