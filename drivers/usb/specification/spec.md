@@ -388,8 +388,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   - Hubs, disks (Bulk-Only and UAS) and devices without a driver go on in
     this way. A disk keeps its block device. Its requests wait until the pipes
     are set up again, its unit attentions are cleared, and it has up to 30 s
-    to spin up (`msc::reset_resume`). If a disk says that its removable medium
-    was changed, it is bound anew. The interfaces that a disk has for usbhid
+    to spin up (`msc::reset_resume`). If a logical unit says that its removable
+    medium was changed, its block devices go, and the unit gets new ones for the
+    new medium after the resume (`change_medium`). The other units of the
+    device go on. The interfaces that a disk has for usbhid
     or usbfs are unbound, and the supervisor probes them again
     (`unbind_marked_interfaces`, `rebind_marked_interfaces`). A device with any
     other driver is disconnected, and the supervisor enumerates it again.
@@ -426,9 +428,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     changed, the driver is bound anew (`module_usb::rebind`).
   - LINUX-GAP: of the built-in drivers only those of hubs and disks have a
     `reset_resume`. A controller other than xHCI has no USB persist, and every
-    device behind it is enumerated again. If the
-    medium of one logical unit was changed, all units of the device are bound
-    anew. Of a module's driver only the single transfers and the requests to its disks count as
+    device behind it is enumerated again. Of a module's driver only the single transfers and the requests to its disks count as
     work, unless its PM callback waits for more. The Wake-on-LAN setting of a
     USB NIC does not change its `power/wakeup`.
 - Which CPU: supervisors, class pumps without completions of their own and
