@@ -869,6 +869,49 @@ pub mod lock_order {                             // for narf_lib::lockdep
   caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
   Its future must poll its device or be completed by an interrupt or a timer.
 
+#### 3.1.0.1 Callbacks (`callback_gate`, `notifier`)
+
+```rust
+pub struct callback_gate::CallbackGate;
+impl CallbackGate {
+    pub const fn new() -> Self;
+    pub fn run<R>(&self, callback: impl FnOnce() -> R) -> Option<R>;  // None if closed
+    pub fn close(&self);
+    pub fn close_and_wait(&self) -> bool;            // whether no other run is left
+}
+
+pub struct notifier::NotifierId(u64);
+pub struct notifier::NotifierChain<E: 'static>(…);
+impl<E: 'static> NotifierChain<E> {
+    pub const fn new() -> Self;
+    pub fn register<F>(&self, call: F) -> NotifierId
+        where F: Fn(&E) + Send + Sync + 'static;
+    pub fn unregister(&self, id: NotifierId) -> bool;
+    pub fn call(&self, event: &E);
+    pub fn clear(&self);
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+```
+
+- A `CallbackGate` counts the runs of one callback. Once `close` returns, no run
+  begins. `close_and_wait` also waits for the runs in progress, on whatever stack
+  they are, as `wait_for_holder` does for the holder of a lock.
+- It does not wait for a run on the caller's own stack, so that a callback may
+  take itself off. Runs that wait in it do not wait for each other.
+- It does not wait if the caller may not sleep (interrupts masked or served,
+  preemption off, an RCU read section, a spin lock) or has a `DeviceLock`, a
+  `SleepingLock` or the rtnl lock, which a run may want. The owner of the callback
+  then keeps what it uses alive until the last run is over.
+- The runs of a stack are listed in its task, or its CPU for the executor's stack.
+  A task that is killed while it sleeps in a callback takes its runs off the count.
+- The callbacks of a `NotifierChain` run in the order they were registered, and
+  **no lock is held around one**: it may sleep if the caller of `call` may, and may
+  use the chain. A callback that is registered during a `call` gets the next event.
+  `unregister` and `clear` close the gate of a callback and wait as above. What its
+  closure owns lives until the last run is over. The list and the closures are in
+  the shared arena, so any domain may register or call.
+
 #### 3.1.1 Pluggable scheduling policy
 
 Scheduling policy may be implemented in a separate `no_std` crate using only

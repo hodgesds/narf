@@ -74,7 +74,7 @@ use alloc::vec::Vec;
 
 use narf_aml::eval::{evaluate_method, evaluate_method_value};
 use narf_aml::{find_all_devices_by_hid, AmlError, Value};
-use narf_lib::notifier::NotifierChain;
+use narf_scheduler::notifier::NotifierChain;
 
 // ── Notify fan-out ─────────────────────────────────────────────────
 
