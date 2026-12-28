@@ -1084,6 +1084,11 @@ Udp6MemErrors                  {}\n",
     .into_bytes()
 }
 
+/// Whether `/proc/net/netstat` has a `TcpExt` column for the counter `name`.
+pub fn has_tcp_ext_column(name: &str) -> bool {
+    TCP_EXT_NAMES.contains(&name)
+}
+
 fn render_arp(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
     let mut s = String::from(

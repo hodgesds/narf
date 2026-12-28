@@ -19,6 +19,15 @@ impl SocketFile {
                 narf_net::tcp::core::set_pmtudisc6(id, val as u32);
             }
         }
+        if name == IPV6_ADDRFORM {
+            if short || val != i32::from(AF_INET) {
+                return Some(EINVAL_R);
+            }
+            return Some(
+                self.ipv6_addrform()
+                    .map_or_else(SocketOpResult::Err, |()| OK),
+            );
+        }
         let mut o = self.options.lock();
         let r = match name {
             super::IPV6_UNICAST_HOPS => {

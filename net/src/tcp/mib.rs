@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The loss-recovery counters of Linux's `TcpExt` MIB
+//! The counters of Linux's `TcpExt` MIB that TCP keeps
 //! (`net->mib.net_statistics`, `/proc/net/netstat`), one set per network
-//! namespace. Every event counted here is a loss or a timeout, so a locked
-//! map is cheap enough.
+//! namespace.
 
 use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -19,6 +19,48 @@ use super::core::Tcb;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Mib {
+    /// `SyncookiesSent`: SYN-ACKs sent with a cookie.
+    SyncookiesSent,
+    /// `SyncookiesRecv`: ACKs that returned a cookie of ours.
+    SyncookiesRecv,
+    /// `SyncookiesFailed`: ACKs looked at for a cookie that returned none.
+    SyncookiesFailed,
+    /// `EmbryonicRsts`: half-open connections ended by a reset.
+    EmbryonicRsts,
+    /// `PAWSActive`: answers to our SYN that echo a timestamp it did not
+    /// carry.
+    PawsActive,
+    /// `PAWSEstab`: segments that failed PAWS and were answered.
+    PawsEstab,
+    /// `BeyondWindow`: segments with a sequence number past the advertised
+    /// window.
+    BeyondWindow,
+    /// `TSEcrRejected`: answers to our SYN-ACK that echo a timestamp it did
+    /// not carry.
+    TsecrRejected,
+    /// `PAWSOldAck`: ACKs without data, repeated or late, that failed PAWS.
+    PawsOldAck,
+    /// `PAWSTimewait`: segments for a TIME-WAIT connection that failed PAWS.
+    PawsTimewait,
+    /// `ListenOverflows`: times the accept queue had no room.
+    ListenOverflows,
+    /// `ListenDrops`: connection requests a listener dropped, for that or
+    /// another reason.
+    ListenDrops,
+    /// `TCPReqQFullDoCookies`: SYNs answered with a cookie because of the SYN
+    /// queue or `net.ipv4.tcp_syncookies` = 2.
+    ReqQFullDoCookies,
+    /// `TCPReqQFullDrop`: SYNs dropped because the SYN queue was full and
+    /// cookies are off.
+    ReqQFullDrop,
+    /// `TCPOFOQueue`: segments queued past a gap.
+    OfoQueue,
+    /// `TCPOFOMerge`: pieces past a gap dropped because others hold their
+    /// bytes.
+    OfoMerge,
+    /// `TCPRcvCollapsed`: pieces past a gap joined to the one before, for want
+    /// of room.
+    RcvCollapsed,
     /// `TCPTimeouts`: retransmission timeouts, of SYNs too.
     Timeouts,
     /// `TCPLossProbes`: tail loss probes sent.
@@ -80,6 +122,21 @@ pub enum Mib {
     DsackIgnoredDubious,
     /// `TCPDSACKRecvSegs`: segments D-SACKs reported.
     DsackRecvSegs,
+    /// `TCPChallengeACK`: challenge ACKs sent (RFC 5961).
+    ChallengeAck,
+    /// `TCPSYNChallenge`: SYNs on an open connection that called for one.
+    SynChallenge,
+    /// `TCPACKSkippedSynRecv`: answers to a segment for a half-open child
+    /// that `net.ipv4.tcp_invalid_ratelimit` held back.
+    AckSkippedSynRecv,
+    /// `TCPACKSkippedPAWS`: those to one that failed PAWS.
+    AckSkippedPaws,
+    /// `TCPACKSkippedSeq`: those to a sequence number out of the window.
+    AckSkippedSeq,
+    /// `TCPACKSkippedTimeWait`: those in TIME-WAIT.
+    AckSkippedTimeWait,
+    /// `TCPACKSkippedChallenge`: challenge ACKs held back.
+    AckSkippedChallenge,
     /// `TCPSpuriousRtxHostQueues`: retransmissions left out because the
     /// device still had the segment.
     SpuriousRtxHostQueues,
@@ -98,6 +155,23 @@ pub const COUNT: usize = Mib::WinProbe as usize + 1;
 
 /// Their names in `/proc/net/netstat`, in the order of [`Mib`].
 const NAMES: [&str; COUNT] = [
+    "SyncookiesSent",
+    "SyncookiesRecv",
+    "SyncookiesFailed",
+    "EmbryonicRsts",
+    "PAWSActive",
+    "PAWSEstab",
+    "BeyondWindow",
+    "TSEcrRejected",
+    "PAWSOldAck",
+    "PAWSTimewait",
+    "ListenOverflows",
+    "ListenDrops",
+    "TCPReqQFullDoCookies",
+    "TCPReqQFullDrop",
+    "TCPOFOQueue",
+    "TCPOFOMerge",
+    "TCPRcvCollapsed",
     "TCPTimeouts",
     "TCPLossProbes",
     "TCPLossProbeRecovery",
@@ -128,6 +202,13 @@ const NAMES: [&str; COUNT] = [
     "TCPDSACKOfoRecv",
     "TCPDSACKIgnoredDubious",
     "TCPDSACKRecvSegs",
+    "TCPChallengeACK",
+    "TCPSYNChallenge",
+    "TCPACKSkippedSynRecv",
+    "TCPACKSkippedPAWS",
+    "TCPACKSkippedSeq",
+    "TCPACKSkippedTimeWait",
+    "TCPACKSkippedChallenge",
     "TCPSpuriousRtxHostQueues",
     "TCPRetransFail",
     "TCPSynRetrans",
@@ -135,7 +216,11 @@ const NAMES: [&str; COUNT] = [
     "TCPWinProbe",
 ];
 
-static TABLE: IrqSafeSpinLock<TcbMap<u64, Box<[u64; COUNT]>>> = IrqSafeSpinLock::new(TcbMap::new());
+/// The initial namespace's counters, without a lock: a flood of SYNs counts
+/// each.
+static INIT_NET: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+/// Those of the other namespaces that have counted something.
+static NETS: IrqSafeSpinLock<TcbMap<u64, Box<[u64; COUNT]>>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `__NET_ADD_STATS(sock_net(sk), counter, n)`. A timer may still run for a
 /// connection that was removed, and its namespace with it: nothing is counted
@@ -147,35 +232,46 @@ pub(crate) fn count(t: &Tcb, counter: Mib, n: u32) {
 }
 
 fn add(net_ns_id: u64, counter: Mib, n: u32) {
-    let mut table = TABLE.lock();
-    let set = table
+    let n = u64::from(n);
+    if net_ns_id == 0 {
+        INIT_NET[counter as usize].fetch_add(n, Ordering::Relaxed);
+        return;
+    }
+    let mut nets = NETS.lock();
+    let set = nets
         .entry(net_ns_id)
         .or_insert_with(|| Box::new([0; COUNT]));
-    set[counter as usize] = set[counter as usize].wrapping_add(u64::from(n));
+    set[counter as usize] = set[counter as usize].wrapping_add(n);
 }
 
 /// One counter of namespace `net_ns_id`.
 pub fn get(net_ns_id: u64, counter: Mib) -> u64 {
-    TABLE
-        .lock()
+    if net_ns_id == 0 {
+        return INIT_NET[counter as usize].load(Ordering::Relaxed);
+    }
+    NETS.lock()
         .get(&net_ns_id)
         .map_or(0, |set| set[counter as usize])
 }
 
 /// Every counter of namespace `net_ns_id` with its name.
 pub fn snapshot(net_ns_id: u64) -> Vec<(&'static str, u64)> {
-    let table = TABLE.lock();
-    let set = table.get(&net_ns_id);
+    if net_ns_id == 0 {
+        let values = INIT_NET.iter().map(|value| value.load(Ordering::Relaxed));
+        return NAMES.into_iter().zip(values).collect();
+    }
+    let nets = NETS.lock();
+    let set = nets.get(&net_ns_id);
     NAMES
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(i, name)| (*name, set.map_or(0, |set| set[i])))
+        .map(|(i, name)| (name, set.map_or(0, |set| set[i])))
         .collect()
 }
 
 /// The namespace is gone, and its counters with it.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    TABLE.lock().remove(&net_ns_id);
+    NETS.lock().remove(&net_ns_id);
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

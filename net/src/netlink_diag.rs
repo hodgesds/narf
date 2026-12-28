@@ -42,8 +42,13 @@ const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const EOPNOTSUPP: i32 = 95;
 const INET_DIAG_NOCOOKIE: u32 = u32::MAX;
+/// `include/net/tcp_states.h`.
+const TCP_CLOSE: u8 = 7;
+const TCP_LISTEN: u8 = 10;
 /// `INET_DIAG_INFO`.
 const INET_DIAG_INFO: u8 = 2;
+/// `INET_DIAG_SKV6ONLY`.
+const INET_DIAG_SKV6ONLY: u16 = 11;
 
 #[derive(Copy, Clone)]
 struct DiagRecord {
@@ -60,6 +65,8 @@ struct DiagRecord {
     inode: u64,
     /// The kernel TCP connection behind a TCP record (for its ULP info).
     tcb: Option<u32>,
+    /// `ipv6_only_sock`.
+    v6only: bool,
 }
 
 /// One user datagram socket. User UDP sockets are owned by the Linux socket
@@ -78,6 +85,8 @@ pub struct UdpDiagRecord {
     /// `sock_i_uid` / `sock_i_ino` of the socket (`inet_diag_msg_common_fill`).
     pub uid: u32,
     pub inode: u64,
+    /// `ipv6_only_sock`: an AF_INET6 socket on `::` that takes no IPv4.
+    pub v6only: bool,
 }
 
 /// A place among the user UDP sockets of a namespace: behind the socket with the
@@ -251,6 +260,7 @@ impl Sockets {
             uid,
             inode,
             tcb: Some(socket.id),
+            v6only: socket.v6only,
         }
     }
 
@@ -268,6 +278,7 @@ impl Sockets {
             uid: 0,
             inode: 0,
             tcb: None,
+            v6only: false,
         }
     }
 
@@ -285,6 +296,7 @@ impl Sockets {
             uid: socket.uid,
             inode: socket.inode,
             tcb: None,
+            v6only: socket.v6only,
         }
     }
 }
@@ -307,11 +319,17 @@ impl Asked {
 
     /// `inet_sk_diag_fill`.
     fn message(&self, record: DiagRecord, multipart: bool) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        // `inet_diag_msg_attrs_fill`, for a listener or a closed socket.
+        if record.family == AF_INET6 && matches!(record.state, TCP_CLOSE | TCP_LISTEN) {
+            attrs.extend_from_slice(&5u16.to_ne_bytes());
+            attrs.extend_from_slice(&INET_DIAG_SKV6ONLY.to_ne_bytes());
+            attrs.extend_from_slice(&[u8::from(record.v6only), 0, 0, 0]);
+        }
         // `tcp_diag_get_aux` with `ext & (1 << (INET_DIAG_INFO - 1))`.
-        let attrs = match record.tcb {
-            Some(id) if self.info => (self.sockets.user.tcp_ulp_info)(id).unwrap_or_default(),
-            _ => Vec::new(),
-        };
+        if let Some(id) = record.tcb.filter(|_| self.info) {
+            attrs.extend((self.sockets.user.tcp_ulp_info)(id).unwrap_or_default());
+        }
         encode_record(record, &attrs, self.seq, multipart)
     }
 }
@@ -538,6 +556,7 @@ mod tests {
                 uid: 0,
                 inode: 0,
                 tcb: None,
+                v6only: false,
             },
             &[],
             7,
@@ -582,6 +601,7 @@ mod tests {
                 rx_queue: 12,
                 uid: 1000,
                 inode: 4242,
+                v6only: true,
             };
             alloc::vec![(at, Some(socket))]
         }
@@ -598,6 +618,12 @@ mod tests {
         let msg = &replies[0][NLMSG_HDRLEN..];
         narf_kernel_test::kt_assert_eq!(u32::from_ne_bytes(msg[64..68].try_into().unwrap()), 1000);
         narf_kernel_test::kt_assert_eq!(u32::from_ne_bytes(msg[68..72].try_into().unwrap()), 4242);
+        // INET_DIAG_SKV6ONLY, by which `ss` tells `[::]` from `*`.
+        let mut v6only = [0; 8];
+        v6only[..2].copy_from_slice(&5u16.to_ne_bytes());
+        v6only[2..4].copy_from_slice(&11u16.to_ne_bytes());
+        v6only[4] = 1;
+        narf_kernel_test::kt_assert_eq!(&msg[72..], &v6only);
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!(

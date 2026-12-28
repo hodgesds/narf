@@ -7662,7 +7662,7 @@ fn smoke_tcp_recvbuf_sack_after_ooo() -> TestResult {
     let mut r = RecvBuf::new(1024);
     let _ = r.accept(200, b"E", 100);
     let _ = r.accept(300, b"F", 100);
-    let blocks = r.sack_blocks();
+    let blocks = r.sack_blocks(100);
     if blocks.len() != 2 {
         return TestResult::Fail("OO segments should produce 2 SACK blocks");
     }
