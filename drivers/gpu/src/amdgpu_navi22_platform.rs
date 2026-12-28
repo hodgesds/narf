@@ -672,15 +672,22 @@ const RING_DRAIN_MS: u64 = 10_000;
 
 /// Whether every ring's submitted jobs completed within `ms`, polling the
 /// fence progress each millisecond. True without queues; false when the
-/// owner is gone or not firmware-ready (suspend refuses).
-async fn rings_idle(ms: u64) -> bool {
+/// owner is gone or not firmware-ready (suspend refuses). A caller that holds
+/// the clients' `gate` passes it: a job can be behind an edit that needs it.
+async fn rings_idle(ms: u64, gate: Option<&crate::amdgpu_gem::PlacementGuard>) -> bool {
     let deadline = narf_time::Deadline::after_ms(ms);
     loop {
+        if let Some(gate) = gate {
+            crate::amdgpu_vm::make_edits(gate);
+        }
+        // Before the fences: a job leaves its queue once it is emitted.
+        let queued = !crate::amdgpu_navi22_cs::queues_empty();
         match queue_progress().await {
             Ok(samples) => {
-                if samples
-                    .iter()
-                    .all(|p| crate::amdgpu_fence_navi22::signaled(p.signaled, p.emitted))
+                if !queued
+                    && samples
+                        .iter()
+                        .all(|p| crate::amdgpu_fence_navi22::signaled(p.signaled, p.emitted))
                 {
                     return true;
                 }
@@ -832,7 +839,7 @@ async unsafe fn suspend_gated(baco: Option<Baco>) -> Result<(), boot::Error> {
     // New submissions must stop before the drain means anything; the drain
     // samples fences, so a job submitted after it would be cancelled by
     // the unregister instead of awaited. The window is one poll period.
-    if !rings_idle(RING_DRAIN_MS).await {
+    if !rings_idle(RING_DRAIN_MS, placement.as_ref()).await {
         return Err(boot::Error::Busy);
     }
     // amdgpu_device_evict_resources: every unpinned client buffer moves to

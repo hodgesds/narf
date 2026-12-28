@@ -821,9 +821,18 @@ impl Drop for JobsRegistered {
 
 /// Map all of `handle`'s one page read/write at a fixed address of `vm`.
 fn map_page(state: &GemState, vm: &crate::amdgpu_vm::VmState, handle: u32) -> Result<u64, FsError> {
+    edit_page(state, vm, handle, uapi::AMDGPU_VA_OP_MAP)
+}
+/// [`map_page`], or the `operation` that takes the mapping away.
+fn edit_page(
+    state: &GemState,
+    vm: &crate::amdgpu_vm::VmState,
+    handle: u32,
+    operation: u32,
+) -> Result<u64, FsError> {
     let mut va = [0u8; 40];
     va[..4].copy_from_slice(&handle.to_le_bytes());
-    va[8..12].copy_from_slice(&uapi::AMDGPU_VA_OP_MAP.to_le_bytes());
+    va[8..12].copy_from_slice(&operation.to_le_bytes());
     va[12..16].copy_from_slice(
         &(uapi::AMDGPU_VM_PAGE_READABLE | uapi::AMDGPU_VM_PAGE_WRITEABLE).to_le_bytes(),
     );
@@ -1015,9 +1024,11 @@ kernel_test_in!(
     a_move_into_full_vram_does_not_wait
 );
 
-/// The CPU copy that is left when no engine takes a move is refused while a
-/// failed job may still be on its ring.
-fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
+/// The CPU copy that is left when no engine takes a move waits until a failed
+/// job has left its ring (`amdgpu_job_timedout` signals a hung job's fence only
+/// after it reset the ring). An unmapping of the buffer that waits for the job is
+/// made first.
+fn a_cpu_move_waits_until_a_failed_job_has_left_its_ring() -> TestResult {
     #[derive(Debug)]
     struct Withdrawn;
     impl VramTransfer for Withdrawn {
@@ -1058,23 +1069,29 @@ fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
         return TestResult::Fail("mapping the buffer");
     }
     vm.note_job(1);
-    if !move_waits(&object, false) {
-        return TestResult::Fail("a move did not wait for a running job");
+    for unmapped in [false, true] {
+        if unmapped && edit_page(&fx.state, &vm, handle, uapi::AMDGPU_VA_OP_UNMAP) != Ok(0) {
+            return TestResult::Fail("an unmapping waited for a running job");
+        }
+        for failed in [false, true] {
+            jobs.failed.store(failed, Ordering::Release);
+            if !move_waits(&object, false) || vm.last_update().is_some() != unmapped {
+                return TestResult::Fail("a CPU copy ran while a job could reach the buffer");
+            }
+        }
     }
-    jobs.failed.store(true, Ordering::Release);
-    if fx.relocate(&object, false) != Err(FsError::Busy) || object.system() {
-        return TestResult::Fail("a CPU copy ran while a job could reach the buffer");
-    }
-    jobs.failed.store(false, Ordering::Release);
     jobs.done.store(true, Ordering::Release);
     if fx.relocate(&object, false).is_err() || !object.system() {
         return TestResult::Fail("an idle buffer did not move by CPU copy");
+    }
+    if vm.last_update().is_some() {
+        return TestResult::Fail("the move left the unmapping before it queued");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
-    a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring
+    a_cpu_move_waits_until_a_failed_job_has_left_its_ring
 );
 
 /// `VRAM_WIPE_ON_RELEASE`: the engine zeroes a buffer's VRAM when the buffer
