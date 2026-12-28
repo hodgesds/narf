@@ -260,9 +260,9 @@ pub fn run_after_initcalls(start: impl FnOnce() + Send + 'static);
 /// Samples allowed, online run queues without blocking; `first` breaks ties.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
 /// The same for a child of the running user task, whose memory NUMA balancing
-/// found on `node`.
-pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
-    -> Option<CpuId>;
+/// found on `node`. With `reset` it does not get the parent's utilisation clamps.
+pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>,
+    reset: bool) -> Option<CpuId>;
 /// Move the running task, which is about to exec, to the best CPU for it.
 pub fn sched_exec(node: Option<u32>) -> bool;
 pub fn task_affinity(task: TaskId) -> Option<CpuSet>;
@@ -403,7 +403,8 @@ keyed by the outer userspace ProcessId, never by a numerically coincident task
 id. Kernel tasks and unmapped bootstrap tasks remain unattributed.
 The cgroup-v2 `cpu` controller publishes each member's effective config
 (hierarchical `cpu.weight`, any-ancestor `cpu.idle`, the quota group of the
-nearest `cpu.max`) keyed by outer pid — or Linux tid for a threaded
+nearest `cpu.max`, and the clamps that all levels of `cpu.uclamp.min` and
+`cpu.uclamp.max` leave, §3.2) keyed by outer pid — or Linux tid for a threaded
 override, resolved through `install_task_tid_resolver` — and every thread
 folds it into `TaskSpec.cgroup` at enqueue/dispatch/charge boundaries,
 separately from nice and the `Priority(-rt_priority)` encoding, which a
@@ -1370,9 +1371,14 @@ CPU. What a CPU has left (`capacity_of`) is its capacity less the PELT averages
 of its realtime and deadline tasks, and of interrupt and stolen time
 (`scale_rt_capacity`), and less what a frequency limit takes (`set_cpu_limit`,
 Linux `cpufreq_update_pressure`; the HWP driver reports it). A task fits when a
-fifth of that stays free (`fits_capacity`). No PMU counter is used. There are no
-utilisation clamps (Linux without `CONFIG_UCLAMP_TASK`), and no energy model, so
+fifth of that stays free (`fits_capacity`), or by its utilisation clamps
+(`util_fits_cpu`, below). No PMU counter is used. There is no energy model, so
 `find_energy_efficient_cpu` has nothing to work with, as in Linux without one.
+A realtime task needs a CPU as big as its effective minimum clamp
+(`rt_task_fits_capacity`), which is the biggest one if nobody has asked for less.
+When it wakes up on a smaller one it goes to a CPU that is big enough, busy ones
+included, where the weakest task runs (`cpupri_find_fitness`). If there is none
+its size does not count. The enqueue looks at that again, as for a deadline task.
 Deadline admission counts a CPU for its capacity (`total_capacity`, Linux
 `dl_bw_capacity`). A deadline task needs a CPU of `runtime * 1024 / deadline`
 (`dl_task_fits_capacity`). When it wakes up on a smaller one it goes to a CPU
@@ -1387,6 +1393,67 @@ the same factor.
 On one that is too small the runtime runs at full speed, unlike in Linux: slowed
 down, it would never be used up before the deadline fills it up again, and there
 is no deadline server here that would let ordinary tasks run.
+
+**Utilisation clamps (`scheduler/src/uclamp.rs`, Linux `CONFIG_UCLAMP_TASK` and
+`CONFIG_UCLAMP_TASK_GROUP`).** A task, a cgroup and the whole system each have a
+minimum and a maximum from 0 to 1024 of the utilisation that a task counts for.
+
+```rust
+pub enum Clamp { Min, Max }
+/// The highest value among the tasks that are runnable on `cpu`.
+pub fn rq(cpu: usize, clamp: Clamp) -> u32;
+pub fn rq_is_idle(cpu: usize) -> bool;
+pub fn rq_is_capped(cpu: usize) -> bool;
+/// Linux `util_fits_cpu`: 0, -1 and 1.
+pub enum Fit { No, MinMissed, Yes }
+pub fn fits_cpu(util: u64, min: u32, max: u32, cpu: usize) -> Fit;
+
+/// `sched_setattr`: `None` without the flag, -1 to go back to the default.
+pub struct ClampRequest { pub min: Option<i32>, pub max: Option<i32> }
+pub fn validate(task: TaskId, asked: &ClampRequest) -> Result<(), InvalidClamps>;
+/// After the policy of `task` is published, with or without clamps.
+pub fn set_scheduler(task: TaskId, asked: &ClampRequest);
+/// What the task asked for, and what is left of that: the minimum first.
+pub fn requested(task: TaskId) -> (u32, u32);
+pub fn effective(task: TaskId) -> (u32, u32);
+pub fn fork(parent: TaskId, child: TaskId, reset: bool);
+
+/// `kernel.sched_util_clamp_{min,max,min_rt_default}`.
+pub enum ClampSysctl { Min, Max, MinRtDefault }
+pub fn sysctl(which: ClampSysctl) -> u32;
+pub fn set_sysctl(which: ClampSysctl, value: u32) -> bool;
+
+/// A cgroup's clamps; `below` gives the effective ones under a parent's.
+pub struct Limits { pub min: u16, pub max: u16 }
+pub fn enable_for_group();
+
+/// For the governor.
+pub fn perf_request(cpu: usize, wanted: u16) -> u16;
+pub fn set_change_hook(f: fn(CpuId));
+pub fn exempt_current();
+```
+
+What counts is the effective value (`uclamp_eff_value`): what the task asked for,
+held between the two of its cgroup and below the one of the system. A realtime
+task that asked for nothing asks for `kernel.sched_util_clamp_min_rt_default`,
+which starts at 1024. A child gets the clamps of its parent, or none with
+`sched_reset_on_fork`. A change by any of the three reaches the user tasks that
+are runnable at once and all others at their next wake.
+
+Each CPU counts its runnable tasks in five buckets per clamp, from the wake to
+the sleep, and has the highest value of them. An idle CPU keeps the maximum of
+its last task. Until somebody sets a clamp nothing is counted, and wakes, sleeps
+and ticks pay for one relaxed load (`sched_uclamp_used`). Deadline tasks have no
+clamps. The CPU keeps the sum of what they have reserved in their place.
+
+A task fits a CPU also when its maximum is not above the CPU's capacity, however
+much it uses, and does not when its minimum is above what the CPU has under its
+frequency limit. The wake, the misfit check, fork and exec go by that. Among idle
+CPUs that all miss the minimum the wake takes the one that comes closest
+(`select_idle_capacity`). On equal CPUs the clamps change no placement.
+`perf_request` holds what the governor asks for between the clamps of the CPU,
+above what interrupts and deadline tasks need (`sugov_effective_cpu_perf`). When
+a clamp of a CPU changes, its next tick calls the change hook.
 
 **Extensibility by default (sched_ext posture).** The scheduler is
 extensible by default, in the shape of Linux `sched_ext`: a

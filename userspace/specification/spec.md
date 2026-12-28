@@ -2721,7 +2721,11 @@ ran, goes on to its first expiry.
 The scheduling-policy syscalls (`sched_setscheduler`, `sched_setparam`,
 `sched_setattr`, getters and `sched_rr_get_interval`) publish accepted policy,
 nice, RT priority and custom fair slice to the live scheduler before committing
-the ABI record. Credential and rlimit validation retains Linux error ordering:
+the ABI record. `struct sched_attr` has Linux's `SCHED_ATTR_SIZE_VER1`, 56 bytes:
+`SCHED_FLAG_UTIL_CLAMP_MIN` and `_MAX` set the utilisation clamps of the task,
+which are the scheduler's (`scheduler/` §3.2), and need no privilege on tasks of
+the caller's own. `sched_getattr` shows what was asked for, and
+`/proc/<pid>/sched` also what is left of it. Credential and rlimit validation retains Linux error ordering:
 `EINVAL` for invalid arguments, `ESRCH` for absent tasks, `EFAULT` for bad
 buffers, and `EPERM` for denied ownership, `CAP_SYS_NICE`, `RLIMIT_RTPRIO` or
 `RLIMIT_NICE` checks. `RLIMIT_RTPRIO` defaults to `{0, 0}`. FIFO and RR use
