@@ -571,7 +571,6 @@ mod tests {
     extern crate alloc;
 
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::future::poll_fn;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};

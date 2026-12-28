@@ -230,7 +230,7 @@ fn smoke_i2c_adapter_binds_companion() -> TestResult {
             "physical_node of the companion",
         )?;
         check(
-            acpi_primary_physical_node(&handle).is_some_and(|p| Arc::ptr_eq(&p, &dir)),
+            acpi_primary_physical_node(&handle).is_some_and(|p| TcbArc::ptr_eq(&p, &dir)),
             "adapter is not the primary physical node",
         )?;
         crate::registry::del_adapter(&adapter);

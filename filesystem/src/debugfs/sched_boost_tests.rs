@@ -5,7 +5,6 @@
 //! `sched/boost/` through the debugfs tree.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use narf_lib::tcb_arena::TcbArc;
 

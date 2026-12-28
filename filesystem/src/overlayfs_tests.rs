@@ -10,7 +10,6 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -62,7 +61,7 @@ pub(crate) fn seed(root: &TcbArc<dyn DirOps>, paths: &[&str]) {
 }
 
 pub(crate) fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
-    let mut dir = Arc::clone(root);
+    let mut dir = TcbArc::clone(root);
     for name in path.split('/').filter(|name| !name.is_empty()) {
         dir = now(dir.lookup_dir_async(name))?;
     }
@@ -102,7 +101,7 @@ fn overlay(
     lowers: &[TcbArc<dyn DirOps>],
     text: &str,
 ) -> TcbArc<dyn DirOps> {
-    OverlayFs::new("ov-rename", Arc::clone(upper), lowers.to_vec())
+    OverlayFs::new("ov-rename", TcbArc::clone(upper), lowers.to_vec())
         .with_options(options(text))
         .root()
 }
@@ -497,7 +496,7 @@ fn smoke_overlay_shared_writable_mapping_is_of_the_copy() -> TestResult {
         return TestResult::Fail("a lower file is missing");
     };
     check!(
-        Arc::ptr_eq(&file.mmap_pinned_file(Arc::clone(&file)), &below)
+        TcbArc::ptr_eq(&file.mmap_pinned_file(TcbArc::clone(&file)), &below)
             && listing(&upper, "").as_deref() == Ok(""),
         "a file that nobody writes to is not the lower one"
     );
@@ -510,12 +509,12 @@ fn smoke_overlay_shared_writable_mapping_is_of_the_copy() -> TestResult {
         return TestResult::Fail("a shared mapping that may write did not copy the file up");
     };
     check!(
-        Arc::ptr_eq(&file.mmap_pinned_file(Arc::clone(&file)), &copy)
+        TcbArc::ptr_eq(&file.mmap_pinned_file(TcbArc::clone(&file)), &copy)
             && contents(&upper, "file").as_deref() == Ok("file"),
         "the mapping is not of the copy"
     );
 
-    let read_only = OverlayFs::new_read_only("ovw", alloc::vec![Arc::clone(&lower)]).root();
+    let read_only = OverlayFs::new_read_only("ovw", alloc::vec![TcbArc::clone(&lower)]).root();
     let Ok(file) = now(read_only.lookup_async("file")) else {
         return TestResult::Fail("a lower file is missing without an upper layer");
     };
@@ -614,7 +613,7 @@ fn smoke_overlay_metacopy_changes_stay_in_the_upper_layer() -> TestResult {
         mapped
             .prepare_shared_writable_mmap()
             .is_some_and(|prepared| now(prepared).is_ok())
-            && mapped.mmap_pinned_file(Arc::clone(&mapped)).ino() == stubs[2].ino()
+            && mapped.mmap_pinned_file(TcbArc::clone(&mapped)).ino() == stubs[2].ino()
             && contents(&upper, "mapped").as_deref() == Ok("mapped"),
         "a shared mapping that may write is not of the upper file"
     );
@@ -779,8 +778,8 @@ struct Faulty {
 }
 
 impl Faulty {
-    fn new(inner: TcbArc<dyn DirOps>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(inner: TcbArc<dyn DirOps>) -> TcbArc<Self> {
+        TcbArc::new(Self {
             inner,
             full: AtomicBool::new(false),
             broken: AtomicBool::new(false),
@@ -1160,7 +1159,7 @@ kernel_test_in!("filesystem", smoke_overlay_dir_xattrs_are_in_its_layers);
 fn smoke_overlay_drop_of_a_deep_directory() -> TestResult {
     const DEPTH: usize = 20_000;
     let lower = layer("ov-deep-lower");
-    let mut dir = Arc::clone(&lower);
+    let mut dir = TcbArc::clone(&lower);
     for _ in 0..DEPTH {
         dir = match now(dir.mkdir("d")) {
             Ok(dir) => dir,

@@ -281,7 +281,7 @@ fn binds_keep_the_mapping() -> Outcome {
     let ns = MountNamespace::from_mounts(&[], None, None);
     for (path, fs) in [("/", &fs), ("/m", &mapped)] {
         if ns
-            .mount_arc_on_top(&auth, path, Arc::clone(fs), 0, None)
+            .mount_arc_on_top(&auth, path, TcbArc::clone(fs), 0, None)
             .is_err()
         {
             return Err("mounting failed");

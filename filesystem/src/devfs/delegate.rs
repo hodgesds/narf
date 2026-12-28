@@ -16,7 +16,7 @@
 //! [`DynamicMap`] of runtime-created entries beside them. A runtime entry
 //! may never take, shadow or replace a name the driver publishes.
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;

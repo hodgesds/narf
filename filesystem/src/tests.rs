@@ -301,7 +301,6 @@ fn smoke_filesystem_resolve_absolute_picks_longest_prefix() -> TestResult {
         MountPoint, Stat,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use narf_capabilities::{Cap, Grant};
 
     struct OuterFs;
@@ -1108,7 +1107,6 @@ kernel_test_in!(
 /// Regression: mkdir a nested chain and assert all inodes differ.
 fn smoke_filesystem_memfs_dir_inodes_distinct() -> TestResult {
     use crate::{bootstrap_mount_authority, registry, DirOps, MemFs, MountPoint};
-    use alloc::sync::Arc;
     use narf_capabilities::{Cap, Grant};
 
     fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
@@ -1676,7 +1674,6 @@ fn smoke_fs_resolve_rejects_empty_path() -> TestResult {
     // resolve() rejects empty paths with InvalidPath.
     use crate::{resolve, DirEntry, DirOps, FileOps, FsError};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     struct EmptyDir;
     impl DirOps for EmptyDir {
         fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
@@ -1697,7 +1694,6 @@ fn smoke_fs_resolve_rejects_absolute_path() -> TestResult {
     // resolve() is for RELATIVE paths — leading `/` must be rejected.
     use crate::{resolve, DirEntry, DirOps, FileOps, FsError};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     struct EmptyDir;
     impl DirOps for EmptyDir {
         fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
@@ -1719,7 +1715,6 @@ fn smoke_fs_resolve_rejects_dot_dot() -> TestResult {
     // rather than walking off the mount.
     use crate::{resolve, DirEntry, DirOps, FileOps, FsError};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     struct EmptyDir;
     impl DirOps for EmptyDir {
         fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
@@ -1741,7 +1736,6 @@ fn smoke_fs_resolve_tolerates_redundant_separators_and_dot() -> TestResult {
     // `foo` and `.//foo` resolve to the same node by stub instrumentation.
     use crate::{resolve, DirEntry, DirOps, FileOps, FsFuture, Mode, Stat};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
 
     static LOOKUPS: AtomicU32 = AtomicU32::new(0);
@@ -3452,7 +3446,6 @@ fn smoke_filesystem_o_tmpfile_link_node() -> TestResult {
         bootstrap_mount_authority, new_anon_memfile, registry, DirEntry, DirOps, FileOps, FsError,
         FsInstance, MemFs, MountPoint,
     };
-    use alloc::sync::Arc;
     use narf_capabilities::{Cap, Grant};
 
     // The anonymous inode the open handler mints for O_TMPFILE.
@@ -8210,7 +8203,6 @@ fn poll_once_overlay<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
 /// and assert union + shadowing semantics on lookup and enumerate.
 fn smoke_overlay_union_shadow() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds(
@@ -8283,7 +8275,6 @@ kernel_test_in!("filesystem", smoke_overlay_union_shadow);
 /// real character device (non-zero rdev) stays visible.
 fn smoke_overlay_linux_whiteout_hides_lower() -> TestResult {
     use crate::{DirOps, FileType, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let bottom = TcbArc::new(MemFs::with_seeds(
@@ -8348,7 +8339,6 @@ kernel_test_in!("filesystem", smoke_overlay_linux_whiteout_hides_lower);
 /// through lookup nor through the merged listing.
 fn smoke_overlay_linux_opaque_xattr_hides_lower() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::new("ovo-lower"));
@@ -8426,7 +8416,6 @@ kernel_test_in!("filesystem", smoke_overlay_linux_opaque_xattr_hides_lower);
 /// invisible in the lower layer.
 fn smoke_overlay_create_lands_in_upper() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds("ov2-lower", &[("base", b"x")]));
@@ -8534,7 +8523,6 @@ impl crate::DirOps for AsyncOnlyDir {
 /// lowers via the async probes.
 fn smoke_overlay_async_only_lower_visible() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let backing = TcbArc::new(MemFs::with_seeds(
@@ -8577,7 +8565,6 @@ kernel_test_in!("filesystem", smoke_overlay_async_only_lower_visible);
 fn smoke_overlay_whiteout_unlink() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs, WHITEOUT_PREFIX};
     use alloc::string::String;
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds(
@@ -8644,7 +8631,6 @@ kernel_test_in!("filesystem", smoke_overlay_whiteout_unlink);
 /// one takes its name.
 fn smoke_overlay_refused_link_keeps_whiteout() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds("ov-link-lower", &[("gone", b"g")]));
@@ -8689,7 +8675,6 @@ kernel_test_in!("filesystem", smoke_overlay_refused_link_keeps_whiteout);
 /// and directs the write there; the lower stays unmodified.
 fn smoke_overlay_copy_up_on_write() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds("ov4-lower", &[("doc", b"original")]));
@@ -8842,7 +8827,6 @@ kernel_test_in!("filesystem", smoke_overlay_lower_only_parent_copy_up);
 /// upper whiteouts do.
 fn smoke_overlay_lower_layer_whiteout() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let top = TcbArc::new(MemFs::with_seeds("ov-wh-top", &[(".wh.hidden", b"")]));
@@ -8874,7 +8858,6 @@ kernel_test_in!("filesystem", smoke_overlay_lower_layer_whiteout);
 /// still exposing its own entries; its marker remains internal.
 fn smoke_overlay_opaque_directory() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs, OPAQUE_MARKER};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::new("ov-opq-lower"));
@@ -8948,7 +8931,6 @@ kernel_test_in!("filesystem", smoke_overlay_opaque_directory);
 /// layer instead of allowing lookup and lookup_dir to disagree.
 fn smoke_overlay_cross_layer_type_masking() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let high = TcbArc::new(MemFs::new("ov-type-high"));
@@ -8986,7 +8968,6 @@ kernel_test_in!("filesystem", smoke_overlay_cross_layer_type_masking);
 /// otherwise the lower object incorrectly reappears.
 fn smoke_overlay_unlink_upper_with_lower_origin() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds("ov-rm-lower", &[("same", b"low")]));
@@ -9010,7 +8991,6 @@ kernel_test_in!("filesystem", smoke_overlay_unlink_upper_with_lower_origin);
 /// A merged directory is non-empty when any visible layer has children.
 fn smoke_overlay_rmdir_checks_merged_contents() -> TestResult {
     use crate::{DirOps, FsError, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::new("ov-rmdir-lower"));
@@ -9044,7 +9024,6 @@ kernel_test_in!("filesystem", smoke_overlay_rmdir_checks_merged_contents);
 /// mutation with EROFS at the filesystem boundary.
 fn smoke_overlay_read_only_layers() -> TestResult {
     use crate::{DirOps, FsError, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds("ov-ro-lower", &[("base", b"read")]));
@@ -9086,7 +9065,6 @@ kernel_test_in!("filesystem", smoke_overlay_read_only_layers);
 /// whiteouts the old lower name.
 fn smoke_overlay_rename_lower_file() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds("ov-ren-lower", &[("old", b"payload")]));
@@ -9121,7 +9099,6 @@ kernel_test_in!("filesystem", smoke_overlay_rename_lower_file);
 /// missing upper parents, and honors RENAME_NOREPLACE against lower targets.
 fn smoke_overlay_cross_parent_rename() -> TestResult {
     use crate::{DirOps, FsError, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::new("ov-cross-ren-lower"));
@@ -9190,7 +9167,6 @@ kernel_test_in!("filesystem", smoke_overlay_cross_parent_rename);
 /// the same inode and the lower remains unchanged.
 fn smoke_overlay_link_lower_file() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds("ov-link-lower", &[("old", b"abc")]));
@@ -9236,7 +9212,6 @@ kernel_test_in!("filesystem", smoke_overlay_link_lower_file);
 /// Copy-up carries mode, owners, times, and ordinary xattrs with file data.
 fn smoke_overlay_copy_up_metadata() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     let lower = TcbArc::new(MemFs::with_seeds("ov-meta-lower", &[("file", b"data")]));
@@ -9291,7 +9266,6 @@ kernel_test_in!("filesystem", smoke_overlay_copy_up_metadata);
 /// nor the ones it copies (`ovl_copy_up_one`).
 fn smoke_overlay_set_times() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     fn done(future: crate::FsFuture<'_, ()>) -> bool {
@@ -9890,7 +9864,6 @@ kernel_test_in!(
 
 fn smoke_devfs_provider_live_lookup_and_both_listings() -> TestResult {
     use crate::{devfs, DevFs, FsInstance};
-    use alloc::sync::Arc;
     fn lookup(name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         if name == "provider-device" {
             DevFs::new().root().lookup("null")

@@ -281,9 +281,9 @@ impl Fixture {
     }
     fn pcm(&self, capture: bool) -> TcbArc<dyn FileOps> {
         let node: TcbArc<dyn FileOps> = if capture {
-            Arc::new(crate::devfs_bridge::SoundPcmCaptureFile::new(self.card, 0))
+            TcbArc::new(crate::devfs_bridge::SoundPcmCaptureFile::new(self.card, 0))
         } else {
-            Arc::new(crate::devfs_bridge::SoundPcmPlaybackFile::new(self.card, 0))
+            TcbArc::new(crate::devfs_bridge::SoundPcmPlaybackFile::new(self.card, 0))
         };
         node.open_instance_checked(!capture).unwrap().unwrap()
     }

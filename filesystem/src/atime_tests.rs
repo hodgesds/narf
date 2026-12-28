@@ -6,7 +6,6 @@
 
 #![cfg(any(test, feature = "kernel-test"))]
 
-use alloc::sync::Arc;
 use alloc::vec;
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
@@ -132,7 +131,7 @@ fn smoke_atime_overlay_leaves_the_lower_layer() -> TestResult {
     let lower = MemFs::with_seeds("atime-lower", &[("low", b"data"), ("both", b"data")]);
     let upper = MemFs::new("atime-upper");
     let lower_root = lower.root() as TcbArc<dyn DirOps>;
-    let ov = OverlayFs::new("atime-ov", upper.root(), vec![Arc::clone(&lower_root)]);
+    let ov = OverlayFs::new("atime-ov", upper.root(), vec![TcbArc::clone(&lower_root)]);
     let root = ov.root();
     if now(lower_root.mkdir("dir")).is_err() || now(root.create("up")).is_err() {
         return TestResult::Fail("could not make the files");

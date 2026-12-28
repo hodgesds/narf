@@ -3612,7 +3612,7 @@ fn smoke_btrfs_mmap_identity_is_per_inode() -> TestResult {
     else {
         return TestResult::Fail("fixture lookups failed");
     };
-    if alloc::sync::Arc::ptr_eq(&first, &second) {
+    if TcbArc::ptr_eq(&first, &second) {
         return TestResult::Fail("expected two distinct opens of big.dat");
     }
     if first.mmap_backing_identity() != second.mmap_backing_identity() {
@@ -15180,7 +15180,7 @@ fn smoke_btrfs_handed_off_operation_keeps_its_transaction() -> TestResult {
         narf_filesystem::killable::replace_kill_hooks(saved);
         return TestResult::Fail("joining the transaction blocked");
     };
-    let handed = Arc::clone(&vol);
+    let handed = TcbArc::clone(&vol);
     narf_scheduler::spawn(HandedOff {
         owner,
         inner: alloc::boxed::Box::pin(async move {
@@ -15426,7 +15426,7 @@ fn smoke_btrfs_commit_survives_a_kill_in_every_phase() -> TestResult {
         STALL_SEEN.store(0, Ordering::Release);
         STALL_AT.store(at, Ordering::Release);
         let owner = crate::txn_gate::identity();
-        let committing = Arc::clone(&vol);
+        let committing = TcbArc::clone(&vol);
         let mut commit: core::pin::Pin<
             alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send>,
         > = alloc::boxed::Box::pin(async move { committing.sync_to_disk().await });
@@ -15458,7 +15458,7 @@ fn smoke_btrfs_commit_survives_a_kill_in_every_phase() -> TestResult {
         STALL_YIELD.store(true, Ordering::Release);
         PHASE_READER_STOP.store(false, Ordering::Release);
         PHASE_READER_DONE.store(false, Ordering::Release);
-        let reader_vol = Arc::clone(&vol);
+        let reader_vol = TcbArc::clone(&vol);
         narf_scheduler::spawn(async move {
             let mut buf = alloc::vec![0u8; 16 * 1024];
             while !PHASE_READER_STOP.load(Ordering::Acquire) {

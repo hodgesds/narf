@@ -9,7 +9,6 @@
 //! durability and the superblock backup roots.
 
 use alloc::vec::Vec;
-use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FsError, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -22,7 +21,6 @@ use super::{
 use crate::btree::{self, internal_blockptr, internal_child_slot, level, nritems};
 use crate::format::{self, le64, BtrfsKey};
 use crate::volume::BtrfsVolume;
-use narf_lib::tcb_arena::TcbArc;
 
 type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 

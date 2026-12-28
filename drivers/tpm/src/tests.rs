@@ -1300,6 +1300,7 @@ mod smokes {
     fn smoke_tpm0_write_read_roundtrip() -> TestResult {
         use crate::devfs_bridge::{DevTpm0, TpmTransport};
         use alloc::sync::Arc;
+        use narf_lib::tcb_arena::TcbArc;
         use narf_filesystem::FileOps;
 
         // Install mock transport
@@ -1824,6 +1825,7 @@ mod smokes {
         use crate::devfs_bridge::{DevTpm0, TpmTransport};
         use alloc::sync::Arc;
         use narf_filesystem::FileOps;
+        use narf_lib::tcb_arena::TcbArc;
 
         crate::devfs_bridge::register_transport(Arc::new(GetRandomMock) as Arc<dyn TpmTransport>);
 
@@ -1835,7 +1837,7 @@ mod smokes {
                 return TestResult::Fail("DevTpm0::open_instance returned None");
             }
         };
-        if Arc::ptr_eq(&fd_a, &fd_b) {
+        if TcbArc::ptr_eq(&fd_a, &fd_b) {
             crate::devfs_bridge::unregister_transport();
             return TestResult::Fail("open_instance returned the same instance twice");
         }

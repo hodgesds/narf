@@ -64,7 +64,7 @@ impl OverlayMounter for NamespaceOwner {
 }
 
 fn overlay(upper: &TcbArc<dyn DirOps>, lowers: &[TcbArc<dyn DirOps>]) -> TcbArc<dyn DirOps> {
-    OverlayFs::new("ov-access", Arc::clone(upper), lowers.to_vec())
+    OverlayFs::new("ov-access", TcbArc::clone(upper), lowers.to_vec())
         .mounted_by(Some(Arc::new(NamespaceOwner)))
         .root()
 }
@@ -314,7 +314,7 @@ fn smoke_overlay_mounter_searches_layers() -> TestResult {
     own_dir(&top, "secret", OWNER, 0o755);
     seed(&bottom, &["secret/", "secret/key", "secret/deep/"]);
     own_dir(&bottom, "secret", 0, 0o700);
-    let root = overlay(&upper, &[Arc::clone(&top), Arc::clone(&bottom)]);
+    let root = overlay(&upper, &[TcbArc::clone(&top), TcbArc::clone(&bottom)]);
     let secret = dir_at(&root, "secret").expect("merged directory");
     check!(
         now(secret.lookup_async("key")).err() == Some(FsError::PermissionDenied)
@@ -406,12 +406,12 @@ fn smoke_overlay_mounter_is_asked_last() -> TestResult {
         own_dir(&upper, "", OWNER, 0o755);
         seed(&lower, &["f"]);
         own_file(&lower, "f", OWNER, 0o644);
-        let late = Arc::new(Late {
+        let late = TcbArc::new(Late {
             inner: lower,
-            upper: Arc::clone(&upper),
+            upper: TcbArc::clone(&upper),
             left: AtomicUsize::new(many),
         });
-        let late_layer: TcbArc<dyn DirOps> = Arc::clone(&late) as TcbArc<dyn DirOps>;
+        let late_layer: TcbArc<dyn DirOps> = TcbArc::clone(&late) as TcbArc<dyn DirOps>;
         let root = overlay(&upper, core::slice::from_ref(&late_layer));
         // The copy is made before, so that only the move is left.
         check!(

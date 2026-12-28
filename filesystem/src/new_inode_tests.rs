@@ -8,7 +8,6 @@
 #![cfg(any(test, feature = "kernel-test"))]
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -63,7 +62,7 @@ impl FileOps for PlainFile {
 /// A directory with room for the one file `f`.
 struct PlainDir {
     answer: Option<FsError>,
-    file: IrqSafeSpinLock<Option<Arc<PlainFile>>>,
+    file: IrqSafeSpinLock<Option<TcbArc<PlainFile>>>,
 }
 
 impl DirOps for PlainDir {
@@ -77,10 +76,10 @@ impl DirOps for PlainDir {
     }
 
     fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
-        let file = Arc::new(PlainFile {
+        let file = TcbArc::new(PlainFile {
             answer: self.answer,
         });
-        *self.file.lock() = Some(Arc::clone(&file));
+        *self.file.lock() = Some(TcbArc::clone(&file));
         Box::pin(async move { Ok(file as TcbArc<dyn FileOps>) })
     }
 

@@ -14,8 +14,8 @@ use narf_lib::tcb_arena::TcbArc;
 struct RamFile(IrqSafeSpinLock<Vec<u8>>);
 
 impl RamFile {
-    fn new(size: usize, fill: u8) -> Arc<Self> {
-        Arc::new(Self(IrqSafeSpinLock::new(alloc::vec![fill; size])))
+    fn new(size: usize, fill: u8) -> TcbArc<Self> {
+        TcbArc::new(Self(IrqSafeSpinLock::new(alloc::vec![fill; size])))
     }
 }
 
@@ -400,7 +400,7 @@ kernel_test_in!("filesystem/devfs_loop", smoke_loop_holds_the_open_file);
 
 /// A file that keeps a request waiting until the device is unbound.
 struct UnboundMeanwhile {
-    file: Arc<RamFile>,
+    file: TcbArc<RamFile>,
     seen: narf_lib::sync::IrqSafeSpinLock<Option<bool>>,
     description: narf_lib::sync::IrqSafeSpinLock<alloc::sync::Weak<()>>,
 }
@@ -429,7 +429,7 @@ fn a_request_holds_the_open_file() -> Result<(), &'static str> {
     control_ioctl(LOOP_CTL_ADD, 219).map_err(|_| "add")?;
     let node = lookup_loop_file("loop219").ok_or("node missing")?;
     let description = Arc::new(());
-    let file = Arc::new(UnboundMeanwhile {
+    let file = TcbArc::new(UnboundMeanwhile {
         file: RamFile::new(64 * 1024, 0),
         seen: narf_lib::sync::IrqSafeSpinLock::new(None),
         description: narf_lib::sync::IrqSafeSpinLock::new(Arc::downgrade(&description)),
@@ -1235,7 +1235,7 @@ impl FileOps for FileOn {
 }
 
 /// Bind a device to a file whose contents come from that device.
-fn ring_through_a_file(file: &Arc<FileOn>) -> Result<(), &'static str> {
+fn ring_through_a_file(file: &TcbArc<FileOn>) -> Result<(), &'static str> {
     control_ioctl(LOOP_CTL_ADD, 216).map_err(|_| "add")?;
     let node = lookup_loop_file("loop216").ok_or("node missing")?;
     let backing: TcbArc<dyn FileOps> = file.clone();
@@ -1257,7 +1257,7 @@ fn ring_through_a_file(file: &Arc<FileOn>) -> Result<(), &'static str> {
 fn smoke_loop_ring_through_a_file() -> TestResult {
     in_a_task(|| {
         cleanup(216);
-        let file = Arc::new(FileOn(IrqSafeSpinLock::new(None)));
+        let file = TcbArc::new(FileOn(IrqSafeSpinLock::new(None)));
         let result = ring_through_a_file(&file);
         let node = file.0.lock().take();
         drop(node);

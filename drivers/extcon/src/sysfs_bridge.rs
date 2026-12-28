@@ -60,7 +60,9 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_usbpd::tcpc::{CcState, CcStatus};
 
-    use super::{populate_extcon_class, populate_typec_class, TcbArc};
+    use narf_lib::tcb_arena::TcbArc;
+
+    use super::{populate_extcon_class, populate_typec_class};
     use crate::cable::Cable;
     use crate::typec::{Accessory, TypecCapability, TypecConnector, TypecPartnerDesc};
     use crate::typec_class;
