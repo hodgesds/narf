@@ -17100,7 +17100,9 @@ an older APU. Linux sends none: ids 0x14 and 0x15 are other messages there.
 
 The s0ix path follows if `amdgpu_acpi_is_s0ix_active` holds (`s0ix_now`: GFXOFF
 allowed, the FADT's low-power S0, a bound AMD PMC). Without it the engines stay
-as they are. `PhoenixColdBoot::suspend_s0ix` stops, in the order of
+as they are. `PhoenixColdBoot::suspend_s0ix` first forces the clocks of IH,
+ATHUB, MMHUB, HDP and NBIO on (`amdgpu_phoenix_gating`,
+`amdgpu_device_set_cg_state(UNGATE)`), and then stops, in the order of
 `amdgpu_device_ip_suspend_phase2`:
 - IH (`ih_v6_0_hw_fini`): the self-interrupt timer and the ring off, both
   pointers 0, 1 ms;
@@ -17115,7 +17117,9 @@ power gated all the time, since nothing here drives them.
 the doorbell aperture (`soc21_common_hw_init`), MMHUB on the same tables with the
 client contexts and their faults, an HDP and TLB flush, IH on the same ring from
 offset 0, the PMFW versions and driver table (`smu_resume`), the self-ring
-aperture. Each client VMID is then flushed and its PASID mapped again before its
+aperture, and the clock gating of the five blocks. The late init of a bring-up
+gates them too, and a mode 2 reset ungates them. `amdgpu.cg_mask` applies, except
+to MMHUB, where Linux asks no flag either. Each client VMID is then flushed and its PASID mapped again before its
 next job (`amdgpu_vmid_reset_all`). A stop that fails is undone the same way and
 the suspend is refused. If the engines do not come back in place, the GPU goes
 through the recovery a hang takes (`Held::recover`): mode 2 reset and rebuild,
@@ -17126,49 +17130,74 @@ The display goes off before the engines and comes back after them
 panel's mode from firmware, so `Panel::read` reads it back while it is lit,
 before each sleep: the timing from the OTG, the phase and modulo of the DP DTO,
 encoder, depth and lanes, and from the panel itself its link rate, LINK_RATE_SET
-index, spread and receiver caps, then the backlight's PWM registers from DMCUB.
-It also proves that this driver can set the mode, and keeps an image of the
-registers that firmware set once and no mode set writes. The panel keeps its
-power, with a dark pipe and one log line that names the reason (`Why`), if
-- the mode is not a plain progressive one, combines pipes, varies its rate, or
-  uses DSC, FEC or YCbCr;
-- a pipe runs that is neither the panel's nor NARF's external stream;
+index, spread and receiver caps, how it takes its level and which one it has
+(PWM from DMCUB, else AMD's or eDP's own registers over AUX), and whether it
+decodes a compressed stream. It also keeps an image of the registers that
+firmware set once and no mode set writes.
+
+A plain progressive RGB mode on one pipe, which the mode math accepts, is lit
+again by the mode set of this driver. Any other mode is kept as its registers
+(`amdgpu_phoenix_mode`): DSC, YCbCr, a scaled picture, a varying rate, two to
+four pipes side by side (ODM), or no KMS client that shows the picture. The
+blocks are those that Linux's DCN 3.1.4 writes in a mode set, and they go back
+in its order: clock dividers, pixel clock, buffers and watermarks, DSC, ODM, OTG,
+planes, mixer, output, HUBP, with the pipes dark and the OTG stopped. Status and
+locks are left out. The clocks are at their highest level then. The coefficients
+of a scaler come from its taps and ratio, and the picture parameter set of a
+compressed stream from the encoder's registers (`picture_parameters`), sent as
+the packets 11 to 14 (`enc3_dp_set_dsc_pps_info_packet`). A link that ran with
+FEC gets it announced before the training and turned on after it, as in Linux.
+
+Another output that firmware lit goes off with the panel: pipes, stream, OTG and
+transmitter. It stays off, and sink discovery sets it up after the wake.
+
+The panel keeps its power, with a dark pipe and one log line that names the
+reason (`Why`), if
+- its picture's pipes or encoders cannot be told from the registers, or a VSC
+  packet describes its colors;
 - the board names no panel with AUX and hot plug on that encoder;
-- the panel does not answer, its link is not up, or it refreshes itself (PSR,
-  Panel Replay);
-- its level is set over AUX, which includes every OLED panel;
+- the panel does not answer, or its link is not up;
 - no power sequencer reports its power;
-- the clock manager or the mode math refuses the mode.
+- the clock manager does not answer.
 
 The sleep then follows Linux's last mode set (`dcn31_reset_back_end_for_pipe`):
-the external stream off; backlight off, stream blank, the receiver's end of the
+the external stream and the outputs that only firmware lit off; a panel that refreshes itself (PSR, Panel Replay) told
+to stop; backlight off, by the pin and over AUX, with 150 ms more for OLED;
+stream blank, the receiver's end of the
 picture (T9), receiver asleep, OTG off, PHY off, panel power off; the clocks of
-the pipes off and their domains gated; PMFW allowed every Z state, the idle
-optimizations of no display, and low clocks (`dcn314_update_clocks`).
+the pipes off and their domains gated; PMFW allowed every Z state, DTBCLK off,
+the idle optimizations of no display, and low clocks (`dcn314_update_clocks`),
+which DMCUB is told too.
 `narf_power::suspend::display_engine_off` is then true until the resume.
 
 The wake follows `dm_resume`: DMCUB checked, or booted again from the TMR; its
 DCN restore if it asks for it (`dcn31_z10_restore`); the D0 notice; PMFW's
-permissions taken back; every register of the image that lost its value written
+permissions taken back; the table that names a watermark set for each DCFCLK
+(`dcn314_notify_wm_ranges`, which also goes out when the clock manager starts);
+every register of the image that lost its value written
 back, with the domains on in between; then a full mode set. The PWM registers
 come first, the pipe and its timing next, the panel's power at least 500 ms after
-it went off (T12), the hot plug line (300 ms at most), link training on the very
-link from before (four attempts and no fallback, as in Linux), the stream, the
-newest picture, the backlight once the panel reports the picture (T7), and the
-dither of the pipe as it was. The
-panel gets the scrambler reset mode that DP_DPHY_INTERNAL_CTRL really holds, as
-the PSP may lock it. A link that does not train still gets the stream, as in
-Linux. A wake that fails starts again from DMCUB, three times, and then every 2 s
+it went off (T12), the hot plug line (300 ms at most), the source's identity in
+DPCD 0x300 (`dpcd_set_source_specific_data`), link training on the very link from
+before (four attempts and no fallback, as in Linux), the level of a panel that
+takes it over AUX (`edp_set_backlight_level_nits`), the stream, the newest
+picture, the backlight once the panel reports the picture (T7), and the dither of
+the pipe as it was. Self refresh stays off: nothing here runs the source's half
+of it. Before each training the PSP is asked to unlock the encoder for a panel with
+the alternate scrambler reset (`edp_set_panel_assr`, `enable_assr`): the command
+TOPOLOGY_ASSR_ENABLE to its display topology application (DTM). ASD and DTM come
+from `psp_13_0_4_ta.bin`. The PSP loads them as the last step of a boot
+(`psp_asd_initialize`, `psp_dtm_initialize`) and unloads them before the TMR
+goes. Without the file, or if the PSP refuses, the panel is told the mode that
+DP_DPHY_INTERNAL_CTRL really holds, so both ends still agree. A link that does
+not train still gets the stream, as in Linux. A wake that fails starts again from DMCUB, three times, and then every 2 s
 up to ten times beside the running system. The external stream comes back if a
 sink with the same EDID answers. If not, the held back discovery sets up what is
 there now.
 
 The PCI function is not touched. amdgpu uses neither D3 nor BACO in s0ix.
 
-LINUX-GAP: Linux also does this around s0ix on this chip, and NARF does not:
-panels with an AUX level, PSR or Panel Replay go off too; the PSP is asked to
-unlock ASSR; PMFW gets the watermark table (`notify_wm_ranges`) again; IH, HDP,
-MMHUB and ATHUB have clock gating. None of the display part ran on hardware.
+None of the display part ran on hardware.
 
 S3 and S4 are refused before the hardware is touched. The entry
 without the async phase (`s2idle::suspend_to_idle`) is refused too.

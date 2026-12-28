@@ -91,6 +91,15 @@ impl Io for Fake {
                         0
                     };
                 self.memory[(COMMAND / 4) as usize + 220] = self.tmr_size;
+                if matches!(id, 1 | 4) {
+                    // Each application gets a session of its own.
+                    self.memory[(COMMAND / 4) as usize + 217] = 0x40 + id;
+                }
+                if id == 3 {
+                    // The application answers in the memory it shares.
+                    self.memory[(SHARED / 4) as usize + 2] =
+                        self.memory[(COMMAND / 4) as usize + 216];
+                }
                 if matches!(id, 0x50 | 0x51) {
                     let (status, info) = self.fw_reserve[(id - 0x50) as usize];
                     self.memory[(COMMAND / 4) as usize + 216] = status;
@@ -654,6 +663,7 @@ fn session_fixture() -> (Pool, Session<Fake>) {
         fb_base: 0x2_0000_0000,
         fb_offset: 0x8000_0000,
         secure_dmub: None,
+        applications: Applications::default(),
     };
     (small_pool, session)
 }
@@ -704,6 +714,160 @@ fn psp_psp12_tmr_and_asd_load() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/psp-ring", psp_psp12_tmr_and_asd_load);
+
+/// A v2 `_ta.bin` container of `(type, image)`. The images follow the table.
+fn ta_container(images: &[(u32, &[u8])]) -> Vec<u8> {
+    let start = 36 + 16 * images.len();
+    let mut bytes = vec![0; start];
+    let mut put = |at: usize, value: u32| {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let total: usize = images.iter().map(|(_, image)| image.len()).sum();
+    put(0, (start + total) as u32);
+    put(8, 2);
+    put(24, start as u32);
+    put(32, images.len() as u32);
+    let mut offset = 0;
+    for (at, (kind, image)) in (36..).step_by(16).zip(images) {
+        put(at, *kind);
+        put(at + 8, offset);
+        put(at + 12, image.len() as u32);
+        offset += image.len() as u32;
+    }
+    for (_, image) in images {
+        bytes.extend_from_slice(image);
+    }
+    bytes
+}
+
+/// The applications are found by their type. A container that lies about its
+/// size or has no display application is refused.
+fn psp_applications_come_from_the_container() -> TestResult {
+    use crate::amdgpu_psp_firmware::Applications as Images;
+    // HDCP, DTM, ASD.
+    let bytes = ta_container(&[(4, &[4; 8]), (5, &[5; 12]), (1, &[1; 16])]);
+    let expected = Images {
+        asd: Some(&[1; 16]),
+        dtm: &[5; 12],
+    };
+    if Images::parse(&bytes) != Ok(expected) {
+        return TestResult::Fail("the images");
+    }
+    // A v1 container: DTM's descriptor is the fourth, and ASD is not in it.
+    let mut old = vec![7; 100];
+    old[..92].fill(0);
+    old[0] = 100;
+    old[8] = 1;
+    old[24] = 92;
+    old[72] = 4;
+    old[76] = 4;
+    if Images::parse(&old)
+        != Ok(Images {
+            asd: None,
+            dtm: &[7; 4],
+        })
+    {
+        return TestResult::Fail("the old layout");
+    }
+    let mut outside = bytes.clone();
+    outside[36 + 16 + 12] = 0xff;
+    for bad in [
+        &bytes[..bytes.len() - 1],
+        &bytes[..20],
+        outside.as_slice(),
+        ta_container(&[(4, &[4; 8])]).as_slice(),
+    ] {
+        if Images::parse(bad).is_ok() {
+            return TestResult::Fail("a broken container");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/psp-ring",
+    psp_applications_come_from_the_container
+);
+
+/// ASD and DTM are loaded, DTM unlocks the panel's scrambler reset, and both
+/// are unloaded before the TMR they run from goes.
+fn psp_unlocks_the_panels_scrambler_reset() -> TestResult {
+    let (_small_pool, mut session) = session_fixture();
+    let bytes = ta_container(&[(1, &[0xa5; 256]), (5, &[0x5a; 64])]);
+    let Ok(images) = crate::amdgpu_psp_firmware::Applications::parse(&bytes) else {
+        return TestResult::Fail("the container");
+    };
+    run(session.engine.start()).unwrap();
+    run(session.setup_tmr_payload(None)).unwrap();
+    if run(session.load_applications(images)) != Err(Error::Unsupported)
+        || run(session.unlock_assr(1)) != Err(Error::Unsupported)
+    {
+        return TestResult::Fail("a ring without room for the applications");
+    }
+    // SAFETY: Fake has no hardware firmware consumers.
+    unsafe { run(session.stop_inner(true)) }.unwrap();
+    session.engine.memory = session.pool.reserve(SHARED + SHARED_SIZE).unwrap();
+    session
+        .engine
+        .io
+        .memory
+        .resize((SHARED + SHARED_SIZE) as usize / 4, 0xffff_ffff);
+    session.engine.lenient = true;
+    run(session.engine.start()).unwrap();
+    run(session.setup_tmr_payload(None)).unwrap();
+    session.engine.io.submissions.clear();
+    if run(session.load_applications(images)).is_err()
+        || run(session.load_applications(images)) != Err(Error::Busy)
+    {
+        return TestResult::Fail("the load");
+    }
+    let shared = session.engine.memory.address() + SHARED;
+    let [asd, dtm] = session.engine.io.submissions[..] else {
+        return TestResult::Fail("not one command for each application");
+    };
+    if (asd[2], asd[9]) != (4, 256)
+        || asd[10..13] != [0, 0, 0]
+        || (dtm[2], dtm[9]) != (1, 64)
+        || dtm[10..13] != [shared as u32, (shared >> 32) as u32, 0x4000]
+    {
+        return TestResult::Fail("the load commands");
+    }
+    if run(session.unlock_assr(1)) != Ok(true) {
+        return TestResult::Fail("the unlock");
+    }
+    // TOPOLOGY_ASSR_ENABLE goes to DTM's session, with the encoder's number.
+    let invoke = session.engine.io.submissions[2];
+    let message = &session.engine.io.memory[(SHARED / 4) as usize..][..20];
+    if invoke[2] != 3
+        || invoke[7..9] != [0x41, 3]
+        || message[..5] != [3, 0, 0, 0, 1]
+        || message[5..].iter().any(|word| *word != 0)
+    {
+        return TestResult::Fail("the unlock command");
+    }
+    session.engine.io.reject_command = Some(3);
+    session.engine.io.reject = 1;
+    if run(session.unlock_assr(1)) != Ok(false) {
+        return TestResult::Fail("a refusal went unnoticed");
+    }
+    session.engine.io.submissions.clear();
+    // SAFETY: Fake has no hardware firmware consumers.
+    unsafe { run(session.stop_inner(false)) }.unwrap();
+    let ends: Vec<_> = session
+        .engine
+        .io
+        .submissions
+        .iter()
+        .map(|words| (words[2], words[7]))
+        .collect();
+    if ends != [(2, 0x41), (2, 0x44), (7, 0)] || session.engine.io.violation {
+        return TestResult::Fail("the order of the teardown");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/psp-ring",
+    psp_unlocks_the_panels_scrambler_reset
+);
 
 /// `psp_suspend` and `psp_resume` around a reset: the TMR is destroyed before
 /// the ring and set up again in the same memory (`tmr_bo` stays allocated),

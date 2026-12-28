@@ -427,6 +427,27 @@ fn cnvc_format(format: Format) -> u32 {
     }
 }
 
+/// SCL_COEF_RAM_TAP_DATA for each pair of taps of each phase of `filter`.
+fn tap_words(taps: usize, filter: &[u16]) -> impl Iterator<Item = u32> + '_ {
+    filter
+        .chunks_exact(taps)
+        .take(COEF_PHASES)
+        .flat_map(|phase| phase.chunks(2))
+        .map(|pair| {
+            let odd = pair.get(1).copied().unwrap_or(0);
+            (u32::from(pair[0]) & COEF_MASK)
+                | COEF_EVEN_EN
+                // linux-lit: 16=DSCL0_SCL_COEF_RAM_TAP_DATA__SCL_COEF_RAM_ODD_TAP_COEF__SHIFT
+                | (u32::from(odd) & COEF_MASK) << 16
+                | COEF_ODD_EN
+        })
+}
+/// The coefficients of `taps` taps at `ratio`, as the port of their memory takes
+/// them. One tap has none.
+pub(crate) fn filter_words(taps: u32, ratio: Fixed31_32) -> Option<impl Iterator<Item = u32>> {
+    Some(tap_words(taps as usize, filter_64p(taps, ratio)?))
+}
+
 /// `dpp1_dscl_get_filter_coeffs_64p` over `dce_scl_filters.c`'s tables
 /// (the same values `amdgpu_dcn401_spl_filters` carries from SPL's copy):
 /// upscale below ratio 1, then the 1.16, 1.49 and 1.83 sets at 4/3 and
@@ -791,25 +812,9 @@ impl<I: Io> Block<I> {
         // linux-lit: 16=DSCL0_SCL_COEF_RAM_TAP_SELECT__SCL_COEF_RAM_FILTER_TYPE__SHIFT
         self.set(self.dpp(SCL_COEF_RAM_TAP_SELECT), kind << 16)?;
         let data = self.dpp(SCL_COEF_RAM_TAP_DATA);
-        let pairs = taps.div_ceil(2);
         self.access(|io| {
-            for phase in 0..COEF_PHASES {
-                for pair in 0..pairs {
-                    let even = u32::from(filter[phase * taps + 2 * pair]);
-                    let odd = if 2 * pair + 1 < taps {
-                        u32::from(filter[phase * taps + 2 * pair + 1])
-                    } else {
-                        0
-                    };
-                    io.write(
-                        data,
-                        (even & COEF_MASK)
-                            | COEF_EVEN_EN
-                            // linux-lit: 16=DSCL0_SCL_COEF_RAM_TAP_DATA__SCL_COEF_RAM_ODD_TAP_COEF__SHIFT
-                            | (odd & COEF_MASK) << 16
-                            | COEF_ODD_EN,
-                    );
-                }
+            for word in tap_words(taps, filter) {
+                io.write(data, word);
             }
         })
     }

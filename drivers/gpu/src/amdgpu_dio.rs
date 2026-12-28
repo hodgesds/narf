@@ -137,10 +137,16 @@ const DPHY_BYPASS: u32 = 0x0001_0000;
 /// `DP_DPHY_CNTL__DPHY_FEC_EN` | `DPHY_FEC_READY_SHADOW`. An 8b/10b SST link
 /// runs without forward error correction.
 const DPHY_FEC_FIELDS: u32 = 0x0000_0030;
+const DPHY_FEC_EN: u32 = 0x0000_0010;
+const DPHY_FEC_READY_SHADOW: u32 = 0x0000_0020;
+/// DPCD `DP_FEC_CONFIGURATION`. Bit 0 has the panel ready for FEC.
+const FEC_CONFIGURATION: u32 = 0x120;
 /// `DP_DPHY_PRBS_CNTL__DPHY_PRBS_EN`.
 const DPHY_PRBS_EN: u32 = 0x0000_0001;
 /// `CONNECTOR_ID_EDP`, for a PHY command's `connobj_id`.
 const CONNECTOR_EDP: u8 = 20;
+/// `setup_panel_mode`'s value for a panel with the alternate scrambler reset.
+const DP_PANEL_MODE_EDP: u32 = 1;
 /// DPCD `DP_EDP_CONFIGURATION_SET`. Bit 0 is the panel's alternate scrambler
 /// reset.
 const EDP_CONFIGURATION_SET: u32 = 0x10a;
@@ -183,8 +189,16 @@ pub trait Phy: Send {
         address: u32,
         data: &mut [u8],
     ) -> impl Future<Output = Result<(), AuxError>> + Send;
+    /// `enable_assr`: have the security processor let the encoder `backend` use
+    /// an eDP panel's scrambler reset. False if nothing does.
+    fn unlock_assr(&mut self, _backend: u8) -> impl Future<Output = bool> + Send {
+        core::future::ready(false)
+    }
 }
 impl Phy for Loader {
+    async fn unlock_assr(&mut self, backend: u8) -> bool {
+        Loader::unlock_assr(self, backend).await
+    }
     async fn command(&mut self, command: [u8; 64]) -> Result<(), Error> {
         Loader::command(self, command)
             .await
@@ -251,6 +265,8 @@ struct PanelMode {
     /// What it holds now. The security processor may lock the register, so the
     /// panel is told what the register really says.
     held: u32,
+    /// The link ran with forward error correction.
+    fec: bool,
 }
 struct Op<F>(F);
 impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for Op<F> {
@@ -354,6 +370,7 @@ impl<I: Io> Encoder<I> {
         self.panel = Some(PanelMode {
             wanted: mode,
             held: mode,
+            fec: self.read(DP_DPHY_CNTL)? & DPHY_FEC_EN != 0,
         });
         self.state = State::Trained;
         Ok(())
@@ -459,7 +476,20 @@ impl<I: Io> Encoder<I> {
             return Err(Error::Source);
         }
         self.state = State::Training;
-        let result = training::retrain(&mut Adapter { source: self, phy }, link).await;
+        let mut result = training::retrain(&mut Adapter { source: self, phy }, link).await;
+        if self.fec()
+            && matches!(
+                result,
+                Ok(()) | Err(Error::ClockRecovery | Error::Equalization)
+            )
+        {
+            // `dp_set_fec_enable`, once the panel has seen 1000 symbols. A tick
+            // is more than the 7 us that takes.
+            narf_time::SleepUntil::new(narf_time::Deadline::after_us(7).as_instant()).await;
+            result = self
+                .update(DP_DPHY_CNTL, DPHY_FEC_EN, DPHY_FEC_EN)
+                .and(result);
+        }
         self.state = if result.is_ok() {
             State::Trained
         } else {
@@ -467,8 +497,15 @@ impl<I: Io> Encoder<I> {
         };
         result
     }
+    fn fec(&self) -> bool {
+        self.panel.is_some_and(|panel| panel.fec)
+    }
     async fn disable(&mut self, phy: &mut impl Phy) -> Result<(), Error> {
         self.state = State::Failed;
+        if self.fec() {
+            // disable_link_dp: the correction ends before the PHY does.
+            self.update(DP_DPHY_CNTL, DPHY_FEC_EN, 0)?;
+        }
         let settings = self.settings.unwrap_or(Settings {
             rate: 6,
             lanes: 1,
@@ -602,8 +639,14 @@ impl<I: Io, P: Phy> LinkIo for Adapter<'_, I, P> {
             DPHY_SCRAMBLER_ADVANCE,
             DPHY_SCRAMBLER_ADVANCE,
         )?;
-        // FEC is not negotiated for this uncompressed 8b/10b SST path.
-        source.update(DP_DPHY_CNTL, DPHY_FEC_FIELDS, 0)?;
+        // FEC is not negotiated for this uncompressed 8b/10b SST path. A panel
+        // that firmware lit with it has it announced before the training.
+        let fec = if source.fec() {
+            DPHY_FEC_READY_SHADOW
+        } else {
+            0
+        };
+        source.update(DP_DPHY_CNTL, DPHY_FEC_FIELDS, fec)?;
         self.phy.command(source.command(settings, 1, 0)).await?;
         if source.read(source.dig.be_en_cntl)? & DIG_ENABLE == 0 {
             return Err(Error::Source);
@@ -626,6 +669,11 @@ impl<I: Io, P: Phy> LinkIo for Adapter<'_, I, P> {
         self.source.disable(self.phy).await
     }
     async fn panel_mode(&mut self) -> Result<(), Error> {
+        let assr = |panel: PanelMode| panel.wanted == DP_PANEL_MODE_EDP;
+        if self.source.panel.is_some_and(assr) {
+            // `edp_set_panel_assr`. If it fails, the register shows it.
+            self.phy.unlock_assr(self.source.route.backend).await;
+        }
         self.source.setup_panel_mode()?;
         let Some(panel) = self.source.panel else {
             return Ok(());
@@ -635,6 +683,10 @@ impl<I: Io, P: Phy> LinkIo for Adapter<'_, I, P> {
         let wanted = set[0] & !1 | u8::from(panel.held != 0);
         if set[0] != wanted {
             self.write(EDP_CONFIGURATION_SET, &[wanted]).await?;
+        }
+        if panel.fec {
+            // `dp_set_fec_ready`, with the receiver awake.
+            self.write(FEC_CONFIGURATION, &[1]).await?;
         }
         Ok(())
     }

@@ -219,6 +219,21 @@ impl Scanout {
     }
 }
 
+/// `DMUB_CMD__CLK_MGR` (73) with `DMUB_CMD__CLK_MGR_NOTIFY_CLOCKS`: what DMCUB
+/// bases its own waits on.
+fn clock_notice(clocks: clk::Clocks) -> [u8; 64] {
+    let mut command = [0; 64];
+    command[0] = 73;
+    for (at, khz) in [
+        (4, clocks.dispclk_khz),
+        (8, clocks.dppclk_khz),
+        (12, clocks.dcfclk_khz),
+        (16, clocks.deep_sleep_dcfclk_khz),
+    ] {
+        command[at..at + 4].copy_from_slice(&khz.to_le_bytes());
+    }
+    command
+}
 /// The active external scanout, and whoever wants to be told when it changes.
 ///
 /// The framebuffer crate calls into this driver, so this driver cannot call back
@@ -352,7 +367,10 @@ impl Edp {
     /// may show the stream anyway.
     async fn enable_link(&mut self, loader: &mut Loader) -> Result<(), Error> {
         self.panel.power_on(loader).await?;
-        match self.source.retrain(loader, self.panel.link()).await {
+        self.panel.identify(loader).await;
+        let trained = self.source.retrain(loader, self.panel.link()).await;
+        self.panel.restore_level(loader).await;
+        match trained {
             Err(
                 error @ (crate::amdgpu_dp_training::Error::ClockRecovery
                 | crate::amdgpu_dp_training::Error::Equalization),
@@ -541,9 +559,65 @@ impl Pipeline {
             }
         }
     }
-    /// Let PMFW power DCN off, with every pipe off.
-    pub(crate) async fn enter_low_power(&mut self) -> Result<(), Error> {
-        Ok(self.clocks.enter_low_power().await?)
+    /// The start of a mode set that writes the panel's old registers back: the
+    /// level of the backlight, and clocks that carry any mode.
+    pub(crate) async fn prepare_kept(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        let Output::Edp(edp) = &self.output else {
+            return Err(Error::Invalid);
+        };
+        if self.streaming {
+            return Err(Error::Invalid);
+        }
+        edp.panel.restore_pwm(loader).await?;
+        let levels = self.clocks.levels().ok_or(Error::Invalid)?;
+        let highest = clk::Clocks {
+            dispclk_khz: levels.max_dispclk_khz(),
+            dppclk_khz: levels.max_dppclk_khz(),
+            dcfclk_khz: levels.max_dcfclk_khz(),
+            deep_sleep_dcfclk_khz: levels.max_dcfclk_khz(),
+            dtbclk_enabled: false,
+        };
+        let applied = self
+            .clocks
+            .update(highest, false, &mut clk::Unattached)
+            .await?;
+        self.notify_clocks(loader, applied).await?;
+        Ok(self.clocks.enter_mission_mode().await?)
+    }
+    /// With the pipe and the timing written back: run the timing, then the panel
+    /// and its link.
+    pub(crate) async fn start_kept(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        self.otg.enable_kept()?;
+        let Output::Edp(edp) = &mut self.output else {
+            return Err(Error::Invalid);
+        };
+        edp.stream.connect_to_otg(self.pipe)?;
+        edp.enable_link(loader).await?;
+        Ok(edp.panel.start_compression(loader).await?)
+    }
+    /// With the stream described: send it, and light the panel.
+    pub(crate) async fn show_kept(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        let Output::Edp(edp) = &mut self.output else {
+            return Err(Error::Invalid);
+        };
+        edp.stream.unblank_kept().await?;
+        edp.panel.backlight_on(loader).await?;
+        self.streaming = true;
+        Ok(())
+    }
+    /// Let PMFW power DCN off, with every pipe off, and tell DMCUB the clocks
+    /// that are left.
+    pub(crate) async fn enter_low_power(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        let left = self.clocks.enter_low_power().await?;
+        self.notify_clocks(loader, left).await
+    }
+    /// The last step of `dcn314_update_clocks`.
+    async fn notify_clocks(&self, loader: &mut Loader, clocks: clk::Clocks) -> Result<(), Error> {
+        loader
+            .command(clock_notice(clocks))
+            .await
+            .map(drop)
+            .map_err(|_| Error::Hardware(clk::Error::Timeout))
     }
     /// Take that back. The clocks are set anew by the next mode set.
     pub(crate) async fn leave_low_power(&mut self) -> Result<(), Error> {
@@ -884,7 +958,10 @@ impl Pipeline {
             dtbclk_enabled: self.route.channel == crate::amdgpu_dmub::Channel::Dpia,
         };
         self.clocks.set_pstate_support(plan.pstate_supported);
-        self.clocks.update(requested, false, &mut consumers).await?;
+        let applied = self.clocks.update(requested, false, &mut consumers).await?;
+        if self.dcn == crate::amdgpu_dml::Dcn::Dcn314 {
+            self.notify_clocks(loader, applied).await?;
+        }
         self.clocks.enter_mission_mode().await?;
         // dcn20_prepare_bandwidth: raise the arbiter watermarks, and shrink
         // the compressed buffer so the DET below fits beside it.
@@ -1061,6 +1138,7 @@ impl Pipeline {
             }
         };
         if let Output::Edp(edp) = &mut self.output {
+            edp.panel.stop_self_refresh(loader).await;
             record(edp.panel.backlight_off(loader).await.map_err(Error::Link));
         }
         record(self.opp.set_blank(true).map_err(Error::Hardware));

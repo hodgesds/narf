@@ -927,6 +927,8 @@ pub struct Loader {
     /// TOC method. A non-empty ASD is the PSP 12.0 dispatch signal in
     /// `boot`.
     asd: Vec<u8>,
+    /// The container of the PSP's trusted applications, if there is one.
+    applications: Vec<u8>,
     dpias: u8,
     /// Raphael's graphics set, loaded through the PSP in place of DMCUB alone.
     graphics: Option<crate::amdgpu_gfx_navi22::Firmware>,
@@ -1109,6 +1111,7 @@ impl Loader {
             signed_instructions: Vec::new(),
             toc: Vec::new(),
             asd: Vec::new(),
+            applications: Vec::new(),
         })
     }
     /// Construct the PSP load method. Both firmware containers must have been
@@ -1350,6 +1353,32 @@ impl Loader {
         }
         Some((fw, imu))
     }
+    /// Run the trusted applications of `container` after the next `boot`. Without
+    /// them only the panel's alternate scrambler reset may stay locked.
+    pub(crate) fn set_applications(&mut self, container: Vec<u8>) -> Result<(), Error> {
+        let phoenix = self
+            .psp
+            .as_ref()
+            .is_some_and(crate::amdgpu_psp_ring::Psp::is_phoenix);
+        if !phoenix {
+            return Err(Error::Unsupported);
+        }
+        self.applications = container;
+        Ok(())
+    }
+    /// `edp_set_panel_assr` for the link encoder `backend`.
+    pub(crate) async fn unlock_assr(&mut self, backend: u8) -> bool {
+        let Some(psp) = self.psp.as_mut().filter(|_| !self.applications.is_empty()) else {
+            return false;
+        };
+        match psp.unlock_assr(backend).await {
+            Ok(unlocked) => unlocked,
+            Err(error) => {
+                psp_phase("assr", error);
+                false
+            }
+        }
+    }
     /// The PSP session that loaded VCN, for its later power transitions (DPG
     /// register lists after an idle gate). Only after a graphics boot.
     pub(crate) fn media_psp(&mut self) -> Option<&mut crate::amdgpu_psp_ring::Psp> {
@@ -1469,6 +1498,12 @@ impl Loader {
                 .inspect_err(|error| psp_phase("rlc-autoload", *error))
                 .map_err(Error::Psp)?;
             self.graphics_booted = true;
+        }
+        if let Some(psp) = self.psp.as_mut().filter(|_| !self.applications.is_empty()) {
+            // Last, so that a failure costs nothing else.
+            if let Err(error) = psp.load_applications(&self.applications).await {
+                psp_phase("applications", error);
+            }
         }
         Ok(())
     }

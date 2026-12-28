@@ -10,8 +10,11 @@
 //! mode again after the wake. NARF never set the panel's mode, so it reads the
 //! mode back from the running hardware first ([`Panel::read`]).
 //!
-//! A panel that stays black after a wake is worse than a sleep that saves less
-//! power. So anything unknown or unusual ([`Why`]) leaves the panel as it is.
+//! A mode that this driver would not set itself is kept as its registers
+//! ([`mode`]). Another output that firmware lit goes off and stays off, and sink
+//! discovery finds it after the wake. A panel that stays black after a wake is
+//! worse than a sleep that saves less power, so what is unknown ([`Why`]) leaves
+//! the panel as it is.
 //!
 //! The registers firmware set once and no mode set of this driver writes are
 //! kept too ([`Image`]). DMCUB restores DCN by itself after S0i3
@@ -34,6 +37,10 @@ use alloc::{boxed::Box, vec::Vec};
 use core::future::Future;
 use narf_bus::BusDeviceCap;
 use narf_capabilities::{Cap, CapError, CapOp, Write};
+
+#[path = "amdgpu_phoenix_mode.rs"]
+mod mode;
+use mode::Carrier;
 
 /// A register: its base index (1 to 3) and its dword offset
 /// (`dcn_3_1_4_offset.h`).
@@ -59,9 +66,19 @@ const DPREFCLK_KHZ: u64 = 600_000;
 
 // Base index 2.
 const DOMAIN0_PG_CONFIG: u32 = 0x80;
+const DOMAIN16_PG_CONFIG: u32 = 0x89;
+/// The power domains: one for each pipe, then one for each DSC.
+const DOMAINS: u32 = 2 * PIPES;
+const DSC_DOMAIN: u32 = PIPES;
+/// DOMAINn_PG_CONFIG. DOMAINn_PG_STATUS follows it.
+fn domain(index: u32) -> u32 {
+    match index.checked_sub(DSC_DOMAIN) {
+        None => DOMAIN0_PG_CONFIG + 2 * index,
+        Some(dsc) => DOMAIN16_PG_CONFIG + 2 * dsc,
+    }
+}
 const POWER_FORCEON: u32 = 1;
 const POWER_GATE: u32 = 1 << 8;
-const DOMAIN0_PG_STATUS: u32 = 0x81;
 /// `DOMAIN_PGFSM_PWR_STATUS`: 0 is on, 2 is off.
 const PWR_STATUS_SHIFT: u32 = 30;
 const DOMAIN_ON: u32 = 0;
@@ -111,16 +128,13 @@ const DP_COMPONENT_DEPTH_SHIFT: u32 = 24;
 const DP_TWO_PIXELS: u32 = 1 << 30;
 const DP0_CONFIG: u32 = 0x210b;
 const DP0_VID_STREAM_CNTL: u32 = 0x210c;
-const DP0_DPHY_CNTL: u32 = 0x2117;
-/// `DPHY_FEC_ACTIVE_STATUS`.
-const DPHY_FEC_ACTIVE: u32 = 0x40;
 const DP0_DSC_CNTL: u32 = 0x2152;
 
 /// The highest register used under each base index.
 const LAST: [u32; 3] = [
-    0x98,
-    DP0_DSC_CNTL + (LINKS - 1) * DIG_STRIDE,
-    MPC_CLOCK_CONTROL,
+    0xb6,   // DPPCLK_DTO_CTRL
+    0x3139, // DSCC3_DSCC_MEM_POWER_CONTROL
+    0x5d4,  // MPC_OUT3_CSC_C33_C34_B
 ];
 const MPC_CLOCK_CONTROL: u32 = 0x500;
 
@@ -237,8 +251,6 @@ const BLOCKS: &[Block] = &[
 pub(crate) enum Why {
     /// No inherited mode is shown.
     NoMode,
-    /// A pipe runs that is neither the panel's nor this driver's own.
-    OtherPipe,
     /// The timing is not a plain progressive one of the console's size.
     Timing,
     /// The pipe combines or compresses, or swaps colors.
@@ -268,22 +280,37 @@ impl From<Modeset> for Why {
     }
 }
 
-/// The mode as the registers of the lit pipe hold it.
+/// A plain mode as the registers of the lit pipe hold it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Lit {
     timing: Timing,
     depth: Depth,
     /// Phase and modulo of the pixel clock's DTO.
     dto: (u32, u32),
-    frontend: u8,
-    backend: u8,
-    lanes: u8,
+}
+/// What the panel shows, in the way it will be lit again.
+#[derive(Debug)]
+enum Shown {
+    /// With the mode set of this driver.
+    Plain(Lit),
+    /// With the registers it ran on.
+    Kept(Box<mode::Mode>),
+}
+/// An output beside the panel that firmware lit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Other {
+    otg: u32,
+    pipes: Vec<u32>,
+    /// The front end and the back end, unless none carries the picture.
+    encoder: Option<(u32, u8)>,
+    /// DIG_BE_CNTL.
+    control: u32,
 }
 /// The registers to write back after DCN was off, with their values.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Image {
-    /// DOMAINn_PG_CONFIG of each pipe that had power.
-    domains: [Option<u32>; PIPES as usize],
+    /// DOMAINn_PG_CONFIG of each pipe and DSC that had power.
+    domains: [Option<u32>; DOMAINS as usize],
     common: Vec<(Reg, u32)>,
     blocks: Vec<(Reg, u32)>,
 }
@@ -345,6 +372,9 @@ impl Registers<Mmio> {
         })
     }
 }
+/// `OTG_BUSY`, and how often it is read, 1 ms apart: longer than a frame.
+const OTG_BUSY: u32 = 1 << 16;
+const OTG_POLLS: u32 = 50;
 /// How often a power domain is asked for its state, 1 ms apart. The hardware
 /// needs microseconds.
 const DOMAIN_POLLS: u32 = 10;
@@ -368,16 +398,9 @@ impl<I: Io> Registers<I> {
     fn write(&mut self, reg: Reg, value: u32) -> Result<(), Hardware> {
         self.access(|io| io.write(reg, value))
     }
-    /// Decode the mode that `pipe` shows. `own` is the pipe of this driver's
-    /// external stream.
-    fn lit(&mut self, pipe: u8, size: (u32, u32), own: Option<u8>) -> Result<Lit, Why> {
-        for other in (0..PIPES).filter(|other| *other != u32::from(pipe)) {
-            let control = self.read((2, OTG0_CONTROL + other * OTG_STRIDE))?;
-            if control & OTG_MASTER_EN != 0 && own.map(u32::from) != Some(other) {
-                return Err(Why::OtherPipe);
-            }
-        }
-        let pipe = u32::from(pipe);
+    /// Decode the mode that `carrier` shows, if it is a plain one.
+    fn lit(&mut self, carrier: &Carrier, size: (u32, u32)) -> Result<Lit, Why> {
+        let pipe = u32::from(carrier.otg);
         let odm = self.read((2, ODM0_DATA_SOURCE_SELECT + pipe * ODM_STRIDE))?;
         let crossbar = self.read((2, HUBPRET0_CONTROL + pipe * HUBP_STRIDE))?;
         // linux: OPTC_NUM_OF_INPUT_SEGMENT and OPTC_SEG0_SRC_SEL
@@ -388,28 +411,7 @@ impl<I: Io> Registers<I> {
             return Err(Why::Pipe);
         }
         let (timing, dto) = self.timing(pipe, size)?;
-        let mut found = None;
-        for backend in 0..LINKS {
-            let at = backend * DIG_STRIDE;
-            if self.read((2, DIG0_BE_EN_CNTL + at))? & 1 == 0 {
-                continue;
-            }
-            let control = self.read((2, DIG0_BE_CNTL + at))?;
-            let sources = (control >> FE_SOURCE_SHIFT) & 0x7f;
-            let frontend = sources.trailing_zeros();
-            if frontend >= LINKS
-                || self.read((2, DIG0_FE_CNTL + frontend * DIG_STRIDE))? & 7 != pipe
-            {
-                continue;
-            }
-            if found.is_some() || !sources.is_power_of_two() || control & DIG_MODE != 0 {
-                return Err(Why::Encoder);
-            }
-            found = Some((frontend, backend));
-        }
-        let (frontend, backend) = found.ok_or(Why::Encoder)?;
-        let stream = frontend * DIG_STRIDE;
-        let link = backend * DIG_STRIDE;
+        let stream = u32::from(carrier.frontend) * DIG_STRIDE;
         let format = self.read((2, DP0_PIXEL_FORMAT + stream))?;
         let depth = match (format >> DP_COMPONENT_DEPTH_SHIFT) & 7 {
             0 => Depth::Bpc6,
@@ -418,21 +420,69 @@ impl<I: Io> Registers<I> {
             _ => return Err(Why::Encoder),
         };
         if format & (DP_PIXEL_ENCODING | DP_TWO_PIXELS) != 0
-            || self.read((2, DP0_VID_STREAM_CNTL + stream))? & 1 == 0
             || self.read((2, DP0_DSC_CNTL + stream))? & 1 != 0
-            || self.read((2, DP0_DPHY_CNTL + link))? & DPHY_FEC_ACTIVE != 0
         {
             return Err(Why::Encoder);
         }
-        Ok(Lit {
-            timing,
-            depth,
-            dto,
-            frontend: frontend as u8,
-            backend: backend as u8,
-            // linux: DP_UDI_LANES, the lane count minus one
-            lanes: (self.read((2, DP0_CONFIG + link))? & 3) as u8 + 1,
-        })
+        Ok(Lit { timing, depth, dto })
+    }
+    /// What firmware lit beside the panel on `panel`. `own` is the pipe of this
+    /// driver's external stream.
+    fn others(&mut self, panel: u8, own: Option<u8>) -> Result<Vec<Other>, Why> {
+        let mut others = Vec::new();
+        for otg in 0..PIPES {
+            if otg == u32::from(panel)
+                || own.map(u32::from) == Some(otg)
+                || self.read((2, OTG0_CONTROL + otg * OTG_STRIDE))? & OTG_MASTER_EN == 0
+            {
+                continue;
+            }
+            let mut other = Other {
+                otg,
+                pipes: self.pipes(otg)?.1,
+                encoder: None,
+                control: 0,
+            };
+            for backend in 0..LINKS {
+                let at = backend * DIG_STRIDE;
+                if self.read((2, DIG0_BE_EN_CNTL + at))? & 1 == 0 {
+                    continue;
+                }
+                let control = self.read((2, DIG0_BE_CNTL + at))?;
+                let frontend = ((control >> FE_SOURCE_SHIFT) & 0x7f).trailing_zeros();
+                if frontend < LINKS
+                    && self.read((2, DIG0_FE_CNTL + frontend * DIG_STRIDE))? & 7 == otg
+                {
+                    other.encoder = Some((frontend, backend as u8));
+                    other.control = control;
+                }
+            }
+            others.push(other);
+        }
+        Ok(others)
+    }
+    /// The pipes of `other` dark, its stream and its timing generator off.
+    async fn stop(&mut self, other: &Other) -> Result<(), Hardware> {
+        self.fetch(&other.pipes, false).await?;
+        if let Some((frontend, _)) = other.encoder {
+            if other.control & DIG_MODE == 0 {
+                self.clear(DP0_VID_STREAM_CNTL + frontend * DIG_STRIDE, 1)?;
+            }
+        }
+        // `optc31_disable_crtc`.
+        self.write(
+            (2, ODM0_DATA_SOURCE_SELECT + other.otg * ODM_STRIDE),
+            0xffff_0000,
+        )?;
+        self.clear(OTG0_CONTROL + other.otg * OTG_STRIDE, OTG_MASTER_EN)?;
+        for _ in 0..OTG_POLLS {
+            let clock = self.read((2, OTG0_CLOCK_CONTROL + other.otg * OTG_STRIDE))?;
+            if clock & OTG_BUSY == 0 {
+                break;
+            }
+            narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
+        }
+        self.release(&other.pipes)
     }
     /// The inverse of `optc1_program_timing` and of the DP DTO.
     fn timing(&mut self, pipe: u32, size: (u32, u32)) -> Result<(Timing, (u32, u32)), Why> {
@@ -511,9 +561,9 @@ impl<I: Io> Registers<I> {
     }
     fn image(&mut self) -> Result<Image, Hardware> {
         let mut image = Image::default();
-        for (pipe, domain) in (0..PIPES).zip(&mut image.domains) {
-            if self.read((2, DOMAIN0_PG_STATUS + 2 * pipe))? >> PWR_STATUS_SHIFT == DOMAIN_ON {
-                *domain = Some(self.read((2, DOMAIN0_PG_CONFIG + 2 * pipe))? & !POWER_GATE);
+        for (index, config) in (0..DOMAINS).zip(&mut image.domains) {
+            if self.read((2, domain(index) + 1))? >> PWR_STATUS_SHIFT == DOMAIN_ON {
+                *config = Some(self.read((2, domain(index)))? & !POWER_GATE);
             }
         }
         for (segment, registers) in COMMON {
@@ -544,8 +594,9 @@ impl<I: Io> Registers<I> {
         }
         Ok(())
     }
-    /// `dcn31_hubp_pg_control`: a pipe's power, on or off.
-    async fn power(&mut self, pipe: u32, config: u32, on: bool) -> Result<(), Hardware> {
+    /// `dcn31_hubp_pg_control` and `dcn314_dsc_pg_control`: the power of a pipe
+    /// or a DSC, on or off.
+    async fn power(&mut self, index: u32, config: u32, on: bool) -> Result<(), Hardware> {
         let request = self.read((2, DC_IP_REQUEST_CNTL))?;
         self.write((2, DC_IP_REQUEST_CNTL), request | IP_REQUEST_EN)?;
         let (config, status) = if on {
@@ -553,13 +604,13 @@ impl<I: Io> Registers<I> {
         } else {
             (config & !POWER_FORCEON | POWER_GATE, DOMAIN_OFF)
         };
-        self.write((2, DOMAIN0_PG_CONFIG + 2 * pipe), config)?;
+        self.write((2, domain(index)), config)?;
         let mut result = Err(Hardware::Timeout);
         for poll in 0..DOMAIN_POLLS {
             if poll != 0 {
                 narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
             }
-            if self.read((2, DOMAIN0_PG_STATUS + 2 * pipe))? >> PWR_STATUS_SHIFT == status {
+            if self.read((2, domain(index) + 1))? >> PWR_STATUS_SHIFT == status {
                 result = Ok(());
                 break;
             }
@@ -570,19 +621,24 @@ impl<I: Io> Registers<I> {
     /// The clocks and the power of every dark pipe go off, as after Linux's
     /// last mode set (`enable_optc_clock(false)`, `dcn20_plane_atomic_disable`).
     async fn power_down(&mut self, image: &Image) -> Result<(), Hardware> {
-        for (pipe, domain) in (0..PIPES).zip(image.domains) {
+        for (pipe, config) in (0..PIPES).zip(image.domains) {
             for (reg, clock) in [
                 (OTG0_CLOCK_CONTROL + pipe * OTG_STRIDE, OTG_CLOCK),
                 (ODM0_INPUT_CLOCK_CONTROL + pipe * ODM_STRIDE, OPTC_CLOCK),
             ] {
                 self.clear(reg, clock)?;
             }
-            let Some(config) = domain else {
+            let Some(config) = config else {
                 continue;
             };
             self.clear(HUBP0_CLK_CNTL + pipe * HUBP_STRIDE, HUBP_CLOCK_ENABLE)?;
             self.clear(DPP_TOP0_CONTROL + pipe * DPP_STRIDE, DPP_CLOCK_ENABLE)?;
             self.power(pipe, config, false).await?;
+        }
+        for (index, config) in (0..).zip(image.domains).skip(DSC_DOMAIN as usize) {
+            if let Some(config) = config {
+                self.power(index, config, false).await?;
+            }
         }
         Ok(())
     }
@@ -592,13 +648,13 @@ impl<I: Io> Registers<I> {
     }
     async fn restore(&mut self, image: &Image) -> Result<(), Hardware> {
         self.put_back(&image.common)?;
-        for (pipe, domain) in (0..PIPES).zip(image.domains) {
-            let Some(config) = domain else {
+        for (index, config) in (0..).zip(image.domains) {
+            let Some(config) = config else {
                 continue;
             };
-            let on = self.read((2, DOMAIN0_PG_STATUS + 2 * pipe))? >> PWR_STATUS_SHIFT == DOMAIN_ON;
-            if !on || self.read((2, DOMAIN0_PG_CONFIG + 2 * pipe))? != config {
-                self.power(pipe, config, true).await?;
+            let on = self.read((2, domain(index) + 1))? >> PWR_STATUS_SHIFT == DOMAIN_ON;
+            if !on || self.read((2, domain(index)))? != config {
+                self.power(index, config, true).await?;
             }
         }
         self.put_back(&image.blocks)
@@ -614,25 +670,27 @@ impl<I: Io> Registers<I> {
     }
 }
 
-/// The board's path for the panel on `lit`'s transmitter.
-fn route(paths: &[Path], lit: &Lit) -> Option<Route> {
+/// The board's path for the panel on `carrier`'s transmitter.
+fn route(paths: &[Path], carrier: &Carrier) -> Option<Route> {
     let path = paths.iter().find(|path| {
-        path.connector == Connector::EmbeddedDisplayPort && path.transmitter == lit.backend
+        path.connector == Connector::EmbeddedDisplayPort && path.transmitter == carrier.backend
     })?;
     (path.hpd != 0).then_some(Route {
         channel: crate::amdgpu_dmub::Channel::Legacy,
         aux: path.aux?,
-        backend: lit.backend,
-        frontend: lit.frontend,
+        backend: carrier.backend,
+        frontend: carrier.frontend,
         hpd: path.hpd,
     })
 }
 
 /// Everything the relight needs, as it was when the panel was last lit.
 struct Mode {
-    lit: Lit,
+    shown: Shown,
     image: Image,
-    picture: Inherited,
+    /// What a client shows. Without one the console's picture stays where it is.
+    picture: Option<Inherited>,
+    others: Vec<Other>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Power {
@@ -714,7 +772,33 @@ impl Steps for Parts<'_> {
         self.panel.pipeline.streaming()
     }
     async fn panel_off(&mut self) -> Result<(), Why> {
-        Ok(self.panel.pipeline.disable_panel(self.loader).await?)
+        let Panel {
+            pipeline,
+            registers,
+            mode: Mode { shown, others, .. },
+            ..
+        } = &mut *self.panel;
+        for other in others.iter() {
+            registers.stop(other).await?;
+            if let Some((_, backend)) = other.encoder {
+                self.loader
+                    .command(transmitter_off(backend, other.control))
+                    .await?;
+                registers.clear(
+                    DIG0_BE_CNTL + u32::from(backend) * DIG_STRIDE,
+                    0x7f << FE_SOURCE_SHIFT,
+                )?;
+            }
+        }
+        match shown {
+            Shown::Plain(_) => pipeline.disable_panel(self.loader).await?,
+            Shown::Kept(mode) => {
+                registers.fetch(mode.pipes(), false).await?;
+                pipeline.disable_panel(self.loader).await?;
+                registers.take_down(mode)?;
+            }
+        }
+        Ok(())
     }
     async fn pipes_off(&mut self) -> Result<(), Why> {
         let Panel {
@@ -723,7 +807,7 @@ impl Steps for Parts<'_> {
         Ok(registers.power_down(&mode.image).await?)
     }
     async fn allow_idle(&mut self) -> Result<(), Why> {
-        Ok(self.panel.pipeline.enter_low_power().await?)
+        Ok(self.panel.pipeline.enter_low_power(self.loader).await?)
     }
     /// `dm_dmub_hw_resume`, `dc_z10_restore` and the notice of D0.
     async fn firmware(&mut self) -> Result<(), Why> {
@@ -752,25 +836,76 @@ impl Steps for Parts<'_> {
             platform,
             mode:
                 Mode {
-                    lit,
+                    shown,
                     image,
                     picture,
+                    ..
                 },
             ..
         } = &mut *self.panel;
-        let platform = platform.as_ref().ok_or(Why::NoMode)?;
-        pipeline
-            .enable_panel(
-                self.loader,
-                &picture.surface,
-                &lit.timing,
-                platform,
-                lit.depth,
-                show && picture.on,
-            )
-            .await?;
-        Ok(registers.dither(image, *pipe)?)
+        let show = show && picture.is_none_or(|picture| picture.on);
+        match shown {
+            Shown::Plain(lit) => {
+                let platform = platform.as_ref().ok_or(Why::NoMode)?;
+                let surface = picture.ok_or(Why::NoMode)?.surface;
+                pipeline
+                    .enable_panel(
+                        self.loader,
+                        &surface,
+                        &lit.timing,
+                        platform,
+                        lit.depth,
+                        show,
+                    )
+                    .await?;
+                Ok(registers.dither(image, *pipe)?)
+            }
+            Shown::Kept(mode) => {
+                let address = picture.map(|picture| picture.surface.address);
+                let result = relight(pipeline, registers, self.loader, mode, address, show).await;
+                if result.is_err() {
+                    let _ = pipeline.disable_panel(self.loader).await;
+                    let _ = registers.take_down(mode);
+                }
+                result
+            }
+        }
     }
+}
+/// The mode set of a mode kept as its registers: clocks, pipe, timing, link,
+/// stream, and the picture with the backlight last.
+async fn relight(
+    pipeline: &mut Pipeline,
+    registers: &mut Registers<Mmio>,
+    loader: &mut Loader,
+    mode: &mode::Mode,
+    address: Option<u64>,
+    show: bool,
+) -> Result<(), Why> {
+    pipeline.prepare_kept(loader).await?;
+    registers.set_up(mode, address)?;
+    pipeline.start_kept(loader).await?;
+    registers.describe(mode).await?;
+    if show {
+        registers.fetch(mode.pipes(), true).await?;
+    }
+    Ok(pipeline.show_kept(loader).await?)
+}
+/// `DMUB_CMD__VBIOS_DIG1_TRANSMITTER_CONTROL` with TRANSMITTER_CONTROL_DISABLE
+/// for a link that firmware lit. `control` is its DIG_BE_CNTL, whose mode and
+/// hot plug line the command names too.
+fn transmitter_off(backend: u8, control: u32) -> [u8; 64] {
+    let mode = ((control & DIG_MODE) >> 16) as u8;
+    let mut command = [0; 64];
+    command[0] = 128;
+    command[1] = 1;
+    command[3] = 60;
+    command[4] = backend;
+    command[6] = mode;
+    command[12] = ((control >> 28) & 7) as u8 + 1;
+    // CONNECTOR_ID_HDMI_TYPE_A or CONNECTOR_ID_DISPLAY_PORT
+    command[14] = if mode == 3 { 0x0c } else { 0x13 };
+    command
 }
 /// A `DMUB_CMD__IDLE_OPT` command: 0 is `DCN_RESTORE`, 3 is
 /// `SET_DC_POWER_STATE`, whose first byte is 1 for D0.
@@ -799,58 +934,82 @@ impl Panel {
         if slot.as_ref().is_some_and(|panel| panel.power != Power::On) {
             return Ok(());
         }
-        let picture = kms::inherited().await.ok_or(Why::NoMode)?;
+        let picture = kms::inherited().await;
         let cap = crate::amdgpu::pci_authority().ok_or(Hardware::Revoked)?;
         let gone = Why::Hardware(Hardware::DeviceGone);
         // SAFETY: forwarded from this function's contract.
         let mut registers =
             crate::amdgpu::with_controller(|gpu| unsafe { Registers::new(gpu, cap) })
                 .ok_or(gone)??;
-        let size = (
-            picture.surface.viewport_width,
-            picture.surface.viewport_height,
-        );
-        let lit = registers.lit(picture.pipe, size, external)?;
-        let image = registers.image()?;
-        let route = crate::amdgpu::with_controller(|gpu| {
+        let (paths, device) = crate::amdgpu::with_controller(|gpu| {
             let paths = inventory::display_paths(gpu, gpu.vbios.as_ref()?.bytes()).ok()?;
-            route(&paths, &lit)
+            Some((paths, gpu.chip.did))
         })
         .flatten()
         .ok_or(Why::Board)?;
-        let link = amdgpu_edp::Panel::read(loader, route, lit.lanes)
+        let panels: Vec<u8> = paths
+            .iter()
+            .filter(|path| path.connector == Connector::EmbeddedDisplayPort)
+            .map(|path| path.transmitter)
+            .collect();
+        let carrier = registers.carrier(&panels)?;
+        // The clients' picture must be the panel's.
+        if picture.is_some_and(|picture| picture.pipe != carrier.otg) {
+            return Err(Why::Board);
+        }
+        let route = route(&paths, &carrier).ok_or(Why::Board)?;
+        let others = registers.others(carrier.otg, external)?;
+        let image = registers.image()?;
+        let lit = match &picture {
+            Some(Inherited { surface, .. }) => {
+                registers.lit(&carrier, (surface.viewport_width, surface.viewport_height))
+            }
+            None => Err(Why::NoMode),
+        };
+        let shown = match lit {
+            Ok(lit) => Shown::Plain(lit),
+            Err(why @ Why::Hardware(_)) => return Err(why),
+            Err(_) => Shown::Kept(Box::new(registers.mode(carrier, &image.domains)?)),
+        };
+        let link = amdgpu_edp::Panel::read(loader, route, carrier.lanes, device)
             .await
             .map_err(Why::Panel)?;
+        // A mode kept as its registers has its pixel clock among them.
+        let dto = match &shown {
+            Shown::Plain(lit) => lit.dto,
+            Shown::Kept(_) => (0, 0),
+        };
         let mode = Mode {
-            lit,
+            shown,
             image,
             picture,
+            others,
         };
         if let Some(panel) = slot.as_mut() {
-            if (panel.pipe, panel.route) != (picture.pipe, route) {
+            if (panel.pipe, panel.route) != (carrier.otg, route) {
                 return Err(Why::Board);
             }
-            panel.pipeline.refresh_panel(link, lit.dto)?;
+            panel.pipeline.refresh_panel(link, dto)?;
             panel.registers = registers;
             panel.mode = mode;
         } else {
             // SAFETY: the inherited pipe and its encoder have no other owner,
             // and the caller stopped the commits to its plane.
             let pipeline = crate::amdgpu::with_controller(|gpu| unsafe {
-                Pipeline::adopt_panel(gpu, cap, pool, picture.pipe, route, link, lit.dto)
+                Pipeline::adopt_panel(gpu, cap, pool, carrier.otg, route, link, dto)
             })
             .ok_or(gone)??;
             *slot = Some(Box::new(Self {
                 pipeline,
                 registers,
-                pipe: picture.pipe,
+                pipe: carrier.otg,
                 route,
                 platform: None,
                 mode,
                 power: Power::On,
             }));
         }
-        let panel = slot.as_mut().ok_or(Why::NoMode)?;
+        let panel = slot.as_deref_mut().ok_or(Why::NoMode)?;
         let platform = match panel.platform {
             Some(platform) => platform,
             None => {
@@ -866,9 +1025,16 @@ impl Panel {
                 platform
             }
         };
-        panel
-            .pipeline
-            .plan(&lit.timing, &picture.surface, &platform)?;
+        if let (Shown::Plain(lit), Some(picture)) = (&panel.mode.shown, &panel.mode.picture) {
+            // Firmware may run a mode that the mode math refuses.
+            let planned = panel
+                .pipeline
+                .plan(&lit.timing, &picture.surface, &platform);
+            if planned.is_err() {
+                let kept = panel.registers.mode(carrier, &panel.mode.image.domains)?;
+                panel.mode.shown = Shown::Kept(Box::new(kept));
+            }
+        }
         Ok(())
     }
     /// The panel off, then DCN and its clocks ready for S0i3. After an error
@@ -896,7 +1062,7 @@ impl Panel {
     ) -> Result<(), Why> {
         // A client may have changed the picture while the panel was dark.
         if let Some(picture) = kms::inherited().await {
-            self.mode.picture = picture;
+            self.mode.picture = Some(picture);
         }
         let result = wake(
             &mut Parts {
@@ -912,6 +1078,11 @@ impl Panel {
             Power::Dark
         };
         result
+    }
+    /// The sleep turned off an output that firmware had lit. It stays dark until
+    /// sink discovery sets it up.
+    pub(crate) fn left_others_dark(&self) -> bool {
+        !self.mode.others.is_empty()
     }
     /// The panel did not light after a resume.
     pub(crate) fn dark(&self) -> bool {

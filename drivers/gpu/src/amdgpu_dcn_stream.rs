@@ -570,6 +570,12 @@ impl Stream {
     pub async fn unblank(&mut self) -> Result<(), Error> {
         self.0.unblank().await
     }
+    /// [`Self::unblank`] for a stream that the caller described register by
+    /// register.
+    pub(crate) async fn unblank_kept(&mut self) -> Result<(), Error> {
+        self.0.state = State::Programmed;
+        self.0.unblank().await
+    }
     pub async fn blank(&mut self) -> Result<(), Error> {
         self.0.blank().await
     }
