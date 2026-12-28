@@ -9793,8 +9793,8 @@ fn smoke_cbpf_nlattr_lookup() -> TestResult {
 }
 kernel_test_in!("net/cbpf", smoke_cbpf_nlattr_lookup);
 
-static OPEN_STOP_SEEN: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<(bool, bool)>> =
-    narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
+static OPEN_STOP_SEEN: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(bool, bool)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// Records `(requested state, IFF_UP the registry reports to the hook)`;
 /// the lookup proves the hook runs with the registry lock released.

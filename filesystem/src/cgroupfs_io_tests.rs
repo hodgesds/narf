@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_block::{BlockDeviceSync, BlockIoError, IoDir};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{attach_pid, poll_once, read_attr, root_dir, write_attr};
 use crate::cgroupfs::io::{charge_io, set_pid_source, unit_dev, IoController};
@@ -33,7 +33,7 @@ const MS: u64 = 1_000_000;
 
 /// A 64-block RAM disk.
 struct RamDisk {
-    data: SharedRegistryLock<Vec<u8>>,
+    data: IrqSafeSpinLock<Vec<u8>>,
 }
 
 impl core::fmt::Debug for RamDisk {
@@ -114,7 +114,7 @@ fn with_io_disk(
     narf_block::registry::register_block_device(
         disk,
         Arc::new(RamDisk {
-            data: SharedRegistryLock::new(vec![0x5a; 64 * LBA as usize]),
+            data: IrqSafeSpinLock::new(vec![0x5a; 64 * LBA as usize]),
         }),
     );
     let root = root_dir();

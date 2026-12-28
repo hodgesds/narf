@@ -57,6 +57,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use narf_lib::tcb_arena::TcbArc;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -186,7 +187,7 @@ enum Source {
 }
 
 impl Source {
-    fn get(self, name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
+    fn get(self, name: &str, kind: Kind) -> Result<TcbArc<Entry>, CryptoError> {
         match self {
             Source::Registry => super::lookup(name, kind),
             Source::Generic => super::generic_of(name, kind).ok_or(CryptoError::NotFound),
@@ -200,14 +201,14 @@ impl Source {
 struct Built {
     info: AlgInfo,
     imp: Imp,
-    inners: Vec<Arc<Entry>>,
+    inners: Vec<TcbArc<Entry>>,
 }
 
 /// Instantiate `name` if it is one of this module's templates of `kind`
 /// (`None` otherwise): build it over the best tested inners, register
 /// it (self-testing it) and return the instance carrying `name` as its
 /// algorithm or driver name.
-pub(super) fn instantiate(name: &str, kind: Kind) -> Option<Result<Arc<Entry>, CryptoError>> {
+pub(super) fn instantiate(name: &str, kind: Kind) -> Option<Result<TcbArc<Entry>, CryptoError>> {
     let (t, args) = classify(name)?;
     if t.kind() != kind {
         return None;
@@ -220,7 +221,7 @@ fn instantiate_as(
     t: Tmpl,
     args: &[&str],
     kind: Kind,
-) -> Result<Arc<Entry>, CryptoError> {
+) -> Result<TcbArc<Entry>, CryptoError> {
     let b = build(t, args, Source::Registry)?;
     if b.info.name != name && b.info.driver != name {
         return Err(CryptoError::NotFound);
@@ -243,11 +244,11 @@ fn instantiate_as(
         .ok_or(CryptoError::NotFound)
 }
 
-fn unregistered(b: Built) -> Arc<Entry> {
+fn unregistered(b: Built) -> TcbArc<Entry> {
     let mut info = b.info;
     info.priority = PRIORITY_GENERIC;
     info.offload = false;
-    Arc::new(Entry {
+    TcbArc::new(Entry {
         info,
         imp: b.imp,
         state: TestState::Passed,
@@ -259,7 +260,7 @@ fn unregistered(b: Built) -> Arc<Entry> {
 /// reference a registration of `name` above the generic priority is
 /// fuzzed against when no generic driver implements `name` itself
 /// (Linux testmgr's `generic_driver`, e.g. `lrw(ecb(aes-lib))`).
-pub(super) fn reference(name: &str, kind: Kind) -> Option<Arc<Entry>> {
+pub(super) fn reference(name: &str, kind: Kind) -> Option<TcbArc<Entry>> {
     let (t, args) = classify(name)?;
     if t.kind() != kind {
         return None;
@@ -271,7 +272,7 @@ pub(super) fn reference(name: &str, kind: Kind) -> Option<Arc<Entry>> {
 /// `name` composed of templates down to the generic ciphers and hashes,
 /// unregistered; a name that is not a template is the generic
 /// implementation.
-fn pure(name: &str, kind: Kind) -> Option<Arc<Entry>> {
+fn pure(name: &str, kind: Kind) -> Option<TcbArc<Entry>> {
     // The generic set, even if nothing has been looked up yet.
     super::ensure_generic();
     match classify(name) {
@@ -474,7 +475,7 @@ fn tweaked(t: Tmpl, arg: &str, src: Source) -> Result<Built, CryptoError> {
     let ecb = skcipher_of(&s)?;
     let name = format!("{}({cipher})", t.outer());
     let driver = format!("{}({})", t.outer(), s.info.driver);
-    let (imp, keys, inners): (Imp, Vec<usize>, Vec<Arc<Entry>>) = if t == Tmpl::Xts {
+    let (imp, keys, inners): (Imp, Vec<usize>, Vec<TcbArc<Entry>>) = if t == Tmpl::Xts {
         let c = src.get(cipher, Kind::Cipher)?;
         if c.info.block_size != 16 {
             return Err(CryptoError::NotFound);

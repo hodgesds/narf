@@ -53,7 +53,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::FsFuture;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 // ── Errors ─────────────────────────────────────────────────────────────
 
@@ -303,7 +303,7 @@ pub struct FenceChain {
     /// The fence this point waits for.
     fence: Arc<dyn DmaFence>,
     /// The previous payload, unlinked once signalled (`chain->prev`).
-    prev: SharedRegistryLock<Option<Arc<dyn DmaFence>>>,
+    prev: IrqSafeSpinLock<Option<Arc<dyn DmaFence>>>,
 }
 
 impl FenceChain {
@@ -329,7 +329,7 @@ impl FenceChain {
             prev_seqno,
             context,
             fence,
-            prev: SharedRegistryLock::new(prev),
+            prev: IrqSafeSpinLock::new(prev),
         })
     }
 
@@ -724,7 +724,7 @@ pub fn from_drm_leaves(leaves: Vec<Arc<dyn narf_filesystem::DrmFence>>) -> Arc<d
 /// Shared by every handle and syncobj fd that names it.
 #[derive(Debug)]
 pub struct SyncObjCore {
-    payload: SharedRegistryLock<Payload>,
+    payload: IrqSafeSpinLock<Payload>,
 }
 
 #[derive(Debug)]
@@ -748,9 +748,9 @@ impl Drop for ChangeArm {
 
 impl SyncObjCore {
     /// A new object with `fence` as its payload.
-    pub fn new(fence: Option<Arc<dyn DmaFence>>) -> Arc<Self> {
-        Arc::new(SyncObjCore {
-            payload: SharedRegistryLock::new(Payload {
+    pub fn new(fence: Option<Arc<dyn DmaFence>>) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(SyncObjCore {
+            payload: IrqSafeSpinLock::new(Payload {
                 eventfds: Default::default(),
                 fence,
                 change: None,
@@ -896,12 +896,12 @@ impl SyncObjCore {
 pub struct SyncObj {
     /// Per-fd handle assigned at create.
     pub id: u32,
-    core: Arc<SyncObjCore>,
+    core: narf_lib::tcb_arena::TcbArc<SyncObjCore>,
 }
 
 impl SyncObj {
     /// The object behind the handle.
-    pub fn core(&self) -> &Arc<SyncObjCore> {
+    pub fn core(&self) -> &narf_lib::tcb_arena::TcbArc<SyncObjCore> {
         &self.core
     }
 
@@ -937,14 +937,14 @@ const SYNCOBJ_TABLE_MAX: usize = 4096;
 /// Linux equivalent: `file_priv->syncobj_xa`.
 #[derive(Debug, Default)]
 pub struct SyncObjTable {
-    objs: Vec<SyncObj>,
+    objs: narf_lib::tcb_arena::TcbVec<SyncObj>,
     next: u32,
 }
 
 impl SyncObjTable {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         SyncObjTable {
-            objs: Vec::new(),
+            objs: narf_lib::tcb_arena::TcbVec::new(),
             next: 1,
         }
     }
@@ -968,7 +968,10 @@ impl SyncObjTable {
 
     /// A new handle naming `core` (`drm_syncobj_get_handle`, and the
     /// `xa_alloc` of `drm_syncobj_fd_to_handle`).
-    pub fn insert(&mut self, core: Arc<SyncObjCore>) -> Result<u32, SyncError> {
+    pub fn insert(
+        &mut self,
+        core: narf_lib::tcb_arena::TcbArc<SyncObjCore>,
+    ) -> Result<u32, SyncError> {
         if self.objs.len() >= SYNCOBJ_TABLE_MAX {
             return Err(SyncError::Full);
         }
@@ -1009,7 +1012,10 @@ impl SyncObjTable {
     /// `drm_syncobj_array_find`: the objects behind `ids`, each referenced
     /// so the table lock can be dropped before a wait. Any unknown handle is
     /// `NotFound` (-ENOENT).
-    pub fn find_all(&self, ids: &[u32]) -> Result<Vec<Arc<SyncObjCore>>, SyncError> {
+    pub fn find_all(
+        &self,
+        ids: &[u32],
+    ) -> Result<Vec<narf_lib::tcb_arena::TcbArc<SyncObjCore>>, SyncError> {
         ids.iter()
             .map(|&id| self.get(id).map(|o| o.core.clone()))
             .collect()
@@ -1198,7 +1204,11 @@ pub enum WaitPoll {
 /// its arguments), so a payload replaced during the wait is waited on
 /// instead of the one present at entry, and a reset during a wait without
 /// WAIT_FOR_SUBMIT reads -EINVAL rather than continuing on the old fence.
-pub fn poll_wait(objs: &[Arc<SyncObjCore>], points: &[u64], flags: u32) -> WaitPoll {
+pub fn poll_wait(
+    objs: &[narf_lib::tcb_arena::TcbArc<SyncObjCore>],
+    points: &[u64],
+    flags: u32,
+) -> WaitPoll {
     let lenient =
         flags & (SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0;
     let available_only = flags & SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;

@@ -9,7 +9,6 @@
 //! — overall lifecycle.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::id::DomainId;
@@ -247,7 +246,7 @@ impl From<VersionsError> for LoadError {
 /// One retained module symbol for `/proc/kallsyms`.
 #[derive(Clone, Debug)]
 pub struct ModuleSymbol {
-    pub name: String,
+    pub name: narf_lib::tcb_arena::TcbString,
     pub addr: u64,
     pub kind: u8,
 }
@@ -278,19 +277,19 @@ pub struct Module {
     pub image: IrqSafeSpinLock<Option<module_text::ModuleImage>>,
     /// Where each loadable section landed inside [`Module::image`]. Address
     /// and size only; the bytes live in the image.
-    pub placements: Vec<SectionPlacement>,
+    pub placements: narf_lib::tcb_arena::TcbVec<SectionPlacement>,
     /// Defined symbols retained for `/proc/kallsyms` (#4161):
     /// name, runtime address and nm type letter, sorted by
     /// address. Linux keeps the module symtab for the same reason
     /// (`layout_symtab`); without it module samples do not
     /// symbolise in perf.
-    pub kallsyms: Vec<ModuleSymbol>,
+    pub kallsyms: narf_lib::tcb_arena::TcbVec<ModuleSymbol>,
     /// Resolved init address — set during loading.
     pub init_addr: usize,
     /// Resolved exit address — `None` if module has no exit.
     pub exit_addr: Option<usize>,
     /// Module parameters from `.narf_kparams`.
-    pub params: Vec<ParamSlot>,
+    pub params: narf_lib::tcb_arena::TcbVec<ParamSlot>,
     /// Modules this one resolved symbols from, deduplicated.
     ///
     /// The relocator takes a reference on each at resolve time
@@ -304,7 +303,7 @@ pub struct Module {
     /// It also makes `depends=` enforcement fall out — a module that links
     /// against another cannot outlive it regardless of what its manifest
     /// claims.
-    pub deps: Vec<crate::symbols::ModuleId>,
+    pub deps: narf_lib::tcb_arena::TcbVec<crate::symbols::ModuleId>,
     /// Reference count.
     pub refcount: RefCount,
     /// Current lifecycle state.
@@ -330,7 +329,7 @@ impl Module {
 
 /// Top-level load entry point. Walks the image through every stage
 /// and returns the populated Module on success.
-pub fn load_image(image: &[u8]) -> Result<Arc<Module>, LoadError> {
+pub fn load_image(image: &[u8]) -> Result<narf_lib::tcb_arena::TcbArc<Module>, LoadError> {
     load_image_with_domain(image, None)
 }
 
@@ -344,7 +343,7 @@ pub fn load_image(image: &[u8]) -> Result<Arc<Module>, LoadError> {
 pub fn load_image_with_domain(
     image: &[u8],
     target_domain: Option<&str>,
-) -> Result<Arc<Module>, LoadError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, LoadError> {
     load_image_with_options(
         image,
         &LoadOptions {
@@ -359,7 +358,7 @@ pub fn load_image_with_domain(
 pub fn load_image_with_options(
     image: &[u8],
     options: &LoadOptions<'_>,
-) -> Result<Arc<Module>, LoadError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, LoadError> {
     let stored_size = image.len();
 
     if crate::compression::is_compressed(image) {
@@ -418,7 +417,7 @@ fn load_identified_elf(
     hdr: Elf64Header,
     mut manifest: Manifest,
     options: &LoadOptions<'_>,
-) -> Result<Arc<Module>, LoadError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, LoadError> {
     // Authentication has completed before this point. Only now may
     // authority-bearing manifest fields affect allocation or execution.
     let domain_id = match options.domain {
@@ -440,8 +439,8 @@ fn load_identified_elf(
     }
     let (effective, denied) =
         crate::operator_grant::effective_caps(&manifest.required_caps, &granted);
-    manifest.required_caps = effective;
-    manifest.denied_caps = denied;
+    manifest.required_caps = effective.into_iter().collect();
+    manifest.denied_caps = denied.into_iter().collect();
 
     // Cross-module confinement: on a backend that cannot separate
     // module images/heaps (PCID shared slots, MTE untagged image, no
@@ -534,7 +533,7 @@ fn load_identified_elf(
         }
     };
 
-    Ok(Arc::new(Module {
+    Ok(narf_lib::tcb_arena::TcbArc::new(Module {
         id: crate::symbols::alloc_module_id(),
         manifest,
         domain: domain_id,
@@ -594,12 +593,12 @@ fn region_of(sh_flags: u64) -> Region {
 /// What [`build_image`] produces once the image is populated and sealed.
 #[derive(Debug)]
 struct BuiltImage {
-    placements: Vec<SectionPlacement>,
-    kallsyms: Vec<ModuleSymbol>,
+    placements: narf_lib::tcb_arena::TcbVec<SectionPlacement>,
+    kallsyms: narf_lib::tcb_arena::TcbVec<ModuleSymbol>,
     init_addr: usize,
     exit_addr: Option<usize>,
-    params: Vec<ParamSlot>,
-    deps: Vec<crate::symbols::ModuleId>,
+    params: narf_lib::tcb_arena::TcbVec<ParamSlot>,
+    deps: narf_lib::tcb_arena::TcbVec<crate::symbols::ModuleId>,
 }
 
 /// `e_machine` value a module must carry to run on this kernel.
@@ -835,7 +834,9 @@ fn build_image(
         crate::elf::Elf64SectionHeader,
     ),
 ) -> Result<BuiltImage, LoadError> {
-    let mut placements: Vec<SectionPlacement> = Vec::with_capacity(layout.sections.len());
+    let mut placements: narf_lib::tcb_arena::TcbVec<SectionPlacement> =
+        narf_lib::tcb_arena::TcbVec::new();
+    placements.reserve(layout.sections.len());
     for &(idx, off, size) in &layout.sections {
         let shdr = parse_section(bytes, hdr, idx)
             .map_err(|_| LoadError::BadSection("unreadable section"))?;
@@ -863,7 +864,7 @@ fn build_image(
         }
         placements.push(SectionPlacement {
             section_idx: idx,
-            name: alloc::string::String::from(section_name(bytes, hdr, &shdr)),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(section_name(bytes, hdr, &shdr)),
             target_addr: va,
             size,
         });
@@ -882,7 +883,7 @@ fn build_image(
         manifest,
         plt: plt.as_mut(),
         got: got.as_mut(),
-        deps: Vec::new(),
+        deps: narf_lib::tcb_arena::TcbVec::new(),
         versions: &versions,
     };
     if let Err(e) = apply_all_relas(bytes, hdr, &symbols, &mut placements, &mut ctx) {
@@ -901,7 +902,7 @@ fn build_image(
 
     let params = match find_section_by_name(bytes, hdr, SECT_NARF_KPARAMS) {
         Some(s) => params::parse_section(section_data(bytes, &s)),
-        None => Vec::new(),
+        None => narf_lib::tcb_arena::TcbVec::new(),
     };
 
     // Seal. `protect` closes each region's writable linear-map alias before
@@ -1020,11 +1021,14 @@ fn find_symtab(
 /// text/data/rodata/bss from the containing section, uppercase
 /// for global/weak binding. Names and count are capped so a
 /// hostile symtab cannot balloon kernel memory.
-fn collect_kallsyms(symbols: &SymbolTable, placements: &[SectionPlacement]) -> Vec<ModuleSymbol> {
+fn collect_kallsyms(
+    symbols: &SymbolTable,
+    placements: &[SectionPlacement],
+) -> narf_lib::tcb_arena::TcbVec<ModuleSymbol> {
     use crate::elf::symbols::{STB_LOCAL, STT_FUNC, STT_NOTYPE, STT_OBJECT};
     const MAX_SYMBOLS: usize = 65_536;
     const MAX_NAME: usize = 512;
-    let mut out = Vec::new();
+    let mut out = narf_lib::tcb_arena::TcbVec::new();
     for i in 0..symbols.len() {
         if out.len() >= MAX_SYMBOLS {
             break;
@@ -1063,7 +1067,7 @@ fn collect_kallsyms(symbols: &SymbolTable, placements: &[SectionPlacement]) -> V
             lower.to_ascii_uppercase()
         };
         out.push(ModuleSymbol {
-            name: String::from(name),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
             addr: addr as u64,
             kind,
         });

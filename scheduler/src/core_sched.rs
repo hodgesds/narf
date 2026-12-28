@@ -41,7 +41,9 @@
 //! All of it is off until the first cookie is made (Linux `sched_core_get`) and
 //! again some time after the last is gone: one relaxed load ([`enabled`]).
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbVec};
+
+use crate::tcb::ArenaDeque;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::cpumask::CpuMask;
@@ -230,7 +232,7 @@ struct Decision {
 /// The seats of one core, and Linux's `rq->core` state.
 #[derive(Debug)]
 struct Core {
-    seats: Vec<Seat>,
+    seats: TcbVec<Seat>,
     /// `core_cookie`.
     cookie: u64,
     /// `core_forceidle_seq`: counts the periods with a forced idle thread.
@@ -515,17 +517,17 @@ impl CpuState {
 /// The cores of the system.
 #[derive(Debug)]
 struct Table {
-    cpus: Box<[CpuState]>,
+    cpus: TcbVec<CpuState>,
     /// The index in `cores` of each CPU's.
-    core_of: Box<[usize]>,
-    cores: Box<[SharedRegistryLock<Core>]>,
+    core_of: TcbVec<usize>,
+    cores: TcbVec<SharedRegistryLock<Core>>,
 }
 
 impl Table {
     /// The CPUs below `nr`, grouped by `siblings` (Linux `cpu_smt_mask`).
     fn new(nr: usize, siblings: &dyn Fn(usize) -> CpuMask) -> Self {
-        let mut cores: Vec<SharedRegistryLock<Core>> = Vec::new();
-        let mut core_of: Vec<usize> = Vec::with_capacity(nr);
+        let mut cores: TcbVec<SharedRegistryLock<Core>> = TcbVec::new();
+        let mut core_of: TcbVec<usize> = TcbVec::new();
         for cpu in 0..nr {
             let mask = siblings(cpu).with(cpu).below(nr);
             let known = mask.first().filter(|&first| first < cpu).and_then(|first| {
@@ -539,8 +541,8 @@ impl Table {
         }
         Self {
             cpus: (0..nr).map(CpuState::new).collect(),
-            core_of: core_of.into_boxed_slice(),
-            cores: cores.into_boxed_slice(),
+            core_of,
+            cores,
         }
     }
 
@@ -630,8 +632,12 @@ fn kick(cpus: &CpuMask) {
     }
 }
 
-fn install(table: Box<Table>) {
-    TABLE.store(Box::into_raw(table), Ordering::SeqCst);
+fn install(mut table: TcbBox<Table>) {
+    // Leaked deliberately (see `TABLE`): replaced tables stay
+    // readable by any CPU mid-read, in arena storage.
+    let ptr = &mut *table as *mut Table;
+    core::mem::forget(table);
+    TABLE.store(ptr, Ordering::SeqCst);
 }
 
 /// Bring every CPU through its executor, so that no task runs that has no seat
@@ -669,8 +675,8 @@ fn live_cpus() -> usize {
 }
 
 /// A table for the topology as it is, unless the present one will do.
-fn new_table() -> Option<Box<Table>> {
-    (!up_to_date(None)).then(|| Box::new(Table::new(live_cpus(), &live_siblings)))
+fn new_table() -> Option<TcbBox<Table>> {
+    (!up_to_date(None)).then(|| TcbBox::new(Table::new(live_cpus(), &live_siblings)))
 }
 
 /// Whether `new`, or without it the table in place, is that of the topology as
@@ -685,7 +691,7 @@ fn up_to_date(new: Option<&Table>) -> bool {
 
 /// A CPU has started and published its core.
 pub(crate) fn topology_changed() {
-    let mut built: Option<Box<Table>> = None;
+    let mut built: Option<TcbBox<Table>> = None;
     loop {
         {
             // Whoever turns core scheduling on compares under this lock too: the
@@ -739,7 +745,7 @@ pub(crate) struct CoreCookie {
 
 impl CoreCookie {
     /// Linux `sched_core_alloc_cookie`.
-    pub(crate) fn alloc() -> Arc<Self> {
+    pub(crate) fn alloc() -> TcbArc<Self> {
         loop {
             // Memory is allocated before the lock and freed after it.
             let built = if enabled() { None } else { new_table() };
@@ -758,7 +764,7 @@ impl CoreCookie {
             COOKIES.fetch_add(1, Ordering::SeqCst);
             break;
         }
-        Arc::new(Self {
+        TcbArc::new(Self {
             id: NEXT_COOKIE.fetch_add(1, Ordering::Relaxed),
         })
     }
@@ -862,7 +868,7 @@ pub(crate) fn start(cpu: usize, slot: &TaskSlot, wait: bool) -> Result<(), u64> 
 /// an old one, and is asked for.
 #[cold]
 #[inline(never)]
-pub(crate) fn mark_candidates(cpu: usize, queue: &narf_memory::SharedVecDeque<TaskSlot>) {
+pub(crate) fn mark_candidates(cpu: usize, queue: &ArenaDeque<TaskSlot>) {
     if let Some(state) = cpu_state(cpu) {
         let epoch = state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         for slot in queue {
@@ -873,11 +879,7 @@ pub(crate) fn mark_candidates(cpu: usize, queue: &narf_memory::SharedVecDeque<Ta
 
 /// The place in `queue` of the task that `cpu` would run first among those of
 /// `cookie` (Linux `sched_core_find`).
-fn matching(
-    cpu: usize,
-    queue: &narf_memory::SharedVecDeque<TaskSlot>,
-    cookie: u64,
-) -> Option<usize> {
+fn matching(cpu: usize, queue: &ArenaDeque<TaskSlot>, cookie: u64) -> Option<usize> {
     let now = narf_time::now_cycles();
     let mut best: Option<(usize, crate::StealKey)> = None;
     for (index, slot) in queue.iter().enumerate() {
@@ -910,7 +912,7 @@ pub(crate) fn has_matching(cpu: usize, cookie: u64) -> bool {
 pub(crate) fn pick_matching(
     scheduler: Option<&dyn policy::Scheduler>,
     cpu: CpuId,
-    queue: &mut narf_memory::SharedVecDeque<TaskSlot>,
+    queue: &mut ArenaDeque<TaskSlot>,
     cookie: u64,
 ) -> Option<(policy::TaskHandle, TaskSlot)> {
     let index = matching(cpu.0 as usize, queue, cookie)?;
@@ -1406,7 +1408,7 @@ mod tests {
     );
 
     /// Counts its polls and ends.
-    struct Once(Arc<AtomicU32>);
+    struct Once(TcbArc<AtomicU32>);
 
     impl Future for Once {
         type Output = ();
@@ -1421,7 +1423,7 @@ mod tests {
     struct Pair {
         here: usize,
         other: usize,
-        cookie: Option<Arc<CoreCookie>>,
+        cookie: Option<TcbArc<CoreCookie>>,
         before: *mut Table,
     }
 
@@ -1436,7 +1438,7 @@ mod tests {
             }
             let cookie = Some(CoreCookie::alloc());
             let before = TABLE.load(Ordering::SeqCst);
-            install(Box::new(Table::new(other + 1, &|cpu| {
+            install(TcbBox::new(Table::new(other + 1, &|cpu| {
                 if cpu == here || cpu == other {
                     CpuMask::single(here).with(other)
                 } else {
@@ -1470,8 +1472,8 @@ mod tests {
         }
 
         /// A kernel task pinned to this CPU that carries `cookie`.
-        fn spawn(&self, cookie: u64) -> Arc<AtomicU32> {
-            let polls = Arc::new(AtomicU32::new(0));
+        fn spawn(&self, cookie: u64) -> TcbArc<AtomicU32> {
+            let polls = TcbArc::new(AtomicU32::new(0));
             let id = crate::spawn_with_spec(
                 Once(polls.clone()),
                 TaskSpec {

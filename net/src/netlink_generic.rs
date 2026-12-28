@@ -13,7 +13,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::netlink_dump::{Answer, Callback, Dump, NoSocket, Reader, Skb, Walk, EMSGSIZE};
 
@@ -222,7 +223,7 @@ struct Dumpit {
     pass: DumpHandler,
 }
 
-static DUMP_HANDLERS: SharedRegistryLock<Vec<Dumpit>> = SharedRegistryLock::new(Vec::new());
+static DUMP_HANDLERS: IrqSafeSpinLock<TcbVec<Dumpit>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Run `command`'s dumps of family `id` through `handler`, one pass per
 /// dump skb. `false` when the family is not registered or the command already
@@ -381,12 +382,12 @@ impl Walk for Families {
     }
 }
 
-static CONTEXT_HANDLERS: SharedRegistryLock<Vec<(u16, ContextHandler)>> =
-    SharedRegistryLock::new(Vec::new());
-static EVENT_SINK: SharedRegistryLock<Option<EventSink>> = SharedRegistryLock::new(None);
-static UNICAST_SINK: SharedRegistryLock<Option<UnicastSink>> = SharedRegistryLock::new(None);
-static RELEASE_NOTIFIERS: SharedRegistryLock<Vec<ReleaseNotifier>> =
-    SharedRegistryLock::new(Vec::new());
+static CONTEXT_HANDLERS: IrqSafeSpinLock<TcbVec<(u16, ContextHandler)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
+static EVENT_SINK: IrqSafeSpinLock<Option<EventSink>> = IrqSafeSpinLock::new(None);
+static UNICAST_SINK: IrqSafeSpinLock<Option<UnicastSink>> = IrqSafeSpinLock::new(None);
+static RELEASE_NOTIFIERS: IrqSafeSpinLock<TcbVec<ReleaseNotifier>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 const ECONNREFUSED: i32 = 111;
 
 /// Install the unicast delivery sink, returning the previous one.
@@ -433,7 +434,7 @@ pub fn notify_release(net_ns_id: u64, portid: u32) {
     if portid == 0 {
         return;
     }
-    let notifiers: Vec<ReleaseNotifier> = RELEASE_NOTIFIERS.lock().clone();
+    let notifiers: Vec<ReleaseNotifier> = RELEASE_NOTIFIERS.lock().iter().cloned().collect();
     for notifier in notifiers {
         notifier(net_ns_id, portid);
     }
@@ -489,7 +490,7 @@ pub struct GenlFamily {
     pub handler: GenlHandler,
 }
 
-static FAMILIES: SharedRegistryLock<Vec<GenlFamily>> = SharedRegistryLock::new(Vec::new());
+static FAMILIES: IrqSafeSpinLock<TcbVec<GenlFamily>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a non-control generic-netlink family. Duplicate names or IDs are
 /// rejected, making repeated init calls harmless and family routing unambiguous.
@@ -634,8 +635,8 @@ const CONTROL_FAMILY: GenlFamily = GenlFamily {
 
 /// The distinct `(family, command, dump, errno)` refusals already reported
 /// by [`note_refusal`] this boot.
-static REFUSALS_SEEN: SharedRegistryLock<Vec<(u16, u8, bool, i32)>> =
-    SharedRegistryLock::new(Vec::new());
+static REFUSALS_SEEN: IrqSafeSpinLock<TcbVec<(u16, u8, bool, i32)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 /// Upper bound on the lines [`note_refusal`] prints in one boot.
 const REFUSALS_REPORTED: usize = 128;
 
@@ -671,7 +672,7 @@ fn note_refusal(family: &GenlFamily, command: u8, dump: bool, portid: u32, errno
 
 /// The distinct `(family, event command)` notifications already reported by
 /// [`note_first_event`] this boot.
-static EVENTS_SEEN: SharedRegistryLock<Vec<(u16, u8)>> = SharedRegistryLock::new(Vec::new());
+static EVENTS_SEEN: IrqSafeSpinLock<TcbVec<(u16, u8)>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Upper bound on the lines [`note_first_event`] prints in one boot.
 const EVENTS_REPORTED: usize = 64;
 
@@ -1397,9 +1398,9 @@ mod authority_tests {
     // Distinct from every other test family id (0x30, 0x3c, 0x3d, 0x3e).
     const UNICAST_FAMILY: u16 = 0x3b;
     static SEEN_PORTID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    static UNICAST_SEEN: SharedRegistryLock<Vec<(u64, u32, Vec<u8>)>> =
-        SharedRegistryLock::new(Vec::new());
-    static RELEASED: SharedRegistryLock<Vec<(u64, u32)>> = SharedRegistryLock::new(Vec::new());
+    static UNICAST_SEEN: IrqSafeSpinLock<Vec<(u64, u32, Vec<u8>)>> =
+        IrqSafeSpinLock::new(Vec::new());
+    static RELEASED: IrqSafeSpinLock<Vec<(u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
 
     /// Records the sender's port id and leaves a cookie for the ACK.
     fn cookie_handle(

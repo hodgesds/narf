@@ -24,7 +24,7 @@ use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::msg::{mode_to_xfrm, sockaddr_extract, sockaddr_len, verify_sec_ctx_len};
 use super::uapi::*;
@@ -38,7 +38,7 @@ use crate::xfrm::uapi::{
 };
 
 /// `gen_reqid`'s counter (one for every namespace, as on Linux).
-static REQID: SharedRegistryLock<u32> = SharedRegistryLock::new(IPSEC_MANUAL_REQID_MAX);
+static REQID: IrqSafeSpinLock<u32> = IrqSafeSpinLock::new(IPSEC_MANUAL_REQID_MAX);
 
 /// `gen_reqid`: the next reqid above the manual range that no main-type
 /// policy of the namespace (socket policies included) uses; 0 when every

@@ -76,6 +76,8 @@
 #![deny(missing_debug_implementations)]
 
 extern crate alloc;
+use crate::tcb_map::{ArenaString, TcbMap};
+use narf_lib::tcb_arena::TcbVec;
 
 pub mod bluetooth;
 pub mod bpffs;
@@ -84,6 +86,7 @@ mod creator;
 pub mod killable;
 pub mod stream_socket;
 pub mod sync_wait;
+pub(crate) mod tcb_map;
 pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
 pub use sync_wait::{wait_sync, wait_sync_can_complete};
 pub mod atime;
@@ -262,7 +265,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_block::BlockError;
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant, Write};
@@ -553,7 +556,7 @@ pub struct FsMappingRange {
 /// when a task enters or leaves a cgroup, and systemd watches it with
 /// `inotify_add_watch(..., IN_MODIFY)` to learn a service's cgroup has
 /// settled. With no event, `Type=forking` start jobs never complete.
-static MODIFY_NOTIFIER: SharedRegistryLock<Option<ModifyNotifier>> = SharedRegistryLock::new(None);
+static MODIFY_NOTIFIER: IrqSafeSpinLock<Option<ModifyNotifier>> = IrqSafeSpinLock::new(None);
 
 /// A file that the kernel changed the contents of.
 #[derive(Debug)]
@@ -1949,7 +1952,7 @@ pub fn entries_from_ordinal(ordinal: usize, entries: Vec<(String, FileType)>) ->
 /// another read of the same open.
 #[derive(Clone)]
 pub struct DirStream {
-    state: Arc<SharedRegistryLock<Option<Arc<dyn core::any::Any + Send + Sync>>>>,
+    state: Arc<IrqSafeSpinLock<Option<Arc<dyn core::any::Any + Send + Sync>>>>,
 }
 
 impl Default for DirStream {
@@ -1969,7 +1972,7 @@ impl fmt::Debug for DirStream {
 impl DirStream {
     pub fn new() -> Self {
         Self {
-            state: Arc::new(SharedRegistryLock::new(None)),
+            state: Arc::new(IrqSafeSpinLock::new(None)),
         }
     }
 
@@ -8322,8 +8325,8 @@ fn default_pin(_owner: u64) -> bool {
 
 fn default_unpin(_owner: u64) {}
 
-static MODULE_MOUNT_PIN_HOOKS: SharedRegistryLock<ModuleMountPinHooks> =
-    SharedRegistryLock::new(ModuleMountPinHooks {
+static MODULE_MOUNT_PIN_HOOKS: IrqSafeSpinLock<ModuleMountPinHooks> =
+    IrqSafeSpinLock::new(ModuleMountPinHooks {
         resolve_disk_owner: default_resolve_disk_owner,
         pin: default_pin,
         unpin: default_unpin,
@@ -8658,9 +8661,9 @@ pub mod mnt_flags {
 /// bind of it.
 pub mod sb_flags {
     use alloc::sync::{Arc, Weak};
-    use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::tcb_arena::TcbVec;
 
     /// `SB_RDONLY`.
     pub const RDONLY: u64 = 1 << 0;
@@ -8681,7 +8684,7 @@ pub mod sb_flags {
     pub const RMT_MASK: u64 = RDONLY | SYNCHRONOUS | MANDLOCK | I_VERSION | LAZYTIME;
 
     type Entry = (Weak<dyn crate::FsInstance>, u64);
-    static TABLE: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
+    static TABLE: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
     /// Bumped on every change so `/proc/<pid>/mountinfo` pollers see a
     /// superblock `ro`/`rw` flip the same way they see an attach.
     static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -9154,7 +9157,7 @@ fn child_mount_entries(mounts: &[Mount], dir: &str) -> Vec<(String, FileType)> {
 /// `umount2` detaches. The tree keeps its internal order and goes to the end
 /// of the table: it is now the newest attachment at `target`, above whatever
 /// was mounted there or below it before.
-fn move_mount_tree(mounts: &mut Vec<Mount>, source: &str, target: &str) -> Result<(), FsError> {
+fn move_mount_tree(mounts: &mut TcbVec<Mount>, source: &str, target: &str) -> Result<(), FsError> {
     // `for (; mnt_has_parent(p); p = p->mnt_parent) if (p == old) goto out;`
     // with -ELOOP: the target may not lie in the tree being moved, which
     // starts at the mount itself.
@@ -9378,7 +9381,7 @@ impl WeakMountView {
 /// topology without taking [`VfsRegistry::inner`].
 #[derive(Clone)]
 struct MountLookup {
-    path: String,
+    path: ArenaString,
     fs: Weak<dyn FsInstance>,
     root: Weak<Dentry>,
     id: u64,
@@ -9388,7 +9391,7 @@ struct MountLookup {
 }
 
 struct MountLookupTable {
-    mounts: Vec<MountLookup>,
+    mounts: TcbVec<MountLookup>,
 }
 
 struct MountResolution {
@@ -9406,7 +9409,7 @@ impl MountLookupTable {
             mounts: mounts
                 .iter()
                 .map(|mount| MountLookup {
-                    path: mount.path.clone(),
+                    path: ArenaString::copy_from_str(&mount.path),
                     fs: Arc::downgrade(&mount.fs),
                     root: Arc::downgrade(&mount.root),
                     id: mount.id,
@@ -9467,15 +9470,15 @@ fn single_mount_lookup_resolution(mounts: &[MountLookup], abs: &str) -> Option<M
 /// and never acquire the writer's IRQ-safe lock.
 #[derive(Debug)]
 pub struct VfsRegistry {
-    inner: SharedRegistryLock<Vec<Mount>>,
+    inner: IrqSafeSpinLock<TcbVec<Mount>>,
     lookup: RcuAtomic<MountLookupTable>,
     mountinfo_generation: core::sync::atomic::AtomicU64,
     /// Old roots [`VfsRegistry::attach_old_root`] reattached, while their
     /// attachment is still mounted. Always taken after `inner`.
-    pivots: SharedRegistryLock<Vec<PivotedRoot>>,
+    pivots: IrqSafeSpinLock<TcbVec<PivotedRoot>>,
     /// Where the root of the namespace is ([`VfsRegistry::namespace_root`]),
     /// empty for `/`. Always taken after `inner`.
-    root: SharedRegistryLock<String>,
+    root: IrqSafeSpinLock<ArenaString>,
     /// Whether a task has been in the namespace ([`VfsRegistry::entered`]).
     entered: core::sync::atomic::AtomicBool,
     /// The id of the user namespace that the mount namespace belongs to
@@ -9493,25 +9496,25 @@ pub struct VfsRegistry {
 /// place the reader's root reaches (see [`VfsRegistry::list_mountinfo_from`]).
 #[derive(Debug)]
 struct PivotedRoot {
-    old_root: String,
-    new_root: String,
-    put_old: String,
+    old_root: ArenaString,
+    new_root: ArenaString,
+    put_old: ArenaString,
     attachment: u64,
     /// The topmost mount at `new_root` when the pivot ran — the new root
     /// mount — if `new_root` was a mount point.
     new_root_mount: Option<u64>,
     /// Ids of the attachment at `put_old` and every copy made with it.
-    copies: Vec<u64>,
+    copies: TcbVec<u64>,
     /// Ids of the entries those copies were made from.
-    originals: Vec<u64>,
+    originals: TcbVec<u64>,
 }
 
 static REGISTRY: VfsRegistry = VfsRegistry {
-    inner: SharedRegistryLock::new(Vec::new()),
+    inner: IrqSafeSpinLock::new(TcbVec::new()),
     lookup: RcuAtomic::null(),
     mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
-    pivots: SharedRegistryLock::new(Vec::new()),
-    root: SharedRegistryLock::new(String::new()),
+    pivots: IrqSafeSpinLock::new(TcbVec::new()),
+    root: IrqSafeSpinLock::new(ArenaString::new()),
     entered: core::sync::atomic::AtomicBool::new(true),
     user_ns: 0,
     ns: NS_INIT_ID_MNT,
@@ -9895,7 +9898,7 @@ pub struct MountNamespace {
     /// namespace built before any `unshare(CLONE_NEWUSER)`.
     owner: Option<Arc<dyn NsOwner>>,
     /// The mounts copied from another namespace: theirs, and the copy's id.
-    copied: alloc::collections::BTreeMap<u64, u64>,
+    copied: TcbMap<u64, u64>,
     store: MountStore,
 }
 
@@ -9905,8 +9908,8 @@ pub struct MountNamespace {
 /// reachable from the initial namespace: a filesystem mounted only inside an
 /// `unshare(CLONE_NEWNS)` sandbox has dirty state too. Dead entries are pruned
 /// on every insert and every walk.
-static PRIVATE_MOUNT_NS: SharedRegistryLock<Vec<alloc::sync::Weak<MountNamespace>>> =
-    SharedRegistryLock::new(Vec::new());
+static PRIVATE_MOUNT_NS: IrqSafeSpinLock<TcbVec<alloc::sync::Weak<MountNamespace>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 fn note_private_mount_ns(ns: &Arc<MountNamespace>) {
     let mut g = PRIVATE_MOUNT_NS.lock();
@@ -10030,8 +10033,7 @@ pub const NS_INIT_ID_MNT: u64 = 8;
 /// Borrows the global registry rather than snapshotting it, so a `mount(2)`
 /// through either is visible through both. Never dropped, like every
 /// initial namespace.
-static INITIAL_MOUNT_NS: SharedRegistryLock<Option<Arc<MountNamespace>>> =
-    SharedRegistryLock::new(None);
+static INITIAL_MOUNT_NS: IrqSafeSpinLock<Option<Arc<MountNamespace>>> = IrqSafeSpinLock::new(None);
 
 /// The initial mount namespace, created on first use and never dropped.
 ///
@@ -10065,7 +10067,7 @@ pub fn initial_mount_ns() -> Arc<MountNamespace> {
     let ns = Arc::new(MountNamespace {
         id: NS_INIT_ID_MNT,
         owner: None,
-        copied: alloc::collections::BTreeMap::new(),
+        copied: TcbMap::new(),
         store: MountStore::Registry,
     });
     ns_tree_add(
@@ -10106,11 +10108,11 @@ impl MountNamespace {
         // be remapped old -> new: a copy's `parent` names the covering
         // mount's copy in THIS namespace, as `copy_mnt_ns` rewires
         // `mnt_parent` to the cloned parent.
-        let new_ids: alloc::collections::BTreeMap<u64, u64> = mounts
+        let new_ids: TcbMap<u64, u64> = mounts
             .iter()
             .map(|mount| (mount.id, alloc_mount_id()))
             .collect();
-        let copied: Vec<Mount> = mounts
+        let copied: TcbVec<Mount> = mounts
             .iter()
             .map(|m| Mount {
                 path: m.path.clone(),
@@ -10165,13 +10167,13 @@ impl MountNamespace {
             owner,
             copied: new_ids,
             store: MountStore::Owned(VfsRegistry {
-                inner: SharedRegistryLock::new(copied),
+                inner: IrqSafeSpinLock::new(copied),
                 lookup,
                 mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
                 // The copies have new mount ids, so no earlier pivot's
                 // attachment exists in this table.
-                pivots: SharedRegistryLock::new(Vec::new()),
-                root: SharedRegistryLock::new(String::new()),
+                pivots: IrqSafeSpinLock::new(TcbVec::new()),
+                root: IrqSafeSpinLock::new(ArenaString::new()),
                 entered: core::sync::atomic::AtomicBool::new(false),
                 user_ns: owner_id,
                 ns: id,
@@ -10703,7 +10705,7 @@ pub fn __test_ensure_mount_target(path: &str) {
 /// "/" in the initial namespace, if it is not mounted there already.
 #[doc(hidden)]
 pub fn __test_ensure_writable_root() {
-    static ROOT_FS: SharedRegistryLock<Option<Arc<dyn FsInstance>>> = SharedRegistryLock::new(None);
+    static ROOT_FS: IrqSafeSpinLock<Option<Arc<dyn FsInstance>>> = IrqSafeSpinLock::new(None);
 
     // The kernel-test image DOES have a root: `boot-initramfs`, and it is
     // read-only — `mkdir` on it returns `Unsupported`, exactly as on a real
@@ -12134,7 +12136,7 @@ impl VfsRegistry {
         {
             let mut root = self.root.lock();
             if namespace_root_path(&root) == old_root {
-                *root = String::from(new_root);
+                *root = ArenaString::copy_from_str(new_root);
             }
         }
         {
@@ -12145,13 +12147,13 @@ impl VfsRegistry {
                     .any(|m| pivot.copies.contains(&m.id) || pivot.originals.contains(&m.id))
             });
             pivots.push(PivotedRoot {
-                old_root: String::from(old_root),
-                new_root: String::from(new_root),
-                put_old: String::from(put_old),
+                old_root: ArenaString::copy_from_str(old_root),
+                new_root: ArenaString::copy_from_str(new_root),
+                put_old: ArenaString::copy_from_str(put_old),
                 attachment: root_id,
                 new_root_mount,
-                copies,
-                originals,
+                copies: copies.into_iter().collect(),
+                originals: originals.into_iter().collect(),
             });
         }
         self.publish_lookup_locked(&q);
@@ -12653,7 +12655,7 @@ impl VfsRegistry {
     /// if no mount matches. The registry lock is released BEFORE `f` runs:
     /// callers pass blocking closures (e.g. `sys_mount` drives
     /// `resolve_async` via the busy-spinning `poll_blocking`), and holding
-    /// the `inner` SharedRegistryLock across a block-I/O wait deadlocks the box
+    /// the `inner` IrqSafeSpinLock across a block-I/O wait deadlocks the box
     /// (see `resolve_absolute`). The cloned `Arc` keeps the FsInstance alive
     /// across a concurrent unmount.
     pub fn with_mount<R, F>(&self, path: &str, f: F) -> Option<R>

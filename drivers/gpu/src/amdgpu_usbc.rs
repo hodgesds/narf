@@ -10,7 +10,7 @@ use core::{
     fmt::Write as _,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// Detection is distinct from an active scanout. A successful EDID read does
 /// not imply source encoder configuration or DisplayPort link training.
@@ -23,7 +23,8 @@ pub struct Sink {
     pub dpcd: [u8; 16],
     pub edid: Vec<u8>,
 }
-static SINKS: SharedRegistryLock<Vec<Sink>> = SharedRegistryLock::new(Vec::new());
+static SINKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Sink>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static OWNED: AtomicBool = AtomicBool::new(false);
 // 0 idle, 1 mailbox cycle in progress, 2 suspended. Suspend never waits for
 // another executor task while holding a synchronous PM callback's context.
@@ -31,7 +32,7 @@ static PHASE: AtomicU8 = AtomicU8::new(0);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 pub fn sinks() -> Vec<Sink> {
-    SINKS.lock().clone()
+    SINKS.lock().clone().into()
 }
 pub(crate) fn firmware_busy() -> bool {
     OWNED.load(Ordering::Acquire) || PHASE.load(Ordering::Acquire) == 2
@@ -163,7 +164,7 @@ pub(crate) fn finish_cycle() {
     PHASE.store(0, Ordering::Release);
 }
 pub(crate) fn publish_sinks(found: Vec<Sink>) {
-    *SINKS.lock() = found;
+    *SINKS.lock() = found.into();
 }
 pub(crate) async fn wait_for_rescan() {
     for _ in 0..10 {
@@ -407,7 +408,7 @@ pub(crate) fn bring_up() -> narf_init::InitResult {
                                 "amdgpu-usbc: {} sinks detected; native encoder modeset required",
                                 found.len()
                             );
-                            *sinks = found;
+                            *sinks = found.into();
                         }
                     }
                     Err(e) => {

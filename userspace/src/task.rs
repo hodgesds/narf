@@ -53,7 +53,7 @@ pub struct Task {
     pub tid: u64,
     /// The same task-owned authority installed in its scheduler slot.
     #[cfg(feature = "native-ring")]
-    pub(crate) authority: Arc<narf_scheduler::CallerAuthority>,
+    pub(crate) authority: narf_lib::tcb_arena::TcbArc<narf_scheduler::CallerAuthority>,
     #[cfg(feature = "native-ring")]
     pub(crate) authority_control: narf_scheduler::AuthorityControl,
     /// Only this task's serialized Bootstrap/exec continuation replaces it.
@@ -134,7 +134,7 @@ pub struct Task {
     pub exit_code: AtomicI32,
     /// This thread's utime/stime (`task_struct::{utime, stime}`), maintained
     /// by the scheduler's exact CPU-time accounting; lock-free to read.
-    pub(crate) cputime: Arc<narf_scheduler::TaskCputime>,
+    pub(crate) cputime: narf_lib::tcb_arena::TcbArc<narf_scheduler::TaskCputime>,
     /// Last committed resctrl assignment, inherited by new children.
     #[cfg(target_arch = "x86_64")]
     pub(crate) resctrl_inherit: AtomicU64,
@@ -276,7 +276,9 @@ impl Task {
         // group of the task its pid already names; anything else (fork, the
         // first image) starts a group.
         let cputime = narf_scheduler::user_task_cputime(narf_scheduler::TaskId(tid))
-            .unwrap_or_else(|| Arc::new(narf_scheduler::TaskCputime::new()));
+            .unwrap_or_else(
+                || narf_lib::tcb_arena::TcbArc::new(narf_scheduler::TaskCputime::new()),
+            );
         let (process_cputime, io_group, group_exec) = crate::handlers::pid_to_task_raw(pid)
             .filter(|&leader| leader != tid)
             .and_then(task_get)

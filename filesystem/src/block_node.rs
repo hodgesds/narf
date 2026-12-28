@@ -6,8 +6,7 @@
 //! What every node of one block device shares: its block size
 //! (`BLKBSZGET`), and which of its blocks are being written.
 
-use alloc::collections::BTreeMap;
-use alloc::string::String;
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -16,7 +15,7 @@ use core::task::{Poll, Waker};
 
 use narf_block::knobs::DeviceLimits;
 use narf_block::registry::BlockDeviceSync;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// What a program has to know of a block device to do direct I/O on it, in
 /// bytes.
@@ -59,7 +58,7 @@ struct Writing {
 
 /// Which blocks of a device are being written, for whoever writes parts of
 /// blocks past the page cache.
-pub struct BlockClaims(SharedRegistryLock<Writing>);
+pub struct BlockClaims(IrqSafeSpinLock<Writing>);
 
 impl core::fmt::Debug for BlockClaims {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -75,7 +74,7 @@ impl Default for BlockClaims {
 
 impl BlockClaims {
     pub const fn new() -> Self {
-        Self(SharedRegistryLock::new(Writing {
+        Self(IrqSafeSpinLock::new(Writing {
             ranges: Vec::new(),
             waiters: Vec::new(),
         }))
@@ -139,8 +138,8 @@ pub(crate) struct BlockNode {
     pub(crate) claims: BlockClaims,
 }
 
-static NODES: SharedRegistryLock<BTreeMap<String, Weak<BlockNode>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static NODES: IrqSafeSpinLock<TcbMap<ArenaString, Weak<BlockNode>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 impl BlockNode {
     /// For a device that has no name, and so no other node.
@@ -159,7 +158,7 @@ impl BlockNode {
         }
         nodes.retain(|_, node| node.strong_count() != 0);
         let node = Self::unnamed();
-        nodes.insert(String::from(name), Arc::downgrade(&node));
+        nodes.insert(ArenaString::copy_from_str(name), Arc::downgrade(&node));
         node
     }
 

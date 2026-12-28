@@ -11,22 +11,24 @@
 //! for NULL package slots, and exoparg1.c / exresolv.c for rejecting their reads.
 //! Independently implemented Rust descriptors; allocation limits are NARF policy.
 
-use crate::shared::{try_shared_vec_of, SharedString, SharedVec};
+use crate::shared::{shared_bytes, try_shared_vec_of, SharedString, SharedVec};
 use crate::{AmlError, NameValue, Value};
-use alloc::sync::{Arc, Weak};
-use narf_lib::sync::SharedRegistryLock;
-use narf_memory::SharedAlloc;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec, TcbWeak};
 
-// Interpreter objects escape the ACPI domain (live namespace
-// values, package elements, references held by callers), so
-// their descriptors and payloads allocate on the shared seam,
-// never ACPI-tagged. See `crate::shared`.
-pub(super) type Slot = Arc<SharedRegistryLock<Object>, SharedAlloc>;
-pub(super) type Bytes = Arc<SharedRegistryLock<SharedVec<u8>>, SharedAlloc>;
-type Elements = Arc<SharedRegistryLock<SharedVec<Object>>, SharedAlloc>;
+/// Arena-backed throughout: live objects are stored in the
+/// namespace (`live_values`), handed between method frames, and
+/// evaluated in the ACPI domain whoever called, so neither the
+/// refcount blocks nor the byte/element buffers may key to the
+/// evaluating domain. Public `Value`/`NameValue` snapshots stay
+/// on the shared seam (`crate::shared`): they escape the ACPI
+/// domain to callers in every other domain.
+pub(super) type Slot = TcbArc<IrqSafeSpinLock<Object>>;
+pub(super) type Bytes = TcbArc<IrqSafeSpinLock<TcbVec<u8>>>;
+type Elements = TcbArc<IrqSafeSpinLock<TcbVec<Object>>>;
 // Serialize package edge admission with insertion, including stores into
 // different packages on different CPUs. No evaluation/region IO occurs here.
-static PACKAGE_STORE_GATE: SharedRegistryLock<()> = SharedRegistryLock::new(());
+static PACKAGE_STORE_GATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 #[derive(Clone, Debug)]
 pub(crate) enum Object {
@@ -38,29 +40,43 @@ pub(crate) enum Object {
     Reference(Reference),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum Reference {
-    Slot(Weak<SharedRegistryLock<Object>, SharedAlloc>),
-    Named(SharedString),
+    Slot(TcbWeak<IrqSafeSpinLock<Object>>),
+    Named(TcbString),
     Byte(Bytes, usize),
     Element(Elements, usize),
 }
 
+impl core::fmt::Debug for Reference {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Slot(_) => f.write_str("Slot(..)"),
+            Self::Named(path) => f.debug_tuple("Named").field(&path.as_str()).finish(),
+            Self::Byte(_, at) => f.debug_tuple("Byte").field(at).finish(),
+            Self::Element(_, at) => f.debug_tuple("Element").field(at).finish(),
+        }
+    }
+}
+
 impl Object {
     pub(super) fn buffer(bytes: SharedVec<u8>) -> Self {
-        Self::Buffer(Arc::new_in(SharedRegistryLock::new(bytes), SharedAlloc))
+        Self::Buffer(TcbArc::new(IrqSafeSpinLock::new(
+            bytes.into_iter().collect(),
+        )))
     }
     pub(super) fn string(string: SharedString) -> Self {
-        Self::String(Arc::new_in(
-            SharedRegistryLock::new(string.into_bytes()),
-            SharedAlloc,
-        ))
+        Self::String(TcbArc::new(IrqSafeSpinLock::new(
+            string.into_bytes().into_iter().collect(),
+        )))
     }
     pub(super) fn package(values: SharedVec<Self>) -> Self {
-        Self::Package(Arc::new_in(SharedRegistryLock::new(values), SharedAlloc))
+        Self::Package(TcbArc::new(IrqSafeSpinLock::new(
+            values.into_iter().collect(),
+        )))
     }
     pub(super) fn slot(value: Self) -> Slot {
-        Arc::new_in(SharedRegistryLock::new(value), SharedAlloc)
+        TcbArc::new(IrqSafeSpinLock::new(value))
     }
     pub(super) fn from_value(value: Value) -> Result<Self, AmlError> {
         Self::from_value_at(value, 0)
@@ -100,7 +116,9 @@ impl Object {
             return Err(AmlError::RecursionDepthExceeded);
         }
         Ok(match self {
-            Self::Reference(Reference::Named(path)) => Value::String(path.clone()),
+            Self::Reference(Reference::Named(path)) => {
+                Value::String(SharedString::from(path.as_str()))
+            }
             Self::Package(elements) => {
                 let elements = elements.lock().clone();
                 Value::Package(try_shared_vec_of(
@@ -123,7 +141,7 @@ impl Object {
             Self::Uninitialized => return Err(AmlError::UninitializedElement),
             Self::Integer(value) => Value::Integer(*value),
             Self::String(bytes) => Value::String(SharedString::from_utf8_lossy(&bytes.lock())),
-            Self::Buffer(bytes) => Value::Buffer(bytes.lock().clone()),
+            Self::Buffer(bytes) => Value::Buffer(shared_bytes(&bytes.lock())),
             Self::Package(elements) => {
                 let elements = elements.lock().clone();
                 Value::Package(try_shared_vec_of(
@@ -162,11 +180,12 @@ impl Object {
         Ok(match self {
             Self::Uninitialized => Self::Uninitialized,
             Self::Integer(value) => Self::Integer(*value),
-            Self::String(bytes) => Self::String(Arc::new_in(
-                SharedRegistryLock::new(bytes.lock().clone()),
-                SharedAlloc,
-            )),
-            Self::Buffer(bytes) => Self::buffer(bytes.lock().clone()),
+            Self::String(bytes) => {
+                Self::String(TcbArc::new(IrqSafeSpinLock::new(bytes.lock().clone())))
+            }
+            Self::Buffer(bytes) => {
+                Self::Buffer(TcbArc::new(IrqSafeSpinLock::new(bytes.lock().clone())))
+            }
             Self::Package(values) => {
                 let values = values.lock().clone();
                 Self::package(try_shared_vec_of(
@@ -184,10 +203,10 @@ impl Object {
             Self::Package(package) | Self::Reference(Reference::Element(package, _)) => package,
             _ => return Ok(false),
         };
-        if Arc::ptr_eq(package, destination) {
+        if TcbArc::ptr_eq(package, destination) {
             return Ok(true);
         }
-        let children = package.lock().clone();
+        let children: alloc::vec::Vec<Object> = package.lock().iter().cloned().collect();
         for child in children {
             if child.retains_package(destination, depth + 1)? {
                 return Ok(true);
@@ -236,7 +255,7 @@ impl Object {
             Self::Uninitialized => NameValue::Uninitialized,
             Self::Integer(value) => NameValue::Integer(*value),
             Self::String(bytes) => NameValue::String(SharedString::from_utf8_lossy(&bytes.lock())),
-            Self::Buffer(bytes) => NameValue::Buffer(bytes.lock().clone()),
+            Self::Buffer(bytes) => NameValue::Buffer(shared_bytes(&bytes.lock())),
             Self::Package(elements) => {
                 let elements = elements.lock().clone();
                 NameValue::Package(try_shared_vec_of(
@@ -257,7 +276,7 @@ impl Reference {
                 .upgrade()
                 .map(|slot| slot.lock().clone())
                 .ok_or(AmlError::TypeMismatch),
-            Self::Named(path) => super::named_object(path),
+            Self::Named(path) => super::named_object(path.as_str()),
             Self::Byte(bytes, index) => bytes
                 .lock()
                 .get(*index)
@@ -278,7 +297,7 @@ impl Reference {
                 let value = source.copy_for_local()?;
                 *slot.lock() = value;
             }
-            Self::Named(path) => super::store_named_object(path, source)?,
+            Self::Named(path) => super::store_named_object(path.as_str(), source)?,
             Self::Byte(bytes, index) => {
                 let value = source.resolve()?;
                 let byte = match value {

@@ -22,11 +22,13 @@
 //! already holds is refused there ([`is_builtin_module`]), as
 //! `mod_sysfs_init` refuses a name already in the kset.
 
+use crate::tcb_map::ArenaString;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     get_or_create_child, get_root, kobject_add_fallible_attr, kobject_emit_uevent_from_write,
@@ -35,7 +37,7 @@ use super::{
 use crate::FsError;
 
 /// Names of the built-in modules that published a parameter.
-static BUILTIN: SharedRegistryLock<Vec<String>> = SharedRegistryLock::new(Vec::new());
+static BUILTIN: IrqSafeSpinLock<TcbVec<ArenaString>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn kset() -> Arc<Kobject> {
     get_or_create_child(&get_root(), "module")
@@ -82,14 +84,14 @@ pub fn remove_module_kobject(name: &str) -> bool {
 
 /// Whether built-in code published `/sys/module/<name>/`.
 pub fn is_builtin_module(name: &str) -> bool {
-    BUILTIN.lock().iter().any(|n| n == name)
+    BUILTIN.lock().iter().any(|n| n.as_str() == name)
 }
 
 fn builtin_parameters(module: &str) -> Arc<Kobject> {
     {
         let mut g = BUILTIN.lock();
-        if !g.iter().any(|n| n == module) {
-            g.push(String::from(module));
+        if !g.iter().any(|n| n.as_str() == module) {
+            g.push(ArenaString::copy_from_str(module));
         }
     }
     get_or_create_child(&module_kobject(module), "parameters")
@@ -256,7 +258,7 @@ pub fn param_set_ulong(buf: &[u8]) -> Result<u64, FsError> {
 
 #[doc(hidden)]
 pub fn __forget_builtin_module_for_test(name: &str) {
-    BUILTIN.lock().retain(|n| n != name);
+    BUILTIN.lock().retain(|n| n.as_str() != name);
 }
 
 #[cfg(feature = "kernel-test")]
@@ -269,7 +271,7 @@ mod tests {
     fn sysfs_builtin_module_params() -> TestResult {
         const M: &str = "fs_test_builtin";
         add_builtin_param(M, "ro", 0o444, || String::from("1\n"));
-        let value = Arc::new(SharedRegistryLock::new(0i32));
+        let value = Arc::new(IrqSafeSpinLock::new(0i32));
         let (show, store) = (value.clone(), value.clone());
         add_builtin_param_rw(
             M,
@@ -361,7 +363,7 @@ mod tests {
                 return Err("only an opening quote's closing one is dropped (next_arg)");
             }
             const M: &str = "fs_test_cmdline";
-            let value = Arc::new(SharedRegistryLock::new(0i32));
+            let value = Arc::new(IrqSafeSpinLock::new(0i32));
             let (show, store) = (value.clone(), value.clone());
             add_builtin_param_rw(
                 M,

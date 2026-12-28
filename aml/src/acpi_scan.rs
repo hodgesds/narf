@@ -986,8 +986,138 @@ pub fn scan_namespace(fadt_flags: Option<u32>) -> Vec<AcpiDevice> {
     scan.out
 }
 
+/// Arena-backed stored form of [`AcpiDevice`]: the recorded
+/// scan is built by AML evaluation and read by bus/sysfs code
+/// across domains, so its names/ids/resource lists must not
+/// key to the scanning domain. `AcpiDevice` stays the snapshot
+/// shape callers hold.
+#[derive(Debug)]
+pub(crate) struct StoredDevice {
+    name: narf_lib::tcb_arena::TcbString,
+    parent: Option<usize>,
+    handle: Option<narf_lib::tcb_arena::TcbString>,
+    bus_type: BusType,
+    ids: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbString>,
+    platform_id: bool,
+    backlight: bool,
+    adr: Option<u64>,
+    uid: Option<narf_lib::tcb_arena::TcbString>,
+    cid: Evaluated<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbString>>,
+    status: u64,
+    sta: Evaluated<u64>,
+    description: Evaluated<narf_lib::tcb_arena::TcbString>,
+    sun: Evaluated<u64>,
+    hrv: Evaluated<u64>,
+    ejectable: bool,
+    power_manageable: bool,
+    has_power_resources: bool,
+    power_resources: [narf_lib::tcb_arena::TcbVec<usize>; 4],
+    wakeup_resources: Option<narf_lib::tcb_arena::TcbVec<usize>>,
+    pci_root: Option<(u16, u8)>,
+    pxm: Option<u32>,
+}
+
+fn stored_string(s: &str) -> narf_lib::tcb_arena::TcbString {
+    narf_lib::tcb_arena::TcbString::copy_from_str(s)
+}
+
+impl StoredDevice {
+    fn from_snapshot(dev: &AcpiDevice) -> Self {
+        Self {
+            name: stored_string(&dev.name),
+            parent: dev.parent,
+            handle: dev.handle.as_deref().map(stored_string),
+            bus_type: dev.bus_type,
+            ids: dev.ids.iter().map(|s| stored_string(s)).collect(),
+            platform_id: dev.platform_id,
+            backlight: dev.backlight,
+            adr: dev.adr,
+            uid: dev.uid.as_deref().map(stored_string),
+            cid: match &dev.cid {
+                Evaluated::Absent => Evaluated::Absent,
+                Evaluated::Failed => Evaluated::Failed,
+                Evaluated::Value(ids) => {
+                    Evaluated::Value(ids.iter().map(|s| stored_string(s)).collect())
+                }
+            },
+            status: dev.status,
+            sta: dev.sta.clone(),
+            description: match &dev.description {
+                Evaluated::Absent => Evaluated::Absent,
+                Evaluated::Failed => Evaluated::Failed,
+                Evaluated::Value(s) => Evaluated::Value(stored_string(s)),
+            },
+            sun: dev.sun.clone(),
+            hrv: dev.hrv.clone(),
+            ejectable: dev.ejectable,
+            power_manageable: dev.power_manageable,
+            has_power_resources: dev.has_power_resources,
+            power_resources: dev
+                .power_resources
+                .iter()
+                .map(|list| list.iter().copied().collect())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap_or_default(),
+            wakeup_resources: dev
+                .wakeup_resources
+                .as_ref()
+                .map(|list| list.iter().copied().collect()),
+            pci_root: dev.pci_root,
+            pxm: dev.pxm,
+        }
+    }
+
+    fn snapshot(&self) -> AcpiDevice {
+        AcpiDevice {
+            name: String::from(self.name.as_str()),
+            parent: self.parent,
+            handle: self.handle.as_ref().map(|s| String::from(s.as_str())),
+            bus_type: self.bus_type,
+            ids: self.ids.iter().map(|s| String::from(s.as_str())).collect(),
+            platform_id: self.platform_id,
+            backlight: self.backlight,
+            adr: self.adr,
+            uid: self.uid.as_ref().map(|s| String::from(s.as_str())),
+            cid: match &self.cid {
+                Evaluated::Absent => Evaluated::Absent,
+                Evaluated::Failed => Evaluated::Failed,
+                Evaluated::Value(ids) => {
+                    Evaluated::Value(ids.iter().map(|s| String::from(s.as_str())).collect())
+                }
+            },
+            status: self.status,
+            sta: self.sta.clone(),
+            description: match &self.description {
+                Evaluated::Absent => Evaluated::Absent,
+                Evaluated::Failed => Evaluated::Failed,
+                Evaluated::Value(s) => Evaluated::Value(String::from(s.as_str())),
+            },
+            sun: self.sun.clone(),
+            hrv: self.hrv.clone(),
+            ejectable: self.ejectable,
+            power_manageable: self.power_manageable,
+            has_power_resources: self.has_power_resources,
+            power_resources: self
+                .power_resources
+                .iter()
+                .map(|list| list.as_slice().to_vec())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap_or_default(),
+            wakeup_resources: self
+                .wakeup_resources
+                .as_ref()
+                .map(|list| list.as_slice().to_vec()),
+            pci_root: self.pci_root,
+            pxm: self.pxm,
+        }
+    }
+}
+
 /// The recorded scan; `None` before the first one.
-pub(crate) type Scanned = Option<Arc<Vec<AcpiDevice>>>;
+pub(crate) type Scanned =
+    Option<narf_lib::tcb_arena::TcbArc<narf_lib::tcb_arena::TcbVec<StoredDevice>>>;
 
 static SCANNED: SharedRegistryLock<Scanned> = SharedRegistryLock::new(None);
 
@@ -1001,18 +1131,29 @@ pub(crate) fn __swap_scanned_for_test(scan: Scanned) -> Scanned {
 /// and kept: later calls return the same list. Runs AML on the first call;
 /// never call it holding a spinlock.
 pub fn acpi_bus_scan() -> Arc<Vec<AcpiDevice>> {
-    if let Some(devices) = SCANNED.lock().clone() {
+    if let Some(devices) = scanned() {
         return devices;
     }
     let flags = narf_acpi::fadt_pm().map(|fadt| fadt.flags);
-    let devices = Arc::new(scan_namespace(flags));
-    SCANNED.lock().get_or_insert(devices).clone()
+    let devices: narf_lib::tcb_arena::TcbVec<StoredDevice> = scan_namespace(flags)
+        .iter()
+        .map(StoredDevice::from_snapshot)
+        .collect();
+    let stored = SCANNED
+        .lock()
+        .get_or_insert_with(|| narf_lib::tcb_arena::TcbArc::new(devices))
+        .clone();
+    Arc::new(stored.iter().map(StoredDevice::snapshot).collect())
 }
 
 /// The enumerated devices, `None` before [`acpi_bus_scan`] ran. Never
-/// runs AML.
+/// runs AML. A fresh snapshot each call; the recorded scan
+/// itself is arena-backed.
 pub fn scanned() -> Option<Arc<Vec<AcpiDevice>>> {
-    SCANNED.lock().clone()
+    SCANNED
+        .lock()
+        .as_ref()
+        .map(|stored| Arc::new(stored.iter().map(StoredDevice::snapshot).collect()))
 }
 
 /// The device of namespace object `handle` (`acpi_fetch_acpi_dev`) in

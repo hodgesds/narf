@@ -10,12 +10,11 @@
 //! Unsupported acceleration is reported as such, never as a completed job.
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use narf_filesystem::{FsError, IoctlContext};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::intel_gpu::Generation;
 use crate::intel_gpu_gem::GemState;
@@ -165,7 +164,7 @@ pub struct DeviceInfo {
     pub memory_bytes: u64,
     pub hwconfig: Option<Arc<HardwareConfig>>,
     pub topology: Option<Arc<crate::intel_gpu_topology::GtTopology>>,
-    pub vram: Option<Arc<crate::intel_gpu_vram::Vram>>,
+    pub vram: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>>,
     pub backend: Option<Arc<dyn crate::intel_gpu_user::UserBackend>>,
 }
 
@@ -227,17 +226,24 @@ type EngineMap = Vec<Option<crate::intel_gpu_engine::EngineSet>>;
 /// engine map gives every slot its own hardware context, as i915 does.
 #[derive(Clone, Debug)]
 struct Context {
-    user: Arc<crate::intel_gpu_user::UserContext>,
-    copy: Arc<crate::intel_gpu_user::UserContext>,
-    media: BTreeMap<crate::intel_gpu_engine::Engine, Arc<crate::intel_gpu_user::UserContext>>,
+    user: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
+    copy: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
+    media: crate::tcb_map::TcbMap<
+        crate::intel_gpu_engine::Engine,
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
+    >,
     /// Host-only legacy SSEU lookup inventory observed from this context's
     /// matching live Gen12 publication. It never admits execution after stop.
     sseu_media: Option<(GtPlatform, crate::intel_gpu_engine::EngineSet)>,
-    engines: Option<Vec<Option<Arc<crate::intel_gpu_user::UserContext>>>>,
+    engines: Option<
+        narf_lib::tcb_arena::TcbVec<
+            Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>>,
+        >,
+    >,
     /// i915 GRAPHICS_VER 12 contexts stay proto-contexts until first lookup;
     /// only then is the engine map immutable.
     finalized: bool,
-    vm: Arc<Vm>,
+    vm: narf_lib::tcb_arena::TcbArc<Vm>,
     no_error_capture: Arc<crate::intel_gpu_user::CapturePolicy>,
     /// Proto/create-only intent, inherited by every retained engine context.
     low_latency: bool,
@@ -261,7 +267,7 @@ struct Context {
 
 impl Context {
     /// proto_context_create's priority is I915_PRIORITY_NORMAL.
-    fn new(vm: Arc<Vm>, finalized: bool) -> Self {
+    fn new(vm: narf_lib::tcb_arena::TcbArc<Vm>, finalized: bool) -> Self {
         use crate::intel_gpu_engine::Engine;
         let no_error_capture = Arc::new(crate::intel_gpu_user::CapturePolicy::default());
         let priority = 0;
@@ -276,7 +282,7 @@ impl Context {
                 no_error_capture.clone(),
                 priority,
             ),
-            media: BTreeMap::new(),
+            media: crate::tcb_map::TcbMap::new(),
             sseu_media: None,
             engines: None,
             finalized,
@@ -290,7 +296,7 @@ impl Context {
         }
     }
 
-    fn users(&self) -> Vec<Arc<crate::intel_gpu_user::UserContext>> {
+    fn users(&self) -> Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>> {
         let mut users = alloc::vec![self.user.clone(), self.copy.clone()];
         users.extend(self.engines.iter().flatten().flatten().cloned());
         users.extend(self.media.values().cloned());
@@ -314,7 +320,7 @@ impl Context {
         &mut self,
         ring: u32,
         media: Option<crate::intel_gpu_engine::Engine>,
-    ) -> Result<Arc<crate::intel_gpu_user::UserContext>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>, FsError> {
         self.finalized = true;
         match &self.engines {
             Some(map) => map
@@ -445,10 +451,10 @@ struct Namespaces {
     next_context: u32,
     next_context_nonce: u64,
     /// Reserved names are capacity charged but absent from the visible map.
-    pending_contexts: BTreeMap<u32, u64>,
+    pending_contexts: crate::tcb_map::TcbSortedMap<u32, u64>,
     next_vm: u32,
-    contexts: BTreeMap<u32, Context>,
-    vms: BTreeMap<u32, Arc<Vm>>,
+    contexts: crate::tcb_map::TcbSortedMap<u32, Context>,
+    vms: crate::tcb_map::TcbSortedMap<u32, narf_lib::tcb_arena::TcbArc<Vm>>,
     bsd_default: Option<crate::intel_gpu_engine::Engine>,
     /// HOLD_PREEMPTION references per gem context: how many open i915 OA
     /// streams pinned this context with HOLD_PREEMPTION set. The
@@ -458,7 +464,7 @@ struct Namespaces {
     /// NARF analogue of Linux storing the preemption setting in
     /// intel_context: NARF has no per-context OA slot, so the namespace
     /// carries the reference count instead.
-    oa_hold_preempt: BTreeMap<u32, u32>,
+    oa_hold_preempt: crate::tcb_map::TcbSortedMap<u32, u32>,
 }
 
 impl Namespaces {
@@ -466,12 +472,12 @@ impl Namespaces {
         Self {
             next_context: 1,
             next_context_nonce: 1,
-            pending_contexts: BTreeMap::new(),
+            pending_contexts: crate::tcb_map::TcbSortedMap::new(),
             next_vm: 1,
-            contexts: BTreeMap::new(),
-            vms: BTreeMap::new(),
+            contexts: crate::tcb_map::TcbSortedMap::new(),
+            vms: crate::tcb_map::TcbSortedMap::new(),
             bsd_default: None,
-            oa_hold_preempt: BTreeMap::new(),
+            oa_hold_preempt: crate::tcb_map::TcbSortedMap::new(),
         }
     }
 
@@ -495,7 +501,8 @@ impl Namespaces {
             return false;
         }
         if hold {
-            *self.oa_hold_preempt.entry(id).or_insert(0) += 1;
+            let count = self.oa_hold_preempt.get(&id).copied().unwrap_or(0) + 1;
+            self.oa_hold_preempt.insert(id, count);
         }
         true
     }
@@ -550,9 +557,12 @@ impl Namespaces {
     }
 
     fn initialize(&mut self) {
-        self.contexts
-            .entry(0)
-            .or_insert_with(|| Context::new(Arc::new(Vm { _identity: 0 }), true));
+        if !self.contexts.contains_key(&0) {
+            self.contexts.insert(
+                0,
+                Context::new(narf_lib::tcb_arena::TcbArc::new(Vm { _identity: 0 }), true),
+            );
+        }
     }
 
     /// Pinned i915_gem_execbuffer.c::eb_select_legacy_ring: explicit maps
@@ -563,7 +573,7 @@ impl Namespaces {
         id: u32,
         ring: u32,
         info: &DeviceInfo,
-    ) -> Result<Arc<crate::intel_gpu_user::UserContext>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>, FsError> {
         self.initialize();
         let context = self.contexts.get_mut(&id).ok_or(FsError::NotFound)?;
         context.finalized = true;
@@ -682,7 +692,7 @@ impl Namespaces {
                         })
                         .transpose()
                     })
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .collect::<Result<narf_lib::tcb_arena::TcbVec<_>, _>>()?,
             );
             return Ok(());
         }
@@ -707,7 +717,7 @@ impl Namespaces {
                     let existing = self
                         .vms
                         .iter()
-                        .find(|(_, entry)| Arc::ptr_eq(entry, &vm))
+                        .find(|(_, entry)| narf_lib::tcb_arena::TcbArc::ptr_eq(entry, &vm))
                         .map(|(id, _)| *id);
                     let id = if let Some(id) = existing {
                         id
@@ -866,7 +876,7 @@ impl Namespaces {
 /// A private, non-Copy reservation. Only this exact nonce may publish or
 /// roll back its slot; a pending name is never in the claimable context map.
 struct PendingContext<'a> {
-    namespaces: &'a SharedRegistryLock<Namespaces>,
+    namespaces: &'a IrqSafeSpinLock<Namespaces>,
     id: u32,
     nonce: u64,
 }
@@ -883,15 +893,15 @@ impl PendingContext<'_> {
                 false
             } else {
                 // Vacant entries do not replace/drop any other owned graph.
-                if let alloc::collections::btree_map::Entry::Vacant(slot) =
-                    namespaces.contexts.entry(0)
-                {
-                    slot.insert(default.take().expect("owned context0"));
+                if !namespaces.contexts.contains_key(&0) {
+                    namespaces
+                        .contexts
+                        .insert(0, default.take().expect("owned context0"));
                 }
-                if let alloc::collections::btree_map::Entry::Vacant(slot) =
-                    namespaces.contexts.entry(self.id)
-                {
-                    slot.insert(context.take().expect("owned proto"));
+                if !namespaces.contexts.contains_key(&self.id) {
+                    namespaces
+                        .contexts
+                        .insert(self.id, context.take().expect("owned proto"));
                 }
                 namespaces.pending_contexts.remove(&self.id);
                 true
@@ -918,12 +928,13 @@ impl Drop for PendingContext<'_> {
 #[derive(Debug)]
 pub struct RenderFile {
     pub gem: GemState,
-    pub(crate) syncobjs: Arc<SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    pub(crate) syncobjs:
+        narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
     /// Shared (not merely borrowed) so the i915 OA pin's release callback
     /// — built during PERF_OPEN dispatch — can outlive the dispatch and
     /// unpin the context when the stream closes. Every other use goes
     /// through `Arc`'s deref to the lock and is unchanged.
-    namespaces: Arc<SharedRegistryLock<Namespaces>>,
+    namespaces: Arc<IrqSafeSpinLock<Namespaces>>,
     xe: crate::intel_gpu_xe::XeFile,
 }
 
@@ -938,10 +949,10 @@ impl RenderFile {
         Self {
             gem: GemState::new(),
             xe: crate::intel_gpu_xe::XeFile::new(),
-            syncobjs: Arc::new(SharedRegistryLock::new(
+            syncobjs: narf_lib::tcb_arena::TcbArc::new(IrqSafeSpinLock::new(
                 crate::drm::syncobj::SyncObjTable::new(),
             )),
-            namespaces: Arc::new(SharedRegistryLock::new(Namespaces::new())),
+            namespaces: Arc::new(IrqSafeSpinLock::new(Namespaces::new())),
         }
     }
 
@@ -1180,7 +1191,7 @@ impl RenderFile {
         // priority behind every earlier job on its timeline, and
         // __i915_schedule bumps them before anything waits; NARF's request
         // waits below.
-        let mut queued = context.queue_request();
+        let mut queued = crate::intel_gpu_user::UserContext::queue_request(&context);
         let _order = context.serial.lock().await;
         sync.wait().await;
         if let Some(previous) = context.last() {
@@ -1805,7 +1816,9 @@ impl RenderFile {
                     let next = id.checked_add(1).ok_or(FsError::OutOfMemory)?;
                     put32(&mut request, 12, id);
                     user.write(arg, &request)?;
-                    namespaces.vms.insert(id, Arc::new(Vm { _identity: id }));
+                    namespaces
+                        .vms
+                        .insert(id, narf_lib::tcb_arena::TcbArc::new(Vm { _identity: id }));
                     namespaces.next_vm = next;
                 }
                 Ok(())
@@ -1888,7 +1901,7 @@ impl RenderFile {
         proto.contexts.insert(
             PROTO_NAME,
             Context::new(
-                Arc::new(Vm {
+                narf_lib::tcb_arena::TcbArc::new(Vm {
                     _identity: PROTO_NAME,
                 }),
                 false,
@@ -2578,16 +2591,16 @@ pub(crate) mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     pub(crate) struct User {
-        bytes: SharedRegistryLock<Vec<u8>>,
-        fail_write: SharedRegistryLock<Option<u64>>,
-        fail_read: SharedRegistryLock<Option<u64>>,
+        bytes: IrqSafeSpinLock<Vec<u8>>,
+        fail_write: IrqSafeSpinLock<Option<u64>>,
+        fail_read: IrqSafeSpinLock<Option<u64>>,
     }
     impl User {
         pub(crate) fn new() -> Self {
             Self {
-                bytes: SharedRegistryLock::new(vec![0; 32768]),
-                fail_write: SharedRegistryLock::new(None),
-                fail_read: SharedRegistryLock::new(None),
+                bytes: IrqSafeSpinLock::new(vec![0; 32768]),
+                fail_write: IrqSafeSpinLock::new(None),
+                fail_read: IrqSafeSpinLock::new(None),
             }
         }
         pub(crate) fn store(&self, address: u64, data: &[u8]) {
@@ -3282,7 +3295,7 @@ pub(crate) mod tests {
             invoke(&file, &user, abi::GEM_CONTEXT_GETPARAM).map_err(|_| "get retained VM")?;
             let new_vm = u64_at(&user.load(64, 24), 16) as u32;
             if new_vm == vm
-                || !Arc::ptr_eq(
+                || !narf_lib::tcb_arena::TcbArc::ptr_eq(
                     file.namespaces
                         .lock()
                         .vms
@@ -3555,7 +3568,7 @@ pub(crate) mod tests {
             let id = u32_at(&user.load(64, 16), 0);
             let namespaces = file.namespaces.lock();
             if namespaces.vms.contains_key(&vm)
-                || !Arc::ptr_eq(
+                || !narf_lib::tcb_arena::TcbArc::ptr_eq(
                     &namespaces.contexts.get(&id).ok_or("context")?.vm,
                     &original,
                 )
@@ -4368,10 +4381,12 @@ pub(crate) mod tests {
                 }
                 fn submit<'a>(
                     &'a self,
-                    _: Arc<crate::intel_gpu_user::UserContext>,
+                    _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
                     _: crate::intel_gpu_user::UserBatch,
-                ) -> narf_filesystem::FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>>
-                {
+                ) -> narf_filesystem::FsFuture<
+                    'a,
+                    narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+                > {
                     alloc::boxed::Box::pin(async { Err(FsError::Unsupported) })
                 }
             }
@@ -4720,10 +4735,12 @@ pub(crate) mod tests {
             }
             fn submit<'a>(
                 &'a self,
-                _: Arc<crate::intel_gpu_user::UserContext>,
+                _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
                 _: crate::intel_gpu_user::UserBatch,
-            ) -> narf_filesystem::FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>>
-            {
+            ) -> narf_filesystem::FsFuture<
+                'a,
+                narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+            > {
                 alloc::boxed::Box::pin(async { Err(FsError::Unsupported) })
             }
         }

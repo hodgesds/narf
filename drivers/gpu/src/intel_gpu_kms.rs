@@ -6,7 +6,7 @@
 //! no Card/CONTROLLER/IRQ spinlock may survive a hardware-latch await.
 //! Display DMA owns front and pending GEM pages until independent retirement.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     future::Future,
     pin::Pin,
@@ -15,8 +15,8 @@ use core::{
 };
 use narf_filesystem::FsError;
 use narf_lib::{
-    mutex::{SharedMutex, SharedMutexGuard},
-    sync::SharedRegistryLock,
+    mutex::{Mutex, MutexGuard},
+    sync::IrqSafeSpinLock,
 };
 
 use crate::{
@@ -230,7 +230,7 @@ fn scanout_object_ok(object: &GemObject, vram_scanout: bool) -> bool {
 /// discrete one pins framebuffers to VRAM0, which an sg BO cannot reach
 /// (`xe_bo_migrate` -EINVAL). Anything else: nothing to do.
 async fn pin_import_for_scanout(
-    object: &Arc<GemObject>,
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
     vram_scanout: bool,
 ) -> Result<(), FsError> {
     if !object.is_imported() {
@@ -1392,7 +1392,7 @@ struct Joint {
     deadline: u64,
 }
 struct PrimaryTarget {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     geometry: Geometry,
     view: crate::intel_gpu_scanout::View,
 }
@@ -1401,8 +1401,8 @@ struct PrimaryTarget {
 struct State<M: Platform> {
     console: ActiveScanout,
     presenter: Option<Presenter<PollIo<M>>>,
-    current: Option<(Arc<GemObject>, SurfaceId)>,
-    pending: Option<(Arc<GemObject>, SurfaceId)>,
+    current: Option<(narf_lib::tcb_arena::TcbArc<GemObject>, SurfaceId)>,
+    pending: Option<(narf_lib::tcb_arena::TcbArc<GemObject>, SurfaceId)>,
     next_ticket: u64,
     paused: bool,
     blocked: bool,
@@ -1455,8 +1455,8 @@ pub(crate) struct Device<M: Platform> {
     platform: M,
     generation: Generation,
     bar_len: u64,
-    state: SharedMutex<State<M>>,
-    geometry: SharedRegistryLock<Geometry>,
+    state: Mutex<State<M>>,
+    geometry: IrqSafeSpinLock<Geometry>,
 }
 pub(crate) type Display = Device<Physical>;
 
@@ -1533,7 +1533,7 @@ impl Display {
 #[derive(Debug)]
 pub(crate) struct AuxConversation<'a> {
     platform: &'a Physical,
-    _state: SharedMutexGuard<'a, State<Physical>>,
+    _state: MutexGuard<'a, State<Physical>>,
     _power: crate::intel_gpu_dc_states::DcRef,
     _rpm: Option<DisplayWakeref>,
 }
@@ -1561,7 +1561,7 @@ impl<M: Platform> Device<M> {
 #[derive(Debug)]
 pub(crate) struct Guard<'a, M: Platform> {
     device: &'a Device<M>,
-    state: SharedMutexGuard<'a, State<M>>,
+    state: MutexGuard<'a, State<M>>,
     /// DC_off for the whole session; released after the mutex.
     _power: crate::intel_gpu_dc_states::DcRef,
     /// The session's runtime-PM reference (`intel_display_rpm_get`),
@@ -1582,9 +1582,9 @@ impl<M: Platform> Drop for Guard<'_, M> {
 
 #[derive(Debug)]
 pub(crate) struct LegacyGuard<'a, M: Platform = Physical> {
-    state: SharedMutexGuard<'a, State<M>>,
+    state: MutexGuard<'a, State<M>>,
     platform: &'a M,
-    geometry: &'a SharedRegistryLock<Geometry>,
+    geometry: &'a IrqSafeSpinLock<Geometry>,
     _power: crate::intel_gpu_dc_states::DcRef,
 }
 impl<M: Platform> LegacyGuard<'_, M> {
@@ -1606,7 +1606,9 @@ impl<M: Platform> LegacyGuard<'_, M> {
     }
 }
 
-static DISPLAYS: SharedRegistryLock<Vec<Arc<Display>>> = SharedRegistryLock::new(Vec::new());
+static DISPLAYS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<Display>>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub(crate) fn install(
     index: u32,
@@ -1727,7 +1729,12 @@ fn install_platform(
     let dc_display30 = platform
         .display30
         .map(|display| (display.ip, display.flush));
-    let display = Arc::new(Device::new(platform, generation, bar.len, console.clone()));
+    let display = narf_lib::tcb_arena::TcbArc::new(Device::new(
+        platform,
+        generation,
+        bar.len,
+        console.clone(),
+    ));
     let mut displays = DISPLAYS.lock();
     if displays
         .iter()
@@ -1828,14 +1835,16 @@ fn install_platform(
     }
     display.platform.console_published(&console);
 }
-pub(crate) fn display(index: u32) -> Option<Arc<Display>> {
+pub(crate) fn display(index: u32) -> Option<narf_lib::tcb_arena::TcbArc<Display>> {
     DISPLAYS
         .lock()
         .iter()
         .find(|d| d.platform.index == index)
         .cloned()
 }
-pub(crate) fn display_for_bar(bar: &narf_bus::MmioRegion) -> Option<Arc<Display>> {
+pub(crate) fn display_for_bar(
+    bar: &narf_bus::MmioRegion,
+) -> Option<narf_lib::tcb_arena::TcbArc<Display>> {
     DISPLAYS
         .lock()
         .iter()
@@ -1916,7 +1925,7 @@ pub(crate) fn quarantine_for_gt_reset(bar: &narf_bus::MmioRegion) {
     }
 }
 
-fn quarantine_reset_state<M: Platform>(state: &SharedMutex<State<M>>, lost: &AtomicBool) {
+fn quarantine_reset_state<M: Platform>(state: &Mutex<State<M>>, lost: &AtomicBool) {
     if let Some(mut state) = state.try_lock() {
         if lost.load(Ordering::Acquire)
             || state.presenter.is_some()
@@ -2029,8 +2038,8 @@ impl<M: Platform> Device<M> {
             platform,
             generation,
             bar_len,
-            geometry: SharedRegistryLock::new(scanout_geometry(&console)),
-            state: SharedMutex::new(State {
+            geometry: IrqSafeSpinLock::new(scanout_geometry(&console)),
+            state: Mutex::new(State {
                 console,
                 presenter: None,
                 current: None,
@@ -2464,7 +2473,7 @@ impl<M: Platform> Device<M> {
     /// The admission of [`Self::legacy`], with the owner's mutex taken.
     fn legacy_admit<'a>(
         &'a self,
-        state: SharedMutexGuard<'a, State<M>>,
+        state: MutexGuard<'a, State<M>>,
     ) -> Result<LegacyGuard<'a, M>, FsError> {
         let _power = self.platform.display_power()?;
         if self.platform.reset_lost()
@@ -3132,12 +3141,12 @@ impl<M: Platform> Guard<'_, M> {
     }
     fn prepare_surface(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: crate::intel_gpu_scanout::View,
     ) -> Result<SurfaceId, FsError> {
         if let Some((current, id)) = &self.state.current {
-            if Arc::ptr_eq(current, &object)
+            if narf_lib::tcb_arena::TcbArc::ptr_eq(current, &object)
                 && self
                     .state
                     .presenter
@@ -3209,7 +3218,7 @@ impl<M: Platform> Guard<'_, M> {
     }
     pub(crate) async fn present(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
     ) -> Result<FlipStamp, FsError> {
         self.present_damaged(object, geometry, &crate::drm::fb_cmd::Damage::Full)
@@ -3221,7 +3230,7 @@ impl<M: Platform> Guard<'_, M> {
     /// the arm ([`Guard::psr_su_prepare`]).
     pub(crate) async fn present_damaged(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         damage: &crate::drm::fb_cmd::Damage,
     ) -> Result<FlipStamp, FsError> {
@@ -4142,7 +4151,7 @@ impl<M: Platform> Guard<'_, M> {
     }
     pub(crate) async fn cursor(
         &mut self,
-        image: Option<Arc<GemObject>>,
+        image: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
         replace: bool,
         position: Option<(i32, i32)>,
         timing: crate::intel_gpu_dsb::Timing,
@@ -4152,7 +4161,7 @@ impl<M: Platform> Guard<'_, M> {
     }
     async fn cursor_inner(
         &mut self,
-        image: Option<Arc<GemObject>>,
+        image: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
         replace: bool,
         position: Option<(i32, i32)>,
         timing: crate::intel_gpu_dsb::Timing,
@@ -4560,7 +4569,7 @@ impl<M: Platform> Guard<'_, M> {
     }
     pub(crate) async fn present_color(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: crate::intel_gpu_scanout::View,
         coefficients: Option<[u64; 9]>,

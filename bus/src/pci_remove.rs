@@ -45,7 +45,8 @@ struct HostWindow {
     last_bus: u8,
 }
 
-static WINDOWS: IrqSafeSpinLock<Vec<HostWindow>> = IrqSafeSpinLock::new(Vec::new());
+static WINDOWS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<HostWindow>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Record a host bridge's ECAM window as boot enumeration walked it.
 pub(crate) fn record_host_window(base: PhysAddr, segment: u16, first_bus: u8, last_bus: u8) {

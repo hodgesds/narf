@@ -58,17 +58,18 @@
 //!   guard refuses loop writes like any other untrusted disk's;
 //!   the default `all` policy passes them.
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, OpenedFile, Stat};
 
@@ -157,7 +158,7 @@ struct Backing {
     /// mounted. After `file`, to let go of it last.
     _description: Option<Arc<dyn core::any::Any + Send + Sync>>,
     /// `lo_file_name`, as supplied at bind/status time.
-    file_name: SharedRegistryLock<[u8; 64]>,
+    file_name: IrqSafeSpinLock<[u8; 64]>,
     /// `lo_inode`: the backing file's inode number.
     inode: u64,
     /// `lo_rdevice`: the backing file's `st_rdev` (0 for a regular
@@ -182,7 +183,7 @@ impl Backing {
                 .map_or(DEFAULT_BLOCK_SIZE, |l| l.logical),
             file,
             _description: opened.description,
-            file_name: SharedRegistryLock::new(file_name),
+            file_name: IrqSafeSpinLock::new(file_name),
         }
     }
 
@@ -293,7 +294,7 @@ pub struct LoopDevice {
     number: u32,
     /// Registry/`/dev` name (`loop<N>`), leaked once at creation.
     name: &'static str,
-    state: SharedRegistryLock<LoopState>,
+    state: IrqSafeSpinLock<LoopState>,
     /// Who has the device or a partition on it open (`disk_openers`): open
     /// descriptions, filesystems, mapped devices and swap areas. `LOOP_CLR_FD`
     /// waits for the last of them, and `LO_FLAGS_AUTOCLEAR` acts then.
@@ -309,11 +310,11 @@ impl core::fmt::Debug for LoopDevice {
     }
 }
 
-static DEVICES: SharedRegistryLock<Vec<Arc<LoopDevice>>> = SharedRegistryLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<Arc<LoopDevice>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Linux's `loop_validate_mutex`: held from the walk over a stack of loop
 /// devices until the device that the walk was for has joined it. Taken before
 /// `DEVICES` and any device's state.
-static STACKING: SharedRegistryLock<()> = SharedRegistryLock::new(());
+static STACKING: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 static PREALLOCATED_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Create `loop0`..`loop7` on first use. Lazy rather than at boot:
@@ -339,7 +340,7 @@ impl LoopDevice {
         Self {
             number,
             name,
-            state: SharedRegistryLock::new(LoopState::new()),
+            state: IrqSafeSpinLock::new(LoopState::new()),
             opens: AtomicU32::new(0),
         }
     }
@@ -725,19 +726,22 @@ struct HandedOver {
 }
 
 /// Every task that works on a request that was handed over.
-static HANDED_OVER: SharedRegistryLock<BTreeMap<narf_scheduler::TaskId, HandedOver>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static HANDED_OVER: IrqSafeSpinLock<TcbMap<narf_scheduler::TaskId, HandedOver>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 impl HandedOver {
     /// What the running task works on.
     fn current() -> Self {
         let task = narf_scheduler::current_task_id();
         let known = HANDED_OVER.lock().get(&task).copied();
-        known.unwrap_or_else(|| Self {
-            times: 0,
-            #[cfg(feature = "cgroup-io")]
-            process: narf_scheduler::current_cgroup_pid(),
-        })
+        match known {
+            Some(known) => known,
+            None => Self {
+                times: 0,
+                #[cfg(feature = "cgroup-io")]
+                process: narf_scheduler::current_cgroup_pid(),
+            },
+        }
     }
 
     /// Run `work`, for this request, in the running task.
@@ -786,8 +790,7 @@ fn on_another_stack<T: Send + 'static>(
         return Err(NoStack);
     }
     request.times += 1;
-    let answer: Arc<SharedRegistryLock<Answer<T>>> =
-        Arc::new(SharedRegistryLock::new((None, None)));
+    let answer: Arc<IrqSafeSpinLock<Answer<T>>> = Arc::new(IrqSafeSpinLock::new((None, None)));
     let worker = answer.clone();
     let task = async move {
         let result = request.run(work);
@@ -1243,7 +1246,7 @@ fn control_ioctl(cmd: u32, arg: u64) -> Result<u64, FsError> {
         LOOP_CTL_GET_FREE => {
             ensure_preallocated();
             // Lowest unbound existing device first.
-            let existing: Vec<Arc<LoopDevice>> = DEVICES.lock().clone();
+            let existing: Vec<Arc<LoopDevice>> = DEVICES.lock().iter().cloned().collect();
             if let Some(device) = existing.iter().find(|d| !d.is_bound()) {
                 return Ok(u64::from(device.number));
             }

@@ -337,11 +337,12 @@ mod kernel_smoke {
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, DevUid};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
@@ -392,7 +393,7 @@ type VxlanFdb = Fdb<[u8; 4]>;
 #[derive(Clone, Debug)]
 struct VxlanDev {
     id: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     net_ns_id: u64,
     params: VxlanParams,
     local: Option<[u8; 4]>,
@@ -401,16 +402,16 @@ struct VxlanDev {
     link: DevUid,
     udp_csum: bool,
     /// Shared with the per-frame copies of this structure.
-    fdb: Arc<VxlanFdb>,
+    fdb: TcbArc<VxlanFdb>,
     local6: Option<[u8; 16]>,
     remote6: Option<[u8; 16]>,
     vnifilter: bool,
-    vni_list: Vec<u32>,
+    vni_list: TcbVec<u32>,
     gbp: bool,
     label: u32,
 }
 
-static DEVS: SharedRegistryLock<Vec<VxlanDev>> = SharedRegistryLock::new(Vec::new());
+static DEVS: IrqSafeSpinLock<TcbVec<VxlanDev>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_DEVS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -602,18 +603,18 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
         let mut g = DEVS.lock();
         g.push(VxlanDev {
             id,
-            name: name.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
             net_ns_id: req.net_ns_id,
             params: data.params,
             local: data.local,
             remote: data.remote,
             link,
             udp_csum: data.udp_csum,
-            fdb: Arc::new(Fdb::new()),
+            fdb: TcbArc::new(Fdb::new()),
             local6: data.local6,
             remote6: data.remote6,
             vnifilter: data.vnifilter,
-            vni_list: alloc::vec![data.params.vni],
+            vni_list: [data.params.vni].into_iter().collect(),
             gbp: data.gbp,
             label: data.label,
         });
@@ -630,7 +631,7 @@ fn vxlan_netdevice_event(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
         let names: Vec<String> = {
             let devs = DEVS.lock();
             let on_it = devs.iter().filter(|d| d.link == info.dev.uid);
-            on_it.map(|d| d.name.clone()).collect()
+            on_it.map(|d| String::from(d.name.as_str())).collect()
         };
         for name in names {
             if let Some(dev) = iface::lookup(&name) {
@@ -672,7 +673,7 @@ pub(crate) fn netns_exit(net_ns_id: u64) {
     let names: Vec<String> = {
         let devs = DEVS.lock();
         let here = devs.iter().filter(|d| d.net_ns_id == net_ns_id);
-        here.map(|d| d.name.clone()).collect()
+        here.map(|d| String::from(d.name.as_str())).collect()
     };
     for name in names {
         if let Some(dev) = iface::lookup(&name) {
@@ -844,7 +845,7 @@ pub fn encap_rcv_v4(
         }) else {
             return false;
         };
-        (dev.name.clone(), dev.fdb.clone(), dev.params)
+        (String::from(dev.name.as_str()), dev.fdb.clone(), dev.params)
     };
     if params.learning {
         // `vxlan_snoop`.
@@ -870,7 +871,11 @@ fn limits(params: &VxlanParams) -> FdbLimits {
 /// Every vxlan device, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let names: Vec<String> = DEVS.lock().iter().map(|d| d.name.clone()).collect();
+    let names: Vec<String> = DEVS
+        .lock()
+        .iter()
+        .map(|d| String::from(d.name.as_str()))
+        .collect();
     for name in names {
         let _ = vxlan_dellink(&name);
     }
@@ -889,7 +894,7 @@ pub fn encap_rcv_v6(net_ns_id: u64, src_ip6: [u8; 16], datagram: &[u8]) -> bool 
 }
 
 /// The table and limits of a vxlan device.
-fn fdb_of(name: &str) -> Option<(Arc<VxlanFdb>, FdbLimits)> {
+fn fdb_of(name: &str) -> Option<(TcbArc<VxlanFdb>, FdbLimits)> {
     DEVS.lock()
         .iter()
         .find(|d| d.name == name)

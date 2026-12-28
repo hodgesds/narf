@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Invoke};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// Cap-type marker for a registered UMEM region. `Cap<UmemRegion,
 /// Invoke>` is the authority to read frame bytes, post to the
@@ -422,7 +422,7 @@ pub enum FrameOwner {
 /// invariant.
 #[derive(Debug)]
 pub struct OwnerTracker {
-    states: SharedRegistryLock<Vec<FrameOwner>>,
+    states: IrqSafeSpinLock<Vec<FrameOwner>>,
 }
 
 impl OwnerTracker {
@@ -433,7 +433,7 @@ impl OwnerTracker {
             v.push(FrameOwner::Free);
         }
         Self {
-            states: SharedRegistryLock::new(v),
+            states: IrqSafeSpinLock::new(v),
         }
     }
 

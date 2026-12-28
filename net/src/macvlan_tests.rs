@@ -203,7 +203,7 @@ kernel_test_in!("net/macvlan", smoke_macvlan_belongs_to_one_namespace);
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::raw_sock::{PacketSock, ETH_P_ALL, PACKET_OUTGOING, SOCK_RAW};
 
@@ -217,7 +217,7 @@ const BROADCAST: [u8; 6] = [0xff; 6];
 const A: &str = "mvta";
 const B: &str = "mvtb";
 
-static WIRE: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
+static WIRE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
 fn capture(_cookie: u64, frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     WIRE.lock().push(frame.to_vec());

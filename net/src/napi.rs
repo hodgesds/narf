@@ -25,7 +25,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     task::Waker,
 };
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// Default per-poll frame budget. Linux uses 64; one poll round processes at
 /// most this many frames before yielding so one busy queue cannot starve the
@@ -378,8 +378,8 @@ impl Drop for PollStopped<'_> {
 #[derive(Debug)]
 pub struct SoftirqHandoff {
     deferred: AtomicBool,
-    deferral: SharedRegistryLock<Option<Waker>>,
-    pump: SharedRegistryLock<Option<Waker>>,
+    deferral: IrqSafeSpinLock<Option<Waker>>,
+    pump: IrqSafeSpinLock<Option<Waker>>,
 }
 
 impl Default for SoftirqHandoff {
@@ -393,8 +393,8 @@ impl SoftirqHandoff {
     pub const fn new() -> Self {
         Self {
             deferred: AtomicBool::new(false),
-            deferral: SharedRegistryLock::new(None),
-            pump: SharedRegistryLock::new(None),
+            deferral: IrqSafeSpinLock::new(None),
+            pump: IrqSafeSpinLock::new(None),
         }
     }
 
@@ -503,7 +503,7 @@ pub async fn deferral_run(
     }
 }
 
-fn wake(slot: &SharedRegistryLock<Option<Waker>>) {
+fn wake(slot: &IrqSafeSpinLock<Option<Waker>>) {
     // Taken under the lock, woken after it is released.
     let waker = slot.lock().take();
     if let Some(waker) = waker {
@@ -514,7 +514,7 @@ fn wake(slot: &SharedRegistryLock<Option<Waker>>) {
 /// Register `cx`'s waker in `slot`, then check `ready`: a hand-over that
 /// lands between the check and the registration is seen by the re-check.
 fn park(
-    slot: &SharedRegistryLock<Option<Waker>>,
+    slot: &IrqSafeSpinLock<Option<Waker>>,
     cx: &mut core::task::Context<'_>,
     ready: impl Fn() -> bool,
 ) -> core::task::Poll<()> {

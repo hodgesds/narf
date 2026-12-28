@@ -596,8 +596,13 @@ impl Display {
 /// a version that each HPD/HPD_RX vector bumps, and the tasks waiting for a
 /// newer one. Polling keeps working without it (the wait times out).
 #[derive(Debug)]
-pub struct Hotplug(narf_lib::sync::SharedRegistryLock<(u64, Vec<core::task::Waker>)>);
-pub static HOTPLUG: Hotplug = Hotplug(narf_lib::sync::SharedRegistryLock::new((0, Vec::new())));
+pub struct Hotplug(
+    narf_lib::sync::IrqSafeSpinLock<(u64, narf_lib::tcb_arena::TcbVec<core::task::Waker>)>,
+);
+pub static HOTPLUG: Hotplug = Hotplug(narf_lib::sync::IrqSafeSpinLock::new((
+    0,
+    narf_lib::tcb_arena::TcbVec::new(),
+)));
 /// A level-triggered source that is not acked would re-fire at once; never
 /// return to a poller more often than this.
 pub const HOTPLUG_MIN_MS: u64 = 50; // linux: n/a (NARF policy)

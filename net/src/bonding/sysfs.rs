@@ -10,7 +10,7 @@
 use alloc::string::String;
 use core::fmt::Write;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::options::{bond_opt_set, opt_by_name, opt_val_name, Input, Opt};
 use super::proc::link_status;
@@ -79,7 +79,7 @@ pub const BOND_SLAVE_SYSFS_ATTRS: &[&str] = &[
     "ad_partner_oper_port_state",
 ];
 
-static SLAVE_HOOK: SharedRegistryLock<Option<fn(&str)>> = SharedRegistryLock::new(None);
+static SLAVE_HOOK: IrqSafeSpinLock<Option<fn(&str)>> = IrqSafeSpinLock::new(None);
 
 /// Install what adds `bonding_slave/` to a device that became a slave and
 /// takes it from one that no longer is.

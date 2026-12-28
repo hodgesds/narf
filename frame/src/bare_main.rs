@@ -2168,6 +2168,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         unsafe {
             aarch64::init_traps();
         }
+        // Dynamic TCB arena (cap-table slots, registries): no
+        // spare MTE tag exists for the TCB, so arena pages stay
+        // untagged Normal memory — reachable like FRAME, never
+        // tagged to a registering domain. Provider allocation
+        // fails over to the flagged global fallback until the
+        // frame allocator is up.
+        narf_memory::tcb_arena::install(false);
         let _ = writeln!(
             console::Writer,
             "  vbar_el1: loaded — 16 EL1 vectors routed"
@@ -3745,9 +3752,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             .expect("creator-gated mint (#1538)")
                     })
                     .collect();
-                narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
-                    narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
-                ));
+                narf_userspace::handlers::install_user_scheduling_authority(
+                    narf_lib::tcb_arena::TcbArc::new(narf_scheduler::UserSchedulingAuthority::new(
+                        rt_budgets,
+                    )),
+                );
 
                 // AP bring-up via INIT-SIPI-SIPI. Trampoline lands at
                 // phys 0x8000; APs enter `_ap_start_rust` after the
@@ -4349,9 +4358,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             .expect("creator-gated mint (#1538)")
                     })
                     .collect();
-                narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
-                    narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
-                ));
+                narf_userspace::handlers::install_user_scheduling_authority(
+                    narf_lib::tcb_arena::TcbArc::new(narf_scheduler::UserSchedulingAuthority::new(
+                        rt_budgets,
+                    )),
+                );
 
                 // AP bring-up via PSCI CPU_ON. Each AP runs through
                 // smp_entry.S → _ap_start_rust which marks itself

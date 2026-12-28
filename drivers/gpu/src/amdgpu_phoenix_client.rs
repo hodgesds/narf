@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::amdgpu::AmdGpu;
 use crate::amdgpu_discovery as ip;
@@ -86,7 +86,7 @@ struct Queues {
 /// publication. Its original rings, descriptors, EOP and all DMA writebacks
 /// stay owned until the same GPU lifetime has been reset and retired.
 pub(crate) struct Backend {
-    queues: SharedRegistryLock<Queues>,
+    queues: IrqSafeSpinLock<Queues>,
     writeback: Memory,
     bar2: MmioRegion,
     authority: Cap<BusDeviceCap, Write>,
@@ -126,7 +126,7 @@ impl Backend {
         authority: Cap<BusDeviceCap, Write>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            queues: SharedRegistryLock::new(Queues { gfx, compute }),
+            queues: IrqSafeSpinLock::new(Queues { gfx, compute }),
             writeback: writeback.into(),
             bar2,
             authority,
@@ -360,15 +360,19 @@ fn ensure_card() -> Option<u32> {
 pub(crate) fn stop_service() {
     SERVICE.store(0, Ordering::Release);
 }
-fn start_service(epoch: u64, card: u32, engine: &Arc<submit::Navi31Submitter>) {
+fn start_service(
+    epoch: u64,
+    card: u32,
+    engine: &narf_lib::tcb_arena::TcbArc<submit::Navi31Submitter>,
+) {
     SERVICE.store(epoch, Ordering::Release);
     crate::amdgpu_vmid::track_ih_drains(true);
-    let weak = Arc::downgrade(engine);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(engine);
     // Declared DRIVER_2 (#4011 S4): card registration
     // (`ensure_card`, heap/table registration in `register`) is
     // the FRAME bind phase and completes before this service
-    // spawns. BOs are created in syscall context on the shared
-    // heap, so they escape safely; the service touches GPU
+    // spawns. BOs are created in syscall context in the TCB
+    // arena, so they escape safely; the service touches GPU
     // client state in DRIVER_2 and completions/fences cross by
     // value/atomic.
     narf_scheduler::spawn_in_domain(
@@ -474,9 +478,9 @@ pub(crate) async fn register(
     );
     crate::amdgpu_gart::attach(card, boot.memory().and_then(|gmc| gmc.gart_window()));
     boot.enable_client_faults().map_err(|_| Error::NoDevice)?;
-    engine.publish()?;
+    submit::Navi31Submitter::publish(&engine)?;
     start_service(epoch, card, &engine);
-    engine.start_watchdog();
+    submit::Navi31Submitter::start_watchdog(&engine);
     Ok(card)
 }
 

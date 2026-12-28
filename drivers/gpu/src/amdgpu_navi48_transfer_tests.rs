@@ -395,17 +395,17 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
     impl VramTransfer for Lost {
         fn read<'a>(
             &'a self,
-            _: Arc<GemObject>,
-            _: Arc<GemPlacement>,
+            _: narf_lib::tcb_arena::TcbArc<GemObject>,
+            _: narf_lib::tcb_arena::TcbArc<GemPlacement>,
             _: &'a mut GemPlacement,
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<(), FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async { Err(FsError::Unsupported) })
         }
         fn write<'a>(
             &'a self,
-            _: Arc<GemObject>,
-            _: Arc<GemPlacement>,
-            _: Arc<GemPlacement>,
+            _: narf_lib::tcb_arena::TcbArc<GemObject>,
+            _: narf_lib::tcb_arena::TcbArc<GemPlacement>,
+            _: narf_lib::tcb_arena::TcbArc<GemPlacement>,
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<(), FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::AcqRel);
@@ -459,7 +459,7 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
     let handle = args[0] as u32;
     let object = gem.object(handle).unwrap();
     assert!(object.system()); // no heap existed at CREATE
-    let before = Arc::as_ptr(&object.placement()) as usize;
+    let before = &*object.placement() as *const _ as usize;
     crate::amdgpu_gem::register_vram_heap(
         CARD,
         VramHeap {
@@ -495,7 +495,7 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
     assert_eq!(moved, Err(FsError::NoDevice));
     assert_eq!(engine.calls.load(Ordering::Acquire), 1);
     assert!(object.system());
-    assert_eq!(Arc::as_ptr(&object.placement()) as usize, before);
+    assert_eq!(&*object.placement() as *const _ as usize, before);
     assert_eq!(vm.leaf_entry(0x2_0000_0000), pte);
     assert_eq!(vm.table_count(), tables);
     assert_eq!(pool.available(), 65536);
@@ -523,7 +523,7 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
     });
     assert_eq!(moved, Err(FsError::NoDevice));
     assert!(object.system());
-    assert_eq!(Arc::as_ptr(&object.placement()) as usize, before);
+    assert_eq!(&*object.placement() as *const _ as usize, before);
     assert_eq!(vm.leaf_entry(0x2_0000_0000), pte);
     assert_eq!(vm.table_count(), tables);
     assert_eq!(pool.available(), 65536);
@@ -542,7 +542,7 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
             &'a self,
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
-            _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
             _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async move {
@@ -742,7 +742,7 @@ fn navi48_transfer_final_completion_releases_queue_source_before_commit() -> Tes
             destination.clone(),
         ))),
     });
-    assert_eq!(Arc::strong_count(&source), 3);
+    assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&source), 3);
     assert_eq!(
         object.commit_transfer(&source, destination.clone()),
         Err(FsError::Busy)
@@ -754,7 +754,7 @@ fn navi48_transfer_final_completion_releases_queue_source_before_commit() -> Tes
         assert!(waiter.as_mut().poll(&mut cx).is_pending());
         // Cancel the mover's completion waiter after hardware submission.
     }
-    assert_eq!(Arc::strong_count(&source), 3);
+    assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&source), 3);
     progress.store(1, Ordering::Release);
     assert_eq!(completed(&fence, false), Ok(true));
     // Run the queue collector's exact retirement step independently of
@@ -766,10 +766,13 @@ fn navi48_transfer_final_completion_releases_queue_source_before_commit() -> Tes
         clearer.retire_completed(clearer.live_progress().unwrap());
     }
     assert!(clearer.0.state.lock().inflight.is_empty());
-    assert_eq!(Arc::strong_count(&source), 2);
+    assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&source), 2);
     assert_eq!(object.commit_transfer(&source, destination.clone()), Ok(()));
     assert!(!object.system());
-    assert!(Arc::ptr_eq(&object.placement(), &destination));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+        &object.placement(),
+        &destination
+    ));
     TestResult::Pass
 }
 kernel_test_in!(

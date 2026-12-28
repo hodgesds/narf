@@ -28,8 +28,8 @@
 //! daemon over a virtqueue would plug into the exact same
 //! [`FuseConnection`].
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -39,8 +39,9 @@ use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
-use narf_lib::sync::{OnceLock, SharedRegistryLock};
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 mod cache;
 mod delayed;
@@ -225,14 +226,14 @@ struct FuseInode {
     generation: u64,
     /// `S_IFMT` of the mode.
     format: u32,
-    known: SharedRegistryLock<KnownAttr>,
+    known: IrqSafeSpinLock<KnownAttr>,
     /// `FUSE_I_BAD`: the server said something of the node that cannot be.
     bad: AtomicBool,
     /// Made with `O_TMPFILE | O_EXCL`: never to be linked (no `I_LINKABLE`).
     unlinkable: AtomicBool,
-    io: SharedRegistryLock<IoUse>,
+    io: IrqSafeSpinLock<IoUse>,
     /// `inode_lock` for what changes the file.
-    changes: narf_lib::mutex::SharedMutex<()>,
+    changes: narf_lib::mutex::Mutex<()>,
     /// `direct_io_waitq`: the last of what bypasses the page cache ended.
     io_wait: narf_lib::readiness::WaitQueue,
     /// `i_mapping`, once there is something in it: what the server stored with
@@ -242,8 +243,8 @@ struct FuseInode {
     /// Itself, for the writeback of the pages.
     weak: Weak<FuseInode>,
     /// `fi->write_files`: the files open for writing.
-    writers: SharedRegistryLock<Vec<Weak<FuseHandle>>>,
-    page_writes: SharedRegistryLock<PageWrites>,
+    writers: IrqSafeSpinLock<TcbVec<Weak<FuseHandle>>>,
+    page_writes: IrqSafeSpinLock<PageWrites>,
     /// `fi->page_waitq`: a write of pages ended.
     page_wait: narf_lib::readiness::WaitQueue,
     dir: DirState,
@@ -1061,25 +1062,25 @@ pub struct FuseConnection {
     /// has none admits everybody.
     access: OnceLock<FuseAccess>,
     sysfs_registered: AtomicBool,
-    pending: SharedRegistryLock<VecDeque<Vec<u8>>>,
+    pending: IrqSafeSpinLock<TcbDeque<TcbVec<u8>>>,
     /// Requests that the daemon has and whose callers got a signal, to tell it
     /// of before anything in `pending` (`fuse_iqueue::interrupts`), by the
     /// number that the daemon knows them by. Nests inside `replies`.
-    interrupts: SharedRegistryLock<VecDeque<u64>>,
+    interrupts: IrqSafeSpinLock<TcbDeque<u64>>,
     /// The daemon does not implement FUSE_INTERRUPT (`fuse_conn::no_interrupt`).
     no_interrupt: AtomicBool,
     /// `fuse_iqueue::waitq`: the daemon's `/dev/fuse` pollers and blocking
     /// readers sleep here; every enqueue onto `pending` and the disconnect
     /// wake it after the queue change is visible.
     request_wait: narf_lib::readiness::WaitQueue,
-    background_deferred: SharedRegistryLock<VecDeque<(Vec<u8>, Background)>>,
-    background_active: SharedRegistryLock<BTreeMap<u64, Background>>,
-    replies: SharedRegistryLock<BTreeMap<u64, FuseReplySlot>>,
+    background_deferred: IrqSafeSpinLock<TcbDeque<(TcbVec<u8>, Background)>>,
+    background_active: IrqSafeSpinLock<TcbMap<u64, Background>>,
+    replies: IrqSafeSpinLock<TcbMap<u64, FuseReplySlot>>,
     /// What the daemon has read and not answered, for a daemon that asks for it
     /// again (`fuse_pqueue::processing`).
-    delivered: SharedRegistryLock<BTreeMap<u64, Vec<u8>>>,
-    poll_requests: SharedRegistryLock<BTreeMap<u64, PendingPoll>>,
-    poll_handles: SharedRegistryLock<BTreeMap<u64, PollState>>,
+    delivered: IrqSafeSpinLock<TcbMap<u64, TcbVec<u8>>>,
+    poll_requests: IrqSafeSpinLock<TcbMap<u64, PendingPoll>>,
+    poll_handles: IrqSafeSpinLock<TcbMap<u64, PollState>>,
     next_unique: AtomicU64,
     connected: core::sync::atomic::AtomicBool,
     destroyed: AtomicBool,
@@ -1096,7 +1097,7 @@ pub struct FuseConnection {
     /// Superblocks this connection serves (`fuse_mount_add` /
     /// `fuse_mount_remove`): the last one's shutdown aborts it.
     mounts: AtomicUsize,
-    last_writes: SharedRegistryLock<LastWrites>,
+    last_writes: IrqSafeSpinLock<LastWrites>,
     /// True once FUSE_INIT has completed successfully.
     initialized: core::sync::atomic::AtomicBool,
     /// A FUSE_INIT is on its way, and other requests wait for its end.
@@ -1135,7 +1136,7 @@ pub struct FuseConnection {
     no_create: AtomicBool,
     no_tmpfile: AtomicBool,
     next_backing_id: AtomicU32,
-    backing_files: SharedRegistryLock<BTreeMap<i32, Arc<FuseBacking>>>,
+    backing_files: IrqSafeSpinLock<TcbMap<i32, Arc<FuseBacking>>>,
     /// `fuse_conn::max_stack_depth`: every backing file is on a filesystem
     /// stacked less deep than this, and this connection's files count as
     /// stacked this deep. 0 without passthrough. The first FUSE_INIT decides
@@ -1148,9 +1149,9 @@ pub struct FuseConnection {
     /// link to any of the open inodes.
     names_version: AtomicU64,
     /// The nodes that something here refers to.
-    inodes: SharedRegistryLock<BTreeMap<u64, Weak<FuseInode>>>,
+    inodes: IrqSafeSpinLock<TcbMap<u64, Weak<FuseInode>>>,
     /// The names that the server said for how long they hold.
-    entries: Arc<SharedRegistryLock<entry::EntryCache>>,
+    entries: Arc<IrqSafeSpinLock<entry::EntryCache>>,
     /// `st_dev` of the filesystem.
     dev: crate::inode_id::LazyAnonDev,
     /// The pages of all of them, once there are any, and where they are written
@@ -1180,22 +1181,22 @@ impl Default for FuseConnection {
 
 impl FuseConnection {
     pub fn new() -> Self {
-        let entries = Arc::new(SharedRegistryLock::new(entry::EntryCache::default()));
+        let entries = Arc::new(IrqSafeSpinLock::new(entry::EntryCache::default()));
         entry::register(&entries);
         FuseConnection {
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             access: OnceLock::new(),
             sysfs_registered: AtomicBool::new(false),
-            pending: SharedRegistryLock::new(VecDeque::new()),
-            interrupts: SharedRegistryLock::new(VecDeque::new()),
+            pending: IrqSafeSpinLock::new(TcbDeque::new()),
+            interrupts: IrqSafeSpinLock::new(TcbDeque::new()),
             no_interrupt: AtomicBool::new(false),
             request_wait: narf_lib::readiness::WaitQueue::new(),
-            background_deferred: SharedRegistryLock::new(VecDeque::new()),
-            background_active: SharedRegistryLock::new(BTreeMap::new()),
-            replies: SharedRegistryLock::new(BTreeMap::new()),
-            delivered: SharedRegistryLock::new(BTreeMap::new()),
-            poll_requests: SharedRegistryLock::new(BTreeMap::new()),
-            poll_handles: SharedRegistryLock::new(BTreeMap::new()),
+            background_deferred: IrqSafeSpinLock::new(TcbDeque::new()),
+            background_active: IrqSafeSpinLock::new(TcbMap::new()),
+            replies: IrqSafeSpinLock::new(TcbMap::new()),
+            delivered: IrqSafeSpinLock::new(TcbMap::new()),
+            poll_requests: IrqSafeSpinLock::new(TcbMap::new()),
+            poll_handles: IrqSafeSpinLock::new(TcbMap::new()),
             next_unique: AtomicU64::new(FUSE_REQ_ID_STEP),
             connected: core::sync::atomic::AtomicBool::new(true),
             destroyed: AtomicBool::new(false),
@@ -1203,7 +1204,7 @@ impl FuseConnection {
             daemon_endpoints: AtomicUsize::new(1),
             installed: AtomicBool::new(false),
             mounts: AtomicUsize::new(0),
-            last_writes: SharedRegistryLock::new(LastWrites::default()),
+            last_writes: IrqSafeSpinLock::new(LastWrites::default()),
             initialized: core::sync::atomic::AtomicBool::new(false),
             init_pending: AtomicBool::new(false),
             init_failed: AtomicBool::new(false),
@@ -1231,11 +1232,11 @@ impl FuseConnection {
             no_create: AtomicBool::new(false),
             no_tmpfile: AtomicBool::new(false),
             next_backing_id: AtomicU32::new(1),
-            backing_files: SharedRegistryLock::new(BTreeMap::new()),
+            backing_files: IrqSafeSpinLock::new(TcbMap::new()),
             max_stack_depth: AtomicU32::new(STACK_DEPTH_UNDECIDED),
             attr_version: AtomicU64::new(1),
             names_version: AtomicU64::new(0),
-            inodes: SharedRegistryLock::new(BTreeMap::new()),
+            inodes: IrqSafeSpinLock::new(TcbMap::new()),
             entries,
             dev: crate::inode_id::LazyAnonDev::new(),
             page_cache: OnceLock::new(),
@@ -1286,19 +1287,19 @@ impl FuseConnection {
                         generation: entry.generation,
                         format,
                         // `fuse_init_inode`: from here on it may be its own size.
-                        known: SharedRegistryLock::new(KnownAttr {
+                        known: IrqSafeSpinLock::new(KnownAttr {
                             attr: checked_times(entry.attr),
                             ..Default::default()
                         }),
                         bad: AtomicBool::new(false),
                         unlinkable: AtomicBool::new(false),
-                        io: SharedRegistryLock::new(IoUse::default()),
-                        changes: narf_lib::mutex::SharedMutex::new(()),
+                        io: IrqSafeSpinLock::new(IoUse::default()),
+                        changes: narf_lib::mutex::Mutex::new(()),
                         io_wait: narf_lib::readiness::WaitQueue::new(),
                         pages: OnceLock::new(),
                         weak: weak.clone(),
-                        writers: SharedRegistryLock::new(Vec::new()),
-                        page_writes: SharedRegistryLock::new(PageWrites::default()),
+                        writers: IrqSafeSpinLock::new(TcbVec::new()),
+                        page_writes: IrqSafeSpinLock::new(PageWrites::default()),
                         page_wait: narf_lib::readiness::WaitQueue::new(),
                         dir: DirState::default(),
                     });
@@ -1793,7 +1794,7 @@ impl FuseConnection {
                 break;
             };
             active.insert(wire_unique(&request), background);
-            pending.push_back(request);
+            pending.push_back(request.into_iter().collect());
             promoted = true;
         }
         drop(pending);
@@ -1807,7 +1808,7 @@ impl FuseConnection {
     /// `fuse_dev_queue_req`: append one request for the daemon, then wake
     /// the daemon's `/dev/fuse` waiters (`wake_up(&fiq->waitq)`).
     fn queue_request(&self, request: Vec<u8>) {
-        self.pending.lock().push_back(request);
+        self.pending.lock().push_back(request.into_iter().collect());
         self.request_wait.wake(POLL_IN);
     }
 
@@ -1838,14 +1839,17 @@ impl FuseConnection {
     fn remove_pending(&self, unique: u64) -> bool {
         let mut pending = self.pending.lock();
         // The server chose the number of a FUSE_NOTIFY_REPLY.
-        let this = |request: &Vec<u8>| {
+        let this = |request: &TcbVec<u8>| {
             pod_from_bytes::<FuseInHeader>(request).is_some_and(|header| {
                 request_of(header.unique) == unique
                     && header.opcode != FuseOpcode::NotifyReply as u32
             })
         };
         match pending.iter().position(this) {
-            Some(at) => pending.remove(at).is_some(),
+            Some(_at) => {
+                pending.retain(|request| !this(request));
+                true
+            }
             None => false,
         }
     }
@@ -1858,7 +1862,7 @@ impl FuseConnection {
         }
         {
             let mut interrupts = self.interrupts.lock();
-            if interrupts.contains(&unique) {
+            if interrupts.iter().any(|&other| other == unique) {
                 return;
             }
             interrupts.push_back(unique);
@@ -1877,7 +1881,7 @@ impl FuseConnection {
     }
 
     fn interrupt_delivered(&self, unique: u64) {
-        let known_by = |message: &Vec<u8>| wire_unique(message);
+        let known_by = |message: &TcbVec<u8>| wire_unique(message);
         let Some(wire) = self.delivered.lock().get(&unique).map(known_by) else {
             return;
         };
@@ -1907,7 +1911,9 @@ impl FuseConnection {
             return;
         }
         let request = request_of(header.unique);
-        self.delivered.lock().insert(request, message);
+        self.delivered
+            .lock()
+            .insert(request, message.into_iter().collect());
         let interrupted = |slot: &FuseReplySlot| slot.interrupted;
         let told = self.replies.lock().get(&request).map(interrupted);
         if told == Some(true) {
@@ -1959,7 +1965,7 @@ impl FuseConnection {
                 self.notify_replies
                     .fetch_sub(front.len(), Ordering::Relaxed);
             }
-            let request = pending.pop_front();
+            let request = pending.pop_front().map(|r| r.as_slice().to_vec());
             if fits {
                 return Ok(request);
             }
@@ -1974,15 +1980,16 @@ impl FuseConnection {
         let max_entries =
             ((max_len - fixed) / core::mem::size_of::<FuseForgetOne>()).min(MAX_FORGETS);
         let mut entries = Vec::new();
-        let mut index = 0;
-        while index < pending.len() && entries.len() < max_entries {
-            let request = &pending[index];
+        let mut taken = Vec::new();
+        for index in 0..pending.len() {
+            if entries.len() >= max_entries {
+                break;
+            }
+            let request = pending.get(index).expect("index in queue");
             let Some(candidate) = pod_from_bytes::<FuseInHeader>(request) else {
-                index += 1;
                 continue;
             };
             if candidate.opcode != FuseOpcode::Forget as u32 {
-                index += 1;
                 continue;
             }
             let body_offset = core::mem::size_of::<FuseInHeader>();
@@ -1992,7 +1999,15 @@ impl FuseConnection {
                 nodeid: candidate.nodeid,
                 nlookup: forget.nlookup,
             });
-            pending.remove(index);
+            taken.push(index);
+        }
+        if !taken.is_empty() {
+            let mut index = 0;
+            pending.retain(|_| {
+                let keep = !taken.contains(&index);
+                index += 1;
+                keep
+            });
         }
         if entries.is_empty() {
             return Err(FsError::InvalidData);
@@ -2109,7 +2124,7 @@ impl FuseConnection {
             }
             self.notify_replies
                 .store(queued + request.len(), Ordering::Relaxed);
-            pending.push_back(request);
+            pending.push_back(request.into_iter().collect());
         }
         self.request_wait.wake(POLL_IN);
         Ok(())
@@ -2153,7 +2168,7 @@ impl FuseConnection {
         // request that is to be read again is to none.
         let request = request_of(hdr.unique);
         let known_by = hdr.unique & !FUSE_INT_REQ_BIT;
-        let names = |message: &Vec<u8>| wire_unique(message) == known_by;
+        let names = |message: &TcbVec<u8>| wire_unique(message) == known_by;
         if !self.is_connected() || !self.delivered.lock().get(&request).is_some_and(names) {
             return Err(FsError::NotFound);
         }
@@ -3098,7 +3113,7 @@ pub struct FuseFile {
     conn: Arc<FuseConnection>,
     inode: Arc<FuseInode>,
     /// The open file, or what the kernel opened for itself on the first use.
-    handle: SharedRegistryLock<Option<Arc<FuseHandle>>>,
+    handle: IrqSafeSpinLock<Option<Arc<FuseHandle>>>,
     poll_kh: u64,
     poll_registered: Arc<AtomicBool>,
     readiness: Arc<AtomicU32>,
@@ -3119,7 +3134,7 @@ impl FuseFile {
             conn: Arc::clone(&inode.conn),
             poll_kh: inode.conn.alloc_unique(),
             inode,
-            handle: SharedRegistryLock::new(handle),
+            handle: IrqSafeSpinLock::new(handle),
             poll_registered: Arc::new(AtomicBool::new(false)),
             readiness: Arc::new(AtomicU32::new(POLL_IN | POLL_OUT)),
         }

@@ -197,11 +197,17 @@ pub enum FanRuntimeError {
 // ── Registry ───────────────────────────────────────────────────────
 
 use alloc::sync::Arc;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// Globally-registered fans. Power / thermal subsystems iterate
-/// this list to find every fan on the system.
-static FANS: SharedRegistryLock<Vec<Arc<dyn Fan>>> = SharedRegistryLock::new(Vec::new());
+/// this list to find every fan on the system. Arena-backed
+/// buffer: a fan registers from its chip driver's probe
+/// (possibly inside a domain) and thermal reads it from FRAME;
+/// the buffer must not key to the registering domain. The
+/// `Arc<dyn Fan>` payload stays caller-allocated — a trait
+/// object cannot unsize into `TcbArc`.
+static FANS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<dyn Fan>>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a `Fan` implementation against the global registry.
 /// Idempotent on `name` — re-registering replaces the prior entry.
@@ -218,7 +224,7 @@ pub fn register_fan(fan: Arc<dyn Fan>) {
 /// Iterate all registered fans (snapshot — safe to call status
 /// on each without holding the registry lock).
 pub fn registered_fans() -> Vec<Arc<dyn Fan>> {
-    FANS.lock().clone()
+    FANS.lock().iter().cloned().collect()
 }
 
 /// Number of registered fans (debug / status helper).

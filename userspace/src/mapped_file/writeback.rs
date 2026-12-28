@@ -2551,7 +2551,7 @@ fn writeback_interval_ms() -> u64 {
 /// flusher was kicked during the pass — while anybody can still dirty a
 /// page or pages wait.
 fn wb_workfn(_: narf_scheduler::workqueue::WorkRef) -> narf_scheduler::workqueue::WorkFuture {
-    alloc::boxed::Box::pin(async {
+    narf_scheduler::workqueue::work_future(async {
         // Kicks before this pass are served by it.
         KICKED.store(false, Ordering::Release);
         background_pass().await;

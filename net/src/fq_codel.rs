@@ -26,8 +26,8 @@
 //! selector/mask) is not implemented and is refused by the `tc`
 //! surface rather than accepted and ignored.
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use narf_net_aqm::{Action, BufferbloatPolicy, CodelParams, CodelState, HeadSample, Policy};
 
@@ -135,7 +135,7 @@ enum List {
 
 #[derive(Debug)]
 struct Flow<T> {
-    queue: VecDeque<Queued<T>>,
+    queue: TcbDeque<Queued<T>>,
     backlog: u32,
     deficit: i32,
     codel: CodelState,
@@ -145,7 +145,7 @@ struct Flow<T> {
 impl<T> Default for Flow<T> {
     fn default() -> Self {
         Self {
-            queue: VecDeque::new(),
+            queue: TcbDeque::new(),
             backlog: 0,
             deficit: 0,
             codel: CodelState::default(),
@@ -167,9 +167,9 @@ struct Current {
 #[derive(Debug)]
 pub struct FqCodelQueue<T> {
     params: FqCodelParams,
-    flows: Vec<Flow<T>>,
-    new_flows: VecDeque<usize>,
-    old_flows: VecDeque<usize>,
+    flows: TcbVec<Flow<T>>,
+    new_flows: TcbDeque<usize>,
+    old_flows: TcbDeque<usize>,
     current: Option<Current>,
     qlen: u32,
     backlog: u32,
@@ -200,8 +200,8 @@ impl<T> FqCodelQueue<T> {
         Self {
             params,
             flows,
-            new_flows: VecDeque::new(),
-            old_flows: VecDeque::new(),
+            new_flows: TcbDeque::new(),
+            old_flows: TcbDeque::new(),
             current: None,
             qlen: 0,
             backlog: 0,
@@ -346,9 +346,13 @@ impl<T> FqCodelQueue<T> {
                 }
                 Action::MarkOrDrop => {
                     let marked = {
+                        // No `front_mut` on the arena deque: pop,
+                        // mark, and put the head back at the head.
                         let flow = &mut self.flows[cur.flow];
-                        let head = flow.queue.front_mut().expect("head checked");
-                        mark(&mut head.pkt)
+                        let mut head = flow.queue.pop_front().expect("head checked");
+                        let marked = mark(&mut head.pkt);
+                        flow.queue.push_front(head);
+                        marked
                     };
                     let head = self.pop_head(cur.flow).expect("head checked");
                     if marked {
@@ -381,7 +385,9 @@ impl<T> FqCodelQueue<T> {
     pub fn take_all(&mut self) -> Vec<T> {
         let mut out = Vec::with_capacity(self.qlen as usize);
         for flow in &mut self.flows {
-            out.extend(flow.queue.drain(..).map(|q| q.pkt));
+            while let Some(q) = flow.queue.pop_front() {
+                out.push(q.pkt);
+            }
             *flow = Flow::default();
         }
         self.new_flows.clear();

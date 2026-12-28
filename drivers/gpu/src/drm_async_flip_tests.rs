@@ -76,7 +76,7 @@ fn navi22_card(async_page_flip: bool) -> (Card, Fbs) {
         connector_type_id: 1,
         status: ConnectorStatus::Connected,
         encoder_id: Some(21),
-        modes: alloc::vec![crate::Mode::FHD_60],
+        modes: [crate::Mode::FHD_60].into_iter().collect(),
     });
     card.native_atomic = true;
     card.async_page_flip = async_page_flip;

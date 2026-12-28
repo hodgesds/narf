@@ -2212,13 +2212,13 @@ type AddrLabel = ([u8; 16], u8, u32);
 
 /// The address-label tables (`ip6addrlbl_table` of each namespace),
 /// keyed by namespace id.
-type AddrLabelTables = alloc::collections::BTreeMap<u64, Vec<AddrLabel>>;
+type AddrLabelTables = crate::tcb_map::TcbMap<u64, narf_lib::tcb_arena::TcbVec<AddrLabel>>;
 
-static ADDRLABELS: narf_lib::sync::SharedRegistryLock<AddrLabelTables> =
-    narf_lib::sync::SharedRegistryLock::new(alloc::collections::BTreeMap::new());
+static ADDRLABELS: narf_lib::sync::IrqSafeSpinLock<AddrLabelTables> =
+    narf_lib::sync::IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
 /// Linux's default label table (`ip6addrlbl_init_table`).
-fn addrlabel_defaults() -> Vec<AddrLabel> {
+fn addrlabel_defaults() -> narf_lib::tcb_arena::TcbVec<AddrLabel> {
     let of = |bytes: &[u8], prefixlen: u8, label: u32| {
         let mut prefix = [0u8; 16];
         prefix[..bytes.len()].copy_from_slice(bytes);
@@ -2236,6 +2236,7 @@ fn addrlabel_defaults() -> Vec<AddrLabel> {
         of(&[], 96, 3), // ::/96
         of(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 128, 0),
     ]
+    .into()
 }
 
 /// The address-label table of a namespace, seeded with the defaults
@@ -2246,6 +2247,7 @@ fn addrlabel_table(net_ns_id: u64) -> Vec<AddrLabel> {
         .entry(net_ns_id)
         .or_insert_with(addrlabel_defaults)
         .clone()
+        .into()
 }
 
 /// `ip6addrlbl_add` / `ip6addrlbl_del`: one entry of the table.

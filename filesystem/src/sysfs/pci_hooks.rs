@@ -13,9 +13,9 @@
 //! after a populate is run once for every function already published.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{get_root, pci_host_name, pci_slot_name, Kobject};
 
@@ -23,7 +23,7 @@ use super::{get_root, pci_host_name, pci_slot_name, Kobject};
 /// populate calls it again.
 pub type PciFunctionHook = fn(&Arc<Kobject>, narf_bus::BusDevice);
 
-static HOOKS: SharedRegistryLock<Vec<PciFunctionHook>> = SharedRegistryLock::new(Vec::new());
+static HOOKS: IrqSafeSpinLock<TcbVec<PciFunctionHook>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Install `hook` (once; a second install of the same function is a
 /// no-op) and run it for every PCI function already in sysfs.

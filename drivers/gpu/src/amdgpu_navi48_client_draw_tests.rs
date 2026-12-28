@@ -61,7 +61,7 @@ struct Model {
     issued: AtomicU32,
     stopped: AtomicBool,
     interrupts: Arc<AtomicU32>,
-    first: SharedRegistryLock<Option<Arc<gem::GemPlacement>>>,
+    first: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<gem::GemPlacement>>>,
 }
 impl Model {
     fn fault(&self) -> Fault {
@@ -92,7 +92,7 @@ impl Submitter for Model {
         &'a self,
         space: &'a vm::VmState,
         submission: &'a Submission,
-        _: &'a Arc<amdgpu_ctx::Health>,
+        _: &'a narf_lib::tcb_arena::TcbArc<amdgpu_ctx::Health>,
         _: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
@@ -329,7 +329,7 @@ fn model(owned: &Owned) -> Arc<Model> {
         issued: AtomicU32::new(0),
         stopped: AtomicBool::new(false),
         interrupts: Arc::new(AtomicU32::new(0)),
-        first: SharedRegistryLock::new(None),
+        first: IrqSafeSpinLock::new(None),
     })
 }
 fn run(owned: &Owned, m: &Model, fault: Fault) -> Result<Proof, FsError> {
@@ -401,7 +401,7 @@ fn native_draw_refuses_fence_only_output_uncertainty_and_unready_queue() -> Test
     }
     m.fault.store(Fault::Pending as u8, Ordering::Release);
     m.first.lock().take();
-    let before = Arc::strong_count(&owned.clients[0].objects[1]);
+    let before = narf_lib::tcb_arena::TcbArc::strong_count(&owned.clients[0].objects[1]);
     let mut events = Events {
         count: m.interrupts.clone(),
         fault: Fault::Pending,
@@ -410,7 +410,7 @@ fn native_draw_refuses_fence_only_output_uncertainty_and_unready_queue() -> Test
     let mut cx = Context::from_waker(core::task::Waker::noop());
     assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
     drop(future);
-    assert!(Arc::strong_count(&owned.clients[0].objects[1]) >= before);
+    assert!(narf_lib::tcb_arena::TcbArc::strong_count(&owned.clients[0].objects[1]) >= before);
     assert!(!m.retired(u64::from(m.issued.load(Ordering::Acquire))));
     // An API error/cancel never pretends to free memory. The independent
     // modeled hardware stop is required before actual VM/CS retirement.

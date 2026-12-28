@@ -26,7 +26,7 @@ struct Fixture {
     mode: ModeState,
     // Drop BO ownership before the BAR bytes they can still access.
     gem: GemState,
-    objects: narf_lib::sync::SharedRegistryLock<Vec<Arc<GemObject>>>,
+    objects: narf_lib::sync::IrqSafeSpinLock<Vec<narf_lib::tcb_arena::TcbArc<GemObject>>>,
     _bar: Vec<u8>,
 }
 impl Fixture {
@@ -82,11 +82,11 @@ impl Fixture {
             index,
             mode,
             gem: GemState::for_card(index),
-            objects: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
+            objects: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
             _bar: bar,
         })
     }
-    fn object(&self) -> Result<Arc<GemObject>, FsError> {
+    fn object(&self) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
         let mut req = [0u8; 32];
         req[..8].copy_from_slice(&PAGE.to_le_bytes());
         req[8..16].copy_from_slice(&PAGE.to_le_bytes());
@@ -109,7 +109,12 @@ impl Fixture {
         self.objects.lock().push(object.clone());
         Ok(object)
     }
-    fn fb(&self, object: Arc<GemObject>, owner: u64, cursor: bool) -> Result<u32, FsError> {
+    fn fb(
+        &self,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        owner: u64,
+        cursor: bool,
+    ) -> Result<u32, FsError> {
         let cmd = crate::amdgpu_dm_modifiers::FbCmd {
             width: 64,
             height: 12,
@@ -156,10 +161,14 @@ fn atomic(objects: &[u32], counts: &[u32], props: &[u32], values: &[u64]) -> Req
         values: values.to_vec(),
     })
 }
-fn one_target(request: &Request, card: &Card, object: &Arc<GemObject>) -> bool {
+fn one_target(
+    request: &Request,
+    card: &Card,
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+) -> bool {
     request.targets(card).is_ok_and(|targets| {
         let objects = targets.objects();
-        objects.len() == 1 && Arc::ptr_eq(&objects[0], object)
+        objects.len() == 1 && narf_lib::tcb_arena::TcbArc::ptr_eq(&objects[0], object)
     })
 }
 
@@ -633,7 +642,7 @@ fn kms_commit_of_resident_buffers_does_not_wait_for_a_reset() -> TestResult {
             &'a self,
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
-            _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
             _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async { Err(FsError::Canceled) })
@@ -1175,7 +1184,12 @@ fn kms_allocation_and_lookup_observe_pm_placement_exclusion() -> TestResult {
     }
     // Lookup used to promote directly, bypassing PM's guard despite a
     // completely free heap. First native handle belongs to this BO.
-    if f.gem.object(1).as_ref().is_none_or(|o| !Arc::ptr_eq(o, &a)) || !a.system() {
+    if f.gem
+        .object(1)
+        .as_ref()
+        .is_none_or(|o| !narf_lib::tcb_arena::TcbArc::ptr_eq(o, &a))
+        || !a.system()
+    {
         return TestResult::Fail("lookup promoted after the PM eviction snapshot");
     }
     let mut bytes = [0u8; 32];

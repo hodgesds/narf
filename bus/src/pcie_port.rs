@@ -154,7 +154,8 @@ pub struct WiredPort {
     pub device_id: crate::device::DeviceId,
 }
 
-static WIRED: IrqSafeSpinLock<Vec<WiredPort>> = IrqSafeSpinLock::new(Vec::new());
+static WIRED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<WiredPort>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Ports that lost at least one service because the root's `_OSC`
 /// left it with firmware or `pcie_ports=compat` turned it off.
@@ -163,7 +164,7 @@ pub static PORT_SERVICES_WITHHELD_COUNT: core::sync::atomic::AtomicU64 =
 
 /// Ports wired so far (diagnostic / fixture surface).
 pub fn wired_ports() -> Vec<WiredPort> {
-    WIRED.lock().clone()
+    WIRED.lock().iter().cloned().collect()
 }
 
 /// DPC recovery outcomes driven from `port_isr` (#1845), by result.

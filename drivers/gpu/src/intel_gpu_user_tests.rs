@@ -19,7 +19,7 @@ use core::{
     task::{Context, Waker},
 };
 use narf_filesystem::{FsError, FsFuture};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 mod vm_dump {
     include!("intel_gpu_vm_dump_hw_tests.rs");
@@ -157,7 +157,7 @@ fn smoke_userspace_cache_rollback_and_reset_ownership() -> TestResult {
         let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
         prime(&mut gt, &w, 0xdfc);
         let context = UserContext::new();
-        let weak_context = Arc::downgrade(&context);
+        let weak_context = narf_lib::tcb_arena::TcbArc::downgrade(&context);
         let baseline = arena.live_allocations();
         let (batch, _) = PpgttProbeResult::prepare(platform).unwrap();
         w.0.borrow_mut().fail_sync = true;
@@ -216,19 +216,19 @@ kernel_test_in!(
 
 #[derive(Debug)]
 struct Reply {
-    result: SharedRegistryLock<Option<Result<Arc<CompletionFence>, FsError>>>,
-    waker: SharedRegistryLock<Option<Waker>>,
+    result: IrqSafeSpinLock<Option<Result<narf_lib::tcb_arena::TcbArc<CompletionFence>, FsError>>>,
+    waker: IrqSafeSpinLock<Option<Waker>>,
 }
 #[derive(Debug)]
 struct Pending {
-    context: Arc<UserContext>,
+    context: narf_lib::tcb_arena::TcbArc<UserContext>,
     batch: UserBatch,
     reply: Arc<Reply>,
 }
 #[derive(Debug)]
 struct Mailbox {
-    status: SharedRegistryLock<Option<UserStatus>>,
-    pending: SharedRegistryLock<Vec<Pending>>,
+    status: IrqSafeSpinLock<Option<UserStatus>>,
+    pending: IrqSafeSpinLock<Vec<Pending>>,
 }
 impl UserBackend for Mailbox {
     fn status(&self) -> Option<UserStatus> {
@@ -236,13 +236,13 @@ impl UserBackend for Mailbox {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             let reply = Arc::new(Reply {
-                result: SharedRegistryLock::new(None),
-                waker: SharedRegistryLock::new(None),
+                result: IrqSafeSpinLock::new(None),
+                waker: IrqSafeSpinLock::new(None),
             });
             self.pending.lock().push(Pending {
                 context,
@@ -286,7 +286,10 @@ impl Mailbox {
         &self,
         gt: &mut GuCGt<M, A>,
         now: u64,
-    ) -> (Arc<UserContext>, Arc<CompletionFence>) {
+    ) -> (
+        narf_lib::tcb_arena::TcbArc<UserContext>,
+        narf_lib::tcb_arena::TcbArc<CompletionFence>,
+    ) {
         let pending = self
             .pending
             .lock()
@@ -371,13 +374,13 @@ fn smoke_userspace_execbuffer_ioctl_order_close_and_completion() -> TestResult {
     let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
     prime(&mut gt, &w, 0xdfc);
     let backend = Arc::new(Mailbox {
-        status: SharedRegistryLock::new(Some(UserStatus {
+        status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: SharedRegistryLock::new(Vec::new()),
+        pending: IrqSafeSpinLock::new(Vec::new()),
     });
     let card = Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
         alloc::string::String::new(),
@@ -564,13 +567,13 @@ fn smoke_userspace_i915_copy_engine_legacy_ring_and_engine_map() -> TestResult {
     let (w, arena, mut gt) = hardware_model(platform, 0x130044);
     prime(&mut gt, &w, 0x130044);
     let backend = Arc::new(Mailbox {
-        status: SharedRegistryLock::new(Some(UserStatus {
+        status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: SharedRegistryLock::new(Vec::new()),
+        pending: IrqSafeSpinLock::new(Vec::new()),
     });
     let card = Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
         alloc::string::String::new(),
@@ -636,7 +639,7 @@ fn smoke_userspace_i915_copy_engine_legacy_ring_and_engine_map() -> TestResult {
     assert_eq!(u32_at(&user.load(512, 4), 0), 0x4e415246);
     let (render, fence) = submit(abi::EXEC_RENDER, 0, &mut gt, 200);
     assert_eq!(render.engine(), Engine::Rcs0);
-    assert!(!Arc::ptr_eq(&render, &context));
+    assert!(!narf_lib::tcb_arena::TcbArc::ptr_eq(&render, &context));
     run(&mut gt, &fence, 201);
     for ring in [2, 4, 5, 0x3f] {
         assert_eq!(
@@ -861,13 +864,13 @@ fn smoke_userspace_primary_render_nodes_and_context_namespaces() -> TestResult {
     let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
     prime(&mut gt, &w, 0xdfc);
     let backend = Arc::new(Mailbox {
-        status: SharedRegistryLock::new(Some(UserStatus {
+        status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: SharedRegistryLock::new(Vec::new()),
+        pending: IrqSafeSpinLock::new(Vec::new()),
     });
     let card = Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
         alloc::string::String::new(),
@@ -912,7 +915,7 @@ fn smoke_userspace_primary_render_nodes_and_context_namespaces() -> TestResult {
             assert_eq!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(0)));
             submitted
         };
-        let weak = Arc::downgrade(&context);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&context);
         contexts.push(context);
         let mut destroy = [0; 8];
         put32(&mut destroy, 0, id);
@@ -932,7 +935,10 @@ fn smoke_userspace_primary_render_nodes_and_context_namespaces() -> TestResult {
             0x11110000 + iteration as u32,
         );
     }
-    assert!(!Arc::ptr_eq(&contexts[0], &contexts[1]));
+    assert!(!narf_lib::tcb_arena::TcbArc::ptr_eq(
+        &contexts[0],
+        &contexts[1]
+    ));
     *backend.status.lock() = None;
     hardware_stop(&mut gt, &w, 0xdfc);
     drop(gt);
@@ -1327,14 +1333,8 @@ fn smoke_userspace_priority_update_follows_guc_context_set_prio() -> TestResult 
     ready(&mut gt, 345);
     context.set_i915_priority(1023);
     let late = context.queue_request();
-    let (full, updates) = drive_policies(
-        &mut gt,
-        &w,
-        &mut registered,
-        346..400,
-        false,
-        Some(&fence),
-    );
+    let (full, updates) =
+        drive_policies(&mut gt, &w, &mut registered, 346..400, false, Some(&fence));
     assert!(full.is_empty() && updates.is_empty());
     assert_eq!(fence.result(), Some(Ok(())));
     assert!(!context.busy());
@@ -1678,13 +1678,13 @@ fn smoke_userspace_i915_copy1_query_map_and_execution() -> TestResult {
     let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
     prime(&mut gt, &w, 0xdfc);
     let backend = Arc::new(Mailbox {
-        status: SharedRegistryLock::new(Some(UserStatus {
+        status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        pending: SharedRegistryLock::new(Vec::new()),
+        pending: IrqSafeSpinLock::new(Vec::new()),
     });
     let info = DeviceInfo {
         device_id: 0xe20b,

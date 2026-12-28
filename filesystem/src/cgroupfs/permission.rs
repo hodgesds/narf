@@ -13,7 +13,7 @@
 
 use alloc::sync::Arc;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{caller_pid, cgroup_namespace_of, root_flags, Cgroup, CgroupNamespace, CoreFile};
 use crate::FsError;
@@ -32,8 +32,7 @@ pub trait Credential: Send + Sync {
 /// `current_cred()`.
 pub type CurrentCredHook = fn() -> Arc<dyn Credential>;
 
-static CURRENT_CRED_HOOK: SharedRegistryLock<Option<CurrentCredHook>> =
-    SharedRegistryLock::new(None);
+static CURRENT_CRED_HOOK: IrqSafeSpinLock<Option<CurrentCredHook>> = IrqSafeSpinLock::new(None);
 
 /// Install [`CurrentCredHook`]. Until then only the kernel itself is there to
 /// move tasks.

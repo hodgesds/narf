@@ -12,7 +12,6 @@
 //! syscall dispatcher in `narf-userspace` calls them with the
 //! caller's arguments already extracted from the trap frame.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::loader::{self, LoadError, Module};
@@ -29,7 +28,9 @@ use crate::registry;
 /// `bytes` must be a valid slice for `len` bytes. Caller checks the
 /// user pointer first (this function is the kernel-side wrapper, not
 /// the syscall trap directly).
-pub fn sys_init_module(bytes: &[u8]) -> Result<Arc<Module>, ModuleSyscallError> {
+pub fn sys_init_module(
+    bytes: &[u8],
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, ModuleSyscallError> {
     sys_init_module_with_params(bytes, "")
 }
 
@@ -42,7 +43,7 @@ pub fn sys_init_module(bytes: &[u8]) -> Result<Arc<Module>, ModuleSyscallError> 
 pub fn sys_init_module_with_params(
     bytes: &[u8],
     params: &str,
-) -> Result<Arc<Module>, ModuleSyscallError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, ModuleSyscallError> {
     // One load or unload at a time, whole (Linux `module_mutex`):
     // relocation, the registry claim, init and the failure unwind
     // must not interleave with another load resolving against a
@@ -236,7 +237,9 @@ fn drop_dependency_refs(module: &Module) {
 /// the image from a file descriptor. NARF surfaces this as a thin
 /// wrapper that asks the FS layer for the bytes; once read, the
 /// load path is identical to `sys_init_module`.
-pub fn sys_finit_module(bytes: &[u8]) -> Result<Arc<Module>, ModuleSyscallError> {
+pub fn sys_finit_module(
+    bytes: &[u8],
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, ModuleSyscallError> {
     sys_init_module(bytes)
 }
 
@@ -245,7 +248,7 @@ pub fn sys_finit_module(bytes: &[u8]) -> Result<Arc<Module>, ModuleSyscallError>
 pub fn sys_finit_module_with_params(
     bytes: &[u8],
     params: &str,
-) -> Result<Arc<Module>, ModuleSyscallError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, ModuleSyscallError> {
     sys_init_module_with_params(bytes, params)
 }
 
@@ -271,7 +274,7 @@ pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
     let _lifecycle = loader::claim_lifecycle();
     let module = registry::lookup(name).ok_or(ModuleSyscallError::NotFound)?;
 
-    // SAFETY: registry::lookup gave us an Arc<Module> that owns its
+    // SAFETY: registry::lookup gave us an TcbArc<Module> that owns its
     // placements; we hold it until invoke_exit returns, after which
     // registry::remove drops the registry's reference.
     unsafe { loader::invoke_exit(&module) }.map_err(ModuleSyscallError::ExitFailed)?;
@@ -316,7 +319,7 @@ pub fn sys_delete_module(name: &str) -> Result<(), ModuleSyscallError> {
     registry::remove(name);
 
     // Drop /sys/module/<name>/ with the module. Its attribute closures
-    // hold Arc<Module> clones, so leaving it would keep a dead module
+    // hold TcbArc<Module> clones, so leaving it would keep a dead module
     // alive and a reload would inherit the previous load's tree.
     crate::sysfs_module::remove_module(name);
 

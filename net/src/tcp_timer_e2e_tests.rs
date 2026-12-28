@@ -58,7 +58,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::arp_cache;
 use crate::iface;
@@ -82,7 +82,7 @@ use crate::tcp::state_machine::{Shutdown, TcpState};
 // Mirrors the TX_CAPTURE pattern from e2e_tests.rs. Each test calls
 // `timer_drain_captured()` to snapshot + clear the queue.
 
-static TIMER_TX_CAPTURE: SharedRegistryLock<Vec<Vec<u8>>> = SharedRegistryLock::new(Vec::new());
+static TIMER_TX_CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
 fn timer_capture_send(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TIMER_TX_CAPTURE.lock().push(frame.to_vec());

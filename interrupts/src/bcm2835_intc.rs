@@ -37,7 +37,6 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use narf_firmware_fdt as fdt;
 
 /// Compatibles this driver claims (`IRQCHIP_DECLARE` rows).
@@ -195,7 +194,10 @@ struct Child {
 #[derive(Debug)]
 struct State {
     va: u64,
-    children: Vec<Child>,
+    /// Arena-backed: child lines are requested from driver
+    /// probe (possibly in a domain) and walked by the chained
+    /// handler in FRAME; the buffer must not key to the probe.
+    children: narf_lib::tcb_arena::TcbVec<Child>,
     /// Bound parent GIC line, when the DT describes one.
     parent: Option<crate::shared_intx::SharedLine>,
 }
@@ -322,7 +324,7 @@ fn probe_dt(blob: &'static [u8]) -> bool {
     };
     let mut state = State {
         va: mapping.va(),
-        children: Vec::new(),
+        children: narf_lib::tcb_arena::TcbVec::new(),
         parent: None,
     };
     // Parent cascade, only when the DT describes it (see module
@@ -343,7 +345,7 @@ fn probe_dt(blob: &'static [u8]) -> bool {
         if let Ok(line) = parent {
             *STATE.lock() = Some(State {
                 va: state.va,
-                children: Vec::new(),
+                children: narf_lib::tcb_arena::TcbVec::new(),
                 parent: None,
             });
             if line

@@ -1057,6 +1057,42 @@ pub fn vec_snapshot_pre_reserved<T: Clone>(
     }
 }
 
+/// [`vec_reserve_outside_lock`] for a TCB-arena registry: the spare
+/// storage is arena-allocated with no lock held, then live elements
+/// move into it under the lock.
+pub fn tcb_vec_reserve_outside_lock<T>(
+    lock: &IrqSafeSpinLock<crate::tcb_arena::TcbVec<T>>,
+    additional: usize,
+) {
+    for _ in 0..4 {
+        let (len, capacity) = {
+            let guard = lock.lock();
+            (guard.len(), guard.capacity())
+        };
+        let want = len.saturating_add(additional);
+        if capacity >= want {
+            return;
+        }
+        let mut spare = crate::tcb_arena::TcbVec::new();
+        if spare
+            .try_reserve_exact(want.max(capacity.saturating_mul(2)).max(4))
+            .is_err()
+        {
+            return;
+        }
+        let old = {
+            let mut guard = lock.lock();
+            if guard.capacity() >= guard.len().saturating_add(additional) {
+                return;
+            }
+            core::mem::replace(&mut *guard, spare)
+        };
+        let mut guard = lock.lock();
+        guard.extend(old);
+        return;
+    }
+}
+
 /// [`vec_reserve_outside_lock`] for a [`SharedRegistryLock`]: the
 /// spare storage is allocated in shared (FRAME-keyed) memory with no
 /// lock held, so the swapped-in buffer stays shared whoever called,

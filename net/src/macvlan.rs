@@ -26,13 +26,14 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -97,10 +98,10 @@ struct Dev {
     uid: DevUid,
     /// The kernel's own name of the device.
     name: Arc<str>,
-    port: Arc<Port>,
+    port: TcbArc<Port>,
 }
 
-static DEVS: SharedRegistryLock<BTreeMap<u64, Dev>> = SharedRegistryLock::new(BTreeMap::new());
+static DEVS: IrqSafeSpinLock<TcbMap<u64, Dev>> = IrqSafeSpinLock::new(TcbMap::new());
 static NR_DEVS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -109,7 +110,7 @@ fn active() -> bool {
 }
 
 /// The cookie, number and port of the macvlan device `name`.
-fn by_name(name: &str) -> Option<(u64, DevUid, Arc<Port>)> {
+fn by_name(name: &str) -> Option<(u64, DevUid, TcbArc<Port>)> {
     if !active() {
         return None;
     }
@@ -118,7 +119,7 @@ fn by_name(name: &str) -> Option<(u64, DevUid, Arc<Port>)> {
     Some((*id, dev.uid, dev.port.clone()))
 }
 
-fn port_of_id(id: u64) -> Option<Arc<Port>> {
+fn port_of_id(id: u64) -> Option<TcbArc<Port>> {
     DEVS.lock().get(&id).map(|dev| dev.port.clone())
 }
 
@@ -290,7 +291,7 @@ fn register(
     req: &LinkReq<'_>,
     data: &Data,
     lower: &NetIfaceSnapshot,
-    port: &Arc<Port>,
+    port: &TcbArc<Port>,
 ) -> Result<String, i32> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mode = data.mode.unwrap_or(MACVLAN_MODE_VEPA);

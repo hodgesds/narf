@@ -27,6 +27,7 @@ use alloc::vec::Vec;
 
 use narf_capabilities::{CapKind, CapType};
 use narf_lib::id::DomainId;
+use narf_lib::tcb_arena::{TcbBox, TcbVec};
 use narf_memory::{PhysAddr, PAGE_SIZE};
 
 use crate::{iommu, IoError};
@@ -44,12 +45,12 @@ pub struct Segment {
 /// `i` holds bytes `i * PAGE_SIZE ..`, the last page possibly partially.
 pub struct PageList {
     // Explicit views for reserved coherent pools outside the RAM direct map.
-    cpu_views: Option<Vec<usize>>,
-    pages: Vec<PhysAddr>,
+    cpu_views: Option<TcbVec<usize>>,
+    pages: TcbVec<PhysAddr>,
     len: usize,
     domain: DomainId,
     /// Per-domain IOMMU mapping: the domain and one IOVA per page.
-    iommu: Option<Box<(Arc<iommu::IommuDomain>, Vec<u64>)>>,
+    iommu: Option<TcbBox<(Arc<iommu::IommuDomain>, TcbVec<u64>)>>,
     /// Terminal teardown failure: never retry already-released IOVAs.
     unmap_error: Option<IoError>,
     /// What keeps the frames allocated, dropped with the list (a bio's page
@@ -86,7 +87,7 @@ impl PageList {
         }
         Ok(Self {
             cpu_views: None,
-            pages,
+            pages: pages.into_iter().collect(),
             len,
             domain,
             iommu: None,
@@ -97,7 +98,7 @@ impl PageList {
 
     pub(crate) fn with_cpu_views(mut self, views: Vec<usize>) -> Self {
         assert_eq!(views.len(), self.pages.len());
-        self.cpu_views = Some(views);
+        self.cpu_views = Some(views.into_iter().collect());
         self
     }
     pub(crate) fn copy_cpu_views_from(mut self, other: &Self) -> Self {
@@ -220,14 +221,15 @@ impl PageList {
         if self.iommu.is_some() {
             return Err(IoError::DomainMismatch);
         }
-        let mut iovas = Vec::with_capacity(self.pages.len());
+        let mut iovas = TcbVec::new();
+        iovas.reserve(self.pages.len());
         for p in &self.pages {
             match domain.map_below(p.raw(), PAGE_SIZE, dir.perms(), dma_mask, pci) {
                 Ok(iova) => iovas.push(iova),
                 Err(e) => {
                     // Retain the partial mapping so teardown can retain the
                     // backing owner if strict invalidation fails.
-                    self.iommu = Some(Box::new((Arc::clone(domain), iovas)));
+                    self.iommu = Some(TcbBox::new((Arc::clone(domain), iovas)));
                     if e == IoError::Timeout {
                         // As for DmaBuffer::map_into, a timed-out map may
                         // have left a cached translation, including when
@@ -238,7 +240,7 @@ impl PageList {
                 }
             }
         }
-        self.iommu = Some(Box::new((Arc::clone(domain), iovas)));
+        self.iommu = Some(TcbBox::new((Arc::clone(domain), iovas)));
         Ok(())
     }
 

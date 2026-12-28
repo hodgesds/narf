@@ -50,7 +50,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::NetIfaceSnapshot;
 use crate::pkt::{
@@ -722,8 +722,8 @@ const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
 /// and flushes on the CPU its RX poller is pinned to. The lock guards a
 /// mid-poll task migration or a nested RX only, and is never held while a
 /// frame is delivered.
-static NODES: [SharedRegistryLock<Gro>; MAX_CPUS] =
-    [const { SharedRegistryLock::new(Gro::new()) }; MAX_CPUS];
+static NODES: [IrqSafeSpinLock<Gro>; MAX_CPUS] =
+    [const { IrqSafeSpinLock::new(Gro::new()) }; MAX_CPUS];
 
 fn cpu() -> usize {
     narf_lib::percpu::current_cpu().min(MAX_CPUS - 1)

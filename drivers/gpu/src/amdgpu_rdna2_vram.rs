@@ -45,7 +45,10 @@ struct Request {
     op: KernelOp,
     done: Arc<Completion>,
     held: Option<Arc<dyn Send + Sync>>,
-    upload: Option<(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
+    upload: Option<(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        u64,
+    )>,
 }
 impl core::fmt::Debug for Request {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -187,7 +190,10 @@ impl Engine {
         self: &Arc<Self>,
         op: KernelOp,
         held: Option<Arc<dyn Send + Sync>>,
-        upload: Option<(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
+        upload: Option<(
+            narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+            u64,
+        )>,
     ) -> Result<Arc<dyn DrmFence>, FsError> {
         if !self.active.load(Ordering::Acquire) {
             return Err(FsError::NoDevice);
@@ -277,8 +283,8 @@ pub(crate) fn clearer() -> Arc<dyn crate::amdgpu_gem::VramClear> {
 /// placement admission throughout.
 async fn readback(
     card: u32,
-    object: &Arc<crate::amdgpu_gem::GemObject>,
-    source: &Arc<crate::amdgpu_gem::GemPlacement>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    source: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
     destination: &mut crate::amdgpu_gem::GemPlacement,
 ) -> Result<(), FsError> {
     let address = source.vram_address().ok_or(FsError::InvalidData)?;
@@ -365,9 +371,9 @@ async fn await_last(binding: &Binding) -> Result<(), FsError> {
 
 async fn upload(
     card: u32,
-    object: &Arc<crate::amdgpu_gem::GemObject>,
-    source: &Arc<crate::amdgpu_gem::GemPlacement>,
-    destination: &Arc<crate::amdgpu_gem::GemPlacement>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    source: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+    destination: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
 ) -> Result<(), FsError> {
     let address = destination.vram_address().ok_or(FsError::InvalidData)?;
     let binding = BINDING
@@ -411,8 +417,8 @@ struct Reader(u32);
 impl crate::amdgpu_gem::VramTransfer for Reader {
     fn read<'a>(
         &'a self,
-        object: Arc<crate::amdgpu_gem::GemObject>,
-        source: Arc<crate::amdgpu_gem::GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
         destination: &'a mut crate::amdgpu_gem::GemPlacement,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
@@ -421,9 +427,9 @@ impl crate::amdgpu_gem::VramTransfer for Reader {
     }
     fn write<'a>(
         &'a self,
-        object: Arc<crate::amdgpu_gem::GemObject>,
-        source: Arc<crate::amdgpu_gem::GemPlacement>,
-        destination: Arc<crate::amdgpu_gem::GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        destination: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
     > {
@@ -486,7 +492,10 @@ pub(crate) fn reader(card: u32) -> Arc<dyn crate::amdgpu_gem::VramTransfer> {
 
 async fn run(
     op: KernelOp,
-    upload: Option<&(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
+    upload: Option<&(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        u64,
+    )>,
 ) -> Result<(), FsError> {
     if !engine().active.load(Ordering::Acquire) {
         return Err(FsError::NoDevice);

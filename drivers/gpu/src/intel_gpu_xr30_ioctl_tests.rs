@@ -108,7 +108,9 @@ fn fixture() -> (MockPlatform, ModeState, queue::Queue, Worker, Cpu, Events) {
         Events::new(SharedRegistryLock::new(Default::default())),
     )
 }
-fn object(wc: bool) -> Result<Arc<crate::intel_gpu_gem::GemObject>, FsError> {
+fn object(
+    wc: bool,
+) -> Result<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>, FsError> {
     let gem = crate::intel_gpu_gem::GemState::new();
     let h = gem.create_placed(
         65536,
@@ -124,7 +126,7 @@ fn object(wc: bool) -> Result<Arc<crate::intel_gpu_gem::GemObject>, FsError> {
 }
 fn fb(
     mode: &ModeState,
-    object: Arc<crate::intel_gpu_gem::GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
     format: u32,
     owner: u64,
 ) -> u32 {
@@ -145,7 +147,7 @@ fn fb(
         )
         .unwrap()
 }
-fn wc_object() -> Option<Arc<crate::intel_gpu_gem::GemObject>> {
+fn wc_object() -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> {
     match object(true) {
         Ok(o) => Some(o),
         Err(FsError::NotImplemented) => {

@@ -668,9 +668,7 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
 fn is_perf_prog_type(prog: &BpfProg) -> bool {
     matches!(
         prog.linux_prog_type(),
-        Some(
-            narf_bpf::prog::BPF_PROG_TYPE_PERF_EVENT | narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT
-        )
+        Some(narf_bpf::prog::BPF_PROG_TYPE_PERF_EVENT | narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT)
     )
 }
 

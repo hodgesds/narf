@@ -81,7 +81,10 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
             // a non-executable file said "executable" (Linux: -EACCES even
             // for root, whose CAP_DAC_OVERRIDE needs some x bit to exist).
             let opened = fd::with_table(task, |t| {
-                Some((t.get(dirfd as u32)?.ops.clone(), t.description(dirfd as u32)))
+                Some((
+                    t.get(dirfd as u32)?.ops.clone(),
+                    t.description(dirfd as u32),
+                ))
             })
             .flatten();
             let Some((file, description)) = opened else {
@@ -288,8 +291,7 @@ fn access_on_mount(
 ) {
     use narf_filesystem::sb_flags;
     let writes = mode & ACCESS_W_OK != 0 && stored && narf_filesystem::any_restricted_mounts();
-    if writes
-        && current_fs_arc_at(path).is_some_and(|fs| sb_flags::of(&fs) & sb_flags::RDONLY != 0)
+    if writes && current_fs_arc_at(path).is_some_and(|fs| sb_flags::of(&fs) & sb_flags::RDONLY != 0)
     {
         ctx.set_return(errno_ret(EROFS));
         return;

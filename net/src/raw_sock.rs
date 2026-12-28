@@ -38,9 +38,10 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::cbpf;
 use crate::iface::NetIfaceSnapshot;
@@ -351,7 +352,7 @@ pub struct PacketSock {
     pub net_ns_id: u64,
     /// `sock->type`: `SOCK_RAW`, `SOCK_DGRAM` or `SOCK_PACKET`.
     pub sock_type: u32,
-    inner: SharedRegistryLock<Inner>,
+    inner: IrqSafeSpinLock<Inner>,
     /// `po->tp_drops`.
     tp_drops: AtomicU32,
     /// POLL_IN while the queue is non-empty, POLL_OUT always (a packet
@@ -363,7 +364,7 @@ pub struct PacketSock {
 }
 
 /// `net->packet.sklist`: every live packet socket.
-static SKLIST: SharedRegistryLock<Vec<Arc<PacketSock>>> = SharedRegistryLock::new(Vec::new());
+static SKLIST: IrqSafeSpinLock<TcbVec<Arc<PacketSock>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Number of sockets with a registered hook; lets the per-frame paths skip
 /// all work when nobody is listening.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -401,7 +402,7 @@ impl PacketSock {
         let sock = Arc::new_cyclic(|me| Self {
             net_ns_id,
             sock_type,
-            inner: SharedRegistryLock::new(Inner {
+            inner: IrqSafeSpinLock::new(Inner {
                 num,
                 ifindex: 0,
                 bound_dev: None,
@@ -1835,7 +1836,16 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RawSocketSnapshot> {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     let removed: Vec<Arc<PacketSock>> = {
         let mut list = SKLIST.lock();
-        let (gone, kept): (Vec<_>, Vec<_>) = list.drain(..).partition(|s| s.net_ns_id == net_ns_id);
+        let taken = core::mem::take(&mut *list);
+        let mut gone = Vec::new();
+        let mut kept = TcbVec::new();
+        for sock in taken {
+            if sock.net_ns_id == net_ns_id {
+                gone.push(sock);
+            } else {
+                kept.push(sock);
+            }
+        }
         *list = kept;
         gone
     };
@@ -1952,7 +1962,7 @@ pub struct Fanout {
     /// `prot_hook.ignore_outgoing`.
     ignore_outgoing: bool,
     rr_cur: AtomicU32,
-    state: SharedRegistryLock<FanoutState>,
+    state: IrqSafeSpinLock<FanoutState>,
 }
 
 #[derive(Debug, Default)]
@@ -1995,7 +2005,7 @@ impl Fanout {
 }
 
 /// `fanout_list`.
-static FANOUTS: SharedRegistryLock<Vec<Arc<Fanout>>> = SharedRegistryLock::new(Vec::new());
+static FANOUTS: IrqSafeSpinLock<TcbVec<Arc<Fanout>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `fanout_next_id`.
 static FANOUT_NEXT_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 
@@ -2325,7 +2335,7 @@ impl PacketSock {
                     dev,
                     ignore_outgoing: type_flags & PACKET_FANOUT_FLAG_IGNORE_OUTGOING != 0,
                     rr_cur: AtomicU32::new(0),
-                    state: SharedRegistryLock::new(FanoutState::default()),
+                    state: IrqSafeSpinLock::new(FanoutState::default()),
                 });
                 all.push(f.clone());
                 f

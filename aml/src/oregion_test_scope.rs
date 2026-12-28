@@ -9,44 +9,53 @@
 
 #[derive(Debug)]
 pub(crate) struct TestRegions {
-    regions: crate::shared::SharedVec<super::OpRegionInfo>,
-    fields: crate::shared::SharedVec<super::FieldInfo>,
-    deferred: crate::shared::SharedVec<super::RegionArgs>,
+    regions: narf_lib::tcb_arena::TcbVec<super::OpRegionInfo>,
+    fields: narf_lib::tcb_arena::TcbVec<super::FieldInfo>,
+    deferred: narf_lib::tcb_arena::TcbVec<super::RegionArgs>,
     connections:
-        crate::shared::SharedVec<(crate::shared::SharedString, super::FieldConnectionInfo)>,
+        narf_lib::tcb_arena::TcbVec<(narf_lib::tcb_arena::TcbString, super::FieldConnectionInfo)>,
     gpio_handler: Option<(super::GpioRegionHandler, narf_lib::id::DomainId)>,
-    attribs: crate::shared::SharedVec<(crate::shared::SharedString, super::FieldAccessAttrib)>,
+    attribs:
+        narf_lib::tcb_arena::TcbVec<(narf_lib::tcb_arena::TcbString, super::FieldAccessAttrib)>,
     smbus_handler: Option<(super::SerialRegionHandler, narf_lib::id::DomainId)>,
     ipmi_handler: Option<(super::SerialRegionHandler, narf_lib::id::DomainId)>,
     pcc_handler: Option<(super::PccRegionHandler, narf_lib::id::DomainId)>,
-    pcc_buffers:
-        crate::shared::SharedVec<(crate::shared::SharedString, crate::shared::SharedVec<u8>)>,
+    pcc_buffers: narf_lib::tcb_arena::TcbVec<(
+        narf_lib::tcb_arena::TcbString,
+        narf_lib::tcb_arena::TcbVec<u8>,
+    )>,
 }
 
 impl TestRegions {
     pub(crate) fn capture() -> Self {
         Self {
-            regions: core::mem::replace(&mut *super::REGIONS.lock(), crate::shared::shared_vec()),
-            fields: core::mem::replace(&mut *super::FIELDS.lock(), crate::shared::shared_vec()),
+            regions: core::mem::replace(
+                &mut *super::REGIONS.lock(),
+                narf_lib::tcb_arena::TcbVec::new(),
+            ),
+            fields: core::mem::replace(
+                &mut *super::FIELDS.lock(),
+                narf_lib::tcb_arena::TcbVec::new(),
+            ),
             deferred: core::mem::replace(
                 &mut *super::DEFERRED_REGIONS.lock(),
-                crate::shared::shared_vec(),
+                narf_lib::tcb_arena::TcbVec::new(),
             ),
             connections: core::mem::replace(
                 &mut *super::FIELD_CONNECTIONS.lock(),
-                crate::shared::shared_vec(),
+                narf_lib::tcb_arena::TcbVec::new(),
             ),
             gpio_handler: super::GPIO_REGION_HANDLER.lock().take(),
             attribs: core::mem::replace(
                 &mut *super::FIELD_ATTRIBS.lock(),
-                crate::shared::shared_vec(),
+                narf_lib::tcb_arena::TcbVec::new(),
             ),
             smbus_handler: super::SMBUS_REGION_HANDLER.lock().take(),
             ipmi_handler: super::IPMI_REGION_HANDLER.lock().take(),
             pcc_handler: super::PCC_REGION_HANDLER.lock().take(),
             pcc_buffers: core::mem::replace(
                 &mut *super::PCC_BUFFERS.lock(),
-                crate::shared::shared_vec(),
+                narf_lib::tcb_arena::TcbVec::new(),
             ),
         }
     }

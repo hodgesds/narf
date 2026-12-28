@@ -271,7 +271,7 @@ fn smoke_xe_low_latency_all_qualified_profiles_submission_abi_and_retained_conte
         for (iteration, hint) in [false, true].into_iter().enumerate() {
             let queue =
                 create_hint(&file, &info, &user, vm, 1, &[[0, 0, 0, 0]], u32::from(hint)).unwrap();
-            let mut previous: Option<Arc<UserContext>> = None;
+            let mut previous: Option<narf_lib::tcb_arena::TcbArc<UserContext>> = None;
             for pass in 0..2 {
                 // Rewriting the original user flag cannot change the queue.
                 user.wire.store(80, &u32::from(!hint).to_le_bytes());
@@ -284,7 +284,7 @@ fn smoke_xe_low_latency_all_qualified_profiles_submission_abi_and_retained_conte
                 let now = 500 + iteration as u64 * 400 + pass * 100;
                 let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, now);
                 if let Some(old) = &previous {
-                    assert!(Arc::ptr_eq(old, &context));
+                    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(old, &context));
                 }
                 assert_eq!(context.configure_low_latency(), Err(FsError::Busy));
                 run_hint(&mut gt, &w, &fence, &mut registered, now + 1, hint);
@@ -320,7 +320,7 @@ fn smoke_xe_low_latency_virtual_parallel_migration_preserves_policy_and_join() -
             alloc::vec![[4, 0, 0, 0], [4, 1, 0, 0], [4, 1, 0, 0], [4, 2, 0, 0]]
         };
         let queue = create_hint(&file, &info, &user, vm, width, &rows, 1).unwrap();
-        let mut old: Option<Arc<UserContext>> = None;
+        let mut old: Option<narf_lib::tcb_arena::TcbArc<UserContext>> = None;
         for chosen in [0, 1] {
             w.0.borrow_mut().virtual_pick = Some(chosen);
             file.gem
@@ -341,7 +341,7 @@ fn smoke_xe_low_latency_virtual_parallel_migration_preserves_policy_and_join() -
             let now = 500 + u64::from(width) * 1000 + u64::from(chosen) * 200;
             let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, now);
             if let Some(previous) = &old {
-                assert!(Arc::ptr_eq(previous, &context));
+                assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(previous, &context));
             }
             run_hint(&mut gt, &w, &fence, &mut BTreeMap::new(), now + 1, true);
             assert_eq!(user.read_u64_acquire(0x4080), Ok(0x4e415246));

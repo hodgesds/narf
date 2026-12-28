@@ -6,7 +6,7 @@
 //!
 //! Provides the runtime state for AML `SharedMutex` and `Event` objects,
 //! plus a simple `Notify` dispatch table. All state is held in
-//! `SharedRegistryLock<Vec<...>>` statics; entries are lazily created on
+//! `IrqSafeSpinLock<TcbVec<...>>` statics; entries are lazily created on
 //! first use by looking up the corresponding namespace node.
 //!
 //! SharedMutex recursion belongs to one scheduler task (or one tagged boot CPU),
@@ -27,19 +27,17 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbString, TcbVec};
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::SharedRegistryLock;
 
-use crate::shared::{shared_vec, SharedString, SharedVec};
+use crate::shared::{shared_vec, SharedVec};
 use crate::{AmlError, NodeKind};
 use narf_lib::id::DomainId;
-use narf_memory::SharedAlloc;
 
 /// ACPICA's OS-thread identity. Boot evaluation has no scheduler TaskId, so
 /// its CPU identity uses a disjoint enum tag rather than a colliding sentinel.
@@ -76,7 +74,7 @@ pub const MAX_INDEFINITE_WAIT_MS: u64 = 5_000;
 
 /// Runtime state for a single AML SharedMutex object.
 pub struct MutexState {
-    pub path: SharedString,
+    pub path: TcbString,
     /// `SyncLevel` of the declaration.
     pub sync_level: u8,
     /// These two fields are published/released together under MUTEXES.
@@ -102,7 +100,7 @@ impl core::fmt::Debug for MutexState {
 
 /// Runtime state for a single AML Event object.
 pub struct EventState {
-    pub path: SharedString,
+    pub path: TcbString,
     /// Signal count: 0 = not signaled, >0 = signaled (Wait consumes one).
     pub signaled: AtomicU32,
 }
@@ -121,10 +119,10 @@ impl core::fmt::Debug for EventState {
 pub type NotifyHandler = fn(target: &str, value: u64);
 
 struct NotifyEntry {
-    path: SharedString,
+    path: TcbString,
     handler: NotifyHandler,
     /// Domain the handler runs in, nested at dispatch. The
-    /// registry is shared-seam, so registration from any domain
+    /// registry is arena-backed, so registration from any domain
     /// is safe; the handler's own allocations are tagged with
     /// this domain and must not escape to the evaluating caller.
     domain: DomainId,
@@ -140,19 +138,17 @@ impl core::fmt::Debug for NotifyEntry {
 
 // ── Global statics ────────────────────────────────────────────────────────────
 
-// Every runtime registry allocates on the shared seam: entries
-// are created by whichever domain evaluates or registers first
-// and read by all of them.
-static MUTEXES: SharedRegistryLock<SharedVec<MutexState>> =
-    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
-static EVENTS: SharedRegistryLock<SharedVec<EventState>> =
-    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
-static EVALUATIONS: SharedRegistryLock<Evaluations> = SharedRegistryLock::new(Evaluations {
-    running: SharedVec::new_in(SharedAlloc),
+/// Arena-backed throughout: mutexes/events/handlers/evaluations
+/// are created by AML evaluation and notify registration in any
+/// domain and waited on / dispatched from others, so neither
+/// the tables nor their path strings may key to the creator.
+static MUTEXES: IrqSafeSpinLock<TcbVec<MutexState>> = IrqSafeSpinLock::new(TcbVec::new());
+static EVENTS: IrqSafeSpinLock<TcbVec<EventState>> = IrqSafeSpinLock::new(TcbVec::new());
+static EVALUATIONS: IrqSafeSpinLock<Evaluations> = IrqSafeSpinLock::new(Evaluations {
+    running: TcbVec::new(),
     closed: None,
 });
-static HANDLERS: SharedRegistryLock<SharedVec<NotifyEntry>> =
-    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
+static HANDLERS: IrqSafeSpinLock<TcbVec<NotifyEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `struct acpi_thread_state`, one per owner that is evaluating AML.
 #[derive(Debug)]
@@ -162,12 +158,12 @@ struct Evaluation {
     depth: u32,
     /// `current_sync_level` of the innermost evaluation.
     sync_level: u8,
-    budget: Arc<crate::budget::ExecutionBudget, SharedAlloc>,
+    budget: TcbArc<crate::budget::ExecutionBudget>,
 }
 
 #[derive(Debug)]
 struct Evaluations {
-    running: SharedVec<Evaluation>,
+    running: TcbVec<Evaluation>,
     /// Set from [`stop_evaluations`] to [`allow_evaluations`].
     closed: Option<Closed>,
 }
@@ -225,8 +221,9 @@ pub(crate) struct EvaluationScope {
     /// driver task, syscall context, boot, or a module through
     /// the AML kabi export (which then holds ACPI+FRAME, never
     /// its own domain, and cannot be widened to FRAME by
-    /// evaluating). Results and namespace objects are
-    /// shared-seam, so they escape safely; region and Notify
+    /// evaluating). Stored namespace objects and registries
+    /// are arena-backed and results shared-seam, so they
+    /// escape safely; region and Notify
     /// handlers nest their own domains from inside. Dropped
     /// after `run_notifies` in the `Drop` impl, so handlers
     /// nest from ACPI.
@@ -246,15 +243,15 @@ pub(crate) fn evaluation_scope() -> Result<EvaluationScope, AmlError> {
 /// Snapshot once per evaluator frame, outside the opcode loop. Public reentry
 /// (including a region helper evaluating AML) shares its owner's budget.
 /// Parser-only decoding outside an evaluation gets a separate bounded walk.
-pub(crate) fn execution_budget() -> Arc<crate::budget::ExecutionBudget, SharedAlloc> {
+pub(crate) fn execution_budget() -> TcbArc<crate::budget::ExecutionBudget> {
     let owner = execution_owner();
     let budget = EVALUATIONS
         .lock()
         .running
         .iter()
         .find(|evaluation| evaluation.owner == owner)
-        .map(|evaluation| Arc::clone(&evaluation.budget));
-    budget.unwrap_or_else(|| Arc::new_in(crate::budget::ExecutionBudget::new(), SharedAlloc))
+        .map(|evaluation| evaluation.budget.clone());
+    budget.unwrap_or_else(|| TcbArc::new(crate::budget::ExecutionBudget::new()))
 }
 
 /// An [`EvaluationScope`] without the interpreter. Waits while a system sleep
@@ -323,7 +320,7 @@ fn try_begin_evaluation(owner: ExecutionOwner, synchronous: bool) -> Option<Eval
             owner,
             depth: 1,
             sync_level: 0,
-            budget: Arc::new_in(crate::budget::ExecutionBudget::new(), SharedAlloc),
+            budget: TcbArc::new(crate::budget::ExecutionBudget::new()),
         });
         0
     };
@@ -482,7 +479,7 @@ fn ensure_mutex(path: &str) -> Result<(), AmlError> {
     // Double-check (benign on single-CPU but good hygiene).
     if !g.iter().any(|m| m.path == path) {
         g.push(MutexState {
-            path: SharedString::from(path),
+            path: TcbString::copy_from_str(path),
             sync_level,
             owner: None,
             depth: 0,
@@ -508,7 +505,7 @@ fn ensure_event(path: &str) -> Result<(), AmlError> {
     let mut g = EVENTS.lock();
     if !g.iter().any(|e| e.path == path) {
         g.push(EventState {
-            path: SharedString::from(path),
+            path: TcbString::copy_from_str(path),
             signaled: AtomicU32::new(0),
         });
     }
@@ -516,7 +513,7 @@ fn ensure_event(path: &str) -> Result<(), AmlError> {
 }
 
 /// Whether the caller may give its CPU to another task: not with interrupts
-/// masked (an `SharedRegistryLock` guard may be live), not from an interrupt, not
+/// masked (an `IrqSafeSpinLock` guard may be live), not from an interrupt, not
 /// with preemption disabled.
 pub(crate) fn may_leave_cpu() -> bool {
     narf_arch::interrupts_enabled()
@@ -913,7 +910,7 @@ pub fn register_notify_handler_in_domain(
 ) {
     let mut g = HANDLERS.lock();
     g.push(NotifyEntry {
-        path: SharedString::from(target_path),
+        path: TcbString::copy_from_str(target_path),
         handler,
         domain,
     });
@@ -970,11 +967,10 @@ struct Notifies {
     owner: ExecutionOwner,
     /// The owner is running them.
     running: bool,
-    events: VecDeque<(SharedString, u64), SharedAlloc>,
+    events: TcbDeque<(TcbString, u64)>,
 }
 
-static NOTIFIES: SharedRegistryLock<SharedVec<Notifies>> =
-    SharedRegistryLock::new(SharedVec::new_in(SharedAlloc));
+static NOTIFIES: IrqSafeSpinLock<TcbVec<Notifies>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// The AML `Notify` operator (`acpi_ev_queue_notify_request`). As in ACPICA
 /// the handlers do not run inside the method: they run when the evaluation is
@@ -987,17 +983,15 @@ pub(crate) fn queue_notify(target_path: &str, value: u64) {
         return;
     }
     let owner = execution_owner();
-    let event = (SharedString::from(target_path), value);
+    let event = (TcbString::copy_from_str(target_path), value);
     let mut notifies = NOTIFIES.lock();
     let Some(index) = notifies.iter().position(|n| n.owner == owner) else {
+        let mut events = TcbDeque::new();
+        events.push_back(event);
         notifies.push(Notifies {
             owner,
             running: false,
-            events: {
-                let mut events = VecDeque::new_in(SharedAlloc);
-                events.push_back(event);
-                events
-            },
+            events,
         });
         return;
     };
@@ -1023,7 +1017,7 @@ fn run_notifies(owner: ExecutionOwner) {
         let Some((target, value)) = next else {
             break;
         };
-        dispatch_notify(&target, value);
+        dispatch_notify(target.as_str(), value);
     }
     NOTIFIES.lock().retain(|n| n.owner != owner);
 }
@@ -1221,7 +1215,7 @@ pub(crate) struct SyncFixture {
 impl SyncFixture {
     pub(crate) fn mutex(path: &'static str) -> Self {
         MUTEXES.lock().push(MutexState {
-            path: SharedString::from(path),
+            path: TcbString::copy_from_str(path),
             sync_level: 0,
             owner: None,
             depth: 0,
@@ -1232,7 +1226,7 @@ impl SyncFixture {
     }
     fn event(path: &'static str) -> Self {
         EVENTS.lock().push(EventState {
-            path: SharedString::from(path),
+            path: TcbString::copy_from_str(path),
             signaled: AtomicU32::new(0),
         });
         Self { path }

@@ -49,6 +49,30 @@
 
 extern crate alloc;
 
+/// Leak `s` from the TCB arena: interned registry names are read
+/// from FRAME and every domain, so the leaked buffer must not be
+/// keyed to whichever domain happened to register it first (the
+/// old `String::leak` on the caller-routed heap was). The arena
+/// block is intentionally never freed, exactly like the leak it
+/// replaces.
+pub(crate) fn leak_tcb_str(s: &str) -> &'static str {
+    let owned = narf_lib::tcb_arena::TcbString::copy_from_str(s);
+    let (ptr, len) = (owned.as_str().as_ptr(), owned.len());
+    core::mem::forget(owned);
+    // SAFETY: the forgotten arena buffer is never freed, moved
+    // or mutated, and held valid UTF-8 copied from `s`.
+    unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+}
+
+/// [`leak_tcb_str`] for a registry table of `&'static` entries.
+pub(crate) fn leak_tcb_slice<T>(v: narf_lib::tcb_arena::TcbVec<T>) -> &'static [T] {
+    let (ptr, len) = (v.as_slice().as_ptr(), v.len());
+    core::mem::forget(v);
+    // SAFETY: as `leak_tcb_str`: forgotten arena buffer, never
+    // freed or mutated after this point.
+    unsafe { core::slice::from_raw_parts(ptr, len) }
+}
+
 pub mod callback_scope;
 pub mod compression;
 pub mod config_resolve;
@@ -489,8 +513,8 @@ pub fn unpin_module(id: crate::symbols::ModuleId) {
 /// path cannot drop the same pin twice (`RefCount::put` panics on
 /// underflow). The loader calls this when a load fails after
 /// relocation has already pinned providers.
-pub(crate) fn drop_provider_pins(deps: &mut alloc::vec::Vec<crate::symbols::ModuleId>) {
-    for id in deps.drain(..) {
+pub(crate) fn drop_provider_pins(deps: &mut narf_lib::tcb_arena::TcbVec<crate::symbols::ModuleId>) {
+    for id in core::mem::take(deps) {
         unpin_module(id);
     }
 }
@@ -578,14 +602,15 @@ fn module_context_retired(owner: u64, token: u64) {
 /// Per-name registry of loaded modules. Acts as the single source
 /// of truth for `/proc/modules` + `/sys/module/`.
 pub mod registry {
-    use alloc::sync::Arc;
     use alloc::vec::Vec;
 
     use narf_lib::sync::IrqSafeSpinLock;
 
     use crate::loader::Module;
 
-    static MODULES: IrqSafeSpinLock<Vec<Arc<Module>>> = IrqSafeSpinLock::new(Vec::new());
+    static MODULES: IrqSafeSpinLock<
+        narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<Module>>,
+    > = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
     /// True iff a module with `name` is registered.
     pub fn contains(name: &str) -> bool {
@@ -593,14 +618,16 @@ pub mod registry {
     }
 
     /// Look up a module by name.
-    pub fn lookup(name: &str) -> Option<Arc<Module>> {
+    pub fn lookup(name: &str) -> Option<narf_lib::tcb_arena::TcbArc<Module>> {
         MODULES.lock().iter().find(|m| m.name() == name).cloned()
     }
 
     /// Look up a module by its `ModuleId`. Used to resolve dependency edges,
     /// which are recorded by id rather than by name — a name can be reused
     /// across a load/unload cycle, an id never is.
-    pub fn lookup_by_id(id: crate::symbols::ModuleId) -> Option<Arc<Module>> {
+    pub fn lookup_by_id(
+        id: crate::symbols::ModuleId,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<Module>> {
         MODULES.lock().iter().find(|m| m.id == id).cloned()
     }
 
@@ -610,7 +637,7 @@ pub mod registry {
     /// Atomic against a concurrent insert of the same name, which a
     /// `contains` check followed by `insert` is not: two `init_module` calls
     /// racing on the same name could both observe "absent" and both push.
-    pub fn insert_unique(module: Arc<Module>) -> bool {
+    pub fn insert_unique(module: narf_lib::tcb_arena::TcbArc<Module>) -> bool {
         let mut g = MODULES.lock();
         if g.iter().any(|m| m.name() == module.name()) {
             return false;
@@ -633,7 +660,7 @@ pub mod registry {
     /// accepted unconfined coexistence. This is the race-closing
     /// half of the loader's early check.
     pub fn insert_unique_confined(
-        module: Arc<Module>,
+        module: narf_lib::tcb_arena::TcbArc<Module>,
         allow_unconfined: bool,
     ) -> Result<(), InsertRefusal> {
         let mut g = MODULES.lock();
@@ -685,8 +712,8 @@ pub mod registry {
     }
 
     /// Snapshot the current registry.
-    pub fn snapshot() -> Vec<Arc<Module>> {
-        MODULES.lock().clone()
+    pub fn snapshot() -> Vec<narf_lib::tcb_arena::TcbArc<Module>> {
+        MODULES.lock().iter().cloned().collect()
     }
 
     /// Number of loaded modules.

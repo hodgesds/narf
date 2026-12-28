@@ -67,8 +67,9 @@
 //! mask immediately through queries and is re-homed when it returns
 //! `Poll::Pending`.
 
-use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
+
+use crate::tcb::ArenaMap;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::SharedRegistryLock;
@@ -221,7 +222,7 @@ fn current_charge_pid() -> Option<u64> {
     }
     // Per-CPU memo of the last task->charge-pid resolution. This runs on EVERY
     // heap allocation, and the resolver (`task_to_pid_raw`) takes a GLOBAL
-    // spinlock + BTreeMap lookup — so without this, the per-CPU slab's fast
+    // spinlock + registry lookup — so without this, the per-CPU slab's fast
     // path is serialised behind one lock on every alloc (it dominated the CPU
     // when a Wayland compositor faulted in its DSOs, and would collapse under
     // SMP as every CPU contends the same lock). Allocations come in long bursts
@@ -300,8 +301,8 @@ pub fn install_memory_pid_provider() {
 /// TaskId) is load-bearing: fork inheritance publishes the child's
 /// config before its slot exists, and every thread of the process —
 /// including ones cloned after the write — folds the same config.
-static CONFIG_BY_KEY: SharedRegistryLock<BTreeMap<u64, CgroupCpuConfig>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static CONFIG_BY_KEY: SharedRegistryLock<ArenaMap<u64, CgroupCpuConfig>> =
+    SharedRegistryLock::new(ArenaMap::new());
 
 /// Publication generations, sharded by membership key. A slot folds
 /// the registry only when its key's shard has moved since its last
@@ -343,11 +344,11 @@ pub(crate) struct QuotaGroup {
 
 /// The CPU time of a [`QuotaGroup`]: every period fills it up, and all members
 /// take slices from it before they run.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct QuotaPool {
     /// The next group above, if a level above sets a `cpu.max`. A member takes
     /// its time from this one too, and so on up. [`QUOTA_GROUPS`] owns it.
-    parent: Weak<QuotaGroup>,
+    parent: Option<TcbWeak<QuotaGroup>>,
     /// Cycles that a period adds to the pool.
     quota: i64,
     period_cycles: u64,
@@ -371,6 +372,16 @@ struct QuotaPool {
     exhausted_at: Option<u64>,
     /// The last answer of [`quota_view`], for this group and all above it.
     answer: Option<Answer>,
+}
+
+impl core::fmt::Debug for QuotaPool {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // `TcbWeak` has no `Debug`; pool counters are the state.
+        f.debug_struct("QuotaPool")
+            .field("quota", &self.quota)
+            .field("runtime", &self.runtime)
+            .finish_non_exhaustive()
+    }
 }
 
 impl QuotaGroup {
@@ -548,8 +559,8 @@ impl QuotaPool {
 /// The groups by the ids that their cgroups gave them. The lock is held for one
 /// look or one change, never for a way up the levels, and not at all when a task
 /// is picked: a slot refers to its group itself.
-static QUOTA_GROUPS: SharedRegistryLock<BTreeMap<u64, Arc<QuotaGroup>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static QUOTA_GROUPS: SharedRegistryLock<ArenaMap<u64, TcbArc<QuotaGroup>>> =
+    SharedRegistryLock::new(ArenaMap::new());
 
 /// How often a pool ran out or got time again, other than by a new period, or a
 /// link between two groups changed. It moves before the lock of the group that
@@ -588,7 +599,7 @@ impl Answer {
 }
 
 /// The group that is published as `id`.
-pub(crate) fn quota_group(id: u64) -> Option<Arc<QuotaGroup>> {
+pub(crate) fn quota_group(id: u64) -> Option<TcbArc<QuotaGroup>> {
     if id == 0 {
         return None;
     }
@@ -628,11 +639,11 @@ pub fn set_cgroup_quota_group(group: u64, quota_us: Option<u64>, period_us: u64,
     let signed = |us: u64| i64::try_from(cycles(us)).unwrap_or(i64::MAX);
     let now = narf_time::now_cycles();
     let new = || {
-        Arc::new(QuotaGroup {
+        TcbArc::new(QuotaGroup {
             pool: SharedRegistryLock::new(QuotaPool::default()),
         })
     };
-    let group = QUOTA_GROUPS.lock().entry(group).or_insert_with(new).clone();
+    let group = QUOTA_GROUPS.lock().get_or_insert_with(group, new).clone();
     group.with_pool(now, |pool| {
         pool.quota = signed(quota_us).max(1);
         pool.period_cycles = cycles(period_us);
@@ -684,9 +695,16 @@ pub fn link_cgroup_quota_groups(links: &[(u64, u64)]) {
             continue;
         };
         let above = quota_group(above);
-        let parent = above.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        let parent = above.as_ref().map(TcbArc::downgrade);
         let mut pool = group.pool.lock();
-        if pool.parent.ptr_eq(&parent) {
+        let same_parent = match (&pool.parent, &above) {
+            (None, None) => true,
+            (Some(weak), Some(above)) => weak
+                .upgrade()
+                .is_some_and(|current| TcbArc::ptr_eq(&current, above)),
+            _ => false,
+        };
+        if same_parent {
             // Every answer stays right.
             continue;
         }
@@ -702,7 +720,7 @@ pub fn __quota_levels_for_test(group: u64) -> usize {
     let mut next = quota_group(group);
     while let Some(level) = next {
         levels += 1;
-        next = level.pool.lock().parent.upgrade();
+        next = level.pool.lock().parent.as_ref().and_then(TcbWeak::upgrade);
     }
     levels
 }
@@ -985,7 +1003,7 @@ pub(crate) fn refresh_slot_cgroup(slot: &mut crate::TaskSlot) {
 
 /// The nearest quota group that limits `slot`. `cpu.max` is of the fair class:
 /// a real-time or deadline task runs within the bandwidth of its own class.
-fn quota_group_of(slot: &crate::TaskSlot) -> Option<&Arc<QuotaGroup>> {
+fn quota_group_of(slot: &crate::TaskSlot) -> Option<&TcbArc<QuotaGroup>> {
     let fair = !matches!(
         slot.spec.class,
         crate::SchedClass::Realtime | crate::SchedClass::Deadline
@@ -997,7 +1015,7 @@ fn quota_group_of(slot: &crate::TaskSlot) -> Option<&Arc<QuotaGroup>> {
 const NEAR_LEVELS: usize = 4;
 
 /// A group, and the cycles that it lent a run.
-type Loan = (Arc<QuotaGroup>, i64);
+type Loan = (TcbArc<QuotaGroup>, i64);
 
 /// The time a run took from the pools of a quota group and of all above it,
 /// before it began (`assign_cfs_rq_runtime`).
@@ -1007,7 +1025,7 @@ pub(crate) struct QuotaSlice {
     /// while the task runs, and each of these gets back what it gave.
     near: [Option<Loan>; NEAR_LEVELS],
     /// Those beyond the first [`NEAR_LEVELS`].
-    far: alloc::vec::Vec<Loan>,
+    far: TcbVec<Loan>,
     /// The least of them.
     granted: i64,
 }
@@ -1017,18 +1035,22 @@ impl QuotaSlice {
     /// above, or what the one with the least has left. The levels are asked one
     /// after the other, so one below that has more may lend more than the run
     /// gets; that comes back with the rest.
-    pub(crate) fn take(group: &Arc<QuotaGroup>, now: u64) -> Self {
+    pub(crate) fn take(group: &TcbArc<QuotaGroup>, now: u64) -> Self {
         let slice_ns = crate::tunables::cfs_bandwidth_slice_us().saturating_mul(1000);
         let mut slice = Self {
             near: [const { None }; NEAR_LEVELS],
-            far: alloc::vec::Vec::new(),
+            far: TcbVec::new(),
             granted: i64::try_from(narf_time::ns_to_cycles(slice_ns)).unwrap_or(i64::MAX),
         };
         let mut next = Some(group.clone());
         while let Some(level) = next {
             let wanted = slice.granted;
-            let (lent, above) =
-                level.with_pool(now, |pool| (pool.lend(wanted), pool.parent.upgrade()));
+            let (lent, above) = level.with_pool(now, |pool| {
+                (
+                    pool.lend(wanted),
+                    pool.parent.as_ref().and_then(TcbWeak::upgrade),
+                )
+            });
             slice.granted = lent;
             match slice.near.iter_mut().find(|place| place.is_none()) {
                 Some(place) => *place = Some((level, lent)),
@@ -1089,7 +1111,7 @@ pub(crate) fn cgroup_quota_exhausted_hint(slot: &crate::TaskSlot, now: u64) -> b
         if pool.exhausted(now) {
             return true;
         }
-        next = pool.parent.upgrade();
+        next = pool.parent.as_ref().and_then(TcbWeak::upgrade);
     }
     false
 }
@@ -1109,7 +1131,7 @@ pub(crate) fn cgroup_quota_view(slot: &crate::TaskSlot, now: u64) -> Option<Budg
 /// What a member of `group` that wants to run finds at `now`. A queue scan asks
 /// this for each task, so a level answers from what it last found for as long as
 /// that holds, and the walk up ends there.
-pub(crate) fn quota_view(group: &Arc<QuotaGroup>, now: u64) -> BudgetView {
+pub(crate) fn quota_view(group: &TcbArc<QuotaGroup>, now: u64) -> BudgetView {
     // Read first: a change that this look misses comes after it, and ends the
     // answer.
     let changes = QUOTA_CHANGES.load(Ordering::Relaxed);
@@ -1148,7 +1170,7 @@ pub(crate) fn quota_view(group: &Arc<QuotaGroup>, now: u64) -> BudgetView {
         answer.remaining = answer.remaining.min(found.remaining);
         next = match known {
             Some(_) => None,
-            None => pool.parent.upgrade(),
+            None => pool.parent.as_ref().and_then(TcbWeak::upgrade),
         };
     }
     // Each level on the way has the rest of it above, so the answer is theirs too.
@@ -1159,7 +1181,7 @@ pub(crate) fn quota_view(group: &Arc<QuotaGroup>, now: u64) -> BudgetView {
         };
         let mut pool = level.pool.lock();
         pool.answer = Some(answer);
-        next = pool.parent.upgrade();
+        next = pool.parent.as_ref().and_then(TcbWeak::upgrade);
     }
     answer.view()
 }

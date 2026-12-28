@@ -2603,7 +2603,7 @@ static RESET_WORK: WorkStruct = WorkStruct::new_in_domain(
 
 /// `rmi_reset_work`, for every pad that asked.
 fn reset_work_fn(_: WorkRef) -> WorkFuture {
-    Box::pin(async {
+    narf_scheduler::workqueue::work_future(async {
         let bindings: Vec<Arc<RmiElanBinding>> = RMI_ELAN_DEVICES
             .each()
             .flat_map(|(_, bindings)| bindings.lock().clone())

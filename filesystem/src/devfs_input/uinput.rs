@@ -18,7 +18,6 @@
 //! `include/uapi/linux/uinput.h`.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -32,9 +31,9 @@ use narf_input::evdev::{
 };
 use narf_input::ff::{self, FfDevice, FfDriver, FfEffect, FfError, FfFuture};
 use narf_input::{abs, AxisInfo};
-use narf_lib::mutex::SharedMutex;
+use narf_lib::mutex::Mutex;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::timer::{jiffies, msecs_to_jiffies, TimeoutHandle};
 
 use super::{has_type, ioc, pack_record, unpack_linux_event, LINUX_INPUT_EVENT_SIZE};
@@ -198,13 +197,13 @@ struct ChannelInner {
     device: Option<u32>,
     devices: u32,
     requests: u32,
-    queue: VecDeque<[u8; LINUX_INPUT_EVENT_SIZE]>,
+    queue: narf_lib::tcb_arena::TcbDeque<[u8; LINUX_INPUT_EVENT_SIZE]>,
     request: Option<Request>,
 }
 
 /// The file's read side, which the device holds on to as well.
 struct Channel {
-    inner: SharedRegistryLock<ChannelInner>,
+    inner: IrqSafeSpinLock<ChannelInner>,
     /// `uinput_poll`: always writable, readable while events are queued.
     readiness: Readiness,
 }
@@ -212,11 +211,11 @@ struct Channel {
 impl Channel {
     fn new() -> Self {
         Self {
-            inner: SharedRegistryLock::new(ChannelInner {
+            inner: IrqSafeSpinLock::new(ChannelInner {
                 device: None,
                 devices: 0,
                 requests: 0,
-                queue: VecDeque::with_capacity(QUEUE_LEN),
+                queue: narf_lib::tcb_arena::TcbDeque::new(),
                 request: None,
             }),
             readiness: Readiness::new(POLL_OUT | POLL_WRNORM),
@@ -563,8 +562,8 @@ impl Draft {
 
 /// `/dev/uinput`. Each open is one device to be.
 pub struct UinputControlFile {
-    draft: SharedMutex<Draft>,
-    created: SharedRegistryLock<Option<(DeviceId, Arc<DeviceNode>)>>,
+    draft: Mutex<Draft>,
+    created: IrqSafeSpinLock<Option<(DeviceId, Arc<DeviceNode>)>>,
     channel: Arc<Channel>,
 }
 
@@ -594,8 +593,8 @@ impl UinputControlFile {
     /// `uinput_open`.
     pub fn new() -> Self {
         Self {
-            draft: SharedMutex::new(Draft::default()),
-            created: SharedRegistryLock::new(None),
+            draft: Mutex::new(Draft::default()),
+            created: IrqSafeSpinLock::new(None),
             channel: Arc::new(Channel::new()),
         }
     }

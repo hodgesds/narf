@@ -54,7 +54,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_acpi::AcpiError;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 
 pub mod acpi_scan;
@@ -412,16 +412,140 @@ pub struct BufferFieldRef {
 /// `buffer_field.buffer_obj`, set by dsopcode.c::acpi_ds_init_buffer_field).
 /// Writes through the field land in this object, so the Arg or Local that
 /// holds it sees them, and the field reads later stores to the object.
+/// The arena-backed Buffer object a bound field points at (the
+/// same shape as the evaluator's `Bytes`).
+pub(crate) type BoundBytes =
+    narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u8>>>;
+
 #[derive(Clone, Debug)]
 struct BoundBuffer {
-    buffer: alloc::sync::Arc<SharedRegistryLock<SharedVec<u8>>, narf_memory::SharedAlloc>,
+    buffer: BoundBytes,
     /// Evaluator frame that created the field and removes it on return.
     frame: u64,
 }
 
 impl PartialEq for BoundBuffer {
     fn eq(&self, other: &Self) -> bool {
-        self.frame == other.frame && alloc::sync::Arc::ptr_eq(&self.buffer, &other.buffer)
+        self.frame == other.frame
+            && narf_lib::tcb_arena::TcbArc::ptr_eq(&self.buffer, &other.buffer)
+    }
+}
+
+/// Arena-backed stored form of [`NameValue`]: what the namespace
+/// actually keeps. `NameValue`/`AmlNode` are shared-seam
+/// snapshots; a stored node's path, strings, buffers and
+/// packages must not key to whichever domain parsed, loaded or
+/// stored them (table load and `Store` run in driver/module
+/// domains, readers run everywhere).
+#[derive(Clone, Debug)]
+enum StoredNameValue {
+    Uninitialized,
+    Integer(u64),
+    String(narf_lib::tcb_arena::TcbString),
+    Buffer(narf_lib::tcb_arena::TcbVec<u8>),
+    Package(narf_lib::tcb_arena::TcbVec<StoredNameValue>),
+    Unparsed { offset: usize, length: usize },
+}
+
+impl StoredNameValue {
+    fn from_snapshot(value: &NameValue) -> Self {
+        match value {
+            NameValue::Uninitialized => Self::Uninitialized,
+            NameValue::Integer(v) => Self::Integer(*v),
+            NameValue::String(s) => Self::String(narf_lib::tcb_arena::TcbString::copy_from_str(s)),
+            NameValue::Buffer(b) => {
+                let mut stored = narf_lib::tcb_arena::TcbVec::new();
+                stored.extend_from_slice(b);
+                Self::Buffer(stored)
+            }
+            NameValue::Package(items) => {
+                Self::Package(items.iter().map(Self::from_snapshot).collect())
+            }
+            NameValue::Unparsed { offset, length } => Self::Unparsed {
+                offset: *offset,
+                length: *length,
+            },
+        }
+    }
+
+    fn snapshot(&self) -> NameValue {
+        match self {
+            Self::Uninitialized => NameValue::Uninitialized,
+            Self::Integer(v) => NameValue::Integer(*v),
+            Self::String(s) => NameValue::String(SharedString::from(s.as_str())),
+            Self::Buffer(b) => NameValue::Buffer(shared_bytes(b)),
+            Self::Package(items) => {
+                NameValue::Package(shared_vec_of(items.iter().map(Self::snapshot)))
+            }
+            Self::Unparsed { offset, length } => NameValue::Unparsed {
+                offset: *offset,
+                length: *length,
+            },
+        }
+    }
+}
+
+/// Arena-backed stored form of [`BufferFieldRef`].
+#[derive(Clone, Debug)]
+struct StoredBufferField {
+    source_path: narf_lib::tcb_arena::TcbString,
+    bit_offset: u64,
+    bit_length: u64,
+    bound: Option<BoundBuffer>,
+}
+
+impl StoredBufferField {
+    fn snapshot(&self) -> BufferFieldRef {
+        BufferFieldRef {
+            source_path: SharedString::from(self.source_path.as_str()),
+            bit_offset: self.bit_offset,
+            bit_length: self.bit_length,
+            bound: self.bound.clone(),
+        }
+    }
+}
+
+/// One namespace node as stored (arena-backed); [`AmlNode`] is
+/// the snapshot handed out.
+#[derive(Clone, Debug)]
+struct StoredNode {
+    path: narf_lib::tcb_arena::TcbString,
+    kind: NodeKind,
+    processor_id: Option<u8>,
+    value: Option<StoredNameValue>,
+    method_body: (usize, usize),
+    method_flags: u8,
+    buffer_field: Option<StoredBufferField>,
+}
+
+impl StoredNode {
+    fn from_snapshot(node: &AmlNode) -> Self {
+        Self {
+            path: narf_lib::tcb_arena::TcbString::copy_from_str(&node.path),
+            kind: node.kind,
+            processor_id: node.processor_id,
+            value: node.value.as_ref().map(StoredNameValue::from_snapshot),
+            method_body: node.method_body,
+            method_flags: node.method_flags,
+            buffer_field: node.buffer_field.as_ref().map(|field| StoredBufferField {
+                source_path: narf_lib::tcb_arena::TcbString::copy_from_str(&field.source_path),
+                bit_offset: field.bit_offset,
+                bit_length: field.bit_length,
+                bound: field.bound.clone(),
+            }),
+        }
+    }
+
+    fn snapshot(&self) -> AmlNode {
+        AmlNode {
+            path: SharedString::from(self.path.as_str()),
+            kind: self.kind,
+            processor_id: self.processor_id,
+            value: self.value.as_ref().map(StoredNameValue::snapshot),
+            method_body: self.method_body,
+            method_flags: self.method_flags,
+            buffer_field: self.buffer_field.as_ref().map(StoredBufferField::snapshot),
+        }
     }
 }
 
@@ -440,12 +564,17 @@ impl Eq for BoundBuffer {}
 pub const MAX_AML_STORE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Backing storage. We collect every parsed node into one Vec
-/// behind an `SharedRegistryLock` — namespace builds are one-shot at
+/// behind an `IrqSafeSpinLock` — namespace builds are one-shot at
 /// boot and reads are typically cold.
 #[derive(Debug)]
 struct Namespace {
-    nodes: SharedVec<AmlNode>,
-    /// Canonical runtime objects; declarations remain owned NameValue snapshots.
+    /// Arena-backed: nodes are added by table load / method
+    /// `Name` creation in the ACPI domain and read from every
+    /// domain; neither the table nor a node's path/value
+    /// buffers may key to the creator.
+    nodes: narf_lib::tcb_arena::TcbVec<StoredNode>,
+    /// Canonical runtime objects; declarations remain owned
+    /// NameValue snapshots.
     live_values: LiveValues,
     /// Integer semantics selected by the actual DSDT revision. Unknown
     /// metadata cannot authorize strict 64-bit arithmetic.
@@ -454,15 +583,28 @@ struct Namespace {
     /// Method body offsets resolve cheaply. Each node's
     /// `method_body.0` is an offset into this Vec when the node
     /// was registered from `walk_aml_table`.
-    aml: SharedVec<u8>,
+    aml: narf_lib::tcb_arena::TcbVec<u8>,
     /// `PowerResource(name, SystemLevel, ResourceOrder)` declarations:
     /// `(path, system_level, resource_order)`.
-    power_resources: SharedVec<(SharedString, u8, u16)>,
-    load_assignments: SharedVec<load::Assignment>,
-    resolved_osi_names: SharedVec<SharedString>,
+    power_resources: narf_lib::tcb_arena::TcbVec<(narf_lib::tcb_arena::TcbString, u8, u16)>,
+    load_assignments: narf_lib::tcb_arena::TcbVec<load::Assignment>,
+    resolved_osi_names: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbString>,
 }
 
 impl Namespace {
+    fn live_get(&self, path: &str) -> Option<&eval::Object> {
+        self.live_values.get(path)
+    }
+
+    fn live_insert(&mut self, path: &str, value: eval::Object) {
+        self.live_values
+            .insert(narf_lib::tcb_arena::TcbString::copy_from_str(path), value);
+    }
+
+    fn live_remove(&mut self, path: &str) {
+        self.live_values.remove(path);
+    }
+
     /// Append `bytes` to the AML store, enforcing the total cap.
     /// Returns the base offset of the appended bytes. Single choke
     /// point for all store growth (`walk_aml_table` +
@@ -481,37 +623,37 @@ impl Namespace {
     }
 }
 
-pub(crate) static NAMESPACE: SharedRegistryLock<Namespace> = SharedRegistryLock::new(Namespace {
-    nodes: SharedVec::new_in(narf_memory::SharedAlloc),
+pub(crate) static NAMESPACE: IrqSafeSpinLock<Namespace> = IrqSafeSpinLock::new(Namespace {
+    nodes: narf_lib::tcb_arena::TcbVec::new(),
     live_values: LiveValues::new(),
     integer_width: None,
-    aml: SharedVec::new_in(narf_memory::SharedAlloc),
-    power_resources: SharedVec::new_in(narf_memory::SharedAlloc),
-    load_assignments: SharedVec::new_in(narf_memory::SharedAlloc),
-    resolved_osi_names: SharedVec::new_in(narf_memory::SharedAlloc),
+    aml: narf_lib::tcb_arena::TcbVec::new(),
+    power_resources: narf_lib::tcb_arena::TcbVec::new(),
+    load_assignments: narf_lib::tcb_arena::TcbVec::new(),
+    resolved_osi_names: narf_lib::tcb_arena::TcbVec::new(),
 });
 
-/// Canonical runtime objects by absolute path, on the shared
-/// seam: evaluation in the ACPI domain inserts, readers in
-/// every domain look up. A sorted shared vec (binary search)
-/// rather than a `BTreeMap`, whose nodes would allocate in
-/// whichever domain inserted first; the live set is the names
-/// firmware actually stores to, far smaller than the namespace.
+/// Canonical runtime objects by absolute path, arena-backed:
+/// evaluation in the ACPI domain inserts, readers in every
+/// domain look up. A sorted arena vec (binary search) rather
+/// than a `BTreeMap`, whose nodes would allocate in whichever
+/// domain inserted first; the live set is the names firmware
+/// actually stores to, far smaller than the namespace.
 #[derive(Debug)]
 struct LiveValues {
-    entries: SharedVec<(SharedString, eval::Object)>,
+    entries: narf_lib::tcb_arena::TcbVec<(narf_lib::tcb_arena::TcbString, eval::Object)>,
 }
 
 impl Default for Namespace {
     fn default() -> Self {
         Self {
-            nodes: shared_vec(),
+            nodes: narf_lib::tcb_arena::TcbVec::new(),
             live_values: LiveValues::new(),
             integer_width: None,
-            aml: shared_vec(),
-            power_resources: shared_vec(),
-            load_assignments: shared_vec(),
-            resolved_osi_names: shared_vec(),
+            aml: narf_lib::tcb_arena::TcbVec::new(),
+            power_resources: narf_lib::tcb_arena::TcbVec::new(),
+            load_assignments: narf_lib::tcb_arena::TcbVec::new(),
+            resolved_osi_names: narf_lib::tcb_arena::TcbVec::new(),
         }
     }
 }
@@ -525,7 +667,7 @@ impl Default for LiveValues {
 impl LiveValues {
     const fn new() -> Self {
         Self {
-            entries: SharedVec::new_in(narf_memory::SharedAlloc),
+            entries: narf_lib::tcb_arena::TcbVec::new(),
         }
     }
 
@@ -536,7 +678,7 @@ impl LiveValues {
             .map(|i| &self.entries[i].1)
     }
 
-    fn insert(&mut self, path: SharedString, value: eval::Object) {
+    fn insert(&mut self, path: narf_lib::tcb_arena::TcbString, value: eval::Object) {
         match self
             .entries
             .binary_search_by(|(p, _)| p.as_str().cmp(path.as_str()))
@@ -546,7 +688,11 @@ impl LiveValues {
         }
     }
 
-    fn get_or_insert(&mut self, path: SharedString, value: eval::Object) -> eval::Object {
+    fn get_or_insert(
+        &mut self,
+        path: narf_lib::tcb_arena::TcbString,
+        value: eval::Object,
+    ) -> eval::Object {
         if let Some(existing) = self.get(path.as_str()) {
             return existing.clone();
         }
@@ -573,7 +719,7 @@ pub fn power_resource_info(path: &str) -> Option<(u8, u16)> {
         .lock()
         .power_resources
         .iter()
-        .find(|(p, _, _)| p == path)
+        .find(|(p, _, _)| p.as_str() == path)
         .map(|(_, level, order)| (*level, *order))
 }
 
@@ -613,7 +759,7 @@ pub fn copy_nodes(out: &mut Vec<AmlNode>) -> usize {
         let ns = NAMESPACE.lock();
         ns.nodes
             .iter()
-            .map(|node| (node.clone(), ns.live_values.get(&node.path).cloned()))
+            .map(|node| (node.snapshot(), ns.live_get(node.path.as_str()).cloned()))
             .collect()
     };
     out.clear();
@@ -645,7 +791,7 @@ static BOOT_DEVICE_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::At
 /// LOCK-FREE — the previous `find_all_devices_by_hid` × 5 path
 /// took NAMESPACE.lock 5 times AND cloned every device path,
 /// which on real silicon with 100s of AML devices was both slow
-/// and a lock-contention hazard (SharedRegistryLock disables IF on
+/// and a lock-contention hazard (IrqSafeSpinLock disables IF on
 /// the waiter; the executor would freeze).
 static BOOT_I2C_CTRL_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static BOOT_PNP0C50_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -674,7 +820,7 @@ pub fn capture_boot_snapshot() {
         g.nodes
             .iter()
             .filter(|n| n.kind == NodeKind::Device)
-            .map(|n| n.path.to_string())
+            .map(|n| String::from(n.path.as_str()))
             .collect()
     };
     let n = {
@@ -995,8 +1141,11 @@ pub fn find_node(path: &str) -> Option<AmlNode> {
     let (mut node, live) = {
         let ns = NAMESPACE.lock();
         (
-            ns.nodes.iter().find(|n| n.path == path).cloned()?,
-            ns.live_values.get(path).cloned(),
+            ns.nodes
+                .iter()
+                .find(|n| n.path.as_str() == path)
+                .map(StoredNode::snapshot)?,
+            ns.live_get(path).cloned(),
         )
     };
     if let Some(live) = live {
@@ -1014,7 +1163,7 @@ pub fn method_exists(path: &str) -> bool {
         .lock()
         .nodes
         .iter()
-        .any(|n| n.path == path && n.kind == NodeKind::Method)
+        .any(|n| n.path.as_str() == path && n.kind == NodeKind::Method)
 }
 
 /// Suffix-match fallback for the AML evaluator's relative-name
@@ -1067,7 +1216,7 @@ pub fn for_each_device<F: FnMut(&AmlNode)>(mut f: F) {
         g.nodes
             .iter()
             .filter(|n| n.kind == NodeKind::Device)
-            .cloned()
+            .map(StoredNode::snapshot)
             .collect()
     };
     for n in &snapshot {
@@ -1095,7 +1244,7 @@ pub fn for_each_node_of_kind<F: FnMut(&AmlNode)>(kind: NodeKind, mut f: F) {
         ns.nodes
             .iter()
             .filter(|node| node.kind == kind)
-            .map(|node| node.path.clone())
+            .map(|node| String::from(node.path.as_str()))
             .collect()
     };
     for path in paths {
@@ -1122,7 +1271,7 @@ pub fn list_all_device_paths() -> alloc::vec::Vec<alloc::string::String> {
     g.nodes
         .iter()
         .filter(|n| n.kind == NodeKind::Device)
-        .map(|n| n.path.to_string())
+        .map(|n| String::from(n.path.as_str()))
         .collect()
 }
 
@@ -1279,7 +1428,7 @@ pub fn find_all_devices_by_hid(hid: &str) -> Vec<AmlNode> {
     {
         let g = NAMESPACE.lock();
         for device in g.nodes.iter().filter(|n| n.kind == NodeKind::Device) {
-            paths.push(device.path.to_string());
+            paths.push(String::from(device.path.as_str()));
         }
     }
     for path in paths {
@@ -1473,11 +1622,14 @@ pub(crate) fn namespace_rollback(mark: LoadMark) {
     {
         let mut g = NAMESPACE.lock();
         let from = mark.nodes.min(g.nodes.len());
-        let removed: SharedVec<SharedString> =
-            crate::shared::shared_vec_of(g.nodes.drain(from..).map(|n| n.path));
+        let removed: SharedVec<SharedString> = crate::shared::shared_vec_of(
+            g.nodes
+                .drain(from..)
+                .map(|n| SharedString::from(n.path.as_str())),
+        );
         for path in removed {
-            if !g.nodes.iter().any(|n| n.path == path) {
-                g.live_values.remove(&path);
+            if !g.nodes.iter().any(|n| n.path.as_str() == path) {
+                g.live_remove(&path);
             }
         }
         g.aml.truncate(mark.aml);
@@ -2066,10 +2218,11 @@ fn parse_term_list_inner(
                         p.skip(3)?;
                         let level = p.buf[at];
                         let order = u16::from_le_bytes([p.buf[at + 1], p.buf[at + 2]]);
-                        NAMESPACE
-                            .lock()
-                            .power_resources
-                            .push((path.clone(), level, order));
+                        NAMESPACE.lock().power_resources.push((
+                            narf_lib::tcb_arena::TcbString::copy_from_str(&path),
+                            level,
+                            order,
+                        ));
                         push_node(AmlNode {
                             path: path.clone(),
                             kind: NodeKind::PowerResource,
@@ -2310,10 +2463,10 @@ fn parse_term_list_inner(
                 }
                 if let Some(target) = target {
                     NAMESPACE.lock().load_assignments.push(load::Assignment {
-                        scope: parent.into(),
+                        scope: narf_lib::tcb_arena::TcbString::copy_from_str(parent),
                         source: base + source..base + source_end,
-                        target: target.into(),
-                        guards: crate::shared::shared_vec_of(guards.iter().cloned()),
+                        target: narf_lib::tcb_arena::TcbString::copy_from_str(&target),
+                        guards: guards.iter().cloned().collect(),
                     });
                 }
             }
@@ -2687,9 +2840,10 @@ fn predefined_method_argcount(name: &str) -> usize {
 }
 
 fn push_node(n: AmlNode) {
+    let stored = StoredNode::from_snapshot(&n);
     let mut g = NAMESPACE.lock();
-    g.live_values.remove(&n.path);
-    g.nodes.push(n);
+    g.live_remove(&n.path);
+    g.nodes.push(stored);
 }
 
 /// Register a `Field` namespace node so per-field NameSegs declared
@@ -2713,24 +2867,30 @@ pub(crate) fn push_field_node(path: SharedString) {
 /// Used by the method evaluator when `Store(v, named)` is executed.
 pub(crate) fn update_name_value(path: &str, value: NameValue) {
     let mut g = NAMESPACE.lock();
-    if let Some(node) = g.nodes.iter_mut().find(|n| n.path == path) {
-        node.value = Some(value);
-        g.live_values.remove(path);
+    let found = match g.nodes.iter_mut().find(|n| n.path.as_str() == path) {
+        Some(node) => {
+            node.value = Some(StoredNameValue::from_snapshot(&value));
+            true
+        }
+        None => false,
+    };
+    if found {
+        g.live_remove(path);
     }
 }
 
 /// Define a method-local Name, reusing its own slot on repeated evaluations.
 pub(crate) fn define_name(path: &str, value: NameValue) -> Result<(), AmlError> {
     let mut ns = NAMESPACE.lock();
-    ns.live_values.remove(path);
-    if let Some(node) = ns.nodes.iter_mut().find(|n| n.path == path) {
+    ns.live_remove(path);
+    if let Some(node) = ns.nodes.iter_mut().find(|n| n.path.as_str() == path) {
         if node.kind != NodeKind::Name {
             return Err(AmlError::TypeMismatch);
         }
-        node.value = Some(value);
+        node.value = Some(StoredNameValue::from_snapshot(&value));
         return Ok(());
     }
-    ns.nodes.push(AmlNode {
+    ns.nodes.push(StoredNode::from_snapshot(&AmlNode {
         path: path.into(),
         kind: NodeKind::Name,
         processor_id: None,
@@ -2738,7 +2898,7 @@ pub(crate) fn define_name(path: &str, value: NameValue) -> Result<(), AmlError> 
         method_body: (0, 0),
         method_flags: 0,
         buffer_field: None,
-    });
+    }));
     Ok(())
 }
 
@@ -2761,15 +2921,16 @@ pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit
             bound: None,
         }),
     };
+    let stored = StoredNode::from_snapshot(&node);
     let mut ns = NAMESPACE.lock();
     if let Some(existing) = ns
         .nodes
         .iter_mut()
-        .find(|n| n.path == path && n.kind == NodeKind::BufferField)
+        .find(|n| n.path.as_str() == path && n.kind == NodeKind::BufferField)
     {
-        *existing = node;
+        *existing = stored;
     } else {
-        ns.nodes.push(node);
+        ns.nodes.push(stored);
     }
 }
 
@@ -2786,21 +2947,21 @@ pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit
 /// buffer, where ACPICA fails with `AE_ALREADY_EXISTS`.
 pub(crate) fn register_bound_buffer_field(
     path: &str,
-    buffer: alloc::sync::Arc<SharedRegistryLock<SharedVec<u8>>, narf_memory::SharedAlloc>,
+    buffer: BoundBytes,
     frame: u64,
     bit_offset: u64,
     bit_length: u64,
 ) -> Result<(), AmlError> {
-    let field = BufferFieldRef {
-        source_path: SharedString::new(),
+    let field = StoredBufferField {
+        source_path: narf_lib::tcb_arena::TcbString::new(),
         bit_offset,
         bit_length,
         bound: Some(BoundBuffer { buffer, frame }),
     };
     let mut ns = NAMESPACE.lock();
-    let Some(existing) = ns.nodes.iter_mut().find(|n| n.path == path) else {
-        ns.nodes.push(AmlNode {
-            path: path.into(),
+    let Some(existing) = ns.nodes.iter_mut().find(|n| n.path.as_str() == path) else {
+        ns.nodes.push(StoredNode {
+            path: narf_lib::tcb_arena::TcbString::copy_from_str(path),
             kind: NodeKind::BufferField,
             processor_id: None,
             value: None,
@@ -2828,7 +2989,7 @@ pub(crate) fn register_bound_buffer_field(
 }
 
 /// Delete the temporary fields `frame` created (method exit).
-pub(crate) fn remove_bound_fields(paths: &[String], frame: u64) {
+pub(crate) fn remove_bound_fields(paths: &[narf_lib::tcb_arena::TcbString], frame: u64) {
     let mut ns = NAMESPACE.lock();
     ns.nodes.retain(|n| {
         let owned = n
@@ -2841,9 +3002,7 @@ pub(crate) fn remove_bound_fields(paths: &[String], frame: u64) {
 }
 
 /// The bound Buffer object of a method-created field, if `field` is one.
-pub(crate) fn bound_field_buffer(
-    field: &BufferFieldRef,
-) -> Option<alloc::sync::Arc<SharedRegistryLock<SharedVec<u8>>, narf_memory::SharedAlloc>> {
+pub(crate) fn bound_field_buffer(field: &BufferFieldRef) -> Option<BoundBytes> {
     field.bound.as_ref().map(|b| b.buffer.clone())
 }
 
@@ -2876,7 +3035,7 @@ pub fn read_buffer_field(field_path: &str) -> u64 {
         None => return 0,
     };
     let buf = match &bf.bound {
-        Some(bound) => bound.buffer.lock().clone(),
+        Some(bound) => shared_bytes(&bound.buffer.lock()),
         None => match read_name_as_buffer(&bf.source_path) {
             Some(b) => b,
             None => return 0,

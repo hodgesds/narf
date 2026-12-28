@@ -47,7 +47,7 @@ mod tests;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 
 /// Maximum IOAPICs we track. PC platforms ship 1; multi-IOAPIC
@@ -79,8 +79,7 @@ static CPU_NODE: [AtomicU32; MAX_CPUS] = {
 /// Memory affinity ranges discovered from SRAT. Held under one lock
 /// because the table is small and reads are typically cold (during
 /// allocator setup or NUMA-aware steal target selection).
-static MEMORY_RANGES: SharedRegistryLock<MemRangeTable> =
-    SharedRegistryLock::new(MemRangeTable::EMPTY);
+static MEMORY_RANGES: IrqSafeSpinLock<MemRangeTable> = IrqSafeSpinLock::new(MemRangeTable::EMPTY);
 
 /// Sticky flag: set once `parse_srat` has run successfully.
 static SRAT_PARSED: AtomicBool = AtomicBool::new(false);
@@ -899,7 +898,7 @@ impl MadtTables {
     };
 }
 
-static MADT_DATA: SharedRegistryLock<MadtTables> = SharedRegistryLock::new(MadtTables::EMPTY);
+static MADT_DATA: IrqSafeSpinLock<MadtTables> = IrqSafeSpinLock::new(MadtTables::EMPTY);
 
 /// Discover and parse the MADT. Records the LAPIC base, the per-CPU
 /// APIC ID list, every IOAPIC entry, and ISA → GSI overrides.
@@ -1144,7 +1143,7 @@ pub struct McfgWindow {
     pub last_bus: u8,
 }
 
-static MCFG_WINDOW: SharedRegistryLock<Option<McfgWindow>> = SharedRegistryLock::new(None);
+static MCFG_WINDOW: IrqSafeSpinLock<Option<McfgWindow>> = IrqSafeSpinLock::new(None);
 
 fn segment_zero_window(entries: &[u8]) -> Option<McfgWindow> {
     let rows = entries.chunks_exact(16);
@@ -1455,7 +1454,7 @@ impl HmatTables {
     };
 }
 
-static HMAT_DATA: SharedRegistryLock<HmatTables> = SharedRegistryLock::new(HmatTables::EMPTY);
+static HMAT_DATA: IrqSafeSpinLock<HmatTables> = IrqSafeSpinLock::new(HmatTables::EMPTY);
 static HMAT_PARSED: AtomicBool = AtomicBool::new(false);
 
 /// Discover and parse the HMAT.
@@ -1717,7 +1716,7 @@ impl PmttTables {
     };
 }
 
-static PMTT_DATA: SharedRegistryLock<PmttTables> = SharedRegistryLock::new(PmttTables::EMPTY);
+static PMTT_DATA: IrqSafeSpinLock<PmttTables> = IrqSafeSpinLock::new(PmttTables::EMPTY);
 static PMTT_PARSED: AtomicBool = AtomicBool::new(false);
 
 /// Discover and parse the PMTT.
@@ -2053,8 +2052,8 @@ pub struct GpeBlockInfo {
     pub access_size: u8,
 }
 
-static GPE0_BLOCK: SharedRegistryLock<Option<GpeBlockInfo>> = SharedRegistryLock::new(None);
-static GPE1_BLOCK: SharedRegistryLock<Option<GpeBlockInfo>> = SharedRegistryLock::new(None);
+static GPE0_BLOCK: IrqSafeSpinLock<Option<GpeBlockInfo>> = IrqSafeSpinLock::new(None);
+static GPE1_BLOCK: IrqSafeSpinLock<Option<GpeBlockInfo>> = IrqSafeSpinLock::new(None);
 
 /// Parse the FADT to discover GPE0 and GPE1 block descriptors. Uses
 /// X_GPE0_BLK / X_GPE1_BLK when the FADT total length is ≥ 232 and
@@ -2252,7 +2251,7 @@ pub struct FadtPm {
     pub arm_boot_arch: u16,
 }
 
-static FADT_PM: SharedRegistryLock<Option<FadtPm>> = SharedRegistryLock::new(None);
+static FADT_PM: IrqSafeSpinLock<Option<FadtPm>> = IrqSafeSpinLock::new(None);
 
 /// Where a RESET_REG in system memory is mapped; 0 when it is not. Mapped when
 /// the FADT is parsed: a panic restarts through it and cannot map anything.
@@ -2921,7 +2920,7 @@ pub struct EcdtInfo {
     pub gpe_bit: u8,
 }
 
-static ECDT_DATA: SharedRegistryLock<EcdtInfo> = SharedRegistryLock::new(EcdtInfo {
+static ECDT_DATA: IrqSafeSpinLock<EcdtInfo> = IrqSafeSpinLock::new(EcdtInfo {
     control_addr: 0,
     data_addr: 0,
     uid: 0,
@@ -3228,7 +3227,7 @@ impl PpttTables {
     };
 }
 
-static PPTT_DATA: SharedRegistryLock<PpttTables> = SharedRegistryLock::new(PpttTables::EMPTY);
+static PPTT_DATA: IrqSafeSpinLock<PpttTables> = IrqSafeSpinLock::new(PpttTables::EMPTY);
 static PPTT_PARSED: AtomicBool = AtomicBool::new(false);
 
 /// Parse the PPTT body from `body[SDT_HEADER_SIZE..]` and populate
@@ -3423,7 +3422,7 @@ impl IortTables {
     };
 }
 
-static IORT_DATA: SharedRegistryLock<IortTables> = SharedRegistryLock::new(IortTables::EMPTY);
+static IORT_DATA: IrqSafeSpinLock<IortTables> = IrqSafeSpinLock::new(IortTables::EMPTY);
 static IORT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_iort_body(body: &[u8]) -> u32 {
@@ -3651,22 +3650,34 @@ pub struct DmarDrhd {
 }
 
 /// A DMAR reserved memory region and the PCI requesters that require it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DmarRmrr {
     pub segment: u16,
     pub start: u64,
     /// Exclusive physical end of the reserved range.
     pub end: u64,
-    pub scopes: alloc::vec::Vec<DmarScope>,
+    /// Arena-backed: kept in the `DMAR_DATA` static and read by
+    /// IOMMU bring-up across domains.
+    pub scopes: narf_lib::tcb_arena::TcbVec<DmarScope>,
 }
+
+impl PartialEq for DmarRmrr {
+    fn eq(&self, other: &Self) -> bool {
+        self.segment == other.segment
+            && self.start == other.start
+            && self.end == other.end
+            && self.scopes.as_slice() == other.scopes.as_slice()
+    }
+}
+impl Eq for DmarRmrr {}
 
 struct DmarTables {
     drhds: [DmarDrhd; MAX_DMAR_DRHDS],
     n_drhds: usize,
     intr_rmp: bool,
     x2apic_opt_out: bool,
-    scopes: alloc::vec::Vec<DmarScope>,
-    rmrrs: alloc::vec::Vec<DmarRmrr>,
+    scopes: narf_lib::tcb_arena::TcbVec<DmarScope>,
+    rmrrs: narf_lib::tcb_arena::TcbVec<DmarRmrr>,
     dma_topology_complete: bool,
 }
 
@@ -3680,15 +3691,19 @@ impl DmarTables {
         n_drhds: 0,
         intr_rmp: false,
         x2apic_opt_out: false,
-        scopes: alloc::vec::Vec::new(),
-        rmrrs: alloc::vec::Vec::new(),
+        scopes: narf_lib::tcb_arena::TcbVec::new(),
+        rmrrs: narf_lib::tcb_arena::TcbVec::new(),
         dma_topology_complete: false,
     };
 }
 
 /// The device scopes in `drhd`'s body (from offset 16), tagged with its
 /// index (Linux `dmar_parse_dev_scope`).
-fn parse_dmar_scopes(drhd: u8, mut body: &[u8], out: &mut alloc::vec::Vec<DmarScope>) -> bool {
+fn parse_dmar_scopes(
+    drhd: u8,
+    mut body: &[u8],
+    out: &mut narf_lib::tcb_arena::TcbVec<DmarScope>,
+) -> bool {
     let mut complete = true;
     while !body.is_empty() {
         if body.len() < 6 {
@@ -3733,7 +3748,7 @@ fn parse_dmar_rmrr(entry: &[u8]) -> Option<DmarRmrr> {
     if start >= end || start & 0xfff != 0 || end & 0xfff != 0 {
         return None;
     }
-    let mut scopes = alloc::vec::Vec::new();
+    let mut scopes = narf_lib::tcb_arena::TcbVec::new();
     if !parse_dmar_scopes(0, &entry[24..], &mut scopes) || scopes.is_empty() {
         return None;
     }
@@ -3745,7 +3760,7 @@ fn parse_dmar_rmrr(entry: &[u8]) -> Option<DmarRmrr> {
     })
 }
 
-static DMAR_DATA: SharedRegistryLock<DmarTables> = SharedRegistryLock::new(DmarTables::EMPTY);
+static DMAR_DATA: IrqSafeSpinLock<DmarTables> = IrqSafeSpinLock::new(DmarTables::EMPTY);
 static DMAR_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_dmar_body(body: &[u8]) -> u32 {
@@ -3756,7 +3771,7 @@ fn parse_dmar_body(body: &[u8]) -> u32 {
     }
     tables.intr_rmp = body[SDT_HEADER_SIZE + 1] & DMAR_FLAG_INTR_REMAP != 0;
     tables.x2apic_opt_out = body[SDT_HEADER_SIZE + 1] & DMAR_FLAG_X2APIC_OPT_OUT != 0;
-    let mut scopes = alloc::vec::Vec::new();
+    let mut scopes = narf_lib::tcb_arena::TcbVec::new();
     let mut cur = SDT_HEADER_SIZE + 12;
     let mut count = 0u32;
     let mut complete = true;
@@ -3863,14 +3878,16 @@ pub fn dmar_x2apic_opt_out() -> bool {
 
 /// Every DRHD device scope, in table order.
 pub fn dmar_scopes() -> alloc::vec::Vec<DmarScope> {
-    DMAR_DATA.lock().scopes.clone()
+    DMAR_DATA.lock().scopes.as_slice().to_vec()
 }
 
 /// Reserved regions from DMAR. An incomplete topology cannot be used
 /// to decide which requesters a DMA context or identity region covers.
 pub fn dmar_dma_regions() -> Option<alloc::vec::Vec<DmarRmrr>> {
     let tables = DMAR_DATA.lock();
-    tables.dma_topology_complete.then(|| tables.rmrrs.clone())
+    tables
+        .dma_topology_complete
+        .then(|| tables.rmrrs.iter().cloned().collect())
 }
 
 #[doc(hidden)]
@@ -3910,7 +3927,7 @@ impl IvrsTables {
     };
 }
 
-static IVRS_DATA: SharedRegistryLock<IvrsTables> = SharedRegistryLock::new(IvrsTables::EMPTY);
+static IVRS_DATA: IrqSafeSpinLock<IvrsTables> = IrqSafeSpinLock::new(IvrsTables::EMPTY);
 static IVRS_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_ivrs_body(body: &[u8]) -> u32 {
@@ -3990,19 +4007,23 @@ pub unsafe fn parse_ivrs(rsdp_phys: PhysAddr) -> Result<u32, AcpiError> {
         return Err(AcpiError::BadTableChecksum);
     }
     let n = parse_ivrs_body(body);
-    *IVRS_COPY.lock() = Some(body.to_vec());
+    let mut copy = narf_lib::tcb_arena::TcbVec::new();
+    copy.extend_from_slice(body);
+    *IVRS_COPY.lock() = Some(copy);
     IVRS_PARSED.store(true, Ordering::Release);
     Ok(n)
 }
 
-/// Heap copy of the checksum-verified IVRS (SDT header included), kept so
-/// the AMD-Vi backend (`narf_io::amd_vi::ivrs`) can decode IVHD device
-/// entries and IVMD blocks after firmware memory may have been reclaimed.
-static IVRS_COPY: SharedRegistryLock<Option<alloc::vec::Vec<u8>>> = SharedRegistryLock::new(None);
+/// Arena-backed copy of the checksum-verified IVRS (SDT header
+/// included), kept so the AMD-Vi backend (`narf_io::amd_vi::ivrs`)
+/// can decode IVHD device entries and IVMD blocks after firmware
+/// memory may have been reclaimed, from whichever domain it runs.
+static IVRS_COPY: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbVec<u8>>> =
+    IrqSafeSpinLock::new(None);
 
 /// The IVRS bytes [`parse_ivrs`] verified, if it succeeded.
 pub fn ivrs_table_copy() -> Option<alloc::vec::Vec<u8>> {
-    IVRS_COPY.lock().clone()
+    IVRS_COPY.lock().as_ref().map(|b| b.as_slice().to_vec())
 }
 
 pub fn is_ivrs_known() -> bool {
@@ -4038,7 +4059,7 @@ pub struct SpcrInfo {
     pub pci_device_id: u16,
 }
 
-static SPCR_DATA: SharedRegistryLock<SpcrInfo> = SharedRegistryLock::new(SpcrInfo {
+static SPCR_DATA: IrqSafeSpinLock<SpcrInfo> = IrqSafeSpinLock::new(SpcrInfo {
     iface: 0,
     base: 0,
     addr_space_id: 0,
@@ -4292,7 +4313,7 @@ impl HestTables {
     };
 }
 
-static HEST_DATA: SharedRegistryLock<HestTables> = SharedRegistryLock::new(HestTables::EMPTY);
+static HEST_DATA: IrqSafeSpinLock<HestTables> = IrqSafeSpinLock::new(HestTables::EMPTY);
 static HEST_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_hest_body(body: &[u8]) -> u32 {
@@ -4494,7 +4515,7 @@ impl PcctTables {
     };
 }
 
-static PCCT_DATA: SharedRegistryLock<PcctTables> = SharedRegistryLock::new(PcctTables::EMPTY);
+static PCCT_DATA: IrqSafeSpinLock<PcctTables> = IrqSafeSpinLock::new(PcctTables::EMPTY);
 static PCCT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_pcct_body(body: &[u8]) -> u32 {
@@ -4753,8 +4774,8 @@ fn decode_pcc_subspace(e: &[u8]) -> Option<PccSubspace> {
     }
 }
 
-static PCC_SUBSPACES: SharedRegistryLock<[Option<PccSubspace>; MAX_PCC_SUBSPACES]> =
-    SharedRegistryLock::new([None; MAX_PCC_SUBSPACES]);
+static PCC_SUBSPACES: IrqSafeSpinLock<[Option<PccSubspace>; MAX_PCC_SUBSPACES]> =
+    IrqSafeSpinLock::new([None; MAX_PCC_SUBSPACES]);
 
 /// The PCCT subspace with this ID, once `parse_pcct` has run.
 pub fn pcc_subspace(id: u8) -> Option<PccSubspace> {
@@ -4788,7 +4809,7 @@ impl SlitTables {
     };
 }
 
-static SLIT_DATA: SharedRegistryLock<SlitTables> = SharedRegistryLock::new(SlitTables::EMPTY);
+static SLIT_DATA: IrqSafeSpinLock<SlitTables> = IrqSafeSpinLock::new(SlitTables::EMPTY);
 static SLIT_PARSED: AtomicBool = AtomicBool::new(false);
 
 /// Dense node for SLIT locality `i`: through the SRAT pxm map
@@ -5021,7 +5042,7 @@ impl CedtTables {
     };
 }
 
-static CEDT_DATA: SharedRegistryLock<CedtTables> = SharedRegistryLock::new(CedtTables::EMPTY);
+static CEDT_DATA: IrqSafeSpinLock<CedtTables> = IrqSafeSpinLock::new(CedtTables::EMPTY);
 static CEDT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_cedt_body(body: &[u8]) -> u32 {
@@ -5164,7 +5185,7 @@ pub struct BertInfo {
     pub region_length: u32,
 }
 
-static BERT_DATA: SharedRegistryLock<BertInfo> = SharedRegistryLock::new(BertInfo {
+static BERT_DATA: IrqSafeSpinLock<BertInfo> = IrqSafeSpinLock::new(BertInfo {
     region_addr: 0,
     region_length: 0,
 });
@@ -5276,7 +5297,7 @@ impl AestTables {
     };
 }
 
-static AEST_DATA: SharedRegistryLock<AestTables> = SharedRegistryLock::new(AestTables::EMPTY);
+static AEST_DATA: IrqSafeSpinLock<AestTables> = IrqSafeSpinLock::new(AestTables::EMPTY);
 static AEST_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_aest_body(body: &[u8]) -> u32 {
@@ -5440,7 +5461,7 @@ pub struct WddtInfo {
     pub base: u64,
 }
 
-static WDDT_DATA: SharedRegistryLock<WddtInfo> = SharedRegistryLock::new(WddtInfo {
+static WDDT_DATA: IrqSafeSpinLock<WddtInfo> = IrqSafeSpinLock::new(WddtInfo {
     timer_max_count: 0,
     timer_min_count: 0,
     period_us: 0,
@@ -5578,7 +5599,7 @@ impl LpitTables {
     };
 }
 
-static LPIT_DATA: SharedRegistryLock<LpitTables> = SharedRegistryLock::new(LpitTables::EMPTY);
+static LPIT_DATA: IrqSafeSpinLock<LpitTables> = IrqSafeSpinLock::new(LpitTables::EMPTY);
 static LPIT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_lpit_body(body: &[u8]) -> u32 {
@@ -5731,7 +5752,7 @@ impl NfitTables {
     };
 }
 
-static NFIT_DATA: SharedRegistryLock<NfitTables> = SharedRegistryLock::new(NfitTables::EMPTY);
+static NFIT_DATA: IrqSafeSpinLock<NfitTables> = IrqSafeSpinLock::new(NfitTables::EMPTY);
 static NFIT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_nfit_body(body: &[u8]) -> u32 {
@@ -5904,9 +5925,9 @@ impl EinjTables {
     };
 }
 
-static ERST_DATA: SharedRegistryLock<ErstTables> = SharedRegistryLock::new(ErstTables::EMPTY);
+static ERST_DATA: IrqSafeSpinLock<ErstTables> = IrqSafeSpinLock::new(ErstTables::EMPTY);
 static ERST_PARSED: AtomicBool = AtomicBool::new(false);
-static EINJ_DATA: SharedRegistryLock<EinjTables> = SharedRegistryLock::new(EinjTables::EMPTY);
+static EINJ_DATA: IrqSafeSpinLock<EinjTables> = IrqSafeSpinLock::new(EinjTables::EMPTY);
 static EINJ_PARSED: AtomicBool = AtomicBool::new(false);
 
 /// Decode N 32-byte ERST/EINJ instruction entries starting at
@@ -6139,7 +6160,7 @@ pub struct Tpm2Info {
     pub start_method: u32,
 }
 
-static TPM2_DATA: SharedRegistryLock<Tpm2Info> = SharedRegistryLock::new(Tpm2Info {
+static TPM2_DATA: IrqSafeSpinLock<Tpm2Info> = IrqSafeSpinLock::new(Tpm2Info {
     platform_class: 0,
     control_area_addr: 0,
     start_method: 0,
@@ -6254,7 +6275,7 @@ pub struct BgrtInfo {
     pub offset_y: u32,
 }
 
-static BGRT_DATA: SharedRegistryLock<BgrtInfo> = SharedRegistryLock::new(BgrtInfo {
+static BGRT_DATA: IrqSafeSpinLock<BgrtInfo> = IrqSafeSpinLock::new(BgrtInfo {
     status: 0,
     image_address: 0,
     offset_x: 0,
@@ -6380,7 +6401,7 @@ impl Dbg2Tables {
     };
 }
 
-static DBG2_DATA: SharedRegistryLock<Dbg2Tables> = SharedRegistryLock::new(Dbg2Tables::EMPTY);
+static DBG2_DATA: IrqSafeSpinLock<Dbg2Tables> = IrqSafeSpinLock::new(Dbg2Tables::EMPTY);
 static DBG2_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_dbg2_body(body: &[u8]) -> u32 {
@@ -6513,7 +6534,7 @@ pub struct WsmtInfo {
     pub system_resource_protection: bool,
 }
 
-static WSMT_DATA: SharedRegistryLock<WsmtInfo> = SharedRegistryLock::new(WsmtInfo {
+static WSMT_DATA: IrqSafeSpinLock<WsmtInfo> = IrqSafeSpinLock::new(WsmtInfo {
     fixed_comm_buffers: false,
     comm_buffer_nested_ptr: false,
     system_resource_protection: false,
@@ -6598,7 +6619,7 @@ pub struct WaetInfo {
     pub acpi_pmtimer_good: bool,
 }
 
-static WAET_DATA: SharedRegistryLock<WaetInfo> = SharedRegistryLock::new(WaetInfo {
+static WAET_DATA: IrqSafeSpinLock<WaetInfo> = IrqSafeSpinLock::new(WaetInfo {
     rtc_good: false,
     acpi_pmtimer_good: false,
 });
@@ -6685,7 +6706,7 @@ pub struct HpetDesc {
     pub oem_attributes: u8,
 }
 
-static HPET_DATA: SharedRegistryLock<HpetDesc> = SharedRegistryLock::new(HpetDesc {
+static HPET_DATA: IrqSafeSpinLock<HpetDesc> = IrqSafeSpinLock::new(HpetDesc {
     block_id: 0,
     base: 0,
     addr_space_id: 0,
@@ -6814,7 +6835,7 @@ pub const FACS_OSPM_FLAG_64BIT_WAKE: u32 = 1;
 /// (+24..32) and `OspmFlags` (+36..40).
 pub const FACS_MIN_LEN_64BIT_WAKE: u32 = 40;
 
-static FACS_DATA: SharedRegistryLock<FacsInfo> = SharedRegistryLock::new(FacsInfo {
+static FACS_DATA: IrqSafeSpinLock<FacsInfo> = IrqSafeSpinLock::new(FacsInfo {
     length: 0,
     hardware_signature: 0,
     firmware_waking_vector_32: 0,
@@ -7251,7 +7272,7 @@ impl PrmtTables {
     };
 }
 
-static PRMT_DATA: SharedRegistryLock<PrmtTables> = SharedRegistryLock::new(PrmtTables::EMPTY);
+static PRMT_DATA: IrqSafeSpinLock<PrmtTables> = IrqSafeSpinLock::new(PrmtTables::EMPTY);
 static PRMT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_prmt_body(body: &[u8]) -> u32 {
@@ -7385,7 +7406,7 @@ pub struct CcelInfo {
     pub log_area_phys: u64,
 }
 
-static CCEL_DATA: SharedRegistryLock<CcelInfo> = SharedRegistryLock::new(CcelInfo {
+static CCEL_DATA: IrqSafeSpinLock<CcelInfo> = IrqSafeSpinLock::new(CcelInfo {
     cc_type: 0,
     cc_subtype: 0,
     log_area_min: 0,
@@ -7514,7 +7535,7 @@ impl MpstTables {
     };
 }
 
-static MPST_DATA: SharedRegistryLock<MpstTables> = SharedRegistryLock::new(MpstTables::EMPTY);
+static MPST_DATA: IrqSafeSpinLock<MpstTables> = IrqSafeSpinLock::new(MpstTables::EMPTY);
 static MPST_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_mpst_body(body: &[u8]) -> u32 {
@@ -7649,7 +7670,7 @@ impl SdevTables {
     };
 }
 
-static SDEV_DATA: SharedRegistryLock<SdevTables> = SharedRegistryLock::new(SdevTables::EMPTY);
+static SDEV_DATA: IrqSafeSpinLock<SdevTables> = IrqSafeSpinLock::new(SdevTables::EMPTY);
 static SDEV_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_sdev_body(body: &[u8]) -> u32 {
@@ -7748,7 +7769,7 @@ pub struct SbstInfo {
     pub critical_level_mwh: u32,
 }
 
-static SBST_DATA: SharedRegistryLock<SbstInfo> = SharedRegistryLock::new(SbstInfo {
+static SBST_DATA: IrqSafeSpinLock<SbstInfo> = IrqSafeSpinLock::new(SbstInfo {
     warning_level_mwh: 0,
     low_level_mwh: 0,
     critical_level_mwh: 0,
@@ -7853,7 +7874,7 @@ impl Ras2Tables {
     };
 }
 
-static RAS2_DATA: SharedRegistryLock<Ras2Tables> = SharedRegistryLock::new(Ras2Tables::EMPTY);
+static RAS2_DATA: IrqSafeSpinLock<Ras2Tables> = IrqSafeSpinLock::new(Ras2Tables::EMPTY);
 static RAS2_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_ras2_body(body: &[u8]) -> u32 {
@@ -8008,7 +8029,7 @@ impl NhltTables {
     };
 }
 
-static NHLT_DATA: SharedRegistryLock<NhltTables> = SharedRegistryLock::new(NhltTables::EMPTY);
+static NHLT_DATA: IrqSafeSpinLock<NhltTables> = IrqSafeSpinLock::new(NhltTables::EMPTY);
 static NHLT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_nhlt_body(body: &[u8]) -> u32 {
@@ -8195,7 +8216,7 @@ impl IbftTables {
     };
 }
 
-static IBFT_DATA: SharedRegistryLock<IbftTables> = SharedRegistryLock::new(IbftTables::EMPTY);
+static IBFT_DATA: IrqSafeSpinLock<IbftTables> = IrqSafeSpinLock::new(IbftTables::EMPTY);
 static IBFT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_ibft_body(body: &[u8]) -> u32 {
@@ -8321,7 +8342,7 @@ impl CsrtTables {
     };
 }
 
-static CSRT_DATA: SharedRegistryLock<CsrtTables> = SharedRegistryLock::new(CsrtTables::EMPTY);
+static CSRT_DATA: IrqSafeSpinLock<CsrtTables> = IrqSafeSpinLock::new(CsrtTables::EMPTY);
 static CSRT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_csrt_body(body: &[u8]) -> u32 {
@@ -8421,7 +8442,7 @@ pub struct AgdiInfo {
     pub smc_id: u64,
 }
 
-static AGDI_DATA: SharedRegistryLock<AgdiInfo> = SharedRegistryLock::new(AgdiInfo {
+static AGDI_DATA: IrqSafeSpinLock<AgdiInfo> = IrqSafeSpinLock::new(AgdiInfo {
     use_smc: false,
     sdei_event_number: 0,
     smc_id: 0,
@@ -8513,8 +8534,7 @@ pub struct BootInfo {
     pub cmos_index: u8,
 }
 
-static BOOT_DATA: SharedRegistryLock<BootInfo> =
-    SharedRegistryLock::new(BootInfo { cmos_index: 0 });
+static BOOT_DATA: IrqSafeSpinLock<BootInfo> = IrqSafeSpinLock::new(BootInfo { cmos_index: 0 });
 static BOOT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_boot_body(body: &[u8]) {
@@ -8588,7 +8608,7 @@ pub struct DbgpInfo {
     pub base: u64,
 }
 
-static DBGP_DATA: SharedRegistryLock<DbgpInfo> = SharedRegistryLock::new(DbgpInfo {
+static DBGP_DATA: IrqSafeSpinLock<DbgpInfo> = IrqSafeSpinLock::new(DbgpInfo {
     iface: 0,
     addr_space_id: 0,
     base: 0,
@@ -8683,7 +8703,7 @@ pub struct WpbtInfo {
     pub content_type: u8,
 }
 
-static WPBT_DATA: SharedRegistryLock<WpbtInfo> = SharedRegistryLock::new(WpbtInfo {
+static WPBT_DATA: IrqSafeSpinLock<WpbtInfo> = IrqSafeSpinLock::new(WpbtInfo {
     handoff_size: 0,
     handoff_addr: 0,
     layout_type: 0,
@@ -8814,7 +8834,7 @@ impl MsctTables {
     };
 }
 
-static MSCT_DATA: SharedRegistryLock<MsctTables> = SharedRegistryLock::new(MsctTables::EMPTY);
+static MSCT_DATA: IrqSafeSpinLock<MsctTables> = IrqSafeSpinLock::new(MsctTables::EMPTY);
 static MSCT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_msct_body(body: &[u8]) -> u32 {
@@ -8948,7 +8968,7 @@ pub struct XenvInfo {
     pub event_vector: u32,
 }
 
-static XENV_DATA: SharedRegistryLock<XenvInfo> = SharedRegistryLock::new(XenvInfo {
+static XENV_DATA: IrqSafeSpinLock<XenvInfo> = IrqSafeSpinLock::new(XenvInfo {
     grant_table_base: 0,
     grant_table_size: 0,
     event_vector: 0,
@@ -9055,7 +9075,7 @@ pub struct TcpaInfo {
     pub log_area_phys: u64,
 }
 
-static TCPA_DATA: SharedRegistryLock<TcpaInfo> = SharedRegistryLock::new(TcpaInfo {
+static TCPA_DATA: IrqSafeSpinLock<TcpaInfo> = IrqSafeSpinLock::new(TcpaInfo {
     platform_class: 0,
     log_area_min: 0,
     log_area_phys: 0,
@@ -9150,7 +9170,7 @@ pub struct MchiInfo {
     pub base: u64,
 }
 
-static MCHI_DATA: SharedRegistryLock<MchiInfo> = SharedRegistryLock::new(MchiInfo {
+static MCHI_DATA: IrqSafeSpinLock<MchiInfo> = IrqSafeSpinLock::new(MchiInfo {
     interface_type: 0,
     protocols: 0,
     identifier: 0,
@@ -9274,7 +9294,7 @@ impl PhatTables {
     };
 }
 
-static PHAT_DATA: SharedRegistryLock<PhatTables> = SharedRegistryLock::new(PhatTables::EMPTY);
+static PHAT_DATA: IrqSafeSpinLock<PhatTables> = IrqSafeSpinLock::new(PhatTables::EMPTY);
 static PHAT_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_phat_body(body: &[u8]) -> u32 {
@@ -9375,8 +9395,7 @@ pub struct StaoInfo {
     pub ignore_uart: bool,
 }
 
-static STAO_DATA: SharedRegistryLock<StaoInfo> =
-    SharedRegistryLock::new(StaoInfo { ignore_uart: false });
+static STAO_DATA: IrqSafeSpinLock<StaoInfo> = IrqSafeSpinLock::new(StaoInfo { ignore_uart: false });
 static STAO_PARSED: AtomicBool = AtomicBool::new(false);
 
 fn parse_stao_body(body: &[u8]) {
@@ -9449,7 +9468,7 @@ pub struct UefiTableInfo {
     pub data_offset: u16,
 }
 
-static UEFI_DATA: SharedRegistryLock<UefiTableInfo> = SharedRegistryLock::new(UefiTableInfo {
+static UEFI_DATA: IrqSafeSpinLock<UefiTableInfo> = IrqSafeSpinLock::new(UefiTableInfo {
     identifier: [0u8; 16],
     data_offset: 0,
 });

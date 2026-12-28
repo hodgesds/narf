@@ -29,7 +29,7 @@ use crate::{
     intel_gpu_guc_transport::{TransportError, XeLpgTransport},
     intel_gpu_rcs::{GpuBacking, SubmitError},
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::{
     mem::ManuallyDrop,
     sync::atomic::{fence, Ordering},
@@ -192,7 +192,7 @@ struct Context<B: GpuBacking> {
     phase: Phase,
     deadline: u64,
     runtime: job_timeout::Runtime,
-    fence: Arc<CompletionFence>,
+    fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
     resident: Option<ResidentBatch>,
     user: Option<crate::intel_gpu_user::UserJob>,
     tail: u32,
@@ -322,7 +322,7 @@ struct Resources<A: BootAllocator> {
     contexts: Vec<Context<A::Backing>>,
     seed_image: Option<A::Backing>,
     seed_id: Option<u16>,
-    defaults_completion: Option<Arc<CompletionFence>>,
+    defaults_completion: Option<narf_lib::tcb_arena::TcbArc<CompletionFence>>,
     /// SLPC shared data; GuC may reach it until a proven reset.
     slpc: Option<A::Backing>,
 }
@@ -364,7 +364,7 @@ pub(crate) struct GuCScheduler<A: BootAllocator> {
 /// `usm`, and its resolutions come back to be written into the running jobs'
 /// tables before the GuC is answered.
 struct Faults {
-    usm: Arc<crate::intel_gpu_xe_usm::Usm>,
+    usm: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_xe_usm::Usm>,
     /// The PPGTT invalidation the replies in it wait for.
     inval: Option<FaultInval>,
     /// `PAGE_FAULT_RES_DESC` replies due, in order (CT full keeps them).
@@ -859,7 +859,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
     pub(crate) fn submit_probe(
         &mut self,
         now: u64,
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         self.admit()?;
         if !self.engines.contains(Engine::Rcs0) {
             return Err(SchedulingError::State);
@@ -1020,10 +1020,10 @@ impl<A: BootAllocator> GuCScheduler<A> {
     pub(crate) fn submit_user(
         &mut self,
         now: u64,
-        context: Arc<crate::intel_gpu_user::UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         batch: crate::intel_gpu_user::UserBatch,
         output: Option<&crate::intel_gpu_user::UserOutput<'_>>,
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         if self.user_epoch().is_none() || batch.0.platform() != Some(self.platform) {
             return Err(SchedulingError::State);
         }
@@ -1058,9 +1058,12 @@ impl<A: BootAllocator> GuCScheduler<A> {
         {
             return Err(SchedulingError::State);
         }
-        let claim = context
-            .claim(self.epoch, engine.lrc_pages(self.platform))
-            .map_err(SchedulingError::Residency)?;
+        let claim = crate::intel_gpu_user::UserContext::claim(
+            &context,
+            self.epoch,
+            engine.lrc_pages(self.platform),
+        )
+        .map_err(SchedulingError::Residency)?;
         self.user_submitted = true;
         self.submit_inner(now, engine, Some(batch.0), None, Some(claim), output)
     }
@@ -1077,7 +1080,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         &mut self,
         seed: ContextSeed,
         now: u64,
-    ) -> Result<Arc<CompletionFence>, SchedulingError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<CompletionFence>, SchedulingError> {
         if !self.can_prime() {
             return Err(SchedulingError::Busy);
         }
@@ -1086,7 +1089,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         }
         self.disable_wmtp = seed.disable_wmtp;
         let (id, _) = self.submit(now, Engine::Rcs0, None, Some(seed.commands()))?;
-        let completion = Arc::new(CompletionFence::new());
+        let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         self.resources.defaults_completion = Some(completion.clone());
         self.defaults = Defaults::Seed(Engine::Rcs0, id);
         Ok(completion)
@@ -1099,7 +1102,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
     pub(crate) fn begin_media_defaults(
         &mut self,
         now: u64,
-    ) -> Result<Arc<CompletionFence>, SchedulingError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<CompletionFence>, SchedulingError> {
         if !self.media_gt {
             return Err(SchedulingError::State);
         }
@@ -1109,7 +1112,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         let first = self.engines.iter().next().ok_or(SchedulingError::State)?;
         let seed = crate::intel_gpu_engine::media_seed(self.platform);
         let (id, _) = self.submit(now, first, None, Some(seed))?;
-        let completion = Arc::new(CompletionFence::new());
+        let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         self.resources.defaults_completion = Some(completion.clone());
         self.defaults = Defaults::Seed(first, id);
         Ok(completion)
@@ -1126,7 +1129,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         &mut self,
         now: u64,
         commands: &[u32],
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         self.admit()?;
         if !self.media_gt || !self.engines.contains(Engine::Gsccs0) || !self.defaults_ready() {
             return Err(SchedulingError::State);
@@ -1155,7 +1158,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         &mut self,
         now: u64,
         batch: ResidentBatch,
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         self.admit()?;
         if !self.media_gt || !self.engines.contains(Engine::Gsccs0) || !self.defaults_ready() {
             return Err(SchedulingError::State);
@@ -1174,7 +1177,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         now: u64,
         engine: Engine,
         words: &[u32],
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         self.admit()?;
         if !self.media_gt
             || !engine.is_decode()
@@ -1204,7 +1207,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         &mut self,
         now: u64,
         batch: ResidentBatch,
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         // SAFETY: the unchanged trusted-batch contract is forwarded.
         unsafe { self.submit_resident_on(now, Engine::Rcs0, batch) }
     }
@@ -1216,7 +1219,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         now: u64,
         engine: Engine,
         batch: ResidentBatch,
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         self.admit()?;
         if batch.platform() != Some(self.platform) || !self.engines.contains(engine) {
             return Err(SchedulingError::Address);
@@ -1238,7 +1241,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         now: u64,
         engine: Engine,
         words: &[u32],
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         self.admit()?;
         if words.is_empty() || !self.engines.contains(engine) {
             return Err(SchedulingError::Address);
@@ -1267,9 +1270,9 @@ impl<A: BootAllocator> GuCScheduler<A> {
     pub(crate) unsafe fn submit_trusted_on_user_context(
         &mut self,
         now: u64,
-        context: Arc<crate::intel_gpu_user::UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         words: &[u32],
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         self.admit()?;
         if words.is_empty() {
             return Err(SchedulingError::Address);
@@ -1293,9 +1296,12 @@ impl<A: BootAllocator> GuCScheduler<A> {
         {
             return Err(SchedulingError::State);
         }
-        let claim = context
-            .claim(epoch, engine.lrc_pages(self.platform))
-            .map_err(SchedulingError::Residency)?;
+        let claim = crate::intel_gpu_user::UserContext::claim(
+            &context,
+            epoch,
+            engine.lrc_pages(self.platform),
+        )
+        .map_err(SchedulingError::Residency)?;
         self.user_submitted = true;
         self.submit_inner(now, engine, None, Some(words.to_vec()), Some(claim), None)
     }
@@ -1306,7 +1312,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         engine: Engine,
         resident: Option<ResidentBatch>,
         prefix: Option<Vec<u32>>,
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         self.submit_inner(now, engine, resident, prefix, None, None)
     }
 
@@ -1329,7 +1335,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         prefix: Option<Vec<u32>>,
         user: Option<crate::intel_gpu_user::ContextClaim>,
         output: Option<&crate::intel_gpu_user::UserOutput<'_>>,
-    ) -> Result<(u16, Arc<CompletionFence>), SchedulingError> {
+    ) -> Result<(u16, narf_lib::tcb_arena::TcbArc<CompletionFence>), SchedulingError> {
         if !self.published || self.lost {
             return Err(SchedulingError::State);
         }
@@ -1623,7 +1629,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
             None
         };
         let tail = image.read32(REGS + 7 * 4);
-        let completion = Arc::new(CompletionFence::new());
+        let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         if let Some(batch) = &resident {
             if let Err(error) = batch.reserve(&completion) {
                 if let Some(group) = parallel {
@@ -2240,7 +2246,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
     /// GT of a USM device only; the standalone media GT keeps none.
     pub(crate) fn set_usm(
         &mut self,
-        usm: Arc<crate::intel_gpu_xe_usm::Usm>,
+        usm: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_xe_usm::Usm>,
         total_eus: usize,
     ) -> Result<(), SchedulingError> {
         if self.media_gt || !crate::intel_gpu_xe_vm::svm::has_usm(self.platform) {

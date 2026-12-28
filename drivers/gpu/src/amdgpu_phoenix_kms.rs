@@ -208,11 +208,11 @@ impl Display {
 }
 struct Owners {
     current: Option<Display>,
-    retired: Vec<Display>,
+    retired: narf_lib::tcb_arena::TcbVec<Display>,
 }
 static OWNER: SharedMutex<Owners> = SharedMutex::new(Owners {
     current: None,
-    retired: Vec::new(),
+    retired: narf_lib::tcb_arena::TcbVec::new(),
 });
 #[derive(Clone, Copy)]
 struct Clock {
@@ -377,12 +377,12 @@ pub(crate) fn fixed_card(fb: GenericFb) -> Card {
         connector_type_id: 1,
         status: ConnectorStatus::Connected,
         encoder_id: Some(ENCODER),
-        modes: alloc::vec![mode(fb)],
+        modes: [mode(fb)].into_iter().collect(),
     });
     c.native.push(NativeOutput {
         connector: CONNECTOR,
         edid: None,
-        timings: alloc::vec![timing(fb)],
+        timings: [timing(fb)].into_iter().collect(),
         broadcast_rgb: None,
         vrr_capable: None,
         colorspace: None,

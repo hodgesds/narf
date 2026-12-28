@@ -132,7 +132,7 @@ impl Drop for Heap {
     }
 }
 
-fn vram_object(state: &GemState, bytes: u64) -> Option<Arc<GemObject>> {
+fn vram_object(state: &GemState, bytes: u64) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
     let mut request = [0u8; 32];
     request[..8].copy_from_slice(&bytes.to_le_bytes());
     request[8..16].copy_from_slice(&PAGE_SIZE.to_le_bytes());
@@ -271,7 +271,7 @@ fn a_move_survives_a_lease_taken_while_it_copies() -> TestResult {
     // The open's first handle.
     if !state
         .get(HANDLE_BASE)
-        .is_some_and(|o| Arc::ptr_eq(&o, &object))
+        .is_some_and(|o| narf_lib::tcb_arena::TcbArc::ptr_eq(&o, &object))
     {
         return TestResult::Fail("handle");
     }

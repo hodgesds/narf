@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// `drm_gem_name_info`'s header; no flink name exists to follow it.
 pub(crate) const GEM_NAMES_HEADER: &str = "  name     size handles refcount\n";
@@ -57,7 +57,8 @@ struct Made {
     links: Vec<String>,
 }
 
-static MADE: SharedRegistryLock<Vec<Made>> = SharedRegistryLock::new(Vec::new());
+static MADE: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Made>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `drm_core_init` → `debugfs_create_dir("dri", NULL)`, and the hook that
 /// keeps it in step with the registry.

@@ -59,7 +59,7 @@ use narf_drivers_i2c::registry::I2cAdapter;
 use narf_drivers_i2c::smbus::{I2cFunc, SmbusOp};
 use narf_drivers_i2c::xfer::errno::{EBUSY, EIO, EPROTO, EREMOTEIO, ETIMEDOUT};
 use narf_drivers_i2c::{I2cBus, I2cError, I2cMsg, I2cOp};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 // ── drm_dp.h request / reply encoding ────────────────────────────────
 
@@ -594,7 +594,8 @@ struct Registered {
     adapter: Arc<I2cAdapter>,
 }
 
-static CHANNELS: SharedRegistryLock<Vec<Registered>> = SharedRegistryLock::new(Vec::new());
+static CHANNELS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Registered>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `drm_dp_aux_register` for a channel of card `card` (the key the
 /// card's [`crate::drm_i2c`] adapters use): the `/dev/drm_dp_aux<N>`

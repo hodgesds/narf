@@ -66,6 +66,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_crypto::sha256::Sha256;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 use narf_tpm::TpmError;
 
 // ── TCG event types ────────────────────────────────────────────────
@@ -160,7 +161,7 @@ pub struct Measurement {
 /// `IrqSafeSpinLock` so a measurement triggered from an IRQ context
 /// (TPM interrupts, ACPI events) can safely append without racing the
 /// boot-path appender.
-static LOG: IrqSafeSpinLock<Vec<Measurement>> = IrqSafeSpinLock::new(Vec::new());
+static LOG: IrqSafeSpinLock<TcbVec<Measurement>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Software replay of the hardware PCRs. Indexed by PCR number.
 /// Boot starts with all zeros, matching the TPM's reset state.
@@ -846,7 +847,7 @@ pub async fn measure_firmware_blob(
 
 /// Returns a copy of the measurement log.
 pub fn get_log() -> Vec<Measurement> {
-    LOG.lock().clone()
+    LOG.lock().iter().cloned().collect()
 }
 
 /// Public alias for the userspace attestation surface. Matches the

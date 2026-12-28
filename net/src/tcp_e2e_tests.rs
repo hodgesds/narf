@@ -55,7 +55,7 @@ use alloc::vec::Vec;
 use ::core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::arp_cache;
 use crate::iface;
@@ -224,7 +224,7 @@ impl Wire {
     }
 }
 
-static WIRE: SharedRegistryLock<Wire> = SharedRegistryLock::new(Wire::new());
+static WIRE: IrqSafeSpinLock<Wire> = IrqSafeSpinLock::new(Wire::new());
 /// When set, a quiet `wire_drain` advances the virtual clock. Lets the
 /// busy-wait inside `connect` recover a lost SYN / SYN-ACK without waiting
 /// out a real RTO.

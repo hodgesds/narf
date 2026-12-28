@@ -1094,7 +1094,7 @@ fn e2e_cap_gate_blocks_undeclared() -> TestResult {
 
     // Manifest that *doesn't* declare BlockDevice.
     let mf_no = crate::manifest::Manifest {
-        name: "e2e_cap_no".to_string(),
+        name: "e2e_cap_no".to_string().into(),
         ..Default::default()
     };
     let r = crate::symbols::resolve("narf_block_register_block_device", None, &mf_no);
@@ -1105,11 +1105,12 @@ fn e2e_cap_gate_blocks_undeclared() -> TestResult {
 
     // Same export + manifest that DOES declare the cap → resolves.
     let mf_yes = crate::manifest::Manifest {
-        name: "e2e_cap_yes".to_string(),
+        name: "e2e_cap_yes".to_string().into(),
         required_caps: alloc::vec![crate::manifest::RequiredCap {
             kind: CapKind::BlockDevice,
             right: 0b0_0010, // Write
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let r2 = crate::symbols::resolve("narf_block_register_block_device", None, &mf_yes);
@@ -4284,7 +4285,9 @@ kernel_test_in!("modules/e2e/wired", e2e_module_carrier_ownership);
 
 /// Load the staged LED trigger module `stem` and return it, or the
 /// reason it could not be loaded.
-fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, TestResult> {
+fn load_ledtrig_fixture(
+    stem: &str,
+) -> Result<narf_lib::tcb_arena::TcbArc<crate::Module>, TestResult> {
     load_led_fixture_seeded(stem, || {})
 }
 
@@ -4293,7 +4296,7 @@ fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, T
 fn load_led_fixture_seeded(
     stem: &str,
     seed: impl FnOnce(),
-) -> Result<alloc::sync::Arc<crate::Module>, TestResult> {
+) -> Result<narf_lib::tcb_arena::TcbArc<crate::Module>, TestResult> {
     let Some(initramfs) = narf_initramfs::staged() else {
         return Err(TestResult::Skip("kernel booted without a test initramfs"));
     };
@@ -4335,7 +4338,7 @@ fn ledtrig_test_led(
 /// Unload `module` and check the LEDs fell back to no trigger and the
 /// trigger names left the registry.
 fn unload_ledtrig(
-    module: alloc::sync::Arc<crate::Module>,
+    module: narf_lib::tcb_arena::TcbArc<crate::Module>,
     name: &str,
     leds: &[&alloc::sync::Arc<dyn narf_drivers_leds::LedDevice>],
     triggers: &[&str],

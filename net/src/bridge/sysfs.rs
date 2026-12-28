@@ -9,7 +9,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::port::{
     self, BR_BCAST_FLOOD, BR_BPDU_GUARD, BR_FLOOD, BR_HAIRPIN_MODE, BR_ISOLATED, BR_LEARNING,
@@ -70,7 +70,7 @@ const FLAG_FILES: &[(&str, u16, u32)] = &[
     ("isolated", port::IFLA_BRPORT_ISOLATED, BR_ISOLATED),
 ];
 
-static HOOK: SharedRegistryLock<Option<fn(&str)>> = SharedRegistryLock::new(None);
+static HOOK: IrqSafeSpinLock<Option<fn(&str)>> = IrqSafeSpinLock::new(None);
 
 /// Install what gives a device its `brport/` and a bridge its `brif/`, by
 /// [`bridge_of_port`] and [`super::is_bridge_master`], and takes `brport/`

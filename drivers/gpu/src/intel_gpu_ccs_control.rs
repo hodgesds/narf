@@ -10,12 +10,12 @@
 //! retains that gate until a verified fresh ready epoch. Sysfs never touches
 //! hardware, waits for the worker, or reopens an uncertain transaction.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc};
 use narf_filesystem::{
     sysfs::{kobject_add_attr, kobject_add_writable_attr, Kobject},
     FsError,
 };
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
     intel_gpu_aux::MmioWindow,
@@ -35,11 +35,11 @@ struct Clients {
 }
 
 #[derive(Debug)]
-struct ClientGate(SharedRegistryLock<Clients>);
+struct ClientGate(IrqSafeSpinLock<Clients>);
 
 impl Default for ClientGate {
     fn default() -> Self {
-        Self(SharedRegistryLock::new(Clients::default()))
+        Self(IrqSafeSpinLock::new(Clients::default()))
     }
 }
 
@@ -47,7 +47,7 @@ impl Default for ClientGate {
 /// descriptors share one file lease, as Linux's drm_file does.
 #[derive(Debug)]
 pub struct ClientLease {
-    gate: Arc<ClientGate>,
+    gate: narf_lib::tcb_arena::TcbArc<ClientGate>,
 }
 
 impl Drop for ClientLease {
@@ -58,13 +58,13 @@ impl Drop for ClientLease {
 }
 
 impl ClientGate {
-    fn open(self: &Arc<Self>) -> Result<ClientLease, FsError> {
-        let mut clients = self.0.lock();
+    fn open(this: &narf_lib::tcb_arena::TcbArc<Self>) -> Result<ClientLease, FsError> {
+        let mut clients = this.0.lock();
         if clients.blocked {
             return Err(FsError::Busy);
         }
         clients.count = clients.count.checked_add(1).ok_or(FsError::Busy)?;
-        Ok(ClientLease { gate: self.clone() })
+        Ok(ClientLease { gate: this.clone() })
     }
 
     fn close_if_empty(&self) -> Result<(), FsError> {
@@ -91,10 +91,11 @@ mod devfs_tests;
 
 struct Entry {
     index: u32,
-    gate: Arc<ClientGate>,
+    gate: narf_lib::tcb_arena::TcbArc<ClientGate>,
     control: Option<Arc<Control>>,
 }
-static CARDS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
+static CARDS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Only registered Intel card indices can allocate a card-lifetime gate.
 /// This also tracks opens made before firmware/backend publication. While
@@ -108,7 +109,7 @@ pub(crate) fn client_open(index: u32) -> Result<Option<ClientLease>, FsError> {
         let mut cards = CARDS.lock();
         gate(&mut cards, index)
     };
-    gate.open().map(Some)
+    ClientGate::open(&gate).map(Some)
 }
 
 /// Whether the gate of `index` is closed by a start, a mode change or the
@@ -141,7 +142,7 @@ pub(crate) fn owner_failed(index: u32, failed: bool) {
 /// Initial driver-FLR excludes even clients opened before backend publication.
 /// Cancellation/failure keeps this gate closed; only verified ready reopens it.
 #[derive(Debug)]
-pub(crate) struct TakeoverClients(Arc<ClientGate>);
+pub(crate) struct TakeoverClients(narf_lib::tcb_arena::TcbArc<ClientGate>);
 impl TakeoverClients {
     pub(crate) fn release(self) {
         self.0.reopen();
@@ -156,11 +157,14 @@ pub(crate) fn takeover_clients(index: u32) -> Result<TakeoverClients, FsError> {
     Ok(TakeoverClients(gate))
 }
 
-fn gate(cards: &mut Vec<Entry>, index: u32) -> Arc<ClientGate> {
+fn gate(
+    cards: &mut narf_lib::tcb_arena::TcbVec<Entry>,
+    index: u32,
+) -> narf_lib::tcb_arena::TcbArc<ClientGate> {
     if let Some(entry) = cards.iter().find(|entry| entry.index == index) {
         return entry.gate.clone();
     }
-    let gate = Arc::new(ClientGate::default());
+    let gate = narf_lib::tcb_arena::TcbArc::new(ClientGate::default());
     cards.push(Entry {
         index,
         gate: gate.clone(),
@@ -212,14 +216,14 @@ struct State {
 /// it before entering DRM, namespace, or GT locks.
 #[derive(Debug)]
 pub struct Control {
-    gate: Arc<ClientGate>,
-    state: SharedRegistryLock<State>,
+    gate: narf_lib::tcb_arena::TcbArc<ClientGate>,
+    state: IrqSafeSpinLock<State>,
 }
 
 impl Control {
     #[cfg(feature = "kernel-test")]
     pub(crate) fn fixture() -> Self {
-        Self::with_gate(Arc::new(ClientGate::default()))
+        Self::with_gate(narf_lib::tcb_arena::TcbArc::new(ClientGate::default()))
     }
 
     #[cfg(feature = "kernel-test")]
@@ -250,10 +254,10 @@ impl Control {
         )
     }
 
-    fn with_gate(gate: Arc<ClientGate>) -> Self {
+    fn with_gate(gate: narf_lib::tcb_arena::TcbArc<ClientGate>) -> Self {
         Self {
             gate,
-            state: SharedRegistryLock::new(State {
+            state: IrqSafeSpinLock::new(State {
                 available: false,
                 confirmed: None,
                 next: 1,

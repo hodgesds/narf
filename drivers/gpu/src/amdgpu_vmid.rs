@@ -48,9 +48,6 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
-use alloc::vec::Vec;
-
 // ── VMID count + constants ──────────────────────────────────────
 
 /// Total VMIDs per VM hub. AMD GPUs since Vega expose 16; older
@@ -96,8 +93,8 @@ impl VmHub {
 pub type Pasid = u16;
 
 /// The PASIDs in use, one bit each (`amdgpu_pasid_alloc`'s IDA, 16 bits).
-static PASIDS: narf_lib::sync::SharedRegistryLock<[u64; 1024]> =
-    narf_lib::sync::SharedRegistryLock::new([0; 1024]);
+static PASIDS: narf_lib::sync::IrqSafeSpinLock<[u64; 1024]> =
+    narf_lib::sync::IrqSafeSpinLock::new([0; 1024]);
 
 /// The last VM fault charged to a PASID, as Linux caches it per VM
 /// (`amdgpu_vm_update_fault_cache`): the faulting address, the hub's
@@ -110,8 +107,8 @@ pub struct FaultInfo {
     pub vmhub: u32,
 }
 
-static FAULTS: narf_lib::sync::SharedRegistryLock<alloc::collections::BTreeMap<Pasid, FaultInfo>> =
-    narf_lib::sync::SharedRegistryLock::new(alloc::collections::BTreeMap::new());
+static FAULTS: narf_lib::sync::IrqSafeSpinLock<crate::tcb_map::TcbMap<Pasid, FaultInfo>> =
+    narf_lib::sync::IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
 /// Charge a fault to `pasid` if it is allocated. As Linux, a zero status
 /// (a follow-on fault of the same burst) does not replace a useful one.
@@ -140,8 +137,8 @@ static IH_TRACKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicB
 /// before release may still sit in the IH ring; reusing the PASID before
 /// they are processed would charge them to its next owner. An empty-ring
 /// pass that started after release is the second increment past the mark.
-static RETIRING: narf_lib::sync::SharedRegistryLock<Vec<(Pasid, u64)>> =
-    narf_lib::sync::SharedRegistryLock::new(Vec::new());
+static RETIRING: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(Pasid, u64)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// An interrupt service drained its ring to empty after reading the write
 /// pointer: every IV written before that read has been attributed.
 pub fn ih_drained() {
@@ -153,7 +150,7 @@ pub fn track_ih_drains(on: bool) {
     IH_TRACKING.store(on, core::sync::atomic::Ordering::Release);
     if !on {
         let mut used = PASIDS.lock();
-        for (pasid, _) in RETIRING.lock().drain(..) {
+        for (pasid, _) in core::mem::take(&mut *RETIRING.lock()) {
             used[usize::from(pasid) / 64] &= !(1 << (pasid % 64));
         }
     }
@@ -233,17 +230,17 @@ impl VmidState {
 /// Per-hub VMID pool. Tracks which VMIDs are bound to which
 /// PASIDs + manages LRU eviction when a new PASID needs a slot
 /// and all VMIDs are taken.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct VmidPool {
     pub hub: VmHub,
     /// Per-VMID state. VMID 0 is permanently bound to the kernel.
-    pub slots: Vec<VmidState>,
+    pub slots: narf_lib::tcb_arena::TcbVec<VmidState>,
     /// Monotonic clock for LRU.
     next_tag: u64,
     /// LRU ordering (front = LRU). Used to pick eviction victims.
-    lru: VecDeque<u8>,
+    lru: narf_lib::tcb_arena::TcbDeque<u8>,
     /// PASID → VMID lookup. Set on bind, cleared on evict.
-    pasid_to_vmid: Vec<(Pasid, u8)>,
+    pasid_to_vmid: narf_lib::tcb_arena::TcbVec<(Pasid, u8)>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -263,7 +260,7 @@ pub enum VmidError {
 
 impl VmidPool {
     pub fn new(hub: VmHub) -> Self {
-        let mut slots = Vec::with_capacity(VMIDS_PER_HUB);
+        let mut slots = narf_lib::tcb_arena::TcbVec::new();
         // VMID 0 = kernel.
         slots.push(VmidState::Bound {
             pasid: 0,
@@ -277,8 +274,8 @@ impl VmidPool {
             hub,
             slots,
             next_tag: 1,
-            lru: VecDeque::new(),
-            pasid_to_vmid: Vec::new(),
+            lru: narf_lib::tcb_arena::TcbDeque::new(),
+            pasid_to_vmid: narf_lib::tcb_arena::TcbVec::new(),
         }
     }
 
@@ -353,8 +350,8 @@ impl VmidPool {
             *last_use_tag = new_tag;
         }
         // Move VMID to the back of the LRU.
-        if let Some(pos) = self.lru.iter().position(|v| *v == vmid) {
-            self.lru.remove(pos);
+        if self.lru.iter().any(|v| *v == vmid) {
+            self.lru.retain(|v| *v != vmid);
             self.lru.push_back(vmid);
         }
     }
@@ -368,8 +365,8 @@ impl VmidPool {
         if let Some(slot) = self.slots.get_mut(vmid as usize) {
             *slot = VmidState::Free;
         }
-        if let Some(pos) = self.lru.iter().position(|v| *v == vmid) {
-            self.lru.remove(pos);
+        if self.lru.iter().any(|v| *v == vmid) {
+            self.lru.retain(|v| *v != vmid);
         }
         self.pasid_to_vmid.retain(|(_, v)| *v != vmid);
     }
@@ -428,8 +425,8 @@ impl VmidPool {
         }
         // Bind to PASID 0 — sentinel for "kernel-pinned".
         // Remove from LRU + pasid map so it won't be evicted.
-        if let Some(pos) = self.lru.iter().position(|v| *v == vmid) {
-            self.lru.remove(pos);
+        if self.lru.iter().any(|v| *v == vmid) {
+            self.lru.retain(|v| *v != vmid);
         }
         self.pasid_to_vmid.retain(|(_, v)| *v != vmid);
         self.slots[vmid as usize] = VmidState::Bound {
@@ -506,9 +503,9 @@ pub struct GrabRequest {
 #[derive(Clone, Debug)]
 pub struct VmidManager {
     first: u8,
-    ids: Vec<GrabId>,
+    ids: narf_lib::tcb_arena::TcbVec<GrabId>,
     /// VMID indices into `ids`, least recently used first.
-    lru: Vec<u8>,
+    lru: narf_lib::tcb_arena::TcbVec<u8>,
 }
 
 impl VmidManager {
@@ -517,7 +514,7 @@ impl VmidManager {
         let count = usize::from(last.saturating_sub(first)) + 1;
         Self {
             first,
-            ids: alloc::vec![GrabId::default(); count],
+            ids: (0..count).map(|_| GrabId::default()).collect(),
             lru: (0..count as u8).collect(),
         }
     }

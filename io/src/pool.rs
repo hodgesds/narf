@@ -27,11 +27,11 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::{alloc_coherent, DmaBuffer};
 
@@ -51,7 +51,7 @@ pub struct DmaPoolStats {
 /// queue pairs serializes their completion paths and does not scale.
 #[derive(Debug)]
 pub struct DmaPool {
-    free: IrqSafeSpinLock<Vec<DmaBuffer>>,
+    free: IrqSafeSpinLock<TcbVec<DmaBuffer>>,
     buf_len: usize,
     domain: DomainId,
     /// The device fresh buffers are allocated for (`dma_alloc_coherent(dev,
@@ -69,7 +69,7 @@ impl DmaPool {
     /// can hold one in a `static` and fill it lazily on first `acquire`.
     pub const fn new(buf_len: usize, domain: DomainId, cap: usize) -> Self {
         Self {
-            free: IrqSafeSpinLock::new(Vec::new()),
+            free: IrqSafeSpinLock::new(TcbVec::new()),
             buf_len,
             domain,
             dev: None,
@@ -138,17 +138,15 @@ impl DmaPool {
             return true;
         }
 
-        let mut replacement = Vec::new();
-        if replacement.try_reserve_exact(self.cap).is_err() {
-            return false;
-        }
+        let mut replacement = TcbVec::new();
+        replacement.reserve(self.cap);
 
         let mut free = self.free.lock();
         if free.capacity() >= self.cap {
             return true;
         }
         debug_assert!(free.len() <= self.cap);
-        replacement.extend(free.drain(..));
+        replacement.append(&mut free);
         *free = replacement;
         true
     }

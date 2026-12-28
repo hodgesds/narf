@@ -13,7 +13,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::mutex::SharedMutexGuard;
+use narf_lib::mutex::MutexGuard;
 
 use super::open::{caller_keeps_suidgid, caller_lock_owner, O_APPEND, O_DIRECT};
 use super::{FuseConnection, FuseHandle, FuseInode, EIO, MAX_FILE_SIZE, PAGE, STATX_MODSIZE};
@@ -39,7 +39,7 @@ impl Drop for Beside<'_> {
 
 /// What a direct write holds while it goes on.
 enum DirectLock<'a> {
-    Alone { _guard: SharedMutexGuard<'a, ()> },
+    Alone { _guard: MutexGuard<'a, ()> },
     Beside { _guard: Beside<'a> },
 }
 
@@ -459,7 +459,7 @@ impl FuseHandle {
 impl FuseInode {
     /// `inode_lock`: nobody else changes the file. The direct writes that go on
     /// beside each other end first.
-    pub(super) async fn lock(&self) -> Result<SharedMutexGuard<'_, ()>, FsError> {
+    pub(super) async fn lock(&self) -> Result<MutexGuard<'_, ()>, FsError> {
         let guard = killable(self.changes.lock())
             .await
             .ok_or(FsError::Interrupted)?;

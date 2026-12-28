@@ -574,8 +574,9 @@ fn read_rapl_energy_uj(_cpu: u64, _domain: RaplDomain) -> u64 {
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_LATENCY_TOKEN: AtomicU64 = AtomicU64::new(1);
-static LATENCY_HINTS: narf_lib::sync::IrqSafeSpinLock<Vec<(LatencyToken, u32)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static LATENCY_HINTS: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(LatencyToken, u32)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn register_latency_hint(max_idle_us: u32) -> LatencyToken {
     let id = NEXT_LATENCY_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -642,8 +643,9 @@ fn apply_governor(_cpu: u64, _gov: Governor) {}
 
 // ── Concrete handlers — Phase 4 ──────────────────────────────────
 
-static ENERGY_BUDGETS: narf_lib::sync::IrqSafeSpinLock<Vec<(RaplDomain, u32, u32)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static ENERGY_BUDGETS: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(RaplDomain, u32, u32)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn apply_energy_budget(domain: RaplDomain, window_ms: u32, energy_mj: u32) {
     let mut g = ENERGY_BUDGETS.lock();

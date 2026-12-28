@@ -77,8 +77,8 @@ pub(crate) fn sys_open_by_handle_at(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok((-EBADF) as u64));
             return;
         }
-        let valid =
-            fd::with_table(current_task_id(), |t| t.get(mount_fd as u32).is_some()).unwrap_or(false);
+        let valid = fd::with_table(current_task_id(), |t| t.get(mount_fd as u32).is_some())
+            .unwrap_or(false);
         if !valid {
             ctx.set_return(SyscallReturn::ok((-EBADF) as u64));
             return;

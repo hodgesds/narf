@@ -42,7 +42,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::debugfs::copy_at;
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::drm::card::ConnectorType;
 use crate::intel_hdcp::HdcpError;
@@ -63,7 +63,9 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// The connector directories this module made: (card, connector id,
 /// connector name).
-static MADE: SharedRegistryLock<Vec<(u32, u32, String)>> = SharedRegistryLock::new(Vec::new());
+static MADE: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, u32, narf_lib::tcb_arena::TcbString)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Hook the connector files into `/sys/kernel/debug/dri` once, when HDCP
 /// first attaches to a card.
@@ -156,11 +158,12 @@ fn wanted() -> Vec<(u32, u32, String)> {
 /// DRM core may have replaced a card's directory since).
 fn refresh() {
     let want = wanted();
-    let stale: Vec<(u32, u32, String)> = {
+    let stale: narf_lib::tcb_arena::TcbVec<(u32, u32, narf_lib::tcb_arena::TcbString)> = {
         let mut made = MADE.lock();
-        let (keep, stale) = core::mem::take(&mut *made)
-            .into_iter()
-            .partition(|m| want.contains(m));
+        let (keep, stale) = core::mem::take(&mut *made).into_iter().partition(|m| {
+            want.iter()
+                .any(|w| w.0 == m.0 && w.1 == m.1 && w.2.as_str() == m.2.as_str())
+        });
         *made = keep;
         stale
     };
@@ -186,9 +189,13 @@ fn refresh() {
         let mut made = MADE.lock();
         if !made
             .iter()
-            .any(|m| m.0 == card && m.1 == connector && m.2 == name)
+            .any(|m| m.0 == card && m.1 == connector && m.2.as_str() == name.as_str())
         {
-            made.push((card, connector, name));
+            made.push((
+                card,
+                connector,
+                narf_lib::tcb_arena::TcbString::copy_from_str(&name),
+            ));
         }
     }
 }

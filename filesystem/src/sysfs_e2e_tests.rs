@@ -358,7 +358,7 @@ kernel_test_in!("sysfs_e2e/leds", smoke_leds_trigger_e2e);
 /// canned response. Mirrors what DevTpm0 does without needing the tpm crate.
 #[derive(Debug)]
 struct FakeTpmFileOps {
-    response: narf_lib::sync::SharedRegistryLock<Vec<u8>>,
+    response: narf_lib::sync::IrqSafeSpinLock<Vec<u8>>,
     response_ready: AtomicBool,
     canned_resp: Vec<u8>,
 }
@@ -366,7 +366,7 @@ struct FakeTpmFileOps {
 impl FakeTpmFileOps {
     fn new(canned_resp: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
-            response: narf_lib::sync::SharedRegistryLock::new(Vec::new()),
+            response: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
             response_ready: AtomicBool::new(false),
             canned_resp,
         })
@@ -627,9 +627,8 @@ fn smoke_power_supply_battery_and_ac() -> TestResult {
     sysfs_reset();
 
     let capacity: Arc<AtomicU32> = Arc::new(AtomicU32::new(73));
-    let status: Arc<narf_lib::sync::SharedRegistryLock<String>> = Arc::new(
-        narf_lib::sync::SharedRegistryLock::new("Charging".to_string()),
-    );
+    let status: Arc<narf_lib::sync::IrqSafeSpinLock<String>> =
+        Arc::new(narf_lib::sync::IrqSafeSpinLock::new("Charging".to_string()));
     let energy_full_design: u64 = 50_000;
 
     let class = class_register("power_supply");
@@ -724,9 +723,8 @@ fn smoke_watchdog_sysfs_kobject_e2e() -> TestResult {
     sysfs_reset();
 
     // Fake watchdog state — mirrors WatchdogState fields.
-    let identity: Arc<narf_lib::sync::SharedRegistryLock<String>> = Arc::new(
-        narf_lib::sync::SharedRegistryLock::new("FAKE TCO".to_string()),
-    );
+    let identity: Arc<narf_lib::sync::IrqSafeSpinLock<String>> =
+        Arc::new(narf_lib::sync::IrqSafeSpinLock::new("FAKE TCO".to_string()));
     let active: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let kick_count: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
     let timeout_secs: Arc<AtomicU32> = Arc::new(AtomicU32::new(30));
@@ -1179,7 +1177,7 @@ fn smoke_sound_sysfs_and_devfs_hook_e2e() -> TestResult {
 
     // Uninstall the fake delegate (best-effort; no unregister_snd_dir API).
     // Reinstall with None to avoid polluting other tests.
-    // (The static SND_DIR is SharedRegistryLock<Option<Arc<dyn DirOps>>>;
+    // (The static SND_DIR is IrqSafeSpinLock<Option<Arc<dyn DirOps>>>;
     //  register_snd_dir overwrites it on every call — calling with a
     //  different delegate is idempotent.)
 

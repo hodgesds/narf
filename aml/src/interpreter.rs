@@ -41,23 +41,25 @@
 //! boot code, or a module through the AML kabi export all
 //! evaluate with ACPI+FRAME rights and never their own domain;
 //! evaluating AML cannot widen a module caller to FRAME.
-//! Namespace objects, live values, method results, resource
-//! decodings and every runtime registry allocate on the shared
-//! seam (`crate::shared`), so they escape to callers in every
-//! domain without faulting them or charging ACPI's quota;
-//! evaluation-private locals stay ACPI-tagged and never escape.
-//! Operation-region handlers nest their family domain at
-//! dispatch (EC/IPMI/PCC in ACPI, GPIO/SMBus/GenericSerialBus
-//! in DRIVER_3), Notify handlers nest their registered domain,
-//! and the platform dispatch tasks (SCI drain, thermal monitor,
-//! _AEI drain, PMF) are declared ACPI. Stack depth is bounded
-//! by the method/nesting budgets in `lib.rs`; the owner already
-//! runs preemption-pinned with the interpreter held and
-//! releases it to sleep, and the nested scope spans those
-//! sleeps on a stackful task.
+//! Stored namespace objects, live values and every runtime
+//! registry are arena-backed (`TcbVec`/`TcbString`/`TcbArc`
+//! under `IrqSafeSpinLock`), and method results and resource
+//! decodings allocate on the shared seam (`crate::shared`), so
+//! both escape to callers in every domain without faulting them
+//! or charging ACPI's quota; evaluation-private locals stay
+//! ACPI-tagged and never escape. Operation-region handlers nest
+//! their family domain at dispatch (EC/IPMI/PCC in ACPI,
+//! GPIO/SMBus/GenericSerialBus in DRIVER_3), Notify handlers
+//! nest their registered domain, and the platform dispatch
+//! tasks (SCI drain, thermal monitor, _AEI drain, PMF) are
+//! declared ACPI. Stack depth is bounded by the
+//! method/nesting budgets in `lib.rs`; the owner already runs
+//! preemption-pinned with the interpreter held and releases it
+//! to sleep, and the nested scope spans those sleeps on a
+//! stackful task.
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::sleep_pumps::{block_nested, NestedBlock};
 use narf_scheduler::{preempt_disable, PreemptGuard};
 
@@ -88,7 +90,7 @@ struct Interpreter {
 }
 
 /// ACPICA's `ACPI_MTX_INTERPRETER`.
-static INTERPRETER: SharedRegistryLock<Interpreter> = SharedRegistryLock::new(Interpreter {
+static INTERPRETER: IrqSafeSpinLock<Interpreter> = IrqSafeSpinLock::new(Interpreter {
     owner: None,
     depth: 0,
     on_cpu: None,
@@ -238,7 +240,7 @@ const SERIALIZED: u8 = 1 << 3;
 /// A method mutex that is held (`method_desc->method.mutex`).
 #[derive(Debug)]
 struct HeldMethod {
-    path: crate::shared::SharedString,
+    path: narf_lib::tcb_arena::TcbString,
     owner: ExecutionOwner,
     /// `acquisition_depth`: the owner's recursive calls.
     depth: u32,
@@ -248,8 +250,10 @@ struct HeldMethod {
     polled_on: Option<usize>,
 }
 
-static METHODS: SharedRegistryLock<crate::shared::SharedVec<HeldMethod>> =
-    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+/// Arena-backed: method mutexes are taken by evaluations in
+/// any domain and released/waited on from others.
+static METHODS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<HeldMethod>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// How an attempt to take a method mutex ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,7 +282,7 @@ impl Drop for MethodRun<'_> {
         };
         let outer_level = {
             let mut methods = METHODS.lock();
-            let Some(index) = methods.iter().position(|m| m.path == self.path) else {
+            let Some(index) = methods.iter().position(|m| m.path.as_str() == self.path) else {
                 return;
             };
             let held = &mut methods[index];
@@ -305,9 +309,9 @@ fn try_begin(
     polled_on: Option<usize>,
 ) -> Option<Attempt> {
     let mut methods = METHODS.lock();
-    let Some(held) = methods.iter_mut().find(|m| m.path == path) else {
+    let Some(held) = methods.iter_mut().find(|m| m.path.as_str() == path) else {
         methods.push(HeldMethod {
-            path: crate::shared::SharedString::from(path),
+            path: narf_lib::tcb_arena::TcbString::copy_from_str(path),
             owner,
             depth: 1,
             outer_level,

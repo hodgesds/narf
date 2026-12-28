@@ -8,7 +8,6 @@
 use super::*;
 use crate::intel_gpu_color::{Profile, GAMMA, MODE};
 use crate::intel_gpu_gt::Gen12Platform;
-use alloc::sync::Weak;
 use core::pin::Pin;
 
 const SURF: u64 = 0x7019c;
@@ -57,7 +56,7 @@ fn fixture(family: Gen12Platform) -> (MockPlatform, ModeState, queue::Queue, Wor
             connector_type_id: 1,
             status: crate::drm::card::ConnectorStatus::Connected,
             encoder_id: Some(2),
-            modes: vec![fixed],
+            modes: [fixed].into_iter().collect(),
         });
     }
     let q = queue::Queue::new(mode.clone());
@@ -90,7 +89,10 @@ fn frame(mode: &ModeState, open: u64) -> Option<u32> {
         Err(e) => panic!("Gen12 joint WC frame: {e:?}"),
     }
 }
-fn weak(mode: &ModeState, fb: u32) -> Weak<crate::intel_gpu_gem::GemObject> {
+fn weak(
+    mode: &ModeState,
+    fb: u32,
+) -> narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject> {
     Arc::downgrade(
         &mode
             .lock()

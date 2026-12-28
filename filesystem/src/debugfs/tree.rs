@@ -22,11 +22,13 @@
 //! that directory, and bring the owner's entries up to date with the
 //! idempotent builder calls below.
 
+use crate::tcb_map::ArenaString;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
@@ -175,7 +177,7 @@ struct FileNode {
 
 struct SymlinkNode {
     ino: u64,
-    target: String,
+    target: ArenaString,
 }
 
 /// A refresh hook (see [`DebugDir::set_refresh`]).
@@ -183,8 +185,8 @@ type Refresh = fn();
 
 pub(super) struct DirNode {
     ino: u64,
-    entries: SharedRegistryLock<Vec<(String, Node)>>,
-    refresh: SharedRegistryLock<Vec<(&'static str, Refresh)>>,
+    entries: IrqSafeSpinLock<TcbVec<(ArenaString, Node)>>,
+    refresh: IrqSafeSpinLock<TcbVec<(&'static str, Refresh)>>,
 }
 
 #[derive(Clone)]
@@ -218,8 +220,8 @@ impl DirNode {
     pub(super) fn new(ino: u64) -> Self {
         Self {
             ino,
-            entries: SharedRegistryLock::new(Vec::new()),
-            refresh: SharedRegistryLock::new(Vec::new()),
+            entries: IrqSafeSpinLock::new(TcbVec::new()),
+            refresh: IrqSafeSpinLock::new(TcbVec::new()),
         }
     }
 
@@ -227,7 +229,7 @@ impl DirNode {
         self.entries
             .lock()
             .iter()
-            .find(|(n, _)| n == name)
+            .find(|(n, _)| n.as_str() == name)
             .map(|(_, node)| node.clone())
     }
 
@@ -237,10 +239,10 @@ impl DirNode {
             return Err(FsError::InvalidPath);
         }
         let mut entries = self.entries.lock();
-        if entries.iter().any(|(n, _)| n == name) {
+        if entries.iter().any(|(n, _)| n.as_str() == name) {
             return Err(FsError::AlreadyExists);
         }
-        entries.push((String::from(name), node));
+        entries.push((ArenaString::copy_from_str(name), node));
         Ok(())
     }
 
@@ -259,7 +261,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// The tree under `/sys/kernel/debug` (beside the fixed `sched/`).
-static ROOT: SharedRegistryLock<Option<Arc<DirNode>>> = SharedRegistryLock::new(None);
+static ROOT: IrqSafeSpinLock<Option<Arc<DirNode>>> = IrqSafeSpinLock::new(None);
 
 pub(super) fn root_node() -> Arc<DirNode> {
     ROOT.lock()
@@ -346,7 +348,7 @@ impl DebugDir {
             .entries
             .lock()
             .iter()
-            .map(|(n, _)| n.clone())
+            .map(|(n, _)| String::from(n.as_str()))
             .collect()
     }
 
@@ -379,7 +381,7 @@ impl DebugDir {
         }
         let node = Arc::new(SymlinkNode {
             ino: super::alloc_ino(),
-            target: String::from(target),
+            target: ArenaString::copy_from_str(target),
         });
         self.0.insert(name, Node::Symlink(node))
     }
@@ -387,7 +389,7 @@ impl DebugDir {
     /// The target of symlink `name`.
     pub fn symlink_target(&self, name: &str) -> Option<String> {
         match self.0.get(name)? {
-            Node::Symlink(s) => Some(s.target.clone()),
+            Node::Symlink(s) => Some(String::from(s.target.as_str())),
             _ => None,
         }
     }
@@ -465,7 +467,7 @@ impl TreeDir {
             .entries
             .lock()
             .iter()
-            .map(|(n, node)| (n.clone(), node.file_type()))
+            .map(|(n, node)| (String::from(n.as_str()), node.file_type()))
             .collect()
     }
 }
@@ -485,7 +487,7 @@ impl DirOps for TreeDir {
         match self.0.get(name)? {
             Node::File(file) => Some(Arc::new(OpenFile {
                 node: file,
-                text: SharedRegistryLock::new(None),
+                text: IrqSafeSpinLock::new(None),
             })),
             Node::Symlink(link) => Some(Arc::new(LinkFile(link))),
             Node::Dir(_) | Node::Mounted(_) => None,
@@ -517,7 +519,7 @@ impl DirOps for TreeDir {
 /// offset 0 made, so reading on continues the same text (`seq_read`).
 struct OpenFile {
     node: Arc<FileNode>,
-    text: SharedRegistryLock<Option<Arc<String>>>,
+    text: IrqSafeSpinLock<Option<Arc<String>>>,
 }
 
 impl OpenFile {

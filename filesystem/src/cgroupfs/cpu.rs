@@ -51,6 +51,7 @@
 //! Linux ref: `kernel/sched/fair.c` (group scheduling, CFS bandwidth),
 //! `Documentation/admin-guide/cgroup-v2.rst` §"CPU".
 
+use crate::tcb_map::TcbMap;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -59,7 +60,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -90,8 +91,7 @@ static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 /// on both attach and detach; the first call for a key is the leaf,
 /// later calls are ancestors that must not republish (that was the
 /// root-overwrites-leaf bug). Detach at the leaf removes the entry.
-static LEAF_BY_KEY: SharedRegistryLock<BTreeMap<u64, Leaf>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static LEAF_BY_KEY: IrqSafeSpinLock<TcbMap<u64, Leaf>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// The nearest level of a task. To look at more than the id, let go of the lock
 /// first: the reference may turn out to be the last one.
@@ -155,16 +155,16 @@ impl Controller for CpuController {
             id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             me: me.clone(),
             parent,
-            children: SharedRegistryLock::new(Vec::new()),
-            weight: SharedRegistryLock::new(100),
+            children: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
+            weight: IrqSafeSpinLock::new(100),
             // `cpu.max`: (quota, period); None quota = "max".
-            quota: SharedRegistryLock::new(None),
+            quota: IrqSafeSpinLock::new(None),
             group: AtomicU64::new(0),
-            period: SharedRegistryLock::new(100_000),
-            burst: SharedRegistryLock::new(0),
-            idle: SharedRegistryLock::new(0),
-            members: SharedRegistryLock::new(BTreeSet::new()),
-            direct: SharedRegistryLock::new(BTreeSet::new()),
+            period: IrqSafeSpinLock::new(100_000),
+            burst: IrqSafeSpinLock::new(0),
+            idle: IrqSafeSpinLock::new(0),
+            members: IrqSafeSpinLock::new(crate::tcb_map::TcbSet::new()),
+            direct: IrqSafeSpinLock::new(crate::tcb_map::TcbSet::new()),
         });
         if let Some(parent) = &state.parent {
             parent.register_child(Arc::downgrade(&state));
@@ -182,22 +182,22 @@ pub struct CpuState {
     parent: Option<Arc<CpuState>>,
     /// Child cpu states (weak: the tree owns them), for subtree
     /// reapply on a tunable write.
-    children: SharedRegistryLock<Vec<Weak<CpuState>>>,
-    weight: SharedRegistryLock<u64>,
-    quota: SharedRegistryLock<Option<u64>>,
+    children: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Weak<CpuState>>>,
+    weight: IrqSafeSpinLock<u64>,
+    quota: IrqSafeSpinLock<Option<u64>>,
     /// The quota group of the `cpu.max` that is set, or was last; 0 before the
     /// first one. A new one each time a limit is set where there was none, since
     /// a task may refer to the one before. Read with `quota` locked.
     group: AtomicU64,
-    period: SharedRegistryLock<u64>,
-    burst: SharedRegistryLock<u64>,
-    idle: SharedRegistryLock<u64>,
+    period: IrqSafeSpinLock<u64>,
+    burst: IrqSafeSpinLock<u64>,
+    idle: IrqSafeSpinLock<u64>,
     /// Keys attached at this level or below (the chain walk charges
     /// every ancestor). Drives `cpu.stat` usage.
-    members: SharedRegistryLock<BTreeSet<u64>>,
+    members: IrqSafeSpinLock<crate::tcb_map::TcbSet<u64>>,
     /// Keys whose leaf is this cgroup. Only these are published with
     /// this level's effective config.
-    direct: SharedRegistryLock<BTreeSet<u64>>,
+    direct: IrqSafeSpinLock<crate::tcb_map::TcbSet<u64>>,
 }
 
 impl Drop for CpuState {

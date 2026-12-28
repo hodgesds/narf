@@ -17,7 +17,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_input::hid_device::{self, HidDevice, HidIoError, ReportType};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::devfs_uhid::{UhidFile, EVENT_SIZE};
 use crate::{wait_sync, FileOps, FsError, POLL_IN, POLL_OUT};
@@ -299,7 +299,7 @@ fn smoke_uhid_input_reports() -> TestResult {
     run(|| {
         let daemon = Daemon::new();
         let hid = daemon.create(VENDOR)?;
-        let seen = Arc::new(SharedRegistryLock::new(Vec::<Vec<u8>>::new()));
+        let seen = Arc::new(IrqSafeSpinLock::new(Vec::<Vec<u8>>::new()));
         let sink = seen.clone();
         hid.subscribe(Arc::new(move |report: &[u8]| {
             sink.lock().push(report.to_vec());

@@ -13,7 +13,7 @@
 //! bound first and `connect()` at those of the same parity, so listeners and
 //! outgoing connections keep out of each other's way while there is room.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::errno;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::ip_output::{get_random_u32, get_random_u32_below};
 
@@ -56,8 +56,7 @@ impl Default for Sysctls {
 }
 
 /// The namespaces that differ, or once differed, from the defaults.
-static SYSCTLS: SharedRegistryLock<BTreeMap<u64, Sysctls>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static SYSCTLS: IrqSafeSpinLock<TcbMap<u64, Sysctls>> = IrqSafeSpinLock::new(TcbMap::new());
 
 fn sysctls(net_ns_id: u64) -> Sysctls {
     SYSCTLS.lock().get(&net_ns_id).cloned().unwrap_or_default()

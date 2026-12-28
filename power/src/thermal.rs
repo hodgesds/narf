@@ -57,6 +57,7 @@ use narf_event_bus::{
     Subscriber as BusSubscriber, TopicRegistry,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// Cap-type marker for the thermal control surface.
 /// `Cap<Thermal, Grant>` authorises zone registration + subscriber
@@ -226,7 +227,7 @@ fn next_target(
 struct Cooling {
     dev: Arc<dyn CoolingDevice>,
     /// One for each trip point bound to it.
-    instances: Vec<Instance>,
+    instances: TcbVec<Instance>,
     /// The level it was last driven to; `None` before that, and after a
     /// resume.
     driven: Option<u8>,
@@ -254,11 +255,11 @@ impl Cooling {
 }
 
 struct Registry {
-    zones: Vec<ThermalZone>,
+    zones: TcbVec<ThermalZone>,
     /// Bus publisher; minted at `init()` time. Replaces the old
     /// `subscribers: Vec<Box<dyn Fn(&ThermalEvent)>>` callback list.
     publisher: Option<BusPublisher<ThermalEvent>>,
-    cooling_devices: Vec<Cooling>,
+    cooling_devices: TcbVec<Cooling>,
     /// Somebody is in [`drive_cooling`].
     driving: bool,
     /// Active-cooling governor. When set, each crossing in a zone that is not
@@ -314,9 +315,9 @@ pub fn init() {
         Err(_) => None,
     };
     *REG.lock() = Some(Registry {
-        zones: Vec::new(),
+        zones: TcbVec::new(),
         publisher,
-        cooling_devices: Vec::new(),
+        cooling_devices: TcbVec::new(),
         driving: false,
         policy: Some(Box::new(StepPolicy)),
         last_level: None,
@@ -339,7 +340,7 @@ pub fn register_cooling_device(
         .cooling_devices
         .push(Cooling {
             dev,
-            instances: Vec::new(),
+            instances: TcbVec::new(),
             driven: None,
         });
     drive_cooling();
@@ -446,7 +447,7 @@ pub fn manage_zone(zone: u32, trips: &[TripReading<'_>]) {
                 continue;
             };
             let (current, max) = (cooling.state(), cooling.max_state());
-            let mut instances: Vec<Instance> = trips
+            let mut instances: TcbVec<Instance> = trips
                 .iter()
                 .filter(|trip| trip.devices.iter().any(|device| &**device == path))
                 .map(|trip| {

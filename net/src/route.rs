@@ -50,6 +50,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::fib_rules::{RuleFlow, RuleSet, Shown, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
@@ -485,7 +486,7 @@ pub struct RouteResult {
 // ── Global table ───────────────────────────────────────────────────────
 
 /// The tables by their ID.
-type Tables = Vec<(u32, PrefixTrie<FibAlias>)>;
+type Tables = TcbVec<(u32, PrefixTrie<FibAlias>)>;
 
 /// The routing tables of a network namespace (`net->ipv4.fib_table_hash`).
 /// One that had a route stays, as in Linux (`fib_new_table`), while there are few.
@@ -517,7 +518,7 @@ fn table_in(tables: &mut Tables, id: u32) -> Option<&mut PrefixTrie<FibAlias>> {
 impl Fib {
     const fn new() -> Self {
         Self {
-            tables: Vec::new(),
+            tables: TcbVec::new(),
             rules: RuleSet::new(DEFAULT_RULES),
         }
     }

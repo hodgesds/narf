@@ -203,9 +203,7 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         MADV_FREE => match as_ref.madvise_free(base, len) {
             Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
             Err(narf_memory::AddressSpaceError::AlignmentMismatch)
-            | Err(narf_memory::AddressSpaceError::OutOfRange) => {
-                ctx.set_return(errno_ret(EINVAL))
-            }
+            | Err(narf_memory::AddressSpaceError::OutOfRange) => ctx.set_return(errno_ret(EINVAL)),
             Err(_) => ctx.set_return(errno_ret(ENOMEM)),
         },
         MADV_DONTNEED => match as_ref.madvise_dontneed(base, len) {
@@ -214,9 +212,7 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             // failure: Linux's madvise_walk_vmas returns ENOMEM when the
             // request spans an unmapped gap.
             Err(narf_memory::AddressSpaceError::AlignmentMismatch)
-            | Err(narf_memory::AddressSpaceError::OutOfRange) => {
-                ctx.set_return(errno_ret(EINVAL))
-            }
+            | Err(narf_memory::AddressSpaceError::OutOfRange) => ctx.set_return(errno_ret(EINVAL)),
             Err(_) => ctx.set_return(errno_ret(ENOMEM)),
         },
         // Guard markers (`madvise_guard_install` / `madvise_guard_remove`).
@@ -293,17 +289,14 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         // `ksm_madvise` on every mapped VMA of the range; a hole still
         // reports -ENOMEM after them, as for the hints below.
         MADV_MERGEABLE | MADV_UNMERGEABLE => {
-            match narf_memory::ksm::madvise(&as_ref, base.as_u64(), len, advice == MADV_MERGEABLE)
-            {
+            match narf_memory::ksm::madvise(&as_ref, base.as_u64(), len, advice == MADV_MERGEABLE) {
                 Ok(()) if as_ref.range_fully_mapped(base, len) => {
                     ctx.set_return(SyscallReturn::ok(0))
                 }
                 Ok(()) => ctx.set_return(errno_ret(ENOMEM)),
                 // `madvise_vma_behavior`: `if (error == -ENOMEM) error =
                 // -EAGAIN;`.
-                Err(narf_memory::ksm::KsmError::NoMemory) => {
-                    ctx.set_return(errno_ret(EAGAIN))
-                }
+                Err(narf_memory::ksm::KsmError::NoMemory) => ctx.set_return(errno_ret(EAGAIN)),
                 Err(_) => ctx.set_return(errno_ret(EINVAL)),
             }
         }
@@ -328,8 +321,13 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                 _ => (flags & !VM_HUGEPAGE) | VM_NOHUGEPAGE,
             };
             let start = base.as_u64();
-            if crate::mapped_file::madvise_unsplittable(as_ref.identity(), start, start + len, advise)
-                .is_err()
+            if crate::mapped_file::madvise_unsplittable(
+                as_ref.identity(),
+                start,
+                start + len,
+                advise,
+            )
+            .is_err()
             {
                 ctx.set_return(errno_ret(EINVAL));
             } else if as_ref.range_fully_mapped(base, len) {

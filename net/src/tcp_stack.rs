@@ -26,10 +26,10 @@
 //! - The sleep-pump that drives the retransmit / persist /
 //!   keepalive / delayed-ACK / TIME-WAIT timers between RX events.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::arp_cache;
 use crate::iface;
@@ -215,8 +215,8 @@ struct NeighTimer {
 
 type NeighKey = (alloc::string::String, [u8; 4]);
 
-static NEIGH_TIMERS: SharedRegistryLock<BTreeMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static NEIGH_TIMERS: IrqSafeSpinLock<TcbMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Arm `nt` for monotonic `at_ns` (`neigh_add_timer`).
 fn neigh_timer_arm(nt: &alloc::sync::Arc<NeighTimer>, at_ns: u64) {

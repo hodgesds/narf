@@ -34,6 +34,11 @@ pub(crate) fn sys_sched_getscheduler(ctx: &mut dyn TrapContext) {
         return;
     };
     let st = read_sched_state(task);
-    let word = st.policy | if st.reset_on_fork { SCHED_RESET_ON_FORK } else { 0 };
+    let word = st.policy
+        | if st.reset_on_fork {
+            SCHED_RESET_ON_FORK
+        } else {
+            0
+        };
     ctx.set_return(SyscallReturn::ok(word as u64));
 }

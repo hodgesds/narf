@@ -14,6 +14,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::OnceCell;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::errno::{EACCES, EEXIST, EINVAL, ENETUNREACH, ENOENT, ENOMEM};
 
@@ -343,7 +344,7 @@ impl From<FibRule> for Held {
     }
 }
 
-fn default_held(defaults: &[(u32, u32)]) -> Vec<Held> {
+fn default_held(defaults: &[(u32, u32)]) -> TcbVec<Held> {
     default_rules(defaults)
         .into_iter()
         .map(Held::from)
@@ -361,7 +362,7 @@ pub(crate) struct RuleSet {
     /// The priorities and tables of `fib_default_rules_init`.
     defaults: &'static [(u32, u32)],
     /// By priority; `None` while they are the default ones.
-    held: Option<Vec<Held>>,
+    held: Option<TcbVec<Held>>,
 }
 
 impl RuleSet {
@@ -385,7 +386,7 @@ impl RuleSet {
     /// with that priority (`dump_rules`). None are left when it gives none.
     pub(crate) fn list_from(&self, (priority, number): (u32, usize)) -> Vec<Shown> {
         const TAKEN: usize = 32;
-        let defaults: Vec<Held>;
+        let defaults: TcbVec<Held>;
         let rules = match &self.held {
             Some(rules) => rules,
             None => {
@@ -435,7 +436,7 @@ impl RuleSet {
 
     /// How many rules there are besides the default ones.
     pub(crate) fn len(&self) -> usize {
-        let held = self.held.as_ref().map_or(0, Vec::len);
+        let held = self.held.as_ref().map_or(0, |rules| rules.len());
         held.saturating_sub(self.defaults.len())
     }
 

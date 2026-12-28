@@ -34,12 +34,13 @@
 //! the bytes in `ingress_msg` go with the last map entry
 //! (`sk_psock_drop`).
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
+use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use narf_lib::{errno, sync::SharedRegistryLock};
+use narf_lib::{errno, sync::IrqSafeSpinLock};
 
 use crate::skmsg::{self, Psock, PSOCK_BACKLOG_MAX};
 use crate::tcp::core as tcp;
@@ -128,7 +129,7 @@ struct Conn {
     rx_on: AtomicBool,
     /// `psock->ingress_msg`; TCP's receive window bounds what waits behind
     /// it.
-    ingress: SharedRegistryLock<Ingress>,
+    ingress: IrqSafeSpinLock<Ingress>,
     /// One CPU at a time takes the stream, so that it is judged in order;
     /// `again` tells it that more came.
     busy: AtomicBool,
@@ -182,8 +183,7 @@ impl Conn {
     }
 }
 
-static CONNS: SharedRegistryLock<BTreeMap<u32, Arc<Conn>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static CONNS: IrqSafeSpinLock<TcbMap<u32, Arc<Conn>>> = IrqSafeSpinLock::new(TcbMap::new());
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether any connection has a psock (one load on the TCP receive path).
@@ -208,7 +208,7 @@ pub fn attach(tcb: u32, psock: &Arc<Psock>) -> bool {
         tcb,
         psock: Arc::downgrade(psock),
         rx_on: AtomicBool::new(false),
-        ingress: SharedRegistryLock::new(Ingress::default()),
+        ingress: IrqSafeSpinLock::new(Ingress::default()),
         busy: AtomicBool::new(false),
         again: AtomicBool::new(false),
         waited: AtomicBool::new(false),

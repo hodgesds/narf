@@ -44,7 +44,7 @@ struct Target {
 pub(crate) struct Owner<M: DisplayAccess + Clone> {
     io: M,
     lease: Option<Lease>,
-    object: Option<Arc<GemObject>>,
+    object: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
     dma: Option<Arc<narf_io::sg::PageList>>,
     installed: bool,
     front: Option<usize>,
@@ -108,7 +108,7 @@ impl<M: DisplayAccess + Clone> Owner<M> {
             return Err(FsError::Unsupported);
         }
         let key = io.ggtt_key().ok_or(FsError::Unsupported)?;
-        let lease = Ledger::for_bar(key, bar_len)?.reserve_cursor(BYTES)?;
+        let lease = Ledger::reserve_cursor(&Ledger::for_bar(key, bar_len)?, BYTES)?;
         for page in 0..BYTES / 4096 {
             let r = GGTT_ARRAY_BASE + (lease.start / 4096 + page) * 8;
             if io.read32(r) != 0 || io.read32(r + 4) != 0 {
@@ -244,7 +244,7 @@ impl<M: DisplayAccess + Clone> Owner<M> {
     pub(crate) fn stage(
         &mut self,
         profile: Profile,
-        image: Option<&Arc<GemObject>>,
+        image: Option<&narf_lib::tcb_arena::TcbArc<GemObject>>,
         replace: bool,
         position: Option<(i32, i32)>,
     ) -> Result<Vec<(u64, u32)>, FsError> {
@@ -258,7 +258,7 @@ impl<M: DisplayAccess + Clone> Owner<M> {
     pub(crate) fn stage_with(
         &mut self,
         registers: impl FnOnce(bool) -> Vec<(u64, u32)>,
-        image: Option<&Arc<GemObject>>,
+        image: Option<&narf_lib::tcb_arena::TcbArc<GemObject>>,
         replace: bool,
         position: Option<(i32, i32)>,
     ) -> Result<Vec<(u64, u32)>, FsError> {

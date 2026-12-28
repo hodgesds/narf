@@ -88,8 +88,8 @@ impl narf_capabilities::CapOp<NetIface, Write> for Delegated<'_> {
 #[cfg(feature = "kernel-test")]
 type MetadataHook = (String, fn(&str));
 #[cfg(feature = "kernel-test")]
-pub(super) static BEFORE_APPLY: narf_lib::sync::SharedRegistryLock<Option<MetadataHook>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+pub(super) static BEFORE_APPLY: narf_lib::sync::IrqSafeSpinLock<Option<MetadataHook>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 #[cfg(feature = "kernel-test")]
 pub(crate) fn before_apply(name: &str) {
     let action = {

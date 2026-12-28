@@ -809,9 +809,9 @@ impl UserBackend for Backend {
     }
     fn submit<'a>(
         &'a self,
-        _: Arc<crate::intel_gpu_user::UserContext>,
+        _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         _: crate::intel_gpu_user::UserBatch,
-    ) -> FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 }

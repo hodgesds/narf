@@ -12,14 +12,14 @@ use narf_console::vt::{
     screen_map, set_screen_map, VtFont, VtFontError, VtFontOps, VtPalette, VtUniPair,
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// The VT of the tests.
 const VT: u32 = 9;
 
-static FONT: SharedRegistryLock<Option<VtFont>> = SharedRegistryLock::new(None);
-static MAP: SharedRegistryLock<Vec<VtUniPair>> = SharedRegistryLock::new(Vec::new());
-static COLORS: SharedRegistryLock<VtPalette> = SharedRegistryLock::new([[0; 3]; 16]);
+static FONT: IrqSafeSpinLock<Option<VtFont>> = IrqSafeSpinLock::new(None);
+static MAP: IrqSafeSpinLock<Vec<VtUniPair>> = IrqSafeSpinLock::new(Vec::new());
+static COLORS: IrqSafeSpinLock<VtPalette> = IrqSafeSpinLock::new([[0; 3]; 16]);
 
 static OPS: VtFontOps = VtFontOps {
     font: |_, pitch| match FONT.lock().clone() {

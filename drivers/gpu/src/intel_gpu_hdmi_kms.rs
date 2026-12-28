@@ -156,7 +156,7 @@ pub(crate) fn register_hdmi_connectors(card: &mut Card, generation: Generation) 
         card.native.push(NativeOutput {
             connector,
             edid: None,
-            timings: Vec::new(),
+            timings: narf_lib::tcb_arena::TcbVec::new(),
             broadcast_rgb: Some(0),
             vrr_capable: None,
             colorspace: Some(0),
@@ -225,7 +225,7 @@ pub(crate) fn publish_hdmi_connected(card: &mut Card, conn: &HdmiConnection, edi
     let mode = crate_mode(&conn.mode);
     if let Some(connector) = card.connectors.iter_mut().find(|c| c.id == connector_id) {
         connector.status = ConnectorStatus::Connected;
-        connector.modes = alloc::vec![mode];
+        connector.modes = [mode].into_iter().collect();
     } else {
         return;
     }
@@ -239,8 +239,8 @@ pub(crate) fn publish_hdmi_connected(card: &mut Card, conn: &HdmiConnection, edi
         encoder.crtc_id = Some(crtc_id);
     }
     if let Some(native) = card.native.iter_mut().find(|n| n.connector == connector_id) {
-        native.edid = Some(edid.to_vec());
-        native.timings = alloc::vec![hdmi_mode_wire(&conn.mode)];
+        native.edid = Some(edid.iter().copied().collect());
+        native.timings = [hdmi_mode_wire(&conn.mode)].into_iter().collect();
         native.max_bpc = Some(bpc);
         native.color_format = Some(match conn.format {
             SinkFormat::Rgb => ColorFormat::Rgb,

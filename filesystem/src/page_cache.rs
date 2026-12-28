@@ -38,10 +38,10 @@
 //!
 //! # Lock order and reclaim (load-bearing)
 //!
-//! * `Inner` is an [`SharedRegistryLock`]. It is **never held across an
+//! * `Inner` is an [`IrqSafeSpinLock`]. It is **never held across an
 //!   `.await`** (the fill runs unlocked) and **never held while calling a
 //!   waker** (waiters are collected under the lock and woken after it drops).
-//! * Allocation while `Inner` is held (BTreeMap / VecDeque / waiter-Vec
+//! * Allocation while `Inner` is held (arena map / deque / waiter-vec
 //!   growth) is sound only because `GlobalAlloc` never enters reclaim:
 //!   `narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS` is `false`, pinned by
 //!   memory's `smoke_global_alloc_failure_has_no_inline_reclaim_or_retry`,
@@ -104,7 +104,6 @@
 //! is read-only, a store before the write-protect is in the bytes writeback
 //! reads, and a store after it faults and dirties the folio again.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -112,7 +111,10 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use narf_lib::sync::{OnceLock, SharedRegistryLock};
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+
+use crate::tcb_map::{TcbMap, TcbSet};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use crate::writeback::{
@@ -127,7 +129,7 @@ use narf_memory::memcg::FileReclaimed;
 // owns the lock that would deadlock.
 const _: () = assert!(
     !narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS,
-    "page_cache allocates under its SharedRegistryLock; a GlobalAlloc that runs \
+    "page_cache allocates under its IrqSafeSpinLock; a GlobalAlloc that runs \
      shrinkers inline would re-enter PageCache::inner from the shrinker"
 );
 
@@ -193,7 +195,7 @@ pub fn low_watermark_pages() -> usize {
 /// Test-injectable free-page source. Production leaves this null and
 /// the cache reads the real frame allocator; tests install a closure
 /// so they can simulate memory pressure deterministically.
-static FREE_PAGES_HOOK: SharedRegistryLock<Option<fn() -> usize>> = SharedRegistryLock::new(None);
+static FREE_PAGES_HOOK: IrqSafeSpinLock<Option<fn() -> usize>> = IrqSafeSpinLock::new(None);
 
 /// Override the free-page source (tests only). `None` restores the
 /// real frame-allocator reading.
@@ -232,8 +234,8 @@ fn free_pages_available() -> Option<usize> {
 /// cap a cache is simply not shrinker-registered; its pages are
 /// still evicted by its own pressure paths.
 pub const MAX_PAGE_CACHES: usize = 128;
-static PAGE_CACHE_REGISTRY: SharedRegistryLock<[Option<Weak<PageCache>>; MAX_PAGE_CACHES]> =
-    SharedRegistryLock::new([const { None }; MAX_PAGE_CACHES]);
+static PAGE_CACHE_REGISTRY: IrqSafeSpinLock<[Option<Weak<PageCache>>; MAX_PAGE_CACHES]> =
+    IrqSafeSpinLock::new([const { None }; MAX_PAGE_CACHES]);
 static SHRINKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Physical pages which have been offered by [`FileFolio::mmap_frame`]. A
@@ -259,8 +261,14 @@ struct MappedOwner {
     anchor: usize,
 }
 
-static MAPPED_FILE_FOLIOS: SharedRegistryLock<BTreeMap<u64, MappedFileFolio>> =
-    SharedRegistryLock::new(BTreeMap::new());
+/// Arena-backed (#5565): fault/unmap/reclaim touch this from
+/// whichever domain is current, so its buffer must never key
+/// itself to the domain that offered a folio. The `Arc`/`Weak`
+/// folio payloads are the escaping-Arc remainder (public
+/// `Arc<CacheFolio>` surface); their frames are buddy pages,
+/// not slab.
+static MAPPED_FILE_FOLIOS: IrqSafeSpinLock<TcbMap<u64, MappedFileFolio>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Retain a page-cache folio for one shared PTE alias. Returns false when
 /// `phys` does not identify a page offered by [`FileFolio::mmap_frame`].
@@ -676,7 +684,7 @@ enum SlotState {
         /// folio no longer mapped costs one registry lookup per writeback.
         mapped: bool,
         /// Tasks waiting for `writeback` to clear.
-        wb_waiters: Vec<Waker>,
+        wb_waiters: TcbVec<Waker>,
     },
     /// A fill is reading this folio's `pages` pages. Linux's locked,
     /// !uptodate folio: concurrent misses on any covered page park in
@@ -684,7 +692,7 @@ enum SlotState {
     Filling {
         ticket: u64,
         pages: usize,
-        waiters: Vec<Waker>,
+        waiters: TcbVec<Waker>,
     },
 }
 
@@ -725,33 +733,38 @@ impl Slot {
 /// page of each.
 type MappedFolios = Vec<(u64, Arc<CacheFolio>)>;
 
+/// Arena-backed throughout (#5565): fills, faults, writeback
+/// and reclaim all grow/shrink this index from different
+/// domains; no buffer here may key to any of them. Folio
+/// payloads are buddy frames behind the public
+/// `Arc<CacheFolio>` (escaping-Arc remainder).
 #[derive(Debug)]
 struct Inner {
-    folios: BTreeMap<PageKey, Slot>,
+    folios: TcbMap<PageKey, Slot>,
     /// Resident base pages (fill tickets own no frame and are not counted).
     resident_pages: usize,
     /// CLOCK ring of resident keys. Eviction sweeps from the front,
     /// giving referenced pages a second chance (bit cleared + requeued)
     /// and evicting the first cold, clean page it meets. An entry whose number
     /// is not that of the key's slot is stale: that folio is gone.
-    clock: VecDeque<(PageKey, u64)>,
+    clock: TcbDeque<(PageKey, u64)>,
     /// Inserts since the last free-memory watermark probe. The probe
     /// reads the frame allocator (a lock + sum), so it is rate-limited
     /// to once per [`WATERMARK_CHECK_INTERVAL`] inserts.
     since_watermark_check: usize,
     /// `PAGECACHE_TAG_DIRTY`: the heads of the dirty folios.
-    dirty: BTreeSet<PageKey>,
+    dirty: TcbSet<PageKey>,
     /// `PAGECACHE_TAG_TOWRITE`: the folios a tagged writeback pass set out
     /// to write.
-    towrite: BTreeSet<PageKey>,
+    towrite: TcbSet<PageKey>,
     /// `PAGECACHE_TAG_WRITEBACK`: the folios under writeback.
-    writeback: BTreeSet<PageKey>,
+    writeback: TcbSet<PageKey>,
 }
 
 /// Why a resident folio left the index, for [`Inner::untag`].
 struct Untagged {
     was_dirty: bool,
-    waiters: Vec<Waker>,
+    waiters: TcbVec<Waker>,
 }
 
 impl Inner {
@@ -906,7 +919,9 @@ pub fn __swap_unmap_hook(hook: Option<UnmapHook>) -> Option<UnmapHook> {
 /// The frames that a store found in a user mapping after they had left the
 /// cache, for [`unmap_left_pages`]: the anchor, the byte offset in the file, and
 /// the frame.
-static ORPHANS: SharedRegistryLock<Vec<(usize, u64, u64)>> = SharedRegistryLock::new(Vec::new());
+/// Arena-backed (#5565): pushed from fault context in a
+/// foreign domain, drained by work/FRAME.
+static ORPHANS: IrqSafeSpinLock<TcbVec<(usize, u64, u64)>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Whether there are any. Changes under the lock of [`ORPHANS`].
 static ORPHANED: AtomicBool = AtomicBool::new(false);
 static ORPHAN_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(unmap_orphans));
@@ -1019,12 +1034,12 @@ pub fn mapped_clean_pages(from: u64, pages: &mut [MappedPage]) -> (usize, u64) {
         // owner is not dropped under it.
         let (phys, owner) = {
             let mapped = MAPPED_FILE_FOLIOS.lock();
-            let mut entry = mapped.range(next..).next();
+            let mut entry = mapped.range_from(&next).first();
             if entry.is_none() && !wrapped {
                 wrapped = true;
-                entry = mapped.range(..from).next();
+                entry = mapped.range_to(&from).first();
             }
-            let Some((phys, entry)) = entry.filter(|(phys, _)| !wrapped || **phys < from) else {
+            let Some((phys, entry)) = entry.filter(|(phys, _)| !wrapped || *phys < from) else {
                 break;
             };
             let owner = (entry.aliases != 0)
@@ -1110,12 +1125,12 @@ pub fn mapped_folio_write_fault(phys: u64) -> bool {
 /// the probe negligible.
 const WATERMARK_CHECK_INTERVAL: usize = 64;
 
-/// Unified page cache. A `BTreeMap` of folio heads under a single lock,
+/// Unified page cache. An arena sorted map of folio heads under a single lock,
 /// reclaimed by CLOCK-LRU under a base-page ceiling and a free-memory
 /// watermark. See the module docs for the fill protocol and lock order.
 #[derive(Debug)]
 pub struct PageCache {
-    inner: SharedRegistryLock<Inner>,
+    inner: IrqSafeSpinLock<Inner>,
     /// Hard resident-page ceiling backstop. Clean folios are evicted once
     /// their total constituent page count would exceed this.
     max_pages: usize,
@@ -1181,14 +1196,14 @@ impl PageCache {
     /// default ceiling; any other value is an explicit fixed ceiling.
     pub const fn with_capacity(max_pages: usize) -> Self {
         Self {
-            inner: SharedRegistryLock::new(Inner {
-                folios: BTreeMap::new(),
+            inner: IrqSafeSpinLock::new(Inner {
+                folios: TcbMap::new(),
                 resident_pages: 0,
-                clock: VecDeque::new(),
+                clock: TcbDeque::new(),
                 since_watermark_check: 0,
-                dirty: BTreeSet::new(),
-                towrite: BTreeSet::new(),
-                writeback: BTreeSet::new(),
+                dirty: TcbSet::new(),
+                towrite: TcbSet::new(),
+                writeback: TcbSet::new(),
             }),
             max_pages,
             next_ticket: AtomicU64::new(1),
@@ -1216,7 +1231,8 @@ impl PageCache {
 
     /// The head of the slot (resident folio or fill ticket) covering `key`.
     fn containing_key(inner: &Inner, key: PageKey) -> Option<PageKey> {
-        let (&base, slot) = inner.folios.range(..=key).next_back()?;
+        let (base, slot) = inner.folios.range_to_inclusive(&key).last()?;
+        let base = *base;
         if base.fs_id != key.fs_id || base.inode != key.inode {
             return None;
         }
@@ -1255,9 +1271,14 @@ impl PageCache {
         if Self::containing_key(inner, head).is_some() {
             return Probe::Conflict;
         }
-        if inner.folios.range(head..).next().is_some_and(|(k, _)| {
-            k.fs_id == head.fs_id && k.inode == head.inode && k.page_off < end
-        }) {
+        if inner
+            .folios
+            .range_from(&head)
+            .first()
+            .is_some_and(|(k, _)| {
+                k.fs_id == head.fs_id && k.inode == head.inode && k.page_off < end
+            })
+        {
             return Probe::Conflict;
         }
         Probe::Miss
@@ -1339,7 +1360,7 @@ impl PageCache {
                                 state: SlotState::Filling {
                                     ticket,
                                     pages: pages as usize,
-                                    waiters: Vec::new(),
+                                    waiters: TcbVec::new(),
                                 },
                                 referenced: false,
                                 queued: ticket,
@@ -1413,7 +1434,7 @@ impl PageCache {
                     dirty: false,
                     writeback: false,
                     mapped: false,
-                    wb_waiters: Vec::new(),
+                    wb_waiters: TcbVec::new(),
                 },
             );
             waiters = match old {
@@ -1459,7 +1480,7 @@ impl PageCache {
                 state: SlotState::Filling {
                     ticket,
                     pages: 1,
-                    waiters: Vec::new(),
+                    waiters: TcbVec::new(),
                 },
                 referenced: false,
                 queued: ticket,
@@ -1518,11 +1539,13 @@ impl PageCache {
             return false;
         }
         if page_count > 1 {
-            if let Some((&next, _)) = g
+            if let Some((next, _)) = g
                 .folios
-                .range(key..)
-                .find(|(candidate, _)| **candidate != key)
+                .range_from(&key)
+                .iter()
+                .find(|(candidate, _)| *candidate != key)
             {
+                let next = *next;
                 if next.fs_id == key.fs_id && next.inode == key.inode && next.page_off < end {
                     return false;
                 }
@@ -1535,7 +1558,7 @@ impl PageCache {
             dirty: false,
             writeback: false,
             mapped: false,
-            wb_waiters: Vec::new(),
+            wb_waiters: TcbVec::new(),
         };
         let mut replaced = None;
         match g.folios.get_mut(&key) {
@@ -1729,9 +1752,9 @@ impl PageCache {
         // No cold clean page in the window: evict the first clean one seen
         // (it was requeued, so pull it back out).
         if let Some((k, queued)) = fallback_clean {
-            if let Some(pos) = inner.clock.iter().position(|&q| q == (k, queued)) {
-                inner.clock.remove(pos);
-            }
+            // `TcbDeque` has no indexed remove; queued numbers are
+            // unique, so retaining everything else drops exactly it.
+            inner.clock.retain(|&q| q != (k, queued));
             if inner
                 .folios
                 .get(&k)
@@ -1868,7 +1891,7 @@ impl PageCache {
         {
             let mut g = self.inner.lock();
             let inner = &mut *g;
-            let keys: Vec<PageKey> = inner.dirty.range(lo..hi).copied().collect();
+            let keys: Vec<PageKey> = inner.dirty.range(&lo, &hi).to_vec();
             for key in keys {
                 inner.dirty.remove(&key);
                 inner.towrite.remove(&key);
@@ -1901,13 +1924,18 @@ impl PageCache {
     /// `mapping_tagged(mapping, PAGECACHE_TAG_DIRTY)`.
     pub(crate) fn mapping_tagged_dirty(&self, fs_id: u32, inode: u64) -> bool {
         let (lo, hi) = inode_bounds(fs_id, inode);
-        self.inner.lock().dirty.range(lo..=hi).next().is_some()
+        !self.inner.lock().dirty.range_inclusive(&lo, &hi).is_empty()
     }
 
     /// `mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK)`.
     pub(crate) fn mapping_tagged_writeback(&self, fs_id: u32, inode: u64) -> bool {
         let (lo, hi) = inode_bounds(fs_id, inode);
-        self.inner.lock().writeback.range(lo..=hi).next().is_some()
+        !self
+            .inner
+            .lock()
+            .writeback
+            .range_inclusive(&lo, &hi)
+            .is_empty()
     }
 
     /// Whether any folio of pages `[first_page, end_page)` is under
@@ -1937,7 +1965,7 @@ impl PageCache {
         };
         let g = self.inner.lock();
         let lo = Self::containing_key(&g, lo).unwrap_or(lo);
-        g.writeback.range(lo..=hi).next().is_some()
+        !g.writeback.range_inclusive(&lo, &hi).is_empty()
     }
 
     /// `tag_pages_for_writeback`: tag the folios of pages `first_page..=
@@ -1960,7 +1988,7 @@ impl PageCache {
         let mut g = self.inner.lock();
         let lo = Self::containing_key(&g, lo).unwrap_or(lo);
         let inner = &mut *g;
-        for key in inner.dirty.range(lo..=hi) {
+        for key in inner.dirty.range_inclusive(&lo, &hi) {
             inner.towrite.insert(*key);
         }
     }
@@ -2003,7 +2031,7 @@ impl PageCache {
                     break WritebackGet::Done;
                 }
                 let tag = if tagged { &inner.towrite } else { &inner.dirty };
-                let Some(key) = tag.range(next..=hi).next().copied() else {
+                let Some(key) = tag.range_inclusive(&next, &hi).first().copied() else {
                     break WritebackGet::Done;
                 };
                 let Some(after) = key.page_off.checked_add(1) else {
@@ -2092,7 +2120,7 @@ impl PageCache {
                     }
                     waiters
                 }
-                _ => Vec::new(),
+                _ => narf_lib::tcb_arena::TcbVec::new(),
             }
         };
         if let Some(bdi) = self.bdi.get() {
@@ -2143,7 +2171,7 @@ impl PageCache {
                 if next >= hi {
                     None
                 } else {
-                    g.writeback.range(next..hi).next().copied()
+                    g.writeback.range(&next, &hi).first().copied()
                 }
             };
             let Some(key) = key else {
@@ -2167,11 +2195,7 @@ impl PageCache {
                 let g = self.inner.lock();
                 match after {
                     None => g.writeback.first().copied(),
-                    Some(key) => g
-                        .writeback
-                        .range((core::ops::Bound::Excluded(key), core::ops::Bound::Unbounded))
-                        .next()
-                        .copied(),
+                    Some(key) => g.writeback.range_after(&key).first().copied(),
                 }
             };
             let Some(key) = key else {
@@ -2252,7 +2276,8 @@ impl PageCache {
         let mut removed: Vec<Arc<CacheFolio>> = Vec::new();
         {
             let mut g = self.inner.lock();
-            let mut victims: Vec<PageKey> = g.folios.range(lo..hi).map(|(k, _)| *k).collect();
+            let mut victims: Vec<PageKey> =
+                g.folios.range(&lo, &hi).iter().map(|(k, _)| *k).collect();
             if let Some(head) = Self::containing_key(&g, lo) {
                 if head != lo {
                     victims.push(head);
@@ -2350,7 +2375,8 @@ impl PageCache {
         let mut removed: Vec<Arc<CacheFolio>> = Vec::new();
         {
             let mut g = self.inner.lock();
-            let mut victims: Vec<PageKey> = g.folios.range(lo..hi).map(|(k, _)| *k).collect();
+            let mut victims: Vec<PageKey> =
+                g.folios.range(&lo, &hi).iter().map(|(k, _)| *k).collect();
             if let Some(head) = Self::containing_key(&g, lo) {
                 if head != lo {
                     victims.push(head);
@@ -2427,7 +2453,8 @@ impl PageCache {
             let mut g = self.inner.lock();
             let mut victims: Vec<PageKey> = g
                 .folios
-                .range(lo..hi)
+                .range(&lo, &hi)
+                .iter()
                 .filter(|(_, slot)| Self::evictable(slot, usize::MAX))
                 .map(|(k, _)| *k)
                 .collect();

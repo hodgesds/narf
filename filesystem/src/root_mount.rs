@@ -36,7 +36,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_block::fs_detect::{detect_filesystem, FsType};
 use narf_block::BlockDeviceSync;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::{FsError, FsInstance, TmpFs};
 
@@ -46,8 +47,8 @@ use crate::{FsError, FsInstance, TmpFs};
 /// this candidate and tries the next).
 pub type FsFactory = fn(Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError>;
 
-static FS_FACTORIES: SharedRegistryLock<Vec<(FsType, FsFactory)>> =
-    SharedRegistryLock::new(Vec::new());
+static FS_FACTORIES: IrqSafeSpinLock<TcbVec<(FsType, FsFactory)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a driver-side factory for `fs_type`. Idempotent — a
 /// later registration for the same type replaces the prior factory.

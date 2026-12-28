@@ -16,7 +16,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::dev::{self, XfrmIfParms, IFLA_XFRM_COLLECT_METADATA, IFLA_XFRM_IF_ID, IFLA_XFRM_LINK};
 use super::subpolicy_tests::{tmpl, tmpls};
@@ -359,7 +359,7 @@ kernel_test_in!("net/ipsec", smoke_xfrm_interface_rtnl);
 
 // ── the wire ────────────────────────────────────────────────────────────
 
-static WIRE: SharedRegistryLock<Vec<(u64, Vec<u8>)>> = SharedRegistryLock::new(Vec::new());
+static WIRE: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
 
 fn wire_send(cookie: u64, frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     WIRE.lock().push((cookie, frame.to_vec()));

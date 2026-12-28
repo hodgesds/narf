@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_crypto::api::{self, AeadImpl, CryptoError, CryptoFuture, Dir, Imp};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 const DRIVER: &str = "gcm-aes-ktls-async-test";
 
@@ -33,7 +33,7 @@ struct Gate {
     wakers: Vec<(u64, Waker)>,
 }
 
-static GATE: SharedRegistryLock<Gate> = SharedRegistryLock::new(Gate {
+static GATE: IrqSafeSpinLock<Gate> = IrqSafeSpinLock::new(Gate {
     released: BTreeSet::new(),
     failed: BTreeSet::new(),
     wakers: Vec::new(),

@@ -17,6 +17,7 @@
 //! until no job of this space can walk it. The TLB sequence is raised before,
 //! so that the next job flushes what the hubs cached of it.
 use super::*;
+use alloc::collections::BTreeMap;
 
 /// `max_frag` of `amdgpu_vm_pte_fragment` from Vega 10 on: the most that
 /// `AMDGPU_PTE_FRAG` holds.

@@ -40,7 +40,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::algo::{AhCrypto, AlgSpec, EspCrypto};
 use super::hash::{addr_words, hash, Hashed, Table};
@@ -185,11 +185,11 @@ pub struct XfrmState {
     km: AtomicU8,
     dying: AtomicBool,
     pub if_id: AtomicU32,
-    pub dynm: SharedRegistryLock<StateDyn>,
+    pub dynm: IrqSafeSpinLock<StateDyn>,
     /// `x->xso`: the device the SA is offloaded to (`XFRMA_OFFLOAD_DEV`),
     /// `None` in software. Set before the SA is published; cleared by
     /// [`super::device::state_release`].
-    pub xso: SharedRegistryLock<Option<super::device::DevOffload>>,
+    pub xso: IrqSafeSpinLock<Option<super::device::DevOffload>>,
 }
 
 impl core::fmt::Debug for XfrmState {
@@ -362,7 +362,7 @@ impl XfrmState {
             km: AtomicU8::new(KM_VALID),
             dying: AtomicBool::new(false),
             if_id: AtomicU32::new(cfg.if_id),
-            dynm: SharedRegistryLock::new(StateDyn {
+            dynm: IrqSafeSpinLock::new(StateDyn {
                 sel,
                 lft: p.lft,
                 curlft,
@@ -380,7 +380,7 @@ impl XfrmState {
                 next_keepalive: now + u64::from(cfg.nat_keepalive_interval),
                 new_mapping: 0,
             }),
-            xso: SharedRegistryLock::new(None),
+            xso: IrqSafeSpinLock::new(None),
         });
         Ok(x)
     }
@@ -438,7 +438,7 @@ impl XfrmState {
             km: AtomicU8::new(KM_ACQ),
             dying: AtomicBool::new(false),
             if_id: AtomicU32::new(if_id),
-            dynm: SharedRegistryLock::new(StateDyn {
+            dynm: IrqSafeSpinLock::new(StateDyn {
                 sel,
                 lft: LifetimeCfg {
                     hard_add_expires_seconds: u64::from(acq_expires),
@@ -462,7 +462,7 @@ impl XfrmState {
                 next_keepalive: 0,
                 new_mapping: 0,
             }),
-            xso: SharedRegistryLock::new(None),
+            xso: IrqSafeSpinLock::new(None),
         })
     }
 

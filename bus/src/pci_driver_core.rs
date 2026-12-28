@@ -72,7 +72,8 @@ impl From<ProbeError> for PciOpError {
 
 // ── per-device lock (device_lock) ──────────────────────────────────
 
-static LOCKED: IrqSafeSpinLock<Vec<BusAddr>> = IrqSafeSpinLock::new(Vec::new());
+static LOCKED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<BusAddr>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Held `device_lock` of one function; released on drop.
 #[derive(Debug)]
@@ -122,7 +123,9 @@ pub fn device_lock(addr: BusAddr) -> Result<DeviceLockGuard, PciOpError> {
 
 // ── driver_override ────────────────────────────────────────────────
 
-static OVERRIDES: IrqSafeSpinLock<Vec<(BusAddr, String)>> = IrqSafeSpinLock::new(Vec::new());
+static OVERRIDES: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(BusAddr, narf_lib::tcb_arena::TcbString)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The function's `driver_override`, if set.
 pub fn driver_override(addr: BusAddr) -> Option<String> {
@@ -130,7 +133,7 @@ pub fn driver_override(addr: BusAddr) -> Option<String> {
         .lock()
         .iter()
         .find(|(a, _)| *a == addr)
-        .map(|(_, n)| n.clone())
+        .map(|(_, n)| String::from(n.as_str()))
 }
 
 /// `driver_override_show`: `sysfs_emit("%s\n")`, which prints a NULL
@@ -158,7 +161,7 @@ pub fn set_driver_override(addr: BusAddr, buf: &[u8]) -> Result<(), PciOpError> 
     let mut g = OVERRIDES.lock();
     g.retain(|(a, _)| *a != addr);
     if !name.is_empty() {
-        g.push((addr, name));
+        g.push((addr, narf_lib::tcb_arena::TcbString::copy_from_str(&name)));
     }
     Ok(())
 }
@@ -193,7 +196,8 @@ impl DynId {
     }
 }
 
-static DYNIDS: IrqSafeSpinLock<Vec<(&'static str, DynId)>> = IrqSafeSpinLock::new(Vec::new());
+static DYNIDS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(&'static str, DynId)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The dynamic IDs of driver `name`, in insertion order.
 pub fn dynids(name: &str) -> Vec<DynId> {

@@ -12,7 +12,8 @@
 //! ([`peernet2id_alloc`]). It ends with the namespace that it names.
 
 use alloc::vec::Vec;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use super::dump::{
     attr_u32, nlmsg_parse, ExtAck, Pol, Policy, Tb, NL_VALIDATE_DEPRECATED_STRICT,
@@ -59,11 +60,11 @@ struct NsId {
 }
 
 /// Every id, in the order of `(net, id)`.
-static IDS: SharedRegistryLock<Vec<NsId>> = SharedRegistryLock::new(Vec::new());
+static IDS: IrqSafeSpinLock<TcbVec<NsId>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// The namespaces that end: they get no id any more and give none. Taken under
 /// [`IDS`].
-static ENDING: SharedRegistryLock<Vec<u64>> = SharedRegistryLock::new(Vec::new());
+static ENDING: IrqSafeSpinLock<TcbVec<u64>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// The ids that namespace `net` has.
 fn ids_of(ids: &[NsId], net: u64) -> &[NsId] {
@@ -82,7 +83,12 @@ fn find(ids: &[NsId], net: u64, peer: u64) -> Option<i32> {
 
 /// `alloc_netid`: `want`, or without one the lowest id that is free. `None` when
 /// `want` is taken.
-fn insert(ids: &mut Vec<NsId>, net: u64, peer: u64, want: Option<i32>) -> Option<i32> {
+fn insert(
+    ids: &mut narf_lib::tcb_arena::TcbVec<NsId>,
+    net: u64,
+    peer: u64,
+    want: Option<i32>,
+) -> Option<i32> {
     let mut id = want.unwrap_or(0);
     let mut at = ids.partition_point(|at| (at.net, at.id) < (net, id));
     while ids.get(at).is_some_and(|at| at.net == net && at.id == id) {
@@ -434,7 +440,7 @@ mod tests {
     }
 
     /// What the kernel told each namespace: `(namespace, message)`.
-    static SEEN: SharedRegistryLock<Vec<(u64, Vec<u8>)>> = SharedRegistryLock::new(Vec::new());
+    static SEEN: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
     fn capture(net: u64, group: u32, message: &[u8]) {
         let nsid = matches!(kind_of(message), RTM_NEWNSID | RTM_DELNSID);
         if (NET..=OTHERS).contains(&net) && nsid == (group == NSID_GROUP) {

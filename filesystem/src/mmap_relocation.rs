@@ -5,7 +5,7 @@
 //! Synchronous device-owner bridge to CPU alias revocation.
 use crate::FsError;
 use alloc::sync::Arc;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 pub use narf_memory::address_space::{
     DeviceAliasCensus, DeviceFrameRefault, DeviceFrameRevocation, DeviceRefaultError,
     DeviceRefaultFuture,
@@ -17,7 +17,7 @@ pub type RelocationHook = fn(
     fn(u64) -> usize,
     &mut dyn FnMut() -> Result<(), FsError>,
 ) -> Result<(), FsError>;
-static HOOK: SharedRegistryLock<Option<RelocationHook>> = SharedRegistryLock::new(None);
+static HOOK: IrqSafeSpinLock<Option<RelocationHook>> = IrqSafeSpinLock::new(None);
 type AliasHooks = (fn(u64) -> bool, fn(u64) -> bool);
 const MAX_ALIAS_PROVIDERS: usize = 8;
 struct AliasRegistry {
@@ -55,7 +55,7 @@ impl AliasRegistry {
         Ok(())
     }
 }
-static ALIASES: SharedRegistryLock<AliasRegistry> = SharedRegistryLock::new(AliasRegistry::new());
+static ALIASES: IrqSafeSpinLock<AliasRegistry> = IrqSafeSpinLock::new(AliasRegistry::new());
 
 /// Register one permanent device-frame owner. Repeated identical registration
 /// is idempotent; an existing retain callback cannot change its release partner.
@@ -118,7 +118,7 @@ pub type RevocationHook = fn(
     DeviceAliasCensus,
     Arc<dyn DeviceFrameRefault>,
 ) -> Result<DeviceFrameRevocation, FsError>;
-static REVOCATION: SharedRegistryLock<Option<RevocationHook>> = SharedRegistryLock::new(None);
+static REVOCATION: IrqSafeSpinLock<Option<RevocationHook>> = IrqSafeSpinLock::new(None);
 
 /// The VM owner installs this beside [`install`].
 pub fn install_revocation(hook: RevocationHook) {

@@ -118,15 +118,15 @@ surfaces (`scheduler`, `net`, `filesystem`, `acpi`, `aml`,
   routing to the next task nor loses it on resume.
 - Hot scheduler queues carry typed ownership instead of the
   window (no per-lock routing swap): `READY`/`WAKE_INBOX` are
-  `SharedVecDeque`, `PARKED` slots/capped and `TASK_AFFINITY`
-  are `SharedVec`, over the `alloc_shared`/`SharedAlloc` seam in
-  `memory` (duplicated from #5555 verbatim in the three memory
-  files, plus the `SharedVec`/`SharedVecDeque` aliases; rebase
-  after #5555 drops the duplicated hunks).
-- Spawn boxes the task future (all four `Box::pin` sites) and
-  its wake cell in shared memory, so a domain-spawned task is
-  not keyed to its spawner while the FRAME executor polls it.
-  `TxQueue` builds shared. OnceLock registries (PSI system
+  `ArenaDeque`, `PARKED` slots/capped and `TASK_AFFINITY` are
+  `TcbVec`, over the TCB arena below. Growth spares are still
+  allocated outside the queue/parked locks and swapped in, so
+  no allocation (shared, arena, or reclaim-entering) happens
+  under those locks.
+- Spawn boxes the task future (all four sites, `ArenaFuture`)
+  and its wake cell (`WakeRef`) in the TCB arena, so a
+  domain-spawned task is not keyed to its spawner while the
+  FRAME executor polls it. OnceLock registries (PSI system
   group, cgroup root/initial namespace, memcg id tables, shm
   superblock) construct inside the window.
 
@@ -135,10 +135,73 @@ no window open is caller-owned — that is the domain-private
 heap working as intended (KEYS/module/BPF private state). The
 moment such an object is published into a registry or grown
 under any lock in these surfaces, its growth and interiors are
-shared; constructors that publish directly mark ownership with
-`with_shared_alloc`/`SharedAlloc` at the site (task futures,
+shared or arena-backed; constructors that publish directly mark
+ownership at the site (`ArenaFuture`/`WakeRef` task futures and
 wake cells, `TxQueue`, OnceLock registries above).
 
 Regression smoke: owners registered inside `DRIVER_3` through
 the authority registry are readable/removable from FRAME and
 the reported domain is restored (`scheduler/authority`).
+
+## Dynamic TCB arena (cap tables + registries)
+
+The bounded registries above moved to static storage; the
+unbounded dynamic ones named in #5554's remainder — per-task
+capability tables and registries that grow at registration
+time — now allocate from a dynamic TCB arena instead of the
+caller-routed heap:
+
+- `narf_lib::tcb_arena::TcbVec` is the container (the seam
+  lives in `narf-lib` because `narf-capabilities` is below
+  `narf-memory`); `memory/src/tcb_arena.rs` is the provider.
+  Chunks (64 KiB) and dedicated runs are keyed `FRAME_TCB`
+  on every kernel alias before publication when frame
+  confinement reclaims key 15, and pages are never returned
+  to the frame allocator, so a keyed page is never reused
+  under its key. Growth copies into a fresh arena buffer —
+  it never reallocates through the caller's heap, so growing
+  inside a domain cannot re-key a structure to that domain.
+  With confinement off the pages stay FRAME-keyed dedicated
+  pages; on aarch64 there is no spare MTE tag for the TCB,
+  so they stay untagged Normal memory. Both are stated
+  degradations (`tcb_arena::stats`), not silent claims.
+  Buffers allocated before the provider installs are flagged
+  global-heap fallbacks and migrate into the arena on first
+  growth.
+- Migrated: `CapTable` slot buffers (birth and doubling
+  growth), the scheduler authority `OWNERS` registry (heap
+  `BTreeMap` → arena linear table; cold control path), the
+  module domain registry (buffer and name bytes), and the
+  bus device registry (entries copied out of the transient
+  enumeration `Vec`). The capability object-table pools and
+  the pageattr keyed-page registry are static and now
+  TCB-tagged by range; the keyed-page registry itself became
+  a fixed static hash table so keying an arena chunk from
+  inside a domain allocates nothing.
+
+## Full remainder (same PR, follow-up)
+
+`TcbBox`/`TcbArc`/`TcbWeak`/`TcbDeque`/`TcbString` added
+beside `TcbVec` (with `IntoIterator` for
+`TcbVec`/`&TcbVec`/`&mut TcbVec`, fixing the pageattr
+E0277), and every remainder named in this census migrated:
+scheduler runqueues/affinity/cgroup/authority/task+waker
+payloads; net `IFACES`/families/TxQueue/qdisc/
+`OUTPUT_QUEUES`/ARP/FDB; filesystem+block
+caches/registries/`BDI_LIST`; ACPI/AML/WMI/GPE + IRQ remap;
+GPU card/GEM/VM/submitter registries; modules/bus
+KABI/driver registries and module/device payloads; core
+memory/io/crypto/power/frame registries. Stored form is
+arena-backed recursively; public snapshot types preserved,
+converted at boundaries. Remaining heap shapes:
+caller-owned transients/snapshots, test fixtures,
+DMA/device-owned buffers, trait-object payloads that
+cannot unsize into `TcbArc` (registry storage arena-backed).
+The FRAME-close gate's trap-entry set (IDT, GDT/TSS, trap
+stacks, BSP/AP GS blocks, entry-prefix statics, early page
+tables, PT registry) is live-verified at bring-up and any
+tagging failure clears that verification; PKS hardware
+behaviour remains the verification fixture's verdict, not a
+claim made here. Structures the closed work unit never
+touches stay denied in the closed scope rather than being
+made readable through the TCB key.

@@ -1542,12 +1542,12 @@ mod notify_tests {
     use super::*;
     use core::sync::atomic::{AtomicBool, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::sync::IrqSafeSpinLock;
 
     const NAME: &str = "ethntf0";
     static CAPTURE: AtomicBool = AtomicBool::new(false);
     /// `(namespace, group, genl command)` of captured ethtool messages.
-    static EVENTS: SharedRegistryLock<Vec<(u64, u32, u8)>> = SharedRegistryLock::new(Vec::new());
+    static EVENTS: IrqSafeSpinLock<Vec<(u64, u32, u8)>> = IrqSafeSpinLock::new(Vec::new());
     fn sink(ns: u64, group: u32, msg: &[u8]) {
         let ours = msg.len() > 20
             && u16::from_ne_bytes([msg[4], msg[5]]) == crate::ethtool::GENL_ID_ETHTOOL
@@ -1562,7 +1562,7 @@ mod notify_tests {
 
     /// Rings `(rx, tx)` and WoL options of a test device.
     #[derive(Debug)]
-    struct Nic(SharedRegistryLock<(u32, u32, u32)>);
+    struct Nic(IrqSafeSpinLock<(u32, u32, u32)>);
     impl crate::iface::DeviceControl for Nic {
         fn configure(&self, _: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
             Ok(())
@@ -1616,7 +1616,7 @@ mod notify_tests {
         let name = crate::iface::register(NAME, [2, 0x45, 0x4e, 0, 0, 1], send);
         crate::iface::set_device_control(
             &name,
-            alloc::sync::Arc::new(Nic(SharedRegistryLock::new((256, 256, 0)))),
+            alloc::sync::Arc::new(Nic(IrqSafeSpinLock::new((256, 256, 0)))),
         );
         take();
         CAPTURE.store(true, Ordering::Release);
@@ -1689,7 +1689,7 @@ mod push_tests {
     use super::*;
     use alloc::sync::Arc;
     use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::sync::IrqSafeSpinLock;
 
     #[derive(Copy, Clone, Debug, Default)]
     struct State {
@@ -1702,7 +1702,7 @@ mod push_tests {
     /// A device with a transmit push mode, adaptive receive delays and a
     /// CRC receive hash.
     #[derive(Debug)]
-    struct Nic(SharedRegistryLock<State>);
+    struct Nic(IrqSafeSpinLock<State>);
     impl crate::iface::DeviceControl for Nic {
         fn configure(&self, _: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
             Ok(())
@@ -1753,7 +1753,7 @@ mod push_tests {
     /// `ethnl_set_rings` with the transmit push attributes, and
     /// `use_adaptive_rx_coalesce` by ioctl and netlink.
     fn smoke_ethtool_push_and_adaptive() -> TestResult {
-        let dev = Arc::new(Nic(SharedRegistryLock::new(State {
+        let dev = Arc::new(Nic(IrqSafeSpinLock::new(State {
             ring: nic::RingParam {
                 rx_pending: 512,
                 tx_pending: 512,

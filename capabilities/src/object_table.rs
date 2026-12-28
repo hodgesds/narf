@@ -165,8 +165,33 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 /// many times over.
 const MAX_LEAVES: usize = 128;
 const MAX_DIRECTORIES: usize = 32;
-static LEAF_POOL: [Leaf; MAX_LEAVES] = [const { Leaf::new() }; MAX_LEAVES];
-static DIRECTORY_POOL: [Directory; MAX_DIRECTORIES] = [const { Directory::new() }; MAX_DIRECTORIES];
+/// Page-aligned pool wrappers: the pools are TCB-tagged by VA
+/// range at boot (`tcb_pool_ranges`), and PKS names pages, so
+/// the pools must not share a page with a neighbour that would
+/// be keyed along with them.
+#[repr(align(4096))]
+struct LeafPool([Leaf; MAX_LEAVES]);
+#[repr(align(4096))]
+struct DirectoryPool([Directory; MAX_DIRECTORIES]);
+static LEAF_POOL: LeafPool = LeafPool([const { Leaf::new() }; MAX_LEAVES]);
+static DIRECTORY_POOL: DirectoryPool = DirectoryPool([const { Directory::new() }; MAX_DIRECTORIES]);
+
+/// Pool ranges for `FRAME_TCB` tagging: the object table is
+/// read from every domain (`check_live`), so its static pools
+/// sit on the TCB key like the trap tables. Dynamic cap-table
+/// slot buffers are the arena's half (`narf_lib::tcb_arena`).
+pub fn tcb_pool_ranges() -> [(u64, u64); 2] {
+    [
+        (
+            core::ptr::addr_of!(LEAF_POOL) as u64,
+            core::mem::size_of_val(&LEAF_POOL) as u64,
+        ),
+        (
+            core::ptr::addr_of!(DIRECTORY_POOL) as u64,
+            core::mem::size_of_val(&DIRECTORY_POOL) as u64,
+        ),
+    ]
+}
 static NEXT_LEAF: AtomicUsize = AtomicUsize::new(0);
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 
@@ -174,12 +199,14 @@ fn allocate(leaf: bool) -> Result<*mut (), CapError> {
     if leaf {
         let slot = NEXT_LEAF.fetch_add(1, Ordering::AcqRel);
         LEAF_POOL
+            .0
             .get(slot)
             .map(|leaf| ptr::from_ref(leaf).cast_mut().cast())
             .ok_or(CapError::CapTableFull)
     } else {
         let slot = NEXT_DIRECTORY.fetch_add(1, Ordering::AcqRel);
         DIRECTORY_POOL
+            .0
             .get(slot)
             .map(|directory| ptr::from_ref(directory).cast_mut().cast())
             .ok_or(CapError::CapTableFull)

@@ -32,6 +32,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::iface;
 use crate::pkt::{
@@ -45,7 +46,7 @@ use crate::pkt_dns::{
 };
 use crate::pkt_udp;
 use crate::pkt_udp::UDP_HDR_LEN;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 /// DNS record type the caller can request.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -138,7 +139,7 @@ struct CacheEntry {
 /// 512-entry LRU cache keyed by `(name, qtype)`. Uses a ring-buffer
 /// index for O(1) LRU eviction.
 struct DnsCache {
-    entries: Vec<CacheEntry>,
+    entries: TcbVec<CacheEntry>,
     /// Ring write head — points at the slot to overwrite on next insert.
     head: usize,
     capacity: usize,
@@ -149,7 +150,7 @@ impl DnsCache {
         // Can't call Vec::with_capacity in a const, so capacity is set
         // lazily on first insert. The `head` starts at 0.
         Self {
-            entries: Vec::new(),
+            entries: TcbVec::new(),
             head: 0,
             capacity: 512,
         }
@@ -206,7 +207,7 @@ impl DnsCache {
     }
 }
 
-static DNS_CACHE: SharedRegistryLock<DnsCache> = SharedRegistryLock::new(DnsCache::new_empty());
+static DNS_CACHE: IrqSafeSpinLock<DnsCache> = IrqSafeSpinLock::new(DnsCache::new_empty());
 
 /// Flush the entire DNS cache. Useful after a DHCP lease change that
 /// switches to different DNS servers.
@@ -307,7 +308,7 @@ struct DnsReplySlot {
     data: alloc::vec::Vec<u8>,
 }
 
-static DNS_REPLY: SharedRegistryLock<Option<DnsReplySlot>> = SharedRegistryLock::new(None);
+static DNS_REPLY: IrqSafeSpinLock<Option<DnsReplySlot>> = IrqSafeSpinLock::new(None);
 
 /// Called from the UDP dispatch layer when a datagram arrives on
 /// port 53 from a DNS server. Stashes the raw wire bytes for

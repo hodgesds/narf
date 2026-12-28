@@ -210,9 +210,9 @@ impl ResolvConfig {
 
 // ── Global live config ────────────────────────────────────────────────
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
-static LIVE_CONFIG: SharedRegistryLock<ResolvConfig> = SharedRegistryLock::new(ResolvConfig {
+static LIVE_CONFIG: IrqSafeSpinLock<ResolvConfig> = IrqSafeSpinLock::new(ResolvConfig {
     nameservers: Vec::new(),
     search: Vec::new(),
     ndots: 1,

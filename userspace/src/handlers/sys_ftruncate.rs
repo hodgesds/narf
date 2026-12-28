@@ -37,8 +37,7 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
     };
     // Both "not a regular file" and "not opened for writing" are -EINVAL
     // here, not -EBADF: `do_sys_ftruncate` has already accepted the fd.
-    if endpoint.ops.stat().mode.file_type != narf_filesystem::FileType::File
-        || !endpoint.writable()
+    if endpoint.ops.stat().mode.file_type != narf_filesystem::FileType::File || !endpoint.writable()
     {
         ctx.set_return(errno_ret(EINVAL));
         return;

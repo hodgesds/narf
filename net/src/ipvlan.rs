@@ -22,13 +22,14 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::macvlan::filter::{OwnMode, RxMode};
@@ -71,10 +72,10 @@ struct Dev {
     uid: DevUid,
     /// The kernel's own name of the device.
     name: Arc<str>,
-    port: Arc<Port>,
+    port: TcbArc<Port>,
 }
 
-static DEVS: SharedRegistryLock<BTreeMap<u64, Dev>> = SharedRegistryLock::new(BTreeMap::new());
+static DEVS: IrqSafeSpinLock<TcbMap<u64, Dev>> = IrqSafeSpinLock::new(TcbMap::new());
 static NR_DEVS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -202,7 +203,7 @@ fn register(
     req: &LinkReq<'_>,
     data: &Data,
     lower: &NetIfaceSnapshot,
-    port: &Arc<Port>,
+    port: &TcbArc<Port>,
 ) -> Result<String, i32> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let dev_id = port.state.lock().next_dev_id().ok_or(ENOSPC)?;

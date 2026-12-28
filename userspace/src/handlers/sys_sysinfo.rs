@@ -37,8 +37,10 @@ pub(crate) fn sys_sysinfo(ctx: &mut dyn TrapContext) {
     // FSHIFT)`) — busybox uptime reads sysinfo(2), not the proc file.
     {
         const SI_LOAD_SHIFT: u32 = 16;
-        let loads =
-            narf_scheduler::loadavg::get_avenrun(0, SI_LOAD_SHIFT - narf_scheduler::loadavg::FSHIFT);
+        let loads = narf_scheduler::loadavg::get_avenrun(
+            0,
+            SI_LOAD_SHIFT - narf_scheduler::loadavg::FSHIFT,
+        );
         for (i, load) in loads.iter().enumerate() {
             si[8 + 8 * i..16 + 8 * i].copy_from_slice(&load.to_ne_bytes());
         }

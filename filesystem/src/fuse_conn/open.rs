@@ -79,9 +79,9 @@ pub(super) struct FuseHandle {
     /// It was truncated with the open.
     pub(super) truncated: bool,
     pub(super) backing: Option<Arc<FuseBacking>>,
-    io: narf_lib::sync::SharedRegistryLock<IoMode>,
+    io: narf_lib::sync::IrqSafeSpinLock<IoMode>,
     /// The last use left something to be written.
-    pub(super) last: narf_lib::sync::SharedRegistryLock<Option<LastWrite>>,
+    pub(super) last: narf_lib::sync::IrqSafeSpinLock<Option<LastWrite>>,
 }
 
 impl Drop for FuseHandle {
@@ -207,8 +207,8 @@ impl FuseInode {
             unknown: answer.is_none(),
             truncated,
             backing: None,
-            io: narf_lib::sync::SharedRegistryLock::new(IoMode::None),
-            last: narf_lib::sync::SharedRegistryLock::new(None),
+            io: narf_lib::sync::IrqSafeSpinLock::new(IoMode::None),
+            last: narf_lib::sync::IrqSafeSpinLock::new(None),
         };
         if answer.is_some() {
             // A server that opens the file in a mode that does not go with those

@@ -49,12 +49,15 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbDeque, TcbString};
+
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
 
 use crate::iface;
@@ -165,11 +168,11 @@ impl ArpEntry {
 // ── Per-interface cache ─────────────────────────────────────────────────
 
 struct IfaceArpCache {
-    name: String,
-    entries: BTreeMap<[u8; 4], ArpEntry>,
+    name: TcbString,
+    entries: TcbMap<[u8; 4], ArpEntry>,
 }
 
-static CACHES: SharedRegistryLock<Vec<IfaceArpCache>> = SharedRegistryLock::new(Vec::new());
+static CACHES: IrqSafeSpinLock<TcbVec<IfaceArpCache>> = IrqSafeSpinLock::new(TcbVec::new());
 
 // ── Internal helpers ───────────────────────────────────────────────────
 
@@ -178,7 +181,7 @@ fn now_ns() -> u64 {
 }
 
 /// Evict the LRU entry from `cache` when it's at capacity.
-fn maybe_evict(cache: &mut BTreeMap<[u8; 4], ArpEntry>) {
+fn maybe_evict(cache: &mut TcbMap<[u8; 4], ArpEntry>) {
     if cache.len() < MAX_ENTRIES {
         return;
     }
@@ -208,15 +211,15 @@ fn maybe_evict(cache: &mut BTreeMap<[u8; 4], ArpEntry>) {
 }
 
 fn get_or_create_cache<'g>(
-    g: &'g mut Vec<IfaceArpCache>,
+    g: &'g mut TcbVec<IfaceArpCache>,
     iface_name: &str,
-) -> &'g mut BTreeMap<[u8; 4], ArpEntry> {
+) -> &'g mut TcbMap<[u8; 4], ArpEntry> {
     if let Some(pos) = g.iter().position(|c| c.name == iface_name) {
         return &mut g[pos].entries;
     }
     g.push(IfaceArpCache {
-        name: String::from(iface_name),
-        entries: BTreeMap::new(),
+        name: TcbString::copy_from_str(iface_name),
+        entries: TcbMap::new(),
     });
     let last = g.len() - 1;
     &mut g[last].entries
@@ -371,7 +374,7 @@ pub(crate) fn begin_resolution(iface_name: &str, ip: [u8; 4]) -> bool {
     true
 }
 
-fn start_probes(map: &mut BTreeMap<[u8; 4], ArpEntry>, ip: [u8; 4], now: u64) {
+fn start_probes(map: &mut TcbMap<[u8; 4], ArpEntry>, ip: [u8; 4], now: u64) {
     if let Some(entry) = map.get_mut(&ip) {
         // An existing entry starts a FRESH resolution. This used to be an
         // `or_insert_with`, which silently did nothing for an entry that
@@ -696,7 +699,7 @@ pub(crate) type NeighKey<A> = (u64, String, A);
 /// One neighbour's queue (`neigh->arp_queue`), oldest frame first.
 pub(crate) struct NeighQueue<T> {
     /// Each frame's charge and its transmit.
-    frames: VecDeque<(usize, T)>,
+    frames: TcbDeque<(usize, T)>,
     /// Sum of the charges (`neigh->arp_queue_len_bytes`).
     bytes: usize,
     /// The neighbour's key in `PendingTable::by_age`.
@@ -706,23 +709,24 @@ pub(crate) struct NeighQueue<T> {
 impl<T> NeighQueue<T> {
     /// The queued transmits, oldest first.
     pub(crate) fn into_frames(self) -> impl Iterator<Item = T> {
-        self.frames.into_iter().map(|(_, frame)| frame)
+        let mut frames = self.frames;
+        core::iter::from_fn(move || frames.pop_front().map(|(_, frame)| frame))
     }
 }
 
 /// Every neighbour's queue, and the neighbours in the order they started one:
 /// `arp_tbl`'s here, `nd_tbl`'s in [`crate::ipv6_stack`].
 pub(crate) struct PendingTable<A, T> {
-    queues: BTreeMap<NeighKey<A>, NeighQueue<T>>,
-    by_age: BTreeMap<u64, NeighKey<A>>,
+    queues: TcbMap<NeighKey<A>, NeighQueue<T>>,
+    by_age: TcbMap<u64, NeighKey<A>>,
     next_born: u64,
 }
 
 impl<A: Copy + Ord, T> PendingTable<A, T> {
     pub(crate) const fn new() -> Self {
         PendingTable {
-            queues: BTreeMap::new(),
-            by_age: BTreeMap::new(),
+            queues: TcbMap::new(),
+            by_age: TcbMap::new(),
             next_born: 0,
         }
     }
@@ -737,9 +741,9 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
         key: NeighKey<A>,
         len: usize,
         frame: T,
-    ) -> (VecDeque<(usize, T)>, Option<NeighKey<A>>) {
+    ) -> (TcbDeque<(usize, T)>, Option<NeighKey<A>>) {
         let charge = len.saturating_add(SKB_TRUESIZE_OVERHEAD);
-        let mut dropped = VecDeque::new();
+        let mut dropped = TcbDeque::new();
         let mut overflowed = None;
         if !self.queues.contains_key(&key) {
             if self.queues.len() >= GC_THRESH3 {
@@ -756,7 +760,7 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
             self.queues.insert(
                 key.clone(),
                 NeighQueue {
-                    frames: VecDeque::new(),
+                    frames: TcbDeque::new(),
                     bytes: 0,
                     born,
                 },
@@ -815,8 +819,8 @@ pub const GC_THRESH3: usize = 1024;
 
 // Lock order: `CACHES`, then `PENDING`. Queued transmits are never run or
 // freed under either: what a continuation captured may take other locks.
-static PENDING: SharedRegistryLock<PendingTable<[u8; 4], NeighCont>> =
-    SharedRegistryLock::new(PendingTable::new());
+static PENDING: IrqSafeSpinLock<PendingTable<[u8; 4], NeighCont>> =
+    IrqSafeSpinLock::new(PendingTable::new());
 
 /// Queue `cont` (a frame of `len` bytes) on the neighbour `(iface, ip)`. Past
 /// [`UNRES_QLEN_BYTES`] the neighbour's oldest transmits are dropped first.
@@ -947,10 +951,11 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
     let g = CACHES.lock();
     let mut out = Vec::new();
     let now = now_ns();
-    for cache in g
-        .iter()
-        .filter(|cache| interface_names.iter().any(|name| name == &cache.name))
-    {
+    for cache in g.iter().filter(|cache| {
+        interface_names
+            .iter()
+            .any(|name| name.as_str() == cache.name.as_str())
+    }) {
         for (ip, e) in cache.entries.iter() {
             // `ATF_COM` (0x02) means the hardware address is known.
             // `arp_seq_show` derives it from the entry being complete, so
@@ -963,7 +968,7 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
             out.push(ArpSnapshot {
                 ip: *ip,
                 mac: e.mac,
-                iface: cache.name.clone(),
+                iface: String::from(cache.name.as_str()),
                 flags,
                 state: e.state_at(now),
             });
@@ -1006,7 +1011,7 @@ pub(crate) fn entries_from(
             .map(|(ip, e)| (*ip, e.state_at(now), e.mac))
             .collect();
         if !listed.is_empty() {
-            return Some((at, cache.name.clone(), listed));
+            return Some((at, String::from(cache.name.as_str()), listed));
         }
     }
     None

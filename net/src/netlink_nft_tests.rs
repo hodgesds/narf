@@ -9,8 +9,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
-use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::netfilter::{
     conntrack, filter, namespace, HookPoint, NetfilterAdminHandle, NetfilterRights, PktCtx,
@@ -1785,7 +1785,7 @@ kernel_test_in!("net/netlink_nft", nft_named_set_again);
 /// task would if `listens`.
 struct Watcher {
     listens: bool,
-    seen: SharedRegistryLock<Vec<(bool, Vec<u8>)>>,
+    seen: IrqSafeSpinLock<Vec<(bool, Vec<u8>)>>,
 }
 
 impl Watcher {
@@ -1819,7 +1819,7 @@ impl Sender for Watcher {
         false
     }
 
-    fn lock<'a>(&self, mutex: &'a SharedMutex<()>) -> SharedMutexGuard<'a, ()> {
+    fn lock<'a>(&self, mutex: &'a Mutex<()>) -> MutexGuard<'a, ()> {
         Alone.lock(mutex)
     }
 
@@ -1861,7 +1861,7 @@ fn nft_changes_are_told() -> TestResult {
     let key = |port: u16| element(&port.to_be_bytes());
     let watcher = Watcher {
         listens: true,
-        seen: SharedRegistryLock::new(Vec::new()),
+        seen: IrqSafeSpinLock::new(Vec::new()),
     };
     let made = send(
         &watcher,
@@ -1906,7 +1906,7 @@ fn nft_changes_are_told() -> TestResult {
 
     let quiet = Watcher {
         listens: false,
-        seen: SharedRegistryLock::new(Vec::new()),
+        seen: IrqSafeSpinLock::new(Vec::new()),
     };
     let echoed = send(
         &quiet,

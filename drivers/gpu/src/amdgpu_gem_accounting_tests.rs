@@ -52,7 +52,7 @@ fn create(
     pages: u64,
     domains: u32,
     flags: u32,
-) -> Result<Arc<GemObject>, FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
     let mut request = [0u8; 32];
     request[..8].copy_from_slice(&(pages * PAGE).to_le_bytes());
     request[8..16].copy_from_slice(&PAGE.to_le_bytes());
@@ -295,9 +295,9 @@ fn a_walk_copies_the_handles_out_and_counts_with_the_table_free() -> TestResult 
     }
     let candidates = eviction_candidates(CARD);
     if candidates.len() != 3
-        || !Arc::ptr_eq(&candidates[0], &first)
-        || !Arc::ptr_eq(&candidates[1], &second)
-        || !Arc::ptr_eq(&candidates[2], &third)
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&candidates[0], &first)
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&candidates[1], &second)
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&candidates[2], &third)
     {
         return TestResult::Fail("eviction candidates are not each buffer once, coldest first");
     }

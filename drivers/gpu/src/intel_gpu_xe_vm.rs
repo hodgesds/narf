@@ -21,13 +21,10 @@ use crate::{
     intel_gpu_gt::GtPlatform,
     intel_gpu_uapi::{u32_at, u64_at},
 };
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{FsError, IoctlContext};
-use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
+use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_memory::mmu_notifier::{
     MmuInterval, MmuIntervalNotifier, MmuIntervalNotifierOps, MmuNotifierRange,
 };
@@ -52,10 +49,10 @@ pub(crate) struct Vm {
     pub lr: bool,
     pub fault: bool,
     pub dead: AtomicBool,
-    pub state: SharedMutex<State>,
+    pub state: Mutex<State>,
     /// Published MAP_USERPTR bindings. Changed only with `state` held; the
     /// lock is held only to move the list in or out, never across a pin.
-    userptrs: SharedRegistryLock<Vec<Userptr>>,
+    userptrs: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Userptr>>,
     /// The VM's interval-notifier consumer; holds no VM reference, so the
     /// registry never keeps a destroyed VM alive.
     userptr_ops: Arc<UserptrNotifier>,
@@ -64,17 +61,21 @@ pub(crate) struct Vm {
     pub svm: Option<svm::Svm>,
     /// `vm->usm.asid` on a device with USM state; `None` before allocation
     /// and after VM_DESTROY.
-    asid: SharedRegistryLock<Option<usm::Asid>>,
+    asid: IrqSafeSpinLock<Option<usm::Asid>>,
 }
 #[derive(Debug)]
 pub(crate) struct State {
-    pub mappings: Vec<VmMapping>,
-    pub active: Vec<Arc<CompletionFence>>,
+    pub mappings: narf_lib::tcb_arena::TcbVec<VmMapping>,
+    pub active: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<CompletionFence>>,
 }
 impl Vm {
     /// A VM without a mirror (the native fixtures' constructor).
     #[cfg_attr(not(feature = "kernel-test"), allow(dead_code))]
-    pub fn new(scratch: bool, lr: bool, fault: bool) -> Result<Arc<Self>, FsError> {
+    pub fn new(
+        scratch: bool,
+        lr: bool,
+        fault: bool,
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         Self::with_svm(scratch, lr, fault, None)
     }
 
@@ -87,31 +88,34 @@ impl Vm {
         lr: bool,
         fault: bool,
         svm: Option<svm::Mirror>,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         let identity = NEXT_VM
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
             .map_err(|_| FsError::OutOfMemory)?;
-        Ok(Arc::new(Self {
+        Ok(narf_lib::tcb_arena::TcbArc::new(Self {
             identity,
             scratch,
             lr,
             fault,
             dead: AtomicBool::new(false),
-            state: SharedMutex::new(State {
-                mappings: Vec::new(),
-                active: Vec::new(),
+            state: Mutex::new(State {
+                mappings: narf_lib::tcb_arena::TcbVec::new(),
+                active: narf_lib::tcb_arena::TcbVec::new(),
             }),
-            userptrs: SharedRegistryLock::new(Vec::new()),
+            userptrs: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
             userptr_ops: Arc::new(UserptrNotifier),
             svm: svm.filter(|_| fault).map(svm::Svm::new),
-            asid: SharedRegistryLock::new(None),
+            asid: IrqSafeSpinLock::new(None),
         }))
     }
 
     /// `xe_vm_create`'s ASID from the device's USM state.
-    pub fn assign_asid(self: &Arc<Self>, usm: &Arc<usm::Usm>) -> Result<(), FsError> {
-        let asid = usm.alloc_asid(self)?;
-        *self.asid.lock() = Some(asid);
+    pub fn assign_asid(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        usm: &narf_lib::tcb_arena::TcbArc<usm::Usm>,
+    ) -> Result<(), FsError> {
+        let asid = crate::intel_gpu_xe_usm::Usm::alloc_asid(usm, this)?;
+        *this.asid.lock() = Some(asid);
         Ok(())
     }
 
@@ -138,7 +142,11 @@ impl Vm {
     /// interval is removed; jobs that still hold its pins keep them, and so
     /// its frames, until they retire. Call with `state` held, after
     /// [`State::publish`]; it does not await.
-    pub fn adopt_userptrs(&self, mappings: &[VmMapping], fresh: Vec<Userptr>) {
+    pub fn adopt_userptrs(
+        &self,
+        mappings: &[VmMapping],
+        fresh: narf_lib::tcb_arena::TcbVec<Userptr>,
+    ) {
         let mut records = core::mem::take(&mut *self.userptrs.lock());
         records.extend(fresh);
         records.retain(|record| mappings.iter().any(|mapping| record.names(mapping)));
@@ -196,11 +204,18 @@ impl Vm {
         records: &[Userptr],
         published: &[VmMapping],
         user: &dyn IoctlContext,
-    ) -> Result<(Vec<VmMapping>, Vec<Userptr>), FsError> {
+    ) -> Result<
+        (
+            narf_lib::tcb_arena::TcbVec<VmMapping>,
+            narf_lib::tcb_arena::TcbVec<Userptr>,
+        ),
+        FsError,
+    > {
         let caller = user.address_space_identity();
-        let mut mappings = published.to_vec();
+        let mut mappings: narf_lib::tcb_arena::TcbVec<VmMapping> =
+            published.iter().cloned().collect();
         let mut gone = Vec::new();
-        let mut fresh = Vec::new();
+        let mut fresh = narf_lib::tcb_arena::TcbVec::new();
         for record in records.iter().filter(|record| record.stale()) {
             for (index, mapping) in mappings.iter_mut().enumerate() {
                 if !record.names(mapping) {
@@ -245,7 +260,7 @@ impl Vm {
     pub fn svm_vmas(&self, state: &State) -> Vec<svm::MirrorVma> {
         self.svm
             .as_ref()
-            .map_or_else(Vec::new, |svm| svm.vmas(state))
+            .map_or_else(Vec::new, |svm| svm.vmas(state).into())
     }
 
     /// Publish a prepared mapping and mirror-VMA set together, with `state`
@@ -332,16 +347,17 @@ pub(crate) struct Userptr {
     address: u64,
     /// Interval sequence the object's pins were collected under.
     seq: u64,
-    object: Weak<GemObject>,
+    object: narf_lib::tcb_arena::TcbWeak<GemObject>,
     writable: bool,
 }
 
 impl Userptr {
     fn names(&self, mapping: &VmMapping) -> bool {
-        mapping
-            .object
-            .as_ref()
-            .is_some_and(|object| core::ptr::eq(Arc::as_ptr(object), self.object.as_ptr()))
+        mapping.object.as_ref().is_some_and(|object| {
+            self.object
+                .upgrade()
+                .is_some_and(|mine| narf_lib::tcb_arena::TcbArc::ptr_eq(&mine, object))
+        })
     }
 
     fn stale(&self) -> bool {
@@ -359,7 +375,7 @@ fn pin_userptr(
     address: u64,
     length: u64,
     writable: bool,
-) -> Result<(Arc<GemObject>, Userptr), FsError> {
+) -> Result<(narf_lib::tcb_arena::TcbArc<GemObject>, Userptr), FsError> {
     let notifier = user.mmu_interval_notifier(address, length, vm.userptr_ops.clone())?;
     for _ in 0..USERPTR_PIN_ROUNDS {
         let seq = notifier.read_begin();
@@ -367,12 +383,12 @@ fn pin_userptr(
         if notifier.read_retry(seq) {
             continue;
         }
-        let object = GemObject::from_user_pins(pins, vm.identity)?;
+        let object = GemObject::from_user_pins(pins.into(), vm.identity)?;
         let mirror = Userptr {
             notifier,
             address,
             seq,
-            object: Arc::downgrade(&object),
+            object: narf_lib::tcb_arena::TcbArc::downgrade(&object),
             writable,
         };
         return Ok((object, mirror));
@@ -383,7 +399,7 @@ fn pin_userptr(
 
 #[derive(Debug)]
 pub(crate) struct Bind {
-    pub object: Option<Arc<crate::intel_gpu_gem::GemObject>>,
+    pub object: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>>,
     pub address: u64,
     pub length: u64,
     pub op: u32,
@@ -464,7 +480,10 @@ pub(crate) fn pat_compressed(platform: GtPlatform, pat: u16) -> bool {
 
 impl Bind {
     /// The object a MAP names through a compressed PAT index.
-    pub(crate) fn compressed_object(&self, platform: GtPlatform) -> Option<Arc<GemObject>> {
+    pub(crate) fn compressed_object(
+        &self,
+        platform: GtPlatform,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
         self.mapping
             .as_ref()
             .filter(|mapping| pat_compressed(platform, u16::from(mapping.pat)))
@@ -728,15 +747,15 @@ impl Bind {
 /// A VM's next mapping and mirror-VMA sets, published together.
 #[derive(Debug)]
 pub(crate) struct Prepared {
-    pub mappings: Vec<VmMapping>,
-    pub mirrors: Vec<svm::MirrorVma>,
+    pub mappings: narf_lib::tcb_arena::TcbVec<VmMapping>,
+    pub mirrors: narf_lib::tcb_arena::TcbVec<svm::MirrorVma>,
 }
 
 /// Remove an interval, preserving left/right slices and their object offsets.
-fn remove(mappings: &mut Vec<VmMapping>, start: u64, length: u64) {
+fn remove(mappings: &mut narf_lib::tcb_arena::TcbVec<VmMapping>, start: u64, length: u64) {
     let end = start + length;
-    let mut retained = Vec::new();
-    for mapping in mappings.drain(..) {
+    let mut retained = narf_lib::tcb_arena::TcbVec::new();
+    for mapping in core::mem::take(mappings) {
         let limit = mapping.va + mapping.length;
         if limit <= start || mapping.va >= end {
             retained.push(mapping);
@@ -761,7 +780,7 @@ fn remove(mappings: &mut Vec<VmMapping>, start: u64, length: u64) {
 impl State {
     /// Publish a prepared mapping set. Objects it names count as VM-bound
     /// while it is published (Linux xe_bo_is_vm_bound).
-    pub fn publish(&mut self, mappings: Vec<VmMapping>) {
+    pub fn publish(&mut self, mappings: narf_lib::tcb_arena::TcbVec<VmMapping>) {
         for object in mappings.iter().filter_map(|m| m.object.as_ref()) {
             object.vm_bind();
         }
@@ -773,7 +792,11 @@ impl State {
 
     /// The mapping set `binds` leave; [`Self::prepare_all`] without mirrors.
     #[cfg_attr(not(feature = "kernel-test"), allow(dead_code))]
-    pub fn prepare(&self, binds: &[Bind], scratch: bool) -> Result<Vec<VmMapping>, FsError> {
+    pub fn prepare(
+        &self,
+        binds: &[Bind],
+        scratch: bool,
+    ) -> Result<narf_lib::tcb_arena::TcbVec<VmMapping>, FsError> {
         self.prepare_all(binds, scratch, &[], &|_, _| false)
             .map(|prepared| prepared.mappings)
     }
@@ -791,7 +814,8 @@ impl State {
         svm_mapping: &dyn Fn(u64, u64) -> bool,
     ) -> Result<Prepared, FsError> {
         let mut mappings = self.mappings.clone();
-        let mut mirrors = mirrors.to_vec();
+        let mut mirrors: narf_lib::tcb_arena::TcbVec<svm::MirrorVma> =
+            mirrors.iter().copied().collect();
         for bind in binds {
             if bind.op == 4 {
                 if !svm::covered(&mappings, &mirrors, bind.address, bind.length) {
@@ -814,7 +838,7 @@ impl State {
                 mappings.retain(|m| {
                     !m.object
                         .as_ref()
-                        .is_some_and(|old| Arc::ptr_eq(old, object))
+                        .is_some_and(|old| narf_lib::tcb_arena::TcbArc::ptr_eq(old, object))
                 });
             } else {
                 if (bind.address | bind.length) & 65535 != 0
@@ -917,18 +941,22 @@ mod tests {
         })
         .unwrap();
         let mut state = State {
-            mappings: Vec::new(),
-            active: Vec::new(),
+            mappings: narf_lib::tcb_arena::TcbVec::new(),
+            active: narf_lib::tcb_arena::TcbVec::new(),
         };
-        state.publish(alloc::vec![VmMapping {
-            dumpable: false,
-            object: Some(gem.object(handle).unwrap()),
-            va: 0x10000,
-            offset: 0,
-            length: 16384,
-            writable: true,
-            pat: 2,
-        }]);
+        state.publish(
+            [VmMapping {
+                dumpable: false,
+                object: Some(gem.object(handle).unwrap()),
+                va: 0x10000,
+                offset: 0,
+                length: 16384,
+                writable: true,
+                pat: 2,
+            }]
+            .into_iter()
+            .collect(),
+        );
         assert!(gem.object(handle).unwrap().vm_bound());
         let unmap = Bind {
             object: None,
@@ -1018,8 +1046,8 @@ mod tests {
             })
             .collect();
         let fresh = State {
-            mappings: Vec::new(),
-            active: Vec::new(),
+            mappings: narf_lib::tcb_arena::TcbVec::new(),
+            active: narf_lib::tcb_arena::TcbVec::new(),
         };
         assert_eq!(fresh.prepare(&binds, true).unwrap().len(), 4097);
         assert!(weak.upgrade().is_some());
@@ -1113,18 +1141,22 @@ mod tests {
         let gem = GemState::new();
         let handle = gem.create(8192, |_, _| Ok(())).unwrap();
         let mut state = State {
-            mappings: Vec::new(),
-            active: Vec::new(),
+            mappings: narf_lib::tcb_arena::TcbVec::new(),
+            active: narf_lib::tcb_arena::TcbVec::new(),
         };
-        state.publish(alloc::vec![VmMapping {
-            dumpable: false,
-            object: Some(gem.object(handle).unwrap()),
-            va: 0x10000,
-            offset: 0,
-            length: 8192,
-            writable: true,
-            pat: 2,
-        }]);
+        state.publish(
+            [VmMapping {
+                dumpable: false,
+                object: Some(gem.object(handle).unwrap()),
+                va: 0x10000,
+                offset: 0,
+                length: 8192,
+                writable: true,
+                pat: 2,
+            }]
+            .into_iter()
+            .collect(),
+        );
         let change = |op| {
             [Bind {
                 object: None,
@@ -1199,7 +1231,7 @@ mod tests {
         let frame = narf_memory::alloc_frame().unwrap();
         // SAFETY: this test owns the frame until after the pin drops.
         let pin = unsafe { UserPagePin::retain_ram(frame.start_address()) };
-        let object = GemObject::from_userptr_pins(alloc::vec![pin], true).unwrap();
+        let object = GemObject::from_userptr_pins(alloc::vec![pin].into(), true).unwrap();
         let mapping = |writable| VmMapping {
             dumpable: false,
             object: Some(object.clone()),
@@ -1216,7 +1248,7 @@ mod tests {
         let mut batch =
             ResidentBatch::from_vm(platform, &[mapping(false)], None, false, None).unwrap();
         batch.set_fault_vm(1, false, &[]);
-        let completion = Arc::new(CompletionFence::new());
+        let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         assert_eq!(
             batch.fault_map(&[mapping(true)], &completion),
             Err(FsError::InvalidData)

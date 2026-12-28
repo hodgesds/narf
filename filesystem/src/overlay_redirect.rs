@@ -20,8 +20,9 @@
 //! The value is layer content, so [`parse_redirect`] validates it before
 //! lookup uses it, as `fs/overlayfs/util.c::ovl_get_redirect_xattr` does.
 
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+use crate::tcb_map::ArenaString;
+use alloc::string::String;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::FsError;
 
@@ -36,16 +37,16 @@ const USER_REDIRECT_XATTR: &str = "user.overlay.redirect";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Redirect {
     /// A name in the lower directories of the same parent.
-    Sibling(String),
+    Sibling(ArenaString),
     /// A path from the root of each lower layer, as its components.
-    FromRoot(Vec<String>),
+    FromRoot(TcbVec<ArenaString>),
 }
 
 impl Redirect {
     /// The xattr value: `name` or `/a/b/name`.
     pub fn to_value(&self) -> String {
         match self {
-            Redirect::Sibling(name) => name.clone(),
+            Redirect::Sibling(name) => String::from(name.as_str()),
             Redirect::FromRoot(components) => {
                 let mut value = String::new();
                 for component in components {
@@ -72,10 +73,11 @@ pub fn parse_redirect(value: &[u8]) -> Option<Redirect> {
     match text.strip_prefix('/') {
         Some(path) => path
             .split('/')
-            .map(|name| is_name(name).then(|| name.to_string()))
-            .collect::<Option<Vec<_>>>()
+            .map(|name| is_name(name).then(|| ArenaString::copy_from_str(name)))
+            .collect::<Option<TcbVec<_>>>()
             .map(Redirect::FromRoot),
-        None => (is_name(text) && !text.contains('/')).then(|| Redirect::Sibling(text.to_string())),
+        None => (is_name(text) && !text.contains('/'))
+            .then(|| Redirect::Sibling(ArenaString::copy_from_str(text))),
     }
 }
 
@@ -216,13 +218,19 @@ impl OverlayRequest {
 #[cfg(any(test, feature = "kernel-test"))]
 mod kernel_smoke {
     use super::*;
-    use alloc::vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// `ovl_get_redirect_xattr`: one name, or an absolute path.
     fn smoke_overlay_redirect_value_forms() -> TestResult {
-        let name = Redirect::Sibling("old".to_string());
-        let path = Redirect::FromRoot(vec!["a".to_string(), "b".to_string()]);
+        let name = Redirect::Sibling(ArenaString::copy_from_str("old"));
+        let path = Redirect::FromRoot(
+            [
+                ArenaString::copy_from_str("a"),
+                ArenaString::copy_from_str("b"),
+            ]
+            .into_iter()
+            .collect(),
+        );
         if parse_redirect(b"old").as_ref() != Some(&name)
             || parse_redirect(b"/a/b").as_ref() != Some(&path)
         {

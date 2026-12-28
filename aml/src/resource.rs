@@ -269,7 +269,8 @@ pub struct PrtEntry {
     /// Interrupt pin: 0=INTA, 1=INTB, 2=INTC, 3=INTD.
     pub pin: u8,
     /// Named interrupt source (e.g. "\\_SB.LNKB"). None when the source field was integer 0.
-    pub source: Option<SharedString>,
+    /// Arena-backed: entries are kept in the IRQ routing table.
+    pub source: Option<narf_lib::tcb_arena::TcbString>,
     /// When source is None, this is the GSI directly. When source is Some, it is the
     /// source index within the named link device.
     pub source_index: u32,
@@ -1089,7 +1090,7 @@ pub fn decode_prt(items: &[crate::Value]) -> Result<SharedVec<PrtEntry>, Resourc
 
         let source = match &inner[2] {
             crate::Value::Integer(0) => None,
-            crate::Value::String(s) => Some(s.clone()),
+            crate::Value::String(s) => Some(narf_lib::tcb_arena::TcbString::copy_from_str(s)),
             // Any other integer (besides 0) or buffer: treat as no named source.
             crate::Value::Integer(_) => None,
             _ => None,

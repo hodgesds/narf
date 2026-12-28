@@ -34,7 +34,7 @@ use core::future::Future;
 use core::pin::pin;
 use core::task::{Context as TaskContext, Poll, Waker};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::fname;
 use super::inode::{InodeKey, InodeKind, Setup};
@@ -904,7 +904,7 @@ const BASE: u64 = 0x1_0000;
 
 /// User memory and credentials of a fake caller.
 struct MockCx {
-    mem: SharedRegistryLock<Vec<u8>>,
+    mem: IrqSafeSpinLock<Vec<u8>>,
     fsuid: u32,
     caps: u64,
     mount_read_only: bool,
@@ -919,7 +919,7 @@ impl core::fmt::Debug for MockCx {
 impl MockCx {
     fn new(fsuid: u32, caps: &[u32]) -> Self {
         Self {
-            mem: SharedRegistryLock::new(vec![0; 512]),
+            mem: IrqSafeSpinLock::new(vec![0; 512]),
             fsuid,
             caps: caps.iter().fold(0, |m, &c| m | 1 << c),
             mount_read_only: false,
@@ -982,11 +982,11 @@ struct MockInode {
     enabled: bool,
     dir: bool,
     empty: bool,
-    context: SharedRegistryLock<Option<Vec<u8>>>,
-    locked: SharedRegistryLock<u32>,
+    context: IrqSafeSpinLock<Option<Vec<u8>>>,
+    locked: IrqSafeSpinLock<u32>,
     /// Inodes of this filesystem unlocked with some key, and whether each
     /// is in use (open) or only cached.
-    files: SharedRegistryLock<Vec<(Arc<InodeKey>, bool)>>,
+    files: IrqSafeSpinLock<Vec<(Arc<InodeKey>, bool)>>,
 }
 
 impl core::fmt::Debug for MockInode {
@@ -1002,9 +1002,9 @@ impl MockInode {
             enabled: true,
             dir,
             empty,
-            context: SharedRegistryLock::new(None),
-            locked: SharedRegistryLock::new(0),
-            files: SharedRegistryLock::new(Vec::new()),
+            context: IrqSafeSpinLock::new(None),
+            locked: IrqSafeSpinLock::new(0),
+            files: IrqSafeSpinLock::new(Vec::new()),
         }
     }
 }

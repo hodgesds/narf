@@ -10,11 +10,11 @@ use core::sync::atomic::AtomicUsize;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// In-memory regular file usable as a loop backing file.
-struct RamFile(SharedRegistryLock<Vec<u8>>);
+struct RamFile(IrqSafeSpinLock<Vec<u8>>);
 
 impl RamFile {
     fn new(size: usize, fill: u8) -> Arc<Self> {
-        Arc::new(Self(SharedRegistryLock::new(alloc::vec![fill; size])))
+        Arc::new(Self(IrqSafeSpinLock::new(alloc::vec![fill; size])))
     }
 }
 
@@ -97,7 +97,7 @@ impl FileOps for RamFile {
 /// is open for writing if `writable`, and so is every descriptor but
 /// `read_only`.
 struct TestContext {
-    mem: SharedRegistryLock<Vec<u8>>,
+    mem: IrqSafeSpinLock<Vec<u8>>,
     files: BTreeMap<i32, Arc<dyn FileOps>>,
     writable: bool,
     read_only: Option<i32>,
@@ -107,7 +107,7 @@ struct TestContext {
 impl TestContext {
     fn new(files: BTreeMap<i32, Arc<dyn FileOps>>) -> Self {
         Self {
-            mem: SharedRegistryLock::new(alloc::vec![0u8; 8192]),
+            mem: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
             files,
             writable: true,
             read_only: None,
@@ -400,8 +400,8 @@ kernel_test_in!("filesystem/devfs_loop", smoke_loop_holds_the_open_file);
 /// A file that keeps a request waiting until the device is unbound.
 struct UnboundMeanwhile {
     file: Arc<RamFile>,
-    seen: narf_lib::sync::SharedRegistryLock<Option<bool>>,
-    description: narf_lib::sync::SharedRegistryLock<alloc::sync::Weak<()>>,
+    seen: narf_lib::sync::IrqSafeSpinLock<Option<bool>>,
+    description: narf_lib::sync::IrqSafeSpinLock<alloc::sync::Weak<()>>,
 }
 
 impl FileOps for UnboundMeanwhile {
@@ -430,8 +430,8 @@ fn a_request_holds_the_open_file() -> Result<(), &'static str> {
     let description = Arc::new(());
     let file = Arc::new(UnboundMeanwhile {
         file: RamFile::new(64 * 1024, 0),
-        seen: narf_lib::sync::SharedRegistryLock::new(None),
-        description: narf_lib::sync::SharedRegistryLock::new(Arc::downgrade(&description)),
+        seen: narf_lib::sync::IrqSafeSpinLock::new(None),
+        description: narf_lib::sync::IrqSafeSpinLock::new(Arc::downgrade(&description)),
     });
     let mut files = BTreeMap::new();
     files.insert(5, file.clone() as Arc<dyn FileOps>);
@@ -1168,8 +1168,7 @@ fn high_stack() -> Result<(), &'static str> {
 
 /// Run `test` in a task that has a stack of its own.
 fn in_a_task(test: fn() -> Result<(), &'static str>) -> TestResult {
-    static OUTCOME: SharedRegistryLock<Option<Result<(), &'static str>>> =
-        SharedRegistryLock::new(None);
+    static OUTCOME: IrqSafeSpinLock<Option<Result<(), &'static str>>> = IrqSafeSpinLock::new(None);
     *OUTCOME.lock() = None;
     narf_scheduler::spawn_stackful(async move {
         let result = test();
@@ -1204,7 +1203,7 @@ kernel_test_in!("filesystem/devfs_loop", smoke_loop_high_stack);
 
 /// A file whose contents are those of another, as one of a filesystem on a
 /// loop device has them from that device.
-struct FileOn(SharedRegistryLock<Option<Arc<dyn FileOps>>>);
+struct FileOn(IrqSafeSpinLock<Option<Arc<dyn FileOps>>>);
 
 impl FileOps for FileOn {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
@@ -1257,7 +1256,7 @@ fn ring_through_a_file(file: &Arc<FileOn>) -> Result<(), &'static str> {
 fn smoke_loop_ring_through_a_file() -> TestResult {
     in_a_task(|| {
         cleanup(216);
-        let file = Arc::new(FileOn(SharedRegistryLock::new(None)));
+        let file = Arc::new(FileOn(IrqSafeSpinLock::new(None)));
         let result = ring_through_a_file(&file);
         let node = file.0.lock().take();
         drop(node);

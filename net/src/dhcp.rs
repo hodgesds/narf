@@ -44,11 +44,11 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
 
 use crate::iface;
@@ -113,8 +113,8 @@ struct ParsedReply {
     lease_secs: u32,
 }
 
-static LATEST_REPLY: SharedRegistryLock<BTreeMap<u64, ParsedReply>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static LATEST_REPLY: IrqSafeSpinLock<TcbMap<u64, ParsedReply>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Monotonic xid source — distinguishes our discover/request from
 /// any other clients sharing the segment.
@@ -369,8 +369,7 @@ pub fn acquire(iface_name: &str, timeout_ms: u64) -> Result<DhcpLease, ()> {
 // so `dhcp_acquire` can read it after `acquire` returns.
 
 type DnsReply = ([[u8; 4]; 3], u8);
-static LATEST_DNS: SharedRegistryLock<BTreeMap<u64, DnsReply>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static LATEST_DNS: IrqSafeSpinLock<TcbMap<u64, DnsReply>> = IrqSafeSpinLock::new(TcbMap::new());
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     LATEST_REPLY.lock().remove(&net_ns_id);

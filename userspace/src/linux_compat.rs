@@ -559,7 +559,7 @@ impl FileOps for MemFdFile {
     fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, alloc::vec::Vec<u8>> {
         Box::pin(async move {
             let value = self.xattrs()?.lock().get(name).cloned();
-            value.ok_or(FsError::NotFound)
+            value.map(alloc::vec::Vec::from).ok_or(FsError::NotFound)
         })
     }
 

@@ -4365,8 +4365,8 @@ fn link_message(net_ns_id: u64, name: &str, msg_type: u16) -> Option<(u32, Vec<u
 /// `nlmsg_notify` → `netlink_broadcast`).
 pub type RouteEventSink = fn(net_ns_id: u64, group_mask: u32, message: &[u8]);
 
-static ROUTE_EVENT_SINK: narf_lib::sync::SharedRegistryLock<Option<RouteEventSink>> =
-    narf_lib::sync::SharedRegistryLock::new(None);
+static ROUTE_EVENT_SINK: narf_lib::sync::IrqSafeSpinLock<Option<RouteEventSink>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
 
 /// Install the kernel-originated multicast sink, returning the previous one
 /// so an in-kernel test that captures events can restore the socket layer's.

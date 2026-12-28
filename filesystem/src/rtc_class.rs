@@ -56,9 +56,10 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::hrtimer::{self, ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 use crate::devfs_rtc::{rtc_time_from_unix, RtcTime, RTC_TIME_LEN};
@@ -272,13 +273,13 @@ impl Core {
     }
 }
 
-static CORE: SharedRegistryLock<Core> = SharedRegistryLock::new(Core::new());
+static CORE: IrqSafeSpinLock<Core> = IrqSafeSpinLock::new(Core::new());
 /// `rtc->irq_data`: the pending event word.
-static IRQ_DATA: SharedRegistryLock<u64> = SharedRegistryLock::new(0);
+static IRQ_DATA: IrqSafeSpinLock<u64> = IrqSafeSpinLock::new(0);
 /// `rtc->irq_queue`: `POLL_IN` while [`IRQ_DATA`] is non-zero.
 static READY: Readiness = Readiness::new(0);
 /// `/sys/class/rtc/rtc0`, once sysfs published it.
-static RTC0: SharedRegistryLock<Option<Arc<Kobject>>> = SharedRegistryLock::new(None);
+static RTC0: IrqSafeSpinLock<Option<Arc<Kobject>>> = IrqSafeSpinLock::new(None);
 
 /// A test clock (`fn() -> i64` as usize), 0 for the wall clock.
 static CLOCK: AtomicUsize = AtomicUsize::new(0);
@@ -328,7 +329,7 @@ fn take_irq_data() -> u64 {
 // ── The timer work (`rtc->irqwork`) ────────────────────────────────────
 
 static KICKED: AtomicBool = AtomicBool::new(false);
-static WORKER: SharedRegistryLock<Option<Waker>> = SharedRegistryLock::new(None);
+static WORKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
 static WORKER_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 /// `schedule_work(&rtc->irqwork)`.
@@ -605,8 +606,8 @@ pub fn unregister_hardware() {
 // rtc0, and hctosys stays rtc0's alone.
 
 /// Registered secondary RTCs by allocated id (>= 1).
-static SECONDARY: SharedRegistryLock<Vec<(u32, Arc<dyn RtcHardware>)>> =
-    SharedRegistryLock::new(Vec::new());
+static SECONDARY: IrqSafeSpinLock<TcbVec<(u32, Arc<dyn RtcHardware>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// The class name of RTC `id` (rtc0, rtc1, …). Pure.
 pub fn rtc_name(id: u32) -> String {

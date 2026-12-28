@@ -25,7 +25,6 @@
 //! `seq == pos + 1`, takes the value, then stores `seq = pos + N`
 //! to mark the slot reusable on the next wrap.
 
-use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -33,6 +32,7 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -266,7 +266,7 @@ pub enum MpscRingRecvError {
 
 /// Producer handle — `Clone` so N tasks can share. `Send + Sync`.
 pub struct MpscRingProducer<T: Send + 'static, const N: usize> {
-    ring: Arc<MpscRing<T, N>>,
+    ring: TcbArc<MpscRing<T, N>>,
 }
 
 impl<T: Send + 'static, const N: usize> core::fmt::Debug for MpscRingProducer<T, N> {
@@ -281,7 +281,7 @@ impl<T: Send + 'static, const N: usize> Clone for MpscRingProducer<T, N> {
     fn clone(&self) -> Self {
         self.ring.producers.fetch_add(1, Ordering::Relaxed);
         Self {
-            ring: Arc::clone(&self.ring),
+            ring: self.ring.clone(),
         }
     }
 }
@@ -400,11 +400,11 @@ impl<'p, T: Send + 'static, const N: usize> Future for MpscRingSendFuture<'p, T,
 
 /// Consumer handle — single-owner.
 pub struct MpscRingConsumer<T: Send + 'static, const N: usize> {
-    ring: Arc<MpscRing<T, N>>,
+    ring: TcbArc<MpscRing<T, N>>,
     _not_sync: PhantomData<*const ()>,
 }
 
-// SAFETY: the consumer owns an `Arc<MpscRing<T, N>>` (Send when
+// SAFETY: the consumer owns an `TcbArc<MpscRing<T, N>>` (Send when
 // `T: Send`) plus a hint-only `PhantomData<*const ()>` that keeps the
 // handle !Sync but is never dereferenced. Moving the single-owner
 // consumer to another thread is therefore sound.
@@ -507,11 +507,9 @@ impl<'c, T: Send + 'static, const N: usize> Future for MpscRingRecvFuture<'c, T,
 /// Allocate a fresh ring and return a producer / consumer pair.
 pub fn mpsc_ring_channel<T: Send + 'static, const N: usize>(
 ) -> (MpscRingProducer<T, N>, MpscRingConsumer<T, N>) {
-    let ring = Arc::new(MpscRing::<T, N>::new());
+    let ring = TcbArc::new(MpscRing::<T, N>::new());
     (
-        MpscRingProducer {
-            ring: Arc::clone(&ring),
-        },
+        MpscRingProducer { ring: ring.clone() },
         MpscRingConsumer {
             ring,
             _not_sync: PhantomData,

@@ -15,7 +15,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::netfilter::rules::{ElemData, NftSet};
 
@@ -314,7 +314,7 @@ pub struct Limit {
     nsecs: u64,
     tokens_max: u64,
     /// Tokens left, and when they were counted.
-    bucket: SharedRegistryLock<(u64, u64)>,
+    bucket: IrqSafeSpinLock<(u64, u64)>,
 }
 
 impl Limit {
@@ -346,7 +346,7 @@ impl Limit {
             invert,
             nsecs,
             tokens_max,
-            bucket: SharedRegistryLock::new((tokens_max, now_ns)),
+            bucket: IrqSafeSpinLock::new((tokens_max, now_ns)),
         })
     }
 

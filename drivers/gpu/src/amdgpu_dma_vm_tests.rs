@@ -25,7 +25,7 @@ static MODEL: ModelIommu = ModelIommu::new(PageTableFormat::AmdV1);
 struct Fixture {
     vm: VmState,
     gem: GemState,
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     handle: u32,
     domain: Arc<IommuDomain>,
 }

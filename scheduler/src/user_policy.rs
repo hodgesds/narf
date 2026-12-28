@@ -19,12 +19,10 @@
 //! push/pull migration; admission bandwidth is validated by the
 //! syscall layer against the same RT runtime/period ratio.
 
-use alloc::{
-    boxed::Box,
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
+
+use crate::tcb::{ArenaDeque, ArenaMap};
 use core::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_capabilities::{Cap, Spend};
@@ -138,14 +136,17 @@ impl UserScheduling {
 pub struct UserSchedulingAuthority {
     /// Indexed by CPU id; a CPU past the end has no grant. On the heap: a
     /// grant per `MAX_CPUS` is 16 KiB at 1024 CPUs.
-    budgets: Box<[Cap<CpuBudget, Spend>]>,
+    budgets: TcbVec<Cap<CpuBudget, Spend>>,
 }
 
 impl UserSchedulingAuthority {
     /// `budgets[cpu]` is the grant RT tasks on `cpu` spend.
     pub fn new(budgets: Vec<Cap<CpuBudget, Spend>>) -> Self {
+        // Copied into the arena: the authority is retained by
+        // controls and slots across domains, the caller's Vec is
+        // transient boot-path storage.
         Self {
-            budgets: budgets.into_boxed_slice(),
+            budgets: budgets.into_iter().collect(),
         }
     }
 
@@ -172,7 +173,7 @@ pub enum UserSchedulingError {
 #[derive(Clone, Debug)]
 struct Desired {
     config: UserScheduling,
-    authority: Option<Arc<UserSchedulingAuthority>>,
+    authority: Option<TcbArc<UserSchedulingAuthority>>,
     // A queue move is consumed once by the owning executor. Nice/authority
     // updates retain a pending move and never replay an already-applied turn.
     order: Option<i64>,
@@ -181,11 +182,11 @@ struct Desired {
 #[derive(Debug)]
 pub(crate) struct UserControl {
     desired: SharedRegistryLock<Desired>,
-    cell: SharedRegistryLock<Weak<crate::WakeCell>>,
+    cell: SharedRegistryLock<crate::WakeWeak>,
     /// The task's utime/stime, created with its identity so the process
     /// layer can hold it before the task is first dispatched and after its
     /// slot is gone (a zombie's times are still reported and reaped).
-    pub(crate) cputime: Arc<crate::cputime::TaskCputime>,
+    pub(crate) cputime: TcbArc<crate::cputime::TaskCputime>,
     generation: AtomicU64,
     pub(crate) home: AtomicU32,
     /// Last CPU (`0..`) on which a continuation slice for this task started
@@ -210,7 +211,7 @@ pub(crate) struct UserControl {
 
 #[derive(Debug, Default)]
 struct CookieState {
-    cookie: Option<Arc<CoreCookie>>,
+    cookie: Option<TcbArc<CoreCookie>>,
     /// `PR_SCHED_CORE` said which cookie the task has, or that it has none.
     given: bool,
 }
@@ -244,8 +245,8 @@ impl UserControl {
                 authority: None,
                 order: None,
             }),
-            cell: SharedRegistryLock::new(Weak::new()),
-            cputime: Arc::new(crate::cputime::TaskCputime::new_child()),
+            cell: SharedRegistryLock::new(crate::WakeWeak::new()),
+            cputime: TcbArc::new(crate::cputime::TaskCputime::new_child()),
             generation: AtomicU64::new(1),
             home: AtomicU32::new(u32::MAX),
             last_cpu: AtomicU32::new(u32::MAX),
@@ -264,7 +265,7 @@ impl UserControl {
     }
 
     /// Linux `sched_core_clone_cookie`.
-    fn core_cookie(&self) -> Option<Arc<CoreCookie>> {
+    fn core_cookie(&self) -> Option<TcbArc<CoreCookie>> {
         self.core_cookie.lock().cookie.clone()
     }
 
@@ -274,9 +275,9 @@ impl UserControl {
     /// (`core_sched::cookies_changed`).
     fn set_core_cookie(
         &self,
-        cookie: Option<Arc<CoreCookie>>,
+        cookie: Option<TcbArc<CoreCookie>>,
         source: CookieSource,
-    ) -> (Option<Arc<CoreCookie>>, bool) {
+    ) -> (Option<TcbArc<CoreCookie>>, bool) {
         let id = cookie.as_ref().map_or(0, |cookie| cookie.id());
         let (old, cell) = {
             let mut current = self.core_cookie.lock();
@@ -323,15 +324,15 @@ impl UserControl {
 
 #[derive(Debug)]
 pub(crate) struct UserSlot {
-    pub(crate) control: Arc<UserControl>,
+    pub(crate) control: TcbArc<UserControl>,
     generation: u64,
     config: UserScheduling,
-    authority: Option<Arc<UserSchedulingAuthority>>,
+    authority: Option<TcbArc<UserSchedulingAuthority>>,
     base_cap: Option<Cap<CpuBudget, Spend>>,
 }
 
-static CONTROLS: SharedRegistryLock<BTreeMap<TaskId, Arc<UserControl>>> =
-    SharedRegistryLock::new(BTreeMap::new());
+static CONTROLS: SharedRegistryLock<ArenaMap<TaskId, TcbArc<UserControl>>> =
+    SharedRegistryLock::new(ArenaMap::new());
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static SEEN: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
@@ -347,14 +348,14 @@ fn next_tail() -> i64 {
 /// Reserve a user-thread identity before fork/clone inheritance is published.
 pub fn alloc_user_task_id() -> TaskId {
     let id = crate::alloc_task_id();
-    CONTROLS.lock().insert(id, Arc::new(UserControl::new()));
+    CONTROLS.lock().insert(id, TcbArc::new(UserControl::new()));
     id
 }
 
 /// The utime/stime accumulator of user task `id`, from its identity
 /// reservation ([`alloc_user_task_id`]) until its scheduling state is
 /// released. Holders keep reading it after that.
-pub fn user_task_cputime(id: TaskId) -> Option<Arc<crate::cputime::TaskCputime>> {
+pub fn user_task_cputime(id: TaskId) -> Option<TcbArc<crate::cputime::TaskCputime>> {
     CONTROLS
         .lock()
         .get(&id)
@@ -383,7 +384,7 @@ pub fn user_scheduling(id: TaskId) -> Option<UserScheduling> {
 pub fn set_user_scheduling(
     id: TaskId,
     config: UserScheduling,
-    authority: Option<Arc<UserSchedulingAuthority>>,
+    authority: Option<TcbArc<UserSchedulingAuthority>>,
 ) -> Result<(), UserSchedulingError> {
     publish(id, config, authority, true, None)
 }
@@ -436,7 +437,7 @@ pub fn inherit_user_scheduling(
 fn publish(
     id: TaskId,
     config: UserScheduling,
-    authority: Option<Arc<UserSchedulingAuthority>>,
+    authority: Option<TcbArc<UserSchedulingAuthority>>,
     validate_grants: bool,
     inherited_affinity: Option<bool>,
 ) -> Result<(), UserSchedulingError> {
@@ -464,9 +465,9 @@ fn publish(
 /// once per control.
 fn publish_with_control(
     id: TaskId,
-    control: Arc<UserControl>,
+    control: TcbArc<UserControl>,
     config: UserScheduling,
-    authority: Option<Arc<UserSchedulingAuthority>>,
+    authority: Option<TcbArc<UserSchedulingAuthority>>,
     validate_grants: bool,
     inherited_affinity: Option<bool>,
 ) -> Result<(), UserSchedulingError> {
@@ -496,7 +497,7 @@ fn publish_with_control(
                 .store(inherited, Ordering::Release);
         }
         let same_authority = match (&desired.authority, &authority) {
-            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (Some(old), Some(new)) => TcbArc::ptr_eq(old, new),
             (None, None) => true,
             _ => false,
         };
@@ -616,8 +617,7 @@ pub(crate) fn take_request(cpu: usize) -> bool {
 pub(crate) fn attach(id: TaskId, base_cap: Option<Cap<CpuBudget, Spend>>) -> UserSlot {
     let control = CONTROLS
         .lock()
-        .entry(id)
-        .or_insert_with(|| Arc::new(UserControl::new()))
+        .get_or_insert_with(id, || TcbArc::new(UserControl::new()))
         .clone();
     let generation = if control.generation.load(Ordering::Acquire) == 1 {
         1
@@ -633,7 +633,7 @@ pub(crate) fn attach(id: TaskId, base_cap: Option<Cap<CpuBudget, Spend>>) -> Use
     }
 }
 
-pub(crate) fn bind(user: &UserSlot, cell: &Arc<crate::WakeCell>) {
+pub(crate) fn bind(user: &UserSlot, cell: &crate::WakeRef) {
     let desired = user.control.desired.lock();
     cell.user_rt
         .store(desired.config.policy.needs_authority(), Ordering::Release);
@@ -645,7 +645,7 @@ pub(crate) fn bind(user: &UserSlot, cell: &Arc<crate::WakeCell>) {
         },
         Ordering::Release,
     );
-    *user.control.cell.lock() = Arc::downgrade(cell);
+    *user.control.cell.lock() = cell.downgrade();
     // Given at fork, or since: `UserControl::set_core_cookie` holds this lock
     // while it looks for the cell.
     let current = user.control.core_cookie.lock();
@@ -683,7 +683,7 @@ pub fn core_sched_share(from: TaskId, task: TaskId) {
     set_core_cookie(task, control.and_then(|control| control.core_cookie()));
 }
 
-fn set_core_cookie(task: TaskId, cookie: Option<Arc<CoreCookie>>) {
+fn set_core_cookie(task: TaskId, cookie: Option<TcbArc<CoreCookie>>) {
     let control = CONTROLS.lock().get(&task).cloned();
     if control.is_some_and(|control| control.set_core_cookie(cookie, CookieSource::Prctl).1) {
         crate::core_sched::cookies_changed(&[task.raw()]);
@@ -707,7 +707,7 @@ pub fn core_sched_set_group<E>(
     let from = from.and_then(|from| CONTROLS.lock().get(&from).cloned());
     let mut old = Vec::with_capacity(tasks.capacity());
     let mut changed = Vec::with_capacity(tasks.capacity());
-    let cookie: Option<Arc<CoreCookie>>;
+    let cookie: Option<TcbArc<CoreCookie>>;
     {
         let _groups = COOKIE_GROUPS.lock(IrqsEnabled);
         if !list(tasks)? {
@@ -942,7 +942,7 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
     }
 }
 
-pub(crate) fn refresh_queue(cpu: usize, queue: &mut narf_memory::SharedVecDeque<crate::TaskSlot>) {
+pub(crate) fn refresh_queue(cpu: usize, queue: &mut ArenaDeque<crate::TaskSlot>) {
     let _ = take_request(cpu);
     let generation = GENERATION.load(Ordering::Acquire);
     if SEEN[cpu].load(Ordering::Relaxed) != generation {
@@ -1278,11 +1278,10 @@ pub(crate) fn reset_for_test() {
 pub(crate) mod tests {
     use super::*;
     use crate::{Affinity, CpuId, TaskSpec};
-    use alloc::boxed::Box;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    fn authority() -> Arc<UserSchedulingAuthority> {
-        Arc::new(UserSchedulingAuthority::new(
+    fn authority() -> TcbArc<UserSchedulingAuthority> {
+        TcbArc::new(UserSchedulingAuthority::new(
             (0..narf_lib::percpu::MAX_CPUS)
                 .map(|_| {
                     Cap::bootstrap_with(&crate::creator::creator())
@@ -1290,16 +1289,6 @@ pub(crate) mod tests {
                 })
                 .collect(),
         ))
-    }
-
-    /// A ready queue holding `slots`, allocating shared like the
-    /// production per-CPU queues.
-    pub(crate) fn ready_queue<const N: usize>(
-        slots: [crate::TaskSlot; N],
-    ) -> narf_memory::SharedVecDeque<crate::TaskSlot> {
-        let mut queue = narf_memory::shared_vec_deque();
-        queue.extend(slots);
-        queue
     }
 
     /// [`slot`] with a slice of its own, as `sched_setattr` gives it.
@@ -1325,7 +1314,7 @@ pub(crate) mod tests {
             site: core::panic::Location::caller(),
             user_scheduling: Some(attach(id, None)),
             dispatch_reason: crate::DispatchReason::Policy,
-            task: Box::pin(core::future::pending()),
+            task: crate::tcb::ArenaFuture::new(core::future::pending()),
             awake: crate::new_wake_cell(id, cpu as u32, true),
             id,
             spec,
@@ -1333,7 +1322,7 @@ pub(crate) mod tests {
             // tests never resolve caps; the registry path is covered
             // by the scheduler's own spawn-path fixtures.
             #[cfg(feature = "native-ring")]
-            authority: Arc::new(crate::CallerAuthority::prepared(
+            authority: TcbArc::new(crate::CallerAuthority::prepared(
                 id,
                 narf_lib::id::DomainId::FRAME,
             )),
@@ -1363,7 +1352,7 @@ pub(crate) mod tests {
         slot: &crate::TaskSlot,
         policy: UserPolicy,
         priority: u8,
-        grant: &Arc<UserSchedulingAuthority>,
+        grant: &TcbArc<UserSchedulingAuthority>,
     ) {
         set_user_scheduling(
             slot.id,
@@ -1379,7 +1368,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    fn pick(queue: &mut narf_memory::SharedVecDeque<crate::TaskSlot>) -> crate::TaskSlot {
+    fn pick(queue: &mut ArenaDeque<crate::TaskSlot>) -> crate::TaskSlot {
         crate::policy::pick_next_slot(
             Some(&crate::ClassScheduler),
             CpuId(narf_lib::percpu::current_cpu() as u32),
@@ -1399,7 +1388,7 @@ pub(crate) mod tests {
         configure(&b, UserPolicy::Fifo, 60, &grant);
         let aid = a.id;
         let bid = b.id;
-        let mut q = ready_queue([ordinary, b, a]);
+        let mut q = ArenaDeque::from([ordinary, b, a]);
         let a = pick(&mut q);
         if a.id != aid {
             return TestResult::Fail("FIFO admission order lost to physical queue order");
@@ -1432,7 +1421,7 @@ pub(crate) mod tests {
         configure(&b, UserPolicy::RoundRobin, 50, &grant);
         let aid = a.id;
         let bid = b.id;
-        let mut q = ready_queue([a, b]);
+        let mut q = ArenaDeque::from([a, b]);
         let mut a = pick(&mut q);
         after_dispatch(&a, 400);
         let control = a.user_scheduling.as_ref().unwrap().control.clone();
@@ -1479,7 +1468,7 @@ pub(crate) mod tests {
         configure(&b, UserPolicy::Fifo, 60, &grant);
         configure(&c, UserPolicy::Fifo, 60, &grant);
         let aid = a.id;
-        let mut q = ready_queue([b, c, a]);
+        let mut q = ArenaDeque::from([b, c, a]);
         // Even an ordinary FIFO policy must preserve the live RT contract.
         let cpu = CpuId(narf_lib::percpu::current_cpu() as u32);
         let a = crate::policy::pick_next_slot(Some(&crate::FifoScheduler), cpu, &mut q)
@@ -1549,7 +1538,7 @@ pub(crate) mod tests {
         batch.vruntime = floor;
         let batch_id = batch.id;
         let normal_id = normal.id;
-        let mut queue = ready_queue([normal, batch]);
+        let mut queue = ArenaDeque::from([normal, batch]);
         let policy = crate::EevdfScheduler;
         let Some((_, mut first)) =
             crate::policy::pick_next_slot(Some(&policy), CpuId(cpu as u32), &mut queue)
@@ -1660,7 +1649,7 @@ pub(crate) mod tests {
                 boost_level: 0,
             },
         };
-        let queue = ready_queue([batch]);
+        let queue = ArenaDeque::from([batch]);
         let policy = crate::EevdfScheduler;
         if policy.wakeup_preemption(&ctx, &RunQueue::projected(&queue))
             != WakePreemption::KeepRunning
@@ -1669,7 +1658,7 @@ pub(crate) mod tests {
         }
         // Non-batch wakee against a batch runner: no protected slice.
         let normal = slot();
-        let queue = ready_queue([normal]);
+        let queue = ArenaDeque::from([normal]);
         ctx.current.batch = true;
         ctx.elapsed = 0;
         if policy.wakeup_preemption(&ctx, &RunQueue::projected(&queue)) != WakePreemption::Now {
@@ -1916,7 +1905,7 @@ pub(crate) mod tests {
         runtime: u64,
         deadline: u64,
         period: u64,
-        grant: &Arc<UserSchedulingAuthority>,
+        grant: &TcbArc<UserSchedulingAuthority>,
     ) {
         set_user_scheduling(
             slot.id,
@@ -1955,7 +1944,7 @@ pub(crate) mod tests {
         let fifo_id = fifo.id;
         let late_id = late.id;
         let early_id = early.id;
-        let mut q = ready_queue([fifo, late, early]);
+        let mut q = ArenaDeque::from([fifo, late, early]);
         let early = pick(&mut q);
         if early.id != early_id || early.spec.class != SchedClass::Deadline {
             return TestResult::Fail("DL did not preempt FIFO99 in EDF order");

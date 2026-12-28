@@ -12,7 +12,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -1016,7 +1015,7 @@ fn smoke_manifest_depends_parsed() -> TestResult {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("manifest parse"),
     };
-    if m.depends != vec![String::from("a"), String::from("b")] {
+    if m.depends.iter().map(|d| d.as_str()).collect::<Vec<_>>() != vec!["a", "b"] {
         return TestResult::Fail("depends=a,b not parsed");
     }
     // Empty entries are dropped.
@@ -1025,7 +1024,7 @@ fn smoke_manifest_depends_parsed() -> TestResult {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("manifest parse with empty entries"),
     };
-    if m.depends != vec![String::from("a"), String::from("b")] {
+    if m.depends.iter().map(|d| d.as_str()).collect::<Vec<_>>() != vec!["a", "b"] {
         return TestResult::Fail("empty depends entries must be dropped");
     }
     // A quoted value unwraps before splitting.
@@ -1034,7 +1033,7 @@ fn smoke_manifest_depends_parsed() -> TestResult {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("manifest parse with quoted depends"),
     };
-    if m.depends != vec![String::from("a"), String::from("b")] {
+    if m.depends.iter().map(|d| d.as_str()).collect::<Vec<_>>() != vec!["a", "b"] {
         return TestResult::Fail("quoted depends not unwrapped");
     }
     TestResult::Pass
@@ -1201,7 +1200,8 @@ fn smoke_cap_right_is_enforced() -> TestResult {
         required_caps: alloc::vec![crate::manifest::RequiredCap {
             kind: CapKind::BlockDevice,
             right,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     if crate::symbols::resolve("block_write_right", None, &manifest(0b0_0001)).is_ok() {
@@ -1535,7 +1535,9 @@ fn smoke_lifecycle_rmmod_clean_unload() -> TestResult {
     crate::domain::install_standard_domains();
     crate::symbols::set_kernel_abi(0xBEEF);
     let mut m = arc_test_module("lc_unload", 0xBEEF);
-    Arc::get_mut(&mut m).unwrap().exit_addr = Some(record_exit_owner as usize);
+    narf_lib::tcb_arena::TcbArc::get_mut(&mut m)
+        .unwrap()
+        .exit_addr = Some(record_exit_owner as usize);
     // SAFETY: freshly built module in state `Loading` with `init_addr` =
     // `noop_init` (a real `extern "C"` fn), satisfying `invoke_init`.
     // SAFETY: Valid memory or trusted environment
@@ -1969,13 +1971,13 @@ kernel_test_in!(
 
 /// Build a tiny module manually (not via the ELF loader) so lifecycle
 /// tests don't need a real init function pointer.
-fn arc_test_module(name: &str, abi: u32) -> Arc<crate::loader::Module> {
+fn arc_test_module(name: &str, abi: u32) -> narf_lib::tcb_arena::TcbArc<crate::loader::Module> {
     let raw = format!(
         "name={}\nversion=0.1\nlicense=GPL-2.0-or-later\nauthor=t\ndescription=d\nkernel_abi=0x{:08x}\ntarget_domain=scratch\n",
         name, abi
     );
     let mf = Manifest::parse(raw.as_bytes(), abi).expect("manifest");
-    Arc::new(crate::loader::Module {
+    narf_lib::tcb_arena::TcbArc::new(crate::loader::Module {
         id: crate::symbols::alloc_module_id(),
         manifest: mf,
         domain: narf_lib::id::DomainId::SCRATCH,
@@ -1984,12 +1986,12 @@ fn arc_test_module(name: &str, abi: u32) -> Arc<crate::loader::Module> {
         // param paths, not the loader, so there is nothing to map. Every
         // consumer treats `None` as "already released".
         image: narf_lib::sync::IrqSafeSpinLock::new(None),
-        placements: Vec::new(),
-        kallsyms: Vec::new(),
+        placements: narf_lib::tcb_arena::TcbVec::new(),
+        kallsyms: narf_lib::tcb_arena::TcbVec::new(),
         init_addr: noop_init as usize,
         exit_addr: Some(noop_exit as usize),
-        params: Vec::new(),
-        deps: Vec::new(),
+        params: narf_lib::tcb_arena::TcbVec::new(),
+        deps: narf_lib::tcb_arena::TcbVec::new(),
         refcount: crate::refcount::RefCount::new(),
         state: narf_lib::sync::IrqSafeSpinLock::new(crate::lifecycle::ModuleState::Loading),
     })
@@ -2000,10 +2002,10 @@ fn arc_test_module_with_params(
     name: &str,
     abi: u32,
     params_bytes: &[u8],
-) -> Arc<crate::loader::Module> {
+) -> narf_lib::tcb_arena::TcbArc<crate::loader::Module> {
     let m = arc_test_module(name, abi);
     let slots = crate::params::parse_section(params_bytes);
-    // We can't mutate the Arc<Module>'s `params` Vec directly because
+    // We can't mutate the TcbArc<Module>'s `params` Vec directly because
     // it's behind Arc; rebuild a fresh Arc with the same fields.
     let new = crate::loader::Module {
         id: crate::symbols::alloc_module_id(),
@@ -2011,16 +2013,16 @@ fn arc_test_module_with_params(
         domain: m.domain,
         image_size: m.image_size,
         image: narf_lib::sync::IrqSafeSpinLock::new(None),
-        placements: Vec::new(),
-        kallsyms: Vec::new(),
+        placements: narf_lib::tcb_arena::TcbVec::new(),
+        kallsyms: narf_lib::tcb_arena::TcbVec::new(),
         init_addr: m.init_addr,
         exit_addr: m.exit_addr,
         params: slots,
-        deps: Vec::new(),
+        deps: narf_lib::tcb_arena::TcbVec::new(),
         refcount: crate::refcount::RefCount::new(),
         state: narf_lib::sync::IrqSafeSpinLock::new(crate::lifecycle::ModuleState::Loading),
     };
-    Arc::new(new)
+    narf_lib::tcb_arena::TcbArc::new(new)
 }
 
 extern "C" fn noop_init() -> i32 {
@@ -2411,7 +2413,7 @@ fn smoke_proc_modules_holders_reflect_dependencies() -> TestResult {
 
     // A consumer that links against it.
     let mut consumer = arc_test_module("consumer", 0);
-    match alloc::sync::Arc::get_mut(&mut consumer) {
+    match narf_lib::tcb_arena::TcbArc::get_mut(&mut consumer) {
         Some(m) => m.deps.push(provider_id),
         None => return TestResult::Fail("test module Arc was unexpectedly shared"),
     }
@@ -3015,7 +3017,9 @@ fn smoke_lifecycle_exit_preserves_device_kabi_owner() -> TestResult {
         OBSERVED.store(crate::symbols::current_execution_id().0, Ordering::Relaxed);
     }
     let mut module = arc_test_module("exit_device_owner", 0x1225);
-    Arc::get_mut(&mut module).unwrap().exit_addr = Some(exit as usize);
+    narf_lib::tcb_arena::TcbArc::get_mut(&mut module)
+        .unwrap()
+        .exit_addr = Some(exit as usize);
     // SAFETY: fixture init and exit addresses are real resident C functions.
     if unsafe { crate::loader::invoke_init(&module) }.is_err() {
         return TestResult::Fail("fixture init");

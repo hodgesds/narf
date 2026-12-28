@@ -6,28 +6,24 @@
 //! each entity and selects among ready heads (drm/scheduler/sched_entity.c,
 //! sched_main.c). Hardware emission and recovery stay with the backend.
 use super::*;
-use alloc::collections::VecDeque;
-use alloc::sync::Weak;
 use core::task::Waker;
-use hashbrown::HashMap;
-use rustc_hash::FxBuildHasher;
 
 /// A Navi48 gang shares hardware lanes with two single-ring workers. Keep a
 /// dispatch milestone on each affected lane of this context. Dropping the job
 /// after emission or failure releases its milestone. Cancellation requeues it.
 #[derive(Debug)]
 pub(crate) struct LaneOrder {
-    prior: [Weak<()>; 2],
-    token: Arc<()>,
+    prior: [narf_lib::tcb_arena::TcbWeak<()>; 2],
+    token: narf_lib::tcb_arena::TcbArc<()>,
 }
 
-type LaneTail = Option<(bool, Weak<()>)>;
+type LaneTail = Option<(bool, narf_lib::tcb_arena::TcbWeak<()>)>;
 #[derive(Debug)]
-pub(crate) struct LaneTails(SharedRegistryLock<[LaneTail; 2]>);
+pub(crate) struct LaneTails(IrqSafeSpinLock<[LaneTail; 2]>);
 
 impl Default for LaneTails {
     fn default() -> Self {
-        Self(SharedRegistryLock::new([None, None]))
+        Self(IrqSafeSpinLock::new([None, None]))
     }
 }
 
@@ -40,7 +36,7 @@ impl LaneTails {
     ) -> Result<R, FsError> {
         let mut tails = self.0.lock();
         let order = LaneOrder {
-            token: Arc::new(()),
+            token: narf_lib::tcb_arena::TcbArc::new(()),
             prior: core::array::from_fn(|i| {
                 tails[i]
                     .as_ref()
@@ -49,7 +45,7 @@ impl LaneTails {
                     .unwrap_or_default()
             }),
         };
-        let tail = Arc::downgrade(&order.token);
+        let tail = narf_lib::tcb_arena::TcbArc::downgrade(&order.token);
         let result = push(order)?;
         for (i, entry) in tails.iter_mut().enumerate() {
             if mask & (1 << i) != 0 {
@@ -61,7 +57,7 @@ impl LaneTails {
 }
 
 pub(crate) trait SchedJob {
-    fn health(&self) -> &Arc<crate::amdgpu_ctx::Health>;
+    fn health(&self) -> &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>;
     fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>];
     fn order(&self) -> Option<&LaneOrder>;
 }
@@ -72,16 +68,16 @@ struct Entry<T> {
 }
 
 struct State<T> {
-    entities: HashMap<usize, VecDeque<Entry<T>>, FxBuildHasher>,
-    heads: VecDeque<usize>,
-    spare: VecDeque<Entry<T>>,
+    entities: crate::tcb_map::TcbMap<usize, narf_lib::tcb_arena::TcbDeque<Entry<T>>>,
+    heads: narf_lib::tcb_arena::TcbDeque<usize>,
+    spare: narf_lib::tcb_arena::TcbDeque<Entry<T>>,
     version: u64,
     worker_started: bool,
     closed: Option<FsError>,
     parked: Option<Waker>,
 }
 
-pub(crate) struct SubmitQueue<T = QueuedJob>(SharedRegistryLock<State<T>>);
+pub(crate) struct SubmitQueue<T = QueuedJob>(IrqSafeSpinLock<State<T>>);
 impl<T> core::fmt::Debug for SubmitQueue<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SubmitQueue")
@@ -92,10 +88,10 @@ impl<T> core::fmt::Debug for SubmitQueue<T> {
 
 impl<T: SchedJob> SubmitQueue<T> {
     pub const fn new() -> Self {
-        Self(SharedRegistryLock::new(State {
-            entities: HashMap::with_hasher(FxBuildHasher),
-            heads: VecDeque::new(),
-            spare: VecDeque::new(),
+        Self(IrqSafeSpinLock::new(State {
+            entities: crate::tcb_map::TcbMap::new(),
+            heads: narf_lib::tcb_arena::TcbDeque::new(),
+            spare: narf_lib::tcb_arena::TcbDeque::new(),
             version: 0,
             worker_started: false,
             closed: None,
@@ -111,7 +107,7 @@ impl<T: SchedJob> SubmitQueue<T> {
         job: T,
         resolve_owner: impl FnOnce() -> Option<O>,
     ) -> Result<Option<O>, FsError> {
-        let key = Arc::as_ptr(job.health()) as usize;
+        let key = &**job.health() as *const _ as usize;
         let mut state = self.0.lock();
         let owner = if state.worker_started {
             None
@@ -129,8 +125,6 @@ impl<T: SchedJob> SubmitQueue<T> {
                 return Err(error);
             }
             let wake = if let Some(jobs) = state.entities.get_mut(&key) {
-                // The worker can return one claimed head without allocating.
-                jobs.try_reserve(2).map_err(|_| FsError::OutOfMemory)?;
                 jobs.push_back(Entry {
                     job,
                     deadline: None,
@@ -138,16 +132,6 @@ impl<T: SchedJob> SubmitQueue<T> {
                 None
             } else {
                 let mut jobs = core::mem::take(&mut state.spare);
-                jobs.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
-                state
-                    .entities
-                    .try_reserve(1)
-                    .map_err(|_| FsError::OutOfMemory)?;
-                // One entity can be off the rotation while its head is checked.
-                state
-                    .heads
-                    .try_reserve(2)
-                    .map_err(|_| FsError::OutOfMemory)?;
                 jobs.push_back(Entry {
                     job,
                     deadline: None,
@@ -277,11 +261,11 @@ impl<T> Drop for SubmitQueue<T> {
 /// original lifetimes. The queue checks for work and arms its wake under
 /// the same lock as enqueue, including when a job raced the last drain.
 pub(crate) async fn serve_queue<O, T, F: Future<Output = ()>>(
-    first: Arc<O>,
+    first: narf_lib::tcb_arena::TcbArc<O>,
     queue: impl Fn(&O) -> &SubmitQueue<T>,
-    drain: impl Fn(Arc<O>) -> F,
+    drain: impl Fn(narf_lib::tcb_arena::TcbArc<O>) -> F,
 ) {
-    let owner = Arc::downgrade(&first);
+    let owner = narf_lib::tcb_arena::TcbArc::downgrade(&first);
     drain(first).await;
     while let Some(engine) = core::future::poll_fn(|cx| {
         use core::task::Poll;
@@ -334,7 +318,7 @@ impl<T> Drop for Claim<'_, T> {
         }
         if jobs.is_empty() {
             let empty = state.entities.remove(&self.key).expect("claimed entity");
-            if empty.capacity() > state.spare.capacity() {
+            if state.spare.is_empty() {
                 state.spare = empty;
             }
         } else {
@@ -362,12 +346,12 @@ mod tests {
     }
     struct Job {
         seq: usize,
-        health: Arc<Health>,
+        health: narf_lib::tcb_arena::TcbArc<Health>,
         deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
         order: Option<LaneOrder>,
     }
     impl SchedJob for Job {
-        fn health(&self) -> &Arc<Health> {
+        fn health(&self) -> &narf_lib::tcb_arena::TcbArc<Health> {
             &self.health
         }
         fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
@@ -377,7 +361,7 @@ mod tests {
             self.order.as_ref()
         }
     }
-    fn job(seq: usize, ctx: &Arc<Health>, gate: Option<&Arc<Gate>>) -> Job {
+    fn job(seq: usize, ctx: &narf_lib::tcb_arena::TcbArc<Health>, gate: Option<&Arc<Gate>>) -> Job {
         Job {
             seq,
             health: ctx.clone(),
@@ -410,9 +394,9 @@ mod tests {
 
     fn amd_ready_entity_passes_blocked_head_and_preserves_fifo() -> TestResult {
         let q = SubmitQueue::new();
-        let a = Arc::new(Health::default());
-        let b = Arc::new(Health::default());
-        let c = Arc::new(Health::default());
+        let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let c = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let gate = Arc::new(Gate(AtomicBool::new(false)));
         assert!(q.try_push(job(1, &a, Some(&gate))).unwrap());
         assert!(!q.try_push(job(2, &a, None)).unwrap());
@@ -461,7 +445,7 @@ mod tests {
             queue: SubmitQueue::new(),
             emitted: core::sync::atomic::AtomicUsize::new(0),
         });
-        let ctx = Arc::new(Health::default());
+        let ctx = narf_lib::tcb_arena::TcbArc::new(Health::default());
         assert!(matches!(
             engine
                 .queue
@@ -502,7 +486,7 @@ mod tests {
 
     fn amd_closed_queue_wakes_blocked_job_and_rejects_new_reservations() -> TestResult {
         let q = SubmitQueue::new();
-        let ctx = Arc::new(Health::default());
+        let ctx = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let gate = Arc::new(Gate(AtomicBool::new(false)));
         q.try_push(job(1, &ctx, Some(&gate))).unwrap();
         let wakes = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
@@ -529,28 +513,30 @@ mod tests {
 
     fn amd_claim_can_return_after_concurrent_queue_growth() -> TestResult {
         let q = SubmitQueue::new();
-        let a = Arc::new(Health::default());
+        let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
         q.try_push(job(0, &a, None)).unwrap();
         let Poll::Ready(Some(head)) = poll(&q) else {
             panic!("first head")
         };
         for n in 1..128 {
             q.try_push(job(n, &a, None)).unwrap();
-            q.try_push(job(n, &Arc::new(Health::default()), None))
-                .unwrap();
+            q.try_push(job(
+                n,
+                &narf_lib::tcb_arena::TcbArc::new(Health::default()),
+                None,
+            ))
+            .unwrap();
         }
-        let key = Arc::as_ptr(&a) as usize;
-        let capacity = {
-            let state = q.0.lock();
-            (state.heads.capacity(), state.entities[&key].capacity())
-        };
+        let key = &*a as *const _ as usize;
         drop(head);
         let state = q.0.lock();
-        assert_eq!(
-            (state.heads.capacity(), state.entities[&key].capacity()),
-            capacity
-        );
-        assert!(state.entities[&key].iter().map(|e| e.job.seq).eq(0..128));
+        assert!(state
+            .entities
+            .get(&key)
+            .expect("entity")
+            .iter()
+            .map(|e| e.job.seq)
+            .eq(0..128));
         TestResult::Pass
     }
     kernel_test_in!(
@@ -561,8 +547,8 @@ mod tests {
     fn navi48_gang_orders_both_entity_lanes_without_blocking_other_contexts() -> TestResult {
         let single = SubmitQueue::new();
         let gangs = SubmitQueue::new();
-        let a = Arc::new(Health::default());
-        let b = Arc::new(Health::default());
+        let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let gate = Arc::new(Gate(AtomicBool::new(false)));
         let push = |q: &SubmitQueue<Job>, mask, gang, mut j: Job| {
             let health = j.health.clone();

@@ -53,7 +53,10 @@ fn submit(
     mailbox: &Mailbox,
     gt: &mut GuCGt<Window, Arena>,
     now: u64,
-) -> (Arc<UserContext>, Arc<CompletionFence>) {
+) -> (
+    narf_lib::tcb_arena::TcbArc<UserContext>,
+    narf_lib::tcb_arena::TcbArc<CompletionFence>,
+) {
     let mut call =
         core::pin::pin!(file.dispatch_card_user(card, abi::GEM_EXECBUFFER2_WR, 64, user));
     assert_eq!(
@@ -262,7 +265,10 @@ fn smoke_i915_object_async_real_overlap_prime_cpu_exclusion_and_retirement() -> 
     let object = first.gem.object(a[1]).unwrap();
     b[1] = second.gem.import(&object).unwrap();
     assert_eq!(second.gem.import(&object).unwrap(), b[1]);
-    assert!(Arc::ptr_eq(&object, &second.gem.object(b[1]).unwrap()));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+        &object,
+        &second.gem.object(b[1]).unwrap()
+    ));
     let id_a = copy_context(&first, card, &user, 0);
     let id_b = copy_context(&second, card, &user, 1);
     raw(&user.wire, a, id_a, 0);
@@ -285,7 +291,7 @@ fn smoke_i915_object_async_real_overlap_prime_cpu_exclusion_and_retirement() -> 
     raw(&user.wire, b, id_b, 2);
     let (context_b, fence_b) = submit(&second, card, &user, &mailbox, &mut gt, 520);
     assert_eq!(context_b.engine(), Engine::Bcs8);
-    assert!(!Arc::ptr_eq(&context_a, &context_b));
+    assert!(!narf_lib::tcb_arena::TcbArc::ptr_eq(&context_a, &context_b));
     assert_eq!(object.dma_buf.resv.fences(DmaResvUsage::Write).len(), 2);
     // A stays registered: wait for B's own retirement.
     finish_policy_until(&mut gt, &w, &fence_b, &mut registered, 521, 2, |_| {
@@ -367,8 +373,8 @@ kernel_test_in!(
 // A foreign fence deliberately changes A while B's snapshot invokes it. This
 // exercises the real generation recheck without a resolver/test-only hook.
 struct MutateOther {
-    target: Arc<GemObject>,
-    fence: Arc<CompletionFence>,
+    target: narf_lib::tcb_arena::TcbArc<GemObject>,
+    fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
     fired: core::sync::atomic::AtomicBool,
 }
 impl DrmFence for MutateOther {
@@ -391,7 +397,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     let b = gem
         .object(gem.create(4096, |_, _| Ok(())).unwrap())
         .unwrap();
-    let invalid = Arc::new(CompletionFence::new());
+    let invalid = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     assert_eq!(
         reserve_gpu_mixed(&[(a.clone(), true)], &[], &invalid),
         Err(FsError::InvalidData)
@@ -401,9 +407,9 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     for old_write in [false, true] {
         for new_write in [false, true] {
             for asynchronous in [false, true] {
-                let old = Arc::new(CompletionFence::new());
+                let old = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
                 a.import_fences(alloc::vec![old.clone()], old_write);
-                let new = Arc::new(CompletionFence::new());
+                let new = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
                 let expected = if !asynchronous && (old_write || new_write) {
                     Err(FsError::WouldBlock)
                 } else {
@@ -424,9 +430,9 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
             }
         }
     }
-    let old = Arc::new(CompletionFence::new());
+    let old = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     b.import_fences(alloc::vec![old.clone()], false);
-    let new = Arc::new(CompletionFence::new());
+    let new = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     assert_eq!(
         reserve_gpu_mixed(
             &[(a.clone(), true), (b.clone(), true)],
@@ -438,7 +444,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     assert_eq!(a.busy(), 0);
     assert_eq!(b.dma_buf.resv.fences(DmaResvUsage::Read).len(), 1);
     old.signal(Ok(()));
-    let old = Arc::new(CompletionFence::new());
+    let old = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     a.import_fences(alloc::vec![old.clone()], false);
     assert_eq!(
         reserve_gpu_mixed(
@@ -460,7 +466,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     assert_eq!(a.dma_buf.resv.fences(DmaResvUsage::Read).len(), 2);
     old.signal(Ok(()));
     new.signal(Ok(()));
-    let interfering = Arc::new(CompletionFence::new());
+    let interfering = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     let mutator = Arc::new(MutateOther {
         target: a.clone(),
         fence: interfering.clone(),
@@ -470,7 +476,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     mutator
         .fired
         .store(false, core::sync::atomic::Ordering::Release);
-    let proposed = Arc::new(CompletionFence::new());
+    let proposed = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     assert_eq!(
         reserve_gpu_mixed(
             &[(a.clone(), true), (b.clone(), true)],
@@ -484,7 +490,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     let live = a.dma_buf.resv.fences(DmaResvUsage::Read);
     let foreign: Arc<dyn DrmFence> = interfering.clone();
     assert_eq!(live.len(), 1);
-    assert!(Arc::ptr_eq(&live[0], &foreign));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&live[0], &foreign));
     assert_eq!(
         b.busy(),
         0,
@@ -497,7 +503,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     assert_eq!(a.busy(), 0);
     // The same interleaving is valid for ASYNC A. A stale snapshot must not
     // prune the new foreign fence inserted after it was sampled.
-    let later = Arc::new(CompletionFence::new());
+    let later = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     let mutator = Arc::new(MutateOther {
         target: a.clone(),
         fence: later.clone(),
@@ -507,7 +513,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     mutator
         .fired
         .store(false, core::sync::atomic::Ordering::Release);
-    let accepted = Arc::new(CompletionFence::new());
+    let accepted = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu_mixed(
         &[(a.clone(), true), (b.clone(), true)],
         &[true, false],
@@ -580,10 +586,10 @@ fn smoke_i915_object_async_explicit_inputs_snapshot_and_same_context_order() -> 
     let handles = pair(&file, card, &user, 0x80, 0x18180003);
     let object = file.gem.object(handles[1]).unwrap();
     let id = copy_context(&file, card, &user, 1);
-    let older = Arc::new(CompletionFence::new());
+    let older = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     object.import_fences(alloc::vec![older.clone()], true);
     for kind in 0..3 {
-        let dependency = Arc::new(CompletionFence::new());
+        let dependency = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         raw(&fds.wire, handles, id, 3);
         let mut wire = fds.wire.load(64, 64);
         let flags = u64_at(&wire, 40);
@@ -702,7 +708,9 @@ kernel_test_in!(
 );
 
 fn request(file: &RenderFile, user: &User) -> ExecRequest {
-    ExecRequest::read_submission(user, 64, &file.gem, &file.syncobjs).unwrap().0
+    ExecRequest::read_submission(user, 64, &file.gem, &file.syncobjs)
+        .unwrap()
+        .0
 }
 fn smoke_i915_object_async_publication_output_failure_and_exact_fence() -> TestResult {
     let platform = GtPlatform::Battlemage;
@@ -757,7 +765,7 @@ fn smoke_i915_object_async_publication_output_failure_and_exact_fence() -> TestR
         .unwrap();
     let exact: Arc<dyn DrmFence> = fence.clone();
     let exported = fds.sync_file_fences(17).unwrap().pop().unwrap();
-    assert!(Arc::ptr_eq(&exact, &exported));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&exact, &exported));
     assert_eq!(
         u64_at(&fds.wire.load(120, 8), 0),
         (17u64 << 32) | 0x12345678
@@ -832,7 +840,10 @@ fn smoke_i915_object_async_imported_storage_refuses_before_context_or_dma() -> T
             let wc = source.gem.object(result.unwrap()).unwrap();
             assert!(wc.is_wc());
             let imported = file.gem.import(&wc).unwrap();
-            assert!(Arc::ptr_eq(&wc, &file.gem.object(imported).unwrap()));
+            assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+                &wc,
+                &file.gem.object(imported).unwrap()
+            ));
             refused_storage(&file, card, &user, &mailbox, [handles[0], imported], id);
         }
     }
@@ -1033,7 +1044,7 @@ fn smoke_i915_object_async_raw_mixed_final_conflict_retries_without_partial_fenc
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending());
     assert_eq!(mailbox.pending.lock().len(), 1);
-    let foreign = Arc::new(CompletionFence::new());
+    let foreign = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     object.import_fences(alloc::vec![foreign.clone()], false);
     let pending = mailbox.pending.lock().pop().unwrap();
     let context = pending.context;
@@ -1062,7 +1073,7 @@ fn smoke_i915_object_async_raw_mixed_final_conflict_retries_without_partial_fenc
     foreign.signal(Ok(())); // independent foreign CPU/GPU reservation producer
     mailbox.poll_until_queued(call.as_mut());
     let (same_context, fence) = mailbox.accept(&mut gt, 600);
-    assert!(Arc::ptr_eq(&context, &same_context));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&context, &same_context));
     assert_eq!(
         call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Some(Ok(0)))

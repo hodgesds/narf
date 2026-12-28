@@ -64,13 +64,13 @@ pub(super) struct QueuedGang {
     pub order: crate::amdgpu_cs::LaneOrder,
     pub vm: crate::amdgpu_vm::VmState,
     pub submission: Submission,
-    pub health: Arc<Health>,
+    pub health: narf_lib::tcb_arena::TcbArc<Health>,
     pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
     pub pair: Pair,
     pub tickets: [u64; 2],
 }
 impl crate::amdgpu_cs::SchedJob for QueuedGang {
-    fn health(&self) -> &Arc<Health> {
+    fn health(&self) -> &narf_lib::tcb_arena::TcbArc<Health> {
         &self.health
     }
     fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
@@ -192,9 +192,9 @@ impl Submitter {
     /// Serve the gang queue until it empties: wait each gang's
     /// dependencies (bounded, as the single-ring drainers do), emit it,
     /// and record any pre-emission failure on both tickets.
-    pub(super) async fn drain_gangs(self: Arc<Self>) {
+    pub(super) async fn drain_gangs(this: narf_lib::tcb_arena::TcbArc<Self>) {
         loop {
-            let Some((guard, ready)) = self.gang_queue.next(self.card).await else {
+            let Some((guard, ready)) = this.gang_queue.next(this.card).await else {
                 return;
             };
             let job = guard.job();
@@ -214,12 +214,12 @@ impl Submitter {
                     ibs: [job.pair.ibs[0].clone(), job.pair.ibs[1].clone()],
                     leader: job.pair.leader,
                 };
-                self.submit_gang(&job.vm, &job.submission, &job.health, pair, tickets)
+                this.submit_gang(&job.vm, &job.submission, &job.health, pair, tickets)
                     .await
                     .err()
             };
             if let Some(error) = failed {
-                self.fail_gang(tickets, error);
+                this.fail_gang(tickets, error);
             }
             guard.disarm();
         }
@@ -239,7 +239,7 @@ impl Submitter {
         &self,
         vm: &crate::amdgpu_vm::VmState,
         submission: &Submission,
-        health: &Arc<Health>,
+        health: &narf_lib::tcb_arena::TcbArc<Health>,
         pair: Pair,
         tickets: [u64; 2],
     ) -> Result<(), FsError> {

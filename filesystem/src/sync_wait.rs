@@ -296,12 +296,11 @@ mod tests {
     use core::task::{Context, Poll};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
-    use narf_lib::sync::SharedRegistryLock;
+    use narf_lib::mutex::{Mutex, MutexGuard};
+    use narf_lib::sync::IrqSafeSpinLock;
 
-    static LOCK: SharedMutex<()> = SharedMutex::new(());
-    static BARGER: SharedRegistryLock<Option<SharedMutexGuard<'static, ()>>> =
-        SharedRegistryLock::new(None);
+    static LOCK: Mutex<()> = Mutex::new(());
+    static BARGER: IrqSafeSpinLock<Option<MutexGuard<'static, ()>>> = IrqSafeSpinLock::new(None);
     static OWNER_POLLS: AtomicUsize = AtomicUsize::new(0);
     /// Owner poll count snapshotted once the owner has been polled before
     /// the barge: distinguishes "never polled" from "polled once, not

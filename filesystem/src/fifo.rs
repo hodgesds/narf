@@ -14,7 +14,7 @@
 //!
 //! The ring + blocking model reuses the anonymous-pipe design in the
 //! userspace crate's `pipe` module: a `VecDeque<u8>` behind an
-//! `SharedRegistryLock`, with EOF and SIGPIPE derived from OPEN COUNTS rather
+//! `IrqSafeSpinLock`, with EOF and SIGPIPE derived from OPEN COUNTS rather
 //! than per-half `Arc`-drop flags — a FIFO is opened many times through one
 //! shared node, so the reader-count / writer-count are the correct signals:
 //!
@@ -35,7 +35,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Poll, Waker};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
     FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT,
@@ -76,7 +76,7 @@ pub struct FifoShared {
     /// Serializes opener-count transitions and publication of the derived
     /// readiness levels. Without this, two open/close paths can snapshot in
     /// one order and publish in the opposite order, leaving a stale peer level.
-    publish: SharedRegistryLock<()>,
+    publish: IrqSafeSpinLock<()>,
     /// Number of read-capable handles currently open (O_RDONLY + O_RDWR).
     readers: AtomicU32,
     /// Number of write-capable handles currently open (O_WRONLY + O_RDWR).
@@ -138,7 +138,7 @@ impl FifoShared {
     fn new() -> Self {
         FifoShared {
             queue: crate::pipe_queue::Queue::new(crate::pipe_buffer::PipeBufs::new()),
-            publish: SharedRegistryLock::new(()),
+            publish: IrqSafeSpinLock::new(()),
             readers: AtomicU32::new(0),
             writers: AtomicU32::new(0),
             readiness: narf_lib::readiness::Readiness::new(POLL_OUT | POLL_HUP | POLL_ERR),

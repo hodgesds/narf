@@ -21,7 +21,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::addr::{Endpoint, IpAddr};
 use super::allowedips::AllowedIp;
@@ -199,7 +200,7 @@ fn icmp_echo(id: u16, seq: u16) -> Vec<u8> {
 
 // ── the wire ────────────────────────────────────────────────────────────
 
-static WIRE: SharedRegistryLock<Vec<(u64, Vec<u8>)>> = SharedRegistryLock::new(Vec::new());
+static WIRE: IrqSafeSpinLock<Vec<(u64, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
 
 fn wire_send(cookie: u64, frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     WIRE.lock().push((cookie, frame.to_vec()));
@@ -217,7 +218,7 @@ struct Side {
     inner: [u8; 4],
     port: u16,
     wg: String,
-    dev: Option<Arc<WgDevice>>,
+    dev: Option<TcbArc<WgDevice>>,
     private: [u8; 32],
     public: [u8; 32],
 }
@@ -250,7 +251,7 @@ impl Side {
         })
     }
 
-    fn dev(&self) -> Result<&Arc<WgDevice>, &'static str> {
+    fn dev(&self) -> Result<&TcbArc<WgDevice>, &'static str> {
         self.dev.as_ref().ok_or("no device")
     }
 

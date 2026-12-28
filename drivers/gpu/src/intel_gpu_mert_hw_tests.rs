@@ -633,7 +633,7 @@ kernel_test_in!(
 
 struct ClearPool {
     frame: narf_memory::frame::PhysFrame,
-    pool: Arc<crate::intel_gpu_vram::Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
     pointer: *mut u8,
 }
 impl ClearPool {

@@ -25,11 +25,11 @@
 //! (`kernfs_fop_poll`).
 
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::Kobject;
 
@@ -47,7 +47,7 @@ pub trait AttrWait: Send + Sync {
 
 type Entry = (Weak<Kobject>, &'static str, Arc<dyn AttrWait>);
 
-static WAITS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
+static WAITS: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Whether any blocking attribute exists: the read fast path skips the
 /// lookup otherwise.
 static ANY: AtomicBool = AtomicBool::new(false);

@@ -106,7 +106,7 @@ pub(super) fn load_table(
         // A relative ParameterPath starts from the RootPath node.
         let start = match parameter_path[0] {
             b'\\' | b'^' => state.scope.clone(),
-            _ => parent.clone(),
+            _ => narf_lib::tcb_arena::TcbString::copy_from_str(&parent),
         };
         Some(resolve_string_path(&parameter_path, &start)?)
     };

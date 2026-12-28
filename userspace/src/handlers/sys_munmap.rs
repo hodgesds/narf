@@ -63,11 +63,7 @@ fn validate_munmap_range(base: u64, requested_len: u64) -> Result<(VirtAddr, u64
 /// anything is unmapped, and a driver's `vm_ops->may_split` can refuse:
 /// `perf_mmap_may_split` always does, so a range that cuts a perf ring is
 /// `EINVAL` and unmaps nothing.
-fn munmap_current_locked(
-    as_ref: &AddressSpace,
-    base: VirtAddr,
-    len: u64,
-) -> Result<(), i64> {
+fn munmap_current_locked(as_ref: &AddressSpace, base: VirtAddr, len: u64) -> Result<(), i64> {
     if crate::mapped_file::split_refused(as_ref.identity(), base.as_u64(), base.as_u64() + len) {
         return Err(EINVAL);
     }
@@ -164,9 +160,7 @@ pub(crate) fn sys_munmap(ctx: &mut dyn TrapContext) {
     let fast_result = as_ref.with_vma_transaction(|| {
         // SAFETY: the enclosing closure holds the VMA transaction through the
         // classification and, on the fast path, the structural punch.
-        if unsafe {
-            as_ref.range_intersects_perms_locked(base, len, RegionPerms::SYSV_SHM)
-        } {
+        if unsafe { as_ref.range_intersects_perms_locked(base, len, RegionPerms::SYSV_SHM) } {
             None
         } else {
             Some(munmap_current_locked(&as_ref, base, len))

@@ -147,7 +147,7 @@ fn make_card(n_crtcs: usize) -> Card {
             connector_type_id: i,
             status: ConnectorStatus::Connected,
             encoder_id: None,
-            modes: alloc::vec![Mode::XGA_60, Mode::FHD_60],
+            modes: [Mode::XGA_60, Mode::FHD_60].into_iter().collect(),
         });
     }
     card.encoders.push(Encoder {

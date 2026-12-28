@@ -14,14 +14,13 @@ use crate::{
 };
 use alloc::{
     boxed::Box,
-    string::String,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// Driver event ABI shared by built-in and module NICs. 0: may autosuspend
 /// (0=yes,-16=busy); 1: resume; 2: pending PME (0/1); 3: configured WAKE_*;
@@ -34,7 +33,7 @@ pub trait DriverPowerOps: Send + Sync {
     }
 }
 pub struct DriverPm {
-    name: String,
+    name: TcbString,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     ops: Arc<dyn DriverPowerOps>,
@@ -185,7 +184,7 @@ impl DriverPm {
     /// upcalls are still pinned by the module lifecycle gate.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
-        crate::system_pm::unregister_async_system_pm(&self.name);
+        crate::system_pm::unregister_async_system_pm(self.name.as_str());
         let wake = self.wake.lock().take();
         if let Some(mut wake) = wake {
             if wake.disarm().is_err() {
@@ -275,13 +274,17 @@ impl AsyncSystemPm for DriverPm {
         })
     }
 }
-static DEVICES: IrqSafeSpinLock<Vec<Arc<DriverPm>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<Arc<DriverPm>>> = IrqSafeSpinLock::new(TcbVec::new());
 pub fn unregister(pm: &Arc<DriverPm>) {
     pm.retire();
     DEVICES.lock().retain(|entry| !Arc::ptr_eq(entry, pm));
 }
 pub fn lookup(name: &str) -> Option<Arc<DriverPm>> {
-    DEVICES.lock().iter().find(|p| p.name == name).cloned()
+    DEVICES
+        .lock()
+        .iter()
+        .find(|p| p.name.as_str() == name)
+        .cloned()
 }
 pub fn register(
     name: &str,
@@ -324,7 +327,7 @@ fn create(
     let parent = narf_bus::pci::upstream_bridge(&device)
         .and_then(|b| crate::runtime_pm_pci::bridge_node(&b, &env));
     let pm = Arc::new_cyclic(|weak| DriverPm {
-        name: String::from(name),
+        name: TcbString::copy_from_str(name),
         cap,
         device,
         ops,

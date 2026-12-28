@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::options::{opt_val_name, Opt};
 use super::{
@@ -27,13 +27,13 @@ const UTS_RELEASE: &str = "7.0.0-narf";
 /// What adds the file of a bond, by name and network namespace, and what
 /// removes it.
 type ProcHooks = (fn(&str, u64), fn(&str));
-static PROC_HOOKS: SharedRegistryLock<Option<ProcHooks>> = SharedRegistryLock::new(None);
+static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(None);
 
 /// Install the `/proc/net/bonding/<bond>` add / remove hooks, and add files
 /// for bonds that already exist.
 pub fn install_proc_hooks(add: fn(&str, u64), remove: fn(&str)) {
     *PROC_HOOKS.lock() = Some((add, remove));
-    let bonds: Vec<Arc<BondDev>> = BONDS.lock().clone();
+    let bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
     for bond in bonds {
         if let Some(dev) = bond.dev() {
             add(&bond.name, dev.net_ns_id);

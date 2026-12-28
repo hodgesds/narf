@@ -1731,7 +1731,7 @@ pub struct GgttArena {
     lnl_pte_count: core::cell::Cell<u8>,
     retired: bool,
     live_ranges: alloc::collections::BTreeMap<u32, u32>,
-    ggtt_ledger: Option<alloc::sync::Arc<crate::intel_gpu_ggtt_ranges::Ledger>>,
+    ggtt_ledger: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_ggtt_ranges::Ledger>>,
     /// Every GuC that may cache translations of this GGTT, and the cleared
     /// ranges held until each has invalidated past the clear
     /// (xe_ggtt.c::xe_ggtt_invalidate, both GTs). GT0's GuC is an MMIO client
@@ -2749,7 +2749,7 @@ struct Request<A: GpuAllocator> {
     seqno: u32,
     id: u64,
     batch: RequestBatch<A>,
-    fence: Arc<CompletionFence>,
+    fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
 }
 
 // Retain the residency graph inline: boxing it adds a fallible allocation to
@@ -2781,7 +2781,7 @@ impl<A: GpuAllocator> RequestBatch<A> {
 #[derive(Debug)]
 pub struct ResidentSubmission {
     pub request: u64,
-    pub fence: Arc<CompletionFence>,
+    pub fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
 }
 
 /// An execlists engine: context table, two submission ports,
@@ -3421,7 +3421,7 @@ impl<M: MmioWindow, A: GpuAllocator> RcsEngine<M, A> {
         batch
             .prepare_dma(self.alloc.dma_device())
             .map_err(|_| SubmitError::NoEngine)?;
-        let completion = Arc::new(CompletionFence::new());
+        let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         batch
             .reserve(&completion)
             .map_err(|_| SubmitError::ContextBusy)?;
@@ -3455,7 +3455,7 @@ impl<M: MmioWindow, A: GpuAllocator> RcsEngine<M, A> {
         id: ContextId,
         batch: RequestBatch<A>,
         ppgtt_form: bool,
-        completion: Option<Arc<CompletionFence>>,
+        completion: Option<narf_lib::tcb_arena::TcbArc<CompletionFence>>,
     ) -> Result<ResidentSubmission, SubmitError> {
         if self.completion_lost {
             batch.release(&mut self.alloc);
@@ -3543,7 +3543,8 @@ impl<M: MmioWindow, A: GpuAllocator> RcsEngine<M, A> {
             seqno
         };
         self.next_request_id += 1;
-        let completion = completion.unwrap_or_else(|| Arc::new(CompletionFence::new()));
+        let completion =
+            completion.unwrap_or_else(|| narf_lib::tcb_arena::TcbArc::new(CompletionFence::new()));
         self.enqueue(Request {
             ctx_slot: slot,
             ctx_gen: generation,
@@ -4674,7 +4675,8 @@ pub mod tests {
         generation: crate::intel_gpu::Generation,
         write_ptr: u8,
         consumed_elsp: usize,
-        user_batches: BTreeMap<(u64, u64), alloc::sync::Weak<crate::intel_gpu_gem::GemObject>>,
+        user_batches:
+            BTreeMap<(u64, u64), narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject>>,
         /// 3D (GFXPIPE) commands executed from GGTT batches; a context that
         /// ran any saves [`SAVED_3D_MARKER`] into its engine state.
         gfx_commands: u32,
@@ -5057,7 +5059,7 @@ pub mod tests {
         hw: &mut FakeHw,
     ) -> (
         ResidentBatch,
-        alloc::sync::Weak<crate::intel_gpu_gem::GemObject>,
+        narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject>,
     ) {
         resident_fixture_with(hw, crate::intel_gpu_gtt::PteFormat::Gen12)
     }
@@ -5067,7 +5069,7 @@ pub mod tests {
         format: crate::intel_gpu_gtt::PteFormat,
     ) -> (
         ResidentBatch,
-        alloc::sync::Weak<crate::intel_gpu_gem::GemObject>,
+        narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject>,
     ) {
         use crate::intel_gpu_exec::{ExecObject, ExecRequest};
         let gem = crate::intel_gpu_gem::GemState::new();

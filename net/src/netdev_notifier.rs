@@ -51,7 +51,8 @@
 
 use crate::iface::NetIfaceSnapshot;
 use alloc::vec::Vec;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 // `enum netdev_cmd` (include/linux/netdevice.h).
 pub const NETDEV_UP: u32 = 1;
@@ -210,7 +211,7 @@ pub struct NotifierBlock {
 /// that namespace's `net->netdev_chain`.
 type Link = (Option<u64>, &'static NotifierBlock);
 
-static CHAIN: SharedRegistryLock<Vec<Link>> = SharedRegistryLock::new(Vec::new());
+static CHAIN: IrqSafeSpinLock<TcbVec<Link>> = IrqSafeSpinLock::new(TcbVec::new());
 
 const EEXIST: i32 = 17;
 const ENOENT: i32 = 2;
@@ -412,7 +413,7 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     type Seen = (char, u32, String, Option<u32>);
-    static LOG: SharedRegistryLock<Vec<Seen>> = SharedRegistryLock::new(Vec::new());
+    static LOG: IrqSafeSpinLock<Vec<Seen>> = IrqSafeSpinLock::new(Vec::new());
     const PREFIX: &str = "nbtest";
     const STOP_EVENT: u32 = 99;
     fn record(tag: char, event: u32, info: &NetdevNotifierInfo<'_>) {
@@ -644,7 +645,7 @@ mod tests {
 
     /// Events of `nbopen*` devices: notifier events, and `OPEN` / `STOP` for
     /// the driver's fallible hook, in order.
-    static OPEN_LOG: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
+    static OPEN_LOG: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
     static OPEN_FAIL: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
     static PRE_UP_VETO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     const OPEN: u32 = 1000;
@@ -763,9 +764,9 @@ mod tests {
 
     /// `(event, mtu or old MTU, address)` of `nbmtu*` devices.
     type MtuSeen = (u32, u32, [u8; 6]);
-    static MTU_LOG: SharedRegistryLock<Vec<MtuSeen>> = SharedRegistryLock::new(Vec::new());
+    static MTU_LOG: IrqSafeSpinLock<Vec<MtuSeen>> = IrqSafeSpinLock::new(Vec::new());
     /// The event (and, for CHANGEMTU, the new MTU) `mtu_veto` refuses.
-    static MTU_VETO: SharedRegistryLock<Option<(u32, u32)>> = SharedRegistryLock::new(None);
+    static MTU_VETO: IrqSafeSpinLock<Option<(u32, u32)>> = IrqSafeSpinLock::new(None);
     fn mtu_events(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
         if !info.dev.name.starts_with("nbmtu")
             || !matches!(
@@ -883,7 +884,7 @@ mod tests {
     kernel_test_in!("net/netdev-notifier", smoke_netdev_mtu_and_address_vetoes);
 
     /// `(event, namespace)` of `nbns*` devices.
-    static NS_LOG: SharedRegistryLock<Vec<(u32, u64)>> = SharedRegistryLock::new(Vec::new());
+    static NS_LOG: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
     fn ns_events(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
         if info.dev.name.starts_with("nbns") {
             NS_LOG.lock().push((event, info.dev.net_ns_id));

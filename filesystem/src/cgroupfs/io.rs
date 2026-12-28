@@ -57,7 +57,6 @@
 //! Linux ref: `block/blk-cgroup.c`, `block/blk-throttle.c`,
 //! `Documentation/admin-guide/cgroup-v2.rst` §"IO".
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -66,7 +65,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_block::IoDir;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -152,14 +151,14 @@ impl Controller for IoController {
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         install_hook_once();
         Arc::new(IoState {
-            weight: SharedRegistryLock::new(DEFAULT_WEIGHT),
-            stats: SharedRegistryLock::new(BTreeMap::new()),
-            limits: SharedRegistryLock::new(BTreeMap::new()),
-            pace: SharedRegistryLock::new(BTreeMap::new()),
-            latency: SharedRegistryLock::new(BTreeMap::new()),
-            dev_weight: SharedRegistryLock::new(BTreeMap::new()),
-            cost_qos: SharedRegistryLock::new(BTreeMap::new()),
-            cost_model: SharedRegistryLock::new(BTreeMap::new()),
+            weight: IrqSafeSpinLock::new(DEFAULT_WEIGHT),
+            stats: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+            limits: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+            pace: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+            latency: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+            dev_weight: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+            cost_qos: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+            cost_model: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
         })
     }
 }
@@ -167,29 +166,29 @@ impl Controller for IoController {
 #[derive(Debug)]
 pub struct IoState {
     /// `io.weight` default (1..=10000).
-    weight: SharedRegistryLock<u64>,
+    weight: IrqSafeSpinLock<u64>,
     /// Per-device charged counters, keyed by `dev` (MAJ:MIN packed).
-    stats: SharedRegistryLock<BTreeMap<u64, DevStats>>,
+    stats: IrqSafeSpinLock<crate::tcb_map::TcbMap<u64, DevStats>>,
     /// Per-device `io.max` limits.
-    limits: SharedRegistryLock<BTreeMap<u64, DevLimits>>,
+    limits: IrqSafeSpinLock<crate::tcb_map::TcbMap<u64, DevLimits>>,
     /// Per-device pacing under `limits`: `[read, write]`.
-    pace: SharedRegistryLock<BTreeMap<u64, [Pace; 2]>>,
+    pace: IrqSafeSpinLock<crate::tcb_map::TcbMap<u64, [Pace; 2]>>,
     /// Per-device `io.latency` targets in µs (systemd
     /// `IODeviceLatencyTargetSec=`); caps pacing delay in
     /// `charge_io`.
-    latency: SharedRegistryLock<BTreeMap<u64, u64>>,
+    latency: IrqSafeSpinLock<crate::tcb_map::TcbMap<u64, u64>>,
     /// Per-device `io.weight` overrides (`MAJ:MIN WEIGHT` rows),
     /// keyed by packed `dev`; scales pacing delay in `charge_io`.
-    dev_weight: SharedRegistryLock<BTreeMap<u64, u64>>,
+    dev_weight: IrqSafeSpinLock<crate::tcb_map::TcbMap<u64, u64>>,
     /// Per-device `io.cost.qos` rows (#4117). Enforced through the
     /// same pacing budget as `io.max`: the row's rates bound the
     /// request start exactly like a bps/iops limit, so publishing
     /// the file is not a stored-and-ignored knob.
-    cost_qos: SharedRegistryLock<BTreeMap<u64, IoCostQos>>,
+    cost_qos: IrqSafeSpinLock<crate::tcb_map::TcbMap<u64, IoCostQos>>,
     /// Per-device `io.cost.model` rows; a model row without a qos
     /// row paces nothing (Linux: qos enables cost control), a qos
     /// row's own coefficients pace when present.
-    cost_model: SharedRegistryLock<BTreeMap<u64, crate::io_cost_model::IoCostModel>>,
+    cost_model: IrqSafeSpinLock<crate::tcb_map::TcbMap<u64, crate::io_cost_model::IoCostModel>>,
 }
 
 impl IoState {
@@ -207,7 +206,7 @@ impl IoState {
     /// Called (per level) by the block-layer hook.
     fn charge(&self, dev: u64, dir: IoDir, bytes: u64) {
         let mut stats = self.stats.lock();
-        let e = stats.entry(dev).or_default();
+        let e = stats.get_or_insert_default(dev);
         let (b, n) = match dir {
             IoDir::Read => (&mut e.rbytes, &mut e.rios),
             IoDir::Write => (&mut e.wbytes, &mut e.wios),
@@ -282,7 +281,7 @@ impl IoState {
             return start;
         }
         let mut pace = self.pace.lock();
-        let p = &mut pace.entry(dev).or_default()[pace_slot(dir)];
+        let p = &mut pace.get_or_insert_default(dev)[pace_slot(dir)];
         let mut at = start;
         if bps.is_some() {
             at = at.max(p.bytes_free_at);
@@ -408,7 +407,7 @@ impl ControllerState for IoState {
                 // leaving unmentioned ones intact (v2 semantics). A
                 // named field of `max` clears that one field to
                 // unlimited (`None`) without dropping the whole row.
-                let cur = map.entry(dev).or_default();
+                let cur = map.get_or_insert_default(dev);
                 if let Some(v) = update.rbps {
                     cur.rbps = v;
                 }
@@ -498,7 +497,7 @@ fn split_dev(dev: u64) -> (u64, u64) {
     (dev >> 20, dev & 0xf_ffff)
 }
 
-fn render_stat(stats: &BTreeMap<u64, DevStats>) -> String {
+fn render_stat(stats: &crate::tcb_map::TcbMap<u64, DevStats>) -> String {
     let mut out = String::new();
     for (&dev, s) in stats {
         let (maj, min) = split_dev(dev);
@@ -512,7 +511,7 @@ fn render_stat(stats: &BTreeMap<u64, DevStats>) -> String {
     out
 }
 
-fn render_max(limits: &BTreeMap<u64, DevLimits>) -> String {
+fn render_max(limits: &crate::tcb_map::TcbMap<u64, DevLimits>) -> String {
     let mut out = String::new();
     for (&dev, l) in limits {
         if l.is_empty() {

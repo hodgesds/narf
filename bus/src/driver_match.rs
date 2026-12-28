@@ -221,7 +221,8 @@ impl core::fmt::Debug for PciMatch {
 /// Backing store for registered drivers. Wave-3a single global
 /// list — registration is a boot-time event, so a `IrqSafeSpinLock`
 /// is fine.
-static REGISTRY: IrqSafeSpinLock<Vec<PciMatch>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<PciMatch>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a driver with the match table. Idempotent on
 /// `(name, kind)` — re-registering the same predicate replaces the
@@ -244,7 +245,7 @@ pub fn register(m: PciMatch) {
 /// Snapshot of currently-registered drivers. The bus crate clones
 /// out of the lock so callers can iterate without holding it.
 pub fn registered() -> Vec<PciMatch> {
-    REGISTRY.lock().clone()
+    REGISTRY.lock().iter().cloned().collect()
 }
 
 /// Number of registered drivers — handy for tests + diagnostics.
@@ -267,8 +268,8 @@ pub type PciRemoveFn = fn(device: BusDevice, cap: Cap<BusDeviceCap, Write>);
 /// drivers with real teardown register one. A driver with several
 /// match entries (e.g. NVMe's per-SKU ids plus its class backstop)
 /// registers the same hook under each of its names.
-static REMOVE_FNS: IrqSafeSpinLock<Vec<(&'static str, PciRemoveFn)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static REMOVE_FNS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(&'static str, PciRemoveFn)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register (or replace) the remove hook for match `name`.
 pub fn register_remove(name: &'static str, remove: PciRemoveFn) {
@@ -301,8 +302,8 @@ pub type PciShutdownFn = fn(device: BusDevice, cap: Cap<BusDeviceCap, Write>, st
 /// Shutdown hooks, keyed by match `name` like [`register_remove`]'s
 /// companion registry. A match without one is shut down as a no-op
 /// (Linux `pci_device_shutdown` with no `drv->shutdown`).
-static SHUTDOWN_FNS: IrqSafeSpinLock<Vec<(&'static str, PciShutdownFn)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static SHUTDOWN_FNS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(&'static str, PciShutdownFn)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register (or replace) the shutdown hook for match `name`.
 pub fn register_shutdown(name: &'static str, shutdown: PciShutdownFn) {
@@ -324,11 +325,13 @@ struct BoundDevice {
     name: &'static str,
 }
 
-static BOUND: IrqSafeSpinLock<Vec<BoundDevice>> = IrqSafeSpinLock::new(Vec::new());
+static BOUND: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<BoundDevice>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Devices whose last probe failed: a driver took the device on and could
 /// not start it (bus spec §9.3).
-static FAILED: IrqSafeSpinLock<Vec<BusAddr>> = IrqSafeSpinLock::new(Vec::new());
+static FAILED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<BusAddr>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Number of devices present whose driver failed to start. A decline
 /// (`NotForThisDriver`), a device left alone on purpose (`NotDriven`) and a
@@ -1250,7 +1253,8 @@ struct ModuleThunk {
     thunk: ModuleProbeFn,
 }
 
-static MODULE_THUNKS: IrqSafeSpinLock<Vec<ModuleThunk>> = IrqSafeSpinLock::new(Vec::new());
+static MODULE_THUNKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<ModuleThunk>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Whether an explicitly loaded module registered this exact PCI match.
 /// Permanent host engines can decline their ordinary built-in match before
@@ -1268,14 +1272,15 @@ pub fn module_pci_driver_registered(vendor: u16, device: u16) -> bool {
 /// stored `'static` in the registry; interning copies it into a kernel-owned
 /// allocation that outlives the module. Dedups so repeated registrations of
 /// the same name don't grow the table without bound.
-static INTERNED_NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+static INTERNED_NAMES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<&'static str>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub(crate) fn intern_name(name: &str) -> &'static str {
     let mut g = INTERNED_NAMES.lock();
     if let Some(found) = g.iter().copied().find(|n| *n == name) {
         return found;
     }
-    let leaked: &'static str = alloc::string::String::from(name).leak();
+    let leaked: &'static str = crate::leak_tcb_str(name);
     g.push(leaked);
     leaked
 }
@@ -1315,13 +1320,13 @@ struct DeviceCtx {
     /// op can go through the cap-gated `bus::pci` / `bus::bar` entry points.
     cap: Cap<BusDeviceCap, Write>,
     /// Mapped BARs; the module refers to them by 1-based handle (index + 1).
-    bars: Vec<crate::bar::MmioRegion>,
+    bars: narf_lib::tcb_arena::TcbVec<crate::bar::MmioRegion>,
     /// Coherent DMA buffers retained behind revocable capabilities. Slots stay
     /// stable for the lifetime of the context and are never reused, so a
     /// handle remains stale after free instead of aliasing a later allocation.
-    dmabufs: Vec<Option<Cap<narf_io::DmaBuffer, Write>>>,
+    dmabufs: narf_lib::tcb_arena::TcbVec<Option<Cap<narf_io::DmaBuffer, Write>>>,
     retain_dma_on_teardown: bool,
-    power: Option<alloc::sync::Arc<crate::pci::device_power::DevicePower>>,
+    power: Option<narf_lib::tcb_arena::TcbArc<crate::pci::device_power::DevicePower>>,
     saved_msix: Option<crate::msix::MsixSavedState>,
     power_parked: bool,
     /// MSI-X objects remain kernel-owned; modules see only bounded vector
@@ -1330,7 +1335,7 @@ struct DeviceCtx {
     /// Plain multi-message MSI, programmed by `module_msi_enable`. Exclusive
     /// with `msix`; its vectors are in `irqs` like MSI-X claims.
     msi: Option<crate::msi::MsiConfig>,
-    irqs: Vec<ModuleIrq>,
+    irqs: narf_lib::tcb_arena::TcbVec<ModuleIrq>,
     /// At most one periodic poller per device. A unique id prevents a task
     /// from an old registration from matching a replacement.
     poller: Option<ModulePoller>,
@@ -1358,7 +1363,7 @@ struct DeviceCtx {
 #[derive(Clone, Debug)]
 pub struct DtCtxInfo {
     pub blob: &'static [u8],
-    pub path: String,
+    pub path: narf_lib::tcb_arena::TcbString,
     pub compatible: &'static str,
     pub phandle: u32,
     pub reg_phys: u64,
@@ -1386,7 +1391,7 @@ struct ModulePoller {
 }
 
 struct ModuleNetIface {
-    name: alloc::string::String,
+    name: narf_lib::tcb_arena::TcbString,
     /// What the module calls the interface: the ifindex that it was registered with.
     /// The device may have another one since, after a move between namespaces.
     ifindex: u32,
@@ -1445,7 +1450,8 @@ impl<F: FnOnce(&narf_io::DmaBuffer) -> T, T> CapOp<narf_io::DmaBuffer, Write> fo
     }
 }
 
-static DEVICE_CTXS: IrqSafeSpinLock<Vec<DeviceCtx>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICE_CTXS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<DeviceCtx>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 #[path = "module_wireless_tests.rs"]
 mod module_wireless_tests;
@@ -1472,15 +1478,15 @@ fn install_device_ctx(owner: u64, token: u64, device: BusDevice, cap: Cap<BusDev
         token,
         device,
         cap,
-        bars: Vec::new(),
-        dmabufs: Vec::new(),
+        bars: narf_lib::tcb_arena::TcbVec::new(),
+        dmabufs: narf_lib::tcb_arena::TcbVec::new(),
         retain_dma_on_teardown: false,
         power: None,
         saved_msix: None,
         power_parked: false,
         msix: None,
         msi: None,
-        irqs: Vec::new(),
+        irqs: narf_lib::tcb_arena::TcbVec::new(),
         poller: None,
         net_iface: None,
         next_callback_id: 1,
@@ -2700,7 +2706,8 @@ fn module_irq_wait_if_unchanged(
 
 /// One lock per module that has tasks which call into it.
 type UpcallTurn = Arc<Mutex<()>>;
-static UPCALL_TURNS: IrqSafeSpinLock<Vec<(u64, UpcallTurn)>> = IrqSafeSpinLock::new(Vec::new());
+static UPCALL_TURNS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, UpcallTurn)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The lock that the pollers, the interrupt tasks and the USB completion tasks
 /// of module `owner` hold for one upcall. These tasks run on any CPUs, but a
@@ -3668,7 +3675,7 @@ fn module_netif_register_inner(
         return Err(-16);
     }
     ctx.net_iface = Some(ModuleNetIface {
-        name,
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         ifindex,
         tx_callback,
         tx_queue: None,
@@ -3783,7 +3790,7 @@ pub fn module_netif_name(owner: u64, token: u64, ifindex: u32) -> Option<alloc::
         .find(|ctx| ctx.owner == owner && ctx.token == token)
         .and_then(|ctx| ctx.net_iface.as_ref())
         .filter(|iface| iface.ifindex == ifindex)
-        .map(|iface| iface.name.clone())
+        .map(|iface| alloc::string::String::from(iface.name.as_str()))
 }
 
 /// Publish carrier for exactly this module-owned device/interface.
@@ -3980,7 +3987,8 @@ struct MonitorToken {
     token: narf_net::iface::MonitorRxToken,
 }
 
-static MONITOR_TOKENS: IrqSafeSpinLock<Vec<MonitorToken>> = IrqSafeSpinLock::new(Vec::new());
+static MONITOR_TOKENS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<MonitorToken>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_MONITOR_HANDLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// Begin AF_PACKET monitor publication on exactly this module-owned

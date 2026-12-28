@@ -53,7 +53,6 @@
 
 extern crate alloc;
 
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,16 +64,17 @@ use narf_lib::sync::IrqSafeSpinLock;
 struct InputSink {
     owner: u64,
     generation: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     /// Evdev key codes currently pressed through this sink.
-    pressed_keys: Vec<u16>,
+    pressed_keys: narf_lib::tcb_arena::TcbVec<u16>,
     /// `SW_*` codes currently on through this sink.
-    switches_on: Vec<u16>,
+    switches_on: narf_lib::tcb_arena::TcbVec<u16>,
 }
 
 /// All module input sinks. Empty (no allocation) until the first
 /// module registers one.
-static SINKS: IrqSafeSpinLock<Vec<InputSink>> = IrqSafeSpinLock::new(Vec::new());
+static SINKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<InputSink>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Next generation to mint. Starts at 1: generation 0 is the
 /// module-side "no sink" sentinel and is never valid.
@@ -100,9 +100,9 @@ pub fn register_input_sink(owner: u64, name: &str) -> Result<u64, i32> {
     sinks.push(InputSink {
         owner,
         generation,
-        name: String::from(name),
-        pressed_keys: Vec::new(),
-        switches_on: Vec::new(),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
+        pressed_keys: narf_lib::tcb_arena::TcbVec::new(),
+        switches_on: narf_lib::tcb_arena::TcbVec::new(),
     });
     Ok(generation)
 }

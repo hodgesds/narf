@@ -37,6 +37,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// One syscore registrant (Linux `struct syscore_ops`).
 #[derive(Copy, Clone, Debug)]
@@ -52,7 +53,7 @@ pub struct SyscoreOps {
 /// never a per-device list.
 const MAX_SYSCORE_OPS: usize = 32;
 
-static OPS: IrqSafeSpinLock<Vec<SyscoreOps>> = IrqSafeSpinLock::new(Vec::new());
+static OPS: IrqSafeSpinLock<TcbVec<SyscoreOps>> = IrqSafeSpinLock::new(TcbVec::new());
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 /// Register syscore ops (Linux `register_syscore_ops`).
@@ -91,7 +92,7 @@ pub fn syscore_suspend() -> Result<(), (&'static str, i32)> {
     if SUSPENDED.swap(true, Ordering::AcqRel) {
         return Err(("syscore", -16)); // -EBUSY
     }
-    let ops: Vec<SyscoreOps> = OPS.lock().clone();
+    let ops: Vec<SyscoreOps> = OPS.lock().iter().copied().collect();
     for (i, op) in ops.iter().enumerate() {
         if let Err(errno) = (op.suspend)() {
             for done in ops[..i].iter().rev() {
@@ -111,7 +112,7 @@ pub fn syscore_resume() {
     if !SUSPENDED.swap(false, Ordering::AcqRel) {
         return;
     }
-    let ops: Vec<SyscoreOps> = OPS.lock().clone();
+    let ops: Vec<SyscoreOps> = OPS.lock().iter().copied().collect();
     for op in ops.iter().rev() {
         (op.resume)();
     }

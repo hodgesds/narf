@@ -97,11 +97,11 @@
 
 extern crate alloc as alloc_crate;
 
-use alloc_crate::collections::VecDeque;
 use alloc_crate::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use crate::buddy::{Zone, NUM_ZONES};
 use crate::{PhysAddr, VirtAddr};
@@ -3889,13 +3889,13 @@ struct Slot {
 /// time and never holds two shard locks at once.
 #[derive(Debug)]
 struct ReclaimState {
-    slots: Vec<Slot>,
+    slots: TcbVec<Slot>,
     /// Hot list: newest at the back, oldest at the front.
-    active: VecDeque<PageHandle>,
+    active: TcbDeque<PageHandle>,
     /// Cold list: reclaim candidates. Front = oldest =
     /// `reclaim_target_pages*` consumes from here; registrations
     /// and reclaim survivors join the back (newest cold).
-    inactive: VecDeque<PageHandle>,
+    inactive: TcbDeque<PageHandle>,
     /// Pages isolated for an in-flight reclaim callback (on
     /// neither list).
     inflight: usize,
@@ -3907,9 +3907,9 @@ struct ReclaimState {
 impl ReclaimState {
     const fn new() -> Self {
         Self {
-            slots: Vec::new(),
-            active: VecDeque::new(),
-            inactive: VecDeque::new(),
+            slots: TcbVec::new(),
+            active: TcbDeque::new(),
+            inactive: TcbDeque::new(),
             inflight: 0,
             reclaim_count: 0,
             reclaim_attempts: 0,
@@ -3996,12 +3996,12 @@ impl ReclaimState {
     /// Swap in spare buffers allocated outside the shard lock.
     fn install_spares(
         &mut self,
-        mut slots: Vec<Slot>,
-        mut active: VecDeque<PageHandle>,
-        mut inactive: VecDeque<PageHandle>,
+        mut slots: TcbVec<Slot>,
+        mut active: TcbDeque<PageHandle>,
+        mut inactive: TcbDeque<PageHandle>,
     ) {
         if slots.capacity() > self.slots.capacity() {
-            slots.extend_from_slice(&self.slots);
+            slots.extend(self.slots.iter().copied());
             self.slots = slots;
         }
         if active.capacity() > self.active.capacity() {
@@ -4080,9 +4080,10 @@ pub fn register_page(entry: PageEntry) -> PageHandle {
             }
             state.growth_target()
         };
-        let slots = Vec::with_capacity(target);
-        let active = VecDeque::with_capacity(target);
-        let inactive = VecDeque::with_capacity(target);
+        let mut slots = TcbVec::new();
+        slots.reserve(target);
+        let active = TcbDeque::with_capacity(target);
+        let inactive = TcbDeque::with_capacity(target);
         shard(node).lock().install_spares(slots, active, inactive);
     }
 }
@@ -4363,7 +4364,7 @@ fn reclaim_from_shard(node: usize, n: usize, partition: Option<(usize, usize)>) 
             let mut scanned = 0usize;
             while cand_len < take && scanned < state.inactive.len() {
                 let pos = scanned;
-                let handle = state.inactive[pos];
+                let handle = *state.inactive.get(pos).expect("scanned in range");
                 let Some(idx) = state.find(handle) else {
                     state.inactive.remove(pos);
                     continue; // phantom: drop, keep filling

@@ -12,7 +12,7 @@
 //!
 //! `SysctlEntry` holds a read closure and an optional write closure
 //! rather than a raw value cell so subsystems can back a key with any
-//! live state (an `AtomicUsize`, a `SharedMutex<String>`, etc.) without
+//! live state (an `AtomicUsize`, a `Mutex<String>`, etc.) without
 //! the framework needing to know the storage type.
 //!
 //! Linux ref: `kernel/sysctl.c` `ctl_table` array + `proc_dointvec` /
@@ -152,13 +152,13 @@ impl ProcFile for SysctlProcFile {
 // ── Tests ────────────────────────────────────────────────────────
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{lookup_registry, unregister_proc, ProcNodeSnapshot};
 
 /// Register a read-only key and verify read returns the value.
 fn smoke_sysctl_register_readonly_read() -> TestResult {
-    static CALLS: SharedRegistryLock<u32> = SharedRegistryLock::new(0);
+    static CALLS: IrqSafeSpinLock<u32> = IrqSafeSpinLock::new(0);
     fn read_fn() -> String {
         *CALLS.lock() += 1;
         String::from("hello\n")
@@ -189,7 +189,7 @@ kernel_test_in!("filesystem/procfs/sys", smoke_sysctl_register_readonly_read);
 
 /// Register a writable key, write "42" → handler called with "42".
 fn smoke_sysctl_writable_write_calls_handler() -> TestResult {
-    static GOT: SharedRegistryLock<Option<String>> = SharedRegistryLock::new(None);
+    static GOT: IrqSafeSpinLock<Option<String>> = IrqSafeSpinLock::new(None);
     fn read_fn() -> String {
         String::from("0\n")
     }

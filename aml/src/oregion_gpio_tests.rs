@@ -17,7 +17,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 type Call = (String, Vec<u8>, u16, u16, Option<u64>);
 
-static CALLS: SharedRegistryLock<Vec<Call>> = SharedRegistryLock::new(Vec::new());
+static CALLS: IrqSafeSpinLock<Vec<Call>> = IrqSafeSpinLock::new(Vec::new());
 
 fn record(
     region_path: &str,
@@ -129,7 +129,7 @@ fn check() -> Result<(), &'static str> {
     let pwen = conn("\\GPI0.PWEN")?;
     let rstn = conn("\\GPI0.RSTN")?;
     let pin2 = conn("\\GPI0.PIN2")?;
-    if pwen.connection != FieldConnection::Inline(crate::shared::shared_bytes(&inline))
+    if pwen.connection != FieldConnection::Inline(inline.iter().copied().collect())
         || pwen.pin_index != 0
     {
         return Err("gpio opregion: inline Connection() bytes / first pin index");
@@ -137,7 +137,8 @@ fn check() -> Result<(), &'static str> {
     if rstn.connection != pwen.connection || rstn.pin_index != 1 {
         return Err("gpio opregion: second unit after a Connection() is pin index 1");
     }
-    if pin2.connection != FieldConnection::Named(crate::shared::SharedString::from("\\GPI0.CONN"))
+    if pin2.connection
+        != FieldConnection::Named(narf_lib::tcb_arena::TcbString::copy_from_str("\\GPI0.CONN"))
         || pin2.pin_index != 0
     {
         return Err("gpio opregion: named Connection() resets the pin index");

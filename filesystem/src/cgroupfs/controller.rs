@@ -36,8 +36,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::FsError;
 
@@ -149,8 +150,8 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
 
 // ── Registry ────────────────────────────────────────────────────────
 
-static CONTROLLERS: SharedRegistryLock<Vec<Arc<dyn Controller>>> =
-    SharedRegistryLock::new(Vec::new());
+static CONTROLLERS: IrqSafeSpinLock<TcbVec<Arc<dyn Controller>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a controller. Call at boot (e.g. from an initcall) before
 /// userspace mounts cgroupfs. Idempotent on name: a second registration
@@ -165,7 +166,7 @@ pub fn register_controller(c: Arc<dyn Controller>) {
 
 /// Snapshot of every registered controller.
 pub(crate) fn registered() -> Vec<Arc<dyn Controller>> {
-    CONTROLLERS.lock().clone()
+    CONTROLLERS.lock().iter().cloned().collect()
 }
 
 /// Look up a registered controller by name.

@@ -83,7 +83,7 @@ impl Port {
             for vlan in owners.iter().filter_map(|id| state.vlan(*id)) {
                 consume |= vlan.flags & MACVLAN_FLAG_NODST != 0;
                 if vlan.up {
-                    targets.push((vlan.uid, vlan.name.clone(), vlan.mac));
+                    targets.push((vlan.uid, alloc::sync::Arc::clone(&vlan.name), vlan.mac));
                 }
             }
         }

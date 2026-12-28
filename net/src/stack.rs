@@ -26,6 +26,7 @@
 //! driver registry before binding the daemon. A future userspace ABI opcode
 //! still needs per-task cap-table resolution before it can expose this path.
 
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 
@@ -119,9 +120,8 @@ pub fn initial_loopback_admin() -> AdminHandle {
 /// happen per request). These carry the authority a Linux caller holding
 /// CAP_NET_ADMIN over the interface's network namespace exercises through
 /// rtnetlink; the netlink layer decides who may use them.
-static KERNEL_ADMIN: narf_lib::sync::SharedRegistryLock<
-    alloc::collections::BTreeMap<String, AdminHandle>,
-> = narf_lib::sync::SharedRegistryLock::new(alloc::collections::BTreeMap::new());
+static KERNEL_ADMIN: narf_lib::sync::IrqSafeSpinLock<TcbMap<String, AdminHandle>> =
+    narf_lib::sync::IrqSafeSpinLock::new(TcbMap::new());
 
 /// The kernel-held handle for `iface`, or `None` if no such interface exists.
 pub fn kernel_admin(iface: &str) -> Option<AdminHandle> {

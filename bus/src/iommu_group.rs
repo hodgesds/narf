@@ -35,7 +35,8 @@ const REQ_ACS_FLAGS: u16 = 0x0001 | 0x0004 | 0x0008 | 0x0010;
 /// `PCI_ACS_EC`: P2P Egress Control (never assumed hard-wired).
 const ACS_EC: u16 = 0x0020;
 
-static GROUPS: IrqSafeSpinLock<Option<Vec<(BusAddr, u32)>>> = IrqSafeSpinLock::new(None);
+static GROUPS: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbVec<(BusAddr, u32)>>> =
+    IrqSafeSpinLock::new(None);
 
 /// Whether the platform has IOMMU groups (see module doc).
 pub fn groups_active() -> bool {
@@ -217,9 +218,11 @@ fn sync_member(addr: BusAddr, group: u32) {
     }
 }
 
-fn ensure(g: &mut Option<Vec<(BusAddr, u32)>>) -> &mut Vec<(BusAddr, u32)> {
+fn ensure(
+    g: &mut Option<narf_lib::tcb_arena::TcbVec<(BusAddr, u32)>>,
+) -> &mut narf_lib::tcb_arena::TcbVec<(BusAddr, u32)> {
     g.get_or_insert_with(|| {
-        let mut groups = Vec::new();
+        let mut groups = narf_lib::tcb_arena::TcbVec::new();
         for d in crate::registry::devices() {
             if pci_cfg::pcie_addr(&d).is_none() {
                 continue;

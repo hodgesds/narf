@@ -8,7 +8,6 @@
 //! are parser/scope design references. The explicit driver-selected Name-copy
 //! policy is NARF-specific; it is not ACPICA module-level code execution.
 
-use crate::shared::{SharedString, SharedVec};
 use crate::{AmlError, NodeKind, Parser, Value, NAMESPACE};
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -18,12 +17,15 @@ pub(crate) struct Guard {
     pub bytes: Range<usize>,
     pub inverted: bool,
 }
+/// Arena-backed: kept in the namespace's load-assignment table
+/// across domains (table load writes, driver-selected name
+/// preparation reads).
 #[derive(Clone, Debug)]
 pub(crate) struct Assignment {
-    pub scope: SharedString,
+    pub scope: narf_lib::tcb_arena::TcbString,
     pub source: Range<usize>,
-    pub target: SharedString,
-    pub guards: SharedVec<Guard>,
+    pub target: narf_lib::tcb_arena::TcbString,
+    pub guards: narf_lib::tcb_arena::TcbVec<Guard>,
 }
 
 /// Skip an encoded operand without executing it or accessing hardware.
@@ -160,11 +162,11 @@ pub(crate) fn prepare_names(path: &str) -> Result<(), AmlError> {
         .lock()
         .load_assignments
         .iter()
-        .filter(|a| a.scope == path && a.guards.is_empty())
+        .filter(|a| a.scope.as_str() == path && a.guards.is_empty())
         .cloned()
         .collect();
     for assignment in work {
-        let target = crate::find_node(&assignment.target).ok_or(AmlError::NameNotFound)?;
+        let target = crate::find_node(assignment.target.as_str()).ok_or(AmlError::NameNotFound)?;
         if target.kind != NodeKind::Name
             || assignment.target.rsplit_once('.').map(|v| v.0) != Some(path)
         {
@@ -203,7 +205,7 @@ pub(crate) fn prepare_names(path: &str) -> Result<(), AmlError> {
         let Value::Integer(value) = crate::eval::load_argument(&source, path)? else {
             return Err(AmlError::TypeMismatch);
         };
-        crate::update_name_value(&assignment.target, crate::NameValue::Integer(value));
+        crate::update_name_value(assignment.target.as_str(), crate::NameValue::Integer(value));
     }
     Ok(())
 }
@@ -272,14 +274,19 @@ pub(crate) fn osi_constant(node: &crate::AmlNode) -> Result<Option<u64>, AmlErro
     let Some(crate::NameValue::Integer(initial)) = node.value.as_ref() else {
         return Ok(None);
     };
-    if NAMESPACE.lock().resolved_osi_names.contains(&node.path) {
+    if NAMESPACE
+        .lock()
+        .resolved_osi_names
+        .iter()
+        .any(|p| p.as_str() == node.path)
+    {
         return Ok(None);
     }
     let work: Vec<_> = NAMESPACE
         .lock()
         .load_assignments
         .iter()
-        .filter(|a| a.target == node.path && !a.guards.is_empty())
+        .filter(|a| a.target.as_str() == node.path && !a.guards.is_empty())
         .cloned()
         .collect();
     let mut value = *initial;
@@ -319,7 +326,10 @@ pub(crate) fn osi_constant(node: &crate::AmlNode) -> Result<Option<u64>, AmlErro
             changed = true;
         }
     }
-    NAMESPACE.lock().resolved_osi_names.push(node.path.clone());
+    NAMESPACE
+        .lock()
+        .resolved_osi_names
+        .push(narf_lib::tcb_arena::TcbString::copy_from_str(&node.path));
     if changed {
         crate::update_name_value(&node.path, crate::NameValue::Integer(value));
         Ok(Some(value))

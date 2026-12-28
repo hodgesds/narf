@@ -117,6 +117,7 @@ mod stall_wd {
     use core::fmt::Write as _;
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
     use narf_console::TrapWriter;
+    use narf_lib::tcb_arena::TcbVec;
     use narf_observability::watchdog::{
         per_sec, permille, CpuSample, IrqShare, IrqStormWatch, Lockup, LockupSettings, LockupWatch,
         RunnableSample, RunnableWatch, IRQ_TOP_N, LOCKUP_CONFIG, RUNNABLE_THRESH_SECS,
@@ -195,7 +196,7 @@ mod stall_wd {
     /// most of it the per-vector baselines, so a static sized for
     /// `MAX_CPUS` would cost megabytes on a machine with a handful.
     struct State {
-        cpus: Box<[CpuWd]>,
+        cpus: TcbVec<CpuWd>,
         lockup: LockupWatch,
         runnable: RunnableWatch,
         storm: IrqStormWatch,
@@ -221,7 +222,7 @@ mod stall_wd {
             return;
         }
         let n = narf_lib::smp::cpu_id_bound();
-        let cpus: Box<[CpuWd]> = (0..n).map(|_| CpuWd::new()).collect();
+        let cpus: TcbVec<CpuWd> = (0..n).map(|_| CpuWd::new()).collect();
         let st = Box::new(State {
             cpus,
             lockup: LockupWatch::new(n),

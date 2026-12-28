@@ -54,7 +54,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 // ── _WDG descriptor format ─────────────────────────────────────────
 
@@ -313,8 +313,42 @@ pub struct WmiEvent {
 
 /// All WMI GUIDs enumerated from every `PNP0C14` device in the
 /// namespace. Populated by `enumerate_guids()`.
-static WMI_GUIDS: SharedRegistryLock<crate::shared::SharedVec<WmiGuid>> =
-    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+/// Arena-backed stored form: GUIDs enumerate from AML
+/// evaluation (ACPI domain) and handlers register from vendor
+/// drivers; dispatch reads from the notify path. `WmiGuid`
+/// stays the snapshot shape callers hold, its path on the
+/// shared seam.
+struct StoredGuid {
+    guid: [u8; 16],
+    device_path: narf_lib::tcb_arena::TcbString,
+    object_id: [u8; 2],
+    instance_count: u8,
+    flags: u8,
+}
+
+impl StoredGuid {
+    fn snapshot(&self) -> WmiGuid {
+        WmiGuid {
+            guid: self.guid,
+            device_path: crate::shared::SharedString::from(self.device_path.as_str()),
+            object_id: self.object_id,
+            instance_count: self.instance_count,
+            flags: self.flags,
+        }
+    }
+    fn from_snapshot(guid: &WmiGuid) -> Self {
+        Self {
+            guid: guid.guid,
+            device_path: narf_lib::tcb_arena::TcbString::copy_from_str(&guid.device_path),
+            object_id: guid.object_id,
+            instance_count: guid.instance_count,
+            flags: guid.flags,
+        }
+    }
+}
+
+static WMI_GUIDS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<StoredGuid>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 // ── Event-handler registry (GUID → handler dispatcher) ────────────
 
@@ -328,8 +362,8 @@ struct WmiRegistration {
     handler: WmiEventHandler,
 }
 
-static WMI_HANDLERS: SharedRegistryLock<crate::shared::SharedVec<WmiRegistration>> =
-    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+static WMI_HANDLERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<WmiRegistration>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 // ── Public API ─────────────────────────────────────────────────────
 
@@ -387,7 +421,7 @@ pub fn enumerate_guids() -> Vec<WmiGuid> {
 
     let mut g = WMI_GUIDS.lock();
     g.clear();
-    g.extend(all.iter().cloned());
+    g.extend(all.iter().map(StoredGuid::from_snapshot));
     all
 }
 
@@ -395,7 +429,7 @@ pub fn enumerate_guids() -> Vec<WmiGuid> {
 /// that ran `enumerate_guids()` at boot can call this lock-free
 /// (single reader at a time is fine given boot-sequential model).
 pub fn list_guids() -> Vec<WmiGuid> {
-    WMI_GUIDS.lock().to_vec()
+    WMI_GUIDS.lock().iter().map(StoredGuid::snapshot).collect()
 }
 
 /// Invoke the AML method for a WMI GUID (the `WMxx` method on the
@@ -474,7 +508,7 @@ pub fn dispatch_wmi_event(guid: &[u8; 16], notify_value: u64) -> usize {
         let g = WMI_GUIDS.lock();
         g.iter()
             .find(|wg| &wg.guid == guid)
-            .map(|wg| wg.device_path.clone())
+            .map(|wg| crate::shared::SharedString::from(wg.device_path.as_str()))
     };
 
     // Evaluate _WED(notify_value) to get the event payload.
@@ -541,7 +575,11 @@ pub fn query_block(guid: &WmiGuid, instance: u8) -> Result<Vec<u8>, WmiError> {
 /// Look up a registered block by its raw GUID (Linux `wmi_has_guid` /
 /// `wmi_find_device_by_guid`).
 pub fn find_guid(guid: &[u8; 16]) -> Option<WmiGuid> {
-    WMI_GUIDS.lock().iter().find(|g| &g.guid == guid).cloned()
+    WMI_GUIDS
+        .lock()
+        .iter()
+        .find(|g| &g.guid == guid)
+        .map(StoredGuid::snapshot)
 }
 
 /// Read a data block as the object `WQxx` returns — a Buffer, String,
@@ -624,8 +662,8 @@ struct LegacyRegistration {
     handler: fn(u64),
 }
 
-static LEGACY_HANDLERS: SharedRegistryLock<crate::shared::SharedVec<LegacyRegistration>> =
-    SharedRegistryLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
+static LEGACY_HANDLERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<LegacyRegistration>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 // ── Test helpers ───────────────────────────────────────────────────
 
@@ -662,9 +700,9 @@ pub fn __test_install_guid_multi(
     object_id: [u8; 2],
     instance_count: u8,
 ) {
-    WMI_GUIDS.lock().push(WmiGuid {
+    WMI_GUIDS.lock().push(StoredGuid {
         guid,
-        device_path: crate::shared::SharedString::from(device_path),
+        device_path: narf_lib::tcb_arena::TcbString::copy_from_str(device_path),
         object_id,
         instance_count,
         flags: WDG_FLAG_METHOD,

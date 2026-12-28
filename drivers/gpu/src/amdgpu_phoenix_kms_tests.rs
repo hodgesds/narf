@@ -253,7 +253,7 @@ struct Scanout {
     display: Display,
     words: Vec<u32>,
     cap: Cap<BusDeviceCap, Write>,
-    buffers: Vec<alloc::sync::Arc<crate::amdgpu_gem::GemObject>>,
+    buffers: Vec<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>>,
     card: u32,
     _state: crate::amdgpu_gem::GemState,
     _memory: narf_driver_runtime::DmaBuffer,

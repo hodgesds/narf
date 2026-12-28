@@ -144,7 +144,7 @@ pub struct GuCGt<M: MmioWindow, A: BootAllocator> {
     gsc_reset_wa: bool,
     /// The device's USM state (`narf.intel.svm=1` on a USM device), handed
     /// to every primary-GT scheduler this owner builds.
-    usm: Option<Arc<crate::intel_gpu_xe_usm::Usm>>,
+    usm: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_xe_usm::Usm>>,
     /// HECI_H_GS1 ER_PREP was set and is still owed its clear.
     gsc_prepared: bool,
     /// GRDOM_FULL waits for the GSC's reset preparation until this time.
@@ -336,7 +336,10 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
 
     /// `narf.intel.svm=1` on a USM device: route this GT's GPU page faults
     /// to the device's fault service once its scheduler exists.
-    pub(crate) fn set_usm(&mut self, usm: Arc<crate::intel_gpu_xe_usm::Usm>) {
+    pub(crate) fn set_usm(
+        &mut self,
+        usm: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_xe_usm::Usm>,
+    ) {
         self.usm = Some(usm);
     }
 
@@ -1066,7 +1069,10 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
         now: u64,
         session: &Arc<crate::intel_gpu_oa::Session>,
         job: &crate::intel_gpu_oa::Job,
-    ) -> Result<Arc<crate::intel_gpu_fence::CompletionFence>, narf_filesystem::FsError> {
+    ) -> Result<
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        narf_filesystem::FsError,
+    > {
         use narf_filesystem::FsError;
         if !self
             .parts
@@ -1191,9 +1197,9 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
     pub(crate) fn clear_vram(
         &mut self,
         now: u64,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         epoch: u64,
-    ) -> Result<Arc<crate::intel_gpu_fence::CompletionFence>, GtError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>, GtError> {
         let gpu_only = object.is_gpu_only();
         if gpu_only {
             self.vram_access(epoch)?;
@@ -1240,9 +1246,10 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
     pub(crate) fn clear_system_ccs(
         &mut self,
         now: u64,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         epoch: u64,
-    ) -> Result<Option<Arc<crate::intel_gpu_fence::CompletionFence>>, GtError> {
+    ) -> Result<Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>>, GtError>
+    {
         let platform = self.parts.boot.platform();
         if epoch == 0 || self.user_epoch() != Some(epoch) || !platform.is_headless_integrated() {
             return Err(GtError::State);
@@ -1279,8 +1286,8 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
         now: u64,
         request: crate::intel_gpu_exec::copy::CopyRequest,
         epoch: u64,
-        pool: Option<&Arc<crate::intel_gpu_vram::Vram>>,
-    ) -> Result<Arc<crate::intel_gpu_fence::CompletionFence>, GtError> {
+        pool: Option<&narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>>,
+    ) -> Result<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>, GtError> {
         if epoch == 0 || self.user_epoch() != Some(epoch) {
             return Err(GtError::State);
         }
@@ -1782,7 +1789,13 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
     pub fn submit_kernel_probe(
         &mut self,
         now: u64,
-    ) -> Result<(u16, Arc<crate::intel_gpu_fence::CompletionFence>), GtError> {
+    ) -> Result<
+        (
+            u16,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        ),
+        GtError,
+    > {
         self.admit_scheduling()?;
         self.parts
             .scheduler
@@ -1799,7 +1812,7 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
     pub fn begin_context_defaults(
         &mut self,
         now: u64,
-    ) -> Result<Arc<crate::intel_gpu_fence::CompletionFence>, GtError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>, GtError> {
         self.admit_scheduling()?;
         if !self
             .parts
@@ -1967,7 +1980,7 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
     /// The caller transfers its PM hold to the returned completion fence.
     pub(crate) fn retain_cpu_vram_clear(
         &mut self,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         epoch: u64,
         now: u64,
     ) -> Result<Option<crate::intel_gpu_slpc::mert::CpuClearLease>, GtError> {
@@ -2096,29 +2109,47 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
     pub fn submit_user_batch(
         &mut self,
         now: u64,
-        context: Arc<crate::intel_gpu_user::UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         batch: crate::intel_gpu_user::UserBatch,
-    ) -> Result<(u16, Arc<crate::intel_gpu_fence::CompletionFence>), GtError> {
+    ) -> Result<
+        (
+            u16,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        ),
+        GtError,
+    > {
         self.submit_user_inner(now, context, batch, None)
     }
 
     pub fn submit_user_batch_with_output(
         &mut self,
         now: u64,
-        context: Arc<crate::intel_gpu_user::UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         batch: crate::intel_gpu_user::UserBatch,
         output: &crate::intel_gpu_user::UserOutput<'_>,
-    ) -> Result<(u16, Arc<crate::intel_gpu_fence::CompletionFence>), GtError> {
+    ) -> Result<
+        (
+            u16,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        ),
+        GtError,
+    > {
         self.submit_user_inner(now, context, batch, Some(output))
     }
 
     fn submit_user_inner(
         &mut self,
         now: u64,
-        context: Arc<crate::intel_gpu_user::UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         batch: crate::intel_gpu_user::UserBatch,
         output: Option<&crate::intel_gpu_user::UserOutput<'_>>,
-    ) -> Result<(u16, Arc<crate::intel_gpu_fence::CompletionFence>), GtError> {
+    ) -> Result<
+        (
+            u16,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        ),
+        GtError,
+    > {
         self.admit_scheduling()?;
         self.parts
             .scheduler
@@ -2141,7 +2172,13 @@ impl<M: MmioWindow, A: BootAllocator> GuCGt<M, A> {
         &mut self,
         now: u64,
         batch: crate::intel_gpu_exec::ResidentBatch,
-    ) -> Result<(u16, Arc<crate::intel_gpu_fence::CompletionFence>), GtError> {
+    ) -> Result<
+        (
+            u16,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        ),
+        GtError,
+    > {
         self.admit_scheduling()?;
         // SAFETY: forwarded caller contract; the exclusive GT owns CT/reset.
         unsafe {
@@ -2987,7 +3024,7 @@ impl<W: MmioWindow, A: BootAllocator> GuCGt<crate::intel_gpu_gt::media::MediaGsi
     pub(crate) fn begin_media_context_defaults(
         &mut self,
         now: u64,
-    ) -> Result<Arc<crate::intel_gpu_fence::CompletionFence>, GtError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>, GtError> {
         self.admit_scheduling()?;
         self.parts
             .scheduler
@@ -3003,7 +3040,13 @@ impl<W: MmioWindow, A: BootAllocator> GuCGt<crate::intel_gpu_gt::media::MediaGsi
         &mut self,
         now: u64,
         commands: &[u32],
-    ) -> Result<(u16, Arc<crate::intel_gpu_fence::CompletionFence>), GtError> {
+    ) -> Result<
+        (
+            u16,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        ),
+        GtError,
+    > {
         self.admit_scheduling()?;
         self.parts
             .scheduler
@@ -3022,7 +3065,13 @@ impl<W: MmioWindow, A: BootAllocator> GuCGt<crate::intel_gpu_gt::media::MediaGsi
         &mut self,
         now: u64,
         batch: crate::intel_gpu_exec::ResidentBatch,
-    ) -> Result<(u16, Arc<crate::intel_gpu_fence::CompletionFence>), GtError> {
+    ) -> Result<
+        (
+            u16,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        ),
+        GtError,
+    > {
         self.admit_scheduling()?;
         // SAFETY: forwarded caller contract; the exclusive GT owns CT/reset.
         unsafe {
@@ -3041,7 +3090,13 @@ impl<W: MmioWindow, A: BootAllocator> GuCGt<crate::intel_gpu_gt::media::MediaGsi
         now: u64,
         engine: crate::intel_gpu_engine::Engine,
         words: &[u32],
-    ) -> Result<(u16, Arc<crate::intel_gpu_fence::CompletionFence>), GtError> {
+    ) -> Result<
+        (
+            u16,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        ),
+        GtError,
+    > {
         self.admit_scheduling()?;
         self.parts
             .scheduler

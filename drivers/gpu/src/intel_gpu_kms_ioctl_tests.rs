@@ -141,7 +141,7 @@ impl Backend for Device {
     }
     fn present<'a>(
         &'a mut self,
-        _: Arc<crate::intel_gpu_gem::GemObject>,
+        _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         _: Geometry,
     ) -> FsFuture<'a, FlipStamp> {
         self.presents.fetch_add(1, Ordering::AcqRel);
@@ -1047,12 +1047,14 @@ fn panel_mode() -> ModeState {
         connector_type_id: 1,
         status: crate::drm::card::ConnectorStatus::Connected,
         encoder_id: None,
-        modes: vec![crate::Mode {
+        modes: [crate::Mode {
             width: 64,
             height: 32,
             refresh_hz: 60,
             bpp: 32,
-        }],
+        }]
+        .into_iter()
+        .collect(),
     });
     mode
 }
@@ -1249,7 +1251,7 @@ fn intel_kms_content_protection_round_trip() -> TestResult {
         connector_type_id: 1,
         status: crate::drm::card::ConnectorStatus::Connected,
         encoder_id: None,
-        modes: Vec::new(),
+        modes: narf_lib::tcb_arena::TcbVec::new(),
     });
     card.master_open(7);
     let index = crate::drm_registry::register_drm_card_with_state(Arc::new(HdcpCard), card);

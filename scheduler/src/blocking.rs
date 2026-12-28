@@ -5,7 +5,6 @@
 //! Blocking-I/O wake metadata. Placement and dispatch decisions remain policy
 //! callbacks; this module only publishes the exact scheduler-owned wakee.
 
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{RawWaker, RawWakerVTable, Waker};
 
@@ -62,7 +61,7 @@ pub(crate) fn note_queued(cpu: usize, cell: &crate::WakeCell) {
 /// authority: the gate is closed first and opened again only if a marked slot
 /// is found, so it closes by itself at the first pick after the last such slot
 /// has left, and nothing has to release it.
-pub(crate) fn queued(cpu: usize, queue: &narf_memory::SharedVecDeque<crate::TaskSlot>) -> bool {
+pub(crate) fn queued(cpu: usize, queue: &crate::tcb::ArenaDeque<crate::TaskSlot>) -> bool {
     let Some(gate) = POSSIBLE.get(cpu) else {
         return false;
     };
@@ -104,15 +103,15 @@ pub fn blocking_io_waker(waker: &Waker, expected_task: u64) -> Waker {
     if expected_task != 0 && core::ptr::eq(waker.vtable(), &crate::TASK_VTABLE) {
         let cell = waker.data().cast::<crate::WakeCell>();
         // SAFETY: vtable identity proves the borrowed waker owns a live
-        // WakeCell Arc; its lifetime covers the id/eligibility checks and clone.
+        // WakeCell reference; its lifetime covers the id/eligibility checks and clone.
         let valid = unsafe {
             (*cell).task == expected_task && (*cell).direct_eligible.load(Ordering::Acquire)
         };
         if valid {
             // SAFETY: the original waker pins cell while we acquire the new
             // reference. VTABLE's clone/drop pair owns exactly that reference.
-            unsafe { Arc::increment_strong_count(cell) };
-            // SAFETY: cell is a WakeCell Arc reference owned by this RawWaker.
+            unsafe { crate::WakeRef::increment_strong_count(cell) };
+            // SAFETY: cell is a WakeCell reference owned by this RawWaker.
             return unsafe { Waker::from_raw(RawWaker::new(cell.cast(), &VTABLE)) };
         }
     }
@@ -120,7 +119,7 @@ pub fn blocking_io_waker(waker: &Waker, expected_task: u64) -> Waker {
 }
 
 unsafe fn wake_ref(data: *const ()) {
-    // SAFETY: only our vtable calls this with its live WakeCell Arc reference.
+    // SAFETY: only our vtable calls this with its live WakeCell reference.
     let fresh = unsafe { crate::wake_by_ref_impl(data, None) };
     if !fresh {
         return;
@@ -141,13 +140,13 @@ unsafe fn wake_ref(data: *const ()) {
 
 unsafe fn clone_raw(data: *const ()) -> RawWaker {
     // SAFETY: a live waker owns the reference being cloned; add one for output.
-    unsafe { Arc::increment_strong_count(data.cast::<crate::WakeCell>()) };
+    unsafe { crate::WakeRef::increment_strong_count(data.cast::<crate::WakeCell>()) };
     RawWaker::new(data, &VTABLE)
 }
 
 unsafe fn wake_raw(data: *const ()) {
-    // SAFETY: this call consumes the RawWaker's one owned Arc reference.
-    let cell = unsafe { Arc::from_raw(data.cast::<crate::WakeCell>()) };
+    // SAFETY: this call consumes the RawWaker's one owned reference.
+    let cell = unsafe { crate::WakeRef::from_raw(data.cast::<crate::WakeCell>()) };
     // SAFETY: cell pins the allocation until wake_ref returns.
     unsafe { wake_ref(data) };
     drop(cell);
@@ -177,20 +176,20 @@ mod tests {
         }
         let tagged = blocking_io_waker(&ordinary, id.raw());
         let cloned = tagged.clone();
-        if Arc::strong_count(&cell) != 4 {
-            return TestResult::Fail("blocking waker clone did not own one Arc each");
+        if cell.strong_count() != 4 {
+            return TestResult::Fail("blocking waker clone did not own one reference each");
         }
         drop(tagged);
         cell.flag.store(false, Ordering::Release);
         cloned.wake();
         drop(ordinary);
-        let ok = Arc::strong_count(&cell) == 1
+        let ok = cell.strong_count() == 1
             && cell.flag.load(Ordering::Acquire)
             && cell.blocking_wake.load(Ordering::Acquire)
             && possible(cpu);
         crate::__reset_queues_for_test();
         if !ok {
-            return TestResult::Fail("blocking waker lost wake metadata or leaked its Arc");
+            return TestResult::Fail("blocking waker lost wake metadata or leaked its reference");
         }
         TestResult::Pass
     }

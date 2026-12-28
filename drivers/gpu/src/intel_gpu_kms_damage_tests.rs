@@ -283,7 +283,7 @@ impl Backend for Probe {
     }
     fn present<'a>(
         &'a mut self,
-        _: Arc<crate::intel_gpu_gem::GemObject>,
+        _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         _: Geometry,
     ) -> FsFuture<'a, FlipStamp> {
         self.seen.push(Damage::Full);
@@ -291,7 +291,7 @@ impl Backend for Probe {
     }
     fn present_damaged<'a>(
         &'a mut self,
-        _: Arc<crate::intel_gpu_gem::GemObject>,
+        _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         _: Geometry,
         damage: &'a Damage,
     ) -> FsFuture<'a, FlipStamp> {

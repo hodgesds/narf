@@ -23,10 +23,10 @@
 //! mode.
 
 use alloc::string::String;
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, Invoke};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::AdminCap;
 
@@ -50,7 +50,7 @@ impl core::fmt::Debug for Entry {
     }
 }
 
-static IRQ_TABLE: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
+static IRQ_TABLE: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Errors from the poll-mode API.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

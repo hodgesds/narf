@@ -21,7 +21,7 @@ pub enum LinkLayer {
 
 /// Serializes capture publication with mode/down/removal/namespace changes.
 /// Never held across a driver callback, an await, or ordinary Ethernet RX.
-pub(super) static PUBLISH: SharedRegistryLock<()> = SharedRegistryLock::new(());
+pub(super) static PUBLISH: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 static EPOCH: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn next_epoch() -> Option<u64> {

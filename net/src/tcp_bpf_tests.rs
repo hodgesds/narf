@@ -65,7 +65,7 @@ impl PsockMap for CountMap {
 #[derive(Debug)]
 struct Verdict {
     pick: AtomicBool,
-    redir: SharedRegistryLock<Option<Redirect>>,
+    redir: IrqSafeSpinLock<Option<Redirect>>,
 }
 
 impl PsockProg for Verdict {
@@ -156,7 +156,7 @@ fn verdict_over_tcp() -> Result<(), &'static str> {
     });
     let prog = Arc::new(Verdict {
         pick: AtomicBool::new(true),
-        redir: SharedRegistryLock::new(Some(Redirect {
+        redir: IrqSafeSpinLock::new(Some(Redirect {
             target: cp.clone(),
             ingress: true,
         })),
@@ -306,7 +306,7 @@ fn reset_leaves_map() -> Result<(), &'static str> {
     });
     let prog = Arc::new(Verdict {
         pick: AtomicBool::new(false),
-        redir: SharedRegistryLock::new(None),
+        redir: IrqSafeSpinLock::new(None),
     });
     let progs = PsockProgs {
         stream_verdict: Some(prog),
@@ -504,7 +504,7 @@ fn eof_after_backlog() -> Result<(), &'static str> {
     };
     let prog = Arc::new(Verdict {
         pick: AtomicBool::new(true),
-        redir: SharedRegistryLock::new(Some(redirect.clone())),
+        redir: IrqSafeSpinLock::new(Some(redirect.clone())),
     });
     let judge = PsockProgs {
         skb_verdict: Some(prog.clone()),

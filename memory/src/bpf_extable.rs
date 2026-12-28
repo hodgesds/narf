@@ -58,6 +58,8 @@ extern crate alloc as alloc_crate;
 
 use alloc_crate::vec::Vec;
 
+use narf_lib::tcb_arena::TcbVec;
+
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// One recoverable fault site.
@@ -119,12 +121,12 @@ struct Image {
     /// Opaque owner token, so the owner can drop its own entries without
     /// knowing the text bounds it registered under.
     token: u64,
-    entries: Vec<ExEntry>,
+    entries: TcbVec<ExEntry>,
     abort: Option<AbortRange>,
 }
 
 /// Images, sorted by `base`, non-overlapping.
-static IMAGES: IrqSafeSpinLock<Vec<Image>> = IrqSafeSpinLock::new(Vec::new());
+static IMAGES: IrqSafeSpinLock<TcbVec<Image>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Number of registered images, readable without taking [`IMAGES`].
 ///
@@ -209,7 +211,9 @@ pub fn register_image_with_abort(
             base,
             end,
             token,
-            entries,
+            // Registry-held: move the caller's entries into the TCB
+            // arena so growth/birth domain never keys the table.
+            entries: entries.into_iter().collect(),
             abort,
         },
     );

@@ -25,7 +25,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::bitmap::Bitmap;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
+
+use crate::tcb_map::ArenaString;
 use narf_rcu::{Atomic as RcuAtomic, Owned as RcuOwned, ReadGuard};
 
 use crate::{DirOps, FileOps, FileType, FsError};
@@ -74,7 +77,10 @@ enum DentryTarget {
 /// while the sequence is bumped on both sides of the swap so a reader
 /// sampling across it retries instead of mixing old and new spellings.
 pub struct Dentry {
-    name: RcuAtomic<String>,
+    /// Arena bytes (#5565): the name is read by RCU walkers in
+    /// every domain; only the RCU cell node and the public
+    /// `Arc<Dentry>` itself remain caller-allocated.
+    name: RcuAtomic<ArenaString>,
     parent: Option<Arc<Dentry>>,
     target: DentryTarget,
     sequence: AtomicU64,
@@ -133,7 +139,7 @@ impl Dentry {
 
     fn new_root(directory: Arc<dyn DirOps>, hashed: bool) -> Arc<Self> {
         Arc::new(Self {
-            name: RcuAtomic::new("/".to_string()),
+            name: RcuAtomic::new(ArenaString::copy_from_str("/")),
             parent: None,
             target: DentryTarget::Positive {
                 file: None,
@@ -172,7 +178,7 @@ impl Dentry {
     /// guard's grace period ends, so a concurrent in-place rename can
     /// never make this dangle or tear.
     fn name_under<'g>(&self, guard: &'g ReadGuard<'static>) -> Option<&'g str> {
-        self.name.load(guard).as_ref().map(String::as_str)
+        self.name.load(guard).as_ref().map(ArenaString::as_str)
     }
 
     /// Swap this dentry's name in place (Linux `d_move`'s name half).
@@ -191,7 +197,8 @@ impl Dentry {
     fn rename_name(&self, new_name: &str) {
         self.sequence.fetch_add(1, Ordering::AcqRel);
         let guard = narf_rcu::pin();
-        self.name.store(RcuOwned::new(new_name.to_string()), &guard);
+        self.name
+            .store(RcuOwned::new(ArenaString::copy_from_str(new_name)), &guard);
         self.sequence.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -456,7 +463,9 @@ fn d_path_validate(from: &Dentry, render: &DPathRender) -> bool {
 }
 
 struct DentryBucket {
-    entries: Vec<Arc<Dentry>>,
+    /// Arena-backed (#5565): snapshots are built by walkers/
+    /// mutators in any domain and read locklessly by all.
+    entries: TcbVec<Arc<Dentry>>,
     replace: usize,
     generation: u64,
 }
@@ -470,7 +479,10 @@ struct DentryBucket {
 /// The first owned reference obtained from an RCU lookup takes that same
 /// lock, so it cannot race the final count check and unhash. Cloning an
 /// already owned reference needs no lock: its original already pins it.
-fn select_unused_dentries(entries: &mut Vec<Arc<Dentry>>, replace: &mut usize) -> Vec<Arc<Dentry>> {
+fn select_unused_dentries(
+    entries: &mut TcbVec<Arc<Dentry>>,
+    replace: &mut usize,
+) -> Vec<Arc<Dentry>> {
     let mut unused = Vec::new();
     while entries.len() >= DENTRY_BUCKET_WAYS {
         let start = *replace % entries.len();
@@ -488,8 +500,8 @@ fn select_unused_dentries(entries: &mut Vec<Arc<Dentry>>, replace: &mut usize) -
 
 static DENTRY_BUCKETS: [RcuAtomic<DentryBucket>; DENTRY_BUCKET_COUNT] =
     [const { RcuAtomic::null() }; DENTRY_BUCKET_COUNT];
-static DENTRY_WRITERS: [SharedRegistryLock<()>; DENTRY_BUCKET_COUNT] =
-    [const { SharedRegistryLock::new(()) }; DENTRY_BUCKET_COUNT];
+static DENTRY_WRITERS: [IrqSafeSpinLock<()>; DENTRY_BUCKET_COUNT] =
+    [const { IrqSafeSpinLock::new(()) }; DENTRY_BUCKET_COUNT];
 
 // The bucket sequence closes the lookup-vs-create race when no dentry existed
 // at mutation start. Existing objects also carry their own sequence, as Linux
@@ -688,13 +700,13 @@ pub fn rename_dentry_same_dir(
     };
     let guard = narf_rcu::pin();
 
-    let snapshot = |bucket: usize| -> (Vec<Arc<Dentry>>, usize, u64) {
+    let snapshot = |bucket: usize| -> (TcbVec<Arc<Dentry>>, usize, u64) {
         match DENTRY_BUCKETS[bucket].load(&guard).as_ref() {
             Some(bucket) => (bucket.entries.clone(), bucket.replace, bucket.generation),
-            None => (Vec::new(), 0, 0),
+            None => (TcbVec::new(), 0, 0),
         }
     };
-    let publish = |bucket: usize, entries: Vec<Arc<Dentry>>, replace: usize, generation: u64| {
+    let publish = |bucket: usize, entries: TcbVec<Arc<Dentry>>, replace: usize, generation: u64| {
         DENTRY_BUCKETS[bucket].store(
             RcuOwned::new(DentryBucket {
                 entries,
@@ -861,7 +873,8 @@ fn invalidate_bucket(
         let generation = bucket.generation;
         let replace = bucket.replace;
         let mut changed = false;
-        let mut next = Vec::with_capacity(bucket.entries.len());
+        let mut next = TcbVec::new();
+        next.reserve(bucket.entries.len());
         for dentry in &bucket.entries {
             let matches = name.is_none_or(|name| {
                 dentry
@@ -1089,7 +1102,11 @@ fn cache_with_token(
         let guard = narf_rcu::pin();
         let current = DENTRY_BUCKETS[bucket_index].load(&guard);
         let (mut entries, mut replace, generation) = current.as_ref().map_or_else(
-            || (Vec::with_capacity(DENTRY_BUCKET_WAYS), 0, 0),
+            || {
+                let mut entries = TcbVec::new();
+                entries.reserve(DENTRY_BUCKET_WAYS);
+                (entries, 0, 0)
+            },
             |bucket| (bucket.entries.clone(), bucket.replace, bucket.generation),
         );
 
@@ -1106,7 +1123,7 @@ fn cache_with_token(
             .map(|index| merged_target(&entries[index].target, target.clone()))
             .unwrap_or_else(|| target.clone());
         let dentry = Arc::new(Dentry {
-            name: RcuAtomic::new(name.to_string()),
+            name: RcuAtomic::new(ArenaString::copy_from_str(name)),
             parent: Some(parent.clone()),
             target: merged,
             sequence: AtomicU64::new(1),
@@ -1332,7 +1349,7 @@ pub(crate) fn reference_directory(
     directory: Arc<dyn DirOps>,
 ) -> Arc<Dentry> {
     Arc::new(Dentry {
-        name: RcuAtomic::new(name.to_string()),
+        name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
         target: DentryTarget::Positive {
             file: None,
@@ -1416,7 +1433,7 @@ pub(crate) fn reference_mountpoint_placeholder(
     directory: Arc<dyn DirOps>,
 ) -> Arc<Dentry> {
     Arc::new(Dentry {
-        name: RcuAtomic::new(name.to_string()),
+        name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
         target: DentryTarget::Positive {
             file: None,
@@ -1439,7 +1456,7 @@ pub(crate) fn reference_file(
     file_type: FileType,
 ) -> Arc<Dentry> {
     Arc::new(Dentry {
-        name: RcuAtomic::new(name.to_string()),
+        name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
         target: DentryTarget::Positive {
             file: Some(file),
@@ -1464,7 +1481,7 @@ pub(crate) fn reference_mountpoint_file(
     file_type: FileType,
 ) -> Arc<Dentry> {
     Arc::new(Dentry {
-        name: RcuAtomic::new(name.to_string()),
+        name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
         target: DentryTarget::Positive {
             file: Some(file),
@@ -1955,7 +1972,7 @@ mod tests {
     /// caller was killed — and otherwise answer from a MemFs root.
     struct FaultyDir {
         inner: Arc<dyn DirOps>,
-        fault: SharedRegistryLock<Option<FsError>>,
+        fault: IrqSafeSpinLock<Option<FsError>>,
     }
 
     impl FaultyDir {
@@ -2016,7 +2033,7 @@ mod tests {
         }
         let dir = Arc::new(FaultyDir {
             inner,
-            fault: SharedRegistryLock::new(None),
+            fault: IrqSafeSpinLock::new(None),
         });
         let root = Dentry::root(Arc::clone(&dir) as Arc<dyn DirOps>);
         Ok((dir, root))

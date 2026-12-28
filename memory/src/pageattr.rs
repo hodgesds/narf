@@ -59,11 +59,11 @@
 //! allocator → `RAM_TYPES`. A user leaf build may take `RAM_TYPES` under a
 //! page-table root lock; nothing here takes a root lock.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::frame::PhysFrame;
 use crate::memtype::MemoryType;
@@ -93,8 +93,16 @@ pub(crate) static CPA_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// Page frame number → recorded type of every retyped RAM page (Linux
 /// `set_page_memtype`). Absent means write-back.
-static RAM_TYPES: IrqSafeSpinLock<BTreeMap<u64, MemoryType>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// Sorted by PFN so lookup stays a binary search; inserts shift
+/// (retype is a bulk, cold path).
+static RAM_TYPES: IrqSafeSpinLock<TcbVec<(u64, MemoryType)>> = IrqSafeSpinLock::new(TcbVec::new());
+
+fn ram_type_of(types: &[(u64, MemoryType)], pfn: u64) -> Option<MemoryType> {
+    types
+        .binary_search_by_key(&pfn, |&(p, _)| p)
+        .ok()
+        .map(|at| types[at].1)
+}
 /// Entries in [`RAM_TYPES`]; zero keeps [`ram_memory_type`] lock-free on
 /// machines with no retyped page.
 static RETYPED: AtomicUsize = AtomicUsize::new(0);
@@ -105,7 +113,92 @@ static LEAKED: AtomicU64 = AtomicU64::new(0);
 /// [`set_pages_protection_key`] tagged. Absent means key 0 (FRAME)
 /// or a leaf keyed by its own allocator (module text, domain
 /// stacks), which this registry does not own.
-static KEYED: IrqSafeSpinLock<BTreeMap<u64, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+///
+/// Fixed static open-addressed table, not a heap map: keying a
+/// TCB-arena chunk can happen inside a driver domain, and a
+/// `BTreeMap` node allocated there would key this registry to
+/// that domain (and recurse into the arena lock if it grew from
+/// the arena). Registration therefore allocates nothing, whoever
+/// registers — the PT-registry shape. Entries pack
+/// `((pfn + 1) << 8) | key`; 0 is empty, 1 a tombstone. The bound
+/// is the stated overflow: past 3/4 full, tagging refuses with
+/// `Busy` and the arena falls back (flagged) to the global heap
+/// rather than keying pages it cannot record.
+const KEYED_LEN: usize = 131_072;
+const KEYED_TOMBSTONE: u64 = 1;
+#[repr(align(4096))]
+struct KeyedTable([core::sync::atomic::AtomicU64; KEYED_LEN]);
+static KEYED: KeyedTable = {
+    const Z: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    KeyedTable([Z; KEYED_LEN])
+};
+/// Serialises KEYED probes/inserts (the table itself is atomic
+/// only so its range can be TCB-tagged like the PT registry).
+static KEYED_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+
+fn keyed_start(pfn: u64) -> usize {
+    (pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (KEYED_LEN - 1)
+}
+
+/// Recorded key for `pfn`. Caller holds `KEYED_LOCK` (or accepts
+/// a racy snapshot, as `protection_key_of_page` does not).
+fn keyed_get(pfn: u64) -> Option<u8> {
+    let want = (pfn + 1) << 8;
+    let mut at = keyed_start(pfn);
+    for _ in 0..KEYED_LEN {
+        let entry = KEYED.0[at].load(Ordering::Acquire);
+        if entry == 0 {
+            return None;
+        }
+        if entry & !0xFF == want {
+            return Some(entry as u8);
+        }
+        at = (at + 1) & (KEYED_LEN - 1);
+    }
+    None
+}
+
+/// Insert `(pfn, key)`; false when the table is past its load
+/// bound. Caller holds `KEYED_LOCK` and has checked absence.
+fn keyed_insert(pfn: u64, key: u8) -> bool {
+    if KEYED_COUNT.load(Ordering::Acquire) >= KEYED_LEN * 3 / 4 {
+        return false;
+    }
+    let mut at = keyed_start(pfn);
+    for _ in 0..KEYED_LEN {
+        let entry = KEYED.0[at].load(Ordering::Acquire);
+        if entry == 0 || entry == KEYED_TOMBSTONE {
+            KEYED.0[at].store(((pfn + 1) << 8) | u64::from(key), Ordering::Release);
+            return true;
+        }
+        at = (at + 1) & (KEYED_LEN - 1);
+    }
+    false
+}
+
+fn keyed_remove(pfn: u64) {
+    let want = (pfn + 1) << 8;
+    let mut at = keyed_start(pfn);
+    for _ in 0..KEYED_LEN {
+        let entry = KEYED.0[at].load(Ordering::Acquire);
+        if entry == 0 {
+            return;
+        }
+        if entry & !0xFF == want {
+            KEYED.0[at].store(KEYED_TOMBSTONE, Ordering::Release);
+            return;
+        }
+        at = (at + 1) & (KEYED_LEN - 1);
+    }
+}
+
+/// KEYED table range for FRAME_TCB tagging.
+pub fn keyed_registry_range() -> (u64, u64) {
+    (
+        core::ptr::addr_of!(KEYED) as u64,
+        core::mem::size_of_val(&KEYED) as u64,
+    )
+}
 /// Entries in [`KEYED`]; zero keeps [`protection_key_of_page`]
 /// lock-free before any tagging.
 static KEYED_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -122,7 +215,7 @@ pub fn ram_memory_type(phys: PhysAddr) -> Option<MemoryType> {
     if RETYPED.load(Ordering::Acquire) == 0 {
         return None;
     }
-    RAM_TYPES.lock().get(&(phys.raw() >> 12)).copied()
+    ram_type_of(&RAM_TYPES.lock(), phys.raw() >> 12)
 }
 
 /// Pages currently retyped.
@@ -154,8 +247,11 @@ fn kernel_root() -> Result<PhysAddr, PageAttrError> {
 }
 
 /// Page frame numbers of `pages`, or `Busy` if one repeats.
-fn distinct_pfns(pages: &[PhysFrame]) -> Result<Vec<u64>, PageAttrError> {
-    let mut pfns: Vec<u64> = pages
+fn distinct_pfns(pages: &[PhysFrame]) -> Result<narf_lib::tcb_arena::TcbVec<u64>, PageAttrError> {
+    // TcbVec, not Vec: tagging can run inside a domain (arena
+    // chunk growth), and a transient buffer grown there would
+    // key itself to that domain for FRAME to fault on.
+    let mut pfns: narf_lib::tcb_arena::TcbVec<u64> = pages
         .iter()
         .map(|page| page.start_address().raw() >> 12)
         .collect();
@@ -177,11 +273,12 @@ fn reserve(pages: &[PhysFrame], memory_type: MemoryType) -> Result<(), PageAttrE
     }
     let pfns = distinct_pfns(pages)?;
     let mut types = RAM_TYPES.lock();
-    if pfns.iter().any(|pfn| types.contains_key(pfn)) {
+    if pfns.iter().any(|pfn| ram_type_of(&types, *pfn).is_some()) {
         return Err(PageAttrError::Busy);
     }
     for pfn in pfns {
-        types.insert(pfn, memory_type);
+        let at = types.partition_point(|&(p, _)| p < pfn);
+        types.insert(at, (pfn, memory_type));
     }
     RETYPED.fetch_add(pages.len(), Ordering::AcqRel);
     Ok(())
@@ -191,7 +288,10 @@ fn reserve(pages: &[PhysFrame], memory_type: MemoryType) -> Result<(), PageAttrE
 fn unreserve(pages: &[PhysFrame]) {
     let mut types = RAM_TYPES.lock();
     for page in pages {
-        types.remove(&(page.start_address().raw() >> 12));
+        let pfn = page.start_address().raw() >> 12;
+        if let Ok(at) = types.binary_search_by_key(&pfn, |&(p, _)| p) {
+            types.remove(at);
+        }
     }
     RETYPED.fetch_sub(pages.len(), Ordering::AcqRel);
 }
@@ -246,7 +346,7 @@ pub unsafe fn set_pages_wb(pages: &[PhysFrame]) -> Result<(), PageAttrError> {
     let pfns = distinct_pfns(pages)?;
     if !{
         let types = RAM_TYPES.lock();
-        pfns.iter().all(|pfn| types.contains_key(pfn))
+        pfns.iter().all(|pfn| ram_type_of(&types, *pfn).is_some())
     } {
         return Err(PageAttrError::Busy);
     }
@@ -267,7 +367,8 @@ pub fn protection_key_of_page(phys: PhysAddr) -> Option<u8> {
     if KEYED_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    KEYED.lock().get(&(phys.raw() >> 12)).copied()
+    let _guard = KEYED_LOCK.lock();
+    keyed_get(phys.raw() >> 12)
 }
 
 /// Pages currently key-tagged through this module.
@@ -310,12 +411,18 @@ pub unsafe fn set_pages_protection_key(pages: &[PhysFrame], key: u8) -> Result<(
     }
     let pfns = distinct_pfns(pages)?;
     {
-        let keyed = KEYED.lock();
+        let _guard = KEYED_LOCK.lock();
         let types = RAM_TYPES.lock();
         if pfns
             .iter()
-            .any(|pfn| keyed.contains_key(pfn) || types.contains_key(pfn))
+            .any(|pfn| keyed_get(*pfn).is_some() || ram_type_of(&types, *pfn).is_some())
         {
+            return Err(PageAttrError::Busy);
+        }
+        // Refuse up front what the static registry cannot
+        // record: keying pages without a record would let them
+        // be reused under a key nobody recorded.
+        if KEYED_COUNT.load(Ordering::Acquire) + pfns.len() > KEYED_LEN * 3 / 4 {
             return Err(PageAttrError::Busy);
         }
     }
@@ -342,11 +449,14 @@ pub unsafe fn set_pages_protection_key(pages: &[PhysFrame], key: u8) -> Result<(
 }
 
 fn record_keyed(pfns: &[u64], key: u8) {
-    let mut keyed = KEYED.lock();
+    let _guard = KEYED_LOCK.lock();
+    let mut recorded = 0;
     for pfn in pfns {
-        keyed.insert(*pfn, key);
+        if keyed_insert(*pfn, key) {
+            recorded += 1;
+        }
     }
-    KEYED_COUNT.fetch_add(pfns.len(), Ordering::AcqRel);
+    KEYED_COUNT.fetch_add(recorded, Ordering::AcqRel);
 }
 
 /// Remove the protection-key tagging of `pages`, restoring key 0
@@ -360,8 +470,8 @@ pub unsafe fn clear_pages_protection_key(pages: &[PhysFrame]) -> Result<(), Page
     let root = kernel_root()?;
     let pfns = distinct_pfns(pages)?;
     if !{
-        let keyed = KEYED.lock();
-        pfns.iter().all(|pfn| keyed.contains_key(pfn))
+        let _guard = KEYED_LOCK.lock();
+        pfns.iter().all(|pfn| keyed_get(*pfn).is_some())
     } {
         return Err(PageAttrError::Busy);
     }
@@ -372,9 +482,9 @@ pub unsafe fn clear_pages_protection_key(pages: &[PhysFrame]) -> Result<(), Page
     };
     #[cfg(not(target_arch = "x86_64"))]
     let _ = root;
-    let mut keyed = KEYED.lock();
+    let _guard = KEYED_LOCK.lock();
     for pfn in &pfns {
-        keyed.remove(pfn);
+        keyed_remove(*pfn);
     }
     KEYED_COUNT.fetch_sub(pfns.len(), Ordering::AcqRel);
     Ok(())
@@ -406,7 +516,7 @@ pub unsafe fn set_va_range_protection_key(
     }
     let first = va & !0xFFF;
     let last = va.checked_add(len - 1).ok_or(PageAttrError::Unsupported)? & !0xFFF;
-    let mut pages = Vec::new();
+    let mut pages = narf_lib::tcb_arena::TcbVec::new();
     let mut page_va = first;
     loop {
         // SAFETY: read-only walk of the live kernel root.

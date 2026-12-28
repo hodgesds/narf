@@ -26,7 +26,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::acpi_scan::{AcpiDevice, BusType, ACPI_DT_NAMESPACE_HID, ACPI_VIDEO_HID};
 use crate::resource::ResourceItem;
@@ -261,9 +261,13 @@ pub enum SerialBusKind {
     Uart,
 }
 
-pub(crate) type Marks = Vec<(String, SerialBusKind)>;
+/// Arena-backed: devices are marked enumerated from bus-core
+/// probe in driver domains and checked from others.
+pub(crate) type Marks =
+    narf_lib::tcb_arena::TcbVec<(narf_lib::tcb_arena::TcbString, SerialBusKind)>;
 
-static ENUMERATED: SharedRegistryLock<Marks> = SharedRegistryLock::new(Vec::new());
+static ENUMERATED: IrqSafeSpinLock<Marks> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Test-only: replace the marks, returning the old ones.
 #[cfg(feature = "kernel-test")]
@@ -276,10 +280,10 @@ pub(crate) fn __swap_marks_for_test(marks: Marks) -> Marks {
 /// (`acpi_device_enumerated`).
 pub fn set_enumerated(handle: &str, bus: SerialBusKind) -> bool {
     let mut marks = ENUMERATED.lock();
-    if marks.iter().any(|(h, _)| h == handle) {
+    if marks.iter().any(|(h, _)| h.as_str() == handle) {
         return false;
     }
-    marks.push((String::from(handle), bus));
+    marks.push((narf_lib::tcb_arena::TcbString::copy_from_str(handle), bus));
     true
 }
 
@@ -288,7 +292,7 @@ pub fn enumerated(handle: &str) -> Option<SerialBusKind> {
     ENUMERATED
         .lock()
         .iter()
-        .find(|(h, _)| h == handle)
+        .find(|(h, _)| h.as_str() == handle)
         .map(|(_, bus)| *bus)
 }
 
@@ -296,7 +300,7 @@ pub fn enumerated(handle: &str) -> Option<SerialBusKind> {
 pub fn clear_enumerated(handle: &str, bus: SerialBusKind) {
     ENUMERATED
         .lock()
-        .retain(|(h, b)| !(h == handle && *b == bus));
+        .retain(|(h, b)| !(h.as_str() == handle && *b == bus));
 }
 
 #[cfg(feature = "kernel-test")]

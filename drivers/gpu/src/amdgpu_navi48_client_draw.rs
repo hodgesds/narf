@@ -4,7 +4,7 @@
 
 //! Actual GFX12 NGG/PS rectangle through native client jobs and distinct roots.
 //! Uncertain jobs keep every code, data, geometry-ring and page-table owner.
-use super::{Arc, OWNER, READ_GENERATION, SHADER_PROOF, SUBMITTER};
+use super::{OWNER, READ_GENERATION, SHADER_PROOF, SUBMITTER};
 use crate::amdgpu_cs::{Ib, Submission, Submitter};
 use crate::amdgpu_gfx12_draw::{self as draw, Fixture, Inputs};
 use crate::amdgpu_navi48_interrupts::{NativeObserver, Observer, Source};
@@ -31,10 +31,10 @@ struct Client {
     _gem: gem::GemState,
     _contexts: amdgpu_ctx::CtxState,
     vm: vm::VmState,
-    objects: [Arc<gem::GemObject>; 2],
-    placements: [Arc<gem::GemPlacement>; 2],
+    objects: [narf_lib::tcb_arena::TcbArc<gem::GemObject>; 2],
+    placements: [narf_lib::tcb_arena::TcbArc<gem::GemPlacement>; 2],
     context: u32,
-    health: Arc<amdgpu_ctx::Health>,
+    health: narf_lib::tcb_arena::TcbArc<amdgpu_ctx::Health>,
 }
 impl Client {
     fn load(&self, offset: u64) -> Option<u64> {
@@ -109,8 +109,8 @@ fn prepare(card: u32, gate: &gem::PlacementGuard, inputs: Inputs) -> Result<Owne
         || a.vm.pasid().is_none()
         || b.vm.pasid().is_none()
         || a.vm.pasid() == b.vm.pasid()
-        || Arc::ptr_eq(&a.objects[0], &b.objects[0])
-        || Arc::ptr_eq(&a.objects[1], &b.objects[1])
+        || narf_lib::tcb_arena::TcbArc::ptr_eq(&a.objects[0], &b.objects[0])
+        || narf_lib::tcb_arena::TcbArc::ptr_eq(&a.objects[1], &b.objects[1])
     {
         return Err(FsError::InvalidData);
     }

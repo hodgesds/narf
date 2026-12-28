@@ -162,8 +162,8 @@ kernel_test_in!(
 
 #[derive(Debug)]
 struct IdentityTarget {
-    events: Arc<narf_lib::sync::SharedRegistryLock<Vec<crate::iface::OpenStopEvent>>>,
-    previous: Arc<narf_lib::sync::SharedRegistryLock<Option<crate::native_emission::Lifetime>>>,
+    events: Arc<narf_lib::sync::IrqSafeSpinLock<Vec<crate::iface::OpenStopEvent>>>,
+    previous: Arc<narf_lib::sync::IrqSafeSpinLock<Option<crate::native_emission::Lifetime>>>,
     down_was_closed: Arc<AtomicBool>,
 }
 impl crate::iface::OpenStopTarget for IdentityTarget {
@@ -186,8 +186,8 @@ impl crate::iface::OpenStopTarget for IdentityTarget {
 }
 fn event_native_identity() -> Result<(), &'static str> {
     let f = Fixture::new(true)?;
-    let events = Arc::new(narf_lib::sync::SharedRegistryLock::new(Vec::new()));
-    let previous = Arc::new(narf_lib::sync::SharedRegistryLock::new(None));
+    let events = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(Vec::new()));
+    let previous = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(None));
     let down = Arc::new(AtomicBool::new(false));
     let registration =
         crate::iface::lookup(&f.name).ok_or("original event identity registration")?;

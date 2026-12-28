@@ -38,12 +38,13 @@
 //! messages and pushes pending output (Linux's `strparser` data-ready
 //! and the `write_space` work).
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::state::{XfrmState, EAGAIN, EINVAL, EMSGSIZE, ENOBUFS, ENOENT, EOPNOTSUPP};
 use super::uapi::*;
@@ -84,15 +85,15 @@ struct Ctx {
     net_ns_id: u64,
     tcb: u32,
     family: u16,
-    rx: SharedRegistryLock<Rx>,
+    rx: IrqSafeSpinLock<Rx>,
     /// `ctx->partial`: the rest of a message TCP has not taken yet. Taken
     /// with `try_lock` from the output path (`tx_running`).
-    tx: SharedRegistryLock<Vec<u8>>,
+    tx: IrqSafeSpinLock<Vec<u8>>,
     /// `ctx->out_queue`.
-    out_queue: SharedRegistryLock<VecDeque<Vec<u8>>>,
+    out_queue: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
 }
 
-static CTXS: SharedRegistryLock<BTreeMap<u32, Arc<Ctx>>> = SharedRegistryLock::new(BTreeMap::new());
+static CTXS: IrqSafeSpinLock<TcbMap<u32, Arc<Ctx>>> = IrqSafeSpinLock::new(TcbMap::new());
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether any connection is attached (one load on the TCP receive path).
@@ -127,9 +128,9 @@ pub fn attach(net_ns_id: u64, tcb: u32) -> Result<(), i32> {
         net_ns_id,
         tcb,
         family,
-        rx: SharedRegistryLock::new(Rx::default()),
-        tx: SharedRegistryLock::new(Vec::new()),
-        out_queue: SharedRegistryLock::new(VecDeque::new()),
+        rx: IrqSafeSpinLock::new(Rx::default()),
+        tx: IrqSafeSpinLock::new(Vec::new()),
+        out_queue: IrqSafeSpinLock::new(VecDeque::new()),
     });
     {
         let mut m = CTXS.lock();

@@ -177,7 +177,7 @@ pub fn fixed_mode_card(fb: GenericFb) -> Card {
     card.native.push(NativeOutput {
         connector: CONNECTOR_ID,
         edid: None,
-        timings: alloc::vec![fixed_timing(&fb)],
+        timings: alloc::vec![fixed_timing(&fb)].into(),
         broadcast_rgb: None,
         vrr_capable: None,
         colorspace: None,

@@ -14,9 +14,9 @@ use crate::intel_gpu_scanout::{
 use alloc::boxed::Box;
 use narf_filesystem::FsFuture;
 
-type ModeState = Arc<narf_lib::sync::SharedRegistryLock<Card>>;
-type Events = Arc<narf_lib::sync::SharedRegistryLock<crate::drm::card::DrmEventQueue>>;
-type OutFences = narf_lib::sync::SharedRegistryLock<Vec<(u64, u64)>>;
+type ModeState = narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<Card>>;
+type Events = Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>;
+type OutFences = narf_lib::sync::IrqSafeSpinLock<Vec<(u64, u64)>>;
 const EVENT: u32 = 1;
 const TEST_ONLY: u32 = 0x100;
 const NONBLOCK: u32 = 0x200;
@@ -53,7 +53,11 @@ enum Request {
     /// DRM_IOCTL_MODE_DIRTYFB: the framebuffer and its damage
     /// (`drm_atomic_helper_dirtyfb`).
     Dirty(u32, crate::drm::fb_cmd::Damage),
-    Cursor(Vec<u8>, Option<Arc<crate::intel_gpu_gem::GemObject>>, bool),
+    Cursor(
+        Vec<u8>,
+        Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>>,
+        bool,
+    ),
     LegacyGamma {
         crtc: u32,
         store: Vec<u16>,
@@ -294,7 +298,7 @@ enum Action {
     },
     Cursor {
         bytes: Vec<u8>,
-        object: Option<Arc<crate::intel_gpu_gem::GemObject>>,
+        object: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>>,
         hardware: bool,
         timing: crate::intel_gpu_dsb::Timing,
     },
@@ -1264,7 +1268,8 @@ impl Plan {
                 return false;
             }
             match (&current.intel, &fb.intel) {
-                (Some(a), Some(b)) if Arc::ptr_eq(&a.object, &b.object) => {}
+                (Some(a), Some(b)) if narf_lib::tcb_arena::TcbArc::ptr_eq(&a.object, &b.object) => {
+                }
                 (None, None) => {}
                 _ => return false,
             }
@@ -1286,14 +1291,14 @@ trait Backend {
     fn check(&self, g: Geometry) -> Result<(), FsError>;
     fn present<'a>(
         &'a mut self,
-        o: Arc<crate::intel_gpu_gem::GemObject>,
+        o: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         g: Geometry,
     ) -> FsFuture<'a, FlipStamp>;
     /// [`Backend::present`] carrying the commit's primary-plane damage.
     /// Backends without selective update present the whole plane.
     fn present_damaged<'a>(
         &'a mut self,
-        o: Arc<crate::intel_gpu_gem::GemObject>,
+        o: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         g: Geometry,
         _damage: &'a crate::drm::fb_cmd::Damage,
     ) -> FsFuture<'a, FlipStamp> {
@@ -1315,7 +1320,7 @@ trait Backend {
     }
     fn present_color(
         &mut self,
-        _object: Arc<crate::intel_gpu_gem::GemObject>,
+        _object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         _geometry: Geometry,
         _view: View,
         _coefficients: Option<[u64; 9]>,
@@ -1326,7 +1331,7 @@ trait Backend {
     }
     fn cursor(
         &mut self,
-        _object: Option<Arc<crate::intel_gpu_gem::GemObject>>,
+        _object: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>>,
         _replace: bool,
         _position: Option<(i32, i32)>,
         _timing: crate::intel_gpu_dsb::Timing,
@@ -1400,14 +1405,14 @@ impl<M: crate::intel_gpu_kms::Platform> Backend for crate::intel_gpu_kms::Guard<
     }
     fn present<'a>(
         &'a mut self,
-        o: Arc<crate::intel_gpu_gem::GemObject>,
+        o: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         g: Geometry,
     ) -> FsFuture<'a, FlipStamp> {
         alloc::boxed::Box::pin(self.present(o, g))
     }
     fn present_damaged<'a>(
         &'a mut self,
-        o: Arc<crate::intel_gpu_gem::GemObject>,
+        o: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         g: Geometry,
         damage: &'a crate::drm::fb_cmd::Damage,
     ) -> FsFuture<'a, FlipStamp> {
@@ -1433,7 +1438,7 @@ impl<M: crate::intel_gpu_kms::Platform> Backend for crate::intel_gpu_kms::Guard<
     }
     fn present_color(
         &mut self,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         geometry: Geometry,
         view: View,
         coefficients: Option<[u64; 9]>,
@@ -1444,7 +1449,7 @@ impl<M: crate::intel_gpu_kms::Platform> Backend for crate::intel_gpu_kms::Guard<
     }
     fn cursor(
         &mut self,
-        object: Option<Arc<crate::intel_gpu_gem::GemObject>>,
+        object: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>>,
         replace: bool,
         position: Option<(i32, i32)>,
         timing: crate::intel_gpu_dsb::Timing,
@@ -2047,7 +2052,7 @@ async fn execute_plan<B: Backend>(
                 color.gamma_lut = plan.next_gamma;
                 color.degamma_lut = plan.next_degamma;
                 if let Some(store) = &plan.legacy_store {
-                    color.gamma_store = store.clone();
+                    color.gamma_store = store.clone().into();
                 }
             }
             card.collect_blobs();
@@ -2095,8 +2100,10 @@ fn protected(fb: &Framebuffer) -> bool {
 
 /// The registry index of the card whose state is `mode`.
 fn card_index_of(mode: &ModeState) -> Option<u32> {
-    (0..crate::drm_registry::count() as u32)
-        .find(|&i| crate::drm_registry::mode_state(i).is_some_and(|m| Arc::ptr_eq(&m, mode)))
+    (0..crate::drm_registry::count() as u32).find(|&i| {
+        crate::drm_registry::mode_state(i)
+            .is_some_and(|m| narf_lib::tcb_arena::TcbArc::ptr_eq(&m, mode))
+    })
 }
 
 fn plan_dependencies(
@@ -2127,7 +2134,9 @@ fn plan_dependencies(
     }
 }
 
-fn direct_object(frame: &Framebuffer) -> Result<Arc<crate::intel_gpu_gem::GemObject>, FsError> {
+fn direct_object(
+    frame: &Framebuffer,
+) -> Result<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>, FsError> {
     frame
         .intel
         .as_ref()
@@ -2148,7 +2157,8 @@ fn legacy_gamma_store(mode: &ModeState, crtc: u32, size: usize) -> Result<Vec<u1
         .crtc_color(crtc)
         .expect("validated color")
         .gamma_store
-        .clone())
+        .clone()
+        .into())
 }
 
 fn get_legacy_gamma(

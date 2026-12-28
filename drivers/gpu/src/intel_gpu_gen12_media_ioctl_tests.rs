@@ -33,7 +33,10 @@ fn submit(
     mailbox: &Mailbox,
     gt: &mut GuCGt<Window, Arena>,
     (queue, now): (u32, u64),
-) -> (Arc<UserContext>, Arc<CompletionFence>) {
+) -> (
+    narf_lib::tcb_arena::TcbArc<UserContext>,
+    narf_lib::tcb_arena::TcbArc<CompletionFence>,
+) {
     exec_wire(user, queue, true, &[sync(2, 0x2345_0000_0090, now, true)]);
     let mut call = core::pin::pin!(file.dispatch_user(info, xe::EXEC, 64, user));
     assert!(call

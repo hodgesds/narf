@@ -126,12 +126,7 @@ pub(crate) fn sys_clone3(ctx: &mut dyn TrapContext) {
             ca.stack_size
         ));
     }
-    do_clone3(
-        ctx,
-        ca,
-        false,
-        &requested_tids[..ca.set_tid_size as usize],
-    );
+    do_clone3(ctx, ca, false, &requested_tids[..ca.set_tid_size as usize]);
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

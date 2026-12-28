@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::sys::{register_sysctl, SysctlEntry};
 use super::{register_proc, slice_read, ProcDynFile, ProcFile};
@@ -37,7 +37,7 @@ pub trait KeyTables: Sync {
     fn uncharge(&self, uid: u32, bytes: usize);
 }
 
-static TABLES: SharedRegistryLock<Option<&'static dyn KeyTables>> = SharedRegistryLock::new(None);
+static TABLES: IrqSafeSpinLock<Option<&'static dyn KeyTables>> = IrqSafeSpinLock::new(None);
 
 /// Install the key service's tables. The last one wins.
 pub fn install_key_tables(tables: &'static dyn KeyTables) {
@@ -116,7 +116,7 @@ impl ProcFile for Table {
         Ok(self.for_caller().map(|table| {
             let file = Arc::new(OpenTable {
                 table,
-                contents: SharedRegistryLock::new(None),
+                contents: IrqSafeSpinLock::new(None),
             });
             Arc::new(ProcDynFile { file, ino }) as Arc<dyn FileOps>
         }))
@@ -128,7 +128,7 @@ impl ProcFile for Table {
 #[derive(Debug)]
 struct OpenTable {
     table: Arc<dyn ProcFile>,
-    contents: SharedRegistryLock<Option<Arc<[u8]>>>,
+    contents: IrqSafeSpinLock<Option<Arc<[u8]>>>,
 }
 
 impl ProcFile for OpenTable {

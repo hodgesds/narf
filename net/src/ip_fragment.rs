@@ -46,12 +46,12 @@
 //! The non-fragment fast path is [`is_fragment`]: one branch on the
 //! flags/offset word, no lock, no allocation.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pkt::ip_checksum;
 
@@ -313,7 +313,7 @@ pub struct ReasmStats {
 /// Per-namespace `struct fqdir`.
 #[derive(Debug)]
 struct Fqdir {
-    queues: BTreeMap<FragKey, Queue>,
+    queues: TcbMap<FragKey, Queue>,
     mem: usize,
     high_thresh: usize,
     stats: ReasmStats,
@@ -322,7 +322,7 @@ struct Fqdir {
 impl Fqdir {
     fn new() -> Self {
         Self {
-            queues: BTreeMap::new(),
+            queues: TcbMap::new(),
             mem: 0,
             high_thresh: IPFRAG_HIGH_THRESH,
             stats: ReasmStats::default(),
@@ -338,7 +338,7 @@ impl Fqdir {
     }
 }
 
-static FQDIRS: SharedRegistryLock<BTreeMap<u64, Fqdir>> = SharedRegistryLock::new(BTreeMap::new());
+static FQDIRS: IrqSafeSpinLock<TcbMap<u64, Fqdir>> = IrqSafeSpinLock::new(TcbMap::new());
 /// Live queues across all namespaces (diagnostic).
 static QUEUE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -567,7 +567,7 @@ fn defrag(
         dir.stats.fails += 1;
         return None;
     }
-    if let alloc::collections::btree_map::Entry::Vacant(slot) = dir.queues.entry(key) {
+    if let crate::tcb_map::Entry::Vacant(slot) = dir.queues.entry(key) {
         // `inet_frag_alloc` charges the queue itself (`f->qsize`).
         let qsize = core::mem::size_of::<Queue>();
         slot.insert(Queue {

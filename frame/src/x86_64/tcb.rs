@@ -37,6 +37,11 @@
 //!   AP, leaves/clears the verification so the gate fails
 //!   closed instead of trusting a prerequisite record.
 //!
+//! Dynamic structures (cap-table slots, registries) are not
+//! static ranges: they allocate from the TCB arena
+//! (`memory/src/tcb_arena.rs`, installed below), whose chunks
+//! are keyed before publication and never freed back.
+//!
 //! Each AP GS block lives on a dedicated page allocated at
 //! bring-up and is tagged by [`tag_ap_block`] once that AP's
 //! APIC is live; if the dedicated page could not be allocated
@@ -137,6 +142,15 @@ pub fn tag_bsp_trap_tables() {
     // exist either way. Every scope entered before this runs on a
     // FRAME boot/executor stack, which needs no union.
     narf_arch::x86_64::pks::set_stack_domain_hook(stack_domain_of);
+    // Dynamic TCB arena: cap-table slot buffers and registry
+    // storage carved from dedicated pages, keyed FRAME_TCB
+    // when confinement reclaims key 15. Installed either way —
+    // with confinement off the pages stay FRAME-keyed but are
+    // still never keyed to a registering domain. Installed
+    // here, after the MMU handoff, so chunk keying can walk
+    // the kernel root; earlier TcbVec buffers are flagged
+    // global-heap fallbacks that migrate in on growth.
+    narf_memory::tcb_arena::install(frame_confinement_on());
     if !frame_confinement_on() {
         return;
     }

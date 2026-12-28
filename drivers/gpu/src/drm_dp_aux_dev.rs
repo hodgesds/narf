@@ -59,7 +59,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::drm_dp_helper::{DpAux, DP_AUX_MAX_PAYLOAD_BYTES, E2BIG};
 
@@ -89,7 +89,7 @@ pub struct AuxDev {
     aux: Arc<DpAux>,
     /// Cleared by `drm_dp_aux_unregister_devnode`.
     live: AtomicBool,
-    meta: SharedRegistryLock<NodeMeta>,
+    meta: IrqSafeSpinLock<NodeMeta>,
 }
 
 impl AuxDev {
@@ -125,7 +125,8 @@ struct Published {
     base: Arc<Kobject>,
 }
 
-static PUBLISHED: SharedRegistryLock<Vec<Published>> = SharedRegistryLock::new(Vec::new());
+static PUBLISHED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Published>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn sys_child(path: &[&str]) -> Arc<Kobject> {
     let mut k = get_root();
@@ -187,7 +188,7 @@ pub fn register_devnode(aux: &Arc<DpAux>, parent: Option<&str>) -> Option<u32> {
             index,
             aux: aux.clone(),
             live: AtomicBool::new(true),
-            meta: SharedRegistryLock::new(NodeMeta {
+            meta: IrqSafeSpinLock::new(NodeMeta {
                 uid: 0,
                 gid: 0,
                 perms: 0o600,

@@ -141,8 +141,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::mutex::SharedMutex;
-use narf_lib::sync::{IrqsEnabled, SharedRegistryLock, SpinLock, SpinLockGuard};
+use narf_lib::mutex::Mutex;
+use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock, SpinLockGuard};
 use narf_virt::abi::{
     get_u32, get_u64, Errno, KvmResult, KVM_CHECK_EXTENSION as KVM_CHECK_EXTENSION_IOCTL,
     KVM_CREATE_VCPU as KVM_CREATE_VCPU_IOCTL, KVM_MEM_GUEST_MEMFD, KVM_MEM_LOG_DIRTY_PAGES,
@@ -626,7 +626,7 @@ fn lock_vm(handle: &VmHandle) -> SpinLockGuard<'_, Vm, IrqsEnabled> {
 /// so unlike the VMs it cannot be split per-VM. The `Arc`
 /// lets a dispatch clone the handle under the brief registry
 /// lock and take the bridge lock only inside the per-VM lock.
-type BridgeHandle = Arc<SharedRegistryLock<KvmBridge>>;
+type BridgeHandle = Arc<IrqSafeSpinLock<KvmBridge>>;
 
 /// The VM registry: the only state the global lock protects.
 /// It maps ids to per-VM handles, allocates ids (never
@@ -647,7 +647,7 @@ type BridgeHandle = Arc<SharedRegistryLock<KvmBridge>>;
 /// global surface: registry + bridge + enable.
 #[derive(Debug)]
 struct KvmRegistry {
-    vms: Vec<(u32, VmHandle)>,
+    vms: narf_lib::tcb_arena::TcbVec<(u32, VmHandle)>,
     next_vm_id: u32,
     bridge: BridgeHandle,
 }
@@ -655,9 +655,9 @@ struct KvmRegistry {
 impl Default for KvmRegistry {
     fn default() -> Self {
         Self {
-            vms: Vec::new(),
+            vms: narf_lib::tcb_arena::TcbVec::new(),
             next_vm_id: 0,
-            bridge: Arc::new(SharedRegistryLock::new(KvmBridge::default())),
+            bridge: Arc::new(IrqSafeSpinLock::new(KvmBridge::default())),
         }
     }
 }
@@ -699,10 +699,10 @@ impl KvmRegistry {
 /// The one registry behind the node. Lazily constructed on
 /// first use (lazy-use rule: nothing allocates at boot or at
 /// node registration).
-static KVM_REGISTRY: SharedRegistryLock<Option<KvmRegistry>> = SharedRegistryLock::new(None);
+static KVM_REGISTRY: IrqSafeSpinLock<Option<KvmRegistry>> = IrqSafeSpinLock::new(None);
 
 fn with_registry<R>(
-    registry: &SharedRegistryLock<Option<KvmRegistry>>,
+    registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
     f: impl FnOnce(&mut KvmRegistry) -> R,
 ) -> R {
     let mut guard = registry.lock();
@@ -711,15 +711,15 @@ fn with_registry<R>(
 
 /// Brief registry lookup: clone the VM's handle, drop the
 /// global lock, then dispatch under the per-VM lock alone.
-fn lookup_vm(registry: &SharedRegistryLock<Option<KvmRegistry>>, id: u32) -> Option<VmHandle> {
+fn lookup_vm(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32) -> Option<VmHandle> {
     with_registry(registry, |r| r.lookup(id))
 }
 
-fn bridge_handle(registry: &SharedRegistryLock<Option<KvmRegistry>>) -> BridgeHandle {
+fn bridge_handle(registry: &IrqSafeSpinLock<Option<KvmRegistry>>) -> BridgeHandle {
     with_registry(registry, |r| Arc::clone(&r.bridge))
 }
 
-fn destroy_vm(registry: &SharedRegistryLock<Option<KvmRegistry>>, id: u32) -> bool {
+fn destroy_vm(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32) -> bool {
     // Extract under the registry lock, drop after it: the
     // last handle's drop destroys the VM and unpins its
     // memslots, which must not run under the global lock.
@@ -743,7 +743,7 @@ fn destroy_vm(registry: &SharedRegistryLock<Option<KvmRegistry>>, id: u32) -> bo
     existed
 }
 
-fn destroy_vcpu(registry: &SharedRegistryLock<Option<KvmRegistry>>, vm: u32, vcpu: u32) -> bool {
+fn destroy_vcpu(registry: &IrqSafeSpinLock<Option<KvmRegistry>>, vm: u32, vcpu: u32) -> bool {
     match lookup_vm(registry, vm) {
         Some(handle) => {
             let bridge = bridge_handle(registry);
@@ -762,7 +762,7 @@ fn destroy_vcpu(registry: &SharedRegistryLock<Option<KvmRegistry>>, vm: u32, vcp
 /// on a VM fd is answered before lookup, preserving the
 /// dispatch layer's unknown-VM behaviour.
 fn dispatch_routed(
-    registry: &SharedRegistryLock<Option<KvmRegistry>>,
+    registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
     file: &KvmFile,
     cmd: u32,
     arg: u64,
@@ -1005,7 +1005,7 @@ struct RunFrames {
     /// dereferences. The alloc/free path itself is kernel-only
     /// and CI-judged.
     #[cfg(test)]
-    heap: SharedRegistryLock<Vec<u8>>,
+    heap: IrqSafeSpinLock<Vec<u8>>,
 }
 
 impl RunFrames {
@@ -1040,7 +1040,7 @@ impl RunFrames {
                 addrs: (0..VCPU_MMAP_SIZE / PAGE_SIZE)
                     .map(|i| 0x1000_0000 + (i as u64) * PAGE_SIZE as u64)
                     .collect(),
-                heap: SharedRegistryLock::new(alloc::vec![0u8; VCPU_MMAP_SIZE]),
+                heap: IrqSafeSpinLock::new(alloc::vec![0u8; VCPU_MMAP_SIZE]),
             })
         }
     }
@@ -1176,7 +1176,7 @@ struct PrePinned {
     userspace_addr: u64,
     memory_size: u64,
     readonly: bool,
-    token: SharedRegistryLock<Option<PinToken>>,
+    token: IrqSafeSpinLock<Option<PinToken>>,
 }
 
 impl core::fmt::Debug for PrePinned {
@@ -1259,7 +1259,7 @@ fn pin_memslot(
             userspace_addr,
             memory_size,
             readonly,
-            token: SharedRegistryLock::new(Some(token)),
+            token: IrqSafeSpinLock::new(Some(token)),
         });
     }
     Err(FsError::BadAddress)
@@ -1330,11 +1330,11 @@ pub struct KvmFile {
     kind: FdKind,
     vm: u32,
     vcpu: u32,
-    run: Arc<SharedRegistryLock<Option<Arc<RunFrames>>>>,
+    run: Arc<IrqSafeSpinLock<Option<Arc<RunFrames>>>>,
     /// Held for each ioctl on a vCPU fd, so that none sees or
     /// changes the vCPU between two turns of a `KVM_RUN` (Linux
     /// `vcpu->mutex`).
-    busy: Arc<SharedMutex<()>>,
+    busy: Arc<Mutex<()>>,
     owned: bool,
 }
 
@@ -1385,8 +1385,8 @@ impl KvmFile {
             kind: FdKind::System,
             vm: 0,
             vcpu: 0,
-            run: Arc::new(SharedRegistryLock::new(None)),
-            busy: Arc::new(SharedMutex::new(())),
+            run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: false,
         }
     }
@@ -1397,8 +1397,8 @@ impl KvmFile {
             kind: FdKind::Vm,
             vm: id,
             vcpu: 0,
-            run: Arc::new(SharedRegistryLock::new(None)),
-            busy: Arc::new(SharedMutex::new(())),
+            run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: false,
         }
     }
@@ -1409,8 +1409,8 @@ impl KvmFile {
             kind: FdKind::Vcpu,
             vm,
             vcpu: id,
-            run: Arc::new(SharedRegistryLock::new(None)),
-            busy: Arc::new(SharedMutex::new(())),
+            run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: false,
         }
     }
@@ -1422,8 +1422,8 @@ impl KvmFile {
             kind: FdKind::Vm,
             vm: id,
             vcpu: 0,
-            run: Arc::new(SharedRegistryLock::new(None)),
-            busy: Arc::new(SharedMutex::new(())),
+            run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: true,
         }
     }
@@ -1433,8 +1433,8 @@ impl KvmFile {
             kind: FdKind::Vcpu,
             vm,
             vcpu: id,
-            run: Arc::new(SharedRegistryLock::new(None)),
-            busy: Arc::new(SharedMutex::new(())),
+            run: Arc::new(IrqSafeSpinLock::new(None)),
+            busy: Arc::new(Mutex::new(())),
             owned: true,
         }
     }
@@ -1446,7 +1446,7 @@ impl KvmFile {
     /// mmaps of one fd share the same frames, as Linux's do.
     fn ensure_run_frames(
         &self,
-        registry: &SharedRegistryLock<Option<KvmRegistry>>,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
     ) -> Result<Arc<RunFrames>, FsError> {
         if self.kind != FdKind::Vcpu {
             return Err(FsError::NoDevice);
@@ -1481,7 +1481,7 @@ impl KvmFile {
     /// leading frames of the one area.
     fn run_backing(
         &self,
-        registry: &SharedRegistryLock<Option<KvmRegistry>>,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
         offset: u64,
         len: usize,
     ) -> Result<MmapBacking, FsError> {
@@ -1507,7 +1507,7 @@ impl KvmFile {
     /// from dispatch, so no lock is held across the two.
     async fn run_vcpu(
         &self,
-        registry: &SharedRegistryLock<Option<KvmRegistry>>,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
         arg: u64,
     ) -> Result<u64, FsError> {
         if arg != 0 {
@@ -1555,7 +1555,7 @@ impl KvmFile {
     /// drive marshalling against an isolated registry.
     fn dispatch_ioctl(
         &self,
-        registry: &SharedRegistryLock<Option<KvmRegistry>>,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
         cmd: u32,
         arg: u64,
         context: &dyn IoctlContext,
@@ -1570,7 +1570,7 @@ impl KvmFile {
                 // reservation on any error below is
                 // `put_unused_fd`.
                 let reservation = context.reserve_fd(true)?;
-                let destroy = |registry: &SharedRegistryLock<Option<KvmRegistry>>, id: u32| {
+                let destroy = |registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32| {
                     match new_kind {
                         FdKind::Vm => destroy_vm(registry, id),
                         FdKind::Vcpu => destroy_vcpu(registry, self.vm, id),
@@ -1822,14 +1822,14 @@ mod tests {
         MAP_PRIVATE, MAP_SHARED, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE,
     };
 
-    type InstalledFds = Arc<SharedRegistryLock<Vec<(Option<&'static str>, bool, u32)>>>;
+    type InstalledFds = Arc<IrqSafeSpinLock<Vec<(Option<&'static str>, bool, u32)>>>;
 
     /// Fake user memory + fd reservation for marshalling
     /// fixtures. `user` is the byte window at `arg` base 0.
     /// `installed` records `(anon_name, cloexec, status_flags)`
     /// per published fd.
     struct TestContext {
-        user: SharedRegistryLock<Vec<u8>>,
+        user: IrqSafeSpinLock<Vec<u8>>,
         reserve_fails: bool,
         install_fails: bool,
         installed: InstalledFds,
@@ -1838,10 +1838,10 @@ mod tests {
     impl TestContext {
         fn new(user_len: usize, install_fails: bool) -> Self {
             Self {
-                user: SharedRegistryLock::new(alloc::vec![0u8; user_len]),
+                user: IrqSafeSpinLock::new(alloc::vec![0u8; user_len]),
                 reserve_fails: false,
                 install_fails,
-                installed: Arc::new(SharedRegistryLock::new(Vec::new())),
+                installed: Arc::new(IrqSafeSpinLock::new(Vec::new())),
             }
         }
 
@@ -1924,14 +1924,14 @@ mod tests {
         }
     }
 
-    fn isolated_registry() -> SharedRegistryLock<Option<KvmRegistry>> {
-        SharedRegistryLock::new(None)
+    fn isolated_registry() -> IrqSafeSpinLock<Option<KvmRegistry>> {
+        IrqSafeSpinLock::new(None)
     }
 
     /// A `KVM_RUN` that ends in its first turn.
     fn run_now(
         vcpu: &KvmFile,
-        registry: &SharedRegistryLock<Option<KvmRegistry>>,
+        registry: &IrqSafeSpinLock<Option<KvmRegistry>>,
     ) -> Result<u64, FsError> {
         let mut cx = Context::from_waker(Waker::noop());
         match pin!(vcpu.run_vcpu(registry, 0)).poll(&mut cx) {
@@ -2348,7 +2348,7 @@ mod tests {
             userspace_addr: 0x1000_0000,
             memory_size: 0x1000,
             readonly: false,
-            token: SharedRegistryLock::new(Some(token)),
+            token: IrqSafeSpinLock::new(Some(token)),
         };
         // A different range or writability never receives
         // the token.

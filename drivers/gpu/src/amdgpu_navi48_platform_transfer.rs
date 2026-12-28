@@ -146,7 +146,7 @@ impl Mover {
     }
     fn queue(
         &self,
-        object: &Arc<crate::amdgpu_gem::GemObject>,
+        object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
         work: Work,
         held: Arc<dyn Send + Sync>,
     ) -> Result<Arc<ClearFence>, FsError> {
@@ -161,8 +161,8 @@ impl Mover {
     }
     async fn read(
         &self,
-        object: &Arc<crate::amdgpu_gem::GemObject>,
-        source: &Arc<crate::amdgpu_gem::GemPlacement>,
+        object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
         destination: &mut crate::amdgpu_gem::GemPlacement,
     ) -> Result<(), FsError> {
         let address = source.vram_address().ok_or(FsError::InvalidData)?;
@@ -210,9 +210,9 @@ impl Mover {
     }
     async fn write(
         &self,
-        object: &Arc<crate::amdgpu_gem::GemObject>,
-        source: &Arc<crate::amdgpu_gem::GemPlacement>,
-        destination: &Arc<crate::amdgpu_gem::GemPlacement>,
+        object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        destination: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
     ) -> Result<(), FsError> {
         let address = destination.vram_address().ok_or(FsError::InvalidData)?;
         // System memory to VRAM: the stage stands in for the GTT side.
@@ -252,8 +252,8 @@ impl Mover {
 impl crate::amdgpu_gem::VramTransfer for Mover {
     fn read<'a>(
         &'a self,
-        object: Arc<crate::amdgpu_gem::GemObject>,
-        source: Arc<crate::amdgpu_gem::GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
         destination: &'a mut crate::amdgpu_gem::GemPlacement,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
@@ -264,9 +264,9 @@ impl crate::amdgpu_gem::VramTransfer for Mover {
     }
     fn write<'a>(
         &'a self,
-        object: Arc<crate::amdgpu_gem::GemObject>,
-        source: Arc<crate::amdgpu_gem::GemPlacement>,
-        destination: Arc<crate::amdgpu_gem::GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        destination: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
     > {

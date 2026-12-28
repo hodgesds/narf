@@ -1392,10 +1392,13 @@ pub(crate) fn complete<F: Future>(future: F) -> F::Output {
     }
     panic!("native KMS conversation did not finish");
 }
-pub(crate) fn object(wc: bool) -> Result<Arc<GemObject>, FsError> {
+pub(crate) fn object(wc: bool) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
     object_sized(wc, 8192)
 }
-pub(crate) fn object_sized(wc: bool, size: u64) -> Result<Arc<GemObject>, FsError> {
+pub(crate) fn object_sized(
+    wc: bool,
+    size: u64,
+) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
     use crate::intel_gpu_gem::{GemState, Placement};
     let gem = GemState::new();
     let handle = gem.create_placed(

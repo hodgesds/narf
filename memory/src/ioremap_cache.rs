@@ -5,8 +5,8 @@
 //! Typed physical claims shared by both kernel ioremap implementations.
 //! Pending installation and teardown keep their claims while the cache lock
 //! is released for page-table allocation and TLB shootdowns.
-use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
@@ -23,13 +23,13 @@ struct Entry<A, M> {
     ready: Option<M>,
 }
 pub(crate) struct Cache<A: Copy + Eq, M: Copy> {
-    entries: Vec<Entry<A, M>>,
+    entries: TcbVec<Entry<A, M>>,
     next: u64,
 }
 impl<A: Copy + Eq, M: Copy> Cache<A, M> {
     pub(crate) const fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: TcbVec::new(),
             next: 0,
         }
     }
@@ -95,7 +95,9 @@ pub(crate) fn claim<A: Copy + Eq, M: Copy>(
         };
     }
     let id = guard.next.checked_add(1).ok_or(Error::Exhausted)?;
-    guard.entries.try_reserve(1).map_err(|_| Error::Exhausted)?;
+    // TcbVec has no fallible reserve; growth panics on OOM like
+    // `Vec::push` (the old try_reserve only pre-checked capacity).
+    guard.entries.reserve(1);
     guard.next = id;
     guard.entries.push(Entry {
         id,

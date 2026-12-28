@@ -137,7 +137,11 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
         let payload = match gather_iovecs(&iovecs, 0, count.min(MAX_USER_COPY)) {
             Ok(payload) => payload,
             Err(errno) => {
-                ctx.set_return(errno_ret(packet.packet_copy_errno(count, None, errno as i64)));
+                ctx.set_return(errno_ret(packet.packet_copy_errno(
+                    count,
+                    None,
+                    errno as i64,
+                )));
                 return;
             }
         };
@@ -171,7 +175,12 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
                 handler_sys_socket_recv::sock_timeo_take(ctx, &sock)
             };
             handler_sys_socket_send::unix_send_from(
-                ctx, 0, &sock, count, resumed, nonblock,
+                ctx,
+                0,
+                &sock,
+                count,
+                resumed,
+                nonblock,
                 // SAFETY: the staging buffer has room for `len` bytes at `dst`.
                 |offset, dst, len| unsafe { copy_from_iovecs(&iovecs, offset, dst, len) },
             );
@@ -224,9 +233,11 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
         // SAFETY: each segment is guarded-copied without forming a reference
         // over uninitialized RAM. Ok is returned only after the entire supplied
         // range was initialized; a fault leaves that page unpublished.
-        unsafe { write_pipe_user(ctx, &endpoint, &pipe, count, |offset, dst, len| {
-            copy_from_iovecs(&iovecs, offset, dst, len)
-        }); }
+        unsafe {
+            write_pipe_user(ctx, &endpoint, &pipe, count, |offset, dst, len| {
+                copy_from_iovecs(&iovecs, offset, dst, len)
+            });
+        }
         return;
     }
 
@@ -346,12 +357,11 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
             offset = endpoint.ops.stat().size;
         }
         // `generic_perform_write`: killable, see `killable_wait::write`.
-        let sync = crate::killable_wait::WriteSync::of_description(
-            endpoint.description.status_flags(),
-        )
-        .with_sb_flags(endpoint.description.sb_flags())
-        .with_inode_flags(endpoint.ops.inode_flags())
-        .with_rwf(rwf);
+        let sync =
+            crate::killable_wait::WriteSync::of_description(endpoint.description.status_flags())
+                .with_sb_flags(endpoint.description.sb_flags())
+                .with_inode_flags(endpoint.ops.inode_flags())
+                .with_rwf(rwf);
         let outcome = match write_step(&endpoint, task, offset, &mut payload, sync) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => {

@@ -44,9 +44,10 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::DevUid;
 use crate::netdev_notifier as nn;
@@ -417,7 +418,7 @@ pub struct CanDeviceInfo {
 }
 
 struct DeviceEntry {
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     dev: DevUid,
     /// The device's number in the initial network namespace, where the sockets
     /// are. `None` while it is in another one.
@@ -433,7 +434,7 @@ struct DeviceEntry {
 impl DeviceEntry {
     fn info(&self) -> CanDeviceInfo {
         CanDeviceInfo {
-            name: self.name.clone(),
+            name: String::from(self.name.as_str()),
             ifindex: self.ifindex.unwrap_or(0),
             fd_capable: self.fd_capable,
             up: self.up,
@@ -453,7 +454,7 @@ pub const DEFAULT_BITRATE: u32 = 500_000;
 /// Default FD data-phase bitrate.
 pub const DEFAULT_DATA_BITRATE: u32 = 2_000_000;
 
-static DEVICES: SharedRegistryLock<Vec<DeviceEntry>> = SharedRegistryLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<DeviceEntry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn can_send_placeholder(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     // A CAN netdev has no Ethernet send path; the stack must
@@ -517,7 +518,7 @@ pub fn register_device(
         let mut devices = DEVICES.lock();
         devices.retain(|e| e.name != name);
         devices.push(DeviceEntry {
-            name: name.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
             dev: snapshot.uid,
             ifindex: Some(ifindex),
             fd_capable,
@@ -652,7 +653,7 @@ pub fn report_state(dev: DevUid, state: CanState) {
             CanState::ErrorPassive => entry.stats.error_passive += 1,
             _ => {}
         }
-        (entry.name.clone(), entry.up, entry.ifindex)
+        (String::from(entry.name.as_str()), entry.up, entry.ifindex)
     };
     if up {
         crate::iface::set_link_metadata(&name, state != CanState::BusOff, None, None);
@@ -922,8 +923,7 @@ fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result
     }
 }
 
-static PENDING_TX: SharedRegistryLock<VecDeque<TxAction>> =
-    SharedRegistryLock::new(VecDeque::new());
+static PENDING_TX: IrqSafeSpinLock<TcbDeque<TxAction>> = IrqSafeSpinLock::new(TcbDeque::new());
 static TX_DRAINING: AtomicBool = AtomicBool::new(false);
 
 /// How long the frames of an interface wait for room in its
@@ -931,7 +931,7 @@ static TX_DRAINING: AtomicBool = AtomicBool::new(false);
 /// apart (`j1939_tp_txtimer`, J1939_XTP_TX_RETRY_LIMIT).
 const TX_RETRY_NS: u64 = 1_000_000_000;
 /// The interfaces whose controller has no room, and since when.
-static TX_FULL: SharedRegistryLock<Vec<(u32, u64)>> = SharedRegistryLock::new(Vec::new());
+static TX_FULL: IrqSafeSpinLock<TcbVec<(u32, u64)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Queue protocol response frames and drain the queue
 /// iteratively. A response that provokes another response
@@ -2283,7 +2283,7 @@ struct J1939Claim {
     needs_reclaim: bool,
 }
 
-static J1939_CLAIMS: SharedRegistryLock<Vec<J1939Claim>> = SharedRegistryLock::new(Vec::new());
+static J1939_CLAIMS: IrqSafeSpinLock<TcbVec<J1939Claim>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn j1939_claimed_addr(ifindex: u32, name: u64) -> Option<u8> {
     J1939_CLAIMS
@@ -3788,7 +3788,7 @@ pub struct CanSock {
     id: u64,
     net_ns_id: u64,
     protocol: u32,
-    inner: SharedRegistryLock<SockInner>,
+    inner: IrqSafeSpinLock<SockInner>,
     readiness: Readiness,
 }
 
@@ -3803,7 +3803,7 @@ impl core::fmt::Debug for CanSock {
 }
 
 static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
-static SOCKS: SharedRegistryLock<Vec<Weak<CanSock>>> = SharedRegistryLock::new(Vec::new());
+static SOCKS: IrqSafeSpinLock<TcbVec<Weak<CanSock>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn live_socks() -> Vec<Arc<CanSock>> {
     let mut socks = SOCKS.lock();
@@ -3823,7 +3823,7 @@ impl CanSock {
             id: NEXT_SOCK_ID.fetch_add(1, Ordering::Relaxed),
             net_ns_id,
             protocol,
-            inner: SharedRegistryLock::new(SockInner {
+            inner: IrqSafeSpinLock::new(SockInner {
                 bound_ifindex: 0,
                 raw_bound: false,
                 options: CanSocketOptions::default(),
@@ -4222,14 +4222,14 @@ mod tests {
 
     #[derive(Debug)]
     struct FakeDevice {
-        sent: SharedRegistryLock<Vec<CanFrame>>,
-        up: SharedRegistryLock<bool>,
+        sent: IrqSafeSpinLock<Vec<CanFrame>>,
+        up: IrqSafeSpinLock<bool>,
     }
     impl Default for FakeDevice {
         fn default() -> Self {
             Self {
-                sent: SharedRegistryLock::new(Vec::new()),
-                up: SharedRegistryLock::new(false),
+                sent: IrqSafeSpinLock::new(Vec::new()),
+                up: IrqSafeSpinLock::new(false),
             }
         }
     }
@@ -5142,7 +5142,7 @@ mod kernel_smoke {
     #[derive(Debug)]
     struct SmallFifo {
         room: core::sync::atomic::AtomicUsize,
-        sent: SharedRegistryLock<Vec<u8>>,
+        sent: IrqSafeSpinLock<Vec<u8>>,
     }
 
     impl CanDevice for SmallFifo {
@@ -5168,7 +5168,7 @@ mod kernel_smoke {
     fn smoke_j1939_frames_wait_for_room() -> TestResult {
         let device = Arc::new(SmallFifo {
             room: core::sync::atomic::AtomicUsize::new(3),
-            sent: SharedRegistryLock::new(Vec::new()),
+            sent: IrqSafeSpinLock::new(Vec::new()),
         });
         let Ok((name, ifindex)) = register_device("can%d", "small_fifo", false, device.clone())
         else {
@@ -5214,7 +5214,7 @@ mod kernel_smoke {
         const NET: u64 = 0x6361_6e00;
         let device = Arc::new(SmallFifo {
             room: core::sync::atomic::AtomicUsize::new(0),
-            sent: SharedRegistryLock::new(Vec::new()),
+            sent: IrqSafeSpinLock::new(Vec::new()),
         });
         let Ok((name, ifindex)) = register_device("can%d", "small_fifo", false, device) else {
             return TestResult::Fail("cannot register a controller");
