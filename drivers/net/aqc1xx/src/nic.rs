@@ -2489,7 +2489,7 @@ pub fn aq_tx_chunks(len: usize) -> u32 {
 #[derive(Debug)]
 pub enum AqSkb<'a> {
     Lent(&'a [u8]),
-    Owned(narf_net::Frame),
+    Owned(narf_lib::tcb_arena::TcbBox<narf_net::Frame>),
 }
 
 impl AqSkb<'_> {
@@ -2711,7 +2711,7 @@ pub(crate) fn aq_nic_map_skb_from<'a>(
         }
         AqSkb::Owned(f) => (
             f.buf().dma_addr().raw() + u64::from(f.offset()),
-            crate::ring::AqTxData::Frame(f),
+            crate::ring::AqTxData::Frame(f.into_inner()),
         ),
     };
     // CHECKSUM_PARTIAL: an L4 checksum request (TSO implies one).

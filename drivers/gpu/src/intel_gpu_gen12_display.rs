@@ -10,6 +10,8 @@
 //! The primary shadow journal admits only explicitly staged linear/X views;
 //! clocks, DBUF/DDB/WM, cursor and QGV/MBUS resources stay unchanged.
 use super::*;
+use alloc::vec::Vec;
+
 use crate::intel_gpu_gt::Gen12Platform;
 use crate::intel_gpu_gtt::PteFormat;
 
