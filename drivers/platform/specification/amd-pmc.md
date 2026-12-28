@@ -100,6 +100,12 @@ is `stb_read` (0644) in the debugfs directory:
 
 A failure at the probe is logged, and the driver goes on without the file.
 
+**Trace buffer of the boot before** (`amd_pmc_mp2.rs`, `mp2_stb.c`). On a machine
+with the PCI function 1022:172c, the MP2, there is `stb_read_previous_boot` (0644).
+Its first read asks the MP2 for the log (2 or 16 KiB, by DMA, up to 1.6 s for the
+answer); later reads give the same copy. An MP2 without a log fails the read with
+`EBADMSG`.
+
 **Locking.** `pmc.lock` is a `narf_lib::mutex::Mutex` (Linux `dev->lock`);
 no mailbox transaction runs with interrupts masked for it. Its users:
 
