@@ -2281,7 +2281,7 @@ kernel_test_in!(
 fn smoke_kernel_sched_rt_limits_refuse() -> TestResult {
     use narf_scheduler::tunables::{__reset_rt_limits, rt_period_us, rt_runtime_us};
     __reset_rt_limits();
-    let invalid = |result| result == Err(FsError::InvalidData);
+    let invalid = |result: Result<(), FsError>| result == Err(FsError::InvalidData);
     let refused = invalid(write_sched_rt_runtime_us("1000001"))
         && invalid(write_sched_rt_runtime_us("-2"))
         && invalid(write_sched_rt_period_us("0"))

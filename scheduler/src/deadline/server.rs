@@ -177,7 +177,6 @@ impl State {
         });
         self.held.contend();
         self.held.se.server_start(now);
-        // An ordinary task may run beside the realtime one that is to come.
         self.count_from(now);
         self.contended = true;
     }
