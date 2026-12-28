@@ -415,9 +415,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   peer is INVALID_PARAMS, as in the kernel.
   SET_IO_CAPABILITY stores the
   controller-wide IO capability used by responder pairings and
-  Security-Request-triggered initiations. A Just Works pairing the
-  peer asked for (or an outbound channel needed) waits for the user:
-  USER_CONFIRM_REQUEST with `confirm_hint` 1 and value 0. A peer that
+  Security-Request-triggered initiations. Every Just Works pairing
+  waits for the user, whoever asked for it, PAIR_DEVICE included:
+  USER_CONFIRM_REQUEST with `confirm_hint` 1 and the g2 value. A peer that
   wants to bond is refused (Pairing Not Supported) until SET_BONDABLE.
   Every bond a pairing makes is reported with NEW_LONG_TERM_KEY
   (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back, after the
@@ -474,8 +474,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   resolution (LE feature LL Privacy), the resolving list from the
   loaded IRKs (Clear + Add per entry + Address Resolution
   Enable). LOAD_LONG_TERM_KEYS replaces all bonds with the
-  accepted LTKs (invalid entries, the debug key type and blocked
-  keys skipped); LOAD_IRKS replaces the peers' IRKs (one invalid
+  accepted LTKs (invalid entries, keys of more than 16 bytes, the debug
+  key type and blocked keys skipped; of a shorter key the rest goes to the
+  controller as zeroes); LOAD_IRKS replaces the peers' IRKs (one invalid
   entry fails the whole command, blocked keys are skipped) and
   mirrors them into existing bonds. SET_BLOCKED_KEYS replaces the
   list of link keys, LTKs and IRKs that are not to be used,
@@ -880,8 +881,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `numeric_comparison_value` turn them round. In Just Works and
   Numeric Comparison (§2.3.5.6.2) only the responder commits: it
   sends its confirm value after its public key, then the
-  initiator's nonce and its own cross. Numeric Comparison parks
-  after the f5 derivation with the g2 value (§2.2.9) and resumes
+  initiator's nonce and its own cross. Both park after the f5
+  derivation with the g2 value (§2.2.9), in either role, and resume
   only on the user's confirm (rejection aborts with Pairing Failed
   0x0C); Passkey Entry (§2.3.5.6.3) runs 20 Confirm/Random rounds,
   one per passkey bit (Z = 0x80 | bit), ending with Na = Na20 /
@@ -891,16 +892,27 @@ identity and complete firmware/protocol enable before generic HCI commands.
   values. A responder whose user is still typing or comparing
   keeps the one PDU the initiator may send meanwhile. The IO
   capability (and its MITM bit) is configurable
-  per session via `with_io_capability`, not hardcoded. Crypto
+  per session via `with_io_capability`, not hardcoded.
+  The feature exchange ends with Pairing Failed where the two sides
+  cannot give what is needed (Linux `smp_cmd_pairing_req`,
+  `smp_cmd_pairing_rsp`): Authentication Requirements (0x03) without
+  Secure Connections, and when the IO capabilities give only Just Works
+  while the link needs HIGH (`required_level`) or the peer asks for
+  protection against a middleman in its Pairing Request or Security
+  Request, unless this side has neither input nor output; Encryption Key
+  Size (0x06) when the shorter of the two sizes is below 7 octets, or
+  below 16 for FIPS. The LTK has the size agreed on, with zeroes above it.
+  A response has the MITM bit of its request, or sets it when the link
+  needs it; a Pairing Request that answers a Security Request has that
+  one's. A PDU that is too short is Invalid Parameters (0x0A). Crypto
   primitives injected through `SmpCrypto` trait (P-256 keygen +
   DH, AES-CMAC, RNG); keygen and RNG return `None` without entropy
   and DH returns `None` for a point off the curve. A session draws
   its nonce, key pair and CSRK before its first PDU and fails
   (Pairing Failed 0x08) at the feature exchange when any is missing.
-  Both roles refuse a peer key that is not on P-256 or repeats their
-  own X coordinate (0x08) before they answer it. With
-  `confirm_just_works` a Just Works session parks at WaitUserConfirm
-  until the user answers. A session overwrites its keys when it ends.
+  Both roles refuse a peer key that is not on P-256 (0x08) or repeats
+  their own X coordinate (DHKey Check Failed, 0x0B) before they answer
+  it. A session overwrites its keys when it ends.
 - **Bonding** (`bond_store` + pump SMP session): both roles negotiate
   bonding (both Bonding_Flags == 01) and Phase 3 key distribution
   (§3.6.1: IdKey + Sign, negotiated as the intersection of the two

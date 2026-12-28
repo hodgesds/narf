@@ -3336,7 +3336,8 @@ fn load_link_keys(index: u16, params: &[u8]) -> Vec<u8> {
 /// bytes each (mgmt(7)). The length must match the count exactly
 /// or INVALID_PARAMS (kernel). Entries are validated like the
 /// kernel (`ltk_is_valid` + key-type switch): initiator must be
-/// 0/1, the address must be LE public or a static LE random, key
+/// 0/1, the encryption size at most 16 (of a shorter key only that much
+/// is used), the address LE public or a static LE random, key
 /// types 0x00/0x01 (unauth/auth) and 0x02/0x03 (P-256 unauth/auth)
 /// are accepted, 0x04 (debug), a blocked key and anything else is
 /// skipped — the kernel skips invalid entries with a warning and still
@@ -3364,7 +3365,7 @@ fn load_long_term_keys(index: u16, params: &[u8]) -> Vec<u8> {
         let addr_type = e[6];
         let key_type = e[7];
         let master = e[8];
-        if master > 1 {
+        if master > 1 || e[9] > crate::smp::MAX_ENC_KEY_SIZE {
             continue;
         }
         let mut addr = [0u8; 6];
@@ -3927,7 +3928,7 @@ pub(crate) fn auth_failed(index: usize, peer: &[u8; 7]) {
 /// USER_CONFIRM_NEG_REPLY. `confirm_hint` 0 is a full numeric
 /// comparison — the user confirms the displayed value matches the
 /// peer's; `confirm_hint` 1 is a plain yes or no to a Just Works
-/// pairing, whose value is 0.
+/// pairing, whose value need not be compared.
 pub fn user_confirm_request(index: usize, peer: [u8; 7], value: u32, confirm_hint: bool) {
     let mut data = Vec::with_capacity(12);
     data.extend_from_slice(&peer[1..7]);

@@ -156,7 +156,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_filesystem::bluetooth::{
     BtConnectStatus, BtLinkState, BtListener, BtRegisterStatus, BtScoConnectResult, BtSendError,
-    BT_SECURITY_HIGH, BT_SECURITY_LOW,
+    BT_SECURITY_LOW, BT_SECURITY_MEDIUM,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::SharedAlloc;
@@ -172,7 +172,7 @@ fn shared_vec<T>() -> SharedVec<T> {
 }
 
 use crate::att;
-use crate::bond_store::{Bond, BondStore, KeyRole, FULL_KEY_SIZE};
+use crate::bond_store::{Bond, BondStore, KeyRole};
 use crate::classic::{self, ClassicPhase};
 use crate::controller::ControllerInfo;
 use crate::event::{
@@ -4807,6 +4807,14 @@ impl SmpSession {
         method != smp::PairingMethod::JustWorks
     }
 
+    /// How many octets of its key the pairing agreed to use.
+    fn key_size(&self) -> u8 {
+        match self {
+            SmpSession::Responder(r) => r.key_size,
+            SmpSession::Initiator(i) => i.key_size,
+        }
+    }
+
     /// The identity address the peer has handed out, if it has.
     fn peer_identity(&self) -> Option<[u8; 7]> {
         match self {
@@ -4914,7 +4922,7 @@ fn responder_bond(r: &Responder<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Paired {
         ltk: r.ltk,
         ediv: 0,
         rand: [0; 8],
-        key_size: FULL_KEY_SIZE,
+        key_size: r.key_size,
         authenticated: r.method != smp::PairingMethod::JustWorks,
         peer_irk: r.peer_irk,
         peer_identity_addr: r.peer_identity_addr,
@@ -4934,7 +4942,7 @@ fn initiator_bond(i: &Initiator<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Paired {
         ltk: i.ltk,
         ediv: 0,
         rand: [0; 8],
-        key_size: FULL_KEY_SIZE,
+        key_size: i.key_size,
         authenticated: i.method != smp::PairingMethod::JustWorks,
         peer_irk: i.peer_irk,
         peer_identity_addr: i.peer_identity_addr,
@@ -4951,12 +4959,17 @@ fn initiator_bond(i: &Initiator<NarfSmpCrypto>, peer_addr: [u8; 7]) -> Paired {
 fn smp_fail_reason(err: &PairingError) -> u8 {
     match err {
         PairingError::BadConfirm => smp::SMP_FAILED_CONFIRM_VALUE,
-        PairingError::BadDhKeyCheck => smp::SMP_FAILED_DHKEY_CHECK_FAILED,
+        PairingError::BadDhKeyCheck | PairingError::OwnPublicKey => {
+            smp::SMP_FAILED_DHKEY_CHECK_FAILED
+        }
         PairingError::NumericComparisonRejected => smp::SMP_FAILED_NUMERIC_COMPARISON_FAILED,
         PairingError::PasskeyEntryFailed => smp::SMP_FAILED_PASSKEY_ENTRY,
         PairingError::OobNotAvailable => smp::SMP_FAILED_OOB_NOT_AVAILABLE,
         PairingError::AuthRequirements => smp::SMP_FAILED_AUTH_REQUIREMENTS,
-        PairingError::BlockedKey => smp::SMP_FAILED_INVALID_PARAMETERS,
+        PairingError::KeySize => smp::SMP_FAILED_ENCRYPTION_KEY_SIZE,
+        PairingError::BlockedKey | PairingError::InvalidParameters => {
+            smp::SMP_FAILED_INVALID_PARAMETERS
+        }
         PairingError::KnownIdentity => smp::SMP_FAILED_KEY_REJECTED,
         _ => smp::SMP_FAILED_UNSPECIFIED,
     }
@@ -5043,16 +5056,17 @@ impl PumpCore {
         io_cap: u8,
     ) -> Result<(), SmpInitiateError> {
         let io = smp::IoCapability::from_u8(io_cap).ok_or(SmpInitiateError::InvalidIoCap)?;
-        self.start_pairing(handle, io, false)
+        self.start_pairing(handle, io, BT_SECURITY_MEDIUM)
     }
 
-    /// The pairing behind [`Self::smp_initiate_pairing_with_io`]. With
-    /// `mitm` it gives an authenticated key or none.
+    /// The pairing behind [`Self::smp_initiate_pairing_with_io`], for a
+    /// link that needs `level`: from HIGH on it gives an authenticated key
+    /// or none.
     fn start_pairing(
         &mut self,
         handle: u16,
         io: smp::IoCapability,
-        mitm: bool,
+        level: u8,
     ) -> Result<(), SmpInitiateError> {
         let (peer, on_air, local) = {
             let conn = self
@@ -5076,9 +5090,7 @@ impl PumpCore {
         if let Some(oob) = crate::mgmt::remote_oob(self.index as u16, &peer) {
             initiator.set_peer_oob(oob);
         }
-        if mitm {
-            initiator.require_mitm();
-        }
+        initiator.require_level(level);
         let req = initiator.start();
         let conn = self
             .connection_mut(handle)
@@ -5105,7 +5117,7 @@ impl PumpCore {
             return Err(SmpEncryptError::PairingInProgress);
         }
         let bond = self.bond_of(conn_idx).ok_or(SmpEncryptError::NoBond)?;
-        let (ediv, rand, ltk) = (bond.ediv, bond.rand, bond.ltk);
+        let (ediv, rand, ltk) = (bond.ediv, bond.rand, bond.sized_ltk());
         let mut params = Vec::with_capacity(26);
         params.extend_from_slice(&handle.to_le_bytes());
         params.extend_from_slice(&rand);
@@ -5783,7 +5795,7 @@ impl PumpCore {
                                             req.random_number,
                                         )
                                         .filter(|b| self.may_use(b))
-                                        .map(|b| b.ltk)
+                                        .map(Bond::sized_ltk)
                                 }
                             }
                             None => None,
@@ -6309,8 +6321,9 @@ impl PumpCore {
                     (Vec::new(), None, None)
                 } else if ok && enabled != 0 {
                     // The link is encrypted: Phase 3 may start. On
-                    // completion the bond is stored and the session
-                    // cleared.
+                    // completion the bond is stored. The session goes
+                    // once the link has taken its key's level and size
+                    // ([`Self::on_link_encryption`]).
                     let (outs, bond, initiator_done) = match conn.smp.as_mut().unwrap() {
                         SmpSession::Responder(r) => {
                             let outs = r.begin_distribution();
@@ -6323,21 +6336,16 @@ impl PumpCore {
                             let bond = (i.state == smp::PairingState::Done && i.bonded)
                                 .then(|| initiator_bond(i, conn.peer_addr));
                             // Done here is terminal (nothing was
-                            // expected from the peer); a non-bonded
-                            // Done is dropped once the link has taken
-                            // its key. When the peer still owes keys
-                            // the session parks in WaitDistribution
-                            // and the pairing is NOT terminal yet —
-                            // the feed path completes it when Done is
-                            // reached, so report None here rather than
-                            // a premature failure.
+                            // expected from the peer). When the peer
+                            // still owes keys the session parks in
+                            // WaitDistribution and the pairing is NOT
+                            // terminal yet — the feed path completes
+                            // it when Done is reached, so report None
+                            // here rather than a premature failure.
                             let done = i.state == smp::PairingState::Done;
                             (outs, bond, if done { Some(true) } else { None })
                         }
                     };
-                    if bond.is_some() {
-                        conn.smp = None;
-                    }
                     (outs, bond, initiator_done)
                 } else {
                     // Encryption failed or was switched off
@@ -6716,10 +6724,15 @@ impl PumpCore {
         let handle = self.connections[conn_idx].handle;
         let central = self.central.is_link(handle);
         let refuse = match pdu.code {
+            smp::SMP_SECURITY_REQUEST if pdu.payload.is_empty() => {
+                Some(smp::SMP_FAILED_INVALID_PARAMETERS)
+            }
             smp::SMP_PAIRING_REQUEST if central => Some(smp::SMP_FAILED_COMMAND_NOT_SUPPORTED),
             smp::SMP_SECURITY_REQUEST if !central => Some(smp::SMP_FAILED_COMMAND_NOT_SUPPORTED),
             smp::SMP_PAIRING_REQUEST => {
-                self.refuse_unbondable(conn_idx, pdu.payload.get(2).copied().unwrap_or(0))
+                // The session refuses one that is too short.
+                let asked = smp::PairingFeatureExchange::decode(pdu);
+                self.refuse_unbondable(conn_idx, asked.map_or(0, |a| a.auth_req))
             }
             smp::SMP_SECURITY_REQUEST => {
                 let auth_req = pdu.payload.first().copied().unwrap_or(0);
@@ -6745,8 +6758,7 @@ impl PumpCore {
         }
         // Either role advertises the controller's SET_IO_CAPABILITY
         // value (not a hardcoded Just Works) and applies any remote
-        // OOB data held for this peer (#818). The peer asked for this
-        // pairing, so a Just Works one needs the user's yes.
+        // OOB data held for this peer (#818).
         let peer = self.connections[conn_idx].peer_addr;
         let on_air = self.connections[conn_idx].on_air;
         let local = self.connections[conn_idx].own_on_air;
@@ -6759,7 +6771,7 @@ impl PumpCore {
             // the new machine.
             let mut initiator = Initiator::with_io_capability(NarfSmpCrypto, local, on_air, io);
             initiator.offer(self.key_offer());
-            initiator.confirm_just_works = true;
+            initiator.match_peer(pdu.payload.first().copied().unwrap_or(0));
             if let Some(oob) = oob {
                 initiator.set_peer_oob(oob);
             }
@@ -6770,10 +6782,7 @@ impl PumpCore {
         }
         let mut responder = Responder::with_io_capability(NarfSmpCrypto, on_air, local, io);
         responder.offer(self.key_offer());
-        responder.confirm_just_works = true;
-        responder.mitm_required = self
-            .central_answered(conn_idx)
-            .is_some_and(|level| level >= BT_SECURITY_HIGH);
+        responder.required_level = self.central_answered(conn_idx).unwrap_or(BT_SECURITY_LOW);
         if let Some(oob) = oob {
             responder.set_peer_oob(oob);
         }
@@ -6798,20 +6807,21 @@ impl PumpCore {
         (bonding && !can).then_some(smp::SMP_FAILED_PAIRING_NOT_SUPPORTED)
     }
 
-    /// Answer a Security Request from a bond already held (Linux
-    /// `smp_ltk_encrypt`): encrypt with it rather than pair again. False
-    /// when there is none, or when it is weaker than what is asked for.
+    /// Answer a Security Request from what is there already (Linux
+    /// `smp_cmd_security_req`): encrypt with the bond rather than pair
+    /// again, also when the link has what is asked for and only takes a
+    /// fresh key from the bond (Vol 3 Part H §2.4.6). False when neither
+    /// link nor bond gives as much.
     fn reuse_bond(&mut self, conn_idx: usize, auth_req: u8) -> bool {
-        // Without IO this side can give no more than Just Works does.
-        let mitm = auth_req & smp::AUTH_MITM != 0
-            && self.smp_io_capability() != smp::IoCapability::NoInputNoOutput;
-        let sufficient = self
+        let asked = smp::level_asked_for(self.smp_io_capability() as u8, auth_req);
+        let has = self
+            .link_state(self.connections[conn_idx].handle)
+            .map_or(BT_SECURITY_LOW, |link| link.sec_level);
+        let bonded = self
             .bond_of(conn_idx)
-            .is_some_and(|b| b.authenticated || !mitm);
-        if !sufficient {
-            return false;
-        }
-        self.encrypt_from_bond(conn_idx)
+            .is_some_and(|b| b.sec_level() >= asked.max(has));
+        let started = bonded && self.start_from_bond(conn_idx);
+        started || has >= asked
     }
 
     /// Queue a Pairing Failed PDU with `reason` (§3.5.5).
@@ -6846,8 +6856,8 @@ impl PumpCore {
                 smp::SmpAttention::UserConfirm(value) => {
                     crate::mgmt::user_confirm_request(self.index, peer, value, false)
                 }
-                smp::SmpAttention::AuthorizePairing => {
-                    crate::mgmt::user_confirm_request(self.index, peer, 0, true)
+                smp::SmpAttention::AuthorizePairing(value) => {
+                    crate::mgmt::user_confirm_request(self.index, peer, value, true)
                 }
                 smp::SmpAttention::PasskeyRequest => {
                     crate::mgmt::user_passkey_request(self.index, peer)
@@ -9301,7 +9311,8 @@ mod wake_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
-    use narf_filesystem::bluetooth::{BT_SECURITY_FIPS, BT_SECURITY_MEDIUM};
+    use crate::bond_store::FULL_KEY_SIZE;
+    use narf_filesystem::bluetooth::{BT_SECURITY_FIPS, BT_SECURITY_HIGH};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// Scripted fake HCI controller: the fixture half of #822. The
@@ -10867,7 +10878,7 @@ mod tests {
             .map_err(|_| "responder rejected the pairing request")?;
         if out.len() != 1
             || out[0].code != smp::SMP_PAIRING_RESPONSE
-            || out[0].payload != [0x01, 0x00, 0x0D, 16, 0x00, 0x00]
+            || out[0].payload != [0x01, 0x00, initiator_auth, 16, 0x00, 0x00]
         {
             return Err("pairing response payload is not the responder feature set");
         }
@@ -10970,10 +10981,11 @@ mod tests {
         if r.ltk == [0u8; 16] {
             return Err("derived LTK is zero");
         }
-        // Numeric Comparison parks here (§2.3.5.6.2 steps 7–8):
-        // the user confirms the g2 value before the DHKey Check
-        // is answered. Every other method proceeds straight to
-        // WaitDhKeyCheck.
+        // Numeric Comparison and Just Works park here (§2.3.5.6.2
+        // steps 7–8): the user confirms the g2 value, or that the two
+        // are to pair, before the DHKey Check is answered. The callers
+        // answer for the first; every other method is at
+        // WaitDhKeyCheck in the end.
         if r.method == smp::PairingMethod::NumericComparison {
             if r.state != smp::ResponderState::WaitUserConfirm {
                 return Err("responder did not park at WaitUserConfirm");
@@ -10985,7 +10997,17 @@ mod tests {
             {
                 return Err("responder did not raise the UserConfirm attention");
             }
-        } else if r.state != smp::ResponderState::WaitDhKeyCheck {
+        } else if r.method == smp::PairingMethod::JustWorks {
+            let value = peer_g2(sbox, &peer_pk_x_wire, &resp_pk_x, &SMP_NA, &nb);
+            if r.take_attention() != Some(smp::SmpAttention::AuthorizePairing(value))
+                || r.confirm_numeric_comparison(true) != Ok(Vec::new())
+            {
+                return Err("responder did not ask its user to pair");
+            }
+        }
+        if r.method != smp::PairingMethod::NumericComparison
+            && r.state != smp::ResponderState::WaitDhKeyCheck
+        {
             return Err("responder did not advance to WaitDhKeyCheck");
         }
         Ok(ExchangeOutcome {
@@ -11054,8 +11076,8 @@ mod tests {
             // Eb pinned byte-for-byte: the table 2.2 responder
             // form swaps the nonce order and the address order
             // and uses IOcapB (the responder's own feature set:
-            // AuthReq 0x0D, OOB 0, DisplayYesNo).
-            let iocap_b: [u8; 3] = [0x0D, 0, smp::IoCapability::DisplayYesNo as u8];
+            // AuthReq 0x09 like the peer's, OOB 0, DisplayYesNo).
+            let iocap_b: [u8; 3] = [0x09, 0, smp::IoCapability::DisplayYesNo as u8];
             let want_eb = peer_f6(
                 &sbox,
                 &mac_key,
@@ -17509,7 +17531,7 @@ mod tests {
         // Peer commits Cb and reveals Nb.
         let nb: [u8; 16] = [0xBB; 16];
         let cb = peer_f4(&sbox, &peer_pk_x, &pump_pk_x, &nb, 0);
-        let na_ea = smp888_step_acls(
+        let mut na_ea = smp888_step_acls(
             &fake,
             &[
                 smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_CONFIRM, &cb),
@@ -17517,6 +17539,12 @@ mod tests {
             ],
             SMP888_HANDLE,
         );
+        // Just Works: this side started it, and still its user is asked
+        // before the DHKey Check leaves.
+        if na_ea.len() != 1 || smp_user_confirm(0, &SMP888_PEER_ADDR, true) != Some(true) {
+            return fail("initiator did not ask its user before the DHKey Check");
+        }
+        na_ea.extend(smp888_step_acls(&fake, &[], SMP888_HANDLE));
         if na_ea.len() != 2
             || na_ea[0].len() != 17
             || na_ea[0][0] != smp::SMP_PAIRING_RANDOM
@@ -17907,7 +17935,7 @@ mod tests {
         // Peer commits Cb and reveals Nb.
         let nb: [u8; 16] = [0xBB; 16];
         let cb = peer_f4(&sbox, &peer_pk_x, &pump_pk_x, &nb, 0);
-        let na_ea = smp888_step_acls(
+        let mut na_ea = smp888_step_acls(
             &fake,
             &[
                 smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_CONFIRM, &cb),
@@ -17915,6 +17943,12 @@ mod tests {
             ],
             SMP888_HANDLE,
         );
+        // Just Works: this side started it, and still its user is asked
+        // before the DHKey Check leaves.
+        if na_ea.len() != 1 || smp_user_confirm(0, &SMP888_PEER_ADDR, true) != Some(true) {
+            return fail("initiator did not ask its user before the DHKey Check");
+        }
+        na_ea.extend(smp888_step_acls(&fake, &[], SMP888_HANDLE));
         if na_ea.len() != 2
             || na_ea[0].len() != 17
             || na_ea[0][0] != smp::SMP_PAIRING_RANDOM
@@ -18087,6 +18121,14 @@ mod tests {
                 && e[9..15] == SMP888_PEER6[..]
                 && e[15] == 0x01
         });
+        // USER_CONFIRM_REQUEST: to authorise the pairing (hint 1), with the
+        // g2 value.
+        let mut asked = alloc::vec![0x0f, 0x00, 0x00, 0x00, 12, 0x00];
+        asked.extend_from_slice(&SMP888_PEER6);
+        asked.extend_from_slice(&[0x01, 0x01]);
+        let value = peer_g2(&sbox, &pump_pk_x, &peer_pk_x, &na, &nb);
+        asked.extend_from_slice(&value.to_le_bytes());
+        let confirmed = MGMT_CAPTURED.lock().contains(&asked);
         // The new key reaches userspace as LOAD_LONG_TERM_KEYS takes it
         // back: keep it, LE public peer, unauthenticated P-256, both
         // roles, 16 bytes, no EDIV or Rand.
@@ -18102,6 +18144,9 @@ mod tests {
         }
         reset_all();
         crate::mgmt::__test_reset();
+        if !confirmed {
+            return TestResult::Fail("PAIR_DEVICE did not ask the user to authorise Just Works");
+        }
         if !reported {
             return TestResult::Fail("the new long-term key was not reported to userspace");
         }
@@ -19431,7 +19476,7 @@ mod tests {
         }
         // The responder advertises the controller's
         // SET_IO_CAPABILITY value (default NoInputNoOutput); the
-        // byte-exact response below is DisplayYesNo + MITM, so
+        // byte-exact response below is DisplayYesNo, so
         // set it before the peer's Pairing Request arrives.
         let set_io = crate::mgmt::handle(&mgmt_frame(MGMT_OP_SET_IO_CAPABILITY, 0, &[0x01]));
         if set_io.len() != 1
@@ -19447,9 +19492,9 @@ mod tests {
             &[smp888_request_acl(SMP888_HANDLE, 0x06, 0x06)],
             SMP888_HANDLE,
         );
-        // Byte-exact Pairing Response: DisplayYesNo, bonding|SC|
-        // MITM, IdKey|Sign both directions.
-        if rsp.len() != 1 || rsp[0] != alloc::vec![0x02, 0x01, 0x00, 0x0D, 16, 0x06, 0x06] {
+        // Byte-exact Pairing Response: DisplayYesNo, bonding|SC and no
+        // MITM like the request, IdKey|Sign both directions.
+        if rsp.len() != 1 || rsp[0] != alloc::vec![0x02, 0x01, 0x00, 0x09, 16, 0x06, 0x06] {
             return fail("responder Pairing Response bytes wrong");
         }
         // Restore the default: the responder session already
@@ -19561,7 +19606,7 @@ mod tests {
         {
             return fail("responder did not answer DHKey Check with Eb");
         }
-        let iocap_b: [u8; 3] = [0x0D, 0x00, 0x01];
+        let iocap_b: [u8; 3] = [0x09, 0x00, 0x01];
         let want_eb = peer_f6(
             &sbox,
             &mac_key,
@@ -19877,9 +19922,14 @@ mod tests {
         if nb.len() != 1 || nb[0].code != smp::SMP_PAIRING_RANDOM {
             return fail("responder did not answer Random with its Random");
         }
-        let ea = match initiator.feed(&nb[0]) {
+        // Just Works: both users agree to pair.
+        let asked = initiator.feed(&nb[0]);
+        if asked != Ok(Vec::new()) || responder.confirm_numeric_comparison(true) != Ok(Vec::new()) {
+            return fail("the two sides did not ask their users");
+        }
+        let ea = match initiator.confirm_numeric_comparison(true) {
             Ok(out) => out,
-            Err(_) => return fail("initiator rejected the responder random"),
+            Err(_) => return fail("initiator did not take its user's yes"),
         };
         if ea.len() != 1 || ea[0].code != smp::SMP_PAIRING_DHKEY_CHECK {
             return fail("initiator did not answer Random with its DHKey Check");
@@ -23131,7 +23181,7 @@ mod tests {
                         peer_identity_addr: None,
                         peer_csrk: None,
                     });
-                    Some(core.encrypt_from_bond(conn_idx))
+                    Some(core.start_from_bond(conn_idx))
                 });
                 if asked != Some(Some(true)) {
                     return Err("encryption was not asked for");
@@ -23248,6 +23298,105 @@ mod tests {
         })
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_smp_pairing_policy);
+
+    /// Set the IO capability of controller 0 (mgmt SET_IO_CAPABILITY).
+    fn set_io_capability(io: smp::IoCapability) {
+        let frame = mgmt_frame(MGMT_OP_SET_IO_CAPABILITY, 0, &[io as u8]);
+        let _ = crate::mgmt::handle(&frame);
+    }
+
+    /// A peer gets the protection against a middleman that it asks for, or is
+    /// told why it cannot, whichever side sends the Pairing Request. So is
+    /// one that does no Secure Connections or only short keys.
+    fn smoke_pump_smp_refuses_what_it_cannot_give() -> TestResult {
+        let failed = |reason| [alloc::vec![smp::SMP_PAIRING_FAILED, reason]];
+        let peripheral = run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            smp888_bring_up_connect(&fake)?;
+            set_io_capability(smp::IoCapability::DisplayYesNo);
+            // The peer has no input and no output.
+            let ask = |auth_req: u8, key_size: u8| {
+                let features = [0x03, 0x00, auth_req, key_size, 0x00, 0x00];
+                let acl = smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_REQUEST, &features);
+                smp888_replenish(&fake, SMP888_HANDLE);
+                smp888_step_acls(&fake, &[acl], SMP888_HANDLE)
+            };
+            if ask(0x0D, 16) != failed(smp::SMP_FAILED_AUTH_REQUIREMENTS)
+                || ask(0x01, 16) != failed(smp::SMP_FAILED_AUTH_REQUIREMENTS)
+                || ask(0x09, 6) != failed(smp::SMP_FAILED_ENCRYPTION_KEY_SIZE)
+            {
+                return Err("a request was not refused with its reason");
+            }
+            if ask(0x09, 7).first().and_then(|pdu| pdu.first()) != Some(&smp::SMP_PAIRING_RESPONSE)
+            {
+                return Err("a request that can be met was refused");
+            }
+            Ok(())
+        });
+        if !matches!(peripheral, TestResult::Pass) {
+            return peripheral;
+        }
+        run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            let handle = gatt_client_bring_up_connected(fake.clone())?;
+            set_bondable(true);
+            set_io_capability(smp::IoCapability::DisplayYesNo);
+            for auth_req in [0x0Du8, 0x09] {
+                smp888_replenish(&fake, handle);
+                let ask = smp888_acl(handle, smp::SMP_SECURITY_REQUEST, &[auth_req]);
+                let out = smp888_step_acls(&fake, &[ask], handle);
+                if out.first().and_then(|pdu| pdu.get(3)) != Some(&auth_req) {
+                    return Err("the Pairing Request does not ask for what the peer wants");
+                }
+                let features = [0x03, 0x00, 0x09, 16, 0x00, 0x00];
+                let answer = smp888_acl(handle, smp::SMP_PAIRING_RESPONSE, &features);
+                let out = smp888_step_acls(&fake, &[answer], handle);
+                let refused = out == failed(smp::SMP_FAILED_AUTH_REQUIREMENTS);
+                if refused != (auth_req == 0x0D) {
+                    return Err("the peer did not get what it had asked for");
+                }
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_smp_refuses_what_it_cannot_give);
+
+    /// A Security Request on a link that has what it asks for already gives
+    /// the link a fresh key from the bond, and no new pairing.
+    fn smoke_pump_security_request_refreshes_the_key() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            let handle = gatt_client_bring_up_connected(fake.clone())?;
+            set_bondable(true);
+            let peer = [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
+            let bond = Bond {
+                key_size: 7,
+                ..id_bond(peer, [0x5C; 16])
+            };
+            let _ = store_bond(0, bond);
+            fake.enqueue_event(smp888_encryption_change_event(handle, 0, 1));
+            let _ = pump_once(0);
+            let ask = smp888_acl(handle, smp::SMP_SECURITY_REQUEST, &[0x09]);
+            let out = smp888_step_acls(&fake, &[ask], handle);
+            // The bond's key is 7 octets long.
+            let mut want = handle.to_le_bytes().to_vec();
+            want.extend_from_slice(&[0; 10]);
+            want.extend_from_slice(&[0x5C; 7]);
+            want.extend_from_slice(&[0; 9]);
+            if !out.is_empty()
+                || fake.sent_command_params().last() != Some(&(op::HCI_LE_START_ENCRYPTION, want))
+            {
+                return Err("the link did not get a fresh key from the bond");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_security_request_refreshes_the_key
+    );
 
     /// A peer's IRK, a private address made with it, and the identity the
     /// peer hands out with it (the sample of Vol 3 Part H Appendix D.7).

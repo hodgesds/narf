@@ -55,6 +55,7 @@ use narf_filesystem::bluetooth::{BT_SECURITY_FIPS, BT_SECURITY_HIGH, BT_SECURITY
 use zeroize::Zeroize;
 
 use crate::identity::{is_identity, rebuild};
+use crate::smp::cut_to_size;
 
 /// Maximum bonds held: as many keys as one LOAD_LONG_TERM_KEYS can
 /// carry (Linux `load_long_term_keys`, `max_key_count`).
@@ -161,6 +162,13 @@ impl Bond {
                 && is_identity(&id)
                 && (!is_identity(&self.peer_addr) || id == self.peer_addr)
         })
+    }
+
+    /// The LTK as the controller takes it: of the size agreed on, with
+    /// zeroes in place of the rest (Linux `hci_le_start_enc`,
+    /// `hci_le_ltk_request_evt`).
+    pub fn sized_ltk(&self) -> [u8; 16] {
+        cut_to_size(self.ltk, self.key_size)
     }
 
     /// Encode one bond as a record: peer address (7), LTK (16),

@@ -670,12 +670,16 @@ fn smoke_smp_initiator_just_works_walk() -> TestResult {
     }
 
     // Peer sends Pairing Random (Nb): Cb verifies, f5 derives,
-    // and Ea leaves.
+    // and Ea leaves when the user agrees to pair.
     let peer_random = crate::smp::Pdu {
         code: SMP_PAIRING_RANDOM,
         payload: nb.to_vec(),
     };
     let out = init.feed(&peer_random).expect("nb");
+    if !out.is_empty() || init.state != PairingState::WaitUserConfirm {
+        return TestResult::Fail("Just Works went on without its user");
+    }
+    let out = init.confirm_numeric_comparison(true).expect("user's yes");
     if out.len() != 1 {
         return TestResult::Fail("expected the DHKey Check Ea");
     }
@@ -829,10 +833,11 @@ fn smoke_smp_initiator_rejects_tampered_values() -> TestResult {
     // Arm 2: honest Cb, garbage Eb → BadDhKeyCheck at the end.
     let cb = confirm_value(&StubCrypto, &[0x66; 32], &[0x22; 32], &nb, 0);
     let mut init = to_wait_random(cb);
-    let out = match init.feed(&Pdu {
+    let fed = init.feed(&Pdu {
         code: SMP_PAIRING_RANDOM,
         payload: nb.to_vec(),
-    }) {
+    });
+    let out = match fed.and_then(|_| init.confirm_numeric_comparison(true)) {
         Ok(v) => v,
         _ => return TestResult::Fail("honest Cb did not advance the exchange"),
     };
@@ -938,7 +943,16 @@ fn run_loopback_exchange() -> Result<(), &'static str> {
     let step = xfer(step, 1)?; // Na
     let step = resp.feed(&step[0]).map_err(|_| "responder rejected Na")?;
     let step = xfer(step, 1)?; // Nb
-    let step = init.feed(&step[0]).map_err(|_| "initiator rejected Nb")?;
+    let out = init.feed(&step[0]).map_err(|_| "initiator rejected Nb")?;
+    let _ = xfer(out, 0)?;
+    // Both users agree to pair.
+    let out = resp
+        .confirm_numeric_comparison(true)
+        .map_err(|_| "responder did not ask its user")?;
+    let _ = xfer(out, 0)?;
+    let step = init
+        .confirm_numeric_comparison(true)
+        .map_err(|_| "initiator did not ask its user")?;
     let step = xfer(step, 1)?; // Ea
     let step = resp.feed(&step[0]).map_err(|_| "responder rejected Ea")?;
     let step = xfer(step, 1)?; // Eb
@@ -1072,7 +1086,7 @@ fn smoke_smp_public_key_validated_both_roles() -> TestResult {
     for (peer_x, on_curve, want) in [
         (0x66u8, true, None),
         (0x66, false, Some(PairingError::InvalidPublicKey)),
-        (0x22, true, Some(PairingError::InvalidPublicKey)),
+        (0x22, true, Some(PairingError::OwnPublicKey)),
     ] {
         let crypto = || GateCrypto {
             on_curve,
@@ -1147,15 +1161,13 @@ fn one(
     }
 }
 
-/// Just Works with the user asked on both sides. Returns the two
+/// Just Works, where the user is asked on both sides. Returns the two
 /// sessions with the responder holding the initiator's DHKey Check.
 fn run_just_works_to_consent() -> Result<GatePair, &'static str> {
     use crate::smp::{Initiator, PairingState, Responder, ResponderState, SmpAttention};
 
     let mut i = Initiator::new(GateCrypto::new(0xA0), [1; 7], [2; 7]);
     let mut r = Responder::new(GateCrypto::new(0xB0), [1; 7], [2; 7]);
-    i.confirm_just_works = true;
-    r.confirm_just_works = true;
     let req = i.start();
     let rsp = one(r.feed(&req))?;
     let pka = one(i.feed(&rsp))?;
@@ -1166,15 +1178,16 @@ fn run_just_works_to_consent() -> Result<GatePair, &'static str> {
     let _ = i.feed(&answer[0]).map_err(|_| "initiator rejected PKb")?;
     let na = one(i.feed(&answer[1]))?;
     let nb = one(r.feed(&na))?;
-    if r.state != ResponderState::WaitUserConfirm
-        || r.take_attention() != Some(SmpAttention::AuthorizePairing)
-    {
+    let Some(SmpAttention::AuthorizePairing(value)) = r.take_attention() else {
         return Err("responder went on without asking its user");
+    };
+    if r.state != ResponderState::WaitUserConfirm {
+        return Err("responder does not wait for its user");
     }
     let out = i.feed(&nb).map_err(|_| "initiator rejected Nb")?;
     if !out.is_empty()
         || i.state != PairingState::WaitUserConfirm
-        || i.take_attention() != Some(SmpAttention::AuthorizePairing)
+        || i.take_attention() != Some(SmpAttention::AuthorizePairing(value))
     {
         return Err("initiator went on without asking its user");
     }
@@ -1220,6 +1233,150 @@ fn smoke_smp_just_works_waits_for_the_user() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bluetooth/smp", smoke_smp_just_works_waits_for_the_user);
+
+/// What either role makes of a peer with `io`, `auth_req` and `key_size`,
+/// itself with `own_io` on a link that needs `level`.
+fn judge_features(
+    own_io: crate::smp::IoCapability,
+    level: u8,
+    peer: crate::smp::PairingFeatureExchange,
+) -> [Result<crate::smp::PairingMethod, crate::smp::PairingError>; 2] {
+    use crate::smp::{Initiator, Responder, SMP_PAIRING_REQUEST, SMP_PAIRING_RESPONSE};
+
+    let mut i = Initiator::with_io_capability(GateCrypto::new(0xA0), [1; 7], [2; 7], own_io);
+    // As after a Security Request that asks for the same.
+    i.match_peer(peer.auth_req);
+    if level > crate::smp::level_asked_for(own_io as u8, peer.auth_req) {
+        i.require_level(level);
+    }
+    let _ = i.start();
+    let as_initiator = i.feed(&peer.encode(SMP_PAIRING_RESPONSE));
+    let mut r = Responder::with_io_capability(GateCrypto::new(0xB0), [1; 7], [2; 7], own_io);
+    r.required_level = level;
+    let as_responder = r.feed(&peer.encode(SMP_PAIRING_REQUEST));
+    [
+        as_initiator.map(|_| i.method),
+        as_responder.map(|_| r.method),
+    ]
+}
+
+/// A key protected against a middleman is given to whoever asks for one, or
+/// the pairing is refused: by either role, for the peer's wish and for the
+/// link's need alike. Where this side has neither input nor output, only the
+/// link's own need counts, and a peer that asks for no protection gets Just
+/// Works.
+fn smoke_smp_protection_is_given_or_refused() -> TestResult {
+    use crate::smp::{
+        IoCapability, PairingError, PairingFeatureExchange, PairingMethod, AUTH_BONDING, AUTH_MITM,
+        AUTH_SC,
+    };
+    use narf_filesystem::bluetooth::{BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
+
+    let display = IoCapability::DisplayYesNo;
+    let none = IoCapability::NoInputNoOutput;
+    let plain = AUTH_BONDING | AUTH_SC;
+    let mitm = plain | AUTH_MITM;
+    let refused = Err(PairingError::AuthRequirements);
+    let just_works = Ok(PairingMethod::JustWorks);
+    let compare = Ok(PairingMethod::NumericComparison);
+    for (own_io, level, peer_io, auth_req, want) in [
+        (display, BT_SECURITY_MEDIUM, none as u8, mitm, refused),
+        (display, BT_SECURITY_MEDIUM, 0x00, mitm, refused),
+        // A capability that the specification does not define.
+        (display, BT_SECURITY_MEDIUM, 0x05, mitm, refused),
+        (display, BT_SECURITY_MEDIUM, display as u8, mitm, compare),
+        (display, BT_SECURITY_MEDIUM, none as u8, plain, just_works),
+        (none, BT_SECURITY_MEDIUM, display as u8, mitm, just_works),
+        (none, BT_SECURITY_MEDIUM, 0x05, mitm, just_works),
+        (none, BT_SECURITY_HIGH, display as u8, mitm, refused),
+        (display, BT_SECURITY_HIGH, none as u8, plain, refused),
+        (display, BT_SECURITY_HIGH, display as u8, plain, compare),
+        // Without Secure Connections there is no pairing.
+        (none, BT_SECURITY_MEDIUM, none as u8, AUTH_BONDING, refused),
+    ] {
+        let peer = PairingFeatureExchange {
+            io_capability: peer_io,
+            oob_data_flag: 0,
+            auth_req,
+            max_encryption_key_size: 16,
+            initiator_key_distribution: 0,
+            responder_key_distribution: 0,
+        };
+        if judge_features(own_io, level, peer) != [want, want] {
+            return TestResult::Fail("a pairing has another method than the two sides can do");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_protection_is_given_or_refused);
+
+/// The key is as long as the shorter of the two sides can use, from 7 octets
+/// on, and a full one where the link needs FIPS. A PDU too short to say is
+/// refused as such.
+fn smoke_smp_key_size_is_agreed() -> TestResult {
+    use crate::smp::{
+        IoCapability, PairingError, PairingFeatureExchange, Pdu, Responder, ResponderState,
+        AUTH_BONDING, AUTH_SC, SMP_PAIRING_RANDOM, SMP_PAIRING_REQUEST,
+    };
+    use narf_filesystem::bluetooth::{BT_SECURITY_FIPS, BT_SECURITY_MEDIUM};
+
+    let peer = |size| PairingFeatureExchange {
+        io_capability: IoCapability::DisplayYesNo as u8,
+        oob_data_flag: 0,
+        auth_req: AUTH_BONDING | AUTH_SC,
+        max_encryption_key_size: size,
+        initiator_key_distribution: 0,
+        responder_key_distribution: 0,
+    };
+    let short = Err(PairingError::KeySize);
+    for (level, size, fits) in [
+        (BT_SECURITY_MEDIUM, 6, false),
+        (BT_SECURITY_MEDIUM, 7, true),
+        (BT_SECURITY_MEDIUM, 0xFF, true),
+        (BT_SECURITY_FIPS, 15, false),
+        (BT_SECURITY_FIPS, 16, true),
+    ] {
+        let got = judge_features(IoCapability::DisplayYesNo, level, peer(size));
+        if got.iter().any(|g| g.is_ok() != fits) || (!fits && got != [short, short]) {
+            return TestResult::Fail("a key of the wrong size was agreed to");
+        }
+    }
+    let mut r = Responder::new(GateCrypto::new(0xB0), [1; 7], [2; 7]);
+    let cut = Pdu {
+        code: SMP_PAIRING_REQUEST,
+        payload: vec![0; 5],
+    };
+    if r.feed(&cut) != Err(PairingError::InvalidParameters) {
+        return TestResult::Fail("a request that is cut short was read");
+    }
+
+    for size in [7u8, 16] {
+        let mut r = Responder::new(GateCrypto::new(0xB0), [1; 7], [2; 7]);
+        let random = Pdu {
+            code: SMP_PAIRING_RANDOM,
+            payload: vec![0x5A; 16],
+        };
+        for pdu in [
+            peer(size).encode(SMP_PAIRING_REQUEST),
+            gate_public_key(0x66),
+            random,
+        ] {
+            if r.feed(&pdu).is_err() {
+                return TestResult::Fail("the pairing did not come as far as its key");
+            }
+        }
+        let used = usize::from(size);
+        if r.state != ResponderState::WaitUserConfirm
+            || r.key_size != size
+            || r.ltk[..used].iter().all(|b| *b == 0)
+            || r.ltk[used..].iter().any(|b| *b != 0)
+        {
+            return TestResult::Fail("the key is not as long as was agreed");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_key_size_is_agreed);
 
 /// Passkey Entry with both users typing, the initiator's first. Its
 /// confirm value waits for the responder's user, and the twenty rounds
@@ -1284,7 +1441,11 @@ fn run_offers(
     let _ = i.feed(pkb).map_err(|_| "initiator rejected PKb")?;
     let na = one(i.feed(cb))?;
     let nb = one(r.feed(&na))?;
-    let ea = one(i.feed(&nb))?;
+    let _ = i.feed(&nb).map_err(|_| "initiator rejected Nb")?;
+    if r.confirm_numeric_comparison(true) != Ok(Vec::new()) {
+        return Err("responder did not ask its user");
+    }
+    let ea = one(i.confirm_numeric_comparison(true))?;
     let eb = one(r.feed(&ea))?;
     let _ = i.feed(&eb).map_err(|_| "initiator rejected Eb")?;
     if i.state != PairingState::AuthComplete || r.state != ResponderState::AuthComplete {
@@ -1493,8 +1654,10 @@ fn smoke_smp_responder_full_walk() -> TestResult {
     if out.len() != 1 || out[0].code != SMP_PAIRING_RANDOM || out[0].payload != [0x55u8; 16] {
         return TestResult::Fail("responder didn't answer Na with Nb");
     }
-    if r.state != ResponderState::WaitDhKeyCheck {
-        return TestResult::Fail("state didn't advance to WaitDhKeyCheck");
+    if r.confirm_numeric_comparison(true) != Ok(Vec::new())
+        || r.state != ResponderState::WaitDhKeyCheck
+    {
+        return TestResult::Fail("the user's yes didn't advance to WaitDhKeyCheck");
     }
     if r.ltk == [0u8; 16] {
         return TestResult::Fail("LTK should be derived non-zero");
@@ -1502,7 +1665,8 @@ fn smoke_smp_responder_full_walk() -> TestResult {
 
     // Initiator's DHKey Check (Ea) — answered with Eb only when
     // Ea verifies; Eb is the table 2.2 swapped form under the
-    // responder's own IOcap ([0x0D, 0, DisplayYesNo]).
+    // responder's own IOcap ([0x09, 0, DisplayYesNo]: the initiator
+    // asked for no protection against a middleman).
     let ea = dhkey_check_value(
         &StubCrypto,
         &r.mac_key,
@@ -1532,7 +1696,7 @@ fn smoke_smp_responder_full_walk() -> TestResult {
             n1: &[0x55; 16],
             n2: &na,
             r: &[0u8; 16],
-            iocap: &[0x0D, 0, IoCapability::DisplayYesNo as u8],
+            iocap: &[0x09, 0, IoCapability::DisplayYesNo as u8],
             a1: &[0u8; 7],
             a2: &[0u8; 7],
         },

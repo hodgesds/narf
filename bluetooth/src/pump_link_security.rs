@@ -411,8 +411,8 @@ impl PumpCore {
                 self.encryption_stopped(conn_idx);
             } else {
                 self.learn_key(conn_idx);
-                // A pairing that leaves no bond is over now that the link
-                // has its key.
+                // A pairing with nothing left to hand out is over now that
+                // the link has its key.
                 let conn = &mut self.connections[conn_idx];
                 if conn.smp.as_ref().is_some_and(SmpSession::is_done) {
                     conn.smp = None;
@@ -459,19 +459,17 @@ impl PumpCore {
     }
 
     /// Record the level of the key the link now runs on, and find out
-    /// how long it is. An LE key from a pairing here is 16 bytes; one
-    /// that userspace loaded comes with its length.
+    /// how long it is, which for an LE key the pairing agreed on, here or
+    /// before userspace loaded it.
     fn learn_key(&mut self, conn_idx: usize) {
         let level = self.key_level(conn_idx);
         let bonded_size = self.bond_of(conn_idx).map(|b| b.key_size);
         let conn = &mut self.connections[conn_idx];
         conn.cipher.sec_level = level;
         if conn.le {
-            let paired_here = conn.smp.as_ref().is_some_and(SmpSession::keys_the_link);
-            conn.cipher.key_size = Some(match bonded_size {
-                Some(size) if !paired_here => size,
-                _ => FULL_KEY_SIZE,
-            });
+            let paired = conn.smp.as_ref().filter(|s| s.keys_the_link());
+            let size = paired.map(SmpSession::key_size).or(bonded_size);
+            conn.cipher.key_size = Some(size.unwrap_or(FULL_KEY_SIZE));
             return;
         }
         let handle = conn.handle;
@@ -712,15 +710,10 @@ impl PumpCore {
         let _ = self.hang_up(handle, DISCONNECT_REASON_AUTH_FAILURE);
     }
 
-    /// Have the LE link encrypted from its peer's bond. True when it is
-    /// encrypted already or will be, so that the controller is asked once.
-    pub(super) fn encrypt_from_bond(&mut self, conn_idx: usize) -> bool {
-        self.connections[conn_idx].encrypted || self.start_from_bond(conn_idx)
-    }
-
-    /// [`Self::encrypt_from_bond`], also when the link is encrypted with
-    /// another key.
-    fn start_from_bond(&mut self, conn_idx: usize) -> bool {
+    /// Have the LE link encrypted from its peer's bond, also when it is
+    /// encrypted already. True when that is under way, so that the
+    /// controller is asked once.
+    pub(super) fn start_from_bond(&mut self, conn_idx: usize) -> bool {
         let conn = &self.connections[conn_idx];
         if conn.cipher.starting {
             return true;
@@ -930,17 +923,7 @@ impl PumpCore {
             return self.start_from_bond(conn_idx);
         }
         let io = self.smp_io_capability();
-        if self
-            .start_pairing(handle, io, level >= BT_SECURITY_HIGH)
-            .is_err()
-        {
-            return false;
-        }
-        // A program asked for a channel, not for this pairing.
-        if let Some(SmpSession::Initiator(i)) = self.connections[conn_idx].smp.as_mut() {
-            i.confirm_just_works = true;
-        }
-        true
+        self.start_pairing(handle, io, level).is_ok()
     }
 
     /// Ask the central of an LE link for `level` with a Security Request
