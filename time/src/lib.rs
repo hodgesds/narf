@@ -15,6 +15,8 @@
 //! is fine for demo purposes until calibration lands.
 
 #![no_std]
+// `Box<_, SharedAlloc>` for the timers of sleepers and timeouts.
+#![feature(allocator_api)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
@@ -24,6 +26,7 @@ pub mod alarmtimer;
 pub mod clockevent;
 pub mod clocksource;
 mod creator;
+pub mod device_timer;
 pub mod hctosys;
 pub mod hpet;
 pub mod hrtimer;

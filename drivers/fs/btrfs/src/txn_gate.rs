@@ -42,13 +42,13 @@
 //! `inode_lock` before `btrfs_start_transaction`). An operation joined here
 //! therefore never waits for anything a commit waiting on it could hold.
 
-use alloc::collections::VecDeque;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -109,14 +109,14 @@ struct State {
     joined: usize,
     /// Joins per task, so code deep in an operation can tell whether the
     /// task running it is joined ([`TxnGate::joined_by_current`]).
-    owners: alloc::vec::Vec<(u64, usize)>,
+    owners: TcbVec<(u64, usize)>,
     /// A close is held, and by which task.
     closed: bool,
     closer: u64,
     /// Closes waiting, in arrival order: they go before any new join.
-    closers: VecDeque<u64>,
+    closers: TcbDeque<u64>,
     /// Every parked future, to wake when the state changes.
-    wakers: VecDeque<(u64, Waker)>,
+    wakers: TcbDeque<(u64, Waker)>,
 }
 
 impl State {
@@ -150,7 +150,7 @@ impl State {
         }
     }
 
-    fn take_wakers(&mut self) -> VecDeque<(u64, Waker)> {
+    fn take_wakers(&mut self) -> TcbDeque<(u64, Waker)> {
         core::mem::take(&mut self.wakers)
     }
 }

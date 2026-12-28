@@ -156,7 +156,10 @@ pub fn register_initcalls() {
         // action* is expressed with the RCU API this tree has. A CPU may still
         // be executing the text when `free` is called; only the grace period
         // establishes that none is.
-        narf_rcu::retire_box(alloc::boxed::Box::new(ReclaimOnGracePeriod(Some(alloc))));
+        // Shared: a reclaim worker drops it, whoever freed the text.
+        narf_rcu::retire_box(narf_lib::sync::with_shared_alloc(|| {
+            alloc::boxed::Box::new(ReclaimOnGracePeriod(Some(alloc)))
+        }));
     });
     // The benchmark suite, when built with it. Registers a `Late` initcall
     // that is a cmdline check and nothing else unless `bpf_bench` was asked

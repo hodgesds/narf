@@ -54,6 +54,7 @@
 
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::waker_list::WakerList;
 
 /// Fixed part of the baseline ELD, before the monitor name.
 pub const ELD_FIXED_BYTES: usize = 20;
@@ -416,10 +417,7 @@ pub fn bind_display_audio_component(ops: &'static (dyn DisplayAudioComponent + S
         }
         *slot = Some(ops);
     }
-    let waiters = core::mem::take(&mut *BIND_WAITERS.lock());
-    for waker in waiters {
-        waker.wake();
-    }
+    BIND_WAITERS.wake_all();
     true
 }
 
@@ -438,7 +436,9 @@ pub fn bind_display_audio_component(ops: &'static (dyn DisplayAudioComponent + S
 pub type DisplayAudioProvider = fn(u16, u16) -> bool;
 
 static PROVIDER: IrqSafeSpinLock<Option<DisplayAudioProvider>> = IrqSafeSpinLock::new(None);
-static BIND_WAITERS: IrqSafeSpinLock<Vec<core::task::Waker>> = IrqSafeSpinLock::new(Vec::new());
+/// Audio tasks that wait for the graphics driver, which wakes them from its own
+/// protection domain.
+static BIND_WAITERS: WakerList = WakerList::new();
 
 /// The display driver's registration-time statement of the functions it
 /// binds a component for (one display driver per system).
@@ -474,12 +474,7 @@ impl core::future::Future for DisplayAudioBound {
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<()> {
         // Register before checking, so a bind between the two still wakes.
-        {
-            let mut waiters = BIND_WAITERS.lock();
-            if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                waiters.push(cx.waker().clone());
-            }
-        }
+        BIND_WAITERS.add(cx.waker());
         if display_audio_component().is_some() {
             core::task::Poll::Ready(())
         } else {
@@ -988,7 +983,7 @@ pub mod tests {
         let woken = count.0.load(core::sync::atomic::Ordering::SeqCst);
         let ready = pinned.as_mut().poll(&mut cx).is_ready();
         unbind_display_audio_component();
-        BIND_WAITERS.lock().clear();
+        drop(BIND_WAITERS.take());
         if woken != 1 || !ready {
             return TestResult::Fail("the bind must wake the waiter once and complete it");
         }
