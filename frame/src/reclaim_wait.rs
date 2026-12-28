@@ -40,6 +40,10 @@ const MAX_RECLAIM_RETRIES: usize = 16;
 /// through several block devices, one above the other. With less it waits for kswapd.
 const RECLAIM_STACK: usize = narf_scheduler::stackful::DEFAULT_KERNEL_STACK_BYTES / 2;
 
+/// The same for clean cache that an allocation of the kernel takes back in place, which
+/// writes nothing.
+const IN_PLACE_STACK: usize = narf_scheduler::stackful::DEFAULT_KERNEL_STACK_BYTES / 4;
+
 /// Wakers a completion takes out of a queue per pass. They are woken after
 /// the queue lock drops; the pass repeats until no matching entry is left
 /// unwoken, so this bounds lock hold time, not the number of waiters.
@@ -331,7 +335,7 @@ pub(crate) fn wake_waiters_above_high() {
 
 /// Whether the caller may sleep. A BPF program's load from a user buffer and an
 /// interrupt that looks at the user stack fault where they may not.
-pub(crate) fn may_sleep() -> bool {
+fn may_sleep() -> bool {
     narf_scheduler::stackful::preempt_count() == 0
         && narf_rcu::reader_nesting() == 0
         && !narf_lib::context::in_irq()
@@ -390,6 +394,14 @@ fn stack_left() -> usize {
         Some((bottom, top)) if (bottom..top).contains(&here) => here - bottom,
         _ => 0,
     }
+}
+
+/// Whether an allocation of the kernel may take clean cache back in place: its caller may
+/// sleep, and a task with a stack of its own has enough of it left.
+pub(crate) fn may_reclaim_in_place() -> bool {
+    may_sleep()
+        && (narf_scheduler::stackful::current_stack_range().is_none()
+            || stack_left() >= IN_PLACE_STACK)
 }
 
 /// Run `f` with interrupts on, for a caller that may sleep and so depends on no state

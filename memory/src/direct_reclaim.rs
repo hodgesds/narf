@@ -109,28 +109,30 @@ pub fn direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize {
     freed
 }
 
-type MaySleepHook = fn() -> bool;
-static MAY_SLEEP_HOOK: AtomicUsize = AtomicUsize::new(0);
+type InPlaceHook = fn() -> bool;
+static IN_PLACE_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Install what says whether the caller may sleep: preemption is on, it is in no RCU
-/// section and in no interrupt. Without it [`reclaim_in_place`] does nothing.
-pub fn set_may_sleep_hook(hook: MaySleepHook) {
-    MAY_SLEEP_HOOK.store(hook as usize, Ordering::Release);
+/// Install what says whether the caller may reclaim in the middle of what it does: it may
+/// sleep, since preemption is on and it is in no RCU section and in no interrupt, and it
+/// has stack enough left. Without it [`reclaim_in_place`] does nothing.
+pub fn set_in_place_hook(hook: InPlaceHook) {
+    IN_PLACE_HOOK.store(hook as usize, Ordering::Release);
 }
 
-fn may_sleep() -> bool {
-    let hook = MAY_SLEEP_HOOK.load(Ordering::Acquire);
+fn may_reclaim_here() -> bool {
+    let hook = IN_PLACE_HOOK.load(Ordering::Acquire);
     if hook == 0 {
         return false;
     }
-    // SAFETY: only `set_may_sleep_hook` stores there, a `MaySleepHook`.
-    let hook: MaySleepHook = unsafe { core::mem::transmute(hook) };
+    // SAFETY: only `set_in_place_hook` stores there, an `InPlaceHook`.
+    let hook: InPlaceHook = unsafe { core::mem::transmute(hook) };
     hook()
 }
 
 /// An allocation of the kernel near `node` was refused that its user can do without. If
-/// its caller may sleep and holds no spinlock, take a batch of clean pages of files back
-/// that nobody has mapped, on `node` or else anywhere. Returns how many.
+/// its caller may sleep, holds no spinlock and has stack enough left, take a batch of
+/// clean pages of files back that nobody has mapped, on `node` or else anywhere. Returns
+/// how many.
 ///
 /// It may be called with locks held that sleep: it only takes from caches that nobody has
 /// locked, and neither waits nor writes nor unmaps.
@@ -138,7 +140,7 @@ fn may_sleep() -> bool {
 #[inline(never)]
 pub(crate) fn reclaim_in_place(node: usize) -> usize {
     // With what the context itself forbids: an interrupt, or a spinlock held.
-    if !crate::context::alloc_flags().may_reclaim() || !may_sleep() {
+    if !crate::context::alloc_flags().may_reclaim() || !may_reclaim_here() {
         return 0;
     }
     count_event(VmEvent::AllocstallNormal, 1);
