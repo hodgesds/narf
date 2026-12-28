@@ -23,6 +23,7 @@
 //! - [`listing`] — what `/proc/net/tcp` and `sock_diag` say of a connection.
 //! - `window` — the window offered to the peer, and what it lets in.
 //! - `fin_wait` — what follows our FIN, with a socket or without.
+//! - `peer_fin` — the peer's FIN, in its turn or before some of the data.
 //! - [`tw`] — connections in TIME-WAIT, and in FIN-WAIT-2 without a socket.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
@@ -41,6 +42,7 @@ pub mod listing;
 pub mod mem;
 pub mod mib;
 pub mod options;
+mod peer_fin;
 pub mod port_users;
 pub mod rack;
 pub mod recovery;

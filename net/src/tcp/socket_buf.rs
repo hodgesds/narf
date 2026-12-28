@@ -283,6 +283,8 @@ pub struct RecvBuf {
     ofo_truesize: usize,
     /// In-order bytes accepted so far: the stream offset of `rcv_nxt`.
     received: u64,
+    /// Where in the stream the peer's FIN is, if it came before some of the data.
+    fin: Option<u64>,
     /// Receive-buffer capacity in bytes.
     pub limit: usize,
 }
@@ -396,12 +398,37 @@ impl RecvBuf {
         self.in_order.capacity() + self.ofo_truesize
     }
 
+    /// Where the out-of-order data ends.
+    fn ofo_end(&self) -> Option<u64> {
+        let (at, run) = self.ofo.last_key_value()?;
+        Some(at + run.len() as u64)
+    }
+
     /// How far past `rcv_nxt` the out-of-order queue reaches (Linux
     /// `ooo_last_skb->end_seq - rcv_nxt`), 0 with no hole outstanding.
     pub fn ooo_span(&self) -> u32 {
-        self.ofo.last_key_value().map_or(0, |(&at, run)| {
-            (at + run.len() as u64).saturating_sub(self.received) as u32
-        })
+        let end = self.ofo_end().max(self.fin.map(|at| at + 1)).unwrap_or(0);
+        end.saturating_sub(self.received) as u32
+    }
+
+    /// Whether the data right before `seq` is there, past a gap.
+    pub fn holds_up_to(&self, seq: u32, rcv_nxt: u32) -> bool {
+        let at = self.received + u64::from(seq.wrapping_sub(rcv_nxt));
+        self.ofo_end() == Some(at)
+    }
+
+    /// The stream ends at `seq`, past a gap, and [`Self::fin_is_next`] says when it has got
+    /// that far. Whether that is new.
+    pub fn hold_fin(&mut self, seq: u32, rcv_nxt: u32) -> bool {
+        let at = self.received + u64::from(seq.wrapping_sub(rcv_nxt));
+        let known = self.fin.filter(|&fin| fin <= at);
+        self.fin = Some(known.unwrap_or(at));
+        known.is_none()
+    }
+
+    /// Whether the peer's FIN is all that was missing at `rcv_nxt`.
+    pub fn fin_is_next(&self) -> bool {
+        self.fin == Some(self.received)
     }
 
     /// In-order bytes the user can read now.
@@ -555,6 +582,10 @@ impl RecvBuf {
             self.uncharge(&run);
             pruned += run_truesize(&run);
         }
+        if pruned != 0 {
+            // It came with the last of them, or after.
+            self.fin = None;
+        }
         pruned != 0
     }
 
@@ -562,6 +593,7 @@ impl RecvBuf {
     /// wanted any more.
     pub fn purge_out_of_order(&mut self) {
         self.ofo.clear();
+        self.fin = None;
         self.ofo_bytes = 0;
         self.ofo_truesize = 0;
     }

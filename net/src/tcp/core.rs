@@ -157,6 +157,7 @@ fn rxtx_note_tx() {
 use super::fin_wait;
 use super::keepalive;
 use super::mib::{self, Mib};
+use super::peer_fin;
 use super::sack::{SackBlock, SackBook, SenderScoreboard};
 use super::socket_buf::{RecvBuf, SendBuf, DEFAULT_RCV_BUF, DEFAULT_SND_BUF};
 use super::state_machine::{DropCause, Shutdown, TcpState};
@@ -8676,8 +8677,8 @@ fn handle_in_syn_received(
     if !payload.is_empty() {
         advanced = enqueue_recv(arc, hdr.sequence, payload, None);
     }
-    if hdr.flags & FLAG_FIN != 0 {
-        process_fin(arc, hdr, payload.len());
+    if advanced || hdr.flags & FLAG_FIN != 0 {
+        peer_fin::receive(arc, hdr, payload.len());
     }
     if !payload.is_empty() || hdr.flags & FLAG_FIN != 0 {
         schedule_ack(arc, ack_need(hdr, payload.len(), advanced, win));
@@ -8801,8 +8802,8 @@ fn handle_in_established(
             parsed.timestamps.map(|(_, tsecr)| tsecr),
         );
     }
-    if hdr.flags & FLAG_FIN != 0 {
-        process_fin(arc, hdr, payload.len());
+    if advanced || hdr.flags & FLAG_FIN != 0 {
+        peer_fin::receive(arc, hdr, payload.len());
     }
     schedule_ack(arc, ack_need(hdr, payload.len(), advanced, win));
     pump_send(arc);
@@ -8892,8 +8893,8 @@ fn receive_after_our_fin(
             parsed.timestamps.map(|(_, tsecr)| tsecr),
         );
     }
-    if hdr.flags & FLAG_FIN != 0
-        && process_fin(arc, hdr, payload.len())
+    if (advanced || hdr.flags & FLAG_FIN != 0)
+        && peer_fin::receive(arc, hdr, payload.len())
         && fin_wait::fin_received(arc)
     {
         return;
@@ -9333,7 +9334,7 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
 
 /// `tcp_dsack_set`: `block` arrived twice, and the next segment we send says
 /// so (RFC 2883).
-fn dsack_set(t: &mut Tcb, block: SackBlock) {
+pub(super) fn dsack_set(t: &mut Tcb, block: SackBlock) {
     let on = narf_lib::sysctl::ipv4::TCP_DSACK.load(Ordering::Relaxed) != 0;
     if !on || !t.opts.sack_active {
         return;
@@ -9451,38 +9452,6 @@ fn enqueue_recv(
         t.rcv_mss_seen = len.min(u32::from(t.opts.our_mss.max(MIN_MSS)));
     }
     new_rcv != before
-}
-
-/// Accept the peer's FIN. The FIN occupies the sequence number right after
-/// the segment's payload; it is accepted only when that is `rcv_nxt`, i.e.
-/// every byte before it has arrived. A FIN that overtakes missing data is
-/// ignored — the peer retransmits it with the lost bytes — because
-/// accepting it would advance `rcv_nxt` over the hole and signal EOF with
-/// data still outstanding. Returns `true` if the FIN was accepted now.
-fn process_fin(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) -> bool {
-    let mut t = arc.lock();
-    if t.fin_received {
-        return false;
-    }
-    let fin_seq = hdr
-        .sequence
-        .wrapping_add((hdr.flags & FLAG_SYN != 0) as u32)
-        .wrapping_add(payload_len as u32);
-    if fin_seq != t.rcv_nxt {
-        return false;
-    }
-    t.fin_received = true;
-    t.rcv_nxt = t.rcv_nxt.wrapping_add(1);
-    // `tcp_fin`: what lies past the end of the stream is dropped.
-    t.recv_buf.purge_out_of_order();
-    t.sack_book.clear();
-    super::mem::settle(&mut t);
-    // FSM transitions: ESTABLISHED → CLOSE-WAIT; the FIN-WAIT callers
-    // handle their own transitions.
-    if matches!(t.state, TcpState::Established | TcpState::SynReceived) {
-        t.state = TcpState::CloseWait;
-    }
-    true
 }
 
 /// A peer that retransmits its FIN never got our ACK of it; acknowledge it

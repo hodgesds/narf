@@ -2661,7 +2661,9 @@ stay within `sk_rcvbuf` (`RecvBuf::can_ingest`), and the same sum counts against
 `tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch
 (`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
 runs furthest from the gap (`tcp_prune_ofo_queue`), and no SACK block names what
-was dropped. The peer's FIN drops all of them.
+was dropped. A FIN past a gap, with data or without, is held and named like the
+data before it (`tcp::peer_fin`), and the segment that fills the gap ends the
+stream (`tcp_ofo_queue`). The peer's FIN drops all that is still held.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
 IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the

@@ -47,6 +47,7 @@ use crate::tcp::window::receive_window;
 
 mod dual_stack;
 mod keepalive;
+mod peer_fin;
 mod tw_socks;
 mod window;
 
