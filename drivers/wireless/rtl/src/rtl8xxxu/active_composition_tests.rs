@@ -219,7 +219,8 @@ impl Harness {
         let power = calibration
             .permission(&domain.lock(), 1)
             .map_err(|_| "probe qualified power")?;
-        let source = Cap::<FirmwareBlob, Read>::bootstrap();
+        let source = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let proof = Proof::model(calibration, power, source, domain.clone());
         let network = plan(factory.mac);
         let mut peer = Peer::new(network, protected);

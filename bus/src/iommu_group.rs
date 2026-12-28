@@ -35,7 +35,8 @@ const REQ_ACS_FLAGS: u16 = 0x0001 | 0x0004 | 0x0008 | 0x0010;
 /// `PCI_ACS_EC`: P2P Egress Control (never assumed hard-wired).
 const ACS_EC: u16 = 0x0020;
 
-static GROUPS: IrqSafeSpinLock<Option<Vec<(BusAddr, u32)>>> = IrqSafeSpinLock::new(None);
+static GROUPS: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbVec<(BusAddr, u32)>>> =
+    IrqSafeSpinLock::new(None);
 
 /// Whether the platform has IOMMU groups (see module doc).
 pub fn groups_active() -> bool {
@@ -148,8 +149,34 @@ fn alloc_id(groups: &[(BusAddr, u32)]) -> u32 {
     id
 }
 
+/// The SMMU StreamID firmware assigns `d`, when it assigns one.
+/// Only segment 0 has a 16-bit requester ID.
+fn stream_id(d: &BusDevice) -> Option<u32> {
+    let a = pci_cfg::pcie_addr(d)?;
+    if a.segment != 0 {
+        return None;
+    }
+    narf_io::smmuv3::sid_for(narf_io::iommu::Bdf::new(a.bus, a.device, a.function))
+}
+
 /// `pci_device_group` for one function against the groups assigned so far.
 fn device_group(groups: &[(BusAddr, u32)], d: &BusDevice) -> u32 {
+    // Requesters firmware maps onto one SMMU StreamID are
+    // indistinguishable to the IOMMU (Linux groups them likewise:
+    // one `iommu_fwspec` stream, one group). They must share the
+    // default domain, or the second attach would have to overwrite
+    // the shared STE — the backend now refuses that, so grouping
+    // is what makes shared-SID devices usable at all.
+    if let Some(sid) = stream_id(d) {
+        let devices = crate::registry::devices();
+        for (addr, id) in groups {
+            if let Some(other) = devices.iter().find(|t| t.addr == *addr) {
+                if stream_id(other) == Some(sid) {
+                    return *id;
+                }
+            }
+        }
+    }
     // The DMA alias chain: an alias already in a group decides.
     let mut pdev = dma_alias_root(d);
     if let Some(g) = group_of(groups, pdev.addr) {
@@ -191,9 +218,11 @@ fn sync_member(addr: BusAddr, group: u32) {
     }
 }
 
-fn ensure(g: &mut Option<Vec<(BusAddr, u32)>>) -> &mut Vec<(BusAddr, u32)> {
+fn ensure(
+    g: &mut Option<narf_lib::tcb_arena::TcbVec<(BusAddr, u32)>>,
+) -> &mut narf_lib::tcb_arena::TcbVec<(BusAddr, u32)> {
     g.get_or_insert_with(|| {
-        let mut groups = Vec::new();
+        let mut groups = narf_lib::tcb_arena::TcbVec::new();
         for d in crate::registry::devices() {
             if pci_cfg::pcie_addr(&d).is_none() {
                 continue;
@@ -279,6 +308,7 @@ pub fn type_show() -> &'static str {
     match narf_io::iommu::mode() {
         narf_io::iommu::IommuMode::PerDomain => "DMA",
         narf_io::iommu::IommuMode::Identity => "identity",
+        narf_io::iommu::IommuMode::Blocked => "blocked",
         narf_io::iommu::IommuMode::Disabled => "unknown",
     }
 }

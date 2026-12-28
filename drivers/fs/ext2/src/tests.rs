@@ -4070,6 +4070,10 @@ fn smoke_ext2_new_nodes_are_born_with_owner_and_mode() -> TestResult {
         Some(Ok(dir)) if dir.dir_owners() == (70_000, 80_000) && dir.dir_mode() == 0o2700 => {}
         _ => return TestResult::Fail("the new directory has another owner or mode"),
     }
+    match poll_once(root.symlink_with_owner("link", "own", 70_000, 80_000)) {
+        Some(Ok(link)) if link.owners() == (70_000, 80_000) => {}
+        _ => return TestResult::Fail("the new symlink has another owner"),
+    }
     // Device nodes are not made here.
     let device = root.mknod("null", FileType::Special, 0x103);
     if !matches!(poll_once(device), Some(Err(FsError::Unsupported))) {
@@ -13523,3 +13527,4 @@ kernel_test_in!(
 );
 
 mod fscrypt;
+mod large_blocks;

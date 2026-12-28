@@ -170,7 +170,9 @@ fn required_link(blob: &[u8], ph: u32) -> Option<RequiredOpp> {
 }
 
 /// `opp-shared` tables already built, by node path (`_managed_opp`).
-static SHARED: IrqSafeSpinLock<Vec<(String, Weak<OppTable>)>> = IrqSafeSpinLock::new(Vec::new());
+static SHARED: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(narf_lib::tcb_arena::TcbString, Weak<OppTable>)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `dev_pm_opp_of_add_table(dev)`.
 pub fn add_table(blob: &[u8], dev_path: &str) -> Result<Arc<OppTable>, OppError> {
@@ -200,7 +202,7 @@ pub fn add_table_indexed(
         let g = SHARED.lock();
         if let Some(t) = g
             .iter()
-            .find(|(p, _)| *p == table_np.path)
+            .find(|(p, _)| p.as_str() == table_np.path.as_str())
             .and_then(|(_, w)| w.upgrade())
         {
             // `parsed_static_opps++`.
@@ -217,7 +219,10 @@ pub fn add_table_indexed(
     if shared {
         let mut g = SHARED.lock();
         g.retain(|(_, w)| w.strong_count() > 0);
-        g.push((table_np.path.clone(), Arc::downgrade(&table)));
+        g.push((
+            narf_lib::tcb_arena::TcbString::copy_from_str(&table_np.path),
+            Arc::downgrade(&table),
+        ));
     }
     Ok(table)
 }
@@ -248,7 +253,7 @@ fn add_table_v2(blob: &[u8], table: &Arc<OppTable>, table_np: &Node) -> Result<(
                 None => return Err(OppError::NoDevice),
             }
         }
-        table.inner.lock().required_tables = tables;
+        table.inner.lock().required_tables = tables.into();
     }
     let mut count = 0;
     for child in &children {
@@ -270,9 +275,14 @@ fn add_table_v2(blob: &[u8], table: &Arc<OppTable>, table_np: &Node) -> Result<(
 
 /// `_opp_remove_all_static`.
 fn remove_all_static(table: &OppTable) {
-    let removed: Vec<Opp> = {
+    let removed: narf_lib::tcb_arena::TcbVec<Opp> = {
         let mut g = table.inner.lock();
-        let (stat, dynamic): (Vec<Opp>, Vec<Opp>) = g.opps.drain(..).partition(|o| !o.dynamic);
+        let (stat, dynamic): (
+            narf_lib::tcb_arena::TcbVec<Opp>,
+            narf_lib::tcb_arena::TcbVec<Opp>,
+        ) = core::mem::take(&mut g.opps)
+            .into_iter()
+            .partition(|o| !o.dynamic);
         g.opps = dynamic;
         stat
     };

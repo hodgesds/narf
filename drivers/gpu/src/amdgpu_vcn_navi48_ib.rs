@@ -7,7 +7,7 @@ use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};
 use ib_words as words;
 
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     pub(super) async fn prove_ibs(
         &mut self,
         observer: &mut impl Observer,

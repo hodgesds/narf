@@ -185,7 +185,8 @@ fn fixture() -> (Pool, Engine<Fake>, gmc::Aperture, MmioRegion) {
             traps: Vec::new(),
             base: 0xb_0000_0000,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             gc: GC,
             nbio: NBIO,
@@ -544,7 +545,8 @@ fn rdna2_sdma_exact_layout_precedes_allocation_and_keeps_native_gate() -> TestRe
             }
             let (pool, engine, _, _) = fixture();
             drop(engine);
-            let authority = Cap::bootstrap();
+            let authority = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             authority.revoke();
             // SAFETY: inert mapping; constructor must perform no device I/O.
             let sdma = unsafe { Sdma::new_rdna2(&gpu, authority, &pool) }.unwrap();
@@ -573,7 +575,15 @@ fn rdna2_sdma_exact_layout_precedes_allocation_and_keeps_native_gate() -> TestRe
                 let (pool, engine, _, _) = fixture();
                 drop(engine);
                 // SAFETY: invalid metadata must reject before I/O or allocation.
-                if unsafe { Sdma::new_rdna2(&gpu, Cap::bootstrap(), &pool) }.is_ok()
+                if unsafe {
+                    Sdma::new_rdna2(
+                        &gpu,
+                        Cap::bootstrap_with(&crate::creator::creator())
+                            .expect("creator-gated mint (#1538)"),
+                        &pool,
+                    )
+                }
+                .is_ok()
                     || pool.available() != BYTES
                 {
                     return TestResult::Fail("invalid RDNA2 SDMA bank allocated backing");

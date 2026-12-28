@@ -31,6 +31,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_bus::pci_events::PciEvent;
 use narf_bus::registry::BusRegistryCap;
@@ -340,7 +341,7 @@ enum Pending {
     Msi(PcieAddr),
 }
 
-static PENDING: IrqSafeSpinLock<Vec<Pending>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: IrqSafeSpinLock<TcbVec<Pending>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Held by the one context applying [`PENDING`], so updates land in the
 /// order they were reported.

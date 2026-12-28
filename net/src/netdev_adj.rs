@@ -33,8 +33,8 @@
 //! Not modelled: the adjacency `private` pointer and lockdep's
 //! `nested_level`.
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -94,10 +94,10 @@ impl Node {
     }
 }
 
-type Graph = BTreeMap<DevUid, Node>;
+type Graph = TcbMap<DevUid, Node>;
 
 /// Every device with a neighbour (or a non-initial level), by uid.
-static GRAPH: IrqSafeSpinLock<Graph> = IrqSafeSpinLock::new(BTreeMap::new());
+static GRAPH: IrqSafeSpinLock<Graph> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `struct netdev_notifier_changeupper_info` beyond `info.dev` (the lower
 /// device): the upper device, whether the link is the master link, and

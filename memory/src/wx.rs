@@ -44,10 +44,9 @@
 
 extern crate alloc as alloc_crate;
 
-use alloc_crate::collections::BTreeMap;
-
 use narf_capabilities::{CapError, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::address_space::{AddressSpace, AddressSpaceError, RegionPerms};
 use crate::bpf_text::Jit;
@@ -188,7 +187,7 @@ pub fn is_jit_code(perms: RegionPerms) -> bool {
 // inventing a second mechanism, and it is revoked on task exit through the
 // existing exit-observer fan-out.
 //
-// `Cap::bootstrap()` allocates an object-table slot per call, so it is called
+// `Cap::bootstrap_with` allocates an object-table slot per call, so it is called
 // **once per grant**, never per `mprotect` — see `feedback_cap_bootstrap_hot_path`.
 
 /// A task's standing with respect to the JIT authority.
@@ -206,7 +205,20 @@ enum JitState {
     Denied,
 }
 
-static JIT_GRANTS: IrqSafeSpinLock<Option<BTreeMap<u64, JitState>>> = IrqSafeSpinLock::new(None);
+static JIT_GRANTS: IrqSafeSpinLock<Option<TcbVec<(u64, JitState)>>> = IrqSafeSpinLock::new(None);
+
+fn jit_get(map: &[(u64, JitState)], task: u64) -> Option<&JitState> {
+    map.iter().find(|(t, _)| *t == task).map(|(_, s)| s)
+}
+
+fn jit_insert(map: &mut TcbVec<(u64, JitState)>, task: u64, state: JitState) -> Option<JitState> {
+    if let Some(slot) = map.iter_mut().find(|(t, _)| *t == task) {
+        Some(core::mem::replace(&mut slot.1, state))
+    } else {
+        map.push((task, state));
+        None
+    }
+}
 
 /// Initialise the JIT grant registry. Boot calls this alongside the other
 /// per-task state tables.
@@ -218,7 +230,7 @@ static JIT_GRANTS: IrqSafeSpinLock<Option<BTreeMap<u64, JitState>>> = IrqSafeSpi
 pub fn jit_grants_init() {
     let mut g = JIT_GRANTS.lock();
     if g.is_none() {
-        *g = Some(BTreeMap::new());
+        *g = Some(TcbVec::new());
     }
 }
 
@@ -230,12 +242,13 @@ pub fn jit_grants_init() {
 /// prior [`deny_jit`].
 pub fn grant_jit(task: u64) -> JitCap {
     let mut g = JIT_GRANTS.lock();
-    let map = g.get_or_insert_with(BTreeMap::new);
-    if let Some(JitState::Granted(c)) = map.get(&task) {
+    let map = g.get_or_insert_with(TcbVec::new);
+    if let Some(JitState::Granted(c)) = jit_get(map, task) {
         return *c;
     }
-    let cap = JitCap::bootstrap();
-    map.insert(task, JitState::Granted(cap));
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    jit_insert(map, task, JitState::Granted(cap));
     cap
 }
 
@@ -247,8 +260,8 @@ pub fn grant_jit(task: u64) -> JitCap {
 /// on a live task would last exactly until its next syscall.
 pub fn deny_jit(task: u64) {
     let mut g = JIT_GRANTS.lock();
-    let map = g.get_or_insert_with(BTreeMap::new);
-    let prior = map.insert(task, JitState::Denied);
+    let map = g.get_or_insert_with(TcbVec::new);
+    let prior = jit_insert(map, task, JitState::Denied);
     drop(g);
     if let Some(JitState::Granted(cap)) = prior {
         cap.revoke();
@@ -261,7 +274,7 @@ pub fn deny_jit(task: u64) {
 /// [`jit_cap_default_policy`] on the `mprotect` path, or a task that was
 /// never explicitly granted can perform no RW→RX flip at all.
 pub fn jit_cap(task: u64) -> Option<JitCap> {
-    match JIT_GRANTS.lock().as_ref()?.get(&task) {
+    match JIT_GRANTS.lock().as_ref().and_then(|m| jit_get(m, task)) {
         Some(JitState::Granted(c)) => Some(*c),
         Some(JitState::Denied) | None => None,
     }
@@ -291,7 +304,7 @@ pub fn jit_cap(task: u64) -> Option<JitCap> {
 pub fn jit_cap_default_policy(task: u64) -> Option<JitCap> {
     {
         let g = JIT_GRANTS.lock();
-        match g.as_ref().and_then(|m| m.get(&task)) {
+        match g.as_ref().and_then(|m| jit_get(m, task)) {
             Some(JitState::Granted(c)) => return Some(*c),
             // A standing policy denial. Not re-granted.
             Some(JitState::Denied) => return None,
@@ -312,7 +325,11 @@ pub fn jit_cap_default_policy(task: u64) -> Option<JitCap> {
 /// because task ids are recycled: leaving a denial behind would make a *future*
 /// unrelated task inherit this one's revocation.
 pub fn revoke_jit(task: u64) {
-    let taken = JIT_GRANTS.lock().as_mut().and_then(|m| m.remove(&task));
+    let taken = JIT_GRANTS.lock().as_mut().and_then(|m| {
+        m.iter()
+            .position(|(t, _)| *t == task)
+            .map(|at| m.remove(at).1)
+    });
     if let Some(JitState::Granted(cap)) = taken {
         cap.revoke();
     }
@@ -324,8 +341,8 @@ pub fn jit_grant_count() -> usize {
         .lock()
         .as_ref()
         .map(|m| {
-            m.values()
-                .filter(|s| matches!(s, JitState::Granted(_)))
+            m.iter()
+                .filter(|(_, s)| matches!(s, JitState::Granted(_)))
                 .count()
         })
         .unwrap_or(0)
@@ -334,7 +351,7 @@ pub fn jit_grant_count() -> usize {
 /// Test-only reset.
 #[doc(hidden)]
 pub fn __reset_jit_grants_for_test() {
-    *JIT_GRANTS.lock() = Some(BTreeMap::new());
+    *JIT_GRANTS.lock() = Some(TcbVec::new());
 }
 
 /// Why a capability-gated `mprotect` was refused.
@@ -430,7 +447,7 @@ fn smoke_wx_jit_grant_lifecycle() -> TestResult {
     let first = grant_jit(TASK);
     let second = grant_jit(TASK);
     if first.slot().index != second.slot().index {
-        // `Cap::bootstrap()` allocates an object-table slot per call — minting
+        // `Cap::bootstrap_with` allocates an object-table slot per call — minting
         // a second one per grant would leak slots and make revocation
         // ambiguous about which authority it killed.
         return TestResult::Fail("re-granting minted a second object-table entry");
@@ -510,7 +527,8 @@ fn smoke_wx_jit_mprotect_rwx_needs_live_cap() -> TestResult {
     {
         return TestResult::Fail("map_region failed");
     }
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let rwx = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::EXEC;
     if jit_mprotect(&cap, &space, base, 0x1000, rwx).is_err() {
         return TestResult::Fail("a live JIT cap could not make an RX mapping RWX");

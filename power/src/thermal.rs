@@ -57,6 +57,7 @@ use narf_event_bus::{
     Subscriber as BusSubscriber, TopicRegistry,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// Cap-type marker for the thermal control surface.
 /// `Cap<Thermal, Grant>` authorises zone registration + subscriber
@@ -149,6 +150,15 @@ pub trait CoolingDevice: Send + Sync + core::fmt::Debug {
     /// already-on (#1223). Default: no-op; devices without
     /// cached power state need no override.
     fn reset_cached_power(&self) {}
+    /// Domain `set_level`/`reset_cached_power` run nested in at
+    /// dispatch (#4011 S4): the ACPI/platform family by default
+    /// (ACPI fans, PWM fans, devfreq); a device owned by another
+    /// family overrides (hwmon DRIVER_3, iwlwifi DRIVER_0). The
+    /// callback's domain-tagged allocations must not escape to
+    /// the thermal caller; levels cross by value.
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::ACPI
+    }
 }
 
 /// Topic name for thermal events. Reserved-root `power.` namespace
@@ -176,7 +186,7 @@ pub struct TripReading<'a> {
     /// Tells the zone's trip points apart.
     pub trip: u8,
     /// The ACPI paths of the devices the trip point is bound to.
-    pub devices: &'a [String],
+    pub devices: &'a [narf_aml::SharedString],
     /// The temperature is at or above the trip point.
     pub throttle: bool,
     pub trend: Trend,
@@ -217,7 +227,7 @@ fn next_target(
 struct Cooling {
     dev: Arc<dyn CoolingDevice>,
     /// One for each trip point bound to it.
-    instances: Vec<Instance>,
+    instances: TcbVec<Instance>,
     /// The level it was last driven to; `None` before that, and after a
     /// resume.
     driven: Option<u8>,
@@ -245,11 +255,11 @@ impl Cooling {
 }
 
 struct Registry {
-    zones: Vec<ThermalZone>,
+    zones: TcbVec<ThermalZone>,
     /// Bus publisher; minted at `init()` time. Replaces the old
     /// `subscribers: Vec<Box<dyn Fn(&ThermalEvent)>>` callback list.
     publisher: Option<BusPublisher<ThermalEvent>>,
-    cooling_devices: Vec<Cooling>,
+    cooling_devices: TcbVec<Cooling>,
     /// Somebody is in [`drive_cooling`].
     driving: bool,
     /// Active-cooling governor. When set, each crossing in a zone that is not
@@ -296,7 +306,8 @@ impl From<CapError> for ThermalError {
 /// `StepPolicy` active-cooling governor.
 pub fn init() {
     narf_event_bus::init();
-    let reg_cap: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg_cap: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let publisher = match create_topic::<ThermalEvent>(&reg_cap, TOPIC, CAPACITY) {
         Ok((_id, p)) => Some(p),
         // NameTaken happens on `init()` re-entry (the bus topic
@@ -304,9 +315,9 @@ pub fn init() {
         Err(_) => None,
     };
     *REG.lock() = Some(Registry {
-        zones: Vec::new(),
+        zones: TcbVec::new(),
         publisher,
-        cooling_devices: Vec::new(),
+        cooling_devices: TcbVec::new(),
         driving: false,
         policy: Some(Box::new(StepPolicy)),
         last_level: None,
@@ -329,7 +340,7 @@ pub fn register_cooling_device(
         .cooling_devices
         .push(Cooling {
             dev,
-            instances: Vec::new(),
+            instances: TcbVec::new(),
             driven: None,
         });
     drive_cooling();
@@ -418,6 +429,7 @@ fn drive_cooling() {
                 None => return,
             }
         };
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(dev.domain());
         dev.set_level(level);
     }
 }
@@ -435,9 +447,9 @@ pub fn manage_zone(zone: u32, trips: &[TripReading<'_>]) {
                 continue;
             };
             let (current, max) = (cooling.state(), cooling.max_state());
-            let mut instances: Vec<Instance> = trips
+            let mut instances: TcbVec<Instance> = trips
                 .iter()
-                .filter(|trip| trip.devices.iter().any(|device| device == path))
+                .filter(|trip| trip.devices.iter().any(|device| &**device == path))
                 .map(|trip| {
                     let last = cooling
                         .instances
@@ -475,6 +487,8 @@ pub fn resume_cooling() -> Result<(), ThermalError> {
         let mut r = REG.lock();
         let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
         for cooling in &mut reg.cooling_devices {
+            let _scope =
+                narf_scheduler::domain_scope::NestedDomainScope::enter(cooling.dev.domain());
             cooling.dev.reset_cached_power();
             cooling.driven = None;
         }

@@ -145,7 +145,14 @@ kernel_test_in!(
 fn install(
     connectors: Vec<IntelConnector>,
     fwnodes: Vec<Option<Fwnode>>,
-) -> (Vec<IntelConnector>, Option<Vec<Option<Fwnode>>>, u32, u32) {
+) -> (
+    narf_lib::tcb_arena::TcbVec<IntelConnector>,
+    Option<narf_lib::tcb_arena::TcbVec<Option<Fwnode>>>,
+    u32,
+    u32,
+) {
+    let connectors: narf_lib::tcb_arena::TcbVec<_> = connectors.into_iter().collect();
+    let fwnodes: narf_lib::tcb_arena::TcbVec<_> = fwnodes.into_iter().collect();
     let mut s = OOB.lock();
     let old = (
         core::mem::replace(&mut s.connectors, connectors),

@@ -374,3 +374,71 @@ fn smoke_pageattr_aarch64_refuses_retype() -> TestResult {
 }
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("memory/pageattr", smoke_pageattr_aarch64_refuses_retype);
+
+/// Protection-key tagging (#4011 S5): every kernel alias of a
+/// tagged page carries the key in a 4 KiB leaf, the record is
+/// visible and refuses a second tagging, clearing restores
+/// key 0, and a bad key refuses before touching anything.
+#[cfg(target_arch = "x86_64")]
+fn smoke_pageattr_protection_key_tagging() -> TestResult {
+    use crate::pageattr::{
+        clear_pages_protection_key, keyed_pages, protection_key_of_page, set_pages_protection_key,
+        set_va_range_protection_key,
+    };
+    use crate::x86_64::paging::{leaf_flags_at, PtFlags};
+    use crate::VirtAddr;
+
+    if !crate::pageattr::supported() {
+        return TestResult::Skip("no live direct map / kernel root");
+    }
+    let Ok(frame) = crate::alloc_frame() else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let phys = frame.start_address();
+    let root = crate::bpf_text::kernel_root_for_mapping().expect("kernel root recorded");
+    let alias = VirtAddr::new(phys.raw() | crate::addr::direct_map_base());
+    let key_of = |va: VirtAddr| {
+        // SAFETY: read-only walk of the live kernel root.
+        unsafe { leaf_flags_at(root, va) }.map(|(flags, size)| (flags.pk_of(), size))
+    };
+    // SAFETY: refused before any page-table access.
+    if unsafe { set_pages_protection_key(&[frame], 16) } != Err(PageAttrError::BadKey) {
+        crate::free_frame(frame);
+        return TestResult::Fail("out-of-budget key accepted");
+    }
+    let before = keyed_pages();
+    // SAFETY: the frame is exclusively owned here and cleared
+    // below before it is freed.
+    if unsafe { set_pages_protection_key(&[frame], 15) }.is_err() {
+        crate::free_frame(frame);
+        return TestResult::Fail("key tagging refused");
+    }
+    let tagged = protection_key_of_page(phys) == Some(15)
+        && keyed_pages() == before + 1
+        && key_of(alias) == Some((15, 4096));
+    // A second tagging of the same page refuses, and the VA-range
+    // form is idempotent for the same key.
+    // SAFETY: as above; the refusal changes nothing.
+    let second = unsafe { set_pages_protection_key(&[frame], 15) } == Err(PageAttrError::Busy);
+    // SAFETY: as above; already tagged with this key.
+    let idempotent = unsafe { set_va_range_protection_key(alias.raw(), 4096, 15) } == Ok(0);
+    // SAFETY: as above; restores key 0 before the frame is freed.
+    let cleared = unsafe { clear_pages_protection_key(&[frame]) }.is_ok()
+        && protection_key_of_page(phys).is_none()
+        && keyed_pages() == before
+        && key_of(alias) == Some((0, 4096));
+    let _ = PtFlags::PK_MASK;
+    crate::free_frame(frame);
+    if !tagged {
+        return TestResult::Fail("tagged page alias does not carry key 15");
+    }
+    if !second || !idempotent {
+        return TestResult::Fail("second tagging / idempotent range tagging wrong");
+    }
+    if !cleared {
+        return TestResult::Fail("clearing did not restore key 0");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("memory/pageattr", smoke_pageattr_protection_key_tagging);

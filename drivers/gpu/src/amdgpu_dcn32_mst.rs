@@ -196,7 +196,8 @@ pub(crate) mod tests {
         let bench = Bench::new();
         let regs = Regs {
             window: crate::amdgpu_reg_window::Window::new(bench.gpu.regs),
-            authority: narf_capabilities::Cap::bootstrap(),
+            authority: narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         };
         (regs, bench)
     }

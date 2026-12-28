@@ -278,7 +278,7 @@ fn smoke_iwl_six_ghz_live_tpe_replacement_omission_and_response_without_tpe() ->
                     hardware,
                     connection,
                     ..
-                } = &mut *state;
+                } = state.as_mut();
                 run(
                     connection
                         .as_mut()

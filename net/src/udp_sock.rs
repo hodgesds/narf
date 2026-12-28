@@ -31,6 +31,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -2161,7 +2162,7 @@ fn smoke_udp_broadcast_classification() -> TestResult {
 }
 kernel_test_in!("net/udp", smoke_udp_broadcast_classification);
 
-static WIRE_CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+static WIRE_CAPTURE: IrqSafeSpinLock<TcbVec<Vec<u8>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn wire_capture_send(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     WIRE_CAPTURE.lock().push(frame.to_vec());

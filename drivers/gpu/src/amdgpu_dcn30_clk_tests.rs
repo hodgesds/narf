@@ -124,7 +124,8 @@ impl Dentist for Sink {
 }
 fn engine() -> Engine<Fake> {
     Engine {
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         state: State::Dormant,
         levels: None,
         applied: None,
@@ -812,7 +813,7 @@ fn navi22_dal_checks_all_six_streams_and_constructor_bounds() -> TestResult {
     dcn.revision = 0;
     dcn.base_addrs[..3].copy_from_slice(&[0, 0x1000, 0x4000]);
     gpu.ip_blocks.push(dcn);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: constructors only validate bounds, never access inert maps.
     unsafe {
         if ClockManager::new(&gpu, cap).is_err() {

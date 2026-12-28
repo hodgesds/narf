@@ -25,7 +25,7 @@ impl<I: Io> Engine<I> {
             fb_base: g.fb,
             fb_top: g.end - 1,
             fb_offset: g.offset,
-            root: g.physical(self.memory.address()) | 1,
+            root: g.physical(self.memory.address() + TABLE) | 1,
             start: g.aperture.start,
             end: g.aperture.start + g.aperture.size - 1,
         };

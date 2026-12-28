@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! One shared retained AR9285 station for async control and synchronous stack
 //! progress. The radio supplies the actual DMA/host-close publication gate.
@@ -515,7 +516,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         if self.permission(None) != Some(true) {
             return Err(());
         }
-        let buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+        let buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| ())?;
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         self.source_publication(|| frame.payload_mut().copy_from_slice(bytes))?;
@@ -678,7 +679,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
                     return Ok(Vec::new());
                 }
                 if let Ok(buffer) =
-                    narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                    narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                 {
                     let mut frame = Frame::new(buffer, bytes.len() as u32);
                     self.source_publication(|| frame.payload_mut().copy_from_slice(bytes))

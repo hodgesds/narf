@@ -52,9 +52,10 @@ mod timer_rate_tests;
 
 pub use dispatch::{
     add_nmi_handler, disable_irq, enable_irq, fire_count, fire_count_on_cpu, in_nmi,
-    install as install_handler, install_handler_named, installed_handler_names, interrupted_ip,
-    interrupted_state, interrupted_user_state, is_masked, nmi_fire_count, nmi_spurious_count,
-    on_irq, on_irq_with_context, on_irq_with_user_state, on_nmi, on_nmi_with_state, remove_handler,
+    install as install_handler, install_handler_named, install_handler_named_domain,
+    install_handler_named_domain_once, installed_handler_names, interrupted_ip, interrupted_state,
+    interrupted_user_state, is_masked, nmi_fire_count, nmi_spurious_count, on_irq,
+    on_irq_with_context, on_irq_with_user_state, on_nmi, on_nmi_with_state, remove_handler,
     remove_nmi_handler, snapshot_counters, spurious_count, synchronize_irq, wakes_invoked,
     with_interrupted_state, HandlerEntry, InterruptedUserState, IrqCounterSnapshot, IrqStatus,
     NmiHandler, NmiHandlerId, SyncHandler, NUM_VECTORS, PERCPU_FIRES_MAX,

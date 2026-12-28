@@ -220,9 +220,10 @@ fn smoke_rtw89_b_rf_native_window_and_current_authority() -> TestResult {
     use narf_bus::{BusDeviceCap, MmioRegion};
     use narf_capabilities::{Cap, Write};
     // Fresh live BusDevice/Write fixture authority, minted via the
-    // safe `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+    // safe `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    let authority = Cap::<BusDeviceCap, Write>::bootstrap();
+    let authority = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut words = vec![0u32; 0x20000 / 4];
     let mut region = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
@@ -266,7 +267,8 @@ fn smoke_rtw89_b_rf_native_window_and_current_authority() -> TestResult {
     // RTL8852A: the same AX PHY offset with `rf_base_addr` {0xc000, 0xd000},
     // so the window ends at the path-B last direct RF dword 0x1d3fc and the
     // A direct read lands at 0x1d154 (0x10000 + 0xd000 + 0x154).
-    let authority = Cap::<BusDeviceCap, Write>::bootstrap();
+    let authority = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut words = vec![0u32; 0x20000 / 4];
     let mut region = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
@@ -305,7 +307,8 @@ fn smoke_rtw8852a_rf_native_window_uses_a_rf_bases() -> TestResult {
     use super::super::{mac::ChipId, power_native::NativeIo};
     use narf_bus::{BusDeviceCap, MmioRegion};
     use narf_capabilities::{Cap, Write};
-    let authority = Cap::<BusDeviceCap, Write>::bootstrap();
+    let authority = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut words = vec![0u32; 0x20000 / 4];
     let mut region = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),

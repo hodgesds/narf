@@ -50,7 +50,7 @@ impl Window {
 /// Test-only register models attached to a mapping's virtual address.
 #[cfg(feature = "kernel-test")]
 pub(crate) mod model {
-    use alloc::{sync::Arc, vec::Vec};
+    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_lib::sync::IrqSafeSpinLock;
 
@@ -61,7 +61,8 @@ pub(crate) mod model {
         fn write(&self, offset: u64, value: u32);
     }
     static ATTACHED: AtomicUsize = AtomicUsize::new(0);
-    static MODELS: IrqSafeSpinLock<Vec<(u64, Arc<dyn Device>)>> = IrqSafeSpinLock::new(Vec::new());
+    static MODELS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, Arc<dyn Device>)>> =
+        IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
     fn find(virt: u64) -> Option<Arc<dyn Device>> {
         if ATTACHED.load(Ordering::Acquire) == 0 {

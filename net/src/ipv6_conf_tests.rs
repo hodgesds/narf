@@ -486,7 +486,11 @@ fn link_messages_have_and_set_ipv6() -> TestResult {
             out.extend_from_slice(&body);
             out
         };
-        let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+        let cap =
+            narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap_with(
+                &crate::creator::creator(),
+            )
+            .expect("creator-gated mint (#1538)");
         let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
         let set = |attrs: &[u8]| {
             let spec = nest(IFLA_AF_SPEC, &nest(u16::from(rt::AF_INET6), attrs));

@@ -35,12 +35,13 @@ use super::link_ops::{LinkNet, LinkNets};
 use super::nsid::{self, net_by_id_capable};
 use super::{
     append_attr, build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink,
-    build_newneigh, build_newroute, build_qdisc_messages, build_route_v6, builtin_loopback_ipv6,
-    nlmsg_align, parse_hdr, rta_align, rule, Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6,
-    EAFNOSUPPORT, EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER,
-    NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR,
-    RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID,
-    RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
+    build_newneigh, build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
+    builtin_loopback_ipv6, frame_message, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule,
+    Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT,
+    EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE,
+    NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
+    RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
+    RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
 
 use super::netconf::{self, RTM_GETNETCONF};
@@ -821,6 +822,16 @@ impl Walk for Listing {
         Ok(())
     }
 
+    fn min_dump_alloc(&self) -> usize {
+        // The largest message of any of its tables, as each table's
+        // registration in Linux says (`min_dump_alloc`).
+        self.tables
+            .iter()
+            .map(|table| table.min_alloc())
+            .max()
+            .unwrap_or(0)
+    }
+
     fn done_apart(&self) -> bool {
         match self.tables {
             [Table::Addr6
@@ -837,6 +848,18 @@ impl Walk for Listing {
 }
 
 impl Table {
+    /// `min_dump_alloc` of the table's registration: room for its
+    /// largest message.
+    fn min_alloc(self) -> usize {
+        match self {
+            // A link with all its attributes and statistics, or a
+            // bridge with all its multicast groups in one message.
+            Self::Link | Self::LinkBridge | Self::Stats | Self::Mdb => 16384,
+            Self::Qdisc | Self::Tclass | Self::Route4 | Self::Route6 => 8192,
+            _ => 4096,
+        }
+    }
+
     fn dump(self, d: &mut Dump<'_>) -> Result<(), i32> {
         match self {
             Self::Link => dump_ifinfo(d),
@@ -850,13 +873,10 @@ impl Table {
             Self::Ipmr => dump_mr(d, RTNL_FAMILY_IPMR),
             Self::Ip6mr => dump_mr(d, RTNL_FAMILY_IP6MR),
             Self::Neigh => dump_neigh(d),
-            // LINUX-GAP: rtnl_fdb_dump (valid_fdb_dump_strict / legacy) is not
-            // implemented; NARF has no bridge FDB and does not synthesise the
-            // per-device unicast/multicast entries ndo_dflt_fdb_dump reports.
-            Self::Fdb => Ok(()),
+            Self::Fdb => dump_fdb(d),
             Self::Rule => dump_rule(d),
             Self::Qdisc => dump_qdisc(d),
-            Self::Tclass => Ok(()), // tc_dump_tclass: no classful qdiscs exist
+            Self::Tclass => dump_tclass(d),
             Self::Tfilter => dump_tfilter(d),
             Self::Action => dump_action(d),
             Self::AddrLabel => dump_addrlabel(d),
@@ -2037,6 +2057,115 @@ fn dump_qdisc(d: &mut Dump<'_>) -> Result<(), i32> {
     })
 }
 
+/// `tc_dump_tclass` (net/sched/cls_api.c): the classes of every device
+/// (the tcmsg ifindex is not a filter, as for qdiscs); only an `mq`
+/// root is classful here.
+fn dump_tclass(d: &mut Dump<'_>) -> Result<(), i32> {
+    nlmsg_parse(
+        d.req,
+        TCMSG_LEN,
+        &RTM_TCA_POLICY,
+        NL_VALIDATE_LIBERAL,
+        &mut d.cb.extack,
+    )?;
+    d.for_each_device(|d, device| {
+        let messages = build_tclass_messages(d.net_ns_id, &d.link(device), d.seq, 0);
+        d.push_rest(messages.into_iter(), 0)?;
+        d.place.index = 0;
+        Ok(())
+    })
+}
+
+const NDA_DST: u16 = 1;
+const NDA_LLADDR: u16 = 2;
+const NTF_SELF: u8 = 0x02;
+const NTF_MASTER: u8 = 0x04;
+const NUD_PERMANENT: u16 = 0x80;
+const RTM_NEWNEIGH: u16 = 28;
+
+/// One `RTM_NEWNEIGH` of the bridge family (`br_fdb_fill_info`).
+fn fdb_message(
+    seq: u32,
+    ifindex: u32,
+    master: Option<u32>,
+    mac: [u8; 6],
+    dst: Option<[u8; 4]>,
+    is_static: bool,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(AF_BRIDGE);
+    body.push(0);
+    body.extend_from_slice(&0u16.to_ne_bytes());
+    body.extend_from_slice(&(ifindex as i32).to_ne_bytes());
+    let state = if is_static {
+        NUD_PERMANENT
+    } else {
+        NUD_REACHABLE
+    };
+    body.extend_from_slice(&state.to_ne_bytes());
+    body.push(if master.is_some() {
+        NTF_MASTER
+    } else {
+        NTF_SELF
+    });
+    body.push(0);
+    if let Some(dst) = dst {
+        push_rtattr(&mut body, NDA_DST, &dst);
+    }
+    push_rtattr(&mut body, NDA_LLADDR, &mac);
+    if let Some(master) = master {
+        push_rtattr(&mut body, NDA_MASTER as u16, &master.to_ne_bytes());
+    }
+    frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, 0, &body)
+}
+
+/// `rtnl_fdb_dump`: the forwarding tables of the namespace's bridges
+/// and vxlan devices, a device at a time.
+fn dump_fdb(d: &mut Dump<'_>) -> Result<(), i32> {
+    if has_payload(d.req, NDMSG_LEN) {
+        nlmsg_parse(
+            d.req,
+            NDMSG_LEN,
+            &NDA_POLICY,
+            NL_VALIDATE_LIBERAL,
+            &mut d.cb.extack,
+        )?;
+    }
+    d.for_each_device(|d, device| {
+        let link = d.link(device);
+        let mut messages = Vec::new();
+        for (mac, port, is_static) in crate::bridge::fdb_dump(&link.name) {
+            let Some(port) = crate::iface::lookup_uid(port) else {
+                continue;
+            };
+            if port.net_ns_id != d.net() {
+                continue;
+            }
+            messages.push(fdb_message(
+                d.seq,
+                port.ifindex,
+                Some(link.ifindex),
+                mac,
+                None,
+                is_static,
+            ));
+        }
+        for (mac, dst, is_static) in crate::vxlan::vxlan_fdb_dump(&link.name) {
+            messages.push(fdb_message(
+                d.seq,
+                link.ifindex,
+                None,
+                mac,
+                Some(dst),
+                is_static,
+            ));
+        }
+        d.push_rest(messages.into_iter(), 0)?;
+        d.place.index = 0;
+        Ok(())
+    })
+}
+
 /// `tc_dump_tfilter` (net/sched/cls_api.c): a short tcmsg is an empty dump;
 /// otherwise the liberal parse runs. No NARF qdisc carries a filter block.
 fn dump_tfilter(d: &mut Dump<'_>) -> Result<(), i32> {
@@ -2099,13 +2228,153 @@ fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
             return Err(EINVAL);
         }
     }
-    // LINUX-GAP: Linux seeds the RFC 6724 default label table
-    // (ip6addrlbl_init_table); NARF has no address-label policy table.
-    Ok(())
+    let messages: Vec<Vec<u8>> = addrlabel_table(d.net())
+        .into_iter()
+        .map(|(prefix, prefixlen, label)| {
+            let mut body = vec![AF_INET6, 0, prefixlen, 0];
+            body.extend_from_slice(&0i32.to_ne_bytes());
+            body.extend_from_slice(&0u32.to_ne_bytes());
+            push_rtattr(&mut body, 1, &prefix); // IFAL_ADDRESS
+            push_rtattr(&mut body, 2, &label.to_ne_bytes()); // IFAL_LABEL
+            frame_message(72, NLM_F_MULTI, d.seq, 0, &body) // RTM_NEWADDRLABEL
+        })
+        .collect();
+    d.push_rest(messages.into_iter(), 0)
+}
+/// One address-label entry: prefix, prefix length, label.
+type AddrLabel = ([u8; 16], u8, u32);
+
+/// The address-label tables (`ip6addrlbl_table` of each namespace),
+/// keyed by namespace id.
+type AddrLabelTables = crate::tcb_map::TcbMap<u64, narf_lib::tcb_arena::TcbVec<AddrLabel>>;
+
+static ADDRLABELS: narf_lib::sync::IrqSafeSpinLock<AddrLabelTables> =
+    narf_lib::sync::IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
+
+/// Linux's default label table (`ip6addrlbl_init_table`).
+static ADDRLABEL_DEFAULTS: [AddrLabel; 10] = {
+    /// The prefix that begins with the words `a` and `b` and goes on with zeros.
+    const fn of(a: u16, b: u16, prefixlen: u8, label: u32) -> AddrLabel {
+        let prefix = core::net::Ipv6Addr::new(a, b, 0, 0, 0, 0, 0, 0);
+        (prefix.octets(), prefixlen, label)
+    }
+    let v4_mapped = core::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0);
+    [
+        of(0, 0, 0, 1),            // ::/0
+        of(0xfc00, 0, 7, 5),       // fc00::/7
+        of(0xfec0, 0, 10, 11),     // fec0::/10
+        of(0x2002, 0, 16, 2),      // 2002::/16
+        of(0x3ffe, 0, 16, 12),     // 3ffe::/16
+        of(0x2001, 0, 32, 6),      // 2001::/32
+        of(0x2001, 0x0010, 28, 7), // 2001:10::/28
+        (v4_mapped.octets(), 96, 4),
+        of(0, 0, 96, 3), // ::/96
+        (crate::ipv6::addrs::LOOPBACK, 128, 0),
+    ]
+};
+
+fn addrlabel_defaults() -> narf_lib::tcb_arena::TcbVec<AddrLabel> {
+    ADDRLABEL_DEFAULTS.into()
 }
 
-/// `rtnl_mdb_dump` / `rtnl_mdb_valid_dump_req` (net/core/rtnetlink.c). No
-/// NARF device implements ndo_mdb_dump.
+/// `ipv6_addr_label`: the label of the longest prefix that `addr` is in. A destination and
+/// a good source for it have the same (RFC 6724 §5). A namespace whose table nobody has
+/// asked for has the defaults.
+/// LINUX-GAP: a label for one device alone (`ifal_index`).
+pub(crate) fn addrlabel_of(net_ns_id: u64, addr: &[u8; 16]) -> u32 {
+    /// `IPV6_ADDR_LABEL_DEFAULT`.
+    const NO_LABEL: u32 = u32::MAX;
+    let tables = ADDRLABELS.lock();
+    let entries: &[AddrLabel] = match tables.get(&net_ns_id) {
+        Some(table) => table,
+        None => &ADDRLABEL_DEFAULTS,
+    };
+    entries
+        .iter()
+        .filter(|(prefix, len, _)| crate::ipv6::route::match_prefix(addr, prefix, *len))
+        .max_by_key(|(_, len, _)| *len)
+        .map_or(NO_LABEL, |(_, _, label)| *label)
+}
+
+/// `ip6addrlbl_net_exit`: namespace `net_ns_id` ended.
+pub(crate) fn addrlabel_remove_namespace(net_ns_id: u64) {
+    let table = ADDRLABELS.lock().remove(&net_ns_id);
+    // Freed without the lock.
+    drop(table);
+}
+
+/// The address-label table of a namespace, seeded with the defaults
+/// when first asked.
+fn addrlabel_table(net_ns_id: u64) -> Vec<AddrLabel> {
+    ADDRLABELS
+        .lock()
+        .entry(net_ns_id)
+        .or_insert_with(addrlabel_defaults)
+        .clone()
+        .into()
+}
+
+/// How many labels a namespace other than the initial one can have: each choice of a
+/// source looks through them, with interrupts off.
+const MAX_ADDRLABELS: usize = 64;
+
+/// `ip6addrlbl_add` / `ip6addrlbl_del`: one entry of the table.
+pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
+    const ENOBUFS: i32 = 105;
+    if !has_payload(request, IFADDRLBLMSG_LEN) || request[NLMSG_HDRLEN] != AF_INET6 {
+        return Err(EINVAL);
+    }
+    let prefixlen = request[NLMSG_HDRLEN + 2];
+    if prefixlen > 128 {
+        return Err(EINVAL);
+    }
+    let mut prefix = None;
+    let mut label = None;
+    let mut at = NLMSG_HDRLEN + IFADDRLBLMSG_LEN;
+    while at + 4 <= request.len() {
+        let len = usize::from(u16::from_ne_bytes([request[at], request[at + 1]]));
+        let kind = u16::from_ne_bytes([request[at + 2], request[at + 3]]);
+        if len < 4 || at + len > request.len() {
+            return Err(EINVAL);
+        }
+        let payload = &request[at + 4..at + len];
+        match kind {
+            1 if payload.len() == 16 => prefix = <[u8; 16]>::try_from(payload).ok(),
+            2 if payload.len() == 4 => {
+                label = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
+            }
+            _ => {}
+        }
+        at += len.next_multiple_of(4);
+    }
+    let prefix = prefix.ok_or(EINVAL)?;
+    let mut tables = ADDRLABELS.lock();
+    let entries = tables.entry(net_ns_id).or_insert_with(addrlabel_defaults);
+    if add {
+        let label = label.ok_or(EINVAL)?;
+        let full = net_ns_id != 0 && entries.len() >= MAX_ADDRLABELS;
+        match entries
+            .iter_mut()
+            .find(|(p, len, _)| *p == prefix && *len == prefixlen)
+        {
+            Some(entry) => entry.2 = label,
+            None if full => return Err(ENOBUFS),
+            None => entries.push((prefix, prefixlen, label)),
+        }
+        Ok(())
+    } else {
+        let before = entries.len();
+        entries.retain(|(p, len, _)| !(*p == prefix && *len == prefixlen));
+        if entries.len() == before {
+            Err(ENOENT)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// `rtnl_mdb_dump` / `rtnl_mdb_valid_dump_req` (net/core/rtnetlink.c):
+/// one message a bridge, with its groups (`br_mdb_dump`).
 fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
         if !has_payload(d.req, BR_PORT_MSG_LEN) {
@@ -2123,7 +2392,49 @@ fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
             return Err(EINVAL);
         }
     }
-    Ok(())
+    d.for_each_device(|d, device| {
+        let link = d.link(device);
+        let entries = crate::bridge::mdb_dump(&link.name);
+        if entries.is_empty() {
+            return Ok(());
+        }
+        // `br_mdb_dump`: one message for the bridge, its groups nested
+        // in MDBA_MDB, each entry a `struct br_mdb_entry`.
+        let mut nested = Vec::new();
+        for (group, port, permanent) in entries {
+            let Some(port) = crate::iface::lookup_uid(port) else {
+                continue;
+            };
+            if port.net_ns_id != d.net() {
+                continue;
+            }
+            let mut info = Vec::with_capacity(28);
+            info.extend_from_slice(&port.ifindex.to_ne_bytes());
+            info.push(if permanent { 0 } else { 1 }); // MDB_PERMANENT / MDB_TEMPORARY
+            info.push(0); // flags
+            info.extend_from_slice(&0u16.to_ne_bytes()); // vid
+            info.extend_from_slice(&0x0800u16.to_be_bytes()); // ETH_P_IP
+            info.extend_from_slice(&0u16.to_ne_bytes());
+            info.extend_from_slice(&group);
+            info.resize(28, 0);
+            let mut entry = Vec::new();
+            push_rtattr(&mut entry, 1, &info); // MDBA_MDB_ENTRY_INFO
+            push_rtattr(&mut nested, 1, &entry); // MDBA_MDB_ENTRY
+        }
+        if nested.is_empty() {
+            return Ok(());
+        }
+        let mut body = Vec::new();
+        body.push(AF_BRIDGE);
+        body.push(0);
+        body.extend_from_slice(&0u16.to_ne_bytes());
+        body.extend_from_slice(&(link.ifindex as i32).to_ne_bytes());
+        push_rtattr(&mut body, 1, &nested); // MDBA_MDB
+        let message = frame_message(84, NLM_F_MULTI, d.seq, 0, &body); // RTM_NEWMDB
+        d.push_rest(core::iter::once(message), 0)?;
+        d.place.index = 0;
+        Ok(())
+    })
 }
 
 /// `rtm_dump_nexthop` / `nh_valid_dump_req` (net/ipv4/nexthop.c). The
@@ -2161,4 +2472,121 @@ fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
         return Err(EINVAL);
     }
     Ok(())
+}
+
+/// The attributes of a request after a header of `header` bytes:
+/// (kind, payload) pairs, nested ones flattened one level where asked.
+fn request_attrs(request: &[u8], header: usize) -> Vec<(u16, &[u8])> {
+    let mut out = Vec::new();
+    let mut at = NLMSG_HDRLEN + header;
+    while at + 4 <= request.len() {
+        let len = usize::from(u16::from_ne_bytes([request[at], request[at + 1]]));
+        let kind = u16::from_ne_bytes([request[at + 2], request[at + 3]]) & 0x3fff;
+        if len < 4 || at + len > request.len() {
+            break;
+        }
+        out.push((kind, &request[at + 4..at + len]));
+        at += len.next_multiple_of(4);
+    }
+    out
+}
+
+fn nested_attrs(payload: &[u8]) -> Vec<(u16, &[u8])> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 4 <= payload.len() {
+        let len = usize::from(u16::from_ne_bytes([payload[at], payload[at + 1]]));
+        let kind = u16::from_ne_bytes([payload[at + 2], payload[at + 3]]) & 0x3fff;
+        if len < 4 || at + len > payload.len() {
+            break;
+        }
+        out.push((kind, &payload[at + 4..at + len]));
+        at += len.next_multiple_of(4);
+    }
+    out
+}
+
+/// `rtnl_fdb_add` / `rtnl_fdb_del` (`bridge fdb add/del`): a bridge
+/// entry by its port and master, or a vxlan entry by its device and
+/// destination.
+pub fn fdb_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
+    if !has_payload(request, NDMSG_LEN) {
+        return Err(EINVAL);
+    }
+    let ifindex = read_u32(request, NLMSG_HDRLEN + 4);
+    let state = u16::from_ne_bytes([request[NLMSG_HDRLEN + 8], request[NLMSG_HDRLEN + 9]]);
+    let mut mac = None;
+    let mut master = None;
+    let mut dst = None;
+    for (kind, payload) in request_attrs(request, NDMSG_LEN) {
+        match kind {
+            NDA_LLADDR if payload.len() == 6 => mac = <[u8; 6]>::try_from(payload).ok(),
+            9 if payload.len() == 4 => {
+                // NDA_MASTER
+                master = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
+            }
+            NDA_DST if payload.len() == 4 => dst = <[u8; 4]>::try_from(payload).ok(),
+            _ => {}
+        }
+    }
+    let mac = mac.ok_or(EINVAL)?;
+    let dev = crate::iface::by_index_in(net_ns_id, ifindex).ok_or(ENODEV)?;
+    if let Some(dst) = dst {
+        return if add {
+            crate::vxlan::vxlan_fdb_add(&dev.name, mac, dst)
+        } else {
+            crate::vxlan::vxlan_fdb_del(&dev.name, mac)
+        };
+    }
+    let master = master.ok_or(EINVAL)?;
+    let bridge = crate::iface::by_index_in(net_ns_id, master).ok_or(ENODEV)?;
+    if add {
+        crate::bridge::fdb_add(&bridge.name, mac, dev.uid, state == NUD_PERMANENT)
+    } else {
+        crate::bridge::fdb_del(&bridge.name, mac)
+    }
+}
+
+/// `br_mdb_add` / `br_mdb_del` (`bridge mdb add/del`).
+pub fn mdb_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
+    if !has_payload(request, BR_PORT_MSG_LEN) {
+        return Err(EINVAL);
+    }
+    let ifindex = read_u32(request, NLMSG_HDRLEN + 4);
+    let bridge = crate::iface::by_index_in(net_ns_id, ifindex).ok_or(ENODEV)?;
+    let mut done = false;
+    for (kind, payload) in request_attrs(request, BR_PORT_MSG_LEN) {
+        if kind != 1 {
+            continue; // MDBA_MDB
+        }
+        for (kind, entry) in nested_attrs(payload) {
+            if kind != 1 {
+                continue; // MDBA_MDB_ENTRY
+            }
+            for (kind, info) in nested_attrs(entry) {
+                if kind != 1 || info.len() < 16 {
+                    continue; // MDBA_MDB_ENTRY_INFO
+                }
+                let port_ifindex =
+                    u32::from_ne_bytes(info[..4].first_chunk::<4>().copied().unwrap_or([0; 4]));
+                let proto = u16::from_be_bytes([info[8], info[9]]);
+                if proto != 0x0800 {
+                    return Err(EOPNOTSUPP);
+                }
+                let group: [u8; 4] = info[12..16].try_into().map_err(|_| EINVAL)?;
+                let port = crate::iface::by_index_in(net_ns_id, port_ifindex).ok_or(ENODEV)?;
+                if add {
+                    crate::bridge::mdb_add(&bridge.name, group, port.uid)?;
+                } else {
+                    crate::bridge::mdb_del(&bridge.name, group, port.uid)?;
+                }
+                done = true;
+            }
+        }
+    }
+    if done {
+        Ok(())
+    } else {
+        Err(EINVAL)
+    }
 }

@@ -27,6 +27,7 @@ pub mod cdc_ecm;
 pub mod cdc_ncm;
 pub mod class_registry;
 pub mod control;
+mod creator;
 pub mod ctap;
 pub mod ctap_fixture;
 pub mod ctap_hmac_secret;
@@ -293,6 +294,7 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Subsys, "usbcore-params", || {
         usb_authorization::register_module_params();
         usb_quirks::register_module_param();
+        hid::params::register_module_params();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "xhci", || {
@@ -460,6 +462,10 @@ pub static SUPERVISOR_ATTACHING_PORT: core::sync::atomic::AtomicU8 =
 
 /// Nonblocking report pumps; callers resume suspended bound ports first.
 fn pump_bound_devices(controller: &xhci::Xhci) {
+    // Runtime phase: HID/serial/xpad pumps are DRIVER_3 family;
+    // they report by value into preallocated rings/queues.
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     hid::pump_all(controller);
     hid::mouse::pump_all(controller);
     hid::touchpad::pump_all(controller);
@@ -480,6 +486,9 @@ fn pump_bound_devices(controller: &xhci::Xhci) {
 }
 
 async fn resume_bound_ports(controller: &xhci::Xhci) {
+    // Runtime phase, as `pump_bound_devices`.
+    let _scope =
+        narf_scheduler::domain_scope::StackfulNestedScope::enter(narf_lib::id::DomainId::DRIVER_3);
     usb_power::resume_forbidden(controller).await;
     hid::resume_suspended_hub_ports(controller).await;
     cdc_acm::resume_suspended_hub_ports(controller).await;
@@ -502,8 +511,17 @@ fn start_supervisors() {
     // Root mounting runs before the executor. Prime these same futures
     // when the requested root has not appeared yet (it may sit behind any
     // controller), then retain them for hot-plug.
+    // Priming polls run in this FRAME initcall context.
     boot_root::prepare(&mut supervisors);
     for supervisor in supervisors {
+        // Split phases (#4011 S4): the supervisor task is the
+        // FRAME bind-all phase (attach/detach/authorization
+        // registration escapes to every family); its runtime
+        // phases nest their family domain — input/serial pumps,
+        // resume and LED sync in DRIVER_3, NIC wake in DRIVER_0,
+        // Bluetooth wake in DRIVER_3. See `pump_bound_devices`,
+        // `resume_bound_ports`, `wake_suspended_nic_ports` and
+        // `enumeration_wait::run`.
         narf_scheduler::spawn_stackful(supervisor);
     }
 }
@@ -511,6 +529,8 @@ fn start_supervisors() {
 /// Spawn the supervisor of a controller bound after
 /// [`start_supervisors`].
 fn spawn_supervisor_for(controller: alloc::sync::Arc<xhci::Xhci>) {
+    // FRAME bind-all task; runtime phases nest (see
+    // `start_supervisors`).
     narf_scheduler::spawn_stackful(supervisor(controller));
 }
 
@@ -522,6 +542,8 @@ fn start_legacy_supervisors() -> usize {
     let bound = legacy::on_controller_bound(spawn_legacy_supervisor_for);
     let n = bound.len();
     for controller in bound {
+        // FRAME bind-all task; the raw-HID runtime pump nests
+        // DRIVER_3 (see `legacy::supervisor`).
         narf_scheduler::spawn_stackful(legacy::supervisor(controller));
     }
     n
@@ -540,6 +562,11 @@ fn spawn_legacy_supervisor_for(controller: alloc::sync::Arc<legacy::LegacyContro
 /// site for why this step is conditional while
 /// `resume_bound_ports` is unconditional.
 async fn wake_suspended_nic_ports(controller: &xhci::Xhci) {
+    // NIC family crossing out of the DRIVER_3 supervisor: the
+    // wake watches touch DRIVER_0 net-device state, so they run
+    // nested in DRIVER_0 across their awaits.
+    let _scope =
+        narf_scheduler::domain_scope::StackfulNestedScope::enter(narf_lib::id::DomainId::DRIVER_0);
     r8152::wake_suspended_ports(controller).await;
     cdc_ncm::wake_suspended_ports(controller).await;
     cdc_ecm::wake_suspended_ports(controller).await;
@@ -1120,10 +1147,21 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // the watches read port status only after a hub walk.
             if walked_any {
                 wake_suspended_nic_ports(c).await;
-                bluetooth_hooks::wake_watch(c).await;
+                {
+                    // Bluetooth family wake, DRIVER_3.
+                    let _scope = narf_scheduler::domain_scope::StackfulNestedScope::enter(
+                        narf_lib::id::DomainId::DRIVER_3,
+                    );
+                    bluetooth_hooks::wake_watch(c).await;
+                }
             }
             pump_bound_devices(c);
-            hid::sync_leds(c).await;
+            {
+                let _scope = narf_scheduler::domain_scope::StackfulNestedScope::enter(
+                    narf_lib::id::DomainId::DRIVER_3,
+                );
+                hid::sync_leds(c).await;
+            }
             SUPERVISOR_PHASE.store(8, core::sync::atomic::Ordering::Relaxed);
             // Power management: suspend any downstream port whose
             // last activity is older than IDLE_SUSPEND_NS. Pumps
@@ -1186,7 +1224,12 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                 let woke = supervisor_wait::park(c, seen_kicks, deadline).await;
                 seen_kicks = c.supervisor_kicks();
                 pump_bound_devices(c);
-                hid::sync_leds(c).await;
+                {
+                    let _scope = narf_scheduler::domain_scope::StackfulNestedScope::enter(
+                        narf_lib::id::DomainId::DRIVER_3,
+                    );
+                    hid::sync_leds(c).await;
+                }
                 // A hub's status-change transfer completed: walk its
                 // ports now (Linux `hub_irq` → `kick_hub_wq`).
                 if attach::hub_status_changed(c).await {

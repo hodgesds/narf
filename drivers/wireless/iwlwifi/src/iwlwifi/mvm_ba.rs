@@ -518,7 +518,7 @@ impl Owner {
     pub(super) async fn ba_management(
         &mut self,
         body: &[u8],
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let queue = self
             .management_queue
@@ -554,7 +554,7 @@ impl Owner {
     }
     pub(super) async fn service_ba(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if !self.power.phy.ba.needs_work() {
             return Ok(());
@@ -648,7 +648,7 @@ impl Owner {
     async fn remove_ba_tid(
         &mut self,
         tid: u8,
-        mut policy: Option<&mut impl FnMut() -> Result<RegulatoryDomain, &'static str>>,
+        mut policy: Option<&mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send)>,
     ) -> Result<(), &'static str> {
         let Some(index) = self
             .power
@@ -689,7 +689,7 @@ impl Owner {
     }
     pub(super) async fn retire_ba(
         &mut self,
-        mut policy: Option<&mut impl FnMut() -> Result<RegulatoryDomain, &'static str>>,
+        mut policy: Option<&mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send)>,
     ) -> Result<(), &'static str> {
         if self.power.phy.ba.tx_enabled {
             let reply = if let Some(p) = policy.as_deref_mut() {
@@ -726,7 +726,7 @@ impl Owner {
     }
     pub(super) async fn enable_ba_tx(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if !self.ba_qualified() || self.power.phy.ba.tx_enabled {
             return Ok(());

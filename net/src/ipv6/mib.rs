@@ -5,14 +5,14 @@
 //! What IPv6 counts for each device and network namespace, and
 //! `/proc/net/{snmp6,dev_snmp6/<dev>}` (net/ipv6/proc.c of v6.17).
 
-use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
+
 use crate::per_net::PerNet;
+use crate::tcb_map::TcbMap;
 
 /// Counters by their names in the files, in the order that those have them.
 macro_rules! counters {
@@ -81,17 +81,22 @@ struct Mib {
     icmp: [AtomicU64; ICMP6],
     udp: [AtomicU64; UDP6],
     /// By the ICMPv6 type, those that were sent from 256 on.
-    types: Box<[AtomicU64]>,
+    types: TcbVec<AtomicU64>,
 }
+
+/// How many counters of messages by their type a [`Mib`] has.
+const TYPES: usize = 512;
+/// What a [`Mib`] takes.
+pub(super) const MIB_MEMORY: usize = size_of::<Mib>() + TYPES * size_of::<AtomicU64>();
 
 impl Mib {
     #[inline(never)]
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             ip: [const { AtomicU64::new(0) }; IP6],
             icmp: [const { AtomicU64::new(0) }; ICMP6],
             udp: [const { AtomicU64::new(0) }; UDP6],
-            types: (0..512).map(|_| AtomicU64::new(0)).collect(),
+            types: (0..TYPES).map(|_| AtomicU64::new(0)).collect(),
         })
     }
 }
@@ -99,8 +104,8 @@ impl Mib {
 /// Where the packets of a device are counted: for itself and for its namespace.
 #[derive(Clone, Debug)]
 pub(crate) struct Counters {
-    device: Arc<Mib>,
-    all: Arc<Mib>,
+    device: TcbArc<Mib>,
+    all: TcbArc<Mib>,
 }
 
 impl Counters {
@@ -178,28 +183,59 @@ fn add(counter: &AtomicU64, n: usize) {
 #[derive(Debug, Default)]
 struct NetMib {
     /// Those of all devices, also of ones that are gone.
-    all: Option<Arc<Mib>>,
+    all: Option<TcbArc<Mib>>,
     /// By the kernel's own name of the device.
-    devices: BTreeMap<String, Arc<Mib>>,
+    devices: TcbMap<TcbString, TcbArc<Mib>>,
 }
 
 static MIBS: PerNet<NetMib> = PerNet::new(NetMib {
     all: None,
-    devices: BTreeMap::new(),
+    devices: TcbMap::new(),
 });
 
 /// The counters of the device `name`.
 pub(crate) fn of(net_ns_id: u64, name: &str) -> Counters {
-    let mibs = MIBS.of_mut(net_ns_id);
-    let mut mibs = mibs.lock();
-    let all = mibs.all.get_or_insert_with(Mib::new).clone();
-    let known = mibs.devices.get(name).cloned();
-    let device = known.unwrap_or_else(|| {
-        let new = Mib::new();
-        mibs.devices.insert(String::from(name), new.clone());
-        new
-    });
-    Counters { device, all }
+    {
+        let mibs = MIBS.of(net_ns_id);
+        let mibs = mibs.lock();
+        if let (Some(all), Some(device)) = (&mibs.all, mibs.devices.get(name)) {
+            return Counters {
+                device: device.clone(),
+                all: all.clone(),
+            };
+        }
+    }
+    start(net_ns_id, name)
+}
+
+/// [`of`] for a device that nothing was counted for yet. What a packet counts that is
+/// still on its way when its device is gone from the registry, or its namespace, is not
+/// kept.
+#[inline(never)]
+fn start(net_ns_id: u64, name: &str) -> Counters {
+    let (device, all) = (Mib::new(), Mib::new());
+    if !super::conf::is_registered(net_ns_id, name) {
+        let known = MIBS.of(net_ns_id).lock().all.clone();
+        return Counters {
+            device,
+            all: known.unwrap_or(all),
+        };
+    }
+    let counters = {
+        let mibs = MIBS.of_mut(net_ns_id);
+        let mut mibs = mibs.lock();
+        let all = mibs.all.get_or_insert(all).clone();
+        let device = mibs.devices.entry(TcbString::from(name)).or_insert(device);
+        Counters {
+            device: device.clone(),
+            all,
+        }
+    };
+    // As in [`super::conf`].
+    if !super::conf::is_registered(net_ns_id, name) {
+        remove_device(net_ns_id, name);
+    }
+    counters
 }
 
 /// `snmp6_unregister_dev`.

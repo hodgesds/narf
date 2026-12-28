@@ -13,6 +13,10 @@
 //! a stop ([`narf_scheduler::stackful::with_current_user_debug`]), which arms
 //! them on the CPU that runs it, each in a free hardware slot as
 //! `arch_install_hw_breakpoint` places them.
+//!
+//! A thread shares the slots with the perf events that watch it or its CPU
+//! (`perf_breakpoint.rs`): a breakpoint that finds none left is `ENOSPC`, as
+//! `reserve_bp_slot` has it.
 
 use super::*;
 
@@ -145,8 +149,10 @@ fn parse(attr: Attr) -> Result<(u64, Ctrl), i64> {
     let privilege = if kernel { EL1 } else { EL0 };
     let mask = if ty == EXECUTE { 3 } else { 7 };
     let offset = attr.addr & mask;
+    // "BAS is an 8-bit field in WCR/BCR".
+    let select = u8::try_from(u32::from(len) << offset).map_err(|_| EINVAL)?;
     let ctrl = Ctrl {
-        len: (u32::from(len) << offset) as u8,
+        len: select,
         ty,
         privilege,
         enabled: !attr.disabled,
@@ -156,6 +162,18 @@ fn parse(attr: Attr) -> Result<(u64, Ctrl), i64> {
         return Err(EINVAL);
     }
     Ok((attr.addr & !mask, ctrl))
+}
+
+/// [`parse`] for a perf event of a breakpoint: the address in the register, the
+/// type and the byte select.
+pub(crate) fn parse_perf(ty: u32, addr: u64, len: u64) -> Result<(u64, u8, u8), i64> {
+    let (address, ctrl) = parse(Attr {
+        addr,
+        len,
+        ty,
+        disabled: false,
+    })?;
+    Ok((address, ctrl.ty, ctrl.len))
 }
 
 impl Thread {
@@ -169,7 +187,8 @@ impl Thread {
 
     /// `ptrace_hbp_get_initialised_bp`: slot `idx`'s, made a disabled
     /// 4-byte one at 0 if it has none (`ptrace_hbp_create`), which needs a
-    /// hardware slot for each of the thread's (`reserve_bp_slot`: ENOSPC).
+    /// hardware slot for each of the thread's (`reserve_bp_slot`: ENOSPC), of
+    /// which it can have `slots`.
     fn initialised(&mut self, watch: bool, idx: usize, slots: usize) -> Result<Bp, i64> {
         let kind = self.kind(watch);
         if let Some(bp) = kind[idx] {
@@ -285,7 +304,16 @@ pub(crate) fn get(tid: u64, watch: bool) -> Vec<u8> {
 /// takes its address and control in turn; a slot cut inside its address is
 /// EINVAL, and the first error stops it, the slots before keeping theirs.
 pub(super) fn set(tid: u64, watch: bool, buf: &[u8]) -> Result<(), i64> {
-    let (slots, _) = slots(watch);
+    if !narf_arch::aarch64::debug::prepare() {
+        return Err(ENOMEM);
+    }
+    crate::perf_event::with_room_for_ptrace_breakpoints(tid, usize::from(watch), |room| {
+        set_within(tid, watch, buf, room)
+    })
+}
+
+/// [`set`] for a thread that can have `slots` breakpoints of this kind in all.
+fn set_within(tid: u64, watch: bool, buf: &[u8], slots: usize) -> Result<(), i64> {
     let mut threads = THREADS.lock();
     let mut thread = threads.get(&tid).copied().unwrap_or_default();
     let mut rc = Ok(());
@@ -345,6 +373,19 @@ pub(crate) fn flush_current(tid: u64) {
     if THREADS.lock().remove(&tid).is_some() {
         let _ = narf_scheduler::stackful::with_current_user_debug(|d| d.set_slots(&[], &[]));
     }
+}
+
+/// How many breakpoints, or with `watch` watchpoints, each thread that has any
+/// has. A disabled one keeps its slot.
+pub(crate) fn breakpoints(watch: bool) -> BTreeMap<u64, usize> {
+    let threads = THREADS.lock();
+    (threads.iter())
+        .map(|(&tid, thread)| {
+            let kind = if watch { &thread.wps } else { &thread.bps };
+            (tid, kind.iter().flatten().count())
+        })
+        .filter(|&(_, count)| count != 0)
+        .collect()
 }
 
 /// Thread `tid` is gone.

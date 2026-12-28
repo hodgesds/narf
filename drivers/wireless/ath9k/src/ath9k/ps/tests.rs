@@ -41,7 +41,7 @@ pub(in crate::ath9k) fn record(base: &ht::Grant) -> Vec<u8> {
 }
 pub(in crate::ath9k) fn qualify(model: &Arc<Model>) -> Cap<FirmwareBlob, Read> {
     let base = model.ht.borrow().clone().unwrap();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let source = Source::Verified {
         bytes: record(&base),
         signer: Some([0x85; 32]),

@@ -22,10 +22,10 @@
 //! has one queue per CPU of [`CPU_MAP_QSIZE`] frames (a full queue drops
 //! the frame, `bq_flush_to_queue`'s `xdp_return_frame_rx_napi`).
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Waker;
+use narf_lib::tcb_arena::TcbDeque;
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -42,7 +42,7 @@ const CPUMAP_BATCH: usize = 8;
 const EINVAL: i32 = 22;
 
 struct CpuQueue {
-    queue: IrqSafeSpinLock<VecDeque<XdpFrameBuf>>,
+    queue: IrqSafeSpinLock<TcbDeque<XdpFrameBuf>>,
     waker: IrqSafeSpinLock<Option<Waker>>,
     spawned: AtomicBool,
     /// `stats.drops` of the entry (queue full).
@@ -53,7 +53,7 @@ struct CpuQueue {
 
 static QUEUES: [CpuQueue; MAX_CPUS] = [const {
     CpuQueue {
-        queue: IrqSafeSpinLock::new(VecDeque::new()),
+        queue: IrqSafeSpinLock::new(TcbDeque::new()),
         waker: IrqSafeSpinLock::new(None),
         spawned: AtomicBool::new(false),
         drops: AtomicU64::new(0),

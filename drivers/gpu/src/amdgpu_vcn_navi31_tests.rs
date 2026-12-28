@@ -189,7 +189,8 @@ fn fixture(pg: bool) -> (Pool, Engine<Fake>) {
             fence: true,
             traps: 0,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             vcn: VCN,
             nbio: NBIO,
@@ -655,7 +656,16 @@ fn vcn4_new_rejects_short_doorbells() -> TestResult {
         kind: narf_bus::BarKind::Mmio64 { prefetchable: true },
     };
     // SAFETY: cold owner on the descriptor; no live hardware.
-    let short_new = unsafe { Vcn::new(&gpu, Cap::bootstrap(), &pool, short, 0x11000, true) };
+    let short_new = unsafe {
+        Vcn::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            short,
+            0x11000,
+            true,
+        )
+    };
     if !matches!(short_new, Err(Error::Invalid)) {
         return TestResult::Fail("short doorbell BAR accepted");
     }
@@ -666,7 +676,18 @@ fn vcn4_new_rejects_short_doorbells() -> TestResult {
         kind: narf_bus::BarKind::Mmio64 { prefetchable: true },
     };
     // SAFETY: cold owner on the descriptor; no live hardware.
-    if unsafe { Vcn::new(&gpu, Cap::bootstrap(), &pool, doorbells, 0x11000, true) }.is_err() {
+    if unsafe {
+        Vcn::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            doorbells,
+            0x11000,
+            true,
+        )
+    }
+    .is_err()
+    {
         return TestResult::Fail("valid Vcn::new rejected");
     }
     TestResult::Pass

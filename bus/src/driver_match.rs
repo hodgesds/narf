@@ -221,7 +221,8 @@ impl core::fmt::Debug for PciMatch {
 /// Backing store for registered drivers. Wave-3a single global
 /// list — registration is a boot-time event, so a `IrqSafeSpinLock`
 /// is fine.
-static REGISTRY: IrqSafeSpinLock<Vec<PciMatch>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<PciMatch>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a driver with the match table. Idempotent on
 /// `(name, kind)` — re-registering the same predicate replaces the
@@ -244,7 +245,7 @@ pub fn register(m: PciMatch) {
 /// Snapshot of currently-registered drivers. The bus crate clones
 /// out of the lock so callers can iterate without holding it.
 pub fn registered() -> Vec<PciMatch> {
-    REGISTRY.lock().clone()
+    REGISTRY.lock().iter().cloned().collect()
 }
 
 /// Number of registered drivers — handy for tests + diagnostics.
@@ -267,8 +268,8 @@ pub type PciRemoveFn = fn(device: BusDevice, cap: Cap<BusDeviceCap, Write>);
 /// drivers with real teardown register one. A driver with several
 /// match entries (e.g. NVMe's per-SKU ids plus its class backstop)
 /// registers the same hook under each of its names.
-static REMOVE_FNS: IrqSafeSpinLock<Vec<(&'static str, PciRemoveFn)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static REMOVE_FNS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(&'static str, PciRemoveFn)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register (or replace) the remove hook for match `name`.
 pub fn register_remove(name: &'static str, remove: PciRemoveFn) {
@@ -301,8 +302,8 @@ pub type PciShutdownFn = fn(device: BusDevice, cap: Cap<BusDeviceCap, Write>, st
 /// Shutdown hooks, keyed by match `name` like [`register_remove`]'s
 /// companion registry. A match without one is shut down as a no-op
 /// (Linux `pci_device_shutdown` with no `drv->shutdown`).
-static SHUTDOWN_FNS: IrqSafeSpinLock<Vec<(&'static str, PciShutdownFn)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static SHUTDOWN_FNS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(&'static str, PciShutdownFn)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register (or replace) the shutdown hook for match `name`.
 pub fn register_shutdown(name: &'static str, shutdown: PciShutdownFn) {
@@ -324,11 +325,13 @@ struct BoundDevice {
     name: &'static str,
 }
 
-static BOUND: IrqSafeSpinLock<Vec<BoundDevice>> = IrqSafeSpinLock::new(Vec::new());
+static BOUND: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<BoundDevice>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Devices whose last probe failed: a driver took the device on and could
 /// not start it (bus spec §9.3).
-static FAILED: IrqSafeSpinLock<Vec<BusAddr>> = IrqSafeSpinLock::new(Vec::new());
+static FAILED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<BusAddr>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Number of devices present whose driver failed to start. A decline
 /// (`NotForThisDriver`), a device left alone on purpose (`NotDriven`) and a
@@ -717,6 +720,14 @@ pub fn probe_all(
     let drivers = registered();
     let mut devs = devices();
     order_module_network_devices(&mut devs, &MODULE_THUNKS.lock());
+    if narf_io::iommu::dma_blocked() {
+        // Fail-closed DMA entry: a virtio-iommu endpoint
+        // (1af4:1057) is the one device that can lift `Blocked`
+        // by flipping to per-domain mode, so it probes before
+        // every DMA consumer that would otherwise fail its probe
+        // in this walk and never be retried.
+        devs.sort_by_key(|d| u8::from(!(d.id.vendor == 0x1AF4 && d.id.device == 0x1057)));
+    }
     let mut bound = 0u32;
 
     // Index-based walk over a refreshable snapshot (bus spec
@@ -742,13 +753,16 @@ pub fn probe_all(
         candidates.sort_by_key(|m| core::cmp::Reverse(m.kind.specificity()));
 
         for m in candidates {
-            // Inherited-state reset gate (#4268): an armed
-            // reset-first function (storage/network/display)
+            // Inherited-state reset gate (#4268): after a kexec, an
+            // armed reset-first function (storage/network/display)
             // may only be probed by a reset-declared driver;
             // bus-reset declarations reset + re-park first.
             match crate::reset_audit::probe_gate(d, m.name) {
                 crate::reset_audit::GateDecision::Allow => {}
-                crate::reset_audit::GateDecision::Refuse => continue,
+                crate::reset_audit::GateDecision::Refuse => {
+                    probe_refused(m.name, d);
+                    continue;
+                }
                 crate::reset_audit::GateDecision::AllowAfterBusReset => {
                     let reset = crate::pci_reset::reset_function(authority, d);
                     let ok = reset.is_ok()
@@ -758,6 +772,7 @@ pub fn probe_all(
                         });
                     crate::reset_audit::note_bus_reset(d.addr, ok);
                     if !ok {
+                        probe_refused(m.name, d);
                         continue;
                     }
                 }
@@ -884,6 +899,30 @@ fn probe_log(name: &str, vid: u16, did: u16, pre: bool, err: Option<ProbeError>)
             }
         }
     }
+    f(w.as_str());
+}
+
+/// The probe trace's line for a match the reset gate turned down, so that
+/// a device without its driver has a reason in the log.
+fn probe_refused(name: &str, device: &BusDevice) {
+    if !PROBE_LOG.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let h = PROBE_LOG_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if h == 0 {
+        return;
+    }
+    // SAFETY: `h` was stored as `ProbeLogHook as usize` via
+    // `set_probe_log_hook`.
+    let f: ProbeLogHook = unsafe { core::mem::transmute(h) };
+    let mut buf = [0u8; 256];
+    let mut w = TruncatingWriter::new(&mut buf);
+    use core::fmt::Write;
+    let _ = write!(
+        &mut w,
+        "probe: {} [{:04x}:{:04x}] refused: armed before kexec, and not reset",
+        name, device.id.vendor, device.id.device
+    );
     f(w.as_str());
 }
 
@@ -1214,7 +1253,8 @@ struct ModuleThunk {
     thunk: ModuleProbeFn,
 }
 
-static MODULE_THUNKS: IrqSafeSpinLock<Vec<ModuleThunk>> = IrqSafeSpinLock::new(Vec::new());
+static MODULE_THUNKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<ModuleThunk>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Whether an explicitly loaded module registered this exact PCI match.
 /// Permanent host engines can decline their ordinary built-in match before
@@ -1232,14 +1272,15 @@ pub fn module_pci_driver_registered(vendor: u16, device: u16) -> bool {
 /// stored `'static` in the registry; interning copies it into a kernel-owned
 /// allocation that outlives the module. Dedups so repeated registrations of
 /// the same name don't grow the table without bound.
-static INTERNED_NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+static INTERNED_NAMES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<&'static str>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub(crate) fn intern_name(name: &str) -> &'static str {
     let mut g = INTERNED_NAMES.lock();
     if let Some(found) = g.iter().copied().find(|n| *n == name) {
         return found;
     }
-    let leaked: &'static str = alloc::string::String::from(name).leak();
+    let leaked: &'static str = crate::leak_tcb_str(name);
     g.push(leaked);
     leaked
 }
@@ -1279,13 +1320,13 @@ struct DeviceCtx {
     /// op can go through the cap-gated `bus::pci` / `bus::bar` entry points.
     cap: Cap<BusDeviceCap, Write>,
     /// Mapped BARs; the module refers to them by 1-based handle (index + 1).
-    bars: Vec<crate::bar::MmioRegion>,
+    bars: narf_lib::tcb_arena::TcbVec<crate::bar::MmioRegion>,
     /// Coherent DMA buffers retained behind revocable capabilities. Slots stay
     /// stable for the lifetime of the context and are never reused, so a
     /// handle remains stale after free instead of aliasing a later allocation.
-    dmabufs: Vec<Option<Cap<narf_io::DmaBuffer, Write>>>,
+    dmabufs: narf_lib::tcb_arena::TcbVec<Option<Cap<narf_io::DmaBuffer, Write>>>,
     retain_dma_on_teardown: bool,
-    power: Option<alloc::sync::Arc<crate::pci::device_power::DevicePower>>,
+    power: Option<narf_lib::tcb_arena::TcbArc<crate::pci::device_power::DevicePower>>,
     saved_msix: Option<crate::msix::MsixSavedState>,
     power_parked: bool,
     /// MSI-X objects remain kernel-owned; modules see only bounded vector
@@ -1294,7 +1335,7 @@ struct DeviceCtx {
     /// Plain multi-message MSI, programmed by `module_msi_enable`. Exclusive
     /// with `msix`; its vectors are in `irqs` like MSI-X claims.
     msi: Option<crate::msi::MsiConfig>,
-    irqs: Vec<ModuleIrq>,
+    irqs: narf_lib::tcb_arena::TcbVec<ModuleIrq>,
     /// At most one periodic poller per device. A unique id prevents a task
     /// from an old registration from matching a replacement.
     poller: Option<ModulePoller>,
@@ -1322,7 +1363,7 @@ struct DeviceCtx {
 #[derive(Clone, Debug)]
 pub struct DtCtxInfo {
     pub blob: &'static [u8],
-    pub path: String,
+    pub path: narf_lib::tcb_arena::TcbString,
     pub compatible: &'static str,
     pub phandle: u32,
     pub reg_phys: u64,
@@ -1350,7 +1391,7 @@ struct ModulePoller {
 }
 
 struct ModuleNetIface {
-    name: alloc::string::String,
+    name: narf_lib::tcb_arena::TcbString,
     /// What the module calls the interface: the ifindex that it was registered with.
     /// The device may have another one since, after a move between namespaces.
     ifindex: u32,
@@ -1409,7 +1450,8 @@ impl<F: FnOnce(&narf_io::DmaBuffer) -> T, T> CapOp<narf_io::DmaBuffer, Write> fo
     }
 }
 
-static DEVICE_CTXS: IrqSafeSpinLock<Vec<DeviceCtx>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICE_CTXS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<DeviceCtx>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 #[path = "module_wireless_tests.rs"]
 mod module_wireless_tests;
@@ -1436,15 +1478,15 @@ fn install_device_ctx(owner: u64, token: u64, device: BusDevice, cap: Cap<BusDev
         token,
         device,
         cap,
-        bars: Vec::new(),
-        dmabufs: Vec::new(),
+        bars: narf_lib::tcb_arena::TcbVec::new(),
+        dmabufs: narf_lib::tcb_arena::TcbVec::new(),
         retain_dma_on_teardown: false,
         power: None,
         saved_msix: None,
         power_parked: false,
         msix: None,
         msi: None,
-        irqs: Vec::new(),
+        irqs: narf_lib::tcb_arena::TcbVec::new(),
         poller: None,
         net_iface: None,
         next_callback_id: 1,
@@ -1501,7 +1543,8 @@ pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
             len: info.reg_len,
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     install_device_ctx(owner, token, device, cap);
     let mut g = DEVICE_CTXS.lock();
     let ctx = g
@@ -1853,6 +1896,11 @@ pub fn module_device_live(owner: u64, token: u64) -> bool {
 
 /// Enable PCI command bits through the module's current device authority.
 pub fn module_pci_enable(owner: u64, token: u64, bits: u16) -> i32 {
+    if bits & crate::pci::cmd::BUS_MASTER != 0 {
+        if let Err(error) = module_prepare_bus_master(owner, token) {
+            return error;
+        }
+    }
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
         return -19; // -ENODEV
@@ -1873,6 +1921,15 @@ pub fn module_pci_enable(owner: u64, token: u64, bits: u16) -> i32 {
     }
 }
 
+/// Attach outside DEVICE_CTXS: domain construction may allocate page tables
+/// and wait for IOMMU invalidation. The caller revalidates its live grant
+/// under that lock before changing the PCI command register.
+fn module_prepare_bus_master(owner: u64, token: u64) -> Result<(), i32> {
+    let (device, _) = module_device_authority(owner, token)?;
+    crate::dma::configure(&device).map_err(|_| -5)?;
+    Ok(())
+}
+
 // ── PCI command register read/clear (mt76.ko) ───────────────────────────
 
 /// Command bits [`module_pci_command`] may change: memory decode, bus
@@ -1891,6 +1948,9 @@ const MODULE_COMMAND_BITS: u16 =
 pub fn module_pci_command(owner: u64, token: u64, clear: u16, set: u16) -> Result<u16, i32> {
     if (clear | set) & !MODULE_COMMAND_BITS != 0 || clear & set != 0 {
         return Err(-22);
+    }
+    if set & crate::pci::cmd::BUS_MASTER != 0 {
+        module_prepare_bus_master(owner, token)?;
     }
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
@@ -2166,17 +2226,11 @@ pub fn module_mmio_write64(owner: u64, token: u64, handle: u64, off: u64, val: u
 /// 1-based opaque handle (`0` on failure). The module never receives the CPU
 /// pointer; subsequent copies go through the bounded accessors below.
 pub fn module_dma_alloc(owner: u64, token: u64, len: usize, domain: narf_lib::id::DomainId) -> u64 {
-    let device_cap = {
-        let g = DEVICE_CTXS.lock();
-        match g.iter().find(|c| c.owner == owner && c.token == token) {
-            Some(ctx) => ctx.cap,
-            None => return 0,
-        }
+    let dma = match module_dma_device(owner, token, 32) {
+        Ok(dma) => dma,
+        Err(_) => return 0,
     };
-    if device_cap.invoke(DeviceOp(|| ())).is_err() {
-        return 0;
-    }
-    let buffer = match narf_io::alloc_coherent(len, domain) {
+    let buffer = match dma.alloc_coherent(len, domain) {
         Ok(buffer) => buffer,
         Err(_) => return 0,
     };
@@ -2184,6 +2238,7 @@ pub fn module_dma_alloc(owner: u64, token: u64, len: usize, domain: narf_lib::id
 
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
+        drop(g);
         narf_io::unregister(dma_cap);
         return 0;
     };
@@ -2651,7 +2706,8 @@ fn module_irq_wait_if_unchanged(
 
 /// One lock per module that has tasks which call into it.
 type UpcallTurn = Arc<Mutex<()>>;
-static UPCALL_TURNS: IrqSafeSpinLock<Vec<(u64, UpcallTurn)>> = IrqSafeSpinLock::new(Vec::new());
+static UPCALL_TURNS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, UpcallTurn)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The lock that the pollers, the interrupt tasks and the USB completion tasks
 /// of module `owner` hold for one upcall. These tasks run on any CPUs, but a
@@ -3182,13 +3238,30 @@ pub fn module_dma_alloc_mapped(
     addr_bits: u32,
     domain: narf_lib::id::DomainId,
 ) -> Result<ModuleMappedDma, i32> {
-    module_alloc_mapped(owner, token, |_| {
+    module_alloc_mapped(owner, token, |device| {
         if len == 0 || !(32..=64).contains(&addr_bits) {
             return Err(-22);
         }
-        narf_io::alloc_coherent_masked(len, domain, narf_io::dma_bit_mask(addr_bits))
+        crate::dma::configure_masked(device, narf_io::dma_bit_mask(addr_bits))
+            .map_err(|_| -19)?
+            .alloc_coherent(len, domain)
             .map_err(|_| -12)
     })
+}
+
+/// Resolve a DMA context through the module's existing live device grant.
+/// This does not claim a device or infer authority from a BDF/CPU domain.
+/// The caller must revalidate device liveness before publishing work.
+pub fn module_dma_device(
+    owner: u64,
+    token: u64,
+    addr_bits: u32,
+) -> Result<narf_io::DmaDevice, i32> {
+    if !(32..=64).contains(&addr_bits) {
+        return Err(-22);
+    }
+    let (device, _) = module_device_authority(owner, token)?;
+    crate::dma::configure_masked(&device, narf_io::dma_bit_mask(addr_bits)).map_err(|_| -19)
 }
 
 /// Allocate for a module that requires a per-requester IOMMU mapping.
@@ -3229,6 +3302,7 @@ fn module_alloc_mapped(
     let dma_cap = narf_io::register_with_cap(buffer);
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
+        drop(g);
         narf_io::unregister(dma_cap);
         return Err(-19);
     };
@@ -3601,7 +3675,7 @@ fn module_netif_register_inner(
         return Err(-16);
     }
     ctx.net_iface = Some(ModuleNetIface {
-        name,
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         ifindex,
         tx_callback,
         tx_queue: None,
@@ -3716,7 +3790,7 @@ pub fn module_netif_name(owner: u64, token: u64, ifindex: u32) -> Option<alloc::
         .find(|ctx| ctx.owner == owner && ctx.token == token)
         .and_then(|ctx| ctx.net_iface.as_ref())
         .filter(|iface| iface.ifindex == ifindex)
-        .map(|iface| iface.name.clone())
+        .map(|iface| alloc::string::String::from(iface.name.as_str()))
 }
 
 /// Publish carrier for exactly this module-owned device/interface.
@@ -3913,7 +3987,8 @@ struct MonitorToken {
     token: narf_net::iface::MonitorRxToken,
 }
 
-static MONITOR_TOKENS: IrqSafeSpinLock<Vec<MonitorToken>> = IrqSafeSpinLock::new(Vec::new());
+static MONITOR_TOKENS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<MonitorToken>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_MONITOR_HANDLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// Begin AF_PACKET monitor publication on exactly this module-owned
@@ -4516,7 +4591,8 @@ pub fn __install_module_netif_for_test(
         owner,
         token,
         device,
-        Cap::<BusDeviceCap, Write>::bootstrap(),
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     );
     let ifindex = module_netif_register_with_context(owner, token, mac, discard_tx).ok()?;
     Some((module_netif_name(owner, token, ifindex)?, ifindex))
@@ -4591,7 +4667,8 @@ fn smoke_module_dma_quarantine_survives_context_teardown() -> narf_kernel_test::
             owner,
             token,
             device,
-            Cap::<BusDeviceCap, Write>::bootstrap(),
+            Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         );
         let handle = module_dma_alloc(owner, token, 4096, narf_lib::id::DomainId::DRIVER_0);
         if handle == 0 {

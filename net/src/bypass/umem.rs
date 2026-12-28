@@ -167,11 +167,12 @@ impl Umem {
         let nb_frames = Self::check_geometry(size, frame_size)?;
         // Backing store. The DmaBuffer is page-rounded; we use `size`
         // up to the buffer's actual length as the live region.
-        let buf = narf_io::alloc_coherent(size as usize, DomainId::USERSPACE_K)
+        let buf = narf_io::alloc_staging(size as usize, DomainId::USERSPACE_K)
             .map_err(|_| UmemError::NoMemory)?;
-        let base_phys = buf.dma_addr().raw();
+        let base_phys = buf.phys_addr().raw();
         let base_virt = buf.as_ptr() as u64;
-        let cap = Cap::<UmemRegion, Invoke>::bootstrap();
+        let cap = Cap::<UmemRegion, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         Ok(Arc::new(Self {
             desc: UmemDesc {
                 base_phys,
@@ -461,8 +462,21 @@ impl OwnerTracker {
 /// device-wide quiescence; revocation prevents new leases, never frees DMA.
 #[derive(Debug)]
 pub struct DmaLease {
+    ownership: Arc<DmaLeaseOwner>,
+    mapping: Option<Arc<narf_io::sg::PageList>>,
+    requester: Option<narf_io::DmaDevice>,
     umem: Arc<Umem>,
     index: u32,
+}
+#[derive(Debug)]
+struct DmaLeaseOwner {
+    umem: Arc<Umem>,
+    index: u32,
+}
+impl Drop for DmaLeaseOwner {
+    fn drop(&mut self) {
+        self.umem.leased[self.index as usize].store(0, Ordering::Release);
+    }
 }
 struct LeaseAccess;
 impl narf_capabilities::CapOp<UmemRegion, Invoke> for LeaseAccess {
@@ -485,6 +499,12 @@ impl Umem {
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| UmemError::AccessDenied)?;
         Ok(DmaLease {
+            ownership: Arc::new(DmaLeaseOwner {
+                umem: self.clone(),
+                index,
+            }),
+            mapping: None,
+            requester: None,
             umem: self.clone(),
             index,
         })
@@ -497,8 +517,58 @@ impl DmaLease {
     pub fn capacity(&self) -> u32 {
         self.umem.frame_size()
     }
+    /// Map a quiescent lease before publishing it to this requester. The
+    /// mapping pins UMEM through completion and failed invalidation. A lease
+    /// must not be retargeted while any previous device can still DMA it.
+    pub fn prepare_dma(&mut self, device: &narf_io::DmaDevice) -> Result<(), narf_io::IoError> {
+        if let Some(previous) = &self.requester {
+            let same = match (previous.iommu_domain(), device.iommu_domain()) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => narf_io::iommu::mode().identity_dma_allowed(),
+                _ => false,
+            };
+            if same
+                && self
+                    .address()
+                    .checked_add(self.capacity() as u64 - 1)
+                    .is_some_and(|end| end <= device.dma_mask())
+            {
+                return Ok(());
+            }
+        }
+        let page = narf_memory::PAGE_SIZE as usize;
+        let address = self.umem.desc.base_phys + self.index as u64 * self.capacity() as u64;
+        let start = address & !(page as u64 - 1);
+        let len = (address - start) as usize + self.capacity() as usize;
+        let frames = (0..len.div_ceil(page))
+            .map(|index| narf_memory::PhysAddr::new(start + (index * page) as u64))
+            .collect();
+        let list = narf_io::sg::PageList::new(frames, len, DomainId::USERSPACE_K)?
+            .with_owner(Box::new(self.ownership.clone()));
+        let mapped = device.map_pages(Arc::new(list))?;
+        let dma = mapped.dma_addr(0).ok_or(narf_io::IoError::NotMapped)? + address - start;
+        if dma
+            .checked_add(self.capacity() as u64 - 1)
+            .is_none_or(|end| end > device.dma_mask())
+        {
+            return Err(narf_io::IoError::MaskUnsupported);
+        }
+        self.mapping = Some(mapped);
+        self.requester = Some(device.clone());
+        Ok(())
+    }
     pub fn address(&self) -> u64 {
-        self.umem.desc.base_phys + u64::from(self.index) * u64::from(self.capacity())
+        let physical =
+            self.umem.desc.base_phys + u64::from(self.index) * u64::from(self.capacity());
+        if let Some(mapping) = &self.mapping {
+            return mapping.dma_addr(0).expect("mapped UMEM lease")
+                + physical % narf_memory::PAGE_SIZE;
+        }
+        assert!(
+            narf_io::iommu::mode().identity_dma_allowed(),
+            "UMEM lease has no requester mapping"
+        );
+        physical
     }
     /// # Safety
     /// DMA has completed and no CPU or userspace borrow may overlap this access.
@@ -512,11 +582,6 @@ impl DmaLease {
                 len,
             )
         }
-    }
-}
-impl Drop for DmaLease {
-    fn drop(&mut self) {
-        self.umem.leased[self.index as usize].store(0, Ordering::Release);
     }
 }
 

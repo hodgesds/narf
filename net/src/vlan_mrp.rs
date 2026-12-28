@@ -30,6 +30,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
@@ -210,7 +211,8 @@ struct MrpApplicant {
 }
 
 /// `dev->mrp_port->applicants[MRP_APPLICATION_MVRP]`, by real device.
-static PORTS: IrqSafeSpinLock<Vec<(DevUid, Arc<MrpApplicant>)>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: IrqSafeSpinLock<TcbVec<(DevUid, Arc<MrpApplicant>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 fn applicant(uid: DevUid) -> Option<Arc<MrpApplicant>> {
     PORTS

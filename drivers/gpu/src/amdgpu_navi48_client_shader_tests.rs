@@ -53,7 +53,7 @@ struct Model {
     fault: Fault,
     issued: AtomicU32,
     interrupts: Arc<AtomicU32>,
-    first: IrqSafeSpinLock<Option<Arc<gem::GemObject>>>,
+    first: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<gem::GemObject>>>,
 }
 impl Submitter for Model {
     fn ring_for(&self, ip: u32, instance: u32, ring: u32) -> Option<u32> {
@@ -70,7 +70,7 @@ impl Submitter for Model {
         &'a self,
         space: &'a vm::VmState,
         submission: &'a Submission,
-        _health: &'a Arc<amdgpu_ctx::Health>,
+        _health: &'a narf_lib::tcb_arena::TcbArc<amdgpu_ctx::Health>,
         _: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
@@ -339,7 +339,7 @@ fn client_shader_cancelled_publication_keeps_owned_bo_and_tables() -> TestResult
     let mut retained = narf_scheduler::block_on_spin(storage.lock());
     let clients = &retained.as_ref().unwrap().clients;
     let roots = [clients[0].vm.root_phys(), clients[1].vm.root_phys()];
-    let weak = Arc::downgrade(&clients[0].placement);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&clients[0].placement);
     let count = Arc::new(AtomicU32::new(0));
     let model = Model {
         fault: Fault::Pending,

@@ -149,7 +149,7 @@ pub(crate) fn resolve_endpoint(sinks: &[Sink]) -> Option<(DpEndpoint, bool)> {
 /// Published DP-entered links, keyed by connector. Re-entry replaces.
 #[derive(Debug, Default)]
 struct EnteredTable {
-    entries: Vec<EnteredDpLink>,
+    entries: narf_lib::tcb_arena::TcbVec<EnteredDpLink>,
 }
 
 impl EnteredTable {
@@ -177,13 +177,13 @@ impl EnteredTable {
 }
 
 static ENTERED: IrqSafeSpinLock<EnteredTable> = IrqSafeSpinLock::new(EnteredTable {
-    entries: Vec::new(),
+    entries: narf_lib::tcb_arena::TcbVec::new(),
 });
 
 /// Snapshot of the DP-entered links the bridge has claimed, for the
 /// modeset stage and diagnostics.
 pub fn entered_links() -> Vec<EnteredDpLink> {
-    ENTERED.lock().entries.clone()
+    ENTERED.lock().entries.clone().into()
 }
 
 /// AMD GPU bridge. Stateless — pulls the live sink set from

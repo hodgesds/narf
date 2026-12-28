@@ -6,16 +6,16 @@
 # bytes under it fails until the ceiling is lowered to match (less than
 # that gets a note). A reviewed raise uses the measured path, with no
 # headroom. The target is the 64 KiB
-# task stack (16 KiB IRQ); the census path is the ath11k bring-up
+# task stack (16 KiB IRQ); the census path was the ath11k bring-up
 # chain (Pin poll / mhi_task -> HeapFuture poll -> register_pci ->
 # register_pci_netdev -> netdev unregister -> scheduler wake ->
 # address-space teardown -> printk/panic tail), dominated by the
 # ath11k bring-up closure frames. Census: kernel-test images at
 # 662b5dbd (#4035); lowered after boxing the pci_start core/hooks
-# and heap-building its sub-futures (ci 50838322944). On aarch64 the
-# deepest path is now the bring-up of a Navi 48 display (amdgpu_boot ->
-# OutOfLine polls -> interrupt drain -> spawn -> the same teardown).
-x86_64 87296 # census ceiling; shrink the ath11k bring-up closure frames to lower it
-aarch64 78080 # the display bring-up of a Navi 48 card (ci 51677768021); shrink the frames of its boxed futures to lower it
-x86_64 native-ring 87280 # native-ring inlining of the same ath11k bring-up path; shrink the closure frames to lower it
-aarch64 native-ring 78272 # native-ring inlining of the same display bring-up path (ci 51677768021)
+# and heap-building its sub-futures (ci 50838322944).
+# Both default kernel-test paths now run from a test syscall through
+# task exit, coredump, the usermode helper, socket close and TCP transmit.
+x86_64 84296 # RAISED from 81040 (#5583 estimate; pre-#5563 ceiling 83376): measured at ec7f5af ci 52210982154 after domain/alloc merges lengthened the seccomp-coredump-umh-TCP-ESP path; #5563 shrinks verified in-path (after_segment 2984->1512, send_ns_in 1224->168)
+aarch64 72384 # raised from 69400 (#5583 estimate, still under pre-#5563 72976): measured at ec7f5af ci 52210982154
+x86_64 native-ring 86208 # raised from 83500 (#5583 estimate, still under pre-#5563 87280): measured at ec7f5af ci 52210982154
+aarch64 native-ring 72368 # lowered from 74800 (#5583 estimate): measured at ec7f5af ci 52210982154

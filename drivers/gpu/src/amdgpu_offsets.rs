@@ -46,7 +46,7 @@
 //! it. References are AMD PPR section numbers; the PPR is
 //! published per-SoC by AMD on developer.amd.com.
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu::Family;
 
@@ -102,8 +102,8 @@ impl FamilyOffsets {
 /// `Family::mp0_base()`.
 const N_FAMILIES: usize = 8; // Vega / Renoir / Navi1 / Navi2 / Navi3 / Phoenix / Strix / Navi4
 
-static REGISTRY: IrqSafeSpinLock<[FamilyOffsets; N_FAMILIES]> =
-    IrqSafeSpinLock::new([FamilyOffsets::empty(); N_FAMILIES]);
+static REGISTRY: SharedRegistryLock<[FamilyOffsets; N_FAMILIES]> =
+    SharedRegistryLock::new([FamilyOffsets::empty(); N_FAMILIES]);
 
 fn family_index(f: Family) -> usize {
     match f {

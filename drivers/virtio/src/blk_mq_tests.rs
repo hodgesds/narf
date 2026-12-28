@@ -128,10 +128,10 @@ fn smoke_vblk_mq_concurrent_integrity_qemu() -> TestResult {
             let seed = (i as u8).wrapping_mul(5).wrapping_add(1);
             let lba = 32 + (i as u64) * BLOCKS as u64;
             let bytes = BLOCKS as usize * 512;
-            let wbuf = alloc_coherent(bytes, DomainId::DRIVER_0).expect("alloc");
+            let wbuf = alloc_coherent(bytes, DomainId::DRIVER_1).expect("alloc");
             fill(&wbuf, seed);
             let wcap = register_with_cap(wbuf);
-            let rbuf = alloc_coherent(bytes, DomainId::DRIVER_0).expect("alloc");
+            let rbuf = alloc_coherent(bytes, DomainId::DRIVER_1).expect("alloc");
             let rcap = register_with_cap(rbuf);
             let mut ok = true;
             for round in 0..2u8 {
@@ -220,8 +220,8 @@ fn smoke_vblk_mq_concurrent_integrity_qemu() -> TestResult {
         return TestResult::Fail("overlap probe could not allocate a second slot");
     };
     let (Ok(buf_a), Ok(buf_b)) = (
-        alloc_coherent(512, DomainId::DRIVER_0),
-        alloc_coherent(512, DomainId::DRIVER_0),
+        alloc_coherent(512, DomainId::DRIVER_1),
+        alloc_coherent(512, DomainId::DRIVER_1),
     ) else {
         mq.release_slot_unused(slot_a);
         mq.release_slot_unused(slot_b);
@@ -273,7 +273,7 @@ fn smoke_vblk_mq_dropped_request_releases_on_completion_qemu() -> TestResult {
         return TestResult::Skip("no virtio-blk device");
     };
     let slots = mq.slot_count();
-    let payload = Arc::new(match alloc_coherent(512, DomainId::DRIVER_0) {
+    let payload = Arc::new(match alloc_coherent(512, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     });
@@ -343,11 +343,11 @@ fn smoke_vblk_mq_scatter_gather_split_qemu() -> TestResult {
         let mut keep = Vec::new();
         let mut frames = Vec::new();
         for _ in 0..n {
-            let b = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
+            let b = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
             frames.push(narf_memory::PhysAddr::new(b.dma_addr().raw()));
             keep.push(b);
         }
-        let list = narf_io::sg::PageList::new(frames, n * 4096, DomainId::DRIVER_0).ok()?;
+        let list = narf_io::sg::PageList::new(frames, n * 4096, DomainId::DRIVER_1).ok()?;
         Some((keep, list))
     };
     let (Some((wkeep, wlist)), Some((rkeep, rlist))) = (mk(pages), mk(pages)) else {

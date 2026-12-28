@@ -5313,6 +5313,12 @@ impl FileOps for SocketFile {
     /// is what systemd PID 1 expects when it sizes a read of its
     /// `$NOTIFY_SOCKET` AF_UNIX/SOCK_DGRAM socket; SIOCOUTQ must likewise
     /// succeed or dbus-broker treats the ENOTTY as fatal.
+    /// Explicit FRAME declaration: socket/net state is touched from every syscall and net domain; shared FRAME core. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         // `sock_ioctl`: SIOCGIFVLAN / SIOCSIFVLAN go to `vlan_ioctl_hook`
         // (8021q's `vlan_ioctl_handler`) whatever the socket's family.

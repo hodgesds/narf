@@ -30,6 +30,7 @@ mod commit_handover;
 mod commit_scale;
 mod concurrent_ops;
 mod data_cache;
+mod dead_subvolumes;
 mod default_acl;
 mod dir_xattr;
 mod discard;
@@ -39,6 +40,7 @@ mod grow_tall;
 mod hung_wait;
 mod inode_lock;
 mod item_limits;
+mod log_replay;
 mod member_selection;
 mod metadata_times;
 mod mirror_repair;
@@ -53,6 +55,8 @@ mod snapshot_gen;
 mod snapshots;
 mod space;
 mod subvolumes;
+mod tmpfile;
+mod tree_check;
 mod tree_log;
 mod two_handles;
 mod verified_copies;
@@ -1921,11 +1925,20 @@ kernel_test_in!(
 
 const HEADER_SIZE: usize = btree::HEADER_SIZE;
 
+/// The header flags of every block that is written: `BTRFS_HEADER_FLAG_WRITTEN`
+/// and the mixed backref revision.
+const NODE_FLAGS: u64 = (1 << 56) | 1;
+
+/// A key type of which nothing says what its items hold
+/// (`BTRFS_TEMPORARY_ITEM_KEY`), for trees made by hand.
+const PLAIN_KEY: u8 = 248;
+
 /// Build a leaf node (level 0) holding `items` (which must be key-sorted).
 /// Item bodies are packed from the end of the node, as on disk.
 fn build_leaf(items: &[(BtrfsKey, &[u8])]) -> Vec<u8> {
     let nodesize = 4096usize;
     let mut buf = alloc::vec![0u8; nodesize];
+    buf[56..64].copy_from_slice(&NODE_FLAGS.to_le_bytes());
     buf[96..100].copy_from_slice(&(items.len() as u32).to_le_bytes());
     buf[100] = 0; // level = leaf
     let mut data_end = nodesize;
@@ -1948,6 +1961,7 @@ fn build_leaf(items: &[(BtrfsKey, &[u8])]) -> Vec<u8> {
 fn build_internal(lvl: u8, ptrs: &[(BtrfsKey, u64)]) -> Vec<u8> {
     let nodesize = 4096usize;
     let mut buf = alloc::vec![0u8; nodesize];
+    buf[56..64].copy_from_slice(&NODE_FLAGS.to_le_bytes());
     buf[96..100].copy_from_slice(&(ptrs.len() as u32).to_le_bytes());
     buf[100] = lvl;
     for (i, (key, blockptr)) in ptrs.iter().enumerate() {
@@ -2122,6 +2136,12 @@ fn smoke_btrfs_mount_and_ls() -> TestResult {
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_mount_and_ls);
 
 // ── Phase 5: FileOps read ──────────────────────────────────────────
+
+/// Drop the trees of deleted subvolumes that nothing holds, as the background
+/// reaper does; it is off in tests.
+fn drop_deleted_subvolumes<B: narf_block::BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> bool {
+    poll_once(vol.clean_dead_roots()).is_some()
+}
 
 fn read_all(file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>, size: usize) -> Option<Vec<u8>> {
     let mut buf = alloc::vec![0u8; size];
@@ -2533,6 +2553,9 @@ fn smoke_btrfs_qgroup_accounting_and_inheritance() -> TestResult {
         ) {
             return TestResult::Fail("quota subvolume/snapshot deletion failed");
         }
+    }
+    if !drop_deleted_subvolumes(&top) {
+        return TestResult::Fail("the deleted quota subvolumes were not dropped");
     }
     if qgroup_item(&top, format::QGROUP_INFO_KEY, child_id).is_some()
         || qgroup_item(&top, format::QGROUP_LIMIT_KEY, child_id).is_some()
@@ -3106,6 +3129,9 @@ fn smoke_btrfs_simple_quota_lifecycle() -> TestResult {
     ) {
         return TestResult::Fail("simple shared-root source deletion failed");
     }
+    if !drop_deleted_subvolumes(&top_for_delete) {
+        return TestResult::Fail("the deleted source was not dropped");
+    }
     let orphan_usage = qgroup_item(&top_for_delete, format::QGROUP_INFO_KEY, child_id)
         .and_then(|body| format::le64(&body, 8).ok())
         .unwrap_or(0);
@@ -3475,10 +3501,7 @@ fn smoke_btrfs_checksum_enforced() -> TestResult {
         _ => return TestResult::Fail("corrupt-data lookup failed"),
     };
     let mut buf = [0u8; 512];
-    if !matches!(
-        poll_once(big.read(0, &mut buf)),
-        Some(Err(FsError::InvalidData))
-    ) {
+    if !matches!(poll_once(big.read(0, &mut buf)), Some(Err(FsError::Io(_)))) {
         return TestResult::Fail("ordinary file read accepted bad data checksum");
     }
     TestResult::Pass
@@ -4815,7 +4838,14 @@ fn smoke_btrfs_tree_log_deletion_replay() -> TestResult {
         return TestResult::Fail("new directory indexes are not consecutive");
     }
     let range_key = BtrfsKey::new(parent, format::DIR_LOG_INDEX_KEY, range_start);
+    // The directory's own item is what has its ranges looked at.
+    let parent_key = BtrfsKey::new(parent, format::INODE_ITEM_KEY, 0);
+    let parent_item = match poll_once(btree::find_item(&vol, fs_root, &parent_key)) {
+        Some(Ok(Some(body))) => body,
+        _ => return TestResult::Fail("directory inode item missing"),
+    };
     let log_items = [
+        (parent_key, parent_item),
         (range_key, range_end.to_le_bytes().to_vec()),
         (keep_key, keep_body),
     ];
@@ -5276,6 +5306,11 @@ fn smoke_btrfs_new_file_is_born_with_owner_and_mode() -> TestResult {
             _ => return TestResult::Fail("the new node has another owner or mode"),
         }
     }
+    let root = vol.root();
+    match poll_once(root.symlink_with_owner("link", "own", 1000, 1001)) {
+        Some(Ok(link)) if link.owners() == (1000, 1001) => {}
+        _ => return TestResult::Fail("the new symlink has another owner"),
+    }
     let _ = poll_once(vol.sync_to_disk());
     let again = match poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)) {
         Some(Ok(v)) => v,
@@ -5286,6 +5321,7 @@ fn smoke_btrfs_new_file_is_born_with_owner_and_mode() -> TestResult {
         ("own", 0o4750),
         ("fifo", 0o620),
         ("sock", 0o620),
+        ("link", 0o777),
     ];
     for (name, perms) in names {
         match poll_once(again.root().lookup_async(name)) {
@@ -7701,7 +7737,7 @@ fn smoke_btrfs_path_cow_engine() -> TestResult {
     let mut expected = orig.clone();
     let mut edits: Vec<Edit> = Vec::new();
     for i in 0..30u64 {
-        let k = BtrfsKey::new(1_000_000 + i, format::INODE_ITEM_KEY, 0);
+        let k = BtrfsKey::new(1_000_000 + i, PLAIN_KEY, 0);
         let body = alloc::vec![i as u8; 40 + (i as usize % 20)];
         edits.push(Edit::Upsert(k, body.clone()));
         match expected.binary_search_by(|(ek, _)| ek.cmp(&k)) {
@@ -7709,7 +7745,12 @@ fn smoke_btrfs_path_cow_engine() -> TestResult {
             Err(p) => expected.insert(p, (k, body)),
         }
     }
-    for (k, _) in orig.iter().step_by(37).take(10) {
+    // Not the first of an inode: the others would be left without theirs.
+    let follows = orig
+        .windows(2)
+        .filter(|pair| pair[0].0.objectid == pair[1].0.objectid)
+        .map(|pair| &pair[1]);
+    for (k, _) in follows.step_by(37).take(10) {
         edits.push(Edit::Delete(*k));
         if let Ok(p) = expected.binary_search_by(|(ek, _)| ek.cmp(k)) {
             expected.remove(p);
@@ -7828,7 +7869,7 @@ fn smoke_btrfs_symlink_inline_limit() -> TestResult {
     let rejected = "y".repeat(max + 1);
     if !matches!(
         poll_once(vol.root().symlink("too-long", &rejected)),
-        Some(Err(FsError::Unsupported))
+        Some(Err(FsError::NameTooLong))
     ) {
         return TestResult::Fail("oversized symlink target was accepted");
     }
@@ -8550,13 +8591,25 @@ fn smoke_btrfs_mount_options_cachyos_fstab() -> TestResult {
         "rescue=usebackuproot",
         "usebackuproot",
         "degraded",
-        "norecovery",
+        "rescue=nologreplay:all",
         "device=/dev/sda",
         "compress=brotli",
         "compress=zstd:99",
     ] {
         if parse(bad).is_ok() {
             return TestResult::Fail("format-affecting btrfs option accepted");
+        }
+    }
+    // Leaving a log alone is for a read-only mount.
+    for name in ["norecovery", "nologreplay", "rescue=nologreplay"] {
+        let Ok(options) = parse(name) else {
+            return TestResult::Fail("an option to leave the log alone was refused");
+        };
+        if options.check(true) != Ok(())
+            || options.check(false) != Err(FsError::InvalidData)
+            || options.render() != ",rescue=nologreplay"
+        {
+            return TestResult::Fail("rescue=nologreplay is not kept to a read-only mount");
         }
     }
     TestResult::Pass
@@ -9654,6 +9707,9 @@ fn smoke_btrfs_shared_root_snapshot_lifecycle() -> TestResult {
     ) {
         return TestResult::Fail("final shared-root snapshot deletion failed");
     }
+    if !drop_deleted_subvolumes(&parent) {
+        return TestResult::Fail("the deleted snapshot was not dropped");
+    }
     // Batched commits: durable only once synced, as a real unmount would
     // flush. Without it this would assert UNSYNCED data survives.
     let _ = poll_once(parent.sync_to_disk());
@@ -9731,6 +9787,9 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
     ) {
         return TestResult::Fail("legacy subvolume destroy failed");
     }
+    if !drop_deleted_subvolumes(&vol) {
+        return TestResult::Fail("the deleted subvolume was not dropped");
+    }
     // Batched commits: the destroy above only staged its superblock, so the
     // mount below would still find the subvolume on disk. The sync belongs
     // here rather than beside the mount, which sits inside a `matches!`
@@ -9794,6 +9853,9 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
         Some(Ok(_))
     ) {
         return TestResult::Fail("V2 name snapshot destroy failed");
+    }
+    if !drop_deleted_subvolumes(&vol) {
+        return TestResult::Fail("the deleted snapshot was not dropped");
     }
 
     // Batched commits: the destroy was performed through `vol`, so it is
@@ -9946,8 +10008,8 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_subvolume_destroy_ioctl);
 
 /// `btrfs_get_free_objectid`: a subvolume id is given once while the
-/// filesystem is mounted. What is open in a deleted subvolume reads and writes
-/// nothing any more, and the subvolumes made afterwards are not affected.
+/// filesystem is mounted. What is open in a deleted subvolume goes on in its
+/// own tree, and the subvolumes made afterwards are not affected.
 fn smoke_btrfs_subvolume_id_is_given_once() -> TestResult {
     use narf_filesystem::FsInstance;
 
@@ -9995,14 +10057,14 @@ fn smoke_btrfs_subvolume_id_is_given_once() -> TestResult {
     }
 
     let mut buf = [0u8; 8];
-    if matches!(poll_once(old_file.read(0, &mut buf)), Some(Ok(_)))
-        || matches!(poll_once(old_file.write(0, b"xxx")), Some(Ok(_)))
-        || matches!(poll_once(old_file.set_perms(0o666)), Some(Ok(_)))
-        || matches!(poll_once(old_dir.lookup_async("f")), Some(Ok(_)))
-        || matches!(poll_once(old_dir.create("g")), Some(Ok(_)))
-        || matches!(poll_once(old_dir.unlink("f")), Some(Ok(_)))
+    if !matches!(poll_once(old_file.read(0, &mut buf)), Some(Ok(3)) if &buf[..3] == b"old")
+        || !matches!(poll_once(old_file.write(0, b"xxx")), Some(Ok(3)))
+        || !matches!(poll_once(old_file.set_perms(0o666)), Some(Ok(_)))
+        || !matches!(poll_once(old_dir.lookup_async("f")), Some(Ok(_)))
+        || !matches!(poll_once(old_dir.create("g")), Some(Ok(_)))
+        || !matches!(poll_once(old_dir.unlink("g")), Some(Ok(_)))
     {
-        return TestResult::Fail("a deleted subvolume was read or written");
+        return TestResult::Fail("what was open in a deleted subvolume does not go on");
     }
     if !matches!(poll_once(old_file.fsync(false)), Some(Ok(())))
         || !matches!(poll_once(old_file.stat_async()), Some(Ok(stat)) if stat.size == 3)
@@ -11794,10 +11856,11 @@ kernel_test_in!(
     smoke_btrfs_read_only_device_mount_never_writes
 );
 
-/// A pending fsync log tree is never replayed onto a read-only device. The
-/// mount succeeds without replay (Linux `nologreplay`): the committed state is
-/// read, nothing is written, the log is still there, writes are refused, and
-/// a later writable mount replays it.
+/// A pending fsync log tree is never replayed onto a read-only device, and
+/// the filesystem does not mount there as if it had none (Linux "log replay
+/// required on RO media"). Without the log (`rescue=nologreplay`) it does: the
+/// committed state is read, nothing is written, the log is still there, writes
+/// are refused, and a later writable mount replays it.
 fn smoke_btrfs_read_only_device_refuses_log_replay() -> TestResult {
     use narf_filesystem::FsInstance;
     let device = writable_sparse(FIXTURE_FST_SPARSE);
@@ -11833,9 +11896,12 @@ fn smoke_btrfs_read_only_device_refuses_log_replay() -> TestResult {
         return TestResult::Fail("super.log_root not set after write_log");
     }
     let before = device.overlay.lock().clone();
-    let ro = match mount_through_boot_only_guard(&device) {
+    if mount_through_boot_only_guard(&device).is_ok() {
+        return TestResult::Fail("a read-only device with a pending log mounted");
+    }
+    let ro = match mount_writable_ro(device.clone()) {
         Ok(v) => v,
-        Err(_) => return TestResult::Fail("read-only mount with a pending log failed"),
+        Err(_) => return TestResult::Fail("mount without the pending log failed"),
     };
     if !ro.is_read_only() {
         return TestResult::Fail("mount with an unreplayed log is not read-only");
@@ -12459,7 +12525,13 @@ fn smoke_btrfs_rw_gate_tree_refusals() -> TestResult {
         };
         let result = patch_leaf_key(&mut image, logical, phys, nodesize, csum, |node| {
             let slot = if dev_tree { 0 } else { last_slot(node)? };
-            Some((slot, BtrfsKey::new(objectid, item_type, 0), patch))
+            // A relocation tree is one of a subvolume.
+            let of = if item_type == format::ROOT_ITEM_KEY {
+                format::FS_TREE_OBJECTID
+            } else {
+                0
+            };
+            Some((slot, BtrfsKey::new(objectid, item_type, of), patch))
         });
         if let Err(why) = result {
             return TestResult::Fail(why);
@@ -13091,15 +13163,6 @@ fn smoke_btrfs_shared_instance_views() -> TestResult {
     }
     if poll_once(srv_ro.root().create("nope")).is_some_and(|r| r.is_ok()) {
         return TestResult::Fail("read-only view accepted a write");
-    }
-    let home_parent_busy = poll_once(crate::write::destroy_subvolume(
-        &top,
-        format::FIRST_FREE_OBJECTID,
-        Some("@home"),
-        None,
-    ));
-    if !matches!(home_parent_busy, Some(Err(FsError::Busy))) {
-        return TestResult::Fail("a mounted subvolume was deletable");
     }
     // One sync through any view makes every view's writes durable.
     if poll_once(srv_ro.sync_to_disk()).is_none_or(|r| r.is_err()) {

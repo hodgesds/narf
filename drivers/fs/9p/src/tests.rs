@@ -12,7 +12,7 @@
 
 use alloc::sync::Arc;
 
-use narf_filesystem::{FileType, FsInstance};
+use narf_filesystem::{DirOps, FileType, FsError, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 
@@ -703,6 +703,121 @@ fn smoke_9p_stat_time_conversion_edges() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/9p", smoke_9p_stat_time_conversion_edges);
+
+/// `v9fs_vfs_setattr`: setting a time sends a wstat that names that time and
+/// nothing else, in whole seconds, and the node then shows what the server
+/// says. The loopback refuses a wstat that touches any other field.
+fn smoke_9p_set_times_is_a_wstat() -> TestResult {
+    let transport = LoopbackTransport::new(&[("f", b"data")]);
+    transport.set_times(Some("f"), 111, 222);
+    transport.set_times(None, 333, 444);
+    let t: Arc<dyn crate::session::Transport> = transport.clone();
+    let Some(Ok(vol)) = poll_once(NinepVolume::mount(t, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = vol.root();
+    let Some(Ok(file)) = poll_once(root.lookup_async("f")) else {
+        return TestResult::Fail("lookup failed");
+    };
+    let ns = |secs: u32| narf_filesystem::WallNs::from(u64::from(secs) * NS);
+    // The modification time alone; the fraction of a second is dropped.
+    if poll_once(file.set_times_async(None, Some(ns(1_000_000_000) + 999_999_999))) != Some(Ok(()))
+    {
+        return TestResult::Fail("setting a file's mtime failed");
+    }
+    let attrs = file.inode_attrs();
+    if (attrs.atime_ns, attrs.mtime_ns, attrs.ctime_ns)
+        != (ns(111), ns(1_000_000_000), ns(1_000_000_000))
+    {
+        return TestResult::Fail("the file does not show the mtime the server now has");
+    }
+    // The access time alone, past 2038.
+    if poll_once(file.set_times_async(Some(ns(0xF000_0000)), None)) != Some(Ok(())) {
+        return TestResult::Fail("setting a file's atime failed");
+    }
+    // Another walk to the file finds both.
+    let Some(Ok(again)) = poll_once(root.lookup_async("f")) else {
+        return TestResult::Fail("second lookup failed");
+    };
+    let attrs = again.inode_attrs();
+    if (attrs.atime_ns, attrs.mtime_ns) != (ns(0xF000_0000), ns(1_000_000_000)) {
+        return TestResult::Fail("the server did not keep the times");
+    }
+    // Times before 1970 become the oldest there is (`s_time_min`).
+    if poll_once(file.set_times_async(Some(-5), Some(-1))) != Some(Ok(()))
+        || (file.inode_attrs().atime_ns, file.inode_attrs().mtime_ns) != (0, 0)
+    {
+        return TestResult::Fail("a time before 1970 did not become 0");
+    }
+    // A directory's times.
+    if poll_once(root.set_dir_times_async(Some(ns(5)), Some(ns(6)))) != Some(Ok(()))
+        || root.dir_mtime_ns() != ns(6)
+        || DirOps::inode_attrs(&*root).atime_ns != ns(5)
+    {
+        return TestResult::Fail("setting a directory's times failed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/9p", smoke_9p_set_times_is_a_wstat);
+
+/// The server's refusal of a wstat reaches the caller (`p9_errstr2errno`),
+/// and the times shown stay the server's.
+fn smoke_9p_set_times_reports_a_refusal() -> TestResult {
+    let transport = LoopbackTransport::new(&[("f", b"data")]);
+    transport.set_times(Some("f"), 111, 222);
+    let t: Arc<dyn crate::session::Transport> = transport.clone();
+    let Some(Ok(vol)) = poll_once(NinepVolume::mount(t, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    let Some(Ok(file)) = poll_once(vol.root().lookup_async("f")) else {
+        return TestResult::Fail("lookup failed");
+    };
+    for (ename, want) in [
+        ("permission denied", FsError::PermissionDenied),
+        ("Operation not permitted", FsError::OperationNotPermitted),
+        ("read only file system", FsError::ReadOnly),
+        (
+            "some other trouble",
+            FsError::Io(narf_block::BlockError::IOError),
+        ),
+    ] {
+        transport.refuse_wstat("f", ename);
+        if poll_once(file.set_times_async(Some(0), Some(0))) != Some(Err(want)) {
+            return TestResult::Fail("a refused wstat gave the wrong error");
+        }
+    }
+    let attrs = file.inode_attrs();
+    if attrs.atime_ns != (111 * NS).into() || attrs.mtime_ns != (222 * NS).into() {
+        return TestResult::Fail("a refused wstat changed the times shown");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/9p", smoke_9p_set_times_reports_a_refusal);
+
+/// A name whose file cannot be stat'ed is not a name that is not there: the
+/// lookup fails with an error that a path walk returns.
+fn smoke_9p_lookup_reports_a_refused_stat() -> TestResult {
+    const EIO: FsError = FsError::Io(narf_block::BlockError::IOError);
+    let transport = LoopbackTransport::new(&[("f", b"data")]);
+    let t: Arc<dyn crate::session::Transport> = transport.clone();
+    let Some(Ok(vol)) = poll_once(NinepVolume::mount(t, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    for (ename, want) in [
+        ("permission denied", FsError::PermissionDenied),
+        ("file not found", FsError::NotFound),
+        ("Too many open files", EIO),
+        ("Device or resource busy", EIO),
+    ] {
+        transport.refuse_stat("f", ename);
+        match poll_once(vol.root().lookup_async("f")) {
+            Some(Err(error)) if error == want => {}
+            _ => return TestResult::Fail("a refused stat gave the wrong error"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/9p", smoke_9p_lookup_reports_a_refused_stat);
 
 /// Page-cache generation from `qid.version` (#681): the loopback
 /// server starts files at version 0 (no version maintained → the

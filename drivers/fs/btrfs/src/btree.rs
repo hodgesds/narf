@@ -22,7 +22,7 @@ use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
 use crate::format::{le32, le64, BtrfsKey, DISK_KEY_SIZE};
-use crate::volume::BtrfsVolume;
+use crate::volume::{BtrfsVolume, DAMAGED};
 
 /// Size of `struct btrfs_header` (csum..level inclusive).
 pub const HEADER_SIZE: usize = 101;
@@ -100,8 +100,8 @@ pub fn internal_ptr_gen(buf: &[u8], i: usize) -> Result<u64, FsError> {
 /// * the first body of a leaf ends where the node does, each next one where the
 ///   one before begins, and none reaches into the item table.
 ///
-/// LINUX-GAP: what the items say (`check_leaf_item`) is checked where they are
-/// decoded, and `BTRFS_HEADER_FLAG_WRITTEN` is not asked for.
+/// What the items say is for [`crate::tree_checker::check_block`], which begins
+/// with this.
 pub(crate) fn check_node(buf: &[u8], sectorsize: u32) -> Result<(), FsError> {
     let n = nritems(buf)? as usize;
     let level = level(buf)?;
@@ -148,26 +148,35 @@ pub(crate) fn check_node(buf: &[u8], sectorsize: u32) -> Result<(), FsError> {
 
 /// Linux `verify_parent_transid` + `btrfs_verify_level_key`: the child a
 /// parent pointer leads to must carry the generation the pointer records, sit
-/// exactly one level below the parent, and begin with the pointer's key.
+/// exactly one level below the parent, belong to a tree that the parent may
+/// belong to, and begin with the pointer's key.
 ///
 /// A lock-free reader descending a tree it sampled before a commit can reach a
 /// block that commit freed and a later one reused; the block's own bytenr and
 /// checksum are then perfectly valid, and only these cross-checks against the
 /// parent reveal that it now belongs to another tree. A mismatch is reported
-/// as `InvalidData`, and readers retry from the current root.
+/// as `EIO` (`volume::DAMAGED`), and readers retry from the current root.
 pub fn verify_child(parent: &[u8], slot: usize, child: &[u8]) -> Result<(), FsError> {
     let want_gen = internal_ptr_gen(parent, slot)?;
     if le64(child, 80)? != want_gen {
-        return Err(FsError::InvalidData);
+        return Err(DAMAGED);
+    }
+    // `btrfs_check_eb_owner`: a tree has blocks of its own only, a subvolume
+    // also those that another one wrote and it shares.
+    let (owner, parent_owner) = (le64(child, 88)?, le64(parent, 88)?);
+    let shared =
+        crate::tree_checker::is_fstree(owner) && crate::tree_checker::is_fstree(parent_owner);
+    if owner != parent_owner && !shared {
+        return Err(DAMAGED);
     }
     let parent_level = level(parent)?;
     if parent_level == 0 || level(child)? != parent_level - 1 {
-        return Err(FsError::InvalidData);
+        return Err(DAMAGED);
     }
     // The parent has a first key for it, so it must have an item: only the root
     // of a tree may be empty.
     if nritems(child)? == 0 {
-        return Err(FsError::InvalidData);
+        return Err(DAMAGED);
     }
     let first = if level(child)? == 0 {
         leaf_item_key(child, 0)?
@@ -175,7 +184,7 @@ pub fn verify_child(parent: &[u8], slot: usize, child: &[u8]) -> Result<(), FsEr
         internal_key(child, 0)?
     };
     if first != internal_key(parent, slot)? {
-        return Err(FsError::InvalidData);
+        return Err(DAMAGED);
     }
     Ok(())
 }

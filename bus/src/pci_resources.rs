@@ -14,8 +14,6 @@
 //! firmware-framebuffer match (`pci_find_resource`) — never touch the BARs
 //! again.
 
-use alloc::vec::Vec;
-
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
@@ -60,7 +58,8 @@ impl PciResource {
 /// The six BARs and the ROM.
 pub type Resources = [PciResource; 7];
 
-static CACHE: IrqSafeSpinLock<Vec<(BusAddr, Resources)>> = IrqSafeSpinLock::new(Vec::new());
+static CACHE: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(BusAddr, Resources)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Record the function's sized resources (as the `resource` file shows
 /// them; a re-publish replaces the record).
@@ -103,7 +102,8 @@ pub fn find_resource(start: u64, end: u64) -> Option<BusAddr> {
 /// driver's probe already did. The `resource` file of a function first
 /// published while a driver owns it reads these instead of disturbing the
 /// live BARs with a second sizing.
-static SIZED: IrqSafeSpinLock<Vec<(BusAddr, SizedBars)>> = IrqSafeSpinLock::new(Vec::new());
+static SIZED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(BusAddr, SizedBars)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `(start, size)` of each standard BAR slot.
 type SizedBars = [(u64, u64); 6];

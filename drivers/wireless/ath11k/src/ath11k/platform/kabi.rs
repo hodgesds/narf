@@ -640,7 +640,13 @@ pub mod irq {
     static HANDLERS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
 
     /// Add `handler` to `vector`'s chain (the built-in signature).
-    pub fn install_handler_named(vector: u8, name: &'static str, cookie: u64, handler: Handler) {
+    pub fn install_handler_named_domain(
+        vector: u8,
+        name: &'static str,
+        cookie: u64,
+        handler: Handler,
+        _domain: u8,
+    ) {
         HANDLERS.lock().push(Entry {
             vector,
             name,

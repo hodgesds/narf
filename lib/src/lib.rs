@@ -14,6 +14,8 @@
 #![deny(missing_debug_implementations)]
 #![feature(generic_const_exprs)]
 #![feature(negative_impls)]
+#![feature(coerce_unsized)]
+#![feature(unsize)]
 #![allow(incomplete_features)]
 
 extern crate alloc;
@@ -53,6 +55,7 @@ pub mod smp;
 pub mod smp_call;
 pub mod sync;
 pub mod sysctl;
+pub mod tcb_arena;
 pub mod tracepoint;
 pub mod zeroed;
 pub mod zstd;

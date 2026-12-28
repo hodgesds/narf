@@ -13,6 +13,7 @@ Clean room MINIX filesystem driver for NARF.
 - [x] Create / mkdir / unlink / rmdir / symlink
 - [x] Rename with replacement, cross-directory moves
       (`RENAME_NOREPLACE` / `RENAME_EXCHANGE`), hard links
+- [x] `O_TMPFILE`, and `linkat` of an open file
 - [x] `mknod` character/block/FIFO inodes (device number in
       `i_zone[0]`), pathname sockets
 - [x] `chmod` / `chown` / `utimens` persisted (16-bit ids,

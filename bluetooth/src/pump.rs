@@ -159,6 +159,17 @@ use narf_filesystem::bluetooth::{
     BT_SECURITY_HIGH, BT_SECURITY_LOW,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::SharedAlloc;
+
+/// Shared-seam vec: the socket fan-out queues, raises and
+/// requests cross between the DRIVER_3 pump and socket/mgmt
+/// callers in every domain, so their storage is shared, never
+/// tagged with whoever queued first (#4011 S4).
+type SharedVec<T> = Vec<T, SharedAlloc>;
+
+fn shared_vec<T>() -> SharedVec<T> {
+    Vec::new_in(SharedAlloc)
+}
 
 use crate::att;
 use crate::bond_store::{Bond, BondStore, FULL_KEY_SIZE};
@@ -958,6 +969,9 @@ impl PumpCore {
     }
 
     pub fn connection_count(&self) -> usize {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         self.connections.len()
     }
 
@@ -965,6 +979,9 @@ impl PumpCore {
     /// (§7.7.65.20): outer `None` = no such connection; inner
     /// `None` = no CSA event received yet for it.
     pub fn connection_channel_selection(&self, handle: u16) -> Option<Option<u8>> {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         self.connections
             .iter()
             .find(|c| c.handle == handle)
@@ -1024,6 +1041,9 @@ impl PumpCore {
     /// 1 random -> 2) exactly as the outbound `take` converts on
     /// `Open` — the socket layer reports this peer verbatim.
     pub fn take_pending_channel(&mut self, psm: u16, le: bool) -> Option<(u16, u16, u16, [u8; 7])> {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         for conn in self.connections.iter() {
             for ch in conn.channels.iter() {
                 let (matches, local_cid, peer_cid) = match ch {
@@ -1154,6 +1174,9 @@ impl PumpCore {
     /// Whether staged inbound data awaits on the open channel
     /// (`handle`, `local_cid`) — non-consuming peek for poll.
     pub fn channel_rx_pending(&self, handle: u16, local_cid: u16) -> bool {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         let Some(conn) = self.connections.iter().find(|c| c.handle == handle) else {
             return false;
         };
@@ -1215,6 +1238,9 @@ impl PumpCore {
     /// channel either way. Returns (ACL handle, local CID, peer
     /// CID, DLCI, peer address).
     pub fn take_pending_rfcomm(&mut self, channel: u8) -> Option<(u16, u16, u16, u8, [u8; 7])> {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         for conn in self.connections.iter() {
             for ch in conn.channels.iter() {
                 let Channel::BrEdr(brch) = ch else {
@@ -1331,6 +1357,9 @@ impl PumpCore {
     /// Whether staged inbound data awaits on the open RFCOMM DLC
     /// (`handle`, `local_cid`, `dlci`) — non-consuming peek for poll.
     pub fn rfcomm_rx_pending(&self, handle: u16, local_cid: u16, dlci: u8) -> bool {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         let Some(conn) = self.connections.iter().find(|c| c.handle == handle) else {
             return false;
         };
@@ -2631,6 +2660,9 @@ impl PumpCore {
     /// poll) sees it as already claimed, mirroring
     /// `take_pending_channel` for L2CAP.
     pub fn take_pending_sco(&mut self) -> Option<(u16, [u8; 6], u16, [u8; 3])> {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         let pos = self.sco_links.iter().position(|l| {
             !l.claimed && self.pending_sco.as_ref().is_none_or(|p| p.peer != l.peer)
         })?;
@@ -6830,9 +6862,9 @@ struct PumpSlot {
     servers: SharedServers,
     core: Option<PumpCore>,
     /// What sockets asked of their links while a step had the core.
-    raises: Vec<ChannelRaise>,
-    socket_events: VecDeque<Vec<u8>>,
-    socket_iso: VecDeque<Vec<u8>>,
+    raises: SharedVec<ChannelRaise>,
+    socket_events: VecDeque<SharedVec<u8>, SharedAlloc>,
+    socket_iso: VecDeque<SharedVec<u8>, SharedAlloc>,
     /// The controller was reset while a step had the core.
     reset: bool,
     stats: PumpStats,
@@ -6848,16 +6880,17 @@ struct PumpSlot {
     /// work) and by a stop or unpark.
     waker: Option<core::task::Waker>,
     /// What sockets told the pump while a step had the core.
-    requests: Vec<SocketRequest>,
+    requests: SharedVec<SocketRequest>,
     /// A socket found the core gone: it is to look again once that is back.
     missed: bool,
 }
 
-static PUMPS: IrqSafeSpinLock<Vec<PumpSlot>> = IrqSafeSpinLock::new(Vec::new());
+static PUMPS: IrqSafeSpinLock<SharedVec<PumpSlot>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 static SPAWN_ENABLED: AtomicBool = AtomicBool::new(false);
 
-fn encode_socket_event(event: &Event) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + event.params.len());
+fn encode_socket_event(event: &Event) -> SharedVec<u8> {
+    let mut out = shared_vec();
     out.push(HCI_EVENT_PKT);
     out.push(event.code);
     out.push(event.params.len() as u8);
@@ -6885,16 +6918,16 @@ pub fn notify_controller_ready(index: usize) {
             index,
             servers: core.servers.clone(),
             core: Some(core),
-            raises: Vec::new(),
-            socket_events: VecDeque::new(),
-            socket_iso: VecDeque::new(),
+            raises: shared_vec(),
+            socket_events: VecDeque::new_in(SharedAlloc),
+            socket_iso: VecDeque::new_in(SharedAlloc),
             reset: false,
             stats: PumpStats::default(),
             stop: false,
             task_running: false,
             active: false,
             waker: None,
-            requests: Vec::new(),
+            requests: shared_vec(),
             missed: false,
         });
     }
@@ -6920,6 +6953,10 @@ fn find_slot_mut_quiet(pumps: &mut [PumpSlot], index: usize) -> Option<&mut Pump
 /// Controller `index` was reset by a command that did not go through its
 /// pump (mgmt SET_POWERED).
 pub(crate) fn note_controller_reset(index: usize) {
+    // The core is DRIVER_3 state; a mgmt caller touching it
+    // directly nests the pump's domain for the touch.
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     if let Some(slot) = find_slot_mut_quiet(&mut PUMPS.lock(), index) {
         match slot.core.as_mut() {
             Some(core) => core.on_controller_reset(),
@@ -6970,9 +7007,18 @@ fn start_task_if_enabled(index: usize) {
         slot.task_running = true;
         slot.active = true;
     }
-    narf_scheduler::spawn_stackful(async move {
-        pump_task(index).await;
-    });
+    // Declared DRIVER_3 (#4011 S4): the core, connections and
+    // channel state are input-family state. Socket fan-out
+    // crosses through the shared queues above; mgmt/socket
+    // callers nest DRIVER_3 in `with_core`; BNEP net delivery
+    // nests DRIVER_0 around the copy seam in `bnep::service`;
+    // `publish_bt_channel_event` is an atomic/by-value crossing.
+    narf_scheduler::spawn_stackful_in_domain(
+        async move {
+            pump_task(index).await;
+        },
+        narf_lib::id::DomainId::DRIVER_3,
+    );
 }
 
 fn stop_requested(index: usize) -> bool {
@@ -7124,7 +7170,7 @@ pub fn is_attached(index: usize) -> bool {
 }
 
 /// Prioritize HCI events over ISO without letting audio evict events.
-pub fn take_socket_event(index: usize) -> Option<Vec<u8>> {
+pub fn take_socket_event(index: usize) -> Option<SharedVec<u8>> {
     let mut pumps = PUMPS.lock();
     let slot = find_slot_mut(&mut pumps, index)?;
     slot.socket_events
@@ -7212,6 +7258,8 @@ pub fn unregister_listener(dev: u16, listener: BtListener) {
 /// The state of the link `handle` on controller `dev`, as a socket on
 /// it may ask. `None` when it is gone, or a pump step owns the core.
 pub fn link_state(dev: u16, handle: u16) -> Option<BtLinkState> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     let slot = pumps.iter().find(|s| s.index == dev as usize)?;
     slot.core.as_ref()?.link_state(handle)
@@ -7220,6 +7268,8 @@ pub fn link_state(dev: u16, handle: u16) -> Option<BtLinkState> {
 /// [`link_state`] with the level of the socket's own channel `cid`.
 /// `None` when that is gone, too. See [`PumpCore::channel_security`].
 pub fn channel_security(dev: u16, handle: u16, cid: u16) -> Option<BtLinkState> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     let slot = pumps.iter().find(|s| s.index == dev as usize)?;
     slot.core.as_ref()?.channel_security(handle, cid)
@@ -7255,6 +7305,8 @@ pub fn secure_channel(dev: u16, handle: u16, cid: u16, level: u8, ask: bool) {
 /// `dev` has to wait for the link's security. See
 /// [`PumpCore::sends_wait`].
 pub fn sends_wait(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     let Some(slot) = pumps.iter().find(|s| s.index == dev as usize) else {
         return false;
@@ -7353,9 +7405,16 @@ pub fn send_sco(dev: u16, handle: u16, payload: &[u8]) -> Result<usize, BtSendEr
 /// Drain staged inbound SCO payloads for the open link (`handle`)
 /// (see `PumpCore::drain_sco_rx`).
 pub fn drain_sco_rx(dev: u16, handle: u16) -> Option<Vec<Vec<u8>>> {
-    let mut pumps = PUMPS.lock();
-    let slot = find_slot_mut(&mut pumps, dev as usize)?;
-    slot.core.as_mut()?.drain_sco_rx(handle)
+    let payloads = {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
+        let mut pumps = PUMPS.lock();
+        let slot = find_slot_mut(&mut pumps, dev as usize)?;
+        slot.core.as_mut()?.drain_sco_rx(handle)?
+    };
+    // Copy out of DRIVER_3-tagged core allocations.
+    Some(payloads.iter().map(|p| p.to_vec()).collect())
 }
 
 /// Whether staged inbound SCO frames await on the open link
@@ -7447,16 +7506,30 @@ pub fn close_rfcomm_dlc(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool {
 
 /// Drain staged channel payloads (see `PumpCore::drain_channel_rx`).
 pub fn drain_channel_rx(dev: u16, handle: u16, cid: u16) -> Option<Vec<Vec<u8>>> {
-    let mut pumps = PUMPS.lock();
-    let slot = find_slot_mut(&mut pumps, dev as usize)?;
-    slot.core.as_mut()?.drain_channel_rx(handle, cid)
+    let payloads = {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
+        let mut pumps = PUMPS.lock();
+        let slot = find_slot_mut(&mut pumps, dev as usize)?;
+        slot.core.as_mut()?.drain_channel_rx(handle, cid)?
+    };
+    // Copy out of DRIVER_3-tagged core allocations.
+    Some(payloads.iter().map(|p| p.to_vec()).collect())
 }
 
 /// Drain staged RFCOMM DLC payloads (see `PumpCore::drain_rfcomm_rx`).
 pub fn drain_rfcomm_rx(dev: u16, handle: u16, cid: u16, dlci: u8) -> Option<Vec<Vec<u8>>> {
-    let mut pumps = PUMPS.lock();
-    let slot = find_slot_mut(&mut pumps, dev as usize)?;
-    slot.core.as_mut()?.drain_rfcomm_rx(handle, cid, dlci)
+    let payloads = {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
+        let mut pumps = PUMPS.lock();
+        let slot = find_slot_mut(&mut pumps, dev as usize)?;
+        slot.core.as_mut()?.drain_rfcomm_rx(handle, cid, dlci)?
+    };
+    // Copy out of DRIVER_3-tagged core allocations.
+    Some(payloads.iter().map(|p| p.to_vec()).collect())
 }
 
 // ── AF_BLUETOOTH outbound-connect API (issue #1532) ─────────────────
@@ -7571,6 +7644,10 @@ pub fn stats(index: usize) -> Option<PumpStats> {
 /// `IrqSafeSpinLock` is ever held across transport I/O. The core is
 /// restored even when `f` reports an error.
 fn with_pump_core<T>(index: usize, f: impl FnOnce(&mut PumpCore) -> T) -> Result<T, CentralError> {
+    // Core state is DRIVER_3 whoever called (#4011 S4), as in
+    // `with_core`.
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let mut core = {
         let mut pumps = PUMPS.lock();
         let Some(slot) = find_slot_mut(&mut pumps, index) else {
@@ -7637,6 +7714,8 @@ pub fn autoconnect_quiesce(index: usize) {
 /// Current GAP central phase for controller `index`, if its core is
 /// not currently owned by a pump step.
 pub fn central_phase(index: usize) -> Option<CentralPhase> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -7649,13 +7728,20 @@ pub fn central_phase(index: usize) -> Option<CentralPhase> {
 /// Peers discovered by controller `index`'s scan, if its core is not
 /// currently owned by a pump step.
 pub fn central_peers(index: usize) -> Option<Vec<gap::DiscoveredPeer>> {
-    let pumps = PUMPS.lock();
-    pumps
-        .iter()
-        .find(|s| s.index == index)?
-        .core
-        .as_ref()
-        .map(|c| c.central.peers.clone())
+    let peers = {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
+        let pumps = PUMPS.lock();
+        pumps
+            .iter()
+            .find(|s| s.index == index)?
+            .core
+            .as_ref()
+            .map(|c| c.central.peers.clone())?
+    };
+    // Copy out of the DRIVER_3-tagged clone into the caller's domain.
+    Some(peers.into_iter().collect())
 }
 
 // ── LE Periodic Advertising API (issue #1560) ───────────────────────
@@ -7666,6 +7752,8 @@ fn with_pump_core_periodic<T>(
     index: usize,
     f: impl FnOnce(&mut PumpCore) -> T,
 ) -> Result<T, PeriodicError> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let mut core = {
         let mut pumps = PUMPS.lock();
         let Some(slot) = find_slot_mut(&mut pumps, index) else {
@@ -7782,6 +7870,8 @@ pub fn periodic_adv_set_default_sync_transfer_parameters(
 /// controller `index`, if its core is not currently owned by a pump
 /// step.
 pub fn periodic_sync_transfer_last_outcome(index: usize) -> Option<gap::SyncTransferOutcome> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -7794,6 +7884,8 @@ pub fn periodic_sync_transfer_last_outcome(index: usize) -> Option<gap::SyncTran
 /// Current periodic advertiser phase for controller `index`, if its
 /// core is not currently owned by a pump step.
 pub fn periodic_adv_phase(index: usize) -> Option<PeriodicAdvertiserPhase> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -7806,6 +7898,8 @@ pub fn periodic_adv_phase(index: usize) -> Option<PeriodicAdvertiserPhase> {
 /// Current periodic-sync state for controller `index`, if its core
 /// is not currently owned by a pump step.
 pub fn periodic_sync_snapshot(index: usize) -> Option<gap::PeriodicSyncSnapshot> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -7849,6 +7943,8 @@ pub fn ext_central_stop_scan(index: usize) -> Result<(), CentralError> {
 /// Current GAP extended scanner phase for controller `index`, if its
 /// core is not currently owned by a pump step.
 pub fn ext_central_phase(index: usize) -> Option<gap::ExtendedScannerPhase> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -7861,13 +7957,19 @@ pub fn ext_central_phase(index: usize) -> Option<gap::ExtendedScannerPhase> {
 /// Peers discovered by controller `index`'s extended scan, if its
 /// core is not currently owned by a pump step.
 pub fn ext_central_peers(index: usize) -> Option<Vec<gap::ExtendedDiscoveredPeer>> {
-    let pumps = PUMPS.lock();
-    pumps
-        .iter()
-        .find(|s| s.index == index)?
-        .core
-        .as_ref()
-        .map(|c| c.ext_central.peers.clone())
+    let peers = {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
+        let pumps = PUMPS.lock();
+        pumps
+            .iter()
+            .find(|s| s.index == index)?
+            .core
+            .as_ref()
+            .map(|c| c.ext_central.peers.clone())?
+    };
+    Some(peers.into_iter().collect())
 }
 
 /// Begin advertising set `params.handle` on controller `index`:
@@ -7895,6 +7997,8 @@ pub fn ext_adv_stop(index: usize, handle: u8) -> Result<(), CentralError> {
 /// Current phase of advertising set `handle` on controller `index`,
 /// if its core is not currently owned by a pump step.
 pub fn ext_adv_phase(index: usize, handle: u8) -> Option<gap::AdvertisingSetPhase> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -7911,6 +8015,8 @@ pub fn ext_adv_phase(index: usize, handle: u8) -> Option<gap::AdvertisingSetPhas
 /// controller `index` (§7.8.53 return params), once parameters
 /// complete; `None` before that.
 pub fn ext_adv_selected_tx_power(index: usize, handle: u8) -> Option<i8> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -7979,6 +8085,8 @@ pub fn classic_request_remote_name(index: usize, bd_addr: [u8; 6]) -> Result<(),
 /// Current Classic central phase for controller `index`, if its core
 /// is not currently owned by a pump step.
 pub fn classic_phase(index: usize) -> Option<ClassicPhase> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -7991,18 +8099,26 @@ pub fn classic_phase(index: usize) -> Option<ClassicPhase> {
 /// Peers discovered by controller `index`'s inquiry, if its core is
 /// not currently owned by a pump step.
 pub fn classic_peers(index: usize) -> Option<Vec<classic::ClassicPeer>> {
-    let pumps = PUMPS.lock();
-    pumps
-        .iter()
-        .find(|s| s.index == index)?
-        .core
-        .as_ref()
-        .map(|c| c.classic.peers.clone())
+    let peers = {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_3,
+        );
+        let pumps = PUMPS.lock();
+        pumps
+            .iter()
+            .find(|s| s.index == index)?
+            .core
+            .as_ref()
+            .map(|c| c.classic.peers.clone())?
+    };
+    Some(peers.into_iter().collect())
 }
 
 /// Last Write_Scan_Enable mode controller `index` accepted, if its
 /// core is not currently owned by a pump step.
 pub fn classic_scan_mode(index: usize) -> Option<u8> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -8015,6 +8131,8 @@ pub fn classic_scan_mode(index: usize) -> Option<u8> {
 /// Last Write_Inquiry_Mode mode controller `index` accepted, if its
 /// core is not currently owned by a pump step.
 pub fn classic_inquiry_mode(index: usize) -> Option<u8> {
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let pumps = PUMPS.lock();
     pumps
         .iter()
@@ -8035,7 +8153,7 @@ fn give_back(index: usize, mut core: PumpCore) {
                 slot.core = Some(core);
                 break core::mem::take(&mut slot.missed);
             }
-            Some(slot) => core::mem::take(&mut slot.requests),
+            Some(slot) => core::mem::replace(&mut slot.requests, shared_vec()),
             None => return,
         };
         core.serve_all(requests);
@@ -8050,10 +8168,18 @@ fn give_back(index: usize, mut core: PumpCore) {
 /// `IrqSafeSpinLock` held across transport I/O). Returns `None`
 /// when no pump exists for `index` or a step is currently running.
 fn with_core<R>(index: usize, f: impl FnOnce(&mut PumpCore) -> R) -> Option<R> {
+    // Mgmt/socket callers run the core nested in DRIVER_3: its
+    // allocations are tagged with the pump's domain whoever
+    // called, and results cross back by value.
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let (mut core, raises) = {
         let mut pumps = PUMPS.lock();
         let slot = find_slot_mut(&mut pumps, index)?;
-        (slot.core.take()?, core::mem::take(&mut slot.raises))
+        (
+            slot.core.take()?,
+            core::mem::replace(&mut slot.raises, shared_vec()),
+        )
     };
     core.apply_raises(raises);
     let r = f(&mut core);
@@ -8559,6 +8685,10 @@ pub fn hogp_boot_mode(index: usize, handle: u16) -> Option<bool> {
 /// ACL, route L2CAP frames, and flush outbound ACL subject to flow
 /// control. Returns zeros when no pump exists for `index`.
 pub fn pump_once(index: usize) -> PumpStep {
+    // One step in DRIVER_3 whoever drives it (the declared pump
+    // task, or a fixture/caller): core state is DRIVER_3-tagged.
+    let _scope =
+        narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
     let (mut core, raises) = {
         let mut pumps = PUMPS.lock();
         let Some(slot) = find_slot_mut_quiet(&mut pumps, index) else {
@@ -8566,7 +8696,7 @@ pub fn pump_once(index: usize) -> PumpStep {
         };
         slot.active = true;
         match slot.core.take() {
-            Some(core) => (core, core::mem::take(&mut slot.raises)),
+            Some(core) => (core, core::mem::replace(&mut slot.raises, shared_vec())),
             // A step is already running for this controller (only
             // possible if a second caller drives it concurrently).
             None => return PumpStep::default(),
@@ -8575,7 +8705,7 @@ pub fn pump_once(index: usize) -> PumpStep {
 
     let commands_before = core.stats.commands_sent;
     let mut step = PumpStep::default();
-    let mut socket_frames: Vec<Vec<u8>> = Vec::new();
+    let mut socket_frames: SharedVec<SharedVec<u8>> = shared_vec();
     core.apply_raises(raises);
 
     // Parked (mgmt power-off, system suspend, or USB autosuspend):
@@ -8661,7 +8791,7 @@ pub fn pump_once(index: usize) -> PumpStep {
     // 2026-12-14: extend NARF's bounded event fan-out (bluetooth/src/pump.rs,
     // https://github.com/hodgesds/narf/tree/b4c08b627) to HCI ISO, keeping
     // its backlog independent so bursts cannot evict command completions.
-    let mut iso_frames = Vec::new();
+    let mut iso_frames: SharedVec<SharedVec<u8>> = shared_vec();
     if !parked {
         for _ in 0..MAX_PACKETS_PER_STEP {
             match core.transport.recv_iso() {
@@ -8700,8 +8830,8 @@ pub fn pump_once(index: usize) -> PumpStep {
     let mut pumps = loop {
         let mut pumps = PUMPS.lock();
         let requests = find_slot_mut_quiet(&mut pumps, index)
-            .map(|slot| core::mem::take(&mut slot.requests))
-            .unwrap_or_default();
+            .map(|slot| core::mem::replace(&mut slot.requests, shared_vec()))
+            .unwrap_or_else(shared_vec);
         if requests.is_empty() {
             break pumps;
         }

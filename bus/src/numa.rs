@@ -20,14 +20,13 @@
 //! LINUX-GAP: x86 `x86_pci_root_bus_node` (the AMD northbridge bus-range
 //! fallback when `_PXM` is absent) is not implemented.
 
-use alloc::vec::Vec;
-
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::device::{BusDevice, BusKind};
 
 /// `(segment, root bus, node)` of each PCI root with a node.
-static ROOT_NODES: IrqSafeSpinLock<Vec<(u16, u8, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static ROOT_NODES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u16, u8, u32)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Record the node of the host bridge whose root bus is `segment:bus`
 /// (`pci_acpi_scan_root`'s `sd->node`); `None` is `NUMA_NO_NODE`.

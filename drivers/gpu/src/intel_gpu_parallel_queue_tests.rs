@@ -62,7 +62,10 @@ fn accept(
     mailbox: &Mailbox,
     gt: &mut GuCGt<Window, Arena>,
     now: u64,
-) -> (Arc<UserContext>, Arc<CompletionFence>) {
+) -> (
+    narf_lib::tcb_arena::TcbArc<UserContext>,
+    narf_lib::tcb_arena::TcbArc<CompletionFence>,
+) {
     let mut call = core::pin::pin!(file.dispatch_user(info, xe::EXEC, 64, user));
     assert!(call
         .as_mut()
@@ -229,7 +232,7 @@ fn smoke_parallel_queue_real_copy_compute_wq_and_per_lane_saved_state() -> TestR
         };
         w.0.borrow_mut().parallel_reply_child = class == 1;
         let baseline = arena.live_allocations();
-        let mut identity: Option<Arc<UserContext>> = None;
+        let mut identity: Option<narf_lib::tcb_arena::TcbArc<UserContext>> = None;
         for iteration in 0..3 {
             exec_parallel(&user, queue, addresses, &[]);
             if iteration == 2 {
@@ -252,7 +255,7 @@ fn smoke_parallel_queue_real_copy_compute_wq_and_per_lane_saved_state() -> TestR
                 500 + iteration * 100,
             );
             if let Some(previous) = &identity {
-                assert!(Arc::ptr_eq(previous, &context));
+                assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(previous, &context));
             }
             identity = Some(context.clone());
             let mut registered = BTreeMap::new();

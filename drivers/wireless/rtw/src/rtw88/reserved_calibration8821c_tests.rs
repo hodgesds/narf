@@ -162,11 +162,17 @@ fn smoke_rtw8821ce_measured_iqk_same_native_owner_and_literal_commands() -> Test
             );
             result
         };
-        let result = narf_scheduler::block_on(f.lifecycle.prepare_calibration8821c_with(
-            &f.factory,
-            source(envelope(&f.request), Cap::bootstrap()),
-            || Ok(domain()),
-        ));
+        let result = narf_scheduler::block_on(
+            f.lifecycle.prepare_calibration8821c_with(
+                &f.factory,
+                source(
+                    envelope(&f.request),
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                ),
+                || Ok(domain()),
+            ),
+        );
         let info = match result {
             Ok(info) => info,
             Err(_) => return TestResult::Fail("qualified C21 IQK continuation failed"),
@@ -256,7 +262,8 @@ fn smoke_rtw8821ce_calibration_missing_or_invalid_assets_are_retryable_without_i
     for mutation in 0..25 {
         let mut bytes = good.clone();
         let mut signer = Some([7; 32]);
-        let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+        let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         match mutation {
             0 => signer = None,
             1 => bytes.clear(),
@@ -328,11 +335,17 @@ fn smoke_rtw8821ce_calibration_missing_or_invalid_assets_are_retryable_without_i
                 policy.rules.push(rule);
             }
         }
-        if narf_scheduler::block_on(f.lifecycle.prepare_calibration8821c_with(
-            &f.factory,
-            source(good.clone(), Cap::bootstrap()),
-            || Ok(policy.clone()),
-        )) != Err(Error::Calibration8821c(QualificationError::Policy))
+        if narf_scheduler::block_on(
+            f.lifecycle.prepare_calibration8821c_with(
+                &f.factory,
+                source(
+                    good.clone(),
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                ),
+                || Ok(policy.clone()),
+            ),
+        ) != Err(Error::Calibration8821c(QualificationError::Policy))
             || f.port.0.lock().calls != calls
             || f.lifecycle.status().stage != Stage::PhyTablesPrepared
         {
@@ -345,7 +358,10 @@ fn smoke_rtw8821ce_calibration_missing_or_invalid_assets_are_retryable_without_i
     policy.rules[0].flags = RegFlags::NO_P2P;
     if narf_scheduler::block_on(f.lifecycle.prepare_calibration8821c_with(
         &f.factory,
-        source(good, Cap::bootstrap()),
+        source(
+            good,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        ),
         || Ok(policy.clone()),
     ))
     .is_err()
@@ -408,11 +424,17 @@ fn smoke_rtw8821ce_iqk_actual_receipts_thermal_and_transport_failures_are_termin
                 }
             }
         };
-        if narf_scheduler::block_on(f.lifecycle.prepare_calibration8821c_with(
-            &f.factory,
-            source(envelope(&f.request), Cap::bootstrap()),
-            || Ok(domain()),
-        )) != Err(expected)
+        if narf_scheduler::block_on(
+            f.lifecycle.prepare_calibration8821c_with(
+                &f.factory,
+                source(
+                    envelope(&f.request),
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                ),
+                || Ok(domain()),
+            ),
+        ) != Err(expected)
             || f.lifecycle.status().stage != Stage::Failed
             || narf_scheduler::block_on(f.lifecycle.calibration_info8821c()).is_some()
         {
@@ -424,11 +446,17 @@ fn smoke_rtw8821ce_iqk_actual_receipts_thermal_and_transport_failures_are_termin
         if outcome == 0 && f.port.0.lock().iqk_reads != 300 {
             return TestResult::Fail("C21 IQK wait did not honor actual300-poll bound");
         }
-        if narf_scheduler::block_on(f.lifecycle.prepare_calibration8821c_with(
-            &f.factory,
-            source(envelope(&f.request), Cap::bootstrap()),
-            || Ok(domain()),
-        )) != Err(Error::State)
+        if narf_scheduler::block_on(
+            f.lifecycle.prepare_calibration8821c_with(
+                &f.factory,
+                source(
+                    envelope(&f.request),
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                ),
+                || Ok(domain()),
+            ),
+        ) != Err(Error::State)
             || f.port.0.lock().calls != calls
         {
             return TestResult::Fail("failed C21 calibration replayed retained native owner");
@@ -451,7 +479,8 @@ fn smoke_rtw8821ce_iqk_pending_revocation_policy_thermal_and_cancel_retain_owner
             Ok(f) => f,
             Err(e) => return TestResult::Fail(e),
         };
-        let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+        let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let policy = Arc::new(IrqSafeSpinLock::new(domain()));
         {
             let mut m = f.port.0.lock();
@@ -549,11 +578,17 @@ fn smoke_rtw8821ce_fresh_meter_conversions_bound_both_sides_of_actual_iqk() -> T
             m.bytes[0x2908..0x290c].copy_from_slice(&(5u32 << 10).to_le_bytes());
             m.thermal_values = Some(samples);
         }
-        let result = narf_scheduler::block_on(f.lifecycle.prepare_calibration8821c_with(
-            &f.factory,
-            source(envelope(&f.request), Cap::bootstrap()),
-            || Ok(domain()),
-        ));
+        let result = narf_scheduler::block_on(
+            f.lifecycle.prepare_calibration8821c_with(
+                &f.factory,
+                source(
+                    envelope(&f.request),
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                ),
+                || Ok(domain()),
+            ),
+        );
         if samples == [25, 26] {
             if result.is_err()
                 || result
@@ -594,7 +629,8 @@ fn smoke_rtw8821ce_thermal_conversion_pending_cancel_and_authority_loss_are_term
             Ok(f) => f,
             Err(e) => return TestResult::Fail(e),
         };
-        let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+        let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let policy = Arc::new(IrqSafeSpinLock::new(domain()));
         f.port.0.lock().hold_delay = Some(2_000_000);
         let mut operation = Box::pin(f.lifecycle.prepare_calibration8821c_with(
@@ -689,7 +725,10 @@ fn smoke_rtw8821cu_calibration_records_keyed_by_usb_host() -> TestResult {
     let calls = usb.port.0.lock().calls;
     let refused = narf_scheduler::block_on(usb.lifecycle.prepare_calibration8821c_with(
         &usb.factory,
-        source(wrong_host, Cap::bootstrap()),
+        source(
+            wrong_host,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        ),
         || Ok(domain()),
     ));
     if refused != Err(Error::Calibration8821c(QualificationError::Format))
@@ -699,7 +738,10 @@ fn smoke_rtw8821cu_calibration_records_keyed_by_usb_host() -> TestResult {
     }
     let refused = narf_scheduler::block_on(pci.lifecycle.prepare_calibration8821c_with(
         &pci.factory,
-        source(pci_with_usb_header, Cap::bootstrap()),
+        source(
+            pci_with_usb_header,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        ),
         || Ok(domain()),
     ));
     if refused != Err(Error::Calibration8821c(QualificationError::Format)) {
@@ -707,7 +749,10 @@ fn smoke_rtw8821cu_calibration_records_keyed_by_usb_host() -> TestResult {
     }
     if narf_scheduler::block_on(usb.lifecycle.prepare_calibration8821c_with(
         &usb.factory,
-        source(usb_keyed, Cap::bootstrap()),
+        source(
+            usb_keyed,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        ),
         || Ok(domain()),
     ))
     .is_err()

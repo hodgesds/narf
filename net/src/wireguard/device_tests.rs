@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::addr::{Endpoint, IpAddr};
 use super::allowedips::AllowedIp;
@@ -217,7 +218,7 @@ struct Side {
     inner: [u8; 4],
     port: u16,
     wg: String,
-    dev: Option<Arc<WgDevice>>,
+    dev: Option<TcbArc<WgDevice>>,
     private: [u8; 32],
     public: [u8; 32],
 }
@@ -250,7 +251,7 @@ impl Side {
         })
     }
 
-    fn dev(&self) -> Result<&Arc<WgDevice>, &'static str> {
+    fn dev(&self) -> Result<&TcbArc<WgDevice>, &'static str> {
         self.dev.as_ref().ok_or("no device")
     }
 

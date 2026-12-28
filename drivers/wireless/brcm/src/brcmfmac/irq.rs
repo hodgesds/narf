@@ -211,7 +211,7 @@ impl super::pcie::PcieBackplane {
         }
         signal.set_vector(vector);
         *SIGNAL.lock() = Some(signal.clone());
-        narf_interrupts::install_handler_named(vector, "brcmfmac", 0, vector_irq);
+        narf_interrupts::install_handler_named_domain(vector, "brcmfmac", 0, vector_irq, 9);
         let msi = Msi {
             config,
             vector,

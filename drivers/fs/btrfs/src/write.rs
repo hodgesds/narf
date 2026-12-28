@@ -77,6 +77,7 @@ use narf_filesystem::{FsError, NewDirAttrs};
 use crate::allocator::Allocator;
 
 pub(crate) mod chunk_alloc;
+pub(crate) mod drop_tree;
 pub(crate) mod fileops;
 mod free_space;
 #[cfg(feature = "kernel-test")]
@@ -85,6 +86,7 @@ mod free_space_edit_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "write/free_space_tests.rs"]
 mod free_space_tests;
+mod log_names;
 pub(crate) mod log_replay;
 pub(crate) mod reserve;
 pub(crate) mod tree_log;
@@ -855,6 +857,38 @@ async fn csum_release_edits<B: BlockDevice + 'static>(
     Ok(edits)
 }
 
+/// Checksums by sector as items of the checksum tree: `(first sector, bytes
+/// covered, checksums)` for each run of sectors, an item at most as large as
+/// Linux makes one (`MAX_CSUM_ITEMS`). Sectors of an extent in `released`
+/// have none to record.
+fn csum_items<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    csums: &BTreeMap<u64, Vec<u8>>,
+    released: &[(u64, u64)],
+) -> Result<Vec<(u64, u64, Vec<u8>)>, FsError> {
+    let sectorsize = u64::from(vol.sectorsize());
+    let csum_bytes = crate::checksum::size(vol.csum_type())?;
+    let leaf = vol.nodesize() - HEADER_SIZE;
+    let most = ((leaf - 2 * LEAF_ITEM_SIZE) / csum_bytes - 1).min(4096 / csum_bytes) * csum_bytes;
+    let mut out: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+    for (&at, sum) in csums {
+        if released
+            .iter()
+            .any(|&(start, len)| at >= start && at - start < len)
+        {
+            continue;
+        }
+        match out.last_mut() {
+            Some((start, len, sums)) if *start + *len == at && sums.len() < most => {
+                sums.extend_from_slice(sum);
+                *len += sectorsize;
+            }
+            _ => out.push((at, sectorsize, sum.clone())),
+        }
+    }
+    Ok(out)
+}
+
 /// `struct btrfs_inode_item::flags` offset.
 const INODE_ITEM_FLAGS: usize = 64;
 /// `BTRFS_INODE_NODATASUM`.
@@ -1090,10 +1124,9 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
         zlib_only &= compression == format::COMPRESS_ZLIB;
         let disk_num = le64(body, 29)?;
         let extent_offset = le64(body, 37)?;
-        let backref_offset = key
-            .offset
-            .checked_sub(extent_offset)
-            .ok_or(FsError::InvalidData)?;
+        // Below zero for a clone of the middle of an extent to the start of
+        // a file: the arithmetic of a `u64`, as in Linux.
+        let backref_offset = key.offset.wrapping_sub(extent_offset);
         dropped_data.push(DataRefId {
             bytenr: disk_bytenr,
             len: disk_num,
@@ -1470,6 +1503,11 @@ pub(crate) struct FsBatch {
     /// mount of the filesystem, and `commit_txn` commits all modified
     /// subvolumes together via `Txn.fs` and `Txn.extra_trees`.
     trees: BTreeMap<u64, SubvolBatch>,
+    /// What the COWs of `trees` changed of the extent tree's references. One
+    /// for all of them, as Linux has one set of delayed refs for a transaction:
+    /// a subvolume and its snapshot share blocks, and each has to count from
+    /// what the other did.
+    refs: crate::backref::RefOverlay,
     alloc: Allocator,
     dropped_data: Vec<DataRefId>,
     /// Extra references to existing extents: a PREALLOC/REG extent split in
@@ -1477,6 +1515,9 @@ pub(crate) struct FsBatch {
     /// one backref identity, i.e. an `EXTENT_DATA_REF` count of two.
     added_data: Vec<DataRefId>,
     new_data: Vec<DataRef>,
+    /// Checksums of sectors of data extents, by logical address, that log
+    /// replay puts in the checksum tree over whatever it has for them.
+    new_csums: BTreeMap<u64, Vec<u8>>,
     ops: usize,
     /// Raw monotonic cycles at which this transaction opened, for the commit
     /// interval below. Cycles rather than `Instant` because the test hook has
@@ -1508,6 +1549,10 @@ pub(crate) struct FsBatch {
     /// The operation about to be staged only releases space (unlink, rmdir,
     /// eviction) and may borrow the global reserve. Consumed by staging.
     op_reclaims: bool,
+    /// The transaction is the replay of a log ([`log_replay`]) and reserves
+    /// nothing: nobody was told that any of it is done, and a commit that finds
+    /// no room fails the mount and leaves the log.
+    replays_log: bool,
     /// An operation borrowed the global reserve, or the batch's recorded
     /// load reached [`BATCH_LOAD_LIMIT`]: commit before accepting
     /// anything else.
@@ -1525,6 +1570,12 @@ pub(crate) struct FsBatch {
 }
 
 impl FsBatch {
+    /// What the checksums log replay brings add to the commit, in new data
+    /// extents: an item for the sectors of a tile of [`MAX_WRITE_EXTENT`].
+    fn csum_load(&self) -> usize {
+        self.new_csums.len().div_ceil(32)
+    }
+
     /// Whether any operation has been staged into this transaction.
     pub(crate) fn has_ops(&self) -> bool {
         self.ops > 0
@@ -1556,24 +1607,16 @@ impl FsBatch {
     /// its own blocks (the bound [`batch_stage_refs`] holds every operation
     /// to).
     fn commit_need_bytes(&self, nodesize: u64) -> u64 {
-        let ref_items = |cow: &CowState| cow.shared.as_ref().map_or(0, |s| s.refs.item_count());
-        let (new_meta, freed_meta, refs) =
-            self.trees
-                .values()
-                .fold((0usize, 0usize, 0usize), |sum, tree| {
-                    (
-                        sum.0 + tree.cow.pending.len(),
-                        sum.1 + tree.cow.freed.len(),
-                        sum.2 + ref_items(&tree.cow),
-                    )
-                });
+        let (new_meta, freed_meta) = self.trees.values().fold((0usize, 0usize), |sum, tree| {
+            (sum.0 + tree.cow.pending.len(), sum.1 + tree.cow.freed.len())
+        });
         let load = reserve::CommitLoad {
-            new_data: self.new_data.len() as u64,
+            new_data: (self.new_data.len() + self.csum_load()) as u64,
             dropped_data: self.dropped_data.len() as u64,
             added_data: self.added_data.len() as u64,
             new_meta: new_meta as u64,
             freed_meta: freed_meta as u64,
-            ref_items: refs as u64,
+            ref_items: self.refs.item_count() as u64,
         };
         self.geometry.ordinary_need(&load).saturating_mul(nodesize)
     }
@@ -1619,13 +1662,16 @@ async fn batch_begin<'a, B: BlockDevice + 'static>(
         *guard = Some(FsBatch {
             gen,
             trees: BTreeMap::new(),
+            refs: Default::default(),
             alloc,
             geometry,
             op_reclaims: false,
+            replays_log: false,
             force_commit: false,
             dropped_data: Vec::new(),
             added_data: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             ops: 0,
             opened_at: narf_time::now_cycles(),
             reserved: BTreeMap::new(),
@@ -1666,29 +1712,6 @@ async fn batch_gen<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Result<u64
     let guard = batch_begin(vol).await?;
     let gen = guard.as_ref().ok_or(FsError::InvalidData)?.gen;
     Ok(gen)
-}
-
-/// An operation the open transaction cannot take beside what it holds
-/// already ([`batch_stage_refs`]); it left the transaction as it was. Never
-/// seen outside this module: [`with_space_retry`], which every operation
-/// stages under, commits the transaction and runs the operation again.
-const TXN_CONFLICT: FsError = FsError::WouldBlock;
-
-/// Run `op`, committing the open transaction whenever it cannot take the
-/// operation beside another tree's ([`TXN_CONFLICT`]). This ends: every such
-/// commit leaves the two trees one shared block fewer.
-async fn past_conflicts<B, F, Fut, T>(vol: &BtrfsVolume<B>, op: &mut F) -> Result<T, FsError>
-where
-    B: BlockDevice + 'static,
-    F: FnMut() -> Fut,
-    Fut: core::future::Future<Output = Result<T, FsError>>,
-{
-    loop {
-        match op().await {
-            Err(error) if error == TXN_CONFLICT => flush_batch(vol).await?,
-            other => return other,
-        }
-    }
 }
 
 /// Retry `op` once with the batch committed, if it ran out of space.
@@ -1742,7 +1765,7 @@ where
     F: FnMut() -> Fut,
     Fut: core::future::Future<Output = Result<T, FsError>>,
 {
-    match past_conflicts(vol, &mut op).await {
+    match op().await {
         Err(FsError::NoSpace) => {
             // Commit and grow with every other operation out, then retry.
             vol.exclusive(async {
@@ -1753,11 +1776,11 @@ where
                 alloc_metadata_ahead(vol).await
             })
             .await?;
-            past_conflicts(vol, &mut op).await
+            op().await
         }
         Err(FsError::QuotaExceeded) if batch_owns_fs_tree(vol).await => {
             vol.sync_to_disk().await?;
-            past_conflicts(vol, &mut op).await
+            op().await
         }
         other => other,
     }
@@ -1935,7 +1958,8 @@ pub(crate) fn background_task_spec() -> narf_scheduler::TaskSpec {
 }
 
 /// The reaper task's body: asleep until an unlinked inode's last reference
-/// goes (`MmapAnchor`'s drop wakes it), then the delayed iputs.
+/// goes (`MmapAnchor`'s drop wakes it), then the delayed iputs, and the deleted
+/// subvolumes that nothing holds.
 pub(crate) async fn orphan_reaper<B: BlockDevice + 'static>(
     weak: alloc::sync::Weak<crate::volume::VolCore<B>>,
 ) {
@@ -1951,7 +1975,33 @@ pub(crate) async fn orphan_reaper<B: BlockDevice + 'static>(
             continue;
         }
         let view = BtrfsVolume::view_for_tree(&core, format::FS_TREE_OBJECTID);
+        drop(core);
         view.run_delayed_iputs_waiting().await;
+        drop(view);
+        drop_dead_roots(&weak).await;
+    }
+}
+
+/// Drop the deleted subvolumes that nothing holds, a transaction at a time.
+/// Between two of them this holds nothing of the filesystem: once the last
+/// mount is gone and what it left is written the next one does not start
+/// (`btrfs_need_cleaner_sleep`), and a later mount goes on.
+pub(crate) async fn drop_dead_roots<B: BlockDevice + 'static>(
+    weak: &alloc::sync::Weak<crate::volume::VolCore<B>>,
+) {
+    let mut pass = crate::dead_roots::Pass::default();
+    while let Some(core) = weak.upgrade() {
+        if core.is_core_read_only() {
+            return;
+        }
+        let view = BtrfsVolume::view_for_tree(&core, format::FS_TREE_OBJECTID);
+        drop(core);
+        let more = view.clean_dead_roots_step(&mut pass).await;
+        drop(view);
+        if !more {
+            return;
+        }
+        step_break().await;
     }
 }
 
@@ -1999,7 +2049,7 @@ pub(crate) fn spawn_commit_timer<B: BlockDevice + 'static>(
                     // interval: an orphan whose eviction was given up on, or
                     // whose last reference went while a pass was past it,
                     // is not left until something else wakes the reaper.
-                    if core.orphan_count() != 0 {
+                    if core.orphan_count() != 0 || core.has_dead_roots() {
                         core.wake_reaper();
                     }
                     let open = core
@@ -2149,52 +2199,39 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
         ..Default::default()
     }));
     let tree_id = vol.fs_tree_id();
-    // What the batch's other subvolume trees add to its commit: new blocks,
-    // freed blocks, and snapshot-COW reference items.
-    let ref_items = |cow: &CowState| cow.shared.as_ref().map_or(0, |s| s.refs.item_count());
-    let other_trees = batch.trees.iter().filter(|(&id, _)| id != tree_id).fold(
-        (0usize, 0usize, 0usize),
-        |sum, (_, t)| {
-            (
-                sum.0 + t.cow.pending.len(),
-                sum.1 + t.cow.freed.len(),
-                sum.2 + ref_items(&t.cow),
-            )
-        },
-    );
+    // What the batch's other subvolume trees add to its commit: new and freed
+    // blocks.
+    let other_trees = batch
+        .trees
+        .iter()
+        .filter(|(&id, _)| id != tree_id)
+        .fold((0usize, 0usize), |sum, (_, t)| {
+            (sum.0 + t.cow.pending.len(), sum.1 + t.cow.freed.len())
+        });
     let reclaiming = core::mem::take(&mut batch.op_reclaims);
     let snapshot_alloc = batch.alloc.clone();
     let subvol = batch.trees.get_mut(&tree_id).ok_or(FsError::InvalidData)?;
     let snapshot_cow = subvol.cow.clone();
-    let mut cow = PathCow::resume(
-        vol,
-        batch.gen,
-        core::mem::replace(&mut subvol.cow, snapshot_cow),
-    );
+    let mut working = core::mem::replace(&mut subvol.cow, snapshot_cow);
+    // The references as every tree of the batch has left them. A copy, like
+    // the COW: the batch keeps its own until the operation is staged.
+    working
+        .shared
+        .as_mut()
+        .ok_or(FsError::InvalidData)?
+        .refs
+        .clone_from(&batch.refs);
+    let mut cow = PathCow::resume(vol, batch.gen, working);
     if let Err(e) = cow.apply_edits(&mut batch.alloc, edits).await {
         batch.alloc = snapshot_alloc;
         return Err(e);
     }
-    let (state, dirty) = cow.suspend();
-    // A subvolume and its snapshot share blocks, and each tree counts its
-    // references to them from the committed extent tree ([`crate::backref`]).
-    // Once both have un-shared the same block the commit cannot fold the two
-    // counts into one — and by then the operations have returned. So this one
-    // waits for the next transaction, which starts from the other's result.
-    let conflicts = state.shared.as_ref().is_some_and(|mine| {
-        batch.trees.iter().any(|(&id, tree)| {
-            id != tree_id
-                && tree
-                    .cow
-                    .shared
-                    .as_ref()
-                    .is_some_and(|theirs| theirs.refs.conflicts_with(&mine.refs))
-        })
-    });
-    if conflicts {
-        batch.alloc = snapshot_alloc;
-        return Err(TXN_CONFLICT);
-    }
+    let (mut state, dirty) = cow.suspend();
+    let refs = state
+        .shared
+        .as_mut()
+        .map(|shared| core::mem::take(&mut shared.refs))
+        .unwrap_or_default();
     // Keep back the metadata the batch's own commit will need. Linux reserves
     // it before a transaction may start (`btrfs_start_transaction`'s
     // `num_items` reservation, backed by the global block reserve); a commit
@@ -2210,15 +2247,17 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
     // The need is a bound on what the commit of the batch *with this
     // operation in it* allocates for its own edits, doubled, over the global
     // reserve ([`reserve`]). An operation that only releases space may
-    // borrow the global reserve, and the batch then commits at once.
-    {
+    // borrow the global reserve, and the batch then commits at once. The
+    // replay of a log is one transaction however long the log is, and Linux
+    // starts it with nothing reserved (`btrfs_recover_log_trees`).
+    if !batch.replays_log {
         let load = reserve::CommitLoad {
-            new_data: (batch.new_data.len() + new_data.len()) as u64,
+            new_data: (batch.new_data.len() + new_data.len() + batch.csum_load()) as u64,
             dropped_data: (batch.dropped_data.len() + dropped_data.len()) as u64,
             added_data: (batch.added_data.len() + added_data.len()) as u64,
             new_meta: (other_trees.0 + state.pending.len()) as u64,
             freed_meta: (other_trees.1 + state.freed.len()) as u64,
-            ref_items: (other_trees.2 + ref_items(&state)) as u64,
+            ref_items: refs.item_count() as u64,
         };
         let nodesize = vol.nodesize() as u64;
         let free = batch.alloc.free_bytes(format::BLOCK_GROUP_METADATA);
@@ -2252,15 +2291,16 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
         }
         stamped.push((addr, buf));
     }
-    let refs: Vec<(u64, &[u8])> = stamped.iter().map(|(a, b)| (*a, b.as_slice())).collect();
-    if let Err(e) = vol.write_nodes(&refs, false).await {
+    let nodes: Vec<(u64, &[u8])> = stamped.iter().map(|(a, b)| (*a, b.as_slice())).collect();
+    if let Err(e) = vol.write_nodes(&nodes, false).await {
         batch.alloc = snapshot_alloc;
         return Err(e);
     }
-    drop(refs);
+    drop(nodes);
     drop(stamped);
     let subvol = batch.trees.get_mut(&tree_id).ok_or(FsError::InvalidData)?;
     subvol.cow = state;
+    batch.refs = refs;
     subvol.ops += 1;
     let (root, level) = subvol.cow.root();
     vol.advance_fs_root(root, level);
@@ -2297,6 +2337,8 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
         match batch.new_data.iter().position(|d| d.id.bytenr == id.bytenr) {
             Some(born_here) => {
                 let born = batch.new_data.remove(born_here);
+                let gone = born.id.bytenr..born.id.bytenr.saturating_add(born.id.len);
+                batch.new_csums.retain(|at, _| !gone.contains(at));
                 // A log of this transaction may name the extent (an `fsync`
                 // logged the file before this operation dropped it), and the
                 // log outlives the batch: it is replayed until the commit's
@@ -2545,15 +2587,15 @@ async fn commit_batch_inner<B: BlockDevice + 'static>(
     {
         let trees = core::iter::once(&primary).chain(batch.trees.values());
         let mut load = reserve::CommitLoad {
-            new_data: batch.new_data.len() as u64,
+            new_data: (batch.new_data.len() + batch.csum_load()) as u64,
             dropped_data: batch.dropped_data.len() as u64,
             added_data: batch.added_data.len() as u64,
+            ref_items: batch.refs.item_count() as u64,
             ..Default::default()
         };
         for tree in trees {
             load.new_meta += tree.cow.pending.len() as u64;
             load.freed_meta += tree.cow.freed.len() as u64;
-            load.ref_items += tree.cow.shared.as_ref().map_or(0, |s| s.refs.item_count()) as u64;
         }
         vol.commit_stats()
             .expect_commit(batch.geometry.first_order(&load).saturating_mul(2));
@@ -2597,13 +2639,16 @@ async fn commit_batch_inner<B: BlockDevice + 'static>(
                 freed: out.freed,
                 root: out.root_addr,
                 level: out.root_level,
-                refs: out.refs,
+                // What all of the batch's trees did; the others have none of
+                // their own.
+                refs: batch.refs,
             },
             dropped_data: batch.dropped_data,
             added_data: batch.added_data,
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: batch.new_data,
+            new_csums: batch.new_csums,
             root_flags: None,
             extra_trees,
             root_edits: Vec::new(),
@@ -2911,6 +2956,9 @@ struct Txn {
     dropped_meta: Vec<MetaRefId>,
     /// Data extents whose `EXTENT_ITEM` + csums are added.
     new_data: Vec<DataRef>,
+    /// Checksums that replace what the checksum tree has for their sectors
+    /// ([`FsBatch::new_csums`]).
+    new_csums: BTreeMap<u64, Vec<u8>>,
     /// Replacement `btrfs_root_item.flags` for the mounted subvolume. This is a
     /// root-tree-only administration transaction: the fs tree itself remains
     /// byte-for-byte unchanged.
@@ -2976,6 +3024,7 @@ pub(crate) async fn set_subvol_flags<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: Some(flags),
             extra_trees: Vec::new(),
             root_edits: Vec::new(),
@@ -4363,10 +4412,7 @@ fn collect_data_refs(logical: &[u8], ref_root: u64) -> Result<Vec<DataRefId>, Fs
             len,
             ref_root,
             objectid: key.objectid,
-            offset: key
-                .offset
-                .checked_sub(extent_offset)
-                .ok_or(FsError::InvalidData)?,
+            offset: key.offset.wrapping_sub(extent_offset),
         });
     }
     Ok(refs)
@@ -4530,6 +4576,7 @@ async fn ensure_private_subvol<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta,
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees: Vec::new(),
             root_edits: Vec::new(),
@@ -4579,8 +4626,9 @@ fn normalize_cow_header(buf: &mut [u8], tree_id: u64) {
 /// `full_backref_released` is the caller's statement that it has already
 /// moved the block's children off their `FULL_BACKREF` refs (Linux
 /// `update_ref_for_cow`'s `refs == 1` branch: `btrfs_inc_ref(cow)` then
-/// `btrfs_dec_ref(buf, full_backref)`), which is the only way such a block
-/// becomes freeable. Pure: the unit of the refusal tests.
+/// `btrfs_dec_ref(buf, full_backref)`) or dropped them with the block
+/// ([`drop_tree`]), which is the only way such a block becomes freeable. Pure:
+/// the unit of the refusal tests.
 pub(crate) fn check_freeable_tree_block(
     body: &[u8],
     non_skinny: bool,
@@ -4603,7 +4651,17 @@ pub(crate) fn check_freeable_tree_block(
     } else {
         24
     };
-    if body.len() != at + 9 || body[at] != TREE_BLOCK_REF_KEY {
+    // A caller that dropped the reference itself named it: from a parent
+    // block, or in an item of its own.
+    let sole = match body.get(at) {
+        Some(&TREE_BLOCK_REF_KEY) => body.len() == at + 9,
+        Some(&crate::backref::SHARED_BLOCK_REF_KEY) => {
+            full_backref_released && body.len() == at + 9
+        }
+        Some(_) => false,
+        None => full_backref_released && body.len() == at,
+    };
+    if !sole {
         return Err("tree block's only reference is not one inline TREE_BLOCK_REF");
     }
     let hflags = le64(header, HDR_FLAGS).map_err(|_| "short node header")?;
@@ -4905,7 +4963,7 @@ async fn resolve_ref_changes<B: BlockDevice + 'static>(
         ov.add(vol, extent_root, data_target(id), data_kind(id))
             .await?;
     }
-    let mut released = Vec::new();
+    let mut released = core::mem::take(&mut ov.released_data);
     for id in &txn.dropped_data {
         if ov
             .drop_ref(vol, extent_root, data_target(id), data_kind(id))
@@ -5703,6 +5761,11 @@ async fn prepare_quota_tree<B: BlockDevice + 'static>(
                     continue;
                 };
                 let root_item = leaf_item_data(change.root_logical, slot)?;
+                // Half of a deleted subvolume's tree is no tree to walk: once
+                // its blocks go it accounts for nothing.
+                if drop_tree::is_dropping(root_item)? {
+                    continue;
+                }
                 let root = le64(root_item, 176)?;
                 root_extents.insert(id, qgroup_root_extents(vol, change.pending, root).await?);
             }
@@ -5879,6 +5942,7 @@ async fn commit_qgroup_edits<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees: Vec::new(),
             root_edits: Vec::new(),
@@ -6017,6 +6081,7 @@ async fn quota_enable_mode<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees: alloc::vec![ExtraTree {
                 owner: format::QUOTA_TREE_OBJECTID,
@@ -6103,6 +6168,7 @@ pub(crate) async fn quota_disable<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees: Vec::new(),
             root_edits: alloc::vec![Edit::Delete(BtrfsKey::new(
@@ -6519,7 +6585,8 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
         matches!(quota_mode, QuotaMode::Simple { .. }),
     ))
     .await?;
-    let touch_csum = !txn.new_data.is_empty() || !data_changes.released.is_empty();
+    let touch_csum =
+        !txn.new_data.is_empty() || !txn.new_csums.is_empty() || !data_changes.released.is_empty();
     let old_csum = match touch_csum {
         true => Some(roots::find_root(vol, root_tree, format::CSUM_TREE_OBJECTID).await?),
         false => None,
@@ -6597,10 +6664,20 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
     // it back was cheap once nodes were cached; writing it never was.
     // Path-COW touches only the root-to-leaf paths the edits reach, which is
     // what the fs and extent trees beside it already do.
+    let replayed_csums = csum_items(vol, &txn.new_csums, &data_changes.released)?;
     let mut csum_edits: Vec<Edit> = match old_csum {
-        Some((csum_root, _)) => csum_release_edits(vol, csum_root, &data_changes.released).await?,
+        Some((csum_root, _)) => {
+            let mut stale = data_changes.released.clone();
+            stale.extend(replayed_csums.iter().map(|&(start, len, _)| (start, len)));
+            csum_release_edits(vol, csum_root, &stale).await?
+        }
         None => Vec::new(),
     };
+    csum_edits.extend(
+        replayed_csums
+            .into_iter()
+            .map(|(start, _, sums)| Edit::Upsert(tree_log::csum_key(start), sums)),
+    );
     // A `nodatasum` extent has no checksums and gets no (empty) csum item.
     csum_edits.extend(
         txn.new_data
@@ -7528,6 +7605,26 @@ fn inode_item(
     v
 }
 
+/// `btrfs_inherit_iflags`: the flags of an inode of `mode` that is made in a
+/// directory with the flags `dir`. A subvolume takes none over.
+fn inherited_flags(dir: u64, mode: u32) -> u64 {
+    const NODATACOW: u64 = 1 << 1;
+    const NOCOMPRESS: u64 = 1 << 3;
+    const COMPRESS: u64 = 1 << 11;
+    let mut flags = if dir & NOCOMPRESS != 0 {
+        NOCOMPRESS
+    } else {
+        dir & COMPRESS
+    };
+    if dir & NODATACOW != 0 {
+        flags |= NODATACOW;
+        if mode & 0o170_000 == 0o100_000 {
+            flags |= INODE_NODATASUM;
+        }
+    }
+    flags
+}
+
 /// Build a `btrfs_inode_ref` body: `{__le64 index; __le16 name_len; name}`.
 fn inode_ref(index: u64, name: &[u8]) -> Vec<u8> {
     let mut v = alloc::vec![0u8; 10 + name.len()];
@@ -7763,6 +7860,10 @@ pub(crate) async fn create_subvolume_with_qgroup<B: BlockDevice + 'static>(
 ) -> Result<u64, FsError> {
     let name_bytes = name.as_bytes();
     check_subvol_name(name)?;
+    // `btrfs_mksubvol`: nothing is made in a deleted subvolume.
+    if vol.subvol_is_dead(vol.fs_tree_id()) {
+        return Err(FsError::NotFound);
+    }
     // Not a batchable operation: it reads the extent/csum/root/free-space
     // trees and builds its own allocator, all of which an open batch has left
     // at their pre-batch state while holding space and fs-tree blocks only the
@@ -7932,6 +8033,7 @@ pub(crate) async fn create_subvolume_with_qgroup<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees,
             root_edits,
@@ -7975,6 +8077,10 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
 ) -> Result<u64, FsError> {
     let name_bytes = name.as_bytes();
     check_subvol_name(name)?;
+    // `create_snapshot`: nothing is made of or in a deleted subvolume.
+    if vol.subvol_is_dead(source_id) || vol.subvol_is_dead(vol.fs_tree_id()) {
+        return Err(FsError::NotFound);
+    }
     // Not a batchable operation, like `create_subvolume`: it reads the
     // extent/csum/root/free-space trees and builds its own allocator, all
     // of which an open batch has left at their pre-batch state while
@@ -8158,6 +8264,7 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
             added_meta: Vec::new(),
             dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees,
             root_edits,
@@ -8212,9 +8319,11 @@ async fn require_exclusive_extent<B: BlockDevice + 'static>(
     Ok(())
 }
 
-/// Delete a direct child subvolume by name or id. A root with other holders is
-/// detached with one delayed metadata-ref drop; the final holder walks and
-/// reclaims the complete tree plus its direct data references.
+/// Delete a direct child subvolume by name or id (Linux
+/// `btrfs_delete_subvolume`): its name and the root tree's records of where it
+/// is go, and its root item is marked deleted and named by an orphan item, all
+/// in one transaction. The tree stays for whoever has it open or mounted; its
+/// space is given back afterwards ([`crate::dead_roots`]).
 pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     parent_ino: u64,
@@ -8257,10 +8366,9 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
         }
     }
     let (name, child_id, dir_index) = found.ok_or(FsError::NotFound)?;
-    // Linux refuses to delete a subvolume some mount is rooted at; with one
-    // core per filesystem that includes every other mount, not just this one.
-    if child_id == vol.fs_tree_id() || vol.subvol_mount_count(child_id) > 0 {
-        return Err(FsError::Busy);
+    // No subvolume is in itself, but a damaged one may say so.
+    if child_id == vol.fs_tree_id() {
+        return Err(FsError::InvalidData);
     }
     // `may_destroy_subvol`: nor the one a mount without `subvol=` starts at.
     // Deleted, it would leave a filesystem no such mount can open.
@@ -8282,18 +8390,12 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
     }
     let dir_remaining = remove_dir_item(&dir_item, &name)?;
 
-    let root_start = BtrfsKey::new(child_id, format::ROOT_ITEM_KEY, 0);
-    let root_cursor = btree::Cursor::seek(vol, root_tree, &root_start).await?;
-    let (root_item_key, root_item) = match root_cursor.current()? {
-        Some((key, body)) if key.objectid == child_id && key.item_type == format::ROOT_ITEM_KEY => {
-            (key, body.to_vec())
-        }
-        _ => return Err(FsError::NotFound),
-    };
-    let (child_root, child_level) = roots::find_root(vol, root_tree, child_id).await?;
-    let child_node = vol.read_node(child_root).await?;
-    let child_owner = le64(&child_node, HDR_OWNER)?;
-    let child_root_refs = metadata_root_refcount(vol, child_root, child_level, child_id).await?;
+    let (root_item_key, mut root_item) = roots::find_root_item(vol, root_tree, child_id)
+        .await?
+        .ok_or(FsError::NotFound)?;
+    if root_item.len() < drop_tree::ROOT_ITEM_DROP_END {
+        return Err(FsError::InvalidData);
+    }
 
     // Linux's `may_destroy_subvol()` refuses to remove a root that still owns
     // child ROOT_REFs. Those child roots are independent subvolumes and must be
@@ -8307,46 +8409,6 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
         Some((key, _)) if key.objectid == child_id && key.item_type == format::ROOT_REF_KEY
     ) {
         return Err(FsError::Busy);
-    }
-
-    let mut dropped_meta = Vec::new();
-    let mut dropped_data = Vec::new();
-    let mut child_blocks = Vec::new();
-    if child_root_refs > 1 {
-        // Other roots still name the entire tree, so deletion is one metadata
-        // root-ref drop regardless of the number of descendant blocks/items.
-        dropped_meta.push(MetaRefId {
-            bytenr: child_root,
-            level: child_level,
-            ref_root: child_id,
-        });
-    } else {
-        let (child_logical, blocks) = read_fs_oversized(vol, child_root).await?;
-
-        // This is either an ordinary private tree or the final holder of a
-        // formerly-shared tree. In both cases all blocks and direct data refs
-        // are now exclusive and can be retired together.
-        let (extent_root, _) =
-            roots::find_root(vol, root_tree, format::EXTENT_TREE_OBJECTID).await?;
-        for &(addr, block_level) in &blocks {
-            let ref_owner = if addr == child_root {
-                child_id
-            } else {
-                child_owner
-            };
-            require_exclusive_extent(
-                vol,
-                extent_root,
-                BtrfsKey::new(addr, format::METADATA_ITEM_KEY, u64::from(block_level)),
-                TREE_BLOCK_REF_KEY,
-                ref_owner,
-                0,
-                0,
-            )
-            .await?;
-        }
-        dropped_data = collect_data_refs(&child_logical, child_owner)?;
-        child_blocks = blocks;
     }
 
     let gen = vol
@@ -8385,43 +8447,60 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
     let parent_commit = fs_commit_from(parent_out, gen, vol.csum_type())?;
 
     let parent_id = vol.fs_tree_id();
-    let root_edits = alloc::vec![
-        Edit::Delete(root_item_key),
-        Edit::Delete(BtrfsKey::new(child_id, format::ROOT_BACKREF_KEY, parent_id,)),
-        Edit::Delete(BtrfsKey::new(parent_id, format::ROOT_REF_KEY, child_id,)),
-    ];
+    let back_ref = BtrfsKey::new(child_id, format::ROOT_BACKREF_KEY, parent_id);
+    let forward_ref = BtrfsKey::new(parent_id, format::ROOT_REF_KEY, child_id);
     // Validate the relationship before the root-tree delete turns it into a
     // hard transaction error halfway through construction.
-    for key in root_edits.iter().filter_map(|edit| match edit {
-        Edit::Delete(key) => Some(key),
-        Edit::Upsert(_, _) => None,
-    }) {
+    for key in [&back_ref, &forward_ref] {
         if btree::find_item(vol, root_tree, key).await?.is_none() {
             return Err(FsError::InvalidData);
         }
     }
+    let (child_root, child_level, _) = roots::decode_root(&root_item)?;
+    let uuids = [
+        (
+            format::UUID_KEY_SUBVOL,
+            root_item.get(247..263).map(<[u8]>::to_vec),
+        ),
+        (
+            format::UUID_KEY_RECEIVED_SUBVOL,
+            root_item.get(279..295).map(<[u8]>::to_vec),
+        ),
+    ];
+    let flags = drop_tree::mark_deleted(&mut root_item)?;
+    let mut root_edits = alloc::vec![
+        Edit::Delete(root_item_key),
+        Edit::Upsert(root_item_key, root_item),
+        Edit::Delete(back_ref),
+        Edit::Delete(forward_ref),
+    ];
+    let orphan = crate::orphans::key(child_id);
+    if btree::find_item(vol, root_tree, &orphan).await?.is_none() {
+        root_edits.push(Edit::Upsert(orphan, Vec::new()));
+    }
 
     let mut extra_trees = Vec::new();
-    if let (Some(uuid), Some((uuid_root, uuid_level))) = (
-        root_item.get(247..263),
-        roots::find_optional_root(vol, root_tree, format::UUID_TREE_OBJECTID).await?,
-    ) {
-        let uuid_key = BtrfsKey::new(
-            u64::from_le_bytes(uuid[..8].try_into().unwrap()),
-            format::UUID_KEY_SUBVOL,
-            u64::from_le_bytes(uuid[8..].try_into().unwrap()),
-        );
-        if btree::find_item(vol, uuid_root, &uuid_key).await?.is_none() {
-            return Err(FsError::InvalidData);
+    if let Some((uuid_root, uuid_level)) =
+        roots::find_optional_root(vol, root_tree, format::UUID_TREE_OBJECTID).await?
+    {
+        let mut uuid_edits = Vec::new();
+        for (item_type, uuid) in uuids {
+            let Some(uuid) = uuid.filter(|uuid| uuid.iter().any(|&byte| byte != 0)) else {
+                continue;
+            };
+            let key = BtrfsKey::new(le64(&uuid, 0)?, item_type, le64(&uuid, 8)?);
+            uuid_edits.extend(uuid_tree_remove(vol, uuid_root, key, child_id).await?);
         }
-        let uuid_out = PathCow::new(vol, gen, uuid_root, uuid_level)
-            .await?
-            .apply(&mut alloc, &[Edit::Delete(uuid_key)])
-            .await?;
-        extra_trees.push(ExtraTree {
-            owner: format::UUID_TREE_OBJECTID,
-            commit: fs_commit_from(uuid_out, gen, vol.csum_type())?,
-        });
+        if !uuid_edits.is_empty() {
+            let uuid_out = PathCow::new(vol, gen, uuid_root, uuid_level)
+                .await?
+                .apply(&mut alloc, &uuid_edits)
+                .await?;
+            extra_trees.push(ExtraTree {
+                owner: format::UUID_TREE_OBJECTID,
+                commit: fs_commit_from(uuid_out, gen, vol.csum_type())?,
+            });
+        }
     }
 
     vol.retire_subvol_id(child_id);
@@ -8432,26 +8511,53 @@ pub(crate) async fn destroy_subvolume<B: BlockDevice + 'static>(
         Txn {
             chunk_alloc: None,
             fs: parent_commit,
-            dropped_data,
+            dropped_data: Vec::new(),
             added_data: Vec::new(),
             added_meta: Vec::new(),
-            dropped_meta,
+            dropped_meta: Vec::new(),
             new_data: Vec::new(),
+            new_csums: BTreeMap::new(),
             root_flags: None,
             extra_trees,
             root_edits,
-            retired_meta: child_blocks,
+            retired_meta: Vec::new(),
             qgroup_create: None,
-            qgroup_delete: Some(child_id),
+            qgroup_delete: None,
             qgroup_edits: Vec::new(),
             skip_qgroup_recount: false,
             incompat_flags_add: 0,
         },
     )
     .await?;
-    vol.note_subvol_deleted(child_id);
-    vol.prune_cache_generations(child_id);
+    vol.note_subvol_deleted(child_id, (child_root, child_level), flags);
     Ok(())
+}
+
+/// The edits that take subvolume `id` out of the uuid tree's item `key`
+/// (Linux `btrfs_uuid_tree_remove`): the item is a list of ids. One that does
+/// not have it is left as it is.
+async fn uuid_tree_remove<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    uuid_root: u64,
+    key: BtrfsKey,
+    id: u64,
+) -> Result<Option<Edit>, FsError> {
+    let Some(body) = btree::find_item(vol, uuid_root, &key).await? else {
+        return Ok(None);
+    };
+    let left: Vec<u8> = body
+        .chunks(8)
+        .filter(|entry| **entry != id.to_le_bytes())
+        .flatten()
+        .copied()
+        .collect();
+    Ok(if left.len() == body.len() {
+        None
+    } else if left.is_empty() {
+        Some(Edit::Delete(key))
+    } else {
+        Some(Edit::Upsert(key, left))
+    })
 }
 
 /// A namespace operation's parent must be a live directory: not a regular
@@ -8508,6 +8614,38 @@ pub async fn create_file<B: BlockDevice + 'static>(
     .await
 }
 
+/// `btrfs_tmpfile`: make an empty regular file that has no name, under an
+/// orphan item, so that a mount after a crash evicts it. `dir_ino` is the
+/// directory it was asked for in, which does not change. The caller holds a
+/// node of the inode before it notes the orphan
+/// ([`BtrfsVolume::note_orphan`]).
+pub(crate) async fn create_tmpfile<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    dir_ino: u64,
+    perms: u16,
+    (uid, gid): (u32, u32),
+) -> Result<(u64, InodeItem), FsError> {
+    ensure_private_subvol(vol).await?;
+    let (fs_root, _) = vol.fs_tree_root();
+    let dir = vol.load_inode_in(fs_root, dir_ino).await?;
+    // As for a file with a name: without a wall clock the directory's mtime
+    // stands in.
+    let (sec, nsec) = wall_now().unwrap_or((dir.mtime_sec, dir.mtime_nsec));
+    let ino = next_inode_number(vol, fs_root).await?;
+    let gen = batch_gen(vol).await?;
+    let mode = 0o100000 | u32::from(perms & 0o7777); // S_IFREG
+    let mut item = inode_item(gen, mode, 0, 0, 0, uid, gid, 0, sec, nsec);
+    item[INODE_ITEM_FLAGS..INODE_ITEM_FLAGS + 8]
+        .copy_from_slice(&inherited_flags(dir.flags, mode).to_le_bytes());
+    let inode = InodeItem::decode(&item)?;
+    let edits = [
+        Edit::Upsert(BtrfsKey::new(ino, format::INODE_ITEM_KEY, 0), item),
+        Edit::Upsert(crate::orphans::key(ino), Vec::new()),
+    ];
+    commit_fs_edits(vol, &edits, Vec::new(), Vec::new()).await?;
+    Ok((ino, inode))
+}
+
 /// Create an empty subdirectory `name` in directory `parent_ino` (default
 /// subvolume), born with `attrs`. Returns the new inode number and its [`InodeItem`]. btrfs
 /// directories carry `nlink == 1` (subdirectories are not counted), so the
@@ -8539,12 +8677,13 @@ pub async fn mkdir_dir<B: BlockDevice + 'static>(
 /// exactly like `btrfs_symlink` (inode `size`/`nbytes`/`ram_bytes` all the target
 /// length). Linux requires the complete item to fit one leaf and also requires
 /// the target to be shorter than `sectorsize`; Btrfs has no regular-extent
-/// symlink representation.
+/// symlink representation. The link is born `uid:gid`'s.
 pub async fn symlink_node<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     parent_ino: u64,
     name: &str,
     target: &str,
+    (uid, gid): (u32, u32),
 ) -> Result<(u64, InodeItem), FsError> {
     // BTRFS_MAX_INLINE_DATA_SIZE = nodesize - sizeof(header) -
     // sizeof(item) - BTRFS_FILE_EXTENT_INLINE_DATA_START (21).
@@ -8552,8 +8691,11 @@ pub async fn symlink_node<B: BlockDevice + 'static>(
         .nodesize()
         .checked_sub(HEADER_SIZE + LEAF_ITEM_SIZE + 21)
         .ok_or(FsError::Unsupported)?;
-    if target.is_empty() || target.len() > max_inline || target.len() >= vol.sectorsize() as usize {
+    if target.is_empty() {
         return Err(FsError::Unsupported);
+    }
+    if target.len() > max_inline || target.len() >= vol.sectorsize() as usize {
+        return Err(FsError::NameTooLong);
     }
     create_node(
         vol,
@@ -8561,8 +8703,8 @@ pub async fn symlink_node<B: BlockDevice + 'static>(
         name,
         NewNode {
             mode: 0o120777, // S_IFLNK | 0777
-            uid: 0,
-            gid: 0,
+            uid,
+            gid,
             ftype: format::FT_SYMLINK,
             rdev: 0,
             inline: Some(target.as_bytes()),
@@ -8668,9 +8810,11 @@ async fn create_node<B: BlockDevice + 'static>(
     // An inline symlink's data lives in the item, so `nbytes` equals `size`;
     // empty files/dirs/device nodes own no bytes.
     let size = spec.inline.map(|d| d.len() as u64).unwrap_or(0);
-    let ii = inode_item(
+    let mut ii = inode_item(
         gen, spec.mode, size, size, 1, spec.uid, spec.gid, spec.rdev, ptime_sec, ptime_nsec,
     );
+    let flags = inherited_flags(le64(&pinode, INODE_ITEM_FLAGS)?, spec.mode);
+    ii[INODE_ITEM_FLAGS..INODE_ITEM_FLAGS + 8].copy_from_slice(&flags.to_le_bytes());
     let di = dir_item_body(new_ino, gen, spec.ftype, name_bytes);
     let di_bucket = append_dir_item(existing_dir_item.as_deref(), name, &di)?;
     let mut edits = alloc::vec![
@@ -8703,7 +8847,7 @@ async fn create_node<B: BlockDevice + 'static>(
         gid: spec.gid,
         nlink: 1,
         rdev: spec.rdev,
-        flags: 0,
+        flags,
         // `inode_item` stamps all four timespecs with the parent's mtime.
         atime_sec: ptime_sec,
         atime_nsec: ptime_nsec,
@@ -9124,10 +9268,7 @@ pub(crate) async fn reclaim_orphan_steps<B: BlockDevice + 'static>(
                                 len: le64(&body, 29)?,
                                 ref_root: vol.fs_tree_id(),
                                 objectid: ino,
-                                offset: key
-                                    .offset
-                                    .checked_sub(le64(&body, 37)?)
-                                    .ok_or(FsError::InvalidData)?,
+                                offset: key.offset.wrapping_sub(le64(&body, 37)?),
                             });
                             removed_nbytes = removed_nbytes.saturating_add(le64(&body, 45)?);
                         }
@@ -9356,10 +9497,7 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
                                 len,
                                 ref_root: vol.fs_tree_id(),
                                 objectid: ino,
-                                offset: key
-                                    .offset
-                                    .checked_sub(le64(body, 37)?)
-                                    .ok_or(FsError::InvalidData)?,
+                                offset: key.offset.wrapping_sub(le64(body, 37)?),
                             });
                         }
                     }
@@ -10081,9 +10219,8 @@ pub async fn link_node<B: BlockDevice + 'static>(
     new_name: &str,
 ) -> Result<(), FsError> {
     let old_bytes = old_name.as_bytes();
-    let new_bytes = new_name.as_bytes();
     for n in [old_name, new_name] {
-        if n.is_empty() || n.len() > 255 || n.contains('/') || n == "." || n == ".." {
+        if !is_linkable_name(n) {
             return Err(FsError::InvalidData);
         }
     }
@@ -10109,8 +10246,36 @@ pub async fn link_node<B: BlockDevice + 'static>(
         // `PermissionDenied` is EACCES on the generic link errno path.
         return Err(FsError::OperationNotPermitted);
     }
-    let child_ino = entry.location.objectid;
-    let child_ftype = entry.ftype;
+    link_inode(vol, entry.location.objectid, target_parent, new_name, false)
+        .await
+        .map(|_| ())
+}
+
+/// Whether a hard link may be called `name`.
+fn is_linkable_name(name: &str) -> bool {
+    !(name.is_empty() || name.len() > 255 || name.contains('/') || name == "." || name == "..")
+}
+
+/// `btrfs_link`: give inode `child_ino` of the mounted subvolume the name
+/// `new_name` in directory `target_parent`, and return its item as it is
+/// then. An inode without a name takes one only if it is `linkable`
+/// (`vfs_link`: `I_LINKABLE`), and is no orphan any more. The caller holds the
+/// inode's lock.
+pub(crate) async fn link_inode<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    child_ino: u64,
+    target_parent: u64,
+    new_name: &str,
+    linkable: bool,
+) -> Result<InodeItem, FsError> {
+    /// `BTRFS_LINK_MAX`.
+    const LINK_MAX: u32 = 65_535;
+    if !is_linkable_name(new_name) {
+        return Err(FsError::InvalidData);
+    }
+    let new_bytes = new_name.as_bytes();
+    ensure_private_subvol(vol).await?;
+    let (fs_root, _) = vol.fs_tree_root();
 
     // The destination name must be free; a different colliding name is retained.
     let new_di_key = BtrfsKey::new(
@@ -10142,6 +10307,13 @@ pub async fn link_node<B: BlockDevice + 'static>(
     .await?
     .ok_or(FsError::NotFound)?;
     let nlink = format::le32(&cinode, 40)?;
+    let mode = InodeItem::decode(&cinode)?.mode;
+    if nlink == 0 && !linkable {
+        return Err(FsError::NotFound);
+    }
+    if nlink >= LINK_MAX {
+        return Err(FsError::TooManyLinks);
+    }
     stamp_inode_update(&mut cinode, gen, false)?;
     cinode[40..44].copy_from_slice(&(nlink + 1).to_le_bytes());
 
@@ -10169,9 +10341,10 @@ pub async fn link_node<B: BlockDevice + 'static>(
     check_inode_ref_fits(vol, &ref_body)?;
 
     // Add the directory entries pointing at the linked inode.
-    let di = dir_item_body(child_ino, gen, child_ftype, new_bytes);
+    let di = dir_item_body(child_ino, gen, log_replay::dir_type(mode), new_bytes);
     let di_bucket = append_dir_item(target_bucket.as_deref(), new_name, &di)?;
-    let edits = alloc::vec![
+    let linked = InodeItem::decode(&cinode)?;
+    let mut edits = alloc::vec![
         Edit::Upsert(BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0), cinode),
         Edit::Upsert(
             BtrfsKey::new(target_parent, format::INODE_ITEM_KEY, 0),
@@ -10184,9 +10357,20 @@ pub async fn link_node<B: BlockDevice + 'static>(
             di
         ),
     ];
+    // "if (inode->i_nlink == 1) btrfs_orphan_del(trans, inode)".
+    if nlink == 0 {
+        let orphan = crate::orphans::key(child_ino);
+        if btree::find_item(vol, fs_root, &orphan).await?.is_none() {
+            return Err(FsError::InvalidData);
+        }
+        edits.push(Edit::Delete(orphan));
+    }
 
     commit_fs_edits(vol, &edits, Vec::new(), Vec::new()).await?;
-    Ok(())
+    if nlink == 0 {
+        vol.forget_orphan(vol.fs_tree_id(), child_ino);
+    }
+    Ok(linked)
 }
 
 /// Build an `XATTR_ITEM`'s `btrfs_dir_item` body: a zeroed location key, transid,
@@ -10701,11 +10885,11 @@ fn chunk_data_stripes(flags: u64, num: u16, sub: u16) -> Result<u64, FsError> {
     match flags & format::BLOCK_GROUP_PROFILE_MASK {
         0 if num == 1 => Ok(1),
         format::BLOCK_GROUP_DUP if num == 2 => Ok(1),
-        format::BLOCK_GROUP_RAID0 if num >= 2 => Ok(n),
+        format::BLOCK_GROUP_RAID0 if num >= 1 => Ok(n),
         format::BLOCK_GROUP_RAID1 if num >= 2 => Ok(1),
         format::BLOCK_GROUP_RAID1C3 if num == 3 => Ok(1),
         format::BLOCK_GROUP_RAID1C4 if num == 4 => Ok(1),
-        format::BLOCK_GROUP_RAID10 if num >= 4 && sub >= 2 && num % sub == 0 => {
+        format::BLOCK_GROUP_RAID10 if num >= 2 && sub >= 2 && num % sub == 0 => {
             Ok(n / u64::from(sub))
         }
         format::BLOCK_GROUP_RAID5 if num >= 2 => Ok(n - 1),

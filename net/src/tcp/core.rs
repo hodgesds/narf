@@ -40,14 +40,16 @@
 
 extern crate alloc;
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 use core::ops::Bound;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
@@ -1336,7 +1338,7 @@ impl Tcb {
             rack: super::rack::Rack::with_reordering(
                 narf_lib::sysctl::ipv4::TCP_REORDERING.load(Ordering::Relaxed),
             ),
-            sack_book: SackBook::new(),
+            sack_book: SackBook::with_capacity(),
             opts: OptionsState::new(),
             delayed_ack_deadline_cycles: 0,
             rcv_wup: 0,
@@ -1502,7 +1504,7 @@ impl Tcb {
 const TCB_SHARDS: usize = 32;
 
 #[allow(clippy::type_complexity)]
-static TCB_TABLE: [IrqSafeSpinLock<Option<BTreeMap<u32, Arc<IrqSafeSpinLock<Tcb>>>>>; TCB_SHARDS] =
+static TCB_TABLE: [IrqSafeSpinLock<Option<TcbMap<u32, Arc<IrqSafeSpinLock<Tcb>>>>>; TCB_SHARDS] =
     [const { IrqSafeSpinLock::new(None) }; TCB_SHARDS];
 
 #[inline]
@@ -1543,7 +1545,7 @@ type ConnKey6 = (u64, [u8; 16], u16, [u8; 16], u16);
 /// Connected TCBs by 4-tuple and bound device (`Tcb::oif`, 0 for none). The
 /// same 4-tuple on two devices is two connections (`inet_match` compares the
 /// device).
-type ConnMap<K> = BTreeMap<(K, u32), Arc<IrqSafeSpinLock<Tcb>>>;
+type ConnMap<K> = TcbMap<(K, u32), Arc<IrqSafeSpinLock<Tcb>>>;
 
 /// The connection that takes a segment for `key` that arrived on `dif`
 /// (`inet_sk_bound_dev_eq`): one bound to no device, or to that one. 0 is an
@@ -1642,18 +1644,18 @@ static CONN_INDEX6: IrqSafeSpinLock<Option<ConnMap<ConnKey6>>> = IrqSafeSpinLock
 /// so a single lock is fine.
 #[allow(clippy::type_complexity)]
 static LISTEN_INDEX: IrqSafeSpinLock<
-    Option<BTreeMap<(u64, u32, u16), alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>>>>,
+    Option<TcbMap<(u64, u32, u16), TcbVec<Arc<IrqSafeSpinLock<Tcb>>>>>,
 > = IrqSafeSpinLock::new(None);
 
 #[allow(clippy::type_complexity)]
 static LISTEN_INDEX6: IrqSafeSpinLock<
-    Option<BTreeMap<(u64, [u8; 16], u16), alloc::vec::Vec<Arc<IrqSafeSpinLock<Tcb>>>>>,
+    Option<TcbMap<(u64, [u8; 16], u16), TcbVec<Arc<IrqSafeSpinLock<Tcb>>>>>,
 > = IrqSafeSpinLock::new(None);
 
 fn conn_index6_insert(key: ConnKey6, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     CONN_INDEX6
         .lock()
-        .get_or_insert_with(BTreeMap::new)
+        .get_or_insert_with(TcbMap::new)
         .insert((key, oif), arc.clone());
 }
 
@@ -1684,7 +1686,7 @@ fn listen_index6_insert(
 ) {
     LISTEN_INDEX6
         .lock()
-        .get_or_insert_with(BTreeMap::new)
+        .get_or_insert_with(TcbMap::new)
         .entry((net_ns_id, local, local_port))
         .or_default()
         .push(arc.clone());
@@ -1731,7 +1733,7 @@ fn listen_index6_group(
 
 fn conn_index_insert(key: ConnKey, oif: u32, arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let mut g = CONN_INDEX[conn_shard(&key)].lock();
-    g.get_or_insert_with(BTreeMap::new)
+    g.get_or_insert_with(TcbMap::new)
         .insert((key, oif), arc.clone());
 }
 
@@ -1761,7 +1763,7 @@ fn listen_index_insert(
 ) {
     let key = (net_ns_id, u32::from_be_bytes(local), local_port);
     let mut g = LISTEN_INDEX.lock();
-    g.get_or_insert_with(BTreeMap::new)
+    g.get_or_insert_with(TcbMap::new)
         .entry(key)
         .or_default()
         .push(arc.clone());
@@ -1856,7 +1858,7 @@ fn install_tcb(tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
     }
     {
         let mut g = TCB_TABLE[tcb_shard(id)].lock();
-        let m = g.get_or_insert_with(BTreeMap::new);
+        let m = g.get_or_insert_with(TcbMap::new);
         m.insert(id, arc.clone());
     }
     // Maintain the fast lookup index (outside the TCB_TABLE lock).
@@ -2332,7 +2334,7 @@ struct Tombstone {
 
 const MAX_TOMBSTONES: usize = 4096;
 
-static TOMBSTONES: IrqSafeSpinLock<Option<BTreeMap<u32, Tombstone>>> = IrqSafeSpinLock::new(None);
+static TOMBSTONES: IrqSafeSpinLock<Option<TcbMap<u32, Tombstone>>> = IrqSafeSpinLock::new(None);
 
 /// Linux `tcp_done_with_error`: record `err` as the socket error, move to
 /// CLOSED, and free the TCB. `err` is a positive errno from
@@ -2354,7 +2356,7 @@ fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCause) {
     mem.release_to(unread.capacity(), 0);
     if err != 0 || unread.has_data() {
         let mut g = TOMBSTONES.lock();
-        let m = g.get_or_insert_with(BTreeMap::new);
+        let m = g.get_or_insert_with(TcbMap::new);
         if m.len() >= MAX_TOMBSTONES {
             m.pop_first();
         }
@@ -4428,7 +4430,8 @@ pub fn setsockopt_str(id: u32, opt: i32, val: &str) -> Result<(), ()> {
             // the cap-gated install path runs on every setsockopt.
             // Userspace gating happens at the syscall boundary (a
             // future Wave-I will pass an explicit cap through).
-            let cap = Cap::<Cc, Grant>::bootstrap();
+            let cap = Cap::<Cc, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let boxed: Box<dyn CongestionControl> = match val {
                 "cubic" => install_cc(&cap, Cubic).map_err(|_| ())?,
                 "reno" => install_cc(&cap, Reno).map_err(|_| ())?,
@@ -6184,8 +6187,12 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     break;
                 }
             } else {
-                let mut chunks: Vec<Vec<u8>> = Vec::new();
                 let mut remaining = unsent.min(usable);
+                // Pre-reserved to the segment count: the pushes
+                // below run under the TCB lock and must not grow
+                // the vec there.
+                let mut chunks: Vec<Vec<u8>> =
+                    Vec::with_capacity((remaining.div_ceil(seg_cap.max(1))) as usize);
                 let starting_seq = t.send_buf.seq_at_sent_offset();
                 while remaining > 0 {
                     let take = remaining.min(seg_cap);
@@ -7075,6 +7082,37 @@ impl InheritedTimers {
     }
 }
 
+// Finish building and publishing the TCB before sending the SYN-ACK.
+// Otherwise the by-value TCB temporaries stay on the kernel stack through
+// the whole transmit path, which can itself deliver another segment.
+#[inline(never)]
+fn install_syn_child(
+    parent_listener: u32,
+    hdr: &TcpHeader,
+    parsed: &ParsedOptions,
+    make: impl FnOnce() -> Tcb,
+) -> Arc<IrqSafeSpinLock<Tcb>> {
+    let mut child = make();
+    child.parent_listener = Some(parent_listener);
+    child.in_syn_queue = true;
+    child.state = TcpState::SynReceived;
+    child.irs = hdr.sequence;
+    child.rcv_nxt = hdr.sequence.wrapping_add(1);
+    // The handshake advertises the first window at this rcv_nxt.
+    child.first_window_advertised();
+    child.snd_wnd = parsed
+        .wscale
+        .map(|s| (hdr.window as u32) << s as u32)
+        .unwrap_or(hdr.window as u32);
+    child.opts.negotiate(parsed, DEFAULT_WSCALE);
+    if let Some((tsv, _)) = parsed.timestamps {
+        child.opts.ts_recent = tsv;
+        child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
+    }
+    child.cong.set_mss(child.opts.peer_mss as u32);
+    install_tcb(child).1
+}
+
 fn accept_into_listen(
     listen_arc: &Arc<IrqSafeSpinLock<Tcb>>,
     src: [u8; 4],
@@ -7134,37 +7172,22 @@ fn accept_into_listen(
     let id = fresh_tcb_id();
     // `tcp_v4_init_seq`: our address and port first.
     let iss = secure_tcp_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
-    let mut child =
-        Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
-    child.nexthop = nexthop;
-    child.priority = priority;
-    child.route_by = way.by;
-    child.max_pacing_rate = max_pacing_rate;
-    // `__inet_inherit_port`.
-    child.port_sharing = port_sharing;
-    child.port_bound = true;
-    child.oif = way.oif;
-    timers.apply(&mut child);
-    child.egress = Some(dev.into());
-    child.parent_listener = Some(parent_listener);
-    child.in_syn_queue = true;
-    child.state = TcpState::SynReceived;
-    child.irs = hdr.sequence;
-    child.rcv_nxt = hdr.sequence.wrapping_add(1);
-    // The handshake advertises the first window at this rcv_nxt.
-    child.first_window_advertised();
-    child.snd_wnd = parsed
-        .wscale
-        .map(|s| (hdr.window as u32) << s as u32)
-        .unwrap_or(hdr.window as u32);
-    child.opts.negotiate(&parsed, DEFAULT_WSCALE);
-    if let Some((tsv, _)) = parsed.timestamps {
-        child.opts.ts_recent = tsv;
-        child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
-    }
-    child.cong.set_mss(child.opts.peer_mss as u32);
-    let (_, child_arc) = install_tcb(child);
-    send_syn(&child_arc, true);
+    let child = install_syn_child(parent_listener, hdr, &parsed, || {
+        let mut child = Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
+            .with_net_ns(net_ns_id);
+        child.nexthop = nexthop;
+        child.priority = priority;
+        child.route_by = way.by;
+        child.max_pacing_rate = max_pacing_rate;
+        // `__inet_inherit_port`.
+        child.port_sharing = port_sharing;
+        child.port_bound = true;
+        child.oif = way.oif;
+        timers.apply(&mut child);
+        child.egress = Some(dev.into());
+        child
+    });
+    send_syn(&child, true);
 }
 
 fn accept_into_listen6(
@@ -7221,35 +7244,20 @@ fn accept_into_listen6(
     };
     let id = fresh_tcb_id();
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
-    let mut child =
-        Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
-    child.route_src6 = dst;
-    child.oif = oif;
-    child.route_by = by;
-    child.priority = priority;
-    child.max_pacing_rate = max_pacing_rate;
-    // `__inet_inherit_port`.
-    child.port_sharing = port_sharing;
-    child.port_bound = true;
-    timers.apply(&mut child);
-    child.parent_listener = Some(parent_listener);
-    child.in_syn_queue = true;
-    child.state = TcpState::SynReceived;
-    child.irs = hdr.sequence;
-    child.rcv_nxt = hdr.sequence.wrapping_add(1);
-    // The handshake advertises the first window at this rcv_nxt.
-    child.first_window_advertised();
-    child.snd_wnd = parsed
-        .wscale
-        .map(|shift| (hdr.window as u32) << shift as u32)
-        .unwrap_or(hdr.window as u32);
-    child.opts.negotiate(&parsed, DEFAULT_WSCALE);
-    if let Some((timestamp, _)) = parsed.timestamps {
-        child.opts.ts_recent = timestamp;
-        child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
-    }
-    child.cong.set_mss(child.opts.peer_mss as u32);
-    let (_, child) = install_tcb(child);
+    let child = install_syn_child(parent_listener, hdr, &parsed, || {
+        let mut child = Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
+            .with_net_ns(net_ns_id);
+        child.route_src6 = dst;
+        child.oif = oif;
+        child.route_by = by;
+        child.priority = priority;
+        child.max_pacing_rate = max_pacing_rate;
+        // `__inet_inherit_port`.
+        child.port_sharing = port_sharing;
+        child.port_bound = true;
+        timers.apply(&mut child);
+        child
+    });
     send_syn(&child, true);
 }
 
@@ -9038,15 +9046,31 @@ pub fn tick_all() {
     {
         return;
     }
-    let ids: Vec<u32> = {
-        let mut ids = Vec::new();
-        for shard in TCB_TABLE.iter() {
-            if let Some(m) = shard.lock().as_ref() {
-                ids.extend(m.keys().copied());
+    // Count first, reserve outside the shard locks, then fill:
+    // extending a growing vec under a shard lock allocates there,
+    // on a pump path every CPU runs. A table that grows between
+    // the count and the fill re-reserves unlocked per shard, so
+    // the fill itself never grows the vec under a lock.
+    let counted: usize = TCB_TABLE
+        .iter()
+        .map(|shard| shard.lock().as_ref().map_or(0, |m| m.len()))
+        .sum();
+    let mut ids: Vec<u32> = Vec::with_capacity(counted);
+    for shard in TCB_TABLE.iter() {
+        loop {
+            let guard = shard.lock();
+            let Some(m) = guard.as_ref() else { break };
+            if ids.len() + m.len() > ids.capacity() {
+                let want = ids.len() + m.len();
+                drop(guard);
+                ids.reserve(want - ids.len());
+                continue;
             }
+            assert!(ids.len() + m.len() <= ids.capacity());
+            ids.extend(m.keys().copied());
+            break;
         }
-        ids
-    };
+    }
     for id in ids {
         if let Some(arc) = lookup_tcb(id) {
             tick_retransmit(&arc);

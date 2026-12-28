@@ -42,7 +42,7 @@ over that authority; it is not a second PMU subsystem.
 | `perf top` | sampling plus periodic display | partial (x86_64 and aarch64 PMUv3) | Uses the same genuine overflow and mmap-ring path as `perf record`, including CPU-scoped attribution for system-wide events. A bounded 64-snapshot per-CPU IRQ ring absorbs bursts and preserves each overflow's event identity and period; full rings report event-attributed loss. Symbolized kernel display remains unavailable while the Linux adapter intentionally restricts `/proc/kallsyms` pending capability authorization. |
 | probes (`kprobe`, `uprobe`) | probe PMUs, tracefs dynamic events | unsupported | Neither the PMUs nor `kprobe_events` and `uprobe_events` exist, as in a kernel without `CONFIG_KPROBE_EVENTS`. |
 | cgroup mode | `PERF_FLAG_PID_CGROUP`, cgroup scheduler hooks | supported slice | Counting events for a cgroup subtree on a CPU (#3896); `PERF_SAMPLE_CGROUP` in samples and `PERF_RECORD_CGROUP` for new cgroups (`perf record --all-cgroups`). |
-| BPF attachment | SET_BPF ioctl, BPF runtime | supported slice | A tracepoint event takes one tracing program (`SET_BPF`, `QUERY_BPF`). `ksymbol` and `bpf_event` events get a record for each program loaded or unloaded. `BPF_PROG_TYPE_PERF_EVENT` and `BPF_MAP_TYPE_PERF_EVENT_ARRAY` are absent. |
+| BPF attachment | SET_BPF ioctl, BPF runtime | supported slice | A tracepoint event takes one tracing program (`SET_BPF`, `QUERY_BPF`), every other event one of type `BPF_PROG_TYPE_PERF_EVENT`, which decides about each overflow. Links (`BPF_PERF_EVENT`) do both. `BPF_MAP_TYPE_PERF_EVENT_ARRAY` with `bpf_perf_event_output` writes samples to `bpf-output` events, and `BPF_MAP_TYPE_STACK_TRACE` keeps call stacks. `ksymbol` and `bpf_event` events get a record for each program loaded or unloaded. Programs call kfuncs by name and not helpers by number, so tools that ship compiled programs (`perf record --off-cpu`, `bpftrace`) do not load theirs. |
 
 ## `perf_event_open` audit
 
@@ -69,7 +69,7 @@ Software-event admission (`PERF_TYPE_SOFTWARE`): `cpu-clock`,
 `context-switches`, `cpu-migrations`, `page-faults-min`,
 `page-faults-maj`, `alignment-faults`, `cgroup-switches`) are
 implemented. `emulation-faults` and `bpf-output` have no countable source
-and stay 0.
+and stay 0; a `bpf-output` event has the samples that BPF programs write.
 
 Gaps:
 
@@ -78,11 +78,10 @@ Gaps:
   `PERF_SAMPLE_RAW` of tracepoints (> -1, `EPERM`, but for the system calls of
   a task) for callers without `CAP_PERFMON`/`CAP_SYS_ADMIN`, and a named task
   needs ptrace access (`EACCES`).
-- Remaining gaps include `PERF_TYPE_BREAKPOINT` on aarch64 and on kernel
-  addresses, branch stacks (`PERF_SAMPLE_BRANCH_STACK`) on other CPUs than
-  AMD's from Zen 4 on, kprobe/uprobe PMUs, Intel's uncore PMUs, PEBS, Intel PT,
-  and the records of `text_poke`. Kernel and user frame-pointer
-  callchains and DWARF via `STACK_USER`+`REGS_USER` work.
+- Remaining gaps include `PERF_TYPE_BREAKPOINT` on kernel addresses, branch
+  stacks (`PERF_SAMPLE_BRANCH_STACK`) on other CPUs than AMD's from Zen 4 on,
+  kprobe/uprobe PMUs, Intel's uncore PMUs, PEBS and Intel PT. Kernel and user
+  frame-pointer callchains and DWARF via `STACK_USER`+`REGS_USER` work.
 
 ## Accuracy findings
 

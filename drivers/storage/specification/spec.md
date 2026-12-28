@@ -489,6 +489,10 @@ All driver code is derived strictly from the references below.
   `AhciBlockSync` is per-disk (controller + port); its transfers chunk
   at the per-controller 128 KiB DMA transfer buffer, so the block
   surface takes any request size the registry contract allows (#930).
+  Its block is the disk's logical sector (`DiskInfo::sector_bytes`,
+  `identify_sector_bytes`: IDENTIFY words 106, 117 and 118), 512 bytes to
+  64 KiB, which every LBA, count and range counts; a disk with sectors of
+  another size has a capacity of zero.
   IDENTIFY features (`AtaFeatures` via `identify_ata_features`) drive
   real FLUSH CACHE / FLUSH CACHE EXT, WRITE DMA FUA EXT (write + flush
   emulation where unsupported), and DATA SET MANAGEMENT TRIM, with the
@@ -496,7 +500,7 @@ All driver code is derived strictly from the references below.
   The driver registers `ahci` with the `power` device_pm fan-out:
   suspend flushes + idles every published disk (failure aborts the
   suspend), resume re-runs the HBA init sequence and revalidates each
-  disk's capacity + model + serial (`disk_identity_matches`) before
+  disk's capacity + sector size + model + serial (`disk_identity_matches`) before
   serving I/O again; a mismatch keeps the controller suspended
   rather than serving a stranger's disk under the old name (#932, #981). Only the
   first installed HBA owns an IRQ (the ISR is a single-controller
@@ -634,3 +638,22 @@ All driver code is derived strictly from the references below.
   ...)
   and Devicetree NVMEM cells on MTD providers. Each comes as its own
   change.
+
+
+## 3. Public interface — requester-scoped DMA
+
+AHCI retains a `DmaDevice` per HBA for link initialization, persistent
+command/transfer buffers, IDENTIFY, flush, trim and later SCSI requests.
+Register-model helpers `identify_device_for`, `flush_cache_for` and
+`dsm_trim_for` take `&DmaDevice`; legacy helpers are direct-DMA fixtures.
+`DmaStage::phys` is the device address (an IOVA under translation), despite
+its historical name. CPU access resolves a checked range of the HBA's owned
+buffers and never converts an IOVA to `PhysAddr`.
+
+SDHCI `DmaEngine::new_for(&dma, mode, constraint)` and
+`Sdhci::bring_up_transport_for(dma, io, broken_cd, constraint)` preserve
+requester context through lazy allocation and reinitialization. A translated
+address is already a device address and must not be translated again through
+a physical `dma-ranges` window. Missing DMA metadata permits PIO; it never
+permits unscoped DMA. RTSX command buffers and Fusion-MPT's 1078 masked
+allocation also use their probed requester contexts.

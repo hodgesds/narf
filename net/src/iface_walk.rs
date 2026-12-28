@@ -8,7 +8,7 @@
 //! The devices of a namespace a few at a time, for a listing that is made in
 //! pieces, and the numbers that say whether they changed in between.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -28,7 +28,7 @@ pub(crate) enum Counted {
 
 /// Those of each namespace, by [`Counted`]. A namespace that is not in it had no
 /// change.
-static CHANGES: IrqSafeSpinLock<BTreeMap<u64, [u32; 3]>> = IrqSafeSpinLock::new(BTreeMap::new());
+static CHANGES: IrqSafeSpinLock<TcbMap<u64, [u32; 3]>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Something changed in namespace `net_ns_id`. Called behind the change, or with
 /// the lock over it held.
@@ -105,8 +105,12 @@ pub(crate) fn by_ifindex_from(net_ns_id: u64, ifindex: u32) -> Vec<NetIfaceSnaps
     let mut lowest: Vec<(u32, usize)> = Vec::with_capacity(TAKEN);
     let g = IFACES.lock();
     let entries = g.as_deref().unwrap_or(&[]);
-    for (index, entry) in entries.iter().enumerate() {
-        if entry.net_ns_id != net_ns_id || entry.ifindex < ifindex {
+    // A namespace's devices are together in the registry, in the order
+    // they registered: only its own are looked at.
+    let first = entries.partition_point(|entry| entry.net_ns_id < net_ns_id);
+    let past = entries.partition_point(|entry| entry.net_ns_id <= net_ns_id);
+    for (index, entry) in entries.iter().enumerate().take(past).skip(first) {
+        if entry.ifindex < ifindex {
             continue;
         }
         let place = lowest.partition_point(|(lower, _)| *lower < entry.ifindex);

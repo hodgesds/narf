@@ -6,12 +6,12 @@
 //! v6.17), and what a write to `net.ipv6.conf.*` does beside the value
 //! (`addrconf_sysctl_*`). The values are `narf_lib::sysctl::ipv6`'s.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
+use narf_lib::tcb_arena::TcbString;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{addrs, ifid};
@@ -21,6 +21,7 @@ use crate::netdev_notifier as nn;
 use crate::netlink_route::inet6_link;
 use crate::netlink_route::netconf::{self, Changed};
 use crate::per_net::PerNet;
+use crate::tcb_map::TcbMap;
 
 const EINVAL: i32 = narf_lib::errno::EINVAL as i32;
 const EACCES: i32 = narf_lib::errno::EACCES as i32;
@@ -86,7 +87,14 @@ impl Default for Idev {
 
 /// By the kernel's own name of the device. No other lock is taken while one of these is
 /// held.
-static IDEVS: PerNet<BTreeMap<String, Idev>> = PerNet::new(BTreeMap::new());
+static IDEVS: PerNet<TcbMap<TcbString, Idev>> = PerNet::new(TcbMap::new());
+
+/// What IPv6 keeps for a namespace from its start: its settings and counters, and those
+/// of its `lo`.
+pub(crate) const NAMESPACE_MEMORY: usize = sysctl::NAMESPACE_MEMORY + 2 * super::mib::MIB_MEMORY;
+/// What it keeps for a device.
+pub(crate) const DEVICE_MEMORY: usize =
+    size_of::<Idev>() + sysctl::DEVICE_MEMORY + super::mib::MIB_MEMORY;
 
 /// Whether a device may have an `mtu` below its own (`net.ipv6.conf.<dev>.mtu`).
 static MTU_LIMITED: AtomicBool = AtomicBool::new(false);
@@ -189,14 +197,36 @@ pub(crate) fn get(net_ns_id: u64, name: &str) -> Idev {
     devices.get(name).cloned().unwrap_or_default()
 }
 
-/// Change the state of the device `name`.
+/// Change the state of the device `name`. That of one which is not registered is not
+/// kept: a packet that is on its way while its device or namespace goes leaves nothing
+/// behind.
 fn with<R>(net_ns_id: u64, name: &str, change: impl FnOnce(&mut Idev) -> R) -> R {
-    let devices = IDEVS.of_mut(net_ns_id);
-    let mut devices = devices.lock();
-    if let Some(dev) = devices.get_mut(name) {
-        return change(dev);
+    {
+        let devices = IDEVS.of(net_ns_id);
+        let mut devices = devices.lock();
+        if let Some(dev) = devices.get_mut(name) {
+            return change(dev);
+        }
     }
-    change(devices.entry(String::from(name)).or_default())
+    if !is_registered(net_ns_id, name) {
+        return change(&mut Idev::default());
+    }
+    let result = {
+        let devices = IDEVS.of_mut(net_ns_id);
+        let mut devices = devices.lock();
+        change(devices.entry(TcbString::from(name)).or_default())
+    };
+    // NETDEV_UNREGISTER, which takes the state away, comes after the device has left
+    // the registry.
+    if !is_registered(net_ns_id, name) {
+        IDEVS.of(net_ns_id).lock().remove(name);
+    }
+    result
+}
+
+/// Whether namespace `net_ns_id` has the device `name`.
+pub(super) fn is_registered(net_ns_id: u64, name: &str) -> bool {
+    iface::mac_in(net_ns_id, name).is_some()
 }
 
 fn has_room(dev: &NetIfaceSnapshot) -> bool {
@@ -214,10 +244,16 @@ pub(crate) fn may_have_addresses(net_ns_id: u64, name: &str) -> Result<(), i32> 
     if iface::lookup_in(net_ns_id, name).is_some_and(|dev| !has_room(&dev)) {
         return Err(EINVAL);
     }
-    if is_disabled(net_ns_id, name) {
+    if takes_none(net_ns_id, name) {
         return Err(EACCES);
     }
     Ok(())
+}
+
+/// `ipv6_add_addr`: whether the device may have no address, because IPv6 is disabled on
+/// it. `lo` may.
+pub(super) fn takes_none(net_ns_id: u64, name: &str) -> bool {
+    name != "lo" && is_disabled(net_ns_id, name)
 }
 
 /// `idev->cnf.disable_ipv6`: the device takes and sends no IPv6 packets.
@@ -249,19 +285,7 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     let dev = info.dev;
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
     match event {
-        nn::NETDEV_REGISTER => {
-            // `ipv6_add_dev`.
-            let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
-            sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
-            if sysctl::device_in(net_ns_id, name, Key::Forwarding) != 0 {
-                super::mcast::routers_changed(net_ns_id, name, true);
-            }
-            netconf::notify(net_ns_id, netconf::Place::Device(name), Changed::Everything);
-            // One whose driver registers it up.
-            if dev.link_up {
-                came_up(dev);
-            }
-        }
+        nn::NETDEV_REGISTER => device_came(dev),
         nn::NETDEV_UP => {
             came_up(dev);
             tell_link(net_ns_id, name);
@@ -296,6 +320,28 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     nn::NOTIFY_OK
 }
 
+/// `ipv6_add_dev`: the device is a new one of its namespace.
+pub(crate) fn device_came(dev: &NetIfaceSnapshot) {
+    let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
+    let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
+    sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
+    // `IFF_NOARP`, `ARPHRD_NONE`.
+    if addrs::asks_nobody(name) {
+        sysctl::set_device_in(net_ns_id, name, Key::AcceptDad, -1);
+    }
+    if ifid::has_no_address(name) {
+        sysctl::set_device_in(net_ns_id, name, Key::UseTempaddr, -1);
+    }
+    if sysctl::device_in(net_ns_id, name, Key::Forwarding) != 0 {
+        super::mcast::routers_changed(net_ns_id, name, true);
+    }
+    netconf::notify(net_ns_id, netconf::Place::Device(name), Changed::Everything);
+    // One whose driver registers it up.
+    if dev.link_up {
+        came_up(dev);
+    }
+}
+
 /// `ndisc_netdev_event`: the device is up or has another hardware address, which its
 /// neighbours are told of where `ndisc_notify` asks for that.
 fn tell_link(net_ns_id: u64, name: &str) {
@@ -304,15 +350,18 @@ fn tell_link(net_ns_id: u64, name: &str) {
     }
 }
 
+/// `IFF_NO_ADDRCONF`: the bond has the addresses of its slaves.
+fn is_slave(name: &str) -> bool {
+    crate::bonding::bond_of_slave(name).is_some()
+}
+
 /// `addrconf_notify` for a device that is up now, or has carrier: it takes the addresses
 /// that it makes itself, and duplicate address detection starts for those that wait
 /// for it.
 #[inline(never)]
 fn came_up(dev: &NetIfaceSnapshot) {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
-    // `IFF_NO_ADDRCONF`: the bond has the addresses of its slaves.
-    let slave = crate::bonding::bond_of_slave(name).is_some();
-    if !dev.link_up || slave || !has_room(dev) || is_disabled(net_ns_id, name) {
+    if !dev.link_up || is_slave(name) || !has_room(dev) || is_disabled(net_ns_id, name) {
         return;
     }
     // `addrconf_link_ready`.
@@ -381,6 +430,7 @@ fn make_addresses(dev: &NetIfaceSnapshot) {
     addr[..2].copy_from_slice(&[0xfe, 0x80]);
     // `addrconf_addr_gen`.
     match mode {
+        _ if is_slave(name) => {}
         sysctl::GEN_MODE_EUI64 if dev.mac != [0; 6] => {
             addr[8..].copy_from_slice(&addrs::ifid_eui48(name, dev.mac));
             addrs::add_link_local(net_ns_id, name, addr, 0);
@@ -459,7 +509,6 @@ fn seconds(net_ns_id: u64, name: &str, key: Key) -> u64 {
 /// `router_solicitations` and its like say.
 pub(super) fn solicit_routers(net_ns_id: u64, name: &str) {
     if name != "lo"
-        && !ifid::has_no_address(name)
         && sysctl::accept_ra(name)
         && sysctl::device_in(net_ns_id, name, Key::RtrSolicits) != 0
     {
@@ -534,6 +583,9 @@ pub(super) fn address_failed(net_ns_id: u64, name: &str, addr: &[u8; 16]) {
     super::timer::arm_at(0);
 }
 
+/// How long the end of IPv6 on a device waits for whoever has the RTNL lock.
+const RTNL_RETRY_NS: u64 = 10_000_000;
+
 /// The work of the devices that is due: returns when the next is.
 pub(crate) fn timer_pass(now_ns: u64) -> Option<u64> {
     let mut due = Vec::new();
@@ -542,7 +594,7 @@ pub(crate) fn timer_pass(now_ns: u64) -> Option<u64> {
             let failed = core::mem::take(&mut state.failed);
             if failed || state.rs_next_ns <= now_ns {
                 state.rs_next_ns = u64::MAX;
-                due.push((name.clone(), failed));
+                due.push((String::from(name.as_str()), failed));
             }
         }
     });
@@ -550,7 +602,13 @@ pub(crate) fn timer_pass(now_ns: u64) -> Option<u64> {
         // Only `lo` is the name of more than one device, and it asks for no routers.
         let net_ns_id = addrs::iface_namespace(name);
         if *failed {
-            let _rtnl = crate::rtnl::rtnl_lock();
+            // `addrconf_dad_work` waits for it in a work of its own. This one has the
+            // neighbours of every device to ask as well.
+            let Some(_rtnl) = crate::rtnl::rtnl_trylock() else {
+                with(net_ns_id, name, |state| state.failed = true);
+                super::timer::arm_at(now_ns.saturating_add(RTNL_RETRY_NS));
+                continue;
+            };
             narf_console::klog!("{}: IPv6 being disabled!", iface::ifname_of(name));
             sysctl::set_device_in(net_ns_id, name, Key::DisableIpv6, 1);
             addrs::device_down(net_ns_id, name);
@@ -680,12 +738,17 @@ fn set_disabled(net_ns_id: u64, target: Target<'_>, v: i32) {
 /// `dev_disable_change`.
 fn disabled_changed(net_ns_id: u64, name: &str, disabled: bool) {
     use crate::netlink_route::{rtmsg_ifaddr6, RTM_DELADDR, RTM_NEWADDR};
-    let Some(dev) = iface::lookup_in(net_ns_id, name).filter(|dev| dev.link_up) else {
+    let Some(dev) = iface::lookup_in(net_ns_id, name) else {
         return;
     };
     if disabled {
+        // One that is down may have been given addresses all the same.
         addrs::device_down(net_ns_id, name);
-    } else {
+    }
+    if !dev.link_up {
+        return;
+    }
+    if !disabled {
         addrs::device_up(net_ns_id, name);
         came_up(&dev);
     }

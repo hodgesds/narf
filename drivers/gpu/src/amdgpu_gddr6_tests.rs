@@ -102,7 +102,8 @@ fn engine() -> Engine<Fake> {
             violation: false,
             exchanged: None,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         exchange: Training {
             c2p: (12 << 30) - (9 << 20),
             p2c: (12 << 30) - 0x8000,
@@ -359,14 +360,30 @@ fn gddr6_trainer_navi31_resolves_navi31_layout_and_refuses_navi32() -> TestResul
     let mut gpu = crate::amdgpu_rdna3::tests::gpu();
     blocks(&mut gpu);
     // SAFETY: RAM-only fixture; construction performs no device access.
-    if unsafe { Trainer::new_navi31(&gpu, Cap::bootstrap(), exchange) }.is_err() {
+    if unsafe {
+        Trainer::new_navi31(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            exchange,
+        )
+    }
+    .is_err()
+    {
         return TestResult::Fail("Navi31 trainer refused a valid layout and exchange");
     }
     let mut other = crate::amdgpu_rdna3::tests::gpu();
     crate::amdgpu_rdna3::tests::Profile::Navi32.apply(&mut other);
     blocks(&mut other);
     // SAFETY: same RAM-only fixture.
-    if unsafe { Trainer::new_navi31(&other, Cap::bootstrap(), exchange) }.is_ok() {
+    if unsafe {
+        Trainer::new_navi31(
+            &other,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            exchange,
+        )
+    }
+    .is_ok()
+    {
         return TestResult::Fail("Navi31 trainer accepted a Navi32 layout");
     }
     TestResult::Pass

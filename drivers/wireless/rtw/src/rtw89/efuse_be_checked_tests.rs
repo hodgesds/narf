@@ -25,7 +25,8 @@ struct Model {
 }
 impl Model {
     fn new() -> Self {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let region = MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
             virt: 0,
@@ -273,7 +274,8 @@ fn smoke_rtw8922a_checked_efuse_native_erasure_current_and_closure() -> TestResu
             prefetchable: false,
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // SAFETY: exclusive aligned RAM model with the exact closed power tuple.
     let mut io = unsafe { Native::new(&region, &cap) };
     kt_assert_eq!(io.read32(0x34), Ok(u32::MAX));
@@ -281,7 +283,8 @@ fn smoke_rtw8922a_checked_efuse_native_erasure_current_and_closure() -> TestResu
     cap.revoke();
     kt_assert_eq!(io.write32(0x30, 0x1704), Err(power::Error::Access));
     kt_assert_eq!(words[0x30 / 4], 0x1700);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     words[0x10000 / 4] |= 0x1000_0000;
     // SAFETY: private RAM model deliberately presents an open packet gate.
     let mut denied = unsafe { Native::new(&region, &cap) };

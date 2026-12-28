@@ -424,9 +424,8 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
     }
     /// Select station hardware key offload (Linux `cryptmode=0`) before the
     /// first association. Software crypto remains the per-frame fallback.
-    pub fn with_hardware_keys(mut self, enabled: bool) -> Self {
+    pub fn set_hardware_keys(&mut self, enabled: bool) {
         self.hardware_keys = enabled;
-        self
     }
     /// No country policy is inferred here: these are receive-only IEEE
     /// channels intersected with the target's actual SERVICE_READY limits.

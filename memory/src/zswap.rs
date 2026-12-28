@@ -40,11 +40,11 @@
 
 extern crate alloc as alloc_crate;
 
-use alloc_crate::collections::VecDeque;
 use alloc_crate::string::String;
 use alloc_crate::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use crate::swap::{SwapBackend, SwapError, SwapSlot};
 use crate::zpool::{Zpool, ZpoolHandle, ZPAGE_SIZE};
@@ -116,9 +116,9 @@ struct ZswapInner {
     pool: Zpool,
     /// Slot index → cached handle. `None` = not cached (either on
     /// the block tier or unpopulated).
-    entries: Vec<Option<ZpoolHandle>>,
+    entries: TcbVec<Option<ZpoolHandle>>,
     /// Cached slots oldest-first; writeback demotes from the front.
-    order: VecDeque<u64>,
+    order: TcbDeque<u64>,
     stats: ZswapStats,
 }
 
@@ -138,9 +138,6 @@ impl ZswapInner {
             return Ok(());
         }
         let want = slot + 1;
-        self.entries
-            .try_reserve(want - self.entries.len())
-            .map_err(|_| SwapError::BackendFull)?;
         self.entries.resize(want, None);
         Ok(())
     }
@@ -182,8 +179,8 @@ impl<B: SwapBackend> ZswapBackend<B> {
                 config,
                 ram_pages,
                 pool: Zpool::new(),
-                entries: Vec::new(),
-                order: VecDeque::new(),
+                entries: TcbVec::new(),
+                order: TcbDeque::new(),
                 stats: ZswapStats::default(),
             }),
         }

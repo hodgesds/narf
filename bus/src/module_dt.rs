@@ -25,7 +25,6 @@
 //! translatable `reg` is declined before the module is called: there is
 //! no registration-only token any more.
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -43,7 +42,8 @@ struct DtThunk {
     probe: ModuleProbeFn,
 }
 
-static THUNKS: IrqSafeSpinLock<Vec<DtThunk>> = IrqSafeSpinLock::new(Vec::new());
+static THUNKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<DtThunk>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Build the `/a/b/c` path string of a walk node, matching `probe_blob`.
 fn path_string(path: &narf_firmware_fdt::Path<'_>) -> String {
@@ -107,7 +107,7 @@ fn module_dt_probe_trampoline(blob: &'static [u8], path: &str) -> Result<(), Pro
         .unwrap_or(0);
     let info = crate::driver_match::DtCtxInfo {
         blob,
-        path: String::from(path),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str(path),
         compatible,
         phandle,
         reg_phys,
@@ -172,7 +172,7 @@ pub unsafe fn register_module_dt_driver(
     // `DtMatch.compatible` is a `&'static [&'static str]`; leak a one-element
     // table from the interned string (leaked for the driver's lifetime, like
     // the interned name).
-    let compat: &'static [&'static str] = Box::leak(Box::new([compatible]));
+    let compat: &'static [&'static str] = crate::leak_tcb_slice([compatible].into_iter().collect());
     dt_match::register(DtMatch {
         name,
         compatible: compat,

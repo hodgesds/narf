@@ -317,7 +317,8 @@ fn smoke_ath9k_native_mmio_revocation_and_bounds() -> TestResult {
     use narf_bus::BusDeviceCap;
     use narf_capabilities::Cap;
     use narf_capabilities::Write;
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut words = [0x12345678u32, 0];
     let mmio = narf_bus::MmioRegion {
         phys: narf_memory::PhysAddr::new(0),

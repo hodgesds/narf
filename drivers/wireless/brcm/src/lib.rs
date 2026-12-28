@@ -44,6 +44,8 @@ use narf_driver_macros::narf_driver;
 // own copy (the wireless-core crate is kernel-resident).
 #[cfg(feature = "builtin")]
 pub(crate) use narf_drivers_wireless_core::future_heap;
+#[cfg(feature = "builtin")]
+mod creator;
 #[cfg(feature = "module")]
 mod future_heap;
 

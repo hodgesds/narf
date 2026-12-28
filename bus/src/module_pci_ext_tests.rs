@@ -66,7 +66,8 @@ fn module_pci_identity_reports_the_exact_function() -> TestResult {
         OWNER,
         TOKEN,
         device,
-        Cap::<BusDeviceCap, Write>::bootstrap(),
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     );
     let _restore = Restore;
 
@@ -101,7 +102,8 @@ fn module_pcie_aspm_changes_only_the_aspm_field() -> TestResult {
         OWNER,
         TOKEN,
         device,
-        Cap::<BusDeviceCap, Write>::bootstrap(),
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     );
     let _restore = Restore;
 
@@ -139,7 +141,8 @@ fn module_msi_programs_an_aligned_block_and_tears_it_down() -> TestResult {
         OWNER,
         TOKEN,
         device,
-        Cap::<BusDeviceCap, Write>::bootstrap(),
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     );
     let restore = Restore;
 
@@ -218,7 +221,8 @@ fn module_mapped_dma_is_masked_shared_with_the_handle_and_freed() -> TestResult 
         OWNER,
         TOKEN,
         device,
-        Cap::<BusDeviceCap, Write>::bootstrap(),
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     );
     let _restore = Restore;
     let domain = narf_lib::id::DomainId::SCRATCH;
@@ -286,7 +290,8 @@ fn module_bar_len_reports_only_owned_mapped_bars() -> TestResult {
         OWNER,
         TOKEN,
         device,
-        Cap::<BusDeviceCap, Write>::bootstrap(),
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     );
     let _restore = Restore;
     let set_bars = |lens: &[u64]| {

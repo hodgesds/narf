@@ -134,7 +134,10 @@ fn smoke_xe2lpd_dc_service_profile_and_firmware() -> TestResult {
             prefetchable: false,
         },
     };
-    let cap = Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap = Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(
+        &crate::creator::creator(),
+    )
+    .expect("creator-gated mint (#1538)");
     for (flush_reads, dummy) in [(true, 0), (false, 0xffff_ffff)] {
         memory[0x130030 / 4] = 0xffff_ffff;
         memory[DC_STATE_EN as usize / 4] = 0x802;
@@ -157,7 +160,8 @@ fn smoke_xe2lpd_dc_service_loads_xe2lpd_dmc_and_enters_dc6() -> TestResult {
     // holds DC_off until a 0x7800-byte main program loads, then DC6 is
     // entered 17 ms after the last release.
     let regs = Regs::default();
-    let core = IrqSafeSpinLock::new(DcCore::new_for(DmcPlatform::Xe2Lpd, XE2LPD_ALLOWED_DC_MASK));
+    let core =
+        SharedRegistryLock::new(DcCore::new_for(DmcPlatform::Xe2Lpd, XE2LPD_ALLOWED_DC_MASK));
     {
         let mut c = core.lock();
         c.sanitize(&regs).unwrap();
@@ -202,7 +206,7 @@ fn smoke_xe2lpd_dc_service_loads_xe2lpd_dmc_and_enters_dc6() -> TestResult {
     // The same container under the display-14 rules refuses at parse:
     // the Init reference stays held (DC0) and no program RAM is written.
     let regs = Regs::default();
-    let core = IrqSafeSpinLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
+    let core = SharedRegistryLock::new(DcCore::new(XELPDP_ALLOWED_DC_MASK));
     {
         let mut c = core.lock();
         c.sanitize(&regs).unwrap();

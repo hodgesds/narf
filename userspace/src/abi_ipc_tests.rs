@@ -482,7 +482,7 @@ fn smoke_abi_ipc_mq_timedreceive_pos() -> TestResult {
             return Err("setup: mq_timedsend failed");
         }
         // Receive buffer must be at least mq_msgsize (8192).
-        let mut rbuf = [0u8; 8192];
+        let mut rbuf = alloc::vec![0u8; 8192];
         let r = call(
             Syscall::MqTimedreceive.raw(),
             a3(fd, rbuf.as_mut_ptr() as u64, rbuf.len() as u64, 0),
@@ -504,7 +504,7 @@ kernel_test_in!("syscall_abi", smoke_abi_ipc_mq_timedreceive_pos);
 fn smoke_abi_ipc_mq_timedreceive_neg() -> TestResult {
     with_setup(|| {
         // Bad fd → EBADF (checked before any buffer math).
-        let mut rbuf = [0u8; 8192];
+        let mut rbuf = alloc::vec![0u8; 8192];
         match call(
             Syscall::MqTimedreceive.raw(),
             a3(4242, rbuf.as_mut_ptr() as u64, rbuf.len() as u64, 0),
@@ -608,7 +608,7 @@ fn smoke_abi_ipc_mq_priority_and_expired_timeout() -> TestResult {
             return Err("mq_timedsend accepted priority == MQ_PRIO_MAX");
         }
         let timeout = [0i64, 0];
-        let mut receive = [0u8; 8192];
+        let mut receive = alloc::vec![0u8; 8192];
         let args = SyscallArgs {
             arg0: fd,
             arg1: receive.as_mut_ptr() as u64,

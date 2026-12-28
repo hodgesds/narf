@@ -84,10 +84,12 @@ mod subpolicy_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(test, feature = "kernel-test"))]
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -121,7 +123,7 @@ impl NetXfrm {
     }
 }
 
-static NETS: IrqSafeSpinLock<BTreeMap<u64, Arc<NetXfrm>>> = IrqSafeSpinLock::new(BTreeMap::new());
+static NETS: IrqSafeSpinLock<TcbMap<u64, Arc<NetXfrm>>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Count of configuration objects across namespaces (states, policies,
 /// socket policies, encapsulation sockets). Zero keeps every packet hook
@@ -343,8 +345,8 @@ pub(crate) fn multicast(net_ns_id: u64, group: u32, msg: &[u8]) -> bool {
 
 /// Kernel tests read the multicasts the xfrm layer emitted.
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) static CAPTURED: IrqSafeSpinLock<Vec<(u64, u32, Vec<u8>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+pub(crate) static CAPTURED: IrqSafeSpinLock<TcbVec<(u64, u32, Vec<u8>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 #[cfg(any(test, feature = "kernel-test"))]
 fn tests_capture(net_ns_id: u64, group: u32, msg: &[u8]) {

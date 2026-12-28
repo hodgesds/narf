@@ -163,7 +163,8 @@ kernel_test_in!(
 fn smoke_ath10k_wmi_management_epoch_revocation_retains_copied_payload() -> TestResult {
     use narf_bus::BusDeviceCap;
     use narf_capabilities::{Cap, NoopOp, Write};
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let dropped = Arc::new(AtomicUsize::new(0));
     let mut pool = Pool::new().unwrap();
     let result = pool.prepare_authorized(

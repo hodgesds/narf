@@ -25,7 +25,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -40,7 +40,7 @@ const FILES: &[&str] = &["rdma.current", "rdma.max"];
 
 /// Registered RDMA device names (e.g. `mlx5_0`). Populated by
 /// an RDMA driver at probe; empty on machines without one.
-static DEVICES: IrqSafeSpinLock<BTreeMap<&'static str, ()>> = IrqSafeSpinLock::new(BTreeMap::new());
+static DEVICES: IrqSafeSpinLock<TcbMap<&'static str, ()>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register an RDMA device name so `rdma.current`/`rdma.max`
 /// carry its row. Call at probe.
@@ -105,7 +105,7 @@ impl Controller for RdmaController {
 
     fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
         Arc::new(RdmaState {
-            max: IrqSafeSpinLock::new(BTreeMap::new()),
+            max: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
 }
@@ -113,7 +113,7 @@ impl Controller for RdmaController {
 #[derive(Debug)]
 pub struct RdmaState {
     /// Per-device stored limits. Absent device ⇒ both `max`.
-    max: IrqSafeSpinLock<BTreeMap<&'static str, RdmaLimits>>,
+    max: IrqSafeSpinLock<TcbMap<&'static str, RdmaLimits>>,
 }
 
 impl ControllerState for RdmaState {
@@ -166,7 +166,7 @@ impl ControllerState for RdmaState {
                 .ok_or(FsError::InvalidData)?
         };
         let mut max = self.max.lock();
-        let limits = max.entry(canon).or_default();
+        let limits = max.get_or_insert(canon, Default::default());
         if let Some(handle) = handle {
             limits.hca_handle = handle;
         }
@@ -220,7 +220,7 @@ mod tests {
         // Unregistered device: write refused, files stay empty
         // of its row (no inert stored limit).
         let state = RdmaState {
-            max: IrqSafeSpinLock::new(BTreeMap::new()),
+            max: IrqSafeSpinLock::new(TcbMap::new()),
         };
         if state
             .write("rdma.max", b"no_such_dev0 hca_handle=1\n")

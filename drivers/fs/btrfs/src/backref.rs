@@ -94,7 +94,7 @@ impl RefKind {
     }
 
     /// Linux `hash_extent_data_ref`.
-    fn data_hash(root: u64, objectid: u64, offset: u64) -> u64 {
+    pub(crate) fn data_hash(root: u64, objectid: u64, offset: u64) -> u64 {
         let high = crate::checksum::crc32c(!0u32, &root.to_le_bytes());
         let mut low = crate::checksum::crc32c(!0u32, &objectid.to_le_bytes());
         low = crate::checksum::crc32c(low, &offset.to_le_bytes());
@@ -305,24 +305,15 @@ pub(crate) struct RefOverlay {
     /// The extent item of every tree block this overlay freed, as it stood
     /// just before its last reference went, for the pre-write audit.
     pub(crate) freed_bodies: BTreeMap<u64, Vec<u8>>,
+    /// Data extents whose last reference went through this overlay, for the
+    /// commit to free `(bytenr, len)`.
+    pub(crate) released_data: Vec<(u64, u64)>,
 }
 
 impl RefOverlay {
     /// Extent-tree items this overlay rewrites, inserts or deletes.
     pub(crate) fn item_count(&self) -> usize {
         self.items.len()
-    }
-
-    /// Whether both overlays rewrote one extent-tree item: two trees of one
-    /// transaction changed the references of a block or extent they share,
-    /// each from the committed state. [`Self::merge`] refuses such a pair.
-    pub(crate) fn conflicts_with(&self, other: &RefOverlay) -> bool {
-        let (few, many) = if self.items.len() <= other.items.len() {
-            (&self.items, &other.items)
-        } else {
-            (&other.items, &self.items)
-        };
-        few.keys().any(|key| many.contains_key(key))
     }
 
     /// Fold `other` (another tree's overlay from the same transaction) in.
@@ -340,6 +331,8 @@ impl RefOverlay {
         for (addr, body) in &other.freed_bodies {
             self.freed_bodies.insert(*addr, body.clone());
         }
+        self.released_data
+            .extend(other.released_data.iter().copied());
         Ok(())
     }
 
@@ -422,6 +415,24 @@ impl RefOverlay {
         target: Target,
     ) -> Result<Vec<u8>, FsError> {
         Ok(self.item(vol, extent_root, target).await?.1)
+    }
+
+    /// Whether `target` is referred to by `kind` (`check_ref_exists`).
+    pub(crate) async fn holds<B: BlockDevice + 'static>(
+        &self,
+        vol: &BtrfsVolume<B>,
+        extent_root: u64,
+        target: Target,
+        kind: RefKind,
+    ) -> Result<bool, FsError> {
+        let (key, body) = self.item(vol, extent_root, target).await?;
+        if find_inline(&body, &key, kind)?.is_ok() {
+            return Ok(true);
+        }
+        let keyed = self
+            .find_keyed(vol, extent_root, target.bytenr(), kind)
+            .await?;
+        Ok(keyed.is_some())
     }
 
     /// Set `FULL_BACKREF` on a tree block (`btrfs_set_disk_extent_flags`).

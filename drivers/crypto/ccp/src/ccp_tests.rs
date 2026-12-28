@@ -51,7 +51,7 @@ pub(crate) const LSB_MASK: u64 = (1 << 2) | (1 << (2 * 5 + 1));
 /// The model reaches memory through the direct map, which needs bus
 /// addresses to be physical addresses.
 pub(crate) fn identity_dma() -> bool {
-    match narf_io::alloc_coherent(64, narf_lib::id::DomainId::DRIVER_0) {
+    match narf_io::alloc_coherent(64, narf_lib::id::DomainId::DRIVER_4) {
         Ok(b) => {
             let same = b.dma_addr().raw() == b.phys_addr().raw();
             narf_io::free_coherent(b);

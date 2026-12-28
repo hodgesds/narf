@@ -21,6 +21,7 @@ use super::{
     rtl8192ee::envelope as ee92, rtl8723be::envelope as be8723, rtl8821ae::envelope,
 };
 use alloc::sync::Arc;
+use core::future::Future;
 
 #[derive(Clone)]
 pub(crate) enum Base {
@@ -247,7 +248,7 @@ pub(crate) async fn wait_rtl8821ae<F: core::future::Future<Output = Result<(), p
     environment: &impl prepare::station::Environment,
     future: F,
 ) -> Result<(), prepare::Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     core::future::poll_fn(|cx| {
         let operation = || {
             let domain = environment
@@ -280,7 +281,7 @@ pub(crate) async fn wait_rtl8192ee<F: core::future::Future<Output = Result<(), p
     environment: &impl prepare::station::Environment,
     future: F,
 ) -> Result<(), prepare::Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     core::future::poll_fn(|cx| {
         let operation = || {
             let domain = environment
@@ -313,7 +314,7 @@ pub(crate) async fn wait_rtl8192ce<F: core::future::Future<Output = Result<(), p
     environment: &impl prepare::station::Environment,
     future: F,
 ) -> Result<(), prepare::Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     core::future::poll_fn(|cx| {
         let operation = || {
             let domain = environment
@@ -346,7 +347,7 @@ pub(crate) async fn wait_rtl8192de<F: core::future::Future<Output = Result<(), p
     environment: &impl prepare::station::Environment,
     future: F,
 ) -> Result<(), prepare::Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     core::future::poll_fn(|cx| {
         let operation = || {
             let domain = environment
@@ -379,7 +380,7 @@ pub(crate) async fn wait_rtl8723be<F: core::future::Future<Output = Result<(), p
     environment: &impl prepare::station::Environment,
     future: F,
 ) -> Result<(), prepare::Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     core::future::poll_fn(|cx| {
         let operation = || {
             let domain = environment
@@ -412,7 +413,7 @@ pub(crate) async fn wait_rtl8723ae<F: core::future::Future<Output = Result<(), p
     environment: &impl prepare::station::Environment,
     future: F,
 ) -> Result<(), prepare::Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     base.wait(
         grant,
         core::future::poll_fn(|cx| {
@@ -444,7 +445,7 @@ pub(crate) async fn wait_rtl8723be_tracking<
     environment: &impl prepare::station::Environment,
     future: F,
 ) -> Result<(), prepare::Error> {
-    let mut future = core::pin::pin!(future);
+    let mut future = crate::future_heap::build(move || future); // dyn poll (#4035)
     core::future::poll_fn(|cx| {
         let result = grant.with_current(|| {
             let domain = environment

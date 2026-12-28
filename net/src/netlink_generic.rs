@@ -14,6 +14,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::netlink_dump::{Answer, Callback, Dump, NoSocket, Reader, Skb, Walk, EMSGSIZE};
 
@@ -222,7 +223,7 @@ struct Dumpit {
     pass: DumpHandler,
 }
 
-static DUMP_HANDLERS: IrqSafeSpinLock<Vec<Dumpit>> = IrqSafeSpinLock::new(Vec::new());
+static DUMP_HANDLERS: IrqSafeSpinLock<TcbVec<Dumpit>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Run `command`'s dumps of family `id` through `handler`, one pass per
 /// dump skb. `false` when the family is not registered or the command already
@@ -276,6 +277,7 @@ struct DumpSender {
     net_ns_id: u64,
     admin: Option<crate::AdminHandle>,
     init_net_admin: bool,
+    init_sys_admin: bool,
     net_admin: bool,
     capable: bool,
     portid: u32,
@@ -287,6 +289,7 @@ impl DumpSender {
             net_ns_id: self.net_ns_id,
             admin: self.admin.as_ref(),
             init_net_admin: self.init_net_admin,
+            init_sys_admin: self.init_sys_admin,
             net_admin: self.net_admin,
             capable: self.capable,
             portid: self.portid,
@@ -304,6 +307,16 @@ impl FamilyDump {
 }
 
 impl Walk for FamilyDump {
+    fn min_dump_alloc(&self) -> usize {
+        // The family's largest message: a WireGuard device with its
+        // peers, an nl80211 scan, are as large as a datagram gets.
+        match self.family.name {
+            "wireguard" | "nl80211" => crate::netlink_dump::LARGE,
+            "ethtool" | "netdev" => 8192,
+            _ => 4096,
+        }
+    }
+
     fn start(&mut self, _reader: &dyn Reader) -> Result<(), i32> {
         let Some(start) = self.dumpit.start else {
             return Ok(());
@@ -348,6 +361,11 @@ struct Families {
 }
 
 impl Walk for Families {
+    fn min_dump_alloc(&self) -> usize {
+        // A family with its operations and groups.
+        8192
+    }
+
     fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, _reader: &dyn Reader) -> Result<(), i32> {
         loop {
             let family = match self.next.checked_sub(1) {
@@ -364,11 +382,12 @@ impl Walk for Families {
     }
 }
 
-static CONTEXT_HANDLERS: IrqSafeSpinLock<Vec<(u16, ContextHandler)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static CONTEXT_HANDLERS: IrqSafeSpinLock<TcbVec<(u16, ContextHandler)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 static EVENT_SINK: IrqSafeSpinLock<Option<EventSink>> = IrqSafeSpinLock::new(None);
 static UNICAST_SINK: IrqSafeSpinLock<Option<UnicastSink>> = IrqSafeSpinLock::new(None);
-static RELEASE_NOTIFIERS: IrqSafeSpinLock<Vec<ReleaseNotifier>> = IrqSafeSpinLock::new(Vec::new());
+static RELEASE_NOTIFIERS: IrqSafeSpinLock<TcbVec<ReleaseNotifier>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 const ECONNREFUSED: i32 = 111;
 
 /// Install the unicast delivery sink, returning the previous one.
@@ -415,7 +434,7 @@ pub fn notify_release(net_ns_id: u64, portid: u32) {
     if portid == 0 {
         return;
     }
-    let notifiers: Vec<ReleaseNotifier> = RELEASE_NOTIFIERS.lock().clone();
+    let notifiers: Vec<ReleaseNotifier> = RELEASE_NOTIFIERS.lock().iter().cloned().collect();
     for notifier in notifiers {
         notifier(net_ns_id, portid);
     }
@@ -471,7 +490,7 @@ pub struct GenlFamily {
     pub handler: GenlHandler,
 }
 
-static FAMILIES: IrqSafeSpinLock<Vec<GenlFamily>> = IrqSafeSpinLock::new(Vec::new());
+static FAMILIES: IrqSafeSpinLock<TcbVec<GenlFamily>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a non-control generic-netlink family. Duplicate names or IDs are
 /// rejected, making repeated init calls harmless and family routing unambiguous.
@@ -616,7 +635,8 @@ const CONTROL_FAMILY: GenlFamily = GenlFamily {
 
 /// The distinct `(family, command, dump, errno)` refusals already reported
 /// by [`note_refusal`] this boot.
-static REFUSALS_SEEN: IrqSafeSpinLock<Vec<(u16, u8, bool, i32)>> = IrqSafeSpinLock::new(Vec::new());
+static REFUSALS_SEEN: IrqSafeSpinLock<TcbVec<(u16, u8, bool, i32)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 /// Upper bound on the lines [`note_refusal`] prints in one boot.
 const REFUSALS_REPORTED: usize = 128;
 
@@ -652,7 +672,7 @@ fn note_refusal(family: &GenlFamily, command: u8, dump: bool, portid: u32, errno
 
 /// The distinct `(family, event command)` notifications already reported by
 /// [`note_first_event`] this boot.
-static EVENTS_SEEN: IrqSafeSpinLock<Vec<(u16, u8)>> = IrqSafeSpinLock::new(Vec::new());
+static EVENTS_SEEN: IrqSafeSpinLock<TcbVec<(u16, u8)>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Upper bound on the lines [`note_first_event`] prints in one boot.
 const EVENTS_REPORTED: usize = 64;
 
@@ -792,6 +812,7 @@ fn build_one(
                     net_ns_id: context.net_ns_id,
                     admin: context.admin.cloned(),
                     init_net_admin: context.init_net_admin,
+                    init_sys_admin: context.init_sys_admin,
                     net_admin: context.net_admin,
                     capable: context.capable,
                     portid: context.portid,
@@ -1154,7 +1175,8 @@ mod authority_tests {
             .unwrap();
             i32::from_ne_bytes(replies[0][16..20].try_into().unwrap())
         };
-        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap();
+        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let admin = crate::AdminHandle::new(cap, "lo".into());
         if errno(None, 0) != -1 || errno(Some(&admin), 1) != -1 || errno(Some(&admin), 0) != 0 {
             return TestResult::Fail("generic netlink lost capability/namespace context");
@@ -1353,7 +1375,8 @@ mod authority_tests {
         }
         // A delegated handle passes the layer without a capability; the
         // handler is told the capability check did not apply.
-        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap();
+        let cap = Cap::<crate::AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let admin = crate::AdminHandle::new(cap, "lo".into());
         let delegated = RequestContext {
             admin: Some(&admin),

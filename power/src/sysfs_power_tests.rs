@@ -404,7 +404,8 @@ fn smoke_sysfs_power_wakeup_count_read_waits_for_events() -> TestResult {
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let saved_sysfs = narf_bus::wakeup::__test_swap_sysfs_hook(None);
     let saved_class = narf_bus::wakeup::__test_swap_class_hook(None);
     let power = fresh_power();
@@ -652,7 +653,8 @@ fn smoke_pm_test_devices_and_platform_abort() -> TestResult {
     crate::pm_debug::__reset_for_test();
     crate::pm_debug::__test_set_delay_ms(0);
     crate::device_pm::register_device_pm("pm-test-dev", on_suspend, on_resume);
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // The core past its entry, which refuses S3 on a machine without it.
     let suspend = || {
         crate::suspend::claim_suspend_transition()

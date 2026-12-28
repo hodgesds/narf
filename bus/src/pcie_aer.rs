@@ -1109,8 +1109,8 @@ fn clear_correctable_status(source: crate::BusAddr) {
 /// Deferred AER recovery queue (#1844): (root addr, cfg,
 /// source id, fatal). Bounded; overflow falls back inline.
 static RECOVERY_QUEUE: narf_lib::sync::IrqSafeSpinLock<
-    alloc::vec::Vec<(crate::BusAddr, u64, u16, bool)>,
-> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+    narf_lib::tcb_arena::TcbVec<(crate::BusAddr, u64, u16, bool)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static RECOVERY_WORKER_RUNNING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 /// Events driven by the deferred worker (diagnostic).

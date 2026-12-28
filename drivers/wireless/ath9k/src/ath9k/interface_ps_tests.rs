@@ -104,7 +104,8 @@ fn smoke_ar9285_station_ps_signed_source_and_public_default_fail_closed() -> Tes
         if (ps::Source::Verified {
             bytes: bad,
             signer: Some([1; 32]),
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         })
         .load(base.clone())
         .is_ok()
@@ -115,7 +116,7 @@ fn smoke_ar9285_station_ps_signed_source_and_public_default_fail_closed() -> Tes
     if (ps::Source::Verified {
         bytes: good,
         signer: None,
-        cap: Cap::bootstrap(),
+        cap: Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
     })
     .load(base)
     .is_ok()

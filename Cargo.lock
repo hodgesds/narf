@@ -1003,6 +1003,7 @@ dependencies = [
  "narf-crypto",
  "narf-filesystem",
  "narf-init",
+ "narf-interrupts",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
@@ -1065,6 +1066,7 @@ dependencies = [
  "narf-bpf",
  "narf-bpf-isa",
  "narf-bpf-verifier",
+ "narf-capabilities",
  "narf-drivers-leds",
  "narf-init",
  "narf-kernel-test",
@@ -1364,6 +1366,7 @@ dependencies = [
  "narf-drivers-audio-core",
  "narf-drivers-sound",
  "narf-interrupts",
+ "narf-io",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
@@ -1570,6 +1573,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-rcu",
  "narf-scheduler",
  "narf-time",
 ]
@@ -1634,6 +1638,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-rcu",
  "narf-scheduler",
  "narf-time",
 ]
@@ -2391,6 +2396,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-module-rt",
  "narf-net",
  "narf-power",
  "narf-scheduler",
@@ -4244,6 +4250,7 @@ dependencies = [
  "narf-init",
  "narf-input",
  "narf-interrupts",
+ "narf-io",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
@@ -4614,6 +4621,7 @@ dependencies = [
  "narf-console",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]
@@ -4659,6 +4667,7 @@ version = "7.0.0"
 dependencies = [
  "async-trait",
  "narf-abi",
+ "narf-acpi",
  "narf-arch",
  "narf-block",
  "narf-boot",
@@ -4666,6 +4675,7 @@ dependencies = [
  "narf-bpf-btf",
  "narf-bpf-isa",
  "narf-bpf-verifier",
+ "narf-bus",
  "narf-capabilities",
  "narf-console",
  "narf-crypto",
@@ -4686,6 +4696,7 @@ dependencies = [
  "narf-initramfs",
  "narf-input",
  "narf-interrupts",
+ "narf-io",
  "narf-ipc",
  "narf-kernel-test",
  "narf-lib",

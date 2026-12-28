@@ -358,9 +358,13 @@ impl Route {
             }
             self.vector = Some(vector);
             self.state = State::Programming;
-            narf_interrupts::install_handler_named(vector, "amdgpu-navi48", 0, |_| {
-                narf_interrupts::IrqStatus::Handled
-            });
+            narf_interrupts::install_handler_named_domain(
+                vector,
+                "amdgpu-navi48",
+                0,
+                |_| narf_interrupts::IrqStatus::Handled,
+                11,
+            );
             let io = &mut self.io;
             let authority = &self.authority;
             // SAFETY: this exclusively owned function's MSI is disabled

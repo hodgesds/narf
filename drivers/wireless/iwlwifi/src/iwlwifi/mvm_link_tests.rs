@@ -10,8 +10,8 @@ use super::super::{
 use super::*;
 use alloc::vec;
 use core::{
-    cell::Cell,
     pin::{pin, Pin},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
     task::{Context, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -383,11 +383,11 @@ fn authority(stage: u8, revoked: bool) -> Result<(), &'static str> {
     let mut fixture = ready_link_fixture(stage == 0)?;
     let owner = fixture.owner.as_mut().unwrap();
     let cap = retained_source(owner);
-    let changed = Cell::new(false);
+    let changed = AtomicBool::new(false);
     {
         let mut operation = pin!(owner.activate_link_using(|| {
             let mut domain = policy();
-            if changed.get() {
+            if changed.load(Ordering::Relaxed) {
                 domain.rules[0].flags = RegFlags::NO_IR;
             }
             Ok(domain)
@@ -404,7 +404,7 @@ fn authority(stage: u8, revoked: bool) -> Result<(), &'static str> {
         if revoked {
             cap.revoke();
         } else {
-            changed.set(true);
+            changed.store(true, Ordering::Relaxed);
         }
         // No receipt is injected: authority loss must stop the waiter itself,
         // retaining its pending command instead of waiting for a fresh ACK.
@@ -442,11 +442,11 @@ kernel_test_in!(
 fn final_policy() -> Result<(), &'static str> {
     let mut fixture = ready_link_fixture(false)?;
     let owner = fixture.owner.as_mut().unwrap();
-    let calls = Cell::new(0);
+    let calls = AtomicI32::new(0);
     {
         let mut operation = pin!(owner.activate_link_using(|| {
-            let count = calls.get() + 1;
-            calls.set(count);
+            let count = calls.load(Ordering::Relaxed) + 1;
+            calls.store(count, Ordering::Relaxed);
             let mut domain = policy();
             if count >= 8 {
                 domain.rules[0].max_power_dbm = 4;

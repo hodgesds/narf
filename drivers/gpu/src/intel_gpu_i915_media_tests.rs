@@ -47,7 +47,10 @@ fn submit(
     mailbox: &Mailbox,
     gt: &mut GuCGt<Window, Arena>,
     now: u64,
-) -> (Arc<UserContext>, Arc<CompletionFence>) {
+) -> (
+    narf_lib::tcb_arena::TcbArc<UserContext>,
+    narf_lib::tcb_arena::TcbArc<CompletionFence>,
+) {
     let mut call =
         core::pin::pin!(file.dispatch_card_user(card, abi::GEM_EXECBUFFER2_WR, 64, user));
     assert!(call
@@ -168,7 +171,10 @@ fn smoke_i915_media_raw_bsd_selectors_and_vebox_preserve_independent_context_sta
                 if pass == 0 {
                     prior.push(context.clone());
                 } else {
-                    assert!(Arc::ptr_eq(&context, &prior[slot as usize]));
+                    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+                        &context,
+                        &prior[slot as usize]
+                    ));
                 }
                 let mut registered = BTreeMap::new();
                 let mut seen = false;

@@ -73,7 +73,8 @@ impl Io for Fake {
 fn engine(pipe: u8) -> Engine<Fake> {
     Engine {
         io: Fake::new(),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         pipe,
         odm: None,
         overlay: None,

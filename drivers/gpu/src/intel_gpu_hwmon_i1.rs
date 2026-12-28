@@ -15,7 +15,7 @@ use super::{
 use alloc::{format, string::String};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 const READ: u32 = 0x047c;
 const WRITE: u32 = 0x057c;
@@ -100,13 +100,13 @@ struct State {
 #[derive(Debug)]
 pub(super) struct I1 {
     admission: AtomicU64,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 impl I1 {
     pub(super) fn new() -> Self {
         Self {
             admission: AtomicU64::new(0),
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 epoch: 0,
                 next: 1,
                 boot: None,

@@ -258,7 +258,7 @@ pub(crate) fn publish_under_device(
 /// start) and the PCI directory (the DRM sysfs projection) come from
 /// independent initcalls, in either order: each records its half, and
 /// whichever arrives second publishes the device node, once.
-pub(crate) struct DeviceNode(narf_lib::sync::IrqSafeSpinLock<DeviceNodeState>);
+pub(crate) struct DeviceNode(narf_lib::sync::SharedRegistryLock<DeviceNodeState>);
 struct DeviceNodeState {
     class: Option<u32>,
     dir: Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>>,
@@ -266,7 +266,7 @@ struct DeviceNodeState {
 }
 impl DeviceNode {
     pub(crate) const fn new() -> Self {
-        Self(narf_lib::sync::IrqSafeSpinLock::new(DeviceNodeState {
+        Self(narf_lib::sync::SharedRegistryLock::new(DeviceNodeState {
             class: None,
             dir: None,
             published: false,

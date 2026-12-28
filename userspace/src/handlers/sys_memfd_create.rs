@@ -70,7 +70,9 @@ pub(crate) fn sys_memfd_create(ctx: &mut dyn TrapContext) {
         memfd_arc_register(&mfd);
         let cloexec = (_flags & crate::linux_compat::MFD_CLOEXEC) != 0;
         let install_flags = if cloexec { crate::fd::FD_CLOEXEC } else { 0 };
-        let fd = fd::install(task, crate::fd::FdEntry {
+        let fd = fd::install(
+            task,
+            crate::fd::FdEntry {
                 ops: mfd,
                 offset: 0,
                 flags: install_flags,
@@ -78,7 +80,8 @@ pub(crate) fn sys_memfd_create(ctx: &mut dyn TrapContext) {
                 // fdopen(fd, "w+") reads F_GETFL and rejects the fd with EINVAL if
                 // the access mode isn't read+write (systemd's serialization memfd).
                 status_flags: crate::fd::O_RDWR,
-            });
+            },
+        );
         match fd {
             Some(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
             None => ctx.set_return(errno_ret(EMFILE)),

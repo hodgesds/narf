@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_drivers_i2c::msg_flags::I2C_M_RD;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::*;
 
@@ -35,18 +35,18 @@ pub(crate) enum Step {
 #[derive(Debug)]
 pub(crate) struct FakeSink {
     /// `(address, request, size)` of every transfer.
-    pub(crate) log: IrqSafeSpinLock<Vec<(u32, u8, usize)>>,
-    pub(crate) script: IrqSafeSpinLock<VecDeque<Step>>,
-    pub(crate) dpcd: IrqSafeSpinLock<Vec<u8>>,
+    pub(crate) log: SharedRegistryLock<Vec<(u32, u8, usize)>>,
+    pub(crate) script: SharedRegistryLock<VecDeque<Step>>,
+    pub(crate) dpcd: SharedRegistryLock<Vec<u8>>,
     edid_offset: AtomicU8,
 }
 
 impl FakeSink {
     pub(crate) fn new(dpcd_len: usize) -> Arc<Self> {
         Arc::new(Self {
-            log: IrqSafeSpinLock::new(Vec::new()),
-            script: IrqSafeSpinLock::new(VecDeque::new()),
-            dpcd: IrqSafeSpinLock::new((0..dpcd_len).map(|i| i as u8).collect()),
+            log: SharedRegistryLock::new(Vec::new()),
+            script: SharedRegistryLock::new(VecDeque::new()),
+            dpcd: SharedRegistryLock::new((0..dpcd_len).map(|i| i as u8).collect()),
             edid_offset: AtomicU8::new(0),
         })
     }

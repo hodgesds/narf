@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! CID-matched completion tracking smokes (#1619): a fake controller
 //! wired to RAM (BAR = coherent page, after `tests_dsm`) with
@@ -69,12 +70,12 @@ fn fake_cid_controller() -> Option<FakeCidCtrl> {
 
 /// [`fake_cid_controller`] whose I/O queue is IRQ-driven on `vector`.
 pub(super) fn fake_cid_controller_with(vector: Option<u8>) -> Option<FakeCidCtrl> {
-    let sq_admin = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
-    let cq_admin = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
-    let sq_io = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
-    let cq_io = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
-    let bar = alloc_coherent(8192, DomainId::DRIVER_0).ok()?;
-    let id_page = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
+    let sq_admin = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
+    let cq_admin = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
+    let sq_io = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
+    let cq_io = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
+    let bar = alloc_coherent(8192, DomainId::DRIVER_1).ok()?;
+    let id_page = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
     let cq_admin_ptr = cq_admin.cpu_ptr::<u8>();
     let cq_io_ptr = cq_io.cpu_ptr::<u8>();
     let id_dma = id_page.dma_addr().raw();
@@ -116,6 +117,7 @@ pub(super) fn fake_cid_controller_with(vector: Option<u8>) -> Option<FakeCidCtrl
         aer_cids_len: 0,
     });
     ctrl.io_queues.push(IoQueue::new(
+        narf_io::DmaDevice::coherent(),
         1,
         CID_FAKE_DEPTH,
         sq_io,
@@ -290,7 +292,7 @@ fn smoke_nvme_identify_parses_aerl() -> TestResult {
     // (NVMe Base Spec 2.0c, Identify Controller: OACS 256..257, ACL
     // 258, AERL 259, FRMW 260). Its neighbours carry different values,
     // so reading an adjacent byte fails the check.
-    let Ok(page) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(page) = alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc_coherent failed");
     };
     let base = page.cpu_ptr::<u8>() as *mut u8;
@@ -480,7 +482,7 @@ kernel_test_in!("drivers/nvme", smoke_nvme_cqe_sample_never_mixes_occupants);
 fn smoke_nvme_peek_cqe_decodes_spec_layout() -> TestResult {
     // `peek_cqe` over real memory: bytes laid out from base spec §4.6 must
     // decode to the same fields, at a non-zero slot index.
-    let Ok(page) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(page) = alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc_coherent failed");
     };
     let bytes: [u8; 16] = [

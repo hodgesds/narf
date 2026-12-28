@@ -31,7 +31,8 @@ pub(super) type FallbackSource = (
 /// A fresh `NEFB` fixture source over an unsourced firmware identity.
 pub(super) fn fallback_source(valid: bool) -> FallbackSource {
     (
-        narf_capabilities::Cap::bootstrap(),
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         super::super::super::super::firmware_transport::Identity::fixture(b"ee fallback fw"),
         valid,
     )
@@ -404,7 +405,8 @@ fn started_rates(
     let (mut owner, port) = control_owner();
     let mut env = Env::new();
     let calibration = if rates.is_some() {
-        let cap = narf_capabilities::Cap::bootstrap();
+        let cap = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         env.qualification = Some(cap);
         power::calibration_with_cap(&power::factory(), cap)
     } else {

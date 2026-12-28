@@ -135,6 +135,14 @@ pub fn wifi_line(diag: &narf_memory::diag::Snapshot) -> alloc::string::String {
     s
 }
 
+/// Something else was where the panel is since it was painted.
+static COVERED: AtomicBool = AtomicBool::new(false);
+
+/// Have the next [`paint`] draw the panel, whether or not anything on it changed.
+pub(crate) fn note_covered() {
+    COVERED.store(true, Ordering::Relaxed);
+}
+
 /// The one painter of the panel, until dropped.
 struct PaintClaim<'a>(&'a AtomicBool);
 
@@ -202,7 +210,8 @@ pub fn paint(fb: &FbWriter) {
         static CALLS: AtomicU32 = AtomicU32::new(0);
         const HEARTBEAT_EVERY: u32 = 32;
         let sig = change_signature();
-        let force = CALLS.fetch_add(1, Ordering::Relaxed) % HEARTBEAT_EVERY == 0;
+        let beat = CALLS.fetch_add(1, Ordering::Relaxed) % HEARTBEAT_EVERY == 0;
+        let force = COVERED.swap(false, Ordering::Relaxed) || beat;
         if LAST_SIG.swap(sig, Ordering::Relaxed) == sig && !force {
             return;
         }

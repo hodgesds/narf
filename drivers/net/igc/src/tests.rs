@@ -294,7 +294,8 @@ kernel_test_in!(
 );
 
 fn smoke_igc_dma_snooping_revoked_before_ecam() -> TestResult {
-    let cap = narf_capabilities::Cap::bootstrap(); // Isolated test authority.
+    let cap = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)"); // Isolated test authority.
     cap.revoke();
     let addr = narf_bus::PcieAddr::new(0, 0, 0, 0);
     let device = narf_bus::BusDevice {

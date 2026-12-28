@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 const MS: u64 = 1_000_000;
 /// `DC_STATE_EN_UPTO_DC6` (0x2) and `DC_STATE_EN_UPTO_DC5` (0x1),
@@ -157,7 +157,7 @@ pub(crate) fn armed(fake: &Fake, platform: Gen9Platform) -> Gen9DcCore {
 /// log), with an explicit clock and the last scheduled deadline.
 #[derive(Debug)]
 pub(crate) struct LocalDc {
-    pub(crate) core: IrqSafeSpinLock<Gen9DcCore>,
+    pub(crate) core: SharedRegistryLock<Gen9DcCore>,
     pub(crate) now: AtomicU64,
     pub(crate) deadline: AtomicU64,
 }
@@ -165,7 +165,7 @@ pub(crate) struct LocalDc {
 impl LocalDc {
     pub(crate) fn new(core: Gen9DcCore) -> Self {
         Self {
-            core: IrqSafeSpinLock::new(core),
+            core: SharedRegistryLock::new(core),
             now: AtomicU64::new(0),
             deadline: AtomicU64::new(0),
         }

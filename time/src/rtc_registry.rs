@@ -16,7 +16,7 @@
 //! I2C client bind remain the #4115 remainder.
 
 use alloc::string::String;
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 /// Most RTCs tracked at once (a board has a handful).
 pub const MAX_RTCS: usize = 16;
@@ -47,7 +47,7 @@ impl RtcEntry {
 /// The RTC index registry.
 #[derive(Clone, Debug, Default)]
 pub struct RtcRegistry {
-    entries: Vec<RtcEntry>,
+    entries: TcbVec<RtcEntry>,
     hctosys_index: u32,
 }
 

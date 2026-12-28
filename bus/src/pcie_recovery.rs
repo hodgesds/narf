@@ -193,7 +193,8 @@ impl core::fmt::Debug for CallbackEntry {
     }
 }
 
-static CALLBACKS: IrqSafeSpinLock<Vec<CallbackEntry>> = IrqSafeSpinLock::new(Vec::new());
+static CALLBACKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<CallbackEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a driver's error callback for `bdf`. Replaces any
 /// previously registered entry. Safe to call from any context.

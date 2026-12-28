@@ -109,7 +109,7 @@ impl Model {
         .into_iter()
         .collect();
         let cap =
-            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let region = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
             virt: 0,
@@ -398,7 +398,10 @@ fn smoke_rtw8922a_checked_native_dma_authority_and_bounds() -> TestResult {
         },
     };
     let cap =
-        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     for (address, value) in [
         (0x10000, 0x3000_0000),
         (0x84, 3),
@@ -531,7 +534,10 @@ kernel_test_in!(
 fn smoke_rtw8922a_checked_firmware_rx_native_revoke_retains_original_maps() -> TestResult {
     let (mut owner, _, drops) = enabled(8).unwrap();
     let cap =
-        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     let mut ram = vec![0u32; 0x40000 / 4];
     ram[0xb160 / 4] = 0x0001_0007;
     let region = narf_bus::MmioRegion {
@@ -563,7 +569,10 @@ kernel_test_in!(
 fn smoke_rtw8922a_checked_native_command_revoke_drops_only_unpublished_packet() -> TestResult {
     let (mut owner, _, drops) = enabled(8).unwrap();
     let cap =
-        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     let mut ram = vec![0u32; 0x40000 / 4];
     let region = narf_bus::MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
@@ -629,7 +638,10 @@ fn native_enabled(
 fn smoke_rtw8922a_qualified_native_revocation_during_descriptor_write_retains_command() -> TestResult
 {
     let bus =
-        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     let mut ram = vec![0u32; 0x40000 / 4];
     let region = narf_bus::MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
@@ -698,7 +710,7 @@ fn smoke_rtw8922a_qualified_native_report_wait_revocation_never_publishes_report
 ) -> TestResult {
     for revoke_on_clear in [false, true] {
         let bus =
-            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let mut ram = vec![0u32; 0x40000 / 4];
         let region = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
@@ -791,7 +803,7 @@ impl super::super::be_control::Interface for DoneNativePort<'_, '_> {
 fn smoke_rtw8922a_wlan_native_done_ticket_owns_original_dma_and_rechecks_rx_source() -> TestResult {
     for revoke in [false, true] {
         let bus =
-            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let mut ram = vec![0u32; 0x40000 / 4];
         let region = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
@@ -860,7 +872,7 @@ fn smoke_rtw8922a_original_packet_native_preflight_is_inactive_one_shot_and_no_r
 {
     for fault in 0..4 {
         let bus =
-            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let mut ram = vec![0u32; 0x40000 / 4];
         let region = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),

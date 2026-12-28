@@ -51,6 +51,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -109,7 +110,7 @@ struct XfrmIf {
     p: XfrmIfParms,
 }
 
-static DEVS: IrqSafeSpinLock<Vec<XfrmIf>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: IrqSafeSpinLock<TcbVec<XfrmIf>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `DEVS.len()`, read without the lock on the packet paths.
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -409,7 +410,7 @@ pub fn netns_exit(net_ns_id: u64) {
     if COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let devs: Vec<XfrmIf> = DEVS.lock().clone();
+    let devs: Vec<XfrmIf> = DEVS.lock().iter().cloned().collect();
     for d in devs {
         let Some(dev) = crate::iface::lookup_uid(d.uid) else {
             continue;

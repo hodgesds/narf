@@ -46,6 +46,8 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::FsError;
 
+use narf_lib::tcb_arena::{TcbString, TcbVec};
+
 use crate::rapl::{
     MSR_DRAM_ENERGY_STATUS, MSR_PKG_ENERGY_STATUS, MSR_PKG_POWER_INFO, MSR_PP0_ENERGY_STATUS,
     MSR_PP1_ENERGY_STATUS, MSR_RAPL_POWER_UNIT,
@@ -166,14 +168,14 @@ impl Units {
 
 /// One RAPL domain (`struct rapl_domain`) and its registers.
 struct Domain {
-    name: String,
+    name: TcbString,
     status: u32,
     limit: Option<u32>,
     info: Option<u32>,
     pl4: Option<u32>,
     units: Units,
     /// The power limits `rapl_detect_powerlimit` kept, in constraint order.
-    pls: Vec<Pl>,
+    pls: TcbVec<Pl>,
     pl1_locked: bool,
     read: ReadMsr,
 }
@@ -342,7 +344,7 @@ fn detect(defaults: Defaults, read: ReadMsr) -> Option<Vec<Domain>> {
                 .and_then(read)
                 .is_some_and(|v| v & (1u64 << lock_bit) != 0);
             Domain {
-                name: String::from(r.name),
+                name: TcbString::copy_from_str(r.name),
                 status: r.status,
                 limit: r.limit,
                 info: r.info,

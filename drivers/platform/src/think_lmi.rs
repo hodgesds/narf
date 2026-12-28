@@ -350,7 +350,9 @@ pub fn __test_set_with_class(
     let result = invoke_method(
         class,
         0,
-        &[Value::String(compose_set_arg(item, value, auth))],
+        &[Value::String(narf_aml::SharedString::from(
+            compose_set_arg(item, value, auth).as_str(),
+        ))],
     )
     .map_err(|_| TlmiError::Aml)?;
     match result {

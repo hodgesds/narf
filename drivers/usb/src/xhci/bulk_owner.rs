@@ -211,7 +211,8 @@ impl State {
         }
         // A zero-length OUT TD is a zero-length packet (xHCI §4.11.2.2);
         // an IN TD always has room for data.
-        if length > 4096 || (length == 0 && direction == Direction::In) {
+        // One TRB carries at most 64 KiB; the caller's page bounds the rest.
+        if length > 65536 || (length == 0 && direction == Direction::In) {
             return Err(Error::BadLength);
         }
         let serial = self.next;

@@ -5,6 +5,7 @@
 //! Linux ethtool ioctl wire codec. All user access and CAP_NET_ADMIN checks
 //! remain in userspace/; this bounded codec calls native device controls.
 use crate::nic::{self, Pause};
+use narf_lib::tcb_arena::TcbVec;
 pub(crate) mod features;
 mod genl;
 pub use genl::{
@@ -1250,11 +1251,11 @@ fn rxfh_indir(
 /// Interfaces with an identify window running (`dev->ethtool->phys_id_busy`)
 /// and the window's cancel flag.
 static PHYS_ID_BUSY: narf_lib::sync::IrqSafeSpinLock<
-    alloc::vec::Vec<(
+    TcbVec<(
         alloc::string::String,
         alloc::sync::Arc<core::sync::atomic::AtomicBool>,
     )>,
-> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+> = narf_lib::sync::IrqSafeSpinLock::new(TcbVec::new());
 
 fn phys_id_claim(name: &str) -> nic::Result<alloc::sync::Arc<core::sync::atomic::AtomicBool>> {
     let mut busy = PHYS_ID_BUSY.lock();
@@ -1347,41 +1348,47 @@ fn phys_id_start(name: &str, seconds: u32) -> nic::Result<()> {
     use core::sync::atomic::Ordering;
     let (rc, cancel) = phys_id_active(name)?;
     let name = alloc::string::String::from(name);
-    narf_scheduler::spawn(async move {
-        let sleep = narf_scheduler::narf_time::sleep_ms;
-        let stopped = |name: &str| {
-            cancel.load(Ordering::Acquire) || crate::iface::device_control(name).is_none()
-        };
-        if rc == 0 {
-            let mut left = u64::from(seconds) * 1000;
-            while (seconds == 0 || left > 0) && !stopped(&name) {
-                let step = if seconds == 0 { 250 } else { left.min(250) };
-                sleep(step).await;
-                left = left.saturating_sub(step);
-            }
-        } else {
-            let n = u64::from(rc) * 2;
-            let count = n * u64::from(seconds);
-            let mut i = 0u64;
-            while !stopped(&name) {
-                let state = if i & 1 != 0 {
-                    nic::PhysIdState::Off
-                } else {
-                    nic::PhysIdState::On
-                };
-                i += 1;
-                if phys_id_step(&name, state).is_err() {
-                    break;
+    // DRIVER_0 (net): the identify window only sleeps and steps its
+    // own NIC's LED through the device control (a module shim nests
+    // its module scope); the name/cancel were allocated by the caller.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            let sleep = narf_scheduler::narf_time::sleep_ms;
+            let stopped = |name: &str| {
+                cancel.load(Ordering::Acquire) || crate::iface::device_control(name).is_none()
+            };
+            if rc == 0 {
+                let mut left = u64::from(seconds) * 1000;
+                while (seconds == 0 || left > 0) && !stopped(&name) {
+                    let step = if seconds == 0 { 250 } else { left.min(250) };
+                    sleep(step).await;
+                    left = left.saturating_sub(step);
                 }
-                sleep((1000 / n).max(1)).await;
-                if seconds != 0 && i >= count {
-                    break;
+            } else {
+                let n = u64::from(rc) * 2;
+                let count = n * u64::from(seconds);
+                let mut i = 0u64;
+                while !stopped(&name) {
+                    let state = if i & 1 != 0 {
+                        nic::PhysIdState::Off
+                    } else {
+                        nic::PhysIdState::On
+                    };
+                    i += 1;
+                    if phys_id_step(&name, state).is_err() {
+                        break;
+                    }
+                    sleep((1000 / n).max(1)).await;
+                    if seconds != 0 && i >= count {
+                        break;
+                    }
                 }
             }
-        }
-        phys_id_release(&name);
-        let _ = phys_id_step(&name, nic::PhysIdState::Inactive);
-    });
+            phys_id_release(&name);
+            let _ = phys_id_step(&name, nic::PhysIdState::Inactive);
+        },
+        narf_lib::id::DomainId::DRIVER_0,
+    );
     Ok(())
 }
 

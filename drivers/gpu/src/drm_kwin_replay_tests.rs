@@ -21,7 +21,7 @@ use crate::amdgpu_gem::{self as gem, GemObject, VramHeap};
 use crate::drm::card::{Card, Crtc};
 use crate::drm_devfs_bridge::DriCardFile;
 use crate::drm_uapi::{self, DrmModeAtomicUapi};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::{format, vec, vec::Vec};
 use narf_filesystem::{FileOps, FsError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -80,7 +80,7 @@ impl IoctlContext for Kernel {
 
 struct Fixture {
     index: u32,
-    mode: Arc<narf_lib::sync::IrqSafeSpinLock<Card>>,
+    mode: narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<Card>>,
     _bar: Vec<u8>,
 }
 
@@ -148,7 +148,7 @@ impl Fixture {
         self.mode.lock().framebuffers.len()
     }
     /// The buffer framebuffer `fb` holds.
-    fn object(&self, fb: u32) -> Option<Arc<GemObject>> {
+    fn object(&self, fb: u32) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
         let card = self.mode.lock();
         card.framebuffer(fb)
             .ok()?
@@ -378,7 +378,7 @@ fn kwin_frames_and_probes_return_every_buffer_pin_and_framebuffer() -> TestResul
         };
         swapchain.push((fb, handle, dmabuf));
     }
-    let chain: Vec<Arc<GemObject>> = swapchain
+    let chain: Vec<narf_lib::tcb_arena::TcbArc<GemObject>> = swapchain
         .iter()
         .filter_map(|&(fb, _, _)| f.object(fb))
         .collect();
@@ -456,7 +456,7 @@ fn kwin_frames_and_probes_return_every_buffer_pin_and_framebuffer() -> TestResul
         // Every sixth frame the client dies first, with its buffer still
         // imported: the framebuffer and the dma-buf keep it until KWin
         // lets go.
-        let weak: Weak<GemObject> = Arc::downgrade(&buffer);
+        let weak: narf_lib::tcb_arena::TcbWeak<GemObject> = Arc::downgrade(&buffer);
         drop(buffer);
         if i % 6 == 5 {
             let Some(crashed) = DriCardFile::new(f.index) else {
@@ -502,7 +502,8 @@ fn kwin_frames_and_probes_return_every_buffer_pin_and_framebuffer() -> TestResul
     // KWin exits: CLOSEFB of every framebuffer (the last frame's is still
     // on screen and stays, owned by no file), then both opens close.
     let (shown, _, _) = swapchain[47 % 3];
-    let weak: Vec<Weak<GemObject>> = chain.iter().map(Arc::downgrade).collect();
+    let weak: Vec<narf_lib::tcb_arena::TcbWeak<GemObject>> =
+        chain.iter().map(Arc::downgrade).collect();
     drop(chain);
     for (fb, handle, dmabuf) in swapchain {
         if closefb(&kms, fb) != Ok(0) || gem_close(&gbm, handle) != Ok(0) {

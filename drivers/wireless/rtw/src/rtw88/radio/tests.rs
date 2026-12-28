@@ -1095,7 +1095,8 @@ fn prepared() -> Prepared {
     )
     .unwrap();
     let policy = super::power_policy_tests::domain();
-    let cap = narf_capabilities::Cap::bootstrap();
+    let cap = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let source =
         super::power_policy_tests::source(super::power_policy_tests::image(board, &factory), cap);
     let permission = owner.qualify_with(&factory, &policy, source).unwrap();
@@ -1279,7 +1280,8 @@ fn smoke_rtw8822ce_staged_policy_preserves_phy_checkpoint_and_resumes_same_owner
             owner.io.base.trace.clone(),
         )
     };
-    let cap = narf_capabilities::Cap::bootstrap();
+    let cap = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     if narf_scheduler::block_on(lifecycle.qualify_board_with_source(
         &factory,
         &domain,

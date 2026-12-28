@@ -19,7 +19,8 @@
 //!   space tree that the superblock declares).
 //! - It is **refused** when it would change the on-disk format or recovery
 //!   semantics in a way NARF cannot honour, such as `nodatasum`,
-//!   `nodatacow`, `rescue=`, `usebackuproot`, `clear_cache`, `device=`
+//!   `nodatacow`, `rescue=` (but for `nologreplay`), `usebackuproot`,
+//!   `clear_cache`, `device=`
 //!   (multi-device assembly is automatic), `degraded`, `space_cache=v1` and
 //!   unknown options.
 //!
@@ -115,6 +116,9 @@ pub struct MountOptions {
     /// instead of writing a log tree. `treelog` is `Some(false)`; `None` =
     /// neither given, which leaves the filesystem's setting as it is.
     pub notreelog: Option<bool>,
+    /// `rescue=nologreplay`, or `norecovery`: a pending log is not replayed.
+    /// Only for a read-only mount ([`MountOptions::check`]).
+    pub nologreplay: bool,
     /// `fatal_errors=panic` (`Some(true)`) or `fatal_errors=bug`
     /// (`Some(false)`): panic instead of going read-only when a
     /// transaction aborts. `None` = not given, which leaves the
@@ -228,6 +232,11 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
             ("flushoncommit", None) => out.flush_on_commit = Some(true),
             ("noflushoncommit", None) => out.flush_on_commit = Some(false),
             ("notreelog", None) => out.notreelog = Some(true),
+            // The one `rescue=` of `btrfs_parse_param` that is here. The bare
+            // name is the older spelling of it.
+            ("norecovery" | "nologreplay", None) | ("rescue", Some("nologreplay")) => {
+                out.nologreplay = true;
+            }
             ("treelog", None) => out.notreelog = Some(false),
             // Pure run-time behaviour with no format impact. `nobarrier`
             // and `skip_balance` are accepted for fstab compatibility but
@@ -241,7 +250,7 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
             }
             // Everything else either changes the on-disk format / recovery
             // semantics (nodatasum, nodatacow, space_cache=v1, clear_cache,
-            // norecovery, rescue=, usebackuproot, degraded, device=,
+            // any other rescue=, usebackuproot, degraded, device=,
             // fragment=, ...) or is unknown.
             _ => return Err(FsError::Unsupported),
         }
@@ -250,6 +259,15 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
 }
 
 impl MountOptions {
+    /// `btrfs_check_options`: a mount that leaves the log alone has to be
+    /// read-only.
+    pub fn check(&self, read_only: bool) -> Result<(), FsError> {
+        if self.nologreplay && !read_only {
+            return Err(FsError::InvalidData);
+        }
+        Ok(())
+    }
+
     /// Seed a remount's options from the mounted ones (Linux
     /// `btrfs_info_to_ctx`): an option the remount does not name keeps its
     /// mounted value instead of silently reverting in `show_options`
@@ -272,6 +290,7 @@ impl MountOptions {
         self.autodefrag = self.autodefrag.or(current.autodefrag);
         self.flush_on_commit = self.flush_on_commit.or(current.flush_on_commit);
         self.notreelog = self.notreelog.or(current.notreelog);
+        self.nologreplay |= current.nologreplay;
         self.fatal_errors_panic = self.fatal_errors_panic.or(current.fatal_errors_panic);
     }
 
@@ -321,6 +340,9 @@ impl MountOptions {
         // it would claim a behaviour that is not in force.
         if self.notreelog == Some(true) {
             out.push_str(",notreelog");
+        }
+        if self.nologreplay {
+            out.push_str(",rescue=nologreplay");
         }
         // Every commit flushes before its superblock, so the positive
         // form is in force whether or not it was asked for; the negative

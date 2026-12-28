@@ -337,7 +337,8 @@ fn smoke_rtw8922a_native_system_current_authority_and_bounds() -> TestResult {
             prefetchable: false,
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // SAFETY: private aligned BAR RAM remains exclusively owned for the port.
     let mut native = unsafe { NativeRegs::new(&region, &cap) };
     kt_assert_eq!(native.read32(0x10001), Err(power::Error::Access));

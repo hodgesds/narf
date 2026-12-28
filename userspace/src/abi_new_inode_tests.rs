@@ -207,6 +207,44 @@ fn smoke_abi_new_nodes_are_their_creators() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_new_nodes_are_their_creators);
 
+/// `shmem_symlink`: a symlink is its creator's from the beginning and counts
+/// against their quota; over the quota there is none (EDQUOT).
+fn smoke_abi_symlink_is_its_creators() -> TestResult {
+    let symlink = |path: &core::ffi::CStr| {
+        let target = c"nowhere".as_ptr() as u64;
+        call(
+            Syscall::Symlinkat.raw(),
+            a2(target, AT_FDCWD, path.as_ptr() as u64),
+        )
+    };
+    let owner = |path: &core::ffi::CStr| {
+        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        let mut stat = Vec::from([0u8; STAT_SIZE]);
+        let args = a3(
+            AT_FDCWD,
+            path.as_ptr() as u64,
+            stat.as_mut_ptr() as u64,
+            AT_SYMLINK_NOFOLLOW,
+        );
+        match call(Syscall::Newfstatat.raw(), args) {
+            Some(0) => Ok((stat_uid(&stat), stat_gid(&stat))),
+            other => Err(other.unwrap_or(0)),
+        }
+    };
+    with_tmpfs("/nis", "usrquota,size=1M,mode=1777", || {
+        limit_inodes(c"/nis", 1)?;
+        let (own, over) = as_user(|| (symlink(c"/nis/own"), symlink(c"/nis/over")))?;
+        if own != Some(0) || owner(c"/nis/own") != Ok((USER, 0)) {
+            return Err("a new symlink is not its creator's");
+        }
+        if over != Some(EDQUOT) || owner(c"/nis/over") != Err(ENOENT) {
+            return Err("over the quota, a symlink was made or refused with another errno");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_symlink_is_its_creators);
+
 /// `posix_acl_create`: what is made in a directory with a default ACL has the
 /// access ACL that follows from it, and the mode that goes with it. A new
 /// directory keeps the default ACL and an inherited set-group-ID bit.

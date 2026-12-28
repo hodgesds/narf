@@ -383,7 +383,8 @@ fn smoke_param_slot_not_installed() -> TestResult {
     }
     static SLOT: ParamSlot<Empty> = ParamSlot::new();
     SLOT.__reset_for_test();
-    let cap: Cap<DriverHandle, Read> = Cap::bootstrap();
+    let cap: Cap<DriverHandle, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match SLOT.read(&cap) {
         Err(ParamError::NotInstalled) => TestResult::Pass,
         _ => TestResult::Fail("expected NotInstalled"),

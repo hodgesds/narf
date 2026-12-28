@@ -193,9 +193,9 @@ impl VirtioRngPci {
             qsize = 1;
         }
 
-        let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_4)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let entropy = narf_io::dma_alloc_coherent(&dma, REQUEST_LEN, DomainId::DRIVER_0)
+        let entropy = narf_io::dma_alloc_coherent(&dma, REQUEST_LEN, DomainId::DRIVER_4)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout = VirtqueueLayout::new(qsize, q_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;

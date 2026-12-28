@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Secondary-bsscfg firmware-SME AP of an AP [`VifDevice`] shell (Linux
 //! 7.3-rc4 `cfg80211.c` `brcmf_cfg80211_start_ap`, `_stop_ap`,
@@ -518,7 +519,7 @@ impl<R: Fullmac + 'static> Device<R> {
                         continue;
                     }
                     let frame =
-                        narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                        narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                             .ok()
                             .map(|buffer| {
                                 let mut frame = Frame::new(buffer, bytes.len() as u32);

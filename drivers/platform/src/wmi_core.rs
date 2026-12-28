@@ -95,7 +95,7 @@ pub fn build_wmi_args(instance: u8, method_id: u32, guid: &[u8; 16]) -> [narf_am
     [
         narf_aml::Value::Integer(instance as u64),
         narf_aml::Value::Integer(method_id as u64),
-        narf_aml::Value::Buffer(encode_guid_arg(guid)),
+        narf_aml::Value::Buffer(narf_aml::shared_bytes(&encode_guid_arg(guid))),
     ]
 }
 

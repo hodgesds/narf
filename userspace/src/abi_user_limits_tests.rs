@@ -505,6 +505,13 @@ fn smoke_abi_limits_fanotify_per_user() -> TestResult {
 }
 kernel_test_in!("syscall_abi/limits", smoke_abi_limits_fanotify_per_user);
 
+/// `event_len` of the `struct fanotify_event_metadata` that `event` starts with.
+fn event_len(event: &[u8]) -> u32 {
+    let mut len = [0u8; 4];
+    len.copy_from_slice(&event[..4]);
+    u32::from_ne_bytes(len)
+}
+
 /// A mark goes with the file, which a group is told of if it asked.
 fn smoke_abi_limits_fanotify_marks_end() -> TestResult {
     use crate::ucounts::{Held, Ucounts};
@@ -534,12 +541,13 @@ fn smoke_abi_limits_fanotify_marks_end() -> TestResult {
         if call_unlink(path.as_ptr() as u64) != Some(0) || marks() != 0 {
             return Err("a mark of a file that is gone still counted");
         }
-        let mut event = [0u8; 48];
+        let mut event = [0u8; 128];
         let read = call(
             Syscall::Read.raw(),
             a2(group as u64, event.as_mut_ptr() as u64, event.len() as u64),
         );
-        if read != Some(24) || event[8..16] != FAN_DELETE_SELF.to_ne_bytes() {
+        let len = i64::from(event_len(&event));
+        if len < 24 || read != Some(len) || event[8..16] != FAN_DELETE_SELF.to_ne_bytes() {
             return Err("want one FAN_DELETE_SELF for a file that is gone");
         }
         Ok(())
@@ -554,23 +562,25 @@ kernel_test_in!("syscall_abi/limits", smoke_abi_limits_fanotify_marks_end);
 /// descriptor). It goes on once that has been read.
 fn smoke_abi_limits_fanotify_queue() -> TestResult {
     use narf_filesystem::procfs::sys_fs::FANOTIFY_MAX_QUEUED_EVENTS;
-    with_memfs("/abi-fanq", "abi-fanq", &[("f", b"x")], || {
+    let files: [(&str, &[u8]); 2] = [("f", b"x"), ("g", b"x")];
+    with_memfs("/abi-fanq", "abi-fanq", &files, || {
         with_limit(&FANOTIFY_MAX_QUEUED_EVENTS, 2, || {
-            let path = c"/abi-fanq/f";
+            let paths = [c"/abi-fanq/f", c"/abi-fanq/g"];
             let group = fan_init(FAN_REPORT_FID)
                 .filter(|&fd| fd >= 0)
                 .ok_or("fanotify_init failed")?;
-            if fan_mark(group, path) != Some(0) {
+            if paths.map(|path| fan_mark(group, path)) != [Some(0); 2] {
                 return Err("fanotify_mark failed");
             }
-            let open = || {
+            let open = |path: &core::ffi::CStr| {
                 let fd = call_open(path.as_ptr() as u64, 0).filter(|&fd| fd >= 0);
                 fd.map(close).ok_or("open failed")
             };
-            for _ in 0..5 {
-                open()?;
+            // The opens of one file are a single event until the queue is full.
+            for path in paths.into_iter().cycle().take(5) {
+                open(path)?;
             }
-            let mut events = [0u8; 24 * 8];
+            let mut events = [0u8; 256];
             let read = |events: &mut [u8]| {
                 call(
                     Syscall::Read.raw(),
@@ -581,12 +591,16 @@ fn smoke_abi_limits_fanotify_queue() -> TestResult {
                     ),
                 )
             };
-            if read(&mut events) != Some(24 * 3) {
+            let read_all = read(&mut events).unwrap_or(0);
+            let first = event_len(&events) as usize;
+            let second = event_len(&events[first..]) as usize;
+            if first < 24 || second < 24 || read_all != (first + second + 24) as i64 {
                 return Err("a full queue is two events and the one that says so");
             }
+            let starts = [0, first, first + second];
             let field = |event: usize, at: usize| {
                 let mut word = [0u8; 8];
-                word.copy_from_slice(&events[event * 24 + at..][..8]);
+                word.copy_from_slice(&events[starts[event] + at..][..8]);
                 u64::from_ne_bytes(word)
             };
             if [0, 1, 2].map(|event| field(event, 8)) != [FAN_OPEN, FAN_OPEN, FAN_Q_OVERFLOW] {
@@ -598,9 +612,11 @@ fn smoke_abi_limits_fanotify_queue() -> TestResult {
             if field(2, 16) != u64::from_ne_bytes(nobody) {
                 return Err("the overflow event names a file or a process");
             }
-            open()?;
-            let mut event = [0u8; 24];
-            if read(&mut event) != Some(24) || event[8..16] != FAN_OPEN.to_ne_bytes() {
+            open(paths[0])?;
+            let mut event = [0u8; 64];
+            if read(&mut event).is_none_or(|read| read < 24)
+                || event[8..16] != FAN_OPEN.to_ne_bytes()
+            {
                 return Err("a queue that was read takes no more events");
             }
             Ok(())

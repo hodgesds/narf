@@ -112,7 +112,7 @@ fn smoke_intel_ctm_uapi_nonblock_blob_pin_and_native_latch_completion() -> TestR
     let id = blob(&mode);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     request(&cpu, id, NONBLOCK | EVENT);
     let completion = submit(&queue, &cpu, &events);
     assert_eq!(&cpu.bytes.lock()[512..516], &41i32.to_le_bytes());
@@ -169,7 +169,7 @@ fn smoke_intel_ctm_fifo_projects_color_and_close_restores_without_success() -> T
         let b = blob(&mode);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(SharedRegistryLock::new(Default::default()));
         request(&cpu, a, NONBLOCK | EVENT);
         let first = submit(&queue, &cpu, &events);
         request(&cpu, b, NONBLOCK | EVENT);
@@ -239,7 +239,7 @@ fn smoke_intel_ctm_advertisement_test_only_and_combined_updates_refuse() -> Test
     assert_eq!(change.gamma_lut, Some(0));
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     request(&cpu, id, NONBLOCK | TEST_ONLY);
     assert!(matches!(
         run(admit(
@@ -301,7 +301,7 @@ fn smoke_intel_ctm_uapi_inherited_refusal_and_reset_loss_fail_native_fence() -> 
         let id = blob(&mode);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(SharedRegistryLock::new(Default::default()));
         request(&cpu, id, NONBLOCK | EVENT);
         let completion = submit(&queue, &cpu, &events);
         mode.lock().destroy_property_blob(id);
@@ -361,7 +361,7 @@ fn smoke_intel_gamma_uapi_nonblock_pin_latch_and_same_lut_ctm_preservation() -> 
     let ctm = blob(&mode);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     gamma_request(&cpu, gamma, NONBLOCK | EVENT);
     let completion = submit(&queue, &cpu, &events);
     let fence = cpu.exported.lock()[0].clone();
@@ -442,7 +442,7 @@ fn smoke_intel_gamma_projected_dsb_replacement_and_explicit_disable_transition()
     }
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     gamma_request(&cpu, first, NONBLOCK);
     let installed = submit(&queue, &cpu, &events);
     let platform = MockPlatform::new();
@@ -520,7 +520,7 @@ fn smoke_intel_gamma_worker_close_cancel_fault_and_reset_never_publish_success()
         let id = gamma_blob(&mode, true);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(SharedRegistryLock::new(Default::default()));
         gamma_request(&cpu, id, NONBLOCK | EVENT);
         let completion = submit(&queue, &cpu, &events);
         mode.lock().destroy_property_blob(id);
@@ -609,7 +609,7 @@ fn smoke_intel_gamma_native_advertisement_sizes_and_inherited_refusal() -> TestR
     let id = gamma_blob(&mode, false);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     gamma_request(&cpu, id, NONBLOCK | EVENT);
     let completion = submit(&queue, &cpu, &events);
     let platform = MockPlatform::new();
@@ -637,7 +637,7 @@ fn smoke_intel_gamma_cancelled_owner_replacement_refusal_allows_explicit_clear()
     let second = gamma_blob(&mode, true);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     gamma_request(&cpu, first, NONBLOCK | EVENT);
     let cancelled = submit(&queue, &cpu, &events);
     mode.lock().destroy_property_blob(first);
@@ -735,8 +735,8 @@ fn smoke_intel_color_replacement_master_restores_before_flip_and_stale_close_is_
             let gamma = gamma_blob(&mode, false);
             let queue = queue::Queue::new(mode.clone());
             let cpu = Cpu::new();
-            let old_events = Events::new(IrqSafeSpinLock::new(Default::default()));
-            let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+            let old_events = Events::new(SharedRegistryLock::new(Default::default()));
+            let events = Events::new(SharedRegistryLock::new(Default::default()));
             let platform = MockPlatform::new();
             let device = Arc::new(platform.meteor());
             let mut worker = Worker {
@@ -869,7 +869,7 @@ fn smoke_intel_color_master_restore_marker_survives_test_only_cancellation_and_f
         let id = gamma_blob(&mode, false);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(SharedRegistryLock::new(Default::default()));
         let platform = MockPlatform::new();
         let device = Arc::new(platform.meteor());
         let mut worker = Worker {
@@ -969,7 +969,7 @@ fn smoke_intel_native_non_color_close_restores_and_retires_owned_front() -> Test
     let device = Arc::new(platform.tiger());
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     let mut worker = Worker {
         device: device.clone(),
     };
@@ -1007,7 +1007,7 @@ fn smoke_intel_native_non_color_close_restores_and_retires_owned_front() -> Test
         Some(weak)
     };
     #[cfg(not(target_arch = "x86_64"))]
-    let retained: Option<alloc::sync::Weak<crate::intel_gpu_gem::GemObject>> = {
+    let retained: Option<narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject>> = {
         let (observed, _, _) = run(queue.submit(
             7,
             observe(),
@@ -1080,7 +1080,7 @@ fn dsb_setup() -> DsbSetup {
     let ctm = blob(&mode);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(SharedRegistryLock::new(Default::default()));
     let platform = MockPlatform::new();
     platform.dsb_timing();
     let mut worker = Worker {
@@ -1111,7 +1111,7 @@ fn smoke_intel_dsb_uapi_combined_active_gamma_nonblock_native_leaf_and_flip_pres
     let baseline_ctm = blob(&baseline);
     let baseline_queue = queue::Queue::new(baseline.clone());
     let baseline_cpu = Cpu::new();
-    let baseline_events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let baseline_events = Events::new(SharedRegistryLock::new(Default::default()));
     let baseline_platform = MockPlatform::new();
     baseline_platform.dsb_timing();
     baseline_platform.set(0x60420, 1 << 31);
@@ -1280,7 +1280,7 @@ fn smoke_intel_dsb_cancel_close_replacement_drains_before_original_palette_and_s
         mode.lock().master_open(8);
         assert!(mode.lock().intel_master_restore_pending());
         platform.stall_dsb(1, true);
-        let replacement_events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let replacement_events = Events::new(SharedRegistryLock::new(Default::default()));
         let (replacement, _, _) = run(queue.submit(
             8,
             observe(),

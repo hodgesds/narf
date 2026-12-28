@@ -10,7 +10,6 @@ use super::*;
 /// -ENAMETOOLONG — see the mapping below.
 const ENAMETOOLONG_FROM_COPY: i64 = ENAMETOOLONG;
 
-
 /// `delete_module(2)` — `kernel/module/main.c::SYSCALL_DEFINE2(delete_module)`.
 ///
 /// ```text

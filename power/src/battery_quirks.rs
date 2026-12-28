@@ -599,9 +599,9 @@ mod tests {
         fields.resize(fields.len() + 6, Value::Integer(0));
         fields.push(Value::Integer(100)); // capacity_granularity_2
         for text in ["Model-X", "SN-1", "LIon", "NEC"] {
-            fields.push(Value::String(text.to_string()));
+            fields.push(Value::String(narf_aml::SharedString::from(text)));
         }
-        let package = Value::Package(fields);
+        let package = Value::Package(narf_aml::shared_vec_of(fields));
         if decode_bix(&package) != Err(crate::battery::BatteryError::PackageTooShort) {
             return TestResult::Fail("a 19-field _BIX decoded without the quirk");
         }

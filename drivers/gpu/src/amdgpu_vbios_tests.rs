@@ -273,7 +273,7 @@ fn vbios_shadow_requires_pcir_and_live_authority() -> TestResult {
         len: MAX_IMAGE as u64,
         kind: BarKind::Mmio32 { prefetchable: true },
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: model-owned memory supplies the entire mapped range.
     let bios = unsafe { shadow(mapping, &device(), &cap) }.unwrap();
     if bios.source() != Source::VramShadow || bios.bytes()[..512] != bytes {

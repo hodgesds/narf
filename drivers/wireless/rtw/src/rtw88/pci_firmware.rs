@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtw88/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Private RTL8821CE/RTL8822CE firmware-only PCI owner; Linux rtw88/pci.c/mac.c/util.c.
 //! All native rings are retained before BME. MAC TX/RX and IRQ stay closed.
@@ -11,7 +12,7 @@ use super::{
 use alloc::{boxed::Box, vec::Vec};
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 #[path = "pci_packet.rs"]
 mod packet;
@@ -178,7 +179,6 @@ impl Native {
         if device.id.vendor != 0x10ec
             || !matches!(device.id.device, 0xc821 | 0xc822 | 0xb822)
             || mmio.len < 0x170c
-            || narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain
         {
             return Err(Error::Unsupported);
         }
@@ -249,7 +249,9 @@ impl Native {
     fn allocate(&self, len: usize) -> Result<DmaBuffer, Error> {
         crate::rtw88::pci_park::invoke(&self.cap, || {
             self.command(false)?;
-            let memory = alloc_coherent_masked(len, DomainId::DRIVER_0, u64::from(u32::MAX))
+            let memory = narf_bus::dma::configure_masked(&self.device, u32::MAX.into())
+                .map_err(|_| Error::Memory)?
+                .alloc_coherent(len, DomainId::DRIVER_0)
                 .map_err(|_| Error::Memory)?;
             dma_address(&memory, len)?;
             // SAFETY: fresh exclusively owned coherent mapping covers len.

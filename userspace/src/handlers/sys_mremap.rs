@@ -347,9 +347,8 @@ fn split_refusal(
     flags: u64,
     new_addr: u64,
 ) -> Result<(), i64> {
-    let refused = |start: u64, end: u64| {
-        crate::mapped_file::split_refused(as_ref.identity(), start, end)
-    };
+    let refused =
+        |start: u64, end: u64| crate::mapped_file::split_refused(as_ref.identity(), start, end);
     if flags & MREMAP_FIXED != 0 && refused(new_addr, new_addr + new_len) {
         return Err(EINVAL);
     }
@@ -382,7 +381,14 @@ fn mremap_transaction<T>(
         as_ref.with_vma_transaction(|| {
             let moved = body()?;
             let keep_source = flags & MREMAP_DONTUNMAP != 0;
-            mremap_mbind_ranges(id, old_addr, old_len, new_len, keep_source, destination(&moved));
+            mremap_mbind_ranges(
+                id,
+                old_addr,
+                old_len,
+                new_len,
+                keep_source,
+                destination(&moved),
+            );
             Ok(moved)
         })
     };
@@ -433,149 +439,150 @@ fn mremap_core_limited(
             as_ref,
             (old_addr, old_len, new_len, flags),
             || {
-            // Keep source lookup and every mutation under one Linux-style
-            // mmap-write transaction. A CLONE_VM peer cannot replace the VMA
-            // between validation and the fixed punch.
-            let old_end = old_addr.checked_add(old_len).ok_or(EFAULT)?;
-            remap_to_map_count(as_ref)?;
-            dont_expand_refusal(as_ref, old_addr, old_len, new_len, flags)?;
-            // SAFETY: the enclosing closure holds the VMA transaction. Shared
-            // aliases and ordinary private relocation may cover a subrange. A
-            // zero old length identifies the containing shared VMA for
-            // Linux's legacy duplication mode; private DONTUNMAP still needs
-            // an exact source until its retained-source split is implemented.
-            let covering_perms =
-                unsafe { as_ref.region_perms_covering_locked(VirtAddr::new(old_addr), old_len) }
-                    .ok_or(EFAULT)?;
-            let source_perms = if old_len == 0
-                || covering_perms.contains(RegionPerms::SHARED)
-                || flags & MREMAP_DONTUNMAP == 0
-            {
-                covering_perms
-            } else {
-                // SAFETY: the enclosing closure holds the VMA transaction.
-                // An interior range of a coalesced anonymous VMA is split
-                // into its own exact VMA here, Linux's mremap shape.
-                unsafe {
-                    as_ref.carve_exact_private_region_locked(VirtAddr::new(old_addr), old_len)
+                // Keep source lookup and every mutation under one Linux-style
+                // mmap-write transaction. A CLONE_VM peer cannot replace the VMA
+                // between validation and the fixed punch.
+                let old_end = old_addr.checked_add(old_len).ok_or(EFAULT)?;
+                remap_to_map_count(as_ref)?;
+                dont_expand_refusal(as_ref, old_addr, old_len, new_len, flags)?;
+                // SAFETY: the enclosing closure holds the VMA transaction. Shared
+                // aliases and ordinary private relocation may cover a subrange. A
+                // zero old length identifies the containing shared VMA for
+                // Linux's legacy duplication mode; private DONTUNMAP still needs
+                // an exact source until its retained-source split is implemented.
+                let covering_perms = unsafe {
+                    as_ref.region_perms_covering_locked(VirtAddr::new(old_addr), old_len)
                 }
-                .map_err(mremap_memory_errno)?
-            };
-            if old_end > AddressSpace::USER_HALF_END {
-                return Err(EFAULT);
-            }
-            let source_shared = source_perms.contains(RegionPerms::SHARED);
-            if old_len == 0 && !source_shared {
-                return Err(EINVAL);
-            }
-            if source_perms.contains(RegionPerms::LOCK_EXEMPT) && !source_shared {
-                return Err(if flags & MREMAP_DONTUNMAP != 0 {
-                    EINVAL
+                .ok_or(EFAULT)?;
+                let source_perms = if old_len == 0
+                    || covering_perms.contains(RegionPerms::SHARED)
+                    || flags & MREMAP_DONTUNMAP == 0
+                {
+                    covering_perms
                 } else {
-                    EFAULT
-                });
-            }
-            if source_perms.contains(RegionPerms::STACK_SEGMENT) {
-                return Err(EFAULT);
-            }
-            split_refusal(as_ref, old_addr, old_len, new_len, flags, new_addr)?;
-            if new_addr < super::handler_sys_mmap::user_fixed_floor(as_ref) {
-                return Err(EPERM);
-            }
-            if source_shared {
-                shared_owner_managed = true;
-                if old_len != 0 && flags & MREMAP_DONTUNMAP == 0 {
+                    // SAFETY: the enclosing closure holds the VMA transaction.
+                    // An interior range of a coalesced anonymous VMA is split
+                    // into its own exact VMA here, Linux's mremap shape.
+                    unsafe {
+                        as_ref.carve_exact_private_region_locked(VirtAddr::new(old_addr), old_len)
+                    }
+                    .map_err(mremap_memory_errno)?
+                };
+                if old_end > AddressSpace::USER_HALF_END {
+                    return Err(EFAULT);
+                }
+                let source_shared = source_perms.contains(RegionPerms::SHARED);
+                if old_len == 0 && !source_shared {
+                    return Err(EINVAL);
+                }
+                if source_perms.contains(RegionPerms::LOCK_EXEMPT) && !source_shared {
+                    return Err(if flags & MREMAP_DONTUNMAP != 0 {
+                        EINVAL
+                    } else {
+                        EFAULT
+                    });
+                }
+                if source_perms.contains(RegionPerms::STACK_SEGMENT) {
+                    return Err(EFAULT);
+                }
+                split_refusal(as_ref, old_addr, old_len, new_len, flags, new_addr)?;
+                if new_addr < super::handler_sys_mmap::user_fixed_floor(as_ref) {
+                    return Err(EPERM);
+                }
+                if source_shared {
+                    shared_owner_managed = true;
+                    if old_len != 0 && flags & MREMAP_DONTUNMAP == 0 {
+                        let result = narf_memory::with_address_space_shared_mapping_transaction(
+                            as_ref.identity(),
+                            || {
+                                // SAFETY: SysV -> VMA -> shared transactions are held;
+                                // the helper prepares file/SysV owner transfer before
+                                // invoking the destructive fixed memory operation.
+                                unsafe {
+                                    publish_shared_mremap_relocation_locked(
+                                        as_ref, old_addr, old_len, new_addr, new_len, true, limits,
+                                    )
+                                }
+                            },
+                        );
+                        return result.map_err(|failure| mremap_memory_errno(failure.error));
+                    }
+                    let mode = if old_len == 0 {
+                        narf_memory::SharedMremapMode::Duplicate
+                    } else {
+                        narf_memory::SharedMremapMode::DontUnmap
+                    };
+                    let alias_len = if old_len == 0 { new_len } else { old_len };
                     let result = narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
-                            // SAFETY: SysV -> VMA -> shared transactions are held;
-                            // the helper prepares file/SysV owner transfer before
-                            // invoking the destructive fixed memory operation.
+                            // SAFETY: SysV -> VMA -> shared-owner lock order is held;
+                            // the helper adds file-owner preparation before memory.
                             unsafe {
-                                publish_shared_mremap_relocation_locked(
-                                    as_ref, old_addr, old_len, new_addr, new_len, true, limits,
+                                publish_shared_mremap_alias_locked(
+                                    as_ref, old_addr, alias_len, new_addr, mode, true, limits,
                                 )
                             }
                         },
                     );
                     return result.map_err(|failure| mremap_memory_errno(failure.error));
                 }
-                let mode = if old_len == 0 {
-                    narf_memory::SharedMremapMode::Duplicate
-                } else {
-                    narf_memory::SharedMremapMode::DontUnmap
-                };
-                let alias_len = if old_len == 0 { new_len } else { old_len };
-                let result = narf_memory::with_address_space_shared_mapping_transaction(
-                    as_ref.identity(),
-                    || {
-                        // SAFETY: SysV -> VMA -> shared-owner lock order is held;
-                        // the helper adds file-owner preparation before memory.
-                        unsafe {
-                            publish_shared_mremap_alias_locked(
-                                as_ref, old_addr, alias_len, new_addr, mode, true, limits,
-                            )
-                        }
-                    },
-                );
-                return result.map_err(|failure| mremap_memory_errno(failure.error));
-            }
-            // SAFETY: the VMA transaction keeps target classification stable
-            // through the relocation.
-            let shared = unsafe {
-                as_ref.fixed_relocation_needs_shared_transaction_locked(
-                    VirtAddr::new(new_addr),
-                    new_len,
-                )
-            }
-            .map_err(|_| EINVAL)?;
-            let relocate = || {
-                crate::mapped_file::publish_current_fixed_remap(new_addr, new_len, || {
-                    // SAFETY: VMA -> shared-owner -> file-owner transactions
-                    // are held; the address space and its root remain live.
-                    if flags & MREMAP_DONTUNMAP != 0 {
-                        // SAFETY: the same VMA/shared-owner/root contract as
-                        // the ordinary fixed relocation is held.
-                        unsafe {
-                            as_ref.dontunmap_region_fixed_locked_limited(
-                                VirtAddr::new(old_addr),
-                                old_len,
-                                VirtAddr::new(new_addr),
-                                limits,
-                                shared,
-                            )
-                        }
-                        .map(|()| None)
-                    } else {
-                        // SAFETY: VMA -> shared-owner -> file-owner
-                        // transactions are held; the root remains live.
-                        unsafe {
-                            as_ref.relocate_region_fixed_locked_limited(
-                                VirtAddr::new(old_addr),
-                                old_len,
-                                VirtAddr::new(new_addr),
-                                new_len,
-                                limits,
-                                shared,
-                            )
-                        }
-                    }
-                })
-            };
-            let result = if shared {
-                narf_memory::with_address_space_shared_mapping_transaction(
-                    as_ref.identity(),
-                    relocate,
-                )
-            } else {
-                relocate()
-            };
-            result.map_err(|failure| {
-                if failure.target_punched {
-                    shm_record_fixed_punch(as_key, new_addr, new_addr + new_len, lpid);
+                // SAFETY: the VMA transaction keeps target classification stable
+                // through the relocation.
+                let shared = unsafe {
+                    as_ref.fixed_relocation_needs_shared_transaction_locked(
+                        VirtAddr::new(new_addr),
+                        new_len,
+                    )
                 }
-                mremap_memory_errno(failure.error)
-            })
+                .map_err(|_| EINVAL)?;
+                let relocate = || {
+                    crate::mapped_file::publish_current_fixed_remap(new_addr, new_len, || {
+                        // SAFETY: VMA -> shared-owner -> file-owner transactions
+                        // are held; the address space and its root remain live.
+                        if flags & MREMAP_DONTUNMAP != 0 {
+                            // SAFETY: the same VMA/shared-owner/root contract as
+                            // the ordinary fixed relocation is held.
+                            unsafe {
+                                as_ref.dontunmap_region_fixed_locked_limited(
+                                    VirtAddr::new(old_addr),
+                                    old_len,
+                                    VirtAddr::new(new_addr),
+                                    limits,
+                                    shared,
+                                )
+                            }
+                            .map(|()| None)
+                        } else {
+                            // SAFETY: VMA -> shared-owner -> file-owner
+                            // transactions are held; the root remains live.
+                            unsafe {
+                                as_ref.relocate_region_fixed_locked_limited(
+                                    VirtAddr::new(old_addr),
+                                    old_len,
+                                    VirtAddr::new(new_addr),
+                                    new_len,
+                                    limits,
+                                    shared,
+                                )
+                            }
+                        }
+                    })
+                };
+                let result = if shared {
+                    narf_memory::with_address_space_shared_mapping_transaction(
+                        as_ref.identity(),
+                        relocate,
+                    )
+                } else {
+                    relocate()
+                };
+                result.map_err(|failure| {
+                    if failure.target_punched {
+                        shm_record_fixed_punch(as_key, new_addr, new_addr + new_len, lpid);
+                    }
+                    mremap_memory_errno(failure.error)
+                })
             },
             |_| new_addr,
         );
@@ -610,183 +617,220 @@ fn mremap_core_limited(
         as_ref,
         (old_addr, old_len, new_len, flags),
         || {
-        // NARF's region table is the VMA authority. Keep source validation and
-        // every accepted operation atomic with CLONE_VM peers.
-        let old_end = old_addr.checked_add(old_len).ok_or(EFAULT)?;
-        if flags & MREMAP_DONTUNMAP != 0 {
-            remap_to_map_count(as_ref)?;
-        }
-        dont_expand_refusal(as_ref, old_addr, old_len, new_len, flags)?;
-        // SAFETY: the enclosing closure holds the VMA transaction. Shared
-        // aliases and ordinary private remaps may cover a subrange, while
-        // old_len==0 identifies the VMA at old_addr.
-        let covering_perms =
-            unsafe { as_ref.region_perms_covering_locked(VirtAddr::new(old_addr), old_len) }
-                .ok_or(EFAULT)?;
-        if old_end > AddressSpace::USER_HALF_END {
-            return Err(EFAULT);
-        }
-        let source_shared = covering_perms.contains(RegionPerms::SHARED);
-        if old_len == 0 && !source_shared {
-            return Err(EINVAL);
-        }
-        let source_perms = if old_len == 0 || source_shared || flags & MREMAP_DONTUNMAP == 0 {
-            covering_perms
-        } else {
-            // SAFETY: the enclosing closure holds the VMA transaction. An
-            // interior range of a coalesced anonymous VMA is split into its
-            // own exact VMA here, Linux's mremap shape.
-            unsafe { as_ref.carve_exact_private_region_locked(VirtAddr::new(old_addr), old_len) }
-                .map_err(mremap_memory_errno)?
-        };
-        if source_perms.contains(RegionPerms::LOCK_EXEMPT) && !source_shared {
-            return Err(if flags & MREMAP_DONTUNMAP != 0 {
-                EINVAL
+            // NARF's region table is the VMA authority. Keep source validation and
+            // every accepted operation atomic with CLONE_VM peers.
+            let old_end = old_addr.checked_add(old_len).ok_or(EFAULT)?;
+            if flags & MREMAP_DONTUNMAP != 0 {
+                remap_to_map_count(as_ref)?;
+            }
+            dont_expand_refusal(as_ref, old_addr, old_len, new_len, flags)?;
+            // SAFETY: the enclosing closure holds the VMA transaction. Shared
+            // aliases and ordinary private remaps may cover a subrange, while
+            // old_len==0 identifies the VMA at old_addr.
+            let covering_perms =
+                unsafe { as_ref.region_perms_covering_locked(VirtAddr::new(old_addr), old_len) }
+                    .ok_or(EFAULT)?;
+            if old_end > AddressSpace::USER_HALF_END {
+                return Err(EFAULT);
+            }
+            let source_shared = covering_perms.contains(RegionPerms::SHARED);
+            if old_len == 0 && !source_shared {
+                return Err(EINVAL);
+            }
+            let source_perms = if old_len == 0 || source_shared || flags & MREMAP_DONTUNMAP == 0 {
+                covering_perms
             } else {
-                EFAULT
-            });
-        }
-        if source_perms.contains(RegionPerms::STACK_SEGMENT) {
-            return Err(EFAULT);
-        }
-        split_refusal(as_ref, old_addr, old_len, new_len, flags, 0)?;
-        if source_shared {
-            if old_len != 0 && flags & MREMAP_DONTUNMAP == 0 {
-                if new_len == old_len {
-                    return Ok((old_addr, None));
+                // SAFETY: the enclosing closure holds the VMA transaction. An
+                // interior range of a coalesced anonymous VMA is split into its
+                // own exact VMA here, Linux's mremap shape.
+                unsafe {
+                    as_ref.carve_exact_private_region_locked(VirtAddr::new(old_addr), old_len)
                 }
-                if new_len < old_len {
-                    let tail = old_addr + new_len;
-                    let shm_plan = {
-                        // SAFETY: the per-AS SysV mapping transaction and VMA
-                        // transaction are held through plan consumption.
-                        unsafe {
-                            shm_prepare_mremap_punch_locked(as_key, tail, old_len - new_len, lpid)
+                .map_err(mremap_memory_errno)?
+            };
+            if source_perms.contains(RegionPerms::LOCK_EXEMPT) && !source_shared {
+                return Err(if flags & MREMAP_DONTUNMAP != 0 {
+                    EINVAL
+                } else {
+                    EFAULT
+                });
+            }
+            if source_perms.contains(RegionPerms::STACK_SEGMENT) {
+                return Err(EFAULT);
+            }
+            split_refusal(as_ref, old_addr, old_len, new_len, flags, 0)?;
+            if source_shared {
+                if old_len != 0 && flags & MREMAP_DONTUNMAP == 0 {
+                    if new_len == old_len {
+                        return Ok((old_addr, None));
+                    }
+                    if new_len < old_len {
+                        let tail = old_addr + new_len;
+                        let shm_plan = {
+                            // SAFETY: the per-AS SysV mapping transaction and VMA
+                            // transaction are held through plan consumption.
+                            unsafe {
+                                shm_prepare_mremap_punch_locked(
+                                    as_key,
+                                    tail,
+                                    old_len - new_len,
+                                    lpid,
+                                )
+                            }
+                            .map_err(|error| mremap_memory_errno(shm_mremap_prepare_error(error)))?
+                        };
+                        let result = narf_memory::with_address_space_shared_mapping_transaction(
+                            as_ref.identity(),
+                            || {
+                                crate::mapped_file::publish_current_punch(
+                                    as_ref.identity(),
+                                    tail,
+                                    old_len - new_len,
+                                    || {
+                                        // SAFETY: VMA and shared-owner transactions
+                                        // are held, and file/SysV punches were prepared.
+                                        unsafe {
+                                            as_ref.punch_fixed_locked_for_syscall_with_shared(
+                                                VirtAddr::new(tail),
+                                                old_len - new_len,
+                                                true,
+                                            )
+                                        }
+                                    },
+                                )
+                            },
+                        );
+                        if result.is_ok() {
+                            shm_plan.commit_punch();
                         }
-                        .map_err(|error| mremap_memory_errno(shm_mremap_prepare_error(error)))?
-                    };
-                    let result = narf_memory::with_address_space_shared_mapping_transaction(
+                        result.map_err(mremap_memory_errno)?;
+                        return Ok((old_addr, None));
+                    }
+
+                    if source_perms.contains(RegionPerms::LOCK_EXEMPT)
+                        && !source_perms.contains(RegionPerms::FILE_DEMAND)
+                    {
+                        return Err(EFAULT);
+                    }
+                    let in_place = narf_memory::with_address_space_shared_mapping_transaction(
                         as_ref.identity(),
                         || {
-                            crate::mapped_file::publish_current_punch(
-                                as_ref.identity(),
-                                tail,
-                                old_len - new_len,
+                            crate::mapped_file::publish_current_owner_resize(
+                                old_addr,
+                                old_len,
+                                new_len,
                                 || {
-                                    // SAFETY: VMA and shared-owner transactions
-                                    // are held, and file/SysV punches were prepared.
+                                    // SAFETY: source validation and VMA/shared/file
+                                    // owner transactions remain held through growth.
                                     unsafe {
-                                        as_ref.punch_fixed_locked_for_syscall_with_shared(
-                                            VirtAddr::new(tail),
-                                            old_len - new_len,
-                                            true,
+                                        as_ref.grow_region_locked_limited(
+                                            VirtAddr::new(old_addr),
+                                            old_len,
+                                            new_len,
+                                            limits,
                                         )
                                     }
                                 },
                             )
                         },
                     );
-                    if result.is_ok() {
-                        shm_plan.commit_punch();
+                    match in_place {
+                        Ok(eager) => return Ok((old_addr, eager)),
+                        Err(narf_memory::AddressSpaceError::LockLimit) => return Err(EAGAIN),
+                        Err(narf_memory::AddressSpaceError::MappingLimit)
+                        | Err(narf_memory::AddressSpaceError::AllocationFailed) => {
+                            return Err(ENOMEM);
+                        }
+                        Err(narf_memory::AddressSpaceError::Overlap)
+                        | Err(narf_memory::AddressSpaceError::OutOfRange)
+                        | Err(narf_memory::AddressSpaceError::Unmapped) => {}
+                        Err(error) => return Err(mremap_memory_errno(error)),
                     }
-                    result.map_err(mremap_memory_errno)?;
-                    return Ok((old_addr, None));
-                }
-
-                if source_perms.contains(RegionPerms::LOCK_EXEMPT)
-                    && !source_perms.contains(RegionPerms::FILE_DEMAND)
-                {
-                    return Err(EFAULT);
-                }
-                let in_place = narf_memory::with_address_space_shared_mapping_transaction(
-                    as_ref.identity(),
-                    || {
-                        crate::mapped_file::publish_current_owner_resize(
-                            old_addr,
-                            old_len,
-                            new_len,
-                            || {
-                                // SAFETY: source validation and VMA/shared/file
-                                // owner transactions remain held through growth.
-                                unsafe {
-                                    as_ref.grow_region_locked_limited(
-                                        VirtAddr::new(old_addr),
-                                        old_len,
-                                        new_len,
-                                        limits,
-                                    )
-                                }
-                            },
-                        )
-                    },
-                );
-                match in_place {
-                    Ok(eager) => return Ok((old_addr, eager)),
-                    Err(narf_memory::AddressSpaceError::LockLimit) => return Err(EAGAIN),
-                    Err(narf_memory::AddressSpaceError::MappingLimit)
-                    | Err(narf_memory::AddressSpaceError::AllocationFailed) => {
+                    if flags & MREMAP_MAYMOVE == 0 {
                         return Err(ENOMEM);
                     }
-                    Err(narf_memory::AddressSpaceError::Overlap)
-                    | Err(narf_memory::AddressSpaceError::OutOfRange)
-                    | Err(narf_memory::AddressSpaceError::Unmapped) => {}
-                    Err(error) => return Err(mremap_memory_errno(error)),
+                    move_map_count(as_ref)?;
+                    // SAFETY: the VMA transaction stabilizes this candidate until
+                    // the shared relocation below either commits or rolls back.
+                    let destination = unsafe { as_ref.mmap_cursor_candidate_locked(new_len) }
+                        .map_err(mremap_memory_errno)?
+                        .as_u64();
+                    let result = narf_memory::with_address_space_shared_mapping_transaction(
+                        as_ref.identity(),
+                        || {
+                            // SAFETY: SysV/VMA/shared transactions remain held and the
+                            // helper prepares all external owners before memory.
+                            unsafe {
+                                publish_shared_mremap_relocation_locked(
+                                    as_ref,
+                                    old_addr,
+                                    old_len,
+                                    destination,
+                                    new_len,
+                                    false,
+                                    limits,
+                                )
+                            }
+                        },
+                    );
+                    return result
+                        .map(|eager| (destination, eager))
+                        .map_err(|failure| mremap_memory_errno(failure.error));
                 }
-                if flags & MREMAP_MAYMOVE == 0 {
+                if old_len == 0 && flags & MREMAP_MAYMOVE == 0 {
                     return Err(ENOMEM);
                 }
                 move_map_count(as_ref)?;
-                // SAFETY: the VMA transaction stabilizes this candidate until
-                // the shared relocation below either commits or rolls back.
-                let destination = unsafe { as_ref.mmap_cursor_candidate_locked(new_len) }
-                    .map_err(mremap_memory_errno)?
-                    .as_u64();
+                let mode = if old_len == 0 {
+                    narf_memory::SharedMremapMode::Duplicate
+                } else {
+                    narf_memory::SharedMremapMode::DontUnmap
+                };
+                let alias_len = if old_len == 0 { new_len } else { old_len };
+                let preferred = if mode == narf_memory::SharedMremapMode::DontUnmap
+                    && new_addr >= super::handler_sys_mmap::user_fixed_floor(as_ref)
+                {
+                    Some(new_addr)
+                } else {
+                    None
+                };
                 let result = narf_memory::with_address_space_shared_mapping_transaction(
                     as_ref.identity(),
                     || {
-                        // SAFETY: SysV/VMA/shared transactions remain held and the
-                        // helper prepares all external owners before memory.
-                        unsafe {
-                            publish_shared_mremap_relocation_locked(
-                                as_ref,
-                                old_addr,
-                                old_len,
-                                destination,
-                                new_len,
-                                false,
-                                limits,
-                            )
+                        if let Some(destination) = preferred {
+                            // SAFETY: SysV/VMA/shared transactions and the live root
+                            // are held continuously through prepared metadata commit.
+                            let attempted = unsafe {
+                                publish_shared_mremap_alias_locked(
+                                    as_ref,
+                                    old_addr,
+                                    alias_len,
+                                    destination,
+                                    mode,
+                                    false,
+                                    limits,
+                                )
+                            };
+                            match attempted {
+                                Ok(eager) => return Ok((destination, eager)),
+                                Err(failure)
+                                    if !failure.target_punched
+                                        && failure.error
+                                            == narf_memory::AddressSpaceError::Overlap => {}
+                                Err(failure) => return Err(failure),
+                            }
                         }
-                    },
-                );
-                return result
-                    .map(|eager| (destination, eager))
-                    .map_err(|failure| mremap_memory_errno(failure.error));
-            }
-            if old_len == 0 && flags & MREMAP_MAYMOVE == 0 {
-                return Err(ENOMEM);
-            }
-            move_map_count(as_ref)?;
-            let mode = if old_len == 0 {
-                narf_memory::SharedMremapMode::Duplicate
-            } else {
-                narf_memory::SharedMremapMode::DontUnmap
-            };
-            let alias_len = if old_len == 0 { new_len } else { old_len };
-            let preferred = if mode == narf_memory::SharedMremapMode::DontUnmap
-                && new_addr >= super::handler_sys_mmap::user_fixed_floor(as_ref)
-            {
-                Some(new_addr)
-            } else {
-                None
-            };
-            let result = narf_memory::with_address_space_shared_mapping_transaction(
-                as_ref.identity(),
-                || {
-                    if let Some(destination) = preferred {
-                        // SAFETY: SysV/VMA/shared transactions and the live root
-                        // are held continuously through prepared metadata commit.
-                        let attempted = unsafe {
+                        // SAFETY: the VMA transaction makes this candidate stable and
+                        // successful alias publication advances the cursor itself.
+                        let destination = unsafe { as_ref.mmap_cursor_candidate_locked(alias_len) }
+                            .map_err(|error| narf_memory::FixedRelocationError {
+                                error,
+                                target_punched: false,
+                                source_shrunk: false,
+                            })?
+                            .as_u64();
+                        // SAFETY: same transaction/live-root contract as above.
+                        let eager = unsafe {
                             publish_shared_mremap_alias_locked(
                                 as_ref,
                                 old_addr,
@@ -796,138 +840,110 @@ fn mremap_core_limited(
                                 false,
                                 limits,
                             )
-                        };
-                        match attempted {
-                            Ok(eager) => return Ok((destination, eager)),
-                            Err(failure)
-                                if !failure.target_punched
-                                    && failure.error == narf_memory::AddressSpaceError::Overlap => {
-                            }
-                            Err(failure) => return Err(failure),
+                        }?;
+                        Ok((destination, eager))
+                    },
+                );
+                return result.map_err(|failure| mremap_memory_errno(failure.error));
+            }
+            if flags & MREMAP_DONTUNMAP != 0 {
+                let hint = if new_addr < AddressSpace::USER_FIXED_FLOOR {
+                    None
+                } else {
+                    Some(VirtAddr::new(new_addr))
+                };
+                // SAFETY: the VMA transaction and live address space remain held;
+                // the memory operation validates source/destination topology and
+                // advances the mmap cursor only after successful publication.
+                let destination = unsafe {
+                    as_ref.dontunmap_region_hint_locked_limited(
+                        VirtAddr::new(old_addr),
+                        old_len,
+                        hint,
+                        limits,
+                    )
+                }
+                .map_err(|error| match error {
+                    narf_memory::AddressSpaceError::MappingLimit
+                    | narf_memory::AddressSpaceError::AllocationFailed
+                    | narf_memory::AddressSpaceError::OutOfRange
+                    | narf_memory::AddressSpaceError::Overlap => ENOMEM,
+                    narf_memory::AddressSpaceError::Unmapped => EFAULT,
+                    _ => EINVAL,
+                })?
+                .as_u64();
+                return Ok((destination, None));
+            }
+            if new_len == old_len {
+                return Ok((old_addr, None));
+            }
+            if new_len < old_len {
+                let tail = old_addr + new_len;
+                crate::mapped_file::publish_current_punch(
+                    as_ref.identity(),
+                    tail,
+                    old_len - new_len,
+                    || {
+                        // SAFETY: the enclosing closure holds the VMA transaction.
+                        unsafe {
+                            as_ref.punch_fixed_locked_for_syscall(
+                                VirtAddr::new(tail),
+                                old_len - new_len,
+                            )
                         }
-                    }
-                    // SAFETY: the VMA transaction makes this candidate stable and
-                    // successful alias publication advances the cursor itself.
-                    let destination = unsafe { as_ref.mmap_cursor_candidate_locked(alias_len) }
-                        .map_err(|error| narf_memory::FixedRelocationError {
-                            error,
-                            target_punched: false,
-                            source_shrunk: false,
-                        })?
-                        .as_u64();
-                    // SAFETY: same transaction/live-root contract as above.
-                    let eager = unsafe {
-                        publish_shared_mremap_alias_locked(
-                            as_ref,
-                            old_addr,
-                            alias_len,
-                            destination,
-                            mode,
-                            false,
-                            limits,
-                        )
-                    }?;
-                    Ok((destination, eager))
-                },
-            );
-            return result.map_err(|failure| mremap_memory_errno(failure.error));
-        }
-        if flags & MREMAP_DONTUNMAP != 0 {
-            let hint = if new_addr < AddressSpace::USER_FIXED_FLOOR {
-                None
-            } else {
-                Some(VirtAddr::new(new_addr))
-            };
-            // SAFETY: the VMA transaction and live address space remain held;
-            // the memory operation validates source/destination topology and
-            // advances the mmap cursor only after successful publication.
-            let destination = unsafe {
-                as_ref.dontunmap_region_hint_locked_limited(
+                    },
+                )
+                .map_err(|error| match error {
+                    // A subrange with more of its mapping past it: the shrink
+                    // leaves a hole in the middle.
+                    narf_memory::AddressSpaceError::MappingLimit => ENOMEM,
+                    _ => EFAULT,
+                })?;
+                return Ok((old_addr, None));
+            }
+            // SAFETY: the VMA transaction is held and `old_len` was validated
+            // against the exact source mapping above.
+            match unsafe {
+                as_ref.grow_region_locked_limited(VirtAddr::new(old_addr), old_len, new_len, limits)
+            } {
+                Ok(eager_range) => return Ok((old_addr, eager_range)),
+                Err(narf_memory::AddressSpaceError::LockLimit) => return Err(EAGAIN),
+                Err(narf_memory::AddressSpaceError::MappingLimit)
+                | Err(narf_memory::AddressSpaceError::AllocationFailed) => return Err(ENOMEM),
+                Err(narf_memory::AddressSpaceError::Overlap)
+                | Err(narf_memory::AddressSpaceError::OutOfRange)
+                | Err(narf_memory::AddressSpaceError::Unmapped) => {}
+                Err(_) => return Err(ENOMEM),
+            }
+            if flags & MREMAP_MAYMOVE == 0 {
+                return Err(ENOMEM);
+            }
+            move_map_count(as_ref)?;
+
+            // Linux routes a movable remap through the ordinary unmapped-area
+            // search. The VMA transaction keeps the selected first-fit hole stable
+            // until relocation publishes it, without consuming address space on a
+            // later allocation or limit failure.
+            // SAFETY: the enclosing closure holds the VMA transaction.
+            let destination = unsafe { as_ref.mmap_unmapped_candidate_locked(new_len, 4096) }
+                .map_err(|_| ENOMEM)?
+                .as_u64();
+            // SAFETY: the selected destination is a disjoint page-aligned user
+            // range; source validation and relocation share the VMA transaction.
+            let eager_range = unsafe {
+                as_ref.relocate_region_locked_limited(
                     VirtAddr::new(old_addr),
                     old_len,
-                    hint,
+                    VirtAddr::new(destination),
+                    new_len,
                     limits,
                 )
             }
             .map_err(|error| match error {
-                narf_memory::AddressSpaceError::MappingLimit
-                | narf_memory::AddressSpaceError::AllocationFailed
-                | narf_memory::AddressSpaceError::OutOfRange
-                | narf_memory::AddressSpaceError::Overlap => ENOMEM,
-                narf_memory::AddressSpaceError::Unmapped => EFAULT,
-                _ => EINVAL,
-            })?
-            .as_u64();
-            return Ok((destination, None));
-        }
-        if new_len == old_len {
-            return Ok((old_addr, None));
-        }
-        if new_len < old_len {
-            let tail = old_addr + new_len;
-            crate::mapped_file::publish_current_punch(
-                as_ref.identity(),
-                tail,
-                old_len - new_len,
-                || {
-                    // SAFETY: the enclosing closure holds the VMA transaction.
-                    unsafe {
-                        as_ref
-                            .punch_fixed_locked_for_syscall(VirtAddr::new(tail), old_len - new_len)
-                    }
-                },
-            )
-            .map_err(|error| match error {
-                // A subrange with more of its mapping past it: the shrink
-                // leaves a hole in the middle.
-                narf_memory::AddressSpaceError::MappingLimit => ENOMEM,
-                _ => EFAULT,
+                narf_memory::AddressSpaceError::LockLimit => EAGAIN,
+                _ => ENOMEM,
             })?;
-            return Ok((old_addr, None));
-        }
-        // SAFETY: the VMA transaction is held and `old_len` was validated
-        // against the exact source mapping above.
-        match unsafe {
-            as_ref.grow_region_locked_limited(VirtAddr::new(old_addr), old_len, new_len, limits)
-        } {
-            Ok(eager_range) => return Ok((old_addr, eager_range)),
-            Err(narf_memory::AddressSpaceError::LockLimit) => return Err(EAGAIN),
-            Err(narf_memory::AddressSpaceError::MappingLimit)
-            | Err(narf_memory::AddressSpaceError::AllocationFailed) => return Err(ENOMEM),
-            Err(narf_memory::AddressSpaceError::Overlap)
-            | Err(narf_memory::AddressSpaceError::OutOfRange)
-            | Err(narf_memory::AddressSpaceError::Unmapped) => {}
-            Err(_) => return Err(ENOMEM),
-        }
-        if flags & MREMAP_MAYMOVE == 0 {
-            return Err(ENOMEM);
-        }
-        move_map_count(as_ref)?;
-
-        // Linux routes a movable remap through the ordinary unmapped-area
-        // search. The VMA transaction keeps the selected first-fit hole stable
-        // until relocation publishes it, without consuming address space on a
-        // later allocation or limit failure.
-        // SAFETY: the enclosing closure holds the VMA transaction.
-        let destination = unsafe { as_ref.mmap_unmapped_candidate_locked(new_len, 4096) }
-            .map_err(|_| ENOMEM)?
-            .as_u64();
-        // SAFETY: the selected destination is a disjoint page-aligned user
-        // range; source validation and relocation share the VMA transaction.
-        let eager_range = unsafe {
-            as_ref.relocate_region_locked_limited(
-                VirtAddr::new(old_addr),
-                old_len,
-                VirtAddr::new(destination),
-                new_len,
-                limits,
-            )
-        }
-        .map_err(|error| match error {
-            narf_memory::AddressSpaceError::LockLimit => EAGAIN,
-            _ => ENOMEM,
-        })?;
-        Ok((destination, eager_range))
+            Ok((destination, eager_range))
         },
         |&(destination, _)| destination,
     )?;
@@ -946,15 +962,14 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
     // lock. In particular, an unaligned source, invalid flags, or bad length
     // combination reports -EINVAL rather than reaching the sealed-range check
     // (-EPERM) or address space checks.
-    let (old_len, _) = match check_mremap_params(
-        args.arg0, args.arg1, args.arg2, args.arg3, args.arg4,
-    ) {
-        Ok(lens) => lens,
-        Err(errno) => {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    };
+    let (old_len, _) =
+        match check_mremap_params(args.arg0, args.arg1, args.arg2, args.arg3, args.arg4) {
+            Ok(lens) => lens,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
     let as_ref = match current_address_space() {
         Some(a) => a,
         None => {
@@ -1051,11 +1066,8 @@ mod tests {
         let moved = aspace.lookup(VirtAddr::new(DESTINATION));
         if !head.is_some_and(|region| region.len == 2 * 4096 && region.phys == expected_head)
             || hole.is_some()
-            || !tail
-                .is_some_and(|region| region.len == 2 * 4096 && region.phys == expected_tail)
-            || !moved.is_some_and(|region| {
-                region.len == 2 * 4096 && region.phys == expected_moved
-            })
+            || !tail.is_some_and(|region| region.len == 2 * 4096 && region.phys == expected_tail)
+            || !moved.is_some_and(|region| region.len == 2 * 4096 && region.phys == expected_moved)
         {
             return TestResult::Fail("contained move lost source neighbours or backing offsets");
         }

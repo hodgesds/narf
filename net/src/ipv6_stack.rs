@@ -28,10 +28,11 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbDeque;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{device_in, Key};
@@ -162,10 +163,10 @@ struct FragBuf {
 /// One network namespace's reassemblies (`net->ipv6.fqdir`).
 #[derive(Debug, Default)]
 struct Frags6 {
-    queues: BTreeMap<FragKey, FragBuf>,
+    queues: TcbMap<FragKey, FragBuf>,
     /// The reassemblies in the order they started, which is the order they
     /// time out in.
-    by_age: BTreeMap<u64, FragKey>,
+    by_age: TcbMap<u64, FragKey>,
     next_age: u64,
     /// Memory in use (`fqdir->mem`).
     mem: usize,
@@ -227,7 +228,7 @@ pub struct ExpiredReassembly {
 }
 
 /// Each network namespace's reassemblies.
-static FRAGS: IrqSafeSpinLock<BTreeMap<u64, Frags6>> = IrqSafeSpinLock::new(BTreeMap::new());
+static FRAGS: IrqSafeSpinLock<TcbMap<u64, Frags6>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `net->ipv6.fqdir->high_thresh` (IPV6_FRAG_HIGH_THRESH): a namespace whose
 /// reassemblies use more memory than this takes no further fragment until
@@ -411,7 +412,7 @@ pub(crate) fn process_fragment_in(
         if frags.mem > IPV6_FRAG_HIGH_THRESH {
             None
         } else {
-            if let alloc::collections::btree_map::Entry::Vacant(slot) = frags.queues.entry(key) {
+            if let crate::tcb_map::Entry::Vacant(slot) = frags.queues.entry(key) {
                 let deadline_ns = narf_scheduler::narf_time::monotonic_ns()
                     .saturating_add(FRAG_REASSEMBLY_TIMEOUT_NS);
                 started = Some(deadline_ns);
@@ -1866,7 +1867,7 @@ fn icmp6_path_mtu(
 /// and the word after the checksum (an echo's identifier and sequence number).
 type LargeIcmp6 = (u64, [u8; 16], [u8; 2], [u8; 4]);
 
-static LARGE_ICMP6: IrqSafeSpinLock<VecDeque<LargeIcmp6>> = IrqSafeSpinLock::new(VecDeque::new());
+static LARGE_ICMP6: IrqSafeSpinLock<TcbDeque<LargeIcmp6>> = IrqSafeSpinLock::new(TcbDeque::new());
 
 /// How many of them are remembered.
 const MAX_LARGE_ICMP6: usize = 64;
@@ -2090,10 +2091,10 @@ pub fn send_ns_in(
     src_ip: [u8; 16],
     target: [u8; 16],
 ) -> Result<(), Icmp6SendError> {
-    let iface =
-        crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
+    let mac =
+        crate::iface::mac_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
     let dst_ip = crate::ipv6::addrs::solicited_node_multicast(&target);
-    let body = build_ns_packet(src_ip, dst_ip, target, iface.mac);
+    let body = build_ns_packet(src_ip, dst_ip, target, mac);
     send_icmp6_in(
         net_ns_id,
         iface_name,
@@ -2123,9 +2124,9 @@ pub fn send_unsolicited_na_for_in(
     iface_name: &str,
     target: [u8; 16],
 ) -> Result<(), Icmp6SendError> {
-    let iface =
-        crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
-    let body = ndp::own_unsolicited_na(net_ns_id, iface_name, target, iface.mac);
+    let mac =
+        crate::iface::mac_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
+    let body = ndp::own_unsolicited_na(net_ns_id, iface_name, target, mac);
     send_icmp6_in(
         net_ns_id,
         iface_name,
@@ -2897,7 +2898,9 @@ fn handle_udp6(
     err_ctx: Icmp6ErrorCtx<'_>,
 ) -> bool {
     const UDP_HDR_LEN: usize = 8;
+    let counters = mib::of(net_ns_id, iface);
     if datagram.len() < UDP_HDR_LEN {
+        counters.udp(Udp6::InErrors);
         return true;
     }
     let length = u16::from_be_bytes([datagram[4], datagram[5]]) as usize;
@@ -2905,13 +2908,13 @@ fn handle_udp6(
     // option. That extension is not accepted by this stack yet, so zero and
     // ordinary malformed lengths are silently discarded.
     if length < UDP_HDR_LEN || length > datagram.len() {
+        counters.udp(Udp6::InErrors);
         return true;
     }
     let datagram = &datagram[..length];
     // Unlike IPv4, a zero UDP checksum is forbidden for IPv6 (RFC 8200 §8.1).
     // `udp6_csum_init`: `CHECKSUM_UNNECESSARY` skips the verification, not
     // the zero-checksum refusal (`udp6_csum_zero_error` runs first).
-    let counters = mib::of(net_ns_id, iface);
     if datagram[6..8] == [0, 0]
         || (!err_ctx.csum_unnecessary
             && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_UDP, datagram) != 0)
@@ -2939,6 +2942,9 @@ fn handle_udp6(
     );
     counters.udp(if delivered {
         Udp6::InDatagrams
+    } else if dst_ip[0] == 0xff {
+        // `__udp6_lib_mcast_deliver`.
+        Udp6::IgnoredMulti
     } else {
         Udp6::NoPorts
     });

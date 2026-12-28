@@ -52,7 +52,7 @@ fn navi48_firmware_selection_and_complete_set() -> TestResult {
             return TestResult::Fail("missing mandatory Navi48 image accepted");
         }
     }
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     if !matches!(
         Firmware::open(&gpu(), &cap, MesMode::Unified),

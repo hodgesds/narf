@@ -903,7 +903,8 @@ fn smoke_media_gt_shared_ggtt_invalidates_media_guc_tlb_only_while_registered() 
     };
     store(MEDIA_INV, SENTINEL);
     store(GT0_INV, SENTINEL);
-    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let arena = SharedArena::new(GgttArena::for_gt(bar, cap, MTL));
     let mut alloc = arena.clone();
     let policy = crate::intel_gpu_gt_hw::CachePolicy {
@@ -1065,7 +1066,8 @@ fn smoke_media_gt_default_off_gate_and_absent_option_leave_gt0_unchanged() -> Te
     }
     let arena = SharedArena::new(GgttArena::for_gt(
         bar,
-        Cap::<narf_bus::BusDeviceCap, Write>::bootstrap(),
+        Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         MTL,
     ));
     let mut alloc = arena.clone();
@@ -1133,7 +1135,8 @@ fn smoke_media_gt_shared_ggtt_ct_mode_after_submission_enable() -> TestResult {
     };
     store(MEDIA_INV, SENTINEL);
     store(GT0_INV, SENTINEL);
-    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let arena = SharedArena::new(GgttArena::for_gt(bar, cap, MTL));
     let mut alloc = arena.clone();
     // An authorized arena publishes PTEs (and flushes) only once GT0's cache

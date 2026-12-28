@@ -26,19 +26,19 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_capabilities::{Cap, Read};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{alloc_staging, DmaBuffer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::signature;
 use crate::{BlobIdentity, BlobSource, BlobView, FirmwareBlob, FirmwareError};
 
-/// Small images retain their direct-DMA view. Large images, or images whose
+/// Small images retain contiguous CPU transfer storage. Large images, or images whose
 /// contiguous allocation fails, use page-backed virtual memory like Linux's
 /// firmware loader (`fs/kernel_read_file.c`); transport DMA is separate.
 #[derive(Debug)]
 enum Backing {
-    Coherent(DmaBuffer),
+    Contiguous(DmaBuffer),
     Paged { ptr: NonNull<u8>, len: usize },
 }
 
@@ -51,8 +51,8 @@ unsafe impl Sync for Backing {}
 
 impl Backing {
     fn new(len: usize) -> Result<Self, FirmwareError> {
-        if let Ok(buffer) = alloc_coherent(len, DomainId::DRIVER_0) {
-            return Ok(Self::Coherent(buffer));
+        if let Ok(buffer) = alloc_staging(len, DomainId::DRIVER_0) {
+            return Ok(Self::Contiguous(buffer));
         }
         let ptr = narf_memory::vmalloc::valloc(len).ok_or(FirmwareError::OutOfMemory)?;
         Ok(Self::Paged { ptr, len })
@@ -60,14 +60,14 @@ impl Backing {
 
     fn ptr(&self) -> *mut u8 {
         match self {
-            Self::Coherent(buffer) => buffer.cpu_mut_ptr::<u8>(),
+            Self::Contiguous(buffer) => buffer.cpu_mut_ptr::<u8>(),
             Self::Paged { ptr, .. } => ptr.as_ptr(),
         }
     }
 
     fn phys(&self) -> Option<u64> {
         match self {
-            Self::Coherent(buffer) => Some(buffer.phys_addr().raw()),
+            Self::Contiguous(buffer) => Some(buffer.phys_addr().raw()),
             Self::Paged { .. } => None,
         }
     }
@@ -177,10 +177,11 @@ pub(crate) fn open_blob(name: &str) -> Result<Cap<FirmwareBlob, Read>, FirmwareE
         return Err(FirmwareError::SignatureInvalid);
     }
     let mut binding = binding.ok_or(FirmwareError::NotFound)?;
-    // The cap minted via `Cap::bootstrap()` and routed through the
+    // The cap minted via `Cap::bootstrap_with` and routed through the
     // standard cap object table; the registry-side binding stays
     // alive in the BINDINGS vec until the cap is revoked.
-    let cap: Cap<FirmwareBlob, Read> = Cap::bootstrap();
+    let cap: Cap<FirmwareBlob, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     binding.cap_index = cap.slot().index;
     let (name, unsigned) = (binding.name, binding.signer.is_none());
     {

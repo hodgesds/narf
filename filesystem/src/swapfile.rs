@@ -25,10 +25,12 @@
 //! through the filesystem of its backing file, which may be what is waiting
 //! for the memory that a page-out is to free.
 
+use crate::tcb_map::ArenaString;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::BlockDeviceSync;
 use narf_lib::readiness::WaitQueue;
@@ -114,7 +116,7 @@ impl Backing {
 /// An active swap area, or one that is being activated.
 struct Area {
     backing: Backing,
-    path: String,
+    path: ArenaString,
     /// `None` until `narf_memory` has the area.
     swap_type: Option<u8>,
     /// Keeps the inode in memory, and with it what `pin_blocks` left there.
@@ -126,7 +128,7 @@ struct Area {
     mount: Option<Arc<SuperActive>>,
 }
 
-static AREAS: IrqSafeSpinLock<Vec<Area>> = IrqSafeSpinLock::new(Vec::new());
+static AREAS: IrqSafeSpinLock<TcbVec<Area>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `AREAS.len()`, for [`is_active`] on the write path.
 static AREA_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -210,7 +212,8 @@ pub fn device_holds_area(name: &str) -> bool {
 pub fn any_file_on(dev: u64, which: impl Fn(&str) -> bool) -> bool {
     any_active()
         && AREAS.lock().iter().any(|area| {
-            matches!(area.backing, Backing::File { dev: on, .. } if on == dev) && which(&area.path)
+            matches!(area.backing, Backing::File { dev: on, .. } if on == dev)
+                && which(area.path.as_str())
         })
 }
 
@@ -274,10 +277,10 @@ impl Reservation {
         if areas.iter().any(|area| area.backing == backing) {
             return Err(SwapOnError::Busy);
         }
-        areas.try_reserve(1).map_err(|_| SwapOnError::NoMemory)?;
+        areas.reserve(1);
         areas.push(Area {
             backing,
-            path,
+            path: ArenaString::copy_from_str(&path),
             swap_type: None,
             file,
             device,
@@ -312,7 +315,7 @@ impl Drop for Reservation {
 /// The area may be the last reference to a filesystem, so the caller drops it
 /// after the lock.
 #[must_use]
-fn take_area(areas: &mut Vec<Area>, which: impl Fn(&Area) -> bool) -> Option<Area> {
+fn take_area(areas: &mut TcbVec<Area>, which: impl Fn(&Area) -> bool) -> Option<Area> {
     let index = areas.iter().position(which)?;
     // Before the entry goes: after that, the next swapon may pin the file.
     areas[index].file.unpin_blocks();
@@ -667,7 +670,7 @@ pub(crate) fn rows() -> Vec<SwapRow> {
                 .iter()
                 .find(|area| area.swap_type == Some(desc.swap_type))?;
             Some(SwapRow {
-                path: area.path.clone(),
+                path: String::from(area.path.as_str()),
                 is_device: matches!(area.backing, Backing::Device(_)),
                 pages: desc.capacity_pages?,
                 used: desc.resident,
@@ -817,6 +820,9 @@ mod tests {
         }
         if !refused(&[10], 520) {
             return TestResult::Fail("a block size that does not divide a page was accepted");
+        }
+        if !refused(&[10], 8192) {
+            return TestResult::Fail("blocks larger than a page were accepted");
         }
         TestResult::Pass
     }

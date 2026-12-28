@@ -705,7 +705,7 @@ fn smoke_abi_perf_poll_keeps_what_it_does_not_return() -> TestResult {
         // The next wakeup is not taken before the ring goes.
         sample(fd)?;
         drop(ring);
-        if ops.readiness().map(|cell| cell.mask()) != Some(POLL_HUP) {
+        if ops.readiness_mask() != Some(POLL_HUP) {
             return Err("an event without a ring still publishes the old one's EPOLLIN");
         }
         drop(ops);

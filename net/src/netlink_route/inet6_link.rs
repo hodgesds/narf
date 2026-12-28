@@ -11,9 +11,9 @@ use alloc::vec::Vec;
 use narf_lib::sysctl::ipv6 as sysctl;
 
 use super::{
-    enumerate_in, find_nla, frame_message, multicast, push_rtattr, LinkInfo, AF_INET6, EINVAL,
-    IFF_LOWER_UP, IFF_RUNNING, IFF_UP, IFLA_ADDRESS, IFLA_IFNAME, IFLA_MTU, IFLA_OPERSTATE,
-    IFLA_PROTINFO, IF_OPER_DOWN, IF_OPER_UP, RTM_NEWLINK,
+    enumerate_in, find_nla, frame_message, link_ops, multicast, push_rtattr, LinkInfo, AF_INET6,
+    EINVAL, IFF_LOWER_UP, IFF_RUNNING, IFF_UP, IFLA_ADDRESS, IFLA_IFNAME, IFLA_LINK, IFLA_MTU,
+    IFLA_OPERSTATE, IFLA_PROTINFO, IF_OPER_DOWN, IF_OPER_UP, RTM_NEWLINK,
 };
 use crate::ipv6::conf;
 
@@ -99,6 +99,11 @@ pub(super) fn fill_ifinfo(link: &LinkInfo, seq: u32, flags: u16) -> Vec<u8> {
         push_rtattr(&mut body, IFLA_ADDRESS, &link.mac);
     }
     push_rtattr(&mut body, IFLA_MTU, &link.mtu.to_ne_bytes());
+    // `dev_get_iflink`.
+    let iflink = link_ops::ops_of(&link.name).and_then(|ops| (ops.get_iflink)(&link.name));
+    if let Some(iflink) = iflink.filter(|iflink| *iflink != link.ifindex) {
+        push_rtattr(&mut body, IFLA_LINK, &iflink.to_ne_bytes());
+    }
     let up = link.flags & IFF_UP != 0 && link.carrier;
     let state = if up { IF_OPER_UP } else { IF_OPER_DOWN };
     push_rtattr(&mut body, IFLA_OPERSTATE, &[state]);

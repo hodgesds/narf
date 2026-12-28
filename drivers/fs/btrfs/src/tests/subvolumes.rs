@@ -49,11 +49,8 @@ fn dir_in(dir: &Dir, name: &str) -> Result<Dir, &'static str> {
 
 /// Files written to a subvolume and to its snapshot in one transaction,
 /// before anything has separated the two trees: both un-share the same
-/// blocks, and each counts its references to them from the committed extent
-/// tree. The transaction cannot take both, so the second operation commits
-/// the first; neither fails, neither is lost, and the reference counts add
-/// up. (It used to be found out at the commit, which failed and made the
-/// filesystem read-only with both writes lost.)
+/// blocks, and each counts its references to them from what the other left.
+/// Neither fails, neither is lost, and the reference counts add up.
 fn subvolume_and_snapshot_in_one_transaction() -> Result<(), &'static str> {
     const FILES: usize = 12;
     let device = writable_sparse(FIXTURE_FST_SPARSE);

@@ -35,6 +35,22 @@ clears it after a flush, unless the volume was dirty when it was mounted: it
 mounts read-write and stays dirty (Linux `vol_flags_persistent`). Every content mutation bumps the entry's
 page-cache generation before the bytes move.
 
+The nodes of a file share its size, its attributes and its times, and go by
+where its entry is now, whatever renames did (`FileId`), so one that is open
+stays usable under its new name. `st_ino` is the position of the entry and
+moves with it. A file or
+directory that is removed keeps its clusters until nothing has it open any
+more (`exfat_evict_inode`): its nodes go on reading and writing it, and no
+other file gets the clusters meanwhile. It has a `st_ino` and a page-cache
+generation of its own from then on. A removed directory has no names and gets
+none (`ENOENT`). The last close does no I/O: the flusher frees the clusters, or
+before that an allocation, a `statfs`, a sync or the unmount. A name-cache
+entry that is gone holds its file until its grace period ends, which `statfs`,
+`syncfs`, a remount and an operation that finds too few clusters wait for
+(`rcu_barrier`), without the write lock: a destructor may need it. Only a
+rename that exchanges two names is `NoSpace` at once. A remount read-only is `EBUSY` while a removed file is open,
+unless an error made the volume read-only (`errors=remount-ro`).
+
 A rename decides under the write lock that a directory does not go below
 itself (`InvalidData`), and that nothing takes the place of a directory that it
 is in (`Busy`; an exchange `InvalidData`). exFAT has no `..`: a node keeps the
@@ -48,6 +64,7 @@ A mount uses only a boot sector with both signatures, no FAT geometry
 no allocation bitmap; a bitmap too short for the clusters is `EIO`. The
 volume's sector may be larger than the device's block (up to
 4096 bytes), and all sector numbers are the volume's; a smaller one is `EIO`.
+A named mount of a device whose blocks are above 4096 bytes is `EINVAL`.
 A volume longer than its device mounts read-write. A cluster past the end of
 the device is `EIO` (`BlockError::InvalidRange`), which does not count as an
 error of the volume for `errors=`, and is never allocated: when no other is

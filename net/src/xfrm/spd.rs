@@ -12,7 +12,7 @@
 //! Among the policies in one place it takes the first that fits; between places
 //! it takes the one with the lower [`Rank`].
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -118,7 +118,7 @@ pub(super) struct Policies {
     /// (lbits, rbits) from which on a policy is hashed.
     thresholds: [(u8, u8); 2],
     /// The policies that are not hashed (`inexact_bins`).
-    trees: BTreeMap<Kind, PrefixTrie<BySource>>,
+    trees: TcbMap<Kind, PrefixTrie<BySource>>,
 }
 
 impl Default for Policies {
@@ -127,7 +127,7 @@ impl Default for Policies {
             all: Table::default(),
             count: [0; 3],
             thresholds: [(32, 32), (128, 128)],
-            trees: BTreeMap::new(),
+            trees: TcbMap::new(),
         }
     }
 }

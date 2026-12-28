@@ -19,9 +19,8 @@ use crate::netlink_dump::{messages, Dump};
 
 const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
 
-/// The next messages for a reader whose buffer has `room` bytes.
-fn next(dump: &mut Dump, room: usize) -> Vec<Vec<u8>> {
-    let datagram = dump.next_datagram(room, 0, false, &NoSocket);
+fn next(dump: &mut Dump) -> Vec<Vec<u8>> {
+    let datagram = dump.next_datagram(0, 0, false, &NoSocket);
     messages(&datagram.messages).map(<[u8]>::to_vec).collect()
 }
 
@@ -35,17 +34,15 @@ fn read(
 ) -> Result<(Vec<Vec<u8>>, usize), &'static str> {
     let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_DUMP, 9, 0, body);
     let options = ReplyOptions::default();
-    // Several links go into the first datagram, though not all of them.
-    let room = if msg_type == RTM_GETLINK { 8192 } else { 0 };
     let mut dump = dump_of(net_ns_id, &request, options).ok_or("the request begins no dump")?;
-    let mut told = next(&mut dump, room);
+    let mut told = next(&mut dump);
     let first = told.len();
     if dump.ended() {
         return Err("a long listing is one datagram");
     }
     between(&told)?;
     while !dump.ended() {
-        told.append(&mut next(&mut dump, room));
+        told.append(&mut next(&mut dump));
     }
     let done = told.pop().ok_or("a listing without an end")?;
     if done.get(4..6) != Some(&NLMSG_DONE.to_ne_bytes()[..]) || done.get(16..20) != Some(&[0; 4]) {

@@ -53,7 +53,7 @@ fn fixture() -> (BusDevice, Fake) {
 }
 fn navi22_rom_snapshot_preserves_index_and_retains_image() -> TestResult {
     let (device, mut io) = fixture();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let vbios = read(&mut io, &device, &cap).unwrap();
     if vbios.bytes() != io.bytes
         || vbios.source() != Source::RomRegisters
@@ -87,7 +87,14 @@ fn navi22_rom_rejects_bad_header_identity_and_tables() -> TestResult {
     ] {
         let (device, mut io) = fixture();
         io.bytes[offset] = value;
-        if read(&mut io, &device, &Cap::bootstrap()).is_ok() || io.index != 0xdead_0000 {
+        if read(
+            &mut io,
+            &device,
+            &Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+        .is_ok()
+            || io.index != 0xdead_0000
+        {
             return TestResult::Fail(
                 "bad ROM accepted or read latch not restored on validation failure",
             );
@@ -95,7 +102,13 @@ fn navi22_rom_rejects_bad_header_identity_and_tables() -> TestResult {
     }
     let (device, mut io) = fixture();
     io.index = u32::MAX;
-    if read(&mut io, &device, &Cap::bootstrap()).err() != Some(Error::NotFound)
+    if read(
+        &mut io,
+        &device,
+        &Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .err()
+        != Some(Error::NotFound)
         || !io.writes.is_empty()
     {
         return TestResult::Fail("absent ROM interface accessed");
@@ -117,7 +130,8 @@ kernel_test_in!(
 fn navi22_rom_rechecks_authority_between_chunks() -> TestResult {
     for revoke_after_header in [false, true] {
         let (device, mut io) = fixture();
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if revoke_after_header {
             io.revoke = Some((16 + 1024, cap));
         } else {
@@ -184,7 +198,7 @@ fn navi22_rom_bank_is_selected_before_hardware_access() -> TestResult {
     if bank(&gpu, &device) != Ok(0x4000) || ports(&gpu) != Some((0xe4, 0xe5)) {
         return TestResult::Fail("ROM port is not SMUIO base index zero");
     }
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     // SAFETY: revoked authority rejects before touching the null MMIO mapping.
     if unsafe { read_discrete(&gpu, &device, &cap) }.err() != Some(Error::Revoked) {
@@ -226,7 +240,7 @@ fn navi48_rom_profile_and_snapshot_are_independent_of_navi22() -> TestResult {
     let (mut device, mut io) = fixture();
     device.id.device = amdgpu::NAVI48;
     io.bytes[0x186..0x188].copy_from_slice(&0x7550u16.to_le_bytes());
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let image = read(&mut io, &device, &cap).unwrap();
     if image.bytes() != io.bytes || io.index != 0xdead_0000 {
         return TestResult::Fail("Navi48 ROM snapshot identity or latch restoration");

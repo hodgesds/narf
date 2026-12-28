@@ -878,6 +878,7 @@ fn min_clock_table(soc: &Soc, uclk: &UclkLevels) -> Vec<Level> {
 }
 
 /// One mode-support run at table entry `index` (`Err` when DML refuses).
+#[inline(never)]
 fn run(
     soc: &Soc,
     shapes: &[Shape],
@@ -902,6 +903,7 @@ fn ctx_at(table: &[Level], uclk: &UclkLevels, index: usize) -> Ctx {
 }
 
 /// setup_display_config for strategy `st`: every plane's overrides.
+#[inline(never)]
 fn setup(pmo: &Pmo, st: &Strategy) -> Option<Overrides> {
     let mut ov = Overrides::NONE;
     for s in 0..pmo.streams() {
@@ -1065,7 +1067,16 @@ fn admit_config(
     admit_native(soc, modes)?;
     let mut shapes = mcache_shapes(soc, modes, Policy::NATIVE)?;
     let p = prepare(soc, &mut shapes)?;
-    search_config(soc, uclk, modes, fams2, drr, candidates, shapes, p)
+    search_config(
+        soc,
+        uclk,
+        modes,
+        fams2,
+        drr,
+        candidates,
+        shapes,
+        alloc::boxed::Box::new(p),
+    )
 }
 
 /// `admit_config`'s P-state search, out of line: its 9 KiB of search state
@@ -1082,7 +1093,7 @@ fn search_config(
     drr: [Option<crate::amdgpu_freesync::Drr>; MAX_STREAMS],
     candidates: &mut Vec<Strategy>,
     mut shapes: Vec<Shape>,
-    mut p: Prepared,
+    mut p: alloc::boxed::Box<Prepared>,
 ) -> Result<Pstate, Error> {
     let table = min_clock_table(soc, uclk);
     if table.is_empty() {
@@ -1227,7 +1238,7 @@ fn search_config(
         prepare(soc, candidate)
             .is_ok_and(|next| run(soc, candidate, &next, &table, uclk, lat, &ov).is_ok())
     });
-    p = prepare(soc, &mut shapes)?;
+    p = alloc::boxed::Box::new(prepare(soc, &mut shapes)?);
     let mut sup = run(soc, &shapes, &p, &table, uclk, lat, &ov)?.1;
 
     // Stutter phase: every plane at least the stutter latency, if every

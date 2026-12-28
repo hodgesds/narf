@@ -83,7 +83,13 @@ impl fmt::Debug for BusDeviceHandle {
     }
 }
 
-static REGISTRY: IrqSafeSpinLock<Option<Vec<BusDevice>>> = IrqSafeSpinLock::new(None);
+/// Arena-backed: hotplug/VMD appends can run inside a driver
+/// domain, and the registry buffer must not key itself to that
+/// domain for FRAME/syscall readers. The `Vec` handed to
+/// `install`/`append_devices` is a transient caller buffer;
+/// entries are copied into arena storage here.
+static REGISTRY: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbVec<BusDevice>>> =
+    IrqSafeSpinLock::new(None);
 
 /// Install the registry from a vector of enumerated devices. The
 /// canonical callers are `bus::x86_64::enumerate` and
@@ -92,8 +98,10 @@ static REGISTRY: IrqSafeSpinLock<Option<Vec<BusDevice>>> = IrqSafeSpinLock::new(
 /// is that only `init` (called once by each arch backend) calls this,
 /// but leaving it idempotent keeps per-arch tests independent.
 pub fn install(devices: Vec<BusDevice>) {
+    let mut stored = narf_lib::tcb_arena::TcbVec::new();
+    stored.extend_from_slice(&devices);
     let mut g = REGISTRY.lock();
-    *g = Some(devices);
+    *g = Some(stored);
 }
 
 /// Append additional devices to the existing registry. Used by the
@@ -108,8 +116,12 @@ pub fn install(devices: Vec<BusDevice>) {
 pub fn append_devices(extra: Vec<BusDevice>) {
     let mut g = REGISTRY.lock();
     match g.as_mut() {
-        Some(v) => v.extend(extra),
-        None => *g = Some(extra),
+        Some(v) => v.extend_from_slice(&extra),
+        None => {
+            let mut stored = narf_lib::tcb_arena::TcbVec::new();
+            stored.extend_from_slice(&extra);
+            *g = Some(stored);
+        }
     }
 }
 
@@ -134,7 +146,7 @@ pub fn append_devices(extra: Vec<BusDevice>) {
 pub fn append_devices_parked(extra: Vec<BusDevice>) {
     let fresh: Vec<BusDevice> = {
         let g = REGISTRY.lock();
-        let known: &[BusDevice] = g.as_deref().unwrap_or(&[]);
+        let known: &[BusDevice] = g.as_ref().map_or(&[], |v| v.as_slice());
         let mut fresh: Vec<BusDevice> = Vec::new();
         for d in &extra {
             if !known.iter().any(|k| k.addr == d.addr) && !fresh.iter().any(|f| f.addr == d.addr) {
@@ -328,7 +340,7 @@ pub fn devices() -> Vec<BusDevice> {
     // reader with no copy. Keeping the signature Vec-by-value lets that
     // rewire be a drop-in change for callers.
     let g = REGISTRY.lock();
-    g.as_ref().cloned().unwrap_or_default()
+    g.as_ref().map_or_else(Vec::new, |v| v.as_slice().to_vec())
 }
 
 /// Snapshot semantics per spec §3.2 — the boot-time-only view. Today
@@ -371,7 +383,8 @@ pub fn claim_device_cap(
 ) -> Result<(BusDeviceHandle, Cap<BusDeviceCap, Write>), ClaimError> {
     authority.check_live()?;
     let handle = claim_device(addr)?;
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     Ok((handle, cap))
 }
 
@@ -379,5 +392,6 @@ pub fn claim_device_cap(
 /// this at boot and hands the result to whichever subsystem is meant
 /// to broker `claim_device_cap` + hot-plug listener registration.
 pub fn bootstrap_registry_authority() -> Cap<BusRegistryCap, Grant> {
-    Cap::<BusRegistryCap, Grant>::bootstrap()
+    Cap::<BusRegistryCap, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }

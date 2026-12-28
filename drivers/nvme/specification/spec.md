@@ -22,6 +22,13 @@ multipath / fabrics (defer).
 
 ## 3. Public interface
 
+Capability-resolved request buffers and scatter-gather lists get a private
+view mapped into the submitting controller's requester domain. The view
+retains the caller's backing through terminal completion or reset; it does
+not mutate a shared caller's mappings. PRP lists use that controller's DMA
+pool. Failed unmap invalidation pins the owner instead of recycling pages.
+
+
 - Inbound (capability-gated):
   - `Cap<Namespace, Submit>` — submit on a **shared** I/O queue.
     `block/`'s multi-queue dispatcher (Stage 4) chooses the actual
@@ -42,7 +49,7 @@ multipath / fabrics (defer).
   dword-aligned offset; `prp_list_pages_needed`, `max_transfer_bytes(mdts,
   mpsmin)` (MDTS in CAP.MPSMIN units, clamped to `NVME_HOST_MAX_TRANSFER` =
   2 MiB), `host_page_supported(mpsmin)` and `decode_namespace_format(id_ns)`
-  (FLBAS index incl. bits 6:5, LBA size 512..=4096, metadata ⇒ unusable).
+  (FLBAS index incl. bits 6:5, LBA size 512..=65536, metadata ⇒ unusable).
 - `Controller::max_transfer_bytes()`, `Controller::is_dead()`,
   `Controller::nvm_io_at(opcode, lba, n_blocks, buf, offset)`;
   `read_lba` / `write_lba` accept any contiguous buffer up to the max
@@ -62,6 +69,16 @@ multipath / fabrics (defer).
   order = PCI enumeration order); each instance owns its BAR mapping, admin and
   I/O queues, MSI-X vectors and 128 KiB DMA scratch behind its own
   request gate. Re-probing an installed function is a no-op.
+  Failed controller or I/O-queue initialization logs the PCI address, phase
+  and original `NvmeError` before returning `ProbeError::BadDevice`; failed
+  controllers are still disabled before their resources are released.
+  Bring-up enters PCI D0 and configures the requester's DMA domain before
+  enabling mastering. All admin/I/O queues, Identify/namespace pages,
+  command staging, synchronous scratch and queue-local PRP pools allocate
+  through that `DmaDevice` with a 64-bit coherent mask; device addresses
+  are IOVAs in translated mode. `mq::IoQueue::new` takes that DMA
+  configuration for its PRP pool. `DomainId::DRIVER_0` remains the CPU
+  memory label and never substitutes for the PCI requester's IOMMU domain.
 - **Queued I/O submission** (`imp/mq.rs`, `imp/req.rs`; Linux blk-mq +
   `nvme_queue_rq` / `nvme_irq` / `nvme_process_cq`). Every I/O queue
   (`mq::IoQueue`) has its own command-id tag space — `depth - 1` tags, depth

@@ -7,18 +7,16 @@ use narf_filesystem::DirOps;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::{AddressSpace, MemoryType, PhysAddr, Region, RegionPerms, VirtAddr};
 
-fn create(gem: &GemState, pages: u64) -> (u32, Arc<GemObject>) {
+fn create(gem: &GemState, pages: u64) -> (u32, narf_lib::tcb_arena::TcbArc<GemObject>) {
     let handle = gem.create(pages * PAGE, |_, _| Ok(())).unwrap();
     (handle, gem.object(handle).unwrap())
 }
-fn tracked(object: &Arc<GemObject>) -> Option<Arc<CpuBacking>> {
-    BACKINGS
-        .lock()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .find(|b| Arc::ptr_eq(&b.object, object) && !b.retired.load(Ordering::Acquire))
+fn tracked(object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Option<Arc<CpuBacking>> {
+    BACKINGS.lock().iter().filter_map(Weak::upgrade).find(|b| {
+        narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object) && !b.retired.load(Ordering::Acquire)
+    })
 }
-fn counts(object: &Arc<GemObject>) -> Option<(usize, usize)> {
+fn counts(object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Option<(usize, usize)> {
     tracked(object).map(|b| {
         (
             b.owners.load(Ordering::Acquire),
@@ -335,8 +333,8 @@ kernel_test_in!(
 
 /// The VM owner substituted for the window-revocation smoke: exactly the
 /// address spaces the test names.
-static REVOCATION_SPACES: IrqSafeSpinLock<Vec<Arc<AddressSpace>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static REVOCATION_SPACES: SharedRegistryLock<Vec<Arc<AddressSpace>>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn revoke_named_spaces(
     start: u64,

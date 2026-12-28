@@ -137,7 +137,8 @@ const RAM_START_SLOPE: u64 = 3;
 const RAM_END: u64 = 9;
 const RAM_REGIONS: u64 = 0x12;
 const MPC_RMU_CONTROL: u64 = 0x0680; // linux: mmMPC_RMU_CONTROL
-static RMU_MUX_LOCK: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
+static RMU_MUX_LOCK: narf_lib::sync::SharedRegistryLock<()> =
+    narf_lib::sync::SharedRegistryLock::new(());
 const MPC_OUT_MUX: u64 = 0x0580; // linux: mmMPC_OUT0_MUX
 const MPC_OUT_STRIDE: u64 = 4; // linux: mmMPC_OUT1_MUX - mmMPC_OUT0_MUX
                                // linux-ctx: hdr=dcn

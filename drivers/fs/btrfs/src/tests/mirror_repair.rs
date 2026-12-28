@@ -164,7 +164,7 @@ fn smoke_btrfs_repair_raid1_data() -> TestResult {
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_repair_raid1_data);
 
-/// Both copies bad: the read fails with `InvalidData` and nothing is written.
+/// Both copies bad: the read fails with EIO and nothing is written.
 fn smoke_btrfs_repair_both_copies_bad() -> TestResult {
     let Some((dev, vol, node, first, second)) = dup_fixture() else {
         return TestResult::Fail("laptop fixture: no DUP fs-tree root");
@@ -174,11 +174,8 @@ fn smoke_btrfs_repair_both_copies_bad() -> TestResult {
     corrupt(&dev, second, ns);
     let before = dev.overlay.lock().clone();
     vol.__test_empty_node_cache();
-    if !matches!(
-        poll_once(vol.read_node(node)),
-        Some(Err(FsError::InvalidData))
-    ) {
-        return TestResult::Fail("a node bad on both copies did not fail with InvalidData");
+    if !matches!(poll_once(vol.read_node(node)), Some(Err(FsError::Io(_)))) {
+        return TestResult::Fail("a node bad on both copies did not fail with EIO");
     }
     if *dev.overlay.lock() != before {
         return TestResult::Fail("a read with no good copy wrote to the device");

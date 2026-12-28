@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use crate::sync::IrqSafeSpinLock;
+use crate::sync::SharedRegistryLock;
 
 /// A key. Its number is its place in `IFLA_INET6_CONF` (`DEVCONF_*`), or from
 /// [`DEVCONF_MAX`] on where Linux shows it in the files alone.
@@ -215,6 +215,11 @@ const LINUX_ALL: Conf = {
     conf
 };
 
+/// What the settings of a namespace and of its `lo` take, for its maker to be charged.
+pub const NAMESPACE_MEMORY: usize = size_of::<NetConf>() + size_of::<DevConf>();
+/// The same for a device.
+pub const DEVICE_MEMORY: usize = size_of::<DevConf>();
+
 /// `net->ipv6.devconf_all`, `net->ipv6.devconf_dflt`.
 #[derive(Clone, Copy, Debug)]
 struct NetConf {
@@ -283,7 +288,9 @@ fn usual(iface: &str, key: Key) -> Option<i32> {
     (!unusual && iface != "lo").then_some(LINUX_DEFAULT.values[key as usize])
 }
 
-static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
+/// Whoever registers a device or makes a namespace, its values are read in every
+/// protection domain: what is allocated under this lock is shared.
+static STATE: SharedRegistryLock<State> = SharedRegistryLock::new(State {
     nets: BTreeMap::new(),
     devices: BTreeMap::new(),
 });

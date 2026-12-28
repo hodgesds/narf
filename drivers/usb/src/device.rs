@@ -121,6 +121,25 @@ impl UsbError {
     }
 }
 
+/// How long a control request on an xHCI waits for the one before it.
+const CONTROL_TURN_MS: u64 = 1_000;
+
+/// Whether to ask again after `error`, a moment later: endpoint 0 has a
+/// request of somebody else's. Linux queues the next one, and the xHCI driver
+/// here refuses it ([`LegacyController::submit_control`] waits by itself).
+pub(crate) async fn next_turn(error: UsbError, patience: &narf_time::Deadline) -> bool {
+    if error != UsbError::from_xhci(XhciError::NotReady) || patience.expired() {
+        return false;
+    }
+    narf_time::sleep_ms(1).await;
+    true
+}
+
+/// The time to give [`next_turn`].
+pub(crate) fn control_patience() -> narf_time::Deadline {
+    narf_time::Deadline::after_ms(CONTROL_TURN_MS)
+}
+
 /// Class-driver-facing handle to one configured USB device.
 ///
 /// Construct via [`USBDevice::new`] / [`USBDevice::new_legacy`]
@@ -235,6 +254,15 @@ impl USBDevice {
         self.generation
     }
 
+    /// Whether the slot still holds the device that this handle is for.
+    pub fn is_current(&self) -> bool {
+        let generation = match &self.backend {
+            Backend::Xhci(c) => c.device_generation(self.slot_id),
+            Backend::Legacy(c) => c.device_generation(self.slot_id),
+        };
+        generation == Some(self.generation)
+    }
+
     /// Controller id in the unified space: xHCI ids below
     /// `xhci::MAX_CONTROLLERS`, legacy ids above it.
     pub fn controller_id(&self) -> u8 {
@@ -268,7 +296,30 @@ impl USBDevice {
         s
     }
 
+    /// `usb_control_msg` from the device, after the requests before it.
     pub async fn control_in(
+        &self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        out: &mut [u8],
+    ) -> Result<usize, UsbError> {
+        let patience = control_patience();
+        loop {
+            let result = self
+                .control_in_now(bm_request_type, b_request, w_value, w_index, out)
+                .await;
+            let Err(e) = result else {
+                return result;
+            };
+            if !next_turn(e, &patience).await {
+                return result;
+            }
+        }
+    }
+
+    async fn control_in_now(
         &self,
         bm_request_type: u8,
         b_request: u8,
@@ -299,7 +350,30 @@ impl USBDevice {
         }
     }
 
+    /// `usb_control_msg` to the device, after the requests before it.
     pub async fn control_out(
+        &self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        data: &[u8],
+    ) -> Result<usize, UsbError> {
+        let patience = control_patience();
+        loop {
+            let result = self
+                .control_out_now(bm_request_type, b_request, w_value, w_index, data)
+                .await;
+            let Err(e) = result else {
+                return result;
+            };
+            if !next_turn(e, &patience).await {
+                return result;
+            }
+        }
+    }
+
+    async fn control_out_now(
         &self,
         bm_request_type: u8,
         b_request: u8,
@@ -640,6 +714,16 @@ impl USBDevice {
             Backend::Legacy(c) => {
                 let _ = len;
                 c.poll_interrupt_out(self.slot_id, self.generation, dci)
+            }
+        }
+    }
+
+    /// Take back the interrupt transfer that is posted on endpoint `dci`
+    /// (`usb_kill_urb`). On an xHCI it goes with its endpoint.
+    pub async fn disarm_interrupt(&self, dci: u8) {
+        if let Backend::Legacy(c) = &self.backend {
+            if let Some(token) = c.pending_token(self.slot_id, self.generation, dci) {
+                let _ = c.stop_token(&token).await;
             }
         }
     }

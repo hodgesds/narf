@@ -18,7 +18,8 @@ fn live_decoded_ram_bar_survives_sizing() -> TestResult {
     };
     // This fixture has no driver, queues, DMA or IRQ handlers. The smoke
     // exclusively owns its configuration and enables decoding deliberately.
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let Ok(before) = crate::pci::read_command(&cap, &device) else {
         return TestResult::Fail("fixture Command read failed");
     };

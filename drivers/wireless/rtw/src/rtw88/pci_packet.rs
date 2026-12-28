@@ -480,7 +480,8 @@ fn smoke_rtw8822ce_native_packet_revocation_precedes_cpu_dma_config_and_mmio(
     };
     use narf_capabilities::{Cap, Write};
     let address = PcieAddr::new(0, 0, 7, 0);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut native = Native {
         device: BusDevice {
             addr: BusAddr::Pcie(address),

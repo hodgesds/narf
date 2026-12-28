@@ -54,8 +54,15 @@ pub struct PerCpu {
     /// written in asm at `gs:[32]`. Single-CPU producer/consumer (IF=0 in
     /// the dispatch window), same discipline as `kernel_stack_top`.
     pub hardirq_inuse: AtomicU64,
+    /// Protection key of the stack `kernel_stack_top` names, or
+    /// `u64::MAX` for an ordinary FRAME/TCB stack. Read in asm at
+    /// `gs:[40]` by SYSCALL entry: its neutral FRAME+TCB rights
+    /// must also allow the current stack's domain, or the first
+    /// call push onto a domain-keyed task stack faults. Kept in
+    /// sync by `set_kernel_stack_top`, the only retarget path.
+    pub kernel_stack_domain: AtomicU64,
     /// Padding to 64-byte cache-line alignment.
-    _pad: [u32; 6],
+    _pad: [u32; 4],
 }
 
 // Layout is load-bearing: the SYSCALL stub reads `gs:[8]` and the IRQ-stack
@@ -63,6 +70,7 @@ pub struct PerCpu {
 const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_top) == 8);
 const _: () = assert!(core::mem::offset_of!(PerCpu, irq_stack_top) == 24);
 const _: () = assert!(core::mem::offset_of!(PerCpu, hardirq_inuse) == 32);
+const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_domain) == 40);
 const _: () = assert!(core::mem::size_of::<PerCpu>() == 64);
 
 impl PerCpu {
@@ -74,7 +82,8 @@ impl PerCpu {
             _pad0: 0,
             irq_stack_top: AtomicU64::new(0),
             hardirq_inuse: AtomicU64::new(0),
-            _pad: [0; 6],
+            kernel_stack_domain: AtomicU64::new(u64::MAX),
+            _pad: [0; 4],
         }
     }
 }
@@ -188,8 +197,38 @@ pub unsafe fn init_bsp() {
 /// installed this AP's TSS *and reloaded `gs`* (which zeroes GS.base —
 /// this call restores it). `kernel_stack_top` must be the top of this
 /// AP's `rsp0` stack as returned by `gdt::init_ap`.
-pub unsafe fn init_ap(cpu_id: u32, kernel_stack_top: u64, irq_stack_top: u64) {
-    let pc: &'static PerCpu = alloc::boxed::Box::leak(alloc::boxed::Box::new(PerCpu::new(cpu_id)));
+///
+/// Returns the `(va, len)` of the dedicated page holding this AP's
+/// GS block, for `FRAME_TCB` tagging by the caller once the APIC
+/// is live (`tcb::tag_ap_block`), or `(0, 0)` when the dedicated
+/// page could not be allocated and the block fell back to a heap
+/// allocation sharing a slab page — the caller must then clear
+/// the FRAME-close live verification, because an untagged GS
+/// block is read/written by trap entry after widening but its
+/// page cannot be keyed without keying its neighbours.
+pub unsafe fn init_ap(cpu_id: u32, kernel_stack_top: u64, irq_stack_top: u64) -> (u64, u64) {
+    // Dedicated page for the GS block: a 64-byte heap allocation
+    // shares its slab page with neighbours, so the page could
+    // never be tagged FRAME_TCB. A page-sized, page-aligned
+    // allocation owns its page outright; it is leaked, never
+    // freed, so the tag can never be reused under another key.
+    let layout = core::alloc::Layout::from_size_align(4096, 4096).expect("page layout");
+    // SAFETY: layout is non-zero; null is handled by the fallback.
+    let page = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    let (pc, tag_range): (&'static PerCpu, (u64, u64)) = if page.is_null() {
+        (
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(PerCpu::new(cpu_id))),
+            (0, 0),
+        )
+    } else {
+        // SAFETY: fresh zeroed page, exclusively owned, leaked;
+        // PerCpu is 64 bytes at its base.
+        let pc = unsafe {
+            core::ptr::write(page.cast::<PerCpu>(), PerCpu::new(cpu_id));
+            &*page.cast::<PerCpu>()
+        };
+        (pc, (page as u64, 4096))
+    };
     pc.kernel_stack_top
         .store(kernel_stack_top, Ordering::Release);
     // This AP's own hardirq stack top (minus 8) — read at `gs:[24]`.
@@ -204,6 +243,7 @@ pub unsafe fn init_ap(cpu_id: u32, kernel_stack_top: u64, irq_stack_top: u64) {
     }
     // AP bring-up wrote TSC_AUX = `cpu_id` before this call (smp.rs).
     publish_nmi_kernel_gs(cpu_id, addr);
+    tag_range
 }
 
 /// Current per-CPU address (reads `IA32_GS_BASE`).
@@ -254,10 +294,25 @@ pub fn bsp_percpu_addr() -> u64 {
 /// runs in). The store is to this CPU's own `PerCpu`; no cross-CPU reader.
 #[inline]
 pub unsafe fn set_kernel_stack_top(top: u64) {
-    // SAFETY: caller asserts kernel GS; gs:[8] is `kernel_stack_top`. A plain
-    // store is consistent with the plain `mov rsp, gs:[8]` read in syscall.rs
-    // (single-CPU producer/consumer — no atomic needed).
+    // Publish the stack's protection key beside its top, so SYSCALL
+    // entry can include it in its neutral rights (gs:[40]). `top`
+    // is one past the stack end, so name the last word inside it.
+    // A baseline/TCB/boot stack resolves to FRAME_TCB or `None`,
+    // both already inside neutral FRAME+TCB rights.
+    let domain = if top == 0 {
+        u64::MAX
+    } else {
+        narf_memory::kstack::stack_domain(top - 8).map_or(u64::MAX, |d| u64::from(d.raw()))
+    };
+    // SAFETY: caller asserts kernel GS; gs:[8] is `kernel_stack_top`
+    // and gs:[40] its domain. Plain stores are consistent with the
+    // plain asm reads in syscall.rs (single-CPU producer/consumer —
+    // no atomic needed). Domain first: an entry racing this
+    // retarget on the same CPU cannot happen (IRQs/syscalls from
+    // user mode only run once this CPU returns there), and either
+    // order leaves a consistent pair by then.
     unsafe {
+        core::arch::asm!("mov gs:[40], {d}", d = in(reg) domain, options(nostack, preserves_flags));
         core::arch::asm!("mov gs:[8], {t}", t = in(reg) top, options(nostack, preserves_flags));
     }
 }
@@ -274,7 +329,7 @@ pub unsafe fn set_kernel_stack_top(top: u64) {
 /// an IRQ already in flight is not on the stack being replaced.
 pub fn guard_irq_stack() {
     const GUARDED_IRQ_STACK_BYTES: usize = 16 * 1024;
-    match narf_memory::kstack::KernelStack::alloc(GUARDED_IRQ_STACK_BYTES) {
+    match super::tcb::alloc_trap_stack(GUARDED_IRQ_STACK_BYTES) {
         Ok(stack) => {
             let (base, stack_top) = (stack.base(), stack.top());
             let top = stack_top - 8; // Linux top-8 convention, as `init_*`
@@ -388,3 +443,29 @@ fn smoke_x86_64_nmi_entry_loads_kernel_gs() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("frame/x86_64", smoke_x86_64_nmi_entry_loads_kernel_gs);
+
+/// Ranges read pre-widening by trap entry / GS block, for TCB tagging.
+pub fn tcb_ranges() -> [(&'static str, u64, u64); 4] {
+    [
+        (
+            "BSP GS block",
+            core::ptr::addr_of!(BSP_PERCPU) as u64,
+            core::mem::size_of::<PerCpu>() as u64,
+        ),
+        (
+            "NMI kernel GS",
+            core::ptr::addr_of!(NARF_X86_NMI_KERNEL_GS) as u64,
+            core::mem::size_of_val(&NARF_X86_NMI_KERNEL_GS) as u64,
+        ),
+        (
+            "NMI GS len",
+            core::ptr::addr_of!(NARF_X86_NMI_KERNEL_GS_LEN) as u64,
+            8,
+        ),
+        (
+            "NMI GS ready",
+            core::ptr::addr_of!(NARF_X86_NMI_GS_READY) as u64,
+            8,
+        ),
+    ]
+}

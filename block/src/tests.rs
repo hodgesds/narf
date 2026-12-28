@@ -1091,6 +1091,54 @@ kernel_test_in!(
     smoke_block_fs_detect_returns_none_for_zero_disk
 );
 
+/// Superblocks are found by their byte, whatever the disk's block.
+fn smoke_block_fs_detect_in_large_blocks() -> TestResult {
+    use crate::fs_detect::{detect_filesystem, FsType};
+    for lba_size in [8192, 16384, 32768, 65536] {
+        let magics: [(usize, &[u8], FsType); 4] = [
+            (0, b"hsqs", FsType::SquashFs),
+            (1080, &[0x53, 0xef], FsType::Ext),
+            (32769, b"CD001", FsType::Iso9660),
+            (65600, b"_BHRfS_M", FsType::Btrfs),
+        ];
+        for (at, magic, expected) in magics {
+            let mut image = alloc::vec![0u8; 2 * 65536];
+            image[at..at + magic.len()].copy_from_slice(magic);
+            let dev = synthetic_block(image, lba_size);
+            if detect_filesystem(&dev) != Ok(Some(expected)) {
+                return TestResult::Fail("a filesystem on large blocks was not found");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block/fs_detect", smoke_block_fs_detect_in_large_blocks);
+
+/// `read_bytes` gives the bytes asked for, from whichever blocks they are in.
+fn smoke_block_read_bytes_crosses_blocks() -> TestResult {
+    let image: alloc::vec::Vec<u8> = (0..4 * 8192u32).map(|i| (i % 251) as u8).collect();
+    let dev = synthetic_block(image.clone(), 8192);
+    for (at, len) in [
+        (0usize, 0usize),
+        (0, 8192),
+        (100, 20),
+        (8000, 400),
+        (8192, 16384),
+        (5000, 20000),
+        (32767, 1),
+    ] {
+        let mut out = alloc::vec![0u8; len];
+        if crate::read_bytes(&*dev, at as u64, &mut out).is_err() || out != image[at..at + len] {
+            return TestResult::Fail("the wrong bytes were read");
+        }
+    }
+    if crate::read_bytes(&*dev, 32767, &mut [0u8; 2]).is_ok() {
+        return TestResult::Fail("a read past the end went through");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block", smoke_block_read_bytes_crosses_blocks);
+
 // ── block/sync_to_async (SyncBlock geometry forwarding) ──────────────
 
 fn smoke_sync_block_reports_geometry_from_inner() -> TestResult {

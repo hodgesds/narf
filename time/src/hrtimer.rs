@@ -51,7 +51,10 @@
 //! Lock order: a CPU base lock is never held while another CPU base lock is
 //! taken (`switch_hrtimer_base` releases the old base before it locks the new
 //! one, with the timer marked migrating in between), and no callback runs
-//! with a base lock held. A sleeper's waker lock nests inside nothing.
+//! with a base lock held. A sleeper's waker lock nests inside nothing, and
+//! nothing nests inside it either: expiry clones the waker under it and
+//! wakes after dropping it, so scheduler/allocator locks never order
+//! inside the waker lock.
 
 extern crate alloc;
 
@@ -450,14 +453,35 @@ pub fn hrtimers_prepare_cpu(cpu: usize) {
     if cpu >= MAX_CPUS || !CPU_BASES[cpu].load(Ordering::Acquire).is_null() {
         return;
     }
-    let fresh = Box::into_raw(Box::new(HrTimerCpuBase::new(cpu as u32)));
+    // Shared (FRAME-keyed) allocation, never the global allocator:
+    // a base allocated inside a domain scope would land in that
+    // domain's keyed slab window and fault for foreign domains
+    // locking it. See `narf_memory::alloc_shared`.
+    let layout = core::alloc::Layout::new::<HrTimerCpuBase>();
+    let raw = narf_memory::alloc_shared(layout);
+    assert!(!raw.is_null(), "hrtimer base allocation failed");
+    let fresh = raw.cast::<HrTimerCpuBase>();
+    // SAFETY: fresh, uniquely owned shared allocation of one base.
+    unsafe { ptr::write(fresh, HrTimerCpuBase::new(cpu as u32)) };
     if CPU_BASES[cpu]
         .compare_exchange(ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         // SAFETY: `fresh` was never published; we still own it.
-        drop(unsafe { Box::from_raw(fresh) });
+        unsafe {
+            ptr::drop_in_place(fresh);
+            narf_memory::dealloc_shared(fresh.cast::<u8>(), layout);
+        }
     }
+}
+
+/// Address of `cpu`'s published base, 0 when unprepared (tests:
+/// a shared base must not sit in a domain slab window).
+#[doc(hidden)]
+pub fn __cpu_hrtimer_base_addr_for_test(cpu: usize) -> usize {
+    CPU_BASES
+        .get(cpu)
+        .map_or(0, |p| p.load(Ordering::Acquire) as usize)
 }
 
 /// Base of `cpu`, if it has been prepared.
@@ -473,25 +497,28 @@ fn this_cpu() -> usize {
     narf_lib::percpu::current_cpu().min(MAX_CPUS - 1)
 }
 
-/// The calling CPU's base, allocating it on first use outside hard IRQ.
-/// A CPU with no base in hard-IRQ context borrows CPU 0's (prepared at boot).
+/// The calling CPU's base. Bases are prepared at CPU bring-up;
+/// allocating one here is only a fallback for an unprepared CPU,
+/// and never in atomic context (hard IRQ, or a spinlock held --
+/// hrtimer start is called under caller locks). A CPU with no
+/// base in atomic context borrows CPU 0's (prepared at boot).
 fn this_cpu_base() -> &'static HrTimerCpuBase {
     let cpu = this_cpu();
     if let Some(b) = cpu_base(cpu) {
         return b;
     }
-    if !narf_lib::context::in_irq() {
+    if narf_lib::context::may_sleep() {
         hrtimers_prepare_cpu(cpu);
         if let Some(b) = cpu_base(cpu) {
             return b;
         }
     }
     hrtimers_prepare_cpu_boot();
-    cpu_base(0).expect("CPU 0 hrtimer base")
+    cpu_base(0).expect("CPU 0 hrtimer base (prepared at boot)")
 }
 
 fn hrtimers_prepare_cpu_boot() {
-    if cpu_base(0).is_none() && !narf_lib::context::in_irq() {
+    if cpu_base(0).is_none() && narf_lib::context::may_sleep() {
         hrtimers_prepare_cpu(0);
     }
 }
@@ -1622,10 +1649,16 @@ fn hrtimer_wakeup(t: &HrTimer) -> HrtimerRestart {
     // of a `repr(C)` struct, so this is `container_of`.
     let sl = unsafe { &*(t as *const HrTimer as *const HrTimerSleeper) };
     sl.fired.store(true, Ordering::Release);
-    // Wake by reference: the Waker stays owned by the sleeper, so no Arc is
-    // released here. On a hard base the predicate proved the waker's
-    // `wake_by_ref` IRQ-safe; soft bases run in executor context.
-    if let Some(w) = sl.waker.lock().as_ref() {
+    // Clone under the lock, wake by reference after dropping it: a
+    // wake takes scheduler locks and may allocate, which must not
+    // nest inside the sleeper's waker lock. The registered
+    // original stays owned by the sleeper, so dropping the clone
+    // after the wake is a refcount decrement, not an Arc release
+    // in hard-IRQ context. On a hard base the predicate proved the
+    // waker's `wake_by_ref` IRQ-safe; soft bases run in executor
+    // context.
+    let waker = sl.waker.lock().clone();
+    if let Some(w) = waker {
         w.wake_by_ref();
     }
     HrtimerRestart::NoRestart

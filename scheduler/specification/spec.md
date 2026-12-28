@@ -96,7 +96,11 @@ domain byte directly; plain futures save it across polls. Domain scope
 wrappers use the architecture entry/exit implementation directly. Hardware
 domain save/restore, executor policy, and generic IPC remain independent.
 
-`create_user_authority(TaskId)` creates a prepared `Arc<CallerAuthority>`
+`create_user_authority(TaskId)` creates a prepared `TcbArc<CallerAuthority>`
+(TCB-arena storage: dispatchers in any domain retain the owner, so it is
+never keyed to the spawning task's slab; the same holds for
+`prepare_user_authority`, `task_authority`, `CallerAuthority::watch`
+returning `TcbArc<AuthorityWatch>`, and the shared domain state)
 and a unique `AuthorityControl` together before task publication. The Task
 and scheduler slot retain the same owner; spawn publishes it only after
 inherited state is installed. No native capability is implicitly inherited
@@ -115,6 +119,13 @@ this task-owned state; hardware rights/fences remain architecture-owned.
 The current KernelTask and its slot share that domain state across preemption,
 migration and direct transfer. Executor/trap FRAME entry is separate.
 
+FRAME-closed pilot dispatch (`frame_close::dispatch_pilot`) runs one
+bounded work unit on a domain-keyed stack with a domain slab grant,
+copy-typed boundary values and enumerated ABI crossings; a contained
+enforcement fault quarantines the domain until reset. Backends that
+cannot express closure (PCID, MTE, inactive) refuse explicitly with
+`BackendCannotClose` and run the unit in the ordinary scope.
+
 `CallerAuthority::validate_caps` resolves the fixed cap array under one
 owner-local lock, with an empty-array fast path. `task_authority(TaskId)` and
 the existing lookup/install/transfer functions are cold management APIs over
@@ -122,7 +133,7 @@ an ordered task index. Dispatch retains its source directly; cross-task
 transfer resolves only its selected receiver through that index.
 `AuthorityWatch` is registered once per dispatcher; queue blocking arms its
 waker and rechecks admission to avoid lost retirement/exec/session-close wakes.
-Arc ownership pins storage and does not prove liveness.
+Arena-handle ownership pins storage and does not prove liveness.
 
 ### 3.1 Core executor API
 
@@ -137,6 +148,44 @@ pub fn spawn_stackful_with_spec(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> TaskId;
+/// Built-in domain declaration (#4011 S4): each poll runs in
+/// `domain` (FRAME plus that domain reachable, the other fourteen
+/// denied). The plain form enters per poll on the executor stack
+/// and never across an await; the stackful form enters on the task
+/// stack with no preemption pin, so the scope may span synchronous
+/// sleeps, parks, preemption and migration — rights, reported byte
+/// and TCO are task context carried by `kernel_switch` /
+/// `poll_to_yield` / direct handoff, which restores the
+/// dispatcher's byte. A declared stackful task reports `domain`
+/// between polls and keeps a FRAME stack. `StackfulOptions::domain`
+/// alone only stamps the reported domain (USERSPACE_K);
+/// `StackfulOptions::declared_domain` is the declaration. The audit
+/// bar is in `scheduler/src/domain_scope.rs`: no escaping
+/// allocations, no foreign tagged heap, no cross-domain/shutdown
+/// callbacks; registration state is built before the spawn.
+pub fn spawn_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+pub fn spawn_stackful_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+pub fn spawn_stackful_on_boot_cpu_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+pub fn spawn_on_boot_cpu_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+/// Nested crossing (#4011 S4): enter `domain` from inside another
+/// domain scope (or FRAME). Rights are single-domain plus FRAME,
+/// never a union: the displaced domain's rights and reported byte
+/// are saved and restored on drop, and entering FRAME is a real
+/// FRAME-only narrowing. Same-domain nesting is a no-op. On a
+/// stackful task the scope is non-pinning task context and may span
+/// sleeps/parks/preemption/migration/awaits; otherwise it is the
+/// pinned synchronous shape. Cross-family data travels on the
+/// shared allocation seam or by copy, never by widening rights.
+pub struct NestedDomainScope;
+impl NestedDomainScope { pub fn enter(domain: DomainId) -> Self; }
 /// Gives `f` back, unpolled, when there is no memory for a kernel stack.
 pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
     f: F,
@@ -243,6 +292,9 @@ pub fn cpus_running_user(selects: impl FnMut(&AddressSpace) -> bool) -> CpuMask;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
 /// In that hook, when a task leaves the CPU: whether it was preempted.
 pub fn stackful::perf_switch_preempted() -> bool;
+/// Runs when a CPU goes idle, with interrupts masked, after the last look for
+/// work. What it leaves to `narf_lib::deferred_wake` is done before the CPU sleeps.
+pub fn set_user_perf_idle_hook(hook: fn());
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();
 #[cfg(target_arch = "x86_64")]
@@ -2039,7 +2091,7 @@ pub struct CpuTimes { pub user, nice, system, idle, iowait, irq, softirq, steal:
 pub fn cpu_times(cpu: usize) -> CpuTimes;   // lock-free, includes the open span
 pub fn nr_context_switches() -> u64;        // `ctxt`
 pub fn cputime::cpu_context_switches(cpu: usize) -> u64;
-pub fn user_task_cputime(id: TaskId) -> Option<Arc<TaskCputime>>; // from alloc_user_task_id
+pub fn user_task_cputime(id: TaskId) -> Option<TcbArc<TaskCputime>>; // from alloc_user_task_id; arena-backed
 pub fn cpu_idle_ns(cpu: usize) -> u64;      // idle + iowait
 // Trap boundary, called by frame/ with interrupts masked:
 pub unsafe fn cputime::user_exit_irqs_off(); // entered the kernel from CPL3/EL0
@@ -2239,7 +2291,7 @@ first, because low memory may hold the boot kernel's copy.
 
 | Linux | NARF |
 | --- | --- |
-| `struct work_struct`, `INIT_WORK`, `work_func_t` | `WorkStruct::new(WorkFn::Sync(fn) \| WorkFn::Async(fn -> future))`; the function gets a `WorkRef` (pointer) and may free its work |
+| `struct work_struct`, `INIT_WORK`, `work_func_t` | `WorkStruct::new(WorkFn::Sync(fn) \| WorkFn::Async(fn -> WorkFuture))`; an async future is built with `workqueue::work_future(f)` into TCB-arena storage (the work runs in its declared domain, a FRAME worker polls/drops it); the function gets a `WorkRef` (pointer) and may free its work |
 | `struct delayed_work`, `INIT_(DEFERRABLE_)DELAYED_WORK` | `DelayedWork::new(fn, deferrable)`: a work and a timer-wheel `timer_list` |
 | `alloc_workqueue(name, flags, max_active)`, `alloc_ordered_workqueue` | same; `WQ_UNBOUND`, `WQ_HIGHPRI`, `WQ_MEM_RECLAIM`, `WQ_FREEZABLE`, `WQ_POWER_EFFICIENT` (unbound) |
 | `system_wq`, `system_highpri_wq`, `system_long_wq`, `system_unbound_wq`, `system_power_efficient_wq` | same, created at `workqueue_init` (scheduler `init`) |
@@ -2332,7 +2384,7 @@ pub fn alloc_user_task_id() -> TaskId;
 pub fn task_last_cpu(id: TaskId) -> Option<u32>;
 pub fn user_scheduling(id: TaskId) -> Option<UserScheduling>;
 pub fn set_user_scheduling(id: TaskId, config: UserScheduling,
-    authority: Option<Arc<UserSchedulingAuthority>>) -> Result<(), UserSchedulingError>;
+    authority: Option<TcbArc<UserSchedulingAuthority>>) -> Result<(), UserSchedulingError>;
 pub fn inherit_user_scheduling(parent: TaskId, child: TaskId, config: UserScheduling)
     -> Result<(), UserSchedulingError>;
 pub fn yield_user_scheduling(id: TaskId);
@@ -2708,7 +2760,9 @@ to their domain; a spendthrift domain is throttled, not its individual tasks.
 
 Default budgets:
 - `DOMAIN_FRAME / CAPS / MEMORY_MGR` — uncapped (TCB).
-- Driver domains — 100 ms / sec / CPU each (tunable).
+- Driver domains and ACPI (7) — 100 ms / sec / CPU each (tunable). ACPI
+  slab quota is the default capped per-domain limit, root-raisable;
+  namespace/result allocation is on the shared seam, not the ACPI slab.
 - `DOMAIN_USERSPACE_K` — uncapped per-task; per-process caps
   set by `process/`.
 

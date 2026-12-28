@@ -39,9 +39,10 @@ pub(in crate::rtw89) struct Model {
 impl Model {
     pub(in crate::rtw89) fn new(seed: u32) -> Self {
         // Fresh live BusDevice/Write fixture authority, minted via the
-        // safe `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+        // safe `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
         // crate-private to `capabilities/`).
-        let authority = Cap::bootstrap();
+        let authority =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         Self {
             words: vec![seed; 0x20000 / 4],
             rf: core::array::from_fn(|_| vec![seed & 0xfffff; 0x10100]),

@@ -4,10 +4,12 @@
 
 //! Per-domain slab backing — slice 2 of #4165 (Asterinas-style isolation).
 //!
-//! Behind the `domain_slab` boot flag (off by default; also toggleable at
-//! runtime through `/sys/kernel/mm/domain_slab/enabled`), an allocation made
-//! while a non-FRAME protection domain is current is served from that
-//! domain's own slab pages instead of the shared heap:
+//! Behind the `domain_slab` boot flag (on by default, `domain_slab=off` opts
+//! out; also toggleable at runtime through
+//! `/sys/kernel/mm/domain_slab/enabled`), an allocation made while a domain
+//! that has its own slab ([`has_own_slab`]) is current is served from that
+//! domain's pages instead of the shared heap. FRAME and USERSPACE_K, where
+//! the kernel's own code and every system call run, stay on the shared heap:
 //!
 //!   * One central free list per `(domain, class)` — 16 domains × 9 size
 //!     classes, each with its own lock, so allocation and reclaim for
@@ -18,10 +20,22 @@
 //!     central-lock throughput first; magazines are the follow-up if the
 //!     numbers demand them.
 //!   * Slab pages are uniform per-domain pages on both architectures (the
-//!     #4165 lean), never shared between domains. Pages are NOT yet
-//!     PKS-keyed / MTE-tagged and the FRAME key stays open — that is
-//!     slice 4. What slice 2 buys is segregation, accounting, quotas and
-//!     the free-routing machinery slice 4 needs.
+//!     #4165 lean), never shared between domains, and they are keyed:
+//!     each page is mapped in this module's own VA window (slot
+//!     [`SLAB_L0_SLOT`], a fixed-stride sub-window per domain) through
+//!     `domain_heap::map_domain_page`, so where a protection backend is
+//!     live the leaf carries the domain's PKS key (x86_64) or the page
+//!     is `ATTR_TAGGED` with the domain's MTE tag on every granule and
+//!     allocations return tagged pointers (aarch64) — the same key/tag
+//!     the domain's module heap carries, so one scope reaches both.
+//!     Where no backend is live (AMD / pre-SPR Intel without PKS, PCID
+//!     clones, aarch64 without MTE) the window page is ordinary kernel
+//!     memory: still the domain's own, never shared, but reachable
+//!     from other scopes, exactly as `domain_heap` behaves there.
+//!     The FRAME key stays open; closing it is slice 4's gate, not
+//!     this. The direct-map alias of a slab frame remains key 0 /
+//!     untagged Normal — the alias audit is FRAME confinement's, and
+//!     no claim here covers a pointer forged through it.
 //!   * Cross-domain free routing: the owning `(domain, class)` is recovered
 //!     from the permanent PFN frame record (see `central::frame_owner`),
 //!     never from whoever happens to be running, so a block allocated in
@@ -34,8 +48,8 @@
 //!     needs; ring overflow leaks the block (counted in
 //!     `deferred_overflow` / `deferred_leaked_bytes`) rather than
 //!     direct-writing it from foreign scope, so no cross-domain free
-//!     path touches the owner page — the prerequisite slice 4 page
-//!     keying required. A leaked block is never reused and its page
+//!     path touches the owner page — the prerequisite page keying
+//!     required. A leaked block is never reused and its page
 //!     can never become fully empty, so overflow pins footprint
 //!     (still bounded by the domain limit and the global budget)
 //!     until reboot; that is the deliberate price of never writing
@@ -47,11 +61,18 @@
 //!     both live usage and footprint of the domain's own pages (0 =
 //!     unlimited); an allocation that would cross it is refused with
 //!     `NoMemory`, once reclaiming the domain's empty pages cannot make room.
-//!     For a driver the global allocator then takes the memory from the
-//!     shared heap, uncharged and counted in `shared_fallbacks`
-//!     ([`alloc_past_quota`]): a null there is a kernel panic, and what runs
-//!     in a driver's scope includes the kernel's own code that the driver
-//!     called. `watermark_bytes` is the soft threshold that
+//!     For a driver the global allocator then serves the allocation from
+//!     the domain's own `domain_heap` window — keyed/tagged where a
+//!     backend is live, charged to the domain's usage over the limit,
+//!     and counted in `quarantine_fallbacks` / `quarantine_bytes`
+//!     ([`alloc_past_quota`]). There is no shared-heap fallback any
+//!     more: a null there is a kernel panic, and what runs in a
+//!     driver's scope includes the kernel's own code that the driver
+//!     called, so past-quota memory is quarantined in the domain's
+//!     window rather than refused — but it is never uncharged and
+//!     never lands in memory another domain's scope can reach. Only
+//!     when the quarantine window itself refuses (capacity, registry
+//!     full) does the allocation fail. `watermark_bytes` is the soft threshold that
 //!     flags the domain for background reclaim of its empty pages.
 //!     Both are root-writable through sysfs (`domain<N>/limit_bytes`,
 //!     `domain<N>/watermark_bytes`); lowering a limit below current usage
@@ -67,15 +88,20 @@
 //!     may allocate at all. `mark_domains_ready` — called once the standard
 //!     domains are installed, before any driver probe — runs the
 //!     transition (domain allocation refused, footprint verified zero by
-//!     construction) and opens the ready phase. With the flag on, a
-//!     non-FRAME allocation before ready fails closed with `NoMemory`
-//!     rather than silently landing in the shared heap; FRAME allocations
-//!     are unaffected in every phase.
-//!   * Small-machine footprint budget: domain pages are lazy (nothing is
-//!     preallocated per domain; an unused domain costs only its static
-//!     accounting), empty pages are reclaimed on watermark drain, quota
-//!     pressure and shrink, and the defaults are tight — 2 MiB limit /
-//!     1 MiB watermark per non-FRAME domain and a 16 MiB global domain
+//!     construction) and opens the ready phase. With the flag on,
+//!     such an allocation before ready fails closed with `NoMemory`
+//!     rather than silently landing in the shared heap; FRAME and
+//!     USERSPACE_K allocations are unaffected in every phase.
+//!   * Small-machine footprint budget: one reserve page per
+//!     `(domain, class)` is pre-grown when domains become ready (see
+//!     [`prewarm_atomic_reserve`]) so a cold allocation from IRQ or
+//!     spinlock-held context — where growing would take `pt_lock`
+//!     against a possible holder and is refused — hits the central
+//!     list instead of failing an infallible allocation; pages beyond
+//!     the reserve are lazy, empty pages above the reserve floor are
+//!     reclaimed on watermark drain, quota pressure and shrink, and
+//!     the defaults are tight — 2 MiB limit /
+//!     1 MiB watermark per domain with its own slab and a 16 MiB global domain
 //!     footprint budget — all root-raisable through sysfs when a driver
 //!     legitimately needs more (`quota_rejects` shows when it does).
 //!   * Footprint accounting: per-domain usage (live bytes charged at class
@@ -92,8 +118,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::central;
 use super::{
-    canary_arm, canary_clear_fresh, canary_matches, canary_on_alloc, canary_set_fresh, canary_word,
-    class_for, class_size, pages_to_order, CentralList, FreeBlock, SlabError, MIN_BLOCK, N_CLASSES,
+    canary_arm, canary_matches, canary_on_alloc, canary_set_fresh, canary_word, class_for,
+    class_size, pages_to_order, CentralList, FreeBlock, SlabError, MIN_BLOCK, N_CLASSES,
     PAGE_SIZE_USIZE,
 };
 use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, PhysFrame};
@@ -101,9 +127,349 @@ use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, Ph
 /// Protection domains are a 4-bit hardware budget (PKS keys / MTE tags).
 pub const N_DOMAINS: usize = 16;
 
-/// Master switch. Off by default; set from the `domain_slab` boot flag or
-/// sysfs. Turning it off stops new domain allocations; frees of existing
-/// domain blocks keep routing by owner regardless (see `ever_used`).
+/// PML4 (x86_64) / L0 (aarch64) slot holding the per-domain slab
+/// window. 278 is the module heap, 279 guarded kernel stacks; this
+/// slot's top-level table is reserved at boot beside theirs
+/// (`bpf_text::reserve_kernel_slots`) so every address space and PCID
+/// clone shares the sub-tables populated here.
+pub const SLAB_L0_SLOT: usize = 280;
+/// Base kernel VA of the slab window.
+const SLAB_BASE: u64 = 0xFFFF_8C00_0000_0000;
+const _: () = assert!(
+    ((SLAB_BASE >> 39) & 0x1FF) as usize == SLAB_L0_SLOT,
+    "SLAB_BASE does not decode to SLAB_L0_SLOT"
+);
+
+/// Capacity of one domain's slab sub-window. Pages are mapped on
+/// demand where a slab page grows, so this bounds a domain's slab
+/// footprint (64 MiB, the module heap's stride), not its resident
+/// cost; the quota defaults (2 MiB/domain, 16 MiB global) sit far
+/// below it, and a root who raises both past it gets `NoMemory` from
+/// the grow path, then quarantine, then refusal — never a shared
+/// page. A domain that never allocates costs its VA bitmap only.
+const SLAB_STRIDE: u64 = 64 << 20;
+const SLAB_PAGES_PER_DOMAIN: usize = (SLAB_STRIDE as usize) / PAGE_SIZE_USIZE;
+const SLAB_VA_WORDS: usize = SLAB_PAGES_PER_DOMAIN / 64;
+
+/// Which window pages of each domain are claimed (mapped or being
+/// mapped). One bit per page; the mapping itself is the record of
+/// which frame backs a claimed page (`window_phys` walks it).
+static SLAB_VA_USED: [IrqSafeSpinLock<[u64; SLAB_VA_WORDS]>; N_DOMAINS] =
+    [const { IrqSafeSpinLock::new([0; SLAB_VA_WORDS]) }; N_DOMAINS];
+
+const fn slab_window_base(domain: DomainId) -> u64 {
+    SLAB_BASE + (domain.raw() as u64) * SLAB_STRIDE
+}
+
+/// Whether `addr` (tagged or not) names a page of the slab window.
+/// Public so owners of kernel-global objects can assert in smokes
+/// that a shared allocation did not land in a domain window.
+pub fn in_slab_window(addr: usize) -> bool {
+    let a = crate::domain_heap::canonical(addr as u64);
+    (SLAB_BASE..SLAB_BASE + (N_DOMAINS as u64) * SLAB_STRIDE).contains(&a)
+}
+
+/// The frame backing the slab-window page containing `addr`, by
+/// walking the live kernel root. `None` outside the window or where
+/// the page is not mapped. This is how the central free lists recover
+/// a window page's permanent PFN record (`central::state`): the
+/// record is indexed by frame, the blocks are named by window VA.
+pub(crate) fn window_phys(addr: usize) -> Option<crate::PhysAddr> {
+    if !in_slab_window(addr) {
+        return None;
+    }
+    let root = crate::bpf_text::kernel_root_for_mapping()?;
+    let page = crate::domain_heap::canonical(addr as u64) & !(PAGE_SIZE_USIZE as u64 - 1);
+    // SAFETY: `root` is the recorded live kernel root; the walk only
+    // reads page tables, reached through the direct map.
+    unsafe { crate::paging::translate(root, crate::VirtAddr::new(page)) }
+}
+
+/// Physical address of a domain slab allocation, for the callers that
+/// legitimately need the frame (KASAN shadow, diagnostics). `None`
+/// for a pointer that is not a live slab-window allocation. This is
+/// not a DMA address: slab memory is CPU memory, and handing its
+/// frame to a device still needs the DMA mapping machinery.
+#[must_use]
+pub fn phys_of(ptr: NonNull<u8>) -> Option<crate::PhysAddr> {
+    let page_phys = window_phys(ptr.as_ptr() as usize)?;
+    let offset = crate::domain_heap::canonical(ptr.as_ptr() as u64) & (PAGE_SIZE_USIZE as u64 - 1);
+    Some(crate::PhysAddr::new(page_phys.raw() + offset))
+}
+
+/// First run of `n` clear bits in `used[..total]`, first fit, word
+/// at a time. The bit-at-a-time scan this replaces ran under the
+/// IRQ-masking `SLAB_VA_USED` lock over a 16K-page window: a nearly
+/// full window cost a lock hold proportional to pages scanned, paid
+/// by every concurrent grow of the domain spinning with IRQs masked.
+/// Whole clear words extend the current run in O(1); a mixed word is
+/// walked segment by segment with trailing-zero/one counts, so the
+/// scan is O(words + segments), never O(bits).
+fn find_clear_run(used: &[u64], total: usize, n: usize) -> Option<usize> {
+    if n == 0 || n > total {
+        return None;
+    }
+    // Clear run ending at the previous bit examined, if any.
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    for (wi, &word) in used.iter().enumerate() {
+        let base = wi * 64;
+        if base >= total {
+            break;
+        }
+        // Bits past `total` read as claimed, so a run never crosses
+        // the end of the window.
+        let valid = (total - base).min(64);
+        let tail_mask = if valid == 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid) - 1
+        };
+        let mut clear = !word & tail_mask;
+        if clear == tail_mask {
+            if run_len == 0 {
+                run_start = base;
+            }
+            run_len += valid;
+            if run_len >= n {
+                return Some(run_start);
+            }
+            continue;
+        }
+        while clear != 0 {
+            let skip = clear.trailing_zeros() as usize;
+            let seg = (clear >> skip).trailing_ones() as usize;
+            // A segment at the word's first bit continues the run
+            // from the previous word; any other segment starts fresh
+            // (the claimed bits before it broke the run).
+            let (start, len) = if skip == 0 && run_len > 0 {
+                (run_start, run_len + seg)
+            } else {
+                (base + skip, seg)
+            };
+            if len >= n {
+                return Some(start);
+            }
+            // Only a segment reaching the word's end can continue
+            // into the next word.
+            if skip + seg == valid {
+                run_start = start;
+                run_len = len;
+            } else {
+                run_len = 0;
+            }
+            if seg == 64 {
+                break;
+            }
+            clear &= !(((1u64 << seg) - 1) << skip);
+        }
+        if clear == 0 && word & tail_mask == tail_mask {
+            // Fully claimed word: any run is broken.
+            run_len = 0;
+        }
+    }
+    None
+}
+
+/// Set or clear the bits `start..start + n`, word at a time.
+fn write_va_bits(used: &mut [u64], value: bool, start: usize, n: usize) {
+    let mut i = start;
+    let end = start + n;
+    while i < end {
+        let take = (64 - i % 64).min(end - i);
+        let mask = if take == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << take) - 1) << (i % 64)
+        };
+        if value {
+            used[i / 64] |= mask;
+        } else {
+            used[i / 64] &= !mask;
+        }
+        i += take;
+    }
+}
+
+/// Claim a run of `n` consecutive window pages for `domain`, first
+/// fit. Returns the first page index, or `None` when the sub-window
+/// has no such run (capacity exhausted — a refusal, not a fallback).
+/// The claim is the reservation: mapping happens after this returns,
+/// with no VA lock held, and no second grow can claim the same pages.
+fn claim_va_pages(domain: DomainId, n: usize) -> Option<usize> {
+    if n == 0 || n > SLAB_PAGES_PER_DOMAIN {
+        return None;
+    }
+    let mut used = SLAB_VA_USED[usize::from(domain.raw()) % N_DOMAINS].lock();
+    let start = find_clear_run(&*used, SLAB_PAGES_PER_DOMAIN, n)?;
+    write_va_bits(&mut *used, true, start, n);
+    Some(start)
+}
+
+/// Release a claim from [`claim_va_pages`]. The pages must already be
+/// unmapped (or never mapped): releasing first would let a concurrent
+/// grow claim and map the same VA over a live leaf.
+fn release_va_pages(domain: DomainId, start: usize, n: usize) {
+    let mut used = SLAB_VA_USED[usize::from(domain.raw()) % N_DOMAINS].lock();
+    write_va_bits(&mut *used, false, start, n);
+}
+
+/// Page index of canonical window VA `va` inside `domain`'s sub-window.
+fn va_page_index(domain: DomainId, va: u64) -> usize {
+    ((va - slab_window_base(domain)) / PAGE_SIZE_USIZE as u64) as usize
+}
+
+/// Map `frame` at window VA `va` with `domain`'s key/tag. `None`
+/// when a backend is live but the domain has no key/tag, or the map
+/// failed; nothing is mapped then and the caller still owns `frame`.
+fn map_window_page(
+    domain: DomainId,
+    va: u64,
+    frame: PhysFrame,
+) -> Option<crate::domain_heap::Protection> {
+    let protection = crate::domain_heap::protection_for(domain)?;
+    // SAFETY: `va` is a claimed, unmapped page of the reserved slab
+    // slot and `frame` is exclusively the caller's.
+    if unsafe { crate::domain_heap::map_domain_page(va, protection, frame) } {
+        Some(protection)
+    } else {
+        None
+    }
+}
+
+/// Unmap `n` window pages at canonical VA `va` of `domain`, handing
+/// each backing frame to `release`, then release the VA claim. The
+/// unmap invalidates every CPU's TLB for the range before any frame
+/// is released, so no stale translation can reach a recycled frame.
+fn unmap_window_pages(
+    domain: DomainId,
+    va: u64,
+    n: usize,
+    release: &mut dyn FnMut(crate::PhysAddr),
+) {
+    if let Some(root) = crate::bpf_text::kernel_root_for_mapping() {
+        // SAFETY: the pages were mapped by `map_window_page` in the
+        // reserved slot, hold no global leaf, and the caller proved
+        // nothing references them any more.
+        unsafe {
+            crate::paging::unmap_kernel_pages(root, crate::VirtAddr::new(va), n as u64, release)
+        };
+    }
+    release_va_pages(domain, va_page_index(domain, va), n);
+}
+
+/// Unmap `n` window pages at canonical VA `va` without releasing
+/// their frames (the large-allocation free returns the whole buddy
+/// block itself), then release the VA claim.
+fn unmap_window_range(domain: DomainId, va: u64, n: usize) {
+    if let Some(root) = crate::bpf_text::kernel_root_for_mapping() {
+        // SAFETY: as `unmap_window_pages`.
+        unsafe {
+            crate::paging::unmap_kernel_range(root, crate::VirtAddr::new(va), n as u64);
+        }
+    }
+    release_va_pages(domain, va_page_index(domain, va), n);
+}
+
+/// Return one detached slab page (named by its possibly tagged window
+/// VA) to the buddy: unmap, clear KASAN poison, free the frame.
+fn release_slab_page(va: usize) {
+    let canon = crate::domain_heap::canonical(va as u64);
+    let domain = DomainId::new(((canon - SLAB_BASE) / SLAB_STRIDE) as u8);
+    unmap_window_pages(domain, canon, 1, &mut |phys| {
+        #[cfg(feature = "kasan")]
+        // SAFETY: clear the slab poison so the buddy hands out clean shadow.
+        unsafe {
+            crate::kasan::unpoison(phys.kernel_ptr::<u8>() as u64, PAGE_SIZE_USIZE);
+        }
+        crate::frame::free_frame(PhysFrame::new(phys));
+    });
+}
+
+/// Run `f` with rights that reach `domain`'s keyed/tagged pages:
+/// FRAME plus the owner, the same narrowing a domain scope itself
+/// runs under. Reclaim and deferred-free drain touch the owner
+/// page's canary chain from whatever scope called them — a foreign
+/// module scope, a syscall (USERSPACE_K), the maintenance tick — and
+/// under PKS every one of those except FRAME/owner would fault on
+/// the key. Entering owner rights for the touch, then restoring the
+/// caller's, keeps reclaim working from any scope without widening
+/// what the caller itself can reach: `f` allocates nothing and the
+/// recorded current domain does not change, so no allocation is
+/// misrouted by the flip. Where no backend is live the pages are
+/// unkeyed and `f` runs as-is. PCID is deliberately not entered: its
+/// pages here are unkeyed, and a CR3 swap inside reclaim would be
+/// cost and risk for nothing.
+///
+/// The flip is pinned: IRQs are masked for the whole enter/run/exit,
+/// which also pins preemption and migration on this CPU (the timer
+/// that would preempt cannot fire). Unpinned, an IRQ handler would
+/// run under FRAME+owner rights the trap path did not grant it, and
+/// a preemption mid-flip would let the scheduler save the flipped
+/// PKRS/TCF as this task's domain state — or restore the caller's
+/// original rights on resume, leaving `f` to fault on the owner key
+/// it was entered to reach. `f` must therefore be bounded and
+/// non-allocating, and callers with bulk work chunk it (the
+/// deferred drain runs [`DRAIN_CHUNK`] entries per flip) so the
+/// mask is never held for a whole ring. The class locks `f` takes
+/// are IRQ-safe and nest inside the mask.
+fn with_owner_rights<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
+    narf_lib::sync::without_interrupts(|| with_owner_rights_pinned(domain, f))
+}
+
+/// [`with_owner_rights`] with the IRQ/preempt pin already held.
+fn with_owner_rights_pinned<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
+    if !crate::domain_heap::is_protected() {
+        return f();
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::DomainPrimitive;
+        // SAFETY: `is_protected` on x86_64 means PKS is active, which
+        // is `enter_domain`'s precondition; both ids are 0..=15.
+        let saved = unsafe {
+            <narf_arch::x86_64::Pks as DomainPrimitive>::enter_domain(
+                DomainId::FRAME.raw(),
+                domain.raw(),
+            )
+        };
+        let out = f();
+        // SAFETY: `saved` is the matching entry's state.
+        unsafe {
+            <narf_arch::x86_64::Pks as DomainPrimitive>::exit_domain(saved);
+        }
+        out
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use narf_arch::DomainPrimitive;
+        // SAFETY: `is_protected` on aarch64 means MTE is supported;
+        // both ids are 0..=15. TCF flips to Sync for the touch, and
+        // every pointer `f` dereferences carries the owner's tag.
+        let saved = unsafe {
+            <narf_arch::aarch64::Mte as DomainPrimitive>::enter_domain(
+                DomainId::FRAME.raw(),
+                domain.raw(),
+            )
+        };
+        let out = f();
+        // SAFETY: `saved` is the matching entry's state.
+        unsafe {
+            <narf_arch::aarch64::Mte as DomainPrimitive>::exit_domain(saved);
+        }
+        out
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = domain;
+        f()
+    }
+}
+
+/// Master switch. Off until boot sets it from the `domain_slab` flag, which
+/// defaults to on; sysfs can change it. Turning it off stops new domain
+/// allocations; frees of existing domain blocks keep routing by owner
+/// regardless (see `ever_used`).
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Latched once any domain allocation has happened, so the free path knows
 /// it must consult the frame-owner record. Before that, frees pay nothing.
@@ -141,6 +507,9 @@ pub fn mark_domains_ready() {
     {
         debug_assert_eq!(slab_pages_held(), 0, "domain pages before ready");
         PHASE.store(2, Ordering::Release);
+        if enabled() {
+            prewarm_atomic_reserve();
+        }
     }
 }
 
@@ -153,6 +522,43 @@ pub fn set_enabled(on: bool) {
         EVER_USED.store(true, Ordering::Relaxed);
     }
     ENABLED.store(on, Ordering::Relaxed);
+    if on && phase() == BootstrapPhase::Ready {
+        prewarm_atomic_reserve();
+    }
+}
+
+/// Whether allocations made in `domain` come from slab pages of its own.
+///
+/// Not FRAME's, and not USERSPACE_K's: the kernel side of every user task
+/// runs in USERSPACE_K, so what it allocates are the kernel's own objects
+/// (mappings, page tables' metadata, open files, sockets, page-cache nodes).
+/// They live as long as any program needs them and are freed by whichever
+/// kernel task drops them last. A quota there would be one for all programs
+/// together, and reaching it is a failed kernel allocation, not an error for
+/// one program; frees from kernel tasks would fill the deferred ring and leak.
+/// What one program may use is limited by its memory cgroup and its rlimits.
+pub const fn has_own_slab(domain: DomainId) -> bool {
+    domain.raw() != DomainId::FRAME.raw() && domain.raw() != DomainId::USERSPACE_K.raw()
+}
+
+/// Print what `domain`'s quota stands at, for the report of a failed
+/// allocation. Loads only, no lock. Out of line, because that report ends the
+/// kernel's deepest call path.
+#[cold]
+#[inline(never)]
+pub(crate) fn write_quota(out: &mut impl core::fmt::Write, domain: DomainId) -> core::fmt::Result {
+    let st = state(domain);
+    writeln!(
+        out,
+        "frame: domain {} slab: usage {} footprint {} limit {}, all domains {} of {}, refused {}",
+        domain.raw(),
+        st.usage_bytes.load(Ordering::Relaxed),
+        st.footprint(),
+        st.limit_bytes.load(Ordering::Relaxed),
+        global_footprint(),
+        global_limit(),
+        st.quota_rejects.load(Ordering::Relaxed),
+    )
 }
 
 pub(crate) fn ever_used() -> bool {
@@ -189,6 +595,12 @@ static DOMAIN_CLASSES: [[DomainClass; N_CLASSES]; N_DOMAINS] =
 /// the block, so it stays sound when slice 4 keys the owner page
 /// against the freeing domain.
 const DEFERRED_CAP: usize = 128;
+
+/// Deferred frees drained per [`with_owner_rights`] flip. The flip
+/// masks IRQs (see there), so a full 128-entry ring drains as eight
+/// bounded chunks with the caller's rights and IRQ state restored
+/// between them, never one ring-long mask.
+const DRAIN_CHUNK: usize = 16;
 
 #[derive(Copy, Clone)]
 struct DeferredFree {
@@ -262,17 +674,25 @@ pub fn drain_deferred(domain: DomainId) -> usize {
         ring.len = 0;
         n
     };
-    for entry in &batch[..n] {
-        // SAFETY: queued exactly once by dealloc_in_domain under
-        // its contract; accounting was settled at enqueue.
-        unsafe {
-            dealloc_direct(
-                NonNull::new_unchecked(entry.ptr as *mut u8),
-                domain,
-                usize::from(entry.class),
-                true,
-            )
-        };
+    // The push writes the free-list link into the owner page, which
+    // is keyed/tagged against whoever called the drain. Chunked:
+    // each flip masks IRQs, so no chunk holds the mask for the
+    // whole ring.
+    for chunk in batch[..n].chunks(DRAIN_CHUNK) {
+        with_owner_rights(domain, || {
+            for entry in chunk {
+                // SAFETY: queued exactly once by dealloc_in_domain under
+                // its contract; accounting was settled at enqueue.
+                unsafe {
+                    dealloc_direct(
+                        NonNull::new_unchecked(entry.ptr as *mut u8),
+                        domain,
+                        usize::from(entry.class),
+                        true,
+                    )
+                };
+            }
+        });
     }
     if n > 0 {
         state(domain)
@@ -307,19 +727,23 @@ struct DomainState {
     deferred_overflow: AtomicU64,
     deferred_leaked_bytes: AtomicU64,
     quota_rejects: AtomicU64,
-    shared_fallbacks: AtomicU64,
+    quarantine_fallbacks: AtomicU64,
+    quarantine_bytes: AtomicUsize,
     reclaim_pages: AtomicU64,
     wants_reclaim: AtomicBool,
     reclaim_claimed: AtomicBool,
 }
 
 /// Tight small-machine defaults (root-raisable via sysfs): per-domain
-/// hard limit and soft watermark for every non-FRAME domain.
+/// hard limit and soft watermark, in force for every domain that has its
+/// own slab ([`has_own_slab`]).
 pub const DEFAULT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_WATERMARK_BYTES: usize = 1024 * 1024;
 /// Global cap on summed domain footprint, so 15 domains at their
 /// per-domain limits cannot collectively exhaust a small machine with
-/// their own pages. What [`alloc_past_quota`] serves is not in it.
+/// their own pages. What [`alloc_past_quota`] serves is charged to the
+/// domain's usage but not to this footprint budget: quarantine pages
+/// are the module heap's, bounded by its window capacity instead.
 pub const DEFAULT_GLOBAL_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
 static GLOBAL_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_GLOBAL_LIMIT_BYTES);
@@ -371,12 +795,12 @@ fn uncharge_global(bytes: usize) {
 
 impl DomainState {
     const fn new(domain: usize) -> Self {
-        // FRAME (0) is the shared heap and is never charged; every other
-        // domain starts tight.
-        let (limit, watermark) = if domain == 0 {
-            (0, 0)
-        } else {
+        // A domain on the shared heap is never charged; every other one
+        // starts tight.
+        let (limit, watermark) = if has_own_slab(DomainId::new(domain as u8)) {
             (DEFAULT_LIMIT_BYTES, DEFAULT_WATERMARK_BYTES)
+        } else {
+            (0, 0)
         };
         Self {
             limit_bytes: AtomicUsize::new(limit),
@@ -395,7 +819,8 @@ impl DomainState {
             deferred_overflow: AtomicU64::new(0),
             deferred_leaked_bytes: AtomicU64::new(0),
             quota_rejects: AtomicU64::new(0),
-            shared_fallbacks: AtomicU64::new(0),
+            quarantine_fallbacks: AtomicU64::new(0),
+            quarantine_bytes: AtomicUsize::new(0),
             reclaim_pages: AtomicU64::new(0),
             wants_reclaim: AtomicBool::new(false),
             reclaim_claimed: AtomicBool::new(false),
@@ -497,6 +922,62 @@ fn uncharge_usage(domain: DomainId, bytes: usize) {
         .fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Pages one inline (allocation-path) domain reclaim may return.
+/// Inline reclaim runs inside somebody else's allocation, so its
+/// latency is that allocation's latency: one detach batch is enough
+/// to unstick a quota/global-budget refusal (the caller needs one
+/// page, or one large block's worth), and the rest is background
+/// work. This replaces the unbounded `usize::MAX` inline reclaim,
+/// which could unmap every empty domain page — each unmap taking
+/// `pt_lock` and shooting down TLBs — inside a single allocation.
+pub(crate) const DOMAIN_INLINE_RECLAIM_PAGES: usize = 64;
+
+/// Pages one background-drain visit may return across all claimed
+/// domains, so a maintenance tick cannot monopolise the executor
+/// unmapping a hoard; the remainder stays flagged for the next tick.
+const DOMAIN_DRAIN_RECLAIM_PAGES: usize = 256;
+
+/// Inline-reclaim calls deferred by the context gate.
+static DOMAIN_INLINE_RECLAIM_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// How many inline domain-reclaim calls the gate has deferred.
+pub fn inline_reclaim_deferred() -> u64 {
+    DOMAIN_INLINE_RECLAIM_DEFERRED.load(Ordering::Relaxed)
+}
+
+/// Bounded, gated inline reclaim of one domain's empty pages, for
+/// the allocation path (`charge_slab_page`, `alloc_large`). Domain
+/// reclaim unmaps window pages, which takes `pt_lock`: entered
+/// under `pt_lock`, any spinlock, or from IRQ context it deadlocks
+/// against the holder, so those contexts flag the domain for the
+/// background drain, publish a background reclaim request, and
+/// return 0 — the allocation then refuses/quarantines instead of
+/// hanging. A clean caller reclaims at most
+/// [`DOMAIN_INLINE_RECLAIM_PAGES`] pages inline.
+fn inline_reclaim_domain(domain: DomainId) -> usize {
+    if crate::context::inline_reclaim_unsafe() {
+        DOMAIN_INLINE_RECLAIM_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        crate::reclaim::request_reclaim(current_cpu_node(), DOMAIN_INLINE_RECLAIM_PAGES);
+        return 0;
+    }
+    reclaim_domain(domain, DOMAIN_INLINE_RECLAIM_PAGES)
+}
+
+/// [`inline_reclaim_domain`] across all domains, same bound and gate
+/// (the global-budget refusal path).
+fn inline_reclaim_all_domains() -> usize {
+    if crate::context::inline_reclaim_unsafe() {
+        DOMAIN_INLINE_RECLAIM_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        for st in &DOMAINS {
+            st.wants_reclaim.store(true, Ordering::Relaxed);
+        }
+        crate::reclaim::request_reclaim(current_cpu_node(), DOMAIN_INLINE_RECLAIM_PAGES);
+        return 0;
+    }
+    reclaim_all_domains(DOMAIN_INLINE_RECLAIM_PAGES)
+}
+
 /// Reserve one slab page of footprint against the limit, reclaiming the
 /// domain's empty pages once before refusing.
 fn charge_slab_page(domain: DomainId) -> bool {
@@ -510,13 +991,13 @@ fn charge_slab_page(domain: DomainId) -> bool {
                 return true;
             }
             // Global budget exhausted: reclaim empty pages everywhere once.
-            if attempt == 0 && reclaim_all_domains(usize::MAX) > 0 {
+            if attempt == 0 && inline_reclaim_all_domains() > 0 {
                 continue;
             }
             st.quota_rejects.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if attempt == 0 && reclaim_domain(domain, usize::MAX) > 0 {
+        if attempt == 0 && inline_reclaim_domain(domain) > 0 {
             continue;
         }
         st.quota_rejects.fetch_add(1, Ordering::Relaxed);
@@ -542,73 +1023,249 @@ pub fn alloc_in_domain(layout: Layout, domain: DomainId) -> Result<NonNull<u8>, 
     // Owner-scope drain: cross-domain frees queued against this
     // domain become central-list blocks before we charge/grow, so
     // deferred frees relieve quota and footprint pressure instead
-    // of stranding pages until reclaim.
-    let _ = drain_deferred(domain);
+    // of stranding pages until reclaim. A gated context (IRQ /
+    // spinlock held) skips it: the drain spins on the ring and
+    // class locks a holder this context interrupted may own, and
+    // the pre-grown reserve is what serves the gated allocation.
+    if !crate::context::inline_reclaim_unsafe() {
+        let _ = drain_deferred(domain);
+    }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     match class_for(need) {
         Some(c) => alloc_class(domain, c),
+        // Large gated allocations draw the pre-mapped large reserve;
+        // mapping a fresh window page would take `pt_lock`.
+        None if crate::context::inline_reclaim_unsafe() => {
+            try_alloc_large_atomic(layout, domain).ok_or(SlabError::NoMemory)
+        }
         None => alloc_large(domain, layout),
     }
 }
 
-/// What the global allocator does when [`super::alloc`] refused `layout`: in
-/// the scope of a driver, whose own slab is at its limit, serve it from the
-/// shared heap instead, where the block is freed like any other. The limit
-/// still bounds the driver's own pages. The other domains (KEYS, BPF) are kept
-/// to their quota, and before the domains are ready the refusal stands too.
+/// One live quarantine allocation: a past-quota block served from the
+/// domain's `domain_heap` window, with the usage charge to settle
+/// when it frees. The registry is what makes the charge exact —
+/// without it the free path could not tell a quarantine block (charged
+/// over the limit) from a module's own `narf_kmalloc` block in the
+/// same window (not this allocator's charge at all).
+#[derive(Copy, Clone)]
+struct QuarantineEntry {
+    /// Canonical (untagged) block address; 0 = empty slot.
+    ptr: usize,
+    domain: u8,
+    /// Usage bytes charged over the limit for this block.
+    charged: usize,
+    /// Size handed to `domain_heap`, which refuses zero: the free
+    /// must present the same layout the allocation used.
+    alloc_size: usize,
+    align: usize,
+}
+
+const QUARANTINE_REGISTRY: usize = 256;
+
+static QUARANTINE_ENTRIES: IrqSafeSpinLock<[QuarantineEntry; QUARANTINE_REGISTRY]> =
+    IrqSafeSpinLock::new(
+        [QuarantineEntry {
+            ptr: 0,
+            domain: 0,
+            charged: 0,
+            alloc_size: 0,
+            align: 0,
+        }; QUARANTINE_REGISTRY],
+    );
+
+/// Charge `bytes` of live usage with no limit check: the quarantine
+/// charge. Usage deliberately goes over `limit_bytes` — the limit
+/// still bounds the domain's own slab pages, and the overage is
+/// exactly the quarantined bytes, visible in sysfs until they free.
+fn charge_usage_over_limit(domain: DomainId, bytes: usize) {
+    let st = state(domain);
+    let cur = st.usage_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+    st.peak_usage_bytes.fetch_max(cur, Ordering::Relaxed);
+    st.quarantine_bytes.fetch_add(bytes, Ordering::Relaxed);
+    st.wants_reclaim.store(true, Ordering::Relaxed);
+}
+
+/// What the global allocator does when [`super::alloc`] refused `layout`:
+/// in the scope of a driver whose own slab is at its limit, serve it
+/// from that domain's `domain_heap` window — the same keyed/tagged
+/// window `narf_kmalloc` uses — charged to the domain over its limit
+/// and counted, instead of the shared heap. The other domains (KEYS,
+/// BPF) are kept to their quota, before the domains are ready the
+/// refusal stands, and with `domain_slab` off there is no domain
+/// policy to quarantine under, so the refusal stands too. When the
+/// window itself refuses (capacity, oversized, registry full) the
+/// original refusal is returned and the allocation fails: that is
+/// the bounded remainder of the old panic-avoidance, now reached
+/// only past a 64 MiB window or 256 live quarantine blocks instead
+/// of past a 2 MiB quota.
 pub(crate) fn alloc_past_quota(
     layout: Layout,
     refusal: SlabError,
 ) -> Result<NonNull<u8>, SlabError> {
     let domain = narf_lib::assert::current_domain();
-    if refusal != SlabError::NoMemory || !is_driver(domain) || phase() != BootstrapPhase::Ready {
+    if refusal != SlabError::NoMemory
+        || !is_driver(domain)
+        || !enabled()
+        || phase() != BootstrapPhase::Ready
+    {
         return Err(refusal);
     }
-    let block = super::alloc_shared(layout)?;
-    state(domain)
-        .shared_fallbacks
-        .fetch_add(1, Ordering::Relaxed);
-    Ok(block)
+    if crate::context::inline_reclaim_unsafe() {
+        // Quarantine may map a fresh window page, which takes
+        // `pt_lock`; under a spinlock/IRQ that deadlocks against the
+        // holder. The refusal stands and the allocation fails
+        // instead of hanging.
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        return Err(refusal);
+    }
+    // Charge what the domain slab would have charged: the class size,
+    // or the buddy-rounded large size.
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    let charged = match class_for(need) {
+        Some(c) => class_size(c),
+        None => match pages_to_order(layout.size().div_ceil(PAGE_SIZE_USIZE)) {
+            Ok(order) => (1usize << order) * PAGE_SIZE_USIZE,
+            Err(_) => layout.size(),
+        },
+    };
+    let alloc_size = layout.size().max(64);
+    let alloc_layout = Layout::from_size_align(alloc_size, layout.align()).map_err(|_| refusal)?;
+    let block = crate::domain_heap::alloc_result(alloc_layout, domain).map_err(|_| refusal)?;
+    let canon = crate::domain_heap::canonical(block as u64) as usize;
+    {
+        let mut entries = QUARANTINE_ENTRIES.lock();
+        match entries.iter_mut().find(|e| e.ptr == 0) {
+            Some(slot) => {
+                *slot = QuarantineEntry {
+                    ptr: canon,
+                    domain: domain.raw(),
+                    charged,
+                    alloc_size,
+                    align: layout.align(),
+                };
+            }
+            None => {
+                drop(entries);
+                // SAFETY: just allocated above with `alloc_layout`.
+                unsafe { crate::domain_heap::free(block, alloc_layout) };
+                return Err(refusal);
+            }
+        }
+    }
+    charge_usage_over_limit(domain, charged);
+    let st = state(domain);
+    st.quarantine_fallbacks.fetch_add(1, Ordering::Relaxed);
+    st.live_objects.fetch_add(1, Ordering::Relaxed);
+    st.allocs.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `domain_heap` returned a non-null block for the layout.
+    Ok(unsafe { NonNull::new_unchecked(block) })
+}
+
+/// Free `ptr` if it is a live quarantine allocation, settling its
+/// over-limit charge. Returns false when the pointer is not one —
+/// including a module's own `narf_kmalloc` block in the same window,
+/// which is not this allocator's to free or uncharge.
+///
+/// # Safety
+/// Same contract as `slab::dealloc`: `ptr`/`layout` from a matching
+/// allocation, freed exactly once.
+pub unsafe fn dealloc_quarantine(ptr: NonNull<u8>) -> bool {
+    // Range check first: this runs on every free once the domain
+    // slab has been used, and only quarantine blocks live there.
+    if !crate::domain_heap::owns(ptr.as_ptr()) {
+        return false;
+    }
+    let canon = crate::domain_heap::canonical(ptr.as_ptr() as u64) as usize;
+    let entry = {
+        let mut entries = QUARANTINE_ENTRIES.lock();
+        match entries.iter_mut().find(|e| e.ptr == canon) {
+            Some(slot) => {
+                let e = *slot;
+                slot.ptr = 0;
+                e
+            }
+            None => return false,
+        }
+    };
+    let domain = DomainId::new(entry.domain);
+    if let Ok(layout) = Layout::from_size_align(entry.alloc_size, entry.align) {
+        // SAFETY: the registry recorded the exact allocation layout;
+        // the caller contract proves this is that block, freed once.
+        unsafe { crate::domain_heap::free(ptr.as_ptr(), layout) };
+    }
+    let st = state(domain);
+    st.quarantine_bytes
+        .fetch_sub(entry.charged, Ordering::Relaxed);
+    st.live_objects.fetch_sub(1, Ordering::Relaxed);
+    st.frees.fetch_add(1, Ordering::Relaxed);
+    if narf_lib::assert::current_domain() != domain {
+        st.cross_domain_frees.fetch_add(1, Ordering::Relaxed);
+    }
+    uncharge_usage(domain, entry.charged);
+    true
 }
 
 fn is_driver(domain: DomainId) -> bool {
     (DomainId::DRIVER_0..=DomainId::DRIVER_4).contains(&domain)
 }
 
-fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
+/// Pop one central block for `domain`/`c`. The caller has already
+/// charged usage for the block and uncharges on a miss. `gated`
+/// selects the atomic form: a contended class lock is a miss, never
+/// a spin against a holder this context interrupted. The list touch
+/// runs under owner rights — the free-list link and canary live in
+/// the owner's keyed/tagged page, which a foreign or neutral scope
+/// (the reserve prewarm, an explicit-domain allocation) may not
+/// reach; the flip is bounded, allocates nothing, and does not
+/// change the recorded current domain.
+fn pop_central(domain: DomainId, c: usize, gated: bool) -> Option<NonNull<u8>> {
     let d = usize::from(domain.raw()) % N_DOMAINS;
     let class = &DOMAIN_CLASSES[d][c];
-    let block = class_size(c);
-    if !charge_usage(domain, block) {
-        // Live objects cannot be reclaimed, so do not try on every refusal;
-        // the background drain sheds the empty pages.
-        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
-        return Err(SlabError::NoMemory);
-    }
-    // Fast path: pop from the domain's central list. The lock is per
-    // (domain, class), so domains never contend with each other.
-    {
-        let mut g = class.head.lock();
-        // SAFETY: the class lock covers the tracked central list.
-        if let Some(head) = unsafe { g.front() } {
-            // SAFETY: `head` is the live central queue head under the lock;
-            // `pop_front` re-verifies its canary.
+    let popped = with_owner_rights(domain, || {
+        let guard = if gated {
+            class.head.try_lock()
+        } else {
+            Some(class.head.lock())
+        };
+        guard.and_then(|mut g| {
+            // SAFETY: the class lock covers the tracked central list.
+            let head = unsafe { g.front() }?;
+            // SAFETY: `head` is the live central queue head under the
+            // lock; `pop_front` re-verifies its canary.
             let blk = unsafe { g.pop_front() }.expect("head present");
             debug_assert!(core::ptr::eq(blk.as_ptr(), head.as_ptr()));
             // SAFETY: just popped; sole reference.
             unsafe { canary_on_alloc(blk, c) };
             class.central_free.fetch_sub(1, Ordering::Relaxed);
-            drop(g);
-            let st = state(domain);
-            st.live_objects.fetch_add(1, Ordering::Relaxed);
-            st.allocs.fetch_add(1, Ordering::Relaxed);
-            return Ok(blk.cast());
-        }
-    }
+            Some(blk)
+        })
+    });
+    popped.map(|blk| {
+        let st = state(domain);
+        st.live_objects.fetch_add(1, Ordering::Relaxed);
+        st.allocs.fetch_add(1, Ordering::Relaxed);
+        blk.cast()
+    })
+}
+
+/// Grow one fresh slab page for `domain`/`c` and park every block on
+/// the central list. Sleepable, lock-free context only: mapping the
+/// window page takes `pt_lock` and pulling the frame takes the buddy
+/// lock, either of which a spinlock/IRQ caller may already hold.
+/// The carve runs under owner rights: the canaries and free-list
+/// links are written into the owner's keyed/tagged page, and the
+/// grower is not necessarily in the owner's scope — the reserve
+/// prewarm grows every domain from the neutral boot scope, where
+/// the owner key is denied (the #PF 0x23 that killed the first
+/// reserve attempt, #5585).
+fn grow_class_page(domain: DomainId, c: usize) -> Result<(), SlabError> {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let class = &DOMAIN_CLASSES[d][c];
+    let block = class_size(c);
     // Grow: reserve footprint, pull a frame with no lock held (the buddy
     // can re-enter the allocator), then carve it into this domain's class.
     if !charge_slab_page(domain) {
-        uncharge_usage(domain, block);
         return Err(SlabError::NoMemory);
     }
     let frame: PhysFrame = match alloc_frame() {
@@ -618,49 +1275,318 @@ fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
                 .slab_footprint_bytes
                 .fetch_sub(PAGE_SIZE_USIZE, Ordering::Relaxed);
             uncharge_global(PAGE_SIZE_USIZE);
-            uncharge_usage(domain, block);
             return Err(SlabError::from(e));
         }
     };
-    let base = frame.start_address().kernel_mut_ptr::<u8>();
-    if !central::frame_tracked(base as usize) {
-        // A domain page without a PFN record could never be routed home on
-        // a cross-domain free. Refuse it rather than leak it into the
-        // shared slab's accounting.
-        crate::frame::free_frame(frame);
+    // Every grow failure below unwinds the footprint charges.
+    let unwind = |domain: DomainId| {
         state(domain)
             .slab_footprint_bytes
             .fetch_sub(PAGE_SIZE_USIZE, Ordering::Relaxed);
         uncharge_global(PAGE_SIZE_USIZE);
-        uncharge_usage(domain, block);
+    };
+    if !central::frame_tracked(frame.start_address()) {
+        // A domain page without a PFN record could never be routed home on
+        // a cross-domain free. Refuse it rather than leak it into the
+        // shared slab's accounting.
+        crate::frame::free_frame(frame);
+        unwind(domain);
         return Err(SlabError::NoMemory);
     }
+    // Map the frame into the domain's slab sub-window, keyed/tagged
+    // where a backend is live. The blocks are carved and handed out
+    // by window VA from here on; the direct-map alias is never the
+    // allocation pointer.
+    let Some(va_page) = claim_va_pages(domain, 1) else {
+        crate::frame::free_frame(frame);
+        unwind(domain);
+        return Err(SlabError::NoMemory);
+    };
+    let va = slab_window_base(domain) + (va_page as u64) * PAGE_SIZE_USIZE as u64;
+    let Some(protection) = map_window_page(domain, va, frame) else {
+        release_va_pages(domain, va_page, 1);
+        crate::frame::free_frame(frame);
+        unwind(domain);
+        return Err(SlabError::NoMemory);
+    };
+    let base = crate::domain_heap::caller_ptr(va, protection);
     let n_blocks = PAGE_SIZE_USIZE / block;
-    // SAFETY: `base..base+PAGE_SIZE_USIZE` is a fresh frame exclusively
-    // owned by this grow, reached through the kernel mapping.
-    let ret = unsafe {
-        let mut g = class.head.lock();
-        let registered = g.frames.register_domain(base as usize, d, c);
-        debug_assert!(registered, "tracked frame refused registration");
-        for i in 0..(n_blocks - 1) {
-            let blk = NonNull::new_unchecked(base.add(i * block) as *mut FreeBlock);
-            canary_set_fresh(blk);
-            // SAFETY: freshly carved, exclusively owned, registered above.
-            g.push_back(blk);
+    with_owner_rights(domain, || {
+        // SAFETY: `base..base+PAGE_SIZE_USIZE` is a fresh frame
+        // exclusively owned by this grow, reached through its keyed
+        // window mapping under owner rights.
+        unsafe {
+            let mut g = class.head.lock();
+            let registered = g.frames.register_domain(base as usize, d, c);
+            assert!(registered, "tracked frame refused registration");
+            for i in 0..n_blocks {
+                let blk = NonNull::new_unchecked(base.add(i * block) as *mut FreeBlock);
+                canary_set_fresh(blk);
+                // SAFETY: freshly carved, exclusively owned, registered above.
+                g.push_back(blk);
+            }
+            class.central_free.fetch_add(n_blocks, Ordering::Relaxed);
+            class.grown.fetch_add(n_blocks, Ordering::Relaxed);
         }
-        class
-            .central_free
-            .fetch_add(n_blocks - 1, Ordering::Relaxed);
-        class.grown.fetch_add(n_blocks, Ordering::Relaxed);
-        drop(g);
-        let ret = NonNull::new_unchecked(base.add((n_blocks - 1) * block) as *mut FreeBlock);
-        canary_clear_fresh(ret);
-        ret
+    });
+    Ok(())
+}
+
+fn alloc_class(domain: DomainId, c: usize) -> Result<NonNull<u8>, SlabError> {
+    let block = class_size(c);
+    if !charge_usage(domain, block) {
+        // Live objects cannot be reclaimed, so do not try on every refusal;
+        // the background drain sheds the empty pages.
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        return Err(SlabError::NoMemory);
+    }
+    // Grow maps a fresh window page, which takes `pt_lock`: under a
+    // spinlock/IRQ that deadlocks against the holder, so a central
+    // miss in such a context refuses instead of growing. The reserve
+    // pre-grown at ready (and refilled by the maintenance drain) is
+    // what makes that refusal unreachable for a cold domain: the
+    // first gated allocation hits the central list. Without it the
+    // cold-domain infallible allocation panicked the kernel at first
+    // task spawn (32 B, DRIVER_1, musl-demo/net on main ec7f5af9).
+    let gated = crate::context::inline_reclaim_unsafe();
+    if let Some(p) = pop_central(domain, c, gated) {
+        return Ok(p);
+    }
+    if gated {
+        uncharge_usage(domain, block);
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        return Err(SlabError::NoMemory);
+    }
+    if let Err(e) = grow_class_page(domain, c) {
+        uncharge_usage(domain, block);
+        return Err(e);
+    }
+    match pop_central(domain, c, false) {
+        Some(p) => Ok(p),
+        None => {
+            uncharge_usage(domain, block);
+            Err(SlabError::NoMemory)
+        }
+    }
+}
+
+/// Whether the atomic reserve has been armed. Reclaim keeps a
+/// reserve floor only once it has, so explicit shrink/reclaim in a
+/// harness that never armed it keeps its old exact semantics.
+static RESERVE_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Central blocks kept per `(domain, class)` as the atomic reserve:
+/// one page worth, the unit grow/reclaim move in.
+fn reserve_blocks(c: usize) -> usize {
+    PAGE_SIZE_USIZE / class_size(c)
+}
+
+/// Pre-grow one reserve page per `(domain, class)` for every domain
+/// with its own slab. Called when domains become ready and when the
+/// slab is enabled after that.
+///
+/// Why: a gated context (IRQ, spinlock held) may not grow — mapping
+/// the window page takes `pt_lock` against a possible holder — so
+/// without a reserve the first allocation in a cold domain from
+/// such a context fails although memory is plentiful, and an
+/// infallible `Box`/`Vec` allocation panics the kernel. One page
+/// per class bounds the cost at 14 domains × 9 classes × 4 KiB =
+/// 504 KiB of footprint, charged against each domain's limit and
+/// the global budget like any other domain page; a domain whose
+/// quota refuses the page simply has no reserve for that class.
+/// Idempotent. Entered from a gated context it only arms the
+/// reserve and flags every domain for the maintenance drain, which
+/// refills in a clean context.
+pub fn prewarm_atomic_reserve() {
+    if phase() != BootstrapPhase::Ready || !enabled() {
+        return;
+    }
+    RESERVE_ARMED.store(true, Ordering::Release);
+    if crate::context::inline_reclaim_unsafe() {
+        for st in &DOMAINS {
+            st.wants_reclaim.store(true, Ordering::Relaxed);
+        }
+        return;
+    }
+    refill_atomic_reserve();
+}
+
+/// Top every `(domain, class)` central list back up to its reserve
+/// floor. Sleepable, lock-free context only (the maintenance
+/// drain); a quota/buddy refusal leaves that class short until the
+/// next tick.
+pub fn refill_atomic_reserve() {
+    if phase() != BootstrapPhase::Ready
+        || !enabled()
+        || !RESERVE_ARMED.load(Ordering::Relaxed)
+        || crate::context::inline_reclaim_unsafe()
+    {
+        return;
+    }
+    for (d, classes) in DOMAIN_CLASSES.iter().enumerate() {
+        let domain = DomainId::new(d as u8);
+        if !has_own_slab(domain) {
+            continue;
+        }
+        for (c, class) in classes.iter().enumerate() {
+            while class.central_free.load(Ordering::Relaxed) < reserve_blocks(c) {
+                if grow_class_page(domain, c).is_err() {
+                    break;
+                }
+            }
+        }
+        refill_large_reserve(domain);
+    }
+}
+
+/// Large atomic reserve: one pre-mapped block per order 1..=3
+/// (8/16/32 KiB) per domain, parked in these slots (0 = empty).
+/// Footprint is charged at refill; usage is charged only when an
+/// atomic allocation pops the block, so a parked reserve does not
+/// eat the domain's live-usage quota. 14 domains x 56 KiB worst case.
+const LARGE_RESERVE_ORDERS: usize = 3;
+static LARGE_RESERVE: [IrqSafeSpinLock<[usize; LARGE_RESERVE_ORDERS]>; N_DOMAINS] =
+    [const { IrqSafeSpinLock::new([0; LARGE_RESERVE_ORDERS]) }; N_DOMAINS];
+
+fn refill_large_reserve(domain: DomainId) {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    for i in 0..LARGE_RESERVE_ORDERS {
+        if LARGE_RESERVE[d].lock()[i] != 0 {
+            continue;
+        }
+        let order = (i + 1) as u8;
+        let bytes = (1usize << order) * PAGE_SIZE_USIZE;
+        let Ok(layout) = Layout::from_size_align(bytes, PAGE_SIZE_USIZE) else {
+            continue;
+        };
+        let Ok(ptr) = alloc_large(domain, layout) else {
+            continue;
+        };
+        // Parked: footprint stays charged, usage/live do not.
+        uncharge_usage(domain, bytes);
+        state(domain).live_objects.fetch_sub(1, Ordering::Relaxed);
+        let mut slots = LARGE_RESERVE[d].lock();
+        if slots[i] == 0 {
+            slots[i] = ptr.as_ptr() as usize;
+        } else {
+            drop(slots);
+            // Raced refill won; return ours through the normal free
+            // (re-charge first so its uncharge balances).
+            charge_usage_over_limit(domain, bytes);
+            state(domain).live_objects.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: just allocated above with `layout`, freed once.
+            unsafe { dealloc_large(ptr, layout) };
+        }
+    }
+}
+
+/// Pop a pre-mapped large reserve block for `layout`. Try-lock only;
+/// `None` on an empty/contended slot or quota refusal (maintenance
+/// refill is armed either way).
+fn try_alloc_large_atomic(layout: Layout, domain: DomainId) -> Option<NonNull<u8>> {
+    let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
+    let order = pages_to_order(n_pages).ok()?;
+    if order == 0 || order as usize > LARGE_RESERVE_ORDERS {
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        return None;
+    }
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let bytes = (1usize << order) * PAGE_SIZE_USIZE;
+    let ptr = {
+        let mut slots = LARGE_RESERVE[d].try_lock()?;
+        let slot = &mut slots[order as usize - 1];
+        if *slot == 0 {
+            state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+            return None;
+        }
+        if !charge_usage(domain, bytes) {
+            state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let ptr = *slot;
+        *slot = 0;
+        ptr
     };
     let st = state(domain);
     st.live_objects.fetch_add(1, Ordering::Relaxed);
     st.allocs.fetch_add(1, Ordering::Relaxed);
-    Ok(ret.cast())
+    st.wants_reclaim.store(true, Ordering::Relaxed);
+    // SAFETY: parked reserve block, page-aligned window VA, exclusively
+    // popped under the slot lock.
+    Some(unsafe { NonNull::new_unchecked(ptr as *mut u8) })
+}
+
+/// GFP_ATOMIC domain allocation: pop the pre-grown reserve/central
+/// list (small) or the pre-mapped large reserve, under try-locks and
+/// owner rights. Never grows, maps, reclaims, or spins on a lock a
+/// holder this context interrupted may own. `None` is exhaustion /
+/// contention; the maintenance drain refills.
+pub fn try_alloc_atomic(layout: Layout, domain: DomainId) -> Option<NonNull<u8>> {
+    if phase() != BootstrapPhase::Ready || layout.align() > PAGE_SIZE_USIZE {
+        return None;
+    }
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    match class_for(need) {
+        Some(c) => {
+            if !charge_usage(domain, class_size(c)) {
+                state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+                return None;
+            }
+            match pop_central(domain, c, true) {
+                Some(p) => Some(p),
+                None => {
+                    uncharge_usage(domain, class_size(c));
+                    state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+                    None
+                }
+            }
+        }
+        None => try_alloc_large_atomic(layout, domain),
+    }
+}
+
+/// GFP_ATOMIC domain free (small classes): push back onto the owner's
+/// central list under a try-lock and owner rights, replenishing the
+/// reserve. `false` = contended; caller defers the free. Large frees
+/// unmap (shootdowns) and always defer to sleepable context.
+///
+/// # Safety
+/// Same contract as [`dealloc_in_domain`]; `domain`/`c` are the
+/// block's owner and class.
+pub unsafe fn try_dealloc_atomic(ptr: NonNull<u8>, domain: DomainId, c: usize) -> bool {
+    let d = usize::from(domain.raw()) % N_DOMAINS;
+    let class = &DOMAIN_CLASSES[d][c];
+    let blk = ptr.cast::<FreeBlock>();
+    let pushed = with_owner_rights(domain, || {
+        let Some(mut g) = class.head.try_lock() else {
+            return false;
+        };
+        // SAFETY: caller owns the block being freed; word 1 is in bounds.
+        unsafe {
+            let w1 = canary_word(blk).read();
+            if canary_matches(blk, w1) && g.frames.contains(blk) {
+                panic!(
+                    "domain slab: double free of block {:p} (domain {}, class {} B)",
+                    blk.as_ptr(),
+                    d,
+                    class_size(c),
+                );
+            }
+            canary_arm(blk);
+            // SAFETY: exclusively owned free block; class lock held.
+            g.push_back(blk);
+        }
+        class.central_free.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+    if !pushed {
+        return false;
+    }
+    let st = state(domain);
+    st.live_objects.fetch_sub(1, Ordering::Relaxed);
+    st.frees.fetch_add(1, Ordering::Relaxed);
+    uncharge_usage(domain, class_size(c));
+    true
 }
 
 /// Owning `(domain, class)` of a slab block, from its frame record.
@@ -797,7 +1723,10 @@ const LARGE_REGISTRY: usize = 256;
 
 #[derive(Copy, Clone)]
 struct LargeEntry {
+    /// Window VA handed to the caller, tagged on aarch64.
     base: usize,
+    /// Buddy block base, for the free; the window VA does not name it.
+    phys: u64,
     domain: u8,
     pages: usize,
 }
@@ -805,18 +1734,26 @@ struct LargeEntry {
 static LARGE_ENTRIES: IrqSafeSpinLock<[LargeEntry; LARGE_REGISTRY]> = IrqSafeSpinLock::new(
     [LargeEntry {
         base: 0,
+        phys: 0,
         domain: 0,
         pages: 0,
     }; LARGE_REGISTRY],
 );
 
 fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabError> {
+    // A large domain allocation always maps window pages (`pt_lock`);
+    // under a spinlock/IRQ that deadlocks against the holder.
+    if crate::context::inline_reclaim_unsafe() {
+        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        return Err(SlabError::NoMemory);
+    }
     let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
     if n_pages == 0 {
         return Err(SlabError::LayoutUnsupported);
     }
-    // Larger than any buddy block: not from here, but the shared heap has
-    // scattered pages for it.
+    // Larger than any buddy block: refused here; a driver's global
+    // allocation then quarantines in its module-heap window, whose
+    // capacity bounds it. No scattered shared pages.
     let order = pages_to_order(n_pages).map_err(|_| SlabError::NoMemory)?;
     let bytes = (1usize << order) * PAGE_SIZE_USIZE;
     // Usage and footprint are the same pages here; charge both against the
@@ -827,7 +1764,7 @@ fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabErro
     let st = state(domain);
     let limit = st.limit_bytes.load(Ordering::Relaxed);
     if limit != 0 && st.footprint().saturating_add(bytes) > limit {
-        let _ = reclaim_domain(domain, usize::MAX);
+        let _ = inline_reclaim_domain(domain);
         if st.footprint().saturating_add(bytes) > limit {
             uncharge_usage(domain, bytes);
             st.quota_rejects.fetch_add(1, Ordering::Relaxed);
@@ -835,7 +1772,7 @@ fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabErro
         }
     }
     if !charge_global(bytes) {
-        let _ = reclaim_all_domains(usize::MAX);
+        let _ = inline_reclaim_all_domains();
         if !charge_global(bytes) {
             uncharge_usage(domain, bytes);
             st.quota_rejects.fetch_add(1, Ordering::Relaxed);
@@ -854,23 +1791,67 @@ fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabErro
             return Err(SlabError::from(e));
         }
     };
-    let base = frame.start_address().kernel_mut_ptr::<u8>();
+    // Map the buddy block into the domain's slab sub-window, every
+    // page keyed/tagged, and hand out the window VA. Contiguous VA
+    // over contiguous frames: the allocation stays one object with
+    // one owner record, and no page of it is reachable from another
+    // domain's scope where a backend is live.
+    let pages = 1usize << order;
+    let unwind = |st: &DomainState| {
+        st.large_footprint_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        uncharge_global(bytes);
+        uncharge_usage(domain, bytes);
+    };
+    let Some(va_page) = claim_va_pages(domain, pages) else {
+        free_pages(frame, order);
+        unwind(st);
+        return Err(SlabError::NoMemory);
+    };
+    let va = slab_window_base(domain) + (va_page as u64) * PAGE_SIZE_USIZE as u64;
+    let mut protection = None;
+    let mut mapped = 0usize;
+    while mapped < pages {
+        let page_frame = PhysFrame::new(crate::PhysAddr::new(
+            frame.start_address().raw() + (mapped * PAGE_SIZE_USIZE) as u64,
+        ));
+        match map_window_page(domain, va + (mapped * PAGE_SIZE_USIZE) as u64, page_frame) {
+            Some(p) => {
+                protection = Some(p);
+                mapped += 1;
+            }
+            None => break,
+        }
+    }
+    let Some(protection) = protection.filter(|_| mapped == pages) else {
+        if mapped > 0 {
+            unmap_window_range(domain, va, mapped);
+            // `unmap_window_range` released only the mapped prefix's
+            // claim; release the rest of the run.
+            release_va_pages(domain, va_page + mapped, pages - mapped);
+        } else {
+            release_va_pages(domain, va_page, pages);
+        }
+        free_pages(frame, order);
+        unwind(st);
+        return Err(SlabError::NoMemory);
+    };
+    let base = crate::domain_heap::caller_ptr(va, protection);
     {
         let mut entries = LARGE_ENTRIES.lock();
         match entries.iter_mut().find(|e| e.base == 0) {
             Some(slot) => {
                 *slot = LargeEntry {
                     base: base as usize,
+                    phys: frame.start_address().raw(),
                     domain: domain.raw(),
-                    pages: 1usize << order,
+                    pages,
                 };
             }
             None => {
                 drop(entries);
+                unmap_window_range(domain, va, pages);
                 free_pages(frame, order);
-                st.large_footprint_bytes.fetch_sub(bytes, Ordering::Relaxed);
-                uncharge_global(bytes);
-                uncharge_usage(domain, bytes);
+                unwind(st);
                 return Err(SlabError::NoMemory);
             }
         }
@@ -879,7 +1860,7 @@ fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabErro
     st.large_live.fetch_add(1, Ordering::Relaxed);
     st.live_objects.fetch_add(1, Ordering::Relaxed);
     st.allocs.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: page-aligned frame start through the kernel mapping.
+    // SAFETY: page-aligned window VA of the mapped buddy block.
     Ok(unsafe { NonNull::new_unchecked(base) })
 }
 
@@ -904,8 +1885,13 @@ pub unsafe fn dealloc_large(ptr: NonNull<u8>, _layout: Layout) -> bool {
     let domain = DomainId::new(entry.domain);
     let order = entry.pages.trailing_zeros() as u8;
     let bytes = entry.pages * PAGE_SIZE_USIZE;
-    let phys = crate::PhysAddr::from_kernel_ptr(ptr.as_ptr());
-    free_pages(PhysFrame::new(phys), order);
+    // Unmap first (every CPU's TLB invalidated inside), then return
+    // the buddy block: no stale window translation may reach a
+    // recycled frame. The free itself touches no allocation bytes,
+    // so it needs no owner rights from a foreign scope.
+    let canon = crate::domain_heap::canonical(ptr.as_ptr() as u64);
+    unmap_window_range(domain, canon, entry.pages);
+    free_pages(PhysFrame::new(crate::PhysAddr::new(entry.phys)), order);
     super::note_large_free(order);
     let st = state(domain);
     st.large_footprint_bytes.fetch_sub(bytes, Ordering::Relaxed);
@@ -944,8 +1930,22 @@ pub fn reclaim_domain(domain: DomainId, target_pages: usize) -> usize {
                 break;
             }
             let mut frames = [0usize; 64];
-            let want = (target_pages - freed).min(frames.len());
-            let detached = {
+            let mut want = (target_pages - freed).min(frames.len());
+            if RESERVE_ARMED.load(Ordering::Relaxed) {
+                // Keep the atomic reserve floor: detaching a page
+                // removes `n_blocks` central blocks, and the reserve
+                // must survive reclaim or the next gated cold
+                // allocation fails exactly as it did before the
+                // reserve existed.
+                let central = class.central_free.load(Ordering::Relaxed);
+                want = want.min(central.saturating_sub(reserve_blocks(c)) / n_blocks);
+                if want == 0 {
+                    break;
+                }
+            }
+            // Detach validates the page's canary chain, which lives
+            // behind the owner's key/tag; reclaim runs from any scope.
+            let detached = with_owner_rights(domain, || {
                 let mut g = class.head.lock();
                 // SAFETY: class lock held; detached frames are consumed
                 // exactly once below, after unlocking.
@@ -960,12 +1960,15 @@ pub fn reclaim_domain(domain: DomainId, target_pages: usize) -> usize {
                     class.grown.fetch_sub(n * n_blocks, Ordering::Relaxed);
                 }
                 n
-            };
+            });
             if detached == 0 {
                 break;
             }
-            // SAFETY: exactly the detached prefix, once, no class lock held.
-            unsafe { super::free_detached_slab_frames(&frames[..detached]) };
+            // Unmap each detached window page and return its frame,
+            // exactly the detached prefix, once, no class lock held.
+            for &va in &frames[..detached] {
+                release_slab_page(va);
+            }
             freed += detached;
         }
     }
@@ -1074,10 +2077,28 @@ pub fn finish_reclaim_claim(domain: DomainId) {
 /// claims keep them on disjoint domains. Returns pages freed by this
 /// caller. Called from the slab maintenance tick.
 pub fn drain_over_watermark() -> usize {
+    // Refill the atomic reserve first: this maintenance point is
+    // the sleepable context a gated allocation that missed the
+    // reserve (or a gated prewarm) armed `wants_reclaim` for.
+    // Reclaim below keeps the floor.
+    refill_atomic_reserve();
     let mut freed = 0usize;
-    while let Some(domain) = claim_reclaim_work() {
-        freed += (reclaim_hook())(domain, usize::MAX);
+    while freed < DOMAIN_DRAIN_RECLAIM_PAGES {
+        let Some(domain) = claim_reclaim_work() else {
+            break;
+        };
+        let budget = DOMAIN_DRAIN_RECLAIM_PAGES - freed;
+        let n = (reclaim_hook())(domain, budget);
+        freed += n;
         finish_reclaim_claim(domain);
+        if n >= budget {
+            // Budget exhausted with (possibly) empty pages left:
+            // keep the flag armed so the next maintenance tick
+            // continues, instead of unmapping the whole hoard in
+            // this one.
+            state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+            break;
+        }
         // A domain still over its watermark after reclaiming every empty
         // page has live usage above the soft threshold; nothing more the
         // drain can do until frees arrive, and re-claiming it in this loop
@@ -1120,9 +2141,17 @@ pub struct DomainSlabStats {
     pub deferred_leaked_bytes: u64,
     pub deferred_pending: usize,
     pub quota_rejects: u64,
-    /// Allocations served from the shared heap because the domain's own slab
-    /// refused them.
-    pub shared_fallbacks: u64,
+    /// Past-quota driver allocations quarantined in the domain's
+    /// `domain_heap` window, charged over the limit. The shared-heap
+    /// fallback this replaced is closed: nothing is served from the
+    /// shared heap past a driver domain's quota.
+    pub quarantine_fallbacks: u64,
+    /// Live quarantined bytes, charged in `usage_bytes` over the limit.
+    pub quarantine_bytes: usize,
+    /// Whether this domain's slab pages are keyed/tagged on this CPU
+    /// (a PKS/MTE backend is live and the domain has a key/tag).
+    /// False means segregated window pages only.
+    pub protected: bool,
     pub reclaim_pages: u64,
 }
 
@@ -1158,7 +2187,12 @@ pub fn stats(domain: DomainId) -> DomainSlabStats {
         deferred_leaked_bytes: st.deferred_leaked_bytes.load(Ordering::Relaxed),
         deferred_pending: deferred_pending(domain),
         quota_rejects: st.quota_rejects.load(Ordering::Relaxed),
-        shared_fallbacks: st.shared_fallbacks.load(Ordering::Relaxed),
+        quarantine_fallbacks: st.quarantine_fallbacks.load(Ordering::Relaxed),
+        quarantine_bytes: st.quarantine_bytes.load(Ordering::Relaxed),
+        protected: matches!(
+            crate::domain_heap::protection_for(domain),
+            Some(crate::domain_heap::Protection::Key(_))
+        ),
         reclaim_pages: st.reclaim_pages.load(Ordering::Relaxed),
     }
 }
@@ -1563,10 +2597,11 @@ fn smoke_domain_slab_deferred_overflow_leaks() -> TestResult {
     TestResult::Pass
 }
 
-/// Past its quota a domain's slab still refuses, but the global allocator
-/// serves the allocation, small and large, from the shared heap, and the block
-/// goes back there.
-fn smoke_domain_slab_quota_falls_back_to_shared_heap() -> TestResult {
+/// Past its quota a domain's slab still refuses, and the global
+/// allocator quarantines the allocation — small and large — in the
+/// domain's own module-heap window, charged over the limit, instead
+/// of serving it from the shared heap. Freeing settles the charge.
+fn smoke_domain_slab_quota_quarantines_charged() -> TestResult {
     use crate::heap_backend::{HeapBackend, SLAB_BACKEND};
 
     mark_domains_ready();
@@ -1579,8 +2614,17 @@ fn smoke_domain_slab_quota_falls_back_to_shared_heap() -> TestResult {
     let before = stats(domain);
     set_enabled(true);
     let mut verdict = TestResult::Pass;
+    let mut expected_charge = 0usize;
     for size in [64usize, 4096, 3 * PAGE_SIZE_USIZE] {
         let layout = Layout::from_size_align(size, 16).expect("layout");
+        let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+        expected_charge += match class_for(need) {
+            Some(c) => class_size(c),
+            None => {
+                let order = pages_to_order(size.div_ceil(PAGE_SIZE_USIZE)).expect("order");
+                (1usize << order) * PAGE_SIZE_USIZE
+            }
+        };
         // The domain is recorded per CPU, so this one is kept for the scope.
         let (refused, block) = narf_lib::sync::without_interrupts(|| {
             let previous = narf_arch::enter_domain_scope(domain.raw());
@@ -1594,15 +2638,32 @@ fn smoke_domain_slab_quota_falls_back_to_shared_heap() -> TestResult {
             verdict = TestResult::Fail("an allocation past the quota was refused");
             break;
         };
-        // A large block has no slab frame; `large_live` below answers for it.
-        let own =
-            class_for(size).is_some() && owner(block).is_some_and(|(owner, _)| owner == domain);
+        // Quarantined: the domain's module-heap window, not its slab
+        // page and not the shared heap.
+        let quarantined = crate::domain_heap::owner(block.as_ptr()) == Some(domain)
+            && !in_slab_window(block.as_ptr() as usize);
+        let mid = stats(domain);
         // SAFETY: from this backend with this layout, freed once.
         unsafe { SLAB_BACKEND.dealloc(block.as_ptr(), layout) };
+        let after_free = stats(domain);
         if !refused {
             verdict = TestResult::Fail("the domain's slab ignored its quota");
-        } else if own {
-            verdict = TestResult::Fail("a block past the quota is the domain's");
+        } else if !quarantined {
+            verdict = TestResult::Fail("a block past the quota is not quarantined");
+        } else if mid.usage_bytes != before.usage_bytes + expected_charge
+            || mid.quarantine_bytes != before.quarantine_bytes + expected_charge
+        {
+            verdict = TestResult::Fail("quarantine was not charged over the limit");
+        } else if after_free.usage_bytes != before.usage_bytes
+            || after_free.quarantine_bytes != before.quarantine_bytes
+        {
+            verdict = TestResult::Fail("quarantine free did not settle the charge");
+        }
+        // The next size's charge expectation is cumulative only while
+        // its block is live; each block freed above.
+        expected_charge = 0;
+        if !matches!(verdict, TestResult::Pass) {
+            break;
         }
     }
     let after = stats(domain);
@@ -1612,18 +2673,129 @@ fn smoke_domain_slab_quota_falls_back_to_shared_heap() -> TestResult {
         return TestResult::Fail("valid limit write was refused");
     }
     if matches!(verdict, TestResult::Pass)
-        && (after.shared_fallbacks < before.shared_fallbacks + 3
-            || after.large_live > before.large_live)
+        && (after.quarantine_fallbacks < before.quarantine_fallbacks + 3
+            || after.large_live > before.large_live
+            || after.live_objects != before.live_objects)
     {
-        return TestResult::Fail("fallbacks were not counted, or charged to the domain");
+        return TestResult::Fail("quarantines were not counted, or charged as slab");
+    }
+    verdict
+}
+
+/// Domain slab pages live in the keyed window: a small and a large
+/// allocation are window VAs owned by the domain, with a frame
+/// behind them, and where a backend is live the leaf/tag carries
+/// the domain's key — the property the shared direct-map pages did
+/// not have.
+fn smoke_domain_slab_pages_are_keyed() -> TestResult {
+    mark_domains_ready();
+    let domain = DomainId::DRIVER_2;
+    let saved = stats(domain);
+    install_domain_policy(domain, 0, 0);
+    let mut verdict = TestResult::Pass;
+    for size in [64usize, 3 * PAGE_SIZE_USIZE] {
+        let layout = Layout::from_size_align(size, 16).expect("layout");
+        let ptr = match alloc_in_domain(layout, domain) {
+            Ok(p) => p,
+            Err(_) => {
+                verdict = TestResult::Fail("domain alloc failed");
+                break;
+            }
+        };
+        if !in_slab_window(ptr.as_ptr() as usize) {
+            verdict = TestResult::Fail("domain block is not in the slab window");
+        } else if phys_of(ptr).is_none() {
+            verdict = TestResult::Fail("domain block has no frame behind its window VA");
+        } else if size <= 4096 && owner(ptr).map(|(d, _)| d) != Some(domain) {
+            verdict = TestResult::Fail("owner() did not recover the allocating domain");
+        } else if stats(domain).protected {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let root = crate::bpf_text::kernel_root_for_mapping();
+                // SAFETY: recorded live kernel root; read-only walk.
+                let flags = root.and_then(|root| unsafe {
+                    crate::paging::flags_at(root, crate::VirtAddr::new(ptr.as_ptr() as u64))
+                });
+                if flags.map(|f| f.pk_of()) != Some(domain.raw()) {
+                    verdict = TestResult::Fail("slab page leaf does not carry the domain key");
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let want = crate::module_text::domain_tag_of(domain);
+                if want != Some(narf_arch::aarch64::mte::tag_of(ptr.as_ptr() as u64)) {
+                    verdict = TestResult::Fail("slab block pointer does not carry the domain tag");
+                }
+            }
+        }
+        // SAFETY: matching layout; freed exactly once.
+        unsafe { super::dealloc(ptr, layout) };
+        if !matches!(verdict, TestResult::Pass) {
+            break;
+        }
+    }
+    let _ = reclaim_domain(domain, usize::MAX);
+    install_domain_policy(domain, saved.limit_bytes, saved.watermark_bytes);
+    verdict
+}
+
+/// What a system call allocates is the shared heap's, small and large, and no
+/// quota is asked: the domain that user tasks run in has no slab of its own.
+fn smoke_domain_slab_user_tasks_use_the_shared_heap() -> TestResult {
+    mark_domains_ready();
+    let domain = DomainId::USERSPACE_K;
+    let saved = stats(domain);
+    let was_enabled = enabled();
+    install_domain_policy(domain, 0, 0);
+    // One byte: a quota that was asked would refuse every size.
+    let limited = set_limit(domain, 1).is_ok();
+    let before = stats(domain);
+    set_enabled(true);
+    let mut verdict = TestResult::Pass;
+    for size in [64usize, 4096, 66 * PAGE_SIZE_USIZE] {
+        let layout = Layout::from_size_align(size, 16).expect("layout");
+        // The domain is recorded per CPU, so this one is kept for the scope.
+        let block = narf_lib::sync::without_interrupts(|| {
+            let previous = narf_arch::enter_domain_scope(domain.raw());
+            let block = super::alloc(layout);
+            narf_arch::exit_domain_scope(previous);
+            block
+        });
+        let Ok(block) = block else {
+            verdict = TestResult::Fail("a user task's allocation was refused");
+            break;
+        };
+        let own =
+            class_for(size).is_some() && owner(block).is_some_and(|(owner, _)| owner == domain);
+        // SAFETY: from this allocator with this layout, freed once.
+        unsafe { super::dealloc(block, layout) };
+        if own {
+            verdict = TestResult::Fail("a user task's block is not the shared heap's");
+        }
+    }
+    let after = stats(domain);
+    set_enabled(was_enabled);
+    install_domain_policy(domain, saved.limit_bytes, saved.watermark_bytes);
+    if !limited {
+        return TestResult::Fail("valid limit write was refused");
+    }
+    if matches!(verdict, TestResult::Pass)
+        && (after.allocs != before.allocs || after.quota_rejects != before.quota_rejects)
+    {
+        return TestResult::Fail("a user task's allocation was counted in its domain");
     }
     verdict
 }
 
 kernel_test_in!(
     "memory/slab/domain",
-    smoke_domain_slab_quota_falls_back_to_shared_heap
+    smoke_domain_slab_user_tasks_use_the_shared_heap
 );
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_slab_quota_quarantines_charged
+);
+kernel_test_in!("memory/slab/domain", smoke_domain_slab_pages_are_keyed);
 kernel_test_in!(
     "memory/slab/domain",
     smoke_domain_slab_segregation_and_cross_free
@@ -1634,7 +2806,126 @@ kernel_test_in!(
 );
 kernel_test_in!("memory/slab/domain", smoke_domain_slab_quota_and_watermark);
 kernel_test_in!("memory/slab/domain", smoke_domain_slab_large);
+/// Inline domain reclaim is bounded and gated: under a spinlock it
+/// must not unmap anything (the unmap takes `pt_lock`), it flags the
+/// domain for the background drain, and the inline bound is one
+/// detach batch — never the old unbounded `usize::MAX`.
+fn smoke_domain_inline_reclaim_bounded_and_gated() -> TestResult {
+    if DOMAIN_INLINE_RECLAIM_PAGES == 0 || DOMAIN_INLINE_RECLAIM_PAGES > 64 {
+        return TestResult::Fail("inline domain reclaim bound is not one batch");
+    }
+    let domain = DomainId::DRIVER_4;
+    let was_wanted = state(domain).wants_reclaim.load(Ordering::Relaxed);
+    let before = inline_reclaim_deferred();
+    let lock = IrqSafeSpinLock::new(());
+    let freed = {
+        let _guard = lock.lock();
+        inline_reclaim_domain(domain)
+    };
+    let wanted = state(domain).wants_reclaim.load(Ordering::Relaxed);
+    if !was_wanted {
+        state(domain).wants_reclaim.store(false, Ordering::Relaxed);
+    }
+    if freed != 0 {
+        return TestResult::Fail("inline domain reclaim ran under a spinlock");
+    }
+    if inline_reclaim_deferred() <= before {
+        return TestResult::Fail("gated inline domain reclaim was not counted");
+    }
+    if !wanted {
+        return TestResult::Fail("gated inline reclaim did not flag background drain");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_inline_reclaim_bounded_and_gated
+);
 kernel_test_in!(
     "memory/slab/domain",
     smoke_domain_slab_parallel_reclaim_claims
 );
+
+/// A gated (spinlock-held) allocation in a cold domain scope pops
+/// the pre-grown reserve instead of failing on a grow it may not
+/// perform — the 32-byte DRIVER_1 panic at first task spawn
+/// (musl-demo/net, main ec7f5af9). The reserve is armed explicitly
+/// so the smoke does not depend on boot having enabled it.
+fn smoke_domain_atomic_reserve_serves_gated_alloc() -> TestResult {
+    mark_domains_ready();
+    let was_enabled = enabled();
+    set_enabled(true);
+    prewarm_atomic_reserve();
+    let domain = DomainId::DRIVER_1;
+    let layout = Layout::from_size_align(32, 8).expect("layout");
+    let lock = IrqSafeSpinLock::new(());
+    let ptr = {
+        let _guard = lock.lock();
+        alloc_in_domain(layout, domain)
+    };
+    set_enabled(was_enabled);
+    let ptr = match ptr {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("gated domain allocation missed the reserve"),
+    };
+    let owned = owner(ptr).map(|(d, _)| d) == Some(domain);
+    // SAFETY: matching layout; freed exactly once.
+    unsafe { super::dealloc(ptr, layout) };
+    if !owned {
+        return TestResult::Fail("reserve block is not owned by the domain");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_atomic_reserve_serves_gated_alloc
+);
+
+/// The word-wise VA claim scan agrees with a bit-by-bit first fit,
+/// across word edges and a ragged window end, and claim/release
+/// round-trips through the word-wise bit writer.
+fn smoke_domain_slab_va_claim_word_scan() -> TestResult {
+    // Deterministic pseudo-random claimed sets at several densities.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for total in [1usize, 63, 64, 65, 130, 256, 300] {
+        for density in 0..3 {
+            let mut used = [0u64; 5];
+            for word in &mut used {
+                *word = match density {
+                    0 => next() & next() & next(),
+                    1 => next(),
+                    _ => next() | next(),
+                };
+            }
+            for n in [1usize, 2, 17, 64, 65, 129, 300] {
+                let brute = (0..=total.saturating_sub(n)).find(|&start| {
+                    n <= total && (start..start + n).all(|i| used[i / 64] & (1u64 << (i % 64)) == 0)
+                });
+                if find_clear_run(&used, total, n) != brute {
+                    return TestResult::Fail("find_clear_run disagrees with first fit");
+                }
+            }
+        }
+    }
+    // Claim then release a run crossing a word edge restores the set.
+    let mut used = [0u64; 4];
+    write_va_bits(&mut used, true, 60, 130);
+    if find_clear_run(&used, 256, 60) != Some(0)
+        || find_clear_run(&used, 256, 61) != Some(190)
+        || find_clear_run(&used, 256, 67).is_some()
+    {
+        return TestResult::Fail("write_va_bits claimed the wrong run");
+    }
+    write_va_bits(&mut used, false, 60, 130);
+    if used != [0; 4] {
+        return TestResult::Fail("write_va_bits did not release the run");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/slab/domain", smoke_domain_slab_va_claim_word_scan);

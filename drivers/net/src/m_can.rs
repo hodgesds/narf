@@ -987,8 +987,8 @@ mod tests {
                 return inner.ram.get(index).copied().unwrap_or(0);
             }
             match offset {
-                regs::RXF0S => (inner.rx.len() as u32 & 0x7f) | (0 << 8),
-                regs::TXFQS => ((inner.tx_put as u32 & 0x1f) << 16),
+                regs::RXF0S => inner.rx.len() as u32 & 0x7f,
+                regs::TXFQS => (inner.tx_put as u32 & 0x1f) << 16,
                 _ => inner.regs[offset / 4],
             }
         }

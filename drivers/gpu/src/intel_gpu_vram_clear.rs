@@ -29,7 +29,7 @@ const CHUNK: u64 = 64 * 1024 * 1024;
 /// not claim it first, or the second claim fails with `InvalidData`.
 pub(crate) fn prepare_vram_clear(
     platform: GtPlatform,
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> Result<ResidentBatch, FsError> {
     if !platform.is_dg2() {
         return Err(FsError::Unsupported);
@@ -145,7 +145,7 @@ pub(crate) fn system_ccs_clear_words(size: u64) -> Vec<u32> {
 /// means uncompressed, so data written through uncompressed PATs survives.
 pub(crate) fn prepare_system_ccs_clear(
     platform: GtPlatform,
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> Result<ResidentBatch, FsError> {
     if !platform.is_headless_integrated() || object.is_vram() || object.is_userptr() {
         return Err(FsError::Unsupported);
@@ -204,7 +204,9 @@ pub(crate) fn prepare_system_ccs_clear(
 /// BMG ordinary PAT2 local data is never interpreted through compressed PATs.
 /// Fresh GPU-only ranges are initialized through the existing source MEM_COPY
 /// codec, from private WB zero storage that can never be mmaped or exported.
-pub(crate) fn prepare_smallbar_clear(object: Arc<GemObject>) -> Result<ResidentBatch, FsError> {
+pub(crate) fn prepare_smallbar_clear(
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+) -> Result<ResidentBatch, FsError> {
     object.begin_gpu_vram_clear()?;
     let size = object.size();
     if size == 0 || size & 4095 != 0 || size > 128 * 1024 * 1024 {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Production Device/Radio/Packet, actual Narf-Rings and kernel DHCP. The
 //! shared AR9285 fixture reacts only after reading actual doorbell DMA.
@@ -635,7 +636,7 @@ kernel_test_in!(
 );
 
 fn direct(device: &TestDevice, bytes: &[u8], meta: narf_net::TxMeta) {
-    let buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0).unwrap();
+    let buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0).unwrap();
     let mut frame = Frame::new(buffer, bytes.len() as u32);
     frame.payload_mut().copy_from_slice(bytes);
     frame.set_tx_meta(meta);

@@ -211,7 +211,7 @@ fn smoke_serdev_acpi_lookup() -> TestResult {
         data_bits: 3,
         endianness_big: false,
         slave_mode: false,
-        resource_source: String::from(source),
+        resource_source: narf_aml::SharedString::from(source),
         resource_source_index: 0,
     };
     let known = |_: &str, path: &str| path.starts_with("\\_SB.UAR").then(|| String::from(path));

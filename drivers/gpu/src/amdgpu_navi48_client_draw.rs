@@ -4,7 +4,7 @@
 
 //! Actual GFX12 NGG/PS rectangle through native client jobs and distinct roots.
 //! Uncertain jobs keep every code, data, geometry-ring and page-table owner.
-use super::{Arc, OWNER, READ_GENERATION, SHADER_PROOF, SUBMITTER};
+use super::{OWNER, READ_GENERATION, SHADER_PROOF, SUBMITTER};
 use crate::amdgpu_cs::{Ib, Submission, Submitter};
 use crate::amdgpu_gfx12_draw::{self as draw, Fixture, Inputs};
 use crate::amdgpu_navi48_interrupts::{NativeObserver, Observer, Source};
@@ -12,7 +12,7 @@ use crate::{amdgpu_ctx, amdgpu_gem as gem, amdgpu_uapi as uapi, amdgpu_vm as vm}
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Proof {
@@ -31,10 +31,10 @@ struct Client {
     _gem: gem::GemState,
     _contexts: amdgpu_ctx::CtxState,
     vm: vm::VmState,
-    objects: [Arc<gem::GemObject>; 2],
-    placements: [Arc<gem::GemPlacement>; 2],
+    objects: [narf_lib::tcb_arena::TcbArc<gem::GemObject>; 2],
+    placements: [narf_lib::tcb_arena::TcbArc<gem::GemPlacement>; 2],
     context: u32,
-    health: Arc<amdgpu_ctx::Health>,
+    health: narf_lib::tcb_arena::TcbArc<amdgpu_ctx::Health>,
 }
 impl Client {
     fn load(&self, offset: u64) -> Option<u64> {
@@ -56,8 +56,9 @@ struct Owned {
     fixture: Fixture,
     clients: [Client; 2],
 }
-static RETAINED: Mutex<Option<Owned>> = Mutex::new(None);
-static RESULT: IrqSafeSpinLock<Option<(u64, Result<Proof, FsError>)>> = IrqSafeSpinLock::new(None);
+static RETAINED: SharedMutex<Option<Owned>> = SharedMutex::new(None);
+static RESULT: SharedRegistryLock<Option<(u64, Result<Proof, FsError>)>> =
+    SharedRegistryLock::new(None);
 pub(super) fn result(generation: u64) -> Option<Result<Proof, FsError>> {
     RESULT
         .lock()
@@ -108,8 +109,8 @@ fn prepare(card: u32, gate: &gem::PlacementGuard, inputs: Inputs) -> Result<Owne
         || a.vm.pasid().is_none()
         || b.vm.pasid().is_none()
         || a.vm.pasid() == b.vm.pasid()
-        || Arc::ptr_eq(&a.objects[0], &b.objects[0])
-        || Arc::ptr_eq(&a.objects[1], &b.objects[1])
+        || narf_lib::tcb_arena::TcbArc::ptr_eq(&a.objects[0], &b.objects[0])
+        || narf_lib::tcb_arena::TcbArc::ptr_eq(&a.objects[1], &b.objects[1])
     {
         return Err(FsError::InvalidData);
     }

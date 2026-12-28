@@ -40,7 +40,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -59,8 +59,8 @@ struct TxQueueXps {
     tx_maxrate: u32,
 }
 
-static QUEUES: IrqSafeSpinLock<BTreeMap<(DevUid, u16), TxQueueXps>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static QUEUES: IrqSafeSpinLock<TcbMap<(DevUid, u16), TxQueueXps>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 /// `xps_needed`: queues with a non-empty `xps_cpus` map.
 static XPS_NEEDED: AtomicUsize = AtomicUsize::new(0);
 /// `xps_rxqs_needed`: queues with a non-empty `xps_rxqs` map.
@@ -77,7 +77,7 @@ pub fn xps_rxqs_needed() -> bool {
     XPS_RXQS_NEEDED.load(Ordering::Acquire) != 0
 }
 
-fn recount_locked(queues: &BTreeMap<(DevUid, u16), TxQueueXps>) {
+fn recount_locked(queues: &crate::tcb_map::TcbMap<(DevUid, u16), TxQueueXps>) {
     XPS_NEEDED.store(
         queues.values().filter(|q| !q.cpus.is_empty()).count(),
         Ordering::Release,
@@ -163,7 +163,7 @@ pub fn set_tx_maxrate(uid: DevUid, queue: u16, rate: u32) {
 /// CPU or the receive-queue one) claims `key`, in queue order: one
 /// entry of Linux's reverse map (`xps_map->queues`).
 fn queues_claiming(
-    queues: &BTreeMap<(DevUid, u16), TxQueueXps>,
+    queues: &crate::tcb_map::TcbMap<(DevUid, u16), TxQueueXps>,
     uid: DevUid,
     num_tx_queues: u16,
     key: usize,

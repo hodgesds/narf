@@ -182,27 +182,35 @@ fn spawn_input_pump_task() {
         let irq = input_pci::with_at(idx, |c| c.irq_vector).flatten();
         // Stackful: virtio-input pump awaits IRQ or sleep
         // periodically; preemption-capped against real-HW IRQ
-        // delivery quirks.
-        narf_scheduler::spawn_stackful(async move {
-            loop {
-                if let Some(v) = irq {
-                    // 100 ms deadline so if the IRQ stops
-                    // delivering (real-HW MSI-X misconfig), we
-                    // still re-poll the device every cycle. The
-                    // drain_events() call below works the same
-                    // whether woken by IRQ or timeout.
-                    let _ =
-                        narf_interrupts::wait_for_irq_until(v, narf_time::Deadline::after_ms(100))
-                            .await;
-                } else {
-                    narf_time::sleep_cycles(PUMP_CYCLES).await;
+        // delivery quirks. Declared DRIVER_3 (#4011 S4): the
+        // event/status queues label DRIVER_3 and events report by
+        // value into the input ring; registration was the FRAME
+        // probe phase before this spawn.
+        narf_scheduler::spawn_stackful_in_domain(
+            async move {
+                loop {
+                    if let Some(v) = irq {
+                        // 100 ms deadline so if the IRQ stops
+                        // delivering (real-HW MSI-X misconfig), we
+                        // still re-poll the device every cycle. The
+                        // drain_events() call below works the same
+                        // whether woken by IRQ or timeout.
+                        let _ = narf_interrupts::wait_for_irq_until(
+                            v,
+                            narf_time::Deadline::after_ms(100),
+                        )
+                        .await;
+                    } else {
+                        narf_time::sleep_cycles(PUMP_CYCLES).await;
+                    }
+                    let _ = input_pci::with_at(idx, |c| {
+                        let _ = c.drain_events();
+                        c.sync_leds();
+                    });
                 }
-                let _ = input_pci::with_at(idx, |c| {
-                    let _ = c.drain_events();
-                    c.sync_leds();
-                });
-            }
-        });
+            },
+            narf_lib::id::DomainId::DRIVER_3,
+        );
     }
 }
 

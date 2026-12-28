@@ -14,8 +14,9 @@
 //! costs one digest per data block. Corrupt blocks are repaired from
 //! Reed-Solomon parity when the table names some ([`fec`]).
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, TryReserveError};
+use alloc::collections::TryReserveError;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -173,9 +174,9 @@ impl Tree {
 /// Verified hash blocks, the least recently used going first.
 struct Cache {
     /// By block number, with the time of the last use.
-    blocks: BTreeMap<u64, (u64, Arc<Vec<u8>>)>,
+    blocks: TcbMap<u64, (u64, Arc<Vec<u8>>)>,
     /// Block numbers by time of last use.
-    order: BTreeMap<u64, u64>,
+    order: TcbMap<u64, u64>,
     clock: u64,
     max: usize,
 }
@@ -755,8 +756,8 @@ pub(super) fn ctr(
         tasklet: options.tasklet,
         fec,
         cache: IrqSafeSpinLock::new(Cache {
-            blocks: BTreeMap::new(),
-            order: BTreeMap::new(),
+            blocks: TcbMap::new(),
+            order: TcbMap::new(),
             clock: 0,
             max: (CACHE_BYTES >> hash_bits).max(4),
         }),

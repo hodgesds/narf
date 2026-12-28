@@ -33,7 +33,7 @@ fn fixture() -> (AmdGpu, Vec<u32>, GenericFb, u64) {
 }
 fn phoenix_inherited_scanout_requires_exact_live_linear_surface() -> TestResult {
     let (mut gpu, mut words, fb, base) = fixture();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     assert_eq!(
         crate::amdgpu_platform::inherited_pipe(&gpu, cap, fb, base),
         Ok((2, 0x8000002000))
@@ -73,7 +73,7 @@ kernel_test_in!(
 );
 fn phoenix_native_flip_uses_dcn314_offsets_and_latch_proof() -> TestResult {
     let (gpu, mut words, _, _) = fixture();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: fixture exclusively owns bounded inert register memory.
     let mut flip = unsafe { Flip::new_phoenix(&gpu, cap, 2) }.unwrap();
     let base = 0x34c0;
@@ -100,7 +100,14 @@ fn phoenix_native_flip_uses_dcn314_offsets_and_latch_proof() -> TestResult {
     assert!(flip.program(0x8000200000).is_err());
     assert_eq!(words[h + 0x60a], before);
     // SAFETY: constructors validate the inert fixture and perform no I/O.
-    assert!(unsafe { Flip::new_phoenix(&gpu, Cap::bootstrap(), 4) }.is_err());
+    assert!(unsafe {
+        Flip::new_phoenix(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            4,
+        )
+    }
+    .is_err());
     TestResult::Pass
 }
 kernel_test_in!(
@@ -246,7 +253,7 @@ struct Scanout {
     display: Display,
     words: Vec<u32>,
     cap: Cap<BusDeviceCap, Write>,
-    buffers: Vec<alloc::sync::Arc<crate::amdgpu_gem::GemObject>>,
+    buffers: Vec<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>>,
     card: u32,
     _state: crate::amdgpu_gem::GemState,
     _memory: narf_driver_runtime::DmaBuffer,
@@ -260,7 +267,7 @@ impl Scanout {
     fn new(card: u32) -> Self {
         use crate::amdgpu_gem::{self as gem, VramHeap};
         use narf_driver_runtime::{alloc_coherent, DomainId};
-        let memory = alloc_coherent(16 * 4096, DomainId::DRIVER_0).unwrap();
+        let memory = alloc_coherent(16 * 4096, DomainId::DRIVER_2).unwrap();
         let map = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(memory.dma_addr().raw()),
             virt: memory.cpu_mut_ptr_at::<u8>(0) as u64,
@@ -295,7 +302,8 @@ impl Scanout {
             .collect();
         let (gpu, mut words, _, _) = fixture();
         words[Self::CNTL] |= Self::NO_OUTSTANDING;
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         // SAFETY: exclusively owned inert register fixture, no hardware fetches it.
         let flip = unsafe { Flip::new_phoenix(&gpu, cap, 2) }.unwrap();
         // SAFETY: same inert pipe, already modeled as enabled by fixture().

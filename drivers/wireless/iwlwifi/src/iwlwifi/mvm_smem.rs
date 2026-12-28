@@ -12,7 +12,7 @@ pub use super::super::gen2_smem::SharedMemory;
 impl Owner {
     pub(super) async fn prepare_shared_memory_using(
         &mut self,
-        policy: &mut impl FnMut() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if self.power.shared_memory.is_some() {
             return Ok(());

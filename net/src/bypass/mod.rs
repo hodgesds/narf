@@ -91,8 +91,8 @@
 //!
 //! - eBPF XDP programs — NARF has no eBPF runtime today. The
 //!   classifier table is the only matching mechanism.
-//! - IOMMU / VFIO pass-through — assumed in DPDK; NARF's
-//!   `narf_io::alloc_coherent` is the substitute pinned-DMA path.
+//! - VFIO userspace device assignment — UMEM is CPU staging storage;
+//!   native NIC leases use requester-scoped IOMMU mappings before DMA.
 //! - sk_msg / SKMSG redirection — Linux's socket-layer redirect
 //!   without going through the NIC.
 //!

@@ -601,10 +601,7 @@ impl<I: Io> Engine<I> {
             if base < fb
                 || base.checked_add(BYTES).is_none_or(|v| v > end)
                 || end >= 1 << 48
-                || aperture.start != end
-                || aperture.size != 2 << 20
-                || aperture.source != end
-                || aperture.destination != end + 4096
+                || !aperture.follows(end)
                 || target.len != 8192
                 || checked(io.read(l.nbio + 0x12d * 4))? != 0x7f000
             {
@@ -733,13 +730,7 @@ impl<I: Io> Engine<I> {
         let l = self.layout;
         let map = self.memory.mapping();
         let db = self.doorbells;
-        if aperture.start >= (1 << 48) - (2 << 20)
-            || aperture.start % (2 << 20) != 0
-            || aperture.source != aperture.start
-            || aperture.destination != aperture.start + 4096
-            || aperture.size != 2 << 20
-            || target.len != 8192
-        {
+        if !aperture.is_valid() || target.len != 8192 {
             return Err(Error::Invalid);
         }
         let mut msi_verified = true;
@@ -1014,13 +1005,7 @@ impl<I: Io> Engine<I> {
         target: MmioRegion,
     ) -> Result<crate::amdgpu_gfx12_shader::Proof, Error> {
         use crate::amdgpu_gfx12_shader as shader;
-        if aperture.start >= (1 << 48) - (2 << 20)
-            || aperture.start % (2 << 20) != 0
-            || aperture.source != aperture.start
-            || aperture.destination != aperture.start + 4096
-            || aperture.size != 2 << 20
-            || target.len != 8192
-        {
+        if !aperture.is_valid() || target.len != 8192 {
             return Err(Error::Invalid);
         }
         let l = self.layout;

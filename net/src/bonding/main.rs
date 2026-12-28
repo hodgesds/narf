@@ -369,7 +369,7 @@ fn bond_sync_rx_mode_once(bond: &BondDev) -> Result<(), i32> {
             want.addrs.push(lacpdu);
         }
         let backup = RxMode {
-            addrs: arp::ns_maddrs(&s.params),
+            addrs: arp::ns_maddrs(&s.params).into(),
             ..RxMode::default()
         };
         s.slaves
@@ -945,7 +945,7 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot, vids: Vec<(u16, u16)>) {
         prio: 0,
         queue_id: 0,
         rx: RxMode::default(),
-        vids,
+        vids: vids.into_iter().collect(),
         tlb_load: 0,
         ad: ad::AdSlave::default(),
         arp: arp::Times::default(),

@@ -20,7 +20,7 @@
 //! tolerates length variation by revision.
 
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// MADT subtable type: GIC CPU Interface (GICC).
 pub const MADT_TYPE_GICC: u8 = 0x0b;
@@ -128,13 +128,27 @@ pub struct GicIts {
 }
 
 /// The GIC subtables of one MADT.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Arena-backed buffers: the published discovery
+/// (`DISCOVERED`) is read from interrupt-controller bring-up
+/// and driver probe across domains, so its lists must not key
+/// to whoever parsed/published them.
+#[derive(Clone, Debug, Default)]
 pub struct MadtGic {
-    pub cpu_interfaces: Vec<Gicc>,
+    pub cpu_interfaces: narf_lib::tcb_arena::TcbVec<Gicc>,
     pub distributor: Option<Gicd>,
-    pub redistributors: Vec<Gicr>,
-    pub translators: Vec<GicIts>,
+    pub redistributors: narf_lib::tcb_arena::TcbVec<Gicr>,
+    pub translators: narf_lib::tcb_arena::TcbVec<GicIts>,
 }
+
+impl PartialEq for MadtGic {
+    fn eq(&self, other: &Self) -> bool {
+        self.cpu_interfaces.as_slice() == other.cpu_interfaces.as_slice()
+            && self.distributor == other.distributor
+            && self.redistributors.as_slice() == other.redistributors.as_slice()
+            && self.translators.as_slice() == other.translators.as_slice()
+    }
+}
+impl Eq for MadtGic {}
 
 impl MadtGic {
     /// MPIDR affinities of the CPUs ACPI says are present
@@ -295,8 +309,8 @@ pub fn parse_gtdt(table: &[u8]) -> Option<Gtdt> {
 /// ACPI described a usable distributor. `None` keeps every
 /// consumer on the device-tree path, as Linux falls back when
 /// `acpi_disabled` / the MADT has no GICD.
-static DISCOVERED: IrqSafeSpinLock<Option<MadtGic>> = IrqSafeSpinLock::new(None);
-static DISCOVERED_GTDT: IrqSafeSpinLock<Option<Gtdt>> = IrqSafeSpinLock::new(None);
+static DISCOVERED: SharedRegistryLock<Option<MadtGic>> = SharedRegistryLock::new(None);
+static DISCOVERED_GTDT: SharedRegistryLock<Option<Gtdt>> = SharedRegistryLock::new(None);
 
 /// Publish boot discovery. Refused (returns `false`, nothing
 /// stored) when the MADT carries no usable distributor: a
@@ -356,15 +370,14 @@ impl MadtGic {
 #[cfg(any(test, feature = "kernel-test"))]
 mod flood2_3222_tests {
     use super::*;
-    use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_acpi_gicd_distributor_decision() -> TestResult {
         let mut madt = MadtGic {
-            cpu_interfaces: Vec::new(),
+            cpu_interfaces: narf_lib::tcb_arena::TcbVec::new(),
             distributor: None,
-            redistributors: Vec::new(),
-            translators: Vec::new(),
+            redistributors: narf_lib::tcb_arena::TcbVec::new(),
+            translators: narf_lib::tcb_arena::TcbVec::new(),
         };
         if madt.distributor().is_some() {
             return TestResult::Fail("missing GICD must not map");

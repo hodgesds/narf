@@ -71,7 +71,8 @@ fn smoke_ae_nasr3_original_port_profile_refuses_legacy_upgrade_and_revocation() 
             2 => ht_record(&binding),
             _ => aspm_record(&binding),
         };
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let program =
             Arc::new(StationProgram::parse(binding.clone(), &bytes, Some([1; 32]), cap).unwrap());
         kt_assert_eq!(program.aspm(), profile == 3);
@@ -123,7 +124,8 @@ fn smoke_ae_nasr2_profile_and_active_rate_mask_never_upgrade_legacy() -> TestRes
     let binding = run(root.completed_binding()).unwrap();
     let legacy = record(&binding);
     let ht = ht_record(&binding);
-    let source = Cap::bootstrap();
+    let source =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let first = StationProgram::parse(binding.clone(), &legacy, Some([1; 32]), source).unwrap();
     let second = StationProgram::parse(binding.clone(), &ht, Some([1; 32]), source).unwrap();
     let domain = database.snapshot().unwrap();
@@ -172,7 +174,7 @@ fn smoke_ae_nasr_independent_joint_measurements_and_old_record_refusal() -> Test
     kt_assert_eq!(finish(&root), Ok(()));
     let binding = run(root.completed_binding()).unwrap();
     let b = record(&binding);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let program = StationProgram::parse(binding.clone(), &b, Some([1; 32]), cap).unwrap();
     let grant = program.grant_for(&database.snapshot().unwrap()).unwrap();
     for rate in 0..20 {
@@ -284,7 +286,8 @@ fn smoke_ae_nasr_original_port_native_ring_publication_and_retention() -> TestRe
         kt_assert_eq!(finish(&root), Ok(()));
         let binding = run(root.completed_binding()).unwrap();
         let b = record(&binding);
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let program = Arc::new(StationProgram::parse(binding, &b, Some([1; 32]), cap).unwrap());
         let grant = program.grant_for(&database.snapshot().unwrap()).unwrap();
         let original = run(root.claim_station_port(program.clone(), grant)).unwrap();
@@ -367,7 +370,8 @@ fn smoke_ae_nasr_scalar_retirement_closes_last_and_outer_scope_reenters() -> Tes
         kt_assert_eq!(finish(&root), Ok(()));
         let binding = run(root.completed_binding()).unwrap();
         let bytes = record(&binding);
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let program = Arc::new(StationProgram::parse(binding, &bytes, Some([1; 32]), cap).unwrap());
         let grant = program.grant_for(&database.snapshot().unwrap()).unwrap();
         let original = run(root.claim_station_port(program, grant)).unwrap();
@@ -438,7 +442,8 @@ fn smoke_ae_nasr_source_loss_uses_current_pci_only_for_restrictive_close() -> Te
         kt_assert_eq!(finish(&root), Ok(()));
         let binding = run(root.completed_binding()).unwrap();
         let bytes = record(&binding);
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let program = Arc::new(StationProgram::parse(binding, &bytes, Some([1; 32]), cap).unwrap());
         let grant = program.grant_for(&database.snapshot().unwrap()).unwrap();
         let original = run(root.claim_station_port(program, grant)).unwrap();
@@ -506,7 +511,8 @@ fn smoke_ae_original_coex_moves_into_retained_mac_prefix_without_live_grant() ->
         kt_assert_eq!(finish(&root), Ok(()));
         let binding = run(root.completed_binding()).unwrap();
         let bytes = record(&binding);
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let program =
             Arc::new(StationProgram::parse(binding.clone(), &bytes, Some([1; 32]), cap).unwrap());
         let grant = program.grant_for(&database.snapshot().unwrap()).unwrap();

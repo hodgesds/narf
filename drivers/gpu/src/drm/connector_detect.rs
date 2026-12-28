@@ -26,7 +26,6 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -38,7 +37,8 @@ use super::connector_state::ConnectorForce;
 pub type ConnectorDetect = Arc<dyn Fn(u32) -> Option<ConnectorStatus> + Send + Sync>;
 
 /// The registered callbacks, by card index.
-static DETECT: IrqSafeSpinLock<Vec<(u32, ConnectorDetect)>> = IrqSafeSpinLock::new(Vec::new());
+static DETECT: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, ConnectorDetect)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Make `detect` card `card`'s connector detection, replacing any earlier.
 pub fn set_connector_detect(card: u32, detect: ConnectorDetect) {

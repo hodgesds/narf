@@ -8,6 +8,7 @@
 // Adapts NARF's runtime
 // handoff queues, drivers/wireless/ath11k/src/ath11k/runtime.rs,
 // https://github.com/hodgesds/narf at 8e16087caf54b97590fd0bb1ed7710d6ce8f2b80.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The `wlan%d` network interface: `narf_net::Interface` (frame rings,
 //! MAC, MTU, carrier) + `narf_wireless::WirelessNetIface` (scan /
@@ -550,7 +551,7 @@ pub struct NetdevStats {
 }
 
 fn alloc_frame(bytes: &[u8]) -> Option<Frame> {
-    let buf = narf_io::alloc_coherent(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let buf = narf_io::alloc_staging(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0).ok()?;
     let mut f = Frame::new(buf, bytes.len() as u32);
     f.payload_mut().copy_from_slice(bytes);
     Some(f)
@@ -4854,6 +4855,7 @@ struct Transport {
 /// dispatch callbacks can route to it from the moment the stack knows
 /// the name. Factoring this out keeps PCI and AHB registration from
 /// drifting apart — the exact failure mode the AHB side just fixed.
+#[inline(never)]
 fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     dev: Arc<Ath11kNetdev<Io, Irq, Q>>,
     tx_cons: Consumer<Frame, TX_RING_N>,
@@ -4939,6 +4941,7 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
 /// The radio's first netdev owns its system PM; any other one was asked for by
 /// user space (`NL80211_CMD_NEW_INTERFACE`), and only that one can fail, when its
 /// name is taken.
+#[inline(never)]
 fn register_pci_netdev(
     dev: Arc<PciNetdev>,
     tx_cons: Consumer<Frame, TX_RING_N>,

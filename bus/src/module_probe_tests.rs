@@ -28,7 +28,8 @@ fn module_probe_preparation_uses_exact_fresh_context_authority() -> TestResult {
     };
     const OWNER: u64 = 0xffff_ffff_7311;
     const TOKEN: u64 = 0xffff_ffff_7312;
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     install_device_ctx(OWNER, TOKEN, device, cap);
     struct Restore;
     impl Drop for Restore {

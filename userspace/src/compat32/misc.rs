@@ -68,7 +68,8 @@ fn join(low: u64, high: u64) -> u64 {
 /// (250), `sys_ia32_fadvise64_64(fd, off_lo, off_hi, len_lo, len_hi,
 /// advice)` (272), `sys_ia32_readahead(fd, off_lo, off_hi, count)` (225)
 /// and `sys_ia32_sync_file_range(fd, off_lo, off_hi, n_lo, n_hi, flags)`
-/// (314): the native call on the joined 64-bit values.
+/// (314), and `compat_sys_fanotify_mark(fd, flags, mask_lo, mask_hi, dfd,
+/// path)` (339): the native call on the joined 64-bit values.
 pub(crate) fn split_offsets(ctx: &mut dyn TrapContext, nr: u32) -> Option<Syscall> {
     use super::table::nr::*;
     let a = *ctx.args();
@@ -105,6 +106,17 @@ pub(crate) fn split_offsets(ctx: &mut dyn TrapContext, nr: u32) -> Option<Syscal
                 join(a.arg3, a.arg4),
                 sx(a.arg5),
                 0,
+                0,
+            ),
+        ),
+        FANOTIFY_MARK => (
+            Syscall::FanotifyMark,
+            args(
+                sx(a.arg0),
+                a.arg1,
+                join(a.arg2, a.arg3),
+                sx(a.arg4),
+                a.arg5,
                 0,
             ),
         ),

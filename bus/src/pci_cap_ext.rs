@@ -321,8 +321,9 @@ pub trait AerListener: Send + Sync {
     fn on_aer(&self, ev: AerEvent);
 }
 
-static AER_LISTENERS: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<dyn AerListener>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static AER_LISTENERS: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<Arc<dyn AerListener>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register an AER listener. Not cap-gated today — error
 /// observation is considered system-wide telemetry rather than
@@ -338,7 +339,7 @@ pub fn register_aer_listener(listener: Arc<dyn AerListener>) {
 pub fn dispatch_aer(ev: AerEvent) {
     let list: Vec<Arc<dyn AerListener>> = {
         let g = AER_LISTENERS.lock();
-        g.clone()
+        g.clone().into()
     };
     for l in list.iter() {
         l.on_aer(ev);

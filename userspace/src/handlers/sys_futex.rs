@@ -131,8 +131,7 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
         FUTEX_CMP_REQUEUE_PI => {
             let (nr_wake, nr_requeue) = (val as i32, args.arg3 as i32);
             let (uaddr2, cmpval) = (args.arg4, args.arg5 as u32);
-            let moved =
-                futex_cmp_requeue_pi(private, uaddr, uaddr2, nr_wake, nr_requeue, cmpval);
+            let moved = futex_cmp_requeue_pi(private, uaddr, uaddr2, nr_wake, nr_requeue, cmpval);
             ctx.set_return(match moved {
                 Ok(moved) => SyscallReturn::ok(moved as u64),
                 Err(errno) => errno_ret(errno),
@@ -238,7 +237,10 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
                                 (*u).futex_restart_uaddr.store(uaddr, Ordering::Release);
                             }
                         }
-                        restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_RESTARTBLOCK);
+                        restart_interrupted_syscall(
+                            ctx,
+                            crate::user_task::SYSCALL_RESTART_RESTARTBLOCK,
+                        );
                     }
                 }
             }
@@ -344,7 +346,12 @@ fn futex_lock_pi(
         Err(EDEADLK)
     } else {
         let arm = |waker: &core::task::Waker| waiting.arm(waker);
-        Ok(wait_event_interruptible(ctx, deadline, || waiting.granted(), arm))
+        Ok(wait_event_interruptible(
+            ctx,
+            deadline,
+            || waiting.granted(),
+            arm,
+        ))
     };
     // The lock may have been granted in the last moment.
     let errno = match (waiting.finish(), end) {

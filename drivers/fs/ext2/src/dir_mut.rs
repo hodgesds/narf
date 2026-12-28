@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::{FsError, NewDirAttrs};
 
-use super::dir::{check_dir_entry, ftype, splice};
+use super::dir::{check_dir_entry, ftype, rec_len_from_disk, splice};
 use super::htree::{self, DxRoot};
 use super::inode::{Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use super::metadata_csum;
@@ -49,6 +49,12 @@ fn ftype_for_mode(mode: u16) -> u8 {
         S_IFIFO => ftype::FIFO,
         _ => ftype::UNKNOWN,
     }
+}
+
+/// Whether the record that directory block `block` opens with spans all of
+/// it, as the fake one of a `dx_node` does.
+fn first_record_fills(block: &[u8]) -> bool {
+    rec_len_from_disk([block[4], block[5]]) as usize == block.len()
 }
 
 /// `EXT4_LINK_MAX`.
@@ -167,9 +173,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             && usize::from(u16::from_le_bytes([block[16], block[17]])) == block.len() - 12
             && block[24..28] == [0; 4]
             && block[29] == 8;
-        let dx_node_shape = block.len() >= 8
-            && block[0..4] == [0; 4]
-            && usize::from(u16::from_le_bytes([block[4], block[5]])) == block.len();
+        let dx_node_shape = block.len() >= 8 && block[0..4] == [0; 4] && first_record_fills(block);
         let ok = if dir.is_htree() && ((logical == 0 && dx_root_shape) || dx_node_shape) {
             metadata_csum::verify_htree_block_checksum(
                 &self.superblock,
@@ -375,7 +379,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let mut node = vec![0u8; bs];
             self.read_block(phys, &mut node).await?;
             // A dx_node opens with a fake dirent spanning the block.
-            if node[0..4] != [0; 4] || usize::from(u16::from_le_bytes([node[4], node[5]])) != bs {
+            if node[0..4] != [0; 4] || !first_record_fills(&node) {
                 return Err(FsError::Corrupted);
             }
             if self
@@ -430,7 +434,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .map_err(DxLookupError::Fail)?;
         // A dx node opens with a fake dirent spanning the block
         // ("directory leaf block found instead of index block").
-        if logical != 0 && usize::from(u16::from_le_bytes([block[4], block[5]])) != bs {
+        if logical != 0 && !first_record_fills(&block) {
             return Err(DxLookupError::Fail(FsError::Corrupted));
         }
         if self
@@ -1003,12 +1007,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Single record filling the whole block.
         let rec_len = if self.superblock.has_metadata_csum() {
             self.add_directory_checksum_tail(&mut blockbuf)?;
-            (bs - 12) as u16
+            bs - 12
         } else {
-            bs as u16
+            bs
         };
         blockbuf[0..4].copy_from_slice(&target_inode_no.to_le_bytes());
-        blockbuf[4..6].copy_from_slice(&rec_len.to_le_bytes());
+        blockbuf[4..6].copy_from_slice(&super::dir::rec_len_to_disk(rec_len));
         blockbuf[6] = name.len() as u8;
         blockbuf[7] = file_type;
         blockbuf[8..8 + name.len()].copy_from_slice(name);
@@ -1125,10 +1129,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
             let mut blockbuf = vec![0u8; bs];
             self.read_block(phys, &mut blockbuf).await?;
-            if indexed
-                && blockbuf[0..4] == [0; 4]
-                && usize::from(u16::from_le_bytes([blockbuf[4], blockbuf[5]])) == bs
-            {
+            if indexed && blockbuf[0..4] == [0; 4] && first_record_fills(&blockbuf) {
                 // An interior index node: its `dx_tail` checksum is
                 // verified before it is passed over, like the root's.
                 self.verify_dir_block_for_read(dir_no, dir, i as u64, &blockbuf)?;
@@ -1277,6 +1278,78 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.iget(new_ino).await
     }
 
+    /// `ext4_tmpfile`: a new regular file with no link, recorded as an orphan
+    /// in the same transaction. Its directory `dir_no` does not change. With
+    /// `crypt_ctx` it is encrypted, as in [`Self::dir_create_leaf`].
+    pub(crate) async fn create_tmpfile(
+        &self,
+        dir_no: u32,
+        inode: Inode,
+        owner: (u32, u32),
+        crypt_ctx: Option<&[u8]>,
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+        self.retry_alloc(|| self.try_create_tmpfile(dir_no, inode, owner, crypt_ctx))
+            .await
+    }
+
+    async fn try_create_tmpfile(
+        &self,
+        dir_no: u32,
+        mut inode: Inode,
+        (uid, gid): (u32, u32),
+        crypt_ctx: Option<&[u8]>,
+    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+        let _update = self.lock_inode_updates().await?;
+        let dir = self.authoritative_inode(dir_no).await?;
+        // `__ext4_new_inode`: "if (!dir || !dir->i_nlink) return -EPERM".
+        if dir.links_count == 0 {
+            return Err(FsError::OperationNotPermitted);
+        }
+        dir.check_not_immutable()?;
+        let now = self.current_time();
+        let ino = self.alloc_inode().await?;
+        self.init_extent_root(&mut inode);
+        inode.links_count = 0;
+        inode.uid = uid;
+        inode.gid = gid;
+        inode.set_atime(now);
+        inode.touch_ctime_mtime(now);
+        self.stamp_new_inode(&mut inode, &dir, now);
+        if crypt_ctx.is_some() {
+            inode.flags |= super::volume::fscrypt::EXT4_ENCRYPT_FL;
+        }
+        // First the orphan record, whose list goes through the inode's
+        // `i_dtime`.
+        let mut written = false;
+        let made = async {
+            self.orphan_add(ino, &mut inode).await?;
+            self.write_new_inode(ino, &inode).await?;
+            written = true;
+            self.store_new_crypt_context(ino, crypt_ctx).await?;
+            self.read_inode(ino).await
+        }
+        .await;
+        match made {
+            Ok(inode) => {
+                // Still under the update lock: nothing else knows the inode.
+                let node = self.iget_with(ino, inode);
+                node.mark_orphaned();
+                node.linkable
+                    .store(true, core::sync::atomic::Ordering::Release);
+                Ok(node)
+            }
+            Err(error) => {
+                let _ = self.orphan_del(ino, &mut inode).await;
+                // The slot has a former owner's bytes until it is written.
+                if written {
+                    self.drop_new_crypt_context(ino, crypt_ctx).await;
+                }
+                let _ = self.abort_inode_allocation(ino).await;
+                Err(error)
+            }
+        }
+    }
+
     /// Create a fresh subdirectory inode, seed it with `.` and `..`,
     /// add the parent dirent, and bump parent's link count for the
     /// `..` back-link.
@@ -1365,8 +1438,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         splice::make_empty_dir(&mut blockbuf, new_ino, parent_inode_no);
         if self.superblock.has_metadata_csum() {
             let dotdot = super::dir::rec_len_for(1) as usize;
-            let rec_len = (bs - dotdot - 12) as u16;
-            blockbuf[dotdot + 4..dotdot + 6].copy_from_slice(&rec_len.to_le_bytes());
+            let rec_len = super::dir::rec_len_to_disk(bs - dotdot - 12);
+            blockbuf[dotdot + 4..dotdot + 6].copy_from_slice(&rec_len);
             self.add_directory_checksum_tail(&mut blockbuf)?;
         }
         if let Err(e) = self
@@ -1564,8 +1637,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // "A link to an append-only or immutable file cannot be created."
         parent_inode.check_not_immutable()?;
         target.check_removable()?;
-        // `vfs_link`: ENOENT for an inode whose last name is gone.
-        if target.links_count == 0 {
+        // `vfs_link`: ENOENT for an inode whose last name is gone, but not
+        // for one of `O_TMPFILE` that never had one.
+        let unnamed = target.links_count == 0;
+        let node = self.icache_get(target_ino);
+        if unnamed
+            && !node
+                .as_ref()
+                .is_some_and(|node| node.linkable.load(core::sync::atomic::Ordering::Acquire))
+        {
             return Err(FsError::NotFound);
         }
         // `link(2)` onto an existing name is EEXIST (`filename_create`).
@@ -1585,7 +1665,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // the inode was unlinked (`write_ordered_data`): linking it
         // again makes that data reachable, so this transaction
         // orders it before the link can commit.
-        if let Some(node) = self.icache_get(target_ino) {
+        if let Some(node) = &node {
             node.queue_ordered();
         }
         // ctime changes on the target (link count changed); parent
@@ -1604,6 +1684,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         {
             let _ = self.write_inode(target_ino, &before).await;
             return Err(error);
+        }
+        // `ext4_link`: "this can happen only for tmpfile being linked the
+        // first time", `ext4_orphan_del`.
+        if unnamed {
+            // The entry is there: the inode stays, whatever fails from here on.
+            if let Some(node) = &node {
+                node.mark_linked();
+            }
+            self.orphan_del(target_ino, &mut target).await?;
+            self.write_inode(target_ino, &target).await?;
         }
         parent_inode.touch_ctime_mtime(now);
         self.write_inode(parent_inode_no, &parent_inode).await?;
@@ -1924,7 +2014,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         target: &[u8],
     ) -> Result<u32, FsError> {
-        self.dir_create_symlink_crypt(parent_inode_no, name, target, None)
+        self.dir_create_symlink_crypt(parent_inode_no, name, target, (0, 0), None)
             .await
             .map(|node| node.inode_no)
     }
@@ -1932,16 +2022,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// [`Self::dir_create_symlink`] for an encrypted symlink: `name` is
     /// the on-disk name, `crypt_ctx` the link's fscrypt context, and
     /// `target` the plaintext, encrypted once the inode number its IVs may
-    /// need exists (`fscrypt_encrypt_symlink`).
+    /// need exists (`fscrypt_encrypt_symlink`). The link is born `owner`'s.
     pub(crate) async fn dir_create_symlink_crypt(
         &self,
         parent_inode_no: u32,
         name: &[u8],
         target: &[u8],
+        owner: (u32, u32),
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         self.retry_alloc(|| {
-            self.try_dir_create_symlink_crypt(parent_inode_no, name, target, crypt_ctx)
+            self.try_dir_create_symlink_crypt(parent_inode_no, name, target, owner, crypt_ctx)
         })
         .await
     }
@@ -1951,6 +2042,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         parent_inode_no: u32,
         name: &[u8],
         target: &[u8],
+        (uid, gid): (u32, u32),
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
@@ -1993,6 +2085,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             },
         };
         let mut new_inode = Inode::new_symlink(0o777);
+        new_inode.uid = uid;
+        new_inode.gid = gid;
         if crypt_ctx.is_some() {
             new_inode.flags |= super::volume::fscrypt::EXT4_ENCRYPT_FL;
         }
@@ -2205,7 +2299,7 @@ mod dx {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::super::dir::rec_len_for;
+    use super::super::dir::{rec_len_for, rec_len_to_disk};
     use super::super::htree;
 
     fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -2276,7 +2370,7 @@ mod dx {
     /// `(limit, count)` header.
     pub fn new_node(bs: usize, limit: u16) -> Vec<u8> {
         let mut b = vec![0u8; bs];
-        b[4..6].copy_from_slice(&(bs as u16).to_le_bytes());
+        b[4..6].copy_from_slice(&rec_len_to_disk(bs));
         b[htree::DX_NODE_ENTRIES_OFF..htree::DX_NODE_ENTRIES_OFF + 2]
             .copy_from_slice(&limit.to_le_bytes());
         b
@@ -2365,7 +2459,7 @@ mod dx {
             } else {
                 len
             };
-            out[pos + 4..pos + 6].copy_from_slice(&(rec_len as u16).to_le_bytes());
+            out[pos + 4..pos + 6].copy_from_slice(&rec_len_to_disk(rec_len));
             pos += len;
         }
         out

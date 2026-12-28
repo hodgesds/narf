@@ -22,8 +22,8 @@
 //! space (a fork sibling, the vDSO master) still maps.
 
 use super::{
-    lock_address_space_shared_mapping_transaction, AddressSpace, AddressSpaceError, RegionPerms,
-    StackGrowthLimits,
+    is_external_shared, lock_address_space_shared_mapping_transaction, user_page_writable,
+    AddressSpace, AddressSpaceError, RegionPerms, StackGrowthLimits,
 };
 use crate::{PhysAddr, VirtAddr};
 
@@ -55,6 +55,8 @@ enum PageStep {
     FaultIn,
     /// A write needs a private copy first.
     BreakCow { prot_none: bool },
+    /// The page is a file's, and its owner has to hear of the write first.
+    NotifyWrite,
     /// No VMA covers the page (or it is a stack guard): try `expand_stack`.
     ExpandStack,
 }
@@ -106,7 +108,8 @@ fn vma_admits(perms: RegionPerms, access: RemoteAccess) -> bool {
 /// read-only private page (text, a `PROT_NONE` page) splits whenever any
 /// other reference exists, since that page carries no COW marker at all.
 /// A page pinned for a device is written in place in both cases.
-/// `SHARED` frames are the mapped object itself and are written in place.
+/// `SHARED` frames are the mapped object itself and are written in place, those of
+/// a file once it knows ([`write_needs_notify`]).
 fn write_needs_private_copy(perms: RegionPerms, phys: PhysAddr) -> bool {
     if perms.contains(RegionPerms::SHARED) {
         return false;
@@ -115,6 +118,13 @@ fn write_needs_private_copy(perms: RegionPerms, phys: PhysAddr) -> bool {
         return false;
     }
     crate::frame::cow::sharers(phys) > 1
+}
+
+/// Whether the owner's own write to `phys` would take the write-notify fault: a
+/// clean page of a file (`do_page_mkwrite` in `faultin_page`). Written behind the
+/// owner's back the bytes would never reach the file.
+fn write_needs_notify(perms: RegionPerms, phys: PhysAddr) -> bool {
+    is_external_shared(perms) && !user_page_writable(perms, phys)
 }
 
 /// Instruction-cache maintenance after a write into a page that may hold
@@ -286,6 +296,8 @@ impl AddressSpace {
                             PageStep::BreakCow {
                                 prot_none: perms.prot_only().0 == 0,
                             }
+                        } else if access.write && write_needs_notify(perms, phys) {
+                            PageStep::NotifyWrite
                         } else {
                             // This store bypasses the owner's leaf. A swap-out
                             // batch holding the page may already have taken
@@ -376,11 +388,27 @@ impl AddressSpace {
                     if !prot_none {
                         // SAFETY: forwarded caller contract.
                         match unsafe { self.remap_page(VirtAddr::new(page)) } {
-                            // Reclaim already took the private copy: the next
-                            // pass faults it back in.
-                            Ok(()) | Err(AddressSpaceError::InSwap) => {}
+                            // Reclaim already took the private copy, or the owner
+                            // gave the page up: the next pass faults it back in.
+                            Ok(())
+                            | Err(AddressSpaceError::InSwap | AddressSpaceError::Unmapped) => {}
                             Err(_) => return false,
                         }
+                    }
+                }
+                PageStep::NotifyWrite => {
+                    // Never forced: that is for private pages alone. The region is
+                    // writable, or the write was refused above.
+                    // SAFETY: forwarded caller contract.
+                    if unsafe { self.cow_split_mode(VirtAddr::new(page), false) }.is_err() {
+                        return false;
+                    }
+                    // SAFETY: forwarded caller contract.
+                    match unsafe { self.remap_page(VirtAddr::new(page)) } {
+                        // The page left the mapping meanwhile: the next pass faults
+                        // in the one that the file has now.
+                        Ok(()) | Err(AddressSpaceError::Unmapped) => {}
+                        Err(_) => return false,
                     }
                 }
                 PageStep::ExpandStack => {

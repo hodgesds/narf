@@ -142,7 +142,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
         pool,
         Engine {
             io: Fake::new(),
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             table,
             clocks: Clocks::default(),
             levels: None,
@@ -186,23 +187,47 @@ fn dcn35_clk_constructor_uses_mp1_segment_zero_and_exact_bounds() -> TestResult 
     gpu.regs.len = 0x58a70; // C2PMSG91 at byte0x58a6c, including its last byte
                             // SAFETY: constructors only capture and bound the inert register maps.
     unsafe {
-        assert!(ClockManager::new(&gpu, Cap::bootstrap(), &pool).is_ok());
-        assert!(DisplayPower::new(&gpu, Cap::bootstrap()).is_ok());
+        assert!(ClockManager::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool
+        )
+        .is_ok());
+        assert!(DisplayPower::new(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
+        )
+        .is_ok());
         gpu.regs.len -= 1;
         assert!(matches!(
-            ClockManager::new(&gpu, Cap::bootstrap(), &pool),
+            ClockManager::new(
+                &gpu,
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+                &pool
+            ),
             Err(Error::Unsupported)
         ));
         gpu.regs.len += 1;
         gpu.ip_blocks[0].base_addrs.swap(0, 1);
         assert!(matches!(
-            ClockManager::new(&gpu, Cap::bootstrap(), &pool),
+            ClockManager::new(
+                &gpu,
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+                &pool
+            ),
             Err(Error::Unsupported)
         ));
         gpu.ip_blocks[0].base_addrs.swap(0, 1);
         gpu.ip_blocks[0].revision = 1;
         assert!(matches!(
-            ClockManager::new(&gpu, Cap::bootstrap(), &pool),
+            ClockManager::new(
+                &gpu,
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+                &pool
+            ),
             Err(Error::Unsupported)
         ));
     }
@@ -431,7 +456,8 @@ impl Registers for PowerFake {
 fn dcn35_power_wakes_both_global_domains_before_timer() -> TestResult {
     let mut p = Power {
         io: PowerFake::gated(),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     };
     assert_eq!(run(p.enable()), Ok(24_000));
     assert_eq!(
@@ -457,7 +483,8 @@ kernel_test_in!(
 fn dcn35_power_timeout_and_removal_stop_before_domain_consumers() -> TestResult {
     let mut p = Power {
         io: PowerFake::gated(),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     };
     p.io.stuck = true;
     assert_eq!(run(p.enable()), Err(Error::Timeout));
@@ -476,7 +503,8 @@ kernel_test_in!(
 fn dcn35_power_preserves_live_timer_and_rejects_12mhz() -> TestResult {
     let mut p = Power {
         io: PowerFake::gated(),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     };
     run(p.enable()).unwrap();
     p.io.writes.clear();

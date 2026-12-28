@@ -225,7 +225,7 @@ fn smoke_nvme_shutdown_qemu() -> TestResult {
     let vwc = ctrl.has_volatile_write_cache();
     let report = ctrl.shutdown();
     let mut buf_ok = true;
-    if let Ok(buf) = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0) {
+    if let Ok(buf) = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_1) {
         buf_ok = ctrl.read_lba(0, 1, &buf) == Err(super::NvmeError::ControllerDead);
         // Keep the page: the controller is shut down, but never hand DMA
         // memory back on a path that did not disable the controller.
@@ -508,7 +508,7 @@ fn smoke_nvme_requests_wait_for_the_resume() -> TestResult {
     let (Some(pm), Some(slot)) = (nvme1_pm(), super::slot_of(1)) else {
         return TestResult::Fail("nvme1 is not there");
     };
-    let Ok(buffer) = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0) else {
+    let Ok(buffer) = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc_coherent failed");
     };
     let owner = narf_io::register_with_cap(buffer);

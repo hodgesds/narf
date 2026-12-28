@@ -31,7 +31,8 @@ impl Io for Fake {
 fn block(instance: u8, size: u32) -> Block<Fake> {
     Block {
         io: Fake::new(size),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         instance,
         profile: Profile::Dcn314,
     }

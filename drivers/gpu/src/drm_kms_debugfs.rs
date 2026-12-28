@@ -84,7 +84,7 @@ fn fb_object(card: &Card, fb: &Framebuffer) -> Option<GemInfo> {
     if let Some(intel) = &fb.intel {
         return Some(GemInfo {
             name: 0,
-            refcount: alloc::sync::Arc::strong_count(&intel.object),
+            refcount: narf_lib::tcb_arena::TcbArc::strong_count(&intel.object),
             start: intel.object.mmap_start() >> 12,
             size: intel.object.size(),
             imported: intel.object.is_imported(),
@@ -94,7 +94,7 @@ fn fb_object(card: &Card, fb: &Framebuffer) -> Option<GemInfo> {
     if let Some(bo) = &fb.bo {
         return Some(GemInfo {
             name: 0,
-            refcount: alloc::sync::Arc::strong_count(&bo.object),
+            refcount: narf_lib::tcb_arena::TcbArc::strong_count(&bo.object),
             // The handle's offset in the owning open's table
             // (amdgpu_gem's per-file mmap namespace).
             start: crate::amdgpu_gem::mmap_offset(fb.gem_handle) >> 12,

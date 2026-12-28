@@ -333,6 +333,35 @@ kernel_test_in!(
     smoke_page_cache_shrink_evicts_clean_keeps_dirty
 );
 
+/// Eviction drops each folio outside the cache lock (one eviction per
+/// lock hold on every path), so a bulk shrink and a bulk ceiling
+/// enforcement must still account exactly across the relocks.
+fn smoke_page_cache_bulk_eviction_accounts_exactly() -> TestResult {
+    reset_globals();
+    let cache = PageCache::with_capacity(0);
+    for i in 0..300 {
+        cache.__insert_folio_for_test(key(i), clean_folio(0));
+    }
+    if cache.shrink(150) != 150 || cache.len() != 150 {
+        return TestResult::Fail("shrink(150) did not evict exactly half the cache");
+    }
+    if cache.shrink_memcg(0, 200, 0).freed != 150 || !cache.is_empty() {
+        return TestResult::Fail("shrink_memcg did not evict exactly the rest");
+    }
+    let capped = PageCache::with_capacity(16);
+    for i in 0..300 {
+        capped.__insert_folio_for_test(key(i), clean_folio(0));
+    }
+    if capped.len() != 16 {
+        return TestResult::Fail("ceiling enforcement did not hold across bulk inserts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_bulk_eviction_accounts_exactly
+);
+
 /// A hard capacity of 0 with no watermark set is unbounded — the
 /// escape hatch for callers that manage lifetime themselves.
 fn smoke_page_cache_zero_capacity_unbounded() -> TestResult {

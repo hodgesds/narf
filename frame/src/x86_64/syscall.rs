@@ -209,8 +209,23 @@ pub unsafe extern "C" fn syscall_entry_x86_64() {
         // state and enter neutral FRAME before the first Rust instruction.
         // Read CR4 from its cached copy (write_cr4 maintains it): the live
         // `mov rax, cr4` VMEXITs under KVM/SVM on every syscall, and this only
-        // needs the boot-stable PKS(24)/PCIDE(17) bits.
+        // needs the PKS(24)/PCIDE(17) bits. Per-CPU cache indexed by
+        // TSC_AUX, as in trap_entry.S: the bits are not identical on
+        // every CPU during AP bring-up (or ever, for a PCID-masked
+        // CPU), and a global cache would RDMSR IA32_PKRS on a CPU
+        // without CR4.PKS or skip neutralisation on one with it.
+        // RAX/RCX/RDX are already saved in UserState above.
+        "cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0",
+        "je 71f",
+        "rdtscp",
+        "cmp rcx, qword ptr [rip + NARF_X86_PER_CPU_CR4_LEN]",
+        "jae 71f",
+        "lea rax, [rip + NARF_X86_PER_CPU_CR4]",
+        "mov rax, qword ptr [rax + rcx * 8]",
+        "jmp 72f",
+        "71:",
         "mov rax, qword ptr [rip + NARF_X86_CACHED_CR4]",
+        "72:",
         "bt rax, 24",
         "jc 7f",
         "bt rax, 17",
@@ -242,8 +257,25 @@ pub unsafe extern "C" fn syscall_entry_x86_64() {
         "rdmsr",
         "mov [rsp + 152], rax",
         "mov qword ptr [rsp + 160], 1",
-        "xor eax, eax",
+        // Neutral FRAME+TCB, plus the current kernel stack's own
+        // domain (gs:[40], published by set_kernel_stack_top;
+        // u64::MAX for a FRAME/TCB stack). Without the stack key
+        // the dispatch call below pushes onto a domain-keyed task
+        // stack (USERSPACE_K for PID 1) under rights that deny it.
+        // No other domain is admitted: this is trap/IRQ scope for
+        // exactly the stack the handler runs on.
+        "mov eax, 0x3ffffffc",
+        "mov rcx, gs:[40]",
+        "cmp rcx, 15",
+        "ja 6f",
+        "mov edx, 3",
+        "add rcx, rcx",
+        "shl rdx, cl",
+        "not rdx",
+        "and rax, rdx",
+        "6:",
         "xor edx, edx",
+        "mov ecx, 0x6e1",
         "wrmsr",
         "9:",
 
@@ -484,6 +516,12 @@ extern "C" fn dispatch_syscall(
     // SAFETY: the dispatcher has completed on the current task's stack, with
     // no locks held. Both SYSRET and the sigreturn IRET tail retain masked IRQs.
     unsafe { narf_scheduler::stackful::finish_user_return() };
+    // SAFETY: as above, before and after what perf has to do for the task,
+    // which takes interrupts.
+    while unsafe { narf_userspace::perf_event::finish_user_return() } {
+        // SAFETY: as above.
+        unsafe { narf_scheduler::stackful::finish_user_return() };
+    }
 
     // rt_sigreturn resumes an *interrupted* user context whose rcx/r11 are
     // live registers of the interrupted code — but `sysretq` architecturally

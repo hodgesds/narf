@@ -2102,7 +2102,8 @@ fn smoke_stack_admin_delegates_only_to_current_netlink_socket() -> TestResult {
         .expect("registered interface handle");
     let request = StackAttach {
         iface,
-        daemon: Cap::<StackDaemon, Invoke>::bootstrap(),
+        daemon: Cap::<StackDaemon, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     };
     let umem = match narf_net::bypass::Umem::register(8192, 2048) {
         Ok(umem) => umem,

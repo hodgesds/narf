@@ -71,6 +71,7 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_crypto::api::{alloc_aead_sync, AeadTfm};
+use narf_lib::tcb_arena::TcbVec;
 use narf_lib::{errno, sync::IrqSafeSpinLock};
 
 /// `NETIF_F_HW_TLS_TX_BIT` (ethtool `tls-hw-tx-offload`).
@@ -191,8 +192,8 @@ fn next_epoch() -> u64 {
     EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
-static OPS: IrqSafeSpinLock<Vec<OpsEntry>> = IrqSafeSpinLock::new(Vec::new());
-static LIVE: IrqSafeSpinLock<Vec<Weak<TlsDevCtx>>> = IrqSafeSpinLock::new(Vec::new());
+static OPS: IrqSafeSpinLock<TcbVec<OpsEntry>> = IrqSafeSpinLock::new(TcbVec::new());
+static LIVE: IrqSafeSpinLock<TcbVec<Weak<TlsDevCtx>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// `netdev->tlsdev_ops = ops` for interface `name`. Returns `false` when `name`

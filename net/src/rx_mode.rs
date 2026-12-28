@@ -27,9 +27,9 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 #[cfg(any(test, feature = "kernel-test"))]
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
@@ -42,7 +42,7 @@ const ENOENT: i32 = 2;
 const EBUSY: i32 = 16;
 
 /// The devices whose mode is still to be passed on, each once.
-static PENDING: IrqSafeSpinLock<Vec<DevUid>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: IrqSafeSpinLock<TcbVec<DevUid>> = IrqSafeSpinLock::new(TcbVec::new());
 static WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(work_fn), false);
 
 /// Pass the receive mode of device `uid` on to its lower devices from a
@@ -89,11 +89,12 @@ pub(crate) fn retry_busy(mut step: impl FnMut() -> Result<(), i32>) -> Result<()
 pub(crate) fn push_addrs(
     net_ns_id: u64,
     ifindex: u32,
-    have: &mut Vec<([u8; 6], bool)>,
+    have: &mut TcbVec<([u8; 6], bool)>,
     want: &[([u8; 6], bool)],
 ) -> Result<(), i32> {
     let mut result = Ok(());
-    let mut kept = Vec::with_capacity(want.len());
+    let mut kept = TcbVec::new();
+    kept.reserve(want.len());
     for (addr, unicast) in core::mem::take(have) {
         if want.contains(&(addr, unicast)) {
             kept.push((addr, unicast));

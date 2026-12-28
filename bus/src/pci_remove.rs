@@ -45,7 +45,8 @@ struct HostWindow {
     last_bus: u8,
 }
 
-static WINDOWS: IrqSafeSpinLock<Vec<HostWindow>> = IrqSafeSpinLock::new(Vec::new());
+static WINDOWS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<HostWindow>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Record a host bridge's ECAM window as boot enumeration walked it.
 pub(crate) fn record_host_window(base: PhysAddr, segment: u16, first_bus: u8, last_bus: u8) {
@@ -111,10 +112,40 @@ fn removal_order(device: &BusDevice) -> Vec<BusDevice> {
     below
 }
 
-/// Take one function out: driver released, per-function state dropped,
-/// registry record removed, sysfs told.
-fn remove_one(authority: &Cap<BusRegistryCap, Grant>, d: &BusDevice) {
+/// IOMMU teardown for one function (Linux `iommu_deinit_device` on
+/// removal): block its requester ID, then release its default
+/// domain so no mapping survives into a later rescan of the same
+/// BDF — a re-added function must start from a fresh domain, not
+/// inherit the removed generation's IOVAs. `NotMapped` (identity
+/// mode, or the function never attached) is already torn down.
+/// Any other failure means the device may still translate, so the
+/// caller must keep the function registered (and unprobed on
+/// rescan) rather than pretend removal completed.
+fn teardown_iommu(d: &BusDevice) -> Result<(), PciOpError> {
+    let Some(addr) = pci_cfg::pcie_addr(d) else {
+        return Ok(());
+    };
+    if addr.segment != 0 {
+        // No 16-bit requester ID: DMA was refused for this segment
+        // in per-domain mode, so there is no domain to release.
+        return Ok(());
+    }
+    let bdf = narf_io::iommu::Bdf::new(addr.bus, addr.device, addr.function);
+    narf_io::iommu::block_device_dma(bdf).map_err(|_| PciOpError::Io)?;
+    match narf_io::iommu::release_default_domain(bdf) {
+        Ok(()) | Err(narf_io::IoError::NotMapped) => Ok(()),
+        Err(_) => Err(PciOpError::Io),
+    }
+}
+
+/// Take one function out: driver released, IOMMU domain torn down,
+/// per-function state dropped, registry record removed, sysfs
+/// told. On IOMMU teardown failure the function stays registered
+/// (driver already detached) so removal can be retried and a
+/// rescan cannot re-probe it over live mappings.
+fn remove_one(authority: &Cap<BusRegistryCap, Grant>, d: &BusDevice) -> Result<(), PciOpError> {
     let _ = crate::driver_match::detach(authority, d.addr);
+    teardown_iommu(d)?;
     crate::pci_enable::forget(d.addr);
     crate::pci_reset::forget(d.addr);
     crate::pci_driver_core::forget(d.addr);
@@ -126,6 +157,7 @@ fn remove_one(authority: &Cap<BusRegistryCap, Grant>, d: &BusDevice) {
     crate::registry::remove_device(d.addr);
     crate::vgaarb::device_removed(d);
     emit(PciEvent::Removed(*d));
+    Ok(())
 }
 
 /// `remove_store` with a nonzero value: stop and remove the function and,
@@ -151,7 +183,7 @@ pub fn remove(
     }
     for d in &order {
         let _lock = crate::pci_driver_core::device_lock(d.addr)?;
-        remove_one(authority, d);
+        remove_one(authority, d)?;
     }
     Ok(())
 }
@@ -213,6 +245,18 @@ fn rescan_scope(scope: Scope, authority: &Cap<BusRegistryCap, Grant>) -> usize {
     crate::registry::append_devices_parked(added.clone());
     // pci_read_bases' ROM sizing, before any driver can bind the functions.
     crate::pci_rom::size_at_enumeration(&added);
+    // A BDF the registry did not hold can still carry a default
+    // domain from a previous generation (removed by a path that
+    // skipped teardown, or hot-reinserted): tear it down before
+    // any probe, or the new driver inherits the old mappings. A
+    // function whose teardown fails stays registered and parked,
+    // unprobed, rather than DMAing through stale translations.
+    let mut blocked: Vec<crate::addr::BusAddr> = Vec::new();
+    for d in &added {
+        if teardown_iommu(d).is_err() {
+            blocked.push(d.addr);
+        }
+    }
     for d in &added {
         if let Ok((_, cap)) = crate::registry::claim_device_cap(authority, d.addr) {
             let _ = crate::pci::pme::pm_init(&cap, d);
@@ -223,6 +267,9 @@ fn rescan_scope(scope: Scope, authority: &Cap<BusRegistryCap, Grant>) -> usize {
     }
     // pci_bus_add_devices → device_initial_probe.
     for d in &added {
+        if blocked.contains(&d.addr) {
+            continue;
+        }
         let _ = crate::pci_driver_core::device_initial_probe(authority, d);
     }
     added.len()

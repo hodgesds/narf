@@ -70,7 +70,7 @@ fn setup(
     if wmm {
         h.peer.lock().response_wmm = Some(Some(parameters(4)));
     }
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if qualified {
         let request = complete(h.lifecycle.legacy_wmm_request())?
             .map_err(|_| "C21 N21L request missing actual retained N21S")?;
@@ -93,7 +93,8 @@ fn smoke_rtw8821ce_n21l_exact_asset_retry_and_legacy_fallback() -> TestResult {
             .map_err(|_| "C21 optional profile metadata absent")?;
         let baseline = h.port.0.lock().calls;
         for fault in 0..9 {
-            let cap = Cap::bootstrap();
+            let cap = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let mut bytes = record(&r, 0xfff, true);
             match fault {
                 0 => bytes[..4].copy_from_slice(b"N22L"),

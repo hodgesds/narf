@@ -111,6 +111,19 @@ fn build_named(
     let opts = mount_opts::parse(options)?;
     let name = source.strip_prefix("/dev/").unwrap_or(source);
     let dev = narf_block::find_block_device(name).ok_or(narf_filesystem::FsError::NotFound)?;
+    narf_filesystem::fs_registry::check_disk_blocks(
+        &*dev,
+        4096,
+        format_args!("ISOFS: unable to set blocksize"),
+    )?;
+    narf_filesystem::fs_registry::check_disk_blocks(
+        &*dev,
+        SECTOR_SIZE as u32,
+        format_args!(
+            "ISOFS: Logical zone size({SECTOR_SIZE}) < hardware blocksize({})",
+            dev.lba_size()
+        ),
+    )?;
     let fs = narf_filesystem::fs_registry::mount_wait(volume::Iso9660Volume::mount_with_opts(
         narf_block::SyncBlock::new(dev),
         narf_driver_runtime::DomainId::DRIVER_0,

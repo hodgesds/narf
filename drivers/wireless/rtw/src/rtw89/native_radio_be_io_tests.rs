@@ -31,7 +31,8 @@ fn smoke_rtw8922a_partial_native_has_current_signed_and_original_bus_authority()
     for revoke_signed in [false, true] {
         let (mut words, region) = aperture();
         let (grant, signer) = be_qualification::tests::revocable();
-        let bus = Cap::<BusDeviceCap, Write>::bootstrap();
+        let bus = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let cancelled = AtomicBool::new(false);
         // SAFETY: exclusive inert BAR RAM, actual current model N22P and bus
         // capabilities; no hardware, DMA producer, IRQ or reset exists.
@@ -73,7 +74,8 @@ fn smoke_rtw8922a_partial_native_refuses_every_packet_power_dma_uncertainty() ->
     ] {
         let (mut words, region) = aperture();
         let (grant, _) = be_qualification::tests::revocable();
-        let bus = Cap::<BusDeviceCap, Write>::bootstrap();
+        let bus = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let cancelled = AtomicBool::new(false);
         let original = words[address / 4];
         words[address / 4] = wrong;
@@ -107,7 +109,8 @@ fn smoke_rtw8922a_partial_native_never_exposes_packet_mac1_irq_or_power_open() -
     }
     let (words, region) = aperture();
     let (grant, _) = be_qualification::tests::revocable();
-    let bus = Cap::<BusDeviceCap, Write>::bootstrap();
+    let bus = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let cancelled = AtomicBool::new(false);
     // SAFETY: exclusive inert BAR RAM and current model authorities; no DMA.
     let mut io = unsafe { Registers::new(&region, &bus, &grant, &cancelled) };
@@ -125,7 +128,8 @@ fn smoke_rtw8922a_partial_native_cancellation_and_gone_are_terminal() -> TestRes
     for gone in [false, true] {
         let (mut words, region) = aperture();
         let (grant, _) = be_qualification::tests::revocable();
-        let bus = Cap::<BusDeviceCap, Write>::bootstrap();
+        let bus = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let cancelled = AtomicBool::new(!gone);
         words[0x20000 / 4] = if gone { u32::MAX } else { 7 };
         // SAFETY: exclusive inert source BAR model; refusal has no hardware.
@@ -157,7 +161,8 @@ fn smoke_rtw8922a_wlan_native_mac1_power_window_is_separate_and_closes() -> Test
     };
     let (words, region) = aperture();
     let (grant, _) = be_wlan_qualification::tests::revocable();
-    let bus = Cap::<BusDeviceCap, Write>::bootstrap();
+    let bus = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let cancelled = AtomicBool::new(false);
     // SAFETY: exclusive inert native BAR plus actual current fixture caps.
     let mut io = unsafe { Registers::new_scope(&region, &bus, Grant::Wlan(&grant), &cancelled) };
@@ -254,7 +259,8 @@ fn smoke_rtw8922a_wlan_native_mac1_revocation_cancel_and_pci_closure_are_owned()
         for after in 1..9 {
             let (words, region) = aperture();
             let (grant, signer) = be_wlan_qualification::tests::revocable();
-            let bus = Cap::<BusDeviceCap, Write>::bootstrap();
+            let bus = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let cancelled = AtomicBool::new(false);
             // SAFETY: exact original RAM model; fault injection revokes real
             // fixture capability or cancels after an actual native effect.

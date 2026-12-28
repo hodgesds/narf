@@ -257,7 +257,7 @@ impl Drop for CpuTimers {
 
 #[derive(Debug, Clone)]
 enum Source {
-    Thread(Arc<TaskCputime>, Arc<CpuTimers>),
+    Thread(narf_lib::tcb_arena::TcbArc<TaskCputime>, Arc<CpuTimers>),
     Process(Arc<ProcessCputime>),
 }
 

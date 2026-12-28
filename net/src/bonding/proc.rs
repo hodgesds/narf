@@ -33,7 +33,7 @@ static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(Non
 /// for bonds that already exist.
 pub fn install_proc_hooks(add: fn(&str, u64), remove: fn(&str)) {
     *PROC_HOOKS.lock() = Some((add, remove));
-    let bonds: Vec<Arc<BondDev>> = BONDS.lock().clone();
+    let bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
     for bond in bonds {
         if let Some(dev) = bond.dev() {
             add(&bond.name, dev.net_ns_id);

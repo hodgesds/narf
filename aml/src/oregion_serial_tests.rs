@@ -15,11 +15,12 @@
 use super::*;
 use crate::Value;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 /// (space, address, write, attribute, access length, first 4 bytes in).
 type Call = (RegionSpace, u64, bool, u8, u8, [u8; 4]);
 
-static CALLS: IrqSafeSpinLock<Vec<Call>> = IrqSafeSpinLock::new(Vec::new());
+static CALLS: SharedRegistryLock<Vec<Call>> = SharedRegistryLock::new(Vec::new());
 
 fn record(region: &OpRegionInfo, access: SerialAccess, buffer: &mut [u8]) {
     let mut head = [0u8; 4];
@@ -146,7 +147,7 @@ fn fixture() -> Vec<u8> {
     out
 }
 
-fn buffer_value(v: Result<Value, crate::AmlError>) -> Option<Vec<u8>> {
+fn buffer_value(v: Result<Value, crate::AmlError>) -> Option<crate::shared::SharedVec<u8>> {
     match v {
         Ok(Value::Buffer(bytes)) => Some(bytes),
         _ => None,
@@ -195,7 +196,7 @@ fn check() -> Result<(), &'static str> {
     // handler's buffer comes back out.
     let out = buffer_value(crate::eval::evaluate_method(
         "\\SMB0.WBYT",
-        &[Value::Buffer(alloc::vec![0, 1, 0x3C])],
+        &[Value::Buffer(crate::shared::shared_bytes(&[0, 1, 0x3C]))],
     ))
     .ok_or("serial: Store(Store(BUFF, FLD), BUFF) failed")?;
     if out.len() != SMBUS_BUFFER_SIZE || out[..4] != [0, 1, 0x3C, 0x77] {
@@ -208,8 +209,11 @@ fn check() -> Result<(), &'static str> {
     }
 
     // Statement-level store with an extended AccessAs.
-    crate::eval::evaluate_method("\\SMB0.WBLK", &[Value::Buffer(alloc::vec![0, 4, 1, 2])])
-        .map_err(|_| "serial: SMBus block write failed")?;
+    crate::eval::evaluate_method(
+        "\\SMB0.WBLK",
+        &[Value::Buffer(crate::shared::shared_bytes(&[0, 4, 1, 2]))],
+    )
+    .map_err(|_| "serial: SMBus block write failed")?;
 
     // IPMI: Return(Store(REQ0, GDID)) gives the 66-byte response.
     let rsp = buffer_value(crate::eval::evaluate_method("\\BMC0.QDID", &[]))

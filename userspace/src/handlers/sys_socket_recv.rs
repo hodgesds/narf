@@ -60,11 +60,20 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
         return;
     }
     if tls_receives_in_passes(ctx, &sock, flags, nonblock) {
-        let result = tls_recv(ctx, &sock, buf_len, flags, nonblock, resumed, (0, 0), |at, bytes| {
-            // SAFETY: the whole destination range was validated above; the
-            // guarded copy reports a racing unmap.
-            unsafe { copy_to_user(buf_ptr + at as u64, bytes) }.is_ok()
-        });
+        let result = tls_recv(
+            ctx,
+            &sock,
+            buf_len,
+            flags,
+            nonblock,
+            resumed,
+            (0, 0),
+            |at, bytes| {
+                // SAFETY: the whole destination range was validated above; the
+                // guarded copy reports a racing unmap.
+                unsafe { copy_to_user(buf_ptr + at as u64, bytes) }.is_ok()
+            },
+        );
         match result {
             None => {}
             Some(Ok(n)) => {
@@ -216,7 +225,6 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
     }
 }
 
-
 /// An empty receive queue: a non-blocking receive reports -EAGAIN at once; a
 /// blocking one parks on the socket's read readiness and RE-EXECUTES the
 /// syscall when woken (`sock_recvmsg` sleeps in the protocol's wait loop and
@@ -251,7 +259,10 @@ fn sock_timeo_key(ctx: &dyn TrapContext, sock: &crate::socket::SocketFile) -> u6
 /// call. Every socket handler that can block calls this FIRST, so the
 /// deadline survives only for as long as the same call keeps re-executing;
 /// a call that completes (or a different call) leaves nothing behind.
-pub(super) fn sock_timeo_take(ctx: &dyn TrapContext, sock: &crate::socket::SocketFile) -> Option<u64> {
+pub(super) fn sock_timeo_take(
+    ctx: &dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+) -> Option<u64> {
     use core::sync::atomic::Ordering;
     let uctx = crate::user_task::current_user_task()?;
     // SAFETY: the live per-task context of the task executing this syscall;
@@ -267,7 +278,11 @@ pub(super) fn sock_timeo_take(ctx: &dyn TrapContext, sock: &crate::socket::Socke
 /// the net-I/O backstop rather than fd readiness — a fresh AF_UNIX
 /// client's poll mask is always OUT|HUP, so arming readiness on it
 /// would busy-re-execute (#4094).
-pub(super) fn sock_timeo_store(ctx: &dyn TrapContext, sock: &crate::socket::SocketFile, deadline: u64) {
+pub(super) fn sock_timeo_store(
+    ctx: &dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    deadline: u64,
+) {
     use core::sync::atomic::Ordering;
     if let Some(uctx) = crate::user_task::current_user_task() {
         // SAFETY: as in `sock_timeo_take`.
@@ -374,7 +389,8 @@ fn sock_progress_store(ctx: &dyn TrapContext, sock: &crate::socket::SocketFile, 
         // SAFETY: as in `sock_progress_take`.
         let uc = unsafe { &*uctx };
         uc.sock_progress_done.store(done as u64, Ordering::Release);
-        uc.sock_progress_key.store(sock_timeo_key(ctx, sock), Ordering::Release);
+        uc.sock_progress_key
+            .store(sock_timeo_key(ctx, sock), Ordering::Release);
     }
 }
 
@@ -432,8 +448,14 @@ pub(super) fn lowat_wait(
     interest: u32,
     resumed: Option<u64>,
 ) -> LowatWait {
-    match stream_wait_with_progress(ctx, sock, interest, sock.rcvtimeo(), resumed, sock.inq_bytes())
-    {
+    match stream_wait_with_progress(
+        ctx,
+        sock,
+        interest,
+        sock.rcvtimeo(),
+        resumed,
+        sock.inq_bytes(),
+    ) {
         StreamWait::Retry(deadline) => LowatWait::Again(deadline),
         StreamWait::Return => LowatWait::Proceed,
         StreamWait::Fail(err) => {

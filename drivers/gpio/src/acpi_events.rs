@@ -218,7 +218,7 @@ pub fn plan_events(
 }
 
 /// Decode `<ctrl_path>._AEI`. `None` when the controller has none.
-pub fn read_aei(ctrl_path: &str) -> Option<Vec<ResourceItem>> {
+pub fn read_aei(ctrl_path: &str) -> Option<narf_aml::SharedVec<ResourceItem>> {
     let path = format!("{ctrl_path}._AEI");
     narf_aml::find_node(&path)?;
     match narf_aml::eval::evaluate_object(&path, &[]) {
@@ -430,7 +430,7 @@ pub fn install_all() -> usize {
     if total > 0 && !DRAIN_SPAWNED.swap(true, Ordering::AcqRel) {
         // On its own stack: an `_EVT` method sleeps, and waits for the methods
         // of other tasks (`acpi_gpio_irq_handler_threaded` is a kthread).
-        narf_scheduler::spawn_stackful(drain_task());
+        narf_scheduler::spawn_stackful_in_domain(drain_task(), narf_lib::id::DomainId::ACPI);
     }
     total
 }

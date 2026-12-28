@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! GSP RPC rings + init handshake — the final live-boot step.
 //!
@@ -30,7 +31,7 @@
 use alloc::vec::Vec;
 
 use narf_driver_runtime::MmioRegion;
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 
 use crate::gsp::{
@@ -144,9 +145,10 @@ pub enum RingError {
 impl GspRings {
     /// Allocate + initialise the shared region, rmargs, libos, and log
     /// buffers. Does not touch the GSP yet.
-    pub fn init() -> Result<Self, RingError> {
-        let mut shared =
-            alloc_coherent(SHARED_SIZE, DomainId::DRIVER_0).map_err(|_| RingError::Alloc)?;
+    pub fn init(dma: &DmaDevice) -> Result<Self, RingError> {
+        let mut shared = dma
+            .alloc_coherent(SHARED_SIZE, DomainId::DRIVER_2)
+            .map_err(|_| RingError::Alloc)?;
         let shared_dma = shared.dma_addr().raw();
         let pte_count = shared_region_pte_count() as usize;
         {
@@ -165,7 +167,8 @@ impl GspRings {
         // Log buffers (each carries a PTE sub-array at byte +8).
         let mut logs = Vec::new();
         for _ in 0..3 {
-            let mut lb = alloc_coherent(LIBOS_LOG_SIZE as usize, DomainId::DRIVER_0)
+            let mut lb = dma
+                .alloc_coherent(LIBOS_LOG_SIZE as usize, DomainId::DRIVER_2)
                 .map_err(|_| RingError::Alloc)?;
             let dma = lb.dma_addr().raw();
             {
@@ -182,7 +185,8 @@ impl GspRings {
         }
 
         // rmargs (GSP_ARGUMENTS_CACHED).
-        let mut rmargs = alloc_coherent(GSP_PAGE_SIZE as usize, DomainId::DRIVER_0)
+        let mut rmargs = dma
+            .alloc_coherent(GSP_PAGE_SIZE as usize, DomainId::DRIVER_2)
             .map_err(|_| RingError::Alloc)?;
         let rmargs_dma = rmargs.dma_addr().raw();
         rmargs.as_mut_slice().copy_from_slice(&build_rmargs(
@@ -193,7 +197,8 @@ impl GspRings {
         ));
 
         // libos args naming the three logs + rmargs.
-        let mut libos = alloc_coherent(GSP_PAGE_SIZE as usize, DomainId::DRIVER_0)
+        let mut libos = dma
+            .alloc_coherent(GSP_PAGE_SIZE as usize, DomainId::DRIVER_2)
             .map_err(|_| RingError::Alloc)?;
         let libos_dma = libos.dma_addr().raw();
         libos.as_mut_slice().copy_from_slice(&build_libos_args(

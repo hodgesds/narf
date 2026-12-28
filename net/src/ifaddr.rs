@@ -24,9 +24,11 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::tcb_map::TcbMap;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -110,8 +112,8 @@ fn prefix_source(addrs: &[Binding], prefix: IfaceAddr) -> Option<Ipv4Addr> {
 }
 
 /// The addresses of each interface that has one, by its name.
-static IFACE_ADDRS: IrqSafeSpinLock<BTreeMap<String, Vec<Binding>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static IFACE_ADDRS: IrqSafeSpinLock<TcbMap<String, TcbVec<Binding>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Memory for one address more, asked for by the current task (`ENOBUFS`).
 pub(crate) fn addr_memory() -> Result<ObjMemory, i32> {
@@ -272,7 +274,10 @@ pub(crate) fn peer_of(iface_name: &str, address: IfaceAddr) -> Ipv4Addr {
 /// How many addresses the interfaces `names` have.
 pub(crate) fn held_by<'a>(names: impl Iterator<Item = &'a str>) -> usize {
     let g = IFACE_ADDRS.lock();
-    names.filter_map(|name| g.get(name)).map(Vec::len).sum()
+    names
+        .filter_map(|name| g.get(name))
+        .map(|addrs| addrs.len())
+        .sum()
 }
 
 /// Return a snapshot of all IPv4 addresses on the named interface.

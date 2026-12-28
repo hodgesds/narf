@@ -139,13 +139,13 @@ impl Port {
         // `find_portno`: "zero is reserved".
         let mut used = [false; BR_MAX_PORTS];
         used[0] = true;
-        for port in &bridge.ports {
+        for port in bridge.ports.iter() {
             used[usize::from(port.port_no)] = true;
         }
         let port_no = used.iter().position(|used| !used).ok_or(EXFULL)?;
         Ok(Self {
             uid: dev.uid,
-            name: dev.name.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&dev.name),
             port_no: port_no as u16,
             state: BR_STATE_DISABLED,
             flags: BR_LEARNING | BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD,
@@ -461,7 +461,11 @@ fn port_names(uid: DevUid) -> Option<(String, String, u16)> {
     }
     BRIDGES.lock().iter().find_map(|b| {
         let port = b.ports.iter().find(|p| p.uid == uid)?;
-        Some((b.name.clone(), port.name.clone(), port.pvid))
+        Some((
+            String::from(b.name.as_str()),
+            String::from(port.name.as_str()),
+            port.pvid,
+        ))
     })
 }
 

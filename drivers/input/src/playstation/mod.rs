@@ -11,8 +11,8 @@
 //! hid-playstation: Sony's DualShock 4 and DualSense game controllers, over
 //! USB and Bluetooth, and the USB dongle for a DualShock 4.
 //!
-//! The driver sits on a [`HidDevice`], whatever carries its reports: USB HID
-//! hands it the controllers it finds, and over Bluetooth BlueZ makes them
+//! The driver sits on a [`HidDevice`], whatever carries its reports: usbhid
+//! finds controllers on every USB host controller, and over Bluetooth BlueZ makes them
 //! through `/dev/uhid`. A controller becomes three evdev nodes (the game pad
 //! with its two motors, the motion sensors, the touch pad), a battery, LEDs
 //! and two attributes of the HID device.
@@ -45,6 +45,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_hid::quirks::{self, Id};
 use narf_input::evdev::bus;
 use narf_input::hid_device::{HidDevice, HidDriver, HidInfo, HidIoError, ReportType};
 use narf_lib::mutex::Mutex;
@@ -98,10 +99,16 @@ impl Model {
     }
 }
 
-/// Whether [`HidDevice::bind`] gives the device to this driver: for a
-/// transport that keeps other devices to its own drivers.
-pub fn handles(info: &HidInfo) -> bool {
-    Model::of(info).is_some()
+/// Whether the device is for this driver and not for hid-generic
+/// (`hid_check_device_match`): `hid.ignore_special_drivers` and a quirk keep
+/// it from every driver of its own.
+pub(crate) fn handles(info: &HidInfo) -> bool {
+    let id = Id {
+        bus: info.bus,
+        vendor: info.vendor as u16,
+        product: info.product as u16,
+    };
+    Model::of(info).is_some() && quirks::takes_special_driver(id)
 }
 
 /// `ps_probe`; `None` for a device that is not one of these.
@@ -123,7 +130,10 @@ pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         made: IrqSafeSpinLock::new(None),
     });
     hid.hw_open();
-    narf_scheduler::spawn(pad.clone().start());
+    // Built-in domain scoping (#4011 S4): pad service tasks declare
+    // DRIVER_3 ("input"); they talk to their own device over its
+    // transport and the input core's FRAME-heap state.
+    narf_scheduler::spawn_in_domain(pad.clone().start(), narf_lib::id::DomainId::DRIVER_3);
     Some(Arc::new(Binding(pad)))
 }
 
@@ -589,9 +599,12 @@ impl Pad {
             return;
         }
         if let Some(pad) = self.this.upgrade() {
-            narf_scheduler::spawn(async move {
-                pad.send(|state| core::mem::take(&mut state.changes)).await;
-            });
+            narf_scheduler::spawn_in_domain(
+                async move {
+                    pad.send(|state| core::mem::take(&mut state.changes)).await;
+                },
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
     }
 
@@ -719,7 +732,10 @@ impl Pad {
             state.show_colour();
         });
         if let Some(pad) = self.this.upgrade() {
-            narf_scheduler::spawn(pad.calibrate_dongle());
+            narf_scheduler::spawn_in_domain(
+                pad.calibrate_dongle(),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
         false
     }

@@ -205,7 +205,7 @@ fn exchange(fd: u64, req: &[u8]) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>,
     )?;
     let mut out = alloc::vec::Vec::new();
     for _ in 0..512 {
-        let mut buf = [0u8; 8192];
+        let mut buf = alloc::vec![0u8; 8192];
         let n = match sys(
             Syscall::SocketRecv,
             a3(fd, buf.as_mut_ptr() as u64, buf.len() as u64, MSG_DONTWAIT),

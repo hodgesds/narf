@@ -90,6 +90,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
@@ -465,8 +466,8 @@ static MEMCG_SLOTS: narf_lib::sync::OnceLock<alloc::boxed::Box<[MemcgSlot]>> =
     narf_lib::sync::OnceLock::new();
 /// Ids returned by released cgroups. Capacity for every id is reserved up
 /// front, so a release (which runs on the frame-free path) never allocates.
-static MEMCG_FREE_IDS: IrqSafeSpinLock<Vec<narf_memory::MemcgId>> =
-    IrqSafeSpinLock::new(Vec::new());
+static MEMCG_FREE_IDS: IrqSafeSpinLock<TcbVec<narf_memory::MemcgId>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 /// Next never-used id.
 static MEMCG_NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -482,7 +483,8 @@ fn init_memcg_ids() {
         entry: IrqSafeSpinLock::new(None),
     });
     let _ = MEMCG_SLOTS.set(slots.into_boxed_slice());
-    let mut free = Vec::with_capacity(MEMCG_ID_MAX);
+    let mut free = TcbVec::new();
+    free.reserve(MEMCG_ID_MAX);
     core::mem::swap(&mut *MEMCG_FREE_IDS.lock(), &mut free);
 }
 

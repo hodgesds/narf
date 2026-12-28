@@ -14,6 +14,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/net/ethernet/intel/i40e/i40e_hmc.h
 //   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! i40e Host Memory Cache (HMC) — the backing store for LAN queue
 //! contexts.
@@ -73,7 +74,7 @@
 #[cfg(feature = "builtin")]
 use narf_bus::MmioRegion;
 #[cfg(feature = "builtin")]
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 #[cfg(feature = "builtin")]
 use narf_lib::id::DomainId;
 
@@ -537,6 +538,7 @@ impl LanHmc {
     /// # Safety
     /// `csr` must be this PF's mapped BAR0.
     pub unsafe fn alloc(
+        dma: &narf_io::DmaDevice,
         csr: &MmioRegion,
         hmc_fn_id: u8,
         txq_num: u32,
@@ -591,7 +593,7 @@ impl LanHmc {
 
         // `alloc_coherent` hands back page-aligned buddy frames, which
         // satisfies `I40E_HMC_PD_BP_BUF_ALIGNMENT`.
-        let backing = alloc_coherent(l2fpm_size as usize, DomainId::DRIVER_0)
+        let backing = narf_io::dma_alloc_coherent(dma, l2fpm_size as usize, DomainId::DRIVER_0)
             .map_err(|_| I40eError::NoMemory)?;
         let phys = backing.dma_addr().raw();
         if phys % PD_BP_BUF_ALIGNMENT != 0 {

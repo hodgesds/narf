@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Module platform: the built-in platform's names over `narf-module-rt` and
 //! the KABI (`modules/src/kabi.rs`).
@@ -270,6 +271,7 @@ pub mod dma {
 
     /// A coherent buffer: `len` bytes at `cpu` (CPU) / `bus` (device).
     pub struct DmaBuffer {
+        token: u64,
         cpu: usize,
         bus: u64,
         len: usize,
@@ -291,22 +293,48 @@ pub mod dma {
         }
     }
 
+    #[derive(Clone, Debug)]
+    pub struct DmaDevice {
+        token: u64,
+    }
+    pub fn for_device(_device: &super::pci::BusDevice) -> Result<DmaDevice, NoMemory> {
+        let token = device();
+        if token == 0 {
+            return Err(NoMemory);
+        }
+        Ok(DmaDevice { token })
+    }
+    impl DmaDevice {
+        pub fn alloc_coherent_masked(
+            &self,
+            len: usize,
+            _domain: DomainId,
+            mask: u64,
+        ) -> Result<DmaBuffer, NoMemory> {
+            alloc_for_token(self.token, len, mask)
+        }
+    }
+
     /// `narf_io::alloc_coherent_masked`: zeroed, wholly below `mask`.
     pub fn alloc_coherent_masked(
         len: usize,
         _domain: DomainId,
         mask: u64,
     ) -> Result<DmaBuffer, NoMemory> {
+        alloc_for_token(device(), len, mask)
+    }
+    fn alloc_for_token(token: u64, len: usize, mask: u64) -> Result<DmaBuffer, NoMemory> {
         let bits = (64 - mask.leading_zeros()).clamp(32, 64);
         let (mut cpu, mut bus, mut got) = (0usize, 0u64, 0usize);
         // SAFETY: the three outputs are live locals.
         let handle = unsafe {
-            ffi::narf_dma_alloc_mapped(device(), len.max(1), bits, &mut cpu, &mut bus, &mut got)
+            ffi::narf_dma_alloc_mapped(token, len.max(1), bits, &mut cpu, &mut bus, &mut got)
         };
         if handle == 0 || cpu == 0 || got < len {
             return Err(NoMemory);
         }
         Ok(DmaBuffer {
+            token,
             cpu,
             bus,
             len,
@@ -342,7 +370,7 @@ pub mod dma {
             // SAFETY: `handle` came from this module's allocation on this
             // device and is freed exactly once, here. The driver drops a
             // buffer only after proving its engine stopped (`PciBoot::drop`).
-            let _ = unsafe { ffi::narf_dma_free(device(), self.handle) };
+            let _ = unsafe { ffi::narf_dma_free(self.token, self.handle) };
         }
     }
 }

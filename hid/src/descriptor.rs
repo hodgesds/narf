@@ -21,9 +21,9 @@
 //!     bits[7:4]  bTag : item-specific opcode
 //!   ```
 //!
-//! - **Long item**: prefix `0xFE`, `bDataSize` byte, `bLongItemTag`,
-//!   then `bDataSize` data bytes. Long items are reserved by the
-//!   spec; we parse and skip them.
+//! - **Long item**: tag 15 (prefix `0xFE`), `bDataSize` byte,
+//!   `bLongItemTag`, then `bDataSize` data bytes. The spec reserves
+//!   them, and a descriptor with one is refused as in Linux.
 //!
 //! ## State machine (HID 1.11 §6.2.2.4)
 //!
@@ -54,6 +54,7 @@
 
 extern crate alloc;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Error returned by [`parse`].
@@ -61,29 +62,46 @@ use alloc::vec::Vec;
 pub enum DescriptorError {
     /// Item prefix says the item extends beyond the buffer end.
     Truncated,
-    /// More than [`MAX_NESTED_COLLECTIONS`] collections nested at
-    /// once. Real-world descriptors max out around 4–5 deep; we
-    /// allow 16 with margin.
-    CollectionTooDeep,
     /// `End Collection` without a matching `Collection`.
     UnbalancedEndCollection,
+    /// A collection still open at the end.
+    UnclosedCollection,
     /// Push without a matching Pop, or Pop with empty stack.
     PushPopUnderflow,
     /// Push state stack exceeded [`MAX_PUSH_DEPTH`].
     PushTooDeep,
-    /// Reserved short-item type (`bType == 3`).
-    ReservedItemType,
+    /// A long item.
+    LongItem,
+    /// A Global item with a tag the specification does not have.
+    UnknownGlobalItem,
+    /// `Report ID` 0, or above 255.
+    InvalidReportId,
+    /// An Input, Output or Feature item whose logical maximum is below its
+    /// minimum.
+    InvalidLogicalRange,
+    /// A delimited set within another, one closed that was not open, or one
+    /// still open at the end.
+    UnbalancedDelimiter,
+    /// More than [`MAX_USAGES`] usages for one Main item.
+    TooManyUsages,
     /// `Report Size` above [`MAX_REPORT_SIZE_BITS`], `Report Count`
     /// above [`MAX_USAGES`], or a report whose body is longer than
     /// [`MAX_REPORT_BYTES`].
     ReportTooLarge,
 }
 
-const MAX_NESTED_COLLECTIONS: usize = 16;
-const MAX_PUSH_DEPTH: usize = 8;
+/// The outermost collections that [`Field::collection_path`] names. There may
+/// be more, as in Linux; what devices have is 4 or 5.
+const MAX_PATH: usize = 16;
+/// `HID_GLOBAL_STACK_SIZE`.
+const MAX_PUSH_DEPTH: usize = 4;
+/// `HID_MAX_FIELDS`: of one report. Those past it only take their place in the
+/// report.
+const MAX_FIELDS: usize = 256;
 /// The largest `Report Size`, in bits, that `hid_parser_global` takes.
 const MAX_REPORT_SIZE_BITS: u32 = 256;
-/// `HID_MAX_USAGES`: the largest `Report Count`.
+/// `HID_MAX_USAGES`: the largest `Report Count`, and the most usages that one
+/// Main item has.
 const MAX_USAGES: u32 = 12288;
 /// Longest report body [`parse`] takes: `HID_MAX_BUFFER_SIZE`, less a byte
 /// for the report id.
@@ -209,6 +227,15 @@ pub struct AsLinux {
     pub logical_range: (i32, i32),
     /// The same for the physical range.
     pub physical_range: (i32, i32),
+    /// The usage of the innermost collection around the item of each kind
+    /// (`hid_lookup_collection`), and `(0, 0)` without one.
+    pub application: (u16, u16),
+    pub physical: (u16, u16),
+    pub logical: (u16, u16),
+    /// Every Logical collection around the item, outermost first, by its
+    /// place among all collections of the descriptor. Items in the same ones
+    /// share the list, since a descriptor can have thousands of both.
+    pub logical_collections: Arc<[u32]>,
 }
 
 /// Parsed report descriptor — the output of [`parse`].
@@ -280,6 +307,22 @@ impl ReportDescriptor {
         })
     }
 
+    /// `hid_find_max_report` with `hid_report_len`: the longest report of
+    /// `kind` in bytes, with its id if it has one.
+    pub fn max_report_len(&self, kind: FieldKind) -> usize {
+        self.fields
+            .iter()
+            .filter(|f| f.kind == kind)
+            .map(|f| {
+                let end = f
+                    .bit_offset
+                    .saturating_add(f.report_size.saturating_mul(f.report_count));
+                end.div_ceil(8) as usize + usize::from(f.report_id != 0)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Total bit length of the body of the report with the given
     /// report id (excluding the 1-byte report-id prefix). Useful for
     /// validating that a runtime report has at least the right
@@ -328,6 +371,43 @@ struct LocalState {
     usage_min: Option<(u16, u16)>,
     usage_max: Option<(u16, u16)>,
     ranges: Vec<UsageRange>,
+    /// Usage Minimum as it stood in the item.
+    minimum: u32,
+    /// `usage_index`: how many usages `ranges` has.
+    count: u32,
+    /// A delimited set is open, and how many there were.
+    delimited: bool,
+    branches: u32,
+}
+
+/// A collection not yet closed.
+#[derive(Debug)]
+struct OpenCollection {
+    kind: CollectionKind,
+    /// For [`Field::collection_path`].
+    usage: (u16, u16),
+    /// `(0, 0)` if it was opened without one.
+    declared: (u16, u16),
+    /// How many were opened before it.
+    number: u32,
+}
+
+/// `hid_lookup_collection`.
+fn innermost(stack: &[OpenCollection], kind: CollectionKind) -> (u16, u16) {
+    stack
+        .iter()
+        .rev()
+        .find(|open| open.kind == kind)
+        .map_or((0, 0), |open| open.declared)
+}
+
+/// See [`AsLinux::logical_collections`].
+fn logical_collections(stack: &[OpenCollection]) -> Arc<[u32]> {
+    stack
+        .iter()
+        .filter(|open| open.kind == CollectionKind::Logical)
+        .map(|open| open.number)
+        .collect()
 }
 
 /// See [`AsLinux::usage_ranges`].
@@ -341,6 +421,54 @@ struct UsageRange {
 }
 
 impl LocalState {
+    /// The loop over `hid_add_usage` in `hid_parser_local`: `first` to `last`
+    /// as they stood in items of `size` bytes, the last one's.
+    fn add_usages(
+        &mut self,
+        page: u16,
+        first: u32,
+        last: u32,
+        size: usize,
+    ) -> Result<(), DescriptorError> {
+        let extended = size > 2;
+        let mut last = last;
+        // "ignoring exceeding usage max", also a maximum below the minimum.
+        if last.wrapping_sub(first).wrapping_add(self.count) >= MAX_USAGES {
+            last = (MAX_USAGES - self.count)
+                .wrapping_add(first)
+                .wrapping_sub(1);
+            if last == 0 {
+                return Err(DescriptorError::TooManyUsages);
+            }
+        }
+        let mut next = first;
+        while next <= last {
+            // To the end of this page of 65536 ids.
+            let end = last.min(next | 0xffff);
+            let number = end - next + 1;
+            if number > MAX_USAGES - self.count {
+                return Err(DescriptorError::TooManyUsages);
+            }
+            self.count += number;
+            self.ranges.push(UsageRange {
+                page: if extended { (next >> 16) as u16 } else { page },
+                first: next as u16,
+                last: end as u16,
+                extended,
+            });
+            let Some(after) = end.checked_add(1) else {
+                break;
+            };
+            next = after;
+        }
+        Ok(())
+    }
+
+    /// Alternative usages, of a second delimited set on, are left out.
+    fn alternative(&self) -> bool {
+        self.branches > 1
+    }
+
     /// `hid_concatenate_last_usage_page`: from the last usage back, those
     /// that named no page get `page`, up to one that has it already.
     fn usage_ranges(&self, page: u16) -> Vec<(u16, u16, u16)> {
@@ -364,9 +492,11 @@ impl LocalState {
 
 /// Walk a HID Report Descriptor, returning the parsed structure.
 ///
-/// The sizes in it are the device's word. A descriptor over the limits of
-/// Linux's `hid_open_report` is refused, so that a caller may allocate by
-/// [`ReportDescriptor::report_body_bits`] and [`Field::report_count`].
+/// The sizes in it are the device's word. What Linux's `hid_open_report`
+/// refuses is refused, so that a caller may allocate by
+/// [`ReportDescriptor::report_body_bits`] and [`Field::report_count`]. Devices
+/// known to send such a descriptor have it corrected first
+/// ([`crate::fixup::apply`]).
 pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
     let mut fields: Vec<Field> = Vec::new();
     let mut top_level_apps: Vec<(u16, u16)> = Vec::new();
@@ -376,26 +506,24 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
     let mut global = GlobalState::default();
     let mut local = LocalState::default();
     let mut globals_stack: Vec<GlobalState> = Vec::new();
-    let mut collection_stack: Vec<(u16, u16)> = Vec::new();
+    let mut collection_stack: Vec<OpenCollection> = Vec::new();
+    let mut opened = 0u32;
+    // The Logical ones on the stack, once an item asked for them.
+    let mut logical: Option<Arc<[u32]>> = None;
     // Bit offsets indexed by `report_id` — kept per (id, kind).
     // Kind is encoded as 0/1/2 for Input/Output/Feature.
     let mut bit_offsets: [Vec<(u8, u32)>; 3] = Default::default();
     let mut has_report_ids = false;
 
+    if blob.is_empty() {
+        return Err(DescriptorError::Truncated);
+    }
     let mut i = 0usize;
     while i < blob.len() {
         let prefix = blob[i];
-        // Long item (HID §5.3): 0xFE, bDataSize, bLongItemTag, [data...]
-        if prefix == 0xFE {
-            if i + 3 > blob.len() {
-                return Err(DescriptorError::Truncated);
-            }
-            let n = blob[i + 1] as usize;
-            if i + 3 + n > blob.len() {
-                return Err(DescriptorError::Truncated);
-            }
-            i += 3 + n;
-            continue;
+        // Tag 15 of any type is a long item (`fetch_item`).
+        if prefix >> 4 == 0xF {
+            return Err(DescriptorError::LongItem);
         }
         let size_code = prefix & 0x03;
         let size = match size_code {
@@ -440,11 +568,14 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                             0x9 => FieldKind::Output,
                             _ => FieldKind::Feature,
                         };
+                        let logical: &Arc<[u32]> =
+                            logical.get_or_insert_with(|| logical_collections(&collection_stack));
                         emit_field(
                             &mut fields,
                             &global,
                             &local,
                             &collection_stack,
+                            logical,
                             kind,
                             raw_u,
                             &mut bit_offsets,
@@ -453,9 +584,6 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                     }
                     // Collection
                     0xA => {
-                        if collection_stack.len() >= MAX_NESTED_COLLECTIONS {
-                            return Err(DescriptorError::CollectionTooDeep);
-                        }
                         // Sensor-hub group signal (see
                         // `has_sensor_collection` on
                         // `ReportDescriptor`): Linux keys it on the
@@ -476,16 +604,24 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                         // inspects for group assignment.
                         let kind = CollectionKind::from_byte(raw_u as u8);
                         collections.extend(local.usages.iter().copied());
-                        let usage = local
+                        let declared = local
                             .usage_ranges(global.usage_page)
                             .first()
-                            .map_or((global.usage_page, 0), |&(page, id, _)| (page, id));
+                            .map(|&(page, id, _)| (page, id));
+                        let usage = declared.unwrap_or((global.usage_page, 0));
                         if matches!(kind, CollectionKind::Application)
                             && collection_stack.is_empty()
                         {
                             top_level_apps.push(usage);
                         }
-                        collection_stack.push(usage);
+                        collection_stack.push(OpenCollection {
+                            kind,
+                            usage,
+                            declared: declared.unwrap_or((0, 0)),
+                            number: opened,
+                        });
+                        opened += 1;
+                        logical = None;
                         local = LocalState::default();
                     }
                     // End Collection
@@ -493,6 +629,7 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                         if collection_stack.pop().is_none() {
                             return Err(DescriptorError::UnbalancedEndCollection);
                         }
+                        logical = None;
                         local = LocalState::default();
                     }
                     _ => {
@@ -531,7 +668,10 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                     global.report_size = raw_u;
                 }
                 0x8 => {
-                    global.report_id = raw_u as u8;
+                    global.report_id = u8::try_from(raw_u)
+                        .ok()
+                        .filter(|&id| id != 0)
+                        .ok_or(DescriptorError::InvalidReportId)?;
                     has_report_ids = true;
                 }
                 0x9 => {
@@ -551,58 +691,51 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                         .pop()
                         .ok_or(DescriptorError::PushPopUnderflow)?;
                 }
-                _ => {}
+                _ => return Err(DescriptorError::UnknownGlobalItem),
             },
             // ── Local items (HID §6.2.2.8) ────────────────────
             2 => match tag {
-                0x0 => {
-                    // Usage. 1- or 2-byte form: just usage id, page = current.
-                    // 4-byte form: high 16 bits = page, low 16 = usage.
-                    let (pg, id) = if size == 4 {
-                        ((raw_u >> 16) as u16, raw_u as u16)
-                    } else {
-                        (global.usage_page, raw_u as u16)
-                    };
-                    local.usages.push((pg, id));
-                    local.ranges.push(UsageRange {
-                        page: pg,
-                        first: id,
-                        last: id,
-                        extended: size == 4,
-                    });
-                }
-                0x1 => {
-                    let v = if size == 4 {
-                        ((raw_u >> 16) as u16, raw_u as u16)
-                    } else {
-                        (global.usage_page, raw_u as u16)
-                    };
-                    local.usage_min = Some(v);
-                }
-                0x2 => {
-                    let v = if size == 4 {
-                        ((raw_u >> 16) as u16, raw_u as u16)
-                    } else {
-                        (global.usage_page, raw_u as u16)
-                    };
-                    local.usage_max = Some(v);
-                    let first = local.usage_min.map_or(0, |(_, id)| id);
-                    if first <= v.1 {
-                        local.ranges.push(UsageRange {
-                            page: v.0,
-                            first,
-                            last: v.1,
-                            extended: size == 4,
-                        });
+                // Usage and Usage Minimum. 1- or 2-byte form: just the usage id,
+                // page = current. 4-byte form: high 16 bits = page, low 16 =
+                // usage.
+                0x0 if !local.alternative() => {
+                    if local.count >= MAX_USAGES {
+                        return Err(DescriptorError::TooManyUsages);
                     }
+                    local.usages.push(usage_of(&global, raw_u, size));
+                    local.add_usages(global.usage_page, raw_u, raw_u, size)?;
                 }
-                _ => { /* Designator/String/Delimiter — accepted but unused */ }
+                0x1 if !local.alternative() => {
+                    local.usage_min = Some(usage_of(&global, raw_u, size));
+                    local.minimum = raw_u;
+                }
+                0x2 if !local.alternative() => {
+                    local.usage_max = Some(usage_of(&global, raw_u, size));
+                    let first = local.minimum;
+                    local.add_usages(global.usage_page, first, raw_u, size)?;
+                }
+                // Delimiter: "we treat items before the first delimiter as
+                // global to all usage sets", and take the first set.
+                0xA => {
+                    if local.delimited == (raw_u != 0) {
+                        return Err(DescriptorError::UnbalancedDelimiter);
+                    }
+                    local.delimited = raw_u != 0;
+                    local.branches += u32::from(local.delimited);
+                }
+                _ => { /* Designator/String — accepted but unused */ }
             },
             // ── Reserved (3) ──────────────────────────────────
-            _ => return Err(DescriptorError::ReservedItemType),
+            _ => {}
         }
 
         i += 1 + size;
+    }
+    if !collection_stack.is_empty() {
+        return Err(DescriptorError::UnclosedCollection);
+    }
+    if local.delimited {
+        return Err(DescriptorError::UnbalancedDelimiter);
     }
 
     Ok(ReportDescriptor {
@@ -612,6 +745,15 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
         collections,
         has_sensor_collection,
     })
+}
+
+/// The usage in a Local item of `size` bytes.
+fn usage_of(global: &GlobalState, raw: u32, size: usize) -> (u16, u16) {
+    if size == 4 {
+        ((raw >> 16) as u16, raw as u16)
+    } else {
+        (global.usage_page, raw as u16)
+    }
 }
 
 /// Decode a Unit Exponent global item (HID 1.11 §6.2.2.7).
@@ -642,11 +784,17 @@ fn emit_field(
     fields: &mut Vec<Field>,
     global: &GlobalState,
     local: &LocalState,
-    collection_stack: &[(u16, u16)],
+    collection_stack: &[OpenCollection],
+    logical_collections: &Arc<[u32]>,
     kind: FieldKind,
     flag_bits: u32,
     bit_offsets: &mut [Vec<(u8, u32)>; 3],
 ) -> Result<(), DescriptorError> {
+    let (min, max) = (global.logical_min, global.logical_max_linux);
+    // "Handle both signed and unsigned cases properly"
+    if (min < 0 && max < min) || (min >= 0 && (max as u32) < min as u32) {
+        return Err(DescriptorError::InvalidLogicalRange);
+    }
     let kind_idx = match kind {
         FieldKind::Input => 0,
         FieldKind::Output => 1,
@@ -673,6 +821,18 @@ fn emit_field(
         slot.1 = new_cur;
     }
 
+    // Padding has no usages and does not count. "too many fields in report":
+    // one past the limit is taken for padding.
+    let known = fields
+        .iter()
+        .filter(|f| f.kind == kind && f.report_id == id && !f.as_linux.usage_ranges.is_empty())
+        .count();
+    let padding = LocalState::default();
+    let (local, flag_bits) = if known >= MAX_FIELDS && !local.ranges.is_empty() {
+        (&padding, flag_bits | FieldFlags::CONSTANT.bits())
+    } else {
+        (local, flag_bits)
+    };
     fields.push(Field {
         kind,
         flags: FieldFlags(flag_bits),
@@ -690,11 +850,19 @@ fn emit_field(
         report_size: global.report_size,
         report_count: global.report_count,
         bit_offset: cur,
-        collection_path: collection_stack.to_vec(),
+        collection_path: collection_stack
+            .iter()
+            .take(MAX_PATH)
+            .map(|open| open.usage)
+            .collect(),
         as_linux: Box::new(AsLinux {
             usage_ranges: local.usage_ranges(global.usage_page),
             logical_range: (global.logical_min, global.logical_max_linux),
             physical_range: (global.physical_min, global.physical_max_linux),
+            application: innermost(collection_stack, CollectionKind::Application),
+            physical: innermost(collection_stack, CollectionKind::Physical),
+            logical: innermost(collection_stack, CollectionKind::Logical),
+            logical_collections: Arc::clone(logical_collections),
         }),
     });
     Ok(())

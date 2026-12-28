@@ -11,7 +11,8 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v6.8/drivers/message/fusion/mptscsih.c
 // Modified 2026-12-24: rewritten in Rust for NARF; each command owns its
 // chain frames, and the queue limits hold per logical unit in the driver.
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The message queues: one command slot per request frame, and everything
 //! that comes back through the reply queue.
@@ -344,9 +345,9 @@ impl Memory {
         let len = sense_off + depth * mpi::SENSE;
         // The 1078 cannot reach all addresses from 36 GiB on.
         let buf = if ioc.model.is_1078() {
-            narf_io::alloc_coherent_masked(len, DomainId::DRIVER_0, u32::MAX.into())
+            dma.alloc_coherent_masked(len, DomainId::DRIVER_1, u32::MAX.into())
         } else {
-            narf_io::dma_alloc_coherent(dma, len, DomainId::DRIVER_0)
+            narf_io::dma_alloc_coherent(dma, len, DomainId::DRIVER_1)
         }
         .map_err(|_| IocError::NoMemory)?;
         let base = buf.dma_addr().raw();
@@ -551,7 +552,7 @@ impl Adapter {
             irq_mode: AtomicU8::new(IrqMode::Polled as u8),
             drained: AtomicBool::new(false),
             base: AtomicBool::new(false),
-            page: narf_io::dma_alloc_coherent(&dma, PAGE, DomainId::DRIVER_0)
+            page: narf_io::dma_alloc_coherent(&dma, PAGE, DomainId::DRIVER_1)
                 .map_err(|_| IocError::NoMemory)?,
             drain_ms: AtomicU64::new(crate::recovery::DRAIN_MS),
             resets: AtomicU64::new(0),
@@ -598,7 +599,7 @@ impl Adapter {
             return Ok(None);
         }
         while len != 0 {
-            if let Ok(b) = narf_io::dma_alloc_coherent(dma, len, DomainId::DRIVER_0) {
+            if let Ok(b) = narf_io::dma_alloc_coherent(dma, len, DomainId::DRIVER_1) {
                 return Ok(Some(b));
             }
             len = len.saturating_sub(4096);
@@ -613,7 +614,7 @@ impl Adapter {
         if len == 0 {
             return Ok(());
         }
-        let b = narf_io::dma_alloc_coherent(&self.dma, len as usize, DomainId::DRIVER_0)
+        let b = narf_io::dma_alloc_coherent(&self.dma, len as usize, DomainId::DRIVER_1)
             .map_err(|_| IocError::NoMemory)?;
         self.ioc.upload_firmware(&b)?;
         let mut firmware = self.chip.firmware.lock();

@@ -17,7 +17,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{ContextInfo, ContextPhase, Report, Snapshot, MAX_CARDS, MAX_REPORT_BYTES};
 use crate::{intel_gpu_guc_log::Identity, intel_gpu_rcs::GpuBacking};
@@ -618,7 +618,7 @@ struct Slot {
     generation: u64,
     dump: Option<Arc<Dump>>,
 }
-static DUMPS: IrqSafeSpinLock<[Slot; MAX_CARDS]> = IrqSafeSpinLock::new(
+static DUMPS: SharedRegistryLock<[Slot; MAX_CARDS]> = SharedRegistryLock::new(
     [const {
         Slot {
             generation: 0,

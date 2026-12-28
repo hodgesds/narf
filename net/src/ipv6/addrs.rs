@@ -29,9 +29,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use narf_lib::errno::{EINVAL, ENOBUFS};
-
+use narf_lib::errno::{EACCES, EINVAL, ENOBUFS};
 use narf_lib::sysctl::ipv6::{self as sysctl, Key};
+use narf_lib::tcb_arena::TcbVec;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface::walk::{changed, Counted};
@@ -404,7 +404,7 @@ fn dad_wait_ns(net_ns_id: u64, iface: &str) -> u64 {
     u64::from(super::conf::get(net_ns_id, iface).retrans_ms.max(10)) * 1_000_000
 }
 
-pub(super) static ADDRS: PerNet<Vec<NamespacedAddr>> = PerNet::new(Vec::new());
+pub(super) static ADDRS: PerNet<TcbVec<NamespacedAddr>> = PerNet::new(TcbVec::new());
 
 /// `MIN_VALID_LIFETIME`: an advertisement does not shorten the life left to
 /// an address below two hours (RFC 4862 §5.5.3 e).
@@ -641,6 +641,11 @@ fn add_configured(
     if managing && entry.prefix_len != 64 {
         return Err(EINVAL as i32);
     }
+    // `ipv6_add_addr`. Under the lock, which whoever disables IPv6 takes the addresses
+    // away with after that.
+    if super::conf::takes_none(new.net_ns_id, &entry.iface) {
+        return Err(EACCES as i32);
+    }
     if new.dad.is_none() {
         entry.state = entry.usable_state(now_ns);
         new.addr.state = entry.state;
@@ -802,22 +807,30 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     let keeps = sysctl::keep_addr_on_down(net_ns_id, iface);
     let dad = Dad::begin(net_ns_id, iface, true, 0);
     let mut gone = Vec::new();
-    ADDRS.of(net_ns_id).lock().retain_mut(|e| {
-        if e.addr.iface != iface {
-            return true;
+    {
+        let table = ADDRS.of(net_ns_id);
+        let mut addrs = table.lock();
+        let mut at = 0;
+        while at < addrs.len() {
+            let e = &mut addrs.as_mut_slice()[at];
+            if e.addr.iface != iface {
+                at += 1;
+                continue;
+            }
+            // `addr_is_local`.
+            let local = matches!(e.addr.scope, AddrScope::LinkLocal | AddrScope::Host);
+            if !keeps || local || !e.addr.permanent() {
+                gone.push(e.shown());
+                addrs.remove(at);
+                continue;
+            }
+            if dad.is_some() && !e.nodad {
+                e.dad = dad;
+                e.addr.state = AddrState::Tentative;
+            }
+            at += 1;
         }
-        // `addr_is_local`.
-        let local = matches!(e.addr.scope, AddrScope::LinkLocal | AddrScope::Host);
-        if !keeps || local || !e.addr.permanent() {
-            gone.push(e.shown());
-            return false;
-        }
-        if dad.is_some() && !e.nodad {
-            e.dad = dad;
-            e.addr.state = AddrState::Tentative;
-        }
-        true
-    });
+    }
     changed(net_ns_id, Counted::Ipv6);
     for ifa in &gone {
         mc_hw_addr(net_ns_id, iface, &ifa.addr.addr, false);
@@ -986,7 +999,8 @@ pub(super) fn autoconf_in(
             }
             Some(e.shown())
         } else {
-            if addr.valid_deadline_ns <= now_ns {
+            // As in [`add_configured`].
+            if addr.valid_deadline_ns <= now_ns || super::conf::takes_none(net_ns_id, &addr.iface) {
                 return false;
             }
             // `ipv6_count_addresses`: every address counts, configured ones too.
@@ -1175,7 +1189,7 @@ pub(super) fn push(new: NamespacedAddr, iface: &str) {
         let table = ADDRS.of_mut(net_ns_id);
         let mut table = table.lock();
         let known = |e: &NamespacedAddr| e.addr.iface == iface && e.addr.addr == addr;
-        if table.iter().any(known) {
+        if table.iter().any(known) || super::conf::takes_none(net_ns_id, iface) {
             return;
         }
         changed(net_ns_id, Counted::Ipv6);
@@ -1628,45 +1642,31 @@ fn scope_bits(addr: &[u8; 16]) -> i32 {
     }
 }
 
-/// `ip6addrlbl_init_table`: a destination and a source with one label go together.
-/// LINUX-GAP: the table is fixed; RTM_NEWADDRLABEL is not there.
-fn label(addr: &[u8; 16]) -> u8 {
-    const V4_MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
-    match *addr {
-        LOOPBACK => 0,
-        a if a[..12] == V4_MAPPED => 4,
-        a if a[..12] == [0; 12] => 3,
-        [0x20, 0x01, 0, a, ..] if a & 0xf0 == 0x10 => 7,
-        [0x20, 0x01, 0, 0, ..] => 6,
-        [0x20, 0x02, ..] => 2,
-        a if a[0] & 0xfe == 0xfc => 5,
-        a if a[0] == 0xfe && a[1] & 0xc0 == 0xc0 => 11,
-        [0x3f, 0xfe, ..] => 12,
-        _ => 1,
-    }
-}
-
 /// `ipv6_get_saddr_eval`: of the addresses in use, the one that is first by the rules of
 /// `IPV6_SADDR_RULE_*` in their order; of equal ones the newest, which Linux has first
 /// in its lists.
 fn best_source(net_ns_id: u64, iface: &str, dst: &[u8; 16], this_device: bool) -> Option<[u8; 16]> {
+    // `ipv6_addr_label`: a destination and a source with one label go together.
+    let label = |addr: &[u8; 16]| crate::netlink_route::addrlabel_of(net_ns_id, addr);
     let (dst_scope, dst_label) = (scope_bits(dst), label(dst));
     let dst_bits = u128::from_be_bytes(*dst);
-    let use_optimistic = sysctl::is_on(net_ns_id, iface, Key::UseOptimistic);
-    let prefers_temporary = sysctl::device_in(net_ns_id, iface, Key::UseTempaddr) >= 2;
     let score = |e: &NamespacedAddr| {
         let a = &e.addr;
+        // The settings are those of the device that has the address.
+        let prefers_temporary = sysctl::device_in(net_ns_id, &a.iface, Key::UseTempaddr) >= 2;
         // The smallest scope that reaches as far as the destination, or the largest.
         let scope = match scope_bits(&a.addr) {
             scope if scope >= dst_scope => -scope,
             scope => scope - 128,
         };
-        let avoided = a.state == AddrState::Deprecated || (e.optimistic() && !use_optimistic);
+        let avoided = a.state == AddrState::Deprecated
+            || (e.optimistic() && !sysctl::is_on(net_ns_id, &a.iface, Key::UseOptimistic));
         let same = (u128::from_be_bytes(a.addr) ^ dst_bits).leading_zeros();
         (
             a.addr == *dst,
             scope,
             !avoided,
+            e.flags & IFA_F_HOMEADDRESS != 0,
             a.iface == iface,
             label(&a.addr) == dst_label,
             a.temporary == prefers_temporary,
@@ -1790,5 +1790,5 @@ pub fn slaac_compose(prefix: &[u8; 16], prefix_len: u8, iid: &[u8; 8]) -> [u8; 1
 /// Reset the registry. Test-only.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    ADDRS.for_each(Vec::clear);
+    ADDRS.for_each(|addrs| addrs.clear());
 }

@@ -40,6 +40,19 @@
 
 ## 3. Public interface
 
+`unsafe dma::platform_from_dt(blob, path, mask) -> Result<DmaDevice, IoError>`
+resolves the exact node's inherited coherence and reserved coherent pool.
+Under translation it accepts the single-stream `arm,smmu-v3` binding with
+`#iommu-cells = 1` and a 16-bit stream ID; missing, malformed or unsupported
+bindings fail closed. Its caller must have reserved the DT shared DMA pools
+at boot. It never infers a stream ID from MMIO or a CPU domain.
+
+
+`driver_match::module_dma_device(owner, token, addr_bits)` resolves a
+`DmaDevice` only through that module's existing live device capability.
+Opaque and mapped module allocations use this requester's domain and
+negotiated mask; CPU allocation labels never select a requester.
+
 The module TX callback enum also supports metadata-aware callbacks through
 `module_netif_register_with_metadata`. The lifetime/domain gate receives the
 complete `TxMeta`; its queue retains 14–16384-byte packets and metadata for
@@ -297,6 +310,11 @@ readbacks PCIe No Snoop Enable for the module's cached coherent allocations,
 preserving other controls without acknowledging Device Status RW1C bits.
 `module_pci_enable` verifies that requested Command bits latched before
 reporting success; absent configuration or rejected bits return `-EIO`.
+Both `module_pci_enable` and `module_pci_command` attach the granted PCI
+requester's DMA domain before setting bus mastering. Domain construction
+runs outside the device-context lock; command publication revalidates the
+live capability under that lock. Initial preparation and engine quiescence
+remain the driver's responsibility.
 
 `mlx4_reset::reset_pf(write_cap, device) -> Result<(), PciError>` claims a
 ConnectX-3 PF (`15b3:1003`/`1007`) and follows Linux's HCA reset sequence:
@@ -1004,6 +1022,11 @@ once the module is no longer Live.
 
 ### 3.13 DMA configuration
 
+`dma::configure_masked(&BusDevice, mask) -> Result<DmaDevice, IoError>`
+configures the requester and negotiates streaming/coherent masks together.
+The controller retains its result for allocations, refills, resets and resume.
+Power transitions and bus-master ordering remain explicit in PCI probe.
+
 ```rust
 /// Linux `of_dma_configure` + `of_reserved_mem_device_init`.
 pub fn dma::configure(device: &BusDevice) -> Result<narf_io::DmaDevice, IoError>;
@@ -1346,6 +1369,12 @@ follow `drivers/base/bus.c`, `drivers/base/dd.c` and `drivers/pci/remove.c`
 windows boot enumeration recorded (VMD domains excluded), adds only new
 functions, assigns their unprogrammed BARs, runs `pm_init`, adds them to an
 IOMMU group and the VGA arbiter, emits `Added` and attaches a driver.
+Removal blocks the requester and releases its default IOMMU domain
+(Linux `iommu_deinit_device`) before the registry record goes; a
+teardown failure keeps the function registered. Rescan likewise tears
+down any stale default domain a re-added BDF still carries before
+probing it, so a new generation never inherits old mappings. Requesters
+firmware maps onto one SMMU StreamID share one IOMMU group.
 That attach, and the hot-plug dispatcher's, is `device_initial_probe`:
 skipped while the bus's `drivers_autoprobe` is off. `bind`,
 `drivers_probe` and `new_id` attach regardless, as in Linux. Boot probing

@@ -138,7 +138,7 @@ impl Device {
         let device = self.clone();
         *slot = Some(Work::new(async move {
             let mut state = device.state.lock().await;
-            let State { hardware, ap, .. } = &mut *state;
+            let State { hardware, ap, .. } = state.as_mut();
             let Some(ap) = ap.as_mut() else {
                 return;
             };

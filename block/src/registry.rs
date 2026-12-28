@@ -29,6 +29,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -84,7 +85,8 @@ pub trait BlockDeviceSync: Send + Sync {
     fn accounts_process_io(&self) -> bool {
         false
     }
-    /// LBA size in bytes (typically 512 or 4096).
+    /// LBA size in bytes: a power of two from 512 to
+    /// [`crate::MAX_BLOCK_SIZE`].
     fn lba_size(&self) -> u32;
     /// Total capacity in LBAs.
     fn capacity(&self) -> u64;
@@ -254,6 +256,39 @@ pub trait BlockDeviceSync: Send + Sync {
         let _ = (write, lba, n_blocks, data, crypt);
         Err(BlockIoError::DriverError)
     }
+}
+
+/// Fill `out` from byte `offset` of `dev`, whatever the size of its blocks.
+pub fn read_bytes(
+    dev: &dyn BlockDeviceSync,
+    offset: u64,
+    out: &mut [u8],
+) -> Result<(), BlockIoError> {
+    if !crate::is_valid_block_size(dev.lba_size()) {
+        return Err(BlockIoError::DriverError);
+    }
+    let size = dev.lba_size() as usize;
+    let mut block = Vec::new();
+    let mut done = 0;
+    while done < out.len() {
+        let at = offset
+            .checked_add(done as u64)
+            .ok_or(BlockIoError::OutOfRange)?;
+        let (lba, within) = (at / size as u64, (at % size as u64) as usize);
+        let rest = &mut out[done..];
+        if within == 0 && rest.len() >= size {
+            let blocks = (rest.len() / size).min(usize::from(u16::MAX));
+            dev.read(lba, blocks as u16, &mut rest[..blocks * size])?;
+            done += blocks * size;
+        } else {
+            block.resize(size, 0);
+            dev.read(lba, 1, &mut block)?;
+            let n = rest.len().min(size - within);
+            rest[..n].copy_from_slice(&block[within..within + n]);
+            done += n;
+        }
+    }
+    Ok(())
 }
 
 /// Optional per-partition metadata attached to a registered block
@@ -487,7 +522,8 @@ impl core::fmt::Debug for RegisteredBlockDevice {
     }
 }
 
-static REGISTRY: IrqSafeSpinLock<Vec<RegisteredBlockDevice>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<TcbVec<RegisteredBlockDevice>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a block device. Idempotent on `name` — re-registering
 /// replaces the prior entry so a driver can re-bring-up itself
@@ -690,7 +726,7 @@ fn build_entry(
 /// List `entry`, in place of one of the same name. Returns that one's
 /// identity.
 fn list_entry(
-    registered: &mut Vec<RegisteredBlockDevice>,
+    registered: &mut TcbVec<RegisteredBlockDevice>,
     entry: RegisteredBlockDevice,
 ) -> Option<DevId> {
     if let Some(present) = registered.iter_mut().find(|e| e.name == entry.name) {
@@ -724,6 +760,16 @@ fn enter(
     identity: Option<Arc<DiskIdentity>>,
     write_parent: Option<DevId>,
 ) -> Result<(RegisteredBlockDevice, Option<DevId>), BlockIoError> {
+    // `blk_validate_limits`, with its message.
+    let block_size = dev.lba_size();
+    if !crate::is_valid_block_size(block_size) {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "Invalid logical block size ({block_size})"
+        );
+        return Err(BlockIoError::DriverError);
+    }
     let mut g = REGISTRY.lock();
     let entry = build_entry(
         &g,
@@ -801,7 +847,7 @@ impl RegisteredBlockDevice {
 /// only for a moment: someone who looks at the registry holds every device
 /// too, and lets go soon.
 fn unless_held<T>(
-    mut change: impl FnMut(&mut Vec<RegisteredBlockDevice>) -> Result<T, PartitionError>,
+    mut change: impl FnMut(&mut TcbVec<RegisteredBlockDevice>) -> Result<T, PartitionError>,
 ) -> Result<T, PartitionError> {
     for _ in 0..256 {
         let result = change(&mut REGISTRY.lock());
@@ -833,6 +879,20 @@ pub(crate) fn check_unheld(disk: &str) -> Result<(), PartitionError> {
     })
 }
 
+/// Whether a filesystem, a stacked device or an open file has `disk` or one
+/// of its partitions for itself (`bd_prepare_to_claim`), so that its block
+/// size must stay.
+pub fn is_disk_claimed(disk: &str) -> bool {
+    let claimed = unless_held(|g| {
+        if any_held(g, disk) || g.iter().any(|e| e.name == disk && e.is_held()) {
+            Err(PartitionError::Busy)
+        } else {
+            Ok(())
+        }
+    });
+    claimed.is_err()
+}
+
 /// Whether `len` blocks at `start` meet a partition of `disk`.
 pub(crate) fn partitions_overlap(disk: &str, start: u64, len: u64) -> bool {
     overlaps(&REGISTRY.lock(), disk, None, start, len)
@@ -844,7 +904,7 @@ fn is_disk(registered: &[RegisteredBlockDevice], disk: &str, id: DevId) -> bool 
 }
 
 fn list_partitions(
-    registered: &mut Vec<RegisteredBlockDevice>,
+    registered: &mut TcbVec<RegisteredBlockDevice>,
     disk: &str,
     new: Vec<NewPartition>,
 ) -> Vec<(RegisteredBlockDevice, Option<DevId>)> {
@@ -1029,7 +1089,7 @@ pub(crate) fn resize_partition(
 
 /// Snapshot of currently-registered block devices.
 pub fn block_devices() -> Vec<RegisteredBlockDevice> {
-    REGISTRY.lock().clone()
+    REGISTRY.lock().iter().cloned().collect()
 }
 
 /// Disk identity of the registered device `name`.
@@ -1169,13 +1229,13 @@ pub fn __reset_for_test() {
 /// registry and fail.
 #[doc(hidden)]
 pub fn __snapshot_for_test() -> Vec<RegisteredBlockDevice> {
-    REGISTRY.lock().clone()
+    REGISTRY.lock().iter().cloned().collect()
 }
 
 /// Test-only: restore a snapshot taken by `__snapshot_for_test`.
 #[doc(hidden)]
 pub fn __restore_for_test(snap: Vec<RegisteredBlockDevice>) {
-    *REGISTRY.lock() = snap;
+    *REGISTRY.lock() = snap.into_iter().collect();
 }
 
 // ── Sync → Async block-device bridge ───────────────────────────────

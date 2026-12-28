@@ -42,7 +42,11 @@
 //! into a userspace consumer with no copy. The positions sit at offset zero of
 //! two contiguous control pages — page 0 `consumer_pos`, page 1 `producer_pos`
 //! — as `AtomicU64`s a userspace mapping shares; the data area is one
-//! contiguous block of `data_size` bytes. All three are enumerated by
+//! contiguous block of `data_size` bytes. The frames are BPF-keyed
+//! like every map kind's storage: their kernel aliases are tagged
+//! BPF and the kernel reaches them through the map-storage window
+//! under the storage scope (see [`crate::storage`]); the userspace
+//! mapping is a separate user leaf. All three are enumerated by
 //! [`RingBuf::mmap_frames`] in the order userspace expects (consumer, producer,
 //! data). Publication is a `Release` store to `producer_pos` after the payload
 //! is written, and a consumer's `Acquire` load of it is what makes the shared
@@ -119,6 +123,13 @@ pub struct RingBuf {
     control: PhysFrame,
     /// The contiguous data area, `data_size` bytes, indexed by `pos & mask`.
     data: PhysFrame,
+    /// Kernel VAs of the control/data frames in the BPF-keyed
+    /// map-storage window. The frames' kernel aliases are tagged
+    /// BPF, so every kernel access goes through these VAs under
+    /// the storage scope; the userspace `mmap` alias is a separate
+    /// user leaf and is unaffected.
+    control_va: u64,
+    data_va: u64,
     /// Serialises producers and guards the data writes plus the `producer_pos`
     /// publish. The consumer is lock-free: it reads `producer_pos` with
     /// `Acquire` and advances only `consumer_pos`.
@@ -171,6 +182,51 @@ impl RingBuf {
                 data_size as usize,
             );
         }
+        // Key the frames BPF and map them into the map-storage
+        // window; from here the kernel reaches them only through
+        // the window under the storage scope.
+        let frame_at = |base: PhysFrame, i: u64| {
+            PhysFrame::new(narf_memory::PhysAddr::new(
+                base.start_address().raw() + i * PAGE,
+            ))
+        };
+        let control_frames = [frame_at(control, 0), frame_at(control, 1)];
+        let mut data_frames: Vec<PhysFrame> = Vec::new();
+        if data_frames
+            .try_reserve_exact((data_size / PAGE) as usize)
+            .is_err()
+        {
+            free_pages(control, 1);
+            free_pages(data, data_order);
+            return Err(MapError::NoMemory);
+        }
+        for i in 0..(data_size / PAGE) {
+            data_frames.push(frame_at(data, i));
+        }
+        let control_va = match narf_memory::bpf_map_store::map_frames(&control_frames) {
+            Some(va) => va as u64,
+            None => {
+                free_pages(control, 1);
+                free_pages(data, data_order);
+                return Err(MapError::NoMemory);
+            }
+        };
+        let data_va = match narf_memory::bpf_map_store::map_frames(&data_frames) {
+            Some(va) => va as u64,
+            None => {
+                // SAFETY: the extent just mapped, frames as mapped.
+                let cleared = unsafe {
+                    narf_memory::bpf_map_store::unmap_mapped(control_va as *mut u8, &control_frames)
+                };
+                if cleared {
+                    free_pages(control, 1);
+                }
+                free_pages(data, data_order);
+                return Err(MapError::NoMemory);
+            }
+        };
+        // For [`Self::output`], which cannot wait for the hook's own lock.
+        deferred_wake::set_work(Work::BpfRecords, wake_readers);
         Ok(Self {
             attr,
             data_size,
@@ -178,30 +234,32 @@ impl RingBuf {
             data_order,
             control,
             data,
+            control_va,
+            data_va,
             producer_lock: IrqSafeSpinLock::new(()),
         })
     }
 
     /// The `consumer_pos` cell, at offset zero of control page 0.
+    /// The `consumer_pos` cell. Callers hold the storage scope.
     fn consumer(&self) -> &AtomicU64 {
-        // SAFETY: control page 0 is a live identity-mapped frame; offset zero is
-        // a naturally aligned `u64` shared with the userspace consumer mapping.
-        unsafe { &*(self.control.start_address().kernel_ptr::<AtomicU64>()) }
+        // SAFETY: control page 0 mapped in the map-storage window;
+        // offset zero is a naturally aligned `u64` shared with the
+        // userspace consumer mapping.
+        unsafe { &*(self.control_va as *const AtomicU64) }
     }
 
     /// The `producer_pos` cell, at offset zero of control page 1.
+    /// Callers hold the storage scope.
     fn producer(&self) -> &AtomicU64 {
-        // SAFETY: control page 1 is the second frame of the order-1 block;
-        // offset zero there is a naturally aligned `u64`.
-        unsafe {
-            &*(narf_memory::PhysAddr::new(self.control.start_address().raw() + PAGE)
-                .kernel_ptr::<AtomicU64>())
-        }
+        // SAFETY: control page 1 is the second mapped frame.
+        unsafe { &*((self.control_va + PAGE) as *const AtomicU64) }
     }
 
-    /// The base of the contiguous data area.
+    /// The base of the contiguous data area in the map-storage
+    /// window. Callers hold the storage scope.
     fn data_ptr(&self) -> *mut u8 {
-        self.data.start_address().kernel_mut_ptr::<u8>()
+        self.data_va as *mut u8
     }
 
     /// The data-area size in bytes.
@@ -214,6 +272,7 @@ impl RingBuf {
     /// `BPF_RB_AVAIL_DATA` answer.
     #[must_use]
     pub fn available_data(&self) -> u64 {
+        let _storage = crate::storage::enter_storage();
         let prod = self.producer().load(Ordering::Acquire);
         let cons = self.consumer().load(Ordering::Acquire);
         prod.wrapping_sub(cons)
@@ -222,12 +281,14 @@ impl RingBuf {
     /// The producer position — total bytes ever reserved. `BPF_RB_PROD_POS`.
     #[must_use]
     pub fn producer_pos(&self) -> u64 {
+        let _storage = crate::storage::enter_storage();
         self.producer().load(Ordering::Acquire)
     }
 
     /// The consumer position — total bytes ever drained. `BPF_RB_CONS_POS`.
     #[must_use]
     pub fn consumer_pos(&self) -> u64 {
+        let _storage = crate::storage::enter_storage();
         self.consumer().load(Ordering::Acquire)
     }
 
@@ -242,7 +303,10 @@ impl RingBuf {
         if need > self.data_size {
             return false;
         }
-        let _guard = self.producer_lock.lock();
+        let _storage = crate::storage::enter_storage();
+        let Some(_guard) = crate::nmi::lock(&self.producer_lock) else {
+            return false;
+        };
         let used = self
             .producer()
             .load(Ordering::Relaxed)
@@ -272,7 +336,11 @@ impl RingBuf {
             return Err(RingBufError::RecordTooBig);
         }
         {
-            let _guard = self.producer_lock.lock();
+            let _storage = crate::storage::enter_storage();
+            // __bpf_ringbuf_reserve: a lock that an NMI cannot have is "no room".
+            let Some(_guard) = crate::nmi::lock(&self.producer_lock) else {
+                return Err(RingBufError::Full);
+            };
             let ppos = self.producer().load(Ordering::Relaxed);
             let used = ppos.wrapping_sub(self.consumer().load(Ordering::Acquire));
             if need > self.data_size - used {
@@ -295,7 +363,6 @@ impl RingBuf {
         if narf_arch::interrupts_enabled() {
             wake_readers();
         } else {
-            deferred_wake::set_work(Work::BpfRecords, wake_readers);
             deferred_wake::raise_work(Work::BpfRecords);
         }
         Ok(())
@@ -309,6 +376,7 @@ impl RingBuf {
     /// returned `Vec` — the `mmap` surface reads in place without copying.
     #[must_use]
     pub fn consume_one(&self) -> Option<Vec<u8>> {
+        let _storage = crate::storage::enter_storage();
         let base = self.data_ptr();
         loop {
             let cpos = self.consumer().load(Ordering::Relaxed);
@@ -374,8 +442,27 @@ impl RingBuf {
 
 impl Drop for RingBuf {
     fn drop(&mut self) {
-        free_pages(self.control, 1);
-        free_pages(self.data, self.data_order);
+        let frame_at = |base: PhysFrame, i: u64| {
+            PhysFrame::new(narf_memory::PhysAddr::new(
+                base.start_address().raw() + i * PAGE,
+            ))
+        };
+        let control_frames = [frame_at(self.control, 0), frame_at(self.control, 1)];
+        let data_frames: Vec<PhysFrame> = (0..(self.data_size / PAGE))
+            .map(|i| frame_at(self.data, i))
+            .collect();
+        // SAFETY: the extents mapped at creation, frames as mapped.
+        // A frame whose alias could not be cleared is leaked rather
+        // than returned to the buddy allocator still BPF-keyed.
+        unsafe {
+            if narf_memory::bpf_map_store::unmap_mapped(self.control_va as *mut u8, &control_frames)
+            {
+                free_pages(self.control, 1);
+            }
+            if narf_memory::bpf_map_store::unmap_mapped(self.data_va as *mut u8, &data_frames) {
+                free_pages(self.data, self.data_order);
+            }
+        }
     }
 }
 

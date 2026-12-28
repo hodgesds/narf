@@ -317,8 +317,10 @@ extern "C" fn mount(
     if rc != 0 {
         return fail(rc);
     }
-    if !lba_size.is_power_of_two() || !(512..=4096).contains(&lba_size) {
-        return fail(EIO);
+    // "Logical zone size < hardware blocksize": a disk's blocks may not be
+    // above the volume's.
+    if !lba_size.is_power_of_two() || !(512..=2048).contains(&lba_size) {
+        return fail(EINVAL);
     }
     // Walk the VD sequence from sector 16 (ECMA-119 §8), as the
     // built-in mount does; a malformed image cannot loop forever.

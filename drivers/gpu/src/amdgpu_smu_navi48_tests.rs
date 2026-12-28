@@ -266,7 +266,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
                 activity: [[0x5a; 140]; 8],
                 now_ns: 0,
             },
-            authority: Cap::bootstrap(),
+            authority: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             memory,
             state: State::Prepared,
             versions: None,
@@ -1017,7 +1018,15 @@ fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     let before = regs.clone();
     let pci = no_pci();
     // SAFETY: constructor reads only modeled GMC registers; no run calls occur.
-    let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool, &pci) }.unwrap();
+    let smu = unsafe {
+        Smu::after_upload(
+            &g,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+            &pci,
+        )
+    }
+    .unwrap();
     if smu.engine.io.base != 0x44000 || smu.state() != State::Prepared || regs != before {
         return TestResult::Fail("SMU14 used MP1 bank zero or wrote hardware at construction");
     }
@@ -1030,13 +1039,21 @@ fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     for profile in crate::amdgpu_rdna4::tests::Profile::ALL {
         profile.apply(&mut g);
         // SAFETY: as above; construction only.
-        let smu = unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool, &pci) };
+        let smu = unsafe {
+            Smu::after_upload(
+                &g,
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+                &pool,
+                &pci,
+            )
+        };
         if !smu.is_ok_and(|s| s.engine.io.base == 0x44000 && s.state() == State::Prepared) {
             return TestResult::Fail("SMU14 constructor refused an RDNA4 profile");
         }
     }
     crate::amdgpu_rdna4::tests::Profile::Navi48.apply(&mut g);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     if !matches!(
         // SAFETY: revoked constructor cannot access MMIO.
@@ -1048,7 +1065,15 @@ fn smu14_constructor_resolves_bank_one_and_validates_pool() -> TestResult {
     g.fb_bar.phys = narf_memory::PhysAddr::new(0xa0000000);
     if !matches!(
         // SAFETY: wrong mapping must be rejected before any buffer use.
-        unsafe { Smu::after_upload(&g, Cap::bootstrap(), &pool, &pci) },
+        unsafe {
+            Smu::after_upload(
+                &g,
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+                &pool,
+                &pci,
+            )
+        },
         Err(Error::Invalid)
     ) {
         return TestResult::Fail("SMU14 accepted another GPU's pool");

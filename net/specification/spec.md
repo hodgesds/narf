@@ -37,6 +37,34 @@
 
 ## 3. Public interface
 
+AF_XDP ring pages and UMEM backing are CPU staging memory. Their CPU VMA
+APIs return physical frames. `DmaLease::prepare_dma(&DmaDevice)` maps a
+quiescent frame before NIC publication; `address()` is then requester-local.
+The mapping owns a shared lease token, so failed invalidation keeps both
+UMEM and the frame's exclusive reservation pinned. An unmapped lease cannot
+publish a physical address under PerDomain mode. CPU-owned XDP clone/copy
+segments carry DMA address zero until the destination prepares storage;
+Atlantic copies owned segments into its own coherent allocation, preserving
+headroom/metadata and holding it through completion.
+
+CPU-owned qdisc, timestamp and raw-socket packet copies use
+`io::alloc_staging`; a transmitting device must copy into its scoped pool
+or map the pages for its requester. A driver label does not grant DMA
+access to stack-owned packet memory.
+
+`Frame::prepare_dma(&DmaDevice)` keeps compatible device storage in place
+and otherwise copies initialized payload bytes into the destination's
+coherent allocation. `prepare_dma_at(&DmaDevice, offset: u32)` also supplies
+the destination's required headroom (for example, a virtio header). Both
+return `Result<(), IoError>`, preserve packet metadata, leave the frame
+unchanged on failure and never retarget a source mapping. Device submission
+must perform this check before publishing a frame address. Recycling
+rejects buffers from another requester or CPU allocation domain.
+`prepare_dma_in(&DmaDevice, DomainId)` additionally allocates a private copy
+with the authorized CPU recipient's label when needed. The module handoff
+uses its effective CPU domain; DMA compatibility alone cannot grant the
+module access to a foreign CPU label.
+
 `nic_wire::Control<Transport>` provides the RTL8125 control profile to native
 and loadable devices. `Transport::request(op, &mut bytes)` holds lifetime and
 runtime-power authority; bytes are borrowed for one call, with positive errno
@@ -1721,7 +1749,7 @@ namespace other than the initial one has at most 65,536 addresses, routes and
 rules together (`ENOBUFS`) and 4,096 devices (`ENOMEM`), for the length of the
 lists that are walked with interrupts off (§3.6e). The settings of a device
 below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
-moves to another namespace.
+moves to another namespace or returns to the initial one.
 
 Every device of a link kind goes with its network namespace, through its kind's
 `dellink` (`default_device_exit_batch`), so a `veth` pair goes with the namespace
@@ -1872,9 +1900,18 @@ metadata and counters come from the central interface registry shared with
 `/proc/net/dev` and `/sys/class/net/<dev>`; unavailable hardware error fields
 remain at their authoritative initial value until a driver reports an event.
 
-Collection queries for absent optional state—traffic classes, filters,
-actions, address labels, multicast database entries, and nexthops—return an
-empty multipart dump terminated by `NLMSG_DONE`.
+Traffic-class dumps report an `mq` root's classes, one a queue;
+bridge-family neighbor dumps report bridge and vxlan forwarding
+tables; multicast-database dumps report a bridge's snooped and
+permanent groups by group address; address-label dumps report the
+namespace's label table, seeded with Linux's defaults. The matching
+add/delete requests work. Filters, actions, and nexthop objects do
+not exist yet, so their dumps are empty, terminated by `NLMSG_DONE`.
+A dump's first datagram is sized by the table's largest message
+(`min_dump_alloc`), a namespace's devices are kept together so its
+listing looks at no other namespace's, a WireGuard listing ends when
+the peer it stopped at was removed, and PF_KEY dumps walk the SAD/SPD
+a batch at a time instead of copying the table.
 Link dumps merge the legacy IPv4 registry with the canonical driver-backed
 registry by interface name, so frame-ring-only drivers appear exactly once.
 
@@ -5240,8 +5277,8 @@ References (public-only, all IETF documents):
   numbers of DEVCONF_*), for `all`, `default` and each device of each network
   namespace; a write goes through `ipv6::conf::write`, which does what belongs to
   it. `disable_ipv6` takes the addresses and routes of the device away, which then
-  takes no IPv6 packet, sends none and refuses an address with EACCES, and sets it up
-  again. A device whose MTU is below 1280 has no IPv6. `forwarding` for all is
+  takes no IPv6 packet, sends none and refuses an address with EACCES (`lo` may have
+  one), and sets it up again. A device whose MTU is below 1280 has no IPv6. `forwarding` for all is
   written to every device, makes routers of them (the Router flag, the groups ff02::2,
   ff01::2 and ff05::2, no default route of others) and is told to
   `RTNLGRP_IPV6_NETCONF`; RTM_GETNETCONF answers for `all`, `default` or a device,
@@ -5307,9 +5344,12 @@ References (public-only, all IETF documents):
   reaches every device (`addrconf_fixup_linkdown`).
 - `addrs::source_for(ns, dev, dst)` is `ipv6_dev_get_saddr`: of the addresses of all
   devices, or of `dev` alone for a neighbour or a group, the first by the rules of
-  RFC 6724 §5 (`pick_source_in` looks at `dev` alone always).
+  RFC 6724 §5 (`pick_source_in` looks at `dev` alone always). The labels are those of
+  the namespace's table (RTM_NEWADDRLABEL, `addrlabel_of`; 64 at most in one other than
+  the initial, then ENOBUFS), and `use_tempaddr` and `use_optimistic` those of the
+  device that has the address.
 - `ipv6::mib` counts the packets and messages of each device and namespace
-  (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`), and `mib::render` is
+  (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, and `mib::render` is
   `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>`. `ipv6::mcast::own_groups` is
   what a device has joined by itself, for `/proc/net/igmp6`.
 - IPv6 address and route registries are keyed by immutable network-namespace

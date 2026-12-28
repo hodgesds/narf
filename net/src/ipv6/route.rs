@@ -42,6 +42,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6 as sysctl;
@@ -235,7 +236,7 @@ struct Tables {
     /// gave go here (RT6_TABLE_DFLT, RT6_TABLE_PREFIX).
     main: Fib6,
     /// The other tables by their number.
-    others: Vec<(u32, Fib6)>,
+    others: TcbVec<(u32, Fib6)>,
     /// Which of them a packet is looked up in (`net->ipv6.fib6_rules_ops`).
     rules: RuleSet,
 }
@@ -262,7 +263,7 @@ impl Tables {
     const fn new() -> Self {
         Self {
             main: PrefixTrie::new(),
-            others: Vec::new(),
+            others: TcbVec::new(),
             rules: RuleSet::new(DEFAULT_RULES),
         }
     }
@@ -423,7 +424,7 @@ impl Redirect {
 const MAX_REDIRECTORS: usize = 4;
 
 // Lock order: never held together with `ROUTES`.
-static REDIRECTS: IrqSafeSpinLock<ExceptionTable<Vec<Redirect>>> =
+static REDIRECTS: IrqSafeSpinLock<ExceptionTable<TcbVec<Redirect>>> =
     IrqSafeSpinLock::new(ExceptionTable::new());
 /// Whether `REDIRECTS` holds anything: a lookup takes its lock only then.
 static REDIRECTED: AtomicBool = AtomicBool::new(false);
@@ -1319,7 +1320,7 @@ pub(crate) fn exceptions_from(
         .lock()
         .iter_behind(net_ns_id, last)
         .take(TAKEN)
-        .map(|(dst, redirects)| (*dst, redirects.clone()))
+        .map(|(dst, redirects)| (*dst, redirects.clone().into()))
         .collect();
     let mut mtus: BTreeMap<[u8; 16], (u32, u64)> =
         crate::ipv6_stack::path_mtus_behind(net_ns_id, last, TAKEN)

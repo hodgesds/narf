@@ -43,9 +43,9 @@
 
 extern crate alloc as alloc_crate;
 
-use alloc_crate::collections::{BTreeMap, BTreeSet};
 use alloc_crate::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::frame::{self, UsableRegion, MAX_NUMA_NODES};
 use crate::mempolicy::{
@@ -144,7 +144,7 @@ pub(crate) struct HState {
     ///
     /// Each stack's capacity is kept at least `nr_by_node[node]`, so
     /// `free_hugepage` never reallocates while holding `POOL`.
-    pub(crate) free: [Vec<u64>; MAX_NUMA_NODES],
+    pub(crate) free: [TcbVec<u64>; MAX_NUMA_NODES],
     /// `nr_huge_pages_node`: pool pages on each node, free or in use.
     pub(crate) nr_by_node: [usize; MAX_NUMA_NODES],
     /// `surplus_huge_pages_node`.
@@ -167,7 +167,7 @@ pub(crate) struct HState {
 
 impl HState {
     const fn new() -> Self {
-        const NEW_VEC: Vec<u64> = Vec::new();
+        const NEW_VEC: TcbVec<u64> = TcbVec::new();
         Self {
             free: [NEW_VEC; MAX_NUMA_NODES],
             nr_by_node: [0; MAX_NUMA_NODES],
@@ -185,7 +185,7 @@ impl HState {
     /// `free_huge_pages`.
     #[inline]
     pub(crate) fn free_total(&self) -> usize {
-        self.free.iter().map(Vec::len).sum()
+        self.free.iter().map(|v| v.len()).sum()
     }
 
     /// `persistent_huge_pages(h)`.
@@ -208,7 +208,7 @@ impl HState {
         self.nr_by_node[node] += 1;
         let want = self.nr_by_node[node];
         let have = self.free[node].len();
-        self.free[node].reserve_exact(want.saturating_sub(have));
+        self.free[node].reserve(want.saturating_sub(have));
     }
 
     /// Forget one pool page on `node` that is no longer on a free list
@@ -243,11 +243,11 @@ pub(crate) enum PageOrigin {
 pub(crate) struct HugePool {
     pub(crate) hs: [HState; 2],
     /// Pool pages carved from boot RAM and not yet released to the buddy.
-    pub(crate) boot_carved: BTreeSet<u64>,
+    pub(crate) boot_carved: TcbVec<u64>,
     /// Pool pages that are order-9 buddy blocks.
-    pub(crate) from_buddy_block: BTreeSet<u64>,
+    pub(crate) from_buddy_block: TcbVec<u64>,
     /// Pool pages pulled out of the buddy as frame ranges: base → frames.
-    pub(crate) from_buddy_range: BTreeMap<u64, u64>,
+    pub(crate) from_buddy_range: TcbVec<(u64, u64)>,
     /// `h->demote_order` of the 1 GiB hstate.
     pub(crate) demote_to: Option<HugeSize>,
 }
@@ -256,15 +256,15 @@ impl HugePool {
     const fn new() -> Self {
         Self {
             hs: [HState::new(), HState::new()],
-            boot_carved: BTreeSet::new(),
-            from_buddy_block: BTreeSet::new(),
-            from_buddy_range: BTreeMap::new(),
+            boot_carved: TcbVec::new(),
+            from_buddy_block: TcbVec::new(),
+            from_buddy_range: TcbVec::new(),
             demote_to: Some(HugeSize::M2),
         }
     }
 
     #[inline]
-    pub(crate) fn free_mut(&mut self, size: HugeSize, node: usize) -> &mut Vec<u64> {
+    pub(crate) fn free_mut(&mut self, size: HugeSize, node: usize) -> &mut TcbVec<u64> {
         &mut self.hs[size.idx()].free[node]
     }
 
@@ -272,7 +272,7 @@ impl HugePool {
     pub(crate) fn origin(&self, phys: u64) -> PageOrigin {
         if self.from_buddy_block.contains(&phys) {
             PageOrigin::BuddyBlock
-        } else if self.from_buddy_range.contains_key(&phys) {
+        } else if self.from_buddy_range.iter().any(|&(p, _)| p == phys) {
             PageOrigin::BuddyRange
         } else if self.boot_carved.contains(&phys) {
             PageOrigin::Boot
@@ -285,13 +285,21 @@ impl HugePool {
     pub(crate) fn record_origin(&mut self, phys: u64, size: HugeSize, origin: PageOrigin) {
         match origin {
             PageOrigin::Boot => {
-                self.boot_carved.insert(phys);
+                if !self.boot_carved.contains(&phys) {
+                    self.boot_carved.push(phys);
+                }
             }
             PageOrigin::BuddyBlock => {
-                self.from_buddy_block.insert(phys);
+                if !self.from_buddy_block.contains(&phys) {
+                    self.from_buddy_block.push(phys);
+                }
             }
             PageOrigin::BuddyRange => {
-                self.from_buddy_range.insert(phys, size.base_frames());
+                if let Some(slot) = self.from_buddy_range.iter_mut().find(|(p, _)| *p == phys) {
+                    slot.1 = size.base_frames();
+                } else {
+                    self.from_buddy_range.push((phys, size.base_frames()));
+                }
             }
             PageOrigin::Foreign => {}
         }
@@ -299,9 +307,9 @@ impl HugePool {
 
     /// Drop the origin record of a page leaving the pool.
     pub(crate) fn forget_origin(&mut self, phys: u64) {
-        self.from_buddy_block.remove(&phys);
-        self.from_buddy_range.remove(&phys);
-        self.boot_carved.remove(&phys);
+        self.from_buddy_block.retain(|&p| p != phys);
+        self.from_buddy_range.retain(|&(p, _)| p != phys);
+        self.boot_carved.retain(|&p| p != phys);
     }
 }
 
@@ -318,20 +326,29 @@ pub(crate) static POOL: IrqSafeSpinLock<HugePool> = IrqSafeSpinLock::new(HugePoo
 /// owner, which is every private mapping — so the ordinary alloc/free path
 /// stays a plain pool operation with no map traffic, and the table only ever
 /// holds entries for genuinely shared frames.
-static EXTRA_REFS: IrqSafeSpinLock<alloc_crate::collections::BTreeMap<u64, u32>> =
-    IrqSafeSpinLock::new(alloc_crate::collections::BTreeMap::new());
+static EXTRA_REFS: IrqSafeSpinLock<TcbVec<(u64, u32)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Take another reference to `frame`, so the next [`free_hugepage`] returns it
 /// to a sharer rather than to the pool.
 pub fn retain_hugepage(frame: HugeFrame) {
-    *EXTRA_REFS.lock().entry(frame.phys).or_insert(0) += 1;
+    let mut refs = EXTRA_REFS.lock();
+    if let Some(slot) = refs.iter_mut().find(|(p, _)| *p == frame.phys) {
+        slot.1 += 1;
+    } else {
+        refs.push((frame.phys, 1));
+    }
 }
 
 /// How many owners `frame` has. 1 unless it is shared; used by tests to prove
 /// a fork aliased rather than copied, and that an exit released rather than
 /// freed.
 pub fn hugepage_refs(frame: HugeFrame) -> u32 {
-    1 + EXTRA_REFS.lock().get(&frame.phys).copied().unwrap_or(0)
+    1 + EXTRA_REFS
+        .lock()
+        .iter()
+        .find(|(p, _)| *p == frame.phys)
+        .map(|&(_, n)| n)
+        .unwrap_or(0)
 }
 
 /// Carve naturally-aligned hugepages out of `usable` regions, up to the
@@ -432,8 +449,8 @@ pub unsafe fn reserve_from_regions(
         hs.account_new(node);
         hs.max_huge_pages += 1;
         hs.free[node].push(phys);
-        if boot {
-            pool.boot_carved.insert(phys);
+        if boot && !pool.boot_carved.contains(&phys) {
+            pool.boot_carved.push(phys);
         }
     }
     excludes
@@ -773,10 +790,10 @@ pub fn free_hugepage(frame: HugeFrame) {
     // — every other path takes POOL alone, so there is one order, not two.
     {
         let mut refs = EXTRA_REFS.lock();
-        if let Some(remaining) = refs.get_mut(&frame.phys) {
-            *remaining -= 1;
-            if *remaining == 0 {
-                refs.remove(&frame.phys);
+        if let Some(at) = refs.iter().position(|(p, _)| *p == frame.phys) {
+            refs[at].1 -= 1;
+            if refs[at].1 == 0 {
+                refs.remove(at);
             }
             return;
         }

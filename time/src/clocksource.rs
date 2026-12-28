@@ -48,7 +48,8 @@ pub enum UnbindError {
 }
 
 /// `override_name`.
-static OVERRIDE: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+static OVERRIDE: IrqSafeSpinLock<narf_lib::tcb_arena::TcbString> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbString::new());
 
 /// `curr_clocksource->name`.
 pub fn current() -> &'static str {
@@ -64,7 +65,7 @@ pub fn available() -> &'static [&'static str] {
 
 /// The recorded override (empty for none).
 pub fn override_name() -> String {
-    OVERRIDE.lock().clone()
+    String::from(OVERRIDE.lock().as_str())
 }
 
 /// `sysfs_get_uname`: the name in a sysfs write, without its trailing
@@ -81,9 +82,7 @@ pub fn sysfs_get_uname(buf: &[u8]) -> Option<String> {
 /// `current_clocksource_store` after `sysfs_get_uname`: record the
 /// override and reselect. Selection keeps [`current`] whatever the name.
 pub fn set_override(name: &str) {
-    let mut o = OVERRIDE.lock();
-    o.clear();
-    o.push_str(name);
+    *OVERRIDE.lock() = narf_lib::tcb_arena::TcbString::copy_from_str(name);
 }
 
 /// `__setup("clocksource=", boot_override_clocksource)`: the last

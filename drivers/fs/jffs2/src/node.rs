@@ -32,12 +32,14 @@ use narf_filesystem::{
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::format::*;
-use crate::fs::Stat as JStat;
+use crate::fs::{OpenInode, Stat as JStat};
 use crate::write::{NewKind, SetAttr};
 use crate::Jffs2Volume;
 
 /// One inode as the VFS sees it.
 pub struct Jffs2Node {
+    /// Before `vol`, which can go with it.
+    _open: Arc<OpenInode>,
     vol: Arc<Jffs2Volume>,
     ino: u32,
     /// The inode as last read, for the synchronous hooks.
@@ -81,8 +83,11 @@ fn split_dev(dev: u64) -> (u32, u32) {
 }
 
 impl Jffs2Node {
+    /// A node for `ino`, which is there: the caller has the filesystem locked,
+    /// or means the root.
     pub(crate) fn new(vol: Arc<Jffs2Volume>, ino: u32, st: JStat) -> Arc<Self> {
         Arc::new(Self {
+            _open: vol.open.open(ino),
             vol,
             ino,
             snap: IrqSafeSpinLock::new(st),
@@ -101,7 +106,7 @@ impl Jffs2Node {
     }
 
     async fn refresh(&self) -> Result<JStat, FsError> {
-        let mut fs = self.vol.fs.lock().await;
+        let mut fs = self.vol.lock_fs().await;
         let st = fs.stat(self.ino).ok_or(FsError::NotFound)?;
         *self.snap.lock() = st;
         Ok(st)
@@ -143,7 +148,7 @@ impl Jffs2Node {
     }
 
     async fn setattr(&self, attr: SetAttr) -> Result<(), FsError> {
-        let mut fs = self.vol.fs.lock().await;
+        let mut fs = self.vol.lock_fs().await;
         fs.setattr(self.ino, attr)?;
         if let Some(st) = fs.stat(self.ino) {
             *self.snap.lock() = st;
@@ -160,7 +165,7 @@ impl Jffs2Node {
         gid: u32,
     ) -> Result<Arc<Self>, FsError> {
         let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-        let mut fs = self.vol.fs.lock().await;
+        let mut fs = self.vol.lock_fs().await;
         let ino = fs.create(self.ino, Self::name_bytes(name), kind, perms, uid, gid)?;
         self.child(&mut fs, ino)
     }
@@ -206,7 +211,7 @@ impl FileOps for Jffs2Node {
     /// target.
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             match fs.read(self.ino, offset, buf) {
                 Err(FsError::IsADirectory) => Err(FsError::InvalidPath),
                 r => r,
@@ -216,7 +221,7 @@ impl FileOps for Jffs2Node {
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             let n = match fs.write(self.ino, offset, buf) {
                 Err(FsError::IsADirectory) => return Err(FsError::InvalidPath),
                 r => r?,
@@ -397,7 +402,7 @@ impl DirOps for Jffs2Node {
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             let (ino, _) = fs
                 .lookup(self.ino, name.as_bytes())
                 .ok_or(FsError::NotFound)?;
@@ -407,7 +412,7 @@ impl DirOps for Jffs2Node {
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             let (ino, _) = fs
                 .lookup(self.ino, name.as_bytes())
                 .ok_or(FsError::NotFound)?;
@@ -429,7 +434,7 @@ impl DirOps for Jffs2Node {
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         Box::pin(async move {
-            let fs = self.vol.fs.lock().await;
+            let fs = self.vol.lock_fs().await;
             let list = fs.readdir(self.ino).ok_or(FsError::NotFound)?;
             Ok(list
                 .into_iter()
@@ -444,7 +449,7 @@ impl DirOps for Jffs2Node {
     /// two, past `DIR_POS_FIRST`.
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
         Box::pin(async move {
-            let fs = self.vol.fs.lock().await;
+            let fs = self.vol.lock_fs().await;
             let list = fs.readdir(self.ino).ok_or(FsError::NotFound)?;
             let from = pos.max(narf_filesystem::DIR_POS_FIRST);
             Ok(list
@@ -570,9 +575,19 @@ impl DirOps for Jffs2Node {
     }
 
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.symlink_with_owner(name, target, 0, 0)
+    }
+
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             Ok(self
-                .create_node(name, NewKind::Symlink(target.as_bytes()), 0o777, 0, 0)
+                .create_node(name, NewKind::Symlink(target.as_bytes()), 0o777, uid, gid)
                 .await? as Arc<dyn FileOps>)
         })
     }
@@ -580,7 +595,7 @@ impl DirOps for Jffs2Node {
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             fs.unlink(self.ino, name.as_bytes(), false)
         })
     }
@@ -588,7 +603,7 @@ impl DirOps for Jffs2Node {
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             fs.unlink(self.ino, name.as_bytes(), true)
         })
     }
@@ -596,7 +611,7 @@ impl DirOps for Jffs2Node {
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name, new_name]);
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             fs.rename(
                 self.ino,
                 old_name.as_bytes(),
@@ -624,7 +639,7 @@ impl DirOps for Jffs2Node {
             let dest = self.same_mount(new_dir)?;
             let _src = narf_filesystem::begin_path_mutation(self, &[old_name]);
             let _dst = narf_filesystem::begin_path_mutation(dest, &[new_name]);
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             fs.rename(
                 self.ino,
                 old_name.as_bytes(),
@@ -638,7 +653,7 @@ impl DirOps for Jffs2Node {
     fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[new_name]);
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             let (ino, _) = fs
                 .lookup(self.ino, old_name.as_bytes())
                 .ok_or(FsError::NotFound)?;
@@ -655,7 +670,7 @@ impl DirOps for Jffs2Node {
         Box::pin(async move {
             let dest = self.same_mount(new_dir)?;
             let _path_mutation = narf_filesystem::begin_path_mutation(dest, &[new_name]);
-            let mut fs = self.vol.fs.lock().await;
+            let mut fs = self.vol.lock_fs().await;
             let (ino, _) = fs
                 .lookup(self.ino, old_name.as_bytes())
                 .ok_or(FsError::NotFound)?;

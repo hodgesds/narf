@@ -228,7 +228,10 @@ fn pte(backing: &FrameBacking) -> u64 {
 /// as GT0's hardware owner does before firmware DMA.
 fn configured(bar: &RamBar, platform: GtPlatform) -> (SharedArena, FrameBacking) {
     let cap =
-        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+        narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     let arena = SharedArena::new(GgttArena::for_gt(bar.region, cap, platform));
     let mut seed = arena.clone().alloc(1).expect("fixture seed page");
     let policy = crate::intel_gpu_gt_hw::CachePolicy {
@@ -267,7 +270,7 @@ fn smoke_ggtt_tlb_arena_gt0_mmio_every_update_per_platform() -> TestResult {
     for (platform, key, expected) in cases {
         let bar = RamBar::new(key);
         let cap =
-            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let arena = SharedArena::new(GgttArena::for_gt(bar.region, cap, platform));
         let mut alloc = arena.clone();
         kt_assert_eq!(arena.guc_tlb_mode(GuCTlb::Primary), Mode::Mmio);

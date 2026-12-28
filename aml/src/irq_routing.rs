@@ -17,8 +17,6 @@
 //! will need a richer surface; this module is the seam.
 
 extern crate alloc;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -33,12 +31,15 @@ pub struct Route {
     /// Path of the PCIe root bridge whose `_PRT` produced this row,
     /// e.g. `"\\_SB.PCI0"`. Useful when multiple bridges expose the
     /// same `(slot, pin)` pair behind different IOAPICs.
-    pub bridge: String,
+    /// Arena-backed: routes register from `_PRT` evaluation
+    /// and are read by PCI/IOAPIC bind across domains.
+    pub bridge: narf_lib::tcb_arena::TcbString,
     /// The decoded `_PRT` 4-tuple.
     pub entry: PrtEntry,
 }
 
-static ROUTES: IrqSafeSpinLock<Vec<Route>> = IrqSafeSpinLock::new(Vec::new());
+static ROUTES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Route>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Append every entry in `entries` to the global routing table,
 /// tagged with `bridge`. Idempotent across `_PRT` re-evaluations
@@ -49,7 +50,7 @@ pub fn register_bridge(bridge: &str, entries: &[PrtEntry]) {
     g.reserve(entries.len());
     for e in entries {
         g.push(Route {
-            bridge: bridge.to_string(),
+            bridge: narf_lib::tcb_arena::TcbString::copy_from_str(bridge),
             entry: e.clone(),
         });
     }
@@ -71,7 +72,7 @@ pub fn for_each_route<F: FnMut(&Route)>(mut f: F) {
 pub fn route_for(bridge: &str, slot: u8, pin: u8) -> Option<Route> {
     let g = ROUTES.lock();
     for r in g.iter() {
-        if r.bridge != bridge {
+        if r.bridge.as_str() != bridge {
             continue;
         }
         let r_slot = ((r.entry.address >> 16) & 0xFFFF) as u32;

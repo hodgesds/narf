@@ -103,7 +103,6 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::net::{callers_net_ns_id, resolve_namespace};

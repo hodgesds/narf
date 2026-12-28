@@ -13,8 +13,7 @@
 //!
 //! What `fsync` leaves on the device is a tree-log named by the last
 //! committed superblock (`write::tree_log`), so the `verify` mount is
-//! read-write: the mount replays the log, as Linux's does, and a read-only
-//! one here leaves it alone (Linux `nologreplay`).
+//! read-write: the mount replays the log, as Linux's does.
 //!
 //! Test scaffolding that writes to a disk. It runs only when the command line
 //! asks for it, and cargo narf passes that flag only with its own disposable image.

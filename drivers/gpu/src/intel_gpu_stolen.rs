@@ -540,7 +540,8 @@ enum Claim {
 }
 
 /// Claims per DSM base (`Layout::base_phys`, the function's BSM).
-static CLAIMS: IrqSafeSpinLock<Vec<(u64, Claims)>> = IrqSafeSpinLock::new(Vec::new());
+static CLAIMS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, Claims)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// A snapshot: (generation, GSC claim, recent CFB claims).
 type ClaimSnapshot = (u64, Option<(u64, u64)>, Vec<(u64, u64)>);

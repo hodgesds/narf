@@ -123,7 +123,8 @@ impl Io for Fake {
 }
 fn engine() -> Engine<Fake> {
     Engine {
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         unanswered_ignored: false,
         layout: Layout {
             mp1: MP1,
@@ -629,7 +630,7 @@ fn dcn401_constructor_bounds_native_banks_and_live_authority() -> TestResult {
     let mut words = vec![0; 0x80000 / 4];
     let g = descriptor(&mut words);
     let before = words.clone();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: owned RAM model; constructor only validates metadata/authority.
     let c = unsafe { ClockManager::new(&g, cap) }.unwrap();
     assert_eq!(c.status().state, State::Prepared);
@@ -704,7 +705,7 @@ kernel_test_in!(
 fn dcn401_pipe_references_require_current_matching_idle_authority() -> TestResult {
     let mut words = vec![0; 0x80000 / 4];
     let g = descriptor(&mut words);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: retained RAM fixture with exclusive clock/consumer registers.
     let mut c = unsafe { ClockManager::new(&g, cap) }.unwrap();
     let mut fake = engine();

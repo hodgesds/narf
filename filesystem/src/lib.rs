@@ -76,16 +76,21 @@
 #![deny(missing_debug_implementations)]
 
 extern crate alloc;
+use crate::tcb_map::{ArenaString, TcbMap};
+use narf_lib::tcb_arena::TcbVec;
 
 pub mod bluetooth;
 pub mod bpffs;
 pub mod caller;
+mod creator;
 pub mod killable;
 pub mod stream_socket;
 pub mod sync_wait;
+pub(crate) mod tcb_map;
 pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
 pub use sync_wait::{wait_sync, wait_sync_can_complete};
 pub mod atime;
+pub mod block_node;
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
 pub mod console_tty;
@@ -103,6 +108,8 @@ pub mod devfs_pty;
 pub mod devfs_rtc;
 pub mod devfs_uhid;
 pub(crate) mod devfs_vt;
+mod devfs_vt_font;
+mod devfs_vt_font_tests;
 pub mod devfs_zram;
 pub mod device_mapper;
 pub mod dma_buf;
@@ -119,6 +126,7 @@ pub mod hidraw;
 pub mod idmap;
 pub mod inode_id;
 pub mod io_cost_model;
+pub mod ioctl_domain;
 pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
@@ -156,6 +164,7 @@ pub mod tracefs;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
+pub mod watch;
 pub mod write_count;
 pub mod writeback;
 
@@ -169,6 +178,7 @@ mod devfs_uhid_tests;
 mod devfs_vhost_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
+mod fuse_times_tests;
 mod hidraw_tests;
 mod idmap_tests;
 mod memfs_tests;
@@ -189,6 +199,9 @@ mod sysfs_e2e_tests;
 mod sysfs_tests;
 mod tests;
 mod uevent_e2e_tests;
+pub mod vt_blank;
+mod vt_select;
+mod vt_select_tests;
 mod writeback_tests;
 #[cfg(feature = "cgroup")]
 pub use cgroupfs::CgroupFs;
@@ -252,10 +265,10 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_block::BlockError;
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant, Write};
-use narf_lib::sync::IrqSafeSpinLock;
 use narf_rcu::{Atomic as RcuAtomic, Owned as RcuOwned};
 
 // ── Cap-type markers ────────────────────────────────────────────────
@@ -468,6 +481,45 @@ impl InodeAttrs {
     }
 }
 
+/// The times that utimensat(2) and its kin give an inode (`struct iattr`), in
+/// wall-clock nanoseconds since the epoch. `None` leaves one alone.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewTimes {
+    pub atime_ns: Option<WallNs>,
+    pub mtime_ns: Option<WallNs>,
+    /// The access time is the current one, not one that the caller chose (no
+    /// `ATTR_ATIME_SET`).
+    pub atime_now: bool,
+    /// So is the modification time (no `ATTR_MTIME_SET`).
+    pub mtime_now: bool,
+}
+
+/// How up to date a stat has to be (`AT_STATX_SYNC_TYPE`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum StatSync {
+    /// As stat(2) is: whatever the filesystem does.
+    #[default]
+    AsStat,
+    /// `AT_STATX_FORCE_SYNC`: ask the server whatever is known.
+    Force,
+    /// `AT_STATX_DONT_SYNC`: what is known will do.
+    Dont,
+}
+
+/// The `STATX_*` bits of what stat(2) shows (`STATX_BASIC_STATS`), and those of
+/// its parts that a filesystem with a server tells apart
+/// ([`FileOps::attrs_due`]).
+pub const STATX_MODE: u32 = 0x2;
+pub const STATX_NLINK: u32 = 0x4;
+pub const STATX_UID: u32 = 0x8;
+pub const STATX_GID: u32 = 0x10;
+pub const STATX_ATIME: u32 = 0x20;
+pub const STATX_MTIME: u32 = 0x40;
+pub const STATX_CTIME: u32 = 0x80;
+pub const STATX_SIZE: u32 = 0x200;
+pub const STATX_BLOCKS: u32 = 0x400;
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
+
 /// Filesystem-wide capacity information returned by `statfs(2)`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FsStat {
@@ -509,15 +561,14 @@ static MODIFY_NOTIFIER: IrqSafeSpinLock<Option<ModifyNotifier>> = IrqSafeSpinLoc
 /// A file that the kernel changed the contents of.
 #[derive(Debug)]
 pub struct ModifiedFile<'a> {
-    /// Where it is in some mount namespace. The same path leads elsewhere in
-    /// another one, so it goes with what is there.
-    pub path: &'a str,
-    /// The filesystem it is on ([`FsInstance::backing_identity`]).
-    pub superblock: usize,
+    /// The filesystem it is on ([`FsInstance::inode_identity`]).
+    pub inodes: usize,
     /// The inode number of the directory it is in.
     pub dir: u64,
     /// Its own inode number.
     pub ino: u64,
+    /// Its name in that directory.
+    pub name: &'a str,
 }
 
 /// What [`set_modify_notifier`] takes.
@@ -1161,6 +1212,13 @@ pub enum FsError {
     /// What the request would start is there already: a second device on one
     /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
     AlreadyStarted,
+    /// The server of the filesystem and the kernel did not come to an agreement
+    /// (`fuse_conn::conn_error`). Linux returns `-ECONNREFUSED`. Maps to
+    /// `ECONNREFUSED`.
+    ConnectionRefused,
+    /// Somebody ended the connection from outside it (`fuse_conn_abort_write`).
+    /// Linux returns `-ECONNABORTED`. Maps to `ECONNABORTED`.
+    ConnectionAborted,
     /// An address the device cannot take: a slave that refuses the bond's
     /// (`bond_enslave`). Linux returns `-EADDRNOTAVAIL`. Maps to
     /// `EADDRNOTAVAIL`.
@@ -2088,6 +2146,13 @@ pub struct ReadOptions {
     pub nonblocking: bool,
 }
 
+/// Per-write options (`kiocb` flags): RWF_DSYNC / RWF_SYNC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteOptions {
+    pub sync_data: bool,
+    pub sync_full: bool,
+}
+
 /// Per-file async op surface. Methods take `&self` because a file
 /// node may be looked up concurrently from multiple tasks; per-file
 /// state (e.g. an offset cursor) lives in the *handle*, not here.
@@ -2104,6 +2169,13 @@ pub trait FileOps: Send + Sync {
     /// [`DirOps::admits_caller`] for a file.
     fn admits_caller(&self) -> bool {
         true
+    }
+
+    /// [`Self::refresh_attrs`] ahead of a check of the mode: only what that goes by
+    /// has to hold (`fuse_perm_getattr`).
+    fn refresh_mode<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
+        self.attrs_due(STATX_BASIC_STATS, StatSync::AsStat)
+            .then(|| self.refresh_attrs())
     }
 
     /// Whether a change of the owner or the mode is for the filesystem's server
@@ -2158,6 +2230,15 @@ pub trait FileOps: Send + Sync {
     /// Write `buf` at `offset`. Returns `FsError::ReadOnly` for the
     /// initramfs and the virtiofs skeleton.
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize>;
+
+    fn write_with_options<'a>(
+        &'a self,
+        offset: u64,
+        buf: &'a [u8],
+        _options: WriteOptions,
+    ) -> FsFuture<'a, usize> {
+        self.write(offset, buf)
+    }
 
     /// More of a `write(2)` request that `buf` only points to: its address in
     /// the caller's memory, and its size. `sys_write` fetches it and calls
@@ -2247,6 +2328,22 @@ pub trait FileOps: Send + Sync {
     /// cheaply.
     fn stat(&self) -> Stat;
 
+    /// How many pages a filesystem that reads ahead itself does at most
+    /// (`bdi->ra_pages`). The caller keeps the state of the open file and says
+    /// before a read what else to get ([`Self::read_ahead`]). `None`: nothing is
+    /// read ahead that way.
+    fn read_ahead_pages(&self) -> Option<u32> {
+        None
+    }
+
+    /// Get what the page cache lacks of the `len` bytes from `offset` on, as far
+    /// as the file goes (`->readahead`). The bytes before `needed` are for a read
+    /// that follows, and the others may be left out. This does not wait for data
+    /// that can come later.
+    fn read_ahead<'a>(&'a self, _offset: u64, _len: u64, _needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Set the file's access/modification times, in wall-clock
     /// nanoseconds since the epoch (`None` = leave unchanged — the
     /// utimensat UTIME_OMIT slot), and ctime to now. A time the filesystem
@@ -2273,6 +2370,32 @@ pub trait FileOps: Send + Sync {
         mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move { self.set_times(atime_ns, mtime_ns) })
+    }
+
+    /// [`Self::set_times_async`], told which times are the current one. Only a
+    /// filesystem whose server has a clock of its own cares (FUSE).
+    fn set_new_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        self.set_times_async(times.atime_ns, times.mtime_ns)
+    }
+
+    /// Whether what [`Self::stat`], [`Self::owners`] and [`Self::inode_attrs`]
+    /// show has to be fetched from a server first ([`Self::refresh_attrs`]),
+    /// for a stat that asks for `mask` (`STATX_*`). A file that shows another
+    /// one's inode has to forward both.
+    fn attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        false
+    }
+
+    /// Bring them up to date (`->getattr` of FUSE and 9p).
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The `allow_utime` mount option of FAT and exFAT, as permission bits:
+    /// `S_IWOTH` lets everybody who does not own the file set its times to
+    /// whatever they like, and `S_IWGRP` its group.
+    fn allow_utime(&self) -> u16 {
+        0
     }
 
     /// Stable inode identity for this file, unique within its filesystem.
@@ -2545,6 +2668,12 @@ pub trait FileOps: Send + Sync {
         Box::pin(async { Err(FsError::Unsupported) })
     }
 
+    /// Where the file ends, for a seek that goes by it. A server may have to be
+    /// asked (`fuse_file_llseek`).
+    fn seek_end<'a>(&'a self) -> FsFuture<'a, u64> {
+        Box::pin(async { Ok(self.stat().size) })
+    }
+
     /// A file-specific `llseek` (`file_operations.llseek`) that REPLACES the
     /// generic byte-position arithmetic of `lseek(2)`. `None` (the default)
     /// keeps the generic path; `Some(Ok(v))` is lseek's return value;
@@ -2597,6 +2726,13 @@ pub trait FileOps: Send + Sync {
     /// filesystem that answers must keep a file's blocks in place unless the
     /// file is written, resized or removed.
     fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+        None
+    }
+
+    /// The limits of the block device that this file is a node of. `None`, the
+    /// default, for any other file, on which direct I/O has no alignment to
+    /// keep.
+    fn block_limits(&self) -> Option<block_node::BlockLimits> {
         None
     }
 
@@ -2663,8 +2799,50 @@ pub trait FileOps: Send + Sync {
     /// time. Sockets, pipes, eventfds, mqueues, ttys — anything whose readiness
     /// transitions asynchronously — override this as they migrate; always-ready
     /// files (regular files) never need it.
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        None
+    ///
+    /// Scoped accessor, never an escaping reference: a non-FRAME
+    /// file's cell is instance-keyed memory, so handing out
+    /// `&Readiness` would let the caller arm/mask/disarm it under
+    /// the caller's rights after the entry scope closed. The
+    /// implementation enters its instance domain (FRAME files need
+    /// no entry), lends the cell to `f` for that scope only, and
+    /// returns whether it has a cell at all. Results leave by
+    /// value, captured by the closure — see [`Self::readiness_mask`]
+    /// and the `arm_*`/`disarm_*` defaults below.
+    fn with_readiness(&self, _f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        false
+    }
+
+    /// Copy-out of the cell's level mask, `None` on the legacy
+    /// path. The value crosses the entry scope; the cell does not.
+    fn readiness_mask(&self) -> Option<u32> {
+        let mut mask = None;
+        self.with_readiness(&mut |cell| mask = Some(cell.mask()))
+            .then_some(mask)
+            .flatten()
+    }
+
+    /// Copy-out of the cell's edge sequence, `None` on the legacy
+    /// path.
+    fn readiness_seq(&self) -> Option<u64> {
+        let mut seq = None;
+        self.with_readiness(&mut |cell| seq = Some(cell.seq()))
+            .then_some(seq)
+            .flatten()
+    }
+
+    /// Copy-out identity of the cell (its address as a value), for
+    /// same-cell comparisons between two live files (splice/tee
+    /// self-pair refusal). Both files must outlive the comparison,
+    /// which the callers' fd holds guarantee; the address is never
+    /// dereferenced through this value.
+    fn readiness_id(&self) -> Option<usize> {
+        let mut id = None;
+        self.with_readiness(&mut |cell| {
+            id = Some(cell as *const narf_lib::readiness::Readiness as usize)
+        })
+        .then_some(id)
+        .flatten()
     }
 
     /// Arm a `poll`/`epoll` waiter (identified by `task_id`) on this file's
@@ -2672,7 +2850,7 @@ pub trait FileOps: Send + Sync {
     /// [`Poll`](core::task::Poll) result of the register-then-check, or `None`
     /// if the file is still on the legacy path.
     ///
-    /// The default delegates to [`Self::readiness`] — correct for a file whose
+    /// The default delegates to [`Self::with_readiness`] — correct for a file whose
     /// readiness is one directly-owned cell (eventfd, pipe). A file whose
     /// readiness is COMPOSITE or lives behind a lock overrides this: an AF_UNIX
     /// socket's rx/tx `RingBuf` cells sit inside its state lock, so it locks,
@@ -2683,7 +2861,10 @@ pub trait FileOps: Send + Sync {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<core::task::Poll<u32>> {
-        self.readiness().map(|r| r.arm(task_id, interest, waker))
+        let mut armed = None;
+        self.with_readiness(&mut |cell| armed = Some(cell.arm(task_id, interest, waker)))
+            .then_some(armed)
+            .flatten()
     }
 
     /// Arm a blocking-I/O waiter with provider-selected exclusive semantics.
@@ -2716,8 +2897,10 @@ pub trait FileOps: Send + Sync {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<u32> {
-        self.readiness()
-            .map(|r| r.arm_persistent(id, interest, waker))
+        let mut armed = None;
+        self.with_readiness(&mut |cell| armed = Some(cell.arm_persistent(id, interest, waker)))
+            .then_some(armed)
+            .flatten()
     }
 
     /// Register a persistent `EPOLLEXCLUSIVE` observer on the provider's wait
@@ -2730,8 +2913,11 @@ pub trait FileOps: Send + Sync {
         interest: u32,
         waker: &core::task::Waker,
     ) -> Option<u32> {
-        if let Some(readiness) = self.readiness() {
-            Some(readiness.arm_persistent_exclusive(id, interest, waker))
+        let mut armed = None;
+        if self.with_readiness(&mut |cell| {
+            armed = Some(cell.arm_persistent_exclusive(id, interest, waker))
+        }) {
+            armed
         } else {
             self.arm_readiness_persistent(id, interest, waker)
         }
@@ -2739,14 +2925,9 @@ pub trait FileOps: Send + Sync {
 
     /// Remove `task_id`'s registration from this file's durable readiness.
     /// Returns whether the file is on the durable path at all. Default via
-    /// [`Self::readiness`]; composite / behind-a-lock files override.
+    /// [`Self::with_readiness`]; composite / behind-a-lock files override.
     fn disarm_readiness(&self, task_id: u64) -> bool {
-        if let Some(r) = self.readiness() {
-            r.disarm(task_id);
-            true
-        } else {
-            false
-        }
+        self.with_readiness(&mut |cell| cell.disarm(task_id))
     }
 
     /// Acknowledge readiness after `poll` or an event multiplexer has actually
@@ -2841,6 +3022,40 @@ pub trait FileOps: Send + Sync {
         Box::pin(async move { self.ioctl(cmd, arg as usize) })
     }
 
+    /// The protection domain this device instance owns, entered
+    /// around its ioctl handler by [`Self::ioctl_user_scoped`] and
+    /// at every cross-entry point that can touch allocations the
+    /// handler retained (see [`ioctl_domain`]'s module docs).
+    ///
+    /// Every implementation that overrides `ioctl`, `ioctl_user`
+    /// or `ioctl_async` must declare this explicitly — a driver
+    /// domain, a forwarded inner domain (proxies), or `FRAME` with
+    /// the shared-core reason at the declaration. The default is
+    /// FRAME only for files with no ioctl handler, whose default
+    /// handler answers ENOTTY; an undeclared handler is a census
+    /// gap (`docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero).
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
+    /// [`Self::ioctl_user`] dispatched in [`Self::ioctl_domain`]:
+    /// the handler's prologue and every poll run in the instance
+    /// domain, user copies and caller services cross back through
+    /// the context. Dispatch sites (the syscall layer, forwarding
+    /// wrappers) call this, never `ioctl_user` directly, so a
+    /// declared domain cannot be bypassed by a proxy that forgets
+    /// to forward it; proxies also forward `ioctl_domain` itself.
+    fn ioctl_user_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        ioctl_domain::scope_ioctl(self.ioctl_domain(), context, |context| {
+            self.ioctl_user(cmd, arg, context)
+        })
+    }
+
     /// Asynchronous ioctl transport for remote filesystems such as FUSE.
     ///
     /// `input` and `out_size` are derived from Linux `_IOC_DIR/_IOC_SIZE`;
@@ -2854,6 +3069,24 @@ pub trait FileOps: Send + Sync {
         _out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// [`Self::ioctl_async`] dispatched in [`Self::ioctl_domain`]:
+    /// prologue, every poll and drop in the instance domain,
+    /// exactly as [`Self::ioctl_user_scoped`]. The generic
+    /// filesystem-ioctl relay and forwarding wrappers call this,
+    /// never `ioctl_async` directly, so the fixed-image transport
+    /// cannot bypass a declared domain.
+    fn ioctl_async_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        out_size: usize,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        ioctl_domain::scope_ioctl_async(self.ioctl_domain(), || {
+            self.ioctl_async(cmd, arg, input, out_size)
+        })
     }
 
     /// `mmap(2)` device backing. For a `MAP_SHARED` mapping of this
@@ -3051,6 +3284,12 @@ pub trait FileOps: Send + Sync {
     /// because such work was queued after the wait is waited for again. A
     /// wrapper of another file asks that file.
     fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        None
+    }
+
+    /// `vm_ops->close`: what closing a mapping waits for (FUSE writes its
+    /// dirty pages and waits). Errors are recorded, not returned to munmap.
+    fn mmap_closed<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
         None
     }
 
@@ -3410,6 +3649,44 @@ pub trait FileOps: Send + Sync {
         self.open_instance_checked(flags & 3 != 0)
     }
 
+    /// The `->open` of a file that a server keeps, with the flags of open(2):
+    /// the open file that takes the place of this one. The VFS asks after its
+    /// checks of the mode and before `O_TRUNC` cuts the file off. `None` if there
+    /// is nothing to open, and for a file that this open has `made` if it came
+    /// open ([`DirOps::create_served`]).
+    fn open_file<'a>(&'a self, _flags: u32, _made: bool) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        None
+    }
+
+    /// Whether [`Self::open_file`] has cut the file off already, as `O_TRUNC`
+    /// asked for (`FUSE_ATOMIC_O_TRUNC`).
+    fn truncated_by_open(&self) -> bool {
+        false
+    }
+
+    /// The inode alone, for a file that a server has open ([`Self::open_file`]):
+    /// who keeps that does not keep the server's file open. `None` if it is not.
+    fn unopened(&self) -> Option<Arc<dyn FileOps>> {
+        None
+    }
+
+    /// `F_SETFL` set the status flags in `mask` to those in `flags`.
+    fn status_flags_changed(&self, _flags: u32, _mask: u32) {}
+
+    /// Whether lseek(2), pread(2) and pwrite(2) may choose a position
+    /// (`FMODE_LSEEK`, `FMODE_PREAD`, `FMODE_PWRITE`): `ESPIPE` if not. Pipes and
+    /// sockets are known by their type.
+    fn positioned(&self) -> bool {
+        true
+    }
+
+    /// Whether the filesystem's server takes the set-user-ID and set-group-ID
+    /// bits off a file that is written to, cut off or given to somebody else
+    /// (`FUSE_HANDLE_KILLPRIV`), so that the VFS leaves the mode alone.
+    fn kills_suidgid(&self) -> bool {
+        false
+    }
+
     /// The caller's memory is this file's to use in a `read(2)` or `write(2)`
     /// ([`UserIo`]). Asked for only where [`Self::sync_io`] is true.
     fn user_io(&self) -> Option<&dyn UserIo> {
@@ -3673,6 +3950,21 @@ pub const POLL_WRNORM: u32 = 0x0100;
 /// (0x0080) stays absent: neither reports it for ordinary data.
 pub const POLL_WRBAND: u32 = 0x0200;
 
+/// What [`DirOps::create_served`] makes.
+#[derive(Copy, Clone, Debug)]
+pub enum ServedCreate<'a> {
+    /// A regular file that open(2) makes and opens with these flags.
+    Open { name: &'a str, flags: u32 },
+    /// One without a name (`O_TMPFILE`), opened with these flags.
+    Tmpfile { flags: u32 },
+    /// A node of this type, for this device.
+    Node {
+        name: &'a str,
+        file_type: FileType,
+        rdev: u64,
+    },
+}
+
 /// Names one inode of a superblock: what Linux compares when it compares two
 /// `struct inode *` of the same `s_inodes`.
 ///
@@ -3694,6 +3986,26 @@ pub struct InodeKey {
     pub space: u64,
     /// The inode number.
     pub ino: u64,
+}
+
+impl InodeKey {
+    /// A number for something that the kernel alone knows an inode by, such as the
+    /// object it keeps for it. Programs see keys (file handles), so a key has this and
+    /// never the thing itself. It is the same until the next boot.
+    pub fn stand_in(words: [u64; 3]) -> u64 {
+        use fscrypt::kdf::{siphash24, SipKey};
+        static SECRET: narf_lib::sync::OnceLock<SipKey> = narf_lib::sync::OnceLock::new();
+        let secret = SECRET.get_or_init(|| {
+            let mut secret = [0u8; 16];
+            csprng::fill(&mut secret);
+            SipKey::from_bytes(&secret)
+        });
+        let mut bytes = [0u8; 24];
+        for (to, word) in bytes.chunks_exact_mut(8).zip(words) {
+            to.copy_from_slice(&word.to_le_bytes());
+        }
+        siphash24(secret, &bytes)
+    }
 }
 
 /// Who says what a directory's mode allows a caller that the filesystem admits
@@ -3732,8 +4044,13 @@ pub trait DirOps: Send + Sync {
         ModeCheck::Vfs
     }
 
-    /// Bring [`Self::dir_owners`] and [`Self::dir_mode`] up to date, where
-    /// [`Self::mode_check`] asks for it.
+    /// [`FileOps::attrs_due`] of a directory, for [`Self::refresh_mode`].
+    fn dir_attrs_due(&self, _mask: u32, _sync: StatSync) -> bool {
+        false
+    }
+
+    /// Bring [`Self::dir_owners`], [`Self::dir_mode`] and the times up to date,
+    /// where [`Self::mode_check`] or [`Self::dir_attrs_due`] asks for it.
     fn refresh_mode<'a>(&'a self) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -3980,6 +4297,23 @@ pub trait DirOps: Send + Sync {
         Box::pin(readdir_by_ordinal(self, pos, max))
     }
 
+    /// `->open` of a directory where that is more than taking a reference: a
+    /// server opens it for an open(2) with these flags. The answer is the
+    /// directory as that open file has it. `None`: there is nothing to do.
+    fn open_dir<'a>(&'a self, _flags: u32) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+        None
+    }
+
+    /// [`FileOps::unopened`] for a directory ([`Self::open_dir`]).
+    fn unopened(&self) -> Option<Arc<dyn DirOps>> {
+        None
+    }
+
+    /// [`FileOps::positioned`] for an open directory.
+    fn positioned(&self) -> bool {
+        true
+    }
+
     /// [`Self::readdir_async`] for an open directory whose per-open state
     /// is `stream` — `->iterate_shared` with the file's `private_data`.
     /// `getdents64` calls this one. A directory whose positions are not
@@ -4044,6 +4378,16 @@ pub trait DirOps: Send + Sync {
         _mtime_ns: Option<WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// [`FileOps::set_new_times`] of the directory.
+    fn set_new_dir_times<'a>(&'a self, times: NewTimes) -> FsFuture<'a, ()> {
+        self.set_dir_times_async(times.atime_ns, times.mtime_ns)
+    }
+
+    /// [`FileOps::allow_utime`] of the directory.
+    fn dir_allow_utime(&self) -> u16 {
+        0
     }
 
     /// [`FileOps::inode_flags`] of the directory: nothing is made, removed or
@@ -4113,6 +4457,52 @@ pub trait DirOps: Send + Sync {
         _context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
         Box::pin(async { Err(FsError::Unsupported) })
+    }
+
+    /// [`FileOps::ioctl_domain`] for a directory descriptor: the
+    /// same explicit-declaration rule applies to every `DirOps`
+    /// that overrides `ioctl_user` or `ioctl_async`.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
+
+    /// [`FileOps::ioctl_user_scoped`] for a directory descriptor.
+    fn ioctl_user_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        ioctl_domain::scope_ioctl(self.ioctl_domain(), context, |context| {
+            self.ioctl_user(cmd, arg, context)
+        })
+    }
+
+    /// [`FileOps::ioctl_async_scoped`] for a directory descriptor.
+    fn ioctl_async_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        out_size: usize,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        ioctl_domain::scope_ioctl_async(self.ioctl_domain(), || {
+            self.ioctl_async(cmd, arg, input, out_size)
+        })
+    }
+
+    /// [`Self::ioctl_new_dir_async`] dispatched in
+    /// [`Self::ioctl_domain`].
+    fn ioctl_new_dir_async_scoped<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        ioctl_domain::scope_ioctl_async(self.ioctl_domain(), || {
+            self.ioctl_new_dir_async(cmd, arg, input, attrs)
+        })
     }
 
     /// Create a filesystem-native snapshot of `source` below this directory.
@@ -4186,6 +4576,18 @@ pub trait DirOps: Send + Sync {
                 }
             }
         })
+    }
+
+    /// Have the filesystem's server make a file or a node: it gives it an owner,
+    /// and gets the `mode` as the caller of the system call gave it, with the
+    /// umask beside it (`fuse_create_open`, `fuse_mknod`). `None` where the VFS
+    /// sees to both ([`Self::create_with_attrs`], [`Self::mknod_with_attrs`]).
+    fn create_served<'a>(
+        &'a self,
+        _what: ServedCreate<'a>,
+        _mode: u16,
+    ) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+        None
     }
 
     /// Create an S_IFSOCK node named `name` (the inode Linux materialises
@@ -4299,7 +4701,7 @@ pub trait DirOps: Send + Sync {
 
     /// [`Self::mkdir`] where it is a server that gives the new directory its
     /// owner and mode (`fuse_mkdir`): `mode` is the one asked for, less `umask`.
-    /// `None` leaves both to be set after a [`Self::mkdir`].
+    /// `None` where [`Self::mkdir_with_attrs`] gives it both.
     fn mkdir_with_mode<'a>(
         &'a self,
         _name: &'a str,
@@ -4318,6 +4720,31 @@ pub trait DirOps: Send + Sync {
     /// `target` path.
     fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    /// [`Self::symlink`] with the owner of the new link, as
+    /// [`Self::create_with_attrs`] is [`Self::create`] with it. The mode of a
+    /// link is always 0777. A filesystem that keeps an owner for each file
+    /// overrides this and gives it to the inode before its name is there;
+    /// elsewhere it is set afterwards, and if it is refused the link goes again.
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let link = self.symlink(name, target).await?;
+            match link.set_owners(uid, gid).await {
+                Ok(()) | Err(FsError::Unsupported) => Ok(link),
+                Err(error) => {
+                    drop(link);
+                    let _ = self.unlink(name).await;
+                    Err(error)
+                }
+            }
+        })
     }
 
     /// Rename the entry `old_name` to `new_name` within this
@@ -4692,6 +5119,14 @@ pub trait FsInstance: Send + Sync + 'static {
     /// is its own parent), which is the default `NotFound`; a bind of a
     /// subdirectory answers with the directory above it.
     fn root_parent_ino<'a>(&'a self) -> FsFuture<'a, u64> {
+        Box::pin(async { Err(FsError::NotFound) })
+    }
+
+    /// The directory above this mount's root inside its filesystem
+    /// (`mnt_root->d_parent`), where the root has the last component of
+    /// [`Self::show_root`] for a name. `NotFound` for a filesystem mounted at
+    /// its own root.
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async { Err(FsError::NotFound) })
     }
 
@@ -5664,10 +6099,12 @@ impl core::fmt::Debug for HeldInode {
 }
 
 impl HeldInode {
+    /// The inode of `file`, which stays without what a server has open for that
+    /// file ([`FileOps::unopened`]).
     pub fn of_file(file: Arc<dyn FileOps>) -> Self {
         match file.as_dir() {
-            Some(dir) => Self::Dir(dir),
-            None => Self::File(file),
+            Some(dir) => Self::Dir(dir.unopened().unwrap_or(dir)),
+            None => Self::File(file.unopened().unwrap_or(file)),
         }
     }
 
@@ -8224,9 +8661,9 @@ pub mod mnt_flags {
 /// bind of it.
 pub mod sb_flags {
     use alloc::sync::{Arc, Weak};
-    use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::tcb_arena::TcbVec;
 
     /// `SB_RDONLY`.
     pub const RDONLY: u64 = 1 << 0;
@@ -8247,7 +8684,7 @@ pub mod sb_flags {
     pub const RMT_MASK: u64 = RDONLY | SYNCHRONOUS | MANDLOCK | I_VERSION | LAZYTIME;
 
     type Entry = (Weak<dyn crate::FsInstance>, u64);
-    static TABLE: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+    static TABLE: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
     /// Bumped on every change so `/proc/<pid>/mountinfo` pollers see a
     /// superblock `ro`/`rw` flip the same way they see an attach.
     static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -8385,7 +8822,8 @@ impl Mount {
             // also grafts the moved ROOT at `put_old`.
             mountpoint: self.mountpoint.clone(),
             parent: self.parent,
-            handle: Cap::<MountPoint, Write>::bootstrap(),
+            handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             id: alloc_mount_id(),
             flags: Arc::new(core::sync::atomic::AtomicU64::new(
                 self.flags() & !mnt_flags::PIVOTED,
@@ -8719,7 +9157,7 @@ fn child_mount_entries(mounts: &[Mount], dir: &str) -> Vec<(String, FileType)> {
 /// `umount2` detaches. The tree keeps its internal order and goes to the end
 /// of the table: it is now the newest attachment at `target`, above whatever
 /// was mounted there or below it before.
-fn move_mount_tree(mounts: &mut Vec<Mount>, source: &str, target: &str) -> Result<(), FsError> {
+fn move_mount_tree(mounts: &mut TcbVec<Mount>, source: &str, target: &str) -> Result<(), FsError> {
     // `for (; mnt_has_parent(p); p = p->mnt_parent) if (p == old) goto out;`
     // with -ELOOP: the target may not lie in the tree being moved, which
     // starts at the mount itself.
@@ -8807,6 +9245,8 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
 #[derive(Clone)]
 pub struct MountView {
     root: Arc<Dentry>,
+    /// The mount's own filesystem object, which knows what it is a bind of.
+    fs: Weak<dyn FsInstance>,
     superblock: Weak<super_active::SuperActive>,
     /// The `MNT_*` flags of the mount, which a remount changes here as well.
     flags: Arc<core::sync::atomic::AtomicU64>,
@@ -8832,6 +9272,7 @@ impl MountView {
     fn of(mount: &MountLookup) -> Option<Self> {
         Some(Self {
             root: mount.root.upgrade()?,
+            fs: Weak::clone(&mount.fs),
             superblock: Weak::clone(&mount.active),
             flags: Arc::clone(&mount.flags),
             at: mount.path.len(),
@@ -8872,11 +9313,17 @@ impl MountView {
         Some((Arc::clone(&self.root), below.trim_start_matches('/')))
     }
 
-    /// [`FsInstance::backing_identity`] of the filesystem it is a mount of.
-    /// `None` once that is shut down.
-    pub fn superblock_id(&self) -> Option<usize> {
-        let active = self.superblock.upgrade()?;
-        active.filesystem().map(|fs| fs.backing_identity())
+    /// An active reference on the filesystem it is a mount of. `None` once that is
+    /// shut down.
+    pub fn superblock(&self) -> Option<Arc<SuperActive>> {
+        self.superblock.upgrade()
+    }
+
+    /// The mount's filesystem object: a bind mount's says where in the
+    /// filesystem it is from ([`FsInstance::show_root`]). `None` once the mount
+    /// is gone.
+    pub fn filesystem(&self) -> Option<Arc<dyn FsInstance>> {
+        self.fs.upgrade()
     }
 
     /// The same view, to compare others with.
@@ -8884,6 +9331,7 @@ impl MountView {
         WeakMountView {
             root: Arc::downgrade(&self.root),
             superblock: Weak::clone(&self.superblock),
+            flags: Arc::downgrade(&self.flags),
             at: self.at,
         }
     }
@@ -8894,6 +9342,8 @@ impl MountView {
 pub struct WeakMountView {
     root: Weak<Dentry>,
     superblock: Weak<super_active::SuperActive>,
+    /// The mount has it, and whoever has a view of it.
+    flags: Weak<core::sync::atomic::AtomicU64>,
     at: usize,
 }
 
@@ -8906,6 +9356,12 @@ impl core::fmt::Debug for WeakMountView {
 }
 
 impl WeakMountView {
+    /// Whether the mount is mounted nowhere and no file that was opened on it is
+    /// open (`cleanup_mnt`).
+    pub fn is_gone(&self) -> bool {
+        self.flags.strong_count() == 0
+    }
+
     /// [`MountView::is_same_mount`].
     pub fn is_same_mount(&self, other: &MountView) -> bool {
         self.at == other.at && core::ptr::eq(self.root.as_ptr(), Arc::as_ptr(&other.root))
@@ -8925,7 +9381,7 @@ impl WeakMountView {
 /// topology without taking [`VfsRegistry::inner`].
 #[derive(Clone)]
 struct MountLookup {
-    path: String,
+    path: ArenaString,
     fs: Weak<dyn FsInstance>,
     root: Weak<Dentry>,
     id: u64,
@@ -8935,7 +9391,7 @@ struct MountLookup {
 }
 
 struct MountLookupTable {
-    mounts: Vec<MountLookup>,
+    mounts: TcbVec<MountLookup>,
 }
 
 struct MountResolution {
@@ -8953,7 +9409,7 @@ impl MountLookupTable {
             mounts: mounts
                 .iter()
                 .map(|mount| MountLookup {
-                    path: mount.path.clone(),
+                    path: ArenaString::copy_from_str(&mount.path),
                     fs: Arc::downgrade(&mount.fs),
                     root: Arc::downgrade(&mount.root),
                     id: mount.id,
@@ -9014,20 +9470,22 @@ fn single_mount_lookup_resolution(mounts: &[MountLookup], abs: &str) -> Option<M
 /// and never acquire the writer's IRQ-safe lock.
 #[derive(Debug)]
 pub struct VfsRegistry {
-    inner: IrqSafeSpinLock<Vec<Mount>>,
+    inner: IrqSafeSpinLock<TcbVec<Mount>>,
     lookup: RcuAtomic<MountLookupTable>,
     mountinfo_generation: core::sync::atomic::AtomicU64,
     /// Old roots [`VfsRegistry::attach_old_root`] reattached, while their
     /// attachment is still mounted. Always taken after `inner`.
-    pivots: IrqSafeSpinLock<Vec<PivotedRoot>>,
+    pivots: IrqSafeSpinLock<TcbVec<PivotedRoot>>,
     /// Where the root of the namespace is ([`VfsRegistry::namespace_root`]),
     /// empty for `/`. Always taken after `inner`.
-    root: IrqSafeSpinLock<String>,
+    root: IrqSafeSpinLock<ArenaString>,
     /// Whether a task has been in the namespace ([`VfsRegistry::entered`]).
     entered: core::sync::atomic::AtomicBool,
     /// The id of the user namespace that the mount namespace belongs to
     /// ([`MountNamespace::owner`]), 0 for the initial one.
     user_ns: u64,
+    /// The id of the mount namespace.
+    ns: u64,
 }
 
 /// One `pivot_root`: the old root's tree at `old_root`, minus the new root's
@@ -9038,27 +9496,28 @@ pub struct VfsRegistry {
 /// place the reader's root reaches (see [`VfsRegistry::list_mountinfo_from`]).
 #[derive(Debug)]
 struct PivotedRoot {
-    old_root: String,
-    new_root: String,
-    put_old: String,
+    old_root: ArenaString,
+    new_root: ArenaString,
+    put_old: ArenaString,
     attachment: u64,
     /// The topmost mount at `new_root` when the pivot ran — the new root
     /// mount — if `new_root` was a mount point.
     new_root_mount: Option<u64>,
     /// Ids of the attachment at `put_old` and every copy made with it.
-    copies: Vec<u64>,
+    copies: TcbVec<u64>,
     /// Ids of the entries those copies were made from.
-    originals: Vec<u64>,
+    originals: TcbVec<u64>,
 }
 
 static REGISTRY: VfsRegistry = VfsRegistry {
-    inner: IrqSafeSpinLock::new(Vec::new()),
+    inner: IrqSafeSpinLock::new(TcbVec::new()),
     lookup: RcuAtomic::null(),
     mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
-    pivots: IrqSafeSpinLock::new(Vec::new()),
-    root: IrqSafeSpinLock::new(String::new()),
+    pivots: IrqSafeSpinLock::new(TcbVec::new()),
+    root: IrqSafeSpinLock::new(ArenaString::new()),
     entered: core::sync::atomic::AtomicBool::new(true),
     user_ns: 0,
+    ns: NS_INIT_ID_MNT,
 };
 
 static NEXT_MOUNT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -9090,6 +9549,7 @@ pub static MOUNTINFO_WAIT: narf_lib::readiness::WaitQueue = narf_lib::readiness:
 /// `wake_up_interruptible(&ns->poll)`. Every caller bumps the generation the
 /// pollers compare against BEFORE calling this.
 fn notify_mount_change() {
+    watch::tell_mounts();
     MOUNTINFO_WAIT.wake(POLL_PRI | POLL_ERR | POLL_IN);
     let raw = MOUNT_CHANGE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if raw != 0 {
@@ -9438,7 +9898,7 @@ pub struct MountNamespace {
     /// namespace built before any `unshare(CLONE_NEWUSER)`.
     owner: Option<Arc<dyn NsOwner>>,
     /// The mounts copied from another namespace: theirs, and the copy's id.
-    copied: alloc::collections::BTreeMap<u64, u64>,
+    copied: TcbMap<u64, u64>,
     store: MountStore,
 }
 
@@ -9448,8 +9908,8 @@ pub struct MountNamespace {
 /// reachable from the initial namespace: a filesystem mounted only inside an
 /// `unshare(CLONE_NEWNS)` sandbox has dirty state too. Dead entries are pruned
 /// on every insert and every walk.
-static PRIVATE_MOUNT_NS: IrqSafeSpinLock<Vec<alloc::sync::Weak<MountNamespace>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static PRIVATE_MOUNT_NS: IrqSafeSpinLock<TcbVec<alloc::sync::Weak<MountNamespace>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 fn note_private_mount_ns(ns: &Arc<MountNamespace>) {
     let mut g = PRIVATE_MOUNT_NS.lock();
@@ -9542,35 +10002,6 @@ pub fn mount_flags_of(id: u64) -> Option<u64> {
     private.iter().find_map(|ns| ns.store().flags_of(id))
 }
 
-/// Every mount, in any mount namespace, of a filesystem called `name`, with its
-/// path. The copies of one that other namespaces have at the same path count
-/// once.
-#[cfg(feature = "cgroup")]
-pub(crate) fn mounts_of_type(name: &str) -> Vec<(String, Arc<dyn FsInstance>)> {
-    let mut found: Vec<(String, Arc<dyn FsInstance>)> = Vec::new();
-    let mut collect = |registry: &VfsRegistry| {
-        for mount in registry.inner.lock().iter() {
-            if mount.fs.name() == name
-                && !found
-                    .iter()
-                    .any(|(path, fs)| *path == mount.path && Arc::ptr_eq(fs, &mount.fs))
-            {
-                found.push((mount.path.clone(), mount.fs.clone()));
-            }
-        }
-    };
-    collect(&REGISTRY);
-    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
-        .lock()
-        .iter()
-        .filter_map(|ns| ns.upgrade())
-        .collect();
-    for ns in private {
-        collect(ns.store());
-    }
-    found
-}
-
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
 pub fn dedupe_superblocks(all: Vec<Arc<dyn FsInstance>>) -> Vec<Arc<dyn FsInstance>> {
     let (mut dirs, files): (Vec<_>, Vec<_>) =
@@ -9636,7 +10067,7 @@ pub fn initial_mount_ns() -> Arc<MountNamespace> {
     let ns = Arc::new(MountNamespace {
         id: NS_INIT_ID_MNT,
         owner: None,
-        copied: alloc::collections::BTreeMap::new(),
+        copied: TcbMap::new(),
         store: MountStore::Registry,
     });
     ns_tree_add(
@@ -9677,11 +10108,11 @@ impl MountNamespace {
         // be remapped old -> new: a copy's `parent` names the covering
         // mount's copy in THIS namespace, as `copy_mnt_ns` rewires
         // `mnt_parent` to the cloned parent.
-        let new_ids: alloc::collections::BTreeMap<u64, u64> = mounts
+        let new_ids: TcbMap<u64, u64> = mounts
             .iter()
             .map(|mount| (mount.id, alloc_mount_id()))
             .collect();
-        let copied: Vec<Mount> = mounts
+        let copied: TcbVec<Mount> = mounts
             .iter()
             .map(|m| Mount {
                 path: m.path.clone(),
@@ -9693,7 +10124,8 @@ impl MountNamespace {
                 // source and superblock pin below.
                 mountpoint: m.mountpoint.clone(),
                 parent: m.parent.and_then(|parent| new_ids.get(&parent).copied()),
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: new_ids[&m.id],
                 // A namespace clone copies the mount's flags with it:
                 // `copy_mnt_ns` duplicates each mount, restrictions and all.
@@ -9740,10 +10172,11 @@ impl MountNamespace {
                 mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
                 // The copies have new mount ids, so no earlier pivot's
                 // attachment exists in this table.
-                pivots: IrqSafeSpinLock::new(Vec::new()),
-                root: IrqSafeSpinLock::new(String::new()),
+                pivots: IrqSafeSpinLock::new(TcbVec::new()),
+                root: IrqSafeSpinLock::new(ArenaString::new()),
                 entered: core::sync::atomic::AtomicBool::new(false),
                 user_ns: owner_id,
+                ns: id,
             }),
         });
         ns_tree_add(
@@ -10447,7 +10880,8 @@ pub fn __test_make_dirs(fs: &dyn FsInstance, rel: &str) {
 }
 
 pub fn bootstrap_mount_authority() -> Cap<MountPoint, Grant> {
-    Cap::<MountPoint, Grant>::bootstrap()
+    Cap::<MountPoint, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// FsInstance adapter that exposes a directory from another filesystem as a
@@ -10504,28 +10938,16 @@ impl FsInstance for BindMount {
     fn statfs_fsid(&self) -> Option<u64> {
         self.source.statfs_fsid()
     }
-    /// The bound directory's parent in the source filesystem: walk to it from
-    /// the source's root, or ask the source when this binds its root.
     fn root_parent_ino<'a>(&'a self) -> FsFuture<'a, u64> {
         Box::pin(async move {
-            let base = self.source.show_root();
-            let rel = self
-                .root_path
-                .strip_prefix(base.trim_end_matches('/'))
-                .unwrap_or("");
-            let mut components: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
-            if components.pop().is_none() {
-                return self.source.root_parent_ino().await;
-            }
-            let mut dir = self.source.root();
-            for component in components {
-                dir = dir.lookup_dir_async(component).await?;
-            }
-            match dir.ino() {
+            match self.root_parent().await?.ino() {
                 0 => Err(FsError::NotFound),
                 ino => Ok(ino),
             }
         })
+    }
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+        bound_node_parent(&self.source, &self.root_path)
     }
     /// A bind is the source's superblock: `statfs_by_dentry` reaches the
     /// same `->statfs` through either path.
@@ -10559,6 +10981,30 @@ impl FsInstance for BindMount {
     fn show_root(&self) -> String {
         self.root_path.clone()
     }
+}
+
+/// The parent, in the filesystem that `source` is a mount of, of the node at
+/// `root_path` that was bound from it: walk there from the source's root, or ask
+/// the source when this binds its root.
+fn bound_node_parent<'a>(
+    source: &'a Arc<dyn FsInstance>,
+    root_path: &'a str,
+) -> FsFuture<'a, Arc<dyn DirOps>> {
+    Box::pin(async move {
+        let base = source.show_root();
+        let rel = root_path
+            .strip_prefix(base.trim_end_matches('/'))
+            .unwrap_or("");
+        let mut components: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+        if components.pop().is_none() {
+            return source.root_parent().await;
+        }
+        let mut dir = source.root();
+        for component in components {
+            dir = dir.lookup_dir_async(component).await?;
+        }
+        Ok(dir)
+    })
 }
 
 /// A directory with no entries — the `root()` of a [`FileMount`], whose real
@@ -10661,6 +11107,9 @@ impl FsInstance for FileMount {
     }
     fn show_devname(&self) -> Option<String> {
         self.devname.clone()
+    }
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+        bound_node_parent(&self.source, &self.root_path)
     }
     fn show_root(&self) -> String {
         self.root_path.clone()
@@ -10970,6 +11419,11 @@ impl VfsRegistry {
     fn publish_lookup_locked(&self, mounts: &[Mount]) {
         let next = RcuOwned::new(MountLookupTable::from_mounts(mounts));
         let guard = narf_rcu::pin();
+        let old = self.lookup.load(&guard);
+        let old = old
+            .as_ref()
+            .map_or(&[][..], |table| table.mounts.as_slice());
+        watch::note_mounts(self.ns, old, mounts);
         self.lookup.store(next, &guard);
     }
 
@@ -11583,7 +12037,8 @@ impl VfsRegistry {
                 fs,
                 mountpoint: put_old_mountpoint,
                 parent: put_old_parent,
-                handle: Cap::<MountPoint, Write>::bootstrap(),
+                handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 id: alloc_mount_id(),
                 flags: Arc::new(core::sync::atomic::AtomicU64::new(
                     covering_mount(&q[..], old_root)
@@ -11681,7 +12136,7 @@ impl VfsRegistry {
         {
             let mut root = self.root.lock();
             if namespace_root_path(&root) == old_root {
-                *root = String::from(new_root);
+                *root = ArenaString::copy_from_str(new_root);
             }
         }
         {
@@ -11692,13 +12147,13 @@ impl VfsRegistry {
                     .any(|m| pivot.copies.contains(&m.id) || pivot.originals.contains(&m.id))
             });
             pivots.push(PivotedRoot {
-                old_root: String::from(old_root),
-                new_root: String::from(new_root),
-                put_old: String::from(put_old),
+                old_root: ArenaString::copy_from_str(old_root),
+                new_root: ArenaString::copy_from_str(new_root),
+                put_old: ArenaString::copy_from_str(put_old),
                 attachment: root_id,
                 new_root_mount,
-                copies,
-                originals,
+                copies: copies.into_iter().collect(),
+                originals: originals.into_iter().collect(),
             });
         }
         self.publish_lookup_locked(&q);

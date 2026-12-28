@@ -99,13 +99,7 @@ pub(crate) fn sys_sigreturn(ctx: &mut dyn TrapContext) {
         // a full fatal-fault diagnostic and then terminates, which bounds it;
         // a task that *has* a SIGSEGV handler survives, so printing here would
         // hand userspace an unbounded console-spam loop.
-        let killed = sync_signal_hook().is_some_and(|hook| {
-            hook(
-                ctx,
-                13,
-                SyncFaultInfo::default(),
-            )
-        });
+        let killed = sync_signal_hook().is_some_and(|hook| hook(ctx, 13, SyncFaultInfo::default()));
         if !killed {
             // No signal machinery wired at all. Linux's badframe arm literally
             // reads `return 0`, so that is the answer left standing.
@@ -233,11 +227,8 @@ fn smoke_sync_fault_disposition_and_mask() -> narf_kernel_test::TestResult {
                 restored: false,
             };
             sys_sigaction(&mut ctx);
-            if !default_sync_signal_delivery(
-                &mut ctx,
-                14,
-                SyncFaultInfo::default(),
-            ) || !ctx.delivered
+            if !default_sync_signal_delivery(&mut ctx, 14, SyncFaultInfo::default())
+                || !ctx.delivered
             {
                 return Err("synchronous SIGSEGV handler not delivered");
             }

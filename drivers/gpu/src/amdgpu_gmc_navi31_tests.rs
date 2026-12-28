@@ -6,6 +6,8 @@
 //! `amdgpu_gmc_navi48_tests.rs`.
 
 use super::*;
+/// The owner's backing with a GART of the default size.
+const BYTES: u64 = TABLE + GART_SIZE / 512;
 use crate::amdgpu::__test_chip_info_for_pci_id;
 use crate::amdgpu_gfx_navi22::tests::gpu as base_gpu;
 use crate::amdgpu_vmhub_regs::{
@@ -77,14 +79,11 @@ impl Io for Fake {
             }
         }
     }
-    fn memory(&mut self, map: MmioRegion, offset: u64, value: u32) {
-        let base = map.phys.raw() - 0x9000_0000;
-        let index = (base + offset) / 4;
-        self.memory[index as usize] = value;
-    }
     fn memory64(&mut self, map: MmioRegion, offset: u64, value: u64) {
-        self.memory(map, offset, value as u32);
-        self.memory(map, offset + 4, (value >> 32) as u32);
+        let base = map.phys.raw() - 0x9000_0000;
+        let index = ((base + offset) / 4) as usize;
+        self.memory[index] = value as u32;
+        self.memory[index + 1] = (value >> 32) as u32;
     }
 }
 
@@ -125,10 +124,12 @@ fn fixture_for_mm(die: Gfx11Die, mm: HubRegs, mm_vmhub: VmHubRegs) -> (Pool, Eng
     io.base_regs(0x20000, layout.hubs[1]);
     let engine = Engine {
         io,
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout,
         memory: pool.reserve(BYTES).unwrap(),
         vram_size: 16 << 30,
+        gart_size: GART_SIZE,
         state: State::Prepared,
         aperture: None,
         geometry: None,
@@ -189,7 +190,7 @@ fn gmc_navi31_die_identity() -> TestResult {
     if Gfx11Die::from_ip_blocks(&blocks).is_some() {
         return TestResult::Fail("duplicate GC block accepted");
     }
-    if GART_SIZE != 512 << 20 || GART_TABLE_PAGES != 131072 {
+    if GART_SIZE != 512 << 20 || BYTES - TABLE != 131072 * 8 {
         return TestResult::Fail("GART size");
     }
     if FIRST_KFD_VMID != 8
@@ -302,7 +303,8 @@ fn gmc_new(gpu: &AmdGpu, cap: Cap<BusDeviceCap, Write>, pool: &Pool) -> Result<G
 #[allow(clippy::type_complexity)]
 fn gmc_navi31_constructor_checks_exact_banks_and_pool_before_allocation() -> TestResult {
     let pool = pool();
-    let cap = || Cap::bootstrap();
+    let cap =
+        || Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let cases: [(&str, fn(&mut AmdGpu)); 12] = [
         ("wrong device", |g| {
             g.chip = __test_chip_info_for_pci_id(0x1002, 0x73ff).unwrap()
@@ -369,7 +371,8 @@ type GmcCase<'a> = (&'a str, fn(&mut AmdGpu));
 /// DID, and a 3.0.0 MMHUB on Phoenix are all refused.
 fn gmc_navi31_phoenix_resolves_mmhub_3_0_1_on_window_1() -> TestResult {
     let pool = pool();
-    let cap = || Cap::bootstrap();
+    let cap =
+        || Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let phoenix = |f: fn(&mut AmdGpu)| {
         let mut gpu = descriptor(|_| {});
         gpu.chip = __test_chip_info_for_pci_id(0x1002, 0x15BF).unwrap();
@@ -442,7 +445,8 @@ kernel_test_in!(
 /// 3.0.0 MMHUB on Strix, and a 3.0.1 MMHUB on window 0 are all refused.
 fn gmc_navi31_strix_resolves_mmhub_3_0_1_or_3_0_2() -> TestResult {
     let pool = pool();
-    let cap = || Cap::bootstrap();
+    let cap =
+        || Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let strix = |f: fn(&mut AmdGpu)| {
         let mut gpu = descriptor(|_| {});
         gpu.chip = __test_chip_info_for_pci_id(0x1002, 0x150E).unwrap();
@@ -529,8 +533,8 @@ fn gmc_navi31_strix_initialize_programs_both_hubs_and_flushes_tlb() -> TestResul
     if engine.state != State::Ready || !engine.state.vmid0_ready() {
         return TestResult::Fail("ready state");
     }
-    // The aperture starts on a 2 MiB boundary past the 16 GiB VRAM.
-    if aperture.start != 0xc_0000_0000 || aperture.size != APERTURE_SIZE {
+    // The GART starts on a 4 GiB boundary past the 16 GiB VRAM.
+    if aperture.start != 0xc_0000_0000 || aperture.size != GART_SIZE {
         return TestResult::Fail("aperture placement");
     }
     let reg = |base: u64, r: u32| engine.io.registers.get(&(base + u64::from(r) * 4)).copied();
@@ -629,8 +633,8 @@ fn gmc_navi31_initialize_programs_both_hubs_and_flushes_tlb() -> TestResult {
     if engine.state != State::Ready || !engine.state.vmid0_ready() {
         return TestResult::Fail("ready state");
     }
-    // The aperture starts on a 2 MiB boundary past the 16 GiB VRAM.
-    if aperture.start != 0xc_0000_0000 || aperture.size != APERTURE_SIZE {
+    // The GART starts on a 4 GiB boundary past the 16 GiB VRAM.
+    if aperture.start != 0xc_0000_0000 || aperture.size != GART_SIZE {
         return TestResult::Fail("aperture placement");
     }
     let reg = |base: u64, r: u32| engine.io.registers.get(&(base + u64::from(r) * 4)).copied();
@@ -702,8 +706,9 @@ fn gmc_navi31_initialize_programs_both_hubs_and_flushes_tlb() -> TestResult {
     let phys = |addr: u64| addr - 0x800000000 + 0x100000000;
     for (index, offset) in [8192u64, 12288].into_iter().enumerate() {
         let pte = phys(0x8_0000_4000 + offset) | 0x61;
-        let lo = engine.io.memory[index * 2];
-        let hi = engine.io.memory[index * 2 + 1];
+        let entry = TABLE as usize / 4 + index * 2;
+        let lo = engine.io.memory[entry];
+        let hi = engine.io.memory[entry + 1];
         if u64::from(hi) << 32 | u64::from(lo) != pte {
             return TestResult::Fail("test PTEs");
         }
@@ -767,7 +772,7 @@ fn gmc_navi31_client_contexts_start_at_an_empty_root() -> TestResult {
     // The empty root: 512 entries of PDE_PTE (bit 54 on GMC 11 —
     // `AMDGPU_PDE_PTE`, `amdgpu_vm.h`; bit 63 is the GFX12 pattern),
     // none VALID.
-    let root = 16384 / 4;
+    let root = EMPTY_ROOT as usize / 4;
     if (0..512).any(|i| engine.io.memory[root + 2 * i..root + 2 * i + 2] != [0, 0x0040_0000]) {
         return TestResult::Fail("empty root pattern");
     }
@@ -783,7 +788,7 @@ fn gmc_navi31_client_contexts_start_at_an_empty_root() -> TestResult {
         for vmid in 1..16u64 {
             // The fixture's VRAM physical addresses carry a high word of 1
             // (VMID0's root is 0x1_0000_8001).
-            if reg(base + 2 * vmid) != Some(0x8001)
+            if reg(base + 2 * vmid) != Some(0x5001)
                 || reg(base + 2 * vmid + 1) != Some(1)
                 || reg(start + 2 * vmid) != Some(0)
                 || reg(end + 2 * vmid) != Some(u32::MAX)
@@ -1092,7 +1097,7 @@ fn gmc_geometry_rejects_out_of_range_memsize_and_allocations() -> TestResult {
         ([0x800, 0x100], 1 << 30, 0x7_ffff_f000),
         ([0x800, 0x100], 1 << 30, 0x8_3fff_f000),
     ] {
-        if Geometry::new(fields, bytes, address).is_ok() {
+        if Geometry::new(fields, bytes, address, GART_SIZE).is_ok() {
             return TestResult::Fail("MEMSIZE or allocation escaped the 48-bit VRAM aperture");
         }
     }

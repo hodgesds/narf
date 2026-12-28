@@ -430,8 +430,8 @@ impl Owner {
     pub(super) async fn secure_using(
         &mut self,
         pmk: [u8; 32],
-        nonce: impl FnMut() -> Result<[u8; 32], &'static str>,
-        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        nonce: impl FnMut() -> Result<[u8; 32], &'static str> + Send,
+        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         let pmk = Zeroizing::new(pmk);
         let akm = match self
@@ -460,8 +460,8 @@ impl Owner {
     }
     pub(super) async fn secure_sae_using(
         &mut self,
-        nonce: impl FnMut() -> Result<[u8; 32], &'static str>,
-        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        nonce: impl FnMut() -> Result<[u8; 32], &'static str> + Send,
+        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if !self.associated_pmf() {
             return Err("MVM SAE security requires a PMF association");
@@ -496,8 +496,8 @@ impl Owner {
         &mut self,
         akm: security::Akm,
         pmk: Zeroizing<[u8; 32]>,
-        mut nonce: impl FnMut() -> Result<[u8; 32], &'static str>,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut nonce: impl FnMut() -> Result<[u8; 32], &'static str> + Send,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if self.phase != Phase::DataPrepared || self.security.started() {
             return Err("MVM WPA2 already started or data owner not ready");
@@ -614,8 +614,8 @@ impl Owner {
     }
     pub(super) async fn service_security_using(
         &mut self,
-        mut nonce: impl FnMut() -> Result<[u8; 32], &'static str>,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut nonce: impl FnMut() -> Result<[u8; 32], &'static str> + Send,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if self.phase != Phase::DataPrepared || !self.security.started() {
             return Err("MVM RSNA service owner absent");
@@ -666,8 +666,8 @@ impl Owner {
 
     async fn security_loop(
         &mut self,
-        nonce: &mut impl FnMut() -> Result<[u8; 32], &'static str>,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        nonce: &mut (impl FnMut() -> Result<[u8; 32], &'static str> + Send),
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let deadline = narf_time::Deadline::after_ms(6000);
         for _ in 0..4096 {
@@ -767,7 +767,7 @@ impl Owner {
 
     async fn deliver_security_reply(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         self.fresh_data_policy(policy).await?;
         let queue = self
@@ -994,7 +994,7 @@ impl Owner {
 
     async fn apply_security_keys(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         self.clear_data_aggregate();
         self.retire_ba(Some(&mut *policy)).await?;
@@ -1214,7 +1214,7 @@ impl Owner {
     /// cannot be reset. Returns the key the host BIP owner must adopt.
     async fn install_igtk(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<Option<(Zeroizing<security::Key>, u16, u64)>, &'static str> {
         let active = self.security.active.as_ref().unwrap();
         let Some((material, id, ipn)) = active
@@ -1286,7 +1286,7 @@ impl Owner {
 
     pub(super) async fn sync_security_rx(
         &mut self,
-        policy: Option<&mut impl FnMut() -> Result<RegulatoryDomain, &'static str>>,
+        policy: Option<&mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send)>,
     ) -> Result<(), &'static str> {
         self.sync_native_rx(policy, None).await
     }
@@ -1294,14 +1294,14 @@ impl Owner {
     pub(super) async fn sync_ba_rx(
         &mut self,
         baid: u8,
-        policy: Option<&mut impl FnMut() -> Result<RegulatoryDomain, &'static str>>,
+        policy: Option<&mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send)>,
     ) -> Result<(), &'static str> {
         self.sync_native_rx(policy, Some(baid)).await
     }
 
     async fn sync_native_rx(
         &mut self,
-        mut policy: Option<&mut impl FnMut() -> Result<RegulatoryDomain, &'static str>>,
+        mut policy: Option<&mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send)>,
         baid: Option<u8>,
     ) -> Result<(), &'static str> {
         let bound = if policy.is_some() {

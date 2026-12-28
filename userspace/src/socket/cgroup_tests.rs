@@ -556,7 +556,6 @@ fn network_objects() -> Result<(), &'static str> {
     let add_addr = || ask(RTM_NEWADDR, &on, &addr4);
     let del_addr = || ask(RTM_DELADDR, &on, &addr4);
     charged_while_kept(add_addr, del_addr, ENOBUFS)?;
-    let mut on = on;
     on[..2].copy_from_slice(&[10, 64]);
     let ip6 = [0x20, 1, 0xd, 0xb8, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
     let addr6: [(u16, &[u8]); 1] = [(2, &ip6)];
@@ -616,7 +615,7 @@ fn socket_objects() -> Result<(), &'static str> {
     let open = |domain: u16| {
         as_member(|| {
             let args = a2(u64::from(domain), u64::from(SOCK_DGRAM), 0);
-            call(Syscall::Socket.raw(), args)
+            call(Syscall::SocketOpen.raw(), args)
         })
         .ok_or("no answer to socket")
     };
@@ -650,9 +649,9 @@ kernel_test_in!(
 fn epoll_watches() -> Result<(), &'static str> {
     const EPOLL_CTL_ADD: u64 = 1;
     const EPOLL_CTL_DEL: u64 = 2;
-    let epoll = call(Syscall::EpollCreate1.raw(), a0(0)).ok_or("no epoll")?;
+    let epoll = call(Syscall::EpollCreate.raw(), a0(0)).ok_or("no epoll")?;
     let args = a2(u64::from(AF_UNIX), u64::from(SOCK_DGRAM), 0);
-    let socket = call(Syscall::Socket.raw(), args).ok_or("no socket")?;
+    let socket = call(Syscall::SocketOpen.raw(), args).ok_or("no socket")?;
     // `struct epoll_event` with EPOLLIN.
     let mut event = [0u8; 16];
     event[0] = 1;

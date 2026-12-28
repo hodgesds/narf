@@ -334,7 +334,8 @@ fn rdna2_sdma_numbered_hardware_ids_are_distinct_engines() -> TestResult {
                 );
             }
             let storage = pool(1 << 20);
-            let authority = narf_capabilities::Cap::bootstrap();
+            let authority = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             authority.revoke();
             // SAFETY: inert mappings, exclusive test pool; construction does
             // not access hardware, and authority is already revoked.

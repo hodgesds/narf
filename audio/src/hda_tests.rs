@@ -142,11 +142,11 @@ fn smoke_hda_corb_size_layout() -> TestResult {
     // change can't silently regress it.
     use narf_io::alloc_coherent;
     use narf_lib::id::DomainId;
-    let corb = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let corb = match alloc_coherent(4096, DomainId::DRIVER_3) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent CORB"),
     };
-    let rirb = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let rirb = match alloc_coherent(4096, DomainId::DRIVER_3) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent RIRB"),
     };
@@ -304,7 +304,10 @@ fn smoke_hda_writer_submit_round_trip() -> TestResult {
         return TestResult::Fail("streaming playback across ring wrap");
     }
     let read_cap =
-        narf_capabilities::Cap::<crate::AudioStreamCap, narf_capabilities::Read>::bootstrap();
+        narf_capabilities::Cap::<crate::AudioStreamCap, narf_capabilities::Read>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     let mut reader = match crate::AudioReader::open(read_cap) {
         Ok(reader) => reader,
         Err(_) => return TestResult::Fail("HDA capture open"),

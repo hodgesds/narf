@@ -104,6 +104,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     iface::release_namespace(net_ns_id);
     ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
+    netlink_route::addrlabel_remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
     netlink_route::nsid::removed_namespace(net_ns_id);
 }
@@ -120,6 +121,7 @@ pub mod bridge;
 pub mod bypass;
 pub mod can;
 pub mod cbpf;
+mod creator;
 pub mod dhcp;
 pub mod dns;
 pub mod dummy;
@@ -233,6 +235,7 @@ pub mod stack;
 pub mod strparser;
 pub mod stun;
 pub mod tbf;
+pub(crate) mod tcb_map;
 pub mod tcp;
 pub mod tcp_bpf;
 pub mod tcp_stack;
@@ -503,6 +506,58 @@ impl Frame {
     #[inline]
     pub fn buf(&self) -> &DmaBuffer {
         &self.buf
+    }
+
+    /// Keep a same-domain frame in place; copy a CPU-only or foreign-domain
+    /// frame into this device's coherent allocation before publishing its
+    /// address. The original mapping belongs to its source and is not
+    /// retargeted. Only initialized payload bytes are copied.
+    pub fn prepare_dma(&mut self, device: &narf_io::DmaDevice) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_at(device, self.offset)
+    }
+
+    /// Prepare the payload at the destination's required headroom. The
+    /// payload and packet metadata survive a copy; new headroom is zeroed.
+    /// Failure leaves this frame unchanged.
+    pub fn prepare_dma_at(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        offset: u32,
+    ) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_in_at(device, self.buf.domain(), offset)
+    }
+
+    /// Prepare storage with the receiving CPU allocation label as well as
+    /// its DMA requester. The caller owns the frame and must have authority
+    /// to transfer its initialized bytes to the recipient.
+    pub fn prepare_dma_in(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        domain: narf_lib::id::DomainId,
+    ) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_in_at(device, domain, self.offset)
+    }
+
+    fn prepare_dma_in_at(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        domain: narf_lib::id::DomainId,
+        offset: u32,
+    ) -> Result<(), narf_io::IoError> {
+        if offset == self.offset
+            && self.buf.domain() == domain
+            && device.can_access_buffer(&self.buf)
+        {
+            return Ok(());
+        }
+        let end = (offset as usize)
+            .checked_add(self.len as usize)
+            .ok_or(narf_io::IoError::NoMemory)?;
+        let mut replacement = device.alloc_coherent(self.buf.len().max(end), domain)?;
+        replacement.as_mut_slice()[offset as usize..end].copy_from_slice(self.payload());
+        self.buf = replacement;
+        self.offset = offset;
+        Ok(())
     }
 
     /// Offset of the first payload byte within `buf`. Always 0 for
@@ -805,7 +860,7 @@ impl fmt::Debug for Entry {
 /// argument from `drivers/` applies identically here.
 #[derive(Debug)]
 pub struct Registry {
-    inner: IrqSafeSpinLock<Vec<Entry>>,
+    inner: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>>,
 }
 /// Control-only interface registration has no Ethernet metadata/frame ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -877,7 +932,8 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
         if entries.iter().any(|entry| entry.name == name) {
             return Ok(Err(ControlRegisterError::DuplicateName));
         }
-        let handle = Cap::<NetIface, Write>::bootstrap();
+        let handle = Cap::<NetIface, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         entries.push(Entry {
             iface: Box::new(self.iface),
             name,
@@ -891,7 +947,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
 }
 
 static REGISTRY: Registry = Registry {
-    inner: IrqSafeSpinLock::new(Vec::new()),
+    inner: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
 };
 
 /// Reference the global registry.
@@ -951,7 +1007,9 @@ impl Registry {
         if q.iter().any(|e| e.name == name) {
             return Err(RegisterError::DuplicateName);
         }
-        let handle: Cap<NetIface, Write> = Cap::<NetIface, Write>::bootstrap();
+        let handle: Cap<NetIface, Write> =
+            Cap::<NetIface, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         q.push(Entry {
             iface: Box::new(iface),
             name,
@@ -1066,7 +1124,8 @@ impl Registry {
 /// calls this at boot and hands the result to whatever subsystem
 /// actually registers interfaces.
 pub fn bootstrap_authority() -> Cap<NetIface, Grant> {
-    Cap::<NetIface, Grant>::bootstrap()
+    Cap::<NetIface, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// Trusted network authority — a Grant cap minted once at boot and

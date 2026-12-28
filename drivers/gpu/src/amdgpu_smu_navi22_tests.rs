@@ -411,7 +411,8 @@ fn engine() -> Engine<Fake> {
             sticky: 0,
             now_ns: 0,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         state: State::Prepared,
         runtime_error: None,
         power_memory: None,
@@ -672,7 +673,13 @@ fn smu_navi22_exact_ip_selection_and_revoked_firmware_open() -> TestResult {
         return TestResult::Fail("MP1 used base index 1");
     }
     // SAFETY: constructor performs no I/O; only the derived address is inspected.
-    let smu = unsafe { Smu::after_upload(&gpu, Cap::bootstrap()) }.unwrap();
+    let smu = unsafe {
+        Smu::after_upload(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+    }
+    .unwrap();
     if smu.engine.io.base != 0x4000 || smu.state() != State::Prepared {
         return TestResult::Fail("wrong SMU constructor state");
     }
@@ -692,7 +699,8 @@ fn smu_navi22_exact_ip_selection_and_revoked_firmware_open() -> TestResult {
             return TestResult::Fail("unaudited MP1/GC or truncated window accepted");
         }
     }
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     authority.revoke();
     if !matches!(Firmware::open(&gpu, &authority), Err(Error::Revoked)) {
         return TestResult::Fail("firmware registry read bypassed live authority");
@@ -2615,7 +2623,8 @@ fn rdna2_smc_preparation_requires_matching_gc_mp1_and_live_authority() -> TestRe
             let ip = &mut gpu.ip_blocks[index];
             (ip.major, ip.minor, ip.revision) = version;
         }
-        let authority = Cap::bootstrap();
+        let authority =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         authority.revoke();
         if !matches!(Firmware::open_rdna2(&gpu, &authority), Err(Error::Revoked)) {
             return TestResult::Fail("RDNA2 SMC did not check registry authority");
@@ -2709,7 +2718,8 @@ fn rdna2_smu_mailbox_constructor_checks_profile_before_io() -> TestResult {
             .find(|b| b.hw_id == discovery::HW_ID_MP1)
             .unwrap()
             .revision = profile.psp_version.2;
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         cap.revoke();
         // SAFETY: constructor performs no I/O; revoked authority stops verify.
         let mut smu = unsafe { Smu::after_upload_rdna2(&gpu, cap) }.unwrap();

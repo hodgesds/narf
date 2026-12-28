@@ -3650,22 +3650,34 @@ pub struct DmarDrhd {
 }
 
 /// A DMAR reserved memory region and the PCI requesters that require it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DmarRmrr {
     pub segment: u16,
     pub start: u64,
     /// Exclusive physical end of the reserved range.
     pub end: u64,
-    pub scopes: alloc::vec::Vec<DmarScope>,
+    /// Arena-backed: kept in the `DMAR_DATA` static and read by
+    /// IOMMU bring-up across domains.
+    pub scopes: narf_lib::tcb_arena::TcbVec<DmarScope>,
 }
+
+impl PartialEq for DmarRmrr {
+    fn eq(&self, other: &Self) -> bool {
+        self.segment == other.segment
+            && self.start == other.start
+            && self.end == other.end
+            && self.scopes.as_slice() == other.scopes.as_slice()
+    }
+}
+impl Eq for DmarRmrr {}
 
 struct DmarTables {
     drhds: [DmarDrhd; MAX_DMAR_DRHDS],
     n_drhds: usize,
     intr_rmp: bool,
     x2apic_opt_out: bool,
-    scopes: alloc::vec::Vec<DmarScope>,
-    rmrrs: alloc::vec::Vec<DmarRmrr>,
+    scopes: narf_lib::tcb_arena::TcbVec<DmarScope>,
+    rmrrs: narf_lib::tcb_arena::TcbVec<DmarRmrr>,
     dma_topology_complete: bool,
 }
 
@@ -3679,15 +3691,19 @@ impl DmarTables {
         n_drhds: 0,
         intr_rmp: false,
         x2apic_opt_out: false,
-        scopes: alloc::vec::Vec::new(),
-        rmrrs: alloc::vec::Vec::new(),
+        scopes: narf_lib::tcb_arena::TcbVec::new(),
+        rmrrs: narf_lib::tcb_arena::TcbVec::new(),
         dma_topology_complete: false,
     };
 }
 
 /// The device scopes in `drhd`'s body (from offset 16), tagged with its
 /// index (Linux `dmar_parse_dev_scope`).
-fn parse_dmar_scopes(drhd: u8, mut body: &[u8], out: &mut alloc::vec::Vec<DmarScope>) -> bool {
+fn parse_dmar_scopes(
+    drhd: u8,
+    mut body: &[u8],
+    out: &mut narf_lib::tcb_arena::TcbVec<DmarScope>,
+) -> bool {
     let mut complete = true;
     while !body.is_empty() {
         if body.len() < 6 {
@@ -3732,7 +3748,7 @@ fn parse_dmar_rmrr(entry: &[u8]) -> Option<DmarRmrr> {
     if start >= end || start & 0xfff != 0 || end & 0xfff != 0 {
         return None;
     }
-    let mut scopes = alloc::vec::Vec::new();
+    let mut scopes = narf_lib::tcb_arena::TcbVec::new();
     if !parse_dmar_scopes(0, &entry[24..], &mut scopes) || scopes.is_empty() {
         return None;
     }
@@ -3755,7 +3771,7 @@ fn parse_dmar_body(body: &[u8]) -> u32 {
     }
     tables.intr_rmp = body[SDT_HEADER_SIZE + 1] & DMAR_FLAG_INTR_REMAP != 0;
     tables.x2apic_opt_out = body[SDT_HEADER_SIZE + 1] & DMAR_FLAG_X2APIC_OPT_OUT != 0;
-    let mut scopes = alloc::vec::Vec::new();
+    let mut scopes = narf_lib::tcb_arena::TcbVec::new();
     let mut cur = SDT_HEADER_SIZE + 12;
     let mut count = 0u32;
     let mut complete = true;
@@ -3862,14 +3878,16 @@ pub fn dmar_x2apic_opt_out() -> bool {
 
 /// Every DRHD device scope, in table order.
 pub fn dmar_scopes() -> alloc::vec::Vec<DmarScope> {
-    DMAR_DATA.lock().scopes.clone()
+    DMAR_DATA.lock().scopes.as_slice().to_vec()
 }
 
 /// Reserved regions from DMAR. An incomplete topology cannot be used
 /// to decide which requesters a DMA context or identity region covers.
 pub fn dmar_dma_regions() -> Option<alloc::vec::Vec<DmarRmrr>> {
     let tables = DMAR_DATA.lock();
-    tables.dma_topology_complete.then(|| tables.rmrrs.clone())
+    tables
+        .dma_topology_complete
+        .then(|| tables.rmrrs.iter().cloned().collect())
 }
 
 #[doc(hidden)]
@@ -3989,19 +4007,23 @@ pub unsafe fn parse_ivrs(rsdp_phys: PhysAddr) -> Result<u32, AcpiError> {
         return Err(AcpiError::BadTableChecksum);
     }
     let n = parse_ivrs_body(body);
-    *IVRS_COPY.lock() = Some(body.to_vec());
+    let mut copy = narf_lib::tcb_arena::TcbVec::new();
+    copy.extend_from_slice(body);
+    *IVRS_COPY.lock() = Some(copy);
     IVRS_PARSED.store(true, Ordering::Release);
     Ok(n)
 }
 
-/// Heap copy of the checksum-verified IVRS (SDT header included), kept so
-/// the AMD-Vi backend (`narf_io::amd_vi::ivrs`) can decode IVHD device
-/// entries and IVMD blocks after firmware memory may have been reclaimed.
-static IVRS_COPY: IrqSafeSpinLock<Option<alloc::vec::Vec<u8>>> = IrqSafeSpinLock::new(None);
+/// Arena-backed copy of the checksum-verified IVRS (SDT header
+/// included), kept so the AMD-Vi backend (`narf_io::amd_vi::ivrs`)
+/// can decode IVHD device entries and IVMD blocks after firmware
+/// memory may have been reclaimed, from whichever domain it runs.
+static IVRS_COPY: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbVec<u8>>> =
+    IrqSafeSpinLock::new(None);
 
 /// The IVRS bytes [`parse_ivrs`] verified, if it succeeded.
 pub fn ivrs_table_copy() -> Option<alloc::vec::Vec<u8>> {
-    IVRS_COPY.lock().clone()
+    IVRS_COPY.lock().as_ref().map(|b| b.as_slice().to_vec())
 }
 
 pub fn is_ivrs_known() -> bool {

@@ -516,7 +516,20 @@ chain (the first one unmasks the line, `irq_startup`); each action checks its
 own device, quiesces it and returns `Handled`, or returns `None`, which the
 dispatcher's `note_interrupt` judges. `free_irq(name, cookie)` removes it and
 synchronizes (the last one masks the line); the last `SharedLine` dropped
-frees the vector. `oneshot::Line` claims its source exclusively in the same
+frees the vector.
+
+**Handler protection domains** (`dispatch`, #4011 S5):
+`install_handler_named_domain(vector, name, cookie, handler, domain)`
+declares the protection domain a hard-IRQ handler runs in; the
+undeclared `install_handler_named` is FRAME. On PKS, real trap
+dispatch runs each handler scoped to FRAME + FRAME_TCB + its
+declared domain (`arch::DomainPrimitive::enter_irq_scope`) and
+wakes futures in FRAME scope; a handler touching its device
+domain's keyed memory must declare that domain. Backends without
+a per-handler rights state (PCID, MTE) run handlers with
+trap-entry rights, and synchronous `on_irq` keeps the caller's
+rights. `installed_handler_domains(vector)` snapshots the chain's
+declarations for diagnostics. `oneshot::Line` claims its source exclusively in the same
 registry; `shared_intx::is_exclusive(source)` tells such a claim from a route
 outside the registry.
 

@@ -226,10 +226,7 @@ dropped with the directory (rmdir, a rename over it, orphan eviction) and
 with its tree (subvolume deletion). A subvolume's id is given once while the
 filesystem is mounted (`btrfs_get_free_objectid`), and so is an inode number of
 a tree (`btrfs_root::free_objectid`, which starts above the highest on disk the
-first time that something is made in the tree). What is still open in a
-deleted subvolume can be asked for its attributes and synced; everything else
-is `NotFound` and never means a later one. Linux keeps the deleted tree until
-its last open inode is gone. Unlike Linux, an open directory does not
+first time that something is made in the tree). Unlike Linux, an open directory does not
 snapshot its last index (`btrfs_opendir`'s `last_index`), so a listing can
 return a name that was renamed within the directory after it began.
 
@@ -350,12 +347,53 @@ and failed since mount.
 Read-only mounts do not recover orphans. Final-view Drop only makes previously
 accepted changes durable, leaving any unreaped orphan record for recovery.
 
+`O_TMPFILE` (`DirOps::tmpfile`, `write::create_tmpfile`, Linux
+`btrfs_tmpfile`) makes a regular file with `nlink=0` under an `ORPHAN_ITEM`, in
+one operation; its directory does not change. The last close or, after a
+crash, the next writable mount evicts it as any orphan. It takes over the
+compression and no-COW flags of the directory, as every inode made in one
+does (`btrfs_inherit_iflags`); a subvolume does not.
+`linkat` of the open file (`DirOps::link_node`, `write::link_inode`) adds its
+first name and removes the orphan item in one operation. An open file that has
+a name gets another the same way. A file opened with `O_EXCL`
+(`FileOps::forbid_first_link`) and one whose names are all gone are `ENOENT`, a
+file of another subvolume or filesystem `EXDEV`, a 65536th link `EMLINK`. An
+`fsync` of a file without a name writes nothing: no crash would bring it back.
+
+Deleting a subvolume (`write::destroy_subvolume`, Linux
+`btrfs_delete_subvolume`) is one transaction that does not look at its tree:
+the name and the root refs go, the subvolume leaves its entries of the uuid
+tree, and its root item gets `refs = 0`, `BTRFS_ROOT_SUBVOL_DEAD` and an orphan
+item in the root tree. No mount and no lookup finds it after that. Whoever has
+an inode of it open or mapped, or a mount in it, goes on reading and writing its
+tree; an `fsync` there commits. `VolCore::begin_drop` marks the tree as being
+dropped and then looks for such holders, and everyone who takes hold of a
+subvolume looks for that mark afterwards, so no tree is dropped under a holder.
+The background reaper drops it (`src/dead_roots.rs`, `write/drop_tree.rs`; Linux
+`btrfs_clean_one_deleted_snapshot`, `btrfs_drop_snapshot`), woken by the last
+handle or mount, or by the commit timer. Each step is a transaction of its own
+that changes about 2048 references (128 when metadata space is short) and
+commits with it, in the root item, the key and level it came to
+(`drop_progress`, `drop_level`). A block only this tree refers to is freed
+after what it refers to; one that others refer to loses this tree's reference,
+and if this tree made it, its children are first moved from its owner's name to
+the block's (`FULL_BACKREF`), all the way down. Every freed block still passes
+the commit's audit. Between two steps the reaper holds nothing of the
+filesystem, so no step starts once the last unmount has written what is left
+(`btrfs_need_cleaner_sleep`). The last step deletes the root item, the orphan
+item and the qgroup. A mount for writing finds what is left by the orphan items
+(`btrfs_find_orphan_roots`) and goes on, from the first block that the tree
+still holds (`check_ref_exists`), and does not give their ids again; it deletes
+an orphan item without a subvolume. A tree that turns out damaged is left as it
+is, its space in use, until the next mount (`drivers/fs/btrfs/deadsubvol`,
+`src/tests/dead_subvolumes.rs`).
+
 Read repair (`src/repair.rs`; Linux `btrfs_repair_io_failure`). A read of a
 mirrored range (DUP, RAID1/1C3/1C4, RAID10) that verified a good copy after
 a bad one rewrites the bad copy from it before returning: a tree block
 (`read_node*`) repairs the first copy that failed its bytenr, checksum,
-structure (`btree::check_node`) or — for a child read through its parent (`btree::read_child_shared`,
-`read_node_expecting`) — the parent's generation / level / first-key check,
+content (`tree_checker::check_block`) or — for a child read through its parent (`btree::read_child_shared`,
+`read_node_expecting`) — the parent's generation / level / owner / first-key check,
 as `btrfs_read_extent_buffer` → `btrfs_repair_eb_io_failure`; a data sector
 read through its checksum (`read_logical_checked`, every ordinary file read)
 repairs every copy that failed before the good one, as
@@ -908,35 +946,54 @@ and extent items a write's data is read back through are logged either way
 logs the same inode state for both).
 
 At mount, `write::log_replay::replay_log` merges a pending log into the
-subvolume trees in Linux's order (`btrfs_recover_log_trees`): every logged
-inode item with its xattrs (`overwrite_item`, `replay_xattr_deletes`, the
-drop of extents past the logged size), then names (`add_inode_ref`,
-unlinking a conflicting entry first) and file extents (`replay_one_extent`:
-a new extent gets its extent item and the checksums from the log, a
-committed one a reference), then link counts
-(`fixup_inode_link_counts`), all as one transaction whose commit clears the
-pointer. The log's blocks and the data extents it names are withheld from
-every allocator for the duration. Directory items are replayed as before
-(`DIR_LOG_INDEX` ranges unlink what the log lacks, logged `DIR_INDEX`
-items are inserted with their `DIR_ITEM` twin). Under the `RootRw` profile
-the read-write gate admits
-a filesystem with a pending log only when `log_replay::replayable` finds
-nothing in it beyond what this replay covers in full (regular files; names
-only for files the committed tree lacks); a log Linux wrote for a directory
-is beyond that.
-A log tree names each of its blocks once, every child is verified against its
-parent, and a data extent it names is whole sectors inside one chunk: any
-other log is not replayable.
-A read-write mount fails under every profile if its log cannot be replayed, as
+subvolume trees as Linux does (`btrfs_recover_log_trees`), whoever wrote it
+and whatever inodes it holds. The log is read whole first; its blocks and the
+data extents it names are withheld from every allocator until the commit. Then
+each stage runs over the log of every subvolume, the highest first, before the
+next begins:
+
+- inodes: in the ranges of indexes the log vouches for (`DIR_LOG_INDEX`) an
+  entry it does not have is unlinked (`replay_dir_deletes`), the inode item is
+  taken over (`overwrite_item`) with its xattrs (`replay_xattr_deletes`), and a
+  regular file's extents past the logged size are dropped. An inode logged
+  without a link is left out with everything logged for it;
+- directory entries: a logged `DIR_INDEX` replaces what stands under its name
+  or index, with its `DIR_ITEM` and the inode's reference, unless the log has
+  that reference itself or the inode is not there (`replay_one_name`);
+- names and extents: a logged `INODE_REF` or `INODE_EXTREF` gives the inode its
+  names in the directories that exist and takes those the log does not have
+  (`add_inode_ref`, `unlink_old_inode_refs`); a logged file extent replaces the
+  range it covers, with a new extent item or one more reference, and the
+  checksums the log has for the part the file has (`replay_one_extent`).
+
+Every inode a name came or went of gets the number of its names as its link
+count, the highest inode number first (`fixup_inode_link_counts`). One left
+without a name becomes an orphan, which the mount evicts like any other; a
+directory left without one loses its entries first, and one that had moved out
+of it is counted after that. Names are bytes throughout. All of it is one
+transaction, which reserves nothing (`btrfs_recover_log_trees`): no quota and no
+bound on what the commit may need refuses a step, however long the log is, and
+only space that is really used up fails the mount
+(`smoke_btrfs_log_replay_many_extents_on_a_small_filesystem`). Its
+commit clears the pointer; the trees of a subvolume and its snapshot take part
+in it side by side, on one account of the references they change
+(`FsBatch::refs`). A log whose subvolume was deleted is skipped
+(`drivers/fs/btrfs/logreplay`, `src/tests/log_replay.rs`).
+The read-write gate reads the log first (`log_replay::replayable`): each block
+is the child of one parent and verified against it, every item is one the tree
+checker accepts, and a data extent is whole sectors inside one chunk. A log
+that fails there, or later in the replay, has changed nothing but free space:
+the superblock is as it was
+(`smoke_btrfs_log_replay_broken_log_changes_nothing`).
+A mount fails under every profile if its log cannot be replayed, as
 in Linux (`btrfs_replay_log`), and leaves the log in place: with what the
 replay or the reading of the log failed with, or `Unsupported` (EOPNOTSUPP) for
-a log the gate does not admit and for one of a filesystem with a member
-missing, which is never written
+the log of a filesystem with a member missing, which is never written
 (`smoke_btrfs_degraded_mount_fails_for_a_pending_log`). The error is not
-`ReadOnly`, for which `mount(8)` would mount the filesystem read-only without
-its last fsyncs (`smoke_btrfs_mount_fails_for_a_log_it_cannot_replay`). A
-filesystem the gate refuses before it comes to the log, for a feature say, is
-read-only like any other it refuses.
+`ReadOnly`, for which `mount(8)` would try again read-only
+(`smoke_btrfs_mount_fails_for_a_log_it_cannot_replay`). A filesystem the gate
+refuses to write for something else, a feature say, fails with `Unsupported` as
+long as it has a log.
 Tests: `drivers/fs/btrfs/treelog` (`src/tests/tree_log.rs`).
 
 Operations of different inodes run side by side (`txn_gate`, Linux
@@ -998,12 +1055,16 @@ refusal makes the core
 read-only for its lifetime, is logged, and makes later read-write mounts of
 it fail. A read-write `mount -t btrfs` that cannot be honoured returns
 `FsError::ReadOnly` (EROFS), except for a log that cannot be replayed (above).
-A mount requested read-only, or on a read-only device, with an unreplayed
-fsync log shows the committed trees without replaying it (Linux
-`rescue=nologreplay`; without that option Linux replays the log on a writable
-device and fails on a read-only one), logs a warning, and leaves the log for
-the next writable mount: files fsynced after the last commit show their
-committed state there. Such a core never becomes writable: a read-write
+A mount requested read-only replays a pending log all the same and is
+read-only afterwards (`smoke_btrfs_read_only_mount_replays_the_log`); on a
+device that takes no writes it fails with EIO, and a read-write one with
+`ReadOnly` (Linux `btrfs_replay_log`, "log replay required on RO media"). With
+`rescue=nologreplay` (or `norecovery`, `nologreplay`), which only a read-only
+mount may have (`MountOptions::check`), the committed trees are shown without
+it, with a warning, and the log stays for the next mount: files fsynced after
+the last commit show their committed state there. The root mount adds the
+option under `narf.disks=root-ro`, where nothing may write to the disk.
+Such a core never becomes writable: a read-write
 remount, or a second mount that asks for one, is `InvalidData` (EINVAL, Linux
 `btrfs_remount_rw`), or `ReadOnly` if a device takes no writes
 (`smoke_btrfs_pending_log_keeps_a_read_only_filesystem_read_only`).
@@ -1016,22 +1077,31 @@ block a subvolume COW replaces first goes through `update_ref_for_cow`
 (`backref.rs`), so a block or data extent another tree (a snapshot, a
 reflink, a relocation tree) still references is never freed, and the extent
 tree's inline and keyed backrefs always add up to each extent's `refs`.
-Each tree of a transaction decides from the committed counts plus its own
-changes, so two trees that share blocks — a subvolume and its snapshot —
-cannot both change one extent's references in one transaction:
-`batch_stage_refs` finds the clash while staging, the open transaction
-commits, and the operation runs again in the next
-(`smoke_btrfs_subvolume_and_snapshot_written_in_one_transaction`).
+Every tree of a transaction decides from the committed counts plus what all of
+them changed so far (`FsBatch::refs`, Linux's delayed refs), so two trees that
+share blocks — a subvolume and its snapshot — are written side by side in one
+transaction (`smoke_btrfs_subvolume_and_snapshot_written_in_one_transaction`).
 Independently, every commit audits each tree block it is about to free
 against the extent tree (refs 1, one inline TREE_BLOCK_REF, no unreleased
 FULL_BACKREF or relocation flag) before writing anything, and aborts
 read-only otherwise. A ROOT_ITEM's generation changes only when its root
 block moves. A superblock copy and every tree node reach the device as one
 request. Lock-free readers verify each child against its parent pointer
-(generation, level, first key) and retry from the live root. Every node read
-from the device passes `btree::check_node` (Linux `btrfs_check_leaf` and
-`btrfs_check_node`: counts, key order, item bodies, child addresses), only a
-root may be empty, and a walk refuses a leaf that does not begin after the one
+(generation, level, owner, first key) and retry from the live root. A tree
+block or a sector of data that no copy has as it should be is `EIO`
+(`volume::DAMAGED`, `btrfs_read_extent_buffer`). Every node
+read from the device passes `tree_checker::check_block` before it is cached or
+used (Linux `btrfs_check_leaf` and `btrfs_check_node`: counts, key order, item
+bodies, child addresses, the written flag, and every item by its key type as
+`check_leaf_item` checks it: inodes and their names, directory entries, xattrs,
+file extents, checksums, roots, orphans, chunks, devices, block groups, extents
+with their references, and free space), and every node passes it again before it is
+written (`btree_csum_one_bio`): one that does not is `InvalidData`, nothing of
+that write reaches the device, and a commit it belongs to aborts. The chunks in
+the superblock are held to the same (`tree_checker::check_sys_chunks`, Linux
+`validate_sys_chunk_array`) before the first tree block is read. Only a root
+may be empty, and of the trees that are never empty not even that. A walk
+refuses a leaf that does not begin after the one
 it left, so it ends after at most as many steps as the tree has blocks. A
 commit's descent (`PathCow`) goes one level down with every step and checks
 each committed block against its parent as a reader does
@@ -1176,7 +1246,7 @@ is released — the same exposure as any dropped write future.
 
 Relocation (balance, device removal) and device replace copy what they read
 verified, never the raw first copy (`read_chunk_verified`): a tree block by
-its bytenr, checksum and structure, a data sector by its stored checksum, each
+its bytenr, checksum and content, a data sector by its stored checksum, each
 from the first good copy, which repairs the bad one — Linux relocation reads extents
 through the verified paths, and `btrfs_dev_replace` copies through scrub. A
 replaced member's stripe of a striped profile (RAID0/10/5/6) is copied piece

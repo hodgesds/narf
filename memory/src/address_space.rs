@@ -60,7 +60,7 @@ pub use device_revoke::{
 use guard_ranges::GuardRanges;
 pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
 pub use map_count::{max_map_count, set_max_map_count, DEFAULT_MAX_MAP_COUNT};
-pub use nofault::NofaultReader;
+pub use nofault::{kernel_page_size, kernel_phys_addr, NofaultReader};
 pub use page_monitor::{pagemap, ClearRefs, MemSizeStats, PageView};
 use region_index::RegionIndex;
 pub use remote_access::{RemoteAccess, RemoteBuf};
@@ -15881,6 +15881,12 @@ impl AddressSpace {
                     .get(page_idx)
                     .map(|phys| phys.raw())
                     .unwrap_or(0);
+                // Taken out of the mapping since the access: that is no refusal.
+                // It is made again, and faults the page in (`pte_same` in
+                // `wp_page_shared`).
+                if phys == 0 {
+                    return Ok(());
+                }
                 // Refused: `do_page_mkwrite`'s `VM_FAULT_SIGBUS`.
                 return if shared_page_write_notify(PhysAddr::new(phys)) {
                     Ok(())

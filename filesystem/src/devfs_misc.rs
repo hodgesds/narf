@@ -217,6 +217,12 @@ impl FileOps for DevBtrfsControl {
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
+    /// Explicit FRAME declaration: filesystem control state is shared FRAME state. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -433,6 +439,7 @@ fn put_ifr_name(ifr: &mut [u8; 40], name: &str) {
 impl Drop for DevTun {
     /// `tun_chr_close`.
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         let attached = self.attached.lock().take();
         if let (Some(id), Ok(hooks)) = (attached, tun_hooks()) {
             (hooks.detach)(id);
@@ -454,17 +461,25 @@ const TUNGETIFF: u32 = 0x8004_54d2;
 
 impl FileOps for DevTun {
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let id = self.device()?;
-            (tun_hooks()?.read)(id, buf).map_err(errno_to_fs)
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = {
+            Box::pin(async move {
+                let id = self.device()?;
+                (tun_hooks()?.read)(id, buf).map_err(errno_to_fs)
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let id = self.device()?;
-            (tun_hooks()?.write)(id, buf).map_err(errno_to_fs)
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = {
+            Box::pin(async move {
+                let id = self.device()?;
+                (tun_hooks()?.write)(id, buf).map_err(errno_to_fs)
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     /// `tun_chr_open`: a file of its own, in the opener's network namespace.
@@ -477,6 +492,7 @@ impl FileOps for DevTun {
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         Stat {
             size: 0,
             blocks: 0,
@@ -489,14 +505,17 @@ impl FileOps for DevTun {
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         crate::devfs::linux_makedev(10, 200)
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         // POLLIN when a packet is queued, POLLOUT always.
         let readable = match (self.device(), tun_hooks()) {
             (Ok(id), Ok(hooks)) => (hooks.readable)(id),
@@ -509,6 +528,9 @@ impl FileOps for DevTun {
         }
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_0
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -659,6 +681,7 @@ impl core::fmt::Debug for DevVhost {
 
 impl Drop for DevVhost {
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         if let Some(handle) = *self.handle.lock() {
             if let Some(hooks) = VHOST_HOOKS.lock().as_ref() {
                 (hooks.close)(handle);
@@ -703,14 +726,19 @@ pub(crate) fn read_vhost_mem_table(
 
 impl FileOps for DevVhost {
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = { Box::pin(async move { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = { Box::pin(async move { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         Stat {
             size: 0,
             blocks: 0,
@@ -723,6 +751,7 @@ impl FileOps for DevVhost {
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         // misc minors: vhost-net 238, vhost-vsock 241, vhost-scsi 242.
         let minor = match self.kind {
             1 => 241,
@@ -733,9 +762,13 @@ impl FileOps for DevVhost {
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_0
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

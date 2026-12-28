@@ -246,7 +246,14 @@ async fn light(
     let vram = Vram::new(vram_mib << 20);
     let board: Vec<Connector> = requests.iter().map(|r| r.connector).collect();
     // SAFETY: the bench's model owns every register the group reaches.
-    let mut group = unsafe { Group::new(&bench.gpu, Cap::bootstrap(), requests) }.unwrap();
+    let mut group = unsafe {
+        Group::new(
+            &bench.gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            requests,
+        )
+    }
+    .unwrap();
     // SAFETY: model-backed owners and a heap-backed pool.
     let result = unsafe {
         group

@@ -2894,6 +2894,7 @@ fn same_as_native(nr: u32, native: Syscall, regs: [u64; 6]) -> Result<(), &'stat
 ///     fchmodat (306) with AT_FDCWD as the 32-bit register 0xFFFFFF9C,
 ///     which only sign-extension makes AT_FDCWD;
 ///   * inotify_init1 (332), inotify_add_watch (292), inotify_rm_watch (293);
+///     fanotify_init (338), fanotify_mark (339);
 ///   * timerfd_create (322), timerfd_settime64 (411) and timerfd_gettime64
 ///     (410) with the 64-bit `itimerspec`; clock_getres_time64 (406).
 fn smoke_compat32_table_native_entries_pass_through() -> TestResult {
@@ -2989,6 +2990,21 @@ fn smoke_compat32_table_native_entries_pass_through() -> TestResult {
                 return Err("i386 inotify_add_watch / inotify_rm_watch failed");
             }
             let _ = call32(6, [ifd as u64, 0, 0, 0, 0, 0]);
+            // The mask of fanotify_mark is in two registers.
+            const FAN_MARK_ADD: u64 = 1;
+            const FAN_OPEN: u64 = 0x20;
+            let group = call32(338, [0; 6]);
+            if group < 0 {
+                return Err("i386 fanotify_init failed");
+            }
+            for (high, want) in [(0, 0), (1, EINVAL)] {
+                let (fd, path) = (group as u64, base + 0x340);
+                let args = [fd, FAN_MARK_ADD, FAN_OPEN, high, AT_FDCWD32, path];
+                if call32(339, args) != want {
+                    return Err("i386 fanotify_mark did not take its mask from two registers");
+                }
+            }
+            let _ = call32(6, [group as u64, 0, 0, 0, 0, 0]);
             let tfd = call32(322, [CLOCK_MONOTONIC, 0, 0, 0, 0, 0]);
             if tfd < 0 {
                 return Err("i386 timerfd_create failed");
@@ -3402,3 +3418,15 @@ kernel_test_in!(
     "userspace/compat32",
     smoke_compat32_table_time32_and_uid16_calls
 );
+
+fn smoke_compat32_fchroot() -> TestResult {
+    with_setup_strict(|| {
+        if call32(472, [u32::MAX as u64, 1, 0, 0, 0, 0]) != EINVAL
+            || call32(472, [u32::MAX as u64, 0, 0, 0, 0, 0]) != EBADF
+        {
+            return Err("i386 fchroot must forward fd and flags");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/fchroot", smoke_compat32_fchroot);

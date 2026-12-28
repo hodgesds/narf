@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // Queue-vector affinity follows Linux drivers/net/virtio_net.c
 // (virtnet_find_vqs, virtnet_set_affinity), at ~/git/linux ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! virtio-net over modern virtio-PCI transport (VirtIO 1.2 §5.1).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -4102,7 +4103,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         // below — correct, just without the per-queue IRQ fast-path.
         let irq = rx_irq_vectors.get(pair_idx).copied().flatten();
         // Stackful: virtio-net RX pump.
-        narf_scheduler::spawn_stackful_pinned(
+        narf_scheduler::spawn_stackful_pinned_in_domain(
             async move {
                 // Adaptive (NAPI-style) poll cadence. virtio-net MSI-X RX
                 // completions don't always wake us promptly under SLIRP/TCG
@@ -4436,6 +4437,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                 }
             },
             target_cpu,
+            DomainId::DRIVER_0,
         );
     }
 
@@ -4452,14 +4454,20 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // stays poll-based via `link_up()`, as before. Exits when the
     // controller vanishes (detach tombstone).
     if let Some(cfg_v) = config_irq_vector {
-        narf_scheduler::spawn_stackful(async move {
-            loop {
-                let _ = narf_interrupts::wait_for_irq(cfg_v).await;
-                if with_at(idx, |c| c.handle_config_change()).is_none() {
-                    return;
+        // Declared DRIVER_0 (#4011 S4), as the RX/TX forwarders:
+        // virtio-net queues label DRIVER_0 and config handling
+        // only republishes net link state.
+        narf_scheduler::spawn_stackful_in_domain(
+            async move {
+                loop {
+                    let _ = narf_interrupts::wait_for_irq(cfg_v).await;
+                    if with_at(idx, |c| c.handle_config_change()).is_none() {
+                        return;
+                    }
                 }
-            }
-        });
+            },
+            DomainId::DRIVER_0,
+        );
     }
 
     // Single TX forwarder per device. Drains the tx_consumer once
@@ -4473,41 +4481,44 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // into a prepared recycler buffer with the required header room.
     // This is an alternate production ingress, not an allocator-per-packet
     // slow path: an empty TX pool is ordinary backpressure.
-    // Stackful: TX forwarder.
-    narf_scheduler::spawn_stackful(async move {
-        while let Ok(frame) = tx_cons.recv().await {
-            let payload = frame.payload();
-            let plen = payload.len();
-            let meta = frame.tx_meta();
-            if plen == 0 || plen > MAX_TX_TSO_FRAME {
-                continue; // bad frame; drop it
-            }
-            let (pair_idx, hdr_len, mut buf) = match with_at(idx, |c| {
-                let pair_idx = c.tx_pair_for_frame(payload);
-                let hdr_len = c.tx_hdr_len();
-                c.tx_buf_acquire_on(pair_idx)
-                    .map(|buf| (pair_idx, hdr_len, buf))
-            })
-            .flatten()
-            {
-                Some(pair) => pair,
-                None => continue, // bounded TX pool empty; upper layers retry
-            };
-            {
-                let slice = buf.as_mut_slice();
-                if slice.len() < hdr_len + plen {
-                    continue;
+    // Stackful: TX forwarder, declared DRIVER_0 (#4011 S4).
+    narf_scheduler::spawn_stackful_in_domain(
+        async move {
+            while let Ok(frame) = tx_cons.recv().await {
+                let payload = frame.payload();
+                let plen = payload.len();
+                let meta = frame.tx_meta();
+                if plen == 0 || plen > MAX_TX_TSO_FRAME {
+                    continue; // bad frame; drop it
                 }
-                slice[hdr_len..hdr_len + plen].copy_from_slice(payload);
+                let (pair_idx, hdr_len, mut buf) = match with_at(idx, |c| {
+                    let pair_idx = c.tx_pair_for_frame(payload);
+                    let hdr_len = c.tx_hdr_len();
+                    c.tx_buf_acquire_on(pair_idx)
+                        .map(|buf| (pair_idx, hdr_len, buf))
+                })
+                .flatten()
+                {
+                    Some(pair) => pair,
+                    None => continue, // bounded TX pool empty; upper layers retry
+                };
+                {
+                    let slice = buf.as_mut_slice();
+                    if slice.len() < hdr_len + plen {
+                        continue;
+                    }
+                    slice[hdr_len..hdr_len + plen].copy_from_slice(payload);
+                }
+                // tx_dma takes ownership of `buf` and keeps it alive until
+                // the device completes; never wait, never drop early.
+                let _ = with_at(idx, |c| {
+                    c.tx_dma_on_with_meta(pair_idx, buf, plen as u32, meta)
+                });
+                // `frame` (and its DmaBuffer) drops at end of scope.
             }
-            // tx_dma takes ownership of `buf` and keeps it alive until
-            // the device completes; never wait, never drop early.
-            let _ = with_at(idx, |c| {
-                c.tx_dma_on_with_meta(pair_idx, buf, plen as u32, meta)
-            });
-            // `frame` (and its DmaBuffer) drops at end of scope.
-        }
-    });
+        },
+        DomainId::DRIVER_0,
+    );
 
     // The primary controller (registered in the legacy `narf_net::iface`
     // registry above, which the TCP stack consumes via `iface::send` /
@@ -4594,11 +4605,17 @@ fn vnet0_send_fn(frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
 /// hand the buffer straight to that queue with no copy; the TX reaper recycles
 /// it back into the same queue-local pool on completion. Replaces the
 /// slice-into-`buf[tx_hdr_len..]` memcpy `vnet0_send_fn` does.
-fn vnet0_send_frame_zc(frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result<(), ()> {
+fn vnet0_send_frame_zc(mut frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result<(), ()> {
     let len = frame.len() as usize;
     if len == 0 || len > MAX_TX_TSO_FRAME {
         return Err(());
     }
+    // The producer may be another device or CPU-only stack storage. Resolve
+    // the target context without retaining the controller lock across mapping.
+    let (dma, headroom) = with_controller(|c| (c.dma.clone(), c.tx_hdr_len())).ok_or(())?;
+    frame
+        .prepare_dma_at(&dma, headroom as u32)
+        .map_err(|_| ())?;
     // `tx_acquire` built this with `tx_hdr_len` bytes of headroom (the
     // value registered with `enable_zero_copy_tx_pools_with_affinity`), so
     // the body follows the header space at the front of `buf`.

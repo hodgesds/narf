@@ -18,6 +18,7 @@ mod mce;
 pub mod percpu;
 pub mod smp;
 pub mod syscall;
+pub mod tcb;
 pub mod trap;
 pub mod user;
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Module platform: the built-in platform's names over `narf-module-rt` and
 //! the KABI (`modules/src/kabi.rs`).
@@ -730,28 +731,61 @@ pub mod future_heap {
 
     /// Construct without polling, then retain the future in pinned heap
     /// storage (the separate frame keeps a parent from reserving it).
+    /// Type-erased so polling is indirect: LLVM cannot inline the
+    /// child's poll state machine into this frame (#4035).
     #[inline(never)]
-    pub fn build<F: Future>(make: impl FnOnce() -> F) -> HeapFuture<F> {
+    pub fn build<'a, F: Future + 'a>(make: impl FnOnce() -> F) -> HeapFuture<'a, F::Output, F> {
         HeapFuture {
-            inner: Box::pin(make()),
+            inner: Erased(Box::pin(make())),
+            _marker: core::marker::PhantomData,
         }
     }
 
-    pub struct HeapFuture<F> {
-        inner: Pin<Box<F>>,
+    /// Type-erased heap future. `F` is retained only as a phantom marker so
+    /// this type is `Send`/`Sync` exactly when the erased future is — the
+    /// same auto traits `Pin<Box<F>>` had before type erasure (#4035) — while
+    /// the future itself lives behind a `dyn` pointer and polls indirectly.
+    pub struct HeapFuture<'a, T, F = ()> {
+        inner: Erased<'a, T>,
+        _marker: core::marker::PhantomData<F>,
     }
 
-    impl<F> core::fmt::Debug for HeapFuture<F> {
+    struct Erased<'a, T>(Pin<Box<dyn Future<Output = T> + 'a>>);
+
+    // SAFETY: `Erased` is private and reachable only through `HeapFuture`,
+    // whose `PhantomData<F>` gates `Send`/`Sync` on the erased future `F`
+    // itself, so moving/sharing a `HeapFuture` moves/shares `F` only when
+    // `F: Send`/`F: Sync` allows it. Polling needs `&mut HeapFuture` and
+    // dropping needs ownership, so `&HeapFuture` cannot touch the future.
+    unsafe impl<T> Send for Erased<'_, T> {}
+    // SAFETY: as for `Send`.
+    unsafe impl<T> Sync for Erased<'_, T> {}
+    // The erased future is heap-pinned behind the box, so moving a
+    // `HeapFuture` never moves it, whatever `F`'s own `Unpin` is.
+    impl<T, F> Unpin for HeapFuture<'_, T, F> {}
+
+    impl<T, F> HeapFuture<'_, T, F> {
+        /// Pin-projection for manual polling, as `Pin::as_mut` was used on
+        /// the `pin!`ed futures this type replaces.
+        pub fn as_mut(&mut self) -> Pin<&mut Self> {
+            Pin::new(self)
+        }
+    }
+
+    impl<T, F> core::fmt::Debug for HeapFuture<'_, T, F> {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.debug_struct("HeapFuture").finish_non_exhaustive()
         }
     }
 
-    impl<F: Future> Future for HeapFuture<F> {
-        type Output = F::Output;
+    impl<T, F> Future for HeapFuture<'_, T, F> {
+        type Output = T;
+
+        // Keep reconstruction/control polling separate under fat LTO too.
+        // This indirection is used only outside packet/IRQ fast paths.
         #[inline(never)]
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            self.get_mut().inner.as_mut().poll(cx)
+            self.get_mut().inner.0.as_mut().poll(cx)
         }
     }
 }
@@ -800,6 +834,42 @@ pub mod io {
         OutOfMemory,
     }
 
+    #[derive(Clone, Debug)]
+    pub struct DmaDevice {
+        token: u64,
+    }
+    impl DmaDevice {
+        pub const fn coherent() -> Self {
+            Self { token: 0 }
+        }
+        pub const fn for_token(token: u64) -> Self {
+            Self { token }
+        }
+        pub fn alloc_coherent(&self, len: usize, _domain: DomainId) -> Result<DmaBuffer, IoError> {
+            if self.token == 0 {
+                return Err(IoError::OutOfMemory);
+            }
+            let (mut cpu, mut bus, mut got) = (0, 0, 0);
+            // SAFETY: mutable local outputs; the kernel checks the retained
+            // device token and bounds the mapped allocation to the mask.
+            let handle = unsafe {
+                ffi::narf_dma_alloc_mapped(self.token, len, 32, &mut cpu, &mut bus, &mut got)
+            };
+            if handle == 0 || cpu == 0 || got < len {
+                return Err(IoError::OutOfMemory);
+            }
+            Ok(DmaBuffer {
+                cpu,
+                bus,
+                len,
+                origin: Origin::Scoped {
+                    dev: self.token,
+                    handle,
+                },
+            })
+        }
+    }
+
     /// Device-visible address.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct DmaAddr(u64);
@@ -843,6 +913,7 @@ pub mod io {
     enum Origin {
         Pooled { pool: usize, class: usize },
         Direct { handle: u64 },
+        Scoped { dev: u64, handle: u64 },
     }
 
     /// A coherent buffer: `len` bytes at `cpu` (CPU) / `bus` (device).
@@ -928,6 +999,11 @@ pub mod io {
         })
     }
 
+    /// The module bridge copies initialized CPU bytes, never this IOVA.
+    pub fn alloc_staging(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+        alloc_coherent(len, domain)
+    }
+
     /// `narf_io::alloc_coherent`: no address limit.
     pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
         alloc_coherent_masked(len, domain, u64::MAX)
@@ -978,6 +1054,9 @@ pub mod io {
                     cpu: self.cpu,
                     bus: self.bus,
                 }),
+                Origin::Scoped { dev, handle } => {
+                    let _ = unsafe { ffi::narf_dma_free(dev, handle) };
+                }
                 Origin::Direct { handle } => {
                     // SAFETY: our own allocation, freed exactly once, here.
                     let _ = unsafe { ffi::narf_dma_free(device(), handle) };

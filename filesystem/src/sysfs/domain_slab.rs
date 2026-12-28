@@ -12,7 +12,8 @@
 //!     An allocation that would cross the cap is refused there; for a
 //!     driver (domains 9 to 13) it then comes from the shared heap and is
 //!     counted in `shared_fallbacks`. Lowering the cap below current usage evicts
-//!     nothing live.
+//!     nothing live. The caps of domains 0 and 8 (FRAME and USERSPACE_K, which
+//!     system calls run as) have no effect: both allocate from the shared heap.
 //!   * `watermark_bytes` (0644, root-writable) — soft threshold; crossing
 //!     it flags the domain for background reclaim of its empty pages.
 //!     `0` disables. Must not exceed a nonzero `limit_bytes` (EINVAL).
@@ -20,8 +21,8 @@
 //!     `live_objects`, `pages`, `empty_pages`, `allocs`, `frees`,
 //!     `cross_domain_frees`, `deferred_queued`, `deferred_drained`,
 //!     `deferred_overflow`, `deferred_leaked_bytes`,
-//!     `deferred_pending`, `quota_rejects`, `shared_fallbacks`,
-//!     `reclaim_pages`,
+//!     `deferred_pending`, `quota_rejects`, `quarantine_fallbacks`,
+//!     `quarantine_bytes`, `protected`, `reclaim_pages`,
 //!     `large_live` (0444) — accounting snapshot.
 //!   * `reclaim` (0200, root write-only) — write `1` to return the
 //!     domain's empty slab pages to the buddy now.
@@ -223,8 +224,18 @@ pub(super) fn populate(mm: &Arc<Kobject>) {
         );
         kobject_add_attr(
             &sub,
-            "shared_fallbacks",
-            stat(domain, |s| format!("{}\n", s.shared_fallbacks)),
+            "quarantine_fallbacks",
+            stat(domain, |s| format!("{}\n", s.quarantine_fallbacks)),
+        );
+        kobject_add_attr(
+            &sub,
+            "quarantine_bytes",
+            stat(domain, |s| format!("{}\n", s.quarantine_bytes)),
+        );
+        kobject_add_attr(
+            &sub,
+            "protected",
+            stat(domain, |s| format!("{}\n", u32::from(s.protected))),
         );
         kobject_add_attr(
             &sub,
@@ -264,7 +275,9 @@ fn smoke_sysfs_domain_slab_attrs() -> narf_kernel_test::TestResult {
         "pages",
         "empty_pages",
         "quota_rejects",
-        "shared_fallbacks",
+        "quarantine_fallbacks",
+        "quarantine_bytes",
+        "protected",
         "cross_domain_frees",
         "deferred_queued",
         "deferred_drained",

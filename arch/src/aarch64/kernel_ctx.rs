@@ -96,7 +96,12 @@ impl KernelContext {
     }
 
     /// Seed a fresh task. `arg` is carried in x19 to the trampoline.
-    pub fn fresh(stack_top: u64, entry: u64, arg: u64) -> Self {
+    /// `stack_domain` is accepted for signature parity with x86_64:
+    /// domain stacks refuse on aarch64 (an MTE-tagged SP across the
+    /// switch does not exist), so a fresh stack here is always
+    /// untagged and there is no key to seed rights for.
+    pub fn fresh(stack_top: u64, entry: u64, arg: u64, stack_domain: Option<u8>) -> Self {
+        let _ = stack_domain;
         Self {
             x19: arg,
             sp: stack_top & !0xF,
@@ -290,7 +295,7 @@ fn smoke_aarch64_kernel_switch_preserves_d8_d15() -> TestResult {
     };
     let top = stack.0.as_mut_ptr_range().end as u64;
     let arg = core::ptr::addr_of_mut!(pair) as u64;
-    pair.task = KernelContext::fresh(top, d8_d15_switch_task as usize as u64, arg);
+    pair.task = KernelContext::fresh(top, d8_d15_switch_task as usize as u64, arg, None);
     // DAIF.{D,A,I,F} set: the task runs with interrupts masked, so nothing
     // lands on its small stack.
     pair.task.daif = 0x3c0;

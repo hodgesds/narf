@@ -41,6 +41,10 @@
 //! module takes it. Linux makes the same argument for `htab`'s
 //! `raw_spin_lock`.
 //!
+//! A perf event program runs in the NMI that a counter raises on x86, whose CPU
+//! may hold the very lock that the program wants. There a lock is only tried
+//! ([`crate::nmi`]), and the operation fails with `EDEADLK` if it is not free.
+//!
 //! What this does *not* buy is per-CPU lock scalability. Linux's per-CPU maps
 //! are lock-free because each CPU addresses its own allocation; here the
 //! per-CPU kinds give per-CPU *value semantics* — each CPU aggregates into its
@@ -48,13 +52,11 @@
 //! CPUs — while still serialising on one lock. Splitting the lock per CPU is a
 //! later change; it is deliberately not claimed here.
 //!
-//! An NMI-context program would deadlock on a lock its own CPU holds. NARF's
-//! probe sites are not NMI, and the kfunc set is closed and audited (§4.7), so
-//! there is no such caller to protect against today.
+//! Two kinds are not of this module's making and take no lock at all when a
+//! program uses them: [`crate::perf_array`] and [`crate::stackmap`].
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -123,6 +125,13 @@ pub enum MapKind {
     /// Hash of TCP sockets (`BPF_MAP_TYPE_SOCKHASH`), as
     /// [`MapKind::SockMap`] with an arbitrary key.
     SockHash = 18,
+    /// Dense `u32`-keyed array of perf events
+    /// (`BPF_MAP_TYPE_PERF_EVENT_ARRAY`), each written by
+    /// `BPF_MAP_UPDATE_ELEM` from an event's fd: [`crate::perf_array`].
+    PerfEventArray = 4,
+    /// Call stacks by a hash of their addresses (`BPF_MAP_TYPE_STACK_TRACE`):
+    /// [`crate::stackmap`].
+    StackTrace = 7,
 }
 
 impl MapKind {
@@ -132,6 +141,8 @@ impl MapKind {
         match v {
             1 => Some(MapKind::Hash),
             2 => Some(MapKind::Array),
+            4 => Some(MapKind::PerfEventArray),
+            7 => Some(MapKind::StackTrace),
             5 => Some(MapKind::PerCpuHash),
             6 => Some(MapKind::PerCpuArray),
             14 => Some(MapKind::DevMap),
@@ -268,6 +279,12 @@ pub enum MapError {
     /// The requested operation has no honest implementation for this map
     /// kind. `EOPNOTSUPP`.
     Unsupported,
+    /// The operation is not one of this map kind, where Linux answers with its
+    /// internal `ENOTSUPP`.
+    NotSupported,
+    /// The map's lock is taken, maybe by the code that the program interrupted
+    /// ([`crate::nmi`]). `EDEADLK`.
+    Deadlock,
     /// The `Cap<BpfMapCap, Grant>` was revoked. `EPERM`.
     AuthorityRevoked,
 }
@@ -293,6 +310,8 @@ impl MapError {
             MapError::NoMemory => 12,        // ENOMEM
             MapError::TooBig => 7,           // E2BIG
             MapError::Unsupported => 95,     // EOPNOTSUPP
+            MapError::NotSupported => 524,   // ENOTSUPP
+            MapError::Deadlock => 35,        // EDEADLK
         }
     }
 }
@@ -417,24 +436,23 @@ const fn stride_for(value_size: u32) -> usize {
     ((value_size as usize) + 7) & !7
 }
 
-/// A fallible zeroed allocation.
-///
-/// `vec![0; n]` aborts through `handle_alloc_error` when the heap cannot
-/// satisfy it, which for a userspace-sized request is a kernel panic driven by
-/// a syscall argument. `try_reserve_exact` turns it into an errno.
-fn try_zeroed(n: usize) -> Result<Vec<u8>, MapError> {
-    let mut v: Vec<u8> = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| MapError::NoMemory)?;
-    // Cannot reallocate: capacity is already at least `n`.
-    v.resize(n, 0);
-    Ok(v)
+/// Zeroed BPF-keyed storage (see [`crate::storage`]): map bytes live
+/// in the BPF domain's window, not the general heap, and every
+/// accessor copies through the storage scope. Fallible, so a
+/// userspace-sized request is an errno, not a panic.
+fn try_zeroed(n: usize) -> Result<crate::storage::KeyedVec<u8>, MapError> {
+    crate::storage::KeyedVec::zeroed(n)
 }
 
-fn try_filled_u32(n: usize, fill: u32) -> Result<Vec<u32>, MapError> {
-    let mut v: Vec<u32> = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| MapError::NoMemory)?;
-    v.resize(n, fill);
-    Ok(v)
+/// A map's storage, locked.
+fn locked<T>(
+    storage: &IrqSafeSpinLock<T>,
+) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'_, T>, MapError> {
+    crate::nmi::lock(storage).ok_or(MapError::Deadlock)
+}
+
+fn try_filled_u32(n: usize, fill: u32) -> Result<crate::storage::KeyedVec<u32>, MapError> {
+    crate::storage::KeyedVec::from_fn(n, |_| fill)
 }
 
 /// How many CPUs a per-CPU map replicates across.
@@ -505,9 +523,15 @@ fn check_ringbuf_attr(attr: MapAttr) -> Result<(), MapError> {
     Ok(())
 }
 
-fn check_attr(attr: MapAttr) -> Result<(), MapError> {
+fn check_attr(attr: MapAttr, flags: u32) -> Result<(), MapError> {
     if attr.kind == MapKind::RingBuf {
         return check_ringbuf_attr(attr);
+    }
+    if attr.kind == MapKind::PerfEventArray {
+        return crate::perf_array::PerfEventArray::check_attr(attr);
+    }
+    if attr.kind == MapKind::StackTrace {
+        return crate::stackmap::StackMap::check_attr(attr, flags & BPF_F_STACK_BUILD_ID != 0);
     }
     if attr.kind.is_sockmap() {
         return crate::sockmap::SockMap::check_attr(attr);
@@ -573,7 +597,7 @@ pub struct ArrayMap {
     stride: usize,
     cpus: usize,
     /// `max_entries * cpus * stride` bytes, all live from creation.
-    slots: IrqSafeSpinLock<Vec<u8>>,
+    slots: IrqSafeSpinLock<crate::storage::KeyedVec<u8>>,
 }
 
 impl ArrayMap {
@@ -585,7 +609,7 @@ impl ArrayMap {
     /// one past [`MAX_MAP_BYTES`], [`MapError::NoMemory`] if the heap cannot
     /// satisfy it.
     pub fn new(attr: MapAttr) -> Result<Self, MapError> {
-        check_attr(attr)?;
+        check_attr(attr, 0)?;
         let stride = stride_for(attr.value_size);
         let cpus = cpu_width(attr.kind);
         let bytes = stride
@@ -651,7 +675,8 @@ impl BpfMapOps for ArrayMap {
         // request: Linux's `array_map_lookup_elem` returns NULL and the
         // syscall turns that into `ENOENT`. Only `update` reports `E2BIG`.
         let index = self.index(key)?.ok_or(MapError::NotFound)?;
-        let g = self.slots.lock();
+        let _storage = crate::storage::enter_storage();
+        let g = locked(&self.slots)?;
         if self.attr.kind.is_per_cpu() {
             for cpu in 0..self.cpus {
                 let r = self.slot_range(index, cpu);
@@ -679,7 +704,8 @@ impl BpfMapOps for ArrayMap {
         if flags == BPF_NOEXIST {
             return Err(MapError::Exists);
         }
-        let mut g = self.slots.lock();
+        let _storage = crate::storage::enter_storage();
+        let mut g = locked(&self.slots)?;
         if self.attr.kind.is_per_cpu() {
             for cpu in 0..self.cpus {
                 let r = self.slot_range(index, cpu);
@@ -731,7 +757,8 @@ impl BpfMapOps for ArrayMap {
             return Err(MapError::Invalid);
         }
         let index = self.index(key)?.ok_or(MapError::NotFound)?;
-        let g = self.slots.lock();
+        let _storage = crate::storage::enter_storage();
+        let g = locked(&self.slots)?;
         let cpu = self.local_cpu()?;
         out.copy_from_slice(&g[self.slot_range(index, cpu)]);
         Ok(())
@@ -746,7 +773,8 @@ impl BpfMapOps for ArrayMap {
         if flags == BPF_NOEXIST {
             return Err(MapError::Exists);
         }
-        let mut g = self.slots.lock();
+        let _storage = crate::storage::enter_storage();
+        let mut g = locked(&self.slots)?;
         let cpu = self.local_cpu()?;
         let r = self.slot_range(index, cpu);
         g[r].copy_from_slice(value);
@@ -768,17 +796,17 @@ const NIL: u32 = u32::MAX;
 #[derive(Debug)]
 struct HashStore {
     /// Head node index per bucket, or [`NIL`].
-    buckets: Vec<u32>,
+    buckets: crate::storage::KeyedVec<u32>,
     /// Next node in this node's bucket chain, or next free node.
-    link: Vec<u32>,
+    link: crate::storage::KeyedVec<u32>,
     /// `max_entries * key_size`.
-    keys: Vec<u8>,
+    keys: crate::storage::KeyedVec<u8>,
     /// `max_entries * cpus * stride`.
-    values: Vec<u8>,
+    values: crate::storage::KeyedVec<u8>,
     /// Whether node `i` holds a live entry. Needed separately from the free
     /// list because iteration walks the node array in index order and has to
     /// distinguish a live node from a free one in O(1).
-    live: Vec<bool>,
+    live: crate::storage::KeyedVec<bool>,
     /// Head of the free list, or [`NIL`] when the table is full.
     free: u32,
     /// Live entries.
@@ -824,7 +852,7 @@ impl HashMap {
     ///
     /// As [`ArrayMap::new`].
     pub fn new(attr: MapAttr) -> Result<Self, MapError> {
-        check_attr(attr)?;
+        check_attr(attr, 0)?;
         let stride = stride_for(attr.value_size);
         let cpus = cpu_width(attr.kind);
         let n = attr.max_entries as usize;
@@ -843,13 +871,9 @@ impl HashMap {
         // The free list is the whole node array, threaded in index order so
         // that a fresh map hands out node 0 first and iteration order matches
         // insertion order until the first delete.
-        let mut link = try_filled_u32(n, NIL)?;
-        for (i, l) in link.iter_mut().enumerate() {
-            *l = if i + 1 < n { i as u32 + 1 } else { NIL };
-        }
-        let mut live: Vec<bool> = Vec::new();
-        live.try_reserve_exact(n).map_err(|_| MapError::NoMemory)?;
-        live.resize(n, false);
+        let link =
+            crate::storage::KeyedVec::from_fn(n, |i| if i + 1 < n { i as u32 + 1 } else { NIL })?;
+        let live = crate::storage::KeyedVec::<bool>::zeroed(n)?;
 
         Ok(Self {
             attr,
@@ -1008,7 +1032,8 @@ impl BpfMapOps for HashMap {
         if out.len() != self.syscall_value_bytes() {
             return Err(MapError::Invalid);
         }
-        let st = self.store.lock();
+        let _storage = crate::storage::enter_storage();
+        let st = locked(&self.store)?;
         let node = self.find(&st, key).ok_or(MapError::NotFound)?;
         if self.attr.kind.is_per_cpu() {
             for cpu in 0..self.cpus {
@@ -1028,7 +1053,8 @@ impl BpfMapOps for HashMap {
         if value.len() != self.syscall_value_bytes() {
             return Err(MapError::Invalid);
         }
-        let mut st = self.store.lock();
+        let _storage = crate::storage::enter_storage();
+        let mut st = locked(&self.store)?;
         let node = self.resolve_update(&mut st, key, flags)?;
         if self.attr.kind.is_per_cpu() {
             for cpu in 0..self.cpus {
@@ -1045,7 +1071,8 @@ impl BpfMapOps for HashMap {
 
     fn delete(&self, key: &[u8]) -> Result<(), MapError> {
         self.check_key(key)?;
-        let mut st = self.store.lock();
+        let _storage = crate::storage::enter_storage();
+        let mut st = locked(&self.store)?;
         let node = self.find(&st, key).ok_or(MapError::NotFound)?;
         self.unlink_node(&mut st, key, node);
         Ok(())
@@ -1056,7 +1083,8 @@ impl BpfMapOps for HashMap {
         if out.len() != self.syscall_value_bytes() {
             return Err(MapError::Invalid);
         }
-        let mut st = self.store.lock();
+        let _storage = crate::storage::enter_storage();
+        let mut st = locked(&self.store)?;
         let node = self.find(&st, key).ok_or(MapError::NotFound)?;
         if self.attr.kind.is_per_cpu() {
             for cpu in 0..self.cpus {
@@ -1078,7 +1106,8 @@ impl BpfMapOps for HashMap {
         if let Some(k) = key {
             self.check_key(k)?;
         }
-        let st = self.store.lock();
+        let _storage = crate::storage::enter_storage();
+        let st = locked(&self.store)?;
         // Iteration walks the node array in index order.
         //
         // LINUX-GAP: Linux walks bucket by bucket
@@ -1107,7 +1136,8 @@ impl BpfMapOps for HashMap {
         if out.len() != self.attr.value_size as usize {
             return Err(MapError::Invalid);
         }
-        let st = self.store.lock();
+        let _storage = crate::storage::enter_storage();
+        let st = locked(&self.store)?;
         let cpu = self.local_cpu()?;
         let node = self.find(&st, key).ok_or(MapError::NotFound)?;
         out.copy_from_slice(&st.values[self.value_range(node, cpu)]);
@@ -1120,7 +1150,8 @@ impl BpfMapOps for HashMap {
         if value.len() != self.attr.value_size as usize {
             return Err(MapError::Invalid);
         }
-        let mut st = self.store.lock();
+        let _storage = crate::storage::enter_storage();
+        let mut st = locked(&self.store)?;
         let cpu = self.local_cpu()?;
         let node = self.resolve_update(&mut st, key, flags)?;
         let r = self.value_range(node, cpu);
@@ -1253,7 +1284,14 @@ enum MapImpl {
     /// An `Arc` so each socket's psock can reach back to the map that holds
     /// it (`narf_net::skmsg::PsockMap`) through a `Weak`.
     Sock(Arc<crate::sockmap::SockMap>),
+    Perf(crate::perf_array::PerfEventArray),
+    Stack(crate::stackmap::StackMap),
 }
+
+/// `BPF_F_STACK_BUILD_ID`: "store build_id+offset instead of ip".
+pub const BPF_F_STACK_BUILD_ID: u32 = 1 << 5;
+/// `BPF_F_PRESERVE_ELEMS`: "Share perf_event among processes".
+pub const BPF_F_PRESERVE_ELEMS: u32 = 1 << 11;
 
 impl BpfMap {
     /// Create a map.
@@ -1270,8 +1308,24 @@ impl BpfMap {
         attr: MapAttr,
         name: alloc::string::String,
     ) -> Result<Arc<Self>, MapError> {
+        Self::create_with_flags(cap, attr, 0, name)
+    }
+
+    /// [`Self::create`] with the `map_flags` that change what the map does:
+    /// [`BPF_F_PRESERVE_ELEMS`] and [`BPF_F_STACK_BUILD_ID`], each only for the
+    /// kind that knows it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`].
+    pub fn create_with_flags(
+        cap: &Cap<BpfMapCap, Grant>,
+        attr: MapAttr,
+        flags: u32,
+        name: alloc::string::String,
+    ) -> Result<Arc<Self>, MapError> {
         cap.check_live()?;
-        check_attr(attr)?;
+        check_attr(attr, flags)?;
         // Charged before the allocation commits, so a task cannot pin
         // unbounded kernel memory behind an fd it owns: refused when a level
         // is over `memory.max`, exactly as a user page is.
@@ -1288,6 +1342,14 @@ impl BpfMap {
             MapKind::RingBuf => crate::ringbuf::RingBuf::new(attr).map(MapImpl::RingBuf),
             MapKind::SockMap | MapKind::SockHash => {
                 crate::sockmap::SockMap::new(attr).map(MapImpl::Sock)
+            }
+            MapKind::PerfEventArray => {
+                crate::perf_array::PerfEventArray::new(attr, flags & BPF_F_PRESERVE_ELEMS != 0)
+                    .map(MapImpl::Perf)
+            }
+            MapKind::StackTrace => {
+                crate::stackmap::StackMap::new(attr, flags & BPF_F_STACK_BUILD_ID != 0)
+                    .map(MapImpl::Stack)
             }
         };
         let ops = built?;
@@ -1324,6 +1386,35 @@ impl BpfMap {
             MapImpl::Dev(d) => &**d,
             MapImpl::RingBuf(r) => r,
             MapImpl::Sock(s) => &**s,
+            MapImpl::Perf(events) => events,
+            MapImpl::Stack(stacks) => stacks,
+        }
+    }
+
+    /// The perf event array behind this map, or `None` for another kind.
+    #[must_use]
+    pub fn perf_events(&self) -> Option<&crate::perf_array::PerfEventArray> {
+        match &self.ops {
+            MapImpl::Perf(events) => Some(events),
+            _ => None,
+        }
+    }
+
+    /// The stack map behind this map, or `None` for another kind.
+    pub(crate) fn stacks(&self) -> Option<&crate::stackmap::StackMap> {
+        match &self.ops {
+            MapImpl::Stack(stacks) => Some(stacks),
+            _ => None,
+        }
+    }
+
+    /// The flags that [`Self::create_with_flags`] made the map with.
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        match &self.ops {
+            MapImpl::Perf(events) if events.preserves() => BPF_F_PRESERVE_ELEMS,
+            MapImpl::Stack(stacks) if stacks.has_build_ids() => BPF_F_STACK_BUILD_ID,
+            _ => 0,
         }
     }
 
@@ -1599,6 +1690,12 @@ fn footprint_bytes(attr: MapAttr) -> u64 {
     if attr.kind.is_sockmap() {
         return crate::sockmap::SockMap::footprint(attr);
     }
+    if attr.kind == MapKind::PerfEventArray {
+        return crate::perf_array::PerfEventArray::footprint(attr);
+    }
+    if attr.kind == MapKind::StackTrace {
+        return crate::stackmap::StackMap::footprint(attr);
+    }
     if attr.kind == MapKind::RingBuf {
         // `ringbuf_map_mem_usage`: the data area and the two control pages.
         return u64::from(attr.max_entries) + 2 * narf_memory::frame::PAGE_SIZE;
@@ -1659,7 +1756,11 @@ impl MapAccess {
 pub struct MapFile {
     map: Arc<BpfMap>,
     access: MapAccess,
+    token: u64,
 }
+
+/// The next [`MapFile::token`].
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 impl MapFile {
     /// Wrap a map in a read-write file description.
@@ -1672,7 +1773,18 @@ impl MapFile {
     #[must_use]
     pub fn with_access(map: Arc<BpfMap>, access: MapAccess) -> Self {
         map.uref_get();
-        Self { map, access }
+        Self {
+            map,
+            access,
+            token: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// What tells this file from all others, ever: the elements of a perf event
+    /// array that were set through it go with it.
+    #[must_use]
+    pub const fn token(&self) -> u64 {
+        self.token
     }
 
     /// The map behind this fd.
@@ -1689,9 +1801,12 @@ impl MapFile {
 }
 
 impl Drop for MapFile {
-    /// One file description fewer: a user reference gone
-    /// ([`BpfMap::uref_put`]).
+    /// One file description fewer (`bpf_map_release`): what it set in a perf
+    /// event array goes, and a user reference is gone ([`BpfMap::uref_put`]).
     fn drop(&mut self) {
+        if let Some(events) = self.map.perf_events() {
+            events.release(self.token);
+        }
         self.map.uref_put();
     }
 }
@@ -1857,7 +1972,7 @@ fn kfunc_err(e: MapError) -> i64 {
 /// pointer argument, and the reason `crate::provisional` refuses map forms
 /// outright. The pointee is kept alive by the `Arc` the program holds for its
 /// whole life (`BpfProg::maps`), so the borrow cannot outlive it.
-unsafe fn map_of(handle: &crate::types::Trusted<BpfMap>) -> &BpfMap {
+pub(crate) unsafe fn map_of(handle: &crate::types::Trusted<BpfMap>) -> &BpfMap {
     // SAFETY: forwarded from this function's own contract.
     unsafe { &*handle.as_ptr() }
 }
@@ -1942,11 +2057,20 @@ crate::kfunc! {
     /// Remove `key`.
     ///
     /// Returns `0`, `-ENOENT` if absent, or `-EINVAL` for an array kind, which
-    /// has no removable slots.
+    /// has no removable slots, and for a map that keeps this from programs
+    /// (`check_map_func_compatibility`): a perf event array and a stack map from
+    /// all, and a socket map from those for tracing (`may_update_sockmap`). What
+    /// goes with an element of these may not go where a program runs.
     #[context(Atomic)]
     pub fn narf_map_delete(map: crate::types::Trusted<BpfMap>, key: u64) -> i64 {
         // SAFETY: see `map_of`.
         let map = unsafe { map_of(&map) };
+        let kind = map.attr().kind;
+        if matches!(kind, MapKind::PerfEventArray | MapKind::StackTrace)
+            || (kind.is_sockmap() && crate::perf::traces_here())
+        {
+            return kfunc_err(MapError::Invalid);
+        }
         let mut kbuf = [0u8; KFUNC_MAX_KEY_SIZE as usize];
         let Some(n) = scalar_key(map, key, &mut kbuf) else {
             return kfunc_err(MapError::Invalid);

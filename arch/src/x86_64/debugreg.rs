@@ -68,6 +68,13 @@ pub struct PerfBreakpoint {
     pub mask: u64,
 }
 
+impl PerfBreakpoint {
+    /// The first byte that is watched: `attr.bp_addr`.
+    pub fn first_byte(self) -> u64 {
+        self.addr
+    }
+}
+
 /// See [`WANTED`].
 #[derive(Debug)]
 struct Wanted {

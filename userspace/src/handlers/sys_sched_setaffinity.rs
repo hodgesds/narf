@@ -64,8 +64,7 @@ pub(crate) fn sys_sched_setaffinity(ctx: &mut dyn TrapContext) {
     // `check_same_owner(p)`, else CAP_SYS_NICE in the TARGET's user
     // namespace. Without the capability arm a privileged caller could not
     // pin another user's task at all.
-    if task != caller && !sched_check_same_owner(task) && !capable_over_task(task, CAP_SYS_NICE)
-    {
+    if task != caller && !sched_check_same_owner(task) && !capable_over_task(task, CAP_SYS_NICE) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }

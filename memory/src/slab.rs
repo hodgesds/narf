@@ -41,6 +41,7 @@
 
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
+use core::num::NonZeroU64;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -99,7 +100,70 @@ fn class_for(size: usize) -> Option<usize> {
 
 #[repr(C)]
 struct FreeBlock {
-    next: Option<NonNull<FreeBlock>>,
+    /// Next central-list entry as a plain nonzero integer address,
+    /// never a pointer: a scribbled link is just a bad integer until
+    /// `reconstruct_entry` validates it, so corrupt linkage cannot
+    /// manufacture provenance. `None` terminates the chain.
+    next: Option<NonZeroU64>,
+}
+
+/// Is `addr` a plausible block address for size class `c`? Blocks
+/// are carved at `class_size(c)` offsets within a page, so a genuine
+/// block is class-aligned (which also implies a legal in-page block
+/// offset). Rejects null, misaligned, and mid-block addresses
+/// without dereferencing anything. Class sizes are powers of two
+/// dividing the page, so the test is a mask — no division.
+#[inline]
+fn entry_valid(addr: u64, c: usize) -> bool {
+    let mask = class_size(c) as u64 - 1;
+    addr != 0 && addr & mask == 0
+}
+
+/// A live block as a central/magazine entry, or `None` if its
+/// address fails class validation.
+#[inline]
+fn block_entry(blk: NonNull<FreeBlock>, c: usize) -> Option<NonZeroU64> {
+    if entry_valid(blk.as_ptr() as u64, c) {
+        NonZeroU64::new(blk.as_ptr() as u64)
+    } else {
+        None
+    }
+}
+
+/// The one place a stored entry becomes a pointer again: validate,
+/// then reconstruct. Invalid entries yield `None` and are discarded
+/// (leaked, never handed out) by callers.
+#[inline]
+fn reconstruct_entry(entry: NonZeroU64, c: usize) -> Option<NonNull<FreeBlock>> {
+    if !entry_valid(entry.get(), c) {
+        return None;
+    }
+    // SAFETY: the entry was validated nonzero and class-aligned
+    // above, and entries are only ever written from a live free
+    // block of this class; ownership transfers to the caller.
+    Some(unsafe { NonNull::new_unchecked(entry.get() as usize as *mut FreeBlock) })
+}
+
+/// Read a free block's central-list link.
+///
+/// # Safety
+/// `blk` must be a validated free block with exclusive access under
+/// the owning class lock.
+#[inline]
+unsafe fn read_next(blk: NonNull<FreeBlock>) -> Option<NonZeroU64> {
+    // SAFETY: caller contract — validated block, exclusive access.
+    unsafe { blk.as_ref().next }
+}
+
+/// Write a free block's central-list link.
+///
+/// # Safety
+/// `blk` must be a validated free block with exclusive access under
+/// the owning class lock.
+#[inline]
+unsafe fn write_next(mut blk: NonNull<FreeBlock>, next: Option<NonZeroU64>) {
+    // SAFETY: caller contract — validated block, exclusive access.
+    unsafe { blk.as_mut().next = next };
 }
 
 // ── Free-block canary ───────────────────────────────────────────────
@@ -214,6 +278,24 @@ unsafe fn canary_word(blk: NonNull<FreeBlock>) -> *mut u64 {
     unsafe { blk.as_ptr().cast::<u64>().add(1) }
 }
 
+/// Total legacy-chain links one double-free confirmation may walk
+/// under the class lock. Sized well past any healthy central list
+/// a single class accumulates between shrinks, far below the
+/// million-step walk it replaces.
+const DOUBLE_FREE_SCAN_CAP: usize = 65_536;
+
+static DOUBLE_FREE_SCAN_TRUNCATIONS: AtomicU64 = AtomicU64::new(0);
+
+fn note_double_free_scan_truncated() {
+    DOUBLE_FREE_SCAN_TRUNCATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Double-free confirmations cut short by [`DOUBLE_FREE_SCAN_CAP`]
+/// (published in `/proc/vmstat`).
+pub fn double_free_scan_truncations() -> u64 {
+    DOUBLE_FREE_SCAN_TRUNCATIONS.load(Ordering::Relaxed)
+}
+
 /// Is `blk` actually reachable from one of this class's free
 /// structures — its per-CPU magazines or the central free list?
 ///
@@ -246,7 +328,7 @@ unsafe fn double_free_confirmed(
         for si in 0..MAG_SIZE {
             // SAFETY: fixed-size array read inside the cell.
             let slot = unsafe { core::ptr::addr_of!((*inner).stack[si]).read_volatile() };
-            if slot.is_some_and(|b| core::ptr::eq(b.as_ptr(), target)) {
+            if slot.is_some_and(|addr| addr.get() == target as u64) {
                 return true;
             }
         }
@@ -257,28 +339,50 @@ unsafe fn double_free_confirmed(
         if unsafe { g.frames.contains(blk) } {
             return true;
         }
+        // Bounded twice over: by each chain's recorded length (+1
+        // slack; a corrupt or cyclic chain terminates, and an entry
+        // failing validation stops the walk rather than being
+        // dereferenced), and by a total budget across both chains —
+        // the pending chain previously had no cap at all and a cycle
+        // there hung the free path under the lock. A double free
+        // deeper than the budget goes unconfirmed and the free
+        // proceeds, exactly as on the IRQ path above; the truncation
+        // is counted (`double_free_scan_truncations`, /proc/vmstat)
+        // so the blind spot is measured, not silent.
+        let mut budget = DOUBLE_FREE_SCAN_CAP;
         let mut cur = g.head;
-        let mut steps = 0usize;
-        while let Some(b) = cur {
-            if core::ptr::eq(b.as_ptr(), target) {
+        for _ in 0..=g.len {
+            let Some(entry) = cur else { break };
+            if entry.get() == target as u64 {
                 return true;
             }
-            if steps > 1_000_000 {
-                break; // corrupted/cyclic list — the walk must terminate
+            if budget == 0 {
+                note_double_free_scan_truncated();
+                return false;
             }
-            // SAFETY: central-list blocks are owned by this slab; we
-            // hold the head lock.
-            cur = unsafe { b.as_ref().next };
-            steps += 1;
+            budget -= 1;
+            let Some(b) = reconstruct_entry(entry, class_idx) else {
+                break;
+            };
+            // SAFETY: validated central-list block; we hold the head lock.
+            cur = unsafe { read_next(b) };
         }
         let mut cur = g.scan.pending_head;
-        while let Some(b) = cur {
-            if core::ptr::eq(b.as_ptr(), target) {
+        for _ in 0..=g.scan.pending_count {
+            let Some(entry) = cur else { break };
+            if entry.get() == target as u64 {
                 return true;
             }
-            // SAFETY: pending nodes are an exclusive free-block chain guarded
-            // by this same class lock.
-            cur = unsafe { b.as_ref().next };
+            if budget == 0 {
+                note_double_free_scan_truncated();
+                return false;
+            }
+            budget -= 1;
+            let Some(b) = reconstruct_entry(entry, class_idx) else {
+                break;
+            };
+            // SAFETY: validated pending node under this same class lock.
+            cur = unsafe { read_next(b) };
         }
     }
     false
@@ -610,9 +714,116 @@ struct Magazine {
     available: AtomicUsize,
 }
 
+/// Per-CPU magazine stack of free-block addresses.
+///
+/// Entries are plain nonzero integers, not `NonNull<FreeBlock>`: the
+/// magazine itself carries no pointer provenance, and every push/pop
+/// goes through the bounds-checked accessors below. A block address
+/// is only turned back into a pointer at pop time, after validation
+/// (nonzero by construction, class-size aligned, and at a legal
+/// block offset within its page). An entry that fails validation —
+/// corruption, a scribbled `top`, a misaligned free — is rejected:
+/// pushes return `false` (caller spills/defers) and pops discard the
+/// entry, leaking that block rather than ever handing it out. The
+/// remaining unsafe is outside this type: per-CPU `UnsafeCell`
+/// access, the one guarded pointer reconstruction in `pop`, and the
+/// canary reads/writes on the block itself.
 struct MagazineInner {
-    stack: [Option<NonNull<FreeBlock>>; MAG_SIZE],
+    stack: [Option<NonZeroU64>; MAG_SIZE],
     top: usize,
+}
+
+impl MagazineInner {
+    /// Is `addr` a plausible block address for size class `c`?
+    /// Blocks are carved at `class_size(c)` offsets within a page,
+    /// so a genuine block is class-aligned and its page offset is a
+    /// multiple of the class size. This rejects null (already
+    /// excluded by `NonZeroU64`), misaligned, and mid-block
+    /// addresses without dereferencing anything.
+    #[inline]
+    fn entry_valid(addr: u64, c: usize) -> bool {
+        entry_valid(addr, c)
+    }
+
+    /// Could `blk` be pushed right now? Lets callers validate
+    /// before arming the canary / publishing the block as free.
+    #[inline]
+    fn can_push(&self, blk: NonNull<FreeBlock>, c: usize) -> bool {
+        self.top < MAG_SIZE && Self::entry_valid(blk.as_ptr() as u64, c)
+    }
+
+    /// Push a free block. Returns `false` — parking nothing — if
+    /// the magazine is full (or `top` is corrupt past capacity) or
+    /// the address fails validation.
+    #[inline]
+    fn push(&mut self, blk: NonNull<FreeBlock>, c: usize) -> bool {
+        if !self.can_push(blk, c) {
+            return false;
+        }
+        // `can_push` bounds `top < MAG_SIZE`; the array index
+        // bounds-checks again.
+        self.stack[self.top] = NonZeroU64::new(blk.as_ptr() as u64);
+        self.top += 1;
+        true
+    }
+
+    /// Pop the top free block, reconstructing its pointer only
+    /// after validation. Empty magazine returns `None`. A corrupt
+    /// `top` past capacity is clamped, and entries failing
+    /// validation are discarded (leaked, never reused) until a
+    /// valid entry or an empty stack is reached — bounded by
+    /// `MAG_SIZE` iterations, so the atomic path stays O(1).
+    #[inline]
+    fn pop(&mut self, c: usize) -> Option<NonNull<FreeBlock>> {
+        if self.top == 0 || self.top > MAG_SIZE {
+            return self.pop_slow(c);
+        }
+        self.top -= 1;
+        let Some(entry) = self.stack[self.top].take() else {
+            return self.pop_slow(c);
+        };
+        match Self::reconstruct(entry, c) {
+            Some(blk) => Some(blk),
+            // Invalid entry discarded; scan for a valid one.
+            None => self.pop_slow(c),
+        }
+    }
+
+    /// Cold pop path: empty/corrupt magazine. Clamps a corrupt
+    /// `top` and discards invalid entries (leaked, never reused)
+    /// until a valid entry or an empty stack is reached.
+    #[cold]
+    fn pop_slow(&mut self, c: usize) -> Option<NonNull<FreeBlock>> {
+        if self.top > MAG_SIZE {
+            self.top = MAG_SIZE;
+        }
+        while self.top > 0 {
+            self.top -= 1;
+            let Some(entry) = self.stack[self.top].take() else {
+                continue;
+            };
+            if let Some(blk) = Self::reconstruct(entry, c) {
+                return Some(blk);
+            }
+        }
+        None
+    }
+
+    /// Take the entry at slot `i` (flush/spill paths), with the
+    /// same validation as `pop`. Out-of-range or invalid slots
+    /// yield `None` and are cleared.
+    #[inline]
+    fn take_at(&mut self, i: usize, c: usize) -> Option<NonNull<FreeBlock>> {
+        let entry = self.stack.get_mut(i).and_then(|slot| slot.take())?;
+        Self::reconstruct(entry, c)
+    }
+
+    /// The one place a magazine entry becomes a pointer again:
+    /// validate, then reconstruct. Invalid entries yield `None`.
+    #[inline]
+    fn reconstruct(entry: NonZeroU64, c: usize) -> Option<NonNull<FreeBlock>> {
+        reconstruct_entry(entry, c)
+    }
 }
 
 /// Central free objects for one size class.
@@ -620,10 +831,24 @@ struct MagazineInner {
 /// This is a queue, rather than the old stack, because the reclaim cursor must
 /// be able to rotate a bounded prefix without walking to the list tail.  New
 /// frees join at `tail`; allocation and reclaim consume from `head`.
+///
+/// Linkage is integer entries (`NonZeroU64` addresses), never pointers:
+/// head/tail/pending and every `FreeBlock::next` word hold plain integers
+/// that are validated (nonzero, class-aligned) before the one guarded
+/// reconstruction in `reconstruct_entry`.  An entry failing validation is
+/// discarded and the chain behind it leaked rather than dereferenced or
+/// handed out; every traversal is bounded by the recorded length, so a
+/// corrupt cycle terminates instead of looping under the class lock.
 struct CentralList {
-    head: Option<NonNull<FreeBlock>>,
-    tail: Option<NonNull<FreeBlock>>,
+    head: Option<NonZeroU64>,
+    tail: Option<NonZeroU64>,
     len: usize,
+    /// Owning size class, for entry validation.  `usize::MAX` for lists
+    /// constructed without one (domain slab, whose frames are always
+    /// tracked and therefore validated exactly against their PFN record;
+    /// its legacy queue is a shouldn't-happen path validated at the
+    /// weakest `MIN_BLOCK` alignment).
+    class: usize,
     scan: ReclaimScan,
     frames: central::FrameLists,
 }
@@ -637,8 +862,8 @@ struct CentralList {
 struct ReclaimScan {
     active: bool,
     frame_base: usize,
-    pending_head: Option<NonNull<FreeBlock>>,
-    pending_tail: Option<NonNull<FreeBlock>>,
+    pending_head: Option<NonZeroU64>,
+    pending_tail: Option<NonZeroU64>,
     pending_count: usize,
     remaining: usize,
 }
@@ -660,40 +885,95 @@ impl ReclaimScan {
     }
 
     /// Append one detached central-list node to the private candidate chain.
+    /// Returns `false` — leaking the node, publishing nothing — if the
+    /// node fails class validation or the chain already holds a full
+    /// frame's worth of candidates (the scan's hard bound).
     ///
     /// # Safety
     /// `node` is exclusively owned by this scan and is a valid free block.
-    unsafe fn push_pending(&mut self, mut node: NonNull<FreeBlock>) {
+    unsafe fn push_pending(&mut self, node: NonNull<FreeBlock>, c: usize) -> bool {
+        let Some(entry) = block_entry(node, c) else {
+            return false;
+        };
+        if self.pending_count >= PAGE_SIZE_USIZE / class_size(c) {
+            return false;
+        }
         // SAFETY: the caller detached `node` from the central queue.
-        unsafe { node.as_mut().next = None };
+        unsafe { write_next(node, None) };
         match self.pending_tail {
-            None => self.pending_head = Some(node),
-            Some(mut tail) => {
+            None => self.pending_head = Some(entry),
+            Some(tail) => {
+                let Some(tail) = reconstruct_entry(tail, c) else {
+                    // Corrupt tail: leak the existing chain rather
+                    // than write through a bad address.
+                    self.pending_head = Some(entry);
+                    self.pending_tail = Some(entry);
+                    self.pending_count = 1;
+                    return true;
+                };
                 // SAFETY: `tail` is the exclusive last node of this chain.
-                unsafe { tail.as_mut().next = Some(node) };
+                unsafe { write_next(tail, Some(entry)) };
             }
         }
-        self.pending_tail = Some(node);
+        self.pending_tail = Some(entry);
         self.pending_count += 1;
+        true
     }
 }
 
 impl CentralList {
     const fn new() -> Self {
+        Self::new_for_class(usize::MAX)
+    }
+
+    const fn new_for_class(class: usize) -> Self {
         Self {
             head: None,
             tail: None,
             len: 0,
+            class,
             scan: ReclaimScan::new(),
             frames: central::FrameLists::new(),
         }
     }
 
+    /// Class used to validate legacy-queue entries.  Unknown-class
+    /// lists validate at `MIN_BLOCK` alignment (class 0).
+    #[inline]
+    fn validation_class(&self) -> usize {
+        if self.class < N_CLASSES {
+            self.class
+        } else {
+            0
+        }
+    }
+
+    /// Drop the legacy queue wholesale: corrupt linkage means the
+    /// chain behind the bad entry is unreachable without trusting
+    /// it, so it leaks.  The tracked frame lists are unaffected.
+    fn truncate_legacy(&mut self) {
+        self.head = None;
+        self.tail = None;
+        self.len = 0;
+        self.scan.remaining = 0;
+    }
+
     /// # Safety
     /// Caller holds the class lock protecting both central representations.
-    unsafe fn front(&self) -> Option<NonNull<FreeBlock>> {
+    unsafe fn front(&mut self) -> Option<NonNull<FreeBlock>> {
         // SAFETY: all tracked lists belong to this locked class.
-        unsafe { self.frames.front() }.or(self.head)
+        if let Some(blk) = unsafe { self.frames.front() } {
+            return Some(blk);
+        }
+        let entry = self.head?;
+        match reconstruct_entry(entry, self.validation_class()) {
+            Some(blk) => Some(blk),
+            None => {
+                // Corrupt head: leak the legacy chain, serve nothing.
+                self.truncate_legacy();
+                None
+            }
+        }
     }
 
     /// # Safety
@@ -706,6 +986,12 @@ impl CentralList {
     /// # Safety
     /// Caller owns the free block and holds its class lock.
     unsafe fn push_back(&mut self, node: NonNull<FreeBlock>) {
+        // Fail closed before publishing: an address that is not a
+        // block of this class leaks here instead of entering either
+        // central representation.
+        if block_entry(node, self.validation_class()).is_none() {
+            return;
+        }
         // SAFETY: the frame record selects the tracked path only after grow
         // initialized it; pre-publication and out-of-range frames stay legacy.
         if !unsafe { self.frames.push(node) } {
@@ -717,18 +1003,33 @@ impl CentralList {
     /// Remove the queue head.  If a reclaim snapshot is active, allocation and
     /// reclaim both consume one element from that finite snapshot.
     ///
+    /// Bounded and fail-closed: a head entry failing validation, or a
+    /// head present with `len == 0` (corrupt/cyclic accounting),
+    /// truncates and leaks the legacy chain instead of dereferencing
+    /// or looping.  Each successful pop decrements `len`, so a cycle
+    /// exhausts the bound and then truncates.
+    ///
     /// # Safety
     /// Every queued node is a valid free block owned by this list.
     unsafe fn pop_legacy(&mut self) -> Option<NonNull<FreeBlock>> {
-        let mut node = self.head?;
-        // SAFETY: `node` is the live queue head under the class lock.
-        let next = unsafe { node.as_ref().next };
+        let entry = self.head?;
+        if self.len == 0 {
+            self.truncate_legacy();
+            return None;
+        }
+        let c = self.validation_class();
+        let Some(node) = reconstruct_entry(entry, c) else {
+            self.truncate_legacy();
+            return None;
+        };
+        // SAFETY: `node` is the validated live queue head under the lock.
+        let next = unsafe { read_next(node) };
         self.head = next;
         if next.is_none() {
             self.tail = None;
         }
         // SAFETY: the detached node is now exclusively owned by the caller.
-        unsafe { node.as_mut().next = None };
+        unsafe { write_next(node, None) };
         self.len -= 1;
         if self.scan.active && self.scan.remaining > 0 {
             self.scan.remaining -= 1;
@@ -737,44 +1038,73 @@ impl CentralList {
     }
 
     /// Append one node after both the active snapshot and any nodes it rotated.
+    /// A node failing validation, or a corrupt existing tail, fails
+    /// closed: the node (or the old chain) leaks, nothing bad is linked.
     ///
     /// # Safety
     /// `node` is exclusively owned by the caller and is a valid free block.
-    unsafe fn push_legacy(&mut self, mut node: NonNull<FreeBlock>) {
+    unsafe fn push_legacy(&mut self, node: NonNull<FreeBlock>) {
+        let c = self.validation_class();
+        let Some(entry) = block_entry(node, c) else {
+            return;
+        };
         // SAFETY: `node` is not reachable from any free structure yet.
-        unsafe { node.as_mut().next = None };
+        unsafe { write_next(node, None) };
         match self.tail {
-            None => self.head = Some(node),
-            Some(mut tail) => {
+            None => self.head = Some(entry),
+            Some(tail) => {
+                let Some(tail) = reconstruct_entry(tail, c) else {
+                    // Corrupt tail: leak the old chain, start fresh.
+                    self.head = Some(entry);
+                    self.tail = Some(entry);
+                    self.len = 1;
+                    self.scan.remaining = 0;
+                    return;
+                };
                 // SAFETY: `tail` is the exclusive last queue node.
-                unsafe { tail.as_mut().next = Some(node) };
+                unsafe { write_next(tail, Some(entry)) };
             }
         }
-        self.tail = Some(node);
+        self.tail = Some(entry);
         self.len += 1;
     }
 
-    /// Append an already-linked private chain in O(1).
+    /// Append an already-linked private chain in O(1).  Head/tail
+    /// entries failing validation leak the incoming chain; a corrupt
+    /// existing tail leaks the old chain.  Nothing is linked through
+    /// an unvalidated address.
     ///
     /// # Safety
     /// `head..=tail` is a valid exclusive chain containing exactly `count`
     /// nodes and `tail.next` is `None`.
     unsafe fn append_chain(
         &mut self,
-        head: Option<NonNull<FreeBlock>>,
-        tail: Option<NonNull<FreeBlock>>,
+        head: Option<NonZeroU64>,
+        tail: Option<NonZeroU64>,
         count: usize,
     ) {
         if count == 0 {
             return;
         }
-        let head = head.expect("non-empty chain has head");
-        let tail = tail.expect("non-empty chain has tail");
+        let c = self.validation_class();
+        let (Some(head), Some(tail)) = (head, tail) else {
+            return; // malformed chain descriptor: leak it
+        };
+        if reconstruct_entry(head, c).is_none() || reconstruct_entry(tail, c).is_none() {
+            return; // corrupt endpoints: leak the incoming chain
+        }
         match self.tail {
             None => self.head = Some(head),
-            Some(mut old_tail) => {
+            Some(old_tail) => {
+                let Some(old_tail) = reconstruct_entry(old_tail, c) else {
+                    self.head = Some(head);
+                    self.tail = Some(tail);
+                    self.len = count;
+                    self.scan.remaining = 0;
+                    return;
+                };
                 // SAFETY: both chains are exclusive under the class lock.
-                unsafe { old_tail.as_mut().next = Some(head) };
+                unsafe { write_next(old_tail, Some(head)) };
             }
         }
         self.tail = Some(tail);
@@ -784,6 +1114,9 @@ impl CentralList {
     /// # Safety
     /// The owning class lock is held. Caller consumes each output exactly once.
     unsafe fn detach_pages(&mut self, c: usize, frames: &mut [usize], node_budget: usize) -> usize {
+        if self.class == usize::MAX {
+            self.class = c;
+        }
         let n_blocks = PAGE_SIZE_USIZE / class_size(c);
         // Tracked frames require no search through unrelated objects. Validate
         // their own chains within the same total per-acquisition node budget.
@@ -827,7 +1160,10 @@ impl CentralList {
                 self.scan.frame_base = (node.as_ptr() as usize) & !(PAGE_SIZE_USIZE - 1);
                 self.scan.remaining = self.len;
                 // SAFETY: `pop_front` gave the scan exclusive ownership.
-                unsafe { self.scan.push_pending(node) };
+                if !unsafe { self.scan.push_pending(node, c) } {
+                    // Rejected candidate leaks; abandon this snapshot.
+                    self.scan.clear();
+                }
                 examined += 1;
                 continue;
             }
@@ -845,7 +1181,11 @@ impl CentralList {
             let frame_base = (node.as_ptr() as usize) & !(PAGE_SIZE_USIZE - 1);
             if frame_base == self.scan.frame_base {
                 // SAFETY: the scan now exclusively owns `node`.
-                unsafe { self.scan.push_pending(node) };
+                if !unsafe { self.scan.push_pending(node, c) } {
+                    // Full/corrupt candidate chain: node leaks, and
+                    // the snapshot can no longer prove completeness.
+                    self.scan.remaining = 0;
+                }
             } else {
                 // SAFETY: rotate the non-matching free node behind the finite
                 // snapshot.  This is O(1) because the central list stores a tail.
@@ -907,9 +1247,9 @@ struct SizeClass {
 }
 
 impl SizeClass {
-    const fn new() -> Self {
+    const fn new(class: usize) -> Self {
         Self {
-            head: IrqSafeSpinLock::new(CentralList::new()),
+            head: IrqSafeSpinLock::new(CentralList::new_for_class(class)),
             grown: AtomicUsize::new(0),
             central_free: AtomicUsize::new(0),
             magazines: [const { Magazine::new() }; MAX_CPUS],
@@ -943,21 +1283,21 @@ impl SizeClass {
     }
 }
 
-// SAFETY: the IrqSafeSpinLock guards the free list; the NonNull
-// pointers it holds reference DMA-mapped frames the allocator owns
-// for the lifetime of the kernel.
+// SAFETY: the IrqSafeSpinLock guards the free list; the integer
+// entries it holds reference frames the allocator owns for the
+// lifetime of the kernel.
 unsafe impl Sync for SizeClass {}
 
 static CLASSES: [SizeClass; N_CLASSES] = [
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
-    SizeClass::new(),
+    SizeClass::new(0),
+    SizeClass::new(1),
+    SizeClass::new(2),
+    SizeClass::new(3),
+    SizeClass::new(4),
+    SizeClass::new(5),
+    SizeClass::new(6),
+    SizeClass::new(7),
+    SizeClass::new(8),
 ];
 
 /// Allocations larger than the largest size class go straight to
@@ -1042,27 +1382,36 @@ fn kasan_free(ptr: NonNull<u8>, c: usize) {
 }
 
 pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
-    // Sleepable is the implicit context for `slab::alloc`. In
-    // debug builds the assertion panics if we got here from an
-    // IRQ handler or with IRQs masked — a class of bug that
-    // would otherwise show up as a latency spike on hardware.
-    crate::context::AllocContext::Sleepable.debug_assert_consistent();
+    // GFP_ATOMIC backstop: an IRQ/spinlock-held caller that spelled
+    // no flags still never blocks — it draws the reserves under
+    // try-locks and fails fallibly on exhaustion.
+    if crate::context::is_atomic_context() {
+        return try_alloc_atomic(layout).ok_or(SlabError::NoMemory);
+    }
 
     if layout.align() > PAGE_SIZE_USIZE {
         return Err(SlabError::LayoutUnsupported);
     }
 
-    // Slice 2 of #4165: with `domain_slab` on, an allocation made inside a
-    // non-FRAME domain scope is served from that domain's own slab pages,
-    // with its quota charged and no shared-heap fallback. One relaxed load
-    // when the flag is off.
+    // Slice 2 of #4165: with `domain_slab` on, an allocation made inside the
+    // scope of a domain that has its own slab is served from that domain's
+    // keyed window pages, with its quota charged and no shared-heap
+    // fallback. One relaxed load when the flag is off.
     if domain::enabled() {
         let dom = narf_lib::assert::current_domain();
-        if dom.raw() != 0 {
+        if domain::has_own_slab(dom) {
             let p = domain::alloc_in_domain(layout, dom)?;
             #[cfg(feature = "kasan")]
             if let Some(c) = class_for(layout.size().max(layout.align()).max(MIN_BLOCK)) {
-                kasan_alloc(p, c);
+                // Shadow is indexed by frame; name the block by its
+                // direct-map alias, not its window VA.
+                if let Some(phys) = domain::phys_of(p) {
+                    // SAFETY: `phys` is the live block's frame address.
+                    kasan_alloc(
+                        unsafe { NonNull::new_unchecked(phys.kernel_mut_ptr::<u8>()) },
+                        c,
+                    );
+                }
             }
             return Ok(p);
         }
@@ -1070,9 +1419,22 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     alloc_shared(layout)
 }
 
-/// [`alloc`] from the shared heap, whatever domain is current. The layout's
-/// alignment is at most a page.
-pub(crate) fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
+/// [`alloc`] from the shared (FRAME-keyed) heap, whatever domain is
+/// current: the block is reachable from every admitted scope, so it
+/// is the only correct home for a kernel-global object that foreign
+/// domains lock or dereference (per-CPU timer bases, workqueue
+/// pools, AML namespace/result objects, Bluetooth socket fan-out).
+/// Never charges a domain quota and never falls back to a domain
+/// window. Pair with [`dealloc_shared`]; the backend-phase seam for
+/// callers that may run before slab promotion is
+/// `heap_backend::alloc_shared`.
+pub fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
+    if crate::context::is_atomic_context() {
+        return try_alloc_shared_atomic(layout).ok_or(SlabError::NoMemory);
+    }
+    if layout.align() > PAGE_SIZE_USIZE {
+        return Err(SlabError::LayoutUnsupported);
+    }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     let class = class_for(need);
     match class {
@@ -1100,6 +1462,32 @@ pub(crate) fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     }
 }
 
+/// Free a block from [`alloc_shared`], from whatever domain is
+/// current. Unlike [`dealloc`] this never consults the domain-owner
+/// record: a shared block has no owner, and routing it there could
+/// only misfile it.
+///
+/// # Safety
+/// `ptr` must have been returned by `alloc_shared(layout)` with the
+/// same layout, and freed exactly once.
+pub unsafe fn dealloc_shared(ptr: NonNull<u8>, layout: Layout) {
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    let class = class_for(need);
+    if site_audit::armed() && class.is_none_or(|c| c >= site_audit::SMALL_MIN_CLASS) {
+        site_audit::forget(ptr.as_ptr() as usize);
+    }
+    match class {
+        Some(c) => {
+            #[cfg(feature = "kasan")]
+            kasan_free(ptr, c);
+            // SAFETY: caller contract; shared size-class block.
+            unsafe { dealloc_class(c, ptr) }
+        }
+        // SAFETY: caller contract; shared large block.
+        None => unsafe { dealloc_large(ptr, layout) },
+    }
+}
+
 /// Free a previously-allocated pointer.
 ///
 /// # Safety
@@ -1113,6 +1501,14 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
     // kernels that never enabled domain slab pay nothing here; once used,
     // routing stays live even if the flag is later turned off.
     if domain::ever_used() {
+        // A past-quota quarantine block lives in the domain's
+        // module-heap window, charged over its limit; settle that
+        // charge and free it there. Checked before owner routing:
+        // the window VA has no slab frame record.
+        // SAFETY: caller contract as above; the registry decides.
+        if unsafe { domain::dealloc_quarantine(ptr) } {
+            return;
+        }
         let need0 = layout.size().max(layout.align()).max(MIN_BLOCK);
         match class_for(need0) {
             Some(c) => {
@@ -1120,7 +1516,14 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
                     if dom.raw() != 0 {
                         debug_assert_eq!(owner_class, c, "domain free class mismatch");
                         #[cfg(feature = "kasan")]
-                        kasan_free(ptr, c);
+                        if let Some(phys) = domain::phys_of(ptr) {
+                            // SAFETY: `phys` is the block's frame address;
+                            // shadow is indexed by frame, not window VA.
+                            kasan_free(
+                                unsafe { NonNull::new_unchecked(phys.kernel_mut_ptr::<u8>()) },
+                                c,
+                            );
+                        }
                         // SAFETY: owner record proves this is a domain block
                         // of class `owner_class`; caller contract as above.
                         unsafe { domain::dealloc_in_domain(ptr, dom, owner_class) };
@@ -1168,21 +1571,27 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
 /// cache-line-isolated magazine. Spec acceptance criterion #6 targets this at < 100 ns
 /// (success) / < 200 ns (failure) on the bring-up CPU.
 ///
-/// Allocations beyond the largest size class always return
-/// `None` — large allocs go through the buddy, which the atomic
-/// path won't touch.
+/// Allocations beyond the largest size class draw the preallocated
+/// large reserve (orders 1..=4); beyond that, `None` — the buddy is
+/// never touched atomically.
 pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
     if layout.align() > PAGE_SIZE_USIZE {
         return None;
     }
-    // Domain slab has no magazines yet, so there is no lock-free atomic
-    // path inside a domain scope; refuse rather than serve a shared block
-    // that would silently break segregation. Callers defer to sleepable.
-    if domain::enabled() && narf_lib::assert::current_domain().raw() != 0 {
-        return None;
+    // Inside a domain scope the block must come from that domain's
+    // own pages, never the shared magazine. The domain central list
+    // is the atomic path there: one reserve page per class is
+    // pre-grown at ready and refilled by the maintenance drain, so a
+    // cold domain's first IRQ/spinlock-held allocation pops the
+    // reserve under a try-lock instead of failing on a grow it may
+    // not perform.
+    if domain::enabled() && domain::has_own_slab(narf_lib::assert::current_domain()) {
+        return domain::try_alloc_atomic(layout, narf_lib::assert::current_domain());
     }
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
-    let c = class_for(need)?;
+    let Some(c) = class_for(need) else {
+        return try_alloc_large_atomic(layout);
+    };
     let class = &CLASSES[c];
     // Mask IRQs across the whole magazine pop, exactly like
     // `alloc_class` / `dealloc_class`: the per-CPU magazine is a
@@ -1201,16 +1610,30 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
         // touches its own magazine cell, and IRQs are masked above so
         // no same-CPU re-entry can alias this borrow.
         let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
-        if mag.top == 0 {
-            // Atomic path never touches the central lock, so an empty
-            // magazine is a permanent miss for this caller.
+        // Bounds-checked pop: empty magazine, or only invalid
+        // entries (discarded), is a miss. The atomic path never
+        // touches the central lock, so a miss is permanent here.
+        let Some(blk) = mag.pop(c) else {
             class.magazines[cpu]
                 .miss_count
                 .fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        mag.top -= 1;
-        let blk = mag.stack[mag.top].take().expect("magazine top non-null");
+            // Magazine empty: one bounded central pop under a
+            // try-lock (never a spin against a holder this context
+            // interrupted). The maintenance refill keeps the central
+            // list at its reserve floor, so a cold class still
+            // serves atomically after warm-up.
+            let mut g = class.head.try_lock()?;
+            // SAFETY: class lock held; `front`/`pop_front` validate
+            // the tracked central entry and its canary.
+            let blk = unsafe { g.front() }.and_then(|_| unsafe { g.pop_front() })?;
+            // SAFETY: just popped; sole reference.
+            unsafe { canary_on_alloc(blk, c) };
+            class.central_free.fetch_sub(1, Ordering::Relaxed);
+            let out: NonNull<u8> = blk.cast();
+            #[cfg(feature = "kasan")]
+            kasan_alloc(out, c);
+            return Some(out);
+        };
         // SAFETY: `blk` was just popped; we hold the only reference.
         unsafe { canary_on_alloc(blk, c) };
         class.magazines[cpu]
@@ -1244,14 +1667,38 @@ pub unsafe fn try_dealloc_atomic(
     let need = layout.size().max(layout.align()).max(MIN_BLOCK);
     let c = match class_for(need) {
         Some(c) => c,
-        None => return Err(AtomicDeallocFull),
+        // Large: park back into the atomic reserve if a slot is free
+        // (try-lock); otherwise defer — returning frames to the buddy
+        // takes zone locks this context may not wait on.
+        None => {
+            return if try_park_large_atomic(ptr, layout) {
+                Ok(())
+            } else {
+                Err(AtomicDeallocFull)
+            };
+        }
     };
     // A domain block's home is its owner's central list, which needs that
     // lock; atomic context defers the free instead of parking the block in
-    // a shared magazine.
+    // a shared magazine. A quarantine block likewise defers: settling
+    // its charge takes the registry lock.
+    if crate::domain_heap::owns(ptr.as_ptr()) {
+        return Err(AtomicDeallocFull);
+    }
     if domain::ever_used() {
-        if let Some((dom, _)) = domain::owner(ptr) {
+        if let Some((dom, owner_class)) = domain::owner(ptr) {
             if dom.raw() != 0 {
+                // Owner-scope free: push straight back onto the
+                // domain central list under a try-lock, replenishing
+                // the atomic reserve. A foreign scope may be keyed
+                // against the owner page, so cross-domain frees defer.
+                if dom == narf_lib::assert::current_domain() {
+                    // SAFETY: owner recovered from the frame record;
+                    // caller contract as above.
+                    if unsafe { domain::try_dealloc_atomic(ptr, dom, owner_class) } {
+                        return Ok(());
+                    }
+                }
                 return Err(AtomicDeallocFull);
             }
         }
@@ -1266,9 +1713,10 @@ pub unsafe fn try_dealloc_atomic(
         let cpu = current_cpu();
         // SAFETY: per-CPU access invariant, IRQs masked above.
         let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
-        if mag.top >= MAG_SIZE {
-            // Full magazine in atomic context — we can't drain to the
-            // central lock here, so count this as a miss for the caller.
+        // Bounds-check BEFORE arming the canary: a full magazine (or
+        // an address that fails class validation) defers the free
+        // with the block still live-owned by the caller.
+        if !mag.can_push(ptr.cast::<FreeBlock>(), c) {
             class.magazines[cpu]
                 .miss_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -1286,8 +1734,10 @@ pub unsafe fn try_dealloc_atomic(
         unsafe { canary_on_free(blk, c, false) };
         #[cfg(feature = "kasan")]
         kasan_free(ptr, c);
-        mag.stack[mag.top] = Some(blk);
-        mag.top += 1;
+        // Validated by `can_push` above; nothing between there and
+        // here mutates this magazine (IRQs masked, no re-entry).
+        let pushed = mag.push(blk, c);
+        debug_assert!(pushed);
         class.magazines[cpu]
             .available
             .store(mag.top, Ordering::Relaxed);
@@ -1298,6 +1748,251 @@ pub unsafe fn try_dealloc_atomic(
     })
 }
 
+/// GFP-flag allocation (Linux `kmalloc(size, gfp)` shape): fallible,
+/// never panics. `Gfp::ATOMIC` routes to the non-blocking reserve
+/// path ([`try_alloc_atomic`]); `Gfp::KERNEL`/`NOFS`/`NOIO` install
+/// the ambient memalloc scope for the call and take the sleepable
+/// path. An atomic execution context (IRQ / spinlock held) forces
+/// the atomic form whatever flags were spelled — no silent blocking.
+pub fn alloc_gfp(layout: Layout, flags: crate::context::Gfp) -> Result<NonNull<u8>, SlabError> {
+    if flags.is_atomic() || crate::context::is_atomic_context() {
+        return try_alloc_atomic(layout).ok_or(SlabError::NoMemory);
+    }
+    let _scope = crate::context::MemallocScope::enter(flags);
+    alloc(layout)
+}
+
+/// [`alloc_gfp`] from the shared (FRAME-keyed) heap.
+pub fn alloc_shared_gfp(
+    layout: Layout,
+    flags: crate::context::Gfp,
+) -> Result<NonNull<u8>, SlabError> {
+    if flags.is_atomic() || crate::context::is_atomic_context() {
+        return try_alloc_shared_atomic(layout).ok_or(SlabError::NoMemory);
+    }
+    let _scope = crate::context::MemallocScope::enter(flags);
+    alloc_shared(layout)
+}
+
+/// Shared-heap atomic allocation regardless of current domain:
+/// magazine, central try-pop, or the large reserve.
+pub fn try_alloc_shared_atomic(layout: Layout) -> Option<NonNull<u8>> {
+    // Force the shared leg of `try_alloc_atomic` by construction:
+    // domain routing only applies inside an own-slab domain scope,
+    // and a shared caller must not land in a domain window. The
+    // shared magazine/central/reserve code is the same code the
+    // non-domain leg runs; call it through a FRAME-scope check.
+    if domain::enabled() && domain::has_own_slab(narf_lib::assert::current_domain()) {
+        // Inside a domain scope the shared blocks are still the
+        // FRAME-keyed magazine/central ones; serve them directly.
+        return try_alloc_shared_atomic_inner(layout);
+    }
+    try_alloc_atomic(layout)
+}
+
+fn try_alloc_shared_atomic_inner(layout: Layout) -> Option<NonNull<u8>> {
+    if layout.align() > PAGE_SIZE_USIZE {
+        return None;
+    }
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    let Some(c) = class_for(need) else {
+        return try_alloc_large_atomic(layout);
+    };
+    let class = &CLASSES[c];
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = current_cpu();
+        // SAFETY: per-CPU magazine, IRQs masked — sole access.
+        let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
+        if let Some(blk) = mag.pop(c) {
+            // SAFETY: just popped; sole reference.
+            unsafe { canary_on_alloc(blk, c) };
+            class.magazines[cpu]
+                .available
+                .store(mag.top, Ordering::Relaxed);
+            let out: NonNull<u8> = blk.cast();
+            #[cfg(feature = "kasan")]
+            kasan_alloc(out, c);
+            return Some(out);
+        }
+        let mut g = class.head.try_lock()?;
+        // SAFETY: class lock held; entry/canary validated by pop.
+        let blk = unsafe { g.front() }.and_then(|_| unsafe { g.pop_front() })?;
+        // SAFETY: just popped; sole reference.
+        unsafe { canary_on_alloc(blk, c) };
+        class.central_free.fetch_sub(1, Ordering::Relaxed);
+        let out: NonNull<u8> = blk.cast();
+        #[cfg(feature = "kasan")]
+        kasan_alloc(out, c);
+        Some(out)
+    })
+}
+
+/// Shared large atomic reserve: preallocated buddy blocks, orders
+/// 1..=4 (8..64 KiB), counts [4, 2, 1, 1] = 96 KiB parked. Sleepable
+/// allocations may not draw it (Linux atomic-reserve headroom); only
+/// the atomic path pops, and the maintenance drain refills.
+const LARGE_RESERVE_TARGET: [usize; 4] = [4, 2, 1, 1];
+static LARGE_RESERVE: IrqSafeSpinLock<[[usize; 4]; 4]> = IrqSafeSpinLock::new([[0; 4]; 4]);
+
+fn try_alloc_large_atomic(layout: Layout) -> Option<NonNull<u8>> {
+    if layout.align() > PAGE_SIZE_USIZE {
+        return None;
+    }
+    let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
+    let order = pages_to_order(n_pages).ok()?;
+    if order == 0 || order as usize > LARGE_RESERVE_TARGET.len() {
+        return None;
+    }
+    let mut slots = LARGE_RESERVE.try_lock()?;
+    let slot = slots[order as usize - 1].iter_mut().find(|s| **s != 0)?;
+    let ptr = *slot;
+    *slot = 0;
+    // SAFETY: parked reserve block, page-aligned, exclusively popped.
+    Some(unsafe { NonNull::new_unchecked(ptr as *mut u8) })
+}
+
+fn try_park_large_atomic(ptr: NonNull<u8>, layout: Layout) -> bool {
+    if crate::vmalloc::is_valloc_ptr(ptr.as_ptr()) || (ptr.as_ptr() as usize) % PAGE_SIZE_USIZE != 0
+    {
+        return false;
+    }
+    let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
+    let Ok(order) = pages_to_order(n_pages) else {
+        return false;
+    };
+    if order == 0 || order as usize > LARGE_RESERVE_TARGET.len() {
+        return false;
+    }
+    let Some(mut slots) = LARGE_RESERVE.try_lock() else {
+        return false;
+    };
+    let row = &mut slots[order as usize - 1];
+    if row.iter().filter(|s| **s != 0).count() >= LARGE_RESERVE_TARGET[order as usize - 1] {
+        return false;
+    }
+    match row.iter_mut().find(|s| **s == 0) {
+        Some(slot) => {
+            *slot = ptr.as_ptr() as usize;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Grow one shared class page straight onto the central list
+/// (maintenance refill only; sleepable, lock-free context).
+fn grow_shared_class_page(c: usize) -> Result<(), SlabError> {
+    let class = &CLASSES[c];
+    let frame = alloc_frame()?;
+    let base = frame.start_address().kernel_mut_ptr::<u8>();
+    let block_size = class_size(c);
+    let n_blocks = PAGE_SIZE_USIZE / block_size;
+    narf_lib::sync::without_interrupts(|| {
+        let mut g = class.head.lock();
+        // SAFETY: fresh frame exclusively owned by this grow.
+        unsafe { g.frames.register(base as usize, c) };
+        for i in 0..n_blocks {
+            // SAFETY: fresh frame exclusively owned by this grow,
+            // reached through the kernel mapping.
+            let blk = unsafe { NonNull::new_unchecked(base.add(i * block_size) as *mut FreeBlock) };
+            // SAFETY: freshly carved block in the owned frame.
+            unsafe { canary_set_fresh(blk) };
+            // SAFETY: freshly carved, registered above.
+            unsafe { g.push_back(blk) };
+        }
+        class.central_free.fetch_add(n_blocks, Ordering::Relaxed);
+        class.grown.fetch_add(n_blocks, Ordering::Relaxed);
+    });
+    ensure_slab_shrinker_registered();
+    Ok(())
+}
+
+/// Refill the shared atomic reserves to their floors: one central
+/// page per size class and the large-reserve counts. Sleepable,
+/// lock-free context only (the maintenance drain); a gated caller
+/// is a no-op. Domain reserves refill via
+/// `domain::drain_over_watermark`.
+pub fn refill_atomic_reserve() {
+    if crate::context::inline_reclaim_unsafe() {
+        return;
+    }
+    for (c, class) in CLASSES.iter().enumerate() {
+        let floor = MAG_SIZE.min(PAGE_SIZE_USIZE / class_size(c));
+        let mut guard = 0;
+        while class.central_free.load(Ordering::Relaxed) < floor && guard < 4 {
+            if grow_shared_class_page(c).is_err() {
+                break;
+            }
+            guard += 1;
+        }
+    }
+    for (i, &target) in LARGE_RESERVE_TARGET.iter().enumerate() {
+        loop {
+            let have = LARGE_RESERVE.lock()[i].iter().filter(|s| **s != 0).count();
+            if have >= target {
+                break;
+            }
+            let order = (i + 1) as u8;
+            let bytes = (1usize << order) * PAGE_SIZE_USIZE;
+            let Ok(layout) = Layout::from_size_align(bytes, PAGE_SIZE_USIZE) else {
+                break;
+            };
+            let Ok(ptr) = alloc_large(layout) else {
+                break;
+            };
+            if !try_park_large_atomic(ptr, layout) {
+                // Raced refill filled it; return ours to the buddy.
+                // SAFETY: just allocated with `layout`, freed once.
+                unsafe { dealloc_large(ptr, layout) };
+                break;
+            }
+        }
+    }
+}
+
+/// Atomic-reserve snapshot for diagnostics/tests:
+/// `(shared large blocks parked, per-class central-free)`.
+pub fn atomic_reserve_stats() -> (usize, [usize; N_CLASSES]) {
+    let large = LARGE_RESERVE
+        .lock()
+        .iter()
+        .flat_map(|row| row.iter())
+        .filter(|s| **s != 0)
+        .count();
+    let mut central = [0usize; N_CLASSES];
+    for (c, slot) in central.iter_mut().enumerate() {
+        *slot = CLASSES[c].central_free.load(Ordering::Relaxed);
+    }
+    (large, central)
+}
+
+/// Whether freeing `ptr`/`layout` can take a lock beyond the slab
+/// central locks or unmap pages — a large block (frames to the
+/// buddy), a domain block (owner central list, possibly an unmap on
+/// reclaim), or a quarantine block (registry lock, window unmap).
+/// Such a free must not run inline under a spinlock the free path
+/// may take (`pt_lock` above all); the global allocator defers it
+/// to the maintenance drain. A small shared block's free only
+/// touches its magazine/central list and is safe under a caller's
+/// lock.
+pub fn dealloc_needs_sleepable(ptr: *mut u8, layout: Layout) -> bool {
+    let need = layout.size().max(layout.align()).max(MIN_BLOCK);
+    if class_for(need).is_none() {
+        return true;
+    }
+    if crate::domain_heap::owns(ptr) {
+        return true;
+    }
+    if domain::ever_used() {
+        if let Some(nn) = NonNull::new(ptr) {
+            if let Some((dom, _)) = domain::owner(nn) {
+                return dom.raw() != 0;
+            }
+        }
+    }
+    false
+}
+
 /// Returned by `try_dealloc_atomic` when the per-CPU magazine
 /// is full. Caller defers the free to a sleepable context.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1305,7 +2000,7 @@ pub struct AtomicDeallocFull;
 
 fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
     let class = &CLASSES[c];
-    // Mask IRQs for the whole magazine manipulation: the per-CPU
+    // Mask IRQs for the magazine manipulation: the per-CPU
     // magazine is also touched by IRQ-context slab calls
     // (`try_*_atomic`), so without masking an IRQ that allocs/frees the
     // same size class mid-update corrupts it (a `None` below `top`,
@@ -1314,28 +2009,39 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
     // nested save/restore composes (its restore returns to "masked",
     // this call's restore returns to the caller's original IRQ state).
     //
+    // The mask covers only the two bounded magazine/central sections,
+    // NOT the grow: `alloc_frame()` runs in the caller's own context
+    // between them. Holding the mask across the grow made every
+    // slab-grow frame allocation look IRQ-masked, so direct reclaim
+    // on its failure path either ran masked (and, through domain
+    // reclaim's unmap, could take `pt_lock` under a caller already
+    // holding it) or, once gated, could never run for the heap at
+    // all. Unmasked, the gate in `reclaim_empty_frames_to_buddy`
+    // sees the caller's real context: a lock-free caller reclaims
+    // inline, a `pt_lock`/spinlock holder defers to background.
+    //
     // Reentrancy discipline: a `&mut MagazineInner` is only ever held
     // across straight-line, non-allocating code. `alloc_frame()` (the
     // grow path) can re-enter this allocator synchronously on the SAME
     // CPU — the buddy's free-list `Vec::push` growth, the cgroup charge
     // hook, and the NUMA rebalance path all route back through the
-    // global slab (`without_interrupts` masks IRQ preemption but does
-    // NOT stop a synchronous nested call). Holding a magazine borrow
-    // across that call would alias a second `&mut` to the same cell
-    // (UB) and let the compiler cache `mag.top` while the nested call
-    // mutates it — the observed `top == MAG_SIZE` index panic and the
-    // garbage-`next` `#GP`. So the frame is pulled with NO borrow live,
-    // then a fresh short-lived borrow does the bounded push.
-    narf_lib::sync::without_interrupts(|| {
+    // global slab. Holding a magazine borrow across that call would
+    // alias a second `&mut` to the same cell (UB) and let the compiler
+    // cache `mag.top` while the nested call mutates it — the observed
+    // `top == MAG_SIZE` index panic and the garbage-`next` `#GP`. So
+    // the frame is pulled with NO borrow live and NO mask held, then a
+    // fresh short-lived borrow under a fresh mask does the bounded
+    // push. The CPU is re-read for the second section: the grow may
+    // have migrated this task, and the magazine pushed to must be the
+    // executing CPU's own.
+    let first = narf_lib::sync::without_interrupts(|| {
         let cpu = current_cpu();
 
         // FAST PATH: pop from the per-CPU magazine. No shared atomics or
         // lock — only the active CPU updates this magazine's cache lines.
         // SAFETY: per-CPU access invariant, IRQs masked above.
         let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
-        if mag.top > 0 {
-            mag.top -= 1;
-            let blk = mag.stack[mag.top].take().expect("magazine top non-null");
+        if let Some(blk) = mag.pop(c) {
             // SAFETY: `blk` was just popped; we hold the only reference.
             unsafe { canary_on_alloc(blk, c) };
             class.magazines[cpu]
@@ -1344,7 +2050,7 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
             class.magazines[cpu]
                 .hit_count
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(blk.cast());
+            return Some(Ok(blk.cast()));
         }
         // Magazine empty — every path from here touches the central
         // lock (refill) or the buddy (grow). Count once per miss event,
@@ -1358,64 +2064,75 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
         // the lock cost amortises across the next ~8 allocs. Locking the
         // central head doesn't allocate (the buddy isn't touched), so
         // holding the magazine borrow here is safe.
-        {
-            let mut g = class.head.lock();
-            let take = MAG_SIZE / 2;
-            let mut taken = 0;
-            // Bound every push to MAG_SIZE regardless of `taken`: a
-            // slipped invariant (a stale `top`) must flush/return, never
-            // index off the end of the fixed 16-slot stack.
-            while taken < take && mag.top < MAG_SIZE {
-                // SAFETY: the class lock covers tracked and legacy lists.
-                match unsafe { g.front() } {
-                    Some(head) => {
-                        // Verify the block wasn't scribbled while free
-                        // BEFORE trusting its `next` link — a clobbered
-                        // block would otherwise splice garbage into the
-                        // central list.
-                        // SAFETY: `head` is on the central list we hold
-                        // the lock for.
-                        unsafe { canary_check_free(head, c) };
-                        // SAFETY: central blocks were inserted by this slab.
-                        // SAFETY: `head` is the live central queue head under
-                        // the class lock.
-                        let head = unsafe { g.pop_front() }.expect("head present");
-                        mag.stack[mag.top] = Some(head);
-                        mag.top += 1;
-                        taken += 1;
+        let mut g = class.head.lock();
+        let take = MAG_SIZE / 2;
+        let mut taken = 0;
+        // Bound every push to MAG_SIZE regardless of `taken`: a
+        // slipped invariant (a stale `top`) must flush/return, never
+        // index off the end of the fixed 16-slot stack.
+        while taken < take && mag.top < MAG_SIZE {
+            // SAFETY: the class lock covers tracked and legacy lists.
+            match unsafe { g.front() } {
+                Some(head) => {
+                    // Verify the block wasn't scribbled while free
+                    // BEFORE trusting its `next` link — a clobbered
+                    // block would otherwise splice garbage into the
+                    // central list.
+                    // SAFETY: `head` is on the central list we hold
+                    // the lock for.
+                    unsafe { canary_check_free(head, c) };
+                    // SAFETY: central blocks were inserted by this slab.
+                    // SAFETY: `head` is the live central queue head under
+                    // the class lock.
+                    let head = unsafe { g.pop_front() }.expect("head present");
+                    taken += 1;
+                    if !mag.push(head, c) {
+                        // Full (loop bound makes this unreachable)
+                        // or a central entry failing validation:
+                        // leak it rather than park a bad address.
+                        break;
                     }
-                    None => break,
                 }
+                None => break,
             }
-            if taken > 0 {
-                mag.top -= 1;
-                let blk = mag.stack[mag.top].take().expect("just pushed");
-                // SAFETY: `blk` was just popped; we hold the only reference.
+        }
+        if taken > 0 {
+            class.central_free.fetch_sub(taken, Ordering::Relaxed);
+            if let Some(blk) = mag.pop(c) {
+                // SAFETY: `blk` was just popped; we hold the only
+                // reference.
                 unsafe { canary_on_alloc(blk, c) };
-                class.central_free.fetch_sub(taken, Ordering::Relaxed);
                 class.magazines[cpu]
                     .available
                     .store(mag.top, Ordering::Relaxed);
-                return Ok(blk.cast());
+                return Some(Ok(blk.cast()));
             }
+            // Every refilled entry failed validation and was
+            // discarded by `pop`; fall through to the grow path
+            // with the central accounting already settled.
+            class.magazines[cpu]
+                .available
+                .store(mag.top, Ordering::Relaxed);
         }
+        None
+    });
+    if let Some(result) = first {
+        return result;
+    }
 
-        // SLOW PATH 2: grow. Pull a fresh page, slab it into N blocks,
-        // push half into the magazine + the rest onto central, return
-        // the last block in the page.
-        //
-        // CRITICAL: drop the magazine borrow before `alloc_frame()`.
-        // The call can synchronously re-enter this allocator on this
-        // CPU (see the module-level reentrancy note), so no `&mut` to
-        // the cell may be live across it.
-        let _ = mag;
-        let frame: PhysFrame = alloc_frame()?;
-        let base = frame.start_address().kernel_mut_ptr::<u8>();
-        let block_size = class_size(c);
-        let n_blocks = PAGE_SIZE_USIZE / block_size;
-        // Re-borrow the magazine AFTER the (possibly reentrant) frame
-        // allocation. `top` may have moved if a nested alloc/free for
-        // this class ran during `alloc_frame`, so read it fresh and
+    // SLOW PATH 2: grow. Pull a fresh page in the caller's context
+    // (see the mask discipline above), slab it into N blocks, push
+    // half into the magazine + the rest onto central, return the last
+    // block in the page.
+    let frame: PhysFrame = alloc_frame()?;
+    let base = frame.start_address().kernel_mut_ptr::<u8>();
+    let block_size = class_size(c);
+    let n_blocks = PAGE_SIZE_USIZE / block_size;
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = current_cpu();
+        // Borrow the magazine fresh: `top` may have moved if a nested
+        // or IRQ alloc/free for this class ran during `alloc_frame`,
+        // and the CPU itself may have changed, so read both fresh and
         // bound every push to the remaining capacity.
         // SAFETY: per-CPU access invariant; no other borrow is live and
         // IRQs are masked, so this is the sole reference to the cell.
@@ -1431,14 +2148,15 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
             for i in 0..to_mag {
                 // Defensive: never index past the fixed stack. `to_mag`
                 // is already clamped to `room`, but re-check so a future
-                // refactor can't reintroduce the off-the-end write.
+                // refactor can't re-enter the off-the-end write.
                 if mag.top >= MAG_SIZE {
                     break;
                 }
                 let blk = NonNull::new_unchecked(base.add(i * block_size) as *mut FreeBlock);
                 canary_set_fresh(blk);
-                mag.stack[mag.top] = Some(blk);
-                mag.top += 1;
+                if !mag.push(blk, c) {
+                    break;
+                }
             }
             // Everything not parked in the magazine (including any
             // blocks skipped because the magazine was already full)
@@ -1500,9 +2218,7 @@ unsafe fn dealloc_class(c: usize, ptr: NonNull<u8>) {
         // FAST PATH: push onto the per-CPU magazine.
         // SAFETY: per-CPU access invariant, IRQs masked above.
         let mag = unsafe { &mut *class.magazines[cpu].inner.get() };
-        if mag.top < MAG_SIZE {
-            mag.stack[mag.top] = Some(ptr.cast::<FreeBlock>());
-            mag.top += 1;
+        if mag.push(ptr.cast::<FreeBlock>(), c) {
             class.magazines[cpu]
                 .available
                 .store(mag.top, Ordering::Relaxed);
@@ -1521,19 +2237,24 @@ unsafe fn dealloc_class(c: usize, ptr: NonNull<u8>) {
         // freshly-freed block.
         let flush = MAG_SIZE / 2;
         let mut g = class.head.lock();
+        let mut flushed = 0usize;
         for i in 0..flush {
-            let blk = mag.stack[i].expect("magazine full");
+            // Bounds/validity-checked take: an invalid slot is
+            // discarded (leaked), never linked onto central.
+            let Some(blk) = mag.take_at(i, c) else {
+                continue;
+            };
             // The block stays free across the magazine → central
             // move; its canary must still be intact.
             // SAFETY: `blk` is a free block only we can reach.
             unsafe { canary_check_free(blk, c) };
             // SAFETY: blocks were originally allocated from this slab,
             // so overwriting `next` re-links them onto the central head.
-            // SAFETY: Valid memory or trusted environment
             unsafe { g.push_back(blk) };
+            flushed += 1;
         }
         // Refill/reclaim cannot consume these blocks before their count exists.
-        let central_free = class.central_free.fetch_add(flush, Ordering::Relaxed) + flush;
+        let central_free = class.central_free.fetch_add(flushed, Ordering::Relaxed) + flushed;
         let (_, empty_frames) = g.frames.counts();
         drop(g);
         // Compact: shift the surviving half down to slots 0..flush.
@@ -1541,8 +2262,16 @@ unsafe fn dealloc_class(c: usize, ptr: NonNull<u8>) {
             mag.stack[i] = mag.stack[i + flush].take();
         }
         mag.top = MAG_SIZE - flush;
-        mag.stack[mag.top] = Some(ptr.cast::<FreeBlock>());
-        mag.top += 1;
+        // Room exists after compaction; only a validation failure
+        // (a freed address that is not a block of this class) can
+        // reject this push, and parking it anywhere would corrupt
+        // the free pool — fail closed.
+        assert!(
+            mag.push(ptr.cast::<FreeBlock>(), c),
+            "slab: dealloc of non-block address {:p} (class {} B)",
+            ptr.as_ptr(),
+            class_size(c)
+        );
         class.magazines[cpu]
             .available
             .store(mag.top, Ordering::Relaxed);
@@ -1939,23 +2668,29 @@ fn flush_local_magazines() -> usize {
             if mag.top == 0 {
                 continue;
             }
-            let n = mag.top;
+            // Clamp a corrupt `top`; slots are taken through the
+            // validating accessor, invalid entries are discarded.
+            let n = mag.top.min(MAG_SIZE);
             let mut g = class.head.lock();
-            for slot in mag.stack.iter_mut().take(n) {
-                let blk = slot.take().expect("magazine slot below top");
+            let mut moved_class = 0usize;
+            for i in 0..n {
+                let Some(blk) = mag.take_at(i, c) else {
+                    continue;
+                };
                 // SAFETY: `blk` is a free block parked in this magazine; only
                 // this CPU can reach it. Its canary must still be intact.
                 unsafe { canary_check_free(blk, c) };
                 // SAFETY: the block came from this class and is exclusively
                 // owned here; the class lock covers both central lists.
                 unsafe { g.push_back(blk) };
+                moved_class += 1;
             }
             mag.top = 0;
             // Publish the inventory under the lock, like the dealloc spill.
-            class.central_free.fetch_add(n, Ordering::Relaxed);
+            class.central_free.fetch_add(moved_class, Ordering::Relaxed);
             drop(g);
             class.magazines[cpu].available.store(0, Ordering::Relaxed);
-            moved += n;
+            moved += moved_class;
         }
         moved
     })
@@ -2005,6 +2740,14 @@ const fn blocks_per_frame(c: usize) -> usize {
 /// the dealloc hot path (which may be nested under an arbitrary caller lock) —
 /// hence the flag-then-drain split.
 pub fn drain_over_watermark() {
+    // Deferred IRQ frees first: this maintenance point is the
+    // sleepable, lock-free context they were queued for, and
+    // completing them can make slab pages empty for the drain below.
+    // Near-free (one masked ring-length read) when none are pending.
+    crate::heap::drain_deferred_irq_frees();
+    // Atomic reserves refill at this sleepable maintenance point,
+    // before any drain sheds pages above the reserve floors.
+    refill_atomic_reserve();
     // A pending flush request costs one relaxed load and, after the first
     // `shrink`, one per-CPU compare. The executor's maintenance point is
     // pinned to its CPU, so `current_cpu()` is stable here without masking;
@@ -2106,6 +2849,9 @@ fn drain_class_over_watermark(c: usize) -> bool {
 /// drain down to [`min_empty_frames`]. Sleepable, lock-free context only — it
 /// calls the buddy, and must not be called from inside an allocator call.
 pub fn shrink() -> usize {
+    // Same sleepable, lock-free contract: complete deferred IRQ
+    // frees so their blocks are central-resident and reclaimable.
+    crate::heap::drain_deferred_irq_frees();
     let gen = MAG_FLUSH_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     // Generation 0 means "never requested"; skip it on (theoretical) wrap.
     let gen = if gen == 0 {
@@ -2262,6 +3008,20 @@ fn slab_shrink_tallied(target_pages: usize, per_class: &mut [usize; N_CLASSES]) 
 /// recurse indefinitely. Cross-CPU reclaim stays allowed (desirable under load).
 static DIRECT_RECLAIM_ACTIVE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
+/// Direct-reclaim calls deferred to background reclaim by the
+/// context gate in [`reclaim_empty_frames_to_buddy`].
+static DIRECT_RECLAIM_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Largest background target one gated direct-reclaim call publishes;
+/// requests coalesce by maximum, so this bounds the debt a burst of
+/// gated failures can manufacture.
+const DIRECT_RECLAIM_BACKGROUND_MAX_PAGES: usize = 512;
+
+/// How many direct-reclaim calls the context gate has deferred.
+pub fn direct_reclaim_deferred() -> u64 {
+    DIRECT_RECLAIM_DEFERRED.load(Ordering::Relaxed)
+}
+
 /// Direct reclaim for the frame allocator's failure path: return up to
 /// `target_pages` fully-empty slab frames to the buddy, then let the caller
 /// retry. Returns the number of frames actually freed.
@@ -2279,11 +3039,29 @@ static DIRECT_RECLAIM_ACTIVE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(
 /// reclaim before an allocation is allowed to fail.
 ///
 /// Slab-only on purpose: it touches only slab class locks and the buddy, never
-/// the anon/address-space shrinkers, so it is safe to call from ANY allocation
-/// failure — including a page fault that already holds the region lock, and an
-/// IRQ-masked slab-grow (where `direct_compact` refuses to run).
+/// the anon/address-space shrinkers. It is NOT safe from every allocation
+/// failure, though: the shrink also reclaims domain slab pages, and
+/// returning one unmaps it — taking `pt_lock`. Entered from a page-table
+/// walk that already holds `pt_lock` (`pt_lock` -> `alloc_frame` ->
+/// reclaim -> domain unmap -> same `pt_lock`), from an IRQ handler, or
+/// under any spinlock the unmap/free path may take, inline reclaim
+/// deadlocks against itself or the interrupted context. Those contexts
+/// (`context::inline_reclaim_unsafe`: IRQ, spinlock held, or IRQ-masked
+/// on x86_64) defer: this publishes a bounded background reclaim
+/// request for kswapd and returns 0, and the allocation fails (or its
+/// outer path parks and retries) instead of hanging. A lock-free
+/// caller — including slab grow, which no longer masks IRQs across
+/// `alloc_frame` — still reclaims inline exactly as before.
 pub fn reclaim_empty_frames_to_buddy(target_pages: usize) -> usize {
     if target_pages == 0 {
+        return 0;
+    }
+    if crate::context::inline_reclaim_unsafe() {
+        DIRECT_RECLAIM_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        crate::reclaim::request_reclaim(
+            current_cpu_node(),
+            target_pages.min(DIRECT_RECLAIM_BACKGROUND_MAX_PAGES),
+        );
         return 0;
     }
     // Mask IRQs so `current_cpu()` and the guard flag refer to the same CPU for
@@ -2492,8 +3270,7 @@ pub unsafe fn _test_magazine_push(class_idx: usize, cpu: usize, ptr: NonNull<u8>
     // every other free-list entry so the eventual pop verifies clean.
     // SAFETY: caller hands us ownership of the block; test context.
     unsafe { canary_on_free(ptr.cast::<FreeBlock>(), class_idx, true) };
-    mag.stack[mag.top] = Some(ptr.cast::<FreeBlock>());
-    mag.top += 1;
+    assert!(mag.push(ptr.cast::<FreeBlock>(), class_idx));
     CLASSES[class_idx].magazines[cpu]
         .available
         .store(mag.top, Ordering::Relaxed);
@@ -2570,8 +3347,7 @@ fn smoke_slab_magazine_per_cpu_isolation() -> narf_kernel_test::TestResult {
     let class = &CLASSES[class_idx];
     // SAFETY: the pointer is non-null, aligned, and points to a live value for this access.
     let mag = unsafe { &mut *class.magazines[1].inner.get() };
-    mag.top -= 1;
-    let blk = mag.stack[mag.top].take().expect("planted block present");
+    let blk = mag.pop(class_idx).expect("planted block present");
     class.magazines[1]
         .available
         .store(mag.top, Ordering::Relaxed);
@@ -2584,6 +3360,141 @@ fn smoke_slab_magazine_per_cpu_isolation() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_slab_magazine_per_cpu_isolation);
+
+/// Test: magazine push/pop bounds checks reject invalid entries.
+/// Pure `MagazineInner` exercise — addresses are never dereferenced,
+/// only validated as integers.
+fn smoke_slab_magazine_bounds_checks() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let c = class_for(64).expect("class");
+    let mut mag = MagazineInner {
+        stack: [None; MAG_SIZE],
+        top: 0,
+    };
+    let blk = |addr: usize| NonNull::new(addr as *mut FreeBlock).expect("non-null");
+
+    // Misaligned / mid-block push is rejected, parking nothing.
+    if mag.push(blk(0x1008), c) || mag.top != 0 {
+        return TestResult::Fail("misaligned push accepted");
+    }
+    // Valid push/pop round-trips the exact address.
+    if !mag.push(blk(0x1040), c) {
+        return TestResult::Fail("valid push rejected");
+    }
+    match mag.pop(c) {
+        Some(p) if p.as_ptr() as usize == 0x1040 => {}
+        _ => return TestResult::Fail("pop did not round-trip"),
+    }
+    if mag.pop(c).is_some() {
+        return TestResult::Fail("empty pop returned a block");
+    }
+    // Capacity bound: MAG_SIZE pushes land, the next is rejected.
+    for i in 0..MAG_SIZE {
+        if !mag.push(blk(0x1000 + i * 64), c) {
+            return TestResult::Fail("push below capacity rejected");
+        }
+    }
+    if mag.push(blk(0x2000), c) || mag.top != MAG_SIZE {
+        return TestResult::Fail("push past capacity accepted");
+    }
+    // Corrupt entry on top is discarded by pop, valid one below it
+    // still comes out.
+    mag.stack[MAG_SIZE - 1] = NonZeroU64::new(0x1008);
+    match mag.pop(c) {
+        Some(p) if p.as_ptr() as usize == 0x1000 + (MAG_SIZE - 2) * 64 => {}
+        _ => return TestResult::Fail("pop did not discard corrupt entry"),
+    }
+    // Corrupt `top` past capacity is clamped, not indexed blindly.
+    mag.top = MAG_SIZE + 99;
+    if mag.pop(c).is_none() || mag.top > MAG_SIZE {
+        return TestResult::Fail("corrupt top not clamped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_slab_magazine_bounds_checks);
+
+/// Test: central-list integer entries reject corrupt links and cycles.
+/// Private `CentralList` over real allocated blocks (word 0 is the
+/// link; canary word 1 untouched, blocks freed normally after).
+fn smoke_slab_central_corrupt_link_and_cycle() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let c = class_for(64).expect("class");
+    let layout = Layout::from_size_align(64, 16).expect("layout");
+    let mut blocks: [Option<NonNull<u8>>; 6] = [None; 6];
+    for slot in &mut blocks {
+        match alloc(layout) {
+            Ok(p) => *slot = Some(p),
+            Err(_) => return TestResult::Fail("central smoke alloc failed"),
+        }
+    }
+    let blk = |i: usize| blocks[i].expect("allocated").cast::<FreeBlock>();
+    let result = (|| {
+        // Valid FIFO order through integer linkage.
+        let mut list = CentralList::new_for_class(c);
+        // SAFETY: private list, exclusively owned live blocks.
+        unsafe {
+            list.push_legacy(blk(0));
+            list.push_legacy(blk(1));
+            if list.pop_legacy() != Some(blk(0)) || list.pop_legacy() != Some(blk(1)) {
+                return TestResult::Fail("central FIFO order broken");
+            }
+            // Corrupt head entry: pop truncates and leaks, never derefs.
+            list.push_legacy(blk(0));
+            list.head = NonZeroU64::new(0x1008);
+            if list.pop_front().is_some() || list.len != 0 || list.head.is_some() {
+                return TestResult::Fail("corrupt central head not truncated");
+            }
+            // Cycle x->y->x with len=2: pops exhaust the bound, then
+            // truncate instead of looping forever.
+            list.push_legacy(blk(2));
+            list.push_legacy(blk(3));
+            write_next(blk(3), block_entry(blk(2), c));
+            if list.pop_legacy() != Some(blk(2))
+                || list.pop_legacy() != Some(blk(3))
+                || list.pop_legacy().is_some()
+                || list.len != 0
+            {
+                return TestResult::Fail("central cycle not bounded");
+            }
+            // Corrupt next link: first pop succeeds, second truncates.
+            list.push_legacy(blk(4));
+            list.push_legacy(blk(5));
+            write_next(blk(4), NonZeroU64::new(0x1008));
+            if list.pop_legacy() != Some(blk(4)) || list.pop_legacy().is_some() || list.len != 0 {
+                return TestResult::Fail("corrupt central next not truncated");
+            }
+            // Corrupt chain endpoints leak the incoming chain.
+            list.append_chain(NonZeroU64::new(0x1008), block_entry(blk(5), c), 1);
+            if list.len != 0 || list.head.is_some() {
+                return TestResult::Fail("corrupt append_chain linked");
+            }
+            // Pending scan: misaligned node rejected without deref;
+            // capacity bound rejects past a full frame of candidates.
+            let mut scan = ReclaimScan::new();
+            let fake = NonNull::new(0x1008usize as *mut FreeBlock).expect("non-null");
+            if scan.push_pending(fake, c) {
+                return TestResult::Fail("misaligned pending node accepted");
+            }
+            let capacity = PAGE_SIZE_USIZE / class_size(c);
+            for _ in 0..capacity {
+                if !scan.push_pending(blk(0), c) {
+                    return TestResult::Fail("pending below capacity rejected");
+                }
+            }
+            if scan.push_pending(blk(0), c) {
+                return TestResult::Fail("pending past capacity accepted");
+            }
+        }
+        TestResult::Pass
+    })();
+    for p in blocks.iter().flatten() {
+        // SAFETY: allocated above with `layout`, held live since;
+        // only word 0 was overwritten as linkage.
+        unsafe { dealloc(*p, layout) };
+    }
+    result
+}
+kernel_test_in!("memory", smoke_slab_central_corrupt_link_and_cycle);
 
 /// Test: magazine spill to global. Push more than `MAG_SIZE`
 /// blocks back into the per-CPU magazine in quick succession;
@@ -2936,6 +3847,92 @@ fn smoke_slab_atomic_paths_masked_and_canaried() -> narf_kernel_test::TestResult
 }
 kernel_test_in!("memory", smoke_slab_atomic_paths_masked_and_canaried);
 
+/// GFP_ATOMIC whole-path smoke: refill reserves in sleepable context,
+/// then under a held spinlock allocate small (shared), large (shared
+/// reserve), and via the GFP API; exhaustion of an oversized atomic
+/// request is a fallible `None`, never a panic/hang; freeing under
+/// the lock parks/defers without blocking; refill restores floors.
+fn smoke_gfp_atomic_reserves_under_spinlock() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    refill_atomic_reserve();
+    let (large_before, _) = atomic_reserve_stats();
+    if large_before == 0 {
+        return TestResult::Fail("large atomic reserve did not refill");
+    }
+    let small = Layout::from_size_align(64, 8).expect("layout");
+    let large = Layout::from_size_align(8192, 8).expect("layout");
+    let huge = Layout::from_size_align(1 << 20, 8).expect("layout");
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    let (a, b, c, d) = {
+        let _guard = lock.lock();
+        (
+            alloc_gfp(small, crate::context::Gfp::ATOMIC),
+            alloc_shared_gfp(large, crate::context::Gfp::ATOMIC),
+            // No flags spelled: the held spinlock alone must route
+            // this onto the atomic path (backstop, no silent blocking).
+            alloc(small),
+            alloc_gfp(huge, crate::context::Gfp::ATOMIC),
+        )
+    };
+    if d.is_ok() {
+        return TestResult::Fail("oversized atomic alloc was not fallible");
+    }
+    let (Ok(a), Ok(b), Ok(c)) = (a, b, c) else {
+        return TestResult::Fail("atomic reserve missed under spinlock");
+    };
+    // Free under the lock: small parks in the magazine, large parks
+    // back into the reserve (or defers, counted by the heap ring).
+    {
+        let _guard = lock.lock();
+        // SAFETY: matching layouts, freed exactly once.
+        unsafe {
+            let _ = try_dealloc_atomic(a, small);
+            let _ = try_dealloc_atomic(c, small);
+            let _ = try_dealloc_atomic(b, large);
+        }
+    }
+    refill_atomic_reserve();
+    let (large_after, central) = atomic_reserve_stats();
+    if large_after < large_before {
+        return TestResult::Fail("large reserve did not refill after atomic use");
+    }
+    if central.contains(&0) {
+        return TestResult::Fail("a size class has no central atomic reserve");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_gfp_atomic_reserves_under_spinlock);
+
+/// Direct reclaim under a spinlock must defer, not run: domain
+/// reclaim unmaps pages under `pt_lock`, so reclaim entered holding
+/// a lock can deadlock against itself. The gate returns 0, counts
+/// the deferral, and publishes background reclaim instead.
+fn smoke_direct_reclaim_defers_under_spinlock() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    let before = direct_reclaim_deferred();
+    let freed = {
+        let _guard = lock.lock();
+        reclaim_empty_frames_to_buddy(64)
+    };
+    if freed != 0 {
+        return TestResult::Fail("direct reclaim ran inline under a spinlock");
+    }
+    if direct_reclaim_deferred() <= before {
+        return TestResult::Fail("gated direct reclaim was not counted as deferred");
+    }
+    // In IRQ context the gate must defer too, lock or no lock.
+    let before = direct_reclaim_deferred();
+    narf_lib::context::enter_irq();
+    let freed = reclaim_empty_frames_to_buddy(64);
+    narf_lib::context::exit_irq();
+    if freed != 0 || direct_reclaim_deferred() <= before {
+        return TestResult::Fail("direct reclaim ran inline in IRQ context");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_direct_reclaim_defers_under_spinlock);
+
 /// Stress: multi-class alloc/free churn asserting the no-double-issue
 /// invariants. Every live block carries an ownership tag (its own
 /// address ⊕ salt) in word 0; if the slab ever hands one block to two
@@ -3124,7 +4121,7 @@ fn smoke_slab_shrinker_detaches_before_free() -> narf_kernel_test::TestResult {
     // harness quiescence the sibling magazine smokes already assume.
     let mut parked = {
         let mut guard = CLASSES[c].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(c))
     };
 
     // Drain the current CPU's magazine into live holdings, so no stale
@@ -3169,7 +4166,7 @@ fn smoke_slab_shrinker_detaches_before_free() -> narf_kernel_test::TestResult {
     // finite snapshot it had before the scenario ran.
     let mut current = {
         let mut guard = CLASSES[c].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(c))
     };
     if current.scan.active {
         let head = current.scan.pending_head;
@@ -3426,11 +4423,11 @@ fn smoke_slab_shrinker_mixed_class_progress() -> narf_kernel_test::TestResult {
     // sibling magazine smokes already assume.
     let parked_smaller = {
         let mut guard = CLASSES[SMALLER].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(SMALLER))
     };
     let parked_page = {
         let mut guard = CLASSES[PAGE_CLASS].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(PAGE_CLASS))
     };
 
     // Drain the current CPU's magazines into live holdings, so no stale
@@ -3513,7 +4510,7 @@ fn smoke_slab_shrinker_mixed_class_progress() -> narf_kernel_test::TestResult {
 fn restore_parked_class_list(c: usize, mut parked: CentralList) {
     let mut current = {
         let mut guard = CLASSES[c].head.lock();
-        core::mem::replace(&mut *guard, CentralList::new())
+        core::mem::replace(&mut *guard, CentralList::new_for_class(c))
     };
     if current.scan.active {
         let head = current.scan.pending_head;

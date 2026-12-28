@@ -17,9 +17,8 @@
 //! Acted on beyond ownership: `time_offset=`, `discard` (freed clusters
 //! are discarded), `errors=` (continue / panic / remount-ro on a critical
 //! I/O error), `keep_last_dots` (trailing dots/spaces in new names),
-//! `zero_size_dir` (directories report size 0), and `allow_utime=` is
-//! recorded (the VFS `set_times` hook carries no caller identity to check
-//! it against).
+//! `zero_size_dir` (directories report size 0), and `allow_utime=` (who
+//! besides the owner may set times).
 //!
 //! LINUX-GAP: `iocharset=` (NARF decodes exFAT's UTF-16 names to UTF-8 with
 //! no NLS table) and the deprecated `utf8`/`debug`/`namecase=`/`codepage=`
@@ -42,8 +41,10 @@ pub struct ExfatOpts {
     pub keep_last_dots: bool,
     /// `zero_size_dir`: directories report `st_size` 0.
     pub zero_size_dir: bool,
-    /// `allow_utime=`: recorded; see module docs.
-    pub allow_utime: u16,
+    /// `allow_utime=`: the permission bits that let those who do not own a
+    /// file set its times (`exfat_allow_set_time`). Without the option they
+    /// are those that `dmask` leaves.
+    pub allow_utime: Option<u16>,
     /// `sys_tz` / `time_offset=`: minutes to ADD to an on-disk timestamp
     /// that carries no UTC offset of its own.
     pub tz_offset_min: i16,
@@ -58,9 +59,14 @@ impl ExfatOpts {
             errors: ErrorsPolicy::Continue,
             keep_last_dots: false,
             zero_size_dir: false,
-            allow_utime: 0,
+            allow_utime: None,
             tz_offset_min: 0,
         }
+    }
+
+    /// [`Self::allow_utime`] as `__exfat_fill_super` leaves it.
+    pub fn allow_utime(&self) -> u16 {
+        self.allow_utime.unwrap_or(!self.owners.dmask) & 0o022
     }
 
     /// `exfat_make_mode(sbi, attr, 0777)`:
@@ -131,7 +137,7 @@ fn apply(opts: &mut ExfatOpts, opt: Opt<'_>) -> Result<(), FsError> {
         }
         "sys_tz" => fsopts::flag_only(opt.value)?,
         "allow_utime" => {
-            opts.allow_utime = fsopts::uint_value(opt.value, 8)? as u16;
+            opts.allow_utime = Some((fsopts::uint_value(opt.value, 8)? & 0o022) as u16);
         }
         "iocharset" => fsopts::string_value(opt.value)?,
         "errors" => {
@@ -205,6 +211,18 @@ fn smoke_exfat_opts_match_linux() -> TestResult {
     }
     if opts.make_mode(true, true) != 0o755 {
         return TestResult::Fail("exFAT has no rodir: READONLY must not touch a directory");
+    }
+    // `exfat_fill_super`: by default those that may write to a directory.
+    for (line, want) in [
+        ("dmask=0022", 0),
+        ("dmask=0002", 0o020),
+        ("umask=0", 0o022),
+        ("dmask=0,allow_utime=0002", 0o002),
+        ("allow_utime=0777", 0o022),
+    ] {
+        if parse(line, 0, 0, 0o022).map(|opts| opts.allow_utime()) != Ok(want) {
+            return TestResult::Fail("allow_utime= is not Linux's");
+        }
     }
     for line in [
         "bogus",

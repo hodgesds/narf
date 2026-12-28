@@ -12,7 +12,7 @@
 //! key is for names ([`super::names`]): what is kept for a device or about one
 //! has it, where Linux has a `struct net_device *`.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -162,13 +162,12 @@ pub fn redirect_port(key: &str, ifindex: u32) -> u32 {
 
 /// `net->ifindex` of every namespace: the search for the number of its next device
 /// starts here. A namespace that is not in it starts after its `lo`.
-static NEXT_IFINDEX: IrqSafeSpinLock<BTreeMap<u64, u32>> = IrqSafeSpinLock::new(BTreeMap::new());
+static NEXT_IFINDEX: IrqSafeSpinLock<TcbMap<u64, u32>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Ifindexes of devices that exist only in the frame-ring registry (they
 /// never call [`super::register`]), given on first sight. They are in the initial
 /// namespace.
-static REGISTRY_IFINDEX: IrqSafeSpinLock<BTreeMap<String, u32>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static REGISTRY_IFINDEX: IrqSafeSpinLock<TcbMap<String, u32>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `net->dev_by_index` of namespace `net_ns_id`: the numbers that are in use there,
 /// those that are kept for a device on its way among them.

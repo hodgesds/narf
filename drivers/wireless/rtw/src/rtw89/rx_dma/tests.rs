@@ -594,9 +594,10 @@ fn smoke_rtw89_rx_current_native_authority_precedes_allocation_and_dma_reads() -
     use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MmioRegion, PcieAddr};
     use narf_capabilities::{Cap, Write};
     // Fresh live BusDevice/Write fixture authority, minted via the
-    // safe `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+    // safe `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    let authority = Cap::<BusDeviceCap, Write>::bootstrap();
+    let authority = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut words = vec![0u32; 0x10000 / 4];
     let region = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),

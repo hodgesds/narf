@@ -858,9 +858,10 @@ pub async fn uas_command<P: UasPipes>(
     mut data: UasData<'_>,
     timeout_ms: u64,
 ) -> Result<UasReply, MscError> {
-    if data.len() > 4096 {
+    if data.len() > narf_block::MAX_BLOCK_SIZE as usize {
         // One TD per stream per command, staged in the stream's
-        // DMA page; the MSC layer chunks to this bound already.
+        // DMA buffer; the MSC layer chunks to a page, or to one
+        // block of a disk whose blocks are larger.
         return Err(MscError::BadLength);
     }
     pipes.resume_hub_port(hub_port).await;
@@ -1762,6 +1763,21 @@ mod tests {
             assert!(st.written[0].1.iter().all(|&b| b == 0xA5));
             assert_eq!(st.commands.len(), 2);
         }
+        // One block of the largest size is one command; more is none.
+        let block = alloc::vec![0x5Au8; 65537];
+        let write = |len: usize| {
+            drive(uas_exchange(
+                &fixture,
+                &shared,
+                0,
+                None,
+                &cb,
+                UasData::Out(&block[..len]),
+            ))
+        };
+        assert_eq!(write(65536).unwrap(), 65536);
+        assert!(matches!(write(65537), Err(MscError::BadLength)));
+        assert_eq!(fixture.state.lock().written.len(), 2);
         // CHECK CONDITION surfaces parsed sense.
         {
             let mut sense = [0u8; 18];

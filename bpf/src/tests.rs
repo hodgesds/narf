@@ -68,9 +68,10 @@ unsafe impl narf_tracing::TypedProbe for OtherTypedTraceSample {
 /// `load`/`asm`/`diff_run` helpers the hand-written cases use — there is one
 /// comparison in this crate and the fuzzer goes through it.
 mod jit_fuzz;
+mod perf;
 mod sockmap;
 
-// Minted once, at first use, and cached — `Cap::bootstrap()` allocates an
+// Minted once, at first use, and cached — `Cap::bootstrap_with` allocates an
 // object-table slot per call, so calling it per test would leak a slot per
 // smoke run.
 fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
@@ -79,10 +80,10 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            BpfProgLoad,
-            Grant,
-        >::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -1430,7 +1431,7 @@ fn smoke_bpf_sleepable_confinement_is_per_poll() -> TestResult {
     if unsafe { Pks::save() } != neutral {
         return TestResult::Fail("sleepable BPF leaked domain rights while parked");
     }
-    if wrapped.as_mut().poll(&mut cx) != Poll::Ready(true) {
+    if wrapped.as_mut().poll(&mut cx) != Poll::Ready(Some(true)) {
         return TestResult::Fail("sleepable BPF was not confined on resume");
     }
     // SAFETY: active backend; completion must also restore the caller's state.
@@ -1473,8 +1474,11 @@ fn smoke_bpf_probe_attach_fires() -> TestResult {
         return TestResult::Fail("load rejected the probe program");
     };
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
 
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
@@ -1540,8 +1544,11 @@ fn smoke_bpf_typed_probe_reads_declared_field() -> TestResult {
         return TestResult::Fail("typed program accepted a raw context execution");
     }
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
         return TestResult::Fail("typed attach failed");
@@ -1595,8 +1602,11 @@ fn smoke_bpf_typed_probe_direct_field_load_reads_bytes() -> TestResult {
         return TestResult::Fail("direct typed program accepted a raw context execution");
     }
 
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     if crate::attach::attach_probe(&attach_cap, &install_cap, probe_id, prog.clone()).is_err() {
         return TestResult::Fail("direct typed attach failed");
@@ -1667,8 +1677,11 @@ fn smoke_bpf_probe_attach_rejects_sleepable_program() -> TestResult {
     let Ok(prog) = load("sleepy", insns, Context::Sleepable) else {
         return TestResult::Fail("load rejected a sleepable program");
     };
-    let attach_cap = Cap::<crate::prog::BpfAttach, Grant>::bootstrap();
-    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap();
+    let attach_cap =
+        Cap::<crate::prog::BpfAttach, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let install_cap = Cap::<ProbeHandlerInstall, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let probe_id = dispatch::reserve_probe_id();
     // A probe site runs with IRQs masked, so it provides `Atomic` and only
     // `Atomic`. The mismatch is a type error at attach (spec §4.5).
@@ -4347,7 +4360,7 @@ use crate::map::{
     BpfMap, BpfMapCap, MapAttr, MapError, MapKind, BPF_ANY, BPF_EXIST, BPF_F_LOCK, BPF_NOEXIST,
 };
 
-/// Cached for the same reason [`load_cap`] is: `Cap::bootstrap()` allocates an
+/// Cached for the same reason [`load_cap`] is: `Cap::bootstrap_with` allocates an
 /// object-table slot per call.
 fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
     use narf_lib::sync::IrqSafeSpinLock;
@@ -4355,8 +4368,10 @@ fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ =
-            alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<BpfMapCap, Grant>::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -4967,7 +4982,8 @@ fn smoke_bpf_map_create_needs_live_cap() -> TestResult {
     checked(|| {
         // Possession is not authority: the cap is checked live at every entry,
         // so a revoked one fails even though the caller still holds it.
-        let cap = Cap::<BpfMapCap, Grant>::bootstrap();
+        let cap = Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let attr = MapAttr {
             kind: MapKind::Array,
             key_size: 4,
@@ -6771,6 +6787,84 @@ fn smoke_bpf_domain_confines_cross_domain_writes() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("bpf", smoke_bpf_domain_confines_cross_domain_writes);
+
+/// BPF-specific PKS verification fixture (TCG-runnable; the silicon
+/// run is the operator's, and the generic opt-in instrument is
+/// separate): map storage is mediated from FRAME, and an
+/// enforcement fault inside the BPF scope is contained by
+/// `domain::run_guarded` — the interp/kfunc path — instead of
+/// panicking. Skips where PKS is absent.
+#[cfg(target_arch = "x86_64")]
+fn smoke_bpf_pks_verify_map_mediation_and_guarded_fault() -> TestResult {
+    use narf_arch::x86_64::Features;
+    use narf_lib::id::DomainId;
+    use narf_memory::paging::{map_4kb, read_cr3, unmap_4kb, PtFlags};
+    use narf_memory::{alloc_frame, free_frame, VirtAddr};
+
+    // SAFETY: CPUID is always legal.
+    if !unsafe { Features::probe() }.pks {
+        return TestResult::Skip("PKS not exposed");
+    }
+    // Mediated map access from neutral FRAME state: the bytes are
+    // BPF-keyed in the map store, the accessor copies through the
+    // scope.
+    let Ok(map) = mk(MapKind::Array, 4, 8, 4) else {
+        return TestResult::Fail("array map create failed");
+    };
+    if map
+        .ops()
+        .update(&k32(1), &0xB9F5_7003u64.to_le_bytes(), 0)
+        .is_err()
+    {
+        return TestResult::Fail("mediated map update failed");
+    }
+    let mut out = [0u8; 8];
+    if map.ops().lookup(&k32(1), &mut out).is_err() || u64::from_le_bytes(out) != 0xB9F5_7003 {
+        return TestResult::Fail("mediated map lookup did not round-trip");
+    }
+    if narf_memory::bpf_map_store::stats().0 == 0 {
+        return TestResult::Fail("map storage is not in the map store");
+    }
+    // Guarded enforcement fault: a store into a SCHED-keyed page
+    // from inside the BPF scope must be contained, not panic.
+    // SAFETY: read_cr3 is always safe.
+    let pml4 = unsafe { read_cr3() };
+    let Ok(frame) = alloc_frame() else {
+        return TestResult::Fail("alloc_frame failed");
+    };
+    let va = VirtAddr::new(0x0000_0102_0000_4000);
+    // SAFETY: live PML4 modification into an empty range.
+    let mapped = unsafe {
+        map_4kb(
+            pml4,
+            va,
+            frame.start_address(),
+            PtFlags::WRITABLE | PtFlags::pk(DomainId::SCHED.raw()),
+        )
+    };
+    if mapped.is_err() {
+        free_frame(frame);
+        return TestResult::Fail("map_4kb of a test page failed");
+    }
+    let confined = crate::domain::enter();
+    let contained = crate::domain::run_guarded(|| {
+        // SAFETY: store expected to PK-fault; the trampoline
+        // contains it.
+        unsafe { core::ptr::write_volatile(va.raw() as *mut u8, 1) };
+    });
+    drop(confined);
+    // SAFETY: live PML4 modification.
+    unsafe {
+        let _ = unmap_4kb(pml4, va);
+    }
+    free_frame(frame);
+    if contained.is_ok() {
+        return TestResult::Fail("guarded cross-domain store was not contained");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("bpf", smoke_bpf_pks_verify_map_mediation_and_guarded_fault);
 
 fn load_socket_filter(
     name: &str,

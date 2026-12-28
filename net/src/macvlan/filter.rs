@@ -12,8 +12,8 @@
 //! change where nothing may wait for that lock; then it is passed on later
 //! ([`crate::rx_mode`]).
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use super::port::{Mac, Port};
 use super::{port_of_id, EADDRINUSE, EADDRNOTAVAIL, EBUSY, EINVAL, ENODEV, MACVLAN_FLAG_NOPROMISC};
@@ -35,13 +35,13 @@ pub(crate) struct McFilter {
     /// what is for a group that it did not join.
     ip_groups: bool,
     /// In order.
-    groups: Vec<Mac>,
+    groups: TcbVec<Mac>,
 }
 
 impl McFilter {
     /// `macvlan_compute_filter` for a device with these flags and groups.
     fn compute(all: bool, groups: impl Iterator<Item = Mac>) -> Self {
-        let mut groups: Vec<Mac> = groups.chain(core::iter::once([0xff; 6])).collect();
+        let mut groups: TcbVec<Mac> = groups.chain(core::iter::once([0xff; 6])).collect();
         groups.sort_unstable();
         Self {
             all,
@@ -58,7 +58,7 @@ impl McFilter {
 }
 
 /// The references a macvlan or ipvlan device holds on its lower device.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RxMode {
     /// The device's own address, on the list of unicast addresses.
     mac: Option<Mac>,
@@ -66,7 +66,16 @@ pub(crate) struct RxMode {
     allmulti: bool,
     /// The addresses of the device's lists, in order, and whether it is the
     /// unicast one.
-    addrs: Vec<(Mac, bool)>,
+    addrs: TcbVec<(Mac, bool)>,
+}
+
+impl PartialEq for RxMode {
+    fn eq(&self, other: &Self) -> bool {
+        self.mac == other.mac
+            && self.promisc == other.promisc
+            && self.allmulti == other.allmulti
+            && self.addrs.as_slice() == other.addrs.as_slice()
+    }
 }
 
 impl RxMode {
@@ -150,7 +159,7 @@ pub(crate) struct OwnMode {
     promisc: bool,
     allmulti: bool,
     /// In order.
-    addrs: Vec<(Mac, bool)>,
+    addrs: TcbVec<(Mac, bool)>,
 }
 
 /// The addresses of `list` in order, and whether it is the unicast one.
@@ -165,7 +174,9 @@ impl OwnMode {
         Self {
             promisc: dev.promisc,
             allmulti: dev.allmulti,
-            addrs: in_order(&iface::dev_hw_addrs(dev.net_ns_id, dev.ifindex)),
+            addrs: in_order(&iface::dev_hw_addrs(dev.net_ns_id, dev.ifindex))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -174,7 +185,7 @@ impl OwnMode {
         Self {
             promisc: config.promiscuous,
             allmulti: config.all_multicast,
-            addrs: in_order(&config.addresses),
+            addrs: in_order(&config.addresses).into_iter().collect(),
         }
     }
 
@@ -512,7 +523,7 @@ impl MacvlanControl {
     /// `ask` about the lower device (`macvlan_dev_real_dev`), by the kernel's own
     /// name of it.
     fn lower<T>(&self, ask: impl FnOnce(&str) -> crate::nic::Result<T>) -> crate::nic::Result<T> {
-        let port: Arc<Port> = port_of_id(self.id).ok_or(ENODEV)?;
+        let port: TcbArc<Port> = port_of_id(self.id).ok_or(ENODEV)?;
         ask(&port.dev_name)
     }
 }

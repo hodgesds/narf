@@ -322,8 +322,8 @@ fn gpio_int_item(pin: u16, level: bool, polarity: u8) -> ResourceItem {
         wake: false,
         pin_config: 0,
         debounce_timeout: 0,
-        pins: alloc::vec![pin],
-        resource_source: String::from("\\GPI0"),
+        pins: narf_aml::shared_vec_of([pin]),
+        resource_source: narf_aml::SharedString::from("\\GPI0"),
         resource_source_index: 0,
     }
 }
@@ -342,8 +342,8 @@ fn smoke_acpi_gpio_aei_plan_matches_linux() -> TestResult {
             wake: false,
             pin_config: 0,
             debounce_timeout: 0,
-            pins: Vec::new(), // no pin: skipped
-            resource_source: String::from("\\GPI0"),
+            pins: narf_aml::shared_vec(), // no pin: skipped
+            resource_source: narf_aml::SharedString::from("\\GPI0"),
             resource_source_index: 0,
         },
     ];

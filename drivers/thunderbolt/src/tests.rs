@@ -108,7 +108,9 @@ fn smoke_tb_rejects_unrelated_intel_device() -> TestResult {
             cfg_phys: PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap();
+    let cap =
+        Cap::<BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     match nhi::probe(dev, cap) {
         Err(ProbeError::NotForThisDriver) => TestResult::Pass,
         Err(_) => TestResult::Fail("thunderbolt: non-TB device rejected with wrong error"),

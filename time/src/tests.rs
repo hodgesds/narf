@@ -678,7 +678,8 @@ fn smoke_time_wall_offset_and_leap_smear() -> TestResult {
 
     wall::__test_reset();
 
-    let cap: Cap<WallClock, Write> = Cap::bootstrap();
+    let cap: Cap<WallClock, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // Setting an offset of 1_000_000_000 ns (1s) must show up in now_wall().
     if set_wall_offset(&cap, 1_000_000_000).is_err() {

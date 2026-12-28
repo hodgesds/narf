@@ -55,7 +55,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "HD Audio controller",
-        target_domain: "scratch",
+        target_domain: "input",
         required_caps: "BusDevice:Write",
     },
     register: do_register,

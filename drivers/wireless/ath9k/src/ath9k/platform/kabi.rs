@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Module platform: the kernel names ath9k uses, over `narf-module-rt` and
 //! the KABI (`modules/src/kabi.rs`).
@@ -263,6 +264,46 @@ pub trait WirelessNetIface: compat::narf_net::Interface {
 pub mod dma {
     use super::*;
 
+    #[derive(Clone, Debug)]
+    pub struct DmaDevice {
+        token: u64,
+        mask: u64,
+    }
+    impl DmaDevice {
+        pub fn for_token(token: u64, mask: u64) -> Result<Self, NoMemory> {
+            if token == 0 || mask < u32::MAX.into() {
+                return Err(NoMemory);
+            }
+            Ok(Self { token, mask })
+        }
+        pub fn alloc_coherent_masked(
+            &self,
+            len: usize,
+            _domain: super::compat::narf_lib::id::DomainId,
+            mask: u64,
+        ) -> Result<DmaBuffer, NoMemory> {
+            let bits = addr_bits(mask.min(self.mask));
+            let (mut cpu, mut bus, mut got) = (0, 0, 0);
+            // SAFETY: mutable local outputs; the kernel checks the retained
+            // device token and bounds the mapped allocation to the mask.
+            let handle = unsafe {
+                ffi::narf_dma_alloc_mapped(self.token, len, bits, &mut cpu, &mut bus, &mut got)
+            };
+            if handle == 0 || cpu == 0 || got < len {
+                return Err(NoMemory);
+            }
+            Ok(DmaBuffer {
+                cpu,
+                bus,
+                len: got,
+                origin: Origin::Scoped {
+                    dev: self.token,
+                    handle,
+                },
+            })
+        }
+    }
+
     /// Device-visible address.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct DmaAddr(u64);
@@ -309,6 +350,7 @@ pub mod dma {
     enum Origin {
         Pooled { pool: usize, class: usize },
         Direct { handle: u64 },
+        Scoped { dev: u64, handle: u64 },
     }
 
     /// A coherent buffer: `len` bytes at `cpu` (CPU) / `bus` (device).
@@ -458,6 +500,9 @@ pub mod dma {
                     cpu: self.cpu,
                     bus: self.bus,
                 }),
+                Origin::Scoped { dev, handle } => {
+                    let _ = unsafe { ffi::narf_dma_free(dev, handle) };
+                }
                 Origin::Direct { handle } => {
                     // SAFETY: `handle` came from this module's allocation on
                     // this device and is freed exactly once, here.
@@ -799,6 +844,10 @@ pub mod compat {
         pub use super::super::dma::{DmaBuffer, DmaDirection, NoMemory};
         use super::narf_lib::id::DomainId;
 
+        pub fn alloc_staging(len: usize, domain: DomainId) -> Result<DmaBuffer, NoMemory> {
+            alloc_coherent(len, domain)
+        }
+
         pub fn alloc_coherent(len: usize, _domain: DomainId) -> Result<DmaBuffer, NoMemory> {
             super::super::dma::alloc_coherent_masked(len, u64::MAX)
         }
@@ -929,6 +978,16 @@ pub mod compat {
     pub mod narf_bus {
         use super::super::ffi;
         use super::narf_capabilities::{Cap, CapType, Read, Write};
+
+        pub mod dma {
+            pub fn configure_masked(
+                _device: &super::BusDevice,
+                mask: u64,
+            ) -> Result<super::super::super::dma::DmaDevice, super::super::super::dma::NoMemory>
+            {
+                super::super::super::dma::DmaDevice::for_token(super::super::super::device(), mask)
+            }
+        }
 
         /// The bound function's device capability type.
         #[derive(Debug)]
@@ -1264,11 +1323,12 @@ pub mod compat {
             }
         }
 
-        pub fn install_handler_named(
+        pub fn install_handler_named_domain(
             _vector: u8,
             name: &'static str,
             cookie: u64,
             handler: fn(u64) -> IrqStatus,
+            _domain: u8,
         ) {
             *NAME.lock() = Some(name);
             *HANDLER.lock() = Some(handler);

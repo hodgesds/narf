@@ -21,7 +21,7 @@ fn setup(
             .lps_request()
             .map_err(|_| "LPS source request")?
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut bytes = vec![0; 128];
     bytes[..4].copy_from_slice(b"N21Z");
     bytes[4..8].copy_from_slice(&[1, 0, 128, 0]);

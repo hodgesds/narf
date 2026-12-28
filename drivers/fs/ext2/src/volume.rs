@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! ext2 volume management.
 //!
@@ -30,7 +31,7 @@ use narf_filesystem::writeback::{self, BackingDevInfo, InodeWritebackOps, WbInod
 use narf_filesystem::{
     BlockMapping, DirOps, FolioSlice, FsError, FsInstance, PageCache, PAGE_SIZE,
 };
-use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
+use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -74,7 +75,7 @@ const SCRATCH_POOL_LEN: usize = 16;
 /// pays one submit→await round-trip per buffer instead of one per logical
 /// block — with a 512-byte LBS that's 128 LBAs per request, so mmap'ing a big
 /// DSO (Mesa/Qt6, MBs) does ~128× fewer device round-trips than a per-block
-/// read (16× fewer than the previous 4 KiB buffer). `narf_io::alloc_coherent`
+/// read (16× fewer than the previous 4 KiB buffer). `narf_io::alloc_staging`
 /// now backs this with a single physically-contiguous 64 KiB (order-4) region,
 /// which the virtio-blk driver DMAs through one data descriptor.
 const SCRATCH_BUF_BYTES: usize = 65536;
@@ -284,7 +285,11 @@ pub(super) fn __test_scratch_waitqueue_wakes_and_handoffs() -> bool {
 
     // A returned buffer selects the oldest waiter. Cancelling that selected
     // future before it polls again must hand the free capacity to the next.
-    return_scratch(&io, Cap::<DmaBuffer, Write>::bootstrap());
+    return_scratch(
+        &io,
+        Cap::<DmaBuffer, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
+    );
     if FIRST_WAKES.load(Ordering::Relaxed) != 1 || SECOND_WAKES.load(Ordering::Relaxed) != 0 {
         return false;
     }
@@ -320,6 +325,9 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// deadlock under cooperative async). A device op pops its own buffer
     /// from the pool, so concurrent reads/writes never share scratch.
     io: IrqSafeSpinLock<VolumeIo>,
+    /// The device blocks being written: a write of a part of one, like a page
+    /// of a larger filesystem block, reads the rest first.
+    write_claims: narf_filesystem::block_node::BlockClaims,
     /// The volume's page cache: one tree for the block-device mapping
     /// (`bdev_mapping`, inode 0 — metadata keyed by device page). An `Arc`
     /// so it can also be registered with the central memory reclaimer as a
@@ -868,6 +876,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut sb_bytes = vec![0u8; 1024];
         Self::read_byte_range_into(device, io, 1024, &mut sb_bytes).await?;
         let superblock = Superblock::parse(&sb_bytes).ok_or(FsError::Unsupported)?;
+        sb_state::check_block_size(&superblock, io.lbs)?;
         // Geometry first: Linux rejects impossible geometry at mount
         // (`ext4_fill_super`); the divisions and allocations below
         // (`block_size`, `block_group_count`, the descriptor table) assume it.
@@ -964,7 +973,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         };
         let mut pool = Vec::with_capacity(SCRATCH_POOL_LEN);
         for _ in 0..SCRATCH_POOL_LEN {
-            let buffer = alloc_coherent(scratch_bytes, domain)
+            let buffer = alloc_staging(scratch_bytes, domain)
                 .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
             pool.push(register_with_cap(buffer));
         }
@@ -1098,6 +1107,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 dev,
             )),
             inode_update_lock: Mutex::new(()),
+            write_claims: narf_filesystem::block_node::BlockClaims::new(),
             allocation_lock: Mutex::new(()),
             root_inode: IrqSafeSpinLock::new(None),
             read_only: core::sync::atomic::AtomicBool::new(read_only),
@@ -1654,6 +1664,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let io = self.io.lock();
             (io.lbs, io.scratch_bytes)
         };
+        let end = byte_off + src.len() as u64;
+        let blocks = byte_off / lbs as u64..end.div_ceil(lbs as u64);
+        let _claimed = self.write_claims.claim(blocks).await;
         let mut cursor = 0usize;
         while cursor < src.len() {
             let abs = byte_off + cursor as u64;

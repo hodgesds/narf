@@ -256,7 +256,7 @@ fn accel() -> Option<&'static NttOps> {
 }
 
 /// Forward NTT in place.
-#[inline]
+#[inline(never)]
 pub(crate) fn ntt(a: &mut Poly) {
     match accel() {
         Some(o) => (o.ntt)(&mut a.c),
@@ -265,7 +265,7 @@ pub(crate) fn ntt(a: &mut Poly) {
 }
 
 /// Inverse NTT times `2^32` in place.
-#[inline]
+#[inline(never)]
 pub(crate) fn invntt_tomont(a: &mut Poly) {
     match accel() {
         Some(o) => (o.invntt_tomont)(&mut a.c),
@@ -388,6 +388,7 @@ pub(crate) fn exceeds(a: &Poly, bound: i32) -> i32 {
 
 /// `out[i] = Σ_j row[j] ∘ v[j]`, reduced into `(−q, q)` (one row of
 /// a matrix-vector product in `T_q`, Montgomery scaled).
+#[inline(never)]
 pub(crate) fn dot_montgomery(out: &mut Poly, row: &[Poly], v: &[Poly], tmp: &mut Poly) {
     *out = Poly::ZERO;
     for (a, b) in row.iter().zip(v.iter()) {

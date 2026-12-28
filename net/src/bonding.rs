@@ -61,11 +61,12 @@ mod proc;
 mod sysfs;
 mod xmit;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::workqueue::{DelayedWork, Workqueue};
@@ -255,12 +256,20 @@ impl BondParams {
 
 /// What the bond has put into a device's receive filter, or wants there: one
 /// promiscuity and one allmulti reference and one reference per address.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 struct RxMode {
     promisc: bool,
     allmulti: bool,
     /// `(address, unicast)`.
-    addrs: Vec<([u8; 6], bool)>,
+    addrs: TcbVec<([u8; 6], bool)>,
+}
+
+impl PartialEq for RxMode {
+    fn eq(&self, other: &Self) -> bool {
+        self.promisc == other.promisc
+            && self.allmulti == other.allmulti
+            && self.addrs.as_slice() == other.addrs.as_slice()
+    }
 }
 
 /// One enslaved device (`struct slave`).
@@ -297,7 +306,7 @@ struct Slave {
     /// The receive filter entries the bond holds on the device.
     rx: RxMode,
     /// The VLAN ids, `(protocol, id)`, the bond holds on the device.
-    vids: Vec<(u16, u16)>,
+    vids: TcbVec<(u16, u16)>,
     /// `tlb_info.load`: bytes per second its peers got (balance-tlb,
     /// balance-alb).
     tlb_load: u64,
@@ -311,7 +320,7 @@ struct Slave {
 #[derive(Debug)]
 struct BondState {
     params: BondParams,
-    slaves: Vec<Slave>,
+    slaves: TcbVec<Slave>,
     /// `curr_active_slave` / `primary_slave`, [`DevUid::NONE`] for none.
     curr_active: DevUid,
     primary: DevUid,
@@ -322,7 +331,7 @@ struct BondState {
     open: bool,
     rr_tx_counter: u32,
     /// `usable_slaves`: what the hashing modes choose from.
-    usable: Vec<DevUid>,
+    usable: TcbVec<DevUid>,
     igmp_retrans: u32,
     /// Monitor rounds left in which the peers are told of the active slave.
     send_peer_notif: u32,
@@ -390,11 +399,10 @@ impl Drop for BondDev {
 }
 
 /// Every bond, oldest first.
-static BONDS: IrqSafeSpinLock<Vec<Arc<BondDev>>> = IrqSafeSpinLock::new(Vec::new());
+static BONDS: IrqSafeSpinLock<TcbVec<Arc<BondDev>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_BONDS: AtomicUsize = AtomicUsize::new(0);
 /// The bond of each slave (`dev->rx_handler_data`).
-static SLAVES: IrqSafeSpinLock<BTreeMap<DevUid, Arc<BondDev>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static SLAVES: IrqSafeSpinLock<TcbMap<DevUid, Arc<BondDev>>> = IrqSafeSpinLock::new(TcbMap::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn active() -> bool {
@@ -555,14 +563,14 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         uid,
         state: IrqSafeSpinLock::new(BondState {
             params: BondParams::new(),
-            slaves: Vec::new(),
+            slaves: TcbVec::new(),
             curr_active: DevUid::NONE,
             primary: DevUid::NONE,
             force_primary: false,
             curr_arp_slave: DevUid::NONE,
             open: false,
             rr_tx_counter: 0,
-            usable: Vec::new(),
+            usable: TcbVec::new(),
             igmp_retrans: 0,
             send_peer_notif: 0,
             rx_mode: RxMode::default(),
@@ -638,7 +646,7 @@ fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
 
 /// The bonds of one namespace (`bond_net->dev_list`), oldest first.
 fn bonds_in(net_ns_id: u64) -> Vec<Arc<BondDev>> {
-    let mut bonds: Vec<Arc<BondDev>> = BONDS.lock().clone();
+    let mut bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
     bonds.retain(|b| b.dev().is_some_and(|d| d.net_ns_id == net_ns_id));
     bonds
 }
@@ -761,7 +769,7 @@ fn ensure_notifier() {
 /// Delete every bond, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let bonds: Vec<Arc<BondDev>> = BONDS.lock().clone();
+    let bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
     for bond in bonds {
         bond_destroy(&bond);
     }

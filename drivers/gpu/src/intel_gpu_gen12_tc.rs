@@ -21,8 +21,8 @@ struct ColdOwner {
     ports: u8,
     aux_owned: u8,
 }
-static COLD: narf_lib::mutex::Mutex<alloc::vec::Vec<ColdOwner>> =
-    narf_lib::mutex::Mutex::new(alloc::vec::Vec::new());
+static COLD: narf_lib::mutex::Mutex<narf_lib::tcb_arena::TcbVec<ColdOwner>> =
+    narf_lib::mutex::Mutex::new(narf_lib::tcb_arena::TcbVec::new());
 
 const fn is_adlp_family(family: Gen12Platform) -> bool {
     matches!(

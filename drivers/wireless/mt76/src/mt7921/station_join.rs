@@ -2994,7 +2994,7 @@ impl<B: Backend> Session<B> {
         let mut ap_associated = false;
         let mut installed_ptk = false;
         let mut protect_teardown = false;
-        let result = async {
+        let result = crate::future_heap::build(|| async {
             if setup {
                 self.stage(Stage::ScanSetup);
                 self.scan_setup(info).await?;
@@ -3112,7 +3112,9 @@ impl<B: Backend> Session<B> {
             note_join_step("authenticate with", bss.bssid);
             let aid = loop {
                 let _ = self.abort_join_roc(&mut join_roc).await;
-                let attempt = async {
+                // Keep the exchange's temporary frames separate from the
+                // join and its retry plan, including on PMKSA fallback.
+                let attempt = crate::future_heap::build(|| async {
                     // Each try's `drv_mgd_prepare_tx` renews the join grant
                     // inside `mlme_exchange`.
                     let auth_result: Result<_, Error> = async {
@@ -3238,7 +3240,7 @@ impl<B: Backend> Session<B> {
                         },
                     )
                     .await
-                }
+                })
                 .await;
                 match attempt {
                     Ok(aid) => {
@@ -3574,7 +3576,7 @@ impl<B: Backend> Session<B> {
 
             self.check_station_tx()?;
             Ok(aid)
-        }
+        })
         .await;
 
         match result {

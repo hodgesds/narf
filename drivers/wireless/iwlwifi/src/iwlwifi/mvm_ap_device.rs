@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Original API77 netdev uses the common AP role/SME/key/data owner.
 //! Socket/provider callbacks execute before native State; terminal Work owns
@@ -759,7 +760,7 @@ impl Device {
         for bytes in &output {
             if let (Some(rx), Ok(memory)) = (
                 &mut state.receive,
-                super::super::runtime::dma_alloc(bytes.len()),
+                narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0),
             ) {
                 let mut frame = Frame::new(memory, bytes.len() as u32);
                 frame.payload_mut().copy_from_slice(bytes);

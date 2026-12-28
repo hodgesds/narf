@@ -8,7 +8,7 @@
 //! minted by the userspace namespace layer and select independent rule,
 //! conntrack, and NAT stores here.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::sync::Arc;
 
 use narf_capabilities::{Cap, CapKind, CapType, Invoke};
@@ -65,7 +65,10 @@ pub struct NetfilterAdminHandle {
 impl NetfilterAdminHandle {
     pub fn mint(net_ns_id: u64, rights: NetfilterRights) -> Self {
         Self {
-            cap: Some(Cap::bootstrap()),
+            cap: Some(
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+            ),
             net_ns_id,
             rights,
         }
@@ -128,8 +131,8 @@ impl NetfilterNamespace {
     }
 }
 
-static NAMESPACES: IrqSafeSpinLock<BTreeMap<u64, Arc<NetfilterNamespace>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static NAMESPACES: IrqSafeSpinLock<TcbMap<u64, Arc<NetfilterNamespace>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Resolve (and, on first use, create) the state for `id`.
 pub fn get(id: u64) -> Arc<NetfilterNamespace> {

@@ -18,7 +18,8 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -58,8 +59,8 @@ struct Sock {
     readiness: Arc<Readiness>,
 }
 
-static SOCKS: IrqSafeSpinLock<BTreeMap<u32, Arc<IrqSafeSpinLock<Sock>>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static SOCKS: IrqSafeSpinLock<TcbMap<u32, Arc<IrqSafeSpinLock<Sock>>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Open a new ICMPv6 socket in the initial network namespace.

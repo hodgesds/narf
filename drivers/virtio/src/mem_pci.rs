@@ -169,14 +169,14 @@ impl VirtioMemPci {
         while !qsize.is_power_of_two() {
             qsize -= 1;
         }
-        let queue_dma = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let queue_dma = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout = VirtqueueLayout::new(qsize.max(2), queue_dma.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
         // VIRTIO_MSI_NO_VECTOR: polled completion, as before.
         // SAFETY: caller-owned device; layout is coherent DMA.
         let queue_notify_off = unsafe { setup_queue(&common, 0, &layout, 0xFFFF) }?;
-        let request_dma = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let request_dma = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         let config = Self::read_config_stable(&common, &device_cfg)?;
@@ -525,12 +525,19 @@ pub fn poll_config() -> Result<(), VirtioMemError> {
 /// interrupt, and the periodic fallback cannot lose an edge.
 pub fn spawn_config_pump() {
     const POLL_CYCLES: u64 = 330_000_000;
-    narf_scheduler::spawn_stackful(async move {
-        loop {
-            narf_time::sleep_cycles(POLL_CYCLES).await;
-            let _ = poll_config();
-        }
-    });
+    // Declared MEMORY_MGR (#4011 S4): virtio-mem is memory
+    // hotplug, its queues label MEMORY_MGR, and reconcile only
+    // onlines/offlines memory blocks through FRAME memory
+    // services; no foreign tagged heap on the path.
+    narf_scheduler::spawn_stackful_in_domain(
+        async move {
+            loop {
+                narf_time::sleep_cycles(POLL_CYCLES).await;
+                let _ = poll_config();
+            }
+        },
+        DomainId::MEMORY_MGR,
+    );
 }
 
 pub fn is_probed() -> bool {

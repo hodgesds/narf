@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Built-in platform: the kernel's own crates, re-exported unchanged.
 
@@ -47,15 +48,103 @@ pub mod time {
 
 /// Coherent DMA memory.
 pub mod dma {
-    pub use narf_io::{
-        alloc_coherent, alloc_coherent_masked, alloc_coherent_masked_unzeroed, DmaBuffer,
-    };
+    pub use narf_io::DmaBuffer;
+    use narf_io::{DmaDevice, IoError};
     pub use narf_lib::id::DomainId;
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    // ath11k's built-in PCI frontend owns one radio. Bind its actual
+    // requester once; a CPU driver-domain label never identifies a radio.
+    static DEVICE: IrqSafeSpinLock<Option<(narf_bus::BusAddr, DmaDevice)>> =
+        IrqSafeSpinLock::new(None);
+
+    pub fn configure(device: &narf_bus::BusDevice) -> Result<(), IoError> {
+        // A second, distinct radio is still refused: this frontend owns
+        // one. The same function is always re-configured, never served
+        // from the cache: `pci_remove` blocks the device and releases
+        // its default IOMMU domain, so after a rescan/reprobe the cached
+        // `DmaDevice` would map into the detached old domain while the
+        // function is attached to a fresh one (every ring/refill would
+        // fault).
+        if let Some((address, _)) = DEVICE.lock().as_ref() {
+            if *address != device.addr {
+                return Err(IoError::DomainMismatch);
+            }
+        }
+        let configured = narf_bus::dma::configure(device).and_then(|mut dma| {
+            dma.dma_set_mask_and_coherent(super::super::super::mhi::ATH11K_PCI_COHERENT_DMA_MASK)?;
+            Ok(dma)
+        });
+        let dma = match configured {
+            Ok(dma) => dma,
+            Err(error) => {
+                // Do not keep serving the stale requester after a failed
+                // re-configure (e.g. the function is still DMA-blocked).
+                let mut current = DEVICE.lock();
+                if current
+                    .as_ref()
+                    .is_some_and(|(address, _)| *address == device.addr)
+                {
+                    *current = None;
+                }
+                return Err(error);
+            }
+        };
+        let mut current = DEVICE.lock();
+        match current.as_ref() {
+            Some((address, _)) if *address != device.addr => Err(IoError::DomainMismatch),
+            // Same function: replace unconditionally with the fresh
+            // context (current default domain, mask and coherence).
+            _ => {
+                *current = Some((device.addr, dma));
+                Ok(())
+            }
+        }
+    }
+
+    fn device() -> Option<DmaDevice> {
+        DEVICE.lock().as_ref().map(|(_, dma)| dma.clone())
+    }
+
+    pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+        alloc_coherent_masked(len, domain, u64::MAX)
+    }
+
+    pub fn alloc_coherent_masked(
+        len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, IoError> {
+        match device() {
+            Some(dma) => {
+                narf_io::alloc_coherent_for(&dma, len, domain, mask.min(dma.coherent_dma_mask()))
+            }
+            None => narf_io::DmaDevice::coherent().alloc_coherent_masked(len, domain, mask),
+        }
+    }
+
+    pub fn alloc_coherent_masked_unzeroed(
+        len: usize,
+        domain: DomainId,
+        mask: u64,
+    ) -> Result<DmaBuffer, IoError> {
+        match device() {
+            Some(dma) => narf_io::alloc_coherent_for_unzeroed(
+                &dma,
+                len,
+                domain,
+                mask.min(dma.coherent_dma_mask()),
+            ),
+            None => {
+                narf_io::DmaDevice::coherent().alloc_coherent_masked_unzeroed(len, domain, mask)
+            }
+        }
+    }
 }
 
 /// Interrupt handlers (hard-IRQ context, built in).
 pub mod irq {
-    pub use narf_interrupts::{install_handler_named, remove_handler, IrqStatus};
+    pub use narf_interrupts::{install_handler_named_domain, remove_handler, IrqStatus};
 }
 
 /// Firmware lookup through the trusted loader authority.

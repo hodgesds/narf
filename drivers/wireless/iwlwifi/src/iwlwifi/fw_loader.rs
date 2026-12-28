@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! iwlwifi firmware download orchestrator — Stage 3.
 //!
@@ -92,12 +93,20 @@ pub trait DmaAllocator {
 /// until the loader or its caller is done with them.
 #[allow(missing_debug_implementations)] // TODO(narf): no Debug impl yet
 pub struct DmaAllocatorImpl {
+    dma: narf_io::DmaDevice,
     buffers: Vec<narf_io::DmaBuffer>,
 }
 
 impl DmaAllocatorImpl {
     pub fn new() -> Self {
         Self {
+            buffers: Vec::new(),
+            dma: narf_io::DmaDevice::coherent(),
+        }
+    }
+    pub fn new_for(dma: narf_io::DmaDevice) -> Self {
+        Self {
+            dma,
             buffers: Vec::new(),
         }
     }
@@ -114,7 +123,9 @@ impl DmaAllocator for DmaAllocatorImpl {
         // narf_io::alloc_coherent returns a DmaBuffer that automatically
         // frees its PhysFrame on drop. We store it in our `buffers` Vec
         // to keep it alive.
-        let buf = narf_io::alloc_coherent(size, narf_lib::id::DomainId::DRIVER_0)
+        let buf = self
+            .dma
+            .alloc_coherent(size, narf_lib::id::DomainId::DRIVER_0)
             .expect("iwlwifi: failed to allocate coherent DMA memory");
         let ptr = buf.as_mut_ptr();
         let phys = buf.dma_addr().raw();

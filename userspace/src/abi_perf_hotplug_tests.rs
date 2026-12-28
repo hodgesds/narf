@@ -181,8 +181,8 @@ kernel_test_in!(
 
 /// A CPU that is down has no breakpoint armed. Those of its events are armed again
 /// when it is back, unless it was unplugged.
-#[cfg(target_arch = "x86_64")]
 fn smoke_abi_perf_breakpoints_of_a_cpu_that_comes_back() -> TestResult {
+    #[cfg(target_arch = "x86_64")]
     use narf_arch::x86_64::debugreg;
     use narf_linux_perf_uapi::{HW_BREAKPOINT_W, PERF_TYPE_BREAKPOINT};
     const ADDR: u64 = 0x1_0000;
@@ -208,6 +208,9 @@ fn smoke_abi_perf_breakpoints_of_a_cpu_that_comes_back() -> TestResult {
             Some(fd) if fd >= 0 => fd as u64,
             _ => return Err("could not open a breakpoint of a CPU"),
         };
+        #[cfg(target_arch = "aarch64")]
+        let armed = || narf_arch::aarch64::debug::watchpoints_at(ADDR, true).perf != 0;
+        #[cfg(target_arch = "x86_64")]
         let armed = || {
             let enabled = debugreg::enabled(debugreg::armed());
             (0..4).any(|n| enabled & (1 << n) != 0 && debugreg::__test_read_dr(n) == ADDR)
@@ -227,7 +230,6 @@ fn smoke_abi_perf_breakpoints_of_a_cpu_that_comes_back() -> TestResult {
         Ok(())
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!(
     "syscall_abi/perf",
     smoke_abi_perf_breakpoints_of_a_cpu_that_comes_back

@@ -28,6 +28,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{device, device_in, Key};
@@ -233,7 +234,7 @@ struct NeighUpdate {
     create: bool,
 }
 
-static NEIGH: IrqSafeSpinLock<Vec<NamespacedNeigh>> = IrqSafeSpinLock::new(Vec::new());
+static NEIGH: IrqSafeSpinLock<TcbVec<NamespacedNeigh>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn now_ns() -> u64 {
     narf_scheduler::narf_time::monotonic_ns()
@@ -252,7 +253,10 @@ fn iface_namespace(iface: &str) -> u64 {
 /// LINUX-GAP: `neigh_alloc` refuses the new neighbour if no other can go
 /// ("neighbor table overflow"), which lets whoever fills the table keep
 /// everybody else from reaching a new neighbour.
-fn make_room(table: &mut Vec<NamespacedNeigh>, now_ns: u64) -> Option<FailedNeigh> {
+fn make_room(
+    table: &mut narf_lib::tcb_arena::TcbVec<NamespacedNeigh>,
+    now_ns: u64,
+) -> Option<FailedNeigh> {
     if table.len() < GC_THRESH3 {
         return None;
     }
@@ -620,7 +624,7 @@ struct NamespacedRouter {
     router: DefaultRouter,
 }
 
-static ROUTERS: IrqSafeSpinLock<Vec<NamespacedRouter>> = IrqSafeSpinLock::new(Vec::new());
+static ROUTERS: IrqSafeSpinLock<TcbVec<NamespacedRouter>> = IrqSafeSpinLock::new(TcbVec::new());
 
 pub fn routers() -> Vec<DefaultRouter> {
     routers_in(0)

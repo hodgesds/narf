@@ -119,7 +119,7 @@ const _: () = assert!(
 
 /// The kernel's own authority to create arenas.
 ///
-/// Minted once and leaked. `Cap::bootstrap()` allocates an object-table slot per
+/// Minted once and leaked. `Cap::bootstrap_with` allocates an object-table slot per
 /// call, so calling it per arena would leak a slot per arena — and this is a
 /// *kernel* authority anyway, distinct from the credential check `bpf(2)`
 /// performs on the calling task.
@@ -127,10 +127,12 @@ pub fn kernel_arena_cap() -> &'static ArenaCap {
     static SLOT: IrqSafeSpinLock<Option<&'static ArenaCap>> = IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            narf_memory::bpf_arena::BpfArena,
-            Grant,
-        >::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<narf_memory::bpf_arena::BpfArena, Grant>::bootstrap_with(
+                &crate::creator::creator(),
+            )
+            .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")
@@ -682,16 +684,16 @@ mod smokes {
         }
     }
 
-    /// Minted once — `Cap::bootstrap()` costs an object-table slot per call.
+    /// Minted once — `Cap::bootstrap_with` costs an object-table slot per call.
     fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         static SLOT: IrqSafeSpinLock<Option<&'static Cap<BpfProgLoad, Grant>>> =
             IrqSafeSpinLock::new(None);
         let mut g = SLOT.lock();
         if g.is_none() {
-            let c: &'static _ =
-                alloc::boxed::Box::leak(alloc::boxed::Box::new(
-                    Cap::<BpfProgLoad, Grant>::bootstrap(),
-                ));
+            let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+                Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+            ));
             *g = Some(c);
         }
         g.expect("just installed")
@@ -1338,7 +1340,8 @@ mod smokes {
     /// A revoked `Cap<BpfArena, Grant>` can neither reserve a slot nor grow a
     /// group it already handed out.
     fn smoke_bpf_arena_revoked_cap_cannot_create_a_group() -> TestResult {
-        let cap = ArenaCap::bootstrap();
+        let cap = ArenaCap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let mut group = match ArenaGroup::new(&cap) {
             Ok(g) => g,
             Err(_) => return TestResult::Fail("ArenaGroup::new failed with a live cap"),

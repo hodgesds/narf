@@ -219,7 +219,7 @@ impl Owner {
         elements: &[u8],
         pwe: SaePwe,
         session: impl FnOnce(&SaeJoin, [u8; 6], [u8; 6]) -> Result<SaeSession, &'static str>,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<AuthenticationStatus, &'static str> {
         let link = self
             .prepared_active_link()
@@ -320,7 +320,7 @@ impl Owner {
         commit: Vec<u8>,
         plan: &mut JoinPlan,
         sae: &mut SaeSession,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(AuthenticationStatus, Option<(Vec<u8>, u16)>), &'static str> {
         if let Some((version, request)) = self.mcc_request()? {
             let reply = self
@@ -397,7 +397,7 @@ impl Owner {
         local: [u8; 6],
         queue: u16,
         timing: (u16, u8),
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<AssociationStatus, &'static str> {
         let active = self
             .prepared_active_link()

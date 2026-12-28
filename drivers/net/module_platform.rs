@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Runtime used by the wired drivers' shared hardware code. Module DMA
 //! carries separate CPU and bus addresses; neither may stand in for the other.
@@ -11,8 +12,10 @@ pub use narf_bus::{map_bar, BusDevice, MmioRegion};
 pub use narf_io::DmaBuffer;
 
 #[cfg(feature = "builtin")]
-pub fn alloc_dma(_device: &BusDevice, len: usize) -> Result<DmaBuffer, ()> {
-    narf_io::alloc_coherent(len, narf_lib::id::DomainId::DRIVER_0).map_err(|_| ())
+pub fn alloc_dma(device: &BusDevice, len: usize) -> Result<DmaBuffer, ()> {
+    let dma = narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| ())?;
+    dma.alloc_coherent(len, narf_lib::id::DomainId::DRIVER_0)
+        .map_err(|_| ())
 }
 
 #[cfg(feature = "builtin")]

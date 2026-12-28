@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: pin shared PCM backing and map it for the audio requester.
 
 //! narf-audio — PCM audio subsystem.
 //!
@@ -42,6 +43,7 @@ use narf_drivers_audio_core::{native_firmware, native_irq, native_pci, native_pc
 pub use narf_drivers_audio_ens137x as ens137x;
 pub use narf_drivers_audio_hda::{hda, hda_codec};
 pub use narf_drivers_audio_intel8x0 as intel8x0;
+mod creator;
 pub mod hda_params;
 pub mod msbc;
 pub mod sbc;
@@ -335,8 +337,8 @@ impl AudioWriter {
 
     /// Zero-copy submit: forwards a `(shmem_handle, byte_offset,
     /// byte_len)` triple to the backend. The PCM bytes already
-    /// live in the kernel-coherent shmem region; the device reads
-    /// them in place. Same blocking + completion semantics as
+    /// live in the shmem region; a request-owned mapping pins the
+    /// pages while the device reads them. Same completion semantics as
     /// `submit`.
     ///
     /// The payload must be physically contiguous — i.e. it must
@@ -371,8 +373,27 @@ impl AudioWriter {
         if (byte_offset & 0xFFF) + byte_len > 4096 {
             return Err(AudioWriteError::UnsupportedFormat);
         }
-        let phys =
-            narf_shmem::phys_at(shmem_handle, byte_offset).ok_or(AudioWriteError::StreamClosed)?;
+        let end = byte_offset
+            .checked_add(byte_len)
+            .ok_or(AudioWriteError::UnsupportedFormat)?;
+        if end > narf_shmem::len_of(shmem_handle).ok_or(AudioWriteError::StreamClosed)? {
+            return Err(AudioWriteError::UnsupportedFormat);
+        }
+        // Preserve the existing kernel handle contract while retaining its
+        // registered owner's frames through completion and failed unmap.
+        let owner = narf_shmem::pid_of(shmem_handle).ok_or(AudioWriteError::StreamClosed)?;
+        let pin = narf_shmem::pin(shmem_handle, owner).ok_or(AudioWriteError::StreamClosed)?;
+        let phys = pin
+            .phys_at(byte_offset)
+            .ok_or(AudioWriteError::StreamClosed)?;
+        let offset = (phys & 0xfff) as usize;
+        let pages = narf_io::sg::PageList::new(
+            alloc::vec![narf_memory::PhysAddr::new(phys & !0xfff)],
+            4096,
+            narf_lib::id::DomainId::USERSPACE_K,
+        )
+        .map_err(|_| AudioWriteError::StreamClosed)?
+        .with_owner(alloc::boxed::Box::new(pin));
         if self.stream.name() == "intel-hda" {
             return Err(AudioWriteError::UnsupportedFormat);
         }
@@ -398,8 +419,13 @@ impl AudioWriter {
             format: format_code,
             rate: rate_code,
         };
-        snd_pci::play_buffer_phys(params, phys, byte_len as u32)
-            .map_err(|_| AudioWriteError::StreamClosed)?;
+        snd_pci::play_buffer_pages(
+            params,
+            alloc::sync::Arc::new(pages),
+            offset,
+            byte_len as u32,
+        )
+        .map_err(|_| AudioWriteError::StreamClosed)?;
         Ok(byte_len / bpf)
     }
 }
@@ -495,7 +521,8 @@ impl AudioReader {
 /// initcalls call this; userspace consumers eventually receive a
 /// derived cap from the audio server.
 pub fn bootstrap_writer() -> Cap<AudioStreamCap, Write> {
-    Cap::<AudioStreamCap, Write>::bootstrap()
+    Cap::<AudioStreamCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 // ── Init wiring ─────────────────────────────────────────────────────

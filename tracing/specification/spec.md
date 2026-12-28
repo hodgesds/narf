@@ -87,6 +87,9 @@ pub fn remove_probe(p: Probe);
 
 pub fn install_probe_observer(observer: fn(u32, ProbeArgs));
 pub fn install_event_observer(observer: fn(u64, &[u8]));
+/// x86_64: told of the address, the old and the new bytes before `arm` or
+/// `disarm` patches a probe site.
+pub fn install_text_poke_observer(observer: fn(u64, &[u8], &[u8]));
 pub fn register_named_probe(name: &'static str) -> Result<u32, NamedProbeError>;
 pub fn named_probe_id(name: &str) -> Option<u32>;
 pub fn fire(probe_id: u32, args: ProbeArgs);

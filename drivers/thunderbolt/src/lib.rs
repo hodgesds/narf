@@ -39,6 +39,11 @@ pub mod adapter;
 pub mod cm;
 #[cfg(feature = "builtin")]
 pub mod control;
+#[cfg(all(
+    feature = "builtin",
+    any(feature = "kernel-test", target_arch = "x86_64")
+))]
+mod creator;
 #[cfg(feature = "builtin")]
 mod dataring;
 #[cfg(feature = "builtin")]
@@ -92,7 +97,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "USB4/Thunderbolt NHI host controller",
-        target_domain: "scratch",
+        target_domain: "host",
         required_caps: "BusDevice:Write,DmaBuffer:Write",
     },
     register: do_register,

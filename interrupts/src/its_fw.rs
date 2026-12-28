@@ -45,30 +45,43 @@ pub struct MsiMap {
 }
 
 /// One PCI host bridge's MSI description.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DtPciHost {
     pub segment: u16,
     pub mask: u32,
     /// Empty with `has_msi_map == false` ⇒ identity (msi-parent or none).
-    pub maps: Vec<MsiMap>,
+    /// Arena-backed: the whole firmware description is kept in a
+    /// static (`FIRMWARE`) read on MSI bind from bus/driver
+    /// context, so none of its buffers may key to a domain.
+    pub maps: narf_lib::tcb_arena::TcbVec<MsiMap>,
     pub has_msi_map: bool,
 }
+
+impl PartialEq for DtPciHost {
+    fn eq(&self, other: &Self) -> bool {
+        self.segment == other.segment
+            && self.mask == other.mask
+            && self.maps.as_slice() == other.maps.as_slice()
+            && self.has_msi_map == other.has_msi_map
+    }
+}
+impl Eq for DtPciHost {}
 
 /// Everything discovery found.
 #[derive(Clone, Debug, Default)]
 pub struct GicFirmware {
     pub source: Source,
-    pub its: Vec<ItsNode>,
+    pub its: narf_lib::tcb_arena::TcbVec<ItsNode>,
     /// Redistributor regions `(base, len)`, walked frame by frame.
-    pub rd_regions: Vec<(u64, u64)>,
+    pub rd_regions: narf_lib::tcb_arena::TcbVec<(u64, u64)>,
     /// Explicit frame stride (DT `redistributor-stride`).
     pub rd_stride: Option<u64>,
     /// ACPI GICC per-CPU redistributor frames `(mpidr_aff, base)`, used when
     /// the MADT has no GICR structures.
-    pub gicc_rd: Vec<(u32, u64)>,
-    pub pci_hosts: Vec<DtPciHost>,
+    pub gicc_rd: narf_lib::tcb_arena::TcbVec<(u32, u64)>,
+    pub pci_hosts: narf_lib::tcb_arena::TcbVec<DtPciHost>,
     /// Copy of the IORT, when ACPI provided one.
-    pub iort: Option<Vec<u8>>,
+    pub iort: Option<narf_lib::tcb_arena::TcbVec<u8>>,
 }
 
 /// Pack an MPIDR the way `GICR_TYPER[63:32]` and `narf_arch`'s
@@ -483,12 +496,12 @@ pub fn parse_fdt(blob: &[u8], fw: &mut GicFirmware) -> bool {
                 if n.gic_v3 {
                     let nr = n.rd_regions.unwrap_or(1).max(1) as usize;
                     fw.rd_regions
-                        .extend(regs.iter().skip(1).take(nr).filter(|r| r.1 != 0));
+                        .extend(regs.iter().skip(1).take(nr).filter(|r| r.1 != 0).copied());
                     fw.rd_stride = n.rd_stride.filter(|s| *s != 0);
                 }
                 // Only host bridges; PCI-PCI bridge nodes nest under them.
                 if n.pci && !parent.pci {
-                    let mut maps = Vec::new();
+                    let mut maps = narf_lib::tcb_arena::TcbVec::new();
                     if let Some((at, len)) = n.msi_map {
                         let mut p = at;
                         while p + 16 <= at + len {

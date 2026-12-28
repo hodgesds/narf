@@ -36,7 +36,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "Intel PCIe Bluetooth controller",
-        target_domain: "net",
+        target_domain: "input",
         required_caps: "BusDevice:Write,DmaBuffer:Write,Firmware:Read,Bluetooth:Write",
     },
     register: do_register => i32,

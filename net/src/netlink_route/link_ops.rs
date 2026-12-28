@@ -10,6 +10,7 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::any::Any;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use super::nsid;
 use crate::iface::DevUid;
@@ -339,7 +340,7 @@ pub fn slave_changelink(name: &str, data: &[u8]) -> Result<(), i32> {
     (ops.slave_changelink)(&master, name, data)
 }
 
-static KINDS: IrqSafeSpinLock<Vec<&'static RtnlLinkOps>> = IrqSafeSpinLock::new(Vec::new());
+static KINDS: IrqSafeSpinLock<TcbVec<&'static RtnlLinkOps>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `rtnl_link_register`: -EEXIST for a kind already registered.
 pub fn rtnl_link_register(ops: &'static RtnlLinkOps) -> Result<(), i32> {
@@ -375,7 +376,7 @@ pub fn rtnl_link_ops_get(kind: &str) -> Option<&'static RtnlLinkOps> {
 /// `dev->rtnl_link_ops`.
 pub fn ops_of(dev: &str) -> Option<&'static RtnlLinkOps> {
     ensure_builtin();
-    let kinds: Vec<&'static RtnlLinkOps> = KINDS.lock().clone();
+    let kinds: Vec<&'static RtnlLinkOps> = KINDS.lock().iter().copied().collect();
     kinds.into_iter().find(|k| (k.owns)(dev))
 }
 

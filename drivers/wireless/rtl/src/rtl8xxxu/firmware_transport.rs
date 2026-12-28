@@ -14,6 +14,7 @@
 //! firmware-ready nor radio-ready publishes a station or authorizes packets.
 
 use alloc::sync::Arc;
+use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::platform::firmware::FirmwareError;
@@ -257,7 +258,9 @@ impl Executable {
         &self,
         future: impl core::future::Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
-        let mut future = core::pin::pin!(future);
+        // Type-erased heap future (#4035): polling the caller's future
+        // inline inlined its whole state machine into this frame.
+        let mut future = crate::future_heap::build(move || future);
         core::future::poll_fn(|cx| {
             self.invoke(|| future.as_mut().poll(cx))
                 .unwrap_or_else(|e| core::task::Poll::Ready(Err(e)))

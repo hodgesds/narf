@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! One shared native EE view for async wireless control and synchronous stack
 //! drains. No executor task is needed to complete DHCP/native packet receipts.
@@ -581,7 +582,7 @@ impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'stati
                 })?;
             (publication, self.lifecycle.generation())
         };
-        let buffer = crate::platform::io::alloc_coherent(
+        let buffer = crate::platform::io::alloc_staging(
             bytes.len(),
             crate::platform::lib::id::DomainId::DRIVER_0,
         )
@@ -786,7 +787,7 @@ impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'stati
                 return Ok(Vec::new());
             }
             for bytes in &frames {
-                if let Ok(buffer) = crate::platform::io::alloc_coherent(
+                if let Ok(buffer) = crate::platform::io::alloc_staging(
                     bytes.len(),
                     crate::platform::lib::id::DomainId::DRIVER_0,
                 ) {

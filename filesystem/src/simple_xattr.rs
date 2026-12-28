@@ -10,9 +10,9 @@
 //! `user.*` is limited, as anyone who may write the file sets those
 //! (`simple_xattr_set_limited`). The others need a capability.
 
-use alloc::collections::BTreeMap;
-use alloc::string::String;
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::FsError;
 
@@ -25,7 +25,7 @@ const XATTR_CREATE: u32 = 1;
 const XATTR_REPLACE: u32 = 2;
 
 /// The attributes of one inode, by name.
-pub type Attrs = BTreeMap<String, Vec<u8>>;
+pub type Attrs = TcbMap<ArenaString, TcbVec<u8>>;
 
 /// `simple_xattr_limits_inc`: whether there is room for a `user.*` attribute
 /// with a value of `size` bytes. One that it replaces still counts.
@@ -50,7 +50,7 @@ pub fn set(
     name: &str,
     value: Vec<u8>,
     flags: u32,
-) -> Result<Option<Vec<u8>>, FsError> {
+) -> Result<Option<TcbVec<u8>>, FsError> {
     if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 {
         return Err(FsError::InvalidData);
     }
@@ -66,7 +66,10 @@ pub fn set(
     } else if flags & XATTR_REPLACE != 0 {
         return Err(FsError::NotFound);
     }
-    Ok(attrs.insert(String::from(name), value))
+    Ok(attrs.insert(
+        ArenaString::copy_from_str(name),
+        value.into_iter().collect(),
+    ))
 }
 
 /// `simple_xattr_list`: the names, each with a NUL after it. The syscall layer
@@ -106,13 +109,13 @@ fn smoke_simple_xattr_user_limits() -> TestResult {
     {
         return TestResult::Fail("one inode does not take 128 KiB of values, or takes more");
     }
-    if attrs.len() != 2 || attrs.get("user.a") != Some(&half()) {
+    if attrs.len() != 2 || attrs.get("user.a").map(|v| v.as_slice()) != Some(half().as_slice()) {
         return TestResult::Fail("a refused attribute changed the others");
     }
     attrs.remove("user.b");
     if set(&mut attrs, "user.a", Vec::new(), XATTR_CREATE) != Err(FsError::Busy)
         || set(&mut attrs, "user.c", Vec::new(), XATTR_REPLACE) != Err(FsError::NotFound)
-        || set(&mut attrs, "user.a", alloc::vec![1], XATTR_REPLACE) != Ok(Some(half()))
+        || set(&mut attrs, "user.a", alloc::vec![1], XATTR_REPLACE) != Ok(Some(half().into()))
         || set(&mut attrs, "system.a", Vec::new(), 0) != Err(FsError::Unsupported)
     {
         return TestResult::Fail("the flags or the namespace of an attribute were ignored");

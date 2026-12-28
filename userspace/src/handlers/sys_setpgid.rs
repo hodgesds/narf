@@ -147,7 +147,11 @@ pub(crate) fn sys_setpgid(ctx: &mut dyn TrapContext) {
         target
     } else {
         let g = pgid_from_user(pgid_arg as u64);
-        if g == 0 { 0 } else { process_state_key(g) }
+        if g == 0 {
+            0
+        } else {
+            process_state_key(g)
+        }
     };
     let value = if group == target {
         target

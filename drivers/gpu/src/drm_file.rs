@@ -19,7 +19,6 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -56,19 +55,20 @@ pub struct DrmFile {
     /// then whoever issues ioctls on it unless it was ever master.
     pid: AtomicU64,
     /// `drm_file::client_name`.
-    name: IrqSafeSpinLock<Option<String>>,
+    name: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbString>>,
 }
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Every open file, oldest first (Linux keeps `filelist` youngest first and
 /// `drm_clients_info` walks it backwards).
-static FILES: IrqSafeSpinLock<Vec<Arc<DrmFile>>> = IrqSafeSpinLock::new(Vec::new());
+static FILES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<DrmFile>>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// An open's registration; dropping it removes the file from the list
 /// (drm_close_helper's `list_del(&file_priv->lhead)`).
 #[derive(Debug)]
-pub struct DrmFileHandle(Arc<DrmFile>);
+pub struct DrmFileHandle(narf_lib::tcb_arena::TcbArc<DrmFile>);
 
 impl DrmFileHandle {
     /// `drm_file_alloc` + drm_open_helper's `list_add(&priv->lhead,
@@ -86,7 +86,7 @@ impl DrmFileHandle {
     /// CAP_SYS_ADMIN: `drm_file_alloc`'s `file->authenticated =
     /// capable(CAP_SYS_ADMIN)`.
     pub(crate) fn open_as(card: u32, minor: u32, open_id: u64, sys_admin: bool) -> Self {
-        let file = Arc::new(DrmFile {
+        let file = narf_lib::tcb_arena::TcbArc::new(DrmFile {
             card,
             minor,
             open_id,
@@ -100,15 +100,16 @@ impl DrmFileHandle {
     }
 
     /// The registered file.
-    pub fn file(&self) -> &Arc<DrmFile> {
+    pub fn file(&self) -> &narf_lib::tcb_arena::TcbArc<DrmFile> {
         &self.0
     }
 }
 
 impl Drop for DrmFileHandle {
     fn drop(&mut self) {
-        let me = Arc::as_ptr(&self.0);
-        FILES.lock().retain(|f| Arc::as_ptr(f) != me);
+        FILES
+            .lock()
+            .retain(|f| !narf_lib::tcb_arena::TcbArc::ptr_eq(f, &self.0));
     }
 }
 
@@ -151,7 +152,7 @@ impl DrmFile {
 
     /// The client name set with SET_CLIENT_NAME, if any.
     pub fn client_name(&self) -> Option<String> {
-        self.name.lock().clone()
+        self.name.lock().as_ref().map(|n| String::from(n.as_str()))
     }
 
     /// `drm_ioctl.c::drm_set_client_name` for an already copied-in name:
@@ -168,7 +169,7 @@ impl DrmFile {
                 return Err(FsError::InvalidData);
             }
             // Every byte is ASCII-graphic, so the bytes are UTF-8.
-            Some(String::from(
+            Some(narf_lib::tcb_arena::TcbString::copy_from_str(
                 core::str::from_utf8(name).map_err(|_| FsError::InvalidData)?,
             ))
         };
@@ -211,7 +212,7 @@ pub fn set_client_name_ioctl(
 }
 
 /// The open files of card `card`, oldest first.
-pub fn files_of(card: u32) -> Vec<Arc<DrmFile>> {
+pub fn files_of(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<DrmFile>> {
     FILES
         .lock()
         .iter()

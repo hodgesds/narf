@@ -19,7 +19,7 @@ use narf_wireless::{reg::RegulatoryDomain, BssInfo};
 
 async fn checked<T>(
     fence: &ScanFence,
-    policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+    policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     future: impl Future<Output = Result<T, &'static str>>,
 ) -> Result<T, &'static str> {
     let mut future = pin!(future);
@@ -70,7 +70,7 @@ impl Owner {
         channels: &[u8],
         ssids: &[Vec<u8>],
         source: TxPowerSource,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<Vec<BssInfo>, &'static str> {
         // Only a signed program sends REDUCE_TX_POWER before the scan.
         let signed = matches!(source, TxPowerSource::Signed(..));
