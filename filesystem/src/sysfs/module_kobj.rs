@@ -59,7 +59,7 @@ pub fn module_kobject(name: &str) -> Arc<Kobject> {
         k.modes.lock().insert("uevent", 0o200);
         k.store_attrs.lock().insert(
             "uevent",
-            Arc::new(move |data: &[u8]| {
+            crate::published::store(move |data: &[u8]| {
                 // store_uevent → kobject_synth_uevent.
                 if let Some(k) = weak.upgrade() {
                     kobject_emit_uevent_from_write(&k, data);

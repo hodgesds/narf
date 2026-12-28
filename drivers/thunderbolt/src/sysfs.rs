@@ -318,7 +318,7 @@ use narf_filesystem::sysfs::{
     get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
     kobject_remove_attr, Kobject,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::security::{self, AuthorizeWrite};
 use super::topology::Domain;
@@ -326,7 +326,7 @@ use super::topology::Domain;
 /// Names currently published per domain, so a router that leaves
 /// the topology is withdrawn instead of lingering as a stale
 /// `authorized` target at a route a replacement may reuse.
-static PUBLISHED: IrqSafeSpinLock<Vec<(u32, Vec<String>)>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: SharedRegistryLock<Vec<(u32, Vec<String>)>> = SharedRegistryLock::new(Vec::new());
 
 fn devices_dir() -> Arc<Kobject> {
     let root = get_root();

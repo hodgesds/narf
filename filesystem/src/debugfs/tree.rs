@@ -27,14 +27,16 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, shared_box, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_scheduler::domain_scope::NestedDomainScope;
 
+use crate::published::{self, Published};
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
-/// A text file's show callback (`single_open`'s `show(struct seq_file *)`):
-/// append the file's text to the buffer, or fail the read.
-pub type ShowFn = dyn Fn(&mut String) -> Result<(), FsError> + Send + Sync;
+/// A text file's show callback (`single_open`'s `show(struct seq_file *)`)
+/// as the file keeps it: the file's text, or the read's error.
+pub type ShowFn = dyn Fn() -> Result<String, FsError> + Send + Sync;
 /// A show callback that waits (on hardware, on a driver's service pass).
 pub type ShowAsyncFn = dyn Fn() -> FsFuture<'static, String> + Send + Sync;
 /// A write handler: takes the whole written buffer; success consumes it.
@@ -54,12 +56,12 @@ enum Body {
     /// offsets continue that rendering.
     Text {
         show: Option<Show>,
-        store: Option<Box<StoreFn>>,
+        store: Option<Arc<StoreFn>>,
     },
     /// A positioned binary file.
     Binary {
-        read: Box<ReadAtFn>,
-        write: Option<Box<WriteAtFn>>,
+        read: Arc<ReadAtFn>,
+        write: Option<Arc<WriteAtFn>>,
     },
 }
 
@@ -89,11 +91,18 @@ impl DebugFile {
     where
         F: Fn(&mut String) -> Result<(), FsError> + Send + Sync + 'static,
     {
+        let show = Published::new(show);
         Self {
             mode,
             size: 0,
             body: Body::Text {
-                show: Some(Show::Sync(Box::new(show))),
+                show: Some(Show::Sync(shared_box(move || {
+                    show.text(|show| {
+                        let mut text = String::new();
+                        show(&mut text)?;
+                        Ok(text)
+                    })
+                }))),
                 store: None,
             },
         }
@@ -104,11 +113,14 @@ impl DebugFile {
     where
         F: Fn() -> FsFuture<'static, String> + Send + Sync + 'static,
     {
+        let show = Published::new(show);
         Self {
             mode,
             size: 0,
             body: Body::Text {
-                show: Some(Show::Async(Box::new(show))),
+                show: Some(Show::Async(shared_box(move || {
+                    show.text_async(|show| show())
+                }))),
                 store: None,
             },
         }
@@ -124,7 +136,7 @@ impl DebugFile {
             size: 0,
             body: Body::Text {
                 show: None,
-                store: Some(Box::new(store)),
+                store: Some(published::store(store)),
             },
         }
     }
@@ -139,7 +151,7 @@ impl DebugFile {
             mode,
             size,
             body: Body::Binary {
-                read: Box::new(read),
+                read: published::read(read),
                 write: None,
             },
         }
@@ -151,7 +163,7 @@ impl DebugFile {
         F: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
     {
         if let Body::Text { store: slot, .. } = &mut self.body {
-            *slot = Some(Box::new(store));
+            *slot = Some(published::store(store));
         }
         self
     }
@@ -162,7 +174,7 @@ impl DebugFile {
         F: Fn(u64, &[u8]) -> Result<usize, FsError> + Send + Sync + 'static,
     {
         if let Body::Binary { write: slot, .. } = &mut self.body {
-            *slot = Some(Box::new(write));
+            *slot = Some(published::write(write));
         }
         self
     }
@@ -180,8 +192,9 @@ struct SymlinkNode {
     target: ArenaString,
 }
 
-/// A refresh hook (see [`DebugDir::set_refresh`]).
-type Refresh = fn();
+/// A refresh hook (see [`DebugDir::set_refresh`]) and the protection domain
+/// that set it, where it runs: what it creates is published from there.
+type Refresh = (fn(), Option<narf_lib::id::DomainId>);
 
 pub(super) struct DirNode {
     ino: u64,
@@ -249,7 +262,8 @@ impl DirNode {
     /// Run the refresh hooks with no lock held.
     fn run_refresh(&self) {
         let hooks: Vec<Refresh> = self.refresh.lock().iter().map(|(_, h)| *h).collect();
-        for hook in hooks {
+        for (hook, publisher) in hooks {
+            let _scope = publisher.map(NestedDomainScope::enter);
             hook();
         }
     }
@@ -265,7 +279,7 @@ static ROOT: IrqSafeSpinLock<Option<Arc<DirNode>>> = IrqSafeSpinLock::new(None);
 
 pub(super) fn root_node() -> Arc<DirNode> {
     ROOT.lock()
-        .get_or_insert_with(|| Arc::new(DirNode::new(super::DEBUGFS_ROOT_INO)))
+        .get_or_insert_with(|| shared_arc(DirNode::new(super::DEBUGFS_ROOT_INO)))
         .clone()
 }
 
@@ -306,7 +320,7 @@ impl DebugDir {
         if self.reserved(name) {
             return Err(FsError::AlreadyExists);
         }
-        let dir = Arc::new(DirNode::new(super::alloc_ino()));
+        let dir = shared_arc(DirNode::new(super::alloc_ino()));
         self.0.insert(name, Node::Dir(dir.clone()))?;
         Ok(DebugDir(dir))
     }
@@ -358,7 +372,7 @@ impl DebugDir {
         if self.reserved(name) {
             return Err(FsError::AlreadyExists);
         }
-        let node = Arc::new(FileNode {
+        let node = shared_arc(FileNode {
             ino: super::alloc_ino(),
             mode: file.mode & 0o7777,
             size: file.size,
@@ -379,7 +393,7 @@ impl DebugDir {
         if self.reserved(name) {
             return Err(FsError::AlreadyExists);
         }
-        let node = Arc::new(SymlinkNode {
+        let node = shared_arc(SymlinkNode {
             ino: super::alloc_ino(),
             target: ArenaString::copy_from_str(target),
         });
@@ -407,12 +421,20 @@ impl DebugDir {
     /// directory, everything under it (`debugfs_remove_recursive`).
     /// Nothing if absent. Open files keep working on what they opened.
     pub fn remove(&self, name: &str) {
-        self.0.entries.lock().retain(|(n, _)| n != name);
+        let node = {
+            let mut entries = self.0.entries.lock();
+            let at = entries.iter().position(|(n, _)| n.as_str() == name);
+            at.map(|at| entries.remove(at))
+        };
+        // Its callbacks hold a driver's own objects: not with the lock held.
+        drop(node);
     }
 
     /// Remove every entry (`debugfs_remove_recursive` of the contents).
     pub fn clear(&self) {
-        self.0.entries.lock().clear();
+        // As in [`Self::remove`].
+        let entries = core::mem::take(&mut *self.0.entries.lock());
+        drop(entries);
     }
 
     /// Register `owner`'s refresh hook on this directory, replacing an
@@ -421,6 +443,7 @@ impl DebugDir {
     /// idempotent builder calls ([`Self::dir`], [`Self::ensure_file`],
     /// [`Self::remove`]); it must not reach the VFS.
     pub fn set_refresh(&self, owner: &'static str, hook: fn()) {
+        let hook = (hook, published::publisher());
         let mut hooks = self.0.refresh.lock();
         match hooks.iter_mut().find(|(o, _)| *o == owner) {
             Some(slot) => slot.1 = hook,
@@ -536,11 +559,7 @@ impl OpenFile {
             return Err(FsError::InvalidData);
         };
         let text = match show {
-            Some(Show::Sync(show)) => {
-                let mut text = String::new();
-                show(&mut text)?;
-                text
-            }
+            Some(Show::Sync(show)) => show()?,
             Some(Show::Async(show)) => show().await?,
             // Linux: a fops without .read fails the read with EINVAL.
             None => return Err(FsError::InvalidData),

@@ -239,6 +239,21 @@ which such code deadlocked: waiting for a timer callback inside that callback
 (the last reference to the device went away there), and waking or dropping a
 waker with the list locked.
 
+## Published attributes
+
+A driver publishes sysfs and debugfs files from its own domain, and system
+calls, uevents and other drivers use them.
+
+| Structure | Memory | Used by |
+|---|---|---|
+| `Kobject`, `AttrEvents`, debugfs directory, file and link nodes | shared (`shared_arc`), their tables in the TCB arena | every reader, any domain |
+| `show` / `store` / `read` / `write` / `mmap` callbacks | the box is shared; what it captured is the publisher's | run and dropped in the publisher's domain (`filesystem::published::Published`) |
+| the text of a `show` | shared copy | the reader |
+| an event that a socket hears (`uevent::Hearing`) | shared (`shared_arc`) | the socket's domain |
+| USB device records, interface, port, bus and authorization tables | shared (`SharedRegistryLock`) | the enumeration (FRAME), the supervisor (HOST), usbfs and sysfs writes (DRIVER_3 or the caller) |
+| Thunderbolt authorization and publication tables | shared (`SharedRegistryLock`) | the connection manager (HOST) and `authorized`, `key`, `boot_acl` writes |
+| `drm_dp_aux_dev` file | the file is shared; its channel is the registering driver's | transfers and the last drop run in the driver's domain |
+
 ## Loadable modules
 
 Every `kernel_abi!` export runs in a shared-allocation window

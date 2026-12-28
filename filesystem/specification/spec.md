@@ -645,6 +645,19 @@ callback. `populate_all()` snapshots callbacks and invokes them without its
 lock. Providers support explicit refresh after probes and use the existing
 kobject/class registration API. Every sysfs mount shares that live graph;
 mounting a new view never repopulates it or emits device ADD events.
+
+A kobject, its notification state and the box of every callback are shared
+memory, whichever protection domain publishes them, and so is a uevent on its
+way to a socket. What a callback captured stays in the memory of its publisher:
+a text attribute's `show` and `store`, a binary attribute's `read`, `write` and
+`mmap`, a `firmware_attributes` device's pair and a `DebugFile`'s callbacks
+record the domain that publishes them (`published.rs`), run in it for whoever
+opens the file, and are dropped in it. The text of a `show` reaches the reader
+as a shared copy; an asynchronous debugfs `show` is polled in that domain. A
+debugfs refresh hook runs in the domain that set it. What the kernel itself
+publishes (FRAME, or the kernel side of a system call) runs as its caller. A
+callback that needs a further domain enters it itself.
+
 `sysfs::class_device_unregister(class, name)` removes a class device's
 `/sys/class/<class>/<name>` entry (directory or link placement) at driver
 teardown, returning whether an entry was removed; a second call is a

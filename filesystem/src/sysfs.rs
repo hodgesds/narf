@@ -92,6 +92,8 @@ pub mod pci_dev;
 mod pci_hooks;
 mod pci_resource_lines;
 mod perf_pmus;
+#[cfg(feature = "kernel-test")]
+mod published_tests;
 mod rcutree;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
@@ -119,13 +121,14 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::readiness::Readiness;
 use narf_lib::smp;
 
+use crate::published;
 use crate::uevent::UeventAction;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
 
@@ -637,7 +640,7 @@ impl Kobject {
     /// Create a root kobject (no parent).
     pub fn new_root(name: impl Into<String>) -> Arc<Self> {
         let name: String = name.into();
-        Arc::new(Self {
+        shared_arc(Self {
             name: ArenaString::copy_from_str(&name),
             // `kernfs_create_root`: the root is the first node of its
             // hierarchy, id 1.
@@ -673,7 +676,7 @@ impl Kobject {
         net_ns: Option<u64>,
     ) -> Arc<Self> {
         let name: String = name.into();
-        let child = Arc::new(Self {
+        let child = shared_arc(Self {
             name: ArenaString::copy_from_str(&name),
             ino: kernfs_next_ino(),
             node_inos: IrqSafeSpinLock::new(TcbMap::new()),
@@ -795,7 +798,11 @@ impl Kobject {
         let Some(index) = index else {
             return false;
         };
-        children.swap_remove(index);
+        let child = children.swap_remove(index);
+        // Its callbacks hold a driver's own objects, whose drop may come back
+        // here: not with the lock held.
+        drop(children);
+        drop(child);
         true
     }
 
@@ -1085,7 +1092,8 @@ pub fn register_block_dev_link(major: u32, minor: u32, class: &str, name: &str) 
 ///            (fs/sysfs/file.c:413).
 ///
 /// Accepts either a function pointer (`fn() -> String`) or a capturing
-/// closure.  Both are wrapped in an `Arc` for storage.
+/// closure.  Both are kept in shared memory; the callback runs, and is
+/// dropped, in the protection domain that publishes it (`published.rs`).
 pub fn kobject_add_attr<F>(kobj: &Kobject, name: &'static str, show: F)
 where
     F: Fn() -> String + Send + Sync + 'static,
@@ -1098,7 +1106,8 @@ pub fn kobject_add_fallible_attr<F>(kobj: &Kobject, name: &'static str, show: F)
 where
     F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
 {
-    kobj.attrs.lock().insert(name, Arc::new(show));
+    // The one before is dropped after the lock (as in [`kobject_remove_attr`]).
+    let _before = kobj.attrs.lock().insert(name, published::show(show));
 }
 
 /// Notify poll/epoll observers of a text attribute after publishing its value.
@@ -1115,17 +1124,20 @@ pub fn kobject_notify(kobj: &Kobject, name: &str) {
 /// Remove a text attribute (and its store, mode and notification state).
 /// Linux ref: `sysfs_remove_file` / `sysfs_unmerge_group`.
 pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
-    kobj.attrs.lock().remove(name);
-    kobj.store_attrs.lock().remove(name);
+    // What the callbacks captured is dropped at the end, with no lock held.
+    let _show = kobj.attrs.lock().remove(name);
+    let _store = kobj.store_attrs.lock().remove(name);
+    let _effect = kobj.read_effects.lock().remove(name);
     kobj.modes.lock().remove(name);
-    kobj.read_effects.lock().remove(name);
     kobj.attr_events.lock().remove(name);
 }
 
 /// Add a binary attribute to a kobject.
 /// Linux ref: `sysfs_create_bin_file` (fs/sysfs/bin.c:209).
 pub fn kobject_add_bin_attr(kobj: &Kobject, name: &'static str, read: BinAttrRead) {
-    kobj.bin_attrs.lock().insert(name, read);
+    // The caller's `Arc` may be its own domain's memory like what it captures.
+    let read = published::read(move |offset: usize, buf: &mut [u8]| read(offset, buf));
+    let _before = kobj.bin_attrs.lock().insert(name, read);
 }
 
 /// [`kobject_add_attr`] for an attribute declared with `mode` rather than
@@ -1152,7 +1164,7 @@ pub(crate) fn kobject_add_read_effect_attr<F>(
 ) where
     F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
 {
-    kobj.read_effects.lock().insert(name, Arc::new(show));
+    let _before = kobj.read_effects.lock().insert(name, published::show(show));
     kobject_add_attr_mode(kobj, name, mode, String::new);
 }
 
@@ -1201,7 +1213,10 @@ where
     G: Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static,
 {
     kobject_add_attr(kobj, name, show);
-    kobj.store_attrs.lock().insert(name, Arc::new(store));
+    let _before = kobj
+        .store_attrs
+        .lock()
+        .insert(name, published::store(store));
 }
 
 /// [`kobject_add_writable_attr`] for an attribute that every network namespace has
@@ -1231,7 +1246,10 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
     G: Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static,
 {
     kobject_add_fallible_attr(kobj, name, show);
-    kobj.store_attrs.lock().insert(name, Arc::new(store));
+    let _before = kobj
+        .store_attrs
+        .lock()
+        .insert(name, published::store(store));
 }
 
 /// Install a writable `uevent` attr on `kobj`: `show()` returns `body`, and
@@ -7543,7 +7561,7 @@ impl SysAttrFile {
             .attr_events
             .lock()
             .get_or_insert_with(attr_name, || {
-                Arc::new(AttrEvents {
+                shared_arc(AttrEvents {
                     generation: AtomicU64::new(1),
                     waiters: Readiness::new(0),
                 })
