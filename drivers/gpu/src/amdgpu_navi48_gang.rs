@@ -66,6 +66,7 @@ pub(super) struct QueuedGang {
     pub submission: Submission,
     pub health: narf_lib::tcb_arena::TcbArc<Health>,
     pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    pub update: Option<Arc<crate::amdgpu_vm::Update>>,
     pub pair: Pair,
     pub tickets: [u64; 2],
 }
@@ -75,6 +76,9 @@ impl crate::amdgpu_cs::SchedJob for QueuedGang {
     }
     fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
         &self.deps
+    }
+    fn update(&self) -> Option<&crate::amdgpu_vm::Update> {
+        self.update.as_deref()
     }
     fn order(&self) -> Option<&crate::amdgpu_cs::LaneOrder> {
         Some(&self.order)
