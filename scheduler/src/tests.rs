@@ -23,6 +23,34 @@ fn smoke_scheduler_direct_handoff_is_local_only() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_scheduler_direct_handoff_is_local_only);
 
+/// PARKED slot growth is claimed before the insert: a fresh queue
+/// has no room, spare buffers installed outside the lock create
+/// claimed room, and claims cannot over-commit the buffer (the
+/// insert then never reallocates under the PARKED/READY locks).
+fn smoke_parked_slot_growth_is_claimed() -> TestResult {
+    extern crate alloc;
+    let mut parked = crate::ParkedTasks::new();
+    if parked.claim(false) {
+        return TestResult::Fail("empty parked queue claimed room it does not have");
+    }
+    let (slots, capped) = parked.growth_targets();
+    parked.install_spares(
+        alloc::vec::Vec::with_capacity_in(slots, narf_memory::SharedAlloc),
+        alloc::vec::Vec::with_capacity_in(capped, narf_memory::SharedAlloc),
+    );
+    // Every claim up to capacity succeeds; the next must grow.
+    for _ in 0..slots {
+        if !parked.claim(true) {
+            return TestResult::Fail("claimed parked room ran out early");
+        }
+    }
+    if parked.claim(false) {
+        return TestResult::Fail("parked claims over-committed the slot buffer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler", smoke_parked_slot_growth_is_claimed);
+
 /// H3 (#3137): the direct-handoff gate admits every built-in policy whose
 /// ordering the core can validate without a callback — class, FIFO, and
 /// EEVDF — and still refuses an external policy, which must observe every

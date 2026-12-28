@@ -366,6 +366,11 @@ fn smoke_workqueue_flush_waiter_is_woken_and_listed_once() -> TestResult {
     if !woken || !finished {
         return TestResult::Fail("the work's completion did not wake its flush waiter");
     }
+    // The wake drains the waiters but keeps the buffer: the next
+    // registration must not reallocate under the flush lock.
+    if workqueue::__flush_waiter_capacity() == 0 {
+        return TestResult::Fail("flush wake discarded the waiter buffer capacity");
+    }
     TestResult::Pass
 }
 kernel_test_in!(

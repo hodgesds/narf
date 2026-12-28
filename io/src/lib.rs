@@ -57,7 +57,8 @@ use narf_capabilities::{Cap, CapError, CapKind, CapOp, CapType};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{
-    alloc_pages_below, alloc_pages_on, free_pages, FrameAllocError, PhysAddr, PhysFrame, PAGE_SIZE,
+    alloc_pages_below_on, alloc_pages_on, current_cpu_node, free_pages, FrameAllocError, PhysAddr,
+    PhysFrame, PAGE_SIZE,
 };
 
 // ── Operations ──────────────────────────────────────────────────────
@@ -960,8 +961,24 @@ fn alloc_with(
     dma_mask: Option<u64>,
     zero: bool,
 ) -> Result<DmaBuffer, IoError> {
+    alloc_with_node(len, domain, coherency, dma_mask, zero, None)
+}
+
+/// [`alloc_with`] preferring NUMA `node` (the device's node, Linux
+/// `dev_to_node`); `None` prefers the current CPU's node. The
+/// unscoped entry points previously allocated on node 0
+/// unconditionally, so every coherent buffer on a multi-node
+/// machine landed on node 0 regardless of device or CPU.
+fn alloc_with_node(
+    len: usize,
+    domain: DomainId,
+    coherency: Coherency,
+    dma_mask: Option<u64>,
+    zero: bool,
+    node: Option<usize>,
+) -> Result<DmaBuffer, IoError> {
     iommu::note_dma_issued();
-    alloc_backing(len, domain, coherency, dma_mask, zero)
+    alloc_backing_node(len, domain, coherency, dma_mask, zero, node)
 }
 
 /// Coherent allocation is a sleepable-context operation (Linux
@@ -985,6 +1002,19 @@ fn alloc_backing(
     dma_mask: Option<u64>,
     zero: bool,
 ) -> Result<DmaBuffer, IoError> {
+    alloc_backing_node(len, domain, coherency, dma_mask, zero, None)
+}
+
+fn alloc_backing_node(
+    len: usize,
+    domain: DomainId,
+    coherency: Coherency,
+    dma_mask: Option<u64>,
+    zero: bool,
+    node: Option<usize>,
+) -> Result<DmaBuffer, IoError> {
+    // Assert here, not in the wrappers: every coherent entry point
+    // (alloc_backing and alloc_with_node) funnels through this fn.
     assert_coherent_alloc_context();
     let page = PAGE_SIZE as usize;
     if len == 0 {
@@ -1001,9 +1031,10 @@ fn alloc_backing(
     }
     let alloc_bytes = page << order;
 
+    let preferred = node.unwrap_or_else(current_cpu_node);
     let frame = match dma_mask {
-        None => alloc_pages_on(0, order)?,
-        Some(mask) => alloc_pages_below(order, mask)?,
+        None => alloc_pages_on(preferred, order)?,
+        Some(mask) => alloc_pages_below_on(preferred, order, mask)?,
     };
     let phys = frame.start_address();
     if let Some(mask) = dma_mask {

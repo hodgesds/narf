@@ -98,6 +98,12 @@ impl DmaDevice {
     pub fn new(c: DmaCoherence, device_pool: Option<Arc<CoherentPool>>,
                default_pool: Option<Arc<CoherentPool>>) -> Self;
     pub fn coherence(&self) -> DmaCoherence;
+    /// The device's NUMA node (Linux `dev_to_node`/`set_dev_node`):
+    /// coherent allocations, IOMMU-mapped or direct, prefer frames
+    /// on it with nearest-first fallback. Unrecorded is `None` and
+    /// prefers the allocating CPU's node — never node 0 by default.
+    pub fn with_node(self, node: usize) -> Self;
+    pub fn node(&self) -> Option<usize>;
     pub fn pool(&self) -> Option<&Arc<CoherentPool>>;
     /// `*dev->dma_mask` / `dev->coherent_dma_mask`: all-ones from
     /// `coherent()` / `new()`; `with_pci_default_masks` sets both to

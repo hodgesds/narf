@@ -207,8 +207,9 @@ pub use frame::alloc_frame_on_strict;
 pub use frame::boot_memory_ranges;
 pub use frame::{
     alloc_frame, alloc_frame_anywhere, alloc_frame_on, alloc_pages, alloc_pages_below,
-    alloc_pages_on, alloc_pages_on_zoned, alloc_pages_zoned, current_cpu_node,
-    current_frame_alloc_name, drain_compaction_gated, firmware_node_count, free_frame, free_pages,
+    alloc_pages_below_on, alloc_pages_on, alloc_pages_on_zoned, alloc_pages_zoned,
+    current_cpu_node, current_frame_alloc_name, drain_compaction_gated, firmware_node_count,
+    free_frame, free_pages,
     hotplug_node_for_phys, init_from_map, install_frame_alloc, install_memory_hotplug_hook,
     is_numa_aware, mapped_window_end, masked_alloc_failures, memory_blocks, node_for_phys,
     node_free, node_free_blocks, node_free_blocks_zoned, node_free_blocks_zoned_mt, node_total,

@@ -674,6 +674,28 @@ pub fn preempt_disable() -> PreemptGuard {
     })
 }
 
+/// Plain-spinlock holder pinning, installed into `narf_lib::sync` at
+/// scheduler init: `disable` bumps this CPU's preempt depth (masked,
+/// so the depth lands on the CPU the holder then stays on), the
+/// matching re-enable drops it. A plain lock leaves IRQs on, so
+/// without this its holder could be preempted and resumed on another
+/// CPU, stranding the per-CPU held-lock count on the CPU it left —
+/// the allocator would then believe no lock is held and run inline
+/// reclaim under it. Linux `spin_lock` disables preemption for the
+/// same reason.
+pub(crate) fn plain_lock_preempt(disable: bool) {
+    narf_lib::sync::without_interrupts(|| {
+        let cpu = this_cpu();
+        if disable {
+            let previous = PREEMPT_DEPTH[cpu].fetch_add(1, Ordering::Acquire);
+            assert!(previous != u32::MAX, "scheduler preempt-disable overflow");
+        } else {
+            let previous = PREEMPT_DEPTH[cpu].fetch_sub(1, Ordering::Release);
+            assert!(previous != 0, "scheduler preempt-disable underflow");
+        }
+    })
+}
+
 /// Current CPU's nesting depth, exposed for assertions and diagnostics.
 ///
 /// A caller that is itself preemptible can be moved between the lookup and the
@@ -13224,6 +13246,29 @@ pub mod tests {
         "scheduler/stackful",
         smoke_preempt_disable_nests_and_unwinds
     );
+
+    /// A held plain spinlock pins its holder: preemption is off for
+    /// the guard's whole life, so the per-CPU held-lock count the
+    /// allocator consults cannot be stranded by migration.
+    fn smoke_plain_lock_pins_its_holder() -> TestResult {
+        use narf_lib::sync::{plain_spinlocks_held, IrqsEnabled, SpinLock};
+        let depth_before = preempt_count();
+        let held_before = plain_spinlocks_held();
+        let lock = SpinLock::new(());
+        let guard = lock.lock(IrqsEnabled);
+        if preempt_count() != depth_before + 1 {
+            return TestResult::Fail("plain lock did not disable preemption");
+        }
+        if plain_spinlocks_held() != held_before.map(|held| held + 1) {
+            return TestResult::Fail("plain lock was not counted on its CPU");
+        }
+        drop(guard);
+        if preempt_count() != depth_before {
+            return TestResult::Fail("plain lock leaked its preemption pin");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/stackful", smoke_plain_lock_pins_its_holder);
     kernel_test_in!("scheduler/stackful", smoke_direct_handoff_runs_exact_wakee);
 
     /// The reported domain follows a task across a yield, and does not follow

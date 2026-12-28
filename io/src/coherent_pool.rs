@@ -43,7 +43,7 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{PhysAddr, PAGE_SIZE};
 
-use crate::{alloc_with, Coherency, DmaBuffer, IoError};
+use crate::{Coherency, DmaBuffer, IoError};
 
 /// Linux `dev_is_dma_coherent`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -314,6 +314,10 @@ pub struct DmaDevice {
     /// `*dev->dma_mask` (streaming) and `dev->coherent_dma_mask`.
     dma_mask: u64,
     coherent_dma_mask: u64,
+    /// The device's NUMA node (Linux `dev_to_node`), when firmware
+    /// described one. Coherent allocations prefer it; `None`
+    /// prefers the allocating CPU's node. Never node 0 by default.
+    node: Option<usize>,
 }
 
 /// Linux `DMA_BIT_MASK(n)`.
@@ -474,6 +478,7 @@ impl DmaDevice {
             bringup_bdf: None,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
+            node: None,
         }
     }
 
@@ -550,12 +555,26 @@ impl DmaDevice {
             bringup_bdf: None,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
+            node: None,
         }
     }
 
     /// Route this device's DMA through `domain`: every
     /// [`alloc_coherent_for`] buffer is mapped there and its
     /// `dma_addr()` is the IOVA.
+    /// Record the device's NUMA node (Linux `set_dev_node`):
+    /// coherent allocations for this device — IOMMU-mapped or
+    /// direct — prefer frames on it, falling back nearest-first.
+    pub fn with_node(mut self, node: usize) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    /// The device's NUMA node, if firmware described one.
+    pub fn node(&self) -> Option<usize> {
+        self.node
+    }
+
     pub fn with_iommu_domain(mut self, domain: Arc<crate::iommu::IommuDomain>) -> Self {
         self.iommu = Some(domain);
         self
@@ -707,7 +726,7 @@ fn alloc_coherent_for_zeroed(
         (Some(pool), _) => pool.alloc(len, domain, phys_mask)?,
         (None, DmaCoherence::Coherent) => {
             let mask = (phys_mask != u64::MAX).then_some(phys_mask);
-            alloc_with(len, domain, Coherency::Coherent, mask, zero)?
+            crate::alloc_with_node(len, domain, Coherency::Coherent, mask, zero, dev.node)?
         }
         (None, DmaCoherence::NonCoherent) => return Err(IoError::NoCoherentPool),
     };

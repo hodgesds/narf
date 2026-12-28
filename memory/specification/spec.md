@@ -593,6 +593,24 @@ pub fn watermark_high() -> u64;
 pub fn watermark_min_node(node: usize) -> u64;
 pub fn watermark_low_node(node: usize) -> u64;
 pub fn reclaim_goal_pages() -> usize;
+/// Re-derive the band from live zone totals after memory hotplug
+/// (online/offline, reserved-range release), preserving a
+/// `min_free_kbytes` override (redistributed) and a
+/// `lowmem_reserve=` override (kept). A free crossing a node back
+/// above its high share wakes that node's allocation waiters via
+/// deferred work, without completing their reclaim ticket.
+pub fn reclaim::recompute_watermarks_after_hotplug();
+pub fn reclaim::node_above_high(node: usize) -> bool;
+/// Global allocations entered while a spinlock may have been held
+/// (`/proc/vmstat` `alloc_under_lock`), and slab double-free
+/// confirmations cut short by the scan cap
+/// (`double_free_scan_truncations`).
+pub fn context::alloc_under_lock_count() -> u64;
+pub fn slab::double_free_scan_truncations() -> u64;
+/// Masked block allocation preferring a NUMA node (device node
+/// for DMA), nearest-first fallback.
+pub fn alloc_pages_below_on(preferred: usize, order: u8, limit_phys: u64)
+    -> Result<PhysFrame, FrameAllocError>;
 
 /// Linux-compatible overcommit policy; boot default is Heuristic (0).
 pub enum OvercommitMode { Heuristic = 0, Always = 1, Never = 2 }
@@ -609,6 +627,13 @@ pub struct Shrinker {
     pub scan: fn(usize) -> usize,
 }
 pub fn register_shrinker(shrinker: Shrinker);
+/// The per-shrinker scan token guards `scan` only, never `count`
+/// or another shrinker's scan; a busy shrinker is excluded from
+/// the proportional shares by peeking the token. Frame-LRU
+/// `register_page` growth is preallocated outside the shard lock
+/// (spare buffers swapped in), and both LRU lists stay at least
+/// as capacious as the slot count so transfers never allocate
+/// under the lock.
 pub fn shrinkable_pages() -> usize;
 /// Compatibility alias with the same base-page unit.
 pub fn shrinkable_objects() -> usize;

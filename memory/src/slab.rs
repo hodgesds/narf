@@ -278,6 +278,24 @@ unsafe fn canary_word(blk: NonNull<FreeBlock>) -> *mut u64 {
     unsafe { blk.as_ptr().cast::<u64>().add(1) }
 }
 
+/// Total legacy-chain links one double-free confirmation may walk
+/// under the class lock. Sized well past any healthy central list
+/// a single class accumulates between shrinks, far below the
+/// million-step walk it replaces.
+const DOUBLE_FREE_SCAN_CAP: usize = 65_536;
+
+static DOUBLE_FREE_SCAN_TRUNCATIONS: AtomicU64 = AtomicU64::new(0);
+
+fn note_double_free_scan_truncated() {
+    DOUBLE_FREE_SCAN_TRUNCATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Double-free confirmations cut short by [`DOUBLE_FREE_SCAN_CAP`]
+/// (published in `/proc/vmstat`).
+pub fn double_free_scan_truncations() -> u64 {
+    DOUBLE_FREE_SCAN_TRUNCATIONS.load(Ordering::Relaxed)
+}
+
 /// Is `blk` actually reachable from one of this class's free
 /// structures — its per-CPU magazines or the central free list?
 ///
@@ -321,15 +339,28 @@ unsafe fn double_free_confirmed(
         if unsafe { g.frames.contains(blk) } {
             return true;
         }
-        // Bounded by the recorded lengths (+1 slack): a corrupt or
-        // cyclic chain terminates, and an entry failing validation
-        // stops the walk rather than being dereferenced.
+        // Bounded twice over: by each chain's recorded length (+1
+        // slack; a corrupt or cyclic chain terminates, and an entry
+        // failing validation stops the walk rather than being
+        // dereferenced), and by a total budget across both chains —
+        // the pending chain previously had no cap at all and a cycle
+        // there hung the free path under the lock. A double free
+        // deeper than the budget goes unconfirmed and the free
+        // proceeds, exactly as on the IRQ path above; the truncation
+        // is counted (`double_free_scan_truncations`, /proc/vmstat)
+        // so the blind spot is measured, not silent.
+        let mut budget = DOUBLE_FREE_SCAN_CAP;
         let mut cur = g.head;
         for _ in 0..=g.len {
             let Some(entry) = cur else { break };
             if entry.get() == target as u64 {
                 return true;
             }
+            if budget == 0 {
+                note_double_free_scan_truncated();
+                return false;
+            }
+            budget -= 1;
             let Some(b) = reconstruct_entry(entry, class_idx) else {
                 break;
             };
@@ -342,6 +373,11 @@ unsafe fn double_free_confirmed(
             if entry.get() == target as u64 {
                 return true;
             }
+            if budget == 0 {
+                note_double_free_scan_truncated();
+                return false;
+            }
+            budget -= 1;
             let Some(b) = reconstruct_entry(entry, class_idx) else {
                 break;
             };

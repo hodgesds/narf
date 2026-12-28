@@ -82,6 +82,14 @@ impl<T> IrqSafeSpinLock<T> {
 /// critical-section speed; no throughput gain is claimed for them. The
 /// epoll instance locks (`inner` / `ready` / `waiters`) use the IRQ-safe
 /// variant; the plain `IrqSafeSpinLock` remains the default elsewhere.
+/// Plain (`SpinLock`/`TicketSpinLock`) holders are counted per CPU
+/// (`plain_spinlocks_held`) and pinned to that CPU for the guard's
+/// life: the scheduler installs a preemption hook at init
+/// (`set_plain_lock_preempt_hook`, Linux `spin_lock` disabling
+/// preemption), so migration cannot strand the count on the CPU a
+/// holder left and hide a held lock from the allocator.
+pub fn plain_spinlocks_held() -> Option<u32>;
+pub fn set_plain_lock_preempt_hook(hook: fn(bool));
 pub struct TicketSpinLock<T>(…);
 impl<T> TicketSpinLock<T> {
     /// FIFO ticket order; requires `IrqsEnabled` at the call site.

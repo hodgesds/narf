@@ -2714,6 +2714,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // queues exist — `spawn` here, before `scheduler::init`, would panic.
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
             narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
+            // Frees that cross a node back above its high watermark
+            // wake its allocation waiters through deferred work.
+            narf_lib::deferred_wake::set_work(
+                narf_lib::deferred_wake::Work::AllocWaiters,
+                reclaim_wait::wake_waiters_above_high,
+            );
 
             // The image's placement is NOT printed here.
             //

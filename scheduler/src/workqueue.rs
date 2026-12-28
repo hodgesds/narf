@@ -104,6 +104,32 @@ fn shared_vec<T>() -> SharedVec<T> {
     Vec::new_in(narf_memory::SharedAlloc)
 }
 
+fn shared_vec_with_capacity<T>(capacity: usize) -> SharedVec<T> {
+    let mut vec = shared_vec();
+    vec.reserve_exact(capacity);
+    vec
+}
+
+/// Swap a spare buffer (allocated with no workqueue lock held) into
+/// a live list, moving its entries across. The pool idle/busy lists
+/// and the flush-waiter list grow only this way: a `push` that
+/// reallocates under the pool/flush lock allocates shared memory
+/// while holding an IRQ-safe lock, and that allocation can enter
+/// reclaim against locks the caller already holds. Callers loop:
+/// check room under the lock, drop it, allocate the spare, install,
+/// and only then push into claimed room.
+fn install_spare<T>(live: &mut SharedVec<T>, mut spare: SharedVec<T>) {
+    if spare.capacity() > live.capacity() {
+        spare.extend(live.drain(..));
+        *live = spare;
+    }
+}
+
+/// Capacity a spare must reach so the next push fits.
+fn growth_target<T>(live: &SharedVec<T>) -> usize {
+    (live.capacity() * 2).max(live.len() + 1).max(8)
+}
+
 /// A sleeping (async) work's future.
 pub type WorkFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -403,7 +429,20 @@ pub fn alloc_workqueue(name: &'static str, flags: u32, max_active: usize) -> &'s
     });
     if flags & WQ_FREEZABLE != 0 {
         // One made during a freeze starts frozen. The registry's lock
-        // orders this against the freeze and the thaw.
+        // orders this against the freeze and the thaw. Growth spares
+        // are allocated outside that lock (see `install_spare`); the
+        // freezing check and the push stay in one final hold.
+        loop {
+            let target = {
+                let list = FREEZABLE.lock();
+                if list.len() < list.capacity() {
+                    break;
+                }
+                growth_target(&list)
+            };
+            let spare = shared_vec_with_capacity(target);
+            install_spare(&mut FREEZABLE.lock(), spare);
+        }
         let mut list = FREEZABLE.lock();
         if WQ_FREEZING.load(Ordering::Acquire) {
             wq.inner.lock().limit = 0;
@@ -1272,13 +1311,32 @@ fn wake_flushers() {
     if NR_FLUSH_WAITERS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let ws = {
-        let mut waiters = FLUSH_WAITERS.lock();
-        NR_FLUSH_WAITERS.store(0, Ordering::Relaxed);
-        core::mem::replace(&mut *waiters, shared_vec())
-    };
-    for w in ws {
-        w.wake();
+    // Drain in stack batches and wake outside the lock, keeping
+    // the waiters buffer (and its capacity) in place: replacing it
+    // with an empty vec made the next registration reallocate
+    // under this lock. The count is republished from the live
+    // length each round, so a waiter registering mid-drain is
+    // either drained by a later round or left counted for the
+    // next completion.
+    loop {
+        let mut batch: [Option<Waker>; 16] = [const { None }; 16];
+        let taken = {
+            let mut waiters = FLUSH_WAITERS.lock();
+            let mut taken = 0;
+            while taken < batch.len() {
+                let Some(waker) = waiters.pop() else { break };
+                batch[taken] = Some(waker);
+                taken += 1;
+            }
+            NR_FLUSH_WAITERS.store(waiters.len(), Ordering::Relaxed);
+            taken
+        };
+        if taken == 0 {
+            return;
+        }
+        for w in batch.into_iter().flatten() {
+            w.wake();
+        }
     }
 }
 
@@ -1286,6 +1344,13 @@ fn wake_flushers() {
 #[doc(hidden)]
 pub fn __flush_waiters() -> usize {
     FLUSH_WAITERS.lock().len()
+}
+
+/// Test-only: flush-waiter buffer capacity, retained across wakes
+/// so re-registration does not reallocate under the lock.
+#[doc(hidden)]
+pub fn __flush_waiter_capacity() -> usize {
+    FLUSH_WAITERS.lock().capacity()
 }
 
 /// Resolves once `done` holds; re-checked whenever any work finishes.
@@ -1297,17 +1362,27 @@ impl<F: FnMut() -> bool + Unpin> Future for WaitUntil<F> {
         if (self.0)() {
             return Poll::Ready(());
         }
-        {
-            // The count stays up until `wake_flushers` takes the waker:
-            // dropping it right after the push hid every registered waiter
-            // from the completions that should wake it. A waiter re-polled
-            // before a completion (a spinning `drive`, a re-woken task) is
-            // already listed: pushing again grew the list without bound.
-            let mut waiters = FLUSH_WAITERS.lock();
-            if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                waiters.push(cx.waker().clone());
-                NR_FLUSH_WAITERS.store(waiters.len(), Ordering::Relaxed);
-            }
+        // The count stays up until `wake_flushers` takes the waker:
+        // dropping it right after the push hid every registered waiter
+        // from the completions that should wake it. A waiter re-polled
+        // before a completion (a spinning `drive`, a re-woken task) is
+        // already listed: pushing again grew the list without bound.
+        // Growth spares are allocated outside the lock (`install_spare`).
+        loop {
+            let target = {
+                let mut waiters = FLUSH_WAITERS.lock();
+                if waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                    break;
+                }
+                if waiters.len() < waiters.capacity() {
+                    waiters.push(cx.waker().clone());
+                    NR_FLUSH_WAITERS.store(waiters.len(), Ordering::Relaxed);
+                    break;
+                }
+                growth_target(&waiters)
+            };
+            let spare = shared_vec_with_capacity(target);
+            install_spare(&mut FLUSH_WAITERS.lock(), spare);
         }
         core::sync::atomic::fence(Ordering::SeqCst);
         // Re-check after registering: a completion in between woke nobody.
@@ -1556,7 +1631,20 @@ async fn process_one(pool: &'static Pool, w: &'static WorkStruct) {
         // SAFETY: workqueues are leaked and never freed.
         (!p.is_null()).then(|| unsafe { &*p })
     };
-    pool.inner.lock().busy.push((addr, seq));
+    // Busy-list growth allocates outside the pool lock
+    // (`install_spare`); the push itself only writes claimed room.
+    loop {
+        let target = {
+            let mut g = pool.inner.lock();
+            if g.busy.len() < g.busy.capacity() {
+                g.busy.push((addr, seq));
+                break;
+            }
+            growth_target(&g.busy)
+        };
+        let spare = shared_vec_with_capacity(target);
+        install_spare(&mut pool.inner.lock().busy, spare);
+    }
     // `set_work_pool_and_clear_pending`: from here the work may requeue
     // itself, and may free itself — nothing below reads `w`.
     w.flags.fetch_and(!PENDING, Ordering::AcqRel);
@@ -1623,9 +1711,14 @@ impl Future for IdleWait {
     type Output = bool;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
         let (pool, id) = (self.pool, self.id);
-        let (done, too_many) = {
+        // Idle-list growth allocates outside the pool lock
+        // (`install_spare`): the `None` arm below reports the spare
+        // size it needs instead of pushing into a full buffer, and
+        // this loop installs the spare and re-polls the match. No
+        // count changes on that path, so re-entering is exact.
+        let (done, too_many) = loop {
             let mut g = pool.inner.lock();
-            match g.idle.iter().position(|w| w.id == id) {
+            break match g.idle.iter().position(|w| w.id == id) {
                 Some(pos) if g.idle[pos].woken => {
                     // `worker_leave_idle`.
                     let w = g.idle.remove(pos);
@@ -1650,6 +1743,13 @@ impl Future for IdleWait {
                     // Work arrived before this worker went idle.
                     (true, false)
                 }
+                None if g.idle.len() >= g.idle.capacity() => {
+                    let target = growth_target(&g.idle);
+                    drop(g);
+                    let spare = shared_vec_with_capacity(target);
+                    install_spare(&mut pool.inner.lock().idle, spare);
+                    continue;
+                }
                 None => {
                     // `worker_enter_idle`.
                     g.nr_running -= 1;
@@ -1663,7 +1763,7 @@ impl Future for IdleWait {
                     });
                     (false, g.too_many_workers())
                 }
-            }
+            };
         };
         if done {
             return Poll::Ready(false);
