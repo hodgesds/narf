@@ -197,7 +197,9 @@
 //! position is published via `set_cursor_abs_px` so the kernel
 //! cursor sits at the true finger position.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 
 use narf_arch::x86_64::io_port::{inb, outb};
 use narf_input::{
@@ -374,6 +376,9 @@ static RECOVERY_REQUEST: AtomicU8 = AtomicU8::new(0);
 /// The recovery worker was spawned (once, by [`start_recovery_task`]).
 static RECOVERY_TASK_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// The recovery worker, while it has nothing to do.
+static WORKER: narf_lib::waker_list::WakerSlot = narf_lib::waker_list::WakerSlot::new();
+
 /// A `0xAA` byte arrived at phase 0 and is being held pending
 /// the next byte (Linux `psmouse_receive_byte`: `packet[0] ==
 /// PSMOUSE_RET_BAT && pktcnt <= 2` — wait for the second byte
@@ -394,6 +399,7 @@ fn request_recovery(req: psmouse::RecoveryRequest) {
         psmouse::RecoveryRequest::Reconnect => 2,
     };
     let _ = RECOVERY_REQUEST.fetch_max(want, Ordering::AcqRel);
+    WORKER.wake();
 }
 
 /// Take the pending recovery request for the worker (0 = none).
@@ -555,12 +561,16 @@ static ALPS_DEV3_PTR: core::sync::atomic::AtomicPtr<DeviceNode> =
 
 /// A bare pass-through packet arrived while dev3 was
 /// unregistered. The packet itself produces no evdev event
-/// (Linux drops it — the workqueue registers dev3
-/// asynchronously), and dev3 is registered once the ALPS lock is
-/// dropped (see `maybe_register_alps_dev3`, which mirrors the
-/// workqueue deferral so no router lock is taken under the ALPS
-/// lock).
+/// (Linux drops it), and [`recovery_task`] is woken to register
+/// dev3 for the next one (`schedule_work(&priv->dev3_register_work)`);
+/// see [`register_alps_dev3`].
 static ALPS_DEV3_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// How many registrations [`drop_stale_registration`] has ended. A dev3
+/// that is being registered meanwhile belongs to the old pad and goes too
+/// (`disable_work_sync` in `alps_disconnect`). Counted, and compared with
+/// what it was, with [`ALPS_DEV3_NODE`] locked.
+static REGISTRATIONS_ENDED: AtomicU32 = AtomicU32::new(0);
 
 /// Evdev device node for the pass-through guest (trackpoint).
 /// Registered in `init()` when the negotiated pad carries a
@@ -1840,7 +1850,7 @@ pub unsafe fn init() -> Result<(), InitError> {
     // init there — here registration is infallible, so a
     // DUALPOINT pad always has a stick node after `init()`).
     // The bare-mouse node (dev3) is lazy (see
-    // `maybe_register_alps_dev3`): no model-table pad routes
+    // `register_alps_dev3`): no model-table pad routes
     // bare packets to it yet, so nothing registers it here.
     if let Some(info) = psmouse::alps_info() {
         if info.protocol.flags & alps::FLAG_DUALPOINT != 0 {
@@ -1882,7 +1892,7 @@ pub unsafe fn init() -> Result<(), InitError> {
 
 /// Start the recovery worker (issue #2835), which drains the resync and
 /// reconnect requests that the IRQ feed path raises and runs the port I/O in
-/// task context. Once: a failed re-probe leaves the worker polling for the
+/// task context. Once: a failed re-probe leaves the worker waiting for the
 /// next request. Called when IRQ 12 is routed: the worker runs on the CPU
 /// that takes the interrupt and moves with it, so that a re-probe never
 /// replaces the decoder state under a handler on another CPU. Without a
@@ -2332,7 +2342,7 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
             // The trackstick gets its own evdev node at init
             // (Linux `alps_init` dev2, `alps_trackstick_caps`);
             // the bare-mouse node is lazy (Linux dev3, see
-            // `maybe_register_alps_dev3`).
+            // `register_alps_dev3`).
             if let Some(info) = psmouse::alps_info() {
                 let axis = |max: i32| AxisInfo {
                     min: 0,
@@ -2666,6 +2676,10 @@ pub(crate) fn trackpoint_evdev_caps() -> Option<DeviceCaps> {
 /// by `reprobe()` and the test hook below — this is the half of
 /// re-probe that does not touch the I/O ports.
 fn drop_stale_registration() {
+    {
+        let _dev3 = ALPS_DEV3_NODE.lock();
+        REGISTRATIONS_ENDED.fetch_add(1, Ordering::AcqRel);
+    }
     // Linux `serio_pause_rx` before `serio->drv` goes: unpublish the nodes,
     // then wait for a handler on another CPU that may still use one.
     for node in [
@@ -2692,11 +2706,15 @@ fn drop_stale_registration() {
         ROUTER.unregister_device(id);
     }
     *ALPS_DEV2_NODE.lock() = None;
-    let taken_id = ALPS_DEV3_ID.lock().take();
+    let (taken_id, taken_node) = {
+        let mut node = ALPS_DEV3_NODE.lock();
+        let id = ALPS_DEV3_ID.lock().take();
+        (id, node.take())
+    };
     if let Some(id) = taken_id {
         ROUTER.unregister_device(id);
     }
-    *ALPS_DEV3_NODE.lock() = None;
+    drop(taken_node);
     ALPS_DEV3_PENDING.store(false, Ordering::Release);
     // The trackpoint node rides the same re-probe cycle: a fresh
     // `init()` re-registers it when the renegotiated pad still
@@ -2928,7 +2946,22 @@ fn reconnect_channel() {
     );
 }
 
-/// Recovery worker (issue #2835): drains the requests the IRQ
+/// Resolves when the feed path has left the worker something to do.
+async fn work_queued() {
+    core::future::poll_fn(|cx| {
+        WORKER.set(cx.waker());
+        if ALPS_DEV3_PENDING.load(Ordering::Acquire)
+            || RECOVERY_REQUEST.load(Ordering::Acquire) != 0
+        {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Recovery worker (issue #2835): takes the requests the IRQ
 /// feed path raises and runs the port I/O in task context —
 /// the IRQ path never touches the ports (Linux `psmouse_resync`
 /// runs as a workqueue item, `serio_reconnect` from process
@@ -2940,16 +2973,17 @@ fn reconnect_channel() {
 /// * Reconnect → `reconnect_channel` (full re-probe).
 ///
 /// It also registers the bare PS/2 mouse behind an ALPS pad
-/// ([`maybe_register_alps_dev3`]).
+/// ([`register_alps_dev3`]).
 ///
-/// Polls every 25 ms: error recovery is not latency-critical,
-/// and a quiet device must cost the worker nothing but a
-/// periodic wakeup.
+/// The feed path wakes it for each request, as `queue_work` and
+/// `schedule_work` start the work in Linux. A quiet device costs
+/// it nothing.
 async fn recovery_task() {
     loop {
-        maybe_register_alps_dev3();
+        work_queued().await;
+        register_alps_dev3();
         match take_recovery_request() {
-            0 => narf_time::sleep_ms(25).await,
+            0 => {}
             1 => {
                 if !resync_with_transport(&mut AuxTransport).await {
                     reconnect_channel();
@@ -4852,9 +4886,16 @@ pub fn __set_alps_dev2_node_for_test(id: DeviceId, node: &Arc<DeviceNode>) {
     *ALPS_DEV2_ID.lock() = Some(id);
 }
 
-/// Test-only: what the recovery worker does on each pass for an ALPS pad.
-pub fn __register_pending_alps_mouse_for_test() {
-    maybe_register_alps_dev3();
+/// Test-only: a stand-in for the recovery worker of a machine with a PS/2
+/// mouse, which does its ALPS part once.
+pub async fn __alps_worker_pass_for_test() {
+    let worker = WORKER.take();
+    work_queued().await;
+    register_alps_dev3();
+    if let Some(worker) = worker {
+        WORKER.set(&worker);
+        worker.wake();
+    }
 }
 
 /// Test-only: point the ALPS bare-mouse dispatch at `node`
@@ -4963,7 +5004,7 @@ fn feed_byte_alps(byte: u8) {
                     let mut out = AlpsEmit::new();
                     emit_decoded(&mut alps, decoded, &mut out);
                     drop(alps);
-                    maybe_register_alps_dev3();
+                    queue_alps_dev3();
                     out.push_to_ring();
                     STATE.pkt[0].store(byte, Ordering::Release);
                     STATE.phase.store(1, Ordering::Release);
@@ -5025,7 +5066,7 @@ fn feed_byte_alps(byte: u8) {
         let mut out = AlpsEmit::new();
         emit_decoded(&mut alps, decoded, &mut out);
         drop(alps);
-        maybe_register_alps_dev3();
+        queue_alps_dev3();
         out.push_to_ring();
         return;
     }
@@ -5070,7 +5111,7 @@ fn feed_byte_alps(byte: u8) {
         let mut out = AlpsEmit::new();
         emit_decoded(&mut alps, AlpsDecode::one(ev), &mut out);
         drop(alps);
-        maybe_register_alps_dev3();
+        queue_alps_dev3();
         out.push_to_ring();
         return;
     }
@@ -5152,7 +5193,7 @@ fn feed_byte_alps(byte: u8) {
     let mut out = AlpsEmit::new();
     emit_decoded(&mut alps, decoded, &mut out);
     drop(alps);
-    maybe_register_alps_dev3();
+    queue_alps_dev3();
     out.push_to_ring();
 }
 
@@ -5171,20 +5212,23 @@ fn node_from_ptr<'a>(raw: *mut DeviceNode) -> Option<&'a DeviceNode> {
     }
 }
 
-/// Register the ALPS bare-mouse device (dev3) when a bare packet
-/// asked for it (see [`ALPS_DEV3_PENDING`]). Runs after the ALPS
-/// lock is dropped, so no router lock is taken under the ALPS lock.
-/// Not in the interrupt: publishing a device makes its sysfs
-/// directory and its nodes. There the request stays pending for
-/// [`recovery_task`], as Linux's `alps_report_bare_ps2_packet`
-/// leaves it to `dev3_register_work`. Registration is
-/// infallible here (unlike Linux, where it can fail with
-/// `-ENOMEM` and later packets keep dropping); the pending flag
-/// is consumed either way.
-fn maybe_register_alps_dev3() {
-    if narf_lib::context::in_irq() {
-        return;
+/// `schedule_work(&priv->dev3_register_work)`, if the packets just decoded
+/// asked for it (see [`ALPS_DEV3_PENDING`]). Called when the ALPS lock is
+/// dropped.
+fn queue_alps_dev3() {
+    if ALPS_DEV3_PENDING.load(Ordering::Acquire) {
+        WORKER.wake();
     }
+}
+
+/// Register the ALPS bare-mouse device (dev3) when a bare packet
+/// asked for it: Linux `alps_register_bare_ps2_mouse`. In task
+/// context, since publishing a device makes its sysfs directory
+/// and its nodes. Registration is infallible here (unlike Linux,
+/// where it can fail with `-ENOMEM` and later packets keep
+/// dropping); the pending flag is consumed either way.
+fn register_alps_dev3() {
+    let ended = REGISTRATIONS_ENDED.load(Ordering::Acquire);
     if !ALPS_DEV3_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -5200,9 +5244,18 @@ fn maybe_register_alps_dev3() {
     let has_trackstick = !ALPS_DEV2_PTR.load(Ordering::Acquire).is_null();
     let caps = alps_bare_mouse_caps(has_trackstick);
     let (dev3_id, node3) = ROUTER.register_device(caps);
-    ALPS_DEV3_PTR.store(Arc::as_ptr(&node3) as *mut DeviceNode, Ordering::Release);
-    *ALPS_DEV3_NODE.lock() = Some(node3);
-    *ALPS_DEV3_ID.lock() = Some(dev3_id);
+    {
+        let mut node = ALPS_DEV3_NODE.lock();
+        if REGISTRATIONS_ENDED.load(Ordering::Acquire) == ended {
+            *ALPS_DEV3_ID.lock() = Some(dev3_id);
+            let raw = Arc::as_ptr(&node3) as *mut DeviceNode;
+            *node = Some(node3);
+            ALPS_DEV3_PTR.store(raw, Ordering::Release);
+            return;
+        }
+    }
+    // The pad went away meanwhile.
+    ROUTER.unregister_device(dev3_id);
 }
 
 /// ALPS evdev device indices for the per-device button state:
@@ -5402,7 +5455,7 @@ fn emit_decoded(alps: &mut AlpsState, decoded: alps::AlpsDecode, out: &mut AlpsE
                 // otherwise the pass-through mouse does. While
                 // dev3 is unregistered the packet produces no
                 // evdev event and dev3 is registered for the next
-                // one (see `maybe_register_alps_dev3`).
+                // one (see `register_alps_dev3`).
                 let v2_dualpoint = alps.decoder.version() == alps::AlpsVersion::V2
                     && alps.decoder.protocol.flags & alps::FLAG_DUALPOINT != 0;
                 if v2_dualpoint {

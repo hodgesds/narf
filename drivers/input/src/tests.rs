@@ -24215,28 +24215,40 @@ mod alps_smokes {
         // no evdev event anywhere — Linux drops it — but dev3
         // is registered for the next one.
         // The packet comes in an interrupt, where no device is
-        // published; the worker does it.
+        // published. It wakes a worker, which does it.
+        narf_scheduler::spawn_with_spec(
+            i8042_mouse::__alps_worker_pass_for_test(),
+            narf_scheduler::TaskSpec::boot_cpu(),
+        );
+        for _ in 0..16 {
+            let _ = narf_scheduler::poll_one_round();
+        }
+        let bare_mouse = || {
+            ROUTER.device_ids().into_iter().find(|id| {
+                ROUTER
+                    .caps(*id)
+                    .is_some_and(|c| c.name == "PS/2 ALPS Mouse")
+            })
+        };
         narf_lib::context::enter_irq();
         feed(&[0x09, 5, 3]);
         narf_lib::context::exit_irq();
         if reader1.poll_event().is_some() {
             return TestResult::Fail("first bare packet must not reach dev1");
         }
-        if ROUTER
-            .device_ids()
-            .into_iter()
-            .any(|id| ROUTER.caps(id).is_some_and(|c| c.name == "PS/2 ALPS Mouse"))
-        {
+        if bare_mouse().is_some() {
             return TestResult::Fail("dev3 was registered in the interrupt");
         }
-        i8042_mouse::__register_pending_alps_mouse_for_test();
-        let dev3_id = match ROUTER.device_ids().into_iter().find(|id| {
-            ROUTER
-                .caps(*id)
-                .is_some_and(|c| c.name == "PS/2 ALPS Mouse")
-        }) {
-            Some(id) => id,
-            None => return TestResult::Fail("first bare packet must register dev3"),
+        let end = narf_time::Deadline::after_ms(2_000);
+        let dev3_id = loop {
+            if let Some(id) = bare_mouse() {
+                break id;
+            }
+            if end.expired() {
+                return TestResult::Fail("first bare packet must wake the worker for dev3");
+            }
+            let _ = narf_scheduler::poll_one_round();
+            core::hint::spin_loop();
         };
         let reader3 = ROUTER.open_reader(dev3_id).expect("dev3 reader");
         // Second bare packet, same buttons held: motion + the

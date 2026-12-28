@@ -77,8 +77,8 @@ All code is derived strictly from the references below.
   pads. Dev3 is the bare pass-through mouse (`"PS/2 ALPS Mouse"`,
   `input2` with a stick node else `input1`, `BUS_I8042 / 0x0002 /
   PSMOUSE_PS2 / 0`, same relative caps, `INPUT_PROP_POINTER`),
-  registered lazily on the first bare packet — which itself
-  produces no evdev event — except on V2 DUALPOINT pads, where
+  registered on the first bare packet, by the task that it wakes — the
+  packet itself produces no evdev event — except on V2 DUALPOINT pads, where
   bare packets report on dev2 and dev3 is never registered. Buttons:
   left/right/middle follow Linux `alps_report_buttons` on v1/v2 —
   each is reported on the device that last reported it pressed, else
