@@ -820,20 +820,29 @@ identity and complete firmware/protocol enable before generic HCI commands.
   both sides hold OOB data, table 2.7), LE Secure Connections
   initiator + responder state machines running the full §2.3.5.6
   sequence for **Just Works, Numeric Comparison, Passkey Entry,
-  and Out of Band**: f4 Pairing Confirm values generated and
-  verified on both roles (§2.2.6, table 2.1), f5 MacKey + LTK
-  derivation (§2.2.7), and f6 DHKey Check values generated and
-  verified on both roles (§2.2.8, table 2.2); confirm / DHKey
-  mismatches abort the exchange (Pairing Failed 0x04 / 0x0B via
-  the pump). Numeric Comparison (§2.3.5.6.2) parks after the f5
-  derivation with the g2 value (§2.2.9) and resumes only on the
-  user's confirm (rejection aborts with Pairing Failed 0x0C);
-  Passkey Entry (§2.3.5.6.3) runs 20 Confirm/Random rounds, one
-  per passkey bit (Z = 0x80 | bit), ending with Na = Na20 /
-  Nb = Nb20 for stage 2; Out of Band (§2.3.5.6.4) commits each
-  side's own key to its OOB random, verifies the peer's OOB hash
-  against its public key, and uses the OOB randoms as the f6 R
-  values. The IO capability (and its MITM bit) is configurable
+  and Out of Band**: f4 Pairing Confirm values (§2.2.6, table
+  2.1), f5 MacKey + LTK derivation (§2.2.7), and f6 DHKey Check
+  values generated and verified on both roles (§2.2.8, table 2.2);
+  confirm / DHKey mismatches abort the exchange (Pairing Failed
+  0x04 / 0x0B via the pump). `f4` / `f5` / `f6` / `g2` are the
+  specification's formulas, most significant octet first; the
+  state machines hold keys and nonces as they are sent, least
+  significant octet first (§3.3), and `confirm_value`,
+  `derive_mac_key_and_ltk`, `dhkey_check_value` and
+  `numeric_comparison_value` turn them round. In Just Works and
+  Numeric Comparison (§2.3.5.6.2) only the responder commits: it
+  sends its confirm value after its public key, then the
+  initiator's nonce and its own cross. Numeric Comparison parks
+  after the f5 derivation with the g2 value (§2.2.9) and resumes
+  only on the user's confirm (rejection aborts with Pairing Failed
+  0x0C); Passkey Entry (§2.3.5.6.3) runs 20 Confirm/Random rounds,
+  one per passkey bit (Z = 0x80 | bit), ending with Na = Na20 /
+  Nb = Nb20 for stage 2; Out of Band (§2.3.5.6.4) verifies the
+  peer's OOB hash against its public key, exchanges the nonces
+  with no confirm values, and uses the OOB randoms as the f6 R
+  values. A responder whose user is still typing or comparing
+  keeps the one PDU the initiator may send meanwhile. The IO
+  capability (and its MITM bit) is configurable
   per session via `with_io_capability`, not hardcoded. Crypto
   primitives injected through `SmpCrypto` trait (P-256 keygen +
   DH, AES-CMAC, RNG); keygen and RNG return `None` without entropy
@@ -843,15 +852,15 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Both roles refuse a peer key that is not on P-256 or repeats their
   own X coordinate (0x08) before they answer it. With
   `confirm_just_works` a Just Works session parks at WaitUserConfirm
-  until the user answers.
+  until the user answers. A session overwrites its keys when it ends.
 - **Bonding** (`bond_store` + pump SMP session): both roles negotiate
   bonding (both Bonding_Flags == 01) and Phase 3 key distribution
   (§3.6.1: IdKey + Sign, negotiated as the intersection of the two
   sides' distribution bytes; EncKey ignored for LE Secure
-  Connections, LinkKey out of scope). After authentication the
-  session parks at AuthComplete until the link is encrypted —
-  distribution PDUs are only legal on an encrypted link
-  (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the
+  Connections, LinkKey out of scope). After authentication every
+  session, bonding or not, parks at AuthComplete until the link is
+  encrypted — distribution PDUs are only legal on an encrypted
+  link (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the
   Central, in IRK / identity-address / CSRK order. A completed
   bonded pairing persists in the per-controller `BondStore`
   (peer address + LTK and its size + EDIV/Rand, both zero for SC, +

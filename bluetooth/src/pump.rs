@@ -591,11 +591,6 @@ struct Connection {
     /// 0x01 = #2. Extended-create connections always get one
     /// immediately after Enhanced Connection Complete (§7.8.66).
     channel_selection_algorithm: Option<u8>,
-    /// LTK from a completed pairing. When the pairing was bonded
-    /// the same LTK also lives in the pump's bond store, which is
-    /// what answers reconnects; this field is the live
-    /// connection's copy.
-    ltk: Option<[u8; 16]>,
     encrypted: bool,
     /// The key the encryption runs on, as services see it.
     cipher: LinkCipher,
@@ -630,7 +625,6 @@ impl Connection {
             client: None,
             hogp: None,
             channel_selection_algorithm: None,
-            ltk: None,
             encrypted: false,
             cipher: LinkCipher::default(),
             held_dlcs: Vec::new(),
@@ -4563,8 +4557,6 @@ pub enum SmpEncryptError {
 /// session borrow ends before any `queue_frame` / bond-store call.
 struct SmpFeedOutcome {
     outs: Vec<smp::Pdu>,
-    /// LTK to record on the connection when the session completed.
-    done_ltk: Option<[u8; 16]>,
     /// Bond to store when the session completed bonded.
     bond: Option<Bond>,
     /// Pairing Failed reason to send when the session errored
@@ -4601,7 +4593,6 @@ impl SmpFeedOutcome {
     fn failed(err: &PairingError, initiator: bool) -> Self {
         Self {
             outs: Vec::new(),
-            done_ltk: None,
             bond: None,
             fail_reason: match err {
                 PairingError::PeerFailed(_) => None,
@@ -4690,7 +4681,6 @@ impl SmpSession {
                 let done = r.state == smp::ResponderState::Done;
                 SmpFeedOutcome {
                     outs,
-                    done_ltk: done.then_some(r.ltk),
                     bond: (done && r.bonded).then(|| responder_bond(r, peer_addr)),
                     fail_reason: None,
                     clear: done,
@@ -4703,7 +4693,6 @@ impl SmpSession {
                 let done = i.state == smp::PairingState::Done;
                 SmpFeedOutcome {
                     outs,
-                    done_ltk: done.then_some(i.ltk),
                     bond: (done && i.bonded).then(|| initiator_bond(i, peer_addr)),
                     fail_reason: None,
                     clear: done,
@@ -6446,9 +6435,6 @@ impl PumpCore {
         let le = self.connections[conn_idx].le;
         if outcome.clear {
             self.connections[conn_idx].smp = None;
-        }
-        if let Some(ltk) = outcome.done_ltk {
-            self.connections[conn_idx].ltk = Some(ltk);
         }
         if let Some(bond) = outcome.bond {
             self.store_paired_bond(bond);
@@ -9662,7 +9648,10 @@ mod tests {
     // only — everything a real peer performs: P-256 field/curve
     // arithmetic (FIPS 186-4 / SEC 2), AES-128 (FIPS 197), AES-CMAC
     // (RFC 4493), and the SMP f4 / f5 / f6 / g2 derivations (Core
-    // 5.3 Vol 3 Part H §2.2), all in SMP wire (little-endian) order.
+    // 5.3 Vol 3 Part H §2.2). `spec_*` are the formulas in the octet
+    // order of the specification, most significant first, pinned
+    // against its sample data; `peer_*` give a peer's values as they
+    // cross the air, in SMP wire (little-endian) order.
     //
     // INDEPENDENCE: the model shares no code with narf-crypto, with
     // the `NarfSmpCrypto` adapter, or with the SMP state machine —
@@ -9677,8 +9666,8 @@ mod tests {
     // production failure.
     //
     // NOTE: the Just-Works flow runs the full §2.3.5.6 sequence —
-    // Pairing Confirm values (f4, §2.2.6) are committed in stage 1
-    // and verified when the nonces are revealed, and the DHKey
+    // the responder commits with its Pairing Confirm (f4, §2.2.6) in
+    // stage 1, before the nonces are revealed, and the DHKey
     // Check values (f6, §2.2.8) are computed from the f5 MacKey
     // and verified in stage 2 before the exchange completes. A
     // mismatch aborts with BadConfirm / BadDhKeyCheck (Pairing
@@ -10150,7 +10139,7 @@ mod tests {
     /// nonce `x` over `u ‖ v ‖ z`, computed with the fixture
     /// CMAC. The caller supplies u/v in the table 2.1 orientation
     /// for the side being modelled (each side's own key first).
-    fn peer_f4(sbox: &[u8; 256], u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
+    fn spec_f4(sbox: &[u8; 256], u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
         let mut msg = [0u8; 65];
         msg[0..32].copy_from_slice(u);
         msg[32..64].copy_from_slice(v);
@@ -10158,13 +10147,32 @@ mod tests {
         peer_cmac(sbox, x, &msg)
     }
 
+    /// Between SMP wire order and the specification's.
+    fn turned<const N: usize>(v: &[u8; N]) -> [u8; N] {
+        let mut out = [0u8; N];
+        for (o, b) in out.iter_mut().zip(v.iter().rev()) {
+            *o = *b;
+        }
+        out
+    }
+
+    /// An address of the fixtures (type, then BD_ADDR in wire order)
+    /// as f5 and f6 take it.
+    fn turned_addr(a: &[u8; 7]) -> [u8; 7] {
+        [a[0], a[6], a[5], a[4], a[3], a[2], a[1]]
+    }
+
+    /// [`spec_f4`] on wire-order values.
+    fn peer_f4(sbox: &[u8; 256], u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
+        turned(&spec_f4(sbox, &turned(u), &turned(v), &turned(x), z))
+    }
+
     /// f5 (Core 5.3 Vol 3 Part H §2.2.7) at one counter value:
-    /// counter 0 yields the MacKey, counter 1 the LTK. Keyed on
-    /// the DHKey in SMP wire order, exactly as the machine
-    /// derives it — but computed with the fixture CMAC.
-    fn peer_f5_half(
+    /// counter 0 yields the MacKey, counter 1 the LTK, computed with
+    /// the fixture CMAC.
+    fn spec_f5_half(
         sbox: &[u8; 256],
-        dhkey_wire: &[u8; 32],
+        dhkey: &[u8; 32],
         counter: u8,
         na: &[u8; 16],
         nb: &[u8; 16],
@@ -10175,7 +10183,7 @@ mod tests {
             0x6C, 0x88, 0x83, 0x91, 0xAA, 0xF5, 0xA5, 0x38, 0x60, 0x37, 0x0B, 0xDB, 0x5A, 0x60,
             0x83, 0xBE,
         ];
-        let t = peer_cmac(sbox, &SALT, dhkey_wire);
+        let t = peer_cmac(sbox, &SALT, dhkey);
         let mut buf = [0u8; 53];
         buf[0] = counter;
         buf[1..5].copy_from_slice(b"btle");
@@ -10186,6 +10194,27 @@ mod tests {
         buf[51] = 0x01;
         buf[52] = 0x00;
         peer_cmac(sbox, &t, &buf)
+    }
+
+    /// [`spec_f5_half`] on wire-order values.
+    fn peer_f5_half(
+        sbox: &[u8; 256],
+        dhkey_wire: &[u8; 32],
+        counter: u8,
+        na: &[u8; 16],
+        nb: &[u8; 16],
+        a1: &[u8; 7],
+        a2: &[u8; 7],
+    ) -> [u8; 16] {
+        turned(&spec_f5_half(
+            sbox,
+            &turned(dhkey_wire),
+            counter,
+            &turned(na),
+            &turned(nb),
+            &turned_addr(a1),
+            &turned_addr(a2),
+        ))
     }
 
     /// f5 MacKey half (counter 0).
@@ -10243,7 +10272,7 @@ mod tests {
     /// formula order; the caller supplies the table 2.2
     /// orientation for the side being modelled — the responder's
     /// check swaps both the nonce order and the address order.
-    fn peer_f6(sbox: &[u8; 256], mac_key: &[u8; 16], inputs: &F6Inputs<'_>) -> [u8; 16] {
+    fn spec_f6(sbox: &[u8; 256], mac_key: &[u8; 16], inputs: &F6Inputs<'_>) -> [u8; 16] {
         let mut msg = [0u8; 65];
         msg[0..16].copy_from_slice(inputs.n1);
         msg[16..32].copy_from_slice(inputs.n2);
@@ -10254,9 +10283,34 @@ mod tests {
         peer_cmac(sbox, mac_key, &msg)
     }
 
-    /// g2 (Core 5.3 Vol 3 Part H §2.2.9), mirroring the formula the
-    /// state machine's `numeric_comparison_value` documents, with
-    /// the fixture CMAC.
+    /// [`spec_f6`] on wire-order values. `iocap` alone is most
+    /// significant octet first here too: AuthReq, OOB, IO capability.
+    fn peer_f6(sbox: &[u8; 256], mac_key: &[u8; 16], inputs: &F6Inputs<'_>) -> [u8; 16] {
+        turned(&spec_f6(
+            sbox,
+            &turned(mac_key),
+            &F6Inputs {
+                n1: &turned(inputs.n1),
+                n2: &turned(inputs.n2),
+                r: &turned(inputs.r),
+                iocap: inputs.iocap,
+                a1: &turned_addr(inputs.a1),
+                a2: &turned_addr(inputs.a2),
+            },
+        ))
+    }
+
+    /// g2 (Core 5.3 Vol 3 Part H §2.2.9), with the fixture CMAC.
+    fn spec_g2(sbox: &[u8; 256], u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], y: &[u8; 16]) -> u32 {
+        let mut data = [0u8; 80];
+        data[0..32].copy_from_slice(u);
+        data[32..64].copy_from_slice(v);
+        data[64..80].copy_from_slice(y);
+        let mac = peer_cmac(sbox, x, &data);
+        u32::from_be_bytes([mac[12], mac[13], mac[14], mac[15]])
+    }
+
+    /// The six digits of [`spec_g2`] on wire-order values.
     fn peer_g2(
         sbox: &[u8; 256],
         initiator_pk_x_wire: &[u8; 32],
@@ -10264,12 +10318,13 @@ mod tests {
         na: &[u8; 16],
         nb: &[u8; 16],
     ) -> u32 {
-        let mut data = [0u8; 80];
-        data[0..32].copy_from_slice(initiator_pk_x_wire);
-        data[32..64].copy_from_slice(responder_pk_x_wire);
-        data[64..80].copy_from_slice(nb);
-        let mac = peer_cmac(sbox, na, &data);
-        u32::from_be_bytes([mac[12], mac[13], mac[14], mac[15]]) % 1_000_000
+        spec_g2(
+            sbox,
+            &turned(initiator_pk_x_wire),
+            &turned(responder_pk_x_wire),
+            &turned(na),
+            &turned(nb),
+        ) % 1_000_000
     }
 
     /// Anchor the model against published constants. A failure
@@ -10368,8 +10423,9 @@ mod tests {
 
     /// Drive the production responder through the feature
     /// exchange and the public-key exchange, asserting the ECDH
-    /// DHKey against the peer model. Returns the responder in
-    /// SentPublicKey plus the two wire public-key X coordinates.
+    /// DHKey and the responder's commitment Cb against the peer
+    /// model. Returns the responder in WaitRandom plus the two wire
+    /// public-key X coordinates.
     /// Negative fixtures take the exchange off-script from here.
     fn drive_to_public_key(
         initiator_io: u8,
@@ -10409,11 +10465,13 @@ mod tests {
                 payload: pk_payload,
             })
             .map_err(|_| "responder rejected the peer public key")?;
-        if out.len() != 1
+        // The confirm value Cb follows the key (§2.3.5.6.2).
+        if out.len() != 2
             || out[0].code != smp::SMP_PAIRING_PUBLIC_KEY
             || out[0].payload.len() != 64
+            || out[1].code != smp::SMP_PAIRING_CONFIRM
         {
-            return Err("responder public key PDU shape wrong");
+            return Err("responder public key and confirm PDU shape wrong");
         }
         let our_pk = &out[0];
         let mut resp_pk_x = [0u8; 32];
@@ -10433,8 +10491,17 @@ mod tests {
         if r.dh_key != peer_dh {
             return Err("DHKey mismatch: production ECDH disagrees with the independent peer");
         }
-        if r.state != smp::ResponderState::SentPublicKey {
-            return Err("responder did not advance to SentPublicKey");
+        if r.state != smp::ResponderState::WaitRandom {
+            return Err("responder did not advance to WaitRandom");
+        }
+        // Cb is pinned byte-for-byte against the model — note the
+        // table 2.1 orientation: the responder's key first.
+        let want_cb = peer_f4(&build_sbox(), &resp_pk_x, &peer_pk_x_wire, &r.nb, 0);
+        if out[1].payload != want_cb {
+            return Err("Cb mismatch: production f4 disagrees with the independent peer");
+        }
+        if r.nb == [0u8; 16] {
+            return Err("responder nonce is zero (entropy seam not live)");
         }
         Ok((r, peer_pk_x_wire, resp_pk_x))
     }
@@ -10442,9 +10509,8 @@ mod tests {
     /// Drive one full exchange against `Responder<NarfSmpCrypto>`
     /// (the production construction `route_smp` uses) with the
     /// deterministic entropy stream installed: feature exchange,
-    /// public keys, the f4 confirm commitment (Cb pinned
-    /// byte-for-byte), and the nonce reveal that verifies Ca and
-    /// derives MacKey + LTK. Returns the responder in
+    /// public keys with the f4 confirm commitment, and the nonce
+    /// exchange that derives MacKey + LTK. Returns the responder in
     /// WaitDhKeyCheck plus the wire values each fixture asserts
     /// its own phase against.
     fn run_production_exchange(
@@ -10455,51 +10521,22 @@ mod tests {
     ) -> Result<ExchangeOutcome, &'static str> {
         let (mut r, peer_pk_x_wire, resp_pk_x) =
             drive_to_public_key(initiator_io, initiator_auth, peer_priv)?;
-        // Authentication stage 1 (§2.3.5.6.2): the peer commits
-        // Ca = f4(PKax, PKbx, Na, 0) (§2.2.6 table 2.1 — the
-        // committing side's own key first). The responder answers
-        // with its own commitment Cb plus Nb. Cb is pinned
-        // byte-for-byte against the model — note the table 2.1
-        // orientation: Cb takes the responder's key first.
-        let ca = peer_f4(sbox, &peer_pk_x_wire, &resp_pk_x, &SMP_NA, 0);
-        let out = r
-            .feed(&smp::Pdu {
-                code: smp::SMP_PAIRING_CONFIRM,
-                payload: ca.to_vec(),
-            })
-            .map_err(|_| "responder rejected the pairing confirm")?;
-        if out.len() != 2
-            || out[0].code != smp::SMP_PAIRING_CONFIRM
-            || out[1].code != smp::SMP_PAIRING_RANDOM
-            || out[1].payload.len() != 16
-        {
-            return Err("responder did not answer Confirm with [Confirm, Random]");
-        }
-        let mut nb = [0u8; 16];
-        nb.copy_from_slice(&out[1].payload);
-        if nb != r.nb {
-            return Err("pairing random PDU does not carry the responder nonce");
-        }
-        if nb == [0u8; 16] {
-            return Err("responder nonce is zero (entropy seam not live)");
-        }
-        let want_cb = peer_f4(sbox, &resp_pk_x, &peer_pk_x_wire, &nb, 0);
-        if out[0].payload != want_cb {
-            return Err("Cb mismatch: production f4 disagrees with the independent peer");
-        }
-        if r.state != smp::ResponderState::SentRandom {
-            return Err("responder did not advance to SentRandom");
-        }
-        // Pairing Random: Na is revealed; the responder verifies
-        // Ca against it and derives MacKey + LTK via f5.
+        // Pairing Random (§2.3.5.6.2): the peer reveals Na, having
+        // Cb; the responder answers with Nb and derives MacKey + LTK
+        // via f5.
         let out = r
             .feed(&smp::Pdu {
                 code: smp::SMP_PAIRING_RANDOM,
                 payload: SMP_NA.to_vec(),
             })
             .map_err(|_| "responder rejected the pairing random")?;
-        if !out.is_empty() {
-            return Err("responder emitted a PDU on the Na step");
+        if out.len() != 1 || out[0].code != smp::SMP_PAIRING_RANDOM || out[0].payload.len() != 16 {
+            return Err("responder did not answer Na with Nb");
+        }
+        let mut nb = [0u8; 16];
+        nb.copy_from_slice(&out[0].payload);
+        if nb != r.nb {
+            return Err("pairing random PDU does not carry the responder nonce");
         }
         let peer_dh = r.dh_key;
         let mac_key = peer_f5_mac_key(sbox, &peer_dh, &SMP_NA, &nb, &SMP_IAT, &SMP_RAT);
@@ -10614,8 +10651,8 @@ mod tests {
             if check[0].payload != want_eb {
                 return Err("Eb mismatch: production f6 disagrees with the independent peer");
             }
-            if r.state != smp::ResponderState::Done {
-                return Err("responder did not reach Done");
+            if r.state != smp::ResponderState::AuthComplete {
+                return Err("responder does not wait for encryption");
             }
             Ok(())
         });
@@ -10662,11 +10699,17 @@ mod tests {
             0xF2, 0xC9, 0x16, 0xF1, 0x07, 0xA9, 0xBD, 0x1C, 0xF1, 0xED, 0xA1, 0xBE, 0xA9, 0x74,
             0x87, 0x2D,
         ];
-        if peer_f4(&sbox, &u, &v, &n1, 0) != want_f4 {
+        if spec_f4(&sbox, &u, &v, &n1, 0) != want_f4 {
             return TestResult::Fail("peer model f4 disagrees with Appendix D.2");
         }
-        if smp::confirm_value(&NarfSmpCrypto, &u, &v, &n1, 0) != want_f4 {
+        if smp::f4(&NarfSmpCrypto, &u, &v, &n1, 0) != want_f4 {
             return TestResult::Fail("production f4 disagrees with Appendix D.2");
+        }
+        // What crosses the air is the same value, last octet first.
+        if smp::confirm_value(&NarfSmpCrypto, &turned(&u), &turned(&v), &turned(&n1), 0)
+            != turned(&want_f4)
+        {
+            return TestResult::Fail("the confirm value is not f4 in wire order");
         }
         // D.3 — f5(W = DHKey, N1, N2, A1, A2) → MacKey ‖ LTK.
         let w: [u8; 32] = [
@@ -10688,14 +10731,48 @@ mod tests {
             0x69, 0x86, 0x79, 0x11, 0x69, 0xD7, 0xCD, 0x23, 0x98, 0x05, 0x22, 0xB5, 0x94, 0x75,
             0x0A, 0x38,
         ];
-        let (mac_key, ltk) = smp::derive_mac_key_and_ltk(&NarfSmpCrypto, &w, &n1, &n2, &a1, &a2);
+        let (mac_key, ltk) = smp::f5(&NarfSmpCrypto, &w, &n1, &n2, &a1, &a2);
         if mac_key != want_mac_key || ltk != want_ltk {
             return TestResult::Fail("production f5 disagrees with Appendix D.3");
         }
-        if peer_f5_mac_key(&sbox, &w, &n1, &n2, &a1, &a2) != want_mac_key
-            || peer_f5_ltk(&sbox, &w, &n1, &n2, &a1, &a2) != want_ltk
+        let wire = smp::derive_mac_key_and_ltk(
+            &NarfSmpCrypto,
+            &turned(&w),
+            &turned(&n1),
+            &turned(&n2),
+            &turned_addr(&a1),
+            &turned_addr(&a2),
+        );
+        if wire != (turned(&want_mac_key), turned(&want_ltk)) {
+            return TestResult::Fail("the MacKey and LTK are not f5 in wire order");
+        }
+        if spec_f5_half(&sbox, &w, 0, &n1, &n2, &a1, &a2) != want_mac_key
+            || spec_f5_half(&sbox, &w, 1, &n1, &n2, &a1, &a2) != want_ltk
         {
             return TestResult::Fail("peer model f5 disagrees with Appendix D.3");
+        }
+        // The key pairs of the DHKey above (the P-256 sample data of Vol 2
+        // Part G §7.1.2.1). A coordinate crosses the air, and the DHKey is
+        // held, last octet first.
+        let private_a: [u8; 32] = [
+            0x3F, 0x49, 0xF6, 0xD4, 0xA3, 0xC5, 0x5F, 0x38, 0x74, 0xC9, 0xB3, 0xE3, 0xD2, 0x10,
+            0x3F, 0x50, 0x4A, 0xFF, 0x60, 0x7B, 0xEB, 0x40, 0xB7, 0x99, 0x58, 0x99, 0xB8, 0xA6,
+            0xCD, 0x3C, 0x1A, 0xBD,
+        ];
+        let public_b_x: [u8; 32] = [
+            0x1E, 0xA1, 0xF0, 0xF0, 0x1F, 0xAF, 0x1D, 0x96, 0x09, 0x59, 0x22, 0x84, 0xF1, 0x9E,
+            0x4C, 0x00, 0x47, 0xB5, 0x8A, 0xFD, 0x86, 0x15, 0xA6, 0x9F, 0x55, 0x90, 0x77, 0xB2,
+            0x2F, 0xAA, 0xA1, 0x90,
+        ];
+        let public_b_y: [u8; 32] = [
+            0x4C, 0x55, 0xF3, 0x3E, 0x42, 0x9D, 0xAD, 0x37, 0x73, 0x56, 0x70, 0x3A, 0x9A, 0xB8,
+            0x51, 0x60, 0x47, 0x2D, 0x11, 0x30, 0xE2, 0x8E, 0x36, 0x76, 0x5F, 0x89, 0xAF, 0xF9,
+            0x15, 0xB1, 0x21, 0x4A,
+        ];
+        if NarfSmpCrypto.p256_dh(&private_a, &turned(&public_b_x), &turned(&public_b_y))
+            != Some(turned(&w))
+        {
+            return TestResult::Fail("production ECDH disagrees with the P-256 sample data");
         }
         // D.4 — f6(MacKey, N1, N2, R, IOcap, A1, A2).
         let r: [u8; 16] = [
@@ -10707,7 +10784,7 @@ mod tests {
             0xE3, 0xC4, 0x73, 0x98, 0x9C, 0xD0, 0xE8, 0xC5, 0xD2, 0x6C, 0x0B, 0x09, 0xDA, 0x95,
             0x8F, 0x61,
         ];
-        if peer_f6(
+        if spec_f6(
             &sbox,
             &want_mac_key,
             &F6Inputs {
@@ -10722,7 +10799,7 @@ mod tests {
         {
             return TestResult::Fail("peer model f6 disagrees with Appendix D.4");
         }
-        if smp::dhkey_check_value(
+        if smp::f6(
             &NarfSmpCrypto,
             &want_mac_key,
             &smp::DhKeyCheckInputs {
@@ -10737,23 +10814,111 @@ mod tests {
         {
             return TestResult::Fail("production f6 disagrees with Appendix D.4");
         }
+        let wire = smp::dhkey_check_value(
+            &NarfSmpCrypto,
+            &turned(&want_mac_key),
+            &smp::DhKeyCheckInputs {
+                n1: &turned(&n1),
+                n2: &turned(&n2),
+                r: &turned(&r),
+                iocap: &iocap,
+                a1: &turned_addr(&a1),
+                a2: &turned_addr(&a2),
+            },
+        );
+        if wire != turned(&want_f6) {
+            return TestResult::Fail("the DHKey check is not f6 in wire order");
+        }
         // D.5 — g2(U, V, X, Y) = AES-CMAC_X(U ‖ V ‖ Y) mod 2^32,
         // displayed mod 10^6 (§2.2.9). The D.5 inputs reuse the
         // D.2 public keys and nonces: U = initiator PKx, V =
         // responder PKx, X = Na, Y = Nb; the published g2 is
         // 0x2f9ed5ba = 798938554, so the compare value is 938554.
-        if peer_g2(&sbox, &u, &v, &n1, &n2) != 938_554 {
+        if spec_g2(&sbox, &u, &v, &n1, &n2) != 0x2F9E_D5BA {
             return TestResult::Fail("peer model g2 disagrees with Appendix D.5");
         }
-        if smp::numeric_comparison_value(&NarfSmpCrypto, &u, &v, &n1, &n2) != 938_554 {
+        if smp::g2(&NarfSmpCrypto, &u, &v, &n1, &n2) != 0x2F9E_D5BA
+            || smp::numeric_comparison_value(
+                &NarfSmpCrypto,
+                &turned(&u),
+                &turned(&v),
+                &turned(&n1),
+                &turned(&n2),
+            ) != 938_554
+        {
             return TestResult::Fail("production g2 disagrees with Appendix D.5");
         }
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_smp_spec_appendix_vectors);
 
-    /// Tampered confirm: one flipped bit in Ca must abort the
-    /// exchange with BadConfirm when Na is revealed. The
+    /// (initiator, peer wire X, own wire X), aliased like
+    /// [`PublicKeyOutcome`].
+    type InitiatorOutcome = (Initiator<NarfSmpCrypto>, [u8; 32], [u8; 32]);
+
+    /// The production initiator, having the peer's public key: it and
+    /// the two public-key X coordinates, the peer's first.
+    fn initiator_at_confirm() -> Result<InitiatorOutcome, &'static str> {
+        let mut i = Initiator::new(NarfSmpCrypto, SMP_IAT, SMP_RAT);
+        let _ = i.start();
+        let rsp = smp::PairingFeatureExchange {
+            io_capability: smp::IoCapability::NoInputNoOutput as u8,
+            oob_data_flag: 0,
+            auth_req: smp::AUTH_BONDING | smp::AUTH_SC,
+            max_encryption_key_size: 16,
+            initiator_key_distribution: 0,
+            responder_key_distribution: 0,
+        }
+        .encode(smp::SMP_PAIRING_RESPONSE);
+        i.feed(&rsp)
+            .map_err(|_| "initiator rejected the pairing response")?;
+        let (x, y) = peer_public(&[0x5A5A_5A5A_5A5A_5A5A; 4]);
+        let peer_pk_x = fe_to_wire(&x);
+        let mut payload = peer_pk_x.to_vec();
+        payload.extend_from_slice(&fe_to_wire(&y));
+        let quiet = i
+            .feed(&smp::Pdu {
+                code: smp::SMP_PAIRING_PUBLIC_KEY,
+                payload,
+            })
+            .map_err(|_| "initiator rejected the peer public key")?;
+        if !quiet.is_empty() || i.state != smp::PairingState::WaitConfirm {
+            return Err("initiator did not wait for Cb");
+        }
+        let own = i.pub_x;
+        Ok((i, peer_pk_x, own))
+    }
+
+    /// The responder's nonce in the two fixtures below.
+    const SMP_NB: [u8; 16] = [0xB7; 16];
+
+    /// Give `i` a confirm value that does not commit to [`SMP_NB`]: Na
+    /// still leaves, and the pairing ends when Nb is revealed.
+    fn bad_confirm_ends(mut i: Initiator<NarfSmpCrypto>, cb: [u8; 16]) -> Result<(), &'static str> {
+        let na = i
+            .feed(&smp::Pdu {
+                code: smp::SMP_PAIRING_CONFIRM,
+                payload: cb.to_vec(),
+            })
+            .map_err(|_| "initiator failed before the Nb reveal")?;
+        if na.len() != 1 || na[0].code != smp::SMP_PAIRING_RANDOM || na[0].payload != i.na {
+            return Err("initiator did not answer Cb with Na");
+        }
+        match i.feed(&smp::Pdu {
+            code: smp::SMP_PAIRING_RANDOM,
+            payload: SMP_NB.to_vec(),
+        }) {
+            Err(PairingError::BadConfirm) => {}
+            _ => return Err("a wrong Cb was not rejected with BadConfirm"),
+        }
+        if i.state != smp::PairingState::Failed {
+            return Err("initiator not in Failed after a bad confirm");
+        }
+        Ok(())
+    }
+
+    /// Tampered confirm: one flipped bit in Cb must abort the
+    /// exchange with BadConfirm when Nb is revealed. The
     /// commitment is verified, not merely carried — a build that
     /// accepts any confirm value fails this fixture.
     fn smoke_pump_smp_tampered_confirm_rejected() -> TestResult {
@@ -10763,36 +10928,10 @@ mod tests {
             return TestResult::Fail(m);
         }
         test_entropy::install_stream(0x1111_2222_3333_4444);
-        let result = drive_to_public_key(
-            smp::IoCapability::NoInputNoOutput as u8,
-            smp::AUTH_BONDING | smp::AUTH_SC,
-            &[0x5A5A_5A5A_5A5A_5A5A; 4],
-        )
-        .and_then(|(mut r, peer_pk_x, resp_pk_x)| {
-            let mut ca = peer_f4(&sbox, &peer_pk_x, &resp_pk_x, &SMP_NA, 0);
-            ca[0] ^= 0x01;
-            // The responder cannot reject yet — it commits Cb and
-            // reveals Nb first; rejection lands at the Na reveal.
-            let out = r
-                .feed(&smp::Pdu {
-                    code: smp::SMP_PAIRING_CONFIRM,
-                    payload: ca.to_vec(),
-                })
-                .map_err(|_| "responder failed before the Na reveal")?;
-            if out.len() != 2 {
-                return Err("responder did not commit Cb + Nb");
-            }
-            match r.feed(&smp::Pdu {
-                code: smp::SMP_PAIRING_RANDOM,
-                payload: SMP_NA.to_vec(),
-            }) {
-                Err(PairingError::BadConfirm) => {}
-                _ => return Err("tampered Ca was not rejected with BadConfirm"),
-            }
-            if r.state != smp::ResponderState::Failed {
-                return Err("responder not in Failed after a bad confirm");
-            }
-            Ok(())
+        let result = initiator_at_confirm().and_then(|(i, peer_pk_x, own_pk_x)| {
+            let mut cb = peer_f4(&sbox, &peer_pk_x, &own_pk_x, &SMP_NB, 0);
+            cb[0] ^= 0x01;
+            bad_confirm_ends(i, cb)
         });
         test_entropy::clear();
         match result {
@@ -10802,8 +10941,8 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_smp_tampered_confirm_rejected);
 
-    /// Wrong-nonce confirm: a Ca honestly computed over a
-    /// *different* nonce than the Na the peer then reveals must
+    /// Wrong-nonce confirm: a Cb honestly computed over a
+    /// *different* nonce than the Nb the peer then reveals must
     /// fail verification — the confirm binds the exact nonce.
     fn smoke_pump_smp_wrong_nonce_confirm_rejected() -> TestResult {
         reset_all();
@@ -10812,37 +10951,9 @@ mod tests {
             return TestResult::Fail(m);
         }
         test_entropy::install_stream(0x2222_3333_4444_5555);
-        let wrong_na: [u8; 16] = [
-            0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD,
-            0xBE, 0xBF,
-        ];
-        let result = drive_to_public_key(
-            smp::IoCapability::NoInputNoOutput as u8,
-            smp::AUTH_BONDING | smp::AUTH_SC,
-            &[0x5A5A_5A5A_5A5A_5A5A; 4],
-        )
-        .and_then(|(mut r, peer_pk_x, resp_pk_x)| {
-            let ca = peer_f4(&sbox, &peer_pk_x, &resp_pk_x, &wrong_na, 0);
-            let out = r
-                .feed(&smp::Pdu {
-                    code: smp::SMP_PAIRING_CONFIRM,
-                    payload: ca.to_vec(),
-                })
-                .map_err(|_| "responder failed before the Na reveal")?;
-            if out.len() != 2 {
-                return Err("responder did not commit Cb + Nb");
-            }
-            match r.feed(&smp::Pdu {
-                code: smp::SMP_PAIRING_RANDOM,
-                payload: SMP_NA.to_vec(),
-            }) {
-                Err(PairingError::BadConfirm) => {}
-                _ => return Err("wrong-nonce Ca was not rejected with BadConfirm"),
-            }
-            if r.state != smp::ResponderState::Failed {
-                return Err("responder not in Failed after a wrong-nonce confirm");
-            }
-            Ok(())
+        let result = initiator_at_confirm().and_then(|(i, peer_pk_x, own_pk_x)| {
+            let cb = peer_f4(&sbox, &peer_pk_x, &own_pk_x, &SMP_NA, 0);
+            bad_confirm_ends(i, cb)
         });
         test_entropy::clear();
         match result {
@@ -10996,8 +11107,8 @@ mod tests {
             if check[0].payload != want_eb {
                 return Err("Eb mismatch: production f6 disagrees with the independent peer");
             }
-            if r.state != smp::ResponderState::Done {
-                return Err("responder did not reach Done after the confirmed exchange");
+            if r.state != smp::ResponderState::AuthComplete {
+                return Err("responder does not wait for encryption after the confirmed exchange");
             }
             Ok(())
         });
@@ -16962,7 +17073,7 @@ mod tests {
         let mut peer_pk_payload = Vec::with_capacity(64);
         peer_pk_payload.extend_from_slice(&peer_pk_x);
         peer_pk_payload.extend_from_slice(&peer_pk_y);
-        let ca_frames = smp888_step_acls(
+        let quiet = smp888_step_acls(
             &fake,
             &[smp888_acl(
                 SMP888_HANDLE,
@@ -16971,13 +17082,9 @@ mod tests {
             )],
             SMP888_HANDLE,
         );
-        if ca_frames.len() != 1
-            || ca_frames[0].len() != 17
-            || ca_frames[0][0] != smp::SMP_PAIRING_CONFIRM
-        {
-            return fail("initiator did not answer public key with Confirm");
+        if !quiet.is_empty() {
+            return fail("initiator did not wait for the responder's Confirm");
         }
-        let ca = &ca_frames[0][1..17];
         // Peer commits Cb and reveals Nb.
         let nb: [u8; 16] = [0xBB; 16];
         let cb = peer_f4(&sbox, &peer_pk_x, &pump_pk_x, &nb, 0);
@@ -17002,13 +17109,9 @@ mod tests {
         if na == [0u8; 16] {
             return fail("initiator nonce is zero (entropy seam not live)");
         }
-        // Peer verifies Ca and Ea against the independent model —
-        // a wrong production f4/f6 fails the fixture here, not in
-        // a later byte comparison.
-        let want_ca = peer_f4(&sbox, &pump_pk_x, &peer_pk_x, &na, 0);
-        if ca != &want_ca[..] {
-            return fail("Ca mismatch: production f4 disagrees with the peer model");
-        }
+        // Peer verifies Ea against the independent model — a wrong
+        // production f5/f6 fails the fixture here, not in a later
+        // byte comparison.
         let mac_key = peer_f5_mac_key(
             &sbox,
             &peer_dh,
@@ -17368,7 +17471,7 @@ mod tests {
         let mut peer_pk_payload = Vec::with_capacity(64);
         peer_pk_payload.extend_from_slice(&peer_pk_x);
         peer_pk_payload.extend_from_slice(&peer_pk_y);
-        let ca_frames = smp888_step_acls(
+        let quiet = smp888_step_acls(
             &fake,
             &[smp888_acl(
                 SMP888_HANDLE,
@@ -17377,13 +17480,9 @@ mod tests {
             )],
             SMP888_HANDLE,
         );
-        if ca_frames.len() != 1
-            || ca_frames[0].len() != 17
-            || ca_frames[0][0] != smp::SMP_PAIRING_CONFIRM
-        {
-            return fail("initiator did not answer public key with Confirm");
+        if !quiet.is_empty() {
+            return fail("initiator did not wait for the responder's Confirm");
         }
-        let ca = &ca_frames[0][1..17];
         // Peer commits Cb and reveals Nb.
         let nb: [u8; 16] = [0xBB; 16];
         let cb = peer_f4(&sbox, &peer_pk_x, &pump_pk_x, &nb, 0);
@@ -17408,13 +17507,9 @@ mod tests {
         if na == [0u8; 16] {
             return fail("initiator nonce is zero (entropy seam not live)");
         }
-        // Peer verifies Ca and Ea against the independent model —
-        // a wrong production f4/f6 fails the fixture here, not in
-        // a later byte comparison.
-        let want_ca = peer_f4(&sbox, &pump_pk_x, &peer_pk_x, &na, 0);
-        if ca != &want_ca[..] {
-            return fail("Ca mismatch: production f4 disagrees with the peer model");
-        }
+        // Peer verifies Ea against the independent model — a wrong
+        // production f5/f6 fails the fixture here, not in a later
+        // byte comparison.
         let mac_key = peer_f5_mac_key(
             &sbox,
             &peer_dh,
@@ -17633,21 +17728,21 @@ mod tests {
 
     /// Keys of an mgmt-initiated pairing once the public keys are
     /// exchanged: both sides' public-key x-coordinates (wire order),
-    /// the peer-side DHKey, and the initiator's stage-1 commitment
-    /// Ca (verified by the peer once Na is revealed).
+    /// the peer-side DHKey, and the PDUs the initiator sent on having
+    /// the peer's key.
     struct MgmtPairKeys {
         pump_pk_x: [u8; 32],
         peer_pk_x: [u8; 32],
         peer_dh: [u8; 32],
-        ca: [u8; 16],
+        first: Vec<Vec<u8>>,
     }
 
     /// Drive an mgmt-initiated pairing through the feature
     /// exchange and the public-key exchange against the scripted
     /// peer. `want_req` is the byte-exact Pairing Request the
     /// initiator must emit; `peer_rsp` is the peer's Pairing
-    /// Response payload. Returns the exchanged keys plus the
-    /// initiator's stage-1 commitment.
+    /// Response payload. Returns the exchanged keys plus what the
+    /// initiator starts authentication stage 1 with.
     fn mgmt_pair_to_public_key(
         fake: &ScriptedTransport,
         want_req: &[u8; 7],
@@ -17697,16 +17792,11 @@ mod tests {
             )],
             SMP888_HANDLE,
         );
-        if first.len() != 1 || first[0].len() != 17 || first[0][0] != smp::SMP_PAIRING_CONFIRM {
-            return Err("initiator did not answer public key with Confirm");
-        }
-        let mut ca = [0u8; 16];
-        ca.copy_from_slice(&first[0][1..17]);
         Ok(MgmtPairKeys {
             pump_pk_x,
             peer_pk_x,
             peer_dh,
-            ca,
+            first,
         })
     }
 
@@ -17882,8 +17972,8 @@ mod tests {
     /// #818: Numeric Comparison end-to-end through mgmt.
     /// PAIR_DEVICE with KeyboardDisplay io_cap negotiates
     /// Numeric Comparison against a DisplayYesNo + MITM peer;
-    /// the initiator parks after the peer's Random (no Random /
-    /// DHKey Check leaves before the user confirms), the mgmt
+    /// the initiator parks after the peer's Random (no DHKey
+    /// Check leaves before the user confirms), the mgmt
     /// sink gets USER_CONFIRM_REQUEST with the g2 value, the
     /// USER_CONFIRM_REPLY resumes the exchange, and the pairing
     /// completes to an authenticated bond.
@@ -17926,8 +18016,12 @@ mod tests {
             Ok(keys) => keys,
             Err(m) => return fail(m),
         };
-        // Peer commits Cb and reveals Nb. The initiator must
-        // park: NO PDU leaves before the user confirms.
+        if !keys.first.is_empty() {
+            return fail("initiator did not wait for the responder's Confirm");
+        }
+        // Peer commits Cb, and reveals Nb on having Na. The
+        // initiator must park: no DHKey Check leaves before the
+        // user confirms.
         let nb: [u8; 16] = [0xBB; 16];
         let cb = peer_f4(&sbox, &keys.peer_pk_x, &keys.pump_pk_x, &nb, 0);
         let parked = smp888_step_acls(
@@ -17938,8 +18032,8 @@ mod tests {
             ],
             SMP888_HANDLE,
         );
-        if !parked.is_empty() {
-            return fail("initiator sent PDUs while parked at Numeric Comparison");
+        if parked.len() != 1 || parked[0].len() != 17 || parked[0][0] != smp::SMP_PAIRING_RANDOM {
+            return fail("initiator did not park at Numeric Comparison after its Random");
         }
         // The mgmt sink must have the USER_CONFIRM_REQUEST event
         // (addr + type + hint 0 + value).
@@ -17970,18 +18064,13 @@ mod tests {
         {
             return fail("USER_CONFIRM_REPLY did not complete SUCCESS");
         }
-        // The confirm releases [Random, DHKeyCheck].
-        let na_ea = smp888_step_acls(&fake, &[], SMP888_HANDLE);
-        if na_ea.len() != 2
-            || na_ea[0].len() != 17
-            || na_ea[0][0] != smp::SMP_PAIRING_RANDOM
-            || na_ea[1].len() != 17
-            || na_ea[1][0] != smp::SMP_PAIRING_DHKEY_CHECK
-        {
-            return fail("initiator did not answer confirm with [Random, DHKey Check]");
+        // The confirm releases the DHKey Check.
+        let ea = smp888_step_acls(&fake, &[], SMP888_HANDLE);
+        if ea.len() != 1 || ea[0].len() != 17 || ea[0][0] != smp::SMP_PAIRING_DHKEY_CHECK {
+            return fail("initiator did not answer confirm with its DHKey Check");
         }
         let mut na = [0u8; 16];
-        na.copy_from_slice(&na_ea[0][1..17]);
+        na.copy_from_slice(&parked[0][1..17]);
         if na == [0u8; 16] {
             return fail("initiator nonce is zero (entropy seam not live)");
         }
@@ -17989,11 +18078,7 @@ mod tests {
         if shown != peer_g2(&sbox, &keys.pump_pk_x, &keys.peer_pk_x, &na, &nb) {
             return fail("USER_CONFIRM_REQUEST value is not the g2 of the exchange");
         }
-        // Peer verifies Ca and Ea against the independent model.
-        let want_ca = peer_f4(&sbox, &keys.pump_pk_x, &keys.peer_pk_x, &na, 0);
-        if keys.ca != want_ca {
-            return fail("Ca mismatch: production f4 disagrees with the peer model");
-        }
+        // Peer verifies Ea against the independent model.
         let mac_key = peer_f5_mac_key(
             &sbox,
             &keys.peer_dh,
@@ -18023,7 +18108,7 @@ mod tests {
                 a2: &SMP888_PEER_ADDR,
             },
         );
-        if na_ea[1][1..17] != want_ea[..] {
+        if ea[0][1..17] != want_ea[..] {
             return fail("Ea mismatch: production f6 disagrees with the peer model");
         }
         // Peer answers with Eb. The initiator parks at
@@ -18123,8 +18208,8 @@ mod tests {
             ],
             SMP888_HANDLE,
         );
-        if !parked.is_empty() {
-            return fail("initiator sent PDUs while parked at Numeric Comparison");
+        if parked.len() != 1 || parked[0].len() != 17 || parked[0][0] != smp::SMP_PAIRING_RANDOM {
+            return fail("initiator did not park at Numeric Comparison after its Random");
         }
         let mut neg_params = [0u8; 7];
         neg_params[..6].copy_from_slice(&SMP888_PEER6);
@@ -18240,8 +18325,14 @@ mod tests {
         if passkey > 999_999 {
             return fail("displayed passkey is not six digits");
         }
-        let (na20, nb20, ea) = match mgmt_pair_passkey_rounds(&fake, &sbox, &keys, passkey, keys.ca)
-        {
+        let mut cai0 = [0u8; 16];
+        match keys.first.as_slice() {
+            [f] if f.len() == 17 && f[0] == smp::SMP_PAIRING_CONFIRM => {
+                cai0.copy_from_slice(&f[1..17])
+            }
+            _ => return fail("initiator did not start the passkey rounds with a Confirm"),
+        }
+        let (na20, nb20, ea) = match mgmt_pair_passkey_rounds(&fake, &sbox, &keys, passkey, cai0) {
             Ok(r) => r,
             Err(m) => return fail(m),
         };
@@ -18447,7 +18538,7 @@ mod tests {
             pump_pk_x,
             peer_pk_x,
             peer_dh,
-            ca: cai0,
+            first,
         };
         let (na20, nb20, ea) = match mgmt_pair_passkey_rounds(&fake, &sbox, &keys, 123456, cai0) {
             Ok(r) => r,
@@ -18595,52 +18686,43 @@ mod tests {
             Ok(keys) => keys,
             Err(m) => return fail(m),
         };
-        // The initiator's Ca commits its own key to r=0
-        // (§2.3.5.6.4 rule 3: the peer holds no OOB data for us,
-        // so our r is zero).
-        let want_ca = peer_f4(&sbox, &keys.pump_pk_x, &keys.pump_pk_x, &[0u8; 16], 0);
-        if keys.ca != want_ca {
-            return fail("OOB Ca mismatch: production f4 disagrees with the peer model");
+        // The hash bound the peer's key, so no Confirm is exchanged:
+        // the initiator starts with its nonce (§2.3.5.6.4).
+        let mut na = [0u8; 16];
+        match keys.first.as_slice() {
+            [f] if f.len() == 17 && f[0] == smp::SMP_PAIRING_RANDOM => {
+                na.copy_from_slice(&f[1..17])
+            }
+            _ => return fail("OOB initiator did not answer the public key with its Random"),
         }
-        // Peer commits Cb — which IS the OOB hash — and reveals
-        // Nb = rb.
-        let cb = hash;
-        let na_ea = smp888_step_acls(
+        if na == [0u8; 16] {
+            return fail("OOB initiator Random is not a fresh nonce");
+        }
+        let nb: [u8; 16] = [0xBB; 16];
+        let ea = smp888_step_acls(
             &fake,
-            &[
-                smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_CONFIRM, &cb),
-                smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_RANDOM, &rb),
-            ],
+            &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_RANDOM, &nb)],
             SMP888_HANDLE,
         );
-        if na_ea.len() != 2
-            || na_ea[0].len() != 17
-            || na_ea[0][0] != smp::SMP_PAIRING_RANDOM
-            || na_ea[1].len() != 17
-            || na_ea[1][0] != smp::SMP_PAIRING_DHKEY_CHECK
-        {
-            return fail("initiator did not answer OOB Random with [Random, DHKey Check]");
+        if ea.len() != 1 || ea[0].len() != 17 || ea[0][0] != smp::SMP_PAIRING_DHKEY_CHECK {
+            return fail("initiator did not answer OOB Random with its DHKey Check");
         }
-        // The initiator's Random is its r = 0.
-        if na_ea[0][1..17] != [0u8; 16] {
-            return fail("OOB initiator Random is not its zero r");
-        }
-        // Stage 2 with the OOB randoms as f6 R: ours is 0, the
-        // peer's is rb (§2.2.8 table 2.2).
-        let zero16 = [0u8; 16];
+        // Stage 2 with the OOB randoms as f6 R: ours is 0, as the
+        // peer holds no OOB data for us, the peer's is rb (§2.2.8
+        // table 2.2).
         let mac_key = peer_f5_mac_key(
             &sbox,
             &keys.peer_dh,
-            &zero16,
-            &rb,
+            &na,
+            &nb,
             &SMP888_LOCAL_ADDR,
             &SMP888_PEER_ADDR,
         );
         let want_ltk = peer_f5_ltk(
             &sbox,
             &keys.peer_dh,
-            &zero16,
-            &rb,
+            &na,
+            &nb,
             &SMP888_LOCAL_ADDR,
             &SMP888_PEER_ADDR,
         );
@@ -18649,15 +18731,15 @@ mod tests {
             &sbox,
             &mac_key,
             &F6Inputs {
-                n1: &zero16,
-                n2: &rb,
+                n1: &na,
+                n2: &nb,
                 r: &rb,
                 iocap: &iocap_a,
                 a1: &SMP888_LOCAL_ADDR,
                 a2: &SMP888_PEER_ADDR,
             },
         );
-        if na_ea[1][1..17] != want_ea[..] {
+        if ea[0][1..17] != want_ea[..] {
             return fail("OOB Ea mismatch: production f6 disagrees with the peer model");
         }
         let iocap_b: [u8; 3] = [0x09, 0x00, smp::IoCapability::NoInputNoOutput as u8];
@@ -18665,8 +18747,8 @@ mod tests {
             &sbox,
             &mac_key,
             &F6Inputs {
-                n1: &rb,
-                n2: &zero16,
+                n1: &nb,
+                n2: &na,
                 r: &[0u8; 16],
                 iocap: &iocap_b,
                 a1: &SMP888_PEER_ADDR,
@@ -18967,45 +19049,35 @@ mod tests {
             )],
             SMP888_HANDLE,
         );
-        if pk_out.len() != 1 || pk_out[0].len() != 65 || pk_out[0][0] != smp::SMP_PAIRING_PUBLIC_KEY
+        if pk_out.len() != 2
+            || pk_out[0].len() != 65
+            || pk_out[0][0] != smp::SMP_PAIRING_PUBLIC_KEY
+            || pk_out[1].len() != 17
+            || pk_out[1][0] != smp::SMP_PAIRING_CONFIRM
         {
-            return fail("responder did not answer public key with its public key");
+            return fail("responder did not answer public key with [Public Key, Confirm]");
         }
         let mut pump_pk_x = [0u8; 32];
         let mut pump_pk_y = [0u8; 32];
         pump_pk_x.copy_from_slice(&pk_out[0][1..33]);
         pump_pk_y.copy_from_slice(&pk_out[0][33..65]);
         let peer_dh = peer_dhkey_wire(SMP888_PEER_PRIV, &pump_pk_x, &pump_pk_y);
-        // Peer commits Ca and the pump answers [Cb, Nb].
+        // Peer sends Na and the pump answers with the Nb that its
+        // Cb commits to.
         let na: [u8; 16] = [0xAA; 16];
-        let ca = peer_f4(&sbox, &peer_pk_x, &pump_pk_x, &na, 0);
-        let cb_nb = smp888_step_acls(
-            &fake,
-            &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_CONFIRM, &ca)],
-            SMP888_HANDLE,
-        );
-        if cb_nb.len() != 2
-            || cb_nb[0].len() != 17
-            || cb_nb[0][0] != smp::SMP_PAIRING_CONFIRM
-            || cb_nb[1].len() != 17
-            || cb_nb[1][0] != smp::SMP_PAIRING_RANDOM
-        {
-            return fail("responder did not answer Confirm with [Confirm, Random]");
-        }
-        let mut nb = [0u8; 16];
-        nb.copy_from_slice(&cb_nb[1][1..17]);
-        let want_cb = peer_f4(&sbox, &pump_pk_x, &peer_pk_x, &nb, 0);
-        if cb_nb[0][1..17] != want_cb[..] {
-            return fail("Cb mismatch: production f4 disagrees with the peer model");
-        }
-        // Peer reveals Na; the responder emits nothing yet.
-        let none = smp888_step_acls(
+        let nb_out = smp888_step_acls(
             &fake,
             &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_RANDOM, &na)],
             SMP888_HANDLE,
         );
-        if !none.is_empty() {
-            return fail("responder emitted PDUs on the Na step");
+        if nb_out.len() != 1 || nb_out[0].len() != 17 || nb_out[0][0] != smp::SMP_PAIRING_RANDOM {
+            return fail("responder did not answer Random with its Random");
+        }
+        let mut nb = [0u8; 16];
+        nb.copy_from_slice(&nb_out[0][1..17]);
+        let want_cb = peer_f4(&sbox, &pump_pk_x, &peer_pk_x, &nb, 0);
+        if pk_out[1][1..17] != want_cb[..] {
+            return fail("Cb mismatch: production f4 disagrees with the peer model");
         }
         // The peer has no IO, so this is Just Works: the user is asked.
         if smp_user_confirm(0, &SMP888_PEER_ADDR, true) != Some(true) {
@@ -19334,51 +19406,42 @@ mod tests {
             Ok(out) => out,
             Err(_) => return fail("responder rejected the initiator public key"),
         };
-        if out.len() != 1 || out[0].code != smp::SMP_PAIRING_PUBLIC_KEY {
-            return fail("responder did not answer with its public key");
+        if out.len() != 2
+            || out[0].code != smp::SMP_PAIRING_PUBLIC_KEY
+            || out[1].code != smp::SMP_PAIRING_CONFIRM
+        {
+            return fail("responder did not answer with [Public Key, Confirm]");
         }
-        let out = match initiator.feed(&out[0]) {
+        let pk_cb = out;
+        let out = match initiator.feed(&pk_cb[0]) {
             Ok(out) => out,
             Err(_) => return fail("initiator rejected the responder public key"),
         };
-        if out.len() != 1 || out[0].code != smp::SMP_PAIRING_CONFIRM {
-            return fail("initiator did not answer with Confirm");
+        if !out.is_empty() {
+            return fail("initiator emitted PDUs on the public key step");
         }
-        let cb_nb = match responder.feed(&out[0]) {
-            Ok(out) => out,
-            Err(_) => return fail("responder rejected the initiator confirm"),
-        };
-        if cb_nb.len() != 2
-            || cb_nb[0].code != smp::SMP_PAIRING_CONFIRM
-            || cb_nb[1].code != smp::SMP_PAIRING_RANDOM
-        {
-            return fail("responder did not answer Confirm with [Confirm, Random]");
-        }
-        let out = match initiator.feed(&cb_nb[0]) {
+        let na = match initiator.feed(&pk_cb[1]) {
             Ok(out) => out,
             Err(_) => return fail("initiator rejected the responder confirm"),
         };
-        if !out.is_empty() {
-            return fail("initiator emitted PDUs on the confirm step");
+        if na.len() != 1 || na[0].code != smp::SMP_PAIRING_RANDOM {
+            return fail("initiator did not answer Confirm with its Random");
         }
-        let na_ea = match initiator.feed(&cb_nb[1]) {
-            Ok(out) => out,
-            Err(_) => return fail("initiator rejected the responder random"),
-        };
-        if na_ea.len() != 2
-            || na_ea[0].code != smp::SMP_PAIRING_RANDOM
-            || na_ea[1].code != smp::SMP_PAIRING_DHKEY_CHECK
-        {
-            return fail("initiator did not answer Random with [Random, DHKey Check]");
-        }
-        let out = match responder.feed(&na_ea[0]) {
+        let nb = match responder.feed(&na[0]) {
             Ok(out) => out,
             Err(_) => return fail("responder rejected the initiator random"),
         };
-        if !out.is_empty() {
-            return fail("responder emitted PDUs on the random step");
+        if nb.len() != 1 || nb[0].code != smp::SMP_PAIRING_RANDOM {
+            return fail("responder did not answer Random with its Random");
         }
-        let eb = match responder.feed(&na_ea[1]) {
+        let ea = match initiator.feed(&nb[0]) {
+            Ok(out) => out,
+            Err(_) => return fail("initiator rejected the responder random"),
+        };
+        if ea.len() != 1 || ea[0].code != smp::SMP_PAIRING_DHKEY_CHECK {
+            return fail("initiator did not answer Random with its DHKey Check");
+        }
+        let eb = match responder.feed(&ea[0]) {
             Ok(out) => out,
             Err(_) => return fail("responder rejected the initiator DHKey Check"),
         };
@@ -19536,7 +19599,7 @@ mod tests {
                 )],
                 SMP888_HANDLE,
             );
-            if pk_out.len() != 1 || pk_out[0].len() != 65 {
+            if pk_out.len() != 2 || pk_out[0].len() != 65 {
                 return Err("responder public key step wrong");
             }
             let mut pump_pk_x = [0u8; 32];
@@ -19545,22 +19608,16 @@ mod tests {
             pump_pk_y.copy_from_slice(&pk_out[0][33..65]);
             let peer_dh = peer_dhkey_wire(SMP888_PEER_PRIV, &pump_pk_x, &pump_pk_y);
             let na: [u8; 16] = [0xAA; 16];
-            let ca = peer_f4(sbox, &peer_pk_x, &pump_pk_x, &na, 0);
-            let cb_nb = smp888_step_acls(
-                fake,
-                &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_CONFIRM, &ca)],
-                SMP888_HANDLE,
-            );
-            if cb_nb.len() != 2 {
-                return Err("responder Confirm step wrong");
-            }
-            let mut nb = [0u8; 16];
-            nb.copy_from_slice(&cb_nb[1][1..17]);
-            let _ = smp888_step_acls(
+            let nb_out = smp888_step_acls(
                 fake,
                 &[smp888_acl(SMP888_HANDLE, smp::SMP_PAIRING_RANDOM, &na)],
                 SMP888_HANDLE,
             );
+            if nb_out.len() != 1 || nb_out[0].len() != 17 {
+                return Err("responder Random step wrong");
+            }
+            let mut nb = [0u8; 16];
+            nb.copy_from_slice(&nb_out[0][1..17]);
             let mac_key = peer_f5_mac_key(
                 sbox,
                 &peer_dh,
