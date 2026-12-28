@@ -2,526 +2,77 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Sorted tables and a queue in the TCB arena ([`crate::tcb_arena`]), for as
-//! many entries as programs make: tasks, sockets, addresses, the page cache's
-//! folios and tags, a tmpfs file's pages.
+//! Sorted tables, a long `Vec` and a queue in the TCB arena
+//! ([`crate::tcb_arena`]), for as many entries as programs make: tasks, sockets,
+//! addresses, routes, the page cache's folios and tags, a tmpfs file's pages.
 //!
 //! A plain `BTreeMap` behind a registry that several protection domains use has
 //! each node in the heap of whichever domain inserted it. These live in the
 //! arena, whoever fills them.
 //!
-//! A sorted array outgrows the largest piece of contiguous memory there is, and
-//! tables grow with their spinlock held, where nothing can be scattered over
-//! single pages or waited for. Every row that goes in or out also moves all
-//! behind it. So the rows lie in leaves of at most 32 KiB, with one short
-//! list of the leaves: two levels of a B+ tree. No allocation is longer than a
-//! leaf but for that list, which a table of a million rows keeps as short, and a
-//! change moves the rows of one leaf.
+//! An array outgrows the largest piece of contiguous memory there is, and tables
+//! grow with their spinlock held, where nothing can be scattered over single
+//! pages or waited for. So the maps and the sets are B-trees, whose nodes hold
+//! eleven rows, and a [`TcbChunks`] and a [`TcbQueue`] are trees of short arrays.
+//! No allocation is longer than [`BLOCK_BYTES`], however many rows there are.
 
-use core::borrow::Borrow;
+use alloc::collections::{btree_map, btree_set, BTreeMap, BTreeSet};
 use core::fmt;
-use core::iter::FusedIterator;
-use core::ops::{Bound, Index, RangeBounds};
+use core::ops::{Bound, Deref, DerefMut, Index, IndexMut, RangeBounds};
 
-use crate::tcb_arena::{TcbDeque, TcbIntoIter, TcbVec};
+use crate::tcb_arena::{TcbAlloc, TcbDeque, TcbIntoIter, TcbVec};
 
-/// The most a leaf takes: what an atomic allocation can count on.
-const LEAF_BYTES: usize = 32 * 1024;
-
-/// Rows of a full leaf: a power of two, as the arrays grow by doubling.
-const fn leaf_rows<T>() -> usize {
-    let size = core::mem::size_of::<T>();
-    if size == 0 {
-        return 1024;
-    }
-    let rows = LEAF_BYTES / size;
-    if rows < 4 {
-        4
-    } else {
-        1 << rows.ilog2()
-    }
-}
-
-/// A sorted map with the interface of `BTreeMap`. See the module docs.
-pub struct TcbMap<K, V> {
-    /// None is empty, and the keys ascend over all of them.
-    leaves: TcbVec<TcbVec<(K, V)>>,
-    len: usize,
-}
-
-/// The rows of a [`TcbMap`], or of a range of it, in key order.
-pub struct Iter<'a, K, V> {
-    front: core::slice::Iter<'a, (K, V)>,
-    leaves: core::slice::Iter<'a, TcbVec<(K, V)>>,
-    back: core::slice::Iter<'a, (K, V)>,
-}
-
-/// [`Iter`] with the values to change.
-pub struct IterMut<'a, K, V> {
-    front: core::slice::IterMut<'a, (K, V)>,
-    leaves: core::slice::IterMut<'a, TcbVec<(K, V)>>,
-    back: core::slice::IterMut<'a, (K, V)>,
-}
-
-/// The keys of an [`Iter`].
-pub struct Keys<'a, K, V>(Iter<'a, K, V>);
-
-/// The values of an [`Iter`].
-pub struct Values<'a, K, V>(Iter<'a, K, V>);
-
-/// The values of an [`IterMut`].
-pub struct ValuesMut<'a, K, V>(IterMut<'a, K, V>);
+/// The most one allocation takes: what one made in atomic context can count on.
+const BLOCK_BYTES: usize = 32 * 1024;
 
 /// The rows of a [`TcbMap`] that is no more.
-pub type IntoIter<K, V> = core::iter::Flatten<TcbIntoIter<TcbVec<(K, V)>>>;
+pub type IntoIter<K, V> = btree_map::IntoIter<K, V, TcbAlloc>;
 
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
-    type Item = (&'a K, &'a V);
+/// The place of a key in a [`TcbMap`].
+pub type Entry<'a, K, V> = btree_map::Entry<'a, K, V, TcbAlloc>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some((key, value)) = self.front.next() {
-                return Some((key, value));
-            }
-            match self.leaves.next() {
-                Some(rows) => self.front = rows.iter(),
-                None => return self.back.next().map(|(key, value)| (key, value)),
-            }
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let inner: usize = self.leaves.as_slice().iter().map(|rows| rows.len()).sum();
-        let left = self.front.len() + inner + self.back.len();
-        (left, Some(left))
+/// Whether `range` ends before it starts, for which the ranges of the standard
+/// library panic.
+fn is_backwards<K: Ord, R: RangeBounds<K>>(range: &R) -> bool {
+    match (range.start_bound(), range.end_bound()) {
+        (Bound::Excluded(start), Bound::Excluded(end)) => start >= end,
+        (
+            Bound::Included(start) | Bound::Excluded(start),
+            Bound::Included(end) | Bound::Excluded(end),
+        ) => start > end,
+        _ => false,
     }
 }
 
-impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some((key, value)) = self.back.next_back() {
-                return Some((key, value));
-            }
-            match self.leaves.next_back() {
-                Some(rows) => self.back = rows.iter(),
-                None => return self.front.next_back().map(|(key, value)| (key, value)),
-            }
-        }
-    }
-}
-
-impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
-impl<K, V> FusedIterator for Iter<'_, K, V> {}
-
-impl<K, V> Clone for Iter<'_, K, V> {
-    fn clone(&self) -> Self {
-        Self {
-            front: self.front.clone(),
-            leaves: self.leaves.clone(),
-            back: self.back.clone(),
-        }
-    }
-}
-
-impl<'a, K, V> Iterator for IterMut<'a, K, V> {
-    type Item = (&'a K, &'a mut V);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some((key, value)) = self.front.next() {
-                return Some((&*key, value));
-            }
-            match self.leaves.next() {
-                Some(rows) => self.front = rows.iter_mut(),
-                None => return self.back.next().map(|(key, value)| (&*key, value)),
-            }
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let inner: usize = self.leaves.as_slice().iter().map(|rows| rows.len()).sum();
-        let left = self.front.len() + inner + self.back.len();
-        (left, Some(left))
-    }
-}
-
-impl<K, V> DoubleEndedIterator for IterMut<'_, K, V> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some((key, value)) = self.back.next_back() {
-                return Some((&*key, value));
-            }
-            match self.leaves.next_back() {
-                Some(rows) => self.back = rows.iter_mut(),
-                None => return self.front.next_back().map(|(key, value)| (&*key, value)),
-            }
-        }
-    }
-}
-
-impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {}
-impl<K, V> FusedIterator for IterMut<'_, K, V> {}
-
-macro_rules! half_of_rows {
-    ($name:ident, $item:ty, $pick:expr) => {
-        impl<'a, K, V> Iterator for $name<'a, K, V> {
-            type Item = $item;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                self.0.next().map($pick)
-            }
-
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.0.size_hint()
-            }
-        }
-
-        impl<'a, K, V> DoubleEndedIterator for $name<'a, K, V> {
-            fn next_back(&mut self) -> Option<Self::Item> {
-                self.0.next_back().map($pick)
-            }
-        }
-
-        impl<K, V> ExactSizeIterator for $name<'_, K, V> {}
-        impl<K, V> FusedIterator for $name<'_, K, V> {}
-    };
-}
-
-half_of_rows!(Keys, &'a K, |(key, _)| key);
-half_of_rows!(Values, &'a V, |(_, value)| value);
-half_of_rows!(ValuesMut, &'a mut V, |(_, value)| value);
-
-impl<K, V> Clone for Keys<'_, K, V> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl<K, V> Clone for Values<'_, K, V> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-macro_rules! debug_as_rows_left {
-    ($($name:ident)*) => {$(
-        impl<K, V> fmt::Debug for $name<'_, K, V> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_struct(stringify!($name))
-                    .field("left", &self.len())
-                    .finish()
-            }
-        }
-    )*};
-}
-
-debug_as_rows_left!(Iter IterMut Keys Values ValuesMut);
+/// A `BTreeMap` in the TCB arena. See the module docs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TcbMap<K, V>(BTreeMap<K, V, TcbAlloc>);
 
 impl<K, V> TcbMap<K, V> {
-    const LEAF: usize = leaf_rows::<(K, V)>();
+    /// A leaf holds eleven rows, a node above it twelve children as well.
+    const NODE_FITS: () = assert!(
+        11 * (core::mem::size_of::<K>() + core::mem::size_of::<V>()) + 256 <= BLOCK_BYTES,
+        "rows this long go in a box"
+    );
 
     pub const fn new() -> Self {
-        Self {
-            leaves: TcbVec::new(),
-            len: 0,
-        }
+        let () = Self::NODE_FITS;
+        Self(BTreeMap::new_in(TcbAlloc))
     }
 
-    pub fn len(&self) -> usize {
-        self.len
+    pub fn into_keys(self) -> btree_map::IntoKeys<K, V, TcbAlloc> {
+        self.0.into_keys()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn clear(&mut self) {
-        self.leaves.clear();
-        self.len = 0;
-    }
-
-    pub fn iter(&self) -> Iter<'_, K, V> {
-        Iter {
-            front: Default::default(),
-            leaves: self.leaves.iter(),
-            back: Default::default(),
-        }
-    }
-
-    pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
-        IterMut {
-            front: Default::default(),
-            leaves: self.leaves.iter_mut(),
-            back: Default::default(),
-        }
-    }
-
-    pub fn keys(&self) -> Keys<'_, K, V> {
-        Keys(self.iter())
-    }
-
-    pub fn values(&self) -> Values<'_, K, V> {
-        Values(self.iter())
-    }
-
-    pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
-        ValuesMut(self.iter_mut())
-    }
-
-    pub fn first_key_value(&self) -> Option<(&K, &V)> {
-        self.iter().next()
-    }
-
-    pub fn last_key_value(&self) -> Option<(&K, &V)> {
-        self.iter().next_back()
-    }
-
-    pub fn pop_first(&mut self) -> Option<(K, V)> {
-        (self.len != 0).then(|| self.take((0, 0)))
-    }
-
-    pub fn pop_last(&mut self) -> Option<(K, V)> {
-        let leaf = self.leaves.len().checked_sub(1)?;
-        Some(self.take((leaf, self.leaves[leaf].len() - 1)))
-    }
-
-    #[allow(clippy::type_complexity)] // a named type: opaque drop glue extends caller borrows
-    pub fn into_keys(self) -> core::iter::Map<IntoIter<K, V>, fn((K, V)) -> K> {
-        self.into_iter().map(|(key, _)| key)
-    }
-
-    #[allow(clippy::type_complexity)] // a named type: opaque drop glue extends caller borrows
-    pub fn into_values(self) -> core::iter::Map<IntoIter<K, V>, fn((K, V)) -> V> {
-        self.into_iter().map(|(_, value)| value)
-    }
-
-    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        for rows in self.leaves.iter_mut() {
-            let mut kept = 0;
-            for at in 0..rows.len() {
-                let (key, value) = &mut rows[at];
-                if keep(key, value) {
-                    rows.swap(kept, at);
-                    kept += 1;
-                }
-            }
-            rows.truncate(kept);
-        }
-        self.leaves.retain(|rows| !rows.is_empty());
-        self.len = self.leaves.iter().map(|rows| rows.len()).sum();
-        let mut leaf = 0;
-        while leaf < self.leaves.len() {
-            if !self.join(leaf) {
-                leaf += 1;
-            }
-        }
-    }
-
-    /// Whether leaf `first` took in the one after it: if there is room to spare,
-    /// so that a table that was long does not keep a leaf for every few rows, and
-    /// memory for it.
-    fn join(&mut self, first: usize) -> bool {
-        let Some(second) = self.leaves.get(first + 1).map(|rows| rows.len()) else {
-            return false;
-        };
-        if self.leaves[first].len() + second > Self::LEAF / 2
-            || self.leaves[first].try_reserve(second).is_err()
-        {
-            return false;
-        }
-        let mut second = self.leaves.remove(first + 1);
-        self.leaves[first].append(&mut second);
-        true
-    }
-
-    /// Move the rows of a leaf from `at` on to `upper`, which has room for them.
-    fn split(rows: &mut TcbVec<(K, V)>, at: usize, upper: &mut TcbVec<(K, V)>) {
-        while rows.len() > at {
-            upper.extend(rows.pop());
-        }
-        upper.reverse();
-    }
-
-    /// Put a row at a place where its key belongs, and say where it is then. The
-    /// row comes back where there is no memory for it.
-    fn put(
-        &mut self,
-        (mut leaf, mut at): (usize, usize),
-        row: (K, V),
-    ) -> Result<(usize, usize), (K, V)> {
-        let is_full = self
-            .leaves
-            .get(leaf)
-            .is_none_or(|rows| rows.len() >= Self::LEAF);
-        if is_full {
-            let is_end =
-                leaf + 1 >= self.leaves.len() && (self.leaves.is_empty() || at == Self::LEAF);
-            let mut rows = TcbVec::new();
-            let room = if is_end { 1 } else { Self::LEAF / 2 };
-            if self.leaves.try_reserve(1).is_err() || rows.try_reserve(room).is_err() {
-                return Err(row);
-            }
-            if is_end {
-                // Many tables are filled from their start to their end: full
-                // leaves behind, and a new one for what comes.
-                self.leaves.push(rows);
-                leaf = self.leaves.len() - 1;
-                at = 0;
-            } else {
-                let half = Self::LEAF / 2;
-                Self::split(&mut self.leaves[leaf], half, &mut rows);
-                self.leaves.insert(leaf + 1, rows);
-                if at > half {
-                    leaf += 1;
-                    at -= half;
-                }
-            }
-        }
-        if self.leaves[leaf].try_reserve(1).is_err() {
-            return Err(row);
-        }
-        self.leaves[leaf].insert(at, row);
-        self.len += 1;
-        Ok((leaf, at))
-    }
-
-    /// [`Self::put`] for a caller that has to have the row in.
-    fn put_or_panic(&mut self, place: (usize, usize), row: (K, V)) -> (usize, usize) {
-        match self.put(place, row) {
-            Ok(place) => place,
-            Err(_) => panic!("TcbMap allocation failure"),
-        }
-    }
-
-    /// Take out the row at a place.
-    fn take(&mut self, (leaf, at): (usize, usize)) -> (K, V) {
-        let row = self.leaves[leaf].remove(at);
-        self.len -= 1;
-        let left = self.leaves[leaf].len();
-        if left == 0 {
-            drop(self.leaves.remove(leaf));
-        } else if left < Self::LEAF / 4
-            && !leaf.checked_sub(1).is_some_and(|first| self.join(first))
-        {
-            self.join(leaf);
-        }
-        row
+    pub fn into_values(self) -> btree_map::IntoValues<K, V, TcbAlloc> {
+        self.0.into_values()
     }
 }
 
 impl<K: Ord, V> TcbMap<K, V> {
-    /// The place of `key`, its leaf and where in it, or where it would go.
-    fn find<Q>(&self, key: &Q) -> Result<(usize, usize), (usize, usize)>
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        // The last leaf that does not start after the key.
-        let leaf = self
-            .leaves
-            .partition_point(|rows| {
-                let first: &Q = rows[0].0.borrow();
-                first <= key
-            })
-            .saturating_sub(1);
-        let Some(rows) = self.leaves.get(leaf) else {
-            return Err((0, 0));
-        };
-        match rows.binary_search_by(|(k, _)| k.borrow().cmp(key)) {
-            Ok(at) => Ok((leaf, at)),
-            Err(at) => Err((leaf, at)),
-        }
-    }
-
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        self.find(key).is_ok()
-    }
-
-    pub fn get<Q>(&self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        let (leaf, at) = self.find(key).ok()?;
-        Some(&self.leaves[leaf][at].1)
-    }
-
-    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        let (leaf, at) = self.find(key).ok()?;
-        Some(&mut self.leaves[leaf][at].1)
-    }
-
-    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        let (leaf, at) = self.find(key).ok()?;
-        let (key, value) = &self.leaves[leaf][at];
-        Some((key, value))
-    }
-
-    /// Insert, returning the replaced value (`BTreeMap::insert`).
-    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        match self.try_insert(key, value) {
-            Ok(old) => old,
-            Err(_) => panic!("TcbMap allocation failure"),
-        }
-    }
-
-    /// [`Self::insert`] that gives the row back where there is no memory for it:
-    /// for whoever can do without, as an interrupt has to that cannot wait for
-    /// memory.
-    pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, (K, V)> {
-        match self.find(&key) {
-            Ok((leaf, at)) => Ok(Some(core::mem::replace(
-                &mut self.leaves[leaf][at].1,
-                value,
-            ))),
-            Err(place) => self.put(place, (key, value)).map(|_| None),
-        }
-    }
-
-    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        self.remove_entry(key).map(|(_, value)| value)
-    }
-
-    pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        let place = self.find(key).ok()?;
-        Some(self.take(place))
-    }
-
-    pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-        match self.find(&key) {
-            Ok(place) => Entry::Occupied(OccupiedEntry { map: self, place }),
-            Err(place) => Entry::Vacant(VacantEntry {
-                map: self,
-                key,
-                place,
-            }),
-        }
-    }
-
     /// `entry(key).or_insert(default)`.
     pub fn get_or_insert(&mut self, key: K, default: V) -> &mut V {
-        self.entry(key).or_insert(default)
+        self.0.entry(key).or_insert(default)
     }
 
     /// `entry(key).or_default()`.
@@ -529,117 +80,53 @@ impl<K: Ord, V> TcbMap<K, V> {
     where
         V: Default,
     {
-        self.entry(key).or_default()
+        self.0.entry(key).or_default()
     }
 
     /// `entry(key).or_insert_with(make)`.
     pub fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
-        self.entry(key).or_insert_with(make)
-    }
-
-    /// The places of the first row of `range` and of the one after its last.
-    fn ends<R: RangeBounds<K>>(&self, range: &R) -> ((usize, usize), (usize, usize)) {
-        let before = |key: &K| match self.find(key) {
-            Ok(place) | Err(place) => place,
-        };
-        let after = |key: &K| match self.find(key) {
-            Ok((leaf, at)) => (leaf, at + 1),
-            Err(place) => place,
-        };
-        let start = match range.start_bound() {
-            Bound::Unbounded => (0, 0),
-            Bound::Included(key) => before(key),
-            Bound::Excluded(key) => after(key),
-        };
-        let end = match range.end_bound() {
-            Bound::Unbounded => {
-                let last = self.leaves.len().saturating_sub(1);
-                (last, self.leaves.get(last).map_or(0, |rows| rows.len()))
-            }
-            Bound::Included(key) => after(key),
-            Bound::Excluded(key) => before(key),
-        };
-        (start, end.max(start))
+        self.0.entry(key).or_insert_with(make)
     }
 
     /// The rows with a key in `range`, in key order. None for a range that ends
-    /// before it starts.
-    pub fn range<R: RangeBounds<K>>(&self, range: R) -> Iter<'_, K, V> {
-        let (start, end) = self.ends(&range);
-        let mut rows = self.iter();
-        rows.leaves = Default::default();
-        let Some(first) = self.leaves.get(start.0) else {
-            return rows;
-        };
-        if start.0 == end.0 {
-            rows.front = first[start.1..end.1].iter();
-        } else {
-            rows.front = first[start.1..].iter();
-            rows.leaves = self.leaves[start.0 + 1..end.0].iter();
-            rows.back = self.leaves[end.0][..end.1].iter();
+    /// before it starts, for which a `BTreeMap` panics.
+    pub fn range<R: RangeBounds<K>>(&self, range: R) -> btree_map::Range<'_, K, V> {
+        if is_backwards(&range) {
+            return Default::default();
         }
-        rows
+        self.0.range(range)
     }
 
     /// [`Self::range`] with the values to change.
-    pub fn range_mut<R: RangeBounds<K>>(&mut self, range: R) -> IterMut<'_, K, V> {
-        let (start, end) = self.ends(&range);
-        let mut rows = IterMut {
-            front: Default::default(),
-            leaves: Default::default(),
-            back: Default::default(),
-        };
-        let Some((first, rest)) = self
-            .leaves
-            .get_mut(start.0..)
-            .and_then(|leaves| leaves.split_first_mut())
-        else {
-            return rows;
-        };
-        if start.0 == end.0 {
-            rows.front = first[start.1..end.1].iter_mut();
-        } else {
-            let (inner, last) = rest.split_at_mut(end.0 - start.0 - 1);
-            rows.front = first[start.1..].iter_mut();
-            rows.leaves = inner.iter_mut();
-            rows.back = last[0][..end.1].iter_mut();
+    pub fn range_mut<R: RangeBounds<K>>(&mut self, range: R) -> btree_map::RangeMut<'_, K, V> {
+        if is_backwards(&range) {
+            return Default::default();
         }
-        rows
+        self.0.range_mut(range)
     }
 
     /// The rows with `key >= at`, split off (`BTreeMap::split_off`).
-    pub fn split_off<Q>(&mut self, at: &Q) -> Self
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        let (Ok((leaf, row)) | Err((leaf, row))) = self.find(at);
-        let mut tail = Self::new();
-        if self.leaves.is_empty() {
-            return tail;
-        }
-        tail.leaves.reserve(self.leaves.len() - leaf);
-        while self.leaves.len() > leaf + 1 {
-            tail.leaves.extend(self.leaves.pop());
-        }
-        let mut upper = TcbVec::new();
-        upper.reserve(self.leaves[leaf].len() - row);
-        Self::split(&mut self.leaves[leaf], row, &mut upper);
-        if !upper.is_empty() {
-            tail.leaves.push(upper);
-        }
-        if row == 0 {
-            drop(self.leaves.pop());
-        }
-        tail.leaves.reverse();
-        tail.len = tail.leaves.iter().map(|rows| rows.len()).sum();
-        self.len -= tail.len;
-        tail
+    pub fn split_off(&mut self, at: &K) -> Self {
+        Self(self.0.split_off(at))
     }
 
     /// Move every row of `other` in (`BTreeMap::append`).
     pub fn append(&mut self, other: &mut Self) {
-        self.extend(core::mem::take(other));
+        self.0.append(&mut other.0);
+    }
+}
+
+impl<K, V> Deref for TcbMap<K, V> {
+    type Target = BTreeMap<K, V, TcbAlloc>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<K, V> DerefMut for TcbMap<K, V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -649,34 +136,15 @@ impl<K, V> Default for TcbMap<K, V> {
     }
 }
 
-impl<K: Clone, V: Clone> Clone for TcbMap<K, V> {
-    fn clone(&self) -> Self {
-        Self {
-            leaves: self.leaves.clone(),
-            len: self.len,
-        }
-    }
-}
-
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for TcbMap<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(self.iter()).finish()
+        self.0.fmt(f)
     }
 }
-
-impl<K: PartialEq, V: PartialEq> PartialEq for TcbMap<K, V> {
-    fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.iter().eq(other.iter())
-    }
-}
-
-impl<K: Eq, V: Eq> Eq for TcbMap<K, V> {}
 
 impl<K: Ord, V> Extend<(K, V)> for TcbMap<K, V> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
-        for (key, value) in iter {
-            self.insert(key, value);
-        }
+        self.0.extend(iter);
     }
 }
 
@@ -688,260 +156,65 @@ impl<K: Ord, V> FromIterator<(K, V)> for TcbMap<K, V> {
     }
 }
 
-impl<K, V, Q> Index<&Q> for TcbMap<K, V>
-where
-    K: Ord + Borrow<Q>,
-    Q: Ord + ?Sized,
-{
-    type Output = V;
-
-    fn index(&self, key: &Q) -> &V {
-        self.get(key).expect("TcbMap: no entry for key")
-    }
-}
-
 impl<K, V> IntoIterator for TcbMap<K, V> {
     type Item = (K, V);
     type IntoIter = IntoIter<K, V>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.leaves.into_iter().flatten()
+        self.0.into_iter()
     }
 }
 
 impl<'a, K, V> IntoIterator for &'a TcbMap<K, V> {
     type Item = (&'a K, &'a V);
-    type IntoIter = Iter<'a, K, V>;
+    type IntoIter = btree_map::Iter<'a, K, V>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+        self.0.iter()
     }
 }
 
 impl<'a, K, V> IntoIterator for &'a mut TcbMap<K, V> {
     type Item = (&'a K, &'a mut V);
-    type IntoIter = IterMut<'a, K, V>;
+    type IntoIter = btree_map::IterMut<'a, K, V>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.iter_mut()
+        self.0.iter_mut()
     }
 }
 
-/// The place of a key in a [`TcbMap`] (`btree_map::Entry`).
-pub enum Entry<'a, K, V> {
-    Vacant(VacantEntry<'a, K, V>),
-    Occupied(OccupiedEntry<'a, K, V>),
-}
-
-pub struct VacantEntry<'a, K, V> {
-    map: &'a mut TcbMap<K, V>,
-    key: K,
-    place: (usize, usize),
-}
-
-pub struct OccupiedEntry<'a, K, V> {
-    map: &'a mut TcbMap<K, V>,
-    place: (usize, usize),
-}
-
-impl<'a, K, V> Entry<'a, K, V> {
-    pub fn key(&self) -> &K {
-        match self {
-            Entry::Vacant(entry) => entry.key(),
-            Entry::Occupied(entry) => entry.key(),
-        }
-    }
-
-    pub fn or_insert(self, default: V) -> &'a mut V {
-        match self {
-            Entry::Vacant(entry) => entry.insert(default),
-            Entry::Occupied(entry) => entry.into_mut(),
-        }
-    }
-
-    pub fn or_insert_with(self, default: impl FnOnce() -> V) -> &'a mut V {
-        match self {
-            Entry::Vacant(entry) => entry.insert(default()),
-            Entry::Occupied(entry) => entry.into_mut(),
-        }
-    }
-
-    pub fn or_insert_with_key(self, default: impl FnOnce(&K) -> V) -> &'a mut V {
-        match self {
-            Entry::Vacant(entry) => {
-                let value = default(entry.key());
-                entry.insert(value)
-            }
-            Entry::Occupied(entry) => entry.into_mut(),
-        }
-    }
-
-    pub fn and_modify(mut self, f: impl FnOnce(&mut V)) -> Self {
-        if let Entry::Occupied(entry) = &mut self {
-            f(entry.get_mut());
-        }
-        self
-    }
-}
-
-impl<'a, K, V: Default> Entry<'a, K, V> {
-    pub fn or_default(self) -> &'a mut V {
-        self.or_insert_with(V::default)
-    }
-}
-
-impl<'a, K, V> VacantEntry<'a, K, V> {
-    pub fn key(&self) -> &K {
-        &self.key
-    }
-
-    pub fn into_key(self) -> K {
-        self.key
-    }
-
-    pub fn insert(self, value: V) -> &'a mut V {
-        let map = self.map;
-        let (leaf, at) = map.put_or_panic(self.place, (self.key, value));
-        &mut map.leaves[leaf][at].1
-    }
-}
-
-impl<'a, K, V> OccupiedEntry<'a, K, V> {
-    fn row(&mut self) -> &mut (K, V) {
-        let (leaf, at) = self.place;
-        &mut self.map.leaves[leaf][at]
-    }
-
-    pub fn key(&self) -> &K {
-        let (leaf, at) = self.place;
-        &self.map.leaves[leaf][at].0
-    }
-
-    pub fn get(&self) -> &V {
-        let (leaf, at) = self.place;
-        &self.map.leaves[leaf][at].1
-    }
-
-    pub fn get_mut(&mut self) -> &mut V {
-        &mut self.row().1
-    }
-
-    pub fn into_mut(self) -> &'a mut V {
-        let (leaf, at) = self.place;
-        let map = self.map;
-        &mut map.leaves[leaf][at].1
-    }
-
-    pub fn insert(&mut self, value: V) -> V {
-        core::mem::replace(self.get_mut(), value)
-    }
-
-    pub fn remove(self) -> V {
-        self.remove_entry().1
-    }
-
-    pub fn remove_entry(self) -> (K, V) {
-        self.map.take(self.place)
-    }
-}
-
-impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Entry<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Entry::Vacant(entry) => f.debug_tuple("Vacant").field(entry).finish(),
-            Entry::Occupied(entry) => f.debug_tuple("Occupied").field(entry).finish(),
-        }
-    }
-}
-
-impl<K: fmt::Debug, V> fmt::Debug for VacantEntry<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VacantEntry")
-            .field("key", &self.key)
-            .finish()
-    }
-}
-
-impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for OccupiedEntry<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OccupiedEntry")
-            .field("key", self.key())
-            .field("value", self.get())
-            .finish()
-    }
-}
-
-/// A sorted set with the interface of `BTreeSet`: the keys of a [`TcbMap`].
-pub struct TcbSet<K>(TcbMap<K, ()>);
+/// A `BTreeSet` in the TCB arena.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TcbSet<K>(BTreeSet<K, TcbAlloc>);
 
 impl<K> TcbSet<K> {
     pub const fn new() -> Self {
-        Self(TcbMap::new())
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub fn iter(&self) -> Keys<'_, K, ()> {
-        self.0.keys()
-    }
-
-    pub fn first(&self) -> Option<&K> {
-        self.iter().next()
-    }
-
-    pub fn last(&self) -> Option<&K> {
-        self.iter().next_back()
-    }
-
-    pub fn pop_first(&mut self) -> Option<K> {
-        self.0.pop_first().map(|(key, ())| key)
-    }
-
-    pub fn pop_last(&mut self) -> Option<K> {
-        self.0.pop_last().map(|(key, ())| key)
-    }
-
-    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
-        self.0.retain(|key, ()| keep(key));
+        Self(BTreeSet::new_in(TcbAlloc))
     }
 }
 
 impl<K: Ord> TcbSet<K> {
-    pub fn contains<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        self.0.contains_key(key)
+    /// The keys in `range`, in order. None for a range that ends before it
+    /// starts, for which a `BTreeSet` panics.
+    pub fn range<R: RangeBounds<K>>(&self, range: R) -> btree_set::Range<'_, K> {
+        if is_backwards(&range) {
+            return Default::default();
+        }
+        self.0.range(range)
     }
+}
 
-    /// Insert; true when newly present (`BTreeSet::insert`).
-    pub fn insert(&mut self, key: K) -> bool {
-        self.0.insert(key, ()).is_none()
+impl<K> Deref for TcbSet<K> {
+    type Target = BTreeSet<K, TcbAlloc>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
+}
 
-    /// Remove; true when it was present (`BTreeSet::remove`).
-    pub fn remove<Q>(&mut self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        self.0.remove(key).is_some()
-    }
-
-    /// The keys in `range`, in order.
-    pub fn range<R: RangeBounds<K>>(&self, range: R) -> Keys<'_, K, ()> {
-        Keys(self.0.range(range))
+impl<K> DerefMut for TcbSet<K> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -951,23 +224,15 @@ impl<K> Default for TcbSet<K> {
     }
 }
 
-impl<K: Clone> Clone for TcbSet<K> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
 impl<K: fmt::Debug> fmt::Debug for TcbSet<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_set().entries(self.iter()).finish()
+        self.0.fmt(f)
     }
 }
 
 impl<K: Ord> Extend<K> for TcbSet<K> {
     fn extend<I: IntoIterator<Item = K>>(&mut self, iter: I) {
-        for key in iter {
-            self.insert(key);
-        }
+        self.0.extend(iter);
     }
 }
 
@@ -981,35 +246,62 @@ impl<K: Ord> FromIterator<K> for TcbSet<K> {
 
 impl<K> IntoIterator for TcbSet<K> {
     type Item = K;
-    type IntoIter = core::iter::Map<IntoIter<K, ()>, fn((K, ())) -> K>;
+    type IntoIter = btree_set::IntoIter<K, TcbAlloc>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_keys()
+        self.0.into_iter()
     }
 }
 
 impl<'a, K> IntoIterator for &'a TcbSet<K> {
     type Item = &'a K;
-    type IntoIter = Keys<'a, K, ()>;
+    type IntoIter = btree_set::Iter<'a, K>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+        self.0.iter()
     }
 }
 
-/// A queue in blocks of at most 32 KiB.
-pub struct TcbQueue<T> {
-    /// None is empty but the only one.
-    blocks: TcbDeque<TcbDeque<T>>,
+/// How many rows of a type `bytes` hold: a power of two, as an array grows by
+/// doubling.
+const fn rows_of<T>(bytes: usize) -> usize {
+    let size = core::mem::size_of::<T>();
+    if size == 0 {
+        return 1024;
+    }
+    let rows = bytes / size;
+    if rows < 4 {
+        4
+    } else {
+        1 << rows.ilog2()
+    }
+}
+
+/// A `Vec` in blocks, all of them full but the last: for as many rows as programs
+/// make, that are named by their place.
+pub struct TcbChunks<T> {
+    /// The chunks, in groups that fill a block each.
+    groups: TcbVec<TcbVec<TcbVec<T>>>,
     len: usize,
 }
 
-impl<T> TcbQueue<T> {
-    const BLOCK: usize = leaf_rows::<T>();
+/// The rows of a [`TcbChunks`].
+pub type ChunksIter<'a, T> =
+    core::iter::Flatten<core::iter::Flatten<core::slice::Iter<'a, TcbVec<TcbVec<T>>>>>;
+
+/// [`ChunksIter`] with the rows to change.
+pub type ChunksIterMut<'a, T> =
+    core::iter::Flatten<core::iter::Flatten<core::slice::IterMut<'a, TcbVec<TcbVec<T>>>>>;
+
+impl<T> TcbChunks<T> {
+    /// Rows of a chunk.
+    const CHUNK: usize = rows_of::<T>(BLOCK_BYTES);
+    /// Chunks of a group.
+    const GROUP: usize = rows_of::<TcbVec<T>>(BLOCK_BYTES);
 
     pub const fn new() -> Self {
         Self {
-            blocks: TcbDeque::new(),
+            groups: TcbVec::new(),
             len: 0,
         }
     }
@@ -1022,42 +314,429 @@ impl<T> TcbQueue<T> {
         self.len == 0
     }
 
-    pub fn push_back(&mut self, value: T) {
-        if self
-            .blocks
-            .back()
-            .is_none_or(|block| block.len() >= Self::BLOCK)
-        {
-            self.blocks.push_back(TcbDeque::new());
+    pub fn clear(&mut self) {
+        self.groups.clear();
+        self.len = 0;
+    }
+
+    pub fn get(&self, at: usize) -> Option<&T> {
+        let chunk = at / Self::CHUNK;
+        self.groups
+            .get(chunk / Self::GROUP)?
+            .get(chunk % Self::GROUP)?
+            .get(at % Self::CHUNK)
+    }
+
+    pub fn get_mut(&mut self, at: usize) -> Option<&mut T> {
+        let chunk = at / Self::CHUNK;
+        self.groups
+            .get_mut(chunk / Self::GROUP)?
+            .get_mut(chunk % Self::GROUP)?
+            .get_mut(at % Self::CHUNK)
+    }
+
+    pub fn last(&self) -> Option<&T> {
+        self.get(self.len.checked_sub(1)?)
+    }
+
+    pub fn contains(&self, row: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        self.iter().any(|have| have == row)
+    }
+
+    /// How many rows are ahead of the first that is not `ahead`
+    /// (`slice::partition_point`).
+    pub fn partition_point(&self, mut ahead: impl FnMut(&T) -> bool) -> usize {
+        let (mut from, mut to) = (0, self.len);
+        while from < to {
+            let middle = from + (to - from) / 2;
+            if ahead(&self[middle]) {
+                from = middle + 1;
+            } else {
+                to = middle;
+            }
         }
-        let block = self.blocks.back_mut().expect("a block was just made");
+        from
+    }
+
+    /// Room for one more row, or an error where there is no memory for it.
+    pub fn try_reserve_one(&mut self) -> Result<(), ()> {
+        let chunk = self.len / Self::CHUNK;
+        let (group, chunk) = (chunk / Self::GROUP, chunk % Self::GROUP);
+        if group == self.groups.len() {
+            self.groups.try_reserve(1)?;
+            self.groups.push(TcbVec::new());
+        }
+        let chunks = &mut self.groups[group];
+        if chunk == chunks.len() {
+            chunks.try_reserve(1)?;
+            chunks.push(TcbVec::new());
+        }
+        chunks[chunk].try_reserve(1)
+    }
+
+    pub fn push(&mut self, row: T) {
+        self.try_reserve_one()
+            .expect("TcbChunks allocation failure");
+        let chunk = self.len / Self::CHUNK;
+        self.groups[chunk / Self::GROUP][chunk % Self::GROUP].push(row);
+        self.len += 1;
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        let at = self.len.checked_sub(1)?;
+        let chunk = at / Self::CHUNK;
+        let (group, chunk) = (chunk / Self::GROUP, chunk % Self::GROUP);
+        let row = self.groups[group][chunk].pop();
+        self.len = at;
+        if at % Self::CHUNK == 0 {
+            self.groups[group].truncate(chunk);
+            if chunk == 0 {
+                self.groups.truncate(group);
+            }
+        }
+        row
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        while self.len > len {
+            drop(self.pop());
+        }
+    }
+
+    /// The row at `at`, whose place the last one takes (`Vec::swap_remove`).
+    pub fn swap_remove(&mut self, at: usize) -> T {
+        self.swap(at, self.len - 1);
+        self.pop().expect("a place that has a row")
+    }
+
+    /// Put a row at `at`, and every one from there on one place further to the
+    /// back (`Vec::insert`).
+    pub fn insert(&mut self, at: usize, row: T) {
+        self.push(row);
+        for at in (at + 1..self.len).rev() {
+            self.swap(at - 1, at);
+        }
+    }
+
+    /// The row at `at`, and every one behind it one place further to the front
+    /// (`Vec::remove`).
+    pub fn remove(&mut self, at: usize) -> T {
+        for at in at + 1..self.len {
+            self.swap(at - 1, at);
+        }
+        self.pop().expect("a place that has a row")
+    }
+
+    pub fn swap(&mut self, a: usize, b: usize) {
+        let (a, b) = (a.min(b), a.max(b));
+        let (first, second) = (a / Self::CHUNK, b / Self::CHUNK);
+        let (in_first, in_second) = (first % Self::GROUP, second % Self::GROUP);
+        let (group, other) = (first / Self::GROUP, second / Self::GROUP);
+        if first == second {
+            self.groups[group][in_first].swap(a % Self::CHUNK, b % Self::CHUNK);
+            return;
+        }
+        let (first, second) = if group == other {
+            let (before, after) = self.groups[group].split_at_mut(in_second);
+            (&mut before[in_first], &mut after[0])
+        } else {
+            let (before, after) = self.groups.split_at_mut(other);
+            (&mut before[group][in_first], &mut after[0][in_second])
+        };
+        core::mem::swap(&mut first[a % Self::CHUNK], &mut second[b % Self::CHUNK]);
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let mut kept = 0;
+        for at in 0..self.len {
+            if keep(&self[at]) {
+                if kept != at {
+                    self.swap(kept, at);
+                }
+                kept += 1;
+            }
+        }
+        self.truncate(kept);
+    }
+
+    pub fn iter(&self) -> ChunksIter<'_, T> {
+        self.groups.iter().flatten().flatten()
+    }
+
+    pub fn iter_mut(&mut self) -> ChunksIterMut<'_, T> {
+        self.groups.iter_mut().flatten().flatten()
+    }
+}
+
+impl<T> Index<usize> for TcbChunks<T> {
+    type Output = T;
+
+    fn index(&self, at: usize) -> &T {
+        self.get(at).expect("a place that has a row")
+    }
+}
+
+impl<T> IndexMut<usize> for TcbChunks<T> {
+    fn index_mut(&mut self, at: usize) -> &mut T {
+        self.get_mut(at).expect("a place that has a row")
+    }
+}
+
+impl<T> Default for TcbChunks<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> Clone for TcbChunks<T> {
+    fn clone(&self) -> Self {
+        self.iter().cloned().collect()
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for TcbChunks<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T> Extend<T> for TcbChunks<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for row in iter {
+            self.push(row);
+        }
+    }
+}
+
+impl<T> FromIterator<T> for TcbChunks<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut chunks = Self::new();
+        chunks.extend(iter);
+        chunks
+    }
+}
+
+impl<T> IntoIterator for TcbChunks<T> {
+    type Item = T;
+    type IntoIter = core::iter::Flatten<core::iter::Flatten<TcbIntoIter<TcbVec<TcbVec<T>>>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.groups.into_iter().flatten().flatten()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a TcbChunks<T> {
+    type Item = &'a T;
+    type IntoIter = ChunksIter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut TcbChunks<T> {
+    type Item = &'a mut T;
+    type IntoIter = ChunksIterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+/// A `VecDeque` in the TCB arena, in short pieces: for a queue that holds as much
+/// as programs let it.
+pub struct TcbQueue<T> {
+    /// None is empty but the only one, and each has a number that goes up to the
+    /// back.
+    blocks: TcbMap<u64, TcbDeque<T>>,
+    len: usize,
+}
+
+/// The rows of a [`TcbQueue`].
+pub type QueueIter<'a, T> = core::iter::Flatten<btree_map::Values<'a, u64, TcbDeque<T>>>;
+
+/// [`QueueIter`] with the rows to change.
+pub type QueueIterMut<'a, T> = core::iter::Flatten<btree_map::ValuesMut<'a, u64, TcbDeque<T>>>;
+
+impl<T> TcbQueue<T> {
+    /// Rows of a block: a page of them.
+    const BLOCK: usize = rows_of::<T>(4096);
+    /// The number of the first block: as far from either end.
+    const MIDDLE: u64 = 1 << 63;
+
+    pub const fn new() -> Self {
+        Self {
+            blocks: TcbMap::new(),
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.len = 0;
+    }
+
+    pub fn push_back(&mut self, value: T) {
+        let mut at = Self::MIDDLE;
+        if let Some(mut last) = self.blocks.last_entry() {
+            if last.get().len() < Self::BLOCK {
+                last.get_mut().push_back(value);
+                self.len += 1;
+                return;
+            }
+            at = last.key() + 1;
+        }
+        let mut block = TcbDeque::new();
         block.push_back(value);
+        self.blocks.insert(at, block);
+        self.len += 1;
+    }
+
+    pub fn push_front(&mut self, value: T) {
+        let mut at = Self::MIDDLE;
+        if let Some(mut first) = self.blocks.first_entry() {
+            if first.get().len() < Self::BLOCK {
+                first.get_mut().push_front(value);
+                self.len += 1;
+                return;
+            }
+            at = first.key() - 1;
+        }
+        let mut block = TcbDeque::new();
+        block.push_back(value);
+        self.blocks.insert(at, block);
         self.len += 1;
     }
 
     pub fn pop_front(&mut self) -> Option<T> {
-        let block = self.blocks.front_mut()?;
-        let value = block.pop_front()?;
-        let empty = block.is_empty();
-        self.len -= 1;
-        if empty && self.blocks.len() > 1 {
-            drop(self.blocks.pop_front());
+        let is_only = self.blocks.len() == 1;
+        let mut first = self.blocks.first_entry()?;
+        let value = first.get_mut().pop_front()?;
+        if first.get().is_empty() && !is_only {
+            first.remove();
         }
+        self.len -= 1;
         Some(value)
     }
 
+    pub fn pop_back(&mut self) -> Option<T> {
+        let is_only = self.blocks.len() == 1;
+        let mut last = self.blocks.last_entry()?;
+        let value = last.get_mut().pop_back()?;
+        if last.get().is_empty() && !is_only {
+            last.remove();
+        }
+        self.len -= 1;
+        Some(value)
+    }
+
+    /// The row at `at`, with the rest in its order (`VecDeque::remove`).
+    pub fn remove(&mut self, mut at: usize) -> Option<T> {
+        let (key, block) = self.blocks.iter_mut().find(|(_, block)| {
+            let is_in = at < block.len();
+            if !is_in {
+                at -= block.len();
+            }
+            is_in
+        })?;
+        let key = *key;
+        let value = block.remove(at);
+        if block.is_empty() && self.blocks.len() > 1 {
+            self.blocks.remove(&key);
+        }
+        self.len -= usize::from(value.is_some());
+        value
+    }
+
+    pub fn front(&self) -> Option<&T> {
+        self.blocks.first_key_value()?.1.front()
+    }
+
+    pub fn back(&self) -> Option<&T> {
+        self.blocks.last_key_value()?.1.back()
+    }
+
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.blocks.values_mut().next()?.front_mut()
+    }
+
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        self.blocks.values_mut().next_back()?.back_mut()
+    }
+
+    pub fn iter(&self) -> QueueIter<'_, T> {
+        self.blocks.values().flatten()
+    }
+
+    pub fn iter_mut(&mut self) -> QueueIterMut<'_, T> {
+        self.blocks.values_mut().flatten()
+    }
+
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        for block in self.blocks.iter_mut() {
+        for block in self.blocks.values_mut() {
             block.retain(&mut keep);
         }
-        self.blocks.retain(|block| !block.is_empty());
-        self.len = self.blocks.iter().map(|block| block.len()).sum();
+        self.blocks.retain(|_, block| !block.is_empty());
+        self.len = self.blocks.values().map(|block| block.len()).sum();
+    }
+}
+
+impl<T: Clone> Clone for TcbQueue<T> {
+    fn clone(&self) -> Self {
+        self.iter().cloned().collect()
+    }
+}
+
+impl<T> FromIterator<T> for TcbQueue<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut queue = Self::new();
+        queue.extend(iter);
+        queue
+    }
+}
+
+impl<T> Extend<T> for TcbQueue<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for value in iter {
+            self.push_back(value);
+        }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a TcbQueue<T> {
+    type Item = &'a T;
+    type IntoIter = QueueIter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
 impl<T> fmt::Debug for TcbQueue<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TcbQueue").field("len", &self.len).finish()
+        f.debug_struct("TcbQueue")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl<T> IntoIterator for TcbQueue<T> {
+    type Item = T;
+    type IntoIter = core::iter::Flatten<btree_map::IntoValues<u64, TcbDeque<T>, TcbAlloc>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.blocks.into_values().flatten()
     }
 }
 
@@ -1071,16 +750,13 @@ impl<T> Default for TcbQueue<T> {
 mod tests {
     use super::*;
     use crate::sync::IrqSafeSpinLock;
-    use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+    use alloc::collections::VecDeque;
     use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    /// Whether the leaves of `tree` are as its docs have them.
+    /// Whether the keys of `tree` ascend, and are as many as it says.
     fn sound<K: Ord, V>(tree: &TcbMap<K, V>) -> bool {
-        tree.leaves
-            .iter()
-            .all(|rows| !rows.is_empty() && rows.len() <= TcbMap::<K, V>::LEAF)
-            && tree.leaves.iter().map(|rows| rows.len()).sum::<usize>() == tree.len()
+        tree.iter().count() == tree.len()
             && tree
                 .iter()
                 .zip(tree.iter().skip(1))
@@ -1103,10 +779,12 @@ mod tests {
             (Unbounded, Excluded(lo)),
             (Unbounded, Unbounded),
         ];
+        if tree.range(hi + 1..lo).next().is_some() || tree.range_mut(hi + 1..lo).next().is_some() {
+            return false;
+        }
         bounds.into_iter().all(|range| {
             let keys: Vec<u64> = model.range(range).map(|(k, _)| *k).collect();
-            tree.range(range).len() == keys.len()
-                && tree.range(range).map(|(k, _)| *k).eq(keys.iter().copied())
+            tree.range(range).map(|(k, _)| *k).eq(keys.iter().copied())
                 && tree
                     .range(range)
                     .rev()
@@ -1126,7 +804,7 @@ mod tests {
 
     /// The map does what a `BTreeMap` does, through splits and joins.
     fn smoke_tcb_map_matches_a_btree() -> TestResult {
-        // Rows of 1 KiB: 32 of them fill a leaf.
+        // Rows of 1 KiB, as a node of the tree has eleven of them.
         type Row = [u64; 127];
         let mut tree = TcbMap::<u64, Row>::new();
         let mut model = BTreeMap::<u64, u64>::new();
@@ -1226,11 +904,24 @@ mod tests {
         let mut queue = TcbQueue::<(u64, u64)>::new();
         let mut model = VecDeque::new();
         for n in 0..20_000u64 {
-            queue.push_back((n, n));
-            model.push_back((n, n));
+            if n % 7 == 0 {
+                queue.push_front((n, n));
+                model.push_front((n, n));
+            } else {
+                queue.push_back((n, n));
+                model.push_back((n, n));
+            }
             if n % 3 == 0 && queue.pop_front() != model.pop_front() {
                 return TestResult::Fail("the queue lost its order");
             }
+        }
+        for at in [0, 700, 5000, usize::MAX] {
+            if queue.remove(at) != model.remove(at) {
+                return TestResult::Fail("remove took another value");
+            }
+        }
+        if !queue.iter().eq(&model) || queue.pop_back() != model.pop_back() {
+            return TestResult::Fail("the queue and its model differ");
         }
         queue.retain(|(n, _)| n % 5 == 0);
         model.retain(|(n, _)| n % 5 == 0);
@@ -1245,6 +936,63 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("lib/tcb_map", smoke_tcb_set_and_queue);
+
+    /// The chunks do what a `Vec` does over many of them.
+    fn smoke_tcb_chunks_match_a_vec() -> TestResult {
+        // Rows of 1 KiB: 32 of them fill a chunk.
+        let mut chunks = TcbChunks::<[u64; 128]>::new();
+        let mut model = Vec::new();
+        for n in 0..200u64 {
+            chunks.push([n; 128]);
+            model.push(n);
+        }
+        let same = |chunks: &TcbChunks<[u64; 128]>, model: &Vec<u64>| {
+            chunks.len() == model.len()
+                && chunks.iter().map(|row| row[127]).eq(model.iter().copied())
+                && (0..model.len()).all(|at| chunks[at][0] == model[at])
+                && chunks.get(model.len()).is_none()
+        };
+        for at in [0, 31, 32, 150, 195] {
+            if chunks.swap_remove(at)[0] != model.swap_remove(at) {
+                return TestResult::Fail("swap_remove took another row");
+            }
+        }
+        chunks.insert(40, [1000; 128]);
+        model.insert(40, 1000);
+        for at in [0, 63, 150] {
+            if chunks.remove(at)[0] != model.remove(at) {
+                return TestResult::Fail("remove took another row");
+            }
+        }
+        if !same(&chunks, &model) {
+            return TestResult::Fail("the chunks and the vector differ");
+        }
+        chunks.retain(|row| row[0] % 3 == 0);
+        model.retain(|n| n % 3 == 0);
+        for bound in [0, 64, 100, 1000] {
+            if chunks.partition_point(|row| row[0] < bound) != model.partition_point(|n| *n < bound)
+            {
+                return TestResult::Fail("partition_point found another place");
+            }
+        }
+        for (row, n) in chunks.iter_mut().zip(&mut model) {
+            row.fill(*n + 1);
+            *n += 1;
+        }
+        if !same(&chunks, &model) {
+            return TestResult::Fail("retain kept other rows");
+        }
+        while let Some(n) = model.pop() {
+            if chunks.pop().map(|row| row[0]) != Some(n) {
+                return TestResult::Fail("pop took another row");
+            }
+        }
+        if !chunks.is_empty() || chunks.pop().is_some() {
+            return TestResult::Fail("the chunks did not empty");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("lib/tcb_map", smoke_tcb_chunks_match_a_vec);
 
     /// More rows than one piece of contiguous memory holds, put in under a
     /// spinlock as a page fault and a write do it.

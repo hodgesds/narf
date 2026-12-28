@@ -20,7 +20,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, Workqueue};
 
@@ -50,7 +50,7 @@ pub(super) fn alloc_workqueue() -> &'static Workqueue {
 /// `destroy_workqueue` of `bond_uninit`, when the last reference on the bond
 /// is gone and with it the last work.
 pub(super) fn free_workqueue(wq: &'static Workqueue) {
-    FREE_WQS.lock().push(wq);
+    lock_with_spare(|| FREE_WQS.lock(), 1).push(wq);
 }
 
 /// Workqueues that no bond has (tests).

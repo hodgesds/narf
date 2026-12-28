@@ -12,7 +12,7 @@
 //! ([`peernet2id_alloc`]). It ends with the namespace that it names.
 
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_room, lock_with_spare, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 
 use super::dump::{
@@ -120,7 +120,7 @@ pub fn peers_of(net: u64) -> Vec<u64> {
 /// `net` is told of. None is given by or to a namespace that ends.
 pub fn peernet2id_alloc(net: u64, peer: u64) -> i32 {
     let (id, new) = {
-        let mut ids = IDS.lock();
+        let mut ids = lock_with_spare(|| IDS.lock(), 1);
         match find(&ids, net, peer) {
             Some(id) => (id, false),
             None if ENDING.lock().iter().any(|at| *at == net || *at == peer) => {
@@ -169,8 +169,14 @@ pub(super) fn net_by_id_capable(
 /// called others is forgotten. It gets no new one until [`removed_namespace`].
 pub(crate) fn remove_namespace(gone: u64) {
     let mut told = Vec::new();
+    narf_lib::sync::tcb_vec_reserve_outside_lock(&ENDING, 1);
     {
-        let mut ids = IDS.lock();
+        let told_of = |at: &&NsId| at.peer == gone && at.net != gone;
+        let mut ids = lock_with_room(
+            || IDS.lock(),
+            &mut told,
+            |ids| ids.iter().filter(told_of).count(),
+        );
         ENDING.lock().push(gone);
         ids.retain(|at| {
             if at.peer == gone && at.net != gone {

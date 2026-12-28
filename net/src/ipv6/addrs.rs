@@ -39,7 +39,7 @@ use crate::per_net::PerNet;
 
 use super::route::{self, Route};
 use crate::netlink_route::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE, RTN_UNICAST};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 /// IPv6 address state (RFC 4862 §5.5.4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -286,7 +286,7 @@ pub(crate) fn add_for_task_in(net_ns_id: u64, addr: Ipv6IfAddr) -> Result<(), i3
 fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
     let existed = {
         let addrs = ADDRS.of_mut(net_ns_id);
-        let mut g = addrs.lock();
+        let mut g = lock_with_spare(|| addrs.lock(), 1);
         changed(net_ns_id, Counted::Ipv6);
         let same = |e: &NamespacedAddr| e.addr.iface == addr.iface && e.addr.addr == addr.addr;
         let existed = g.iter().any(same);
@@ -390,7 +390,7 @@ pub(crate) fn configure_in(
 /// whether it had a prefix route without an end.
 fn add_configured(mut new: NamespacedAddr, entry: &mut Ipv6IfAddr, now_ns: u64) -> Option<bool> {
     let addrs = ADDRS.of_mut(new.net_ns_id);
-    let mut g = addrs.lock();
+    let mut g = lock_with_spare(|| addrs.lock(), 1);
     changed(new.net_ns_id, Counted::Ipv6);
     let known = g
         .iter_mut()
@@ -580,7 +580,7 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     }
     changed(net_ns_id, Counted::Ipv6);
     if gone.iter().any(|addr| addr.scope == AddrScope::LinkLocal) {
-        let mut lost = LINK_LOCAL_LOST.lock();
+        let mut lost = lock_with_spare(|| LINK_LOCAL_LOST.lock(), 1);
         if !lost
             .iter()
             .any(|(ns, name)| *ns == net_ns_id && name == iface)
@@ -641,7 +641,7 @@ pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
             addr[8..].copy_from_slice(&ifid_eui48(iface, dev.mac));
             if configure_in(net_ns_id, iface, addr, 64, Ifa6Config::default()).is_err() {
                 // Without memory it comes when the device is up the next time.
-                LINK_LOCAL_LOST.lock().extend(lost);
+                lock_with_spare(|| LINK_LOCAL_LOST.lock(), 1).extend(lost);
             }
         }
     }
@@ -694,7 +694,7 @@ pub(super) fn autoconf_in(
     };
     {
         let addrs = ADDRS.of_mut(net_ns_id);
-        let mut g = addrs.lock();
+        let mut g = lock_with_spare(|| addrs.lock(), 1);
         if let Some(e) = g
             .iter_mut()
             .find(|e| e.addr.iface == addr.iface && e.addr.addr == addr.addr)
@@ -719,6 +719,10 @@ pub(super) fn autoconf_in(
         // `ipv6_count_addresses`: every address counts, configured ones too.
         let held = g.iter().filter(|e| e.addr.iface == addr.iface).count();
         if max_addresses != 0 && i32::try_from(held).is_ok_and(|n| n >= max_addresses) {
+            return false;
+        }
+        // Without memory for it the next advertisement brings it again.
+        if g.try_reserve(1).is_err() {
             return false;
         }
         changed(net_ns_id, Counted::Ipv6);
@@ -837,7 +841,8 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
         next.state = next.usable_state(narf_scheduler::narf_time::monotonic_ns());
     }
     let next_addr = next.addr;
-    ADDRS.of_mut(net_ns_id).lock().push(NamespacedAddr {
+    let addrs = ADDRS.of_mut(net_ns_id);
+    lock_with_spare(|| addrs.lock(), 1).push(NamespacedAddr {
         net_ns_id,
         addr: next,
         dad,

@@ -582,7 +582,7 @@ impl TlsDevCtx {
         self.attached.store(true, Ordering::Release);
         *self.bound.lock() = Some(b);
         {
-            let mut live = LIVE.lock();
+            let mut live = narf_lib::sync::lock_with_spare(|| LIVE.lock(), 1);
             live.retain(|w| w.strong_count() > 0);
             if !live
                 .iter()

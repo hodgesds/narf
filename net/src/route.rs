@@ -50,7 +50,6 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::TcbVec;
 
 use crate::fib_rules::{RuleFlow, RuleSet, Shown, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
@@ -58,6 +57,7 @@ use crate::ipv4::Ipv4Addr;
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, Place, PrefixTrie};
+use crate::tcb_map::TcbMap;
 
 mod hops;
 mod nexthop;
@@ -486,7 +486,7 @@ pub struct RouteResult {
 // ── Global table ───────────────────────────────────────────────────────
 
 /// The tables by their ID.
-type Tables = TcbVec<(u32, PrefixTrie<FibAlias>)>;
+type Tables = TcbMap<u32, PrefixTrie<FibAlias>>;
 
 /// The routing tables of a network namespace (`net->ipv4.fib_table_hash`).
 /// One that had a route stays, as in Linux (`fib_new_table`), while there are few.
@@ -510,27 +510,21 @@ const DEFAULT_RULES: &[(u32, u32)] = &[
     (32_767, TABLE_DEFAULT),
 ];
 
-fn table_in(tables: &mut Tables, id: u32) -> Option<&mut PrefixTrie<FibAlias>> {
-    let at = tables.binary_search_by_key(&id, |t| t.0).ok()?;
-    Some(&mut tables[at].1)
-}
-
 impl Fib {
     const fn new() -> Self {
         Self {
-            tables: TcbVec::new(),
+            tables: TcbMap::new(),
             rules: RuleSet::new(DEFAULT_RULES),
         }
     }
 
     /// `fib_get_table`.
     fn table(&self, id: u32) -> Option<&PrefixTrie<FibAlias>> {
-        let at = self.tables.binary_search_by_key(&id, |t| t.0).ok()?;
-        Some(&self.tables[at].1)
+        self.tables.get(&id)
     }
 
     fn table_mut(&mut self, id: u32) -> Option<&mut PrefixTrie<FibAlias>> {
-        table_in(&mut self.tables, id)
+        self.tables.get_mut(&id)
     }
 
     /// `fib_new_table`.
@@ -543,30 +537,23 @@ impl Fib {
         if count >= KEPT && count.is_power_of_two() && self.table(id).is_none() {
             let named = self.rules.named_tables();
             self.tables
-                .retain(|(id, table)| table.len() != 0 || named.binary_search(id).is_ok());
+                .retain(|id, table| table.len() != 0 || named.binary_search(id).is_ok());
         }
-        let at = match self.tables.binary_search_by_key(&id, |t| t.0) {
-            Ok(at) => at,
-            Err(at) => {
-                self.tables.insert(at, (id, PrefixTrie::new()));
-                at
-            }
-        };
-        &mut self.tables[at].1
+        self.tables.entry(id).or_default()
     }
 
     /// Every route in the order Linux lists them: the tables by their ID, and
     /// each as [`PrefixTrie::by_address`] says (`fib_table_dump`).
     fn aliases(&self) -> impl Iterator<Item = &FibAlias> {
-        self.tables.iter().flat_map(|(_, table)| table.by_address())
+        self.tables.values().flat_map(PrefixTrie::by_address)
     }
 
     fn len(&self) -> usize {
-        self.tables.iter().map(|(_, table)| table.len()).sum()
+        self.tables.values().map(PrefixTrie::len).sum()
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&mut FibAlias) -> bool) {
-        for (_, table) in &mut self.tables {
+        for table in self.tables.values_mut() {
             table.retain(&mut keep);
         }
     }
@@ -792,8 +779,7 @@ pub(crate) fn aliases_from(
     if let Some(only) = only.filter(|only| *only != place.table) {
         place = Place::start_of(only);
     }
-    let first = fib.tables.partition_point(|(id, _)| *id < place.table);
-    for (looked_at, (id, table)) in fib.tables[first..].iter().enumerate() {
+    for (looked_at, (id, table)) in fib.tables.range(place.table..).enumerate() {
         if only.is_some_and(|only| only != *id) {
             break;
         }
@@ -1031,7 +1017,7 @@ pub(crate) fn find(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
     let found = rules.lookup(
         || flow.for_rules(),
         |id, rule| {
-            let table = table_in(tables, id)?;
+            let table = tables.get_mut(&id)?;
             let (node, mut at) = table_lookup(table, flow)?;
             let held = table.items_mut(node);
             if let Some(errno) = refusal(held[at].kind) {

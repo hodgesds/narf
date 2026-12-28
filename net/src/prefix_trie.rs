@@ -9,10 +9,11 @@
 //!
 //! A path without a fork is one step, so a lookup looks at no more nodes than
 //! an address has bits, however many prefixes there are. It allocates nothing.
-//! The nodes are in one array and name each other by their place in it: no
-//! function here calls itself, not even to free a tree.
+//! The nodes are in one table, in pieces as it can be long and grows under a
+//! spinlock, and name each other by their place in it: no function here calls itself, not even to free a tree.
 
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 /// No node.
 const NIL: u32 = u32::MAX;
@@ -36,7 +37,7 @@ struct Node<T> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PrefixTrie<T> {
-    nodes: TcbVec<Node<T>>,
+    nodes: TcbChunks<Node<T>>,
     root: u32,
     free: u32,
     /// Nodes in use.
@@ -69,7 +70,7 @@ impl<T> PrefixTrie<T> {
 
     pub(crate) const fn new() -> Self {
         Self {
-            nodes: TcbVec::new(),
+            nodes: TcbChunks::new(),
             root: NIL,
             free: NIL,
             used: 0,

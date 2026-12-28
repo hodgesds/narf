@@ -50,7 +50,8 @@ use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_lib::tcb_map::TcbQueue;
 use zeroize::Zeroize;
 
 use self::msg::{proto2satype, set_hdr, Hdr};
@@ -152,7 +153,7 @@ struct Dump {
 }
 
 struct Inner {
-    queue: VecDeque<Vec<u8>>,
+    queue: TcbQueue<Vec<u8>>,
     /// `sk_rmem_alloc`.
     rmem: usize,
     rcvbuf: usize,
@@ -247,7 +248,7 @@ impl PfkeySock {
         let sock = Arc::new(Self {
             net_ns_id,
             inner: IrqSafeSpinLock::new(Inner {
-                queue: VecDeque::new(),
+                queue: TcbQueue::new(),
                 rmem: 0,
                 rcvbuf,
                 sndbuf,
@@ -257,7 +258,7 @@ impl PfkeySock {
             dump: IrqSafeSpinLock::new(None),
             readiness: Readiness::new(POLL_OUT),
         });
-        let mut v = SOCKS.lock();
+        let mut v = lock_with_spare(|| SOCKS.lock(), 1);
         v.retain(|w| w.strong_count() != 0);
         v.push(Arc::downgrade(&sock));
         sock

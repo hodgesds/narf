@@ -57,6 +57,7 @@ use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
+use crate::tcb_map::TcbMap;
 
 mod change;
 mod query;
@@ -236,7 +237,7 @@ struct Tables {
     /// gave go here (RT6_TABLE_DFLT, RT6_TABLE_PREFIX).
     main: Fib6,
     /// The other tables by their number.
-    others: TcbVec<(u32, Fib6)>,
+    others: TcbMap<u32, Fib6>,
     /// Which of them a packet is looked up in (`net->ipv6.fib6_rules_ops`).
     rules: RuleSet,
 }
@@ -250,20 +251,11 @@ impl Default for Tables {
     }
 }
 
-fn other_in(others: &mut [(u32, Fib6)], id: u32) -> Option<&mut Fib6> {
-    let at = others.binary_search_by_key(&id, |t| t.0).ok()?;
-    Some(&mut others[at].1)
-}
-
-fn numbered((id, table): &(u32, Fib6)) -> (u32, &Fib6) {
-    (*id, table)
-}
-
 impl Tables {
     const fn new() -> Self {
         Self {
             main: PrefixTrie::new(),
-            others: TcbVec::new(),
+            others: TcbMap::new(),
             rules: RuleSet::new(DEFAULT_RULES),
         }
     }
@@ -273,15 +265,14 @@ impl Tables {
         if id == TABLE_MAIN {
             return Some(&self.main);
         }
-        let at = self.others.binary_search_by_key(&id, |t| t.0).ok()?;
-        Some(&self.others[at].1)
+        self.others.get(&id)
     }
 
     fn table_mut(&mut self, id: u32) -> Option<&mut Fib6> {
         if id == TABLE_MAIN {
             return Some(&mut self.main);
         }
-        other_in(&mut self.others, id)
+        self.others.get_mut(&id)
     }
 
     /// `fib6_new_table`. One that had a route stays, while there are few.
@@ -297,32 +288,23 @@ impl Tables {
         if count >= KEPT && count.is_power_of_two() && self.table(id).is_none() {
             let named = self.rules.named_tables();
             self.others
-                .retain(|(id, table)| table.len() != 0 || named.binary_search(id).is_ok());
+                .retain(|id, table| table.len() != 0 || named.binary_search(id).is_ok());
         }
-        let at = match self.others.binary_search_by_key(&id, |t| t.0) {
-            Ok(at) => at,
-            Err(at) => {
-                self.others.insert(at, (id, PrefixTrie::new()));
-                at
-            }
-        };
-        &mut self.others[at].1
+        self.others.entry(id).or_default()
     }
 
     /// The tables by their number.
     fn all(&self) -> impl Iterator<Item = (u32, &Fib6)> {
-        let main = self.others.partition_point(|(id, _)| *id < TABLE_MAIN);
-        let (before, after) = self.others.split_at(main);
+        let before = self.others.range(..TABLE_MAIN);
+        let after = self.others.range(TABLE_MAIN..);
         before
-            .iter()
-            .map(numbered)
-            .chain(core::iter::once((TABLE_MAIN, &self.main)))
-            .chain(after.iter().map(numbered))
+            .chain(core::iter::once((&TABLE_MAIN, &self.main)))
+            .chain(after)
+            .map(|(id, table)| (*id, table))
     }
 
     fn all_mut(&mut self) -> impl Iterator<Item = &mut Fib6> {
-        let others = self.others.iter_mut().map(|(_, table)| table);
-        core::iter::once(&mut self.main).chain(others)
+        core::iter::once(&mut self.main).chain(self.others.values_mut())
     }
 
     /// Every route of every table.
@@ -364,7 +346,7 @@ impl Tables {
                 let table = if id == TABLE_MAIN {
                     &mut *main
                 } else {
-                    other_in(others, id)?
+                    others.get_mut(&id)?
                 };
                 let (node, at) = pol_route(table, dst, oif, flow, ask)?;
                 let found = &table.items(node)[at];

@@ -39,15 +39,15 @@
 //! Received frames enter through [`deliver_rx`]; controller
 //! error events through `deliver_error`.
 
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbMap, TcbQueue};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::DevUid;
 use crate::netdev_notifier as nn;
@@ -515,7 +515,7 @@ pub fn register_device(
     crate::iface::set_mtu(&name, if fd_capable { CANFD_MTU } else { CAN_MTU });
     let ifindex = snapshot.ifindex;
     {
-        let mut devices = DEVICES.lock();
+        let mut devices = lock_with_spare(|| DEVICES.lock(), 1);
         devices.retain(|e| e.name != name);
         devices.push(DeviceEntry {
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
@@ -927,7 +927,7 @@ fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result
     }
 }
 
-static PENDING_TX: IrqSafeSpinLock<TcbDeque<TxAction>> = IrqSafeSpinLock::new(TcbDeque::new());
+static PENDING_TX: IrqSafeSpinLock<TcbQueue<TxAction>> = IrqSafeSpinLock::new(TcbQueue::new());
 static TX_DRAINING: AtomicBool = AtomicBool::new(false);
 
 /// How long the frames of an interface wait for room in its
@@ -935,7 +935,7 @@ static TX_DRAINING: AtomicBool = AtomicBool::new(false);
 /// apart (`j1939_tp_txtimer`, J1939_XTP_TX_RETRY_LIMIT).
 const TX_RETRY_NS: u64 = 1_000_000_000;
 /// The interfaces whose controller has no room, and since when.
-static TX_FULL: IrqSafeSpinLock<TcbVec<(u32, u64)>> = IrqSafeSpinLock::new(TcbVec::new());
+static TX_FULL: IrqSafeSpinLock<TcbMap<u32, u64>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Queue protocol response frames and drain the queue
 /// iteratively. A response that provokes another response
@@ -987,7 +987,7 @@ fn drain_tx() -> Vec<TxAction> {
         // down) is dropped; the peer's protocol timer is what
         // recovers, as in Linux.
         if transmit_frame(ifindex, &frame, origin) != Err(errno::ENOBUFS) {
-            TX_FULL.lock().retain(|(full, _)| *full != ifindex);
+            TX_FULL.lock().remove(&ifindex);
         } else if tx_may_wait(ifindex, now_ns()) {
             held.push((ifindex, frame, origin));
         } else {
@@ -1001,16 +1001,10 @@ fn drain_tx() -> Vec<TxAction> {
 /// room at `now`, may wait longer.
 fn tx_may_wait(ifindex: u32, now: u64) -> bool {
     let mut full = TX_FULL.lock();
-    let since = match full.iter().find(|(full, _)| *full == ifindex) {
-        Some((_, since)) => *since,
-        None => {
-            full.push((ifindex, now));
-            now
-        }
-    };
+    let since = *full.get_or_insert(ifindex, now);
     let may = now.saturating_sub(since) < TX_RETRY_NS;
     if !may {
-        full.retain(|(full, _)| *full != ifindex);
+        full.remove(&ifindex);
     }
     may
 }
@@ -2326,7 +2320,7 @@ fn j1939_register_claim(
     deadline: Option<u64>,
     owner: Option<u64>,
 ) {
-    let mut claims = J1939_CLAIMS.lock();
+    let mut claims = lock_with_spare(|| J1939_CLAIMS.lock(), 1);
     if let Some(existing) = claims
         .iter_mut()
         .find(|c| c.ifindex == ifindex && c.addr == addr && c.name != name)
@@ -3811,8 +3805,8 @@ struct SockInner {
     raw_bound: bool,
     options: CanSocketOptions,
     filters: Vec<CanFilter>,
-    queue: VecDeque<CanMessage>,
-    err_queue: VecDeque<CanMessage>,
+    queue: TcbQueue<CanMessage>,
+    err_queue: TcbQueue<CanMessage>,
     rmem: usize,
     rcvbuf: usize,
     released: bool,
@@ -3870,8 +3864,8 @@ impl CanSock {
                 raw_bound: false,
                 options: CanSocketOptions::default(),
                 filters: alloc::vec![CanFilter::ALL],
-                queue: VecDeque::new(),
-                err_queue: VecDeque::new(),
+                queue: TcbQueue::new(),
+                err_queue: TcbQueue::new(),
                 rmem: 0,
                 rcvbuf,
                 released: false,
@@ -3881,7 +3875,7 @@ impl CanSock {
             }),
             readiness: Readiness::new(POLL_OUT),
         });
-        SOCKS.lock().push(Arc::downgrade(&sock));
+        lock_with_spare(|| SOCKS.lock(), 1).push(Arc::downgrade(&sock));
         sock
     }
 
@@ -5044,7 +5038,7 @@ mod kernel_smoke {
             } else {
                 j1939::PGN_TP_CM
             };
-            let mut to_receiver = VecDeque::new();
+            let mut to_receiver = TcbQueue::new();
             to_receiver.push_back(j1939_frame(j1939::PRIO_DEFAULT, cm, PEER, LOCAL, &payload));
             let mut received = Vec::new();
             // Every frame there is, and an end should they never stop.

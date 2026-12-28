@@ -94,7 +94,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -720,7 +720,7 @@ fn register_vlan_device_common(
     iface::set_driver_fw_version(&name, String::from("N/A"));
     iface::set_offloads(&name, vlan_offloads(real, proto));
     {
-        let mut g = VLANS.lock();
+        let mut g = lock_with_spare(|| VLANS.lock(), 1);
         g.push(v);
         NR_VLANS.store(g.len(), Ordering::Release);
     }
@@ -760,7 +760,7 @@ pub fn set_vlan_features(name: &str, features: u64) -> bool {
     // The notifier forgets the entry with the device.
     ensure_notifier();
     {
-        let mut g = VLAN_FEATURES.lock();
+        let mut g = lock_with_spare(|| VLAN_FEATURES.lock(), 1);
         g.retain(|(i, _)| *i != dev.uid);
         g.push((dev.uid, features));
     }
@@ -1719,7 +1719,7 @@ fn name_type(net_ns_id: u64) -> u32 {
 }
 
 fn set_name_type(net_ns_id: u64, t: u32) {
-    let mut g = NAME_TYPES.lock();
+    let mut g = lock_with_spare(|| NAME_TYPES.lock(), 1);
     match g.iter_mut().find(|(ns, _)| *ns == net_ns_id) {
         Some(slot) => slot.1 = t,
         None => g.push((net_ns_id, t)),

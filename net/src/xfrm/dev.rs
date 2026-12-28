@@ -53,7 +53,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::selector::Flow;
 use super::state::XfrmState;
@@ -289,7 +289,7 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     // Requests are not serialized against each other: check again under
     // the table lock and give the device back if another one won.
     {
-        let mut devs = DEVS.lock();
+        let mut devs = lock_with_spare(|| DEVS.lock(), 1);
         let clash = if p.collect_md {
             devs.iter().any(|d| d.net == net && d.p.collect_md)
         } else {

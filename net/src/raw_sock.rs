@@ -33,15 +33,15 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_room, lock_with_spare, IrqSafeSpinLock};
 
 use crate::cbpf;
 use crate::iface::NetIfaceSnapshot;
@@ -324,8 +324,8 @@ struct Inner {
     /// puts it at the head of its list, so later hooks run first.
     hook_seq: u64,
     filter: Option<SkFilter>,
-    queue: VecDeque<PacketRecord>,
-    timestamp_queue: VecDeque<PacketRecord>,
+    queue: TcbQueue<PacketRecord>,
+    timestamp_queue: TcbQueue<PacketRecord>,
     /// `sk_rmem_alloc`.
     rmem: usize,
     /// `sk_rcvbuf`.
@@ -410,8 +410,8 @@ impl PacketSock {
                 running: false,
                 hook_seq: 0,
                 filter: None,
-                queue: VecDeque::new(),
-                timestamp_queue: VecDeque::new(),
+                queue: TcbQueue::new(),
+                timestamp_queue: TcbQueue::new(),
                 rmem: 0,
                 rcvbuf,
                 sk_err: 0,
@@ -441,7 +441,7 @@ impl PacketSock {
             let mut g = sock.inner.lock();
             register_prot_hook(&mut g);
         }
-        SKLIST.lock().push(sock.clone());
+        lock_with_spare(|| SKLIST.lock(), 1).push(sock.clone());
         sock
     }
 
@@ -1418,7 +1418,7 @@ fn ptype_list(net_ns_id: u64, dev: Option<u32>, matches: impl Fn(u16) -> bool) -
         },
     );
     {
-        let all = FANOUTS.lock();
+        let all = lock_with_room(|| FANOUTS.lock(), &mut list, |all| all.len());
         for f in all.iter() {
             if f.net_ns_id != net_ns_id || f.dev != dev || !matches(f.num) {
                 continue;
@@ -1984,7 +1984,7 @@ pub struct Fanout {
 #[derive(Debug, Default)]
 struct FanoutState {
     /// `f->arr[0 .. num_members]`: the members whose hook is registered.
-    arr: Vec<Weak<PacketSock>>,
+    arr: TcbChunks<Weak<PacketSock>>,
     /// When `match->prot_hook` was last added to its list (the first member
     /// linking, [`next_hook_seq`]).
     hook_seq: u64,
@@ -2021,7 +2021,7 @@ impl Fanout {
 }
 
 /// `fanout_list`.
-static FANOUTS: IrqSafeSpinLock<TcbVec<Arc<Fanout>>> = IrqSafeSpinLock::new(TcbVec::new());
+static FANOUTS: IrqSafeSpinLock<TcbChunks<Arc<Fanout>>> = IrqSafeSpinLock::new(TcbChunks::new());
 /// `fanout_next_id`.
 static FANOUT_NEXT_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 

@@ -39,6 +39,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::iface::{DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -66,8 +67,8 @@ pub struct Adjacent {
 /// A device's `adj_list` and nesting levels.
 #[derive(Clone, Debug)]
 struct Node {
-    upper: Vec<Adjacent>,
-    lower: Vec<Adjacent>,
+    upper: TcbChunks<Adjacent>,
+    lower: TcbChunks<Adjacent>,
     /// `dev->upper_level`: 1 + the deepest upper's.
     upper_level: u8,
     /// `dev->lower_level`: 1 + the deepest lower's.
@@ -78,8 +79,8 @@ impl Node {
     /// `alloc_netdev_mqs`: `upper_level = 1`, `lower_level = 1`.
     const fn new() -> Self {
         Self {
-            upper: Vec::new(),
-            lower: Vec::new(),
+            upper: TcbChunks::new(),
+            lower: TcbChunks::new(),
             upper_level: 1,
             lower_level: 1,
         }
@@ -109,13 +110,12 @@ pub struct ChangeUpperInfo {
     pub linking: bool,
 }
 
-const EMPTY: &[Adjacent] = &[];
-
-fn list(g: &Graph, dev: DevUid, upper: bool) -> &[Adjacent] {
+fn list(g: &Graph, dev: DevUid, upper: bool) -> &TcbChunks<Adjacent> {
+    static EMPTY: TcbChunks<Adjacent> = TcbChunks::new();
     match g.get(&dev) {
         Some(n) if upper => &n.upper,
         Some(n) => &n.lower,
-        None => EMPTY,
+        None => &EMPTY,
     }
 }
 
@@ -188,7 +188,7 @@ fn has_upper(g: &Graph, dev: DevUid, upper: DevUid, skip_ignored: bool) -> bool 
 
 /// `__netdev_master_upper_dev_get`: the master link unless disabled.
 fn master_get(g: &Graph, dev: DevUid, skip_ignored: bool) -> Option<DevUid> {
-    let first = list(g, dev, true).first()?;
+    let first = list(g, dev, true).get(0)?;
     (first.master && !(skip_ignored && first.ignore)).then_some(first.uid)
 }
 
@@ -213,7 +213,7 @@ fn depth(g: &Graph, dev: DevUid, upper: bool) -> u8 {
 /// __netdev_update_upper_level)`, then `__netdev_update_lower_level(upper)`
 /// + `__netdev_walk_all_upper_dev(upper, __netdev_update_lower_level)`.
 fn update_levels(g: &mut Graph, dev: DevUid, upper: DevUid) {
-    let mut lowers = alloc::vec![dev];
+    let mut lowers = TcbChunks::from_iter([dev]);
     walk(g, dev, false, true, &mut |d| {
         lowers.push(d);
         0
@@ -223,7 +223,7 @@ fn update_levels(g: &mut Graph, dev: DevUid, upper: DevUid) {
         node_mut(g, d).upper_level = level;
         prune(g, d);
     }
-    let mut uppers = alloc::vec![upper];
+    let mut uppers = TcbChunks::from_iter([upper]);
     walk(g, upper, true, true, &mut |d| {
         uppers.push(d);
         0
@@ -334,12 +334,7 @@ pub fn sysfs_links(name: &str) -> Vec<(String, String)> {
         return links;
     };
     for (prefix, up) in [("upper", true), ("lower", false)] {
-        let adjacent = narf_lib::sync::snapshot_pre_reserved(
-            || GRAPH.lock(),
-            |graph| list(graph, dev.uid, up).len(),
-            |graph, adjacent| adjacent.extend_from_slice(list(graph, dev.uid, up)),
-        );
-        for a in adjacent {
+        for a in near(dev.uid, up) {
             let Some(other) = crate::iface::lookup_uid(a.uid) else {
                 continue;
             };
@@ -490,27 +485,44 @@ pub fn netdev_master_upper_dev_get(dev: DevUid) -> Option<DevUid> {
     master_get(&GRAPH.lock(), dev, false)
 }
 
+/// A copy of one list of `dev`.
+fn near(dev: DevUid, upper: bool) -> Vec<Adjacent> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || GRAPH.lock(),
+        |graph| list(graph, dev, upper).len(),
+        |graph, near| near.extend(list(graph, dev, upper).iter()),
+    )
+}
+
+/// `f` on what [`walk`] reaches from `dev`, with no lock held.
+fn walk_all(dev: DevUid, upper: bool, f: &mut dyn FnMut(DevUid) -> i32) -> i32 {
+    let mut reached = TcbChunks::new();
+    walk(&GRAPH.lock(), dev, upper, false, &mut |d| {
+        reached.push(d);
+        0
+    });
+    reached
+        .into_iter()
+        .map(f)
+        .find(|ret| *ret != 0)
+        .unwrap_or(0)
+}
+
 /// The immediate upper devices of `dev` in list order (master first):
 /// `netdev_for_each_upper_dev_rcu`.
 pub fn netdev_upper_devs(dev: DevUid) -> Vec<DevUid> {
-    list(&GRAPH.lock(), dev, true)
-        .iter()
-        .map(|a| a.uid)
-        .collect()
+    near(dev, true).iter().map(|a| a.uid).collect()
 }
 
 /// The immediate lower devices of `dev` in list order:
 /// `netdev_for_each_lower_dev`.
 pub fn netdev_lower_devs(dev: DevUid) -> Vec<DevUid> {
-    list(&GRAPH.lock(), dev, false)
-        .iter()
-        .map(|a| a.uid)
-        .collect()
+    near(dev, false).iter().map(|a| a.uid).collect()
 }
 
 /// `dev`'s upper list as Linux keeps it (neighbour, master, `ref_nr`).
 pub fn netdev_upper_adjacent(dev: DevUid) -> Vec<Adjacent> {
-    list(&GRAPH.lock(), dev, true).to_vec()
+    near(dev, true)
 }
 
 /// Linux `netdev_walk_all_upper_dev_rcu`: `f` on every device above `dev`
@@ -518,15 +530,13 @@ pub fn netdev_upper_adjacent(dev: DevUid) -> Vec<Adjacent> {
 /// devices); a non-zero return stops the walk and is returned. `f` runs
 /// with no lock held, over the lists as they were when the walk began.
 pub fn netdev_walk_all_upper_dev(dev: DevUid, f: &mut dyn FnMut(DevUid) -> i32) -> i32 {
-    let g = GRAPH.lock().clone();
-    walk(&g, dev, true, false, f)
+    walk_all(dev, true, f)
 }
 
 /// Linux `netdev_walk_all_lower_dev`: as [`netdev_walk_all_upper_dev`]
 /// downwards.
 pub fn netdev_walk_all_lower_dev(dev: DevUid, f: &mut dyn FnMut(DevUid) -> i32) -> i32 {
-    let g = GRAPH.lock().clone();
-    walk(&g, dev, false, false, f)
+    walk_all(dev, false, f)
 }
 
 /// `dev->upper_level` / `dev->lower_level`.

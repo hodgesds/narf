@@ -65,7 +65,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, lock_with_spare_in, snapshot_pre_reserved, IrqSafeSpinLock};
 use zeroize::Zeroizing;
 
 use super::addr::{Endpoint, IpAddr};
@@ -246,10 +246,13 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// `wg_vm_notification`: this machine may be a copy of one that sends on the same
 /// sessions with the same counters. Every peer gets a new session first.
 pub fn expire_all_sessions() {
-    let devices = DEVICES.lock().clone();
+    let devices = snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |devices| devices.len(),
+        |devices, listed| listed.extend(devices.iter().cloned()),
+    );
     for device in &devices {
-        let peers = device.cfg.lock().peers.clone();
-        for peer in &peers {
+        for peer in &device.peers() {
             device.expire_peer(peer);
         }
     }
@@ -486,7 +489,7 @@ fn create(
         dead: AtomicBool::new(false),
         update_gen: AtomicU32::new(1),
     });
-    DEVICES.lock().push(dev);
+    lock_with_spare(|| DEVICES.lock(), 1).push(dev);
     DEVICE_COUNT.fetch_add(1, Ordering::AcqRel);
     crate::iface::set_ndo_open_stop(&name, wg_open_stop);
     // A software tunnel has carrier whenever it is up.
@@ -1701,7 +1704,7 @@ impl WgDevice {
         dev.cookie_checker
             .lock()
             .precompute_device_keys(new.has_identity().then(|| new.public()));
-        let peers = dev.cfg.lock().peers.clone();
+        let peers = dev.peers();
         for p in &peers {
             p.state.lock().handshake.precompute_static_static(&new);
             dev.expire_peer(p);
@@ -1756,7 +1759,7 @@ impl WgDevice {
         preshared_key: Option<&[u8; 32]>,
     ) -> Result<Arc<Peer>, i32> {
         let identity = dev.identity();
-        let mut cfg = dev.cfg.lock();
+        let mut cfg = lock_with_spare_in(|| dev.cfg.lock(), |cfg| &mut cfg.peers, 1);
         if cfg.peers.len() >= MAX_PEERS_PER_DEVICE {
             return Err(E2BIG);
         }
@@ -1828,7 +1831,7 @@ impl WgDevice {
 
     /// Every peer, in creation order.
     pub fn peers(&self) -> Vec<Arc<Peer>> {
-        narf_lib::sync::snapshot_pre_reserved(
+        snapshot_pre_reserved(
             || self.cfg.lock(),
             |cfg| cfg.peers.len(),
             |cfg, peers| peers.extend(cfg.peers.iter().cloned()),

@@ -49,8 +49,8 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_arena::{TcbDeque, TcbString};
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::tcb_map::TcbMap;
 use alloc::string::String;
@@ -172,7 +172,7 @@ struct IfaceArpCache {
     entries: TcbMap<[u8; 4], ArpEntry>,
 }
 
-static CACHES: IrqSafeSpinLock<TcbVec<IfaceArpCache>> = IrqSafeSpinLock::new(TcbVec::new());
+static CACHES: IrqSafeSpinLock<TcbChunks<IfaceArpCache>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 // ── Internal helpers ───────────────────────────────────────────────────
 
@@ -211,7 +211,7 @@ fn maybe_evict(cache: &mut TcbMap<[u8; 4], ArpEntry>) {
 }
 
 fn get_or_create_cache<'g>(
-    g: &'g mut TcbVec<IfaceArpCache>,
+    g: &'g mut TcbChunks<IfaceArpCache>,
     iface_name: &str,
 ) -> &'g mut TcbMap<[u8; 4], ArpEntry> {
     if let Some(pos) = g.iter().position(|c| c.name == iface_name) {
@@ -794,8 +794,9 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
     pub(crate) fn remove_where(
         &mut self,
         gone: impl Fn(&NeighKey<A>) -> bool,
-    ) -> Vec<NeighQueue<T>> {
-        let keys: Vec<NeighKey<A>> = self.queues.keys().filter(|k| gone(k)).cloned().collect();
+    ) -> TcbChunks<NeighQueue<T>> {
+        let keys: TcbChunks<NeighKey<A>> =
+            self.queues.keys().filter(|k| gone(k)).cloned().collect();
         keys.iter().filter_map(|k| self.remove(k)).collect()
     }
 

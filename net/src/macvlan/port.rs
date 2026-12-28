@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_map::TcbSet;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -84,7 +85,7 @@ pub(super) struct PortState {
     /// queue wants.
     pub(super) bc_queue_len_used: u32,
     /// `vlan_source_hash`: the source devices that take a sender's frames.
-    pub(super) sources: TcbMap<Mac, TcbVec<u64>>,
+    pub(super) sources: TcbMap<Mac, TcbSet<u64>>,
 }
 
 impl PortState {

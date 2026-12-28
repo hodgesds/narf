@@ -30,6 +30,7 @@ extern crate alloc;
 #[cfg(any(test, feature = "kernel-test"))]
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbSet;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
@@ -42,19 +43,14 @@ const ENOENT: i32 = 2;
 const EBUSY: i32 = 16;
 
 /// The devices whose mode is still to be passed on, each once.
-static PENDING: IrqSafeSpinLock<TcbVec<DevUid>> = IrqSafeSpinLock::new(TcbVec::new());
+static PENDING: IrqSafeSpinLock<TcbSet<DevUid>> = IrqSafeSpinLock::new(TcbSet::new());
 static WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(work_fn), false);
 
 /// Pass the receive mode of device `uid` on to its lower devices from a
 /// work, `delay` jiffies from now or when an earlier one runs. Callable from
 /// anywhere.
 pub(crate) fn defer(uid: DevUid, delay: u64) {
-    {
-        let mut pending = PENDING.lock();
-        if !pending.contains(&uid) {
-            pending.push(uid);
-        }
-    }
+    PENDING.lock().insert(uid);
     schedule(delay);
 }
 
@@ -147,10 +143,7 @@ fn run() -> bool {
         // that put it here and has not committed yet.
         if iface::netif_rx_mode_sync(uid) == Err(EBUSY) {
             done = false;
-            let mut again = PENDING.lock();
-            if !again.contains(&uid) {
-                again.push(uid);
-            }
+            PENDING.lock().insert(uid);
         }
     }
     done

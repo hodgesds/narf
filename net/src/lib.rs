@@ -900,7 +900,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
         {
             return Ok(Err(ControlRegisterError::NotControl));
         }
-        let mut entries = self.registry.inner.lock();
+        let mut entries = narf_lib::sync::lock_with_spare(|| self.registry.inner.lock(), 1);
         if let Some(parent) = self.parent {
             let valid = entries
                 .iter()
@@ -989,7 +989,7 @@ impl Registry {
         authority.check_live()?;
         let name = String::from(iface.name());
         let control_namespace = iface.control_namespace();
-        let mut q = self.inner.lock();
+        let mut q = narf_lib::sync::lock_with_spare(|| self.inner.lock(), 1);
         if q.iter().any(|e| e.name == name) {
             return Err(RegisterError::DuplicateName);
         }

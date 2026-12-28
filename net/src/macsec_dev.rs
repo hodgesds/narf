@@ -629,7 +629,7 @@ fn newlink_locked(
             ..RxMode::default()
         }),
     });
-    TOKENS.lock().push((token, uid));
+    narf_lib::sync::lock_with_spare(|| TOKENS.lock(), 1).push((token, uid));
 
     // "If h/w offloading is available, propagate to the device".
     if dev.is_offloaded() {
@@ -649,7 +649,7 @@ fn newlink_locked(
         unregister_locked(&dev);
         return Err(e);
     }
-    DEVS.lock().push(dev.clone());
+    narf_lib::sync::lock_with_spare(|| DEVS.lock(), 1).push(dev.clone());
     netdev_update_features(&dev);
     crate::iface::set_ndo_open_stop(&name, macsec_open_stop);
     crate::iface::set_device_control(&name, Arc::new(MacsecControl { dev: dev.clone() }));

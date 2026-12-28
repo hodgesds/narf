@@ -396,7 +396,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::{iface, netlink_route};
 
@@ -586,7 +586,7 @@ pub fn tun_set_iff(
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     iface::set_link_metadata(&name, true, None, None);
     {
-        let mut g = DEVS.lock();
+        let mut g = lock_with_spare(|| DEVS.lock(), 1);
         g.push(TunDev {
             id,
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),

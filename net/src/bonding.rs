@@ -68,7 +68,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_scheduler::workqueue::{DelayedWork, Workqueue};
 
 use crate::iface::{self, DevUid, LinkDuplex, NetIfaceSnapshot};
@@ -587,7 +587,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         mcast_work: monitor::mcast_work(),
     });
     {
-        let mut g = BONDS.lock();
+        let mut g = lock_with_spare(|| BONDS.lock(), 1);
         g.push(bond.clone());
         NR_BONDS.store(g.len(), Ordering::Release);
     }

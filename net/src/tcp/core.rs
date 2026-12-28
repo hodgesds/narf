@@ -53,7 +53,9 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
-use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{
+    lock_with_spare_in, with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard,
+};
 use narf_memory::SockMemcg;
 
 use crate::iface;
@@ -1764,7 +1766,12 @@ fn listen_index_insert(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
 ) {
     let key = (net_ns_id, u32::from_be_bytes(local), local_port);
-    let mut g = LISTEN_INDEX.lock();
+    // As many as there are sockets may listen on a port with SO_REUSEPORT.
+    let mut g = lock_with_spare_in(
+        || LISTEN_INDEX.lock(),
+        |g| g.get_or_insert_with(TcbMap::new).entry(key).or_default(),
+        1,
+    );
     g.get_or_insert_with(TcbMap::new)
         .entry(key)
         .or_default()

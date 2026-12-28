@@ -37,8 +37,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_arena::{TcbArc, TcbString};
+use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
@@ -202,7 +203,7 @@ struct Bridge {
     mcast_querier: u8,
     vlan_filtering: u8,
     vlan_default_pvid: u16,
-    ports: TcbVec<Port>,
+    ports: TcbChunks<Port>,
     /// `br->fdb_hash_tbl`: MAC to port. Shared with the per-frame copies of this
     /// structure.
     fdb: TcbArc<Fdb<DevUid>>,
@@ -243,7 +244,7 @@ impl Bridge {
             mcast_querier: 0,
             vlan_filtering: 0,
             vlan_default_pvid: 1,
-            ports: TcbVec::new(),
+            ports: TcbChunks::new(),
             fdb: TcbArc::new(Fdb::new()),
             fdb_max_learned: 0,
             mdb: TcbArc::new(Mdb::new()),
@@ -619,7 +620,7 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
         };
     });
     {
-        let mut g = BRIDGES.lock();
+        let mut g = lock_with_spare(|| BRIDGES.lock(), 1);
         // `br_dev_newlink`: only IFLA_ADDRESS goes into the identifier.
         g.push(Bridge::new(id, &name, req.address.unwrap_or_default()));
         NR_BRIDGES.store(g.len(), Ordering::Release);
@@ -1442,7 +1443,7 @@ mod kernel_smoke {
                 (dummy.newlink)(&req, None).map_err(|_| "no dummy")?;
             }
             let numbers = || -> Vec<(String, u16)> {
-                let ports = bridge_by_name(NAME).map_or_else(TcbVec::new, |bridge| bridge.ports);
+                let ports = bridge_by_name(NAME).map_or_else(TcbChunks::new, |bridge| bridge.ports);
                 ports
                     .into_iter()
                     .map(|p| (String::from(p.name.as_str()), p.port_no))

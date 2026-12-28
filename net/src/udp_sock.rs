@@ -27,13 +27,13 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbQueue;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface;
 use crate::local_ports::LocalPorts;
@@ -286,9 +286,9 @@ pub struct UdpSocket {
     pub local: SocketAddrV4,
     /// `Some` = connected mode; RX filters to this peer.
     pub peer: IrqSafeSpinLock<Option<SocketAddrV4>>,
-    pub rx_queue: IrqSafeSpinLock<VecDeque<UdpDatagram>>,
+    pub rx_queue: IrqSafeSpinLock<TcbQueue<UdpDatagram>>,
     /// ICMP error queue (SO_ERROR).
-    pub err_queue: IrqSafeSpinLock<VecDeque<SockError>>,
+    pub err_queue: IrqSafeSpinLock<TcbQueue<SockError>>,
     pub options: IrqSafeSpinLock<UdpOptions>,
     /// `inet->inet_id`: the IP ID counter a connected socket's datagrams
     /// take (`ip_select_ident_segs`), seeded randomly by `udp_connect`.
@@ -304,8 +304,8 @@ impl UdpSocket {
             net_ns_id,
             local,
             peer: IrqSafeSpinLock::new(None),
-            rx_queue: IrqSafeSpinLock::new(VecDeque::new()),
-            err_queue: IrqSafeSpinLock::new(VecDeque::new()),
+            rx_queue: IrqSafeSpinLock::new(TcbQueue::new()),
+            err_queue: IrqSafeSpinLock::new(TcbQueue::new()),
             options: IrqSafeSpinLock::new(options),
             inet_id: AtomicU16::new(0),
             sk_rxhash: AtomicU32::new(0),
@@ -558,10 +558,8 @@ pub fn udp_bind_in(
     };
     let bound = SocketAddrV4::new(local.ip, port);
     let sock = Arc::new(UdpSocket::new(net_ns_id, bound, options));
-    PORTS[port_shard(port)]
-        .entries
-        .lock()
-        .push((port, sock.clone()));
+    let shard = &PORTS[port_shard(port)];
+    lock_with_spare(|| shard.entries.lock(), 1).push((port, sock.clone()));
     Ok(sock)
 }
 

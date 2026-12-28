@@ -341,8 +341,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbSet;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
@@ -406,7 +407,7 @@ struct VxlanDev {
     local6: Option<[u8; 16]>,
     remote6: Option<[u8; 16]>,
     vnifilter: bool,
-    vni_list: TcbVec<u32>,
+    vni_list: TcbSet<u32>,
     gbp: bool,
     label: u32,
 }
@@ -600,7 +601,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     iface::set_link_metadata(&name, true, None, None);
     {
-        let mut g = DEVS.lock();
+        let mut g = lock_with_spare(|| DEVS.lock(), 1);
         g.push(VxlanDev {
             id,
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
@@ -943,9 +944,7 @@ pub fn vxlan_fdb_dump(name: &str) -> Vec<([u8; 6], [u8; 4], bool)> {
 pub fn vxlan_vni_add(name: &str, vni: u32) -> Result<(), i32> {
     let mut g = DEVS.lock();
     let dev = g.iter_mut().find(|d| d.name == name).ok_or(ENODEV)?;
-    if !dev.vni_list.contains(&vni) {
-        dev.vni_list.push(vni);
-    }
+    dev.vni_list.insert(vni);
     Ok(())
 }
 

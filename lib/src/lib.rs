@@ -12,6 +12,8 @@
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
+#![feature(allocator_api)]
+#![feature(btreemap_alloc)]
 #![feature(generic_const_exprs)]
 #![feature(negative_impls)]
 #![feature(coerce_unsized)]

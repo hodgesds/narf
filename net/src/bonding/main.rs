@@ -22,6 +22,8 @@ use super::{
     BOND_MODE_TLB, BOND_PRI_RESELECT_BETTER, BOND_PRI_RESELECT_FAILURE, EADDRNOTAVAIL, EBUSY,
     EINVAL, ENODEV, EOPNOTSUPP, EPERM, NET_ADDR_RANDOM, NET_ADDR_STOLEN, SLAVES,
 };
+use narf_lib::sync::lock_with_spare_in;
+
 use crate::iface::{self, DevUid, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops;
@@ -923,7 +925,7 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot, vids: Vec<(u16, u16)>) {
     let dev = iface::lookup_uid(slave.uid);
     let up = dev.as_ref().is_some_and(slave_dev_is_up);
     let bond_mac = bond.dev().map(|d| d.mac).unwrap_or_default();
-    let mut guard = bond.state.lock();
+    let mut guard = lock_with_spare_in(|| bond.state.lock(), |s| &mut s.slaves, 1);
     let s = &mut *guard;
     let mut new = Slave {
         uid: slave.uid,

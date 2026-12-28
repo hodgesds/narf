@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::walk::by_ifindex_from;
 use crate::netlink_generic::{
@@ -578,7 +578,7 @@ static NEXT_NAPI_ID: AtomicU32 = AtomicU32::new(MIN_NAPI_ID);
 /// `napi_id` (from `MIN_NAPI_ID`, never reused while the counter lasts).
 /// Instances list newest first, as `netdev->napi_list` without an index.
 pub fn napi_add(ifname: &str) -> u32 {
-    let mut napis = NAPIS.lock();
+    let mut napis = lock_with_spare(|| NAPIS.lock(), 1);
     // With the lock held: the ids go down in the list.
     let id = NEXT_NAPI_ID.fetch_add(1, Ordering::Relaxed);
     napis.insert(
@@ -621,7 +621,7 @@ static QUEUE_NAPI: IrqSafeSpinLock<TcbVec<(String, u32, u32, u32)>> =
 
 /// `netif_queue_set_napi(dev, queue_index, type, napi)`; `None` clears it.
 pub fn netif_queue_set_napi(ifname: &str, queue: u32, qtype: u32, napi_id: Option<u32>) {
-    let mut g = QUEUE_NAPI.lock();
+    let mut g = lock_with_spare(|| QUEUE_NAPI.lock(), 1);
     g.retain(|q| !(q.0 == ifname && q.1 == qtype && q.2 == queue));
     if let Some(id) = napi_id {
         g.push((String::from(ifname), qtype, queue, id));
