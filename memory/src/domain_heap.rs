@@ -105,7 +105,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_arch = "aarch64")]
 use narf_arch::aarch64::mte;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::leaf_lock::LeafLock;
 
 /// PML4 (x86_64) / L0 (aarch64) slot holding the per-domain heap. Above the
 /// poke window (277).
@@ -419,8 +420,8 @@ pub fn refusal_count(reason: AllocRefusal) -> u64 {
 }
 
 /// Each domain's bitmaps, `None` until it first allocates.
-static POOLS: IrqSafeSpinLock<[Option<DomainPool>; NUM_DOMAINS]> =
-    IrqSafeSpinLock::new([const { None }; NUM_DOMAINS]);
+static POOLS: LeafLock<[Option<DomainPool>; NUM_DOMAINS]> =
+    LeafLock::new([const { None }; NUM_DOMAINS]);
 
 /// End of the region (one past the last window). A constant, so the
 /// range checks below cannot overflow at runtime.
@@ -950,6 +951,10 @@ fn grow(domain: u8, protection: Protection, pages: core::ops::Range<usize>) -> b
                     for _ in 0..CLAIM_WAIT_SPINS {
                         core::hint::spin_loop();
                     }
+                    // The claimer may be waiting for this CPU to
+                    // flush its TLB before it can go on, and with
+                    // interrupts masked nothing else answers it.
+                    narf_lib::sync::service_masked_spin();
                     continue;
                 }
             }
@@ -1024,6 +1029,10 @@ fn take_mapped(domain: u8, from: usize, end: usize) -> Option<core::ops::Range<u
 /// blocks stay claimed until the pages are gone, so nothing else can be using
 /// or mapping them. Only what is mapped is unmapped, so a growth refused before
 /// it took a page costs no TLB shootdown. Page tables stay for reuse.
+///
+/// So do the pages when the caller is an interrupt or holds a spinlock: the
+/// unmap waits for every CPU, and one of them may be waiting for that lock.
+/// They keep the domain's key and serve its next allocation of these blocks.
 fn release(domain: u8, start: usize, need: usize) {
     // Fail closed on any range that is not exactly inside the
     // window: leak the blocks rather than clear another
@@ -1037,7 +1046,9 @@ fn release(domain: u8, start: usize, need: usize) {
     let first = start.div_ceil(BLOCKS_PER_PAGE);
     let end = end_block / BLOCKS_PER_PAGE;
     let root = crate::bpf_text::kernel_root_for_mapping();
-    if let (Some(root), true) = (root, end >= first.saturating_add(LARGE_PAGES)) {
+    let unmap =
+        end >= first.saturating_add(LARGE_PAGES) && !crate::context::inline_reclaim_unsafe();
+    if let (Some(root), true) = (root, unmap) {
         let mut next = first;
         while let Some(run) = take_mapped(domain, next, end) {
             let Some(base) = window_base_checked(domain).and_then(|b| {
@@ -2142,4 +2153,45 @@ fn smoke_domain_heap_invalid_frees_are_refused() -> TestResult {
 kernel_test_in!(
     "memory/domain_heap",
     smoke_domain_heap_invalid_frees_are_refused
+);
+
+/// A large free under a spinlock gives the blocks back and leaves the pages
+/// mapped: the unmap waits for every CPU, one of which may wait for that
+/// lock. The next allocation of the blocks uses the same pages.
+fn smoke_domain_heap_large_free_under_a_spinlock_keeps_the_pages() -> TestResult {
+    let d = DomainId::SCRATCH;
+    let layout = Layout::from_size_align(2 * LARGE_PAGES * PAGE as usize, 64).unwrap();
+    let blocks = blocks_in_use(d);
+    let Some(p) = alloc(layout, d) else {
+        return TestResult::Fail("domain_heap::alloc failed");
+    };
+    let mapped = mapped_bytes(d);
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    {
+        let _held = lock.lock();
+        // SAFETY: matched pair, freed once.
+        unsafe { free(p, layout) };
+    }
+    let kept = mapped_bytes(d) == mapped;
+    let released = blocks_in_use(d) == blocks;
+    let again = alloc(layout, d);
+    let reused = mapped_bytes(d) == mapped;
+    if let Some(again) = again {
+        // SAFETY: matched pair, freed once.
+        unsafe { free(again, layout) };
+    }
+    if !released {
+        return TestResult::Fail("the blocks were not given back");
+    }
+    if !kept {
+        return TestResult::Fail("pages were unmapped with a spinlock held");
+    }
+    if again.is_none() || !reused {
+        return TestResult::Fail("the kept pages did not serve the next allocation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/domain_heap",
+    smoke_domain_heap_large_free_under_a_spinlock_keeps_the_pages
 );

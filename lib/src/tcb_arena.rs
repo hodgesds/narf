@@ -66,7 +66,8 @@ static DEALLOC_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// is FRAME boot context (shared heap, never a registering
 /// domain, because no domain scope exists before the MMU
 /// handoff install), and post-install it happens only when the
-/// provider refuses (out of pages / keying failure). Either way
+/// provider refuses (out of pages / keying failure), and then the
+/// buffer comes from the shared heap too. Either way
 /// it is counted here, flagged in its owner, and migrates into
 /// the arena on first growth or explicit
 /// [`TcbVec::migrate_to_arena`]; `fallback_live` reaching the
@@ -132,8 +133,11 @@ fn alloc(layout: Layout) -> (*mut u8, bool) {
         // registration the old `Vec` would have served. The
         // buffer is flagged non-arena and migrates on growth.
     }
+    // The shared heap, as `FALLBACK_TOTAL` promises: the plain
+    // global allocator would serve this from the slab of whatever
+    // domain is current, whose key every other reader faults on.
     // SAFETY: layout contract forwarded; size is non-zero.
-    let ptr = unsafe { alloc::alloc::alloc(layout) };
+    let ptr = crate::sync::with_shared_alloc(|| unsafe { alloc::alloc::alloc(layout) });
     if !ptr.is_null() {
         FALLBACK_TOTAL.fetch_add(1, Ordering::Relaxed);
         FALLBACK_LIVE.fetch_add(1, Ordering::Relaxed);
