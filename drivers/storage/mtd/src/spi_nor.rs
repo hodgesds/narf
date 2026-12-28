@@ -46,8 +46,8 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::spi_mem::{SpiMem, SpiMemOp};
 use crate::{otp_op, EccReport, MtdError, MtdGeometry, MtdInfo, MtdOps, OtpInfo, OTP_INFO_SIZE};
@@ -465,54 +465,6 @@ pub struct NorSetup {
     pub addr_nbytes: u8,
 }
 
-/// Spin lock around the [`SpiMem`] (`nor->lock`). A spin lock with
-/// interrupts left on, since erases poll for up to tens of seconds.
-struct MemLock {
-    busy: AtomicBool,
-    mem: UnsafeCell<Box<dyn SpiMem>>,
-}
-
-// SAFETY: `mem` is only reached through `MemGuard`, which `busy`
-// makes exclusive, and `Box<dyn SpiMem>` is `Send`.
-unsafe impl Sync for MemLock {}
-
-struct MemGuard<'a>(&'a MemLock);
-
-impl MemLock {
-    fn lock(&self) -> MemGuard<'_> {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        MemGuard(self)
-    }
-}
-
-impl MemGuard<'_> {
-    fn mem(&mut self) -> &mut dyn SpiMem {
-        // SAFETY: the guard holds `busy`, so no other reference to
-        // `mem` exists while it lives.
-        unsafe { &mut **self.0.mem.get() }
-    }
-}
-
-impl Drop for MemGuard<'_> {
-    fn drop(&mut self) {
-        self.0.busy.store(false, Ordering::Release);
-    }
-}
-
-impl core::fmt::Debug for MemLock {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("MemLock")
-            .field("busy", &self.busy.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
-    }
-}
-
 /// Run one operation, splitting nothing: `spi_nor_spimem_exec_op()`
 /// for register operations.
 fn exec(mem: &mut dyn SpiMem, mut op: SpiMemOp<'_>) -> Result<(), MtdError> {
@@ -581,17 +533,19 @@ fn read_sr(mem: &mut dyn SpiMem) -> Result<u8, MtdError> {
 /// `spi_nor_wait_till_ready_with_timeout()`: poll WIP.
 fn wait_till_ready(mem: &mut dyn SpiMem, timeout_us: u64) -> Result<(), MtdError> {
     let deadline = narf_time::Deadline::after_us(timeout_us);
-    loop {
-        let timed_out = deadline.expired();
-        if read_sr(mem)? & SR_WIP == 0 {
-            return Ok(());
-        }
-        if timed_out {
-            narf_console::klog!("spi-nor: flash operation timed out");
-            return Err(MtdError::Io);
-        }
-        core::hint::spin_loop();
+    let mut sr = Ok(SR_WIP);
+    let over = narf_scheduler::responsive_spin_until(
+        || {
+            sr = read_sr(mem);
+            !matches!(sr, Ok(sr) if sr & SR_WIP != 0)
+        },
+        deadline,
+    );
+    if !over {
+        narf_console::klog!("spi-nor: flash operation timed out");
+        return Err(MtdError::Io);
     }
+    sr.map(|_| ())
 }
 
 fn write_enable(mem: &mut dyn SpiMem) -> Result<(), MtdError> {
@@ -706,7 +660,8 @@ fn set_4byte_addr_mode(
 /// A scanned SPI NOR flash: the `mtd_info` hooks of `core.c`.
 #[derive(Debug)]
 pub struct SpiNor {
-    mem: MemLock,
+    /// The [`SpiMem`] (`nor->lock`). Erases poll for up to tens of seconds.
+    mem: DeviceLock<Box<dyn SpiMem>>,
     info: &'static FlashInfo,
     id: [u8; SPI_NOR_MAX_ID_LEN],
     params: NorParams,
@@ -788,7 +743,7 @@ impl SpiNor {
             let (addr, len) = Self::otp_pieces(org, ofs, done, total);
             // spi_nor_otp_read_secr(): 8 dummy clocks.
             let n = read_data(
-                g.mem(),
+                g.as_mut(),
                 op::RSECR,
                 self.setup.addr_nbytes,
                 1,
@@ -815,14 +770,14 @@ impl SpiNor {
             return Ok(0);
         }
         let mut g = self.mem.lock();
-        if Self::otp_range_is_locked(g.mem(), org, ofs, total as u64)? {
+        if Self::otp_range_is_locked(g.as_mut(), org, ofs, total as u64)? {
             return Err(MtdError::ReadOnly);
         }
         let mut done = 0;
         while done < total {
             let (addr, len) = Self::otp_pieces(org, ofs, done, total);
             let n = otp_write_secr(
-                g.mem(),
+                g.as_mut(),
                 self.setup.addr_nbytes,
                 addr,
                 &buf[done..done + len],
@@ -865,7 +820,7 @@ impl MtdOps for SpiNor {
         let mut done = 0;
         while done < buf.len() {
             let n = read_data(
-                g.mem(),
+                g.as_mut(),
                 s.read_opcode,
                 s.addr_nbytes,
                 s.read_dummy,
@@ -889,21 +844,21 @@ impl MtdOps for SpiNor {
             let page_offset = addr & (page - 1);
             let page_remain = ((page - page_offset) as usize).min(buf.len() - i);
             let n = g
-                .mem()
+                .as_mut()
                 .max_data_len(header)
                 .ok_or(MtdError::Invalid)?
                 .min(page_remain);
             if n == 0 {
                 return Err(MtdError::Io);
             }
-            write_enable(g.mem())?;
+            write_enable(g.as_mut())?;
             exec(
-                g.mem(),
+                g.as_mut(),
                 SpiMemOp::cmd(s.program_opcode)
                     .with_addr(s.addr_nbytes, addr)
                     .data_out(&buf[i..i + n]),
             )?;
-            wait_till_ready(g.mem(), READY_WAIT_US)?;
+            wait_till_ready(g.as_mut(), READY_WAIT_US)?;
             i += n;
         }
         Ok(())
@@ -918,20 +873,20 @@ impl MtdOps for SpiNor {
         }
         let mut g = self.mem.lock();
         if addr == 0 && len == self.params.size {
-            self.erase_dice(g.mem())?;
+            self.erase_dice(g.as_mut())?;
         } else {
             while len != 0 {
-                write_enable(g.mem())?;
+                write_enable(g.as_mut())?;
                 exec(
-                    g.mem(),
+                    g.as_mut(),
                     SpiMemOp::cmd(self.setup.erase_opcode).with_addr(self.setup.addr_nbytes, addr),
                 )?;
-                wait_till_ready(g.mem(), READY_WAIT_US)?;
+                wait_till_ready(g.as_mut(), READY_WAIT_US)?;
                 addr += es;
                 len -= es;
             }
         }
-        write_disable(g.mem())
+        write_disable(g.as_mut())
     }
 
     fn sync(&self) {
@@ -964,7 +919,7 @@ impl MtdOps for SpiNor {
             out.push(OtpInfo {
                 start: i * org.len,
                 length: org.len,
-                locked: u32::from(otp_is_locked_sr2(g.mem(), i)?),
+                locked: u32::from(otp_is_locked_sr2(g.as_mut(), i)?),
             });
         }
         Ok(out)
@@ -984,7 +939,7 @@ impl MtdOps for SpiNor {
         let regions = Self::otp_regions(org, from, len)?;
         let mut g = self.mem.lock();
         for region in regions {
-            otp_lock_sr2(g.mem(), region)?;
+            otp_lock_sr2(g.as_mut(), region)?;
         }
         Ok(())
     }
@@ -997,11 +952,11 @@ impl MtdOps for SpiNor {
         }
         let regions = Self::otp_regions(org, from, len)?;
         let mut g = self.mem.lock();
-        if Self::otp_range_is_locked(g.mem(), org, from, len)? {
+        if Self::otp_range_is_locked(g.as_mut(), org, from, len)? {
             return Err(MtdError::ReadOnly);
         }
         for region in regions {
-            otp_erase_secr(g.mem(), self.setup.addr_nbytes, org.region_start(region))?;
+            otp_erase_secr(g.as_mut(), self.setup.addr_nbytes, org.region_start(region))?;
         }
         Ok(())
     }
@@ -1112,6 +1067,8 @@ pub fn probe(mem: &mut dyn SpiMem) -> Result<NorProbe, MtdError> {
 /// `mem` and build the MTD master called `name`. `NoDevice` when the
 /// ID is unknown and the chip has no SFDP.
 pub fn new_device(name: &str, mut mem: Box<dyn SpiMem>) -> Result<Arc<MtdInfo>, MtdError> {
+    // Every domain reads and writes the flash: its buffers and tables are shared.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let NorProbe {
         id,
         info,
@@ -1134,10 +1091,7 @@ pub fn new_device(name: &str, mut mem: Box<dyn SpiMem>) -> Result<Arc<MtdInfo>, 
         ..MtdGeometry::nor(params.size, setup.erasesize)
     };
     let nor = narf_lib::sync::shared_arc(SpiNor {
-        mem: MemLock {
-            busy: AtomicBool::new(false),
-            mem: UnsafeCell::new(mem),
-        },
+        mem: DeviceLock::new(mem),
         info,
         id,
         params,

@@ -47,7 +47,8 @@ use alloc::vec::Vec;
 use narf_block::registry::{
     register_block_device, unregister_block_device, BlockCaps, BlockDeviceSync, BlockIoError,
 };
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::{MtdError, MtdInfo, MtdType, MTD_NO_ERASE, MTD_WRITEABLE};
 
@@ -73,7 +74,7 @@ struct Cache {
 /// One `mtdblk_dev`.
 pub struct MtdBlock {
     mtd: Arc<MtdInfo>,
-    cache: IrqSafeSpinLock<Cache>,
+    cache: DeviceLock<Cache>,
 }
 
 impl core::fmt::Debug for MtdBlock {
@@ -124,7 +125,7 @@ impl MtdBlock {
         };
         Self {
             mtd,
-            cache: IrqSafeSpinLock::new(Cache {
+            cache: DeviceLock::new(Cache {
                 sect_size,
                 data: Vec::new(),
                 offset: 0,

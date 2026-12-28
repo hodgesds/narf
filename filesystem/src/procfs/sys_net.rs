@@ -33,19 +33,8 @@
 //! | `conf/{all,<dev>}/route_localnet` | ditto                                |
 //! | `conf/{all,<dev>}/log_martians` | `net::ip_local::handle_martian`        |
 //! | `conf/<dev>/ignore_routes_with_linkdown` | `net::route` lookups         |
-//! | `ipv6/conf/<dev>/accept_ra`    | `net::ipv6_stack` RA processing        |
-//! | `ipv6/conf/<dev>/autoconf`     | ditto, SLAAC on a PIO                  |
-//! | `ipv6/conf/<dev>/use_tempaddr` | ditto, RFC 8981 temporary addresses    |
-//! | `ipv6/conf/<dev>/max_addresses` | ditto, how many addresses it may add  |
-//! | `ipv6/conf/<dev>/accept_redirects` | `net::ipv6::ndp::on_redirect`      |
-//! | `ipv6/conf/{all,<dev>}/accept_dad` | `net::ipv6::addrs`: DAD off where both are below 1 (2 is as 1) |
-//! | `ipv6/conf/<dev>/dad_transmits` | ditto, how many probes DAD sends      |
-//! | `ipv6/conf/{all,<dev>}/keep_addr_on_down` | ditto, when a device is set down |
-//! | `ipv6/conf/<dev>/ignore_routes_with_linkdown` | `net::ipv6::route` lookups |
-//!
-//! `ipv6/conf/*/{disable_ipv6, addr_gen_mode, hop_limit, mtu}` are stored
-//! with Linux's bounds and read by nothing yet (`conf/all/disable_ipv6`
-//! reaches every device's value, as `addrconf_disable_ipv6` does).
+//! | `ipv6/conf/{all,default,<dev>}/*` | `net::ipv6`, a value for each network namespace |
+//! | `net/core/devconf_inherit_init_net` | what `ipv6/conf` of a new namespace starts with |
 //! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
 //! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
@@ -72,6 +61,9 @@
 //! | `tcp_syn_retries`, `tcp_synack_retries`, `tcp_syn_linear_timeouts` | ditto |
 //! | `tcp_thin_linear_timeouts`, `tcp_mtu_probing` | ditto                   |
 //! | `tcp_rto_min_us`, `tcp_rto_max_ms` | a new connection's RTO bounds      |
+//! | `tcp_syncookies`, `tcp_abort_on_overflow` | `net::tcp::core` passive open |
+//! | `tcp_invalid_ratelimit`        | `net::tcp::core` segment checks        |
+//! | `tcp_challenge_ack_limit`      | ditto                                  |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
 //! | `net/core/optmem_max`          | option memory of a userspace socket    |
 //! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`, a value   |
@@ -83,9 +75,6 @@
 //!
 //! - `tcp_congestion_control` / `tcp_cong_alg_name()` — no caller outside
 //!   tests; the TCP stack does not select its algorithm from this.
-//! - `ipv6/conf/all/forwarding` / `ipv6_forwarding()` — stored in
-//!   `narf_lib::sysctl::ipv6` with the per-device keys (#2034); the
-//!   forwarding datapath that reads it is the remaining lane.
 //! - `net/netfilter/nf_conntrack_buckets` — connection tracking has a tree
 //!   where Linux has a hash table.
 //! - everything else registered below.
@@ -109,6 +98,8 @@
 //! - `net/ipv6/addrconf.c`        — `addrconf_sysctl` / `ipv6_defaults`
 
 extern crate alloc;
+
+mod conf6;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -168,7 +159,11 @@ static TCP_KEEPALIVE_PROBES: AtomicU32 = AtomicU32::new(9);
 static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
 // Consulted by the passive open in `narf-net` (per-listener SYN-RECEIVED
 // bound), so it lives in `narf_lib::sysctl` like the knobs above.
+pub use narf_lib::sysctl::ipv4::TCP_ABORT_ON_OVERFLOW;
+pub use narf_lib::sysctl::ipv4::TCP_CHALLENGE_ACK_LIMIT;
+pub use narf_lib::sysctl::ipv4::TCP_INVALID_RATELIMIT;
 pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
+pub use narf_lib::sysctl::ipv4::TCP_SYNCOOKIES;
 // Consulted by the TCP timers in `narf-net` (`net::tcp::recovery`).
 pub use narf_lib::sysctl::ipv4::{
     TCP_DSACK, TCP_EARLY_RETRANS, TCP_FRTO, TCP_MAX_REORDERING, TCP_MTU_PROBING,
@@ -227,24 +222,8 @@ static TCP_ALLOWED_CONG: IrqSafeSpinLock<[u8; 32]> =
 // ── net.ipv6 atomics ────────────────────────────────────────────────────
 
 static IPV6_BINDV6ONLY: AtomicU32 = AtomicU32::new(0);
-// `conf.{all,default,<dev>}.{accept_ra, autoconf, use_tempaddr,
-// disable_ipv6, addr_gen_mode, hop_limit, mtu, forwarding,
-// accept_redirects, max_addresses}` live in
-// `narf_lib::sysctl::ipv6`, where the IPv6 stack reads them.
-
-fn read_i32(v: i32) -> String {
-    format!("{v}\n")
-}
-
-/// A write to an IPv6 conf key, within the key's `proc_handler` bounds.
-fn parse_ipv6_conf(key: narf_lib::sysctl::ipv6::Key, s: &str) -> Result<i32, FsError> {
-    let v = s.trim().parse::<i32>().map_err(|_| FsError::InvalidData)?;
-    let (min, max) = key.bounds();
-    if !(min..=max).contains(&v) {
-        return Err(FsError::InvalidData);
-    }
-    Ok(v)
-}
+// `conf.{all,default,<dev>}.*` live in `narf_lib::sysctl::ipv6`, where the IPv6
+// stack reads them; [`conf6`] has their files.
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -536,7 +515,7 @@ fn device_names() -> Option<DeviceNames> {
     *DEVICE_NAMES.lock()
 }
 
-fn device_net(key: &str) -> Option<u64> {
+pub(super) fn device_net(key: &str) -> Option<u64> {
     (device_names()?.net)(key)
 }
 
@@ -549,7 +528,7 @@ fn callers_net() -> u64 {
 fn has_devices(dir: &[&str]) -> bool {
     matches!(
         dir,
-        ["net", "bonding" | "vlan"] | ["sys", "net", "ipv4" | "ipv6", "conf"]
+        ["net", "bonding" | "vlan" | "dev_snmp6"] | ["sys", "net", "ipv4" | "ipv6", "conf"]
     )
 }
 
@@ -590,7 +569,7 @@ pub(super) fn is_here(path: &[&str]) -> bool {
 }
 
 /// Linux has these settings once for each network namespace. Here all but the
-/// ones of a device (`conf/<device>/`) hold for the machine, and `lo`'s for that
+/// ones of a device (`conf/<device>/`) and those of [`conf6`] hold for the machine, and `lo`'s for that
 /// of every namespace: only the initial namespace changes those, and a device's
 /// are changed from the namespace that the device is in as well. `EPERM`
 /// otherwise, as `proc_sys_call_handler` says.
@@ -645,10 +624,17 @@ pub fn ip_forward() -> bool {
     narf_lib::sysctl::ipv4::ip_forward()
 }
 
+/// `net.ipv6.bindv6only`: what IPV6_V6ONLY of a new IPv6 socket is.
+#[inline]
+pub fn ipv6_bindv6only() -> bool {
+    IPV6_BINDV6ONLY.load(Ordering::Relaxed) != 0
+}
+
 /// True iff IPv6 forwarding is globally enabled.
 #[inline]
 pub fn ipv6_forwarding() -> bool {
-    narf_lib::sysctl::ipv6::all_forwarding()
+    use narf_lib::sysctl::ipv6::{all, Key};
+    all(0, Key::Forwarding) != 0
 }
 
 /// Current default congestion control algorithm name.
@@ -1016,10 +1002,37 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_syncookies",
+        read: || read_atomic(&TCP_SYNCOOKIES),
+        // `proc_dou8vec_minmax` with no extras.
+        write: Some(|s| write_u8_minmax(&TCP_SYNCOOKIES, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
         path: "net/ipv4/tcp_syn_retries",
         read: || read_atomic(&TCP_SYN_RETRIES),
         // `extra1`/`extra2`: 1..=`MAX_TCP_SYNCNT`.
         write: Some(|s| write_u8_minmax(&TCP_SYN_RETRIES, s, 1, 127)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_abort_on_overflow",
+        read: || read_atomic(&TCP_ABORT_ON_OVERFLOW),
+        // `proc_dou8vec_minmax` with no extras.
+        write: Some(|s| write_u8_minmax(&TCP_ABORT_ON_OVERFLOW, s, 0, 255)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_invalid_ratelimit",
+        read: || read_atomic(&TCP_INVALID_RATELIMIT),
+        // `proc_dointvec_ms_jiffies`: milliseconds, none of them negative.
+        write: Some(|s| write_uint_atomic(&TCP_INVALID_RATELIMIT, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv4/tcp_challenge_ack_limit",
+        read: || read_atomic(&TCP_CHALLENGE_ACK_LIMIT),
+        write: Some(|s| write_uint_atomic(&TCP_CHALLENGE_ACK_LIMIT, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1169,100 +1182,27 @@ pub fn register_all() {
 
     // ── net.ipv6 (conf/all/* + global) ──────────────────────────────────
 
-    // conf/all/* and conf/default/*: one entry per key and table.
-    macro_rules! ipv6_conf {
-        ($all:literal, $default:literal, $key:expr) => {
-            register_sysctl(SysctlEntry {
-                path: $all,
-                read: || read_i32(narf_lib::sysctl::ipv6::all($key)),
-                write: Some(|s| {
-                    narf_lib::sysctl::ipv6::set_all($key, parse_ipv6_conf($key, s)?);
-                    Ok(())
-                }),
-                perms: 0o644,
-            });
-            register_sysctl(SysctlEntry {
-                path: $default,
-                read: || read_i32(narf_lib::sysctl::ipv6::default_value($key)),
-                write: Some(|s| {
-                    narf_lib::sysctl::ipv6::set_default($key, parse_ipv6_conf($key, s)?);
-                    Ok(())
-                }),
-                perms: 0o644,
-            });
-        };
-    }
-    use narf_lib::sysctl::ipv6::Key as V6;
-    ipv6_conf!(
-        "net/ipv6/conf/all/accept_ra",
-        "net/ipv6/conf/default/accept_ra",
-        V6::AcceptRa
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/autoconf",
-        "net/ipv6/conf/default/autoconf",
-        V6::Autoconf
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/use_tempaddr",
-        "net/ipv6/conf/default/use_tempaddr",
-        V6::UseTempaddr
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/disable_ipv6",
-        "net/ipv6/conf/default/disable_ipv6",
-        V6::DisableIpv6
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/addr_gen_mode",
-        "net/ipv6/conf/default/addr_gen_mode",
-        V6::AddrGenMode
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/hop_limit",
-        "net/ipv6/conf/default/hop_limit",
-        V6::HopLimit
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/mtu",
-        "net/ipv6/conf/default/mtu",
-        V6::Mtu
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/forwarding",
-        "net/ipv6/conf/default/forwarding",
-        V6::Forwarding
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/accept_redirects",
-        "net/ipv6/conf/default/accept_redirects",
-        V6::AcceptRedirects
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/max_addresses",
-        "net/ipv6/conf/default/max_addresses",
-        V6::MaxAddresses
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/accept_dad",
-        "net/ipv6/conf/default/accept_dad",
-        V6::AcceptDad
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/dad_transmits",
-        "net/ipv6/conf/default/dad_transmits",
-        V6::DadTransmits
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/keep_addr_on_down",
-        "net/ipv6/conf/default/keep_addr_on_down",
-        V6::KeepAddrOnDown
-    );
-    ipv6_conf!(
-        "net/ipv6/conf/all/ignore_routes_with_linkdown",
-        "net/ipv6/conf/default/ignore_routes_with_linkdown",
-        V6::IgnoreRoutesWithLinkdown
-    );
+    conf6::register(None);
+    register_sysctl(SysctlEntry {
+        path: "net/core/devconf_inherit_init_net",
+        read: || read_atomic(&narf_lib::sysctl::core::DEVCONF_INHERIT_INIT_NET),
+        write: Some(|s| {
+            write_u8_minmax(&narf_lib::sysctl::core::DEVCONF_INHERIT_INIT_NET, s, 0, 3)
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv6/idgen_retries",
+        read: || read_atomic(&narf_lib::sysctl::ipv6::IDGEN_RETRIES),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv6::IDGEN_RETRIES, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/ipv6/idgen_delay",
+        read: || read_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY),
+        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY, s)),
+        perms: 0o644,
+    });
     register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",
         read: || read_atomic(&IPV6_BINDV6ONLY),
@@ -1337,17 +1277,17 @@ pub fn register_all() {
 use super::{lookup_registry, ProcNodeSnapshot};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-fn smoke_core_somaxconn_default_128() -> TestResult {
+fn smoke_core_somaxconn_default_4096() -> TestResult {
     register_all();
     let snap = lookup_registry(&["sys", "net", "core", "somaxconn"]);
     match snap {
         Some(ProcNodeSnapshot::File(f)) => {
             let v = f.read();
             let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            if s == "128" {
+            if s == "4096" {
                 TestResult::Pass
             } else {
-                TestResult::Fail("somaxconn default not 128")
+                TestResult::Fail("somaxconn default not 4096")
             }
         }
         _ => TestResult::Fail("somaxconn not found in registry"),
@@ -1355,7 +1295,7 @@ fn smoke_core_somaxconn_default_128() -> TestResult {
 }
 kernel_test_in!(
     "filesystem/procfs/sys_net",
-    smoke_core_somaxconn_default_128
+    smoke_core_somaxconn_default_4096
 );
 
 fn smoke_core_somaxconn_write_roundtrip() -> TestResult {
@@ -1364,7 +1304,7 @@ fn smoke_core_somaxconn_write_roundtrip() -> TestResult {
     let ok = match snap {
         Some(ProcNodeSnapshot::File(f)) => {
             // Reset first.
-            SOMAXCONN.store(128, Ordering::Relaxed);
+            SOMAXCONN.store(4096, Ordering::Relaxed);
             let wr = f.write(b"256\n");
             if wr.is_err() {
                 return TestResult::Fail("write returned error");
@@ -1375,7 +1315,7 @@ fn smoke_core_somaxconn_write_roundtrip() -> TestResult {
         }
         _ => return TestResult::Fail("somaxconn not found"),
     };
-    SOMAXCONN.store(128, Ordering::Relaxed);
+    SOMAXCONN.store(4096, Ordering::Relaxed);
     if ok {
         TestResult::Pass
     } else {
@@ -1654,6 +1594,49 @@ fn smoke_tcp_syn_retries_default_6() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/sys_net", smoke_tcp_syn_retries_default_6);
 
+/// The limits on answers to unacceptable segments have Linux's defaults,
+/// take what Linux takes and reach the net stack.
+fn smoke_tcp_invalid_segment_limits() -> TestResult {
+    use narf_lib::sysctl::ipv4;
+    register_all();
+    ipv4::__reset_for_test();
+    let result = (|| -> Result<(), &'static str> {
+        for (name, default) in [
+            ("tcp_invalid_ratelimit", "500"),
+            ("tcp_challenge_ack_limit", "2147483647"),
+        ] {
+            let Some(ProcNodeSnapshot::File(f)) = lookup_registry(&["sys", "net", "ipv4", name])
+            else {
+                return Err("a limit on answers to segments has no sysctl");
+            };
+            let shows =
+                |want: &str| core::str::from_utf8(&f.read()).is_ok_and(|text| text.trim() == want);
+            if !shows(default) {
+                return Err("a limit on answers to segments has the wrong default");
+            }
+            if f.write(b"-1\n").is_ok() || f.write(b"2147483648\n").is_ok() || !shows(default) {
+                return Err("a limit outside an int was taken");
+            }
+            if f.write(b"0\n").is_err() || !shows("0") || f.write(b"20\n").is_err() {
+                return Err("a limit within an int was refused");
+            }
+        }
+        if ipv4::tcp_invalid_ratelimit_ns() != 20_000_000 {
+            return Err("tcp_invalid_ratelimit is not in milliseconds");
+        }
+        Ok(())
+    })();
+    ipv4::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_net",
+    smoke_tcp_invalid_segment_limits
+);
+
 fn smoke_unix_max_dgram_qlen_rw() -> TestResult {
     register_all();
     let snap = lookup_registry(&["sys", "net", "unix", "max_dgram_qlen"]);
@@ -1825,44 +1808,19 @@ impl super::ProcFile for DevConfFile {
     }
 }
 
-/// One `/proc/sys/net/ipv6/conf/<iface>/<key>` file.
-#[derive(Debug)]
-struct Dev6ConfFile {
-    iface: alloc::string::String,
-    key: narf_lib::sysctl::ipv6::Key,
-}
-
-impl super::ProcFile for Dev6ConfFile {
-    fn read(&self) -> alloc::vec::Vec<u8> {
-        read_i32(narf_lib::sysctl::ipv6::device(&self.iface, self.key)).into_bytes()
-    }
-
-    fn writable(&self) -> bool {
-        true
-    }
-
-    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
-        may_write(Some(&self.iface))?;
-        device_is_there(&self.iface)?;
-        let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-        let v = parse_ipv6_conf(self.key, s)?;
-        narf_lib::sysctl::ipv6::set_device(&self.iface, self.key, v);
-        Ok(buf.len())
-    }
-}
-
 fn dev_conf_path(iface: &str, key: DevKey) -> alloc::string::String {
     let k = key.name();
     alloc::format!("sys/net/ipv4/conf/{iface}/{k}")
 }
 
-/// The interface `iface` came (`present`) or went: `devinet_sysctl_register` and
-/// `addrconf_sysctl_register`, or their `unregister`.
+/// The interface `iface` came (`present`) or went: `devinet_sysctl_register`,
+/// `addrconf_sysctl_register` and `snmp6_register_dev`, or their `unregister`.
 pub fn dev_conf_event(iface: &str, present: bool) {
     if present {
         register_dev_conf(iface);
         return;
     }
+    super::net::dev_snmp6_event(iface, false);
     for family in ["ipv4", "ipv6"] {
         super::unregister_proc(&alloc::format!("sys/net/{family}/conf/{iface}"));
     }
@@ -1876,19 +1834,12 @@ pub fn register_dev_conf(iface: &str) {
     // The interface's driver may register from its own domain.
     let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     narf_lib::sysctl::ipv4::init_device_conf(iface);
-    // `ipv6_add_dev`: the device's IPv6 conf, seeded from conf.default.
-    // Its `mtu` starts at the Ethernet default until the stack sets it.
-    narf_lib::sysctl::ipv6::init_device_conf(iface, 1500);
-    for key in narf_lib::sysctl::ipv6::Key::ALL {
-        let name = key.name();
-        super::register_proc(
-            &alloc::format!("sys/net/ipv6/conf/{iface}/{name}"),
-            alloc::sync::Arc::new(Dev6ConfFile {
-                iface: alloc::string::String::from(iface),
-                key,
-            }),
-        );
-    }
+    // `ipv6_add_dev`: the device's IPv6 conf, seeded from conf.default. Its `mtu`
+    // starts at the Ethernet default until the stack sets it.
+    let net_ns_id = device_net(iface).unwrap_or(0);
+    narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface, 1500);
+    conf6::register(Some(iface));
+    super::net::dev_snmp6_event(iface, true);
     for key in DevKey::ALL {
         super::register_proc(
             &dev_conf_path(iface, key),
@@ -2161,7 +2112,7 @@ fn smoke_ipv6_conf_device_keys_reach_the_stack() -> TestResult {
         _ => None,
     };
     for dev in ["all", "default", DEV] {
-        for key in Key::ALL {
+        for key in Key::all() {
             if file(dev, key).is_none() {
                 ipv6::__reset_for_test();
                 return TestResult::Fail("an ipv6 conf key is not registered");

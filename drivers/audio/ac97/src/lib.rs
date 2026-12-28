@@ -32,7 +32,6 @@ mod card;
 mod codec;
 mod control;
 mod ids;
-mod lock;
 mod mixer;
 #[cfg(feature = "kernel-test")]
 pub mod model;
@@ -51,5 +50,5 @@ pub use codec::{
     conv, delay_us, flag, poll_ms, rate, scap, sleep_ms, BusOps, Codec, Error, Link, Template,
 };
 pub use control::{Control, Db, Info, Shape, Value};
-pub use lock::{DeviceGuard, DeviceLock};
+pub use narf_scheduler::device_lock::DeviceLock;
 pub use tune::{Board, Tune};

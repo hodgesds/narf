@@ -1480,6 +1480,7 @@ fn drive<F: Future>(f: F) -> F::Output {
         // A nested executor round: it runs this CPU's workers (and expires
         // its timers), whose completion `f` is waiting for.
         let _ = crate::poll_one_round_nested();
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }
@@ -1496,26 +1497,30 @@ struct Tracked {
     /// across the await: the scope pins preemption and holds per-CPU
     /// hardware rights, neither of which may span a suspension.
     domain: narf_lib::id::DomainId,
+    /// The windows of shared guards that the work holds across an await.
+    windows: crate::domain_scope::CarriedWindows,
 }
 
 impl Future for Tracked {
     type Output = ();
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         // Enumerated ABI crossing, per poll (see process_one).
         narf_lib::boundary::record_abi_crossing(narf_lib::boundary::AbiCrossing::WorkqueueDispatch);
-        let pool = self.pool;
-        if self.asleep {
+        let this = self.get_mut();
+        let pool = this.pool;
+        if this.asleep {
             pool.inner.lock().nr_running += 1;
-            self.asleep = false;
+            this.asleep = false;
         }
         let outcome = {
-            let _scope = crate::domain_scope::BuiltinDomainScope::enter(self.domain);
-            self.fut.poll(cx)
+            let _scope = crate::domain_scope::BuiltinDomainScope::enter(this.domain);
+            let _windows = this.windows.resume();
+            this.fut.poll(cx)
         };
         match outcome {
             Poll::Ready(()) => Poll::Ready(()),
             Poll::Pending => {
-                self.asleep = true;
+                this.asleep = true;
                 let (need_worker, wake) = {
                     let mut g = pool.inner.lock();
                     g.nr_running -= 1;
@@ -1665,6 +1670,7 @@ async fn process_one(pool: &'static Pool, w: &'static WorkStruct) {
                 pool,
                 asleep: false,
                 domain,
+                windows: crate::domain_scope::CarriedWindows::new(),
             }
             .await
         }

@@ -234,7 +234,8 @@ impl<I: Mmio32> WatchdogDevice for Bcm2835Watchdog<I> {
         // Linux's keepalive ping re-runs start with the
         // programmed timeout. Never armed: nothing to reload,
         // and arming here would invent a timeout.
-        if let Some(secs) = *self.timeout.lock() {
+        let secs = *self.timeout.lock();
+        if let Some(secs) = secs {
             self.start(secs);
         }
     }

@@ -585,7 +585,8 @@ pub fn sensor_zone(id: HwmonId, channel: u32) -> Option<u32> {
 /// Forget every sensor zone (stopping its polls). TEST USE ONLY.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    for s in core::mem::take(&mut *SENSORS.lock()) {
+    let sensors = core::mem::take(&mut *SENSORS.lock());
+    for s in sensors {
         s.stopped.store(true, Ordering::Release);
     }
 }

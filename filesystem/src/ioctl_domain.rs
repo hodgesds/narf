@@ -124,7 +124,7 @@ use crate::{
 /// the crossing as entering the caller's domain outright, which is
 /// also what restores the root that maps the caller's user pages.
 struct CrossingScope {
-    previous: Option<u8>,
+    previous: narf_arch::AllocRouting,
     saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
     _preempt: narf_scheduler::PreemptGuard,
     _not_send: core::marker::PhantomData<*mut ()>,
@@ -135,17 +135,17 @@ impl CrossingScope {
         use narf_arch::DomainPrimitive;
 
         let preempt = narf_scheduler::preempt_disable();
-        let current = narf_arch::current_domain_byte();
-        if current == caller.raw() && extra.is_none() {
+        // The handler's shared-allocation windows stay behind too: what the
+        // caller's service allocates is the caller's.
+        let previous = narf_scheduler::enter_domain_scope(caller.raw());
+        if previous.domain() == caller.raw() && extra.is_none() {
             return Self {
-                previous: None,
+                previous,
                 saved: None,
                 _preempt: preempt,
                 _not_send: core::marker::PhantomData,
             };
         }
-        let previous =
-            (current != caller.raw()).then(|| narf_scheduler::enter_domain_scope(caller.raw()));
         #[cfg(target_arch = "x86_64")]
         let active = narf_arch::x86_64::pks::is_active() || narf_arch::x86_64::pcid::is_active();
         #[cfg(target_arch = "aarch64")]
@@ -210,9 +210,7 @@ impl Drop for CrossingScope {
             // handler resumes.
             unsafe { narf_arch::Domain::exit_domain(saved) };
         }
-        if let Some(previous) = self.previous {
-            narf_scheduler::exit_domain_scope(previous);
-        }
+        narf_scheduler::exit_domain_scope(self.previous);
     }
 }
 
@@ -757,6 +755,8 @@ pub fn scope_fdinfo(
 /// memory with the instance key denied.
 struct ScopedFuture<'a, T> {
     domain: DomainId,
+    /// The windows of shared guards that `inner` holds between polls.
+    windows: narf_scheduler::domain_scope::CarriedWindows,
     inner: Option<FsFuture<'a, T>>,
 }
 
@@ -771,9 +771,11 @@ impl<T> core::fmt::Debug for ScopedFuture<'_, T> {
 impl<T> Future for ScopedFuture<'_, T> {
     type Output = Result<T, FsError>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _scope = enter_instance(self.domain);
-        self.inner
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _scope = enter_instance(this.domain);
+        let _windows = this.windows.resume();
+        this.inner
             .as_mut()
             .expect("scoped future polled after drop")
             .as_mut()
@@ -785,6 +787,7 @@ impl<T> Drop for ScopedFuture<'_, T> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
             let _scope = enter_instance(self.domain);
+            let _windows = self.windows.resume();
             drop(inner);
         }
     }
@@ -836,8 +839,16 @@ fn valid_instance(instance: DomainId) -> bool {
 /// call, by the block workers and by sysfs. Only the rights are the
 /// instance's; key material takes itself out with
 /// [`narf_memory::OwnAllocScope`].
+///
+/// The call may sleep where its caller may: a block node reads its device in
+/// it, and a fence is waited for. A system call runs on a stackful task, which
+/// takes the domain and the window along when it gives up the CPU
+/// ([`NestedDomainScope`](narf_scheduler::domain_scope::NestedDomainScope)).
+/// Only off such a task, where nothing can sleep, does the scope keep the CPU.
 pub fn enter_instance(instance: DomainId) -> InstanceScope {
-    let scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
+    // The domain first: entering it sets the caller's windows aside.
+    let scope = (instance != DomainId::FRAME)
+        .then(|| narf_scheduler::domain_scope::NestedDomainScope::enter(instance));
     InstanceScope {
         _shared: (instance == DomainId::DRIVER_1)
             .then(narf_lib::shared_alloc::SharedAllocScope::enter),
@@ -851,7 +862,7 @@ pub fn enter_instance(instance: DomainId) -> InstanceScope {
 pub struct InstanceScope {
     /// Closed before the domain is left.
     _shared: Option<narf_lib::shared_alloc::SharedAllocScope>,
-    _scope: narf_scheduler::domain_scope::BuiltinDomainScope,
+    _scope: Option<narf_scheduler::domain_scope::NestedDomainScope>,
 }
 
 /// Box a [`ScopedFuture`] in shared memory. The caller polls and drops
@@ -863,6 +874,7 @@ fn scoped_box<'a, T: 'a>(instance: DomainId, inner: FsFuture<'a, T>) -> FsFuture
     narf_lib::sync::with_shared_alloc(|| -> FsFuture<'a, T> {
         Box::pin(ScopedFuture {
             domain: instance,
+            windows: narf_scheduler::domain_scope::CarriedWindows::new(),
             inner: Some(inner),
         })
     })
@@ -945,6 +957,7 @@ pub fn scope_ioctl<'a>(
         Box::pin(ScopedIoctlFuture {
             inner: ScopedFuture {
                 domain: instance,
+                windows: narf_scheduler::domain_scope::CarriedWindows::new(),
                 inner: Some(inner),
             },
             _context: context,
@@ -1572,4 +1585,49 @@ mod tests {
         }
     }
     kernel_test_in!("filesystem/ioctl-domain", smoke_fdinfo_is_the_readers);
+
+    /// A file operation gives up its CPU in its instance's domain, as a read of
+    /// a loop device does while the file under it is read, and is in that
+    /// domain when it goes on. The scope used to pin the CPU: the sleeping task
+    /// took no preemption block along, but left one behind on the CPU.
+    fn smoke_instance_scope_may_sleep_on_a_task() -> TestResult {
+        const RUNNING: u64 = 0;
+        const FAULT: u64 = 1;
+        const DONE: u64 = 2;
+        let state = Arc::new(AtomicU64::new(RUNNING));
+        let task = Arc::clone(&state);
+        narf_scheduler::spawn_stackful_with_spec(
+            async move {
+                let depth = narf_scheduler::preempt_count();
+                let outside = narf_arch::current_domain_byte();
+                let ok = {
+                    let _scope = enter_instance(DomainId::DRIVER_1);
+                    let inside = || narf_arch::current_domain_byte() == DomainId::DRIVER_1.raw();
+                    let free = narf_scheduler::preempt_count() == depth;
+                    // Only if it may: giving up a pinned CPU is reported.
+                    let slept = free && inside() && narf_scheduler::cooperative_yield();
+                    slept && inside()
+                };
+                let restored = narf_arch::current_domain_byte() == outside;
+                let end = if ok && restored { DONE } else { FAULT };
+                task.store(end, Ordering::Release);
+            },
+            narf_scheduler::TaskSpec::kernel_any(),
+            narf_scheduler::StackfulOptions::default(),
+        );
+        let end = narf_time::monotonic_ns() + 2_000_000_000;
+        while state.load(Ordering::Acquire) == RUNNING && narf_time::monotonic_ns() < end {
+            let _ = narf_scheduler::poll_one_round();
+            core::hint::spin_loop();
+        }
+        match state.load(Ordering::Acquire) {
+            DONE => TestResult::Pass,
+            FAULT => TestResult::Fail("an instance scope does not let its task sleep"),
+            _ => TestResult::Fail("the task did not finish"),
+        }
+    }
+    kernel_test_in!(
+        "filesystem/ioctl-domain",
+        smoke_instance_scope_may_sleep_on_a_task
+    );
 }

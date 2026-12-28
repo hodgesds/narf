@@ -971,6 +971,7 @@ dependencies = [
  "narf-power",
  "narf-scheduler",
  "narf-time",
+ "zeroize",
 ]
 
 [[package]]
@@ -1150,6 +1151,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-scheduler",
 ]
 
 [[package]]
@@ -3053,6 +3055,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-regulator",
+ "narf-scheduler",
  "narf-time",
 ]
 

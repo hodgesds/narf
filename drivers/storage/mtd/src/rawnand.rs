@@ -67,8 +67,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::nand_hamming::{self, Correction};
 use crate::{
@@ -1063,66 +1063,11 @@ struct ChipState {
     bbt: Vec<BbtEntry>,
 }
 
-/// Spin lock around the chip (`nand_get_device()`), with interrupts
-/// left on since programs and erases poll for milliseconds.
-struct ChipLock {
-    busy: AtomicBool,
-    state: UnsafeCell<ChipState>,
-}
-
-// SAFETY: `state` is only reached through `ChipGuard`, which `busy`
-// makes exclusive, and `ChipState` is `Send`.
-unsafe impl Sync for ChipLock {}
-
-struct ChipGuard<'a>(&'a ChipLock);
-
-impl ChipLock {
-    fn lock(&self) -> ChipGuard<'_> {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        ChipGuard(self)
-    }
-}
-
-impl core::ops::Deref for ChipGuard<'_> {
-    type Target = ChipState;
-    fn deref(&self) -> &ChipState {
-        // SAFETY: the guard holds `busy`, so no `&mut` exists.
-        unsafe { &*self.0.state.get() }
-    }
-}
-
-impl core::ops::DerefMut for ChipGuard<'_> {
-    fn deref_mut(&mut self) -> &mut ChipState {
-        // SAFETY: the guard holds `busy`, so this is the only
-        // reference to `state` while it lives.
-        unsafe { &mut *self.0.state.get() }
-    }
-}
-
-impl Drop for ChipGuard<'_> {
-    fn drop(&mut self) {
-        self.0.busy.store(false, Ordering::Release);
-    }
-}
-
-impl core::fmt::Debug for ChipLock {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ChipLock")
-            .field("busy", &self.busy.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
-    }
-}
-
 /// A raw NAND chip as an MTD master (`struct nand_chip`).
 #[derive(Debug)]
 pub struct RawNand {
-    chip: ChipLock,
+    /// `nand_get_device()`: programs and erases poll for milliseconds.
+    chip: DeviceLock<ChipState>,
     probe: NandProbe,
     ecc: EccSetup,
     writesize: u32,
@@ -1639,6 +1584,8 @@ pub fn new_device_with_chip(
     mut ctrl: Box<dyn NandController>,
     ecc: EccMode,
 ) -> Result<(Arc<MtdInfo>, Arc<RawNand>), MtdError> {
+    // Every domain reads and writes the flash: its buffers and tables are shared.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let probe = probe(&mut *ctrl)?;
     let m = probe.memorg;
     let ecc = EccSetup::new(ecc, m.pagesize, m.oobsize)?;
@@ -1676,15 +1623,12 @@ pub fn new_device_with_chip(
         bitflip_threshold: (ecc.strength * 3).div_ceil(4),
     };
     let nand = narf_lib::sync::shared_arc(RawNand {
-        chip: ChipLock {
-            busy: AtomicBool::new(false),
-            state: UnsafeCell::new(ChipState {
-                ctrl,
-                buf: vec![0xff; (writesize + m.oobsize) as usize],
-                calc: vec![0; m.oobsize as usize],
-                bbt: Vec::new(),
-            }),
-        },
+        chip: DeviceLock::new(ChipState {
+            ctrl,
+            buf: vec![0xff; (writesize + m.oobsize) as usize],
+            calc: vec![0; m.oobsize as usize],
+            bbt: Vec::new(),
+        }),
         probe,
         ecc,
         writesize,

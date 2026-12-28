@@ -144,6 +144,7 @@ pub mod posix_acl;
 pub mod procfs;
 pub mod propagation;
 mod pstore;
+mod published;
 pub mod root_bootlog;
 pub mod root_mount;
 pub mod root_selector;
@@ -5095,6 +5096,19 @@ pub trait FsInstance: Send + Sync + 'static {
         self.name()
     }
 
+    /// Whether this instance of a filesystem that can find its files by a handle
+    /// (`sb->s_export_op->fh_to_dentry`) does. A FUSE server may say that it does
+    /// not (`FUSE_NO_EXPORT_SUPPORT`).
+    fn finds_by_handle(&self) -> bool {
+        true
+    }
+
+    /// Whether it also finds one that it has not in use. A FUSE server has to offer
+    /// that (`FUSE_EXPORT_SUPPORT`).
+    fn looks_up_handles(&self) -> bool {
+        true
+    }
+
     /// The superblock magic `statfs(2)` reports as `f_type`: Linux's
     /// `sb->s_magic`, which every filesystem's `->statfs` copies into
     /// `buf->f_type`. The default derives it from [`Self::fs_type`]
@@ -9878,7 +9892,7 @@ impl Drop for MountNamespace {
 #[derive(Debug)]
 enum MountStore {
     /// Private storage, as `copy_mnt_ns` gives an `unshare(CLONE_NEWNS)`.
-    Owned(VfsRegistry),
+    Owned(Box<VfsRegistry>),
     /// `init_mnt_ns` — the live global mount table.
     Registry,
 }
@@ -10166,7 +10180,7 @@ impl MountNamespace {
             id,
             owner,
             copied: new_ids,
-            store: MountStore::Owned(VfsRegistry {
+            store: MountStore::Owned(Box::new(VfsRegistry {
                 inner: IrqSafeSpinLock::new(copied),
                 lookup,
                 mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
@@ -10177,7 +10191,7 @@ impl MountNamespace {
                 entered: core::sync::atomic::AtomicBool::new(false),
                 user_ns: owner_id,
                 ns: id,
-            }),
+            })),
         });
         ns_tree_add(
             id,
@@ -10935,6 +10949,12 @@ impl FsInstance for BindMount {
     fn fs_type(&self) -> &str {
         self.source.fs_type()
     }
+    fn finds_by_handle(&self) -> bool {
+        self.source.finds_by_handle()
+    }
+    fn looks_up_handles(&self) -> bool {
+        self.source.looks_up_handles()
+    }
     fn statfs_fsid(&self) -> Option<u64> {
         self.source.statfs_fsid()
     }
@@ -11081,6 +11101,12 @@ impl FsInstance for FileMount {
     }
     fn fs_type(&self) -> &str {
         self.source.fs_type()
+    }
+    fn finds_by_handle(&self) -> bool {
+        self.source.finds_by_handle()
+    }
+    fn looks_up_handles(&self) -> bool {
+        self.source.looks_up_handles()
     }
     fn statfs_fsid(&self) -> Option<u64> {
         self.source.statfs_fsid()

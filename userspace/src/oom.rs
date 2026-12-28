@@ -290,6 +290,10 @@ impl OomKiller for ProcessOomKiller {
 /// boot, before user tasks run.
 pub fn install() {
     narf_memory::oom::register_oom_killer(&PROCESS_OOM_KILLER);
+    // Whom `vm.admin_reserve_kbytes` is for (`cap_vm_enough_memory`).
+    narf_memory::commit::install_admin_hook(|| {
+        crate::handlers::capable(crate::handlers::CAP_SYS_ADMIN)
+    });
 }
 
 mod tests {

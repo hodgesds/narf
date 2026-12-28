@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The four KABI exports this crate is built on.
+//! The KABI exports this crate is built on.
 //!
 //! In a module these are undefined symbols the loader resolves against
 //! KSYMTAB (`modules/src/kabi.rs`). Under `cfg(test)` — host unit tests —
@@ -21,6 +21,21 @@ unsafe extern "C" {
     pub fn narf_kfree(ptr: *mut u8, size: usize, align: usize);
     /// Nanoseconds on the kernel's monotonic clock.
     pub fn narf_monotonic_ns() -> u64;
+    /// Keep the CPU for the calling upcall. Calls nest.
+    #[cfg(target_os = "none")]
+    pub fn narf_preempt_disable();
+    /// Undo one `narf_preempt_disable`.
+    #[cfg(target_os = "none")]
+    pub fn narf_preempt_enable();
+    /// The upcall takes a lock that it may sleep with.
+    #[cfg(target_os = "none")]
+    pub fn narf_sleep_lock_begin();
+    /// It has released it, or did not get it.
+    #[cfg(target_os = "none")]
+    pub fn narf_sleep_lock_end();
+    /// One step of a wait for such a lock.
+    #[cfg(target_os = "none")]
+    pub fn narf_sleep_lock_wait();
     /// Copy the calling module's parameter `name` into `out`; the value's
     /// length goes to `out_len`. `-ENOENT` for an undeclared parameter,
     /// `-ENOBUFS` (length still written) when `cap` is too small.

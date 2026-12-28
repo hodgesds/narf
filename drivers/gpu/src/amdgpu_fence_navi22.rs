@@ -15,6 +15,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::waker_list::WakerSlot;
 
 /// Kernel queues that emit fences. The index is the hook slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,8 +36,7 @@ pub(crate) const ENGINES: usize = 10; // linux: n/a (NARF hook slot count)
 /// Interval between memory samples when no interrupt arrives.
 pub const POLL_US: u64 = 1000; // linux: n/a (NARF poll policy)
 
-static WAKERS: [SharedRegistryLock<Option<Waker>>; ENGINES] =
-    [const { SharedRegistryLock::new(None) }; ENGINES];
+static WAKERS: [WakerSlot; ENGINES] = [const { WakerSlot::new() }; ENGINES];
 static INTERRUPTS: [AtomicU64; ENGINES] = [const { AtomicU64::new(0) }; ENGINES];
 /// Bumped when the device is reset or lost: work emitted before it can
 /// never signal, so every waiter that started earlier completes with error.
@@ -72,16 +72,17 @@ pub(crate) async fn wait_change(observed: u64, deadline_ns: u64) {
         type Output = ();
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
             {
-                let mut waiters = CHANGE_WAITERS.lock();
-                if let Some((_, waker)) =
-                    waiters.iter_mut().flatten().find(|(id, _)| *id == self.id)
-                {
-                    if !waker.will_wake(cx.waker()) {
-                        *waker = cx.waker().clone();
-                    }
-                } else if let Some(slot) = waiters.iter_mut().find(|slot| slot.is_none()) {
-                    *slot = Some((self.id, cx.waker().clone()));
-                }
+                let mine = (self.id, cx.waker().clone());
+                let old = {
+                    let mut waiters = CHANGE_WAITERS.lock();
+                    let slot = waiters
+                        .iter()
+                        .position(|slot| matches!(slot, Some((id, _)) if *id == self.id))
+                        .or_else(|| waiters.iter().position(Option::is_none));
+                    slot.and_then(|slot| waiters[slot].replace(mine))
+                };
+                // Dropped with the list unlocked, like every waker of it.
+                drop(old);
             }
             if CHANGE.load(Ordering::Acquire) != self.observed {
                 return Poll::Ready(());
@@ -91,11 +92,12 @@ pub(crate) async fn wait_change(observed: u64, deadline_ns: u64) {
     }
     impl Drop for Changed {
         fn drop(&mut self) {
-            for slot in CHANGE_WAITERS.lock().iter_mut() {
-                if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
-                    *slot = None;
-                }
-            }
+            let old = CHANGE_WAITERS
+                .lock()
+                .iter_mut()
+                .find(|slot| matches!(slot, Some((id, _)) if *id == self.id))
+                .and_then(Option::take);
+            drop(old);
         }
     }
     Changed {
@@ -123,19 +125,31 @@ pub fn generation() -> u64 {
 /// Publish one change to the shared fence and service-loop waiters.
 pub(crate) fn notify_change() {
     CHANGE.fetch_add(1, Ordering::AcqRel);
-    for (_, waker) in CHANGE_WAITERS.lock().iter().flatten() {
-        waker.wake_by_ref();
+    // One at a time, each woken with the list unlocked.
+    let mut next = 0;
+    loop {
+        let found = {
+            let waiters = CHANGE_WAITERS.lock();
+            waiters
+                .iter()
+                .enumerate()
+                .skip(next)
+                .find_map(|(i, slot)| slot.as_ref().map(|(_, waker)| (i, waker.clone())))
+        };
+        let Some((i, waker)) = found else {
+            return;
+        };
+        waker.wake();
+        next = i + 1;
     }
 }
 
 fn notify_engine(index: usize) {
     INTERRUPTS[index].fetch_add(1, Ordering::AcqRel);
-    if let Some(waker) = WAKERS[index].lock().as_ref() {
-        waker.wake_by_ref();
-    }
+    WAKERS[index].wake();
 }
 
-/// IH hook for an engine completion. IRQ-side wakes use borrowed wakers.
+/// IH hook for an engine completion, in the interrupt.
 pub fn notify(engine: Engine) {
     notify_engine(engine as usize);
     notify_change();
@@ -184,17 +198,7 @@ impl Future for Tick {
                 seen
             }
         };
-        {
-            // Replacing (and dropping) the previous waker happens in task
-            // context.
-            let mut slot = WAKERS[self.engine as usize].lock();
-            if !slot
-                .as_ref()
-                .is_some_and(|waker| waker.will_wake(cx.waker()))
-            {
-                *slot = Some(cx.waker().clone());
-            }
-        }
+        WAKERS[self.engine as usize].set(cx.waker());
         if interrupts.load(Ordering::Acquire) != seen {
             return Poll::Ready(());
         }
