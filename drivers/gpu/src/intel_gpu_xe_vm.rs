@@ -1007,7 +1007,7 @@ mod tests {
         assert!(mapped[1].object.is_none());
         assert_eq!(mapped[2].offset, 12288);
         drop(mapped);
-        let weak = Arc::downgrade(&gem.object(handle).unwrap());
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&gem.object(handle).unwrap());
         let all = Bind {
             object: Some(gem.object(handle).unwrap()),
             address: 0,

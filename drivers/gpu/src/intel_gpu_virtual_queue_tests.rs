@@ -405,7 +405,9 @@ fn smoke_virtual_queue_close_and_untrusted_receipt_require_reset_before_reclaim(
         assert_eq!(invoke(&file, &info, &user, xe::EXEC_QUEUE_CREATE), Ok(0));
         let queue = u32_at(&user.wire.load(64, 48), 20);
         let handles = buffers(&file, &info, &user, vm);
-        let weak = handles.map(|handle| Arc::downgrade(&file.gem.object(handle).unwrap()));
+        let weak = handles.map(|handle| {
+            narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(handle).unwrap())
+        });
         exec_wire(&user, queue, true, &[]);
         let (context, fence) = {
             let mut call = core::pin::pin!(file.dispatch_user(&info, xe::EXEC, 64, &user));

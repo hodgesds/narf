@@ -12,6 +12,7 @@
 use super::*;
 use crate::intel_gpu_gt::Gen12Platform;
 use crate::intel_gpu_gtt::PteFormat;
+use alloc::vec::Vec;
 
 #[derive(Debug)]
 pub(super) struct Owner {

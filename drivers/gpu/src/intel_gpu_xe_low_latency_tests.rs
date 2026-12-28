@@ -378,7 +378,9 @@ fn smoke_xe_low_latency_cancel_close_and_missing_enable_ack_retain_every_lane_un
         let queue =
             create_hint(&file, &info, &user, vm, 2, &[[4, 0, 0, 0], [4, 1, 0, 0]], 1).unwrap();
         let handles = buffers(&file, &info, &user, vm);
-        let weak = handles.map(|handle| Arc::downgrade(&file.gem.object(handle).unwrap()));
+        let weak = handles.map(|handle| {
+            narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(handle).unwrap())
+        });
         exec_parallel(&user, queue, [0x1234_0000_0000; 2], &[]);
         let (context, fence) = {
             let mut call = Box::pin(file.dispatch_user(&info, xe::EXEC, 64, &user));
@@ -571,7 +573,7 @@ fn smoke_xe_low_latency_reset_epoch_refuses_old_context_and_fresh_queue_rewrites
     let _ = buffers(&file, &info, &user, vm);
     exec_wire(&user, queue, true, &[]);
     let (new, fence) = accept(&file, &info, &user, &mailbox, &mut gt, 500);
-    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(!narf_lib::tcb_arena::TcbArc::ptr_eq(&old, &new));
     run_hint(&mut gt, &w, &fence, &mut BTreeMap::new(), 501, true);
     hardware_stop(&mut gt, &w, 0xdfc);
     drop(gt);

@@ -3082,9 +3082,11 @@ pub(crate) mod tests {
             if mapping.frames != object.pages().skip(1).collect::<Vec<_>>() {
                 return Err("mmap frame offset");
             }
-            let references = Arc::strong_count(&object);
+            let references = narf_lib::tcb_arena::TcbArc::strong_count(&object);
             file.gem.close(handle).map_err(|_| "close")?;
-            if file.gem.object(handle).is_ok() || Arc::strong_count(&object) != references - 1 {
+            if file.gem.object(handle).is_ok()
+                || narf_lib::tcb_arena::TcbArc::strong_count(&object) != references - 1
+            {
                 return Err("close did not drop precisely the handle owner");
             }
             if mapping.lifetime.is_none() {
@@ -3872,12 +3874,16 @@ pub(crate) mod tests {
                 }
             }
             // Both page tables retain the leaf objects independently of the fd.
-            if Arc::strong_count(&data) != 3 || Arc::strong_count(&batch) != 3 {
+            if narf_lib::tcb_arena::TcbArc::strong_count(&data) != 3
+                || narf_lib::tcb_arena::TcbArc::strong_count(&batch) != 3
+            {
                 return Err("residency failed to retain buffer ownership");
             }
             drop(gen12);
             drop(xelpg);
-            if Arc::strong_count(&data) != 1 || Arc::strong_count(&batch) != 1 {
+            if narf_lib::tcb_arena::TcbArc::strong_count(&data) != 1
+                || narf_lib::tcb_arena::TcbArc::strong_count(&batch) != 1
+            {
                 return Err("residency teardown leaked leaf owners");
             }
             Ok(())
@@ -4214,7 +4220,7 @@ pub(crate) mod tests {
             let imported = crate::drm_devfs_bridge::intel_prime_import(3, &importer, &prime)
                 .map_err(|_| "PRIME import")?;
             if imported == unrelated
-                || !Arc::ptr_eq(
+                || !narf_lib::tcb_arena::TcbArc::ptr_eq(
                     &object,
                     &importer.object(imported).map_err(|_| "imported handle")?,
                 )
@@ -4250,7 +4256,8 @@ pub(crate) mod tests {
             drop(exporter);
             drop(importer);
             drop(prime);
-            if mapping.lifetime.is_none() || Arc::strong_count(&object) != 2 {
+            if mapping.lifetime.is_none() || narf_lib::tcb_arena::TcbArc::strong_count(&object) != 2
+            {
                 return Err("PRIME mapping lost backing after all fds closed");
             }
             let mut bytes = [0; 2];
@@ -4681,9 +4688,10 @@ pub(crate) mod tests {
         assert!(!namespaces.oa_pin(0, true));
         assert!(!namespaces.oa_pin(7, true));
         assert!(!namespaces.oa_holds_preemption(7));
-        namespaces
-            .contexts
-            .insert(7, Context::new(Arc::new(Vm { _identity: 0 }), true));
+        namespaces.contexts.insert(
+            7,
+            Context::new(narf_lib::tcb_arena::TcbArc::new(Vm { _identity: 0 }), true),
+        );
         assert!(namespaces.oa_pin(7, false));
         assert!(!namespaces.oa_holds_preemption(7));
         assert!(namespaces.oa_pin(7, true));

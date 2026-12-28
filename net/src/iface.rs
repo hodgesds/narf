@@ -3828,9 +3828,16 @@ impl NetIfaceSnapshot {
         if let Some(driver) = self.tx_backpressure.clone() {
             let protocol = crate::raw_sock::tx_protocol(frame.payload());
             return if bypass {
-                self.dev_direct_xmit(&driver, TxSkb::Owned(frame), meta, info)
+                self.dev_direct_xmit(&driver, TxSkb::Owned(TcbBox::new(frame)), meta, info)
             } else {
-                self.dev_queue_xmit(&driver, TxSkb::Owned(frame), meta, info, protocol, origin)
+                self.dev_queue_xmit(
+                    &driver,
+                    TxSkb::Owned(TcbBox::new(frame)),
+                    meta,
+                    info,
+                    protocol,
+                    origin,
+                )
             };
         }
         let len = frame.len() as usize;
@@ -4057,7 +4064,7 @@ impl NetIfaceSnapshot {
     /// one free, else into a coherent buffer (the skb Linux allocated).
     fn qdisc_frame(&self, skb: TxSkb<'_>, queue: u16) -> Option<crate::Frame> {
         match skb {
-            TxSkb::Owned(frame) => Some(frame),
+            TxSkb::Owned(frame) => Some(frame.into_inner()),
             TxSkb::Lent(bytes) => {
                 if let Some(mut frame) = self.tx_acquire_on_queue(bytes.len(), queue) {
                     frame.payload_mut().copy_from_slice(bytes);
@@ -4104,7 +4111,7 @@ impl NetIfaceSnapshot {
             // `noop_enqueue`: dropped, `tx_dropped`, `NET_XMIT_CN` (which
             // senders count as sent).
             if let TxSkb::Owned(frame) = skb {
-                self.tx_return(frame);
+                self.tx_return(frame.into_inner());
             }
             with_stats_mut(&self.name, |stats| {
                 stats.tx_drop = stats.tx_drop.saturating_add(1);
@@ -4220,7 +4227,7 @@ impl NetIfaceSnapshot {
                     // make it.
                     let tstamp = frame.tx_tstamp().cloned();
                     let sent = driver
-                        .try_xmit_requeue(q, frame, meta)
+                        .try_xmit_requeue(q, frame.into_inner(), meta)
                         .inspect(|()| tstamp.iter().for_each(|t| t.tx_handed_off()));
                     match sent {
                         Ok(()) => (true, None),
@@ -4243,7 +4250,7 @@ impl NetIfaceSnapshot {
                     Err(()) if txq.is_stopped() => (false, self.qdisc_frame(TxSkb::Lent(bytes), q)),
                     Err(()) => (false, None),
                 },
-                TxSkb::Owned(frame) => (self.owned_hook(frame, meta).is_ok(), None),
+                TxSkb::Owned(frame) => (self.owned_hook(frame.into_inner(), meta).is_ok(), None),
             }
         }
     }
@@ -4276,7 +4283,7 @@ impl NetIfaceSnapshot {
                 return Ok(());
             }
         } else if let TxSkb::Owned(frame) = skb {
-            self.tx_return(frame);
+            self.tx_return(frame.into_inner());
         }
         with_stats_mut(&self.name, |stats| {
             stats.tx_drop = stats.tx_drop.saturating_add(1);
@@ -4322,7 +4329,7 @@ impl NetIfaceSnapshot {
         let result = match driver.tx_queue(q) {
             Some(txq) if txq.is_stopped() => {
                 if let TxSkb::Owned(frame) = skb {
-                    self.tx_return(frame);
+                    self.tx_return(frame.into_inner());
                 }
                 Err(())
             }
@@ -4331,7 +4338,7 @@ impl NetIfaceSnapshot {
                 TxSkb::Owned(frame) => {
                     let tstamp = frame.tx_tstamp().cloned();
                     driver
-                        .try_xmit_requeue(q, frame, meta)
+                        .try_xmit_requeue(q, frame.into_inner(), meta)
                         .map(|()| tstamp.iter().for_each(|t| t.tx_handed_off()))
                         .map_err(|(_, f)| {
                             if let Some(f) = f {
@@ -4342,7 +4349,7 @@ impl NetIfaceSnapshot {
             },
             _ => match skb {
                 TxSkb::Lent(bytes) => self.driver_send.call(bytes, meta),
-                TxSkb::Owned(frame) => self.owned_hook(frame, meta),
+                TxSkb::Owned(frame) => self.owned_hook(frame.into_inner(), meta),
             },
         };
         record_tx_result_dev(self, len, result.is_ok());
@@ -4362,7 +4369,7 @@ impl NetIfaceSnapshot {
         let len = skb.bytes().len();
         let result = match skb {
             TxSkb::Lent(bytes) => self.driver_send.call(bytes, meta),
-            TxSkb::Owned(frame) => self.owned_hook(frame, meta),
+            TxSkb::Owned(frame) => self.owned_hook(frame.into_inner(), meta),
         };
         record_tx_result_dev(self, len, result.is_ok());
         result
@@ -4528,7 +4535,7 @@ impl NetIfaceSnapshot {
 /// memory, or owned (a pool or DMA buffer).
 enum TxSkb<'a> {
     Lent(&'a [u8]),
-    Owned(crate::Frame),
+    Owned(TcbBox<crate::Frame>),
 }
 
 impl TxSkb<'_> {
