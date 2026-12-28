@@ -129,6 +129,9 @@ interrupts. They spin on the raw counter because the park has frozen
 - Cezanne from SMU 64.53 (`czn_rtc_hint`): the seconds to the RTC's next alarm
   go into the hint's upper 16 bits and the RTC's own interrupt is turned off.
   An alarm less than 5 s or more than 65535 s away fails the hint, as in Linux.
+  This is done only when the sleep can reach S0i3
+  (`narf_power::s2idle::can_reach_deepest_state`), because the PMFW's timer wakes
+  from S0i3 only. In a lighter sleep the alarm stays with the RTC.
 
 ## 5. Architecture
 

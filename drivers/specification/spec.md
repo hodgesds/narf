@@ -1005,9 +1005,12 @@ could run them before. Then the power button reports `KEY_WAKEUP` and every lid
 is read again. LINUX-GAP: `KEY_WAKEUP` goes to the one "Power Button" input
 device.
 
-The sleep does not reach S0i3. So `amd_pmc` does not hand the RTC's alarm to
-Cezanne's PMFW (`amd_pmc_verify_czn_rtc`), whose timer wakes from S0i3 only: the
-RTC's own interrupt stays on and wakes the machine (`State::reaches_s0i3`).
+`amd_pmc` hands the RTC's alarm to Cezanne's PMFW (`amd_pmc_verify_czn_rtc`) when
+the sleep can reach S0i3 (`narf_power::s2idle::can_reach_deepest_state`): every
+CPU has a deep idle state and graphics has turned the display engine off
+(`narf_power::lps0::set_display_off`). The PMFW's timer wakes from S0i3 only. In a
+lighter sleep the RTC's own interrupt stays on and wakes the machine. Linux hands
+the alarm over in every suspend-to-idle.
 
 ## 4. ABI versioning
 

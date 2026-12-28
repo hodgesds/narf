@@ -44,9 +44,10 @@
 //! the `debugfs` child module (`amd_pmc_debugfs.rs`).
 //!
 //! Not done:
-//! - STB, off by default in Linux (`enable_stb`);
-//! - Cezanne's RTC wake programming, as long as the SoC does not reach S0i3
-//!   ([`State::reaches_s0i3`]).
+//! - STB, off by default in Linux (`enable_stb`).
+//!
+//! Linux hands the RTC's alarm to Cezanne's PMFW on every suspend-to-idle. Here
+//! that is done when the SoC can reach S0i3 ([`State::reaches_s0i3`]).
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -314,9 +315,10 @@ pub struct State {
     pub first_check: bool,
     pub quirk: crate::amd_pmc_quirks::Quirk,
     pub options: Options,
-    /// Whether the sleep gets the SoC into S0i3. LINUX-GAP: it does not: the
-    /// other CPUs are stopped, this one only halts, and graphics keeps its
-    /// power.
+    /// Whether this sleep can get the SoC into S0i3
+    /// (`narf_power::s2idle::can_reach_deepest_state`). The PMFW's timer wakes
+    /// the machine from S0i3 only. In a lighter sleep the alarm stays with the
+    /// RTC, whose own interrupt then wakes the machine.
     pub reaches_s0i3: bool,
 }
 impl State {
@@ -729,9 +731,10 @@ pub fn bound() -> bool {
     BOUND.load(Ordering::Acquire)
 }
 
-/// `amd_pmc_s2idle_prepare` on `pmc`.
-fn lps0_prepare<M: Mailbox + Send + 'static>(pmc: &Pmc<M>) {
+/// `amd_pmc_s2idle_prepare` on `pmc`, for a sleep that can reach S0i3 or not.
+fn lps0_prepare<M: Mailbox + Send + 'static>(pmc: &Pmc<M>, reaches_s0i3: bool) {
     pmc.with_suspend(|Bound { mmio, state }| {
+        state.reaches_s0i3 = reaches_s0i3;
         if let Err(error) = prepare(mmio, state) {
             log(format_args!("suspend failed: {error:?}"));
         }
@@ -800,7 +803,7 @@ impl narf_power::lps0::Handler for Lps0Hooks {
         "amd_pmc"
     }
     fn prepare(&self) {
-        lps0_prepare(&PMC);
+        lps0_prepare(&PMC, narf_power::s2idle::can_reach_deepest_state());
     }
     fn check(&self) {
         lps0_check(&PMC, amd_smu::spin_us);

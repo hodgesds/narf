@@ -453,7 +453,7 @@ kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_quirks_follow_pmc_quirks);
 fn amd_pmc_hands_the_rtc_alarm_to_cezanne() -> TestResult {
     let shallow = pmc(cpu_id::CZN, 0x0040_3500);
     if shallow.1.reaches_s0i3 {
-        return TestResult::Fail("S0i3 needs the other CPUs and graphics in their lowest states");
+        return TestResult::Fail("S0i3 is reached only when the sleep says so");
     }
     let hint_in = |reaches_s0i3: bool, version: u32, alarm_in: Option<i64>| {
         let (mut mb, mut st) = pmc(cpu_id::CZN, version);
@@ -501,6 +501,42 @@ fn amd_pmc_hands_the_rtc_alarm_to_cezanne() -> TestResult {
 kernel_test_in!(
     "drivers/platform/amd_pmc",
     amd_pmc_hands_the_rtc_alarm_to_cezanne
+);
+
+/// The hook says anew at each sleep whether the SoC can reach S0i3: one sleep
+/// hands the alarm over, the next, lighter one does not.
+fn amd_pmc_prepare_takes_the_depth_of_this_sleep() -> TestResult {
+    let (mb, st) = pmc(cpu_id::CZN, 0x0040_3500);
+    match TEST_PMC.lock.try_lock() {
+        Some(mut slot) => {
+            *slot = Some(Bound {
+                mmio: mb,
+                state: st,
+            })
+        }
+        None => return TestResult::Fail("test PMC lock held at start"),
+    }
+    let hint = |reaches_s0i3| {
+        TEST_PMC.with_suspend(|bound| bound.mmio.alarm_in = Some(20));
+        lps0_prepare(&TEST_PMC, reaches_s0i3);
+        TEST_PMC.with_suspend(|bound| (bound.mmio.messages().last().copied(), bound.mmio.alarm_in))
+    };
+    let deep = hint(true);
+    let light = hint(false);
+    if let Some(mut slot) = TEST_PMC.lock.try_lock() {
+        *slot = None;
+    }
+    if deep != Some((Some((20 << 16 | 1, MSG_OS_HINT_RN)), None)) {
+        return TestResult::Fail("a sleep that reaches S0i3 left the alarm with the RTC");
+    }
+    if light != Some((Some((1, MSG_OS_HINT_RN)), Some(20))) {
+        return TestResult::Fail("a lighter sleep took the RTC's alarm away");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_prepare_takes_the_depth_of_this_sleep
 );
 
 /// `/sys/kernel/debug/amd_pmc` texts, laid out from Linux 7.4-rc6
@@ -664,7 +700,7 @@ fn amd_pmc_s2idle_hooks_use_the_suspend_hold() -> TestResult {
     }
     DELAYS.lock().clear();
     let result = (|| {
-        lps0_prepare(&TEST_PMC);
+        lps0_prepare(&TEST_PMC, false);
         lps0_check(&TEST_PMC, record_delay);
         if TEST_PMC.lock.is_locked() || *DELAYS.lock() != [(SUSPEND_DELAY_US, false)] {
             return TestResult::Fail("without a hold the delay must run with the lock dropped");
