@@ -1985,6 +1985,7 @@ pub fn refill_atomic_reserve() {
             }
         }
     }
+    crate::tcb_arena::refill_reserve();
 }
 
 /// Atomic-reserve snapshot for diagnostics/tests:
@@ -2894,7 +2895,7 @@ fn drain_class_over_watermark(c: usize) -> bool {
 pub fn shrink() -> usize {
     // Same sleepable, lock-free contract: complete deferred IRQ
     // frees so their blocks are central-resident and reclaimable.
-    crate::heap::drain_deferred_irq_frees();
+    while crate::heap::drain_deferred_irq_frees() != 0 {}
     let gen = MAG_FLUSH_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     // Generation 0 means "never requested"; skip it on (theoretical) wrap.
     let gen = if gen == 0 {

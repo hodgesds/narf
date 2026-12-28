@@ -687,6 +687,9 @@ impl CcpDevice {
             if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
                 return v;
             }
+            // In a module the flow reads the clock, which answers too.
+            #[cfg(feature = "builtin")]
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
     }

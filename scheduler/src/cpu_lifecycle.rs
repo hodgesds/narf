@@ -274,6 +274,7 @@ pub fn cpu_park(
             crate::resched_remote(id);
             return Err(HotPlugError::Busy);
         }
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     Ok(())
