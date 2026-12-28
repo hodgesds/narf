@@ -242,6 +242,11 @@ pub fn install_heap_backend(
     Ok(())
 }
 
+/// Whether the shipped slab serves the heap.
+pub(crate) fn is_slab_backend() -> bool {
+    HEAP_BACKEND_KIND.load(core::sync::atomic::Ordering::Acquire) == K_SLAB
+}
+
 /// Which dispatch kind `backend` installs as, by identity, not by
 /// `name()`: a custom backend that happens to call itself "slab"
 /// must not silently install the shipped slab backend in its

@@ -419,6 +419,18 @@ fn with_owner_rights<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
     narf_lib::sync::without_interrupts(|| with_owner_rights_pinned(domain, f))
 }
 
+/// [`with_owner_rights`] for the domain that `block`, a live heap block of
+/// any kind, belongs to; `f` runs as it is for a shared one.
+pub(crate) fn with_block_owner_rights<R>(block: *const u8, f: impl FnOnce() -> R) -> R {
+    if !crate::domain_heap::is_protected() {
+        return f();
+    }
+    match crate::heap_backend::allocation_domain(block) {
+        Some(domain) if domain != DomainId::FRAME => with_owner_rights(domain, f),
+        _ => f(),
+    }
+}
+
 /// [`with_owner_rights`] with the IRQ/preempt pin already held.
 fn with_owner_rights_pinned<R>(domain: DomainId, f: impl FnOnce() -> R) -> R {
     if !crate::domain_heap::is_protected() {

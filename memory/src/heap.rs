@@ -423,7 +423,7 @@ unsafe fn alloc_once_or_request(
 /// domain/quarantine block) is queued here and completed by
 /// [`drain_deferred_irq_frees`] at the executor maintenance point.
 /// 32 per CPU bounds the BSS at `MAX_CPUS`. A longer burst goes on
-/// in [`SpillPage`]s: completing the free there would take the central
+/// in a [`SealedChain`]: completing the free there would take the central
 /// locks against a holder this IRQ may have interrupted, the deadlock
 /// this ring exists to prevent.
 const DEFERRED_IRQ_FREE_RING: usize = 32;
@@ -435,33 +435,152 @@ struct DeferredFree {
     align: usize,
 }
 
-/// Entries in one [`SpillPage`].
-const SPILL_ENTRIES: usize = (crate::frame::PAGE_SIZE as usize - 2 * core::mem::size_of::<usize>())
-    / core::mem::size_of::<DeferredFree>();
-
-/// Where the entries go that a full ring has no room for: a page of
-/// FRAME memory, chained per CPU. Not linked through the freed blocks,
-/// because a domain can write to its own.
+/// What a [`SealedChain`] writes into a block it holds.
 #[repr(C)]
-struct SpillPage {
-    /// The next page, 0 for none.
+struct SealedRecord {
+    /// The block queued before this one, 0 for none.
     next: usize,
-    len: usize,
-    entries: [DeferredFree; SPILL_ENTRIES],
+    /// [`seal`] in the upper 48 bits, then log2 of the block's alignment,
+    /// then its size, or [`SIZE_FOLLOWS`].
+    seal_align_size: u64,
 }
-const _: () = assert!(core::mem::size_of::<SpillPage>() <= crate::frame::PAGE_SIZE as usize);
+/// The size does not fit in a byte: it is the word behind the record.
+const SIZE_FOLLOWS: u64 = 0xff;
+/// Every block of the slabs and of the module heap has room for the record.
+const _: () = assert!(core::mem::size_of::<SealedRecord>() == 16);
 
-impl SpillPage {
-    /// Take what the page at `at` holds: its entries stay readable until the
-    /// page is used again. Returns `(next page, entries)`.
+/// The key of [`seal`], drawn at first use. 0 is "not drawn yet".
+static SEAL_KEY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The proof that this kernel wrote a record: a keyed hash of what it says,
+/// of the block it is in and of its place in one chain, which no other
+/// record ever has. The domain that had the block can still write to it, but
+/// can neither make a record nor use an old one again.
+fn seal(record: usize, words: [u64; 5]) -> u64 {
+    let key = core::array::from_fn(|i| {
+        let drawn = SEAL_KEY[i].load(Ordering::Relaxed);
+        if drawn != 0 {
+            return drawn;
+        }
+        let fresh = crate::kaslr::random_u64().0 | 1;
+        match SEAL_KEY[i].compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => fresh,
+            Err(other) => other,
+        }
+    });
+    let [next, meta, size, epoch, index] = words;
+    let words = [record as u64, next, meta, size, epoch, index];
+    narf_lib::siphash::siphash24(&key, &words) & !0xffff
+}
+
+/// Deferred frees linked through the freed blocks themselves, as Linux
+/// `defer_free` does, so that a burst of any length needs no memory. The
+/// block may be a domain's: it is written and read with the owner's key, and
+/// each record is sealed.
+#[derive(Copy, Clone)]
+struct SealedChain {
+    head: usize,
+    len: usize,
+    /// No two chains have the same one, on any CPU.
+    epoch: u64,
+}
+
+impl SealedChain {
+    const EMPTY: Self = Self {
+        head: 0,
+        len: 0,
+        epoch: 0,
+    };
+
+    /// # Safety
+    /// `entry` names a block of at least 16 bytes, aligned to 8, which nobody
+    /// but the caller uses.
+    unsafe fn push(&mut self, entry: DeferredFree) {
+        let long = entry.size as u64 >= SIZE_FOLLOWS;
+        let size = if long {
+            SIZE_FOLLOWS
+        } else {
+            entry.size as u64
+        };
+        let meta = (u64::from(entry.align.trailing_zeros()) << 8) | size;
+        let sealed = seal(
+            entry.ptr,
+            [
+                self.head as u64,
+                meta,
+                entry.size as u64,
+                self.epoch,
+                self.len as u64,
+            ],
+        );
+        let record = SealedRecord {
+            next: self.head,
+            seal_align_size: sealed | meta,
+        };
+        crate::slab::domain::with_block_owner_rights(entry.ptr as *const u8, || {
+            // SAFETY: caller contract; a block whose size does not fit in a
+            // byte has room for the word behind the record.
+            unsafe {
+                let at = entry.ptr as *mut SealedRecord;
+                at.write(record);
+                if long {
+                    at.add(1).cast::<usize>().write(entry.size);
+                }
+            }
+        });
+        self.head = entry.ptr;
+        self.len += 1;
+    }
+
+    /// Take the block queued last. `Err` holds the number of blocks that are
+    /// given up because somebody wrote to a record: following it could free
+    /// memory that is in use.
     ///
     /// # Safety
-    /// `at` is or was on a ring's chain and nothing else uses the page while
-    /// the slice lives.
-    unsafe fn open<'a>(at: usize) -> (usize, &'a [DeferredFree]) {
-        // SAFETY: caller contract; `DeferredFreeRing::push_spill` wrote it.
-        let page = unsafe { &*(at as *const SpillPage) };
-        (page.next, &page.entries[..page.len.min(SPILL_ENTRIES)])
+    /// Only [`Self::push`] added to this chain.
+    unsafe fn pop(&mut self) -> Result<Option<DeferredFree>, usize> {
+        if self.len == 0 {
+            return Ok(None);
+        }
+        let ptr = self.head;
+        let (record, long) = crate::slab::domain::with_block_owner_rights(ptr as *const u8, || {
+            // SAFETY: the head is trusted, so this is a block that
+            // `push` wrote to; volatile, since its old owner may write
+            // to it at any time and both words are judged by one read.
+            unsafe {
+                let at = ptr as *const SealedRecord;
+                let record = at.read_volatile();
+                let long = record.seal_align_size & 0xff == SIZE_FOLLOWS;
+                (
+                    record,
+                    long.then(|| at.add(1).cast::<usize>().read_volatile()),
+                )
+            }
+        });
+        let meta = record.seal_align_size & 0xffff;
+        let size = long.unwrap_or((meta & 0xff) as usize);
+        let index = self.len - 1;
+        let expected = seal(
+            ptr,
+            [
+                record.next as u64,
+                meta,
+                size as u64,
+                self.epoch,
+                index as u64,
+            ],
+        );
+        if expected != record.seal_align_size & !0xffff {
+            return Err(core::mem::take(&mut self.len));
+        }
+        self.head = record.next;
+        self.len = index;
+        Ok(Some(DeferredFree {
+            ptr,
+            size,
+            // The seal covers it, so `push` made it from a valid alignment.
+            align: 1usize << (meta >> 8),
+        }))
     }
 }
 
@@ -469,13 +588,12 @@ struct DeferredFreeRing {
     entries: [DeferredFree; DEFERRED_IRQ_FREE_RING],
     head: usize,
     len: usize,
-    /// Chain of [`SpillPage`]s, the one being filled first; 0 for none.
-    spill: usize,
-    /// Entries in that chain.
-    spilled: usize,
-    /// An empty page kept from the last chain, 0 for none, so that the next
-    /// long burst needs no memory.
-    spare: usize,
+    /// What did not fit in `entries`. New blocks go here.
+    burst: SealedChain,
+    /// The chain that the drain empties, some blocks at a time.
+    draining: SealedChain,
+    /// Chains started on this CPU.
+    chains: u64,
 }
 
 impl DeferredFreeRing {
@@ -488,57 +606,33 @@ impl DeferredFreeRing {
             }; DEFERRED_IRQ_FREE_RING],
             head: 0,
             len: 0,
-            spill: 0,
-            spilled: 0,
-            spare: 0,
+            burst: SealedChain::EMPTY,
+            draining: SealedChain::EMPTY,
+            chains: 0,
         }
     }
 
-    /// Queue one entry behind a full ring; `false` when that takes a page
-    /// more, which is `fresh` when the caller brings one.
+    /// Queue one entry behind a full ring.
     ///
     /// # Safety
-    /// `fresh` is 0 or a page that nothing uses, and the ring's from here on
-    /// if this returns `true`.
-    unsafe fn push_spill(&mut self, entry: DeferredFree, fresh: usize) -> bool {
-        // SAFETY: a page of this ring's chain, which only this CPU touches.
-        let full =
-            |at: usize| at == 0 || unsafe { &*(at as *const SpillPage) }.len >= SPILL_ENTRIES;
-        if fresh != 0 || full(self.spill) {
-            let page = match fresh {
-                0 => core::mem::take(&mut self.spare),
-                fresh => fresh,
-            };
-            if page == 0 {
-                return false;
-            }
-            let link = page as *mut SpillPage;
-            // SAFETY: a page that nothing else uses; the entries are written
-            // before `len` covers them.
-            unsafe {
-                (*link).next = self.spill;
-                (*link).len = 0;
-            }
-            self.spill = page;
+    /// As [`SealedChain::push`].
+    unsafe fn push_burst(&mut self, cpu: usize, entry: DeferredFree) {
+        if self.burst.len == 0 {
+            self.chains += 1;
+            self.burst.epoch = ((cpu as u64) << 48) | self.chains;
         }
-        // SAFETY: as above; the page has room.
-        let page = unsafe { &mut *(self.spill as *mut SpillPage) };
-        page.entries[page.len] = entry;
-        page.len += 1;
-        self.spilled += 1;
-        true
+        // SAFETY: forwarded from the caller.
+        unsafe { self.burst.push(entry) };
     }
 
-    /// Take the first page off the chain, 0 for none.
-    fn pop_spill(&mut self) -> usize {
-        let at = self.spill;
-        if at != 0 {
-            // SAFETY: a page of this ring's chain, which only this CPU touches.
-            let (next, entries) = unsafe { SpillPage::open(at) };
-            self.spill = next;
-            self.spilled -= entries.len();
+    /// Take one entry of what did not fit in the ring. `Err` as for
+    /// [`SealedChain::pop`].
+    fn pop_burst(&mut self) -> Result<Option<DeferredFree>, usize> {
+        if self.draining.len == 0 {
+            self.draining = core::mem::replace(&mut self.burst, SealedChain::EMPTY);
         }
-        at
+        // SAFETY: `push_burst` alone adds to a chain of this ring.
+        unsafe { self.draining.pop() }
     }
 
     /// Queue one entry; `false` when full. Indices are normalized
@@ -569,7 +663,7 @@ impl DeferredFreeRing {
     }
 
     fn pending(&self) -> usize {
-        self.len.min(DEFERRED_IRQ_FREE_RING) + self.spilled
+        self.len.min(DEFERRED_IRQ_FREE_RING) + self.burst.len + self.draining.len
     }
 }
 
@@ -607,31 +701,32 @@ static DEFERRED_IRQ_FREES_QUEUED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_IRQ_FREES_DRAINED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_IRQ_FREES_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
+/// Blocks taken off a [`SealedChain`] in one drain, which runs between two
+/// tasks.
+const BURST_BATCH: usize = 128;
+
 /// Queue `ptr`/`layout` for a sleepable-context free. IRQ-safe: the
-/// own-CPU ring under an IRQ mask, and past it the ring's spill pages, for
-/// which the frame allocator is asked as any other atomic caller asks it.
-/// Only a burst that finds no free page in the machine leaks (counted in
-/// [`deferred_irq_free_stats`]).
+/// own-CPU ring under an IRQ mask, and past it a chain through the
+/// blocks, which needs no memory and has no end.
 fn defer_irq_free(ptr: *mut u8, layout: Layout) {
     let entry = DeferredFree {
         ptr: ptr as usize,
         size: layout.size(),
         align: layout.align(),
     };
-    // SAFETY: no page is brought.
-    let mut queued = with_own_ring(|ring| ring.push(entry) || unsafe { ring.push_spill(entry, 0) });
-    if queued == Some(false) {
-        if let Ok(frame) = crate::frame::alloc_frame() {
-            let page = frame.start_address().kernel_mut_ptr::<u8>() as usize;
-            // SAFETY: a new page, reached through the direct map, that the
-            // ring takes over: with a page brought this cannot fail. The task
-            // may run on another CPU by now, whose ring is as good.
-            queued = with_own_ring(|ring| unsafe { ring.push_spill(entry, page) });
-            if queued != Some(true) {
-                crate::frame::free_frame(frame);
-            }
-        }
-    }
+    // Only a backend that a test installs has smaller blocks.
+    let linkable = crate::heap_backend::is_slab_backend()
+        || layout.size() >= core::mem::size_of::<SealedRecord>();
+    let queued = with_own_ring(|ring| {
+        ring.push(entry)
+            || (linkable && {
+                // SAFETY: the caller of `dealloc` gave the block up, and a
+                // slab or module-heap block has 16 bytes at least, aligned
+                // to 16.
+                unsafe { ring.push_burst(narf_lib::percpu::current_cpu(), entry) };
+                true
+            })
+    });
     if queued == Some(true) {
         DEFERRED_IRQ_FREES_QUEUED.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -672,7 +767,7 @@ pub fn deferred_irq_free_stats() -> (u64, u64, u64, usize) {
 /// maintenance point (via `slab::drain_over_watermark`) and
 /// `slab::shrink` — because a drained free may take central locks,
 /// unmap a domain page, or return frames to the buddy. Bounded to the
-/// ring and one spill page per call, since it runs between two tasks;
+/// ring and [`BURST_BATCH`] more per call, since it runs between two tasks;
 /// returns the number freed, 0 when nothing is left. A no-op in IRQ
 /// context or with a spinlock held, so a stray call there cannot
 /// re-enter the locks the ring exists to avoid.
@@ -688,26 +783,19 @@ pub fn drain_deferred_irq_frees() -> usize {
         size: 0,
         align: 1,
     }; DEFERRED_IRQ_FREE_RING];
-    let Some((n, page)) = with_own_ring(|ring| (ring.drain_into(&mut batch), ring.pop_spill()))
-    else {
+    let Some(n) = with_own_ring(|ring| ring.drain_into(&mut batch)) else {
         return 0;
     };
     let mut freed = complete_deferred(&batch[..n]);
-    if page != 0 {
-        // SAFETY: this call took it off the chain; read before the page is
-        // kept or freed below.
-        let (_, entries) = unsafe { SpillPage::open(page) };
-        freed += complete_deferred(entries);
-        let kept = with_own_ring(|ring| {
-            let keep = ring.spare == 0;
-            if keep {
-                ring.spare = page;
+    // One block for each mask: the seal costs a hash, and an interrupt waits.
+    for _ in 0..BURST_BATCH {
+        match with_own_ring(DeferredFreeRing::pop_burst) {
+            Some(Ok(Some(entry))) => freed += complete_deferred(&[entry]),
+            Some(Err(lost)) => {
+                DEFERRED_IRQ_FREES_OVERFLOW.fetch_add(lost as u64, Ordering::Relaxed);
+                break;
             }
-            keep
-        });
-        if kept != Some(true) {
-            let phys = crate::PhysAddr::from_kernel_ptr(page as *const u8);
-            crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
+            Some(Ok(None)) | None => break,
         }
     }
     DEFERRED_IRQ_FREES_DRAINED.fetch_add(freed as u64, Ordering::Relaxed);
@@ -932,42 +1020,83 @@ mod tests {
 
     /// Regression: what did not fit in the ring was leaked.
     #[test]
-    fn a_full_ring_spills_into_pages_and_loses_nothing() {
+    fn a_long_burst_goes_on_through_the_blocks_and_loses_nothing() {
         extern crate std;
-        use super::{SpillPage, SPILL_ENTRIES};
-        #[repr(align(4096))]
-        struct Page([u8; 4096]);
-        let page = || std::boxed::Box::into_raw(std::boxed::Box::new(Page([0xff; 4096]))) as usize;
-        let entry = |ptr| DeferredFree {
-            ptr,
-            size: 8,
+        #[repr(align(16))]
+        struct Block([u8; 512]);
+        let mut blocks: std::vec::Vec<Block> = (0..300).map(|_| Block([0xff; 512])).collect();
+        let sizes = [1, 16, 254, 255, 512];
+        let entries: std::vec::Vec<DeferredFree> = blocks
+            .iter_mut()
+            .enumerate()
+            .map(|(i, block)| DeferredFree {
+                ptr: block as *mut Block as usize,
+                size: sizes[i % sizes.len()],
+                align: 1 << (i % 5),
+            })
+            .collect();
+        let mut ring = DeferredFreeRing::new();
+        let mut seen = std::vec![0; entries.len()];
+        let mut take = |ring: &mut DeferredFreeRing| {
+            let entry = ring.pop_burst().expect("sealed")?;
+            let i = entries.iter().position(|e| e.ptr == entry.ptr)?;
+            assert_eq!(
+                (entry.size, entry.align),
+                (entries[i].size, entries[i].align)
+            );
+            seen[i] += 1;
+            Some(())
+        };
+        for (i, entry) in entries.iter().enumerate() {
+            // SAFETY: a block of 512 bytes that only this test uses.
+            unsafe { ring.push_burst(0, *entry) };
+            // A drain between the frees starts a chain and leaves it half full.
+            if i % 7 == 6 {
+                take(&mut ring).expect("an entry");
+            }
+        }
+        while take(&mut ring).is_some() {}
+        assert_eq!(ring.pending(), 0);
+        assert!(seen.iter().all(|&n| n == 1));
+        drop(blocks);
+    }
+
+    /// The domain that had a block can write to it until it is freed.
+    #[test]
+    fn a_record_that_its_old_owner_wrote_to_is_not_followed() {
+        extern crate std;
+        let mut blocks = std::vec![[0u64; 4]; 3];
+        let base = blocks.as_mut_ptr();
+        let entry = |i: usize| DeferredFree {
+            // SAFETY: one of the three blocks.
+            ptr: unsafe { base.add(i) } as usize,
+            size: 32,
             align: 8,
         };
+        let filled = |ring: &mut DeferredFreeRing| {
+            for i in 0..3 {
+                // SAFETY: a block of 32 bytes that only this test uses.
+                unsafe { ring.push_burst(0, entry(i)) };
+            }
+        };
+        let last = entry(2).ptr as *mut u64;
         let mut ring = DeferredFreeRing::new();
-        ring.spare = page();
-        let total = 2 * SPILL_ENTRIES + 1;
-        for ptr in 0..total {
-            // SAFETY: no page is brought.
-            if !unsafe { ring.push_spill(entry(ptr), 0) } {
-                // SAFETY: a new page that the ring keeps.
-                assert!(unsafe { ring.push_spill(entry(ptr), page()) });
-            }
-        }
-        assert_eq!((ring.pending(), ring.spare), (total, 0));
-        let mut at = ring.pop_spill();
-        let (mut pages, mut seen) = (0, std::vec![false; total]);
-        while at != 0 {
-            // SAFETY: from the chain, and freed only below.
-            let (_, entries) = unsafe { SpillPage::open(at) };
-            for entry in entries {
-                assert!(!core::mem::replace(&mut seen[entry.ptr], true));
-            }
-            // SAFETY: made by `page` above; its entries are not used again.
-            drop(unsafe { std::boxed::Box::from_raw(at as *mut Page) });
-            (at, pages) = (ring.pop_spill(), pages + 1);
-        }
-        assert_eq!((pages, ring.pending()), (3, 0));
-        assert!(seen.iter().all(|&seen| seen));
+        // Another block to free.
+        filled(&mut ring);
+        // SAFETY: the block is this test's.
+        unsafe { last.write(entry(2).ptr as u64) };
+        assert_eq!(ring.pop_burst().err(), Some(3));
+        assert_eq!(ring.pending(), 0);
+        // The record that the same block had in an earlier chain.
+        filled(&mut ring);
+        // SAFETY: as above.
+        let old = unsafe { last.cast::<[u64; 2]>().read() };
+        while ring.pop_burst().expect("sealed").is_some() {}
+        filled(&mut ring);
+        // SAFETY: as above.
+        unsafe { last.cast::<[u64; 2]>().write(old) };
+        assert_eq!(ring.pop_burst().err(), Some(3));
+        drop(blocks);
     }
 
     #[test]
@@ -1187,10 +1316,10 @@ mod allocation_failure_tests {
 
         use super::{
             defer_irq_free, deferred_irq_free_stats, drain_deferred_irq_frees, BumpAllocator,
-            DEFERRED_IRQ_FREE_RING, SPILL_ENTRIES,
+            BURST_BATCH, DEFERRED_IRQ_FREE_RING,
         };
 
-        const BURST: usize = DEFERRED_IRQ_FREE_RING + SPILL_ENTRIES + 40;
+        const BURST: usize = DEFERRED_IRQ_FREE_RING + 2 * BURST_BATCH + 40;
         static HELD: narf_lib::sync::IrqSafeSpinLock<[usize; BURST]> =
             narf_lib::sync::IrqSafeSpinLock::new([0; BURST]);
         let layout = Layout::from_size_align(64, 16).expect("layout");

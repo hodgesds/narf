@@ -3246,11 +3246,16 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   atomic-scope) callers onto the atomic form whether or not flags
   were spelled — no silent blocking anywhere in the tree. Atomic
   frees park in the magazine/reserve or queue on the freeing CPU's
-  deferred-free ring, which goes on in pages of its own when it is full
-  (only a machine without a free page leaks, counted), completed by
+  deferred-free ring, completed by
   the executor maintenance drain — never inline, where a large/domain
   free would unmap under `pt_lock`; `heap_backend::dealloc_shared`
-  takes the same path. The module heap (`domain_heap`) gives the blocks
+  takes the same path. A burst that fills the ring goes on through the
+  freed blocks themselves (Linux `defer_free`), so it needs no memory and
+  loses nothing. A domain can write to a block it gave up, so each record is
+  written and read with the owner's key and carries a keyed hash of its
+  contents, its block and its place in the chain; a record that does not
+  match ends the drain of its chain, counted, and frees nothing.
+  The module heap (`domain_heap`) gives the blocks
   of a large free back at once but leaves its pages mapped for the
   domain's next allocation. DMA coherent allocation remains
   sleepable claim/install; `try_alloc_pages_atomic_zoned` is the
