@@ -147,9 +147,9 @@ pub fn add() -> Result<u32, FsError> {
         let mut names = NAMES.lock();
         while names.len() <= number as usize {
             let name = format!("zram{}", names.len());
-            names.push(Box::leak(name.into_boxed_str()));
+            names.push(narf_lib::shared_alloc::shared_static_str(&name));
         }
-        let device = Arc::new(ZramDevice {
+        let device = narf_lib::sync::shared_arc(ZramDevice {
             number,
             name: names[number as usize],
             state: IrqSafeSpinLock::new(State {

@@ -428,7 +428,7 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         // the instance domain for the report closure.
         let instance = self.instance;
         let mut report = |fd: i32| {
-            let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
+            let _scope = enter_instance(instance);
             report(fd)
         };
         self.service_instance(|inner| inner.install_sync_file(fences, &mut report))
@@ -449,7 +449,7 @@ impl IoctlContext for ScopedIoctlContext<'_> {
         let instance = self.instance;
         let mut make_hint = || {
             let hint = {
-                let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
+                let _scope = enter_instance(instance);
                 make_hint()
             }?;
             Some(scoped_box(instance, hint))
@@ -670,6 +670,85 @@ pub fn shared_fence(fence: Arc<dyn DrmFence>, instance: DomainId) -> Arc<dyn Drm
     })
 }
 
+/// The most of a write that [`SharedVmap`] copies at a time. An importer calls
+/// it with its locks held, where a larger allocation may fail.
+const VMAP_BOUNCE: usize = 16 * 1024;
+
+/// A dma-buf's kernel mapping behind a shared `Arc` header: the importer's
+/// driver writes through it and drops it in its own domain, and the exporter's
+/// objects behind it are the exporter's memory.
+struct SharedVmap {
+    inner: Option<Arc<dyn crate::dma_buf::DmaBufVmap>>,
+    instance: DomainId,
+}
+
+impl crate::dma_buf::DmaBufVmap for SharedVmap {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), FsError> {
+        let inner = self.inner.as_ref().ok_or(FsError::NoDevice)?;
+        if data.is_empty() || narf_memory::is_shared(data) {
+            let _scope = enter_instance(self.instance);
+            return inner.write(offset, data);
+        }
+        // The importer's own memory, which the exporter's domain cannot read.
+        let mut bounce = narf_lib::sync::with_shared_alloc(|| {
+            Vec::<u8>::with_capacity(data.len().min(VMAP_BOUNCE))
+        });
+        let mut at = offset;
+        for piece in data.chunks(VMAP_BOUNCE) {
+            bounce.clear();
+            bounce.extend_from_slice(piece);
+            let _scope = enter_instance(self.instance);
+            inner.write(at, &bounce)?;
+            at += piece.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SharedVmap {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _scope = enter_instance(self.instance);
+            drop(inner);
+        }
+    }
+}
+
+/// What a file of `instance` answers to [`FileOps::dma_buf_vmap`]: `map` polled
+/// in the instance domain, and its mapping behind a shared wrapper that enters
+/// the domain for each write and for the drop.
+pub fn scope_vmap<'a>(
+    instance: DomainId,
+    map: FsFuture<'a, Arc<dyn crate::dma_buf::DmaBufVmap>>,
+) -> FsFuture<'a, Arc<dyn crate::dma_buf::DmaBufVmap>> {
+    if instance == DomainId::FRAME {
+        return map;
+    }
+    let _scope = enter_instance(instance);
+    scope_future(
+        instance,
+        Box::pin(async move {
+            let inner = Some(map.await?);
+            let shared: Arc<dyn crate::dma_buf::DmaBufVmap> =
+                narf_lib::sync::shared_arc(SharedVmap { inner, instance });
+            Ok(shared)
+        }),
+    )
+}
+
+/// [`FileOps::show_fdinfo`] of a file of `instance`: `show` writes its lines in
+/// the instance domain. `out` is the caller's, so it grows in shared memory.
+pub fn scope_fdinfo(
+    instance: DomainId,
+    out: &mut alloc::string::String,
+    show: impl FnOnce(&mut alloc::string::String),
+) {
+    let _scope = enter_instance(instance);
+    let mut lines = alloc::string::String::new();
+    show(&mut lines);
+    narf_lib::sync::with_shared_alloc(|| out.push_str(&lines));
+}
+
 /// A future that re-enters the instance domain around every poll
 /// and around its drop. The inner future's state was allocated in
 /// the instance domain (the handler prologue ran there), so
@@ -693,7 +772,7 @@ impl<T> Future for ScopedFuture<'_, T> {
     type Output = Result<T, FsError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(self.domain);
+        let _scope = enter_instance(self.domain);
         self.inner
             .as_mut()
             .expect("scoped future polled after drop")
@@ -705,7 +784,7 @@ impl<T> Future for ScopedFuture<'_, T> {
 impl<T> Drop for ScopedFuture<'_, T> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(self.domain);
+            let _scope = enter_instance(self.domain);
             drop(inner);
         }
     }
@@ -749,8 +828,30 @@ fn valid_instance(instance: DomainId) -> bool {
 /// there is nothing to enter. Nested entry in the same domain is
 /// likewise a no-op, so a forwarding layer under an outer scope
 /// composes.
-pub fn enter_instance(instance: DomainId) -> narf_scheduler::domain_scope::BuiltinDomainScope {
-    narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance)
+///
+/// A file of the block family ([`DomainId::DRIVER_1`]: disks, loop, zram, nbd,
+/// device-mapper, sg, NVMe and MTD nodes) allocates shared memory. What its
+/// calls leave behind is a disk, a partition, a mapping table or a request,
+/// and those are used by filesystems and swap in the domain of any system
+/// call, by the block workers and by sysfs. Only the rights are the
+/// instance's; key material takes itself out with
+/// [`narf_memory::OwnAllocScope`].
+pub fn enter_instance(instance: DomainId) -> InstanceScope {
+    let scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
+    InstanceScope {
+        _shared: (instance == DomainId::DRIVER_1)
+            .then(narf_lib::shared_alloc::SharedAllocScope::enter),
+        _scope: scope,
+    }
+}
+
+/// An open [`enter_instance`]; the caller's domain is back when it is dropped.
+#[derive(Debug)]
+#[must_use = "the instance scope ends when the guard is dropped"]
+pub struct InstanceScope {
+    /// Closed before the domain is left.
+    _shared: Option<narf_lib::shared_alloc::SharedAllocScope>,
+    _scope: narf_scheduler::domain_scope::BuiltinDomainScope,
 }
 
 /// Box a [`ScopedFuture`] in shared memory. The caller polls and drops
@@ -837,7 +938,7 @@ pub fn scope_ioctl<'a>(
     let context_ref: &'a dyn IoctlContext =
         unsafe { &*(&*context as *const ScopedIoctlContext<'a>) };
     let inner = {
-        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
+        let _scope = enter_instance(instance);
         make(context_ref)
     };
     narf_lib::sync::with_shared_alloc(|| -> FsFuture<'a, u64> {
@@ -867,7 +968,7 @@ pub fn scope_ioctl_async<'a, T: 'a>(
         return make();
     }
     let inner = {
-        let _scope = narf_scheduler::domain_scope::BuiltinDomainScope::enter(instance);
+        let _scope = enter_instance(instance);
         make()
     };
     scoped_box(instance, inner)
@@ -1331,4 +1432,144 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("filesystem/ioctl-domain", smoke_mmap_backing_is_shared);
+
+    /// What an ioctl of a block device leaves behind is used by every task;
+    /// the ones of other drivers keep their own memory.
+    fn smoke_block_files_allocate_shared_memory() -> TestResult {
+        let _caller =
+            narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        let made = {
+            let _instance = enter_instance(DomainId::DRIVER_1);
+            Arc::new(AtomicU64::new(1))
+        };
+        if !narf_memory::is_shared(&*made) {
+            return TestResult::Fail("a block file's ioctl allocated its driver's own memory");
+        }
+        let polled = scope_future(
+            DomainId::DRIVER_1,
+            Box::pin(async { Ok(Arc::new(AtomicU64::new(2))) }),
+        );
+        match narf_scheduler::block_on_spin(polled) {
+            Ok(later) if narf_memory::is_shared(&*later) => {}
+            _ => return TestResult::Fail("a later poll allocated its driver's own memory"),
+        }
+        let own = {
+            let _instance = enter_instance(DomainId::DRIVER_1);
+            let _own = narf_memory::OwnAllocScope::enter();
+            Arc::new(AtomicU64::new(3))
+        };
+        let of_another = {
+            let _instance = enter_instance(DomainId::DRIVER_3);
+            Arc::new(AtomicU64::new(4))
+        };
+        if narf_memory::is_shared(&*own) != narf_memory::is_shared(&*of_another) {
+            return TestResult::Fail("OwnAllocScope did not close the window");
+        }
+        // Each belongs to its domain, so it is dropped there.
+        {
+            let _instance = enter_instance(DomainId::DRIVER_1);
+            drop(own);
+        }
+        let _instance = enter_instance(DomainId::DRIVER_3);
+        drop(of_another);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/ioctl-domain",
+        smoke_block_files_allocate_shared_memory
+    );
+
+    /// The memory behind a kernel mapping, as its exporter keeps it.
+    struct RecordingMap {
+        written: narf_lib::sync::IrqSafeSpinLock<Vec<u8>>,
+        domains: Arc<AtomicU64>,
+        _dropped: DropRecorder,
+    }
+
+    impl crate::dma_buf::DmaBufVmap for RecordingMap {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), FsError> {
+            let here = narf_arch::current_domain_byte();
+            self.domains.fetch_or(1 << here, Ordering::AcqRel);
+            let mut written = self.written.lock();
+            if written.len() as u64 != offset {
+                return Err(FsError::InvalidData);
+            }
+            written.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    /// A camera's driver writes a frame into a card's buffer: from its own
+    /// memory, in the card's domain, and it drops the mapping in its own.
+    fn smoke_dma_buf_vmap_crosses_drivers() -> TestResult {
+        let domains = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(u64::MAX));
+        let (seen, gone) = (domains.clone(), dropped.clone());
+        let _importer = narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::DRIVER_3);
+        let map = {
+            // As the exporter's `dma_buf_vmap` does.
+            let _exporter = enter_instance(DomainId::DRIVER_2);
+            scope_vmap(
+                DomainId::DRIVER_2,
+                Box::pin(async move {
+                    let map: Arc<dyn crate::dma_buf::DmaBufVmap> = Arc::new(RecordingMap {
+                        written: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+                        domains: seen,
+                        _dropped: DropRecorder(gone),
+                    });
+                    Ok(map)
+                }),
+            )
+        };
+        let Ok(map) = narf_scheduler::block_on_spin(map) else {
+            return TestResult::Fail("the exporter's mapping failed");
+        };
+        if !narf_memory::is_shared(&*map) {
+            return TestResult::Fail("the importer holds the exporter's own memory");
+        }
+        // More than goes through at once.
+        let frame = alloc::vec![0x5au8; VMAP_BOUNCE + 7];
+        if map.write(0, &frame).is_err() || map.write(frame.len() as u64, &frame[..1]).is_err() {
+            return TestResult::Fail("the pieces of a write are not in order");
+        }
+        if domains.load(Ordering::Acquire) != 1 << DomainId::DRIVER_2.raw() {
+            return TestResult::Fail("a write ran outside the exporter's domain");
+        }
+        drop(map);
+        if dropped.load(Ordering::Acquire) != u64::from(DomainId::DRIVER_2.raw()) {
+            return TestResult::Fail("the mapping was dropped outside the exporter's domain");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/ioctl-domain",
+        smoke_dma_buf_vmap_crosses_drivers
+    );
+
+    /// The text of `/proc/<pid>/fdinfo/<fd>` stays the reader's.
+    fn smoke_fdinfo_is_the_readers() -> TestResult {
+        let _reader =
+            narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        let mut out = alloc::string::String::from("pos:\t0\n");
+        let line = "drm-driver:\tnarf\n";
+        let mut domain = u8::MAX;
+        scope_fdinfo(DomainId::DRIVER_2, &mut out, |lines| {
+            domain = narf_arch::current_domain_byte();
+            for _ in 0..64 {
+                lines.push_str(line);
+            }
+        });
+        if domain != DomainId::DRIVER_2.raw() {
+            return TestResult::Fail("the driver's lines were made outside its domain");
+        }
+        if !narf_memory::is_shared(out.as_str()) {
+            return TestResult::Fail("the reader's text grew in the driver's memory");
+        }
+        if out.len() == 7 + 64 * line.len() && out.starts_with("pos:\t0\ndrm-driver:") {
+            TestResult::Pass
+        } else {
+            TestResult::Fail("the text is not the reader's and then the driver's")
+        }
+    }
+    kernel_test_in!("filesystem/ioctl-domain", smoke_fdinfo_is_the_readers);
 }

@@ -166,6 +166,20 @@ only, and mask/seq/identity leave by value
 arm/disarm path runs through that accessor, so arming a
 non-FRAME cell registers its waiter in the instance domain.
 
+A file of the block family is the exception to instance-keyed memory:
+`enter_instance(DRIVER_1)` opens a shared-allocation window as well.
+Its ioctls build disks, partitions, mapping tables and requests, which
+filesystems, swap, the block workers and sysfs use in other domains.
+The scope still has only DRIVER_1's rights. The hex key of a `crypt`
+table is read into a buffer of DRIVER_1's own (`OwnAllocScope`), and
+the key it spells is KEYS memory from the first byte to the last.
+
+What another driver holds of an instance goes through a shared
+wrapper that enters the instance domain: `shared_file`,
+`shared_fence`, `scope_vmap` for the kernel mapping of a dma-buf, and
+`scope_fdinfo` for the text that a reader of `/proc/<pid>/fdinfo`
+collects.
+
 ## Remainder, honestly
 
 - Scoped and landed: the mechanisms (workqueue, `DomainTask`,
