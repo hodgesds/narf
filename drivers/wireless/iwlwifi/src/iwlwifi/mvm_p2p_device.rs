@@ -269,32 +269,35 @@ impl Device {
         activity: RocActivity,
         public: bool,
     ) -> Result<(), &'static str> {
-        let prepared = owner
-            .p2p_prepare(
+        let prepared = crate::future_heap::build(|| {
+            owner.p2p_prepare(
                 request.clone(),
                 channel,
                 &self.environment.ap_policy,
                 source,
             )
-            .await?;
+        })
+        .await?;
         let rx = owner
             .identity()
             .ok_or("MVM P2P original NVM disappeared")?
             .1
             .rx_chains;
         let hw = owner.p2p_hardware();
-        hw.p2p_begin_native(
-            request,
-            &self.environment.ap_policy,
-            channel,
-            &self.channels,
-            rx,
-            Some(prepared),
-            cookie,
-            duration,
-            activity,
-            public,
-        )
+        crate::future_heap::build(|| {
+            hw.p2p_begin_native(
+                request,
+                &self.environment.ap_policy,
+                channel,
+                &self.channels,
+                rx,
+                Some(prepared),
+                cookie,
+                duration,
+                activity,
+                public,
+            )
+        })
         .await?;
         let deadline = narf_time::Deadline::after_ms(2000);
         while !hw.p2p_granted(channel.frequency()) {

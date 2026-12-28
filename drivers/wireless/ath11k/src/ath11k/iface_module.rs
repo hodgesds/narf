@@ -837,7 +837,7 @@ impl ModuleNetdev {
     /// One runtime service stages up to a full `DP_SERVICE_BUDGET`
     /// batch; drain all of it here in `NAPI_POLL_WEIGHT` chunks with
     /// executor yields between chunks (the built-in path's
-    /// `deliver_chunked`), instead of 64 frames per turn and three
+    /// `receive`), instead of 64 frames per turn and three
     /// extra service passes for the rest (#3721 slice 5). The runtime
     /// lock is released before delivery, so yielding holds nothing.
     pub async fn service_once(&self) -> usize {

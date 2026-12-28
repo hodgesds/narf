@@ -27,6 +27,10 @@ pub use narf_drivers_storage_ata_piix as ata_piix;
 pub use narf_drivers_storage_megaraid::megaraid;
 #[cfg(feature = "mpt3sas")]
 pub use narf_drivers_storage_mpt3sas::mpt3sas;
+#[cfg(feature = "mptfusion")]
+pub use narf_drivers_storage_mptfusion as mptfusion;
+#[cfg(feature = "nbd")]
+pub use narf_drivers_storage_nbd as nbd;
 #[cfg(feature = "pvscsi")]
 pub use narf_drivers_storage_pvscsi as pvscsi;
 #[cfg(feature = "rtsx")]
@@ -44,6 +48,21 @@ pub use narf_drivers_storage_mtd as mtd;
 // Shared SD/MMC/UFS helpers (emmc, sd_proto, ufs, req_gate) live in core.
 pub use narf_drivers_storage_core::*;
 
+// For the smokes, which are its only use.
+#[cfg(all(
+    feature = "ahci",
+    feature = "ata_piix",
+    feature = "megaraid",
+    feature = "mpt3sas",
+    feature = "pvscsi",
+    feature = "rtsx",
+    feature = "sdhci",
+    feature = "smartpqi",
+    feature = "vmd",
+    target_arch = "x86_64"
+))]
+mod creator;
+
 // Smokes reach into driver + helper internals via the re-exports above, so
 // gate on all driver features. `default` enables them all.
 #[cfg(all(
@@ -51,6 +70,8 @@ pub use narf_drivers_storage_core::*;
     feature = "ata_piix",
     feature = "megaraid",
     feature = "mpt3sas",
+    feature = "mptfusion",
+    feature = "nbd",
     feature = "pvscsi",
     feature = "rtsx",
     feature = "sdhci",
@@ -65,6 +86,8 @@ mod scsi_tests;
     feature = "ata_piix",
     feature = "megaraid",
     feature = "mpt3sas",
+    feature = "mptfusion",
+    feature = "nbd",
     feature = "pvscsi",
     feature = "rtsx",
     feature = "sdhci",
@@ -86,8 +109,8 @@ mod vmd_domain_tests;
 /// set by construction, and a driver added to that fn without its
 /// entry here trips the census the same way a missing
 /// `STORAGE_GROUP_NAMES` entry would. `sdhci` owns three names
-/// (its Subsys registration plus the two Late monitors); `rtsx`
-/// and `pvscsi` own two each; `vmd` owns the Device-stage `intel-vmd`.
+/// (its Subsys registration plus the two Late monitors); `rtsx`,
+/// `mptfusion` and `pvscsi` own two each; `vmd` owns the Device-stage `intel-vmd`.
 pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     #[cfg(feature = "ahci")]
     "ahci",
@@ -99,15 +122,21 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "smartpqi",
     #[cfg(feature = "mpt3sas")]
     "mpt3sas",
+    #[cfg(feature = "mptfusion")]
+    "mptfusion",
+    #[cfg(feature = "nbd")]
+    "nbd",
     #[cfg(feature = "pvscsi")]
     "pvscsi",
     #[cfg(feature = "sdhci")]
     "sdhci",
     #[cfg(feature = "rtsx")]
     "rtsx",
+    #[cfg(feature = "mptfusion")]
+    "mptfusion-monitor",
     #[cfg(feature = "pvscsi")]
     "pvscsi-monitor",
-    #[cfg(any(feature = "ata_piix", feature = "pvscsi"))]
+    #[cfg(any(feature = "ata_piix", feature = "mptfusion", feature = "pvscsi"))]
     "scsi-media-monitor",
     #[cfg(feature = "rtsx")]
     "rtsx-card-poll",
@@ -133,6 +162,8 @@ pub fn register_initcalls() {
         feature = "ata_piix",
         feature = "megaraid",
         feature = "mpt3sas",
+        feature = "mptfusion",
+        feature = "nbd",
         feature = "pvscsi",
         feature = "rtsx",
         feature = "sdhci",
@@ -169,6 +200,16 @@ pub fn register_initcalls() {
         narf_drivers_storage_mpt3sas::register();
         InitResult::Ok
     });
+    #[cfg(feature = "mptfusion")]
+    narf_init::register(Stage::Subsys, "mptfusion", || {
+        narf_drivers_storage_mptfusion::register();
+        InitResult::Ok
+    });
+    #[cfg(feature = "nbd")]
+    narf_init::register(Stage::Subsys, "nbd", || {
+        narf_drivers_storage_nbd::register();
+        InitResult::Ok
+    });
     #[cfg(feature = "pvscsi")]
     narf_init::register(Stage::Subsys, "pvscsi", || {
         narf_drivers_storage_pvscsi::register();
@@ -184,6 +225,17 @@ pub fn register_initcalls() {
         narf_drivers_storage_rtsx::register();
         InitResult::Ok
     });
+    // Fusion-MPT monitor: the controller's health, overdue commands, and the
+    // devices that come and go. NotPresent when no adapter probed (the USB
+    // supervisor rule).
+    #[cfg(feature = "mptfusion")]
+    narf_init::register(Stage::Late, "mptfusion-monitor", || {
+        if !narf_drivers_storage_mptfusion::is_probed() {
+            return InitResult::NotPresent;
+        }
+        narf_drivers_storage_mptfusion::spawn_monitor_task();
+        InitResult::Ok
+    });
     // PVSCSI monitor: recovers overdue queued commands and follows the
     // adapter's hot-plug messages. NotPresent when no adapter probed (the
     // USB supervisor rule).
@@ -196,12 +248,14 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     // CD-ROM drives report a changed medium only when asked.
-    #[cfg(any(feature = "ata_piix", feature = "pvscsi"))]
+    #[cfg(any(feature = "ata_piix", feature = "mptfusion", feature = "pvscsi"))]
     narf_init::register(Stage::Late, "scsi-media-monitor", || {
         #[cfg(feature = "ata_piix")]
         let probed = narf_drivers_storage_ata_piix::is_probed();
         #[cfg(not(feature = "ata_piix"))]
         let probed = false;
+        #[cfg(feature = "mptfusion")]
+        let probed = probed || narf_drivers_storage_mptfusion::is_probed();
         #[cfg(feature = "pvscsi")]
         let probed = probed || narf_drivers_storage_pvscsi::is_probed();
         if !probed {

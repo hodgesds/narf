@@ -83,7 +83,7 @@ fn smoke_nvme_mq_dropped_future_releases_only_on_completion() -> TestResult {
     };
     let q = queue_of(&fx.ctrl);
     let tags = q.tag_count();
-    let Ok(payload) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(payload) = alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc_coherent failed");
     };
     let payload = Arc::new(payload);
@@ -146,7 +146,7 @@ fn smoke_nvme_mq_teardown_resets_inflight_and_refuses_posts() -> TestResult {
     };
     let q = queue_of(&fx.ctrl);
     let tags = q.tag_count();
-    let Ok(payload) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(payload) = alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc_coherent failed");
     };
     let payload = Arc::new(payload);
@@ -574,7 +574,7 @@ fn smoke_nvme_mq_concurrent_requests_overlap_qemu() -> TestResult {
     let dev = Arc::new(super::NvmeBlockDevice);
     let serial_start = narf_time::now_cycles();
     for i in 0..N {
-        let buf = alloc_coherent(bytes, DomainId::DRIVER_0).expect("alloc");
+        let buf = alloc_coherent(bytes, DomainId::DRIVER_1).expect("alloc");
         let cap = register_with_cap(buf);
         let req = BlockRequest {
             op: BlockOp::Read,
@@ -599,7 +599,7 @@ fn smoke_nvme_mq_concurrent_requests_overlap_qemu() -> TestResult {
     // Buffers first: the timed batch is posting + waiting, nothing else.
     let mut caps = Vec::new();
     for _ in 0..N {
-        let buf = alloc_coherent(bytes, DomainId::DRIVER_0).expect("alloc");
+        let buf = alloc_coherent(bytes, DomainId::DRIVER_1).expect("alloc");
         caps.push(register_with_cap(buf));
     }
     let batch_start = narf_time::now_cycles();
@@ -713,10 +713,10 @@ fn smoke_nvme_mq_concurrent_integrity_qemu() -> TestResult {
         futs.push(Box::pin(async move {
             let seed = (i as u8).wrapping_mul(7).wrapping_add(3);
             let lba = 8192 + (i as u64) * BLOCKS as u64;
-            let wbuf = alloc_coherent(bytes, DomainId::DRIVER_0).expect("alloc");
+            let wbuf = alloc_coherent(bytes, DomainId::DRIVER_1).expect("alloc");
             fill(&wbuf, seed);
             let wcap = register_with_cap(wbuf);
-            let rbuf = alloc_coherent(bytes, DomainId::DRIVER_0).expect("alloc");
+            let rbuf = alloc_coherent(bytes, DomainId::DRIVER_1).expect("alloc");
             let rcap = register_with_cap(rbuf);
             let mut ok = true;
             for round in 0..3u8 {
@@ -793,11 +793,11 @@ fn sg_pages(n: usize, len: usize) -> Option<(Vec<DmaBuffer>, narf_io::sg::PageLi
     let mut keep = Vec::new();
     let mut frames = Vec::new();
     for _ in 0..n {
-        let b = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
+        let b = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
         frames.push(narf_memory::PhysAddr::new(b.dma_addr().raw()));
         keep.push(b);
     }
-    let list = narf_io::sg::PageList::new(frames, len, DomainId::DRIVER_0).ok()?;
+    let list = narf_io::sg::PageList::new(frames, len, DomainId::DRIVER_1).ok()?;
     Some((keep, list))
 }
 
@@ -1016,7 +1016,7 @@ fn xcpu_irq_wake_body() -> TestResult {
         async move {
             let dev = super::NvmeBlockDevice;
             for i in 0..N {
-                let Ok(buf) = alloc_coherent(bytes, DomainId::DRIVER_0) else {
+                let Ok(buf) = alloc_coherent(bytes, DomainId::DRIVER_1) else {
                     XCPU_FAILS.fetch_add(1, Ordering::AcqRel);
                     break;
                 };
@@ -1110,7 +1110,7 @@ fn isr_and_missed() -> (u64, u64) {
 /// One read of `blocks` at `lba` through the queued block path, with its
 /// own buffer. `true` when it succeeded.
 async fn bridged_read(lba: u64, blocks: u32, bytes: usize) -> bool {
-    let Ok(buf) = alloc_coherent(bytes, DomainId::DRIVER_0) else {
+    let Ok(buf) = alloc_coherent(bytes, DomainId::DRIVER_1) else {
         return false;
     };
     let cap = register_with_cap(buf);
@@ -1400,7 +1400,7 @@ fn smoke_nvme_mq_discard_needs_no_gate_qemu() -> TestResult {
         // Write Zeroes ignores the buffer its request carries (#927).
         dev.write(LBA - 1, span, &pattern)
             .map_err(|_| "pattern write failed")?;
-        let buf = alloc_coherent(N as usize * lba_bytes, DomainId::DRIVER_0)
+        let buf = alloc_coherent(N as usize * lba_bytes, DomainId::DRIVER_1)
             .map_err(|_| "buffer allocation failed")?;
         // SAFETY: a fresh buffer of exactly this length.
         unsafe { core::ptr::write_bytes(buf.cpu_mut_ptr::<u8>(), 0xA5, buf.len()) };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AX210+ TX queue with single-frame and cumulative Block Ack completion.
 //! The allocation command exposes DMA
@@ -13,7 +14,7 @@ use narf_io::DmaBuffer;
 
 use super::{
     boot_context::{put16, put32, put64},
-    runtime::{dma_alloc, dma_barrier, write_dma},
+    runtime::{dma_barrier, write_dma},
     transport::IwlMmio,
     tx_gen2,
 };
@@ -28,6 +29,7 @@ pub(in crate::iwlwifi) const HOST_PROTECTED: u32 = 1 << 31;
 
 #[derive(Debug)]
 pub struct DataQueue {
+    dma_device: narf_io::DmaDevice,
     pre_ax210: bool,
     descriptors: DmaBuffer,
     byte_counts: DmaBuffer,
@@ -52,10 +54,17 @@ impl DataQueue {
     pub(super) fn for_format(
         format: super::rx_rfh::CompletionFormat,
     ) -> Result<Self, &'static str> {
+        Self::for_format_for(narf_io::DmaDevice::coherent(), format)
+    }
+    pub(super) fn for_format_for(
+        dma_device: narf_io::DmaDevice,
+        format: super::rx_rfh::CompletionFormat,
+    ) -> Result<Self, &'static str> {
         Ok(Self {
             pre_ax210: format == super::rx_rfh::CompletionFormat::Qu,
-            descriptors: dma_alloc(DEPTH * 256)?,
-            byte_counts: dma_alloc(2048)?,
+            descriptors: super::runtime::dma_alloc_for(&dma_device, DEPTH * 256)?,
+            byte_counts: super::runtime::dma_alloc_for(&dma_device, 2048)?,
+            dma_device,
             pending: (0..DEPTH).map(|_| None).collect(),
             id: None,
             station_tid: None,
@@ -456,7 +465,7 @@ impl DataQueue {
         put32(&mut bytes, 20, rate.unwrap_or(0));
         bytes[mac_offset..mac_offset + header_len].copy_from_slice(&frame[..header_len]);
         bytes[mac_offset + header_len + padding..].copy_from_slice(&frame[header_len..]);
-        let dma = dma_alloc(bytes.len())?;
+        let dma = super::runtime::dma_alloc_for(&self.dma_device, bytes.len())?;
         write_dma(&dma, 0, &bytes);
         let mut descriptor = tx_gen2::TfhTfd::default();
         descriptor

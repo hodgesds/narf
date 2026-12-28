@@ -20,7 +20,7 @@ pub(super) fn waitid_set_error(ctx: &mut dyn TrapContext, infop: u64, errno: i64
     ctx.set_return(errno_ret(errno));
 }
 
-fn waitid_write_empty_infop(infop: u64) -> Result<(), u64> {
+pub(super) fn waitid_write_empty_infop(infop: u64) -> Result<(), u64> {
     if infop == 0 {
         return Ok(());
     }
@@ -52,14 +52,8 @@ pub(crate) fn sys_waitid(ctx: &mut dyn TrapContext) {
     // WNOHANG|WNOWAIT) precisely so it can still read /proc/$PID (the
     // "is this my child" PPid check) before reaping with waitid(P_PID).
 
-    const VALID_WAIT_OPTIONS: u32 = WNOHANG
-        | WUNTRACED
-        | WEXITED
-        | WCONTINUED
-        | WNOWAIT
-        | __WNOTHREAD
-        | __WCLONE
-        | __WALL;
+    const VALID_WAIT_OPTIONS: u32 =
+        WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | __WNOTHREAD | __WCLONE | __WALL;
     if options & !VALID_WAIT_OPTIONS != 0 || options & (WUNTRACED | WEXITED | WCONTINUED) == 0 {
         waitid_set_error(ctx, infop, EINVAL);
         return;

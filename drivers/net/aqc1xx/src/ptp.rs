@@ -1155,10 +1155,10 @@ pub fn aq_ptp_isr(nic: &Arc<AqNic>) {
 
 /// The PTP NAPI instance and its generation, for its poll task (after
 /// `aq_ptp_ring_start`'s `napi_enable`).
-pub(crate) fn aq_ptp_napi(nic: &AqNicInner) -> Option<(Arc<crate::vec::AqNapi>, u32)> {
+pub(crate) fn aq_ptp_napi(nic: &AqNicInner) -> Option<(Arc<crate::vec::AqNapi>, u32, u32)> {
     let ptp = nic.aq_ptp.as_ref()?;
     ptp.napi_enabled
-        .then(|| (ptp.napi.clone(), ptp.napi.generation()))
+        .then(|| (ptp.napi.clone(), ptp.napi.generation(), ptp.idx_ptp_vector))
 }
 
 /// `aq_ptp_xmit(aq_nic, skb)`: queue `frame` on the PTP TX ring. A

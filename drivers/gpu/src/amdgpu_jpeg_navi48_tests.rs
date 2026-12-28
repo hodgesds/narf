@@ -443,7 +443,7 @@ fn fixture_capacity(capacity: u64) -> (Pool, Engine<Fake>, Irqs) {
     let pool = unsafe { Pool::from_owned_range(map, GPU) }.unwrap();
     let signals = Arc::new([AtomicU32::new(7), AtomicU32::new(9)]);
     let io = Fake {
-        sram: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(None)),
+        sram: Arc::new(narf_lib::sync::SharedRegistryLock::new(None)),
         picture: decode_tests::Model::default(),
         regs: BTreeMap::from([
             (NBIO + u64::from(RANGE) * 4, RANGE_VALUE),
@@ -483,7 +483,8 @@ fn fixture_capacity(capacity: u64) -> (Pool, Engine<Fake>, Irqs) {
     };
     let engine = Engine {
         io,
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             vcn: VCN,
             nbio: NBIO,

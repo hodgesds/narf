@@ -1787,6 +1787,19 @@ fn controller_of(idx: usize) -> Option<alloc::sync::Arc<crate::xhci::Xhci>> {
     crate::xhci::controller_by_id(dev.controller)
 }
 
+/// Spawn `pump`, which takes the completions of one of record `idx`'s
+/// endpoints, where its controller's interrupt goes.
+fn spawn_pump(
+    idx: usize,
+    pump: impl core::future::Future<Output = ()> + Send + 'static,
+) -> narf_scheduler::TaskId {
+    let controller = {
+        let g = RNDIS_DEVICES.lock();
+        g.get(idx).map_or(u8::MAX, |dev| dev.controller)
+    };
+    crate::giveback::spawn_giveback(controller, pump)
+}
+
 /// RX buffer length for a device: its negotiated
 /// MaxTransferSize, clamped to `[RX_BUFFER_MIN, RX_BUFFER_MAX]`.
 /// A zero/undersized device value falls back to the host offer.
@@ -2223,13 +2236,9 @@ pub async fn try_bind_rndis_already_addressed(
             }
         }
     }
-    narf_scheduler::spawn(async move {
-        rndis_rx_pump(idx).await;
-    });
+    spawn_pump(idx, rndis_rx_pump(idx));
     if notif_dci != 0 {
-        narf_scheduler::spawn(async move {
-            rndis_notif_pump(idx).await;
-        });
+        spawn_pump(idx, rndis_notif_pump(idx));
     }
     narf_scheduler::spawn(async move {
         rndis_keepalive_pump(idx).await;
@@ -2306,9 +2315,7 @@ async fn rndis_rx_pump(idx: usize) {
                                 // re-introduce the !Send cycle
                                 // this restructure removes.
                                 if respawn_notif {
-                                    narf_scheduler::spawn(async move {
-                                        rndis_notif_pump(idx).await;
-                                    });
+                                    spawn_pump(idx, rndis_notif_pump(idx));
                                 }
                             }
                             Err(_) => break,
@@ -2443,14 +2450,10 @@ async fn rndis_keepalive_pump(idx: usize) {
                             // spawned `rndis_rx_pump` while
                             // `rndis_rx_pump` awaited inner).
                             if respawn_rx {
-                                narf_scheduler::spawn(async move {
-                                    rndis_rx_pump(idx).await;
-                                });
+                                spawn_pump(idx, rndis_rx_pump(idx));
                             }
                             if respawn_notif {
-                                narf_scheduler::spawn(async move {
-                                    rndis_notif_pump(idx).await;
-                                });
+                                spawn_pump(idx, rndis_notif_pump(idx));
                             }
                         }
                         Err(_) => break,

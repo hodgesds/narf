@@ -252,30 +252,41 @@ static CCID_NODES: IrqSafeSpinLock<Vec<Arc<CcidNode>>> = IrqSafeSpinLock::new(Ve
 /// fixtures register modelled transports directly.
 pub fn register_ccid_transport(transport: Arc<dyn CcidTransport>) -> usize {
     let num_slots = transport.num_slots();
-    let node = Arc::new(CcidNode {
-        transport,
-        shared: IrqSafeSpinLock::new(CcidShared::new()),
-    });
-    let idx = {
-        let mut g = CCID_NODES.lock();
-        let idx = g.len();
-        g.push(node);
-        idx
-    };
+    let idx = push_node(transport);
     register_sysfs(idx, num_slots);
     idx
 }
 
-/// Production registration: publish the class-driver reader at
-/// `CCID_READERS[reader_index]` as `/dev/ccid<reader_index>`.
-/// Called from the bind path, so node index == reader index by
-/// construction.
-pub fn register_reader(reader_index: usize) -> usize {
-    let node = register_ccid_transport(Arc::new(XhciTransport { reader_index }));
+/// Append `transport`'s node to the table; returns its index.
+fn push_node(transport: Arc<dyn CcidTransport>) -> usize {
+    let node = Arc::new(CcidNode {
+        transport,
+        shared: IrqSafeSpinLock::new(CcidShared::new()),
+    });
+    let mut nodes = CCID_NODES.lock();
+    nodes.push(node);
+    nodes.len() - 1
+}
+
+/// Production registration: append the bound `reader` to
+/// `CCID_READERS` and publish it as `/dev/ccid<N>`; returns its index
+/// there. Called from the bind path. The reader and its node are
+/// appended in one step, because the supervisors of two controllers
+/// bind readers at the same time and node N has to drive reader N.
+pub fn register_reader(reader: Arc<ccid::CcidReader>) -> usize {
+    let num_slots = reader.num_slots;
+    let (reader_index, node) = {
+        let mut readers = ccid::CCID_READERS.lock();
+        let reader_index = readers.len();
+        readers.push(reader);
+        let node = push_node(Arc::new(XhciTransport { reader_index }));
+        (reader_index, node)
+    };
+    register_sysfs(node, num_slots);
     // The slot-change pump serves bound readers only: it starts with the
     // first one, so a system without a reader runs no CCID timer.
     spawn_slot_change_pump();
-    node
+    reader_index
 }
 
 /// Number of published CCID nodes.
@@ -388,6 +399,8 @@ impl CcidFile {
 
 impl FileOps for CcidFile {
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
 
@@ -403,58 +416,74 @@ impl FileOps for CcidFile {
     /// last byte clears the pending flag so the next `write` is
     /// accepted.
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let n = {
-            let mut st = self.state.lock();
-            if !st.response_pending {
-                0
-            } else {
-                let off = offset as usize;
-                if off >= st.response.len() {
-                    // Fully consumed on a previous read whose offset
-                    // ran past the end: release the slot.
-                    st.response_pending = false;
-                    st.response.clear();
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let n = {
+                let mut st = self.state.lock();
+                if !st.response_pending {
                     0
                 } else {
-                    let n = (st.response.len() - off).min(buf.len());
-                    buf[..n].copy_from_slice(&st.response[off..off + n]);
-                    if off + n >= st.response.len() {
+                    let off = offset as usize;
+                    if off >= st.response.len() {
+                        // Fully consumed on a previous read whose offset
+                        // ran past the end: release the slot.
                         st.response_pending = false;
                         st.response.clear();
+                        0
+                    } else {
+                        let n = (st.response.len() - off).min(buf.len());
+                        buf[..n].copy_from_slice(&st.response[off..off + n]);
+                        if off + n >= st.response.len() {
+                            st.response_pending = false;
+                            st.response.clear();
+                        }
+                        n
                     }
-                    n
                 }
-            }
+            };
+            Box::pin(async move { Ok(n) })
         };
-        Box::pin(async move { Ok(n) })
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// Submit one raw APDU to the fd's slot and queue the response
     /// for `read`. Fails `Busy` while a previous response (or ATR)
     /// is unread — one command in flight per fd.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let (slot, transport) = {
-            let st = self.state.lock();
-            if st.response_pending {
-                return Box::pin(async move { Err(FsError::Busy) });
-            }
-            (st.slot, self.node.transport.clone())
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let (slot, transport) = {
+                let st = self.state.lock();
+                if st.response_pending {
+                    return narf_filesystem::ioctl_domain::scope_future(
+                        narf_lib::id::DomainId::DRIVER_3,
+                        Box::pin(async move { Err(FsError::Busy) }),
+                    );
+                }
+                (st.slot, self.node.transport.clone())
+            };
+            let apdu: Vec<u8> = buf.to_vec();
+            let len = apdu.len();
+            Box::pin(async move {
+                let response = transport.send_apdu(slot, &apdu).await.map_err(fs_err)?;
+                let mut st = self.state.lock();
+                st.response = response;
+                st.response_pending = true;
+                Ok(len)
+            })
         };
-        let apdu: Vec<u8> = buf.to_vec();
-        let len = apdu.len();
-        Box::pin(async move {
-            let response = transport.send_apdu(slot, &apdu).await.map_err(fs_err)?;
-            let mut st = self.state.lock();
-            st.response = response;
-            st.response_pending = true;
-            Ok(len)
-        })
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// Async ioctl surface: POWER_ON / POWER_OFF / SLOT_STATUS /
     /// SET_SLOT (module doc has the contract). The synchronous
     /// `ioctl` keeps the trait default (`Unsupported`): power
     /// operations await USB transfers and cannot run synchronously.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -520,6 +549,8 @@ impl FileOps for CcidFile {
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -533,6 +564,8 @@ impl FileOps for CcidFile {
 
     /// `st_rdev` = misc major(10) : (240 + node index).
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         ((CCID_MAJOR as u64) << 8) | (CCID_MINOR_BASE as u64 + self.index as u64)
     }
 
@@ -542,10 +575,14 @@ impl FileOps for CcidFile {
     /// Known wait-queue gap: the CCID bulk-in completion updates `state`
     /// without waking any poller, so a blocking poll keeps a bounded rescan.
     fn poll_requires_rescan(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let st = self.state.lock();
         let gen = self.node.shared.lock().change_gen;
         let mut readiness = 0;

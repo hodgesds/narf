@@ -57,6 +57,9 @@ pub mod amd_mp2_isp;
 pub mod intel_ipu3;
 pub mod intel_ipu6;
 
+#[cfg(target_arch = "x86_64")]
+mod creator;
+
 // ── devfs / sysfs bridge ────────────────────────────────────────────
 pub mod devfs_bridge;
 

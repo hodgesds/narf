@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 use super::*;
 use alloc::{vec, vec::Vec};
@@ -27,8 +28,10 @@ fn owner(words: &mut Vec<u32>, hardware: HwRev) -> PciBoot {
         },
     };
     PciBoot {
+        dma: crate::ath10k::platform::dma::DmaDevice::coherent(),
         mmio: Mmio {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sources: None,
             power: None,
             io: RawMmio(MmioRegion {
@@ -43,8 +46,19 @@ fn owner(words: &mut Vec<u32>, hardware: HwRev) -> PciBoot {
         hardware,
         registers,
         device,
-        resources: ManuallyDrop::new(Resources::allocate(hardware).unwrap()),
-        hif: ManuallyDrop::new(Some(hif::Runtime::allocate(hardware, allocate).unwrap())),
+        resources: ManuallyDrop::new(
+            Resources::allocate(
+                &crate::ath10k::platform::dma::DmaDevice::coherent(),
+                hardware,
+            )
+            .unwrap(),
+        ),
+        hif: ManuallyDrop::new(Some(
+            hif::Runtime::allocate(hardware, |len| {
+                allocate(&crate::ath10k::platform::dma::DmaDevice::coherent(), len)
+            })
+            .unwrap(),
+        )),
         hif_live: true,
         mission_pending: true,
         power_ready: true,

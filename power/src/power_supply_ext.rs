@@ -34,6 +34,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::{FsError, UeventAction};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 // ── Properties and their text values ──────────────────────────────────
 
@@ -263,13 +264,13 @@ pub trait PowerSupplyExt: Send + Sync {
 }
 
 struct Supply {
-    name: String,
-    path: String,
+    name: TcbString,
+    path: TcbString,
     kobj: Weak<Kobject>,
-    exts: Vec<Arc<dyn PowerSupplyExt>>,
+    exts: TcbVec<Arc<dyn PowerSupplyExt>>,
 }
 
-static SUPPLIES: IrqSafeSpinLock<Vec<Supply>> = IrqSafeSpinLock::new(Vec::new());
+static SUPPLIES: IrqSafeSpinLock<TcbVec<Supply>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// A published ACPI battery, as its hooks see it (`struct power_supply`).
 #[derive(Clone)]
@@ -302,7 +303,7 @@ pub struct BatteryListener {
     pub removed: fn(&PublishedBattery),
 }
 
-static LISTENERS: IrqSafeSpinLock<Vec<BatteryListener>> = IrqSafeSpinLock::new(Vec::new());
+static LISTENERS: IrqSafeSpinLock<TcbVec<BatteryListener>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// The ACPI battery driver published `name` (`sysfs_add_battery` then
 /// `battery_hook_add_battery`): record it, create its `extensions`
@@ -311,17 +312,17 @@ pub fn battery_published(name: &str, path: &str, kobj: &Arc<Kobject>) {
     // `power_supply_extension_group`: present on every supply.
     let _ = get_or_create_child(kobj, "extensions");
     SUPPLIES.lock().push(Supply {
-        name: String::from(name),
-        path: String::from(path),
+        name: TcbString::copy_from_str(name),
+        path: TcbString::copy_from_str(path),
         kobj: Arc::downgrade(kobj),
-        exts: Vec::new(),
+        exts: TcbVec::new(),
     });
     let battery = PublishedBattery {
         name: String::from(name),
         path: String::from(path),
         kobj: kobj.clone(),
     };
-    let listeners = LISTENERS.lock().clone();
+    let listeners: Vec<BatteryListener> = LISTENERS.lock().iter().copied().collect();
     for listener in listeners {
         (listener.added)(&battery);
     }
@@ -333,20 +334,20 @@ pub fn battery_unpublished(name: &str) {
     let Some(battery) = batteries().into_iter().find(|b| b.name == name) else {
         return;
     };
-    let listeners = LISTENERS.lock().clone();
+    let listeners: Vec<BatteryListener> = LISTENERS.lock().iter().copied().collect();
     for listener in listeners {
         (listener.removed)(&battery);
     }
     let names: Vec<&'static str> = SUPPLIES
         .lock()
         .iter()
-        .find(|s| s.name == name)
+        .find(|s| s.name.as_str() == name)
         .map(|s| s.exts.iter().map(|e| e.name()).collect())
         .unwrap_or_default();
     for ext in names {
         unregister_extension(name, ext);
     }
-    SUPPLIES.lock().retain(|s| s.name != name);
+    SUPPLIES.lock().retain(|s| s.name.as_str() != name);
 }
 
 /// The batteries published so far, newest first (`acpi_battery_list`
@@ -358,8 +359,8 @@ pub fn batteries() -> Vec<PublishedBattery> {
         .rev()
         .filter_map(|s| {
             Some(PublishedBattery {
-                name: s.name.clone(),
-                path: s.path.clone(),
+                name: String::from(s.name.as_str()),
+                path: String::from(s.path.as_str()),
                 kobj: s.kobj.upgrade()?,
             })
         })
@@ -388,7 +389,7 @@ pub fn register_extension(supply: &str, ext: Arc<dyn PowerSupplyExt>) -> Result<
         let mut supplies = SUPPLIES.lock();
         let s = supplies
             .iter_mut()
-            .find(|s| s.name == supply)
+            .find(|s| s.name.as_str() == supply)
             .ok_or(FsError::NoDevice)?;
         let clash = s.exts.iter().any(|e| {
             e.name() == ext.name() || e.properties().iter().any(|p| ext.properties().contains(p))
@@ -413,7 +414,7 @@ pub fn register_extension(supply: &str, ext: Arc<dyn PowerSupplyExt>) -> Result<
 pub fn unregister_extension(supply: &str, ext_name: &str) {
     let removed = {
         let mut supplies = SUPPLIES.lock();
-        let Some(s) = supplies.iter_mut().find(|s| s.name == supply) else {
+        let Some(s) = supplies.iter_mut().find(|s| s.name.as_str() == supply) else {
             return;
         };
         let Some(i) = s.exts.iter().position(|e| e.name() == ext_name) else {
@@ -485,8 +486,8 @@ pub fn uevent_lines(supply: &str) -> String {
     let exts: Vec<Arc<dyn PowerSupplyExt>> = SUPPLIES
         .lock()
         .iter()
-        .find(|s| s.name == supply)
-        .map(|s| s.exts.clone())
+        .find(|s| s.name.as_str() == supply)
+        .map(|s| s.exts.iter().cloned().collect())
         .unwrap_or_default();
     let mut out = String::new();
     for ext in exts {

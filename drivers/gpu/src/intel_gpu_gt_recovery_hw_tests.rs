@@ -31,9 +31,9 @@ impl UserBackend for RecoveryBackend {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.mailbox.submit(context, batch)
     }
 }
@@ -458,7 +458,7 @@ fn two_card_recovery_isolation() {
     // throughout the other card's fault, full reset and requalification.
     let second_baseline = second.arena.live_allocations();
     let handles = buffers(&second_file, &second_info, &second_user);
-    let code = Arc::downgrade(&second_file.gem.object(handles[0]).unwrap());
+    let code = narf_lib::tcb_arena::TcbArc::downgrade(&second_file.gem.object(handles[0]).unwrap());
     let data = second_file.gem.object(handles[1]).unwrap();
     let mut value = [0; 4];
     data.read(0x80, &mut value).unwrap();
@@ -477,7 +477,7 @@ fn two_card_recovery_isolation() {
         assert_eq!(call.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(0))));
         accepted
     };
-    let weak_context = Arc::downgrade(&context);
+    let weak_context = narf_lib::tcb_arena::TcbArc::downgrade(&context);
     drop(context);
     let mut second_registered = BTreeMap::new();
     let mut enabled = false;
@@ -618,7 +618,7 @@ fn smoke_i915_reset_watchdog_retained_cleanup_cold_and_requalification() -> Test
         assert_eq!(call.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(0))));
         accepted
     };
-    let weak_context = Arc::downgrade(&context);
+    let weak_context = narf_lib::tcb_arena::TcbArc::downgrade(&context);
     drop(context);
     drop(file);
     let file = RenderFile::new();

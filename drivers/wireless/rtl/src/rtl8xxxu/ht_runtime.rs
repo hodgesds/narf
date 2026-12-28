@@ -260,7 +260,7 @@ impl Grant {
             }
             Ok(())
         };
-        let mut operation = core::pin::pin!(operation);
+        let mut operation = crate::future_heap::build(move || operation); // dyn poll (#4035)
         core::future::poll_fn(|cx| {
             self.invoke(|| operation.as_mut().poll(cx))
                 .unwrap_or_else(|e| core::task::Poll::Ready(Err(e)))

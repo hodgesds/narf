@@ -101,7 +101,8 @@ pub(crate) fn no_reboot() -> Option<NoReboot> {
 
 /// `lpc_ich_init_wdt`, the version 2 part.
 fn gcs(lpc: &BusDevice) -> Option<MmioRegion> {
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let rcba = narf_bus::pci::read_config32(&cap, lpc, RCBA).ok()?;
     if rcba & 1 == 0 || rcba == u32::MAX {
         return None;

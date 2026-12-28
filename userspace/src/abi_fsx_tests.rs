@@ -4178,6 +4178,72 @@ fn fuse_root_calls(path: &[u8]) -> [Option<i64>; 2] {
     [stat, open]
 }
 
+/// The connection whose server says that its root is a directory with mode 0755,
+/// while a system call waits for that.
+static FUSE_ROOT_SERVER: narf_lib::sync::IrqSafeSpinLock<
+    Option<alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+fn serve_fuse_root() {
+    use narf_filesystem::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseInHeader, FuseOpcode,
+        FuseOutHeader, S_IFDIR,
+    };
+    let Some(conn) = FUSE_ROOT_SERVER.lock().clone() else {
+        return;
+    };
+    while let Some(request) = conn.dequeue_request() {
+        let Some(header) = pod_from_bytes::<FuseInHeader>(&request) else {
+            return;
+        };
+        // It has no open directories (`-ENOSYS`).
+        let error = match header.opcode {
+            opcode if opcode == FuseOpcode::Getattr as u32 => 0,
+            opcode if opcode == FuseOpcode::OpenDir as u32 => -38,
+            _ => continue,
+        };
+        let body = pod_as_bytes(&FuseAttrOut {
+            attr: FuseAttr {
+                ino: header.nodeid,
+                mode: S_IFDIR | 0o755,
+                nlink: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let body = if error == 0 {
+            body
+        } else {
+            alloc::vec::Vec::new()
+        };
+        let mut reply = pod_as_bytes(&FuseOutHeader {
+            len: (core::mem::size_of::<FuseOutHeader>() + body.len()) as u32,
+            error,
+            unique: header.unique,
+        });
+        reply.extend_from_slice(&body);
+        let _ = conn.complete_reply(&reply);
+    }
+}
+
+/// Run `calls` with [`serve_fuse_root`] for `conn`.
+fn with_fuse_root_served<T>(
+    conn: &alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>,
+    calls: impl FnOnce() -> T,
+) -> T {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static SERVES: AtomicBool = AtomicBool::new(false);
+    if !SERVES.swap(true, Ordering::AcqRel) {
+        narf_scheduler::sleep_pumps::register(serve_fuse_root);
+    }
+    conn.__test_end_init();
+    *FUSE_ROOT_SERVER.lock() = Some(alloc::sync::Arc::clone(conn));
+    let result = calls();
+    let served = FUSE_ROOT_SERVER.lock().take();
+    drop(served);
+    result
+}
+
 /// `fuse_allow_current_process`: without `allow_other` nobody but the mounting
 /// user gets into the filesystem, and root is no exception. The daemon behind
 /// the mount answers nothing, so a refused call that asked it would hang.
@@ -4233,7 +4299,10 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
     with_setup(|| {
         let root = b"/abi-fuse-owner\0";
         let child = b"/abi-fuse-owner/file\0";
-        if mount_fuse(root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
+        let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+        let conn = narf_filesystem::fuse_conn::DevFuse::connection_of(&dev)
+            .ok_or("/dev/fuse has no connection")?;
+        if mount_fuse_on(dev, root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
             return Err("could not mount the fuse filesystem");
         }
         let outcome = (|| {
@@ -4268,7 +4337,7 @@ fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
             refused_everywhere(root, child)?;
 
             crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
-            if fuse_root_calls(root) != [Some(0); 2] {
+            if with_fuse_root_served(&conn, || fuse_root_calls(root)) != [Some(0); 2] {
                 return Err("the mounting user cannot use the mount");
             }
             Ok(())
@@ -4301,6 +4370,7 @@ fn fuse_lookup(
     };
 
     const FUSE_LOOKUP: u32 = 1;
+    conn.__test_end_init();
     let mut lookup = dir.lookup_async(name);
     let mut cx = Context::from_waker(Waker::noop());
     if core::future::Future::poll(lookup.as_mut(), &mut cx).is_ready() {
@@ -4542,13 +4612,16 @@ fn smoke_abi_fsx_fuse_allow_other_admits_everybody() -> TestResult {
     with_setup(|| {
         let root = b"/abi-fuse-other\0";
         let options = ",rootmode=40000,user_id=1000,group_id=1000,allow_other";
-        if mount_fuse(root, options) != Some(0) {
+        let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+        let conn = narf_filesystem::fuse_conn::DevFuse::connection_of(&dev)
+            .ok_or("/dev/fuse has no connection")?;
+        if mount_fuse_on(dev, root, options) != Some(0) {
             return Err("could not mount the fuse filesystem with allow_other");
         }
         let mut outcome = Ok(());
         for id in [0, 1000, 2000] {
             crate::handlers::__test_set_all_ids(FAKE_TASK, id, id);
-            if fuse_root_calls(root) != [Some(0); 2] {
+            if with_fuse_root_served(&conn, || fuse_root_calls(root)) != [Some(0); 2] {
                 outcome = Err("a mount with allow_other refused somebody");
             }
         }
@@ -4564,14 +4637,9 @@ kernel_test_in!(
 
 /// Whoever `allow_other` admits, a file of the mount is opened as its mode
 /// allows, and access(2) says the same.
-fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
+fn smoke_abi_fsx_fuse_server_decides_without_default_permissions() -> TestResult {
     use crate::handlers::may_open_inode;
-    use narf_filesystem::fuse::{pod_from_bytes, FuseInHeader};
     use narf_filesystem::fuse_conn::{DevFuse, FuseConnection};
-
-    const FUSE_INIT: u32 = 26;
-    const AT_EMPTY_PATH: u64 = 0x1000;
-    const W_OK: u64 = 2;
 
     fn run(conn: &FuseConnection) -> Result<(), &'static str> {
         let dir = crate::handlers::current_resolve_absolute("/abi-fuse-files", |_, root, _| {
@@ -4588,36 +4656,12 @@ fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
         if may_open_inode(FAKE_TASK, &*shared, true, false).is_err() {
             return Err("another user may not read a file with mode 0644");
         }
-        if may_open_inode(FAKE_TASK, &*shared, false, true) != Err(-EACCES) {
-            return Err("another user may write to a file with mode 0644");
+        if may_open_inode(FAKE_TASK, &*shared, false, true).is_err() {
+            return Err("mode 0644 refused a write the server might allow");
         }
-        if may_open_inode(FAKE_TASK, &*private, true, false) != Err(-EACCES) {
-            return Err("another user may read a file with mode 0600");
+        if may_open_inode(FAKE_TASK, &*private, true, false).is_err() {
+            return Err("mode 0600 refused a read the server might allow");
         }
-        let fd = crate::fd::install(
-            FAKE_TASK,
-            crate::fd::FdEntry {
-                ops: alloc::sync::Arc::clone(&shared),
-                offset: 0,
-                flags: 0,
-                status_flags: 0,
-            },
-        )
-        .ok_or("could not install the file")?;
-        let empty = c"".as_ptr() as u64;
-        let args = a3(u64::from(fd), empty, W_OK, AT_EMPTY_PATH);
-        if call(Syscall::Faccessat2.raw(), args) != Some(EACCES) {
-            return Err("access(W_OK) by another user is not EACCES for a file with mode 0644");
-        }
-        while let Some(request) = conn.dequeue_request() {
-            let header: FuseInHeader =
-                pod_from_bytes(&request).ok_or("the server got a malformed request")?;
-            // The mount's own FUSE_INIT is sent in the background.
-            if header.opcode != FUSE_INIT {
-                return Err("the server was asked about what the mode forbids");
-            }
-        }
-
         crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
         if may_open_inode(FAKE_TASK, &*private, true, true).is_err() {
             return Err("the owner may not open a file with mode 0600");
@@ -4640,7 +4684,10 @@ fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
         outcome
     })
 }
-kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_files_go_by_their_mode);
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_server_decides_without_default_permissions
+);
 
 /// With `default_permissions` the VFS needs the server's word on the owner and
 /// the mode of the root. A server that is gone is ENOTCONN, and no refusal.
@@ -4777,6 +4824,266 @@ fn smoke_abi_fsx_fuse_backing_checks() -> TestResult {
     result
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_backing_checks);
+
+/// Each read and write of `/dev/fuse` is one whole message (`fuse_dev_read`,
+/// `fuse_dev_write`), also one of 128 KiB of data, whatever the call.
+fn smoke_abi_fsx_fuse_device_passes_whole_messages() -> TestResult {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+    use narf_filesystem::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseInHeader, FuseInitFlag, FuseInitOut,
+        FuseNotifyInvalInodeOut, FuseOpcode, FuseOutHeader, FuseWriteOut,
+        FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_NOTIFY_INVAL_INODE,
+    };
+    use narf_filesystem::fuse_conn::{DevFuse, FuseConnection, FuseFs};
+    use narf_filesystem::FsInstance;
+
+    const LEN: usize = 128 * 1024;
+    /// `struct fuse_in_header` and `struct fuse_write_in`.
+    const WRITE_FIXED: usize = 80;
+
+    // One read or write of `len` bytes at `ptr`: with one buffer, with two, and
+    // both again at a position of the caller's own.
+    fn transfer(way: usize, write: bool, fd: u64, ptr: u64, len: usize) -> Option<i64> {
+        const FIRST: u64 = 16;
+        let len = len as u64;
+        let iovecs = [ptr, FIRST, ptr + FIRST, len - FIRST];
+        let vector = iovecs.as_ptr() as u64;
+        let (syscall, args) = match (way, write) {
+            (0, false) => (Syscall::Read, a2(fd, ptr, len)),
+            (0, true) => (Syscall::Write, a2(fd, ptr, len)),
+            (1, false) => (Syscall::Readv, a2(fd, vector, 2)),
+            (1, true) => (Syscall::Writev, a2(fd, vector, 2)),
+            (2, false) => (Syscall::Pread64, a3(fd, ptr, len, 0)),
+            (2, true) => (Syscall::Pwrite64, a3(fd, ptr, len, 0)),
+            (_, false) => (Syscall::Preadv, a3(fd, vector, 2, 0)),
+            (_, true) => (Syscall::Pwritev, a3(fd, vector, 2, 0)),
+        };
+        call(syscall.raw(), args)
+    }
+
+    // The next request, which must be of this kind: its id, and all of it.
+    fn request(way: usize, fd: u64, opcode: FuseOpcode) -> Result<(u64, Vec<u8>), &'static str> {
+        let mut buf = alloc::vec![0u8; LEN + 4096];
+        let len = match transfer(way, false, fd, buf.as_mut_ptr() as u64, buf.len()) {
+            Some(len) if len > 0 => len as usize,
+            _ => return Err("a request could not be read"),
+        };
+        buf.truncate(len);
+        let header: FuseInHeader = pod_from_bytes(&buf).ok_or("a request has no header")?;
+        if header.len as usize != len || header.opcode != opcode as u32 {
+            return Err("a read did not return the next request whole");
+        }
+        Ok((header.unique, buf))
+    }
+
+    fn answer(
+        way: usize,
+        fd: u64,
+        unique: u64,
+        error: i32,
+        body: &[u8],
+    ) -> Result<(), &'static str> {
+        let len = core::mem::size_of::<FuseOutHeader>() + body.len();
+        let mut message = pod_as_bytes(&FuseOutHeader {
+            len: len as u32,
+            error,
+            unique,
+        });
+        message.extend_from_slice(body);
+        if transfer(way, true, fd, message.as_ptr() as u64, len) != Some(len as i64) {
+            return Err("an answer was not taken whole");
+        }
+        Ok(())
+    }
+
+    fn run(fd: u64, conn: &FuseConnection, fs: &FuseFs) -> Result<(), &'static str> {
+        const ENOSYS: i32 = 38;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut init = Box::pin(fs.init());
+        if init.as_mut().poll(&mut cx).is_ready() {
+            return Err("FUSE_INIT was done before its answer");
+        }
+        let (unique, _) = request(0, fd, FuseOpcode::Init)?;
+        let out = pod_as_bytes(&FuseInitOut {
+            major: FUSE_KERNEL_VERSION,
+            minor: FUSE_KERNEL_MINOR_VERSION,
+            max_readahead: 0,
+            flags: FuseInitFlag::BigWrites as u32 | FuseInitFlag::MaxPages as u32,
+            max_background: 0,
+            congestion_threshold: 0,
+            max_write: LEN as u32,
+            time_gran: 1,
+            max_pages: 32,
+            map_alignment: 0,
+            flags2: 0,
+            max_stack_depth: 0,
+            request_timeout: 0,
+            unused: [0; 11],
+        });
+        answer(0, fd, unique, 0, &out)?;
+        if !matches!(init.as_mut().poll(&mut cx), Poll::Ready(Ok(_))) {
+            return Err("FUSE_INIT failed");
+        }
+
+        let file = fuse_lookup(conn, &*fs.root(), "large", 0o644).ok_or("no file to use")?;
+        let data: Vec<u8> = (0..LEN).map(|at| (at / 251) as u8).collect();
+        for way in 0..4 {
+            let mut write = file.write(0, &data);
+            let mut pending = write.as_mut().poll(&mut cx).is_pending();
+            if way == 0 {
+                let (unique, _) = request(way, fd, FuseOpcode::Open)?;
+                answer(way, fd, unique, -ENOSYS, &[])?;
+                pending &= write.as_mut().poll(&mut cx).is_pending();
+                // A buffer without room for the largest write takes nothing.
+                let mut short = alloc::vec![0u8; WRITE_FIXED + LEN - 1];
+                let ptr = short.as_mut_ptr() as u64;
+                if transfer(way, false, fd, ptr, short.len()) != Some(EINVAL) {
+                    return Err("a read with a buffer that is too short is not EINVAL");
+                }
+            }
+            if !pending {
+                return Err("a write was done before its answer");
+            }
+            let (unique, message) = request(way, fd, FuseOpcode::Write)?;
+            if message.len() != WRITE_FIXED + LEN || message[WRITE_FIXED..] != data[..] {
+                return Err("a FUSE_WRITE of 128 KiB did not reach the server whole");
+            }
+            let out = pod_as_bytes(&FuseWriteOut {
+                size: LEN as u32,
+                padding: 0,
+            });
+            answer(way, fd, unique, 0, &out)?;
+            if write.as_mut().poll(&mut cx) != Poll::Ready(Ok(LEN)) {
+                return Err("a write of 128 KiB failed");
+            }
+            drop(write);
+            // The page cache has what was written, unless the server says else.
+            let mut inval = pod_as_bytes(&FuseOutHeader {
+                len: 40,
+                error: FUSE_NOTIFY_INVAL_INODE,
+                unique: 0,
+            });
+            inval.extend(pod_as_bytes(&FuseNotifyInvalInodeOut {
+                ino: file.ino(),
+                offset: 0,
+                len: 0,
+            }));
+            if conn.complete_reply(&inval).is_err() {
+                return Err("FUSE_NOTIFY_INVAL_INODE was refused");
+            }
+
+            let mut back = alloc::vec![0u8; LEN];
+            let mut read = file.read(0, &mut back);
+            if read.as_mut().poll(&mut cx).is_ready() {
+                return Err("a read was done before its answer");
+            }
+            let (unique, _) = request(way, fd, FuseOpcode::Read)?;
+            answer(way, fd, unique, 0, &data)?;
+            if read.as_mut().poll(&mut cx) != Poll::Ready(Ok(LEN)) {
+                return Err("a read of 128 KiB failed");
+            }
+            drop(read);
+            if back != data {
+                return Err("a read of 128 KiB returned other data");
+            }
+            let ptr = back.as_mut_ptr() as u64;
+            if conn.has_request() || transfer(way, false, fd, ptr, LEN) != Some(EINVAL) {
+                return Err("a message came in more than one piece");
+            }
+        }
+        let mut buf = alloc::vec![0u8; LEN + 4096];
+        let ptr = buf.as_mut_ptr() as u64;
+        if transfer(0, false, fd, ptr, buf.len()) != Some(EAGAIN) {
+            return Err("a nonblocking read without a request is not EAGAIN");
+        }
+        // No length is a message of no bytes, and those are refused.
+        for (syscall, args) in [
+            (Syscall::Read, a2(fd, ptr, 0)),
+            (Syscall::Write, a2(fd, ptr, 0)),
+            (Syscall::Pread64, a3(fd, ptr, 0, 0)),
+            (Syscall::Pwrite64, a3(fd, ptr, 0, 0)),
+        ] {
+            if call(syscall.raw(), args) != Some(EINVAL) {
+                return Err("an empty message of /dev/fuse is not EINVAL");
+            }
+        }
+        Ok(())
+    }
+
+    with_setup(|| {
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let fs = FuseFs::new("fuse-whole", alloc::sync::Arc::clone(&conn));
+        let entry = crate::fd::FdEntry {
+            ops: dev,
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR | crate::fd::O_NONBLOCK,
+        };
+        let fd = crate::fd::install(FAKE_TASK, entry).ok_or("could not install /dev/fuse")?;
+        let outcome = run(u64::from(fd), &conn, &fs);
+        conn.disconnect();
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_device_passes_whole_messages
+);
+
+/// `fuse_reverse_inval_entry`: a server that names a file as the directory of an
+/// entry gets ENOTDIR.
+fn smoke_abi_fsx_fuse_entry_of_a_file_is_enotdir() -> TestResult {
+    use narf_filesystem::fuse::{
+        pod_as_bytes, FuseNotifyInvalEntryOut, FuseOutHeader, FUSE_NOTIFY_INVAL_ENTRY, FUSE_ROOT_ID,
+    };
+    use narf_filesystem::fuse_conn::{DevFuse, FuseFs};
+    use narf_filesystem::FsInstance;
+
+    with_setup(|| {
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let fs = FuseFs::new("fuse-entry", alloc::sync::Arc::clone(&conn));
+        let entry = crate::fd::FdEntry {
+            ops: dev,
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR,
+        };
+        let fd = crate::fd::install(FAKE_TASK, entry).ok_or("could not install /dev/fuse")?;
+        // Node 2.
+        let file = fuse_lookup(&conn, &*fs.root(), "file", 0o644).ok_or("no file to use")?;
+        for (parent, expected, why) in [
+            (2, ENOTDIR, "an entry of a file is not ENOTDIR"),
+            (FUSE_ROOT_ID, ENOENT, "an unknown entry is not ENOENT"),
+        ] {
+            let mut body = pod_as_bytes(&FuseNotifyInvalEntryOut {
+                parent,
+                namelen: 4,
+                flags: 0,
+            });
+            body.extend_from_slice(b"name\0");
+            let len = core::mem::size_of::<FuseOutHeader>() + body.len();
+            let mut message = pod_as_bytes(&FuseOutHeader {
+                len: len as u32,
+                error: FUSE_NOTIFY_INVAL_ENTRY,
+                unique: 0,
+            });
+            message.extend_from_slice(&body);
+            let args = a2(u64::from(fd), message.as_ptr() as u64, len as u64);
+            if call(Syscall::Write.raw(), args) != Some(expected) {
+                return Err(why);
+            }
+        }
+        drop(file);
+        conn.disconnect();
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_entry_of_a_file_is_enotdir);
 
 // ── umount2 ───────────────────────────────────────────────────────────
 //
@@ -5487,16 +5794,16 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx_fs_path_dual_write);
 //
 // name_to_handle_at: arg0=dirfd (AT_FDCWD), arg1=NUL-term path,
 // arg2=handle buffer whose first u32 is the caller's f_handle capacity,
-// arg3=mount_id out ptr. On success it writes an 8-byte header + the path
-// bytes into the buffer and returns 0. open_by_handle_at then reads that
-// buffer back and re-opens the stored path, returning a fresh fd.
+// arg3=mount_id out ptr. On success it writes an 8-byte header + what names the
+// inode into the buffer and returns 0. open_by_handle_at then reads that
+// buffer back and opens the inode, returning a fresh fd.
 
 fn smoke_abi_fsx_name_to_handle_at_pos() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {
         let path = b"/abi/f\0";
         // Buffer: first 4 bytes = capacity, rest = room for header+path.
         let mut hbuf = [0u8; 64];
-        let cap: u32 = 56; // > path.len() ("/abi/f" = 6)
+        let cap: u32 = 56;
         hbuf[0..4].copy_from_slice(&cap.to_ne_bytes());
         let mut mount_id = [0u8; 4];
         let args = a3(
@@ -5528,8 +5835,8 @@ fn smoke_abi_fsx_name_to_handle_at_empty_path_mount_id_pos() -> TestResult {
             _ => return Err("O_PATH open for AT_EMPTY_PATH setup failed"),
         };
         let empty = b"\0";
-        let mut hbuf = [0u8; 16];
-        hbuf[0..4].copy_from_slice(&8u32.to_ne_bytes());
+        let mut hbuf = [0u8; 40];
+        hbuf[0..4].copy_from_slice(&32u32.to_ne_bytes());
         let mut mount_id = [0u8; 4];
         let args = SyscallArgs {
             arg0: fd,
@@ -5702,22 +6009,72 @@ fn smoke_abi_fsx_name_to_handle_at_cgroup_dir_id() -> TestResult {
 #[cfg(feature = "cgroup")]
 kernel_test_in!("syscall_abi", smoke_abi_fsx_name_to_handle_at_cgroup_dir_id);
 
+/// A handle is of the inode: it is the same by every name, it opens the file after a
+/// rename and after its last name is removed, on the mount that is asked, and it is stale
+/// once the file is gone.
 fn smoke_abi_fsx_open_by_handle_at_pos() -> TestResult {
-    with_memfs("/abi", "abi", &[("f", b"hi")], || {
-        // First mint a real handle for /abi/f.
-        let path = b"/abi/f\0";
-        let mut hbuf = [0u8; 64];
-        hbuf[0..4].copy_from_slice(&56u32.to_ne_bytes());
-        let nargs = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
-        if call(Syscall::NameToHandleAt.raw(), nargs) != Some(0) {
-            return Err("name_to_handle_at setup failed");
+    let handle_of = |path: &core::ffi::CStr| {
+        let mut handle = [0u8; 64];
+        handle[0..4].copy_from_slice(&56u32.to_ne_bytes());
+        let args = a3(
+            AT_FDCWD,
+            path.as_ptr() as u64,
+            handle.as_mut_ptr() as u64,
+            0,
+        );
+        (call(Syscall::NameToHandleAt.raw(), args) == Some(0)).then_some(handle)
+    };
+    let files: &[(&str, &[u8])] = &[("f", b"hi"), ("g", b"other")];
+    with_memfs("/abi", "abi", files, || {
+        let handle = handle_of(c"/abi/f").ok_or("name_to_handle_at setup failed")?;
+        if handle_of(c"/abi/g") == Some(handle) {
+            return Err("two files have one handle");
         }
-        // open_by_handle_at(mount_fd, handle, flags) — re-open the path.
-        let oargs = a2(0, hbuf.as_ptr() as u64, 0);
-        match call(Syscall::OpenByHandleAt.raw(), oargs) {
-            Some(v) if v >= 0 => Ok(()),
-            _ => Err("open_by_handle_at of a fresh handle should return an fd"),
+        let mount = call_open(c"/abi".as_ptr() as u64, 0)
+            .filter(|fd| *fd >= 0)
+            .ok_or("opening the mount failed")? as u64;
+        let open = || {
+            call(
+                Syscall::OpenByHandleAt.raw(),
+                a2(mount, handle.as_ptr() as u64, 0),
+            )
+        };
+        if call_rename(c"/abi/f".as_ptr() as u64, c"/abi/moved".as_ptr() as u64) != Some(0) {
+            return Err("rename failed");
         }
+        if handle_of(c"/abi/moved") != Some(handle) {
+            return Err("a file has another handle after a rename");
+        }
+        let close = |fd: u64| {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        };
+        let open_the_file = || {
+            let fd = open()
+                .filter(|fd| *fd >= 0)
+                .ok_or("open_by_handle_at of a file that is there should return an fd")?;
+            let mut data = [0u8; 8];
+            let read = call(
+                Syscall::Read.raw(),
+                a2(fd as u64, data.as_mut_ptr() as u64, data.len() as u64),
+            );
+            if read != Some(2) || &data[..2] != b"hi" {
+                return Err("open_by_handle_at opened another file");
+            }
+            Ok(fd as u64)
+        };
+        let first = open_the_file()?;
+        if call_unlink(c"/abi/moved".as_ptr() as u64) != Some(0) {
+            return Err("unlink failed");
+        }
+        // Without a name it is there for as long as somebody has it open.
+        let second = open_the_file()?;
+        close(first);
+        close(open_the_file()?);
+        close(second);
+        if open() != Some(ESTALE) {
+            return Err("the handle of a file that is gone must be -ESTALE");
+        }
+        Ok(())
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_open_by_handle_at_pos);
@@ -7487,6 +7844,194 @@ fn smoke_abi_fsx_protected_hardlinks() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_protected_hardlinks);
+
+/// Write `value` to the sysctl file at `path`.
+#[inline(never)]
+fn set_protected(path: &core::ffi::CStr, value: &[u8]) -> Result<(), &'static str> {
+    let Some(fd) = call_open(path.as_ptr() as u64, 1).filter(|fd| *fd >= 0) else {
+        return Err("open of a protected_* sysctl failed");
+    };
+    let wrote = call(
+        Syscall::Write.raw(),
+        a2(fd as u64, value.as_ptr() as u64, value.len() as u64),
+    );
+    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+    if wrote != Some(value.len() as i64) {
+        return Err("write of a protected_* sysctl failed");
+    }
+    Ok(())
+}
+
+/// `open` and `close` again: 0 or the error.
+#[inline(never)]
+fn open_answers(path: &core::ffi::CStr, flags: u64) -> Option<i64> {
+    let opened = call_open(path.as_ptr() as u64, flags)?;
+    if opened < 0 {
+        return Some(opened);
+    }
+    let _ = call(Syscall::Close.raw(), a0(opened as u64));
+    Some(0)
+}
+
+/// `/ps/all`, `/ps/group` and `/ps/plain`: sticky and open to everybody, sticky
+/// and open to its group, and open to everybody without being sticky.
+#[inline(never)]
+fn make_sticky_directories() -> Result<(), &'static str> {
+    for (dir, mode) in [
+        (c"/ps", 0o755),
+        (c"/ps/all", 0o1777),
+        (c"/ps/group", 0o1775),
+        (c"/ps/plain", 0o777),
+    ] {
+        let path = dir.as_ptr() as u64;
+        if dir != c"/ps" && call_mkdir(path, 0o755) != Some(0) {
+            return Err("mkdir of a test directory failed");
+        }
+        if call_chmod(path, mode) != Some(0) {
+            return Err("chmod of a test directory failed");
+        }
+    }
+    Ok(())
+}
+
+/// `may_follow_link` with `fs.protected_symlinks`: in a sticky directory that
+/// everybody may write to, a link at the end of a path is followed by its owner
+/// alone, or by all if the owner of the directory made it.
+fn smoke_abi_fsx_protected_symlinks() -> TestResult {
+    const SWITCH: &core::ffi::CStr = c"/proc/sys/fs/protected_symlinks";
+    // The owner of a link, and what uid 1000 gets for following it.
+    let links: [(&core::ffi::CStr, u64, Option<i64>); 4] = [
+        (c"/ps/all/others", 2000, Some(EACCES)),
+        (c"/ps/all/own", 1000, Some(0)),
+        (c"/ps/all/of-the-directory", 0, Some(0)),
+        (c"/ps/plain/others", 2000, Some(0)),
+    ];
+    with_memfs("/ps", "ps", &[("target", b"x")], || {
+        make_sticky_directories()?;
+        for (link, owner, _) in links {
+            let path = link.as_ptr() as u64;
+            if call_symlink(c"/ps/target".as_ptr() as u64, path) != Some(0)
+                || call_lchown(path, owner, owner) != Some(0)
+            {
+                return Err("making a test link failed");
+            }
+        }
+        // One that leads on from the middle of a path.
+        let way = c"/ps/all/way".as_ptr() as u64;
+        if call_symlink(c"/ps".as_ptr() as u64, way) != Some(0)
+            || call_lchown(way, 2000, 2000) != Some(0)
+        {
+            return Err("making a link to a directory failed");
+        }
+        set_protected(SWITCH, b"0\n")?;
+        let follow_all = || links.map(|(link, _, _)| open_answers(link, 0));
+        let result = (|| {
+            if follow_all().iter().any(|opened| *opened != Some(0)) {
+                return Err("a link was not followed with the switch off");
+            }
+            set_protected(SWITCH, b"1\n")?;
+            if open_answers(links[0].0, 0) != Some(EACCES) {
+                return Err("root followed another user's link in a sticky directory");
+            }
+            drop_to_unprivileged_uid()?;
+            if follow_all() != links.map(|(_, _, want)| want) {
+                return Err("links were not decided as may_follow_link does");
+            }
+            if open_answers(c"/ps/all/way/target", 0) != Some(0) {
+                return Err("a link in the middle of a path was refused");
+            }
+            // O_PATH | O_NOFOLLOW
+            if open_answers(links[0].0, 0o10400000) != Some(0) {
+                return Err("a link that is not followed was refused");
+            }
+            Ok(())
+        })();
+        restore_ipc_privilege(FAKE_TASK);
+        set_protected(SWITCH, b"0\n")?;
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_protected_symlinks);
+
+/// `may_create_in_sticky`: with `O_CREAT` a file of another user is not taken in
+/// a sticky directory. For FIFOs and regular files `fs.protected_fifos` and
+/// `fs.protected_regular` say so, and with 2 for a directory of a group too.
+fn smoke_abi_fsx_protected_fifos_and_regular() -> TestResult {
+    const REGULAR: &core::ffi::CStr = c"/proc/sys/fs/protected_regular";
+    const FIFOS: &core::ffi::CStr = c"/proc/sys/fs/protected_fifos";
+    const S_IFREG: u64 = 0o100000;
+    const S_IFIFO: u64 = 0o010000;
+    const S_IFCHR: u64 = 0o020000;
+    const O_RDWR_NONBLOCK: u64 = 0o2 | 0o4000;
+    const O_CREAT: u64 = 0o100;
+    // What uid 1000 gets with 0, 1 and 2 in both sysctls.
+    type Row = (&'static core::ffi::CStr, u64, u64, [Option<i64>; 3]);
+    let no = Some(EACCES);
+    let yes = Some(0);
+    let files: [Row; 8] = [
+        (c"/ps/all/file", S_IFREG, 2000, [yes, no, no]),
+        (c"/ps/all/fifo", S_IFIFO, 2000, [yes, no, no]),
+        (c"/ps/all/null", S_IFCHR, 2000, [no, no, no]),
+        (c"/ps/all/own", S_IFREG, 1000, [yes, yes, yes]),
+        (c"/ps/all/of-the-directory", S_IFREG, 0, [yes, yes, yes]),
+        (c"/ps/group/file", S_IFREG, 2000, [yes, yes, no]),
+        (c"/ps/group/fifo", S_IFIFO, 2000, [yes, yes, no]),
+        (c"/ps/plain/file", S_IFREG, 2000, [yes, yes, yes]),
+    ];
+    with_memfs("/ps", "ps", &[], || {
+        make_sticky_directories()?;
+        for (path, kind, owner, _) in files {
+            let path = path.as_ptr() as u64;
+            let rdev = if kind == S_IFCHR { 0x0103 } else { 0 };
+            let made = call(
+                Syscall::Mknodat.raw(),
+                a3(AT_FDCWD, path, kind | 0o666, rdev),
+            );
+            if made != Some(0)
+                || call_chmod(path, 0o666) != Some(0)
+                || call_chown(path, owner, owner) != Some(0)
+            {
+                return Err("making a test file failed");
+            }
+        }
+        let result = (|| {
+            for (at, value) in [b"0\n", b"1\n", b"2\n"].into_iter().enumerate() {
+                restore_ipc_privilege(FAKE_TASK);
+                set_protected(REGULAR, value)?;
+                set_protected(FIFOS, value)?;
+                drop_to_unprivileged_uid()?;
+                for (path, _, _, want) in files {
+                    if open_answers(path, O_RDWR_NONBLOCK | O_CREAT) != want[at] {
+                        return Err("O_CREAT was not decided as may_create_in_sticky does");
+                    }
+                }
+            }
+            // Root is bound by it as well. Without O_CREAT nothing of this
+            // applies, nor by a descriptor.
+            restore_ipc_privilege(FAKE_TASK);
+            if open_answers(files[0].0, O_RDWR_NONBLOCK | O_CREAT) != no {
+                return Err("root took another user's file in a sticky directory");
+            }
+            let path = files[0].0.as_ptr() as u64;
+            let Some(fd) = call_open(path, O_RDWR_NONBLOCK).filter(|fd| *fd >= 0) else {
+                return Err("a file in a sticky directory did not open without O_CREAT");
+            };
+            let link = alloc::format!("/proc/self/fd/{fd}\0");
+            let again = core::ffi::CStr::from_bytes_with_nul(link.as_bytes())
+                .map(|link| open_answers(link, O_RDWR_NONBLOCK | O_CREAT));
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            if again != Ok(Some(0)) {
+                return Err("the link to an open file was not followed to it");
+            }
+            Ok(())
+        })();
+        restore_ipc_privilege(FAKE_TASK);
+        set_protected(REGULAR, b"0\n")?;
+        set_protected(FIFOS, b"0\n")?;
+        result
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_protected_fifos_and_regular);
 
 /// `link(2)` on a filesystem with no hard-link operation is EPERM
 /// (`fs/namei.c::vfs_link`: `if (!dir->i_op->link) return -EPERM;`), as on

@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 use crate::sleep_request::{request_sleep, SleepState};
 
@@ -122,13 +123,13 @@ pub fn set_state(next: Autosleep) -> Result<(), ()> {
 /// (Linux `pm_wake_lock` without a timeout).
 #[derive(Clone, Debug)]
 struct WakeLock {
-    name: String,
+    name: TcbString,
     expires_ns: u64,
 }
 
-static LOCKS: IrqSafeSpinLock<Vec<WakeLock>> = IrqSafeSpinLock::new(Vec::new());
+static LOCKS: IrqSafeSpinLock<TcbVec<WakeLock>> = IrqSafeSpinLock::new(TcbVec::new());
 
-fn purge_expired(locks: &mut Vec<WakeLock>, now_ns: u64) {
+fn purge_expired(locks: &mut TcbVec<WakeLock>, now_ns: u64) {
     locks.retain(|l| l.expires_ns == 0 || l.expires_ns > now_ns);
 }
 
@@ -153,10 +154,10 @@ pub fn wake_lock(name: &str, timeout_ms: Option<u64>) -> Result<(), ()> {
     let expires_ns = timeout_ms.map_or(0, |ms| now.saturating_add(ms.saturating_mul(1_000_000)));
     let mut locks = LOCKS.lock();
     purge_expired(&mut locks, now);
-    match locks.iter_mut().find(|l| l.name == name) {
+    match locks.iter_mut().find(|l| l.name.as_str() == name) {
         Some(existing) => existing.expires_ns = expires_ns,
         None => locks.push(WakeLock {
-            name: String::from(name),
+            name: TcbString::copy_from_str(name),
             expires_ns,
         }),
     }
@@ -175,7 +176,7 @@ pub fn wake_unlock(name: &str) -> Result<(), ()> {
         let mut locks = LOCKS.lock();
         purge_expired(&mut locks, now);
         let before = locks.len();
-        locks.retain(|l| l.name != name);
+        locks.retain(|l| l.name.as_str() != name);
         if locks.len() == before {
             return Err(());
         }
@@ -190,7 +191,10 @@ pub fn active_locks() -> Vec<String> {
     let now = narf_time::monotonic_ns();
     let mut locks = LOCKS.lock();
     purge_expired(&mut locks, now);
-    locks.iter().map(|l| l.name.clone()).collect()
+    locks
+        .iter()
+        .map(|l| String::from(l.name.as_str()))
+        .collect()
 }
 
 /// The opportunistic decision, pure for the smokes: suspend only

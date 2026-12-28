@@ -51,7 +51,7 @@ fn namespace(endpoint: bool) -> Arc<Model> {
         ("\\_SB.PCI0", Obj::Device),
         (
             "\\_SB.PCI0._HID",
-            Obj::Value(Value::String("PNP0A08".into()))
+            Obj::Value(Value::String(narf_aml::SharedString::from("PNP0A08")))
         ),
         ("\\_SB.PCI0.RP01", Obj::Device),
         ("\\_SB.PCI0.RP01._ADR", int(0x001c_0000)),
@@ -166,7 +166,8 @@ fn smoke_power_acpi_pci_endpoint_companion_arms_its_own_gpe() -> TestResult {
     let _ = model.taken();
     // PciDevPm: pci_pm_init then pci_acpi_setup (wakeup-capable, wake
     // disabled: enable_count 0, so no firmware call).
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let writes = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     let io: Arc<dyn PciSleepIo> = Arc::new(Io(IrqSafeSpinLock::new(0), writes.clone()));
     let dev = PciDevPm::with_io(cap, *p.device(), io, Some(p.clone()), true);
@@ -258,7 +259,8 @@ fn smoke_power_acpi_pci_d3cold_through_the_platform() -> TestResult {
     if !p.power_manageable() {
         return TestResult::Fail("_PS0 / _PR0 make the companion power-manageable");
     }
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let writes = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     // PME from D0, D3hot and D3cold.
     struct Pme(IrqSafeSpinLock<u16>, Arc<IrqSafeSpinLock<Vec<u16>>>);
@@ -348,12 +350,12 @@ fn smoke_power_acpi_pci_irq_lookup_walks_bridges_and_links() -> TestResult {
         pkg(&rows
             .iter()
             .map(|(a, p, s, i)| {
-                Value::Package(alloc::vec![
+                Value::Package(narf_aml::shared_vec_of([
                     Value::Integer(*a),
                     Value::Integer(*p),
                     s.clone(),
                     Value::Integer(*i),
-                ])
+                ]))
             })
             .collect::<Vec<_>>())
     };
@@ -363,7 +365,7 @@ fn smoke_power_acpi_pci_irq_lookup_walks_bridges_and_links() -> TestResult {
             ("\\_SB.PCI0", Obj::Device),
             (
                 "\\_SB.PCI0._HID",
-                Obj::Value(Value::String("PNP0A08".into())),
+                Obj::Value(Value::String(narf_aml::SharedString::from("PNP0A08"))),
             ),
             (
                 "\\_SB.PCI0._PRT",
@@ -382,9 +384,9 @@ fn smoke_power_acpi_pci_irq_lookup_walks_bridges_and_links() -> TestResult {
             (
                 "\\_SB.LNKB._CRS",
                 // ExtendedInterrupt (ResourceConsumer, Level, ActiveHigh) {17}
-                Obj::Value(Value::Buffer(alloc::vec![
+                Obj::Value(Value::Buffer(narf_aml::shared_vec_of([
                     0x89, 0x06, 0x00, 0x01, 0x01, 0x11, 0x00, 0x00, 0x00, 0x79, 0x00,
-                ])),
+                ]))),
             ),
         ],
         &[],
@@ -434,7 +436,11 @@ fn smoke_power_acpi_pci_platform_waits_for_the_power_grant() -> TestResult {
     use crate::pci_pm::PciState;
     let saved = crate::pci_wake::AUTHORITY.lock().take();
     let before = pending_count();
-    let p = DeferredAcpiPciPlatform::new(Cap::<BusDeviceCap, Write>::bootstrap(), device(9, 0));
+    let p = DeferredAcpiPciPlatform::new(
+        Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
+        device(9, 0),
+    );
     let r = if p.resolved()
         || pending_count() != before + 1
         || p.set_wakeup(true) != 0
@@ -473,22 +479,22 @@ fn smoke_power_acpi_pci_link_allocate_from_prs() -> TestResult {
         pkg(&rows
             .iter()
             .map(|(a, p, l)| {
-                Value::Package(alloc::vec![
+                Value::Package(narf_aml::shared_vec_of([
                     Value::Integer(*a),
                     Value::Integer(*p),
-                    Value::String((*l).into()),
+                    Value::String(narf_aml::SharedString::from(*l)),
                     Value::Integer(0),
-                ])
+                ]))
             })
             .collect::<Vec<_>>())
     };
-    let buf = |b: &[u8]| Obj::Value(Value::Buffer(b.to_vec()));
+    let buf = |b: &[u8]| Obj::Value(Value::Buffer(narf_aml::shared_bytes(b)));
     let model = Model::new(
         &[
             ("\\_SB.PCI0", Obj::Device),
             (
                 "\\_SB.PCI0._HID",
-                Obj::Value(Value::String("PNP0A08".into())),
+                Obj::Value(Value::String(narf_aml::SharedString::from("PNP0A08"))),
             ),
             (
                 "\\_SB.PCI0._PRT",
@@ -550,7 +556,7 @@ fn smoke_power_acpi_pci_link_allocate_from_prs() -> TestResult {
         let srs_buf = super::link_srs_buffer(
             &super::Link {
                 path: "\\_SB.LNKC".into(),
-                possible: alloc::vec![3, 4, 5, 9, 10, 11],
+                possible: alloc::vec![3, 4, 5, 9, 10, 11].into(),
                 active: 0,
                 extended: false,
                 level: true,

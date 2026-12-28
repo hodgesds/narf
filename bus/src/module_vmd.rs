@@ -156,11 +156,12 @@ struct ChildBusEntry {
     generation: u64,
     segment: u16,
     bridge: BusAddr,
-    children: Vec<BusAddr>,
+    children: narf_lib::tcb_arena::TcbVec<BusAddr>,
 }
 
 /// Live module child buses; unallocated until the first publish.
-static CHILD_BUSES: IrqSafeSpinLock<Vec<ChildBusEntry>> = IrqSafeSpinLock::new(Vec::new());
+static CHILD_BUSES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<ChildBusEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Next generation. Monotonic, never reused; 0 is never minted.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -242,7 +243,8 @@ pub fn module_vmd_child_bus_publish(owner: u64, token: u64) -> Result<(u64, u16,
     }
 
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
-    let child_addrs: Vec<BusAddr> = children.iter().map(|c| c.addr).collect();
+    let child_addrs: narf_lib::tcb_arena::TcbVec<BusAddr> =
+        children.iter().map(|c| c.addr).collect();
     let child_count = child_addrs.len() as u32;
     CHILD_BUSES.lock().push(ChildBusEntry {
         owner,

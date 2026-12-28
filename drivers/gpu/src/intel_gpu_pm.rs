@@ -85,7 +85,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::pci::PciPowerState;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::device_pm::{DevicePmOps, DeviceSuspendError};
 use narf_power::suspend_service::{
     register_suspend_state_hook, BlobOutcome, SealCtx, SealError, SuspendStateHook, UnsealCtx,
@@ -904,22 +904,22 @@ impl PmCore {
 
 /// The whole PM state. One probed Intel GPU exists (the
 /// controller is a singleton), so one core does too.
-static PM_CORE: IrqSafeSpinLock<PmCore> = IrqSafeSpinLock::new(PmCore::new());
+static PM_CORE: SharedRegistryLock<PmCore> = SharedRegistryLock::new(PmCore::new());
 
 /// The PCI authority retained at probe for D-state
 /// transitions (the `amdgpu.rs` `PCI_AUTHORITY` pattern).
-static PCI_AUTHORITY: IrqSafeSpinLock<
+static PCI_AUTHORITY: SharedRegistryLock<
     Option<(
         narf_bus::BusDevice,
         narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
     )>,
-> = IrqSafeSpinLock::new(None);
+> = SharedRegistryLock::new(None);
 
 /// The driver's active display mode, noted at probe (and by
 /// any future runtime modeset — Q4/Q11 lanes must call
 /// [`note_active_mode`] when they change it, or resume will
 /// re-light the stale mode).
-static ACTIVE_MODE: IrqSafeSpinLock<Option<Mode>> = IrqSafeSpinLock::new(None);
+static ACTIVE_MODE: SharedRegistryLock<Option<Mode>> = SharedRegistryLock::new(None);
 
 /// `MmioWindow` over the controller's BAR0 mapping (same
 /// adapter shape as the modeset takeover glue).
@@ -1045,9 +1045,10 @@ pub fn production_suspend() -> Result<(), PmError> {
         return Err(PmError::Busy);
     }
     let window = production_window().ok_or(PmError::NotProbed)?;
+    let _pass = crate::intel_gpu::external_pass_sync().ok_or(PmError::Busy)?;
     let display = crate::intel_gpu_kms::display_for_bar(&window.0);
     let mut ownership = match display.as_ref() {
-        Some(display) => Some(display.legacy().map_err(|_| PmError::Busy)?),
+        Some(display) => Some(display.legacy_wait().map_err(|_| PmError::Busy)?),
         None => None,
     };
     if let Some(guard) = ownership.as_mut() {
@@ -1078,9 +1079,10 @@ pub fn production_resume() -> Result<(), PmError> {
     if !crate::intel_gpu::external_routes_stopped(&window.0) {
         return Err(PmError::Busy);
     }
+    let _pass = crate::intel_gpu::external_pass_sync().ok_or(PmError::Busy)?;
     let display = crate::intel_gpu_kms::display_for_bar(&window.0);
     let mut ownership = match display.as_ref() {
-        Some(display) => Some(display.legacy().map_err(|_| PmError::Busy)?),
+        Some(display) => Some(display.legacy_wait().map_err(|_| PmError::Busy)?),
         None => None,
     };
     if let Some(guard) = ownership.as_mut() {
@@ -1107,9 +1109,10 @@ pub fn production_reconcile() -> Result<(), PmError> {
     if !crate::intel_gpu::external_routes_stopped(&window.0) {
         return Err(PmError::Busy);
     }
+    let _pass = crate::intel_gpu::external_pass_sync().ok_or(PmError::Busy)?;
     let display = crate::intel_gpu_kms::display_for_bar(&window.0);
     let mut ownership = match display.as_ref() {
-        Some(display) => Some(display.legacy().map_err(|_| PmError::Busy)?),
+        Some(display) => Some(display.legacy_wait().map_err(|_| PmError::Busy)?),
         None => None,
     };
     if let Some(guard) = ownership.as_mut() {

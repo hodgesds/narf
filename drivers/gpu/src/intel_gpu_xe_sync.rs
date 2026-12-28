@@ -14,7 +14,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 pub(crate) struct Sync {
     waits: Vec<Arc<dyn DmaFence>>,
-    outputs: Vec<(Arc<SyncObjCore>, u64)>,
+    outputs: Vec<(narf_lib::tcb_arena::TcbArc<SyncObjCore>, u64)>,
     pub user_fence: Option<(u64, u64)>,
 }
 impl Sync {

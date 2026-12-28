@@ -217,6 +217,12 @@ impl FileOps for DevBtrfsControl {
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
+    /// Explicit FRAME declaration: filesystem control state is shared FRAME state. Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -295,6 +301,8 @@ pub struct TunHooks {
     pub set_iff: TunSetIffFn,
     /// The attached file is closed.
     pub detach: fn(u64),
+    /// The name that the device has now; `None` when it is gone.
+    pub name: fn(u64) -> Option<alloc::string::String>,
     /// `tun_read(id, buf) -> bytes or errno` (EAGAIN when empty).
     pub read: fn(u64, &mut [u8]) -> Result<usize, i32>,
     /// `tun_write(id, packet) -> bytes or errno`.
@@ -360,8 +368,8 @@ pub struct DevTun {
     /// (`sock_net(&tfile->sk)`), which its devices belong to. The file keeps
     /// it. `None` for the node, which no one has opened.
     net: Option<alloc::sync::Arc<dyn crate::NetNs>>,
-    /// The device `TUNSETIFF` attached the file to: its id and name.
-    attached: narf_lib::sync::IrqSafeSpinLock<Option<(u64, alloc::string::String)>>,
+    /// The id of the device `TUNSETIFF` attached the file to.
+    attached: narf_lib::sync::IrqSafeSpinLock<Option<u64>>,
 }
 
 impl DevTun {
@@ -374,11 +382,8 @@ impl DevTun {
 
     /// The id of the attached device; -EBADFD without one.
     fn device(&self) -> Result<u64, FsError> {
-        self.attached
-            .lock()
-            .as_ref()
-            .map(|(id, _)| *id)
-            .ok_or(FsError::BadFileState)
+        let attached = *self.attached.lock();
+        attached.ok_or(FsError::BadFileState)
     }
 
     /// `TUNSETIFF`, with the ifreq it reports back.
@@ -411,7 +416,7 @@ impl DevTun {
             let mut attached = self.attached.lock();
             let taken = attached.is_some();
             if !taken {
-                *attached = Some((id, name));
+                *attached = Some(id);
             }
             taken
         };
@@ -434,8 +439,9 @@ fn put_ifr_name(ifr: &mut [u8; 40], name: &str) {
 impl Drop for DevTun {
     /// `tun_chr_close`.
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         let attached = self.attached.lock().take();
-        if let (Some((id, _)), Ok(hooks)) = (attached, tun_hooks()) {
+        if let (Some(id), Ok(hooks)) = (attached, tun_hooks()) {
             (hooks.detach)(id);
         }
     }
@@ -455,17 +461,25 @@ const TUNGETIFF: u32 = 0x8004_54d2;
 
 impl FileOps for DevTun {
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let id = self.device()?;
-            (tun_hooks()?.read)(id, buf).map_err(errno_to_fs)
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = {
+            Box::pin(async move {
+                let id = self.device()?;
+                (tun_hooks()?.read)(id, buf).map_err(errno_to_fs)
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let id = self.device()?;
-            (tun_hooks()?.write)(id, buf).map_err(errno_to_fs)
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = {
+            Box::pin(async move {
+                let id = self.device()?;
+                (tun_hooks()?.write)(id, buf).map_err(errno_to_fs)
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     /// `tun_chr_open`: a file of its own, in the opener's network namespace.
@@ -478,6 +492,7 @@ impl FileOps for DevTun {
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         Stat {
             size: 0,
             blocks: 0,
@@ -490,14 +505,17 @@ impl FileOps for DevTun {
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         crate::devfs::linux_makedev(10, 200)
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         // POLLIN when a packet is queued, POLLOUT always.
         let readable = match (self.device(), tun_hooks()) {
             (Ok(id), Ok(hooks)) => (hooks.readable)(id),
@@ -510,6 +528,9 @@ impl FileOps for DevTun {
         }
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_0
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -523,8 +544,8 @@ impl FileOps for DevTun {
                     let mut ifr = [0u8; 40];
                     context.read(arg, &mut ifr)?;
                     if cmd == TUNGETIFF {
-                        let attached = self.attached.lock().clone();
-                        let (_, name) = attached.ok_or(FsError::BadFileState)?;
+                        let id = self.device()?;
+                        let name = (tun_hooks()?.name)(id).ok_or(FsError::BadFileState)?;
                         put_ifr_name(&mut ifr, &name);
                     } else {
                         self.set_iff(&mut ifr, context)?;
@@ -660,6 +681,7 @@ impl core::fmt::Debug for DevVhost {
 
 impl Drop for DevVhost {
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         if let Some(handle) = *self.handle.lock() {
             if let Some(hooks) = VHOST_HOOKS.lock().as_ref() {
                 (hooks.close)(handle);
@@ -704,14 +726,19 @@ pub(crate) fn read_vhost_mem_table(
 
 impl FileOps for DevVhost {
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = { Box::pin(async move { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::Unsupported) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
+        let __inner = { Box::pin(async move { Err(FsError::Unsupported) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_0, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         Stat {
             size: 0,
             blocks: 0,
@@ -724,6 +751,7 @@ impl FileOps for DevVhost {
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         // misc minors: vhost-net 238, vhost-vsock 241, vhost-scsi 242.
         let minor = match self.kind {
             1 => 241,
@@ -734,9 +762,13 @@ impl FileOps for DevVhost {
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_0
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

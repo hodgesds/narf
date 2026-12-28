@@ -206,12 +206,25 @@ pub async fn mount(
     subvol: Option<Subvol>,
     read_only: bool,
 ) -> Result<Arc<BtrfsVolume<SyncBlock>>, FsError> {
+    mount_with(source, devices, subvol, read_only, false).await
+}
+
+/// [`mount`], leaving a pending log alone if `nologreplay`: only for a
+/// read-only mount ([`crate::mount_opts::MountOptions::check`]). A filesystem
+/// that is mounted already has no log left to replay, or keeps it.
+pub async fn mount_with(
+    source: &Arc<dyn BlockDeviceSync>,
+    devices: Vec<Arc<SyncBlock>>,
+    subvol: Option<Subvol>,
+    read_only: bool,
+    nologreplay: bool,
+) -> Result<Arc<BtrfsVolume<SyncBlock>>, FsError> {
     let what = alloc::format!("{subvol:?}");
     // Boxed out of line: a mount's sub-futures are large, and held inline
     // (or merely `Box::pin`ed, whose poll LLVM inlines into the caller)
     // they made this future's poll frame 13,544 bytes, over the 8 KiB
     // kernel stack-frame budget. See `crate::out_of_line`.
-    let result = boxed!(mount_inner(source, devices, subvol, read_only)).await;
+    let result = boxed!(mount_inner(source, devices, subvol, read_only, nologreplay)).await;
     if let Err(error) = &result {
         use core::fmt::Write as _;
         let _ = writeln!(
@@ -237,6 +250,7 @@ async fn mount_inner(
     devices: Vec<Arc<SyncBlock>>,
     subvol: Option<Subvol>,
     read_only: bool,
+    nologreplay: bool,
 ) -> Result<Arc<BtrfsVolume<SyncBlock>>, FsError> {
     let _serial = MOUNT_LOCK.lock().await;
     let device_name = registered_device_name(source);
@@ -270,12 +284,21 @@ async fn mount_inner(
         return boxed!(BtrfsVolume::mount_view(&core, subvol, read_only)).await;
     }
     let volume = if read_only {
-        let volume = boxed!(BtrfsVolume::mount_devices_read_only(
-            devices,
-            DomainId::DRIVER_0,
-            true,
-        ))
-        .await?;
+        let volume = if nologreplay {
+            boxed!(BtrfsVolume::mount_devices_read_only(
+                devices,
+                DomainId::DRIVER_0,
+                true
+            ))
+            .await?
+        } else {
+            boxed!(BtrfsVolume::mount_devices_ro_replaying(
+                devices,
+                DomainId::DRIVER_0,
+                true
+            ))
+            .await?
+        };
         if let Some(selector) = &subvol {
             boxed!(volume.switch_to_subvol(selector)).await?;
         }

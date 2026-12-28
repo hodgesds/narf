@@ -9,7 +9,6 @@
 //! — overall lifecycle.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::id::DomainId;
@@ -33,6 +32,99 @@ use crate::relocator::{apply_all_relas, RelocContext, RelocatorError, SectionPla
 use crate::sign;
 use crate::symbols::{kernel_abi, ModuleId};
 use crate::versions::{parse_versions, VersionsError};
+
+// ── Lifecycle claim ───────────────────────────────────────────────────
+//
+// Linux serialises `init_module`/`delete_module` under
+// `module_mutex`: one load or unload at a time, whole. NARF had no
+// equivalent — the registry name claim and the cross-module
+// confinement check were each atomic, but everything between and
+// around them raced: two loads could interleave relocation against
+// a provider the other was unloading, an unload could sweep exports
+// while a load was resolving against them, and init attribution
+// (per-CPU now, see `symbols`) could still be clobbered by a nested
+// load's restore. The claim below is the `module_mutex` analogue
+// for the synchronous syscall paths (`sys_init_module_with_params`,
+// `sys_delete_module`): held across load+init and exit+release,
+// reentrant for the owning task so a module whose init loads
+// another module synchronously nests instead of deadlocking.
+//
+// It is not a spinlock: the state lock below is a leaf held only to
+// claim/release, and a waiter spins outside it, servicing masked
+// work and ticking the sleep pumps so a holder that sleeps inside
+// init (polled device bring-up) still makes progress on this CPU.
+// A holder that waits, directly or through userspace, for a load
+// queued behind itself deadlocks — the same shape Linux accepts
+// with `module_mutex`.
+
+/// Claim state: owning task key (0 = unclaimed) and nesting depth.
+#[derive(Debug)]
+struct LifecycleClaimState {
+    owner: u64,
+    depth: u32,
+}
+
+static LIFECYCLE_CLAIM: IrqSafeSpinLock<LifecycleClaimState> =
+    IrqSafeSpinLock::new(LifecycleClaimState { owner: 0, depth: 0 });
+
+/// Identity a claim is held under: the current task when there is
+/// one (so nesting and migration both recognise the owner), else
+/// this CPU (boot/autoload contexts, where the CPU is the only
+/// identity there is). The low bit separates the namespaces.
+fn lifecycle_owner_key() -> u64 {
+    let task = narf_scheduler::current_task_id().0;
+    if task != 0 && task < (1u64 << 62) {
+        (task << 1) | 1
+    } else {
+        ((narf_lib::percpu::current_cpu() as u64) + 1) << 1
+    }
+}
+
+/// RAII hold on the module lifecycle claim; releases one nesting
+/// level on drop, on whichever CPU the holder resumes.
+#[derive(Debug)]
+pub struct LifecycleClaim {
+    owner: u64,
+}
+
+/// Claim the module lifecycle, waiting for any in-flight load or
+/// unload to finish whole. See the claim notes above.
+pub fn claim_lifecycle() -> LifecycleClaim {
+    let owner = lifecycle_owner_key();
+    let mut spins: u32 = 0;
+    loop {
+        {
+            let mut state = LIFECYCLE_CLAIM.lock();
+            if state.owner == 0 || state.owner == owner {
+                state.owner = owner;
+                state.depth += 1;
+                return LifecycleClaim { owner };
+            }
+        }
+        spins = spins.wrapping_add(1);
+        core::hint::spin_loop();
+        if spins & 0x3FF == 0 {
+            // Answer shootdowns/membarriers while masked, and let
+            // the executor advance a holder sleeping inside init.
+            narf_lib::sync::service_masked_work();
+            narf_scheduler::sleep_pumps::run();
+        }
+    }
+}
+
+impl Drop for LifecycleClaim {
+    fn drop(&mut self) {
+        let mut state = LIFECYCLE_CLAIM.lock();
+        debug_assert_eq!(
+            state.owner, self.owner,
+            "lifecycle claim released by non-owner"
+        );
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            state.owner = 0;
+        }
+    }
+}
 
 /// Errors raised at any step of the load pipeline. Each variant
 /// carries enough context to surface a meaningful diagnostic to
@@ -85,6 +177,31 @@ pub enum LoadError {
     /// The ELF was built for a different architecture than the running
     /// kernel.
     WrongArch { runtime: &'static str, elf: u16 },
+    /// A resident module already occupies a different domain and the
+    /// live backend cannot separate the two images/heaps (PCID, MTE
+    /// image, or no backend — see `crate::operator_grant`). Refused
+    /// rather than silently co-resident; the operator may accept
+    /// unconfined coexistence explicitly.
+    CrossModuleUnconfined,
+    /// An operator grant (`caps=` / `modules_caps=`) was malformed.
+    BadOperatorGrant(&'static str),
+}
+
+/// Operator-supplied load policy: everything about a load the signed
+/// image does not get to choose for itself.
+#[derive(Debug, Default)]
+pub struct LoadOptions<'a> {
+    /// `domain=` override for the manifest's `target_domain=` hint.
+    pub domain: Option<&'a str>,
+    /// Explicit operator cap grant beyond the ambient allowlist.
+    pub granted_caps: Vec<crate::manifest::RequiredCap>,
+    /// Raw `modules_caps=` command-line value, resolved against the
+    /// manifest name after identification (the name is not known to
+    /// the caller before the image is parsed).
+    pub cmdline_caps: Option<&'a str>,
+    /// Operator accepts cross-domain coexistence on a backend that
+    /// cannot separate module images/heaps.
+    pub allow_unconfined: bool,
 }
 
 impl From<HeaderError> for LoadError {
@@ -129,7 +246,7 @@ impl From<VersionsError> for LoadError {
 /// One retained module symbol for `/proc/kallsyms`.
 #[derive(Clone, Debug)]
 pub struct ModuleSymbol {
-    pub name: String,
+    pub name: narf_lib::tcb_arena::TcbString,
     pub addr: u64,
     pub kind: u8,
 }
@@ -160,19 +277,19 @@ pub struct Module {
     pub image: IrqSafeSpinLock<Option<module_text::ModuleImage>>,
     /// Where each loadable section landed inside [`Module::image`]. Address
     /// and size only; the bytes live in the image.
-    pub placements: Vec<SectionPlacement>,
+    pub placements: narf_lib::tcb_arena::TcbVec<SectionPlacement>,
     /// Defined symbols retained for `/proc/kallsyms` (#4161):
     /// name, runtime address and nm type letter, sorted by
     /// address. Linux keeps the module symtab for the same reason
     /// (`layout_symtab`); without it module samples do not
     /// symbolise in perf.
-    pub kallsyms: Vec<ModuleSymbol>,
+    pub kallsyms: narf_lib::tcb_arena::TcbVec<ModuleSymbol>,
     /// Resolved init address — set during loading.
     pub init_addr: usize,
     /// Resolved exit address — `None` if module has no exit.
     pub exit_addr: Option<usize>,
     /// Module parameters from `.narf_kparams`.
-    pub params: Vec<ParamSlot>,
+    pub params: narf_lib::tcb_arena::TcbVec<ParamSlot>,
     /// Modules this one resolved symbols from, deduplicated.
     ///
     /// The relocator takes a reference on each at resolve time
@@ -186,7 +303,7 @@ pub struct Module {
     /// It also makes `depends=` enforcement fall out — a module that links
     /// against another cannot outlive it regardless of what its manifest
     /// claims.
-    pub deps: Vec<crate::symbols::ModuleId>,
+    pub deps: narf_lib::tcb_arena::TcbVec<crate::symbols::ModuleId>,
     /// Reference count.
     pub refcount: RefCount,
     /// Current lifecycle state.
@@ -212,7 +329,7 @@ impl Module {
 
 /// Top-level load entry point. Walks the image through every stage
 /// and returns the populated Module on success.
-pub fn load_image(image: &[u8]) -> Result<Arc<Module>, LoadError> {
+pub fn load_image(image: &[u8]) -> Result<narf_lib::tcb_arena::TcbArc<Module>, LoadError> {
     load_image_with_domain(image, None)
 }
 
@@ -226,7 +343,22 @@ pub fn load_image(image: &[u8]) -> Result<Arc<Module>, LoadError> {
 pub fn load_image_with_domain(
     image: &[u8],
     target_domain: Option<&str>,
-) -> Result<Arc<Module>, LoadError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, LoadError> {
+    load_image_with_options(
+        image,
+        &LoadOptions {
+            domain: target_domain,
+            ..Default::default()
+        },
+    )
+}
+
+/// Load with the full operator policy (domain override, cap grant,
+/// unconfined-coexistence acceptance). See `crate::operator_grant`.
+pub fn load_image_with_options(
+    image: &[u8],
+    options: &LoadOptions<'_>,
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, LoadError> {
     let stored_size = image.len();
 
     if crate::compression::is_compressed(image) {
@@ -238,7 +370,7 @@ pub fn load_image_with_domain(
         let compressed = sign::payload_after_verify(image).map_err(LoadError::SignatureRejected)?;
         let elf = crate::compression::decompress(compressed)?;
         let (hdr, manifest) = identify_elf(&elf)?;
-        return load_identified_elf(&elf, stored_size, hdr, manifest, target_domain);
+        return load_identified_elf(&elf, stored_size, hdr, manifest, options);
     }
 
     // Raw ELF retains the Linux-compatibility distinction: minimally identify
@@ -247,7 +379,7 @@ pub fn load_image_with_domain(
     let (hdr, manifest) = identify_elf(image)?;
     verify_recognized_image(image)?;
     let elf = sign::payload_after_verify(image).map_err(LoadError::SignatureRejected)?;
-    load_identified_elf(elf, stored_size, hdr, manifest, target_domain)
+    load_identified_elf(elf, stored_size, hdr, manifest, options)
 }
 
 fn verify_recognized_image(image: &[u8]) -> Result<(), LoadError> {
@@ -283,15 +415,58 @@ fn load_identified_elf(
     image: &[u8],
     stored_size: usize,
     hdr: Elf64Header,
-    manifest: Manifest,
-    target_domain: Option<&str>,
-) -> Result<Arc<Module>, LoadError> {
+    mut manifest: Manifest,
+    options: &LoadOptions<'_>,
+) -> Result<narf_lib::tcb_arena::TcbArc<Module>, LoadError> {
     // Authentication has completed before this point. Only now may
     // authority-bearing manifest fields affect allocation or execution.
-    let domain_id = match target_domain {
+    let domain_id = match options.domain {
         Some(name) => domain::resolve_module(name).map_err(LoadError::DomainOverride)?,
         None => domain::resolve_module(&manifest.target_domain).map_err(LoadError::Domain)?,
     };
+
+    // Operator grant policy (`crate::operator_grant`): the manifest's
+    // cap declaration is a request, not a grant. Strip everything
+    // beyond the ambient allowlist + explicit operator grant before
+    // relocation, so a cap-gated import the operator did not grant
+    // fails as `CapMissing` instead of resolving on the author's word.
+    let mut granted = options.granted_caps.clone();
+    if let Some(value) = options.cmdline_caps {
+        granted.extend(
+            crate::operator_grant::cmdline_grant(value, &manifest.name)
+                .map_err(LoadError::BadOperatorGrant)?,
+        );
+    }
+    let (effective, denied) =
+        crate::operator_grant::effective_caps(&manifest.required_caps, &granted);
+    manifest.required_caps = effective.into_iter().collect();
+    manifest.denied_caps = denied.into_iter().collect();
+
+    // Cross-module confinement: on a backend that cannot separate
+    // module images/heaps (PCID shared slots, MTE untagged image, no
+    // backend), a resident module in a different domain would be
+    // reachable from this one. Refuse unless the operator accepted
+    // unconfined coexistence. This is the early check;
+    // `registry::insert_unique_confined` repeats it atomically at
+    // insertion so concurrent loads cannot both pass.
+    let resident: Vec<DomainId> = crate::registry::snapshot()
+        .iter()
+        .filter(|m| {
+            matches!(
+                *m.state.lock(),
+                ModuleState::Loading | ModuleState::Live | ModuleState::Going
+            )
+        })
+        .map(|m| m.domain)
+        .collect();
+    if crate::operator_grant::cross_module_refused(
+        crate::operator_grant::backend_separates_cross_module(),
+        options.allow_unconfined,
+        &resident,
+        domain_id,
+    ) {
+        return Err(LoadError::CrossModuleUnconfined);
+    }
 
     // W^X invariant check on every loadable section.
     for (i, shdr, name) in enumerate_sections(image, &hdr) {
@@ -315,12 +490,31 @@ fn load_identified_elf(
     // The image is tagged with the domain its manifest asked for, so PKS can
     // tell this module's pages from every other domain's. `domain::resolve`
     // has always produced this id; nothing consumed it until now.
-    let mut mem = module_text::alloc(layout.total_pages, domain_id).map_err(LoadError::Image)?;
+    // Neutral FRAME denies domain keys: alloc/build/seal the
+    // domain-keyed image inside FRAME+TCB+domain rights.
+    // SAFETY: rights-only scope, restored below on every path.
+    let rights = unsafe {
+        <narf_arch::Domain as narf_arch::DomainPrimitive>::enter_irq_scope(domain_id.raw())
+    };
+    let mut mem = match module_text::alloc(layout.total_pages, domain_id) {
+        Ok(m) => m,
+        Err(e) => {
+            if let Some(saved) = rights {
+                // SAFETY: matching entry above.
+                unsafe { <narf_arch::Domain as narf_arch::DomainPrimitive>::exit_domain(saved) };
+            }
+            return Err(LoadError::Image(e));
+        }
+    };
 
     // Everything past this point can fail with the image already mapped,
     //    so it runs in a helper whose `Err` unmaps before propagating —
     //    otherwise a failed load leaks both frames and module VA.
     let built = build_image(image, &hdr, &manifest, &layout, &mut mem, symtab_pair);
+    if let Some(saved) = rights {
+        // SAFETY: matching entry above; image sealed by build_image.
+        unsafe { <narf_arch::Domain as narf_arch::DomainPrimitive>::exit_domain(saved) };
+    }
     let BuiltImage {
         placements,
         kallsyms,
@@ -339,7 +533,7 @@ fn load_identified_elf(
         }
     };
 
-    Ok(Arc::new(Module {
+    Ok(narf_lib::tcb_arena::TcbArc::new(Module {
         id: crate::symbols::alloc_module_id(),
         manifest,
         domain: domain_id,
@@ -399,12 +593,12 @@ fn region_of(sh_flags: u64) -> Region {
 /// What [`build_image`] produces once the image is populated and sealed.
 #[derive(Debug)]
 struct BuiltImage {
-    placements: Vec<SectionPlacement>,
-    kallsyms: Vec<ModuleSymbol>,
+    placements: narf_lib::tcb_arena::TcbVec<SectionPlacement>,
+    kallsyms: narf_lib::tcb_arena::TcbVec<ModuleSymbol>,
     init_addr: usize,
     exit_addr: Option<usize>,
-    params: Vec<ParamSlot>,
-    deps: Vec<crate::symbols::ModuleId>,
+    params: narf_lib::tcb_arena::TcbVec<ParamSlot>,
+    deps: narf_lib::tcb_arena::TcbVec<crate::symbols::ModuleId>,
 }
 
 /// `e_machine` value a module must carry to run on this kernel.
@@ -640,7 +834,9 @@ fn build_image(
         crate::elf::Elf64SectionHeader,
     ),
 ) -> Result<BuiltImage, LoadError> {
-    let mut placements: Vec<SectionPlacement> = Vec::with_capacity(layout.sections.len());
+    let mut placements: narf_lib::tcb_arena::TcbVec<SectionPlacement> =
+        narf_lib::tcb_arena::TcbVec::new();
+    placements.reserve(layout.sections.len());
     for &(idx, off, size) in &layout.sections {
         let shdr = parse_section(bytes, hdr, idx)
             .map_err(|_| LoadError::BadSection("unreadable section"))?;
@@ -668,7 +864,7 @@ fn build_image(
         }
         placements.push(SectionPlacement {
             section_idx: idx,
-            name: alloc::string::String::from(section_name(bytes, hdr, &shdr)),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(section_name(bytes, hdr, &shdr)),
             target_addr: va,
             size,
         });
@@ -687,7 +883,7 @@ fn build_image(
         manifest,
         plt: plt.as_mut(),
         got: got.as_mut(),
-        deps: Vec::new(),
+        deps: narf_lib::tcb_arena::TcbVec::new(),
         versions: &versions,
     };
     if let Err(e) = apply_all_relas(bytes, hdr, &symbols, &mut placements, &mut ctx) {
@@ -706,7 +902,7 @@ fn build_image(
 
     let params = match find_section_by_name(bytes, hdr, SECT_NARF_KPARAMS) {
         Some(s) => params::parse_section(section_data(bytes, &s)),
-        None => Vec::new(),
+        None => narf_lib::tcb_arena::TcbVec::new(),
     };
 
     // Seal. `protect` closes each region's writable linear-map alias before
@@ -825,11 +1021,14 @@ fn find_symtab(
 /// text/data/rodata/bss from the containing section, uppercase
 /// for global/weak binding. Names and count are capped so a
 /// hostile symtab cannot balloon kernel memory.
-fn collect_kallsyms(symbols: &SymbolTable, placements: &[SectionPlacement]) -> Vec<ModuleSymbol> {
+fn collect_kallsyms(
+    symbols: &SymbolTable,
+    placements: &[SectionPlacement],
+) -> narf_lib::tcb_arena::TcbVec<ModuleSymbol> {
     use crate::elf::symbols::{STB_LOCAL, STT_FUNC, STT_NOTYPE, STT_OBJECT};
     const MAX_SYMBOLS: usize = 65_536;
     const MAX_NAME: usize = 512;
-    let mut out = Vec::new();
+    let mut out = narf_lib::tcb_arena::TcbVec::new();
     for i in 0..symbols.len() {
         if out.len() >= MAX_SYMBOLS {
             break;
@@ -868,7 +1067,7 @@ fn collect_kallsyms(symbols: &SymbolTable, placements: &[SectionPlacement]) -> V
             lower.to_ascii_uppercase()
         };
         out.push(ModuleSymbol {
-            name: String::from(name),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
             addr: addr as u64,
             kind,
         });
@@ -971,30 +1170,15 @@ fn section_relative_addr(target: u64, size: usize, offset: u64) -> Option<usize>
     target.checked_add(offset).map(|a| a as usize)
 }
 
-#[cfg(test)]
-mod lifecycle_tests {
-    use super::section_relative_addr;
-
-    #[test]
-    fn section_relative_addr_bounds() {
-        assert_eq!(section_relative_addr(0x1000, 0x100, 0), Some(0x1000));
-        assert_eq!(section_relative_addr(0x1000, 0x100, 0xff), Some(0x10ff));
-        // One past the end and far offsets refuse: an unchecked
-        // st_value is an arbitrary kernel address.
-        assert_eq!(section_relative_addr(0x1000, 0x100, 0x100), None);
-        assert_eq!(section_relative_addr(0x1000, 0x100, u64::MAX), None);
-        assert_eq!(section_relative_addr(0x1000, 0, 0), None);
-    }
-}
-
 /// Call the module's init function, transitioning to Live on success.
 ///
-/// Sets `symbols::CURRENT_INIT_MODULE_ID` to `module.id` for the
+/// Sets this CPU's init-attribution context to `module.id` for the
 /// duration of the call so that any `register_export` / `export` /
 /// `export_with_cap` calls from inside the module's init are
 /// automatically attributed to the right owner (DESIGN.md §6).
-/// The context is always restored to `KERNEL_MODULE_ID` on return,
-/// even on error.
+/// The previous context is always restored on return, even on
+/// error, so a nested init hands attribution back to its enclosing
+/// init rather than to the kernel sentinel.
 ///
 /// # Safety
 /// The caller must have just relocated the module via `load_image`
@@ -1003,7 +1187,7 @@ mod lifecycle_tests {
 pub unsafe fn invoke_init(module: &Module) -> Result<(), crate::lifecycle::LifecycleError> {
     // Arm the init-attribution context so exports registered during
     // init are tagged with this module's id.
-    crate::symbols::set_init_context(module.id);
+    let previous_init = crate::symbols::swap_init_context(module.id);
 
     // Run the module's code inside its own isolation domain. `enter_domain`
     // denies every PKS domain except two: the kernel's, so the module can
@@ -1042,7 +1226,7 @@ pub unsafe fn invoke_init(module: &Module) -> Result<(), crate::lifecycle::Lifec
     // must start clean. Same for the domain scope: leaving PKRS narrowed
     // would deny the rest of the kernel access to every other domain.
     crate::domain::exit(domain_scope);
-    crate::symbols::set_init_context(crate::symbols::KERNEL_MODULE_ID);
+    crate::symbols::swap_init_context(previous_init);
     let rc = match outcome {
         Ok(rc) => rc,
         Err(fault) => {
@@ -1151,4 +1335,20 @@ pub fn placement_addr_string(p: &SectionPlacement) -> String {
     let mut s = String::new();
     let _ = core::fmt::Write::write_fmt(&mut s, format_args!("0x{:016x}\n", p.target_addr));
     s
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::section_relative_addr;
+
+    #[test]
+    fn section_relative_addr_bounds() {
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0), Some(0x1000));
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0xff), Some(0x10ff));
+        // One past the end and far offsets refuse: an unchecked
+        // st_value is an arbitrary kernel address.
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0x100), None);
+        assert_eq!(section_relative_addr(0x1000, 0x100, u64::MAX), None);
+        assert_eq!(section_relative_addr(0x1000, 0, 0), None);
+    }
 }

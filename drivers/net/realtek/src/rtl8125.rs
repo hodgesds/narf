@@ -7,6 +7,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/realtek/r8169_main.c
 //   Original authors: ShuChen, Francois Romieu
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Realtek RTL8125 family: revision-specific firmware/PHY initialization,
 //! bounded TX/RX rings, MSI-X polling, checksum/TSO/VLAN offloads, jumbo MTU,
@@ -592,10 +593,10 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 const TX_TIMEOUT_MS: u64 = 5_000;
 
 use alloc::sync::Arc;
+#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
+use narf_driver_runtime::alloc_coherent;
 #[cfg(feature = "builtin")]
-use narf_driver_runtime::{
-    alloc_coherent, BusDeviceCap, Cap, DomainId, Lock as IrqSafeSpinLock, Write,
-};
+use narf_driver_runtime::{BusDeviceCap, Cap, DomainId, Lock as IrqSafeSpinLock, Write};
 #[cfg(feature = "builtin")]
 use narf_ipc::{channel, Consumer, Producer};
 #[cfg(feature = "builtin")]
@@ -758,6 +759,9 @@ pub struct RtlNic {
     pub rx_ipc_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     #[cfg(feature = "builtin")]
     rx_producer: IrqSafeSpinLock<Option<Producer<Frame, RX_RING_N>>>,
+    /// The TX ring's consumer, for the pump that [`spawn_pumps`] starts.
+    #[cfg(feature = "builtin")]
+    tx_consumer: IrqSafeSpinLock<Option<Consumer<Frame, TX_RING_N>>>,
     #[cfg(feature = "builtin")]
     draining: AtomicBool,
     #[cfg(feature = "builtin")]
@@ -1175,22 +1179,14 @@ impl RtlNic {
             #[cfg(feature = "builtin")]
             rx_producer: IrqSafeSpinLock::new(Some(rx_prod)),
             #[cfg(feature = "builtin")]
+            tx_consumer: IrqSafeSpinLock::new(Some(tx_cons)),
+            #[cfg(feature = "builtin")]
             draining: AtomicBool::new(false),
             #[cfg(feature = "builtin")]
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
         });
 
-        // Spawn the device's only pump pair — probe spawns none, so the
-        // pair fed here is the pair whose halves occupy the ring slots.
-        #[cfg(feature = "builtin")]
-        spawn_pumps(rtl.clone(), tx_cons);
-
-        // Return the `Arc` directly: unwrapping it back to `Self`
-        // (the old `Arc::try_unwrap` tail) always failed — the pump
-        // tasks above hold clones, so the refcount is above 1 and
-        // probe could never bind even the first NIC. e1000's
-        // bring_up documents the same trap (e1000.rs, bring_up
-        // step 9 comment).
+        // Probe starts the pumps, once it knows the interrupt they follow.
         Ok(rtl)
     }
 
@@ -1402,7 +1398,7 @@ impl RtlNic {
             // affinity; the interrupt core places the vector.
             // SAFETY: caller owns device configuration.
             unsafe { table.activate_vector(0, v, None) }.map_err(|_| NicError::MsixSetup)?;
-            narf_interrupts::install_handler_named(v, "rtl8125", cookie, rtl8125_irq);
+            narf_interrupts::install_handler_named_domain(v, "rtl8125", cookie, rtl8125_irq, 9);
             // SAFETY: handler is installed, NIC interrupts remain masked.
             unsafe { table.enable() }.map_err(|_| NicError::MsixSetup)
         })();
@@ -2668,6 +2664,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // descriptor rings + frame buffers, and we map BAR2 as MMIO.
     // INTX_DISABLE silences the legacy line so MSI-X can take over
     // cleanly later.
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -2774,12 +2776,13 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         narf_net::iface::set_offloads(name, initial);
     }
 
-    // No pump spawn here: `bring_up` spawned the device's single RX/TX
-    // pump pair, fed by the channel pair whose halves occupy the
-    // `rx_ipc_ring`/`tx_ipc_ring` slots (igc's discipline). A second
-    // pair spawned from probe would drain the same descriptor ring
-    // while its mirror sink's consumer is overwritten away — silently
-    // losing frames an attached ring consumer must see.
+    // The device's single RX/TX pump pair, fed by the channel pair of
+    // `bring_up`, whose other halves occupy the `rx_ipc_ring`/`tx_ipc_ring`
+    // slots (igc's discipline).
+    let tx_cons = dev.tx_consumer.lock().take();
+    if let Some(tx_cons) = tx_cons {
+        spawn_pumps(dev, tx_cons);
+    }
 
     Ok(())
 }
@@ -2791,10 +2794,16 @@ fn spawn_pumps(device: Arc<RtlNic>, tx_cons: Consumer<Frame, TX_RING_N>) {
         Arc::downgrade(&watched),
         TX_TIMEOUT_MS * 1_000_000,
     );
-    let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        rtl8125_rx_pump(d1).await;
-    });
+    // NAPI polls on the CPU that takes the interrupt.
+    let pump = rtl8125_rx_pump(device.clone());
+    match device.irq_vector() {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, pump);
+        }
+        None => {
+            narf_scheduler::spawn_with_spec(pump, narf_net::napi::polled_pump_spec());
+        }
+    }
 
     let d2 = device;
     narf_scheduler::spawn(async move {
@@ -2862,7 +2871,7 @@ fn rtl8125_receive_one(device: &RtlNic) -> bool {
     if pkt.is_empty() {
         return true;
     }
-    let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
+    let Ok(dma_buf) = narf_io::alloc_staging(pkt.len(), DomainId::DRIVER_0) else {
         return true;
     };
     let mut frame = Frame::new(dma_buf, pkt.len() as u32);

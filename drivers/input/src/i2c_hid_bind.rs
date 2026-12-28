@@ -261,13 +261,13 @@ const INPUT_POLL_INTERVAL_MS: u64 = 16;
 /// One IRQ source and one consuming pump. Keep the source flag separate from
 /// the waiter queue so a delivery before registration remains observable.
 #[derive(Debug)]
-struct GpioWake {
+pub(crate) struct GpioWake {
     pending: AtomicBool,
     waiters: WaitQueue,
 }
 
 impl GpioWake {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             pending: AtomicBool::new(false),
             waiters: WaitQueue::new(),
@@ -275,7 +275,7 @@ impl GpioWake {
     }
 
     /// IRQ-safe and drop-free: publish first, then notify an armed waiter.
-    fn signal(&self) {
+    pub(crate) fn signal(&self) {
         self.pending.store(true, Ordering::Release);
         self.waiters.wake(1);
     }
@@ -284,11 +284,11 @@ impl GpioWake {
     /// Returns `true` when an IRQ arrived since the flag was last
     /// consumed. Used by the sticky-finger poll loop, which cannot
     /// park on `wait()` while a release deadline is pending.
-    fn take_pending(&self) -> bool {
+    pub(crate) fn take_pending(&self) -> bool {
         self.pending.swap(false, Ordering::Acquire)
     }
 
-    fn wait(&self) -> GpioWakeWait<'_> {
+    pub(crate) fn wait(&self) -> GpioWakeWait<'_> {
         GpioWakeWait { source: self }
     }
 }
@@ -296,7 +296,7 @@ impl GpioWake {
 /// Exactly one waiter exists per device: its input pump. The fixed queue ID
 /// belongs to that one consumer. Dropping an interrupted/cancelled wait removes
 /// its waker, while an unconsumed IRQ stays in the source flag.
-struct GpioWakeWait<'a> {
+pub(crate) struct GpioWakeWait<'a> {
     source: &'a GpioWake,
 }
 
@@ -455,7 +455,7 @@ pub fn bind_all() -> usize {
     // GDIX/GDX9110 to the GT9xx driver, never i2c-hid.
     for &hid in crate::goodix::GOODIX_TOUCHSCREEN_ACPI_IDS {
         for child in narf_aml::find_all_devices_by_hid(hid) {
-            if seen.insert(child.path.clone()) && bind_one(&child.path) {
+            if seen.insert(child.path.to_string()) && bind_one(&child.path) {
                 bound += 1;
             }
         }
@@ -463,7 +463,7 @@ pub fn bind_all() -> usize {
     // First pass: devices whose _HID matches directly.
     for &hid in &["PNP0C50", "ACPI0C50"] {
         for child in narf_aml::find_all_devices_by_hid(hid) {
-            if seen.insert(child.path.clone()) && bind_one(&child.path) {
+            if seen.insert(child.path.to_string()) && bind_one(&child.path) {
                 bound += 1;
             }
         }
@@ -610,7 +610,7 @@ fn bind_one(path: &str) -> bool {
             ..
         } = it
         {
-            gpio_path = Some(resource_source.clone());
+            gpio_path = Some(resource_source.to_string());
             gpio_pin = pins.first().copied();
             gpio_wake = *wake;
             gpio_irq_cfg = Some(GpioIrqConfig {
@@ -748,7 +748,12 @@ fn bind_one(path: &str) -> bool {
             alloc::format!("i2c-{leaf}/input0")
         },
     };
-    // Stackful: per-device i2c-hid input pump.
+    // Stackful: per-device i2c-hid bind+pump task. Split phases
+    // (#4011 S4): this task starts in FRAME for bring-up and
+    // registration (HID/evdev/sensor nodes escape to every
+    // domain, so they are created pre-runtime in FRAME), then
+    // `pump_task_inner` nests DRIVER_3 for the report loop, and
+    // teardown after the inner returns runs in FRAME again.
     BOUND_PATHS.lock().push(device_path.clone());
     narf_scheduler::spawn_stackful(pump_task(
         device_path,
@@ -1086,6 +1091,23 @@ async fn pump_task_inner(
             return;
         }
     };
+    // `hid_add_device`: "we need to kill them here, or they will be bound to
+    // the generic driver", then what other devices need changed in their
+    // descriptors.
+    let id = narf_hid::quirks::Id {
+        bus: narf_hid::quirks::BUS_I2C,
+        vendor: hid_desc.w_vendor_id,
+        product: hid_desc.w_product_id,
+    };
+    let details = narf_hid::quirks::Details {
+        version: hid_desc.w_version_id,
+        protocol: None,
+        name: &identity.client_name,
+    };
+    if narf_hid::quirks::ignored(id, &details) {
+        return;
+    }
+    narf_hid::fixup::apply(id, None, &mut report_desc_blob);
     // Goodix GT7868Q report-descriptor fixup (Linux
     // `mt_report_fixup`, `hid-multitouch.c:3238-3303`): patch the
     // blob in hand before `narf_hid::parse` — the parsed
@@ -1707,6 +1729,19 @@ async fn pump_task_inner(
     // device never raises INT.
     let mut recovery_pending = false;
 
+    // Runtime phase (#4011 S4): registration is complete, so the
+    // report loop runs nested in DRIVER_3 for its whole life.
+    // Crossings out of the loop are by value: evdev events into
+    // the preallocated node rings, sensor publication by value,
+    // the hidraw tee copies the report, LED sync reads node LED
+    // state and writes the device. The PM snapshot was recorded
+    // in the FRAME bind phase above. On exit this scope drops
+    // before `hid` (reverse declaration order), so HID
+    // unregistration and the outer `release_device` teardown run
+    // in FRAME; the in-loop `bound.unregister_all()` give-up
+    // paths nest a FRAME crossing explicitly.
+    let _runtime_scope =
+        narf_scheduler::domain_scope::StackfulNestedScope::enter(narf_lib::id::DomainId::DRIVER_3);
     // What was lit when the node was registered.
     sync_leds_on_wake(
         &driver,
@@ -1966,6 +2001,9 @@ async fn pump_task_inner(
                             "  i2c-hid-pump: {}: recovery budget spent; unregistering device, pump exiting",
                             path
                         );
+                        let _teardown = narf_scheduler::domain_scope::NestedDomainScope::enter(
+                            narf_lib::id::DomainId::FRAME,
+                        );
                         bound.unregister_all();
                         return;
                     }
@@ -1980,6 +2018,9 @@ async fn pump_task_inner(
                     narf_console::Writer,
                     "  i2c-hid-pump: {}: transport dead/stopped; unregistering device, pump exiting",
                     path
+                );
+                let _teardown = narf_scheduler::domain_scope::NestedDomainScope::enter(
+                    narf_lib::id::DomainId::FRAME,
                 );
                 bound.unregister_all();
                 return;
@@ -2442,7 +2483,7 @@ fn resolve_hid_desc_register(path: &str) -> Option<u16> {
         HID_OVER_I2C_DSM_UUID,
         1,
         HID_OVER_I2C_DSM_FUNC_DESC_REG,
-        narf_aml::Value::Package(alloc::vec::Vec::new()),
+        narf_aml::Value::Package(narf_aml::shared_vec()),
     )
     .ok()?;
     let n = r.as_integer();

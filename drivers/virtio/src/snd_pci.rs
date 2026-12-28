@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: separate requester IOVAs from the owned CPU mapping.
 
 //! virtio-sound over modern virtio-PCI transport (VirtIO 1.2 §5.14).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -578,7 +579,7 @@ impl VirtioSoundPci {
                 _ => 4,
             }
             .min(qmax);
-            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -604,16 +605,16 @@ impl VirtioSoundPci {
         // Scratch DMA buffers for ctrl + tx round-trips. Allocated
         // once at probe so submissions don't allocate on the hot
         // path.
-        let ctrl_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let ctrl_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let tx_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let tx_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // Event-queue slot memory (4 × 8-byte device-writable slots)
         // and the CTL_WRITE scratch (520-byte request + 4-byte status
         // at +1024). Both allocated once at probe.
-        let event_slot_buf = narf_io::dma_alloc_coherent(&dma, 128, DomainId::DRIVER_0)
+        let event_slot_buf = narf_io::dma_alloc_coherent(&dma, 128, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let ctl_write_buf = narf_io::dma_alloc_coherent(&dma, 2048, DomainId::DRIVER_0)
+        let ctl_write_buf = narf_io::dma_alloc_coherent(&dma, 2048, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         // DRIVER_OK.
@@ -724,7 +725,7 @@ impl VirtioSoundPci {
         }
         let req_phys = self.ctrl_buf.dma_addr().raw();
         let resp_phys = req_phys + 64;
-        // SAFETY: identity-mapped DMA. Bulk copy — coherent DMA memory,
+        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view. Bulk copy — coherent DMA memory,
         // not MMIO; ordering vs. the device comes from the SeqCst fence
         // before the notify write below.
         unsafe {
@@ -735,10 +736,7 @@ impl VirtioSoundPci {
             );
             // Pre-clear the response slot so we can detect a
             // device that didn't write anything.
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(resp_phys).kernel_mut_ptr::<u32>(),
-                0xFFFF_FFFF,
-            );
+            core::ptr::write_volatile(self.ctrl_buf.cpu_mut_ptr_at::<u32>(64), 0xFFFF_FFFF);
         }
         let descs = [
             VirtqDesc {
@@ -796,16 +794,14 @@ impl VirtioSoundPci {
             assert!(self.reset_device(), "virtio-snd control reset failed");
             return Err(VirtioPciError::QueueTooSmall);
         }
-        // SAFETY: identity-mapped DMA.
-        let status = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(resp_phys).kernel_ptr::<u32>())
-        };
+        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view.
+        let status = unsafe { core::ptr::read_volatile(self.ctrl_buf.cpu_ptr_at::<u32>(64)) };
         if status == VIRTIO_SND_S_OK {
             // SAFETY: completion transferred ownership back to the driver;
             // the response length fits the coherent scratch allocation.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    narf_memory::PhysAddr::new(resp_phys + 4).kernel_ptr::<u8>(),
+                    self.ctrl_buf.cpu_ptr_at::<u8>(68),
                     response.as_mut_ptr(),
                     response.len(),
                 );
@@ -1016,27 +1012,21 @@ impl VirtioSoundPci {
         }
         let req_phys = self.ctl_write_buf.dma_addr().raw();
         let resp_phys = req_phys + 1024;
-        // SAFETY: identity-mapped DMA. Bulk copy — coherent DMA memory,
+        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view. Bulk copy — coherent DMA memory,
         // not MMIO; ordering vs. the device comes from the SeqCst fence
         // before the notify write below.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(req_phys).kernel_mut_ptr::<u32>(),
+                self.ctl_write_buf.cpu_mut_ptr::<u32>(),
                 VIRTIO_SND_R_CTL_WRITE,
             );
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(req_phys + 4).kernel_mut_ptr::<u32>(),
-                control_id,
-            );
+            core::ptr::write_volatile(self.ctl_write_buf.cpu_mut_ptr_at::<u32>(4), control_id);
             core::ptr::copy_nonoverlapping(
                 value.as_ptr(),
-                narf_memory::PhysAddr::new(req_phys + 8).kernel_mut_ptr::<u8>(),
+                self.ctl_write_buf.cpu_mut_ptr_at::<u8>(8),
                 VIRTIO_SND_CTL_VALUE_SIZE,
             );
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(resp_phys).kernel_mut_ptr::<u32>(),
-                0xFFFF_FFFF,
-            );
+            core::ptr::write_volatile(self.ctl_write_buf.cpu_mut_ptr_at::<u32>(1024), 0xFFFF_FFFF);
         }
         let descs = [
             VirtqDesc {
@@ -1090,10 +1080,9 @@ impl VirtioSoundPci {
             assert!(self.reset_device(), "virtio-snd control reset failed");
             return Err(VirtioPciError::QueueTooSmall);
         }
-        // SAFETY: identity-mapped DMA.
-        let status = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(resp_phys).kernel_ptr::<u32>())
-        };
+        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view.
+        let status =
+            unsafe { core::ptr::read_volatile(self.ctl_write_buf.cpu_ptr_at::<u32>(1024)) };
         let mut g = self.control_q.lock();
         if let Some(q) = g.as_mut() {
             q.free_chain(head as u32);
@@ -1155,7 +1144,7 @@ impl VirtioSoundPci {
             // are driver-owned again and lie within the event buffer.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    narf_memory::PhysAddr::new(event_phys + slot as u64 * 8).kernel_ptr::<u8>(),
+                    self._event_buf.cpu_ptr_at::<u8>(slot as u64 * 8),
                     bytes.as_mut_ptr(),
                     8,
                 );
@@ -1209,7 +1198,7 @@ impl VirtioSoundPci {
 
     /// Generic PCM submit: header + status come from the
     /// per-controller scratch (small, fixed); the payload
-    /// descriptor points at caller-supplied phys. The payload
+    /// descriptor points at caller-supplied phys in direct-DMA mode. The payload
     /// must be physically contiguous for `payload_len` bytes
     /// (single-page from a `narf-shmem` region, or any kernel
     /// `DmaBuffer`).
@@ -1225,11 +1214,70 @@ impl VirtioSoundPci {
         payload_phys: u64,
         payload_len: u32,
     ) -> Result<(), VirtioPciError> {
+        if !narf_io::iommu::mode().identity_dma_allowed() {
+            return Err(VirtioPciError::InvalidArgument);
+        }
         let _gate = ReqGate::acquire(&self.req_gate);
         if self.claimed.load(Ordering::Acquire) {
             return Err(VirtioPciError::NoQueues);
         }
         self.play_buffer_phys_locked(params, payload_phys, payload_len)
+    }
+
+    /// Submit retained CPU pages through a private mapping in this device's
+    /// domain. The payload must form one contiguous device segment. The
+    /// mapping and its owner survive until completion or confirmed reset.
+    pub fn play_buffer_pages(
+        &self,
+        params: PcmParams,
+        pages: Arc<narf_io::sg::PageList>,
+        offset: usize,
+        payload_len: u32,
+    ) -> Result<(), VirtioPciError> {
+        let end = offset
+            .checked_add(payload_len as usize)
+            .filter(|&end| payload_len != 0 && end <= pages.len())
+            .ok_or(VirtioPciError::InvalidArgument)?;
+        if self.dma.coherence() == narf_io::DmaCoherence::NonCoherent {
+            // Shared write-back RAM is not this device's reserved coherent
+            // pool. Copy into the controller's coherent scratch instead.
+            let mut pcm = alloc::vec![0; payload_len as usize];
+            let mut at = offset;
+            while at < end {
+                let page = narf_memory::PAGE_SIZE as usize;
+                let within = at % page;
+                let take = (page - within).min(end - at);
+                let cpu = pages
+                    .cpu_ptr(at / page)
+                    .ok_or(VirtioPciError::InvalidArgument)?;
+                // SAFETY: the retained page owner covers this initialized
+                // payload range; pcm is a fresh disjoint destination.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        cpu.add(within),
+                        pcm.as_mut_ptr().add(at - offset),
+                        take,
+                    );
+                }
+                at += take;
+            }
+            return self.play_buffer(params, &pcm);
+        }
+        let mapped = self
+            .dma
+            .map_pages_dir(pages, narf_io::DmaDirection::ToDevice)
+            .map_err(|_| VirtioPciError::OutOfMemory)?;
+        let segments = mapped
+            .segments_in(offset, payload_len as usize)
+            .ok_or(VirtioPciError::InvalidArgument)?;
+        if segments.len() != 1 {
+            return Err(VirtioPciError::InvalidArgument);
+        }
+        let _gate = ReqGate::acquire(&self.req_gate);
+        if self.claimed.load(Ordering::Acquire) {
+            return Err(VirtioPciError::NoQueues);
+        }
+        self.play_buffer_phys_locked(params, segments[0].dma, payload_len)
     }
 
     /// Gate-free body of [`play_buffer_phys`]; caller must hold the
@@ -1257,26 +1305,14 @@ impl VirtioSoundPci {
         let hdr_phys = base;
         let status_phys = base + 4088;
 
-        // SAFETY: identity-mapped scratch DMA.
+        // SAFETY: owned scratch CPU mapping.
         unsafe {
             // virtio_snd_pcm_xfer { u32 stream_id, u32 padding }
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(hdr_phys).kernel_mut_ptr::<u32>(),
-                self.playback_stream_id,
-            );
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(hdr_phys + 4).kernel_mut_ptr::<u32>(),
-                0u32,
-            );
+            core::ptr::write_volatile(self.tx_buf.cpu_mut_ptr::<u32>(), self.playback_stream_id);
+            core::ptr::write_volatile(self.tx_buf.cpu_mut_ptr_at::<u32>(4), 0u32);
             // Pre-clear status to detect non-write-back.
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(status_phys).kernel_mut_ptr::<u32>(),
-                0xFFFF_FFFF,
-            );
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(status_phys + 4).kernel_mut_ptr::<u32>(),
-                0u32,
-            );
+            core::ptr::write_volatile(self.tx_buf.cpu_mut_ptr_at::<u32>(4088), 0xFFFF_FFFF);
+            core::ptr::write_volatile(self.tx_buf.cpu_mut_ptr_at::<u32>(4092), 0u32);
         }
         let descs = [
             VirtqDesc {
@@ -1331,6 +1367,11 @@ impl VirtioSoundPci {
             narf_time::Deadline::after_ms(1_000),
         );
         if q_err {
+            self.failed.store(true, Ordering::Release);
+            assert!(
+                self.reset_device(),
+                "virtio-snd lost playback queue reset failed"
+            );
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
@@ -1339,10 +1380,8 @@ impl VirtioSoundPci {
             assert!(self.reset_device(), "virtio-snd playback reset failed");
             return Err(VirtioPciError::QueueTooSmall);
         }
-        // SAFETY: identity-mapped DMA.
-        let status = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(status_phys).kernel_ptr::<u32>())
-        };
+        // SAFETY: the owned coherent allocation supplies this in-bounds CPU view.
+        let status = unsafe { core::ptr::read_volatile(self.tx_buf.cpu_ptr_at::<u32>(4088)) };
         let mut g = self.tx_q.lock();
         if let Some(q) = g.as_mut() {
             q.free_chain(head as u32);
@@ -1382,7 +1421,7 @@ impl VirtioSoundPci {
         }
         let base = self.tx_buf.dma_addr().raw();
         let payload_phys = base + 64;
-        // SAFETY: identity-mapped scratch DMA; the gate makes the slot
+        // SAFETY: owned scratch CPU mapping; the gate makes the slot
         // ours. Bulk copy — this is the per-PCM-buffer hot path, and a
         // per-byte volatile loop paid 4024 single-byte stores per
         // period. Ordering vs. the device comes from the SeqCst fence
@@ -1390,7 +1429,7 @@ impl VirtioSoundPci {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 pcm.as_ptr(),
-                narf_memory::PhysAddr::new(payload_phys).kernel_mut_ptr::<u8>(),
+                self.tx_buf.cpu_mut_ptr_at::<u8>(64),
                 pcm.len(),
             );
         }
@@ -1757,8 +1796,8 @@ pub fn play_buffer(params: PcmParams, pcm: &[u8]) -> Result<(), VirtioPciError> 
 /// Zero-copy submit: the payload descriptor points directly at
 /// `(payload_phys, payload_len)`. The header + status still come
 /// from the per-controller scratch. Use this when the PCM source
-/// is already in DMA-coherent memory — typically a `narf-shmem`
-/// region's `phys_at(handle, offset)`. Locking as [`play_buffer`].
+/// is already in DMA-coherent memory in direct-DMA mode. Translated DMA
+/// refuses this physical-address API; use [`play_buffer_pages`] instead.
 pub fn play_buffer_phys(
     params: PcmParams,
     payload_phys: u64,
@@ -1766,6 +1805,18 @@ pub fn play_buffer_phys(
 ) -> Result<(), VirtioPciError> {
     let c = probed().ok_or(VirtioPciError::NoQueues)?;
     c.play_buffer_phys(params, payload_phys, payload_len)
+}
+
+/// Retained shared-memory playback, mapped in the selected audio requester's
+/// domain. Locking and terminal completion are the same as [`play_buffer`].
+pub fn play_buffer_pages(
+    params: PcmParams,
+    pages: Arc<narf_io::sg::PageList>,
+    offset: usize,
+    payload_len: u32,
+) -> Result<(), VirtioPciError> {
+    let c = probed().ok_or(VirtioPciError::NoQueues)?;
+    c.play_buffer_pages(params, pages, offset, payload_len)
 }
 
 /// Sound-registry card index of the probed controller.

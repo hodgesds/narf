@@ -37,8 +37,7 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
     };
     // Both "not a regular file" and "not opened for writing" are -EINVAL
     // here, not -EBADF: `do_sys_ftruncate` has already accepted the fd.
-    if endpoint.ops.stat().mode.file_type != narf_filesystem::FileType::File
-        || !endpoint.writable()
+    if endpoint.ops.stat().mode.file_type != narf_filesystem::FileType::File || !endpoint.writable()
     {
         ctx.set_return(errno_ret(EINVAL));
         return;
@@ -48,8 +47,14 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
     // checks `IS_APPEND` (returning -EPERM) and reaches `notify_change`,
     // whose `may_setattr` bars an immutable or append-only inode from an
     // ATTR_SIZE change.
-    if immutable_check(endpoint.ops.inode_flags(), true, false).is_err() {
+    if immutable_check(endpoint.ops.inode_flags(), true).is_err() {
         ctx.set_return(errno_ret(EPERM));
+        return;
+    }
+
+    // `fsnotify_truncate_perm`.
+    if let Err(errno) = crate::fsnotify::hooks::may_resize(&endpoint.description, len) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
 
@@ -82,9 +87,15 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID` alongside the
-    // size change, for the same reason a write does.
-    file_remove_privs(endpoint.ops.as_ref(), task);
+    // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_KILL_PRIV`
+    // alongside the size change, for the same reason a write does.
+    let changed_mode = match endpoint_drop_privs(&endpoint, task) {
+        Ok(changed_mode) => changed_mode,
+        Err(error) => {
+            ctx.set_return(errno_ret(copy_fs_errno(error)));
+            return;
+        }
+    };
 
     // Excluded from writeback, and followed by the cache invalidation:
     // see `mapped_file::size_change_serialized`.
@@ -97,8 +108,9 @@ pub(crate) fn sys_ftruncate(ctx: &mut dyn TrapContext) {
     };
     match outcome {
         Some(Ok(())) => {
-            // inotify: truncate changes file content → IN_MODIFY.
-            crate::mqueue::notify_modify_fd(task, fd, &*endpoint.ops);
+            // `notify_change` -> `fsnotify_change`.
+            let event = truncate_event(changed_mode);
+            crate::fsnotify::hooks::changed_file(&endpoint.description, &*endpoint.ops, event);
             let sb_flags = endpoint.description.sb_flags();
             let synced = XattrTarget::File(endpoint.ops).sync_if_asked(sb_flags);
             ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));

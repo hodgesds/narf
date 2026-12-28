@@ -13,7 +13,6 @@
 
 extern crate alloc;
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use crate::eval::evaluate_method_value;
 use crate::resource::{
@@ -53,7 +52,9 @@ impl From<ResourceError> for BridgeError {
 /// The method must be declared as `Method(_PRT, ...)` and must return
 /// a `Package` of 4-element sub-packages. Name objects are not
 /// evaluated; `MethodNotFound` is returned for those.
-pub fn evaluate_prt_for(device_path: &str) -> Result<Vec<PrtEntry>, BridgeError> {
+pub fn evaluate_prt_for(
+    device_path: &str,
+) -> Result<crate::shared::SharedVec<PrtEntry>, BridgeError> {
     let mut path = String::from(device_path);
     path.push_str("._PRT");
     let prt_path = path;
@@ -96,14 +97,16 @@ pub fn evaluate_prt_for(device_path: &str) -> Result<Vec<PrtEntry>, BridgeError>
     }
 }
 
-/// Evaluate `<device_path>._CRS` and decode the result into a
-/// `Vec<ResourceItem>`.
+/// Evaluate `<device_path>._CRS` and decode the result into
+/// resource items on the shared seam.
 ///
 /// Accepts both `Method(_CRS, ...)` returning a Buffer and
 /// `Name(_CRS, ResourceTemplate { ... })`. The EC, button, and lid
 /// devices almost universally use the Name form; PCIe host bridges
 /// almost universally use the Method form.
-pub fn evaluate_crs_for(device_path: &str) -> Result<Vec<ResourceItem>, BridgeError> {
+pub fn evaluate_crs_for(
+    device_path: &str,
+) -> Result<crate::shared::SharedVec<ResourceItem>, BridgeError> {
     let mut path = String::from(device_path);
     path.push_str("._CRS");
     let crs_path = path;

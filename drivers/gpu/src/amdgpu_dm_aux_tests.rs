@@ -19,7 +19,7 @@ use narf_drivers_i2c::xfer::errno::EREMOTEIO;
 use narf_drivers_i2c::{registry, I2cMsg};
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::*;
 use crate::amdgpu_dmub::aux_transfer_reply;
@@ -44,8 +44,8 @@ fn dmub_reply(instance: u8, result: u8, command: u8, data: &[u8]) -> [u8; 64] {
 #[derive(Debug)]
 struct FakeDmub {
     /// `(instance, action, address, length)` of every request.
-    log: IrqSafeSpinLock<Vec<(u8, u8, u32, usize)>>,
-    dpcd: IrqSafeSpinLock<Vec<u8>>,
+    log: SharedRegistryLock<Vec<(u8, u8, u32, usize)>>,
+    dpcd: SharedRegistryLock<Vec<u8>>,
     fail: AtomicU8,
 }
 
@@ -204,8 +204,8 @@ fn smoke_amdgpu_dm_aux_channels() -> TestResult {
         path(Connector::Other(24), Some(3)),
     ];
     let dmub = Arc::new(FakeDmub {
-        log: IrqSafeSpinLock::new(Vec::new()),
-        dpcd: IrqSafeSpinLock::new((0..0x100).map(|i| i as u8).collect()),
+        log: SharedRegistryLock::new(Vec::new()),
+        dpcd: SharedRegistryLock::new((0..0x100).map(|i| i as u8).collect()),
         fail: AtomicU8::new(0),
     });
     if install(card, &paths, dmub.clone(), None) != 3 {

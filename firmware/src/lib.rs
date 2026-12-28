@@ -49,6 +49,7 @@ use alloc::vec::Vec;
 use narf_capabilities::{Cap, CapKind, CapType, Read, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
+mod creator;
 /// Loadable-module firmware blob fetch broker (`narf_firmware_*` exports).
 pub mod module_fetch;
 pub mod registry;
@@ -151,8 +152,9 @@ pub struct BlobView<'a> {
     /// Verified bytes in contiguous kernel virtual memory. The physical
     /// backing may consist of separate pages; drivers stage transport DMA.
     pub bytes: &'a [u8],
-    /// Direct coherent physical address, only when the backing is one DMA
-    /// buffer. `None` requires staging into driver-owned DMA storage.
+    /// Physical address of contiguous CPU backing, when available. This is
+    /// not a device DMA address: hardware consumers stage or map the verified
+    /// bytes for their own requester, including when this is `Some`.
     pub phys: Option<u64>,
 }
 
@@ -282,7 +284,8 @@ pub fn is_populated() -> bool {
 /// Called once at boot by the trusted bootstrap path. `Read` is
 /// derived from `Write` via the standard cap-rights lattice.
 pub fn bootstrap_authority() -> (Cap<FirmwareRegistry, Write>, Cap<FirmwareRegistry, Read>) {
-    let write: Cap<FirmwareRegistry, Write> = Cap::bootstrap();
+    let write: Cap<FirmwareRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read = write.derive().expect("Read derivation from Write");
     (write, read)
 }
@@ -349,7 +352,8 @@ static LOADER_AUTHORITIES: IrqSafeSpinLock<alloc::vec::Vec<(u64, Cap<FirmwareReg
 /// (the prior cap is implicitly revoked by being dropped from the
 /// table).
 pub fn grant_firmware_authority(task_id: u64) -> Cap<FirmwareRegistry, Write> {
-    let cap: Cap<FirmwareRegistry, Write> = Cap::bootstrap();
+    let cap: Cap<FirmwareRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut g = LOADER_AUTHORITIES.lock();
     if let Some(pos) = g.iter().position(|(t, _)| *t == task_id) {
         g[pos] = (task_id, cap);

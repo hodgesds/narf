@@ -9,28 +9,23 @@ use super::*;
 // operations that could replace what is mapped there.
 //
 // Sealing is MONOTONIC: `unseal()` does not exist, by design. That is what
-// makes a sorted interval set the right representation — nothing is ever
-// removed except when the whole address space goes away — and it is why the
-// seal does not need to live in the VMA and survive every split and merge
-// the memory subsystem performs. Linux keeps it in `vm_flags`, but Linux
-// also enforces it from the syscall paths (`mm/mprotect.c`, `mm/mremap.c`,
-// `mm/vma.c`, `mm/madvise.c`), which is where it is enforced here.
+// makes a set of address ranges the right representation: no mapping under a
+// seal goes away before the whole address space does, so the seal need not
+// live in the VMA and survive every split and merge the memory subsystem
+// performs. Linux keeps it in `vm_flags`, but Linux also enforces it from the
+// syscall paths (`mm/mprotect.c`, `mm/mremap.c`, `mm/vma.c`, `mm/madvise.c`),
+// which is where it is enforced here.
 
-use alloc::vec::Vec;
+use crate::range_map::{RangeMap, RangeMapFull, RangeMaps};
 use narf_lib::sync::IrqSafeSpinLock;
 
-/// Sealed `[start, end)` intervals per address space, sorted and coalesced.
+/// The sealed ranges of every address space that has sealed anything.
 ///
 /// Keyed by the address-space identity `mapped_file` uses, and retired
 /// through the same `drop_address_space` hook — an entry that outlived its
 /// address space would seal whatever a later one happened to map at the same
 /// addresses.
-/// Sorted, coalesced `[start, end)` intervals for one address space.
-type SealedRanges = Vec<(u64, u64)>;
-/// Every address space that has sealed anything, keyed by its identity.
-type SealedByAs = alloc::collections::BTreeMap<u64, SealedRanges>;
-
-static SEALED: IrqSafeSpinLock<Option<SealedByAs>> = IrqSafeSpinLock::new(None);
+static SEALED: RangeMaps<()> = IrqSafeSpinLock::new(None);
 
 /// Retire an address space's seals. Called from the same teardown that
 /// retires its file-backed VMA ownership.
@@ -38,6 +33,29 @@ pub(crate) fn drop_address_space_seals(address_space_id: u64) {
     let mut g = SEALED.lock();
     if let Some(m) = g.as_mut() {
         m.remove(&address_space_id);
+    }
+}
+
+/// `dup_mmap` copies `VM_SEALED` with the other flags of a VMA: a fork child's
+/// mappings are sealed as the parent's are. `withheld` are those it does not
+/// get.
+pub(crate) fn fork_address_space_seals(
+    parent_id: u64,
+    child_id: u64,
+    withheld: &[(u64, u64)],
+) -> Result<(), RangeMapFull> {
+    crate::range_map::fork(&SEALED, parent_id, child_id, withheld)
+}
+
+/// The VMA at `bottom` now starts at `new_bottom`: a sealed stack is sealed
+/// where it grew too.
+pub(crate) fn stack_seal_grew(address_space_id: u64, bottom: u64, new_bottom: u64) {
+    if let Some(sealed) = SEALED
+        .lock()
+        .as_mut()
+        .and_then(|m| m.get_mut(&address_space_id))
+    {
+        sealed.grow_down(bottom, new_bottom);
     }
 }
 
@@ -54,26 +72,16 @@ pub(crate) fn range_is_sealed(address_space_id: u64, start: u64, len: u64) -> bo
     let g = SEALED.lock();
     g.as_ref()
         .and_then(|m| m.get(&address_space_id))
-        .is_some_and(|v| v.iter().any(|&(s, e)| start < e && s < end))
+        .is_some_and(|sealed| !sealed.overlapping(start, end).is_empty())
 }
 
-/// Add `[start, end)` to the sealed set, coalescing with anything it touches.
-fn add_sealed(address_space_id: u64, start: u64, end: u64) {
+/// Seal `[start, end)`.
+fn add_sealed(address_space_id: u64, start: u64, end: u64) -> Result<(), RangeMapFull> {
     let mut g = SEALED.lock();
-    let m = g.get_or_insert_with(SealedByAs::new);
-    let v = m.entry(address_space_id).or_default();
-    v.push((start, end));
-    v.sort_unstable();
-    let mut merged: SealedRanges = Vec::with_capacity(v.len());
-    for &(s, e) in v.iter() {
-        match merged.last_mut() {
-            // `<=` and not `<`: abutting intervals coalesce, so repeatedly
-            // sealing adjacent pages cannot grow the set without bound.
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            _ => merged.push((s, e)),
-        }
-    }
-    *v = merged;
+    let m = g.get_or_insert_with(alloc::collections::BTreeMap::new);
+    m.entry(address_space_id)
+        .or_insert_with(RangeMap::new)
+        .set(start, end, ())
 }
 
 /// `mm/mseal.c::SYSCALL_DEFINE3(mseal)` — x86_64/arm64 462.
@@ -153,12 +161,14 @@ pub(crate) fn sys_mseal(ctx: &mut dyn TrapContext) {
             .find(|cut| !range_is_sealed(address_space_id, cut.base, cut.len));
         let sealed_end = refused.map_or(end, |cut| cut.base.max(start));
         if start < sealed_end {
-            add_sealed(address_space_id, start, sealed_end);
+            add_sealed(address_space_id, start, sealed_end)?;
         }
-        refused
+        Ok::<_, RangeMapFull>(refused)
     });
     ctx.set_return(match refused {
-        Some(_) => errno_ret(EINVAL),
-        None => SyscallReturn::ok(0),
+        // A split at the range's ends that cannot be made.
+        Err(RangeMapFull) => errno_ret(ENOMEM),
+        Ok(Some(_)) => errno_ret(EINVAL),
+        Ok(None) => SyscallReturn::ok(0),
     });
 }

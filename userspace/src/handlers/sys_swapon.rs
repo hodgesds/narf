@@ -79,7 +79,7 @@ fn open_area(name: u64) -> Result<(CheckedPath, Arc<dyn FileOps>), i64> {
         )
         .map_err(|error| -error)?;
     }
-    if immutable_check(ops.inode_flags(), true, false).is_err() {
+    if immutable_check(ops.inode_flags(), true).is_err() {
         return Err(EPERM);
     }
     // `do_dentry_open`. An active area refuses to run by itself, so nothing has to

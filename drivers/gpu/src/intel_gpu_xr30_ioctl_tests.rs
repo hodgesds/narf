@@ -105,10 +105,12 @@ fn fixture() -> (MockPlatform, ModeState, queue::Queue, Worker, Cpu, Events) {
             platform: p.clone(),
         },
         Cpu::new(),
-        Events::new(IrqSafeSpinLock::new(Default::default())),
+        Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default())),
     )
 }
-fn object(wc: bool) -> Result<Arc<crate::intel_gpu_gem::GemObject>, FsError> {
+fn object(
+    wc: bool,
+) -> Result<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>, FsError> {
     let gem = crate::intel_gpu_gem::GemState::new();
     let h = gem.create_placed(
         65536,
@@ -124,7 +126,7 @@ fn object(wc: bool) -> Result<Arc<crate::intel_gpu_gem::GemObject>, FsError> {
 }
 fn fb(
     mode: &ModeState,
-    object: Arc<crate::intel_gpu_gem::GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
     format: u32,
     owner: u64,
 ) -> u32 {
@@ -145,7 +147,7 @@ fn fb(
         )
         .unwrap()
 }
-fn wc_object() -> Option<Arc<crate::intel_gpu_gem::GemObject>> {
+fn wc_object() -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> {
     match object(true) {
         Ok(o) => Some(o),
         Err(FsError::NotImplemented) => {
@@ -1084,7 +1086,7 @@ fn smoke_mtl_xr30_partial_cancel_master_close_retention() -> TestResult {
         let Some(o) = wc_object() else {
             return TestResult::Pass;
         };
-        let weak = Arc::downgrade(&o);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&o);
         let b = fb(&mode, o, XR30, 7);
         request(&cpu, b, 3, 9, NONBLOCK | EVENT, None);
         let done = submit(&q, &cpu, &events);
@@ -1134,7 +1136,7 @@ fn smoke_mtl_xr30_partial_cancel_master_close_retention() -> TestResult {
         let Some(o) = wc_object() else {
             return TestResult::Pass;
         };
-        let weak = Arc::downgrade(&o);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&o);
         let b = fb(&mode, o, XR30, 7);
         request(&cpu, b, 0, 0, EVENT, None);
         let (done, _, nonblock) = admission(&q, &cpu, &events, 7, drm_uapi::DRM_IOCTL_MODE_ATOMIC)

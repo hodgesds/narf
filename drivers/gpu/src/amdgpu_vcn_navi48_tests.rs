@@ -702,7 +702,7 @@ fn fixture_capacity(capacity: u64) -> (Pool, Engine<Fake>) {
     ]);
     let e = Engine {
         io: Fake {
-            sram: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(None)),
+            sram: Arc::new(narf_lib::sync::SharedRegistryLock::new(None)),
             encoding: encode_tests::Model::default(),
             hevc_encoding: hevc_encode_tests::Model::default(),
             av1_encoding: av1_encode_tests::Model::default(),
@@ -754,7 +754,8 @@ fn fixture_capacity(capacity: u64) -> (Pool, Engine<Fake>) {
             fence_gone: false,
             fence_reads: 0,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             vcn: VCN,
             nbio: NBIO,

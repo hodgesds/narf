@@ -170,8 +170,10 @@ impl Model {
             writes: Vec::new(),
             packets: Vec::new(),
             inside: false,
-            device: Cap::bootstrap(),
-            qualification: Cap::bootstrap(),
+            device: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            qualification: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sequence: 0,
             reply: Reply::Success,
             aperture: 0x40020,

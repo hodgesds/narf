@@ -37,8 +37,8 @@ A single `Cap<DmaBuffer, Write>` is minted at `mount()` via
 sector op derives a `Read` cap from it (no `Cap::bootstrap()` in
 hot paths). Sector size is fixed at 2048 (ECMA-119 §6.1.2); the
 driver requires the underlying `BlockDevice::logical_block_size()`
-to be 2048 and rejects the mount with `FsError::Unsupported`
-otherwise.
+to be 2048 and rejects the mount with `FsError::Unsupported` when it
+is smaller and `FsError::InvalidData` (`EINVAL`) when it is larger.
 
 ## 4. Invariants
 

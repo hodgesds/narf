@@ -6,7 +6,7 @@
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};
 use av1_words as d;
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     fn av1_bytes(&mut self, map: MmioRegion, at: u64, bytes: &[u8]) -> Result<(), Error> {
         self.access(|io, l| {
             for (i, word) in bytes.chunks(4).enumerate() {
@@ -40,7 +40,8 @@ impl<I: Io> Engine<I> {
         if self.reg(RPTR)? != self.wptr {
             return Err(Error::Busy);
         }
-        let decode_msg = d::keyframe_message(picture)?;
+        let mut decode_msg = [0; 3828];
+        d::keyframe_message_into(picture, &mut decode_msg)?;
         let create = d::ib(base, d::Phase::Create)?;
         let decode = d::ib(base, d::Phase::Decode)?;
         let destroy = d::ib(base, d::Phase::Destroy)?;

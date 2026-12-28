@@ -52,7 +52,7 @@ fn wrap(r: R) -> TestResult {
 
 // ── fixtures ────────────────────────────────────────────────────────
 
-/// One `Cap` per kind, minted once. `Cap::bootstrap()` allocates an
+/// One `Cap` per kind, minted once. `Cap::bootstrap_with` allocates an
 /// object-table slot per call, so calling it per smoke leaks a slot per run.
 fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
     use narf_lib::sync::IrqSafeSpinLock;
@@ -60,11 +60,10 @@ fn map_cap() -> &'static Cap<BpfMapCap, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        *g = Some(alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            BpfMapCap,
-            Grant,
-        >::bootstrap(
-        ))));
+        *g = Some(alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfMapCap, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        )));
     }
     g.expect("just installed")
 }
@@ -75,11 +74,10 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        *g = Some(alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            BpfProgLoad,
-            Grant,
-        >::bootstrap(
-        ))));
+        *g = Some(alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        )));
     }
     g.expect("just installed")
 }

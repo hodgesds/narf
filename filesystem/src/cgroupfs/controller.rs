@@ -36,6 +36,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -124,13 +125,33 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
     /// A process left this cgroup level. Uncharge counters here.
     fn on_detach(&self, _pid: u64) {}
 
+    /// The controller was turned on for this level, which is new, and the task
+    /// `id` is in it: `cgroup_update_dfl_csses` moves the tasks over. The levels
+    /// above have it already.
+    fn on_enable(&self, id: u64) {
+        self.on_attach(id);
+    }
+
+    /// The controller was turned off for this level, which had the task `id`.
+    /// It belongs to the levels above from now on.
+    fn on_disable(&self, id: u64) {
+        self.on_detach(id);
+    }
+
+    /// Whether the task `id` is at this level, if the state knows its tasks by
+    /// name.
+    fn has(&self, _id: u64) -> Option<bool> {
+        None
+    }
+
     /// Downcast hook for parent-state inheritance (see module docs).
     fn as_any(&self) -> &dyn Any;
 }
 
 // ── Registry ────────────────────────────────────────────────────────
 
-static CONTROLLERS: IrqSafeSpinLock<Vec<Arc<dyn Controller>>> = IrqSafeSpinLock::new(Vec::new());
+static CONTROLLERS: IrqSafeSpinLock<TcbVec<Arc<dyn Controller>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a controller. Call at boot (e.g. from an initcall) before
 /// userspace mounts cgroupfs. Idempotent on name: a second registration
@@ -145,7 +166,7 @@ pub fn register_controller(c: Arc<dyn Controller>) {
 
 /// Snapshot of every registered controller.
 pub(crate) fn registered() -> Vec<Arc<dyn Controller>> {
-    CONTROLLERS.lock().clone()
+    CONTROLLERS.lock().iter().cloned().collect()
 }
 
 /// Look up a registered controller by name.

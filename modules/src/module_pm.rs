@@ -47,7 +47,6 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -263,7 +262,8 @@ impl AsyncSystemPm for ModuleDevicePm {
 
 /// Live registrations, in registration order (shutdown runs them reversed,
 /// like the kernel's own hooks).
-static ENTRIES: IrqSafeSpinLock<Vec<Arc<ModuleDevicePm>>> = IrqSafeSpinLock::new(Vec::new());
+static ENTRIES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<ModuleDevicePm>>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The kernel shutdown hook that fans SHUTDOWN out to module devices.
 fn shutdown_all() {

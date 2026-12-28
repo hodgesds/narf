@@ -244,12 +244,12 @@ pub struct TtRequest {
 
 /// Build CLEAR_TT_BUFFER for one split-transaction endpoint.
 ///
-/// wValue layout (USB 2.0 §11.24.2.2, Linux `hub_clear_tt_buffer`):
-/// direction bit15, endpoint type bits12:11, endpoint number
-/// bits10:7, device address bits6:0. wIndex is the TT port
+/// wValue layout (USB 2.0 §11.24.2.3, Linux `usb_hub_clear_tt_buffer`):
+/// direction bit15, endpoint type bits12:11, device address
+/// bits10:4, endpoint number bits3:0. wIndex is the TT port
 /// (the downstream port for multi-TT hubs, 1 for single-TT).
-/// Refuses an unaddressed device (address 0), an endpoint number
-/// that does not fit 4 bits, or TT port 0.
+/// Refuses an address or endpoint number that does not fit, or TT
+/// port 0.
 pub fn clear_tt_buffer_request(
     device_address: u8,
     endpoint: u8,
@@ -257,13 +257,13 @@ pub fn clear_tt_buffer_request(
     direction_in: bool,
     tt_port: u16,
 ) -> Option<TtRequest> {
-    if device_address == 0 || device_address > 127 || endpoint > 15 || tt_port == 0 {
+    if device_address > 127 || endpoint > 15 || tt_port == 0 {
         return None;
     }
     let value = ((direction_in as u16) << 15)
         | ((ep_type as u16) << 11)
-        | ((endpoint as u16) << 7)
-        | device_address as u16;
+        | ((device_address as u16) << 4)
+        | endpoint as u16;
     Some(TtRequest {
         kind: RT_HOST_TO_DEV_CLASS_OTHER,
         code: REQ_CLEAR_TT_BUFFER,
@@ -777,8 +777,8 @@ impl UsbHub {
     /// (Linux `usb_clear_tt_buffer`): a split error leaves the TT
     /// holding a stale buffer that wedges later splits to the same
     /// endpoint until cleared. `Err(BadDescriptor)` when the
-    /// request cannot be encoded (unaddressed device, endpoint
-    /// overflow, port 0 on a multi-TT hub).
+    /// request cannot be encoded (endpoint overflow, port 0 on a
+    /// multi-TT hub).
     pub async fn clear_tt_buffer(
         &self,
         xhci_dev: &Xhci,

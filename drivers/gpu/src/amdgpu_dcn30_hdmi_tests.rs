@@ -36,7 +36,7 @@ fn engine(dig: u8, transmitter: u8) -> Engine<Fake> {
             data: Vec::new(),
             conflict: false,
         },
-        Cap::bootstrap(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         dig,
         transmitter,
     )
@@ -773,7 +773,11 @@ impl format::Io for Banks {
     }
 }
 fn formatter(pipe: u8) -> format::Engine<Banks> {
-    format::Engine::new_with(Banks(BTreeMap::new()), Cap::bootstrap(), pipe)
+    format::Engine::new_with(
+        Banks(BTreeMap::new()),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        pipe,
+    )
 }
 fn two(f: &format::Engine<Banks>, reg: u64) -> u32 {
     *f.io.0.get(&(format::Bank::Two, reg)).unwrap_or(&0)

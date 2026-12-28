@@ -45,7 +45,7 @@ pub(in crate::ath9k) fn qualify_peak(
     peak: i16,
 ) -> Cap<FirmwareBlob, Read> {
     let base = { model.ht.borrow().clone().unwrap() };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut bytes = record(&base);
     bytes[60..62].copy_from_slice(&peak.to_le_bytes());
     let source = Source::Verified {

@@ -16,7 +16,6 @@
 //! `macsec_pn_wrapped` (`aq_check_txsa_expiration`) act on the live SA
 //! through those names, as the built-in driver acts on its clones.
 
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +44,8 @@ struct Handle {
     secy: m::SecYHandle,
 }
 
-static HANDLES: IrqSafeSpinLock<Vec<Handle>> = IrqSafeSpinLock::new(Vec::new());
+static HANDLES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Handle>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 /// The id `(owner, dev)` knows `secy` by (the same id for the same SecY,
@@ -126,7 +126,7 @@ fn encode_rx_sc(w: &mut abi::Writer, sc: &m::RxSc) {
 fn encode_secy(w: &mut abi::Writer, y: &m::SecY) {
     w.pod(&macsec_abi::CSecYRec {
         sci: y.sci,
-        ifindex: y.ifindex,
+        ifindex: narf_net::iface::lookup_uid(y.uid).map_or(0, |dev| dev.ifindex),
         n_rx_sc: y.n_rx_sc,
         replay_window: y.replay_window,
         netdev_len: y.netdev.len() as u32,
@@ -317,11 +317,12 @@ impl m::MacsecOffload for ModuleMacsec {
 struct OffloadReg {
     owner: u64,
     dev: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     ops: Arc<ModuleMacsec>,
 }
 
-static OFFLOADS: IrqSafeSpinLock<Vec<OffloadReg>> = IrqSafeSpinLock::new(Vec::new());
+static OFFLOADS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<OffloadReg>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `ndev->macsec_ops = ops` for interface `ifindex`.
 pub(crate) fn set_offload(
@@ -348,14 +349,14 @@ pub(crate) fn set_offload(
         return ENODEV;
     }
     let mut g = OFFLOADS.lock();
-    for old in g.iter().filter(|r| r.name == name) {
+    for old in g.iter().filter(|r| r.name.as_str() == name.as_str()) {
         old.ops.ch.retire();
     }
-    g.retain(|r| r.name != name);
+    g.retain(|r| r.name.as_str() != name.as_str());
     g.push(OffloadReg {
         owner,
         dev,
-        name,
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         ops,
     });
     0
@@ -367,11 +368,11 @@ pub(crate) fn clear_offload(owner: u64, dev: u64, ifindex: u32) -> i32 {
         Ok(n) => n,
         Err(e) => return e,
     };
-    let regs: Vec<OffloadReg> = {
+    let regs: narf_lib::tcb_arena::TcbVec<OffloadReg> = {
         let mut g = OFFLOADS.lock();
         let (gone, keep) = core::mem::take(&mut *g)
             .into_iter()
-            .partition(|r| r.owner == owner && r.dev == dev && r.name == name);
+            .partition(|r| r.owner == owner && r.dev == dev && r.name.as_str() == name.as_str());
         *g = keep;
         gone
     };
@@ -469,7 +470,7 @@ pub(crate) fn pn_wrapped(owner: u64, dev: u64, id: u64, an: u32) -> i32 {
 
 /// A retired device context: its offloads and SecY handles go.
 pub(crate) fn retire_token(owner: u64, token: u64) {
-    let regs: Vec<OffloadReg> = {
+    let regs: narf_lib::tcb_arena::TcbVec<OffloadReg> = {
         let mut g = OFFLOADS.lock();
         let (gone, keep) = core::mem::take(&mut *g)
             .into_iter()
@@ -491,7 +492,8 @@ pub(crate) fn retire_token(owner: u64, token: u64) {
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// `(op, live handle, SecY SCI, key length, TX SA count)` of the last op.
-static MACSEC_SEEN: IrqSafeSpinLock<Vec<(u32, u64, u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static MACSEC_SEEN: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, u64, u64, u32)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `narf_macsec_set_offload`: `ip link add .. type macsec offload mac` on
 /// the module's interface runs the module's `mdo_*` with the encoded

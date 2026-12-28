@@ -87,6 +87,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_arch::x86_64::msr::{rdmsr_safe_on_cpu, wrmsr_safe_on_cpu};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 use crate::cppc::{
     epp as cppc_epp, Cap1, Request, ENABLE_BIT, MSR_AMD_CPPC_CAP1, MSR_AMD_CPPC_ENABLE,
@@ -1046,7 +1047,7 @@ pub fn update_limits(cpu: u32) -> Result<Option<(u8, u8)>, CpuFreqError> {
 const NOTIFY_HIGHEST_PERF_CHANGED: u64 = 0x85;
 
 /// The ACPI processor objects this driver listens on: (path, CPU).
-static NOTIFY_CPUS: IrqSafeSpinLock<Vec<(String, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static NOTIFY_CPUS: IrqSafeSpinLock<TcbVec<(TcbString, u32)>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// `acpi_processor_notify` for the highest-perf-changed event:
 /// `cpufreq_update_limits(pr->id)`, which is this driver's
@@ -1058,7 +1059,7 @@ fn processor_notify(path: &str, value: u64) {
     let cpu = NOTIFY_CPUS
         .lock()
         .iter()
-        .find(|(p, _)| p == path)
+        .find(|(p, _)| p.as_str() == path)
         .map(|&(_, cpu)| cpu);
     if let Some(cpu) = cpu.filter(|&cpu| snapshot(cpu).is_some()) {
         let _ = update_limits(cpu);
@@ -1068,11 +1069,11 @@ fn processor_notify(path: &str, value: u64) {
 /// Listen for `path`'s notifications on behalf of `cpu`.
 fn listen_on_processor(path: String, cpu: u32) {
     let mut cpus = NOTIFY_CPUS.lock();
-    if cpus.iter().any(|(p, _)| *p == path) {
+    if cpus.iter().any(|(p, _)| p.as_str() == path.as_str()) {
         return;
     }
     narf_aml::sync::register_notify_handler(&path, processor_notify);
-    cpus.push((path, cpu));
+    cpus.push((TcbString::copy_from_str(&path), cpu));
 }
 
 /// Install the highest-perf-changed handler on every ACPI processor
@@ -1211,7 +1212,7 @@ pub fn __listen_on_processor_for_test(path: &str, cpu: u32) {
 /// Stop listening on a test's processor object.
 #[doc(hidden)]
 pub fn __forget_processor_for_test(path: &str) {
-    NOTIFY_CPUS.lock().retain(|(p, _)| p != path);
+    NOTIFY_CPUS.lock().retain(|(p, _)| p.as_str() != path);
     let _ = narf_aml::sync::unregister_notify_handler(path, processor_notify);
 }
 

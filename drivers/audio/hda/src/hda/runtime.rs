@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // The jack service runs where the controller's interrupt lands, as Linux
 // sound/hda/core/bus.c (snd_hdac_bus_queue_event) queues `unsol_work` from
 // it, at ~/git/linux ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Linux behavioral reference: sound/hda/core/device.c::snd_hdac_device_init
 //! and setup_fg_nodes at b90c984d615e8ce2af96f5b1411a962d83fed2ad
@@ -22,7 +23,7 @@ use core::{
 };
 use narf_bus::{bar, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice};
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_time::Deadline;
 
@@ -52,6 +53,7 @@ struct Commands {
 
 pub struct IntelHda {
     pub(super) bar0: bar::MmioRegion,
+    pub(super) dma: DmaDevice,
     corb: ManuallyDrop<DmaBuffer>,
     rirb: ManuallyDrop<DmaBuffer>,
     commands: IrqSafeSpinLock<Commands>,
@@ -122,6 +124,11 @@ pub struct IntelHda {
     /// cleared by reinit. The PCM bring-up paths reinit when they
     /// see it set; the service loops skip work while it is set.
     suspended: AtomicBool,
+    /// From the system suspend to the system resume, changed under the PM lock:
+    /// no runtime wake takes the controller out of its park in between (Linux
+    /// disables runtime PM for a suspended device, `pm_runtime_disable`), and
+    /// the resume finds a controller that may have lost its power.
+    system_sleep: AtomicBool,
     /// The stream service task, parked while no stream runs; a stream
     /// start (and teardown) wakes it.
     service_waker: IrqSafeSpinLock<Option<core::task::Waker>>,
@@ -389,11 +396,7 @@ impl IntelHda {
     /// The DMA address ceiling the preset imposes
     /// (`AZX_DCAPS_NO_64BIT` on NVIDIA), for stream rings.
     pub(crate) fn dma_mask(&self) -> u64 {
-        if self.preset.no_64bit {
-            0xffff_ffff
-        } else {
-            u64::MAX
-        }
+        self.dma.coherent_dma_mask()
     }
 
     /// # Safety
@@ -441,8 +444,10 @@ impl IntelHda {
                 }
             }
         }
-        // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
-        let mut dev = unsafe { Self::initialize(bar, preset) }?;
+        let dma = narf_bus::dma::configure(device).map_err(|_| HdaError::DmaAllocFailed)?;
+        // SAFETY: The caller exclusively owns this function and its DMA engines;
+        // the BAR is mapped above and dma belongs to the same requester.
+        let mut dev = unsafe { Self::initialize_for(bar, preset, dma) }?;
         dev.runtime_pm.store(
             super::runtime_pm(device.id.vendor, device.id.device),
             Ordering::Release,
@@ -469,9 +474,19 @@ impl IntelHda {
 
     /// # Safety
     /// The window is exclusively owned and has space for all advertised streams.
+    #[cfg(feature = "kernel-test")]
     pub(super) unsafe fn initialize(
         bar: bar::MmioRegion,
         preset: ControllerPreset,
+    ) -> Result<Self, HdaError> {
+        // SAFETY: forwarded exclusive BAR and DMA-engine ownership.
+        unsafe { Self::initialize_for(bar, preset, DmaDevice::coherent()) }
+    }
+
+    unsafe fn initialize_for(
+        bar: bar::MmioRegion,
+        preset: ControllerPreset,
+        mut dma: DmaDevice,
     ) -> Result<Self, HdaError> {
         let noncoherent = preset.snoop == SnoopKind::Off;
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
@@ -492,20 +507,23 @@ impl IntelHda {
         if !gcap_decoded.fits_bar(bar.len) {
             return Err(HdaError::BarMapFailed);
         }
-        let dma_mask = if preset.no_64bit {
+        let dma_mask = if preset.no_64bit || gcap & 1 == 0 {
             0xffff_ffff
         } else {
             u64::MAX
         };
-        let corb = alloc_coherent_masked(4096, DomainId::DRIVER_0, dma_mask)
+        dma.dma_set_mask_and_coherent(dma_mask)
             .map_err(|_| HdaError::DmaAllocFailed)?;
-        let rirb = alloc_coherent_masked(4096, DomainId::DRIVER_0, dma_mask)
+        let corb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
+            .map_err(|_| HdaError::DmaAllocFailed)?;
+        let rirb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| HdaError::DmaAllocFailed)?;
         if gcap & 1 == 0 && (corb.dma_addr().raw() >> 32 != 0 || rirb.dma_addr().raw() >> 32 != 0) {
             return Err(HdaError::DmaAllocFailed);
         }
         let mut dev = Self {
             bar0: bar,
+            dma,
             corb: ManuallyDrop::new(corb),
             rirb: ManuallyDrop::new(rirb),
             commands: IrqSafeSpinLock::new(Commands::default()),
@@ -555,6 +573,7 @@ impl IntelHda {
             hdmi_playback: IrqSafeSpinLock::new(Vec::new()),
             card: AtomicU32::new(u32::MAX),
             suspended: AtomicBool::new(false),
+            system_sleep: AtomicBool::new(false),
             service_waker: IrqSafeSpinLock::new(None),
             jack_dirty: AtomicBool::new(true),
             jack_waker: IrqSafeSpinLock::new(None),
@@ -1955,8 +1974,21 @@ impl IntelHda {
     /// and the resume's full reinit takes the controller from there. A park
     /// refused before that point (the PM or command lease, a codec power
     /// verb) leaves the controller live and is returned.
+    ///
+    /// A controller that runtime PM parked stays parked, and from here to
+    /// [`Self::system_resume`] nothing else wakes it.
     fn system_suspend(&self) -> Result<(), HdaError> {
         let _pm = self.lock_pm()?;
+        self.system_sleep.store(true, Ordering::Release);
+        let result = self.system_park();
+        if result.is_err() {
+            self.system_sleep.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    /// [`Self::system_suspend`] under the PM lock.
+    fn system_park(&self) -> Result<(), HdaError> {
         if self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2053,11 +2085,32 @@ impl IntelHda {
     /// failure: the rings were reset, so a pre-suspend verb timeout
     /// must not poison post-resume verbs (`exec_verb` refuses
     /// while `irq.failed` is set). Idempotent; serialised with
-    /// `quiesce` by the PM lock.
+    /// `quiesce` by the PM lock. `Suspended` while the system sleeps
+    /// (`pm_runtime_get_sync` with runtime PM disabled is `-EACCES`).
     fn reinit(&self) -> Result<(), HdaError> {
         // One wake at a time: a second caller that also found the
         // controller parked waits here, then finds it awake.
         let _pm = self.lock_pm()?;
+        if self.system_sleep.load(Ordering::Acquire) {
+            return Err(HdaError::Suspended);
+        }
+        self.wake()
+    }
+
+    /// Linux system resume (`azx_resume`): the controller is set up again,
+    /// whatever state it seems to be in, since the sleep may have cut its
+    /// power. Without a system suspend before it, only a parked one is.
+    fn system_resume(&self) -> Result<(), HdaError> {
+        let pm = self.lock_pm();
+        if self.system_sleep.swap(false, Ordering::AcqRel) {
+            self.suspended.store(true, Ordering::Release);
+        }
+        let _pm = pm?;
+        self.wake()
+    }
+
+    /// The wake of a parked controller, under the PM lock.
+    fn wake(&self) -> Result<(), HdaError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2483,7 +2536,7 @@ impl narf_power::device_pm::DevicePmOps for HdaSystemPm {
                     dev.pm_state()
                 ));
                 for parked in &devs[i + 1..] {
-                    let _ = parked.reinit();
+                    let _ = parked.system_resume();
                 }
                 return Err(match error {
                     HdaError::Busy => E::Busy,
@@ -2501,10 +2554,21 @@ impl narf_power::device_pm::DevicePmOps for HdaSystemPm {
             .iter()
             .map(|(_, dev, _)| dev.clone())
             .collect();
+        // `dpm_resume` goes on after a device that fails. One that is not
+        // reached here would refuse every wake until the next sleep.
+        let mut result = Ok(());
         for dev in devs {
-            dev.reinit().map_err(|_| E::DriverError)?;
+            if let Err(error) = dev.system_resume() {
+                narf_console::write_str(&alloc::format!(
+                    "hda: system resume of {:#x} failed: {:?}; {}\n",
+                    dev.bar0.phys.raw(),
+                    error,
+                    dev.pm_state()
+                ));
+                result = result.and(Err(E::DriverError));
+            }
         }
-        Ok(())
+        result
     }
 }
 
@@ -2729,7 +2793,7 @@ fn sdw_link_mask() -> u32 {
     let mut paths: Vec<alloc::string::String> = Vec::new();
     narf_aml::for_each_device(|node| {
         if node.path.ends_with(".SNDW") {
-            paths.push(node.path.clone());
+            paths.push(node.path.to_string());
         }
     });
     let mut mask = 0;
@@ -2847,6 +2911,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         return Ok(());
     }
     crate::native_pci::power_on(&device, &cap)?;
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -2867,7 +2934,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             device.id.vendor,
             device.id.device,
         ));
-        narf_scheduler::spawn(deferred_i915_probe(device, cap));
+        // Built-in domain scoping (#4011 S4): audio tasks declare
+        // DRIVER_3 (see the stream service below).
+        narf_scheduler::spawn_in_domain(
+            deferred_i915_probe(device, cap),
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         return Ok(());
     }
     // SAFETY: Bus probing has exclusively claimed this function and its BAR.
@@ -2883,7 +2955,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             ));
             // Linux returns 0 from the probe and keeps the device ("keep
             // things up") while the delayed probe work retries.
-            narf_scheduler::spawn(retry_probe(device, cap));
+            narf_scheduler::spawn_in_domain(
+                retry_probe(device, cap),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
             Ok(())
         }
         Err(error) => Err(probe_error(error)),
@@ -3023,8 +3098,10 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     // timer, as Linux's interrupt-driven `azx_interrupt` arms none. A
     // controller without an interrupt route keeps the 2 ms service, which
     // is all that acknowledges its status.
+    // With one it runs where the interrupt arrives, as Linux tracks the
+    // streams in the interrupt itself.
     let weak = Arc::downgrade(&dev);
-    narf_scheduler::spawn(async move {
+    let streams = async move {
         loop {
             if StreamsIdle(&weak).await.is_none() {
                 break;
@@ -3035,7 +3112,28 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
             };
             dev.service();
         }
-    });
+    };
+    // Built-in domain scoping (#4011 S4): the stream, jack and
+    // autosuspend services declare DRIVER_3, the census domain for
+    // audio/input. Audit: they service their own controller over
+    // MMIO/DMA rings (coherent buffers are not CPU-domain tagged)
+    // and the sound core's FRAME-heap card state, waking waiters
+    // rather than polling them inline; no foreign tagged heap,
+    // private slot or confined BPF window, and sleeping is between
+    // polls, so the per-poll scope never spans it. The deferred and
+    // retry probes above run the same bring-up in the same domain.
+    match dev.irq_vector {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                streams,
+                narf_lib::id::DomainId::DRIVER_3,
+            );
+        }
+        None => {
+            narf_scheduler::spawn_in_domain(streams, narf_lib::id::DomainId::DRIVER_3);
+        }
+    }
     // The jack service is the bottom half of the controller's interrupt
     // (`azx_interrupt` queues `bus->unsol_work` with `schedule_work`, which
     // runs on the interrupted CPU), so it follows the vector; it reaches
@@ -3043,14 +3141,21 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     let jacks = jack_service(Arc::downgrade(&dev));
     match dev.irq_vector {
         Some(vector) => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, jacks);
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                jacks,
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
         None => {
-            narf_scheduler::spawn(jacks);
+            narf_scheduler::spawn_in_domain(jacks, narf_lib::id::DomainId::DRIVER_3);
         }
     }
     // Runtime PM: park the controller `power_save` after the last PCM closed.
-    narf_scheduler::spawn(autosuspend_service(Arc::downgrade(&dev)));
+    narf_scheduler::spawn_in_domain(
+        autosuspend_service(Arc::downgrade(&dev)),
+        narf_lib::id::DomainId::DRIVER_3,
+    );
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "hda".into(),
         kind: narf_drivers::BoundKind::Audio,

@@ -20,7 +20,6 @@
 //! it has no driver isolation.
 
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::id::DomainId;
@@ -67,31 +66,36 @@ pub fn frame_confinement_enabled() -> bool {
 
 /// One registered driver domain. The kernel boot path registers all
 /// driver-domain names; modules subsequently target one of these.
+/// Name bytes live in the TCB arena too: registration can run
+/// inside a domain, and neither the registry buffer nor the
+/// name allocation may key itself to that domain.
 #[derive(Clone, Debug)]
 struct DomainEntry {
-    name: String,
+    name: narf_lib::tcb_arena::TcbVec<u8>,
     id: DomainId,
 }
 
-static REGISTRY: IrqSafeSpinLock<Vec<DomainEntry>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<DomainEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a driver-domain name -> id mapping. Idempotent on name.
 pub fn register_domain(name: &str, id: DomainId) {
     let mut g = REGISTRY.lock();
-    if let Some(e) = g.iter_mut().find(|e| e.name == name) {
+    if let Some(e) = g.iter_mut().find(|e| e.name.as_slice() == name.as_bytes()) {
         e.id = id;
     } else {
-        g.push(DomainEntry {
-            name: name.to_string(),
-            id,
-        });
+        let mut bytes = narf_lib::tcb_arena::TcbVec::new();
+        bytes.extend_from_slice(name.as_bytes());
+        g.push(DomainEntry { name: bytes, id });
     }
 }
 
 /// Look up a domain by name. None if not registered.
 pub fn lookup_domain(name: &str) -> Option<DomainId> {
     let g = REGISTRY.lock();
-    g.iter().find(|e| e.name == name).map(|e| e.id)
+    g.iter()
+        .find(|e| e.name.as_slice() == name.as_bytes())
+        .map(|e| e.id)
 }
 
 /// Number of registered domains. For tests.
@@ -119,12 +123,24 @@ pub fn install_standard_domains() {
     register_domain("driver4", DomainId::DRIVER_4);
     register_domain("bpf", DomainId::BPF);
     register_domain("scratch", DomainId::SCRATCH);
+    // ACPI/platform/thermal (#4011 S4): key 7, reclaimed from the
+    // reserved-but-unused OBSERVE. Platform modules already
+    // declared `target_domain: "platform"` with no registered
+    // name to resolve it; both spellings land here.
+    register_domain("acpi", DomainId::ACPI);
+    register_domain("platform", DomainId::ACPI);
     // Named aliases for the common driver subsystems.
     register_domain("net", DomainId::DRIVER_0);
     register_domain("block", DomainId::DRIVER_1);
     register_domain("graphics", DomainId::DRIVER_2);
     register_domain("input", DomainId::DRIVER_3);
     register_domain("crypto", DomainId::DRIVER_4);
+    // Host/bus controllers (#4011 S4): key 4, reclaimed from the
+    // reserved-but-unused IPC (see `DomainId::HOST`). The
+    // Thunderbolt NHI module declares `target_domain: "host"`;
+    // USB host, SDIO and MEI are built-in only and label their
+    // transport DMA `HOST` directly.
+    register_domain("host", DomainId::HOST);
 }
 
 /// Resolve a domain name (from a manifest) to a DomainId, returning

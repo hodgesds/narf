@@ -13,7 +13,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_aml::find_all_devices_by_hid;
-use narf_aml::sync::register_notify_handler;
+use narf_aml::sync::register_notify_handler_in_domain;
 use narf_input::{push_key, KeyCode};
 
 use crate::defs::HIDS_LIST;
@@ -65,7 +65,7 @@ pub fn register() {
     }
     for hid in HIDS_LIST {
         for dev in find_all_devices_by_hid(hid) {
-            register_notify_handler(&dev.path, notify);
+            register_notify_handler_in_domain(&dev.path, notify, narf_aml::DomainId::DRIVER_3);
         }
     }
 }

@@ -7,27 +7,27 @@ use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 struct Cpu {
-    bytes: IrqSafeSpinLock<[u8; 4096]>,
+    bytes: SharedRegistryLock<[u8; 4096]>,
     bad_write: AtomicBool,
     writes: AtomicUsize,
     fail_after: AtomicUsize,
     no_descriptor: AtomicBool,
-    exported: IrqSafeSpinLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
-    inputs: IrqSafeSpinLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
+    exported: SharedRegistryLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
+    inputs: SharedRegistryLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
 }
 impl Cpu {
     fn new() -> Self {
         Self {
-            bytes: IrqSafeSpinLock::new([0; 4096]),
+            bytes: SharedRegistryLock::new([0; 4096]),
             bad_write: AtomicBool::new(false),
             writes: AtomicUsize::new(0),
             fail_after: AtomicUsize::new(usize::MAX),
             no_descriptor: AtomicBool::new(false),
-            exported: IrqSafeSpinLock::new(Vec::new()),
-            inputs: IrqSafeSpinLock::new(Vec::new()),
+            exported: SharedRegistryLock::new(Vec::new()),
+            inputs: SharedRegistryLock::new(Vec::new()),
         }
     }
 }
@@ -92,7 +92,7 @@ struct Device {
     /// The HDMI hooks refuse when set.
     hdmi_fail: Arc<AtomicBool>,
     /// restore / vblank / off / on, in call order.
-    log: Arc<IrqSafeSpinLock<Vec<&'static str>>>,
+    log: Arc<SharedRegistryLock<Vec<&'static str>>>,
 }
 impl Device {
     fn new() -> Self {
@@ -110,7 +110,7 @@ impl Device {
             hdmi_copies: Arc::new(AtomicUsize::new(0)),
             hdmi_offs: Arc::new(AtomicUsize::new(0)),
             hdmi_fail: Arc::new(AtomicBool::new(false)),
-            log: Arc::new(IrqSafeSpinLock::new(Vec::new())),
+            log: Arc::new(SharedRegistryLock::new(Vec::new())),
         }
     }
 }
@@ -141,7 +141,7 @@ impl Backend for Device {
     }
     fn present<'a>(
         &'a mut self,
-        _: Arc<crate::intel_gpu_gem::GemObject>,
+        _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         _: Geometry,
     ) -> FsFuture<'a, FlipStamp> {
         self.presents.fetch_add(1, Ordering::AcqRel);
@@ -250,7 +250,7 @@ fn mode() -> ModeState {
         y: 0,
     });
     card.master_open(7);
-    Arc::new(IrqSafeSpinLock::new(card))
+    narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::IrqSafeSpinLock::new(card))
 }
 fn disable(flags: u32) -> Request {
     Request::Atomic(OwnedAtomic {
@@ -270,7 +270,7 @@ fn disable(flags: u32) -> Request {
 fn intel_kms_signals_follow_latch_and_cancellation_refunds_space() -> TestResult {
     let mode = mode();
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     let ready = device.ready.clone();
@@ -327,7 +327,7 @@ fn intel_kms_failure_and_cancel_publish_no_state_or_success() -> TestResult {
     for failure in [false, true] {
         let mode = mode();
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let out = OutFences::new(Vec::new());
         let mut device = Device::new();
         let fail = device.fail.clone();
@@ -370,7 +370,7 @@ fn intel_kms_test_only_and_output_fault_do_not_touch_device() -> TestResult {
     for test in [false, true] {
         let mode = mode();
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let out = OutFences::new(Vec::new());
         let mut device = Device::new();
         let calls = device.calls.clone();
@@ -450,7 +450,7 @@ fn intel_kms_copy_fallback_restores_before_copy_and_waits_real_vblank() -> TestR
     let mode = mode();
     let target = framebuffer(&mode, 7, false).expect("WB framebuffer");
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     let (ready, copies, presents, calls) = (
@@ -498,7 +498,7 @@ fn intel_kms_deferred_close_cannot_publish_removed_framebuffer() -> TestResult {
     let mode = mode();
     let target = framebuffer(&mode, 8, false).expect("foreign framebuffer");
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     let ready = device.ready.clone();
@@ -607,7 +607,7 @@ fn intel_kms_public_wc_primary_flips_reach_direct_backend() -> TestResult {
                 atomic_frame(target, EVENT | NONBLOCK)
             };
             let cpu = Cpu::new();
-            let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+            let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
             let out = OutFences::new(Vec::new());
             let mut device = Device::new();
             let (ready, presents, copies) = (
@@ -665,7 +665,7 @@ fn intel_kms_wc_admission_falls_back_only_before_hardware_arm() -> TestResult {
             let target = framebuffer(&mode, 7, true).expect("target");
             mode.lock().crtcs[0].primary_fb = Some(old);
             let cpu = Cpu::new();
-            let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+            let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
             let out = OutFences::new(Vec::new());
             let mut device = Device::new();
             device.ready.store(true, Ordering::Release);
@@ -768,7 +768,7 @@ kernel_test_in!(
 fn intel_kms_event_exhaustion_precedes_hardware_or_output_publication() -> TestResult {
     let mode = mode();
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     for cookie in 0..128 {
         FlipEventReservation::reserve(&events)
@@ -808,7 +808,7 @@ kernel_test_in!(
 fn intel_kms_metadata_observation_preserves_initial_console_state() -> TestResult {
     let mode = mode();
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     let ready = device.ready.clone();
@@ -1047,12 +1047,14 @@ fn panel_mode() -> ModeState {
         connector_type_id: 1,
         status: crate::drm::card::ConnectorStatus::Connected,
         encoder_id: None,
-        modes: vec![crate::Mode {
+        modes: [crate::Mode {
             width: 64,
             height: 32,
             refresh_hz: 60,
             bpp: 32,
-        }],
+        }]
+        .into_iter()
+        .collect(),
     });
     mode
 }
@@ -1060,7 +1062,7 @@ fn panel_mode() -> ModeState {
 fn intel_kms_active_off_turns_the_panel_off_and_master_release_relights() -> TestResult {
     let mode = panel_mode();
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     device.panel_power.store(true, Ordering::Release);
@@ -1124,7 +1126,7 @@ fn intel_kms_present_on_a_dark_panel_lights_it_first() -> TestResult {
     let mode = panel_mode();
     let target = framebuffer(&mode, 7, false).expect("WB framebuffer");
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     device.ready.store(true, Ordering::Release);
@@ -1249,7 +1251,7 @@ fn intel_kms_content_protection_round_trip() -> TestResult {
         connector_type_id: 1,
         status: crate::drm::card::ConnectorStatus::Connected,
         encoder_id: None,
-        modes: Vec::new(),
+        modes: alloc::vec::Vec::new(),
     });
     card.master_open(7);
     let index = crate::drm_registry::register_drm_card_with_state(Arc::new(HdcpCard), card);
@@ -1264,7 +1266,7 @@ fn intel_kms_content_protection_round_trip() -> TestResult {
         return TestResult::Fail("connector without the property pair");
     }
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     device.ready.store(true, Ordering::Release);
@@ -1354,7 +1356,12 @@ fn intel_kms_content_protection_round_trip() -> TestResult {
         || events.len() != 1
         || events[0].action != narf_filesystem::UeventAction::Change
         || events[0].subsystem != "drm"
-        || events[0].extras.get(..3) != Some(&want[..])
+        || !events[0]
+            .extras
+            .iter()
+            .take(3)
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .eq(want.iter().map(|(k, v)| (k.as_str(), v.as_str())))
     {
         return TestResult::Fail("ENABLED not reported once with its property uevent");
     }
@@ -1484,7 +1491,7 @@ fn intel_kms_hdmi_setcrtc_modesets_via_connector() -> TestResult {
     let mode = hdmi_mode();
     let target = hdmi_framebuffer(&mode, 7).expect("HDMI framebuffer");
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     let run = |device: &mut Device, request| {
@@ -1541,7 +1548,7 @@ fn intel_kms_hdmi_setcrtc_wrong_mode_refused() -> TestResult {
     let mode = hdmi_mode();
     let target = hdmi_framebuffer(&mode, 7).expect("HDMI framebuffer");
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     let run = |device: &mut Device, request| {
@@ -1584,7 +1591,7 @@ kernel_test_in!(
 fn intel_kms_hdmi_setcrtc_off_stops_pipe() -> TestResult {
     let mode = hdmi_mode();
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     let run = |device: &mut Device, request| {
@@ -1639,7 +1646,7 @@ fn intel_kms_hdmi_pageflip_refused() -> TestResult {
     let mode = hdmi_mode();
     let target = hdmi_framebuffer(&mode, 7).expect("HDMI framebuffer");
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     let run = |device: &mut Device, request| {
@@ -1671,7 +1678,7 @@ kernel_test_in!("drivers/gpu/intel_gpu_kms", intel_kms_hdmi_pageflip_refused);
 fn intel_kms_hdmi_atomic_binding_refused() -> TestResult {
     let mode = hdmi_mode();
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let out = OutFences::new(Vec::new());
     let mut device = Device::new();
     let run = |device: &mut Device, request| {

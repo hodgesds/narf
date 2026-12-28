@@ -9,13 +9,13 @@
 //! sysfs stores are synchronous, while every SMU change runs under the
 //! platform owner's async lock. A store therefore validates its input, then
 //! queues the change to a task; all changes are serialized by [`CONTROL`].
-//! Level and `pp_dpm_*` writes apply one at a time in the order they were
-//! accepted (`amdgpu_dpm_level::ControlQueue`), as Linux applies them (a
-//! level depends on the one before it: `manual` keeps what it finds,
-//! `profile_exit` returns to the saved level); for a profile or
-//! `pp_features` write a newer write of the same attribute supersedes an
-//! older one that has not started (latest wins, as consecutive Linux
-//! writes would end). Reads report the last applied state.
+//! Writes apply one at a time in the order they were accepted
+//! (`amdgpu_dpm_level::ControlQueue`), whichever CPU runs their tasks, as
+//! Linux applies them under `adev->pm.mutex` (a level depends on the one
+//! before it: `manual` keeps what it finds, `profile_exit` returns to the
+//! saved level); a profile or `pp_features` write that a newer write of the
+//! same attribute follows is skipped when its turn comes (latest wins, as
+//! consecutive Linux writes would end). Reads report the last applied state.
 //!
 //! Every Linux performance level is implemented (`amdgpu_dpm_level`,
 //! `Smu::force_performance_level`); the device boots at `high` or at
@@ -47,10 +47,10 @@ use alloc::string::String;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::IrqSafeSpinLock};
 
 /// Serializes every queued control change.
-static CONTROL: Mutex<()> = Mutex::new(());
+static CONTROL: SharedMutex<()> = SharedMutex::new(());
 /// Set once a completed boot publishes its controls; cleared on loss.
 static READY: AtomicBool = AtomicBool::new(false);
 /// The applied level ([`ForcedLevel::code`]); the user's level for a
@@ -66,7 +66,8 @@ static PENDING_LEVEL: crate::amdgpu_dpm_level::PendingLevel =
 static USER_PROFILE: AtomicU8 = AtomicU8::new(PowerProfile::BootupDefault as u8);
 /// The `pp_power_profile_mode` text: PMFW's tables change only through
 /// this file's writes, so it is read at publish and after each write.
-static PROFILES: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+static PROFILES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbString> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbString::new());
 static PROFILE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static FEATURES_GENERATION: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicU64 = AtomicU64::new(0);
@@ -268,7 +269,8 @@ async fn apply_level(level: ForcedLevel) {
 /// (`gfx_v10_0_set_powergating_state` → `amdgpu_gfx_off_ctrl`): a GFXOFF
 /// disable request held while a profiling level runs.
 async fn umd_reference(hold: bool) {
-    static UMD_GFXOFF: Mutex<Option<crate::amdgpu_navi22_gfxoff::Reference>> = Mutex::new(None);
+    static UMD_GFXOFF: SharedMutex<Option<crate::amdgpu_navi22_gfxoff::Reference>> =
+        SharedMutex::new(None);
     let mut slot = UMD_GFXOFF.lock().await;
     if !hold {
         *slot = None;
@@ -289,9 +291,9 @@ async fn umd_reference(hold: bool) {
 /// text. Caller holds [`CONTROL`].
 async fn refresh_profiles() {
     match crate::amdgpu_navi22_platform::power_profiles().await {
-        Ok(text) => *PROFILES.lock() = text,
+        Ok(text) => *PROFILES.lock() = narf_lib::tcb_arena::TcbString::copy_from_str(&text),
         Err(error) => {
-            PROFILES.lock().clear();
+            *PROFILES.lock() = narf_lib::tcb_arena::TcbString::new();
             let _ = writeln!(
                 narf_console::Writer,
                 "amdgpu: rdna2 activity monitor tables unreadable: {error:?}"
@@ -322,7 +324,7 @@ async fn apply_profile(profile: PowerProfile, params: &[i64]) -> bool {
 /// its controls.
 pub fn profiles() -> String {
     if READY.load(Ordering::Acquire) {
-        PROFILES.lock().clone()
+        String::from(PROFILES.lock().as_str())
     } else {
         String::new()
     }
@@ -330,22 +332,15 @@ pub fn profiles() -> String {
 
 /// Queue a `pp_power_profile_mode` write. The text is parsed now
 /// (`amdgpu_set_pp_power_profile_mode`), so a malformed write fails the
-/// write itself; a newer write supersedes one that has not started.
+/// write itself; it applies after every control write accepted before it,
+/// and a newer profile write supersedes one that has not started.
 pub fn request_profile(text: &str) -> Result<(), FsError> {
     let write = crate::amdgpu_navi22_power_profile::parse(text)?;
     if !ready() {
         return Err(FsError::NoDevice);
     }
     let generation = PROFILE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    narf_scheduler::spawn(async move {
-        let _serial = CONTROL.lock().await;
-        if PROFILE_GENERATION.load(Ordering::Acquire) != generation || !ready() {
-            return;
-        }
-        if apply_profile(write.profile, &write.params).await {
-            refresh_profiles().await;
-        }
-    });
+    submit(Request::Profile { write, generation });
     Ok(())
 }
 
@@ -359,12 +354,12 @@ pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
 }
 
-/// The accepted level and `pp_dpm_*` writes, applied in acceptance order
-/// under [`CONTROL`].
+/// The accepted control writes, applied in acceptance order under
+/// [`CONTROL`].
 static CONTROLS: crate::amdgpu_dpm_level::ControlQueue<Request> =
     crate::amdgpu_dpm_level::ControlQueue::new();
 
-/// One accepted level or `pp_dpm_*` write.
+/// One accepted control write.
 enum Request {
     Level {
         level: ForcedLevel,
@@ -374,12 +369,26 @@ enum Request {
         clock: crate::amdgpu_pp_dpm::Clock,
         mask: u32,
     },
+    Profile {
+        write: crate::amdgpu_navi22_power_profile::ProfileWrite,
+        generation: u64,
+    },
+    Features {
+        mask: u64,
+        optin: OptIn,
+        generation: u64,
+    },
 }
 
 /// Accept a write and spawn the task that applies the oldest one.
 fn submit(request: Request) {
     CONTROLS.push(request);
-    narf_scheduler::spawn(CONTROLS.run_next(&CONTROL, apply_request));
+    // DRIVER_2 (graphics): queued level/DPM/profile/feature writes
+    // applied through this GPU's SMU owner; no escaping alloc.
+    narf_scheduler::spawn_in_domain(
+        CONTROLS.run_next(&CONTROL, apply_request),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 
 /// Apply one accepted write; caller holds [`CONTROL`].
@@ -394,6 +403,41 @@ async fn apply_request(request: Request) {
                 failure.report(clock, mask);
             }
         }
+        Request::Profile { write, generation } => {
+            if PROFILE_GENERATION.load(Ordering::Acquire) == generation
+                && apply_profile(write.profile, &write.params).await
+            {
+                refresh_profiles().await;
+            }
+        }
+        Request::Features {
+            mask,
+            optin,
+            generation,
+        } => {
+            if FEATURES_GENERATION.load(Ordering::Acquire) == generation {
+                // Out of line: the re-planned power saving is the largest
+                // of these futures and would size every write's task.
+                crate::out_of_line::boxed!(apply_features(mask, optin)).await;
+            }
+        }
+    }
+}
+
+/// Apply a `pp_features` write; caller holds [`CONTROL`].
+async fn apply_features(mask: u64, optin: OptIn) {
+    // SAFETY: a completed boot published these controls; every GC MMIO
+    // client takes a GFXOFF reference and this task holds no lock the
+    // platform takes.
+    let result = unsafe { crate::amdgpu_navi22_platform::replace_power_saving(optin) }.await;
+    if let Err(error) = result {
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: rdna2 pp_features {mask:#x} failed: {error:?}"
+        );
+    }
+    if let Ok(running) = crate::amdgpu_navi22_platform::running_features().await {
+        RUNNING.store(running, Ordering::Release);
     }
 }
 
@@ -577,7 +621,8 @@ async fn apply_boot_knobs() {
 }
 
 /// Queue a `pp_features` change. Validation against the running mask runs
-/// now, so malformed or forbidden masks fail the write itself.
+/// now, so malformed or forbidden masks fail the write itself; the change
+/// applies after every control write accepted before it.
 pub fn request_features(text: &str) -> Result<(), FsError> {
     let mask = parse_mask(text)?;
     if !ready() {
@@ -589,24 +634,10 @@ pub fn request_features(text: &str) -> Result<(), FsError> {
         return Ok(());
     }
     let generation = FEATURES_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    narf_scheduler::spawn(async move {
-        let _serial = CONTROL.lock().await;
-        if FEATURES_GENERATION.load(Ordering::Acquire) != generation || !ready() {
-            return;
-        }
-        // SAFETY: a completed boot published these controls; every GC MMIO
-        // client takes a GFXOFF reference and this task holds no lock the
-        // platform takes.
-        let result = unsafe { crate::amdgpu_navi22_platform::replace_power_saving(optin) }.await;
-        if let Err(error) = result {
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: rdna2 pp_features {mask:#x} failed: {error:?}"
-            );
-        }
-        if let Ok(running) = crate::amdgpu_navi22_platform::running_features().await {
-            RUNNING.store(running, Ordering::Release);
-        }
+    submit(Request::Features {
+        mask,
+        optin,
+        generation,
     });
     Ok(())
 }

@@ -107,7 +107,8 @@ async fn run_hibernate() {
         "hibernating token={token:016x} digest={}",
         hex(&before)
     ));
-    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let cap: Cap<crate::Power, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match super::hibernate(&cap).await {
         Ok(()) => {
             let after = digest(&buf);

@@ -297,7 +297,7 @@ mod tests {
     use alloc::sync::Arc;
     use alloc::vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
     fn image() -> Vec<u8> {
         // CSS 32dw + 4dw uCode + RSA96dw; modulus96dw/exponent1dw
@@ -388,7 +388,7 @@ mod tests {
     );
 
     #[derive(Clone)]
-    struct Memory(Arc<IrqSafeSpinLock<Words>>);
+    struct Memory(Arc<SharedRegistryLock<Words>>);
     struct Words {
         descriptor: [u32; 16],
         data: Vec<u32>,
@@ -399,7 +399,7 @@ mod tests {
             let mut descriptor = [0; 16];
             descriptor[0] = head;
             descriptor[1] = tail;
-            Self(Arc::new(IrqSafeSpinLock::new(Words {
+            Self(Arc::new(SharedRegistryLock::new(Words {
                 descriptor,
                 data: vec![0; 256],
                 writes: 0,

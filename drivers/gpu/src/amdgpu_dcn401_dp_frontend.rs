@@ -88,6 +88,7 @@ impl<I: Io> Engine<I> {
     // Only the video owner may exempt its timing and a pending video status
     // from idle checks. It validates timing/OPP/fetchers and the video request
     // independently; every other stream, route and PHY remains checked here.
+    #[inline(never)]
     fn dp_frontend_verify_source(
         &mut self,
         plan: DpFrontendReady,

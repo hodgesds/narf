@@ -61,8 +61,9 @@ pub(super) struct Qualification {
 }
 pub(super) fn qualify(firmware: &Arc<Owner<Fake>>) -> Result<Qualification, &'static str> {
     let factory = firmware.factory().ok_or("EU HT factory")?;
-    let legacy = Cap::bootstrap();
-    let cap = Cap::bootstrap();
+    let legacy =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let domain = Arc::new(IrqSafeSpinLock::new(domain(17)));
     let proof = Proof::model(
         native_calibration(factory),

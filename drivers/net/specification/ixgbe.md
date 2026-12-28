@@ -215,15 +215,15 @@ programs TX/RX DMA rings for every configured queue
 fake-bank fixtures) and spawns a per-queue pump set: one RX pump
 per RX queue (all fanning mirror copies into the one
 `rx_mirror` producer; only queue 0's pump observes the link),
-one TX pump per TX queue fed by a round-robin dispatcher from
-the stack-facing channel (no flow steering — RSS steering stays
-opt-in via `configure_rss`); a single-TX-queue config keeps the
+one TX pump per TX queue fed by a dispatcher from the
+stack-facing channel, which gives every frame of a flow the same
+queue (Linux `skb_tx_hash`); a single-TX-queue config keeps the
 direct pump with no dispatcher hop, so the 1/1 topology is
 unchanged. `Ixgbe::bring_up` is the 1/1 case of the same path.
 `Ixgbe::num_tx_queues` / `num_rx_queues` (exposed via both
 `HwNic` and `narf_net::Interface`) report the configured counts,
 and `queue_affinity(q)` reports vector `q` for configured queues
-(boot CPU; pumps are unpinned). Per-queue MSI-X vectors are
+(boot CPU; the polled RX pumps of a device share one CPU). Per-queue MSI-X vectors are
 `enable_msix_queue_vectors` (see §7). Fixtures replay the queue-0
 register conversation on a fake bank, plus multi-queue
 conversations (queues 0..3 + 63), IVAR sibling-preservation

@@ -122,7 +122,8 @@ mod tests {
             gpu.regs.virt = memory.as_mut_ptr() as u64;
             gpu.regs.len = memory.len() as u64 * 4;
             let gc = base(&gpu, discovery::HW_ID_GC).unwrap();
-            let cap = Cap::bootstrap();
+            let cap = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             for (index, &reg) in GC.iter().enumerate() {
                 let at = gc + reg;
                 memory[at as usize] = 0x1234 + index as u32;
@@ -176,7 +177,8 @@ mod tests {
         };
         let at = gc + 0x0e24;
         memory[at as usize] = 0x5a5a;
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         if read(&gpu, &cap, [at, 1, 0xffff, 0], None) != Ok(0x5a5au32.to_le_bytes().to_vec())
             || read(&gpu, &cap, [gc + 0x13de, 1, 0xffff, 0], Some(0xbeef))
                 != Ok(0xbeefu32.to_le_bytes().to_vec())

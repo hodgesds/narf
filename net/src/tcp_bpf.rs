@@ -34,7 +34,8 @@
 //! the bytes in `ingress_msg` go with the last map entry
 //! (`sk_psock_drop`).
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
+use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -182,7 +183,7 @@ impl Conn {
     }
 }
 
-static CONNS: IrqSafeSpinLock<BTreeMap<u32, Arc<Conn>>> = IrqSafeSpinLock::new(BTreeMap::new());
+static CONNS: IrqSafeSpinLock<TcbMap<u32, Arc<Conn>>> = IrqSafeSpinLock::new(TcbMap::new());
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether any connection has a psock (one load on the TCP receive path).

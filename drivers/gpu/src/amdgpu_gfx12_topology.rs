@@ -326,7 +326,8 @@ mod tests {
             num_rb_per_se: 4,
             ..Default::default()
         });
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         cap.revoke();
         // SAFETY: revoked authority must refuse before dereferencing null MMIO.
         if unsafe { read(&g, &cap) } != Err(Error::Revoked) {

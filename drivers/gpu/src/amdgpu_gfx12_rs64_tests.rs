@@ -190,7 +190,7 @@ fn gfx12_rs64_constructor_and_revocation_are_checked_before_mmio() -> TestResult
     let mut gpu = fw::tests::gpu();
     gpu.ip_blocks[0].num_bases = 2;
     gpu.regs.len = 0x20000;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     // SAFETY: descriptor has a null mapping; revoked authority must never use it.
     let mut owner = unsafe { Rs64::new(&gpu, cap, &firmware) }.unwrap();

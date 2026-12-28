@@ -130,7 +130,7 @@ struct SearchPlan {
 /// Sample two donors per locality tier; try the more heavily queued first.
 /// Periodic full coverage and bounded backoff keep sparse work discoverable.
 pub struct Pick2Steal {
-    state: Box<[IrqSafeSpinLock<SearchState>]>,
+    state: narf_lib::tcb_arena::TcbVec<SharedRegistryLock<SearchState>>,
 }
 
 impl core::fmt::Debug for Pick2Steal {
@@ -149,9 +149,8 @@ impl Pick2Steal {
     pub fn new() -> Self {
         Self {
             state: (0..MAX_CPUS)
-                .map(|cpu| IrqSafeSpinLock::new(SearchState::new(cpu)))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+                .map(|cpu| SharedRegistryLock::new(SearchState::new(cpu)))
+                .collect(),
         }
     }
 }

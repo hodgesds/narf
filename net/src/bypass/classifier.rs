@@ -48,8 +48,8 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -137,11 +137,11 @@ impl core::fmt::Debug for DaemonClaim {
     }
 }
 
-static CLAIMS: IrqSafeSpinLock<Vec<Claim>> = IrqSafeSpinLock::new(Vec::new());
-static DAEMON_CLAIMS: IrqSafeSpinLock<Vec<DaemonClaim>> = IrqSafeSpinLock::new(Vec::new());
+static CLAIMS: IrqSafeSpinLock<TcbVec<Claim>> = IrqSafeSpinLock::new(TcbVec::new());
+static DAEMON_CLAIMS: IrqSafeSpinLock<TcbVec<DaemonClaim>> = IrqSafeSpinLock::new(TcbVec::new());
 
-static NATIVE_QUEUES: IrqSafeSpinLock<Vec<(String, u32, Arc<XdpSocket>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static NATIVE_QUEUES: IrqSafeSpinLock<TcbVec<(String, u32, Arc<XdpSocket>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 /// Reserve hardware queues before publishing a zero-copy socket. Native
 /// queue ownership is exclusive with software claims for that interface.
 pub fn reserve_native(
@@ -201,7 +201,8 @@ static CLAIM_SEQ: AtomicU32 = AtomicU32::new(0);
 /// in hardware and userspace daemons drive the FILL/RX rings at
 /// their own cadence. Tracked here so the classifier can answer
 /// `is_poll_mode(iface)` without rebinding the driver vtable.
-static POLL_MODE: IrqSafeSpinLock<Vec<(String, AtomicBool)>> = IrqSafeSpinLock::new(Vec::new());
+static POLL_MODE: IrqSafeSpinLock<TcbVec<(String, AtomicBool)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Errors during claim install / lookup.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -349,9 +350,9 @@ pub enum Verdict {
     /// [`run_xdp`] deliberately does not transmit with IRQs masked.
     Transmit,
     /// `XDP_REDIRECT`: send the (possibly-rewritten) frame out the interface
-    /// named by `ifindex`. Same as [`Verdict::Transmit`] but out a
-    /// program-chosen NIC; the caller resolves the ifindex and transmits after
-    /// the lock is released.
+    /// named by `ifindex` ([`XdpAction::Redirect`]). Same as
+    /// [`Verdict::Transmit`] but out a program-chosen NIC; the caller resolves the
+    /// ifindex and transmits after the lock is released.
     Redirect { ifindex: u32 },
     /// `XDP_REDIRECT` with `BPF_F_BROADCAST`: fan the (possibly-rewritten) frame
     /// out to every port a devmap named. Same as [`Verdict::Redirect`] but to a
@@ -426,10 +427,10 @@ pub trait XdpProgram: Send + Sync + 'static {
     fn id(&self) -> u32 {
         0
     }
-    /// `prog->aux->offload->netdev->ifindex` of a device-bound program
-    /// (`BPF_F_XDP_DEV_BOUND_ONLY` with `prog_ifindex`, `bpf_prog_is_dev_bound`);
-    /// 0 for a program bound to no device.
-    fn dev_bound_ifindex(&self) -> u32 {
+    /// `prog->aux->offload->netdev` ([`crate::iface::DevUid::raw`]) of a
+    /// device-bound program (`BPF_F_XDP_DEV_BOUND_ONLY` with `prog_ifindex`,
+    /// `bpf_prog_is_dev_bound`); 0 for a program bound to no device.
+    fn dev_bound_uid(&self) -> u32 {
         0
     }
     /// [`Self::run`] with the receiving driver's `xdp_metadata_ops` answers for
@@ -495,8 +496,9 @@ pub enum XdpAction {
     /// iface.
     Tx,
     /// `XDP_REDIRECT`: send the (possibly-rewritten) frame out interface
-    /// `ifindex`. The ifindex is the value a `bpf_redirect` kfunc stashed for
-    /// this frame.
+    /// `ifindex`. That is the value a `bpf_redirect` kfunc stashed for this frame,
+    /// or a devmap's device, in the form that [`crate::iface::lookup_port`] takes:
+    /// a plain ifindex is one of the initial namespace.
     Redirect { ifindex: u32 },
     /// `XDP_REDIRECT` into a cpumap: deliver the (possibly-rewritten) frame to
     /// CPU `cpu`'s network stack. NARF has one RX-processing context, so this
@@ -558,10 +560,10 @@ static XDP_BCAST_META: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
 /// Bit in [`XDP_BCAST_META`] marking `BPF_F_EXCLUDE_INGRESS`.
 const XDP_BCAST_EXCLUDE_INGRESS_BIT: u32 = 1 << 16;
 
-/// Stage the ports a `BPF_F_BROADCAST` will fan out to on this CPU, plus whether
-/// to skip the ingress iface. Called by the BPF `attach_xdp` bridge while it
-/// runs the program; [`take_xdp_broadcast`] reads it back in the same
-/// `rx_handler` call.
+/// Stage the ports ([`crate::iface::lookup_port`]) a `BPF_F_BROADCAST` will fan
+/// out to on this CPU, plus whether to skip the ingress iface. Called by the BPF
+/// `attach_xdp` bridge while it runs the program; [`take_xdp_broadcast`] reads it
+/// back in the same `rx_handler` call.
 pub fn stage_xdp_broadcast(ports: &[u32], exclude_ingress: bool) {
     let cpu = narf_lib::percpu::current_cpu();
     let n = ports.len().min(MAX_XDP_BROADCAST_PORTS);

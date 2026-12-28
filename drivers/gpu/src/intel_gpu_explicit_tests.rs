@@ -10,7 +10,7 @@ use narf_filesystem::{DrmFence, InstallFdError, IoctlContext};
 
 struct Fds {
     user: User,
-    files: IrqSafeSpinLock<BTreeMap<i32, Vec<Arc<dyn DrmFence>>>>,
+    files: SharedRegistryLock<BTreeMap<i32, Vec<Arc<dyn DrmFence>>>>,
     fail_report: AtomicBool,
     full: AtomicBool,
 }
@@ -18,7 +18,7 @@ impl Fds {
     fn new() -> Self {
         Self {
             user: User::new(),
-            files: IrqSafeSpinLock::new(BTreeMap::new()),
+            files: SharedRegistryLock::new(BTreeMap::new()),
             fail_report: AtomicBool::new(false),
             full: AtomicBool::new(false),
         }
@@ -101,7 +101,7 @@ fn smoke_explicit_output_transaction_and_real_terminal_fence() -> TestResult {
         (17u64 << 32) | 0x76543210
     );
     let exported = user.sync_file_fences(17).unwrap().pop().unwrap();
-    let exact: Arc<dyn DrmFence> = fence.clone();
+    let exact: Arc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&fence);
     assert!(Arc::ptr_eq(&exported, &exact));
     assert!(!exported.is_signalled());
     user.files.lock().clear();
@@ -173,7 +173,12 @@ fn smoke_explicit_input_snapshot_cancel_and_gpu_ordering() -> TestResult {
     let (_, dependency) = gt
         .submit_user_batch(100, UserContext::new(), UserBatch(batch))
         .unwrap();
-    user.files.lock().insert(9, alloc::vec![dependency.clone()]);
+    user.files.lock().insert(
+        9,
+        alloc::vec![crate::intel_gpu_fence::CompletionFence::as_drm_fence(
+            &dependency
+        )],
+    );
     exec(&user.user, handles, 0);
     let mut wire = user.user.load(64, 64);
     let flags = u64_at(&wire, 40);
@@ -247,7 +252,9 @@ fn smoke_explicit_syncobj_binary_timeline_and_handle_lifetime() -> TestResult {
         let (_, dependency) = gt
             .submit_user_batch(100, UserContext::new(), UserBatch(batch))
             .unwrap();
-        let payload = so::from_drm_leaves(alloc::vec![dependency.clone()]);
+        let payload = so::from_drm_leaves(alloc::vec![
+            crate::intel_gpu_fence::CompletionFence::as_drm_fence(&dependency)
+        ]);
         if timeline {
             in_core.add_point(payload, 7);
         } else {
@@ -392,7 +399,10 @@ fn smoke_explicit_wire_failures_leave_syncobjs_untouched() -> TestResult {
     user.user.store(1024, &entry);
     user.user.store(2048, &7u64.to_le_bytes());
     assert!(
-        matches!(SyncRequest::read(&user, &wire, &file.syncobjs), Err(FsError::InvalidData)),
+        matches!(
+            SyncRequest::read(&user, &wire, &file.syncobjs),
+            Err(FsError::InvalidData)
+        ),
         "waiting and signalling the same timeline point creates a cycle"
     );
     assert!(core.fence().is_none());
@@ -413,8 +423,8 @@ kernel_test_in!(
 fn smoke_explicit_fence_arrays_resolve_entry_by_entry() -> TestResult {
     use crate::intel_gpu_exec_sync::SyncRequest;
     const END: u64 = 32768; // first unreadable fixture byte
-    // access_ok's bound, spelled out: x86_64 USER_PTR_MAX = TASK_SIZE_MAX =
-    // (1 << 47) - PAGE_SIZE; arm64 TASK_SIZE_MAX = 1 << 48.
+                            // access_ok's bound, spelled out: x86_64 USER_PTR_MAX = TASK_SIZE_MAX =
+                            // (1 << 47) - PAGE_SIZE; arm64 TASK_SIZE_MAX = 1 << 48.
     const USER_LIMIT: u64 = if cfg!(target_arch = "aarch64") {
         1 << 48
     } else {
@@ -456,9 +466,27 @@ fn smoke_explicit_fence_arrays_resolve_entry_by_entry() -> TestResult {
     };
     user.user.store(2048, &[0; 16]); // two readable zero points
     let cases: [(u32, u32, u64, FsError, &str); 4] = [
-        (bad, 0, 2048, FsError::NotFound, "drm_syncobj_find before entry 1"),
-        (handle, 4, END, FsError::InvalidData, "flags before the point"),
-        (bad, 0, END, FsError::BadAddress, "the point before the find"),
+        (
+            bad,
+            0,
+            2048,
+            FsError::NotFound,
+            "drm_syncobj_find before entry 1",
+        ),
+        (
+            handle,
+            4,
+            END,
+            FsError::InvalidData,
+            "flags before the point",
+        ),
+        (
+            bad,
+            0,
+            END,
+            FsError::BadAddress,
+            "the point before the find",
+        ),
         (handle, 1, 2048, FsError::InvalidData, "WAIT with no fence"),
     ];
     for (object, flags, values, expected, why) in cases {
@@ -584,7 +612,6 @@ kernel_test_in!(
     smoke_explicit_fence_arrays_resolve_entry_by_entry
 );
 
-
 /// An execbuffer2 header mutation and what it must be refused for.
 type HeaderCase<'a> = (&'a dyn Fn(&mut [u8; 64]), &'a str);
 
@@ -634,13 +661,25 @@ fn smoke_explicit_execbuffer_checks_and_copies_before_fences() -> TestResult {
     // check_buffer_count and i915_gem_check_execbuffer, before the fences.
     let header: [HeaderCase<'_>; 8] = [
         (&|r: &mut [u8; 64]| put32(r, 8, 0), "no buffers"),
-        (&|r: &mut [u8; 64]| put32(r, 12, 4), "batch_start_offset & 7"),
+        (
+            &|r: &mut [u8; 64]| put32(r, 12, 4),
+            "batch_start_offset & 7",
+        ),
         (&|r: &mut [u8; 64]| put32(r, 16, 12), "batch_len & 7"),
         (&|r: &mut [u8; 64]| put32(r, 20, 1), "DR1"),
         (&|r: &mut [u8; 64]| put32(r, 24, 1), "DR4"),
-        (&|r: &mut [u8; 64]| put64(r, 40, fenced | 1 << 6), "CONSTANTS_MASK"),
-        (&|r: &mut [u8; 64]| put64(r, 40, fenced | 1 << 15), "RESOURCE_STREAMER"),
-        (&|r: &mut [u8; 64]| put64(r, 40, fenced | 1 << 22), "unknown flag"),
+        (
+            &|r: &mut [u8; 64]| put64(r, 40, fenced | 1 << 6),
+            "CONSTANTS_MASK",
+        ),
+        (
+            &|r: &mut [u8; 64]| put64(r, 40, fenced | 1 << 15),
+            "RESOURCE_STREAMER",
+        ),
+        (
+            &|r: &mut [u8; 64]| put64(r, 40, fenced | 1 << 22),
+            "unknown flag",
+        ),
     ];
     for (edit, why) in header {
         assert_eq!(errno(edit), Err(FsError::InvalidData), "{why}");
@@ -737,11 +776,14 @@ fn smoke_explicit_execbuffer_ignores_rsvd2_without_fence_flags() -> TestResult {
     let (_, sync) = ExecRequest::read_submission(&user, 64, &file.gem, &file.syncobjs)
         .expect("rsvd2 without fence flags");
     assert!(!sync.output);
-    assert!(ExecRequest::read(&user, 64, &file.gem).is_ok(), "synchronous path");
+    assert!(
+        ExecRequest::read(&user, 64, &file.gem).is_ok(),
+        "synchronous path"
+    );
     // FENCE_OUT keeps the low half for its report.
     store(abi::EXEC_FENCE_OUT);
-    let (_, sync) = ExecRequest::read_submission(&user, 64, &file.gem, &file.syncobjs)
-        .expect("FENCE_OUT");
+    let (_, sync) =
+        ExecRequest::read_submission(&user, 64, &file.gem, &file.syncobjs).expect("FENCE_OUT");
     assert!(sync.output);
     assert_eq!(sync.input_word, 0x63);
     // FENCE_IN does read it: fd 0x63 is no sync_file.

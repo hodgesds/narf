@@ -188,7 +188,7 @@ fn smoke_parallel_wide_sparse_dense_execution_all_lane_state_and_zero_barrier() 
             let timeline = file.syncobjs.lock().get(output).unwrap().core().clone();
             w.0.borrow_mut().parallel_reply_lane = Some(u32::from(width - 1));
             let baseline = arena.live_allocations();
-            let mut identity: Option<Arc<UserContext>> = None;
+            let mut identity: Option<narf_lib::tcb_arena::TcbArc<UserContext>> = None;
             for iteration in 0..3 {
                 file.gem
                     .object(handles[1])
@@ -205,7 +205,7 @@ fn smoke_parallel_wide_sparse_dense_execution_all_lane_state_and_zero_barrier() 
                 let start = 500 + iteration * 100;
                 let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, start);
                 if let Some(old) = &identity {
-                    assert!(Arc::ptr_eq(old, &context));
+                    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(old, &context));
                 }
                 identity = Some(context.clone());
                 let payload = timeline.find_fence(iteration + 1).unwrap();
@@ -429,7 +429,8 @@ fn smoke_parallel_wide_last_lane_faults_and_cancel_retain_all_dma_until_reset() 
             let vm = create_vm(&file, &info, &user);
             let queue = create_width(&file, &info, &user, vm, 0, width);
             let handles = buffers(&file, &info, &user, vm);
-            let weak = handles.map(|h| Arc::downgrade(&file.gem.object(h).unwrap()));
+            let weak = handles
+                .map(|h| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(h).unwrap()));
             let addresses = alloc::vec![0x1234_0000_0000; usize::from(width)];
             exec_width(&user, queue, &addresses, &[], false);
             let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, 500);

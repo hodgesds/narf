@@ -154,7 +154,8 @@ pub struct WiredPort {
     pub device_id: crate::device::DeviceId,
 }
 
-static WIRED: IrqSafeSpinLock<Vec<WiredPort>> = IrqSafeSpinLock::new(Vec::new());
+static WIRED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<WiredPort>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Ports that lost at least one service because the root's `_OSC`
 /// left it with firmware or `pcie_ports=compat` turned it off.
@@ -163,7 +164,7 @@ pub static PORT_SERVICES_WITHHELD_COUNT: core::sync::atomic::AtomicU64 =
 
 /// Ports wired so far (diagnostic / fixture surface).
 pub fn wired_ports() -> Vec<WiredPort> {
-    WIRED.lock().clone()
+    WIRED.lock().iter().cloned().collect()
 }
 
 /// DPC recovery outcomes driven from `port_isr` (#1845), by result.
@@ -278,6 +279,12 @@ fn drive_dpc_recovery(
     }
 }
 
+/// Held by the hot-plug worker for a pass and by the AER worker for a
+/// recovery. Both call drivers, to probe and remove them and to reset their
+/// device, and run on any two CPUs. Linux: `pci_lock_rescan_remove`, and the
+/// `device_lock` that `report_error_detected` takes.
+pub(crate) static PORT_SERVICE_WORK: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
+
 static HOTPLUG_WORKER_RUNNING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static HOTPLUG_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -287,20 +294,23 @@ fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     // Threaded hot-plug dispatch (#1847, Linux pciehp
     // threads it): coalesce pending events into one
     // worker; the ISR only latches.
-    HOTPLUG_PENDING.store(true, core::sync::atomic::Ordering::Release);
-    if !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel) {
+    // SeqCst on both flags here and in the worker: either this sees the worker
+    // gone, or the worker sees the event before it goes.
+    HOTPLUG_PENDING.store(true, core::sync::atomic::Ordering::SeqCst);
+    if !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::SeqCst) {
         narf_scheduler::spawn(async move {
             loop {
-                if !HOTPLUG_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
-                    HOTPLUG_WORKER_RUNNING.store(false, core::sync::atomic::Ordering::Release);
+                if !HOTPLUG_PENDING.swap(false, core::sync::atomic::Ordering::SeqCst) {
+                    HOTPLUG_WORKER_RUNNING.store(false, core::sync::atomic::Ordering::SeqCst);
                     // Re-check after clearing running flag.
-                    if HOTPLUG_PENDING.load(core::sync::atomic::Ordering::Acquire)
-                        && !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel)
+                    if HOTPLUG_PENDING.load(core::sync::atomic::Ordering::SeqCst)
+                        && !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::SeqCst)
                     {
                         continue;
                     }
                     break;
                 }
+                let _work = PORT_SERVICE_WORK.lock().await;
                 crate::hotplug::hotplug_isr();
             }
         });

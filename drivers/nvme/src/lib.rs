@@ -21,6 +21,8 @@ use narf_driver_macros::narf_driver;
 #[cfg(feature = "builtin")]
 extern crate alloc;
 
+#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
+mod creator;
 #[cfg(feature = "builtin")]
 mod imp;
 #[cfg(feature = "builtin")]

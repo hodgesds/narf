@@ -105,7 +105,8 @@ fn smoke_nvme_probe_stub_surfaces_not_implemented() -> TestResult {
     use super::{Controller, NvmeError};
     use narf_capabilities::{Cap, Write};
     let mut ctrl = Controller::new(0x8000_0000);
-    let cap: Cap<narf_bus::BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<narf_bus::BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match ctrl.probe(&cap) {
         Err(NvmeError::NotImplemented) => {}
         _ => return TestResult::Fail("probe should surface NotImplemented"),
@@ -298,7 +299,7 @@ fn smoke_nvme_io_round_trip() -> TestResult {
     if ctrl.nsze == 0 {
         return TestResult::Fail("namespace reported zero size");
     }
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -382,11 +383,11 @@ fn smoke_nvme_io_multipage_round_trip() -> TestResult {
 
     // Allocate two coherent pages — they don't have to be physically
     // contiguous, which is exactly what PRP-list buys us.
-    let page_a = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_a = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page A"),
     };
-    let page_b = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_b = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page B"),
     };
@@ -512,7 +513,7 @@ fn smoke_nvme_block_device_async_round_trip() -> TestResult {
     // Build a 4-KiB DMA buffer, hand it to the I/O registry to mint a
     // `Cap<DmaBuffer, Write>` (the cap's slot.index is what
     // `narf_io::resolve_cap` keys on).
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -690,7 +691,7 @@ fn smoke_nvme_io_msix_irq_driven() -> TestResult {
         narf_arch::enable_interrupts();
     }
     let baseline = narf_interrupts::fire_count(v);
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -872,7 +873,7 @@ fn smoke_nvme_probe_wires_msix_irq_datapath() -> TestResult {
         .iter()
         .map(|v| narf_interrupts::fire_count(*v))
         .collect();
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -984,7 +985,7 @@ fn smoke_nvme_submit_io_irq_async_round_trip() -> TestResult {
     unsafe {
         narf_arch::enable_interrupts();
     }
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -1319,7 +1320,8 @@ fn smoke_nvme_params_typed_round_trip() -> TestResult {
     if !PARAMS.is_installed() {
         return TestResult::Fail("PARAMS not installed by probe");
     }
-    let driver_cap: Cap<DriverHandle, Write> = Cap::bootstrap();
+    let driver_cap: Cap<DriverHandle, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let read_cap: Cap<DriverHandle, narf_capabilities::Read> = match driver_cap.derive() {
         Ok(c) => c,
         Err(_) => return TestResult::Fail("Read derivation from Write failed"),
@@ -2224,7 +2226,7 @@ fn smoke_admin_aer_post_qemu() -> TestResult {
     }
     // The controller remains functional with 7 AERs outstanding —
     // verify on the I/O path (separate CQ, see header comment).
-    let buf = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
@@ -2327,15 +2329,15 @@ fn smoke_nvme_prp_list_three_pages() -> TestResult {
     }
     // Three independent pages — they need not be contiguous. Use a
     // per-page stamp so a truncated DMA is detectable.
-    let page_a = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_a = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page A"),
     };
-    let page_b = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_b = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page B"),
     };
-    let page_c = match alloc_coherent(4096, DomainId::DRIVER_0) {
+    let page_c = match alloc_coherent(4096, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent page C"),
     };
@@ -3125,7 +3127,8 @@ fn smoke_nvme_namespace_format_decode() -> TestResult {
     id[132 + 2] = 12;
     id[136..138].copy_from_slice(&8u16.to_le_bytes());
     id[136 + 2] = 9;
-    id[140 + 2] = 13;
+    id[140 + 2] = 16;
+    id[144 + 2] = 17;
     id[128 + 17 * 4 + 2] = 12;
     let at = |flbas: u8| {
         let mut b = id;
@@ -3143,8 +3146,13 @@ fn smoke_nvme_namespace_format_decode() -> TestResult {
     if at(2).usable || at(2).metadata_bytes != 8 {
         return TestResult::Fail("a metadata format must be unusable");
     }
-    if at(3).usable {
-        return TestResult::Fail("an LBA larger than the host page must be unusable");
+    // An LBA larger than the host page is a format like any other, up to
+    // the block layer's 64 KiB.
+    if at(3).lba_bytes != 65536 || !at(3).usable {
+        return TestResult::Fail("64 KiB format decode wrong");
+    }
+    if at(4).usable {
+        return TestResult::Fail("an LBA above 64 KiB must be unusable");
     }
     // FLBAS = 0x21: low nibble 1, bits 6:5 = 01 → index 0x11 = 17.
     let f = at(0x21);
@@ -3175,6 +3183,9 @@ fn smoke_nvme_sync_chunking_bounds() -> TestResult {
     // One-page fallback scratch still moves one 4 KiB block.
     if chunk(4096, 512 * 1024, 4096) != 1 {
         return TestResult::Fail("one-page scratch must move one 4 KiB block");
+    }
+    if chunk(128 * 1024, 512 * 1024, 65536) != 2 {
+        return TestResult::Fail("64 KiB blocks must fill the scratch");
     }
     TestResult::Pass
 }
@@ -3223,7 +3234,7 @@ fn smoke_nvme_multipage_io_qemu() -> TestResult {
             return TestResult::Fail("QEMU MDTS=7 must give a 512 KiB max transfer");
         }
         // One block past MDTS is refused before anything is submitted.
-        let big = match alloc_coherent(1 << 20, DomainId::DRIVER_0) {
+        let big = match alloc_coherent(1 << 20, DomainId::DRIVER_1) {
             Ok(b) => b,
             Err(_) => return TestResult::Fail("alloc 1 MiB"),
         };
@@ -3264,7 +3275,7 @@ fn smoke_nvme_multipage_io_qemu() -> TestResult {
     }
 
     // PRP1 with a page offset: read 24 LBAs into a buffer at +0x200.
-    let buf = match alloc_coherent(16 * 1024, DomainId::DRIVER_0) {
+    let buf = match alloc_coherent(16 * 1024, DomainId::DRIVER_1) {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc 16 KiB"),
     };

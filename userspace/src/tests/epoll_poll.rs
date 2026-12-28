@@ -3545,19 +3545,21 @@ fn smoke_timerfd_expiry_counts_when_its_clock_reads_early() -> TestResult {
     // (`timerfd_gettime`) is what restarts the timer in between.
     tfd.arm(tfd.now().saturating_add(1_000_000_000), 1_000_000_000);
     tfd.__test_run_expiry();
-    let Some(cell) = narf_filesystem::FileOps::readiness(&*tfd) else {
+    let Some(seq) = narf_filesystem::FileOps::readiness_seq(&*tfd) else {
         tfd.arm(0, 0);
         return TestResult::Fail("timerfd has no readiness cell");
     };
-    let seq = cell.seq();
     let first_deadline = tfd.current().0;
     tfd.__test_run_expiry();
-    let second = (cell.seq(), tfd.__test_expirations());
+    let second = (
+        narf_filesystem::FileOps::readiness_seq(&*tfd),
+        tfd.__test_expirations(),
+    );
     tfd.arm(0, 0);
     if first_deadline == 0 {
         return TestResult::Fail("timerfd_gettime did not restart an expired periodic timerfd");
     }
-    if second.0 == seq || second.1 != 2 {
+    if second.0 == Some(seq) || second.1 != 2 {
         return TestResult::Fail("a further expiry of an unread periodic timerfd raised no event");
     }
     TestResult::Pass
@@ -4588,8 +4590,14 @@ fn smoke_poll_watchdog_reads_the_published_level() -> TestResult {
                 mtime_cycles: 0,
             }
         }
-        fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-            self.level.as_ref()
+        fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+            match self.level.as_ref() {
+                Some(cell) => {
+                    f(cell);
+                    true
+                }
+                None => false,
+            }
         }
         fn poll_readiness(&self) -> u32 {
             POLLED.fetch_add(1, Ordering::Relaxed);
@@ -4880,8 +4888,8 @@ fn smoke_poll_death_releases_the_polled_files() -> TestResult {
         events: narf_filesystem::POLL_IN as u16,
         revents: 0,
     }];
-    crate::poll::install_poll_files(TID, &fds);
-    let held = !task.poll_files.lock().is_empty();
+    let held =
+        crate::poll::install_poll_files(TID, &fds).is_ok() && !task.poll_files.lock().is_empty();
     let early = CLOSED.load(Ordering::Acquire);
 
     // What `finish_exit` does before the task becomes a zombie. The `Task`
@@ -4967,8 +4975,9 @@ fn smoke_poll_readiness_arm_coverage_preserves_legacy_wakes() -> TestResult {
                 mtime_cycles: 0,
             }
         }
-        fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-            Some(&self.readiness)
+        fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+            f(&self.readiness);
+            true
         }
     }
 
@@ -5248,7 +5257,7 @@ fn smoke_epoll_nested_child_ready_wakes_parent_cell() -> TestResult {
         crate::syscall::__test_clear_global();
         return TestResult::Fail("child epfd not in fd table");
     };
-    if epc_ops.readiness().is_none() {
+    if epc_ops.readiness_mask().is_none() {
         crate::syscall::__test_clear_global();
         return TestResult::Fail(
             "nested epoll exposes no readiness cell — a parent cannot get a targeted wake",
@@ -5360,8 +5369,9 @@ fn smoke_epoll_et_event_during_scan_is_not_lost() -> TestResult {
         fn poll_readiness(&self) -> u32 {
             self.0.mask()
         }
-        fn readiness(&self) -> Option<&Readiness> {
-            Some(&self.0)
+        fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+            f(&self.0);
+            true
         }
     }
 

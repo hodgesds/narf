@@ -109,13 +109,14 @@ fn fixture() -> (
     Cap<FirmwareBlob, Read>,
 ) {
     let raw = Original {
-        cap: Cap::bootstrap(),
+        cap: Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         model: Arc::new(IrqSafeSpinLock::new(Model::default())),
     };
     raw.write16(0x100, 0x02ff).unwrap();
     raw.master(true).unwrap();
     raw.model.lock().irq = true;
-    let image = Cap::bootstrap();
+    let image =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let owner = Arc::new(Owner::new(
         raw.clone(),
         crate::rtlwifi::regs::RTL_DEV_8821AE,
@@ -156,7 +157,8 @@ fn request_inputs() -> Result<RequestInputs, &'static str> {
         mac: [2, 0x21, 0x4e, 0x32, 0x31, 0x43],
         logical: tests::powered_logical(0xf2, 2),
     };
-    let source = Cap::bootstrap();
+    let source =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let base =
         Calibration::from_verified(&tests::napc(&factory, &[1], 30), Some([1; 32]), &factory)
             .map_err(|_| "8821 metadata NAPC fixture")?

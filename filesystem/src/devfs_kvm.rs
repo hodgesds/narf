@@ -647,7 +647,7 @@ type BridgeHandle = Arc<IrqSafeSpinLock<KvmBridge>>;
 /// global surface: registry + bridge + enable.
 #[derive(Debug)]
 struct KvmRegistry {
-    vms: Vec<(u32, VmHandle)>,
+    vms: narf_lib::tcb_arena::TcbVec<(u32, VmHandle)>,
     next_vm_id: u32,
     bridge: BridgeHandle,
 }
@@ -655,7 +655,7 @@ struct KvmRegistry {
 impl Default for KvmRegistry {
     fn default() -> Self {
         Self {
-            vms: Vec::new(),
+            vms: narf_lib::tcb_arena::TcbVec::new(),
             next_vm_id: 0,
             bridge: Arc::new(IrqSafeSpinLock::new(KvmBridge::default())),
         }
@@ -1735,6 +1735,12 @@ impl FileOps for KvmFile {
         Ok(Some(Arc::new(KvmFile::system())))
     }
 
+    /// Explicit FRAME declaration: VM/vCPU state is shared FRAME core (scheduler, memory manager, trap path). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,

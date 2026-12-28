@@ -37,6 +37,7 @@ pub(super) struct Work {
     future: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 impl Work {
+    #[inline(never)]
     pub(super) fn new(future: impl Future<Output = ()> + Send + 'static) -> Self {
         Self {
             future: Box::pin(future),

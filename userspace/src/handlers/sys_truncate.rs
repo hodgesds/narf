@@ -107,8 +107,13 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
         return;
     }
     // `if (IS_APPEND(inode)) goto mnt_drop_write_and_out;` — -EPERM.
-    if immutable_check(iflags, true, false).is_err() {
+    if immutable_check(iflags, true).is_err() {
         ctx.set_return(errno_ret(EPERM));
+        return;
+    }
+    // `fsnotify_truncate_perm`.
+    if let Err(errno) = crate::fsnotify::hooks::may_resize_at(task, &ops, &path, new_size) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     let active = mount_active_at(task, &path);
@@ -139,22 +144,28 @@ pub(crate) fn sys_truncate(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID` alongside the
-    // size change, for the same reason a write does.
-    file_remove_privs(ops.as_ref(), task);
+    // `do_truncate` passes `ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_KILL_PRIV`
+    // alongside the size change, for the same reason a write does.
+    let changed_mode = match file_remove_privs(ops.as_ref(), Some(&path), task) {
+        Ok(changed_mode) => changed_mode,
+        Err(error) => {
+            ctx.set_return(errno_ret(copy_fs_errno(error)));
+            return;
+        }
+    };
     // Excluded from writeback, and followed by the cache invalidation:
     // see `mapped_file::size_change_serialized`.
-    let Some(outcome) = crate::mapped_file::size_change_serialized(&ops, || {
-        poll_blocking(ops.truncate(new_size))
-    }) else {
+    let Some(outcome) =
+        crate::mapped_file::size_change_serialized(&ops, || poll_blocking(ops.truncate(new_size)))
+    else {
         // Killed while waiting for the file's writeback lock.
         ctx.set_return(errno_ret(EINTR));
         return;
     };
     match outcome {
         Some(Ok(())) => {
-            // inotify: truncate changes file content → IN_MODIFY.
-            crate::mqueue::notify_modify_path(&path);
+            // `notify_change` -> `fsnotify_change`.
+            crate::fsnotify::hooks::changed(&path, truncate_event(changed_mode));
             let synced = XattrTarget::File(ops).sync_if_asked(sync_flags_at(&path));
             ctx.set_return(synced.map_or_else(errno_ret, |()| SyscallReturn::ok(0)));
         }

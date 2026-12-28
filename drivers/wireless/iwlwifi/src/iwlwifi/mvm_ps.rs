@@ -197,7 +197,7 @@ impl Owner {
     /// carrier comes up with no power-save command outstanding.
     pub(super) async fn authorize_power_save(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if let Some((ps, port)) = self.power_save_owner() {
             ps.station.set_authorized(port);
@@ -382,7 +382,7 @@ impl Owner {
     /// current policy still needs, each under the link qualification.
     pub(super) async fn service_power_save(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         self.service_smps_action()?;
         self.service_low_latency(policy).await?;
@@ -411,7 +411,7 @@ impl Owner {
     /// power update through the station's power owner.
     async fn service_low_latency(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let now = low_latency_now();
         let Some((owner, _)) = self.power_save_owner() else {
@@ -484,7 +484,7 @@ impl Owner {
     /// `iwl_mvm_phy_send_rlc` for the station PHY.
     async fn service_smps_rlc(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         // phy-ctxt.c iwl_mvm_phy_send_rlc: RLC_CONFIG_CMD below v2 is not
         // sent (and succeeds); the chains stay with the PHY context.

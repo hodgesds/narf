@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Mellanox ConnectX-3 (`mlx4`) Ethernet driver core.
 //!
@@ -52,8 +53,6 @@ impl DmaBuffer {
 use narf_bus::BusDeviceCap;
 #[cfg(feature = "builtin")]
 use narf_capabilities::{Cap, Write};
-#[cfg(feature = "builtin")]
-use narf_io::alloc_coherent;
 #[cfg(feature = "builtin")]
 use narf_ipc::{channel, Consumer, Producer};
 #[cfg(feature = "builtin")]
@@ -745,7 +744,8 @@ impl Mlx4Eth {
                 max_frame_descs: 1,
             }),
             #[cfg(feature = "builtin")]
-            tx_dma_pool: Arc::new(narf_io::pool::DmaPool::new(
+            tx_dma_pool: Arc::new(narf_io::pool::DmaPool::new_for(
+                narf_io::DmaDevice::coherent(),
                 MAX_TSO_BYTES,
                 DomainId::DRIVER_0,
                 TX_POOL_CAPACITY,
@@ -892,9 +892,16 @@ impl Mlx4Eth {
             d.fw_info = fw_info;
             d.dev_cap = dev_cap;
             #[cfg(feature = "builtin")]
-            if !dev_cap.eth_lso {
-                d.tx_dma_pool = Arc::new(narf_io::pool::DmaPool::new(
-                    TX_SLOT_LEN,
+            {
+                let dma = narf_bus::dma::configure_masked(&d.device, u64::MAX)
+                    .map_err(|_| Mlx4Error::Other("DMA configuration failed"))?;
+                d.tx_dma_pool = Arc::new(narf_io::pool::DmaPool::new_for(
+                    dma,
+                    if dev_cap.eth_lso {
+                        MAX_TSO_BYTES
+                    } else {
+                        TX_SLOT_LEN
+                    },
                     DomainId::DRIVER_0,
                     TX_POOL_CAPACITY,
                 ));
@@ -1612,7 +1619,7 @@ impl Mlx4Eth {
         let bytes =
             unsafe { core::slice::from_raw_parts_mut(rx_base.add(slot * RX_SLOT_LEN), len) };
         #[cfg(feature = "builtin")]
-        if let Ok(mut buf) = alloc_coherent(len, DomainId::DRIVER_0) {
+        if let Ok(mut buf) = narf_io::alloc_staging(len, DomainId::DRIVER_0) {
             buf.as_mut_slice()[..len].copy_from_slice(bytes);
             let mut f = Frame::new(buf, len as u32);
             f.set_rx_meta(narf_net::RxMeta {
@@ -1736,7 +1743,7 @@ impl Mlx4Eth {
     #[allow(clippy::result_large_err)]
     fn post_tx_zc(
         &self,
-        frame: Frame,
+        mut frame: Frame,
         csum: bool,
         tso_mss: Option<u16>,
     ) -> Result<u32, (Mlx4Error, Frame)> {
@@ -1746,6 +1753,12 @@ impl Mlx4Eth {
         };
         let len = frame.len();
         let depth = self.queue_depth();
+        let Some(dma) = self.tx_dma_pool.device() else {
+            return Err((Mlx4Error::Other("missing DMA context"), frame));
+        };
+        if frame.prepare_dma(dma).is_err() {
+            return Err((Mlx4Error::Other("DMA mapping failed"), frame));
+        }
         let data_addr = frame.buf().dma_addr_at(u64::from(frame.offset())).raw();
         let hdr = match tso_mss {
             Some(mss) if self.dev_cap.eth_lso && mss != 0 && len as usize <= MAX_TSO_BYTES => {
@@ -1900,7 +1913,12 @@ impl narf_net::txq::TxBackpressure for Mlx4Eth {
         let mut buf = self
             .tx_dma_pool
             .try_acquire()
-            .or_else(|| alloc_coherent(bytes.len(), DomainId::DRIVER_0).ok())
+            .or_else(|| {
+                self.tx_dma_pool
+                    .device()?
+                    .alloc_coherent(bytes.len(), DomainId::DRIVER_0)
+                    .ok()
+            })
             .ok_or(TxRefusal::Dropped)?;
         buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         let mut frame = Frame::new(buf, bytes.len() as u32);
@@ -1981,6 +1999,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     }
     narf_bus::pci::prepare_memory_probe(&cap, &device)
         .and_then(|_| narf_bus::mlx4_reset::reset_pf(&cap, &device))
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::dma::configure_masked(&device, u64::MAX)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
@@ -2092,13 +2114,23 @@ impl narf_net::Interface for Mlx4NetIface {
 
 #[cfg(feature = "builtin")]
 fn spawn_pumps(device: Arc<Mlx4Eth>, tx_cons: Consumer<Frame, TX_RING_N>) {
+    // The CQ is polled, without an interrupt that would name a CPU. The TX
+    // pump reaps the same CQ when the send queue is full, received frames
+    // included, so it stays on the CPU of the RX pump.
+    let spec = narf_net::napi::polled_pump_spec();
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        mlx4_rx_pump(d1).await;
-    });
-    narf_scheduler::spawn(async move {
-        mlx4_tx_pump(device, tx_cons).await;
-    });
+    narf_scheduler::spawn_with_spec(
+        async move {
+            mlx4_rx_pump(d1).await;
+        },
+        spec,
+    );
+    narf_scheduler::spawn_with_spec(
+        async move {
+            mlx4_tx_pump(device, tx_cons).await;
+        },
+        spec,
+    );
 }
 
 #[cfg(feature = "builtin")]
@@ -2110,6 +2142,10 @@ async fn mlx4_rx_pump(device: Arc<Mlx4Eth>) {
             // More completions (RX or TX) were ready; reap again at once.
             continue;
         }
+        // The pass is over (`napi_complete_done` flushes GRO): a segment held
+        // for its flow's next one must not wait for a sender that waits for
+        // the acknowledgment.
+        narf_net::tcp_stack::gro_flush();
         if device.tx_outstanding() != 0 {
             // TX WQEs are still in flight; their completions are imminent.
             // Poll at a short interval so the SQ recycles and BQL-stopped

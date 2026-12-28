@@ -1163,6 +1163,29 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         }
         narf_interrupts::install_handler_named(vector, "acpi", 0, sci_irq);
 
+        // ACPICA `acpi_ev_fixed_event_initialize` + `acpi_enable_event`:
+        // clear every fixed/GPE status latch firmware left behind
+        // BEFORE the SCI line is routed, then arm the handler events
+        // and clear their status again. A PWRBTN latch set in legacy
+        // mode otherwise replays as a fresh press the moment the SCI
+        // goes live, and the drain powers the machine off for it.
+        let stale = narf_acpi::pm1_status_read();
+        if stale != 0 {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  acpi-ec: clearing stale PM1 status {stale:#06x} before SCI goes live (source=firmware-latch, not a button press)"
+            );
+        }
+        narf_acpi::clear_acpi_status();
+        for event in [
+            narf_acpi::events::ACPI_EVENT_POWER_BUTTON,
+            narf_acpi::events::ACPI_EVENT_SLEEP_BUTTON,
+            narf_acpi::events::ACPI_EVENT_RTC,
+        ] {
+            let _ = narf_acpi::events::set_fixed_event_enabled(event, true);
+            narf_acpi::events::clear_fixed_event(event);
+        }
+
         // Route the GSI through the IOAPIC owning it. Dest = BSP
         // (APIC id 0). SAFETY: vector + handler installed above
         // before this routes the line.
@@ -1200,9 +1223,21 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         // task context (AllocContext::Sleepable is valid). It has its
         // own stack, so its waits for the EC and for AML mutexes sleep,
         // as those of Linux's `kacpid` / `kec_query` workers do.
-        narf_scheduler::spawn_stackful(sci_drain_task());
+        //
+        // On CPU 0, as `acpi_os_execute` queues GPE work there: "on some
+        // machines, a software-initiated SMI causes corruption unless the SMI
+        // runs on CPU 0", and GPE methods are what starts one.
+        narf_scheduler::spawn_stackful_on_boot_cpu_in_domain(
+            sci_drain_task(),
+            narf_lib::id::DomainId::ACPI,
+        );
         if let Some(b) = ec_gpe_bit {
-            narf_scheduler::spawn(ec_resync_task(b as u32));
+            // On CPU 0 with the drain it feeds, for the same SMI: it reads the
+            // EC's status port.
+            narf_scheduler::spawn_on_boot_cpu_in_domain(
+                ec_resync_task(b as u32),
+                narf_lib::id::DomainId::ACPI,
+            );
         }
         crate::acpi_interrupts::publish();
     }
@@ -1472,7 +1507,7 @@ mod gpe_dispatch_tests {
             Ok(model) => model,
             Err(_) => return TestResult::Fail("GPE byte model registration failed"),
         };
-        let handlers = narf_aml::gpe::__swap_handlers_for_test(Vec::new());
+        let handlers = narf_aml::gpe::__swap_handlers_for_test(alloc::vec::Vec::new());
         narf_aml::gpe::install_aml_handlers();
         update_all_gpes();
         let queued = PENDING_GPES[1].fetch_and(!EDGE, Ordering::AcqRel) & EDGE != 0;

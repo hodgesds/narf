@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/broadcom/brcm80211/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Secondary Fullmac netdev owner (Linux `core.c` `brcmf_add_if` /
 //! `brcmf_net_attach` / `brcmf_remove_interface`, `cfg80211.c`
@@ -417,7 +418,7 @@ impl VifDevice {
             return Err(());
         }
         let epoch = self.epoch.load(Ordering::Acquire);
-        let buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+        let buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| ())?;
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(bytes);
@@ -890,7 +891,7 @@ impl<R: Fullmac + 'static> Device<R> {
         self.secondary_ap_deliver(ap_delivered);
         for (shell, mut bytes) in delivered {
             let epoch = shell.epoch.load(Ordering::Acquire);
-            let frame = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+            let frame = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                 .ok()
                 .map(|buffer| {
                     let mut frame = Frame::new(buffer, bytes.len() as u32);

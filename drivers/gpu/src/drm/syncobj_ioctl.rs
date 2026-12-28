@@ -125,12 +125,15 @@ fn find_array(
     table: &IrqSafeSpinLock<SyncObjTable>,
     ptr: u64,
     count: usize,
-) -> Result<Vec<Arc<SyncObjCore>>, FsError> {
+) -> Result<Vec<narf_lib::tcb_arena::TcbArc<SyncObjCore>>, FsError> {
     let ids = read_handles(ptr, count)?;
     table.lock().find_all(&ids).map_err(|_| FsError::NotFound)
 }
 
-fn lookup(table: &IrqSafeSpinLock<SyncObjTable>, handle: u32) -> Option<Arc<SyncObjCore>> {
+fn lookup(
+    table: &IrqSafeSpinLock<SyncObjTable>,
+    handle: u32,
+) -> Option<narf_lib::tcb_arena::TcbArc<SyncObjCore>> {
     table.lock().get(handle).ok().map(|o| o.core().clone())
 }
 
@@ -257,7 +260,7 @@ fn step_inner(
             // drm_syncobj_handle_to_fd: an unknown handle is -EINVAL.
             let core = lookup(table, handle).ok_or(FsError::InvalidData)?;
             let fd = ctx
-                .install_file(Arc::new(SyncobjFile { core }), true)
+                .install_file(syncobj_file(core), true)
                 .map_err(|_| FsError::OutOfMemory);
             let fd = match fd {
                 Ok(fd) => fd,
@@ -489,7 +492,7 @@ fn step_inner(
 /// point may release the caller. The one-point path needs no array, and a
 /// failed reservation leaves the bounded ioctl retry in effect.
 fn wait_array_hint(
-    objs: &[Arc<SyncObjCore>],
+    objs: &[narf_lib::tcb_arena::TcbArc<SyncObjCore>],
     points: &[u64],
     flags: u32,
     deadline: u64,
@@ -553,7 +556,7 @@ async fn hint_or_timeout(mut hint: Option<FsFuture<'static, bool>>, deadline: u6
 /// prefix binds them to this precise publication even when a reset races
 /// delivery. Unrelated, higher timeline points stay queued.
 #[derive(Default)]
-pub(super) struct EventFds(alloc::collections::BTreeMap<u64, Vec<EventFd>>);
+pub(super) struct EventFds(crate::tcb_map::TcbSortedMap<u64, narf_lib::tcb_arena::TcbVec<EventFd>>);
 
 impl core::fmt::Debug for EventFds {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -572,14 +575,20 @@ impl EventFds {
         self.0.is_empty()
     }
     pub fn insert(&mut self, event: EventFd) -> Result<(), FsError> {
-        let group = self.0.entry(event.point).or_default();
-        group.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
-        group.push(event);
+        // The arena has no fallible reserve; allocation failure is fatal
+        // there, as for the other arena registries.
+        if self.0.get_mut(&event.point).is_none() {
+            self.0
+                .insert(event.point, narf_lib::tcb_arena::TcbVec::new());
+        }
+        if let Some(group) = self.0.get_mut(&event.point) {
+            group.push(event);
+        }
         Ok(())
     }
 
     pub fn take_ready(&mut self, fence: Option<&Arc<dyn so::DmaFence>>) -> Self {
-        let Some((first, _)) = self.0.first_key_value() else {
+        let Some((first, _)) = self.0.iter().next() else {
             return Self::default();
         };
         let Some(fence) = fence else {
@@ -589,15 +598,22 @@ impl EventFds {
         if *first > last {
             return Self::default();
         }
-        let remaining = last
-            .checked_add(1)
-            .map(|after| self.0.split_off(&after))
-            .unwrap_or_default();
-        Self(core::mem::replace(&mut self.0, remaining))
+        // Keep points above `last` queued; take the ready prefix.
+        let mut remaining = crate::tcb_map::TcbSortedMap::new();
+        let mut ready = crate::tcb_map::TcbSortedMap::new();
+        for (point, events) in core::mem::take(&mut self.0) {
+            if point <= last {
+                ready.insert(point, events);
+            } else {
+                remaining.insert(point, events);
+            }
+        }
+        self.0 = remaining;
+        Self(ready)
     }
 
     pub fn deliver(self, payload: Option<Arc<dyn so::DmaFence>>) {
-        for events in self.0.into_values() {
+        for (_point, events) in self.0 {
             for event in events {
                 event.deliver(payload.clone());
             }
@@ -728,20 +744,21 @@ pub fn dispatch_sync(
 /// handle to the same object.
 #[derive(Debug)]
 pub struct SyncobjFile {
-    core: Arc<SyncObjCore>,
+    core: narf_lib::tcb_arena::TcbArc<SyncObjCore>,
 }
 
 impl SyncobjFile {
     /// The object this fd names.
-    pub fn core(&self) -> &Arc<SyncObjCore> {
+    pub fn core(&self) -> &narf_lib::tcb_arena::TcbArc<SyncObjCore> {
         &self.core
     }
 }
 
 /// A syncobj fd for `core`, for callers that mint one themselves
 /// (`AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD`).
-pub fn syncobj_file(core: Arc<SyncObjCore>) -> Arc<dyn FileOps> {
-    Arc::new(SyncobjFile { core })
+pub fn syncobj_file(core: narf_lib::tcb_arena::TcbArc<SyncObjCore>) -> Arc<dyn FileOps> {
+    // Shared header: installed into the caller's fd table.
+    narf_filesystem::ioctl_domain::shared_file(SyncobjFile { core })
 }
 
 impl FileOps for SyncobjFile {

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Synchronous domain scope for built-in code (#4011 S4).
+//! Domain scopes for built-in code (#4011 S4): synchronous,
+//! per-poll async, and declared stackful.
 //!
 //! Module code enters its domain through `modules::domain::enter` and
 //! BPF through `bpf::domain::enter`; built-in subsystems that wanted
@@ -11,7 +12,8 @@
 //! hardware-rights + preemption-pin dance, with the aarch64 TCO
 //! subtlety re-derived each time). This is that dance, once, for
 //! built-in dispatch sites: workqueue work that declares a domain,
-//! and synchronous subsystem sections like the KEYS crypto scope.
+//! spawned service tasks that declare one ([`DomainTask`]), and
+//! synchronous subsystem sections like the KEYS crypto scope.
 //!
 //! What entering a built-in domain buys today, stated plainly: the
 //! code runs with FRAME plus its own domain reachable and the other
@@ -24,10 +26,20 @@
 //! tagged heap, private slot or confined window; the census in
 //! `docs/BUILTIN_DOMAIN_SCOPING.md` records that audit per subsystem.
 //!
-//! The guard pins preemption for its whole lifetime: the hardware
-//! rights state is per-CPU, so the scope must not migrate or suspend.
-//! Async work therefore enters per poll (see `workqueue::Tracked`),
-//! never across an await.
+//! The synchronous guard pins preemption for its whole lifetime: the
+//! hardware rights state is per-CPU, so that scope must not migrate
+//! or suspend. Async work therefore enters per poll (see
+//! `workqueue::Tracked`), never across an await. A stackful task is
+//! the exception that makes a declared domain possible for pumps
+//! that sleep synchronously (EC/AML waits, bus transfers): its
+//! rights, reported-domain byte and (aarch64) TCO are task context,
+//! saved and restored by `kernel_switch` / `poll_to_yield` / direct
+//! handoff, so [`StackfulDomainScope`] holds no preemption pin and
+//! may span a park, a yield, a preemption and a migration.
+
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 
 use narf_lib::boundary::{FrameCloseDecision, FrameCloseGate};
 use narf_lib::id::DomainId;
@@ -43,10 +55,44 @@ pub struct BuiltinDomainScope {
     /// entered from LED work already in its domain).
     previous: Option<u8>,
     saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
+    /// FRAME-closed entry only: the transition rights
+    /// (FRAME+TCB+domain+stack) installed before the trap-stack swap
+    /// and restored after the matching restore on drop, so no trap
+    /// in either swap window lands on a stack the live rights deny.
+    transition: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
+    trap_stacks: Option<([u64; 6], [u64; 6])>,
     #[cfg(target_arch = "aarch64")]
     tco: Option<bool>,
     _preempt: crate::PreemptGuard,
     _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+/// Trap-stack swap hooks installed by frame (x86_64 TSS IST/rsp0).
+pub type TrapStackSwapHook = fn(u8) -> Option<([u64; 6], [u64; 6])>;
+pub type TrapStackRestoreHook = fn([u64; 6], [u64; 6]);
+static TRAP_SWAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static TRAP_RESTORE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_trap_stack_hooks(swap: TrapStackSwapHook, restore: TrapStackRestoreHook) {
+    TRAP_SWAP.store(swap as usize, core::sync::atomic::Ordering::Release);
+    TRAP_RESTORE.store(restore as usize, core::sync::atomic::Ordering::Release);
+}
+fn trap_swap(domain: u8) -> Option<([u64; 6], [u64; 6])> {
+    let f = TRAP_SWAP.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 {
+        return None;
+    }
+    // SAFETY: only set_trap_stack_hooks stores a valid fn pointer.
+    let hook: TrapStackSwapHook = unsafe { core::mem::transmute(f) };
+    hook(domain)
+}
+fn trap_restore(saved: [u64; 6], swapped: [u64; 6]) {
+    let f = TRAP_RESTORE.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 {
+        return;
+    }
+    // SAFETY: as above.
+    let hook: TrapStackRestoreHook = unsafe { core::mem::transmute(f) };
+    hook(saved, swapped);
 }
 
 impl BuiltinDomainScope {
@@ -54,13 +100,31 @@ impl BuiltinDomainScope {
     /// unscoped, and narrowing to FRAME+FRAME would deny the caller
     /// domains it legitimately held.
     pub fn enter(domain: DomainId) -> Self {
+        Self::enter_inner(domain, true)
+    }
+
+    /// [`enter`](Self::enter) as a nested crossing
+    /// ([`NestedDomainScope`]): FRAME is a real FRAME-only
+    /// narrowing, so an executor/boot bind or shutdown section
+    /// inside another domain allocates shared/FRAME objects and
+    /// returns to the displaced rights on drop, pinned for the
+    /// whole crossing.
+    pub(crate) fn enter_crossing(domain: DomainId) -> Self {
+        Self::enter_inner(domain, false)
+    }
+
+    fn enter_inner(domain: DomainId, frame_noop: bool) -> Self {
         use narf_arch::DomainPrimitive;
 
         let preempt = crate::preempt_disable();
-        if domain == DomainId::FRAME || narf_arch::current_domain_byte() == domain.raw() {
+        if (frame_noop && domain == DomainId::FRAME)
+            || narf_arch::current_domain_byte() == domain.raw()
+        {
             return Self {
                 previous: None,
                 saved: None,
+                transition: None,
+                trap_stacks: None,
                 #[cfg(target_arch = "aarch64")]
                 tco: None,
                 _preempt: preempt,
@@ -98,6 +162,8 @@ impl BuiltinDomainScope {
         Self {
             previous: Some(previous),
             saved,
+            transition: None,
+            trap_stacks: None,
             #[cfg(target_arch = "aarch64")]
             tco,
             _preempt: preempt,
@@ -107,10 +173,11 @@ impl BuiltinDomainScope {
     /// Enter `domain` under the FRAME-close gate (#4165 slice 4).
     ///
     /// `Disabled`/`Refused` enter the ordinary FRAME+domain scope
-    /// and return the decision so the caller logs it — refusal is
-    /// the expected verdict today (no prerequisite is met for
-    /// built-in drivers; see `docs/BOUNDARY_DISCIPLINE.md`).
-    /// `Close` attempts `enter_domain_only`; a backend that cannot
+    /// and return the decision so the caller logs it. The pilot
+    /// dispatch (`crate::frame_close`) carries the full record
+    /// and closes; other built-in dispatch stays ordinary until
+    /// it runs the same shape. `Close` attempts
+    /// `enter_domain_only`; a backend that cannot
     /// express closure downgrades to the ordinary scope with
     /// [`FrameCloseDecision::BackendCannotClose`], never a silent
     /// FRAME-open scope claiming closure.
@@ -120,11 +187,10 @@ impl BuiltinDomainScope {
     /// prerequisite record is verified truth for this domain —
     /// in particular that code inside the scope does not touch
     /// FRAME-keyed memory (stack, globals, shared heap) except
-    /// through enumerated crossings. A false record faults inside
-    /// the scope; that is the enforcement working, and without
-    /// built-in fault containment it panics, or triple faults while
-    /// the trap tables and stacks are FRAME memory. Do not construct
-    /// a `Close` gate from a flag alone.
+    /// through enumerated crossings, with the built-in fault
+    /// guard armed so an enforcement fault is contained and
+    /// quarantined rather than panicking. Do not construct a
+    /// `Close` gate from a flag alone.
     pub unsafe fn enter_gated(
         domain: DomainId,
         gate: FrameCloseGate,
@@ -133,6 +199,32 @@ impl BuiltinDomainScope {
         let decision = gate.decide(domain);
         if decision != FrameCloseDecision::Close {
             return (Self::enter(domain), decision);
+        }
+        // Verify the one prerequisite this layer can check itself:
+        // the executing stack must be keyed to `domain`, or the
+        // first push inside the closed scope faults on a FRAME
+        // stack whatever the gate record claims. A stack the
+        // registry does not know (executor/boot stack) refuses
+        // the same way. The trap-table half is live-verified
+        // below; the rest of the record is the caller's shape.
+        if !current_stack_keyed_to(domain) {
+            return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
+        }
+        // The record is caller-asserted; the trap-table half is
+        // checked against live state frame recorded at boot/AP
+        // bring-up (every trap-table range tagged FRAME_TCB and
+        // the swap hooks installed). A record claiming those
+        // bits over an untagged IDT/GDT/TSS — or with frame
+        // confinement off — refuses here instead of triple
+        // faulting on the first trap in the closed scope.
+        let live_missing = narf_lib::boundary::frame_close_live_missing_mask();
+        if live_missing != 0 {
+            return (
+                Self::enter(domain),
+                FrameCloseDecision::Refused {
+                    missing_mask: live_missing,
+                },
+            );
         }
         // Close: same pinning/logical-scope dance as `enter`, but
         // hardware rights allow only `domain`.
@@ -144,6 +236,8 @@ impl BuiltinDomainScope {
                 Self {
                     previous: None,
                     saved: None,
+                    transition: None,
+                    trap_stacks: None,
                     #[cfg(target_arch = "aarch64")]
                     tco: None,
                     _preempt: preempt,
@@ -152,17 +246,41 @@ impl BuiltinDomainScope {
                 FrameCloseDecision::BackendCannotClose,
             );
         }
+        // Widen to transition rights (FRAME+TCB+domain+stack key)
+        // BEFORE swapping the trap stacks: a trap in the swap window
+        // lands on a domain-keyed IST/rsp0 stack, and the CPU pushes
+        // its frame with the interrupted rights, which the outer
+        // scope may not grant the domain at all. The transition
+        // rights allow both the displaced (FRAME/TCB) and the domain
+        // stacks, and keep the TSS writable for the swap itself.
+        // SAFETY: preemption pinned above; exited in Drop after the
+        // matching trap-stack restore, or below on refusal.
+        let transition = unsafe { narf_arch::Domain::enter_irq_scope(domain.raw()) };
+        // Swap TSS IST/rsp0 to domain-keyed trap stacks while TCB
+        // is still writable; no hook/stacks = cannot close.
+        let Some(trap_stacks) = trap_swap(domain.raw()) else {
+            if let Some(transition) = transition {
+                // SAFETY: matching entry above, same CPU pinned.
+                unsafe { narf_arch::Domain::exit_domain(transition) };
+            }
+            drop(preempt);
+            return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
+        };
         let previous = crate::enter_domain_scope(domain.raw());
         #[cfg(target_arch = "aarch64")]
         let tco = None;
         // SAFETY: caller asserted the gate record (see above);
-        // preemption pinned until Drop restores rights.
+        // preemption pinned until Drop restores rights. This saves
+        // the transition rights; Drop restores them, restores the
+        // trap stacks under them, then exits the transition.
         let saved = unsafe { narf_arch::Domain::enter_domain_only(domain.raw()) };
         match saved {
             Some(saved) => (
                 Self {
                     previous: Some(previous),
                     saved: Some(saved),
+                    transition,
+                    trap_stacks: Some(trap_stacks),
                     #[cfg(target_arch = "aarch64")]
                     tco,
                     _preempt: preempt,
@@ -171,11 +289,397 @@ impl BuiltinDomainScope {
                 FrameCloseDecision::Close,
             ),
             None => {
+                trap_restore(trap_stacks.0, trap_stacks.1);
+                if let Some(transition) = transition {
+                    // SAFETY: matching entry above, same CPU pinned.
+                    unsafe { narf_arch::Domain::exit_domain(transition) };
+                }
                 crate::exit_domain_scope(previous);
                 drop(preempt);
                 (Self::enter(domain), FrameCloseDecision::BackendCannotClose)
             }
         }
+    }
+}
+
+/// The declared-domain scope of a stackful task, entered on the
+/// task's own stack around each poll of its future
+/// (`stackful::task_body_rust`) and dropped before the yield back
+/// to the executor.
+///
+/// Why this needs no preemption pin, where [`BuiltinDomainScope`]
+/// does: every piece of state the scope installs is task context.
+/// The hardware rights ride in `KernelContext` (`domain_state` /
+/// `domain_sctlr`+`domain_gcr`+`domain_tco`) and `kernel_switch`
+/// saves the outgoing task's verbatim, neutralises the CPU, and
+/// restores the incoming task's as its last privileged step; the
+/// reported-domain byte is captured into the task and restored
+/// from it by `poll_to_yield` and by direct handoff, which also
+/// restores the dispatcher's byte instead of clobbering it to
+/// FRAME (a nested poll from inside a scoped task's synchronous
+/// wait must not un-scope the outer task). So the guard may span
+/// the things a stackful pump exists to do — park on a wait queue,
+/// `cooperative_yield`, sleep for the EC or a bus transfer, be
+/// preempted from a trap (trap entry unions FRAME+TCB into the
+/// interrupted rights and restores them on exit), and migrate —
+/// and the park-violation check sees no stranded pin, because
+/// there is none. What it may not span is a nested
+/// [`BuiltinDomainScope`] held across the same park: that guard
+/// still pins, and the existing park rule still applies to it.
+///
+/// Entry is forced, never the same-domain no-op
+/// [`BuiltinDomainScope::enter`] takes: a declared task's byte and
+/// authority are stamped with the domain at spawn, before any
+/// hardware scope exists, so byte equality proves nothing about
+/// the live rights. The displaced byte is normally the declared
+/// domain itself, and drop restores it, so the task keeps
+/// reporting its domain between polls while its rights return to
+/// whatever dispatched it. A nested scope for a different domain
+/// (KEYS inside a driver pump, a module call gate) saves and
+/// restores the declared rights as usual; a nested scope for the
+/// declared domain is the no-op, correctly, because the hardware
+/// scope is already live.
+///
+/// The stack stays a FRAME stack, deliberately: FRAME is open
+/// inside the scope, so pushes, trap frames and the guard itself
+/// are reachable, and a fresh task needs no seeded stack-domain
+/// rights to take its first push. Keying the stack to the domain
+/// is FRAME closure's prerequisite, not cross-domain scoping's,
+/// and until fresh-context rights seeding is on main it would
+/// fault that first push under neutral dispatcher rights.
+///
+/// The audit a pump must pass before declaring is the census one
+/// plus the stackful shape: no foreign tagged heap, private slot
+/// or confined BPF window on the path (module callbacks and BPF
+/// hooks nest their own scope); nothing allocated inside the poll
+/// escapes to FRAME/syscall/another domain or lazily grows a
+/// shared global — registration objects, rings and queues are
+/// built before the spawn, in FRAME, and the poll reports by
+/// value into them; and every callback into a subsystem that
+/// owns a different domain, or that reaches shutdown/suspend,
+/// nests that crossing explicitly with [`NestedDomainScope`]
+/// (single-domain rights plus FRAME, displaced rights restored),
+/// with cross-family data on the shared allocation seam or by
+/// copy. A pump that registers its device inside its own future
+/// does not pass, however stackful it is: registration is a
+/// FRAME bind phase before the spawn, or a FRAME crossing whose
+/// escaping objects are shared/FRAME allocated. AML evaluation
+/// itself nests the ACPI domain whoever called it, so an
+/// ACPI-declared pump evaluating AML is in its own domain and a
+/// foreign pump crosses into ACPI for the evaluation and back.
+#[derive(Debug)]
+#[must_use = "the declared domain scope ends when the guard is dropped"]
+pub struct StackfulDomainScope {
+    previous: Option<u8>,
+    saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
+    #[cfg(target_arch = "aarch64")]
+    tco: Option<bool>,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl StackfulDomainScope {
+    /// Enter `domain` for one poll of a stackful task. FRAME is a
+    /// no-op. Called only from `task_body_rust`, on the task stack.
+    pub(crate) fn enter_declared(domain: DomainId) -> Self {
+        Self::enter_inner(domain, true)
+    }
+
+    /// Enter `domain` as a nested crossing on a stackful task
+    /// ([`NestedDomainScope`]). Unlike the declared entry this is
+    /// not forced: already reporting `domain` means its rights
+    /// are live (the declared poll scope, or an outer crossing),
+    /// so nesting is the no-op. FRAME is a real crossing here,
+    /// not a no-op: a declared task's bind/registration phase and
+    /// the orderly-shutdown crossing run FRAME-only, allocating
+    /// shared/FRAME objects that escape, with the declared
+    /// domain denied until the guard drops.
+    fn enter_nested(domain: DomainId) -> Self {
+        if narf_arch::current_domain_byte() == domain.raw() {
+            return Self {
+                previous: None,
+                saved: None,
+                #[cfg(target_arch = "aarch64")]
+                tco: None,
+                _not_send: core::marker::PhantomData,
+            };
+        }
+        Self::enter_inner(domain, false)
+    }
+
+    fn enter_inner(domain: DomainId, declared: bool) -> Self {
+        use narf_arch::DomainPrimitive;
+
+        if declared && domain == DomainId::FRAME {
+            return Self {
+                previous: None,
+                saved: None,
+                #[cfg(target_arch = "aarch64")]
+                tco: None,
+                _not_send: core::marker::PhantomData,
+            };
+        }
+        // Brief pin for the entry transition only: the byte and the
+        // authority update are per-CPU publications, and the task
+        // must not migrate between them. The pin is dropped before
+        // the poll runs; the scope itself holds none.
+        let previous = {
+            let _pin = crate::preempt_disable();
+            crate::enter_domain_scope(domain.raw())
+        };
+        #[cfg(target_arch = "x86_64")]
+        let active = narf_arch::x86_64::pks::is_active() || narf_arch::x86_64::pcid::is_active();
+        #[cfg(target_arch = "aarch64")]
+        let active = narf_arch::aarch64::mte::supported();
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let active = false;
+        #[cfg(target_arch = "aarch64")]
+        let tco = active.then(|| {
+            // SAFETY: MTE is present. Exception entry sets TCO,
+            // which would mask tag faults for the whole poll;
+            // clear it as synchronous entry does. TCO is carried
+            // in KernelContext, so a park/preemption inside the
+            // poll restores the dispatcher's TCO and resumes with
+            // this one; drop restores the value observed here.
+            let observed = unsafe { narf_arch::aarch64::mte::tco() };
+            // SAFETY: as above.
+            unsafe { narf_arch::aarch64::mte::set_tco(false) };
+            observed
+        });
+        let saved = if active {
+            // SAFETY: a hardware backend is active and both domains
+            // are valid. Unlike the synchronous guard, restoration
+            // is not pinned to this CPU: if the poll parks or is
+            // preempted, kernel_switch saves these rights into the
+            // task context and restores them on whichever CPU
+            // resumes it, and Drop runs on that CPU against the
+            // same saved state. FRAME stays reachable for built-in
+            // text, the FRAME stack and the ordinary heap; the
+            // other fourteen domains are denied.
+            Some(unsafe { narf_arch::Domain::enter_domain(DomainId::FRAME.raw(), domain.raw()) })
+        } else {
+            None
+        };
+        Self {
+            previous: Some(previous),
+            saved,
+            #[cfg(target_arch = "aarch64")]
+            tco,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for StackfulDomainScope {
+    fn drop(&mut self) {
+        use narf_arch::DomainPrimitive;
+
+        if let Some(saved) = self.saved {
+            // SAFETY: matching entry in enter_declared. The poll
+            // has returned on the task stack; the live rights are
+            // the declared scope's (kernel_switch restored them
+            // after any park/preemption), so restoring the saved
+            // dispatcher rights here is the matching exit.
+            unsafe { narf_arch::Domain::exit_domain(saved) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(tco) = self.tco {
+            // SAFETY: restore the TCO observed on entry, on the
+            // CPU this poll resumed and returned on; TCO travelled
+            // with the task context across any switch inside.
+            unsafe { narf_arch::aarch64::mte::set_tco(tco) };
+        }
+        if let Some(previous) = self.previous {
+            let _pin = crate::preempt_disable();
+            crate::exit_domain_scope(previous);
+        }
+    }
+}
+
+/// A nested domain crossing inside synchronous code (#4011 S4):
+/// the guard every enumerated crossing enters — AML evaluation
+/// nesting ACPI from any caller, a region/notify/cooling handler
+/// nesting its family domain inside AML/thermal dispatch, a
+/// declared pump's bind phase or the shutdown path crossing to
+/// FRAME, a socket/mgmt caller nesting the Bluetooth pump's
+/// domain around `with_core`.
+///
+/// Shape follows the executing context, because the rights
+/// state does: on a stackful task the rights and reported byte
+/// are task context, so the crossing holds no preemption pin
+/// and may span the synchronous sleeps, parks and preemptions
+/// the crossing exists for (EC waits, bus transfers, transport
+/// `block_on`), exactly as [`StackfulDomainScope`] may. On an
+/// executor poll or boot code there is no task context to carry
+/// the rights, so the crossing is the pinned
+/// [`BuiltinDomainScope`] and must not sleep across a park —
+/// synchronous evaluation there already spins rather than parks
+/// (the AML `park` path is stackful-only), and the pin is the
+/// correctness-first price, stated at the call sites.
+///
+/// Nesting the domain already reported is the no-op (its rights
+/// are live); FRAME is a real narrowing to FRAME-only, not the
+/// [`BuiltinDomainScope::enter`] no-op, so a declared task can
+/// run an escaping-allocation phase in FRAME and return to its
+/// declared rights on drop. Dropping restores the displaced
+/// rights and byte, in reverse order of entry.
+#[derive(Debug)]
+#[must_use = "the nested domain crossing ends when the guard is dropped"]
+pub struct NestedDomainScope {
+    // Held only for its Drop: dropping the inner guard restores
+    // the displaced rights and byte. The underscore names state
+    // that; nothing reads the guard back.
+    _inner: NestedInner,
+}
+
+#[derive(Debug)]
+enum NestedInner {
+    Stackful { _guard: StackfulDomainScope },
+    Pinned { _guard: BuiltinDomainScope },
+}
+
+impl NestedDomainScope {
+    /// Cross into `domain` until the guard drops. See the type
+    /// docs for the stackful/executor shape and the FRAME
+    /// crossing.
+    pub fn enter(domain: DomainId) -> Self {
+        if crate::stackful::current_stackful_stack_top() != 0 {
+            Self {
+                _inner: NestedInner::Stackful {
+                    _guard: StackfulDomainScope::enter_nested(domain),
+                },
+            }
+        } else {
+            Self {
+                _inner: NestedInner::Pinned {
+                    _guard: BuiltinDomainScope::enter_crossing(domain),
+                },
+            }
+        }
+    }
+}
+
+/// A nested crossing held across `.await` points on a stackful
+/// task (#4011 S4): the runtime phase of a split-phase pump
+/// (I2C-HID report loop, USB supervisor runtime phases) whose
+/// future must stay `Send` for `spawn_stackful`. Rights and the
+/// reported byte are task context carried across parks,
+/// preemption and migration, so the guard is `Send` with the
+/// task; the displaced rights it restores on drop are the
+/// logical outer rights, wherever the task resumes. Entering
+/// off a stackful task is a programming error: there is no task
+/// context to carry the rights across an await, and the pinned
+/// shape ([`NestedDomainScope`]) must not span one.
+#[derive(Debug)]
+#[must_use = "the nested domain scope ends when the guard is dropped"]
+pub struct StackfulNestedScope {
+    _inner: StackfulDomainScope,
+}
+
+// SAFETY: the guard only ever exists on a stackful task (entry
+// asserts it), where domain rights are task context restored by
+// `kernel_switch` / direct handoff on whichever CPU resumes the
+// task. Moving the future (and the guard inside it) between
+// CPUs is the task migrating, which carries those rights; drop
+// restores the displaced logical rights on the resuming CPU.
+unsafe impl Send for StackfulNestedScope {}
+
+impl StackfulNestedScope {
+    /// Cross into `domain` until the guard drops. Stackful tasks
+    /// only; same-domain nesting is the no-op and FRAME is a
+    /// real FRAME-only narrowing, as [`NestedDomainScope`].
+    pub fn enter(domain: DomainId) -> Self {
+        assert!(
+            crate::stackful::current_stackful_stack_top() != 0,
+            "StackfulNestedScope::enter off a stackful task"
+        );
+        Self {
+            _inner: StackfulDomainScope::enter_nested(domain),
+        }
+    }
+}
+
+/// A built-in task future that runs inside a declared domain
+/// (#4011 S4): the task counterpart of a workqueue work declaring
+/// its domain with `new_in_domain`. The scope is entered around
+/// each poll and dropped before the poll returns, never across an
+/// await — the same per-poll discipline `workqueue::Tracked`
+/// applies to async work, for the driver service tasks that are
+/// spawned rather than queued.
+///
+/// The audit a subsystem must pass before declaring a domain is
+/// the census one (`docs/BUILTIN_DOMAIN_SCOPING.md`): no foreign
+/// tagged heap, private slot or confined BPF window on the path
+/// (module callbacks and BPF hooks nest their own scope), and no
+/// sleeping inside a poll while the scope pins preemption — a
+/// poll that awaits is fine, the scope ends at `Pending`.
+///
+/// Not for stackful tasks: a stackful poll switches stacks and
+/// may sleep or be preempted inside the switch, while this guard
+/// and its per-CPU preemption pin live on the executor's stack.
+/// Stackful work declares its domain with
+/// `spawn_stackful_in_domain` / `StackfulOptions::declared_domain`,
+/// which enters [`StackfulDomainScope`] on the task's own stack
+/// around each poll. `StackfulOptions::domain` alone still only
+/// stamps the reported domain (the `USERSPACE_K` user-task case).
+#[derive(Debug)]
+pub struct DomainTask<F> {
+    domain: DomainId,
+    inner: Pin<narf_lib::tcb_arena::TcbBox<F>>,
+}
+
+impl<F> DomainTask<F> {
+    /// Wrap `f` to run each poll inside `domain`. `FRAME` is a
+    /// no-op scope, so an undeclared task runs exactly as before.
+    pub fn new(f: F, domain: DomainId) -> Self {
+        Self {
+            domain,
+            // SAFETY: the arena box never moves its payload.
+            inner: unsafe { Pin::new_unchecked(narf_lib::tcb_arena::TcbBox::new(f)) },
+        }
+    }
+
+    /// The domain this task declared.
+    pub fn domain(&self) -> DomainId {
+        self.domain
+    }
+}
+
+impl<F: Future<Output = ()>> Future for DomainTask<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let _scope = BuiltinDomainScope::enter(self.domain);
+        // SAFETY: `inner` is never moved out of the pinned
+        // `DomainTask`; projecting the pin to it is the
+        // standard structural pinning of the future field.
+        let inner = unsafe { self.as_mut().get_unchecked_mut() }.inner.as_mut();
+        inner.poll(cx)
+    }
+}
+
+/// True when the executing stack is a kernel stack keyed to
+/// `domain` (`memory::kstack` registry). Lock-free; safe to call
+/// with preemption pinned or not.
+fn current_stack_keyed_to(domain: DomainId) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let sp: u64;
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: reading RSP has no preconditions.
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: reading SP has no preconditions.
+        unsafe {
+            core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        narf_memory::kstack::stack_domain(sp) == Some(domain)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = domain;
+        false
     }
 }
 
@@ -188,6 +692,21 @@ impl Drop for BuiltinDomainScope {
             // CPU; restore caller rights before returning to its
             // logical domain.
             unsafe { narf_arch::Domain::exit_domain(saved) };
+        }
+        if let Some((saved_tops, swapped_tops)) = self.trap_stacks {
+            // Still under the transition rights restored above
+            // (FRAME+TCB+domain+stack): a trap in this window lands
+            // on either the domain or the displaced trap stacks,
+            // both of which those rights allow. Restoring the outer
+            // rights first would deny the domain stacks still
+            // installed in the TSS.
+            trap_restore(saved_tops, swapped_tops);
+        }
+        if let Some(transition) = self.transition {
+            // SAFETY: matching entry in enter_gated, still pinned;
+            // the trap stacks are restored, so the outer rights the
+            // transition saved are safe to reinstall.
+            unsafe { narf_arch::Domain::exit_domain(transition) };
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(tco) = self.tco {
@@ -246,5 +765,326 @@ mod tests {
     kernel_test_in!(
         "scheduler/domain",
         smoke_builtin_domain_scope_nests_and_restores
+    );
+
+    /// A nested crossing reports its domain, nests a second
+    /// domain and a FRAME crossing inside it, and restores in
+    /// reverse — the shape AML evaluation, region/notify
+    /// handlers and bind-phase FRAME sections rely on.
+    fn smoke_nested_domain_crossing_restores() -> TestResult {
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before crossing");
+        }
+        {
+            let _acpi = NestedDomainScope::enter(DomainId::ACPI);
+            if narf_arch::current_domain_byte() != DomainId::ACPI.raw() {
+                return TestResult::Fail("crossing did not report ACPI");
+            }
+            {
+                let _same = NestedDomainScope::enter(DomainId::ACPI);
+                if narf_arch::current_domain_byte() != DomainId::ACPI.raw() {
+                    return TestResult::Fail("same-domain crossing changed the domain");
+                }
+            }
+            {
+                let _gpio = NestedDomainScope::enter(DomainId::DRIVER_3);
+                if narf_arch::current_domain_byte() != DomainId::DRIVER_3.raw() {
+                    return TestResult::Fail("handler crossing did not report DRIVER_3");
+                }
+            }
+            if narf_arch::current_domain_byte() != DomainId::ACPI.raw() {
+                return TestResult::Fail("handler crossing did not restore ACPI");
+            }
+            {
+                let _frame = NestedDomainScope::enter(DomainId::FRAME);
+                if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+                    return TestResult::Fail("FRAME crossing did not report FRAME");
+                }
+            }
+            if narf_arch::current_domain_byte() != DomainId::ACPI.raw() {
+                return TestResult::Fail("FRAME crossing did not restore ACPI");
+            }
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("crossing did not restore FRAME on drop");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/domain", smoke_nested_domain_crossing_restores);
+
+    /// System calls run in USERSPACE_K and allocate from the shared heap,
+    /// past what the quota of one domain's slab would allow all programs
+    /// together; a driver domain keeps its own pages.
+    fn smoke_syscall_allocations_have_no_domain_quota() -> TestResult {
+        use alloc::vec::Vec;
+        use narf_memory::slab::{self, domain};
+
+        const SIZE: usize = 4096;
+        const COUNT: usize = domain::DEFAULT_LIMIT_BYTES / SIZE + 1;
+        let Ok(layout) = core::alloc::Layout::from_size_align(SIZE, 8) else {
+            return TestResult::Fail("bad layout");
+        };
+        let mut blocks = Vec::with_capacity(COUNT + 1);
+        domain::mark_domains_ready();
+        let enabled = domain::enabled();
+        domain::set_enabled(true);
+        let mut refused = false;
+        {
+            let _syscall = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+            for _ in 0..COUNT {
+                match slab::alloc(layout) {
+                    Ok(block) => blocks.push(block),
+                    Err(_) => {
+                        refused = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let owned = |block| domain::owner(block).map(|(domain, _)| domain);
+        let shared = blocks
+            .iter()
+            .all(|&block| owned(block) != Some(DomainId::USERSPACE_K));
+        let driver = {
+            let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_4);
+            slab::alloc(layout)
+        };
+        let segregated = driver.is_ok_and(|block| {
+            let own = owned(block) == Some(DomainId::DRIVER_4);
+            blocks.push(block);
+            own
+        });
+        domain::set_enabled(enabled);
+        for block in blocks {
+            // SAFETY: from `slab::alloc` with this layout, freed once.
+            unsafe { slab::dealloc(block, layout) };
+        }
+        if refused {
+            return TestResult::Fail("a system call's allocation met a domain quota");
+        }
+        if !shared {
+            return TestResult::Fail("a system call's allocation came from a domain's slab");
+        }
+        if !segregated {
+            return TestResult::Fail("a driver's allocation did not come from its own slab");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_syscall_allocations_have_no_domain_quota
+    );
+
+    /// A declared task runs each poll inside its domain, the
+    /// executor is back in FRAME between polls, and the second
+    /// poll re-enters the domain after an await.
+    fn smoke_domain_task_enters_per_poll() -> TestResult {
+        use alloc::task::Wake;
+        use core::task::{Context, Poll};
+
+        struct Noop;
+        impl Wake for Noop {
+            fn wake(self: alloc::sync::Arc<Self>) {}
+        }
+        let waker = alloc::sync::Arc::new(Noop).into();
+        let mut cx = Context::from_waker(&waker);
+        let seen = alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let record = seen.clone();
+        let mut task = alloc::boxed::Box::pin(DomainTask::new(
+            async move {
+                record.fetch_or(
+                    1u64 << narf_arch::current_domain_byte(),
+                    core::sync::atomic::Ordering::AcqRel,
+                );
+                core::future::pending::<()>().await;
+            },
+            DomainId::DRIVER_2,
+        ));
+        // First poll: runs to the await inside DRIVER_2, then the
+        // scope is dropped with the Pending return.
+        if task.as_mut().poll(&mut cx) != Poll::Pending {
+            return TestResult::Fail("domain task did not park at its await");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("domain task scope leaked past its poll");
+        }
+        if seen.load(core::sync::atomic::Ordering::Acquire) != 1u64 << DomainId::DRIVER_2.raw() {
+            return TestResult::Fail("domain task poll did not run in its domain");
+        }
+        // FRAME task: no-op scope, poll reports FRAME.
+        let seen_frame = alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX));
+        let record = seen_frame.clone();
+        let mut frame_task = alloc::boxed::Box::pin(DomainTask::new(
+            async move {
+                record.store(
+                    u64::from(narf_arch::current_domain_byte()),
+                    core::sync::atomic::Ordering::Release,
+                );
+            },
+            DomainId::FRAME,
+        ));
+        if frame_task.as_mut().poll(&mut cx) != Poll::Ready(()) {
+            return TestResult::Fail("frame domain task did not complete");
+        }
+        if seen_frame.load(core::sync::atomic::Ordering::Acquire)
+            != u64::from(DomainId::FRAME.raw())
+        {
+            return TestResult::Fail("frame domain task did not report FRAME");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/domain", smoke_domain_task_enters_per_poll);
+    /// Even a gate record claiming every prerequisite cannot close
+    /// FRAME on a stack that is not keyed to the domain: the gated
+    /// entry verifies the executing stack itself (and then the
+    /// live trap-table verification) and downgrades to the
+    /// ordinary scope. This is the refusal that keeps a false
+    /// record from triple-faulting on the first push.
+    fn smoke_gated_close_refuses_on_unkeyed_stack() -> TestResult {
+        use narf_lib::boundary::{FrameCloseDecision, FrameCloseGate, FrameClosePrerequisites};
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before gated entry");
+        }
+        let gate = FrameCloseGate {
+            enabled: true,
+            prerequisites: FrameClosePrerequisites {
+                per_domain_slab: true,
+                domain_stack: true,
+                frame_tcb_tagged: true,
+                trap_entry_switch: true,
+                builtin_fault_containment: true,
+                abi_crossings_enumerated: true,
+                boundary_types_applied: true,
+            },
+        };
+        // SAFETY: the gate record is deliberately false about the
+        // stack; the entry must refuse before narrowing, which is
+        // what this asserts. The ordinary scope it falls back to
+        // is the same one `enter` opens.
+        let (scope, decision) =
+            unsafe { BuiltinDomainScope::enter_gated(DomainId::DRIVER_1, gate) };
+        let in_domain = narf_arch::current_domain_byte() == DomainId::DRIVER_1.raw();
+        drop(scope);
+        if decision != FrameCloseDecision::BackendCannotClose {
+            return TestResult::Fail("gated close did not refuse on an unkeyed stack");
+        }
+        if !in_domain {
+            return TestResult::Fail("refusal did not enter the ordinary domain scope");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("scope did not restore FRAME on drop");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_gated_close_refuses_on_unkeyed_stack
+    );
+
+    fn shared_regression_timer_fn(_: narf_time::timer::TimerRef) {}
+    fn shared_regression_hrtimer_fn(
+        _: &narf_time::hrtimer::HrTimer,
+    ) -> narf_time::hrtimer::HrtimerRestart {
+        narf_time::hrtimer::HrtimerRestart::NoRestart
+    }
+
+    /// Kernel-global objects prepared inside one domain scope must
+    /// be lockable from a foreign domain: per-CPU timer/hrtimer
+    /// bases, workqueue pools and workqueues are shared
+    /// (FRAME-keyed) allocations, never the preparing domain's
+    /// slab window. Regression for main's #PF 0x23: bases lazily
+    /// Box-allocated in the KEYS scope landed in the KEYS window,
+    /// and DRIVER_3's first `mod_timer` lock faulted. Prepare a
+    /// never-online CPU's bases/pools and a freezable workqueue
+    /// inside KEYS, then arm/cancel timers and lock the
+    /// workqueue/pool inside DRIVER_3; also assert none of the
+    /// objects sits in a domain slab window.
+    fn smoke_shared_globals_prepared_in_keys_usable_in_driver() -> TestResult {
+        use narf_memory::slab::domain::{self, in_slab_window};
+        use narf_time::{hrtimer, timer};
+
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before shared-globals smoke");
+        }
+        let ever = narf_lib::smp::ever_online_bitmap();
+        let Some(dead) = (1..narf_lib::percpu::MAX_CPUS).rev().find(|&c| {
+            !ever.contains(c)
+                && timer::__cpu_timer_bases_addr_for_test(c) == 0
+                && hrtimer::__cpu_hrtimer_base_addr_for_test(c) == 0
+                && crate::workqueue::__pool_addr_for_test(c) == 0
+        }) else {
+            return TestResult::Skip("no unprepared never-online CPU index");
+        };
+        // Timer objects themselves are FRAME allocations made
+        // before any scope, as a caller's would be.
+        let wheel = alloc::boxed::Box::new(timer::TimerList::new(
+            shared_regression_timer_fn,
+            timer::TIMER_PINNED,
+        ));
+        let hr = alloc::boxed::Box::new(hrtimer::HrTimer::new(
+            shared_regression_hrtimer_fn,
+            hrtimer::ClockId::Monotonic,
+            hrtimer::HrtimerMode::ABS_HARD,
+        ));
+        domain::mark_domains_ready();
+        let enabled = domain::enabled();
+        domain::set_enabled(true);
+        let wq = {
+            let _keys = BuiltinDomainScope::enter(DomainId::KEYS);
+            timer::timers_prepare_cpu(dead);
+            hrtimer::hrtimers_prepare_cpu(dead);
+            crate::workqueue::workqueue_prepare_cpu(dead);
+            crate::workqueue::alloc_workqueue(
+                "shared-globals-smoke",
+                crate::workqueue::WQ_FREEZABLE,
+                0,
+            )
+        };
+        let addrs = [
+            timer::__cpu_timer_bases_addr_for_test(dead),
+            hrtimer::__cpu_hrtimer_base_addr_for_test(dead),
+            crate::workqueue::__pool_addr_for_test(dead),
+            wq as *const _ as usize,
+        ];
+        let in_window = addrs.iter().any(|&a| a == 0 || in_slab_window(a));
+        let foreign_ok = {
+            let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+            let far = timer::jiffies() + 60_000;
+            // SAFETY: both Boxes outlive the timers; cancelled below
+            // before either drops.
+            unsafe {
+                timer::add_timer_on(&wheel, far, dead);
+                timer::mod_timer(&wheel, far);
+                hrtimer::hrtimer_start_on(
+                    &hr,
+                    dead,
+                    narf_time::monotonic_ns() + 60_000_000_000,
+                    0,
+                    hrtimer::HrtimerMode::ABS_HARD,
+                );
+            }
+            let queued = hrtimer::nr_queued_on(dead) == 1;
+            timer::del_timer_sync(&wheel);
+            let cancelled = hrtimer::hrtimer_cancel(&hr);
+            // Lock the workqueue and the pool from the foreign domain.
+            let idle = crate::workqueue::__pool_idle_workers(dead);
+            let _ = crate::workqueue::freeze_workqueues_busy();
+            queued && cancelled && idle == 0 && wq.name() == "shared-globals-smoke"
+        };
+        domain::set_enabled(enabled);
+        if in_window {
+            return TestResult::Fail("a shared global landed in a domain slab window");
+        }
+        if !foreign_ok {
+            return TestResult::Fail("foreign domain could not use shared globals");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("scope leaked past shared-globals smoke");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_shared_globals_prepared_in_keys_usable_in_driver
     );
 }

@@ -426,6 +426,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // reset sequence asks the device to *stop* mastering and waits
     // for BUS_MASTER_STS, which only means something if mastering was
     // enabled to begin with.
+    // Attach the requester before enabling DMA; bring-up negotiates
+    // the hardware mask and retains the same default domain.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,

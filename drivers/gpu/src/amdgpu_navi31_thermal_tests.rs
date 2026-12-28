@@ -48,7 +48,12 @@ fn limits() -> Limits {
     }
 }
 fn engine() -> Engine<Fake> {
-    Engine::new(Fake::default(), Cap::bootstrap(), L, limits())
+    Engine::new(
+        Fake::default(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        L,
+        limits(),
+    )
 }
 fn event(client: u8, source: u8, context: u32) -> ih::Event {
     ih::Event {
@@ -228,15 +233,25 @@ fn navi31_thermal_irq_layout_is_discovery_bound_and_version_pinned() -> TestResu
     (mp1.major, mp1.minor, mp1.revision) = (13, 0, 0);
     mp1.base_addrs[0] = 0x8000;
     let before = words.clone();
-    let monitor = Monitor::new(&gpu, Cap::bootstrap(), Some(limits())).unwrap();
+    let monitor = Monitor::new(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        Some(limits()),
+    )
+    .unwrap();
     assert_eq!(monitor.0.layout.thm, 0x7000 * 4);
     assert_eq!(monitor.0.layout.mp, 0x8000 * 4);
     assert_eq!(monitor.status().state, State::Prepared);
     assert_eq!(words, before);
-    assert!(Monitor::new(&gpu, Cap::bootstrap(), None).is_none());
     assert!(Monitor::new(
         &gpu,
-        Cap::bootstrap(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        None
+    )
+    .is_none());
+    assert!(Monitor::new(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         Some(Limits {
             software_shutdown_c: 0,
             ..limits()
@@ -246,7 +261,12 @@ fn navi31_thermal_irq_layout_is_discovery_bound_and_version_pinned() -> TestResu
     // THM 13.0.3 does not exist; MP1 13.0.4 is the APU's, not Navi31's.
     // Neither resolves, and neither falls back to the other bank's version.
     gpu.ip_blocks.last_mut().unwrap().revision = 3;
-    assert!(Monitor::new(&gpu, Cap::bootstrap(), Some(limits())).is_none());
+    assert!(Monitor::new(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        Some(limits())
+    )
+    .is_none());
     gpu.ip_blocks.last_mut().unwrap().revision = 2;
     let mp1 = gpu
         .ip_blocks
@@ -254,7 +274,12 @@ fn navi31_thermal_irq_layout_is_discovery_bound_and_version_pinned() -> TestResu
         .find(|b| b.hw_id == ip::HW_ID_MP1)
         .unwrap();
     mp1.revision = 4;
-    assert!(Monitor::new(&gpu, Cap::bootstrap(), Some(limits())).is_none());
+    assert!(Monitor::new(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        Some(limits())
+    )
+    .is_none());
     gpu.ip_blocks
         .iter_mut()
         .find(|b| b.hw_id == ip::HW_ID_MP1)
@@ -265,7 +290,12 @@ fn navi31_thermal_irq_layout_is_discovery_bound_and_version_pinned() -> TestResu
         .find(|b| b.hw_id == ip::HW_ID_MP1)
         .unwrap()
         .base_addrs[0] = 0x80000 / 4;
-    assert!(Monitor::new(&gpu, Cap::bootstrap(), Some(limits())).is_none());
+    assert!(Monitor::new(
+        &gpu,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        Some(limits())
+    )
+    .is_none());
     TestResult::Pass
 }
 kernel_test_in!(

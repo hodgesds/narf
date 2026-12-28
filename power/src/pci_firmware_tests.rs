@@ -112,8 +112,10 @@ fn native_metadata() -> Result<(), &'static str> {
     let child = endpoint.device(3, 0);
     let absent_child = missing.device(3, 1);
     narf_bus::registry::install(vec![bridge.device(0, 1), child, absent_child]);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
-    let absent_cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
+    let absent_cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let power = crate::bootstrap_power_authority();
     // SAFETY: serialized scope; all facades below are dropped first.
     let _authority = unsafe { __test_platform_authority_scope(&power) }
@@ -123,10 +125,10 @@ fn native_metadata() -> Result<(), &'static str> {
         .map_err(|_| "missing companion was an invalid topology")?;
     if metadata.endpoint_path() != Some("\\ZMD0.RP01.EP00")
         || metadata.object(PciMetadataKey::Wrds)
-            != Ok(Some(Value::Package(vec![
+            != Ok(Some(Value::Package(narf_aml::shared_vec_of([
                 Value::Integer(0),
                 Value::Integer(42),
-            ])))
+            ]))))
         || metadata.object(PciMetadataKey::Ppag) != Ok(None)
         || metadata.object(PciMetadataKey::Wgds) != Err(MetadataError::Firmware)
         || absent.endpoint_path().is_some()

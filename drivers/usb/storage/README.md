@@ -15,8 +15,8 @@ Dual-build crate (`narf-drivers-usb-storage`):
   requests waited with `narf_usb_wait`. The stick is published as
   `usb-msc<N>` through `narf_blk_*`.
 
-The module handles LUN 0 and READ/WRITE(10) only, at most 4 KiB per
-command, with no BOT reset recovery: a stall or phase error takes the
+The module handles LUN 0 and READ/WRITE(10) only, at most 4 KiB (or
+one larger block) per command, with no BOT reset recovery: a stall or phase error takes the
 device offline. Build the kernel with `narf-drivers-usb/msc-module-only`
 so the built-in binder leaves the stick to the module. The proof is
 `cargo narf smoke usb-storage-module-block-smoke`.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Per-open Intel GEM storage. Host pages are owned by the object, not its
 //! handle: CPU mappings, VM bindings and submitted jobs retain the same Arc.
@@ -10,14 +11,13 @@
 //! TTM `ttm_write_combined` pool): CPU writes bypass the caches, so the
 //! non-snooping display and non-coherent PATs see them without CLFLUSH.
 
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::dma_buf::{dma_resv_usage_rw, DmaBufObject, DmaResvFence, DmaResvUsage};
 use narf_filesystem::{FsError, IoctlContext, MmapBacking};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
-use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
+use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 
 const PAGE: u64 = 4096;
 const HANDLE_BASE: u32 = 0x4000_0000;
@@ -37,17 +37,17 @@ pub(crate) mod cpu_mapping;
 
 #[derive(Debug)]
 struct GemBacking {
-    frames: Vec<PhysFrame>,
+    frames: narf_lib::tcb_arena::TcbVec<PhysFrame>,
     /// Local memory; reached by the CPU only through the LMEM BAR, after
     /// private initialization completes.
     vram: Option<crate::intel_gpu_vram::VramAllocation>,
     /// Saved Flat-CCS auxiliary metadata retained while an Alchemist VRAM
     /// object is evicted to system memory.
-    ccs_backup: Option<Arc<GemObject>>,
-    /// A foreign dma-buf's mapped DMA addresses, one per 4 KiB page, once
-    /// its attachment is mapped (`xe_bo_move` of a `ttm_bo_type_sg` BO). The
+    ccs_backup: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
+    /// A foreign dma-buf's CPU backing addresses, one per 4 KiB page, once
+    /// its attachment is validated (`xe_bo_move` of a `ttm_bo_type_sg` BO). The
     /// exporter owns the memory; nothing here is freed.
-    foreign: Vec<u64>,
+    foreign: narf_lib::tcb_arena::TcbVec<u64>,
     /// The attachment's move count `foreign` was mapped at: a later move
     /// notification makes the pages stale until the import maps again.
     foreign_generation: u64,
@@ -63,8 +63,8 @@ struct GemBacking {
 /// and, on Alchemist, its Flat-CCS metadata.
 #[derive(Clone, Debug)]
 struct SuspendBackup {
-    data: Arc<GemObject>,
-    ccs: Option<Arc<GemObject>>,
+    data: narf_lib::tcb_arena::TcbArc<GemObject>,
+    ccs: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
 }
 
 pub struct GemPages<'a> {
@@ -136,12 +136,14 @@ pub struct GemObject {
     preferred_vram: AtomicBool,
     migrating: Mutex<()>,
     private_staging: bool,
+    /// Requester mapping owners hold placement stable through invalidation.
+    dma_pins: core::sync::atomic::AtomicU32,
     /// Opted-in pending allocation quota follows the actual BO/job graph,
     /// independently of the ioctl waiter and without a back-reference cycle.
     pending_quota: IrqSafeSpinLock<Option<PendingCharge>>,
     /// USERPTR: retained caller pages instead of owned frames. Such objects
     /// have no handle, mmap offset, CPU copy path or PRIME export.
-    pins: Vec<narf_memory::address_space::UserPagePin>,
+    pins: narf_lib::tcb_arena::TcbVec<narf_memory::address_space::UserPagePin>,
     /// 1 private/uninitialized, 2 clear prepared/completed, 3 CPU clear in
     /// progress, 4 published. Zero is ordinary storage. No public handle,
     /// mmap or user VM reaches states 1..3.
@@ -212,7 +214,10 @@ pub(crate) enum Placement<'a> {
     SystemWc,
     /// Zeroed VRAM, tried first; `true` permits write-back system memory when
     /// VRAM is exhausted.
-    Vram(&'a Arc<crate::intel_gpu_vram::Vram>, bool),
+    Vram(
+        &'a narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
+        bool,
+    ),
 }
 
 /// Linux `__access_ok` for `i915_gem_userptr_ioctl`: the range end must
@@ -251,6 +256,18 @@ fn charge(size: u64) -> Result<(), FsError> {
         .map_err(|_| FsError::OutOfMemory)
 }
 
+/// A requester mapping pins both an import and its exporter. Keeping an Arc
+/// alone does not prevent an in-place placement move from freeing old pages.
+#[derive(Debug)]
+struct DmaPlacementPin(Vec<narf_lib::tcb_arena::TcbArc<GemObject>>);
+impl Drop for DmaPlacementPin {
+    fn drop(&mut self) {
+        for object in &self.0 {
+            object.dma_pins.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 impl GemObject {
     fn storage_of(vram: &crate::intel_gpu_vram::VramAllocation) -> u8 {
         if vram.cpu_address().is_none() {
@@ -271,7 +288,7 @@ impl GemObject {
             return Err(err);
         }
         for _ in 0..size / PAGE {
-            let frame = match alloc_frame() {
+            let frame = match alloc_frame_above_min() {
                 Ok(frame) => frame,
                 Err(_) => {
                     for frame in frames.drain(..) {
@@ -293,10 +310,10 @@ impl GemObject {
         }
         Ok(Self {
             backing: IrqSafeSpinLock::new(GemBacking {
-                frames,
+                frames: frames.into_iter().collect(),
                 vram: None,
                 ccs_backup: None,
-                foreign: Vec::new(),
+                foreign: narf_lib::tcb_arena::TcbVec::new(),
                 foreign_generation: 0,
                 suspend_backup: None,
                 charged: true,
@@ -306,8 +323,9 @@ impl GemObject {
             preferred_vram: AtomicBool::new(false),
             migrating: Mutex::new(()),
             private_staging: false,
+            dma_pins: core::sync::atomic::AtomicU32::new(0),
             pending_quota: IrqSafeSpinLock::new(None),
-            pins: Vec::new(),
+            pins: narf_lib::tcb_arena::TcbVec::new(),
             ccs: AtomicU8::new(0),
             wc: None,
             scanout: AtomicBool::new(false),
@@ -331,13 +349,13 @@ impl GemObject {
         })
     }
 
-    pub(crate) fn private_system(size: u64) -> Result<Arc<Self>, FsError> {
+    pub(crate) fn private_system(size: u64) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         if size == 0 || size & 4095 != 0 {
             return Err(FsError::InvalidData);
         }
         let mut object = Self::allocate(size, 0)?;
         object.private_staging = true;
-        Ok(Arc::new(object))
+        Ok(narf_lib::tcb_arena::TcbArc::new(object))
     }
     pub(crate) fn private_staging(&self) -> bool {
         self.private_staging
@@ -570,6 +588,7 @@ impl GemObject {
             if backing.vram.is_some()
                 || !backing.foreign.is_empty()
                 || backing.frames.is_empty()
+                || self.dma_pins.load(Ordering::Acquire) != 0
                 || self.purgeable.load(Ordering::Acquire) != 1
             {
                 return 0;
@@ -597,9 +616,9 @@ impl GemObject {
 
     /// A VM-private USERPTR object over `pins`, charged like owned storage.
     pub(crate) fn from_user_pins(
-        pins: Vec<narf_memory::address_space::UserPagePin>,
+        pins: narf_lib::tcb_arena::TcbVec<narf_memory::address_space::UserPagePin>,
         vm: u64,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         let size = (pins.len() as u64)
             .checked_mul(PAGE)
             .filter(|size| *size != 0)
@@ -607,16 +626,16 @@ impl GemObject {
         let mut object = Self::allocate(0, 0)?;
         charge(size)?;
         object.size = size;
-        object.pins = pins;
+        object.pins = pins.into_iter().collect();
         object.vm_owner = Some(vm);
-        Ok(Arc::new(object))
+        Ok(narf_lib::tcb_arena::TcbArc::new(object))
     }
 
     /// An i915 USERPTR object over `pins`, charged like owned storage.
     pub(crate) fn from_userptr_pins(
-        pins: Vec<narf_memory::address_space::UserPagePin>,
+        pins: narf_lib::tcb_arena::TcbVec<narf_memory::address_space::UserPagePin>,
         read_only: bool,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         let size = (pins.len() as u64)
             .checked_mul(PAGE)
             .filter(|size| *size != 0)
@@ -624,10 +643,10 @@ impl GemObject {
         let mut object = Self::allocate(0, 0)?;
         charge(size)?;
         object.size = size;
-        object.pins = pins;
+        object.pins = pins.into_iter().collect();
         object.read_only = read_only;
         object.vm_owner = None;
-        Ok(Arc::new(object))
+        Ok(narf_lib::tcb_arena::TcbArc::new(object))
     }
 
     pub(crate) fn is_read_only(&self) -> bool {
@@ -660,7 +679,9 @@ impl GemObject {
             .as_ref()
             .is_some_and(|vram| vram.pool_is_ref(pool))
     }
-    pub(crate) fn vram_pool(&self) -> Option<Arc<crate::intel_gpu_vram::Vram>> {
+    pub(crate) fn vram_pool(
+        &self,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>> {
         self.backing
             .lock()
             .vram
@@ -715,13 +736,14 @@ impl GemObject {
     }
     /// The exporter object and card a re-export of this import names: Linux
     /// `drm_gem_prime_handle_to_dmabuf` returns `import_attach->dmabuf`.
-    pub(crate) fn prime_origin(&self) -> Option<(u32, Arc<GemObject>)> {
+    pub(crate) fn prime_origin(&self) -> Option<(u32, narf_lib::tcb_arena::TcbArc<GemObject>)> {
         self.import
             .as_ref()
             .map(|import| (import.card(), import.exporter_object().clone()))
     }
-    /// The mapped attachment's pages are installed (see `GemBacking::foreign`)
-    /// and no move notification has made them stale since.
+    /// Validated attachment backing is installed (see `GemBacking::foreign`)
+    /// and no move notification has made it stale since. A consuming requester
+    /// still needs its own DMA mapping.
     pub(crate) fn import_mapped(&self) -> bool {
         let backing = self.backing.lock();
         !backing.foreign.is_empty() && self.import_current(backing.foreign_generation)
@@ -731,9 +753,9 @@ impl GemObject {
             .as_ref()
             .is_some_and(|import| import.attachment().current(generation))
     }
-    /// Install an import's pages, mapped at the attachment's move count
-    /// `generation`; they must cover the object. A move notified since that
-    /// mapping refuses with `WouldBlock`: the caller maps again. Checked
+    /// Install an import's backing at the attachment's move count
+    /// `generation`; it must cover the object. A move notified since that
+    /// validation refuses with `WouldBlock`: the caller validates again. Checked
     /// under the backing lock that [`Self::pages`] reads under, so a
     /// notification either precedes the check or makes the installed pages
     /// stale.
@@ -751,7 +773,7 @@ impl GemObject {
                 return Err(FsError::WouldBlock);
             }
             backing.foreign_generation = generation;
-            core::mem::replace(&mut backing.foreign, pages)
+            core::mem::replace(&mut backing.foreign, pages.into_iter().collect())
         };
         drop(stale);
         Ok(())
@@ -776,7 +798,7 @@ impl GemObject {
     }
     /// Pinned by a dma-buf importer (`xe_bo_pin_external`).
     pub(crate) fn externally_pinned(&self) -> bool {
-        self.prime.lock().pins != 0
+        self.dma_pins.load(Ordering::Acquire) != 0 || self.prime.lock().pins != 0
     }
     /// The CPU (and PCI bus) address of a wholly CPU-visible VRAM object
     /// through the LMEM BAR; `None` for system memory or any nonvisible part
@@ -795,33 +817,32 @@ impl GemObject {
     /// eviction and migration until [`Self::unpin_external`]. A CPU-mapped
     /// object migrates only with `mapped_moves` ([`Self::evict_locked`]).
     pub(crate) async fn pin_external(
-        self: &Arc<Self>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
         backend: &dyn crate::intel_gpu_user::UserBackend,
         epoch: Option<u64>,
         mapped_moves: bool,
     ) -> Result<(), FsError> {
-        let _migrating = self.migrating.lock().await;
+        let _migrating = this.migrating.lock().await;
         let (allow_vram, pinned) = {
-            let prime = self.prime.lock();
+            let prime = this.prime.lock();
             (prime.host == 0, prime.pins != 0)
         };
-        let pinned = pinned || (self.scanout() && self.is_vram());
-        if pinned && self.is_vram() && !allow_vram {
+        let pinned = pinned || (this.scanout() && this.is_vram());
+        if pinned && this.is_vram() && !allow_vram {
             return Err(FsError::InvalidData);
         }
-        if !allow_vram && self.is_vram() {
+        if !allow_vram && this.is_vram() {
             // xe_bo_migrate: -EINVAL without a system placement.
-            if !self.can_migrate_to_system() {
+            if !this.can_migrate_to_system() {
                 return Err(FsError::InvalidData);
             }
             let epoch = epoch.ok_or(FsError::NoDevice)?;
             // TTM waits for the object's fences before the move; the NARF
             // eviction copy requires an idle object.
-            self.wait_idle(true, None).await?;
-            self.evict_locked(backend, epoch, false, mapped_moves)
-                .await?;
+            this.wait_idle(true, None).await?;
+            GemObject::evict_locked(this, backend, epoch, false, mapped_moves).await?;
         }
-        self.prime.lock().pins += 1;
+        this.prime.lock().pins += 1;
         Ok(())
     }
     /// `xe_bo_unpin_external`.
@@ -838,23 +859,22 @@ impl GemObject {
     /// moved (`xe_bo_is_pinned` skips the migration). The returned guard
     /// holds the placement while the caller builds its table. A CPU-mapped
     /// object migrates only with `mapped_moves`.
-    pub(crate) async fn validate_for_dma_buf(
-        self: &Arc<Self>,
+    pub(crate) async fn validate_for_dma_buf<'a>(
+        this: &'a narf_lib::tcb_arena::TcbArc<Self>,
         backend: &dyn crate::intel_gpu_user::UserBackend,
         epoch: Option<u64>,
         peer2peer: bool,
         mapped_moves: bool,
-    ) -> Result<narf_lib::mutex::MutexGuard<'_, ()>, FsError> {
-        let placement = self.migrating.lock().await;
-        let pinned = self.externally_pinned() || (self.scanout() && self.is_vram());
-        if !peer2peer && self.is_vram() && !pinned {
-            if !self.can_migrate_to_system() {
+    ) -> Result<narf_lib::mutex::MutexGuard<'a, ()>, FsError> {
+        let placement = this.migrating.lock().await;
+        let pinned = this.externally_pinned() || (this.scanout() && this.is_vram());
+        if !peer2peer && this.is_vram() && !pinned {
+            if !this.can_migrate_to_system() {
                 return Err(FsError::Unsupported);
             }
             let epoch = epoch.ok_or(FsError::NoDevice)?;
-            self.wait_idle(true, None).await?;
-            self.evict_locked(backend, epoch, false, mapped_moves)
-                .await?;
+            this.wait_idle(true, None).await?;
+            GemObject::evict_locked(this, backend, epoch, false, mapped_moves).await?;
         }
         Ok(placement)
     }
@@ -870,27 +890,26 @@ impl GemObject {
     /// mappings then follow it, [`Self::evict_mapped`]), else `Busy`. The
     /// object stays where it was on any error.
     pub(crate) async fn migrate_for_cpu_access(
-        self: &Arc<Self>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
         backend: &dyn crate::intel_gpu_user::UserBackend,
         epoch: Option<u64>,
         mapped_moves: bool,
     ) -> Result<bool, FsError> {
-        let _placement = self.migrating.lock().await;
-        if !self.is_vram() {
+        let _placement = this.migrating.lock().await;
+        if !this.is_vram() {
             return Ok(false);
         }
-        if self.externally_pinned() || self.scanout() {
+        if this.externally_pinned() || this.scanout() {
             return Err(FsError::Busy);
         }
-        if !self.can_migrate_to_system() {
+        if !this.can_migrate_to_system() {
             return Err(FsError::InvalidData);
         }
         let epoch = epoch.ok_or(FsError::NoDevice)?;
         // TTM waits for the object's fences before the move; the NARF
         // eviction copy requires an idle object.
-        self.wait_idle(true, None).await?;
-        self.evict_locked(backend, epoch, false, mapped_moves)
-            .await?;
+        this.wait_idle(true, None).await?;
+        GemObject::evict_locked(this, backend, epoch, false, mapped_moves).await?;
         Ok(true)
     }
     /// A suspend backup awaits [`Self::restore_pinned`]: until then the VRAM
@@ -917,16 +936,16 @@ impl GemObject {
     /// data). Busy work or a live CPU alias refuses: S3 loses the BAR
     /// contents a process would still see.
     pub(crate) async fn backup_pinned(
-        self: &Arc<Self>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
         backend: &dyn crate::intel_gpu_user::UserBackend,
         epoch: u64,
     ) -> Result<u64, FsError> {
-        let _migrating = self.migrating.lock().await;
-        if !self.is_vram() || !self.externally_pinned() {
+        let _migrating = this.migrating.lock().await;
+        if !this.is_vram() || !this.externally_pinned() {
             return Ok(0);
         }
         let (requires_ccs, bytes) = {
-            let backing = self.backing.lock();
+            let backing = this.backing.lock();
             let Some(vram) = &backing.vram else {
                 return Ok(0);
             };
@@ -935,21 +954,21 @@ impl GemObject {
             }
             (vram.requires_ccs_clear(), vram.size())
         };
-        if !self.idle(true) || cpu_mapping::has_active_aliases(self) {
+        if !this.idle(true) || cpu_mapping::has_active_aliases(this) {
             return Err(FsError::Busy);
         }
-        let data = GemObject::private_system(self.size)?;
+        let data = GemObject::private_system(this.size)?;
         let ccs = if requires_ccs {
-            let ccs_bytes = ((self.size / 256).div_ceil(PAGE) * PAGE).max(PAGE);
+            let ccs_bytes = ((this.size / 256).div_ceil(PAGE) * PAGE).max(PAGE);
             Some(GemObject::private_system(ccs_bytes)?)
         } else {
             None
         };
         let request = crate::intel_gpu_exec::copy::CopyRequest::for_migration(
-            self.clone(),
+            this.clone(),
             data.clone(),
             ccs.clone(),
-            self.size,
+            this.size,
         )?;
         let fence = backend.copy_objects(request, epoch).await?;
         if fence.wait().await.is_err() {
@@ -958,10 +977,10 @@ impl GemObject {
         {
             // As the eviction swap: no writer may have overtaken the copy.
             let _reservation = RESERVATIONS.lock();
-            if !self.idle(true) {
+            if !this.idle(true) {
                 return Err(FsError::Busy);
             }
-            self.backing.lock().suspend_backup = Some(SuspendBackup { data, ccs });
+            this.backing.lock().suspend_backup = Some(SuspendBackup { data, ccs });
         }
         Ok(bytes)
     }
@@ -969,26 +988,26 @@ impl GemObject {
     /// object's unchanged VRAM allocation (data and DG2 Flat-CCS), then drop
     /// it. Returns whether a backup was restored.
     pub(crate) async fn restore_pinned(
-        self: &Arc<Self>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
         backend: &dyn crate::intel_gpu_user::UserBackend,
         epoch: u64,
     ) -> Result<bool, FsError> {
-        let _migrating = self.migrating.lock().await;
-        let backup = { self.backing.lock().suspend_backup.clone() };
+        let _migrating = this.migrating.lock().await;
+        let backup = { this.backing.lock().suspend_backup.clone() };
         let Some(backup) = backup else {
             return Ok(false);
         };
         let request = crate::intel_gpu_exec::copy::CopyRequest::for_migration(
             backup.data.clone(),
-            self.clone(),
+            this.clone(),
             backup.ccs.clone(),
-            self.size,
+            this.size,
         )?;
         let fence = backend.copy_objects(request, epoch).await?;
         if fence.wait().await.is_err() {
             return Err(crate::intel_gpu_user::io_error());
         }
-        let restored = self.backing.lock().suspend_backup.take();
+        let restored = this.backing.lock().suspend_backup.take();
         drop(restored);
         Ok(true)
     }
@@ -1020,9 +1039,11 @@ impl GemObject {
 
     /// Retain a private Xe2-style object for bounded CPU initialization.
     /// DG2 must use the trusted GPU data/flat-CCS clear instead.
-    pub(crate) fn begin_cpu_vram_clear(self: &Arc<Self>) -> Result<CpuVramClear, FsError> {
-        if self.is_gpu_only()
-            || self
+    pub(crate) fn begin_cpu_vram_clear(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+    ) -> Result<CpuVramClear, FsError> {
+        if this.is_gpu_only()
+            || this
                 .backing
                 .lock()
                 .vram
@@ -1031,13 +1052,13 @@ impl GemObject {
         {
             return Err(FsError::Unsupported);
         }
-        self.ccs
+        this.ccs
             .compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| FsError::InvalidData)?;
         Ok(CpuVramClear {
-            object: self.clone(),
+            object: this.clone(),
             next: 0,
-            fence: Arc::new(crate::intel_gpu_fence::CompletionFence::new()),
+            fence: narf_lib::tcb_arena::TcbArc::new(crate::intel_gpu_fence::CompletionFence::new()),
         })
     }
 
@@ -1065,6 +1086,50 @@ impl GemObject {
             index: 0,
             stale,
         }
+    }
+
+    /// A private requester mapping of system/WC/USERPTR backing. The list
+    /// owns this object, so failed invalidation retains the backing and pins.
+    /// CPU readers continue using `pages`/the WC or USERPTR CPU view.
+    /// Identity-mode peer BAR imports retain their existing direct resource
+    /// addresses and masks; translated resource mapping remains unsupported.
+    pub(crate) fn map_system_for_device(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        dma: &narf_io::DmaDevice,
+    ) -> Result<Arc<narf_io::sg::PageList>, FsError> {
+        let (pages, pin) = {
+            // Placement commits also take RESERVATIONS and check dma_pins.
+            // Snapshot and pin before releasing it; map/invalidate outside it.
+            let _reservation = RESERVATIONS.lock();
+            if this.is_vram()
+                || (narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain
+                    && this
+                        .import
+                        .as_ref()
+                        .is_some_and(|import| import.exporter_object().is_vram()))
+            {
+                return Err(FsError::Unsupported);
+            }
+            let mut owners = alloc::vec![this.clone()];
+            if let Some(import) = &this.import {
+                owners.push(import.exporter_object().clone());
+            }
+            for object in &owners {
+                object.dma_pins.fetch_add(1, Ordering::AcqRel);
+            }
+            let pin = DmaPlacementPin(owners);
+            let pages: Vec<_> = this.pages().map(narf_memory::PhysAddr::new).collect();
+            (pages, pin)
+        };
+        if pages.len() as u64 * PAGE != this.size || pages.is_empty() {
+            return Err(FsError::WouldBlock);
+        }
+        let list =
+            narf_io::sg::PageList::new(pages, this.size as usize, narf_lib::id::DomainId::DRIVER_2)
+                .map_err(|_| FsError::InvalidData)?
+                .with_owner(alloc::boxed::Box::new(pin));
+        dma.map_pages(Arc::new(list))
+            .map_err(|_| FsError::OutOfMemory)
     }
 
     /// i915 render-class reader (upper bits) and writer (lower bits).
@@ -1179,8 +1244,12 @@ impl GemObject {
     }
 
     /// Relative mapping used by PRIME exports as well as GEM mmap offsets.
-    pub fn backing(self: &Arc<Self>, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
-        cpu_mapping::backing(self.clone(), offset, len)
+    pub fn backing(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        offset: u64,
+        len: usize,
+    ) -> Result<MmapBacking, FsError> {
+        cpu_mapping::backing(this.clone(), offset, len)
     }
 
     /// CPU physical frames, including BAR addresses for LMEM. GPU `pages()`
@@ -1420,28 +1489,30 @@ impl GemObject {
     }
 
     fn swap_to_system(
-        self: &Arc<Self>,
-        staging: &Arc<Self>,
-        ccs_backup: Option<Arc<GemObject>>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        staging: &narf_lib::tcb_arena::TcbArc<Self>,
+        ccs_backup: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
         allow_scanout: bool,
     ) -> Result<u64, FsError> {
         let released = {
             let _reservation = RESERVATIONS.lock();
-            let _cpu = self.cpu.lock();
-            let mut backing = self.backing.lock();
+            let _cpu = this.cpu.lock();
+            let mut backing = this.backing.lock();
             if backing.vram.is_none() {
                 return Ok(0);
             }
-            if !self.idle(true)
-                || (!allow_scanout && self.scanout())
-                || cpu_mapping::has_active_aliases(self)
+            if !this.idle(true)
+                || this.dma_pins.load(Ordering::Acquire) != 0
+                || staging.dma_pins.load(Ordering::Acquire) != 0
+                || (!allow_scanout && this.scanout())
+                || cpu_mapping::has_active_aliases(this)
             {
                 return Err(FsError::Busy);
             }
-            self.exchange_for_system(&mut backing, staging, ccs_backup)
+            this.exchange_for_system(&mut backing, staging, ccs_backup)
         };
         drop(released);
-        Ok(self.size)
+        Ok(this.size)
     }
 
     /// The placement swap of an eviction, under the caller's reservation,
@@ -1453,7 +1524,7 @@ impl GemObject {
         &self,
         backing: &mut GemBacking,
         staging: &GemObject,
-        ccs_backup: Option<Arc<GemObject>>,
+        ccs_backup: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
     ) -> Released {
         let mut staging_backing = staging.backing.lock();
         let new_frames = core::mem::take(&mut staging_backing.frames);
@@ -1485,9 +1556,12 @@ impl GemObject {
     /// suspend), work on the object, a pin or scanout, or any refusal of the
     /// relocation. `Ok(None)`: the CPU mapping went away meanwhile; the
     /// caller moves the object as an unmapped one.
-    fn evict_mapped(self: &Arc<Self>, allow_scanout: bool) -> Result<Option<u64>, FsError> {
+    fn evict_mapped(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        allow_scanout: bool,
+    ) -> Result<Option<u64>, FsError> {
         let pool = {
-            let backing = self.backing.lock();
+            let backing = this.backing.lock();
             let Some(vram) = &backing.vram else {
                 return Ok(Some(0));
             };
@@ -1499,25 +1573,25 @@ impl GemObject {
         let _bar = pool.cpu_access().ok_or(FsError::Busy)?;
         // Any reservation change after this sample refuses the commit: no
         // GPU job may write the VRAM while the CPU copies it.
-        let generation = self.dma_buf.resv.generation();
-        if !self.idle(true) || self.externally_pinned() || (!allow_scanout && self.scanout()) {
+        let generation = this.dma_buf.resv.generation();
+        if !this.idle(true) || this.externally_pinned() || (!allow_scanout && this.scanout()) {
             return Err(FsError::Busy);
         }
-        let staging = GemObject::private_system(self.size)?;
+        let staging = GemObject::private_system(this.size)?;
         let new: Vec<u64> = staging.pages().collect();
         // xe_bo_move_notify: dynamic importers drop their mappings first.
-        self.dma_buf.invalidate_mappings();
+        this.dma_buf.invalidate_mappings();
         let mut released = None;
-        let moved = cpu_mapping::relocate(self, &new, &mut || {
+        let moved = cpu_mapping::relocate(this, &new, &mut || {
             let _reservation = RESERVATIONS.lock();
-            if self.dma_buf.resv.generation() != generation
-                || self.externally_pinned()
-                || (!allow_scanout && self.scanout())
+            if this.dma_buf.resv.generation() != generation
+                || this.externally_pinned()
+                || (!allow_scanout && this.scanout())
             {
                 return Err(FsError::Busy);
             }
-            let _cpu = self.cpu.lock();
-            let mut backing = self.backing.lock();
+            let _cpu = this.cpu.lock();
+            let mut backing = this.backing.lock();
             let source = backing
                 .vram
                 .as_ref()
@@ -1543,26 +1617,25 @@ impl GemObject {
                     }
                 }
             }
-            released = Some(self.exchange_for_system(&mut backing, &staging, None));
+            released = Some(this.exchange_for_system(&mut backing, &staging, None));
             Ok(())
         })?;
         // The VRAM is released only once no CPU alias names it.
         drop(released);
-        Ok(moved.then_some(self.size))
+        Ok(moved.then_some(this.size))
     }
 
     /// Evict an idle VRAM object to newly allocated system frames using
     /// `backend.copy_objects`. On Alchemist (`DG2`), saves Flat-CCS metadata
     /// alongside the data so a subsequent migration back to VRAM restores it.
     pub(crate) async fn evict_to_system(
-        self: &Arc<Self>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
         backend: &dyn crate::intel_gpu_user::UserBackend,
         epoch: u64,
         allow_scanout: bool,
     ) -> Result<u64, FsError> {
-        let _migrating = self.migrating.lock().await;
-        self.evict_locked(backend, epoch, allow_scanout, false)
-            .await
+        let _migrating = this.migrating.lock().await;
+        GemObject::evict_locked(this, backend, epoch, allow_scanout, false).await
     }
 
     /// [`Self::evict_to_system`] under the caller's `migrating` guard. A
@@ -1570,79 +1643,82 @@ impl GemObject {
     /// mapping refuses the move (`Busy`) unless `mapped_moves`, which moves
     /// it with its mappings ([`Self::evict_mapped`]).
     async fn evict_locked(
-        self: &Arc<Self>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
         backend: &dyn crate::intel_gpu_user::UserBackend,
         epoch: u64,
         allow_scanout: bool,
         mapped_moves: bool,
     ) -> Result<u64, FsError> {
-        if !self.is_vram() {
+        if !this.is_vram() {
             return Ok(0);
         }
-        if self.vm_owner.is_some() || self.private_staging || self.is_userptr() || self.is_wc() {
+        if this.vm_owner.is_some() || this.private_staging || this.is_userptr() || this.is_wc() {
             return Err(FsError::Unsupported);
         }
         // A suspend backup not yet restored holds the data, not the VRAM.
-        if (!allow_scanout && self.scanout())
-            || self.externally_pinned()
-            || self.restore_pending()
-            || !self.idle(true)
+        if (!allow_scanout && this.scanout())
+            || this.externally_pinned()
+            || this.restore_pending()
+            || !this.idle(true)
         {
             return Err(FsError::Busy);
         }
-        match cpu_mapping::retire_object(self) {
+        match cpu_mapping::retire_object(this) {
             Err(FsError::Busy) if mapped_moves => {
-                if let Some(bytes) = self.evict_mapped(allow_scanout)? {
+                if let Some(bytes) = GemObject::evict_mapped(this, allow_scanout)? {
                     return Ok(bytes);
                 }
-                cpu_mapping::retire_object(self)?;
+                cpu_mapping::retire_object(this)?;
             }
             result => result?,
         }
         // xe_bo_move_notify: dynamic importers drop their mappings before
         // the move (dma_buf_invalidate_mappings). Their submitted work is in
         // the shared reservation, which the swap finds idle or refuses.
-        self.dma_buf.invalidate_mappings();
+        this.dma_buf.invalidate_mappings();
         let requires_ccs = {
-            let backing = self.backing.lock();
+            let backing = this.backing.lock();
             let Some(vram) = &backing.vram else {
                 return Ok(0);
             };
             vram.requires_ccs_clear()
         };
-        let staging = GemObject::private_system(self.size)?;
+        let staging = GemObject::private_system(this.size)?;
         let ccs_backup = if requires_ccs {
-            let ccs_bytes = ((self.size / 256).div_ceil(PAGE) * PAGE).max(PAGE);
+            let ccs_bytes = ((this.size / 256).div_ceil(PAGE) * PAGE).max(PAGE);
             Some(GemObject::private_system(ccs_bytes)?)
         } else {
             None
         };
         let request = crate::intel_gpu_exec::copy::CopyRequest::for_migration(
-            self.clone(),
+            this.clone(),
             staging.clone(),
             ccs_backup.clone(),
-            self.size,
+            this.size,
         )?;
         let fence = backend.copy_objects(request, epoch).await?;
         if fence.wait().await.is_err() {
             return Err(crate::intel_gpu_user::io_error());
         }
-        self.swap_to_system(&staging, ccs_backup, allow_scanout)
+        GemObject::swap_to_system(this, &staging, ccs_backup, allow_scanout)
     }
 
     fn swap_to_vram(
-        self: &Arc<Self>,
-        target: &Arc<Self>,
-        pool: &Arc<crate::intel_gpu_vram::Vram>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        target: &narf_lib::tcb_arena::TcbArc<Self>,
+        pool: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
     ) -> Result<(), FsError> {
         let (old_frames, old_ccs, uncharge) = {
             let _reservation = RESERVATIONS.lock();
-            let _cpu = self.cpu.lock();
-            let mut backing = self.backing.lock();
+            let _cpu = this.cpu.lock();
+            let mut backing = this.backing.lock();
             if backing.vram.is_some() {
                 return Ok(());
             }
-            if !self.idle(true) || cpu_mapping::has_active_aliases(self) {
+            if !this.idle(true)
+                || this.dma_pins.load(Ordering::Acquire) != 0
+                || cpu_mapping::has_active_aliases(this)
+            {
                 return Err(FsError::Busy);
             }
             let vram = target
@@ -1653,9 +1729,9 @@ impl GemObject {
                 .ok_or(FsError::InvalidData)?;
             let storage = Self::storage_of(&vram);
             backing.vram = Some(vram);
-            self.storage.store(storage, Ordering::Release);
-            self.vram_page_sz.store(pool.page_size(), Ordering::Release);
-            self.ccs.store(4, Ordering::Release);
+            this.storage.store(storage, Ordering::Release);
+            this.vram_page_sz.store(pool.page_size(), Ordering::Release);
+            this.ccs.store(4, Ordering::Release);
             let old_frames = core::mem::take(&mut backing.frames);
             let old_ccs = backing.ccs_backup.take();
             let uncharge = core::mem::replace(&mut backing.charged, false);
@@ -1666,52 +1742,52 @@ impl GemObject {
             free_frame(frame);
         }
         if uncharge {
-            LIVE_BYTES.fetch_sub(self.size, Ordering::AcqRel);
+            LIVE_BYTES.fetch_sub(this.size, Ordering::AcqRel);
         }
-        pool.track(self);
+        pool.track(this);
         Ok(())
     }
 
     /// Migrate a system-backed object (including an evicted VRAM object with
     /// retained Flat-CCS metadata) back into `pool`.
     pub(crate) async fn migrate_to_vram(
-        self: &Arc<Self>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
         backend: &dyn crate::intel_gpu_user::UserBackend,
-        pool: &Arc<crate::intel_gpu_vram::Vram>,
+        pool: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
         visible: bool,
         epoch: u64,
     ) -> Result<(), FsError> {
-        let _migrating = self.migrating.lock().await;
-        if self.is_vram() {
-            return if self.in_vram_pool(pool) {
+        let _migrating = this.migrating.lock().await;
+        if this.is_vram() {
+            return if this.in_vram_pool(pool) {
                 Ok(())
             } else {
                 Err(FsError::InvalidData)
             };
         }
-        if self.vm_owner.is_some()
-            || self.private_staging
-            || self.is_userptr()
-            || self.is_wc()
-            || self.is_imported()
+        if this.vm_owner.is_some()
+            || this.private_staging
+            || this.is_userptr()
+            || this.is_wc()
+            || this.is_imported()
         {
             return Err(FsError::Unsupported);
         }
-        if self.size == 0 || self.size % pool.page_size() != 0 {
+        if this.size == 0 || this.size % pool.page_size() != 0 {
             return Err(FsError::InvalidData);
         }
-        if self.externally_pinned() || !self.idle(true) {
+        if this.externally_pinned() || !this.idle(true) {
             return Err(FsError::Busy);
         }
-        cpu_mapping::retire_object(self)?;
+        cpu_mapping::retire_object(this)?;
         // xe_bo_move_notify, as for eviction.
-        self.dma_buf.invalidate_mappings();
-        let ccs_backup = self.backing.lock().ccs_backup.clone();
-        let allocation = pool.allocate_class(self.size, visible)?;
+        this.dma_buf.invalidate_mappings();
+        let ccs_backup = this.backing.lock().ccs_backup.clone();
+        let allocation = crate::intel_gpu_vram::Vram::allocate_class(pool, this.size, visible)?;
         let target_storage = Self::storage_of(&allocation);
         let mut target_obj = Self::allocate(0, 0)?;
         target_obj.private_staging = true;
-        target_obj.size = self.size;
+        target_obj.size = this.size;
         {
             let mut tb = target_obj.backing.lock();
             tb.charged = false;
@@ -1722,18 +1798,18 @@ impl GemObject {
             .vram_page_sz
             .store(pool.page_size(), Ordering::Release);
         target_obj.ccs.store(4, Ordering::Release);
-        let target = Arc::new(target_obj);
+        let target = narf_lib::tcb_arena::TcbArc::new(target_obj);
         let request = crate::intel_gpu_exec::copy::CopyRequest::for_migration(
-            self.clone(),
+            this.clone(),
             target.clone(),
             ccs_backup,
-            self.size,
+            this.size,
         )?;
         let fence = backend.copy_objects(request, epoch).await?;
         if fence.wait().await.is_err() {
             return Err(crate::intel_gpu_user::io_error());
         }
-        self.swap_to_vram(&target, pool)
+        GemObject::swap_to_vram(this, &target, pool)
     }
 }
 
@@ -1755,10 +1831,12 @@ pub(crate) use object_async::reserve_gpu_mixed;
 /// terminal fence on every leaf. Read-only jobs may overlap; writes are
 /// exclusive. The caller retains the residency graph until signalling it.
 pub(crate) fn reserve_gpu(
-    objects: &[(Arc<GemObject>, bool)],
-    completion: &Arc<crate::intel_gpu_fence::CompletionFence>,
+    objects: &[(narf_lib::tcb_arena::TcbArc<GemObject>, bool)],
+    completion: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
 ) -> Result<(), FsError> {
-    let prepared = DmaResvFence::new(completion.clone());
+    let prepared = DmaResvFence::new(crate::intel_gpu_fence::CompletionFence::as_drm_fence(
+        completion,
+    ));
     let snapshots: Vec<_> = objects
         .iter()
         .map(|(object, _)| object.dma_buf.resv.snapshot())
@@ -1800,10 +1878,12 @@ pub(crate) fn reserve_gpu(
 /// Xe GPU clients supply explicit ordering. Imported READ/WRITE fences do not
 /// create hidden GPU dependencies; every terminal fence still excludes CPU IO.
 pub(crate) fn reserve_gpu_explicit(
-    objects: &[(Arc<GemObject>, bool)],
-    completion: &Arc<crate::intel_gpu_fence::CompletionFence>,
+    objects: &[(narf_lib::tcb_arena::TcbArc<GemObject>, bool)],
+    completion: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
 ) {
-    let prepared = DmaResvFence::new(completion.clone());
+    let prepared = DmaResvFence::new(crate::intel_gpu_fence::CompletionFence::as_drm_fence(
+        completion,
+    ));
     let snapshots: Vec<_> = objects
         .iter()
         .map(|(object, _)| object.dma_buf.resv.snapshot())
@@ -1834,16 +1914,16 @@ pub(crate) fn reserve_gpu_explicit(
 /// What a placement swap gave up, released once no lock is held: the
 /// Flat-CCS backup, then the VRAM allocation, then the frames.
 struct Released {
-    ccs: Option<Arc<GemObject>>,
+    ccs: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
     vram: Option<crate::intel_gpu_vram::VramAllocation>,
-    frames: Vec<PhysFrame>,
+    frames: narf_lib::tcb_arena::TcbVec<PhysFrame>,
 }
 
 impl Drop for Released {
     fn drop(&mut self) {
         drop(self.ccs.take());
         drop(self.vram.take());
-        for frame in self.frames.drain(..) {
+        for frame in core::mem::take(&mut self.frames) {
             free_frame(frame);
         }
     }
@@ -1889,7 +1969,7 @@ impl Default for PendingBudget {
 }
 #[derive(Debug)]
 struct PendingCharge {
-    budget: Arc<PendingBudget>,
+    budget: narf_lib::tcb_arena::TcbArc<PendingBudget>,
     size: u64,
     active: bool,
 }
@@ -1910,14 +1990,14 @@ impl Drop for PendingCharge {
 struct Handles {
     next: u32,
     bytes: u64,
-    objects: BTreeMap<u32, Arc<GemObject>>,
-    reserved: BTreeMap<u32, u64>,
+    objects: crate::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>,
+    reserved: crate::tcb_map::TcbMap<u32, u64>,
 }
 
 #[derive(Debug)]
 pub struct GemState {
     handles: IrqSafeSpinLock<Handles>,
-    pending_budget: IrqSafeSpinLock<Option<Arc<PendingBudget>>>,
+    pending_budget: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<PendingBudget>>>,
 }
 
 impl Default for GemState {
@@ -1933,8 +2013,8 @@ impl GemState {
             handles: IrqSafeSpinLock::new(Handles {
                 next: HANDLE_BASE,
                 bytes: 0,
-                objects: BTreeMap::new(),
-                reserved: BTreeMap::new(),
+                objects: crate::tcb_map::TcbMap::new(),
+                reserved: crate::tcb_map::TcbMap::new(),
             }),
         }
     }
@@ -1956,7 +2036,7 @@ impl GemState {
     }
     fn charge_pending(&self, size: u64) -> Result<PendingCharge, FsError> {
         // Allocate prospective metadata before taking any IRQ-safe guard.
-        let prospective = Arc::new(PendingBudget::default());
+        let prospective = narf_lib::tcb_arena::TcbArc::new(PendingBudget::default());
         let handles = self.handles.lock();
         let budget = {
             let mut slot = self.pending_budget.lock();
@@ -2070,11 +2150,13 @@ impl GemState {
             })
             .map_err(|_| FsError::OutOfMemory)?;
         let local = match placement {
-            Placement::Vram(vram, fallback) => match vram.allocate(size) {
-                Ok(allocation) => Some(allocation),
-                Err(FsError::OutOfMemory) if fallback => None,
-                Err(error) => return Err(error),
-            },
+            Placement::Vram(vram, fallback) => {
+                match crate::intel_gpu_vram::Vram::allocate(vram, size) {
+                    Ok(allocation) => Some(allocation),
+                    Err(FsError::OutOfMemory) if fallback => None,
+                    Err(error) => return Err(error),
+                }
+            }
             Placement::System | Placement::SystemWc => None,
         };
         let mut track_pool = None;
@@ -2102,7 +2184,7 @@ impl GemState {
         if let Some(p) = pat {
             object.pat_index = Some(p);
         }
-        let object = Arc::new(object);
+        let object = narf_lib::tcb_arena::TcbArc::new(object);
         let handle = handles.next;
         report(handle, size)?;
         let tracked = object.clone();
@@ -2204,7 +2286,7 @@ impl GemState {
         }
         let pins = settled.ok_or(FsError::Busy)?;
 
-        let object = GemObject::from_userptr_pins(pins, read_only)?;
+        let object = GemObject::from_userptr_pins(pins.into(), read_only)?;
         let mut handles = self.handles.lock();
         if !self.capacity(&handles, user_size) {
             return Err(FsError::OutOfMemory);
@@ -2224,7 +2306,7 @@ impl GemState {
         &self,
         size: u64,
         owner: Option<u64>,
-        pool: &Arc<crate::intel_gpu_vram::Vram>,
+        pool: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
     ) -> Result<PendingVram, FsError> {
         self.prepare_vram_class(size, owner, pool, true)
     }
@@ -2232,7 +2314,7 @@ impl GemState {
         &self,
         size: u64,
         owner: Option<u64>,
-        pool: &Arc<crate::intel_gpu_vram::Vram>,
+        pool: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
         visible: bool,
     ) -> Result<PendingVram, FsError> {
         let size = size
@@ -2260,7 +2342,7 @@ impl GemState {
         } else {
             None
         };
-        let allocation = pool.allocate_class(size, visible)?;
+        let allocation = crate::intel_gpu_vram::Vram::allocate_class(pool, size, visible)?;
         let storage = GemObject::storage_of(&allocation);
         let mut object = GemObject::allocate(0, offset)?;
         *object.pending_quota.lock() = quota;
@@ -2278,7 +2360,7 @@ impl GemState {
         object.vm_owner = owner;
         object.ccs.store(1, Ordering::Release);
         Ok(PendingVram {
-            object: Arc::new(object),
+            object: narf_lib::tcb_arena::TcbArc::new(object),
         })
     }
 
@@ -2304,7 +2386,7 @@ impl GemState {
                     .pending_budget
                     .lock()
                     .as_ref()
-                    .is_none_or(|b| !Arc::ptr_eq(b, &quota.budget))
+                    .is_none_or(|b| !narf_lib::tcb_arena::TcbArc::ptr_eq(b, &quota.budget))
             {
                 return Err(FsError::InvalidData);
             }
@@ -2352,7 +2434,7 @@ impl GemState {
         Ok(handle)
     }
 
-    pub fn object(&self, handle: u32) -> Result<Arc<GemObject>, FsError> {
+    pub fn object(&self, handle: u32) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
         self.handles
             .lock()
             .objects
@@ -2366,7 +2448,10 @@ impl GemState {
     /// (`crate::intel_gpu_prime`). A same-card import shares the object.
     // LINUX-GAP: xe_gem_prime_export first validates the object into its
     // preferred placement; NARF leaves an evicted object where it is.
-    pub(crate) fn export_object(&self, handle: u32) -> Result<Arc<GemObject>, FsError> {
+    pub(crate) fn export_object(
+        &self,
+        handle: u32,
+    ) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
         let object = self.object(handle)?;
         if object.vm_owner.is_some() || object.is_userptr() {
             return Err(FsError::InvalidData);
@@ -2377,16 +2462,18 @@ impl GemState {
 
     /// The handle this open already holds for an import of `exporter`
     /// (`drm_prime_lookup_buf_handle` on a reimport of the same dma-buf).
-    pub(crate) fn imported_handle(&self, exporter: &Arc<GemObject>) -> Option<u32> {
+    pub(crate) fn imported_handle(
+        &self,
+        exporter: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    ) -> Option<u32> {
         self.handles
             .lock()
             .objects
             .iter()
             .find(|(_, object)| {
-                object
-                    .import
-                    .as_ref()
-                    .is_some_and(|import| Arc::ptr_eq(import.exporter_object(), exporter))
+                object.import.as_ref().is_some_and(|import| {
+                    narf_lib::tcb_arena::TcbArc::ptr_eq(import.exporter_object(), exporter)
+                })
             })
             .map(|(handle, _)| *handle)
     }
@@ -2416,16 +2503,15 @@ impl GemState {
         object.dma_buf = exporter.dma_buf.clone();
         object.no_compression.store(true, Ordering::Release);
         object.import = Some(import);
-        let object = Arc::new(object);
+        let object = narf_lib::tcb_arena::TcbArc::new(object);
         let mut handles = self.handles.lock();
         let existing = handles
             .objects
             .iter()
             .find(|(_, entry)| {
-                entry
-                    .import
-                    .as_ref()
-                    .is_some_and(|import| Arc::ptr_eq(import.exporter_object(), &exporter))
+                entry.import.as_ref().is_some_and(|import| {
+                    narf_lib::tcb_arena::TcbArc::ptr_eq(import.exporter_object(), &exporter)
+                })
             })
             .map(|(handle, _)| *handle);
         let next = handles.next.checked_add(1);
@@ -2449,7 +2535,7 @@ impl GemState {
 
     /// Same-card PRIME import. Reimporting the same object on an open returns
     /// its existing handle. The object retains its own allocation/accounting.
-    pub fn import(&self, object: &Arc<GemObject>) -> Result<u32, FsError> {
+    pub fn import(&self, object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Result<u32, FsError> {
         if object.private_staging {
             return Err(FsError::Unsupported);
         }
@@ -2457,7 +2543,7 @@ impl GemState {
         if let Some((handle, _)) = handles
             .objects
             .iter()
-            .find(|(_, entry)| Arc::ptr_eq(entry, object))
+            .find(|(_, entry)| narf_lib::tcb_arena::TcbArc::ptr_eq(entry, object))
         {
             return Ok(*handle);
         }
@@ -2480,7 +2566,7 @@ impl GemState {
     fn shrink_purgeable_locked(handles: &mut Handles) -> u64 {
         let mut reclaimed = 0;
         for object in handles.objects.values() {
-            if Arc::strong_count(object) != 1 {
+            if narf_lib::tcb_arena::TcbArc::strong_count(object) != 1 {
                 continue;
             }
             let freed = object.shrink_purgeable();
@@ -2525,7 +2611,7 @@ impl GemState {
         &self,
         offset: u64,
         len: usize,
-    ) -> Result<(Arc<GemObject>, u64), FsError> {
+    ) -> Result<(narf_lib::tcb_arena::TcbArc<GemObject>, u64), FsError> {
         if len == 0 || offset % PAGE != 0 {
             return Err(FsError::InvalidData);
         }
@@ -2558,20 +2644,20 @@ impl GemState {
 
     pub fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
         let (object, within) = self.mapping_object(offset, len)?;
-        object.backing(within, len)
+        GemObject::backing(&object, within, len)
     }
 }
 
 pub(crate) struct PendingVram {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
 }
 
 /// Sequential initialization token. Its object remains private and retains
 /// the VRAM reservation throughout every CPU write and cancellation point.
 pub(crate) struct CpuVramClear {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     next: u64,
-    fence: Arc<crate::intel_gpu_fence::CompletionFence>,
+    fence: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
 }
 impl CpuVramClear {
     /// Initialize and drain at most 64 KiB. Only the final completed chunk
@@ -2583,7 +2669,7 @@ impl CpuVramClear {
     /// before this call. That proof remains valid throughout these writes.
     pub(crate) unsafe fn clear_next(
         &mut self,
-    ) -> Option<Arc<crate::intel_gpu_fence::CompletionFence>> {
+    ) -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>> {
         if self.next == self.object.size {
             return Some(self.fence.clone());
         }
@@ -2626,7 +2712,7 @@ pub(crate) struct VramPublication<'a> {
     gem: &'a GemState,
     pub(crate) handle: u32,
     size: u64,
-    object: Option<Arc<GemObject>>,
+    object: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
     settled: Option<PendingCharge>,
 }
 impl VramPublication<'_> {
@@ -2684,7 +2770,7 @@ impl Drop for VramPublication<'_> {
 }
 
 impl PendingVram {
-    pub(crate) fn object(&self) -> Arc<GemObject> {
+    pub(crate) fn object(&self) -> narf_lib::tcb_arena::TcbArc<GemObject> {
         self.object.clone()
     }
 }
@@ -2704,9 +2790,9 @@ mod tests {
         let b = gem
             .object(gem.create(PAGE, |_, _| Ok(())).unwrap())
             .unwrap();
-        let reader = Arc::new(CompletionFence::new());
-        let reader2 = Arc::new(CompletionFence::new());
-        let writer = Arc::new(CompletionFence::new());
+        let reader = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
+        let reader2 = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
+        let writer = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         reserve_gpu(&[(a.clone(), false)], &reader).unwrap();
         reserve_gpu(&[(a.clone(), false)], &reader2).unwrap();
         assert_eq!(a.busy(), 0x10000);
@@ -2851,7 +2937,7 @@ mod tests {
         let mapping = gem.mmap_backing(offset, 2 * PAGE as usize).unwrap();
         assert_eq!(mapping.frames, [0, 0]);
         // The mapping holds the object, as a VMA does, after its handle.
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         drop(object);
         gem.close(handle).unwrap();
         assert!(weak.upgrade().is_some());

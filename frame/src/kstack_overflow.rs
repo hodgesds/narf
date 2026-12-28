@@ -35,8 +35,14 @@ fn text_range() -> (u64, u64) {
     )
 }
 
-/// Executor stack size for an AP: the 64 KiB its boot stack had.
+/// Executor stack size for an AP: what the boot CPU's executor has
+/// (`stack_top` in `boot.S`), as a kernel task without a stack of its own is
+/// polled on the executor's and may run on any CPU.
+#[cfg(target_arch = "x86_64")]
 const AP_EXECUTOR_STACK_BYTES: usize = 64 * 1024;
+/// As above.
+#[cfg(target_arch = "aarch64")]
+const AP_EXECUTOR_STACK_BYTES: usize = 128 * 1024;
 
 /// Enter this AP's scheduler loop on a guarded `KernelStack` instead of the
 /// direct-mapped boot block the trampoline handed it (Linux runs each CPU's

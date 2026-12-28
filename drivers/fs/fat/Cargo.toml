@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["builtin"]
-builtin = ["dep:narf-lib", "dep:narf-arch", "dep:narf-drivers", "dep:narf-driver-runtime", "dep:narf-capabilities", "dep:narf-memory", "dep:narf-block", "dep:narf-filesystem", "dep:narf-io", "dep:narf-time", "dep:narf-init", "dep:narf-scheduler", "dep:narf-console", "dep:narf-boot", "dep:narf-kernel-test"]
+builtin = ["dep:narf-lib", "dep:narf-rcu", "dep:narf-arch", "dep:narf-drivers", "dep:narf-driver-runtime", "dep:narf-capabilities", "dep:narf-memory", "dep:narf-block", "dep:narf-filesystem", "dep:narf-io", "dep:narf-time", "dep:narf-init", "dep:narf-scheduler", "dep:narf-console", "dep:narf-boot", "dep:narf-kernel-test"]
 # Loadable `vfat.ko` (read-only intermediate): no kernel crates;
 # registers through the `narf_fs_*` KSYMTAB exports (#3978).
 module = []
@@ -23,6 +23,7 @@ module-only = []
 [dependencies]
 narf-driver-macros = { path = "../../../driver-macros" }
 narf-lib          = { optional = true, path = "../../../lib" }
+narf-rcu          = { optional = true, path = "../../../rcu" }
 narf-arch         = { optional = true, path = "../../../arch" }
 narf-drivers      = { optional = true, path = "../../" }
 narf-driver-runtime = { optional = true, path = "../../runtime" }

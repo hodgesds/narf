@@ -37,6 +37,16 @@ alone does not establish which codec or amplifier a laptop contains.
 
 ## 3. Public interface
 
+Every native PCI controller attaches its requester DMA domain before bus
+mastering. HDA CORB/RIRB and PCM rings, ACP PDM/SoundWire sample buffers,
+and AC'97/Ensoniq cyclic rings retain that controller's `DmaDevice`.
+HDA intersects GCAP.64OK and preset limits when selecting its DMA mask.
+`native_pcm::Ring::{new_for, allocate_for}` take `&DmaDevice`, `HwParams`
+and a mask; legacy constructors supply an unscoped test/identity context
+and remain refused under translated DMA. `cyclic::Engine::dma` and
+SoundWire `DmaRegs::dma` return the controller context for ring allocation.
+The SoundWire factory takes a `DmaDevice` shared by its stream engines.
+
 ### 3.1 Kernel PCM API
 
 `AudioWriter::open(Cap<AudioStreamCap, Write>, AudioFormat)` selects an active
@@ -48,6 +58,12 @@ and stops the native output stream. Its result is frames in this submission,
 not a cumulative position. HDA accepts submissions longer than its cyclic
 buffer. Native HDA `submit_shmem` returns UnsupportedFormat until pinned
 shared-memory lifetime management is implemented.
+Virtio `submit_shmem` retains a `shmem::Pinned` owner and submits a private
+requester-mapped page view through `snd_pci::play_buffer_pages`; the physical
+shmem address is never published directly under translated DMA. The view
+survives terminal completion or confirmed reset, and failed invalidation
+retains the pin. ALSA mmap exports CPU physical frames from staging storage,
+independent of device IOVAs.
 
 `AudioReader::open(Cap<AudioStreamCap, Read>)` explicitly starts capture,
 preferring ACP PDM over HDA analog input. `format()` reports the selected
@@ -360,6 +376,44 @@ console note naming the platform, the Linux selection and the
 firmware path a DSP body would load. Binding the links is #869,
 not a gap in the bus layer, which is controller-agnostic.
 
+**AC'97 and AudioPCI.** The PCI sound cards from before HD Audio, which
+virtual machines still offer, are ports of Linux v6.8. Each registers one
+card with Linux's driver name, PCM device numbers, control names and
+`/proc/asound/cardN` files.
+
+- `narf-drivers-audio-ac97` is the codec side for any AC'97 controller:
+  `Codec::bring_up` over a controller's `BusOps`, the slot allocation of
+  `ac97_pcm.c` (`Bus::{assign, open_stream, close_stream}`), the generic and
+  the chip-specific controls, board tuning, `codec97#0/` proc files, and
+  `CardBus`, which answers the mixer half of `PcmDevice`.
+- `narf-drivers-audio-intel8x0` drives Intel's ICH to ICH7 and 440MX, and the
+  AC'97 functions of AMD, SiS, nVidia (nForce) and ALi. Playback has two to
+  eight channels, 20-bit samples on the ICH4 and later, and 88.2/96 kHz in
+  stereo where codec and controller can; further streams are the microphone
+  and second converters and the digital output. A board without a known clock
+  has it measured at probe, except under a hypervisor.
+- `narf-drivers-audio-ens137x` drives the Ensoniq AudioPCI: ES1370 with its
+  AK4531 mixer, and ES1371, ES1373, CT5880 and EV1938 with an AC'97 codec and
+  a sample rate converter for each channel. PCM 0 is the front DAC and the
+  ADC, PCM 1 the other DAC. On the ES1370 the ADC and DAC2 have one clock:
+  while one of them has a rate, HW_REFINE offers the other nothing else.
+  (Linux plays the second at the first one's rate.)
+
+Both sit on `narf_drivers_audio_core::cyclic`: a driver implements `Engine`
+(limits, converter set-up, DMA start and stop, position) for its streams, and
+`cyclic::open` hands out leases that keep the buffer and count frames. A lap
+that nobody looked at is an xrun. The interrupt line is INTx
+(`narf_power::pci_intx`); without one, the service timer moves the streams.
+Across a system sleep a paused stream keeps its place: resume restores
+the controller, the codecs' registers and the DMA pointers. When a driver is
+detached (`pci_card::Cards::remove`), the card leaves the sound core, its DMA
+stops and its interrupt handler goes; a program that still has a stream or the
+mixer open gets errors, and none of its calls reaches the hardware. What waits
+on a codec is under a `DeviceLock`, with interrupts on. Port BARs are reached on
+x86_64 only: on aarch64 the AudioPCI does not bind, and of the intel8x0
+controllers only Intel's from the ICH4 on do. MIDI and joystick ports are not
+covered. Both are built in only.
+
 ### 3.3 Registration and service
 
 The registered `PcmDevice::capabilities` supplies ALSA negotiation constraints.
@@ -380,7 +434,7 @@ builds) and `narf-drivers-audio-acp` (ACP PDM + SoundWire). Both share
 `native_pcm::Ring`, `native_firmware` ACPI queries), which is always
 built-in. Either driver also builds as a registration-only loadable `.ko`
 (`cargo narf build build-module --package <crate> --no-default-features
---features module`, `target_domain=scratch`) whose probe returns
+--features module`, `target_domain=input`) whose probe returns
 `-ENOSYS` until the device datapath ABI covers a PCM device.
 
 Subsystem initcalls register PCI probes; late init publishes native cards
@@ -433,7 +487,11 @@ busy every 1.5 s and so keeps it up, as Linux jackpoll does. System suspend
 PM) parks the controller whatever runtime PM holds: every stream's DMA stops
 and the stream must be prepared again (HDA has no PCM resume), codecs not
 already suspended go to D3, WAKEEN stays unarmed; only a stream that will not
-stop fails it. Park and wake
+stop fails it. From then to the system resume no runtime wake (a codec wake, a
+command) takes the controller out of its park, as runtime PM is disabled for a
+suspended device in Linux; the resume sets every controller up again, whatever
+state it seems to be in, since the sleep may have cut the power. One that fails
+is logged and reported, and the others still resume (`dpm_resume`). Park and wake
 serialise on a PM lock, the park runs
 under the command lease and sets `suspended` before the reset, and the
 wake restarts the link and command I/O under the lease before the codecs
@@ -515,6 +573,10 @@ polling. Physical Phoenix is an x86_64 target.
 
 Consumes bus, capabilities, IO/DMA, scheduler, time, interrupts, ACPI/AML and
 drivers/sound. Supplies kernel clients and the sound file bridge.
+
+Ported from Linux v6.8:
+- sound/pci/ac97/{ac97_codec,ac97_patch,ac97_pcm,ac97_proc}.c;
+- sound/pci/intel8x0.c, sound/pci/ens1370.c and sound/pci/ak4531_codec.c.
 
 Implementation checked against local /usr/src/linux:
 - sound/hda/controllers/intel.c (AMD IDs and snooping);

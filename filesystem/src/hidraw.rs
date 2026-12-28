@@ -52,12 +52,12 @@
 //!   HID drivers to the bus.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_input::hid_device::{
     self, Change, HidDevice, HidIoError, ReportType, HID_MAX_BUFFER_SIZE, HID_MAX_DESCRIPTOR_SIZE,
@@ -195,7 +195,7 @@ struct NodeMeta {
     uid: u32,
     gid: u32,
     perms: u16,
-    access_acl: Option<Vec<u8>>,
+    access_acl: Option<narf_lib::tcb_arena::TcbVec<u8>>,
 }
 
 impl NodeMeta {
@@ -211,7 +211,7 @@ impl NodeMeta {
 
 /// One open of a hidraw node (`struct hidraw_list`).
 struct HidrawList {
-    reports: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    reports: IrqSafeSpinLock<narf_lib::tcb_arena::TcbDeque<narf_lib::tcb_arena::TcbVec<u8>>>,
     revoked: AtomicBool,
     /// Level: `POLLOUT | POLLWRNORM` always ("hidraw is always
     /// writable"), `POLLIN | POLLRDNORM` while a report is queued,
@@ -224,7 +224,7 @@ struct HidrawList {
 impl HidrawList {
     fn new() -> Self {
         Self {
-            reports: IrqSafeSpinLock::new(VecDeque::new()),
+            reports: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbDeque::new()),
             revoked: AtomicBool::new(false),
             readiness: Readiness::new(POLL_OUT | POLL_WRNORM),
         }
@@ -245,7 +245,7 @@ impl HidrawList {
         if q.len() >= HIDRAW_BUFFER_SIZE - 1 {
             return Ok(());
         }
-        q.push_back(copy);
+        q.push_back(copy.into_iter().collect());
         // Linux wakes the wait queue on every report, so an
         // edge-triggered epoll sees each one, not only the first.
         self.readiness
@@ -255,7 +255,7 @@ impl HidrawList {
 
     fn pop(&self) -> Option<Vec<u8>> {
         let mut q = self.reports.lock();
-        let r = q.pop_front();
+        let r = q.pop_front().map(|r| r.as_slice().to_vec());
         if q.is_empty() {
             self.readiness.set(0, POLL_IN | POLL_RDNORM);
         }
@@ -268,7 +268,7 @@ struct NodeState {
     exist: bool,
     /// `hidraw->open`.
     open: u32,
-    lists: Vec<Arc<HidrawList>>,
+    lists: narf_lib::tcb_arena::TcbVec<Arc<HidrawList>>,
 }
 
 /// One hidraw minor (`struct hidraw`).
@@ -452,6 +452,7 @@ impl core::fmt::Debug for HidrawFile {
 
 impl Drop for HidrawFile {
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         if let Some(list) = self.list.take() {
             self.node.release(&list);
         }
@@ -653,46 +654,58 @@ impl FileOps for HidrawFile {
     /// is `-EIO` once the device is gone, else would-block (`-EAGAIN` for
     /// O_NONBLOCK; a blocking read parks on the ring's readiness).
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let r = (|| {
-            let list = self.list()?;
-            if list.is_revoked() {
-                return Err(FsError::NoDevice);
-            }
-            loop {
-                let Some(report) = list.pop() else {
-                    return Err(if self.node.exist() {
-                        FsError::WouldBlock
-                    } else {
-                        FsError::Io(narf_block::BlockError::IOError)
-                    });
-                };
-                let len = report.len().min(buf.len());
-                // `while (ret == 0)`: a zero-length copy consumes the
-                // report and takes the next.
-                if len != 0 {
-                    buf[..len].copy_from_slice(&report[..len]);
-                    return Ok(len);
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let r = (|| {
+                let list = self.list()?;
+                if list.is_revoked() {
+                    return Err(FsError::NoDevice);
                 }
-            }
-        })();
-        Box::pin(async move { r })
+                loop {
+                    let Some(report) = list.pop() else {
+                        return Err(if self.node.exist() {
+                            FsError::WouldBlock
+                        } else {
+                            FsError::Io(narf_block::BlockError::IOError)
+                        });
+                    };
+                    let len = report.len().min(buf.len());
+                    // `while (ret == 0)`: a zero-length copy consumes the
+                    // report and takes the next.
+                    if len != 0 {
+                        buf[..len].copy_from_slice(&report[..len]);
+                        return Ok(len);
+                    }
+                }
+            })();
+            Box::pin(async move { r })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// `hidraw_write`: an output report (`hidraw_send_report(...,
     /// HID_OUTPUT_REPORT)`), report ID first.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let list = self.list()?;
-            if list.is_revoked() {
-                return Err(FsError::NoDevice);
-            }
-            self.node.check_transfer(buf.len())?;
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(buf.len())
-                .map_err(|_| FsError::OutOfMemory)?;
-            copy.extend_from_slice(buf);
-            self.node.send(copy, ReportType::Output).await
-        })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            Box::pin(async move {
+                let list = self.list()?;
+                if list.is_revoked() {
+                    return Err(FsError::NoDevice);
+                }
+                self.node.check_transfer(buf.len())?;
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(buf.len())
+                    .map_err(|_| FsError::OutOfMemory)?;
+                copy.extend_from_slice(buf);
+                self.node.send(copy, ReportType::Output).await
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
     }
 
     fn ioctl_user<'a>(
@@ -705,6 +718,7 @@ impl FileOps for HidrawFile {
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -717,76 +731,104 @@ impl FileOps for HidrawFile {
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.node.rdev()
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         crate::devfs::char_device_inode(self.node.rdev())
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let meta = self.node.meta.lock();
         (meta.uid, meta.gid)
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        {
-            let mut meta = self.node.meta.lock();
-            meta.uid = uid;
-            meta.gid = gid;
-        }
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            {
+                let mut meta = self.node.meta.lock();
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        self.node.meta.lock().perms = perms & 0o7777;
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            self.node.meta.lock().perms = perms & 0o7777;
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// A missing ACL is ENODATA (`NotFound`), not "no xattr support":
     /// libacl synthesises a base ACL from the mode on ENODATA but gives
     /// up on EOPNOTSUPP.
     fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
-        let r = if name == ACL_XATTR {
-            self.node
-                .meta
-                .lock()
-                .access_acl
-                .clone()
-                .ok_or(FsError::NotFound)
-        } else {
-            Err(FsError::NotFound)
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let r = if name == ACL_XATTR {
+                self.node
+                    .meta
+                    .lock()
+                    .access_acl
+                    .as_ref()
+                    .map(|acl| acl.as_slice().to_vec())
+                    .ok_or(FsError::NotFound)
+            } else {
+                Err(FsError::NotFound)
+            };
+            Box::pin(async move { r })
         };
-        Box::pin(async move { r })
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], _flags: u32) -> FsFuture<'a, ()> {
-        let r = if name == ACL_XATTR {
-            self.node.meta.lock().access_acl = Some(value.to_vec());
-            Ok(())
-        } else {
-            // devtmpfs answers EOPNOTSUPP for anything but the ACL.
-            Err(FsError::Unsupported)
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let r = if name == ACL_XATTR {
+                self.node.meta.lock().access_acl = Some(value.iter().copied().collect());
+                Ok(())
+            } else {
+                // devtmpfs answers EOPNOTSUPP for anything but the ACL.
+                Err(FsError::Unsupported)
+            };
+            Box::pin(async move { r })
         };
-        Box::pin(async move { r })
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
-        let mut out = Vec::new();
-        if self.node.meta.lock().access_acl.is_some() {
-            out.extend_from_slice(ACL_XATTR.as_bytes());
-            out.push(0);
-        }
-        Box::pin(async move { Ok(out) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let mut out = Vec::new();
+            if self.node.meta.lock().access_acl.is_some() {
+                out.extend_from_slice(ACL_XATTR.as_bytes());
+                out.push(0);
+            }
+            Box::pin(async move { Ok(out) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let r = if name == ACL_XATTR && self.node.meta.lock().access_acl.take().is_some() {
-            Ok(())
-        } else {
-            Err(FsError::NotFound)
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let r = if name == ACL_XATTR && self.node.meta.lock().access_acl.take().is_some() {
+                Ok(())
+            } else {
+                Err(FsError::NotFound)
+            };
+            Box::pin(async move { r })
         };
-        Box::pin(async move { r })
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
@@ -797,22 +839,32 @@ impl FileOps for HidrawFile {
         self.node.open_list().map(Some)
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        self.list.as_ref().map(|l| &l.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        match self.list.as_ref().map(|l| &l.readiness) {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
+        }
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.list.as_ref().map(|l| l.readiness.mask()).unwrap_or(0)
     }
 
     /// The read path answers at once — a report or would-block — so
     /// `sys_read` polls it once and parks on the readiness cell.
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     /// A report stream: no file position (`noop_llseek`).
     fn is_stream(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 }
@@ -853,6 +905,15 @@ pub fn node_of(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
     node.exist().then_some(node)
 }
 
+/// `&hid->dev.kobj`: where `hid` is in sysfs, once it is there.
+pub fn kobject_of(hid: &Arc<HidDevice>) -> Option<Arc<Kobject>> {
+    PUBLISHED
+        .lock()
+        .iter()
+        .find(|entry| Arc::ptr_eq(&entry.hid, hid))
+        .map(|entry| entry.kobj.clone())
+}
+
 // ── sysfs + uevents ────────────────────────────────────────────────────
 
 /// One published HID device.
@@ -864,7 +925,7 @@ struct Published {
     parent: Arc<Kobject>,
 }
 
-static PUBLISHED: IrqSafeSpinLock<Vec<Published>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: IrqSafeSpinLock<TcbVec<Published>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Serialises publication and removal, uevent order included.
 static PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
@@ -935,7 +996,7 @@ fn connect(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
             state: IrqSafeSpinLock::new(NodeState {
                 exist: true,
                 open: 0,
-                lists: Vec::new(),
+                lists: narf_lib::tcb_arena::TcbVec::new(),
             }),
             sink: AtomicU64::new(0),
             meta: IrqSafeSpinLock::new(NodeMeta::DEFAULT),
@@ -1090,9 +1151,15 @@ fn publish(hid: &Arc<HidDevice>) {
     // reset) would otherwise hold its minor forever.
     let dead: Vec<Published> = {
         let mut published = PUBLISHED.lock();
-        let (dead, live) = core::mem::take(&mut *published)
-            .into_iter()
-            .partition(|p| !p.hid.is_alive());
+        let mut dead = Vec::new();
+        let mut live = TcbVec::new();
+        for entry in core::mem::take(&mut *published) {
+            if entry.hid.is_alive() {
+                live.push(entry);
+            } else {
+                dead.push(entry);
+            }
+        }
         *published = live;
         dead
     };
@@ -1164,7 +1231,7 @@ pub fn populate_hidraw_class() {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     let _publication = PUBLICATION.lock();
-    let entries: Vec<Published> = core::mem::take(&mut *PUBLISHED.lock());
+    let entries = core::mem::take(&mut *PUBLISHED.lock());
     for entry in &entries {
         if let Some(node) = &entry.node {
             node.disconnect();

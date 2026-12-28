@@ -246,7 +246,9 @@ impl SdioBound {
                 .set_iftype(3)
                 .map_err(|_| "SDIO AP admitted public mode3")?;
         }
-        let daemon = Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap();
+        let daemon =
+            Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         let admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
             iface: cap,
             daemon,
@@ -1189,7 +1191,10 @@ fn secondary_ap(joined: bool) -> Result<(), &'static str> {
             .ok_or("SDIO secondary netdev handle")?;
         let admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
             iface: cap,
-            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap(),
+            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(
+                &crate::creator::creator(),
+            )
+            .expect("creator-gated mint (#1538)"),
         })
         .map_err(|_| "SDIO secondary admin authority")?
         .admin;
@@ -1517,7 +1522,10 @@ fn p2p_go() -> Result<(), &'static str> {
             .ok_or("SDIO GO netdev handle")?;
         let admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
             iface: cap,
-            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap(),
+            daemon: Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(
+                &crate::creator::creator(),
+            )
+            .expect("creator-gated mint (#1538)"),
         })
         .map_err(|_| "SDIO GO admin authority")?
         .admin;

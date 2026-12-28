@@ -191,6 +191,22 @@ impl ProcFile for AsoundCodecFile {
     }
 }
 
+/// `/proc/asound/card<N>/<name>` — a file the card's driver writes.
+#[derive(Debug)]
+struct AsoundDriverFile {
+    card_index: u32,
+    name: String,
+}
+
+impl ProcFile for AsoundDriverFile {
+    fn read(&self) -> Vec<u8> {
+        crate::card_hardware(self.card_index)
+            .and_then(|hardware| hardware.proc_text(&self.name))
+            .unwrap_or_default()
+            .into_bytes()
+    }
+}
+
 #[derive(Debug)]
 struct AsoundPcmInfoFile {
     card_index: u32,
@@ -286,9 +302,20 @@ pub fn register_card_procfs(card: &crate::CardInfo) {
     for m in crate::pcm_devices(card, true) {
         register_substream_procfs(card.index, m, true);
     }
+    let hardware = crate::card_hardware(card.index);
+    let own = hardware.as_ref().map_or(Vec::new(), |h| h.proc_files());
+    for name in &own {
+        register_proc(
+            &format!("asound/card{}/{}", card.index, name),
+            Arc::new(AsoundDriverFile {
+                card_index: card.index,
+                name: name.clone(),
+            }),
+        );
+    }
     // One codec#A per codec the backend reports, codec#0 for a card whose
-    // backend reports none.
-    let mut codecs: Vec<u32> = crate::card_hardware(card.index)
+    // backend reports none and has no files of its own.
+    let mut codecs: Vec<u32> = hardware
         .map(|hardware| {
             hardware
                 .codec_proc()
@@ -297,7 +324,7 @@ pub fn register_card_procfs(card: &crate::CardInfo) {
                 .collect()
         })
         .unwrap_or_default();
-    if codecs.is_empty() {
+    if codecs.is_empty() && own.is_empty() {
         codecs.push(0);
     }
     for codec in codecs {

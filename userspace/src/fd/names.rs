@@ -39,11 +39,16 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::OnceCell;
 use core::ops::Bound;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_filesystem::{DirOps, HeldInode, InodeHold, InodeKey, MountView};
+use narf_filesystem::{
+    DirOps, FileOps, FileType, FsInstance, HeldInode, InodeHold, InodeKey, MountView, SuperActive,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::OpenFileDescription;
+use crate::fsnotify::mark;
+use crate::fsnotify::object::{self, Inode, Object};
 
 /// The directory that a file without a name is, or was, in (`d_parent`).
 #[derive(Clone, Debug)]
@@ -82,6 +87,10 @@ impl OpenedOn {
         });
         Self { mount_id, view }
     }
+
+    pub(crate) fn into_view(self) -> Option<MountView> {
+        self.view
+    }
 }
 
 /// The name of an open file.
@@ -117,6 +126,20 @@ pub(crate) struct FileName {
     /// The directory that a `deleted` file was in, if that is known. A move of
     /// it shows in `path` a moment later.
     pub(crate) parent: Option<Parent>,
+    /// `file_inode(file)`, whatever names it.
+    pub(crate) object: Inode,
+    /// The inode, for a regular file or a directory: what an event about the
+    /// file lets its reader open.
+    pub(crate) held: Option<HeldInode>,
+    /// It is a device, a FIFO or a socket (`d_is_special`).
+    pub(crate) special: bool,
+    /// The directory it is in (`dentry->d_parent->d_inode`), on the same
+    /// superblock. Known once somebody watches a directory ([`learn_parents`]);
+    /// it stays when the name is removed.
+    pub(crate) directory: Option<InodeKey>,
+    /// Its name there, where that is not the last component of `path`: the file
+    /// is the root of a bind mount.
+    pub(crate) bound_name: Option<Arc<str>>,
 }
 
 impl FileName {
@@ -124,6 +147,148 @@ impl FileName {
     pub(crate) fn mount(&self) -> Option<&MountView> {
         self.view.as_ref()
     }
+
+    /// The superblock that the file is on (`f_path.mnt->mnt_sb`).
+    pub(crate) fn superblock(&self) -> Option<Arc<SuperActive>> {
+        self.view.as_ref()?.superblock()
+    }
+
+    /// Whether a mark on the file, its directory, its mount or its filesystem is
+    /// about one of the events in `mask`. Takes no lock for what has no mark
+    /// ([`mark::maybe_marked`]).
+    pub(crate) fn is_watched_for(&self, mask: u32) -> bool {
+        let superblock = self.object.superblock;
+        let directory = self.directory.map(|key| Inode { superblock, key });
+        let objects = [
+            Some(Object::Inode(self.object)),
+            directory.map(Object::Inode),
+            self.mount_id.map(Object::Mount),
+            Some(Object::Superblock(superblock)),
+        ];
+        let mut objects = objects.iter().flatten();
+        objects.any(|object| mark::mask_of(object) & mask != 0)
+    }
+
+    /// `dentry->d_name`: the name in [`Self::directory`].
+    pub(crate) fn own_name(&self) -> &str {
+        match &self.bound_name {
+            Some(name) => name,
+            None => split(&self.path).1,
+        }
+    }
+}
+
+/// The directory of `path` and its last component.
+fn split(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some(("", name)) => ("/", name),
+        Some((dir, name)) => (dir, name),
+        None => ("/", path),
+    }
+}
+
+/// Set once a directory is watched for what happens to the files in it. Until
+/// then nobody asks which directory an open file is in.
+static PARENTS_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// `fsnotify_set_children_dentry_flags`: from now on every open file knows its
+/// directory. Those that are open already are asked for theirs. May sleep.
+pub(crate) fn learn_parents() {
+    if PARENTS_WANTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    for shard in INDEX.iter() {
+        // Dropped outside the shard lock: see `any_on_mounts`.
+        let files: Vec<Arc<OpenFileDescription>> = shard
+            .names
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for file in files {
+            learn_parent(&file);
+        }
+    }
+}
+
+/// Find the directory that `file` is in, unless it is known. A rename of the
+/// file meanwhile says it itself.
+fn learn_parent(file: &OpenFileDescription) {
+    let Some(name) = file.name() else {
+        return;
+    };
+    if name.directory.is_some() {
+        return;
+    }
+    let found = if name.deleted {
+        // It was told when it lost its name.
+        None
+    } else if name.mount_root {
+        let fs = name.view.as_ref().and_then(MountView::filesystem);
+        fs.and_then(|fs| bound_from(&*fs))
+            .map(|(dir, name)| (dir, Some(Arc::from(name))))
+    } else {
+        let (dir, _) = split(&name.path);
+        let dir = name.view.as_ref().and_then(|view| directory_on(view, dir));
+        dir.map(|dir| (object::directory_key(&*dir), None))
+    };
+    let Some((directory, bound_name)) = found else {
+        return;
+    };
+    let mut now = file.name.lock();
+    if let Some(now) = now.as_mut().filter(|now| now.directory.is_none()) {
+        now.directory = Some(directory);
+        now.bound_name = bound_name;
+    }
+}
+
+/// Where the root of the mount of `fs` is in its filesystem: the directory and
+/// the name there. `None` for the root of the filesystem (`IS_ROOT`). May sleep.
+pub(crate) fn bound_from(fs: &dyn FsInstance) -> Option<(InodeKey, String)> {
+    let dir = crate::handlers::poll_blocking(fs.root_parent())?.ok()?;
+    let root = fs.show_root();
+    let (_, name) = split(&root);
+    Some((object::directory_key(&*dir), String::from(name)))
+}
+
+/// The first open file that is of `inode` and whose name `is_it` says yes to, and that
+/// name.
+pub(crate) fn open_file_of(
+    inode: &Inode,
+    is_it: impl Fn(&FileName) -> bool,
+) -> Option<(Arc<OpenFileDescription>, FileName)> {
+    INDEX.iter().find_map(|shard| {
+        // Dropped outside the shard lock: see `any_on_mounts`.
+        let files: Vec<Arc<OpenFileDescription>> = shard
+            .names
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect();
+        files.into_iter().find_map(|file| {
+            let name = file.name()?;
+            (name.object == *inode && is_it(&name)).then_some((file, name))
+        })
+    })
+}
+
+/// Whether some open file, or a program that runs, is of `inode`.
+pub(crate) fn is_open(inode: &Inode) -> bool {
+    INDEX.iter().any(|shard| {
+        // Dropped outside the shard lock: see `any_on_mounts`.
+        let files: Vec<Arc<OpenFileDescription>> = shard
+            .names
+            .lock()
+            .values()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect();
+        files
+            .iter()
+            .any(|file| (file.name.lock().as_ref()).is_some_and(|name| name.object == *inode))
+    })
 }
 
 /// What the files that lost their name are listed under, so that they are not
@@ -184,16 +349,52 @@ fn remove(path: &str, file: *const OpenFileDescription) -> bool {
     found
 }
 
+/// What the files that have no place any more ([`FileName::orphan`]) are listed
+/// under.
+const ORPHANS: &str = "\0\0";
+
 /// Drop `file`, which has the name `name`, from the index.
 fn unlist(name: &FileName, file: *const OpenFileDescription) {
     if !name.deleted {
         remove(&name.path, file);
     } else if !name.orphan {
         remove(&deleted_key(&name.path), file);
+    } else {
+        remove(ORPHANS, file);
     }
 }
 
 impl FileName {
+    /// The name of `file`, an open of `ops`, at `path`.
+    fn new(
+        file: &OpenFileDescription,
+        ops: &Arc<dyn FileOps>,
+        path: Arc<str>,
+        on: OpenedOn,
+    ) -> Self {
+        let kind = ops.stat().mode.file_type;
+        let inode = ops.inode_key();
+        let OpenedOn { mount_id, view } = on;
+        Self {
+            path,
+            mount_id,
+            view,
+            mount_root: false,
+            is_dir: kind == FileType::Dir,
+            inode: Some(inode).filter(|inode| inode.ino != 0),
+            deleted: false,
+            covered: false,
+            orphan: false,
+            parent: None,
+            object: Inode::of_kind(&**ops, kind, file.mount_reference().as_deref()),
+            held: matches!(kind, FileType::File | FileType::Dir)
+                .then(|| HeldInode::of_file(Arc::clone(ops))),
+            special: !matches!(kind, FileType::File | FileType::Dir | FileType::Symlink),
+            directory: None,
+            bound_name: None,
+        }
+    }
+
     /// Whether the path is one to reach the file by.
     pub(crate) fn leads_there(&self) -> bool {
         !self.deleted && !self.covered
@@ -230,34 +431,36 @@ impl OpenFileDescription {
     }
 }
 
-/// `do_dentry_open`: `file` was opened on `path`. A file is opened on one
-/// path; naming it again replaces the name.
+/// `do_dentry_open`: `file`, an open of `ops`, was opened on `path`, on the mount
+/// whose superblock it holds by now. A file is opened on one path; naming it again
+/// replaces the name.
 pub(crate) fn bind(
     file: &Arc<OpenFileDescription>,
+    ops: &Arc<dyn FileOps>,
     path: String,
     on: OpenedOn,
     mount_root: bool,
-    is_dir: bool,
-    inode: InodeKey,
 ) {
     let path: Arc<str> = Arc::from(path);
-    let OpenedOn { mount_id, view } = on;
-    let previous = file.name.lock().replace(FileName {
-        path: Arc::clone(&path),
-        mount_id,
-        view,
-        mount_root,
-        is_dir,
-        inode: Some(inode).filter(|inode| inode.ino != 0),
-        deleted: false,
-        covered: false,
-        orphan: false,
-        parent: None,
-    });
+    let mut name = FileName::new(file, ops, Arc::clone(&path), on);
+    name.mount_root = mount_root;
+    let previous = file.name.lock().replace(name);
     if let Some(previous) = previous {
         unlist(&previous, Arc::as_ptr(file));
     }
     insert(path, Arc::downgrade(file));
+    if PARENTS_WANTED.load(Ordering::SeqCst) {
+        learn_parent(file);
+    }
+    file.settle_asking();
+}
+
+/// `file`, which was just bound to its name, is an open of the inode `object`: what
+/// it says of itself is another.
+pub(crate) fn set_object(file: &OpenFileDescription, object: Inode) {
+    if let Some(name) = file.name.lock().as_mut() {
+        name.object = object;
+    }
 }
 
 /// `d_tmpfile`: `file` is an inode created without a name inside the
@@ -265,45 +468,53 @@ pub(crate) fn bind(
 /// hashes it, so the link reads `<dir>/#<ino> (deleted)`.
 pub(crate) fn bind_unlinked(
     file: &Arc<OpenFileDescription>,
+    ops: &Arc<dyn FileOps>,
     path: String,
     on: OpenedOn,
     parent: &Arc<dyn DirOps>,
 ) {
     let key = deleted_key(&path);
-    let parent = Parent::of(parent, file);
-    let OpenedOn { mount_id, view } = on;
-    *file.name.lock() = Some(FileName {
-        path: Arc::from(path),
-        mount_id,
-        view,
-        mount_root: false,
-        is_dir: false,
-        inode: None,
-        deleted: true,
-        covered: false,
-        orphan: false,
-        parent: Some(parent),
-    });
+    let mut name = FileName::new(file, ops, Arc::from(path), on);
+    name.inode = None;
+    name.deleted = true;
+    name.directory = Some(object::directory_key(&**parent));
+    name.parent = Some(Parent::of(parent, file));
+    let previous = file.name.lock().replace(name);
+    drop(previous);
     insert(key, Arc::downgrade(file));
+    file.settle_asking();
 }
 
 /// `file` was opened again through a link to `source`, whose name does not lead
 /// to it, or not for the caller: it is, or was, in the same place.
 pub(crate) fn bind_again(file: &Arc<OpenFileDescription>, source: &OpenFileDescription) {
-    file.hold_mount(source.mount_reference());
     let Some(mut name) = source.name() else {
+        file.hold_mount(source.mount_reference());
         return;
     };
     name.covered |= !name.deleted;
-    let key = if name.deleted {
-        (!name.orphan).then(|| deleted_key(&name.path))
+    bind_name(file, name, source.mount_reference());
+}
+
+/// `path_get`: `file`, which nobody else has yet, is where `name` says, on the
+/// superblock `active`.
+pub(crate) fn bind_name(
+    file: &Arc<OpenFileDescription>,
+    name: FileName,
+    active: Option<Arc<SuperActive>>,
+) {
+    file.hold_mount(active);
+    let key = if name.orphan {
+        Arc::from(ORPHANS)
+    } else if name.deleted {
+        deleted_key(&name.path)
     } else {
-        Some(Arc::clone(&name.path))
+        Arc::clone(&name.path)
     };
-    *file.name.lock() = Some(name);
-    if let Some(key) = key {
-        insert(key, Arc::downgrade(file));
-    }
+    let previous = file.name.lock().replace(name);
+    drop(previous);
+    insert(key, Arc::downgrade(file));
+    file.settle_asking();
 }
 
 /// `__fput`: the last reference to `file` is gone. Returns the name it had.
@@ -487,8 +698,14 @@ impl<'a> Place<'a> {
 }
 
 /// Re-list `files`, which were named `from` or below it, at the same place
-/// under `to`.
-fn move_tree(files: &[(Arc<str>, Arc<OpenFileDescription>)], from: &str, to: &str) {
+/// under `to`, which is in the directory `parent`.
+fn move_tree(
+    files: &[(Arc<str>, Arc<OpenFileDescription>)],
+    from: &str,
+    to: &str,
+    parent: &Arc<dyn DirOps>,
+) {
+    let parent = object::directory_key(&**parent);
     for (path, file) in files {
         let Some(below) = path.strip_prefix(from) else {
             continue;
@@ -497,6 +714,9 @@ fn move_tree(files: &[(Arc<str>, Arc<OpenFileDescription>)], from: &str, to: &st
         let renamed = match file.name.lock().as_mut() {
             Some(name) if !name.deleted => {
                 name.path = Arc::clone(&moved);
+                if below.is_empty() {
+                    name.directory = Some(parent);
+                }
                 true
             }
             _ => false,
@@ -524,11 +744,13 @@ fn move_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], from: &str, to: 
 }
 
 fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<&Arc<dyn DirOps>>) {
+    let directory = parent.map(|dir| object::directory_key(&**dir));
     for (_, file) in files {
         let parent = parent.map(|dir| Parent::of(dir, file));
         let key = match file.name.lock().as_mut() {
             Some(name) if !name.deleted => {
                 name.deleted = true;
+                name.directory = directory.or(name.directory);
                 name.parent = parent;
                 deleted_key(&name.path)
             }
@@ -564,20 +786,23 @@ pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: &Arc<dyn Dir
         from.take_exact(old, &mut moved);
         moved
     };
-    move_tree(&moved, old, new);
+    move_tree(&moved, old, new, new_parent);
 }
 
 /// `d_exchange` after `renameat2(RENAME_EXCHANGE)`: the two names swap,
-/// along with everything open below either.
-pub(crate) fn exchanged(a: &str, b: &str) {
+/// along with everything open below either. Each comes with its directory.
+pub(crate) fn exchanged(
+    (a, a_parent): (&str, &Arc<dyn DirOps>),
+    (b, b_parent): (&str, &Arc<dyn DirOps>),
+) {
     if a == b {
         return;
     }
     let (in_a, in_b) = (Place::at(a, true), Place::at(b, true));
     let from_a = in_a.take_tree(a);
     let from_b = in_b.take_tree(b);
-    move_tree(&from_a, a, b);
-    move_tree(&from_b, b, a);
+    move_tree(&from_a, a, b, b_parent);
+    move_tree(&from_b, b, a, a_parent);
     let from_a = in_a.take_deleted(a);
     let from_b = in_b.take_deleted(b);
     move_deleted(&from_a, a, b);
@@ -602,10 +827,11 @@ pub(crate) fn directory_removed(path: &str) {
 /// The directory that `files` were deleted in is gone too.
 fn orphan(files: &[(Arc<str>, Arc<OpenFileDescription>)]) {
     for (_, file) in files {
-        let mut name = file.name.lock();
-        if let Some(name) = name.as_mut() {
-            name.orphan = true;
+        match file.name.lock().as_mut() {
+            Some(name) => name.orphan = true,
+            None => continue,
         }
+        insert(Arc::from(ORPHANS), Arc::downgrade(file));
     }
 }
 

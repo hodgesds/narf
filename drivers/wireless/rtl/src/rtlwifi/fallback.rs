@@ -212,7 +212,8 @@ mod channel_tests {
         use super::super::channel_power::tests as p;
         let base = Arc::new(p::calibration_for_channel(&p::factory(), 6));
         let firmware = super::super::firmware_transport::Identity::model();
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let bytes = super::tests::artifact_on_channel(&base, firmware, 6);
         let grant = Grant::parse(base.clone(), firmware, &bytes, Some([7; 32]), cap).unwrap();
         if !grant.matches(&base, 6) || grant.matches(&base, 1) || !grant.current() {

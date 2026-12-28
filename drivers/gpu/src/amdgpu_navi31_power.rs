@@ -17,16 +17,18 @@
 //! before its SMU stage): limits unknown, measurements empty, nothing
 //! faked. A live Navi31 boot calls `start` from its SMU stage instead,
 //! with the board limits and PMFW's current PPT limit, and the same node
-//! gains measurements and the writable cap. `thermal_alert`/`hw_ctf_alert`
-//! are the interrupt side, confirmed against the IRQ alone because the
-//! thermal owner that would confirm them has not landed.
+//! gains measurements and the writable cap. `thermal_alert` is the
+//! interrupt side: after Linux's 50 ms SW CTF delay it re-reads the
+//! hotspot through the SMU owner and only powers off if the reading
+//! still confirms the crossing (or cannot be read, Linux's fail-safe);
+//! `hw_ctf_alert` is a fault that already happened.
 use crate::amdgpu_dpm_level::ForcedLevel;
 use crate::amdgpu_smu_navi31 as smu;
 use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[path = "amdgpu_navi31_thermal.rs"]
@@ -73,11 +75,22 @@ async fn alert_delay<'a>(
     delay.await;
     lease
 }
+/// Whether a re-read hotspot confirms a software CTF, as Linux
+/// `smu_swctf_delayed_work_handler`: at or above the limit, or
+/// unreadable / out of range (fail-safe). A plausible reading below
+/// the limit refutes the IRQ — a stale or spurious crossing must not
+/// power the machine off on the interrupt alone.
+pub(crate) fn swctf_confirmed(limit_c: u16, hotspot_milli: Option<i32>) -> bool {
+    match hotspot_milli {
+        Some(milli) if (0..=150_000).contains(&milli) => milli / 1000 >= i32::from(limit_c),
+        _ => true,
+    }
+}
+
 /// The retained thermal IRQ controller captured a high-threshold event.
-/// One task per owner waits 50 ms, then orders the protection shutdown.
-/// No live sample exists yet to confirm against (no platform singleton),
-/// so the IRQ itself is the evidence: a known thermal-high IRQ is
-/// fail-safe if its confirmation cannot read the sensor.
+/// One task per owner waits 50 ms, re-reads the hotspot through the
+/// SMU owner, and orders the protection shutdown only if the reading
+/// confirms the crossing (or cannot be read).
 pub fn thermal_alert(limit: u16) {
     if limit == 0 {
         return;
@@ -95,7 +108,22 @@ pub fn thermal_alert(limit: u16) {
         if GENERATION.load(Ordering::Acquire) != generation {
             return;
         }
+        // Re-read, do not trust the IRQ alone.
+        let hotspot = read_metrics().await.ok().map(|m| m.hotspot_milli);
+        if !swctf_confirmed(limit, hotspot) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi31 source=sw-ctf-irq refuted by re-read hotspot {hotspot:?} mC below limit {limit} C; not powering off"
+            );
+            return;
+        }
         if !HOT_NOTIFIED.swap(true, Ordering::AcqRel) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi31 source=sw-ctf-irq confirmed by re-read hotspot {hotspot:?} mC at/above limit {limit} C (or unreadable)"
+            );
             narf_power::orderly::hw_protection_shutdown(
                 "RX 7000 GPU software critical temperature",
                 FORCED_POWEROFF_MS,
@@ -146,7 +174,7 @@ pub struct Snapshot {
     pub error: Option<RefreshError>,
 }
 
-static SNAPSHOT: IrqSafeSpinLock<Option<Snapshot>> = IrqSafeSpinLock::new(None);
+static SNAPSHOT: SharedRegistryLock<Option<Snapshot>> = SharedRegistryLock::new(None);
 
 pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
@@ -292,7 +320,7 @@ async fn show_live(name: &str) -> Result<String, FsError> {
 
 /// Serializes queued level and `pp_dpm_*` writes without holding an
 /// IRQ-safe lock.
-static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
+static LEVEL_CONTROL: SharedMutex<()> = SharedMutex::new(());
 /// The accepted level and `pp_dpm_*` writes, applied in acceptance order.
 static CONTROLS: crate::amdgpu_dpm_level::ControlQueue<Request> =
     crate::amdgpu_dpm_level::ControlQueue::new();
@@ -318,6 +346,8 @@ enum Request {
         knobs: Vec<crate::amdgpu_dpm_level::BootKnob<'static>>,
         generation: u64,
     },
+    /// A `power1_cap` write, in watts.
+    PowerCap { watts: u32, generation: u64 },
 }
 
 /// Linux performance-level spellings this owner implements
@@ -339,7 +369,14 @@ fn controls_live(snapshot: Option<Snapshot>) -> bool {
 /// Accept a write and spawn the task that applies the oldest one.
 fn submit(request: Request) {
     CONTROLS.push(request);
-    narf_scheduler::spawn(CONTROLS.run_next(&LEVEL_CONTROL, apply));
+    // DRIVER_2 (graphics): as navi22's cap queue — SMU level/cap
+    // applies on this GPU, scalar snapshot updates, no escaping alloc.
+    // The thermal-alert spawns above stay unscoped: they can order
+    // the machine's protection shutdown.
+    narf_scheduler::spawn_in_domain(
+        CONTROLS.run_next(&LEVEL_CONTROL, apply),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 /// Apply one accepted write; caller holds [`LEVEL_CONTROL`].
 async fn apply(request: Request) {
@@ -370,7 +407,29 @@ async fn apply(request: Request) {
             }
         }
         Request::BootKnobs { knobs, generation } => apply_boot_knobs(&knobs, generation).await,
+        Request::PowerCap { watts, generation } => {
+            if let Err(e) = apply_power_cap(watts, generation).await {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi31 power1_cap {watts} W refused: {e:?}"
+                );
+            }
+        }
     }
+}
+/// The `power1_cap` write: `smu_v13_0_set_ppt_limit` through the SMU
+/// owner, recorded once PMFW accepted it.
+async fn apply_power_cap(watts: u32, generation: u64) -> Result<(), smu::Error> {
+    if GENERATION.load(Ordering::Acquire) != generation {
+        return Err(smu::Error::Busy);
+    }
+    let mut owner = smu::lock().await;
+    let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
+    smu.set_ppt_limit(watts).await?;
+    if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
+        snapshot.ppt_limit_w = Some(watts);
+    }
+    Ok(())
 }
 /// The level write: `smu_v13_0_set_performance_level` through the SMU
 /// owner, published only once PMFW accepted every clock's bounds.
@@ -698,29 +757,10 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     let generation = GENERATION.load(Ordering::Acquire);
     // sysfs stores run in a syscall; the SMU exchange needs the async
     // owner lock, so apply on the executor. power1_cap reads the
-    // accepted limit (`smu->current_power_limit`) once PMFW took it.
-    narf_scheduler::spawn(async move {
-        let result = async {
-            if GENERATION.load(Ordering::Acquire) != generation {
-                return Err(smu::Error::Busy);
-            }
-            let mut owner = smu::lock().await;
-            let smu = owner.as_mut().ok_or(smu::Error::Busy)?;
-            smu.set_ppt_limit(watts).await?;
-            if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
-                snapshot.ppt_limit_w = Some(watts);
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = result {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: navi31 power1_cap {watts} W refused: {e:?}"
-            );
-        }
-    });
+    // accepted limit (`smu->current_power_limit`) once PMFW took it. In
+    // the queue of the other controls: the last of two writes wins, as
+    // with Linux's `adev->pm.mutex`, whichever CPU runs which task.
+    submit(Request::PowerCap { watts, generation });
     Ok(())
 }
 

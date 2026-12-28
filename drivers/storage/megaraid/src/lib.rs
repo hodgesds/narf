@@ -15,6 +15,7 @@ pub use narf_drivers_storage_core::*;
 pub mod megaraid;
 #[cfg(feature = "module")]
 mod module_probe;
+pub mod wire;
 narf_driver! {
     name: "megaraid",
     module: {

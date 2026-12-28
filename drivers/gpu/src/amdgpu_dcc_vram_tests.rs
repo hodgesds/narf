@@ -241,7 +241,7 @@ fn gfx12_dcc_buffers_take_the_dcc_placement() -> TestResult {
     if state.get(after).unwrap().gpu() != fb_base + 0x2000 {
         return TestResult::Fail("ordinary buffer after a DCC one");
     }
-    match object.pin_scanout() {
+    match crate::amdgpu_gem::GemObject::pin_scanout(&object) {
         Ok(pin) if pin.dcc_aligned() => {}
         _ => return TestResult::Fail("DCC buffer's pin"),
     }
@@ -276,8 +276,8 @@ fn gfx12_dcc_buffers_move_through_the_engine() -> TestResult {
     impl VramTransfer for Engine {
         fn read<'a>(
             &'a self,
-            object: Arc<GemObject>,
-            source: Arc<GemPlacement>,
+            object: narf_lib::tcb_arena::TcbArc<GemObject>,
+            source: narf_lib::tcb_arena::TcbArc<GemPlacement>,
             destination: &'a mut GemPlacement,
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<(), FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async move {
@@ -296,9 +296,9 @@ fn gfx12_dcc_buffers_move_through_the_engine() -> TestResult {
         }
         fn write<'a>(
             &'a self,
-            object: Arc<GemObject>,
-            source: Arc<GemPlacement>,
-            destination: Arc<GemPlacement>,
+            object: narf_lib::tcb_arena::TcbArc<GemObject>,
+            source: narf_lib::tcb_arena::TcbArc<GemPlacement>,
+            destination: narf_lib::tcb_arena::TcbArc<GemPlacement>,
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<(), FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async move {
                 if !source.system || destination.vram_address().is_none() {

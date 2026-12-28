@@ -148,7 +148,70 @@ pub fn in_trap_handler() -> bool {
     IN_TRAP_HANDLER[cpu].load(Ordering::Acquire) > 0
 }
 
-// `irqs_enabled()` and `is_sleepable()` live higher up the
-// crate stack — narf-lib can't depend on narf-arch (circular).
-// Crates that need the combined predicate compose `in_irq()`
-// here with their own arch read of RFLAGS.IF / DAIF.I.
+// `irqs_enabled()` lives higher up the crate stack: narf-lib
+// can't depend on narf-arch (circular). The sleep gates below do
+// not need it: a held IRQ-safe lock is counted per CPU on both
+// architectures (`sync::irq_safe_locks_held`), which is the fact
+// the IRQ flag cannot state on its own.
+
+/// Why this CPU may not sleep, or `None` when it may. The reasons
+/// are the ones this crate can see: hard-IRQ / trap-handler
+/// context, and IRQ-safe spinlocks held on this CPU. Preempt-disable
+/// depth and RCU reader nesting live in the scheduler and are
+/// gated there (`ParkViolation`); a caller that needs those too
+/// composes this with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicReason {
+    /// Servicing a hard IRQ.
+    InIrq,
+    /// Inside a real trap-handler frame.
+    InTrapHandler,
+    /// This many spinlocks (plain plus IRQ-safe) are held on this CPU.
+    SpinlocksHeld(u32),
+}
+
+/// [`AtomicReason`] for the calling CPU.
+#[inline]
+pub fn atomic_reason() -> Option<AtomicReason> {
+    if in_irq() {
+        return Some(AtomicReason::InIrq);
+    }
+    if in_trap_handler() {
+        return Some(AtomicReason::InTrapHandler);
+    }
+    // Both lock kinds are counted: plain (IRQ-enabled) locks and
+    // IRQ-safe locks. Either held makes sleeping a deadlock risk.
+    let held = crate::sync::plain_spinlocks_held().unwrap_or(0)
+        + crate::sync::irq_safe_locks_held().unwrap_or(0);
+    if held != 0 {
+        return Some(AtomicReason::SpinlocksHeld(held));
+    }
+    None
+}
+
+/// Whether the calling CPU may sleep, as far as this crate can
+/// tell (see [`atomic_reason`]). For a path that has a safe
+/// fallback -- borrow another CPU's prepared state, defer to a
+/// timer -- rather than a bug to report.
+#[inline]
+pub fn may_sleep() -> bool {
+    atomic_reason().is_none()
+}
+
+/// Linux `might_sleep`: the caller is about to sleep (park, wait,
+/// block on a future or a contended mutex) and must not be in
+/// atomic context. Sleeping with a spinlock held is the allocator
+/// deadlock shape: the sleeper's wake, reclaim or completion path
+/// wants the lock (or the allocator lock behind it) and the holder
+/// is the sleeper. Panics naming the site and the reason, rather
+/// than hanging silently -- the same trade `block_on` already
+/// makes for a nested executor poll.
+#[track_caller]
+pub fn might_sleep(what: &'static str) {
+    if let Some(reason) = atomic_reason() {
+        panic!(
+            "might_sleep: {what} may sleep in atomic context ({reason:?}) at {}",
+            core::panic::Location::caller()
+        );
+    }
+}

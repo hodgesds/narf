@@ -251,7 +251,7 @@ fn supports_cmd(regs: &dyn Regs, cmd: u32) -> bool {
 /// 16 when it does not say.
 fn query_max_targets(regs: &dyn Regs, dma: &DmaDevice) -> u32 {
     const DEFAULT: u32 = 16;
-    let Ok(page) = narf_io::dma_alloc_coherent(dma, PAGE, DomainId::DRIVER_0) else {
+    let Ok(page) = narf_io::dma_alloc_coherent(dma, PAGE, DomainId::DRIVER_1) else {
         return DEFAULT;
     };
     // SAFETY: a fresh page, exclusively ours until the command below, which
@@ -299,7 +299,7 @@ impl Adapter {
         };
         write_cmd(&*regs, ring::CMD_ADAPTER_RESET, &[]);
         let use_msg = supports_cmd(&*regs, ring::CMD_SETUP_MSG_RING);
-        let alloc = |len| narf_io::dma_alloc_coherent(&dma, len, DomainId::DRIVER_0);
+        let alloc = |len| narf_io::dma_alloc_coherent(&dma, len, DomainId::DRIVER_1);
         let depth = ring_pages * ring::REQS_PER_PAGE;
         let sg = (0..depth.div_ceil(2))
             .map(|_| alloc(PAGE))

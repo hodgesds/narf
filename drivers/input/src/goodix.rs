@@ -1138,22 +1138,33 @@ pub fn bind_acpi_device(path: &str) -> bool {
     }
     client.mark_bound();
     let bus = I2cGoodixBus::new(client.bus().clone(), client.addr());
+    // Split phases (#4011 S4): this transient bind task runs in
+    // FRAME — probe registers the evdev node, an object that
+    // escapes to every domain — and only then spawns the poll
+    // pump declared in DRIVER_3, pre-spawn registration. The
+    // pump reports by value into the preallocated evdev rings;
+    // its per-frame contact vec is allocated and freed in-pump.
     narf_scheduler::spawn_stackful(async move {
         match GoodixCore::probe(bus).await {
             Ok(mut dev) => {
                 dev.enable_irq();
-                loop {
-                    let _ = dev.handle_fw_request().await;
-                    match dev.handle_irq().await {
-                        Ok(_) => {}
-                        Err(_) => {
-                            // Bus died: back off, keep polling
-                            // (device may reappear after reset).
-                            narf_time::sleep_ms(100).await;
+                narf_scheduler::spawn_stackful_in_domain(
+                    async move {
+                        loop {
+                            let _ = dev.handle_fw_request().await;
+                            match dev.handle_irq().await {
+                                Ok(_) => {}
+                                Err(_) => {
+                                    // Bus died: back off, keep polling
+                                    // (device may reappear after reset).
+                                    narf_time::sleep_ms(100).await;
+                                }
+                            }
+                            narf_time::sleep_ms(GOODIX_POLL_INTERVAL_MS).await;
                         }
-                    }
-                    narf_time::sleep_ms(GOODIX_POLL_INTERVAL_MS).await;
-                }
+                    },
+                    narf_lib::id::DomainId::DRIVER_3,
+                );
             }
             Err(e) => {
                 let _ = writeln!(narf_console::Writer, "  goodix: probe failed: {e:?}");
@@ -1823,6 +1834,7 @@ pub fn goodix_touch_key_edges(previous: u8, current: u8) -> (u8, u8) {
 #[cfg(any(test, feature = "kernel-test"))]
 mod flood2_2810_tests {
     use super::*;
+    use narf_input::evdev::EventType;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_goodix_touch_key_edges() -> TestResult {
@@ -1840,7 +1852,14 @@ mod flood2_2810_tests {
     fn smoke_goodix_touch_keys_reach_evdev() -> TestResult {
         // Issue #2810 P5: key byte edges emit through the sink;
         // a report without HAVE_KEY releases every held key.
-        let caps = goodix_evdev_caps(&CHIPS[0], 9110);
+        let config = PanelConfig {
+            trigger_type: 0,
+            max_touch_num: 10,
+            x_resolution: 1024,
+            y_resolution: 768,
+            raw: Vec::new(),
+        };
+        let caps = goodix_evdev_caps("911", 0x1060, &config);
         for code in GOODIX_KEYMAP {
             if !caps.has(EventType::Key, code) {
                 return TestResult::Fail("goodix caps must advertise touch keys");

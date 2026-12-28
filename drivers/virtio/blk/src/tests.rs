@@ -312,7 +312,10 @@ fn geometry_uses_blk_size() {
     // Whole 4 KiB blocks of the 512-byte capacity.
     assert_eq!(g.capacity, 256);
     assert_eq!(g.max_blocks, 16);
-    for bad in [0, 256, 1000, 8192] {
+    // The largest block a disk may have; a request then carries one.
+    let g = codec::geometry(features, &config(2048, 0, 65536), DATA).unwrap();
+    assert_eq!((g.lba_shift, g.capacity, g.max_blocks), (16, 16, 1));
+    for bad in [0, 256, 1000, 1 << 17, 1 << 20] {
         assert_eq!(codec::geometry(features, &config(2048, 0, bad), DATA), None);
     }
 }

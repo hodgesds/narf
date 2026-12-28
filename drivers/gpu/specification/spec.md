@@ -44,6 +44,55 @@ infrastructure (Phase B).
 
 ## 3. Public interface
 
+The virtio DRM bridge allocates guest backing through the target GPU's DMA
+context and exports physical frames for CPU mappings separately. NVIDIA
+`build_gsp_image`, `GspRings::init` and `boot_gsp_full` take an explicit
+`&DmaDevice`; firmware image pages and all RADIX3 leaves use that context's
+device addresses. The image owner retains both tables and image backing.
+
+
+The built-in AMDGPU driver's single selected PCI function owns one immutable
+`DmaDevice` configuration. PCI probe enters D0 and attaches that requester
+before granting bus mastering. AMDGPU coherent allocations (firmware, rings,
+writeback, GART and command staging) use its IOMMU domain and the supported
+GPUs' 44-bit DMA mask (Linux `gmc_v9_0` before GC9.4.2, and
+`gmc_v10_0`/`gmc_v11_0`/`gmc_v12_0`);
+another PCI function cannot retarget that allocator while buffers are live.
+System-RAM page tables use coherent IOVAs in PDEs and context bases. GEM
+system chunks, pinned user pages and foreign dma-buf pages are mapped into
+that same requester domain; CPU mappings continue to use physical frames.
+Each placement retains its IOVAs through its final address lease and GART
+retirement. Failed invalidation retains the backing pages/pins/exporter lease.
+
+`GemPlacement::gpu_run(offset)` supplies a device address and a contiguous
+run verified against the retained per-page requester IOVAs. User GEM_VA,
+kernel-object mapping and relocation rewrites all use this view when building
+GPU PTEs; `locate` remains the CPU-backing view. Physical contiguity alone
+does not permit GPU fragments across a gap in the device mapping.
+VM activation programs the complete root descriptor in both hubs while the
+VMID allocator records its aligned device address separately.
+
+Intel GPU probe retains a requester DMA context keyed by the exact PCI
+function and its physical BAR, with the platform's DMA address mask. GGTT
+arenas, firmware buffers, scratch pages, console backing and display page
+tables use that requester. `GpuBacking::host_frame` supplies CPU physical
+backing; `device_frame` supplies the separate device address, including GuC
+UM queue addresses that bypass GGTT. Neither view implies the other.
+
+Before queue admission publishes a private PPGTT root, its owner maps the
+tables and system-memory GEM leaves for that requester, validates the entire
+graph and rewrites its device addresses once. Repeated admission may reuse
+the same requester; a live graph cannot be retargeted. Later fault-path
+tables and leaves use the retained context. Mapping owners pin GEM placement
+and imported backing through terminal completion and translation retirement.
+Failed invalidation retains those owners. CPU diagnostics read retained CPU
+views rather than following device PDE addresses as physical pointers.
+Raw physical or peer-BAR resources without a requester resource-mapping ABI
+are refused in translated mode.
+The firmware-preserving Nova Lake display route also refuses translated-mode
+admission before attaching a requester: inherited GGTT backing needs its own
+verified mapping and lifetime protocol before that handoff is supported.
+
 Native AMD scheduler fences expose cancellable progress notifications for
 DRM timeline waits, KMS input fences and imported or exported sync files.
 A waiting syncobj subscribes to the current payload under its publication
@@ -620,6 +669,44 @@ on, as Linux's `intel_atomic_commit_tail` does for an inactive crtc
   proved (`Profile::capture`); otherwise it refuses
   `DisplayResourceUnavailable` before the PLL, the DDI or the transcoder.
 - No connector `DPMS` property is exposed.
+
+### Intel display tasks on more than one CPU
+
+No Intel task needs the boot CPU: the hotplug drain, the Gen9 service task,
+the GT owners, the display commit worker, the DC-state re-entry, the VDD-off
+and backlight workers run on any CPU. What kept them apart:
+
+- One external-output pass at a time (`intel_gpu::external_pass`, Linux's
+  `mode_config.mutex`): the hotplug drains, the GT owner's external service,
+  the out-of-band detection, the Type-C bridge's enter and exit, and the
+  panel's suspend and relight. It is taken before the KMS owner. A periodic
+  pass that finds it held skips its round; the detection and the retirement
+  before suspend wait for it; a synchronous caller waits at most 1 s and then
+  reports `NotReady` or `Busy`.
+- The Gen9 suspend preparation (`narf.intel.gen9_suspend=1`) holds that pass
+  from its look at the external routes through the panel-off and the dark
+  check. A connect that ran on another CPU ends first, and its route is
+  retired too. From the end of the preparation to the relight a drain does
+  nothing and keeps its events (`intel_irq_suspend`, `intel_hpd_cancel_work`).
+- A caller without a next round takes the KMS owner through
+  `Device::legacy_wait`, which waits at most 100 ms for another CPU's short
+  hold instead of failing a resume or losing a hotplug event. The failed
+  `try_lock` says that the owner is held, not a second look at the lock; a
+  refusal of the owner itself returns at once.
+- Every read-modify-write of `PP_CONTROL` holds `PP_CONTROL_LOCK` (Linux
+  `pps.mutex`): the panel power target, the backlight gate and the forced VDD
+  share that register.
+- `FBIOBLANK` transitions run one at a time and each applies the last request.
+- The DPCD backlight's power steps wait at most 100 ms for the worker's
+  conversation. The worker gives up its claim with a full exchange before its
+  last look at the requested level, so a level set meanwhile is applied by it
+  or by a new worker.
+
+`drivers/gpu/intel_gpu` `smoke_external_pass_runs_alone`,
+`drivers/gpu/intel_gpu_kms` `smoke_kms_legacy_wait_outlasts_a_short_hold`,
+`drivers/gpu/intel_dp_aux` `smoke_vdd_worker_keeps_a_newer_force` and
+`drivers/gpu/intel_gpu_aux`
+`smoke_intel_aux_backlight_power_step_waits_for_the_worker` cover it.
 
 ### Meteor/Arrow, Lunar and Panther Lake external DP SST, Type-C and hotplug
 
@@ -5046,19 +5133,28 @@ placement lease and claiming exclusive backing for a move use the same per-objec
 handles, PRIME exports and BO lists do not pin placement by themselves.
 `VmState::for_card` registers weak shared VM state for coordinated rebinding;
 its constructors now allocate shared state at runtime. `amdgpu_vm::relocate`
-requires the card's placement guard: it waits for every affected VM's last job
-on each ring and for reservation fences before releasing GPU address leases.
-A move by the card's transfer engine waits for KERNEL fences alone; its
-replaced backing is then kept (`amdgpu_cs::hold_for_jobs`) until the last job
+requires the card's placement guard: before it copies, by the card's transfer
+engine or by the CPU, it waits for every fence of the reservation (BOOKKEEP, as
+`amdgpu_ttm_prepare_job`) and for the end of every affected VM's last job on each
+ring, so the copy has what they wrote. An engine's move runs under one KERNEL
+fence in the reservation, from before its first chunk until the move is over.
+The replaced backing is kept (`amdgpu_cs::hold_for_jobs`) until the last job
 of every space that maps the buffer is gone (`Submitter::gone`), whether or
-not a job listed the buffer. A strict VRAM allocation waits for those jobs, up
+not a job listed the buffer. The guard is held until the copy is done, where
+Linux queues the copy and the page-table update behind it. A strict VRAM allocation waits for those jobs, up
 to five seconds under the card's gate, before it takes the range of a buffer
 it evicted; after that it evicts only buffers no job can reach. When no engine
 takes a move after all, the CPU copy is refused while such a job is left.
+A move into VRAM without room for the buffer is refused (NoSpace) before it waits
+for anything, and all moves of one submission, or of one reclaim, share the five
+seconds (`relocate_until`).
 Wait failure or cancellation leaves mappings untouched. CPU-visible copying and PTE
 rewriting run synchronously under admission exclusion; errors restore
-leases to unchanged backing. Existing table allocations and virtual addresses
-stay fixed; TLB sequences advance before another submission can run.
+leases to unchanged backing. Virtual addresses stay fixed. Before the commit,
+`VmInner::prepare_move` gives every page of each mapping an entry of a leaf
+table without a change to its translation (ENOMEM refuses the move), so the
+rewrite needs no memory; it forms huge pages again where the new backing
+allows. TLB sequences advance before another submission can run.
 The card gate spans native queue publication, `note_job`, and reservation-fence
 attachment. Dependency waits precede gate acquisition. User GEM_VA ioctls park
 for this gate through `dispatch_async`; synchronous dispatch reports Busy on
@@ -5119,8 +5215,9 @@ to GTT and promotion of NO_CPU_ACCESS GTT buffers back into invisible VRAM.
 `UnmappedHeap::transfer` optionally supplies `VramTransfer::read/write`; the
 coordinator retains old GPU leases until the entire private copy completes,
 then commits backing and rebinds PTEs without awaiting. Errors or cancellation
-preserve the original placement. The native SDMA5.2 worker uses a reserved
-1 MiB BAR window, ordered clears/copies and real current-generation fences.
+preserve the original placement. The native SDMA5.2 worker uses a 1 MiB
+stage (`amdgpu_gart::Stage`: system memory in the GART, or a BAR window where the
+GART has no such range), ordered clears/copies and real current-generation fences.
 Each queued copy retains its allocations independently of its waiting task
 and attaches a KERNEL reservation fence to the source BO. Stage reuse waits
 for the previous copy even after cancellation. Upload staging is refreshed
@@ -6347,7 +6444,10 @@ and message limits, the minimum lowered by the overdrive minimum percentage
 when the board supports PPT overdrive); out-of-range writes are EINVAL. The
 store validates synchronously and `amdgpu_navi48_platform::set_power_cap(w)`
 applies SetPptLimit (0x32) on the executor, which needs the PPT feature
-(FEATURE_THROTTLERS_BIT); an accepted write is recorded
+(FEATURE_THROTTLERS_BIT), in the control queue of the level and `pp_dpm_*`
+writes (`amdgpu_dpm_level::ControlQueue`; RX 7000 likewise): writes apply in
+the order they were accepted on whichever CPUs their tasks run, as under
+Linux's `adev->pm.mutex`. An accepted write is recorded
 (`applied_power_cap`) and is what `power1_cap` reads, as Linux's
 `smu->current_power_limit`. `amdgpu_hwmon::publish_writable` adds writable
 attributes to the shared hwmon node; its `show` returns
@@ -9435,9 +9535,9 @@ and compute MQDs, two 4-KiB command rings, EOP storage and pointer writebacks.
 It requires ownership of gfx/compute pipe 0 queue 0 and doorbells 0x116/6;
 the completed MES owner supplies the same uncached BAR2 mapping. `unsafe
 initialize(mes, gmc).await` requires successful RS64/RLC setup and the matching
-GMC/MES owners. It rejects active inherited HQDs, validates the owned two-page
-VMID0 test aperture, flushes descriptors and commands, then publishes storage
-before asking MES to map either queue. Graphics and compute use their native
+GMC/MES owners. It rejects active inherited HQDs, validates the GMC's aperture
+(`Aperture::follows`) with its two owned test pages, flushes descriptors and
+commands, then publishes storage before asking MES to map either queue. Graphics and compute use their native
 MQD fields: the compute ring enables hardware RPTR writeback and its own
 quantum, rather than inheriting the MES firmware's pointer policy.
 
@@ -9619,8 +9719,10 @@ This discovery API does not train a link or program a scanout mode.
 
 `unsafe amdgpu_gmc_navi48::Gmc::new` validates GC12.0.0/12.0.1/MMHUB4.1/NBIO banks
 and the pool's BAR0/GPU mapping. `initialize().await` requires retained
-firmware and trained VRAM with both hubs idle. It creates a flat VMID0 table
-mapping only two owned VRAM pages in a 2 MiB aperture above physical VRAM.
+firmware and trained VRAM with both hubs idle. It creates VMID0's
+flat table for a GART of `amdgpu_gart::size(512 MiB)`, from the first 4 GiB
+boundary above VRAM on. Bring-up maps two owned VRAM pages; the rest is
+`amdgpu_gart`'s. `amdgpu_gmc_navi31` (GFX11) does the same.
 Page-table and fault-default backing also lives in the owned pool; no host
 DMA or user VMIDs are enabled. Both hubs must agree on framebuffer geometry.
 Programming uses the GC12 fault-response fields, disables fault interrupts,
@@ -11374,6 +11476,16 @@ All GEM mmap entry points remove that tag, reject unaligned or out-of-range
 offsets and resolve only the opener's table. Existing CPU-mapping permission,
 memory-type, revocation and lifetime checks continue to apply.
 
+**Wipe on release.** VRAM of a buffer with `VRAM_WIPE_ON_RELEASE` (every dumb
+buffer has it) is zeroed by the card's clearer when the last lease of the
+placement goes: when the buffer is closed (`amdgpu_bo_release_notify`) or when
+the engine moved it out of VRAM (`amdgpu_move_blit`). The fill holds the range,
+which returns to its pool with the zeros; an allocation that finds VRAM full
+waits for such ranges before it evicts anything (`settle_wipes`), and `evict_all`
+before the engine stops. Without a clearer, with one that takes no work, and
+after a move by the CPU (`ttm_bo_move_memcpy`), the range returns at once. Every
+allocation is zeroed in any case.
+
 **Dumb buffers in VRAM.** On native RDNA2 and GFX12 primary cards
 (`drm_ioctl_bridge::amdgpu_vram_dumb`), `DriCardFile` answers
 CREATE_DUMB as amdgpu_mode_dumb_create (`drm_ioctl_bridge::amdgpu_dumb`,
@@ -12742,22 +12854,23 @@ consumer uses these translations; this stage alone does not prove GPU access.
 
 ### Navi 22 GART and per-client GPUVM
 
-`Gmc::prepare_gart()` reserves the 1 MiB VRAM GART table plus one shared
+`Gmc::prepare_gart()` reserves the VRAM GART table (1 MiB for 512 MiB) plus one shared
 all-invalid user root page (no I/O). `unsafe enable_gart().await` requires a
 `Ready` hub owner and no running queues: it zeroes the table, carries the two
 boot `Aperture` pages into GART pages 0/1, and repoints VMID0 on both hubs at a
-512 MiB GART (`gmc_v10_0_mc_init` size) starting at the boot aperture, which
+GART of the `gmc_v10_0_mc_init` size (512 MiB, 1 GiB on Raphael and Rembrandt, or
+`amdgpu.gartsize`) starting at the boot aperture, which
 `Gmc::initialize` already placed at Linux's `amdgpu_gmc_gart_location`
-BEST_FIT start (MC 0 below this board's 0x80_0000_0000 FB); the range may not
-cross 4 GiB, overlap the FB or reach the MC hole. The FB end is
+BEST_FIT start (MC 0 below this board's 0x80_0000_0000 FB); the range is 4 GiB
+aligned and may not overlap the FB or reach the MC hole. The FB end is
 `fb_start + MEMSIZE`; `FB_LOCATION_TOP` is not consulted and an inherited
 VMID0 context is reprogrammed (contexts 1–15 must be off). It then applies
 `setup_vmid_config` to contexts 1–15 (`CONTEXT1_CNTL` 0x555407: depth 3, block
 size 9, no retry, all default-page faults; table range 0..`max_pfn`-1) with
 their base on the empty root, and invalidates VMID0. `gart()` returns
-`GartInfo { start, size, table }` only after success. The GART's last 510
-pages belong to `amdgpu_gart` (`Gmc::gart_window()`); `bind_gtt` never takes
-them.
+`GartInfo { start, size, table }` only after success. The GART's pages
+from 1024 on belong to `amdgpu_gart` (`Gmc::gart_window()`); `bind_gtt` has the
+ones between the boot aperture and there.
 
 `bind_gtt(DmaBuffer, writable).await -> Gtt` maps one pinned contiguous system
 buffer (page aligned, below the 44-bit DMA mask) after the boot pages with
@@ -13127,7 +13240,8 @@ percentage when the board supports PPT overdrive); out-of-range writes are
 EINVAL, and 0 is rejected (it means the default only for the default limit
 type, which hwmon does not use). The store validates synchronously and
 `amdgpu_navi22_platform::set_power_cap(w)` applies SetPptLimit (0x32) on the
-executor, which needs the PPT feature; `power1_cap` reads PMFW on every read,
+executor, which needs the PPT feature, in the order the writes were accepted
+(`amdgpu_dpm_level::ControlQueue`); `power1_cap` reads PMFW on every read,
 so the new limit is visible without recording it. The hwmon node is also
 published under the DRM device directory (`.../device/hwmon/hwmon<N>`, the
 Linux path), and `pp_dpm_sclk`/`pp_dpm_mclk` on the device directory show the
@@ -13364,9 +13478,9 @@ user's last level and profile (not its `pp_dpm_*` ranges), reads the
 activity-monitor tables and marks the controls ready; `withdraw()` clears
 that. Writes validate synchronously (`EINVAL` malformed, `ENODEV` before
 publication, `EOPNOTSUPP` unsupported, `EPERM` forbidden bits) and queue the
-change to a task; `CONTROL` serializes changes. Level and `pp_dpm_*` writes
-apply in the order they were accepted (`amdgpu_dpm_level::ControlQueue`; each
-level depends on the one before:
+change to a task; `CONTROL` serializes changes. All writes apply in the
+order they were accepted (`amdgpu_dpm_level::ControlQueue`), whichever CPUs
+their tasks run on (each level depends on the one before:
 `manual` keeps what it finds, `profile_exit` returns to the saved level, so
 `profile_exit` is checked against the level the queued writes leave,
 `amdgpu_dpm_level::PendingLevel`); a newer `pp_power_profile_mode` or
@@ -13539,7 +13653,22 @@ failure, cancellation, revocation and device loss are terminal and retain
 published memory. `status()` returns `Status { state, jpeg, proof }`.
 `route_interrupts(ih, status)` subscribes the started rings' VCN/VCN1
 (client 0x10/0x0e: 124 decode, 119/120 encode) and JPEG (153) sources and
-forwards them to `amdgpu_fence_navi22::Engine::{Vcn0, Vcn1, Jpeg}`.
+forwards them to `amdgpu_fence_navi22::Engine::{Vcn0, Vcn1, Jpeg}`, in an
+irq thread of the IH vector like the kernel-queue fence router (a plain task
+when the IH is polled).
+
+**CPUs.** The amdgpu tasks run on any CPU, as the works of Linux's
+`drm_sched` (ordered, unbound), `amdgpu_dm_irq` (unbound), reset-domain and
+system workqueues do; the IH drains and fence routers are irq threads of
+their vector. What the tasks share is behind the platform's `OWNER` mutex,
+the SMU, IH-service and placement mutexes or IRQ-safe locks, and a worker
+started on demand is claimed by a swap or under its queue's lock. A worker
+that ends gives its claim back, then looks once more: under the lock that
+the requester filled the queue with, or, where flags alone carry the request,
+with a swap on both sides. A lease or a buffer is dropped with the IRQ-safe queue
+locks released. The hang detector of an earlier owner neither registers for
+nor consumes an emitted job (`amdgpu_navi22_tdr`: its epoch is checked under
+the waker's lock).
 
 The retained platform owner also runs VCN3 idle work as Linux's
 `amdgpu_vcn_idle_work_handler`: VCN_IDLE_TIMEOUT (1 s) after the last use,
@@ -13810,7 +13939,9 @@ keep SYSTEM/SNOOPED. `register_table_heap` brings every registered space of
 the card in line before the card takes jobs: system-RAM tables (mapped
 before the heap existed) move into VRAM bottom-up, VRAM tables lost to S3
 or a recovery are rewritten from the copy; either bumps the space's TLB
-sequence. While the heap is withdrawn a VRAM space takes no new tables
+sequence. A table that finds no VRAM stays in system memory, where its
+parent's entry (SYSTEM|SNOOPED) leads the walk; the next registration tries
+again. While the heap is withdrawn a VRAM space takes no new mappings
 (`Busy`). Navi48 (GC 12.0.x, `gmc_v12_0`) does the same through
 `amdgpu_navi48_boot::{publish_heap, withdraw_heap}`: its client heap and
 `amdgpu_gmc_navi48::Gmc::hdp_flusher()` become the card's table heap on
@@ -15229,17 +15360,41 @@ paths; only the tables differ.
   `store_u64` read and write 8 bytes through the kernel's own mapping.
 - Lifetimes: each VA mapping record holds its buffer (`Arc<GemObject>`, as
   `amdgpu_bo_va` holds its BO) and its `Arc<GemPlacement>` address lease, so `GEM_CLOSE` cannot free pages the tables
-  still point at; a CPU mapping holds it too (`GemState::mapping_object`,
+  still point at. A user's GEM_CLOSE or DESTROY_DUMB of the last handle that an
+  open has for a buffer, an imported one's too, ends the buffer's mappings in
+  that open's address space (`amdgpu_vm::close_handle`,
+  `amdgpu_gem_object_close`). It waits for the space's jobs like an UNMAP, but
+  only a kill ends the wait early, and the call never fails for it: what is
+  left then goes with the address space. The kernel's own synchronous
+  `amdgpu_gem::dispatch` drops the handle alone. A CPU mapping holds it too (`GemState::mapping_object`,
   the card and render nodes' `mmap_lifetime`), as a VMA holds its object. CLEAR and REPLACE split partly covered mappings
   (`amdgpu_vm_bo_clear_mappings`): the remainders keep their records,
   offsets and entries; only the covered range's entries are cleared.
-  Clearing follows the page tables that exist, one leaf table to a hold of
-  the locks, and every entry it clears, a PRT range's too, advances the TLB
-  sequence. A range that needs more tables than a space may hold by itself is
-  ENOMEM before anything changes, for REPLACE too.
+  Clearing follows the page tables that exist, one table to a hold of
+  the lock, and every entry it clears, a PRT range's too, advances the TLB
+  sequence.
+- Page tables (`amdgpu_vm_pt`, `amdgpu_vm_ptes_update`): a mapping is written
+  as naturally aligned fragments, each as long as both the virtual and the
+  physical run allow (`amdgpu_vm_pte_fragment`), in VRAM and in contiguous
+  system memory. A fragment goes to the highest level whose entry is no larger:
+  2 MiB is one PDB0 entry with `AMDGPU_PDE_PTE` and has no leaf table, and a
+  PRT range of a tebibyte is two entries of the root. CLEAR and REPLACE first
+  split what crosses either end of their range into a table that translates the
+  same (`cut_range`); that is all of such an edit that needs memory, and ENOMEM
+  there changes nothing. A table goes with its last entry, and to its allocator
+  only once no job that could walk it is left; the TLB sequence advances
+  before. There is no limit on their number: like a GTT buffer's pages, tables
+  count against half of RAM (`amdgpu_gem::charge_table`), and are ENOMEM beyond.
+- GEM_VA:
   `DRM_IOCTL_AMDGPU_GEM_VA` accepts both the legacy 40-byte and modern 64-byte
   (DRM >= 3.64) layouts, waiting on `input_fence_syncobj_handles` and signaling
   `vm_timeline_syncobj_out` at `vm_timeline_point` once mapping operations complete.
+  As amdgpu_gem_va_ioctl, it checks the address, the flags and the operation
+  (EINVAL) and the buffer's handle (ENOENT) before it waits for an input fence,
+  and the output syncobj (ENOENT) before it changes the space; with
+  `AMDGPU_VM_DELAY_UPDATE` the syncobj gets no fence. UNMAP names a mapping by
+  its buffer (a PRT range with `AMDGPU_VM_PAGE_PRT`) and its first page, not by
+  its size (`amdgpu_vm_bo_unmap`, ENOENT).
   Once a job ran in an address space (`VmState::note_job`), what it drops —
   removed records' buffers, emptied page tables, and the whole space when
   its file closes — waits in the card's deferred list
@@ -15297,12 +15452,12 @@ paths; only the tables differ.
   Implicit sync (amdgpu_cs_sync_rings / amdgpu_cs_submit): the ioctl
   samples each listed BO reservation before taking placement admission and
   validates the snapshot generations and VM kernel-fence epoch under the gate. It
-  collects every unsignalled fence on the reservation of each listed BO
-  and of the user-fence BO as scheduler-side dependencies instead of
-  waiting for them, except fences of the open's own address space
-  (`DrmFence::owner` == `VmState::owner`,
-  `AMDGPU_SYNC_NE_OWNER`); on `EXPLICIT_SYNC` buffers only KERNEL fences
-  are collected; the job
+  collects every unsignalled KERNEL, WRITE and READ fence on the reservation of
+  each listed BO and of the user-fence BO as scheduler-side dependencies instead
+  of waiting for them, except fences of the open's own address space
+  (`DrmFence::owner` == `VmState::owner`, `AMDGPU_SYNC_NE_OWNER`) and, on
+  `EXPLICIT_SYNC` buffers, of any address space. What has no owner (a move, a
+  clear, another device's work) always counts (`amdgpu_sync_test_fence`). The job
   then becomes each of those BOs' WRITE fence. A BO the job does not list
   gets no fence, as in Linux. The `WAIT_FOR_SUBMIT` timeline wait is the
   only dependency wait left in the ioctl (5 s cap); kernel fences stay in
@@ -15358,17 +15513,24 @@ fence (EINVAL). `Submission::fence_buffer` holds the exact placement, through
 `amdgpu_gart` gives the address, which is one of VMID 0's and never a
 client's. A buffer in VRAM is written at its frame-buffer address
 (`amdgpu_bo_gpu_offset`), so also where the CPU does not reach. A buffer in
-system memory gets an entry in the card's window, 510 entries of VMID 0's page
-table that no client VMID's tables hold: `Gmc::gart_window()` is what the 2 MiB
-flat table of Navi48 and GFX11 leaves free, and the end of the GART on RDNA2.
-`attach` hands a card its window each time the queues start, with every entry
-cleared, and `detach` takes it back when they are withdrawn. `writes`, called
-for each job as it is put on its ring, returns the frame's `RingWrites`:
+system memory gets an entry in the card's window, the part of the GART that the
+bring-up leaves free (`Gmc::gart_window()`). No client VMID's tables hold it.
+The GART has the size of its generation (`amdgpu_gart::size`): 512 MiB, or 1 GiB
+on Raphael and Rembrandt, unless the boot argument `amdgpu.gartsize` gives 32 MiB
+or more. Its table lies in VRAM. Ranges of the window are given out from the
+smallest free one that is long enough (`DRM_MM_INSERT_BEST`). `attach` hands a
+card its window each time the queues start, with every client's entry cleared,
+and `detach` takes it back when they are withdrawn. `Range` is memory of the
+driver's own with entries of the window for as long as it lives, at the same
+address across a restart of the queues; the stage of buffer moves (`Stage`) is
+one. SDMA jobs of the kernel start with `kernel_flush` when entries changed since
+the last proven flush. `writes`, called for each job as it is put on its ring,
+returns the frame's `RingWrites`:
 
 - The entry is `page | gart_pte_flags` and stays with its page for later jobs.
-  It is cleared when the page is freed. When all are taken, the one unused for
-  longest is given away, never one that a job on the hardware uses. A job for
-  which none is left waits for one on Navi48, up to its emission deadline, and
+  It is cleared when the page is freed. Clients' fences have 4,096 at most: then
+  the one unused for longest is given away, never one that a job on the hardware
+  uses. A job for which none is left waits for one on Navi48, up to its emission deadline, and
   then ends with an error.
 - The rings flush VMID 0. A job that uses an entry which changed since the last
   proven flush, or that finds freed pages waiting, first invalidates VMID 0

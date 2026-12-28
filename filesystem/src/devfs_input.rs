@@ -56,11 +56,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::mem;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_input::evdev::{
     syn, DeviceCaps, DeviceId, EvdevEvent, EventClock, EventType, Reader, ROUTER,
 };
-use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
@@ -137,8 +137,8 @@ impl NodeKey {
 /// device ids monotonically and never recycles them, so a replugged device
 /// gets a fresh node rather than inheriting the previous occupant's uid/gid —
 /// an invariant pinned by `smoke_evdev_device_ids_are_never_recycled`.
-static EVDEV_NODE_META: IrqSafeSpinLock<Vec<(NodeKey, NodeMeta)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static EVDEV_NODE_META: IrqSafeSpinLock<TcbVec<(NodeKey, NodeMeta)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 fn node_meta(node: NodeKey) -> NodeMeta {
     EVDEV_NODE_META
@@ -410,8 +410,12 @@ impl FileOps for InputEventFile {
     ///
     /// Ref: `evdev.c::evdev_read`.
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let result = self.read_events(buf);
-        Box::pin(async move { result })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let result = self.read_events(buf);
+            Box::pin(async move { result })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// Write events into the device.
@@ -435,31 +439,35 @@ impl FileOps for InputEventFile {
     /// Ref: `uinput.c::uinput_write` (line ~502);
     /// `evdev.c::evdev_write` + `input.c::input_inject_event`.
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let reader = self.reader()?;
-            if !reader.is_valid() || reader.is_revoked() {
-                return Err(FsError::NoDevice);
-            }
-            if self.kind == DeviceKind::Hardware {
-                return self.write_hardware_led(buf);
-            }
-            if buf.len() % LINUX_INPUT_EVENT_SIZE != 0 {
-                return Err(FsError::InvalidPath);
-            }
-            let mut consumed = 0usize;
-            let count = buf.len() / LINUX_INPUT_EVENT_SIZE;
-            for i in 0..count {
-                let src = &buf[i * LINUX_INPUT_EVENT_SIZE..(i + 1) * LINUX_INPUT_EVENT_SIZE];
-                if let Some(mut ev) = unpack_linux_event(src) {
-                    // `input_event` stamps it; the writer's clock may be
-                    // any.
-                    ev.time = narf_time::monotonic_ns();
-                    ROUTER.dispatch(self.device_id, ev);
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            Box::pin(async move {
+                let reader = self.reader()?;
+                if !reader.is_valid() || reader.is_revoked() {
+                    return Err(FsError::NoDevice);
                 }
-                consumed += LINUX_INPUT_EVENT_SIZE;
-            }
-            Ok(consumed)
-        })
+                if self.kind == DeviceKind::Hardware {
+                    return self.write_hardware_led(buf);
+                }
+                if buf.len() % LINUX_INPUT_EVENT_SIZE != 0 {
+                    return Err(FsError::InvalidPath);
+                }
+                let mut consumed = 0usize;
+                let count = buf.len() / LINUX_INPUT_EVENT_SIZE;
+                for i in 0..count {
+                    let src = &buf[i * LINUX_INPUT_EVENT_SIZE..(i + 1) * LINUX_INPUT_EVENT_SIZE];
+                    if let Some(mut ev) = unpack_linux_event(src) {
+                        // `input_event` stamps it; the writer's clock may be
+                        // any.
+                        ev.time = narf_time::monotonic_ns();
+                        ROUTER.dispatch(self.device_id, ev);
+                    }
+                    consumed += LINUX_INPUT_EVENT_SIZE;
+                }
+                Ok(consumed)
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// The hardware-device write path: what a client may send *to* a
@@ -478,6 +486,7 @@ impl FileOps for InputEventFile {
     /// through `ROUTER.dispatch`, which updates the core's state, plays the
     /// effects and fires the producer's output hook.
     fn write_hardware_led(&self, buf: &[u8]) -> Result<usize, FsError> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         if buf.len() % LINUX_INPUT_EVENT_SIZE != 0 {
             return Err(FsError::PermissionDenied);
         }
@@ -515,6 +524,7 @@ impl FileOps for InputEventFile {
     ///
     /// Ref: Linux `drivers/input/evdev.c` — evdev uses major 13.
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let meta = node_meta(NodeKey::Event(self.device_id));
         Stat {
             size: 0,
@@ -531,6 +541,7 @@ impl FileOps for InputEventFile {
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let meta = node_meta(NodeKey::Event(self.device_id));
         (meta.uid, meta.gid)
     }
@@ -539,23 +550,32 @@ impl FileOps for InputEventFile {
     /// [`EVDEV_NODE_META`] so it survives this fd's close and is visible to
     /// the compositor's later open.
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        node_meta_update(NodeKey::Event(self.device_id), |meta| {
-            meta.uid = uid;
-            meta.gid = gid;
-        });
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            node_meta_update(NodeKey::Event(self.device_id), |meta| {
+                meta.uid = uid;
+                meta.gid = gid;
+            });
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     /// `chmod` — udev's `MODE="0660"`. Masked to the permission bits;
     /// the file type is fixed by the node.
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        node_meta_update(NodeKey::Event(self.device_id), |meta| {
-            meta.perms = perms & 0o7777;
-        });
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            node_meta_update(NodeKey::Event(self.device_id), |meta| {
+                meta.perms = perms & 0o7777;
+            });
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         // Linux INPUT_MAJOR = 13; evdev minors start at 64 (event<N> = 64+N).
         // dev_t = (major << 8) | minor for this small-number range. libinput
         // matches this against udev's MAJOR:MINOR for the opened fd.
@@ -565,6 +585,7 @@ impl FileOps for InputEventFile {
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
@@ -572,21 +593,31 @@ impl FileOps for InputEventFile {
     /// while the device exists, `POLLHUP | POLLERR` once it is gone or the
     /// client revoked.
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.reader.as_ref().map_or(0, |r| r.readiness().mask())
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        self.reader.as_ref().map(Reader::readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        match self.reader.as_ref().map(Reader::readiness) {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The read path answers at once — events or would-block — so `sys_read`
     /// polls it once and parks on the readiness cell.
     fn nonblock_read_eagain(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
     /// An event stream: no file position (`stream_open`).
     fn is_stream(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 
@@ -599,6 +630,10 @@ impl FileOps for InputEventFile {
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
         let file = Self::open(self.device_id, self.kind).ok_or(FsError::NoDevice)?;
         Ok(Some(Arc::new(file)))
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
     }
 
     fn ioctl_user<'a>(
@@ -616,6 +651,7 @@ impl Drop for InputEventFile {
     /// descriptor of its open file. Linux lets that close wait for the
     /// driver; here a task sees to it.
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         if let Some(erased) = self.take_effects() {
             narf_scheduler::spawn(erased);
         }
@@ -730,9 +766,9 @@ fn input_alias_name(kind: InputAliasKind, caps: &narf_input::evdev::DeviceCaps) 
 }
 
 static INPUT_BY_ID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 static INPUT_BY_PATH_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
 pub(crate) fn __reset_input_links_for_test() {
     INPUT_BY_ID_LINKS.lock().clear();

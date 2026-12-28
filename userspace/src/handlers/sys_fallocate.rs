@@ -31,7 +31,6 @@ use super::*;
 /// to "fall back to writing zeroes" — took the slow path for what is really
 /// a caller bug.
 pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
-
     let args = *ctx.args();
     let fd = args.arg0 as u32;
     let mode = args.arg1;
@@ -113,6 +112,22 @@ pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EFBIG));
         return;
     }
+    // `fsnotify_file_area_perm`.
+    if let Err(errno) = endpoint.may_write(Some(offset), len as usize) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
+    // `f_op->fallocate` refuses a mode it does not have first.
+    if mode as u32 & !endpoint.ops.fallocate_modes() != 0 {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
+    }
+    // `file_modified`, which the `->fallocate` of ext4, Btrfs and FUSE goes on
+    // with.
+    if let Err(error) = endpoint_remove_privs(&endpoint, task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
+        return;
+    }
     let target_end = offset.saturating_add(len);
     // Excluded from writeback, with the file cache brought into line with
     // whatever the mode did to the file's contents and size afterwards: see
@@ -171,10 +186,7 @@ pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
             // event only for one that succeeded.
             match XattrTarget::File(endpoint.ops.clone()).sync_if_asked(sb_flags) {
                 Ok(()) => {
-                    crate::mqueue::notify_modify_description(
-                        &endpoint.description,
-                        &*endpoint.ops,
-                    );
+                    endpoint.modified();
                     ctx.set_return(SyscallReturn::ok(0));
                 }
                 Err(errno) => ctx.set_return(errno_ret(errno)),

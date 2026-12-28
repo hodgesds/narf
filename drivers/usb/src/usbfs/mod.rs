@@ -766,6 +766,8 @@ pub struct Shared {
     autopump: bool,
     state: IrqSafeSpinLock<FileState>,
     readiness: Readiness,
+    /// Orders [`Shared::refresh_readiness`] calls. Taken before `state`.
+    refresh: IrqSafeSpinLock<()>,
 }
 
 /// The file description: dropping it is `usbdev_release`.
@@ -796,6 +798,12 @@ pub(crate) async fn disconnect_interface(dev: &UsbDev, ifnum: u8) {
         file.destroy(|u| u.ifnum == Some(ifnum)).await;
     }
     dev.release(ifnum, &Owner::File(id));
+}
+
+/// Whether `dev` is on an xHCI, where usbhid programs the endpoints it binds
+/// and leaves its transfer to whoever drops them.
+fn on_xhci(dev: &UsbDev) -> bool {
+    crate::xhci::controller_by_id(dev.controller).is_some()
 }
 
 impl UsbfsFile {
@@ -853,6 +861,7 @@ impl UsbfsFile {
                 next_sync: 1,
             }),
             readiness: Readiness::new(0),
+            refresh: IrqSafeSpinLock::new(()),
         });
         OPEN.lock().push(Arc::downgrade(&shared));
         Arc::new(UsbfsFile(shared))
@@ -876,6 +885,8 @@ impl Drop for UsbfsFile {
     /// `usbdev_release`: release port claims and interfaces, kill every
     /// pending URB and drop what was never reaped.
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let sh = self.0.clone();
         PORT_OWNERS.lock().retain(|(_, _, f)| *f != sh.id);
         let claimed = sh.state.lock().ifclaimed;
@@ -907,6 +918,11 @@ impl Shared {
     }
 
     fn refresh_readiness(&self) {
+        // The look and the publication are one step: a refresh on another
+        // CPU that looked before a completion must not publish after it, or
+        // a poller sleeps on a URB that is there to reap. (Linux
+        // `usbdev_poll` keeps no level, it looks at the lists each time.)
+        let _refresh = self.refresh.lock();
         let (completed, removed) = {
             let st = self.state.lock();
             (st.engine.has_completed(), st.removed)
@@ -2090,13 +2106,16 @@ impl Shared {
                 let Target::Device(dev) = &self.target else {
                     return Err(EBUSY);
                 };
-                if !crate::hid::raw::unbind_interface(dev.controller, dev.slot, ifnum) {
+                if !crate::hid::raw::unbind_interface(dev.controller, dev.slot, ifnum).await {
                     // LINUX-GAP: device-wide kernel bindings cannot be
                     // released per interface.
                     return Err(EBUSY);
                 }
-                // Discard the armed interrupt TRB the binding left behind.
-                if let (Some(pipe), Some(config)) = (self.pipe.as_deref(), dev.active_config()) {
+                // Discard the armed interrupt TRB the binding left behind. An
+                // EHCI, OHCI or UHCI has none, and its endpoints keep their
+                // data toggles.
+                let pipe = self.pipe.as_deref().filter(|_| on_xhci(dev));
+                if let (Some(pipe), Some(config)) = (pipe, dev.active_config()) {
                     if let Some(alt) = desc::find_alt(config, ifnum, dev.alt_setting(ifnum)) {
                         let eps: Vec<u8> = alt
                             .endpoints
@@ -2174,10 +2193,7 @@ impl Shared {
         let Target::Device(dev) = &self.target else {
             return false;
         };
-        let (Some(c), Some(config)) = (
-            crate::xhci::controller_by_id(dev.controller),
-            dev.active_config(),
-        ) else {
+        let Some(config) = dev.active_config() else {
             return false;
         };
         let Some(offset) = crate::hid::raw::hid_interface_offsets(config)
@@ -2187,7 +2203,7 @@ impl Shared {
             return false;
         };
         // The binding programs its own endpoints.
-        if let Some(pipe) = self.pipe.as_deref() {
+        if let Some(pipe) = self.pipe.as_deref().filter(|_| on_xhci(dev)) {
             if let Some(alt) = desc::find_alt(config, iface, 0) {
                 let eps: Vec<u8> = alt
                     .endpoints
@@ -2200,7 +2216,7 @@ impl Shared {
                 }
             }
         }
-        crate::hid::raw::bind_interface(&c, dev, config, offset)
+        crate::hid::raw::bind_interface(dev, config, offset)
             .await
             .is_ok()
     }
@@ -2364,15 +2380,28 @@ impl Shared {
 
 impl FileOps for UsbfsFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let r = self.0.read_at(offset, buf).map_err(fs_error);
-        Box::pin(async move { r })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let r = self.0.read_at(offset, buf).map_err(fs_error);
+            Box::pin(async move { r })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        // `usbdev_file_operations` has no write.
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            // `usbdev_file_operations` has no write.
+            Box::pin(async { Err(FsError::InvalidData) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -2383,13 +2412,18 @@ impl FileOps for UsbfsFile {
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.0.pump();
         self.0.refresh_readiness();
         self.0.readiness.mask()
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.0.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        f(&self.0.readiness);
+        true
     }
 
     node_metadata!();

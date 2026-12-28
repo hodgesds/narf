@@ -67,7 +67,8 @@ fn panic_pending<O>() -> O {
 
 fn smoke_event_bus_create_valid_name() -> TestResult {
     reset_bus();
-    let reg: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let res = create_topic::<u32>(&reg, "user.testd.smoke1", 64);
     match res {
         Ok((_id, _pub)) => TestResult::Pass,
@@ -83,7 +84,8 @@ kernel_test_in!("event_bus", smoke_event_bus_create_valid_name);
 
 fn smoke_event_bus_create_reserved_with_read_cap() -> TestResult {
     reset_bus();
-    let reg: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let parsed = TopicName::parse("user.testd.x");
     if parsed.is_err() {
         return TestResult::Fail("parse of user.testd.x should succeed");
@@ -104,7 +106,8 @@ kernel_test_in!("event_bus", smoke_event_bus_create_reserved_with_read_cap);
 
 fn smoke_event_bus_create_invalid_name() -> TestResult {
     reset_bus();
-    let reg: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if let Err(CreateError::InvalidName) = create_topic::<u32>(&reg, "user.bad name", 16) {
         // Good.
     } else {
@@ -123,8 +126,10 @@ kernel_test_in!("event_bus", smoke_event_bus_create_invalid_name);
 
 fn smoke_event_bus_publish_one_subscriber_in_order() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (_id, publisher) = match create_topic::<u32>(&reg_w, "user.testd.order", 16) {
         Ok(v) => v,
         Err(_) => return TestResult::Fail("create_topic failed"),
@@ -158,8 +163,10 @@ kernel_test_in!("event_bus", smoke_event_bus_publish_one_subscriber_in_order);
 
 fn smoke_event_bus_publish_five_subscribers() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (_id, publisher) = match create_topic::<u32>(&reg_w, "user.testd.fanout", 32) {
         Ok(v) => v,
         Err(_) => return TestResult::Fail("create_topic failed"),
@@ -188,8 +195,10 @@ kernel_test_in!("event_bus", smoke_event_bus_publish_five_subscribers);
 
 fn smoke_event_bus_slow_subscriber_gap() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (_id, publisher) = match create_topic::<u32>(&reg_w, "user.testd.gap", 4) {
         Ok(v) => v,
         Err(_) => return TestResult::Fail("create_topic failed"),
@@ -221,7 +230,8 @@ kernel_test_in!("event_bus", smoke_event_bus_slow_subscriber_gap);
 
 fn smoke_event_bus_publish_after_revoke() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (_id, publisher) = match create_topic::<u32>(&reg_w, "user.testd.rev1", 16) {
         Ok(v) => v,
         Err(_) => return TestResult::Fail("create_topic failed"),
@@ -238,8 +248,10 @@ kernel_test_in!("event_bus", smoke_event_bus_publish_after_revoke);
 
 fn smoke_event_bus_subscriber_revoke() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (_id, _publisher) = create_topic::<u32>(&reg_w, "user.testd.rev2", 16).expect("create");
     let mut sub = lookup_topic::<u32>(&reg_r, "user.testd.rev2").expect("lookup");
     // Bump the subscriber cap's object-table epoch directly to simulate
@@ -265,8 +277,10 @@ struct ArenaEvent {
 
 fn smoke_event_bus_arena_round_trip() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (_id, publisher) = match crate::registry::create_topic_with_arena::<ArenaEvent>(
         &reg_w,
         "user.testd.arena",
@@ -311,8 +325,10 @@ struct FixedEvent {
 
 fn smoke_event_bus_fixed_round_trip() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (_id, publisher) =
         create_topic::<FixedEvent>(&reg_w, "user.testd.fixed", 8).expect("create");
     let mut sub = lookup_topic::<FixedEvent>(&reg_r, "user.testd.fixed").expect("lookup");
@@ -333,7 +349,8 @@ kernel_test_in!("event_bus", smoke_event_bus_fixed_round_trip);
 
 fn smoke_event_bus_audit_mint_emits() -> TestResult {
     reset_bus();
-    let admin: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let admin: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut audit_sub = match audit_subscribe_kernel(&admin) {
         Ok(s) => s,
         Err(_) => return TestResult::Fail("admin subscribe to audit failed"),
@@ -360,7 +377,8 @@ kernel_test_in!("event_bus", smoke_event_bus_audit_mint_emits);
 
 fn smoke_event_bus_audit_admin_only() -> TestResult {
     reset_bus();
-    let user_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let user_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match lookup_topic::<AuditEvent>(&user_r, "system.security.audit") {
         Err(LookupError::AdminOnly) => TestResult::Pass,
         _ => TestResult::Fail("expected AdminOnly"),
@@ -412,8 +430,10 @@ kernel_test_in!("event_bus", smoke_event_bus_name_validation);
 
 fn smoke_event_bus_concurrent_pub_three_subs() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (_id, publisher) = create_topic::<u32>(&reg_w, "user.testd.conc", 32).expect("create");
     let mut subs: alloc::vec::Vec<_> = (0..3)
         .map(|_| lookup_topic::<u32>(&reg_r, "user.testd.conc").expect("lookup"))
@@ -439,8 +459,10 @@ kernel_test_in!("event_bus", smoke_event_bus_concurrent_pub_three_subs);
 
 fn smoke_event_bus_acpi_button_bus_dispatch() -> TestResult {
     reset_bus();
-    let admin: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let admin: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     #[repr(C)]
     enum Btn {
@@ -466,8 +488,10 @@ kernel_test_in!("event_bus", smoke_event_bus_acpi_button_bus_dispatch);
 
 fn smoke_event_bus_async_next_ready() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let (_id, publisher) = create_topic::<u32>(&reg_w, "user.testd.async", 16).expect("create");
     let mut sub = lookup_topic::<u32>(&reg_r, "user.testd.async").expect("lookup");
     publisher.publish(99).expect("publish");

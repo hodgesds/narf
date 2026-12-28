@@ -1776,7 +1776,7 @@ fn smoke_drm_add_carries_devnum_naming_the_udev_db_file() -> TestResult {
         card.extras
             .iter()
             .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| alloc::string::String::from(v.as_str()))
     };
 
     // MAJOR/MINOR are what make the device id `c226:0` rather than

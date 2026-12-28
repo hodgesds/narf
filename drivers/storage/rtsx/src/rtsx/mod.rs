@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Realtek RTSX PCIe SD/microSD card-reader driver.
 //!
@@ -64,7 +65,7 @@ use narf_bus::{
 };
 use narf_capabilities::{Cap, Write};
 use narf_drivers_storage_core::sd_proto::Csd;
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -245,8 +246,11 @@ impl RtsxController {
         // SAFETY: caller-authority.
         let mmio = unsafe { map_bar(device, RTSX_BAR) }.map_err(|_| RtsxError::BarMapFailed)?;
 
-        let cmd_buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| RtsxError::DmaAllocFailed)?;
+        let dma = narf_bus::dma::configure_masked(device, u32::MAX.into())
+            .map_err(|_| RtsxError::DmaAllocFailed)?;
+        let cmd_buf = dma
+            .alloc_coherent(4096, DomainId::DRIVER_1)
+            .map_err(|_| RtsxError::DmaAllocFailed)?;
 
         Ok(RtsxController {
             transport: Arc::new(MmioTransport { mmio, cmd_buf }),

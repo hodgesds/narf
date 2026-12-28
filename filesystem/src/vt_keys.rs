@@ -10,9 +10,7 @@
 //! sequence, combine with the next character, or ask for something
 //! ([`ActKey`]). In `K_RAW` and `K_MEDIUMRAW` it types its code instead.
 //!
-//! LINUX-GAP: the keypad and the cursor keys send what they send at boot. The
-//! escape sequences that switch them (DECCKM, DECKPAM) and LNM are not
-//! interpreted by the console. `SAK`, the keys that dump registers, memory or
+//! LINUX-GAP: `SAK`, the keys that dump registers, memory or
 //! tasks to the kernel log, and the Braille keys do nothing.
 //!
 //! Linux ref: `drivers/tty/vt/keyboard.c`, `drivers/tty/vt/defkeymap.map`.
@@ -20,6 +18,9 @@
 use super::{map_exists, DiacrUc, Kbd, K_HOLE, K_MEDIUMRAW, K_OFF, K_RAW, K_UNICODE};
 use crate::console_tty::{ActKey, SwitchKey};
 use alloc::vec::Vec;
+use narf_console::vt::{
+    byte_to_unicode, unicode_to_byte, KBD_CURSOR, KBD_KEYPAD, KBD_NEWLINE, KBD_REPEAT,
+};
 use narf_input::{KeyCode, KeyEvent, Modifiers};
 
 /// `KT_*`, the types of the entries (`include/uapi/linux/keyboard.h`).
@@ -376,6 +377,9 @@ impl Kbd {
         self.keys.set_down(code, ev.pressed);
 
         let kbd = *self.vt(vt);
+        if rep && kbd.modes & KBD_REPEAT == 0 {
+            return None;
+        }
         let map = (self.keys.shift_state | kbd.slockstate) ^ kbd.lockstate;
         if !map_exists(self, map) {
             self.compute_shift_state();
@@ -428,7 +432,7 @@ impl Kbd {
         out: &mut Vec<u8>,
     ) -> Option<ActKey> {
         match kind {
-            KT_LATIN => self.unicode(vt, u32::from(value), out),
+            KT_LATIN => self.unicode(vt, byte_to_unicode(value), out),
             KT_FN => out.extend_from_slice(self.func(value)),
             KT_SPEC => return self.special(vt, value, rep, out),
             KT_PAD => self.keypad(vt, value, out),
@@ -440,7 +444,7 @@ impl Kbd {
             }
             KT_DEAD2 => self.dead(vt, u32::from(value), out),
             KT_CONS => return Some(ActKey::Switch(SwitchKey::To(u32::from(value) + 1))),
-            KT_CUR => cursor_key(value, out),
+            KT_CUR => cursor_key(value, self.vt(vt).modes, out),
             KT_META if self.vt(vt).meta_esc => out.extend([0x1b, value]),
             KT_META => out.push(value | 0x80),
             KT_ASCII => {
@@ -469,10 +473,14 @@ impl Kbd {
                     self.put(vt, accent, out);
                 }
                 out.push(b'\r');
+                if self.vt(vt).modes & KBD_NEWLINE != 0 {
+                    out.push(b'\n');
+                }
             }
             5 => return Some(ActKey::Break),
             6 => return Some(ActKey::Switch(SwitchKey::Last)),
             7 if !rep => self.vt(vt).leds ^= LED_CAP,
+            8 if self.vt(vt).modes & KBD_KEYPAD != 0 => application_key(b'P', out),
             8 | 19 if !rep => self.vt(vt).leds ^= LED_NUM,
             9 if !rep => return Some(ActKey::Hold),
             12 => return Some(ActKey::Boot),
@@ -489,6 +497,15 @@ impl Kbd {
     /// `k_pad`.
     fn keypad(&mut self, vt: u32, value: u8, out: &mut Vec<u8>) {
         const CHARS: &[u8; 21] = b"0123456789+-*/\r,.?()#";
+        const APPLICATION: &[u8; 21] = b"pqrstuvwxylSRQMnnmPQS";
+        let modes = self.vt(vt).modes;
+        // Shift forces what the keys are otherwise.
+        if modes & KBD_KEYPAD != 0 && self.keys.shift_down[usize::from(KG_SHIFT)] == 0 {
+            if let Some(&key) = APPLICATION.get(usize::from(value)) {
+                application_key(key, out);
+            }
+            return;
+        }
         let digits = self.vt(vt).leds & LED_NUM != 0;
         // Without Num Lock `F_INSERT`, `F_SELECT` and so on, or a cursor key.
         let func = match value {
@@ -512,11 +529,19 @@ impl Kbd {
         if let Some(func) = func {
             out.extend_from_slice(self.func(func));
         } else if let Some(cursor) = cursor {
-            cursor_key(cursor, out);
+            cursor_key(cursor, modes, out);
         } else if value == 5 && !digits {
-            out.extend_from_slice(b"\x1b[G");
+            if modes & KBD_KEYPAD != 0 {
+                application_key(b'G', out);
+            } else {
+                out.extend_from_slice(b"\x1b[G");
+            }
         } else {
             out.extend(CHARS.get(usize::from(value)));
+            // `K_PENTER`.
+            if value == 14 && modes & KBD_NEWLINE != 0 {
+                out.push(b'\n');
+            }
         }
     }
 
@@ -607,18 +632,24 @@ impl Kbd {
             if let Some(c) = char::from_u32(c).filter(|&c| c != '\u{ffff}') {
                 out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
             }
-        } else if let Ok(c) = u8::try_from(c) {
-            // `conv_uni_to_8bit` over the default map.
-            out.push(c);
+        } else {
+            out.extend(unicode_to_byte(c));
         }
     }
 }
 
-/// `k_cur`, `applkey`: a cursor key outside of application mode.
-fn cursor_key(value: u8, out: &mut Vec<u8>) {
-    if let Some(&key) = b"BDCA".get(usize::from(value)) {
-        out.extend([0x1b, b'[', key]);
+/// `k_cur`: a cursor key, in application mode if that is in `modes` (DECCKM).
+fn cursor_key(value: u8, modes: u8, out: &mut Vec<u8>) {
+    match b"BDCA".get(usize::from(value)) {
+        Some(&key) if modes & KBD_CURSOR != 0 => application_key(key, out),
+        Some(&key) => out.extend([0x1b, b'[', key]),
+        None => {}
     }
+}
+
+/// `applkey` with its mode on.
+fn application_key(key: u8, out: &mut Vec<u8>) {
+    out.extend([0x1b, b'O', key]);
 }
 
 /// `emulate_raw`: the scancodes of set 1 for `code`, `up` in bit 7.

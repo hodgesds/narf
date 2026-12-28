@@ -334,26 +334,40 @@ impl SpidevFile {
 
 impl FileOps for SpidevFile {
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let len = buf.len().min(MAX_TRANSFER);
-            let mut tx = alloc::vec![0u8; len];
-            let mut rx = alloc::vec![0u8; len];
-            self.transfer(&mut tx, &mut rx)
-                .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
-            buf[..len].copy_from_slice(&rx);
-            Ok(len)
-        })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            Box::pin(async move {
+                let len = buf.len().min(MAX_TRANSFER);
+                let mut tx = alloc::vec![0u8; len];
+                let mut rx = alloc::vec![0u8; len];
+                self.transfer(&mut tx, &mut rx)
+                    .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
+                buf[..len].copy_from_slice(&rx);
+                Ok(len)
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let len = buf.len().min(MAX_TRANSFER);
-            let mut tx = buf[..len].to_vec();
-            let mut rx = alloc::vec![0u8; len];
-            self.transfer(&mut tx, &mut rx)
-                .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
-            Ok(len)
-        })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            Box::pin(async move {
+                let len = buf.len().min(MAX_TRANSFER);
+                let mut tx = buf[..len].to_vec();
+                let mut rx = alloc::vec![0u8; len];
+                self.transfer(&mut tx, &mut rx)
+                    .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
+                Ok(len)
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -368,6 +382,8 @@ impl FileOps for SpidevFile {
         })
     }
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         Stat {
             size: 0,
             blocks: 0,
@@ -379,12 +395,18 @@ impl FileOps for SpidevFile {
         }
     }
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         narf_filesystem::devfs::linux_makedev(SPIDEV_MAJOR, self.nr as u32)
     }
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         narf_filesystem::devfs::char_device_inode(self.rdev())
     }
     fn is_stream(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         true
     }
 }

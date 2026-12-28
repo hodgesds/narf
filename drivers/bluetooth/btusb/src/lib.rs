@@ -64,7 +64,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "USB Bluetooth HCI controller",
-        target_domain: "net",
+        target_domain: "input",
         required_caps: "BusDevice:Write,Bluetooth:Write",
     },
     register: do_register => i32,

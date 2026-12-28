@@ -711,7 +711,8 @@ fn runtime_pm_pci_owner_feeds_the_pme_poll_list() -> TestResult {
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let sleep = Arc::new(Sleep(IrqSafeSpinLock::new(0)));
     let io: Arc<dyn PciSleepIo> = sleep.clone();
     let dev_pm = PciDevPm::with_io(cap, device, io, None, true);

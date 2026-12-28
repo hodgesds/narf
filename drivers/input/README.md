@@ -19,7 +19,10 @@ transport sit specialized HID bindings — keyboard, touch, multitouch
 (with multitouch feature handling), Elan panels, HID-over-RMI, and HID
 sensors. There are also direct-protocol drivers: a Goodix touchscreen
 driver, a Synaptics RMI4 touchpad core, a Wacom digitizer, and a
-Windows-Precision-style device path.
+Windows-Precision-style device path. Sony's DualShock 4 and DualSense
+game controllers have a driver on the transport-neutral HID layer
+(`playstation/`), which serves them over USB and, through `/dev/uhid`,
+over Bluetooth.
 
 Each driver's role is narrow: claim its device, decode its reports or
 raw packets, and emit events upstream. The reusable decoding logic —

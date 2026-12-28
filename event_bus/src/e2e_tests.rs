@@ -95,8 +95,10 @@ impl TestEvent {
 
 fn e2e_single_pub_single_sub_fifo() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     let (_id, publisher) = match create_topic::<TestEvent>(&reg_w, "user.e2e.fifo1", 16) {
         Ok(v) => v,
@@ -159,8 +161,10 @@ kernel_test_in!("event_bus", e2e_single_pub_single_sub_fifo);
 
 fn e2e_fanout_three_subscribers() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     let (_id, publisher) = match create_topic::<TestEvent>(&reg_w, "user.e2e.fanout", 32) {
         Ok(v) => v,
@@ -224,8 +228,10 @@ kernel_test_in!("event_bus", e2e_fanout_three_subscribers);
 
 fn e2e_slow_subscriber_gap_signal() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // Capacity 8.
     let (_id, publisher) = match create_topic::<TestEvent>(&reg_w, "user.e2e.gap1", 8) {
@@ -275,8 +281,10 @@ kernel_test_in!("event_bus", e2e_slow_subscriber_gap_signal);
 
 fn e2e_post_gap_resume() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // Capacity 4, publish 8 → two full wraps.
     let (_id, publisher) = match create_topic::<TestEvent>(&reg_w, "user.e2e.gap2", 4) {
@@ -328,8 +336,10 @@ kernel_test_in!("event_bus", e2e_post_gap_resume);
 
 fn e2e_late_join_sees_new_only() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     let (_id, publisher) = match create_topic::<TestEvent>(&reg_w, "user.e2e.latejoin", 16) {
         Ok(v) => v,
@@ -386,7 +396,8 @@ kernel_test_in!("event_bus", e2e_late_join_sees_new_only);
 
 fn e2e_publisher_cap_revoked() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     let (_id, publisher) = match create_topic::<TestEvent>(&reg_w, "user.e2e.pubrev", 16) {
         Ok(v) => v,
@@ -420,8 +431,10 @@ kernel_test_in!("event_bus", e2e_publisher_cap_revoked);
 
 fn e2e_subscriber_cap_revoked() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     let (_id, publisher) =
         create_topic::<TestEvent>(&reg_w, "user.e2e.subrev", 16).expect("create");
@@ -468,7 +481,8 @@ fn e2e_reserved_prefix_rejected_for_user_cap() -> TestResult {
     // To exercise the reserved-prefix path from a pure user context we
     // construct a bogus prefix that is not in RESERVED_ROOTS and not
     // "user" — the registry must return `CreateError::Reserved`.
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // "daemon" is not a reserved root and is not "user" — must be rejected.
     match create_topic::<TestEvent>(&reg_w, "daemon.internal.event", 16) {
@@ -501,8 +515,10 @@ struct ArenaTestEvent {
 
 fn e2e_arena_variable_payload() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // 128 bytes per arena slot — bigger than a typical fixed slot.
     let (_id, publisher) =
@@ -555,7 +571,8 @@ kernel_test_in!("event_bus", e2e_arena_variable_payload);
 
 fn e2e_audit_log_captures_mint() -> TestResult {
     reset_bus();
-    let admin: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let admin: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // Subscribe to the audit topic first (before minting the
     // privileged topic so the subscriber's cursor is at head).
@@ -603,7 +620,8 @@ fn e2e_audit_subscribe_rejects_non_kernel() -> TestResult {
     // A `Cap<TopicRegistry, Read>` is the non-privileged user cap.
     // `lookup_topic::<AuditEvent>` must return `AdminOnly` for the
     // audit topic, regardless of how many other topics exist.
-    let user_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let user_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     match lookup_topic::<AuditEvent>(&user_r, "system.security.audit") {
         Err(LookupError::AdminOnly) => TestResult::Pass,
@@ -652,8 +670,10 @@ struct MirrorNotifyEvent {
 
 fn e2e_acpi_notify_migrated_shape() -> TestResult {
     reset_bus();
-    let reg_w: Cap<TopicRegistry, Write> = Cap::bootstrap();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_w: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // Exact same call the migrated bus::acpi_notify::init() makes:
     // create a topic on the reserved "acpi." root, capacity 64.

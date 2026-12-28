@@ -7,6 +7,7 @@
 //! These Rust helpers retain the compatibility limitations documented below;
 //! this provenance does not claim complete ACPICA conversion support.
 
+use crate::shared::{shared_bytes, shared_vec, SharedString, SharedVec};
 use crate::{AmlError, Value};
 
 /// ACPI 6.5 §19.6.86 LEqual semantics: Integer/Integer compare
@@ -26,14 +27,14 @@ pub(super) fn values_equal(a: &Value, b: &Value) -> bool {
 /// buffer; String → UTF-8 bytes + trailing NUL; Buffer → identity.
 pub(super) fn to_buffer(v: &Value) -> Value {
     match v {
-        Value::Integer(n) => Value::Buffer(n.to_le_bytes().to_vec()),
+        Value::Integer(n) => Value::Buffer(shared_bytes(&n.to_le_bytes())),
         Value::String(s) => {
-            let mut b = s.as_bytes().to_vec();
+            let mut b = shared_bytes(s.as_bytes());
             b.push(0);
             Value::Buffer(b)
         }
         Value::Buffer(b) => Value::Buffer(b.clone()),
-        Value::Package(_) => Value::Buffer(alloc::vec::Vec::new()),
+        Value::Package(_) => Value::Buffer(shared_vec()),
     }
 }
 
@@ -61,18 +62,18 @@ pub(super) fn to_integer(v: &Value) -> Value {
 /// NUL byte or `len` bytes, whichever comes first. `len = u64::MAX`
 /// (the spec sentinel "ones") means "until NUL or end".
 pub(super) fn to_string(v: &Value, len: u64) -> Value {
-    let bytes: alloc::vec::Vec<u8> = match v {
+    let bytes: SharedVec<u8> = match v {
         Value::Buffer(b) => b.clone(),
-        Value::String(s) => s.as_bytes().to_vec(),
-        Value::Integer(n) => n.to_le_bytes().to_vec(),
-        Value::Package(_) => alloc::vec::Vec::new(),
+        Value::String(s) => shared_bytes(s.as_bytes()),
+        Value::Integer(n) => shared_bytes(&n.to_le_bytes()),
+        Value::Package(_) => shared_vec(),
     };
     let cap = if len == u64::MAX || len > bytes.len() as u64 {
         bytes.len()
     } else {
         len as usize
     };
-    let mut out = alloc::string::String::new();
+    let mut out = SharedString::new();
     for &b in bytes.iter().take(cap) {
         if b == 0 {
             break;
@@ -88,13 +89,13 @@ pub(super) fn to_decimal_string(v: &Value) -> Value {
     use core::fmt::Write as _;
     match v {
         Value::Integer(n) => {
-            let mut s = alloc::string::String::new();
+            let mut s = SharedString::new();
             let _ = write!(&mut s, "{}", n);
             Value::String(s)
         }
         Value::String(s) => Value::String(s.clone()),
         Value::Buffer(b) => {
-            let mut s = alloc::string::String::new();
+            let mut s = SharedString::new();
             for (i, byte) in b.iter().enumerate() {
                 if i > 0 {
                     s.push(',');
@@ -103,7 +104,7 @@ pub(super) fn to_decimal_string(v: &Value) -> Value {
             }
             Value::String(s)
         }
-        Value::Package(_) => Value::String(alloc::string::String::new()),
+        Value::Package(_) => Value::String(SharedString::new()),
     }
 }
 
@@ -113,13 +114,13 @@ pub(super) fn to_hex_string(v: &Value) -> Value {
     use core::fmt::Write as _;
     match v {
         Value::Integer(n) => {
-            let mut s = alloc::string::String::new();
+            let mut s = SharedString::new();
             let _ = write!(&mut s, "{:X}", n);
             Value::String(s)
         }
         Value::String(s) => Value::String(s.clone()),
         Value::Buffer(b) => {
-            let mut s = alloc::string::String::new();
+            let mut s = SharedString::new();
             for (i, byte) in b.iter().enumerate() {
                 if i > 0 {
                     s.push(',');
@@ -128,7 +129,7 @@ pub(super) fn to_hex_string(v: &Value) -> Value {
             }
             Value::String(s)
         }
-        Value::Package(_) => Value::String(alloc::string::String::new()),
+        Value::Package(_) => Value::String(SharedString::new()),
     }
 }
 
@@ -182,7 +183,7 @@ pub(super) fn concatenate(a: &Value, b: &Value) -> Value {
         Value::Integer(x) => {
             // Integer + anything → buffer of `x` then `b` coerced
             // to buffer.
-            let mut out = x.to_le_bytes().to_vec();
+            let mut out = shared_bytes(&x.to_le_bytes());
             if let Value::Buffer(b2) = to_buffer(b) {
                 out.extend_from_slice(&b2);
             }

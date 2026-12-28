@@ -36,6 +36,7 @@
 extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use zeroize::{Zeroize, Zeroizing};
@@ -245,15 +246,15 @@ pub fn begin_consume_initiation(
 /// A keypair's role in its peer's set (`noise_keypairs`).
 #[derive(Debug, Default)]
 pub struct Keypairs {
-    pub previous: Option<alloc::sync::Arc<Keypair>>,
-    pub current: Option<alloc::sync::Arc<Keypair>>,
+    pub previous: Option<TcbArc<Keypair>>,
+    pub current: Option<TcbArc<Keypair>>,
     /// A responder's keypair awaiting the initiator's first data packet.
-    pub next: Option<alloc::sync::Arc<Keypair>>,
+    pub next: Option<TcbArc<Keypair>>,
 }
 
 impl Keypairs {
     /// Every keypair, for index-table cleanup.
-    pub fn all(&self) -> impl Iterator<Item = &alloc::sync::Arc<Keypair>> {
+    pub fn all(&self) -> impl Iterator<Item = &TcbArc<Keypair>> {
         [&self.previous, &self.current, &self.next]
             .into_iter()
             .flatten()
@@ -263,10 +264,7 @@ impl Keypairs {
     /// current, or an unconfirmed next, becomes previous); the responder
     /// holds it as next until the initiator's first data packet confirms
     /// it, and drops its previous. Returns the keypairs that left the set.
-    pub fn add(
-        &mut self,
-        new: alloc::sync::Arc<Keypair>,
-    ) -> alloc::vec::Vec<alloc::sync::Arc<Keypair>> {
+    pub fn add(&mut self, new: TcbArc<Keypair>) -> alloc::vec::Vec<TcbArc<Keypair>> {
         let mut gone = alloc::vec::Vec::new();
         if new.is_initiator {
             if let Some(next) = self.next.take() {
@@ -287,15 +285,8 @@ impl Keypairs {
     /// A data packet arrived on `kp`. If it is the pending next keypair it
     /// becomes current (key confirmation); returns `true` then, and the
     /// keypair that left the set.
-    pub fn received_with(
-        &mut self,
-        kp: &alloc::sync::Arc<Keypair>,
-    ) -> (bool, Option<alloc::sync::Arc<Keypair>>) {
-        if !self
-            .next
-            .as_ref()
-            .is_some_and(|n| alloc::sync::Arc::ptr_eq(n, kp))
-        {
+    pub fn received_with(&mut self, kp: &TcbArc<Keypair>) -> (bool, Option<TcbArc<Keypair>>) {
+        if !self.next.as_ref().is_some_and(|n| TcbArc::ptr_eq(n, kp)) {
             return (false, None);
         }
         let next = self.next.take();
@@ -306,7 +297,7 @@ impl Keypairs {
     }
 
     /// Take every keypair out (`wg_noise_keypairs_clear`).
-    pub fn clear(&mut self) -> alloc::vec::Vec<alloc::sync::Arc<Keypair>> {
+    pub fn clear(&mut self) -> alloc::vec::Vec<TcbArc<Keypair>> {
         [self.previous.take(), self.current.take(), self.next.take()]
             .into_iter()
             .flatten()

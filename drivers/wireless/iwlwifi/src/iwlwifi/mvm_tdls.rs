@@ -358,7 +358,7 @@ impl Owner {
         ethernet: &[u8],
         bssid: [u8; 6],
         assist: u32,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<bool, &'static str> {
         let qos = self
             .power
@@ -397,7 +397,7 @@ impl Owner {
         header: usize,
         rate: Option<u32>,
         assist: u32,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         self.fresh_data_policy(policy).await?;
         let result = {
@@ -471,7 +471,7 @@ impl Owner {
         &mut self,
         actions: Vec<Action>,
         control: &tdls::Control,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if self.phase != Phase::DataPrepared || self.station_tdls_bssid().is_none() {
             // The association went away; Control::sync drops the peers.
@@ -496,7 +496,7 @@ impl Owner {
         &mut self,
         action: Action,
         control: &tdls::Control,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         match action {
             Action::Add { mac, wme } => self.tdls_add(mac, wme, control, policy).await,
@@ -540,7 +540,7 @@ impl Owner {
         mac: [u8; 6],
         wme: bool,
         control: &tdls::Control,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         self.ensure_tdls_peers()?;
         let peers = self.tdls_peers().ok_or("MVM TDLS peers absent")?;
@@ -581,7 +581,7 @@ impl Owner {
         wme: bool,
         aid: u16,
         rates: &[u8],
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let Some((index, id)) = self.tdls_peers().and_then(|peers| {
             let index = peers.links.find(mac)?;
@@ -635,7 +635,7 @@ impl Owner {
         &mut self,
         mac: [u8; 6],
         key: Option<(security::Key, u64)>,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let Some((index, id, old)) = self.tdls_peers().and_then(|peers| {
             let index = peers.links.find(mac)?;
@@ -676,7 +676,7 @@ impl Owner {
     async fn tdls_config(
         &mut self,
         control: &tdls::Control,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let Some(peers) = self.tdls_peers().filter(|peers| peers.config) else {
             return Ok(());
@@ -698,7 +698,7 @@ impl Owner {
     /// the time event of `iwl_mvm_protect_session`.
     async fn tdls_protect(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         self.ensure_tdls_peers()?;
         let Some(session) = self.tdls_peers().map(|peers| peers.session_protection) else {
@@ -740,7 +740,7 @@ impl Owner {
     /// or a late start is only logged by mvm; discovery goes on.
     async fn tdls_protect_time_event(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if !matches!(
             self.hardware.version(1, TIME_EVENT_CMD).map(|v| v.0),
@@ -813,7 +813,7 @@ impl Owner {
     async fn tdls_frame(
         &mut self,
         frame: narf_wireless::tdls::Frame,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let bssid = self
             .station_tdls_bssid()

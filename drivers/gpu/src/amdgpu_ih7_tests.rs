@@ -86,7 +86,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
             copies: 0,
             sticky: false,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             oss: OSS,
             gc: GC,

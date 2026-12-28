@@ -90,8 +90,9 @@ pub type ResetPrepareHook =
 /// reset (and the config-space restore).
 pub type ResetDoneHook = fn(device: BusDevice, cap: &Cap<BusDeviceCap, Write>);
 
-static HOOKS: IrqSafeSpinLock<Vec<(&'static str, ResetPrepareHook, ResetDoneHook)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static HOOKS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(&'static str, ResetPrepareHook, ResetDoneHook)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register driver `name`'s `reset_prepare` (quiesce, drop hardware
 /// state) and `reset_done` (re-initialise) callbacks.
@@ -127,7 +128,8 @@ struct Methods {
 /// Filled by [`probe_methods`] once per function (and once more when the
 /// ACPI provider arrives). Probing only reads capabilities: no method
 /// runs, nothing is written.
-static METHODS: IrqSafeSpinLock<Vec<Methods>> = IrqSafeSpinLock::new(Vec::new());
+static METHODS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Methods>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub(crate) fn sleep_ms(ms: u64) {
     let _ = narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_ms(ms));

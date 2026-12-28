@@ -644,6 +644,12 @@ fn count_drop(bearer: usize, kind: DropKind) {
 
 // ─── RX delivery ─────────────────────────────────────────────────────────────
 
+/// Where the task that calls [`deliver_ntb`] runs: on one CPU, as what GRO
+/// holds for its frames belongs to that CPU.
+pub fn rx_pump_spec() -> narf_scheduler::TaskSpec {
+    narf_net::napi::polled_pump_spec()
+}
+
 /// Deliver one received NTB to its streams. IPS datagrams go to
 /// their session's netdev, each wrapped in a synthesized Ethernet
 /// header — destination = the iface MAC, source = zero, ethertype

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! ISO 9660 Volume management — descriptor walk, mount, sector I/O.
 //!
@@ -27,7 +28,7 @@ use alloc::vec;
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_filesystem::{DirOps, FsError, FsInstance};
-use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
+use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -40,7 +41,7 @@ use super::SECTOR_SIZE;
 /// Cap → DmaBuffer pair owned by an `Iso9660Volume`. Minted once at
 /// `mount()` via `narf_io::register_with_cap`; every sector read
 /// derives a `Read` cap from this `Write` cap (per memory:
-/// `Cap::bootstrap()` is forbidden in hot paths). Drop calls
+/// `Cap::bootstrap_with` is forbidden in hot paths). Drop calls
 /// `unregister`, releasing the registry slot and the underlying
 /// frame.
 #[derive(Debug)]
@@ -180,15 +181,18 @@ impl<B: BlockDevice + 'static> Iso9660Volume<B> {
         domain: DomainId,
         opts: crate::mount_opts::IsoOpts,
     ) -> Result<Arc<Self>, FsError> {
-        if device.logical_block_size() as usize != SECTOR_SIZE {
-            return Err(FsError::Unsupported);
+        match device.logical_block_size() as usize {
+            SECTOR_SIZE => {}
+            // The disk's blocks are above the volume's: EINVAL.
+            larger if larger > SECTOR_SIZE => return Err(FsError::InvalidData),
+            _ => return Err(FsError::Unsupported),
         }
 
         // Allocate + register the volume's per-mount scratch
         // buffer. Capacity: one logical sector. Mints exactly one
         // object-table slot for the lifetime of the volume.
         let buffer =
-            alloc_coherent(SECTOR_SIZE, domain).map_err(|_| FsError::Io(BlockError::IOError))?;
+            alloc_staging(SECTOR_SIZE, domain).map_err(|_| FsError::Io(BlockError::IOError))?;
         let cap = register_with_cap(buffer);
         let io = VolumeIo { cap };
 

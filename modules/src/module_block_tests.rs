@@ -10,8 +10,6 @@
 //! with real module text driving a real controller is `cargo narf
 //! nvme-module-block-smoke`.
 
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
@@ -32,11 +30,13 @@ const DMA: Endpoint = Endpoint::Dma {
 };
 
 /// `(cookie, op, lba, count)` of every request the fake callback saw.
-static CALLS: IrqSafeSpinLock<Vec<(u64, u32, u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static CALLS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u32, u64, u32)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// What the fake callback returns.
 static RESULT: AtomicI32 = AtomicI32::new(0);
 /// Copy results the fake callback collected while a request ran.
-static COPIES: IrqSafeSpinLock<Vec<i32>> = IrqSafeSpinLock::new(Vec::new());
+static COPIES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<i32>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// Request id the fake callback saw last.
 static LAST_REQUEST: AtomicU64 = AtomicU64::new(0);
 
@@ -83,7 +83,7 @@ fn disk_named(name: &str) -> Option<ModuleDisk> {
         .lock()
         .iter()
         .find(|d| d.name == name)
-        .map(|d| ModuleDisk(Arc::clone(d)))
+        .map(|d| ModuleDisk(narf_lib::tcb_arena::TcbArc::clone(d)))
 }
 
 fn reset() {
@@ -116,7 +116,7 @@ fn smoke_module_block_register_validates() -> TestResult {
         (
             &b"mblkt"[..],
             DiskSpec {
-                lba_size: 8192,
+                lba_size: 1 << 17,
                 ..spec(64, 8, 0)
             },
         ),

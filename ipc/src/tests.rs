@@ -292,7 +292,9 @@ fn smoke_exit_gate_buffer_handoff() -> TestResult {
                 core::ptr::write_volatile(dst.add(i), *b);
             }
         }
-        let cap: Cap<DmaBuffer, Read> = Cap::<DmaBuffer, Read>::bootstrap();
+        let cap: Cap<DmaBuffer, Read> =
+            Cap::<DmaBuffer, Read>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         let _ = tx.send(Handoff { buf, cap }).await;
         // Producer drops tx here; consumer finishes its recv.
     });
@@ -385,7 +387,9 @@ fn smoke_exit_gate_revoked_cap_rejected() -> TestResult {
         let Ok(buf) = alloc_coherent(16, DomainId::DRIVER_0) else {
             return;
         };
-        let cap: Cap<DmaBuffer, Read> = Cap::<DmaBuffer, Read>::bootstrap();
+        let cap: Cap<DmaBuffer, Read> =
+            Cap::<DmaBuffer, Read>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         let cap_clone = cap; // Cap is Copy
         let sent = tx
             .send(Handoff {

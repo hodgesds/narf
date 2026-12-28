@@ -534,8 +534,8 @@ pub(crate) struct GateTrace {
 /// A gate attempt slower than this is reported above debug level.
 const GATE_SLOW_NS: u64 = 100_000_000;
 
-static LAST_GATE: narf_lib::sync::IrqSafeSpinLock<Option<GateTrace>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static LAST_GATE: narf_lib::sync::SharedRegistryLock<Option<GateTrace>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// The most recent gate attempt (read by the kernel tests).
 #[cfg(feature = "kernel-test")]
@@ -583,8 +583,8 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The media engines are gated: the idle work has nothing to do until the
 /// next `begin_use`, so its task parks instead of polling.
 static MEDIA_ASLEEP: AtomicBool = AtomicBool::new(false);
-static IDLE_WAKER: narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static IDLE_WAKER: narf_lib::sync::SharedRegistryLock<Option<core::task::Waker>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 fn wake_idle_work() {
     MEDIA_ASLEEP.store(false, Ordering::Release);
@@ -635,37 +635,42 @@ pub(crate) fn gate_failed(error: &crate::amdgpu_navi22_boot::Error) {
 pub(crate) fn start() {
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     MEDIA_ASLEEP.store(false, Ordering::Release);
-    narf_scheduler::spawn(async move {
-        // Linux queues `idle_work` VCN_IDLE_TIMEOUT after a ring's last use.
-        let mut delay = IDLE_NS;
-        loop {
-            // Gated or unusable media: no idle work until the next use
-            // (Linux queues `idle_work` from `ring_end_use` only).
-            if MEDIA_ASLEEP.load(Ordering::Acquire) {
-                media_in_use(epoch).await;
-                delay = IDLE_NS;
+    // DRIVER_2: media idle gating on this GPU under the client
+    // owner lock; scalar epoch/asleep state, no client buffers.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            // Linux queues `idle_work` VCN_IDLE_TIMEOUT after a ring's last use.
+            let mut delay = IDLE_NS;
+            loop {
+                // Gated or unusable media: no idle work until the next use
+                // (Linux queues `idle_work` from `ring_end_use` only).
+                if MEDIA_ASLEEP.load(Ordering::Acquire) {
+                    media_in_use(epoch).await;
+                    delay = IDLE_NS;
+                }
+                narf_time::SleepUntil::new(narf_time::Deadline::after_ns(delay).as_instant()).await;
+                if EPOCH.load(Ordering::Acquire) != epoch {
+                    return;
+                }
+                let mut owner = crate::amdgpu_rdna2_client::lock().await;
+                if EPOCH.load(Ordering::Acquire) != epoch {
+                    return;
+                }
+                let Some(mut boot) = owner.media() else {
+                    return;
+                };
+                if let Err(error) = boot.idle_media(narf_time::monotonic_ns()).await {
+                    gate_failed(&error);
+                    return;
+                }
+                match boot.media_idle_recheck(narf_time::monotonic_ns()) {
+                    Some(ns) => delay = ns,
+                    // Parked under the owner, which `begin_use` also holds, so its
+                    // `wake_idle_work` cannot fall between this and the park.
+                    None => MEDIA_ASLEEP.store(true, Ordering::Release),
+                }
             }
-            narf_time::SleepUntil::new(narf_time::Deadline::after_ns(delay).as_instant()).await;
-            if EPOCH.load(Ordering::Acquire) != epoch {
-                return;
-            }
-            let mut owner = crate::amdgpu_rdna2_client::lock().await;
-            if EPOCH.load(Ordering::Acquire) != epoch {
-                return;
-            }
-            let Some(mut boot) = owner.media() else {
-                return;
-            };
-            if let Err(error) = boot.idle_media(narf_time::monotonic_ns()).await {
-                gate_failed(&error);
-                return;
-            }
-            match boot.media_idle_recheck(narf_time::monotonic_ns()) {
-                Some(ns) => delay = ns,
-                // Parked under the owner, which `begin_use` also holds, so its
-                // `wake_idle_work` cannot fall between this and the park.
-                None => MEDIA_ASLEEP.store(true, Ordering::Release),
-            }
-        }
-    });
+        },
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }

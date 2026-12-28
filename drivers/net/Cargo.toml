@@ -33,6 +33,7 @@ narf-drivers-net-bnxt      = { path = "bnxt", optional = true }
 narf-drivers-net-cxgb4     = { path = "cxgb4", optional = true }
 narf-drivers-net-e100      = { path = "e100", optional = true }
 narf-drivers-net-e1000     = { path = "e1000", optional = true }
+narf-drivers-net-ena       = { path = "ena", optional = true }
 narf-drivers-net-enic      = { path = "enic", optional = true }
 narf-drivers-net-forcedeth = { path = "forcedeth", optional = true }
 narf-drivers-net-genet     = { path = "genet", optional = true }
@@ -67,6 +68,7 @@ default = [
     "cxgb4",
     "e100",
     "e1000",
+    "ena",
     "enic",
     "forcedeth",
     "genet",
@@ -82,7 +84,10 @@ default = [
     "vmxnet3",
 ]
 # The smokes of the drivers that gate theirs; the others always link them.
-kernel-test = ["narf-drivers-net-e100?/kernel-test"]
+kernel-test = [
+    "narf-drivers-net-e100?/kernel-test",
+    "narf-drivers-net-ena?/kernel-test",
+]
 aqc1xx = ["dep:narf-drivers-net-aqc1xx"]
 atheros = ["dep:narf-drivers-net-atheros"]
 bnxt = ["dep:narf-drivers-net-bnxt"]
@@ -128,6 +133,7 @@ atheros-module-only = ["atheros"]
 # Developer/CI QEMU profile: put the first registered NIC on SLIRP's static
 # 10.0.2.15/24 lease. Production networking remains userspace-configured.
 qemu-static-ipv4 = []
+ena = ["dep:narf-drivers-net-ena"]
 enic = ["dep:narf-drivers-net-enic"]
 forcedeth = ["dep:narf-drivers-net-forcedeth"]
 genet = ["dep:narf-drivers-net-genet"]

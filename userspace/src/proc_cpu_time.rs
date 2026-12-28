@@ -25,6 +25,7 @@
 //! released is counted exactly once: in the live sum before, in the dead
 //! total after.
 
+#[cfg(any(test, feature = "kernel-test"))]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -88,7 +89,7 @@ impl Usage {
 
 #[derive(Debug, Default)]
 struct Inner {
-    members: Vec<Arc<TaskCputime>>,
+    members: Vec<narf_lib::tcb_arena::TcbArc<TaskCputime>>,
     dead: Usage,
     children: Usage,
     /// `sig->maxrss` and `sig->cmaxrss`, in pages.
@@ -119,9 +120,13 @@ impl Inner {
 
 impl ProcessCputime {
     /// A thread joined the group (fork leader or `CLONE_THREAD` sibling).
-    pub(crate) fn join(&self, thread: &Arc<TaskCputime>) {
+    pub(crate) fn join(&self, thread: &narf_lib::tcb_arena::TcbArc<TaskCputime>) {
         let mut inner = self.inner.lock();
-        if !inner.members.iter().any(|m| Arc::ptr_eq(m, thread)) {
+        if !inner
+            .members
+            .iter()
+            .any(|m| narf_lib::tcb_arena::TcbArc::ptr_eq(m, thread))
+        {
             inner.members.push(thread.clone());
         }
     }
@@ -129,10 +134,14 @@ impl ProcessCputime {
     /// A thread left the group (released): its usage moves to the dead
     /// total under the same lock that readers take. No timer waits for the
     /// clocks after the last one (`posix_cpu_timers_exit_group`).
-    pub(crate) fn leave(&self, thread: &Arc<TaskCputime>) {
+    pub(crate) fn leave(&self, thread: &narf_lib::tcb_arena::TcbArc<TaskCputime>) {
         let last = {
             let mut inner = self.inner.lock();
-            if let Some(index) = inner.members.iter().position(|m| Arc::ptr_eq(m, thread)) {
+            if let Some(index) = inner
+                .members
+                .iter()
+                .position(|m| narf_lib::tcb_arena::TcbArc::ptr_eq(m, thread))
+            {
                 let gone = inner.members.swap_remove(index);
                 inner.dead = inner.dead.plus(Usage::of_thread(&gone));
             }
@@ -206,8 +215,8 @@ impl ProcessCputime {
 #[cfg(any(test, feature = "kernel-test"))]
 fn group_accounting_is_exact() -> bool {
     let group = Arc::new(ProcessCputime::default());
-    let leader = Arc::new(TaskCputime::new());
-    let sibling = Arc::new(TaskCputime::new());
+    let leader = narf_lib::tcb_arena::TcbArc::new(TaskCputime::new());
+    let sibling = narf_lib::tcb_arena::TcbArc::new(TaskCputime::new());
     group.join(&leader);
     group.join(&sibling);
     group.join(&sibling);

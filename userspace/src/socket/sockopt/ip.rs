@@ -136,8 +136,10 @@ impl SocketFile {
                 OK
             }
             IP_BIND_ADDRESS_NO_PORT => {
-                // LINUX-GAP: IP_BIND_ADDRESS_NO_PORT — stored and reported;
-                // bind() still reserves an ephemeral port immediately.
+                // A TCP bind() to port 0 leaves the port open
+                // (`tcp_bind_port`).
+                // LINUX-GAP: IP_BIND_ADDRESS_NO_PORT — a UDP bind() still
+                // takes a port at once.
                 o.ext.ip_bind_address_no_port = on;
                 OK
             }
@@ -167,8 +169,8 @@ impl SocketFile {
                 if value.len() != 4 || (lo != 0 && hi != 0 && lo > hi) {
                     return Some(EINVAL_R);
                 }
-                // LINUX-GAP: IP_LOCAL_PORT_RANGE — stored and reported;
-                // ephemeral allocation ignores the per-socket range.
+                // Narrows the ports the kernel picks for this socket
+                // (`LocalPorts::of`).
                 o.ext.ip_local_port_range = val as u32;
                 OK
             }

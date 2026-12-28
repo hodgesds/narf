@@ -86,13 +86,14 @@ becomes available at `Stage::Late`: through the eager `firmware-scan-rootfs`
 walk, and through `request()`, which looks one name up in the root's
 `/lib/firmware` when a driver asks for it (§5, item 3a).
 
-Registry payloads prefer a contiguous coherent allocation and fall back to
+Registry payloads prefer contiguous CPU staging storage and fall back to
 `narf_memory::vmalloc::valloc`, which maps individual physical pages into a
 contiguous kernel virtual range. Thus a WCN6855 AMSS or board database larger
 than 4 MiB does not require a high-order DMA allocation. `BlobView::bytes`
 always exposes the complete verified payload; `phys: Option<u64>` is `Some`
-only for coherent backing. A driver requiring DMA must stage the bytes in its
-own transport buffers when `phys` is `None`. Both backings are retained by the
+only for contiguous backing and is a physical address, never a requester
+IOVA. A driver requiring DMA must stage or map verified bytes for its own
+requester even when `phys` is `Some`. Both backings are retained by the
 same entry/cap-binding `Arc` and released on its last drop. Signature
 verification still precedes allocation. Buddy and DMA allocation limits are
 unchanged. Linux references: `fs/kernel_read_file.c::kernel_read_file` uses

@@ -750,7 +750,9 @@ The retained msgbuf owner services the PCIe2 mailbox the way Linux v7.2
 - Worker: the station service loop waits on the signal with a 10 ms
   missed-edge backstop when a vector is bound, and keeps the 1 ms poll when
   MSI is unavailable (INTx stays disabled; NARF has no shared level GSI
-  route that could clear `MAILBOXINT` from hard IRQ).
+  route that could clear `MAILBOXINT` from hard IRQ). It follows the vector to
+  the CPU that takes it, as `brcmf_pcie_isr_thread` does; without one, and for
+  SDIO (`brcmf_wq`), it runs on any CPU.
 - Teardown (`brcmf_pcie_release_irq`): mask, disable MSI and free the vector
   (a failed disable quarantines it), then clear latched status.
 

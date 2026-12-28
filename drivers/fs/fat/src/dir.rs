@@ -7,6 +7,9 @@
 //! Based on Microsoft FAT Gen1 Specification (v1.03), pages 23-33.
 //! URL: https://download.microsoft.com/download/7/0/3/70320475-7281-420b-8594-531a7bc86e42/fatgen103.pdf
 
+#[cfg(feature = "builtin")]
+use narf_filesystem::{wall_ns_split, WallNs};
+
 use super::FatVersion;
 
 #[repr(C, packed)]
@@ -135,6 +138,57 @@ pub fn fat_time_to_unix_ns(time: u16, date: u16, time_cs: u8, tz_offset_secs: i6
     sec as u64 * 1_000_000_000 + nsec
 }
 
+/// Year since 1980, month (1..=12) and day of the month (1..=31) of the day
+/// `days` after 1980-01-01, up to the end of 2107.
+#[cfg(feature = "builtin")]
+fn date_of(mut days: i64) -> (u16, u16, u16) {
+    let is_leap = |year: i64| year & 3 == 0 && year != YEAR_2100;
+    let mut year = 0;
+    while days >= 365 + i64::from(is_leap(year)) {
+        days -= 365 + i64::from(is_leap(year));
+        year += 1;
+    }
+    let mut month = 12;
+    let before = |month: usize| DAYS_IN_YEAR[month] + i64::from(month > 2 && is_leap(year));
+    while days < before(month) {
+        month -= 1;
+    }
+    (year as u16, month as u16, (days - before(month) + 1) as u16)
+}
+
+/// Linux `fat_time_unix2fat`: a wall-clock time as the time, the date and the
+/// 10 ms byte of a directory entry. What comes before 1980 or after 2107 in
+/// local time is the first or the last time there is.
+#[cfg(feature = "builtin")]
+pub fn fat_time_from_unix(ns: WallNs, tz_offset_secs: i64) -> (u16, u16, u8) {
+    let (secs, nanos) = wall_ns_split(ns);
+    let local = secs.saturating_sub(tz_offset_secs);
+    let days = local.div_euclid(SECS_PER_DAY) - DAYS_DELTA;
+    let second = local.rem_euclid(SECS_PER_DAY);
+    if days < 0 {
+        return (0, (1 << 5) | 1, 0);
+    }
+    // 2107-12-31.
+    const LAST_DAY: i64 = 127 * 365 + 32 - 1 + 334 + 30;
+    if days > LAST_DAY {
+        return (
+            (23 << 11) | (59 << 5) | 29,
+            (127 << 9) | (12 << 5) | 31,
+            199,
+        );
+    }
+    let (year, month, day) = date_of(days);
+    let hour = (second / SECS_PER_HOUR) as u16;
+    let minute = (second % SECS_PER_HOUR / SECS_PER_MIN) as u16;
+    let time = (hour << 11) | (minute << 5) | ((second % SECS_PER_MIN) >> 1) as u16;
+    let date = (year << 9) | (month << 5) | day;
+    (
+        time,
+        date,
+        (secs & 1) as u8 * 100 + (nanos / 10_000_000) as u8,
+    )
+}
+
 /// A FAT inode's times as Linux's `fat_fill_inode` builds them for vfat
 /// (NARF's driver always handles long names, so it is vfat): mtime from
 /// the write date/time with NO 10 ms field (that byte belongs to the
@@ -152,6 +206,55 @@ impl FatTimes {
         Self {
             atime_ns: fat_time_to_unix_ns(0, acc_date, 0, tz_offset_secs),
             mtime_ns: fat_time_to_unix_ns(wrt_time, wrt_date, 0, tz_offset_secs),
+        }
+    }
+}
+
+#[cfg(feature = "builtin")]
+impl FatTimes {
+    /// The access time that an inode gets for `ns`: what the access date holds
+    /// of it, the day in local time (`fat_truncate_atime`), of those that there
+    /// are (`timestamp_truncate`).
+    pub fn atime_of(ns: WallNs, tz_offset_secs: i64) -> u64 {
+        let (_, date, _) = fat_time_from_unix(ns, tz_offset_secs);
+        fat_time_to_unix_ns(0, date, 0, tz_offset_secs)
+    }
+
+    /// Its modification time, to two seconds (`fat_truncate_mtime`).
+    pub fn mtime_of(ns: WallNs, tz_offset_secs: i64) -> u64 {
+        let (time, date, _) = fat_time_from_unix(ns, tz_offset_secs);
+        fat_time_to_unix_ns(time, date, 0, tz_offset_secs)
+    }
+
+    /// Put them into a directory entry (`__fat_write_inode`).
+    pub fn store(&self, entry: &mut DirEntry, tz_offset_secs: i64) {
+        let (_, acc_date, _) = fat_time_from_unix(self.atime_ns.into(), tz_offset_secs);
+        let (wrt_time, wrt_date, _) = fat_time_from_unix(self.mtime_ns.into(), tz_offset_secs);
+        entry.lst_acc_date = acc_date;
+        entry.wrt_time = wrt_time;
+        entry.wrt_date = wrt_date;
+    }
+}
+
+#[cfg(feature = "builtin")]
+impl DirEntry {
+    /// An entry made at `now`, with no name, size or clusters yet
+    /// (`vfat_build_slots`).
+    pub fn made_at(attr: u8, now: WallNs, tz_offset_secs: i64) -> Self {
+        let (time, date, time_cs) = fat_time_from_unix(now, tz_offset_secs);
+        Self {
+            name: [b' '; 11],
+            attr,
+            nt_res: 0,
+            crt_time_tehnth: time_cs,
+            crt_time: time,
+            crt_date: date,
+            lst_acc_date: date,
+            fst_clus_hi: 0,
+            wrt_time: time,
+            wrt_date: date,
+            fst_clus_lo: 0,
+            file_size: 0,
         }
     }
 }

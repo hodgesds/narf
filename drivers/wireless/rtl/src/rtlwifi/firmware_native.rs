@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Retained rtlwifi PCI authority for RTL8188EE MMIO firmware writes.
 use super::firmware_transport::{Error, Io};
@@ -164,7 +165,13 @@ impl PciIo {
             // terminal allocator inconsistency, never permission to reuse it.
             return false;
         }
-        narf_interrupts::install_handler_named(vector, "rtlwifi", u64::from(vector), vector_irq);
+        narf_interrupts::install_handler_named_domain(
+            vector,
+            "rtlwifi",
+            u64::from(vector),
+            vector_irq,
+            9,
+        );
         let msi = Msi {
             config,
             vector,
@@ -186,6 +193,10 @@ impl PciIo {
     }
     pub(super) fn interrupt(&self) -> Option<alloc::sync::Arc<super::irq::Signal>> {
         self.msi.lock().as_ref().map(|m| m.signal.clone())
+    }
+    /// The MSI vector, while one is armed.
+    pub(super) fn vector(&self) -> Option<u8> {
+        self.msi.lock().as_ref().map(|m| m.vector)
     }
     /// Enable delivery, or disable it and release the vector. A failed
     /// cfg-space disable keeps the vector quarantined rather than freed.
@@ -396,19 +407,14 @@ impl PciIo {
         })?
     }
     pub(super) fn allocate_dma(&self, bytes: usize) -> Result<narf_io::DmaBuffer, Error> {
-        if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
-            return Err(Error::Unsupported);
-        }
         // Current PCI authority and parked DMA are checked in the same
         // invocation that allocates storage for this exact retained function.
         narf_drivers_wireless_rtw::rtw88::pci_park::invoke(&self.cap, || {
             self.check(0, 1)?;
-            narf_io::alloc_coherent_masked(
-                bytes,
-                narf_lib::id::DomainId::DRIVER_0,
-                u64::from(u32::MAX),
-            )
-            .map_err(|_| Error::NoMemory)
+            narf_bus::dma::configure_masked(&self.device, u32::MAX.into())
+                .map_err(|_| Error::NoMemory)?
+                .alloc_coherent_masked(bytes, narf_lib::id::DomainId::DRIVER_0, u64::from(u32::MAX))
+                .map_err(|_| Error::NoMemory)
         })
         .map_err(|_| Error::Access)?
     }
@@ -570,7 +576,8 @@ fn smoke_rtlwifi_native_word_access_is_current_aligned_and_bounded() -> narf_ker
             prefetchable: false,
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // SAFETY: exact private RAM/config function is exclusively owned above.
     let mut native = unsafe { PciIo::new(device, cap, region) };
     kt_assert_eq!(native.read16(2), Ok(0x3412));

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md (`net/ipv6/route.c`).
+
+//! Which route packets take, for one who asks to see it (`inet6_rtm_getroute`).
+
+use alloc::string::String;
+
+use super::{
+    ask_soon, find_in, redirected, Flow6, Group, NextHop, Oif, Route, PREF_MEDIUM, ROUTES,
+    RTPROT_KERNEL,
+};
+use crate::ipv6::addrs::{self, LOOPBACK};
+use crate::netlink_route::{RTN_LOCAL, RTN_MULTICAST};
+use crate::route::{NoRoute, TABLE_LOCAL};
+
+/// The route that some packets take.
+#[derive(Clone, Debug)]
+pub(crate) struct Taken {
+    /// As the table has it, with its siblings.
+    pub(crate) whole: Group,
+    /// As the packets take it (`struct rt6_info`): through one next hop, which
+    /// may be that of a redirect.
+    pub(crate) own: Route,
+    /// The path MTU to the destination, where that is known.
+    pub(crate) mtu: Option<u32>,
+    /// RTF_CACHE: a redirect or a path MTU counts.
+    pub(crate) cached: bool,
+}
+
+/// `ip6_route_output`, `ip6_route_input_lookup`: the route of the packets of `flow`
+/// to `dst`, or why there is none ([`find_in`]). One out of `oif` is preferred.
+pub(crate) fn taken_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: Option<&str>,
+    flow: &Flow6<'_>,
+) -> Result<Taken, NoRoute> {
+    if *dst == LOOPBACK || addrs::is_local_in(net_ns_id, dst) {
+        let own = kernel_route(*dst, 128, String::from("lo"), 0);
+        return Ok(Taken::alone(RTN_LOCAL, own));
+    }
+    if dst[0] == 0xff {
+        let NextHop::Direct(iface) = find_in(net_ns_id, dst, oif, flow)? else {
+            return Err(None);
+        };
+        let mut group = [0; 16];
+        group[0] = 0xff;
+        // `addrconf_add_mroute`.
+        let own = kernel_route(group, 8, iface, 256);
+        return Ok(Taken::alone(RTN_MULTICAST, own));
+    }
+    let mut ask = false;
+    let found = {
+        let tables = ROUTES.of(net_ns_id);
+        let mut tables = tables.lock();
+        match tables.lookup(net_ns_id, dst, Oif::first(oif), flow, &mut ask) {
+            Some(Ok((id, node, at))) => {
+                let held = tables.table(id).map(|table| table.items(node));
+                held.map(|held| (Group::around(id, held, at), held[at].route.clone()))
+                    .ok_or(None)
+            }
+            Some(Err(errno)) => Err(Some(errno)),
+            None => Err(None),
+        }
+    };
+    if ask {
+        ask_soon();
+    }
+    let (whole, mut own) = found?;
+    let mut cached = false;
+    // `rt6_find_cached_rt`.
+    if let Some(router) = own.gateway {
+        if let Some(target) = redirected(net_ns_id, dst, &own.iface, &router) {
+            own.gateway = (target != *dst).then_some(target);
+            cached = true;
+        }
+    }
+    let known = crate::ipv6_stack::path_mtu_to(net_ns_id, dst);
+    if let Some((_, expires_ns)) = known {
+        own.valid_deadline_ns = expires_ns;
+        cached = true;
+    }
+    Ok(Taken {
+        whole,
+        own,
+        mtu: known.map(|(mtu, _)| mtu),
+        cached,
+    })
+}
+
+impl Taken {
+    /// A route that no table here has, but the local one of Linux.
+    fn alone(kind: u8, own: Route) -> Self {
+        Self {
+            whole: Group::of_one(TABLE_LOCAL, kind, own.clone()),
+            own,
+            mtu: None,
+            cached: false,
+        }
+    }
+}
+
+fn kernel_route(prefix: [u8; 16], prefix_len: u8, iface: String, metric: u32) -> Route {
+    Route {
+        prefix,
+        prefix_len,
+        gateway: None,
+        iface,
+        metric,
+        valid_deadline_ns: 0,
+        protocol: RTPROT_KERNEL,
+        pref: PREF_MEDIUM,
+    }
+}

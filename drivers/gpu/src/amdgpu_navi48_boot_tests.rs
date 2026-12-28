@@ -75,7 +75,7 @@ fn report() -> Report {
         },
         aperture: gmc::Aperture {
             start: 0xc00000000,
-            size: 2 << 20,
+            size: gmc::GART_SIZE,
             source: 0xc00000000,
             destination: 0xc00001000,
         },

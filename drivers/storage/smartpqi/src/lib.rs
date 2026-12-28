@@ -15,6 +15,7 @@ pub use narf_drivers_storage_core::*;
 mod module_probe;
 #[cfg(feature = "builtin")]
 pub mod smartpqi;
+pub mod wire;
 narf_driver! {
     name: "smartpqi",
     module: {

@@ -40,6 +40,7 @@
 //! `narf-drivers-bluetooth-btintel-pcie` (both dual-build, built-in or `.ko`).
 
 #![no_std]
+#![feature(allocator_api)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
@@ -60,6 +61,7 @@ pub mod coex;
 pub mod coex_pta;
 pub mod coex_publish;
 pub mod controller;
+mod creator;
 pub mod datapath_admission;
 pub mod ertm;
 pub mod event;
@@ -130,7 +132,8 @@ impl CapType for Bluetooth {
 
 /// Mint a Bluetooth authority cap. TCB-only entry.
 pub fn bootstrap_bluetooth_authority() -> Cap<Bluetooth, Grant> {
-    Cap::<Bluetooth, Grant>::bootstrap()
+    Cap::<Bluetooth, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// Stage::Late initcall registration. Stage 0 just registers a

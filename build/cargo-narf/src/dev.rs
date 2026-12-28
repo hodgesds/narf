@@ -1140,6 +1140,19 @@ mod qemu_append_tests {
     }
 
     #[test]
+    fn no_iommu_guest_gets_the_named_passthrough_opt_in() {
+        let none: Vec<String> = vec!["quiet".to_string()];
+        assert_eq!(iommu_pt_bootarg(&none, false), "iommu=pt");
+        // An emulated IOMMU means translated-by-default stands.
+        assert_eq!(iommu_pt_bootarg(&none, true), "");
+        // A caller-pinned policy is never overridden.
+        for pinned in ["iommu.passthrough=0", "iommu=pt", "iommu=off"] {
+            let parts = vec![format!("quiet {pinned}")];
+            assert_eq!(iommu_pt_bootarg(&parts, false), "", "{pinned}");
+        }
+    }
+
+    #[test]
     fn refuses_a_command_line_the_kernel_would_cut() {
         let cap = narf_boot_protocol::CMDLINE_CAP;
         // The kernel keeps CMDLINE_CAP - 1 bytes: that much is accepted.
@@ -2806,10 +2819,16 @@ impl Arch {
                 // pass runtime knobs the kernel parses from
                 // `narf_boot::cmdline()` — e.g. `mt_echo_threads=N` for the
                 // mt-echo benchmark — without rebuilding the kernel.
-                let append = qemu_append(&[
+                let append_parts = [
                     std::env::var("XTASK_QEMU_APPEND").unwrap_or_default(),
                     extra_bootargs.to_string(),
                     btrfs_smoke_bootarg().to_string(),
+                ];
+                let append = qemu_append(&[
+                    append_parts[0].clone(),
+                    append_parts[1].clone(),
+                    append_parts[2].clone(),
+                    iommu_pt_bootarg(&append_parts, iommu.is_some()).to_string(),
                 ])?;
                 if !append.is_empty() {
                     args.push("-append".into());
@@ -3022,10 +3041,18 @@ impl Arch {
                 // `qemu_virt_dtb_path_with_cmdline` therefore bakes the string
                 // into `/chosen/bootargs` when it generates the blob, which is
                 // where `boot/src/aarch64` already parses it from.
-                let append = qemu_append(&[
+                let append_parts = [
                     std::env::var("XTASK_QEMU_APPEND").unwrap_or_default(),
                     extra_bootargs.to_string(),
                     btrfs_smoke_bootarg().to_string(),
+                ];
+                // No SMMU on the `virt` machine as configured here:
+                // the harness opts into identity DMA by name.
+                let append = qemu_append(&[
+                    append_parts[0].clone(),
+                    append_parts[1].clone(),
+                    append_parts[2].clone(),
+                    iommu_pt_bootarg(&append_parts, false).to_string(),
                 ])?;
                 let initrd = TEST_INITRD.lock().ok().and_then(|g| g.clone());
                 let template = qemu_virt_dtb_path_with_cmdline(&append, initrd.as_deref());
@@ -3267,6 +3294,30 @@ fn x86_qemu_iommu() -> Option<&'static str> {
         "intel" => Some("intel-iommu,intremap=on,eim=on"),
         "amd" => Some("amd-iommu,intremap=on,xtsup=on,dma-remap=on"),
         other => panic!("NARF_QEMU_IOMMU={other}: expected `intel` or `amd`"),
+    }
+}
+
+/// DMA entry is fail-closed in the kernel: translated by default,
+/// `Blocked` when no IOMMU backend comes up, identity only under
+/// the explicit `iommu=pt` opt-in. A QEMU guest with no emulated
+/// IOMMU (the default x86_64 boot, every aarch64 `virt` boot here)
+/// therefore gets the opt-in from the harness, by name, in the
+/// boot log — unless the caller already pinned an IOMMU policy
+/// token, which is never overridden (a caller asking for
+/// translation on a no-IOMMU guest gets the fail-closed boot they
+/// asked to see).
+fn iommu_pt_bootarg(parts: &[String], emulated_iommu: bool) -> &'static str {
+    if emulated_iommu {
+        return "";
+    }
+    let pinned = parts
+        .iter()
+        .flat_map(|p| p.split_whitespace())
+        .any(|t| t.starts_with("iommu=") || t.starts_with("iommu.passthrough="));
+    if pinned {
+        ""
+    } else {
+        "iommu=pt"
     }
 }
 
@@ -7457,6 +7508,7 @@ fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> 
         ("video", "uvcvideo") => "drivers/video/uvcvideo/Cargo.toml".to_string(),
         ("virtio", "blk") => "drivers/virtio/blk/Cargo.toml".to_string(),
         ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
+        ("sound", "snd_dummy") => "drivers/audio/snd-dummy/Cargo.toml".to_string(),
         (group, key) => bail!(
             "config module {group}/{key} (package {}) has no in-tree manifest mapping — \
              add it to `config_module_manifest` with the translator row",
@@ -7667,6 +7719,7 @@ mod config_module_tests {
                 ("video", "uvcvideo") => "drivers/video/uvcvideo/Cargo.toml".to_string(),
                 ("virtio", "blk") => "drivers/virtio/blk/Cargo.toml".to_string(),
                 ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
+                ("sound", "snd_dummy") => "drivers/audio/snd-dummy/Cargo.toml".to_string(),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
             assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");
@@ -11485,6 +11538,9 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("procsig_thread_glibc", "procsig-thread-ok"),
         ("sigwake_wait_smoke", "sigwake-wait-ok"),
         ("sigwake_wait_glibc", "sigwake-wait-ok"),
+        // SA_RESTART for a wait for a child, and sa_mask.
+        ("sigaction_wait_smoke", "sigaction-wait-ok"),
+        ("sigaction_wait_glibc", "sigaction-wait-ok"),
         ("flock_release_smoke", "flock-release-ok"),
         ("flock_release_glibc", "flock-release-ok"),
         ("inode_identity_smoke", "inode-identity-ok"),

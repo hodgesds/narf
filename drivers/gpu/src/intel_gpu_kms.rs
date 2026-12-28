@@ -6,7 +6,7 @@
 //! no Card/CONTROLLER/IRQ spinlock may survive a hardware-latch await.
 //! Display DMA owns front and pending GEM pages until independent retirement.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     future::Future,
     pin::Pin,
@@ -230,7 +230,7 @@ fn scanout_object_ok(object: &GemObject, vram_scanout: bool) -> bool {
 /// discrete one pins framebuffers to VRAM0, which an sg BO cannot reach
 /// (`xe_bo_migrate` -EINVAL). Anything else: nothing to do.
 async fn pin_import_for_scanout(
-    object: &Arc<GemObject>,
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
     vram_scanout: bool,
 ) -> Result<(), FsError> {
     if !object.is_imported() {
@@ -1392,7 +1392,7 @@ struct Joint {
     deadline: u64,
 }
 struct PrimaryTarget {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     geometry: Geometry,
     view: crate::intel_gpu_scanout::View,
 }
@@ -1401,8 +1401,8 @@ struct PrimaryTarget {
 struct State<M: Platform> {
     console: ActiveScanout,
     presenter: Option<Presenter<PollIo<M>>>,
-    current: Option<(Arc<GemObject>, SurfaceId)>,
-    pending: Option<(Arc<GemObject>, SurfaceId)>,
+    current: Option<(narf_lib::tcb_arena::TcbArc<GemObject>, SurfaceId)>,
+    pending: Option<(narf_lib::tcb_arena::TcbArc<GemObject>, SurfaceId)>,
     next_ticket: u64,
     paused: bool,
     blocked: bool,
@@ -1606,7 +1606,9 @@ impl<M: Platform> LegacyGuard<'_, M> {
     }
 }
 
-static DISPLAYS: IrqSafeSpinLock<Vec<Arc<Display>>> = IrqSafeSpinLock::new(Vec::new());
+static DISPLAYS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<Display>>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub(crate) fn install(
     index: u32,
@@ -1727,7 +1729,12 @@ fn install_platform(
     let dc_display30 = platform
         .display30
         .map(|display| (display.ip, display.flush));
-    let display = Arc::new(Device::new(platform, generation, bar.len, console.clone()));
+    let display = narf_lib::tcb_arena::TcbArc::new(Device::new(
+        platform,
+        generation,
+        bar.len,
+        console.clone(),
+    ));
     let mut displays = DISPLAYS.lock();
     if displays
         .iter()
@@ -1828,14 +1835,16 @@ fn install_platform(
     }
     display.platform.console_published(&console);
 }
-pub(crate) fn display(index: u32) -> Option<Arc<Display>> {
+pub(crate) fn display(index: u32) -> Option<narf_lib::tcb_arena::TcbArc<Display>> {
     DISPLAYS
         .lock()
         .iter()
         .find(|d| d.platform.index == index)
         .cloned()
 }
-pub(crate) fn display_for_bar(bar: &narf_bus::MmioRegion) -> Option<Arc<Display>> {
+pub(crate) fn display_for_bar(
+    bar: &narf_bus::MmioRegion,
+) -> Option<narf_lib::tcb_arena::TcbArc<Display>> {
     DISPLAYS
         .lock()
         .iter()
@@ -2438,8 +2447,34 @@ impl<M: Platform> Device<M> {
             _power,
         })
     }
+    /// [`Self::legacy`] for a caller with no next round to come back in: a
+    /// power transition, a Type-C or out-of-band hotplug event. Another CPU
+    /// may hold the owner for a moment (the delayed VDD off, the FBC carve
+    /// survey): wait for it, as Linux sleeps on the modeset locks. Any other
+    /// refusal returns at once.
+    pub(crate) fn legacy_wait(&self) -> Result<LegacyGuard<'_, M>, FsError> {
+        // The failed `try_lock` itself says that the owner is held: a
+        // separate look at the lock can miss a holder that came between.
+        let mut state = self.state.try_lock();
+        if state.is_none() {
+            narf_scheduler::responsive_spin_until(
+                || {
+                    state = self.state.try_lock();
+                    state.is_some()
+                },
+                narf_time::Deadline::after_ms(100),
+            );
+        }
+        self.legacy_admit(state.ok_or(FsError::Busy)?)
+    }
     pub(crate) fn legacy(&self) -> Result<LegacyGuard<'_, M>, FsError> {
-        let state = self.state.try_lock().ok_or(FsError::Busy)?;
+        self.legacy_admit(self.state.try_lock().ok_or(FsError::Busy)?)
+    }
+    /// The admission of [`Self::legacy`], with the owner's mutex taken.
+    fn legacy_admit<'a>(
+        &'a self,
+        state: MutexGuard<'a, State<M>>,
+    ) -> Result<LegacyGuard<'a, M>, FsError> {
         let _power = self.platform.display_power()?;
         if self.platform.reset_lost()
             || state.presenter.is_some()
@@ -3106,12 +3141,12 @@ impl<M: Platform> Guard<'_, M> {
     }
     fn prepare_surface(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: crate::intel_gpu_scanout::View,
     ) -> Result<SurfaceId, FsError> {
         if let Some((current, id)) = &self.state.current {
-            if Arc::ptr_eq(current, &object)
+            if narf_lib::tcb_arena::TcbArc::ptr_eq(current, &object)
                 && self
                     .state
                     .presenter
@@ -3183,7 +3218,7 @@ impl<M: Platform> Guard<'_, M> {
     }
     pub(crate) async fn present(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
     ) -> Result<FlipStamp, FsError> {
         self.present_damaged(object, geometry, &crate::drm::fb_cmd::Damage::Full)
@@ -3195,7 +3230,7 @@ impl<M: Platform> Guard<'_, M> {
     /// the arm ([`Guard::psr_su_prepare`]).
     pub(crate) async fn present_damaged(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         damage: &crate::drm::fb_cmd::Damage,
     ) -> Result<FlipStamp, FsError> {
@@ -4116,7 +4151,7 @@ impl<M: Platform> Guard<'_, M> {
     }
     pub(crate) async fn cursor(
         &mut self,
-        image: Option<Arc<GemObject>>,
+        image: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
         replace: bool,
         position: Option<(i32, i32)>,
         timing: crate::intel_gpu_dsb::Timing,
@@ -4126,7 +4161,7 @@ impl<M: Platform> Guard<'_, M> {
     }
     async fn cursor_inner(
         &mut self,
-        image: Option<Arc<GemObject>>,
+        image: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
         replace: bool,
         position: Option<(i32, i32)>,
         timing: crate::intel_gpu_dsb::Timing,
@@ -4534,7 +4569,7 @@ impl<M: Platform> Guard<'_, M> {
     }
     pub(crate) async fn present_color(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: crate::intel_gpu_scanout::View,
         coefficients: Option<[u64; 9]>,

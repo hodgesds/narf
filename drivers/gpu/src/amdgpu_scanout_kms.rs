@@ -10,7 +10,8 @@ use super::*;
 #[cfg(feature = "amdgpu")]
 use crate::amdgpu_gem::{GemObject, GemState};
 #[cfg(feature = "amdgpu")]
-type ModeState = Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>;
+type ModeState =
+    narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>;
 #[cfg(feature = "amdgpu")]
 type Events = narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>;
 #[cfg(feature = "amdgpu")]
@@ -48,7 +49,7 @@ enum Request {
     SetCrtc(DrmModeCrtcUapi, Option<u32>),
     PageFlip(DrmModePageFlipUapi),
     SetPlane(Vec<u8>),
-    Cursor(LegacyCursor, Option<Arc<GemObject>>),
+    Cursor(LegacyCursor, Option<narf_lib::tcb_arena::TcbArc<GemObject>>),
     Property {
         object: u32,
         kind: u32,
@@ -579,12 +580,12 @@ fn atomic_fbs(card: &crate::drm::card::Card, req: AtomicRequest<'_>) -> Result<V
 }
 #[cfg(feature = "amdgpu")]
 struct Targets {
-    fbs: Vec<(u32, Option<Arc<GemObject>>)>,
-    cursor: Option<Arc<GemObject>>,
+    fbs: Vec<(u32, Option<narf_lib::tcb_arena::TcbArc<GemObject>>)>,
+    cursor: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
 }
 #[cfg(feature = "amdgpu")]
 impl Targets {
-    fn objects(&self) -> Vec<Arc<GemObject>> {
+    fn objects(&self) -> Vec<narf_lib::tcb_arena::TcbArc<GemObject>> {
         self.fbs
             .iter()
             .filter_map(|(_, o)| o.clone())
@@ -592,11 +593,13 @@ impl Targets {
             .collect()
     }
     fn same(&self, other: &Self) -> bool {
-        let same = |a: &Option<Arc<GemObject>>, b: &Option<Arc<GemObject>>| match (a, b) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
+        let same =
+            |a: &Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
+             b: &Option<narf_lib::tcb_arena::TcbArc<GemObject>>| match (a, b) {
+                (Some(a), Some(b)) => narf_lib::tcb_arena::TcbArc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
         self.fbs.len() == other.fbs.len()
             && self
                 .fbs
@@ -776,19 +779,24 @@ pub(crate) async fn dispatch(
 /// [`invalid_at`] line. Returns the error unchanged.
 #[cfg(feature = "amdgpu")]
 fn note_kms_step(nr: u32, step: &'static str, error: FsError) -> FsError {
-    static SEEN: narf_lib::sync::IrqSafeSpinLock<Vec<(u32, &'static str, alloc::string::String)>> =
-        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<
+        narf_lib::tcb_arena::TcbVec<(u32, &'static str, narf_lib::tcb_arena::TcbString)>,
+    > = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
     let text = alloc::format!("{error:?} why=\"{}\"", last_refusal().unwrap_or(""));
     {
         let mut seen = SEEN.lock();
         if seen.len() >= 32
             || seen
                 .iter()
-                .any(|(n, s, t)| *n == nr && *s == step && *t == text)
+                .any(|(n, s, t)| *n == nr && *s == step && t.as_str() == text.as_str())
         {
             return error;
         }
-        seen.push((nr, step, text.clone()));
+        seen.push((
+            nr,
+            step,
+            narf_lib::tcb_arena::TcbString::copy_from_str(&text),
+        ));
     }
     use core::fmt::Write;
     let _ = writeln!(

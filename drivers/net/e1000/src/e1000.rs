@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! e1000 / e1000e family driver — Intel 8254x and 8257x Gigabit
 //! Ethernet controllers.
@@ -2544,6 +2545,9 @@ impl E1000 {
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<(Self, Producer<Frame, RX_RING_N>, Consumer<Frame, TX_RING_N>), E1000Error> {
+        let dma_device =
+            narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| E1000Error::NoMemory)?;
+
         // SAFETY: caller owns the device.
         let mmio = unsafe { map_bar(device, 0) }.map_err(|_| E1000Error::BarMapFailed)?;
 
@@ -2650,15 +2654,17 @@ impl E1000 {
         //    frame buffers. The buffers outlive any single tx()
         //    call so a delayed DMA write (AMD-Vi turn-around
         //    latency) can't land on a freed page.
-        let tx_ring =
-            alloc_coherent(4096, crate::BUILTIN_DOMAIN).map_err(|_| E1000Error::NoMemory)?;
+        let tx_ring = dma_device
+            .alloc_coherent(4096, crate::BUILTIN_DOMAIN)
+            .map_err(|_| E1000Error::NoMemory)?;
         // Device-side handle; CPU access goes through `tx_ring.cpu_*` below.
         let tx_ring_dma = tx_ring.dma_addr();
         let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(TX_RING_LEN);
         for _ in 0..TX_RING_LEN {
             // TX_BUF_BYTES covers the family's largest frame, so a
             // jumbo TX copy always fits its slot (issue #802).
-            let b = alloc_coherent(crate::mtu::TX_BUF_BYTES, crate::BUILTIN_DOMAIN)
+            let b = dma_device
+                .alloc_coherent(crate::mtu::TX_BUF_BYTES, crate::BUILTIN_DOMAIN)
                 .map_err(|_| E1000Error::NoMemory)?;
             tx_pool.push(b);
         }
@@ -2694,15 +2700,17 @@ impl E1000 {
         }
 
         // 5b. Allocate RX descriptor ring + buffer pool.
-        let rx_ring =
-            alloc_coherent(4096, crate::BUILTIN_DOMAIN).map_err(|_| E1000Error::NoMemory)?;
+        let rx_ring = dma_device
+            .alloc_coherent(4096, crate::BUILTIN_DOMAIN)
+            .map_err(|_| E1000Error::NoMemory)?;
         let rx_ring_dma = rx_ring.dma_addr();
         let mut rx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RX_RING_LEN);
         for i in 0..RX_RING_LEN {
             // RX_BUF_LEN covers the family's largest frame (issue
             // #802); RCTL.BSIZE selects how much of it the device
             // may use at the current MTU.
-            let buf = alloc_coherent(RX_BUF_LEN, crate::BUILTIN_DOMAIN)
+            let buf = dma_device
+                .alloc_coherent(RX_BUF_LEN, crate::BUILTIN_DOMAIN)
                 .map_err(|_| E1000Error::NoMemory)?;
             // The descriptor carries the DEVICE address of the buffer.
             let buf_dma = buf.dma_addr();
@@ -2804,7 +2812,13 @@ impl E1000 {
         // vector yet and is ignored; IMS is programmed below, so no
         // cause can fire before the device is up.
         if let Some(v) = irq_vector {
-            narf_interrupts::dispatch::install_handler_named(v, "e1000", u64::from(v), e1000_isr);
+            narf_interrupts::dispatch::install_handler_named_domain(
+                v,
+                "e1000",
+                u64::from(v),
+                e1000_isr,
+                9,
+            );
         }
 
         // 8. Adjust the PCI Command register based on which IRQ path
@@ -2857,7 +2871,8 @@ impl E1000 {
 
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
-        let tx_zc_pool = Arc::new(DmaPool::new(
+        let tx_zc_pool = Arc::new(DmaPool::new_for(
+            dma_device.clone(),
             MAX_TSO_FRAME,
             crate::BUILTIN_DOMAIN,
             TX_RING_LEN,
@@ -3591,7 +3606,9 @@ impl E1000 {
                 // SAFETY: identity-mapped DMA ring.
                 unsafe {
                     core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<RxDesc>(),
+                        (self.rx_ring).cpu_mut_ptr_at::<RxDesc>(
+                            (desc_addr) - (self.rx_ring).dma_addr().raw(),
+                        ),
                         new_desc,
                     );
                 }
@@ -3638,7 +3655,8 @@ impl E1000 {
             // SAFETY: identity-mapped DMA ring.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<RxDesc>(),
+                    (self.rx_ring)
+                        .cpu_mut_ptr_at::<RxDesc>((desc_addr) - (self.rx_ring).dma_addr().raw()),
                     new_desc,
                 );
             }
@@ -3758,7 +3776,8 @@ impl E1000 {
             // SAFETY: identity-mapped DMA ring.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<RxDesc>(),
+                    (self.rx_ring)
+                        .cpu_mut_ptr_at::<RxDesc>((desc_addr) - (self.rx_ring).dma_addr().raw()),
                     new_desc,
                 );
             }
@@ -3819,7 +3838,9 @@ impl E1000 {
         let desc_addr = ring_phys + (head * 16) as u64;
         // SAFETY: identity-mapped DMA ring.
         let status = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr + 12).kernel_ptr::<u8>())
+            core::ptr::read_volatile(
+                (self.rx_ring).cpu_ptr_at::<u8>((desc_addr + 12) - (self.rx_ring).dma_addr().raw()),
+            )
         };
         status & RXD_STAT_DD != 0
     }
@@ -4440,6 +4461,9 @@ impl narf_net::iface::DeviceControl for E1000MtuControl {
         });
         Ok(())
     }
+    fn unicast_filter(&self) -> bool {
+        true
+    }
     fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
         Some(self)
     }
@@ -4570,6 +4594,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // open here — `bring_up` flips INTX_DISABLE on once it has
     // negotiated MSI-X. If we set INTX_DISABLE up front, the INTx
     // fallback can't deliver.
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -4703,12 +4733,11 @@ pub(crate) fn rx_task_specs(
 
 fn spawn_pumps(device: Arc<E1000>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // NAPI polls on the CPU the vector is delivered to (the interrupt
-    // core placed it); a vector the core does not place, or none
-    // (polled), keeps the boot CPU.
+    // core placed it); without one (polled) on a CPU of its own.
     let cpu = device
         .irq_vector
         .and_then(narf_interrupts::affinity::irq_effective_cpu)
-        .map_or(narf_scheduler::affinity::CpuId::BOOT.0, |c| c as u32);
+        .map_or_else(narf_net::napi::polled_pump_cpu, |c| c as u32);
     let (spec, deferral) = rx_task_specs(cpu);
     let handoff = Arc::new(narf_net::napi::SoftirqHandoff::new());
     let deferral_task = deferral.is_some();
@@ -4889,7 +4918,7 @@ fn dispatch_rx_frame(device: &E1000, frame: &mut [u8]) {
     // headers in place. A full or closed observer ring drops its mirror, never
     // the packet destined for the live network stack.
     if device.rx_mirror_enabled.load(Ordering::Acquire) {
-        if let Ok(dma_buf) = alloc_coherent(frame.len(), crate::BUILTIN_DOMAIN) {
+        if let Ok(dma_buf) = narf_io::alloc_staging(frame.len(), crate::BUILTIN_DOMAIN) {
             let mut mirror = Frame::new(dma_buf, frame.len() as u32);
             mirror.payload_mut().copy_from_slice(frame);
             if let Some(prod) = device.rx_ipc_prod.lock().as_mut() {
@@ -4948,6 +4977,8 @@ fn e1000_send_frame_zc(
     meta: narf_net::TxMeta,
 ) -> Result<(), ()> {
     let ctrl = live_controller(cookie as usize).ok_or(())?;
+    let dma = ctrl.tx_zc_pool.device().ok_or(())?;
+    frame.prepare_dma_at(dma, 0).map_err(|_| ())?;
     let stamp_cookie = frame.tx_timing().timestamp_cookie;
     let tstamp = frame.tx_tstamp().cloned();
     let reserved = stamp_cookie.is_some_and(|c| ctrl.ptp_reserve_tx(c));

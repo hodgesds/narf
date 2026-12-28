@@ -987,8 +987,8 @@ pub fn dispatch_for(
 /// shares. Log the query and its first argument word (the firmware type,
 /// IP type or video-caps kind) once per pair. Refusals only.
 fn note_refused_query(arg: usize) {
-    static SEEN: narf_lib::sync::IrqSafeSpinLock<Vec<(u32, u32)>> =
-        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, u32)>> =
+        narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
     // SAFETY: the same guarded copy of the ioctl argument `dispatch_query`
     // made; `copy_in` bounds-checks the length.
     let Ok(bytes) = (unsafe {

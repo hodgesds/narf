@@ -28,7 +28,7 @@ pub(in crate::ath9k) fn qualify(model: &Arc<Model>, window: u8) -> Cap<FirmwareB
     b[60] = window;
     b[61] = 3;
     b[62..64].copy_from_slice(&40i16.to_le_bytes());
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let g = Source::Verified {
         bytes: b,
         signer: Some([0x85; 32]),
@@ -104,11 +104,25 @@ fn smoke_ar9285_tx_ba_distinct_signed_contract_and_missing_source_keeps_single_m
         if at == 60 {
             bad[at] = 3;
         }
-        if Grant::decode(&bad, Some([1; 32]), Cap::bootstrap(), base.clone()).is_ok() {
+        if Grant::decode(
+            &bad,
+            Some([1; 32]),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            base.clone(),
+        )
+        .is_ok()
+        {
             return TestResult::Fail("foreign sender contract accepted");
         }
     }
-    if Grant::decode(&b, None, Cap::bootstrap(), base).is_ok() {
+    if Grant::decode(
+        &b,
+        None,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        base,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("unsigned sender record");
     }
     associate(&mut f, true);

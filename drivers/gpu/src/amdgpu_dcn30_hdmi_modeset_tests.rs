@@ -108,8 +108,15 @@ fn light_config(
     let connector = m::connector(Signal::Hdmi, 3, 3);
     let route = Resources::new().acquire(&connector).map_err(|_| "route")?;
     // SAFETY: the bench's model owns every register the pipeline reaches.
-    let mut pipeline = unsafe { Pipeline::new(&bench.gpu, Cap::bootstrap(), connector, route) }
-        .map_err(|_| "pipeline")?;
+    let mut pipeline = unsafe {
+        Pipeline::new(
+            &bench.gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            connector,
+            route,
+        )
+    }
+    .map_err(|_| "pipeline")?;
     let mut sink = HdmiSink {
         model: bench.model.clone(),
         regs: [0; 256],

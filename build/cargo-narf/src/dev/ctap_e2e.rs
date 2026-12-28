@@ -180,7 +180,7 @@ pub fn run(args: &Args) -> Result<()> {
         kernel.display(),
         run_dir.display()
     );
-    let qemu = qemu_args(args, &kernel, "narf.ctap_e2e=acceptance")?;
+    let qemu = qemu_args(args, &kernel, "iommu=pt narf.ctap_e2e=acceptance")?;
     let mut child = Command::new(args.build.arch.qemu_bin())
         .args(qemu)
         .stdin(Stdio::null())

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Retained MT76 station interface and bounded network service.
 //! Registration requires real NIC/EFUSE/MAC initialization. Packet progress
@@ -516,7 +517,7 @@ impl Mt76Iface {
             |data| narf_net::iface::on_rx_frame_from(&self.name, data),
             |data, epoch| {
                 if let Ok(mut buffer) =
-                    narf_io::alloc_coherent(data.len(), narf_lib::id::DomainId::DRIVER_0)
+                    narf_io::alloc_staging(data.len(), narf_lib::id::DomainId::DRIVER_0)
                 {
                     buffer.as_mut_slice()[..data.len()].copy_from_slice(&data);
                     let frame = Frame::new(buffer, data.len() as u32);
@@ -766,7 +767,7 @@ impl Mt76Iface {
         if !self.link_up() {
             return Err(());
         }
-        let mut buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+        let mut buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| ())?;
         buffer.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         self.tx_ring
@@ -1889,8 +1890,10 @@ pub(crate) fn register_scan_iface_profile(
         Some(vector) => {
             narf_interrupts::irq_thread::spawn_irq_thread(vector, service);
         }
+        // Polled: any one CPU. The owner lock keeps the worker and the data
+        // pump apart, and only one of the two delivers frames in a given role.
         None => {
-            narf_scheduler::spawn(service);
+            narf_scheduler::spawn_with_spec(service, narf_net::napi::polled_pump_spec());
         }
     }
     let (spec, deferral) = data_task_specs();
@@ -1981,12 +1984,12 @@ static ACTIVE: IrqSafeSpinLock<Option<Arc<Mt76Iface>>> = IrqSafeSpinLock::new(No
 /// The task specs of the station data-queue poll (Linux `napi[MT_RXQ_MAIN]`)
 /// and of its deferral task, on the CPU the function's MSI vector is
 /// delivered to (the tasklet's `napi_schedule` runs there; the interrupt
-/// core placed it). A polled owner keeps the boot CPU.
+/// core placed it). A polled owner stays on one CPU, whichever.
 pub(crate) fn data_task_specs() -> (narf_scheduler::TaskSpec, Option<narf_scheduler::TaskSpec>) {
     let cpu = crate::mt7921::irq::LINE
         .vector()
         .and_then(narf_interrupts::affinity::irq_effective_cpu)
-        .map_or(narf_scheduler::affinity::CpuId::BOOT.0, |cpu| cpu as u32);
+        .map_or_else(narf_net::napi::polled_pump_cpu, |cpu| cpu as u32);
     data_task_specs_on(cpu)
 }
 
@@ -2248,17 +2251,18 @@ mod tests {
     /// The station data queue has its own poll on the softirq model
     /// (`narf_net::napi`), as Linux polls `napi[MT_RXQ_MAIN]` apart from the
     /// MCU queue and the tasklet: an Interactive-class pump with a
-    /// Default-class deferral task, both on the CPU the MSI reaches (the
-    /// boot CPU without a bound vector).
+    /// Default-class deferral task, both on the CPU the MSI reaches (without
+    /// a bound vector on the one picked for polled queues, in a test build
+    /// this one).
     fn mt76_data_queue_polls_like_napi_in_softirq() -> TestResult {
         use narf_scheduler::affinity::{Affinity, CpuId};
         use narf_scheduler::SchedClass;
         let expected = crate::mt7921::irq::LINE
             .vector()
             .and_then(narf_interrupts::affinity::irq_effective_cpu)
-            .map_or(CpuId::BOOT, |cpu| CpuId(cpu as u32));
+            .map_or_else(narf_net::napi::polled_pump_cpu, |cpu| cpu as u32);
         for (cpu, (pump, deferral)) in [
-            (expected, data_task_specs()),
+            (CpuId(expected), data_task_specs()),
             (CpuId(1), data_task_specs_on(1)),
         ] {
             if pump.class != SchedClass::Interactive || pump.affinity != Affinity::pinned(cpu) {
@@ -2408,7 +2412,7 @@ mod tests {
         let (mut tx, tx_cons) = narf_ipc::channel::<Frame, TX_RING_N>();
         let (mut rx, rx_cons) = narf_ipc::channel::<Frame, RX_RING_N>();
         for (producer, value) in [(&mut tx, 0x55u8), (&mut rx, 0xaau8)] {
-            let Ok(buffer) = narf_io::alloc_coherent(32, narf_lib::id::DomainId::DRIVER_0) else {
+            let Ok(buffer) = narf_io::alloc_staging(32, narf_lib::id::DomainId::DRIVER_0) else {
                 return TestResult::Fail("repeat-registration frame allocation");
             };
             let mut frame = Frame::new(buffer, 32);
@@ -2640,7 +2644,7 @@ mod tests {
 
     fn mt76_receive_ipc_preserves_current_epoch_and_retires_queued_old_frames() -> TestResult {
         fn frame(value: u8) -> Frame {
-            let mut buffer = narf_io::alloc_coherent(60, narf_lib::id::DomainId::DRIVER_0).unwrap();
+            let mut buffer = narf_io::alloc_staging(60, narf_lib::id::DomainId::DRIVER_0).unwrap();
             buffer.as_mut_slice()[..60].fill(value);
             Frame::new(buffer, 60)
         }
@@ -3076,7 +3080,7 @@ mod tests {
             &tx_payload[..13],
         ] {
             let Ok(mut buffer) =
-                narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             else {
                 return TestResult::Skip("alloc_coherent unavailable");
             };
@@ -3093,7 +3097,7 @@ mod tests {
             }
         }
         let mut tx_buf =
-            match narf_io::alloc_coherent(tx_payload.len(), narf_lib::id::DomainId::DRIVER_0) {
+            match narf_io::alloc_staging(tx_payload.len(), narf_lib::id::DomainId::DRIVER_0) {
                 Ok(b) => b,
                 Err(_) => return TestResult::Skip("alloc_coherent unavailable"),
             };
@@ -3122,7 +3126,7 @@ mod tests {
 
         let rx_payload = [2, 0, 0xde, 0xad, 0xbe, 0xef, 2, 0, 0, 0, 0, 2, 0x08, 0x00];
         let mut rx_buf =
-            match narf_io::alloc_coherent(rx_payload.len(), narf_lib::id::DomainId::DRIVER_0) {
+            match narf_io::alloc_staging(rx_payload.len(), narf_lib::id::DomainId::DRIVER_0) {
                 Ok(b) => b,
                 Err(_) => return TestResult::Skip("alloc_coherent unavailable"),
             };

@@ -26,13 +26,14 @@
 //! a keyed 64-bit hash of the contents, and every match is confirmed by
 //! comparing the bytes, so the merges are the same.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Bound::{Excluded, Unbounded};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::address_space::{ksm_compatible, AddressSpace, KsmCursor, RegionPerms};
 use crate::frame::{free_frame, PhysFrame};
@@ -75,7 +76,28 @@ pub static ADVISOR_TARGET_SCAN_TIME: AtomicU64 = AtomicU64::new(200);
 
 /// Address spaces with `MMF_VM_MERGE_ANY`, by identity. A leaf lock: the
 /// mmap path consults it with the region transaction held.
-static MERGE_ANY: IrqSafeSpinLock<BTreeSet<u64>> = IrqSafeSpinLock::new(BTreeSet::new());
+static MERGE_ANY: IrqSafeSpinLock<TcbVec<u64>> = IrqSafeSpinLock::new(TcbVec::new());
+
+fn merge_any_insert(id: u64) -> bool {
+    let mut set = MERGE_ANY.lock();
+    if set.contains(&id) {
+        false
+    } else {
+        set.push(id);
+        true
+    }
+}
+
+fn merge_any_remove(id: u64) -> bool {
+    let mut set = MERGE_ANY.lock();
+    match set.iter().position(|&x| x == id) {
+        Some(at) => {
+            set.remove(at);
+            true
+        }
+        None => false,
+    }
+}
 static MERGE_ANY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -137,6 +159,12 @@ struct AdvisorCtx {
     cpu_time: u64,
 }
 
+/// TCB-arena leftover, justified: the stable/unstable/slot trees
+/// are unbounded per-page structures whose scan algorithms rely
+/// on ordered-map complexity; lib provides no arena B-tree, and a
+/// linear `TcbVec` would make ksmd scans quadratic in tracked
+/// pages. Needs a `TcbBTreeMap` in lib to migrate without that
+/// regression.
 #[derive(Default)]
 struct State {
     /// The key of [`page_hash`], drawn once.
@@ -395,7 +423,7 @@ impl State {
     fn remove_slot(&mut self, sid: u64) {
         self.trim(sid, 0, u64::MAX);
         self.slots.remove(&sid);
-        if MERGE_ANY.lock().remove(&sid) {
+        if merge_any_remove(sid) {
             MERGE_ANY_COUNT.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -683,10 +711,14 @@ impl State {
     }
 
     /// The KSM frames, for unsharing.
-    fn ksm_frames(&self) -> BTreeSet<u64> {
-        let mut set: BTreeSet<u64> = self.stable.keys().copied().collect();
+    fn ksm_frames(&self) -> TcbVec<u64> {
+        // `stable` keys iterate in order; keep the snapshot sorted
+        // for binary-search membership in `unshare`.
+        let mut set: TcbVec<u64> = self.stable.keys().copied().collect();
         if self.zero_frame != 0 {
-            set.insert(self.zero_frame);
+            if let Err(at) = set.binary_search(&self.zero_frame) {
+                set.insert(at, self.zero_frame);
+            }
         }
         set
     }
@@ -699,7 +731,7 @@ fn unshare(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
         return Ok(());
     }
     // SAFETY: `aspace` is live and the direct map is up.
-    unsafe { aspace.ksm_break_range(lo, hi, |p| frames.contains(&p.raw())) }
+    unsafe { aspace.ksm_break_range(lo, hi, |p| frames.binary_search(&p.raw()).is_ok()) }
         .map_err(|_| KsmError::NoMemory)
 }
 
@@ -765,7 +797,7 @@ pub fn set_merge_any(aspace: &Arc<AddressSpace>, on: bool) -> Result<(), KsmErro
     }
     if on {
         with_state(|st| st.enter(aspace));
-        if MERGE_ANY.lock().insert(id) {
+        if merge_any_insert(id) {
             MERGE_ANY_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         // `ksm_add_vmas`; a VMA a failed split leaves unflagged is only
@@ -778,7 +810,7 @@ pub fn set_merge_any(aspace: &Arc<AddressSpace>, on: bool) -> Result<(), KsmErro
         let _ = set_all_mergeable(aspace, true);
         return Err(e);
     }
-    if MERGE_ANY.lock().remove(&id) {
+    if merge_any_remove(id) {
         MERGE_ANY_COUNT.fetch_sub(1, Ordering::Relaxed);
     }
     Ok(())
@@ -809,7 +841,7 @@ pub fn fork(parent: &AddressSpace, child: &Arc<AddressSpace>) {
         }
         r
     });
-    if registered && merge_any(parent) && MERGE_ANY.lock().insert(child.identity()) {
+    if registered && merge_any(parent) && merge_any_insert(child.identity()) {
         MERGE_ANY_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -842,14 +874,12 @@ pub fn set_run(flags: u32) -> Result<bool, KsmError> {
 
 /// `unmerge_and_remove_all_rmap_items`.
 fn unmerge_all() -> Result<(), KsmError> {
-    let spaces: Vec<Arc<AddressSpace>> = with_state(|st| {
-        st.slots
-            .values()
-            .filter_map(|s| s.aspace.upgrade())
-            .collect()
-    });
-    for aspace in &spaces {
-        unshare(aspace, 0, u64::MAX)?;
+    let spaces: Vec<Weak<AddressSpace>> =
+        with_state(|st| st.slots.values().map(|s| s.aspace.clone()).collect());
+    // This may wait for memory, so no address space but the one at hand is kept
+    // from going away.
+    for aspace in spaces.iter().filter_map(Weak::upgrade) {
+        unshare(&aspace, 0, u64::MAX)?;
     }
     with_state(|st| {
         let ids: Vec<u64> = st.slots.keys().copied().collect();
@@ -867,7 +897,6 @@ fn unmerge_all() -> Result<(), KsmError> {
         st.cursor = None;
         st.seqnr = 0;
     });
-    drop(spaces);
     Ok(())
 }
 

@@ -121,7 +121,7 @@ fn fchmodat_common(ctx: &mut dyn TrapContext, flags: u64) {
         };
         match poll_blocking(file.set_perms(mode)) {
             Some(Ok(())) => {
-                crate::mqueue::notify_attrib(&path, file.as_dir().is_some());
+                crate::fsnotify::hooks::changed(&path, crate::fsnotify::bits::ATTRIB);
                 ctx.set_return(SyscallReturn::ok(0));
             }
             Some(Err(error)) => {
@@ -170,7 +170,7 @@ fn chmod_dir(
     };
     match poll_blocking(dir.set_dir_mode_async(mode)) {
         Some(Ok(())) => {
-            crate::mqueue::notify_attrib(path, true);
+            crate::fsnotify::hooks::changed(path, crate::fsnotify::bits::ATTRIB);
             ctx.set_return(SyscallReturn::ok(0));
         }
         Some(Err(error)) => {

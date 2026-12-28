@@ -23,7 +23,7 @@ use super::main::{
     set_slave_inactive_flags, slave_state_notify, slaves_up, UpSet,
 };
 use super::{BondDev, BondParams, BondState, Slave, BOND_LINK_UP, BOND_MODE_8023AD};
-use crate::iface::{self, LinkDuplex};
+use crate::iface::{self, DevUid, LinkDuplex};
 use crate::pkt::ETH_HDR_LEN;
 use crate::rtnl::rtnl_trylock;
 
@@ -286,7 +286,7 @@ pub(super) struct Port {
     pub(super) churn_actor_count: u32,
     pub(super) churn_partner_count: u32,
     /// The aggregator the port belongs to, by the slave that lends it.
-    aggregator: Option<u32>,
+    aggregator: Option<DevUid>,
     /// `lag_ports` is a list with the latest port first: the member with the
     /// highest number is its head.
     joined: u32,
@@ -345,7 +345,7 @@ pub(super) struct AdInfo {
 #[derive(Debug, Default)]
 pub(super) struct Actions {
     /// Frames to send, each on its slave.
-    frames: Vec<(u32, Vec<u8>)>,
+    frames: Vec<(DevUid, Vec<u8>)>,
     /// `*update_slave_arr`.
     update_slave_arr: bool,
     /// `bond_3ad_set_carrier`.
@@ -356,8 +356,8 @@ pub(super) struct Actions {
 
 impl Actions {
     pub(super) fn run(self, bond: &BondDev) {
-        for (ifindex, frame) in &self.frames {
-            send(*ifindex, frame);
+        for (uid, frame) in &self.frames {
+            send(*uid, frame);
         }
         if self.update_slave_arr {
             bond_update_slave_arr(bond);
@@ -372,8 +372,8 @@ impl Actions {
 }
 
 /// `dev_queue_xmit` of a control frame on a slave's own device.
-pub(super) fn send(ifindex: u32, frame: &[u8]) {
-    let Some(dev) = iface::lookup_ifindex(ifindex).filter(|d| d.link_up) else {
+pub(super) fn send(uid: DevUid, frame: &[u8]) {
+    let Some(dev) = iface::lookup_uid(uid).filter(|d| d.link_up) else {
         return;
     };
     let info = iface::TxSkbInfo {
@@ -398,7 +398,7 @@ fn slow_frame(source: [u8; 6], pdu: &[u8]) -> Vec<u8> {
 
 /// `lag_ports`: the ports of the aggregator slave number `agg` lends.
 fn lag_ports(slaves: &[Slave], agg: usize) -> impl Iterator<Item = &Slave> + '_ {
-    let owner = slaves[agg].ifindex;
+    let owner = slaves[agg].uid;
     slaves
         .iter()
         .filter(move |sl| sl.ad.port.aggregator == Some(owner))
@@ -461,15 +461,15 @@ pub(super) fn active_aggregator(slaves: &[Slave]) -> Option<usize> {
     lag_ports(slaves, at).next().map(|_| at)
 }
 
-/// Whether a slave's port is one of aggregator `owner` (an ifindex).
-pub(super) fn is_port_of(slave: &Slave, owner: u32) -> bool {
+/// Whether a slave's port is one of aggregator `owner`, a slave's.
+pub(super) fn is_port_of(slave: &Slave, owner: DevUid) -> bool {
     slave.ad.port.aggregator == Some(owner)
 }
 
 /// The identifier of the aggregator a slave's port belongs to.
 pub(super) fn aggregator_id(slaves: &[Slave], slave: &Slave) -> Option<u16> {
     let owner = slave.ad.port.aggregator?;
-    let owner = slaves.iter().find(|sl| sl.ifindex == owner)?;
+    let owner = slaves.iter().find(|sl| sl.uid == owner)?;
     Some(owner.ad.aggregator.id)
 }
 
@@ -777,14 +777,14 @@ impl<'a> Machines<'a> {
         let BondState {
             slaves, params, ad, ..
         } = s;
-        let mut numbers: Vec<(u32, usize)> = slaves
+        let mut numbers: Vec<(DevUid, usize)> = slaves
             .iter()
             .enumerate()
-            .map(|(at, sl)| (sl.ifindex, at))
+            .map(|(at, sl)| (sl.uid, at))
             .collect();
         numbers.sort_unstable();
-        let number = |owner: u32| {
-            let at = numbers.binary_search_by_key(&owner, |(ifindex, _)| *ifindex);
+        let number = |owner: DevUid| {
+            let at = numbers.binary_search_by_key(&owner, |(uid, _)| *uid);
             at.ok().map(|at| numbers[at].1)
         };
         let member = slaves
@@ -792,7 +792,7 @@ impl<'a> Machines<'a> {
             .map(|sl| sl.ad.port.aggregator.and_then(number))
             .collect();
         Self {
-            up: slaves.iter().map(|sl| up.has(sl.ifindex)).collect(),
+            up: slaves.iter().map(|sl| up.has(sl.uid)).collect(),
             member,
             aggs: alloc::vec![AggPorts::default(); slaves.len()],
             slaves,
@@ -827,7 +827,7 @@ impl<'a> Machines<'a> {
 
     /// Put port `at` on the list of aggregator `agg`, or on none.
     fn set_member(&mut self, at: usize, agg: Option<usize>) {
-        let owner = agg.map(|agg| self.slaves[agg].ifindex);
+        let owner = agg.map(|agg| self.slaves[agg].uid);
         self.member[at] = agg;
         self.port(at).aggregator = owner;
     }
@@ -882,7 +882,7 @@ impl<'a> Machines<'a> {
         self.ad.stats.lacpdu_tx += 1;
         let pdu = lacp_pdu_encode(&actor, &slave.ad.port.partner);
         let frame = slow_frame(slave.perm_hwaddr, &pdu);
-        self.actions.frames.push((slave.ifindex, frame));
+        self.actions.frames.push((slave.uid, frame));
     }
 
     /// `ad_tx_machine`: at most three LACPDUs a second.
@@ -1464,10 +1464,10 @@ pub(super) fn bond_3ad_state_machine_handler(bond: &Arc<BondDev>) -> Option<u64>
     Some(msecs_to_jiffies(AD_TIMER_INTERVAL).max(1))
 }
 
-/// `bond_3ad_lacpdu_recv` → `bond_3ad_rx_indication`: a frame `ifindex`
+/// `bond_3ad_lacpdu_recv` → `bond_3ad_rx_indication`: a frame `uid`
 /// received on an open 802.3ad bond. Returns whether it was a LACPDU or a
 /// marker PDU, which go no further.
-pub(super) fn bond_3ad_lacpdu_recv(bond: &BondDev, ifindex: u32, frame: &[u8]) -> bool {
+pub(super) fn bond_3ad_lacpdu_recv(bond: &BondDev, uid: DevUid, frame: &[u8]) -> bool {
     if frame[12..14] != ETH_P_SLOW || frame[..6] != LACPDU_MCAST_ADDR {
         return false;
     }
@@ -1475,7 +1475,7 @@ pub(super) fn bond_3ad_lacpdu_recv(bond: &BondDev, ifindex: u32, frame: &[u8]) -
     let response = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
-        let Some(slave) = s.slaves.iter_mut().find(|sl| sl.ifindex == ifindex) else {
+        let Some(slave) = s.slaves.iter_mut().find(|sl| sl.uid == uid) else {
             return false;
         };
         let mut count = |counter: fn(&mut AdStats) -> &mut u64| {
@@ -1516,7 +1516,7 @@ pub(super) fn bond_3ad_lacpdu_recv(bond: &BondDev, ifindex: u32, frame: &[u8]) -
         }
     };
     if let Some(marker) = response {
-        send(ifindex, &marker);
+        send(uid, &marker);
     }
     true
 }

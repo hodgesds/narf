@@ -252,7 +252,7 @@ impl Layout {
         })
     }
 }
-pub(crate) trait Io {
+pub(crate) trait Io: Send {
     fn media_idle(&mut self, _jpeg: bool, _gated: bool) {}
     fn read(&mut self, at: u64) -> u32;
     fn write(&mut self, at: u64, value: u32);
@@ -281,8 +281,10 @@ pub(crate) trait Io {
     fn memory_read8(&mut self, map: MmioRegion, at: u64) -> u8;
     fn memory_write8(&mut self, map: MmioRegion, at: u64, value: u8);
     fn doorbell(&mut self, at: u32, value: u32);
-    async fn delay(&mut self, us: u64) {
-        narf_time::SleepUntil::new(narf_time::Deadline::after_us(us).as_instant()).await;
+    fn delay(&mut self, us: u64) -> impl core::future::Future<Output = ()> + Send {
+        async move {
+            narf_time::SleepUntil::new(narf_time::Deadline::after_us(us).as_instant()).await;
+        }
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -444,7 +446,7 @@ struct Engine<I: Io> {
     wptr: u32,
     seq: u32,
 }
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     fn access<T>(
         &mut self,
         f: impl FnOnce(&mut I, Layout) -> Result<T, Error>,

@@ -36,6 +36,8 @@
 //! only when the CE summary is empty (otherwise it reschedules itself).
 use crate::ath10k::platform::IrqSafeSpinLock;
 use alloc::sync::Arc;
+#[cfg(feature = "builtin")]
+use core::sync::atomic::AtomicU16;
 use core::{
     future::Future,
     pin::Pin,
@@ -268,13 +270,39 @@ pub(super) fn serviced_pipes(present: &[u8]) -> alloc::vec::Vec<u8> {
 pub(super) struct Signal {
     count: AtomicU64,
     waker: IrqSafeSpinLock<Option<Waker>>,
+    /// The vector that raises this signal; [`NO_VECTOR`] without one.
+    #[cfg(feature = "builtin")]
+    vector: AtomicU16,
 }
+#[cfg(feature = "builtin")]
+const NO_VECTOR: u16 = u16::MAX;
 impl Signal {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             count: AtomicU64::new(0),
             waker: IrqSafeSpinLock::new(None),
+            #[cfg(feature = "builtin")]
+            vector: AtomicU16::new(NO_VECTOR),
         })
+    }
+    /// The vector that raises this signal from now on.
+    #[cfg(feature = "builtin")]
+    pub fn set_vector(&self, vector: u8) {
+        self.vector.store(u16::from(vector), Ordering::Release);
+    }
+    #[cfg(feature = "builtin")]
+    fn vector(&self) -> Option<u8> {
+        u8::try_from(self.vector.load(Ordering::Acquire)).ok()
+    }
+    /// The signal of another netdev's worker on the same radio. Its worker
+    /// runs on the same CPU.
+    #[cfg(feature = "builtin")]
+    pub fn sibling(&self) -> Arc<Self> {
+        let signal = Self::new();
+        signal
+            .vector
+            .store(self.vector.load(Ordering::Acquire), Ordering::Release);
+        signal
     }
     /// Vector top half (and explicit kicks): count and wake; never touches
     /// the BAR.
@@ -301,6 +329,25 @@ impl core::fmt::Debug for Signal {
         f.debug_struct("Signal")
             .field("count", &self.count())
             .finish()
+    }
+}
+/// Spawn a service task of the radio. It is `ath10k_pci_napi_poll`, which runs
+/// on the CPU that took the interrupt: the task follows the vector of
+/// `signal`. So the workers of one radio's netdevs share a CPU, and none finds
+/// the radio in another's hands. A radio that is polled has no such CPU, and
+/// any will do.
+#[cfg(feature = "builtin")]
+pub(super) fn spawn_service<F>(signal: &Signal, service: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    match signal.vector() {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, service);
+        }
+        None => {
+            narf_scheduler::spawn(service);
+        }
     }
 }
 pub(super) struct Wait<'a, F> {

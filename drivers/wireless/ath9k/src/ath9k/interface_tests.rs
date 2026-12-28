@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Production Device/Radio/Packet, actual Narf-Rings and kernel DHCP. The
 //! shared AR9285 fixture reacts only after reading actual doorbell DMA.
@@ -267,6 +268,26 @@ fn smoke_ar9285_receive_batch_waits_for_a_radio_in_use() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath9k/device",
     smoke_ar9285_receive_batch_waits_for_a_radio_in_use
+);
+/// The PCI callbacks and the stack wait for a step of the worker on another
+/// CPU, and give up on a lock that stays taken.
+fn smoke_ath9k_brief_lock_waits_for_its_holder() -> TestResult {
+    let mut left = 3;
+    let taken = crate::ath9k::brief_lock(1000, || {
+        left -= 1;
+        (left == 0).then_some(7u8)
+    });
+    if (taken, left) != (Some(7), 0) {
+        return TestResult::Fail("a lock that became free was not taken once");
+    }
+    if crate::ath9k::brief_lock(1, || None::<u8>).is_some() {
+        return TestResult::Fail("a lock that stays taken was reported as taken over");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/device",
+    smoke_ath9k_brief_lock_waits_for_its_holder
 );
 struct Wakes(AtomicU64);
 impl alloc::task::Wake for Wakes {
@@ -615,7 +636,7 @@ kernel_test_in!(
 );
 
 fn direct(device: &TestDevice, bytes: &[u8], meta: narf_net::TxMeta) {
-    let buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0).unwrap();
+    let buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0).unwrap();
     let mut frame = Frame::new(buffer, bytes.len() as u32);
     frame.payload_mut().copy_from_slice(bytes);
     frame.set_tx_meta(meta);

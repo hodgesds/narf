@@ -131,7 +131,8 @@ mod tests {
                 cfg_phys: narf_memory::PhysAddr::new(0),
             },
         };
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         cap.revoke();
         let registers = MmioRegion {
             phys: narf_memory::PhysAddr::new(0),

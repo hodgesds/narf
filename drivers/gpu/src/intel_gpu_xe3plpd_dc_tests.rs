@@ -144,7 +144,7 @@ pub(crate) fn nova_firmware() -> Result<Arc<Vec<u8>>, DcRefusal> {
 /// window (so its `DC_STATE_EN` writes land in the holder's write log), with
 /// an explicit clock and the last scheduled re-entry deadline.
 pub(crate) struct LocalDcOff {
-    pub(crate) core: IrqSafeSpinLock<DcCore>,
+    pub(crate) core: SharedRegistryLock<DcCore>,
     pub(crate) now: AtomicU64,
     pub(crate) deadline: AtomicU64,
 }
@@ -174,7 +174,7 @@ impl DcOff for RefuseDcOff {
 /// container loaded at time 0 and DC6 entered at its deadline, all through
 /// `regs`.
 pub(crate) fn armed_local<M: MmioWindow + ?Sized>(regs: &M) -> Result<LocalDcOff, &'static str> {
-    let core = IrqSafeSpinLock::new(DcCore::new_for(
+    let core = SharedRegistryLock::new(DcCore::new_for(
         DmcPlatform::Xe3pLpd,
         XE3PLPD_ALLOWED_DC_MASK,
     ));
@@ -290,7 +290,7 @@ fn smoke_xe3plpd_dc_loads_dmc_and_enters_dc6() -> TestResult {
     let regs = Regs::default();
     regs.cmtg_status.set(true);
     regs.set(DC_STATE_EN, 1 << 30);
-    let core = IrqSafeSpinLock::new(DcCore::new_for(
+    let core = SharedRegistryLock::new(DcCore::new_for(
         DmcPlatform::Xe3pLpd,
         XE3PLPD_ALLOWED_DC_MASK,
     ));
@@ -363,7 +363,7 @@ fn smoke_xe3plpd_dc_refuses_without_dmc() -> TestResult {
         (false, "an oversized container must keep DC states off"),
     ] {
         let regs = Regs::default();
-        let core = IrqSafeSpinLock::new(DcCore::new_for(
+        let core = SharedRegistryLock::new(DcCore::new_for(
             DmcPlatform::Xe3pLpd,
             XE3PLPD_ALLOWED_DC_MASK,
         ));
@@ -427,7 +427,7 @@ kernel_test_in!(
 /// and only then releases the Suspend reference; DC6 follows 17 ms later.
 fn smoke_xe3plpd_dc_suspend_and_post_resume_reload() -> TestResult {
     let regs = Regs::default();
-    let core = IrqSafeSpinLock::new(DcCore::new_for(
+    let core = SharedRegistryLock::new(DcCore::new_for(
         DmcPlatform::Xe3pLpd,
         XE3PLPD_ALLOWED_DC_MASK,
     ));
@@ -642,7 +642,7 @@ kernel_test_in!(
 /// `DC_STATE_EN` write; with the mode off, the next release enters DC6.
 fn smoke_xe3plpd_dc_refuses_inherited_dmc_wakelock_mode() -> TestResult {
     let regs = Regs::default();
-    let core = IrqSafeSpinLock::new(DcCore::new_for(
+    let core = SharedRegistryLock::new(DcCore::new_for(
         DmcPlatform::Xe3pLpd,
         XE3PLPD_ALLOWED_DC_MASK,
     ));

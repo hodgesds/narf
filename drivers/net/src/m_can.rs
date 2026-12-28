@@ -50,6 +50,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::can::{self, CanDevice, CanFrame, CanState};
+use narf_net::iface::DevUid;
 
 use crate::can_bittiming::solve_bit_timing;
 use crate::can_mcan::McanNbtp;
@@ -175,15 +176,15 @@ pub struct Controller<I: McanIo> {
     clock_hz: u32,
     ram_bytes: usize,
     inner: IrqSafeSpinLock<Inner>,
-    /// Netdev ifindex, set after framework registration.
-    ifindex: AtomicU32,
+    /// The netdev ([`DevUid::raw`]), set after framework registration.
+    dev: AtomicU32,
 }
 
 impl<I: McanIo> core::fmt::Debug for Controller<I> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("McanController")
             .field("clock_hz", &self.clock_hz)
-            .field("ifindex", &self.ifindex.load(Ordering::Relaxed))
+            .field("dev", &self.dev.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -267,7 +268,7 @@ impl<I: McanIo> Controller<I> {
                 recovery: BusOffRecovery::Active,
                 last_state: CanState::Stopped,
             }),
-            ifindex: AtomicU32::new(0),
+            dev: AtomicU32::new(DevUid::NONE.raw()),
         })
     }
 
@@ -598,15 +599,15 @@ impl<I: McanIo> Controller<I> {
     /// One pump step for the live driver: RX frames to the
     /// framework, state transitions to its reporter.
     pub fn poll(&self) {
-        let ifindex = self.ifindex.load(Ordering::Relaxed);
-        if ifindex == 0 {
+        let dev = DevUid::from_raw(self.dev.load(Ordering::Relaxed));
+        if dev == DevUid::NONE {
             return;
         }
         for frame in self.poll_rx() {
-            can::deliver_rx(ifindex, &frame, None);
+            can::deliver_rx(dev, &frame);
         }
         if let Some(state) = self.poll_events() {
-            can::report_state(ifindex, state);
+            can::report_state(dev, state);
         }
     }
 }
@@ -872,9 +873,10 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let fd_capable = controller.fd_capable();
     let crel = controller.core_release();
     let controller = Arc::new(controller);
-    let (name, ifindex) = can::register_device("can%d", "m_can", fd_capable, controller.clone())
+    let (name, _) = can::register_device("can%d", "m_can", fd_capable, controller.clone())
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    controller.ifindex.store(ifindex, Ordering::Relaxed);
+    let dev = narf_net::iface::uid_of(&name).unwrap_or(DevUid::NONE);
+    controller.dev.store(dev.raw(), Ordering::Relaxed);
     let cookie = {
         let mut controllers = CONTROLLERS.lock();
         controllers.push(controller.clone());
@@ -900,14 +902,18 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             );
         }
     }
-    // Pump: RX drain + protocol-status watch at 1 ms.
+    // Pump: RX drain + protocol-status watch at 1 ms, on one CPU like
+    // every receive pump that polls.
     let pump = controller.clone();
-    narf_scheduler::spawn(async move {
-        loop {
-            pump.poll();
-            narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
-        }
-    });
+    narf_scheduler::spawn_with_spec(
+        async move {
+            loop {
+                pump.poll();
+                narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+            }
+        },
+        narf_net::napi::polled_pump_spec(),
+    );
     let _ = writeln!(
         narf_console::Writer,
         "  m_can {name}: bound {} at {:#x}, CREL {:#010x}, clock {} Hz, FD {}",
@@ -981,8 +987,8 @@ mod tests {
                 return inner.ram.get(index).copied().unwrap_or(0);
             }
             match offset {
-                regs::RXF0S => (inner.rx.len() as u32 & 0x7f) | (0 << 8),
-                regs::TXFQS => ((inner.tx_put as u32 & 0x1f) << 16),
+                regs::RXF0S => inner.rx.len() as u32 & 0x7f,
+                regs::TXFQS => (inner.tx_put as u32 & 0x1f) << 16,
                 _ => inner.regs[offset / 4],
             }
         }

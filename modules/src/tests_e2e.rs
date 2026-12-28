@@ -1094,7 +1094,7 @@ fn e2e_cap_gate_blocks_undeclared() -> TestResult {
 
     // Manifest that *doesn't* declare BlockDevice.
     let mf_no = crate::manifest::Manifest {
-        name: "e2e_cap_no".to_string(),
+        name: "e2e_cap_no".to_string().into(),
         ..Default::default()
     };
     let r = crate::symbols::resolve("narf_block_register_block_device", None, &mf_no);
@@ -1105,11 +1105,12 @@ fn e2e_cap_gate_blocks_undeclared() -> TestResult {
 
     // Same export + manifest that DOES declare the cap → resolves.
     let mf_yes = crate::manifest::Manifest {
-        name: "e2e_cap_yes".to_string(),
+        name: "e2e_cap_yes".to_string().into(),
         required_caps: alloc::vec![crate::manifest::RequiredCap {
             kind: CapKind::BlockDevice,
             right: 0b0_0010, // Write
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let r2 = crate::symbols::resolve("narf_block_register_block_device", None, &mf_yes);
@@ -1135,6 +1136,51 @@ fn e2e_cap_gate_blocks_undeclared() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e", e2e_cap_gate_blocks_undeclared);
+
+// Operator grant: a self-declared cap beyond the ambient allowlist
+// is stripped at load (recorded in `denied_caps`), and the same
+// declaration is effective when the operator grants it via `caps=`.
+fn e2e_operator_grant_strips_self_declared_cap() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    let elf = build_smoke_elf(&SmokeElfSpec {
+        modinfo: build_modinfo("e2e_grant_strip", abi, Some("Key:Read,BusDevice:Write")),
+        init_addr: smoke_init as usize as u64,
+        exit_addr: smoke_exit as usize as u64,
+        ..Default::default()
+    });
+    let module = match sys_init_module(&elf) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("module with stripped cap should still load"),
+    };
+    let stripped = module.manifest.denied_caps.len() == 1
+        && module.manifest.denied_caps[0].kind == CapKind::Key
+        && module
+            .manifest
+            .required_caps
+            .iter()
+            .all(|c| c.kind != CapKind::Key);
+    let _ = sys_delete_module("e2e_grant_strip");
+    if !stripped {
+        return TestResult::Fail("self-declared Key:Read was not stripped");
+    }
+    let module = match sys_init_module_with_params(&elf, "caps=Key:Read") {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("operator-granted module should load"),
+    };
+    let granted = module.manifest.denied_caps.is_empty()
+        && module
+            .manifest
+            .required_caps
+            .iter()
+            .any(|c| c.kind == CapKind::Key);
+    let _ = sys_delete_module("e2e_grant_strip");
+    if !granted {
+        return TestResult::Fail("caps=Key:Read grant was not honoured");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_operator_grant_strips_self_declared_cap);
 
 // ── Per-symbol CRC enforcement ───────────────────────────────────────
 //
@@ -2552,7 +2598,8 @@ fn e2e_intel_gpu_module_registration() -> TestResult {
         .iter()
         .find(|m| m.name == "intel-gpu-module" && m.kind.matches(&device))
         .is_some_and(|m| {
-            let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+            let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             matches!((m.probe)(device, cap), Err(ProbeError::NotForThisDriver))
                 && cap.check_live().is_err()
                 && __module_device_context_count_for_test(module.id.0) == 0
@@ -2693,7 +2740,8 @@ fn e2e_amdgpu_module_registration() -> TestResult {
         .iter()
         .find(|m| m.name == "amdgpu-module" && m.kind.matches(&device))
         .is_some_and(|m| {
-            let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+            let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             matches!((m.probe)(device, cap), Err(ProbeError::NotForThisDriver))
                 && cap.check_live().is_err()
                 && __module_device_context_count_for_test(module.id.0) == 0
@@ -4237,7 +4285,9 @@ kernel_test_in!("modules/e2e/wired", e2e_module_carrier_ownership);
 
 /// Load the staged LED trigger module `stem` and return it, or the
 /// reason it could not be loaded.
-fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, TestResult> {
+fn load_ledtrig_fixture(
+    stem: &str,
+) -> Result<narf_lib::tcb_arena::TcbArc<crate::Module>, TestResult> {
     load_led_fixture_seeded(stem, || {})
 }
 
@@ -4246,7 +4296,7 @@ fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, T
 fn load_led_fixture_seeded(
     stem: &str,
     seed: impl FnOnce(),
-) -> Result<alloc::sync::Arc<crate::Module>, TestResult> {
+) -> Result<narf_lib::tcb_arena::TcbArc<crate::Module>, TestResult> {
     let Some(initramfs) = narf_initramfs::staged() else {
         return Err(TestResult::Skip("kernel booted without a test initramfs"));
     };
@@ -4288,7 +4338,7 @@ fn ledtrig_test_led(
 /// Unload `module` and check the LEDs fell back to no trigger and the
 /// trigger names left the registry.
 fn unload_ledtrig(
-    module: alloc::sync::Arc<crate::Module>,
+    module: narf_lib::tcb_arena::TcbArc<crate::Module>,
     name: &str,
     leds: &[&alloc::sync::Arc<dyn narf_drivers_leds::LedDevice>],
     triggers: &[&str],

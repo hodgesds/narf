@@ -229,6 +229,10 @@ fn kswapd_resize_hook() {
     feature = "idt-selftest"
 )))]
 fn kswapd_reclaim_chunk(node: usize, worker: usize, workers: usize, chunk: usize) -> usize {
+    // Memalloc scope for the synchronous chunk only (never across the
+    // park/yield awaits): kswapd's own allocations may draw the reserve
+    // and must not request reclaim/OOM, wake kswapd, or compact.
+    let _scope = narf_memory::context::MemallocScope::reclaim();
     // Split the chunk between anonymous (swap) and file-cache reclaim
     // per `vm.swappiness`; both arms carry this node's ReclaimCtx
     // (slice B) and run over this worker's hash partition (slice D).
@@ -482,6 +486,66 @@ async fn oom_reaper_kthread() {
     }
 }
 
+/// Between two rounds of reclaim that free nothing: wait until `constraint` has
+/// memory, more than `written` pages were written, or nothing is left to write; for
+/// at most a tenth of a second (Linux `reclaim_throttle` with
+/// `VMSCAN_THROTTLE_WRITEBACK`).
+#[cfg(not(any(
+    feature = "kernel-test",
+    feature = "boot-smoke",
+    feature = "idt-selftest"
+)))]
+async fn kswapd_wait_for_writes(constraint: narf_memory::reclaim::Constraint, written: u64) {
+    const STEP_MS: u64 = 5;
+    for _ in 0..100 / STEP_MS {
+        narf_time::sleep_ms(STEP_MS).await;
+        let (unwritten, now) = narf_userspace::oom::unwritten_file_pages();
+        if unwritten == 0
+            || now != written
+            || !narf_memory::reclaim::user_memory_is_short(constraint)
+        {
+            return;
+        }
+    }
+}
+
+/// A round of reclaim was in vain, and tasks that can use the nodes of
+/// `constraint` alone still wait for memory: give pages time to be written, and
+/// after enough such rounds have a process killed (`__alloc_pages_may_oom`).
+#[cfg(not(any(
+    feature = "kernel-test",
+    feature = "boot-smoke",
+    feature = "idt-selftest"
+)))]
+async fn kswapd_out_of_memory(
+    constraint: narf_memory::reclaim::Constraint,
+    retries: &mut narf_memory::oom::ReclaimRetries,
+) {
+    let short = narf_memory::reclaim::user_memory_is_short;
+    let (unwritten, written) = narf_userspace::oom::unwritten_file_pages();
+    let worth_it = narf_memory::reclaim::could_reclaim_enough(constraint, unwritten);
+    if retries.again(worth_it, written) {
+        // Whoever waits tries again after this, and asks again if there is still
+        // nothing.
+        kswapd_wait_for_writes(constraint, written).await;
+        return;
+    }
+    // The OOM helper serializes policy across all node workers, then re-checks the
+    // same predicate that refused the allocation. It reaps the selected victim
+    // before another node may select one.
+    if let Some(pid) = narf_memory::oom::request_oom_relief_and_reap_if(constraint, short) {
+        let _ = writeln!(
+            console::Writer,
+            "  oom: Killed process pid={pid} to relieve memory pressure"
+        );
+    }
+    // Give the victim time to exit before the waiters try again (Linux
+    // `schedule_timeout_killable(1)`).
+    if short(constraint) {
+        narf_time::sleep_ms(1).await;
+    }
+}
+
 /// The per-node kswapd kthread (kswapd0, kswapd1, …) — the wakeable reclaimer NARF's watermarks
 /// launch. Linux's kswapd is event-driven: the allocator wakes it when a zone
 /// falls below its low watermark, and it reclaims until the zone is balanced at
@@ -510,9 +574,15 @@ async fn oom_reaper_kthread() {
 async fn kswapd_kthread(node: usize) {
     use core::sync::atomic::Ordering;
     use narf_memory::memcg::MemcgStep;
+    use narf_memory::reclaim::Constraint;
     // Bound the passes per wake so a persistently-unbalanced node can't spin
     // the kthread; a still-pressured node re-wakes it on the next allocation.
     const MAX_PASSES: usize = 64;
+    let mut retries = narf_memory::oom::ReclaimRetries::new();
+    // The same for tasks that a policy or a cpuset keeps to some nodes, and the
+    // nodes that were short last.
+    let mut bound_retries = narf_memory::oom::ReclaimRetries::new();
+    let mut bound_to = Constraint::None;
     loop {
         // Park until the allocator signals work for THIS node. Register-then-
         // recheck closes the wake/park race (a wake between the swap and the
@@ -546,7 +616,12 @@ async fn kswapd_kthread(node: usize) {
         let mut requests = narf_memory::memcg::take_requests(node);
         let mut total_freed = 0usize;
         loop {
-            let step = requests.step();
+            // One synchronous memcg step under the memalloc scope; the
+            // awaits below run outside it.
+            let step = {
+                let _scope = narf_memory::context::MemallocScope::reclaim();
+                requests.step()
+            };
             // The node's own shortage does not wait for them.
             if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
                 let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
@@ -640,19 +715,56 @@ async fn kswapd_kthread(node: usize) {
         // failed allocation can request another bounded pass. Non-requested
         // nodes cannot consume this node-scoped signal before the failing node
         // has had its reclaim opportunity.
-        let oom_authority_live =
-            !oom_requires_waiter || request_ticket.is_some_and(reclaim_wait::has_waiter_for);
-        if oom_requested && oom_authority_live && total_freed == 0 {
-            // The OOM helper serializes policy across all node workers, then
-            // re-checks the same <=min predicate that refused the allocation.
-            // It reaps the selected victim before another node may select one.
-            if let Some(pid) = narf_memory::oom::request_oom_relief_and_reap_if(
-                narf_memory::reclaim::user_alloc_would_breach_reserve,
-            ) {
-                let _ = writeln!(
-                    console::Writer,
-                    "  oom: Killed process pid={pid} to relieve memory pressure"
-                );
+        // A task that may use some nodes only can be short of memory although the
+        // machine is not, and what was freed elsewhere is no help to it.
+        let short = narf_memory::reclaim::user_memory_is_short;
+        let shortage = if !oom_requested {
+            None
+        } else if !oom_requires_waiter && short(Constraint::None) {
+            Some(Constraint::None)
+        } else {
+            request_ticket.and_then(|ticket| reclaim_wait::shortage_of_waiters(ticket, short))
+        };
+        match shortage {
+            Some(Constraint::None) => {
+                if total_freed == 0 {
+                    // The allocation could have used the memory of any node, and
+                    // pages in active use as well, so none may have some to give
+                    // back (Linux goes through the whole zonelist, down to
+                    // priority 0, first).
+                    total_freed = narf_memory::reclaim::reclaim_last_try(Constraint::None, 64);
+                }
+                if total_freed == 0 && short(Constraint::None) {
+                    kswapd_out_of_memory(Constraint::None, &mut retries).await;
+                } else {
+                    retries.restart();
+                }
+            }
+            Some(constraint) => {
+                bound_to = constraint;
+                let freed = narf_memory::reclaim::reclaim_last_try(constraint, 64);
+                if freed == 0 && short(constraint) {
+                    kswapd_out_of_memory(constraint, &mut bound_retries).await;
+                } else {
+                    bound_retries.restart();
+                }
+            }
+            None => {
+                if total_freed != 0 || !short(Constraint::None) {
+                    retries.restart();
+                }
+                // No waiter was found short. The request can come from one who does
+                // not wait, or not yet: a page of a file is refused inside the
+                // filesystem, and once more before the wait. So only room on the
+                // nodes ends the count.
+                if !short(bound_to) {
+                    bound_retries.restart();
+                }
+                if oom_requested && total_freed == 0 {
+                    // Refused without a shortage that shows: the waiters try again,
+                    // but not without a pause.
+                    narf_time::sleep_ms(1).await;
+                }
             }
         }
         // Complete only the allocation-pressure requests this cycle consumed.
@@ -752,7 +864,7 @@ pub fn narf_cpu_node_opt(cpu: u32) -> u32 {
 ///
 /// On success, every later `console::Writer` write fans out to
 /// both UART and the FB via the hook installed in
-/// `console::set_fb_hook`. The Stage::Late `fb-console-install`
+/// `narf_graphics::console::install_hooks`. The Stage::Late `fb-console-install`
 /// initcall remains in place; it re-binds the hook to whichever
 /// scanout `narf_fb::select_active()` picks (potentially a real
 /// GPU driver instead of the bootloader-supplied generic FB).
@@ -843,13 +955,7 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
     // The installed grid can be smaller: a registered status-panel
     // footer shrinks it on install.
     let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
-    console::set_fb_hook(narf_graphics::console::write_bytes);
-    console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
-    console::set_vt_screen_hooks(
-        narf_graphics::console::prepare_vt,
-        narf_graphics::console::write_vt,
-    );
-    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
+    narf_graphics::console::install_hooks();
     let _ = writeln!(
         console::Writer,
         "  early-fb: console installed via {} ({}x{} → {}x{} chars; wc-mtrr={:?})",
@@ -1743,13 +1849,16 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             unsafe {
                 let cr4 = narf_arch::x86_64::cr::read_cr4();
                 narf_arch::x86_64::cr::write_cr4(cr4 | narf_arch::x86_64::cr::CR4_PKS);
-                narf_arch::x86_64::msr::wrmsr(narf_arch::x86_64::msr::IA32_PKRS, 0);
+                narf_arch::x86_64::msr::wrmsr(
+                    narf_arch::x86_64::msr::IA32_PKRS,
+                    narf_arch::x86_64::pks::pkrs_for_neutral_frame(),
+                );
             }
             narf_arch::x86_64::pks::mark_active();
             narf_arch::set_effective_backend(narf_arch::DomainBackend::Pks);
             let _ = writeln!(
                 console::Writer,
-                "  domain enforcer: pks (CR4.PKS=1, IA32_PKRS=0 / all-allow)"
+                "  domain enforcer: pks (CR4.PKS=1, IA32_PKRS=neutral FRAME+TCB)"
             );
         }
         // PCID enforcer setup (the !PKS fallback) is DEFERRED to
@@ -2059,6 +2168,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         unsafe {
             aarch64::init_traps();
         }
+        // Dynamic TCB arena (cap-table slots, registries): no
+        // spare MTE tag exists for the TCB, so arena pages stay
+        // untagged Normal memory — reachable like FRAME, never
+        // tagged to a registering domain. Provider allocation
+        // fails over to the flagged global fallback until the
+        // frame allocator is up.
+        narf_memory::tcb_arena::install(false);
         let _ = writeln!(
             console::Writer,
             "  vbar_el1: loaded — 16 EL1 vectors routed"
@@ -2191,10 +2307,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             (DomainId::CAPS, "CAPS"),
             (DomainId::MEMORY_MGR, "MEMORY_MGR"),
             (DomainId::SCHED, "SCHED"),
-            (DomainId::IPC, "IPC"),
+            (DomainId::HOST, "HOST"),
             (DomainId::TRACER, "TRACER"),
             (DomainId::KEYS, "KEYS"),
-            (DomainId::OBSERVE, "OBSERVE"),
+            (DomainId::ACPI, "ACPI"),
             (DomainId::USERSPACE_K, "USERSPACE_K"),
             (DomainId::DRIVER_0, "DRIVER_0"),
             (DomainId::DRIVER_1, "DRIVER_1"),
@@ -2605,6 +2721,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // queues exist — `spawn` here, before `scheduler::init`, would panic.
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
             narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
+            // Frees that cross a node back above its high watermark
+            // wake its allocation waiters through deferred work.
+            narf_lib::deferred_wake::set_work(
+                narf_lib::deferred_wake::Work::AllocWaiters,
+                reclaim_wait::wake_waiters_above_high,
+            );
 
             // The image's placement is NOT printed here.
             //
@@ -2861,6 +2983,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 crate::x86_64::percpu::guard_irq_stack();
                 crate::x86_64::gdt::guard_ist_stacks();
                 crate::x86_64::gdt::guard_rsp0_stack();
+                // Tag the IDT/GDT/TSS pages FRAME_TCB (#4011 S5)
+                // now that the kernel root + direct map are live
+                // for the alias walk; the guarded stacks above are
+                // already TCB-keyed. No-op with
+                // `frame_confinement=off`.
+                crate::x86_64::tcb::tag_bsp_trap_tables();
 
                 // Pre-populate the vmalloc window's kernel PML4 slot in the
                 // live kernel root, BEFORE the per-domain PML4 clones and any
@@ -3611,20 +3739,24 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  steal_policy: {name}");
                     }
                 }
+                init_kthreads_default();
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
                 let rt_budgets = (0..narf_lib::percpu::MAX_CPUS)
                     .map(|_| {
                         narf_capabilities::Cap::<
-                            narf_scheduler::CpuBudget,
-                            narf_capabilities::Spend,
-                        >::bootstrap()
+                                narf_scheduler::CpuBudget,
+                                narf_capabilities::Spend,
+                            >::bootstrap_with(&crate::creator::creator())
+                            .expect("creator-gated mint (#1538)")
                     })
                     .collect();
-                narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
-                    narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
-                ));
+                narf_userspace::handlers::install_user_scheduling_authority(
+                    narf_lib::tcb_arena::TcbArc::new(narf_scheduler::UserSchedulingAuthority::new(
+                        rt_budgets,
+                    )),
+                );
 
                 // AP bring-up via INIT-SIPI-SIPI. Trampoline lands at
                 // phys 0x8000; APs enter `_ap_start_rust` after the
@@ -4213,20 +4345,24 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  steal_policy: {name}");
                     }
                 }
+                init_kthreads_default();
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
                 let rt_budgets = (0..narf_lib::percpu::MAX_CPUS)
                     .map(|_| {
                         narf_capabilities::Cap::<
-                            narf_scheduler::CpuBudget,
-                            narf_capabilities::Spend,
-                        >::bootstrap()
+                                narf_scheduler::CpuBudget,
+                                narf_capabilities::Spend,
+                            >::bootstrap_with(&crate::creator::creator())
+                            .expect("creator-gated mint (#1538)")
                     })
                     .collect();
-                narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
-                    narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
-                ));
+                narf_userspace::handlers::install_user_scheduling_authority(
+                    narf_lib::tcb_arena::TcbArc::new(narf_scheduler::UserSchedulingAuthority::new(
+                        rt_budgets,
+                    )),
+                );
 
                 // AP bring-up via PSCI CPU_ON. Each AP runs through
                 // smp_entry.S → _ap_start_rust which marks itself
@@ -4355,6 +4491,21 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // ABI hash from the surface. Until this runs KSYMTAB is empty,
             // so a module can be relocated but cannot call anything.
             narf_modules::register_initcalls();
+            // Opt-in PKS hardware verification (`pks_verify` boot
+            // flag, docs/PKS_VERIFICATION.md). Diagnostics, so
+            // default-off: a boot without the flag executes none of
+            // it. Placed here because every precondition holds by
+            // now — APs online (their CR4 cache is one of the
+            // checks), IDT live, domain heap mappable — and no
+            // initcall has run yet, so no driver state can be
+            // disturbed by the deliberate faults. On silicon
+            // without PKS the verdict line is SKIP, never PASS.
+            #[cfg(target_arch = "x86_64")]
+            if narf_boot::args().has_flag("pks_verify_perf") {
+                let _ = narf_modules::pks_verify::run_with_perf();
+            } else if narf_boot::args().has_flag("pks_verify") {
+                let _ = narf_modules::pks_verify::run();
+            }
             // Stack-protector runtime pair for loadable modules:
             // every .ko is built with -Z stack-protector=strong and
             // references these symbols; resolve them to the kernel's
@@ -4747,13 +4898,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     let view = unsafe { scanout.framebuffer() };
                     let con = FbConsole::new(view, Pixel32::NARF_FG, Pixel32::NARF_BG);
                     let _ = narf_graphics::install_fb_console(con);
-                    console::set_fb_hook(narf_graphics::console::write_bytes);
-                    console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
-                    console::set_vt_screen_hooks(
-                        narf_graphics::console::prepare_vt,
-                        narf_graphics::console::write_vt,
-                    );
-                    console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
+                    narf_graphics::console::install_hooks();
                 }
                 let _ = writeln!(
                     console::Writer,
@@ -4825,7 +4970,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         "  measured-boot: starting hardware attestation..."
                     );
 
-                    // SAFETY: Single-threaded boot path, statics populated in _start_rust.
+                    // SAFETY: `_start_rust` wrote both once, long before the
+                    // initcalls; since then they are only read, on any CPU.
                     #[allow(static_mut_refs)]
                     // TODO(narf): migrate this boot-time static to addr_of!/OnceCell
                     // SAFETY: Valid memory or trusted environment
@@ -5082,13 +5228,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // The installed grid can be smaller: the status
                 // panel's footer shrinks it on install.
                 let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
-                console::set_fb_hook(narf_graphics::console::write_bytes);
-                console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
-                console::set_vt_screen_hooks(
-                    narf_graphics::console::prepare_vt,
-                    narf_graphics::console::write_vt,
-                );
-                console::set_vt_text_ops(&narf_graphics::console::VT_TEXT_OPS);
+                narf_graphics::console::install_hooks();
                 let _ = writeln!(
                     console::Writer,
                     "  splash: {}x{} {} framebuffer console installed \
@@ -5969,6 +6109,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // TakeDevice, and the compositor cannot open /dev/dri/card0.
             narf_init::register(narf_init::Stage::Late, "sysfs-tty-class", || {
                 narf_filesystem::sysfs::populate_tty_class();
+                narf_filesystem::sysfs::populate_fbcon();
                 narf_init::InitResult::Ok
             });
 
@@ -6188,14 +6329,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
             }
             // IOMMU probe before any initcall probes a driver, so no device
-            // holds a physical DMA address yet and the `iommu.passthrough=0`
-            // opt-in can enter PerDomain (narf_io::iommu::init docs). Without
-            // the switch this only reads capabilities and selects Identity,
-            // exactly as the former post-stage call did. ACPI IVRS/DMAR were
-            // parsed above; an uncalibrated TSC only shortens the AMD-Vi
-            // completion timeout (cycles_to_ns is identity until calibration).
-            // Failure is non-fatal — alloc_coherent + the IommuContext::map
-            // fallback still hand out identity-equivalent addresses.
+            // holds a physical DMA address yet and translated-by-default
+            // can enter PerDomain (narf_io::iommu::init docs). ACPI
+            // IVRS/DMAR were parsed above; an uncalibrated TSC only
+            // shortens the AMD-Vi completion timeout (cycles_to_ns is
+            // identity until calibration). DMA entry is fail-closed:
+            // bring-up failure / no backend enters Blocked (no device
+            // may DMA) unless the operator opted into identity with
+            // `iommu=pt`; init logs that loudly and names the escape.
             // aarch64 SMMUv3 discovery (DT) must register before init.
             let _ = narf_bus::smmu_dt::discover();
             match narf_io::iommu::init() {
@@ -6213,9 +6354,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                 }
                 Err(e) => {
+                    // Only reachable under the `iommu=pt` opt-in:
+                    // the default policy fails closed instead.
                     let _ = writeln!(
                         console::Writer,
-                        "  iommu: init skipped ({:?}) — drivers use identity-equivalence",
+                        "  iommu: init skipped ({:?}) — iommu=pt opt-in, drivers use identity-equivalence",
                         e
                     );
                 }
@@ -6472,11 +6615,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // Same reasoning as `install_shared_frame_hooks` above.
     narf_filesystem::install_caller_capable_hook(narf_userspace::handlers::caller_capable);
     narf_filesystem::install_in_group_hook(narf_userspace::handlers::caller_in_group_or_capable);
+    narf_filesystem::install_caller_file_hook(narf_userspace::handlers::caller_file);
 
     // Run the kernel-test harness instead of the async demo when the
     // `kernel-test` feature is on. `run_all_and_exit` never returns.
     #[cfg(feature = "kernel-test")]
     {
+        narf_scheduler::release_boot_tasks();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.
@@ -6526,7 +6671,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     }
 
     // Boot-smoke: real init flow + a real platform power-off.
-    // Drains queued async tasks (including measured-boot) for ~2 s so
+    // Lets the tasks of the initcalls (measured-boot) run for ~2 s so
     // the boot log surfaces, then enters ACPI S5 on x86_64 or invokes
     // PSCI SYSTEM_OFF on aarch64. The cargo narf `boot-smoke` subcommand
     // waits for QEMU to power off naturally + checks stdout for panic
@@ -6534,6 +6679,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     #[cfg(feature = "boot-smoke")]
     {
         let _ = writeln!(console::Writer, "  boot-smoke: draining tasks...");
+        narf_scheduler::release_boot_tasks();
         // Same async-runtime spin pattern as run_async_demo, capped
         // at ~2 seconds so the boot log is fully emitted.
         let deadline = narf_time::Deadline::after_ms(2_000);
@@ -6668,6 +6814,32 @@ fn init_hpet_and_calibrate_tsc() {
             console::Writer,
             "  tsc: calibration failed — running in raw-tick units"
         );
+    }
+}
+
+/// `kthreads=any|boot`: where a kernel task runs whose spawner names no CPU
+/// ([`narf_scheduler::set_kthreads_default`]). To be read before the first
+/// spawn.
+///
+/// A kernel-test boot takes `boot` unless told otherwise. Tests run their own
+/// CPU's queue by hand and look at what they spawned there, also where they
+/// turn work stealing on, and none of them expects the tasks that the drivers
+/// spawned at boot to run on another CPU meanwhile.
+#[inline(never)]
+fn init_kthreads_default() {
+    let default = if cfg!(feature = "kernel-test") {
+        "boot"
+    } else {
+        "any"
+    };
+    let name = narf_boot::args().value("kthreads").unwrap_or(default);
+    if narf_scheduler::set_kthreads_default(name) {
+        if name != default {
+            let _ = writeln!(console::Writer, "  kthreads: {name}");
+        }
+    } else {
+        let _ = writeln!(console::Writer, "  kthreads: unknown value {name}");
+        let _ = narf_scheduler::set_kthreads_default(default);
     }
 }
 
@@ -6960,6 +7132,10 @@ fn run_async_demo() -> ! {
         console::Writer,
         "  scheduler: spawning 1 task, running to completion"
     );
+    // The initcalls and all that a task may count on after them are done, also
+    // where one failed: from here on this CPU serves its queue, and the others
+    // take a share of it.
+    narf_scheduler::release_boot_tasks();
     narf_scheduler::run_until_empty();
 
     let _ = writeln!(
@@ -6979,13 +7155,12 @@ fn run_async_demo() -> ! {
         let _ = writeln!(console::Writer, "  timer IRQs delivered: {} ticks", ticks);
     }
 
-    // Interactive boot (FB up → cursor pump + USB HID supervisor
-    // are alive): switch to run_forever so timer/IRQ wakes resume
-    // polling instead of exiting. Without this the kernel would
-    // proceed to the exit-kernel path and tear down still-live
-    // tasks. Headless boots (no FB) fall through to the existing
-    // 5 s pause + exit_kernel path.
-    if interactive {
+    // `run_until_empty` returns when nothing is left on THIS CPU. The tasks
+    // of a running system (init, drivers, reclaim workers) may all live on
+    // others just now, so go on as Linux's `cpu_startup_entry` does while any
+    // task lives, and wait for work here. Only a boot without any falls
+    // through to the 5 s pause and `exit_kernel`.
+    if interactive || narf_scheduler::total_task_count() > 0 {
         let _ = writeln!(
             console::Writer,
             "  Stage 1 exit-gate demo complete; entering interactive run_forever"
@@ -7065,6 +7240,10 @@ fn boot_userspace_init() {
     // Alt+Fn, and ^C on a console, act when the key arrives.
     let keyboard = narf_filesystem::console_tty::spawn_keyboard_task();
     narf_userspace::handlers::set_proc_comm(keyboard.raw(), "kbd");
+    let blank = narf_filesystem::vt_blank::spawn_task();
+    narf_userspace::handlers::set_proc_comm(blank.raw(), "consoleblank");
+    let cursor = narf_fb::vt_cursor::spawn();
+    narf_userspace::handlers::set_proc_comm(cursor.raw(), "fbcon_cursor");
     // Install the process OOM policy so the kswapd pump can kill the
     // highest-badness process (and the reaper reclaim it) once in-kernel
     // reclaim can no longer hold the free pool above the emergency watermark.
@@ -7330,16 +7509,16 @@ fn boot_userspace_init() {
             pid.raw(),
             entry
         );
-        // Boot-init's initial user tasks (init / getty / the login
-        // shell) stay BOOT-pinned: they live on the console / tty /
-        // job-control path, which isn't SMP-hardened (un-locked shared
-        // state, output-ordering the gates assert on). Their fork/exec
-        // CHILDREN — the actual workload — spawn with `user_task()` and
-        // migrate freely (see do_clone3 / sys_fork). `unthrottled()` is
-        // the BOOT-pinned spec.
+        // On the boot CPU, which is still in this function: the task must not
+        // run before its pid, cgroup and name are registered below, and the
+        // in-tree init has to have printed its report before getty prints the
+        // prompt that `smoke musl-demo` waits for on the same serial line. An
+        // installed init has neither need and runs on any CPU
+        // (`spawn_rooted_pid1`), and so do the children of these tasks
+        // (`do_clone3`, `sys_fork`).
         let tid = narf_userspace::user_task::spawn_user_process(
             proc,
-            narf_scheduler::TaskSpec::unthrottled(),
+            narf_scheduler::TaskSpec::boot_cpu(),
         );
         // Register PID <-> TID mapping so syscalls like kill(pid) work.
         narf_userspace::handlers::register_pid_task_mapping(pid.raw(), tid.raw());
@@ -7865,6 +8044,15 @@ fn boot_userspace_init() {
                 (
                     "sigwake_wait_glibc",
                     narf_verification::NARF_SIGWAKE_WAIT_SMOKE_GLIBC_ELF,
+                ),
+                // SA_RESTART for a wait for a child, and sa_mask.
+                (
+                    "sigaction_wait_smoke",
+                    narf_verification::NARF_SIGACTION_WAIT_SMOKE_ELF,
+                ),
+                (
+                    "sigaction_wait_glibc",
+                    narf_verification::NARF_SIGACTION_WAIT_SMOKE_GLIBC_ELF,
                 ),
                 // flock(2) release on last close / exec CLOEXEC / fork share,
                 // per-inode conflicts (fish's history lock), musl + glibc.

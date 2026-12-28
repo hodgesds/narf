@@ -29,7 +29,7 @@
 use crate::amdgpu_fence_navi22::{signaled, Engine};
 use crate::amdgpu_navi22_submit::MediaRing;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Linux default lockup timeout for every kernel queue and, as
 /// `video_timeout`, every client media ring.
@@ -151,7 +151,7 @@ pub struct Status {
     pub device_lost: bool,
     pub automatic_recovery: bool,
 }
-static STATUS: IrqSafeSpinLock<Status> = IrqSafeSpinLock::new(Status {
+static STATUS: SharedRegistryLock<Status> = SharedRegistryLock::new(Status {
     samples: 0,
     hangs: 0,
     last: None,
@@ -238,8 +238,10 @@ pub(crate) fn next_sample(watchdog: &Watchdog, now_ms: u64) -> Option<u64> {
 
 /// A job was emitted on a kernel queue since the detector's last sample.
 static JOBS: AtomicBool = AtomicBool::new(false);
-/// The detector while no job is in flight.
-static JOB_WAKER: IrqSafeSpinLock<Option<core::task::Waker>> = IrqSafeSpinLock::new(None);
+/// The detector while no job is in flight. Its lock also orders a detector
+/// that was stopped against its successor: only the detector of the current
+/// [`EPOCH`] registers here or takes [`JOBS`], checked under the lock.
+static JOB_WAKER: SharedRegistryLock<Option<core::task::Waker>> = SharedRegistryLock::new(None);
 
 /// Work was emitted on a kernel queue (`Queue::next_seq`): the job start at
 /// which drm_sched arms its timeout. Wakes a parked detector.
@@ -261,13 +263,29 @@ fn wake_detector() {
     }
 }
 
+/// Forget the jobs emitted so far, ahead of a sample that covers them.
+/// `false` for a detector whose `epoch` ended: the jobs are its successor's.
+fn begin_sample(epoch: u64) -> bool {
+    let _slot = JOB_WAKER.lock();
+    if EPOCH.load(Ordering::Acquire) != epoch {
+        return false;
+    }
+    JOBS.store(false, Ordering::Release);
+    true
+}
+
 /// Resolves after the next [`job_emitted`] (at once if one came since the
-/// last sample).
-fn job_emitted_wait() -> impl core::future::Future<Output = ()> {
-    core::future::poll_fn(|cx| {
+/// last sample), or once the detector of `epoch` was stopped: `start` and
+/// `stop` end the epoch, then wake. A stopped detector must not register,
+/// or it would take the place of its successor on another CPU.
+fn job_emitted_wait(epoch: u64) -> impl core::future::Future<Output = ()> {
+    core::future::poll_fn(move |cx| {
         // Registered before the check: `job_emitted` publishes, then wakes.
         {
             let mut slot = JOB_WAKER.lock();
+            if EPOCH.load(Ordering::Acquire) != epoch {
+                return core::task::Poll::Ready(());
+            }
             if !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
                 *slot = Some(cx.waker().clone());
             }
@@ -294,13 +312,12 @@ pub(crate) async fn monitor(epoch: u64, generation: u64) {
                 narf_time::SleepUntil::new(narf_time::Deadline::after_ms(ms).as_instant()).await;
             }
             // No job in flight: nothing runs until one is emitted.
-            None => job_emitted_wait().await,
-        }
-        if EPOCH.load(Ordering::Acquire) != epoch {
-            return;
+            None => job_emitted_wait(epoch).await,
         }
         // A job emitted from here on is in this sample or wakes the next park.
-        JOBS.store(false, Ordering::Release);
+        if !begin_sample(epoch) {
+            return;
+        }
         let who = crate::amdgpu_rdna2_client::name();
         let samples = match crate::amdgpu_rdna2_client::queue_progress().await {
             Ok(samples) => samples,
@@ -534,7 +551,11 @@ async fn media_timeout(hang: Hang, ring: MediaRing, generation: u64) -> bool {
 pub(crate) fn start() {
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     wake_detector();
-    narf_scheduler::spawn(monitor(epoch, crate::amdgpu_fence_navi22::generation()));
+    // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+    narf_scheduler::spawn_in_domain(
+        monitor(epoch, crate::amdgpu_fence_navi22::generation()),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 /// Stop the detector (recovery quiesce or device loss); a parked one is
 /// woken to exit.

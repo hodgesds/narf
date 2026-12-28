@@ -93,18 +93,44 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   Collection opened (`has_sensor_collection` — the
   `HID_GROUP_SENSOR_HUB` signal Linux's `hid_scan_collection()`
   assigns, issue #2794). `ReportDescriptor::is_numbered(kind)` is
-  `report_enum->numbered`. A descriptor over the bounds of Linux's
-  `hid_open_report` fails with `DescriptorError::ReportTooLarge`: a Report
-  Size over 256 bits, a Report Count over `HID_MAX_USAGES` (12288), or a
-  report body over `MAX_REPORT_BYTES` (`HID_MAX_BUFFER_SIZE` less the id),
-  so a driver may allocate by the sizes of a parsed descriptor.
+  `report_enum->numbered`, `max_report_len(kind)` is
+  `hid_find_max_report`. What Linux's `hid_open_report` refuses is refused:
+  - `ReportTooLarge`: a Report Size over 256 bits, a Report Count over
+    `HID_MAX_USAGES` (12288), or a report body over `MAX_REPORT_BYTES`
+    (`HID_MAX_BUFFER_SIZE` less the id), so a driver may allocate by the
+    sizes of a parsed descriptor;
+  - `Truncated` (also an empty descriptor), `LongItem`,
+    `UnknownGlobalItem`, `InvalidReportId` (0 or above 255),
+    `InvalidLogicalRange` (a data item whose maximum is below its minimum),
+    `UnbalancedEndCollection`, `UnclosedCollection`, `UnbalancedDelimiter`,
+    `PushTooDeep` (more than 4), `PushPopUnderflow`, `TooManyUsages`.
+
+  Unknown Main and Local items and items of the reserved type are skipped, a
+  range of usages stops at `HID_MAX_USAGES`, only the first delimited set of
+  usages counts, and a report's fields past `HID_MAX_FIELDS` (256) are padding.
   `within_limits(max_report)` is for a transport that takes shorter
   reports still. `Field::as_linux` holds
   every usage and usage range in the order declared, under the page Linux
   gives them (a collection's usage too), and the logical and physical ranges
-  with a maximum read as unsigned unless the minimum is negative; the older
+  with a maximum read as unsigned unless the minimum is negative, and the
+  usage of the innermost application, physical and logical collection, with
+  the place of every logical collection around the field; the older
   `usages`, `usage_min` / `usage_max` and signed maxima stay as they were
   for the decoders written against them.
+- `quirks` (Linux `hid-quirks.c`): `ignored(id, details)` is `hid_ignore`,
+  asked before a device is started; `lookup(id, version)` is
+  `hid_lookup_quirk`, the `HID_QUIRK_*` flags (`quirks::NOGET`,
+  `MULTI_INPUT`, ...) of a device by bus, vendor and product.
+  `set_dynamic` holds up to `MAX_BOOT_QUIRKS` devices from
+  `usbhid.quirks`, which come before the table, and
+  `set_ignore_special_drivers` is `hid.ignore_special_drivers`.
+  `takes_special_driver(id)` is whether a device may get what one maker's
+  driver does.
+- `fixup::apply(id, interface, &mut descriptor) -> bool` corrects the report
+  descriptors that are wrong in a known way, by a table of bus, vendor,
+  products, interface, size, the bytes that must be there and the change. A
+  descriptor of another size or with other bytes is left as it is. A
+  transport calls it before it parses and registers the descriptor.
 - `group::scan_group(descriptor, vendor, product) -> HidGroup` —
   Linux `hid_scan_report()` as a pure function
   (`drivers/hid/hid-core.c:934-998`, v7.4-rc5): assigns Generic /
@@ -117,7 +143,8 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   unrepresentable in the parsed descriptor).
 - `report::extract(field, body) -> Vec<i32>` — runtime report value
   decoder. Accepts the body *after* the optional report-id byte;
-  applies sign-extension iff `logical_min < 0`. The length of the body is
+  applies sign-extension iff `logical_min < 0`, and reads the first 32 bits of
+  a longer element. The length of the body is
   checked before anything is allocated by the field's count.
 - `report::pack(field, body, values)` — symmetric encoder for
   Output / Feature reports.

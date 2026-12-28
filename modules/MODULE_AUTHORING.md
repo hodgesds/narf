@@ -313,7 +313,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_netif_ring_rx_dma` | `(u64, u32, u32, u64, u64, u32, u32, u32, u32, u32, u32, u32, u64) -> i32` | as `narf_netif_ring_rx` without the copy: coherent buffer `dma` of DMA device `dma_dev` becomes the consumer's frame (`offset`, `len`); `0` / `-105` took it (never touch it again), `-16` / `-2` / `-19` left it the module's; requires `NetIface` |
 | `narf_netif_set_xdp` | `(u64, u32, usize, u64) -> i32` | `ndo_bpf` / `ndo_xdp_xmit` with `xdp_features`: `extern "C" fn(dev, op, a, b, c) -> i64`, op 1 setup (`a` program handle or 0, `b` bit 0 has-frags, 32..63 flags), op 2 xmit (`a`/`b` a frame list lent for the call, `c` flags; returns frames taken); 0 callback withdraws; requires `NetIface` |
 | `narf_xdp_prog_release` | `(u64) -> i32` | the module's last reference to an attached program; requires `NetIface` |
-| `narf_xdp_run` | `(u64, *mut u8, usize, *mut u64, usize) -> i64` | `bpf_prog_run_xdp` on module memory: `hard`/`hard_len` the head buffer, in/out record (`data`, `data_end`, queue, frags flag + `frag_size << 32`, `nr_frags`, `data_meta` (`data + 1`: no metadata room), then address / reach / size per frag); verdict 0 pass, 1 drop, 2 aborted, 3 tx, 4 redirect, 5 cpumap, 6 broadcast, 7 XSK map / 8 cpumap redirect the kernel already completed (target, or for 7 / 8 the positive errno / 0, in bits 32..63); requires `NetIface` |
+| `narf_xdp_run` | `(u64, *mut u8, usize, *mut u64, usize) -> i64` | `bpf_prog_run_xdp` on module memory: `hard`/`hard_len` the head buffer, in/out record (`data`, `data_end`, queue, frags flag + `frag_size << 32`, `nr_frags`, `data_meta` (`data + 1`: no metadata room), then address / reach / size per frag); verdict 0 pass, 1 drop, 2 aborted, 3 tx, 4 redirect, 5 cpumap, 6 broadcast, 7 XSK map / 8 cpumap redirect the kernel already completed (target for `narf_xdp_redirect`, or for 7 / 8 the positive errno / 0, in bits 32..63; the top bit of a target may be set, so only -4095 to -1 is an errno); requires `NetIface` |
 | `narf_xdp_take_broadcast` | `(*mut u32, usize, *mut u32) -> i32` | this CPU's staged devmap broadcast ports and exclude-ingress flag; requires `NetIface` |
 | `narf_xdp_redirect` | `(u32, usize, u32, *mut u64) -> i32` | `xdp_do_redirect(ifindex)` for a frame of `len` (`has_frags` 0/1): a target handle, or its errno; requires `NetIface` |
 | `narf_xdp_flush` | `(u64, *const u64, usize) -> i32` | `xdp_do_flush` of a lent frame list to a target; requires `NetIface` |
@@ -620,6 +620,27 @@ KABI. The device poller (`narf_spawn_poller`, every 1 ms) is the
 executor's heartbeat; wakers and IRQ callbacks only bring the next pass
 forward. Module code always runs in task context, so the locks spin
 across CPUs but never mask interrupts.
+
+The kernel makes one call at a time from the pollers, the interrupt tasks
+and the USB completion tasks of a module, whatever CPUs those run on: a
+callback never meets another of them. An interrupt callback runs on the CPU
+that takes the interrupt; a poller without one stays on the CPU it started
+on; a USB bulk or interrupt completion runs where the host controller's
+interrupt arrives.
+
+These callbacks do not wait for that turn and come on any CPU and at any
+time, so what they share with the ones above needs a lock:
+
+- transmit, ethtool and other control callbacks, from system calls;
+- the kick of a serial or video node, from a `write` or an `ioctl`;
+- the receive drain (`narf_netif_set_rx_drain`), from a network wait;
+- the completion of an interrupt-IN request that `narf_usb_cancel` ends. It
+  runs inside that call: do not hold a lock that the callback takes.
+
+A probe is no exception. The poller, the interrupt task or the completion of
+a transfer that it starts can run on another CPU before the call that
+started it returns. Take the lock of the shared state before that call and
+store the request id under it.
 
 `modules/rt-smoke` is the reference: it allocates, formats and runs two
 futures under an async mutex from `narf_module_init`, and the

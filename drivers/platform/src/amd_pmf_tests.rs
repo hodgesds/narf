@@ -113,7 +113,7 @@ impl FakeFw {
     fn new(log: &Log, version: u16, supported: u32) -> Self {
         Self {
             log: log.clone(),
-            verify: Value::Buffer(verify_buf(version, 0x6, supported)),
+            verify: Value::Buffer(narf_aml::shared_bytes(&verify_buf(version, 0x6, supported))),
             sysparams: sysparams_buf(0),
             sps: if version == PMF_IF_V2 {
                 sps_v2_buf([[3, 2, 1, 0], [7, 6, 5, 4]])
@@ -132,15 +132,17 @@ impl Firmware for FakeFw {
             .push(Ev::Apmf(func, param.map(|p| p.to_vec())));
         match func {
             APMF_FUNC_VERIFY_INTERFACE => Ok(self.verify.clone()),
-            APMF_FUNC_GET_SYS_PARAMS => Ok(Value::Buffer(self.sysparams.clone())),
-            APMF_FUNC_STATIC_SLIDER_GRANULAR => Ok(Value::Buffer(self.sps.clone())),
+            APMF_FUNC_GET_SYS_PARAMS => Ok(Value::Buffer(narf_aml::shared_bytes(&self.sysparams))),
+            APMF_FUNC_STATIC_SLIDER_GRANULAR => {
+                Ok(Value::Buffer(narf_aml::shared_bytes(&self.sps)))
+            }
             _ => Ok(Value::Integer(0)),
         }
     }
 
     fn apts(&mut self, index: u32) -> Result<Value, FwError> {
         self.log.borrow_mut().push(Ev::Apts(index));
-        Ok(Value::Buffer(apts_buf(index)))
+        Ok(Value::Buffer(narf_aml::shared_bytes(&apts_buf(index))))
     }
 
     fn on_ac(&mut self) -> bool {
@@ -215,13 +217,17 @@ fn take(log: &Log) -> Vec<Ev> {
 // ── Tests ────────────────────────────────────────────────────────────
 
 fn smoke_pmf_store_buffer_checks() -> TestResult {
-    let ok = Value::Buffer(alloc::vec![4, 0, 0xaa, 0xbb, 0xcc]);
+    let ok = Value::Buffer(narf_aml::shared_vec_of([4, 0, 0xaa, 0xbb, 0xcc]));
     let cases: [(Value, usize, Result<Vec<u8>, FwError>); 4] = [
         (Value::Integer(3), 2, Err(FwError::BadBuffer)),
-        (Value::Buffer(alloc::vec![1]), 1, Err(FwError::BadBuffer)),
+        (
+            Value::Buffer(narf_aml::shared_vec_of([1])),
+            1,
+            Err(FwError::BadBuffer),
+        ),
         // Header claims more than the buffer holds.
         (
-            Value::Buffer(alloc::vec![9, 0, 1, 2]),
+            Value::Buffer(narf_aml::shared_vec_of([9, 0, 1, 2])),
             2,
             Err(FwError::BadBuffer),
         ),
@@ -556,4 +562,42 @@ fn smoke_pmf_aml_firmware_evaluates_apmf() -> TestResult {
 kernel_test_in!(
     "drivers/platform/amd_pmf",
     smoke_pmf_aml_firmware_evaluates_apmf
+);
+
+/// A profile that is set while the worker pushes the old one's limits stays set
+/// (`pmf->current_profile` is written by `amd_pmf_profile_set` alone).
+fn smoke_pmf_push_keeps_a_newer_profile() -> TestResult {
+    if bound() || PMF.lock().is_some() {
+        return TestResult::Skip("a real PMF device is bound");
+    }
+    *PMF.lock() = Some(Bound {
+        fw: AmlFirmware {
+            device: alloc::string::String::from("\\PMFX"),
+        },
+        st: State {
+            version: PMF_IF_V1,
+            supported: 0,
+            notifications: 0,
+            hb_interval: 0,
+            profile: PlatformProfile::Balanced,
+            sps: None,
+        },
+    });
+    let pushed = with_bound(|st, _| {
+        store_profile(PlatformProfile::Performance);
+        st.profile
+    });
+    let now = profile_get();
+    *PMF.lock() = None;
+    if pushed != Some(PlatformProfile::Balanced) {
+        return TestResult::Fail("a push changed its profile half way");
+    }
+    if now != Some(PlatformProfile::Performance) {
+        return TestResult::Fail("the end of a push put the old profile back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmf",
+    smoke_pmf_push_keeps_a_newer_profile
 );

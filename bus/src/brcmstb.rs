@@ -1070,8 +1070,8 @@ static PROBED: AtomicBool = AtomicBool::new(false);
 
 /// Bound host interrupt line, kept for the kernel's lifetime.
 static IRQ_LINES: narf_lib::sync::IrqSafeSpinLock<
-    alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>,
-> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+    narf_lib::tcb_arena::TcbVec<narf_interrupts::shared_intx::SharedLine>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Chained MSI handler (`brcm_pcie_msi_isr`): read INTR2 status,
 /// ack each pending bit, dispatch that hwirq's vector. A delivery

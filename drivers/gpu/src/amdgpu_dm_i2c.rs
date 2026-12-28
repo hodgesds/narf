@@ -70,7 +70,7 @@ pub(crate) trait DdcOwner: Send + Sync + 'static {
 /// The APU HDMI owner: its mutex is the one detection, SCDC and modesets
 /// take.
 #[async_trait]
-impl DdcOwner for narf_lib::mutex::Mutex<Display> {
+impl DdcOwner for narf_lib::mutex::SharedMutex<Display> {
     async fn submit_i2c(&self, index: usize, messages: &mut [Message<'_>]) -> bool {
         self.lock().await.i2c(index, messages).await.is_ok()
     }

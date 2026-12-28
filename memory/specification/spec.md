@@ -70,12 +70,34 @@ pub const KSTACK_L0_SLOT: usize;          // 279
 pub const KSTACK_SHIFT: u32;              // 17
 pub const KSTACK_MAX_BYTES: usize;        // 128 KiB = 1 << KSTACK_SHIFT
 pub const KSTACK_SLOT_BYTES: u64;         // 256 KiB per stack
-pub struct KernelStack;                   // Send + Sync; Deref<[u8]>; Drop unmaps
+pub struct KernelStack;                   // Send + Sync; Deref<[u8]>; Drop defers unmap
 impl KernelStack {
     pub const fn empty() -> Self;         // len 0, drop is a no-op
     pub fn alloc(len: usize) -> Result<Self, KstackError>; // 0 < len ≤ 128 KiB
+    pub fn alloc_in_domain(len: usize, domain: DomainId)
+        -> Result<Self, KstackError>; // leaf key = domain (x86_64)
+    pub fn alloc_tcb(len: usize) -> Result<Self, KstackError>;
+        // leaf key = FRAME_TCB (15); caller gates on frame confinement
+    pub fn domain(&self) -> Option<DomainId>;
     pub fn base(&self) -> u64; pub fn top(&self) -> u64; pub fn len(&self) -> usize;
 }
+pub fn stack_domain(addr: u64) -> Option<DomainId>; // fault attribution
+// Protection-key tagging of RAM pages on every kernel alias
+// (pageattr; splits huge alias leaves, records per page):
+pub unsafe fn pageattr::set_pages_protection_key(
+    pages: &[PhysFrame], key: u8) -> Result<(), PageAttrError>;
+pub unsafe fn pageattr::set_va_range_protection_key(
+    va: u64, len: u64, key: u8) -> Result<usize, PageAttrError>;
+pub unsafe fn pageattr::clear_pages_protection_key(
+    pages: &[PhysFrame]) -> Result<(), PageAttrError>;
+// Dynamic TCB arena: dedicated chunks keyed FRAME_TCB before
+// publication (confinement on), never returned to the frame
+// allocator; backs narf_lib::tcb_arena::TcbVec (cap-table
+// slots, cross-domain registries) so growth inside a domain
+// never re-keys storage to that domain. aarch64: untagged
+// Normal pages (no spare MTE tag for the TCB).
+pub fn tcb_arena::install(key_pages: bool) -> bool;
+pub fn tcb_arena::stats() -> tcb_arena::TcbArenaStats;
 pub struct GuardHit { pub stack_base: u64, pub stack_top: u64 }
 pub fn guard_hit(addr: u64) -> Option<GuardHit>;      // lock-free, fault path
 pub fn stack_containing(addr: u64) -> Option<(u64, u64)>;
@@ -86,8 +108,28 @@ pub fn area_contains(addr: u64) -> bool;
 pub fn randomize_window();
 ```
 
+**Deferred VA-range frees (`deferred_free`, Linux lazy `vfree`).**
+`vmalloc::vfree`, a `KernelStack` drop and `module_text::free` only
+enqueue the retired range on a fixed, allocation-free ring; the
+unmap, broadcast invalidation and frame release run in
+`deferred_free::drain()`, called by the executor sleep pump with no
+lock held and by the matching allocators when the queue backs up or
+their VA/slot space runs out. Until drained, the VA stays mapped and
+unreused and the frames stay out of the buddy, so a stale
+translation never names reused memory; the free paths themselves
+never wait for a shootdown acknowledgement under whatever lock the
+caller holds (`GlobalAlloc::dealloc`, RCU reclaim, unload paths).
+`deferred_free::stats()` reports pending/deferred/drained counts and
+the counted inline fallbacks when the ring stays full through a
+drain. The allocator failure report follows the same rule: it prints
+through a try-lock console path inline when free, and otherwise
+defers the formatted text to the same drain.
+
 Each stack occupies the bottom of its 256 KiB-aligned slot; slot 0 is never
-allocated. Leaves use `valloc`'s flags (RW, NX, non-global, protection key 0).
+allocated. Leaves use `valloc`'s flags (RW, NX, non-global, protection key 0 for an
+ordinary stack, the owning domain's key for `alloc_in_domain`, and
+`FRAME_TCB` for `alloc_tcb` — the guarded IST/rsp0/hardirq stacks when
+frame confinement is on).
 `guard_hit` attributes an unmapped address to the stack in the next slot up —
 the one whose overflow reaches it — and is what #PF/#DF (x86_64) and the
 bad-stack entry (aarch64) consult.
@@ -102,9 +144,15 @@ pub struct PhysFrame;     // owned 4 KiB physical frame (base page)
 pub struct VirtAddr(u64);
 pub struct DomainId(u8);  // 0..16
 
+/// Which nodes a refused allocation could have used (Linux `oom_constraint`):
+/// all, or a mask of them by the cpuset or by an `MPOL_BIND` policy.
+pub enum reclaim::Constraint { None, Cpuset(u64), MemoryPolicy(u64) }
 pub struct ReclaimTicket {
     pub node: usize,
     pub sequence: u32,
+    /// A memory cgroup's limit refused the page, not the allocator.
+    pub memcg: bool,
+    pub constraint: Constraint,
 }
 
 pub enum FrameAllocError {
@@ -126,10 +174,10 @@ impl DomainId {
     pub const CAPS:        DomainId = DomainId(1);
     pub const MEMORY_MGR:  DomainId = DomainId(2);
     pub const SCHED:       DomainId = DomainId(3);
-    pub const IPC:         DomainId = DomainId(4);
+    pub const HOST:        DomainId = DomainId(4);
     pub const TRACER:      DomainId = DomainId(5);
     pub const KEYS:        DomainId = DomainId(6);
-    pub const OBSERVE:     DomainId = DomainId(7);
+    pub const ACPI:        DomainId = DomainId(7);
     pub const USERSPACE_K: DomainId = DomainId(8);
     /// Driver slots 9..14, allocated by the driver framework.
     pub const fn driver(slot: u8) -> DomainId {
@@ -166,13 +214,40 @@ pub fn install_page_charge_hooks(
 /// cgroup by its owner; None = refused at memory.max. Drop uncharges that
 /// cgroup.
 pub struct KernelCharge { .. }
-impl KernelCharge { pub fn current(bytes: u64) -> Option<Self>; }
+impl KernelCharge {
+    pub fn current(bytes: u64) -> Option<Self>;
+    pub fn current_anyway(bytes: u64) -> Self;
+}
+/// The memory cgroup that the buffers of a socket are charged to, by whole
+/// pages and through a stock of each CPU: that of the task that called
+/// `current`, for as long as a clone exists, also after the cgroup is removed.
+/// `charge` neither sleeps nor allocates; `false` is a refusal at memory.max,
+/// which `force` charges past. `make_room` drops clean page cache of the cgroup
+/// that is at its limit, without the lock of a socket. Without feature `cgroup`
+/// it charges nothing.
+pub struct SockMemcg { .. }
+impl SockMemcg {
+    pub fn current() -> Self;
+    pub fn is_some(&self) -> bool;
+    pub fn charge(&self, pages: u32, force: bool) -> bool;
+    pub fn uncharge(&self, pages: u32);
+    pub fn make_room(&self, pages: u32) -> bool;
+    pub fn under_pressure(&self) -> bool;
+}
+/// (feature `cgroup`) Give back what the CPUs keep for the sockets of cgroup
+/// `root` and below; how many pages that is.
+pub fn sock_memcg::drain(root: u32) -> bool;
+pub fn sock_memcg::stocked(root: u32) -> u64;
 pub fn alloc_folio(order: u8) -> Option<Folio>;     // 2^order base frames
 /// Contiguous kernel block with every byte at or below `limit_phys`
 /// (inclusive), searched across all online nodes — the frame half of
 /// Linux `dma_set_coherent_mask` (32-bit masks: `0xffff_ffff`). No
 /// fitting block (incl. a limit below managed RAM) is `Exhausted`, never
-/// a frame above the limit. Free with `free_pages`.
+/// a frame above the limit. The block is claimed atomically against its
+/// floor first (Normal `min` for a wide mask, the atomic headroom for a
+/// true 32-bit mask), the slab-reclaim retry scan is capped at 8 passes,
+/// a remote node's cache drain is try-locked, and every failure wakes
+/// kswapd. Free with `free_pages`.
 pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameAllocError>;
 /// Address zones of the buddy allocator (Linux `ZONE_DMA32` / `ZONE_NORMAL`,
 /// `include/linux/mmzone.h:862-875`): a frame's zone is a property of its
@@ -188,8 +263,10 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
 /// with RAM above 4 GiB; on machines without any (all RAM below 4 GiB) the
 /// Normal zone is empty by construction, so the default is `Dma32` there
 /// (and while the ceiling is in force) — otherwise every default allocation
-/// fails on such machines. An explicit `Normal` request stays strict and is
-/// never remapped to Dma32 by the caller-facing API.
+/// fails on such machines. An ordinary request that `Normal` cannot serve above
+/// its `min` is served from Dma32 while that has more free than its own `min` and
+/// the lowmem reserve (Linux's zonelist). An explicit `Normal` request stays strict
+/// and is never remapped to Dma32 by the caller-facing API.
 pub enum Zone { Dma32, Normal }
 /// Allocate `2^order` contiguous frames from `zone`. The Dma32 zone is
 /// reserved for DMA-constrained callers; an explicit `Normal` request must
@@ -197,25 +274,45 @@ pub enum Zone { Dma32, Normal }
 /// stay within the requested zone. Fails fast when the zone is exhausted
 /// (Linux `__alloc_pages` behaviour); no cross-zone fallback.
 pub fn alloc_pages_zoned(zone: Zone, order: u8) -> Result<PhysFrame, FrameAllocError>;
-/// `alloc_pages_zoned(default_zone(), order)`: `Normal` when the machine has
-/// RAM above 4 GiB (or while the early-phys ceiling is in force, `Dma32` —
-/// see `Zone` above), else `Dma32`.
+/// From the default zone: `Normal` when the machine has RAM above 4 GiB (while
+/// the early-phys ceiling is in force, `Dma32` — see `Zone` above), else `Dma32`.
+/// Like every ordinary request it may fall back from `Normal` to Dma32.
 pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
 /// `alloc_pages_zoned` on one NUMA node (cross-node fallback only when the
 /// node cannot supply the zone at all).
 pub fn alloc_pages_on_zoned(node: usize, zone: Zone, order: u8) -> Result<PhysFrame, FrameAllocError>;
+/// The cache-drain and direct-compaction retries of the `alloc_pages`
+/// family run only from a context holding no IRQ-safe spinlock and not
+/// servicing an IRQ/trap (the `GFP_ATOMIC` boundary): both take locks a
+/// peer may hold while waiting for a lock the caller holds, so under a
+/// metadata lock they fail fast instead. Refusals are counted by
+/// `drain_compaction_gated()`.
+pub fn drain_compaction_gated() -> u64;
 /// Per-zone free-memory watermarks (Linux `struct zone._watermark[]`,
 /// `include/linux/mmzone.h:959`): each zone sizes its own min/low/high
 /// from its own total RAM with the existing scale machinery
 /// (`min = clamp(4·√total, floor, ceil)`, low/high derived by band).
 /// `reserve_permits` is zone-aware (the requested zone's band, mapped
 /// through the early-phys ceiling); per-zone checks drive kswapd
-/// wakeups. A Normal allocation is refused once granting it would leave
-/// Normal free at or below `min + reserve` (Linux `lowmem_reserve`,
-/// `mm/page_alloc.c:3653,3715`); Dma32 allocations may consume the
-/// reserve. A masked allocation that could be served from Normal skips
-/// the Dma32 leg once it would breach `min(Dma32) + reserve`, and takes
-/// Normal instead. Reserve = max(64 MiB, Dma32_pages/256) — Linux's
+/// wakeups. User memory, and kernel memory whose amount a program decides
+/// (`AllocContext::KernelAboveMin`), is refused at `min` of the zone it comes
+/// from (Linux `ALLOC_WMARK_MIN`), a copy-on-write copy like any other;
+/// `AllocContext::Kernel` goes below `min` but a non-atomic caller leaves the
+/// atomic headroom (64 pages, capped at `min`/4 — Linux `ALLOC_HARDER`) for
+/// IRQ/spinlock allocations, which may draw to zero, as may reclaim itself
+/// under the memalloc scope. The gate is an atomic claim, not a check: a
+/// caller claims its pages of headroom above its floor (per zone; per
+/// node+zone for strict-node allocations) for the attempt's duration, so
+/// concurrent allocators cannot pass the check together and drain past the
+/// floor. A claim refusal wakes/requests reclaim (OOM-authorized only for a
+/// sleepable kernel allocation; a ticket for a user allocation).
+/// A single page that may come from any node comes last from the nodes that are
+/// down to their share of `min` (`get_page_from_freelist`).
+/// A masked allocation that could be
+/// served from Normal skips the Dma32 leg once it would breach
+/// `min(Dma32) + reserve` (Linux `lowmem_reserve`,
+/// `mm/page_alloc.c:3653,3715`), and takes Normal instead; 32-bit allocations
+/// may consume that reserve. Reserve = max(64 MiB, Normal_pages/256) — Linux's
 /// `lowmem_reserve_ratio` default (256) with a 64 MiB floor, sized for
 /// the active device set (modules allocate lazily) — tunable via the
 /// `lowmem_reserve=<MiB>` boot cmdline (`0` = auto). A 32-bit request
@@ -262,11 +359,22 @@ pub(crate) fn cow::is_got(phys: PhysAddr) -> bool;
 /// The page of a tmpfs file or a memfd: user memory above the `min` reserve,
 /// charged to the current task's memory cgroup as shmem. Not zeroed.
 pub fn frame::alloc_shmem_frame(file: Option<RangePolicy>, position: u64) -> Result<PhysFrame, FrameAllocError>;
+/// Kernel memory whose amount a program decides (pipe and device buffers): kept
+/// above the `min` reserve, not charged.
+pub fn frame::alloc_frame_above_min() -> Result<PhysFrame, FrameAllocError>;
+pub fn frame::alloc_pages_above_min(order: u8) -> Result<PhysFrame, FrameAllocError>;
 /// `cow::is_pinned`, for the owner of a file's pages.
 pub fn frame::frame_is_held(frame: PhysFrame) -> bool;
 /// After a refused allocation of user memory, with no lock held: wait for the
 /// reclaim cycle it asked for. `false`: do not try again.
 pub fn reclaim::wait_to_retry(error: FrameAllocError, waits: u32) -> bool;
+/// The waits of a system call for a page that something else takes: `again`
+/// waits when `probe` found none, and gives up once others took it 16 times in a
+/// row.
+pub struct reclaim::PageWaits { .. }
+impl reclaim::PageWaits {
+    pub fn again(&mut self, probe: Result<(), FrameAllocError>) -> bool;
+}
 /// Drop one owner per input and return frames whose final owner was removed.
 pub fn cow::dec_ref_batch(frames: &[PhysAddr]) -> Vec<PhysAddr>;
 /// Install scatter backing under one root lock; the callback index preserves
@@ -356,27 +464,27 @@ pub fn install_stack_growth_hook(hook: StackGrowthHook);
 /// Allocations under a policy try one node at a time, nearest first: its
 /// default zone, then Dma32 above that zone's reserve; a node whose memory is
 /// all below 4 GiB begins with Dma32, also under a policy that only prefers
-/// it. When all nodes are full the error is
-/// `ReservePressure` with a ticket for the nearest one's reclaimer.
-/// Page cache: the task's policy, even in a fault (`filemap_alloc_folio`).
+/// it. Each node keeps its share of `min`. When all nodes are full the error is
+/// `ReservePressure` with a ticket for the nearest one's reclaimer, a
+/// copy-on-write break included.
+/// Page cache: the task's policy, even in a fault (`filemap_alloc_folio`), above
+/// the `min` reserve. The first is one page that no memory cgroup is charged for;
+/// the second charges the current task's for file pages, and with
+/// `AllocContext::Kernel`, for what a kernel thread reads to write dirty pages out,
+/// it may use the reserve.
 pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError>;
-pub fn alloc_cache_pages(order: u8) -> Result<PhysFrame, FrameAllocError>;
+pub fn alloc_cache_pages(order: u8, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError>;
 /// A cache page was refused and the filesystem did not say why: ask for room
 /// where the task's policy, or its full memory cgroup, needs it.
 pub fn request_cache_room() -> Option<ReclaimTicket>;
-/// The page a private mapping of a file keeps: the mapping's policy.
+/// The page a private mapping of a file keeps: the mapping's policy. Charged to
+/// the current task, like the next.
 pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError>;
 /// A page that `mmap` fills before the mapping is there: the policy `own` that
 /// the file has for it, else the task's.
 pub fn alloc_new_mapping_frame(
     own: Option<RangePolicy>,
     position: u64,
-    file: bool,
-) -> Result<PhysFrame, FrameAllocError>;
-/// Shared anonymous memory: the file's policy, else the task's.
-pub fn alloc_shared_anonymous_frame(
-    file: Option<RangePolicy>,
-    index: u64,
 ) -> Result<PhysFrame, FrameAllocError>;
 /// Global Linux MPOL_WEIGHTED_INTERLEAVE ratios (valid weights 1..=255).
 pub fn interleave_weight(node: usize) -> Option<u8>;
@@ -390,6 +498,14 @@ pub fn set_interleave_bandwidth(node: usize, bandwidth: u64) -> Result<(), ()>;
 
 /// Runtime memory-hotplug admission. The caller proves the range is real,
 /// kernel-mapped RAM that does not overlap boot-reserved or MMIO storage.
+/// Admission first prepares each receiving zone's buddy free-list capacity
+/// for the post-donation total with no registry or zone lock held (the
+/// preparation allocates; a free-list growth under the zone lock would
+/// recurse through the slab into the buddy), installs it and donates in
+/// one allocation-free lock hold, and drops the retired buffers after
+/// unlocking. A range whose capacity cannot be prepared is refused
+/// (`MetadataCapacity`) with nothing donated; a zone with no boot RAM
+/// accepts hotplug on the same terms as any other.
 pub unsafe fn online_memory_range(
     start: PhysAddr,
     len: u64,
@@ -485,6 +601,24 @@ pub fn watermark_high() -> u64;
 pub fn watermark_min_node(node: usize) -> u64;
 pub fn watermark_low_node(node: usize) -> u64;
 pub fn reclaim_goal_pages() -> usize;
+/// Re-derive the band from live zone totals after memory hotplug
+/// (online/offline, reserved-range release), preserving a
+/// `min_free_kbytes` override (redistributed) and a
+/// `lowmem_reserve=` override (kept). A free crossing a node back
+/// above its high share wakes that node's allocation waiters via
+/// deferred work, without completing their reclaim ticket.
+pub fn reclaim::recompute_watermarks_after_hotplug();
+pub fn reclaim::node_above_high(node: usize) -> bool;
+/// Global allocations entered while a spinlock may have been held
+/// (`/proc/vmstat` `alloc_under_lock`), and slab double-free
+/// confirmations cut short by the scan cap
+/// (`double_free_scan_truncations`).
+pub fn context::alloc_under_lock_count() -> u64;
+pub fn slab::double_free_scan_truncations() -> u64;
+/// Masked block allocation preferring a NUMA node (device node
+/// for DMA), nearest-first fallback.
+pub fn alloc_pages_below_on(preferred: usize, order: u8, limit_phys: u64)
+    -> Result<PhysFrame, FrameAllocError>;
 
 /// Linux-compatible overcommit policy; boot default is Heuristic (0).
 pub enum OvercommitMode { Heuristic = 0, Always = 1, Never = 2 }
@@ -501,6 +635,13 @@ pub struct Shrinker {
     pub scan: fn(usize) -> usize,
 }
 pub fn register_shrinker(shrinker: Shrinker);
+/// The per-shrinker scan token guards `scan` only, never `count`
+/// or another shrinker's scan; a busy shrinker is excluded from
+/// the proportional shares by peeking the token. Frame-LRU
+/// `register_page` growth is preallocated outside the shard lock
+/// (spare buffers swapped in), and both LRU lists stay at least
+/// as capacious as the slot count so transfers never allocate
+/// under the lock.
 pub fn shrinkable_pages() -> usize;
 /// Compatibility alias with the same base-page unit.
 pub fn shrinkable_objects() -> usize;
@@ -518,9 +659,19 @@ pub fn try_to_free(target_pages: usize) -> usize;
 pub fn set_flusher_wake_hook(hook: fn());
 pub fn wake_flushers();
 /// Install/wake the per-node background reclaimer without a scheduler
-/// dependency in this crate.
+/// dependency in this crate. `wake_kswapd` is safe under any lock and in
+/// IRQ: there it only pends the node's wake bit and raises deferred work —
+/// the hook (waker lock + scheduler wake) runs at the scheduler's drain or
+/// the next lock-free wake, never under the caller's lock. Inside a
+/// memalloc scope it is a no-op, as are reclaim/OOM requests: kswapd and
+/// the OOM reaper run their synchronous chunks under
+/// `context::MemallocScope::reclaim()` (Linux `PF_MEMALLOC`), and ambient
+/// `context::AllocFlags` (`NO_FS`/`NO_IO`/`ATOMIC`/`MEMALLOC`, the
+/// `memalloc_nofs/noio_save` axis) gate direct slab reclaim, direct
+/// compaction, cache-drain-all, and OOM authorization in the allocator.
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
+pub fn drain_pending_kswapd_wakes();
 /// Publish bounded allocation-failure work. Concurrent requests for one node
 /// coalesce to their maximum target rather than accumulating without bound.
 pub fn request_reclaim(node: usize, target_pages: usize);
@@ -535,9 +686,28 @@ pub struct ReclaimRequest {
 /// Atomically consume one node's coalesced target, newest ticket, and OOM
 /// authorization while retaining the sequence base for later requests.
 pub fn take_reclaim_request(node: usize) -> ReclaimRequest;
+/// Whether user memory that is limited to `constraint` is refused right now.
+pub fn reclaim::user_memory_is_short(constraint: Constraint) -> bool;
+/// Whether free and reclaimable pages, `unwritten` file pages included, reach
+/// `min`, so that more reclaim is worth it before a kill (`should_reclaim_retry`).
+pub fn reclaim::could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool;
+/// The last look before a kill, with `ReclaimFlags::LAST_TRY`: every node, or
+/// each of `constraint`, every cache as a whole, pages in active use too. Returns
+/// the number freed; with a `constraint` only the pages of programs on its nodes.
+/// kswapd only.
+pub fn reclaim::reclaim_last_try(constraint: Constraint, target: usize) -> usize;
+/// Rounds of reclaim that freed nothing, counted before a kill: sixteen in a row
+/// (`MAX_RECLAIM_RETRIES`), begun again while pages are being written.
+pub struct oom::ReclaimRetries { .. }
+impl oom::ReclaimRetries {
+    pub const fn new() -> Self;
+    pub fn restart(&mut self);
+    pub fn again(&mut self, worth_it: bool, written: u64) -> bool;
+}
 /// Serialize global victim selection, re-check viability, and stage one victim
-/// for the dedicated reaper before another node may select.
-pub fn request_oom_relief_and_reap_if(still_needed: fn() -> bool) -> Option<u64>;
+/// for the dedicated reaper before another node may select. With a `constraint` it
+/// is a task that can have memory on those nodes (`OomKiller::select_victim_on`).
+pub fn request_oom_relief_and_reap_if(constraint: Constraint, still_needed: fn(Constraint) -> bool) -> Option<u64>;
 /// Install the allocation-free wake seam for a boot-preallocated reaper task.
 pub fn oom::set_reaper_wake_hook(hook: fn());
 /// Process one bounded snapshot of the O(1)-ended victim deque.
@@ -1032,6 +1202,12 @@ impl RegionPerms {
     pub const FILE_DEMAND: RegionPerms;
     /// Lazy memory locking; always accompanied by LOCKED.
     pub const LOCK_ONFAULT: RegionPerms;
+    /// Linux VM_DONTCOPY, VM_WIPEONFORK and VM_DONTDUMP as madvise sets them
+    /// (`advise_vmas_locked`). A fork child does not get a DONT_FORK mapping
+    /// and gets a WIPE_ON_FORK one without its pages and guard markers.
+    pub const DONT_FORK: RegionPerms;
+    pub const WIPE_ON_FORK: RegionPerms;
+    pub const DONT_DUMP: RegionPerms;
     /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
     /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
     /// when the mapping is published; asked by mprotect_range under the region
@@ -1396,6 +1572,17 @@ impl AddressSpace {
         -> Result<(), AddressSpaceError>;
     pub fn madvise_guard_remove(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
+    /// `madvise_vma_behavior` for the advice a mapping keeps: set or clear
+    /// DONT_FORK, WIPE_ON_FORK or DONT_DUMP on `[lo, hi)`, cutting the first
+    /// and last mapping. The first mapping the advice is not for ends it with
+    /// `AlignmentMismatch` (EINVAL), the ones before it changed;
+    /// `MappingLimit` and `AllocationFailed` are EAGAIN; holes are not
+    /// reported. The VMA transaction is held.
+    pub unsafe fn advise_vmas_locked(&self, lo: u64, hi: u64, advice: VmaAdvice)
+        -> Result<(), AddressSpaceError>;
+    /// `[base, end)` of the first mapping, hugetlb ones included, that ends
+    /// after `from` and has every flag of `flags`; `base` is not before `from`.
+    pub fn next_mapping_with(&self, from: u64, flags: RegionPerms) -> Option<(u64, u64)>;
     /// Place and permissions of the base-page mapping at `vaddr`. Allocates
     /// nothing; `lookup` copies the list of all the region's pages.
     pub fn mapping_at(&self, vaddr: VirtAddr) -> Option<RegionMetadata>;
@@ -1504,6 +1691,7 @@ impl AddressSpace {
     /// a page whose protection key refuses it, a device or PFN mapping
     /// (SHARED | LOCK_EXEMPT without PINNABLE_RAM) and a frame past
     /// direct_map_phys_end(). It holds the tables' locks until dropped.
+    /// `NofaultReader::page_size` and `phys_addr` say what maps an address.
     pub fn nofault_reader(&self) -> Option<NofaultReader<'_>>;
     /// The same read from process context: it waits for the region tables.
     pub fn copy_user_bytes_nofault(&self, vaddr: VirtAddr, dst: &mut [u8])
@@ -1535,7 +1723,9 @@ impl AddressSpace {
     /// `__access_remote_vm`'s `expand_stack` under the caller's limits.
     /// Lazy, file and swapped pages fault in through the demand path (a
     /// forced PROT_NONE page gets a frame but no leaf); a write breaks COW
-    /// in this AS only and repoints its leaf with a broadcast flush.
+    /// in this AS only and repoints its leaf with a broadcast flush. A write to
+    /// a clean page of a shared file takes the write notify first, as the
+    /// owner's own does.
     pub unsafe fn access_remote(&self, addr: u64, buf: RemoteBuf<'_>,
         access: RemoteAccess) -> usize;
     /// Linux `get_dump_page`: read within one page of RAM, whatever its
@@ -1730,6 +1920,13 @@ impl AddressSpace {
     pub fn reserve_mmap_va_aligned(&self, bytes: u64, align: u64) -> u64;
 }
 
+/// The size of the page that maps a kernel address, 0 if none does or if the
+/// lock of the kernel's page tables is taken (but for the direct map and the
+/// image, whose tables stay); the frame address of one in the direct map or the
+/// image. Both for any context.
+pub fn kernel_page_size(address: u64) -> u64;
+pub fn kernel_phys_addr(address: u64) -> Option<PhysAddr>;
+
 /// An interval held by `place_mmap_va` for one mapping attempt. Every gap
 /// search treats it as occupied until it drops; publish at `base()` first,
 /// and dropping it after a failure returns the interval.
@@ -1845,7 +2042,9 @@ pub fn install_shared_frame_hooks(retain: fn(u64), release: fn(u64));
 /// region carries the write bit only while `write_enabled(phys)` says so; a
 /// store to a read-only one reaches `cow_split_on_write`, which calls
 /// `write_notify(phys)` instead of copying, and the fault path re-installs
-/// the PTE, or raises SIGBUS where the hook answers false. Both hooks run under the region lock and must not re-enter this
+/// the PTE, or raises SIGBUS where the hook answers false. A page that left the
+/// mapping before its fault was handled is no refusal: the access is made again.
+/// Both hooks run under the region lock and must not re-enter this
 /// crate. Uninstalled, such PTEs are writable as before.
 pub fn install_shared_page_write_hooks(write_enabled: fn(u64) -> bool, write_notify: fn(u64) -> bool);
 impl AddressSpace {
@@ -1860,7 +2059,10 @@ impl AddressSpace {
 /// Callers that create SHARED mappings without EXTERNAL_REFS must either
 /// install this hook or guarantee that the backing intrinsically outlives all
 /// address-space aliases.
-pub fn install_address_space_fork_hook(fork: fn(parent_id: u64, child_id: u64));
+/// An error ends the fork.
+pub fn install_address_space_fork_hook(
+    fork: fn(parent: &AddressSpace, child: &AddressSpace) -> Result<(), AddressSpaceError>,
+);
 /// Retire upper-layer VMA ownership once all leaves are invalidated and their
 /// backing is released: at the end of exit_mmap, when the last user has gone and
 /// every region with it, and again with the last reference.
@@ -2214,37 +2416,62 @@ pub fn slab::shrink() -> usize;
 pub fn reclaim::drop_slab() -> usize;
 
 /// Per-domain slab backing (#4165 slice 2), behind the `domain_slab` boot
-/// flag (off by default; runtime-toggleable via
+/// flag (on by default, `domain_slab=off` opts out; runtime-toggleable via
 /// `/sys/kernel/mm/domain_slab/enabled`). With it on, an allocation made
-/// inside a non-FRAME domain scope is served from that domain's own slab
+/// inside the scope of a domain other than FRAME and USERSPACE_K, where
+/// system calls run (`has_own_slab`), is served from that domain's own slab
 /// pages — one central list per (domain, class), no page ever shared
-/// between domains, no shared-heap fallback — and charged against the
-/// domain's quota. Frees route by the owner recorded in the frame
-/// descriptor, so cross-domain frees return home. Pages are not yet
-/// PKS-keyed/MTE-tagged and FRAME stays open (slice 4); there is no
-/// (cpu, domain, class) magazine layer yet.
+/// between domains — and charged against the domain's quota. Pages are
+/// mapped in the per-domain slab window (L0/PML4 slot 280, 64 MiB
+/// sub-window per domain) through the same keying as `domain_heap`:
+/// the leaf carries the domain's PKS key on x86_64, the page is
+/// `ATTR_TAGGED` with the domain's MTE tag and allocations return
+/// tagged pointers on aarch64, and where no backend is live the
+/// window page is ordinary segregated kernel memory. When that slab
+/// refuses, `alloc_in_domain` and `slab::alloc` fail. For a driver domain
+/// the global allocator then quarantines the allocation in the
+/// domain's `domain_heap` window, charged to its usage over the
+/// limit and counted in `quarantine_fallbacks`/`quarantine_bytes`,
+/// because a null there panics the kernel; there is no shared-heap
+/// fallback. Frees route by the owner recorded in the frame
+/// descriptor, so cross-domain frees return home. FRAME stays open
+/// (slice 4 gate); there is no (cpu, domain, class) magazine layer yet.
 /// Bootstrap phases: pre-domain (bump/shared FRAME slab; domain allocation
 /// refused, fail-closed) -> transition -> ready, opened by
 /// `mark_domains_ready` once standard domains are installed, before driver
 /// probe. Domain pages are lazy (unused domain = no pages) and empty pages
 /// are reclaimed on watermark drain/quota pressure/shrink. Tight
 /// small-machine defaults, root-raisable via sysfs: 2 MiB limit / 1 MiB
-/// watermark per non-FRAME domain, 16 MiB global footprint budget
+/// watermark per domain with its own slab, 16 MiB global footprint budget
 /// (`total_limit_bytes`).
 pub fn slab::domain::mark_domains_ready();
 pub fn slab::domain::phase() -> BootstrapPhase;
 pub fn slab::domain::set_enabled(on: bool);
 pub fn slab::domain::enabled() -> bool;
+pub fn slab::domain::has_own_slab(domain: DomainId) -> bool;
 pub fn slab::domain::alloc_in_domain(layout: Layout, domain: DomainId)
     -> Result<NonNull<u8>, SlabError>;
 pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
+/// Shared (FRAME-keyed) allocation for kernel-global objects that
+/// foreign domains lock or dereference (per-CPU timer/hrtimer bases,
+/// workqueue pools/workqueues): served from the bootstrap bump arena
+/// before slab promotion and the shared slab after it, whatever
+/// domain is current, charging no domain quota and never falling
+/// back to a domain window. A global-allocator allocation of such an
+/// object inside a domain scope lands in that domain's keyed window
+/// and faults for every other domain. `SharedAlloc` is the same seam
+/// as an `Allocator` for buffers inside those objects.
+pub fn alloc_shared(layout: Layout) -> *mut u8;
+pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout);
+pub struct SharedAlloc; // impl Allocator
 /// Hard per-domain cap on live usage and footprint (0 = unlimited) and
 /// soft reclaim watermark (0 = disabled; must not exceed a nonzero
 /// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`
 /// `limit_bytes` / `watermark_bytes`; accounting (`usage_bytes`,
 /// `footprint_bytes`, `peak_usage_bytes`, `live_objects`, `pages`,
-/// `empty_pages`, `quota_rejects`, `cross_domain_frees`, ...) is readable
-/// in the same directory. Lowering a limit evicts nothing live.
+/// `empty_pages`, `quota_rejects`, `quarantine_fallbacks`,
+/// `quarantine_bytes`, `protected`, `cross_domain_frees`, ...) is
+/// readable in the same directory. Lowering a limit evicts nothing live.
 pub fn slab::domain::set_limit(domain: DomainId, bytes: usize)
     -> Result<(), DomainSlabError>;
 pub fn slab::domain::set_watermark(domain: DomainId, bytes: usize)
@@ -2442,7 +2669,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   kernel allocation can fail on a cgroup limit. An object whose number or size
   a task chooses is charged by its owner instead, with a `KernelCharge` that
   lives as long as the object (Linux `GFP_KERNEL_ACCOUNT`); its bytes count in
-  `memory.current` and are not user memory. The charged `MemcgId` is
+  `memory.current` and are not user memory. The buffers of a socket are charged
+  to the cgroup of the task that made it, with a `SockMemcg`. The charged `MemcgId` is
   recorded per frame (a 4-byte word per boot-managed frame beside the flat COW
   table, a sharded map for hot-plugged RAM; Linux `folio->memcg_data`) and the
   frame's final free — `free_pages_ctx`, the final-owner return of
@@ -2795,10 +3023,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   locks. The error carries the exact node/request ticket published by the
   allocator. The frame fault path may then register the current stackful task
   in a fixed allocation-free waiter table, park, and retry only after the
-  node's kswapd completes a cycle that consumed that ticket. As in Linux's
-  `MAX_RECLAIM_RETRIES`, repeated pressure is bounded to sixteen completed
-  cycles before the fault fails; a successful allocation or a non-pressure
-  error terminates the loop immediately. Completion of an
+  node's kswapd completes a cycle that consumed that ticket. A fault waits until
+  there is memory or a signal ends it (any signal for an access from user mode,
+  which is then made again, a fatal one otherwise); it never becomes a SIGSEGV.
+  System calls that prepare user memory outside a fault wait as long, unless their
+  task is killed; only below a memory cgroup's limit do they give up after sixteen
+  completed cycles (Linux's `MAX_RECLAIM_RETRIES`). Completion of an
   overlapping older or background-only cycle cannot satisfy it. Intermediate
   gross eviction is not a retry signal because swap metadata or compressed
   payload allocation can consume those pages before the buddy reserve becomes
@@ -2816,6 +3046,10 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   successful copy drops both the old region ownership and the pin after the
   new backing is visible. Faults on unrelated pages therefore do not serialize
   on a 4 KiB allocation/copy, while teardown cannot recycle a source mid-copy.
+  The copy leaves the `min` reserve alone: refused, it reports `ReclaimPressure`
+  with the shared page as it was, and the fault waits like a demand fault does
+  (`get_user_pages` callers through `cow_split_waiting`). The copy that a fork
+  makes of a pinned page cannot wait and may use the reserve.
 - Every AS-private x86_64 page-table frame has one live entry in the fixed
   atomic ownership registry. Open-addressed probing never overwrites a live
   entry; deletion leaves a tombstone so colliding ownership remains visible;
@@ -2972,7 +3206,51 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 - `GlobalAlloc` invokes its selected backend exactly once. On failure it
   publishes a bounded per-node reclaim request, wakes kswapd, and returns null;
   it never invokes a shrinker, sleeps, or retries while its caller may hold an
-  arbitrary kernel lock. Concurrent requests coalesce to the largest target.
+  arbitrary kernel lock.
+- **GFP_ATOMIC equivalent (non-blocking allocation).** Flags are
+  `context::Gfp` (= `AllocFlags`): `KERNEL` (sleepable, may reclaim),
+  `NOFS`/`NOIO` (ambient `MemallocScope` restrictions), `ATOMIC`
+  (never blocks), composable via `union`; `MemallocScope::atomic()`
+  installs the atomic restriction for a synchronous section. Entry
+  points: `slab::alloc_gfp` / `alloc_shared_gfp` (fallible),
+  `slab::try_alloc_atomic` / `try_alloc_shared_atomic`,
+  `frame::alloc_pages_gfp` / `try_alloc_pages_atomic[_zoned]`.
+  Atomic guarantees: no sleeping, reclaim, compaction, writeback,
+  deferred-drain waits, shootdown waits, or lock acquisition that can
+  spin on a holder the caller interrupted — per-CPU magazines,
+  central/domain lists under try-locks, and pre-grown reserves only,
+  all bounded work. Reserves (sleepable allocations may not draw
+  them; maintenance drain refills in sleepable context): one page per
+  `(domain, class)` plus one pre-mapped large block per order 1..=3
+  per own-slab domain (charged to that domain, carved/popped under
+  owner rights), one central page per shared size class, and shared
+  large blocks orders 1..=4 counts [4,2,1,1]; frame allocations draw
+  the atomic watermark headroom under a zone try-lock. Exhaustion is
+  a fallible `None`/`NoMemory`; an infallible `Box`/`Vec` panics only
+  on true reserve exhaustion. Backstop: the global allocator and
+  `slab::alloc[_shared]` auto-route IRQ/spinlock-held (or explicit
+  atomic-scope) callers onto the atomic form whether or not flags
+  were spelled — no silent blocking anywhere in the tree. Atomic
+  frees park in the magazine/reserve or queue on the freeing CPU's
+  bounded deferred-free ring (overflow leaks, counted), completed by
+  the executor maintenance drain — never inline, where a large/domain
+  free would unmap under `pt_lock`. DMA coherent allocation remains
+  sleepable claim/install; `try_alloc_pages_atomic_zoned` is the
+  bounded atomic building block under it.
+- Direct (inline) reclaim is context-gated
+  (`context::inline_reclaim_unsafe`: IRQ context, a spinlock held — plain
+  locks counted, since they leave IRQs on — or, on x86_64, IRQs masked;
+  aarch64 system calls mask IRQs by entry design, so there the lock counts
+  decide). Returning a domain slab page unmaps it under `pt_lock`, so
+  reclaim entered under `pt_lock` deadlocks against itself
+  (`pt_lock` → `alloc_frame` → reclaim → domain unmap → `pt_lock`); gated
+  callers publish a bounded background reclaim request and return 0 instead.
+  Inline domain reclaim on the allocation path is additionally bounded to
+  one detach batch (64 pages), and one background-drain visit to 256 pages
+  across claimed domains, with the remainder left flagged for the next
+  tick. Slab grow does not mask IRQs across `alloc_frame`, so a lock-free
+  heap grow still reclaims inline; only the bounded magazine/central
+  sections run masked. Concurrent requests coalesce to the largest target.
   Kernel and user-backing frame allocations proactively wake local kswapd below
   the low watermark, and an explicit allocation-failure request is serviced
   even when aggregate free pages remain above that watermark. OOM policy runs
@@ -2981,20 +3259,33 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   still rejects an allocation; progress or a concurrent recovery defers killing
   until a later failed allocation requests another pass. Global victim selection
   is serialized across node workers and the chosen victim is reaped before a
-  competing worker may select another. OOM authorization is
+  competing worker may select another. While a victim still has its memory,
+  at a memory cgroup's limit too, no other process is selected, for at most two
+  seconds. A cycle that frees nothing looks once more everywhere
+  (`reclaim_last_try`), and as long as `could_reclaim_enough` holds a kill comes
+  only after sixteen such cycles; it waits for dirty pages to be written in
+  between. Where the waiters are kept to some nodes by a policy or a cpuset
+  (`Constraint` in their tickets) and these are full, memory elsewhere does not
+  count: the cycles are counted by whether pages of programs there were freed or
+  those nodes have room at their end, the
+  last look takes pages of programs there, and the victim is a task whose own
+  `MPOL_BIND` policy, or whose cpuset, has one of the nodes (`constrained_alloc`,
+  `oom_cpuset_eligible`). OOM authorization is
   packed into the same per-node atomic word as its matching reclaim target and
   monotonic completion sequence. User-fault OOM authority also carries a
   waiter-required bit: it expires if no live waiter owns a ticket consumed by
   that cycle, so a handled failure or exited stressor cannot make a late pass
-  kill an unrelated process. Generic kernel allocation failures request
-  reclaim without authorizing OOM because fallible heap callers may handle the
-  error. Eager `mlock` population is an explicitly scoped non-fault OOM site:
+  kill an unrelated process. A kernel allocation that takes a page below `min`,
+  outside an interrupt, authorizes OOM without a waiter: the heap cannot wait for
+  memory, and the kill is still subject to the reserve predicate. That predicate
+  asks for the zone user memory comes from and for what Dma32 has to spare, not
+  for the sum of all zones. Eager `mlock` population is an explicitly scoped non-fault OOM site:
   when reserve pressure ends the synchronous population with `EAGAIN`, it
   republishes the request without the fault-waiter requirement so the failed
   syscall cannot leave every memory hog resident while later kernel work drains
-  the protected reserve. `Never` overcommit mode still suppresses that
-  authorization. Other explicitly scoped non-fault OOM policy likewise does
-  not require a waiter. Eager `mlock`, `mlock2(flags=0)`, and MCL_CURRENT
+  the protected reserve. The overcommit mode has no part in this. Other
+  explicitly scoped non-fault OOM policy likewise does not require a waiter.
+  Eager `mlock`, `mlock2(flags=0)`, and MCL_CURRENT
   population also call the upper layer's O(1) fatal-signal predicate before
   each page fault, outside every address-space and allocator lock. Cancellation
   stops further allocation while retaining already-published LOCKED metadata,
@@ -3377,7 +3668,8 @@ breakdown. Modules in tree:
   pool for IRQ-critical paths that can't tolerate even
   `try_alloc_atomic` failure.
 - `context.rs` — `is_sleepable()`, `irqs_enabled()`, `may_hold_spinlock()`
-  (IRQs off, and on aarch64 a held IRQ-safe lock too),
+  (a counted plain lock, IRQs off, and on aarch64 a held IRQ-safe lock too),
+  `inline_reclaim_unsafe()`,
   `AllocContext` enum, debug assert at slab-alloc entry.
 
 Stage 2 / 4 still owe: domain tagging through `SlabOpts` and per-domain

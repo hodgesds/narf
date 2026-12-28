@@ -11,7 +11,9 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
+mod creator;
 pub mod executor;
 mod tests;
 pub use executor::{IdleContext, IdleDecision, IdleEntry, IdleHints, IdlePlan, IdleState};
@@ -98,7 +100,7 @@ impl core::fmt::Debug for CState {
 
 // ── C-state registry ────────────────────────────────────────────────
 
-static CSTATES: IrqSafeSpinLock<Vec<CState>> = IrqSafeSpinLock::new(Vec::new());
+static CSTATES: IrqSafeSpinLock<TcbVec<CState>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a C-state with the global table. Cap-gated on
 /// `Cap<Power, Grant>`. Returns `Err(DuplicateCState)` if a state with
@@ -125,7 +127,7 @@ pub fn cstate_count() -> usize {
 /// Snapshot the registered C-state set. Returned vec is owned so the
 /// caller doesn't hold the lock across other power calls.
 pub fn cstates() -> Vec<CState> {
-    CSTATES.lock().clone()
+    CSTATES.lock().iter().cloned().collect()
 }
 
 // ── Default C-state entries ─────────────────────────────────────────
@@ -415,10 +417,10 @@ pub fn current_idle_governor_name() -> Option<&'static str> {
 }
 
 pub fn bootstrap_power_authority() -> Cap<Power, Grant> {
-    Cap::bootstrap()
+    Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
 }
 pub fn bootstrap_idle_governor_authority() -> Cap<IdleGov, Grant> {
-    Cap::bootstrap()
+    Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
 }
 pub fn init() {
     executor::reset();

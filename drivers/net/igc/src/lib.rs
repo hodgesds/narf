@@ -21,6 +21,8 @@ extern crate alloc;
 pub use narf_drivers_net_core::*;
 
 #[cfg(feature = "builtin")]
+mod creator;
+#[cfg(feature = "builtin")]
 pub mod igc;
 
 #[cfg(feature = "builtin")]

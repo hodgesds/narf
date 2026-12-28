@@ -98,7 +98,8 @@ fn prepared() -> (Owner<Model>, Factory, Board) {
 fn smoke_rtw8822ce_signed_board_permission_composes_with_real_owner_and_current_policy(
 ) -> TestResult {
     let (mut owner, factory, board) = prepared();
-    let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+    let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let policy = domain();
     let permission =
         match owner.qualify_with(&factory, &policy, source(image(board, &factory), cap)) {
@@ -194,7 +195,8 @@ fn smoke_rtw8822ce_power_qualification_rejects_unsigned_malformed_and_foreign_id
             18 => bytes[64..66].copy_from_slice(&257i16.to_le_bytes()),
             _ => bytes[55] = 1,
         }
-        let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+        let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         if (Source::Verified { bytes, signer, cap })
             .load(board)
             .is_ok()
@@ -204,11 +206,17 @@ fn smoke_rtw8822ce_power_qualification_rejects_unsigned_malformed_and_foreign_id
     }
     let mut response = good.clone();
     response[64..66].copy_from_slice(&76i16.to_le_bytes());
-    let response = source(response, Cap::bootstrap()).load(board).unwrap();
+    let response = source(
+        response,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .load(board)
+    .unwrap();
     if response.permission(&domain()) != Err(PowerError::Policy) {
         return TestResult::Fail("unqualified hardware automatic-response RF peak authorized RX");
     }
-    let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+    let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     cap.revoke();
     if !matches!(
         source(good.clone(), cap).load(board),
@@ -237,7 +245,8 @@ fn smoke_rtw8822ce_power_qualification_rejects_unsigned_malformed_and_foreign_id
         }
         let changed = Factory::for_test_with_trims(raw, trims).unwrap();
         let other = Board::new(&changed, profile, hw, fw).unwrap();
-        let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+        let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         if !matches!(
             source(good.clone(), cap).load(other),
             Err(PowerError::Identity)
@@ -269,7 +278,8 @@ fn smoke_rtw8822ce_qualification_preserves_source_factory_ceilings_and_unknown_g
         for at in (128..640).step_by(2) {
             bytes[at..at + 2].copy_from_slice(&0i16.to_le_bytes());
         }
-        let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+        let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let calibration = source(bytes, cap).load(board).unwrap();
         let permission = calibration.permission(&domain()).unwrap();
         if calibration.gains(permission, &domain()) != Ok(maximum) {
@@ -284,7 +294,8 @@ fn smoke_rtw8822ce_qualification_preserves_source_factory_ceilings_and_unknown_g
     for at in (128..640).step_by(2) {
         bytes[at..at + 2].copy_from_slice(&i16::MAX.to_le_bytes());
     }
-    let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+    let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     if !matches!(
         source(bytes.clone(), cap)
             .load(board)
@@ -298,7 +309,8 @@ fn smoke_rtw8822ce_qualification_preserves_source_factory_ceilings_and_unknown_g
         let at = 128 + path * 256 + index * 2;
         bytes[at..at + 2].copy_from_slice(&bound.to_le_bytes());
     }
-    let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+    let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let calibration = source(bytes, cap).load(board).unwrap();
     let permission = calibration.permission(&domain()).unwrap();
     if calibration.gains(permission, &domain()) != Ok([24, 7]) {

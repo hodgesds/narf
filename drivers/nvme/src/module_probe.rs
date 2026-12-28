@@ -545,7 +545,7 @@ fn bring_up(ctrl: &Controller, dev: u64, bar: u64) -> Result<(u32, u64, u32, boo
     let lbaf = 128 + 4 * format;
     let metadata = dma_read_u8(dev, data, lbaf)? | dma_read_u8(dev, data, lbaf + 1)?;
     let lbads = dma_read_u8(dev, data, lbaf + 2)?;
-    if capacity == 0 || metadata != 0 || !(9..=12).contains(&lbads) {
+    if capacity == 0 || metadata != 0 || !(9..=16).contains(&lbads) {
         return Err(ENODEV);
     }
     let lba_size = 1u32 << lbads;

@@ -985,40 +985,54 @@ impl narf_filesystem::FileOps for FpFileNode {
     // libfprint drives the USB device directly), so there is no Linux inode
     // scheme to follow. A stable nonzero number per reader slot.
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         0xf9_0000 | (u64::from(self.dev.slot_id) + 1)
     }
 
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> narf_filesystem::FsFuture<'a, usize> {
-        let dev = self.dev.clone();
-        // The data plane runs over the node's own transport — the
-        // same seam the ioctl surface uses — so a node built over a
-        // modelled device (fixtures) reads from the model, and a
-        // production node resolves its controller per call through
-        // `XhciFpTransport`. No separate controller lookup here:
-        // the transport owns that resolution.
-        let transport = self.transport.clone();
-        Box::pin(async move {
-            dev.read_response(transport.as_ref(), buf)
-                .await
-                .map_err(|_| narf_filesystem::FsError::Io(narf_block::BlockError::IOError))
-        })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let dev = self.dev.clone();
+            // The data plane runs over the node's own transport — the
+            // same seam the ioctl surface uses — so a node built over a
+            // modelled device (fixtures) reads from the model, and a
+            // production node resolves its controller per call through
+            // `XhciFpTransport`. No separate controller lookup here:
+            // the transport owns that resolution.
+            let transport = self.transport.clone();
+            Box::pin(async move {
+                dev.read_response(transport.as_ref(), buf)
+                    .await
+                    .map_err(|_| narf_filesystem::FsError::Io(narf_block::BlockError::IOError))
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> narf_filesystem::FsFuture<'a, usize> {
-        let dev = self.dev.clone();
-        let len = buf.len();
-        // Clone buf into an owned Vec so the future can be 'static.
-        let owned: alloc::vec::Vec<u8> = buf.to_vec();
-        let transport = self.transport.clone();
-        Box::pin(async move {
-            dev.send_command(transport.as_ref(), &owned)
-                .await
-                .map(|()| len)
-                .map_err(|_| narf_filesystem::FsError::Io(narf_block::BlockError::IOError))
-        })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
+        let __inner = {
+            let dev = self.dev.clone();
+            let len = buf.len();
+            // Clone buf into an owned Vec so the future can be 'static.
+            let owned: alloc::vec::Vec<u8> = buf.to_vec();
+            let transport = self.transport.clone();
+            Box::pin(async move {
+                dev.send_command(transport.as_ref(), &owned)
+                    .await
+                    .map(|()| len)
+                    .map_err(|_| narf_filesystem::FsError::Io(narf_block::BlockError::IOError))
+            })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
     fn stat(&self) -> narf_filesystem::Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         narf_filesystem::Stat {
             size: 0,
             blocks: 0,
@@ -1056,6 +1070,9 @@ impl narf_filesystem::FileOps for FpFileNode {
     /// Validation order matters: the SETUP fields are checked
     /// before any transfer is issued, so a malformed request can
     /// never reach the device.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -1275,9 +1292,10 @@ fn device_from_endpoints(slot_id: u8, vendor: FpVendor, eps: &FpEndpoints) -> Fi
 /// index — the first-only `/dev/fp0` special case is gone (#920),
 /// and no per-device node is installed here.
 fn register_bound_device(dev: Arc<FingerprintDevice>) -> usize {
-    let idx = FP_DEVICES.lock().len();
-    FP_DEVICES.lock().push(dev);
-    idx
+    // One step: two controllers' supervisors bind readers at once.
+    let mut devices = FP_DEVICES.lock();
+    devices.push(dev);
+    devices.len() - 1
 }
 
 /// Post-address fingerprint bind.

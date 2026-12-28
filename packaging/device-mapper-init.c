@@ -54,7 +54,8 @@ static void expect_file(const char *path, const char *expected) {
         fail("plaintext read mismatch");
 }
 
-/* BLKBSZGET encodes sizeof(size_t), but its Linux result is a C int. */
+/* BLKBSZGET encodes sizeof(size_t), but its Linux result is a C int: a page
+ * for a disk of whole pages, whose logical blocks are smaller. */
 static void check_block_ioctl_width(const char *path) {
     struct {
         uint32_t value;
@@ -64,7 +65,7 @@ static void check_block_ioctl_width(const char *path) {
     if (fd < 0) fail("open block ioctl canary");
     if (ioctl(fd, 0x80081270UL, &result.value)) fail("BLKBSZGET");
     close(fd);
-    if (result.value != 512 || result.canary != UINT32_C(0xa51c72e9))
+    if (result.value != 4096 || result.canary != UINT32_C(0xa51c72e9))
         fail("BLKBSZGET result width");
     printf("NARF-DM-IOCTL-WIDTH-PASS: %s\n", path);
 }

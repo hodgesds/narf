@@ -165,8 +165,8 @@ pub enum Refusal {
         /// Its `btrfs_root_item::last_snapshot` generation.
         last_snapshot: u64,
     },
-    /// A deleted subvolume whose tree Linux has not finished dropping (an
-    /// orphan root item, `refs == 0`, or a `drop_progress` key).
+    /// A subvolume that is not deleted (`refs != 0`) and yet is recorded as
+    /// partly dropped (`drop_progress`, `drop_level`).
     DeadRoot(u64),
     /// A tree block whose backrefs the writer does not maintain: more than
     /// one reference, `FULL_BACKREF`, a shared-block or keyed backref.
@@ -240,7 +240,7 @@ impl fmt::Display for Refusal {
             ),
             Refusal::DeadRoot(root) => write!(
                 f,
-                "deleted subvolume {root} is still being dropped (mount it once on Linux)"
+                "subvolume {root} is not deleted but recorded as partly dropped"
             ),
             Refusal::SharedTreeBlock {
                 bytenr,
@@ -440,11 +440,6 @@ pub async fn check_trees_basic<B: BlockDevice + 'static>(
 
 // ── Shared tree blocks ──────────────────────────────────────────────
 
-/// `BTRFS_ORPHAN_OBJECTID`: orphan items in the root tree name deleted
-/// subvolumes whose trees are still being dropped.
-const ORPHAN_OBJECTID: u64 = (-5i64) as u64;
-/// `BTRFS_ORPHAN_ITEM_KEY`.
-const ORPHAN_ITEM_KEY: u8 = 48;
 /// `btrfs_root_item` field offsets.
 const ROOT_ITEM_BYTENR: usize = 176;
 pub(crate) const ROOT_ITEM_LAST_SNAPSHOT: usize = 200;
@@ -483,7 +478,9 @@ pub fn check_root_item(id: u64, body: &[u8]) -> Result<(), Refusal> {
         return Err(Refusal::DeadRoot(id));
     }
     let refs = format::le32(body, ROOT_ITEM_REFS).unwrap_or(0);
-    if refs == 0 || le64(ROOT_ITEM_DROP_PROGRESS) != 0 || body[ROOT_ITEM_DROP_LEVEL] != 0 {
+    // Deleted, it is dropped after the mount (`crate::dead_roots`).
+    let dropping = le64(ROOT_ITEM_DROP_PROGRESS) != 0 || body[ROOT_ITEM_DROP_LEVEL] != 0;
+    if refs != 0 && dropping {
         return Err(Refusal::DeadRoot(id));
     }
     let last_snapshot = le64(ROOT_ITEM_LAST_SNAPSHOT);
@@ -566,9 +563,6 @@ pub async fn check_sharing<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Re
             .await
             .map_err(fail)?;
         while let Some((key, body)) = cursor.current().map_err(fail)? {
-            if key.objectid == ORPHAN_OBJECTID && key.item_type == ORPHAN_ITEM_KEY {
-                return Err(Refusal::DeadRoot(key.offset));
-            }
             if key.item_type == format::ROOT_ITEM_KEY {
                 check_root_item(key.objectid, body)?;
                 if is_fs_tree(key.objectid) {
@@ -672,7 +666,7 @@ pub(crate) fn report_refused_mount(fsid: &[u8; 16], profile: Profile, why: &Refu
     );
 }
 
-/// Log that a read-write mount fails because the log at `log_root` was not
+/// Log that a mount fails because the log at `log_root` was not
 /// replayed, and remember it (Linux `btrfs_replay_log`: "failed to recover
 /// log trees with error: %d").
 pub(crate) fn report_unreplayed_log(
@@ -683,7 +677,7 @@ pub(crate) fn report_unreplayed_log(
 ) {
     let outcome = alloc::format!(
         "it was not replayed ({error:?}) and the mount fails \
-         (mount it once on Linux to replay it, or read-only to go without it)"
+         (ro,rescue=nologreplay mounts the filesystem without it)"
     );
     report_with(fsid, profile, &Refusal::LogTree(log_root), &outcome);
 }

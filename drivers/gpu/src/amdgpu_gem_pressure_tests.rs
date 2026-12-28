@@ -8,6 +8,7 @@
 //! sleeping lock, with interrupts on).
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 /// ttm_pool_alloc: the walk starts at the largest order that fits and,
 /// once an order fails, never asks for it again
@@ -132,7 +133,7 @@ impl Drop for Heap {
     }
 }
 
-fn vram_object(state: &GemState, bytes: u64) -> Option<Arc<GemObject>> {
+fn vram_object(state: &GemState, bytes: u64) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
     let mut request = [0u8; 32];
     request[..8].copy_from_slice(&bytes.to_le_bytes());
     request[8..16].copy_from_slice(&PAGE_SIZE.to_le_bytes());
@@ -271,7 +272,7 @@ fn a_move_survives_a_lease_taken_while_it_copies() -> TestResult {
     // The open's first handle.
     if !state
         .get(HANDLE_BASE)
-        .is_some_and(|o| Arc::ptr_eq(&o, &object))
+        .is_some_and(|o| narf_lib::tcb_arena::TcbArc::ptr_eq(&o, &object))
     {
         return TestResult::Fail("handle");
     }
@@ -341,8 +342,8 @@ fn a_move_survives_a_lease_taken_while_it_copies() -> TestResult {
         return TestResult::Fail("third eviction");
     }
     let _vm = CommitAtOnce::install();
-    let mapping: Arc<IrqSafeSpinLock<Option<narf_filesystem::MmapBacking>>> =
-        Arc::new(IrqSafeSpinLock::new(None));
+    let mapping: Arc<SharedRegistryLock<Option<narf_filesystem::MmapBacking>>> =
+        Arc::new(SharedRegistryLock::new(None));
     COPIES.store(0, O::Release);
     let (mapper, slot) = (object.clone(), mapping.clone());
     *RELOCATE_COPY_HOOK.lock() = Some(Arc::new(move || {

@@ -451,7 +451,29 @@ kernel_test_in!(
     vm_tables_live_in_vram_on_navi48_like_gmc_v12_0
 );
 
-fn vm_fragments_split_at_partial_clear_and_keep_adjacent_translations() -> TestResult {
+/// The entry that translates `va`, the physical address it gives `va`, and how
+/// many levels a hub reads for it.
+fn translation(vm: &VmState, va: u64) -> Option<(u64, u64, usize)> {
+    let walk = vm.describe_va(va).walk;
+    let entry = *walk.last()?;
+    let geometry = vm.geometry();
+    let level = geometry.levels().nth(walk.len() - 1)?;
+    let span = GPU_PAGE_SIZE << geometry.level_shift(level);
+    geometry
+        .format
+        .translates(entry)
+        .then_some((entry, (entry & ADDRESS) + va % span, walk.len()))
+}
+/// The fragment that `entry` belongs to, in pages.
+fn fragment_pages(entry: u64) -> u64 {
+    1 << ((entry >> 7) & 0x1f)
+}
+
+/// `amdgpu_vm_ptes_update` of contiguous VRAM: 2 MiB pages are entries of PDB0
+/// with `AMDGPU_PDE_PTE`, and need no leaf table. A partial clear splits those
+/// it cuts, and what survives keeps its translation in the largest fragments
+/// that are left.
+fn vm_huge_pages_split_at_a_partial_clear_and_keep_adjacent_translations() -> TestResult {
     let page = GPU_PAGE_SIZE;
     let va = 0x4000_0000;
     let phys = 0x8000_0000;
@@ -465,51 +487,140 @@ fn vm_fragments_split_at_partial_clear_and_keep_adjacent_translations() -> TestR
     };
     for geometry in [Geometry::GMC11, Geometry::GMC12] {
         let vm = VmState::with_geometry(geometry);
+        let huge = geometry.format.pde_pte();
         let base = geometry
             .format
             .pte_flags(base_flags(false), mapping.vm_flags, 0);
         vm.materialise(&mapping, &|off| Some((phys + off, size - off)), false, 0)
             .unwrap();
-        for index in [0, 511, 512, 1023, 1024, 1535] {
-            if vm.leaf_entry(va + index * page) != Some((phys + index * page) | base | pte_frag(9))
-            {
-                return TestResult::Fail("aligned VRAM did not form independent leaf fragments");
+        for (index, order) in [(0, 10), (1, 10), (2, 9)] {
+            let at = index * 512 * page;
+            if vm.leaf_entry(va + at) != Some((phys + at) | base | huge | pte_frag(order)) {
+                return TestResult::Fail("aligned VRAM is not mapped by huge pages");
             }
         }
-        // Cross a table boundary. Replace the hole with sparse leaves, then
-        // check both surviving edges and the untouched third fragment.
+        if vm.table_count() != 3 {
+            return TestResult::Fail("a huge page has a leaf table");
+        }
+        // Replace three pages across a boundary of huge pages.
         let cut = Mapping {
             va: va + 511 * page,
             size: 3 * page,
             vm_flags: uapi::AMDGPU_VM_PAGE_PRT,
             ..mapping
         };
-        vm.dematerialise(cut.va, cut.size);
-        vm.materialise(&cut, &|_| Some((0, page)), false, 0)
-            .unwrap();
+        let sequence = vm.tlb_seq();
+        vm.cut_range(cut.va, cut.size).unwrap();
         for index in 0..1536 {
-            let expected = match index {
-                511..=513 => geometry
-                    .format
-                    .pte_flags(base_flags(false), cut.vm_flags, 0),
-                1024.. => (phys + index * page) | base | pte_frag(9),
-                _ => (phys + index * page) | base,
-            };
-            if vm.leaf_entry(va + index * page) != Some(expected) {
-                return TestResult::Fail(
-                    "partial replacement changed a survivor or retained a stale fragment",
-                );
+            let at = index * page;
+            if translation(&vm, va + at).is_none_or(|(_, found, _)| found != phys + at) {
+                return TestResult::Fail("splitting a huge page changed a translation");
             }
+        }
+        vm.dematerialise(cut.va, cut.size);
+        vm.materialise(&cut, &|_| Some((0, u64::MAX)), false, 0)
+            .unwrap();
+        let sparse = geometry
+            .format
+            .pte_flags(base_flags(false), cut.vm_flags, 0);
+        for index in 0..1536 {
+            let at = index * page;
+            if (511..514).contains(&index) {
+                let entry = vm.leaf_entry(va + at).unwrap_or(0);
+                if entry & !pte_frag(0x1f) != sparse {
+                    return TestResult::Fail("the hole is not sparse");
+                }
+                continue;
+            }
+            let Some((entry, found, levels)) = translation(&vm, va + at) else {
+                return TestResult::Fail("a survivor lost its translation");
+            };
+            let pages = fragment_pages(entry);
+            let first = index / pages * pages;
+            if found != phys + at
+                || levels != if index < 1024 { 4 } else { 3 }
+                || (511..514).any(|hole| (first..first + pages).contains(&hole))
+            {
+                return TestResult::Fail("a survivor moved, or its fragment reaches the hole");
+            }
+        }
+        if fragment_pages(vm.leaf_entry(va).unwrap_or(0)) != 256
+            || vm.table_count() != 5
+            || vm.tlb_seq() == sequence
+        {
+            return TestResult::Fail("the split tables, their fragments or the TLB sequence");
+        }
+        vm.dematerialise(va, size);
+        if vm.table_count() != 0 {
+            return TestResult::Fail("a cleared space kept a table");
         }
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu-vm/fragments",
-    vm_fragments_split_at_partial_clear_and_keep_adjacent_translations
+    vm_huge_pages_split_at_a_partial_clear_and_keep_adjacent_translations
 );
 
-fn vm_fragments_respect_physical_runs_mapping_length_and_system_pages() -> TestResult {
+/// A move gives a mapping other pages: its tables are made before, without a
+/// change to any translation, and rewriting it afterwards needs no memory. A
+/// table that a huge page takes the place of leaves the tree.
+fn vm_moved_mapping_changes_between_huge_and_small_pages() -> TestResult {
+    let page = GPU_PAGE_SIZE;
+    let (va, phys, size) = (0x4000_0000, 0x8000_0000, 512 * page);
+    let mapping = Mapping {
+        va,
+        size,
+        offset: 0,
+        gem_handle: 1,
+        vm_flags: uapi::AMDGPU_VM_PAGE_READABLE,
+    };
+    let vm = VmState::new();
+    vm.materialise(&mapping, &|off| Some((phys + off, size - off)), false, 0)
+        .unwrap();
+    let huge = vm.leaf_entry(va);
+    if vm.table_count() != 3 || vm.prepare_move(&mapping) != Ok(()) || vm.table_count() != 4 {
+        return TestResult::Fail("a move's leaf table");
+    }
+    let follows = |address: &dyn Fn(u64) -> u64| {
+        (0..512).all(|index| {
+            let at = index * page;
+            translation(&vm, va + at).is_some_and(|(_, found, _)| found == address(at))
+        })
+    };
+    if !follows(&|at| phys + at) {
+        return TestResult::Fail("preparing a move changed a translation");
+    }
+    let Ok(system) = crate::amdgpu_gem::GemPlacement::new_system(size) else {
+        return TestResult::Skip("no memory for the buffer");
+    };
+    vm.rewrite(&mapping, &system, 0);
+    if !follows(&|at| system.gpu_at(at).unwrap_or(0)) {
+        return TestResult::Fail("an entry does not lead to the new page");
+    }
+    let sequence = vm.tlb_seq();
+    vm.prepare_move(&mapping).unwrap();
+    vm.write_fragments(
+        &mut pt::fragments(&mapping, &|off| Some((phys + off, size - off))),
+        vm.geometry()
+            .format
+            .pte_flags(base_flags(false), mapping.vm_flags, 0),
+        false,
+    )
+    .unwrap();
+    if vm.leaf_entry(va) != huge || vm.table_count() != 3 || vm.tlb_seq() == sequence {
+        return TestResult::Fail("a huge page did not take the place of its table");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu-vm/fragments",
+    vm_moved_mapping_changes_between_huge_and_small_pages
+);
+
+/// `amdgpu_vm_pte_fragment`: a fragment ends with the physical run and with the
+/// mapping, and is aligned on both sides.
+fn vm_fragments_respect_physical_runs_and_mapping_length() -> TestResult {
     let page = GPU_PAGE_SIZE;
     let mapping = Mapping {
         va: 0x2000_0000,
@@ -528,23 +639,35 @@ fn vm_fragments_respect_physical_runs_mapping_length_and_system_pages() -> TestR
             Some((0xc000_0000 + i * page, (20 - i) * page))
         }
     };
-    let mask = pte_frag(0x1f);
-    for system in [false, true] {
-        let entries = mapping_ptes(Geometry::GMC11, &mapping, &address, base_flags(system));
-        for (entry, order) in entries.zip([1, 1, 1, 1, 1, 1, 0]) {
-            let (_, pte) = entry.unwrap();
-            if pte & mask != if system { 0 } else { pte_frag(order) } {
-                return TestResult::Fail(
-                    "fragment exceeded a physical run, mapping or system page",
-                );
-            }
-        }
+    let found: Result<Vec<_>, _> = pt::fragments(&mapping, &address).collect();
+    let first = mapping.va / page;
+    let want: Vec<_> = [
+        (0, 1, 0x8000_0000),
+        (2, 1, 0xc000_2000),
+        (4, 1, 0xc000_4000),
+        (6, 0, 0xc000_6000),
+    ]
+    .into_iter()
+    .map(|(at, order, phys)| pt::Fragment {
+        first: first + at,
+        order,
+        phys,
+    })
+    .collect();
+    if found != Ok(want) {
+        return TestResult::Fail("a fragment exceeds a physical run or the mapping");
+    }
+    // An address that no entry can hold ends the mapping with an error.
+    let outside = |_: u64| Some((1u64 << 48, page));
+    let mut wrong = pt::fragments(&mapping, &outside);
+    if wrong.next() != Some(Err(FsError::InvalidData)) || wrong.next().is_some() {
+        return TestResult::Fail("an address past 48 bits");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu-vm/fragments",
-    vm_fragments_respect_physical_runs_mapping_length_and_system_pages
+    vm_fragments_respect_physical_runs_and_mapping_length
 );
 
 /// Clearing a range costs what its page tables cost, not what its size
@@ -582,11 +705,11 @@ kernel_test_in!(
     vm_clears_a_range_by_the_tables_it_has
 );
 
-/// A PRT range over several leaf tables is written and cleared table by
-/// table, its cut exact at both ends and counted for the next job's TLB flush.
-/// One that needs more tables than a space may hold, directories included, is
-/// ENOMEM before anything changes, a REPLACE too.
-fn vm_prt_ranges_span_tables_and_stay_within_the_limit() -> TestResult {
+/// A PRT range over several leaf tables is cleared exactly at both ends, and
+/// counted for the next job's TLB flush. One of a tebibyte takes entries of the
+/// root, not tables. Tables count against the system memory that the GPU may
+/// hold, and are ENOMEM beyond it.
+fn vm_prt_ranges_take_the_tables_that_they_need() -> TestResult {
     const BASE: u64 = 0x1_0000_0000;
     let page = GPU_PAGE_SIZE;
     let gem = crate::amdgpu_gem::GemState::new();
@@ -609,9 +732,9 @@ fn vm_prt_ranges_span_tables_and_stay_within_the_limit() -> TestResult {
         vm.leaf_entry(BASE + index * page)
             .is_some_and(|pte| pte & (PTE_PRT | PTE_VALID) == PTE_PRT)
     };
-    // Pages 0..1200 lie in three leaf tables.
+    // Pages 0..1200: two huge pages and part of a leaf table.
     if prt(uapi::AMDGPU_VA_OP_MAP, BASE, 1200 * page) != Ok(0) || !(0..1200).all(sparse) {
-        return TestResult::Fail("a PRT range over three tables");
+        return TestResult::Fail("a PRT range over three directory entries");
     }
     let sequence = vm.tlb_seq();
     if prt(uapi::AMDGPU_VA_OP_CLEAR, BASE + 100 * page, 1000 * page) != Ok(0)
@@ -622,28 +745,31 @@ fn vm_prt_ranges_span_tables_and_stay_within_the_limit() -> TestResult {
     if vm.tlb_seq() == sequence {
         return TestResult::Fail("clearing a PRT range needs a TLB flush");
     }
-    // The middle table went with its last entry.
+    // The middle huge page went; the cut ones have tables now.
     if vm.table_count() != 5 {
-        return TestResult::Fail("an emptied leaf table stayed");
+        return TestResult::Fail("the tables of a cut range");
     }
-    // As many leaf tables as a space holds leave no room for the directories.
-    let too_many = MAX_TABLES * 512 * page;
-    for (operation, va) in [
-        (uapi::AMDGPU_VA_OP_REPLACE, BASE),
-        (uapi::AMDGPU_VA_OP_MAP, 0x100_0000_0000),
-    ] {
-        if prt(operation, va, too_many) != Err(FsError::OutOfMemory)
-            || vm.mapping_count() != 2
-            || vm.table_count() != 5
-            || !sparse(0)
-            || !sparse(1199)
-        {
-            return TestResult::Fail("a range past the table limit is ENOMEM and changes nothing");
-        }
+    const FAR: u64 = 0x100_0000_0000;
+    if prt(uapi::AMDGPU_VA_OP_MAP, FAR, FAR + page) != Ok(0)
+        || vm.table_count() != 8
+        || [FAR, 2 * FAR - page, 2 * FAR].iter().any(|&va| {
+            vm.leaf_entry(va)
+                .is_none_or(|entry| entry & (PTE_PRT | PTE_VALID) != PTE_PRT)
+        })
+    {
+        return TestResult::Fail("a tebibyte of PRT needs more than the tables of its last page");
+    }
+    if prt(uapi::AMDGPU_VA_OP_CLEAR, FAR, FAR + page) != Ok(0) || vm.table_count() != 5 {
+        return TestResult::Fail("the cleared range kept a table");
+    }
+    if crate::amdgpu_gem::charge_table(crate::amdgpu_gem::gtt_limit() + 1)
+        != Err(FsError::OutOfMemory)
+    {
+        return TestResult::Fail("page tables have no bound");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu-vm/ranges",
-    vm_prt_ranges_span_tables_and_stay_within_the_limit
+    vm_prt_ranges_take_the_tables_that_they_need
 );

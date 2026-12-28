@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Shared netdev publication for the PCIe NIC families (issues #784 /
 //! #791 — peripherals audit gaps G-1 / G-8).
@@ -186,7 +187,21 @@ pub fn publish_netdev_with_context(
     send: SendCtxFn,
     initial: LinkSample,
 ) -> alloc::string::String {
-    let name = narf_net::iface::register_with_context("eth%d", mac, cookie, send);
+    publish_named_netdev("eth%d", mac, cookie, send, initial)
+}
+
+/// [`publish_netdev_with_context`] under `name`: one that the probe reserved
+/// (`narf_net::iface::reserve_ethernet_name`), so that a device whose
+/// bring-up goes on after its probe is numbered in probe order, as Linux's
+/// `register_netdev` at the end of each probe does.
+pub fn publish_named_netdev(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+    initial: LinkSample,
+) -> alloc::string::String {
+    let name = narf_net::iface::register_with_context(name, mac, cookie, send);
     publish_link(&name, initial);
     name
 }
@@ -381,7 +396,7 @@ pub fn dispatch_rx(
 /// Capture the DMA packet before a native XDP program rewrites it.
 pub fn mirror_rx(frame: &Frame, mirror_attached: bool, mirror: impl FnOnce(Frame)) {
     if mirror_attached {
-        if let Ok(dma_buf) = narf_io::alloc_coherent(frame.len() as usize, DomainId::DRIVER_0) {
+        if let Ok(dma_buf) = narf_io::alloc_staging(frame.len() as usize, DomainId::DRIVER_0) {
             let mut copy = Frame::with_offset_on_queue(dma_buf, 0, frame.len(), frame.queue());
             copy.payload_mut().copy_from_slice(frame.payload());
             copy.set_rx_meta(frame.rx_meta());

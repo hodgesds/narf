@@ -26,7 +26,7 @@ use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
+use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 #[path = "amdgpu_navi48_thermal.rs"]
 pub mod thermal;
@@ -195,7 +195,7 @@ impl Seed {
     }
 }
 
-static SNAPSHOT: IrqSafeSpinLock<Option<Snapshot>> = IrqSafeSpinLock::new(None);
+static SNAPSHOT: SharedRegistryLock<Option<Snapshot>> = SharedRegistryLock::new(None);
 
 pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
@@ -224,7 +224,7 @@ pub(crate) fn applied_power_cap(watts: u32) {
 
 /// Serializes queued level and `pp_dpm_*` writes without holding an
 /// IRQ-safe lock.
-static LEVEL_CONTROL: Mutex<()> = Mutex::new(());
+static LEVEL_CONTROL: SharedMutex<()> = SharedMutex::new(());
 /// The accepted level and `pp_dpm_*` writes, applied in acceptance order.
 static CONTROLS: crate::amdgpu_dpm_level::ControlQueue<Request> =
     crate::amdgpu_dpm_level::ControlQueue::new();
@@ -250,6 +250,9 @@ enum Request {
         knobs: Vec<crate::amdgpu_dpm_level::BootKnob<'static>>,
         generation: u64,
     },
+    /// A `power1_cap` write, in watts. Not fenced to a generation: the
+    /// limit is the board's, whichever owner takes it.
+    PowerCap { watts: u32 },
 }
 
 /// Linux performance-level spellings this owner implements
@@ -285,7 +288,13 @@ pub(crate) fn publish_level(level: ForcedLevel) {
 /// Accept a write and spawn the task that applies the oldest one.
 fn submit(request: Request) {
     CONTROLS.push(request);
-    narf_scheduler::spawn(CONTROLS.run_next(&LEVEL_CONTROL, apply));
+    // DRIVER_2 (graphics): SMU level applies on this GPU, scalar
+    // snapshot updates, no escaping alloc. The thermal-alert spawn
+    // above stays unscoped: it can order protection shutdown.
+    narf_scheduler::spawn_in_domain(
+        CONTROLS.run_next(&LEVEL_CONTROL, apply),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 /// Apply one accepted write; caller holds [`LEVEL_CONTROL`].
 async fn apply(request: Request) {
@@ -319,6 +328,14 @@ async fn apply(request: Request) {
             }
         }
         Request::BootKnobs { knobs, generation } => apply_boot_knobs(&knobs, generation).await,
+        Request::PowerCap { watts } => {
+            if let Err(e) = crate::amdgpu_navi48_platform::set_power_cap(watts).await {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi48 power1_cap {watts} W refused: {e:?}"
+                );
+            }
+        }
     }
 }
 /// The `pp_dpm_*` write: `smu_force_smuclk_levels`' `manual` check, then
@@ -474,16 +491,10 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     let watts = power_cap_request(snapshot().and_then(|s| s.limits), bytes)?;
     // sysfs stores run in a syscall; the SMU exchange needs the async
     // platform owner, so apply on the executor. power1_cap reads the
-    // accepted limit (`smu->current_power_limit`) once PMFW took it.
-    narf_scheduler::spawn(async move {
-        if let Err(e) = crate::amdgpu_navi48_platform::set_power_cap(watts).await {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: navi48 power1_cap {watts} W refused: {e:?}"
-            );
-        }
-    });
+    // accepted limit (`smu->current_power_limit`) once PMFW took it. In
+    // the queue of the other controls: the last of two writes wins, as
+    // with Linux's `adev->pm.mutex`, whichever CPU runs which task.
+    submit(Request::PowerCap { watts });
     Ok(())
 }
 

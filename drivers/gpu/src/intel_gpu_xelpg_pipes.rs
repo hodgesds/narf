@@ -270,8 +270,8 @@ pub(crate) struct Layout {
 }
 
 /// One integrated display per system, as the PSR watermark provider.
-static LAYOUT: narf_lib::sync::IrqSafeSpinLock<Option<Layout>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static LAYOUT: narf_lib::sync::SharedRegistryLock<Option<Layout>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// The layout the Pipe B–D owner last programmed (see [`Layout`]).
 pub(crate) fn published_layout() -> Option<Layout> {

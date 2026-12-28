@@ -598,10 +598,15 @@ pub(crate) fn route_fences(
     // sdma_v5_2_process_trap_irq): the router follows that vector.
     match ih.delivery() {
         Delivery::Msi { vector } | Delivery::MsiX { vector } => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, router);
+            // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                router,
+                narf_lib::id::DomainId::DRIVER_2,
+            );
         }
         Delivery::Pending | Delivery::Polling => {
-            narf_scheduler::spawn(router);
+            narf_scheduler::spawn_in_domain(router, narf_lib::id::DomainId::DRIVER_2);
         }
     }
     Ok(())
@@ -2228,6 +2233,7 @@ impl ColdBoot {
     pub(crate) unsafe fn submit_vram(
         &mut self,
         ops: &[crate::amdgpu_navi22_submit::KernelOp],
+        gart_flush: Option<(u64, u64)>,
     ) -> Result<u32, Error> {
         if !self.queues_verified() {
             return Err(Error::Busy);
@@ -2238,7 +2244,7 @@ impl ColdBoot {
             .as_mut()
             .ok_or(Error::Invalid)?
             .sdma
-            .submit_kernel(ops)
+            .submit_kernel(ops, gart_flush)
             .map_err(Error::Queues)
     }
     /// A VRAM heap for clients, as Navi48's `publish_client_vram`: all of

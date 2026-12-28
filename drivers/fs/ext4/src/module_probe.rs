@@ -200,38 +200,16 @@ fn read_block(vol: &Vol, phys: u64, buf: &mut [u8; 4096]) -> Result<(), i32> {
     if phys >= vol.blocks_count || vol.lba_size == 0 {
         return Err(EIO);
     }
+    // `mount_c` took no volume whose blocks are below the disk's.
     let bs = vol.block_size;
-    if bs >= vol.lba_size {
-        let count = (bs / vol.lba_size) as u32;
-        let lba = phys * bs / vol.lba_size;
-        // SAFETY: `buf` writable for `bs <= 4096` bytes.
-        let rc = unsafe { narf_fs_blk_read(vol.blk, lba, count, buf.as_mut_ptr(), bs as usize) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(rc)
-        }
-    } else {
-        // 1/2 KiB filesystem blocks on a 4 KiB-LBA device: read
-        // the covering LBA and slice the block out of it.
-        let mut sector = [0u8; 4096];
-        let byte = phys * bs;
-        // SAFETY: `sector` writable for 4096 bytes.
-        let rc = unsafe {
-            narf_fs_blk_read(
-                vol.blk,
-                byte / vol.lba_size,
-                1,
-                sector.as_mut_ptr(),
-                vol.lba_size as usize,
-            )
-        };
-        if rc != 0 {
-            return Err(rc);
-        }
-        let off = (byte % vol.lba_size) as usize;
-        buf[..bs as usize].copy_from_slice(&sector[off..off + bs as usize]);
+    let count = (bs / vol.lba_size) as u32;
+    let lba = phys * bs / vol.lba_size;
+    // SAFETY: `buf` writable for `bs <= 4096` bytes.
+    let rc = unsafe { narf_fs_blk_read(vol.blk, lba, count, buf.as_mut_ptr(), bs as usize) };
+    if rc == 0 {
         Ok(())
+    } else {
+        Err(rc)
     }
 }
 
@@ -523,6 +501,11 @@ extern "C" fn mount_c(
                 sb.check_ro_geometry(MAX_BLOCK_SIZE)
                     .map(|()| (sb, lba_size))
                     .map_err(|()| EINVAL)
+            })
+            // `ext4_load_super`: "bad block size".
+            .and_then(|found| match found {
+                (sb, lba_size) if sb.block_size() >= lba_size => Ok((sb, lba_size)),
+                _ => Err(EINVAL),
             })
     });
     let (sb, lba_size) = match parsed {

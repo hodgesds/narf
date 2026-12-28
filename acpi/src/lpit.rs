@@ -26,7 +26,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// `ACPI_ADR_SPACE_SYSTEM_MEMORY`.
 pub const ACPI_ADR_SPACE_SYSTEM_MEMORY: u8 = 0;
@@ -167,7 +167,7 @@ struct State {
     mem_virt: u64,
 }
 
-static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
+static STATE: SharedRegistryLock<State> = SharedRegistryLock::new(State {
     counters: LpitCounters {
         mem: None,
         ffh: None,

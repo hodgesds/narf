@@ -2740,6 +2740,74 @@ fn forward_tracked_fragments() -> TestResult {
     TestResult::Pass
 }
 
+// An ICMP error of the router about a masqueraded flow is of that flow
+// (`nf_ct_attach`), so it quotes the packet as the one who sent it knows it. The
+// sender is not told of a way that leads past the translation.
+fn smoke_ipv4_forward_errors_are_translated() -> TestResult {
+    let result = forward_errors_are_translated();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    crate::netfilter::__reset_all_for_test();
+    result
+}
+kernel_test_in!("net/e2e", smoke_ipv4_forward_errors_are_translated);
+
+fn forward_errors_are_translated() -> TestResult {
+    use crate::netfilter::conntrack::CtState;
+    use crate::netfilter::filter::{init_all_default_hooks, nf_table_add};
+    use crate::netfilter::nat::nat_masquerade_add;
+    use crate::netfilter::rules::Match;
+    use crate::netfilter::Verdict;
+    // Where an error has the addresses and the ports of the packet it quotes.
+    const QUOTED: usize = IPV4_HDR_LEN + 8;
+    const FROM: usize = QUOTED + 12;
+    const TO: usize = QUOTED + 16;
+    const TO_PORT: usize = QUOTED + IPV4_HDR_LEN + 2;
+
+    full_reset(RT_IFACE, RT_LOCAL_IP, RT_GW);
+    make_router();
+    init_all_default_hooks();
+    let invalid = Match {
+        ct_state: Some(CtState::Invalid),
+        ..Match::any()
+    };
+    nf_table_add("e2e", "output", invalid, Verdict::Drop);
+    nat_masquerade_add(RT_IFACE, FWD_SRC_IP, 32, RT_LOCAL_IP);
+    narf_lib::sysctl::ipv4::set_all_forwarding(true);
+
+    // About the first packet of a flow, before it is translated.
+    inject_forwardable(RT_FOREIGN_IP, 1);
+    let out = captured_ipv4();
+    if out.len() != 1 || out[0][16..20] != FWD_SRC_IP || out[0][FROM..FROM + 4] != FWD_SRC_IP {
+        return TestResult::Fail("the sender was not told of its packet");
+    }
+
+    inject_forwardable(RT_FOREIGN_IP, 64);
+    let out = captured_ipv4();
+    if out.len() != 1 || out[0][9] != IP_PROTO_UDP || out[0][12..16] != RT_LOCAL_IP {
+        return TestResult::Fail("not the masqueraded packet alone left");
+    }
+    let port = u16::from_be_bytes([out[0][20], out[0][21]]);
+
+    // About an answer in it.
+    let mut answer = build_udp_frame(RT_FOREIGN_IP, RT_LOCAL_IP, 17801, port, b"answer");
+    answer[ETH_HDR_LEN + 8] = 1;
+    set_ipv4_checksum(&mut answer[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
+    crate::tcp_stack::rx_handler(RT_IFACE, &mut answer);
+    let out = captured_ipv4();
+    if out.len() != 1 || out[0][9] != IP_PROTO_ICMP || out[0][16..20] != RT_FOREIGN_IP {
+        return TestResult::Fail("the peer was not told of its answer");
+    }
+    let error = &out[0];
+    if error[12..16] != RT_LOCAL_IP
+        || error[TO..TO + 4] != RT_LOCAL_IP
+        || error[TO_PORT..TO_PORT + 2] != port.to_be_bytes()
+        || ip_checksum(&error[IPV4_HDR_LEN..]) != 0
+    {
+        return TestResult::Fail("the peer's packet is not quoted as it was sent");
+    }
+    TestResult::Pass
+}
+
 // DF set → not split; the sender is told, and told the MTU.
 fn smoke_ipv4_forward_df_set_reports_frag_needed() -> TestResult {
     full_reset(RT_IFACE, RT_LOCAL_IP, RT_GW);
@@ -3988,6 +4056,19 @@ fn smoke_tcp_bound_device_matches_only_its_own_arrivals() -> TestResult {
             payload: &[],
         })
     };
+    // `tcp_v4_err` looks by the arrival device too: an unreachable that
+    // arrives on A is not about this connection.
+    let mut unreachable = alloc::vec![0u8; 8 + IPV4_HDR_LEN + 8];
+    unreachable[..2].copy_from_slice(&[3, 1]);
+    unreachable[8] = 0x45;
+    unreachable[17] = IP_PROTO_TCP;
+    unreachable[20..24].copy_from_slice(&A_IP);
+    unreachable[24..28].copy_from_slice(&REMOTE);
+    unreachable[28..30].copy_from_slice(&port.to_be_bytes());
+    unreachable[30..32].copy_from_slice(&443u16.to_be_bytes());
+    unreachable[32..36].copy_from_slice(&iss.to_be_bytes());
+    let a_index = iface::ifindex_of(A).unwrap_or(0);
+    crate::icmp_sock::deliver_error_in(0, a_index, A_GW, 3, 1, &unreachable);
     // The answer to A's address comes back on A.
     crate::tcp_stack::rx_handler(A, &mut syn_ack(A_MAC));
     let after_a = lookup_tcb(id).map(|t| t.lock().state);
@@ -4001,7 +4082,7 @@ fn smoke_tcp_bound_device_matches_only_its_own_arrivals() -> TestResult {
     let after_b = lookup_tcb(id).map(|t| t.lock().state);
     let _ = close(id);
     if after_a != Some(TcpState::SynSent) {
-        return TestResult::Fail("a SYN-ACK arriving on A completed a connection bound to B");
+        return TestResult::Fail("a connection bound to B took a segment or an error from A");
     }
     if !rst {
         return TestResult::Fail("the SYN-ACK that found no socket on A was not reset");

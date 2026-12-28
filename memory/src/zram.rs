@@ -28,6 +28,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::compress::{lz4_decode_split, lz4_encode};
 use crate::zpool::{ZPAGE_COMPRESSED_MAX, ZPAGE_SIZE};
@@ -88,7 +89,7 @@ fn block_size(len: usize) -> u64 {
 pub const SLOTS_PER_GROUP: usize = ZPAGE_SIZE / core::mem::size_of::<Slot>();
 
 /// The entries of [`SLOTS_PER_GROUP`] pages; empty until one is written.
-type Group = IrqSafeSpinLock<Vec<Slot>>;
+type Group = IrqSafeSpinLock<TcbVec<Slot>>;
 
 /// Room for the output of one compression (Linux `struct zcomp_strm`).
 type Stream = Box<[u8]>;
@@ -127,10 +128,10 @@ struct Counters {
 
 /// See the module documentation.
 pub struct ZramStore {
-    groups: Vec<Group>,
+    groups: TcbVec<Group>,
     pages: u64,
     /// Idle streams; at most `max_streams` are kept.
-    streams: IrqSafeSpinLock<Vec<Stream>>,
+    streams: IrqSafeSpinLock<TcbVec<Stream>>,
     max_streams: usize,
     counters: Counters,
 }
@@ -174,15 +175,14 @@ impl ZramStore {
     pub fn new(pages: u64, streams: usize) -> Result<Self, ZramError> {
         let count = usize::try_from(pages.div_ceil(SLOTS_PER_GROUP as u64))
             .map_err(|_| ZramError::NoMemory)?;
-        let mut groups = Vec::new();
-        groups
-            .try_reserve_exact(count)
-            .map_err(|_| ZramError::NoMemory)?;
-        groups.resize_with(count, || IrqSafeSpinLock::new(Vec::new()));
+        let mut groups = TcbVec::new();
+        groups.reserve(count);
+        for _ in 0..count {
+            groups.push(IrqSafeSpinLock::new(TcbVec::new()));
+        }
         let max_streams = streams.max(1);
-        let mut idle = Vec::new();
-        idle.try_reserve_exact(max_streams)
-            .map_err(|_| ZramError::NoMemory)?;
+        let mut idle = TcbVec::new();
+        idle.reserve(max_streams);
         for _ in 0..max_streams {
             idle.push(new_stream().ok_or(ZramError::NoMemory)?);
         }
@@ -322,7 +322,7 @@ impl ZramStore {
     fn exchange(&self, group: &Group, index: usize, slot: Slot) -> Result<(), ZramError> {
         let c = &self.counters;
         // A new group is allocated before the lock is taken.
-        let mut fresh = Vec::new();
+        let mut fresh = TcbVec::new();
         if group.lock().is_empty() {
             fresh
                 .try_reserve_exact(SLOTS_PER_GROUP)

@@ -10,6 +10,7 @@ use crate::intel_gpu_aux::{AUX_CTL_DONE, AUX_CTL_MSGSIZE_SHIFT, AUX_CTL_SEND_BUS
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 const CTL: u64 = 0x64010;
 const DATA: u64 = 0x64014;
@@ -37,14 +38,14 @@ struct Hardware {
 }
 /// The fixture's display-power hold: counted while alive.
 #[derive(Debug)]
-struct Hold(Arc<IrqSafeSpinLock<Hardware>>);
+struct Hold(Arc<SharedRegistryLock<Hardware>>);
 impl Drop for Hold {
     fn drop(&mut self) {
         self.0.lock().held -= 1;
     }
 }
 #[derive(Clone, Debug)]
-struct Panel(Arc<IrqSafeSpinLock<Hardware>>);
+struct Panel(Arc<SharedRegistryLock<Hardware>>);
 impl Panel {
     fn new(wide: bool, bits: u8) -> Self {
         let mut dpcd = [0; 0x800];
@@ -54,7 +55,7 @@ impl Panel {
         dpcd[0x722] = if wide { 1 } else { 77 };
         dpcd[0x723] = if wide { 0x23 } else { 0x5a };
         dpcd[0x724..0x727].copy_from_slice(&[bits, bits, bits]);
-        Self(Arc::new(IrqSafeSpinLock::new(Hardware {
+        Self(Arc::new(SharedRegistryLock::new(Hardware {
             regs: [
                 (0x70008, 3 << 30),
                 (0x60400, 0x8a000006),
@@ -775,4 +776,53 @@ fn smoke_intel_aux_backlight_every_register_access_holds_display_power() -> Test
 kernel_test_in!(
     "drivers/gpu/intel_gpu_aux",
     smoke_intel_aux_backlight_every_register_access_holds_display_power
+);
+
+static WORKER_HOLDS: AtomicBool = AtomicBool::new(false);
+
+/// The panel power-off right after a brightness change: the worker is in its
+/// DPCD conversation on another CPU, and the power step waits for it instead
+/// of failing the suspend.
+fn smoke_intel_aux_backlight_power_step_waits_for_the_worker() -> TestResult {
+    if narf_lib::smp::cpu_count() <= 1 {
+        return TestResult::Skip("needs a second online CPU");
+    }
+    let _registry = Registry::save();
+    let panel = Panel::new(false, 8);
+    let owner = owner(&panel);
+    if owner.register() != Ownership::Owner {
+        return TestResult::Fail("the fixture panel must be elected");
+    }
+    WORKER_HOLDS.store(false, Ordering::Release);
+    let worker = owner.clone();
+    narf_scheduler::spawn_stackful_pinned(
+        async move {
+            let state = worker.state.lock().await;
+            WORKER_HOLDS.store(true, Ordering::Release);
+            let end = narf_time::Deadline::after_ms(5);
+            while !end.expired() {
+                core::hint::spin_loop();
+            }
+            drop(state);
+        },
+        1,
+    );
+    if !narf_scheduler::responsive_spin_until(
+        || WORKER_HOLDS.load(Ordering::Acquire),
+        narf_time::Deadline::after_ms(2000),
+    ) {
+        return TestResult::Skip("the second CPU did not run the worker");
+    }
+    if owner.suspend().is_err() {
+        return TestResult::Fail("the power step must wait for the worker's conversation");
+    }
+    let parked = owner.state.try_lock().is_some_and(|state| state.parked);
+    if !parked {
+        return TestResult::Fail("the backlight must be parked");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_aux",
+    smoke_intel_aux_backlight_power_step_waits_for_the_worker
 );

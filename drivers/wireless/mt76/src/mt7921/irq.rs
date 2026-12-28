@@ -207,7 +207,7 @@ impl Binding {
         .ok()?
         .ok()?;
         let vector = narf_interrupts::vector::alloc().ok()?;
-        narf_interrupts::install_handler_named(vector, HANDLER, 0, handler);
+        narf_interrupts::install_handler_named_domain(vector, HANDLER, 0, handler, 9);
         narf_interrupts::enable_irq(vector);
         let programmed = crate::platform::bus::invoke(authority, || {
             // SAFETY: the claimed transport exclusively owns this function's

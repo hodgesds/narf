@@ -66,10 +66,11 @@ unsafe fn read_cr4() -> u64 {
 
 #[inline]
 unsafe fn write_cr4(v: u64) {
-    // SAFETY: caller-asserted CPL=0.
-    unsafe {
-        core::arch::asm!("mov cr4, {}", in(reg) v, options(nomem, nostack));
-    }
+    // Route through cr::write_cr4 so the per-CPU CR4 cache the entry
+    // assembly tests for CR4.PKS/PCIDE stays in step with the register;
+    // a private `mov cr4` here would leave the cache stale.
+    // SAFETY: caller-asserted CPL=0, as before.
+    unsafe { crate::x86_64::cr::write_cr4(v) }
 }
 
 /// Enable user-mode LAM with 48-bit canonical form.

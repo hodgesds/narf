@@ -354,6 +354,8 @@ pub struct MtdFile {
 impl Drop for MtdFile {
     /// `mtdchar_close()`: only a descriptor opened for writing syncs.
     fn drop(&mut self) {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         if self.writable {
             self.mtd.sync();
         }
@@ -892,27 +894,45 @@ fn rdev(minor: u32) -> u64 {
 
 impl FileOps for MtdFile {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { read_at(&self.mtd, self.mode(), offset, buf) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { read_at(&self.mtd, self.mode(), offset, buf) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { write_at(&self.mtd, self.mode(), offset, buf) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async move { write_at(&self.mtd, self.mode(), offset, buf) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Some(llseek(self.mtd.size(), offset, whence, pos))
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         node_stat()
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         rdev(self.minor)
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         narf_filesystem::devfs::char_device_inode(rdev(self.minor))
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
     }
 
     fn ioctl_user<'a>(

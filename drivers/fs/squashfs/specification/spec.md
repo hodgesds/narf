@@ -13,7 +13,8 @@ are out of scope because SquashFS is an offline-authored read-only format.
 
 ## 2. Assumptions
 
-- The backing `BlockDevice` has a power-of-two 512..=4096-byte logical block.
+- The backing `BlockDevice` has a power-of-two 512..=4096-byte logical block;
+  a named mount of one with larger blocks is `EINVAL`.
 - SquashFS is version 4.0 and little-endian.
 - Paths exposed to NARF are valid UTF-8; an image containing a non-UTF-8
   directory name is damaged where that name is.

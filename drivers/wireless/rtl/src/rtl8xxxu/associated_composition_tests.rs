@@ -300,8 +300,10 @@ impl AssociatedFixture {
                 dfs_cac_ms: 0,
             }],
         }));
-        let source = Cap::bootstrap();
-        let ht_source = Cap::bootstrap();
+        let source =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+        let ht_source =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let calibration = calibration(factory);
         let power = calibration
             .permission(&domain.lock(), 1)
@@ -359,7 +361,8 @@ impl AssociatedFixture {
             drive(receiver.install_ht(grant))?.map_err(|_| "EU associated actual HT program")?;
         }
         let wide_source = if let Some(geometry) = wide {
-            let cap = Cap::bootstrap();
+            let cap = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let selected = proof
                 .for_channel(geometry.primary())
                 .map_err(|_| "EU wide target N8PC")?;

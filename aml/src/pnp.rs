@@ -133,7 +133,8 @@ pub fn acpi_devices(id: &str) -> Vec<AcpiDevice> {
         if !device_present(&path) {
             continue;
         }
-        let items = crate::prt_crs::evaluate_crs_for(&path).unwrap_or_default();
+        let items =
+            crate::prt_crs::evaluate_crs_for(&path).unwrap_or_else(|_| crate::shared::shared_vec());
         out.push(AcpiDevice {
             path,
             mmio_base: mmio_base_of(&items),

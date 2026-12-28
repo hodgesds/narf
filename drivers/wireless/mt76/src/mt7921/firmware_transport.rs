@@ -326,8 +326,10 @@ fn retire_transport(mut transport: Transport) {
 /// Work in flight or a caller holding the owner keeps the transport; it is
 /// retired by a reaper as soon as it is returned, never republished.
 pub(super) fn retire_for_removal(generation: u64) -> bool {
-    let busy = KEY_WORK.try_lock().is_none_or(|work| work.is_some());
-    if !busy {
+    // The work slot stays locked while the owner is looked at. Provisioning
+    // may run on another CPU and moves the transport from one to the other;
+    // between two separate looks it would be in neither, and pass for gone.
+    if let Some(_idle) = KEY_WORK.try_lock().filter(|work| work.is_none()) {
         if let Some(mut owner) = BOOT_OWNER.try_lock() {
             match owner.take() {
                 None => return true,
@@ -440,7 +442,7 @@ async fn provision_radio_inner() -> Result<RadioInfo, Error> {
         }
     }
     finish_boot_keys().await?;
-    let (info, profile) = {
+    let (info, profile, generation) = {
         let Some(owner) = BOOT_OWNER.try_lock() else {
             return Err(Error::Busy);
         };
@@ -453,6 +455,7 @@ async fn provision_radio_inner() -> Result<RadioInfo, Error> {
         (
             info,
             owner.as_ref().and_then(|owner| owner.p2p_profile().ok()),
+            owner.as_ref().map(Transport::generation),
         )
     };
     #[cfg(feature = "builtin")]
@@ -463,6 +466,16 @@ async fn provision_radio_inner() -> Result<RadioInfo, Error> {
     {
         let _ = profile;
         crate::iface_module::register(info).map_err(|_| Error::Authority)?;
+    }
+    // A removal on another CPU ends the generation first and then withdraws
+    // the interface. If it did both before the registration above, nobody
+    // else takes this interface down again.
+    if generation != Some(super::pci::generation()) {
+        #[cfg(feature = "builtin")]
+        crate::iface::remove_scan_iface();
+        #[cfg(feature = "module")]
+        crate::iface_module::withdraw();
+        return Err(Error::DeviceGone);
     }
     Ok(info)
 }
@@ -1923,7 +1936,7 @@ struct CapturedData {
     port_open: bool,
 }
 
-trait Backend {
+trait Backend: Send {
     /// Per-interface radio selected by a validated MT7925 JOIN grant.
     fn vif_bands(&mut self) -> &mut [u8; 4];
     fn beacon_monitor(&mut self) -> &mut beacon::Monitor;

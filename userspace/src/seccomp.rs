@@ -288,11 +288,10 @@ impl Drop for SeccompFilter {
             listener.filter_unused();
         }
         let mut next = self.prev.take();
-        while let Some(f) = next {
-            match Arc::try_unwrap(f) {
-                Ok(mut owned) => next = owned.prev.take(),
-                Err(_) => break,
-            }
+        // `into_inner` hands the filter to exactly one of the tasks that let
+        // go of it at once, so nobody drops one that still has its parent.
+        while let Some(mut owned) = next.and_then(Arc::into_inner) {
+            next = owned.prev.take();
         }
     }
 }
@@ -1132,10 +1131,17 @@ impl FileOps for UserNotifFile {
         self.0.state.lock().poll_mask()
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.0.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.0.readiness);
+        true
     }
 
+    /// Explicit FRAME declaration: seccomp notification state is shared FRAME core (task/signal path). Retained
+    /// allocations are shared-heap and FRAME-reachable from
+    /// every scope; see `ioctl_domain` module docs.
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::FRAME
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -2562,9 +2568,8 @@ mod tests {
             Some(listener.clone()),
         ));
         let above = SeccompFilter::new(ret_allow, Some(filter), false, None);
-        let polls = |want: u32| {
-            file.poll_readiness() == want && file.readiness().map(|r| r.mask()) == Some(want)
-        };
+        let polls =
+            |want: u32| file.poll_readiness() == want && file.readiness_mask() == Some(want);
         if !polls(0) || listener.receive(0).err() != Some(FsError::WouldBlock) {
             return TestResult::Fail("a new listener has something");
         }

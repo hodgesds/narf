@@ -281,7 +281,7 @@ kernel_test_in!(
 );
 
 /// Records the `DMUB_CMD__VBIOS` commands a table call sends.
-struct Dmcub(narf_lib::sync::IrqSafeSpinLock<Vec<(VbiosCommand, Vec<u8>)>>);
+struct Dmcub(narf_lib::sync::SharedRegistryLock<Vec<(VbiosCommand, Vec<u8>)>>);
 impl VbiosDmub for Dmcub {
     fn execute_vbios(
         &self,
@@ -304,7 +304,7 @@ fn navi22_bios_tables_go_to_dmub_when_running() -> TestResult {
     // Rev 6 SetPixelClock, no DIGxEncoderControl, an out-of-window table 76:
     // all refused by the ATOM path, all fine for DMCUB.
     let image = image(6);
-    let dmcub = Dmcub(narf_lib::sync::IrqSafeSpinLock::new(Vec::new()));
+    let dmcub = Dmcub(narf_lib::sync::SharedRegistryLock::new(Vec::new()));
     let tables = Tables::new(&image).unwrap().with_dmub(Some(&dmcub));
     let bus = bus();
     let clock = PixelClock {
@@ -371,7 +371,7 @@ fn rx6750xt_missing_display_tables_use_dmub_v17_fallback() -> TestResult {
     for id in [4, 12, 76] {
         image[CMD_DIR + 4 + id * 2..CMD_DIR + 6 + id * 2].fill(0);
     }
-    let dmcub = Dmcub(narf_lib::sync::IrqSafeSpinLock::new(Vec::new()));
+    let dmcub = Dmcub(narf_lib::sync::SharedRegistryLock::new(Vec::new()));
     let tables = Tables::new(&image).unwrap().with_dmub(Some(&dmcub));
     let bus = bus();
     let clock = PixelClock {

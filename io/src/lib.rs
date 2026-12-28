@@ -20,6 +20,7 @@ pub mod amd_vi;
 mod amd_vi_tests;
 pub mod coherent_pool;
 mod coherent_pool_tests;
+mod creator;
 pub mod dma_device_scope;
 pub mod dma_streaming;
 pub mod iommu;
@@ -46,7 +47,6 @@ mod tests;
 use core::fmt;
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 pub use coherent_pool::{
     alloc_coherent_for, alloc_coherent_for_unzeroed, dma_alloc_coherent,
     dma_alloc_coherent_unzeroed, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
@@ -55,8 +55,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_capabilities::{Cap, CapError, CapKind, CapOp, CapType};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbBox, TcbVec};
 use narf_memory::{
-    alloc_pages_below, alloc_pages_on, free_pages, FrameAllocError, PhysAddr, PhysFrame, PAGE_SIZE,
+    alloc_pages_below_on, alloc_pages_on, current_cpu_node, free_pages, FrameAllocError, PhysAddr,
+    PhysFrame, PAGE_SIZE,
 };
 
 // ── Operations ──────────────────────────────────────────────────────
@@ -71,6 +73,16 @@ impl<R: narf_capabilities::Rights> CapOp<DmaBuffer, R> for GetPhysAddr {
         resolve(cap.slot().index)
             .map(|b| b.phys_addr())
             .ok_or(CapError::Revoked)
+    }
+}
+
+/// Resolve and pin the CPU backing inside a current capability invocation.
+#[derive(Debug)]
+pub struct GetBuffer;
+impl<R: narf_capabilities::Rights> CapOp<DmaBuffer, R> for GetBuffer {
+    type Output = Arc<DmaBuffer>;
+    fn execute(self, cap: &Cap<DmaBuffer, R>) -> Result<Self::Output, CapError> {
+        resolve(cap.slot().index).ok_or(CapError::Revoked)
     }
 }
 
@@ -95,7 +107,57 @@ impl<R: narf_capabilities::Rights> CapOp<DmaBuffer, R> for GetPhysAddr {
 // the cap that authorised it (the device's queue still holds the
 // completion in flight).
 
-static REGISTRY: IrqSafeSpinLock<Vec<Option<Registered>>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<TcbVec<Option<Registered>>> = IrqSafeSpinLock::new(TcbVec::new());
+
+/// Grow the registry to at least `len` slots with the storage
+/// allocated outside the registry lock (the tip pre-reserved
+/// shape, on arena storage): the locked section only moves
+/// elements into the spare and fills the new slots. Bounded
+/// retries; on arena exhaustion the fill takes the ordinary
+/// allocating path rather than spinning.
+fn registry_ensure_len(len: usize) {
+    for _ in 0..4 {
+        let (current, capacity) = {
+            let r = REGISTRY.lock();
+            (r.len(), r.capacity())
+        };
+        if current >= len {
+            return;
+        }
+        if capacity >= len {
+            REGISTRY.lock().resize(len, None);
+            return;
+        }
+        let mut spare = TcbVec::new();
+        if spare
+            .try_reserve_exact(len.max(capacity.saturating_mul(2)).max(4))
+            .is_err()
+        {
+            REGISTRY.lock().resize(len, None);
+            return;
+        }
+        let old = {
+            let mut r = REGISTRY.lock();
+            if r.len() >= len {
+                return;
+            }
+            if r.capacity() >= len {
+                r.resize(len, None);
+                return;
+            }
+            if spare.capacity() < r.len().max(len) {
+                continue;
+            }
+            spare.append(&mut r);
+            let old = core::mem::replace(&mut *r, spare);
+            r.resize(len, None);
+            old
+        };
+        drop(old);
+        return;
+    }
+    REGISTRY.lock().resize(len, None);
+}
 
 /// What a registry slot holds: the object its cap kind names.
 #[derive(Clone)]
@@ -109,19 +171,26 @@ enum Registered {
 /// `slot.index` is the registry slot, so devices can `resolve()`
 /// back to the buffer from a `BlockRequest::buffer` field.
 pub fn register_with_cap(mut buf: DmaBuffer) -> Cap<DmaBuffer, narf_capabilities::Write> {
-    // `Cap::bootstrap` registers a DmaBuffer object-table entry (a
+    // `Cap::bootstrap_with` registers a DmaBuffer object-table entry (a
     // released index under a greater generation, or a fresh one) and
     // mints the cap for it (SEC-B5, #1293: `Cap::mint` is crate-private
     // to `capabilities/`, so this is the only way to mint from outside
     // the crate); `slot.index` is the registry index.
-    let cap: Cap<DmaBuffer, narf_capabilities::Write> = Cap::bootstrap();
+    let cap: Cap<DmaBuffer, narf_capabilities::Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let index = cap.slot().index;
     buf.slot_index = Some(index);
-    let mut r = REGISTRY.lock();
-    if (index as usize) >= r.len() {
-        r.resize(index as usize + 1, None);
-    }
-    r[index as usize] = Some(Registered::Buffer(Arc::new(buf)));
+    // Arc allocation and registry storage growth happen with no
+    // registry lock held; the locked section only installs.
+    let registered = Registered::Buffer(Arc::new(buf));
+    registry_ensure_len(index as usize + 1);
+    let displaced = {
+        let mut r = REGISTRY.lock();
+        r[index as usize].replace(registered)
+    };
+    // A displaced entry (index reuse racing an unregister) drops
+    // unlocked: its buffer release can unmap and free frames.
+    drop(displaced);
     cap
 }
 
@@ -129,13 +198,16 @@ pub fn register_with_cap(mut buf: DmaBuffer) -> Cap<DmaBuffer, narf_capabilities
 /// scatter-gather sibling of [`register_with_cap`]: the cap's `slot.index`
 /// is the registry slot a block device resolves back to the list.
 pub fn register_pages_with_cap(list: sg::PageList) -> Cap<sg::PageList, narf_capabilities::Write> {
-    let cap: Cap<sg::PageList, narf_capabilities::Write> = Cap::bootstrap();
+    let cap: Cap<sg::PageList, narf_capabilities::Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let index = cap.slot().index;
-    let mut r = REGISTRY.lock();
-    if (index as usize) >= r.len() {
-        r.resize(index as usize + 1, None);
-    }
-    r[index as usize] = Some(Registered::Pages(Arc::new(list)));
+    let registered = Registered::Pages(Arc::new(list));
+    registry_ensure_len(index as usize + 1);
+    let displaced = {
+        let mut r = REGISTRY.lock();
+        r[index as usize].replace(registered)
+    };
+    drop(displaced);
     cap
 }
 
@@ -205,12 +277,14 @@ pub fn unregister_take<R: narf_capabilities::Rights>(cap: Cap<DmaBuffer, R>) -> 
 /// cleared first so that registration, which installs its object after
 /// taking the index, can never have its entry wiped by the releaser.
 pub fn unregister_by_index(index: u32) {
-    {
+    // Take the entry out under the lock, drop it after: the last
+    // Arc drop releases the buffer (IOMMU unmap + invalidation wait
+    // + frame free), none of which may run under the registry lock.
+    let removed = {
         let mut r = REGISTRY.lock();
-        if let Some(slot) = r.get_mut(index as usize) {
-            *slot = None;
-        }
-    }
+        r.get_mut(index as usize).and_then(|slot| slot.take())
+    };
+    drop(removed);
     let _ = narf_capabilities::object_table::release(index);
 }
 
@@ -237,8 +311,7 @@ pub fn resolve(index: u32) -> Option<Arc<DmaBuffer>> {
 pub fn resolve_cap<R: narf_capabilities::Rights>(
     cap: &Cap<DmaBuffer, R>,
 ) -> Option<Arc<DmaBuffer>> {
-    cap.check_live().ok()?;
-    resolve(cap.slot().index)
+    cap.invoke(GetBuffer).ok()
 }
 
 // ── Errors ──────────────────────────────────────────────────────────
@@ -327,7 +400,12 @@ pub struct DmaBuffer {
     /// (Linux `iommu_dma_alloc` → `__iommu_dma_map`). The device sees
     /// `iova`, never `phys`.
     /// Boxed so `DmaBuffer` does not grow for the common unmapped case.
-    iommu: Option<alloc::boxed::Box<(Arc<iommu::IommuDomain>, u64)>>,
+    iommu: Option<TcbBox<(Arc<iommu::IommuDomain>, u64)>>,
+    /// Requester this buffer was issued to under the backend
+    /// bring-up claim (virtio-iommu's own queues, not behind
+    /// itself): its physical address stays its DMA address in
+    /// every mode, including after the flip to `PerDomain`.
+    bringup_bdf: Option<u16>,
 }
 
 impl fmt::Debug for DmaBuffer {
@@ -394,7 +472,13 @@ impl DmaBuffer {
     pub fn dma_addr(&self) -> DmaAddr {
         match self.iommu.as_deref() {
             Some((_, iova)) => DmaAddr(*iova),
-            None => DmaAddr(self.phys.raw()),
+            None => {
+                if self.bringup_bdf.is_none() {
+                    refuse_unscoped_dma().expect("unmapped staging buffer has no device address");
+                }
+                iommu::note_dma_issued();
+                DmaAddr(self.phys.raw())
+            }
         }
     }
 
@@ -604,8 +688,13 @@ impl DmaBuffer {
         self.iommu.as_deref().map(|(d, _)| d.domain_id())
     }
 
-    /// Map this buffer into `domain` (read/write) with an IOVA at or
-    /// below `dma_mask`, making [`Self::dma_addr`] return the IOVA.
+    /// Map this buffer into `domain` with an IOVA at or below
+    /// `dma_mask`, making [`Self::dma_addr`] return the IOVA.
+    /// Read/write, as Linux `iommu_dma_alloc`: coherent buffers are
+    /// rings/descriptors the device both reads and writes, with no
+    /// direction to narrow to. Streaming payloads go through
+    /// `DmaDevice::map_sg_dir` / `map_pages_dir` instead, which
+    /// map only the direction's permissions.
     pub(crate) fn map_into(
         &mut self,
         domain: &Arc<iommu::IommuDomain>,
@@ -627,7 +716,7 @@ impl DmaBuffer {
             self.freed = true;
         }
         let iova = mapped?;
-        self.iommu = Some(alloc::boxed::Box::new((domain.clone(), iova)));
+        self.iommu = Some(TcbBox::new((domain.clone(), iova)));
         Ok(())
     }
 
@@ -641,7 +730,7 @@ impl DmaBuffer {
         }
         self.freed = true;
         if let Some(mapping) = self.iommu.take() {
-            let (domain, iova) = *mapping;
+            let (domain, iova) = mapping.into_inner();
             if domain.unmap(iova, self.len as u64).is_err() {
                 self.pool = None;
                 return;
@@ -664,7 +753,13 @@ impl Drop for DmaBuffer {
     }
 }
 
-/// Linux `enum dma_data_direction` for streaming-buffer cache maintenance.
+/// Linux `enum dma_data_direction`: streaming-buffer cache
+/// maintenance and the IOMMU permissions a streaming mapping gets
+/// (`dma_map_sg` direction → `IOMMU_READ` / `IOMMU_WRITE` in
+/// `iommu_dma_map_sg`). A one-direction transfer must not be
+/// mapped read/write: a write-only device (disk read) holding a
+/// readable mapping, or a read-only device (disk write) holding a
+/// writable one, is isolation the hardware could have enforced.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DmaDirection {
     /// `DMA_BIDIRECTIONAL`.
@@ -673,6 +768,17 @@ pub enum DmaDirection {
     ToDevice,
     /// `DMA_FROM_DEVICE`: the device only writes the buffer.
     FromDevice,
+}
+
+impl DmaDirection {
+    /// IOMMU permissions for a mapping in this direction.
+    pub const fn perms(self) -> iommu::IommuPerms {
+        match self {
+            DmaDirection::Bidirectional => iommu::IommuPerms::READ_WRITE,
+            DmaDirection::ToDevice => iommu::IommuPerms::READ,
+            DmaDirection::FromDevice => iommu::IommuPerms::WRITE,
+        }
+    }
 }
 
 /// Smallest data-cache line in bytes (aarch64 `CTR_EL0.DminLine`, Linux
@@ -795,7 +901,10 @@ fn cache_invalidate(start: usize, end: usize) {
 /// `bus::dma::configure` instead. Identity/disabled modes are
 /// unchanged: there the physical address is the DMA address.
 fn refuse_unscoped_dma() -> Result<(), IoError> {
-    if iommu::mode() == iommu::IommuMode::PerDomain {
+    // PerDomain: no domain to map into. Blocked: fail-closed DMA
+    // entry (the backend bring-up claim is the one exception, for
+    // the virtio-iommu endpoint's own queues).
+    if iommu::mode() == iommu::IommuMode::PerDomain || iommu::dma_blocked() {
         return Err(IoError::NotMapped);
     }
     Ok(())
@@ -804,6 +913,25 @@ fn refuse_unscoped_dma() -> Result<(), IoError> {
 pub fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
     refuse_unscoped_dma()?;
     alloc_with(len, domain, Coherency::Coherent, None, true)
+}
+
+/// Zeroed CPU staging for capability-bound block requests. This does not
+/// publish a device address or select a requester domain. A hardware driver
+/// must map these pages for its own device before submission in PerDomain
+/// mode; software devices may use the CPU view directly (Linux bio pages).
+pub fn alloc_staging(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+    alloc_backing(len, domain, Coherency::Coherent, None, true)
+}
+
+/// CPU transfer storage below a physical ceiling required by an explicit
+/// firmware ABI (for example an SMC argument). This is not a device DMA
+/// mapping: `dma_addr()` still refuses it in PerDomain mode.
+pub fn alloc_staging_masked(
+    len: usize,
+    domain: DomainId,
+    physical_mask: u64,
+) -> Result<DmaBuffer, IoError> {
+    alloc_backing(len, domain, Coherency::Coherent, Some(physical_mask), true)
 }
 
 /// `alloc_coherent` for a device whose coherent DMA mask is `dma_mask`
@@ -883,13 +1011,65 @@ fn alloc_with(
     dma_mask: Option<u64>,
     zero: bool,
 ) -> Result<DmaBuffer, IoError> {
+    alloc_with_node(len, domain, coherency, dma_mask, zero, None)
+}
+
+/// [`alloc_with`] preferring NUMA `node` (the device's node, Linux
+/// `dev_to_node`); `None` prefers the current CPU's node. The
+/// unscoped entry points previously allocated on node 0
+/// unconditionally, so every coherent buffer on a multi-node
+/// machine landed on node 0 regardless of device or CPU.
+fn alloc_with_node(
+    len: usize,
+    domain: DomainId,
+    coherency: Coherency,
+    dma_mask: Option<u64>,
+    zero: bool,
+    node: Option<usize>,
+) -> Result<DmaBuffer, IoError> {
+    iommu::note_dma_issued();
+    alloc_backing_node(len, domain, coherency, dma_mask, zero, node)
+}
+
+/// Coherent allocation is a sleepable-context operation (Linux
+/// `dma_alloc_coherent` is `GFP_KERNEL`): it allocates contiguous
+/// pages, whose slow path drains frame caches and compacts, and in
+/// per-domain mode publishes an IOMMU mapping with a hardware
+/// invalidation wait. None of that may run in IRQ/trap context.
+/// Debug builds assert it at every coherent entry point; IRQ paths
+/// must pre-allocate (see `pool::DmaPool::try_acquire`) instead.
+pub(crate) fn assert_coherent_alloc_context() {
+    debug_assert!(
+        !narf_lib::context::in_irq() && !narf_lib::context::in_trap_handler(),
+        "alloc_coherent from IRQ/trap context: pre-allocate via DmaPool instead"
+    );
+}
+
+fn alloc_backing(
+    len: usize,
+    domain: DomainId,
+    coherency: Coherency,
+    dma_mask: Option<u64>,
+    zero: bool,
+) -> Result<DmaBuffer, IoError> {
+    alloc_backing_node(len, domain, coherency, dma_mask, zero, None)
+}
+
+fn alloc_backing_node(
+    len: usize,
+    domain: DomainId,
+    coherency: Coherency,
+    dma_mask: Option<u64>,
+    zero: bool,
+    node: Option<usize>,
+) -> Result<DmaBuffer, IoError> {
+    // Assert here, not in the wrappers: every coherent entry point
+    // (alloc_backing and alloc_with_node) funnels through this fn.
+    assert_coherent_alloc_context();
     let page = PAGE_SIZE as usize;
     if len == 0 {
         return Err(IoError::NoMemory);
     }
-    // Gate for the late per-domain opt-in (`iommu::init`): physical DMA
-    // addresses may now be in a device's hands.
-    iommu::note_dma_issued();
     // Round the request up to a power-of-two page count and allocate that
     // many PHYSICALLY-CONTIGUOUS frames from the buddy, so a device can DMA
     // the whole buffer through a single (phys, len) descriptor — the block
@@ -901,9 +1081,10 @@ fn alloc_with(
     }
     let alloc_bytes = page << order;
 
+    let preferred = node.unwrap_or_else(current_cpu_node);
     let frame = match dma_mask {
-        None => alloc_pages_on(0, order)?,
-        Some(mask) => alloc_pages_below(order, mask)?,
+        None => alloc_pages_on(preferred, order)?,
+        Some(mask) => alloc_pages_below_on(preferred, order, mask)?,
     };
     let phys = frame.start_address();
     if let Some(mask) = dma_mask {
@@ -947,6 +1128,7 @@ fn alloc_with(
         cpu_base: None,
         pool: None,
         iommu: None,
+        bringup_bdf: None,
     })
 }
 
@@ -999,6 +1181,7 @@ impl IommuContext {
                 Some((_, iova)) => *iova,
                 None => return Err(IoError::NotMapped),
             },
+            iommu::IommuMode::Blocked => return Err(IoError::NotMapped),
         };
         self.mappings.fetch_add(1, Ordering::Relaxed);
         Ok(iova)

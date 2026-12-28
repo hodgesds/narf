@@ -128,7 +128,8 @@ pub fn init_topic() {
     }
     drop(g);
     narf_event_bus::init();
-    let reg: Cap<TopicRegistry, Write> = Cap::bootstrap();
+    let reg: Cap<TopicRegistry, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if let Ok((_id, publisher)) = create_topic::<ButtonEvent>(&reg, TOPIC, CAPACITY) {
         *PUBLISHER.lock() = Some(publisher);
     }
@@ -162,7 +163,10 @@ fn fan_out(ev: ButtonEvent) {
 /// Cached AML path of the first `PNP0C0D` lid device found. `None`
 /// until [`init`] runs and discovers one; remains `None` on platforms
 /// without a lid (desktops, tablets without a clamshell).
-static LID_PATH: IrqSafeSpinLock<Option<String>> = IrqSafeSpinLock::new(None);
+/// Arena-backed: cached at init, read on notify from the SCI
+/// drain / EC path in other domains.
+static LID_PATH: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbString>> =
+    IrqSafeSpinLock::new(None);
 
 /// Last observed lid state. `None` = no lid device or `_LID` not yet
 /// evaluated. `Some(true)` = open; `Some(false)` = closed.
@@ -188,7 +192,7 @@ fn refresh_lid_state() {
     let path = {
         let g = LID_PATH.lock();
         match g.as_ref() {
-            Some(p) => p.clone(),
+            Some(p) => String::from(p.as_str()),
             None => return,
         }
     };
@@ -332,7 +336,7 @@ pub fn init() -> ButtonsInit {
         // Cache the first lid device's path + seed _LID.
         let mut g = LID_PATH.lock();
         if g.is_none() {
-            *g = Some(path.clone());
+            *g = Some(narf_lib::tcb_arena::TcbString::copy_from_str(&path));
         }
         out.lids += 1;
     }
@@ -447,7 +451,8 @@ kernel_test_in!("aml", smoke_buttons_pwrbtn_sts_bit_position);
 fn smoke_buttons_subscribe_dispatch_round_trip() -> TestResult {
     __reset_for_test();
     init_topic();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut sub = match subscribe(&reg_r) {
         Some(s) => s,
         None => return TestResult::Fail("subscribe should succeed once topic is open"),
@@ -494,7 +499,8 @@ fn smoke_buttons_notify_dispatch_on_pnp0c0d() -> TestResult {
     crate::sync::__reset_for_test();
     __reset_for_test();
     init_topic();
-    let reg_r: Cap<TopicRegistry, Read> = Cap::bootstrap();
+    let reg_r: Cap<TopicRegistry, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut sub = match subscribe(&reg_r) {
         Some(s) => s,
         None => return TestResult::Fail("subscribe failed"),

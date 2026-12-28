@@ -990,7 +990,9 @@ mod read_order_tests {
                     prefetchable: false,
                 },
             };
-            let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+            let cap =
+                Cap::<narf_bus::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)");
             let window = AuthorizedWindow::new(bar, cap);
             assert_eq!(window.raw(16, None, false), Some(u32::MAX));
             assert_eq!(window.raw(4096, None, false), None);

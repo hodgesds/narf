@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
 //! Retained additional-RFH/RSS startup owner.
@@ -106,7 +108,8 @@ impl Hardware {
         let mut additional = Vec::new();
         for queue in 1..queues {
             // Every RX queue has the fallback queue's RBD count.
-            let mut rx = ReceiveQueue::for_queue(self.format, queue, self.rx_depth())?;
+            let mut rx =
+                ReceiveQueue::for_queue_for(&self.dma_device, self.format, queue, self.rx_depth())?;
             rx.prepare_configuration()?;
             additional.push(rx);
         }

@@ -75,6 +75,8 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_tracing::FnTime;
 
+#[cfg(feature = "native-ring")]
+mod creator;
 mod tests;
 
 /// Per-call latency accumulator for `Dispatcher::dispatch_one`.
@@ -1170,10 +1172,10 @@ pub struct Dispatcher<const N: usize> {
     /// Identity retained for diagnostics and unknown-owner rejection. The
     /// authority below supplies all admission facts, without resolving this id.
     owner: Option<narf_scheduler::TaskId>,
-    authority: Option<Arc<narf_scheduler::CallerAuthority>>,
+    authority: Option<narf_lib::tcb_arena::TcbArc<narf_scheduler::CallerAuthority>>,
     image: Option<u64>,
     lease: Option<Arc<AtomicBool>>,
-    watch: Option<Arc<narf_scheduler::AuthorityWatch>>,
+    watch: Option<narf_lib::tcb_arena::TcbArc<narf_scheduler::AuthorityWatch>>,
 }
 
 #[cfg(feature = "native-ring")]
@@ -1229,7 +1231,7 @@ impl<const N: usize> Dispatcher<N> {
     pub fn for_authority(
         sq: SubmissionDrain<N>,
         cq: CompletionQueue<N>,
-        authority: Arc<narf_scheduler::CallerAuthority>,
+        authority: narf_lib::tcb_arena::TcbArc<narf_scheduler::CallerAuthority>,
         lease: Option<Arc<AtomicBool>>,
     ) -> Self {
         let image = authority.image().ok();

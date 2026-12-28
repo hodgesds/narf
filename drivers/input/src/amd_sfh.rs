@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AMD Sensor Fusion Hub (SFH / MP2) HID transport.
 //!
@@ -587,6 +588,7 @@ pub fn window_base_from_c2p22(raw: u32) -> u64 {
 pub struct DmaReportBuffers {
     bufs: Vec<narf_driver_runtime::DmaBuffer>,
     domain: narf_driver_runtime::DomainId,
+    dma: narf_io::DmaDevice,
 }
 
 impl DmaReportBuffers {
@@ -595,13 +597,22 @@ impl DmaReportBuffers {
         Self {
             bufs: Vec::new(),
             domain,
+            dma: narf_io::DmaDevice::coherent(),
+        }
+    }
+    /// Requester-bound provider for a probed MP2 controller.
+    pub fn new_for(dma: narf_io::DmaDevice, domain: narf_driver_runtime::DomainId) -> Self {
+        Self {
+            bufs: Vec::new(),
+            domain,
+            dma,
         }
     }
 }
 
 impl ReportBuffers for DmaReportBuffers {
     fn alloc(&mut self, len: usize) -> Option<(u64, usize)> {
-        let buf = narf_driver_runtime::alloc_coherent(len, self.domain).ok()?;
+        let buf = self.dma.alloc_coherent(len, self.domain).ok()?;
         let addr = buf.dma_addr().raw();
         // Zero the buffer so "no report yet" reads as all-zeroes
         // (an all-zero report has sensor-state 0 = unknown and
@@ -1458,23 +1469,22 @@ fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     Ok(())
 }
 
+/// How long the pump sleeps between two passes.
+const PUMP_INTERVAL_MS: u64 = 5;
+
 /// Report pump: polls the hub at the sensors' cadence and feeds
 /// the shared sensor ring. INTx from the MP2 is not routed yet
 /// (see the module header); the firmware posts reports at the
 /// programmed period, so a 5 ms poll cadence loses nothing.
 async fn pump_task() {
-    let mut last_poll_ns: u64 = 0;
     loop {
         let now = narf_time::monotonic_ns();
-        if now.saturating_sub(last_poll_ns) >= 5_000_000 {
-            last_poll_ns = now;
-            let mut guard = HUB.lock();
-            if let Some(hub) = guard.as_mut() {
-                hub.poll_all(now);
-            }
-            drop(guard);
+        if let Some(hub) = HUB.lock().as_mut() {
+            hub.poll_all(now);
         }
-        narf_scheduler::yield_now().await;
+        // Sleep, as Linux `amd_sfh_work_buffer` does by queueing itself again
+        // with a delay: a pump that only yields keeps its CPU busy.
+        narf_time::sleep_ms(PUMP_INTERVAL_MS).await;
     }
 }
 
@@ -1494,6 +1504,10 @@ pub fn probe(
     }
     let gen = Mp2Gen::from_did(device.id.device).ok_or(narf_bus::ProbeError::NotForThisDriver)?;
 
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dma = narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -1525,7 +1539,7 @@ pub fn probe(
     let mut hub = SfhHub::new(
         bus,
         window,
-        DmaReportBuffers::new(narf_driver_runtime::DomainId::DRIVER_0),
+        DmaReportBuffers::new_for(dma, narf_driver_runtime::DomainId::DRIVER_3),
         gen,
     );
     match hub.discover() {
@@ -1562,7 +1576,13 @@ pub fn probe(
         domain: bound_domain,
     });
     narf_power::device_pm::register_device_pm("amd-sfh", pm_suspend, pm_resume);
-    narf_scheduler::spawn(pump_task());
+    // Built-in domain scoping (#4011 S4): input pump tasks declare
+    // DRIVER_3, the census domain for audio/input. Audit: the pump
+    // services its own sensor hub over MMIO/DMA and delivers reports
+    // into the input core's FRAME-heap state; no foreign tagged
+    // heap, private slot or confined BPF window, and sleeping is
+    // between polls, so the per-poll scope never spans it.
+    narf_scheduler::spawn_in_domain(pump_task(), narf_lib::id::DomainId::DRIVER_3);
 
     let _ = writeln!(
         narf_console::Writer,

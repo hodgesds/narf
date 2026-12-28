@@ -1119,7 +1119,7 @@ fn smoke_ata_piix_model_short_packets() -> TestResult {
 
     // READ CD of sector 3 into more than it needs: by DMA, which does not
     // tell how much came, and by PIO, which does.
-    let Ok(buf) = narf_io::alloc_coherent(8192, DomainId::DRIVER_0) else {
+    let Ok(buf) = narf_io::alloc_coherent(8192, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc");
     };
     let buf = Arc::new(buf);
@@ -1154,7 +1154,7 @@ fn smoke_ata_piix_model_packet_data_ends() -> TestResult {
         return TestResult::Fail("channel setup failed");
     };
     let host = PacketHost::new(&ch, DmaDevice::coherent());
-    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_0) else {
+    let Ok(buf) = narf_io::alloc_coherent(4096, DomainId::DRIVER_1) else {
         return TestResult::Fail("alloc");
     };
     let buf = Arc::new(buf);

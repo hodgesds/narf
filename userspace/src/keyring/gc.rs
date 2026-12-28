@@ -14,7 +14,13 @@ use super::key::{self, NEVER};
 use super::ring;
 
 /// `key_gc_work` and `key_gc_timer`.
-static WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(run), false);
+///
+/// Built-in domain scoping (#4011 S4): the GC work declares KEYS.
+/// Audit: it walks the FRAME-heap key registry, drops dead links
+/// and re-arms; key payloads are FRAME heap, no driver, module or
+/// BPF callback runs, and it does not sleep.
+static WORK: DelayedWork =
+    DelayedWork::new_in_domain(WorkFn::Sync(run), false, narf_lib::id::DomainId::KEYS);
 
 /// `key_gc_next_run`: when the work is due, in wall-clock seconds. The work is
 /// scheduled under this lock, or of two callers the one with the later time

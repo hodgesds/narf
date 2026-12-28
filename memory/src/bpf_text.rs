@@ -82,7 +82,9 @@
 extern crate alloc as alloc_crate;
 
 use alloc_crate::vec::Vec;
+
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -106,6 +108,7 @@ use crate::{PhysAddr, VirtAddr};
 //              file's "273" comment is wrong; 0xFFFF_8800_0000_0000 >> 39
 //              is 0x110 = 272)
 //   279        guarded kernel stacks              (`kstack.rs`)
+//   280        per-domain slab window             (`slab/domain.rs`)
 //   384..=510  kernel direct map                  (`addr.rs`)
 //   511        kernel image (-2 GiB)              (`mmu.rs`)
 //
@@ -401,6 +404,13 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             // every CPU in every address space, so the slot's table must be
             // shared before the first user root copies the kernel half.
             crate::kstack::KSTACK_L0_SLOT,
+            // Per-domain slab window (`slab::domain`): domain slab pages
+            // are mapped keyed/tagged there, in every address space a
+            // driver scope can run in.
+            crate::slab::domain::SLAB_L0_SLOT,
+            // BPF map storage (`bpf_map_store`): BPF-keyed map bytes,
+            // confined to FRAME+BPF clones under PCID like text/arena.
+            crate::bpf_map_store::MAP_STORE_L0_SLOT,
         ] {
             // SAFETY: `root` is the live kernel PML4, identity-reachable
             // (page tables live in low RAM), and we are single-threaded on the
@@ -426,6 +436,8 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             // top-level entry present in every address space before first use.
             crate::domain_heap::HEAP_L0_SLOT,
             crate::kstack::KSTACK_L0_SLOT,
+            crate::slab::domain::SLAB_L0_SLOT,
+            crate::bpf_map_store::MAP_STORE_L0_SLOT,
         ] {
             // SAFETY: same as x86_64 — live kernel root, single-threaded BSP.
             unsafe { reserve_slot_aarch64(root, slot)? };
@@ -504,7 +516,14 @@ enum Backing {
     Huge(crate::hugepage::HugeFrame),
     /// `PACK_SMALL_BYTES / 4096` ordinary frames, mapped by individual PTEs.
     /// The fallback path; see [`PACK_SMALL_BYTES`].
-    Small(Vec<crate::frame::PhysFrame>),
+    Small(TcbVec<crate::frame::PhysFrame>),
+}
+
+/// Zeroed chunk bitmap in the TCB arena (registry-held in `PACKS`).
+fn zeroed_bitmap(words: usize) -> TcbVec<u64> {
+    let mut bitmap = TcbVec::new();
+    bitmap.resize(words, 0);
+    bitmap
 }
 
 #[derive(Debug)]
@@ -516,7 +535,7 @@ struct Pack {
     len: u64,
     backing: Backing,
     /// One bit per [`CHUNK_BYTES`] chunk; set = allocated.
-    bitmap: Vec<u64>,
+    bitmap: TcbVec<u64>,
     /// Chunks currently allocated (including quarantined ones).
     used: usize,
     /// `true` once the leaf mapping has been flipped to RX by [`seal`].
@@ -533,6 +552,12 @@ struct Pack {
     /// `copy_nonoverlapping` is correct; once it is true the only writable
     /// address is the transient poke window.
     alias_ro: bool,
+    /// `true` once every kernel alias of this pack's frames carries
+    /// the BPF protection key (x86_64). Writes then go through the
+    /// poke window exactly as they do once `alias_ro` is set: the
+    /// linear alias is no longer FRAME-reachable. Cleared (with the
+    /// key) in `release_pack_backing` before frames are reused.
+    alias_keyed: bool,
 }
 
 impl Pack {
@@ -632,6 +657,17 @@ impl Pack {
         huge.into_iter().chain(small.into_iter().flatten())
     }
 
+    /// Every backing frame, for alias keying.
+    #[cfg(target_arch = "x86_64")]
+    fn frames(&self) -> Vec<crate::frame::PhysFrame> {
+        match &self.backing {
+            Backing::Huge(h) => (0..self.len / 4096)
+                .map(|i| crate::frame::PhysFrame::containing(PhysAddr::new(h.phys() + i * 4096)))
+                .collect(),
+            Backing::Small(frames) => frames.iter().copied().collect(),
+        }
+    }
+
     /// Can every extent of this pack have its kernel alias made read-only?
     ///
     /// All-or-nothing on purpose: a pack half of whose frames stayed writable
@@ -651,7 +687,7 @@ impl Pack {
     /// the reason `seal` making the alias read-only does not break the second
     /// and subsequent allocations in a pack.
     fn write_at(&self, off: u64, bytes: &[u8]) -> Result<(), TextError> {
-        if self.alias_ro {
+        if self.alias_ro || self.alias_keyed {
             let mut done = 0usize;
             let mut cur = off;
             while done < bytes.len() {
@@ -691,7 +727,7 @@ impl Pack {
 
 /// Registry of live packs. Not a hot path — every entry point here runs at
 /// program load, attach, or teardown, never inside a running program.
-static PACKS: IrqSafeSpinLock<Vec<Pack>> = IrqSafeSpinLock::new(Vec::new());
+static PACKS: IrqSafeSpinLock<TcbVec<Pack>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Next pack VA to hand out. Bump-only; a pack's VA is never recycled, which
 /// costs nothing (the window is 512 GiB) and removes a whole class of
@@ -858,7 +894,7 @@ pub fn write(a: &TextAlloc, off: usize, bytes: &[u8]) -> Result<(), TextError> {
 /// Idempotent per pack. The permission flip happens once — the first program
 /// sealed in a pack seals the whole pack, exactly as Linux's prog pack is
 /// RO+X from creation with the unallocated remainder full of trap bytes. Later
-/// allocations in the same pack still write through the identity alias, so
+/// allocations in the same pack still write through the poke window, so
 /// nothing needs to un-seal.
 ///
 /// **A consequence worth stating plainly:** because the flip is per *pack*, an
@@ -1045,7 +1081,7 @@ pub fn reclaim_all_quarantined() {
 pub type ReclaimHook = fn(TextAlloc);
 
 static RECLAIM_HOOK: IrqSafeSpinLock<Option<ReclaimHook>> = IrqSafeSpinLock::new(None);
-static QUARANTINE: IrqSafeSpinLock<Vec<TextAlloc>> = IrqSafeSpinLock::new(Vec::new());
+static QUARANTINE: IrqSafeSpinLock<TcbVec<TextAlloc>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Install the deferred-reclaim hook. Last writer wins.
 pub fn install_reclaim_hook(h: ReclaimHook) -> Option<ReclaimHook> {
@@ -1135,7 +1171,7 @@ fn fill_traps(a: &TextAlloc) -> Result<(), TextError> {
 }
 
 fn fill_traps_raw(p: &Pack, start: u64, span: u64) {
-    if p.alias_ro {
+    if p.alias_ro || p.alias_keyed {
         // A freed program in a sealed pack still has to be poisoned, and by
         // then the linear alias is read-only — so this goes through the same
         // transient window `write` uses. Best-effort, like the rest of the
@@ -1199,16 +1235,28 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
             // VA inside the reserved window, and `h.phys()` is a naturally
             // aligned 2 MiB frame the pool just handed us exclusively.
             unsafe { map_pack_huge(root, base, h.phys())? };
-            let p = Pack {
+            let mut p = Pack {
                 base,
                 len: PACK_HUGE_BYTES,
                 backing: Backing::Huge(h),
-                bitmap: alloc_crate::vec![0u64; (PACK_HUGE_BYTES as usize / CHUNK_BYTES).div_ceil(64)],
+                bitmap: zeroed_bitmap((PACK_HUGE_BYTES as usize / CHUNK_BYTES).div_ceil(64)),
                 used: 0,
                 sealed: false,
                 alias_ro: false,
+                alias_keyed: false,
             };
+            // Trap-fill through the alias first, then key every
+            // alias BPF: from here writes route through the poke
+            // window and no FRAME-keyed alias of the text exists.
             fill_traps_raw(&p, 0, p.len);
+            if !key_pack_aliases(&p) {
+                // SAFETY: just created, no allocations, VA unissued
+                // to any program.
+                unsafe { unmap_pack(&p) };
+                release_pack_backing(&mut p);
+                return Err(TextError::MapFailed);
+            }
+            p.alias_keyed = alias_keying_applies();
             Ok(p)
         }
         Err(_) => {
@@ -1220,7 +1268,8 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
                 return Err(TextError::Exhausted);
             }
             let pages = (PACK_SMALL_BYTES / 4096) as usize;
-            let mut frames = Vec::with_capacity(pages);
+            let mut frames = TcbVec::new();
+            frames.reserve(pages);
             for _ in 0..pages {
                 match crate::frame::alloc_frame_on(node) {
                     Ok(f) => frames.push(f),
@@ -1263,26 +1312,38 @@ unsafe fn new_pack(root: PhysAddr, node: usize, need: u64) -> Result<Pack, TextE
                     return Err(e);
                 }
             }
-            let p = Pack {
+            let mut p = Pack {
                 base,
                 len: PACK_SMALL_BYTES,
                 backing: Backing::Small(frames),
-                bitmap: alloc_crate::vec![
-                    0u64;
-                    (PACK_SMALL_BYTES as usize / CHUNK_BYTES).div_ceil(64)
-                ],
+                bitmap: zeroed_bitmap((PACK_SMALL_BYTES as usize / CHUNK_BYTES).div_ceil(64)),
                 used: 0,
                 sealed: false,
                 alias_ro: false,
+                alias_keyed: false,
             };
             fill_traps_raw(&p, 0, p.len);
+            if !key_pack_aliases(&p) {
+                // SAFETY: as the hugepage arm.
+                unsafe { unmap_pack(&p) };
+                release_pack_backing(&mut p);
+                return Err(TextError::MapFailed);
+            }
+            p.alias_keyed = alias_keying_applies();
             Ok(p)
         }
     }
 }
 
 fn release_pack_backing(p: &mut Pack) {
-    match core::mem::replace(&mut p.backing, Backing::Small(Vec::new())) {
+    // Clear the BPF alias key before any frame is reused; if the
+    // clear fails the backing is leaked rather than returned to
+    // the buddy/hugepage pool still keyed.
+    if p.alias_keyed && !clear_pack_aliases(p) {
+        return;
+    }
+    p.alias_keyed = false;
+    match core::mem::replace(&mut p.backing, Backing::Small(TcbVec::new())) {
         Backing::Huge(h) => crate::hugepage::free_hugepage(h),
         Backing::Small(frames) => {
             for f in frames {
@@ -1294,6 +1355,63 @@ fn release_pack_backing(p: &mut Pack) {
 
 // ── Arch-specific mapping ──────────────────────────────────────────────
 
+/// The protection-key bits a BPF text leaf carries: always
+/// `DomainId::BPF`. PK bits are inert until CR4.PKS is set, so a
+/// pack mapped before PKS goes live is already keyed when it does.
+/// PKS gates data loads/stores, not instruction fetch, so keying
+/// the leaf does not change who can *execute* the text — W^X and
+/// the seal govern that. What it closes is the data path: a
+/// foreign domain scope cannot read program text (or, before the
+/// seal, write it) through the text window VA, and the direct-map
+/// alias is keyed the same way at pack creation
+/// (`key_pack_aliases`), with writes routed through the poke
+/// window from then on. On aarch64 there is no per-alias key and
+/// text granules stay untagged, as module text does: instruction
+/// fetch is not tag-checked and a tagged data path would need
+/// every reader to carry the tag; W^X plus the seal govern there.
+#[cfg(target_arch = "x86_64")]
+fn bpf_text_pk() -> crate::x86_64::paging::PtFlags {
+    crate::x86_64::paging::PtFlags::pk(narf_lib::id::DomainId::BPF.raw())
+}
+
+/// Whether alias keying exists on this arch.
+#[cfg(target_arch = "x86_64")]
+const fn alias_keying_applies() -> bool {
+    true
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+const fn alias_keying_applies() -> bool {
+    false
+}
+
+/// Key every kernel alias of the pack's frames to the BPF domain,
+/// one batched `pageattr` call per pack.
+#[cfg(target_arch = "x86_64")]
+fn key_pack_aliases(p: &Pack) -> bool {
+    // SAFETY: pack frames exclusively owned, cleared before reuse.
+    unsafe {
+        crate::pageattr::set_pages_protection_key(&p.frames(), narf_lib::id::DomainId::BPF.raw())
+            .is_ok()
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn key_pack_aliases(_p: &Pack) -> bool {
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+fn clear_pack_aliases(p: &Pack) -> bool {
+    // SAFETY: exactly the frames key_pack_aliases tagged.
+    unsafe { crate::pageattr::clear_pages_protection_key(&p.frames()).is_ok() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn clear_pack_aliases(_p: &Pack) -> bool {
+    true
+}
+
 #[cfg(target_arch = "x86_64")]
 unsafe fn map_pack_huge(root: PhysAddr, va: u64, phys: u64) -> Result<(), TextError> {
     use crate::x86_64::paging::{map_2mb, PtFlags};
@@ -1301,7 +1419,7 @@ unsafe fn map_pack_huge(root: PhysAddr, va: u64, phys: u64) -> Result<(), TextEr
     // identity alias), but leaving it non-executable until `seal` means a
     // half-built program is not reachable by instruction fetch at its final
     // address.
-    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC;
+    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC | bpf_text_pk();
     // SAFETY: caller's root contract; `va` is fresh and 2 MiB-aligned.
     unsafe {
         map_2mb(root, VirtAddr::new(va), PhysAddr::new(phys), flags)
@@ -1312,7 +1430,7 @@ unsafe fn map_pack_huge(root: PhysAddr, va: u64, phys: u64) -> Result<(), TextEr
 #[cfg(target_arch = "x86_64")]
 unsafe fn map_pack_page(root: PhysAddr, va: u64, phys: PhysAddr) -> Result<(), TextError> {
     use crate::x86_64::paging::{map_4kb, PtFlags};
-    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC;
+    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC | bpf_text_pk();
     // SAFETY: caller's root contract; `va` is fresh and page-aligned.
     unsafe { map_4kb(root, VirtAddr::new(va), phys, flags).map_err(|_| TextError::MapFailed) }
 }
@@ -1366,8 +1484,10 @@ unsafe fn seal_mapping(root: PhysAddr, p: &Pack) -> Result<(), TextError> {
             if !leaf_slot.is_present() {
                 return Err(TextError::MapFailed);
             }
-            // Preserve the physical address and PS bit; rewrite permissions.
-            const KEEP: u64 = 0x000f_ffff_ffff_f000 | (1 << 7);
+            // Preserve the physical address, PS bit and protection key;
+            // rewrite permissions. Dropping the key here would silently
+            // un-key every pack at the exact moment it becomes executable.
+            const KEEP: u64 = 0x000f_ffff_ffff_f000 | (1 << 7) | PtFlags::PK_MASK.bits();
             let kept = leaf_slot.raw() & KEEP;
             *leaf_slot =
                 PageTableEntry::from_raw(kept | (PtFlags::PRESENT | PtFlags::GLOBAL).bits());
@@ -1734,7 +1854,8 @@ fn smoke_bpf_text_seal_refuses_undeclared_image() -> TestResult {
     // `seal` refuses, but in a sealed pack the VA is executable from `alloc`, so
     // `write` is the check that must refuse. Both are the same invariant; only
     // one can be the *first* to enforce it.
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let Ok(a) = alloc(&cap, RET42.len(), 0) else {
         return TestResult::Fail("bpf_text::alloc failed");
     };
@@ -1759,7 +1880,8 @@ kernel_test_in!("memory", smoke_bpf_text_seal_refuses_undeclared_image);
 /// `write` laid formed instructions into executable memory with no extable
 /// coverage, and `seal` refusing afterwards could not un-publish them.
 fn smoke_bpf_text_write_into_sealed_pack_needs_extable() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // First allocation: register + seal, which seals the whole pack.
     let Ok(first) = alloc(&cap, RET42.len(), 0) else {
         return TestResult::Fail("first alloc failed");
@@ -1812,7 +1934,8 @@ kernel_test_in!(
 );
 
 fn smoke_bpf_text_alloc_seal_execute() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match alloc(&cap, RET42.len(), 0) {
         Ok(a) => a,
         Err(e) => {
@@ -1846,6 +1969,31 @@ fn smoke_bpf_text_alloc_seal_execute() -> TestResult {
         crate::bpf_extable::unregister_image(token);
         free(a);
         return TestResult::Fail("bpf_text::seal failed");
+    }
+    // The sealed leaf keeps the BPF domain key the pack was mapped with:
+    // `seal_mapping` rewrites permissions and must not drop the key.
+    #[cfg(target_arch = "x86_64")]
+    if narf_arch::x86_64::pks::is_active() {
+        let Some(root) = kernel_root_for_mapping() else {
+            crate::bpf_extable::unregister_image(token);
+            free(a);
+            return TestResult::Fail("text root disappeared after seal");
+        };
+        // SAFETY: `root` is the recorded kernel root and `a.va` is inside
+        // the pack this smoke just sealed through it. `leaf_flags_at`
+        // sees huge leaves, which `flags_at` deliberately does not.
+        let Some((flags, _)) =
+            (unsafe { crate::x86_64::paging::leaf_flags_at(root, VirtAddr::new(a.va)) })
+        else {
+            crate::bpf_extable::unregister_image(token);
+            free(a);
+            return TestResult::Fail("sealed text leaf flags are unavailable");
+        };
+        if flags.pk_of() != narf_lib::id::DomainId::BPF.raw() {
+            crate::bpf_extable::unregister_image(token);
+            free(a);
+            return TestResult::Fail("sealed BPF text is not tagged to DomainId::BPF");
+        }
     }
     // SAFETY: `a.va` holds a sealed, executable, `extern "C"` stub that takes
     // no arguments, clobbers only the return register, and returns.
@@ -1884,7 +2032,8 @@ fn smoke_bpf_text_extable_recovers_probe_fault() -> TestResult {
     use crate::bpf_extable::{self, ExEntry, GpReg};
 
     let (code, fixup_off, dst) = PROBE_LOAD;
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match alloc(&cap, code.len(), 0) {
         Ok(a) => a,
         Err(_) => return TestResult::Fail("bpf_text::alloc failed"),
@@ -1962,7 +2111,8 @@ kernel_test_in!("memory", smoke_bpf_text_extable_recovers_probe_fault);
 fn smoke_bpf_text_unregistered_fault_is_not_recoverable() -> TestResult {
     use crate::bpf_extable;
 
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match alloc(&cap, 64, 0) {
         Ok(a) => a,
         Err(_) => return TestResult::Fail("bpf_text::alloc failed"),
@@ -1983,7 +2133,8 @@ kernel_test_in!(
 /// is trap-filled so a stale entry into it faults rather than running whatever
 /// the next allocation writes there.
 fn smoke_bpf_text_free_quarantines_then_reclaims() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // Exercise the *fallback* path explicitly. `narf-bpf` installs a reclaim
     // hook at boot which routes `free` straight to RCU, so with it in place
     // the quarantine is never touched and this test would be asserting a code
@@ -2039,7 +2190,8 @@ kernel_test_in!("memory", smoke_bpf_text_free_quarantines_then_reclaims);
 /// A revoked capability must stop working immediately — invariant #5: holding
 /// a `Cap` proves *prior* grant; only the live check proves current validity.
 fn smoke_bpf_text_revoked_cap_cannot_allocate() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if alloc(&cap, 64, 0).map(free).is_err() {
         return TestResult::Fail("alloc failed with a live cap");
     }
@@ -2093,7 +2245,8 @@ fn drop_stub(a: TextAlloc) {
 /// of them still carries `WRITABLE` / `AP_RW_EL1`. Before this work it
 /// returned `true` on every boot.
 fn smoke_bpf_text_sealed_alias_is_unwritable() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match seal_a_stub(&cap) {
         Ok(a) => a,
         Err(e) => return TestResult::Fail(e),
@@ -2151,7 +2304,8 @@ fn smoke_bpf_text_sealed_alias_write_faults() -> TestResult {
         return TestResult::Fail("CR0.WP is clear — read-only kernel mappings are advisory");
     }
 
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match seal_a_stub(&cap) {
         Ok(a) => a,
         Err(e) => return TestResult::Fail(e),
@@ -2231,7 +2385,8 @@ kernel_test_in!("memory", smoke_bpf_text_sealed_alias_write_faults);
 /// the spec insists they land together — and running *both* programs is what
 /// makes it a test of the poke path rather than of the return codes.
 fn smoke_bpf_text_second_alloc_in_sealed_pack_runs() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let first = match seal_a_stub(&cap) {
         Ok(a) => a,
         Err(e) => return TestResult::Fail(e),
@@ -2303,7 +2458,8 @@ kernel_test_in!("memory", smoke_bpf_text_second_alloc_in_sealed_pack_runs);
 /// a frame released still carrying a read-only alias is a `#PF` in whichever
 /// unrelated subsystem draws it next, arbitrarily far from here.
 fn smoke_bpf_text_reclaim_restores_writable_alias() -> TestResult {
-    let cap = JitCap::bootstrap();
+    let cap =
+        JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // Route `free` through the quarantine so this test controls when the pack
     // is actually released, exactly as the sibling reclaim smoke does.
     let saved = take_reclaim_hook();

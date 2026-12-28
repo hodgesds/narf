@@ -14,7 +14,7 @@ fn calibrated_with_features(
     features: u32,
 ) -> Result<(Fixture, Cap<FirmwareBlob, Read>), &'static str> {
     let f = fixture_with_features(2, 3, features)?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     narf_scheduler::block_on(f.lifecycle.prepare_calibration8821c_with(
         &f.factory,
         source(envelope(&f.request), cap),
@@ -79,7 +79,10 @@ fn smoke_rtw8821ce_parked_operating_power_retry_native_txagc_and_retained_owner(
     bad[16] ^= 1;
     if narf_scheduler::block_on(f.lifecycle.prepare_operating8821c_with(
         &f.factory,
-        power_source(bad, Cap::bootstrap()),
+        power_source(
+            bad,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        ),
         || Ok(domain()),
     ))
     .is_ok()
@@ -90,7 +93,7 @@ fn smoke_rtw8821ce_parked_operating_power_retry_native_txagc_and_retained_owner(
             "C21 invalid operating asset wrote or consumed retryable IQK owner",
         );
     }
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let result = narf_scheduler::block_on(f.lifecycle.prepare_operating8821c_with(
         &f.factory,
         power_source(artifact(&request), cap),
@@ -153,7 +156,8 @@ fn smoke_rtw8821ce_operating_power_exact_bounds_and_partial_io_fail_closed() -> 
             Err(e) => return TestResult::Fail(e),
         };
         let mut b = artifact(&request);
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let before = f.port.0.lock().calls;
         match fault {
             0 => b[68] = 31,
@@ -214,7 +218,8 @@ fn smoke_rtw8821ce_operating_power_yield_cancel_source_policy_and_device_loss_re
             Ok(r) => r,
             Err(e) => return TestResult::Fail(e),
         };
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let policy = Arc::new(IrqSafeSpinLock::new(domain()));
         let current = policy.clone();
         let mut operation = Box::pin(f.lifecycle.prepare_operating8821c_with(

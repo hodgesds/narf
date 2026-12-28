@@ -267,6 +267,32 @@ static CONTROLLER: IrqSafeSpinLock<Option<Arc<Retained>>> = IrqSafeSpinLock::new
 /// disabling guard spans calibration or packet-retirement waits.
 static CONTROL: Mutex<()> = Mutex::new(());
 
+/// `mutex_lock` for code that cannot sleep. The station worker, the supervisor
+/// and the callers of the stack run on any CPU and hold these locks for one
+/// step at a time, so a lock that is taken now is free in a moment. A holder
+/// that keeps it over a wait, such as a scan, is still reported as busy: `None`
+/// after `ms`.
+fn brief_lock<G>(ms: u64, mut take: impl FnMut() -> Option<G>) -> Option<G> {
+    let mut guard = None;
+    narf_scheduler::responsive_spin_until(
+        || {
+            guard = take();
+            guard.is_some()
+        },
+        narf_time::Deadline::after_ms(ms),
+    );
+    guard
+}
+/// Longest step of a holder outside suspend and resume.
+const BRIEF_LOCK_MS: u64 = 10;
+/// `mutex_lock(&sc->mutex)` of `ath9k_suspend` and the PCI callbacks. `Busy`
+/// if a scan or a reset keeps the lock, and the system does not sleep.
+fn pm_lock<G>(
+    take: impl FnMut() -> Option<G>,
+) -> Result<G, narf_power::device_pm::DeviceSuspendError> {
+    brief_lock(100, take).ok_or(narf_power::device_pm::DeviceSuspendError::Busy)
+}
+
 pub fn with_controller<R>(callback: impl FnOnce(&Ath9k) -> R) -> Option<R> {
     let owner = { CONTROLLER.lock().clone() }?;
     let controller = owner.state.try_lock()?;
@@ -279,7 +305,8 @@ fn wide_qualification(
     generation: u32,
 ) -> Result<Option<Arc<ht40::Grant>>, station::Error> {
     let owner = CONTROLLER.lock().clone().ok_or(station::Error::State)?;
-    let controller = owner.state.try_lock().ok_or(station::Error::Busy)?;
+    let controller =
+        brief_lock(BRIEF_LOCK_MS, || owner.state.try_lock()).ok_or(station::Error::Busy)?;
     if controller.generation != generation
         || controller.baseband.geometry.is_wide()
         || owner.removed.load(core::sync::atomic::Ordering::Acquire)
@@ -391,7 +418,7 @@ where
 async fn calibrate_owner(owner: &Retained) -> Result<RadioCalibration, BringUpError> {
     let domain =
         crate::ath9k::platform::regdb::ensure_domain().map_err(|_| BringUpError::Policy)?;
-    let mut controller = owner.state.try_lock().ok_or(BringUpError::BadState)?;
+    let mut controller = owner.state.lock().await;
     let frequency = controller.baseband.reference_frequency;
     if controller.baseband.geometry.is_wide() {
         let grant = controller.wide.clone().ok_or(BringUpError::Policy)?;
@@ -838,19 +865,19 @@ pub(super) type PmResumeWork =
 /// owner and fails suspend rather than powering down a mastering device.
 fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
-    let _control = CONTROL.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let _control = pm_lock(|| CONTROL.try_lock())?;
     let Some(owner) = CONTROLLER.lock().clone() else {
         return Ok(());
     };
     if owner.removed.load(core::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
-    let mut controller = owner.state.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let mut controller = pm_lock(|| owner.state.try_lock())?;
     if controller.pinned {
         return Err(DeviceSuspendError::DriverError);
     }
     if let Some(station) = controller.station.clone() {
-        let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut radio = pm_lock(|| station.try_lock())?;
         if !owner
             .idle
             .system_block(u32::from(controller.station_use.is_some()))
@@ -902,7 +929,7 @@ fn pm_resume_work() -> Result<Option<PmResumeWork>, narf_power::device_pm::Devic
         return Ok(None);
     };
     {
-        let mut controller = owner.state.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut controller = pm_lock(|| owner.state.try_lock())?;
         if !controller.suspended {
             return Ok(None);
         }

@@ -24,7 +24,7 @@ claimed here; the gate defines how they will be measured.
 
 PKS gives 16 keys and all 16 are allocated
 (`lib/src/id.rs`, security-model §4.1): FRAME 0, CAPS 1, MEMORY_MGR
-2, SCHED 3, IPC 4, TRACER 5, KEYS 6, OBSERVE 7, USERSPACE_K 8,
+2, SCHED 3, HOST 4, TRACER 5, KEYS 6, ACPI 7, USERSPACE_K 8,
 DRIVER_0..4 9..13, BPF 14, SCRATCH 15. There is no free key for a
 "frame TCB" tag distinct from key 0. Options, in order of
 preference:
@@ -43,7 +43,10 @@ preference:
    work, exactly as it was for module text.
 2. **Merge OBSERVE into TRACER** (or CAPS into FRAME_TCB) and use
    the freed key the same way. Keeps SCRATCH; weakens an existing
-   separation that was presumably deliberate.
+   separation that was presumably deliberate. (Done for ACPI, not
+   for FRAME_TCB: key 7 is `DomainId::ACPI` since the #4011 S4
+   gap closure, observability merged into TRACER, so this option
+   no longer frees a key.)
 3. **Split key 0 by page class without a new key**: tag only the
    most sensitive TCB structures with an existing subsystem key
    (capability table already has CAPS; scheduler has SCHED) and

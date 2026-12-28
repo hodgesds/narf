@@ -52,7 +52,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -484,7 +483,7 @@ fn update_events(
 pub struct Tmigr {
     cpus: [AtomicPtr<TmigrCpu>; MAX_CPUS],
     /// Every group, for find-or-create when a CPU comes online.
-    groups: IrqSafeSpinLock<Vec<&'static TmigrGroup>>,
+    groups: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<&'static TmigrGroup>>,
     root: AtomicPtr<TmigrGroup>,
 }
 
@@ -508,7 +507,7 @@ impl Tmigr {
     pub const fn new() -> Self {
         Self {
             cpus: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_CPUS],
-            groups: IrqSafeSpinLock::new(Vec::new()),
+            groups: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
             root: AtomicPtr::new(ptr::null_mut()),
         }
     }
@@ -524,7 +523,7 @@ impl Tmigr {
     /// Returns the group and the child's bit in it. `groups` lock held.
     fn group_for(
         &self,
-        groups: &mut Vec<&'static TmigrGroup>,
+        groups: &mut narf_lib::tcb_arena::TcbVec<&'static TmigrGroup>,
         level: u8,
         keys: &[u64; 4],
     ) -> (&'static TmigrGroup, u8) {

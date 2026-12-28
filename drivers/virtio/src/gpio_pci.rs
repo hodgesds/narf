@@ -271,7 +271,7 @@ impl VirtioGpioPci {
         // requestq (1) always; eventq (0) only with F_IRQ — without
         // the feature the spec does not offer the queue.
         let rq_size = queue_depth(&common, REQUESTQ, 16)?;
-        let requestq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let requestq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let rq_layout = VirtqueueLayout::new(rq_size, requestq_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -281,7 +281,7 @@ impl VirtioGpioPci {
 
         let (eventq, eventq_buf, eventq_notify_off, event_scratch) = if irq_feature {
             let eq_size = queue_depth(&common, EVENTQ, 64)?;
-            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout = VirtqueueLayout::new(eq_size, buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -290,7 +290,7 @@ impl VirtioGpioPci {
             let scratch = narf_io::dma_alloc_coherent(
                 &dma,
                 (ngpio as usize * 64).max(4096),
-                DomainId::DRIVER_0,
+                DomainId::DRIVER_3,
             )
             .map_err(|_| VirtioPciError::BarMapFailed)?;
             // SAFETY: layout over buf, kept alive in the struct.
@@ -368,7 +368,7 @@ impl VirtioGpioPci {
         }
         let _gate = ReqGate::acquire(&self.req_gate);
         let scratch =
-            narf_io::dma_alloc_coherent(&self.dma, (64 + resp_len).max(4096), DomainId::DRIVER_0)
+            narf_io::dma_alloc_coherent(&self.dma, (64 + resp_len).max(4096), DomainId::DRIVER_3)
                 .map_err(|_| GpioError::BadHardware)?;
         let base = scratch.dma_addr().raw();
         let req = encode_request(msg_type, gpio, value);
@@ -667,14 +667,10 @@ static CONTROLLER: IrqSafeSpinLock<Option<Arc<VirtioGpioPci>>> = IrqSafeSpinLock
 /// Eventq pump: 5 ms cadence drain (ISH pump shape). Spawned only
 /// when F_IRQ was negotiated; handlers run in task context.
 async fn event_pump(dev: Arc<VirtioGpioPci>) {
-    let mut last_poll_ns: u64 = 0;
     loop {
-        let now = narf_time::monotonic_ns();
-        if now.saturating_sub(last_poll_ns) >= 5_000_000 {
-            last_poll_ns = now;
-            dev.drain_events();
-        }
-        narf_scheduler::yield_now().await;
+        dev.drain_events();
+        // Asleep in between: a loop of yields would keep a whole CPU busy.
+        narf_time::sleep_ms(5).await;
     }
 }
 
@@ -698,7 +694,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     *CONTROLLER.lock() = Some(dev.clone());
     registry::register_unique(dev.clone() as Arc<dyn GpioController>);
     if dev.irq_supported() {
-        narf_scheduler::spawn(event_pump(dev));
+        // Declared DRIVER_3 (#4011 S4): the event queue labels
+        // DRIVER_3 (gpio is the input family, as its ioctl
+        // declaration) and handlers report by pin number;
+        // registration above was the FRAME probe phase.
+        narf_scheduler::spawn_in_domain(event_pump(dev), DomainId::DRIVER_3);
     }
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("virtio-gpio"),

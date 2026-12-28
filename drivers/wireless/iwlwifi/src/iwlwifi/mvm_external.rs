@@ -107,7 +107,7 @@ impl Owner {
     pub(in crate::iwlwifi) async fn secure_external_using(
         &mut self,
         security: &ExternalSecurity,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if self.phase != Phase::DataPrepared || self.security.started() {
             return Err("MVM external RSNA already started or data owner not ready");
@@ -157,7 +157,7 @@ impl Owner {
     pub(in crate::iwlwifi) async fn apply_external_using(
         &mut self,
         request: Request,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<Option<(u64, Vec<u8>, bool)>, &'static str> {
         if self.phase != Phase::DataPrepared || !self.security.external() {
             return Ok(None);
@@ -224,7 +224,7 @@ impl Owner {
         &mut self,
         ethernet: &[u8],
         protected: bool,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<bool, &'static str> {
         self.fresh_data_policy(policy).await?;
         let queue = self
@@ -277,7 +277,7 @@ impl Owner {
     async fn external_key(
         &mut self,
         params: &narf_wireless::KeyParams,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let cipher = external_sme::suite_type(params.cipher).ok_or("MVM external key cipher")?;
         if sta_key_cipher_flags(cipher).is_none() {
@@ -410,7 +410,7 @@ impl Owner {
         &mut self,
         index: usize,
         pmf: bool,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
         retired: &mut Option<usize>,
     ) -> Result<(), &'static str> {
         let old = self.security.active.as_ref().unwrap().keys[index]
@@ -444,7 +444,7 @@ impl Owner {
     async fn external_igtk(
         &mut self,
         params: &narf_wireless::KeyParams,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         let cipher = external_sme::suite_type(params.cipher).ok_or("MVM external IGTK cipher")?;
         let material =
@@ -495,7 +495,7 @@ impl Owner {
         &mut self,
         idx: u8,
         pairwise: bool,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if (4..=5).contains(&idx) && !pairwise {
             let slot = usize::from(idx - 4);

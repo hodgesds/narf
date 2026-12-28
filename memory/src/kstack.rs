@@ -54,12 +54,19 @@
 //! pages to a non-FRAME domain instead, so a task running inside that
 //! domain's scope keeps a usable stack once the FRAME key is closed
 //! there — the stack is one of the named prerequisites for closing it.
-//! This slice is the mechanism only: nothing is wired into the scheduler
-//! yet, FRAME is not closed anywhere, and the trap-entry rights switch
-//! (hardware pushes the trap frame before software can widen PKRS, so a
-//! domain-keyed stack needs a FRAME trap stack or an entry switch) is
-//! the rollout remainder. Until that lands a domain stack may only be
-//! dereferenced inside its domain's scope (or a FRAME-open scope).
+//! FRAME is not closed anywhere yet: a domain stack may only be
+//! dereferenced inside its domain's scope (or a FRAME-open scope),
+//! and a trap taken on it still needs the entry rights switch
+//! (hardware pushes the trap frame before software can widen PKRS).
+//!
+//! TCB stacks (#4011 S5): [`KernelStack::alloc_tcb`] keys the leaf
+//! pages to `FRAME_TCB` (15) instead. The guarded IST, rsp0 and
+//! hardirq stacks are TCB stacks when frame confinement is on, so
+//! the CPU's trap-frame push and the handler's first pushes land
+//! on pages every admitted scope leaves reachable (domain scopes
+//! allow the TCB key; trap/IRQ scopes are built around it), and a
+//! future FRAME-closed scope can leave the key read-only for the
+//! tables while its own trap stacks are domain-keyed.
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -399,9 +406,10 @@ pub enum KstackError {
     NoSlot,
     /// The frame allocator or a page-table allocation failed.
     NoMemory,
-    /// Domain outside the 16-key hardware budget, or key 15, which
-    /// `FRAME_TCB`/`SCRATCH` still alias — nothing may be keyed 15
-    /// until that reclaim lands.
+    /// Domain outside the 16-key hardware budget, or key 15 named
+    /// as a driver domain: `FRAME_TCB` stacks go through
+    /// [`KernelStack::alloc_tcb`], which the caller gates on frame
+    /// confinement reclaiming the key from `SCRATCH`.
     BadDomain,
     /// This architecture cannot key a stack to a domain yet
     /// (aarch64: MTE-tagged SP across the context switch).
@@ -449,6 +457,27 @@ impl KernelStack {
         Self::alloc_inner(len, Some(domain))
     }
 
+    /// Allocate a zeroed `len`-byte trap stack keyed to
+    /// `FRAME_TCB` (key 15, #4011 S5): the IST, rsp0-baseline and
+    /// hardirq stacks. Separate from [`alloc_in_domain`] because
+    /// key 15 is not a driver domain — the caller must have frame
+    /// confinement on (key 15 reclaimed from `SCRATCH`, so no
+    /// module can be placed in it) before keying anything TCB.
+    /// On aarch64 there is no key to tag with (FRAME is the
+    /// untagged domain), so this is an ordinary stack.
+    ///
+    /// [`alloc_in_domain`]: KernelStack::alloc_in_domain
+    pub fn alloc_tcb(len: usize) -> Result<Self, KstackError> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self::alloc_inner(len, Some(DomainId::FRAME_TCB))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::alloc_inner(len, None)
+        }
+    }
+
     fn alloc_inner(len: usize, domain: Option<DomainId>) -> Result<Self, KstackError> {
         if len == 0 || len > KSTACK_MAX_BYTES {
             return Err(KstackError::BadLen);
@@ -456,7 +485,17 @@ impl KernelStack {
         let root = crate::bpf_text::kernel_root_for_mapping().ok_or(KstackError::NoRoot)?;
         AREA_FROZEN.store(true, Ordering::Release);
         let pages = len.div_ceil(4096);
-        let slot = MAP.lock().take().ok_or(KstackError::NoSlot)?;
+        // Dropped stacks sequester their slot until the deferred
+        // drain unmaps them; under churn, drain before slots run
+        // out, and once more on exhaustion before refusing.
+        crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
+        let slot = match MAP.lock().take() {
+            Some(slot) => slot,
+            None => {
+                crate::deferred_free::drain();
+                MAP.lock().take().ok_or(KstackError::NoSlot)?
+            }
+        };
         let base = area_base() + slot as u64 * KSTACK_SLOT_BYTES;
         for i in 0..pages {
             let frame = match crate::frame::alloc_frame() {
@@ -547,18 +586,41 @@ impl Drop for KernelStack {
         if self.len == 0 {
             return;
         }
+        // Defer the unmap (`crate::deferred_free`): drops run from
+        // RCU reclaim, the stack-depot shrinker and task teardown,
+        // under scheduler/reclaim locks a shootdown peer may be
+        // spinning on. The slot, extent and mapped-byte accounting
+        // stay published until the drain, so the slot is never
+        // reused while its pages are still mapped.
         let base = self.base();
-        let slot = ((base - area_base()) / KSTACK_SLOT_BYTES) as usize;
-        PAGES[slot].store(0, Ordering::Release);
-        DOMAIN[slot].store(0xFF, Ordering::Release);
-        MAPPED_BYTES.fetch_sub(self.len.div_ceil(4096) * 4096, Ordering::Relaxed);
-        if let Some(root) = crate::bpf_text::kernel_root_for_mapping() {
-            // SAFETY: `alloc` mapped exactly these pages; the owner is being
-            // dropped, so nothing runs on or references the stack any more.
-            unsafe { unmap_pages(root, base, self.len.div_ceil(4096)) };
-        }
-        MAP.lock().put(slot);
+        let len = core::mem::replace(&mut self.len, 0);
+        crate::deferred_free::defer_or_free(crate::deferred_free::DeferredFree::Kstack {
+            base,
+            len,
+        });
     }
+}
+
+/// The deferred half of a `KernelStack` drop: unmap the pages
+/// (broadcast invalidation), free the frames, retire the extent
+/// and return the slot.
+///
+/// # Safety
+/// `base`/`len` must be a live stack allocation whose handle was
+/// retired, with nothing running on or referencing it, and the
+/// caller must be in a context that may wait for the invalidation
+/// (the deferred-free drain).
+pub(crate) unsafe fn free_now(base: u64, len: usize) {
+    let slot = ((base - area_base()) / KSTACK_SLOT_BYTES) as usize;
+    PAGES[slot].store(0, Ordering::Release);
+    DOMAIN[slot].store(0xFF, Ordering::Release);
+    MAPPED_BYTES.fetch_sub(len.div_ceil(4096) * 4096, Ordering::Relaxed);
+    if let Some(root) = crate::bpf_text::kernel_root_for_mapping() {
+        // SAFETY: forwarded from the caller's contract; `alloc`
+        // mapped exactly these pages and the handle is retired.
+        unsafe { unmap_pages(root, base, len.div_ceil(4096)) };
+    }
+    MAP.lock().put(slot);
 }
 
 /// Unmap and free `count` pages from `base`, then any page table the range
@@ -637,6 +699,8 @@ fn smoke_kstack_guards_and_lookup() -> TestResult {
         return TestResult::Fail("overflow bit does not separate stack from guard");
     }
     drop(s);
+    // The unmap is deferred; drain is the synchronous point.
+    crate::deferred_free::drain();
     if mapped(base) || guard_hit(base - 8).is_some() {
         return TestResult::Fail("freed stack still mapped / attributed");
     }
@@ -662,6 +726,7 @@ fn smoke_kstack_churn_reclaims() -> TestResult {
         }
         drop(v);
     }
+    crate::deferred_free::drain();
     if live_stacks() != live {
         return TestResult::Fail("slots leaked");
     }
@@ -731,6 +796,7 @@ fn smoke_kstack_domain_keyed() -> TestResult {
         }
         let base = s.base();
         drop(s);
+        crate::deferred_free::drain();
         if stack_domain(base + 64).is_some() || mapped(base) {
             return TestResult::Fail("freed domain stack still registered / mapped");
         }
@@ -738,6 +804,28 @@ fn smoke_kstack_domain_keyed() -> TestResult {
         match KernelStack::alloc_in_domain(4096, DomainId::FRAME) {
             Ok(s) if s.domain().is_none() && stack_domain(s.base()).is_none() => {}
             _ => return TestResult::Fail("FRAME domain stack is not ordinary"),
+        }
+        // A TCB stack is keyed 15 and registered as such, so the
+        // guarded trap stacks' keying is pinned by the same leaf
+        // check as a domain stack's.
+        let mut tcb = match KernelStack::alloc_tcb(16 * 1024) {
+            Ok(s) => s,
+            Err(_) => return TestResult::Fail("tcb stack alloc"),
+        };
+        if tcb.domain() != Some(DomainId::FRAME_TCB)
+            || stack_domain(tcb.base() + 64) != Some(DomainId::FRAME_TCB)
+        {
+            return TestResult::Fail("tcb stack not registered to FRAME_TCB");
+        }
+        // SAFETY: read-only walk of the live kernel root.
+        let leaf = unsafe { crate::paging::leaf_flags_at(root, VirtAddr::new(tcb.base())) };
+        match leaf {
+            Some((flags, _)) if flags.pk_of() == DomainId::FRAME_TCB.raw() => {}
+            _ => return TestResult::Fail("tcb stack leaf not keyed FRAME_TCB"),
+        }
+        tcb[0] = 0xA5;
+        if tcb[0] != 0xA5 {
+            return TestResult::Fail("tcb stack not writable in FRAME context");
         }
         TestResult::Pass
     }

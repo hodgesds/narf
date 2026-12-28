@@ -44,13 +44,13 @@
 //! waits for the callbacks in flight (`async_synchronize_full`). Resume
 //! phases record errors and go on.
 
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use narf_bus::{BusAddr, BusDevice};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use super::{
     callback_failed, complete_prepared, device_async_suspend_enabled, hibernate_is_recovering,
@@ -65,13 +65,13 @@ const MAX_HELPERS: usize = 8;
 /// The registrations as one transition orders them.
 pub(super) struct Graph {
     /// `dpm_list` order: parents and suppliers before what depends on them.
-    pub(super) entries: Vec<DevicePmEntry>,
+    pub(super) entries: TcbVec<DevicePmEntry>,
     /// What each entry waits for when resuming (parent, suppliers).
-    pub(super) superiors: Vec<Vec<usize>>,
+    pub(super) superiors: TcbVec<TcbVec<usize>>,
     /// What each entry waits for when suspending (children, consumers).
-    pub(super) subordinates: Vec<Vec<usize>>,
+    pub(super) subordinates: TcbVec<TcbVec<usize>>,
     /// `is_async`: `power.async_suspend` of a device whose place is known.
-    pub(super) is_async: Vec<bool>,
+    pub(super) is_async: TcbVec<bool>,
 }
 
 /// The registration naming `addr` first: the device's own `dev_pm_ops`.
@@ -208,8 +208,14 @@ pub(super) fn build(snap: &[DevicePmEntry]) -> Graph {
     }
     Graph {
         entries: order.iter().map(|&i| snap[i].clone()).collect(),
-        superiors,
-        subordinates,
+        superiors: superiors
+            .into_iter()
+            .map(|v| v.into_iter().collect())
+            .collect(),
+        subordinates: subordinates
+            .into_iter()
+            .map(|v| v.into_iter().collect())
+            .collect(),
         is_async: order.iter().map(|&i| is_async_reg[i]).collect(),
     }
 }
@@ -219,7 +225,7 @@ const RUNNING: u8 = 1;
 const DONE: u8 = 2;
 
 /// Callback results by entry, in completion order.
-type Results = Vec<(usize, Result<(), DeviceSuspendError>)>;
+type Results = TcbVec<(usize, Result<(), DeviceSuspendError>)>;
 
 /// One phase over a [`Graph`] (`pm_transition` with its `async_error`).
 struct PhaseRun {
@@ -235,10 +241,10 @@ struct PhaseRun {
     /// on whichever CPU it runs.
     masked: bool,
     /// Callbacks not yet done among what each entry waits for.
-    pending: Vec<AtomicU32>,
-    state: Vec<AtomicU8>,
+    pending: TcbVec<AtomicU32>,
+    state: TcbVec<AtomicU8>,
     /// Async entries nothing holds back.
-    ready: IrqSafeSpinLock<VecDeque<usize>>,
+    ready: IrqSafeSpinLock<TcbDeque<usize>>,
     /// `async_error`.
     error: AtomicBool,
     /// It is the `-EBUSY` of a pending wakeup.
@@ -418,12 +424,12 @@ fn run_phase(
         state: (0..n)
             .map(|i| AtomicU8::new(if eligible[i] { IDLE } else { DONE }))
             .collect(),
-        ready: IrqSafeSpinLock::new(VecDeque::new()),
+        ready: IrqSafeSpinLock::new(TcbDeque::new()),
         error: AtomicBool::new(false),
         wakeup_pending: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
         finished: AtomicBool::new(false),
-        results: IrqSafeSpinLock::new(Vec::new()),
+        results: IrqSafeSpinLock::new(TcbVec::new()),
     });
     // Async leaves (suspend) / roots (resume) start up front.
     let walk = run.walk();
@@ -517,7 +523,7 @@ fn async_graph() -> Option<(Vec<DevicePmEntry>, Arc<Graph>)> {
     if !graph.is_async.iter().any(|&a| a) {
         return None;
     }
-    Some((snap, Arc::new(graph)))
+    Some((snap.into(), Arc::new(graph)))
 }
 
 /// `dpm_suspend` + `dpm_suspend_end` with async devices.

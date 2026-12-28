@@ -288,8 +288,10 @@ pub mod nr {
     pub const PERF_EVENT_OPEN: u32 = 336;
     pub const RECVMMSG: u32 = 337;
     pub const FANOTIFY_INIT: u32 = 338;
+    pub const FANOTIFY_MARK: u32 = 339;
     pub const PRLIMIT64: u32 = 340;
     pub const NAME_TO_HANDLE_AT: u32 = 341;
+    pub const OPEN_BY_HANDLE_AT: u32 = 342;
     pub const SYNCFS: u32 = 344;
     pub const SENDMMSG: u32 = 345;
     pub const SETNS: u32 = 346;
@@ -397,6 +399,7 @@ pub mod nr {
     pub const FILE_GETATTR: u32 = 468;
     pub const FILE_SETATTR: u32 = 469;
     pub const LISTNS: u32 = 470;
+    pub const FCHROOT: u32 = 472;
 }
 
 /// i386 `exit`.
@@ -738,6 +741,7 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         PERF_EVENT_OPEN => forward_sx(ctx, Syscall::PerfEventOpen, 0b1110),
         FANOTIFY_INIT => forward(ctx, Syscall::FanotifyInit),
         NAME_TO_HANDLE_AT => forward_sx(ctx, Syscall::NameToHandleAt, 0b10001),
+        OPEN_BY_HANDLE_AT => forward_sx(ctx, Syscall::OpenByHandleAt, 0b1),
         SYNCFS => forward_sx(ctx, Syscall::Syncfs, 0b1),
         SETNS => forward_sx(ctx, Syscall::Setns, 0b11),
         KCMP => forward_sx(ctx, Syscall::Kcmp, 0b111),
@@ -803,6 +807,7 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         FILE_GETATTR => forward_sx(ctx, Syscall::FileGetattr, 0b1),
         FILE_SETATTR => forward_sx(ctx, Syscall::FileSetattr, 0b1),
         LISTNS => forward(ctx, Syscall::Listns),
+        FCHROOT => forward_sx(ctx, Syscall::Fchroot, 0b1),
         // Compat structures, 32-bit times and split 64-bit arguments
         // (`compat_sys_*`, `sys_ia32_*`), converted in `compat32::misc`.
         TIME => super::misc::time32(ctx),
@@ -821,7 +826,7 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         FSTATFS64 => super::misc::statfs(ctx, true, true),
         SYSINFO => super::misc::sysinfo(ctx),
         TRUNCATE | FTRUNCATE | TRUNCATE64 | FTRUNCATE64 | FALLOCATE | FADVISE64 | FADVISE64_64
-        | READAHEAD | SYNC_FILE_RANGE => super::misc::split_offsets(ctx, nr),
+        | READAHEAD | SYNC_FILE_RANGE | FANOTIFY_MARK => super::misc::split_offsets(ctx, nr),
         PREADV => super::misc::preadv(ctx, Syscall::Preadv, false),
         PWRITEV => super::misc::preadv(ctx, Syscall::Pwritev, false),
         PREADV2 => super::misc::preadv(ctx, Syscall::Preadv2, true),
@@ -1493,6 +1498,9 @@ fn compat_sys_ioctl(ctx: &mut dyn TrapContext) -> Option<Syscall> {
     let native_cmd = match cmd {
         FS_IOC32_GETFLAGS => FS_IOC_GETFLAGS,
         FS_IOC32_SETFLAGS => FS_IOC_SETFLAGS,
+        // GIO_UNIMAP, PIO_UNIMAP and KDFONTOP (`vt_compat_ioctl`): the VT layer reads
+        // the structure of the i386 ABI.
+        c @ (0x4B66 | 0x4B67 | 0x4B72) => c | narf_filesystem::console_tty::COMPAT_VT_IOCTL,
         c if ioctl_layout_compatible(c) => c,
         _ => {
             let fd = ctx.args().arg0 as u32;
@@ -1539,8 +1547,12 @@ fn ioctl_layout_compatible(cmd: u32) -> bool {
         | 0x8004_5440
         | 0x5441
         // KIOCSOUND .. KDSKBLED and KDGKBDIACRUC, KDSKBDIACRUC
-        // (`vt_compat_ioctl`; KDFONTOP has a pointer in it)
+        // (`vt_compat_ioctl`)
         | 0x4B2F..=0x4B65
+        // PIO_UNIMAPCLR, GIO_UNISCRNMAP, PIO_UNISCRNMAP, GIO_CMAP, PIO_CMAP
+        | 0x4B68..=0x4B6A
+        | 0x4B70
+        | 0x4B71
         | 0x4BFA
         | 0x4BFB
         // VT_OPENQRY .. VT_SETACTIVATE, VT_GETCONSIZECSRPOS

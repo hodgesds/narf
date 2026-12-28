@@ -147,6 +147,8 @@ struct Cache {
     /// When each entry was last reported (cfg80211 `bss->ts`), by BSSID and
     /// frequency. An entry without a stamp counts as reported now.
     seen: Vec<([u8; 6], u32, u64)>,
+    /// cfg80211 `rdev->bss_generation`: another number after `results` changed.
+    generation: u32,
 }
 /// `IEEE80211_SCAN_RESULT_EXPIRE` (30 * HZ).
 const SCAN_RESULT_EXPIRE_NS: u64 = 30_000_000_000;
@@ -169,6 +171,7 @@ impl Cache {
         now: u64,
         scan_done: bool,
     ) {
+        self.generation = self.generation.wrapping_add(1);
         for (bss, ies) in results {
             let key = (bss.bssid, bss.frequency_mhz);
             match self.seen.iter_mut().find(|e| (e.0, e.1) == key) {
@@ -222,6 +225,7 @@ impl Cache {
             }
         }
         let seen = &self.seen;
+        let before = self.results.len();
         self.results.retain(|(bss, _)| {
             Some(bss.bssid) == held
                 || seen
@@ -229,6 +233,9 @@ impl Cache {
                     .find(|e| (e.0, e.1) == (bss.bssid, bss.frequency_mhz))
                     .is_none_or(|e| now.saturating_sub(e.2) < SCAN_RESULT_EXPIRE_NS)
         });
+        if self.results.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.retain_stamps();
     }
     fn retain_stamps(&mut self) {
@@ -308,6 +315,7 @@ fn merge_scheduled_results(
             busy: false,
             results: Vec::new(),
             seen: Vec::new(),
+            generation: 0,
         };
         cache.merge(results, None, now, false);
         caches.push(cache);
@@ -364,6 +372,7 @@ fn begin_operation(name: &str, namespace: u64, index: u32) -> Result<OperationGu
             busy: true,
             results: Vec::new(),
             seen: Vec::new(),
+            generation: 0,
         });
     }
     Ok(OperationGuard(name.into(), index, namespace))
@@ -1462,7 +1471,22 @@ pub(super) fn handle(
     dump: bool,
     context: RequestContext<'_>,
 ) -> Result<Vec<GenlReply>, i32> {
-    route(command, bytes, dump, context, None)
+    if dump {
+        let mut replies = self::dump(command, bytes, &Window::all(), context)?;
+        replies.retain(|reply| reply.command != Window::LEFT_OUT);
+        return Ok(replies);
+    }
+    route(command, bytes, None, context, None)
+}
+
+/// What a dump of `command` lists in `window`.
+pub(super) fn dump(
+    command: u8,
+    bytes: &[u8],
+    window: &Window,
+    context: RequestContext<'_>,
+) -> Result<Vec<GenlReply>, i32> {
+    route(command, bytes, Some(window), context, None)
 }
 
 pub(super) fn deferred_handle(
@@ -1472,18 +1496,22 @@ pub(super) fn deferred_handle(
     context: RequestContext<'_>,
     slot: &narf_net::netlink_generic::DeferredRequest,
 ) -> Result<Vec<GenlReply>, i32> {
-    route(command, bytes, dump, context, Some(slot))
+    if dump {
+        // Dumps go through `dump`.
+        return Err(EOPNOTSUPP);
+    }
+    route(command, bytes, None, context, Some(slot))
 }
 
 fn route(
     command: u8,
     bytes: &[u8],
-    dump: bool,
+    dump: Option<&Window>,
     context: RequestContext<'_>,
     deferred: Option<&narf_net::netlink_generic::DeferredRequest>,
 ) -> Result<Vec<GenlReply>, i32> {
     if command == 9 {
-        if dump {
+        if dump.is_some() {
             return Err(EOPNOTSUPP);
         }
         return ap_key_async::handle(bytes, context, deferred);
@@ -1518,10 +1546,10 @@ fn route(
     if matches!(command, REMAIN_ON_CHANNEL | CANCEL_REMAIN_ON_CHANNEL) {
         return roc_handle(command, bytes, context, deferred);
     }
-    if command == FRAME_WAIT_CANCEL && !dump {
+    if command == FRAME_WAIT_CANCEL && dump.is_none() {
         return mgmt_rx::cancel_wait(bytes, context);
     }
-    if command == hw_timestamp::SET_HW_TIMESTAMP && !dump {
+    if command == hw_timestamp::SET_HW_TIMESTAMP && dump.is_none() {
         return hw_timestamp::handle(bytes, context, deferred);
     }
     if matches!(
@@ -1552,13 +1580,13 @@ fn route(
     {
         return station_handle(command, bytes, context, deferred);
     }
-    if command == mlo::SET_TID_TO_LINK_MAPPING && !dump {
+    if command == mlo::SET_TID_TO_LINK_MAPPING && dump.is_none() {
         return mlo::set_ttlm(bytes, context);
     }
-    if matches!(command, tdls::TDLS_MGMT | tdls::TDLS_OPER) && !dump {
+    if matches!(command, tdls::TDLS_MGMT | tdls::TDLS_OPER) && dump.is_none() {
         return tdls::handle(command, bytes, context);
     }
-    if command == pmsr::PEER_MEASUREMENT_START && !dump {
+    if command == pmsr::PEER_MEASUREMENT_START && dump.is_none() {
         return pmsr::handle(bytes, context, deferred);
     }
     // nl80211_new_station on a station interface admits only TDLS peers.
@@ -1594,7 +1622,7 @@ fn route(
     if matches!(command, SET_INTERFACE | GET_STATION) {
         return interface_handle(command, bytes, dump, context);
     }
-    if matches!(command, ibss::JOIN_IBSS | ibss::LEAVE_IBSS) && !dump {
+    if matches!(command, ibss::JOIN_IBSS | ibss::LEAVE_IBSS) && dump.is_none() {
         return ibss::handle(command, bytes, context);
     }
     if !matches!(command, SCAN | GET_SCAN | CONNECT | DISCONNECT) {
@@ -1627,9 +1655,7 @@ fn route(
         })
         .ok_or(ENODEV)?;
     if command == GET_SCAN {
-        if !dump {
-            return Err(EOPNOTSUPP);
-        }
+        let window = dump.ok_or(EOPNOTSUPP)?;
         let connected = iface.connected_bssid();
         let now = narf_time::wall::monotonic_ns();
         let mut caches = CACHE.lock();
@@ -1640,10 +1666,12 @@ fn route(
             return Ok(Vec::new());
         };
         // `nl80211_dump_scan` -> `cfg80211_bss_expire` before the first entry.
-        cache.expire(connected, now);
-        return Ok(cache
-            .results
-            .iter()
+        if window.skip == 0 {
+            cache.expire(connected, now);
+        }
+        window.generation.set(cache.generation.max(1));
+        return Ok(window
+            .of(cache.results.iter())
             .map(|(bss, ies)| {
                 scan_reply(
                     index,
@@ -1655,7 +1683,7 @@ fn route(
             })
             .collect());
     }
-    if dump {
+    if dump.is_some() {
         return Err(EOPNOTSUPP);
     }
     let admin = authority(&context, iface.as_ref())?;
@@ -1701,7 +1729,7 @@ fn route(
         }
         Operation::Scan(_) | Operation::ScanFlagged(..) => {}
     }
-    narf_scheduler::spawn(async move {
+    crate::wiphy_work::spawn(iface.wiphy_id(), async move {
         let _guard = guard;
         execute(iface, admin, namespace, index, operation).await;
     });
@@ -2254,19 +2282,20 @@ fn roc_handle(
 /// cached physical-radio counters here and schedules the target refresh on
 /// its runtime worker; generic-netlink may itself be running in an executor
 /// poll and must not synchronously re-enter WMI completion processing.
-fn survey_handle(bytes: &[u8], dump: bool, namespace: u64) -> Result<Vec<GenlReply>, i32> {
-    if !dump {
-        return Err(EOPNOTSUPP);
-    }
+fn survey_handle(
+    bytes: &[u8],
+    dump: Option<&Window>,
+    namespace: u64,
+) -> Result<Vec<GenlReply>, i32> {
+    let window = dump.ok_or(EOPNOTSUPP)?;
     let attrs = attributes(bytes)?;
     reject_unknown(&attrs, &[3])?; // NL80211_ATTR_IFINDEX
     let (ifindex, iface) = netdev_from_attrs(&attrs, namespace)?;
     if !iface.supports_survey() {
         return Err(EOPNOTSUPP);
     }
-    Ok(iface
-        .survey_info()
-        .into_iter()
+    Ok(window
+        .of(iface.survey_info().into_iter())
         .map(|survey| {
             let mut info = Vec::new();
             // enum nl80211_survey_info: FREQUENCY=1, NOISE=2, IN_USE=3,
@@ -2908,17 +2937,21 @@ fn virtual_interface_handle(
                     .any(|iface| iface.name() == name)
             };
             if routes_async_control(radio.as_ref(), iftype) {
-                if !narf_net::iface::dev_valid_name(name) {
-                    return Err(EINVAL);
-                }
-                if in_use(name) || narf_net::iface::lookup(name).is_some() {
+                // The driver knows it by a key, as it does a device, so a device
+                // of another namespace is not in its way.
+                let kept = narf_net::iface::keep_name(name)?;
+                let taken = crate::registry::list().iter().any(|iface| {
+                    iface.control_namespace().is_some()
+                        && iface.name().split(':').next() == kept.as_str().split(':').next()
+                });
+                if taken {
                     return Err(EEXIST);
                 }
                 return virtual_async::create(
                     radio,
                     admin,
                     context.net_ns_id,
-                    name.into(),
+                    kept,
                     iftype,
                     mac,
                     deferred,
@@ -3020,7 +3053,7 @@ fn virtual_interface_errno(error: crate::WirelessError) -> i32 {
 fn interface_handle(
     command: u8,
     bytes: &[u8],
-    dump: bool,
+    dump: Option<&Window>,
     context: RequestContext<'_>,
 ) -> Result<Vec<GenlReply>, i32> {
     let attrs = attributes(bytes)?;
@@ -3107,7 +3140,7 @@ fn interface_handle(
         }
         GET_STATION => {
             let (index, iface) = netdev_from_attrs(&attrs, context.net_ns_id)?;
-            let wanted = if dump {
+            let wanted = if dump.is_some() {
                 None
             } else {
                 Some(mac_attr(&attrs, 6)?.ok_or(EINVAL)?)
@@ -3118,7 +3151,11 @@ fn interface_handle(
                 match wanted {
                     Some(peer) if iface.ap_station_info(peer).is_some() => alloc::vec![peer],
                     Some(_) => return Err(ENOENT),
-                    None => iface.ap_station_macs(),
+                    None => {
+                        let all = Window::all();
+                        let window = dump.unwrap_or(&all);
+                        window.of(iface.ap_station_macs().into_iter()).collect()
+                    }
                 }
             } else {
                 // An MLO AP station is keyed by the AP MLD address
@@ -3127,10 +3164,12 @@ fn interface_handle(
                     .mlo_connection()
                     .map(|mlo| mlo.ap_mld)
                     .or_else(|| iface.connected_bssid());
-                let Some(peer) = peer.filter(|peer| wanted.is_none_or(|w| w == *peer)) else {
-                    return if dump { Ok(Vec::new()) } else { Err(ENOENT) };
-                };
-                alloc::vec![peer]
+                let peer = peer.filter(|peer| wanted.is_none_or(|w| w == *peer));
+                match (peer, dump) {
+                    (peer, Some(window)) => window.of(peer.into_iter()).collect(),
+                    (Some(peer), None) => alloc::vec![peer],
+                    (None, None) => return Err(ENOENT),
+                }
             };
             let mut replies = Vec::new();
             for peer in peers {
@@ -3140,7 +3179,10 @@ fn interface_handle(
                 let tracked = if ap {
                     match iface.ap_station_info(peer) {
                         Some(info) => info,
-                        None if dump => continue,
+                        None if dump.is_some() => {
+                            replies.push(Window::left_out());
+                            continue;
+                        }
                         None => return Err(ENOENT),
                     }
                 } else {
@@ -3519,6 +3561,11 @@ async fn current_mlme<F: core::future::Future>(
     }
 }
 
+/// [`run_mlme`] as a task, in its place among the requests of the radio.
+fn spawn_mlme(iface: Arc<dyn crate::WirelessNetIface>, ns: u64, index: u32, exec: MlmeExec) {
+    crate::wiphy_work::spawn(iface.wiphy_id(), run_mlme(iface, ns, index, exec));
+}
+
 async fn run_mlme(iface: Arc<dyn crate::WirelessNetIface>, ns: u64, index: u32, exec: MlmeExec) {
     if !current_link(iface.as_ref(), ns, index) {
         return;
@@ -3772,12 +3819,7 @@ fn mlme_handle(
             if matches!(iface.current_iftype(), 3 | 9) && iface.ap_control_generation().is_some() {
                 return ap_async::defer_frame(iface, admin, deferred, ns, index, cookie, request);
             }
-            narf_scheduler::spawn(run_mlme(
-                iface,
-                ns,
-                index,
-                MlmeExec::MgmtTx { cookie, request },
-            ));
+            spawn_mlme(iface, ns, index, MlmeExec::MgmtTx { cookie, request });
             // Return the cookie synchronously, as cfg80211's nl80211_tx_mgmt does.
             let mut attrs = Vec::new();
             push_attr(&mut attrs, 88, &cookie.to_ne_bytes());
@@ -3790,12 +3832,7 @@ fn mlme_handle(
             reject_unknown(&attrs, &[3, 6, 52, 72, 76])?;
             let bssid = require_peer(&attrs)?;
             let status = u16_attr(&attrs, 72)?.ok_or(EINVAL)?;
-            narf_scheduler::spawn(run_mlme(
-                iface,
-                ns,
-                index,
-                MlmeExec::ExternalAuth { bssid, status },
-            ));
+            spawn_mlme(iface, ns, index, MlmeExec::ExternalAuth { bssid, status });
             Ok(Vec::new())
         }
         AUTHENTICATE | ASSOCIATE | DEAUTHENTICATE | DISASSOCIATE => {
@@ -3912,7 +3949,7 @@ fn sme_command(
                 auth_data: auth_data.unwrap_or(&[]).to_vec(),
                 ie: attr(attrs, 42).unwrap_or(&[]).to_vec(),
             };
-            narf_scheduler::spawn(run_mlme(iface, ns, index, MlmeExec::Authenticate(request)));
+            spawn_mlme(iface, ns, index, MlmeExec::Authenticate(request));
             Ok(Vec::new())
         }
         ASSOCIATE => {
@@ -3980,7 +4017,7 @@ fn sme_command(
                 control_port: port,
                 privacy: !matches!(bss.security, crate::scan::BssSecurity::Open),
             };
-            narf_scheduler::spawn(run_mlme(iface, ns, index, MlmeExec::Associate(request)));
+            spawn_mlme(iface, ns, index, MlmeExec::Associate(request));
             Ok(Vec::new())
         }
         _ => {
@@ -4013,7 +4050,7 @@ fn sme_command(
                 }
                 MlmeExec::Disassociate { peer, reason }
             };
-            narf_scheduler::spawn(run_mlme(iface, ns, index, exec));
+            spawn_mlme(iface, ns, index, exec);
             Ok(Vec::new())
         }
     }

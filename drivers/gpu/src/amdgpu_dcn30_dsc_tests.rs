@@ -14,7 +14,8 @@ fn dcn303_dsc_power_avoids_removed_registers() -> TestResult {
     bench.model.0.lock().forbidden.push(d2(0x80)..=d2(0xb5));
     let regs = Regs {
         window: crate::amdgpu_reg_window::Window::new(bench.gpu.regs),
-        authority: narf_capabilities::Cap::bootstrap(),
+        authority: narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     };
     let mut dsc = Dsc::new(regs, u64::from(d2(0)) * 4)
         .for_profile(crate::amdgpu_dcn_profile::Profile::Dcn303);

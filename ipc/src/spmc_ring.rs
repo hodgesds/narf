@@ -26,7 +26,6 @@
 //! consumers CAS-claim a slot whose `seq == pos + 1`, take the value,
 //! then release-store `seq = pos + N` to mark the slot reusable.
 
-use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -34,6 +33,7 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -258,11 +258,11 @@ pub enum SpmcRingRecvError {
 
 /// Producer handle — single-owner.
 pub struct SpmcRingProducer<T: Send + 'static, const N: usize> {
-    ring: Arc<SpmcRing<T, N>>,
+    ring: TcbArc<SpmcRing<T, N>>,
     _not_sync: PhantomData<*const ()>,
 }
 
-// SAFETY: the producer owns an `Arc<SpmcRing<T, N>>` (Send when
+// SAFETY: the producer owns an `TcbArc<SpmcRing<T, N>>` (Send when
 // `T: Send`) plus a hint-only `PhantomData<*const ()>` that keeps the
 // handle !Sync but is never dereferenced. Moving the single-owner
 // producer to another thread is therefore sound.
@@ -379,7 +379,7 @@ impl<'p, T: Send + 'static, const N: usize> Future for SpmcRingSendFuture<'p, T,
 /// Consumer handle — `Clone` so N tasks can drain in parallel.
 /// `Send + Sync`.
 pub struct SpmcRingConsumer<T: Send + 'static, const N: usize> {
-    ring: Arc<SpmcRing<T, N>>,
+    ring: TcbArc<SpmcRing<T, N>>,
 }
 
 impl<T: Send + 'static, const N: usize> core::fmt::Debug for SpmcRingConsumer<T, N> {
@@ -394,7 +394,7 @@ impl<T: Send + 'static, const N: usize> Clone for SpmcRingConsumer<T, N> {
     fn clone(&self) -> Self {
         self.ring.consumers.fetch_add(1, Ordering::Relaxed);
         Self {
-            ring: Arc::clone(&self.ring),
+            ring: self.ring.clone(),
         }
     }
 }
@@ -508,10 +508,10 @@ impl<'c, T: Send + 'static, const N: usize> Future for SpmcRingRecvFuture<'c, T,
 /// Allocate a fresh ring and return a producer / consumer pair.
 pub fn spmc_ring_channel<T: Send + 'static, const N: usize>(
 ) -> (SpmcRingProducer<T, N>, SpmcRingConsumer<T, N>) {
-    let ring = Arc::new(SpmcRing::<T, N>::new());
+    let ring = TcbArc::new(SpmcRing::<T, N>::new());
     (
         SpmcRingProducer {
-            ring: Arc::clone(&ring),
+            ring: ring.clone(),
             _not_sync: PhantomData,
         },
         SpmcRingConsumer { ring },

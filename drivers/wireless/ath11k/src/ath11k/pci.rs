@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! ath11k PCI probe.
 //!
@@ -976,7 +977,7 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
         0,
         mhi_host::errno::EINVAL,
     ))?;
-    let (fw, api) = load_firmware(s.fw_dir).await?;
+    let (fw, api) = super::future_heap::build(|| load_firmware(s.fw_dir)).await?;
     let params = ControllerParams::ath11k(s.io.mmio.len.min(u32::MAX as u64) as u32, s.nr_irqs);
     let mut ctrl = MhiController::new(Bar0Mhi { io: s.io }, cfg, params)?;
     if pci_ops_have_wakeup(s.device) {
@@ -993,7 +994,7 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
             params.timeout_ms
         );
         ctrl.set_firmware(fw);
-        ctrl.sync_power_up().await?;
+        super::future_heap::build(|| ctrl.sync_power_up()).await?;
         // ath11k_pci_start → ath11k_pci_select_static_window.
         if s.io.static_window.is_some() {
             s.io.write(
@@ -1002,13 +1003,13 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
                 true,
             );
         }
-        ctrl.prepare_for_transfer("IPCR").await
+        super::future_heap::build(|| ctrl.prepare_for_transfer("IPCR")).await
     }
     .await;
     if let Err(e) = result {
         // A failed MHI start can still have live BHIe/context DMA.  Reset the
         // function before this owner drops those allocations.
-        abort_mhi_bring_up(&mut ctrl).await;
+        super::future_heap::build(|| abort_mhi_bring_up(&mut ctrl)).await;
         return Err(e);
     }
     let st = ctrl.stats;
@@ -1037,7 +1038,7 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
 /// never meaningful after that task gives up.  Clear both along with the
 /// public readiness state after the controller has reset the device.
 async fn abort_mhi_bring_up(ctrl: &mut MhiController<Bar0Mhi>) {
-    ctrl.abort_bring_up().await;
+    super::future_heap::build(|| ctrl.abort_bring_up()).await;
     reset_mhi_task_state();
 }
 
@@ -1062,10 +1063,12 @@ fn reset_mhi_task_state() {
 pub async fn mhi_task(s: MhiStart) {
     use core::fmt::Write as _;
     MHI_UP.store(false, Ordering::Release);
-    match mhi_bring_up(s).await {
+    // Dyn heap futures (#4035): awaiting the stages directly inlines
+    // their polls into this frame (24 KiB, head of the worst path).
+    match super::future_heap::build(|| mhi_bring_up(s)).await {
         Ok((ctrl, api)) => {
             MHI_UP.store(true, Ordering::Release);
-            wlfw_bring_up(ctrl, s, api).await;
+            super::future_heap::build(|| wlfw_bring_up(ctrl, s, api)).await;
         }
         Err(e) => {
             // `load_firmware` and `MhiController::new` can fail before an
@@ -1109,7 +1112,7 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
     diag::set_wifi_stage(WifiStage::Control);
     let Some(fw) = wlfw::NarfFirmware::new() else {
         let mut ctrl = ctrl;
-        abort_mhi_bring_up(&mut ctrl).await;
+        super::future_heap::build(|| abort_mhi_bring_up(&mut ctrl)).await;
         return wlfw_fail(wlfw::WlfwError::new(
             wlfw::step::NO_FW_AUTHORITY,
             0,
@@ -1152,7 +1155,7 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
         None => cfg,
     }) else {
         let mut ctrl = ctrl;
-        abort_mhi_bring_up(&mut ctrl).await;
+        super::future_heap::build(|| abort_mhi_bring_up(&mut ctrl)).await;
         return wlfw_fail(wlfw::WlfwError::new(
             wlfw::step::UNSUPPORTED,
             0,
@@ -1165,7 +1168,7 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
     };
     // ab->fw (ath11k_qmi_m3_load takes the M3 IE from it).
     w.fw_api = api;
-    match w.run_to_fw_ready().await {
+    match super::future_heap::build(|| w.run_to_fw_ready()).await {
         Ok(info) => {
             let st = w.client.stats;
             let _ = writeln!(
@@ -1189,12 +1192,12 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
                 st.bad_frames
             );
             // Linux: ath11k_core_qmi_firmware_ready.
-            super::core::pci_start(w, smbios.alpha2).await;
+            super::future_heap::build(|| super::core::pci_start(w, smbios.alpha2)).await;
         }
         Err(e) => {
             // The QMI owner has handed target-memory DMA to firmware by this
             // point on several failure paths.  Stop MHI before `w` drops it.
-            abort_mhi_bring_up(&mut w.client.pipe).await;
+            super::future_heap::build(|| abort_mhi_bring_up(&mut w.client.pipe)).await;
             wlfw_fail(e);
         }
     }
@@ -1482,9 +1485,8 @@ fn spawn_mhi_task(s: MhiStart) {
 /// the post-reset bus-master step enable what they own. The module build
 /// gets the same from `narf_pci_prepare_probe`.
 fn pci_enable_device(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
-    narf_bus::pci::prepare_memory_probe(cap, device)
-        .map(|_| ())
-        .map_err(|_| ProbeError::PciConfiguration)
+    narf_bus::pci::prepare_memory_probe(cap, device).map_err(|_| ProbeError::PciConfiguration)?;
+    super::platform::dma::configure(device).map_err(|_| ProbeError::PciConfiguration)
 }
 
 #[cfg(feature = "builtin")]
@@ -1668,15 +1670,16 @@ unsafe fn alloc_msi(
     for i in 0..state.n_vectors {
         let v = state.base_irq + i;
         match mhi_vector_cookie(state.config, state.ep_base_data, state.n_vectors, i) {
-            Some(cookie) => crate::ath11k::platform::irq::install_handler_named(
+            Some(cookie) => crate::ath11k::platform::irq::install_handler_named_domain(
                 v,
                 "ath11k-mhi",
                 cookie,
                 mhi_msi_irq,
+                9,
             ),
-            None => {
-                crate::ath11k::platform::irq::install_handler_named(v, "ath11k", i as u64, msi_irq)
-            }
+            None => crate::ath11k::platform::irq::install_handler_named_domain(
+                v, "ath11k", i as u64, msi_irq, 9,
+            ),
         }
     }
     // SAFETY: caller owns cfg space exclusively.
@@ -1815,6 +1818,17 @@ pub fn is_probed() -> bool {
     CONTROLLER.lock().is_some()
 }
 
+/// The vector of the bound controller's first DP group. The groups share one
+/// service loop, and the vectors of a block are delivered to one CPU.
+#[cfg(feature = "builtin")]
+pub(super) fn dp_vector() -> Option<u8> {
+    with_controller(|d| {
+        let (_, _, base) = d.msi.config.user_assignment("DP", d.msi.ep_base_data)?;
+        Some(d.msi.base_irq + base as u8)
+    })
+    .flatten()
+}
+
 /// Borrow the bound controller (None if unbound).
 pub fn with_controller<R>(f: impl FnOnce(&Ath11kDevice) -> R) -> Option<R> {
     CONTROLLER.lock().as_ref().map(f)
@@ -1850,7 +1864,8 @@ mod native_authority_tests {
                 cfg_phys: narf_memory::PhysAddr::new(0),
             },
         };
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let io = NativeIo {
             static_window: None,
             device,
@@ -1958,7 +1973,8 @@ mod native_authority_tests {
         let io = NativeIo {
             static_window: None,
             device,
-            cap: Cap::<BusDeviceCap, Write>::bootstrap(),
+            cap: Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             mmio: MmioRegion {
                 phys: narf_memory::PhysAddr::new(0),
                 virt: words.as_mut_ptr() as u64,
@@ -2046,7 +2062,8 @@ mod native_authority_tests {
         let io = NativeIo {
             static_window: None,
             device,
-            cap: Cap::<BusDeviceCap, Write>::bootstrap(),
+            cap: Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             mmio: MmioRegion {
                 phys: narf_memory::PhysAddr::new(0),
                 virt: words.as_mut_ptr() as u64,
@@ -2114,7 +2131,8 @@ mod native_authority_tests {
                 cfg_phys: physical,
             },
         };
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         if pci_enable_device(&device, &cap).is_err() {
             return TestResult::Fail("pci_enable_device refused a D3hot function");
         }

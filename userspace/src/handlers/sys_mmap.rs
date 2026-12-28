@@ -28,8 +28,7 @@ fn try_raw_region_backing(
         backing.reserve_slot(index).map_err(|_| ())?;
         *backing
             .get_mut(index)
-            .expect("reserved region-backing slot disappeared") =
-            narf_memory::PhysAddr::new(raw);
+            .expect("reserved region-backing slot disappeared") = narf_memory::PhysAddr::new(raw);
     }
     Ok(backing)
 }
@@ -106,7 +105,7 @@ fn prepare_anonymous_population(
     }
     for (index, slot) in phys.iter_mut().enumerate() {
         let position = (base >> 12).wrapping_add(index as u64);
-        let Ok(frame) = narf_memory::alloc_new_mapping_frame(None, position, false) else {
+        let Ok(frame) = narf_memory::alloc_new_mapping_frame(None, position) else {
             break;
         };
         let frame_phys = frame.start_address();
@@ -288,14 +287,14 @@ fn publish_in_transaction<T>(
     publish: impl FnOnce() -> Result<T, narf_memory::AddressSpaceError>,
 ) -> Result<T, narf_memory::AddressSpaceError> {
     let id = as_ref.identity();
-    // What the mapping replaces is closed with none of these locks held.
+    // What the mapping replaces, and itself if it fails at the end, is closed with
+    // none of these locks held.
     let _closing = crate::mapped_file::CloseRetired(id);
     let _quiesced = check.destructive_fixed.then(|| as_ref.quiesce_swap());
     let held = check.fixed_shm.map(|shm| shm.transaction.lock());
     let transaction = || {
         as_ref.with_vma_transaction(|| {
-            if check.destructive_fixed && crate::mapped_file::split_refused(id, base, base + len)
-            {
+            if check.destructive_fixed && crate::mapped_file::split_refused(id, base, base + len) {
                 check.refused.set(true);
                 return Err(narf_memory::AddressSpaceError::Overlap);
             }
@@ -414,25 +413,18 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // mmap and reports EBADF — not EACCES/EINVAL. A caller that opened O_PATH
     // to inspect a path and then tried to map it must be told the descriptor
     // is unusable, which is what sends it back through a real open(2).
-    let file = if !anonymous {
+    let (file, description) = if !anonymous {
         // This is NARF's `fget`: retain the open-file description once and
         // carry that exact object through validation and VMA publication. A
-        // later close or fd-number reuse must not change either the access
-        // mode just authorized or the FileOps object ultimately mapped.
-        let Some((ops, status_flags)) = (if fd >= 0 {
-            fd::with_table(current_task_id(), |table| {
-                table
-                    .get(fd as u32)
-                    .map(|entry| (Arc::clone(&entry.ops), entry.status_flags))
-            })
-            .flatten()
-        } else {
-            None
-        })
-        else {
+        // later close or fd-number reuse must not change the access mode just
+        // authorized, the FileOps object ultimately mapped, or the open file
+        // that the mapping holds.
+        let found = u32::try_from(fd).ok();
+        let Some(found) = found.and_then(|fd| fd::lookup(current_task_id(), fd)) else {
             ctx.set_return(errno_ret(EBADF));
             return;
         };
+        let status_flags = found.description.status_flags();
         // `fget` masks out FMODE_PATH. An O_PATH description has neither
         // read nor write mapping authority, so it remains EBADF rather than
         // being misreported as an ordinary EACCES denial.
@@ -454,9 +446,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EINVAL));
             return;
         }
-        Some((ops, status_flags))
+        (Some((found.ops, status_flags)), Some(found.description))
     } else {
-        None
+        (None, None)
     };
 
     let huge_size = if flags & MAP_HUGETLB != 0 {
@@ -475,6 +467,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         narf_memory::hugepage::HugeSize::M2 => narf_memory::hugepage::HUGEPAGE_2M_BYTES,
         narf_memory::hugepage::HugeSize::G1 => narf_memory::hugepage::HUGEPAGE_1G_BYTES,
     });
+    // `vm_mmap_pgoff` -> `fsnotify_mmap_perm`, ahead of `do_mmap`.
+    if let Some(description) = &description {
+        if let Err(errno) = crate::fsnotify::hooks::may_map(description, offset, args.arg1) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
     // Linux do_mmap rejects an exact zero length before rounding and before
     // get_unmapped_area validates MAP_FIXED. Never promote it to one page.
     if args.arg1 == 0 {
@@ -483,11 +482,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     }
     // `path_noexec(&file->f_path)`, decided once for the mapping: it refuses
     // `PROT_EXEC` below and clears the mapping's `VM_MAYEXEC`.
-    let noexec = file.as_ref().is_some_and(|(ops, _)| {
-        let description =
-            fd::with_table(current_task_id(), |table| table.description(fd as u32)).flatten();
-        path_noexec(&**ops, description.as_deref())
-    });
+    let noexec =
+        (file.as_ref()).is_some_and(|(ops, _)| path_noexec(&**ops, description.as_deref()));
     // `mm/mmap.c::do_mmap`:
     //
     // ```text
@@ -510,9 +506,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // non-executable object into an EPERM. A driver that never admits
     // `PROT_EXEC` (`mmap_max_prot`, NARF's `VM_MAYEXEC` cleared by the
     // driver) gets none either, rather than an EACCES from it.
-    let file_allows_exec = file.as_ref().is_none_or(|(ops, _)| {
-        !noexec && ops.mmap_max_prot(offset) & PROT_EXEC != 0
-    });
+    let file_allows_exec = file
+        .as_ref()
+        .is_none_or(|(ops, _)| !noexec && ops.mmap_max_prot(offset) & PROT_EXEC != 0);
     if prot & PROT_READ != 0 && current_personality() & READ_IMPLIES_EXEC != 0 && file_allows_exec {
         prot |= PROT_EXEC;
     }
@@ -610,9 +606,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         && anonymous
         && map_type == MAP_PRIVATE
         && huge_size.is_none()
-        && !(flags & MAP_POPULATE != 0
-            && flags & MAP_NONBLOCK == 0
-            && (prot & 0b111) != 0);
+        && !(flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0 && (prot & 0b111) != 0);
     // The ordinary lazy private-anonymous path selects and publishes a
     // reusable Linux-style VMA gap atomically after its fallible backing
     // metadata has been prepared. Every other no-hint mapping (file, shared,
@@ -723,15 +717,14 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
         // "Make sure we don't allow writing to an active swap file".
-        if (map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE)
-            && prot & PROT_WRITE != 0
-        {
+        if (map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE) && prot & PROT_WRITE != 0 {
             if let Err(errno) = swapfile_check(ops.as_ref()) {
                 ctx.set_return(errno_ret(errno));
                 return;
             }
         }
-        // "Make sure we don't allow writing to an append-only file.."
+        // "Make sure we don't allow writing to an append-only file..", now or
+        // after an mprotect(2).
         if (map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE)
             && access_mode != crate::fd::O_RDONLY
             && ops.inode_flags() & narf_filesystem::FS_APPEND_FL != 0
@@ -782,9 +775,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // Only a descriptor open for writing lets a shared mapping (now, or after
     // an `mprotect`) store to the file's pages.
     let shared = map_type == MAP_SHARED || map_type == MAP_SHARED_VALIDATE;
-    let fd_writable = file.as_ref().is_some_and(|(_, status_flags)| {
-        *status_flags & crate::fd::O_ACCMODE == crate::fd::O_RDWR
-    });
+    let fd_writable = file
+        .as_ref()
+        .is_some_and(|(_, status_flags)| *status_flags & crate::fd::O_ACCMODE == crate::fd::O_RDWR);
     if let Some((ops, _)) = file.as_ref().filter(|_| shared && fd_writable) {
         if let Some(prepared) = ops.prepare_shared_writable_mmap() {
             match poll_blocking(prepared) {
@@ -816,6 +809,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         let pinned = ops.mmap_pinned_file(Arc::clone(&ops));
         (pinned, status_flags)
     });
+    let opened = opened_ops.as_ref().zip(description.as_deref());
+    // Every `->mmap` of a file in the page cache ends in `file_accessed`.
+    let accessed = || {
+        if let Some((ops, description)) = opened {
+            description.accessed(&**ops);
+        }
+    };
 
     // `fs/proc/task_mmu.c::show_map_vma` prints, for every VMA with a
     // `vm_file`, the inode's `i_sb->s_dev` and `i_ino` and the file's path.
@@ -826,23 +826,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     //
     // A memfd has no open path; `show_map_vma` prints its `d_path`,
     // `/memfd:<name> (deleted)`.
-    let description = file.as_ref().and_then(|_| {
-        fd::with_table(current_task_id(), |table| table.description(fd as u32)).flatten()
-    });
-    // Every `->mmap` of a file in the page cache ends in `file_accessed`.
-    let accessed = || {
-        if let (Some(description), Some(ops)) = (&description, &opened_ops) {
-            description.accessed(&**ops);
-        }
-    };
-    // Held until the mapping has it.
-    let writer = (description.as_ref()).and_then(|description| description.write_count());
     let provenance = file.as_ref().map(|(ops, _)| {
         Arc::new(crate::mapped_file::MappingProvenance {
             device: ops.inode_attrs().dev,
             inode: ops.ino(),
             // `d_path`, as it reads when the mapping is made.
-            pathname: crate::mqueue::fd_name(current_task_id(), fd as u32)
+            pathname: (description.as_ref())
+                .and_then(|description| description.name())
                 .map(|name| {
                     if name.deleted {
                         alloc::format!("{} (deleted)", name.path)
@@ -853,7 +843,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 .or_else(|| internal_file_path(&**ops)),
             writable: shared && fd_writable,
             _mount: (description.as_ref()).and_then(|description| description.mount_reference()),
-            writer: writer.as_ref().map(Arc::downgrade),
+            // This call holds it until the mapping does.
+            file: description.as_ref().map(Arc::downgrade),
         })
     });
     // Filesystem identity callbacks run before every VMA/owner transaction.
@@ -908,9 +899,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // This is the arm sealing exists for: "Modifying a VMA via
     // mmap(MAP_FIXED)" is listed alongside munmap and mremap as an operation
     // that can put different contents at an address the caller trusted.
-    if destructive_fixed
-        && handler_sys_mseal::range_is_sealed(as_ref.identity(), base, len)
-    {
+    if destructive_fixed && handler_sys_mseal::range_is_sealed(as_ref.identity(), base, len) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
@@ -920,8 +909,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // `perf_mmap_may_split` always does, so cutting a perf ring is EINVAL
     // and leaves it mapped. Asked first here, so a refused call prepares no
     // backing, as Linux's runs no `f_op->mmap`.
-    if destructive_fixed && crate::mapped_file::split_refused(as_ref.identity(), base, base + len)
-    {
+    if destructive_fixed && crate::mapped_file::split_refused(as_ref.identity(), base, base + len) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
@@ -1141,78 +1129,88 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         .with_memory_type(memory_type),
                     phys,
                 };
-                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
-                    narf_memory::with_address_space_shared_mapping_transaction(
-                        as_ref.identity(),
-                        || {
-                            crate::mapped_file::publish_current_pfn_mapping(
-                                as_ref.identity(),
-                                crate::mapped_file::MappingOwnerRegistration {
-                                    base,
-                                    len,
-                                    file_offset: offset,
-                                    ops: Arc::clone(ops),
-                                    lifetime: mmap_lifetime.clone(),
-                                    writeback_phys: None,
-                                    futex_identity,
-                                    private_copy: false,
-                                    replace: destructive_fixed,
-                                    zero_from: None,
-                                    provenance: provenance.clone(),
-                                    // remap_pfn_range's flags, and the PFN
-                                    // provider's `VM_DONTCOPY` (from `pfn`).
-                                    vm_flags: narf_filesystem::MmapVmFlags::default(),
-                                },
-                                pfn,
-                                || {
-                                    // SAFETY: VMA -> shared transactions are
-                                    // held; the owner lock stays held until the
-                                    // VMA has its lifetime registered.
-                                    unsafe {
-                                        if destructive_fixed {
-                                            as_ref.replace_shared_region_locked_limited_receipt(
-                                                region,
-                                                explicit_lock,
-                                                mlock_authority.limit_bytes,
-                                                mlock_authority.bypass_limit,
-                                            )
-                                        } else {
-                                            as_ref.map_shared_region_locked_limited_receipt(
-                                                region,
-                                                explicit_lock,
-                                                mlock_authority.limit_bytes,
-                                                mlock_authority.bypass_limit,
-                                            )
+                let mapped =
+                    publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+                        narf_memory::with_address_space_shared_mapping_transaction(
+                            as_ref.identity(),
+                            || {
+                                crate::mapped_file::publish_current_pfn_mapping(
+                                    as_ref.identity(),
+                                    crate::mapped_file::MappingOwnerRegistration {
+                                        base,
+                                        len,
+                                        file_offset: offset,
+                                        ops: Arc::clone(ops),
+                                        lifetime: mmap_lifetime.clone(),
+                                        writeback_phys: None,
+                                        futex_identity,
+                                        private_copy: false,
+                                        replace: destructive_fixed,
+                                        zero_from: None,
+                                        provenance: provenance.clone(),
+                                        // remap_pfn_range's flags, and the PFN
+                                        // provider's `VM_DONTCOPY` (from `pfn`).
+                                        vm_flags: narf_filesystem::MmapVmFlags::default(),
+                                    },
+                                    pfn,
+                                    || {
+                                        // SAFETY: VMA -> shared transactions are
+                                        // held; the owner lock stays held until the
+                                        // VMA has its lifetime registered.
+                                        unsafe {
+                                            if destructive_fixed {
+                                                as_ref.replace_shared_region_locked_limited_receipt(
+                                                    region,
+                                                    explicit_lock,
+                                                    mlock_authority.limit_bytes,
+                                                    mlock_authority.bypass_limit,
+                                                )
+                                            } else {
+                                                as_ref.map_shared_region_locked_limited_receipt(
+                                                    region,
+                                                    explicit_lock,
+                                                    mlock_authority.limit_bytes,
+                                                    mlock_authority.bypass_limit,
+                                                )
+                                            }
                                         }
-                                    }
-                                },
-                                |receipt| {
-                                    // SAFETY: same live root and VMA
-                                    // transaction; rollback is receipt-scoped.
-                                    match unsafe { as_ref.materialize_mapping_locked(receipt) } {
-                                        Ok(()) => {
-                                            ops.mmap_published(mmap_lifetime.as_ref());
-                                            Ok(())
+                                    },
+                                    |receipt| {
+                                        // SAFETY: same live root and VMA
+                                        // transaction; rollback is receipt-scoped.
+                                        match unsafe { as_ref.materialize_mapping_locked(receipt) }
+                                        {
+                                            Ok(()) => {
+                                                ops.mmap_published(mmap_lifetime.as_ref());
+                                                Ok(())
+                                            }
+                                            Err(error) => {
+                                                // SAFETY: VMA -> shared transactions
+                                                // remain held by the enclosing scopes.
+                                                let _ = unsafe {
+                                                    as_ref.rollback_mapping_locked(receipt)
+                                                };
+                                                Err(error)
+                                            }
                                         }
-                                        Err(error) => {
-                                            // SAFETY: VMA -> shared transactions
-                                            // remain held by the enclosing scopes.
-                                            let _ = unsafe {
-                                                as_ref.rollback_mapping_locked(receipt)
-                                            };
-                                            Err(error)
-                                        }
-                                    }
-                                },
-                            )
-                        },
-                    )
-                });
+                                    },
+                                )
+                            },
+                        )
+                    });
                 if let Err(error) = mapped {
                     ctx.set_return(errno_ret(publication_errno(error)));
                     return;
                 }
-                crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
+                crate::perf_event::on_mmap(
+                    current_task_id(),
+                    opened,
+                    base,
+                    len,
+                    offset,
+                    prot,
+                    flags,
+                );
                 ctx.set_return(SyscallReturn::ok(base));
                 return;
             }
@@ -1236,289 +1234,333 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             // virtual capability probes and carry this already-retained file
             // reference directly into the fallback path below.
             if ops.mmap_cache_generation().is_none() {
-            // Acquire any per-object owner BEFORE resolving raw frames. A
-            // concurrent handle close may remove the lookup-table entry after
-            // this point, but it cannot recycle the backing while this Arc is
-            // held and then transferred into the mapping-owner table.
-            narf_filesystem::mmap_relocation::install(crate::mapped_file::relocate_device_frames);
-            narf_filesystem::mmap_relocation::install_revocation(
-                crate::mapped_file::revoke_device_frames,
-            );
-            crate::mapped_file::install_device_refault_wait();
-            let mut asked_again = false;
-            let backing = loop {
-                // Device memory still being cleared or moved is not the
-                // caller's to see yet: wait, as Linux's first fault does.
-                // LINUX-GAP: that fault waits without a limit and a fatal
-                // signal ends it. This wait gives up after the provider's
-                // limit, as EAGAIN, and no signal ends it sooner.
-                if let Some(ready) = ops.prepare_shared_mmap(offset, len as usize) {
-                    match poll_blocking(ready) {
-                        Some(Ok(())) => {}
-                        Some(Err(narf_filesystem::FsError::TimedOut)) => {
-                            ctx.set_return(errno_ret(EAGAIN));
-                            return;
-                        }
-                        Some(Err(error)) => {
-                            ctx.set_return(errno_ret(copy_fs_errno(error)));
-                            return;
-                        }
-                        None => {
-                            ctx.set_return(errno_ret(EIO));
-                            return;
-                        }
-                    }
-                }
-                match ops.mmap_shared_backing(offset, len as usize, prot) {
-                    Ok(backing) => break Some(backing),
-                    Err(narf_filesystem::FsError::Unsupported) => break None,
-                    // More such work was queued since the wait. It may be
-                    // done again already: ask once more then.
-                    Err(narf_filesystem::FsError::Busy)
-                        if ops.prepare_shared_mmap(offset, len as usize).is_some()
-                            || !core::mem::replace(&mut asked_again, true) => {}
-                    Err(error) => {
-                        ctx.set_return(errno_ret(copy_fs_errno(error)));
-                        return;
-                    }
-                }
-            };
-            if let Some(narf_filesystem::MmapBacking {
-                frames,
-                lifetime: mmap_lifetime,
-                memory_type,
-            }) = backing
-            {
-                if frames.len() != pages {
-                    ctx.set_return(errno_ret(EINVAL));
-                    return;
-                }
-                let phys = match try_raw_region_backing(&frames) {
-                    Ok(backing) => backing,
-                    Err(()) => {
-                        ctx.set_return(errno_ret(ENOMEM));
-                        return;
-                    }
-                };
-                // The `vm_flags` the driver's `f_op->mmap` sets (perf:
-                // `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP`, and no split),
-                // asked here, outside the VMA transaction, like
-                // `futex_identity`.
-                let vm_flags = ops.mmap_vm_flags(offset);
-                let region = Region {
-                    base: VirtAddr::new(base),
-                    len,
-                    // The device's memory-type request rides in the VMA like
-                    // Linux's `vm_page_prot`; the address space applies it
-                    // per frame and refuses it on System RAM.
-                    perms: (perms
-                        | RegionPerms::SHARED
-                        | RegionPerms::EXTERNAL_REFS
-                        | RegionPerms::LOCK_EXEMPT
-                        | if ops.mmap_is_ram() { RegionPerms::PINNABLE_RAM } else { RegionPerms(0) }
-                        | shmem_flag(&**ops))
-                        .with_memory_type(memory_type),
-                    phys,
-                };
-                // A mapping that refuses splits holds the lock `mprotect`
-                // checks for them under (`with_unsplittable_lock`).
-                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, vm_flags.no_split, || {
-                    narf_memory::with_address_space_shared_mapping_transaction(
-                        as_ref.identity(),
-                        || {
-                            crate::mapped_file::publish_current_mapping(
-                                as_ref.identity(),
-                                crate::mapped_file::MappingOwnerRegistration {
-                                    base,
-                                    len,
-                                    file_offset: offset,
-                                    ops: Arc::clone(ops),
-                                    lifetime: mmap_lifetime.clone(),
-                                    writeback_phys: None,
-                                    futex_identity,
-                                    private_copy: false,
-                                    replace: destructive_fixed,
-                                    zero_from: None,
-                                    provenance: provenance.clone(),
-                                    vm_flags,
-                                },
-                                || {
-                                    // SAFETY: VMA -> shared transactions are held;
-                                    // the file owner lock stays held until the VMA
-                                    // has its external lifetime registered.
-                                    unsafe {
-                                        if destructive_fixed {
-                                            as_ref.replace_shared_region_locked_limited_receipt(
-                                                region,
-                                                explicit_lock,
-                                                mlock_authority.limit_bytes,
-                                                mlock_authority.bypass_limit,
-                                            )
-                                        } else {
-                                            as_ref.map_shared_region_locked_limited_receipt(
-                                                region,
-                                                explicit_lock,
-                                                mlock_authority.limit_bytes,
-                                                mlock_authority.bypass_limit,
-                                            )
-                                        }
-                                    }
-                                },
-                                |receipt| {
-                                    // SAFETY: same live root and VMA transaction;
-                                    // rollback is receipt-scoped if PTE install
-                                    // fails.
-                                    match unsafe { as_ref.materialize_mapping_locked(receipt) } {
-                                        Ok(()) => {
-                                            ops.mmap_published(mmap_lifetime.as_ref());
-                                            Ok(())
-                                        },
-                                        Err(error) => {
-                                            // SAFETY: VMA -> shared transactions
-                                            // remain held by the enclosing scopes.
-                                            let _ = unsafe {
-                                                as_ref.rollback_mapping_locked(receipt)
-                                            };
-                                            Err(error)
-                                        }
-                                    }
-                                },
-                            )
-                        },
-                    )
-                });
-                if let Err(error) = mapped {
-                    ctx.set_return(errno_ret(publication_errno(error)));
-                    return;
-                }
-                accessed();
-                crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
-                ctx.set_return(SyscallReturn::ok(base));
-                return;
-            }
-            // Demand-paged device/file mapping. `mmap_frames` is answered once, so
-            // a file that can grow behind a live mapping cannot use it — a page
-            // backed after this call would never appear. Such files implement
-            // `mmap_fault` instead and are mapped with every slot unbacked;
-            // each page's first touch routes through `mapped_file::demand_frame`
-            // to the file. A BPF arena is the first of these.
-            //
-            // Capability discovery must be side-effect free. A valid direct
-            // file mapping can begin beyond today's EOF and fault with SIGBUS
-            // until the file grows; probing that offset here would wrongly
-            // route the whole VMA through the generic-copy fallback.
-            if ops.supports_mmap_fault() {
-                // Installed here rather than at boot: a FILE_DEMAND region
-                // cannot exist before this line has run, so there is no window
-                // in which a fault could find the hook missing, and no
-                // boot-order constraint of the kind §4.1 imposes on the BPF
-                // page-table slots.
-                narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
-                narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
-                narf_filesystem::install_mmap_truncate_hook(
-                    crate::mapped_file::truncate_file_mappings,
+                // Acquire any per-object owner BEFORE resolving raw frames. A
+                // concurrent handle close may remove the lookup-table entry after
+                // this point, but it cannot recycle the backing while this Arc is
+                // held and then transferred into the mapping-owner table.
+                narf_filesystem::mmap_relocation::install(
+                    crate::mapped_file::relocate_device_frames,
                 );
-                // The file's page cache writes back what is stored through
-                // the mapping: a clean page is mapped read-only and its
-                // first store is reported.
-                crate::mapped_file::track_shared_writes();
-                let writable = if perms.may(RegionPerms::WRITE) {
-                    match ops.mmap_map_writable() {
-                        Ok(writable) => writable,
+                narf_filesystem::mmap_relocation::install_revocation(
+                    crate::mapped_file::revoke_device_frames,
+                );
+                crate::mapped_file::install_device_refault_wait();
+                let mut asked_again = false;
+                let backing = loop {
+                    // Device memory still being cleared or moved is not the
+                    // caller's to see yet: wait, as Linux's first fault does.
+                    // LINUX-GAP: that fault waits without a limit and a fatal
+                    // signal ends it. This wait gives up after the provider's
+                    // limit, as EAGAIN, and no signal ends it sooner.
+                    if let Some(ready) = ops.prepare_shared_mmap(offset, len as usize) {
+                        match poll_blocking(ready) {
+                            Some(Ok(())) => {}
+                            Some(Err(narf_filesystem::FsError::TimedOut)) => {
+                                ctx.set_return(errno_ret(EAGAIN));
+                                return;
+                            }
+                            Some(Err(error)) => {
+                                ctx.set_return(errno_ret(copy_fs_errno(error)));
+                                return;
+                            }
+                            None => {
+                                ctx.set_return(errno_ret(EIO));
+                                return;
+                            }
+                        }
+                    }
+                    match ops.mmap_shared_backing(offset, len as usize, prot) {
+                        Ok(backing) => break Some(backing),
+                        Err(narf_filesystem::FsError::Unsupported) => break None,
+                        // More such work was queued since the wait. It may be
+                        // done again already: ask once more then.
+                        Err(narf_filesystem::FsError::Busy)
+                            if ops.prepare_shared_mmap(offset, len as usize).is_some()
+                                || !core::mem::replace(&mut asked_again, true) => {}
                         Err(error) => {
                             ctx.set_return(errno_ret(copy_fs_errno(error)));
                             return;
                         }
                     }
-                } else {
-                    None
                 };
-                let region = Region {
-                    base: VirtAddr::new(base),
-                    len,
-                    // SHARED: the frames belong to the file, so teardown
-                    // clears PTEs and frees nothing. FILE_DEMAND: an
-                    // unbacked slot means "ask the file", not "allocate an
-                    // anonymous zero page".
-                    perms: perms
-                        | RegionPerms::SHARED
-                        | RegionPerms::EXTERNAL_REFS
-                        | RegionPerms::FILE_DEMAND
-                        | RegionPerms::LOCK_EXEMPT
-                        | if ops.mmap_is_ram() { RegionPerms::PINNABLE_RAM } else { RegionPerms(0) }
-                        | shmem_flag(&**ops),
-                    phys: {
-                        let mut backing = narf_memory::region_backing::RegionBacking::new();
-                        backing.resize(pages, narf_memory::PhysAddr::new(0));
-                        backing
-                    },
-                };
-                let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
-                    narf_memory::with_address_space_shared_mapping_transaction(
-                        as_ref.identity(),
+                if let Some(narf_filesystem::MmapBacking {
+                    frames,
+                    lifetime: mmap_lifetime,
+                    memory_type,
+                }) = backing
+                {
+                    if frames.len() != pages {
+                        ctx.set_return(errno_ret(EINVAL));
+                        return;
+                    }
+                    let phys = match try_raw_region_backing(&frames) {
+                        Ok(backing) => backing,
+                        Err(()) => {
+                            ctx.set_return(errno_ret(ENOMEM));
+                            return;
+                        }
+                    };
+                    // The `vm_flags` the driver's `f_op->mmap` sets (perf:
+                    // `VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP`, and no split),
+                    // asked here, outside the VMA transaction, like
+                    // `futex_identity`.
+                    let vm_flags = ops.mmap_vm_flags(offset);
+                    let region = Region {
+                        base: VirtAddr::new(base),
+                        len,
+                        // The device's memory-type request rides in the VMA like
+                        // Linux's `vm_page_prot`; the address space applies it
+                        // per frame and refuses it on System RAM.
+                        perms: (perms
+                            | RegionPerms::SHARED
+                            | RegionPerms::EXTERNAL_REFS
+                            | RegionPerms::LOCK_EXEMPT
+                            | if ops.mmap_is_ram() {
+                                RegionPerms::PINNABLE_RAM
+                            } else {
+                                RegionPerms(0)
+                            }
+                            | shmem_flag(&**ops))
+                        .with_memory_type(memory_type),
+                        phys,
+                    };
+                    // A mapping that refuses splits holds the lock `mprotect`
+                    // checks for them under (`with_unsplittable_lock`).
+                    let mapped = publish_in_transaction(
+                        &as_ref,
+                        base,
+                        len,
+                        &split_check,
+                        vm_flags.no_split,
                         || {
-                            crate::mapped_file::publish_current_mapping(
+                            narf_memory::with_address_space_shared_mapping_transaction(
                                 as_ref.identity(),
-                                crate::mapped_file::MappingOwnerRegistration {
-                                    base,
-                                    len,
-                                    file_offset: offset,
-                                    ops: Arc::clone(ops),
-                                    lifetime: writable.clone(),
-                                    writeback_phys: None,
-                                    futex_identity,
-                                    private_copy: false,
-                                    replace: destructive_fixed,
-                                    zero_from: None,
-                                    provenance: provenance.clone(),
-                                    vm_flags: narf_filesystem::MmapVmFlags::default(),
-                                },
                                 || {
-                                    // SAFETY: VMA -> shared transactions are held
-                                    // while the owner lock prevents a racing fault
-                                    // from observing an ownerless FILE_DEMAND VMA.
-                                    unsafe {
-                                        if destructive_fixed {
-                                            as_ref.replace_shared_region_locked_limited_receipt(
+                                    crate::mapped_file::publish_current_mapping(
+                                        as_ref.identity(),
+                                        crate::mapped_file::MappingOwnerRegistration {
+                                            base,
+                                            len,
+                                            file_offset: offset,
+                                            ops: Arc::clone(ops),
+                                            lifetime: mmap_lifetime.clone(),
+                                            writeback_phys: None,
+                                            futex_identity,
+                                            private_copy: false,
+                                            replace: destructive_fixed,
+                                            zero_from: None,
+                                            provenance: provenance.clone(),
+                                            vm_flags,
+                                        },
+                                        || {
+                                            // SAFETY: VMA -> shared transactions are held;
+                                            // the file owner lock stays held until the VMA
+                                            // has its external lifetime registered.
+                                            unsafe {
+                                                if destructive_fixed {
+                                                    as_ref.replace_shared_region_locked_limited_receipt(
                                                 region,
                                                 explicit_lock,
                                                 mlock_authority.limit_bytes,
                                                 mlock_authority.bypass_limit,
                                             )
-                                        } else {
-                                            as_ref.map_shared_region_locked_limited_receipt(
-                                                region,
-                                                explicit_lock,
-                                                mlock_authority.limit_bytes,
-                                                mlock_authority.bypass_limit,
-                                            )
-                                        }
-                                    }
+                                                } else {
+                                                    as_ref.map_shared_region_locked_limited_receipt(
+                                                        region,
+                                                        explicit_lock,
+                                                        mlock_authority.limit_bytes,
+                                                        mlock_authority.bypass_limit,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        |receipt| {
+                                            // SAFETY: same live root and VMA transaction;
+                                            // rollback is receipt-scoped if PTE install
+                                            // fails.
+                                            match unsafe {
+                                                as_ref.materialize_mapping_locked(receipt)
+                                            } {
+                                                Ok(()) => {
+                                                    ops.mmap_published(mmap_lifetime.as_ref());
+                                                    Ok(())
+                                                }
+                                                Err(error) => {
+                                                    // SAFETY: VMA -> shared transactions
+                                                    // remain held by the enclosing scopes.
+                                                    let _ = unsafe {
+                                                        as_ref.rollback_mapping_locked(receipt)
+                                                    };
+                                                    Err(error)
+                                                }
+                                            }
+                                        },
+                                    )
                                 },
-                                |_receipt| Ok(()),
                             )
                         },
-                    )
-                });
-                if let Err(error) = mapped {
-                    ctx.set_return(errno_ret(publication_errno(error)));
+                    );
+                    if let Err(error) = mapped {
+                        ctx.set_return(errno_ret(publication_errno(error)));
+                        return;
+                    }
+                    accessed();
+                    crate::perf_event::on_mmap(
+                        current_task_id(),
+                        opened,
+                        base,
+                        len,
+                        offset,
+                        prot,
+                        flags,
+                    );
+                    ctx.set_return(SyscallReturn::ok(base));
                     return;
                 }
-                // No `materialize` call: every slot is unbacked, so it would
-                // install nothing. The PTEs arrive one demand fault at a time.
+                // Demand-paged device/file mapping. `mmap_frames` is answered once, so
+                // a file that can grow behind a live mapping cannot use it — a page
+                // backed after this call would never appear. Such files implement
+                // `mmap_fault` instead and are mapped with every slot unbacked;
+                // each page's first touch routes through `mapped_file::demand_frame`
+                // to the file. A BPF arena is the first of these.
                 //
-                // Registering the mapping is what keeps `ops` alive, and it is
-                // load-bearing twice over: `demand_frame` finds the file
-                // through this table, and the frames the file hands out must
-                // not be returned to the allocator while this mapping can
-                // still reach them.
-                // Registration was committed atomically with VMA publication
-                // by `publish_current_mapping` above.
-                accessed();
-                crate::perf_event::on_mmap(current_task_id(), fd, base, len, offset, prot, flags);
-                ctx.set_return(SyscallReturn::ok(base));
-                return;
-            }
+                // Capability discovery must be side-effect free. A valid direct
+                // file mapping can begin beyond today's EOF and fault with SIGBUS
+                // until the file grows; probing that offset here would wrongly
+                // route the whole VMA through the generic-copy fallback.
+                if ops.supports_mmap_fault() {
+                    // Installed here rather than at boot: a FILE_DEMAND region
+                    // cannot exist before this line has run, so there is no window
+                    // in which a fault could find the hook missing, and no
+                    // boot-order constraint of the kind §4.1 imposes on the BPF
+                    // page-table slots.
+                    narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
+                    narf_memory::install_file_batch_fault_hook(
+                        crate::mapped_file::demand_frames_batch,
+                    );
+                    narf_filesystem::install_mmap_truncate_hook(
+                        crate::mapped_file::truncate_file_mappings,
+                    );
+                    // The file's page cache writes back what is stored through
+                    // the mapping: a clean page is mapped read-only and its
+                    // first store is reported.
+                    crate::mapped_file::track_shared_writes();
+                    let writable = if perms.may(RegionPerms::WRITE) {
+                        match ops.mmap_map_writable() {
+                            Ok(writable) => writable,
+                            Err(error) => {
+                                ctx.set_return(errno_ret(copy_fs_errno(error)));
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let region = Region {
+                        base: VirtAddr::new(base),
+                        len,
+                        // SHARED: the frames belong to the file, so teardown
+                        // clears PTEs and frees nothing. FILE_DEMAND: an
+                        // unbacked slot means "ask the file", not "allocate an
+                        // anonymous zero page".
+                        perms: perms
+                            | RegionPerms::SHARED
+                            | RegionPerms::EXTERNAL_REFS
+                            | RegionPerms::FILE_DEMAND
+                            | RegionPerms::LOCK_EXEMPT
+                            | if ops.mmap_is_ram() {
+                                RegionPerms::PINNABLE_RAM
+                            } else {
+                                RegionPerms(0)
+                            }
+                            | shmem_flag(&**ops),
+                        phys: {
+                            let mut backing = narf_memory::region_backing::RegionBacking::new();
+                            backing.resize(pages, narf_memory::PhysAddr::new(0));
+                            backing
+                        },
+                    };
+                    let mapped = publish_in_transaction(
+                        &as_ref,
+                        base,
+                        len,
+                        &split_check,
+                        false,
+                        || {
+                            narf_memory::with_address_space_shared_mapping_transaction(
+                                as_ref.identity(),
+                                || {
+                                    crate::mapped_file::publish_current_mapping(
+                                        as_ref.identity(),
+                                        crate::mapped_file::MappingOwnerRegistration {
+                                            base,
+                                            len,
+                                            file_offset: offset,
+                                            ops: Arc::clone(ops),
+                                            lifetime: writable.clone(),
+                                            writeback_phys: None,
+                                            futex_identity,
+                                            private_copy: false,
+                                            replace: destructive_fixed,
+                                            zero_from: None,
+                                            provenance: provenance.clone(),
+                                            vm_flags: narf_filesystem::MmapVmFlags::default(),
+                                        },
+                                        || {
+                                            // SAFETY: VMA -> shared transactions are held
+                                            // while the owner lock prevents a racing fault
+                                            // from observing an ownerless FILE_DEMAND VMA.
+                                            unsafe {
+                                                if destructive_fixed {
+                                                    as_ref.replace_shared_region_locked_limited_receipt(
+                                                region,
+                                                explicit_lock,
+                                                mlock_authority.limit_bytes,
+                                                mlock_authority.bypass_limit,
+                                            )
+                                                } else {
+                                                    as_ref.map_shared_region_locked_limited_receipt(
+                                                        region,
+                                                        explicit_lock,
+                                                        mlock_authority.limit_bytes,
+                                                        mlock_authority.bypass_limit,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        |_receipt| Ok(()),
+                                    )
+                                },
+                            )
+                        },
+                    );
+                    if let Err(error) = mapped {
+                        ctx.set_return(errno_ret(publication_errno(error)));
+                        return;
+                    }
+                    // No `materialize` call: every slot is unbacked, so it would
+                    // install nothing. The PTEs arrive one demand fault at a time.
+                    //
+                    // Registering the mapping is what keeps `ops` alive, and it is
+                    // load-bearing twice over: `demand_frame` finds the file
+                    // through this table, and the frames the file hands out must
+                    // not be returned to the allocator while this mapping can
+                    // still reach them.
+                    // Registration was committed atomically with VMA publication
+                    // by `publish_current_mapping` above.
+                    accessed();
+                    crate::perf_event::on_mmap(
+                        current_task_id(),
+                        opened,
+                        base,
+                        len,
+                        offset,
+                        prot,
+                        flags,
+                    );
+                    ctx.set_return(SyscallReturn::ok(base));
+                    return;
+                }
             }
             fallback_file_ops = Some(Arc::clone(ops));
         }
@@ -1620,9 +1662,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // Generic mappings need EOF revocation just as direct page-cache
         // mappings do. Install before publishing any generic owner, even
         // when all its pages are already cached or eagerly populated.
-        narf_filesystem::install_mmap_truncate_hook(
-            crate::mapped_file::truncate_file_mappings,
-        );
+        narf_filesystem::install_mmap_truncate_hook(crate::mapped_file::truncate_file_mappings);
         if shared_file_fallback {
             // Every one is a FILE_DEMAND region, with pages or without.
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
@@ -1666,7 +1706,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 shared_publication = Some(publication);
                 frames
             } else {
-                // Pages of the file's cache: the task's policy.
+                // Pages of the file's cache: the task's policy. They are not charged
+                // to a memory cgroup, whose reclaim does not reach them yet.
                 let cache = |_: u64| narf_memory::alloc_cache_frame();
                 match load_file_mapping_pages(&ops, offset, len_bytes, pages, cache) {
                     Ok(frames) => frames,
@@ -1683,9 +1724,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
             // Truncate hook: paired with the fault hooks (see the
             // deferred-shared branch for why).
-            narf_filesystem::install_mmap_truncate_hook(
-                crate::mapped_file::truncate_file_mappings,
-            );
+            narf_filesystem::install_mmap_truncate_hook(crate::mapped_file::truncate_file_mappings);
             // As with Linux's file-backed VMA, mmap publishes no resident pages.
             // Each first touch reads exactly that file page into a private frame.
             alloc::vec::Vec::new()
@@ -1700,7 +1739,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
             let private = |index: u64| {
                 let (own, position) = crate::mapped_file::file_page_policy(&ops, index);
-                narf_memory::alloc_new_mapping_frame(own, position, true)
+                narf_memory::alloc_new_mapping_frame(own, position)
             };
             match load_file_mapping_pages(&ops, offset, len_bytes, pages, private) {
                 Ok(frames) => frames,
@@ -1786,9 +1825,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let private_file_published = core::cell::Cell::new(false);
     let map_result = if let Some(ops) = shared_file_ops.as_ref() {
         // Anonymous shmem is created later than the fd-backed branches above.
-        let futex_identity = Some(futex_identity.unwrap_or_else(|| {
-            crate::mapped_file::SharedFutexIdentity::of(ops.as_ref())
-        }));
+        let futex_identity = Some(
+            futex_identity
+                .unwrap_or_else(|| crate::mapped_file::SharedFutexIdentity::of(ops.as_ref())),
+        );
         publish_in_transaction(&as_ref, base, len, &split_check, false, || {
             narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
                 crate::mapped_file::publish_current_mapping(
@@ -1832,12 +1872,12 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         if lazy_shared_file {
                             eager_file_population = populate_anonymous
                                 || as_ref
-                                .perms_covering(receipt.base(), receipt.len())
-                                .is_some_and(|perms| {
-                                    perms.contains(RegionPerms::LOCKED)
-                                        && !perms.contains(RegionPerms::LOCK_ONFAULT)
-                                        && perms.prot_only().0 != 0
-                                });
+                                    .perms_covering(receipt.base(), receipt.len())
+                                    .is_some_and(|perms| {
+                                        perms.contains(RegionPerms::LOCKED)
+                                            && !perms.contains(RegionPerms::LOCK_ONFAULT)
+                                            && perms.prot_only().0 != 0
+                                    });
                             // The complete sparse tail is intentionally absent.
                             // First access publishes a cache-owned page through
                             // the FILE_DEMAND hook.
@@ -1860,73 +1900,73 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         .map(|_| ())
     } else if let Some(ops) = private_file_ops.as_ref() {
         publish_in_transaction(&as_ref, base, len, &split_check, false, || {
-                crate::mapped_file::publish_current_mapping(
-                    as_ref.identity(),
-                    crate::mapped_file::MappingOwnerRegistration {
-                        base,
-                        len,
-                        file_offset: offset,
-                        ops: Arc::clone(ops),
-                        lifetime: None,
-                        writeback_phys: None,
-                        futex_identity: None,
-                        private_copy: true,
-                        replace: destructive_fixed,
-                        zero_from: None,
-                        provenance: provenance.clone(),
-                        vm_flags: narf_filesystem::MmapVmFlags::default(),
-                    },
-                    || {
-                        // SAFETY: the VMA transaction and owner bucket remain
-                        // locked until the private FILE_DEMAND owner is visible.
-                        let published = unsafe {
-                            if destructive_fixed {
-                                as_ref.replace_region_locked_limited_receipt(
-                                    region,
-                                    explicit_lock,
-                                    mlock_authority.limit_bytes,
-                                    mlock_authority.bypass_limit,
-                                )
-                            } else {
-                                as_ref.map_region_locked_limited_receipt(
-                                    region,
-                                    explicit_lock,
-                                    mlock_authority.limit_bytes,
-                                    mlock_authority.bypass_limit,
-                                )
+            crate::mapped_file::publish_current_mapping(
+                as_ref.identity(),
+                crate::mapped_file::MappingOwnerRegistration {
+                    base,
+                    len,
+                    file_offset: offset,
+                    ops: Arc::clone(ops),
+                    lifetime: None,
+                    writeback_phys: None,
+                    futex_identity: None,
+                    private_copy: true,
+                    replace: destructive_fixed,
+                    zero_from: None,
+                    provenance: provenance.clone(),
+                    vm_flags: narf_filesystem::MmapVmFlags::default(),
+                },
+                || {
+                    // SAFETY: the VMA transaction and owner bucket remain
+                    // locked until the private FILE_DEMAND owner is visible.
+                    let published = unsafe {
+                        if destructive_fixed {
+                            as_ref.replace_region_locked_limited_receipt(
+                                region,
+                                explicit_lock,
+                                mlock_authority.limit_bytes,
+                                mlock_authority.bypass_limit,
+                            )
+                        } else {
+                            as_ref.map_region_locked_limited_receipt(
+                                region,
+                                explicit_lock,
+                                mlock_authority.limit_bytes,
+                                mlock_authority.bypass_limit,
+                            )
+                        }
+                    };
+                    private_file_published.set(published.is_ok());
+                    published
+                },
+                |receipt| {
+                    if !lazy_private_file {
+                        // The eagerly read copies are the region's
+                        // frames: map them now, as an unowned
+                        // mapping would.
+                        // SAFETY: the root and VMA transaction remain live.
+                        return match unsafe { as_ref.materialize_mapping_locked(receipt) } {
+                            Ok(()) => Ok(()),
+                            Err(error) => {
+                                // SAFETY: the VMA transaction remains held
+                                // and the receipt names a private mapping.
+                                let _ = unsafe { as_ref.rollback_mapping_locked(receipt) };
+                                Err(error)
                             }
                         };
-                        private_file_published.set(published.is_ok());
-                        published
-                    },
-                    |receipt| {
-                        if !lazy_private_file {
-                            // The eagerly read copies are the region's
-                            // frames: map them now, as an unowned
-                            // mapping would.
-                            // SAFETY: the root and VMA transaction remain live.
-                            return match unsafe { as_ref.materialize_mapping_locked(receipt) } {
-                                Ok(()) => Ok(()),
-                                Err(error) => {
-                                    // SAFETY: the VMA transaction remains held
-                                    // and the receipt names a private mapping.
-                                    let _ = unsafe { as_ref.rollback_mapping_locked(receipt) };
-                                    Err(error)
-                                }
-                            };
-                        }
-                        eager_file_population = as_ref
-                            .perms_covering(receipt.base(), receipt.len())
-                            .is_some_and(|perms| {
-                                perms.contains(RegionPerms::LOCKED)
-                                    && !perms.contains(RegionPerms::LOCK_ONFAULT)
-                                    && perms.prot_only().0 != 0
-                            });
-                        Ok(())
-                    },
-                )
-            })
-            .map(|_| ())
+                    }
+                    eager_file_population = as_ref
+                        .perms_covering(receipt.base(), receipt.len())
+                        .is_some_and(|perms| {
+                            perms.contains(RegionPerms::LOCKED)
+                                && !perms.contains(RegionPerms::LOCK_ONFAULT)
+                                && perms.prot_only().0 != 0
+                        });
+                    Ok(())
+                },
+            )
+        })
+        .map(|_| ())
     } else if fixed {
         publish_in_transaction(&as_ref, base, len, &split_check, false, || {
             crate::mapped_file::publish_current_unowned_mapping(
@@ -2017,13 +2057,14 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             mlock_authority.limit_bytes,
             mlock_authority.bypass_limit,
         );
-        receipt.and_then(|receipt| {
-            if anonymous {
-                return Ok(receipt);
-            }
-            finish_nonfixed_private_file_mapping(&as_ref, receipt)
-        })
-        .map(|_| ())
+        receipt
+            .and_then(|receipt| {
+                if anonymous {
+                    return Ok(receipt);
+                }
+                finish_nonfixed_private_file_mapping(&as_ref, receipt)
+            })
+            .map(|_| ())
     };
     if let Err(error) = map_result {
         // The Region never took ownership when publication failed. Return the
@@ -2071,7 +2112,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     accessed();
     crate::perf_event::on_mmap(
         current_task_id(),
-        if anonymous { -1 } else { fd },
+        opened,
         base,
         len,
         if anonymous { 0 } else { offset },
@@ -2374,9 +2415,8 @@ mod tests {
         let is_errno = |ret: Option<SyscallReturn>, errno: i64| {
             ret.is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value as i64 == -errno)
         };
-        let rw_succeeded = read_write_shared.is_some_and(|ret| {
-            ret.status == SyscallReturn::OK && ret.value == RW_BASE
-        });
+        let rw_succeeded = read_write_shared
+            .is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value == RW_BASE);
         if !is_errno(write_only_private, EACCES)
             || !is_errno(read_only_shared_write, EACCES)
             || !rw_succeeded
@@ -2864,7 +2904,10 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("userspace", smoke_mmap_shared_waits_for_pending_device_memory);
+    kernel_test_in!(
+        "userspace",
+        smoke_mmap_shared_waits_for_pending_device_memory
+    );
 
     fn smoke_mmap_fixed_noreplace_is_non_destructive() -> TestResult {
         const BASE: u64 = 0x0000_3300_0000_0000;
@@ -2904,8 +2947,7 @@ mod tests {
             ..SyscallArgs::default()
         });
         let original_intact = aspace.lookup(VirtAddr::new(BASE)).is_some_and(|region| {
-            region.perms.contains(RegionPerms::READ)
-                && !region.perms.contains(RegionPerms::WRITE)
+            region.perms.contains(RegionPerms::READ) && !region.perms.contains(RegionPerms::WRITE)
         });
 
         let mut free = TestCtx {
@@ -2920,9 +2962,9 @@ mod tests {
             ret: None,
         };
         sys_mmap(&mut free);
-        let free_ok = free.ret.is_some_and(|ret| {
-            ret.status == SyscallReturn::OK && ret.value == BASE + 4096
-        });
+        let free_ok = free
+            .ret
+            .is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value == BASE + 4096);
         let free_registered = aspace
             .lookup(VirtAddr::new(BASE + 4096))
             .is_some_and(|region| region.perms.contains(RegionPerms::WRITE));
@@ -2936,10 +2978,7 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!(
-        "userspace",
-        smoke_mmap_fixed_noreplace_is_non_destructive
-    );
+    kernel_test_in!("userspace", smoke_mmap_fixed_noreplace_is_non_destructive);
 
     /// `USER_FIXED_FLOOR` is Linux's default `mmap_min_addr` (64 KiB), not
     /// the old 512 GiB PML4[0] guard: a 64-bit process may place a fixed
@@ -3169,23 +3208,18 @@ mod tests {
             ret: None,
         };
         sys_mmap(&mut populated);
-        let populated_ok = populated.ret.is_some_and(|ret| {
-            ret.status == SyscallReturn::OK && ret.value == POPULATED_BASE
-        });
+        let populated_ok = populated
+            .ret
+            .is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value == POPULATED_BASE);
         let populated_region = aspace.lookup(VirtAddr::new(POPULATED_BASE));
         let populated_backed = populated_region.as_ref().is_some_and(|region| {
-            region.phys.len() >= 2
-                && region.phys[0].as_u64() != 0
-                && region.phys[1].as_u64() != 0
+            region.phys.len() >= 2 && region.phys[0].as_u64() != 0 && region.phys[1].as_u64() != 0
         });
         // SAFETY: this test exclusively owns the live root and queries only
         // the user leaves it just requested through sys_mmap.
         let populated_mapped = unsafe {
-            narf_memory::x86_64::paging::translate(
-                aspace.root,
-                VirtAddr::new(POPULATED_BASE),
-            )
-            .is_some()
+            narf_memory::x86_64::paging::translate(aspace.root, VirtAddr::new(POPULATED_BASE))
+                .is_some()
                 && narf_memory::x86_64::paging::translate(
                     aspace.root,
                     VirtAddr::new(POPULATED_BASE + 4096),
@@ -3198,28 +3232,21 @@ mod tests {
                 arg0: NONBLOCK_BASE,
                 arg1: 4096,
                 arg2: 3,
-                arg3: MAP_PRIVATE
-                    | MAP_FIXED
-                    | MAP_ANONYMOUS
-                    | MAP_POPULATE
-                    | MAP_NONBLOCK,
+                arg3: MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE | MAP_NONBLOCK,
                 arg4: u64::MAX,
                 ..SyscallArgs::default()
             },
             ret: None,
         };
         sys_mmap(&mut nonblock);
-        let nonblock_ok = nonblock.ret.is_some_and(|ret| {
-            ret.status == SyscallReturn::OK && ret.value == NONBLOCK_BASE
-        });
+        let nonblock_ok = nonblock
+            .ret
+            .is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value == NONBLOCK_BASE);
         let nonblock_lazy = aspace
             .lookup(VirtAddr::new(NONBLOCK_BASE))
             .is_some_and(|region| {
                 let page = ((NONBLOCK_BASE - region.base.as_u64()) >> 12) as usize;
-                region
-                    .phys
-                    .get(page)
-                    .is_none_or(|phys| phys.as_u64() == 0)
+                region.phys.get(page).is_none_or(|phys| phys.as_u64() == 0)
             });
         // SAFETY: same test-owned live-root contract as above.
         let nonblock_unmapped = unsafe {
@@ -3236,10 +3263,7 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!(
-        "userspace",
-        smoke_mmap_populate_and_nonblock_backing
-    );
+    kernel_test_in!("userspace", smoke_mmap_populate_and_nonblock_backing);
 
     /// Eager population of an anonymous shared mapping goes through one
     /// advisory `demand_alloc_range` batch instead of a per-page
@@ -3282,19 +3306,14 @@ mod tests {
             .is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value == BASE);
         let region = aspace.lookup(VirtAddr::new(BASE));
         let backed = region.as_ref().is_some_and(|region| {
-            region.phys.len() >= 2
-                && region.phys[0].as_u64() != 0
-                && region.phys[1].as_u64() != 0
+            region.phys.len() >= 2 && region.phys[0].as_u64() != 0 && region.phys[1].as_u64() != 0
         });
         // SAFETY: this test exclusively owns the live root and queries only
         // the user leaves it just requested through sys_mmap.
         let mapped = unsafe {
             narf_memory::x86_64::paging::translate(aspace.root, VirtAddr::new(BASE)).is_some()
-                && narf_memory::x86_64::paging::translate(
-                    aspace.root,
-                    VirtAddr::new(BASE + 4096),
-                )
-                .is_some()
+                && narf_memory::x86_64::paging::translate(aspace.root, VirtAddr::new(BASE + 4096))
+                    .is_some()
         };
 
         *USER_AS.lock() = None;
@@ -3303,10 +3322,7 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!(
-        "userspace",
-        smoke_mmap_populate_shared_anon_uses_batch_fill
-    );
+    kernel_test_in!("userspace", smoke_mmap_populate_shared_anon_uses_batch_fill);
 
     /// Eager population of a future-locked private file mapping skips
     /// pages at or past EOF instead of publishing them as zero pages:
@@ -3366,12 +3382,9 @@ mod tests {
         };
 
         let region = aspace.lookup(VirtAddr::new(base));
-        let first_backed = region.as_ref().is_some_and(|region| {
-            region
-                .phys
-                .get(0)
-                .is_some_and(|phys| phys.as_u64() != 0)
-        });
+        let first_backed = region
+            .as_ref()
+            .is_some_and(|region| region.phys.get(0).is_some_and(|phys| phys.as_u64() != 0));
         let first_contents = region.as_ref().is_some_and(|region| {
             region.phys.get(0).is_some_and(|phys| {
                 // SAFETY: the frame is this test's populated page,
@@ -3387,12 +3400,9 @@ mod tests {
         let first_mapped = unsafe {
             narf_memory::x86_64::paging::translate(aspace.root, VirtAddr::new(base)).is_some()
         };
-        let second_lazy = region.as_ref().is_some_and(|region| {
-            region
-                .phys
-                .get(1)
-                .is_none_or(|phys| phys.as_u64() == 0)
-        });
+        let second_lazy = region
+            .as_ref()
+            .is_some_and(|region| region.phys.get(1).is_none_or(|phys| phys.as_u64() == 0));
         // SAFETY: same test-owned live-root contract as above.
         let second_unmapped = unsafe {
             narf_memory::x86_64::paging::translate(aspace.root, VirtAddr::new(base + 4096))
@@ -3688,12 +3698,12 @@ mod tests {
             Some(ret) if ret.status == SyscallReturn::OK && (ret.value as i64) > 0 => ret.value,
             _ => return TestResult::Fail("MAP_SHARED file mmap failed"),
         };
-        let initially_lazy = aspace
-            .lookup(narf_memory::VirtAddr::new(base))
-            .is_some_and(|region| {
-                region.perms.contains(RegionPerms::FILE_DEMAND)
-                    && region.phys.is_empty()
-            });
+        let initially_lazy =
+            aspace
+                .lookup(narf_memory::VirtAddr::new(base))
+                .is_some_and(|region| {
+                    region.perms.contains(RegionPerms::FILE_DEMAND) && region.phys.is_empty()
+                });
         // SAFETY: the test owns this live user root and the address lies in
         // the FILE_DEMAND mapping just published through sys_mmap.
         let first_fault = unsafe { aspace.demand_alloc_page(narf_memory::VirtAddr::new(base)) };
@@ -3913,7 +3923,12 @@ mod tests {
             Err(_) => return TestResult::Fail("lower page-0 fault failed"),
         };
         let page0 = match aspace.lookup(VirtAddr::new(base)) {
-            Some(region) if region.phys.first().is_some_and(|phys| phys.raw() == lower_p0) => {
+            Some(region)
+                if region
+                    .phys
+                    .first()
+                    .is_some_and(|phys| phys.raw() == lower_p0) =>
+            {
                 region.phys[0]
             }
             _ => return TestResult::Fail("overlay page 0 did not come from the lower file"),
@@ -3925,7 +3940,10 @@ mod tests {
 
         // Copy up through the mapped fd's own ops (the overlay write path)
         // and make the upper file's page 1 diverge from the lower's.
-        if !matches!(poll_io_to_completion(ops.write(4096, b"UPPER-P1")), Some(Ok(8))) {
+        if !matches!(
+            poll_io_to_completion(ops.write(4096, b"UPPER-P1")),
+            Some(Ok(8))
+        ) {
             return TestResult::Fail("overlay write (copy-up) failed");
         }
         let Some(upper_file) = upper.root().lookup("pagefile") else {
@@ -3969,7 +3987,12 @@ mod tests {
             return TestResult::Fail("upper and lower page 1 unexpectedly alias");
         }
         let page1 = match aspace.lookup(VirtAddr::new(base + 4096)) {
-            Some(region) if region.phys.get(1).is_some_and(|phys| phys.raw() == lower_p1) => {
+            Some(region)
+                if region
+                    .phys
+                    .get(1)
+                    .is_some_and(|phys| phys.raw() == lower_p1) =>
+            {
                 region.phys[1]
             }
             _ => return TestResult::Fail("post-copy-up fault did not serve the lower page"),
@@ -4349,8 +4372,9 @@ mod tests {
             writes: AtomicUsize::new(0),
         });
         let visits = crate::mapped_file::TRUNCATE_SPACE_VISITS.load(Ordering::Relaxed);
-        let outcome = aspace
-            .with_vma_transaction(|| crate::mapped_file::truncate_file_mappings(unmapped.as_ref(), 0));
+        let outcome = aspace.with_vma_transaction(|| {
+            crate::mapped_file::truncate_file_mappings(unmapped.as_ref(), 0)
+        });
         let visited = crate::mapped_file::TRUNCATE_SPACE_VISITS.load(Ordering::Relaxed) != visits;
         fallback_test_teardown();
         if outcome.is_err() {
@@ -4397,8 +4421,7 @@ mod tests {
         let visits = crate::mapped_file::TRUNCATE_SPACE_VISITS.load(Ordering::Relaxed);
         let mapped: &dyn FileOps = file.as_ref();
         let outcome = crate::mapped_file::truncate_file_mappings(mapped, 4096);
-        let visited =
-            crate::mapped_file::TRUNCATE_SPACE_VISITS.load(Ordering::Relaxed) - visits;
+        let visited = crate::mapped_file::TRUNCATE_SPACE_VISITS.load(Ordering::Relaxed) - visits;
         let first_kept = backed(narf_memory::VirtAddr::new(base));
         let second_gone = !backed(second);
         fallback_test_teardown();
@@ -4507,7 +4530,9 @@ mod tests {
             // A real store would fault on the clean page's read-only PTE first.
             crate::mapped_file::shared_page_write_fault(phys.raw());
             // SAFETY: the cache frame behind the test's own writable mapping.
-            unsafe { core::ptr::copy_nonoverlapping(b"RW".as_ptr(), phys.kernel_mut_ptr::<u8>(), 2) };
+            unsafe {
+                core::ptr::copy_nonoverlapping(b"RW".as_ptr(), phys.kernel_mut_ptr::<u8>(), 2)
+            };
             call_syscall(crate::handlers::sys_sync, SyscallArgs::default()).is_ok()
                 && file.bytes.lock()[..2] == *b"RW"
         });
@@ -4577,11 +4602,15 @@ mod tests {
         };
         if crate::mapped_file::shared_page_write_enabled(first.raw()) {
             fallback_test_teardown();
-            return TestResult::Fail("a clean page of a writable shared mapping was mapped writable");
+            return TestResult::Fail(
+                "a clean page of a writable shared mapping was mapped writable",
+            );
         }
         for page in 0..STORED {
             // SAFETY: as above; the kernel write path for a present user page.
-            if !unsafe { aspace.user_page_writable_or_resolve(narf_memory::VirtAddr::new(va(page))) } {
+            if !unsafe {
+                aspace.user_page_writable_or_resolve(narf_memory::VirtAddr::new(va(page)))
+            } {
                 fallback_test_teardown();
                 return TestResult::Fail("the write-notify fault did not admit a store");
             }
@@ -4640,6 +4669,53 @@ mod tests {
     kernel_test_in!(
         "userspace/writeback",
         smoke_reclaim_frees_clean_mapped_pages_and_keeps_stores
+    );
+
+    /// A store that another process makes in a shared file mapping
+    /// (`process_vm_writev`, and forced `PTRACE_POKEDATA`) dirties the page as the
+    /// owner's own does (`faultin_page` with `FAULT_FLAG_WRITE`), so it reaches the
+    /// file, also when the page was written back before.
+    fn smoke_remote_store_to_a_shared_page_reaches_the_file() -> TestResult {
+        let (aspace, file, fd) = match fallback_test_setup(vec![0; 4096]) {
+            Ok(setup) => setup,
+            Err(result) => return result,
+        };
+        let (base, _) = match mmap_shared_faulted(&aspace, fd, 4096) {
+            Ok(pair) => pair,
+            Err(result) => {
+                fallback_test_teardown();
+                return result;
+            }
+        };
+        let mut stored = true;
+        for (at, force, bytes) in [(0u64, false, b"vm"), (8, true, b"pt")] {
+            let access = narf_memory::RemoteAccess {
+                write: true,
+                force,
+                expand_stack: None,
+            };
+            let bytes = narf_memory::RemoteBuf::Write(bytes);
+            // SAFETY: the test owns this live user root; the address lies in the
+            // mapping published by sys_mmap.
+            stored &= unsafe { aspace.access_remote(base + at, bytes, access) } == 2;
+            stored &= call_syscall(crate::handlers::sys_sync, SyscallArgs::default()).is_ok();
+        }
+        let written = {
+            let bytes = file.bytes.lock();
+            bytes[..2] == *b"vm" && bytes[8..10] == *b"pt"
+        };
+        fallback_test_teardown();
+        if !stored {
+            return TestResult::Fail("a store to another process's shared mapping failed");
+        }
+        if !written {
+            return TestResult::Fail("a store by another process never reached the file");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/writeback",
+        smoke_remote_store_to_a_shared_page_reaches_the_file
     );
 
     /// Store `bytes` at user address `va` of `aspace` through the page
@@ -4713,7 +4789,9 @@ mod tests {
             let (base, _) = mmap_shared_faulted(&aspace, fd, LEN).map_err(|_| "mmap failed")?;
             for page in 0..PAGES as u64 {
                 // SAFETY: the test's live mapping.
-                let _ = unsafe { aspace.demand_alloc_page(narf_memory::VirtAddr::new(base + page * 4096)) };
+                let _ = unsafe {
+                    aspace.demand_alloc_page(narf_memory::VirtAddr::new(base + page * 4096))
+                };
             }
             let page1 = aspace
                 .page_backing(narf_memory::VirtAddr::new(base + 4096))
@@ -4758,11 +4836,16 @@ mod tests {
             }
 
             // Case (1): two generations, then a fresh mapping.
-            for (byte, from, len) in [(0xc1u8, 3 * 4096 + 1808, 3 * 4096), (0x93u8, 3 * 4096 + 900, 2 * 4096 + 500)] {
+            for (byte, from, len) in [
+                (0xc1u8, 3 * 4096 + 1808, 3 * 4096),
+                (0x93u8, 3 * 4096 + 900, 2 * 4096 + 500),
+            ] {
                 let (base, _) = mmap_shared_faulted(&aspace, fd, LEN).map_err(|_| "mmap failed")?;
                 for page in 0..PAGES as u64 {
                     // SAFETY: the test's live mapping.
-                    let _ = unsafe { aspace.demand_alloc_page(narf_memory::VirtAddr::new(base + page * 4096)) };
+                    let _ = unsafe {
+                        aspace.demand_alloc_page(narf_memory::VirtAddr::new(base + page * 4096))
+                    };
                 }
                 if !store_through_ptes(&aspace, base + from, &vec![byte; len]) {
                     return Err("a store through the page tables faulted for good");
@@ -4779,7 +4862,8 @@ mod tests {
             }
             let (base, _) = mmap_shared_faulted(&aspace, fd, LEN).map_err(|_| "mmap failed")?;
             // SAFETY: the test's live mapping.
-            let _ = unsafe { aspace.demand_alloc_page(narf_memory::VirtAddr::new(base + 4 * 4096)) };
+            let _ =
+                unsafe { aspace.demand_alloc_page(narf_memory::VirtAddr::new(base + 4 * 4096)) };
             let fresh = aspace
                 .page_backing(narf_memory::VirtAddr::new(base + 4 * 4096))
                 .map(|(_, phys)| phys)
@@ -4846,9 +4930,9 @@ mod tests {
             return TestResult::Fail("pwrite64 on the mapped file failed");
         }
         // SAFETY: the frame is the canonical cache page for this mapping.
-        let coherent =
-            unsafe { core::slice::from_raw_parts(phys.kernel_ptr::<u8>(), 4096) }[100..104]
-                == *b"BBBB";
+        let coherent = unsafe { core::slice::from_raw_parts(phys.kernel_ptr::<u8>(), 4096) }
+            [100..104]
+            == *b"BBBB";
         if !coherent {
             fallback_test_teardown();
             return TestResult::Fail("write(2) did not update the live MAP_SHARED page");
@@ -4932,12 +5016,7 @@ mod tests {
             }
         };
         *USER_AS.lock() = Some(other);
-        if call_syscall(
-            crate::handlers::sys_sync,
-            SyscallArgs::default(),
-        )
-        .is_err()
-        {
+        if call_syscall(crate::handlers::sys_sync, SyscallArgs::default()).is_err() {
             fallback_test_teardown();
             return TestResult::Fail("sync(2) failed");
         }

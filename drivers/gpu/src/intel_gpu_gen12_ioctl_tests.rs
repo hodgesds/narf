@@ -51,8 +51,11 @@ fn frame(mode: &ModeState, owner: u64) -> Option<u32> {
             .unwrap(),
     )
 }
-fn weak(mode: &ModeState, fb: u32) -> alloc::sync::Weak<crate::intel_gpu_gem::GemObject> {
-    Arc::downgrade(
+fn weak(
+    mode: &ModeState,
+    fb: u32,
+) -> narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject> {
+    narf_lib::tcb_arena::TcbArc::downgrade(
         &mode
             .lock()
             .framebuffer(fb)
@@ -155,7 +158,7 @@ fn smoke_intel_gen12_fixed_primary_raw_fifo_native_latch_and_cache_format() -> T
         };
         let q = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let p = MockPlatform::new();
         let mut worker = Worker {
             device: Arc::new(p.gen12(family)),
@@ -236,7 +239,7 @@ fn smoke_intel_gen12_fixed_primary_refuses_foreign_route_resources_and_console_p
         };
         let q = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let p = MockPlatform::new();
         let mut worker = Worker {
             device: Arc::new(p.gen12(Gen12Platform::AlderLakeP)),
@@ -268,7 +271,7 @@ fn smoke_intel_gen12_primary_cancel_master_close_and_projected_pageflip_keep_pag
     let old = weak(&mode, a);
     let q = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let p = MockPlatform::new();
     let mut worker = Worker {
         device: Arc::new(p.gen12(Gen12Platform::TigerLake)),
@@ -341,7 +344,7 @@ fn smoke_intel_gen12_primary_resource_loss_and_reset_retain_until_original_conso
     let new = weak(&mode, b);
     let q = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let p = MockPlatform::new();
     let mut worker = Worker {
         device: Arc::new(p.gen12(Gen12Platform::AlderLakeP)),

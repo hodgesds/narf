@@ -31,11 +31,15 @@ fn finish_copy(gt: &mut GuCGt<Window, Arena>, w: &Window, fence: &CompletionFenc
     assert_eq!(fence.result(), Some(Ok(())));
     assert!(registered.is_empty());
 }
-fn object(gem: &GemState, size: u64) -> Arc<GemObject> {
+fn object(gem: &GemState, size: u64) -> narf_lib::tcb_arena::TcbArc<GemObject> {
     gem.object(gem.create(size, |_, _| Ok(())).unwrap())
         .unwrap()
 }
-fn request(source: &Arc<GemObject>, destination: &Arc<GemObject>, len: u64) -> CopyRequest {
+fn request(
+    source: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    destination: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    len: u64,
+) -> CopyRequest {
     CopyRequest::new(source.clone(), 0, destination.clone(), 0, len).unwrap()
 }
 
@@ -151,7 +155,7 @@ fn smoke_copy_jobs_range_alias_cache_and_epoch_refusals() -> TestResult {
             source.pages().next().unwrap(),
         ))
     };
-    let userptr = GemObject::from_user_pins(alloc::vec![pin], 1).unwrap();
+    let userptr = GemObject::from_user_pins(alloc::vec![pin].into(), 1).unwrap();
     assert_eq!(
         CopyRequest::new(userptr, 0, destination.clone(), 0, 4096).err(),
         Some(FsError::Unsupported)
@@ -186,7 +190,7 @@ kernel_test_in!(
 );
 
 struct Local {
-    pool: Arc<Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
     frame: narf_memory::frame::PhysFrame,
 }
 impl Local {
@@ -238,7 +242,7 @@ impl Local {
         gt: &mut GuCGt<Window, Arena>,
         w: &Window,
         now: u64,
-    ) -> Arc<GemObject> {
+    ) -> narf_lib::tcb_arena::TcbArc<GemObject> {
         let pending = gem.prepare_vram(65536, None, &self.pool).unwrap();
         let clear = if gt.vram_needs_ccs_clear() {
             let fence = gt
@@ -250,9 +254,7 @@ impl Local {
             // SAFETY: the fake aperture and GT are exclusively owned here;
             // no real power/capability transition can overlap this chunk.
             unsafe {
-                pending
-                    .object()
-                    .begin_cpu_vram_clear()
+                crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&pending.object())
                     .unwrap()
                     .clear_next()
             }
@@ -410,7 +412,10 @@ fn smoke_copy_jobs_canceled_waiter_and_lost_gt_retain_until_full_reset() -> Test
         let gem = GemState::new();
         let source = object(&gem, 4096);
         let destination = object(&gem, 4096);
-        let weak = [Arc::downgrade(&source), Arc::downgrade(&destination)];
+        let weak = [
+            narf_lib::tcb_arena::TcbArc::downgrade(&source),
+            narf_lib::tcb_arena::TcbArc::downgrade(&destination),
+        ];
         let fence = gt
             .copy_objects(
                 250,
@@ -421,11 +426,10 @@ fn smoke_copy_jobs_canceled_waiter_and_lost_gt_retain_until_full_reset() -> Test
             .unwrap();
         {
             let mut wait = core::pin::pin!(fence.wait());
-            assert!(
-                wait.as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
+            assert!(wait
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
         }
         drop((source, destination, gem));
         let mut registered = BTreeMap::new();

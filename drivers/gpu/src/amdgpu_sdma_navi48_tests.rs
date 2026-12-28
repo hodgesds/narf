@@ -216,7 +216,8 @@ fn fixture() -> (Pool, Engine<Fake>, gmc::Aperture, MmioRegion) {
             fence_gone: false,
             fence_reads: 0,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             gc: GC,
             nbio: NBIO,
@@ -235,7 +236,7 @@ fn fixture() -> (Pool, Engine<Fake>, gmc::Aperture, MmioRegion) {
         engine,
         gmc::Aperture {
             start: 0xc_0000_0000,
-            size: 2 << 20,
+            size: gmc::GART_SIZE,
             source: 0xc_0000_0000,
             destination: 0xc_0000_1000,
         },
@@ -1053,7 +1054,7 @@ fn sdma_navi48_kernel_jobs_fill_and_copy() -> TestResult {
             flags: 0,
         },
     ];
-    let Ok(words) = kernel_words(&ops, fence, 9) else {
+    let Ok(words) = kernel_words(&ops, 0x1000, None, fence, 9) else {
         return TestResult::Fail("kernel frame refused");
     };
     let want = [
@@ -1086,6 +1087,23 @@ fn sdma_navi48_kernel_jobs_fill_and_copy() -> TestResult {
     if words[..want.len()] != want || words[want.len()..].iter().any(|&w| w != 0) {
         return TestResult::Fail("kernel frame words");
     }
+    // A VMID 0 flush comes first, as in a client's frame.
+    let report = (0xc_0000_2000, 5);
+    let Ok(flushed) = kernel_words(&ops, 0x1000, Some(report), fence, 9) else {
+        return TestResult::Fail("kernel frame with a flush refused");
+    };
+    let mut slot = Slot {
+        words: [0; JOB_DWORDS as usize],
+        pos: 0,
+    };
+    gart_flush_words(&mut slot, 0x1000, report).unwrap();
+    let first = slot.pos;
+    if first == 0
+        || flushed[..first] != slot.words[..first]
+        || flushed[first..first + want.len()] != want
+    {
+        return TestResult::Fail("the flush does not come before the operations");
+    }
     let fill = |dst, bytes| KernelOp::Fill {
         dst,
         bytes,
@@ -1104,20 +1122,20 @@ fn sdma_navi48_kernel_jobs_fill_and_copy() -> TestResult {
         }],
         &[fill(0x1000, 4); 51],
     ] {
-        if kernel_words(bad, fence, 1).is_ok() {
+        if kernel_words(bad, 0x1000, None, fence, 1).is_ok() {
             return TestResult::Fail("bad kernel job accepted");
         }
     }
     // Shares the ring with client jobs.
     let (_pool, mut e, _aperture, _target) = fixture();
-    if e.submit_kernel(&ops) != Err(Error::Busy) {
+    if e.submit_kernel(&ops, None) != Err(Error::Busy) {
         return TestResult::Fail("kernel job before the proofs");
     }
     e.state = State::InterruptVerified;
     e.io.complete = false;
     e.io.memory.fill(0);
     e.io.memory[1024..1028].copy_from_slice(&[192, 0, 192, 0]);
-    if e.submit_kernel(&ops) != Ok(1)
+    if e.submit_kernel(&ops, None) != Ok(1)
         || e.io.memory[256..256 + 21] != want[..21]
         || e.io.memory[256 + 21..256 + 25] != [0x30005, 0x5040, 8, 1]
     {

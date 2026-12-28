@@ -143,6 +143,7 @@ pub fn init(cpus: usize) -> Result<(), StackError> {
         return Err(StackError::SlotsUnreserved);
     }
     let cpus = cpus.clamp(1, MAX_CPUS);
+    let mut frames = alloc_crate::vec::Vec::new();
     for cpu in 0..cpus {
         let base = base_of(cpu);
         for i in 0..(STACK_BYTES / 4096) {
@@ -151,10 +152,32 @@ pub fn init(cpus: usize) -> Result<(), StackError> {
             // window (the const asserts above bound the region), and `frame`
             // was handed to us exclusively.
             unsafe { map_stack_page(base + i * 4096, frame.start_address())? };
+            frames.push(frame);
         }
         // The pages on either side are simply never mapped. That *is* the
         // guard — see the module docs.
     }
+    // Key every direct-map alias BPF as well, one batched call for
+    // the whole region: the stack window leaf alone would leave a
+    // FRAME-keyed alias of every program's stack. The frames are
+    // never freed, so there is no clear path. On aarch64 the stack
+    // leaf stays untagged Normal: the JIT addresses the stack with
+    // an untagged base register, and granule-tagging it would fault
+    // every legitimate access once TCF is Sync; the arena/map-store
+    // tagging carries the aarch64 confinement for data a program
+    // names, and the stack is reached only through the lease.
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: frames exclusively owned by this region, never freed.
+        let keyed = unsafe {
+            crate::pageattr::set_pages_protection_key(&frames, narf_lib::id::DomainId::BPF.raw())
+        };
+        if keyed.is_err() {
+            return Err(StackError::MapFailed);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = frames;
     BACKED_CPUS.store(cpus, Ordering::Release);
     READY.store(true, Ordering::Release);
     Ok(())
@@ -334,14 +357,14 @@ unsafe fn map_stack_page(va: u64, phys: PhysAddr) -> Result<(), StackError> {
     // RW, never executable, GLOBAL: the stack is identical under every CR3
     // (the top-level entry is snapshot-copied into every address space), so
     // there is nothing for a CR3 switch to invalidate.
-    let mut flags = PtFlags::WRITABLE | PtFlags::NO_EXEC | PtFlags::GLOBAL;
-    // PK bits are meaningful only after PKS is enabled. With PKS live, make
-    // the dedicated BPF stack genuinely BPF-owned rather than merely living
-    // in a BPF-named VA window. Neutral FRAME state permits every key; a
-    // confined BPF run permits FRAME+BPF and denies the remaining domains.
-    if narf_arch::x86_64::pks::is_active() {
-        flags |= PtFlags::pk(narf_lib::id::DomainId::BPF.raw());
-    }
+    // PK bits are written unconditionally: inert until CR4.PKS is
+    // set, so the leaf is already keyed when PKS goes live. Only a
+    // FRAME+BPF scope reaches the stack; neutral FRAME state denies
+    // the BPF key. The direct-map alias is keyed in `init`.
+    let flags = PtFlags::WRITABLE
+        | PtFlags::NO_EXEC
+        | PtFlags::GLOBAL
+        | PtFlags::pk(narf_lib::id::DomainId::BPF.raw());
     // SAFETY: `root` is the recorded kernel root whose BPF top-level entry
     // exists; `va` is fresh, page-aligned VA in that window.
     unsafe { map_4kb(root, VirtAddr::new(va), phys, flags).map_err(|_| StackError::MapFailed) }
@@ -392,8 +415,9 @@ fn smoke_bpf_stack_region_is_backed() -> TestResult {
             return TestResult::Fail("BPF stack page is not tagged to DomainId::BPF");
         }
     }
-    // Touch the first and last usable words. Anything wrong with the mapping
-    // (wrong root, wrong slot, off-by-a-page against the guards) faults here.
+    // Touch the first and last usable words, inside the BPF scope
+    // (neutral FRAME denies the key on PKS hardware).
+    let _scope = crate::bpf_scope::enter();
     // SAFETY: `[base, top)` was mapped RW by `init`; both accesses are inside
     // it and naturally aligned.
     unsafe {

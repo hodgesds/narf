@@ -39,7 +39,7 @@ pub(in crate::ath9k) fn qualify(
     window: u8,
 ) -> Cap<FirmwareBlob, Read> {
     let base = model.ht.borrow().clone().unwrap();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let grant = Source::Verified {
         bytes: record(&base, members, air, window),
         signer: Some([0x85; 32]),
@@ -101,7 +101,14 @@ fn smoke_ar9285_large_tx_distinct_v4_signed_body_and_legacy_two_member_bound() -
     ] {
         let mut bad = bytes.clone();
         bad[at] ^= 1;
-        if Grant::decode(&bad, Some([1; 32]), Cap::bootstrap(), base.clone()).is_ok() {
+        if Grant::decode(
+            &bad,
+            Some([1; 32]),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            base.clone(),
+        )
+        .is_ok()
+        {
             return TestResult::Fail(
                 "foreign v4 identity/geometry/whole-base/reserved field accepted",
             );
@@ -110,14 +117,33 @@ fn smoke_ar9285_large_tx_distinct_v4_signed_body_and_legacy_two_member_bound() -
     for (at, value) in [(60, 3), (60, 65), (64, 2), (64, 9)] {
         let mut bad = bytes.clone();
         bad[at] = value;
-        if Grant::decode(&bad, Some([1; 32]), Cap::bootstrap(), base.clone()).is_ok() {
+        if Grant::decode(
+            &bad,
+            Some([1; 32]),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            base.clone(),
+        )
+        .is_ok()
+        {
             return TestResult::Fail("v4 window or member bounds accepted");
         }
     }
     let mut zero = bytes.clone();
     zero[66..68].fill(0);
-    if Grant::decode(&zero, Some([1; 32]), Cap::bootstrap(), base.clone()).is_ok()
-        || Grant::decode(&bytes, None, Cap::bootstrap(), base).is_ok()
+    if Grant::decode(
+        &zero,
+        Some([1; 32]),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        base.clone(),
+    )
+    .is_ok()
+        || Grant::decode(
+            &bytes,
+            None,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            base,
+        )
+        .is_ok()
     {
         return TestResult::Fail("zero-air or unsigned v4 accepted");
     }

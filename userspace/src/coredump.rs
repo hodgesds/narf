@@ -425,8 +425,7 @@ impl Future for PipeDumpWrite<'_> {
             // and this loop cannot spin.
             match this
                 .pipe
-                .readiness()
-                .map(|cell| cell.arm(this.waiter_id, POLL_OUT | POLL_ERR, cx.waker()))
+                .arm_readiness(this.waiter_id, POLL_OUT | POLL_ERR, cx.waker())
             {
                 Some(Poll::Ready(_)) => {}
                 Some(Poll::Pending) => return Poll::Pending,
@@ -440,9 +439,7 @@ impl Future for PipeDumpWrite<'_> {
 impl Drop for PipeDumpWrite<'_> {
     fn drop(&mut self) {
         crate::handlers::drop_signal_waker(self.task);
-        if let Some(cell) = self.pipe.readiness() {
-            cell.disarm(self.waiter_id);
-        }
+        self.pipe.disarm_readiness(self.waiter_id);
     }
 }
 
@@ -509,8 +506,7 @@ impl Future for PipeReaderClosed<'_> {
         }
         match this
             .pipe
-            .readiness()
-            .map(|cell| cell.arm(this.waiter_id, POLL_ERR, cx.waker()))
+            .arm_readiness(this.waiter_id, POLL_ERR, cx.waker())
         {
             Some(Poll::Ready(_)) => Poll::Ready(Ok(())),
             Some(Poll::Pending) => Poll::Pending,
@@ -522,9 +518,7 @@ impl Future for PipeReaderClosed<'_> {
 impl Drop for PipeReaderClosed<'_> {
     fn drop(&mut self) {
         crate::handlers::drop_signal_waker(self.task);
-        if let Some(cell) = self.pipe.readiness() {
-            cell.disarm(self.waiter_id);
-        }
+        self.pipe.disarm_readiness(self.waiter_id);
     }
 }
 
@@ -1326,7 +1320,7 @@ fn dump_to_file(
         }
     };
     let regions = as_ref.regions_snapshot();
-    let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
+    let dont_dump = crate::mapped_file::dont_dump_ranges(&as_ref);
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
     let path = resolve_from_pin(task, name);
@@ -1501,7 +1495,7 @@ fn dump_to_pipe(
         }
     };
     let regions = as_ref.regions_snapshot();
-    let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
+    let dont_dump = crate::mapped_file::dont_dump_ranges(&as_ref);
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
     let (rd, wr) = crate::pipe::pipe_pair();

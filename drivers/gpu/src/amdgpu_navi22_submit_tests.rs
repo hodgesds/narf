@@ -1861,7 +1861,7 @@ fn rdna2_kernel_sdma_fill_copy_and_validation() -> TestResult {
             bytes: 32,
         },
     ];
-    let seq = submit_kernel(&mut engine.hw, &mut engine.queues[0], &ops).unwrap();
+    let seq = submit_kernel(&mut engine.hw, &mut engine.queues[0], &ops, None).unwrap();
     if run(wait_fence(&mut engine.hw, &engine.queues[0], seq)).is_err()
         || (0..8).any(|i| engine.hw.io.word(DST_MC + i * 4) != 0x1234_abcd)
     {
@@ -1895,7 +1895,7 @@ fn rdna2_kernel_sdma_fill_copy_and_validation() -> TestResult {
             value: 0
         }],
     ] {
-        if submit_kernel(&mut engine.hw, &mut engine.queues[0], &ops) != Err(Error::Invalid)
+        if submit_kernel(&mut engine.hw, &mut engine.queues[0], &ops, None) != Err(Error::Invalid)
             || (
                 engine.queues[0].wptr,
                 engine.queues[0].seq,
@@ -1914,8 +1914,8 @@ fn rdna2_kernel_sdma_fill_copy_and_validation() -> TestResult {
             bytes: MAX_PACKET_BYTES + 4,
             value: 7,
         }],
-        DST_MC,
-        9,
+        None,
+        (DST_MC, 9),
     )
     .unwrap();
     // amdgpu_ib_schedule brackets kernel copies/fills: SDMA0's NBIO HDP
@@ -1957,6 +1957,18 @@ fn rdna2_kernel_sdma_fill_copy_and_validation() -> TestResult {
         ]
     {
         return TestResult::Fail("SDMA5 multi-packet count/address encoding");
+    }
+    // A VMID 0 flush comes first, through SDMA0's own engine.
+    let fill = [KernelOp::Fill {
+        dst: IB_MC,
+        bytes: MAX_PACKET_BYTES + 4,
+        value: 7,
+    }];
+    let report = (DST_MC + 64, 5);
+    let flushed = kernel_words(layout, 0, &fill, Some(report), (DST_MC, 9)).unwrap();
+    let first = sdma_gart_flush(13, report);
+    if flushed[..first.len()] != first[..] || flushed[first.len()..] != words[..] {
+        return TestResult::Fail("the flush does not come before the operations");
     }
     TestResult::Pass
 }

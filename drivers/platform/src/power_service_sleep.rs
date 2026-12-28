@@ -73,11 +73,9 @@ pub(crate) fn schedule_sleep(action: PowerAction, cap: Cap<Power, Invoke>) -> Ar
     let owned = request.clone();
     // This exact current Invoke capability survives every Pending poll. The
     // coordinator rechecks it before preparation and after preparation.
-    // A hibernation runs on the boot CPU, which its restore resumes on.
-    let mut spec = narf_scheduler::TaskSpec::unthrottled();
-    if action == PowerAction::Hibernate {
-        spec.affinity = narf_scheduler::Affinity::pinned(narf_scheduler::CpuId(0));
-    }
+    // On the boot CPU: suspend and freeze take every other CPU down around
+    // themselves (`freeze_secondary_cpus`), S3 resumes on the boot CPU, and so
+    // does the restore of a hibernation image.
     narf_scheduler::spawn_with_spec(
         async move {
             let result = match action {
@@ -104,7 +102,7 @@ pub(crate) fn schedule_sleep(action: PowerAction, cap: Cap<Power, Invoke>) -> Ar
             };
             complete(&owned, result);
         },
-        spec,
+        narf_scheduler::TaskSpec::boot_cpu(),
     );
     request
 }

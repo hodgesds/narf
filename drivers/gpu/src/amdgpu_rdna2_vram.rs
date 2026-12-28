@@ -8,12 +8,14 @@ use crate::amdgpu_navi22_submit::{KernelOp, MAX_PACKET_BYTES};
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DrmFence, FsError};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Debug)]
 struct Completion(AtomicBool);
 impl DrmFence for Completion {
     fn is_signalled(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.load(Ordering::Acquire)
     }
     fn wait(&self, timeout_ms: u64) -> bool {
@@ -43,7 +45,10 @@ struct Request {
     op: KernelOp,
     done: Arc<Completion>,
     held: Option<Arc<dyn Send + Sync>>,
-    upload: Option<(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
+    upload: Option<(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        u64,
+    )>,
 }
 impl core::fmt::Debug for Request {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -73,45 +78,54 @@ impl State {
         self.draining = false;
         false
     }
-    fn complete(&mut self) {
-        let request = self.queued.pop_front().expect("one drain owns the front");
-        drop(request.held);
-        drop(request.upload);
-        request.done.0.store(true, Ordering::Release);
+    /// Take the request that ran off the queue, for [`Request::complete`]
+    /// once the queue lock is released.
+    fn finished(&mut self) -> Request {
+        self.queued.pop_front().expect("one drain owns the front")
+    }
+}
+impl Request {
+    /// Retire the request's leases, then publish its completion. Not under
+    /// the queue lock: a last lease frees its backing under the allocators'
+    /// locks, enqueuers on other CPUs take the queue lock, and memory that is
+    /// wiped as it goes back queues another request here.
+    fn complete(self) {
+        drop(self.held);
+        drop(self.upload);
+        self.done.0.store(true, Ordering::Release);
     }
 }
 #[derive(Debug)]
 pub(crate) struct Engine {
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
     active: AtomicBool,
 }
 struct Binding {
     card: u32,
-    stage: crate::amdgpu_vram::Reservation,
-    access: narf_lib::mutex::Mutex<()>,
-    last: IrqSafeSpinLock<Option<Arc<dyn DrmFence>>>,
+    stage: crate::amdgpu_gart::Stage,
+    access: narf_lib::mutex::SharedMutex<()>,
+    last: SharedRegistryLock<Option<Arc<dyn DrmFence>>>,
 }
-static BINDING: IrqSafeSpinLock<Option<Arc<Binding>>> = IrqSafeSpinLock::new(None);
+static BINDING: SharedRegistryLock<Option<Arc<Binding>>> = SharedRegistryLock::new(None);
 
 pub(crate) fn publish(
     card: u32,
     boot: &crate::amdgpu_navi22_boot::ColdBoot,
 ) -> Result<(), FsError> {
-    let mut binding = BINDING.lock();
-    if let Some(bound) = binding.as_ref() {
-        if bound.card != card {
+    // The caller holds the platform's owner: nobody else binds a card.
+    let bound = BINDING.lock().as_ref().map(|bound| bound.card);
+    if let Some(bound) = bound {
+        if bound != card {
             return Err(FsError::NoDevice);
         }
     } else {
-        let mut stage = boot
-            .reserve_transfer_stage()
-            .map_err(|_| FsError::NoSpace)?;
-        stage.publish();
-        *binding = Some(Arc::new(Binding {
+        let stage = crate::amdgpu_gart::Stage::new(card, || boot.reserve_transfer_stage().ok())
+            .ok_or(FsError::NoSpace)?;
+        *BINDING.lock() = Some(Arc::new(Binding {
             card,
             stage,
-            access: narf_lib::mutex::Mutex::new(()),
-            last: IrqSafeSpinLock::new(None),
+            access: narf_lib::mutex::SharedMutex::new(()),
+            last: SharedRegistryLock::new(None),
         }));
     }
     engine().active.store(true, Ordering::Release);
@@ -122,14 +136,14 @@ pub(crate) fn suspend() {
         engine.active.store(false, Ordering::Release);
     }
 }
-static ENGINE: IrqSafeSpinLock<Option<Arc<Engine>>> = IrqSafeSpinLock::new(None);
+static ENGINE: SharedRegistryLock<Option<Arc<Engine>>> = SharedRegistryLock::new(None);
 
 pub(crate) fn engine() -> Arc<Engine> {
     ENGINE
         .lock()
         .get_or_insert_with(|| {
             Arc::new(Engine {
-                state: IrqSafeSpinLock::new(State::default()),
+                state: SharedRegistryLock::new(State::default()),
                 active: AtomicBool::new(false),
             })
         })
@@ -176,7 +190,10 @@ impl Engine {
         self: &Arc<Self>,
         op: KernelOp,
         held: Option<Arc<dyn Send + Sync>>,
-        upload: Option<(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
+        upload: Option<(
+            narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+            u64,
+        )>,
     ) -> Result<Arc<dyn DrmFence>, FsError> {
         if !self.active.load(Ordering::Acquire) {
             return Err(FsError::NoDevice);
@@ -223,10 +240,11 @@ impl Engine {
                 offset += MAX_PACKET_BYTES;
             }
             drop(upload);
-            let mut state = self.state.lock();
             if success {
-                state.complete();
-            } else if !state.failed(pulse) {
+                // This task is the only drain: the front is still `op`'s.
+                let finished = self.state.lock().finished();
+                finished.complete();
+            } else if !self.state.lock().failed(pulse) {
                 return;
             }
             // Otherwise a recovery/enqueue raced the failure; retry the
@@ -259,14 +277,14 @@ pub(crate) fn clearer() -> Arc<dyn crate::amdgpu_gem::VramClear> {
     Arc::new(Clearer(engine()))
 }
 
-/// Copy a VRAM BO through the kernel's reserved BAR window into private
+/// Copy a VRAM BO through the kernel's stage into private
 /// System backing: hidden VRAM past the BAR, or visible VRAM the caller
 /// chose to move through the engine instead of the CPU. Caller holds card
 /// placement admission throughout.
 async fn readback(
     card: u32,
-    object: &Arc<crate::amdgpu_gem::GemObject>,
-    source: &Arc<crate::amdgpu_gem::GemPlacement>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    source: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
     destination: &mut crate::amdgpu_gem::GemPlacement,
 ) -> Result<(), FsError> {
     let address = source.vram_address().ok_or(FsError::InvalidData)?;
@@ -278,10 +296,9 @@ async fn readback(
         .ok_or(FsError::Unsupported)?;
     let _stage = binding.access.lock().await;
     await_last(&binding).await?;
-    let map = binding.stage.mapping();
     let mut offset = 0;
     while offset < source.byte_len {
-        let bytes = (source.byte_len - offset).min(map.len);
+        let bytes = (source.byte_len - offset).min(binding.stage.size());
         let epoch = crate::amdgpu_fence_navi22::generation();
         // The queued request owns the source independently of this future.
         // Abandoning a wait cannot return memory still reached by SDMA.
@@ -317,7 +334,7 @@ async fn readback(
                 // SAFETY: stage admission excludes reuse; OWNER excludes reset,
                 // the current-generation SDMA fence completed and HDP was
                 // invalidated. Both ranges are bounded and privately retained.
-                unsafe { destination.read_staging(offset, map.virt as *const u8, bytes as usize) }
+                unsafe { destination.read_staging(offset, binding.stage.cpu(), bytes as usize) }
             })?;
         }
         offset += bytes;
@@ -354,9 +371,9 @@ async fn await_last(binding: &Binding) -> Result<(), FsError> {
 
 async fn upload(
     card: u32,
-    object: &Arc<crate::amdgpu_gem::GemObject>,
-    source: &Arc<crate::amdgpu_gem::GemPlacement>,
-    destination: &Arc<crate::amdgpu_gem::GemPlacement>,
+    object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    source: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+    destination: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
 ) -> Result<(), FsError> {
     let address = destination.vram_address().ok_or(FsError::InvalidData)?;
     let binding = BINDING
@@ -400,8 +417,8 @@ struct Reader(u32);
 impl crate::amdgpu_gem::VramTransfer for Reader {
     fn read<'a>(
         &'a self,
-        object: Arc<crate::amdgpu_gem::GemObject>,
-        source: Arc<crate::amdgpu_gem::GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
         destination: &'a mut crate::amdgpu_gem::GemPlacement,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
@@ -410,9 +427,9 @@ impl crate::amdgpu_gem::VramTransfer for Reader {
     }
     fn write<'a>(
         &'a self,
-        object: Arc<crate::amdgpu_gem::GemObject>,
-        source: Arc<crate::amdgpu_gem::GemPlacement>,
-        destination: Arc<crate::amdgpu_gem::GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        destination: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
     > {
@@ -475,7 +492,10 @@ pub(crate) fn reader(card: u32) -> Arc<dyn crate::amdgpu_gem::VramTransfer> {
 
 async fn run(
     op: KernelOp,
-    upload: Option<&(Arc<crate::amdgpu_gem::GemPlacement>, u64)>,
+    upload: Option<&(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
+        u64,
+    )>,
 ) -> Result<(), FsError> {
     if !engine().active.load(Ordering::Acquire) {
         return Err(FsError::NoDevice);
@@ -483,7 +503,7 @@ async fn run(
     let _power = crate::amdgpu_navi22_gfxoff::Reference::acquire()
         .await
         .map_err(|_| FsError::NoDevice)?;
-    let (reader, epoch, seq) = loop {
+    let (reader, epoch, seq, card) = loop {
         let observed = crate::amdgpu_fence_navi22::change_sequence();
         let result = {
             let (_gc, mut owner) = crate::amdgpu_navi22_platform::gc_owner().await?;
@@ -493,26 +513,26 @@ async fn run(
             let boot = owner.as_mut().ok_or(FsError::NoDevice)?;
             let reader = boot.client_fence_reader().ok_or(FsError::NoDevice)?;
             let epoch = crate::amdgpu_fence_navi22::generation();
+            let binding = BINDING.lock().as_ref().cloned().ok_or(FsError::NoDevice)?;
             if let Some((source, offset)) = upload {
-                let binding = BINDING.lock().as_ref().cloned().ok_or(FsError::NoDevice)?;
-                let map = binding.stage.mapping();
                 let KernelOp::Copy { src, bytes, .. } = op else {
                     return Err(FsError::InvalidData);
                 };
-                if src != binding.stage.address() || bytes > map.len {
+                if src != binding.stage.address() || bytes > binding.stage.size() {
                     return Err(FsError::InvalidData);
                 }
                 boot.access_vram(|| {
                     // SAFETY: source is retained and its move fence excludes user
                     // jobs. FIFO stage ownership excludes readers until completion;
                     // OWNER excludes reset while this CPU preparation runs.
-                    unsafe { source.write_staging(*offset, map.virt as *mut u8, bytes as usize) }
+                    unsafe { source.write_staging(*offset, binding.stage.cpu(), bytes as usize) }
                 })?;
             }
+            let flush = crate::amdgpu_gart::kernel_flush(binding.card);
             // SAFETY: callers queue only their owned allocator ranges. The
             // front remains retained/ordered until its real fence completes.
-            match unsafe { boot.submit_vram(&[op]) } {
-                Ok(seq) => Some(Ok((reader, epoch, seq))),
+            match unsafe { boot.submit_vram(&[op], flush) } {
+                Ok(seq) => Some(Ok((reader, epoch, seq, binding.card))),
                 Err(crate::amdgpu_navi22_boot::Error::Queues(
                     crate::amdgpu_cp_navi22::Error::Busy,
                 )) => None,
@@ -542,6 +562,7 @@ async fn run(
             return Err(FsError::NoDevice);
         }
         if crate::amdgpu_fence_navi22::signaled(done, seq) {
+            crate::amdgpu_gart::settle(card);
             return Ok(());
         }
         // Retain power and request ownership while a submitted job can still
@@ -625,7 +646,7 @@ mod tests {
             return TestResult::Fail("failed or abandoned copy released live backing");
         }
         state.kick();
-        state.complete();
+        state.finished().complete();
         if !retired.load(Ordering::Acquire) || !done.is_signalled() {
             return TestResult::Fail("completion published before backing lease retirement");
         }
@@ -685,14 +706,14 @@ mod tests {
         {
             return TestResult::Fail("large clear lost its final chunk");
         }
-        state.complete();
+        state.finished().complete();
         if !first.is_signalled()
             || recycled.is_signalled()
             || state.queued.front().unwrap().op != op
         {
             return TestResult::Fail("recycled-range clear overtook its predecessor");
         }
-        state.complete();
+        state.finished().complete();
         if !recycled.is_signalled() || !state.queued.is_empty() {
             return TestResult::Fail("last ordered clear did not retire");
         }

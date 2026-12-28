@@ -20,7 +20,7 @@
 //!   slower hand-off) while keeping the same cycle ceiling.
 //!
 //! Lock discipline: the executor mutates the per-CPU `READY[cpu]`
-//! VecDeque under `IrqSafeSpinLock`. The donation-policy slot has its
+//! VecDeque under `SharedRegistryLock`. The donation-policy slot has its
 //! own lock; impls must NOT be invoked while the queue lock is held
 //! across the placement act, because the policy returns a placement
 //! intent (`EnqueueDonee::HeadOfQueue` / `BackOfQueue` / `Refuse`)
@@ -28,11 +28,10 @@
 //! `push_back` under the queue lock. The donation lock is dropped
 //! before re-taking the queue lock.
 
-use alloc::boxed::Box;
-use alloc::sync::Arc;
+use crate::tcb::{arena_arc_dyn, ArenaArcDyn};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::policy::{RunQueue, TaskHandle, TaskMeta};
 
@@ -84,7 +83,7 @@ pub enum EnqueueDonee {
 ///
 /// **Hot-path constraint**: every method is called from the donation
 /// fast path. Impls must not allocate, must not re-enter the
-/// scheduler, and must not touch any `IrqSafeSpinLock` that an IRQ
+/// scheduler, and must not touch any `SharedRegistryLock` that an IRQ
 /// handler could be waiting on.
 pub trait DonationPolicy: Send + Sync + 'static {
     /// Stable identifier — surfaced by
@@ -179,26 +178,27 @@ impl DonationPolicy for BackQueueDonation {
 /// can override via `cycle_ceiling`.
 pub const DEFAULT_CYCLE_CEILING: u64 = 1_000_000;
 
-/// `Box<dyn DonationPolicy>` slot. Init wires a `HeadQueueDonation`
+/// Arena-backed donation-policy slot. Init wires a `HeadQueueDonation`
 /// so behaviour out of the box matches the pre-Wave-E inline
 /// `push_front` + 1M-cycle cap byte-for-byte.
-static DONATION: [IrqSafeSpinLock<Option<Arc<dyn DonationPolicy>>>; narf_lib::percpu::MAX_CPUS] =
-    [const { IrqSafeSpinLock::new(None) }; narf_lib::percpu::MAX_CPUS];
+static DONATION: [SharedRegistryLock<Option<ArenaArcDyn<dyn DonationPolicy>>>;
+    narf_lib::percpu::MAX_CPUS] =
+    [const { SharedRegistryLock::new(None) }; narf_lib::percpu::MAX_CPUS];
 
 #[inline]
-fn local_slot() -> &'static IrqSafeSpinLock<Option<Arc<dyn DonationPolicy>>> {
+fn local_slot() -> &'static SharedRegistryLock<Option<ArenaArcDyn<dyn DonationPolicy>>> {
     &DONATION[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
 }
 
 /// Install a donation policy. Cap-gated on `Cap<Donation, Grant>`.
-/// Replaces the previous active policy; the displaced `Box` is
+/// Replaces the previous active policy; the displaced policy is
 /// dropped.
 pub fn install_donation_policy<D: DonationPolicy>(
     cap: &Cap<Donation, Grant>,
     d: D,
 ) -> Result<(), DonationError> {
     cap.check_live()?;
-    let replacement: Arc<dyn DonationPolicy> = Arc::from(Box::new(d) as Box<dyn DonationPolicy>);
+    let replacement = arena_arc_dyn(d, |d| d as &mut dyn DonationPolicy);
     for slot in &DONATION {
         *slot.lock() = Some(replacement.clone());
     }
@@ -216,8 +216,7 @@ pub fn current_donation_policy_name() -> Option<&'static str> {
 /// yet installed. Idempotent — re-calling after an explicit
 /// `install_donation_policy` is a no-op. Called from `crate::init`.
 pub(crate) fn install_default_if_unset() {
-    let replacement: Arc<dyn DonationPolicy> =
-        Arc::from(Box::new(HeadQueueDonation) as Box<dyn DonationPolicy>);
+    let replacement = arena_arc_dyn(HeadQueueDonation, |d| d as &mut dyn DonationPolicy);
     for slot in &DONATION {
         let mut slot = slot.lock();
         if slot.is_none() {

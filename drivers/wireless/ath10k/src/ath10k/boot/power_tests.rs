@@ -23,7 +23,8 @@ struct Device {
 impl Device {
     fn new() -> Self {
         Self {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sources: None,
             words: BTreeMap::from([(0x80000, 0), (0x80004, 0), (0x100, 0x55)]),
             trace: Vec::new(),

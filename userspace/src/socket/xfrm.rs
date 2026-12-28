@@ -11,6 +11,7 @@
 //! find a socket that set a socket policy or `UDP_ENCAP`.
 use super::*;
 
+use narf_net::netlink_dump::Answer;
 use narf_net::xfrm::sock::{SockBinding, XfrmSock};
 
 impl XfrmSock for SocketFile {
@@ -63,6 +64,17 @@ impl SocketFile {
         self.self_weak.clone()
     }
 
+    /// This socket is bound to `port` now, or with 0 to none. Call with `state`
+    /// locked, so that the xfrm layer hears of changes in their order.
+    pub(super) fn xfrm_port_changed(&self, port: u16) {
+        narf_net::xfrm::sock::port_changed(&self.xfrm_weak(), port);
+    }
+
+    /// The socket closes.
+    pub(super) fn release_xfrm(&self) {
+        narf_net::xfrm::sock::forget(&self.xfrm_weak());
+    }
+
     /// `setsockopt(IP_XFRM_POLICY / IPV6_XFRM_POLICY / *_IPSEC_POLICY)`.
     pub(super) fn set_xfrm_policy(&self, optname: i32, data: Option<&[u8]>) -> Result<(), u32> {
         narf_net::xfrm::sock::user_policy(
@@ -87,7 +99,7 @@ impl SocketFile {
     }
 
     /// `xfrm_nlmsg_multicast`: queue a kernel event on every
-    /// `NETLINK_XFRM` socket of `net_ns_id` in `group`. Whether any took it.
+    /// `NETLINK_XFRM` socket in `group` that hears `net_ns_id`. Whether any took it.
     pub(super) fn broadcast_netlink_xfrm(net_ns_id: u64, group: u32, message: &[u8]) -> bool {
         let targets: Vec<Arc<Self>> = {
             let mut sockets = NETLINK_SOCKETS.lock();
@@ -97,12 +109,13 @@ impl SocketFile {
         let mut delivered = false;
         for socket in targets {
             if socket.protocol != NETLINK_XFRM
-                || socket.net_ns_id() != net_ns_id
                 || !socket.netlink_memberships.lock().contains(&group)
             {
                 continue;
             }
-            delivered |= socket.queue_netlink_message(group, message);
+            if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
+                delivered |= socket.queue_netlink_multicast(origin, message);
+            }
         }
         narf_net::readiness::notify(0);
         delivered
@@ -117,55 +130,21 @@ impl SocketFile {
                     return result;
                 }
                 let portid = self.ensure_netlink_portid();
+                let (ns, admin) = (self.net_ns_id(), self.netlink_net_admin());
+                let task = netlink_queue::CurrentTask::new(self);
                 for (request, answer) in netlink_queue::requests(buf, portid, false) {
-                    let replies = answer.unwrap_or_else(|| {
-                        narf_net::xfrm::netlink::handle(
-                            self.net_ns_id(),
-                            self.netlink_net_admin(),
-                            portid,
-                            request,
-                        )
-                    });
-                    if let Err(error) = self.queue_netlink_replies(request, replies) {
+                    let answer = answer.map_or_else(
+                        || narf_net::xfrm::netlink::answer(ns, admin, portid, request),
+                        Answer::Messages,
+                    );
+                    if let Err(error) = self.queue_netlink_answer(request, answer, &task) {
                         return SocketOpResult::Err(error);
                     }
                 }
                 narf_net::readiness::notify(0);
                 SocketOpResult::Ok(buf.len() as u64)
             }
-            SocketOp::Recv { buf, flags } => {
-                let message = {
-                    let mut state = self.state.lock();
-                    match &mut *state {
-                        SocketState::NetlinkXfrm { replies } => {
-                            if flags & MSG_PEEK != 0 {
-                                replies.front().cloned()
-                            } else {
-                                replies.pop_front()
-                            }
-                        }
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    }
-                };
-                match message {
-                    Some(message) => {
-                        let group = self.record_queued_netlink_group(flags, message.len());
-                        let n = buf.len().min(message.len());
-                        buf[..n].copy_from_slice(&message[..n]);
-                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
-                        if n < message.len() {
-                            SocketOpResult::ReceivedTruncated {
-                                copied: n,
-                                full_len: message.len(),
-                                peer,
-                            }
-                        } else {
-                            SocketOpResult::Received { n, peer }
-                        }
-                    }
-                    None => SocketOpResult::Err(SockError::WouldBlock),
-                }
-            }
+            SocketOp::Recv { buf, flags } => self.recv_netlink_kernel(buf, flags),
             SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
             _ => SocketOpResult::Err(SockError::NotSupported),
         }

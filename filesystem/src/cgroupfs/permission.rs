@@ -49,6 +49,7 @@ pub fn __test_swap_current_cred_hook(hook: Option<CurrentCredHook>) -> Option<Cu
 
 /// The credential and the cgroup namespace that a move is judged by. `None`
 /// is the kernel's own, which nothing is refused to.
+#[derive(Clone)]
 pub(super) struct Mover {
     cred: Option<Arc<dyn Credential>>,
     ns: Option<Arc<CgroupNamespace>>,

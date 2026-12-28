@@ -12,12 +12,12 @@ use crate::{
     amdgpu_navi48_msi as msi, amdgpu_navi48_power::thermal, amdgpu_navi48_ras as ras,
     amdgpu_navi48_sources as src,
 };
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 #[path = "amdgpu_dcn401_vupdate.rs"]
 pub(crate) mod vupdate;
 
-static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
+static SERVICE: SharedMutex<Option<Service>> = SharedMutex::new(None);
 static HALTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static BLOCKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -657,10 +657,16 @@ pub(crate) unsafe fn install(
         // amdgpu_irq_handler runs amdgpu_ih_process in the vector's hard
         // IRQ: the worker drains where the vector is delivered.
         Some(vector) => {
-            narf_interrupts::irq_thread::spawn_irq_thread(vector, worker(generation));
+            // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics"),
+            // as the other GPU IRQ bottom halves.
+            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+                vector,
+                worker(generation),
+                narf_lib::id::DomainId::DRIVER_2,
+            );
         }
         None => {
-            narf_scheduler::spawn(worker(generation));
+            narf_scheduler::spawn_in_domain(worker(generation), narf_lib::id::DomainId::DRIVER_2);
         }
     }
     Ok(())
@@ -744,9 +750,15 @@ pub(crate) enum Source {
     Vcn0,
     Jpeg0,
 }
-pub(crate) trait Observer {
-    async fn sample(&mut self, source: Source) -> Result<Sample, ih::Error>;
-    async fn observed(&mut self, sample: Sample) -> Result<bool, ih::Error>;
+pub(crate) trait Observer: Send {
+    fn sample(
+        &mut self,
+        source: Source,
+    ) -> impl core::future::Future<Output = Result<Sample, ih::Error>> + Send;
+    fn observed(
+        &mut self,
+        sample: Sample,
+    ) -> impl core::future::Future<Output = Result<bool, ih::Error>> + Send;
 }
 pub(crate) struct NativeObserver;
 impl Observer for NativeObserver {

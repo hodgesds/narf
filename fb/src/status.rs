@@ -29,6 +29,7 @@
 extern crate alloc;
 
 use alloc::format;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_graphics::Pixel32;
 
@@ -134,6 +135,31 @@ pub fn wifi_line(diag: &narf_memory::diag::Snapshot) -> alloc::string::String {
     s
 }
 
+/// Something else was where the panel is since it was painted.
+static COVERED: AtomicBool = AtomicBool::new(false);
+
+/// Have the next [`paint`] draw the panel, whether or not anything on it changed.
+pub(crate) fn note_covered() {
+    COVERED.store(true, Ordering::Relaxed);
+}
+
+/// The one painter of the panel, until dropped.
+struct PaintClaim<'a>(&'a AtomicBool);
+
+impl<'a> PaintClaim<'a> {
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for PaintClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Paint the status panel into the bottom of the active FB. Best-
 /// effort — clipping handles small framebuffers; FbWriter cap
 /// failures fall through silently.
@@ -158,12 +184,19 @@ pub fn paint(fb: &FbWriter) {
     if fb.check_live().is_err() {
         return;
     }
-    use core::sync::atomic::Ordering;
     let w = fb.width();
     let h = fb.height();
     if h < RESERVED_BOTTOM_PX || w < PANEL_MIN_WIDTH {
         return;
     }
+
+    // One painter at a time: the refresh task runs on any CPU and the boot CPU
+    // paints once after the initcalls. A second one would mix two states of
+    // the panel; the first draws all there is.
+    static PAINTING: AtomicBool = AtomicBool::new(false);
+    let Some(_painting) = PaintClaim::try_acquire(&PAINTING) else {
+        return;
+    };
 
     // Skip-when-unchanged: re-render only when meaningful state changed
     // (see `change_signature`). A ~700µs full repaint at 5 Hz otherwise
@@ -177,7 +210,8 @@ pub fn paint(fb: &FbWriter) {
         static CALLS: AtomicU32 = AtomicU32::new(0);
         const HEARTBEAT_EVERY: u32 = 32;
         let sig = change_signature();
-        let force = CALLS.fetch_add(1, Ordering::Relaxed) % HEARTBEAT_EVERY == 0;
+        let beat = CALLS.fetch_add(1, Ordering::Relaxed) % HEARTBEAT_EVERY == 0;
+        let force = COVERED.swap(false, Ordering::Relaxed) || beat;
         if LAST_SIG.swap(sig, Ordering::Relaxed) == sig && !force {
             return;
         }

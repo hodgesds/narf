@@ -183,6 +183,130 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
     }
 }
 
+/// A [`Mutex`] for kernel-global registries: allocations made
+/// while the guard is held land in shared (FRAME-keyed) memory,
+/// whoever registered first — the sleepable counterpart of
+/// `sync::SharedRegistryLock`. The shared-allocation window opens
+/// on acquisition and closes on guard drop; window depth is
+/// per-task state the scheduler carries across `.await`/context
+/// switch, so a guard held across a suspension neither leaks
+/// FRAME routing to the next task nor loses it on resume.
+pub struct SharedMutex<T: ?Sized> {
+    inner: Mutex<T>,
+}
+
+impl<T> SharedMutex<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            inner: Mutex::new(data),
+        }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.inner.into_inner()
+    }
+}
+
+impl<T: ?Sized> SharedMutex<T> {
+    #[inline]
+    #[track_caller]
+    pub fn lock(&self) -> SharedLockFuture<'_, T> {
+        SharedLockFuture {
+            inner: self.inner.lock(),
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<SharedMutexGuard<'_, T>> {
+        let guard = self.inner.try_lock()?;
+        crate::sync::shared_alloc_enter();
+        Some(SharedMutexGuard { inner: guard })
+    }
+
+    #[inline]
+    pub fn try_lock_unqueued(&self) -> Option<SharedMutexGuard<'_, T>> {
+        let guard = self.inner.try_lock_unqueued()?;
+        crate::sync::shared_alloc_enter();
+        Some(SharedMutexGuard { inner: guard })
+    }
+
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.inner.is_locked()
+    }
+
+    pub fn held_state(&self) -> HeldState {
+        self.inner.held_state()
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for SharedMutex<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedMutex").finish_non_exhaustive()
+    }
+}
+
+/// Future returned by [`SharedMutex::lock`].
+pub struct SharedLockFuture<'a, T: ?Sized> {
+    inner: LockFuture<'a, T>,
+}
+
+impl<T: ?Sized> fmt::Debug for SharedLockFuture<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedLockFuture").finish_non_exhaustive()
+    }
+}
+
+impl<'a, T: ?Sized> Future for SharedLockFuture<'a, T> {
+    type Output = SharedMutexGuard<'a, T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `inner` is structurally pinned with `self`.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+        match inner.poll(cx) {
+            Poll::Ready(guard) => {
+                crate::sync::shared_alloc_enter();
+                Poll::Ready(SharedMutexGuard { inner: guard })
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Guard for [`SharedMutex`]: closes the shared-allocation window
+/// before releasing the lock.
+pub struct SharedMutexGuard<'a, T: ?Sized> {
+    inner: MutexGuard<'a, T>,
+}
+
+impl<T: ?Sized> fmt::Debug for SharedMutexGuard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedMutexGuard").finish_non_exhaustive()
+    }
+}
+
+impl<T: ?Sized> Deref for SharedMutexGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T: ?Sized> DerefMut for SharedMutexGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
+
+impl<T: ?Sized> Drop for SharedMutexGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        crate::sync::shared_alloc_exit();
+    }
+}
+
 /// Where a waiter on this CPU last found a lock taken: the call site of
 /// its `lock()`. A task that parks right after takes it
 /// ([`take_wait_site`]) so the kernel can say what a blocked task waits on
@@ -328,6 +452,11 @@ impl<'a, T: ?Sized> Future for LockFuture<'a, T> {
             }
         }
         drop(inner);
+        // About to park the caller on this lock: that is a sleep, and
+        // sleeping with a spinlock held (or in IRQ context) deadlocks
+        // against whoever must release it. The fast paths above do
+        // not sleep and are not gated.
+        crate::context::might_sleep("Mutex::lock");
         if !this.traced && tracepoint::contention_enabled() {
             this.traced = true;
             tracepoint::contention_begin(this.lock_address(), tracepoint::LCB_F_MUTEX);

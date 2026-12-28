@@ -15,6 +15,7 @@ pub use narf_drivers_storage_core::*;
 mod module_probe;
 #[cfg(feature = "builtin")]
 pub mod mpt3sas;
+pub mod wire;
 narf_driver! {
     name: "mpt3sas",
     module: {

@@ -51,6 +51,7 @@ device to the highest-specificity matching probe.
 | `narf-drivers-virtio` (snd)      | 0x1AF4 : 0x1059 | controlq + tx + rx + eventq, set_params/prepare/start + `play_buffer` / `play_buffer_phys` PCM submit |
 | `narf-drivers-net` (e100)        | 0x8086 : 0x1229 and 41 ICH / 8255x ids | command-block + receive rings, INTx, MII link, filters, EEPROM, statistics, WoL, suspend/resume; Linux `e100.c` port |
 | `narf-drivers-net` (e1000)       | 0x8086 : 0x100C/0x100E/0x100F/0x10D3/0x153A | TX descriptor ring + RX descriptor ring + buffer pool, polled |
+| `narf-drivers-net` (ena)         | 0x1D0F : 0x0051/0x0EC2/0x1EC2/0xEC20/0xEC21 | admin + event queues, a queue pair per CPU with MSI-X, low-latency queues, TSO, RSS, XDP, resets; Linux `ena` port |
 | `narf-drivers-net` (ixgbe)       | 0x8086 : 0x10FB / 0x1528 / 0x1563 / 0x15AB | reset + EEPROM MAC + advanced TX/RX + MSI-X + `HwNic` |
 | `narf-drivers-net` (mlx5)        | Mellanox ConnectX-4/5/6 family | clean-room cmdq + EQ/CQ/QP + WQE/CQE + flow steering + mkey + vport + teardown |
 | `narf-drivers-net` (r8169)       | 0x10EC : RTL8169 family | clean-room TX + RX descriptor ring + MSI-X |
@@ -58,6 +59,8 @@ device to the highest-specificity matching probe.
 | `narf-drivers-net` (iwlwifi)     | 0x8086 : AX200/AX201/AX210/AX211 | structural probe only — operational register map blocked on public docs |
 | `narf-drivers-storage` (AHCI)    | 0x8086 : 0x2922 (ICH9), 0x3A22 (ICH10)  | HBA reset + port enumeration + IDENTIFY DEVICE + READ/WRITE DMA EXT + READ/WRITE FPDMA QUEUED (NCQ) + port-multiplier topology snapshot |
 | `narf-drivers-storage` (ata_piix) | 0x8086 : PIIX3/4 and ICH, all 85 ids of Linux `piix_pci_tbl` | PIO / MWDMA / UDMA timing, bus-master DMA, ATA disks, ATAPI CD-ROM, retry with slow-down, suspend/resume; Linux `ata_piix.c` + libata port |
+| `narf-drivers-storage` (mptfusion) | 0x1000 : 0x0030/0x0040 (53C1030/1035), 0x0050–0x0062 (SAS1064/1068/1078) | LSI Fusion-MPT, as VMware, VirtualBox and QEMU emulate it: zero-copy SG, parallel SCSI negotiation and domain validation, SAS hot-plug, integrated RAID, task management → reset escalation, firmware reload; Linux `mptspi` / `mptsas` port |
+| `narf-drivers-storage` (nbd)     | no hardware: `/dev/nbd<N>`              | Network block devices: a disk served over a socket (`nbd-server`, `qemu-nbd`), set up by ioctl or netlink; several connections, failover and reconnection, timeouts, trim, flush and FUA; Linux `nbd.c` port |
 | `narf-drivers-storage` (pvscsi)  | 0x15AD : 0x07C0                         | VMware PVSCSI: request/completion/message rings, zero-copy SG, MSI-X/MSI/INTx, hot-plug, abort → reset escalation; Linux `vmw_pvscsi.c` port |
 | `narf-drivers-storage` (SDHCI)   | PCI class 08:05 (any vendor)            | software reset + 3.3V power + 400 kHz init clock + CMD0/CMD8/ACMD41/CMD2/CMD3/CMD7 SD identification + CMD17/CMD24 PIO read/write_block |
 | `narf-drivers-net` (igc)         | 0x8086 : 0x15F2/0x15F3/0x0D9F (I225) + 0x125B/0x125C/0x125D (I226) | clean-room from public Intel datasheets — CTRL.RST reset + RAL/RAH MAC + legacy TX + RX rings + tx/rx |
@@ -78,6 +81,8 @@ device to the highest-specificity matching probe.
 | `narf-drivers-usb` (HID kbd)     | xHCI hot-plug | Set Protocol(Boot) → interrupt-IN polling → Usage 0x07 → KeyCode press/release diff → `narf_input` |
 | `narf-drivers-usb` (Mass Storage)| xHCI hot-plug, USB class 08:06:50 | enumerate-and-attach → GET MAX LUN multi-LUN bind → CBW/CSW Bulk-Only Transport → INQUIRY / READ CAPACITY(10)/(16) / READ(10)/(16) / WRITE(10)/(16) with driver-internal chunking (≤4 KiB and ≤8 LBAs per command) + BOT error recovery (halt clear, REQUEST SENSE drain/retry, Reset Recovery) |
 | `narf-audio` (Intel HDA)         | 0x1022:0x15E3 (AMD Phoenix), 0x1002:0x1640 (Radeon) | BAR0 + GCTL.CRST + CORB/RIRB rings + STATESTS codec walk + Get Parameter verbs + output stream descriptor + BDL + cyclic period buffer + 48 kHz S16LE stereo + `start_output` / `load_period` / `load_sine_test_tone` for audible playback |
+| `narf-drivers-audio-intel8x0`    | 0x8086 ICH to ICH7 and 440MX, and AC'97 functions of AMD, SiS, nVidia and ALi | PCI sound with AC'97 codecs: up to eight channels, 20-bit samples, double rates, second inputs, S/PDIF, clock measurement; mixer with the chip-specific controls; Linux `snd-intel8x0` port |
+| `narf-drivers-audio-ens137x`     | 0x1274 : 0x5000, 0x1371, 0x5880; 0x1102 : 0x8938 | Ensoniq AudioPCI (Sound Blaster PCI 64/128, VMware): two DACs and an ADC, hardware rate conversion, S/PDIF, AK4531 or AC'97 mixer; Linux `snd-ens1370`/`snd-ens1371` port |
 | `narf-firmware-fw-cfg`           | x86_64 PIO 0x510/0x511 | QEMU `fw_cfg` directory parse + `find` / `read` / `read_string` |
 
 ## Bus-level helpers each driver builds on

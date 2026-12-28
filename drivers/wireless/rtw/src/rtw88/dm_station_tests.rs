@@ -44,7 +44,7 @@ const MECHANISMS: u16 = super::dm::DIG | super::dm::CCK_PD | super::dm::RA;
 
 pub(super) fn composition<F: Fixture>(protected: bool) -> Result<(), &'static str> {
     let f = F::make(protected, 255, true, true)?;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_dm(record(&f, MECHANISMS)?, cap, true)
         .map_err(|_| "distinct synthetic N2xD qualification")?;
     ht::join(&f)?;
@@ -86,7 +86,13 @@ pub(super) fn composition<F: Fixture>(protected: bool) -> Result<(), &'static st
 pub(super) fn refusals<F: Fixture>() -> Result<(), &'static str> {
     let f = F::make(false, 255, true, true)?;
     let good = record(&f, MECHANISMS)?;
-    if f.stage_dm(good.clone(), Cap::bootstrap(), false).is_ok() {
+    if f.stage_dm(
+        good.clone(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        false,
+    )
+    .is_ok()
+    {
         return Err("unsigned N2xD admitted");
     }
     let mut cases = Vec::new();
@@ -120,11 +126,18 @@ pub(super) fn refusals<F: Fixture>() -> Result<(), &'static str> {
     window[65] = 1;
     cases.push(window);
     for b in cases {
-        if f.stage_dm(b, Cap::bootstrap(), true).is_ok() {
+        if f.stage_dm(
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            true,
+        )
+        .is_ok()
+        {
             return Err("altered/foreign N2xD admitted");
         }
     }
-    let revoked = Cap::bootstrap();
+    let revoked =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     revoked.revoke();
     if f.stage_dm(good, revoked, true).is_ok() {
         return Err("revoked N2xD source admitted");

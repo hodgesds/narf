@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! ThunderboltIP netdev: an Ethernet-class [`narf_net::Interface`]
 //! whose frames cross a host-to-host XDomain link as ThunderboltIP
@@ -418,7 +419,7 @@ impl NetLink {
 
     fn deliver(&mut self, packet: Vec<u8>) -> bool {
         let len = packet.len();
-        let Ok(buf) = narf_io::alloc_coherent(len.max(1), DomainId::DRIVER_0) else {
+        let Ok(buf) = narf_io::alloc_staging(len.max(1), DomainId::DRIVER_0) else {
             return false;
         };
         // SAFETY: the buffer was just allocated for at least `len`

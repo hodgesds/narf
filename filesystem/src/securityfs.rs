@@ -30,6 +30,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -84,13 +85,13 @@ struct Entry {
 /// number of every directory that holds at least one of them.
 #[derive(Debug)]
 struct Registry {
-    files: Vec<Entry>,
-    dirs: Vec<(&'static str, u64)>,
+    files: TcbVec<Entry>,
+    dirs: TcbVec<(&'static str, u64)>,
 }
 
 static REGISTRY: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry {
-    files: Vec::new(),
-    dirs: Vec::new(),
+    files: TcbVec::new(),
+    dirs: TcbVec::new(),
 });
 
 // Inode identity. `securityfs_fill_super` is `simple_fill_super`, whose
@@ -183,13 +184,13 @@ pub fn remove_file(dir: Option<&str>, name: &str) {
 
 /// Clone the registry out so no provider callback runs under its lock
 /// (a `present`/`read` closure takes its owner's locks).
-fn snapshot() -> (Vec<Entry>, Vec<(&'static str, u64)>) {
+fn snapshot() -> (TcbVec<Entry>, TcbVec<(&'static str, u64)>) {
     let reg = REGISTRY.lock();
     (reg.files.clone(), reg.dirs.clone())
 }
 
 /// The present files in `dir` (`None`: the root), in registration order.
-fn present_files(dir: Option<&str>) -> Vec<Entry> {
+fn present_files(dir: Option<&str>) -> TcbVec<Entry> {
     let (files, _) = snapshot();
     files
         .into_iter()
@@ -199,7 +200,7 @@ fn present_files(dir: Option<&str>) -> Vec<Entry> {
 
 /// The directories holding at least one present file, with their inode
 /// numbers.
-fn present_dirs() -> Vec<(&'static str, u64)> {
+fn present_dirs() -> TcbVec<(&'static str, u64)> {
     let (files, dirs) = snapshot();
     dirs.into_iter()
         .filter(|(d, _)| {

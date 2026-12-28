@@ -96,7 +96,11 @@ domain byte directly; plain futures save it across polls. Domain scope
 wrappers use the architecture entry/exit implementation directly. Hardware
 domain save/restore, executor policy, and generic IPC remain independent.
 
-`create_user_authority(TaskId)` creates a prepared `Arc<CallerAuthority>`
+`create_user_authority(TaskId)` creates a prepared `TcbArc<CallerAuthority>`
+(TCB-arena storage: dispatchers in any domain retain the owner, so it is
+never keyed to the spawning task's slab; the same holds for
+`prepare_user_authority`, `task_authority`, `CallerAuthority::watch`
+returning `TcbArc<AuthorityWatch>`, and the shared domain state)
 and a unique `AuthorityControl` together before task publication. The Task
 and scheduler slot retain the same owner; spawn publishes it only after
 inherited state is installed. No native capability is implicitly inherited
@@ -115,6 +119,13 @@ this task-owned state; hardware rights/fences remain architecture-owned.
 The current KernelTask and its slot share that domain state across preemption,
 migration and direct transfer. Executor/trap FRAME entry is separate.
 
+FRAME-closed pilot dispatch (`frame_close::dispatch_pilot`) runs one
+bounded work unit on a domain-keyed stack with a domain slab grant,
+copy-typed boundary values and enumerated ABI crossings; a contained
+enforcement fault quarantines the domain until reset. Backends that
+cannot express closure (PCID, MTE, inactive) refuse explicitly with
+`BackendCannotClose` and run the unit in the ordinary scope.
+
 `CallerAuthority::validate_caps` resolves the fixed cap array under one
 owner-local lock, with an empty-array fast path. `task_authority(TaskId)` and
 the existing lookup/install/transfer functions are cold management APIs over
@@ -122,7 +133,7 @@ an ordered task index. Dispatch retains its source directly; cross-task
 transfer resolves only its selected receiver through that index.
 `AuthorityWatch` is registered once per dispatcher; queue blocking arms its
 waker and rechecks admission to avoid lost retirement/exec/session-close wakes.
-Arc ownership pins storage and does not prove liveness.
+Arena-handle ownership pins storage and does not prove liveness.
 
 ### 3.1 Core executor API
 
@@ -137,6 +148,44 @@ pub fn spawn_stackful_with_spec(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> TaskId;
+/// Built-in domain declaration (#4011 S4): each poll runs in
+/// `domain` (FRAME plus that domain reachable, the other fourteen
+/// denied). The plain form enters per poll on the executor stack
+/// and never across an await; the stackful form enters on the task
+/// stack with no preemption pin, so the scope may span synchronous
+/// sleeps, parks, preemption and migration — rights, reported byte
+/// and TCO are task context carried by `kernel_switch` /
+/// `poll_to_yield` / direct handoff, which restores the
+/// dispatcher's byte. A declared stackful task reports `domain`
+/// between polls and keeps a FRAME stack. `StackfulOptions::domain`
+/// alone only stamps the reported domain (USERSPACE_K);
+/// `StackfulOptions::declared_domain` is the declaration. The audit
+/// bar is in `scheduler/src/domain_scope.rs`: no escaping
+/// allocations, no foreign tagged heap, no cross-domain/shutdown
+/// callbacks; registration state is built before the spawn.
+pub fn spawn_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+pub fn spawn_stackful_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+pub fn spawn_stackful_on_boot_cpu_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+pub fn spawn_on_boot_cpu_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+/// Nested crossing (#4011 S4): enter `domain` from inside another
+/// domain scope (or FRAME). Rights are single-domain plus FRAME,
+/// never a union: the displaced domain's rights and reported byte
+/// are saved and restored on drop, and entering FRAME is a real
+/// FRAME-only narrowing. Same-domain nesting is a no-op. On a
+/// stackful task the scope is non-pinning task context and may span
+/// sleeps/parks/preemption/migration/awaits; otherwise it is the
+/// pinned synchronous shape. Cross-family data travels on the
+/// shared allocation seam or by copy, never by widening rights.
+pub struct NestedDomainScope;
+impl NestedDomainScope { pub fn enter(domain: DomainId) -> Self; }
 /// Gives `f` back, unpolled, when there is no memory for a kernel stack.
 pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
     f: F,
@@ -201,10 +250,17 @@ pub fn clear_task_mems_allowed(task: u64);
 pub fn install_memory_pid_resolver(resolve: fn(task: u64) -> Option<u64>);
 pub fn install_process_task_resolver(resolve: fn(pid: u64) -> Option<u64>);
 pub fn online_cpu_set() -> CpuSet;
-/// Best-effort initial placement for a new task (Linux `WF_FORK`). Samples
-/// allowed, online run queues without blocking; `first` breaks ties.
+/// The initcalls are done: the default tasks they spawned may leave the boot CPU.
+pub fn release_boot_tasks();
+/// Run `start` at once, or while boot tasks are held in one of them: for a
+/// spawn that names a CPU but must not start before the initcalls are done.
+#[track_caller]
+pub fn run_after_initcalls(start: impl FnOnce() + Send + 'static);
+/// Best-effort initial placement for a new kernel task (Linux `WF_FORK`).
+/// Samples allowed, online run queues without blocking; `first` breaks ties.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
-/// The same for a task whose memory NUMA balancing found on `node`.
+/// The same for a child of the running user task, whose memory NUMA balancing
+/// found on `node`.
 pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
     -> Option<CpuId>;
 /// Move the running task, which is about to exec, to the best CPU for it.
@@ -236,6 +292,9 @@ pub fn cpus_running_user(selects: impl FnMut(&AddressSpace) -> bool) -> CpuMask;
 pub fn set_user_perf_switch_hook(hook: fn(task: u64, running: bool));
 /// In that hook, when a task leaves the CPU: whether it was preempted.
 pub fn stackful::perf_switch_preempted() -> bool;
+/// Runs when a CPU goes idle, with interrupts masked, after the last look for
+/// work. What it leaves to `narf_lib::deferred_wake` is done before the CPU sleeps.
+pub fn set_user_perf_idle_hook(hook: fn());
 pub unsafe fn set_current_user_context(context: *mut ());
 pub fn current_user_context() -> *mut ();
 #[cfg(target_arch = "x86_64")]
@@ -1574,46 +1633,70 @@ pub struct TaskSpec {
   `sched_setaffinity(2)` and a cgroup move refuse them with `EINVAL` before any
   permission check (`PF_NO_SETAFFINITY`). The kernel itself can still move one,
   as an interrupt thread follows its interrupt.
-- **Kernel tasks and the boot CPU.** A Linux kthread runs anywhere unless
-  something binds it. `spawn`, `spawn_stackful` and `TaskSpec::unthrottled`
-  still bind a kernel task to CPU 0, because most were written for one CPU: no
-  two of them run at once, and what they share may count on that. A task leaves
-  CPU 0 one by one, at its spawn site, with `TaskSpec::kernel_any()`, once these
-  hold for it:
+- **Kernel tasks run on any CPU.** A Linux kthread runs anywhere unless
+  something binds it, and so does a kernel task here: `spawn`, `spawn_stackful`,
+  `spawn_stackful_with_options`, `spawn_budgeted`, `TaskSpec::unthrottled`,
+  `TaskSpec::budgeted` and `TaskSpec::default` allow every CPU and prefer none.
+  Placement at spawn is that of a fork (below), except in a hard interrupt,
+  where the task starts on the interrupted CPU, as unbound work queued there
+  does (`wq_select_unbound_cpu`); so a spawner may hold locks and may have
+  interrupts masked. A CPU that goes offline hands its unbound tasks
+  on; one that is bound there keeps the CPU online.
+
+  **During the initcalls they stay on the boot CPU.** That CPU serves its queue
+  only after the last initcall, so what an initcall spawns this way finds what
+  later ones set up: firmware of the root filesystem, hooks, bridges between
+  drivers. Every boot path ends this with
+  `release_boot_tasks` (`frame/`, before its executor or its tests run), also
+  where an initcall failed. The held tasks get the CPUs of any other default
+  task, through the path that `sched_setaffinity` uses, and those that are
+  queued are placed like new ones, which wakes idle CPUs. A task that another
+  CPU spawns meanwhile is either found or free from its start: both sides look
+  under the lock of the affinity registry. A task is not held if its spawner
+  names CPUs or uses `TaskSpec::kernel_any`, if `kthreads=boot` binds it for
+  good, or once something set its affinity. The pollers and interrupt tasks of
+  a module name their CPU, but a module that is loaded during boot counts on
+  firmware all the same: they are spawned with `run_after_initcalls`, which
+  leaves the spawn itself to a held task.
+
+  These hold for every such task:
   - Everything it shares with another task or with an interrupt handler is
     behind a lock or an atomic, and nothing depends on two tasks taking turns:
     no unlocked state that is only consistent between two `.await`s, no order
     of two tasks that comes from their order in one queue.
-  - A waker is stored before the condition is looked at again. On one CPU
-    nothing runs between the two; from another CPU the wake can fall there.
-  - Two spinlocks are always taken in the same order. On one CPU the two orders
-    never meet, on two CPUs they deadlock.
+  - A waker is stored before the condition is looked at again. The wake can
+    come from another CPU between the two.
+  - Two spinlocks are always taken in the same order.
   - It keeps nothing of one CPU (`current_cpu()`, per-CPU state, registers)
-    across an `.await`, and does not have to run where an interrupt is
-    delivered or on CPU 0. Linux runs the work of ACPI GPEs on CPU 0
-    (`acpi_os_execute`), because the SMI it can cause corrupts memory elsewhere
-    on some machines.
+    across an `.await`.
   - One side that clears a flag and then looks for work, and another that adds
     work and then looks at the flag, use `SeqCst` on both sides. A release
-    store and a later acquire load may change places, on x86_64 too, which one
-    CPU never shows.
-  - Its spawner needs nothing done before the task starts: it can start before
-    the spawning function returns.
+    store and a later acquire load may change places, on x86_64 too.
+  - Its spawner needs nothing done before the task starts: after the initcalls
+    it can start before the spawning function returns.
   - It may run while the devices sleep. A suspend runs on CPU 0 without a turn
     for its other tasks, but not for those elsewhere, so a task that uses a
     device stops for the suspend itself (Linux: a freezable kthread or a PM
     notifier). No poll of it takes long: a CPU has 100 ms to come between two
     polls when it is parked.
-  - Its deepest poll fits in 64 KiB. A task without a stack of its own is polled
-    on the executor's, which is 128 KiB on the boot CPU of aarch64 and 64 KiB
-    on every other CPU.
+  - Its deepest poll fits the executor's stack, unless it has one of its own:
+    64 KiB on x86_64, 128 KiB on aarch64, the same on every CPU.
 
-  Code that a system call runs too meets these on x86_64, where user tasks run
-  on every CPU on stacks of 64 KiB. aarch64 keeps user tasks on CPU 0, so there
-  the kernel task that moves is the first to run it elsewhere. A test uses
-  `__wait_off_this_cpu_for_test` to show that such a task needs no turn on the
-  boot CPU; kernel tests otherwise run with work stealing off, where every task
-  stays on the CPU that spawned it.
+  A task for which one of them cannot hold names its CPU, with the reason at the
+  call: `TaskSpec::boot_cpu`, `spawn_on_boot_cpu` and `spawn_stackful_on_boot_cpu`
+  for the boot CPU, `spawn_irq_thread` (`interrupts/`) for the CPU of an
+  interrupt. Linux runs the work of ACPI GPEs on CPU 0 (`acpi_os_execute`),
+  because the SMI it can cause corrupts memory elsewhere on some machines. Such
+  a task is bound: it stays there whatever is isolated or taken offline.
+
+  The boot argument `kthreads=boot` (`set_kthreads_default`) puts the tasks whose
+  spawner names no CPU back on the boot CPU, so that one boot tells whether a
+  freeze comes from two of them at once. It does not touch tasks spawned with an
+  affinity or with `TaskSpec::kernel_any`, which means any CPU whatever the
+  argument says. A kernel-test boot takes `boot` by default, and also runs with
+  work stealing off, where every task stays on the CPU that spawned it. A test
+  uses `__wait_off_this_cpu_for_test` to show that a task needs no turn on the
+  boot CPU; default and work stealing are as after a normal boot meanwhile.
 - **Fork placement** (`scheduler/src/fork_balance.rs`) is Linux's slow path of
   `select_task_rq_fair`, for a new process and a new thread alike
   (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
@@ -1804,7 +1887,8 @@ them, as Linux's kernel threads are.
 - **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
   woken for, only a task that its core lets it run. Fork and exec placement
   skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
-  `fork_balance::Request::fits`). A forced idle CPU is not an
+  `fork_balance::Request::fits`). A kernel task is placed without a cookie,
+  whoever spawns it, as Linux forks it from `kthreadd`. A forced idle CPU is not an
   idle one to placement, its only task may be stolen, and it asks an idle CPU
   that fits to come for it.
 - **Forced idle time** is charged to the tasks that ran meanwhile
@@ -2007,7 +2091,7 @@ pub struct CpuTimes { pub user, nice, system, idle, iowait, irq, softirq, steal:
 pub fn cpu_times(cpu: usize) -> CpuTimes;   // lock-free, includes the open span
 pub fn nr_context_switches() -> u64;        // `ctxt`
 pub fn cputime::cpu_context_switches(cpu: usize) -> u64;
-pub fn user_task_cputime(id: TaskId) -> Option<Arc<TaskCputime>>; // from alloc_user_task_id
+pub fn user_task_cputime(id: TaskId) -> Option<TcbArc<TaskCputime>>; // from alloc_user_task_id; arena-backed
 pub fn cpu_idle_ns(cpu: usize) -> u64;      // idle + iowait
 // Trap boundary, called by frame/ with interrupts masked:
 pub unsafe fn cputime::user_exit_irqs_off(); // entered the kernel from CPL3/EL0
@@ -2207,7 +2291,7 @@ first, because low memory may hold the boot kernel's copy.
 
 | Linux | NARF |
 | --- | --- |
-| `struct work_struct`, `INIT_WORK`, `work_func_t` | `WorkStruct::new(WorkFn::Sync(fn) \| WorkFn::Async(fn -> future))`; the function gets a `WorkRef` (pointer) and may free its work |
+| `struct work_struct`, `INIT_WORK`, `work_func_t` | `WorkStruct::new(WorkFn::Sync(fn) \| WorkFn::Async(fn -> WorkFuture))`; an async future is built with `workqueue::work_future(f)` into TCB-arena storage (the work runs in its declared domain, a FRAME worker polls/drops it); the function gets a `WorkRef` (pointer) and may free its work |
 | `struct delayed_work`, `INIT_(DEFERRABLE_)DELAYED_WORK` | `DelayedWork::new(fn, deferrable)`: a work and a timer-wheel `timer_list` |
 | `alloc_workqueue(name, flags, max_active)`, `alloc_ordered_workqueue` | same; `WQ_UNBOUND`, `WQ_HIGHPRI`, `WQ_MEM_RECLAIM`, `WQ_FREEZABLE`, `WQ_POWER_EFFICIENT` (unbound) |
 | `system_wq`, `system_highpri_wq`, `system_long_wq`, `system_unbound_wq`, `system_power_efficient_wq` | same, created at `workqueue_init` (scheduler `init`) |
@@ -2300,7 +2384,7 @@ pub fn alloc_user_task_id() -> TaskId;
 pub fn task_last_cpu(id: TaskId) -> Option<u32>;
 pub fn user_scheduling(id: TaskId) -> Option<UserScheduling>;
 pub fn set_user_scheduling(id: TaskId, config: UserScheduling,
-    authority: Option<Arc<UserSchedulingAuthority>>) -> Result<(), UserSchedulingError>;
+    authority: Option<TcbArc<UserSchedulingAuthority>>) -> Result<(), UserSchedulingError>;
 pub fn inherit_user_scheduling(parent: TaskId, child: TaskId, config: UserScheduling)
     -> Result<(), UserSchedulingError>;
 pub fn yield_user_scheduling(id: TaskId);
@@ -2676,7 +2760,9 @@ to their domain; a spendthrift domain is throttled, not its individual tasks.
 
 Default budgets:
 - `DOMAIN_FRAME / CAPS / MEMORY_MGR` — uncapped (TCB).
-- Driver domains — 100 ms / sec / CPU each (tunable).
+- Driver domains and ACPI (7) — 100 ms / sec / CPU each (tunable). ACPI
+  slab quota is the default capped per-domain limit, root-raisable;
+  namespace/result allocation is on the shared seam, not the ACPI slab.
 - `DOMAIN_USERSPACE_K` — uncapped per-task; per-process caps
   set by `process/`.
 

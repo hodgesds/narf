@@ -26,7 +26,8 @@ use alloc::{sync::Arc, vec::Vec};
 use narf_acpi::SdtHeader;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::sync::{contention_yield, execution_owner, ExecutionOwner, MAX_INDEFINITE_WAIT_MS};
+use crate::interpreter::WAIT_MS;
+use crate::sync::{execution_owner, wait_until, ExecutionOwner};
 use crate::AmlError;
 
 /// `sizeof(struct acpi_table_header)`.
@@ -38,25 +39,28 @@ pub type LoadHook = fn(Arc<[u8]>);
 
 #[derive(Debug)]
 struct Installed {
-    bytes: Arc<[u8]>,
+    /// Arena-backed: `Load` runs inside a method evaluation in
+    /// any domain and the table stays for later loads/reads.
+    /// Snapshots handed to the hook / sysfs stay `Arc<[u8]>`.
+    bytes: narf_lib::tcb_arena::TcbVec<u8>,
     loaded: bool,
 }
 
 #[derive(Debug)]
 struct Registry {
     /// Tables `Load` installed, in install order.
-    installed: Vec<Installed>,
+    installed: narf_lib::tcb_arena::TcbVec<Installed>,
     /// Firmware tables (by physical address) whose objects are in the
     /// namespace: the DSDT and SSDTs `parse_namespace` walked, and those
     /// `LoadTable` loaded.
-    root_loaded: Vec<u64>,
+    root_loaded: narf_lib::tcb_arena::TcbVec<u64>,
     /// The install handler.
     hook: Option<LoadHook>,
 }
 
 static REGISTRY: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry {
-    installed: Vec::new(),
-    root_loaded: Vec::new(),
+    installed: narf_lib::tcb_arena::TcbVec::new(),
+    root_loaded: narf_lib::tcb_arena::TcbVec::new(),
     hook: None,
 });
 
@@ -73,6 +77,7 @@ pub(crate) struct LoadSerial;
 impl Drop for LoadSerial {
     fn drop(&mut self) {
         *LOADING.lock() = None;
+        crate::sync::released();
     }
 }
 
@@ -81,35 +86,26 @@ pub(crate) fn serial_held_by(owner: ExecutionOwner) -> bool {
     *LOADING.lock() == Some(owner)
 }
 
-/// Wait for the running load to end, for as long as for an AML mutex with no
-/// timeout ([`MAX_INDEFINITE_WAIT_MS`]); past that the evaluation is aborted.
+/// Wait for a running load, which needs the interpreter to finish: this gives
+/// it up meanwhile. Past [`WAIT_MS`] the evaluation is aborted.
 pub(crate) fn serialize() -> Result<LoadSerial, AmlError> {
-    serialize_until(narf_time::Deadline::after_ms(MAX_INDEFINITE_WAIT_MS))
+    serialize_until(narf_time::Deadline::after_ms(WAIT_MS))
 }
 
 fn serialize_until(deadline: narf_time::Deadline) -> Result<LoadSerial, AmlError> {
     let owner = execution_owner();
-    let taken = narf_scheduler::responsive_spin_until(
-        || {
-            {
-                let mut loading = LOADING.lock();
-                if loading.is_none() {
-                    *loading = Some(owner);
-                    return true;
-                }
-            }
-            if !deadline.expired() {
-                contention_yield();
-            }
-            false
-        },
-        deadline,
-    );
-    if taken {
-        Ok(LoadSerial)
-    } else {
-        Err(AmlError::ExecutionLimit)
-    }
+    // Made with the claim, so that it is given back when the wait fails after
+    // it: the caller may not get the interpreter again.
+    let mut serial = None;
+    wait_until(u16::MAX, deadline, || {
+        let mut loading = LOADING.lock();
+        if loading.is_none() {
+            *loading = Some(owner);
+            serial = Some(LoadSerial);
+        }
+        Ok(serial.is_some())
+    })?;
+    serial.ok_or(AmlError::ExecutionLimit)
 }
 
 /// Register the install handler and return the tables installed before it,
@@ -118,7 +114,10 @@ fn serialize_until(deadline: narf_time::Deadline) -> Result<LoadSerial, AmlError
 pub fn subscribe(hook: LoadHook) -> Vec<Arc<[u8]>> {
     let mut reg = REGISTRY.lock();
     reg.hook = Some(hook);
-    reg.installed.iter().map(|t| t.bytes.clone()).collect()
+    reg.installed
+        .iter()
+        .map(|t| Arc::from(t.bytes.as_slice()))
+        .collect()
 }
 
 /// Every table `Load` installed, in install order.
@@ -127,7 +126,7 @@ pub fn installed_tables() -> Vec<Arc<[u8]>> {
         .lock()
         .installed
         .iter()
-        .map(|t| t.bytes.clone())
+        .map(|t| Arc::from(t.bytes.as_slice()))
         .collect()
 }
 
@@ -247,7 +246,7 @@ fn duplicate(table: &[u8]) -> Result<Option<Found>, AmlError> {
         hit = reg
             .installed
             .iter()
-            .position(|t| &*t.bytes == table)
+            .position(|t| t.bytes.as_slice() == table)
             .map(Found::Installed);
     }
     match hit {
@@ -258,10 +257,12 @@ fn duplicate(table: &[u8]) -> Result<Option<Found>, AmlError> {
 
 /// `acpi_tb_install_standard_table`: append to the list. Returns the
 /// index and the handler to tell, if one is registered.
-fn install(bytes: Arc<[u8]>) -> (usize, Option<LoadHook>) {
+fn install(bytes: &[u8]) -> (usize, Option<LoadHook>) {
+    let mut stored = narf_lib::tcb_arena::TcbVec::new();
+    stored.extend_from_slice(bytes);
     let mut reg = REGISTRY.lock();
     reg.installed.push(Installed {
-        bytes,
+        bytes: stored,
         loaded: false,
     });
     (reg.installed.len() - 1, reg.hook)
@@ -275,13 +276,13 @@ pub(crate) fn load_found(found: Found, parent: &str) -> Result<crate::LoadMark, 
     if is_loaded(found) {
         return Err(AmlError::TableLoad);
     }
-    let bytes: Arc<[u8]> = match found {
-        Found::Root(phys) => root_bytes(phys).ok_or(AmlError::TableLoad)?.into(),
+    let bytes: Vec<u8> = match found {
+        Found::Root(phys) => root_bytes(phys).ok_or(AmlError::TableLoad)?.to_vec(),
         Found::Installed(i) => REGISTRY
             .lock()
             .installed
             .get(i)
-            .map(|t| t.bytes.clone())
+            .map(|t| t.bytes.as_slice().to_vec())
             .ok_or(AmlError::TableLoad)?,
     };
     let mark = crate::load_table_body(&bytes[TABLE_HEADER_LEN..], parent)?;
@@ -323,8 +324,8 @@ pub(crate) fn load(source: Vec<u8>) -> Result<(), AmlError> {
     let (found, report) = match duplicate(&table)? {
         Some(found) => (found, None),
         None => {
-            let bytes: Arc<[u8]> = table.into();
-            let (index, hook) = install(bytes.clone());
+            let bytes: Arc<[u8]> = Arc::from(table.as_slice());
+            let (index, hook) = install(&table);
             (Found::Installed(index), hook.map(|h| (h, bytes)))
         }
     };
@@ -332,7 +333,7 @@ pub(crate) fn load(source: Vec<u8>) -> Result<(), AmlError> {
     drop(serial);
     // The table is installed whether or not its objects loaded.
     if let Some((hook, bytes)) = report {
-        hook(bytes);
+        crate::interpreter::unlocked(|| hook(bytes))?;
     }
     if result.is_ok() {
         crate::gpe::table_loaded();
@@ -597,8 +598,8 @@ mod tests {
         {
             return TestResult::Fail("a wait for the running load must end with an error");
         }
-        let (b, _) = install(Arc::from(ssdt(b"DYNTBLB\0", b"DYNB", 7)));
-        let (c, _) = install(Arc::from(ssdt(b"DYNTBLC\0", b"DYNC", 8)));
+        let (b, _) = install(&ssdt(b"DYNTBLB\0", b"DYNB", 7));
+        let (c, _) = install(&ssdt(b"DYNTBLC\0", b"DYNC", 8));
         let taken_back = match load_found(Found::Installed(b), "\\") {
             Ok(mark) => {
                 let had = crate::find_node("\\DYNB").is_some();

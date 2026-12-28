@@ -43,7 +43,18 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
+    let Some(memory) = crate::socket::SocketFile::memory() else {
+        use crate::socket::{AF_INET6, AF_PACKET, AF_XDP};
+        // Without memory for `sk_alloc`: `inet6_create`, `packet_create` and
+        // `xsk_create` have an errno of their own.
+        ctx.set_return(errno_ret(match domain {
+            AF_INET6 | AF_PACKET | AF_XDP => ENOBUFS,
+            _ => ENOMEM,
+        }));
+        return;
+    };
     let sock = crate::socket::SocketFile::with_protocol(domain, kind, proto);
+    sock.set_memory(memory);
     if sock_nonblock {
         // SocketFile carries the shared open-file-description view used by
         // F_GETFL/F_SETFL across dup and SCM_RIGHTS. Keep it in sync with the

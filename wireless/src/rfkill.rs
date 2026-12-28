@@ -204,7 +204,7 @@ fn shut_down(wiphy: u64) {
             "rfkill: wiphy {wiphy} blocked; disconnecting {} (reason 3)",
             iface.name()
         );
-        narf_scheduler::spawn(async move {
+        crate::wiphy_work::spawn(wiphy, async move {
             if iface.disassociate().await.is_ok() && !iface.reports_disconnect_events() {
                 // WLAN_REASON_DEAUTH_LEAVING, locally generated.
                 crate::nl80211::notify_disconnect(iface.name(), 3, false);

@@ -14,6 +14,7 @@
 //   itself derived from the Linux driver. Bring-up, ring-init, MDIO
 //   and descriptor sequences follow it.
 // Modified for NARF. Attribution updated 2026-12-13.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Broadcom GENET v5 Ethernet MAC — BCM2711 (Raspberry Pi 4),
 //! issue #3570 (tracker #3565).
@@ -84,7 +85,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use alloc::sync::Arc;
 use narf_bus::MmioRegion;
 use narf_firmware_fdt as fdt;
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -707,6 +708,15 @@ impl Genet {
     /// minus its generic-PHY startup: autonegotiation is left to
     /// the PHY's power-on defaults and observed, not restarted).
     pub fn bring_up(region: MmioRegion, node: &DtNode) -> Result<Arc<Self>, GenetError> {
+        Self::bring_up_for(narf_io::DmaDevice::coherent(), region, node)
+    }
+
+    /// Bring up with the firmware-described DMA requester and coherence.
+    pub fn bring_up_for(
+        dma: narf_io::DmaDevice,
+        region: MmioRegion,
+        node: &DtNode,
+    ) -> Result<Arc<Self>, GenetError> {
         let io = MmioIo { region };
         if !rev_is_v5(io.read32(SYS_REV_CTRL)) {
             return Err(GenetError::UnsupportedRevision);
@@ -734,12 +744,12 @@ impl Genet {
         io.write32(UMAC_MAC1, mac1);
         Self::disable_dma(&io);
 
-        let rx_bufs =
-            alloc_coherent_masked(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0, GENET_DMA_MASK)
-                .map_err(|_| GenetError::NoMemory)?;
-        let tx_bufs =
-            alloc_coherent_masked(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0, GENET_DMA_MASK)
-                .map_err(|_| GenetError::NoMemory)?;
+        let rx_bufs = dma
+            .alloc_coherent_masked(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0, GENET_DMA_MASK)
+            .map_err(|_| GenetError::NoMemory)?;
+        let tx_bufs = dma
+            .alloc_coherent_masked(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0, GENET_DMA_MASK)
+            .map_err(|_| GenetError::NoMemory)?;
 
         let dev = Arc::new(Self {
             io,
@@ -1016,7 +1026,10 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             prefetchable: false,
         },
     };
-    let dev = match Genet::bring_up(mmio, &node) {
+    // SAFETY: boot reserved every enabled shared-dma-pool in this DTB.
+    let dma = unsafe { narf_bus::dma::platform_from_dt(blob, path, GENET_DMA_MASK) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let dev = match Genet::bring_up_for(dma, mmio, &node) {
         Ok(d) => d,
         Err(e) => {
             let _ = writeln!(
@@ -1100,13 +1113,26 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     if vectors[0].is_some() {
         intrl2_0_enable(&dev.io);
     }
-    // Spawn the NAPI pump and its deferral task before unmasking
-    // at the GIC, so the first delivery already has a waiter.
-    // The pump runs at softirq priority on the boot CPU (the
-    // e1000 single-vector precedent); the waiter is keyed by
-    // vector, so delivery to another CPU still wakes it.
+    // Unmask at the GIC now (Linux `bcmgenet_open` requesting
+    // both IRQs after `init_umac` armed the sources): INTRL2_0
+    // can now assert only on a DMA-done event the handler
+    // quiesces, and INTRL2_1 has every source masked.
+    {
+        let lines = IRQ_LINES.lock();
+        for line in lines.iter().flatten() {
+            line.enable();
+        }
+    }
+    // Then spawn the NAPI pump and its deferral task, once the line has
+    // its CPU. A delivery before that is not lost: the pump polls the
+    // ring before its first wait. The pump runs at softirq priority on
+    // the CPU its line is delivered to, without one on a CPU of its
+    // own. The waiter is keyed by vector, so delivery to another CPU
+    // still wakes it.
     let handoff = Arc::new(narf_net::napi::SoftirqHandoff::new());
-    let cpu = narf_scheduler::affinity::CpuId::BOOT.0;
+    let cpu = vectors[0]
+        .and_then(narf_interrupts::affinity::irq_effective_cpu)
+        .map_or_else(narf_net::napi::polled_pump_cpu, |c| c as u32);
     let deferral = narf_net::napi::rx_deferral_spec(cpu);
     let deferral_task = deferral.is_some();
     if let Some(spec) = deferral {
@@ -1126,16 +1152,6 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         },
         narf_net::napi::rx_pump_spec(cpu),
     );
-    // Unmask at the GIC last (Linux `bcmgenet_open` requesting
-    // both IRQs after `init_umac` armed the sources): INTRL2_0
-    // can now assert only on a DMA-done event the handler
-    // quiesces, and INTRL2_1 has every source masked.
-    {
-        let lines = IRQ_LINES.lock();
-        for line in lines.iter().flatten() {
-            line.enable();
-        }
-    }
     Ok(())
 }
 

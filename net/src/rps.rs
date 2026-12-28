@@ -49,16 +49,18 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
+use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::cpumask::{CpuMask, CPU_MASK_WORDS};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::iface::NetIfaceSnapshot;
+use crate::iface::{DevUid, NetIfaceSnapshot};
 
 /// `RPS_NO_CPU`.
 pub const RPS_NO_CPU: u32 = 0xffff;
@@ -191,7 +193,7 @@ fn flow_dissect(frame: &[u8], net_off: usize, protocol: u16, stop_at_label: bool
 }
 
 /// `hashrnd`: the boot-random siphash key (`net_get_random_once`).
-static HASHRND: crate::ip_output::OnceKey = crate::ip_output::OnceKey::new();
+pub(crate) static HASHRND: crate::ip_output::OnceKey = crate::ip_output::OnceKey::new();
 
 /// `__flow_hash_from_keys`: `__flow_hash_consistentify` (the lower
 /// address and port first, so both directions hash alike), siphash over
@@ -286,10 +288,12 @@ struct RxQueue {
     flows: Option<Vec<RpsDevFlow>>,
 }
 
-static QUEUES: IrqSafeSpinLock<BTreeMap<(u32, u16), RxQueue>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// The receive queues by device and number.
+static QUEUES: IrqSafeSpinLock<TcbMap<(DevUid, u16), RxQueue>> =
+    IrqSafeSpinLock::new(TcbMap::new());
+
 /// `rps_sock_flow_table->ents` (length a power of two); `None` = no table.
-static SOCK_FLOW: IrqSafeSpinLock<Option<Vec<u32>>> = IrqSafeSpinLock::new(None);
+static SOCK_FLOW: IrqSafeSpinLock<Option<TcbVec<u32>>> = IrqSafeSpinLock::new(None);
 /// `rps_needed`: maps installed plus the global table.
 static RPS_NEEDED: AtomicUsize = AtomicUsize::new(0);
 /// `rfs_needed`: the global table is installed.
@@ -359,11 +363,11 @@ pub(crate) fn bitmap_print_n(mask: &CpuMask, nbits: u32) -> String {
     alloc::format!("{}\n", mask.hex(nbits as usize))
 }
 
-/// `show_rps_map` for `queues/rx-<queue>/rps_cpus` of device `ifindex`.
-pub fn show_rps_map(ifindex: u32, queue: u16) -> String {
+/// `show_rps_map` for `queues/rx-<queue>/rps_cpus` of device `dev`.
+pub fn show_rps_map(dev: DevUid, queue: u16) -> String {
     let mask = QUEUES
         .lock()
-        .get(&(ifindex, queue))
+        .get(&(dev, queue))
         .and_then(|q| q.map.as_ref())
         .map_or(CpuMask::EMPTY, |cpus| {
             cpus.iter().map(|&c| c as usize).collect()
@@ -374,17 +378,17 @@ pub fn show_rps_map(ifindex: u32, queue: u16) -> String {
 /// `store_rps_map` (`netdev_rx_queue_set_rps_mask`): the online CPUs of
 /// the mask in order; an empty result removes the map. The caller checks
 /// CAP_NET_ADMIN (`-EPERM`).
-pub fn store_rps_map(ifindex: u32, queue: u16, buf: &str) -> Result<(), i32> {
+pub fn store_rps_map(dev: DevUid, queue: u16, buf: &str) -> Result<(), i32> {
     // `rps_cpumask_housekeeping`: NARF isolates no CPUs (no `isolcpus` /
     // `nohz_full` housekeeping masks), so the mask is kept as parsed.
     let mask = bitmap_parse(buf, nr_cpu_ids())?;
-    netdev_rx_queue_set_rps_mask(ifindex, queue, &mask);
+    netdev_rx_queue_set_rps_mask(dev, queue, &mask);
     Ok(())
 }
 
 /// `netdev_rx_queue_set_rps_mask`: the online CPUs of `mask` in order; an
 /// empty result removes the map.
-fn netdev_rx_queue_set_rps_mask(ifindex: u32, queue: u16, mask: &CpuMask) {
+fn netdev_rx_queue_set_rps_mask(dev: DevUid, queue: u16, mask: &CpuMask) {
     let cpus: Vec<u32> = mask
         .iter()
         .map(|c| c as u32)
@@ -392,7 +396,7 @@ fn netdev_rx_queue_set_rps_mask(ifindex: u32, queue: u16, mask: &CpuMask) {
         .collect();
     let map = (!cpus.is_empty()).then_some(cpus);
     let mut g = QUEUES.lock();
-    let q = g.entry((ifindex, queue)).or_default();
+    let q = g.entry((dev, queue)).or_default();
     let had = q.map.is_some();
     let has = map.is_some();
     q.map = map;
@@ -404,10 +408,10 @@ fn netdev_rx_queue_set_rps_mask(ifindex: u32, queue: u16, mask: &CpuMask) {
 }
 
 /// `show_rps_dev_flow_table_cnt`.
-pub fn show_rps_flow_cnt(ifindex: u32, queue: u16) -> String {
+pub fn show_rps_flow_cnt(dev: DevUid, queue: u16) -> String {
     let n = QUEUES
         .lock()
-        .get(&(ifindex, queue))
+        .get(&(dev, queue))
         .and_then(|q| q.flows.as_ref())
         .map_or(0, |f| f.len());
     alloc::format!("{n}\n")
@@ -416,7 +420,7 @@ pub fn show_rps_flow_cnt(ifindex: u32, queue: u16) -> String {
 /// `store_rps_dev_flow_table_cnt`: `kstrtoul(buf, 0)` (decimal, `0x` hex,
 /// `0` octal), rounded up to a power of two, at least 2 entries
 /// (`-EINVAL` for 1), 0 removes the table.
-pub fn store_rps_flow_cnt(ifindex: u32, queue: u16, buf: &str) -> Result<(), i32> {
+pub fn store_rps_flow_cnt(dev: DevUid, queue: u16, buf: &str) -> Result<(), i32> {
     let count = kstrtoul(buf)?;
     let table = if count == 0 {
         None
@@ -434,7 +438,7 @@ pub fn store_rps_flow_cnt(ifindex: u32, queue: u16, buf: &str) -> Result<(), i32
         }
         Some(alloc::vec![RpsDevFlow::EMPTY; (mask + 1) as usize])
     };
-    QUEUES.lock().entry((ifindex, queue)).or_default().flows = table;
+    QUEUES.lock().entry((dev, queue)).or_default().flows = table;
     Ok(())
 }
 
@@ -481,7 +485,7 @@ pub fn set_sock_flow_entries(size: i64) -> Result<(), i32> {
         if size > 1 << 29 {
             return Err(EINVAL);
         }
-        *g = Some(alloc::vec![RPS_NO_CPU; size.next_power_of_two() as usize]);
+        *g = Some(alloc::vec![RPS_NO_CPU; size.next_power_of_two() as usize].into());
     }
     let has = g.is_some();
     drop(g);
@@ -526,8 +530,7 @@ pub fn sock_rps_delete_flow(hash: u32) {
 // ── RX queue lifetime (`rx_queue_add_kobject` / `rx_queue_release`) ─────
 
 /// `net->core.rps_default_mask` per namespace (`None` = never written).
-static DEFAULT_MASK: IrqSafeSpinLock<BTreeMap<u64, CpuMask>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static DEFAULT_MASK: IrqSafeSpinLock<TcbMap<u64, CpuMask>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `/proc/sys/net/core/rps_default_mask` read (`dump_cpumask` of the mask,
 /// or `cpu_none_mask` before one was written).
@@ -550,26 +553,18 @@ pub fn store_rps_default_mask(net_ns_id: u64, buf: &str) -> Result<(), i32> {
     Ok(())
 }
 
-/// `rx_queue_default_mask`: a new RX queue `queue` of device `ifindex` in
+/// `rx_queue_default_mask`: a new RX queue `queue` of device `dev` in
 /// `net_ns_id` takes the namespace's `rps_default_mask` as its map when the
 /// mask is not empty. `rx_queue_add_kobject` calls it for every
 /// `queues/rx-<n>` it creates (registration, a channel increase).
-pub fn rx_queue_default_mask(net_ns_id: u64, ifindex: u32, queue: u16) {
+pub fn rx_queue_default_mask(net_ns_id: u64, dev: DevUid, queue: u16) {
     let mask = DEFAULT_MASK
         .lock()
         .get(&net_ns_id)
         .copied()
         .unwrap_or_default();
     if !mask.is_empty() {
-        netdev_rx_queue_set_rps_mask(ifindex, queue, &mask);
-    }
-}
-
-/// `net_rx_queue_update_kobjects` for a new device that sysfs does not have.
-#[inline(never)]
-pub(crate) fn register_queues(net_ns_id: u64, ifindex: u32, name: &str) {
-    for queue in 0..real_num_rx_queues(name) {
-        rx_queue_default_mask(net_ns_id, ifindex, queue);
+        netdev_rx_queue_set_rps_mask(dev, queue, &mask);
     }
 }
 
@@ -583,10 +578,10 @@ pub fn netif_set_real_num_rx_queues(name: &str, old: u16, new: u16) {
     if old == new {
         return;
     }
-    if let Some(ifindex) = crate::iface::ifindex_of(name) {
+    if let Some(dev) = crate::iface::uid_of(name) {
         let mut g = QUEUES.lock();
         for q in new..old {
-            if let Some(rxq) = g.remove(&(ifindex, q)) {
+            if let Some(rxq) = g.remove(&(dev, q)) {
                 if rxq.map.is_some() {
                     RPS_NEEDED.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -694,20 +689,20 @@ pub trait RxFlowSteer: Send + Sync {
     ) -> Result<u16, i32>;
 }
 
-/// `dev->rx_cpu_rmap` / `netdev_ops->ndo_rx_flow_steer` by ifindex.
-static FLOW_STEER: IrqSafeSpinLock<BTreeMap<u32, alloc::sync::Arc<dyn RxFlowSteer>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// `dev->rx_cpu_rmap` / `netdev_ops->ndo_rx_flow_steer` by device.
+static FLOW_STEER: IrqSafeSpinLock<TcbMap<DevUid, alloc::sync::Arc<dyn RxFlowSteer>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register (or with `None` remove, `free_irq_cpu_rmap`) the accelerated-RFS
-/// hooks of device `ifindex`.
-pub fn netif_set_rx_flow_steer(ifindex: u32, steer: Option<alloc::sync::Arc<dyn RxFlowSteer>>) {
+/// hooks of device `dev`.
+pub fn netif_set_rx_flow_steer(dev: DevUid, steer: Option<alloc::sync::Arc<dyn RxFlowSteer>>) {
     let mut g = FLOW_STEER.lock();
     match steer {
         Some(s) => {
-            g.insert(ifindex, s);
+            g.insert(dev, s);
         }
         None => {
-            g.remove(&ifindex);
+            g.remove(&dev);
         }
     }
 }
@@ -726,11 +721,12 @@ fn rps_flow_is_active(rflow: &RpsDevFlow, log: u32, cpu: u32) -> bool {
 }
 
 /// `rps_may_expire_flow`: whether the driver may remove filter `filter_id`
-/// it installed for `flow_id` on RX queue `rxq_index` of `ifindex` — true
+/// it installed for `flow_id` on RX queue `rxq_index` of `dev` — true
 /// unless the entry still holds that filter and its flow is active.
-pub fn rps_may_expire_flow(ifindex: u32, rxq_index: u16, flow_id: u32, filter_id: u16) -> bool {
+pub fn rps_may_expire_flow(dev: DevUid, rxq_index: u16, flow_id: u32, filter_id: u16) -> bool {
     let g = QUEUES.lock();
-    let Some(flows) = g.get(&(ifindex, rxq_index)).and_then(|q| q.flows.as_ref()) else {
+    let queue = g.get(&(dev, rxq_index));
+    let Some(flows) = queue.and_then(|q| q.flows.as_ref()) else {
         return true;
     };
     let log = flows.len().trailing_zeros();
@@ -751,7 +747,7 @@ fn set_rps_cpu(
     next_cpu: u32,
     hash: u32,
 ) -> (u16, usize) {
-    let ifindex = dev.ifindex;
+    let key = dev.uid;
     let mut rflow = rflow;
     if next_cpu < nr_cpu_ids() && (next_cpu as usize) < MAX_CPUS {
         if let Some(moved) = rfs_accel_steer(dev, skb, rflow, next_cpu, hash) {
@@ -759,21 +755,21 @@ fn set_rps_cpu(
         }
         // `rps_input_queue_tail_save(&rflow->last_qtail, head)`.
         let head = INPUT_QUEUE_HEAD[next_cpu as usize].load(Ordering::Acquire);
-        let _ = flow_entry(&mut QUEUES.lock(), ifindex, rflow, |f| f.last_qtail = head);
+        let _ = flow_entry(&mut QUEUES.lock(), key, rflow, |f| f.last_qtail = head);
     }
-    let _ = flow_entry(&mut QUEUES.lock(), ifindex, rflow, |f| f.cpu = next_cpu);
+    let _ = flow_entry(&mut QUEUES.lock(), key, rflow, |f| f.cpu = next_cpu);
     rflow
 }
 
-/// Run `body` on flow entry `(queue, slot)` of `ifindex` if it exists.
+/// Run `body` on flow entry `(queue, slot)` of `dev` if it exists.
 fn flow_entry(
-    g: &mut BTreeMap<(u32, u16), RxQueue>,
-    ifindex: u32,
+    g: &mut crate::tcb_map::TcbMap<(DevUid, u16), RxQueue>,
+    dev: DevUid,
     (queue, slot): (u16, usize),
     body: impl FnOnce(&mut RpsDevFlow),
 ) -> Option<()> {
     let f = g
-        .get_mut(&(ifindex, queue))
+        .get_mut(&(dev, queue))
         .and_then(|q| q.flows.as_mut())
         .and_then(|flows| flows.get_mut(slot))?;
     body(f);
@@ -792,7 +788,7 @@ fn rfs_accel_steer(
     hash: u32,
 ) -> Option<(u16, usize)> {
     let rxq = skb.queue?;
-    let steer = FLOW_STEER.lock().get(&dev.ifindex).cloned()?;
+    let steer = FLOW_STEER.lock().get(&dev.uid).cloned()?;
     if crate::iface::active_features(&dev.name).unwrap_or(0) & NETIF_F_NTUPLE == 0 {
         return None;
     }
@@ -802,7 +798,7 @@ fn rfs_accel_steer(
     }
     let (flow_id, tmp, log) = {
         let g = QUEUES.lock();
-        let flows = g.get(&(dev.ifindex, rxq_index))?.flows.as_ref()?;
+        let flows = g.get(&(dev.uid, rxq_index))?.flows.as_ref()?;
         let log = flows.len().trailing_zeros();
         let flow_id = hash_32(hash, log) as usize;
         (flow_id, flows[flow_id], log)
@@ -818,11 +814,11 @@ fn rfs_accel_steer(
         .ndo_rx_flow_steer(skb, rxq_index, flow_id as u32)
         .ok()?;
     let mut g = QUEUES.lock();
-    let _ = flow_entry(&mut g, dev.ifindex, (rxq_index, flow_id), |f| {
+    let _ = flow_entry(&mut g, dev.uid, (rxq_index, flow_id), |f| {
         f.filter = rc;
         f.hash = hash;
     });
-    let _ = flow_entry(&mut g, dev.ifindex, rflow, |old| {
+    let _ = flow_entry(&mut g, dev.uid, rflow, |old| {
         if old.filter == rc {
             old.filter = RPS_NO_FILTER;
         }
@@ -842,7 +838,7 @@ pub fn get_rps_cpu(
     let index = skb.queue.unwrap_or(0);
     let (has_flows, map) = {
         let g = QUEUES.lock();
-        let q = g.get(&(dev.ifindex, index))?;
+        let q = g.get(&(dev.uid, index))?;
         (q.flows.is_some(), q.map.clone())
     };
     if !has_flows && map.is_none() {
@@ -870,7 +866,7 @@ pub fn get_rps_cpu(
                 let next_cpu = ident & cpu_mask;
                 let current = QUEUES
                     .lock()
-                    .get(&(dev.ifindex, index))
+                    .get(&(dev.uid, index))
                     .and_then(|q| q.flows.as_ref())
                     .map(|flows| {
                         let slot = hash_32(hash, flows.len().trailing_zeros()) as usize;
@@ -927,7 +923,7 @@ struct BacklogSkb {
 /// `softnet_data->input_pkt_queue` per CPU, its waker, and whether its
 /// backlog task runs.
 struct Backlog {
-    queue: IrqSafeSpinLock<VecDeque<BacklogSkb>>,
+    queue: IrqSafeSpinLock<TcbDeque<BacklogSkb>>,
     waker: IrqSafeSpinLock<Option<Waker>>,
     spawned: AtomicBool,
     /// `sd->drop_counters` (`/proc/net/softnet_stat` column 2).
@@ -942,7 +938,7 @@ struct Backlog {
 
 static BACKLOGS: [Backlog; MAX_CPUS] = [const {
     Backlog {
-        queue: IrqSafeSpinLock::new(VecDeque::new()),
+        queue: IrqSafeSpinLock::new(TcbDeque::new()),
         waker: IrqSafeSpinLock::new(None),
         spawned: AtomicBool::new(false),
         dropped: AtomicU64::new(0),
@@ -1068,7 +1064,7 @@ static INLINE_FOR_TEST: AtomicBool = AtomicBool::new(false);
 /// past `netdev_max_backlog` or [`skb_flow_limit`] drops the flow (counted
 /// on the CPU, `cpu_backlog_drop`), or the device is not running
 /// (`bad_dev`); every drop counts in the device's `rx_dropped`.
-fn enqueue_to_backlog(target: RpsTarget, skb: BacklogSkb, ifindex: u32) -> bool {
+fn enqueue_to_backlog(target: RpsTarget, skb: BacklogSkb, dev: DevUid) -> bool {
     let cpu = target.cpu as usize;
     let b = &BACKLOGS[cpu];
     let qlen = b.queue.lock().len();
@@ -1098,7 +1094,7 @@ fn enqueue_to_backlog(target: RpsTarget, skb: BacklogSkb, ifindex: u32) -> bool 
     drop(q);
     // `rps_input_queue_tail_save(qtail, tail)` into `*rflowp`.
     if let Some(rflow) = target.flow {
-        let _ = flow_entry(&mut QUEUES.lock(), ifindex, rflow, |f| f.last_qtail = tail);
+        let _ = flow_entry(&mut QUEUES.lock(), dev, rflow, |f| f.last_qtail = tail);
     }
     if was_empty {
         // `napi_schedule_rps`: another CPU's backlog is kicked by an IPI
@@ -1194,7 +1190,7 @@ pub fn steer(
         meta: skb.meta,
         queue: skb.queue,
     };
-    enqueue_to_backlog(target, backlog, dev.ifindex);
+    enqueue_to_backlog(target, backlog, dev.uid);
     true
 }
 
@@ -1254,10 +1250,10 @@ pub fn render_softnet_stat() -> String {
     out
 }
 
-/// Forget a device's RX queue state (unregister).
-pub(crate) fn remove_device(ifindex: u32) {
+/// Forget the RX queue state of the device `dev` (unregister).
+pub(crate) fn remove_device(dev: DevUid) {
     let mut g = QUEUES.lock();
-    let keys: Vec<(u32, u16)> = g.keys().copied().filter(|k| k.0 == ifindex).collect();
+    let keys: Vec<(DevUid, u16)> = g.keys().copied().filter(|k| k.0 == dev).collect();
     for k in keys {
         if let Some(q) = g.remove(&k) {
             if q.map.is_some() {

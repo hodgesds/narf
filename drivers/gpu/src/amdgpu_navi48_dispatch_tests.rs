@@ -25,7 +25,7 @@ fn iv(client: u8, source: u8, ring: u8, vmid: u8, pasid: u16, data0: u32) -> ih:
         ]),
     }
 }
-fn route(t: &IrqSafeSpinLock<Table>, e: ih::Event) -> Delivery {
+fn route(t: &SharedRegistryLock<Table>, e: ih::Event) -> Delivery {
     t.lock().route(&e, classify(&e))
 }
 const GFX: src::Queue = src::Queue {
@@ -48,7 +48,7 @@ fn user(doorbell: u32) -> Owner {
     }
 }
 fn navi48_jpeg_dispatch_separates_unified_traps_and_keeps_mmhub_fault_scope() -> TestResult {
-    let table = IrqSafeSpinLock::new(Table::new());
+    let table = SharedRegistryLock::new(Table::new());
     let jpeg = table
         .lock()
         .register(kernel(Key::Jpeg { instance: 0 }))
@@ -112,7 +112,7 @@ fn far() -> Deadline {
 }
 
 fn navi48_vcn_dispatch_requires_registered_unified_source_and_owned_context() -> TestResult {
-    let table = IrqSafeSpinLock::new(Table::new());
+    let table = SharedRegistryLock::new(Table::new());
     let h = table
         .lock()
         .register(kernel(Key::Vcn { instance: 0 }))
@@ -198,7 +198,7 @@ kernel_test_in!(
 );
 
 fn navi48_dispatch_routes_completions_only_to_exact_live_owners() -> TestResult {
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     let gfx = t.lock().register(kernel(Key::Cp(GFX))).unwrap();
     let sdma = t
         .lock()
@@ -280,7 +280,7 @@ kernel_test_in!(
 );
 
 fn navi48_dispatch_wakes_waiters_but_only_the_owner_fence_completes() -> TestResult {
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     let h = t.lock().register(kernel(Key::Cp(GFX))).unwrap();
     let fence = Cell::new(false);
     let checks = Cell::new(0);
@@ -311,7 +311,7 @@ kernel_test_in!(
 );
 
 fn navi48_dispatch_watchdog_recovers_lost_interrupts_and_bounds_waits() -> TestResult {
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     let h = t.lock().register(kernel(Key::Cp(GFX))).unwrap();
     // The fence lands but its interrupt never arrives.
     let lands = Deadline::after_ms(WATCHDOG_MS / 2);
@@ -337,7 +337,7 @@ kernel_test_in!(
 );
 
 fn navi48_dispatch_delivers_queue_faults_to_waiters_and_recovers_by_generation() -> TestResult {
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     let gfx = t.lock().register(kernel(Key::Cp(GFX))).unwrap();
     let sdma_key = Key::Sdma {
         instance: 1,
@@ -428,7 +428,7 @@ fn navi48_dispatch_terminal_errors_release_every_waiter_and_refuse_new_work() ->
         Terminal::Ras(ras::Fatal::Umc { ce: 1, ue: 2 }),
         Terminal::Ras(ras::Fatal::Athub { raw: 4 }),
     ] {
-        let t = IrqSafeSpinLock::new(Table::new());
+        let t = SharedRegistryLock::new(Table::new());
         let a = t.lock().register(kernel(Key::Cp(GFX))).unwrap();
         let b = t.lock().register(user(0x20)).unwrap();
         let mut wa = core::pin::pin!(wait_in(&t, a, far(), || None::<()>));
@@ -476,7 +476,7 @@ kernel_test_in!(
 );
 
 fn navi48_dispatch_overflow_rechecks_all_waiters_and_display_consumers() -> TestResult {
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     let h = t.lock().register(kernel(Key::Cp(GFX))).unwrap();
     let fence = Cell::new(false);
     let mut w = core::pin::pin!(wait_in(&t, h, far(), || fence.get().then_some(())));
@@ -509,7 +509,7 @@ kernel_test_in!(
 );
 
 fn navi48_dispatch_display_events_wake_only_matching_interest() -> TestResult {
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     let mut d = core::pin::pin!(wait_display_in(&t, HOTPLUG, None, far()));
     assert!(poll(d.as_mut()).is_pending());
     for source in [0x4f, 0x57, 0x3c, 0x1e, 0x68] {
@@ -552,7 +552,7 @@ fn navi48_dispatch_display_events_follow_the_harvested_pool() -> TestResult {
     use crate::amdgpu_rdna4::{self as rdna4, PipePool};
     // Pipe 1 fused: pipes 0, 1, 2 are instances 0, 2, 3.
     rdna4::publish_pipe_pool(PipePool::from_fuses(0x2));
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     let delivered = [0x3c + 2, 0x4f + 3, 0x57].map(|s| route(&t, iv(CLIENT_DCN, s, 0, 0, 0, 0)));
     let fused = route(&t, iv(CLIENT_DCN, 0x3c + 1, 0, 0, 0, 0));
     rdna4::publish_pipe_pool(PipePool::FULL);
@@ -571,7 +571,7 @@ kernel_test_in!(
 );
 
 fn navi48_dispatch_hotplug_wait_wakes_early_rate_limits_and_survives_terminal() -> TestResult {
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     let mut since = None;
     // Quiet: the plain period elapses.
     assert!(!narf_scheduler::block_on_spin(wait_hotplug_in(
@@ -614,7 +614,7 @@ kernel_test_in!(
 );
 
 fn navi48_dispatch_registration_is_unique_bounded_and_generation_checked() -> TestResult {
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     assert_eq!(t.lock().register(user(0)), Err(RegisterError::Invalid));
     assert_eq!(
         t.lock().register(Owner {
@@ -774,7 +774,7 @@ kernel_test_in!(
 );
 
 fn navi48_dispatch_follows_linux_owner_priority_instances_and_evidence() -> TestResult {
-    let t = IrqSafeSpinLock::new(Table::new());
+    let t = SharedRegistryLock::new(Table::new());
     // Only identities Linux has kernel rings for may register.
     for key in [
         Key::Cp(src::Queue::from_ring(0x0c)),

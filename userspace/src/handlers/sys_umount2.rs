@@ -5,7 +5,6 @@
 #[allow(unused_imports)]
 use super::*;
 
-
 #[inline]
 fn fail(errno: i64) -> SyscallReturn {
     SyscallReturn::ok((-errno) as u64)
@@ -73,13 +72,13 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
     // NUL-terminated path; there is no length arg. (Was NARF-native
     // (ptr, len, flags), which mis-read a musl caller's flags as the length.)
     let target_raw = match copy_user_cstr_checked(args.arg0, 4096) {
-            Ok(s) => s,
-            Err(errno) => {
+        Ok(s) => s,
+        Err(errno) => {
             // `user_path_at` on an unreadable name → -EFAULT.
             ctx.set_return(fail(errno));
             return;
-            }
-        };
+        }
+    };
     // `getname("")` without LOOKUP_EMPTY is -ENOENT; resolving the empty
     // string would name the cwd and unmount whatever covers it.
     if target_raw.is_empty() {
@@ -299,8 +298,7 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
     // SAFETY: bootstrapping a Write cap is the same TCB-trusted op
     // the registry uses internally to mint the per-mount handle.
     let handle: narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write> =
-        narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap(
-        );
+        narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let _ = auth;
     // `umount_tree(mnt, UMOUNT_PROPAGATE)`: a lazy unmount takes every mount
     // below the target too, and either takes the copies on the mounts its

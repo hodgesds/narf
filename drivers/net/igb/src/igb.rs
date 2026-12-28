@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/intel/igb/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Intel I210 / I211 / 82576 / I350 — 1 GbE — clean-room.
 //!
@@ -1778,6 +1779,7 @@ impl AdvTxDataDesc {
 }
 
 pub struct Igb {
+    dma_device: narf_io::DmaDevice,
     mmio: MmioRegion,
     mac: [u8; 6],
     tx_ring_buf: DmaBuffer,
@@ -1946,6 +1948,9 @@ impl Igb {
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Arc<Self>, IgbError> {
+        let dma_device = narf_bus::dma::configure_masked(device, u64::MAX)
+            .map_err(|_| IgbError::BarMapFailed)?;
+
         // SAFETY: caller-asserted.
         let mmio = unsafe { map_bar(device, 0) }.map_err(|_| IgbError::BarMapFailed)?;
 
@@ -2023,15 +2028,18 @@ impl Igb {
         ];
 
         // 5. Allocate ring + buffer pools.
-        let tx_ring_buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| IgbError::BarMapFailed)?;
-        let rx_ring_buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| IgbError::BarMapFailed)?;
+        let tx_ring_buf = dma_device
+            .alloc_coherent(4096, DomainId::DRIVER_0)
+            .map_err(|_| IgbError::BarMapFailed)?;
+        let rx_ring_buf = dma_device
+            .alloc_coherent(4096, DomainId::DRIVER_0)
+            .map_err(|_| IgbError::BarMapFailed)?;
         let mut tx_buf_pool: alloc::vec::Vec<DmaBuffer> =
             alloc::vec::Vec::with_capacity(TX_RING_LEN);
         for _ in 0..TX_RING_LEN {
             tx_buf_pool.push(
-                alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0)
+                dma_device
+                    .alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0)
                     .map_err(|_| IgbError::BarMapFailed)?,
             );
         }
@@ -2039,7 +2047,8 @@ impl Igb {
             alloc::vec::Vec::with_capacity(RX_RING_LEN);
         for _ in 0..RX_RING_LEN {
             rx_buf_pool.push(
-                alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0)
+                dma_device
+                    .alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0)
                     .map_err(|_| IgbError::BarMapFailed)?,
             );
         }
@@ -2086,8 +2095,9 @@ impl Igb {
         // SAFETY: mapped DMA, freshly zeroed.
         unsafe {
             for (i, buf) in rx_buf_pool.iter().enumerate().take(RX_RING_LEN) {
-                let desc = narf_memory::PhysAddr::new(rx_phys + (i * 16) as u64)
-                    .kernel_mut_ptr::<AdvRxDescRead>();
+                let desc = (rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescRead>(
+                    (rx_phys + (i * 16) as u64) - (rx_ring_buf).dma_addr().raw(),
+                );
                 core::ptr::write_volatile(
                     desc,
                     AdvRxDescRead {
@@ -2170,7 +2180,13 @@ impl Igb {
         // vector yet and is ignored; IMS is programmed below, so no
         // cause can fire before the device is up.
         if let Some(v) = irq_vector {
-            narf_interrupts::dispatch::install_handler_named(v, "igb", u64::from(v), igb_isr);
+            narf_interrupts::dispatch::install_handler_named_domain(
+                v,
+                "igb",
+                u64::from(v),
+                igb_isr,
+                9,
+            );
         }
 
         // 9. Program the extended interrupt block. Queue 0 RX and TX
@@ -2203,6 +2219,7 @@ impl Igb {
         core::mem::drop(rx_prod);
 
         let igb = Arc::new(Self {
+            dma_device,
             mmio,
             mac,
             tx_ring_buf,
@@ -3562,8 +3579,9 @@ impl Igb {
         let rx_phys = self.rx_ring_buf.dma_addr().raw();
         let pool = self.rx_buf_pool.lock();
         for (i, buf) in pool.iter().enumerate().take(RX_RING_LEN) {
-            let desc = narf_memory::PhysAddr::new(rx_phys + (i * 16) as u64)
-                .kernel_mut_ptr::<AdvRxDescRead>();
+            let desc = (self.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescRead>(
+                (rx_phys + (i * 16) as u64) - (self.rx_ring_buf).dma_addr().raw(),
+            );
             // SAFETY: mapped DMA; slot bounded by the ring length.
             unsafe {
                 core::ptr::write_volatile(
@@ -3802,8 +3820,9 @@ impl Igb {
         {
             let pool = self.rx_buf_pool.lock();
             for (i, buf) in pool.iter().enumerate().take(RX_RING_LEN) {
-                let desc = narf_memory::PhysAddr::new(rx_phys + (i * 16) as u64)
-                    .kernel_mut_ptr::<AdvRxDescRead>();
+                let desc = (self.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescRead>(
+                    (rx_phys + (i * 16) as u64) - (self.rx_ring_buf).dma_addr().raw(),
+                );
                 // SAFETY: mapped DMA; slot bounded.
                 unsafe {
                     core::ptr::write_volatile(
@@ -4183,8 +4202,9 @@ impl Igb {
         let mut consumed = 0usize;
         let mut len = 0usize;
         while consumed < RX_RING_LEN {
-            let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
-                .kernel_mut_ptr::<AdvRxDescWb>();
+            let desc_ptr = (self.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescWb>(
+                (ring_phys + (idx * 16) as u64) - (self.rx_ring_buf).dma_addr().raw(),
+            );
             let Some(desc) = self.rx_completed_desc(idx) else {
                 break;
             };
@@ -4207,7 +4227,12 @@ impl Igb {
             // SAFETY: mapped DMA; AdvRxDescRead is the same 16 bytes as
             // AdvRxDescWb (the chip selects interpretation via SRRCTL).
             unsafe {
-                core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
+                core::ptr::write_volatile(
+                    (self.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescRead>(
+                        (desc_ptr) as u64 - (self.rx_ring_buf).dma_addr().raw(),
+                    ),
+                    read_form,
+                );
             }
             idx = (idx + 1) % RX_RING_LEN;
             consumed += 1;
@@ -4277,8 +4302,9 @@ impl Igb {
         // Chain-discard state, guarded by `rx_head` (held above).
         let mut discarding = self.rx_discarding.load(Ordering::Relaxed);
         while drained < limit {
-            let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
-                .kernel_mut_ptr::<AdvRxDescWb>();
+            let desc_ptr = (self.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescWb>(
+                (ring_phys + (idx * 16) as u64) - (self.rx_ring_buf).dma_addr().raw(),
+            );
             let Some(desc) = self.rx_completed_desc(idx) else {
                 break;
             };
@@ -4310,7 +4336,12 @@ impl Igb {
             // AdvRxDescWb (the chip selects interpretation via SRRCTL);
             // idx is ring-bounded.
             unsafe {
-                core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
+                core::ptr::write_volatile(
+                    (self.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescRead>(
+                        (desc_ptr) as u64 - (self.rx_ring_buf).dma_addr().raw(),
+                    ),
+                    read_form,
+                );
             }
             idx = (idx + 1) % RX_RING_LEN;
             drained += 1;
@@ -4357,8 +4388,9 @@ impl Igb {
         // Descriptors handed back to the chip, delivered or dropped.
         let mut consumed = 0usize;
         while frames.len() < limit && consumed < RX_RING_LEN {
-            let desc_ptr = narf_memory::PhysAddr::new(ring_phys + (idx * 16) as u64)
-                .kernel_mut_ptr::<AdvRxDescWb>();
+            let desc_ptr = (self.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescWb>(
+                (ring_phys + (idx * 16) as u64) - (self.rx_ring_buf).dma_addr().raw(),
+            );
             let Some(desc) = self.rx_completed_desc(idx) else {
                 break;
             };
@@ -4372,14 +4404,22 @@ impl Igb {
                 // SAFETY: mapped DMA; AdvRxDescRead is the same 16 bytes as
                 // AdvRxDescWb and `idx` is ring-bounded.
                 unsafe {
-                    core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
+                    core::ptr::write_volatile(
+                        (self.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescRead>(
+                            (desc_ptr) as u64 - (self.rx_ring_buf).dma_addr().raw(),
+                        ),
+                        read_form,
+                    );
                 }
                 idx = (idx + 1) % RX_RING_LEN;
                 consumed += 1;
                 continue;
             }
             let len = (desc.length as usize).min(FRAME_SIZE);
-            let replacement = match alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0) {
+            let replacement = match self
+                .dma_device
+                .alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0)
+            {
                 Ok(replacement) => replacement,
                 Err(_) => break,
             };
@@ -4395,7 +4435,12 @@ impl Igb {
             // SAFETY: mapped DMA; AdvRxDescRead is the same 16 bytes as
             // AdvRxDescWb and `idx` is ring-bounded.
             unsafe {
-                core::ptr::write_volatile(desc_ptr as *mut AdvRxDescRead, read_form);
+                core::ptr::write_volatile(
+                    (self.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescRead>(
+                        (desc_ptr) as u64 - (self.rx_ring_buf).dma_addr().raw(),
+                    ),
+                    read_form,
+                );
             }
             frames.push(Frame::new(filled, len as u32));
             idx = (idx + 1) % RX_RING_LEN;
@@ -5005,6 +5050,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     {
         return Ok(());
     }
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -5277,12 +5328,12 @@ fn spawn_tx_pump(device: Arc<Igb>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // shares the `rx_head` lock with the synchronous `igb_rx_pump_step`
     // busy-wait drain, so the two never double-consume a descriptor.
     // NAPI polls on the CPU the vector is delivered to; a polled-only
-    // device stays on the probe CPU.
+    // device gets a CPU of its own.
     let cpu = device
         .irq_vector
         .and_then(narf_interrupts::affinity::irq_effective_cpu)
-        .unwrap_or_else(narf_lib::percpu::current_cpu);
-    let (spec, deferral) = rx_task_specs(cpu as u32);
+        .map_or_else(narf_net::napi::polled_pump_cpu, |c| c as u32);
+    let (spec, deferral) = rx_task_specs(cpu);
     let handoff = Arc::new(narf_net::napi::SoftirqHandoff::new());
     let deferral_task = deferral.is_some();
     if let Some(deferral) = deferral {
@@ -5578,6 +5629,7 @@ mod tests {
         let tx_ring_buf = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
         let rx_ring_buf = alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
         let igb = Igb {
+            dma_device: narf_io::DmaDevice::coherent(),
             mmio,
             mac: [0x02, 0, 0, 0, 0, 0x01],
             tx_ring_buf,
@@ -7316,6 +7368,7 @@ mod tests {
             let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
             let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
             let device = Igb {
+                dma_device: narf_io::DmaDevice::coherent(),
                 mmio: csr,
                 mac,
                 tx_ring_buf,
@@ -7414,8 +7467,9 @@ mod tests {
             {
                 let pool = device.rx_buf_pool.lock();
                 for (i, buf) in pool.iter().enumerate().take(RX_RING_LEN) {
-                    let desc = narf_memory::PhysAddr::new(rx_phys + (i * 16) as u64)
-                        .kernel_mut_ptr::<AdvRxDescRead>();
+                    let desc = (device.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescRead>(
+                        (rx_phys + (i * 16) as u64) - (device.rx_ring_buf).dma_addr().raw(),
+                    );
                     // SAFETY: fixture-owned DMA ring.
                     unsafe {
                         core::ptr::write_volatile(
@@ -7447,9 +7501,10 @@ mod tests {
     /// Write RX slot `slot` of the fixture ring back as the chip
     /// would: status/error (with DD), frame length, no VLAN.
     fn fixture_rx_writeback(device: &Igb, slot: usize, status_error: u32, length: u16) {
-        let desc =
-            narf_memory::PhysAddr::new(device.rx_ring_buf.dma_addr().raw() + (slot * 16) as u64)
-                .kernel_mut_ptr::<AdvRxDescWb>();
+        let desc = (device.rx_ring_buf).cpu_mut_ptr_at::<AdvRxDescWb>(
+            (device.rx_ring_buf.dma_addr().raw() + (slot * 16) as u64)
+                - (device.rx_ring_buf).dma_addr().raw(),
+        );
         // SAFETY: fixture-owned DMA ring; `slot < RX_RING_LEN`.
         unsafe {
             core::ptr::write_volatile(

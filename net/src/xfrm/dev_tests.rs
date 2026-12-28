@@ -167,8 +167,9 @@ fn link_del(ns: u64, name: &str) -> Option<i32> {
 /// The `IFLA_INFO_DATA` a dump reports for `name`, after checking
 /// `IFLA_LINK` and the kind.
 fn dumped(name: &str, link: u32) -> Result<Vec<u8>, &'static str> {
-    let ifindex = crate::iface::lookup(name).ok_or("no device")?.ifindex;
-    let raw = crate::netlink_route::link_ops::fill_link(name, ifindex, true);
+    let dev = crate::iface::lookup(name).ok_or("no device")?;
+    let nets = (dev.net_ns_id, dev.net_ns_id);
+    let raw = crate::netlink_route::link_ops::fill_link(name, dev.ifindex, nets, true);
     check!(
         attr(&raw, 5) == Some(link.to_ne_bytes().to_vec()),
         "IFLA_LINK is the link"

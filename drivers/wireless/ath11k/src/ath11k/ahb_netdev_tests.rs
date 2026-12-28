@@ -408,7 +408,7 @@ kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_ahb_netdev_dispatch);
 
 /// RX delivery chunking: a full `DP_SERVICE_BUDGET` batch splits
 /// into one `NAPI_BUDGET` segment per ext group (the yield points
-/// in `deliver_chunked`), and short batches stay one segment.
+/// in `receive`), and short batches stay one segment.
 fn smoke_ath11k_rx_deliver_chunks() -> TestResult {
     use super::super::runtime::{DP_SERVICE_BUDGET, NAPI_BUDGET};
     use super::{rx_chunk_len, RX_DELIVER_CHUNK};
@@ -428,3 +428,77 @@ fn smoke_ath11k_rx_deliver_chunks() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_rx_deliver_chunks);
+
+static TURN_SEEN: narf_lib::sync::IrqSafeSpinLock<Vec<u8>> =
+    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+fn turn_rx(_name: &str, frame: &mut [u8]) {
+    TURN_SEEN.lock().push(frame[14]);
+}
+
+/// A socket wait that drains while the service loop is between two segments
+/// goes on with the frames the loop took, and one that drains during a
+/// delivery takes nothing: no frame overtakes an earlier one.
+fn smoke_ath11k_socket_wait_drains_in_order() -> TestResult {
+    let mut h = match hal() {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let dp = match ready_dp(&mut h) {
+        Ok(dp) => dp,
+        Err(e) => return e,
+    };
+    let core = match ready_core() {
+        Ok(core) => core,
+        Err(e) => return e,
+    };
+    let rt = Rt::new(core, dp);
+    let caps = match rt.device_caps() {
+        Ok(caps) => caps,
+        Err(_) => return TestResult::Fail("device_caps"),
+    };
+    let shared = Shared::new(rt, test_rng);
+    let mac = Mac::new(
+        Port(shared.clone(), 0, 0),
+        Port(shared.clone(), 0, 0),
+        caps.clone(),
+        MacConfig::wcn6855(),
+        None,
+    );
+    let sinks = super::Sinks {
+        rx: turn_rx,
+        ..super::netdev_sinks()
+    };
+    let (dev, _tx) = super::Ath11kNetdev::new_arc_on_vdev_with_lifecycle(
+        "ath11k-turn",
+        shared,
+        mac,
+        caps.mac_addr,
+        sinks,
+        0,
+        2,
+        None,
+    );
+    let frame = |n: u8| {
+        let mut bytes = vec![0u8; 60];
+        bytes[14] = n;
+        (bytes, true)
+    };
+    TURN_SEEN.lock().clear();
+    {
+        // The loop is delivering on another CPU.
+        let Some(mut left) = dev.rx_turn.try_lock() else {
+            return TestResult::Fail("the turn is taken without a caller");
+        };
+        left.extend([frame(1), frame(2)]);
+        kt_assert_eq!(dev.drain_sync(), false);
+        kt_assert!(TURN_SEEN.lock().is_empty());
+    }
+    kt_assert_eq!(dev.drain_sync(), true);
+    kt_assert_eq!(*TURN_SEEN.lock(), vec![1, 2]);
+    kt_assert_eq!(dev.drain_sync(), false);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_socket_wait_drains_in_order
+);

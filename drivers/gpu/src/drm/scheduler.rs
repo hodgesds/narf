@@ -45,7 +45,6 @@
 //! - `drivers/gpu/drm/scheduler/sched_fence.c` — output fence model.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -152,7 +151,7 @@ impl JobPayload for NoopPayload {
 pub struct Job {
     /// Fences this job is gated on.  All must be signalled before
     /// `execute` runs.  Linux: `job->dependencies` xarray.
-    pub deps_in: Vec<Arc<dyn DmaFence>>,
+    pub deps_in: narf_lib::tcb_arena::TcbVec<Arc<dyn DmaFence>>,
     /// Fence signalled on retire.  Exposed to consumers (syncobj,
     /// other jobs) via `Arc::clone`.
     pub fence_out: Arc<JobFence>,
@@ -181,7 +180,7 @@ pub struct SchedContext {
     /// Scheduling class.
     pub priority: Priority,
     /// FIFO of jobs awaiting execution.
-    pub jobs: VecDeque<Job>,
+    pub jobs: narf_lib::tcb_arena::TcbDeque<Job>,
 }
 
 impl SchedContext {
@@ -190,7 +189,7 @@ impl SchedContext {
         SchedContext {
             id,
             priority,
-            jobs: VecDeque::new(),
+            jobs: narf_lib::tcb_arena::TcbDeque::new(),
         }
     }
 
@@ -214,7 +213,7 @@ impl SchedContext {
 pub struct Sched {
     /// Round-robin context list.  Replaces Linux's per-priority
     /// run-queues with a single list scanned in priority order.
-    pub contexts: Vec<SchedContext>,
+    pub contexts: narf_lib::tcb_arena::TcbVec<SchedContext>,
     /// Maximum jobs queued per context — Linux uses an unbounded
     /// xarray; we cap conservatively so misbehaving clients can't
     /// exhaust kernel memory.
@@ -231,7 +230,7 @@ impl Sched {
     /// New scheduler.
     pub fn new() -> Self {
         Sched {
-            contexts: Vec::new(),
+            contexts: narf_lib::tcb_arena::TcbVec::new(),
             queue_cap: 1024,
             next_ctx_id: 1,
             rr_cursor: 0,
@@ -285,7 +284,7 @@ impl Sched {
         }
         let fence_out = JobFence::pending();
         let job = Job {
-            deps_in,
+            deps_in: deps_in.into_iter().collect(),
             fence_out: fence_out.clone(),
             payload,
         };

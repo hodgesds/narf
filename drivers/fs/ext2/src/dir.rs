@@ -22,7 +22,7 @@
 #[derive(Debug, Clone)]
 pub struct DirEntry<'a> {
     pub inode: u32,
-    pub rec_len: u16,
+    pub rec_len: u32,
     pub name_len: u8,
     pub file_type: u8,
     pub name: &'a [u8],
@@ -53,9 +53,23 @@ pub const fn rec_len_for(name_len: u8) -> u16 {
     (raw + 3) & !3
 }
 
+/// A `rec_len` field in bytes (`ext4_rec_len_from_disk`): one record that
+/// fills a block of 64 KiB is written as 65535, or 0 by old programs.
+pub fn rec_len_from_disk(raw: [u8; 2]) -> u32 {
+    match u32::from(u16::from_le_bytes(raw)) {
+        0 | 0xFFFF => 1 << 16,
+        len => len,
+    }
+}
+
+/// The `rec_len` field for a record of `len` bytes (`ext4_rec_len_to_disk`).
+pub fn rec_len_to_disk(len: usize) -> [u8; 2] {
+    u16::try_from(len).unwrap_or(0xFFFF).to_le_bytes()
+}
+
 /// In-place mutators for a directory data block.
 pub mod splice {
-    use super::{ftype, rec_len_for};
+    use super::{ftype, rec_len_for, rec_len_to_disk};
 
     /// Result of a directory insert attempt against a single block.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,20 +157,20 @@ pub mod splice {
                 // Splice here. Shrink the existing record to its
                 // minimal size; the new record gets the leftover.
                 let new_off = off + minimal;
-                let new_rec_len = (cur_rec_len as usize - minimal) as u16;
+                let new_rec_len = cur_rec_len as usize - minimal;
                 if minimal != 0 {
                     // Shrink existing rec_len in place.
-                    block[off + 4..off + 6].copy_from_slice(&(minimal as u16).to_le_bytes());
+                    block[off + 4..off + 6].copy_from_slice(&rec_len_to_disk(minimal));
                 }
                 // Write the new entry.
                 block[new_off..new_off + 4].copy_from_slice(&inode.to_le_bytes());
-                block[new_off + 4..new_off + 6].copy_from_slice(&new_rec_len.to_le_bytes());
+                block[new_off + 4..new_off + 6].copy_from_slice(&rec_len_to_disk(new_rec_len));
                 block[new_off + 6] = name.len() as u8;
                 block[new_off + 7] = file_type;
                 block[new_off + 8..new_off + 8 + name.len()].copy_from_slice(name);
                 // Zero-pad to the record boundary so stale bytes don't leak.
                 let tail = new_off + 8 + name.len();
-                let pad_end = new_off + new_rec_len as usize;
+                let pad_end = new_off + new_rec_len;
                 if pad_end > tail {
                     for b in &mut block[tail..pad_end] {
                         *b = 0;
@@ -177,15 +191,15 @@ pub mod splice {
         // checks a reader applies; a corrupt `rec_len` on the way
         // there is damage, not a stride to follow.
         let target = super::check_dir_entry(block, target_off, u32::MAX).ok_or(())?;
-        let target_rec_len = target.rec_len;
+        let target_rec_len = target.rec_len as usize;
         // Walk to find the preceding entry whose tail abuts `target_off`.
-        let mut prev: Option<usize> = None;
+        let mut prev: Option<(usize, usize)> = None;
         let mut off = 0usize;
         while off < target_off {
             let entry = super::check_dir_entry(block, off, u32::MAX).ok_or(())?;
             let rl = entry.rec_len as usize;
             if off + rl == target_off {
-                prev = Some(off);
+                prev = Some((off, rl));
                 break;
             }
             if off + rl > target_off {
@@ -194,11 +208,10 @@ pub mod splice {
             off += rl;
         }
         match prev {
-            Some(p) => {
+            Some((p, prev_rec)) => {
                 // Coalesce by extending the previous entry's rec_len.
-                let prev_rec = u16::from_le_bytes([block[p + 4], block[p + 5]]);
-                let merged = prev_rec.checked_add(target_rec_len).ok_or(())?;
-                block[p + 4..p + 6].copy_from_slice(&merged.to_le_bytes());
+                let merged = rec_len_to_disk(prev_rec + target_rec_len);
+                block[p + 4..p + 6].copy_from_slice(&merged);
                 // Zero the deleted record's inode/name area for hygiene.
                 for b in &mut block[target_off..target_off + 8] {
                     *b = 0;
@@ -223,7 +236,7 @@ pub mod splice {
             *b = 0;
         }
         let dot_rec_len = rec_len_for(1);
-        let dotdot_rec_len = block.len() as u16 - dot_rec_len;
+        let dotdot_rec_len = block.len() - usize::from(dot_rec_len);
         // "." entry.
         block[0..4].copy_from_slice(&self_ino.to_le_bytes());
         block[4..6].copy_from_slice(&dot_rec_len.to_le_bytes());
@@ -233,7 +246,7 @@ pub mod splice {
         // ".." entry.
         let off = dot_rec_len as usize;
         block[off..off + 4].copy_from_slice(&parent_ino.to_le_bytes());
-        block[off + 4..off + 6].copy_from_slice(&dotdot_rec_len.to_le_bytes());
+        block[off + 4..off + 6].copy_from_slice(&rec_len_to_disk(dotdot_rec_len));
         block[off + 6] = 2;
         block[off + 7] = ftype::DIR;
         block[off + 8] = b'.';
@@ -285,11 +298,12 @@ pub fn check_dir_entry(buf: &[u8], off: usize, inodes_count: u32) -> Option<DirE
         return None;
     }
     let inode = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-    let rec_len = u16::from_le_bytes([rest[4], rest[5]]);
+    let rec_len = rec_len_from_disk([rest[4], rest[5]]);
     let name_len = rest[6];
     let file_type = rest[7];
 
-    if rec_len < rec_len_for(1) || rec_len % 4 != 0 || rec_len < rec_len_for(name_len) {
+    let minimal = rec_len_for(name_len.max(1));
+    if rec_len % 4 != 0 || rec_len < u32::from(minimal) {
         return None;
     }
     if rec_len as usize > rest.len() {

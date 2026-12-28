@@ -7,6 +7,7 @@
 // - arch/arm/boot/dts/broadcom/bcm2711.dtsi, bcm283x.dtsi (GPL-2.0)
 //   Node shapes and values mirrored in the fixture tests.
 // Modified for NARF. Attribution updated 2026-12-12.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Devicetree platform probe for the Broadcom iProc SDHCI hosts
 //! (Raspberry Pi 4 SD-card root, roadmap item 11).
@@ -557,7 +558,14 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         (HostKind::Bcm2711Emmc2, Some(window)) => DmaConstraint::Window(window),
         _ => DmaConstraint::PioOnly,
     };
-    let dev = match Sdhci::bring_up_transport(io.clone(), host.broken_cd, dma_constraint) {
+    // SAFETY: boot reserved all enabled shared DMA pools in the DTB.
+    let (dma, dma_constraint) =
+        match unsafe { narf_bus::dma::platform_from_dt(blob, path, u64::MAX) } {
+            Ok(dma) => (dma, dma_constraint),
+            // An unsupported/missing DMA mapping does not prevent PIO.
+            Err(_) => (narf_io::DmaDevice::coherent(), DmaConstraint::PioOnly),
+        };
+    let dev = match Sdhci::bring_up_transport_for(dma, io.clone(), host.broken_cd, dma_constraint) {
         Ok(d) => d,
         Err(e) => {
             if let Some(clock) = &clock {

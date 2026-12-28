@@ -10,8 +10,8 @@ use super::super::{
 use super::*;
 use alloc::{vec, vec::Vec};
 use core::{
-    cell::Cell,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -434,18 +434,21 @@ fn smoke_gen2_data_prepare_each_wait_rechecks_policy_and_qualification() -> Test
                 let mut f = associated(false, 3, false)?;
                 let owner = f.owner.as_mut().unwrap();
                 let source = retained_source(owner);
-                let denied = Cell::new(false);
+                let denied = AtomicBool::new(false);
                 {
-                    let mut op = pin!(owner.prepare_data_using(|| if denied.get() {
-                        Err("test policy lost")
-                    } else {
-                        Ok(policy())
-                    }));
+                    let mut op =
+                        pin!(
+                            owner.prepare_data_using(|| if denied.load(Ordering::Relaxed) {
+                                Err("test policy lost")
+                            } else {
+                                Ok(policy())
+                            })
+                        );
                     until(stage, op.as_mut(), &mut f.firmware)?;
                     if revoke {
                         source.revoke();
                     } else {
-                        denied.set(true);
+                        denied.store(true, Ordering::Relaxed);
                     }
                     inject(stage, &mut f.firmware);
                     if !matches!(poll(op.as_mut()), Poll::Ready(Err(_))) {
@@ -891,17 +894,20 @@ fn smoke_gen2_data_rejected_host_packets_and_queued_policy_loss_publish_nothing(
             }
         }
         let frame = ethernet(true);
-        let permitted = Cell::new(true);
+        let permitted = AtomicBool::new(true);
         {
-            let mut tx = pin!(owner.transmit_data_using(&frame, || if permitted.get() {
-                Ok(policy())
-            } else {
-                Err("test policy removed")
-            }));
+            let mut tx =
+                pin!(
+                    owner.transmit_data_using(&frame, || if permitted.load(Ordering::Relaxed) {
+                        Ok(policy())
+                    } else {
+                        Err("test policy removed")
+                    })
+                );
             if !poll(tx.as_mut()).is_pending() {
                 return Err("data packet did not reach native completion wait");
             }
-            permitted.set(false);
+            permitted.store(false, Ordering::Relaxed);
             f.firmware.tx_complete(DATA_QUEUE, POINTER + 1);
             if !matches!(poll(tx.as_mut()), Poll::Ready(Err(_))) {
                 return Err("queued TX success overrode current host policy loss");

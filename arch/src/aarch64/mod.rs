@@ -13,6 +13,7 @@ pub mod cpu;
 pub mod cpu_facts;
 pub mod cpuid;
 pub mod debug;
+pub mod domain_fault;
 pub mod e0pd;
 pub mod ecv;
 pub mod el0_access;

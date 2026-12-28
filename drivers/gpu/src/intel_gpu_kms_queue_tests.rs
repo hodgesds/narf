@@ -74,7 +74,7 @@ fn intel_kms_nonblock_returns_before_latch_with_owned_native_fence() -> TestResu
     let mode = mode();
     let fb = framebuffer(&mode, 7, false).expect("WB source on both architectures");
     let queue = queue::Queue::new(mode.clone());
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let cpu = Cpu::new();
     let (completion, start, nonblock) =
         submit(&queue, atomic_frame(fb, EVENT | NONBLOCK), &cpu, &events);
@@ -131,7 +131,7 @@ fn intel_kms_fifo_projects_state_and_serializes_legacy_behind_nonblock() -> Test
     let second = framebuffer(&mode, 7, false).unwrap();
     let third = framebuffer(&mode, 7, false).unwrap();
     let queue = queue::Queue::new(mode.clone());
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let cpu = Cpu::new();
     let (a, start, _) = submit(&queue, atomic_frame(first, EVENT | NONBLOCK), &cpu, &events);
     assert!(start);
@@ -194,7 +194,7 @@ fn intel_kms_queued_failure_cancels_dependents_without_success_events() -> TestR
     let first = framebuffer(&mode, 7, false).unwrap();
     let second = framebuffer(&mode, 7, false).unwrap();
     let queue = queue::Queue::new(mode.clone());
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let cpu = Cpu::new();
     let (a, _, _) = submit(&queue, atomic_frame(first, EVENT | NONBLOCK), &cpu, &events);
     let (b, _, _) = submit(
@@ -228,7 +228,7 @@ fn intel_kms_queued_close_and_worker_cancel_release_owned_lifetimes() -> TestRes
     for armed in [false, true] {
         let mode = mode();
         let fb = framebuffer(&mode, 7, false).unwrap();
-        let weak = Arc::downgrade(
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(
             &mode
                 .lock()
                 .framebuffer(fb)
@@ -239,7 +239,7 @@ fn intel_kms_queued_close_and_worker_cancel_release_owned_lifetimes() -> TestRes
                 .object,
         );
         let queue = queue::Queue::new(mode.clone());
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let cpu = Cpu::new();
         let (completion, _, _) = submit(&queue, atomic_frame(fb, EVENT | NONBLOCK), &cpu, &events);
         let mut worker = Worker::new();
@@ -282,7 +282,7 @@ fn intel_kms_native_fence_export_faults_and_test_only_never_publish_jobs() -> Te
     for cause in 0..3 {
         let mode = mode();
         let queue = queue::Queue::new(mode);
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let cpu = Cpu::new();
         let no_descriptor = cause == 1;
         cpu.no_descriptor.store(no_descriptor, Ordering::Release);
@@ -318,7 +318,7 @@ fn intel_kms_native_fence_export_faults_and_test_only_never_publish_jobs() -> Te
     }
     let mode = mode();
     let queue = queue::Queue::new(mode);
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let cpu = Cpu::new();
     let geometry = Geometry {
         width: 64,
@@ -351,7 +351,7 @@ fn intel_kms_old_epoch_jobs_fail_before_backend_or_success() -> TestResult {
     for lost in [false, true] {
         let mode = mode();
         let queue = queue::Queue::new(mode.clone());
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let cpu = Cpu::new();
         let (completion, _, _) = submit(
             &queue,
@@ -392,7 +392,7 @@ fn intel_kms_queued_dumb_source_survives_handle_and_framebuffer_removal() -> Tes
         (handle, fb)
     };
     let queue = queue::Queue::new(mode.clone());
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let cpu = Cpu::new();
     let (completion, _, _) = submit(&queue, atomic_frame(fb, EVENT | NONBLOCK), &cpu, &events);
     {
@@ -420,7 +420,7 @@ kernel_test_in!(
 fn intel_kms_loss_after_latch_wait_cannot_publish_success() -> TestResult {
     let mode = mode();
     let queue = queue::Queue::new(mode.clone());
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let cpu = Cpu::new();
     let (completion, _, _) = submit(
         &queue,
@@ -459,7 +459,7 @@ impl DrmFence for InputFence {
 fn intel_kms_input_fences_are_owned_and_wait_without_display_transaction() -> TestResult {
     let mode = mode();
     let queue = queue::Queue::new(mode.clone());
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let cpu = Cpu::new();
     let dependency: Arc<dyn DrmFence> = Arc::new(InputFence);
     let weak = Arc::downgrade(&dependency);

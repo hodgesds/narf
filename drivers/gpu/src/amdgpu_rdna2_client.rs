@@ -104,7 +104,7 @@ fn queue_error(error: cp::Error) -> BootError {
 
 /// The locked owner of the registered card.
 pub(crate) enum Guard {
-    Navi22(narf_lib::mutex::MutexGuard<'static, Option<crate::amdgpu_navi22_boot::ColdBoot>>),
+    Navi22(narf_lib::mutex::SharedMutexGuard<'static, Option<crate::amdgpu_navi22_boot::ColdBoot>>),
     Raphael(crate::amdgpu_platform::Graphics),
 }
 impl Guard {

@@ -1320,7 +1320,8 @@ mod tests {
     narf_kernel_test::kernel_test_in!("net/tcp/congestion", bbr_loss_does_not_cut_cwnd);
 
     fn install_requires_live_cap() -> narf_kernel_test::TestResult {
-        let cap = Cap::<Cc, Grant>::bootstrap();
+        let cap = Cap::<Cc, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let boxed = install(&cap, Reno).expect("live cap installs");
         narf_kernel_test::kt_assert_eq!(boxed.name(), "reno");
         narf_kernel_test::TestResult::Pass

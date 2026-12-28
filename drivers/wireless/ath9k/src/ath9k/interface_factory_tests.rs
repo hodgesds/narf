@@ -147,7 +147,8 @@ fn smoke_ar9285_factory_raw_hash_foreign_le_body_and_current_be_copy_source_fail
             "raw BE source identity aliased LE despite identical actual report",
         );
     }
-    let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+    let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     if (ht::Source::Verified {
         bytes: ht::tests::record(&le_facts, 255),
         signer: Some([0x85; 32]),

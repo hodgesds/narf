@@ -65,15 +65,18 @@ pub enum PciError {
     BadOffset,
     /// A function disappeared or did not latch the required parked/D0 state.
     NotReady,
-    /// Bus mastering refused: identity DMA would run under
-    /// IOMMU translation inherited from the previous kernel
-    /// (#4268). Per-domain mode reprograms the units and
-    /// lifts the refusal; translated-by-default is #1286.
+    /// Bus mastering refused: DMA entry is fail-closed
+    /// (`IommuMode::Blocked`, translated DMA requested but no
+    /// backend up), or identity DMA would run under IOMMU
+    /// translation inherited from the previous kernel (#4268).
+    /// Per-domain mode reprograms the units and lifts the
+    /// refusal; `iommu=pt` is the explicit identity opt-in.
     StaleTranslation,
 }
 
-/// Refuse a bus-master grant while inherited IOMMU
-/// translation is recorded (#4268): parking `BUS_MASTER` at
+/// Refuse a bus-master grant while DMA entry is fail-closed
+/// (`IommuMode::Blocked`) or inherited IOMMU translation is
+/// recorded (#4268): parking `BUS_MASTER` at
 /// enumeration is only half the contract if the first driver
 /// to probe re-enables mastering under tables pointing at
 /// the previous kernel's memory. Every bus path that sets
@@ -81,8 +84,17 @@ pub enum PciError {
 /// config restore — passes through here first. Memory/IO
 /// decode and INTx changes are not DMA and stay allowed, so
 /// a driver can still identify and reset the function.
-fn refuse_stale_mastering(bits: u16) -> Result<(), PciError> {
-    if bits & cmd::BUS_MASTER != 0 && narf_io::iommu::bus_mastering_refused() {
+fn refuse_blocked_mastering(device: &BusDevice, bits: u16) -> Result<(), PciError> {
+    let endpoint = match device.kind {
+        BusKind::Pcie { addr, .. } if addr.segment == 0 => Some(narf_io::iommu::Bdf::new(
+            addr.bus,
+            addr.device,
+            addr.function,
+        )),
+        _ => None,
+    };
+    if bits & cmd::BUS_MASTER != 0 && narf_io::iommu::bus_mastering_refused_for(endpoint) {
+        narf_io::iommu::log_dma_refusal_once("bus mastering");
         return Err(PciError::StaleTranslation);
     }
     Ok(())
@@ -275,7 +287,7 @@ pub(crate) fn set_command_uncounted(device: &BusDevice, bits: u16) -> Result<u16
 }
 
 fn set_command_current(device: &BusDevice, bits: u16) -> Result<u16, PciError> {
-    refuse_stale_mastering(bits)?;
+    refuse_blocked_mastering(device, bits)?;
     let cfg = pcie_cfg_phys(device)?;
     // SAFETY: same window, inside the caller's current Write invocation.
     let old = unsafe { cfg_read16(cfg, COMMAND_OFFSET) };
@@ -378,7 +390,7 @@ fn enable_upstream_bridges_for(device: &BusDevice, bits: u16) -> Result<usize, P
     // Bridge mastering forwards endpoint DMA/MSI upstream;
     // granting it under stale translation is the same
     // exposure as the endpoint grant (#4268).
-    refuse_stale_mastering(bits)?;
+    refuse_blocked_mastering(device, bits)?;
     let registered = crate::registry::devices();
     let mut path = alloc::vec::Vec::new();
     let mut current = *device;
@@ -563,9 +575,10 @@ pub const fn parked_msix_control(control: u16) -> u16 {
 /// policy. PME_Status is preserved (written back as 0, the
 /// RW1C no-op), so parking does not erase the evidence.
 ///
-/// Returns whether anything was actually parked. An absent function
-/// (all-ones Command) is `NotReady` and is never written; a function
-/// without MSI/MSI-X caps is `Ok(false)`.
+/// Returns whether MSI, MSI-X or PME was enabled and is now parked. A
+/// function whose MSI-X was off gets its Function Mask set all the same,
+/// and is `Ok(false)`, as is one without the caps. An absent function
+/// (all-ones Command) is `NotReady` and is never written.
 pub fn park_inherited_interrupts(
     cap: &Cap<BusDeviceCap, Write>,
     device: &BusDevice,
@@ -575,7 +588,7 @@ pub fn park_inherited_interrupts(
         return Err(PciError::NotReady);
     }
     let cfg = pcie_cfg_phys(device)?;
-    let mut parked = false;
+    let mut armed = false;
     // SAFETY: `device` is a live PCIe function (Command read back
     // above); the walker only does bounded aligned cfg reads.
     // A cap-walk error other than "no cap list" must not read
@@ -602,7 +615,7 @@ pub fn park_inherited_interrupts(
             if unsafe { cfg_read16(cfg, off + 2) } & MSI_CONTROL_ENABLE != 0 {
                 return Err(PciError::NotReady);
             }
-            parked = true;
+            armed = true;
         }
     }
     // SAFETY: as above.
@@ -626,7 +639,9 @@ pub fn park_inherited_interrupts(
             if back & MSIX_CONTROL_ENABLE != 0 || back & MSIX_CONTROL_MASK_ALL == 0 {
                 return Err(PciError::NotReady);
             }
-            parked = true;
+            // The mask alone is this kernel's: out of reset a function is
+            // disabled and unmasked, and nobody armed it.
+            armed |= control & MSIX_CONTROL_ENABLE != 0;
         }
     }
     // Inherited PME enable (PMCSR bit 8, PCI PM 1.2 §3.2.4):
@@ -654,10 +669,10 @@ pub fn park_inherited_interrupts(
             if unsafe { cfg_read16(cfg, pmcsr_off) } & PM_PMCSR_PME_ENABLE != 0 {
                 return Err(PciError::NotReady);
             }
-            parked = true;
+            armed |= pmcsr & PM_PMCSR_PME_ENABLE != 0;
         }
     }
-    Ok(parked)
+    Ok(armed)
 }
 
 /// PCIe Device Status bit 5: Transactions Pending — a
@@ -672,7 +687,7 @@ const DEV_STATUS_TRANS_PENDING: u16 = 1 << 5;
 /// without a PCIe capability reports `NotPcie` (drain
 /// unobservable this way, recorded as such in the audit); a
 /// pending bit that never clears is `PendingTimeout` and the
-/// probe gate refuses reset-first classes on it.
+/// probe gate refuses reset-first classes on it after a kexec.
 pub fn drain_inherited_dma(
     cap: &Cap<BusDeviceCap, Write>,
     device: &BusDevice,
@@ -1195,7 +1210,7 @@ pub fn restore_config(
     // A snapshot taken with mastering on must not re-arm DMA
     // under inherited translation (#4268); refuse before any
     // write so the function stays parked, not half-restored.
-    refuse_stale_mastering(saved.command)?;
+    refuse_blocked_mastering(device, saved.command)?;
     let cfg = pcie_cfg_phys(device)?;
     // SAFETY: cfg-space writes within the type-0 header; the device
     // is in D0 (woken by the platform) but not yet command-enabled.

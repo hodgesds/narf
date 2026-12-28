@@ -26,6 +26,27 @@ blk/net/console/rng.
 
 ## 3. Public interface
 
+All DMA addresses, including guest backing and request scatterlists, belong
+to the transport's retained `DmaDevice`. `VirtioBlkDevice::new_for(mmio,
+dma)` supplies an MMIO requester's firmware-resolved context; its legacy
+`new` supports direct-DMA fixtures and cannot allocate under PerDomain mode.
+Block requests pin capability-resolved backing and a private mapped page
+list through used-ring completion. `VirtioGpuPci::dma_device()` lends the
+context to the DRM bridge: memory entries use IOVAs, CPU GEM mappings use
+physical frames. Owned network frames are prepared at the negotiated
+virtio-header offset before submission, including foreign/CPU-only frames.
+Sound control/status/event slots, 9P and virtiofs request/reply pools, vsock
+payloads and virtio-IOMMU command tails use their owning buffer's CPU view
+for loads/stores. Descriptor addresses remain IOVAs; a field historically
+named `*_phys` is not evidence that it can be used as a CPU pointer.
+`snd_pci::play_buffer_pages(params, Arc<PageList>, offset, len)` maps retained
+PCM backing into the selected audio requester and holds the mapped view until
+completion or confirmed reset. It accepts one contiguous device segment; a
+non-coherent requester copies shared write-back pages into its own coherent
+scratch. `play_buffer_phys` remains a
+direct-DMA convenience and rejects PerDomain mode.
+
+
 The PCI transport maps common configuration, notification, ISR and device
 configuration BARs once through `bus::map_bar_control`, with Device attributes
 even when the BAR is prefetchable. Each capability uses the returned BAR VA
@@ -98,6 +119,16 @@ memory-window ownership and do not use this control-register path.
   MQ-spread flows coalesce on every pair; secondary frame-ring-only
   interfaces neither offer to GRO nor flush, and do not alter the
   kernel-stack setting.
+- An RX forwarder runs on the CPU that its pair's MSI-X vector is delivered to
+  (Linux runs `virtnet_poll` on the CPU that took the interrupt) and moves with
+  the vector (`/proc/irq/<n>/smp_affinity`, CPU hotplug), between two rounds, so
+  that GRO holds no segment on the old CPU. Pairs without a vector
+  poll beside the first pair that has one; a device without any polls on
+  `napi::polled_pump_cpu()`. New user tasks are placed off the CPUs where the
+  forwarders start (`narf_scheduler::reserve_rx_forwarder_cores`); this is a
+  hint, and it does not follow a vector that moves later. In kernel-test builds
+  (the crate's `kernel-test` feature, which `frame`'s enables) the forwarders
+  stay on the CPU that registered the device.
 - virtio-gpu exposes `offered_features()`, `host_offers_virgl()`, and
   `virgl_enabled()`. The first two report the pre-negotiation host offer;
   `virgl_enabled()` is true only after immutable negotiation accepts
@@ -222,6 +253,18 @@ memory-window ownership and do not use this control-register path.
   device's own bounds. TLV metadata and enumerated item names are not
   surfaced. A device without CTL support still probes and plays (and
   captures, when it has an input stream) with an empty control list.
+
+Domain scoping (#4011 S4): virtio is a transport, not a family —
+each device type labels its queue/payload DMA with its owning
+family and declares the same domain for its pump/IRQ where one
+exists: net/vsock DRIVER_0 (RX/TX/config pumps declared), blk/fs/
+9p/pmem/scsi DRIVER_1 (blk IRQ declared; `virtio_blk` module
+`target_domain: "block"`), gpu/video DRIVER_2 (gpu IRQ declared),
+input/snd/console/gpio/i2c DRIVER_3 (input and gpio pumps
+declared), crypto/rng DRIVER_4 (crypto IRQ declared), and
+balloon/mem/iommu MEMORY_MGR (mem config pump declared; memory
+hotplug and DMA-mapping are the memory manager's). The generic
+virtqueue test buffers label HOST, the transport domain.
 
 Internal modules: `transport_pci`, `transport_mmio`, `queue_split`,
 `queue_packed`, `class_blk`, `class_net`, `class_console`.

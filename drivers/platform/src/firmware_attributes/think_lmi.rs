@@ -347,7 +347,7 @@ impl ThinkLmi {
     /// `tlmi_setting`: the instance's string.
     fn setting_string(&self, index: u8) -> Result<String, FsError> {
         match self.bus.query_block(LENOVO_BIOS_SETTING_GUID, index) {
-            Some(Value::String(s)) => Ok(s),
+            Some(Value::String(s)) => Ok(s.to_string()),
             _ => Err(eio()),
         }
     }
@@ -921,7 +921,7 @@ fn analyze(bus: Arc<dyn WmiBus>, config: Config) -> Result<ThinkLmi, FsError> {
         let display_name = name.replace('/', "\\");
         let mut possible_values = if caps.can_get_bios_selections {
             match bus.evaluate_method(LENOVO_GET_BIOS_SELECTIONS_GUID, 0, 0, name.as_bytes()) {
-                Ok(Some(Value::String(s))) => Some(s),
+                Ok(Some(Value::String(s))) => Some(s.to_string()),
                 _ => None,
             }
         } else {

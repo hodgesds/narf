@@ -76,7 +76,8 @@ pub(crate) fn calibration_with_cap(factory: &Factory, cap: Cap<FirmwareBlob, Rea
 }
 fn smoke_rtl8188ee_retained_signed_calibration_epoch_encloses_native_wmm_operation() -> TestResult {
     let mut calibration = calibration(&factory());
-    let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+    let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     calibration.authority = Some(cap);
     let calls = core::cell::Cell::new(0);
     if calibration.permission(&domain(17), 1).is_err()

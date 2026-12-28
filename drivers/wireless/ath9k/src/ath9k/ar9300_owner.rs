@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! AR9380/AR9390 (`0x0030` PCIe, `hw.h::AR9300_DEVID_PCIE`), AR9580
 //! (`0x0033`, `hw.h::AR9300_DEVID_AR9580`), AR9462 (`0x0034`,
@@ -60,8 +61,8 @@ use super::{
 };
 #[cfg(feature = "module")]
 use crate::ath9k::platform::compat::{
-    narf_bus, narf_capabilities, narf_console, narf_io, narf_lib, narf_net, narf_power,
-    narf_scheduler, narf_time,
+    narf_bus, narf_capabilities, narf_console, narf_lib, narf_net, narf_power, narf_scheduler,
+    narf_time,
 };
 // The singleton reservation probe takes and remove releases.
 use super::CLAIMED_ADDRESS;
@@ -667,14 +668,16 @@ pub(super) fn bring_up(
     ar9003::btcoex::init_scheme(&mut btcoex, true, identified.hw_caps);
     ar9003::btcoex::init_mci(&mut btcoex);
     let mut mci_dma = None;
-    if btcoex.scheme == ar9003::btcoex::Scheme::Mci
-        && narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain
-    {
-        match narf_io::alloc_coherent_masked(
-            ar9003::mci::MCI_DMA_BUF_BYTES,
-            narf_lib::id::DomainId::DRIVER_0,
-            u64::from(u32::MAX),
-        ) {
+    if btcoex.scheme == ar9003::btcoex::Scheme::Mci {
+        let allocation =
+            narf_bus::dma::configure_masked(&device, u32::MAX.into()).and_then(|dma| {
+                dma.alloc_coherent_masked(
+                    ar9003::mci::MCI_DMA_BUF_BYTES,
+                    narf_lib::id::DomainId::DRIVER_0,
+                    u64::from(u32::MAX),
+                )
+            });
+        match allocation {
             Ok(mut buffer) => {
                 buffer
                     .as_mut_slice()
@@ -1735,11 +1738,11 @@ pub(super) fn pm_freeze() -> Result<(), narf_power::device_pm::DeviceSuspendErro
 #[cfg_attr(not(feature = "builtin"), allow(unused_variables))]
 fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
-    let _control = CONTROL.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let _control = super::pm_lock(|| CONTROL.try_lock())?;
     let Some(owner) = OWNER.lock().clone() else {
         return Ok(());
     };
-    let mut o = owner.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let mut o = super::pm_lock(|| owner.try_lock())?;
     if o.removed {
         return Ok(());
     }
@@ -1752,7 +1755,7 @@ fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::Dev
     }
     if o.manual.retained() {
         if let Some(station) = o.station.clone() {
-            let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+            let mut radio = super::pm_lock(|| station.try_lock())?;
             interface::retire(&station);
             let _ = radio.retire();
         }
@@ -1773,7 +1776,7 @@ fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::Dev
         return Ok(());
     }
     if let Some(station) = o.station.clone() {
-        let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut radio = super::pm_lock(|| station.try_lock())?;
         interface::retire(&station);
         if !radio.retire() {
             o.pinned = true;
@@ -1835,14 +1838,13 @@ const WOW_FLUSH_MS: u64 = 20;
 /// probe-time `mci_enabled` flag; the MCI engine itself (setup, GPM
 /// handling, profile flush) is still owner-wiring work (#2028).
 fn wow_suspend(o: &mut Owner) -> Result<bool, narf_power::device_pm::DeviceSuspendError> {
-    use narf_power::device_pm::DeviceSuspendError;
     let (Some(mut wow), Some(config)) = (o.wow, WOWLAN.lock().clone()) else {
         return Ok(false);
     };
     let Some(station) = o.station.clone() else {
         return Ok(false);
     };
-    let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let mut radio = super::pm_lock(|| station.try_lock())?;
     let triggers = ar9003::wow::map_triggers(&ar9003::wow::WowlanRequest {
         disconnect: config.disconnect,
         magic_pkt: config.magic_packet,
@@ -1933,7 +1935,7 @@ fn wow_resume(o: &mut Owner) -> Result<(), narf_power::device_pm::DeviceSuspendE
     o.wow_sleeping = false;
     o.suspended = false;
     if let Some(station) = station {
-        let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut radio = super::pm_lock(|| station.try_lock())?;
         if let Err(error) = radio.wow_resume() {
             let _ = writeln!(
                 narf_console::Writer,
@@ -1988,7 +1990,7 @@ pub(super) fn pm_resume_work(
         return Ok(None);
     };
     {
-        let mut o = owner.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut o = super::pm_lock(|| owner.try_lock())?;
         if !o.suspended || o.removed {
             return Ok(None);
         }

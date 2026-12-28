@@ -122,10 +122,10 @@ pub(crate) fn sys_setxattrat(ctx: &mut dyn TrapContext) {
     };
     let mut shim = Reshaped {
         args: SyscallArgs {
-            arg1: a.arg3,            // name
-            arg2: value,             // value
-            arg3: u64::from(size),   // size
-            arg4: u64::from(flags),  // flags
+            arg1: a.arg3,           // name
+            arg2: value,            // value
+            arg3: u64::from(size),  // size
+            arg4: u64::from(flags), // flags
             ..a
         },
         inner: ctx,

@@ -45,9 +45,9 @@ struct Model {
 }
 fn authority() -> Cap<BusDeviceCap, Write> {
     // Fresh live BusDevice/Write fixture authority, minted via the
-    // safe `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+    // safe `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    Cap::bootstrap()
+    Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
 }
 fn device() -> BusDevice {
     let addr = narf_bus::PcieAddr::new(0, 2, 3, 0);

@@ -42,13 +42,16 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
     {
         use narf_filesystem::FileType;
         let ty = endpoint.ops.stat().mode.file_type;
-        if ty == FileType::Fifo || ty == FileType::Socket {
+        if ty == FileType::Fifo || ty == FileType::Socket || !endpoint.ops.positioned() {
             ctx.set_return(errno_ret(ESPIPE));
             return;
         }
     }
     match read_at(&endpoint, ptr, requested, offset) {
         Ok(read) => ctx.set_return(SyscallReturn::ok(read as u64)),
+        Err(errno) if handler_sys_read::waits_for_message(&endpoint, errno) => {
+            handler_sys_read::wait_for_message(ctx, &endpoint);
+        }
         Err(narf_lib::errno::ERESTARTSYS) => handler_sys_read::restart_read(ctx),
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }
@@ -72,13 +75,25 @@ pub(super) fn read_at(
     // on the uncapped count), then `f_op->read`, which is -EISDIR for a
     // directory even when count == 0.
     rw_verify_area_file(endpoint.ops.as_ref(), offset, requested)?;
+    endpoint.may_read(Some(offset), requested)?;
     if endpoint.ops.as_dir().is_some() {
         return Err(EISDIR);
     }
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
+    if let Some(device) = endpoint.ops.message_ops() {
+        return handler_sys_read::read_message(device, count, |message| {
+            // SAFETY: the complete destination range was validated above.
+            unsafe { copy_to_user(ptr, message) }
+        });
+    }
     if count == 0 {
         return Ok(0);
     }
+    let segment = ImportedRwIovec {
+        base: ptr,
+        len: count,
+    };
+    direct_io_check(endpoint, offset, &[segment])?;
 
     // Stage the transfer in bounded chunks, exactly as `sys_read` does.
     // `validate_rw_user_range` deliberately skips NARF's generic 16-MiB
@@ -94,6 +109,7 @@ pub(super) fn read_at(
     let mut staging = alloc::vec![0u8; core::cmp::min(CHUNK, count)];
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
+        handler_sys_read::read_ahead_of(endpoint, offset, want);
         // `filemap_read`: killable, see `killable_wait::read`.
         let outcome = match crate::killable_wait::read(
             &endpoint.ops,
@@ -153,5 +169,8 @@ pub(super) fn read_at(
     // non-sequential `read` does.
     handler_sys_read::note_read_for_readahead(endpoint, read_start, total);
     endpoint.description.accessed(&*endpoint.ops);
+    if total != 0 {
+        endpoint.accessed();
+    }
     Ok(total)
 }

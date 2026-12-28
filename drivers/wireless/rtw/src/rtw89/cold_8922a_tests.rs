@@ -367,7 +367,8 @@ fn smoke_rtw8922a_cold_native_access_is_latched_and_current() -> TestResult {
             prefetchable: false,
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     for (a, w) in [(0x14000, 4), (0xb010, 4), (0x10001, 4), (0x85, 1)] {
         // SAFETY: one private aligned RAM mapping, tested port is exclusive.
         let mut io = unsafe { NativeRegs::new(&region, &cap) };

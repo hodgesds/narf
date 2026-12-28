@@ -7,9 +7,9 @@ use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 fn authority() -> Cap<FirmwareBlob, Read> {
     // Fresh live FirmwareBlob/Read fixture authority, minted via the
-    // safe `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+    // safe `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    Cap::bootstrap()
+    Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
 }
 fn board() -> Board {
     Board {

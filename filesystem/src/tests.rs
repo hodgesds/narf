@@ -10,6 +10,7 @@
 extern crate alloc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 
 // Tiny CPIO newc archive with a single file "hello" containing "world".
 // Hand-built so the test has zero dependency on a host cpio tool;
@@ -927,7 +928,6 @@ fn smoke_filesystem_fifo_wakes_follow_pipe_rules() -> TestResult {
     {
         return TestResult::Fail("empty FIFO did not park a blocking reader");
     }
-    let cell = reader.readiness().expect("FIFO readiness cell");
     let result = 'checks: {
         if !matches!(fifo_poll_once(writer.write(0, &[1; 64])), Some(Ok(64)))
             || blocked.0.load(Ordering::Relaxed) != 1
@@ -936,10 +936,10 @@ fn smoke_filesystem_fifo_wakes_follow_pipe_rules() -> TestResult {
                 "a write to an empty FIFO did not wake the reader once",
             );
         }
-        let seq = cell.seq();
+        let seq = reader.readiness_seq().expect("FIFO readiness cell");
         if !matches!(fifo_poll_once(writer.write(0, &[2; 64])), Some(Ok(64)))
             || blocked.0.load(Ordering::Relaxed) != 1
-            || cell.seq() != seq
+            || reader.readiness_seq() != Some(seq)
         {
             break 'checks TestResult::Fail("a write to a non-empty FIFO issued a wakeup");
         }
@@ -2005,6 +2005,98 @@ kernel_test_in!("filesystem", smoke_fs_filetype_variants_distinct);
 
 // ── filesystem/root_mount ──────────────────────────────────────────
 
+/// A volume whose public LUKS header and raw ext magic overlap detector
+/// signatures. Root selection must classify the container, not its contents.
+struct RootProbeDisk(alloc::vec::Vec<u8>);
+
+impl narf_block::BlockDeviceSync for RootProbeDisk {
+    fn lba_size(&self) -> u32 {
+        512
+    }
+    fn capacity(&self) -> u64 {
+        (self.0.len() / 512) as u64
+    }
+    fn read(&self, lba: u64, blocks: u16, out: &mut [u8]) -> Result<(), narf_block::BlockIoError> {
+        let start = usize::try_from(lba)
+            .ok()
+            .and_then(|lba| lba.checked_mul(512))
+            .ok_or(narf_block::BlockIoError::OutOfRange)?;
+        let len = usize::from(blocks) * 512;
+        let end = start
+            .checked_add(len)
+            .ok_or(narf_block::BlockIoError::OutOfRange)?;
+        let bytes = self
+            .0
+            .get(start..end)
+            .ok_or(narf_block::BlockIoError::OutOfRange)?;
+        out.get_mut(..len)
+            .ok_or(narf_block::BlockIoError::BufferTooSmall)?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+    fn write(&self, _: u64, _: u16, _: &[u8]) -> Result<(), narf_block::BlockIoError> {
+        Err(narf_block::BlockIoError::DriverError)
+    }
+}
+
+fn smoke_root_luks_header_precedes_filesystem_magic() -> TestResult {
+    use crate::root_mount::{root_volume_kind, RootVolumeKind};
+    use alloc::sync::Arc;
+    use narf_block::fs_detect::{detect_filesystem, FsType};
+    let mut bytes = alloc::vec![0; 4096];
+    bytes[..6].copy_from_slice(b"LUKS\xba\xbe");
+    bytes[6..8].copy_from_slice(&1u16.to_be_bytes());
+    bytes[168..204].copy_from_slice(b"01234567-89ab-cdef-0123-456789abcdef");
+    bytes[1080..1082].copy_from_slice(&0xef53u16.to_le_bytes());
+    let disk: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(RootProbeDisk(bytes));
+    if !matches!(detect_filesystem(&disk), Ok(Some(FsType::Ext))) {
+        return TestResult::Fail("fixture does not reproduce the raw filesystem false match");
+    }
+    match root_volume_kind(&disk) {
+        Ok(Some(RootVolumeKind::Luks)) => TestResult::Pass,
+        _ => TestResult::Fail("filesystem magic hid the LUKS container"),
+    }
+}
+kernel_test_in!(
+    "filesystem/root_mount",
+    smoke_root_luks_header_precedes_filesystem_magic
+);
+
+fn smoke_root_plain_filesystem_classification() -> TestResult {
+    use crate::root_mount::{root_volume_kind, RootVolumeKind};
+    use alloc::sync::Arc;
+    let mut bytes = alloc::vec![0; 4096];
+    bytes[1080..1082].copy_from_slice(&0xef53u16.to_le_bytes());
+    let disk: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(RootProbeDisk(bytes));
+    match root_volume_kind(&disk) {
+        Ok(Some(RootVolumeKind::Filesystem(narf_block::fs_detect::FsType::Ext))) => {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("plaintext ext volume was not classified"),
+    }
+}
+kernel_test_in!(
+    "filesystem/root_mount",
+    smoke_root_plain_filesystem_classification
+);
+
+fn smoke_root_header_io_error_is_preserved() -> TestResult {
+    use crate::root_mount::{root_volume_kind, RootMountError};
+    use alloc::sync::Arc;
+    let disk: Arc<dyn narf_block::BlockDeviceSync> =
+        Arc::new(RootProbeDisk(alloc::vec::Vec::new()));
+    match root_volume_kind(&disk) {
+        Err(RootMountError::LuksUnlock(narf_block::encrypted::LuksOpenError::Io(
+            narf_block::BlockIoError::OutOfRange,
+        ))) => TestResult::Pass,
+        _ => TestResult::Fail("root header I/O error was hidden"),
+    }
+}
+kernel_test_in!(
+    "filesystem/root_mount",
+    smoke_root_header_io_error_is_preserved
+);
+
 fn smoke_fs_root_mount_factory_register_lookup() -> TestResult {
     use crate::root_mount::{__reset_for_test, factory_count, lookup_factory, register_fs_factory};
     use narf_block::fs_detect::FsType;
@@ -2047,7 +2139,8 @@ fn smoke_fs_root_mount_walker_yields_no_mountable_on_empty_registry() -> TestRes
     __reset_for_test();
     // No FS factories registered → walker can't find a mount even
     // if block devices have known FS magic.
-    let auth: Cap<MountPoint, Grant> = Cap::bootstrap();
+    let auth: Cap<MountPoint, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // This test covers factory exhaustion, independent of any `root=` selector
     // the QEMU harness may have supplied for its own boot disk.
     match try_mount_root_with(&auth, None) {
@@ -2209,7 +2302,8 @@ fn smoke_root_mount_selector_no_match_refuses() -> TestResult {
     use crate::MountPoint;
     use narf_capabilities::{Cap, Grant};
     __reset_for_test();
-    let auth: Cap<MountPoint, Grant> = Cap::bootstrap();
+    let auth: Cap<MountPoint, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // No registered block device named "doesnt-exist" — walker
     // must refuse rather than fall through to a different device.
     let sel = RootSelector::ByName(alloc::string::String::from("doesnt-exist-p1"));
@@ -4104,6 +4198,40 @@ fn smoke_fs_fuse_reply_wakes_exact_waiter() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_reply_wakes_exact_waiter);
 
+/// `fuse_send_init`: a mount queues FUSE_INIT itself, so the daemon reads it
+/// before any request of the mount's users, whenever the task that waits for
+/// the answer gets to run.
+fn smoke_fs_fuse_init_is_the_first_request() -> TestResult {
+    use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use alloc::sync::Arc;
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-init-first", Arc::clone(&conn));
+    let Ok(unique) = fs.send_init() else {
+        return TestResult::Fail("a live connection refused FUSE_INIT");
+    };
+    conn.submit_noreply(FuseOpcode::Forget, 1, &[0; 8]);
+    let Some(header) = conn
+        .dequeue_request()
+        .and_then(|request| pod_from_bytes::<FuseInHeader>(&request))
+    else {
+        return TestResult::Fail("no request was queued");
+    };
+    if header.opcode != FuseOpcode::Init as u32 || header.unique != unique {
+        return TestResult::Fail("FUSE_INIT is not the first request");
+    }
+    if (header.nodeid, header.uid, header.gid, header.pid) != (0, 0, 0, 0) {
+        return TestResult::Fail("FUSE_INIT names a node or a caller");
+    }
+    conn.disconnect();
+    if fs.send_init().is_ok() {
+        return TestResult::Fail("a dead connection took FUSE_INIT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_init_is_the_first_request);
+
 fn smoke_fs_fuse_request_timeout_aborts_connection() -> TestResult {
     use crate::fuse_conn::FuseConnection;
     use alloc::sync::Arc;
@@ -4298,6 +4426,7 @@ fn smoke_fs_fuse_request_context() -> TestResult {
             uid: 1001,
             gid: 1002,
             pid: 1003,
+            umask: 0o22,
         }
     }
 
@@ -4318,158 +4447,635 @@ fn smoke_fs_fuse_request_context() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_request_context);
 
+/// The encoded FUSE_NOTIFY_STORE of `data`.
+fn fuse_store(nodeid: u64, offset: u64, data: &[u8]) -> alloc::vec::Vec<u8> {
+    use crate::fuse::*;
+    let mut body = pod_as_bytes(&FuseNotifyStoreOut {
+        nodeid,
+        offset,
+        size: data.len() as u32,
+        padding: 0,
+    });
+    body.extend_from_slice(data);
+    fuse_reply(0, FUSE_NOTIFY_STORE, &body)
+}
+
+/// The encoded FUSE_NOTIFY_RETRIEVE number 77.
+fn fuse_retrieve(nodeid: u64, offset: u64, size: u32) -> alloc::vec::Vec<u8> {
+    use crate::fuse::*;
+    let body = pod_as_bytes(&FuseNotifyRetrieveOut {
+        notify_unique: 77,
+        nodeid,
+        offset,
+        size,
+        padding: 0,
+    });
+    fuse_reply(0, FUSE_NOTIFY_RETRIEVE, &body)
+}
+
+/// The encoded FUSE_NOTIFY_INVAL_INODE.
+fn fuse_inval_inode(ino: u64, offset: i64, len: i64) -> alloc::vec::Vec<u8> {
+    use crate::fuse::*;
+    let body = pod_as_bytes(&FuseNotifyInvalInodeOut { ino, offset, len });
+    fuse_reply(0, FUSE_NOTIFY_INVAL_INODE, &body)
+}
+
+/// What the page cache has of a node, as its server gets it back.
+fn fuse_retrieved(
+    conn: &crate::fuse_conn::FuseConnection,
+    nodeid: u64,
+    offset: u64,
+    size: u32,
+) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    use crate::fuse::*;
+    if conn
+        .complete_reply(&fuse_retrieve(nodeid, offset, size))
+        .is_err()
+    {
+        return Err("FUSE_NOTIFY_RETRIEVE refused");
+    }
+    let fixed = core::mem::size_of::<FuseInHeader>();
+    while let Some(request) = conn.dequeue_request() {
+        let header: FuseInHeader = pod_from_bytes(&request).ok_or("malformed request")?;
+        if header.opcode != FuseOpcode::NotifyReply as u32 {
+            continue;
+        }
+        let input: FuseNotifyRetrieveIn =
+            pod_from_bytes(&request[fixed..]).ok_or("NOTIFY_REPLY body malformed")?;
+        let data = &request[fixed + core::mem::size_of::<FuseNotifyRetrieveIn>()..];
+        if header.unique != 77
+            || header.nodeid != nodeid
+            || input.offset != offset
+            || input.size as usize != data.len()
+        {
+            return Err("NOTIFY_REPLY does not say what it answers");
+        }
+        return Ok(data.to_vec());
+    }
+    Err("FUSE_NOTIFY_RETRIEVE not answered")
+}
+
+/// Run `future` to its end, with `answer` for the server.
+fn fuse_served<T>(
+    conn: &crate::fuse_conn::FuseConnection,
+    mut future: crate::FsFuture<'_, T>,
+    answer: &dyn Fn(&[u8]) -> Option<alloc::vec::Vec<u8>>,
+) -> Result<T, &'static str> {
+    use core::task::{Context, Poll, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..100 {
+        if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+            return result.map_err(|_| "a served request failed");
+        }
+        while let Some(request) = conn.dequeue_request() {
+            if let Some(reply) = answer(&request) {
+                let _ = conn.complete_reply(&reply);
+            }
+        }
+    }
+    Err("a served request did not end")
+}
+
+/// A server's notifications are checked as `fuse_notify` checks them, and one
+/// about a node that nothing here refers to is ENOENT.
 fn smoke_fs_fuse_cache_notifications() -> TestResult {
     use crate::fuse::*;
-    use crate::fuse_conn::FuseConnection;
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsError;
 
-    let conn = FuseConnection::new();
-    let inode = fuse_reply(
-        0,
-        FUSE_NOTIFY_INVAL_INODE,
-        &pod_as_bytes(&FuseNotifyInvalInodeOut {
-            ino: 2,
-            offset: 0,
-            len: -1,
-        }),
-    );
-    let mut entry_body = pod_as_bytes(&FuseNotifyInvalEntryOut {
-        parent: FUSE_ROOT_ID,
-        namelen: 5,
-        flags: 0,
-    });
-    entry_body.extend_from_slice(b"hello");
-    let entry = fuse_reply(0, FUSE_NOTIFY_INVAL_ENTRY, &entry_body);
-    let mut delete_body = pod_as_bytes(&FuseNotifyDeleteOut {
-        parent: FUSE_ROOT_ID,
-        child: 2,
-        namelen: 5,
-        padding: 0,
-    });
-    delete_body.extend_from_slice(b"hello");
-    let delete = fuse_reply(0, FUSE_NOTIFY_DELETE, &delete_body);
-    let mut store_body = pod_as_bytes(&FuseNotifyStoreOut {
-        nodeid: 3,
-        offset: 8,
-        size: 4,
-        padding: 0,
-    });
-    store_body.extend_from_slice(b"data");
-    let store = fuse_reply(0, FUSE_NOTIFY_STORE, &store_body);
-    let retrieve = fuse_reply(
-        0,
-        FUSE_NOTIFY_RETRIEVE,
-        &pod_as_bytes(&FuseNotifyRetrieveOut {
-            notify_unique: 77,
-            nodeid: 3,
-            offset: 8,
-            size: 4,
+    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let send = |message: &[u8]| conn.complete_reply(message).map(|_| ());
+    let entry = |parent: u64, name: &[u8], namelen: u32| {
+        let mut body = pod_as_bytes(&FuseNotifyInvalEntryOut {
+            parent,
+            namelen,
+            flags: 0,
+        });
+        body.extend_from_slice(name);
+        fuse_reply(0, FUSE_NOTIFY_INVAL_ENTRY, &body)
+    };
+    let delete = |parent: u64, name: &[u8]| {
+        let mut body = pod_as_bytes(&FuseNotifyDeleteOut {
+            parent,
+            child: 2,
+            namelen: name.len() as u32 - 1,
             padding: 0,
-        }),
-    );
+        });
+        body.extend_from_slice(name);
+        fuse_reply(0, FUSE_NOTIFY_DELETE, &body)
+    };
+    let prune = |count: u32| {
+        let mut body = pod_as_bytes(&FuseNotifyPruneOut {
+            count,
+            ..Default::default()
+        });
+        body.extend_from_slice(&5u64.to_ne_bytes());
+        fuse_reply(0, FUSE_NOTIFY_PRUNE, &body)
+    };
 
-    if conn.complete_reply(&inode) != Ok(inode.len())
-        || conn.complete_reply(&entry) != Ok(entry.len())
-        || conn.complete_reply(&delete) != Ok(delete.len())
-        || conn.complete_reply(&store) != Ok(store.len())
-        || conn.complete_reply(&retrieve) != Ok(retrieve.len())
-    {
-        return TestResult::Fail("valid FUSE cache notification rejected");
+    // Before there is a filesystem not even the root is known.
+    if send(&fuse_store(FUSE_ROOT_ID, 0, b"data")) != Err(FsError::NotFound) {
+        return TestResult::Fail("a store for a node of no filesystem was not ENOENT");
     }
-    let Some(reply) = conn.dequeue_request() else {
-        return TestResult::Fail("FUSE_RETRIEVE did not queue NOTIFY_REPLY");
-    };
-    let Some(header) = pod_from_bytes::<FuseInHeader>(&reply) else {
-        return TestResult::Fail("NOTIFY_REPLY header malformed");
-    };
-    let input_off = core::mem::size_of::<FuseInHeader>();
-    let Some(input) = pod_from_bytes::<FuseNotifyRetrieveIn>(&reply[input_off..]) else {
-        return TestResult::Fail("NOTIFY_REPLY body malformed");
-    };
-    let data_off = input_off + core::mem::size_of::<FuseNotifyRetrieveIn>();
-    if header.opcode != FuseOpcode::NotifyReply as u32
-        || header.unique != 77
-        || header.nodeid != 3
-        || input.offset != 8
-        || input.size != 4
-        || reply.get(data_off..) != Some(&b"data"[..])
-    {
-        return TestResult::Fail("NOTIFY_REPLY did not return stored bytes");
+    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&conn));
+    for (message, expected, why) in [
+        (
+            fuse_store(3, 0, b"data"),
+            Err(FsError::NotFound),
+            "a store for an unknown node was not ENOENT",
+        ),
+        (
+            fuse_retrieve(3, 0, 4),
+            Err(FsError::NotFound),
+            "a retrieve for an unknown node was not ENOENT",
+        ),
+        (
+            fuse_retrieve(0, 0, 4),
+            Err(FsError::NotFound),
+            "a retrieve for node 0 was not ENOENT",
+        ),
+        (
+            fuse_inval_inode(3, 0, 0),
+            Err(FsError::NotFound),
+            "an unknown node was invalidated",
+        ),
+        (
+            entry(3, b"hello\0", 5),
+            Err(FsError::NotFound),
+            "an entry of an unknown directory was invalidated",
+        ),
+        (
+            entry(FUSE_ROOT_ID, b"hello\0", 5),
+            Err(FsError::NotFound),
+            "an entry that is not kept was invalidated",
+        ),
+        (
+            delete(FUSE_ROOT_ID, b"hello\0"),
+            Err(FsError::NotFound),
+            "an entry that is not kept was deleted",
+        ),
+        (
+            entry(FUSE_ROOT_ID, b"hello", 5),
+            Err(FsError::InvalidData),
+            "a name without its NUL was accepted",
+        ),
+        (
+            entry(FUSE_ROOT_ID, b"hello\0", 5000),
+            Err(FsError::NameTooLong),
+            "an overlong name was not ENAMETOOLONG",
+        ),
+        (
+            fuse_store(FUSE_ROOT_ID, u64::MAX, b"data"),
+            Err(FsError::InvalidData),
+            "a store past the largest file was accepted",
+        ),
+        (
+            fuse_inval_inode(FUSE_ROOT_ID, 0, 0),
+            Ok(()),
+            "the root was not invalidated",
+        ),
+        (
+            fuse_reply(0, FUSE_NOTIFY_POLL, &[0; 12]),
+            Err(FsError::InvalidData),
+            "a poll wakeup with more after it was accepted",
+        ),
+        (prune(1), Ok(()), "a prune of an unknown node failed"),
+        (
+            prune(2),
+            Err(FsError::InvalidData),
+            "a prune of more nodes than it names was accepted",
+        ),
+    ] {
+        if send(&message) != expected {
+            return TestResult::Fail(why);
+        }
     }
-    entry_body.pop();
-    let malformed = fuse_reply(0, FUSE_NOTIFY_INVAL_ENTRY, &entry_body);
-    if conn.complete_reply(&malformed) != Err(crate::FsError::InvalidData) {
-        TestResult::Fail("short FUSE cache notification accepted")
+    let queued = conn.has_request();
+    drop(fs);
+    if queued {
+        TestResult::Fail("a refused notification was answered")
     } else {
         TestResult::Pass
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_cache_notifications);
 
-/// A connection keeps a bounded amount of what its server stores and of the
-/// answers that the server does not read, and nothing before it is mounted or
-/// after it is gone.
+/// What a server stores is in the page cache of the file, beside what was read:
+/// reads take it from there, until it is invalidated or the file changes, and so
+/// does FUSE_NOTIFY_RETRIEVE.
+fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
+    use crate::fuse::*;
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::cell::{Cell, RefCell};
+    use core::task::{Context, Waker};
+
+    const NODE: u64 = 3;
+    const PAGE: usize = 4096;
+    /// Two pages and a bit.
+    const SIZE: usize = 2 * PAGE + 100;
+    const STORED: u8 = 0x5a;
+    const SERVED: u8 = 0xa5;
+
+    fn run() -> Result<(), &'static str> {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-store", Arc::clone(&conn));
+        // The server's file, which holds `SERVED` bytes, and the READ requests
+        // it got: offset and size.
+        let size = Cell::new(SIZE);
+        let open_flags = Cell::new(FOPEN_KEEP_CACHE);
+        let reads: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::new());
+        let answer = |request: &[u8]| -> Option<Vec<u8>> {
+            let header: FuseInHeader = pod_from_bytes(request)?;
+            let body = &request[core::mem::size_of::<FuseInHeader>()..];
+            let attr = FuseAttr {
+                ino: NODE,
+                size: size.get() as u64,
+                mode: S_IFREG | 0o644,
+                nlink: 1,
+                ..Default::default()
+            };
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            let reply = if is(FuseOpcode::Lookup) {
+                pod_as_bytes(&FuseEntryOut {
+                    nodeid: NODE,
+                    generation: 1,
+                    attr,
+                    ..Default::default()
+                })
+            } else if is(FuseOpcode::Getattr) {
+                pod_as_bytes(&FuseAttrOut {
+                    attr,
+                    ..Default::default()
+                })
+            } else if is(FuseOpcode::Open) {
+                pod_as_bytes(&FuseOpenOut {
+                    fh: 1,
+                    open_flags: open_flags.get(),
+                    padding: 0,
+                })
+            } else if is(FuseOpcode::Read) {
+                let input: FuseReadIn = pod_from_bytes(body)?;
+                let (offset, asked) = (input.offset as usize, input.size as usize);
+                reads.borrow_mut().push((offset, asked));
+                alloc::vec![SERVED; asked.min(size.get().saturating_sub(offset))]
+            } else if is(FuseOpcode::Write) {
+                let input: FuseWriteIn = pod_from_bytes(body)?;
+                pod_as_bytes(&FuseWriteOut {
+                    size: input.size,
+                    padding: 0,
+                })
+            } else {
+                return None;
+            };
+            Some(fuse_reply(header.unique, 0, &reply))
+        };
+        let store = |offset: usize, len: usize| {
+            conn.complete_reply(&fuse_store(NODE, offset as u64, &alloc::vec![STORED; len]))
+                .map(|_| ())
+                .map_err(|_| "FUSE_NOTIFY_STORE refused")
+        };
+        let retrieved = |offset: usize, len: u32| {
+            fuse_retrieved(&conn, NODE, offset as u64, len).map(|data| {
+                if data.iter().all(|&byte| byte == STORED) {
+                    data.len()
+                } else {
+                    usize::MAX
+                }
+            })
+        };
+        // Read the whole file. `expected` is what the server is asked for, in
+        // pages, and `bytes` where the file has `SERVED` ones.
+        let read = |file: &dyn crate::FileOps,
+                    expected: &[(usize, usize)],
+                    bytes: &[(usize, usize)]|
+         -> Result<(), &'static str> {
+            reads.borrow_mut().clear();
+            let mut data = alloc::vec![0u8; SIZE];
+            let n = fuse_served(&conn, file.read(0, &mut data), &answer)?;
+            let asked = reads.borrow();
+            let whole = |&(at, len): &(usize, usize)| (at * PAGE, len * PAGE);
+            if !asked.iter().copied().eq(expected.iter().map(whole)) {
+                return Err("a read asked the server for other bytes than are missing");
+            }
+            let served = |at: usize| {
+                bytes
+                    .iter()
+                    .any(|&(from, len)| (from..from + len).contains(&at))
+            };
+            let right = (0..SIZE).all(|at| data[at] == if served(at) { SERVED } else { STORED });
+            if n != SIZE || !right {
+                return Err("a read did not put stored and served bytes together");
+            }
+            Ok(())
+        };
+        let root = fs.root();
+        let lookup = || fuse_served(&conn, root.lookup_async("file"), &answer);
+
+        let inval = |offset: usize, len: i64| {
+            conn.complete_reply(&fuse_inval_inode(NODE, offset as i64, len))
+                .map(|_| ())
+                .map_err(|_| "FUSE_NOTIFY_INVAL_INODE refused")
+        };
+        let whole = (0, SIZE);
+
+        let file = lookup()?;
+        read(&*file, &[(0, 3)], &[whole])?;
+        read(&*file, &[], &[whole])?;
+        inval(0, 0)?;
+        if retrieved(0, SIZE as u32)? != 0 {
+            return Err("an invalidated page is still there");
+        }
+        // The second page, then the first. The part of a page that is not
+        // there does not get there.
+        store(PAGE, PAGE)?;
+        store(10, 20)?;
+        if retrieved(PAGE + 5, 10)? != 10 || retrieved(PAGE, SIZE as u32)? != PAGE {
+            return Err("FUSE_NOTIFY_RETRIEVE did not find what was stored");
+        }
+        if retrieved(10, 20)? != 0 || retrieved(SIZE + 1, 10)? != 0 {
+            return Err("FUSE_NOTIFY_RETRIEVE found what was not stored");
+        }
+        read(&*file, &[(0, 1), (2, 1)], &[(0, PAGE), (2 * PAGE, 100)])?;
+        store(0, PAGE)?;
+        // The end of the file, where no page is whole.
+        store(2 * PAGE, 100)?;
+        read(&*file, &[], &[])?;
+
+        // The server says that some of it is out of date, or somebody writes.
+        inval(PAGE + 7, 1)?;
+        read(&*file, &[(1, 1)], &[(PAGE, PAGE)])?;
+        if fuse_served(&conn, file.write(3, b"new"), &answer)? != 3 {
+            return Err("a write failed");
+        }
+        reads.borrow_mut().clear();
+        let mut start = [0u8; 7];
+        let n = fuse_served(&conn, file.read(0, &mut start), &answer)?;
+        if n != 7 || start != *b"ZZZnewZ" || !reads.borrow().is_empty() {
+            return Err("a write did not go through the page cache");
+        }
+        inval(0, 1)?;
+        read(&*file, &[(0, 1)], &[(0, 2 * PAGE)])?;
+        // The file is as long as before, and then it is not.
+        let stat = || fuse_served(&conn, file.stat_async(), &answer).map(|_| ());
+        stat()?;
+        if retrieved(2 * PAGE, 100)? != 100 {
+            return Err("the same attributes emptied the page cache");
+        }
+        size.set(SIZE - 1);
+        stat()?;
+        size.set(SIZE);
+        stat()?;
+        read(&*file, &[(0, 3)], &[whole])?;
+
+        // An answer from before a change does not undo it, a later one counts.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut early = file.stat_async();
+        if early.as_mut().poll(&mut cx).is_ready() {
+            return Err("FUSE_GETATTR was done before its answer");
+        }
+        let request = conn.dequeue_request().ok_or("no FUSE_GETATTR")?;
+        let late = answer(&request).ok_or("FUSE_GETATTR not answered")?;
+        store(0, SIZE + PAGE)?;
+        if conn.complete_reply(&late).is_err() || early.as_mut().poll(&mut cx).is_pending() {
+            return Err("FUSE_GETATTR did not end");
+        }
+        drop(early);
+        if retrieved(0, PAGE as u32)? != PAGE || retrieved(3 * PAGE, 100)? != 100 {
+            return Err("an answer from before a store undid it");
+        }
+        stat()?;
+        if retrieved(0, PAGE as u32)? != 0 {
+            return Err("another size did not empty the page cache");
+        }
+
+        // An open that does not ask for FOPEN_KEEP_CACHE starts afresh, and one
+        // with FOPEN_DIRECT_IO does not look.
+        store(0, PAGE)?;
+        open_flags.set(0);
+        let second = lookup()?;
+        read(&*second, &[(0, 3)], &[whole])?;
+        store(0, PAGE)?;
+        open_flags.set(FOPEN_KEEP_CACHE | FOPEN_DIRECT_IO);
+        let third = lookup()?;
+        reads.borrow_mut().clear();
+        let mut data = alloc::vec![0u8; SIZE];
+        let n = fuse_served(&conn, third.read(0, &mut data), &answer)?;
+        if n != SIZE || data.iter().any(|&byte| byte != SERVED) || *reads.borrow() != [whole] {
+            return Err("FOPEN_DIRECT_IO did not go to the server");
+        }
+        read(&*file, &[], &[(PAGE, PAGE + 100)])?;
+
+        // The pages are the inode's: they stay while something refers to it.
+        drop((file, second));
+        if retrieved(0, PAGE as u32)? != PAGE {
+            return Err("the page cache did not outlast one of two opens");
+        }
+        drop(third);
+        let late = conn.complete_reply(&fuse_store(NODE, 0, &[STORED; 8]));
+        if late != Err(FsError::NotFound) {
+            return Err("a store for a node that was forgotten is not ENOENT");
+        }
+        let again = lookup()?;
+        if retrieved(0, PAGE as u32)? != 0 {
+            return Err("a forgotten node kept its pages");
+        }
+        drop(again);
+        Ok(())
+    }
+    match run() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_store_fills_the_page_cache);
+
+/// `fuse_change_attributes`: another size empties the page cache of a file, and
+/// with FUSE_AUTO_INVAL_DATA another time of change does. With
+/// FUSE_EXPLICIT_INVAL_DATA only the page with the end goes, and what is behind.
+/// Another file with the same node id has none of it.
+fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
+    use crate::fuse::*;
+    use crate::fuse_conn::{DevFuse, FuseConnection, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+    use core::task::{Context, Poll, Waker};
+
+    const NODE: u64 = 3;
+    const PAGE: usize = 4096;
+
+    /// Invalidates the node when its server is woken for a request.
+    struct Server {
+        conn: Arc<FuseConnection>,
+        said: IrqSafeSpinLock<Option<Result<usize, FsError>>>,
+    }
+    impl Wake for Server {
+        fn wake(self: Arc<Self>) {
+            let said = self.conn.complete_reply(&fuse_inval_inode(NODE, 0, 0));
+            *self.said.lock() = Some(said);
+        }
+    }
+
+    // What is left of the first page after another time, and another size.
+    fn run(flag: u32, after_time: usize, after_size: usize) -> Result<(), &'static str> {
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("no connection")?;
+        let fs = FuseFs::new("fuse-attr", Arc::clone(&conn));
+        let node = Cell::new(NODE);
+        let generation = Cell::new(1);
+        let size = Cell::new(2 * PAGE);
+        let mtime = Cell::new(1);
+        let answer = |request: &[u8]| -> Option<Vec<u8>> {
+            let header: FuseInHeader = pod_from_bytes(request)?;
+            let attr = FuseAttr {
+                ino: NODE,
+                size: size.get() as u64,
+                mtime: mtime.get(),
+                mode: S_IFREG | 0o644,
+                nlink: 1,
+                ..Default::default()
+            };
+            let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
+            let reply = if is(FuseOpcode::Init) {
+                pod_as_bytes(&FuseInitOut {
+                    major: FUSE_KERNEL_VERSION,
+                    minor: FUSE_KERNEL_MINOR_VERSION,
+                    max_readahead: 0,
+                    flags: flag,
+                    max_background: 0,
+                    congestion_threshold: 0,
+                    max_write: 4096,
+                    time_gran: 1,
+                    max_pages: 0,
+                    map_alignment: 0,
+                    flags2: 0,
+                    max_stack_depth: 0,
+                    request_timeout: 0,
+                    unused: [0; 11],
+                })
+            } else if is(FuseOpcode::Lookup) {
+                pod_as_bytes(&FuseEntryOut {
+                    nodeid: node.get(),
+                    generation: generation.get(),
+                    attr,
+                    ..Default::default()
+                })
+            } else if is(FuseOpcode::Getattr) {
+                pod_as_bytes(&FuseAttrOut {
+                    attr,
+                    ..Default::default()
+                })
+            } else {
+                return None;
+            };
+            Some(fuse_reply(header.unique, 0, &reply))
+        };
+        fuse_served(&conn, Box::pin(fs.init()), &answer)?;
+        let root = fs.root();
+        let lookup = || fuse_served(&conn, root.lookup_async("file"), &answer);
+        let file = lookup()?;
+        let stat = || fuse_served(&conn, file.stat_async(), &answer).map(|_| ());
+        let store = || {
+            conn.complete_reply(&fuse_store(NODE, 0, &[0x5a; 2 * PAGE]))
+                .map(|_| ())
+                .map_err(|_| "FUSE_NOTIFY_STORE refused")
+        };
+        let kept = |page: usize| {
+            fuse_retrieved(&conn, NODE, (page * PAGE) as u64, PAGE as u32).map(|data| data.len())
+        };
+
+        store()?;
+        mtime.set(2);
+        stat()?;
+        if kept(0)? != after_time {
+            return Err("another time of change did the wrong thing to the page cache");
+        }
+        store()?;
+        size.set(PAGE + 1);
+        stat()?;
+        if kept(0)? != after_size || kept(1)? != 0 {
+            return Err("another size did the wrong thing to the page cache");
+        }
+
+        // COLLAPSE_RANGE is not for the server to see.
+        let mut cx = Context::from_waker(Waker::noop());
+        let collapsed = file.fallocate(0x08, 0, PAGE as u64).as_mut().poll(&mut cx);
+        if collapsed != Poll::Ready(Err(FsError::Unsupported)) {
+            return Err("FALLOC_FL_COLLAPSE_RANGE was not refused");
+        }
+
+        // The id names another file now, and then none.
+        size.set(2 * PAGE);
+        stat()?;
+        store()?;
+        generation.set(2);
+        let other = lookup()?;
+        if kept(0)? != 0 {
+            return Err("a file has the pages of an earlier one with its node id");
+        }
+        node.set(0);
+        if lookup().is_ok() {
+            return Err("a lookup answered with no node found a file");
+        }
+
+        // The inode is gone by the time that the server hears of it.
+        drop(file);
+        while conn.dequeue_request().is_some() {}
+        let server = Arc::new(Server {
+            conn: Arc::clone(&conn),
+            said: IrqSafeSpinLock::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&server));
+        let armed = dev.arm_readiness(1, crate::POLL_IN, &waker);
+        drop(other);
+        dev.disarm_readiness(1);
+        if armed != Some(Poll::Pending) || *server.said.lock() != Some(Err(FsError::NotFound)) {
+            return Err("the server was told to forget an inode that is still there");
+        }
+        Ok(())
+    }
+    for (flag, after_time, after_size) in [
+        (0, PAGE, 0),
+        (FuseInitFlag::AutoInvalData as u32, 0, 0),
+        (FuseInitFlag::ExplicitInvalData as u32, PAGE, PAGE),
+    ] {
+        if let Err(why) = run(flag, after_time, after_size) {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_attributes_and_the_page_cache);
+
+/// A connection keeps a bounded amount of the answers that its server does not
+/// read. Its /dev/fuse is EPERM before the mount, and ENODEV once the
+/// connection is gone.
 fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
     use crate::fuse::*;
     use crate::fuse_conn::{DevFuse, FuseConnection, FuseFs};
-    use crate::FsError;
+    use crate::{FsError, POLL_ERR, POLL_IN, POLL_OUT};
 
-    let store = |nodeid: u64, data: &[u8]| {
-        let mut body = pod_as_bytes(&FuseNotifyStoreOut {
-            nodeid,
-            offset: 0,
-            size: data.len() as u32,
-            padding: 0,
-        });
-        body.extend_from_slice(data);
-        fuse_reply(0, FUSE_NOTIFY_STORE, &body)
-    };
-    let retrieve = |nodeid: u64| {
-        let body = pod_as_bytes(&FuseNotifyRetrieveOut {
-            notify_unique: 1,
-            nodeid,
-            offset: 0,
-            size: 4096,
-            padding: 0,
-        });
-        fuse_reply(0, FUSE_NOTIFY_RETRIEVE, &body)
-    };
-    let fixed = core::mem::size_of::<FuseInHeader>() + core::mem::size_of::<FuseNotifyRetrieveIn>();
-
-    let conn = FuseConnection::new();
-    // The data of the first of 1000 pages is gone, that of the last is not.
-    let page = [0x5au8; 4096];
-    for nodeid in 1..=1000 {
-        if conn.complete_reply(&store(nodeid, &page)).is_err() {
-            return TestResult::Fail("FUSE_NOTIFY_STORE refused");
-        }
-    }
-    for (nodeid, kept) in [(1, 0), (1000, page.len())] {
-        if conn.complete_reply(&retrieve(nodeid)).is_err() {
-            return TestResult::Fail("FUSE_NOTIFY_RETRIEVE refused");
-        }
-        let Some(reply) = conn.dequeue_request() else {
-            return TestResult::Fail("FUSE_NOTIFY_RETRIEVE not answered");
-        };
-        if reply.len() != fixed + kept || reply[fixed..] != page[..kept] {
-            return TestResult::Fail("wrong data from FUSE_NOTIFY_RETRIEVE");
-        }
-    }
-
-    // Data too large to keep is not kept, and neither is what it replaced.
-    let large = alloc::vec![0xa5u8; 32 * 4096];
-    if conn.complete_reply(&store(999, &large)).is_err()
-        || conn.complete_reply(&retrieve(999)).is_err()
-        || conn
-            .dequeue_request()
-            .is_none_or(|reply| reply.len() != fixed)
+    let page = alloc::vec![0x5au8; 4096];
+    let store = fuse_store(FUSE_ROOT_ID, 0, &page);
+    let retrieve = fuse_retrieve(FUSE_ROOT_ID, 0, 4096);
+    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&conn));
+    if conn.complete_reply(&store).is_err()
+        || fuse_retrieved(&conn, FUSE_ROOT_ID, 0, 4096).as_deref() != Ok(&page[..])
     {
-        return TestResult::Fail("a store left older data in its place");
+        return TestResult::Fail("wrong data from FUSE_NOTIFY_RETRIEVE");
     }
 
     // Unread answers: refused at some point, and taken again after a read.
     let mut queued = 0;
     let refused = loop {
-        match conn.complete_reply(&retrieve(1000)) {
+        match conn.complete_reply(&retrieve) {
             Ok(_) if queued < 1000 => queued += 1,
             Ok(_) => return TestResult::Fail("unread answers have no limit"),
             Err(error) => break error,
@@ -4479,29 +5085,46 @@ fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
         return TestResult::Fail("an answer past the limit was not ENOMEM");
     }
     while conn.dequeue_request().is_some() {}
-    if conn.complete_reply(&retrieve(1000)).is_err() {
+    if conn.complete_reply(&retrieve).is_err() {
         return TestResult::Fail("the limit counts answers that were read");
     }
     conn.disconnect();
-    if conn.complete_reply(&retrieve(1000)) != Err(FsError::NoDevice)
-        || conn.complete_reply(&store(1, &page)).is_err()
-        || conn.has_request()
-    {
+    if conn.complete_reply(&retrieve) != Err(FsError::NoDevice) || conn.has_request() {
         return TestResult::Fail("a dead connection queued an answer");
     }
+    drop(fs);
 
     let dev = DevFuse::open_new();
-    let message = store(1, &page);
-    let write = || narf_scheduler::block_on_spin(dev.write(0, &message));
-    if write() != Err(FsError::OperationNotPermitted) {
-        return TestResult::Fail("a write to /dev/fuse before the mount was not EPERM");
+    let write = || narf_scheduler::block_on_spin(dev.write(0, &store));
+    let read = || {
+        let mut buf = alloc::vec![0u8; 8192];
+        narf_scheduler::block_on_spin(dev.read(0, &mut buf))
+    };
+    if write() != Err(FsError::OperationNotPermitted)
+        || read() != Err(FsError::OperationNotPermitted)
+        || dev.poll_readiness() != POLL_ERR
+    {
+        return TestResult::Fail("/dev/fuse before the mount was not EPERM");
     }
     let Some(mounted) = DevFuse::connection_of(&dev) else {
         return TestResult::Fail("/dev/fuse has no connection");
     };
-    let fs = FuseFs::new("fuse-notify", mounted);
-    if write() != Ok(message.len()) {
-        return TestResult::Fail("a write to a mounted /dev/fuse failed");
+    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&mounted));
+    if write() != Ok(store.len())
+        || read() != Err(FsError::WouldBlock)
+        || dev.poll_readiness() != POLL_OUT
+    {
+        return TestResult::Fail("a mounted /dev/fuse did not take a message");
+    }
+    if mounted.complete_reply(&retrieve).is_err()
+        || dev.poll_readiness() != POLL_IN | POLL_OUT
+        || !read().is_ok_and(|n| n > page.len())
+    {
+        return TestResult::Fail("a mounted /dev/fuse did not hand out an answer");
+    }
+    mounted.disconnect();
+    if read() != Err(FsError::NoDevice) || dev.poll_readiness() != POLL_ERR {
+        return TestResult::Fail("/dev/fuse of a dead connection was not ENODEV");
     }
     drop(fs);
     TestResult::Pass
@@ -4552,7 +5175,7 @@ fn smoke_fs_fuse_batches_forgets() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_batches_forgets);
 
 /// Encode a `fuse_out_header` + `body` reply for `unique`.
-fn fuse_reply(unique: u64, error: i32, body: &[u8]) -> alloc::vec::Vec<u8> {
+pub(crate) fn fuse_reply(unique: u64, error: i32, body: &[u8]) -> alloc::vec::Vec<u8> {
     use crate::fuse::*;
     let total = core::mem::size_of::<FuseOutHeader>() + body.len();
     let hdr = FuseOutHeader {
@@ -4610,6 +5233,16 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         ..Default::default()
     };
 
+    // Nodes 1 and 3 are the directories, and 5 is a symlink.
+    let node_attr = |nodeid: u64| match nodeid {
+        FUSE_ROOT_ID | 3 => dir_attr,
+        5 => FuseAttr {
+            mode: S_IFLNK | 0o777,
+            ..file_attr
+        },
+        _ => file_attr,
+    };
+
     match opcode {
         // FUSE_INIT (26): echo version + a plausible negotiated reply.
         26 => {
@@ -4618,7 +5251,8 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
                 major: FUSE_KERNEL_VERSION,
                 minor: FUSE_KERNEL_MINOR_VERSION,
                 max_readahead: 0,
-                flags: init.flags,
+                // Its writes are counted when they are made.
+                flags: init.flags & !(FuseInitFlag::WritebackCache as u32),
                 max_background: 0,
                 congestion_threshold: 0,
                 max_write: 256 * 1024,
@@ -4664,12 +5298,11 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         }
         // FUSE_GETATTR (3).
         3 => {
-            let attr = if hdr.nodeid == 2 { file_attr } else { dir_attr };
             let out = FuseAttrOut {
                 attr_valid: 0,
                 attr_valid_nsec: 0,
                 dummy: 0,
-                attr,
+                attr: node_attr(hdr.nodeid),
             };
             Some(fuse_reply(unique, 0, &pod_as_bytes(&out)))
         }
@@ -4685,7 +5318,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
             }
             let backing = hdr.nodeid.saturating_sub(FUSE_BACKED_NODE);
             let out = FuseOpenOut {
-                fh: 0x42,
+                fh: if hdr.nodeid == 4 { 0x44 } else { 0x42 },
                 open_flags: if backing != 0 { FOPEN_PASSTHROUGH } else { 0 },
                 padding: backing as u32,
             };
@@ -4989,7 +5622,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         // FUSE_SETATTR (4): return refreshed attributes.
         4 => {
             let input: FuseSetattrIn = pod_from_bytes(body)?;
-            let mut attr = file_attr;
+            let mut attr = node_attr(hdr.nodeid);
             if input.valid & FATTR_SIZE != 0 {
                 attr.size = input.size;
             }
@@ -5006,8 +5639,8 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         35 | 51 => {
             if opcode == 51 {
                 let input: FuseCreateIn = pod_from_bytes(body)?;
-                if hdr.nodeid != FUSE_ROOT_ID || input.flags != 2 || input.mode != (S_IFREG | 0o600)
-                {
+                let read_write = input.flags & 3 == 2;
+                if hdr.nodeid != FUSE_ROOT_ID || !read_write || input.mode != (S_IFREG | 0o600) {
                     return Some(fuse_reply(unique, -22, &[]));
                 }
             }
@@ -5032,9 +5665,15 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
             if opcode == 8 {
                 // The node is of the type that was asked for.
                 attr.mode = pod_from_bytes::<FuseMknodIn>(body)?.mode;
+            } else if opcode == 6 {
+                attr.mode = S_IFLNK | 0o777;
             }
             let entry = FuseEntryOut {
-                nodeid: if is_dir { 3 } else { 4 },
+                nodeid: match opcode {
+                    9 => 3,
+                    6 => 5,
+                    _ => 4,
+                },
                 generation: 1,
                 attr,
                 ..Default::default()
@@ -5981,7 +6620,15 @@ fn smoke_fs_fuse_create_sends_the_mode() -> TestResult {
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(conn, &OUTCOME, answer);
     narf_scheduler::spawn(async move {
-        let made = fs.root().create_with_attrs("new", 0o600, 1000, 1000).await;
+        let root = fs.root();
+        let what = crate::ServedCreate::Open {
+            name: "new",
+            flags: 0o302,
+        };
+        let made = match root.create_served(what, 0o600) {
+            Some(made) => made.await,
+            None => Err(crate::FsError::Unsupported),
+        };
         let right = matches!(
             made,
             Ok(file) if file.owners() == (77, 78) && file.stat().mode.perms == 0o600
@@ -6047,7 +6694,12 @@ fn smoke_fs_fuse_server_without_create_gets_mknod() -> TestResult {
     narf_scheduler::spawn(async move {
         let mut right = true;
         for name in ["first", "second"] {
-            let made = fs.root().create_with_attrs(name, 0o4640, 0, 0).await;
+            let root = fs.root();
+            let what = crate::ServedCreate::Open { name, flags: 0o302 };
+            let made = match root.create_served(what, 0o4640) {
+                Some(made) => made.await,
+                None => Err(crate::FsError::Unsupported),
+            };
             right &= matches!(made, Ok(file) if file.stat().mode.perms == 0o4640);
         }
         OUTCOME.store(if right { 1 } else { 2 }, Ordering::Relaxed);
@@ -6085,14 +6737,14 @@ fn smoke_fs_fuse_short_read_preserves_request() -> TestResult {
         while !daemon_conn.has_request() {
             narf_scheduler::yield_now().await;
         }
-        let mut short = [0u8; 1];
+        let mut short = alloc::vec![0u8; crate::fuse::FUSE_MIN_READ_BUFFER - 1];
         if daemon_dev.read(0, &mut short).await != Err(FsError::InvalidData)
             || !daemon_conn.has_request()
         {
             OUTCOME.store(2, Ordering::Relaxed);
             return;
         }
-        let mut full = [0u8; 512];
+        let mut full = alloc::vec![0u8; crate::fuse::FUSE_MIN_READ_BUFFER];
         let n = match daemon_dev.read(0, &mut full).await {
             Ok(n) => n,
             Err(_) => {
@@ -6126,6 +6778,198 @@ fn smoke_fs_fuse_short_read_preserves_request() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_short_read_preserves_request);
+
+/// `fuse_dev_do_read`: a request that does not fit the server's buffer fails for
+/// its caller, and so does one that could not be copied there. The server gets
+/// the next one.
+fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
+    use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode, FUSE_MIN_READ_BUFFER};
+    use crate::fuse_conn::{DevFuse, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    let dev = DevFuse::open_new();
+    let Some(conn) = DevFuse::connection_of(&dev) else {
+        return TestResult::Fail("/dev/fuse has no connection");
+    };
+    let Some(device) = dev.message_ops() else {
+        return TestResult::Fail("/dev/fuse does not pass whole messages");
+    };
+    let fs = FuseFs::new("fuse-undeliverable", Arc::clone(&conn));
+    let root = fs.root();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let value = alloc::vec![1u8; 64 * 1024];
+    let mut long = root.set_xattr("user.narf", &value, 0);
+    let mut next = Box::pin(conn.request_syncfs());
+    if long.as_mut().poll(&mut cx).is_ready() || next.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a request was done before its answer");
+    }
+    let mut opcode = 0;
+    let read = device.read_message(FUSE_MIN_READ_BUFFER, &mut |message| {
+        opcode = pod_from_bytes::<FuseInHeader>(message).map_or(0, |header| header.opcode);
+        Err(FsError::BadAddress)
+    });
+    if read != Err(FsError::BadAddress) || opcode != FuseOpcode::Syncfs as u32 {
+        return TestResult::Fail("a request that is too long kept the one behind it");
+    }
+    if long.as_mut().poll(&mut cx) != Poll::Ready(Err(FsError::ArgumentListTooLong)) {
+        return TestResult::Fail("an attribute value too long for the server was not E2BIG");
+    }
+    if next.as_mut().poll(&mut cx) != Poll::Ready(Err(FsError::Io(narf_block::BlockError::IOError)))
+    {
+        return TestResult::Fail("a request that could not be copied was not EIO");
+    }
+    let empty = device.read_message(FUSE_MIN_READ_BUFFER, &mut |_| Ok(()));
+    if empty != Err(FsError::WouldBlock) {
+        return TestResult::Fail("a request that ended is still queued");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_undeliverable_requests_end);
+
+/// `fuse_copy_out_args`: an answer is as long as the request asked for. Any
+/// other is EINVAL to the server and EIO to the caller, and so ends one that
+/// could not be copied from the server.
+fn smoke_fs_fuse_answers_are_as_long_as_asked() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseGetxattrIn, FuseGetxattrOut, FuseInHeader, FuseOutHeader,
+    };
+    use crate::fuse_conn::{DevFuse, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use core::task::{Context, Poll, Waker};
+    const EIO: Result<alloc::vec::Vec<u8>, FsError> =
+        Err(FsError::Io(narf_block::BlockError::IOError));
+
+    let dev = DevFuse::open_new();
+    let Some(conn) = DevFuse::connection_of(&dev) else {
+        return TestResult::Fail("/dev/fuse has no connection");
+    };
+    let Some(device) = dev.message_ops() else {
+        return TestResult::Fail("/dev/fuse does not pass whole messages");
+    };
+    let fs = FuseFs::new("fuse-answers", Arc::clone(&conn));
+    let root = fs.root();
+    let mut cx = Context::from_waker(Waker::noop());
+    let next = || {
+        let request = conn.dequeue_request()?;
+        let header: FuseInHeader = pod_from_bytes(&request)?;
+        let body = &request[core::mem::size_of::<FuseInHeader>()..];
+        Some((header.unique, pod_from_bytes::<FuseGetxattrIn>(body)?.size))
+    };
+
+    let size = pod_as_bytes(&FuseGetxattrOut {
+        size: 3,
+        padding: 0,
+    });
+    // An answer to the question for the size and one with the value, what the
+    // server is told about the second, and what the caller gets.
+    let cases: [(&[u8], Result<(), FsError>, _); 3] = [
+        (b"bar", Ok(()), Ok(b"bar".to_vec())),
+        (b"ba", Ok(()), Ok(b"ba".to_vec())),
+        (b"barn", Err(FsError::InvalidData), EIO),
+    ];
+    for (value, told, got) in cases {
+        let mut get = root.get_xattr("user.narf");
+        let mut pending = get.as_mut().poll(&mut cx).is_pending();
+        let Some((unique, 0)) = next() else {
+            return TestResult::Fail("the size of an attribute was not asked for");
+        };
+        pending &= conn.complete_reply(&fuse_reply(unique, 0, &size)).is_ok()
+            && get.as_mut().poll(&mut cx).is_pending();
+        let Some((unique, 3)) = next() else {
+            return TestResult::Fail("the value of an attribute was not asked for");
+        };
+        let said = conn.complete_reply(&fuse_reply(unique, 0, value));
+        if !pending || said.map(|_| ()) != told || get.as_mut().poll(&mut cx) != Poll::Ready(got) {
+            return TestResult::Fail("the length of an answer was not judged by its request");
+        }
+    }
+
+    // A structure has one length.
+    let mut get = root.get_xattr("user.narf");
+    let _ = get.as_mut().poll(&mut cx);
+    let Some((unique, 0)) = next() else {
+        return TestResult::Fail("no request for a structure");
+    };
+    if conn.complete_reply(&fuse_reply(unique, 0, &size[..4])) != Err(FsError::InvalidData)
+        || get.as_mut().poll(&mut cx) != Poll::Ready(EIO)
+    {
+        return TestResult::Fail("half a structure was taken for an answer");
+    }
+
+    // The body is copied once the header is known to answer something.
+    let fetched = core::cell::Cell::new(0);
+    let write = |unique: u64, len: usize| {
+        let header = pod_as_bytes(&FuseOutHeader {
+            len: len as u32,
+            error: 0,
+            unique,
+        });
+        fetched.set(0);
+        device.write_message(len, &mut |at, part| {
+            fetched.set(fetched.get() + 1);
+            match header.get(at..at + part.len()) {
+                Some(bytes) => {
+                    part.copy_from_slice(bytes);
+                    Ok(())
+                }
+                None => Err(FsError::BadAddress),
+            }
+        })
+    };
+    let mut get = root.get_xattr("user.narf");
+    let _ = get.as_mut().poll(&mut cx);
+    let Some((unique, 0)) = next() else {
+        return TestResult::Fail("no request for an answer that faults");
+    };
+    if write(0x1000, 1 << 30) != Err(FsError::NotFound) {
+        return TestResult::Fail("a long answer to no request must be ENOENT");
+    }
+    if write(unique, 24) != Err(FsError::BadAddress)
+        || get.as_mut().poll(&mut cx) != Poll::Ready(EIO)
+        || write(unique, 24) != Err(FsError::NotFound)
+    {
+        return TestResult::Fail("an answer that could not be copied did not end its request");
+    }
+    if fetched.get() != 1 {
+        return TestResult::Fail("more than the header of an answer to no request was copied");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_answers_are_as_long_as_asked);
+
+/// One read takes 4096 forgets at most, however long its buffer is.
+fn smoke_fs_fuse_one_read_takes_a_bounded_batch() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseBatchForgetIn, FuseForgetIn, FuseInHeader, FuseOpcode,
+    };
+    use crate::fuse_conn::FuseConnection;
+
+    let conn = FuseConnection::new();
+    let forget = pod_as_bytes(&FuseForgetIn { nlookup: 1 });
+    for nodeid in 0..5000 {
+        conn.submit_noreply(FuseOpcode::Forget, nodeid + 2, &forget);
+    }
+    for expected in [4096, 904] {
+        let request = conn.dequeue_request().unwrap_or_default();
+        let batch = request
+            .get(core::mem::size_of::<FuseInHeader>()..)
+            .and_then(pod_from_bytes::<FuseBatchForgetIn>);
+        if batch.map(|batch| batch.count) != Some(expected) {
+            return TestResult::Fail("a read took more or fewer forgets than one batch");
+        }
+    }
+    if conn.has_request() {
+        return TestResult::Fail("a forget was left over");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_one_read_takes_a_bounded_batch);
 
 /// Cancelling an operation already read by the daemon emits FUSE_INTERRUPT
 /// naming the original request unique ID.
@@ -6435,7 +7279,10 @@ fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_dev_clone_endpoint);
 
 /// `file` as the server's descriptor for it, open for writing or not.
-fn opened(file: alloc::sync::Arc<dyn crate::FileOps>, writable: bool) -> crate::OpenedFile {
+pub(crate) fn opened(
+    file: alloc::sync::Arc<dyn crate::FileOps>,
+    writable: bool,
+) -> crate::OpenedFile {
     crate::OpenedFile {
         file,
         writable,
@@ -6873,7 +7720,13 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
     static IN_USER_NS: AtomicU8 = AtomicU8::new(1);
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
 
-    static CALLER: FuseCallerProvider = FuseCallerProvider { ids, in_user_ns };
+    static CALLER: FuseCallerProvider = FuseCallerProvider {
+        ids,
+        in_user_ns,
+        keeps_suidgid: || true,
+        lock_owner: || 0,
+        in_group: |_| false,
+    };
 
     fn ids() -> FuseCaller {
         let uid = UID.load(Ordering::Relaxed);
@@ -7155,6 +8008,14 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
         3 => return TestResult::Fail("a change of the root's owner or mode was not the server's"),
         _ => return TestResult::Fail("default_permissions does not go by the server's attributes"),
     }
+    // The server says that they changed.
+    let inval = fuse_inval_inode(crate::fuse::FUSE_ROOT_ID, -1, 0);
+    if root.mode_check() != ModeCheck::Cached
+        || conn.complete_reply(&inval).is_err()
+        || root.mode_check() != ModeCheck::Refresh
+    {
+        return TestResult::Fail("invalidated attributes are still gone by");
+    }
     // Without a server there is nothing to go by.
     conn.disconnect();
     match crate::procfs::poll_once(root.refresh_mode()) {
@@ -7315,7 +8176,10 @@ kernel_test_in!("filesystem", smoke_fs_fuse_sysfs_connection_controls);
 fn unmount_for_test_fuse(path: &str) -> Result<(), crate::FsError> {
     use narf_capabilities::Cap;
     let handle: Cap<crate::MountPoint, narf_capabilities::Write> =
-        Cap::<crate::MountPoint, narf_capabilities::Write>::bootstrap();
+        Cap::<crate::MountPoint, narf_capabilities::Write>::bootstrap_with(
+            &crate::creator::creator(),
+        )
+        .expect("creator-gated mint (#1538)");
     crate::registry().unmount(&handle, path)
 }
 
@@ -8499,11 +9363,28 @@ fn open_dev_node_for_test(name: &str) -> Option<alloc::sync::Arc<dyn crate::File
         .flatten()
 }
 
+/// No VT has a text for as long as the value is there.
+struct NoTextConsole(Option<&'static narf_console::VtTextOps>);
+
+impl NoTextConsole {
+    fn new() -> Self {
+        Self(narf_console::__test_swap_vt_text_ops(None))
+    }
+}
+
+impl Drop for NoTextConsole {
+    fn drop(&mut self) {
+        let _ = narf_console::__test_swap_vt_text_ops(self.0);
+    }
+}
+
 // /dev/tty1 exists and is VT 1's tty — getty@tty1 opens it. Also exercises TIOCGWINSZ + the
 // TIOCSWINSZ→TIOCGWINSZ round-trip glibc's `TIOCGWINSZ`/`resize` use.
 fn smoke_devfs_tty1_is_console_and_winsize_roundtrip() -> TestResult {
     use crate::devfs_pty::{TIOCGWINSZ, TIOCSWINSZ};
     crate::console_tty::__test_reset_cooked();
+    // Without a text console any size will do.
+    let _console = NoTextConsole::new();
     let tty1 = match open_dev_tty1_for_test() {
         Some(t) => t,
         None => return TestResult::Fail("resolve /dev/tty1 failed"),
@@ -8589,6 +9470,7 @@ fn smoke_console_resize_raises_sigwinch_once() -> TestResult {
     }
 
     crate::console_tty::__test_reset_cooked();
+    let _console = NoTextConsole::new();
     CALLS.store(0, Ordering::Release);
     LAST.store(0, Ordering::Release);
     install_pty_signal_hook(hook);
@@ -9100,7 +9982,8 @@ fn smoke_root_mount_boot_only_skips_unidentified_disks() -> TestResult {
         Arc::new(Zeros),
         Some(esp_meta),
     );
-    let auth: Cap<MountPoint, Grant> = Cap::bootstrap();
+    let auth: Cap<MountPoint, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let selector = RootSelector::ByName(alloc::string::String::from("dp-fs-disk0p1"));
 
     let result = (|| {

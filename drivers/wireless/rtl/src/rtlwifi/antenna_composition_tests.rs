@@ -56,7 +56,7 @@ fn program(h: &Harness) -> Result<antenna::Program, &'static str> {
     })
 }
 fn qualify(h: &Harness) -> Result<Cap<FirmwareBlob, Read>, &'static str> {
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let p = program(h)?;
     let bytes = antenna::artifact(&p).map_err(|_| "NEAN fixture full program")?;
     *h.device.environment_for_test().antenna.lock() = Some((p.channel, bytes, cap));
@@ -161,7 +161,8 @@ fn smoke_rtl8188ee_antenna_signed_factory_full_program_mux_thermal_holes_fail_cl
         super::protection_tests::qualify(&h)?;
         super::tracking_tests::qualify(&h)?;
         let p = program(&h)?;
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let bytes = antenna::artifact(&p).map_err(|_| "NEAN asset")?;
         let parse = |b: &[u8], signer| antenna::Grant::parse(p.clone(), b, signer, cap);
         let q = parse(&bytes, Some([7; 32])).map_err(|_| "NEAN exact signed parse")?;

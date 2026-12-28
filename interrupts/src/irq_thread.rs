@@ -11,8 +11,8 @@
 //!
 //! A driver's bottom half — the task that loops on
 //! [`crate::wait::wait_for_irq`] — is spawned with [`spawn_irq_thread`]
-//! instead of a plain `narf_scheduler::spawn`, which would pin it to the
-//! boot CPU. The task starts on the vector's effective CPU and, as Linux's
+//! instead of a plain `narf_scheduler::spawn`, which would leave it on any
+//! CPU. The task starts on the vector's effective CPU and, as Linux's
 //! `irq_thread` does through `irq_thread_check_affinity` each time it
 //! wakes, re-pins itself whenever the vector's placement changes
 //! ([`crate::affinity::thread_affinity_generation`]: a `/proc/irq` write,
@@ -24,7 +24,6 @@
 //! The task may run on any CPU: everything it touches must be SMP-safe
 //! (lock-protected driver state, no per-CPU assumptions).
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
@@ -33,8 +32,54 @@ use core::task::{Context, Poll};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::{Affinity, CpuId, CpuSet, TaskId, TaskSpec, WorkKind};
 
+/// Live irq threads the registry tracks. Fixed storage, never a
+/// heap buffer: `spawn_irq_thread_in_domain` is called from driver
+/// probe / domain work, and a registry buffer grown in that domain
+/// would sit in its keyed slab for the FRAME hotplug path
+/// ([`follow_vectors`]) to fault on (the shared-allocation sweep).
+/// Past the cap a thread still runs; only the affinity-follow
+/// registry misses it, and its own per-poll check still re-pins it.
+pub const MAX_IRQ_THREADS: usize = 512;
+
+struct ThreadTable {
+    entries: [Option<(u8, TaskId)>; MAX_IRQ_THREADS],
+    len: usize,
+}
+
+impl ThreadTable {
+    const fn new() -> Self {
+        Self {
+            entries: [None; MAX_IRQ_THREADS],
+            len: 0,
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = (u8, TaskId)> + '_ {
+        self.entries[..self.len].iter().filter_map(|e| *e)
+    }
+    fn push(&mut self, entry: (u8, TaskId)) {
+        if self.len < MAX_IRQ_THREADS {
+            self.entries[self.len] = Some(entry);
+            self.len += 1;
+        }
+    }
+    fn retain(&mut self, mut keep: impl FnMut(u8, TaskId) -> bool) {
+        let mut write = 0;
+        for read in 0..self.len {
+            let entry = self.entries[read].expect("threads below len are present");
+            if keep(entry.0, entry.1) {
+                self.entries[write] = Some(entry);
+                write += 1;
+            }
+        }
+        for slot in &mut self.entries[write..self.len] {
+            *slot = None;
+        }
+        self.len = write;
+    }
+}
+
 /// Live irq threads: (vector, task).
-static THREADS: IrqSafeSpinLock<Vec<(u8, TaskId)>> = IrqSafeSpinLock::new(Vec::new());
+static THREADS: IrqSafeSpinLock<ThreadTable> = IrqSafeSpinLock::new(ThreadTable::new());
 
 /// The CPU an irq thread of `vector` belongs on: its effective CPU, the
 /// boot CPU while it has none (not started yet, or a managed vector shut
@@ -52,21 +97,31 @@ struct IrqThread<F> {
     /// The thread-affinity generation last applied (`IRQTF_AFFINITY`
     /// clear); `None` before the first poll.
     seen: Option<u32>,
-    inner: Pin<Box<F>>,
+    /// Arena-backed: the bottom half is spawned from driver
+    /// probe and polled by the FRAME executor; its future
+    /// storage must not key to the spawning domain. (Captures
+    /// inside `f` remain the caller's.)
+    inner: Pin<narf_lib::tcb_arena::TcbBox<F>>,
 }
 
 impl<F: Future<Output = ()>> Future for IrqThread<F> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let vector = self.vector;
-        let id = *self.id.get_or_insert_with(narf_scheduler::current_task_id);
+        // SAFETY: no field is moved out of the pinned
+        // `IrqThread`; the future lives in its arena box for
+        // its whole life, so projecting the pin to the fields
+        // (structural pinning of `inner` only) is sound. The
+        // scalar fields are `Unpin` bookkeeping.
+        let this = unsafe { self.as_mut().get_unchecked_mut() };
+        let vector = this.vector;
+        let id = *this.id.get_or_insert_with(narf_scheduler::current_task_id);
         let generation = crate::affinity::thread_affinity_generation(vector);
-        if self.seen != Some(generation) {
-            self.seen = Some(generation);
+        if this.seen != Some(generation) {
+            this.seen = Some(generation);
             irq_thread_check_affinity(vector, id);
         }
-        self.inner.as_mut().poll(cx)
+        this.inner.as_mut().poll(cx)
     }
 }
 
@@ -76,7 +131,7 @@ impl<F> Drop for IrqThread<F> {
             return;
         };
         let vector = self.vector;
-        THREADS.lock().retain(|&(v, id)| !(v == vector && id == me));
+        THREADS.lock().retain(|v, id| !(v == vector && id == me));
     }
 }
 
@@ -103,6 +158,19 @@ pub fn spawn_irq_thread<F>(vector: u8, f: F) -> TaskId
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    spawn_irq_thread_in_domain(vector, f, narf_lib::id::DomainId::FRAME)
+}
+
+/// [`spawn_irq_thread`] for a bottom half that declares a domain
+/// (#4011 S4): the driver's loop runs each poll inside `domain`
+/// (per poll, never across an await), while the affinity check
+/// stays outside the scope. `FRAME` runs exactly as
+/// [`spawn_irq_thread`].
+#[track_caller]
+pub fn spawn_irq_thread_in_domain<F>(vector: u8, f: F, domain: narf_lib::id::DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let cpu = irq_thread_cpu(vector).map_or(CpuId::BOOT, |c| CpuId(c as u32));
     let mut spec = TaskSpec::kernel_any().with_work_kind(WorkKind::KernelThread);
     spec.affinity = Affinity::pinned(cpu);
@@ -111,7 +179,13 @@ where
             vector,
             id: None,
             seen: None,
-            inner: Box::pin(f),
+            // SAFETY: the future is never moved out of its arena
+            // box; `Pin` is only ever projected to `Pin<&mut F>`.
+            inner: unsafe {
+                Pin::new_unchecked(narf_lib::tcb_arena::TcbBox::new(
+                    narf_scheduler::domain_scope::DomainTask::new(f, domain),
+                ))
+            },
         },
         spec,
     );
@@ -124,8 +198,8 @@ pub fn irq_threads(vector: u8) -> Vec<TaskId> {
     THREADS
         .lock()
         .iter()
-        .filter(|&&(v, _)| v == vector)
-        .map(|&(_, id)| id)
+        .filter(|&(v, _)| v == vector)
+        .map(|(_, id)| id)
         .collect()
 }
 
@@ -138,12 +212,11 @@ pub fn follow_vectors(vectors: &[u8]) {
         .lock()
         .iter()
         .filter(|(v, _)| vectors.contains(v))
-        .copied()
         .collect();
     for (vector, id) in threads {
         // A task that ended before it was registered left its entry.
         if !irq_thread_check_affinity(vector, id) {
-            THREADS.lock().retain(|&(v, t)| !(v == vector && t == id));
+            THREADS.lock().retain(|v, t| !(v == vector && t == id));
         }
     }
 }

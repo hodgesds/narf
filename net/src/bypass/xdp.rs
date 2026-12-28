@@ -246,7 +246,7 @@ impl XdpSocket {
         let (tx_prod, tx_cons) = channel::<u64, XDP_RING_N>();
         let (comp_prod, comp_cons) = channel::<u64, XDP_RING_N>();
         let alloc_ring_page = || {
-            let mut page = narf_io::alloc_coherent(4096, DomainId::USERSPACE_K).ok()?;
+            let mut page = narf_io::alloc_staging(4096, DomainId::USERSPACE_K).ok()?;
             page.as_mut_slice().fill(0);
             Some(page)
         };
@@ -283,10 +283,14 @@ impl XdpSocket {
             rx_cons,
             tx_prod,
             comp_cons,
-            fill_cap: Cap::<FillRing, Invoke>::bootstrap(),
-            rx_cap: Cap::<RxRing, Invoke>::bootstrap(),
-            tx_cap: Cap::<TxRing, Invoke>::bootstrap(),
-            comp_cap: Cap::<CompletionRing, Invoke>::bootstrap(),
+            fill_cap: Cap::<FillRing, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            rx_cap: Cap::<RxRing, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            tx_cap: Cap::<TxRing, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+            comp_cap: Cap::<CompletionRing, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
     }
 
@@ -393,7 +397,7 @@ impl XdpSocket {
             XDP_UMEM_PGOFF_COMPLETION_RING => self.comp_page.as_ref()?,
             _ => return None,
         };
-        Some(buf.dma_addr().raw())
+        Some(buf.phys_addr().raw())
     }
 
     /// Snapshot `struct xdp_statistics` counters.

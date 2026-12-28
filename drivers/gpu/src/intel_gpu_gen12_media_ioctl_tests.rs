@@ -33,7 +33,10 @@ fn submit(
     mailbox: &Mailbox,
     gt: &mut GuCGt<Window, Arena>,
     (queue, now): (u32, u64),
-) -> (Arc<UserContext>, Arc<CompletionFence>) {
+) -> (
+    narf_lib::tcb_arena::TcbArc<UserContext>,
+    narf_lib::tcb_arena::TcbArc<CompletionFence>,
+) {
     exec_wire(user, queue, true, &[sync(2, 0x2345_0000_0090, now, true)]);
     let mut call = core::pin::pin!(file.dispatch_user(info, xe::EXEC, 64, user));
     assert!(call
@@ -158,7 +161,9 @@ fn smoke_xe_gen12_media_cancelled_queue_error_capture_and_reset_ownership() -> T
             if class == 2 { 1 } else { 0 },
         );
         let handles = buffers(&file, &info, &user, vm);
-        let weak = handles.map(|handle| Arc::downgrade(&file.gem.object(handle).unwrap()));
+        let weak = handles.map(|handle| {
+            narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(handle).unwrap())
+        });
         let (context, fence) = submit(&file, &info, &user, &mailbox, &mut gt, (queue, 30_000_000));
         assert_eq!(context.engine(), engine);
         let mut registered = BTreeMap::new();

@@ -662,7 +662,9 @@ mod smokes {
             (d.id.vendor, d.id.device, d.id.subsystem_vendor) == (0x8086, 0x2918, 0x1AF4)
         });
         let Some(lpc) = lpc else { return NONE };
-        let cap = Cap::<narf_bus::BusDeviceCap, CapWrite>::bootstrap();
+        let cap =
+            Cap::<narf_bus::BusDeviceCap, CapWrite>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         let pmbase = narf_bus::pci::read_config32(&cap, &lpc, 0x40).unwrap_or(0) & 0xFF80;
         let Some(no_reboot) = crate::itco_pci::no_reboot().filter(|_| pmbase != 0) else {
             return NONE;

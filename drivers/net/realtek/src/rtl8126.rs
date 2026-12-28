@@ -7,6 +7,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/realtek/r8169_main.c
 //   Original authors: ShuChen, Francois Romieu
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Realtek RTL8126 / RTL8126A 5 Gigabit Ethernet driver — Stage-1
 //! cut, extended with the Linux compared feature set: probe +
@@ -412,31 +413,19 @@ pub const fn build_rx_desc(slot: usize, phys: u64, buf_size: u32) -> TxDesc {
 /// fetch OWN before the buffer address it guards.
 ///
 /// # Safety
-/// `desc_addr` is the bus address of a 16-byte descriptor slot in an
-/// identity-mapped, host-owned (OWN clear or not yet enabled) RX ring.
-unsafe fn mark_rx_desc_to_asic(desc_addr: u64, d: TxDesc) {
+/// `desc_addr` is the CPU pointer to a 16-byte descriptor slot in a
+/// live, host-owned (OWN clear or not yet enabled) RX ring.
+unsafe fn mark_rx_desc_to_asic(desc_addr: *mut u8, d: TxDesc) {
     // SAFETY: forwarded contract; each word lies inside the slot.
     unsafe {
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
-            d.vlan,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
-            d.addr_lo,
-        );
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
-            d.addr_hi,
-        );
+        core::ptr::write_volatile(desc_addr.add(4).cast::<u32>(), d.vlan);
+        core::ptr::write_volatile(desc_addr.add(8).cast::<u32>(), d.addr_lo);
+        core::ptr::write_volatile(desc_addr.add(12).cast::<u32>(), d.addr_hi);
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: same.
     unsafe {
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
-            d.flags_len,
-        );
+        core::ptr::write_volatile(desc_addr.add(0).cast::<u32>(), d.flags_len);
     }
 }
 
@@ -691,9 +680,11 @@ pub const fn cr_reset_value() -> u8 {
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
+#[cfg(target_arch = "x86_64")]
+use narf_driver_runtime::alloc_coherent;
 use narf_driver_runtime::{
-    alloc_coherent, map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId,
-    Lock as IrqSafeSpinLock, MmioRegion, Write,
+    map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
+    MmioRegion, Write,
 };
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
@@ -768,6 +759,9 @@ pub struct Rtl8126Nic {
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
     suspended: AtomicBool,
+    /// Keeps the receive pump off the device while `suspend`, `resume` and
+    /// the like reprogram it, on whatever CPUs the two run.
+    poll_gate: narf_net::napi::PollGate,
     /// IDT vector wired to MSI-X entry 0, when MSI-X is enabled.
     pub irq_vector: Option<u8>,
     msix: Option<narf_bus::MsixTable>,
@@ -823,6 +817,9 @@ impl Rtl8126Nic {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Arc<Self>, NicError> {
+        let dma_device =
+            narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| NicError::NoMemory)?;
+
         // RTL8126 uses the same BAR layout as RTL8125: MMIO in BAR2.
         // SAFETY: caller-asserted exclusive ownership.
         let mmio = unsafe { map_bar(device, 2) }.map_err(|_| NicError::BarMapFailed)?;
@@ -858,20 +855,26 @@ impl Rtl8126Nic {
         let mac_version = mac_version_from_xid(xid);
 
         // 4. Allocate descriptor rings + per-slot buffers.
-        let tx_ring =
-            alloc_coherent(RING_BYTES, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
-        let rx_ring =
-            alloc_coherent(RING_BYTES, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
+        let tx_ring = dma_device
+            .alloc_coherent(RING_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| NicError::NoMemory)?;
+        let rx_ring = dma_device
+            .alloc_coherent(RING_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| NicError::NoMemory)?;
         let mut rx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
         for _ in 0..RING_LEN {
             rx_pool.push(
-                alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?,
+                dma_device
+                    .alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0)
+                    .map_err(|_| NicError::NoMemory)?,
             );
         }
         let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
         for _ in 0..RING_LEN {
             tx_pool.push(
-                alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?,
+                dma_device
+                    .alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0)
+                    .map_err(|_| NicError::NoMemory)?,
             );
         }
 
@@ -986,6 +989,7 @@ impl Rtl8126Nic {
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
             link_up,
             suspended: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             irq_vector: None,
             msix: None,
             addr: device.addr,
@@ -1067,7 +1071,9 @@ impl Rtl8126Nic {
 
         // SAFETY: identity-mapped DMA ring.
         let cur_flags = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.tx_ring).cpu_ptr_at::<u32>((desc_addr) - (self.tx_ring).dma_addr().raw()),
+            )
         };
         if cur_flags & TXD_OWN != 0 {
             return Err(NicError::TxRingFull);
@@ -1139,15 +1145,18 @@ impl Rtl8126Nic {
         // SAFETY: identity-mapped DMA ring.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
+                (self.tx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 4) - (self.tx_ring).dma_addr().raw()),
                 d.vlan,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+                (self.tx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 8) - (self.tx_ring).dma_addr().raw()),
                 phys as u32,
             );
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
+                (self.tx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 12) - (self.tx_ring).dma_addr().raw()),
                 (phys >> 32) as u32,
             );
         }
@@ -1155,7 +1164,7 @@ impl Rtl8126Nic {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
+                (self.tx_ring).cpu_mut_ptr_at::<u32>((desc_addr) - (self.tx_ring).dma_addr().raw()),
                 d.flags_len,
             )
         };
@@ -1176,7 +1185,7 @@ impl Rtl8126Nic {
 
         let owned = narf_scheduler::responsive_spin_until(
             // SAFETY: identity-mapped DMA ring.
-            || unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>()) } & TXD_OWN == 0,
+            || unsafe { core::ptr::read_volatile((self.tx_ring).cpu_ptr_at::<u32>((desc_addr) - (self.tx_ring).dma_addr().raw())) } & TXD_OWN == 0,
             narf_time::Deadline::after_ms(250),
         );
         if !owned {
@@ -1214,7 +1223,9 @@ impl Rtl8126Nic {
 
         // SAFETY: identity-mapped DMA ring.
         let flags_len = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.rx_ring).cpu_ptr_at::<u32>((desc_addr) - (self.rx_ring).dma_addr().raw()),
+            )
         };
         if flags_len & RXD_OWN != 0 {
             return None;
@@ -1260,7 +1271,7 @@ impl Rtl8126Nic {
             addr_hi: (buf_phys >> 32) as u32,
         };
         // SAFETY: same; the slot was just handed back (OWN clear).
-        unsafe { mark_rx_desc_to_asic(desc_addr, d) };
+        unsafe { mark_rx_desc_to_asic(self.rx_ring.cpu_mut_ptr_at::<u8>((slot * 16) as u64), d) };
         compiler_fence(Ordering::SeqCst);
 
         *head_g = (*head_g + 1) % (RING_LEN as u32);
@@ -1412,6 +1423,7 @@ impl Rtl8126Nic {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         crate::pm::suspend_plan(&crate::pm::MmioBank::new(&self.mmio), crate::pm::IMR_WIDE);
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
@@ -1428,6 +1440,7 @@ impl Rtl8126Nic {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         let phy = crate::phy_access::PhyAccess::new(&self.mmio);
         if let Ok(bmcr) = phy.phyar_read(crate::phy_access::MII_BMCR_REG) {
             if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
@@ -1462,12 +1475,11 @@ impl Rtl8126Nic {
     /// the NIC can DMA into it; slot RING_LEN-1 carries EOR.
     /// Shared by bring_up step 6b and `reset_work`.
     fn prime_rx_ring(rx_ring: &DmaBuffer, rx_pool: &[DmaBuffer]) {
-        let rx_ring_phys = rx_ring.dma_addr().raw();
         for (i, buf) in rx_pool.iter().enumerate().take(RING_LEN) {
             let buf_phys = buf.dma_addr().raw();
             let d = build_rx_desc(i, buf_phys, RX_BUF_LEN as u32);
             // SAFETY: identity-mapped DMA ring page; i < RING_LEN.
-            unsafe { mark_rx_desc_to_asic(rx_ring_phys + (i * 16) as u64, d) };
+            unsafe { mark_rx_desc_to_asic(rx_ring.cpu_mut_ptr_at::<u8>((i * 16) as u64), d) };
         }
     }
 
@@ -1518,6 +1530,8 @@ impl Rtl8126Nic {
         // — the epoch lets it report `TxTimeout` instead of a
         // success it did not earn.
         self.tx_epoch.fetch_add(1, Ordering::Release);
+        // `rtl8169_cleanup` runs with NAPI disabled.
+        let _stopped = self.poll_gate.stop();
         let result = self.reset_work();
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
@@ -1770,6 +1784,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, u64::MAX)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -1882,9 +1902,13 @@ fn spawn_pumps(
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        rtl8126_rx_pump(d1, rx_prod).await;
-    });
+    // The chip is polled, without an interrupt that would name a CPU.
+    narf_scheduler::spawn_with_spec(
+        async move {
+            rtl8126_rx_pump(d1, rx_prod).await;
+        },
+        narf_net::napi::polled_pump_spec(),
+    );
     // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that
     // queues the reset when a transmit is stuck; it stops with
     // the device.
@@ -1909,27 +1933,36 @@ async fn rtl8126_rx_pump(device: Arc<Rtl8126Nic>, mut rx_prod: Producer<Frame, R
     // `rtl8126_link_sample_with_phy`): the exact-rate decode
     // runs only when the byte changes, so the per-pass hot path
     // stays one MMIO byte read, as before.
+    // Probe published the first sample; the PHY is asked again at the first
+    // change, inside the gate.
     let mut last_status = device.phy_status();
-    let mut last_sample = rtl8126_link_sample_with_phy(&device, last_status);
+    let mut last_sample = None;
     loop {
+        // Out while a reset or the PHY program runs, which use the same ring
+        // and the same OCP window (`napi_disable`).
+        let Some(pass) = device.poll_gate.enter() else {
+            narf_scheduler::yield_now().await;
+            continue;
+        };
         let status = device.phy_status();
         if status != last_status {
             last_status = status;
             let sample = rtl8126_link_sample_with_phy(&device, status);
-            if sample != last_sample {
-                last_sample = sample;
+            if last_sample != Some(sample) {
+                last_sample = Some(sample);
                 crate::publish::publish_link(device.ifname(), sample);
             }
         }
         // An empty buffer is a consumed invalid descriptor (Linux
         // `release_descriptor`): nothing to deliver.
-        if let Some((pkt, csum)) = device
+        let received = device
             .receive_with_meta()
-            .filter(|(pkt, _)| !pkt.is_empty())
-        {
+            .filter(|(pkt, _)| !pkt.is_empty());
+        drop(pass);
+        if let Some((pkt, csum)) = received {
             // Allocation failure drops the frame (Linux `rtl_rx`
             // counts `rx_dropped`); it must not panic the pump.
-            let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
+            let Ok(dma_buf) = narf_io::alloc_staging(pkt.len(), DomainId::DRIVER_0) else {
                 narf_scheduler::yield_now().await;
                 continue;
             };
@@ -1993,6 +2026,8 @@ pub fn configure_phy_late() {
             );
             continue;
         }
+        // The pump reads the PHY through the same OCP window.
+        let _stopped = controller.poll_gate.stop();
         configure_phy(&controller.mmio, controller.xid);
     }
 }

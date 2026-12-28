@@ -25,7 +25,7 @@
 //! `ec_busy_polling` mode. By default Linux sleeps up to 550 us between two
 //! looks; the holder of the EC mutex does not leave its CPU here.
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::ec::{CMD_QR_EC, STATUS_IBF, STATUS_OBF, STATUS_SCI_EVT};
 use crate::oregion::{acquire_ec_txn_gate, EcTxnTimeout};
@@ -35,6 +35,9 @@ pub const EC_DELAY_MS: u64 = 500;
 
 /// `ec_poll`'s `repeat`.
 const COMMAND_ATTEMPTS: u32 = 5;
+
+/// Between two looks at the EC, with its lock free.
+const LOOK_GAP_NS: u64 = 1_000;
 
 /// `ec_storm_threshold`: the interrupts without a reason within one command
 /// after which the EC's GPE is turned off until the command is done.
@@ -285,11 +288,11 @@ impl Ec {
     }
 }
 
-static EC: IrqSafeSpinLock<Ec> = IrqSafeSpinLock::new(Ec::new());
+static EC: SharedRegistryLock<Ec> = SharedRegistryLock::new(Ec::new());
 
 /// `ec_poll` and the rest of `acpi_ec_transaction_unlocked`.
 fn run(
-    ec: &IrqSafeSpinLock<Ec>,
+    ec: &SharedRegistryLock<Ec>,
     io: &mut dyn EcIo,
     transaction: Transaction,
     delay_ms: u64,
@@ -303,9 +306,16 @@ fn run(
         }
         let done = narf_scheduler::responsive_spin_until(
             || {
-                let mut ec = ec.lock();
-                ec.advance(io, false);
-                ec.curr.as_ref().is_none_or(|t| t.complete)
+                let complete = {
+                    let mut ec = ec.lock();
+                    ec.advance(io, false);
+                    ec.curr.as_ref().is_none_or(|t| t.complete)
+                };
+                if !complete {
+                    // The EC's interrupt may want the lock on another CPU.
+                    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(LOOK_GAP_NS));
+                }
+                complete
             },
             narf_time::Deadline::after_ms(delay_ms),
         );

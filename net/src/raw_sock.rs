@@ -38,6 +38,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -154,7 +155,12 @@ pub const POLL_ERR: u32 = 0x0008;
 #[derive(Clone, Debug)]
 pub struct NetDev {
     pub ifindex: u32,
+    /// The kernel's own number of the device.
+    pub uid: crate::iface::DevUid,
+    /// The kernel's own name of the device.
     pub name: String,
+    /// `dev->name`: the one that programs see.
+    pub ifname: Arc<str>,
     pub dev_addr: [u8; 6],
     /// `dev->type`.
     pub hatype: u16,
@@ -170,7 +176,9 @@ impl NetDev {
     pub fn from_snapshot(snap: &NetIfaceSnapshot) -> Self {
         Self {
             ifindex: snap.ifindex,
+            uid: snap.uid,
             name: snap.name.clone(),
+            ifname: snap.ifname.clone(),
             dev_addr: snap.mac,
             hatype: snap.hatype(),
             packet_generation: snap.packet_generation,
@@ -199,7 +207,7 @@ fn dev_by_index(net_ns_id: u64, ifindex: u32) -> Option<NetDev> {
 }
 
 fn dev_by_name(net_ns_id: u64, name: &str) -> Option<NetDev> {
-    crate::iface::lookup_in(net_ns_id, name).map(|s| NetDev::from_snapshot(&s))
+    crate::iface::dev_get_by_name(net_ns_id, name).map(|s| NetDev::from_snapshot(&s))
 }
 
 /// One queued frame, carrying what `packet_rcv` / `packet_rcv_spkt` store in
@@ -356,7 +364,7 @@ pub struct PacketSock {
 }
 
 /// `net->packet.sklist`: every live packet socket.
-static SKLIST: IrqSafeSpinLock<Vec<Arc<PacketSock>>> = IrqSafeSpinLock::new(Vec::new());
+static SKLIST: IrqSafeSpinLock<TcbVec<Arc<PacketSock>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Number of sockets with a registered hook; lets the per-frame paths skip
 /// all work when nobody is listening.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -583,7 +591,7 @@ impl PacketSock {
                 dev.hatype,
                 dev.addr_len() as u8,
                 dev.dev_addr,
-                Some(dev.name),
+                Some(String::from(&*dev.ifname)),
             ),
             None => (ifindex, num.to_be(), 0, 0, [0; 6], None),
         }
@@ -695,7 +703,8 @@ impl PacketSock {
     ///
     /// `iface::unregister` does not take rtnl. A device that leaves the
     /// registry before the membership is on the list finds none to flush
-    /// ([`netdev_event`]), so it is looked up again after that.
+    /// ([`netdev_event`]), so it is looked up again after that. By then another
+    /// one may have its number.
     pub(crate) fn mc_add_on(&self, dev: &NetDev, mreq: &PacketMreq) -> Result<(), i32> {
         if usize::from(mreq.alen) > dev.addr_len() {
             return Err(errno::EINVAL);
@@ -721,7 +730,8 @@ impl PacketSock {
         };
         packet_dev_mc(dev, &entry, true)?;
         self.inner.lock().mclist.push(entry);
-        if dev_by_index(self.net_ns_id, dev.ifindex).is_some() {
+        let there = dev_by_index(self.net_ns_id, dev.ifindex);
+        if there.is_some_and(|now| now.uid == dev.uid) {
             return Ok(());
         }
         let left = {
@@ -730,7 +740,7 @@ impl PacketSock {
             at.map(|at| g.mclist.remove(at))
         };
         // One that only went to another namespace gives the reference back.
-        if let (Some(ml), Some(moved)) = (left, crate::iface::lookup_ifindex(dev.ifindex)) {
+        if let (Some(ml), Some(moved)) = (left, crate::iface::lookup_uid(dev.uid)) {
             let _ = packet_dev_mc(&NetDev::from_snapshot(&moved), &ml, false);
         }
         Err(errno::ENODEV)
@@ -839,8 +849,8 @@ impl PacketSock {
         }
         let mut dev_name = [0u8; 14];
         // `strscpy(spkt_device, dev->name, sizeof(spkt_device))`.
-        let n = dev.name.len().min(13);
-        dev_name[..n].copy_from_slice(&dev.name.as_bytes()[..n]);
+        let n = dev.ifname.len().min(13);
+        dev_name[..n].copy_from_slice(&dev.ifname.as_bytes()[..n]);
         let protocol = if !spkt && self.sock_type == SOCK_DGRAM {
             skb.dgram_protocol()
         } else {
@@ -1133,7 +1143,7 @@ impl PacketSock {
                 None => (None, None),
             };
             let mut buffer =
-                match narf_io::alloc_coherent(frame.len(), narf_lib::id::DomainId::DRIVER_0) {
+                match narf_io::alloc_staging(frame.len(), narf_lib::id::DomainId::DRIVER_0) {
                     Ok(b) => b,
                     Err(_) => return Err(errno::ENOBUFS),
                 };
@@ -1692,14 +1702,19 @@ pub fn netdev_event(net_ns_id: u64, ifindex: u32, event: NetdevEvent) {
 }
 
 /// `dev_change_net_namespace` has already published the device in its new
-/// namespace when it reports NETDEV_UNREGISTER to the old namespace.  Keep a
-/// snapshot of that same device so packet_flush_mclist can undo its hardware
-/// address/promiscuity references after removing old-namespace memberships.
-pub(crate) fn netdev_unregister_moved(old_net_ns_id: u64, moved: &NetIfaceSnapshot) {
+/// namespace when it reports NETDEV_UNREGISTER to the old namespace, which knew it
+/// as `old_ifindex`.  Keep a snapshot of that same device so packet_flush_mclist
+/// can undo its hardware address/promiscuity references after removing
+/// old-namespace memberships.
+pub(crate) fn netdev_unregister_moved(
+    old_net_ns_id: u64,
+    old_ifindex: u32,
+    moved: &NetIfaceSnapshot,
+) {
     let dev = NetDev::from_snapshot(moved);
     netdev_event_inner(
         old_net_ns_id,
-        moved.ifindex,
+        old_ifindex,
         NetdevEvent::Unregister,
         Some(&dev),
     );
@@ -1821,7 +1836,16 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RawSocketSnapshot> {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     let removed: Vec<Arc<PacketSock>> = {
         let mut list = SKLIST.lock();
-        let (gone, kept): (Vec<_>, Vec<_>) = list.drain(..).partition(|s| s.net_ns_id == net_ns_id);
+        let taken = core::mem::take(&mut *list);
+        let mut gone = Vec::new();
+        let mut kept = TcbVec::new();
+        for sock in taken {
+            if sock.net_ns_id == net_ns_id {
+                gone.push(sock);
+            } else {
+                kept.push(sock);
+            }
+        }
         *list = kept;
         gone
     };
@@ -1981,7 +2005,7 @@ impl Fanout {
 }
 
 /// `fanout_list`.
-static FANOUTS: IrqSafeSpinLock<Vec<Arc<Fanout>>> = IrqSafeSpinLock::new(Vec::new());
+static FANOUTS: IrqSafeSpinLock<TcbVec<Arc<Fanout>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `fanout_next_id`.
 static FANOUT_NEXT_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 
@@ -2152,6 +2176,7 @@ fn packet_rcv_fanout(
             skb.frame,
             skb.net_off,
             skb.protocol,
+            crate::ip_fragment::DefragUser::AfPacket,
         ) {
             crate::ip_fragment::CheckDefrag::Pass => skb,
             crate::ip_fragment::CheckDefrag::Stolen => return,

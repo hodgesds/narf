@@ -74,7 +74,7 @@ use narf_filesystem::{
     Stat,
 };
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
+use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 use narf_memory::PhysAddr;
 
 use crate::devfs_bridge::VideoDevice;
@@ -748,7 +748,7 @@ impl PoolFrames {
     fn alloc(pages: usize) -> Option<Arc<Self>> {
         let mut pool = Self(Vec::with_capacity(pages));
         for _ in 0..pages {
-            let frame = alloc_frame().ok()?;
+            let frame = alloc_frame_above_min().ok()?;
             // SAFETY: the frame is new and nobody else's; its direct-map
             // pointer is a writable kernel VA for the whole page.
             unsafe {
@@ -1378,12 +1378,13 @@ fn expbuf(
         };
         (own.clone(), buf.length as usize)
     };
-    let dmabuf = Arc::new(VideoDmaBuf {
+    // Shared header: installed into the caller's fd table.
+    let dmabuf = narf_filesystem::ioctl_domain::shared_file(VideoDmaBuf {
         memory,
         byte_len,
         inode: narf_filesystem::dma_buf::dma_buf_inode(),
     });
-    let fd = ctx.install_file(dmabuf as Arc<dyn FileOps>, flags & O_CLOEXEC != 0)?;
+    let fd = ctx.install_file(dmabuf, flags & O_CLOEXEC != 0)?;
     wr_i32(b, 16, fd); // v4l2_exportbuffer.fd
     Ok(0)
 }

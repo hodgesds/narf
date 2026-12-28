@@ -132,6 +132,10 @@ the earlier 10,000,000 bound refused. The LUKS2 PBKDF2 bounds are the same.
 Callers may lower the work bounds, but raising them is an explicit
 availability tradeoff. Parsing and open are
 read-only with respect to LUKS metadata.
+For each selected LUKS1 keyslot, the bounded encrypted material is read before
+its PBKDF2 derivation. An unreadable keyslot therefore returns its I/O error
+without spending derivation work; iteration limits, slot ordering and volume-key
+authentication remain the same.
 
 ### 3.2 Existing LUKS2 volumes
 

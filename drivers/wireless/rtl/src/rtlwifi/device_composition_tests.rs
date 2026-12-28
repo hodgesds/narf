@@ -547,7 +547,10 @@ impl Harness {
         let mut owner = Prepared::allocate(io, 4, |bytes| Ok(packet.allocate(bytes))).unwrap();
         complete(owner.prepare()).unwrap();
         complete(owner.configure_radio(radio::Profile::from_factory(&factory).unwrap())).unwrap();
-        let base_cap = ht.then(narf_capabilities::Cap::bootstrap);
+        let base_cap = ht.then(|| {
+            narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)")
+        });
         let calibration = base_cap.map_or_else(
             || power::calibration(&factory),
             |cap| power::calibration_with_cap(&factory, cap),
@@ -560,7 +563,8 @@ impl Harness {
                         firmware.identity().unwrap(),
                     ),
                 )),
-                narf_capabilities::Cap::bootstrap(),
+                narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 firmware.identity().unwrap(),
             )
         });
@@ -1613,7 +1617,8 @@ kernel_test_in!(
 pub(crate) fn smoke_rtl8188ee_native_device_rate_mask_follows_rx_pwdb() -> TestResult {
     let h = Harness::new(false);
     *h.env.fallback.lock() = Some((
-        narf_capabilities::Cap::bootstrap(),
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         h.firmware.identity().unwrap(),
         true,
     ));
@@ -1737,7 +1742,8 @@ kernel_test_in!(
 pub(crate) fn smoke_rtl8188ee_native_watchdog_runs_as_delayed_work() -> TestResult {
     let h = Harness::new(false);
     *h.env.fallback.lock() = Some((
-        narf_capabilities::Cap::bootstrap(),
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         h.firmware.identity().unwrap(),
         true,
     ));

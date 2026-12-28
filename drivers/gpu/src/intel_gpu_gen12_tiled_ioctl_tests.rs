@@ -66,7 +66,7 @@ fn fixture(
         q,
         worker,
         Cpu::new(),
-        Events::new(IrqSafeSpinLock::new(Default::default())),
+        Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default())),
     )
 }
 fn frame(mode: &ModeState, open: u64, tiled: bool) -> Option<u32> {
@@ -765,7 +765,7 @@ fn smoke_gen12_x_cancel_master_handoff_retains_pending_view_until_linear_console
         let Some(fb) = frame(&mode, 7, true) else {
             continue;
         };
-        let held = Arc::downgrade(
+        let held = narf_lib::tcb_arena::TcbArc::downgrade(
             &mode
                 .lock()
                 .framebuffer(fb)
@@ -793,7 +793,7 @@ fn smoke_gen12_x_cancel_master_handoff_retains_pending_view_until_linear_console
         mode.lock().master_release(7);
         mode.lock().master_open(8);
         assert!(held.upgrade().is_some());
-        let replacement = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let replacement = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let (done, _, _) = run(q.submit(8, observe(), geometry(512), 1, &cpu, Some(&replacement)))
             .unwrap()
             .unwrap();

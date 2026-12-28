@@ -32,6 +32,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::iface;
 use crate::pkt::{
@@ -138,7 +139,7 @@ struct CacheEntry {
 /// 512-entry LRU cache keyed by `(name, qtype)`. Uses a ring-buffer
 /// index for O(1) LRU eviction.
 struct DnsCache {
-    entries: Vec<CacheEntry>,
+    entries: TcbVec<CacheEntry>,
     /// Ring write head — points at the slot to overwrite on next insert.
     head: usize,
     capacity: usize,
@@ -149,7 +150,7 @@ impl DnsCache {
         // Can't call Vec::with_capacity in a const, so capacity is set
         // lazily on first insert. The `head` starts at 0.
         Self {
-            entries: Vec::new(),
+            entries: TcbVec::new(),
             head: 0,
             capacity: 512,
         }

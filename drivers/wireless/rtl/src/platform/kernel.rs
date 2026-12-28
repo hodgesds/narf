@@ -35,6 +35,12 @@ pub mod usb {
 
 pub use narf_drivers_wireless_core::{firmware_asset, future_heap, watchdog_work};
 
+/// Start a station worker that polls for received frames without an
+/// interrupt: it stays on the CPU it starts on.
+pub fn spawn_polled<F: core::future::Future<Output = ()> + Send + 'static>(future: F) {
+    narf_scheduler::spawn_with_spec(future, narf_net::napi::polled_pump_spec());
+}
+
 /// `narf_bus` names the shared driver code uses.
 pub mod bus {
     pub use narf_bus::{BusAddr, MmioRegion, PcieAddr};

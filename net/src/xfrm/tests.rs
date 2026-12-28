@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::input::decap_one;
-use super::output::output_one;
+use super::output::{output_one, Way};
 use super::policy::{policy_check, SpEntry};
 use super::selector::flow4;
 use super::state::*;
@@ -482,6 +482,77 @@ fn smoke_xfrm_netlink_policy_round_trip() -> TestResult {
 }
 kernel_test_in!("net/ipsec", smoke_xfrm_netlink_policy_round_trip);
 
+/// The messages of the dump that `request` starts, each datagram on its own;
+/// `between` runs behind the first.
+fn dumped(ns: u64, request: &[u8], between: impl FnOnce(&[Vec<u8>])) -> Vec<Vec<Vec<u8>>> {
+    use crate::netlink_dump::{messages, Answer, NoSocket};
+    let mut between = Some(between);
+    let mut datagrams = Vec::new();
+    if let Answer::Dump(mut dump) = super::netlink::answer(ns, true, 777, request) {
+        while !dump.ended() {
+            let datagram = dump.next_datagram(0, 777, false, &NoSocket);
+            let listed = messages(&datagram.messages).filter(|m| rd_u16(m, 4) != 3);
+            let listed: Vec<Vec<u8>> = listed.map(<[u8]>::to_vec).collect();
+            if let Some(between) = between.take() {
+                between(&listed);
+            }
+            datagrams.push(listed);
+        }
+    }
+    datagrams
+}
+
+/// A dump of SAs or of policies in several datagrams lists each once, the newest
+/// first, whatever is taken out, added or put elsewhere in between.
+fn smoke_xfrm_netlink_dump_goes_on_where_it_was() -> TestResult {
+    in_ns(97, |ns| {
+        const COUNT: u8 = 60;
+        let info = |n: u32| sa(IPPROTO_AH, 0x2000 + n, 0, AF_INET, &A, &B, 0, 0);
+        let hmac = alg("hmac(sha1)", AH_KEY, None);
+        for n in 0..u32::from(COUNT) {
+            let added = add_sa(ns, &info(n), &[(XFRMA_ALG_AUTH, &hmac)]);
+            check!(added == 0, "NEWSA");
+        }
+        let spi = |m: &Vec<u8>| u32::from_be_bytes([m[88], m[89], m[90], m[91]]) - 0x2000;
+        let request = msg(XFRM_MSG_GETSA, NLM_F_DUMP, &[], &[]);
+        let listed = dumped(ns, &request, |first| {
+            let last = first.last().map_or(0, spi);
+            if let Some(x) = state(ns, &info(last)) {
+                super::net(ns).state_delete(&x);
+            }
+            add_sa(ns, &info(1000), &[(XFRMA_ALG_AUTH, &hmac)]);
+        });
+        check!(listed.len() > 2, "more than one datagram of SAs");
+        let spis = listed.concat().iter().map(spi).collect::<Vec<_>>();
+        check!(
+            spis.iter().copied().eq((0..u32::from(COUNT)).rev()),
+            "each SA once, the newest first"
+        );
+
+        let t = esp_tmpl(XFRM_MODE_TRANSPORT, &[0; 4], &[0; 4]);
+        for n in 0..COUNT {
+            let mut p = policy_info(XFRM_POLICY_OUT, 100, 0);
+            p[..4].copy_from_slice(&[10, 0, 0, n]);
+            p[42] = 32;
+            let new = msg(XFRM_MSG_NEWPOLICY, NLM_F_ACK, &p, &[(XFRMA_TMPL, &t)]);
+            check!(errno(&req(ns, &new)) == 0, "NEWPOLICY");
+        }
+        let request = msg(XFRM_MSG_GETPOLICY, NLM_F_DUMP, &[], &[]);
+        let listed = dumped(ns, &request, |_| {
+            let n = super::net(ns);
+            n.spd.lock().pols.set_thresholds([(0, 32), (64, 64)]);
+        });
+        check!(listed.len() > 2, "more than one datagram of policies");
+        let hosts = listed.concat().iter().map(|m| m[19]).collect::<Vec<_>>();
+        check!(
+            hosts.iter().copied().eq((0..COUNT).rev()),
+            "each policy once, the newest first"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_xfrm_netlink_dump_goes_on_where_it_was);
+
 /// ALLOCSPI makes a larval SA that UPDSA completes; an outbound packet
 /// with a policy but no SA sends ACQUIRE and leaves a larval SA.
 fn smoke_xfrm_allocspi_and_acquire() -> TestResult {
@@ -653,9 +724,11 @@ fn smoke_xfrm_namespace_has_room_for_so_many() -> TestResult {
             )
         };
         let larval = |reqid| larval_at(reqid, 0);
-        let mut states = alloc::vec![larval(8); full - 1];
-        states.push(larval(7));
-        n.sad.lock().states = states;
+        let many = larval(8);
+        for _ in 1..full {
+            n.sad.lock().add(many.clone());
+        }
+        n.sad.lock().add(larval(7));
         super::active_add(full);
         let aead = alg("rfc4106(gcm(aes))", GCM_KEY, Some(128));
         let attrs: &[(u16, &[u8])] = &[(XFRMA_ALG_AEAD, &aead)];
@@ -686,10 +759,9 @@ fn smoke_xfrm_namespace_has_room_for_so_many() -> TestResult {
         };
         let new = |p: &[u8]| errno(&req(ns, &msg(XFRM_MSG_NEWPOLICY, NLM_F_ACK, p, &[])));
         check!(new(&policy(1, 1)) == 0, "NEWPOLICY");
-        {
-            let mut spd = n.spd.lock();
-            let first = spd.pols[usize::from(XFRM_POLICY_OUT)][0].clone();
-            spd.pols[usize::from(XFRM_POLICY_IN)] = alloc::vec![first; full - 1];
+        let (_, first) = n.policies().remove(0);
+        for _ in 1..full {
+            n.spd.lock().pols.add(XFRM_POLICY_IN, first.clone());
         }
         super::active_add(full - 1);
         check!(new(&policy(1, 2)) == ENOMEM, "no room for a policy");
@@ -1456,3 +1528,93 @@ fn smoke_xfrm_tunnel_decap_checks_the_inner_header() -> TestResult {
     })
 }
 kernel_test_in!("net/ipsec", smoke_xfrm_tunnel_decap_checks_the_inner_header);
+
+/// `xfrm_dst_lookup`: the packets of an SA are routed by its addresses, its
+/// XFRMA_SET_MARK and its encapsulation, those of transport mode by their own
+/// flow.
+fn smoke_xfrm_outer_packet_is_routed_by_its_sa() -> TestResult {
+    use crate::route::{fib_lookup, route_add, FibRule, Ipv4Net, Route, Scope, TABLE_MAIN};
+    in_ns(17, |ns| {
+        let aead = alg("rfc4106(gcm(aes))", GCM_KEY, Some(128));
+        let mode = XFRM_MODE_TUNNEL;
+        let info = sa(IPPROTO_ESP, 0x1700, mode, AF_INET, &O1, &O2, 32, 0);
+        let mut enc = [0u8; ENCAP_TMPL_LEN];
+        EncapTmpl {
+            encap_type: UDP_ENCAP_ESPINUDP,
+            sport: 4500,
+            dport: 4501,
+            oa: [0; 16],
+        }
+        .write(&mut enc);
+        let (mark, mask) = (0x12u32.to_ne_bytes(), 0xffu32.to_ne_bytes());
+        let attrs = [
+            (XFRMA_ALG_AEAD, &aead[..]),
+            (XFRMA_ENCAP, &enc[..]),
+            (XFRMA_SET_MARK, &mark[..]),
+            (XFRMA_SET_MARK_MASK, &mask[..]),
+        ];
+        check!(add_sa(ns, &info, &attrs) == 0, "SA with a mark");
+        let x = state(ns, &info).ok_or("lookup")?;
+        let mut pkt = udp4(A, B, b"marked");
+        pkt[1] = 0x10;
+        let mut fl = flow4(&pkt).ok_or("flow")?;
+        fl.mark = 0x3434;
+        let own = Way {
+            src: addr(&A),
+            oif: 0,
+            mark: 0x3434,
+            tos: 0x10,
+            proto: IPPROTO_UDP,
+            sport: 1000,
+            dport: 2000,
+        };
+        check!(Way::of(&fl, &pkt, &[]) == own, "the packet's own route");
+        let outer = Way {
+            src: addr(&O1),
+            mark: 0x3412,
+            sport: 4500,
+            dport: 4501,
+            ..own
+        };
+        let way = Way::of(&fl, &pkt, &[x]);
+        check!(way == outer, "the route of the SA's packets");
+        for (table, iface) in [(TABLE_MAIN, "xfrmway0"), (100, "xfrmway1")] {
+            route_add(Route {
+                net_ns_id: ns,
+                dst: Ipv4Net {
+                    addr: crate::ipv4::Ipv4Addr([0; 4]),
+                    prefix_len: 0,
+                },
+                gateway: None,
+                iface: iface.into(),
+                src_hint: None,
+                metric: 0,
+                scope: Scope::Link,
+                table,
+                protocol: 4,
+            });
+        }
+        let rule = FibRule {
+            table: 100,
+            mark: 0x12,
+            mask: 0xff,
+            ..FibRule::default()
+        };
+        let added = crate::route::with_rules(ns, |rules| {
+            rules.insert(rule, None, false, &mut None, Default::default())
+        });
+        let dev = |way: &Way| {
+            let found = fib_lookup(&way.flow4(ns, O2));
+            found.map(|alias| alias.route.iface).unwrap_or_default()
+        };
+        let devs = (dev(&own), dev(&way));
+        crate::route::remove_namespace(ns);
+        check!(added.is_ok(), "a rule for the mark");
+        check!(
+            devs.0 == "xfrmway0" && devs.1 == "xfrmway1",
+            "the mark of the SA leads its packets to the rule's table"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipsec", smoke_xfrm_outer_packet_is_routed_by_its_sa);

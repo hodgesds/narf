@@ -17,7 +17,10 @@ model.
 
 Two mechanisms make LEDs do more than hold a fixed level. The trigger engine
 implements the familiar LED behaviors — Heartbeat, Timer blink, and OneShot —
-advancing them at 100 ms resolution each time it is ticked. The engine worker
+advancing them at 100 ms resolution each time it is ticked. An LED whose
+hardware can blink by itself implements `LedDevice::blink_set` (Linux
+`led_classdev::blink_set`): the engine offers it each new Timer rate once and
+blinks in software only when it declines. The engine worker
 is a background task, started as a late-stage initcall once the scheduler is
 up, that both ticks the trigger engine (so timed and heartbeat blinking
 actually animate) and drains a command mailbox. That mailbox is the key to

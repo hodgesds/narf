@@ -25,7 +25,6 @@
 //! holds are forwarded.
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_clk::{ClockError, ClockProvider};
@@ -143,7 +142,8 @@ impl ClockProvider for ModuleClkProvider {
 }
 
 /// `(owner, dev token, phandle)` of every module clock provider.
-static CLK_PROVIDERS: IrqSafeSpinLock<Vec<(u64, u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static CLK_PROVIDERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u64, u32)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register the calling module as clock provider for its DT node.
 /// The phandle comes from the node's own `phandle` property.
@@ -199,7 +199,8 @@ pub fn unregister_clk_provider(owner: u64, dev: u64) -> i32 {
 /// `(owner, phandle, specifier, held prepare_enable count)`.
 type ClkLedgerEntry = (u64, u32, Vec<u32>, u32);
 
-static CLK_LEDGER: IrqSafeSpinLock<Vec<ClkLedgerEntry>> = IrqSafeSpinLock::new(Vec::new());
+static CLK_LEDGER: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<ClkLedgerEntry>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub fn clk_prepare_enable(owner: u64, phandle: u32, specifier: &[u32]) -> i32 {
     let clock = match narf_clk::lookup(phandle, specifier) {
@@ -325,7 +326,8 @@ impl PwmDevice for ModulePwm {
 }
 
 /// `(owner, dev token, phandle)` of every module PWM controller.
-static PWM_CONTROLLERS: IrqSafeSpinLock<Vec<(u64, u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static PWM_CONTROLLERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u64, u32)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 pub fn register_pwm_controller(
     owner: u64,
@@ -382,8 +384,8 @@ pub fn unregister_pwm_controller(owner: u64, dev: u64) -> i32 {
 // ── Serial port ───────────────────────────────────────────────────
 
 /// `(owner, dev token, base phys, interned name)` of module ports.
-static SERIAL_PORTS: IrqSafeSpinLock<Vec<(u64, u64, u64, &'static str)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static SERIAL_PORTS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u64, u64, &'static str)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register the module's DT node as a serial port. `family`:
 /// 0 = 8250, 1 = PL011, 2 = BCM2835 mini-UART. Base and kernel VA
@@ -418,7 +420,7 @@ pub fn register_serial_port(
     }
     // The registry name is &'static; intern a leaked copy, as the
     // bus intern table does for module driver names.
-    let name: &'static str = String::from(name).leak();
+    let name: &'static str = crate::leak_tcb_str(name);
     SERIAL_PORTS.lock().push((owner, dev, info.reg_phys, name));
     registry::register(UartInfo {
         base,

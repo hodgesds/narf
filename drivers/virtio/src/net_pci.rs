@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
 //
 // Queue-vector affinity follows Linux drivers/net/virtio_net.c
 // (virtnet_find_vqs, virtnet_set_affinity), at ~/git/linux ecd997b0189a.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! virtio-net over modern virtio-PCI transport (VirtIO 1.2 §5.1).
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
@@ -68,6 +69,58 @@ pub(crate) const FAST_POLL_QUANTUM: u32 = 32;
 /// Enable NAPI RX interrupt suppression (boot param `rx_napi`).
 pub fn set_rx_napi(on: bool) {
     RX_NAPI.store(on, Ordering::Relaxed);
+}
+
+/// The CPU of each pair's RX forwarder: where the pair's interrupt is
+/// delivered. A pair without a vector polls beside the first one, or, when
+/// the device has none, on one CPU that has room.
+fn rx_forwarder_cpus(vectors: &[Option<u8>], num_pairs: usize) -> alloc::vec::Vec<u32> {
+    // The unit tests drive the forwarders by hand on the CPU they run on.
+    if cfg!(feature = "kernel-test") {
+        return alloc::vec![narf_lib::percpu::current_cpu() as u32; num_pairs];
+    }
+    let delivered = |pair: usize| {
+        let vector = vectors.get(pair).copied().flatten()?;
+        narf_interrupts::affinity::irq_effective_cpu(vector).map(|cpu| cpu as u32)
+    };
+    place_rx_forwarders(num_pairs, delivered, narf_net::napi::polled_pump_cpu)
+}
+
+/// [`rx_forwarder_cpus`] with the delivery of each pair's interrupt and the
+/// choice of a CPU for polling as arguments.
+pub(crate) fn place_rx_forwarders(
+    num_pairs: usize,
+    delivered: impl Fn(usize) -> Option<u32>,
+    polled: impl FnOnce() -> u32,
+) -> alloc::vec::Vec<u32> {
+    let home = (0..num_pairs).find_map(&delivered).unwrap_or_else(polled);
+    (0..num_pairs)
+        .map(|pair| delivered(pair).unwrap_or(home))
+        .collect()
+}
+
+/// `irq_thread_check_affinity` for a forwarder: when the placement of
+/// `vector` changed since `seen`, bind the running task to the CPU that the
+/// vector is delivered to now. Whether the task still has to go there, which
+/// it does at its next switch.
+fn follow_rx_vector(vector: u8, seen: &mut Option<u32>) -> bool {
+    use narf_scheduler::affinity::{CpuId, CpuSet};
+    if cfg!(feature = "kernel-test") {
+        return false;
+    }
+    let generation = narf_interrupts::affinity::thread_affinity_generation(vector);
+    if *seen == Some(generation) {
+        return false;
+    }
+    *seen = Some(generation);
+    let Some(cpu) = narf_interrupts::affinity::irq_effective_cpu(vector) else {
+        return false;
+    };
+    let bound = narf_scheduler::set_task_affinity(
+        narf_scheduler::current_task_id(),
+        CpuSet::single(CpuId(cpu as u32)),
+    );
+    bound.is_ok() && narf_lib::percpu::current_cpu() != cpu
 }
 
 /// Account one RX polling round and report whether the fast-poll quantum has
@@ -1945,9 +1998,9 @@ impl VirtioNetPci {
         device: &BusDevice,
     ) -> Result<(), VirtioPciError> {
         let num_pairs = self.pairs.len();
-        // The forwarder placement decision (see the RX-forwarder spawn):
-        // with enough cores, pair K's forwarder is pinned to CPU K;
-        // otherwise all forwarders share the BSP.
+        // With enough cores every pair has a vector, and its forwarder runs
+        // where that is delivered (`rx_forwarder_cpus`); otherwise all
+        // forwarders share the CPU of pair 0's.
         let online = narf_lib::smp::online_count() as usize;
         let partition = num_pairs >= 2 && online > num_pairs;
         // Gate flow-affine TX on the same condition (see the `flow_affine`
@@ -2106,9 +2159,9 @@ impl VirtioNetPci {
     /// segments fanned across queues 0,1,0,1… — the host re-steered its RX
     /// every round and the flow never settled on one forwarder/CPU. Hashing
     /// the 4-tuple keeps a flow pinned to one TX queue → one RX queue → one
-    /// forwarder (pair K → CPU K), i.e. the connection becomes sticky to a
-    /// core (Linux RSS+RFS). Falls back to round-robin for ARP / IPv6 /
-    /// non-TCP-UDP, which are low-volume and don't need affinity.
+    /// forwarder, on the CPU of that queue's interrupt, i.e. the connection
+    /// becomes sticky to a core (Linux RSS+RFS). Falls back to round-robin for
+    /// ARP / IPv6 / non-TCP-UDP, which are low-volume and don't need affinity.
     ///
     /// `frame` is the Ethernet frame (no virtio header). The hash is
     /// symmetric in (src,dst) so it composes with later worker co-location.
@@ -4027,24 +4080,21 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // just wakes to poll every 2 ms — negligible CPU).
     let slow_poll_cycles = narf_time::ns_to_cycles(2_000_000);
 
-    // Core-partitioned RX placement. Under multi-queue with enough cores,
-    // give each per-queue forwarder its OWN low CPU (pair K → CPU K, pair
-    // 0 on the BSP) and reserve those cores so the
-    // scheduler steers user-task workers to the REMAINING cores
-    // (`reserve_rx_forwarder_cores`). This spreads RX dispatch across
-    // cores WITHOUT the forwarders contending the AP-biased workers — the
-    // failure mode of naive AP-pinning. The per-segment TCB lookup is off
-    // the global lock (sharded CONN_INDEX), so the forwarders run truly
-    // concurrently. Falls back to all-on-BSP (the prior behaviour) for
-    // single-queue / nosmp / too-few-vCPUs, where partitioning can't help.
-    let online = narf_lib::smp::online_count() as usize;
-    let partition = num_pairs >= 2 && online > num_pairs;
-    if partition {
-        narf_scheduler::reserve_rx_forwarder_cores(num_pairs as u32);
+    // Each forwarder runs on the CPU that takes its queue's interrupt, as
+    // `virtnet_poll` runs in the softirq of the CPU that took it. User-task
+    // workers are steered to the REMAINING cores
+    // (`reserve_rx_forwarder_cores`), so RX dispatch does not contend with
+    // them. The per-segment TCB lookup is off the global lock (sharded
+    // CONN_INDEX), so the forwarders run truly concurrently.
+    let forwarder_cpus = rx_forwarder_cpus(&rx_irq_vectors, num_pairs);
+    let mut reserved = narf_lib::cpumask::CpuMask::EMPTY;
+    for &cpu in &forwarder_cpus {
+        reserved.set(cpu as usize);
     }
+    narf_scheduler::reserve_rx_forwarder_cores(&reserved);
 
     // Spawn one RX forwarder per active pair.
-    for pair_idx in 0..num_pairs {
+    for (pair_idx, target_cpu) in forwarder_cpus.into_iter().enumerate() {
         let rx_prod = Arc::clone(&rx_prod);
         // Each pair parks on its OWN MSI-X vector (`enable_rx_msix_all`
         // made pair K's IRQ affine to pair K's CPU group, as Linux
@@ -4052,10 +4102,8 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         // exhausted, or single-queue) falls back to the polled cadence
         // below — correct, just without the per-queue IRQ fast-path.
         let irq = rx_irq_vectors.get(pair_idx).copied().flatten();
-        // Forwarder's home core (see the partition comment above).
-        let target_cpu = if partition { pair_idx as u32 } else { 0 };
         // Stackful: virtio-net RX pump.
-        narf_scheduler::spawn_stackful_pinned(
+        narf_scheduler::spawn_stackful_pinned_in_domain(
             async move {
                 // Adaptive (NAPI-style) poll cadence. virtio-net MSI-X RX
                 // completions don't always wake us promptly under SLIRP/TCG
@@ -4069,6 +4117,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                 const FAST_ROUNDS: u32 = 64;
                 let mut idle_rounds: u32 = FAST_ROUNDS;
                 let mut fast_rounds: u32 = 0;
+                let mut placement: Option<u32> = None;
                 // `wake_race` diagnostic: register the primary RX forwarder as the
                 // separately-tracked task so its own wake→dispatch tail (the
                 // RX-side blind spot io_next/rxtx_hist can't see) is isolated.
@@ -4077,6 +4126,16 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                     narf_scheduler::wake_race_track(narf_scheduler::current_task_id().raw());
                 }
                 loop {
+                    // The interrupt was moved (`/proc/irq`, irqbalance, a CPU
+                    // that went offline): go with it, as
+                    // `irq_thread_check_affinity` does. The last round's GRO
+                    // flush left nothing behind here, and this one starts on
+                    // the new CPU: a switch in the middle of it would leave the
+                    // segments that GRO holds on the old one.
+                    if irq.is_some_and(|vector| follow_rx_vector(vector, &mut placement)) {
+                        narf_scheduler::yield_now().await;
+                        continue;
+                    }
                     // The GUEST_CSUM verdict and the native XDP program
                     // (`rq->xdp_prog`, read once per NAPI poll) for this
                     // round: `virtnet_xdp_set` changes both at runtime.
@@ -4378,6 +4437,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                 }
             },
             target_cpu,
+            DomainId::DRIVER_0,
         );
     }
 
@@ -4394,14 +4454,20 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // stays poll-based via `link_up()`, as before. Exits when the
     // controller vanishes (detach tombstone).
     if let Some(cfg_v) = config_irq_vector {
-        narf_scheduler::spawn_stackful(async move {
-            loop {
-                let _ = narf_interrupts::wait_for_irq(cfg_v).await;
-                if with_at(idx, |c| c.handle_config_change()).is_none() {
-                    return;
+        // Declared DRIVER_0 (#4011 S4), as the RX/TX forwarders:
+        // virtio-net queues label DRIVER_0 and config handling
+        // only republishes net link state.
+        narf_scheduler::spawn_stackful_in_domain(
+            async move {
+                loop {
+                    let _ = narf_interrupts::wait_for_irq(cfg_v).await;
+                    if with_at(idx, |c| c.handle_config_change()).is_none() {
+                        return;
+                    }
                 }
-            }
-        });
+            },
+            DomainId::DRIVER_0,
+        );
     }
 
     // Single TX forwarder per device. Drains the tx_consumer once
@@ -4415,41 +4481,44 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // into a prepared recycler buffer with the required header room.
     // This is an alternate production ingress, not an allocator-per-packet
     // slow path: an empty TX pool is ordinary backpressure.
-    // Stackful: TX forwarder.
-    narf_scheduler::spawn_stackful(async move {
-        while let Ok(frame) = tx_cons.recv().await {
-            let payload = frame.payload();
-            let plen = payload.len();
-            let meta = frame.tx_meta();
-            if plen == 0 || plen > MAX_TX_TSO_FRAME {
-                continue; // bad frame; drop it
-            }
-            let (pair_idx, hdr_len, mut buf) = match with_at(idx, |c| {
-                let pair_idx = c.tx_pair_for_frame(payload);
-                let hdr_len = c.tx_hdr_len();
-                c.tx_buf_acquire_on(pair_idx)
-                    .map(|buf| (pair_idx, hdr_len, buf))
-            })
-            .flatten()
-            {
-                Some(pair) => pair,
-                None => continue, // bounded TX pool empty; upper layers retry
-            };
-            {
-                let slice = buf.as_mut_slice();
-                if slice.len() < hdr_len + plen {
-                    continue;
+    // Stackful: TX forwarder, declared DRIVER_0 (#4011 S4).
+    narf_scheduler::spawn_stackful_in_domain(
+        async move {
+            while let Ok(frame) = tx_cons.recv().await {
+                let payload = frame.payload();
+                let plen = payload.len();
+                let meta = frame.tx_meta();
+                if plen == 0 || plen > MAX_TX_TSO_FRAME {
+                    continue; // bad frame; drop it
                 }
-                slice[hdr_len..hdr_len + plen].copy_from_slice(payload);
+                let (pair_idx, hdr_len, mut buf) = match with_at(idx, |c| {
+                    let pair_idx = c.tx_pair_for_frame(payload);
+                    let hdr_len = c.tx_hdr_len();
+                    c.tx_buf_acquire_on(pair_idx)
+                        .map(|buf| (pair_idx, hdr_len, buf))
+                })
+                .flatten()
+                {
+                    Some(pair) => pair,
+                    None => continue, // bounded TX pool empty; upper layers retry
+                };
+                {
+                    let slice = buf.as_mut_slice();
+                    if slice.len() < hdr_len + plen {
+                        continue;
+                    }
+                    slice[hdr_len..hdr_len + plen].copy_from_slice(payload);
+                }
+                // tx_dma takes ownership of `buf` and keeps it alive until
+                // the device completes; never wait, never drop early.
+                let _ = with_at(idx, |c| {
+                    c.tx_dma_on_with_meta(pair_idx, buf, plen as u32, meta)
+                });
+                // `frame` (and its DmaBuffer) drops at end of scope.
             }
-            // tx_dma takes ownership of `buf` and keeps it alive until
-            // the device completes; never wait, never drop early.
-            let _ = with_at(idx, |c| {
-                c.tx_dma_on_with_meta(pair_idx, buf, plen as u32, meta)
-            });
-            // `frame` (and its DmaBuffer) drops at end of scope.
-        }
-    });
+        },
+        DomainId::DRIVER_0,
+    );
 
     // The primary controller (registered in the legacy `narf_net::iface`
     // registry above, which the TCP stack consumes via `iface::send` /
@@ -4536,11 +4605,17 @@ fn vnet0_send_fn(frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
 /// hand the buffer straight to that queue with no copy; the TX reaper recycles
 /// it back into the same queue-local pool on completion. Replaces the
 /// slice-into-`buf[tx_hdr_len..]` memcpy `vnet0_send_fn` does.
-fn vnet0_send_frame_zc(frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result<(), ()> {
+fn vnet0_send_frame_zc(mut frame: narf_net::Frame, meta: narf_net::TxMeta) -> Result<(), ()> {
     let len = frame.len() as usize;
     if len == 0 || len > MAX_TX_TSO_FRAME {
         return Err(());
     }
+    // The producer may be another device or CPU-only stack storage. Resolve
+    // the target context without retaining the controller lock across mapping.
+    let (dma, headroom) = with_controller(|c| (c.dma.clone(), c.tx_hdr_len())).ok_or(())?;
+    frame
+        .prepare_dma_at(&dma, headroom as u32)
+        .map_err(|_| ())?;
     // `tx_acquire` built this with `tx_hdr_len` bytes of headroom (the
     // value registered with `enable_zero_copy_tx_pools_with_affinity`), so
     // the body follows the header space at the front of `buf`.
@@ -5093,7 +5168,7 @@ impl VirtioNetPci {
             // headroom to convert in place, so the xdp_frame is a copy; a
             // failure is XDP_DROP.
             XdpAction::RedirectCpu { cpu } => {
-                let dev_rx = narf_net::iface::ifindex_of(name).unwrap_or(0);
+                let dev_rx = narf_net::iface::port_of(name).unwrap_or(0);
                 let queued = classifier::xdp_frame_copy(&XdpFrame::linear(frame), dev_rx)
                     .ok_or(-12)
                     .and_then(|f| classifier::cpu_map_enqueue(cpu, f));
@@ -5145,7 +5220,7 @@ impl VirtioNetPci {
                 let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
                 let (n, exclude) = classifier::take_xdp_broadcast(&mut ports);
                 let ingress = if exclude {
-                    narf_net::iface::ifindex_of(name)
+                    narf_net::iface::port_of(name)
                 } else {
                     None
                 };

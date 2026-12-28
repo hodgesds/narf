@@ -22,17 +22,20 @@ fn record<F: Fixture>(f: &F) -> Result<Vec<u8>, &'static str> {
 type Prepared<F> = (F, Cap<FirmwareBlob, Read>, Cap<FirmwareBlob, Read>);
 fn setup<F: Fixture>(protected: bool, all: bool) -> Result<Prepared<F>, &'static str> {
     let f = F::make(protected, 255, true, true)?;
-    let q = Cap::bootstrap();
+    let q = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_kind(&super::qos::KIND, super::qos_tests::record(&f, 7)?, q, true)
         .map_err(|_| "T2 current all-AC Q source")?;
-    f.stage_ba(super::rx_ba_tests::record(&f)?, Cap::bootstrap())
-        .map_err(|_| "T2 exact retained recipient R")?;
+    f.stage_ba(
+        super::rx_ba_tests::record(&f)?,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+    )
+    .map_err(|_| "T2 exact retained recipient R")?;
     {
         let mut peer = f.peer().lock();
         peer.any_tid = true;
         peer.tx_ba_window = Some(64);
     }
-    let t = Cap::bootstrap();
+    let t = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let bytes = if all {
         record(&f)?
     } else {
@@ -219,7 +222,12 @@ pub(super) fn v1_and_invalid<F: Fixture>() -> Result<(), &'static str> {
             7 => b[58..60].copy_from_slice(&0i16.to_le_bytes()),
             _ => b.truncate(191),
         }
-        if f.stage_tx(b, Cap::bootstrap()).is_ok() {
+        if f.stage_tx(
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        )
+        .is_ok()
+        {
             return Err("T2 malformed/narrow/all-VO envelope accepted");
         }
     }

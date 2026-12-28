@@ -7,7 +7,7 @@ use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};
 use vp9_10_words as d;
 
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     pub(super) async fn prove_vp9_10(
         &mut self,
         observer: &mut impl Observer,

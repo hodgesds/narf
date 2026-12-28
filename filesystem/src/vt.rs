@@ -29,7 +29,7 @@
 //! left in the pixels.
 //! Linux ref: `drivers/tty/vt/vt_ioctl.c`, `include/uapi/linux/vt.h`.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::tcb_map::{TcbMap, TcbSet};
 use alloc::string::String;
 use core::future::Future;
 use core::pin::Pin;
@@ -37,6 +37,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 #[path = "vt_keys.rs"]
 mod keys;
@@ -87,29 +88,29 @@ struct State {
     last: u32,
     /// The VTs that have a console (`vc_cons_allocated`): opened, or switched
     /// to, at least once.
-    allocated: BTreeSet<u32>,
+    allocated: TcbSet<u32>,
     /// Per-VT switch modes set via `VT_SETMODE`.
-    modes: BTreeMap<u32, VtMode>,
-    controllers: BTreeMap<u32, u64>,
+    modes: TcbMap<u32, VtMode>,
+    controllers: TcbMap<u32, u64>,
     /// The VTs in [`KD_GRAPHICS`] (`vc->vc_mode`), set via `KDSETMODE`.
-    graphics: BTreeSet<u32>,
+    graphics: TcbSet<u32>,
     /// A process-controlled active VT must acknowledge before it changes.
     pending: Option<u32>,
     /// Per-VT owner `(uid, gid)`. logind `chown`s a session's VT to the session
     /// user (and back to root on restore); the default is `root:tty` = `(0, 5)`,
     /// matching devtmpfs' `/dev/ttyN`.
-    owners: BTreeMap<u32, (u32, u32)>,
+    owners: TcbMap<u32, (u32, u32)>,
 }
 
 static STATE: IrqSafeSpinLock<State> = IrqSafeSpinLock::new(State {
     active: 1,
     last: 1,
-    allocated: BTreeSet::new(),
-    modes: BTreeMap::new(),
-    controllers: BTreeMap::new(),
-    graphics: BTreeSet::new(),
+    allocated: TcbSet::new(),
+    modes: TcbMap::new(),
+    controllers: TcbMap::new(),
+    graphics: TcbSet::new(),
     pending: None,
-    owners: BTreeMap::new(),
+    owners: TcbMap::new(),
 });
 
 static CURRENT_CONTROLLER: AtomicUsize = AtomicUsize::new(0);
@@ -209,6 +210,7 @@ fn notify_switch(old: u32, target: u32) {
     if show_active() {
         narf_console::fb_release_from_user();
     }
+    crate::vt_blank::mode_changed(target);
     crate::sysfs::notify_tty_active();
     ACTIVE_CHANGED.notify(1);
     post_event(VT_EVENT_SWITCH, old, target);
@@ -349,6 +351,8 @@ pub fn release_display(vt: u32, response: u64) -> Result<(), ()> {
 
 /// `VT_WAITEVENT`'s events (`include/uapi/linux/vt.h`).
 const VT_EVENT_SWITCH: u32 = 0x01;
+pub(crate) const VT_EVENT_BLANK: u32 = 0x02;
+pub(crate) const VT_EVENT_UNBLANK: u32 = 0x04;
 const VT_EVENT_RESIZE: u32 = 0x08;
 const VT_MAX_EVENT: u32 = 0x0F;
 
@@ -357,13 +361,13 @@ const VT_MAX_EVENT: u32 = 0x0F;
 type VtEvent = [u32; 3];
 
 /// `vt_events`: who waits for which events, and what came, by the id of the wait.
-static EVENT_WAITS: IrqSafeSpinLock<BTreeMap<u64, (u32, Option<VtEvent>)>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static EVENT_WAITS: IrqSafeSpinLock<TcbMap<u64, (u32, Option<VtEvent>)>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 static EVENT_POSTED: Readiness = Readiness::new(0);
 
 /// `vt_event_post`. A wait that has not ended yet has the last event that it is
 /// for. Runs under no VT lock.
-fn post_event(event: u32, old: u32, new: u32) {
+pub(crate) fn post_event(event: u32, old: u32, new: u32) {
     let mut wake = false;
     for (mask, got) in EVENT_WAITS.lock().values_mut() {
         if *mask & event != 0 {
@@ -377,9 +381,9 @@ fn post_event(event: u32, old: u32, new: u32) {
     }
 }
 
-/// The text of every VT has another size (`vc_do_resize`).
-pub(crate) fn post_resize() {
-    for vt in (1..=MAX_VT).filter(|&vt| is_allocated(vt)) {
+/// The text of `vt` has another size (`vc_do_resize`).
+pub(crate) fn post_resize(vt: u32) {
+    if is_allocated(vt) {
         post_event(VT_EVENT_RESIZE, vt, vt);
     }
 }
@@ -415,8 +419,7 @@ impl Drop for WaitEvent {
 }
 
 /// `VT_WAITEVENT`: sleep until one of the events in `mask` comes, or a signal
-/// (`EINTR`). A bit that is no event is `EINVAL`. The screen is never blanked, so
-/// `VT_EVENT_BLANK` and `VT_EVENT_UNBLANK` do not come.
+/// (`EINTR`). A bit that is no event is `EINVAL`.
 pub(crate) async fn wait_event(mask: u32) -> Result<VtEvent, crate::FsError> {
     if mask & !VT_MAX_EVENT != 0 {
         return Err(crate::FsError::InvalidData);
@@ -429,25 +432,30 @@ pub(crate) async fn wait_event(mask: u32) -> Result<VtEvent, crate::FsError> {
     wait.await
 }
 
-/// `VT_RESIZE`: `cols` columns and `rows` rows for the text of every VT, 0 for as
-/// many as it has. `EINVAL` if the screen has no room for them.
-pub(crate) fn resize(cols: u16, rows: u16) -> Result<(), crate::FsError> {
+/// `VT_RESIZE`: [`resize`] for every VT there is, up to the first that fails.
+pub(crate) fn resize_all(cols: u16, rows: u16) -> Result<(), crate::FsError> {
+    (1..=MAX_VT)
+        .filter(|&vt| is_allocated(vt))
+        .try_for_each(|vt| resize(vt, cols, rows))
+}
+
+/// `vc_resize`: `cols` columns and `rows` rows for the text of `vt`, 0 for as many as
+/// it has. `EINVAL` if the screen has no room for them.
+pub(crate) fn resize(vt: u32, cols: u16, rows: u16) -> Result<(), crate::FsError> {
     /// `VC_MAXCOL`, `VC_MAXROW`.
     const MOST: u16 = 32767;
     if cols > MOST || rows > MOST {
         return Err(crate::FsError::InvalidData);
     }
-    match narf_console::resize_vt_text(u32::from(cols), u32::from(rows)) {
+    match narf_console::resize_vt_text(vt, u32::from(cols), u32::from(rows)) {
         Some(true) => Ok(()),
         Some(false) => Err(crate::FsError::InvalidData),
         // `dummycon` has nothing to say about it.
         None => {
             let or_same = |new: u16, old: u16| if new == 0 { old } else { new };
-            let was = crate::console_tty::vt_port(1).winsize();
+            let was = crate::console_tty::vt_port(vt).winsize();
             let (cols, rows) = (or_same(cols, was.cols), or_same(rows, was.rows));
-            if (cols, rows) != (was.cols, was.rows) {
-                crate::console_tty::grid_changed(cols, rows);
-            }
+            crate::console_tty::vt_size_changed(vt, cols, rows);
             Ok(())
         }
     }
@@ -577,6 +585,7 @@ pub fn set_kd_mode(vt: u32, mode: u32) -> Result<(), ()> {
         }
     }
     show_active();
+    crate::vt_blank::mode_changed(vt);
     if !graphics {
         narf_console::notify_vt_switch(vt);
     }
@@ -677,6 +686,7 @@ pub fn __reset_for_test() {
     s.pending = None;
     s.owners.clear();
     drop(s);
+    crate::vt_blank::__reset_for_test();
     DONT_SWITCH.store(false, Ordering::Release);
     show_active();
     *KBD.lock() = Kbd::new();
@@ -743,6 +753,8 @@ struct VtKbd {
     default_leds: u8,
     /// `LED_SHOW_IOCTL`: the lamps show what `KDSETLED` said.
     leds_by_ioctl: bool,
+    /// The modes that output of the VT switches, `narf_console::vt::KBD_*`.
+    modes: u8,
 }
 
 impl VtKbd {
@@ -755,6 +767,7 @@ impl VtKbd {
         leds: 0,
         default_leds: 0,
         leds_by_ioctl: false,
+        modes: narf_console::vt::KBD_REPEAT,
     };
 }
 
@@ -764,15 +777,15 @@ struct Kbd {
     /// `ledioctl`: the last `KDSETLED`.
     led_ioctl: u8,
     /// The key maps that `KDSKBENT` made (`K_ALLOCATED`), which start out empty.
-    maps: BTreeSet<u8>,
+    maps: TcbSet<u8>,
     /// Built-in maps a `KDSKBENT(0, K_NOSUCHMAP)` deallocated.
-    removed: BTreeSet<u8>,
+    removed: TcbSet<u8>,
     /// The entries that `KDSKBENT` set.
-    entries: BTreeMap<(u8, u8), u16>,
+    entries: TcbMap<(u8, u8), u16>,
     /// The strings of `func_table[]` that `KDSKBSENT` set.
-    funcs: BTreeMap<u8, alloc::vec::Vec<u8>>,
+    funcs: TcbMap<u8, TcbVec<u8>>,
     /// `accent_table[]`, once `KDSKBDIACR[UC]` has replaced it.
-    accents: Option<alloc::vec::Vec<DiacrUc>>,
+    accents: Option<TcbVec<DiacrUc>>,
     keys: keys::Keys,
 }
 
@@ -781,10 +794,10 @@ impl Kbd {
         Self {
             vts: [VtKbd::BOOT; MAX_VT as usize + 1],
             led_ioctl: 0,
-            maps: BTreeSet::new(),
-            removed: BTreeSet::new(),
-            entries: BTreeMap::new(),
-            funcs: BTreeMap::new(),
+            maps: TcbSet::new(),
+            removed: TcbSet::new(),
+            entries: TcbMap::new(),
+            funcs: TcbMap::new(),
             accents: None,
             keys: keys::Keys::new(),
         }
@@ -898,6 +911,26 @@ pub(crate) fn set_scroll_lock(vt: u32, on: bool) {
     *leds = (*leds & !LED_SCR) | u8::from(on);
 }
 
+/// Switch the modes `on` of VT `vt`'s keyboard on, and `off` off (`set_kbd`, `clr_kbd`).
+pub(crate) fn set_kbd_modes(vt: u32, on: u8, off: u8) {
+    let mut k = KBD.lock();
+    let modes = &mut k.vt(vt).modes;
+    *modes = (*modes | on) & !off;
+}
+
+/// `vt_reset_keyboard`. The lamps show it after [`show_lamps`].
+pub(crate) fn reset_keyboard(vt: u32) {
+    let mut k = KBD.lock();
+    let kbd = k.vt(vt);
+    *kbd = VtKbd {
+        mode: kbd.mode,
+        meta_esc: kbd.meta_esc,
+        leds: kbd.default_leds,
+        default_leds: kbd.default_leds,
+        ..VtKbd::BOOT
+    };
+}
+
 /// `KDGKBLED`: the lock flags of VT `vt`, and in the upper half those that a
 /// reset gives it.
 pub fn kbd_lock_flags(vt: u32) -> u8 {
@@ -968,14 +1001,18 @@ fn set_lamps(all: bool) {
 /// `KDSETLED`, `setledstate`: have the lamps show `lamps` while VT `vt` is in the
 /// foreground, or its lock flags again if that is no set of lamps.
 pub fn set_kbd_lamps(vt: u32, lamps: usize) {
+    choose_lamps(vt, lamps);
+    show_lamps();
+}
+
+/// The part of [`set_kbd_lamps`] that is before [`show_lamps`].
+pub(crate) fn choose_lamps(vt: u32, lamps: usize) {
     let mut k = KBD.lock();
     let by_ioctl = lamps & !7 == 0;
     if by_ioctl {
         k.led_ioctl = lamps as u8;
     }
     k.vt(vt).leds_by_ioctl = by_ioctl;
-    drop(k);
-    show_lamps();
 }
 
 /// `vt_do_kdgkbmeta`.
@@ -1073,13 +1110,13 @@ pub fn get_func(func: u8) -> alloc::vec::Vec<u8> {
 
 /// `KDSKBSENT`: store `s` (already `strndup_user`'d, no NUL).
 pub fn set_func(func: u8, s: alloc::vec::Vec<u8>) {
-    KBD.lock().funcs.insert(func, s);
+    KBD.lock().funcs.insert(func, s.into_iter().collect());
 }
 
 /// `KDGKBDIACRUC`.
 pub fn accents() -> alloc::vec::Vec<DiacrUc> {
     match &KBD.lock().accents {
-        Some(table) => table.clone(),
+        Some(table) => table.iter().copied().collect(),
         None => keys::default_accents().collect(),
     }
 }
@@ -1087,5 +1124,5 @@ pub fn accents() -> alloc::vec::Vec<DiacrUc> {
 /// `KDSKBDIACR[UC]`: replace the accent table (`ct < MAX_DIACR` checked by
 /// the caller).
 pub fn set_accents(table: alloc::vec::Vec<DiacrUc>) {
-    KBD.lock().accents = Some(table);
+    KBD.lock().accents = Some(table.into_iter().collect());
 }

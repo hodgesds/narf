@@ -335,7 +335,7 @@ pub struct AmlFirmware {
 impl Firmware for AmlFirmware {
     fn apmf(&mut self, func: u32, param: Option<&[u8]>) -> Result<Value, FwError> {
         let arg = match param {
-            Some(b) => Value::Buffer(b.to_vec()),
+            Some(b) => Value::Buffer(narf_aml::shared_bytes(b)),
             None => Value::Integer(0),
         };
         let path = format!("{}.APMF", self.device);
@@ -647,8 +647,9 @@ pub enum PmfError {
     NoWindow,
 }
 
-/// Snapshot the state and firmware handle out of the lock, run `f`
-/// with them, and store the state back. AML runs with no lock held.
+/// Run `f` with a copy of the state and the firmware handle, so that AML and
+/// the mailbox waits have no lock around them. Nothing is stored back: the
+/// profile may be another one by then ([`store_profile`]).
 fn with_bound<R>(f: impl FnOnce(&mut State, &mut AmlFirmware) -> R) -> Option<R> {
     let (mut st, mut fw) = {
         let g = PMF.lock();
@@ -660,11 +661,15 @@ fn with_bound<R>(f: impl FnOnce(&mut State, &mut AmlFirmware) -> R) -> Option<R>
             },
         )
     };
-    let r = f(&mut st, &mut fw);
+    Some(f(&mut st, &mut fw))
+}
+
+/// `pmf->current_profile = profile`, before anything is told about it: a push
+/// that starts from here on takes this one.
+fn store_profile(profile: PlatformProfile) {
     if let Some(b) = PMF.lock().as_mut() {
-        b.st.profile = st.profile;
+        b.st.profile = profile;
     }
-    Some(r)
 }
 
 /// The bound mailbox, `MAILBOX` held for each whole batch, its waits as
@@ -706,7 +711,10 @@ static PUSH_WORKER: AtomicBool = AtomicBool::new(false);
 fn defer_push(job: &AtomicBool) {
     job.store(true, Ordering::SeqCst);
     if !PUSH_WORKER.swap(true, Ordering::SeqCst) {
-        narf_scheduler::spawn_stackful(async { push_worker() });
+        narf_scheduler::spawn_stackful_in_domain(
+            async { push_worker() },
+            narf_lib::id::DomainId::ACPI,
+        );
     }
 }
 
@@ -715,14 +723,26 @@ fn defer_push(job: &AtomicBool) {
 fn push_worker() {
     loop {
         loop {
-            if PUSH_SOURCE.swap(false, Ordering::SeqCst) {
+            let (job, pushed) = if PUSH_SOURCE.swap(false, Ordering::SeqCst) {
                 // The source change pushes the limits too.
                 PUSH_LIMITS.store(false, Ordering::SeqCst);
-                with_bound(|st, fw| power_source_changed(st, fw, &mut SharedMailbox));
+                let pushed = with_bound(|st, fw| {
+                    power_source_changed(st, fw, &mut SharedMailbox);
+                    st.profile
+                });
+                (&PUSH_SOURCE, pushed)
             } else if PUSH_LIMITS.swap(false, Ordering::SeqCst) {
-                with_bound(|st, fw| apply_limits(st, source(fw), &mut SharedMailbox));
+                let pushed = with_bound(|st, fw| {
+                    apply_limits(st, source(fw), &mut SharedMailbox);
+                    st.profile
+                });
+                (&PUSH_LIMITS, pushed)
             } else {
                 break;
+            };
+            // A profile set meanwhile may have been pushed before this one.
+            if pushed != profile_get() {
+                job.store(true, Ordering::SeqCst);
             }
         }
         PUSH_WORKER.store(false, Ordering::SeqCst);
@@ -743,9 +763,15 @@ fn profile_get() -> Option<PlatformProfile> {
 /// pushes the limits itself; a caller that cannot sleep tells the BIOS and
 /// leaves the push to the worker, which reads the stored profile.
 fn profile_set(profile: PlatformProfile) -> bool {
+    store_profile(profile);
     if WaitMode::current() == WaitMode::Sleep {
-        return with_bound(|st, fw| set_profile(st, profile, fw, &mut SharedMailbox).is_ok())
+        let ok = with_bound(|st, fw| set_profile(st, profile, fw, &mut SharedMailbox).is_ok())
             .unwrap_or(false);
+        // Somebody else's newer profile may have been pushed before this one.
+        if ok && profile_get() != Some(profile) {
+            defer_push(&PUSH_LIMITS);
+        }
+        return ok;
     }
     let mut deferred = DeferredPush(false);
     let ok =
@@ -805,7 +831,7 @@ pub fn init() -> Result<(), PmfError> {
     *amd_smu::lock(&MAILBOX, WaitMode::Spin) = Some(mailbox);
 
     let mut fw = AmlFirmware {
-        device: device.path.clone(),
+        device: device.path.to_string(),
     };
     let st = probe_state(&mut fw);
     if let Some(st) = &st {
@@ -828,7 +854,11 @@ pub fn init() -> Result<(), PmfError> {
             sps = true;
         }
         if st.hb_interval != 0 && st.version == PMF_IF_V1 {
-            narf_scheduler::spawn(heartbeat_v1(device.path.clone(), st.hb_interval));
+            // On its own stack: `APMF` is AML, which sleeps.
+            narf_scheduler::spawn_stackful_in_domain(
+                heartbeat_v1(device.path.to_string(), st.hb_interval),
+                narf_lib::id::DomainId::ACPI,
+            );
         }
         if st.supported(APMF_FUNC_SBIOS_HEARTBEAT_V2) {
             let _ = heartbeat_v2_load(&mut fw);

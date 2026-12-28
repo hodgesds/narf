@@ -22,6 +22,16 @@
 //!
 //! Return values are Linux's: 0 or a negative errno.
 //!
+//! Two devices that share a power resource change its count and run its `_ON`
+//! and `_OFF` one after the other, under a mutex of the resource (Linux
+//! `resource_lock`). So nobody sees a resource as on whose `_ON` still runs, and
+//! no `_OFF` follows the `_ON` of another device. Another mutex is around the
+//! preparation of a wakeup device (`acpi_device_lock`, `acpi_wakeup_lock`), and
+//! one around the scan of a device (`acpi_scan_lock`). A lock is taken in the
+//! order scan, wakeup, resource, one resource at a time. The spinlocks here
+//! only guard the lists and are never held over a method. A mutex that is not
+//! free for a minute is `-EBUSY`; Linux waits without a limit.
+//!
 //! A `_PRW` whose first element is a package names a GPE block device
 //! (`wakeup.gpe_device`); as in Linux 7.4, where `acpi_install_gpe_block`
 //! has no caller, no ACPI0006 block is ever installed, so ACPICA's
@@ -53,8 +63,10 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering};
 
+use narf_aml::sleep_mutex::SleepMutex;
 use narf_aml::Value;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// ACPI system states (`ACPI_STATE_S0` …).
 pub const ACPI_STATE_S0: u8 = 0;
@@ -78,6 +90,7 @@ const ACPI_SST_SLEEP_CONTEXT: u64 = 4;
 
 const EIO: i32 = 5;
 const ENXIO: i32 = 6;
+const EBUSY: i32 = 16;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 const ENODATA: i32 = 61;
@@ -175,7 +188,7 @@ struct PowerState {
     valid: bool,
     explicit_set: bool,
     /// `_PRx` power resources, in resource order.
-    resources: Vec<String>,
+    resources: TcbVec<TcbString>,
 }
 
 /// `struct acpi_device_wakeup` (`flags.valid`, `gpe_number`,
@@ -215,7 +228,7 @@ pub type WakeNotify = Arc<dyn Fn() + Send + Sync>;
 
 /// One `struct acpi_device`'s PM state.
 pub struct AcpiDevice {
-    path: String,
+    path: TcbString,
     state: IrqSafeSpinLock<DevState>,
     /// `wakeup.flags.notifier_present` + `wakeup.context.func`
     /// (`acpi_add_pm_notifier`).
@@ -286,13 +299,26 @@ pub struct PowerResource {
     pub state: u8,
 }
 
+impl PowerResource {
+    /// On, and nobody needs it.
+    fn is_unused(&self) -> bool {
+        self.ref_count == 0 && self.state == RES_ON
+    }
+}
+
+/// A [`PowerResource`] and its `resource_lock`.
+struct Resource {
+    info: PowerResource,
+    lock: Arc<SleepMutex>,
+}
+
 /// `pm_request_resume(dep->dev)` of one power-resource dependent.
 pub type DependentResume = Arc<dyn Fn() + Send + Sync>;
 
 /// `struct acpi_power_dependent_device`: the dependent (`key`, the
 /// device's identity) of one resource (`path`).
 struct Dependent {
-    resource: String,
+    resource: TcbString,
     key: u64,
     resume: DependentResume,
 }
@@ -300,10 +326,15 @@ struct Dependent {
 /// The ACPI PM state of one firmware namespace.
 pub struct AcpiPm {
     fw: Arc<dyn AcpiFirmware>,
-    devices: IrqSafeSpinLock<Vec<Arc<AcpiDevice>>>,
-    resources: IrqSafeSpinLock<Vec<PowerResource>>,
+    devices: IrqSafeSpinLock<TcbVec<Arc<AcpiDevice>>>,
+    resources: IrqSafeSpinLock<TcbVec<Resource>>,
+    /// `acpi_scan_lock`, for [`AcpiPm::device`].
+    scan_lock: SleepMutex,
+    /// `acpi_wakeup_lock` and `acpi_device_lock`: the prepare and enable counts
+    /// of the wakeup devices and what is done for them.
+    wakeup_lock: SleepMutex,
     /// Every resource's `dependents` list, in add order.
-    dependents: IrqSafeSpinLock<Vec<Dependent>>,
+    dependents: IrqSafeSpinLock<TcbVec<Dependent>>,
     /// [`AcpiPm::acpi_bus_scan`] has scanned the whole namespace.
     scanned_all: core::sync::atomic::AtomicBool,
 }
@@ -378,9 +409,11 @@ impl AcpiPm {
     pub fn new(fw: Arc<dyn AcpiFirmware>) -> Self {
         Self {
             fw,
-            devices: IrqSafeSpinLock::new(Vec::new()),
-            resources: IrqSafeSpinLock::new(Vec::new()),
-            dependents: IrqSafeSpinLock::new(Vec::new()),
+            devices: IrqSafeSpinLock::new(TcbVec::new()),
+            resources: IrqSafeSpinLock::new(TcbVec::new()),
+            scan_lock: SleepMutex::new(),
+            wakeup_lock: SleepMutex::new(),
+            dependents: IrqSafeSpinLock::new(TcbVec::new()),
             scanned_all: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -400,18 +433,24 @@ impl AcpiPm {
     /// (`acpi_add_single_object`); `None` when the namespace has no such
     /// object.
     pub fn device(&self, path: &str) -> Option<Arc<AcpiDevice>> {
-        if let Some(d) = self.devices.lock().iter().find(|d| d.path == path) {
+        if let Some(d) = self.devices.lock().iter().find(|d| d.path.as_str() == path) {
             return Some(d.clone());
         }
         if !self.fw.exists(path) {
             return None;
+        }
+        // One scan at a time: a second one of the same device would take its
+        // references to the power resources twice.
+        let _scan = self.scan_lock.lock().ok()?;
+        if let Some(d) = self.devices.lock().iter().find(|d| d.path.as_str() == path) {
+            return Some(d.clone());
         }
         let dev = Arc::new(self.scan(path));
         // acpi_bus_attach: `power_manageable = states[D0].valid`, then
         // acpi_bus_init_power (a failure drops ACPI PM for the device).
         let _ = self.acpi_bus_init_power(&dev);
         let mut devices = self.devices.lock();
-        if let Some(d) = devices.iter().find(|d| d.path == path) {
+        if let Some(d) = devices.iter().find(|d| d.path.as_str() == path) {
             return Some(d.clone());
         }
         devices.push(dev.clone());
@@ -423,8 +462,8 @@ impl AcpiPm {
         self.resources
             .lock()
             .iter()
-            .find(|r| r.path == path)
-            .cloned()
+            .find(|r| r.info.path == path)
+            .map(|r| r.info.clone())
     }
 
     /// `acpi_add_single_object`'s PM part: `acpi_bus_get_power_flags` then
@@ -440,7 +479,7 @@ impl AcpiPm {
             state: ACPI_STATE_UNKNOWN,
         };
         let dev = AcpiDevice {
-            path: String::from(path),
+            path: TcbString::copy_from_str(path),
             state: IrqSafeSpinLock::new(state),
             notifier: IrqSafeSpinLock::new(None),
         };
@@ -465,7 +504,7 @@ impl AcpiPm {
             {
                 if !items.is_empty() {
                     if let Ok(list) = self.acpi_extract_power_resources(&items, 0) {
-                        ps.resources = list;
+                        ps.resources = list.iter().map(|p| TcbString::copy_from_str(p)).collect();
                     }
                 }
             }
@@ -546,7 +585,7 @@ impl AcpiPm {
                 let (Value::String(device), Value::Integer(gpe)) = (&block[0], &block[1]) else {
                     return None;
                 };
-                (Some(device.clone()), *gpe as u32)
+                (Some(device.to_string()), *gpe as u32)
             }
             Value::Integer(gpe) => (None, *gpe as u32),
             _ => return None,
@@ -600,7 +639,7 @@ impl AcpiPm {
                 .iter()
                 .position(|(o, _)| *o > order)
                 .unwrap_or(list.len());
-            list.insert(at, (order, path.clone()));
+            list.insert(at, (order, path.to_string()));
         }
         Ok(list.into_iter().map(|(_, p)| p).collect())
     }
@@ -608,7 +647,7 @@ impl AcpiPm {
     /// `acpi_add_power_resource`: registered once; its state is read from
     /// `_STA`, or the resource is turned on if that fails.
     fn acpi_add_power_resource(&self, path: &str, system_level: u8, order: u16) {
-        if self.resources.lock().iter().any(|r| r.path == path) {
+        if self.resources.lock().iter().any(|r| r.info.path == path) {
             return;
         }
         let state = match self.get_sta(path) {
@@ -622,15 +661,18 @@ impl AcpiPm {
             }
         };
         let mut resources = self.resources.lock();
-        if resources.iter().any(|r| r.path == path) {
+        if resources.iter().any(|r| r.info.path == path) {
             return;
         }
-        resources.push(PowerResource {
-            path: String::from(path),
-            system_level,
-            order,
-            ref_count: 0,
-            state,
+        resources.push(Resource {
+            info: PowerResource {
+                path: String::from(path),
+                system_level,
+                order,
+                ref_count: 0,
+                state,
+            },
+            lock: Arc::new(SleepMutex::new()),
         });
     }
 
@@ -642,14 +684,25 @@ impl AcpiPm {
         }
     }
 
-    /// `acpi_power_get_state`: the cached state, `_STA` when unknown.
+    /// The `resource_lock` of `path`: `-ENODEV` when it is no known resource.
+    fn resource_lock(&self, path: &str) -> Result<Arc<SleepMutex>, i32> {
+        self.resources
+            .lock()
+            .iter()
+            .find(|r| r.info.path == path)
+            .map(|r| r.lock.clone())
+            .ok_or(-ENODEV)
+    }
+
+    /// `acpi_power_get_state`: the cached state, `_STA` when unknown. Under the
+    /// resource's lock.
     fn acpi_power_get_state(&self, path: &str) -> Result<bool, i32> {
         let cached = self
             .resources
             .lock()
             .iter()
-            .find(|r| r.path == path)
-            .map(|r| r.state);
+            .find(|r| r.info.path == path)
+            .map(|r| r.info.state);
         match cached {
             Some(RES_ON) => Ok(true),
             Some(RES_OFF) => Ok(false),
@@ -665,19 +718,29 @@ impl AcpiPm {
         self.resources
             .lock()
             .iter_mut()
-            .find(|r| r.path == path)
-            .map(f)
+            .find(|r| r.info.path == path)
+            .map(|r| f(&mut r.info))
     }
 
     /// `acpi_power_wakeup_list_init`: an unreferenced resource that is on
     /// is turned off; the lowest system level of the list is returned.
-    fn acpi_power_wakeup_list_init(&self, list: &[String]) -> u8 {
+    fn acpi_power_wakeup_list_init<S: core::ops::Deref<Target = str>>(&self, list: &[S]) -> u8 {
         let mut system_level = 5;
         for path in list {
+            let Ok(lock) = self.resource_lock(path) else {
+                continue;
+            };
+            // "Make sure that the power resource state and its reference
+            // counter value are consistent with each other."
+            let held = lock.lock();
             let refs = self.set_resource(path, |r| (r.ref_count, r.system_level));
             let Some((refs, level)) = refs else {
                 continue;
             };
+            if held.is_err() {
+                system_level = system_level.min(level);
+                continue;
+            }
             if refs == 0 && self.acpi_power_get_state(path) == Ok(true) {
                 let _ = self.__acpi_power_off(path);
             }
@@ -699,7 +762,7 @@ impl AcpiPm {
             .dependents
             .lock()
             .iter()
-            .filter(|d| d.resource == path)
+            .filter(|d| d.resource.as_str() == path)
             .map(|d| d.resume.clone())
             .collect();
         if resumes.len() > 1 {
@@ -731,7 +794,10 @@ impl AcpiPm {
         }
         let mut deps = self.dependents.lock();
         for path in list {
-            if deps.iter().any(|d| d.resource == path && d.key == key) {
+            if deps
+                .iter()
+                .any(|d| d.resource.as_str() == path.as_str() && d.key == key)
+            {
                 continue;
             }
             deps.push(Dependent {
@@ -757,7 +823,7 @@ impl AcpiPm {
         }
         self.dependents
             .lock()
-            .retain(|d| !(d.key == key && list.contains(&d.resource)));
+            .retain(|d| !(d.key == key && list.iter().any(|p| p.as_str() == d.resource.as_str())));
     }
 
     /// The dependents of resource `path` (diagnostics, tests).
@@ -765,7 +831,7 @@ impl AcpiPm {
         self.dependents
             .lock()
             .iter()
-            .filter(|d| d.resource == path)
+            .filter(|d| d.resource.as_str() == path)
             .count()
     }
 
@@ -783,11 +849,19 @@ impl AcpiPm {
             .lock()
             .iter()
             .rev()
-            .filter(|r| r.ref_count == 0 && r.state == RES_ON)
-            .map(|r| r.path.clone())
+            .filter(|r| r.info.is_unused())
+            .map(|r| r.info.path.clone())
             .collect();
         for path in unused {
-            let _ = self.__acpi_power_off(&path);
+            let Ok(lock) = self.resource_lock(&path) else {
+                continue;
+            };
+            let Ok(_held) = lock.lock() else {
+                continue;
+            };
+            if self.set_resource(&path, |r| r.is_unused()) == Some(true) {
+                let _ = self.__acpi_power_off(&path);
+            }
         }
     }
 
@@ -812,8 +886,16 @@ impl AcpiPm {
         0
     }
 
-    /// `acpi_power_on`: one more reference; the first runs `_ON`.
+    /// `acpi_power_on`: one more reference; the first runs `_ON`, and the next
+    /// one waits for that.
     fn acpi_power_on(&self, path: &str) -> i32 {
+        let lock = match self.resource_lock(path) {
+            Ok(lock) => lock,
+            Err(error) => return error,
+        };
+        let Ok(_held) = lock.lock() else {
+            return -EBUSY;
+        };
         let first = self.set_resource(path, |r| {
             r.ref_count += 1;
             r.ref_count == 1
@@ -831,8 +913,16 @@ impl AcpiPm {
         }
     }
 
-    /// `acpi_power_off`: one reference less; the last runs `_OFF`.
+    /// `acpi_power_off`: one reference less; the last runs `_OFF`, and who
+    /// needs the resource again waits for that.
     fn acpi_power_off(&self, path: &str) -> i32 {
+        let lock = match self.resource_lock(path) {
+            Ok(lock) => lock,
+            Err(error) => return error,
+        };
+        let Ok(_held) = lock.lock() else {
+            return -EBUSY;
+        };
         let last = self.set_resource(path, |r| {
             if r.ref_count == 0 {
                 return None;
@@ -855,7 +945,7 @@ impl AcpiPm {
 
     /// `acpi_power_on_list`: in order; on failure the ones already on are
     /// turned off again, in reverse.
-    fn acpi_power_on_list(&self, list: &[String]) -> i32 {
+    fn acpi_power_on_list<S: core::ops::Deref<Target = str>>(&self, list: &[S]) -> i32 {
         for (i, path) in list.iter().enumerate() {
             let result = self.acpi_power_on(path);
             if result != 0 {
@@ -870,7 +960,7 @@ impl AcpiPm {
 
     /// `acpi_power_off_list`: in reverse order; on failure the ones already
     /// off are turned on again.
-    fn acpi_power_off_list(&self, list: &[String]) -> i32 {
+    fn acpi_power_off_list<S: core::ops::Deref<Target = str>>(&self, list: &[S]) -> i32 {
         for (i, path) in list.iter().enumerate().rev() {
             let result = self.acpi_power_off(path);
             if result != 0 {
@@ -884,8 +974,13 @@ impl AcpiPm {
     }
 
     /// `acpi_power_get_list_state`: on iff every resource is on.
-    fn acpi_power_get_list_state(&self, list: &[String]) -> Result<bool, i32> {
+    fn acpi_power_get_list_state<S: core::ops::Deref<Target = str>>(
+        &self,
+        list: &[S],
+    ) -> Result<bool, i32> {
         for path in list {
+            let lock = self.resource_lock(path)?;
+            let _held = lock.lock().map_err(|_| -EBUSY)?;
             if !self.acpi_power_get_state(path)? {
                 return Ok(false);
             }
@@ -1327,6 +1422,9 @@ impl AcpiPm {
     /// preparation turns the wake power resources on and runs
     /// `_DSW(1, sleep_state, 3)`.
     pub fn acpi_enable_wakeup_device_power(&self, dev: &AcpiDevice, sleep_state: u8) -> i32 {
+        let Ok(_wakeup) = self.wakeup_lock.lock() else {
+            return -EBUSY;
+        };
         let resources = {
             let mut s = dev.state.lock();
             let Some(w) = s.wakeup.as_mut().filter(|w| w.valid) else {
@@ -1357,6 +1455,9 @@ impl AcpiPm {
     /// `acpi_disable_wakeup_device_power(dev)`: the last undo runs
     /// `_DSW(0, 0, 0)` and turns every wake resource off.
     pub fn acpi_disable_wakeup_device_power(&self, dev: &AcpiDevice) -> i32 {
+        let Ok(_wakeup) = self.wakeup_lock.lock() else {
+            return -EBUSY;
+        };
         let resources = {
             let mut s = dev.state.lock();
             let Some(w) = s.wakeup.as_mut().filter(|w| w.valid) else {
@@ -1389,6 +1490,9 @@ impl AcpiPm {
 
     /// `__acpi_device_wakeup_enable(adev, target_state)`.
     pub fn acpi_device_wakeup_enable(&self, dev: &AcpiDevice, target_state: u8) -> i32 {
+        let Ok(_wakeup) = self.wakeup_lock.lock() else {
+            return -EBUSY;
+        };
         let enabled = dev.wakeup().map_or(0, |w| w.enable_count);
         // Re-run the preparation in case it depends on subordinate devices.
         if enabled > 0 {
@@ -1424,6 +1528,9 @@ impl AcpiPm {
 
     /// `acpi_device_wakeup_disable(adev)`.
     pub fn acpi_device_wakeup_disable(&self, dev: &AcpiDevice) {
+        let Ok(_wakeup) = self.wakeup_lock.lock() else {
+            return;
+        };
         let Some(w) = dev.wakeup() else {
             return;
         };
@@ -1489,7 +1596,13 @@ impl AcpiPm {
         if value != ACPI_NOTIFY_DEVICE_WAKE {
             return false;
         }
-        let Some(adev) = self.devices.lock().iter().find(|d| d.path == path).cloned() else {
+        let Some(adev) = self
+            .devices
+            .lock()
+            .iter()
+            .find(|d| d.path.as_str() == path)
+            .cloned()
+        else {
             return false;
         };
         let func = adev.notifier.lock().clone();
@@ -1518,7 +1631,7 @@ impl AcpiPm {
                 d.wakeup()
                     .is_some_and(|w| w.valid && w.gpe_device.is_none() && w.gpe == gpe)
             })
-            .map(|d| d.path.clone())
+            .map(|d| String::from(d.path.as_str()))
             .collect();
         for path in &targets {
             if self.is_firmware() {
@@ -1544,7 +1657,7 @@ impl AcpiPm {
     // ── wakeup.c / sleep.c ────────────────────────────────────────────
 
     fn wakeup_devices(&self, sleep_state: u8) -> Vec<(Arc<AcpiDevice>, u32)> {
-        let devices = self.devices.lock().clone();
+        let devices: Vec<Arc<AcpiDevice>> = self.devices.lock().iter().cloned().collect();
         devices
             .into_iter()
             .filter_map(|d| {
@@ -1626,7 +1739,7 @@ pub fn cached_firmware_device(path: &str) -> Option<Arc<AcpiDevice>> {
         .devices
         .lock()
         .iter()
-        .find(|d| d.path == path)
+        .find(|d| d.path.as_str() == path)
         .cloned()
 }
 
@@ -1635,7 +1748,7 @@ pub fn cached_firmware_device(path: &str) -> Option<Arc<AcpiDevice>> {
 #[doc(hidden)]
 pub fn __test_forget_firmware_device(path: &str) {
     if let Some(pm) = FIRMWARE.get() {
-        pm.devices.lock().retain(|d| d.path != path);
+        pm.devices.lock().retain(|d| d.path.as_str() != path);
     }
 }
 

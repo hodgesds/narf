@@ -45,7 +45,8 @@ fn smoke_bus_msix_state_survives_power_loss() -> TestResult {
     // SAFETY: the owned window outlives the scoped ECAM map.
     let _mapping =
         unsafe { crate::ecam::__test_windows(&[(cfg, words.as_mut_ptr().cast(), 4096)]) };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let entries = [
         [0xfee0_1000, 0, 0x41, 0],
         [0xfee0_2000, 0, 0x42, 1],
@@ -229,7 +230,8 @@ fn smoke_bus_msi_activation_and_user_moves_follow_the_core() -> TestResult {
         let _ = narf_interrupts::vector::free(v);
         return TestResult::Skip("no free vector");
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let r = (|| {
         // SAFETY: the test owns the RAM table.
         unsafe { t.activate_vector(1, v, None) }.map_err(|_| "activate_vector failed")?;

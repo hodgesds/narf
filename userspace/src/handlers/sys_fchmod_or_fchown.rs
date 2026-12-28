@@ -81,7 +81,7 @@ pub(crate) fn fchmod_fd(ctx: &mut dyn TrapContext, fd: u32, mode: u64, allow_pat
     };
     match poll_blocking(ops.set_perms(mode)) {
         Some(Ok(())) => {
-            crate::mqueue::notify_attrib_fd(task, fd, &*ops);
+            crate::fsnotify::hooks::changed_file(&file, &*ops, crate::fsnotify::bits::ATTRIB);
             ctx.set_return(SyscallReturn::ok(0));
         }
         Some(Err(error)) => {
@@ -136,6 +136,14 @@ pub(crate) fn fchown_fd(
         ctx.set_return(errno_ret(errno));
         return;
     }
+    let changes = requested_uid != u32::MAX || requested_gid != u32::MAX;
+    let name = crate::mqueue::fd_name(task, fd);
+    let key = name.and_then(|name| xattr_name_key(&name, Some(&ops)));
+    let old = (old_uid, old_gid);
+    if let Err(errno) = chown_kill_privs(task, &*ops, key.as_deref(), old, changes) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let uid = if requested_uid == u32::MAX {
         old_uid
     } else {
@@ -149,7 +157,9 @@ pub(crate) fn fchown_fd(
     match poll_blocking(ops.set_owners(uid, gid)) {
         Some(Ok(())) => {
             chown_drop_sgid(task, &*ops, (old_uid, old_gid));
-            crate::mqueue::notify_attrib_fd(task, fd, &*ops);
+            if changes {
+                crate::fsnotify::hooks::changed_file(&file, &*ops, crate::fsnotify::bits::ATTRIB);
+            }
             ctx.set_return(SyscallReturn::ok(0));
         }
         Some(Err(error)) => {

@@ -10,12 +10,12 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::PhysAddr;
 
 fn bounded_codec_and_single_execution() -> TestResult {
-    let large = Value::Package(vec![
+    let large = Value::Package(narf_aml::shared_vec_of([
         Value::Integer(2),
-        Value::Package((0..150).map(Value::Integer).collect()),
+        Value::Package(narf_aml::shared_vec_of((0..150).map(Value::Integer))),
         Value::String("board".into()),
-        Value::Buffer(vec![1, 2, 3]),
-    ]);
+        Value::Buffer(narf_aml::shared_vec_of([1, 2, 3])),
+    ]));
     let bytes = match encode(&large) {
         Ok(bytes) => bytes,
         Err(_) => return TestResult::Fail("EWRD-sized AML tree rejected"),
@@ -63,14 +63,20 @@ fn bounded_codec_and_single_execution() -> TestResult {
     malformed[..8].copy_from_slice(&3u64.to_le_bytes());
     malformed[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
     if abi::decode(&malformed).is_ok()
-        || encode(&Value::Package(vec![Value::Integer(0); abi::MAX_NODES])).is_ok()
-        || encode(&Value::Buffer(vec![0; abi::MAX_PAYLOAD + 1])).is_ok()
+        || encode(&Value::Package(narf_aml::shared_vec_of(
+            core::iter::repeat_n(Value::Integer(0), abi::MAX_NODES),
+        )))
+        .is_ok()
+        || encode(&Value::Buffer(narf_aml::shared_vec_of(
+            core::iter::repeat_n(0, abi::MAX_PAYLOAD + 1),
+        )))
+        .is_ok()
     {
         return TestResult::Fail("firmware node/payload budget ignored");
     }
     let mut deep = Value::Integer(1);
     for _ in 0..=abi::MAX_DEPTH {
-        deep = Value::Package(vec![deep]);
+        deep = Value::Package(narf_aml::shared_vec_of([deep]));
     }
     if encode(&deep).is_ok() {
         return TestResult::Fail("firmware depth budget ignored");
@@ -185,8 +191,10 @@ fn native_endpoint() -> Result<(), &'static str> {
     let device = endpoint.device(0);
     let absent = missing.device(1);
     narf_bus::registry::install(vec![device, absent]);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
-    let absent_cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
+    let absent_cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     narf_bus::driver_match::__install_module_pci_device_for_test(OWNER, TOKEN, device, cap);
     narf_bus::driver_match::__install_module_pci_device_for_test(
         OWNER,
@@ -227,7 +235,8 @@ fn native_endpoint() -> Result<(), &'static str> {
     }
     let response = query(OWNER, TOKEN, abi::ACPI, 1).map_err(|_| "pre-retirement query")?;
     narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
-    let replacement = Cap::<BusDeviceCap, Write>::bootstrap();
+    let replacement = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     narf_bus::driver_match::__install_module_pci_device_for_test(OWNER, TOKEN, device, replacement);
     let mut out = [0xa5; 64];
     let mut needed = usize::MAX;

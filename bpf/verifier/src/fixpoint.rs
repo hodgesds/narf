@@ -63,7 +63,9 @@ use crate::kfunc::{
     MAP_HANDLE_TYPE_KEY,
 };
 use crate::liveness::{self, Masks};
-use crate::state::{weaker_domain, AbsState, AbsValue, PtrClass, PtrVal, Ref, Stack, NO_REF};
+use crate::state::{
+    weaker_domain, AbsState, AbsValue, PtrClass, PtrVal, Ref, Stack, NO_REF, SLOT_BYTES,
+};
 use crate::{
     BareAccessSite, FaultSite, KfuncCallSite, MapDesc, Program, SubprogInfo, TypedLoadSite,
     VerifiedProgram, VerifyError, MAX_STACK_BYTES,
@@ -1214,6 +1216,9 @@ impl Analysis<'_, '_> {
                 if !st.stack.is_initialized(a, size.bytes()) {
                     return Err(VerifyError::UninitStack { at, off: a });
                 }
+                if !is_whole_slot(a, size) {
+                    self.keep_pointers(st, at, a, size.bytes())?;
+                }
                 st.stack.read(a, size)
             }
             (PtrClass::Stack, Resolved::StackRange { lo, hi }) => {
@@ -1225,6 +1230,7 @@ impl Analysis<'_, '_> {
                 if !st.stack.is_initialized(lo, len) {
                     return Err(VerifyError::UninitStack { at, off: lo });
                 }
+                self.keep_pointers(st, at, lo, len)?;
                 // The frame has to be deep enough for every byte the load
                 // could reach. Ordinarily the writes that initialised the range
                 // already said so, but that is a fact about a *different*
@@ -1271,17 +1277,31 @@ impl Analysis<'_, '_> {
         let value = match self.source(st, at, src, true)? {
             // A store narrower than a doubleword cannot preserve a pointer, so
             // the slot records bytes rather than a value.
-            AbsValue::Ptr(_) if size != Size::Dw => AbsValue::UNKNOWN_SCALAR,
+            AbsValue::Ptr(_) if size != Size::Dw => {
+                if !self.prog.allow_ptr_leaks {
+                    return Err(VerifyError::PointerLeak { at });
+                }
+                AbsValue::UNKNOWN_SCALAR
+            }
             v => v,
         };
         let class = self.get_ptr(st, at, dst)?.class;
         let resolved = self.access(st, at, dst, off, size, true, None)?;
+        // check_mem_access: "R%d leaks addr into mem".
+        let spills = matches!((class, resolved), (PtrClass::Stack, Resolved::Const(_)));
+        if !self.prog.allow_ptr_leaks && !spills && value.as_ptr().is_some() {
+            return Err(VerifyError::PointerLeak { at });
+        }
         match (class, resolved) {
             (PtrClass::Stack, Resolved::Const(a)) => {
+                if !is_whole_slot(a, size) {
+                    self.keep_pointers(st, at, a, size.bytes())?;
+                }
                 st.stack.write(a, size, value);
                 self.note_depth(st.stack.depth);
             }
             (PtrClass::Stack, Resolved::StackRange { lo, hi }) => {
+                self.keep_pointers(st, at, lo, (hi - lo) as u64)?;
                 // A store nobody can place defines nothing and preserves
                 // nothing — see `Stack::write_maybe` for why those are two
                 // separate statements and why only one of them is obvious.
@@ -1289,6 +1309,17 @@ impl Analysis<'_, '_> {
                 self.note_depth(st.stack.depth);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// For a program that may not hand on the address in a pointer: refuse to take
+    /// or replace the frame's bytes `[off, off + len)` as mere bytes if they are of
+    /// a spilled one (`check_stack_range_initialized`, "attempt to corrupt spilled
+    /// pointer on stack").
+    fn keep_pointers(&self, st: &AbsState, at: u32, off: i64, len: u64) -> Result<(), VerifyError> {
+        if !self.prog.allow_ptr_leaks && st.stack.holds_pointer(off, len) {
+            return Err(VerifyError::PointerLeak { at });
         }
         Ok(())
     }
@@ -1318,10 +1349,12 @@ impl Analysis<'_, '_> {
         let width = AbsValue::Scalar(Scalar::unsigned_bits(size.bits()));
         match (class, resolved) {
             (PtrClass::Stack, Resolved::Const(a)) => {
+                self.keep_pointers(st, at, a, size.bytes())?;
                 st.stack.write(a, size, width);
                 self.note_depth(st.stack.depth);
             }
             (PtrClass::Stack, Resolved::StackRange { lo, hi }) => {
+                self.keep_pointers(st, at, lo, (hi - lo) as u64)?;
                 st.stack.write_maybe(lo, hi);
                 self.note_depth(st.stack.depth);
             }
@@ -2003,6 +2036,8 @@ impl Analysis<'_, '_> {
                     self.note_depth(st.stack.depth);
                 } else if !st.stack.is_initialized(off, len_max) {
                     return Err(VerifyError::UninitStack { at, off });
+                } else {
+                    self.keep_pointers(st, at, off, len_max)?;
                 }
             }
             PtrClass::Mem | PtrClass::MapValue | PtrClass::Ctx => {
@@ -2237,6 +2272,12 @@ impl Analysis<'_, '_> {
         }
         Ok(Some(out))
     }
+}
+
+/// Whether an access of `size` at the frame offset `off` is of one whole slot,
+/// which a pointer is spilled to and filled from.
+fn is_whole_slot(off: i64, size: Size) -> bool {
+    size == Size::Dw && off % SLOT_BYTES as i64 == 0
 }
 
 /// Whether a non-null base shifted by `p.off` is certainly not zero.

@@ -185,7 +185,7 @@ async fn rx_task(dev: Arc<MeiDev>, handle: MeiClHandle, generation: u64) {
                 Ok(0) => active = true,
                 Ok(n) => {
                     active = true;
-                    SAP.handle_me_msg(&buf[..n]);
+                    SAP.handle_me_msg_of(generation, &buf[..n]);
                 }
                 // -EAGAIN: nothing more; anything else is a link or
                 // connection loss the bus answers with a remove.

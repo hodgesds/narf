@@ -131,18 +131,25 @@ impl Interrupts {
         }
         let ptr = &*shared as *const IrqSafeSpinLock<Shared>;
         let mut cookies = alloc::vec::Vec::new();
-        dispatch::install_handler_named(vectors[0], "i40e-admin", ptr as u64, admin_handler);
+        dispatch::install_handler_named_domain(
+            vectors[0],
+            "i40e-admin",
+            ptr as u64,
+            admin_handler,
+            9,
+        );
         dispatch::enable_irq(vectors[0]);
         for q in 0..count {
             let cookie = Box::new(QueueCookie {
                 shared: ptr,
                 queue: q,
             });
-            dispatch::install_handler_named(
+            dispatch::install_handler_named_domain(
                 vectors[q as usize + 1],
                 "i40e-queue",
                 &*cookie as *const QueueCookie as u64,
                 queue_handler,
+                9,
             );
             dispatch::enable_irq(vectors[q as usize + 1]);
             cookies.push(cookie);
@@ -169,17 +176,18 @@ impl Interrupts {
         let mut vectors = alloc::vec::Vec::new();
         let mut cookies = alloc::vec::Vec::new();
         let admin = vector::alloc().unwrap();
-        dispatch::install_handler_named(admin, "i40e-admin", ptr as u64, admin_handler);
+        dispatch::install_handler_named_domain(admin, "i40e-admin", ptr as u64, admin_handler, 9);
         dispatch::enable_irq(admin);
         vectors.push(admin);
         for queue in 0..count {
             let v = vector::alloc().unwrap();
             let cookie = Box::new(QueueCookie { shared: ptr, queue });
-            dispatch::install_handler_named(
+            dispatch::install_handler_named_domain(
                 v,
                 "i40e-queue",
                 &*cookie as *const QueueCookie as u64,
                 queue_handler,
+                9,
             );
             dispatch::enable_irq(v);
             vectors.push(v);
@@ -377,7 +385,13 @@ mod tests {
         let qcookie = &*queue_cookie as *const QueueCookie as u64;
         let vector = vector::alloc().unwrap();
         dispatch::enable_irq(vector);
-        dispatch::install_handler_named(vector, "i40e-queue-test", qcookie, queue_handler);
+        dispatch::install_handler_named_domain(
+            vector,
+            "i40e-queue-test",
+            qcookie,
+            queue_handler,
+            9,
+        );
         let mut activity = pin!(narf_interrupts::wait::wait_for_irq(vector));
         // Trigger between the caller's empty-queue observation and first poll.
         dispatch::on_irq(vector);

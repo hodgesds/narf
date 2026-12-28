@@ -58,12 +58,15 @@ pub(crate) fn sys_timerfd_create(ctx: &mut dyn TrapContext) {
     let tfd = crate::io_mux::TimerFd::with_clockid(clockid);
     timerfd_arc_register(&tfd);
     let task = current_task_id();
-    let new_fd = match fd::install(task, crate::fd::FdEntry {
+    let new_fd = match fd::install(
+        task,
+        crate::fd::FdEntry {
             ops: tfd,
             offset: 0,
             flags: install_flags,
             status_flags,
-        }) {
+        },
+    ) {
         Some(n) => n,
         None => {
             // `fs/timerfd.c::SYSCALL_DEFINE2(timerfd_create)` finishes with

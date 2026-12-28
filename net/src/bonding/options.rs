@@ -18,7 +18,7 @@ use super::{
     BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB,
     BOND_TX_QUEUES, EACCES, EBUSY, EINVAL, ENODEV, ENOTEMPTY, EPERM,
 };
-use crate::iface::{self, dev_valid_name};
+use crate::iface::{self, dev_valid_name, DevUid};
 use crate::netlink_route::link_ops;
 
 /// `BOND_OPT_*` (include/net/bond_options.h).
@@ -72,8 +72,8 @@ pub(super) enum Input<'a> {
     Str(&'a str),
     /// `bond_opt_initextra` with an IPv6 address.
     Addr6([u8; 16]),
-    /// `bond_opt_slave_initval`: a slave's ifindex and its value.
-    Slave(u32, u32),
+    /// `bond_opt_slave_initval`: a slave and its value.
+    Slave(DevUid, u32),
 }
 
 const DEFAULT: u8 = 1 << 0;
@@ -609,11 +609,11 @@ fn set_raw(bond: &Arc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
         (Opt::ActiveSlave, Input::Str(text)) => active_slave_set(bond, text),
         (Opt::QueueId, Input::Str(text)) => queue_id_set(bond, text).ok_or(EPERM),
         (Opt::Slaves, Input::Str(text)) => slaves_set(bond, text),
-        (Opt::Prio, Input::Slave(ifindex, prio)) => prio_set(bond, ifindex, prio as i32),
-        (Opt::ActorPortPrio, Input::Slave(ifindex, prio)) => {
+        (Opt::Prio, Input::Slave(uid, prio)) => prio_set(bond, uid, prio as i32),
+        (Opt::ActorPortPrio, Input::Slave(uid, prio)) => {
             // `bond_option_actor_port_prio_set`.
             let mut s = bond.state.lock();
-            s.slave_mut(ifindex).ok_or(ENODEV)?.ad.port_priority = prio as u16;
+            s.slave_mut(uid).ok_or(ENODEV)?.ad.port_priority = prio as u16;
             drop(s);
             ad::update_ad_actor_settings(bond);
             Ok(())
@@ -624,11 +624,11 @@ fn set_raw(bond: &Arc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
 
 /// `bond_option_prio_set`: with a primary slave a priority "will not affect
 /// failover re-selection".
-fn prio_set(bond: &Arc<BondDev>, ifindex: u32, prio: i32) -> Result<(), i32> {
+fn prio_set(bond: &Arc<BondDev>, uid: DevUid, prio: i32) -> Result<(), i32> {
     let select = {
         let mut s = bond.state.lock();
-        s.slave_mut(ifindex).ok_or(ENODEV)?.prio = prio;
-        s.primary == 0
+        s.slave_mut(uid).ok_or(ENODEV)?.prio = prio;
+        s.primary == DevUid::NONE
     };
     if select {
         bond_select_active_slave(bond);
@@ -734,14 +734,14 @@ fn primary_set(bond: &Arc<BondDev>, name: &str) {
         let mut s = bond.state.lock();
         // `strscpy_pad(bond->params.primary, primary, IFNAMSIZ)`.
         s.params.primary = String::from(name.get(..15).unwrap_or(name));
-        let ifindex = s.slaves.iter().find(|sl| sl.name == name);
-        let ifindex = ifindex.map_or(0, |sl| sl.ifindex);
-        let had = s.primary != 0;
-        s.primary = ifindex;
-        if ifindex != 0 {
+        let uid = s.slaves.iter().find(|sl| *sl.ifname() == *name);
+        let uid = uid.map_or(DevUid::NONE, |sl| sl.uid);
+        let had = s.primary != DevUid::NONE;
+        s.primary = uid;
+        if uid != DevUid::NONE {
             s.force_primary = true;
         }
-        name.is_empty() || ifindex != 0 || had
+        name.is_empty() || uid != DevUid::NONE || had
     };
     if select {
         bond_select_active_slave(bond);
@@ -753,30 +753,30 @@ fn primary_set(bond: &Arc<BondDev>, name: &str) {
 fn active_slave_set(bond: &Arc<BondDev>, text: &str) -> Result<(), i32> {
     let name = first_word(text, 15);
     if name.is_empty() || text.starts_with('\n') {
-        bond_change_active_slave(bond, 0);
+        bond_change_active_slave(bond, DevUid::NONE);
         bond_select_active_slave(bond);
         return Ok(());
     }
     let dev = dev_get_by_name(bond, name).ok_or(ENODEV)?;
     let (curr, link_up) = {
         let s = bond.state.lock();
-        let sl = s.slave(dev.ifindex).ok_or(EINVAL)?;
+        let sl = s.slave(dev.uid).ok_or(EINVAL)?;
         (s.curr_active, sl.link == BOND_LINK_UP)
     };
-    if curr == dev.ifindex {
+    if curr == dev.uid {
         return Ok(());
     }
-    if curr == 0 || !link_up || !slave_dev_is_up(&dev) {
+    if curr == DevUid::NONE || !link_up || !slave_dev_is_up(&dev) {
         return Err(EINVAL);
     }
-    bond_change_active_slave(bond, dev.ifindex);
+    bond_change_active_slave(bond, dev.uid);
     Ok(())
 }
 
 /// `__dev_get_by_name(dev_net(bond->dev), name)`.
 fn dev_get_by_name(bond: &BondDev, name: &str) -> Option<iface::NetIfaceSnapshot> {
     let ns = bond.dev()?.net_ns_id;
-    iface::lookup_in(ns, name)
+    iface::dev_get_by_name(ns, name)
 }
 
 /// `bond_option_queue_id_set`: `<slave>:<queue>`, each queue but 0 for one
@@ -789,11 +789,11 @@ fn queue_id_set(bond: &BondDev, text: &str) -> Option<()> {
     }
     let dev = dev_get_by_name(bond, name)?;
     let mut s = bond.state.lock();
-    let taken = |sl: &super::Slave| sl.ifindex != dev.ifindex && queue != 0 && sl.queue_id == queue;
+    let taken = |sl: &super::Slave| sl.uid != dev.uid && queue != 0 && sl.queue_id == queue;
     if s.slaves.iter().any(taken) {
         return None;
     }
-    s.slave_mut(dev.ifindex)?.queue_id = queue;
+    s.slave_mut(dev.uid)?.queue_id = queue;
     Some(())
 }
 
@@ -809,8 +809,8 @@ fn slaves_set(bond: &Arc<BondDev>, text: &str) -> Result<(), i32> {
     }
     let dev = dev_get_by_name(bond, name).ok_or(ENODEV)?;
     if add {
-        bond_enslave(bond, name)
+        bond_enslave(bond, &dev.name)
     } else {
-        bond_release_one(bond, dev.ifindex, None, None, false, false)
+        bond_release_one(bond, dev.uid, None, None, false, false)
     }
 }

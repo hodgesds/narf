@@ -9,7 +9,7 @@
 //! methods, literal data and checked plain Fields. Unsupported semantics,
 //! helper failures and hardware-access failures are errors, never zero/no-op.
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use crate::{AmlError, AmlNode, NameValue, NodeKind, Value};
 
@@ -55,11 +55,13 @@ impl Completion {
 }
 
 pub fn evaluate_object(path: &str, args: &[Value]) -> Result<Value, Error> {
+    let _scope = crate::sync::evaluation_scope()?;
     let node = crate::find_node(path).ok_or(Error::Missing)?;
     Context::new()?.node(node, args)?.required_value()
 }
 
 pub fn evaluate_method(path: &str, args: &[Value]) -> Result<Completion, Error> {
+    let _scope = crate::sync::evaluation_scope()?;
     let node = crate::find_node(path).ok_or(Error::Missing)?;
     if node.kind != NodeKind::Method {
         return Err(Error::Unsupported);
@@ -77,16 +79,16 @@ struct Context {
 }
 
 struct Frame {
-    scope: String,
-    args: Vec<Value>,
+    scope: narf_lib::tcb_arena::TcbString,
+    args: narf_lib::tcb_arena::TcbVec<Value>,
     locals: [Option<Value>; 8],
 }
 
 impl Frame {
     fn new(scope: &str, args: &[Value]) -> Self {
         Self {
-            scope: String::from(scope),
-            args: args.to_vec(),
+            scope: narf_lib::tcb_arena::TcbString::copy_from_str(scope),
+            args: args.iter().cloned().collect(),
             locals: core::array::from_fn(|_| None),
         }
     }
@@ -266,11 +268,12 @@ impl Context {
             NameValue::Integer(value) => Ok(self.truncate(Value::Integer(value))),
             NameValue::String(value) if value.len() <= MAX_BYTES => Ok(Value::String(value)),
             NameValue::Buffer(value) if value.len() <= MAX_BYTES => Ok(Value::Buffer(value)),
-            NameValue::Package(values) if values.len() <= MAX_ELEMENTS => values
-                .into_iter()
-                .map(|value| self.stored(value, scope))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::Package),
+            NameValue::Package(values) if values.len() <= MAX_ELEMENTS => {
+                crate::shared::try_shared_vec_of(
+                    values.into_iter().map(|value| self.stored(value, scope)),
+                )
+                .map(Value::Package)
+            }
             NameValue::Unparsed { offset, length } => {
                 let bytes = Self::bytes(offset, length)?;
                 let mut cursor = Cursor::new(&bytes);
@@ -498,7 +501,7 @@ impl Context {
                     }
                 }
                 core::str::from_utf8(&cursor.bytes[start..cursor.pos - 1])
-                    .map(|s| Value::String(String::from(s)))
+                    .map(|s| Value::String(crate::shared::SharedString::from(s)))
                     .map_err(|_| Error::Unsupported)
             }
             0x60..=0x67 => frame.locals[usize::from(op - 0x60)]
@@ -519,13 +522,13 @@ impl Context {
                     if size > MAX_BYTES || end - cursor.pos > size {
                         return Err(Error::Bounds);
                     }
-                    let mut bytes = alloc::vec![0; size];
+                    let mut bytes = crate::shared::shared_vec_of(core::iter::repeat_n(0u8, size));
                     bytes[..end - cursor.pos].copy_from_slice(&cursor.bytes[cursor.pos..end]);
                     cursor.pos = end;
                     Value::Buffer(bytes)
                 } else {
                     let count = usize::from(cursor.byte()?);
-                    let mut values = Vec::with_capacity(count);
+                    let mut values = crate::shared::shared_vec();
                     for _ in 0..count {
                         values.push(self.package_element(cursor, frame)?);
                     }

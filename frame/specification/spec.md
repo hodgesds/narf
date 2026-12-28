@@ -58,6 +58,21 @@ steal-policy selector before queue initialization. Absent or unknown values
 retain the existing NUMA-aware default; runtime policy installation remains
 capability-gated by the scheduler.
 
+`kthreads=any|boot` says where a kernel task runs whose spawner names no CPU
+(`narf_scheduler::set_kthreads_default`, read before the scheduler starts).
+`any` is the default, as in Linux. `boot` puts these tasks on the boot CPU, one
+at a time: if a freeze goes away with it, two kernel tasks that run at once are
+the cause. Tasks that name their CPUs stay there either way. A kernel-test boot
+takes `boot` unless the argument is given, because its tests run their own CPU's
+queue by hand.
+
+The tasks that initcalls spawn without naming a CPU stay on the boot CPU until
+all initcalls are done. Then the frame calls `narf_scheduler::release_boot_tasks`,
+once on every boot path: before the executor of the boot CPU starts, before the
+kernel tests, and before `boot-smoke` waits for the tasks. So measured boot,
+which an initcall spawns early in the last stage, sees every firmware blob that
+later initcalls load.
+
 ```rust
 pub struct CpuLocal {
     id: CpuId,
@@ -137,7 +152,8 @@ On aarch64, restorer-based Linux signal handlers receive an `rt_sigframe`
 with Linux arm64 ucontext/GPR offsets and an FPSIMD context record. Delivery
 uses guarded user copies before publishing the handler's PC/SP/LR. `rt_sigreturn`
 snapshots the user frame once and validates user addresses, alignment, context
-records and EL0-only PSTATE before restoring GPR/FP state. It never restores
+records and EL0-only PSTATE, less the bit of a single step that the signal came
+into, before restoring GPR/FP state. It never restores
 kernel domain-control state from user memory. The existing NARF non-restorer
 signal entry remains separate. On both architectures a signal frame is written
 and read back with a check of the whole range, by `narf_userspace::signal_frame`
@@ -346,7 +362,8 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   and reset, hits of the task's breakpoints are recorded in its virtual DR6, and
   the interrupted instruction resumes. DR7 is clear for its duration, so no #DB
   nests on the #DB stack.
-- Anonymous user demand faults that hit the protected memory reserve may yield
+- User demand faults and copy-on-write faults that hit the protected memory
+  reserve may yield
   only after memory has retired the page claim, released address-space and
   allocator locks, and frame has cleared the active per-CPU mempolicy slot.
   Each waiting fault links an entry from its own kernel stack into its NUMA
@@ -357,9 +374,12 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   unlinked before its stack is retired, and waits use the task-owned scheduler
   waker so CPU migration/hotplug do not invalidate a wait. Exact reclaim-cycle
   completion wakes matching waiters through a generation-ordered handshake. A
-  task retries only after such completion, for at most Linux's sixteen-cycle
-  reclaim bound; no stackful task fails without another park, and no path
-  busy-yields.
+  task retries only after such completion, until there is memory or a signal ends
+  the wait: any signal for an access from user mode, which is then made again
+  after the signal is delivered (Linux `pagefault_out_of_memory`), a fatal one
+  otherwise. Being out of memory is no SIGSEGV; no path busy-yields. Each entry
+  says which nodes its task could use, by which kswapd tells a shortage of a
+  bound node from one of the machine.
 - A kernel/current-EL fault inside guarded uaccess never enters that reclaim
   wait. The trap may make one non-parking demand-allocation attempt; reserve
   pressure falls through to the architecture probe fixup and becomes `EFAULT`.
@@ -559,8 +579,10 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 - Each AP receives one contiguous 64 KiB kernel stack before `CPU_ON`. The AP
   entry trampoline uses its physical top with the MMU off, then rebases the
   empty stack to the high direct map before entering Rust. Before entering its
-  scheduler loop the AP moves to a guarded 64 KiB `KernelStack`
-  (`run_executor_on_guarded_stack`, both arches); the boot block is abandoned.
+  scheduler loop the AP moves to a guarded `KernelStack` as large as the boot
+  CPU's stack, 128 KiB (64 KiB on x86_64) (`run_executor_on_guarded_stack`,
+  both arches), since a kernel task polled there may run on any CPU; the boot
+  block is abandoned.
   AP executor and IRQ work must never run on a single-page boot stack.
 - **Stack alignment:** SP must be 16-byte aligned at EL1 vector entry;
   the vector prologue enforces this before any push.

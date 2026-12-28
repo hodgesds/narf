@@ -12,6 +12,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/drivers/bluetooth/btintel.h
 //   Original authors: Intel Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Shared controller logic for Intel PCIe Bluetooth.
 //!
@@ -357,7 +358,9 @@ impl BtIntelPcie {
     ) -> Result<Self, BtPcieError> {
         // SAFETY: forwarded — caller owns BAR0.
         let mmio = unsafe { map_bar(device, BT_BAR) }.map_err(|_| BtPcieError::BarMapFailed)?;
-        Self::start(mmio, device.id.device)
+        let dma =
+            narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| BtPcieError::NoMemory)?;
+        Self::start(mmio, device.id.device, &dma)
     }
 
     #[cfg(feature = "module")]
@@ -365,7 +368,11 @@ impl BtIntelPcie {
         Self::start(MmioRegion::map(token, BT_BAR)?, device_id)
     }
 
-    fn start(mmio: MmioRegion, device_id: u16) -> Result<Self, BtPcieError> {
+    fn start(
+        mmio: MmioRegion,
+        device_id: u16,
+        #[cfg(feature = "builtin")] dma: &narf_io::DmaDevice,
+    ) -> Result<Self, BtPcieError> {
         if mmio.len < CSR_HBUS_TARG_WRPTR + 4 {
             return Err(BtPcieError::BarTooSmall);
         }
@@ -380,6 +387,8 @@ impl BtIntelPcie {
             rings: rings::Rings::alloc(
                 #[cfg(feature = "module")]
                 mmio.dev,
+                #[cfg(feature = "builtin")]
+                dma,
             )?,
             mmio,
             ctrl: Lock::new(()),

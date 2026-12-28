@@ -17,6 +17,7 @@ use narf_linux_perf_uapi::{
     PERF_ATTR_FLAG_NAMESPACES, PERF_RECORD_BPF_EVENT, PERF_RECORD_KSYMBOL,
     PERF_RECORD_MISC_SWITCH_OUT, PERF_RECORD_NAMESPACES, PERF_RECORD_READ, PERF_RECORD_SAMPLE,
     PERF_RECORD_SWITCH, PERF_RECORD_SWITCH_CPU_WIDE, PERF_SAMPLE_ADDR, PERF_SAMPLE_IP,
+    PERF_SAMPLE_READ,
 };
 
 const PERF_EVENT_IOC_SET_FILTER: u64 = 0x4008_2406;
@@ -153,6 +154,76 @@ fn smoke_abi_perf_switch_records() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_switch_records);
+
+/// A CPU that goes idle tells who it left at once, and the idle task is in both
+/// switches. Many switches between two drains lose nothing.
+fn smoke_abi_perf_switch_to_idle_and_in_a_row() -> TestResult {
+    const ROUNDS: u64 = 100;
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let attr = dummy(PERF_ATTR_FLAG_CONTEXT_SWITCH);
+        let wide = open_fd(&attr, -1, cpu, -1)?;
+        let ring = map(wide)?;
+        // { header; next_prev_pid, next_prev_tid }: OUT or not, and the other tid.
+        let told = |from: u64| {
+            let mut ends = alloc::vec::Vec::new();
+            let mut at = from;
+            while at < head(&ring).min(4096) {
+                let (_, misc, size) = header(&ring, at);
+                let out = misc & PERF_RECORD_MISC_SWITCH_OUT != 0;
+                ends.push((out, word(&ring, 1, at + 8) >> 32));
+                at += size.max(8);
+            }
+            (ends, at)
+        };
+        let me = u64::from(FAKE_TASK as u32);
+        // No switch of the scheduler's own comes in between.
+        narf_lib::sync::without_interrupts(|| {
+            crate::perf_event::on_task_switch(FAKE_TASK, false);
+            crate::perf_event::on_idle();
+        });
+        crate::perf_event::drain_irq_samples();
+        let (left, at) = told(0);
+        narf_lib::sync::without_interrupts(|| {
+            crate::perf_event::on_task_switch(FAKE_TASK, false);
+            crate::perf_event::on_idle();
+            crate::perf_event::on_task_switch(FAKE_TASK, true);
+        });
+        crate::perf_event::drain_irq_samples();
+        let (back, _) = told(at);
+        drop(ring);
+        close(wide);
+        if !left.windows(2).any(|ends| ends == [(true, 0), (false, me)]) {
+            return Err("a CPU that went idle did not tell of the task that left it");
+        }
+        let round = [(true, 0), (false, me), (true, me), (false, 0)];
+        if !back.windows(4).any(|ends| ends == round) {
+            return Err("the idle task is not in the switches to it and from it");
+        }
+
+        let own = open_fd(&attr, 0, -1, -1)?;
+        let own_ring = map(own)?;
+        narf_lib::sync::without_interrupts(|| {
+            for _ in 0..ROUNDS {
+                crate::perf_event::on_task_switch(FAKE_TASK, false);
+                crate::perf_event::on_task_switch(FAKE_TASK, true);
+            }
+        });
+        crate::perf_event::drain_irq_samples();
+        let written = head(&own_ring);
+        let last = header(&own_ring, (2 * ROUNDS - 1) * 8);
+        drop(own_ring);
+        close(own);
+        if written != 2 * ROUNDS * 8 || last != (PERF_RECORD_SWITCH, 0, 8) {
+            return Err("many switches in a row lost some of their records");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_switch_to_idle_and_in_a_row
+);
 
 /// `perf_event_namespaces_output` has the device and inode of each of the seven
 /// namespaces.
@@ -548,9 +619,103 @@ fn smoke_abi_perf_breakpoints() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_breakpoints);
 
+/// Breakpoints of an arm64 CPU: which exception is for which event, that
+/// breakpoints and watchpoints are counted apart, and that one which becomes the
+/// other needs a register of that kind (`modify_bp_slot`).
+#[cfg(target_arch = "aarch64")]
+fn smoke_abi_perf_arm64_breakpoints() -> TestResult {
+    use narf_arch::aarch64::debug;
+    use narf_linux_perf_uapi::{HW_BREAKPOINT_W, HW_BREAKPOINT_X, PERF_TYPE_BREAKPOINT};
+    const ENOSPC: i64 = -crate::errno::ENOSPC;
+    with_setup(|| {
+        let watch = |bp_type: u32, addr: u64| PerfEventAttr {
+            bp_type,
+            bp_addr_or_config1: addr,
+            bp_len_or_config2: 8,
+            ..attr_of(PERF_TYPE_BREAKPOINT, 0, 0)
+        };
+        if open(&watch(HW_BREAKPOINT_W, 0x1_0001), 0, -1, -1) != Some(EINVAL) {
+            return Err("a watchpoint of more than eight aligned bytes was accepted");
+        }
+        let (breakpoints, _, _) = debug::slots();
+        let write = open_fd(&watch(HW_BREAKPOINT_W, 0x1_0000), 0, -1, -1)?;
+        let mut execute = alloc::vec![open_fd(&watch(HW_BREAKPOINT_X, 0x2_0000), 0, -1, -1)?];
+        let hits = narf_lib::sync::without_interrupts(|| {
+            let hits = [
+                debug::breakpoints_at(0x2_0000),
+                debug::watchpoints_at(0x1_0004, true),
+                debug::watchpoints_at(0x1_0004, false),
+                debug::breakpoints_at(0x2_0004),
+            ];
+            hit_breakpoints(hits[0].perf);
+            hits.map(|hits| (hits.perf.count_ones(), hits.task))
+        });
+        if hits != [(1, false), (1, false), (0, false), (0, false)] {
+            return Err("an exception is not for the breakpoint that is there");
+        }
+        let counts = (read_words::<1>(write), read_words::<1>(execute[0]));
+        if counts != (Some([0]), Some([1])) {
+            return Err("a hit was not counted by its event alone");
+        }
+        while let Some(fd @ 0..) = open(&watch(HW_BREAKPOINT_X, 0x2_0000), 0, -1, -1) {
+            execute.push(fd as u64);
+        }
+        if execute.len() != breakpoints {
+            return Err("a task has not as many breakpoints as the CPU, beside its watchpoint");
+        }
+        let becomes = watch(HW_BREAKPOINT_X, 0x3_0000);
+        let change = || {
+            ioctl(
+                write,
+                PERF_EVENT_IOC_MODIFY_ATTRIBUTES,
+                &becomes as *const _ as u64,
+            )
+        };
+        let full = change();
+        if let Some(fd) = execute.pop() {
+            close(fd);
+        }
+        let free = change();
+        execute.push(write);
+        let more = open(&watch(HW_BREAKPOINT_X, 0x2_0000), 0, -1, -1);
+        for fd in execute {
+            close(fd);
+        }
+        if (full, free, more) != (Some(ENOSPC), Some(0), Some(ENOSPC)) {
+            return Err("a watchpoint became a breakpoint without a register for it");
+        }
+        if debug::breakpoints_at(0x3_0000) != debug::Hits::default() {
+            return Err("a closed breakpoint is still installed");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_arm64_breakpoints);
+
+/// The running task hits the perf breakpoints `numbers` of this CPU.
+fn hit_breakpoints(numbers: u32) {
+    #[cfg(target_arch = "x86_64")]
+    let hit = || {
+        let state = narf_scheduler::UserState::default();
+        let _ = crate::perf_event::on_user_breakpoints(numbers as u8, false, &state);
+    };
+    #[cfg(target_arch = "aarch64")]
+    let hit = || {
+        let state = narf_interrupts::InterruptedUserState {
+            user: true,
+            abi: 1,
+            ip: 0,
+            sp: 0,
+            regs: [0; 34],
+        };
+        crate::perf_event::on_user_breakpoints(numbers, &state);
+    };
+    narf_lib::sync::without_interrupts(hit);
+}
+
 /// Each task that inherited a breakpoint has its own count of the hits, for the
 /// `PERF_RECORD_READ` at its end.
-#[cfg(target_arch = "x86_64")]
 fn smoke_abi_perf_breakpoint_hits_of_a_thread() -> TestResult {
     use narf_linux_perf_uapi::{HW_BREAKPOINT_W, PERF_TYPE_BREAKPOINT};
     with_setup(|| {
@@ -569,11 +734,8 @@ fn smoke_abi_perf_breakpoint_hits_of_a_thread() -> TestResult {
         let fd = open_fd(&attr, 0, cpu, -1)?;
         let ring = map(fd)?;
         crate::perf_event::on_fork(FAKE_TASK, child, FAKE_TASK, child);
-        let state = narf_scheduler::UserState::default();
         narf_lib::sync::without_interrupts(|| {
-            let hit = || {
-                let _ = crate::perf_event::on_user_breakpoints(1, false, &state);
-            };
+            let hit = || hit_breakpoints(1);
             hit();
             crate::perf_event::on_task_switch(FAKE_TASK, false);
             crate::perf_event::on_task_switch(child, true);
@@ -596,8 +758,253 @@ fn smoke_abi_perf_breakpoint_hits_of_a_thread() -> TestResult {
         Ok(())
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!(
     "syscall_abi/perf_records",
     smoke_abi_perf_breakpoint_hits_of_a_thread
+);
+
+/// `perf_callchain_deferred_output`: an event of the task gets the frames under
+/// their cookie, and so does one of its CPU that is among `pmu_sb_events`.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_deferred_callchain_record() -> TestResult {
+    use narf_linux_perf_uapi::{PERF_ATTR_FLAG_DEFER_OUTPUT, PERF_RECORD_CALLCHAIN_DEFERRED};
+    const COOKIE: u64 = 0x5_0000_0001;
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let own = open_fd(&dummy(PERF_ATTR_FLAG_DEFER_OUTPUT), 0, -1, -1)?;
+        let own_ring = map(own)?;
+        let wide_attr = dummy(PERF_ATTR_FLAG_DEFER_OUTPUT | PERF_ATTR_FLAG_NAMESPACES);
+        let heard = PerfEventAttr {
+            flags: PERF_ATTR_FLAG_DEFER_OUTPUT | PERF_ATTR_FLAG_KSYMBOL,
+            ..wide_attr
+        };
+        let wide = open_fd(&heard, -1, cpu, -1)?;
+        let wide_ring = map(wide)?;
+        // attr.namespaces is not one of the bits of is_sb_event.
+        let deaf = open_fd(&wide_attr, -1, cpu, -1)?;
+        let deaf_ring = map(deaf)?;
+        crate::perf_event::deferred::tell_for_test(COOKIE, &[0x40_1000, 0x40_2000]);
+        let record = |ring: &MmapBacking| {
+            let words = [8, 16, 24, 32].map(|at| word(ring, 1, at));
+            (header(ring, 0), words, head(ring))
+        };
+        let expected = (
+            (
+                PERF_RECORD_CALLCHAIN_DEFERRED,
+                narf_linux_perf_uapi::PERF_RECORD_MISC_USER,
+                40,
+            ),
+            [COOKIE, 2, 0x40_1000, 0x40_2000],
+            40,
+        );
+        let found = (record(&own_ring), record(&wide_ring), head(&deaf_ring));
+        drop((own_ring, wide_ring, deaf_ring));
+        for fd in [own, wide, deaf] {
+            close(fd);
+        }
+        if found.0 != expected {
+            return Err("a task's event did not get its deferred call chain");
+        }
+        if (found.1, found.2) != (expected, 0) {
+            return Err("a deferred call chain went to the wrong events of the CPU");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_deferred_callchain_record
+);
+
+/// `perf_event_text_poke_output`: the address, both lengths and both texts,
+/// filled up to a whole word.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_text_poke_record() -> TestResult {
+    use narf_linux_perf_uapi::{
+        PERF_ATTR_FLAG_TEXT_POKE, PERF_RECORD_MISC_KERNEL, PERF_RECORD_TEXT_POKE,
+    };
+    const ADDR: u64 = 0xffff_ffff_8000_1000;
+    with_setup(|| {
+        let fd = open_fd(&dummy(PERF_ATTR_FLAG_TEXT_POKE), 0, -1, -1)?;
+        let ring = map(fd)?;
+        let other = open_fd(&dummy(0), 0, -1, -1)?;
+        let other_ring = map(other)?;
+        crate::perf_event::text_poke_for_test(ADDR, &[1, 2, 3, 4], &[5, 6, 7, 8]);
+        let found = (
+            header(&ring, 0),
+            [8, 16, 24].map(|at| word(&ring, 1, at)),
+            head(&ring),
+        );
+        let unasked = head(&other_ring);
+        drop((ring, other_ring));
+        close(fd);
+        close(other);
+        let expected = (
+            (PERF_RECORD_TEXT_POKE, PERF_RECORD_MISC_KERNEL, 32),
+            [ADDR, 0x0403_0201_0004_0004, 0x0807_0605],
+            32,
+        );
+        if found != expected || unasked != 0 {
+            return Err("PERF_RECORD_TEXT_POKE is not laid out as Linux's");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_text_poke_record);
+
+/// `perf_try_init_event` looks at the registers once the PMU has the event: a
+/// tracepoint that does not exist is `EINVAL` first, and the bits count whether
+/// they are sampled or not.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_perf_extended_registers_come_last() -> TestResult {
+    use narf_linux_perf_uapi::{PERF_SAMPLE_BRANCH_ANY, PERF_SAMPLE_BRANCH_STACK};
+    const XMM0: u64 = 1 << 32;
+    /// No tracepoint has this id.
+    const MISSING: u64 = 0xffff;
+    with_setup(|| {
+        let extended = PerfEventAttr {
+            sample_regs_intr: XMM0,
+            ..dummy(0)
+        };
+        let missing = PerfEventAttr {
+            sample_regs_intr: XMM0,
+            ..attr_of(narf_linux_perf_uapi::PERF_TYPE_TRACEPOINT, MISSING, 0)
+        };
+        let branches = PerfEventAttr {
+            sample_type: PERF_SAMPLE_BRANCH_STACK,
+            branch_sample_type: PERF_SAMPLE_BRANCH_ANY,
+            ..missing
+        };
+        for (attr, errno) in [
+            (&extended, crate::errno::EOPNOTSUPP),
+            (&missing, crate::errno::EINVAL),
+            (&branches, crate::errno::EOPNOTSUPP),
+        ] {
+            if open(attr, 0, -1, -1) != Some(-errno) {
+                return Err("extended registers were refused in another order than Linux's");
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_extended_registers_come_last
+);
+
+/// `find_get_context`: a target that has given up its events is `ESRCH`, also
+/// for an event that does not fit its group.
+fn smoke_abi_perf_exited_target_comes_first() -> TestResult {
+    use narf_linux_perf_uapi::PERF_ATTR_FLAG_USE_CLOCKID;
+    const CLOCK_MONOTONIC: i32 = 1;
+    with_setup(|| {
+        let leader = open_fd(&dummy(0), 0, -1, -1)?;
+        let other_clock = PerfEventAttr {
+            clockid: CLOCK_MONOTONIC,
+            ..dummy(PERF_ATTR_FLAG_USE_CLOCKID)
+        };
+        if open(&other_clock, 0, -1, leader as i32) != Some(-crate::errno::EINVAL) {
+            close(leader);
+            return Err("a group took an event with another clock");
+        }
+        let exited = |on: bool| {
+            crate::task::with_task_ref(FAKE_TASK, |task| {
+                task.perf_exited
+                    .store(on, core::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let marked = exited(true);
+        let result = open(&other_clock, 0, -1, leader as i32);
+        let _ = exited(false);
+        close(leader);
+        if marked.is_some() && result != Some(-crate::errno::ESRCH) {
+            return Err("a target that has exited was not ESRCH");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_exited_target_comes_first
+);
+
+/// A `PERF_SAMPLE_READ` has the counts of the group at the overflow, whatever
+/// is counted before the sample is written (`perf_output_read_group`).
+fn smoke_abi_perf_sample_read_is_of_the_overflow() -> TestResult {
+    with_setup(|| {
+        narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let sampled = PerfEventAttr {
+            sample_period_or_freq: 1,
+            sample_type: PERF_SAMPLE_READ,
+            read_format: PERF_FORMAT_GROUP,
+            ..attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_PAGE_FAULTS_MAJ, 0)
+        };
+        let counted = attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_PAGE_FAULTS_MIN, 0);
+        let leader = open_fd(&sampled, 0, cpu, -1)?;
+        let member = open_fd(&counted, 0, cpu, leader as i32)?;
+        let ring = map(leader)?;
+        // No drain of the samples comes in between.
+        narf_lib::sync::without_interrupts(|| {
+            for _ in 0..3 {
+                narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS_MIN);
+                narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS_MAJ);
+            }
+        });
+        crate::perf_event::drain_irq_samples();
+        let samples = [0u64, 32, 64].map(|at| {
+            let words = [8, 16, 24].map(|word_at| word(&ring, 1, at + word_at));
+            (header(&ring, at).0, words)
+        });
+        drop(ring);
+        close(member);
+        close(leader);
+        if samples != [1, 2, 3].map(|count| (PERF_RECORD_SAMPLE, [2, count, count])) {
+            return Err("a sample has not the counts of its own overflow");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_sample_read_is_of_the_overflow
+);
+
+/// `perf_event_throttle` stops every event of the group: a CPU's software event
+/// and its clock count nothing of what comes before the next tick.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_throttled_group_stands_still() -> TestResult {
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let faults = attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_PAGE_FAULTS_MAJ, 0);
+        let clock = attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, 0);
+        let faults_fd = open_fd(&faults, -1, cpu, -1)?;
+        let clock_fd = open_fd(&clock, -1, cpu, -1)?;
+        let counted = [faults_fd, clock_fd].map(|fd| {
+            crate::perf_event::counted_around_throttle_for_test(fd as u32, || {
+                narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS_MAJ);
+                let start = narf_time::local_clock();
+                while narf_time::local_clock() == start {
+                    core::hint::spin_loop();
+                }
+            })
+        });
+        close(faults_fd);
+        close(clock_fd);
+        if counted[0] != Some((0, 1)) {
+            return Err("a CPU's software event did not stop with its throttled group");
+        }
+        if !matches!(counted[1], Some((0, 1..))) {
+            return Err("a clock did not stop with its throttled group");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_throttled_group_stands_still
 );

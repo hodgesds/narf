@@ -219,7 +219,7 @@ impl Owner {
 
     pub(super) fn data_port_using(
         &mut self,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> bool {
         if self.phase != Phase::DataPrepared {
             return false;
@@ -266,7 +266,7 @@ impl Owner {
 
     pub(super) async fn prepare_data_using(
         &mut self,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<LegacyDataStatus, &'static str> {
         if self.phase != Phase::Associated {
             return Err("MVM data requires completed association");
@@ -389,7 +389,7 @@ impl Owner {
 
     pub(super) async fn fresh_data_policy(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         if let Some((version, query)) = self.mcc_request()? {
             let reply = self.qualified_link_command(1, 0xc8, &query, policy).await?;
@@ -402,7 +402,7 @@ impl Owner {
         &mut self,
         edca: &[u8],
         tlc: &[u8],
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<(), &'static str> {
         self.fresh_data_policy(policy).await?;
         if self.power.phy.features & super::power::feature::TX_AMSDU != 0 {
@@ -571,7 +571,7 @@ impl Owner {
     pub(super) async fn transmit_data_using(
         &mut self,
         ethernet: &[u8],
-        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         self.transmit_data_assisted(ethernet, 0, policy).await
     }
@@ -582,7 +582,7 @@ impl Owner {
         &mut self,
         ethernet: &[u8],
         assist: u32,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         let status = match policy().and_then(|p| self.data_ready(&p)) {
             Ok(status) => status,
@@ -710,7 +710,7 @@ impl Owner {
     pub(in crate::iwlwifi) async fn transmit_data_batch_using(
         &mut self,
         packets: &[(Vec<u8>, u32)],
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if !self.ba_qualified() {
             for (frame, assist) in packets {
@@ -796,7 +796,7 @@ impl Owner {
 
     pub(super) fn receive_data_using(
         &mut self,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<Option<LegacyReceive>, &'static str> {
         if self.phase != Phase::DataPrepared {
             return Err("MVM receive owner is not ready");
@@ -809,7 +809,7 @@ impl Owner {
 
     pub(super) fn receive_data_inner(
         &mut self,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<Option<LegacyReceive>, &'static str> {
         let domain = policy()?;
         let status = if self.phase == Phase::SecuringData {

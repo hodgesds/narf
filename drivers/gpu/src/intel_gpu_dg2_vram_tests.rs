@@ -11,14 +11,14 @@ use crate::intel_gpu_vram::{Dg2VramRegisters, Vram, VramLayout};
 use core::sync::atomic::Ordering;
 
 struct ClearPending {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     epoch: u64,
     reply: Arc<Reply>,
 }
 struct ClearBackend {
     ordinary: Arc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
-    pool: Arc<Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
     clears: IrqSafeSpinLock<Vec<ClearPending>>,
 }
 impl core::fmt::Debug for ClearBackend {
@@ -38,12 +38,16 @@ impl UserBackend for ClearBackend {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.ordinary.submit(context, batch)
     }
-    fn clear_vram(&self, object: Arc<GemObject>, epoch: u64) -> FsFuture<'_, Arc<CompletionFence>> {
+    fn clear_vram(
+        &self,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        epoch: u64,
+    ) -> FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             if !object.in_vram_pool(&self.pool) || self.status().is_none_or(|s| s.epoch != epoch) {
                 return Err(FsError::NoDevice);
@@ -73,9 +77,12 @@ impl ClearBackend {
         &self,
         gt: &mut GuCGt<Window, Arena>,
         now: u64,
-    ) -> (Arc<CompletionFence>, alloc::sync::Weak<GemObject>) {
+    ) -> (
+        narf_lib::tcb_arena::TcbArc<CompletionFence>,
+        narf_lib::tcb_arena::TcbWeak<GemObject>,
+    ) {
         let request = self.clears.lock().pop().expect("private clear request");
-        let weak = Arc::downgrade(&request.object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&request.object);
         assert!(request.object.in_vram_pool(&self.pool));
         let fence = gt.clear_vram(now, request.object, request.epoch).unwrap();
         *request.reply.result.lock() = Some(Ok(fence.clone()));
@@ -90,7 +97,7 @@ struct Rig {
     arena: Arena,
     gt: GuCGt<Window, Arena>,
     frame: narf_memory::frame::PhysFrame,
-    pool: Arc<Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
     backend: Arc<ClearBackend>,
     info: DeviceInfo,
 }
@@ -209,7 +216,7 @@ fn smoke_dg2_vram_create_requires_actual_ccs_clear_before_handle_and_reuse() -> 
         let mut data = [0xff; 65536];
         object.read(0, &mut data).unwrap();
         assert!(data.iter().all(|b| *b == 0));
-        let view = object.backing(0, 65536).unwrap();
+        let view = crate::intel_gpu_gem::GemObject::backing(&object, 0, 65536).unwrap();
         assert_eq!(view.memory_type, narf_memory::MemoryType::WriteCombining);
         assert_eq!(view.frames.len(), 16);
         drop(view);
@@ -223,7 +230,10 @@ fn smoke_dg2_vram_create_requires_actual_ccs_clear_before_handle_and_reuse() -> 
             .is_err());
         // xe_gem_prime_export admits a VRAM object; attachments decide
         // peer-to-peer or migration (intel_gpu_prime).
-        assert!(Arc::ptr_eq(&file.gem.export_object(handle).unwrap(), &object));
+        assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+            &file.gem.export_object(handle).unwrap(),
+            &object
+        ));
         object.write(0, &[0xa5; 16]).unwrap();
         drop(object);
         assert_eq!(
@@ -563,7 +573,7 @@ kernel_test_in!(
 struct CpuOwner {
     ordinary: Arc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
-    pool: Arc<Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
     access: core::sync::atomic::AtomicBool,
     checks: core::sync::atomic::AtomicU32,
 }
@@ -579,17 +589,21 @@ impl UserBackend for CpuOwner {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.ordinary.submit(context, batch)
     }
-    fn clear_vram(&self, object: Arc<GemObject>, epoch: u64) -> FsFuture<'_, Arc<CompletionFence>> {
+    fn clear_vram(
+        &self,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        epoch: u64,
+    ) -> FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             if !object.in_vram_pool(&self.pool) {
                 return Err(FsError::NoDevice);
             }
-            let mut token = object.begin_cpu_vram_clear()?;
+            let mut token = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object)?;
             loop {
                 self.checks.fetch_add(1, Ordering::Relaxed);
                 if !self.access.load(Ordering::Acquire)
@@ -785,7 +799,7 @@ fn smoke_dg2_vram_card_retains_pool_and_refuses_changed_or_missing_reset_layout(
         };
         assert_eq!(card.publish_gt_vram(&gt), expected);
         let retained = crate::drm_registry::DrmCard::intel_vram(&card).unwrap();
-        assert!(Arc::ptr_eq(&retained, &pool));
+        assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&retained, &pool));
         assert!(pending.object().in_vram_pool(&retained));
         assert_eq!(retained.used(), 65536);
         hardware_stop(&mut gt, &w, 0x130044);

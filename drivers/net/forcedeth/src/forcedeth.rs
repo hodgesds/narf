@@ -8,6 +8,7 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/nvidia/forcedeth.c
 //   Original authors: Manfred Spraul, Andrew de Quincey (wol support), Carl-Daniel Hailfinger (invalid MAC handling, insane IRQ rate fixes, bigendian fixes, cleanups, verification), NVIDIA Corporation
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! NVIDIA nForce ("forcedeth") Gigabit Ethernet controller.
 //!
@@ -110,10 +111,9 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use narf_driver_runtime::{
-    alloc_coherent, map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId,
-    Lock as IrqSafeSpinLock, MmioRegion, Write,
+    map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
+    MmioRegion, Write,
 };
-use narf_io::alloc_coherent_masked;
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 
@@ -735,8 +735,8 @@ pub const DMA_MASK_DESC_V2: u64 = 0xFFFF_FFFF;
 /// return memory above 4 GiB on a machine with RAM there, and the
 /// `as u32` descriptor / ring-base writes would silently truncate it,
 /// pointing the chip's DMA at unrelated memory.
-fn alloc_dma32(len: usize) -> Result<DmaBuffer, NicError> {
-    alloc_coherent_masked(len, DomainId::DRIVER_0, DMA_MASK_DESC_V2).map_err(|_| NicError::NoMemory)
+fn alloc_dma32(dma: &narf_io::DmaDevice, len: usize) -> Result<DmaBuffer, NicError> {
+    narf_io::dma_alloc_coherent(dma, len, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)
 }
 
 /// RX buffer size. nForce datasheet-equivalent (forcedeth.c
@@ -887,6 +887,9 @@ pub struct ForcedethNic {
     /// post landing mid-reset could be zeroed with the stale ring
     /// or never rung).
     recovering: AtomicBool,
+    /// Carrier as the RX pump last sampled it. The watchdog timer reads
+    /// this: the PHY is behind the MII window, which has one user at a time.
+    carrier_up: AtomicBool,
     /// TX ring epoch, advanced by [`ForcedethNic::recover`] on
     /// every recovery. A `transmit` whose VALID poll straddles a
     /// reset sees VALID clear because the reset zeroed the ring —
@@ -925,6 +928,9 @@ pub struct ForcedethNic {
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
     suspended: AtomicBool,
+    /// Keeps the receive pump off the device while `suspend`, `resume` and
+    /// the like reprogram it, on whatever CPUs the two run.
+    poll_gate: narf_net::napi::PollGate,
     /// PCI address of the function this instance drives. Probe
     /// refuses a second bind of the same address (issue #795): two
     /// `ForcedethNic`s for one chip would drive one set of rings.
@@ -974,6 +980,9 @@ impl ForcedethNic {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Arc<Self>, NicError> {
+        let dma_device = narf_bus::dma::configure_masked(device, DMA_MASK_DESC_V2)
+            .map_err(|_| NicError::NoMemory)?;
+
         // forcedeth.c §"start_nic": the chip lays operational
         // registers in BAR0, and the BAR is wired straight into MMIO
         // — there's no I/O alias to skip.
@@ -1043,15 +1052,15 @@ impl ForcedethNic {
         // 3. Allocate descriptor rings + per-slot buffer pools, all
         //    below 4 GiB (DESC_VER_2 carries 32-bit addresses; see
         //    `alloc_dma32`). No such memory fails probe.
-        let tx_ring = alloc_dma32(RING_LEN * 8)?;
-        let rx_ring = alloc_dma32(RING_LEN * 8)?;
+        let tx_ring = alloc_dma32(&dma_device, RING_LEN * 8)?;
+        let rx_ring = alloc_dma32(&dma_device, RING_LEN * 8)?;
         let mut rx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
         for _ in 0..RING_LEN {
-            rx_pool.push(alloc_dma32(RX_BUF_LEN)?);
+            rx_pool.push(alloc_dma32(&dma_device, RX_BUF_LEN)?);
         }
         let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
         for _ in 0..RING_LEN {
-            tx_pool.push(alloc_dma32(2048)?);
+            tx_pool.push(alloc_dma32(&dma_device, 2048)?);
         }
 
         // 4. Program MIISpeed before any MII transaction (the chip
@@ -1142,8 +1151,9 @@ impl ForcedethNic {
             // SAFETY: identity-mapped DMA ring page; i < RING_LEN.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(rx_ring_phys + (i * 8) as u64)
-                        .kernel_mut_ptr::<Desc>(),
+                    (rx_ring).cpu_mut_ptr_at::<Desc>(
+                        (rx_ring_phys + (i * 8) as u64) - (rx_ring).dma_addr().raw(),
+                    ),
                     d,
                 );
             }
@@ -1188,6 +1198,7 @@ impl ForcedethNic {
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
             recovering: AtomicBool::new(false),
+            carrier_up: AtomicBool::new(link_up),
             tx_epoch: AtomicU64::new(0),
             rx_ring,
             rx_pool,
@@ -1200,6 +1211,7 @@ impl ForcedethNic {
             txrxctl_bits,
             wol_enabled: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             addr: device.addr,
             ifname: crate::publish::IfName::new(),
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
@@ -1252,7 +1264,9 @@ impl ForcedethNic {
 
         // SAFETY: identity-mapped DMA ring page.
         let cur = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr + 4).kernel_ptr::<u32>())
+            core::ptr::read_volatile(
+                (self.tx_ring).cpu_ptr_at::<u32>((desc_addr + 4) - (self.tx_ring).dma_addr().raw()),
+            )
         };
         if cur & TXD_VALID != 0 {
             return Err(NicError::TxRingFull);
@@ -1272,7 +1286,7 @@ impl ForcedethNic {
         // SAFETY: identity-mapped DMA ring page.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
+                (self.tx_ring).cpu_mut_ptr_at::<u32>((desc_addr) - (self.tx_ring).dma_addr().raw()),
                 d.buf,
             );
         }
@@ -1280,7 +1294,8 @@ impl ForcedethNic {
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
+                (self.tx_ring)
+                    .cpu_mut_ptr_at::<u32>((desc_addr + 4) - (self.tx_ring).dma_addr().raw()),
                 d.flaglen,
             );
         }
@@ -1312,7 +1327,7 @@ impl ForcedethNic {
         // has been DMA'd to its TX FIFO. 250 ms wall-clock budget.
         let owned = narf_scheduler::responsive_spin_until(
             // SAFETY: identity-mapped DMA ring.
-            || unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr + 4).kernel_ptr::<u32>()) } & TXD_VALID == 0,
+            || unsafe { core::ptr::read_volatile((self.tx_ring).cpu_ptr_at::<u32>((desc_addr + 4) - (self.tx_ring).dma_addr().raw())) } & TXD_VALID == 0,
             narf_time::Deadline::after_ms(250),
         );
         if !owned {
@@ -1358,7 +1373,8 @@ impl ForcedethNic {
             // SAFETY: identity-mapped DMA ring.
             let flaglen = unsafe {
                 core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(desc_addr + 4).kernel_ptr::<u32>(),
+                    (self.rx_ring)
+                        .cpu_ptr_at::<u32>((desc_addr + 4) - (self.rx_ring).dma_addr().raw()),
                 )
             };
             if flaglen & RXD_AVAIL != 0 {
@@ -1393,7 +1409,8 @@ impl ForcedethNic {
             // SAFETY: identity-mapped DMA ring.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<Desc>(),
+                    (self.rx_ring)
+                        .cpu_mut_ptr_at::<Desc>((desc_addr) - (self.rx_ring).dma_addr().raw()),
                     d,
                 );
             }
@@ -1517,6 +1534,7 @@ impl ForcedethNic {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         // Issue #793: stop the paths + drain first (this also masks
         // IRQs and acknowledges pending causes).
         pm::suspend_plan(&pm::MmioBank::new(&self.mmio), self.txrxctl_bits);
@@ -1565,6 +1583,7 @@ impl ForcedethNic {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         let words = crate::wol::resume_words();
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -1640,6 +1659,8 @@ impl ForcedethNic {
         // went out — the epoch lets it report `TxTimeout` instead
         // of a success it did not earn.
         self.tx_epoch.fetch_add(1, Ordering::Release);
+        // The reset re-primes the receive ring that the pump reads.
+        let _stopped = self.poll_gate.stop();
         let result = self.recover_inner();
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
@@ -1767,8 +1788,9 @@ impl ForcedethNic {
             // SAFETY: identity-mapped DMA ring page; i < RING_LEN.
             unsafe {
                 core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(rx_ring_phys + (i * 8) as u64)
-                        .kernel_mut_ptr::<Desc>(),
+                    (self.rx_ring).cpu_mut_ptr_at::<Desc>(
+                        (rx_ring_phys + (i * 8) as u64) - (self.rx_ring).dma_addr().raw(),
+                    ),
                     d,
                 );
             }
@@ -1922,6 +1944,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // and the chip DMAs descriptor rings + frame buffers on its own.
     // INTX_DISABLE silences the legacy line — Stage-2 is polled, so
     // we don't want a misfiring legacy IRQ to surface.
+    // Attach the requester before permitting PCI DMA; constructors
+    // retain this same domain for initial rings and later refills.
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::dma::configure_masked(&device, DMA_MASK_DESC_V2)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,
@@ -2013,9 +2041,13 @@ fn spawn_pumps(
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        forcedeth_rx_pump(d1, rx_prod).await;
-    });
+    // The chip is polled, without an interrupt that would name a CPU.
+    narf_scheduler::spawn_with_spec(
+        async move {
+            forcedeth_rx_pump(d1, rx_prod).await;
+        },
+        narf_net::napi::polled_pump_spec(),
+    );
 
     let d2 = device.clone();
     narf_scheduler::spawn(async move {
@@ -2035,7 +2067,14 @@ async fn forcedeth_rx_pump(device: Arc<ForcedethNic>, mut rx_prod: Producer<Fram
     // link observer; a BMSR transition republishes the metadata.
     let mut last_up = device.live_link_up();
     loop {
+        let Some(pass) = device.poll_gate.enter() else {
+            narf_scheduler::yield_now().await;
+            continue;
+        };
         let up = device.live_link_up();
+        let received = device.receive();
+        drop(pass);
+        device.carrier_up.store(up, Ordering::Release);
         if up != last_up {
             last_up = up;
             crate::publish::publish_link(
@@ -2043,12 +2082,12 @@ async fn forcedeth_rx_pump(device: Arc<ForcedethNic>, mut rx_prod: Producer<Fram
                 crate::publish::LinkSample::carrier_only(up),
             );
         }
-        if let Some(pkt) = device.receive() {
+        if let Some(pkt) = received {
             // `receive` never returns an empty frame, but a buffer
             // allocation can still fail under memory pressure: drop
             // the frame and count it (Linux `rx_dropped`), never
             // panic the pump.
-            let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
+            let Ok(dma_buf) = narf_io::alloc_staging(pkt.len(), DomainId::DRIVER_0) else {
                 device.rx_dropped.fetch_add(1, Ordering::Relaxed);
                 narf_scheduler::yield_now().await;
                 continue;
@@ -2090,7 +2129,7 @@ impl narf_net::watchdog::NetdevWatchdog for ForcedethNic {
         if self.recovering.load(Ordering::Acquire) {
             return false;
         }
-        if !self.live_link_up() {
+        if !self.carrier_up.load(Ordering::Acquire) {
             return false;
         }
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
@@ -2276,6 +2315,7 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut ForcedethNic) ->
 #[cfg(target_arch = "x86_64")]
 mod tests {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use narf_driver_runtime::alloc_coherent;
 
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -2700,7 +2740,7 @@ mod tests {
     /// with RAM there, which the `as u32` writes truncated.
     fn smoke_forcedeth_dma_buffers_below_4g() -> TestResult {
         for len in [RING_LEN * 8, RX_BUF_LEN, 2048] {
-            let buf = match alloc_dma32(len) {
+            let buf = match alloc_dma32(&narf_io::DmaDevice::coherent(), len) {
                 Ok(b) => b,
                 Err(_) => return TestResult::Fail("forcedeth 32-bit DMA allocation failed"),
             };
@@ -2803,15 +2843,15 @@ mod tests {
             }
             // Rings and pools below 4 GiB, as bring-up allocates
             // them (DESC_VER_2 carries 32-bit addresses).
-            let tx_ring = alloc_dma32(RING_LEN * 8).unwrap();
-            let rx_ring = alloc_dma32(RING_LEN * 8).unwrap();
+            let tx_ring = alloc_dma32(&narf_io::DmaDevice::coherent(), RING_LEN * 8).unwrap();
+            let rx_ring = alloc_dma32(&narf_io::DmaDevice::coherent(), RING_LEN * 8).unwrap();
             let mut rx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
             for _ in 0..RING_LEN {
-                rx_pool.push(alloc_dma32(RX_BUF_LEN).unwrap());
+                rx_pool.push(alloc_dma32(&narf_io::DmaDevice::coherent(), RX_BUF_LEN).unwrap());
             }
             let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
             for _ in 0..RING_LEN {
-                tx_pool.push(alloc_dma32(2048).unwrap());
+                tx_pool.push(alloc_dma32(&narf_io::DmaDevice::coherent(), 2048).unwrap());
             }
             let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
             let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
@@ -2825,6 +2865,7 @@ mod tests {
                 tx_timeouts: AtomicU64::new(0),
                 tx_resets: AtomicU64::new(0),
                 recovering: AtomicBool::new(false),
+                carrier_up: AtomicBool::new(true),
                 tx_epoch: AtomicU64::new(0),
                 rx_ring,
                 rx_pool,
@@ -2837,6 +2878,7 @@ mod tests {
                 txrxctl_bits: TXRXCTL_DESC_2,
                 wol_enabled: AtomicBool::new(false),
                 suspended: AtomicBool::new(false),
+                poll_gate: narf_net::napi::PollGate::new(),
                 addr: narf_bus::BusAddr::Mmio(mem.phys_addr()),
                 ifname: crate::publish::IfName::new(),
                 rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
@@ -2874,8 +2916,9 @@ mod tests {
                 // SAFETY: identity-mapped DMA ring page; i < RING_LEN.
                 unsafe {
                     core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(rx_ring_phys + (i * 8) as u64)
-                            .kernel_mut_ptr::<Desc>(),
+                        (device.rx_ring).cpu_mut_ptr_at::<Desc>(
+                            (rx_ring_phys + (i * 8) as u64) - (device.rx_ring).dma_addr().raw(),
+                        ),
                         d,
                     );
                 }

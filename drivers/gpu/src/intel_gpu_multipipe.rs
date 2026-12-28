@@ -52,7 +52,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_ddi::Ddi;
@@ -317,7 +317,8 @@ pub fn scanout_gtt_offset(pipe: Pipe) -> u64 {
 // release on disconnect through these wrappers; the HPD glue
 // in `intel_gpu` and the DP Alt-Mode bridge are the callers.
 
-static PIPE_ALLOCATOR: IrqSafeSpinLock<PipeAllocator> = IrqSafeSpinLock::new(PipeAllocator::new());
+static PIPE_ALLOCATOR: SharedRegistryLock<PipeAllocator> =
+    SharedRegistryLock::new(PipeAllocator::new());
 
 /// Global-registry form of [`PipeAllocator::claim`].
 pub fn claim_pipe(pipe: Pipe, owner: PipeOwner) -> Result<(), PipeClaimError> {

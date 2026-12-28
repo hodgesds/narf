@@ -67,7 +67,8 @@ fn sources(id: &DeviceId, gpio: u8, polarity: bool) -> Result<Sources, &'static 
     record[48..54].copy_from_slice(&request.mac);
     let antenna = image[eeprom::modal_base(false) + eeprom::modal::ANTENNA_GAIN] as i8;
     record[54..60].copy_from_slice(&[1, 20, 3, 3, antenna.max(0) as u8, 40]);
-    let original_cap = Cap::bootstrap();
+    let original_cap =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let grant = Source::Verified {
         bytes: record,
         signer: Some([0x46; 32]),
@@ -109,7 +110,8 @@ fn sources(id: &DeviceId, gpio: u8, polarity: bool) -> Result<Sources, &'static 
     record[62..64].copy_from_slice(&40i16.to_le_bytes());
     record[64..80].copy_from_slice(&[1, 0, 0, 4, 255, 8, 0xd0, 7, 0, 4, 1, 1, 0, 0, 0, 0]);
     record[80..112].copy_from_slice(&base.digest());
-    let sleep_cap = Cap::bootstrap();
+    let sleep_cap =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let sleep = ps::Source::Verified {
         bytes: record,
         signer: Some([0x53; 32]),
@@ -177,7 +179,8 @@ fn refusal() -> Result<(), &'static str> {
                     cfg_phys: physical,
                 },
             };
-            let pci = Cap::<BusDeviceCap, Write>::bootstrap();
+            let pci = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let mut registers =
                 vec![0u32; crate::ath9k::phy::REQUIRED_BAR as usize / 4].into_boxed_slice();
             registers[0x7044 / 4] = 4;

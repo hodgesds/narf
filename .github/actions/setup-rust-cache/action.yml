@@ -10,6 +10,39 @@ inputs:
 runs:
   using: composite
   steps:
+    # A pull request that conflicts with main can't be merged as it is, and
+    # the push that resolves the conflict starts a new run. GitHub starts none
+    # for a pull request that already conflicts, but doesn't stop one that is
+    # queued or running when a merge to main causes the conflict: on
+    # 2026-12-25 one such pull request had 32 of the 154 waiting jobs.
+    # The check is here because nearly every job begins with this action. A
+    # Clippy job that fails here fails the lint gate, which skips the tests; a
+    # test job that waited longer than that ends before it builds the kernel.
+    # Without a clear answer the job goes on.
+    - name: Stop if the pull request has merge conflicts
+      if: github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        # `mergeable` is null while GitHub still works it out, which a request
+        # for it starts.
+        for attempt in 1 2 3 4; do
+          mergeable="$(timeout 20 gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" \
+            --jq 'if .state == "open" then .mergeable | tostring else .state end')" ||
+            mergeable="no answer"
+          case "$mergeable" in
+            false)
+              echo "::error::#$PR has conflicts with its base branch, so this job stops. Merge the base branch into it: the push starts a new run."
+              exit 1
+              ;;
+            null | "no answer") if [ "$attempt" -lt 4 ]; then sleep 5; fi ;;
+            *) break ;;
+          esac
+        done
+        echo "mergeable: $mergeable"
+
     - name: Install Rust toolchain
       shell: bash
       env:
