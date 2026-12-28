@@ -1641,7 +1641,7 @@ impl Xhci {
         // HCCPARAMS1.AC64 (bit 0): 1 = 64-bit DMA addresses supported,
         // 0 = controller can only consume <4 GiB phys addrs. The
         // driver hands the controller `alloc_coherent` buffers
-        // straight from `DomainId::DRIVER_0`, which does NOT cap to
+        // straight from `DomainId::HOST`, which does NOT cap to
         // 32-bit on a 64-bit kernel; if AC64=0 the controller would
         // truncate the high 32 bits of any DCBAA/Command-Ring/ERST
         // pointer and corrupt arbitrary DRAM. Renoir + Phoenix are
@@ -1895,7 +1895,7 @@ impl Xhci {
         // requires a 64-byte-aligned (max_slots+1) * 8-byte array.
         // One 4 KiB page covers up to 511 slots — plenty.
         let dcbaa =
-            dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let dcbaa_phys = dcbaa.dma_addr().raw();
 
         // Allocate the Command Ring. 4 KiB = 256 TRBs (each 16 bytes).
@@ -1905,7 +1905,7 @@ impl Xhci {
         // toggles the producer cycle state) the first time it wraps,
         // matching the controller's PCS=1 dequeue state.
         let cmd_ring =
-            dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let cmd_phys = cmd_ring.dma_addr().raw();
         let cmd_link_off = ((CMD_RING_TRBS - 1) * 16) as u64;
         let cmd_link_addr = cmd_phys + cmd_link_off;
@@ -1942,8 +1942,8 @@ impl Xhci {
         let scratch = if max_scratch > 0 {
             // One page holds 512 8-byte pointers — plenty for any
             // realistic scratchpad count (max 1023 per spec).
-            let sb = dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
-                .map_err(|_| XhciError::NoMemory)?;
+            let sb =
+                dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
             let sb_phys = sb.dma_addr().raw();
             // PAGESIZE register tells us the natural scratchpad
             // page size; xHCI 1.2 §5.4.3 says it's a bitmap where
@@ -1964,7 +1964,7 @@ impl Xhci {
             // controller pointers).
             scratch_pages.reserve(max_scratch as usize);
             for i in 0..max_scratch as usize {
-                let p = dma_alloc_coherent(&dma, page_size, DomainId::DRIVER_0)
+                let p = dma_alloc_coherent(&dma, page_size, DomainId::HOST)
                     .map_err(|_| XhciError::NoMemory)?;
                 // SAFETY: identity-mapped DMA.
                 unsafe {
@@ -2017,10 +2017,10 @@ impl Xhci {
         // programmed before ERSTBA per spec §5.5.2.3.2 so the
         // controller knows how big the table is when it walks it.
         let event_ring =
-            dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let er_phys = event_ring.dma_addr().raw();
         let erst =
-            dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            dma_alloc_coherent(&dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let erst_phys = erst.dma_addr().raw();
         // ERST entry layout (16 bytes, §6.5):
         //   +0  Ring Segment Base (64-bit, 64-byte aligned)
@@ -2511,7 +2511,12 @@ impl Xhci {
         let _ = msix.alloc_vector().ok_or(XhciError::NoMemory)?;
         // Install the IDT handler BEFORE enabling MSI-X so an early
         // vector firing cannot land before xhci_isr is bound.
-        narf_interrupts::install_handler(v, xhci_isr);
+        narf_interrupts::install_handler_named_domain_once(
+            v,
+            "xhci",
+            xhci_isr_entry,
+            DomainId::HOST.raw(),
+        );
         // On aarch64 this maps the GIC ITS event (EventID=v) to the
         // chosen CPU's collection.
         // SAFETY: caller holds the BusDeviceCap; we own the MSI-X
@@ -2533,7 +2538,12 @@ impl Xhci {
         let v = narf_interrupts::vector::alloc().map_err(|_| XhciError::NoMemory)?;
         // Install the IDT handler BEFORE enabling MSI so an early
         // vector firing cannot land before xhci_isr is bound.
-        narf_interrupts::install_handler(v, xhci_isr);
+        narf_interrupts::install_handler_named_domain_once(
+            v,
+            "xhci",
+            xhci_isr_entry,
+            DomainId::HOST.raw(),
+        );
         // SAFETY: caller holds the BusDeviceCap; `cfg` was built by
         // `enable_msi` from that live cap and is `&mut`-borrowed here,
         // so no other writer can touch this device's cfg space during
@@ -2557,7 +2567,12 @@ impl Xhci {
     fn try_enable_msi(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<u8, XhciError> {
         let mut cfg = narf_bus::msi::enable_msi(cap, device, 1).map_err(|_| XhciError::NoMemory)?;
         let alloc = narf_bus::brcmstb::msi_alloc().ok_or(XhciError::NoMemory)?;
-        narf_interrupts::install_handler(alloc.vector, xhci_isr);
+        narf_interrupts::install_handler_named_domain_once(
+            alloc.vector,
+            "xhci",
+            xhci_isr_entry,
+            DomainId::HOST.raw(),
+        );
         // SAFETY: cfg exclusively owned via the cap; handler
         // installed above; message programmed before MSI Enable.
         let programmed =
@@ -2630,7 +2645,12 @@ impl Xhci {
         // Real ISR — drains the event ring + acknowledges IP.
         // PCI INTx is level-triggered: without the IMAN.IP write
         // the line stays asserted and the IRQ re-fires forever.
-        narf_interrupts::install_handler(v, xhci_isr);
+        narf_interrupts::install_handler_named_domain_once(
+            v,
+            "xhci",
+            xhci_isr_entry,
+            DomainId::HOST.raw(),
+        );
         // Program IOAPIC: PCI INTx is level / active-low.
         // SAFETY: vector + handler set above before the route.
         let ok = unsafe {
@@ -4500,14 +4520,14 @@ impl Xhci {
         // 64 bytes depending on HCCPARAMS1.CSZ. Worst case (CSZ=1):
         // 64 (Input Control) + 64 (Slot) + 64 × 31 (EP) = 2112 bytes
         // — still fits in one 4 KiB page.
-        let input = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| XhciError::NoMemory)?;
-        let dev_ctx = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| XhciError::NoMemory)?;
-        let ctrl_tr = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| XhciError::NoMemory)?;
-        let ctrl_data = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
+        let dev_ctx =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
+        let ctrl_tr =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
+        let ctrl_data =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
 
         // SAFETY: fresh owned 4 KiB CPU mappings; zero before planting Link.
         unsafe {
@@ -4895,8 +4915,8 @@ impl Xhci {
             (d.speed, words)
         };
 
-        let input = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let input_phys = input.dma_addr().raw();
         // SAFETY: identity-mapped DMA, 4 KiB contiguous, just allocated.
         unsafe {
@@ -4960,8 +4980,8 @@ impl Xhci {
         }
 
         let mut claim = self.begin_context(slot_id)?;
-        let input = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let input_phys = input.dma_addr().raw();
         // SAFETY: identity-mapped DMA, 4 KiB contiguous, just allocated.
         unsafe {
@@ -6048,8 +6068,8 @@ impl Xhci {
         // address_device — Input Control at 0, Slot Ctx at one
         // stride, per-EP Ctx at `stride * (1 + dci - 1)` =
         // `stride * dci`. The stride is 32 or 64 depending on CSZ.
-        let input = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let input_phys = input.dma_addr().raw();
         // SAFETY: identity-mapped DMA; fresh 4 KiB page.
         unsafe {
@@ -6106,7 +6126,7 @@ impl Xhci {
                 None
             };
 
-            let tr = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+            let tr = dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
                 .map_err(|_| XhciError::NoMemory)?;
             let tr_phys = tr.dma_addr().raw();
             // SAFETY: same.
@@ -6145,7 +6165,7 @@ impl Xhci {
             // bulk_out reuse this instead of allocating on every
             // call (audit #14: drop-then-reuse races with delayed
             // DMA writes when the IOMMU is on).
-            let dma_buf = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+            let dma_buf = dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
                 .map_err(|_| XhciError::NoMemory)?;
 
             // One DMA page per isoch pipeline slot (#2060), so
@@ -6158,7 +6178,7 @@ impl Xhci {
             if ep.kind.is_isochronous() {
                 for slot in isoch_bufs.iter_mut() {
                     *slot = Some(
-                        dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+                        dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
                             .map_err(|_| XhciError::NoMemory)?,
                     );
                 }
@@ -6424,8 +6444,8 @@ impl Xhci {
             generation,
             published: false,
         };
-        let input = dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| XhciError::NoMemory)?;
+        let input =
+            dma_alloc_coherent(&self.dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         let input_phys = input.dma_addr().raw();
         // SAFETY: identity-mapped DMA; fresh 4 KiB page.
         unsafe {
@@ -8245,7 +8265,7 @@ fn alloc_stream_endpoint(
     // The array is `entries * 16` bytes; allocate a whole page so
     // the base keeps the 64-byte alignment stream contexts want
     // and the tail stays zeroed.
-    let psa = dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+    let psa = dma_alloc_coherent(dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
     // SAFETY: identity-mapped DMA; fresh 4 KiB page.
     unsafe {
         core::ptr::write_bytes(psa.cpu_mut_ptr::<u8>(), 0, 4096);
@@ -8254,7 +8274,7 @@ fn alloc_stream_endpoint(
     let mut dma_bufs = alloc::vec::Vec::with_capacity(entries as usize);
     for stream in 0..entries {
         let ring =
-            dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?;
+            dma_alloc_coherent(dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?;
         // SAFETY: identity-mapped DMA; fresh 4 KiB page.
         unsafe {
             core::ptr::write_bytes(ring.cpu_mut_ptr::<u8>(), 0, 4096);
@@ -8277,9 +8297,8 @@ fn alloc_stream_endpoint(
             }
         }
         rings.push(ring);
-        dma_bufs.push(
-            dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0).map_err(|_| XhciError::NoMemory)?,
-        );
+        dma_bufs
+            .push(dma_alloc_coherent(dma, 4096, DomainId::HOST).map_err(|_| XhciError::NoMemory)?);
     }
     psa.sync(0, psa.len());
     device_dma_barrier();
@@ -8304,7 +8323,7 @@ const MAX_STREAM_TD: usize = 64 * 1024;
 /// as a TRB's buffer must be (xHCI §6.4.1).
 #[inline(never)]
 fn stream_scratch_for(dma: &DmaDevice, length: usize) -> Result<DmaBuffer, XhciError> {
-    let buf = dma_alloc_coherent(dma, length.next_power_of_two(), DomainId::DRIVER_0)
+    let buf = dma_alloc_coherent(dma, length.next_power_of_two(), DomainId::HOST)
         .map_err(|_| XhciError::NoMemory)?;
     if (buf.dma_addr().raw() as usize % MAX_STREAM_TD) + length > MAX_STREAM_TD {
         return Err(XhciError::NoMemory);
@@ -8843,6 +8862,13 @@ pub fn first_controller() -> Option<Arc<Xhci>> {
 /// `irq::MAX_EVENTS_PER_IRQ` events, then write ERDP once with EHB
 /// cleared. The supervisor pump still inspects device state via
 /// `pump_all`, which is what produces user-visible HID events.
+/// IRQ entry declared HOST (#4011 S4): the ISR drains the
+/// HOST-labelled event rings of every controller.
+fn xhci_isr_entry(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    xhci_isr();
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
 fn xhci_isr() {
     // Brief Arc clone, then drop the registry lock — the ISR no
     // longer races the supervisor for the outer mutex. Each

@@ -233,7 +233,7 @@ struct Arena {
 }
 
 fn arena_chunk(dma: &narf_io::DmaDevice) -> Option<DmaBuffer> {
-    dma.alloc_coherent_masked(SLOT_SIZE * ARENA_SLOTS, DomainId::DRIVER_0, 0xFFFF_FFFF)
+    dma.alloc_coherent_masked(SLOT_SIZE * ARENA_SLOTS, DomainId::HOST, 0xFFFF_FFFF)
         .ok()
 }
 
@@ -1148,6 +1148,13 @@ impl LegacyController {
 /// latched status (shared line) and wake its supervisor.
 /// Completion itself is read from TD status words by the
 /// waiter, so the handler never touches schedule memory.
+/// IRQ entry declared HOST (#4011 S4): the ISR acks controllers
+/// whose descriptor arena labels HOST.
+fn legacy_isr_entry(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    legacy_isr();
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
 fn legacy_isr() {
     let controllers = CONTROLLERS.lock();
     for c in controllers.iter() {
@@ -1287,7 +1294,12 @@ fn route_intx_x86(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Option<
     }
     let gsi = route.entry.source_index;
     let vector = narf_interrupts::vector::alloc().ok()?;
-    narf_interrupts::install_handler(vector, legacy_isr);
+    narf_interrupts::install_handler_named_domain_once(
+        vector,
+        "usb-legacy",
+        legacy_isr_entry,
+        DomainId::HOST.raw(),
+    );
     // SAFETY: vector + handler installed above before routing;
     // PCI INTx is level-triggered, active-low.
     let ok = unsafe {
@@ -2373,7 +2385,7 @@ impl LegacyController {
         let buf_len = (data_off + len).max(64);
         let buf = self
             .dma
-            .alloc_coherent_masked(buf_len, DomainId::DRIVER_0, 0xFFFF_FFFF)
+            .alloc_coherent_masked(buf_len, DomainId::HOST, 0xFFFF_FFFF)
             .map_err(|_| UsbError::HardwareError(0xFB))?;
         // SAFETY: fresh coherent buffer, not yet device-visible.
         unsafe {
@@ -4937,7 +4949,7 @@ mod legacy_tests {
     /// A controller over ordinary memory in place of its registers. It
     /// "runs" when the test moves the frame counter.
     fn rig(kind: Kind) -> Option<(LegacyController, DmaBuffer)> {
-        let window = narf_io::alloc_coherent_masked(4096, DomainId::DRIVER_0, 0xFFFF_FFFF).ok()?;
+        let window = narf_io::alloc_coherent_masked(4096, DomainId::HOST, 0xFFFF_FFFF).ok()?;
         let mut arena = Arena::new(&narf_io::DmaDevice::coherent())?;
         let heads = [arena.alloc()?, arena.alloc()?, arena.alloc()?];
         let stop_qtd = arena.alloc()?;

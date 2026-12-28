@@ -166,7 +166,7 @@ impl DomainId {
     pub const CAPS:        DomainId = DomainId(1);
     pub const MEMORY_MGR:  DomainId = DomainId(2);
     pub const SCHED:       DomainId = DomainId(3);
-    pub const IPC:         DomainId = DomainId(4);
+    pub const HOST:        DomainId = DomainId(4);
     pub const TRACER:      DomainId = DomainId(5);
     pub const KEYS:        DomainId = DomainId(6);
     pub const ACPI:        DomainId = DomainId(7);

@@ -2300,7 +2300,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             (DomainId::CAPS, "CAPS"),
             (DomainId::MEMORY_MGR, "MEMORY_MGR"),
             (DomainId::SCHED, "SCHED"),
-            (DomainId::IPC, "IPC"),
+            (DomainId::HOST, "HOST"),
             (DomainId::TRACER, "TRACER"),
             (DomainId::KEYS, "KEYS"),
             (DomainId::ACPI, "ACPI"),

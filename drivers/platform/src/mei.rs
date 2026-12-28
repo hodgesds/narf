@@ -1381,7 +1381,7 @@ impl MeiDmaBuffer {
     /// `mei_cl_dma_alloc` (`dmam_alloc_coherent`), zeroed.
     fn alloc(dma: &narf_io::DmaDevice, buffer_id: u8, len: usize) -> Result<Self, i32> {
         let buf = dma
-            .alloc_coherent(len, narf_lib::id::DomainId::DRIVER_0)
+            .alloc_coherent(len, narf_lib::id::DomainId::HOST)
             .map_err(|_| errno::ENOMEM)?;
         if buf.len() < len {
             return Err(errno::ENOMEM);
@@ -3250,7 +3250,14 @@ fn route_msi(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> bool {
         let Ok(new) = vector::alloc() else {
             return false;
         };
-        dispatch::install_handler_named(new, "mei-me", 0, irq_handler);
+        // Declared HOST (#4011 S4): MEI shared buffers label HOST.
+        dispatch::install_handler_named_domain(
+            new,
+            "mei-me",
+            0,
+            irq_handler,
+            narf_lib::id::DomainId::HOST.raw(),
+        );
         IRQ_VECTOR.store(new, Ordering::Release);
         v = new;
     }

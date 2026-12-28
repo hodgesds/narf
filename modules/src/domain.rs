@@ -131,6 +131,12 @@ pub fn install_standard_domains() {
     register_domain("graphics", DomainId::DRIVER_2);
     register_domain("input", DomainId::DRIVER_3);
     register_domain("crypto", DomainId::DRIVER_4);
+    // Host/bus controllers (#4011 S4): key 4, reclaimed from the
+    // reserved-but-unused IPC (see `DomainId::HOST`). The
+    // Thunderbolt NHI module declares `target_domain: "host"`;
+    // USB host, SDIO and MEI are built-in only and label their
+    // transport DMA `HOST` directly.
+    register_domain("host", DomainId::HOST);
 }
 
 /// Resolve a domain name (from a manifest) to a DomainId, returning

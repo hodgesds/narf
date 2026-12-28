@@ -35,6 +35,13 @@ it; `DataRingPair::new(&dma, ...)` uses it for descriptor and packet buffers.
 An XDomain CPU delivery copy uses staging storage. Control/data ring owners
 retain mappings through their existing confirmed-stop or quarantine paths.
 
+Domain scoping (#4011 S4): NHI control/data-ring DMA labels
+`DomainId::HOST` (4), the per-NHI connection-manager task and the
+ring IRQ declare HOST, and the `usb4-nhi` module declares
+`target_domain: "host"` (registered in `install_standard_domains`).
+Downstream PCIe/USB/DP tunnel devices bind in their own families;
+tbnet payload staging labels DRIVER_0 at the net seam.
+
 
 - `nhi::matches_controller(vendor, device, class)` accepts the USB4 class and
   known Intel NHI IDs; xHCI and PCIe tunnel bridges are separate drivers.

@@ -8491,6 +8491,27 @@ where
     spawn_with_spec(stackful::StackfulAdapter::new(f), spec)
 }
 
+/// [`spawn_stackful_pinned`] for a pump that declares a domain, as
+/// [`spawn_stackful_in_domain`] (the virtio-net per-queue RX
+/// forwarders: pinned to the queue's CPU, declared `DRIVER_0`).
+pub fn spawn_stackful_pinned_in_domain<F>(f: F, cpu: u32, domain: DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let spec = TaskSpec {
+        affinity: Affinity::pinned(crate::affinity::CpuId(cpu)),
+        ..TaskSpec::kernel_any()
+    };
+    spawn_stackful_with_spec(
+        f,
+        spec,
+        StackfulOptions {
+            declared_domain: Some(domain),
+            ..Default::default()
+        },
+    )
+}
+
 /// Shorthand: spawn a task with a budget cap and the default affinity
 /// ([`TaskSpec::budgeted`]).
 pub fn spawn_budgeted<F>(f: F, budget: ResourceBudget, cap: Cap<CpuBudget, Spend>) -> TaskId

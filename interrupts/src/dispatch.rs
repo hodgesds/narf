@@ -527,6 +527,34 @@ pub fn install_handler_named_domain(
     });
 }
 
+/// [`install_handler_named_domain`] for a context-free handler that
+/// services every instance of its family (the USB host ISRs drain
+/// all controllers): installing the same `name` + handler on a
+/// vector again is a no-op, so several controllers sharing one
+/// INTx vector chain the handler once, as the legacy shim did,
+/// while still declaring its domain. A different handler under
+/// the same name is a programming error and still chains.
+pub fn install_handler_named_domain_once(
+    vector: u8,
+    name: &'static str,
+    handler: SyncHandler,
+    domain: u8,
+) {
+    check_no_reentry("install_handler_named_domain_once", vector);
+    let mut g = SLOTS[vector as usize].handlers.lock();
+    if g.iter()
+        .any(|h| h.name == name && h.handler as usize == handler as usize)
+    {
+        return;
+    }
+    g.push(HandlerEntry {
+        handler,
+        cookie: 0,
+        name,
+        domain: if domain < 16 { domain } else { 0 },
+    });
+}
+
 /// Back-compat shim: install with a `fn()` signature. Wraps the
 /// caller's function to always return `IrqStatus::Handled` and
 /// passes a zero cookie. Use this only for legacy callers that

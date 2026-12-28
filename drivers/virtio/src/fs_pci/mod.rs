@@ -188,7 +188,7 @@ impl VirtioFsPci {
                 break;
             };
             q.set_event_idx(event_idx);
-            let epool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
+            let epool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             // SAFETY: page-sized DMA.
             unsafe {
@@ -203,7 +203,7 @@ impl VirtioFsPci {
             });
         }
         let notify_pool = if has_notify {
-            let p = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let p = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             // SAFETY: page-sized DMA.
             unsafe {
@@ -227,7 +227,7 @@ impl VirtioFsPci {
             );
         }
 
-        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_0)
+        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: page-sized DMA.
         unsafe {
@@ -633,7 +633,7 @@ unsafe fn setup_queue(
     }
     let qsize = qsize_max.min(64).next_power_of_two() / 2;
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
-    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
+    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_1)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;

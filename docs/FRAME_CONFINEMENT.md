@@ -24,7 +24,7 @@ claimed here; the gate defines how they will be measured.
 
 PKS gives 16 keys and all 16 are allocated
 (`lib/src/id.rs`, security-model §4.1): FRAME 0, CAPS 1, MEMORY_MGR
-2, SCHED 3, IPC 4, TRACER 5, KEYS 6, ACPI 7, USERSPACE_K 8,
+2, SCHED 3, HOST 4, TRACER 5, KEYS 6, ACPI 7, USERSPACE_K 8,
 DRIVER_0..4 9..13, BPF 14, SCRATCH 15. There is no free key for a
 "frame TCB" tag distinct from key 0. Options, in order of
 preference:

@@ -692,7 +692,7 @@ fn smoke_id_domain_constants_match_security_model() -> TestResult {
         (DomainId::CAPS, 1, "CAPS"),
         (DomainId::MEMORY_MGR, 2, "MEMORY_MGR"),
         (DomainId::SCHED, 3, "SCHED"),
-        (DomainId::IPC, 4, "IPC"),
+        (DomainId::HOST, 4, "HOST"),
         (DomainId::TRACER, 5, "TRACER"),
         (DomainId::KEYS, 6, "KEYS"),
         (DomainId::ACPI, 7, "ACPI"),

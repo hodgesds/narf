@@ -154,7 +154,7 @@ impl VirtioPmemPci {
         if qsize == 0 {
             qsize = 1;
         }
-        let queue_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let queue_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout = VirtqueueLayout::new(qsize, queue_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -194,7 +194,7 @@ impl VirtioPmemPci {
             return Err(VirtioPciError::NoQueues);
         }
         let _gate = ReqGate::acquire(&self.req_gate);
-        let scratch = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_0)
+        let scratch = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let base = scratch.dma_addr().raw();
         let req = encode_flush_request();

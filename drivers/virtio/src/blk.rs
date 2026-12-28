@@ -204,8 +204,11 @@ impl VirtioBlkDevice {
     /// correctly mapped virtio-blk MMIO register window (a real virtio-blk
     /// device probed via [`VirtioMmioDevice`]); this function performs the
     /// device reset/feature-negotiation handshake and programs queue base
-    /// addresses by writing to those registers. `domain` must be a valid IOMMU
-    /// domain for the DMA allocations. Calling this with bogus MMIO or while
+    /// addresses by writing to those registers. `domain` is the CPU
+    /// domain label for the DMA allocations; a virtio-blk device is
+    /// block family, so callers pass `DomainId::DRIVER_1` (as the
+    /// PCI path and the `virtio_blk` module's `target_domain:
+    /// "block"` do). Calling this with bogus MMIO or while
     /// another agent drives the same device is undefined behaviour.
     pub unsafe fn init(&mut self, domain: DomainId) -> Result<(), VirtioError> {
         // 1. Reset device and wait for the reset to complete
@@ -404,7 +407,13 @@ impl VirtioBlkDevice {
         // unconditionally inside `on_irq`, so the handler body can be
         // empty — the async submit path drains the used ring after
         // the await resolves.
-        narf_interrupts::install_handler(vector, blk_irq_noop);
+        narf_interrupts::install_handler_named_domain(
+            vector,
+            "virtio-blk",
+            0,
+            blk_irq_entry,
+            DomainId::DRIVER_1.raw(),
+        );
 
         self.irq_vector = Some(vector);
         self.msix = Some(table);
@@ -502,6 +511,12 @@ fn map_msix_err(e: VirtioPciError) -> VirtioError {
 /// `wait_for_irq.await` observes. The async submit path drains the
 /// used ring after the await resolves.
 fn blk_irq_noop() {}
+
+/// IRQ entry declared DRIVER_1 (#4011 S4), matching the queue DMA.
+fn blk_irq_entry(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    blk_irq_noop();
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
 
 impl BlockDevice for VirtioBlkDevice {
     fn logical_block_size(&self) -> u32 {

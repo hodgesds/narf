@@ -149,6 +149,13 @@ shims nest their own domain). Runtime phases nest their family:
 input/serial pumps, bound-port resume, LED sync and Bluetooth wake
 in DRIVER_3, NIC wake in DRIVER_0; enumeration polls run FRAME with
 the interleaved input pumps in DRIVER_3 (`enumeration_wait::run`).
+Host-controller transport DMA (xHCI rings/contexts/scratchpads and
+the legacy EHCI/OHCI/UHCI descriptor arena and transfer buffers)
+labels `DomainId::HOST` (4) and the host ISRs declare HOST: those
+buffers carry every client family's payload, so no client domain
+owns them; client payload staging keeps the client's label (ASIX
+net staging DRIVER_0). USB host is built-in only; client modules
+declare their own family (`net`/`block`/`input`).
 
 Each xHCI host owns its PCI requester's `DmaDevice`. All command/event and
 transfer rings, contexts, scratchpads, endpoint streams and transfer staging

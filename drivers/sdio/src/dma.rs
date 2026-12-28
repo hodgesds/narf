@@ -64,8 +64,8 @@ impl Engine {
         let mask = mode.dma_mask();
         let table = if mode.is_adma() {
             let size = adma::ALIGN_BUFFER_SIZE + adma::TABLE_COUNT * mode.desc_size();
-            let table = narf_io::alloc_coherent_for(device, size, DomainId::DRIVER_0, mask)
-                .map_err(|_| ())?;
+            let table =
+                narf_io::alloc_coherent_for(device, size, DomainId::HOST, mask).map_err(|_| ())?;
             // Linux: "unable to allocate aligned ADMA descriptor".
             if (table.dma_addr().raw() + adma::ALIGN_BUFFER_SIZE as u64) & (adma::DESC_ALIGN - 1)
                 != 0
@@ -77,7 +77,7 @@ impl Engine {
         } else {
             None
         };
-        let bounce = narf_io::alloc_coherent_for(device, MAX_TRANSFER, DomainId::DRIVER_0, mask)
+        let bounce = narf_io::alloc_coherent_for(device, MAX_TRANSFER, DomainId::HOST, mask)
             .map_err(|_| ())?;
         if bounce.len() < MAX_TRANSFER
             || bounce.dma_addr().raw() & (adma::ALIGN - 1) != 0

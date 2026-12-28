@@ -149,20 +149,20 @@ impl DataRingPair {
             return Err(Error::Invalid);
         }
         let tx_descriptors = dma
-            .alloc_coherent(RING_SIZE * 16, DomainId::DRIVER_0)
+            .alloc_coherent(RING_SIZE * 16, DomainId::HOST)
             .map_err(|_| Error::Allocation)?;
         let rx_descriptors = dma
-            .alloc_coherent(RING_SIZE * 16, DomainId::DRIVER_0)
+            .alloc_coherent(RING_SIZE * 16, DomainId::HOST)
             .map_err(|_| Error::Allocation)?;
         let mut tx_buffers = Vec::with_capacity(RING_SIZE);
         let mut rx_buffers = Vec::with_capacity(RING_SIZE);
         for _ in 0..RING_SIZE {
             tx_buffers.push(
-                dma.alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0)
+                dma.alloc_coherent(FRAME_SIZE, DomainId::HOST)
                     .map_err(|_| Error::Allocation)?,
             );
             rx_buffers.push(
-                dma.alloc_coherent(FRAME_SIZE, DomainId::DRIVER_0)
+                dma.alloc_coherent(FRAME_SIZE, DomainId::HOST)
                     .map_err(|_| Error::Allocation)?,
             );
         }

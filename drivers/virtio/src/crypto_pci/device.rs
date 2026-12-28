@@ -228,7 +228,7 @@ impl HwQueue {
         let mut buf = self
             .regs
             .dma
-            .alloc_coherent(total, DomainId::DRIVER_0)
+            .alloc_coherent(total, DomainId::DRIVER_4)
             .map_err(|_| XportError::NoMemory)?;
         let base = buf.dma_addr().raw();
         {
@@ -719,7 +719,13 @@ impl VirtioCryptoPci {
             }
             for (v, qs) in by_vector {
                 let cookie = Arc::into_raw(Arc::new(IsrCtx { queues: qs })) as u64;
-                narf_interrupts::install_handler_named_domain(v, ISR_NAME, cookie, queue_isr, 13);
+                narf_interrupts::install_handler_named_domain(
+                    v,
+                    ISR_NAME,
+                    cookie,
+                    queue_isr,
+                    DomainId::DRIVER_4.raw(),
+                );
                 handlers.push(Handler::Queues(v, cookie));
             }
             if let Some((v, slot)) = plan.config {
@@ -731,7 +737,7 @@ impl VirtioCryptoPci {
                         CFG_ISR_NAME,
                         cookie,
                         config_isr,
-                        13,
+                        DomainId::DRIVER_4.raw(),
                     );
                     handlers.push(Handler::Config(v, cookie));
                 }
@@ -806,7 +812,7 @@ impl VirtioCryptoPci {
         };
         let ring = regs
             .dma
-            .alloc_coherent(4096, DomainId::DRIVER_0)
+            .alloc_coherent(4096, DomainId::DRIVER_4)
             .map_err(|_| VirtioPciError::OutOfMemory)?;
         let layout = VirtqueueLayout::new(size, ring.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;

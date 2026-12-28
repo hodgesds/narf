@@ -308,7 +308,13 @@ impl BlkQueue {
         self.has_vector.store(true, Ordering::Release);
         let cookie = Arc::into_raw(Arc::clone(self)) as u64;
         self.isr_cookie.store(cookie, Ordering::Release);
-        narf_interrupts::install_handler_named_domain(vector, ISR_NAME, cookie, isr, 10);
+        narf_interrupts::install_handler_named_domain(
+            vector,
+            ISR_NAME,
+            cookie,
+            isr,
+            narf_lib::id::DomainId::DRIVER_1.raw(),
+        );
     }
 
     // ── slots ─────────────────────────────────────────────────────
