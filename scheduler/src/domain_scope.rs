@@ -809,14 +809,21 @@ pub fn finish_release<F>(work: F, domain: DomainId) -> bool
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let has_own_stack = crate::stackful::current_stackful_stack_top() != 0;
-    if !has_own_stack || !crate::device_lock::may_run_others() || !narf_lib::context::may_sleep() {
+    if !release_waits() {
         crate::spawn_in_domain(work, domain);
         return false;
     }
     let _scope = declared_scope(domain);
     crate::block_on_any(work);
     true
+}
+
+/// Whether [`finish_release`] would wait here: the caller has a stack of its
+/// own and may give up the CPU.
+pub fn release_waits() -> bool {
+    crate::stackful::current_stackful_stack_top() != 0
+        && crate::device_lock::may_run_others()
+        && narf_lib::context::may_sleep()
 }
 
 /// The scope of one poll, or of the drop, of a declared future. `FRAME`

@@ -509,8 +509,12 @@ registration, and the register cache across suspend.
 
 - `registry::add_adapter` / `register_unique` give each bus an
   `I2cAdapter` with the lowest free bus number (`idr_alloc`), `retries`
-  (default 0) and `timeout_ms` (default 1000). `del_adapter` frees the
-  number and drops the adapter's clients and nodes.
+  (default 0) and `timeout_ms` (default 1000). `del_adapter` drops the
+  adapter's clients and nodes, waits until its last `AdapterUser` is gone (an
+  open `/dev/i2c-N`, a client that a driver still holds, a `get_adapter`) and
+  then frees the number (`i2c_del_adapter`). A caller that cannot sleep goes
+  on at once: new transfers fail with ENODEV, and the number stays taken until
+  the last user is gone.
   Drivers of every protection domain find and keep a bus, so it is shared
   memory (checked here); one whose controller is a driver's own state enters
   that driver's domain in its methods, as the buses of the GPUs do.
