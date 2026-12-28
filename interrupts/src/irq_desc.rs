@@ -107,7 +107,7 @@ pub fn set_msi_chip(vector: u8, domain: &str, dev_name: &str, index: u64) {
 /// Whether `vector` is a PCI MSI, and so no wired line.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn is_msi(vector: u8) -> bool {
-    MSI_CHIPS.lock().contains_key(&vector)
+    MSI_CHIPS.lock()[usize::from(vector)].is_some()
 }
 
 /// The vector's descriptor is freed (`free_desc`).
