@@ -118,7 +118,8 @@ use crate::tcb_map::{TcbMap, TcbSet};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use crate::writeback::{
-    self, BackingDevInfo, NodeStat, WbInode, WbSyncMode, WritebackControl, I_DIRTY_PAGES,
+    self, BackingDevInfo, FolioPlace, NodeStat, WbInode, WbSyncMode, WritebackControl,
+    I_DIRTY_PAGES,
 };
 use crate::FsError;
 use narf_memory::memcg::FileReclaimed;
@@ -529,6 +530,15 @@ impl CacheFolio {
     /// The NUMA node its pages lie on (Linux `folio_nid`).
     pub const fn node(&self) -> usize {
         self.node as usize
+    }
+
+    /// Where its pages count.
+    fn place(&self) -> FolioPlace {
+        FolioPlace {
+            node: self.node(),
+            first: self.frame.start_address(),
+            pages: self.page_count(),
+        }
     }
 
     pub const fn order(&self) -> u8 {
@@ -1680,7 +1690,7 @@ impl PageCache {
                     }
                 }
                 writeback::node_stat_mod(node, NodeStat::FilePages, page_count as i64);
-                replaced = Some((old_pages, untagged));
+                replaced = Some(untagged);
             }
             None => {
                 let queued = self.next_ticket.fetch_add(1, Ordering::Relaxed);
@@ -1698,9 +1708,9 @@ impl PageCache {
             }
         }
         drop(g);
-        if let Some((old_pages, (old_folio, untagged))) = replaced {
+        if let Some((old_folio, untagged)) = replaced {
             if let (true, Some(bdi), Some(old)) = (untagged.was_dirty, self.bdi.get(), &old_folio) {
-                writeback::account_cleaned(bdi, old.node(), old_pages);
+                writeback::account_cleaned(bdi, old.place());
             }
             for waker in untagged.waiters {
                 waker.wake();
@@ -1918,28 +1928,28 @@ impl PageCache {
     /// folio that was dirty already), or `None` when no resident folio
     /// covers `key` — or, with `same`, when the folio there is another one.
     fn set_dirty(&self, key: PageKey, same: Option<&Weak<CacheFolio>>) -> Option<usize> {
-        let (newly, node) = {
+        let (newly, place) = {
             let mut g = self.inner.lock();
             let base = Self::containing_key(&g, key)?;
-            let (pages, node) = match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
+            let (newly, place) = match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
                 Some(SlotState::Resident { folio, dirty, .. }) => {
                     if same.is_some_and(|same| !core::ptr::eq(same.as_ptr(), Arc::as_ptr(folio))) {
                         return None;
                     }
                     let pages = if *dirty { 0 } else { folio.page_count() };
                     *dirty = true;
-                    (pages, folio.node())
+                    (pages, folio.place())
                 }
                 _ => return None,
             };
-            if pages != 0 {
+            if newly != 0 {
                 g.dirty.insert(base);
             }
-            (pages, node)
+            (newly, place)
         };
         if newly != 0 {
             if let Some(bdi) = self.bdi.get() {
-                writeback::account_dirtied(bdi, node, newly);
+                writeback::account_dirtied(bdi, place);
             }
             narf_block::stats::account_write((newly * PAGE_SIZE) as u64);
         }
@@ -2044,11 +2054,7 @@ impl PageCache {
         }
         if let Some(bdi) = self.bdi.get() {
             for (_, folio) in &out {
-                writeback::account_clear_dirty_for_io(
-                    bdi,
-                    folio.data.node(),
-                    folio.data.page_count(),
-                );
+                writeback::account_clear_dirty_for_io(bdi, folio.data.place());
             }
         }
         out
@@ -2211,9 +2217,8 @@ impl PageCache {
             }
         };
         if let (WritebackGet::Got { folio, .. }, Some(bdi)) = (&got, self.bdi.get()) {
-            let (node, pages) = (folio.node(), folio.page_count());
-            writeback::account_clear_dirty_for_io(bdi, node, pages);
-            writeback::account_start_writeback(bdi, node, pages);
+            writeback::account_clear_dirty_for_io(bdi, folio.place());
+            writeback::account_start_writeback(bdi, folio.place());
         }
         got
     }
@@ -2225,7 +2230,6 @@ impl PageCache {
     /// truncated away meanwhile has left its tags and waiters behind
     /// already and only the accounting remains.
     fn writeback_end(&self, key: PageKey, folio: &Arc<CacheFolio>, redirty: bool) {
-        let pages = folio.page_count();
         let mut redirtied = false;
         let waiters = {
             let mut g = self.inner.lock();
@@ -2259,10 +2263,10 @@ impl PageCache {
         if let Some(bdi) = self.bdi.get() {
             if redirtied {
                 // Dirty again, but not newly dirtied by anybody.
-                writeback::account_dirtied(bdi, folio.node(), pages);
-                writeback::account_redirtied(bdi, folio.node(), pages);
+                writeback::account_dirtied(bdi, folio.place());
+                writeback::account_redirtied(bdi, folio.place());
             }
-            writeback::account_end_writeback(bdi, folio.node(), pages);
+            writeback::account_end_writeback(bdi, folio.place());
         }
         for waker in waiters {
             waker.wake();
@@ -2532,7 +2536,7 @@ impl PageCache {
                     if untagged.was_dirty {
                         // `folio_account_cleaned`.
                         if let Some(bdi) = self.bdi.get() {
-                            writeback::account_cleaned(bdi, folio.node(), pages);
+                            writeback::account_cleaned(bdi, folio.place());
                         }
                         cancelled_pages += pages;
                     }
@@ -2627,9 +2631,9 @@ impl PageCache {
             for (key, slot) in core::mem::take(&mut g.folios) {
                 let (folio, untagged) = g.untag(key, slot.state);
                 if let Some(folio) = folio {
-                    let pages = Self::account_removed(&mut g, &folio);
+                    Self::account_removed(&mut g, &folio);
                     if let (true, Some(bdi)) = (untagged.was_dirty, self.bdi.get()) {
-                        writeback::account_cleaned(bdi, folio.node(), pages);
+                        writeback::account_cleaned(bdi, folio.place());
                     }
                     removed.push(folio);
                 }

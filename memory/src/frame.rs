@@ -36,7 +36,7 @@ use narf_lib::percpu::current_cpu;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::buddy::{self, BuddyZone, MAX_ORDER};
-use crate::vmstat::{NodeItem, PageKind};
+use crate::vmstat::{count_event, NodeItem, PageKind, VmEvent};
 use crate::PhysAddr;
 
 /// Page size in bytes. x86_64 / aarch64 both use 4 KiB as the base size.
@@ -87,13 +87,27 @@ impl AtomicNumaNodeStats {
     }
 }
 
-static NUMA_STATS: [AtomicNumaNodeStats; MAX_NUMA_NODES] =
-    [const { AtomicNumaNodeStats::new() }; MAX_NUMA_NODES];
+static NUMA_STATS: [[AtomicNumaNodeStats; buddy::NUM_ZONES]; MAX_NUMA_NODES] =
+    [const { [const { AtomicNumaNodeStats::new() }; buddy::NUM_ZONES] }; MAX_NUMA_NODES];
 
 /// Return a coherent-enough lock-free snapshot of one node's monotonic
 /// allocation counters. Individual fields may advance during the read.
 pub fn numa_node_stats(node: usize) -> NumaNodeStats {
-    let Some(s) = NUMA_STATS.get(node) else {
+    let [low, high] =
+        [buddy::Zone::Dma32, buddy::Zone::Normal].map(|zone| numa_zone_stats(node, zone));
+    NumaNodeStats {
+        numa_hit: low.numa_hit.wrapping_add(high.numa_hit),
+        numa_miss: low.numa_miss.wrapping_add(high.numa_miss),
+        numa_foreign: low.numa_foreign.wrapping_add(high.numa_foreign),
+        interleave_hit: low.interleave_hit.wrapping_add(high.interleave_hit),
+        local_node: low.local_node.wrapping_add(high.local_node),
+        other_node: low.other_node.wrapping_add(high.other_node),
+    }
+}
+
+/// [`numa_node_stats`] of one zone (`zone_numa_event_state`).
+pub fn numa_zone_stats(node: usize, zone: buddy::Zone) -> NumaNodeStats {
+    let Some(s) = NUMA_STATS.get(node).map(|zones| &zones[zone.index()]) else {
         return NumaNodeStats::default();
     };
     NumaNodeStats {
@@ -106,35 +120,51 @@ pub fn numa_node_stats(node: usize) -> NumaNodeStats {
     }
 }
 
+/// The allocator gives out the block of `1 << order` pages that begins with frame `first`
+/// of node `actual`, for a request that began at `preferred` (`PGALLOC` and
+/// `zone_statistics`, which counts a block once).
+fn account_allocation(preferred: usize, actual: usize, first: u64, order: u8) {
+    let zone = buddy::Zone::of_frame(first);
+    let event = match zone {
+        buddy::Zone::Dma32 => VmEvent::PgallocDma32,
+        buddy::Zone::Normal => VmEvent::PgallocNormal,
+    };
+    count_event(event, 1 << order);
+    zone_statistics(preferred, actual, zone, 1);
+}
+
+/// [`zone_statistics`] for huge pages, which the pools for them gave out.
 pub(crate) fn account_numa_allocation(preferred: usize, actual: usize, pages: u64) {
+    let actual = actual.min(MAX_NUMA_NODES - 1);
+    zone_statistics(preferred, actual, strict_zone(actual), pages);
+}
+
+/// `zone_statistics`: count `n` allocations from `zone` of node `actual` that began at node
+/// `preferred`.
+fn zone_statistics(preferred: usize, actual: usize, zone: buddy::Zone, n: u64) {
     let preferred = preferred.min(MAX_NUMA_NODES - 1);
     let actual = actual.min(MAX_NUMA_NODES - 1);
+    let stats = &NUMA_STATS[actual][zone.index()];
     if actual == preferred {
-        NUMA_STATS[actual]
-            .numa_hit
-            .fetch_add(pages, Ordering::Relaxed);
+        stats.numa_hit.fetch_add(n, Ordering::Relaxed);
     } else {
-        NUMA_STATS[actual]
-            .numa_miss
-            .fetch_add(pages, Ordering::Relaxed);
-        NUMA_STATS[preferred]
+        stats.numa_miss.fetch_add(n, Ordering::Relaxed);
+        NUMA_STATS[preferred][strict_zone(preferred).index()]
             .numa_foreign
-            .fetch_add(pages, Ordering::Relaxed);
+            .fetch_add(n, Ordering::Relaxed);
     }
     if actual == current_cpu_node().min(MAX_NUMA_NODES - 1) {
-        NUMA_STATS[actual]
-            .local_node
-            .fetch_add(pages, Ordering::Relaxed);
+        stats.local_node.fetch_add(n, Ordering::Relaxed);
     } else {
-        NUMA_STATS[actual]
-            .other_node
-            .fetch_add(pages, Ordering::Relaxed);
+        stats.other_node.fetch_add(n, Ordering::Relaxed);
     }
 }
 
-/// Record an interleave selection that was satisfied by its intended node.
+/// Record an interleave selection that was satisfied by its intended node, in the zone
+/// that a request for that node begins with.
 pub(crate) fn account_interleave_hit(node: usize, pages: u64) {
-    NUMA_STATS[node.min(MAX_NUMA_NODES - 1)]
+    let node = node.min(MAX_NUMA_NODES - 1);
+    NUMA_STATS[node][strict_zone(node).index()]
         .interleave_hit
         .fetch_add(pages, Ordering::Relaxed);
 }
@@ -257,6 +287,7 @@ fn account_allocated_frames(node: usize, pages: usize) {
 
 #[inline]
 fn account_freed_frames(node: usize, pages: usize) {
+    count_event(VmEvent::Pgfree, pages as u64);
     let previous = ALLOC.node_free_frames[node].fetch_add(pages, Ordering::Relaxed);
     // A free that lifts the node back to its high-watermark share
     // wakes allocation waiters parked for it (deferred; see
@@ -1086,6 +1117,35 @@ fn cache_tuning(node: usize) -> CacheTuning {
     }
 }
 
+/// What `/proc/zoneinfo` shows of a CPU's cache of free frames of one zone, in pages.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageSet {
+    /// Pages in the cache (`pcp->count`).
+    pub count: usize,
+    /// With how many it gives pages back (`pcp->high`), and the bounds of that.
+    pub high: usize,
+    pub high_min: usize,
+    pub high_max: usize,
+    /// Pages that go in or out together (`pcp->batch`).
+    pub batch: usize,
+}
+
+/// The cache that `cpu` has of free frames of `zone` on `node`. Takes that cache's lock.
+pub fn page_set(cpu: usize, node: usize, zone: buddy::Zone) -> PageSet {
+    let Some(cache) = FRAME_CACHES.get(cpu).filter(|_| node < MAX_NUMA_NODES) else {
+        return PageSet::default();
+    };
+    let tuning = cache_tuning(node);
+    let local = cache.0.lock().nodes[node][zone.index()];
+    PageSet {
+        count: local.count,
+        high: local.high.clamp(tuning.high_min, tuning.high_max),
+        high_min: tuning.high_min,
+        high_max: tuning.high_max,
+        batch: tuning.batch,
+    }
+}
+
 /// One CPU's cache of one node's free frames (Linux `struct per_cpu_pages`).
 /// Guarded by the owning CPU's `FRAME_CACHES` lock.
 #[derive(Copy, Clone)]
@@ -1854,6 +1914,8 @@ fn cover_frames_with_state(first_frame: u64, count: u64, node: Option<usize>) ->
         // leaves nothing that can reach its memory.
         if FRAME_INDEX.install_section(section, words) {
             installed = true;
+            // Whoever names the node has plugged the memory in.
+            STATE_SECTIONS[usize::from(node.is_some())].fetch_add(1, Ordering::Relaxed);
         } else {
             // Out of table memory, or a racing caller installed the section
             // first (`has_section` tells which). The frames go back.
@@ -1862,6 +1924,18 @@ fn cover_frames_with_state(first_frame: u64, count: u64, node: Option<usize>) ->
         }
     }
     (covered, installed)
+}
+
+/// Sections of state words: those that boot made, and those for memory that was plugged
+/// in later.
+static STATE_SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `nr_memmap_pages` and `nr_memmap_boot_pages`: pages that hold what the kernel knows of
+/// each frame, for memory that was plugged in and for that of boot.
+pub fn memmap_pages() -> (u64, u64) {
+    let [boot, plugged] = [0, 1].map(|i| STATE_SECTIONS[i].load(Ordering::Relaxed));
+    let pages = |sections: u64| sections << STATE_SECTION_ORDER;
+    (pages(plugged), pages(boot) + cow::table_pages())
 }
 
 /// Bytes of state words in one index section, and the buddy order that
@@ -2832,20 +2906,19 @@ pub fn user_charged_bytes() -> u64 {
 /// frame's final free then uncharges nothing, and the new frame's uncharges the
 /// original cgroup.
 pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
+    count_event(VmEvent::PgmigrateSuccess, 1);
     let Some((id, kind)) = crate::vmstat::split_frame_word(cow::transfer_frame_memcg(old, new))
     else {
         return;
     };
-    // Migration moves one base page; a move across nodes moves its counts with it.
+    // Migration moves one base page, and its counts with it.
     let (from, to) = (phys_to_node(old.raw()), phys_to_node(new.raw()));
+    crate::vmstat::count_kind(from, old, kind, -1);
+    crate::vmstat::count_kind(to, new, kind, 1);
+    #[cfg(feature = "cgroup")]
     if from != to {
-        crate::vmstat::count_kind(from, kind, -1);
-        crate::vmstat::count_kind(to, kind, 1);
-        #[cfg(feature = "cgroup")]
-        {
-            crate::cgroup_charge::page_stat(id, from, kind, -(PAGE_SIZE as i64));
-            crate::cgroup_charge::page_stat(id, to, kind, PAGE_SIZE as i64);
-        }
+        crate::cgroup_charge::page_stat(id, from, kind, -(PAGE_SIZE as i64));
+        crate::cgroup_charge::page_stat(id, to, kind, PAGE_SIZE as i64);
     }
     #[cfg(not(feature = "cgroup"))]
     let _ = id;
@@ -3076,7 +3149,7 @@ pub fn count_as_shmem(frame: PhysFrame, order: u8) {
 fn record_user_block(head: PhysAddr, id: u32, kind: PageKind, bytes: u64) {
     cow::set_frame_memcg(head, crate::vmstat::frame_word(id, kind));
     let node = phys_to_node(head.raw());
-    crate::vmstat::count_kind(node, kind, (bytes / PAGE_SIZE) as i64);
+    crate::vmstat::count_kind(node, head, kind, (bytes / PAGE_SIZE) as i64);
     #[cfg(feature = "cgroup")]
     crate::cgroup_charge::page_stat(id, node, kind, bytes as i64);
 }
@@ -3089,7 +3162,7 @@ fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
         return;
     };
     let node = phys_to_node(head.raw());
-    crate::vmstat::count_kind(node, kind, -((bytes / PAGE_SIZE) as i64));
+    crate::vmstat::count_kind(node, head, kind, -((bytes / PAGE_SIZE) as i64));
     #[cfg(feature = "cgroup")]
     if id != 0 {
         crate::cgroup_charge::page_stat(id, node, kind, -(bytes as i64));
@@ -4076,7 +4149,7 @@ fn buddy_alloc_frame_on_strict(
         frame = alloc_order0_on(node, first);
     }
     let frame = frame.ok_or(FrameAllocError::Exhausted)?;
-    account_numa_allocation(preferred, node, 1);
+    account_allocation(preferred, node, buddy::frame_no(frame), 0);
     Ok(frame)
 }
 
@@ -4111,7 +4184,7 @@ fn alloc_order0_by_zone(
 fn alloc_order0_near(preferred: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     let take = |node: usize| {
         let frame = alloc_order0_on(node, zone)?;
-        account_numa_allocation(preferred, node, 1);
+        account_allocation(preferred, node, buddy::frame_no(frame), 0);
         Some(frame)
     };
     if node_has_room(preferred, zone) {
@@ -4230,7 +4303,7 @@ fn buddy_alloc_frame_on(node: usize) -> Result<PhysFrame, FrameAllocError> {
         // Pre-rebalance: everything's in zones[0].
         let frame = alloc_order0_by_zone(|zone| alloc_order0_on(0, zone))
             .ok_or(FrameAllocError::Exhausted)?;
-        account_numa_allocation(node, 0, 1);
+        account_allocation(node, 0, buddy::frame_no(frame), 0);
         return Ok(frame);
     }
 
@@ -4248,7 +4321,7 @@ fn buddy_alloc_frame_anywhere() -> Result<PhysFrame, FrameAllocError> {
     alloc_order0_by_zone(|zone| {
         (0..MAX_NUMA_NODES).find_map(|node| {
             let frame = alloc_order0_on(node, zone)?;
-            account_numa_allocation(preferred, node, 1);
+            account_allocation(preferred, node, buddy::frame_no(frame), 0);
             Some(frame)
         })
     })
@@ -4305,7 +4378,7 @@ pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<Phys
         if let Some(no) = hit {
             drop(buddy_zone);
             account_allocated_frames(node, 1usize << order);
-            account_numa_allocation(preferred, node, 1u64 << order);
+            account_allocation(preferred, node, no, order);
             return Some(buddy::frame_from_no(no));
         }
     }
@@ -4552,13 +4625,25 @@ fn retry_after_direct_compaction(
     order: u8,
     mt: buddy::MigrateType,
 ) -> Result<PhysFrame, FrameAllocError> {
-    if r.is_err()
-        && order > 0
-        && drain_compaction_gate_open()
-        && crate::migrate::direct_compact(node.min(MAX_NUMA_NODES - 1), order as usize) > 0
-    {
-        return alloc_pages_on_inner_zoned(node, zone, order, mt);
+    if r.is_ok() || order == 0 || !drain_compaction_gate_open() {
+        return r;
     }
+    let node = node.min(MAX_NUMA_NODES - 1);
+    let Some(moved) = crate::migrate::try_direct_compact(node, order as usize) else {
+        return r;
+    };
+    count_event(VmEvent::Compactstall, 1);
+    let r = if moved > 0 {
+        alloc_pages_on_inner_zoned(node, zone, order, mt)
+    } else {
+        r
+    };
+    let end = if r.is_ok() {
+        VmEvent::Compactsuccess
+    } else {
+        VmEvent::Compactfail
+    };
+    count_event(end, 1);
     r
 }
 
@@ -4635,8 +4720,8 @@ fn alloc_pages_on_inner_zoned(
             alloc_order0_near(preferred, zone)
         } else {
             let frame = alloc_order0_on(0, zone);
-            if frame.is_some() {
-                account_numa_allocation(preferred, 0, 1);
+            if let Some(frame) = frame {
+                account_allocation(preferred, 0, buddy::frame_no(frame), 0);
             }
             frame
         };
@@ -4652,7 +4737,7 @@ fn alloc_pages_on_inner_zoned(
     };
     if order == 1 && mt == buddy::MigrateType::Unmovable {
         if let Some(frame) = alloc_cached_pair(zone_idx, zone) {
-            account_numa_allocation(preferred, zone_idx, 2);
+            account_allocation(preferred, zone_idx, buddy::frame_no(frame), 1);
             return Ok(frame);
         }
     }
@@ -4666,7 +4751,7 @@ fn alloc_pages_on_inner_zoned(
             .flatten()
     }) {
         account_allocated_frames(zone_idx, 1usize << order);
-        account_numa_allocation(preferred, zone_idx, 1u64 << order);
+        account_allocation(preferred, zone_idx, no, order);
         return Ok(buddy::frame_from_no(no));
     }
     if !numa_aware {
@@ -4678,7 +4763,7 @@ fn alloc_pages_on_inner_zoned(
     for &i in &fallback_nodes[..n] {
         if order == 1 && mt == buddy::MigrateType::Unmovable {
             if let Some(frame) = alloc_cached_pair(i, zone) {
-                account_numa_allocation(preferred, i, 2);
+                account_allocation(preferred, i, buddy::frame_no(frame), 1);
                 return Ok(frame);
             }
         }
@@ -4697,7 +4782,7 @@ fn alloc_pages_on_inner_zoned(
                 .flatten()
         }) {
             account_allocated_frames(i, 1usize << order);
-            account_numa_allocation(preferred, i, 1u64 << order);
+            account_allocation(preferred, i, no, order);
             return Ok(buddy::frame_from_no(no));
         }
     }
@@ -4871,7 +4956,7 @@ pub fn alloc_pages_below_on(
             }
             if let Some(no) = try_node(node, false).or_else(|| try_node(node, true)) {
                 account_allocated_frames(node, 1usize << order);
-                account_numa_allocation(preferred, node, 1u64 << order);
+                account_allocation(preferred, node, no, order);
                 return Ok(buddy::frame_from_no(no));
             }
             // The slab hoards emptied frames per size class instead of freeing
@@ -4889,7 +4974,7 @@ pub fn alloc_pages_below_on(
                 reclaimed = true;
                 if let Some(no) = try_node(node, true) {
                     account_allocated_frames(node, 1usize << order);
-                    account_numa_allocation(preferred, node, 1u64 << order);
+                    account_allocation(preferred, node, no, order);
                     return Ok(buddy::frame_from_no(no));
                 }
             }
@@ -6386,6 +6471,15 @@ pub mod cow {
         // SAFETY: the published array is permanent and holds `MEMCG_FRAMES`
         // initialized words; `index` is bounds-checked above.
         Some(unsafe { &*ptr.add(index) })
+    }
+
+    /// Pages of the tables with an entry for each frame of boot.
+    pub(super) fn table_pages() -> u64 {
+        let table = |frames: &AtomicUsize, entry: usize| {
+            (frames.load(Ordering::Relaxed) * entry).div_ceil(super::PAGE_SIZE as usize) as u64
+        };
+        table(&FLAT_FRAMES, core::mem::size_of::<FlatCowSlot>())
+            + table(&MEMCG_FRAMES, core::mem::size_of::<AtomicU32>())
     }
 
     /// Record `id`, a `vmstat::frame_word`, for `phys`, the head of a block of a
@@ -10327,6 +10421,58 @@ pub fn node_ranges(node: usize) -> Vec<(u64, u64)> {
         }
     }
     ranges
+}
+
+/// Where a zone of a node lies, in pages.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZoneSpan {
+    /// The number of its first page (`zone_start_pfn`); 0 for a zone without memory.
+    pub start: u64,
+    /// From there to its last page (`spanned_pages`).
+    pub spanned: u64,
+    /// Without the holes in between (`present_pages`): what the allocator manages, and
+    /// what the kernel and the firmware took before.
+    pub present: u64,
+}
+
+/// Where the memory of `zone` lies that `node` has.
+pub fn zone_span(node: usize, zone: buddy::Zone) -> ZoneSpan {
+    let managed = node_zone_total(node, zone) as u64;
+    if managed == 0 {
+        return ZoneSpan::default();
+    }
+    let mut known = managed_ram_ranges();
+    known.extend(BOOT_KNOWN_RAM.lock().iter().copied());
+    known.sort_unstable();
+    let (low, high) = match zone {
+        buddy::Zone::Dma32 => (0, buddy::Zone::DMA32_LIMIT_BYTES),
+        buddy::Zone::Normal => (buddy::Zone::DMA32_LIMIT_BYTES, u64::MAX),
+    };
+    let mut span: Option<(u64, u64)> = None;
+    let mut present = 0;
+    // The ranges overlap: what the allocator has is known RAM too. Page 0 never counts
+    // (`trim_bios_range`).
+    let mut seen = 1;
+    for (start, len) in known {
+        let end = start.saturating_add(len).min(high) >> PAGE_SHIFT;
+        let mut at = start.max(low).div_ceil(PAGE_SIZE).max(seen);
+        while at < end {
+            let next = (next_memory_block(at << PAGE_SHIFT) >> PAGE_SHIFT).min(end);
+            if phys_to_node(at << PAGE_SHIFT) == node {
+                present += next - at;
+                span = Some((span.map_or(at, |(first, _)| first), next));
+            }
+            at = next;
+        }
+        seen = seen.max(end);
+    }
+    let (first, end) = span.unwrap_or_default();
+    let present = present.max(managed);
+    ZoneSpan {
+        start: first,
+        spanned: (end - first).max(present),
+        present,
+    }
 }
 
 /// Where the block of memory after the one of `addr` begins. Nodes change at such

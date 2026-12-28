@@ -2458,8 +2458,16 @@ bandwidth coordinates exist. Writing `nodeN` selects manual mode.
 linker-retained GNU build-ID note for the running NARF kernel. Linux perf
 uses this note to identify kernel samples in persisted `perf.data`.
 `/proc/buddyinfo` reports live per-order free-block counts, while
-`/proc/zoneinfo` has the zones `DMA32` and `Normal` of each node with their
-managed totals, free pages and shares of the watermarks, and live NUMA events.
+`/proc/zoneinfo` has the zones `DMA32`, `Normal` and `Movable` (which has no memory)
+of each node as `zoneinfo_show_print` of Linux v7.4 writes them: the counters of the node
+with its first zone that has memory, free, spanned, present and managed pages, the node's
+shares of the watermarks, the counters of the zone, its NUMA events, and the cache of each
+CPU with its bounds. `/proc/vmstat` has the names and the order of `vmstat_text`
+(`filesystem/src/procfs/vmstat.rs` names the configuration), then `nr_unstable` and two
+counters of narf; `nodeN/vmstat` has the part up to `enum node_stat_item`.
+What programs, files and mlock(2) have counts by zone too. A block counts once in the NUMA
+events, and with all its pages in `pgalloc_*` and `pgfree`. `pgscan_*`, `pgsteal_*` and
+`nr_vmscan_write` are counted by node.
 The counters of `enum node_stat_item` are kept for each node: file pages (shared
 memory among them), dirty, written and mapped ones, anonymous memory, shared
 memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in
@@ -2478,7 +2486,9 @@ as in `memory.reclaim`, to `nodeN/reclaim` reclaims that much there
 (`filesystem/src/proactive_reclaim.rs`); every failure is `EAGAIN`.
 `/proc/vmstat` has the events of reclaim (`narf_memory::vmstat::VmEvent`) by Linux's
 names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
-`pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`. `vm.drop_caches` tells the
+`pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`, and what pages went through:
+`pgpgin`, `pgpgout`, `pswpin`, `pswpout`, `nrswpin`, `nrswpout`, `swap_ra`, `pgmigrate_*`,
+`compact_stall`, `compact_fail`, `compact_success` and `balloon_*`. `vm.drop_caches` tells the
 pages of files (1) from the kernel's caches (2).
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)

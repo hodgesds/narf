@@ -2321,52 +2321,71 @@ pub async fn sync_file_range(
 
 // ── Folio accounting (mm/page-writeback.c) ──────────────────────────────
 
-/// `folio_account_dirtied`: `nr` pages of a device's mapping became dirty, which
-/// lie on `node`, as below.
-pub(crate) fn account_dirtied(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::FileDirty, nr);
-    node_stat_mod(node, NodeStat::Dirtied, nr);
+/// The pages of a folio, and the node that they lie on.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct FolioPlace {
+    pub(crate) node: usize,
+    pub(crate) first: narf_memory::PhysAddr,
+    pub(crate) pages: usize,
+}
+
+impl FolioPlace {
+    /// `mod_zone_page_state(.., NR_ZONE_WRITE_PENDING, ..)`: the folio is dirty or being
+    /// written, once for each, or with -1 no more.
+    fn count_pending(&self, change: i64) {
+        narf_memory::vmstat::count_write_pending(self.first, change * self.pages as i64);
+    }
+}
+
+/// `folio_account_dirtied`: a folio of a device's mapping became dirty.
+pub(crate) fn account_dirtied(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    folio.count_pending(1);
+    node_stat_mod(folio.node, NodeStat::FileDirty, nr);
+    node_stat_mod(folio.node, NodeStat::Dirtied, nr);
     wb.stat_mod(WbStat::Reclaimable, nr);
     wb.stat_mod(WbStat::Dirtied, nr);
     dirty_throttle::task_account_dirtied(nr);
 }
 
-/// `folio_account_cleaned`: `nr` dirty pages were dropped without being
-/// written (truncation).
-pub(crate) fn account_cleaned(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::FileDirty, -nr);
+/// `folio_account_cleaned`: a dirty folio was dropped without being written
+/// (truncation).
+pub(crate) fn account_cleaned(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    folio.count_pending(-1);
+    node_stat_mod(folio.node, NodeStat::FileDirty, -nr);
     wb.stat_mod(WbStat::Reclaimable, -nr);
 }
 
-/// `folio_clear_dirty_for_io`: `nr` dirty pages are about to be written.
-pub(crate) fn account_clear_dirty_for_io(wb: &BackingDevInfo, node: usize, nr: usize) {
-    account_cleaned(wb, node, nr);
+/// `folio_clear_dirty_for_io`: a dirty folio is about to be written.
+pub(crate) fn account_clear_dirty_for_io(wb: &BackingDevInfo, folio: FolioPlace) {
+    account_cleaned(wb, folio);
 }
 
 /// `__folio_start_writeback`.
-pub(crate) fn account_start_writeback(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::Writeback, nr);
+pub(crate) fn account_start_writeback(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    folio.count_pending(1);
+    node_stat_mod(folio.node, NodeStat::Writeback, nr);
     wb.stat_mod(WbStat::Writeback, nr);
 }
 
 /// `__folio_end_writeback`.
-pub(crate) fn account_end_writeback(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::Writeback, -nr);
-    node_stat_mod(node, NodeStat::Written, nr);
+pub(crate) fn account_end_writeback(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    folio.count_pending(-1);
+    node_stat_mod(folio.node, NodeStat::Writeback, -nr);
+    node_stat_mod(folio.node, NodeStat::Written, nr);
     wb.stat_mod(WbStat::Writeback, -nr);
     wb.stat_mod(WbStat::Written, nr);
     dirty_throttle::wb_writeout_add(wb, nr);
 }
 
-/// `folio_redirty_for_writepage`: the pages were dirtied again by writeback
-/// itself, not by a writer, so they do not count as newly dirtied.
-pub(crate) fn account_redirtied(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::Dirtied, -nr);
+/// `folio_redirty_for_writepage`: the folio was dirtied again by writeback itself, not by
+/// a writer, so its pages do not count as newly dirtied.
+pub(crate) fn account_redirtied(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    node_stat_mod(folio.node, NodeStat::Dirtied, -nr);
     wb.stat_mod(WbStat::Dirtied, -nr);
     dirty_throttle::task_account_dirtied(-nr);
 }
