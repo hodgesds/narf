@@ -2000,10 +2000,17 @@ pub(crate) fn after_psp_stop(
 /// as Navi22's suspend drain).
 const RING_DRAIN_MS: u64 = 10_000; // linux: n/a (NARF policy, amdgpu_fence_wait_empty bound)
 /// Whether every kernel queue's and media ring's submitted jobs completed
-/// within `ms` (`amdgpu_fence_driver_hw_fini` waits on every ring).
-async fn rings_idle(ms: u64) -> bool {
+/// within `ms` (`amdgpu_fence_driver_hw_fini` waits on every ring). A caller
+/// that holds the clients' `gate` passes it: a job can be behind an edit that
+/// needs it.
+async fn rings_idle(ms: u64, gate: Option<&crate::amdgpu_gem::PlacementGuard>) -> bool {
     let deadline = narf_time::Deadline::after_ms(ms);
     loop {
+        if let Some(gate) = gate {
+            crate::amdgpu_vm::make_edits(gate);
+        }
+        // Before the fences: a job leaves its queue once it is emitted.
+        let emitted = crate::amdgpu_navi22_cs::queues_empty();
         let queues = match crate::amdgpu_rdna2_client::queue_progress().await {
             Ok(samples) => samples
                 .iter()
@@ -2018,7 +2025,7 @@ async fn rings_idle(ms: u64) -> bool {
                 None => true,
             }
         };
-        if queues && media {
+        if emitted && queues && media {
             return true;
         }
         if deadline.expired() {
@@ -2087,7 +2094,7 @@ async fn prepare_graphics_s0ix() {
             }
         }
     }
-    drain_rings().await;
+    drain_rings(None).await;
     let mut guard = DISPLAY.lock().await;
     let Some(display) = guard.as_mut() else {
         return;
@@ -2114,12 +2121,12 @@ async fn prepare_graphics_suspend() {
         return;
     }
     // amdgpu_fence_driver_hw_fini waits for the rings to empty first.
-    drain_rings().await;
+    drain_rings(None).await;
     quiesce_graphics(GraphicsPm::Quiesced, Vec::new()).await;
 }
-async fn drain_rings() {
+async fn drain_rings(gate: Option<&crate::amdgpu_gem::PlacementGuard>) {
     use core::fmt::Write as _;
-    if !rings_idle(RING_DRAIN_MS).await {
+    if !rings_idle(RING_DRAIN_MS, gate).await {
         let _ = writeln!(
             narf_console::Writer,
             "amdgpu: raphael rings still busy at suspend; their jobs fail"
@@ -2147,14 +2154,14 @@ async fn prepare_graphics_hibernate() -> Result<(), narf_power::device_pm::Devic
         return Ok(());
     }
     let Some(card) = crate::amdgpu_navi22_cs::drm_card() else {
-        drain_rings().await;
+        drain_rings(None).await;
         quiesce_graphics(GraphicsPm::Freezing, Vec::new()).await;
         return Ok(());
     };
     let gate = crate::amdgpu_gem::lock_placement_live(card)
         .await
         .map_err(|_| narf_power::device_pm::DevicePmError::Busy)?;
-    drain_rings().await;
+    drain_rings(Some(&gate)).await;
     let heap = crate::amdgpu_navi22_cs::client_heap();
     let evicted = match evict_for_hibernation(&gate, heap).await {
         Ok(evicted) => evicted,

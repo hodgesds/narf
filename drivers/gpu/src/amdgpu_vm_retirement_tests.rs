@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! CPU VA updates must preserve translations until every prior VM job retires,
-//! as Linux's amdgpu_vm_clear_freed + amdgpu_vm_cpu_prepare do.
+//! A GEM_VA edit returns at once, and the translations stay until every prior
+//! job of the address space retires, as with Linux's amdgpu_vm_clear_freed and
+//! the fences that its page-table update waits for.
 use super::*;
 use alloc::boxed::Box;
 use core::future::{poll_fn, Future};
@@ -11,6 +12,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const VA: u64 = 0xffff_8001_0236_5000;
 const CMD: u32 = 0xc028_6400 | (drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA);
@@ -27,16 +29,21 @@ struct Engine {
     lost: AtomicBool,
     /// Jobs it was given. It refuses them all.
     submitted: AtomicU32,
+    /// Those of them that have to wait for an edit of their address space.
+    behind: AtomicU32,
 }
 impl crate::amdgpu_cs::Submitter for Engine {
     fn submit<'a>(
         &'a self,
-        _: &'a VmState,
+        vm: &'a VmState,
         _: &'a crate::amdgpu_cs::Submission,
-        _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
+        _: &'a TcbArc<crate::amdgpu_ctx::Health>,
         _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         self.submitted.fetch_add(1, Ordering::AcqRel);
+        if vm.last_update().is_some() {
+            self.behind.fetch_add(1, Ordering::AcqRel);
+        }
         Box::pin(async { Err(FsError::Unsupported) })
     }
     fn signalled(&self, ticket: u64) -> bool {
@@ -88,6 +95,23 @@ impl Drop for Registered {
     }
 }
 
+/// Make the edits of `card` whose jobs are gone. Says whether any is left.
+fn settle(card: u32) -> bool {
+    loop {
+        // The task of an address space may have the gate for a moment.
+        if let Some(gate) = crate::amdgpu_gem::try_placement(card) {
+            return make_edits(&gate);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Whether the page at `VA` translates to nothing.
+fn cleared(vm: &VmState) -> bool {
+    vm.leaf_entry(strip_hole(VA))
+        .is_none_or(|pte| pte & PTE_VALID == 0)
+}
+
 fn request(operation: u32, handle: u32, flags: u32, va: u64) -> [u8; 40] {
     let mut bytes = [0; 40];
     bytes[..4].copy_from_slice(&handle.to_le_bytes());
@@ -124,7 +148,9 @@ fn map_page(vm: &VmState, gem: &crate::amdgpu_gem::GemState) -> u32 {
     handle
 }
 
-fn va_edits_wait_for_all_jobs_and_cancel_without_mutation() -> TestResult {
+/// `amdgpu_gem_va_ioctl` does not wait for the jobs of the address space. The
+/// records change at once, the tables once all of the jobs are gone.
+fn va_edits_return_at_once_and_keep_translations_for_all_jobs() -> TestResult {
     const CARD: u32 = 0xfeed_0460;
     let _registered = Registered(CARD);
     for (operation, flags) in [
@@ -136,67 +162,48 @@ fn va_edits_wait_for_all_jobs_and_cancel_without_mutation() -> TestResult {
         let engine = Arc::new(Engine::default());
         crate::amdgpu_cs::register_submitter(CARD, engine.clone());
         let (vm, gem, handle) = mapped(CARD);
-        let mut req = request(operation, handle, flags, VA);
-        let address = req.as_ptr() as usize;
+        let req = request(operation, handle, flags, VA);
         let before = vm.leaf_entry(strip_hole(VA));
         assert!(before.is_some_and(|pte| pte & PTE_VALID != 0));
-        let sequence = vm.tlb_seq.load(Ordering::Acquire);
-        assert_eq!(dispatch(CMD, address, &vm, &gem, None), Err(FsError::Busy));
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
-        assert!(future.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-        assert!(vm.lookup(strip_hole(VA)).is_some());
-        assert_eq!(vm.tlb_seq.load(Ordering::Acquire), sequence);
-        // Only this address space is held.
-        assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
-        assert!(vm.editing());
-        drop(future);
-        assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
-        assert!(!vm.editing());
-        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-
-        let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
-        assert!(future.as_mut().poll(&mut cx).is_pending());
-        // An ioctl must keep the request it admitted, even if userspace
-        // changes the original buffer while the thread is parked.
-        req[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        core::hint::black_box(&req);
-        engine.completed.store(1, Ordering::Release);
-        assert!(future.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+        let sequence = vm.tlb_seq();
+        let mut edit = Box::pin(dispatch_async(CMD, req.as_ptr() as usize, &vm, &gem, None));
+        assert_eq!(poll_through(edit.as_mut(), 1), Poll::Ready(Some(Ok(0))));
+        drop(edit);
+        let record = vm.lookup(strip_hole(VA)).map(|mapping| mapping.vm_flags);
+        let replaced = operation == uapi::AMDGPU_VA_OP_REPLACE;
+        assert_eq!(record, replaced.then_some(flags));
+        for completed in [0, 1] {
+            engine.completed.store(completed, Ordering::Release);
+            assert!(settle(CARD));
+            assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+            assert_eq!(vm.tlb_seq(), sequence);
+        }
         engine.completed.store(3, Ordering::Release);
-        assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(0))));
-        drop(future);
-        if operation == uapi::AMDGPU_VA_OP_REPLACE {
-            assert_eq!(vm.lookup(strip_hole(VA)).unwrap().vm_flags, flags);
-            let pte = vm.leaf_entry(strip_hole(VA)).unwrap();
-            if flags & uapi::AMDGPU_VM_PAGE_PRT != 0 {
-                assert_eq!(pte & (PTE_PRT | PTE_VALID), PTE_PRT);
-            } else {
-                assert_eq!(pte & (PTE_VALID | PTE_WRITEABLE), PTE_VALID);
-            }
+        assert!(!settle(CARD) && vm.tlb_seq() > sequence);
+        if !replaced {
+            assert!(cleared(&vm));
+            continue;
+        }
+        let pte = vm.leaf_entry(strip_hole(VA)).unwrap();
+        if flags & uapi::AMDGPU_VM_PAGE_PRT != 0 {
+            assert_eq!(pte & (PTE_PRT | PTE_VALID), PTE_PRT);
         } else {
-            assert!(vm.lookup(strip_hole(VA)).is_none());
-            assert!(vm
-                .leaf_entry(strip_hole(VA))
-                .is_none_or(|pte| pte & PTE_VALID == 0));
+            assert_eq!(pte & (PTE_VALID | PTE_WRITEABLE), PTE_VALID);
         }
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
-    va_edits_wait_for_all_jobs_and_cancel_without_mutation
+    va_edits_return_at_once_and_keep_translations_for_all_jobs
 );
 
 /// Neither a job that outlasts the engine's wait nor one that failed ends the
-/// edit: it keeps no gate, leaves the tables alone and goes through once every
-/// job of the space has stopped, one that was published meanwhile included.
+/// translations: that needs every job from before the edit to stop. One that
+/// came after it does not count.
 fn va_edits_outlast_long_and_failed_jobs() -> TestResult {
     const CARD: u32 = 0xfeed_0461;
     let _registered = Registered(CARD);
-    let mut cx = Context::from_waker(Waker::noop());
     for failed in [false, true] {
         let engine = Arc::new(Engine::default());
         crate::amdgpu_cs::register_submitter(CARD, engine.clone());
@@ -205,30 +212,16 @@ fn va_edits_outlast_long_and_failed_jobs() -> TestResult {
         let before = vm.leaf_entry(strip_hole(VA));
         engine.expired.store(!failed, Ordering::Release);
         engine.failed.store(failed, Ordering::Release);
-        assert_eq!(
-            dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None),
-            Err(FsError::Busy)
-        );
-        let mut future = Box::pin(dispatch_async(CMD, req.as_ptr() as usize, &vm, &gem, None));
+        assert_eq!(dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None), Ok(0));
+        assert!(vm.lookup(strip_hole(VA)).is_none());
+        vm.note_job((2 << 32) | 1);
         for completed in [0, 1] {
             engine.completed.store(completed, Ordering::Release);
-            crate::amdgpu_fence_navi22::notify_all();
-            assert!(future.as_mut().poll(&mut cx).is_pending());
-            assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+            assert!(settle(CARD));
             assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-            assert!(vm.lookup(strip_hole(VA)).is_some());
         }
-        vm.note_job((2 << 32) | 1);
         engine.completed.store(3, Ordering::Release);
-        crate::amdgpu_fence_navi22::notify_all();
-        assert!(future.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-        engine.completed.store(7, Ordering::Release);
-        crate::amdgpu_fence_navi22::notify_all();
-        assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(Some(Ok(0))));
-        drop(future);
-        assert!(vm.lookup(strip_hole(VA)).is_none());
-        assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
+        assert!(!settle(CARD) && cleared(&vm));
     }
     TestResult::Pass
 }
@@ -250,47 +243,46 @@ fn poll_through<F: Future + ?Sized>(future: Pin<&mut F>, polls: u32) -> Poll<F::
     Poll::Pending
 }
 
-/// A reset of the GPU ends the jobs an edit waits for. The edit waits while
-/// the old engine is gone or lost, for a lost one from before the reset
-/// begins, and goes through with the next one. Without a reset it ends with
-/// ENODEV.
+/// A reset of the GPU ends the jobs an edit waits for, and the edit is made with
+/// the next engine. Without a reset the lost card's tables stay as they are, and
+/// whoever waits for the edit gets ENODEV.
 fn va_edits_wait_for_a_reset_but_not_for_a_lost_card() -> TestResult {
     const CARD: u32 = 0xfeed_046a;
     let _registered = Registered(CARD);
     for withdrawn in [false, true] {
-        let engine = Arc::new(Engine::default());
-        crate::amdgpu_cs::register_submitter(CARD, engine.clone());
-        let (vm, gem, handle) = mapped(CARD);
-        let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
-        let address = req.as_ptr() as usize;
-        let before = vm.leaf_entry(strip_hole(VA));
-        if withdrawn {
-            crate::amdgpu_cs::unregister_submitter(CARD);
-        } else {
-            engine.lost.store(true, Ordering::Release);
+        for reset in [false, true] {
+            let engine = Arc::new(Engine::default());
+            crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+            let (vm, gem, handle) = mapped(CARD);
+            let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
+            let before = vm.leaf_entry(strip_hole(VA));
+            assert_eq!(dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None), Ok(0));
+            let update = vm.last_update().unwrap();
+            let reset = reset.then(crate::amdgpu_ctx::InReset::begin);
+            if withdrawn {
+                crate::amdgpu_cs::unregister_submitter(CARD);
+            } else {
+                engine.lost.store(true, Ordering::Release);
+            }
+            let mut serve = Box::pin(update::serve(TcbArc::downgrade(&vm.0)));
+            let Some(reset) = reset else {
+                assert_eq!(poll_through(serve.as_mut(), 100_000), Poll::Ready(()));
+                assert_eq!(update.made(), Some(Err(FsError::NoDevice)));
+                assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+                assert!(vm.last_update().is_some());
+                continue;
+            };
+            assert!(poll_through(serve.as_mut(), 1000).is_pending());
+            assert!(update.made().is_none());
+            assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+            let next = Arc::new(Engine::default());
+            next.completed.store(3, Ordering::Release);
+            crate::amdgpu_cs::register_submitter(CARD, next);
+            drop(reset);
+            assert_eq!(poll_through(serve.as_mut(), 100_000), Poll::Ready(()));
+            assert_eq!(update.made(), Some(Ok(())));
+            assert!(cleared(&vm));
         }
-        let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
-        assert_eq!(
-            poll_through(future.as_mut(), 1000),
-            Poll::Ready(Some(Err(FsError::NoDevice)))
-        );
-        drop(future);
-        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-
-        let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
-        if !withdrawn {
-            assert!(poll_through(future.as_mut(), 3).is_pending());
-        }
-        let reset = crate::amdgpu_ctx::InReset::begin();
-        assert!(poll_through(future.as_mut(), 1000).is_pending());
-        assert!(crate::amdgpu_gem::try_placement(CARD).is_some());
-        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-        let next = Arc::new(Engine::default());
-        next.completed.store(3, Ordering::Release);
-        crate::amdgpu_cs::register_submitter(CARD, next);
-        drop(reset);
-        assert_eq!(poll_through(future.as_mut(), 1), Poll::Ready(Some(Ok(0))));
-        assert!(vm.lookup(strip_hole(VA)).is_none());
     }
     TestResult::Pass
 }
@@ -299,10 +291,10 @@ kernel_test_in!(
     va_edits_wait_for_a_reset_but_not_for_a_lost_card
 );
 
-/// Any signal, and the freezer, end the wait for a job that never stops, with
-/// the space as it was, so that the ioctl can be made again. That holds for a
-/// healthy job and for one that failed.
-fn va_edits_end_for_a_signal_or_a_freeze() -> TestResult {
+/// A task with a signal to take, or that has to freeze, makes its edit as any
+/// other does, because nothing is waited for. Nor does either end the wait of
+/// what is left to do.
+fn va_edits_are_not_ended_by_a_signal_or_a_freeze() -> TestResult {
     use narf_filesystem::killable::{replace_kill_hooks, KillHooks};
     static SIGNAL: AtomicBool = AtomicBool::new(false);
     static FREEZE: AtomicBool = AtomicBool::new(false);
@@ -320,31 +312,32 @@ fn va_edits_end_for_a_signal_or_a_freeze() -> TestResult {
     let _registered = Registered(CARD);
     let engine = Arc::new(Engine::default());
     crate::amdgpu_cs::register_submitter(CARD, engine.clone());
-    let (vm, gem, handle) = mapped(CARD);
-    let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
-    let before = vm.leaf_entry(strip_hole(VA));
-    let mut cx = Context::from_waker(Waker::noop());
     let previous = replace_kill_hooks(Some(&HOOKS));
-    let mut ends = [(false, Poll::Pending); 4];
+    let mut ends = [(Poll::Pending, false, Poll::Pending, false); 4];
     for (i, end) in ends.iter_mut().enumerate() {
+        engine.completed.store(0, Ordering::Release);
         engine.failed.store(i & 1 != 0, Ordering::Release);
+        let (vm, gem, handle) = mapped(CARD);
+        let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
         let cause = if i & 2 != 0 { &FREEZE } else { &SIGNAL };
-        let mut future = Box::pin(dispatch_async(CMD, req.as_ptr() as usize, &vm, &gem, None));
-        let parked = future.as_mut().poll(&mut cx).is_pending();
         cause.store(true, Ordering::Release);
-        *end = (parked, future.as_mut().poll(&mut cx));
+        let mut edit = Box::pin(dispatch_async(CMD, req.as_ptr() as usize, &vm, &gem, None));
+        end.0 = poll_through(edit.as_mut(), 1);
+        let mut serve = Box::pin(update::serve(TcbArc::downgrade(&vm.0)));
+        end.1 = poll_through(serve.as_mut(), 1000).is_pending() && !cleared(&vm);
+        engine.completed.store(3, Ordering::Release);
+        end.2 = poll_through(serve.as_mut(), 100_000);
+        end.3 = cleared(&vm);
         cause.store(false, Ordering::Release);
     }
     replace_kill_hooks(previous);
-    assert_eq!(ends, [(true, Poll::Ready(Some(Err(FsError::Restart)))); 4]);
-    assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-    assert!(vm.lookup(strip_hole(VA)).is_some());
-    assert!(!vm.editing());
+    let made = (Poll::Ready(Some(Ok(0))), true, Poll::Ready(()), true);
+    assert_eq!(ends, [made; 4]);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
-    va_edits_end_for_a_signal_or_a_freeze
+    va_edits_are_not_ended_by_a_signal_or_a_freeze
 );
 
 /// A request that Linux refuses is refused at once, not after the jobs.
@@ -396,9 +389,10 @@ kernel_test_in!(
     va_edits_refuse_bad_requests_before_waiting
 );
 
-/// While an edit waits, a new job of its address space is not submitted, so
-/// no stream of them can keep the edit waiting. One of another space is.
-fn va_edits_keep_new_jobs_of_their_space_out() -> TestResult {
+/// `vm->last_update`: a job that is submitted while an edit of its address space
+/// is queued goes to its ring's queue at once, to wait for the edit there. One
+/// of another space waits for nothing.
+fn va_edits_go_before_new_jobs_of_their_space() -> TestResult {
     const CARD: u32 = 0xfeed_046e;
     let _registered = Registered(CARD);
     let engine = Arc::new(Engine::default());
@@ -442,26 +436,91 @@ fn va_edits_keep_new_jobs_of_their_space_out() -> TestResult {
     // The engine answers a job it is given with this error.
     let given = Poll::Ready(Err(FsError::Unsupported));
 
-    let req = request(uapi::AMDGPU_VA_OP_REPLACE, handle, 0x0e, VA);
-    let mut edit = Box::pin(dispatch_async(CMD, req.as_ptr() as usize, &vm, &gem, None));
-    assert!(poll_through(edit.as_mut(), 1).is_pending());
-    let mut blocked = submit(&own);
-    assert!(poll_through(blocked.as_mut(), 100).is_pending());
-    assert_eq!(engine.submitted.load(Ordering::Acquire), 0);
-    assert_eq!(poll_through(submit(&foreign).as_mut(), 1), given);
-    assert_eq!(engine.submitted.load(Ordering::Acquire), 1);
-    assert!(poll_through(edit.as_mut(), 1).is_pending());
+    let count = || {
+        let count = |jobs: &AtomicU32| jobs.load(Ordering::Acquire);
+        (count(&engine.submitted), count(&engine.behind))
+    };
 
+    let before = vm.leaf_entry(strip_hole(VA));
+    // As before, but not writable.
+    let req = request(uapi::AMDGPU_VA_OP_REPLACE, handle, 0x0a, VA);
+    assert_eq!(dispatch(CMD, req.as_ptr() as usize, &vm, &gem, None), Ok(0));
+    assert_eq!(poll_through(submit(&own).as_mut(), 1), given);
+    assert_eq!(count(), (1, 1));
+    assert_eq!(poll_through(submit(&foreign).as_mut(), 1), given);
+    assert_eq!(count(), (2, 1));
+    assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+
+    // The submission makes the edit itself once it can.
     engine.completed.store(3, Ordering::Release);
-    assert_eq!(poll_through(edit.as_mut(), 1), Poll::Ready(Some(Ok(0))));
-    drop(edit);
-    assert_eq!(poll_through(blocked.as_mut(), 1), given);
-    assert_eq!(engine.submitted.load(Ordering::Acquire), 2);
+    assert_eq!(poll_through(submit(&own).as_mut(), 100), given);
+    assert_eq!(count(), (3, 1));
+    assert!(vm.last_update().is_none() && vm.leaf_entry(strip_hole(VA)) != before);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/vm-retirement",
-    va_edits_keep_new_jobs_of_their_space_out
+    va_edits_go_before_new_jobs_of_their_space
+);
+
+/// An edit behind a queued one is queued too, though it takes nothing from any
+/// job, and both are made in order. What it clears of the entries that the
+/// earlier one still has to add is cut out of them, and the output syncobj gets
+/// the fence of the last one.
+fn va_edits_are_made_in_order() -> TestResult {
+    use crate::drm::syncobj::SyncObjTable;
+    const CARD: u32 = 0xfeed_046f;
+    /// 2 MiB beside the mapped page, for one PRT range.
+    const LARGE: u64 = 0xffff_8001_0260_0000;
+    let _registered = Registered(CARD);
+    let engine = Arc::new(Engine::default());
+    crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+    let (vm, gem, handle) = mapped(CARD);
+    let mut table = SyncObjTable::new();
+    let out = table.create(0).unwrap();
+    let table = narf_lib::sync::IrqSafeSpinLock::new(table);
+    let edit = |operation: u32, handle: u32, flags: u32, va: u64, size: u64, out: u32| {
+        let mut req = [0; 64];
+        req[..40].copy_from_slice(&request(operation, handle, flags, va));
+        req[32..40].copy_from_slice(&size.to_le_bytes());
+        req[48..52].copy_from_slice(&out.to_le_bytes());
+        dispatch(INPUT_CMD, req.as_ptr() as usize, &vm, &gem, Some(&table))
+    };
+    let (map, clear) = (uapi::AMDGPU_VA_OP_MAP, uapi::AMDGPU_VA_OP_CLEAR);
+    let (read, prt) = (uapi::AMDGPU_VM_PAGE_READABLE, uapi::AMDGPU_VM_PAGE_PRT);
+    let page = GPU_PAGE_SIZE;
+    let is_prt = |va: u64| {
+        vm.leaf_entry(strip_hole(va))
+            .is_some_and(|pte| pte & PTE_PRT != 0)
+    };
+    let before = vm.leaf_entry(strip_hole(VA));
+
+    assert_eq!(edit(clear, 0, 0, VA, page, 0), Ok(0));
+    assert_eq!(edit(map, 0, prt, LARGE, 0x20_0000, 0), Ok(0));
+    assert_eq!(edit(clear, 0, 0, LARGE + page, page, 0), Ok(0));
+    assert_eq!(edit(map, handle, read, VA, page, out), Ok(0));
+    let fence = table.lock().get(out).unwrap().fence().unwrap();
+    assert!(vm.lookup(strip_hole(LARGE + page)).is_none());
+    assert_eq!(vm.mapping_count(), 3);
+    for completed in [0, 1] {
+        engine.completed.store(completed, Ordering::Release);
+        assert!(settle(CARD) && !fence.is_signalled());
+        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+        assert!(!is_prt(LARGE));
+    }
+    engine.completed.store(3, Ordering::Release);
+    assert!(!settle(CARD) && fence.is_signalled());
+    let pte = vm.leaf_entry(strip_hole(VA)).unwrap();
+    assert_eq!(pte & (PTE_VALID | PTE_WRITEABLE), PTE_VALID);
+    let pages = [LARGE, LARGE + page, LARGE + 2 * page, LARGE + 0x1f_f000];
+    assert_eq!(pages.map(is_prt), [true, false, true, true]);
+    assert_eq!(edit(clear, 0, 0, LARGE, 0x20_0000, 0), Ok(0));
+    assert!(vm.last_update().is_none() && !pages.into_iter().any(is_prt));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/vm-retirement",
+    va_edits_are_made_in_order
 );
 
 fn va_edits_need_an_engine_and_retired_jobs() -> TestResult {
@@ -498,14 +557,12 @@ fn va_edits_pass_jobs_that_never_ran() -> TestResult {
     let _registered = Registered(CARD);
     let engine = Arc::new(Engine::default());
     engine.failed.store(true, Ordering::Release);
-    crate::amdgpu_cs::register_submitter(CARD, engine.clone());
+    engine.never_ran.store(true, Ordering::Release);
+    crate::amdgpu_cs::register_submitter(CARD, engine);
     for parked in [false, true] {
-        engine.never_ran.store(false, Ordering::Release);
         let (vm, gem, handle) = mapped(CARD);
         let req = request(uapi::AMDGPU_VA_OP_CLEAR, handle, 0, VA);
         let address = req.as_ptr() as usize;
-        assert_eq!(dispatch(CMD, address, &vm, &gem, None), Err(FsError::Busy));
-        engine.never_ran.store(true, Ordering::Release);
         if parked {
             let mut future = Box::pin(dispatch_async(CMD, address, &vm, &gem, None));
             assert_eq!(
@@ -518,6 +575,7 @@ fn va_edits_pass_jobs_that_never_ran() -> TestResult {
             assert_eq!(dispatch(CMD, address, &vm, &gem, None), Ok(0));
         }
         assert!(vm.lookup(strip_hole(VA)).is_none());
+        assert!(vm.last_update().is_none() && cleared(&vm));
     }
     TestResult::Pass
 }
@@ -902,8 +960,15 @@ fn va_requests_are_checked_before_they_wait_or_change_anything() -> TestResult {
         return TestResult::Fail("a missing output syncobj is ENOENT and maps nothing");
     }
     let fence = || table.lock().get(out).unwrap().fence();
-    if map(out, read | uapi::AMDGPU_VM_DELAY_UPDATE, VA) != Ok(0) || fence().is_some() {
-        return TestResult::Fail("a delayed update gives the syncobj no fence");
+    let delayed = read | uapi::AMDGPU_VM_DELAY_UPDATE;
+    if map(out, delayed, VA) != Err(FsError::InvalidData)
+        || vm.mapping_count() != 0
+        || fence().is_some()
+    {
+        return TestResult::Fail("a delayed update has no fence to give: EINVAL");
+    }
+    if map(0, delayed, VA) != Ok(0) || vm.mapping_count() != 1 {
+        return TestResult::Fail("a delayed update without a syncobj maps");
     }
     if map(out, read, VA + 0x1_0000) != Ok(0) || !fence().is_some_and(|f| f.is_signalled()) {
         return TestResult::Fail("a finished update signals the syncobj");
@@ -969,8 +1034,8 @@ kernel_test_in!(
 );
 
 /// `amdgpu_gem_object_close`: with the last handle that a file has for a buffer
-/// go the buffer's mappings in that file's address space, once the jobs that may
-/// use them are gone. A handle beside it keeps them. Another file's address
+/// go the buffer's mappings in that file's address space, and their entries once
+/// the jobs that may use them are gone. A handle beside it keeps them. Another file's address
 /// space does not change.
 fn vm_last_closed_handle_ends_the_mappings_of_its_buffer() -> TestResult {
     use crate::amdgpu_gem::GemState;
@@ -992,22 +1057,21 @@ fn vm_last_closed_handle_ends_the_mappings_of_its_buffer() -> TestResult {
     assert_eq!(poll_through(close.as_mut(), 1), Poll::Ready(true));
     drop(close);
     assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-    assert!(vm.maps(&object) && !vm.editing());
+    assert!(vm.maps(&object) && vm.last_update().is_none());
 
     let sequence = vm.tlb_seq();
     let mut close = Box::pin(close_handle(second, &vm, &gem));
-    for completed in [0, 1] {
-        engine.completed.store(completed, Ordering::Release);
-        assert!(poll_through(close.as_mut(), 3).is_pending());
-        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
-        // New jobs of this space wait; the card's gate is free meanwhile.
-        assert!(vm.editing() && crate::amdgpu_gem::try_placement(CARD).is_some());
-    }
-    engine.completed.store(3, Ordering::Release);
     assert_eq!(poll_through(close.as_mut(), 1), Poll::Ready(true));
     drop(close);
-    assert!(!vm.maps(&object) && vm.mapping_count() == 0 && vm.table_count() == 0);
-    assert!(vm.tlb_seq() > sequence && !vm.editing());
+    assert!(!vm.maps(&object) && vm.mapping_count() == 0);
+    for completed in [0, 1] {
+        engine.completed.store(completed, Ordering::Release);
+        assert!(settle(CARD) && vm.unmaps(&object));
+        assert_eq!(vm.leaf_entry(strip_hole(VA)), before);
+    }
+    engine.completed.store(3, Ordering::Release);
+    assert!(!settle(CARD) && !vm.unmaps(&object));
+    assert!(vm.table_count() == 0 && vm.tlb_seq() > sequence);
     assert!(peer_vm.maps(&object) && peer_vm.leaf_entry(strip_hole(VA)).is_some());
 
     let mut close = Box::pin(close_handle(second, &vm, &gem));
