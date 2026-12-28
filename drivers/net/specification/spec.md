@@ -1025,7 +1025,8 @@ again. A watchdog recovery still resets the MAC alone.
 A loadable driver on the shared platform (`module_platform.rs`) answers
 `Nic::sleeps` and has `Nic::suspend` and `Nic::resume`. The platform registers
 the callback, waits for the passes that run, stops the transmit queue, and keeps
-polling, transmits and ethtool out until the device is back.
+polling, transmits and ethtool out until the device is back. `mlx4_en.ko`,
+`mlx5_core.ko`, `rtl8139.ko` and `vmxnet3.ko` do it.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 
