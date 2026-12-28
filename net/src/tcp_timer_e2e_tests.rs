@@ -802,6 +802,9 @@ fn smoke_three_dup_acks_fast_retransmit() -> TestResult {
     // Send 5 segments worth of data from the server side.
     // We use a small payload to stay inside one MSS per call.
     let mss = __with_tcb(child_id, |t| t.opts.peer_mss as usize).unwrap_or(512);
+    // Nagle would merge the later ones into full segments, and no more
+    // duplicate ACKs count than segments are out.
+    let _ = __with_tcb_mut(child_id, |t| t.nagle_enabled = false);
     let seg_payload = vec![0xAAu8; mss.min(512)];
     for _ in 0..5 {
         let _ = send(child_id, &seg_payload);
