@@ -166,6 +166,57 @@ only, and mask/seq/identity leave by value
 arm/disarm path runs through that accessor, so arming a
 non-FRAME cell registers its waiter in the instance domain.
 
+## Undeclared network task census
+
+Tasks of the built-in network and radio drivers that run undeclared, by
+decision: FRAME + TCB, every driver domain denied. What each works on is
+allocated in FRAME: by its probe, by itself, or by a system call. Its
+interrupt handler (declared DRIVER_0) and the net core's DRIVER_0 works
+reach that memory too, since FRAME stays open in every scope. Declaring
+DRIVER_0 would key what the task allocates to DRIVER_0, and ioctls, netlink
+and the receive path of a socket, which run in FRAME, would then fault on
+it. Memory that a DRIVER_0 work leaves behind for such a task (a ring that a
+transmit timeout replaced, a frame it queued) has to be shared.
+
+A build as a loadable module spawns on the module's own executor, inside its
+call gate and its domain. A crate that spawns undeclared and has no row here
+fails `cargo narf`'s source check, and so does a row that no longer applies.
+
+| Crate | Undeclared tasks |
+|---|---|
+| `drivers/net/aqc1xx` | NAPI poll and deferral per vector, PTP vector and sync work, link vector, service and polling timers, transmit pump, admin work |
+| `drivers/net/atheros` | receive and transmit pumps |
+| `drivers/net/e100` | receive pump and deferral, transmit pump, service |
+| `drivers/net/e1000` | receive pump and deferral, transmit pump |
+| `drivers/net/ena` | receive pump and deferral per queue, transmit pump, service |
+| `drivers/net/forcedeth` | receive and transmit pumps |
+| `drivers/net/genet` | receive pump and deferral |
+| `drivers/net/i40e` | queue pumps, transmit pump, admin and recovery pumps |
+| `drivers/net/igb` | receive pump and deferral, transmit pump |
+| `drivers/net/igc` | receive poll and moderation per queue, transmit pump, admin and recovery |
+| `drivers/net/ixgbe` | receive pump per queue, transmit pumps and dispatch, link task, mailbox pump |
+| `drivers/net/mlx4` | receive and transmit pumps |
+| `drivers/net/mlx5` | receive and transmit pumps |
+| `drivers/net/realtek` | receive and transmit pumps (r8169, RTL8125, 8126, 8127), r8169 open and transmit-timeout work |
+| `drivers/net/rtl8139` | receive and transmit pumps |
+| `drivers/net/src` | M_CAN poll task |
+| `drivers/net/tg3` | receive and transmit pumps |
+| `drivers/net/vmxnet3` | receive and transmit pumps |
+| `drivers/wireless/ath10k` | boot, recovery and resume tasks, interrupt service, key and station replay |
+| `drivers/wireless/ath11k` | bring-up, crash monitor, MHI task, interrupt service, transmit pump, autoconnect |
+| `drivers/wireless/ath9k` | bring-up and removal per chip family, interrupt service, channel and idle workers |
+| `drivers/wireless/brcm` | provisioning, supervision and removal (brcmfmac, CYW43439), interrupt service |
+| `drivers/wireless/iwlmei` | receive task of the CSME link |
+| `drivers/wireless/iwlwifi` | bootstrap, receive and transmit pumps, clock re-read, ranging abort |
+| `drivers/wireless/mt76` | firmware and radio boot, interrupt service, data pump and deferral |
+| `drivers/wireless/rtl` | firmware and radio bring-up, admin work, interrupt worker, removal, supervision (rtlwifi, rtl8xxxu) |
+| `drivers/wireless/rtw` | bring-up and removal, interrupt worker, transmit drain, recovery and sleep workers (rtw88, rtw89) |
+| `drivers/wwan/cdc-mbim` | bring-up, data and notification pumps |
+
+The USB network drivers (`drivers/usb`: ASIX, RNDIS) and the Bluetooth
+transports (`btusb`, `btintel_pcie`) follow the same rule: their tasks are
+bound from the FRAME supervisor and hand data to declared pumps by value.
+
 ## Remainder, honestly
 
 - Scoped and landed: the mechanisms (workqueue, `DomainTask`,
@@ -182,12 +233,10 @@ non-FRAME cell registers its waiter in the instance domain.
   shutdown-reaching thermal tasks, block probe/submit paths in
   caller context, and CCP dispatch.
 - A driver's own service tasks may stay undeclared, and in the net
-  and wireless drivers most do: their state is allocated at probe,
-  in FRAME, and system calls work on it too. Declaring such a task
-  would put what it allocates for them out of their reach. A task
-  that takes over memory from declared code must declare the same
-  domain, or that memory must be shared (`with_shared_alloc`): the
-  RMI worker of a USB touchpad does both.
+  and wireless drivers they do (census above). A task that takes over
+  memory from declared code must declare the same domain, or that
+  memory must be shared (`with_shared_alloc`): the RMI worker of a
+  USB touchpad does both.
 - DMA-coherent labels name the owning subsystem for every family
   with an assigned domain (block DRIVER_1, graphics DRIVER_2,
   audio/bluetooth/input DRIVER_3, crypto DRIVER_4; #5556 and the

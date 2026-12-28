@@ -20858,6 +20858,95 @@ mod dma_addr_source_guard {
         );
     }
 
+    /// Whether `src` starts a kernel task without declaring its domain.
+    fn spawns_undeclared(src: &str) -> bool {
+        let text = decomment(src);
+        for call in ["scheduler::spawn", "irq_thread::spawn_irq_thread"] {
+            for (at, _) in text.match_indices(call) {
+                // The rest of the function's name, up to its arguments.
+                let rest = &text[at + call.len()..];
+                let end = rest.find(|c| !is_ident_char(c)).unwrap_or(rest.len());
+                if rest[end..].starts_with('(') && !rest[..end].ends_with("_in_domain") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn an_undeclared_task_is_recognised() {
+        for bad in [
+            "narf_scheduler::spawn(pump());",
+            "narf_scheduler::spawn_with_spec(\n pump(), spec);",
+            "narf_interrupts::irq_thread::spawn_irq_thread(v, pump);",
+            "narf_scheduler::spawn_in_domain(a, d); narf_scheduler::spawn(b);",
+        ] {
+            assert!(spawns_undeclared(bad), "{bad}");
+        }
+        for good in [
+            "narf_scheduler::spawn_with_spec_in_domain(pump(), spec, d);",
+            "narf_interrupts::irq_thread::spawn_irq_thread_in_domain(v, pump, d);",
+            "use narf_scheduler::spawn;",
+            "// narf_scheduler::spawn(pump())",
+        ] {
+            assert!(!spawns_undeclared(good), "{good}");
+        }
+    }
+
+    /// A network or radio driver's task that declares no domain is denied
+    /// every driver's memory, so somebody has to have looked at what it works
+    /// on. The census in `docs/BUILTIN_DOMAIN_SCOPING.md` has a row for each
+    /// crate with such tasks, and none for others.
+    #[test]
+    fn undeclared_network_tasks_are_in_the_census() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let doc = std::fs::read_to_string(root.join("docs/BUILTIN_DOMAIN_SCOPING.md"))
+            .expect("the domain census");
+        let section = doc
+            .split("\n## ")
+            .find(|s| s.starts_with("Undeclared network task census"))
+            .expect("the census of undeclared network tasks");
+        let listed: std::collections::BTreeSet<String> = section
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
+            .map(str::to_string)
+            .collect();
+        let mut found = std::collections::BTreeSet::new();
+        for family in ["drivers/net", "drivers/wireless", "drivers/wwan"] {
+            let mut files = Vec::new();
+            rust_sources(&root.join(family), &mut files);
+            for f in &files {
+                let file = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if file.contains("test") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(f) else {
+                    continue;
+                };
+                if spawns_undeclared(&raw) {
+                    let path = f.strip_prefix(&root).unwrap_or(f);
+                    let name: Vec<_> = path
+                        .components()
+                        .take(3)
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    found.insert(name.join("/"));
+                }
+            }
+        }
+        assert!(found.len() > 10, "the source walk found nothing");
+        assert_eq!(
+            found, listed,
+            "left: crates that start a task without a domain; right: their rows in \
+             docs/BUILTIN_DOMAIN_SCOPING.md"
+        );
+    }
+
     #[test]
     fn device_address_is_never_dereferenced() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
