@@ -512,9 +512,9 @@ pub mod ipv4 {
     /// `net.ipv4.tcp_window_scaling`. Linux default 1.
     pub static TCP_WINDOW_SCALING: AtomicU32 = AtomicU32::new(1);
 
-    /// `net.ipv4.tcp_timestamps`. Linux default 1. Linux also accepts 2,
-    /// meaning "on, but without the random per-connection offset"; NARF has
-    /// no such offset, so any non-zero value behaves as 1.
+    /// `net.ipv4.tcp_timestamps`. Linux default 1: timestamps, each connection's
+    /// ahead of the clock by an offset of its own. Any other value but 0 (off)
+    /// leaves the offset out; Linux documents 2 for that.
     pub static TCP_TIMESTAMPS: AtomicU32 = AtomicU32::new(1);
 
     /// `net.ipv4.tcp_sack`. Linux default 1.

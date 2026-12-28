@@ -2497,6 +2497,7 @@ fn cookie_check(
     }
     let cookie = hdr.acknowledgement.wrapping_sub(1);
     let mss = flow.check(cookie, hdr.sequence.wrapping_sub(1));
+    let parsed = &mss.map_or(*parsed, |_| flow.on_clock(*parsed));
     let counter = match mss {
         Some(_) => Mib::SyncookiesRecv,
         None => Mib::SyncookiesFailed,
@@ -2545,7 +2546,9 @@ fn send_cookie_synack(child: &Arc<IrqSafeSpinLock<Tcb>>, flow: syncookies::Flow)
         t.iss = flow.init_sequence(t.irs, t.opts.peer_mss);
         // Nothing is open yet: a next hop that does not answer ends nothing.
         t.state = TcpState::Closed;
-        syncookies::init_timestamp(&t.opts, tsval_now())
+        t.opts.ts_offset = super::ts_offset::of(&t);
+        let clock = syncookies::init_timestamp(&t.opts, tsval_now());
+        t.opts.tsval(clock)
     };
     emit_syn(child, true, tsval);
 }
@@ -4041,6 +4044,7 @@ fn loopback_segment_passes(
     ack: u32,
     flags: u8,
 ) -> bool {
+    let tsval_now = || tsval_now().wrapping_add(super::ts_offset::between(net_ns_id, from, to));
     let (options, window) = if flags & FLAG_SYN != 0 {
         let policy = SynOptionPolicy::from_sysctls();
         let mss = u16::MAX - 40;
@@ -4173,22 +4177,32 @@ fn seq_scale(hash: u32) -> u32 {
     hash.wrapping_add((narf_scheduler::narf_time::monotonic_ns() >> 6) as u32)
 }
 
-/// `secure_tcp_seq(saddr, daddr, sport, dport)` (net/core/secure_seq.c):
-/// `siphash_3u32(saddr, daddr, sport << 16 | dport, net_secret)`, then
-/// `seq_scale`. Our side is `saddr`/`sport` for an active and a passive
-/// open alike (`tcp_v4_connect`, `tcp_v4_init_seq`). The namespace id is
-/// hashed too, standing in for Linux's per-netns secret.
+/// The initial sequence number of `secure_tcp_seq_and_ts_off(saddr, daddr,
+/// sport, dport)` (net/core/secure_seq.c): [`tcp_ends_hash`], then `seq_scale`.
 fn secure_tcp_seq(net_ns_id: u64, saddr: [u8; 4], daddr: [u8; 4], sport: u16, dport: u16) -> u32 {
+    seq_scale(tcp_ends_hash(net_ns_id, saddr, daddr, sport, dport) as u32)
+}
+
+/// `siphash_3u32(saddr, daddr, sport << 16 | dport, net_secret)`. Our side is
+/// `saddr`/`sport` for an active and a passive open alike (`tcp_v4_connect`,
+/// `tcp_v4_init_seq_and_ts_off`). The namespace id is hashed too, since the
+/// namespaces share one secret.
+pub(super) fn tcp_ends_hash(
+    net_ns_id: u64,
+    saddr: [u8; 4],
+    daddr: [u8; 4],
+    sport: u16,
+    dport: u16,
+) -> u64 {
     let ports = u64::from(sport) << 16 | u64::from(dport);
-    let hash = crate::ip_output::siphash24(
+    crate::ip_output::siphash24(
         &TCP_SEQ_KEY.get(),
         &[
             u64::from(u32::from_be_bytes(saddr)) | u64::from(u32::from_be_bytes(daddr)) << 32,
             ports | (net_ns_id & 0xFFFF_FFFF) << 32,
             net_ns_id >> 32,
         ],
-    );
-    seq_scale(hash as u32)
+    )
 }
 
 /// `secure_tcpv6_seq`: the same over the IPv6 4-tuple.
@@ -4199,8 +4213,19 @@ fn secure_tcpv6_seq(
     sport: u16,
     dport: u16,
 ) -> u32 {
+    seq_scale(tcpv6_ends_hash(net_ns_id, saddr, daddr, sport, dport) as u32)
+}
+
+/// [`tcp_ends_hash`] over the IPv6 4-tuple.
+pub(super) fn tcpv6_ends_hash(
+    net_ns_id: u64,
+    saddr: [u8; 16],
+    daddr: [u8; 16],
+    sport: u16,
+    dport: u16,
+) -> u64 {
     let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
-    let hash = crate::ip_output::siphash24(
+    crate::ip_output::siphash24(
         &TCP_SEQ_KEY.get(),
         &[
             word(&saddr[..8]),
@@ -4210,8 +4235,7 @@ fn secure_tcpv6_seq(
             u64::from(sport) << 16 | u64::from(dport),
             net_ns_id,
         ],
-    );
-    seq_scale(hash as u32)
+    )
 }
 
 // ── Public API: send / recv ─────────────────────────────────────────
@@ -5676,7 +5700,15 @@ fn take_syn_options(t: &mut Tcb, parsed: &ParsedOptions) {
 /// The timestamp for a SYN or SYN-ACK about to be sent, noted for the check of
 /// its echo.
 fn syn_tsval(t: &mut Tcb) -> u32 {
-    let tsval = tsval_now();
+    let first = t.syn_tsval.is_none();
+    if first {
+        t.opts.ts_offset = super::ts_offset::of(t);
+    }
+    let mut tsval = t.opts.tsval(tsval_now());
+    if first && t.in_syn_queue && tsval == 0 {
+        // `tcp_synack_options`: the echo of 0 would be none.
+        tsval = u32::MAX;
+    }
     t.syn_tsval = Some((t.syn_tsval.map_or(tsval, |(first, _)| first), tsval));
     tsval
 }
@@ -6082,6 +6114,8 @@ fn rcv_rtt_measure_ts(t: &mut Tcb, tsecr: u32, segment_len: usize) {
     );
 }
 
+/// `tcp_clock_ts`: the clock of the timestamps, before
+/// [`OptionsState::ts_offset`] is added.
 pub(crate) fn tsval_now() -> u32 {
     // 1 ms resolution, wrapping at 32 bits.
     (narf_scheduler::narf_time::monotonic_ns() / 1_000_000) as u32
@@ -8104,7 +8138,7 @@ fn process_in_state(
     } else {
         &[][..]
     };
-    let parsed = ParsedOptions::parse(opts_raw);
+    let mut parsed = ParsedOptions::parse(opts_raw);
 
     // ── RST handling (RFC 9293 §3.10.7.3) ──
     if hdr.flags & FLAG_RST != 0 {
@@ -8156,7 +8190,15 @@ fn process_in_state(
         }
     }
 
-    let state = arc.lock().state;
+    let state = {
+        let t = arc.lock();
+        // "rcv_tsecr -= tp->tsoffset": from here on the echo is a time on our
+        // clock.
+        if let Some((_, tsecr)) = &mut parsed.timestamps {
+            *tsecr = t.opts.echoed_clock(*tsecr);
+        }
+        t.state
+    };
     match state {
         TcpState::SynSent => handle_in_syn_sent(arc, hdr, &parsed, payload),
         TcpState::SynReceived => handle_in_syn_received(arc, hdr, &parsed, payload),
@@ -8592,7 +8634,8 @@ fn embryonic_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len
 
 /// The head of `tcp_rcv_synsent_state_process`: whether a segment with an ACK
 /// answers our SYN. It acknowledges exactly that, since nothing else is
-/// outstanding, and echoes (`tsecr`) a timestamp one of our SYNs carried.
+/// outstanding, and echoes a timestamp that one of our SYNs carried, the one of
+/// `tsecr` on our clock.
 fn answers_our_syn(t: &mut Tcb, hdr: &TcpHeader, tsecr: Option<u32>) -> bool {
     if hdr.acknowledgement != t.iss.wrapping_add(1) {
         // The peer still holds an earlier connection, which our reset ends.
@@ -8601,7 +8644,7 @@ fn answers_our_syn(t: &mut Tcb, hdr: &TcpHeader, tsecr: Option<u32>) -> bool {
     }
     let (_, ts_ok, _) = narf_lib::sysctl::ipv4::tcp_option_defaults();
     if let (true, Some(echo), Some((first, _))) = (ts_ok, tsecr, t.syn_tsval) {
-        if echo != 0 && !between(echo, first, tsval_now()) {
+        if echo != 0 && !between(t.opts.tsval(echo), first, t.opts.tsval(tsval_now())) {
             mib::count(t, Mib::PawsActive, 1);
             return false;
         }
@@ -8629,7 +8672,7 @@ fn handle_rst(
     }
     // SYN-SENT (RFC 9293 §3.10.7.3, `tcp_rcv_synsent_state_process`): a
     // reset counts only when it acknowledges our SYN.
-    let tsecr = timestamps.map(|(_, tsecr)| tsecr);
+    let tsecr = timestamps.map(|(_, tsecr)| t.opts.echoed_clock(tsecr));
     if t.state == TcpState::SynSent
         && (hdr.flags & FLAG_ACK == 0 || !answers_our_syn(&mut t, hdr, tsecr))
     {

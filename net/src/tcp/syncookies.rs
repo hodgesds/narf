@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
-// Related Linux source: net/ipv4/syncookies.c, net/ipv6/syncookies.c (v6.17).
+// Related Linux source: net/ipv4/syncookies.c, net/ipv6/syncookies.c (v7.4).
 
 //! SYN cookies: a handshake that keeps nothing until its last ACK.
 //!
@@ -22,6 +22,7 @@
 //! Linux ref: `net/ipv4/syncookies.c`, `net/ipv6/syncookies.c`.
 
 use super::options::{OptionsState, ParsedOptions};
+use super::ts_offset;
 use crate::ip_output::OnceKey;
 
 /// `COOKIEBITS`: the low bits hold the second hash and the MSS index, the
@@ -114,6 +115,36 @@ impl Flow {
         ) as u32
     }
 
+    /// `cookie_v4_check`, `cookie_v6_check`: `parsed`, the options of the ACK that
+    /// returned a cookie, with the timestamp that it echoes as [`init_timestamp`]
+    /// made it.
+    pub(super) fn on_clock(&self, mut parsed: ParsedOptions) -> ParsedOptions {
+        if let Some((tsval, tsecr)) = parsed.timestamps.filter(|&(_, tsecr)| tsecr != 0) {
+            parsed.ts_offset = self.ts_offset();
+            parsed.timestamps = Some((tsval, tsecr.wrapping_sub(parsed.ts_offset)));
+        }
+        parsed
+    }
+
+    /// The offset of our timestamps to this peer.
+    fn ts_offset(&self) -> u32 {
+        use core::net::{IpAddr, SocketAddr};
+        let [p0, p1, l0, l1] = self.addrs;
+        let addr = |high: u64, low: u64| -> IpAddr {
+            match self.v6 {
+                true => (u128::from(high) << 64 | u128::from(low))
+                    .to_be_bytes()
+                    .into(),
+                false => (high as u32).to_be_bytes().into(),
+            }
+        };
+        ts_offset::between(
+            self.net_ns_id,
+            SocketAddr::new(addr(l0, l1), self.ports as u16),
+            SocketAddr::new(addr(p0, p1), (self.ports >> 16) as u16),
+        )
+    }
+
     fn msstab(&self) -> &'static [u16; 4] {
         if self.v6 {
             &MSSTAB6
@@ -172,8 +203,9 @@ pub(super) fn clear_unkept_options(opts: &mut OptionsState) {
     }
 }
 
-/// `cookie_init_timestamp`: the TSval of a cookie's SYN-ACK, the latest one
-/// not after `now` whose low bits hold what the peer offered.
+/// `cookie_init_timestamp`: the TSval of a cookie's SYN-ACK before the offset of
+/// the connection is added, the latest one not after `now` whose low bits hold what
+/// the peer offered.
 pub(super) fn init_timestamp(opts: &OptionsState, now: u32) -> u32 {
     let mut options = if opts.wscale_active {
         u32::from(opts.peer_wscale) & TS_OPT_WSCALE_MASK
@@ -192,8 +224,8 @@ pub(super) fn init_timestamp(opts: &OptionsState, now: u32) -> u32 {
 }
 
 /// `cookie_timestamp_decode`: the options the handshake settled on, read back
-/// from the ACK that returned a cookie for `mss`. `None` when it echoes an
-/// option this host has since switched off.
+/// from the ACK that returned a cookie for `mss` ([`Flow::on_clock`]). `None` when
+/// it echoes an option this host has since switched off.
 pub(super) fn decode_options(
     parsed: &ParsedOptions,
     mss: u16,
@@ -211,6 +243,7 @@ pub(super) fn decode_options(
         return None;
     }
     opts.timestamps_active = true;
+    opts.ts_offset = parsed.ts_offset;
     opts.store_ts_recent(tsval, narf_scheduler::narf_time::now_cycles());
     if tsecr & TS_OPT_SACK != 0 {
         if !sack_ok {

@@ -18,6 +18,7 @@
 //! - [`port_users`] — the connections that have each local port.
 //! - [`socket_buf`] — send queue + receive reassembly buffer.
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
+//! - `ts_offset` — what each pair of ends adds to the timestamp clock.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
 //!   `tcp_listen` / `tcp_connect` / `tcp_send` / etc. public API.
@@ -39,4 +40,5 @@ pub mod sack;
 pub mod socket_buf;
 pub mod state_machine;
 mod syncookies;
+mod ts_offset;
 pub mod tstamp;

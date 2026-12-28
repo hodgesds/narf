@@ -13,8 +13,9 @@
 //! - Window Scale (RFC 7323 §2): announce the shift count for the
 //!   receive window. Default: 7 (multiplies the 16-bit window by
 //!   128). Effective only if the peer also sends a WS option.
-//! - Timestamps (RFC 7323 §3): TSval = our monotonic clock, TSecr
-//!   = 0 on initial SYN. Once both ends ack TS, every subsequent
+//! - Timestamps (RFC 7323 §3): TSval = our monotonic clock plus an
+//!   offset for the two ends (`tcp::ts_offset`), TSecr = 0 on initial
+//!   SYN. Once both ends ack TS, every subsequent
 //!   segment carries the option for PAWS + better RTT samples.
 //! - SACK-Permitted (RFC 2018 §2): one-bit advertisement.
 //!
@@ -76,6 +77,9 @@ pub struct ParsedOptions {
     /// borrow them from a stack-allocated slot in the parser to
     /// avoid an alloc on the fast path.
     pub sack_blocks: [Option<SackBlock>; 4],
+    /// What was taken off the TSecr in `timestamps`, which is as the peer sent
+    /// it while this is 0.
+    pub ts_offset: u32,
 }
 
 impl ParsedOptions {
@@ -154,6 +158,9 @@ pub struct OptionsState {
     /// Cycles snapshot at the moment `ts_recent` was updated —
     /// PAWS skews by this delta when scoring "old segment".
     pub ts_recent_at_cycles: u64,
+    /// `tp->tsoffset`: what our timestamps are ahead of the clock
+    /// (`tcp::ts_offset`).
+    pub ts_offset: u32,
 }
 
 /// `TCP_PAWS_WINDOW` — the per-host replay tolerance (`include/net/tcp.h:201`).
@@ -196,6 +203,23 @@ impl OptionsState {
             sack_active: false,
             ts_recent: 0,
             ts_recent_at_cycles: 0,
+            ts_offset: 0,
+        }
+    }
+
+    /// The TSval of a segment sent when the clock is at `clock`.
+    #[inline]
+    pub fn tsval(&self, clock: u32) -> u32 {
+        clock.wrapping_add(self.ts_offset)
+    }
+
+    /// What the clock was at when we sent the timestamp that the peer echoes as
+    /// `tsecr` (`tcp_fast_parse_options`). 0 stays 0: it echoes none.
+    #[inline]
+    pub fn echoed_clock(&self, tsecr: u32) -> u32 {
+        match tsecr {
+            0 => 0,
+            _ => tsecr.wrapping_sub(self.ts_offset),
         }
     }
 
@@ -464,19 +488,16 @@ pub fn data_options_len(state: &OptionsState, sack_blocks: usize) -> usize {
 
 /// Encode options for a non-SYN segment. Honours the negotiation
 /// state — only emits Timestamps if TS was negotiated, only emits
-/// SACK if SACK was negotiated.
-pub fn encode_data_options(
-    state: &OptionsState,
-    our_tsval: u32,
-    sack_blocks: &[SackBlock],
-) -> Vec<u8> {
+/// SACK if SACK was negotiated. `clock` is the time without
+/// [`OptionsState::ts_offset`].
+pub fn encode_data_options(state: &OptionsState, clock: u32, sack_blocks: &[SackBlock]) -> Vec<u8> {
     let mut opts = Vec::with_capacity(20);
     if state.timestamps_active {
         opts.push(OPT_NOP);
         opts.push(OPT_NOP);
         opts.push(OPT_TIMESTAMPS);
         opts.push(10);
-        opts.extend_from_slice(&our_tsval.to_be_bytes());
+        opts.extend_from_slice(&state.tsval(clock).to_be_bytes());
         opts.extend_from_slice(&state.ts_recent.to_be_bytes());
     }
     if state.sack_active && !sack_blocks.is_empty() {

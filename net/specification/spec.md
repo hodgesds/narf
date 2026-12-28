@@ -2667,6 +2667,12 @@ from the seeded pool, and `random_ready` whether that is seeded. The hash keys
 behind initial sequence numbers, SYN cookies, ephemeral ports, IP IDs and RPS are
 drawn once (`OnceKey`); one drawn before the pool is seeded is replaced when it
 is.
+The TSval of a segment is a clock of milliseconds plus an offset (`tcp::ts_offset`,
+`OptionsState::ts_offset`), the upper half of the hash whose lower half is in the
+initial sequence number (`secure_tcp_seq_and_ts_off`): two ends of a connection
+always have the same one, SYN cookies and TIME-WAIT included. It is taken off a
+TSecr before that is compared with the clock. `net.ipv4.tcp_timestamps` 1 stands for
+this, 2 for timestamps without the offset and 0 for none.
 With its SYN queue full a listener answers a SYN with a cookie and keeps
 nothing for it (`tcp::syncookies`, Linux `net/ipv4/syncookies.c`): the
 SYN-ACK's sequence number is a keyed hash over the namespace, both ends and
