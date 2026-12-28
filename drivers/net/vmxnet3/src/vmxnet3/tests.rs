@@ -815,6 +815,9 @@ fn fake_nic() -> Option<FakeNic> {
         rx_ring2: alloc_coherent(regs::RX_RING_BYTES, DomainId::DRIVER_0).ok()?,
         rx_comp_ring: alloc_coherent(regs::RX_COMP_RING_BYTES, DomainId::DRIVER_0).ok()?,
         queue_desc: page()?,
+        pm_conf: page()?,
+        wol: AtomicU32::new(0),
+        suspended: AtomicBool::new(false),
         rx_buffers,
         tx_buffers: alloc::vec::Vec::new(),
         tx_state: Lock::new(vmxnet3::TxState {
@@ -933,3 +936,133 @@ kernel_test_in!(
     "drivers/net/vmxnet3",
     smoke_vmxnet3_queue_error_resets_device
 );
+
+/// `vmxnet3_suspend` hands the device its filters, and `vmxnet3_resume`
+/// activates it anew. In between nobody touches a register.
+fn smoke_vmxnet3_sleeps_with_its_wake_filters() -> TestResult {
+    use crate::wake::{WakeOnLan, WAKE_MAGIC, WAKE_PHY, WAKE_UCAST};
+    use core::sync::atomic::Ordering;
+    let Some(fake) = fake_nic() else {
+        return TestResult::Skip("no coherent memory for the fake vmxnet3");
+    };
+    let nic = &fake.nic;
+    if nic.set_wol(WAKE_PHY).is_ok() || nic.set_wol(WAKE_UCAST | WAKE_MAGIC) != Ok(true) {
+        return TestResult::Fail("vmxnet3 took the wrong wake-up options");
+    }
+    let ds = nic.shared.cpu_mut_ptr::<shared::Vmxnet3DriverShared>();
+    // SAFETY: test-owned coherent page.
+    unsafe {
+        (*ds).devRead.intrConf.intrCtrl = regs::VMXNET3_IC_DISABLE_ALL.to_le();
+    }
+    nic.suspend();
+    // SAFETY: test-owned pages; the driver wrote a whole structure.
+    let (cmd, desc, conf) = unsafe {
+        (
+            nic.vd.read32(regs::REG_CMD),
+            (*ds).devRead.pmConfDesc,
+            core::ptr::read_volatile(nic.pm_conf.cpu_ptr::<shared::Vmxnet3PMConf>()),
+        )
+    };
+    // `VMXNET3_CMD_UPDATE_PMCFG`, the ninth of the commands that set.
+    if cmd != 0xCAFE_0008 {
+        return TestResult::Fail("vmxnet3 suspend did not hand the filters over");
+    }
+    if u32::from_le(desc.confVer) != 1
+        || u32::from_le(desc.confLen) != 920
+        || u64::from_le(desc.confPA) != nic.pm_conf.dma_addr().raw()
+    {
+        return TestResult::Fail("vmxnet3 described its filters wrongly");
+    }
+    let unicast = &conf.filters[0];
+    if u16::from_le(conf.wakeUpEvents) != 3
+        || conf.numFilters != 1
+        || (unicast.patternSize, unicast.maskSize, unicast.mask[0]) != (6, 1, 0x3F)
+        || unicast.pattern[..6] != nic.mac
+    {
+        return TestResult::Fail("vmxnet3 made the wrong wake-up filters");
+    }
+    // SAFETY: test-owned pages.
+    unsafe {
+        nic.vd.write32(regs::REG_CMD, 0);
+        (*ds).ecr = regs::VMXNET3_ECR_RQERR.to_le();
+    }
+    nic.poll_events();
+    // SAFETY: as above.
+    let touched = unsafe { nic.vd.read32(regs::REG_CMD) | nic.vd.read32(regs::REG_ECR) } != 0;
+    if touched || nic.transmit(&[0; 64]).is_ok() || nic.rx_drain_in_place(1, |_| {}) != 0 {
+        return TestResult::Fail("vmxnet3 worked while it was suspended");
+    }
+    if nic.live_link_up.load(Ordering::Acquire) {
+        return TestResult::Fail("vmxnet3 kept its carrier over the sleep");
+    }
+    // The page answers a command with itself, which reads as a refusal.
+    if nic.resume().is_ok() || !nic.suspended.load(Ordering::Acquire) {
+        return TestResult::Fail("vmxnet3 resumed a device that refused");
+    }
+    // SAFETY: as above.
+    let (cmd, dsal, conf_len) = unsafe {
+        (
+            nic.vd.read32(regs::REG_CMD),
+            nic.vd.read32(regs::REG_DSAL),
+            (*ds).devRead.pmConfDesc.confLen,
+        )
+    };
+    if cmd != regs::VMXNET3_CMD_ACTIVATE_DEV
+        || u64::from(dsal) != nic.shared.dma_addr().raw() & 0xFFFF_FFFF
+        || conf_len != 0
+        || nic.tx_state.lock().free != regs::TX_RING_LEN as u32
+    {
+        return TestResult::Fail("vmxnet3 resume did not start from empty rings");
+    }
+    if nic.resume_activated(0).is_err() || nic.suspended.load(Ordering::Acquire) {
+        return TestResult::Fail("vmxnet3 did not resume an activated device");
+    }
+    // SAFETY: as above.
+    let (rx_producer, intr) = unsafe {
+        (
+            nic.pt.read32(regs::REG_RXPROD),
+            u32::from_le((*ds).devRead.intrConf.intrCtrl),
+        )
+    };
+    if rx_producer != vmxnet3::RX_INITIAL_FILL {
+        return TestResult::Fail("vmxnet3 resume did not give the receive buffers out");
+    }
+    if intr & regs::VMXNET3_IC_DISABLE_ALL == 0 {
+        return TestResult::Fail("vmxnet3 resume enabled interrupts without a vector");
+    }
+    drop(fake.bar0);
+    drop(fake.bar1);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/vmxnet3",
+    smoke_vmxnet3_sleeps_with_its_wake_filters
+);
+
+/// The ARP filter matches a request for our address, and nothing else.
+fn smoke_vmxnet3_arp_wake_filter() -> TestResult {
+    let conf = shared::Vmxnet3PMConf::new(None, Some([192, 0, 2, 7]), false);
+    let filter = &conf.filters[0];
+    if u16::from_le(conf.wakeUpEvents) != 2
+        || conf.numFilters != 1
+        || (filter.patternSize, filter.maskSize) != (42, 6)
+    {
+        return TestResult::Fail("vmxnet3 ARP filter has the wrong shape");
+    }
+    let matches = |frame: &[u8; 42]| {
+        (0..42).all(|i| filter.mask[i / 8] >> (i % 8) & 1 == 0 || filter.pattern[i] == frame[i])
+    };
+    let mut request = [0x5A; 42];
+    request[12..14].copy_from_slice(&[0x08, 0x06]);
+    request[20..22].copy_from_slice(&[0, 1]);
+    request[38..42].copy_from_slice(&[192, 0, 2, 7]);
+    let (mut reply, mut other, mut ip) = (request, request, request);
+    reply[21] = 2;
+    other[41] = 8;
+    ip[13] = 0;
+    if !matches(&request) || matches(&reply) || matches(&other) || matches(&ip) {
+        return TestResult::Fail("vmxnet3 ARP filter matches the wrong frames");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/vmxnet3", smoke_vmxnet3_arp_wake_filter);

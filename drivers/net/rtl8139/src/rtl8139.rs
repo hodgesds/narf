@@ -59,6 +59,8 @@ const REG_IMR: u64 = 0x3C;
 const REG_ISR: u64 = 0x3E;
 const REG_TCR: u64 = 0x40;
 const REG_RCR: u64 = 0x44;
+const REG_RX_MISSED: u64 = 0x4C;
+const REG_CFG9346: u64 = 0x50;
 const REG_CONFIG1: u64 = 0x52;
 
 // CR bits.
@@ -66,6 +68,9 @@ const CR_BUFE: u8 = 1 << 0; // Buffer Empty (RX)
 const CR_TE: u8 = 1 << 2; // TX Enable
 const CR_RE: u8 = 1 << 3; // RX Enable
 const CR_RST: u8 = 1 << 4; // Software reset (self-clearing)
+
+/// `Cfg9346_Unlock`: IDR0..5 take writes. `Cfg9346_Lock` is 0.
+const CFG9346_UNLOCK: u8 = 0xC0;
 
 // RCR bits.
 const RCR_AAP: u32 = 1 << 0; // Accept All Packets
@@ -237,11 +242,27 @@ fn software_reset(mmio: &MmioRegion) -> Result<(), Rtl8139Error> {
     Ok(())
 }
 
-/// Program the RX/TX ring addresses + config (bring-up steps
-/// 5–8): RX buffer start, TX descriptor bases, RX/TX config,
+/// Program the station address and the RX/TX ring addresses + config
+/// (bring-up steps 5–8): RX buffer start, TX descriptor bases, RX/TX config,
 /// IRQ mask + status clear, RX + TX enable. Shared by bring-up
 /// and watchdog recovery so both run the same program.
-fn program_rings(mmio: &MmioRegion, rx_ring: &DmaBuffer, tx_bufs: &[DmaBuffer; TX_BUF_COUNT]) {
+fn program_rings(
+    mmio: &MmioRegion,
+    mac: &[u8; 6],
+    rx_ring: &DmaBuffer,
+    tx_bufs: &[DmaBuffer; TX_BUF_COUNT],
+) {
+    // "Restore our idea of the MAC address" (`rtl8139_hw_start`).
+    // SAFETY: identity-mapped MMIO.
+    unsafe {
+        mmio.write8(REG_CFG9346, CFG9346_UNLOCK);
+        let low = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
+        mmio.write32(REG_IDR0, low);
+        let high = u16::from_le_bytes([mac[4], mac[5]]);
+        mmio.write32(REG_IDR0 + 4, u32::from(high));
+        mmio.write8(REG_CFG9346, 0);
+    }
+
     // 5. Program RX buffer + TX descriptor base addresses.
     // SAFETY: identity-mapped MMIO.
     unsafe {
@@ -328,6 +349,9 @@ pub struct Rtl8139 {
     /// Set while [`Rtl8139::recover`] owns the reset sequence: a
     /// TX posted mid-reset would be silently dropped.
     recovering: AtomicBool,
+    /// Set from [`Rtl8139::suspend`] to [`Rtl8139::resume`]: the function
+    /// may be in D3, so nothing else touches a register.
+    suspended: AtomicBool,
     /// Keeps the receive pump off the device while `suspend`, `resume` and
     /// the like reprogram it, on whatever CPUs the two run.
     poll_gate: narf_net::napi::PollGate,
@@ -416,7 +440,7 @@ impl Rtl8139 {
         // Bring-up steps 5–8: ring addresses + config + IRQ mask
         // + RX/TX enable (see `program_rings`; shared with
         // watchdog recovery).
-        program_rings(&mmio, &rx_ring, &tx_bufs);
+        program_rings(&mmio, &mac, &rx_ring, &tx_bufs);
 
         let (_rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, _tx_cons) = channel::<Frame, TX_RING_N>();
@@ -431,6 +455,7 @@ impl Rtl8139 {
             tx_index: IrqSafeSpinLock::new(0),
             tx_posted_at: IrqSafeSpinLock::new([0; TX_BUF_COUNT]),
             recovering: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
             poll_gate: narf_net::napi::PollGate::new(),
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
@@ -467,6 +492,10 @@ impl Rtl8139 {
             return Err(Rtl8139Error::Other("rtl8139 TX recovery in progress"));
         }
         let mut idx_lock = self.tx_index.lock();
+        // Under the lock, which `suspend` takes to wait for a post.
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(Rtl8139Error::Other("rtl8139 is suspended"));
+        }
         let idx = *idx_lock;
         // Wait for this slot to be free. Per the Programming Guide
         // §1 and QEMU's rtl8139 model, OWN=1 means the *host* owns
@@ -570,15 +599,19 @@ impl Rtl8139 {
     /// TSD at 0x2000 (OWN set, TOK clear), so the next post finds
     /// its slot free at once.
     pub fn recover(&self) -> Result<(), Rtl8139Error> {
-        if self.recovering.swap(true, Ordering::AcqRel) {
+        if self.recovering.swap(true, Ordering::SeqCst) {
             return Err(Rtl8139Error::Other(
                 "rtl8139 TX recovery already in progress",
             ));
         }
+        if self.suspended.load(Ordering::SeqCst) {
+            self.recovering.store(false, Ordering::SeqCst);
+            return Err(Rtl8139Error::Other("rtl8139 is suspended"));
+        }
         // `rtl8139_tx_timeout_task` begins with `napi_disable`.
         let _stopped = self.poll_gate.stop();
         let result = self.recover_inner();
-        self.recovering.store(false, Ordering::Release);
+        self.recovering.store(false, Ordering::SeqCst);
         if result.is_ok() {
             self.tx_resets.fetch_add(1, Ordering::Relaxed);
         }
@@ -593,7 +626,7 @@ impl Rtl8139 {
         // 2. Reprogram the rings + config from the bring-up values
         // (bring-up steps 5–8): the reset clears the descriptor
         // base addresses and the RX/TX enables.
-        program_rings(&self.mmio, &self.rx_ring, &self.tx_bufs);
+        program_rings(&self.mmio, &self.mac, &self.rx_ring, &self.tx_bufs);
         // 3. Reset the software cursors now that the rings are
         // fresh: posted buffers will never complete, so their slots
         // are free and their post times are void.
@@ -601,6 +634,46 @@ impl Rtl8139 {
         *self.rx_offset.lock() = 0;
         self.rx_early_since.store(0, Ordering::Relaxed);
         self.tx_posted_at.lock().fill(0);
+        Ok(())
+    }
+
+    /// `rtl8139_suspend`: detach from the stack, then mask the interrupts and
+    /// stop the transmitter and the receiver. The bus puts the function into
+    /// D3 afterwards. A second call does nothing.
+    pub fn suspend(&self) {
+        if self.suspended.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _stopped = self.poll_gate.stop();
+        // A recovery or a post that began before the flag was up.
+        let _ = narf_scheduler::responsive_spin_until(
+            || !self.recovering.load(Ordering::SeqCst),
+            narf_time::Deadline::after_ms(200),
+        );
+        drop(self.tx_index.lock());
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            self.mmio.write16(REG_IMR, 0);
+            self.mmio.write8(REG_CR, 0);
+            self.mmio.write32(REG_RX_MISSED, 0);
+        }
+        crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
+    }
+
+    /// `rtl8139_resume`: empty rings and the whole chip programmed again
+    /// (`rtl8139_init_ring`, `rtl8139_hw_start`), since its registers may be
+    /// gone. A chip that does not come out of its reset stays suspended.
+    pub fn resume(&self) -> Result<(), Rtl8139Error> {
+        if !self.suspended.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let _stopped = self.poll_gate.stop();
+        self.recover_inner()?;
+        self.suspended.store(false, Ordering::SeqCst);
+        crate::publish::publish_link(
+            self.ifname(),
+            crate::publish::LinkSample::carrier_only(self.link_up()),
+        );
         Ok(())
     }
 
@@ -617,6 +690,9 @@ impl Rtl8139 {
     /// [`Rtl8139::rx`] at cycle time `now` (the early-RX timeout
     /// clock), so the fixture can age a stuck FIFO copy.
     fn rx_at(&self, out: &mut [u8], now: u64) -> usize {
+        if self.suspended.load(Ordering::SeqCst) {
+            return 0;
+        }
         // SAFETY: identity-mapped MMIO.
         let cr = unsafe { self.mmio.read8(REG_CR) };
         if cr & CR_BUFE != 0 {
@@ -683,6 +759,9 @@ impl Rtl8139 {
     }
 
     pub fn link_up(&self) -> bool {
+        if self.suspended.load(Ordering::SeqCst) {
+            return false;
+        }
         // MSR (Media Status Register) at 0x58, bit 2 = LINK_DOWN
         // (0 = link up, 1 = link down).
         // SAFETY: identity-mapped MMIO.
@@ -828,6 +907,17 @@ pub fn with_controller<R>(index: usize, f: impl FnOnce(&Rtl8139) -> R) -> Option
     CONTROLLERS.lock().get(index).map(|a| f(a))
 }
 
+impl narf_power::device_pm::DevicePmOps for Rtl8139 {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        self.suspend();
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        self.resume()
+            .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)
+    }
+}
+
 impl Rtl8139 {
     /// This instance's published interface name (`eth%d`), or `""`
     /// before probe publishes it. Per-instance state (i40e/igc
@@ -918,6 +1008,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         crate::publish::LinkSample::carrier_only(dev.link_up()),
     );
     dev.ifname.set(name);
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {
@@ -1239,6 +1330,7 @@ mod tests {
                 tx_index: IrqSafeSpinLock::new(0),
                 tx_posted_at: IrqSafeSpinLock::new([0; TX_BUF_COUNT]),
                 recovering: AtomicBool::new(false),
+                suspended: AtomicBool::new(false),
                 poll_gate: narf_net::napi::PollGate::new(),
                 tx_timeouts: AtomicU64::new(0),
                 tx_resets: AtomicU64::new(0),
@@ -1321,6 +1413,84 @@ mod tests {
     kernel_test_in!(
         "drivers/net/rtl8139",
         smoke_rtl8139_tx_timeout_recovery_fixture
+    );
+
+    /// `rtl8139_suspend` and `rtl8139_resume`: the chip is quiet between the
+    /// two, whatever the pumps and the watchdog do, and comes back with its
+    /// rings, configuration and address although its registers were lost.
+    fn smoke_rtl8139_sleeps_and_programs_the_chip_again() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let frame = [0xAAu8; 64];
+        program_rings(&device.mmio, &device.mac, &device.rx_ring, &device.tx_bufs);
+        if device.tx(&frame).is_err() || !device.link_up() {
+            return TestResult::Fail("rtl8139 fixture does not run");
+        }
+        *device.rx_offset.lock() = 0x400;
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            device.mmio.write16(REG_IMR, 0xFFFF);
+            device.mmio.write32(REG_RX_MISSED, 7);
+        }
+        device.suspend();
+        // SAFETY: as above.
+        let quiet = unsafe {
+            device.mmio.read8(REG_CR) == 0
+                && device.mmio.read16(REG_IMR) == 0
+                && device.mmio.read32(REG_RX_MISSED) == 0
+        };
+        if !quiet {
+            return TestResult::Fail("rtl8139 suspend left the chip running");
+        }
+        let late = device.tx_posted_at.lock()[0] + 2 * narf_time::ns_to_cycles(TX_TIMEOUT_NS);
+        let mut out = [0u8; 64];
+        if device.tx(&frame).is_ok()
+            || device.rx(&mut out) != 0
+            || device.link_up()
+            || device.recover().is_ok()
+            || device.check_tx_watchdog_at(late)
+        {
+            return TestResult::Fail("rtl8139 worked while it was suspended");
+        }
+        // SAFETY: as above.
+        unsafe {
+            if device.mmio.read8(REG_CR) != 0 {
+                return TestResult::Fail("rtl8139 was started while it was suspended");
+            }
+            // D3 took the registers.
+            for at in (0..0x60).step_by(4) {
+                device.mmio.write32(at, 0);
+            }
+        }
+        if device.resume().is_err() {
+            return TestResult::Fail("rtl8139 did not resume");
+        }
+        let mut mac = [0u8; 6];
+        for (i, b) in mac.iter_mut().enumerate() {
+            // SAFETY: as above.
+            *b = unsafe { device.mmio.read8(REG_IDR0 + i as u64) };
+        }
+        if mac != device.mac {
+            return TestResult::Fail("rtl8139 lost its address over the sleep");
+        }
+        // SAFETY: as above.
+        let programmed = unsafe {
+            device.mmio.read8(REG_CR) == CR_TE | CR_RE
+                && device.mmio.read32(REG_RCR) == RX_CONFIG
+                && device.mmio.read32(REG_RBSTART) == dma32_addr(&device.rx_ring)
+                && device.mmio.read32(REG_TSAD0 + 12) == dma32_addr(&device.tx_bufs[3])
+        };
+        if !programmed || *device.rx_offset.lock() != 0 || *device.tx_index.lock() != 0 {
+            return TestResult::Fail("rtl8139 resume left the chip or the rings unprogrammed");
+        }
+        if device.tx(&frame).is_err() || !device.link_up() {
+            return TestResult::Fail("rtl8139 does not run after the sleep");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/rtl8139",
+        smoke_rtl8139_sleeps_and_programs_the_chip_again
     );
 
     /// A runt is padded to ETH_ZLEN with zeros, not with whatever the
@@ -1466,7 +1636,7 @@ mod tests {
     fn smoke_rtl8139_rx_wraps_at_ring_end() -> TestResult {
         let fixture = TxTimeoutFixture::new();
         let device = &fixture.device;
-        program_rings(&device.mmio, &device.rx_ring, &device.tx_bufs);
+        program_rings(&device.mmio, &device.mac, &device.rx_ring, &device.tx_bufs);
         // SAFETY: fixture-owned fake MMIO.
         let rcr = unsafe { device.mmio.read32(REG_RCR) };
         if rcr & RCR_WRAP != 0 {

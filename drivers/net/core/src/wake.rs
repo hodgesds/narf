@@ -24,6 +24,8 @@ pub const WAKE_UCAST: u32 = 1 << 1;
 pub const WAKE_MCAST: u32 = 1 << 2;
 /// `WAKE_BCAST`: a broadcast frame.
 pub const WAKE_BCAST: u32 = 1 << 3;
+/// `WAKE_ARP`: an ARP request for the address of the interface.
+pub const WAKE_ARP: u32 = 1 << 4;
 /// `WAKE_MAGIC`: a magic packet.
 pub const WAKE_MAGIC: u32 = 1 << 5;
 

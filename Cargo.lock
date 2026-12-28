@@ -2510,6 +2510,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]
@@ -2561,6 +2562,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]

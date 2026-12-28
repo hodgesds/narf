@@ -242,6 +242,10 @@ pub const RX_POLL_INTERVAL_NS: u64 = 1_000_000;
 /// ~1 s at the 1 ms poll interval is plenty.
 pub const LINK_RESAMPLE_PASSES: u32 = 1000;
 
+/// The wake-up options that the device has filters for.
+const WOL_SUPPORTED: u32 =
+    crate::wake::WAKE_UCAST | crate::wake::WAKE_ARP | crate::wake::WAKE_MAGIC;
+
 /// TX queue state, guarded by one lock so `transmit` (stack context)
 /// and the TX pump's reclaim cannot interleave a slot allocation
 /// with a completion walk.
@@ -333,6 +337,14 @@ pub struct Vmxnet3Nic {
     rx_comp_ring: DmaBuffer,
     /// Queue-descriptor table — TxQueueDesc + RxQueueDesc back-to-back.
     queue_desc: DmaBuffer,
+    /// The wake-up filters (`Vmxnet3_PMConf`), which the device reads on
+    /// `VMXNET3_CMD_UPDATE_PMCFG`.
+    pm_conf: DmaBuffer,
+    /// The `WAKE_*` options that ethtool set (`adapter->wol`).
+    wol: AtomicU32,
+    /// Set from [`Self::suspend`] to [`Self::resume`]: the function may be in
+    /// D3, so the pumps leave its registers alone.
+    suspended: AtomicBool,
     /// Per-RX-buffer DMA pool. One buffer per ring-1 descriptor.
     rx_buffers: alloc::vec::Vec<DmaBuffer>,
     /// Per-TX-buffer DMA pool. One scratch per ring slot, reused.
@@ -501,6 +513,10 @@ impl Vmxnet3Nic {
                     + core::mem::size_of::<Vmxnet3RxQueueDesc>(),
                 DomainId::DRIVER_0,
             )
+            .map_err(|_| Vmxnet3Error::NoMemory)?;
+
+        let pm_conf = dma_device
+            .alloc_coherent(core::mem::size_of::<Vmxnet3PMConf>(), DomainId::DRIVER_0)
             .map_err(|_| Vmxnet3Error::NoMemory)?;
 
         // 6. RX buffer pool — one DMA buffer per ring-1 descriptor.
@@ -726,6 +742,9 @@ impl Vmxnet3Nic {
                 rx_ring2,
                 rx_comp_ring,
                 queue_desc,
+                pm_conf,
+                wol: AtomicU32::new(0),
+                suspended: AtomicBool::new(false),
                 rx_buffers,
                 tx_buffers,
                 tx_state: IrqSafeSpinLock::new(TxState {
@@ -886,6 +905,10 @@ impl Vmxnet3Nic {
             self.tx_drop.fetch_add(1, Ordering::Relaxed);
             return Err(Vmxnet3Error::LinkDown);
         }
+        if self.suspended.load(Ordering::Acquire) {
+            self.tx_drop.fetch_add(1, Ordering::Relaxed);
+            return Err(Vmxnet3Error::LinkDown);
+        }
         // Reclaim first so a burst of completions frees slots.
         self.reclaim_tx_completed();
         let mut state = self.tx_state.lock();
@@ -995,6 +1018,9 @@ impl Vmxnet3Nic {
     pub fn rx_drain_in_place<F: FnMut(&mut [u8])>(&self, budget: usize, mut f: F) -> usize {
         let mut delivered = 0;
         let mut state = self.rx_state.lock();
+        if self.suspended.load(Ordering::Acquire) {
+            return 0;
+        }
         while delivered < budget {
             let Some(comp) = self.read_rx_comp(state.comp_head, state.comp_gen) else {
                 break;
@@ -1085,6 +1111,9 @@ impl Vmxnet3Nic {
     /// means the device stopped that queue; it stays stopped until
     /// the device is reset, so this recovers with [`Self::reset`].
     pub fn poll_events(&self) {
+        if self.suspended.load(Ordering::Acquire) {
+            return;
+        }
         let shared_ptr = self.shared.cpu_mut_ptr::<Vmxnet3DriverShared>();
         // Read and ack under `cmd_lock`: the ack clears the bits, so a
         // concurrent poller that takes the lock next sees them gone
@@ -1225,6 +1254,67 @@ impl Vmxnet3Nic {
         compiler_fence(Ordering::SeqCst);
     }
 
+    /// `vmxnet3_suspend`: detach from the stack and hand the device its
+    /// wake-up filters. The bus arms PME for them, as ethtool's `set_wol`
+    /// marked the function, and puts it into D3.
+    pub fn suspend(&self) {
+        if self.suspended.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let wol = self.wol.load(Ordering::Acquire);
+        let arp = if wol & crate::wake::WAKE_ARP != 0 {
+            let addrs = narf_net::iface::get_addrs(self.ifname());
+            addrs.first().map(|(addr, _)| addr.0)
+        } else {
+            None
+        };
+        let conf = Vmxnet3PMConf::new(
+            (wol & crate::wake::WAKE_UCAST != 0).then_some(self.mac),
+            arp,
+            wol & crate::wake::WAKE_MAGIC != 0,
+        );
+        // Whoever was in the datapath or gave a command is out after these.
+        let _rx = self.rx_state.lock();
+        let _tx = self.tx_state.lock();
+        let _cmd = self.cmd_lock.lock();
+        let shared = self.shared.cpu_mut_ptr::<Vmxnet3DriverShared>();
+        // SAFETY: both DMA buffers are at least as big as what goes in, and
+        // the device reads them only on the command after the fence.
+        unsafe {
+            core::ptr::write_volatile(self.pm_conf.cpu_mut_ptr::<Vmxnet3PMConf>(), conf);
+            (*shared).devRead.pmConfDesc = Vmxnet3VariableLenConfDesc {
+                confVer: 1u32.to_le(),
+                confLen: (core::mem::size_of::<Vmxnet3PMConf>() as u32).to_le(),
+                confPA: self.pm_conf.dma_addr().raw().to_le(),
+            };
+            compiler_fence(Ordering::SeqCst);
+            self.vd.write32(REG_CMD, VMXNET3_CMD_UPDATE_PMCFG);
+        }
+        drop((_cmd, _tx, _rx));
+        self.live_link_up.store(false, Ordering::Release);
+        crate::publish::publish_link(self.ifname(), LinkSample::DOWN);
+    }
+
+    /// `vmxnet3_resume`: the device need not have kept its state, so it is
+    /// reset and activated with empty rings. One that refuses stays suspended.
+    pub fn resume(&self) -> Result<(), Vmxnet3Error> {
+        if !self.suspended.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // SAFETY: the pumps are out while the device is suspended, and the
+        // BARs and rings are this driver's.
+        let status = unsafe { self.rebuild() };
+        self.resume_activated(status)
+    }
+
+    /// The rest of [`Self::resume`], with what `ACTIVATE_DEV` answered.
+    fn resume_activated(&self, status: u32) -> Result<(), Vmxnet3Error> {
+        self.ring_after_activate(status)?;
+        self.suspended.store(false, Ordering::Release);
+        self.check_link_and_publish();
+        Ok(())
+    }
+
     /// Full error-recovery sequence: quiesce, reset, re-activate.
     ///
     /// Mirrors `vmxnet3_drv.c::vmxnet3_reset_work` (line 3937):
@@ -1268,6 +1358,21 @@ impl Vmxnet3Nic {
     /// The BAR windows and DMA rings must still be live and owned by
     /// this driver (the device has not been torn down).
     pub unsafe fn reset(&self) -> Result<(), Vmxnet3Error> {
+        // SAFETY: the caller's.
+        let status = unsafe { self.rebuild() };
+        self.ring_after_activate(status)?;
+        // The link may have changed across the reset; re-sample and
+        // republish rather than trusting the probe-time value.
+        self.check_link_and_publish();
+        Ok(())
+    }
+
+    /// The steps of [`Self::reset`] up to `ACTIVATE_DEV`, whose answer it
+    /// returns: 0 for a device that runs.
+    ///
+    /// # Safety
+    /// As [`Self::reset`].
+    unsafe fn rebuild(&self) -> u32 {
         let mut rx_state = self.rx_state.lock();
         let mut tx_state = self.tx_state.lock();
         let cmd = self.cmd_lock.lock();
@@ -1342,6 +1447,13 @@ impl Vmxnet3Nic {
         // Step 3: re-publish DriverShared PA into DSAL/DSAH (cleared
         // by RESET_DEV) and re-activate.
         let shared_pa = self.shared.dma_addr().raw();
+        let shared_ptr = self.shared.cpu_mut_ptr::<Vmxnet3DriverShared>();
+        // The wake-up filters of the last sleep, as
+        // `vmxnet3_setup_driver_shared` starts from an empty structure.
+        // SAFETY: identity-mapped DMA; the device was reset above.
+        unsafe {
+            (*shared_ptr).devRead.pmConfDesc = Vmxnet3VariableLenConfDesc::default();
+        }
         // SAFETY: identity-mapped MMIO.
         unsafe {
             self.vd.write32(REG_DSAL, (shared_pa & 0xFFFF_FFFF) as u32);
@@ -1358,6 +1470,11 @@ impl Vmxnet3Nic {
         drop(cmd);
         drop(tx_state);
         drop(rx_state);
+        status
+    }
+
+    /// Ring the RX doorbells once the device answered `ACTIVATE_DEV` with 0.
+    fn ring_after_activate(&self, status: u32) -> Result<(), Vmxnet3Error> {
         if status != 0 {
             return Err(Vmxnet3Error::ActivateFailed);
         }
@@ -1369,27 +1486,33 @@ impl Vmxnet3Nic {
             self.pt.write32(REG_RXPROD, RX_INITIAL_FILL);
             self.pt.write32(REG_RXPROD2, 0);
         }
-
-        // Re-enable interrupts: clear VMXNET3_IC_DISABLE_ALL from
-        // intrCtrl in DriverShared.devRead.intrConf.
-        // Linux: vmxnet3_activate_dev() → vmxnet3_enable_all_intrs():
-        //   shared->devRead.intrConf.intrCtrl &=
-        //       cpu_to_le32(~VMXNET3_IC_DISABLE_ALL);
-        // Must happen after ACTIVATE_DEV so the device sees the
-        // updated intrCtrl on its next shared-memory read.
-        let shared_ptr = self.shared.cpu_mut_ptr::<Vmxnet3DriverShared>();
-        // SAFETY: identity-mapped DMA; shared struct lifetime ≥ self.
-        unsafe {
-            let ctrl = (*shared_ptr).devRead.intrConf.intrCtrl;
-            (*shared_ptr).devRead.intrConf.intrCtrl =
-                (u32::from_le(ctrl) & !VMXNET3_IC_DISABLE_ALL).to_le();
-        }
-        compiler_fence(Ordering::SeqCst);
-
-        // The link may have changed across the reset; re-sample and
-        // republish rather than trusting the probe-time value.
-        self.check_link_and_publish();
         Ok(())
+    }
+}
+
+impl narf_power::device_pm::DevicePmOps for Vmxnet3Nic {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        self.suspend();
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        self.resume()
+            .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)
+    }
+}
+
+/// `vmxnet3_get_wol` and `vmxnet3_set_wol`.
+impl crate::wake::WakeOnLan for Vmxnet3Nic {
+    fn wol(&self) -> (u32, u32) {
+        (WOL_SUPPORTED, self.wol.load(Ordering::Acquire))
+    }
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        const EOPNOTSUPP: i32 = 95;
+        if wolopts & !WOL_SUPPORTED != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        self.wol.store(wolopts, Ordering::Release);
+        Ok(wolopts != 0)
     }
 }
 
@@ -1473,6 +1596,12 @@ pub fn probe(
     };
     narf_net::iface::set_driver_info(&name, "vmxnet3", None, bus_info);
     dev.ifname.set(name);
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    let function = crate::wake::WakeFunction::new(cap, device);
+    let _ = narf_net::iface::set_device_control(
+        dev.ifname(),
+        Arc::new(crate::wake::WolControl::new(dev.clone(), Some(function))),
+    );
     narf_net::iface::install_rx_drain(rx_pump_step);
     // One RX queue, MTU-sized descriptors: software GRO is what
     // amortizes the shared stack work under burst, e1000's rationale.

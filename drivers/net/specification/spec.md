@@ -829,8 +829,9 @@ frame itself and builds its descriptors from the shared builders.
   `PFF_ALWAYS|MYADDR` + RX-start suspend program, off at first. atl1c
   programs `WOL_CTRL` via `atl1c_power_saving` (magic + link-change, with the
   AR8161 rev 0xc1 pattern quirk), off at first, and its resume powers the PHY
-  again. tg3 has no Wake-on-LAN: it needs the NVRAM configuration and the
-  chip bring-up first. The e1000e parts (82574L, I217, I218, I219) follow
+  again. vmxnet3 hands the device a filter for its address, one for an ARP
+  request, and the magic packet (`Vmxnet3_PMConf`), off at first. tg3 has no
+  Wake-on-LAN: it needs the NVRAM configuration and the chip bring-up first. The e1000e parts (82574L, I217, I218, I219) follow
   `e1000_sleep.rs`, see 3.3. A classic 8254x reports no Wake-on-LAN: the
   driver cannot read its serial EEPROM.
 - **EEE.** Each driver exposes its LPI capabilities
@@ -994,7 +995,8 @@ reset defaults by then. So every wired driver programs the whole chip again
 on resume, with empty rings and from what it recorded: e1000, ixgbe and
 forcedeth through their transmit recovery, igc through `reset_and_start`,
 igb, the RTL8126 and RTL8127, r8169 and atl1c through their bring-up
-program, i40e through its recovery pump when the Admin Queue base is gone.
+program, i40e through its recovery pump when the Admin Queue base is gone,
+the RTL8139 through `rtl8139_hw_start`, vmxnet3 by a reset and `ACTIVATE_DEV`.
 Between the two callbacks the receive pumps, the link sampling and the
 transmit watchdogs touch no register.
 
@@ -1002,7 +1004,7 @@ A driver that lets ethtool arm Wake-on-LAN also calls
 `device_set_wakeup_enable`, as Linux's `set_wol` does: the bus arms PME only
 with it. `core/src/wake.rs` holds that call (`WakeFunction`), the `WAKE_*`
 bits, and the whole control of a driver that has no other ethtool setting
-(`WolControl`, for atl1c and forcedeth).
+(`WolControl`, for atl1c, forcedeth and vmxnet3).
 
 `e1000/src/e1000_sleep.rs` is what e1000e adds to a sleep. With a filter to
 arm, the receiver stays on and the MAC or, where the NVM says so, the PHY
