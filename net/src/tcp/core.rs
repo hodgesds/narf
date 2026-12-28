@@ -53,7 +53,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_memory::SockMemcg;
 
 use crate::iface;
@@ -1107,9 +1107,13 @@ unsafe impl Sync for TcpTimerHandle {}
 
 impl TcpTimerHandle {
     fn new() -> Self {
-        let b = Box::new(TcpTimer {
-            timer: narf_scheduler::narf_time::timer::TimerList::new(tcp_timer_fn, 0),
-            owner: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        // Shared: the wheel links it with the timers of every protection
+        // domain.
+        let b = with_shared_alloc(|| {
+            Box::new(TcpTimer {
+                timer: narf_scheduler::narf_time::timer::TimerList::new(tcp_timer_fn, 0),
+                owner: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            })
         });
         Self(core::ptr::NonNull::from(Box::leak(b)))
     }

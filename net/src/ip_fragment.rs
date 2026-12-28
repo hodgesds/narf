@@ -52,7 +52,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 use crate::pkt::ip_checksum;
 
@@ -233,10 +233,14 @@ impl FragTimerHandle {
     /// A queue's timer, armed for `ipfrag_time` from now.
     fn armed(net_ns_id: u64, key: FragKey) -> Self {
         use narf_scheduler::narf_time::timer;
-        let ft = alloc::boxed::Box::leak(alloc::boxed::Box::new(FragTimer {
-            timer: timer::TimerList::new(frag_timer_fn, 0),
-            net_ns_id,
-            key,
+        // Shared: the wheel links it with the timers of every protection
+        // domain.
+        let ft = alloc::boxed::Box::leak(with_shared_alloc(|| {
+            alloc::boxed::Box::new(FragTimer {
+                timer: timer::TimerList::new(frag_timer_fn, 0),
+                net_ns_id,
+                key,
+            })
         }));
         // SAFETY: leaked, so it stays put; freed by the handle's drop or by
         // the callback (see `FragTimer`).
