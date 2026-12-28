@@ -1622,9 +1622,7 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
             // interrupted). The maintenance refill keeps the central
             // list at its reserve floor, so a cold class still
             // serves atomically after warm-up.
-            let Some(mut g) = class.head.try_lock() else {
-                return None;
-            };
+            let mut g = class.head.try_lock()?;
             // SAFETY: class lock held; `front`/`pop_front` validate
             // the tracked central entry and its canary.
             let blk = unsafe { g.front() }.and_then(|_| unsafe { g.pop_front() })?;
@@ -1918,10 +1916,10 @@ pub fn refill_atomic_reserve() {
     if crate::context::inline_reclaim_unsafe() {
         return;
     }
-    for c in 0..N_CLASSES {
+    for (c, class) in CLASSES.iter().enumerate() {
         let floor = MAG_SIZE.min(PAGE_SIZE_USIZE / class_size(c));
         let mut guard = 0;
-        while CLASSES[c].central_free.load(Ordering::Relaxed) < floor && guard < 4 {
+        while class.central_free.load(Ordering::Relaxed) < floor && guard < 4 {
             if grow_shared_class_page(c).is_err() {
                 break;
             }
@@ -3898,7 +3896,7 @@ fn smoke_gfp_atomic_reserves_under_spinlock() -> narf_kernel_test::TestResult {
     if large_after < large_before {
         return TestResult::Fail("large reserve did not refill after atomic use");
     }
-    if central.iter().any(|&n| n == 0) {
+    if central.contains(&0) {
         return TestResult::Fail("a size class has no central atomic reserve");
     }
     TestResult::Pass
