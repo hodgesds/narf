@@ -86,7 +86,7 @@ impl I2cBus for FakeSmbus {
 
 fn region(path: &str) -> OpRegionInfo {
     OpRegionInfo {
-        path: String::from(path),
+        path: narf_aml::SharedString::from(path),
         space: RegionSpace::SmBus,
         offset: 0,
         length: 0x100,

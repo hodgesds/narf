@@ -1236,10 +1236,6 @@ fn install_intx(controller: &LegacyController, device: &BusDevice, cap: &Cap<Bus
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        fn isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
-            legacy_isr();
-            narf_interrupts::dispatch::IrqStatus::Handled
-        }
         static LINES: IrqSafeSpinLock<Vec<narf_interrupts::shared_intx::SharedLine>> =
             IrqSafeSpinLock::new(Vec::new());
         let Ok(pin) = narf_bus::pci::read_intx_pin(cap, device) else {
@@ -1256,7 +1252,7 @@ fn install_intx(controller: &LegacyController, device: &BusDevice, cap: &Cap<Bus
         // every registered legacy controller and acks status.
         let requested =
             // SAFETY: as above; registration is one-shot per function.
-            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "usb-legacy", 0, isr) };
+            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "usb-legacy", 0, legacy_isr_entry) };
         if let Ok(line) = requested {
             LINES.lock().push(line);
             let _ = narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::INTX_DISABLE);

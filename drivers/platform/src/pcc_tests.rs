@@ -8,7 +8,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -193,7 +192,7 @@ fn request() -> Vec<u8> {
 
 fn region(offset: u64) -> OpRegionInfo {
     OpRegionInfo {
-        path: String::from("\\_SB.PCC0.PCCR"),
+        path: narf_aml::SharedString::from("\\_SB.PCC0.PCCR"),
         space: RegionSpace::Pcc,
         offset,
         length: 0x20,
