@@ -17,13 +17,16 @@
 //! PCIDs; capping at 16 keeps the map 1-to-1 with our domain count and
 //! makes CR3 inspection trivial.
 //!
-//! Each domain *can* have its own PML4. The registry is sparse: when
-//! a domain has no registered PML4, `enter_domain` falls back to the
-//! bootstrap PML4. This keeps the CR3-swap path correct (no fault, no
-//! divergent VAs) while the per-domain page-table allocator (a
-//! `memory/`-side change) catches up. Once divergent PML4s are
-//! registered, the same `enter_domain` call enforces real isolation
-//! without any further wiring on this side.
+//! Each domain has its own PML4: at boot (`setup_pcid_domains`
+//! in `frame/`) all 16 domains get kernel-half clones registered
+//! here, with a private PDPT installed only in the owning
+//! domain's clone (slots 256..=271) and the BPF text/arena slots
+//! confined to FRAME+BPF. The registry fallback remains for
+//! robustness: a domain with no registered PML4 (clone
+//! allocation failed, or PCIDE unavailable and the enforcer
+//! reported `Unenforced`) enters on the bootstrap PML4 — the
+//! CR3 swap is then nominal, not isolation, and the boot log
+//! says so.
 //!
 //! ## CR3 layout under PCIDE
 //!
@@ -38,18 +41,22 @@
 //! writes the saved value back, again with `NOFLUSH` so the inner
 //! domain's TLB stays warm for a re-entry.
 //!
-//! ## Open work (not in this commit)
+//! ## State
 //!
-//!   * `memory/` does not yet allocate per-domain PML4s. Until it does,
-//!     the registry is empty and every domain crossing lands back on
-//!     the bootstrap PML4 — the CR3 swap is real (PCID changes, TLB
-//!     tagging takes effect) but the *mappings* are identical, so
-//!     spatial isolation is nominal. Capability + cap-table
-//!     enforcement is unaffected.
-//!   * IPI-coordinated TLB shootdown for cross-domain mapping changes
-//!     is not yet implemented; today's framekernel makes mapping
-//!     changes only at boot.
-//!   * AP bring-up must call `enable_pcide` per CPU (CR4 is per-CPU).
+//!   * Per-domain PML4 clones, private PDPTs and confined shared
+//!     slots are installed at boot (above); AP bring-up calls
+//!     `enable_pcide` per CPU, and a CPU that declines is
+//!     reported rather than silently unenforced.
+//!   * Cross-CPU TLB shootdown is `memory::tlb_shootdown`
+//!     (PCID/ASID-filtered IPI fan-out).
+//!   * Hard-IRQ handlers swap to their declared domain's clone
+//!     (`enter_irq_scope`, only from a kernel/domain clone — a
+//!     live user root is never stripped, and the skip is counted).
+//!   * What PCID cannot express is FRAME closure: the shared
+//!     kernel-half slots are in every clone by construction, so
+//!     `enter_domain_only` refuses on this backend
+//!     (`docs/BOUNDARY_DISCIPLINE.md`). Spatial isolation covers
+//!     the private/confined slots, not ordinary kernel memory.
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
