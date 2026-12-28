@@ -10,8 +10,8 @@
 //!     name in the get/list/remove cores, ERANGE on an undersized *get*
 //!     buffer (the first file only pins ERANGE on the *list* path), and the
 //!     XATTR_CREATE/XATTR_REPLACE flag branches (EEXIST / ENODATA).
-//!   - name_to_handle_at: EINVAL (empty path), EFAULT (bad handle buf),
-//!     EOVERFLOW (caller capacity smaller than the path).
+//!   - name_to_handle_at: ENOENT (empty path), EFAULT (bad handle buf),
+//!     EOVERFLOW (caller capacity smaller than the handle).
 //!   - open_by_handle_at: EINVAL (right handle type, zero handle_bytes),
 //!     EFAULT (unreadable handle pointer).
 //!   - mount: bind-mount success path; -1 sentinel on an unreadable target.
@@ -817,67 +817,51 @@ fn smoke_abi_fsx2_name_to_handle_at_einval_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_einval_neg);
 
-// ── name_to_handle_at: EOVERFLOW when capacity < path length ──────────
+// ── name_to_handle_at: EOVERFLOW when the handle does not fit ─────────
 //
-// Existing path, but the caller's handle_bytes (first u32 of arg2) is
-// smaller than the path length → the handler writes the needed size back
-// and returns -EOVERFLOW. "/abi/f" is 6 bytes; advertise capacity 2.
+// `do_sys_name_to_handle`: a buffer that is too small gets the size of the
+// handle and FILEID_INVALID with -EOVERFLOW, and one of that size is enough. The
+// mount id is told in both cases.
+// Eight bytes hold a handle of cgroupfs, which is the inode number alone
+// (smoke_abi_fsx_name_to_handle_at_cgroup_dir_id), but none of tmpfs, which has
+// a generation too.
 
 fn smoke_abi_fsx2_name_to_handle_at_overflow_neg() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {
+        const FILEID_INVALID: u32 = 0xff;
         let path = b"/abi/f\0";
-        let mut hbuf = [0u8; 64];
-        let cap: u32 = 2; // < 6 → EOVERFLOW
-        hbuf[0..4].copy_from_slice(&cap.to_ne_bytes());
-        let args = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
-        match call(Syscall::NameToHandleAt.raw(), args) {
-            Some(v) if v == EOVERFLOW => {
-                // Handler should have written the required size (6) back.
-                let needed = u32::from_ne_bytes(hbuf[0..4].try_into().unwrap());
-                if needed == 6 {
-                    Ok(())
-                } else {
-                    Err("name_to_handle_at EOVERFLOW should report the required size")
-                }
+        let encode = |room: u32| {
+            let mut handle = [0u8; 8 + 128];
+            handle[0..4].copy_from_slice(&room.to_ne_bytes());
+            let mut mount_id = [0u8; 4];
+            let args = a3(
+                0,
+                path.as_ptr() as u64,
+                handle.as_mut_ptr() as u64,
+                mount_id.as_mut_ptr() as u64,
+            );
+            let result = call(Syscall::NameToHandleAt.raw(), args);
+            let result = result.filter(|_| i32::from_ne_bytes(mount_id) > 0);
+            let word = |at: usize| u32::from_ne_bytes(handle[at..at + 4].try_into().unwrap());
+            (result, word(0), word(4))
+        };
+        for room in [2, 8] {
+            let (result, needed, kind) = encode(room);
+            if result != Some(EOVERFLOW) {
+                return Err("want -EOVERFLOW and the mount id for a handle that does not fit");
             }
-            _ => Err("name_to_handle_at with too-small capacity must return -EOVERFLOW"),
+            if needed <= room || kind != FILEID_INVALID {
+                return Err("name_to_handle_at EOVERFLOW should report the required size");
+            }
+            let (result, size, kind) = encode(needed);
+            if (result, size) != (Some(0), needed) || kind == FILEID_INVALID {
+                return Err("a buffer of the size that name_to_handle_at asked for did not do");
+            }
         }
+        Ok(())
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_overflow_neg);
-
-// ── name_to_handle_at: 8-byte inode handle when capacity is exactly 8 ──
-//
-// A caller advertising an exactly-8-byte f_handle (e.g. systemd's
-// cg_path_get_cgroupid) gets the object's inode in a single u64, as Linux
-// returns, rather than the path-carrying handle form.
-
-fn smoke_abi_fsx2_name_to_handle_at_inode_form() -> TestResult {
-    with_memfs("/abi", "abi", &[("f", b"hi")], || {
-        let path = b"/abi/f\0";
-        let mut hbuf = [0u8; 64];
-        let cap: u32 = 8;
-        hbuf[0..4].copy_from_slice(&cap.to_ne_bytes());
-        let args = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
-        match call(Syscall::NameToHandleAt.raw(), args) {
-            Some(0) => {
-                // handle_bytes must read back as exactly 8, and the 8-byte
-                // f_handle (the inode) must be nonzero.
-                let hb = u32::from_ne_bytes(hbuf[0..4].try_into().unwrap());
-                let ino = u64::from_ne_bytes(hbuf[8..16].try_into().unwrap());
-                if hb != 8 {
-                    Err("cap==8 handle_bytes not 8")
-                } else if ino == 0 {
-                    Err("cap==8 inode handle is zero")
-                } else {
-                    Ok(())
-                }
-            }
-            _ => Err("name_to_handle_at cap==8 did not succeed"),
-        }
-    })
-}
-kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_inode_form);
 
 // ── open(O_WRONLY) then fcntl(F_GETFL) reports the access mode ─────────
 //
@@ -944,6 +928,43 @@ fn smoke_abi_fsx2_name_to_handle_at_efault_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_efault_neg);
 
+// ── name_to_handle_at: EFAULT without a place for the mount id ────────
+//
+// `do_sys_name_to_handle` writes the mount id with put_user and has no case for a
+// null pointer, so that is -EFAULT like every pointer that does not lead to memory,
+// and the handle is not written then. It comes before the -EOVERFLOW of a handle
+// that does not fit.
+
+fn smoke_abi_fsx2_name_to_handle_at_mount_id_efault_neg() -> TestResult {
+    with_memfs("/abi", "abi", &[("f", b"hi")], || {
+        let path = b"/abi/f\0";
+        for mount_id in [0, 0x0001_0000_0000_0000] {
+            for room in [2u32, 128] {
+                let mut handle = [0u8; 8 + 128];
+                handle[0..4].copy_from_slice(&room.to_ne_bytes());
+                let before = handle;
+                let args = a3(
+                    0,
+                    path.as_ptr() as u64,
+                    handle.as_mut_ptr() as u64,
+                    mount_id,
+                );
+                if call(Syscall::NameToHandleAt.raw(), args) != Some(EFAULT) {
+                    return Err("want -EFAULT when the mount id cannot be written");
+                }
+                if handle != before {
+                    return Err("name_to_handle_at wrote a handle after the mount id faulted");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx2_name_to_handle_at_mount_id_efault_neg
+);
+
 // ── open_by_handle_at: EINVAL on zero handle_bytes (right type) ───────
 //
 // htype is one that name_to_handle_at gives, but handle_bytes == 0 → -EINVAL. The
@@ -956,7 +977,13 @@ fn smoke_abi_fsx2_open_by_handle_at_einval_neg() -> TestResult {
         let path = b"/abi/f\0";
         let mut hbuf = [0u8; 64];
         hbuf[0..4].copy_from_slice(&56u32.to_ne_bytes());
-        let nargs = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
+        let mut mount_id = 0i32;
+        let nargs = a3(
+            0,
+            path.as_ptr() as u64,
+            hbuf.as_mut_ptr() as u64,
+            &mut mount_id as *mut i32 as u64,
+        );
         if call(Syscall::NameToHandleAt.raw(), nargs) != Some(0) {
             return Err("name_to_handle_at setup failed");
         }
