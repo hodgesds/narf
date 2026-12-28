@@ -496,22 +496,23 @@ pub mod mgmt_status {
 }
 
 /// mgmt status for an HCI error code (Linux `mgmt_status_table`,
-/// for the codes a pairing can end with; anything else is FAILED).
+/// for the codes a connect or a pairing can end with; anything else is
+/// FAILED).
 pub fn mgmt_status_for(hci_status: u8) -> u8 {
     use mgmt_status::*;
     match hci_status {
         0x00 => SUCCESS,
         0x01 => 0x01, // UNKNOWN_COMMAND
         0x02 => NOT_CONNECTED,
-        0x04 => CONNECT_FAILED,
-        0x05 | 0x06 => AUTH_FAILED,
+        0x04 | 0x3e | 0x3f => CONNECT_FAILED,
+        0x05 | 0x06 | 0x3d => AUTH_FAILED,
         0x07 | 0x09 | 0x0d | 0x14 => NO_RESOURCES,
-        0x08 | 0x10 | 0x22 => TIMEOUT,
+        0x08 | 0x10 | 0x22 | 0x3c => TIMEOUT,
         0x0b => ALREADY_CONNECTED,
-        0x0c | 0x17 => BUSY,
-        0x0e | 0x0f | 0x18 => REJECTED,
+        0x0c | 0x17 | 0x38 | 0x3a => BUSY,
+        0x0e | 0x0f | 0x18 | 0x39 => REJECTED,
         0x11 | 0x1a | 0x29 | 0x37 => NOT_SUPPORTED,
-        0x12 => INVALID_PARAMS,
+        0x12 | 0x3b => INVALID_PARAMS,
         0x13 | 0x15 | 0x16 => DISCONNECTED,
         _ => FAILED,
     }
@@ -711,7 +712,8 @@ mod tests {
         if mgmt_status_for(0x05) != mgmt_status::AUTH_FAILED
             || mgmt_status_for(0x04) != mgmt_status::CONNECT_FAILED
             || mgmt_status_for(0x13) != mgmt_status::DISCONNECTED
-            || mgmt_status_for(0x3F) != mgmt_status::FAILED
+            || mgmt_status_for(0x3E) != mgmt_status::CONNECT_FAILED
+            || mgmt_status_for(0x1F) != mgmt_status::FAILED
         {
             return TestResult::Fail("mgmt_status_for does not match mgmt_status");
         }

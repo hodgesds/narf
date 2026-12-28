@@ -1667,6 +1667,16 @@ fn proc_net_namespace(
     Some(namespace)
 }
 
+/// Whether the caller has CAP_NET_ADMIN over its network namespace.
+fn proc_net_admin() -> bool {
+    let task = current_task_id();
+    #[cfg(feature = "container")]
+    if let Some(ns) = crate::namespaces::current_net_ns(task) {
+        return task_ns_capable(task, &ns.owner_user_ns(), CAP_NET_ADMIN);
+    }
+    task_capable(task, CAP_NET_ADMIN)
+}
+
 pub fn init_per_task_state() {
     bootstrap_init();
     narf_memory::address_space::install_demand_page_wait_hook(wait_for_demand_owner);
@@ -1712,6 +1722,7 @@ pub fn init_per_task_state() {
         crate::proc_ipc_limit_write,
     );
     narf_filesystem::procfs::net::install_namespace_resolver(proc_net_namespace);
+    narf_filesystem::procfs::net::install_net_admin(proc_net_admin);
     // securityfs `lsm` lists the modules `lsm_list_modules(2)` reports;
     // same reasoning as the UTS hooks above.
     crate::lsm::register_securityfs();

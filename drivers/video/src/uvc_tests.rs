@@ -884,6 +884,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
             pixel_fmt: PixelFmt::StreamBased,
             guid_format: Some(*b"STREAM-BASED-FIX"),
             default_frame_index: 0,
+            color: None,
             frames: alloc::vec![],
         },
         StreamFormat {
@@ -891,6 +892,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
             pixel_fmt: PixelFmt::StreamBased,
             guid_format: Some([0xAA; 16]),
             default_frame_index: 0,
+            color: None,
             frames: alloc::vec![],
         },
     ];
@@ -904,6 +906,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
         pixel_fmt: PixelFmt::Yuyv,
         guid_format: None,
         default_frame_index: 1,
+        color: None,
         frames: alloc::vec![crate::uvc::FrameMode {
             frame_index: 1,
             width: 640,
@@ -1016,6 +1019,7 @@ fn smoke_uvc_format_negotiation_720p_30fps() -> TestResult {
         pixel_fmt: PixelFmt::Mjpeg,
         guid_format: None,
         default_frame_index: 1,
+        color: None,
         frames: vec![
             FrameMode {
                 frame_index: 1,
@@ -1178,6 +1182,74 @@ fn smoke_uvc_nv12_frame_size() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/uvc", smoke_uvc_nv12_frame_size);
+
+// ── Smoke 14b: the formats that a GUID names (`uvc_fmts`) ───────────
+
+fn smoke_uvc_formats_by_guid() -> TestResult {
+    use crate::uvc::PixelFmt;
+    use crate::v4l2_ioctl::PixFormat;
+
+    // (GUID, V4L2 name, bytes per line and per frame of 640x480)
+    for (guid, name, line, bytes) in [
+        (
+            b"YUY2\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71",
+            b"YUYV",
+            1280,
+            614_400,
+        ),
+        (
+            b"UYVY\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71",
+            b"UYVY",
+            1280,
+            614_400,
+        ),
+        (
+            b"I420\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71",
+            b"YU12",
+            640,
+            460_800,
+        ),
+        (
+            b"Y800\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71",
+            b"GREY",
+            640,
+            307_200,
+        ),
+        // `KSDATAFORMAT_SUBTYPE_L8_IR`.
+        (
+            b"2\0\0\0\x02\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71",
+            b"GREY",
+            640,
+            307_200,
+        ),
+        (
+            b"H265\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71",
+            b"HEVC",
+            0,
+            614_400,
+        ),
+    ] {
+        let fourcc = u32::from_le_bytes(*name);
+        if PixelFmt::from_guid(guid).v4l2_fourcc() != Some(fourcc) {
+            return TestResult::Fail("a GUID should have the name that V4L2 gives it");
+        }
+        let format = PixFormat {
+            width: 640,
+            height: 480,
+            fourcc,
+        };
+        if format.bytesperline() != line || format.sizeimage() != bytes {
+            return TestResult::Fail("the format has another number of bytes");
+        }
+    }
+    for guid in [b"NOPE\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71", &[0; 16]] {
+        if PixelFmt::from_guid(guid) != PixelFmt::Unknown {
+            return TestResult::Fail("an unknown GUID should have no format");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_formats_by_guid);
 
 // ── Smoke 15: MJPEG validity check ──────────────────────────────────
 

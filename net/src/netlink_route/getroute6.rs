@@ -12,7 +12,7 @@ use super::{
     Node6, EINVAL, ENETUNREACH, ENODEV, NLMSG_HDRLEN, RTA_DST, RTA_IIF, RTA_OIF, RTA_SRC,
     RTN_LOCAL,
 };
-use crate::ipv6::addrs::{pick_source_in, scope_of, AddrScope};
+use crate::ipv6::addrs::{scope_of, source_for, AddrScope};
 use crate::ipv6::route::{taken_in, Flow6};
 use crate::route::no_route_errno;
 
@@ -134,7 +134,7 @@ pub(super) fn answer(
     // `ip6_route_get_saddr`.
     let prefsrc = match (iif, kind) {
         (0, RTN_LOCAL) => Some(dst),
-        (0, _) => pick_source_in(net_ns_id, &taken.own.iface, &dst),
+        (0, _) => source_for(net_ns_id, &taken.own.iface, &dst),
         _ => None,
     };
     let packets = Packets {
