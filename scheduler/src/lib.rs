@@ -793,15 +793,16 @@ impl Drop for NprocGuard {
 /// necessarily transient on SMP: a slot can be moving between queues or be
 /// locally owned by an executor. This registry is installed at user-task
 /// spawn, updated by exec, and removed only with the final slot drop.
-type LiveUserAddressSpaces = TcbVec<(TaskId, Arc<AddressSpace>)>;
+type LiveUserAddressSpaces = tcb::ArenaMap<TaskId, Arc<AddressSpace>>;
 static LIVE_USER_ADDRESS_SPACES: SharedRegistryLock<LiveUserAddressSpaces> =
-    SharedRegistryLock::new(TcbVec::new());
+    SharedRegistryLock::new(LiveUserAddressSpaces::new());
 
 fn register_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace>) {
     narf_memory::as_origin::note_owner(address_space, id.raw());
-    let mut live = LIVE_USER_ADDRESS_SPACES.lock();
-    debug_assert!(live.iter().all(|(existing, _)| *existing != id));
-    live.push((id, address_space.clone()));
+    let before = LIVE_USER_ADDRESS_SPACES
+        .lock()
+        .insert(id, address_space.clone());
+    debug_assert!(before.is_none());
 }
 
 /// Test-only: the synthetic user task `id` runs in `space`, until [`exit_mm`].
@@ -813,21 +814,16 @@ pub fn __test_register_user_address_space(id: TaskId, space: &Arc<AddressSpace>)
 
 fn replace_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace>) {
     narf_memory::as_origin::note_owner(address_space, id.raw());
-    if let Some((_, existing)) = LIVE_USER_ADDRESS_SPACES
+    let before = LIVE_USER_ADDRESS_SPACES
         .lock()
-        .iter_mut()
-        .find(|(existing, _)| *existing == id)
-    {
-        *existing = address_space.clone();
-    }
+        .get_mut(&id)
+        .map(|existing| core::mem::replace(existing, address_space.clone()));
+    // Dropped without the lock.
+    drop(before);
 }
 
 fn live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
-    LIVE_USER_ADDRESS_SPACES
-        .lock()
-        .iter()
-        .find(|(existing, _)| *existing == id)
-        .map(|(_, address_space)| address_space.clone())
+    LIVE_USER_ADDRESS_SPACES.lock().get(&id).cloned()
 }
 
 /// Remove `id`'s registry entry, returning the address space it named. The
@@ -835,9 +831,7 @@ fn live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
 /// moved by exec in step with `scheduler_attach_user_task`, so whoever takes
 /// it out owns the matching detach.
 fn take_live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
-    let mut live = LIVE_USER_ADDRESS_SPACES.lock();
-    let at = live.iter().position(|(existing, _)| *existing == id)?;
-    Some(live.swap_remove(at).1)
+    LIVE_USER_ADDRESS_SPACES.lock().remove(&id)
 }
 
 /// Linux `mmput`: drop one user of `space`; the last one tears it down.
@@ -3816,10 +3810,7 @@ fn active_balance_from_tick(cpu: usize) {
         let Some(entries) = TASK_AFFINITY[task_affinity_shard(id)].try_lock() else {
             return;
         };
-        entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.affinity.allowed.mask())
+        entries.get(&id).map(|entry| entry.affinity.allowed.mask())
     };
     let online = narf_lib::smp::online_bitmap();
     let span_ms = ((topology.balance_span(cpu) & online).count() as u64).max(1);
@@ -6295,9 +6286,10 @@ fn effective_affinity(
     }
 }
 
-const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<TcbVec<TaskAffinityEntry>> =
-    IrqSafeSpinLock::new(TcbVec::new());
-static TASK_AFFINITY: [IrqSafeSpinLock<TcbVec<TaskAffinityEntry>>; narf_lib::percpu::MAX_CPUS] =
+type TaskAffinities = tcb::ArenaMap<TaskId, TaskAffinityEntry>;
+const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<TaskAffinities> =
+    IrqSafeSpinLock::new(TaskAffinities::new());
+static TASK_AFFINITY: [IrqSafeSpinLock<TaskAffinities>; narf_lib::percpu::MAX_CPUS] =
     [NEW_TASK_AFFINITY_SHARD; narf_lib::percpu::MAX_CPUS];
 static TASK_AFFINITY_GENERATION: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(1) }; narf_lib::percpu::MAX_CPUS];
@@ -6355,8 +6347,7 @@ fn register_placed_task(
     // that landed before spawn publication) carries state newer than
     // the spawn spec: keep its cpuset mask, and keep its user mask
     // when it came from an explicit request rather than the spec.
-    let pending = entries.iter().find(|entry| entry.id == id).copied();
-    entries.retain(|entry| entry.id != id);
+    let pending = entries.get(&id).copied();
     let (user_mask, cpuset_mask, inherit_request) = match pending {
         Some(pending) if !pending.registered => (
             if pending.inherit_request {
@@ -6370,7 +6361,7 @@ fn register_placed_task(
         _ => (affinity.allowed, CpuSet::ALL, inherit_request),
     };
     let affinity = effective_affinity(user_mask, cpuset_mask, affinity.preferred);
-    entries.push(TaskAffinityEntry {
+    let entry = TaskAffinityEntry {
         id,
         placement,
         user_mask,
@@ -6379,7 +6370,8 @@ fn register_placed_task(
         realtime_pinned,
         inherit_request,
         registered: true,
-    });
+    };
+    entries.insert(id, entry);
     let generation = TASK_AFFINITY_GENERATION[shard]
         .fetch_add(1, Ordering::Release)
         .wrapping_add(1);
@@ -6388,7 +6380,7 @@ fn register_placed_task(
 
 fn unregister_task_affinity(id: TaskId) {
     let shard = task_affinity_shard(id);
-    TASK_AFFINITY[shard].lock().retain(|entry| entry.id != id);
+    TASK_AFFINITY[shard].lock().remove(&id);
     TASK_AFFINITY_GENERATION[shard].fetch_add(1, Ordering::Release);
 }
 
@@ -6637,8 +6629,7 @@ fn note_idle_state(cpu: usize, plan: Option<&narf_power_core::executor::IdlePlan
 pub fn task_affinity(id: TaskId) -> Option<CpuSet> {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
-        .iter()
-        .find(|entry| entry.id == id)
+        .get(&id)
         .map(|entry| entry.affinity.allowed)
 }
 
@@ -6652,8 +6643,8 @@ pub fn task_affinity(id: TaskId) -> Option<CpuSet> {
 pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet> {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
-        .iter()
-        .find(|entry| entry.id == id && entry.inherit_request)
+        .get(&id)
+        .filter(|entry| entry.inherit_request)
         .map(|entry| entry.user_mask)
 }
 
@@ -6665,8 +6656,8 @@ pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet> {
 pub fn task_affinity_is_bound(id: TaskId) -> bool {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
-        .iter()
-        .any(|entry| entry.id == id && entry.placement.fixed)
+        .get(&id)
+        .is_some_and(|entry| entry.placement.fixed)
 }
 
 /// Move the kernel tasks that may run anywhere to the housekeeping CPUs after
@@ -6691,7 +6682,7 @@ fn move_to_housekeeping(spread: bool, due: impl Fn(&TaskAffinityEntry, CpuSet) -
                 let mut entries = tasks.lock();
                 let allowed = isolation::housekeeping_cpus();
                 entries
-                    .iter_mut()
+                    .values_mut()
                     .find(|entry| due(entry, allowed))
                     .map(|entry| {
                         // Nobody asked for the CPU of a held task.
@@ -6754,9 +6745,7 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
     let (affinity, affinity_generation) = {
         let shard = task_affinity_shard(id);
         let mut entries = TASK_AFFINITY[shard].lock();
-        let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
-            return Err(SetAffinityError::TaskNotFound);
-        };
+        let entry = entries.get_mut(&id).ok_or(SetAffinityError::TaskNotFound)?;
         if entry.realtime_pinned && entry.user_mask != user_mask {
             return Err(SetAffinityError::RealtimePinned);
         }
@@ -6799,22 +6788,16 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
     let (affinity, affinity_generation) = {
         let shard = task_affinity_shard(id);
         let mut entries = TASK_AFFINITY[shard].lock();
-        if !entries.iter().any(|entry| entry.id == id) {
-            entries.push(TaskAffinityEntry {
-                id,
-                placement: Placement::USER,
-                user_mask: CpuSet::ALL,
-                cpuset_mask: CpuSet::ALL,
-                affinity: Affinity::any(),
-                realtime_pinned: false,
-                inherit_request: false,
-                registered: false,
-            });
-        }
-        let entry = entries
-            .iter_mut()
-            .find(|entry| entry.id == id)
-            .expect("cpuset entry just ensured");
+        let entry = entries.get_or_insert_with(id, || TaskAffinityEntry {
+            id,
+            placement: Placement::USER,
+            user_mask: CpuSet::ALL,
+            cpuset_mask: CpuSet::ALL,
+            affinity: Affinity::any(),
+            realtime_pinned: false,
+            inherit_request: false,
+            registered: false,
+        });
         if entry.cpuset_mask == mask {
             return true;
         }
@@ -6846,18 +6829,17 @@ pub fn clear_task_cpuset_mask(id: TaskId) -> bool {
     let (affinity, affinity_generation) = {
         let shard = task_affinity_shard(id);
         let mut entries = TASK_AFFINITY[shard].lock();
-        let Some(pos) = entries.iter().position(|entry| entry.id == id) else {
+        let Some(entry) = entries.get_mut(&id) else {
             return false;
         };
-        if !entries[pos].registered && !entries[pos].inherit_request {
+        if !entry.registered && !entry.inherit_request {
             // A pending entry that only ever carried the cpuset mask:
             // nothing to restore, drop it so it cannot leak into a
             // later registration under a recycled id.
-            entries.remove(pos);
+            entries.remove(&id);
             TASK_AFFINITY_GENERATION[shard].fetch_add(1, Ordering::Release);
             return true;
         }
-        let entry = &mut entries[pos];
         let affinity = effective_affinity(entry.user_mask, CpuSet::ALL, entry.affinity.preferred);
         if entry.realtime_pinned && entry.affinity != affinity {
             return false;
@@ -6965,8 +6947,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
 fn registered_affinity(id: TaskId) -> Option<Affinity> {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
-        .iter()
-        .find(|entry| entry.id == id)
+        .get(&id)
         .map(|entry| entry.affinity)
 }
 
@@ -9377,7 +9358,7 @@ pub fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
     let mut out: alloc::vec::Vec<Arc<AddressSpace>> = narf_lib::sync::snapshot_pre_reserved(
         || LIVE_USER_ADDRESS_SPACES.lock(),
         |live| live.len(),
-        |live, out| out.extend(live.iter().map(|(_, address_space)| address_space.clone())),
+        |live, out| out.extend(live.values().cloned()),
     );
     for q in READY.iter() {
         let g = lock_ready_with_room(q, &mut out);
