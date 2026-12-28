@@ -13654,9 +13654,10 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
 /// Which tasks a steal/pull may take. `Any` is the idle thief's search. It
 /// leaves a deadline task to a victim that is bigger for it than the thief.
 /// `ForCache` is `migrate_llc_task`: only tasks whose process prefers the
-/// last-level cache of the thief. `RealtimePull` is a busy-but-weaker CPU pulling only an RT task that
-/// would preempt its current task (Linux `pull_rt_task`): taking a fair
-/// task there would just move queueing from one busy CPU to another.
+/// last-level cache of the thief. `RealtimePull` is a busy-but-weaker CPU
+/// pulling only an RT task that would preempt its current task (Linux
+/// `pull_rt_task`): taking a fair task there would just move queueing from one
+/// busy CPU to another.
 #[derive(Copy, Clone)]
 enum StealMode {
     Any { victim: usize, thief: usize },
