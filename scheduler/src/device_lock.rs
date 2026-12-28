@@ -30,8 +30,10 @@
 
 use core::cell::UnsafeCell;
 use core::fmt;
+use core::future::Future;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
+use core::task::{Context, Poll, Waker};
 
 use narf_lib::mutex::{Mutex, MutexGuard};
 
@@ -62,16 +64,22 @@ impl KeepCpu {
     }
 }
 
+/// Whether other tasks may run in the middle of what the caller does. Not if it
+/// has something that keeps the CPU: [`KeepCpu`], a spin lock, an RCU read
+/// section, or an interrupt it serves.
+pub(crate) fn may_run_others() -> bool {
+    preempt_count() == 0
+        && !narf_lib::context::in_irq()
+        && narf_rcu::reader_nesting() == 0
+        && narf_lib::sync::irq_safe_locks_held().unwrap_or(0) == 0
+}
+
 /// Let other tasks run on this CPU. False if there are none to give way to,
 /// or the caller has something that keeps the CPU: [`KeepCpu`], a spin lock,
 /// an RCU read section, or an interrupt it serves.
 #[track_caller]
 pub fn give_way() -> bool {
-    preempt_count() == 0
-        && !narf_lib::context::in_irq()
-        && narf_rcu::reader_nesting() == 0
-        && narf_lib::sync::irq_safe_locks_held().unwrap_or(0) == 0
-        && crate::cooperative_yield()
+    may_run_others() && crate::cooperative_yield()
 }
 
 /// One step of a wait for a lock whose holder is on another CPU, or is a task
@@ -245,10 +253,12 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for DeviceGuard<'_, T> {
 /// away. A Linux `struct mutex` taken with `mutex_lock`.
 ///
 /// Whoever waits for it gives its CPU away too, since the holder may be a task
-/// of the same one, and no task is polled on top of the holder
-/// ([`NestedBlock`]). So it is not for a caller that keeps the CPU, nor for an
-/// interrupt handler. Unlike with a [`DeviceLock`], a holder that takes it
-/// again is not found out: it waits for ever.
+/// of the same one. A task with a stack of its own is switched out. A plain
+/// kernel task, which is polled on the executor's stack, polls the holder
+/// itself. No task is polled on top of the holder ([`NestedBlock`]), on whatever
+/// CPU it goes on after it slept. So the lock is not for a caller that keeps the
+/// CPU, nor for an interrupt handler. Unlike with a [`DeviceLock`], a holder that
+/// takes it again is not found out: it waits for ever.
 pub struct SleepingLock<T: ?Sized>(Mutex<T>);
 
 impl<T> SleepingLock<T> {
@@ -267,7 +277,18 @@ impl<T: ?Sized> SleepingLock<T> {
 
     /// Take the lock, waiting for its holder.
     pub fn lock(&self) -> SleepingGuard<'_, T> {
-        Self::guard(crate::block_on_any(self.0.lock()))
+        if let Some(guard) = self.try_lock() {
+            return guard;
+        }
+        let mut turn = core::pin::pin!(self.0.lock());
+        // Polled again after each step, so nothing has to wake it.
+        let mut ctx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(data) = turn.as_mut().poll(&mut ctx) {
+                return Self::guard(data);
+            }
+            Self::wait_step();
+        }
     }
 
     /// Take the lock if it is free.
@@ -277,17 +298,25 @@ impl<T: ?Sized> SleepingLock<T> {
 
     /// Take the lock, waiting for its holder no longer than until `deadline`.
     pub fn lock_until(&self, deadline: narf_time::Deadline) -> Option<SleepingGuard<'_, T>> {
-        crate::block_on_any(async {
-            loop {
-                if let Some(guard) = self.try_lock() {
-                    return Some(guard);
-                }
-                if deadline.expired() {
-                    return None;
-                }
-                crate::yield_now().await;
+        loop {
+            // Looked at before the attempt, so that the last one is after it.
+            let late = deadline.expired();
+            let guard = self.try_lock();
+            if guard.is_some() || late {
+                return guard;
             }
-        })
+            Self::wait_step();
+        }
+    }
+
+    /// The holder may be on another CPU, or a task of this one that cannot go on
+    /// before this caller lets it.
+    fn wait_step() {
+        if !give_way() && !crate::poll_lock_holders() {
+            crate::bridge_pump();
+            narf_lib::sync::service_masked_spin();
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -444,6 +473,74 @@ mod tests {
     kernel_test_in!(
         "scheduler/device_lock",
         smoke_sleeping_lock_holder_may_sleep
+    );
+
+    /// A holder that sleeps is switched out, and a plain kernel task of the same
+    /// CPU that waits for the lock without giving its poll back lets it go on.
+    /// The holder is once a kernel task and once a user program's, which no
+    /// other wait polls. On one CPU the waiter waited for ever.
+    fn smoke_sleeping_lock_waiter_lets_the_holder_go_on() -> TestResult {
+        static LOCK: SleepingLock<u32> = SleepingLock::new(0);
+        static HELD: AtomicU32 = AtomicU32::new(0);
+        static WANTED: AtomicU32 = AtomicU32::new(0);
+        static GOT: AtomicU32 = AtomicU32::new(0);
+        /// Has the lock over a few switches, the last after somebody wants it.
+        async fn holder() {
+            let mut guard = LOCK.lock();
+            HELD.store(1, Ordering::Release);
+            let deadline = narf_time::Deadline::after_ms(2_000);
+            while WANTED.load(Ordering::Acquire) == 0 && !deadline.expired() {
+                give_way();
+            }
+            for _ in 0..3 {
+                give_way();
+            }
+            *guard += 1;
+        }
+        async fn waiter() {
+            while HELD.load(Ordering::Acquire) == 0 {
+                crate::yield_now().await;
+            }
+            WANTED.store(1, Ordering::Release);
+            let guard = LOCK.lock_until(narf_time::Deadline::after_ms(2_000));
+            GOT.store(guard.map_or(u32::MAX, |value| *value), Ordering::Release);
+        }
+        for user in [false, true] {
+            HELD.store(0, Ordering::Release);
+            WANTED.store(0, Ordering::Release);
+            GOT.store(0, Ordering::Release);
+            *LOCK.lock() = 0;
+            crate::__reset_queues_for_test();
+            if user {
+                // SAFETY: paging is live in the kernel-test environment.
+                let Ok(space) = (unsafe { narf_memory::AddressSpace::new_for_user() }) else {
+                    return TestResult::Fail("no address space for the holder");
+                };
+                crate::spawn_user(
+                    crate::alloc_task_id(),
+                    holder(),
+                    crate::TaskSpec::unthrottled(),
+                    alloc::sync::Arc::new(space),
+                );
+            } else {
+                crate::spawn_stackful(holder());
+            }
+            crate::spawn(waiter());
+            crate::run_until_empty();
+            match (GOT.load(Ordering::Acquire), user) {
+                (1, _) => {}
+                (_, false) => return TestResult::Fail("a kernel task that held it did not go on"),
+                (_, true) => return TestResult::Fail("a program that held it did not go on"),
+            }
+            if crate::sleep_pumps::nested_blocked() || LOCK.try_lock().is_none() {
+                return TestResult::Fail("the holder left something behind");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/device_lock",
+        smoke_sleeping_lock_waiter_lets_the_holder_go_on
     );
 
     /// `block_on_any` drives a future from inside a poll, where `block_on`

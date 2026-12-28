@@ -716,6 +716,34 @@ fn preempt_enabled() -> bool {
     preempt_count() == 0
 }
 
+/// The [`NestedBlock`](crate::sleep_pumps::NestedBlock) count of the task that
+/// has the stack this runs on, or `None` on the executor's own. The count goes
+/// where the task goes: every switch, a direct transfer included, changes the
+/// current task of the CPU, and with it which count its waits look at.
+///
+/// Call it with interrupts masked, or the caller may leave the CPU whose
+/// current task is read. The count stays valid for as long as the task's stack
+/// has a frame on it.
+pub(crate) fn current_nested_blocks() -> Option<core::ptr::NonNull<AtomicU32>> {
+    let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+    if task.is_null() {
+        return None;
+    }
+    // SAFETY: CURRENT names the running task, and its in-flight poll keeps it
+    // alive.
+    Some(core::ptr::NonNull::from(unsafe { &(*task).nested_blocks }))
+}
+
+/// Whether the task of `cell` has a stack of its own, is not running, and holds
+/// a lock with a [`NestedBlock`](crate::sleep_pumps::NestedBlock): what it took
+/// on that stack others may wait for. The caller owns the task's slot.
+pub(crate) fn off_cpu_lock_holder(cell: &crate::WakeCell) -> bool {
+    let task = cell.stackful.load(Ordering::Acquire);
+    // SAFETY: the caller's slot owns the task, and the cell's pointer to it is
+    // cleared before that lets it go.
+    !task.is_null() && unsafe { &*task }.nested_blocks.load(Ordering::Acquire) != 0
+}
+
 /// Whether the timer may switch the caller out in the kernel: a task with a
 /// stack of its own runs here, and it did not opt out as every user task does
 /// for its system calls (`no_preempt`). Without such a task there is nothing for
@@ -3314,6 +3342,10 @@ pub struct KernelTask {
     /// The CPU a kernel task last ran on, `u32::MAX` before it first did. A user
     /// task has it in `user_scheduling`.
     last_cpu: AtomicU32,
+    /// Live [`NestedBlock`](crate::sleep_pumps::NestedBlock)s taken on this
+    /// stack. Here and not on the CPU: a holder that sleeps can go on elsewhere,
+    /// and its waits there are the ones that must poll no task.
+    nested_blocks: AtomicU32,
     /// The future being driven. Pinned in a Box so its address is
     /// stable across poll calls.
     future: crate::tcb::ArenaFuture,
@@ -3652,6 +3684,7 @@ impl KernelTask {
             user_scheduling: None,
             slice_irq_start: AtomicU64::new(0),
             last_cpu: AtomicU32::new(u32::MAX),
+            nested_blocks: AtomicU32::new(0),
             future: crate::tcb::ArenaFuture::new(future),
             stack,
             // Default: free the stack to the buddy on drop. Set true only on
@@ -13251,6 +13284,62 @@ pub mod tests {
         "scheduler/stackful",
         smoke_preempt_disable_nests_and_unwinds
     );
+
+    /// A `NestedBlock` belongs to the task that took it, not to the CPU it was
+    /// on: it holds wherever that task goes on, and does not hold for the next
+    /// task of the CPU it left.
+    fn smoke_nested_block_goes_with_its_task() -> TestResult {
+        use crate::sleep_pumps::{block_nested, nested_blocked};
+        let slot = &CURRENT_STACKFUL_TASK.inner[this_cpu()];
+        let saved = slot.load(Ordering::Acquire);
+        let holder = KernelTask::new(core::future::pending());
+        let other = KernelTask::new(core::future::pending());
+        let holder_ptr = &*holder as *const KernelTask as *mut KernelTask;
+        let other_ptr = &*other as *const KernelTask as *mut KernelTask;
+        slot.store(core::ptr::null_mut(), Ordering::Release);
+        let clean = !nested_blocked();
+
+        slot.store(holder_ptr, Ordering::Release);
+        let block = block_nested();
+        let held = nested_blocked();
+        // The holder sleeps. Another task runs, and then the executor.
+        slot.store(other_ptr, Ordering::Release);
+        let other_blocked = nested_blocked();
+        slot.store(core::ptr::null_mut(), Ordering::Release);
+        let executor_blocked = nested_blocked();
+        // It goes on, as it would on any CPU: the count is not looked up by one.
+        slot.store(holder_ptr, Ordering::Release);
+        let still_held = nested_blocked();
+        drop(block);
+        let released = !nested_blocked() && holder.nested_blocks.load(Ordering::Acquire) == 0;
+        // The executor's own count, which stays with its CPU, holds for a task
+        // that is polled on top of it.
+        slot.store(core::ptr::null_mut(), Ordering::Release);
+        let block = block_nested();
+        slot.store(other_ptr, Ordering::Release);
+        let below = nested_blocked();
+        slot.store(core::ptr::null_mut(), Ordering::Release);
+        drop(block);
+        slot.store(saved, Ordering::Release);
+
+        if !clean {
+            return TestResult::Fail("a NestedBlock was already live on this CPU");
+        }
+        if !held || !still_held {
+            return TestResult::Fail("the holder's waits may poll tasks");
+        }
+        if other_blocked || executor_blocked {
+            return TestResult::Fail("the block stayed on the CPU the holder left");
+        }
+        if !released {
+            return TestResult::Fail("the release did not reach the holder's count");
+        }
+        if !below {
+            return TestResult::Fail("a block of the executor does not hold on top of it");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/stackful", smoke_nested_block_goes_with_its_task);
 
     /// A held plain spinlock pins its holder: preemption is off for
     /// the guard's whole life, so the per-CPU held-lock count the
