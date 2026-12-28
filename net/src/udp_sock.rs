@@ -262,6 +262,8 @@ pub struct UdpIcmpError {
     /// As much of the datagram's payload as the error quotes, which
     /// `recvmsg(MSG_ERRQUEUE)` returns.
     pub payload: Vec<u8>,
+    /// How the error arrived.
+    pub rx: crate::icmp_err::ErrorRx<[u8; 4]>,
 }
 
 type UdpIcmpHook = fn(&UdpIcmpError);
@@ -536,7 +538,11 @@ fn link_failure(net_ns_id: u64, packet: &[u8]) {
     let mut icmp = alloc::vec![DEST_UNREACH, HOST_UNREACH, 0, 0, 0, 0, 0, 0];
     icmp.extend_from_slice(quoted);
     let this_host = [quoted[12], quoted[13], quoted[14], quoted[15]];
-    crate::icmp_sock::deliver_error_in(net_ns_id, 0, this_host, DEST_UNREACH, HOST_UNREACH, &icmp);
+    // Through `lo`, with the precedence of an error (`IPTOS_PREC_INTERNETCONTROL`).
+    let ttl = narf_lib::sysctl::ipv4::ip_default_ttl();
+    let rx = crate::icmp_err::ErrorRx::now(this_host, 1, ttl, quoted[1] & 0x1e | 0xc0);
+    let error = (DEST_UNREACH, HOST_UNREACH);
+    crate::icmp_sock::deliver_error_rx(net_ns_id, this_host, error, &icmp, rx);
 }
 
 /// Bind a new UDP socket to `local`. If `local.port == 0`, a

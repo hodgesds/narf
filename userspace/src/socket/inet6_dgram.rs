@@ -1019,7 +1019,15 @@ impl SocketFile {
             return match sent {
                 Ok(n) => SocketOpResult::Ok(n as u64),
                 Err(narf_net::ipv6_stack::Udp6SendError::MessageTooLong) => {
-                    SocketOpResult::Err(SockError::MsgSize)
+                    SocketOpResult::Err(match gso_size {
+                        0 => self.ip6_too_long(
+                            (dest.0, dest.1),
+                            bound_ifindex,
+                            &ipc.headers,
+                            &options,
+                        ),
+                        _ => SockError::MsgSize,
+                    })
                 }
                 Err(narf_net::ipv6_stack::Udp6SendError::GsoInvalid) => {
                     SocketOpResult::Err(SockError::InvalidArg)
@@ -1045,6 +1053,14 @@ impl SocketFile {
             // `ipv6_rthdr_rcv`: this host is no mobile node with a home address,
             // and it does not send on what came through `lo`.
             return SocketOpResult::Ok(buf.len() as u64);
+        }
+        // `__ip6_append_data` for the MTU of `lo`.
+        let whole = options.ipv6_dontfrag || matches!(options.ipv6_mtu_discover, 2..=4);
+        let lo_mtu = dev_mtu_v6(self.net_ns_id(), super::sockopt::LOOPBACK_IFINDEX);
+        let length = 48 + ipc.headers.len() + buf.len();
+        if gso_size == 0 && whole && length > lo_mtu as usize {
+            let to = (dest.0, dest.1);
+            return SocketOpResult::Err(self.ip6_too_long(to, 0, &ipc.headers, &options));
         }
         // A local destination routes through lo: `udp_v6_send_skb` checks a
         // GSO send against lo's MTU before the looped skb is delivered.
@@ -1268,7 +1284,10 @@ impl SocketFile {
         ) {
             Ok(n) => SocketOpResult::Ok(n as u64),
             Err(narf_net::ipv6_stack::Udp6SendError::MessageTooLong) => {
-                SocketOpResult::Err(SockError::MsgSize)
+                SocketOpResult::Err(match gso_size {
+                    0 => self.ip6_too_long((dest.0, dest.1), egress, &ipc.headers, &options),
+                    _ => SockError::MsgSize,
+                })
             }
             Err(narf_net::ipv6_stack::Udp6SendError::GsoInvalid) => {
                 SocketOpResult::Err(SockError::InvalidArg)
@@ -1293,6 +1312,9 @@ impl SocketFile {
         // `ipv6_recv_error`.
         if flags & MSG_ERRQUEUE != 0 {
             return self.inet_recv_error(buf);
+        }
+        if let Some(told) = self.recv_rxpmtu() {
+            return told;
         }
         self.udp_record_flow();
         if let Some(e) = self.take_pending_error() {
@@ -1406,9 +1428,13 @@ pub(super) fn deliver_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
     let Some(sock) = found else {
         return;
     };
-    let (recverr, pmtudisc) = {
+    let (recverr, extensions, pmtudisc) = {
         let options = sock.options.lock();
-        (options.ipv6_recverr, options.ipv6_mtu_discover)
+        (
+            options.ipv6_recverr,
+            options.ext.ipv6_recverr_rfc4884,
+            options.ipv6_mtu_discover,
+        )
     };
     let mut hard = e.fatal;
     if e.icmp_type == PACKET_TOO_BIG {
@@ -1425,19 +1451,23 @@ pub(super) fn deliver_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
     if recverr {
         sock.push_err_entry(super::ErrQueueEntry::Ext6(super::ExtSockError6 {
             errno: e.errno as u32,
+            origin: super::SO_EE_ORIGIN_ICMP6,
             icmp_type: e.icmp_type,
             icmp_code: e.icmp_code,
             info: e.info,
-            ifindex: e.ifindex,
             offender_ip: e.offender_ip,
             name_ip: e.peer_ip,
             name_port: e.peer_port,
             payload: e.payload.clone(),
+            data: if extensions {
+                e.rx.rfc4884(&e.payload)
+            } else {
+                [0; 4]
+            },
+            rx: e.rx,
         }));
     }
-    sock.set_pending_error(SockError::Stack(e.errno));
-    sock.dgram_readiness.notify(narf_filesystem::POLL_ERR);
-    narf_net::readiness::notify(0);
+    sock.report_error(e.errno);
 }
 
 #[allow(clippy::too_many_arguments)]

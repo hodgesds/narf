@@ -49,6 +49,7 @@ use crate::pkt_ipv6::{
     NEXT_HEADER_ROUTING, NEXT_HEADER_TCP, NEXT_HEADER_UDP,
 };
 
+use crate::icmp_err::ErrorRx;
 use crate::ipv6::tx_headers::{flowinfo, TxHeaders};
 
 /// Result of walking the next-header chain.
@@ -858,7 +859,7 @@ pub(crate) fn neighbor_failed(net_ns_id: u64, iface_name: &str, neighbor: [u8; 1
         match packet {
             Pending6::Udp(packet) => notify_udp6_error(
                 net_ns_id,
-                ifindex,
+                ErrorRx::now(packet.source, ifindex, 64, 0),
                 packet.source,
                 [
                     ICMPV6_DESTINATION_UNREACHABLE,
@@ -3041,13 +3042,15 @@ fn handle_icmp6(
                     }
                 }
             }
-            notify_quoted_udp6(net_ns_id, ifindex, src_ip, body);
+            let rx = ErrorRx::now(dst_ip, ifindex, hop_limit, class_of(ctx.invoking));
+            notify_quoted6(net_ns_id, src_ip, body, rx);
             deliver_raw();
             true
         }
         ICMPV6_PACKET_TOO_BIG => {
             update_path_mtu(net_ns_id, iface, ifindex, hop_limit, body);
-            notify_quoted_udp6(net_ns_id, ifindex, src_ip, body);
+            let rx = ErrorRx::now(dst_ip, ifindex, hop_limit, class_of(ctx.invoking));
+            notify_quoted6(net_ns_id, src_ip, body, rx);
             deliver_raw();
             true
         }
@@ -3246,6 +3249,8 @@ pub struct Udp6IcmpError {
     /// As much of the datagram's payload as the error quotes, which
     /// `recvmsg(MSG_ERRQUEUE)` returns.
     pub payload: Vec<u8>,
+    /// How the error arrived.
+    pub rx: ErrorRx<[u8; 16]>,
 }
 
 /// `icmpv6_err_convert`: the errno of an ICMPv6 error, and whether a connected
@@ -3285,7 +3290,7 @@ pub fn __take_udp6_error_hook_for_test() -> Option<Udp6ErrorHook> {
 /// first address of `flow` to the second, of the error `[type, code]`.
 fn notify_udp6_error(
     net_ns_id: u64,
-    ifindex: u32,
+    rx: ErrorRx<[u8; 16]>,
     offender_ip: [u8; 16],
     [icmp_type, icmp_code]: [u8; 2],
     info: u32,
@@ -3299,7 +3304,7 @@ fn notify_udp6_error(
     let (errno, fatal) = icmpv6_err_convert(icmp_type, icmp_code);
     hook(&Udp6IcmpError {
         net_ns_id,
-        ifindex,
+        ifindex: rx.ifindex,
         offender_ip,
         local_ip: flow.0,
         local_port: u16::from_be_bytes([ports[0], ports[1]]),
@@ -3311,13 +3316,22 @@ fn notify_udp6_error(
         errno,
         fatal,
         payload: udp.get(8..).unwrap_or_default().to_vec(),
+        rx,
     });
 }
 
-/// `icmpv6_notify`: if the packet that the ICMPv6 error `body` from
-/// `offender_ip` quotes is a UDP datagram, tell the socket that sent it.
+/// The traffic class of the IPv6 packet `packet`.
+fn class_of(packet: &[u8]) -> u8 {
+    match packet {
+        [first, second, ..] => first << 4 | second >> 4,
+        _ => 0,
+    }
+}
+
+/// `icmpv6_notify`: tell the socket that sent the packet which the ICMPv6 error `body`
+/// from `offender_ip` quotes, if that is a UDP datagram, and the raw and ping sockets.
 #[inline(never)]
-fn notify_quoted_udp6(net_ns_id: u64, ifindex: u32, offender_ip: [u8; 16], body: &[u8]) {
+fn notify_quoted6(net_ns_id: u64, offender_ip: [u8; 16], body: &[u8], mut rx: ErrorRx<[u8; 16]>) {
     let Some(quoted) = body.get(8..) else {
         return;
     };
@@ -3333,21 +3347,47 @@ fn notify_quoted_udp6(net_ns_id: u64, ifindex: u32, offender_ip: [u8; 16], body:
         // Only a first fragment has the ports.
         return;
     }
-    let udp = skip_extension_headers(sent.next_header, payload)
-        .filter(|l4| l4.proto == NEXT_HEADER_UDP)
-        .and_then(|l4| payload.get(l4.offset..));
-    let Some(udp) = udp else {
+    let Some(l4) = skip_extension_headers(sent.next_header, payload) else {
         return;
     };
-    notify_udp6_error(
-        net_ns_id,
-        ifindex,
-        offender_ip,
-        [body[0], body[1]],
-        u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
-        (sent.src_ip, sent.dst_ip),
-        udp,
-    );
+    let Some(data) = payload.get(l4.offset..) else {
+        return;
+    };
+    let info = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+    if matches!(
+        body[0],
+        ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_TIME_EXCEEDED
+    ) {
+        rx.original_len = u16::from(body[4]) * 8;
+    }
+    if l4.proto == NEXT_HEADER_UDP {
+        let headers = (IPV6_HDR_LEN + l4.offset + 8) as u16;
+        notify_udp6_error(
+            net_ns_id,
+            ErrorRx { headers, ..rx },
+            offender_ip,
+            [body[0], body[1]],
+            info,
+            (sent.src_ip, sent.dst_ip),
+            data,
+        );
+    }
+    // "Checkin header including 8 bytes of inner protocol header."
+    if data.len() >= 8 {
+        crate::icmp_err::tell6(&crate::icmp_err::Quoted {
+            net_ns_id,
+            offender: offender_ip,
+            icmp_type: body[0],
+            icmp_code: body[1],
+            info,
+            packet: quoted,
+            transport: IPV6_HDR_LEN + l4.offset,
+            protocol: l4.proto,
+            local: sent.src_ip,
+            peer: sent.dst_ip,
+            rx,
+        });
+    }
 }
 
 // ── Path MTU (`ip6_rt_update_pmtu`) ─────────────────────────────────

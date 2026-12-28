@@ -64,6 +64,8 @@ mod optmem;
 mod pmtu;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
+mod raw_err;
+mod recv_ctl;
 mod rtnl_net;
 mod scm;
 mod send_ctl;
@@ -93,6 +95,7 @@ pub use pfkey::{AF_KEY, PF_KEY_V2};
 pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
 };
+pub(crate) use recv_ctl::push_ip6_cmsgs;
 pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
 pub(crate) use send_ctl::SendIpCmsg;
 pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
@@ -1244,6 +1247,10 @@ pub(crate) struct ExtSockError {
     /// What the ICMP error quotes of the datagram's payload; empty for a
     /// local error (`ip_local_error`).
     pub payload: Vec<u8>,
+    /// `ee_data`: where RFC 4884 extensions are in `payload`, for a socket that asked.
+    pub data: [u8; 4],
+    /// How the ICMP error arrived.
+    pub rx: narf_net::icmp_err::ErrorRx<[u8; 4]>,
 }
 
 impl ExtSockError {
@@ -1265,7 +1272,7 @@ impl ExtSockError {
         data.extend_from_slice(&self.errno.to_ne_bytes());
         data.extend_from_slice(&[self.origin, self.icmp_type, self.icmp_code, 0]);
         data.extend_from_slice(&self.info.to_ne_bytes());
-        data.extend_from_slice(&[0; 4]); // ee_data
+        data.extend_from_slice(&self.data);
         let offender = sockaddr_of_inet(family, self.offender_ip, 0);
         if self.origin == SO_EE_ORIGIN_ICMP {
             data.extend_from_slice(&offender.family.to_ne_bytes());
@@ -1286,17 +1293,20 @@ pub(crate) const SO_EE_ORIGIN_LOCAL: u8 = 1;
 /// `SO_EE_ORIGIN_ICMP` (`include/uapi/linux/errqueue.h`).
 pub(crate) const SO_EE_ORIGIN_ICMP: u8 = 2;
 
+/// `SO_EE_ORIGIN_ICMP6`.
+pub(crate) const SO_EE_ORIGIN_ICMP6: u8 = 3;
+
 /// [`ExtSockError`] of an AF_INET6 datagram socket: an ICMPv6 error
-/// (`ipv6_icmp_error`).
+/// (`ipv6_icmp_error`) or a local one (`ipv6_local_error`).
 #[derive(Clone, Debug)]
 pub(crate) struct ExtSockError6 {
     pub errno: u32,
+    /// [`SO_EE_ORIGIN_LOCAL`] or [`SO_EE_ORIGIN_ICMP6`].
+    pub origin: u8,
     pub icmp_type: u8,
     pub icmp_code: u8,
     /// `ee_info`: the ICMPv6 header's second word.
     pub info: u32,
-    /// The interface the error arrived on, the scope of a link-local address.
-    pub ifindex: u32,
     /// Who sent the error.
     pub offender_ip: [u8; 16],
     /// `msg_name`: where the errored datagram went.
@@ -1304,13 +1314,17 @@ pub(crate) struct ExtSockError6 {
     pub name_port: u16,
     /// What the error quotes of the datagram's payload.
     pub payload: Vec<u8>,
+    /// As [`ExtSockError::data`].
+    pub data: [u8; 4],
+    /// How the ICMPv6 error arrived. Its device is the scope of a link-local address.
+    pub rx: narf_net::icmp_err::ErrorRx<[u8; 16]>,
 }
 
 impl ExtSockError6 {
     /// `ipv6_iface_scope_id`.
     pub(crate) fn scope_of(&self, addr: &[u8; 16]) -> u32 {
         if addr[0] == 0xfe && addr[1] & 0xc0 == 0x80 {
-            self.ifindex
+            self.rx.ifindex
         } else {
             0
         }
@@ -1318,14 +1332,18 @@ impl ExtSockError6 {
 
     /// The `IPV6_RECVERR` control message: `struct sock_extended_err`, then the
     /// offender's `sockaddr_in6` (`ipv6_recv_error`).
+    /// A local error has none.
     pub(crate) fn cmsg(&self) -> (i32, i32, Vec<u8>) {
-        const SO_EE_ORIGIN_ICMP6: u8 = 3;
         const SOL_IPV6: i32 = 41;
         let mut data = Vec::with_capacity(44);
         data.extend_from_slice(&self.errno.to_ne_bytes());
-        data.extend_from_slice(&[SO_EE_ORIGIN_ICMP6, self.icmp_type, self.icmp_code, 0]);
+        data.extend_from_slice(&[self.origin, self.icmp_type, self.icmp_code, 0]);
         data.extend_from_slice(&self.info.to_ne_bytes());
-        data.extend_from_slice(&[0; 4]); // ee_data
+        data.extend_from_slice(&self.data);
+        if self.origin == SO_EE_ORIGIN_LOCAL {
+            data.resize(44, 0);
+            return (SOL_IPV6, IPV6_RECVERR as i32, data);
+        }
         data.extend_from_slice(&AF_INET6.to_ne_bytes());
         data.extend_from_slice(&[0; 6]); // sin6_port, sin6_flowinfo
         data.extend_from_slice(&self.offender_ip);
@@ -2503,7 +2521,7 @@ struct DgramPacket6 {
     inet4_rx: Option<Inet4RxInfo>,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct Inet6RecvAncillary {
     pub destination: [u8; 16],
     pub dport: u16,
@@ -2801,7 +2819,7 @@ impl SocketFile {
     /// IPPROTO_*, and so SO_PROTOCOL round-trips. Also seeds the
     /// state with InetRaw for AF_INET/SOCK_RAW.
     pub fn with_protocol(domain: u16, kind: u32, protocol: u32) -> Arc<Self> {
-        let net_ns_id = if proc_sockets::tracked(domain, kind) {
+        let net_ns_id = if proc_sockets::tracked(domain, kind, protocol) {
             proc_sockets::current_net_ns_id()
         } else {
             0
@@ -3136,7 +3154,7 @@ impl SocketFile {
             }
             alt::register_alt_socket(id, &socket);
         }
-        if proc_sockets::tracked(domain, kind) && !pending_accept {
+        if proc_sockets::tracked(domain, kind, protocol) && !pending_accept {
             proc_sockets::track(&socket);
         }
         if domain == AF_NETLINK {
@@ -3164,6 +3182,7 @@ impl SocketFile {
             // layer's error queues (IP_RECVERR / MSG_ERRQUEUE). Idempotent —
             // `install_udp_icmp_hook` just replaces the single sink slot.
             narf_net::udp_sock::install_udp_icmp_hook(Self::deliver_udp_icmp_error);
+            narf_net::icmp_err::install(raw_err::raw_or_ping4, raw_err::raw_or_ping6);
         }
         socket
     }
@@ -4437,6 +4456,8 @@ impl SocketFile {
             name_ip: daddr.to_be_bytes(),
             name_port: port,
             payload: Vec::new(),
+            data: [0; 4],
+            rx: Default::default(),
         });
         self.dgram_readiness.notify(narf_filesystem::POLL_ERR);
         narf_net::readiness::notify(0);
@@ -6795,16 +6816,10 @@ impl SocketFile {
     /// lock.
     fn readiness_bits_for_state(&self, state: &SocketState) -> u32 {
         if self.is_inet_icmp_echo() {
-            // `datagram_poll`: a non-empty error queue is EPOLLERR.
-            let err = if self.has_inet_err() {
-                narf_filesystem::POLL_ERR
-            } else {
-                0
-            };
             return self
                 .icmp_echo_socket()
                 .map_or(narf_filesystem::POLL_OUT, |echo| echo.poll_mask())
-                | err;
+                | self.poll_error();
         }
         match state {
             // A fresh UDP socket is already writable (`datagram_poll`,
@@ -7008,7 +7023,7 @@ impl SocketFile {
                 bits
             }
             SocketState::InetRaw { inbox, .. } => {
-                let mut bits = narf_filesystem::POLL_OUT;
+                let mut bits = narf_filesystem::POLL_OUT | self.poll_error();
                 if !inbox.is_empty() {
                     bits |= narf_filesystem::POLL_IN;
                 }
@@ -7019,7 +7034,7 @@ impl SocketFile {
                 icmp6_sock_id,
                 ..
             } => {
-                let mut bits = narf_filesystem::POLL_OUT;
+                let mut bits = narf_filesystem::POLL_OUT | self.poll_error();
                 let has_kernel = icmp6_sock_id
                     .map(narf_net::ipv6::icmp6_sock::has_msg)
                     .unwrap_or(false);
@@ -11449,6 +11464,10 @@ impl SocketFile {
                 if flags & MSG_ERRQUEUE != 0 {
                     return self.inet_recv_error(buf);
                 }
+                // `__skb_try_recv_datagram` looks at `sk_err` first.
+                if let Some(error) = self.take_pending_error() {
+                    return SocketOpResult::Err(error);
+                }
                 let peek = flags & MSG_PEEK != 0;
                 if let Some(echo) = self.icmp_echo_socket() {
                     if let Some((sequence, peer_ip, payload, rx)) =
@@ -11649,6 +11668,9 @@ impl SocketFile {
                 if flags & MSG_ERRQUEUE != 0 {
                     return self.inet_recv_error(buf);
                 }
+                if let Some(error) = self.take_pending_error() {
+                    return SocketOpResult::Err(error);
+                }
                 let mut state = self.state.lock();
                 let SocketState::InetRaw {
                     inbox, rx_bytes, ..
@@ -11806,6 +11828,10 @@ impl SocketFile {
                     Ok(ipc) => ipc,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                // `sock_alloc_send_pskb`.
+                if let Some(error) = self.take_pending_error() {
+                    return SocketOpResult::Err(error);
+                }
                 let mut options = self.options.lock().clone();
                 ipc.apply(&mut options);
                 let local_addr = ipc.source.unwrap_or(local_addr);
@@ -11955,6 +11981,16 @@ impl SocketFile {
             SocketOp::Recv { buf, flags } => {
                 if flags & MSG_OOB != 0 {
                     return SocketOpResult::Err(SockError::NotSupported);
+                }
+                // `ipv6_recv_error`, `ipv6_recv_rxpmtu`.
+                if flags & MSG_ERRQUEUE != 0 {
+                    return self.inet_recv_error(buf);
+                }
+                if let Some(told) = self.recv_rxpmtu() {
+                    return told;
+                }
+                if let Some(error) = self.take_pending_error() {
+                    return SocketOpResult::Err(error);
                 }
                 let mut state = self.state.lock();
                 if let SocketState::Inet6Raw {
@@ -15157,7 +15193,7 @@ impl Drop for SocketFile {
         // Reports for frames still in flight would reach a socket nobody
         // reads.
         narf_net::sock_tstamp::forget_socket(&self.tstamp);
-        if proc_sockets::tracked(self.domain, self.kind) {
+        if proc_sockets::tracked(self.domain, self.kind, self.protocol) {
             proc_sockets::forget(self);
         }
         let native = self.native_source.lock().retire();

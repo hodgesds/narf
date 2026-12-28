@@ -42,13 +42,17 @@ use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv4 as sysctl;
 
+use crate::icmp_err::ErrorRx;
 use crate::iface;
 use crate::pkt::{
     ip_checksum, set_ipv4_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4,
     ETH_HDR_LEN, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IPV4_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP,
     IP_PROTO_UDP,
 };
-use crate::pkt_icmp_extra::{ICMP_DEST_UNREACHABLE, ICMP_PARAMETER_PROBLEM, ICMP_TIME_EXCEEDED};
+use crate::pkt_icmp_extra::{
+    ICMP_DEST_UNREACHABLE, ICMP_PARAMETER_PROBLEM, ICMP_REDIRECT, ICMP_SOURCE_QUENCH,
+    ICMP_TIME_EXCEEDED,
+};
 use crate::tcp_stack::nf_tx_filter_in;
 use crate::udp_sock::{deliver_icmp_error_in, SockError};
 
@@ -129,6 +133,7 @@ struct EchoRxQueue {
 }
 
 const ICMP_FRAG_NEEDED: u8 = 4;
+const NR_ICMP_UNREACH: u8 = 15;
 /// The Echo header in front of the payload.
 const ICMP_ECHO_HDR_LEN: usize = 8;
 /// `sysctl_rmem_default`: `sk_rcvbuf` of a new socket.
@@ -828,16 +833,14 @@ pub fn on_icmp_rx_csum(
         }
         // `icmp_rcv` hands Parameter Problem to `icmp_unreach` as well, so
         // the originating socket sees EPROTO (`udp_err` / `tcp_v4_err`).
-        ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM => {
+        ICMP_DEST_UNREACHABLE
+        | ICMP_TIME_EXCEEDED
+        | ICMP_PARAMETER_PROBLEM
+        | ICMP_SOURCE_QUENCH
+        | ICMP_REDIRECT => {
             // Route the error back to the originating socket.
-            deliver_error_in(
-                net_ns_id,
-                meta.ifindex,
-                src_ip,
-                icmp_type,
-                icmp_code,
-                icmp_body,
-            );
+            let rx = ErrorRx::now(meta.dst, meta.ifindex, meta.ttl, meta.tos);
+            deliver_error_rx(net_ns_id, src_ip, (icmp_type, icmp_code), icmp_body, rx);
         }
         _ => {}
     }
@@ -1101,6 +1104,19 @@ pub fn deliver_error_in(
     icmp_code: u8,
     icmp_body: &[u8],
 ) {
+    let rx = ErrorRx::now([0; 4], dif, 0, 0);
+    deliver_error_rx(net_ns_id, from_ip, (icmp_type, icmp_code), icmp_body, rx);
+}
+
+/// [`deliver_error_in`] with how the error arrived.
+pub(crate) fn deliver_error_rx(
+    net_ns_id: u64,
+    from_ip: [u8; 4],
+    (icmp_type, icmp_code): (u8, u8),
+    icmp_body: &[u8],
+    mut rx: ErrorRx<[u8; 4]>,
+) {
+    let dif = rx.ifindex;
     // ICMP error body: [type code csum(2) rest(4) origIP+8bytes…]
     // The original IP header starts at offset 8.
     if icmp_body.len() < 8 + IPV4_HDR_LEN + 8 {
@@ -1137,8 +1153,15 @@ pub fn deliver_error_in(
     let orig_l4 = &orig_ip_body[ihl..];
     let orig_src_port = u16::from_be_bytes([orig_l4[0], orig_l4[1]]);
 
-    // `icmp_unreach`: `info` is the MTU of the link that a packet was too long for,
-    // or the pointer of a parameter problem.
+    // `icmp_unreach` tells nobody of a code that it does not know, nor that a packet was
+    // not put together in time (`ICMP_EXC_FRAGTIME`).
+    if (icmp_type == ICMP_DEST_UNREACHABLE && icmp_code > NR_ICMP_UNREACH)
+        || (icmp_type == ICMP_TIME_EXCEEDED && icmp_code == 1)
+    {
+        return;
+    }
+    // `info` is the MTU of the link that a packet was too long for, or the pointer of a
+    // parameter problem.
     let too_long = icmp_type == ICMP_DEST_UNREACHABLE && icmp_code == ICMP_FRAG_NEEDED;
     let info = if too_long {
         let reported = u16::from_be_bytes([icmp_body[6], icmp_body[7]]);
@@ -1148,9 +1171,34 @@ pub fn deliver_error_in(
         }
     } else if icmp_type == ICMP_PARAMETER_PROBLEM {
         u32::from(icmp_body[4])
+    } else if icmp_type == ICMP_REDIRECT {
+        u32::from_be_bytes([icmp_body[4], icmp_body[5], icmp_body[6], icmp_body[7]])
     } else {
         0
     };
+    if matches!(
+        icmp_type,
+        ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM
+    ) {
+        rx.original_len = u16::from(icmp_body[5]) * 4;
+    }
+    crate::icmp_err::tell4(&crate::icmp_err::Quoted {
+        net_ns_id,
+        offender: from_ip,
+        icmp_type,
+        icmp_code,
+        info,
+        packet: orig_ip_body,
+        transport: ihl,
+        protocol: orig_protocol,
+        local: orig_src_ip,
+        peer: orig_dst_ip,
+        rx,
+    });
+    if matches!(icmp_type, ICMP_SOURCE_QUENCH | ICMP_REDIRECT) {
+        // No news for UDP and TCP.
+        return;
+    }
 
     let err = SockError {
         icmp_type,
@@ -1183,6 +1231,10 @@ pub fn deliver_error_in(
                     info,
                     offender_ip: from_ip,
                     payload: orig_l4[8..].to_vec(),
+                    rx: ErrorRx {
+                        headers: ihl as u16 + 8,
+                        ..rx
+                    },
                 });
             }
         }

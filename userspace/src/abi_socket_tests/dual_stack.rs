@@ -17,6 +17,7 @@ use crate::abi_proc2_tests::read_proc_file;
 use crate::socket::SocketFile;
 use alloc::vec::Vec;
 
+mod error_queue;
 mod headers;
 mod listener;
 mod path_mtu;
@@ -1131,6 +1132,7 @@ fn port_unreachable(local_port: u16) {
         info: 0,
         offender_ip: PEER,
         payload: Vec::new(),
+        rx: Default::default(),
     });
 }
 

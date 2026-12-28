@@ -2,9 +2,12 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Live Unix, loopback TCP and raw IP sockets for Linux procfs sequence files.
+//! Live Unix, loopback TCP, raw IP and ping sockets for Linux procfs sequence files.
 
-use super::{SocketFile, SocketState, UnixAddr, AF_INET, AF_INET6, AF_UNIX, SOCK_RAW, SOCK_STREAM};
+use super::{
+    SocketFile, SocketState, UnixAddr, AF_INET, AF_INET6, AF_UNIX, IPPROTO_ICMP, IPPROTO_ICMPV6,
+    SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
+};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -17,9 +20,10 @@ type SocketKey = (u16, u32, u32, u64);
 static SOCKETS: IrqSafeSpinLock<BTreeMap<SocketKey, Weak<SocketFile>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
-pub(super) fn tracked(domain: u16, kind: u32) -> bool {
-    domain == AF_UNIX
-        || (matches!(domain, AF_INET | AF_INET6) && matches!(kind, SOCK_RAW | SOCK_STREAM))
+pub(super) fn tracked(domain: u16, kind: u32, protocol: u32) -> bool {
+    let inet = matches!(domain, AF_INET | AF_INET6);
+    let ping = kind == SOCK_DGRAM && matches!(protocol, IPPROTO_ICMP | IPPROTO_ICMPV6);
+    domain == AF_UNIX || inet && (ping || matches!(kind, SOCK_RAW | SOCK_STREAM))
 }
 
 pub(super) fn track(socket: &Arc<SocketFile>) {
@@ -60,7 +64,7 @@ pub(crate) fn current_net_ns_id() -> u64 {
     0
 }
 
-fn sockets_in(
+pub(super) fn sockets_in(
     domain: u16,
     namespace: u64,
     kind: Option<u32>,

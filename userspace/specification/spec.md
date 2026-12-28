@@ -5144,6 +5144,22 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   reaches only a socket with `IP_RECVERR` / `IPV6_RECVERR`
   (`__udp4_lib_err`, `__udp6_lib_err`), and reading an error from the error
   queue makes the next one there the pending one (`sock_dequeue_err_skb`).
+  With an ICMP error come the control messages that the socket asked for, about the
+  packet of the error (`SocketFile::recv_error_cmsgs`): timestamps, `IPV6_PKTINFO`,
+  `IPV6_HOPLIMIT`, `IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, or over IPv4 `IP_PKTINFO`,
+  `IP_TTL`, `IP_TOS` and `IP_ORIGDSTADDR`, and `IP_RECVERR` or `IPV6_RECVERR` last.
+  `IP_RECVERR_RFC4884` puts where the extensions of the error begin into `ee_data`. A
+  local error has none of them.
+- An IPv6 message that is too long for one packet leaves a local error with the length
+  that would do (`SocketFile::ip6_too_long`, `ipv6_local_error`), and with
+  `IPV6_DONTFRAG` and `IPV6_RECVPATHMTU` the next receive returns 0 and an
+  `IPV6_PATHMTU` message (`ipv6_recv_rxpmtu`).
+- Raw and ping sockets hear of ICMP errors about what they sent (`socket/raw_err.rs`:
+  `raw_err`, `ping_err`, `rawv6_err`): each with `IP_RECVERR` / `IPV6_RECVERR`, a
+  connected one without of the hard ones. The entry holds the ICMP message, for
+  `IP_HDRINCL` the whole packet; a ping socket is told of a source quench and a redirect
+  as `EREMOTEIO`. A pending error is reported by the next send or receive and by
+  `POLLERR`.
 - `shutdown` with an invalid `how` is `EINVAL`, and on an unconnected socket
   sets the bits but returns `ENOTCONN`. `listen`/`accept` are `EOPNOTSUPP`.
   `getsockname` on an unbound socket is `0.0.0.0:0`. Addresses are returned

@@ -90,6 +90,10 @@ impl SocketFile {
                 nodefrag: o.ext.ip_nodefrag,
             }
         };
+        // `sock_alloc_send_pskb`.
+        if let Some(error) = self.take_pending_error() {
+            return SocketOpResult::Err(error);
+        }
         match raw::send(
             protocol,
             self.net_ns_id(),

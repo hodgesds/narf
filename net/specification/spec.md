@@ -5310,6 +5310,11 @@ References (public-only, all IETF documents):
   `icmpv6_err_convert`: queued for `MSG_ERRQUEUE` under `IPV6_RECVERR`, with
   what it quotes of the datagram's payload, else reported to a connected socket
   if the error is a hard one.
+- `icmp_err::install` takes the hooks for raw and ping sockets, one for each version of
+  IP. They get every ICMP and ICMPv6 error of the namespace that quotes eight bytes
+  behind the IP headers (`icmp_err::Quoted`, `icmp_socket_deliver`, `icmpv6_notify`), but
+  no "fragment reassembly time exceeded" and no unreachable code above 15 over IPv4.
+  `icmp_err::ErrorRx` is how the error arrived; the errors for UDP sockets have it too.
 - `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
   namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
   namespace a message arrived in and deliver to that namespace's sockets

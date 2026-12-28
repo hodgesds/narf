@@ -154,7 +154,10 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
         .is_some_and(|(_, hard)| hard);
     // Without IP_RECVERR, `if (!harderr || sk->sk_state != TCP_ESTABLISHED)
     // goto out;`.
-    let recverr = sock.options.lock().ext.ip_recverr;
+    let (recverr, extensions) = {
+        let options = sock.options.lock();
+        (options.ext.ip_recverr, options.ext.ip_recverr_rfc4884)
+    };
     if !(recverr || hard && sock.udp_connected()) {
         return;
     }
@@ -172,11 +175,15 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
             name_ip: e.peer_ip,
             name_port: e.peer_port,
             payload: e.payload.clone(),
+            data: if extensions {
+                e.rx.rfc4884(&e.payload)
+            } else {
+                [0; 4]
+            },
+            rx: e.rx,
         });
     }
-    sock.set_pending_error(crate::socket::SockError::Stack(e.errno as i32));
-    sock.dgram_readiness.notify(narf_filesystem::POLL_ERR);
-    narf_net::readiness::notify(0);
+    sock.report_error(e.errno as i32);
 }
 
 /// The addresses of a datagram that a socket sends over IPv4.

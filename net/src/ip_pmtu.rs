@@ -214,14 +214,15 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     TABLE.lock().retain(|(ns, _), _| *ns != net_ns_id);
 }
 
-/// `ip6_mtu` of the route that packets of `flow` to `destination` take, out of the device
-/// `oif` unless that is 0. `None` where there is no way.
-pub fn dst_mtu6(
+/// The device MTU of the route that packets of `flow` to `destination` take, out of the
+/// device `oif` unless that is 0, and `ip6_mtu` of it: the MTU of the way. `None` where
+/// there is no way.
+pub fn mtus6(
     net_ns_id: u64,
     destination: &[u8; 16],
     oif: u32,
     flow: &crate::ipv6::route::Flow6<'_>,
-) -> Option<u32> {
+) -> Option<(u32, u32)> {
     /// `IP6_MAX_MTU`: a header and the most that its length field says.
     const MOST: u32 = 0xFFFF + crate::pkt_ipv6::IPV6_HDR_LEN as u32;
     use crate::ipv6::route::NextHop;
@@ -249,6 +250,6 @@ pub fn dst_mtu6(
         None => return None,
     };
     let known = crate::ipv6_stack::path_mtu_to(net_ns_id, destination);
-    let mtu = known.map_or(device, |(mtu, _)| mtu.min(device));
-    Some(mtu.min(MOST))
+    let way = known.map_or(device, |(mtu, _)| mtu.min(device));
+    Some((device, way.min(MOST)))
 }

@@ -310,6 +310,8 @@ pub struct SockOptExt {
     pub ipv6_recvtclass: bool,
     pub ipv6_flowinfo: bool,
     pub ipv6_recvpathmtu: bool,
+    /// `np->rxpmtu`.
+    pub ipv6_rxpmtu: Option<super::pmtu::Ip6MtuInfo>,
     pub ipv6_recvorigdstaddr: bool,
     pub ipv6_recvfragsize: bool,
     pub ipv6_flowinfo_send: bool,
@@ -421,6 +423,7 @@ impl Default for SockOptExt {
             ipv6_recvtclass: false,
             ipv6_flowinfo: false,
             ipv6_recvpathmtu: false,
+            ipv6_rxpmtu: None,
             ipv6_recvorigdstaddr: false,
             ipv6_recvfragsize: false,
             ipv6_flowinfo_send: false,
