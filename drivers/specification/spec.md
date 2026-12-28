@@ -366,6 +366,11 @@ mode and clock under the controller's `registry::BusLock`, so devices share
 a bus; `/dev/spidev<B>.0` takes the same lock and is `EBUSY` while a driver
 has that chip select. The lock is a spin lock that turns preemption off
 and leaves interrupts alone: never take it from an interrupt handler.
+The Intel LPSS controller waits up to 500 ms for a message in progress when the
+system goes to sleep, then turns the port off and answers `SpiError::Suspended`
+(`pxa2xx_spi_suspend`). The late suspend keeps its private registers and turns
+its ACPI device off, and the early resume undoes both (`acpi_lpss_suspend`,
+`acpi_lpss_resume`).
 
 SPI NOR (`jedec,spi-nor` and Linux's `spi_nor_dev_ids`) and SPI NAND
 (`spi-nand`) bind this way (`narf_drivers_storage_mtd::spi_drivers`), as
@@ -531,7 +536,9 @@ registration, and the register cache across suspend.
   (`acpi_subsys_suspend_late`). A PCI function goes through
   `pci_pm::register_pci_driver_pm`. An Intel LPSS controller also keeps its
   private registers and is in reset meanwhile. A transfer in the sleep fails with
-  `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log. LINUX-GAP:
+  `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log. The i801
+  gives the firmware its `SMBHSTCFG` and `SMBHSTCNT` back in its suspend and
+  takes the host over again in its resume (`i801_pm_ops`). LINUX-GAP:
   they have no runtime power management.
 - The PSP uses the bus of an `AMDI0019` too (`amdpsp`,
   `i2c-designware-amdpsp.c`). A transfer gets it from the PSP and keeps it for

@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::mutex::{Mutex as AsyncMutex, MutexGuard};
-use narf_power::acpi_device_pm::{acpi_target_system_state, AcpiDevice, AcpiPm, ACPI_STATE_D0};
+use narf_power::acpi_device_pm::{acpi_dev_resume, acpi_dev_suspend};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
 use narf_scheduler::responsive_spin_until;
 use narf_time::Deadline;
@@ -70,9 +70,22 @@ impl AdapterSleep {
         Err(I2cError::Suspended)
     }
 
-    fn mark(&self, suspended: bool) {
+    pub(crate) fn mark(&self, suspended: bool) {
         self.suspended.store(suspended, Ordering::Release);
     }
+}
+
+/// The bus, once the transfer in progress is over.
+pub(crate) fn hold_bus(mutex: &AsyncMutex<()>) -> Option<MutexGuard<'_, ()>> {
+    let mut bus = None;
+    responsive_spin_until(
+        || {
+            bus = mutex.try_lock();
+            bus.is_some()
+        },
+        Deadline::after_ms(TRANSFER_MS),
+    );
+    bus
 }
 
 /// A driver of a DesignWare controller, for [`DwPm`].
@@ -120,22 +133,9 @@ pub(crate) struct DwPm<C> {
 }
 
 impl<C: DwSleep> DwPm<C> {
-    /// The bus, once the transfer in progress is over.
-    fn hold_bus(&self) -> Option<MutexGuard<'_, ()>> {
-        let mut bus = None;
-        responsive_spin_until(
-            || {
-                bus = self.controller.bus().try_lock();
-                bus.is_some()
-            },
-            Deadline::after_ms(TRANSFER_MS),
-        );
-        bus
-    }
-
     /// `i2c_dw_suspend`.
     fn stop(&self) -> Result<(), DevicePmError> {
-        let _bus = self.hold_bus().ok_or(DevicePmError::Busy)?;
+        let _bus = hold_bus(self.controller.bus()).ok_or(DevicePmError::Busy)?;
         self.controller.sleep().mark(true);
         self.controller.stop();
         Ok(())
@@ -145,7 +145,7 @@ impl<C: DwSleep> DwPm<C> {
     /// suspended, so that transfers fail at once.
     fn start(&self) -> Result<(), DevicePmError> {
         // No transfer runs now, and none can start.
-        let _bus = self.hold_bus();
+        let _bus = hold_bus(self.controller.bus());
         self.controller
             .start()
             .map_err(|_| DevicePmError::DriverError)?;
@@ -153,29 +153,14 @@ impl<C: DwSleep> DwPm<C> {
         Ok(())
     }
 
-    /// The ACPI device, if it controls the power of the controller.
-    fn power(&self) -> Option<(Arc<AcpiPm>, Arc<AcpiDevice>)> {
-        let path = self.acpi.as_deref()?;
-        let pm = AcpiPm::firmware();
-        let device = pm.device(path).filter(|d| d.power_manageable())?;
-        Some((pm, device))
-    }
-
-    /// `acpi_dev_suspend`: the deepest state that the sleep allows.
     fn power_down(&self) -> i32 {
-        let Some((pm, device)) = self.power() else {
-            return 0;
-        };
-        match pm.acpi_dev_pm_get_state(&device, false, acpi_target_system_state()) {
-            Ok((_, deepest)) => pm.acpi_device_set_power(&device, deepest),
-            Err(error) => error,
-        }
+        self.acpi.as_deref().map_or(0, acpi_dev_suspend)
     }
 
-    /// `acpi_dev_resume`. A failure shows in [`DwSleep::start`].
+    /// A failure shows in [`DwSleep::start`].
     fn power_up(&self) {
-        if let Some((pm, device)) = self.power() {
-            let _ = pm.acpi_device_set_power(&device, ACPI_STATE_D0);
+        if let Some(path) = &self.acpi {
+            let _ = acpi_dev_resume(path);
         }
     }
 }

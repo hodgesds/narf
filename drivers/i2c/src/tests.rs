@@ -436,6 +436,62 @@ kernel_test_in!(
     smoke_i801_smbus_rejects_transfer_when_disabled
 );
 
+/// `i801_suspend` gives the firmware its configuration back and refuses
+/// transfers; `i801_resume` sets SMBus timing and turns the host on again.
+fn smoke_i801_sleep_restores_the_host_configuration() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_power::device_pm::DevicePmOps;
+
+    // Plain memory: a transfer ends at once, with the status bits that it
+    // meant to clear.
+    let mut registers = [0u8; 32];
+    registers[2] = 0x43;
+    let window = registers.as_mut_ptr();
+    let mmio = narf_bus::MmioRegion {
+        phys: narf_memory::PhysAddr::new(0),
+        virt: window as u64,
+        len: 32,
+        kind: narf_bus::BarKind::Mmio32 {
+            prefetchable: false,
+        },
+    };
+    // SAFETY: a byte of `registers`, which outlives every use of the window.
+    let count = || unsafe { window.add(2).read_volatile() };
+    let config = Arc::new(AtomicU32::new(0));
+    let written = config.clone();
+    let smbus = Arc::new(crate::i801::__new_for_test("smoke-i801".to_string(), mmio));
+    let pm = crate::i801::I801Pm::new(
+        smbus.clone(),
+        0x16,
+        alloc::boxed::Box::new(move |value| written.store(value.into(), Ordering::SeqCst)),
+    );
+    let store =
+        || narf_scheduler::block_on_spin(smbus.transfer(0x50, &mut [I2cOp::Write(&[1, 2])])).err();
+    if config.load(Ordering::SeqCst) != 0x13 {
+        return TestResult::Fail("the host was not set up");
+    }
+    if store() != Some(I2cError::BadHardware) || count() != 0x48 {
+        return TestResult::Fail("a transfer did not reach the host");
+    }
+    if pm.suspend().is_err() || config.load(Ordering::SeqCst) != 0x16 || count() != 0x41 {
+        return TestResult::Fail("the firmware did not get its settings back");
+    }
+    if store() != Some(I2cError::Suspended) || count() != 0x41 {
+        return TestResult::Fail("a transfer went to a suspended host");
+    }
+    if pm.resume().is_err() || config.load(Ordering::SeqCst) != 0x13 {
+        return TestResult::Fail("the host did not come back");
+    }
+    if store() != Some(I2cError::BadHardware) || count() != 0x48 {
+        return TestResult::Fail("a transfer after the sleep did not reach the host");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers-i2c",
+    smoke_i801_sleep_restores_the_host_configuration
+);
+
 // ── Behavioural DW model fixtures (#1029) ────────────────────────
 //
 // Everything below drives the PRODUCTION transfer state machines

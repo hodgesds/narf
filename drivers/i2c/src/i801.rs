@@ -16,7 +16,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch};
 use narf_capabilities::{Cap, Write};
 use narf_lib::mutex::Mutex as AsyncMutex;
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
+use crate::dw_pm::{hold_bus, AdapterSleep};
 use crate::{I2cBus, I2cError, I2cOp};
 
 pub const I801_VENDOR: u16 = 0x8086;
@@ -111,6 +113,13 @@ const SMBHSTSTS_INTR: u8 = 1 << 1;
 const SMBHSTSTS_HOST_BUSY: u8 = 1 << 0;
 
 const SMBHSTCNT_START: u8 = 1 << 6;
+const SMBHSTCNT_KILL: u8 = 1 << 1;
+
+/// The host configuration byte, in PCI configuration space.
+const SMBHSTCFG: u16 = 0x40;
+const SMBHSTCFG_HST_EN: u8 = 1 << 0;
+const SMBHSTCFG_I2C_EN: u8 = 1 << 2;
+
 /// SMBHSTCNT size field for Quick (Linux `I801_QUICK`).
 const I801_QUICK: u8 = 0x00;
 const I801_BYTE: u8 = 0x04;
@@ -154,6 +163,7 @@ pub struct I801Smbus {
     companion: Option<String>,
     mmio: MmioRegion,
     bus: AsyncMutex<()>,
+    sleep: AdapterSleep,
     pub(crate) enabled: AtomicBool,
 }
 
@@ -166,6 +176,7 @@ impl I801Smbus {
             companion: None,
             mmio,
             bus: AsyncMutex::new(()),
+            sleep: AdapterSleep::new(),
             enabled: AtomicBool::new(true),
         }
     }
@@ -257,6 +268,7 @@ impl I2cBus for I801Smbus {
             return Err(I2cError::BadHardware);
         }
         let _bus_guard = self.bus.lock().await;
+        self.sleep.check(&self.name)?;
         self.wait_ready().await?;
         // SAFETY: MMIO access is valid
         unsafe {
@@ -282,6 +294,7 @@ impl I2cBus for I801Smbus {
             return Err(I2cError::BadHardware);
         }
         let _bus_guard = self.bus.lock().await;
+        self.sleep.check(&self.name)?;
 
         self.wait_ready().await?;
 
@@ -409,6 +422,61 @@ impl I2cBus for I801Smbus {
     }
 }
 
+/// `i801_pm_ops`: the host controller in a system sleep. The driver enables no
+/// Host Notify, so there is none to disable.
+pub(crate) struct I801Pm {
+    smbus: Arc<I801Smbus>,
+    /// Writes `SMBHSTCFG`.
+    configure: Box<dyn Fn(u8) + Send + Sync>,
+    /// What the firmware had set up before the driver.
+    original_hstcfg: u8,
+    original_hstcnt: u8,
+}
+
+impl I801Pm {
+    /// Take the host over from the firmware, whose `SMBHSTCFG` is
+    /// `original_hstcfg`.
+    pub(crate) fn new(
+        smbus: Arc<I801Smbus>,
+        original_hstcfg: u8,
+        configure: Box<dyn Fn(u8) + Send + Sync>,
+    ) -> Self {
+        // SAFETY: MMIO access is valid
+        let original_hstcnt = unsafe { smbus.read8(SMBHSTCNT) } & !SMBHSTCNT_KILL;
+        let pm = Self {
+            smbus,
+            configure,
+            original_hstcfg,
+            original_hstcnt,
+        };
+        pm.setup_hstcfg();
+        pm
+    }
+
+    /// `i801_setup_hstcfg`: SMBus timing, and the host on.
+    fn setup_hstcfg(&self) {
+        (self.configure)((self.original_hstcfg & !SMBHSTCFG_I2C_EN) | SMBHSTCFG_HST_EN);
+    }
+}
+
+impl DevicePmOps for I801Pm {
+    /// `i801_suspend`: the firmware gets back what it had set up.
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        let _bus = hold_bus(&self.smbus.bus).ok_or(DevicePmError::Busy)?;
+        self.smbus.sleep.mark(true);
+        // SAFETY: MMIO access is valid
+        unsafe { self.smbus.write8(SMBHSTCNT, self.original_hstcnt) };
+        (self.configure)(self.original_hstcfg);
+        Ok(())
+    }
+    /// `i801_resume`.
+    fn resume(&self) -> Result<(), DevicePmError> {
+        self.setup_hstcfg();
+        self.smbus.sleep.mark(false);
+        Ok(())
+    }
+}
+
 /// `pci_name` and the root-bus `/sys/devices/` path of a PCI function.
 pub(crate) fn pci_names(addr: narf_bus::PcieAddr) -> (String, String) {
     let slot = format!(
@@ -452,8 +520,22 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         smbus.parent = Some(path);
     }
     let driver = Arc::new(smbus);
+    let original_hstcfg = narf_bus::pci::read_config8(&cap, &device, SMBHSTCFG)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let pm = I801Pm::new(
+        driver.clone(),
+        original_hstcfg,
+        Box::new(move |value| {
+            let _ = narf_bus::pci::write_config8(&cap, &device, SMBHSTCFG, value);
+        }),
+    );
 
     crate::registry::register_unique(driver);
+    narf_power::pci_pm::register_pci_driver_pm(
+        &name,
+        narf_power::pci_pm::PciDevPm::new(cap, device),
+        Arc::new(pm),
+    );
 
     let _ = core::fmt::write(
         &mut narf_console::Writer,

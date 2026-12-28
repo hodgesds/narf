@@ -379,6 +379,28 @@ pub fn acpi_target_system_state() -> u8 {
     TARGET_SLEEP_STATE.load(Ordering::Acquire)
 }
 
+/// `acpi_dev_suspend(dev, false)` for the platform device whose companion is
+/// `path`: put it into the deepest state that the sleep allows. 0, or a
+/// negative errno; 0 for a device whose power ACPI does not control.
+pub fn acpi_dev_suspend(path: &str) -> i32 {
+    let pm = AcpiPm::firmware();
+    let Some(device) = pm.device(path).filter(|d| d.power_manageable()) else {
+        return 0;
+    };
+    match pm.acpi_dev_pm_get_state(&device, false, acpi_target_system_state()) {
+        Ok((_, deepest)) => pm.acpi_device_set_power(&device, deepest),
+        Err(error) => error,
+    }
+}
+
+/// `acpi_dev_resume`: the counterpart of [`acpi_dev_suspend`].
+pub fn acpi_dev_resume(path: &str) -> i32 {
+    let pm = AcpiPm::firmware();
+    pm.device(path)
+        .filter(|d| d.power_manageable())
+        .map_or(0, |device| pm.acpi_device_set_power(&device, ACPI_STATE_D0))
+}
+
 /// `acpi_pm_start(acpi_state)` / `acpi_hibernation_begin`: the platform
 /// transition to `state` has begun.
 pub fn acpi_pm_start(state: u8) {

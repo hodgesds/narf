@@ -145,6 +145,9 @@ pub enum SpiError {
     /// Transfer buffer length exceeded the FIFO depth after chunking
     /// — caller must reduce transfer size or enable DMA mode.
     BufferTooLarge,
+    /// The system sleeps, and the controller with it. Linux returns
+    /// `-ESHUTDOWN`.
+    Suspended,
     /// Generic hardware-reported error. The inner `u32` carries a
     /// controller-specific status register value for diagnostics.
     HwError(u32),
@@ -329,6 +332,18 @@ pub mod registry {
     }
 
     impl BusLock {
+        /// The bus, unless somebody holds it.
+        pub fn try_lock(&self) -> Option<BusGuard<'_>> {
+            let on_cpu = narf_scheduler::preempt_disable();
+            self.0
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .ok()?;
+            Some(BusGuard {
+                lock: self,
+                _on_cpu: on_cpu,
+            })
+        }
+
         pub fn lock(&self) -> BusGuard<'_> {
             let on_cpu = narf_scheduler::preempt_disable();
             let mut spins: u32 = 0;

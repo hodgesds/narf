@@ -17,6 +17,7 @@ narf-bus          = { path = "../../bus" }
 narf-capabilities = { path = "../../capabilities" }
 narf-drivers      = { path = "../" }
 narf-memory       = { path = "../../memory" }
+narf-power        = { path = "../../power" }
 narf-arch         = { path = "../../arch" }
 narf-aml          = { path = "../../aml" }
 narf-acpi         = { path = "../../acpi" }
