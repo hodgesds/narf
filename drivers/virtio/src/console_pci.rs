@@ -28,6 +28,7 @@
 //! singleton for the driver-side console-mux to send through.
 
 extern crate alloc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -40,7 +41,7 @@ use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
     CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -560,6 +561,10 @@ impl VirtioConsolePci {
         let (Some(lock), Some(pool)) = (&self.ctrl_tx, &self.ctrl_pool) else {
             return Err(VirtioPciError::NoQueues);
         };
+        // An earlier request that timed out may still have the shared buffer.
+        if !settle_abandoned(lock) {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
         let msg = build_control(port, event, value);
         // Control tx staging at pool+0x800 (rx slots occupy low half).
         // SAFETY: live coherent DMA.
@@ -598,6 +603,9 @@ impl VirtioConsolePci {
             narf_time::Deadline::after_ms(1_000),
         );
         if q_err || !done {
+            if let Some(q) = lock.lock().as_mut() {
+                q.abandon(head, None);
+            }
             return Err(VirtioPciError::QueueTooSmall);
         }
         let mut g = lock.lock();
@@ -678,6 +686,8 @@ impl VirtioConsolePci {
         if data.len() > 4096 {
             return Err(VirtioPciError::QueueTooSmall);
         }
+        // Free what earlier timed-out writes left with the device.
+        settle_abandoned(&p.tx_queue);
         let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: page-sized DMA.
@@ -716,6 +726,10 @@ impl VirtioConsolePci {
             narf_time::Deadline::after_ms(1_000),
         );
         if q_err || !done {
+            let buf = Arc::new(buf);
+            if let Some(q) = p.tx_queue.lock().as_mut() {
+                q.abandon(head, Some(buf));
+            }
             return Err(VirtioPciError::QueueTooSmall);
         }
         let mut g = p.tx_queue.lock();
@@ -809,6 +823,8 @@ impl VirtioConsolePci {
             return Err(VirtioPciError::QueueTooSmall);
         }
 
+        // Free what earlier timed-out writes left with the device.
+        settle_abandoned(&self.tx_queue);
         // Stage payload in a fresh DMA page.
         let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
@@ -860,13 +876,16 @@ impl VirtioConsolePci {
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
+            let buf = Arc::new(buf);
+            if let Some(q) = self.tx_queue.lock().as_mut() {
+                q.abandon(head, Some(buf));
+            }
             return Err(VirtioPciError::QueueTooSmall);
         }
         let mut g = self.tx_queue.lock();
         if let Some(q) = g.as_mut() {
             q.free_chain(head as u32);
         }
-        let _ = buf;
         Ok(data.len())
     }
 

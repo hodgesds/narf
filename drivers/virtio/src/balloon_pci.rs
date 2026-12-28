@@ -27,7 +27,7 @@ use crate::pci::{
     bring_up, discover, driver_ok, enable_msix_queue, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout};
+use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout};
 
 pub const VIRTIO_BALLOON_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_BALLOON_PCI_DEVICE: u16 = 0x1045;
@@ -364,6 +364,10 @@ impl VirtioBalloonPci {
         let (Some(lock), Some(buf)) = (&self._stats_q, &self.stats_buf) else {
             return out;
         };
+        // An earlier poll that timed out may still have the buffer.
+        if !settle_abandoned(lock) {
+            return out;
+        }
         let descs = [VirtqDesc {
             addr: buf.dma_addr().raw(),
             len: 4096,
@@ -417,7 +421,11 @@ impl VirtioBalloonPci {
         }
         let mut g = lock.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head as u32);
+            if done {
+                q.free_chain(head as u32);
+            } else {
+                q.abandon(head, None);
+            }
         }
         out
     }
@@ -499,7 +507,11 @@ impl VirtioBalloonPci {
         );
         let mut g = lock.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head as u32);
+            if done {
+                q.free_chain(head as u32);
+            } else {
+                q.abandon(head, None);
+            }
         }
         if q_err {
             return Err(VirtioPciError::NoQueues);
@@ -570,6 +582,10 @@ impl VirtioBalloonPci {
             ),
             _ => return Err(VirtioPciError::NoQueues),
         };
+        // An earlier request that timed out may still have the shared buffer.
+        if !settle_abandoned(lock) {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
         let phys = buf.dma_addr().raw();
         // SAFETY: identity-mapped scratch DMA, single-flight per queue.
         unsafe {
@@ -621,7 +637,7 @@ impl VirtioBalloonPci {
         if !done {
             let mut g = lock.lock();
             if let Some(q) = g.as_mut() {
-                q.free_chain(head as u32);
+                q.abandon(head, None);
             }
             return Err(VirtioPciError::CompletionTimeout);
         }

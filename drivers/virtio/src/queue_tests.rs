@@ -15,11 +15,16 @@
 //! `head >= vring.num` and frees through its `desc_state[]` array
 //! for the same reason.
 
+use alloc::sync::Arc;
+
 use narf_io::{alloc_coherent, CoherentPool, DmaBuffer, DmaCoherence, DmaDevice};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
+use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+use crate::queue::{
+    settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+};
 use crate::rng_pci::EntropyQueue;
 
 const CAPACITY: u16 = 8;
@@ -428,4 +433,49 @@ fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
 kernel_test_in!(
     "drivers/virtio/rng-pci",
     smoke_virtio_rng_request_outlives_its_reader
+);
+
+/// A request that timed out is still the device's: its descriptors and its
+/// buffer may not be reused before the device returns the chain, and the late
+/// completion must not pass for another request's.
+fn smoke_virtqueue_keeps_an_abandoned_request_for_the_device() -> TestResult {
+    let (Some((buf, mut q)), Ok(data)) = (make_queue(), alloc_coherent(4096, DomainId::HOST))
+    else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let data = Arc::new(data);
+    let Some(late) = q.add_buffer(&[desc()]) else {
+        return TestResult::Fail("add_buffer failed");
+    };
+    q.abandon(late, Some(data.clone()));
+    if q.abandoned_returned() {
+        return TestResult::Fail("the device had not returned the chain");
+    }
+    let Some(next) = q.add_buffer(&[desc()]) else {
+        return TestResult::Fail("second add_buffer failed");
+    };
+    if next == late {
+        return TestResult::Fail("a descriptor of a live request was reused");
+    }
+    if !complete(&buf, 0, u32::from(late), 7) || !complete(&buf, 1, u32::from(next), 9) {
+        return TestResult::Fail("could not play the device");
+    }
+    if q.poll_used() != Some((u32::from(next), 9)) || q.poll_used().is_some() {
+        return TestResult::Fail("the late completion was reported");
+    }
+    if !q.free_chain(u32::from(next)) || q.free_chain(u32::from(late)) {
+        return TestResult::Fail("the late chain was not taken back once");
+    }
+    if Arc::strong_count(&data) != 2 {
+        return TestResult::Fail("the buffer was freed under the queue's lock");
+    }
+    let queue = IrqSafeSpinLock::new(Some(q));
+    if !settle_abandoned(&queue) || Arc::strong_count(&data) != 1 {
+        return TestResult::Fail("the returned buffer was not freed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/queue",
+    smoke_virtqueue_keeps_an_abandoned_request_for_the_device
 );

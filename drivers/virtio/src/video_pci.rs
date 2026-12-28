@@ -23,6 +23,7 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -275,6 +276,11 @@ impl VirtioVideoPci {
             self.ready.store(false, Ordering::Release);
             // SAFETY: live common-cfg mapping owned by this driver.
             unsafe { self.common.write8(CC_DEVICE_STATUS, 0) };
+            // The reset is not confirmed, so the scratch outlives it.
+            let scratch = Arc::new(scratch);
+            if let Some(q) = self.commandq.lock().as_mut() {
+                q.abandon(head, Some(scratch));
+            }
             return Err(VirtioPciError::CompletionTimeout);
         }
         let mut resp = alloc::vec![0u8; resp_len];

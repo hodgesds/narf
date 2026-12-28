@@ -2849,6 +2849,10 @@ impl VirtioNetPci {
         if payload.len() > MAX_CTRL_PAYLOAD {
             return Err(VirtioPciError::RequestTooLarge);
         }
+        // An earlier command that timed out may still have the page.
+        if !g.q.abandoned_returned() {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
         let ack_off = 16 + payload.len() as u64;
         let phys = g.buf.dma_addr().raw();
         // SAFETY: identity-mapped DMA buffer; the offsets stay
@@ -2901,6 +2905,7 @@ impl VirtioNetPci {
             narf_time::Deadline::after_ms(1_000),
         );
         if !done {
+            g.q.abandon(head, None);
             return Err(VirtioPciError::QueueTooSmall);
         }
         g.q.free_chain(head as u32);

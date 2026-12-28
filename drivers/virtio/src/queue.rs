@@ -7,8 +7,10 @@
 //! Spec: VirtIO 1.2 §3.2.1 "Split Virtqueues".
 //!   <https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html>
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_io::{DmaAddr, DmaBuffer};
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PAGE_SIZE;
 
 /// A single descriptor in the descriptor table.
@@ -202,6 +204,16 @@ enum DescState {
     Member,
 }
 
+/// A request whose submitter stopped waiting for it.
+#[derive(Debug)]
+struct Abandoned {
+    head: u16,
+    /// Memory that the chain names and nothing else keeps.
+    buffer: Option<Arc<DmaBuffer>>,
+    /// The device gave the chain back; only `buffer` is left to free.
+    returned: bool,
+}
+
 /// A Virtqueue instance managing a single split virtqueue.
 #[derive(Debug)]
 pub struct Virtqueue {
@@ -239,6 +251,8 @@ pub struct Virtqueue {
     /// does not need them). Pushed far ahead by `disable_used_cb`; cleared +
     /// re-armed by `enable_used_cb_and_pending` before the poller parks.
     cb_suppressed: bool,
+    /// See [`Virtqueue::abandon`].
+    abandoned: Vec<Abandoned>,
 }
 
 /// Linux `vring_need_event`: with EVENT_IDX, notify the device iff its
@@ -303,6 +317,7 @@ impl Virtqueue {
             event_idx: false,
             num_added: 0,
             cb_suppressed: false,
+            abandoned: Vec::with_capacity(layout.capacity as usize),
         }
     }
 
@@ -586,7 +601,58 @@ impl Virtqueue {
         (flags & 1) == 0
     }
 
+    /// The submitter of the chain at `head` stops waiting for it.
+    ///
+    /// A timeout takes nothing back from the device: until it returns the
+    /// chain it may still read the descriptors, and read or write the memory
+    /// they name. So the descriptors stay allocated and the queue holds on
+    /// to `buffer`; [`poll_used`](Self::poll_used) takes the chain back when
+    /// the device is done with it, and reports it to nobody.
+    pub fn abandon(&mut self, head: u16, buffer: Option<Arc<DmaBuffer>>) {
+        self.abandoned.push(Abandoned {
+            head,
+            buffer,
+            returned: false,
+        });
+    }
+
+    /// Whether the device is done with every abandoned request, after taking
+    /// back those it has returned. Requests that share one staging buffer
+    /// must ask before they write to it.
+    ///
+    /// For a queue with one request at a time: a completion that somebody
+    /// still waits for would be dropped here.
+    pub fn abandoned_returned(&mut self) -> bool {
+        while self.abandoned.iter().any(|a| !a.returned) {
+            if self.poll_used().is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The next completed chain, as `(head, bytes written)`.
     pub fn poll_used(&mut self) -> Option<(u32, u32)> {
+        loop {
+            let (id, len) = self.next_used()?;
+            let Some(at) = self
+                .abandoned
+                .iter()
+                .position(|a| !a.returned && u32::from(a.head) == id)
+            else {
+                return Some((id, len));
+            };
+            self.free_chain(id);
+            if self.abandoned[at].buffer.is_some() {
+                // Freed by `settle_abandoned`, outside the queue's lock.
+                self.abandoned[at].returned = true;
+            } else {
+                self.abandoned.swap_remove(at);
+            }
+        }
+    }
+
+    fn next_used(&mut self) -> Option<(u32, u32)> {
         // Used ring layout: flags(u16), idx(u16), ring[N](VirtqUsedElem), avail_event(u16)
         // SAFETY: used_base+1 is the u16 `idx` field of this queue's used ring
         // (DMA memory sized within one page by VirtqueueLayout::new), valid and
@@ -708,6 +774,27 @@ impl Virtqueue {
         // SAFETY: used_base+1 is the device-published `used.idx` (see poll_used).
         let used_idx = unsafe { core::ptr::read_volatile(self.used_base().add(1)) };
         used_idx != self.last_used_idx
+    }
+}
+
+/// [`Virtqueue::abandoned_returned`] for the queue behind `lock`, freeing the
+/// buffers that came back once the lock is dropped: a buffer behind an IOMMU
+/// is unmapped, which waits for the hardware.
+pub(crate) fn settle_abandoned(lock: &IrqSafeSpinLock<Option<Virtqueue>>) -> bool {
+    loop {
+        let (buffer, settled) = {
+            let mut queue = lock.lock();
+            let Some(queue) = queue.as_mut() else {
+                return true;
+            };
+            let settled = queue.abandoned_returned();
+            let at = queue.abandoned.iter().position(|a| a.returned);
+            let buffer = at.and_then(|at| queue.abandoned.swap_remove(at).buffer);
+            (buffer, settled)
+        };
+        if buffer.is_none() {
+            return settled;
+        }
     }
 }
 

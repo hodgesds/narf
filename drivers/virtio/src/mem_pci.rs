@@ -26,7 +26,9 @@ use crate::pci::{
     bring_up, discover, driver_ok, enable_msix_queue, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, CC_CONFIG_GENERATION, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+use crate::queue::{
+    settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+};
 use crate::req_gate::ReqGate;
 
 pub const VIRTIO_MEM_PCI_VENDOR: u16 = 0x1AF4;
@@ -272,6 +274,10 @@ impl VirtioMemPci {
     }
 
     fn request(&self, request_type: u16, addr: u64) -> Result<u16, VirtioMemError> {
+        // An earlier request that timed out may still have the shared buffer.
+        if !settle_abandoned(&self.queue) {
+            return Err(VirtioPciError::CompletionTimeout.into());
+        }
         let phys = self.request_dma.dma_addr().raw();
         let ptr = self.request_dma.as_mut_ptr();
         // Request at +0 (24 bytes), response at +64 (8 bytes).
@@ -339,7 +345,11 @@ impl VirtioMemPci {
         {
             let mut queue = self.queue.lock();
             if let Some(virtqueue) = queue.as_mut() {
-                virtqueue.free_chain(head as u32);
+                if done {
+                    virtqueue.free_chain(head as u32);
+                } else {
+                    virtqueue.abandon(head, None);
+                }
             }
         }
         if !done {

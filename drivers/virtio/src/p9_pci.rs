@@ -28,7 +28,7 @@ use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
     CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -215,6 +215,10 @@ impl VirtioP9Pci {
         if req.is_empty() || req.len() > 0x1000 || resp_max > 0x1000 {
             return Err(VirtioPciError::QueueTooSmall);
         }
+        // An earlier request that timed out may still have the shared buffer.
+        if !settle_abandoned(&self.requestq) {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
         let pool_phys = self.pool.dma_addr().raw();
         let req_phys = pool_phys;
         let resp_phys = pool_phys + 0x1000;
@@ -279,6 +283,9 @@ impl VirtioP9Pci {
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
+            if let Some(q) = self.requestq.lock().as_mut() {
+                q.abandon(head, None);
+            }
             return Err(VirtioPciError::QueueTooSmall);
         }
         let n = (used_len as usize).min(resp_max);

@@ -47,6 +47,11 @@ constructor accepts an address, so a ring cannot be written through its IOVA.
 Ring entries, indices and payload are ordered with `queue::virtio_{wmb,rmb,mb}`
 (`arch::barrier`), which are instructions on aarch64; the transports' notify
 write orders itself after every earlier store.
+A submitter that stops waiting calls `Virtqueue::abandon(head, buffer)`: the
+descriptors stay allocated and the queue keeps `buffer` until the device
+returns the chain, which `poll_used` then takes back without reporting it.
+`queue::settle_abandoned` frees what came back, outside the queue's lock, and
+says whether a staging buffer that requests share is free to be written.
 `snd_pci::play_buffer_pages(params, Arc<PageList>, offset, len)` maps retained
 PCM backing into the selected audio requester and holds the mapped view until
 completion or confirmed reset. It accepts one contiguous device segment; a

@@ -12,7 +12,9 @@
 //! No virtqueue traffic yet — that lands in a follow-up stage.
 
 extern crate alloc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicBool;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -25,7 +27,8 @@ use crate::pci::{
     VirtioRegion, CC_NUM_QUEUES, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
     CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::req_gate::ReqGate;
 
 /// `VIRTIO_VSOCK_F_STREAM` (bit 0): stream socket type support.
 /// Negotiated when offered (#4106); the negotiated state is
@@ -215,6 +218,9 @@ pub struct VirtioVsockPci {
     notify_off_multiplier: u32,
     rx_queue: IrqSafeSpinLock<Option<Virtqueue>>,
     tx_queue: IrqSafeSpinLock<Option<Virtqueue>>,
+    /// One packet on the transmit queue at a time: a sender takes every
+    /// completion it sees for its own.
+    tx_gate: AtomicBool,
     ev_queue: IrqSafeSpinLock<Option<Virtqueue>>,
     _rx_buf: DmaBuffer,
     _tx_buf: DmaBuffer,
@@ -297,12 +303,14 @@ impl VirtioVsockPci {
         tx_q.set_event_idx(event_idx);
         ev_q.set_event_idx(event_idx);
 
+        // RX pool: pre-post RX_PREPOST × RX_BUF_LEN bytes. Nothing may fail
+        // once the device is live: it would go on using freed rings.
+        let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+
         // SAFETY: caller-owned device.
         unsafe { driver_ok(&common) };
 
-        // RX pool: pre-post RX_PREPOST × RX_BUF_LEN bytes.
-        let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let rx_pool_phys = rx_pool.dma_addr().raw();
         // SAFETY: page-sized DMA buffer.
         unsafe {
@@ -350,6 +358,7 @@ impl VirtioVsockPci {
             notify_off_multiplier,
             rx_queue: rx_q_lock,
             tx_queue: IrqSafeSpinLock::new(Some(tx_q)),
+            tx_gate: AtomicBool::new(false),
             ev_queue: IrqSafeSpinLock::new(Some(ev_q)),
             _rx_buf: rx_buf,
             _tx_buf: tx_buf,
@@ -391,6 +400,9 @@ impl VirtioVsockPci {
             return Err(VirtioPciError::QueueTooSmall);
         }
         hdr.len = payload.len() as u32;
+        let _gate = ReqGate::acquire(&self.tx_gate);
+        // Free what earlier timed-out packets left with the device.
+        settle_abandoned(&self.tx_queue);
         // Stage the packet in a fresh DMA page.
         let buf = narf_io::dma_alloc_coherent(&self.dma, 8192, DomainId::DRIVER_0)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
@@ -448,32 +460,48 @@ impl VirtioVsockPci {
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
-            return Err(VirtioPciError::QueueTooSmall);
+            // The device may still read the packet.
+            let buf = Arc::new(buf);
+            if let Some(q) = self.tx_queue.lock().as_mut() {
+                q.abandon(head, Some(buf));
+            }
+            return Err(VirtioPciError::CompletionTimeout);
         }
         let mut g = self.tx_queue.lock();
         if let Some(q) = g.as_mut() {
             q.free_chain(head as u32);
         }
-        let _ = buf;
         Ok(())
     }
 
     /// Poll the rx ring and return the next packet, if any.
-    /// Re-posts the descriptor for further use.
+    /// Re-posts the descriptor for further use, and passes over a packet
+    /// that is no vsock packet.
     pub fn recv(&self) -> Option<(VsockHdr, alloc::vec::Vec<u8>)> {
-        let pool_phys = self.rx_pool.dma_addr().raw();
-        let per = (4096u64 / RX_PREPOST as u64) as u32;
-        let elem = {
-            let mut g = self.rx_queue.lock();
-            let q = g.as_mut()?;
-            q.poll_used()?
-        };
-        let (id, len) = elem;
-        let slot_off = {
-            let slots = self.rx_slots.lock();
-            *slots.get(id as usize)?
-        };
-        if (len as usize) < VsockHdr::WIRE_SIZE {
+        for _ in 0..RX_PREPOST {
+            let (id, len) = {
+                let mut g = self.rx_queue.lock();
+                g.as_mut()?.poll_used()?
+            };
+            let slot_off = {
+                let slots = self.rx_slots.lock();
+                *slots.get(id as usize)?
+            };
+            let packet = self.read_slot(slot_off, len);
+            self.repost(id, slot_off);
+            if packet.is_some() {
+                return packet;
+            }
+        }
+        None
+    }
+
+    /// The packet in the receive buffer at `slot_off`, of which the device
+    /// says that it wrote `len` bytes.
+    fn read_slot(&self, slot_off: u64, len: u32) -> Option<(VsockHdr, Vec<u8>)> {
+        // The device cannot have written more than the buffer holds.
+        let len = (len as usize).min(4096 / usize::from(RX_PREPOST));
+        if len < VsockHdr::WIRE_SIZE {
             return None;
         }
         let mut hdr_buf = [0u8; VsockHdr::WIRE_SIZE];
@@ -485,7 +513,7 @@ impl VirtioVsockPci {
             }
         }
         let hdr = VsockHdr::decode(&hdr_buf)?;
-        let payload_len = ((len as usize) - VsockHdr::WIRE_SIZE).min(hdr.len as usize);
+        let payload_len = (len - VsockHdr::WIRE_SIZE).min(hdr.len as usize);
         let mut payload = alloc::vec![0u8; payload_len];
         // SAFETY: same.
         unsafe {
@@ -496,10 +524,14 @@ impl VirtioVsockPci {
                 );
             }
         }
-        // Re-post.
+        Some((hdr, payload))
+    }
+
+    /// Give the receive buffer at `slot_off` back to the device.
+    fn repost(&self, id: u32, slot_off: u64) {
         let descs = [VirtqDesc {
-            addr: pool_phys + slot_off,
-            len: per,
+            addr: self.rx_pool.dma_addr_at(slot_off).raw(),
+            len: 4096 / u32::from(RX_PREPOST),
             flags: VIRTQ_DESC_F_WRITE,
             next: 0,
         }];
@@ -514,7 +546,6 @@ impl VirtioVsockPci {
         unsafe {
             self.notify.write16(off, 0);
         }
-        Some((hdr, payload))
     }
 
     /// Drain any device-posted events on the eventq.
@@ -582,7 +613,7 @@ unsafe fn setup_queue(
     Ok((buf, q, notify_off))
 }
 
-static CONTROLLER: IrqSafeSpinLock<Option<VirtioVsockPci>> = IrqSafeSpinLock::new(None);
+static CONTROLLER: IrqSafeSpinLock<Option<Arc<VirtioVsockPci>>> = IrqSafeSpinLock::new(None);
 
 /// Probe entry — installed via `bus::register_pci_driver`.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -604,7 +635,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) };
-    *CONTROLLER.lock() = Some(dev);
+    *CONTROLLER.lock() = Some(Arc::new(dev));
     Ok(())
 }
 
@@ -624,6 +655,9 @@ pub fn is_probed() -> bool {
     CONTROLLER.lock().is_some()
 }
 
+/// Run `f` on the device. No lock is held meanwhile: a send waits for the
+/// device, for up to a second.
 pub fn with_controller<R>(f: impl FnOnce(&VirtioVsockPci) -> R) -> Option<R> {
-    CONTROLLER.lock().as_ref().map(f)
+    let dev = CONTROLLER.lock().clone()?;
+    Some(f(&dev))
 }

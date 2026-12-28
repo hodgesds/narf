@@ -420,10 +420,15 @@ impl VirtioGpioPci {
             narf_time::Deadline::after_ms(1_000),
         );
         if !done {
-            // The device may still write the scratch: reset it
-            // before the scratch is freed and poison the controller
-            // (queue state is gone after reset; re-probe recovers).
+            // The device may still write the scratch: poison the
+            // controller (queue state is gone after reset; re-probe
+            // recovers) and, as the reset may not finish either, let
+            // the queue keep the scratch.
             self.poison();
+            let scratch = Arc::new(scratch);
+            if let Some(q) = self.requestq.lock().as_mut() {
+                q.abandon(head, Some(scratch));
+            }
             return Err(GpioError::BadHardware);
         }
         let mut resp = alloc::vec![0u8; resp_len];
