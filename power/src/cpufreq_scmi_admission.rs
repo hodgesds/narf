@@ -11,7 +11,7 @@
 //! latency, and whether fast-channel or message-based control
 //! is offered. Linux `scmi-cpufreq` validates all of it before
 //! registering a policy per domain; a domain advertising an
-//! empty level range or a sustained level above its maximum is
+//! inverted level range or a sustained level above its maximum is
 //! firmware fiction and must not become a cpufreq policy.
 //!
 //! This module is that admission decision, pure: given the
@@ -19,12 +19,13 @@
 //! policies, what frequency table each exposes (levels mapped
 //! through the domain's level->frequency description), and
 //! whether level changes may use the fast channel. The SCMI
-//! driver (`drivers/platform/src/scmi_perf.rs`) feeds it
+//! code (`drivers/platform/src/scmi_perf.rs`) feeds it
 //! protocol responses.
 //!
-//! An admitted domain also gives its CPUs an energy model
+//! An admitted domain gives its CPUs an energy model
 //! ([`ScmiPolicy::register_energy_model`]): the firmware knows the power of
-//! each level.
+//! each level. The cpufreq driver
+//! (`drivers/platform/src/scmi_cpufreq.rs`) asks for it.
 
 use narf_lib::cpumask::CpuMask;
 
@@ -81,7 +82,7 @@ pub struct ScmiDomainFacts {
 pub enum ScmiAdmissionError {
     /// No CPUs in the domain: nobody to govern.
     NoCpus,
-    /// Level range empty or inverted.
+    /// Level range inverted.
     BadLevelRange,
     /// Sustained level outside [min, max].
     SustainedOutOfRange,
@@ -179,7 +180,7 @@ impl ScmiPolicy {
             active_power: &active_power,
             get_cost: None,
             microwatts: scale != ScmiPowerScale::BogoWatts,
-            set_inefficient: None,
+            set_inefficient: Some(crate::cpufreq_policy::set_inefficient),
         };
         register_perf_domain(cpu, cpus, &source)
     }
@@ -199,6 +200,7 @@ pub fn admit_scmi_domain(
     if facts.cpu_count == 0 {
         return Err(ScmiAdmissionError::NoCpus);
     }
+    // One level is a domain that cannot change, as Linux has it.
     if facts.min_level > facts.max_level {
         return Err(ScmiAdmissionError::BadLevelRange);
     }

@@ -455,7 +455,7 @@ pub enum ParamError {
     /// `-EINVAL`: no such CPU, more runtime than period, or a period that is too
     /// long or too short.
     Invalid,
-    /// `-EBUSY`: the CPUs have promised too much already.
+    /// `-EBUSY`: the CPUs have promised too much already, or the CPU is offline.
     Busy,
 }
 
@@ -479,6 +479,9 @@ pub fn set_fair_server_params(
         let period = period.unwrap_or(old_period);
         if runtime > period || !(PERIOD_MIN_NS..=PERIOD_MAX_NS).contains(&period) {
             return Err(ParamError::Invalid);
+        }
+        if !bandwidth::has_part(cpu) {
+            return Err(ParamError::Busy);
         }
         let bandwidths = (to_ratio(old_period, had), to_ratio(period, runtime));
         // `dl_server_apply_params`.

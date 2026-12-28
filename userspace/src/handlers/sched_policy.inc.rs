@@ -26,7 +26,7 @@
 //                              `sched_rr_get_interval` rounding sees it.
 //   * One root domain spanning every online CPU; DL admission
 //     bandwidth follows the live `sched_rt_runtime_us` /
-//     `sched_rt_period_us` sysctls (950000 / 1000000 by default, `-1`
+//     `sched_rt_period_us` sysctls (both 1000000 by default, `-1`
 //     for no limit), and the deadline servers of the CPUs have their
 //     part of it. The sum is the scheduler's (`narf_scheduler::deadline`),
 //     which knows when a task that leaves has used up its last period.
@@ -52,13 +52,17 @@ pub fn install_user_scheduling_authority(
 }
 
 fn apply_user_scheduling(task: u64, state: &SchedState, nice: i32) -> Result<(), i64> {
-    apply_user_scheduling_from(task, state, nice, None)
+    let boost = crate::futex_pi::boost_of(task);
+    apply_user_scheduling_from(task, state, nice, boost, None)
 }
 
+/// `boost` is what the waiters for the task's PI futexes lend it. A child has
+/// none ("Make sure we do not leak PI boosting priority to the child").
 fn apply_user_scheduling_from(
     task: u64,
     state: &SchedState,
     nice: i32,
+    boost: Option<crate::futex_pi::Boost>,
     parent: Option<u64>,
 ) -> Result<(), i64> {
     use narf_scheduler::{TaskId, UserPolicy, UserScheduling, UserSchedulingError};
@@ -82,13 +86,16 @@ fn apply_user_scheduling_from(
     // `rt_effective_prio`: a waiter for one of its PI futexes may be more
     // important. The policy stays, and with it that only SCHED_RR has a quantum.
     // A deadline task already outranks every RT waiter, so a PI boost
-    // never demotes it to FIFO.
-    let boost = crate::futex_pi::boost_of(task);
+    // never demotes it to FIFO. A deadline task that waits makes the task one,
+    // or lends a deadline task with a later deadline its parameters.
+    let loan = boost.and_then(|boost| boost.loan);
+    let lent = boost.map_or(0, |boost| boost.priority());
     let (run_as, rt_priority) = match policy {
         UserPolicy::Deadline => (policy, 0),
-        _ if u32::from(boost) <= state.rt_priority => (policy, state.rt_priority as u8),
-        UserPolicy::RoundRobin => (policy, boost),
-        _ => (UserPolicy::Fifo, boost),
+        _ if loan.is_some() => (UserPolicy::Deadline, 0),
+        _ if u32::from(lent) <= state.rt_priority => (policy, state.rt_priority as u8),
+        UserPolicy::RoundRobin => (policy, lent),
+        _ => (UserPolicy::Fifo, lent),
     };
     let deadline = if policy == UserPolicy::Deadline {
         narf_scheduler::DeadlineParams {
@@ -131,7 +138,7 @@ fn apply_user_scheduling_from(
             return Err(ESRCH);
         }
         let authority = USER_SCHEDULING_AUTHORITY.lock().clone();
-        narf_scheduler::set_user_scheduling(id, config, authority)
+        narf_scheduler::set_user_scheduling_lent(id, config, authority, loan)
     };
     if result.is_ok() {
         // `__setscheduler_params`: a real-time task has no timer slack.
@@ -188,6 +195,9 @@ const SCHED_FLAG_ALL: u64 = SCHED_FLAG_RESET_ON_FORK
     | SCHED_FLAG_KEEP_POLICY
     | SCHED_FLAG_KEEP_PARAMS
     | SCHED_FLAG_UTIL_CLAMP;
+/// Not one of `sched_attr`, but of the last argument of `sched_getattr`: what a
+/// SCHED_DEADLINE task has left, and by when.
+const SCHED_GETATTR_FLAG_DL_DYNAMIC: u32 = 0x01;
 /// `kernel/sched/sched.h` — kernel-internal (schedutil worker threads).
 /// `__sched_setscheduler` lets it past the flag mask and then refuses it
 /// from userspace AFTER the permission check, which fixes the errno order.
@@ -301,13 +311,30 @@ fn write_sched_state(task: u64, state: SchedState) {
         SCHED_STATE_ROWS.fetch_add(1, Ordering::Release);
     }
     drop(g);
-    crate::futex_pi::set_normal_priority(task, state.rt_priority as u8);
+    let priority = match dl_policy(state.policy) {
+        true => crate::futex_pi::NORMAL_DEADLINE,
+        false => state.rt_priority as u8,
+    };
+    crate::futex_pi::set_normal_priority(task, priority);
 }
 
-/// The real-time priority that `task` runs at, its own or the one it inherited
-/// from a waiter for a PI futex. 0 for none.
+/// The real-time priority that `task` runs at if it is no deadline task, its own
+/// or the one it inherited from a waiter for a PI futex. 0 for none.
 pub(crate) fn rt_priority_of(task: u64) -> u8 {
-    (read_sched_state(task).rt_priority as u8).max(crate::futex_pi::boost_of(task))
+    let lent = crate::futex_pi::boost_of(task).map_or(0, |boost| boost.priority());
+    (read_sched_state(task).rt_priority as u8).max(lent)
+}
+
+/// `task_to_waiter_node`: what `task` runs at, with what the waiters for its PI
+/// futexes lend it (`p->prio` and `p->dl.deadline`).
+pub(crate) fn rank_of(task: u64) -> crate::futex_pi::Rank {
+    use crate::futex_pi::{boost_of, Rank};
+    let lent = || boost_of(task).is_some_and(|boost| boost.loan.is_some());
+    if dl_policy(read_sched_state(task).policy) || lent() {
+        let deadline = narf_scheduler::deadline::last_deadline(narf_scheduler::TaskId(task));
+        return Rank::Deadline(core::cmp::Reverse(deadline));
+    }
+    Rank::realtime(rt_priority_of(task))
 }
 
 /// `task->policy` and `task->rt_priority`: what it asked for, not what a PI
@@ -317,18 +344,22 @@ pub(crate) fn sched_policy_of(task: u64) -> (u32, u32) {
     (state.policy as u32, state.rt_priority)
 }
 
-/// `rt_mutex_setprio`: let `task` run at the priority of the first waiter for its
-/// PI futexes, if that is higher than its own. True if that changed anything.
+/// `rt_mutex_setprio`: let `task` run at the priority of the most important waiter
+/// for its PI futexes, if that is higher than its own, or with its deadline
+/// parameters. True if anything that it is lent has changed.
 pub(crate) fn rt_mutex_setprio(task: u64) -> bool {
+    use crate::futex_pi::{boost_of, set_boost, top_waiter, Boost};
     // Whoever is last here has seen the latest waiters.
     let _update = SCHED_UPDATES.lock();
-    let before = rt_priority_of(task);
-    crate::futex_pi::set_boost(task, crate::futex_pi::top_waiter_priority(task));
-    if rt_priority_of(task) == before {
+    let state = read_sched_state(task);
+    let had = boost_of(task);
+    let boost = Boost::new(task, dl_policy(state.policy), had, top_waiter(task));
+    if boost == had {
         return false;
     }
+    set_boost(task, boost);
     // It fails if the task is gone.
-    let _ = apply_user_scheduling(task, &read_sched_state(task), read_nice(task));
+    let _ = apply_user_scheduling(task, &state, read_nice(task));
     true
 }
 
@@ -552,7 +583,7 @@ impl SchedAttr {
     }
 }
 
-/// `kernel/sched/syscalls.c::get_params(p, attr)` — the task's current
+/// `kernel/sched/syscalls.c::get_params(p, attr, 0)` — the task's current
 /// parameters, as `sched_getattr` and `SCHED_FLAG_KEEP_PARAMS` see them.
 fn sched_get_params(task: u64, state: &SchedState, attr: &mut SchedAttr) {
     if dl_policy(state.policy) {
@@ -837,20 +868,23 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
     } else {
         read_nice(task)
     };
-    if let Err(error) = apply_user_scheduling(task, &next, nice) {
+    let boost = crate::futex_pi::boost_of(task).map(|boost| boost.with_policy(dl_policy(policy)));
+    if let Err(error) = apply_user_scheduling_from(task, &next, nice, boost, None) {
         if dl_policy(policy) {
             // It keeps what it had.
             narf_scheduler::deadline::exchange(next.dl_bandwidth(), state.dl_bandwidth());
         }
         return Err(error);
     }
+    crate::futex_pi::set_boost(task, boost);
     if fair_policy(policy) {
         let _ = write_nice_raw(task, nice);
     }
     write_sched_state(task, next);
     narf_scheduler::uclamp::set_scheduler(id, &clamps);
     if dl_policy(state.policy) && !dl_policy(policy) {
-        // `switched_from_dl`.
+        // `switched_from_dl`, which comes later if a waiter for a PI futex keeps
+        // the task in the class.
         narf_scheduler::deadline::leave(narf_scheduler::TaskId(task), state.dl_bandwidth());
     }
     Ok(())
@@ -953,7 +987,7 @@ fn sched_fork(parent: u64, child: u64) {
     }
     // Parent permission was already established; the child spends the same
     // explicitly delegated per-CPU grants and inherits before it can run.
-    apply_user_scheduling_from(child, &st, nice, Some(parent))
+    apply_user_scheduling_from(child, &st, nice, None, Some(parent))
         .expect("registered fork child must inherit its parent's scheduling grant");
     narf_scheduler::uclamp::fork(
         narf_scheduler::TaskId(parent),
@@ -974,7 +1008,7 @@ fn sched_exec_adopt(from: u64, to: u64) {
     let _update = SCHED_UPDATES.lock();
     let (st, nice) = (read_sched_state(from), read_nice(from));
     let had = read_sched_state(to).dl_bandwidth();
-    if apply_user_scheduling_from(to, &st, nice, Some(from)).is_ok() {
+    if apply_user_scheduling_from(to, &st, nice, None, Some(from)).is_ok() {
         if had != 0 {
             narf_scheduler::deadline::leave(narf_scheduler::TaskId(to), had);
         }

@@ -4,10 +4,10 @@
 // Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
 // Linux sources for portions of this file:
 // - kernel/sched/fair.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/sched/fair.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/fair.c
 //   Original authors: Ingo Molnar, Peter Zijlstra
 // - kernel/sched/topology.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/sched/topology.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/topology.c
 // Modified for NARF, 2026-12-24. sched_balance_find_dst_cpu,
 // sched_balance_find_dst_group, sched_balance_find_dst_group_cpu,
 // update_sg_wakeup_stats, update_pick_idlest, group_classify,

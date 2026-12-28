@@ -2334,7 +2334,7 @@ fn smoke_kernel_sched_rt_runtime_us_default() -> TestResult {
     register_all();
     narf_scheduler::tunables::__reset_rt_limits();
     match read_sys("kernel/sched_rt_runtime_us") {
-        Some(s) if s == "950000\n" => TestResult::Pass,
+        Some(s) if s == "1000000\n" => TestResult::Pass,
         _ => TestResult::Fail("kernel/sched_rt_runtime_us mismatch"),
     }
 }
@@ -2365,10 +2365,10 @@ fn smoke_kernel_sched_rt_limits_refuse() -> TestResult {
     let refused = invalid(write_sched_rt_runtime_us("1000001"))
         && invalid(write_sched_rt_runtime_us("-2"))
         && invalid(write_sched_rt_period_us("0"))
-        && invalid(write_sched_rt_period_us("949999"))
+        && invalid(write_sched_rt_period_us("999999"))
         && invalid(write_sched_rt_period_us("2147483648"));
     let busy = write_sched_rt_runtime_us("49999") == Err(FsError::Busy);
-    let kept = (rt_period_us(), rt_runtime_us()) == (1_000_000, 950_000);
+    let kept = (rt_period_us(), rt_runtime_us()) == (1_000_000, 1_000_000);
     let taken = write_sched_rt_runtime_us("50000").is_ok()
         && write_sched_rt_period_us("1000100") == Err(FsError::Busy)
         && write_sched_rt_runtime_us("-1").is_ok()

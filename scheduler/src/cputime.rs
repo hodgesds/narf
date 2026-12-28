@@ -798,6 +798,7 @@ pub(crate) fn load_tick() {
     if crate::uclamp::used() {
         crate::uclamp::tick(this_cpu());
     }
+    crate::cpufreq::update(this_cpu());
     if tracepoint::enabled(Tp::SchedStatRuntime) {
         with_running_task(crate::task_trace::tick);
     }
@@ -909,6 +910,8 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
             idle: new & CTX_MASK == CTX_IDLE,
             from,
         });
+        // `update_load_avg` as the next task is set.
+        crate::cpufreq::update(cpu);
     }
     old
 }

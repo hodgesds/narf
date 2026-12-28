@@ -10,9 +10,10 @@
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. The timer is a field that says when it is to
 // fire, which the owner of the entity carries over to a real one. Time is in
-// cycles of the clock. No task lends its deadline to another one (`pi_se`). A
-// server is stopped when its CPU becomes idle, so that idle time is not counted
-// for it (`dl_defer_idle`).
+// cycles of the clock. What a task is lent (`pi_se`) is a copy of the parameters,
+// not a pointer to another entity, and a loan that ends while the task waits for
+// runtime starts its timer again. A server is stopped when its CPU becomes idle,
+// so that idle time is not counted for it (`dl_defer_idle`).
 
 //! A reservation of CPU time, `struct sched_dl_entity`: so much runtime in each
 //! period, to be had by a deadline (EDF with a constant bandwidth server). It is
@@ -47,14 +48,19 @@ pub(crate) enum Enqueue {
     /// It has become a deadline task, or one with other parameters, while it
     /// could run.
     Restore,
-    /// Its timer has fired.
+    /// Its timer has fired, or it was lent the parameters of another entity.
     Replenish,
 }
 
 /// `struct sched_dl_entity`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Entity {
+    /// Its own. All zero for a task of another policy that runs on
+    /// [`Self::lent`].
     pub params: Params,
+    /// `pi_se`, where that is another entity: the parameters that a waiter for a
+    /// lock of the task lends it.
+    pub lent: Option<Params>,
     /// `dl_bw` and `dl_density`: the runtime over the period and over the
     /// relative deadline.
     pub bandwidth: u64,
@@ -91,6 +97,45 @@ impl Entity {
         self.params = params;
         self.bandwidth = to_ratio(params.period, params.runtime);
         self.density = to_ratio(params.deadline, params.runtime);
+    }
+
+    /// `__dl_clear_params`: it is that of a task of another policy now. The last
+    /// deadline is still what others see of it.
+    pub fn clear_params(&mut self) {
+        *self = Self {
+            runtime: self.runtime,
+            deadline: self.deadline,
+            ..Self::default()
+        };
+    }
+
+    /// `is_dl_boosted`.
+    pub fn is_boosted(&self) -> bool {
+        self.lent.is_some()
+    }
+
+    /// `pi_of`: the parameters that count.
+    pub fn in_force(&self) -> Params {
+        self.lent.unwrap_or(self.params)
+    }
+
+    /// What `rt_mutex_setprio` does with `pi_se`: `lent` counts from now on, or
+    /// the own parameters again. The caller enqueues the entity after that if it
+    /// can run.
+    pub fn lend(&mut self, lent: Option<Params>) {
+        self.lent = lent;
+        if lent.is_some() || !self.throttled {
+            return;
+        }
+        if self.params.runtime == 0 {
+            // "we need to clear the flag, otherwise the task may wake up as
+            // throttled after being boosted again" (`enqueue_task_dl`).
+            self.throttled = false;
+        } else {
+            // It has slept through all of the loan, and its timer may have fired
+            // meanwhile and done nothing ([`Self::task_timer`]).
+            self.timer = self.timer.or(Some(self.next_period()));
+        }
     }
 
     /// `dl_is_implicit`.
@@ -137,8 +182,9 @@ impl Entity {
 
     /// `replenish_dl_new_period`.
     fn new_period(&mut self, now: u64) {
-        self.deadline = now.saturating_add(self.params.deadline);
-        self.runtime = i64::try_from(self.params.runtime).unwrap_or(i64::MAX);
+        let params = self.in_force();
+        self.deadline = now.saturating_add(params.deadline);
+        self.runtime = i64::try_from(params.runtime).unwrap_or(i64::MAX);
         if self.server && !self.defer_running {
             self.throttled = true;
             self.defer_armed = true;
@@ -148,16 +194,21 @@ impl Entity {
     /// `dl_entity_overflow`: with what is left of the runtime, the entity would
     /// get more than its share until the deadline.
     fn overflows(&self, now: u64) -> bool {
-        let left = i128::from(self.params.deadline) * i128::from(self.runtime);
-        let right = (i128::from(self.deadline) - i128::from(now)) * i128::from(self.params.runtime);
+        let params = self.in_force();
+        let left = i128::from(params.deadline) * i128::from(self.runtime);
+        let right = (i128::from(self.deadline) - i128::from(now)) * i128::from(params.runtime);
         right < left
     }
 
     /// `replenish_dl_entity`.
     pub fn replenish(&mut self, now: u64) {
+        let params = self.in_force();
+        // "This could be the case for a !-dl task that is boosted. Just go with
+        // full inherited parameters." A deadline task keeps its present deadline,
+        // and the runtime that it has left.
         if self.params.deadline == 0 || (self.defer_armed && self.overflows(now)) {
-            self.deadline = now.saturating_add(self.params.deadline);
-            self.runtime = i64::try_from(self.params.runtime).unwrap_or(i64::MAX);
+            self.deadline = now.saturating_add(params.deadline);
+            self.runtime = i64::try_from(params.runtime).unwrap_or(i64::MAX);
         }
         if self.yielded && self.runtime > 0 {
             self.runtime = 0;
@@ -165,14 +216,14 @@ impl Entity {
         if self.runtime <= 0 {
             // "We keep moving the deadline away until we get some available
             // runtime for the entity."
-            let runtime = i128::from(self.params.runtime.max(1));
+            let runtime = i128::from(params.runtime.max(1));
             let periods = -i128::from(self.runtime) / runtime + 1;
             let filled = i128::from(self.runtime) + periods * runtime;
             self.runtime = i64::try_from(filled).unwrap_or(i64::MAX);
             let periods = u64::try_from(periods).unwrap_or(u64::MAX);
             self.deadline = self
                 .deadline
-                .saturating_add(self.params.period.saturating_mul(periods));
+                .saturating_add(params.period.saturating_mul(periods));
         }
         if self.deadline < now {
             // It lags too much.
@@ -199,7 +250,7 @@ impl Entity {
     fn update(&mut self, now: u64) {
         if self.deadline < now || self.overflows(now) {
             let constrained = !self.implicit() || (self.server && self.defer_running);
-            if constrained && self.deadline >= now {
+            if constrained && self.deadline >= now && !self.is_boosted() {
                 // `update_dl_revised_wakeup`.
                 let laxity = u128::from(self.deadline - now);
                 let runtime = (u128::from(self.density) * laxity) >> BW_SHIFT;
@@ -218,7 +269,7 @@ impl Entity {
     /// period that wakes up between the two waits for the next period.
     fn check_constrained(&mut self, now: u64) {
         if self.deadline < now && now < self.next_period() {
-            if !self.start_timer(now) {
+            if self.is_boosted() || !self.start_timer(now) {
                 return;
             }
             self.throttled = true;
@@ -228,6 +279,12 @@ impl Entity {
 
     /// `enqueue_dl_entity`. Whether it can run is in [`Self::queued`] then.
     pub fn enqueue(&mut self, why: Enqueue, now: u64) {
+        if self.is_boosted() {
+            // "In this case, the boost overrides the throttle"
+            // (`enqueue_task_dl`).
+            self.timer = None;
+            self.throttled = false;
+        }
         if !self.throttled && !self.implicit() {
             self.check_constrained(now);
         }
@@ -237,7 +294,7 @@ impl Entity {
         match why {
             Enqueue::Wakeup => self.update(now),
             // `setup_new_dl_entity`.
-            Enqueue::Restore if self.deadline < now => self.new_period(now),
+            Enqueue::Restore if self.deadline < now && !self.is_boosted() => self.new_period(now),
             Enqueue::Restore => {}
             Enqueue::Replenish => self.replenish(now),
         }
@@ -253,7 +310,8 @@ impl Entity {
     }
 
     /// `update_curr_dl_se`: the entity ran for `ran`, already scaled. A server
-    /// also counts what ordinary tasks run without it.
+    /// also counts what ordinary tasks run without it. A task that was lent
+    /// parameters goes on in its next period at once.
     pub fn charge(&mut self, ran: u64, now: u64) {
         if ran == 0 && !self.yielded {
             return;
@@ -278,7 +336,7 @@ impl Entity {
             self.overrun = true;
         }
         self.queued = false;
-        if !self.start_timer(now) {
+        if self.is_boosted() || !self.start_timer(now) {
             if self.server {
                 self.new_period(now);
                 self.start_timer(now);
@@ -289,10 +347,11 @@ impl Entity {
     }
 
     /// `dl_task_timer`, for a task. One that sleeps gets its runtime, and is
-    /// enqueued when it wakes up.
+    /// enqueued when it wakes up. For one that was lent parameters there is
+    /// nothing to do: it does not wait for this when it wakes up.
     pub fn task_timer(&mut self, awake: bool, now: u64) {
         self.timer = None;
-        if !self.throttled {
+        if self.is_boosted() || !self.throttled {
             return;
         }
         if awake {

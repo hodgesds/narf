@@ -104,6 +104,7 @@ mod core_sched;
 pub mod cpu_capacity;
 pub mod cpu_hotplug;
 pub mod cpu_lifecycle;
+pub mod cpufreq;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
 mod cputime_tests;
@@ -215,9 +216,9 @@ pub use topology::{
 pub use user_policy::{
     alloc_user_task_id, core_sched_cookie, core_sched_create, core_sched_exec, core_sched_fork,
     core_sched_set_group, core_sched_share, current_is_deadline, inherit_user_scheduling,
-    release_user_scheduling, set_user_scheduling, take_dl_overrun, user_scheduling,
-    user_task_cputime, yield_user_scheduling, DeadlineParams, UserPolicy, UserScheduling,
-    UserSchedulingAuthority, UserSchedulingError,
+    release_user_scheduling, set_user_scheduling, set_user_scheduling_lent, take_dl_overrun,
+    user_scheduling, user_task_cputime, yield_user_scheduling, DeadlineParams, UserPolicy,
+    UserScheduling, UserSchedulingAuthority, UserSchedulingError,
 };
 
 // re-export the Invoke rights marker for callers who need to type a
@@ -1953,8 +1954,8 @@ pub(crate) struct WakeCell {
     /// taking the home queue lock to find the slot's spec.
     rt_priority: core::sync::atomic::AtomicI8,
     /// How big a CPU a deadline task needs
-    /// ([`DeadlineParams::needed_capacity`]), 0 for every other task. Written
-    /// with `rt_priority`, for the same reader.
+    /// ([`DeadlineParams::needed_capacity`]) and at least 1, 0 for every other
+    /// task. Written with `rt_priority`, for the same reader.
     dl_capacity: AtomicU32,
     /// A wake left the task on its CPU without asking [`energy`] for a better
     /// one: with interrupts masked, or because it could not be moved from there.
@@ -2433,7 +2434,7 @@ fn wakee_need(wakee: &WakeCell) -> cpu_capacity::Need {
     cputime.map_or(cpu_capacity::Need::unclamped(0), TaskCputime::need)
 }
 
-/// Linux `asym_fits_cpu`: on CPUs of unequal capacity, whether `cpu` is big
+/// Linux `task_fits_cpu`: on CPUs of unequal capacity, whether `cpu` is big
 /// enough for what `wakee` used of late and for its clamps. A deadline task goes
 /// by its reservation, and a realtime task by the least that it asks for.
 #[inline]
@@ -2447,6 +2448,17 @@ fn wakee_fits_cpu(cpu: usize, wakee: &WakeCell) -> bool {
     }
     let capacity = cpu_capacity::capacity_of(cpu, narf_time::now_cycles());
     topology.fits(cpu, &wakee_need(wakee), capacity) == uclamp::Fit::Yes
+}
+
+/// Linux `asym_fits_cpu`: [`wakee_fits_cpu`] for a `cpu` that is idle. On CPUs of
+/// unequal capacity its core has to be idle too, for a busy thread beside it
+/// takes some of what it has.
+#[inline]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn wakee_fits_idle_cpu(cpu: usize, wakee: &WakeCell) -> bool {
+    let topology = topology::current();
+    (!topology.asym_capacity() || topology.is_core_idle(cpu, &cpu_sibling_idle))
+        && wakee_fits_cpu(cpu, wakee)
 }
 
 /// Whether `cpu` is big enough for `wakee`, a realtime or deadline task (Linux
@@ -2495,7 +2507,8 @@ fn select_idle_by_capacity(
 /// wakee's own CPU `source` if it is idle and shares a cache with the waker's
 /// CPU `current`, else an idle CPU that does. `None` if there is none, and the
 /// wakee then queues behind its waker. On CPUs of unequal capacity its own CPU
-/// has to be big enough, and the other one is `select_idle_capacity`'s.
+/// has to be big enough, on an idle core, and the other one is
+/// `select_idle_capacity`'s.
 // Out of line: several CPU masks, which no other wake should reserve.
 #[inline(never)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -2504,11 +2517,11 @@ fn sync_wake_idle_cpu(source: usize, current: usize, wakee: &WakeCell) -> Option
     // Linux `__select_idle_cpu` asks `sched_cpu_cookie_match` as well.
     let cookie = wakee.core_cookie.load(Ordering::Relaxed);
     let fits = |cpu: usize| core_sched::accepts(cpu).admits(cookie);
-    if (cpu_available_idle(source) || waker_cpu_idle(source))
+    let source_idle = (cpu_available_idle(source) || waker_cpu_idle(source))
         && topology.llc_peers(current).contains(source)
-        && wakee_fits_cpu(source, wakee)
-        && fits(source)
-    {
+        && wakee_fits_idle_cpu(source, wakee)
+        && fits(source);
+    if source_idle && (!topology.cluster_active() || topology.share_resources(source, current)) {
         return Some(source as u32);
     }
     if topology.asym_capacity() {
@@ -2530,6 +2543,8 @@ fn sync_wake_idle_cpu(source: usize, current: usize, wakee: &WakeCell) -> Option
             &allowed,
         )
         .map(|cpu| cpu.0)
+        // An idle CPU of its own in another cluster is the next best (`prev_aff`).
+        .or(source_idle.then_some(source as u32))
 }
 
 /// Linux `WF_SYNC` wake affinity for an exact sleeping partner: it moves to
@@ -6835,10 +6850,12 @@ fn select_balanced_cpu(
     let now = narf_time::now_cycles();
     let topology = topology::current();
     let capacity_of = |cpu: usize| cpu_capacity::capacity_of(cpu, now);
-    let capacities = topology.asym_capacity().then_some(fork_balance::Capacities {
-        need,
-        capacity_of: &capacity_of,
-    });
+    let capacities = topology
+        .asym_capacity()
+        .then_some(fork_balance::Capacities {
+            need,
+            capacity_of: &capacity_of,
+        });
     let cookie = placement_cookie(parent);
     let cpu = fork_balance::find_dst_cpu(&fork_balance::Request {
         topology,
@@ -8756,7 +8773,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     if uclamp::used() {
         uclamp::note_queued(&slot.awake, cpu);
     }
-    if energy::enabled() {
+    if energy::counts_tasks() {
         let new = matches!(reason, policy::TaskEnqueueReason::Admitted);
         energy::note_enqueued(&slot.awake, cpu, new);
     }
@@ -10477,10 +10494,10 @@ fn note_fresh_wake(cell: &WakeCell, home: u32) {
 
 /// Count a woken task among the runnable ones of its CPU, before that CPU can
 /// see it, run it and take it out again. One load unless tasks are placed by
-/// energy.
+/// energy or a cpufreq governor follows the load.
 #[inline]
 fn note_energy_wake(cell: &WakeCell) {
-    if energy::enabled() {
+    if energy::counts_tasks() {
         let home = cell.cpu.load(Ordering::Acquire) as usize;
         energy::note_runnable(cell, home);
         // A wake that cannot look for a CPU now has the enqueue do it.
@@ -11314,10 +11331,11 @@ fn refresh_idle_scan(cpu: usize, now: u64) {
     }
 }
 
-/// Linux takes the LLC's utilisation from PELT. The scan bound uses the share
-/// of time the CPUs were busy since the last refresh instead, as the cpufreq
-/// governor does, without the time that a hypervisor took. The interval is the
-/// LLC domain's `sd->min_interval`, one millisecond per CPU.
+/// Linux takes the LLC's utilisation from PELT. This uses the share of time the
+/// CPUs were busy since the last refresh, as the cpufreq governor does, without
+/// the time that a hypervisor took. The time of a CPU counts for as much as its
+/// capacity, as in PELT (`cpu_util_cfs`). The interval is the LLC domain's
+/// `sd->min_interval`, one millisecond per CPU.
 ///
 /// Where there is more than one LLC, their PELT sums are noted as well: what
 /// compares two caches reads them there and not CPU by CPU.
@@ -11325,6 +11343,7 @@ fn refresh_idle_scan(cpu: usize, now: u64) {
 fn update_idle_scan(topology: &topology::SchedTopology, cpu: usize, now: u64) {
     let weight = topology.llc_span(cpu).count() as u64;
     let compared = topology.several_llcs();
+    let asym = topology.asym_capacity();
     let sample = |cpu: usize| {
         cpu_schedulable(cpu).then(|| {
             let times = cputime::cpu_times(cpu);
@@ -11336,8 +11355,13 @@ fn update_idle_scan(topology: &topology::SchedTopology, cpu: usize, now: u64) {
             } else {
                 (0, 0)
             };
+            let mut busy = accounted.saturating_sub(idle);
+            if asym {
+                busy = busy / u64::from(cpu_capacity::SCHED_CAPACITY_SCALE)
+                    * u64::from(topology.cpu_capacity(cpu));
+            }
             topology::LlcSample {
-                busy_ns: accounted.saturating_sub(idle),
+                busy_ns: busy,
                 total_ns: accounted,
                 util,
                 capacity,

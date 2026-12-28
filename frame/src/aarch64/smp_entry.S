@@ -12,7 +12,7 @@
  *
  * The trampoline:
  *   1. Loads the per-CPU stack from AP_STACKS[x0].
- *   2. Replays the BSP's MMU bring-up using the same lo_L0/hi_L0
+ *   2. Replays the BSP's MMU bring-up using the ap_idmap/hi_L0
  *      tables boot.S populated.
  *   3. Enables the MMU and branches to a virtual-address Rust
  *      entry point — `_ap_start_rust(logical_id)`.
@@ -72,8 +72,10 @@ _ap_start:
     msr  tcr_el1, x0
     isb
 
-    adrp x0, l0_lo
-    add  x0, x0, #:lo12:l0_lo
+    /* The identity map is for this code only: `_ap_start_rust` goes on with
+     * `l0_lo`, which after boot maps nothing. */
+    adrp x0, ap_idmap
+    add  x0, x0, #:lo12:ap_idmap
     msr  ttbr0_el1, x0
     adrp x0, l0_hi
     add  x0, x0, #:lo12:l0_hi

@@ -117,7 +117,7 @@ impl SocketFile {
                     return Some(EOPNOTSUPP_R);
                 }
                 self.options.lock().reuseport = on;
-                self.tcp_update_bind();
+                self.update_bind();
                 OK
             }
             SO_DONTROUTE => {

@@ -208,3 +208,53 @@ fn smoke_cpu_down_refuses_the_boot_cpu() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/hotplug", smoke_cpu_down_refuses_the_boot_cpu);
+
+/// `op_cpu_disable`: what the architecture answers for a CPU that it cannot stop,
+/// which stays as it is.
+fn smoke_cpu_down_asks_the_architecture() -> TestResult {
+    let online = narf_lib::smp::online_bitmap();
+    let (Some(hooks), Some(cpu)) = (cpu_lifecycle::physical_hooks(), online.last()) else {
+        return TestResult::Skip("no CPU of this machine can go offline");
+    };
+    let there = CpuId(cpu as u32);
+    if !hotpluggable(there) {
+        return TestResult::Skip("no CPU of this machine can go offline");
+    }
+    let cap: Cap<CpuLifecycle, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
+    let refused = [
+        (|_| Err(HotPlugError::Unsupported)) as fn(u32) -> Result<(), HotPlugError>,
+        |_| Err(HotPlugError::Denied),
+    ]
+    .map(|disable| {
+        cpu_lifecycle::set_physical_hooks(PhysicalHooks { disable, ..hooks });
+        let can = hotpluggable(there) || cpu_lifecycle::can_stop(there);
+        (can, cpu_down(there, &cap))
+    });
+    let stuck = [true, false].map(|stuck| {
+        let answer: fn() -> bool = if stuck { || true } else { || false };
+        cpu_lifecycle::set_physical_hooks(PhysicalHooks {
+            stuck: answer,
+            ..hooks
+        });
+        cpu_lifecycle::cpus_are_stuck()
+    });
+    cpu_lifecycle::set_physical_hooks(hooks);
+
+    if stuck != [true, false] {
+        return TestResult::Fail("a CPU that is stuck in the kernel is not reported");
+    }
+    if refused
+        != [
+            (false, Err(HotPlugError::Unsupported)),
+            (false, Err(HotPlugError::Denied)),
+        ]
+    {
+        return TestResult::Fail("a CPU that the architecture cannot stop goes offline");
+    }
+    if narf_lib::smp::online_bitmap() != online || !crate::cpu_schedulable(cpu) {
+        return TestResult::Fail("a CPU that was refused did not stay as it was");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/hotplug", smoke_cpu_down_asks_the_architecture);

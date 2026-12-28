@@ -3,7 +3,7 @@
 // Copyright (c) 2018-2021, Arm ltd.
 // Linux sources for portions of this file:
 // - kernel/power/energy_model.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/kernel/power/energy_model.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/power/energy_model.c
 //   Original authors: Quentin Perret, Lukasz Luba
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. The checks and calculations are adapted from
@@ -22,8 +22,7 @@
 //!
 //! - the devicetree's operating points ([`opp`]),
 //! - ACPI's CPPC with the efficiency classes of the MADT ([`cppc`]),
-//! - SCMI's performance domains ([`crate::cpufreq_scmi_admission`], from
-//!   `drivers/platform/src/scmi_perf.rs`),
+//! - SCMI's performance domains (`drivers/platform/src/scmi_cpufreq.rs`),
 //! - Intel's hybrid processors (`hybrid_capacity`).
 //!
 //! A source without power figures gives the cost itself (an artificial model).
@@ -491,28 +490,31 @@ pub fn perf_domain(cpu: u32) -> Option<PerfDomain> {
     position(&domains, cpu).map(|at| domains[at].model.clone())
 }
 
+/// Drop the domains of `cpus`, which no machine has, after a test.
+#[cfg(feature = "wake-test")]
+pub(crate) fn forget(cpus: &CpuMask) {
+    let mut gone = TcbVec::new();
+    {
+        let mut domains = DOMAINS.lock();
+        for domain in domains.iter() {
+            if domain.model.cpus.intersects(cpus) {
+                gone.push(domain.cpu);
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        domains.retain(|domain| !domain.model.cpus.intersects(cpus));
+        publish(&domains);
+    }
+    for &cpu in gone.iter() {
+        debugfs::remove_domain(cpu);
+    }
+}
+
 /// `em_debug_init` and `em_netlink_init`: the directory and the netlink family
 /// are there without any model too.
 pub(crate) fn init() {
     debugfs::init();
     netlink::register();
-}
-
-/// Models of the CPUs as the firmware of an Arm machine describes them: ACPI's,
-/// or else the devicetree's. In Linux their cpufreq driver does this. CPUs that
-/// SCMI gave a model keep it: those only follow the capacities, which came
-/// later.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn register_firmware() {
-    check_capacity_update();
-    if narf_acpi::madt_gic::discovered().is_some_and(|madt| cppc::register_acpi(&madt)) {
-        return;
-    }
-    let Some(blob) = narf_bus::of_cpu::boot_blob() else {
-        return;
-    };
-    let count = narf_lib::smp::cpu_count();
-    let affinity = narf_arch::aarch64::cpu::mpidr_aff_of;
-    let logical = |aff: u32| (0..count).find(|&cpu| affinity(cpu) == Some(aff));
-    opp::register_devicetree(blob, &logical);
 }

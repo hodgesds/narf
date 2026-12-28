@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
-// Related Linux source (v7.0): arch/arm64/kernel/cpufeature.c.
+// Related Linux source (v7.4): arch/arm64/kernel/cpufeature.c.
 
 //! What all CPUs have in common.
 //!
@@ -202,7 +202,7 @@ pub fn ctr_el0() -> u64 {
     }
 }
 
-/// Add the running CPU (`cpuinfo_store_boot_cpu`, `cpuinfo_store_cpu`). The boot
+/// Add the running CPU (`cpuinfo_store_cpu`, `update_cpu_features`). The boot
 /// CPU is first, and brings up the others one at a time.
 ///
 /// Returns false for a CPU that came after [`finalize`] and lacks something that
@@ -210,6 +210,7 @@ pub fn ctr_el0() -> u64 {
 /// (`verify_local_cpu_capabilities`, `cpu_die_early`).
 #[must_use]
 pub fn add_current_cpu() -> bool {
+    super::cpu_errata::add_current_cpu();
     let own = IdRegs::current();
     let before = common();
     if FINAL.load(Ordering::Acquire) {

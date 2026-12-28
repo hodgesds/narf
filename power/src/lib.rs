@@ -36,14 +36,18 @@ pub mod autosleep;
 pub mod battery;
 pub mod battery_quirks;
 pub mod button;
+pub mod cppc_acpi;
+pub mod cppc_cpufreq;
 #[cfg(target_arch = "x86_64")]
 pub mod cpu_frequency;
 #[cfg(target_arch = "x86_64")]
 pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
+mod cpufreq_common;
 pub mod cpufreq_drivers;
 pub mod cpufreq_module_packaging;
+pub mod cpufreq_policy;
 pub mod cpufreq_pss_fallback;
 pub mod cpufreq_scmi_admission;
 mod creator;
@@ -54,6 +58,7 @@ pub mod energy_model;
 pub mod freezer;
 #[cfg(target_arch = "x86_64")]
 pub mod freq_invariance;
+pub mod freq_scale;
 pub mod hibernate;
 pub mod laptop_state;
 pub mod lps0;
@@ -61,6 +66,7 @@ pub mod mem_sleep;
 pub mod monitor;
 pub mod nonboot_cpu;
 pub mod orderly;
+pub mod pcc;
 pub mod pci_acpi;
 pub mod pci_firmware;
 pub mod pci_intx;
@@ -100,7 +106,6 @@ pub mod watchdog;
 #[cfg(target_arch = "x86_64")]
 pub mod cppc;
 
-#[cfg(target_arch = "x86_64")]
 pub mod cpu_online;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
@@ -125,6 +130,8 @@ pub mod powercap;
 pub mod pstate;
 #[cfg(target_arch = "x86_64")]
 pub mod rapl;
+#[cfg(target_arch = "x86_64")]
+pub mod therm_throt;
 
 #[cfg(feature = "ctap-e2e")]
 mod ctap_e2e;
@@ -286,11 +293,21 @@ pub fn register_initcalls() {
         energy_model::init();
         InitResult::Ok
     });
-    // After sysfs, which gives the CPUs the capacities of the devicetree.
+    // `cppc_cpufreq_init`, and the policies of whichever cpufreq driver came first.
+    // The others are in drivers/platform: `scmi-cpufreq` binds at Stage::Device, and
+    // `cpufreq-dt` before this. After sysfs, which gives the CPUs the capacities of
+    // the devicetree.
     #[cfg(target_arch = "aarch64")]
-    narf_init::register(Stage::Late, "energy-model-cpus", || {
-        energy_model::register_firmware();
-        InitResult::Ok
+    narf_init::register(Stage::Late, "cpufreq", || {
+        if let Some(madt) = narf_acpi::madt_gic::discovered() {
+            cppc_acpi::discover(&madt);
+            cppc_cpufreq::init_capacities();
+            cppc_cpufreq::register();
+        }
+        match cpufreq_policy::start() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        }
     });
     // `pm_debugfs_init`: /sys/kernel/debug/suspend_stats.
     narf_init::register(Stage::Late, "suspend-stats-debugfs", || {
@@ -629,6 +646,17 @@ pub fn register_initcalls() {
         cpu_frequency::start();
         InitResult::Ok
     });
+    // Intel's thermal interrupt, before `cpufreq-init`, whose HWP notification
+    // comes through it. So a CPU that comes online has it first as well.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Late,
+        "thermal-throttle",
+        || match therm_throt::init() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        },
+    );
     // CPUFreq bring-up. Runs after `cpu-pstate` (Stage::Subsys). On
     // amd-pstate this registers the driver: every online CPU's policy is
     // brought up and its request written on that CPU. On HWP it lights
@@ -656,7 +684,6 @@ pub fn register_initcalls() {
         Err(_) => InitResult::Ok,
     });
     // /sys/devices/system/cpu/cpu<N>/online.
-    #[cfg(target_arch = "x86_64")]
     narf_init::register(
         Stage::Late,
         "cpu-hotplug-sysfs",

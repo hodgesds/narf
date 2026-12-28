@@ -30,9 +30,10 @@
 //! `/sys/class/devfreq` exists and is empty, as on such a Linux system;
 //! the framework is exercised by the kernel-test fake device only. A
 //! passive device that follows the CPU needs a [`CpufreqSource`]
-//! (per-policy frequencies and CPU OPP tables), which no cpufreq backend
-//! installs yet: such a device fails to start with `-EPROBE_DEFER`
-//! ([`FsError::WouldBlock`]), as Linux's does without a policy.
+//! (per-policy frequencies and CPU OPP tables). [`crate::cpufreq_policy`]
+//! installs none, for there is no such device: one fails to start with
+//! `-EPROBE_DEFER` ([`FsError::WouldBlock`]), as Linux's does without a
+//! policy.
 //!
 //! # Locking
 //!
@@ -677,9 +678,13 @@ impl DevfreqWork {
         df: Weak<Devfreq>,
         domain: narf_lib::id::DomainId,
     ) -> usize {
-        let w: &'static DevfreqWork = Box::leak(Box::new(DevfreqWork {
-            dw: DelayedWork::new_in_domain(WorkFn::Async(f), deferrable, domain),
-            df,
+        // Shared: the wheel and the workqueue link it, whichever protection
+        // domain the driver runs in.
+        let w: &'static DevfreqWork = Box::leak(narf_lib::sync::with_shared_alloc(|| {
+            Box::new(DevfreqWork {
+                dw: DelayedWork::new_in_domain(WorkFn::Async(f), deferrable, domain),
+                df,
+            })
         }));
         w as *const DevfreqWork as usize
     }

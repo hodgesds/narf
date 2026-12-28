@@ -354,11 +354,11 @@ APERF and MPERF, with interrupts masked, and reports their ratio to that of the
 highest frequency (Linux `arch_scale_freq_tick`). That one is the turbo frequency
 for four cores on Intel, or the base frequency without turbo (`no_turbo`). On AMD it
 is the middle between the nominal and the highest one, from CAP1 or from `_CPC`.
-Where this is not known, and on aarch64, every CPU counts as at its highest
-frequency. So it does, for good, after a read that failed or made no sense; a
-read that failed also stops the counts kept for `/proc/cpuinfo`.
+Where this is not known, every CPU counts as at its highest frequency. So it does,
+for good, after a read that failed or made no sense; a read that failed also stops
+the counts kept for `/proc/cpuinfo`. aarch64 has `freq_scale` for this (below).
 
-Each logical CPU has a directory at `/sys/devices/system/cpu/cpufreq/policyN`.
+On x86 each logical CPU has a directory at `/sys/devices/system/cpu/cpufreq/policyN`.
 The `cpuN/cpufreq` symlink resolves to the same directory. It carries
 the measured frequency and the Linux cpufreq policy controls, registered by
 `sysfs_bridge::register_cpufreq_sysfs()` from the `cpufreq-init` initcall
@@ -377,7 +377,7 @@ performance, from `_CPC` or, without one or when it says 255, from
 differ, asym packing is turned on (`sched_set_itmt_support`). On a hybrid part
 whose cores have one thread each, the same HWP values become the CPUs'
 capacities instead (`hybrid_init_cpu_capacity_scaling`), with `no_turbo` the
-base performance (`max_pstate_physical`), and each CPU's frequency is measured
+guaranteed performance, and each CPU's frequency is measured
 against its own highest one (`arch_set_cpu_capacity`). `intel_pstate=no_cas` on
 the command line keeps the ranking. When a CPU comes online or the machine wakes
 up from sleep, the CPU's governor worker turns HWP on again, reads what the CPU
@@ -394,14 +394,12 @@ the governor of every CPU is `schedutil`.
 **The HWP notification** (`power/src/hwp_notify.rs`). A CPU with
 `X86_FEATURE_HWP_NOTIFY` interrupts when its guaranteed performance changes, and
 with `X86_FEATURE_HWP_HIGHEST_PERF_CHANGE` when its highest one does
-(`intel_pstate_enable_hwp_interrupt`). The interrupt comes through the thermal LVT
-entry (`narf_interrupts::x86_64::apic::enable_thermal_lvt`, vector 0xfa, `TRM` in
-`/proc/interrupts`), unless firmware takes thermal events in SMIs. 10 ms later the
-CPU's governor worker takes the capabilities over: `cpuinfo_max_freq`, the
-policy's limits and the request, capacity and rank follow
-(`intel_pstate_notify_work`). It then clears `IA32_HWP_STATUS`, before which the
-CPU does not interrupt again. The interrupt is off while the machine sleeps and
-while the CPU is offline.
+(`intel_pstate_enable_hwp_interrupt`). It is the thermal interrupt (§3.4c), whose
+handler asks for it first (`notify_hwp_interrupt`). 10 ms later the CPU's governor
+worker takes the capabilities over: `cpuinfo_max_freq`, the policy's limits and the
+request, capacity and rank follow (`intel_pstate_notify_work`). It then clears
+`IA32_HWP_STATUS`, before which the CPU does not interrupt again. The interrupt is
+off while the machine sleeps and while the CPU is offline.
 
 **A CPU goes offline** (`cpufreq_offline`, `cpufreq_online`; a step of
 `narf_scheduler::cpu_hotplug`). Before it stops, a CPU with an HWP policy asks for
@@ -419,6 +417,90 @@ half way to the guaranteed performance, then that, then the maximum
 (`intel_pstate_hwp_boost_up`). The minimum goes back at the first tick after 3 ms
 without one. Not under the `performance` and `userspace` policies. It is 1 at boot
 where the FADT says enterprise or performance server.
+
+**cpufreq on aarch64** (`power/src/cpufreq_policy.rs`, Linux
+`drivers/cpufreq/cpufreq.c`). These drivers are told a frequency, and the CPUs that
+change theirs together share a policy.
+
+```rust
+pub trait Driver { fn name(&self) -> &'static str; fn flags(&self) -> Flags;
+    fn init(&self, cpu: u32) -> Result<Setup, CpuFreqError>; }
+pub struct Setup { cpus: CpuMask, table: Vec<Frequency>, range: (u32, u32), transition_latency_ns: u32,
+    transition_delay_us: u32, any_cpu: bool, fast_switch: bool, suspend_khz: u32, boost: bool, ops: Box<dyn PolicyOps> }
+pub trait PolicyOps { get, target, fast_switch, highest, online, offline, register_energy_model, created, attributes }
+/// `cpufreq_register_driver`. `Exists` if another one was first.
+pub fn register_driver(driver: Arc<dyn Driver>) -> Result<(), CpuFreqError>;
+/// All drivers that come with the kernel had their chance.
+pub fn start() -> bool;
+pub fn policy(cpu: u32) -> Option<Arc<CpuPolicy>>;  pub fn driver_name() -> Option<&'static str>;
+impl CpuPolicy { pub fn set_driver_max(&self, khz: u32); }     // any context
+pub fn set_thermal_limit_permille(permille: u16);
+```
+
+| Driver | Machines | Sets the frequency | Registers |
+|--------|----------|--------------------|-----------|
+| `scmi` (`drivers/platform/src/scmi_cpufreq.rs`) | the CPUs are in performance domains of SCMI firmware | a message, or a fast channel, which schedutil uses straight from the scheduler | when the SCMI node binds (`Stage::Device`) |
+| `cpufreq-dt` (`drivers/platform/src/cpufreq_dt.rs`) | operating points in the devicetree, or a Raspberry Pi | the clock of the CPU (`narf_clk`) and its supply (`narf_regulator`), the voltage first on the way up | `Stage::Late` |
+| `cppc_cpufreq` (`power/src/cppc_cpufreq.rs`) | ACPI with a `_CPC` for every CPU | the desired performance, in memory or in a PCC subspace of the types 0 to 3 | `Stage::Late`, after `cpufreq-dt` |
+
+The first driver that registers gets the CPUs. The initcall `cpufreq` (`Stage::Late`)
+then makes the policies. A clock that a module registers later still brings
+`cpufreq-dt`, which looks again after each walk of the devicetree.
+`cpufreq.off=1` on the command line leaves the machine without cpufreq. Without a
+driver there is no policy, no task and no hook, and `cpufreq/` stays empty.
+
+- *Limits.* A policy keeps between `scaling_min_freq` and `scaling_max_freq` of the
+  user, below what the driver allows (a limit notification of SCMI firmware) and
+  below what passive cooling leaves. The scheduler counts what the limit takes as
+  lost capacity (`narf_scheduler::cpu_capacity::set_cpu_limit`, Linux
+  `cpufreq_update_pressure`).
+- *Governors.* `schedutil` is the default one. The scheduler calls it as the
+  utilisation of a CPU may have changed (`narf_scheduler::cpufreq`, `scheduler/`
+  §3.2). Not sooner than `rate_limit_us` after its last change it takes the CPU of
+  the policy that needs most (`sugov_next_freq_shared`), and has a driver with
+  `fast_switch` change the frequency there and then, or else the policy's task.
+  A hint of the scheduling policy (`FreqHint`) takes the place of the load.
+  `ondemand` and `conservative` sample how long the CPUs were idle, in the policy's
+  task. `userspace`, `performance` and `powersave` are there too.
+  `cpufreq.default_governor=` names another default.
+- *Files.* `/sys/devices/system/cpu/cpufreq/policy<N>/` has Linux's names, with
+  `stats/`, `boost`, and the tunables of the governor. Those are in
+  `cpufreq/<governor>/` for all policies, or in the directory of each policy with
+  `scmi` and on one machine with `cpufreq-dt` (`CPUFREQ_HAVE_GOVERNOR_PER_POLICY`).
+  `cpufreq/boost` allows the frequencies above the sustained one, and leaves
+  `scaling_max_freq` as the user has set it. The files of a policy without an online
+  CPU fail with EBUSY.
+- *`cppc_cpufreq`.* The limits of the policy go to the minimum and maximum
+  performance registers with each change, and as `auto_select` has the CPU choose its
+  performance itself. `scaling_min_freq` starts with the lowest performance that is
+  efficient, not the lowest one. `perf_limited` shows whether something kept the CPU
+  slower than it was to be, and `3` written there clears it. The driver turns CPPC on
+  where a CPU has a register for that. A `_CPC` counts only if its registers can be
+  used as it describes them (`power/src/cppc_acpi/layout.rs`): each in whole accesses
+  at an aligned address, both limits or none, and none that is written where another
+  register of any CPU has its bits. An optional register that fails this counts as not
+  there. I/O ports are not used.
+- *Hotplug and sleep.* The governor stops while the CPUs of the policy change. When
+  the last one goes the driver is told, and the policy keeps its governor and
+  limits. Before the devices go to sleep all governors stop, and the frequency goes
+  to that of `opp-suspend`. A governor that is chosen from then on starts as the
+  machine wakes up.
+- *Locks.* `CpuPolicy::state` is a sleeping mutex (`policy->rwsem`), and the driver
+  is called under it. A governor that changes the frequency from the scheduler has
+  a spinlock of its own that masks interrupts. The driver then writes one register
+  or one word of shared memory, and sends no message.
+
+**How fast an aarch64 CPU runs** (`power/src/freq_scale.rs`, Linux
+`drivers/base/arch_topology.c`, `arch/arm64/kernel/topology.c`). The load averages
+count time by the frequency that the CPU had. Its activity monitors tell it (the
+fixed counters of `FEAT_AMU` for core and constant cycles, read in the CPU's tick
+and as it goes idle, but not on CPUs where an erratum has one of them count
+wrongly), or the feedback counters of the CPPC, or else the frequency
+that the driver has set. Feedback counters in a PCC subspace take a command in a
+task for each tick and are used only with `cppc_cpufreq.fie_disabled=0`. No event
+counter of the PMU is used. `cpuinfo_avg_freq` shows what the activity monitors
+say. The capacities of a devicetree belong to the highest frequency of each CPU:
+that is the rate of its clock until all CPUs have a policy.
 
 **The energy model of the CPUs** (`power/src/energy_model.rs`, Linux
 `kernel/power/energy_model.c`).
@@ -448,23 +530,19 @@ a model, no devfreq devices.
 | Source | Linux | When |
 |--------|-------|------|
 | Intel hybrid parts (`hybrid_capacity.rs`) | `hybrid_register_perf_domain` | with the capacities |
-| Devicetree operating points (`energy_model/opp.rs`) | `dev_pm_opp_of_register_em` | aarch64 boot (`Stage::Late`) |
-| ACPI `_CPC`, `_PSD` and the MADT's efficiency classes (`energy_model/cppc.rs`) | `cppc_cpufreq_register_em` | aarch64 boot (`Stage::Late`) |
-| SCMI performance domains (`cpufreq_scmi_admission.rs`) | `scmi_cpufreq_register_em` | when the SCMI node binds (`drivers/platform/src/scmi_perf.rs`, `Stage::Device`) |
+| Devicetree operating points (`energy_model/opp.rs`) | `dev_pm_opp_of_register_em` | with a policy of `cpufreq-dt` |
+| ACPI `_CPC`, `_PSD` and the MADT's efficiency classes (`energy_model/cppc.rs`) | `cppc_cpufreq_register_em` | with a policy of `cppc_cpufreq` |
+| SCMI performance domains (`cpufreq_scmi_admission.rs`) | `scmi_cpufreq_register_em` | with a policy of `scmi` |
 
-In Linux the last three are asked for by the cpufreq driver. NARF has none on
-aarch64, so there the tables are made, and no governor follows the load, which
-energy aware scheduling needs. SCMI comes first: its CPUs keep that model. The
-devicetree says which domain a CPU is in (`clocks`, or `power-domains` with the
-name `perf`), and an `opp-shared` table can join domains; the firmware gives the
-levels, their power and its unit, without which there is no model. An SCMI node
-binds once the driver of its mailbox has registered a doorbell.
+With SCMI the devicetree says which domain a CPU is in (`clocks`, or
+`power-domains` with the name `perf`), and an `opp-shared` table can join domains;
+the firmware gives the levels, their power and its unit, without which there is no
+model.
 
 The power of an operating point is its `opp-microwatt`, or
-`dynamic-power-coefficient * V^2 * f`. On a machine with ACPI
-the `_CPC` gives the capacities too (`topology_init_cpu_capacity_cppc`). It is read
-from integers and memory; a register in a PCC subspace cannot be read, and leaves
-every CPU at 1024 with no model. Where the highest performance of a `_CPC` rounds
+`dynamic-power-coefficient * V^2 * f`. On a machine with ACPI the `_CPC` gives the
+capacities too (`topology_init_cpu_capacity_cppc`), from integers, memory or a PCC
+subspace (`power/src/cppc_acpi.rs`). Where the highest performance of a `_CPC` rounds
 to more than its highest step, for which Linux looks without an end, it is taken as
 that step.
 
@@ -873,10 +951,8 @@ registration re-resolve on late load (Linux cpu-drivers.rst §1.2),
 and the kind-vs-hardware `-ENODEV` check. The `_PSS` backend is
 still a stub (`read_pss_package` returns `None`, `write_desired_pss`
 is a deferred no-op) and is not a module candidate until the backend
-is real. There is no aarch64 cpufreq backend: of SCMI's performance
-protocol only discovery is there, for the energy model (§3.2);
-an ARM driver needs a different export set, designed when a backend
-exists.
+is real. The kinds are all x86's. On aarch64 the registration answers
+`-ENODEV`: the drivers above are built in.
 
 ### 3.3 Suspend / resume
 
@@ -2273,10 +2349,66 @@ the next update, that work, or `flush_pending_update` (which the
 LINUX-GAP: NARF drives no devfreq-capable hardware (no SoC GPU, memory
 controller, bus monitor, interconnect, and no driver for the SCMI
 performance domains of devices), so no device registers outside
-kernel tests and `/sys/class/devfreq` stays empty; no cpufreq backend
-installs a `CpufreqSource` (no CPU OPP tables), so a CPU-following passive
+kernel tests and `/sys/class/devfreq` stays empty; `cpufreq_policy`
+installs no `CpufreqSource`, so a CPU-following passive
 device fails with `-EPROBE_DEFER`; class devices have no `power/` group;
 `/sys/class/devfreq-event` is absent (no event provider).
+
+### 3.4c Intel's thermal interrupt (x86_64)
+
+`power/src/therm_throt.rs`, Linux `drivers/thermal/intel/therm_throt.c`.
+
+```rust
+pub fn init() -> bool;                       // the `thermal-throttle` initcall (Stage::Late)
+pub struct ThresholdHooks { core: Option<fn(u64)>, package: Option<fn(u64)>,
+    package_rate_control: Option<fn() -> bool> }   // platform_thermal_notify and so on
+pub fn set_threshold_hooks(hooks: ThresholdHooks);
+```
+
+An Intel CPU with `X86_FEATURE_ACPI` and `X86_FEATURE_ACC` interrupts when it
+begins to throttle because of its temperature (PROCHOT) and when it stops, for
+itself and, with `X86_FEATURE_PTS`, for its package. With `int_pln_enable` on the
+command line it does so for its power limit as well (`X86_FEATURE_PLN`). The
+interrupt is the thermal LVT entry's: vector 0xfa, `TRM` in `/proc/interrupts`. Its
+handler (`intel_thermal_interrupt`) asks for the HWP notification (§3.2), then for
+the core and then for the package.
+
+- **Firmware first.** The entry is read on the boot CPU before the APIC is set up
+  (`therm_lvt_init`). Where firmware had it as an SMI and has TM1 on, every CPU gets
+  firmware's value back, and the kernel hears of none of these events
+  (`intel_init_thermal`).
+- **Counts.** `/sys/devices/system/cpu/cpu<N>/thermal_throttle/` has
+  `core_throttle_count`, `core_throttle_max_time_ms` and
+  `core_throttle_total_time_ms`, the same three for `package_`, and with
+  `int_pln_enable` `core_power_limit_count` and `package_power_limit_count`. A CPU
+  that is more than 10 degrees below its limit when the handler runs had a short
+  spike. It is counted, and nothing more.
+- **While the CPU is hot** a work on it reads the temperature once a second
+  (`throttle_active_work`). It clears the PROCHOT log bit and no other
+  (`thermal_clear_package_intr_status`). When the average of the last three readings
+  is hotter than the one before, the log says that the CPU is throttled, at most
+  every five minutes. The work ends with the first reading that is cooler than at the
+  interrupt, with no PROCHOT since the last one, and the log says so if it said the
+  other.
+- **Thresholds.** Whoever sets the temperature thresholds of a CPU hears of them
+  through its hooks, in the interrupt.
+- **One CPU for the package.** With `X86_FEATURE_DPTI` the interrupts of a package go
+  to the first of its CPUs that comes online, instead of to every one
+  (`enable_directed_thermal_pkg_intr`). The hardware has 15 ms to acknowledge it. If it
+  does not, every CPU gets them, for good. When that CPU goes offline, another one of
+  the package takes them over, or if that fails every one gets them. They are not
+  directed while the machine sleeps, but for suspend-to-idle, and after it shuts down.
+- **CPU hotplug and sleep.** This is a step of `narf_scheduler::cpu_hotplug`,
+  registered before that of cpufreq. A CPU that goes offline masks the entry, and its
+  works and its directory go (`thermal_throttle_offline`). The counts stay. A sleep
+  other than suspend-to-idle does the same with every CPU but the boot CPU. After any
+  sleep each CPU, the boot CPU too, has its registers written again.
+- **Locks.** A CPU's counts are under a lock of their own, which its handler takes. It
+  is not held while a call to another CPU is waited for, and what such a call runs
+  does not take it. The timer wheel's locks are taken inside it.
+
+A machine without these features has no handler and no directory, and none of its
+registers is touched.
 
 ### 3.5 Runtime PM for devices
 
@@ -3024,14 +3156,14 @@ narf.resume_offset=<block>` (4 KiB units), Linux's `resume=` and
 pub const DEFAULT_IMAGE_PATH: &str = "/hibernate.img";      // narf.hibernate_file= overrides
 pub fn policy() -> PolicyLevel;                              // narf.hibernate_policy=off, else Tpm
 pub fn available() -> bool;                                  // hibernation_available: arch restore + (TPM or off)
-pub enum HibernateError { AuthorityRevoked, Busy, SecondaryCpus(u32), NoTpm, ImageFile(..), Freeze(..),
+pub enum HibernateError { AuthorityRevoked, Busy, SecondaryCpus(u32), NoCpuHotplug, NoTpm, ImageFile(..), Freeze(..),
                           Devices, Snapshot(..), Arch(..), Seal(..) }
 pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError>;  // hibernate()
 pub enum ResumeSkip { NotConfigured, SecondaryCpus(u32), NoDevice(String), NoImage, Refused(..),
                       Payload(..), MemoryMapChanged, OffPolicyRefused, Stale, Arch(..), Devices, Store }
 pub fn software_resume() -> ResumeSkip;                      // a Stage::Late initcall
 // narf_power::hibernate::arch
-pub const SUPPORTED: bool;                                   // x86_64 today
+pub const SUPPORTED: bool;                                   // x86_64 and aarch64
 pub struct ArchRecord { pub entry: u64, pub page_table: u64 }  // in PayloadHeader::arch
 pub unsafe fn capture<R>(snapshot: impl FnOnce(ArchRecord) -> R) -> Result<Captured<R>, ArchError>;
 pub unsafe fn restore(record, ram, first_pb_phys, safe: &mut dyn SafeFrames) -> Result<Infallible, ArchError>;
@@ -3124,11 +3256,14 @@ After the devices freeze, no task begins a firmware method any more and those
 that run end (`narf_aml::sync::stop_evaluations`; `FirmwareBusy` if one does not
 within `pm_freeze_timeout`). Then each secondary CPU is parked between polls with
 its queue intact and stopped (`cpu_lifecycle::cpu_park`, `stop_parked`,
-scheduler §3.5.1). The image is written on the boot CPU alone. The
-restored image restarts the CPUs before its devices' restore callbacks;
-a failure restarts them before thawing. The resume stops the boot kernel's
-own secondary CPUs before the jump, so none of them runs code the image
-overwrites.
+scheduler §3.5.1). If one of them cannot be stopped, as an aarch64 CPU of a spin
+table, or one that never came online may still run in the kernel
+(`cpu_lifecycle::cpus_are_stuck`), there is no hibernation (`NoCpuHotplug`, Linux
+`cpus_are_stuck_in_kernel`).
+The image is written on the boot CPU alone. The restored image restarts the CPUs
+before its devices' restore callbacks; a failure restarts them before thawing. The
+resume stops the boot kernel's own secondary CPUs before the jump, so none of them
+runs code the image overwrites.
 
 Every CPU leaves its perf counters before it loses them
 (`narf_lib::perf::cpu_down`): the boot CPU in the syscore phase of S3 and
@@ -3137,9 +3272,6 @@ before it stops. `cpu_up` puts its events back on counters. For S3 and
 hibernation the secondary CPUs are unplugged, which ends the perf events of
 those CPUs as Linux's CPU hotplug does; s2idle, where Linux keeps them online,
 keeps their events (`disable_nonboot_cpus(unplug)`).
-
-aarch64 has no restore yet: `SUPPORTED` is false there, and both entry
-points refuse up front.
 
 #### 3.6.1 Power-off paths vs Linux
 

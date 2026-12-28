@@ -94,8 +94,8 @@ in `scheduler/specification/scheduling-policies.md` §5.1.
 parameters of the CPU's deadline server in ns
 (`narf_scheduler::deadline::set_fair_server_params`). A write is a decimal number;
 `EINVAL` for more runtime than period or a period outside of 100 us to 4.194304 s,
-`EBUSY` when the CPUs have promised too much, and a runtime of 0 switches the
-server off.
+`EBUSY` when the CPUs have promised too much or the CPU is offline, and a runtime
+of 0 switches the server off.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 
@@ -3187,6 +3187,8 @@ CPU sysfs exposes the online logical CPU list and, for each CPU, its
 package-relative core ID, physical package ID and sibling masks in Linux
 hexadecimal and CPU-list formats. `thread_siblings` aliases `core_cpus`;
 `core_siblings` aliases `package_cpus`. Both include online members only.
+A CPU that can be taken offline has a writable `online` (scheduler §3.5), and a
+CPU that cannot, such as the boot CPU, has none.
 On x86 with extended CPUID topology and a complete MADT logical CPU map,
 socket, die and SMT membership follow the hardware APIC address layout.
 `die_id` is the system-wide APIC die ID. `die_cpus` and `die_cpus_list`
@@ -3274,10 +3276,13 @@ description is missing or incomplete. `cpu<N>/cpu_capacity`, on both
 architectures, is the capacity that the scheduler uses
 (`narf_scheduler::cpu_capacity`), 1024 for the best CPU and for equal ones. On
 arm64 it is `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to
-1024, or with ACPI the highest performance in the CPUs' `_CPC`, scaled alike.
+1024 after each value is multiplied by the highest frequency of its CPU, or with
+ACPI the highest performance in the CPUs' `_CPC`, scaled alike.
 `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
 registers the CPU recorded, by the first of which perf finds its event tables;
-`smidr_el1` is absent. The global `cpufreq/` exists with no driver.
+`regs/` is there while the CPU is online, and `smidr_el1` is absent. The global
+`cpufreq/` exists without a driver too, and is empty then; `power/` §3.2 has the
+files of the policies.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
@@ -4950,6 +4955,8 @@ with the types, limits and modes of `kernel/rcu/tree.c`.
 vector that has `/proc/irq/<n>/` and is added and removed with it, from
 interrupts §3's `irq_desc::describe`. `/proc/interrupts` prints the same
 chip, hwirq, flow and actions after each line's counts (`irq_seq_show`).
+Intel's thermal interrupt has no such line there, but is counted in `TRM`
+(`arch_show_interrupts`).
 `/sys/devices/system/clocksource/clocksource0/` carries `current_clocksource`
 (0644; a store is `sysfs_get_uname`, `EINVAL` when empty or ≥ 32 bytes, then
 records the override), `available_clocksource` (names each followed by a
@@ -5189,7 +5196,9 @@ administers the namespace the owner's mode bits (`net_ctl_permissions`).
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
-selected namespace, including implicit all-hosts and all-nodes groups.
+selected namespace, including implicit all-hosts and all-nodes groups, and in `igmp6`
+the solicited-node groups of the addresses and those of all routers. `mcfilter6` has its
+heading alone.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
 congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,
@@ -5213,9 +5222,11 @@ pages of a protocol in all namespaces, and `orphan` its closed connections
 (`narf_net::sk_mem`, `narf_net::tcp::mem`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
-does not count. `/proc/net/snmp6` uses Linux's one-counter-per-line
-format. Both consume the namespace-scoped SNMP snapshot and leave unavailable
-extended statistics at zero.
+does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavailable
+extended statistics at zero. `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>` use
+Linux's one-counter-per-line format; `procfs::net::install_snmp6(fn(ns,
+Option<device>) -> String)` installs what they show. A program sees in `dev_snmp6` the
+devices of its network namespace, by their names there.
 The supported surface and known partial projections are tracked in
 `filesystem/PROCFS_LINUX_COMPAT_AUDIT.md`.
 
@@ -5509,13 +5520,16 @@ device's, and those that the socket layer registers for itself
 (`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
 `net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each
-network namespace. The initial namespace may write everything, another one the keys
-of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:
+its `all`, `default` and `lo` too, which a new namespace starts with as
+`net/core/devconf_inherit_init_net` says, and which its root may write
+(`narf_lib::sysctl::ipv6`). Of the rest the initial namespace may write everything,
+another one the keys of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
 device that is gone is `ENOENT`; reads are not restricted. `conf` has the
 directories of the devices of the reader's namespace, `all`, `default` and `lo`
 only: `install_device_names(DeviceNames { net, key, shown })` tells the namespace of a
 device, its key from its name, and its name from its key. A
-device's file in `/proc/net/bonding` and `/proc/net/vlan` is in that of its
+device's file in `/proc/net/bonding`, `/proc/net/vlan` and `/proc/net/dev_snmp6` is in that of its
 namespace only (`ProcFile::net_ns_id`).
 
 ### 3.13 Pid sysctls

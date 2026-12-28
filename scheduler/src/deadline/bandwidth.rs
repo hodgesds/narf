@@ -114,10 +114,19 @@ fn sub(sum: &AtomicU64, bandwidth: u64) {
     });
 }
 
+fn went_offline(cpu: usize) -> bool {
+    cpu_state(CpuId(cpu as u32)) == CpuState::Offline
+}
+
+/// Whether `cpu` is one of [`cpus`].
+pub(super) fn has_part(cpu: usize) -> bool {
+    narf_lib::smp::is_online(cpu as u32) && !went_offline(cpu)
+}
+
 /// The CPUs that have a part in it (`cpu_active_mask`).
 fn cpus() -> CpuMask {
     let online = narf_lib::smp::online_bitmap();
-    let offline = |&cpu: &usize| cpu_state(CpuId(cpu as u32)) == CpuState::Offline;
+    let offline = |&cpu: &usize| went_offline(cpu);
     let gone: CpuMask = online.iter().filter(offline).collect();
     online.and_not(&gone)
 }
@@ -368,6 +377,12 @@ impl Reservation {
     /// `task_non_contending`. The bandwidth stays in use until the 0-lag time.
     pub(super) fn rest(&mut self, now: u64) {
         if self.activity != Activity::Contending {
+            return;
+        }
+        if self.se.params.runtime == 0 {
+            // "If this is a non-deadline task that has been boosted, do
+            // nothing". It has no bandwidth.
+            self.activity = Activity::Inactive;
             return;
         }
         self.activity = Activity::NonContending;

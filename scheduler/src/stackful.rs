@@ -5056,7 +5056,9 @@ pub fn current_realtime_runtime_ns() -> u64 {
     }
     // SAFETY: the in-flight poll on this CPU pins its KernelTask.
     let task = unsafe { &*ptr };
-    let Some(control) = task.user_scheduling.as_ref().filter(|c| c.is_rt_or_dl()) else {
+    let control = task.user_scheduling.as_ref();
+    // Linux `watchdog` is for realtime tasks, not for deadline ones.
+    let Some(control) = control.filter(|c| c.is_rt_or_dl() && !c.is_deadline()) else {
         return 0;
     };
     let elapsed = narf_time::now_cycles().saturating_sub(task.tsc_started.load(Ordering::Acquire));

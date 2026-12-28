@@ -311,12 +311,13 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                 };
                 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
                 let mut errqueue = false;
+                let family = sock.family();
                 // kTLS: `TLS_GET_RECORD_TYPE` and `MSG_EOR`.
                 let mut tls_flags = 0;
                 let ancillary_truncated = if let Some((records, extra)) = sock.ktls_recv_cmsgs() {
                     tls_flags = extra;
                     put_cmsgs(msg_ptr, &records)
-                } else if sock.domain == crate::socket::AF_INET {
+                } else if family == crate::socket::AF_INET {
                     let rx = sock.take_inet4_recv_ancillary();
                     // MSG_ERRQUEUE: the errqueue recv stashed a queued
                     // extended error — `ip_recv_error` emits it as the
@@ -327,7 +328,7 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                     match sock.take_inet_err_ancillary() {
                         Some(crate::socket::ErrQueueEntry::Ext(ext)) => {
                             errqueue = true;
-                            install_ipv4_errqueue(msg_ptr, ext)
+                            put_cmsgs(msg_ptr, &[ext.cmsg(family)])
                         }
                         Some(crate::socket::ErrQueueEntry::Ext6(ext)) => {
                             errqueue = true;
@@ -354,11 +355,11 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                             ),
                         },
                     }
-                } else if sock.domain == crate::socket::AF_INET6 {
+                } else if family == crate::socket::AF_INET6 {
                     match sock.take_inet_err_ancillary() {
                         Some(crate::socket::ErrQueueEntry::Ext(ext)) => {
                             errqueue = true;
-                            install_ipv4_errqueue(msg_ptr, ext)
+                            put_cmsgs(msg_ptr, &[ext.cmsg(family)])
                         }
                         Some(crate::socket::ErrQueueEntry::Ext6(ext)) => {
                             errqueue = true;
@@ -367,22 +368,19 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                         // `ipv6_recv_error` for a timestamp report.
                         Some(crate::socket::ErrQueueEntry::Tstamp(skb)) => {
                             errqueue = true;
-                            put_cmsgs(msg_ptr, &sock.ipv6_recv_error_tstamp_cmsgs(&skb))
+                            let opts = sock.inet4_cmsg_options();
+                            let records = sock.ipv6_recv_error_tstamp_cmsgs(&skb, |rx, out| {
+                                push_ip_cmsgs(out, rx, opts)
+                            });
+                            put_cmsgs(msg_ptr, &records)
                         }
                         None => match sock.take_tcp_recv_tstamp() {
                             Some(records) => put_cmsgs(msg_ptr, &records),
-                            None => {
-                                let (pktinfo, hoplimit, tclass) = sock.inet6_ancillary_options();
-                                install_ipv6_ancillary(
-                                    msg_ptr,
-                                    &sock,
-                                    sock.take_inet6_recv_ancillary(),
-                                    pktinfo,
-                                    hoplimit,
-                                    tclass,
-                                    sock.udp_gro_enabled(),
-                                )
-                            }
+                            None => install_ipv6_ancillary(
+                                msg_ptr,
+                                &sock,
+                                sock.take_inet6_recv_ancillary(),
+                            ),
                         },
                     }
                 } else {

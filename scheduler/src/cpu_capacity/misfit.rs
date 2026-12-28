@@ -4,16 +4,16 @@
 // Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
 // Linux sources for portions of this file:
 // - kernel/sched/fair.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/kernel/sched/fair.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/fair.c
 //   Original authors: Ingo Molnar, Peter Zijlstra
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28. update_misfit_status, check_misfit_status,
 // check_cpu_capacity, should_we_balance, update_sg_lb_stats,
 // update_sd_pick_busiest, sched_balance_find_src_group,
-// sched_balance_find_src_rq, need_active_balance and the order of the CPUs in
-// _nohz_idle_balance are adapted from that file, as far as they decide about
-// group_misfit_task. The CPU that has the task works out on its own tick what
-// the idle CPUs would do, instead of waking one that does it for all.
+// sched_balance_find_src_rq, need_active_balance, find_new_ilb and the order of
+// the CPUs in _nohz_idle_balance are adapted from that file, as far as they
+// decide about group_misfit_task. The CPU that has the task works out on its own
+// tick what the idle CPUs would do, instead of waking one that does it for all.
 
 //! The balance for a task that is too big for the CPU it runs on
 //! (`group_misfit_task`).
@@ -23,8 +23,8 @@
 //! first idle CPU (`kick_ilb`), which runs a balance pass for every idle one.
 //! A pass goes up the domains of its CPU ([`Pass::source`]). In a domain with
 //! unequal CPUs it takes the task from the group with the biggest misfit, if
-//! its CPU has more to give than any of that group. The first such CPU gets the
-//! task, whether or not a later one is bigger still.
+//! its CPU has more to give than any of that group and is on an idle core. The
+//! first such CPU gets the task, whether or not a later one is bigger still.
 //!
 //! Here the tick itself asks for each idle CPU, in Linux's order, whom its pass
 //! would take the task from ([`Pass::destination`]). When that is this CPU, the
@@ -254,6 +254,9 @@ impl Pass<'_> {
     ) -> Option<usize> {
         let asym = self.topology.capacities_differ(span);
         let room = (self.capacity_of)(dst);
+        // `env->dst_core_idle`: beside a busy thread `dst` may have no more to
+        // give than the CPU that has the misfit.
+        let core_idle = self.topology.is_core_idle(dst, self.sibling_idle);
         let mut has_spare = true;
         let mut busiest: Option<(u64, CpuMask)> = None;
         let mut covered = CpuMask::EMPTY;
@@ -275,7 +278,7 @@ impl Pass<'_> {
                 return None;
             }
             if stats.kind != GroupType::MisfitTask
-                || (asym && !(has_spare && capacity_greater(room, stats.max_capacity)))
+                || (asym && !(core_idle && has_spare && capacity_greater(room, stats.max_capacity)))
             {
                 continue;
             }
@@ -364,11 +367,15 @@ impl Pass<'_> {
     }
 
     /// The CPU that takes the task of `src`, which may use the CPUs of
-    /// `allowed`. The order is that of `_nohz_idle_balance` on the first idle
-    /// CPU (`find_new_ilb`): the idle ones after it, and then itself.
+    /// `allowed`. The order is that of `_nohz_idle_balance` on the first CPU of an
+    /// idle core, or else the first idle one (`find_new_ilb`): the idle ones after
+    /// it, and then itself.
     pub(super) fn destination(&self, src: usize, allowed: &CpuMask) -> Option<usize> {
         let idle = |cpu: usize| cpu != src && (self.idle)(cpu);
-        let first = self.domain.iter().find(|&cpu| idle(cpu))?;
+        let on_idle_core =
+            |cpu: usize| idle(cpu) && self.topology.is_core_idle(cpu, self.sibling_idle);
+        let first = (self.domain.iter().find(|&cpu| on_idle_core(cpu)))
+            .or_else(|| self.domain.iter().find(|&cpu| idle(cpu)))?;
         let own = (self.capacity_of)(src);
         self.domain.iter_wrap(first + 1).find(|&dst| {
             // Neither kind of misfit goes to a CPU that has no more. Its pass
@@ -611,8 +618,9 @@ pub(crate) fn reset_for_test() {
 }
 
 /// Whether `cpu` may take a misfit now: it is idle. Unlike for the other pushes
-/// its core need not be. A busy core may refuse the task's `cookie`
-/// (`sched_core_cookie_match`).
+/// its core need not be: among equal CPUs that is no condition, and among unequal
+/// ones Linux does not look again once the push is decided. A busy core may
+/// refuse the task's `cookie` (`sched_core_cookie_match`).
 pub(crate) fn may_take(cpu: usize, cookie: u64) -> bool {
     crate::cpu_available_idle(cpu) && crate::core_sched::fits(cpu, cookie)
 }

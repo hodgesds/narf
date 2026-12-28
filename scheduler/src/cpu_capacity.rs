@@ -4,10 +4,10 @@
 // Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
 // Linux sources for portions of this file:
 // - kernel/sched/fair.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/kernel/sched/fair.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/fair.c
 //   Original authors: Ingo Molnar, Peter Zijlstra
 // - kernel/sched/topology.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/master/kernel/sched/topology.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/topology.c
 // Related Linux source: drivers/base/arch_topology.c, drivers/base/topology.c,
 // arch/x86/kernel/cpu/aperfmperf.c.
 // Modified for NARF, 2026-12-24. fits_capacity, capacity_greater,

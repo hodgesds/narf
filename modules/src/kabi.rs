@@ -3819,21 +3819,23 @@ kernel_abi! {
         }
     }
 
-    /// Read the request waiting on video node `node` into `out` as five
-    /// `u32`s: sequence number, op (1 start, 2 stop), V4L2 fourcc, width,
-    /// height (the last three are the `VIDIOC_S_FMT`-committed format for a
-    /// start, 0 for a stop). `-EAGAIN` when no request is waiting.
+    /// Read the request waiting on video node `node` into `out` as four
+    /// `u32`s: sequence number, op (1 start, 2 stop), and for a start the most
+    /// bytes that a payload transfer and a frame have. By then the camera is
+    /// committed to the stream (see `narf_usb_video_ctrl_request`); the module
+    /// selects the alternate setting that carries it. `-EAGAIN` when no
+    /// request is waiting.
     ///
     /// # Safety
-    /// `out` names five writable, aligned `u32`s.
+    /// `out` names four writable, aligned `u32`s.
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_video_request(dev: u64, node: u32, out: *mut u32) -> i32 {
         if out.is_null() { return -22; }
         let owner = crate::symbols::current_execution_id().0;
         match narf_bus::module_usb::video_request(owner, dev, node) {
             Ok(words) => {
-                // SAFETY: the module promises five writable, aligned `u32`s.
-                unsafe { core::slice::from_raw_parts_mut(out, 5) }.copy_from_slice(&words);
+                // SAFETY: the module promises four writable, aligned `u32`s.
+                unsafe { core::slice::from_raw_parts_mut(out, 4) }.copy_from_slice(&words);
                 0
             }
             Err(e) => e,
@@ -3866,34 +3868,15 @@ kernel_abi! {
         narf_bus::module_usb::video_frame(crate::symbols::current_execution_id().0, dev, node, data)
     }
 
-    /// Write to `out` the frame interval, in 100 ns units, that the latest
-    /// start request on video node `node` asks for: what `VIDIOC_S_PARM`
-    /// chose, snapped to the committed frame size (30 fps when the
-    /// application set none). 0 before any start request.
-    ///
-    /// # Safety
-    /// `out` names writable `u32` storage.
-    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
-    fn narf_usb_video_interval(dev: u64, node: u32, out: *mut u32) -> i32 {
-        if out.is_null() { return -22; }
-        match narf_bus::module_usb::video_interval(crate::symbols::current_execution_id().0, dev, node) {
-            Ok(interval) => {
-                // SAFETY: non-null above; the module promises writable storage.
-                unsafe { out.write(interval) };
-                0
-            }
-            Err(e) => e,
-        }
-    }
-
-    /// Read the VideoControl class request waiting on video node `node`
-    /// into `out` as six `u32`s: sequence number, `bRequest` (0x01 SET_CUR
-    /// or a GET_* 0x81..=0x87), control selector, unit id, length (1..=8),
-    /// and for SET_CUR the payload as a little-endian `u32`. Send it to the
-    /// camera's VideoControl interface (`wValue = selector << 8`, `wIndex =
-    /// unit << 8 | interface`) and answer with `narf_usb_video_ctrl_done`.
-    /// The event callback runs when one is posted. `-EAGAIN` when none is
-    /// waiting.
+    /// Read the class request waiting on video node `node` into `out` as six
+    /// `u32`s: sequence number, `bRequest` (0x01 SET_CUR or a GET_*
+    /// 0x81..=0x87), control selector, unit id, length (1..=48), and for
+    /// SET_CUR the first four bytes of the payload, little-endian (all of it
+    /// with `narf_usb_video_ctrl_data`). Send it to the camera's VideoControl
+    /// interface, or to its VideoStreaming interface if the unit is 0 (`wValue
+    /// = selector << 8`, `wIndex = unit << 8 | interface`), and answer with
+    /// `narf_usb_video_ctrl_done`. The event callback runs when one is
+    /// posted. `-EAGAIN` when none is waiting.
     ///
     /// # Safety
     /// `out` names six writable, aligned `u32`s.
@@ -3911,8 +3894,30 @@ kernel_abi! {
         }
     }
 
+    /// Copy to `out` the `len` bytes that the SET_CUR with sequence number
+    /// `seq` on video node `node` sends to the camera. `-EINVAL` unless `len`
+    /// is the length that the request says and it still waits.
+    ///
+    /// # Safety
+    /// `out` names `len` writable bytes.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_video_ctrl_data(dev: u64, node: u32, seq: u32, out: *mut u8, len: usize) -> i32 {
+        if out.is_null() || len == 0 || len > narf_bus::module_usb::MAX_VIDEO_CTRL { return -22; }
+        let mut data = [0u8; narf_bus::module_usb::MAX_VIDEO_CTRL];
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_usb::video_ctrl_data(owner, dev, node, seq, &mut data[..len]) {
+            Ok(()) => {
+                // SAFETY: non-null above; the module promises `len` writable
+                // bytes, and `data` has that many.
+                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), out, len) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
     /// Answer control request `seq` on video node `node`: 0 with the `len`
-    /// bytes a GET read (at most 8; none for SET_CUR), or a negative errno,
+    /// bytes a GET read (at most 48; none for SET_CUR), or a negative errno,
     /// which fails the waiting control ioctl. `-EINVAL` for a stale
     /// sequence number.
     ///
@@ -5450,8 +5455,8 @@ kernel_abi! {
     /// implemented). One driver at a time: a second registration
     /// fails `-EBUSY`, as Linux's `-EEXIST`. Returns `0`, `-EINVAL`
     /// for a null/empty/non-UTF-8 name, an unknown kind, or a null
-    /// required callback, `-ENODEV` on aarch64 (no cpufreq core on
-    /// this arch). The kind-vs-hardware match is phase-2 work: until
+    /// required callback, `-ENODEV` on aarch64 (the kinds are
+    /// x86's). The kind-vs-hardware match is phase-2 work: until
     /// then the module self-checks in `narf_module_init` (Linux's
     /// `x86_match_cpu` pattern).
     ///
@@ -7247,18 +7252,19 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_video_request(UNKNOWN, 0, core::ptr::null_mut()) == -22
             && narf_usb_video_frame(UNKNOWN, 0, core::ptr::null(), 4) == -22
             && narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), 0) == -22
-            && narf_usb_video_interval(UNKNOWN, 0, core::ptr::null_mut()) == -22
+            && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, core::ptr::null_mut(), 2) == -22
+            && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 0) == -22
+            && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 49) == -22
             && narf_usb_video_ctrl_request(UNKNOWN, 0, core::ptr::null_mut()) == -22
             && narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, core::ptr::null(), 2) == -22
-            && narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, buf.as_ptr(), 9) == -22
+            && narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, buf.as_ptr(), 49) == -22
     };
     if !rejected {
         return TestResult::Fail("a USB datapath export accepted a malformed argument");
     }
     let mut port = 0u32;
-    let mut request = [0u32; 5];
+    let mut request = [0u32; 4];
     let mut ctrl_request = [0u32; 6];
-    let mut interval = 0u32;
     // A registration event that is never called: no context exists.
     extern "C" fn event(_: u64) -> i32 {
         0
@@ -7287,7 +7293,7 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             narf_usb_video_request(UNKNOWN, 0, request.as_mut_ptr()),
             narf_usb_video_done(UNKNOWN, 0, 1, 0),
             narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), buf.len()),
-            narf_usb_video_interval(UNKNOWN, 0, &mut interval),
+            narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 2),
             narf_usb_video_ctrl_request(UNKNOWN, 0, ctrl_request.as_mut_ptr()),
             narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, buf.as_ptr(), 2),
         ]
@@ -7693,7 +7699,7 @@ kernel_test_in!(
 /// Registration is single-driver and owner-tracked: a second
 /// registration is `-EBUSY`, unregistering twice is `-ENODEV` the
 /// second time, and the slot is free again afterwards. On aarch64
-/// there is no cpufreq core, so registration itself is `-ENODEV`
+/// no kind of driver fits, so registration itself is `-ENODEV`
 /// and this test asserts that instead. The test always unregisters
 /// on every exit path — a leaked registration would poison the
 /// single-driver slot for the rest of the boot.

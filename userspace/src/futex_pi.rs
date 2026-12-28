@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
-// Linux reference (v7.1-rc5, ecd997b0189a): kernel/futex/pi.c,
+// Linux reference (v7.4): kernel/futex/pi.c,
 // kernel/futex/requeue.c, kernel/futex/core.c (`exit_pi_state_list`),
 // kernel/locking/rtmutex.c (`task_blocks_on_rt_mutex`,
-// `rt_mutex_adjust_prio_chain`), kernel/locking/rtmutex_api.c (the proxy locks).
+// `rt_mutex_adjust_prio_chain`), kernel/locking/rtmutex_api.c (the proxy locks),
+// kernel/sched/core.c (`rt_mutex_setprio`), kernel/sched/syscalls.c
+// (`__setscheduler_dl_pi`).
 
 //! PI futexes: FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI, and the two
 //! with which a condition variable hands its waiters over to a PI mutex,
 //! FUTEX_WAIT_REQUEUE_PI and FUTEX_CMP_REQUEUE_PI.
 //!
 //! The word of a PI futex names its owner, so the kernel knows who to wait for:
-//! a waiter lends the owner its real-time priority, a circle of waiters is
-//! found (EDEADLK), and an owner that dies leaves the lock to the first waiter.
+//! a waiter lends the owner its real-time priority, or what it has reserved as a
+//! deadline task ([`Boost`]), a circle of waiters is found (EDEADLK), and an owner
+//! that dies leaves the lock to the first waiter.
 //! That one, or the one that an unlock names in the word, still has to take it.
 //! Until it runs, a task of higher priority may come first (`rt_mutex_steal`),
 //! and then writes its own name.
@@ -35,27 +38,30 @@
 //! states in which Linux has waiter and requeue wait for each other
 //! (`Q_REQUEUE_PI_IN_PROGRESS`, `Q_REQUEUE_PI_WAIT`).
 //!
-//! Lock order: `word`, then `state`, then [`TaskPi::links`] and the waker of a
-//! [`RequeueWaiter`]. The scheduler's settings are changed under a lock that
-//! comes before `state` ([`rt_mutex_setprio`]). The bucket locks of the futex
-//! queue are taken on their own.
+//! Lock order: `word`, then `state`, then [`TaskPi::links`], [`TaskPi::boost`]
+//! and the waker of a [`RequeueWaiter`]. The scheduler's settings are changed
+//! under a lock that comes before `state` ([`rt_mutex_setprio`]). The bucket locks
+//! of the futex queue are taken on their own.
 
 use crate::handlers::{
     cmpxchg_user_u32, current_task_id, futex_arrivals, futex_bucket_index, futex_bump_counter_key,
-    futex_gen_key, futex_next_requeue_pi, futex_queue_pi, futex_queue_requeue_pi,
-    futex_read_user_word, futex_requeue_pi, futex_top_waiter, futex_unqueue_pi,
-    futex_wait_seqlock_read_key, poll_blocking, rt_mutex_setprio, rt_priority_of,
+    futex_gen_key, futex_key_is_foreign_to, futex_next_requeue_pi, futex_queue_pi,
+    futex_queue_requeue_pi, futex_read_user_word, futex_requeue_pi, futex_top_waiter,
+    futex_unqueue_pi, futex_wait_seqlock_read_key, poll_blocking, rank_of, rt_mutex_setprio,
     task_of_visible_tid, tid_seen_by, FutexKey, FutexTopWaiter,
 };
 use crate::task::with_task_ref;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use core::task::Waker;
 use narf_lib::errno::{EAGAIN, EDEADLK, EFAULT, EINVAL, EPERM, ESRCH};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_scheduler::deadline::{last_deadline, DeadlineLoan};
+use narf_scheduler::TaskId;
 
 mod requeue_tests;
 
@@ -65,15 +71,106 @@ const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 /// `max_lock_depth`.
 const MAX_LOCK_DEPTH: usize = 1024;
 
+/// The place of a task among the waiters for a lock (`struct rt_waiter_node`):
+/// what it runs at, with what others lend it. The greatest comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Rank {
+    /// `DEFAULT_PRIO`: it is neither a real-time nor a deadline task, and has
+    /// nothing to lend.
+    Ordinary,
+    /// Its real-time priority.
+    Realtime(u8),
+    /// Its absolute deadline: the earliest one comes first
+    /// (`rt_waiter_node_less`).
+    Deadline(Reverse<u64>),
+}
+
+impl Rank {
+    /// 0 is no real-time priority.
+    pub(crate) fn realtime(priority: u8) -> Self {
+        match priority {
+            0 => Self::Ordinary,
+            _ => Self::Realtime(priority),
+        }
+    }
+
+    fn lends(self) -> bool {
+        self > Self::Ordinary
+    }
+}
+
+/// What a task has from the most important waiter for its locks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Boost {
+    /// `pi_top_task`.
+    waiter: u64,
+    rank: Rank,
+    /// `dl.pi_se`, if that is not the task's own: it is a deadline task with
+    /// this. None if the waiter is no deadline task, or if the task itself is one
+    /// with an earlier deadline.
+    pub(crate) loan: Option<DeadlineLoan>,
+}
+
+impl Boost {
+    /// The boosting conditions of `rt_mutex_setprio`: what `task` has from `top`,
+    /// where it had `had` before. `deadline` says whether its own policy is
+    /// SCHED_DEADLINE.
+    ///
+    /// Linux replenishes the task again at each change among the waiters for any
+    /// of its locks. Here another waiter has to be the first one, or its deadline
+    /// another one: else a new waiter that does not matter would put the deadline
+    /// off that the first one waits for.
+    pub(crate) fn new(
+        task: u64,
+        deadline: bool,
+        had: Option<Self>,
+        top: Option<(u64, Rank)>,
+    ) -> Option<Self> {
+        let (waiter, rank) = top?;
+        let lender = TaskId(waiter);
+        if let Some(had) = had.filter(|had| (had.waiter, had.rank) == (waiter, rank)) {
+            // Perhaps with other parameters.
+            let loan = had.loan.map(|loan| loan.follow(lender));
+            return Some(Self { loan, ..had });
+        }
+        let earlier = || last_deadline(lender) < last_deadline(TaskId(task));
+        let loan = match rank {
+            Rank::Deadline(_) if !deadline || earlier() => DeadlineLoan::from_task(lender),
+            _ => None,
+        };
+        Some(Self { waiter, rank, loan })
+    }
+
+    /// `__setscheduler_dl_pi`: the task gets another policy, or other parameters.
+    /// If that is not SCHED_DEADLINE, it is a deadline task only by what it is
+    /// lent, and begins with that anew.
+    pub(crate) fn with_policy(self, deadline: bool) -> Self {
+        let loan = match self.rank {
+            Rank::Deadline(_) if !deadline => DeadlineLoan::from_task(TaskId(self.waiter)),
+            _ => None,
+        };
+        Self {
+            loan: loan.or(self.loan),
+            ..self
+        }
+    }
+
+    /// The real-time priority in it, 0 for none.
+    pub(crate) fn priority(&self) -> u8 {
+        match self.rank {
+            Rank::Realtime(priority) => priority,
+            _ => 0,
+        }
+    }
+}
+
 /// The part of `task_struct` that belongs here.
 pub(crate) struct TaskPi {
     /// `pi_lock`.
     links: IrqSafeSpinLock<Links>,
     /// [`normal_priority`].
     normal: AtomicU8,
-    /// The highest real-time priority among the waiters for this task's locks,
-    /// 0 for none.
-    boost: AtomicU8,
+    boost: IrqSafeSpinLock<Option<Boost>>,
 }
 
 struct Links {
@@ -98,14 +195,19 @@ impl TaskPi {
                 requeue: None,
             }),
             normal: AtomicU8::new(0),
-            boost: AtomicU8::new(0),
+            boost: IrqSafeSpinLock::new(None),
         }
     }
 }
 
+/// What a deadline task has in place of a real-time priority: `normal_prio` is -1,
+/// and that of the highest real-time priority 0.
+pub(crate) const NORMAL_DEADLINE: u8 = 100;
+
 /// `min(normal_prio, MAX_RT_PRIO)`, the other way round: the real-time priority
-/// that `task` asked for, not what it was lent, and 0 for none. Every futex wait
-/// is queued by it. For the current task this takes no lock.
+/// that `task` asked for, not what it was lent, [`NORMAL_DEADLINE`] for a deadline
+/// task, and 0 for all others. Every futex wait is queued by it. For the current
+/// task this takes no lock.
 pub(crate) fn normal_priority(task: u64) -> u8 {
     with_task_ref(task, |task| task.futex_pi.normal.load(Ordering::Acquire)).unwrap_or(0)
 }
@@ -125,32 +227,32 @@ fn with_links<R>(task: u64, f: impl FnOnce(&mut Links) -> R) -> Option<R> {
 /// How many tasks have a boost, so that nobody looks for one in vain.
 static BOOSTED: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn boost_of(task: u64) -> u8 {
+pub(crate) fn boost_of(task: u64) -> Option<Boost> {
     if BOOSTED.load(Ordering::Acquire) == 0 {
-        return 0;
+        return None;
     }
-    with_task_ref(task, |task| task.futex_pi.boost.load(Ordering::Acquire)).unwrap_or(0)
+    with_task_ref(task, |task| *task.futex_pi.boost.lock()).flatten()
 }
 
-/// Only for [`rt_mutex_setprio`], which has its callers take turns.
-pub(crate) fn set_boost(task: u64, boost: u8) {
+/// Only for those that change the scheduler's settings, which take turns.
+pub(crate) fn set_boost(task: u64, boost: Option<Boost>) {
     let old = with_task_ref(task, |task| {
-        task.futex_pi.boost.swap(boost, Ordering::AcqRel)
+        core::mem::replace(&mut *task.futex_pi.boost.lock(), boost)
     });
     match (old, boost) {
-        (Some(0), 1..) => {
+        (Some(None), Some(_)) => {
             BOOSTED.fetch_add(1, Ordering::AcqRel);
         }
-        (Some(1..), 0) => {
+        (Some(Some(_)), None) => {
             BOOSTED.fetch_sub(1, Ordering::AcqRel);
         }
         _ => {}
     }
 }
 
-/// `task_top_pi_waiter`: the priority that the waiters for `task`'s locks lend
-/// it.
-pub(crate) fn top_waiter_priority(task: u64) -> u8 {
+/// `task_top_pi_waiter`: the most important waiter for `task`'s locks, if it has
+/// anything to lend.
+pub(crate) fn top_waiter(task: u64) -> Option<(u64, Rank)> {
     let futexes = with_links(task, |links| {
         // A lock that was handed to it just now is not among the owned yet.
         let locking = links.locking.iter();
@@ -158,11 +260,13 @@ pub(crate) fn top_waiter_priority(task: u64) -> u8 {
     });
     let top = |futex: &Arc<PiFutex>| {
         let state = futex.state.lock();
-        let lends = state.holder == Some(task);
-        state.waiters.first().filter(|_| lends).map(|w| w.priority)
+        let first = state.waiters.first().filter(|w| w.rank.lends())?;
+        (state.holder == Some(task)).then_some((first.task, first.rank))
     };
     let futexes = futexes.unwrap_or_default();
-    futexes.iter().filter_map(top).max().unwrap_or(0)
+    // The one that was there first, of several that are equal.
+    let more = |top: (u64, Rank), next: (u64, Rank)| if next.1 > top.1 { next } else { top };
+    futexes.iter().filter_map(top).reduce(more)
 }
 
 struct PiFutex {
@@ -183,20 +287,20 @@ struct State {
     /// the lock until it has written the word. None while the lock waits for
     /// the first waiter to take it.
     holder: Option<u64>,
-    /// By priority, and then in the order in which they came.
+    /// By rank, and then in the order in which they came.
     waiters: Vec<Waiter>,
 }
 
 struct Waiter {
     task: u64,
-    /// `__waiter_prio`: real-time priorities count, all others are equal (0).
-    priority: u8,
+    /// As of the last [`reposition`] (`rt_mutex_waiter::tree`).
+    rank: Rank,
     waker: Option<Waker>,
 }
 
 impl State {
     fn enqueue(&mut self, waiter: Waiter) {
-        let at = (self.waiters).partition_point(|other| other.priority >= waiter.priority);
+        let at = (self.waiters).partition_point(|other| other.rank >= waiter.rank);
         self.waiters.insert(at, waiter);
     }
 
@@ -206,10 +310,10 @@ impl State {
     }
 
     /// `try_to_take_rt_mutex` for a task that is not among the waiters, which
-    /// has to have a higher priority than all of those.
-    fn try_take_new(&mut self, task: u64, priority: u8) -> bool {
+    /// has to be more important than all of those (`rt_mutex_steal`).
+    fn try_take_new(&mut self, task: u64, rank: Rank) -> bool {
         let first = self.waiters.first();
-        let taken = self.holder.is_none() && first.is_none_or(|first| priority > first.priority);
+        let taken = self.holder.is_none() && first.is_none_or(|first| rank > first.rank);
         if taken {
             self.holder = Some(task);
         }
@@ -404,8 +508,14 @@ impl PiFutex {
     /// Linux turns a locker away while the owner is on its way out, and has it
     /// wait for the end of that. Here it may attach as long as the owner has
     /// not given its locks away ([`exit`]), and then gets this one, too.
+    ///
+    /// A private futex belongs to one address space, so a word that names a task
+    /// of another one is refused (EPERM).
     fn attach_to_owner(self: &Arc<Self>, uaddr: impl Word, uval: u32) -> Result<Atomic, i64> {
         let owner = task_of_visible_tid(u64::from(uval & FUTEX_TID_MASK));
+        if owner.is_some_and(|owner| futex_key_is_foreign_to(self.key, owner)) {
+            return Err(EPERM);
+        }
         if owner.is_some_and(|owner| self.attach_first(owner)) {
             return Ok(Atomic::Attached);
         }
@@ -480,7 +590,7 @@ impl PiFutex {
         // state consistent but user state will be most likely hosed".
         let mut state = self.state.lock();
         self.set_owner(&mut state, Some(task));
-        let lends = state.waiters.first().is_some_and(|w| w.priority > 0);
+        let lends = state.waiters.first().is_some_and(|w| w.rank.lends());
         drop(state);
         if lends {
             adjust_chain(Some(task));
@@ -569,7 +679,7 @@ impl PiFutex {
         let holder = state.holder;
         self.detach(state, task);
         wake(next);
-        if left.is_some_and(|left| left.priority > 0) {
+        if left.is_some_and(|left| left.rank.lends()) {
             adjust_chain(holder);
         }
     }
@@ -602,12 +712,12 @@ pub(crate) fn lock(uaddr: u64, key: FutexKey, trylock: bool) -> Result<Option<Wa
     };
     let mut state = futex.0.state.lock();
     // Read under the lock: [`reposition`] sees to every change after this.
-    let priority = rt_priority_of(task);
-    let taken = state.try_take_new(task, priority);
+    let rank = rank_of(task);
+    let taken = state.try_take_new(task, rank);
     if !taken && !trylock {
         state.enqueue(Waiter {
             task,
-            priority,
+            rank,
             waker: None,
         });
     }
@@ -624,7 +734,7 @@ pub(crate) fn lock(uaddr: u64, key: FutexKey, trylock: bool) -> Result<Option<Wa
     // Only now, with the waiter in the queue: an unlock that found nobody would
     // free the word.
     drop(word);
-    if priority > 0 {
+    if rank.lends() {
         adjust_chain(holder);
     }
     Ok(Some(Waiting { futex, uaddr, task }))
@@ -683,7 +793,7 @@ impl Waiting {
         };
         futex.detach(futex.state.lock(), self.task);
         drop(word);
-        if !granted && left.is_some_and(|left| left.priority > 0) {
+        if !granted && left.is_some_and(|left| left.rank.lends()) {
             adjust_chain(holder);
         }
         result
@@ -976,7 +1086,7 @@ impl PiFutex {
     }
 
     /// `rt_mutex_start_proxy_lock` and what comes after it: `waiter` waits for
-    /// this futex from now on, or took the lock if nobody has it and its priority
+    /// this futex from now on, or took the lock if nobody has it and its rank
     /// allows that. Returns which. `word` is held, and the caller has a use of the
     /// state. `None` if the executor dropped the waiter.
     fn requeue_one(self: &Arc<Self>, waiter: &RequeueWaiter) -> Result<Option<bool>, i64> {
@@ -988,12 +1098,12 @@ impl PiFutex {
         state.attached += 1;
         with_links(task, |links| links.locking = Some(self.clone()));
         // As in [`lock`].
-        let priority = rt_priority_of(task);
-        let taken = state.try_take_new(task, priority);
+        let rank = rank_of(task);
+        let taken = state.try_take_new(task, rank);
         if !taken {
             state.enqueue(Waiter {
                 task,
-                priority,
+                rank,
                 waker: waiter.waker(),
             });
         }
@@ -1004,7 +1114,7 @@ impl PiFutex {
             // "Let the waiter sort it out" if it got the lock meanwhile.
             if state.dequeue(task).is_some() {
                 self.detach(state, task);
-                if priority > 0 {
+                if rank.lends() {
                     adjust_chain(holder);
                 }
                 return Err(EDEADLK);
@@ -1019,7 +1129,7 @@ impl PiFutex {
         // came to nothing.
         if taken || self.state.lock().holder.is_none() {
             waiter.wake();
-        } else if priority > 0 {
+        } else if rank.lends() {
             adjust_chain(holder);
         }
         Ok(Some(taken))
@@ -1078,7 +1188,7 @@ pub(crate) fn unlock(uaddr: u64, key: FutexKey) -> Result<(), i64> {
         let named = state.waiters.iter().any(|waiter| waiter.task == next);
         futex.0.set_owner(&mut state, named.then_some(next));
         let next = state.release(task);
-        let lent = state.waiters.first().is_some_and(|w| w.priority > 0);
+        let lent = state.waiters.first().is_some_and(|w| w.rank.lends());
         drop(state);
         wake(next);
         if lent {
@@ -1111,7 +1221,7 @@ pub(crate) fn release_owned(task: u64) {
         drop(state);
         wake(next);
     }
-    if boost_of(task) != 0 {
+    if boost_of(task).is_some() {
         rt_mutex_setprio(task);
     }
 }
@@ -1141,27 +1251,31 @@ pub(crate) fn forget_task(task: u64) {
     exit(task);
 }
 
-/// `rt_mutex_adjust_pi`: the priority of `task` is another one now. If it waits,
-/// its place in the queue and what it lends go by that.
+/// `rt_mutex_adjust_pi`: the policy, the priority or the reservation of `task` is
+/// another one now. If it waits, its place in the queue and what it lends go by
+/// that.
 pub(crate) fn priority_changed(task: u64) {
     adjust_chain(reposition(task));
 }
 
-/// Put `task` where its priority belongs among the waiters. If that changed
-/// anything, who has the lock. If nobody has, it is perhaps another one's turn
-/// to take it.
+/// Put `task` where its rank belongs among the waiters. If that changed anything,
+/// or it may have something else to lend, who has the lock. If nobody has, it is
+/// perhaps another one's turn to take it.
 fn reposition(task: u64) -> Option<u64> {
     let futex = with_links(task, |links| links.locking.clone()).flatten()?;
     let mut state = futex.state.lock();
     // Read under the lock, so that the last one to get here has the latest.
-    let priority = rt_priority_of(task);
+    let rank = rank_of(task);
     let at = state.waiters.iter().position(|w| w.task == task)?;
-    if state.waiters[at].priority == priority {
-        return None;
+    if state.waiters[at].rank == rank {
+        // A deadline task that sleeps keeps its deadline when its parameters
+        // change, or those that it is lent. Linux's holder has a pointer to them.
+        let deadline = at == 0 && matches!(rank, Rank::Deadline(_));
+        return state.holder.filter(|_| deadline);
     }
     let first = state.waiters[0].task;
     let mut waiter = state.waiters.remove(at);
-    waiter.priority = priority;
+    waiter.rank = rank;
     state.enqueue(waiter);
     let next = state.turn().filter(|_| state.waiters[0].task != first);
     let holder = state.holder;
@@ -1170,8 +1284,8 @@ fn reposition(task: u64) -> Option<u64> {
     holder
 }
 
-/// `rt_mutex_adjust_prio_chain`: the waiters for `task`'s locks changed, so its
-/// priority may, too, and with it that of whoever it waits for.
+/// `rt_mutex_adjust_prio_chain`: the waiters for `task`'s locks changed, so what it
+/// runs at may, too, and with it what whoever it waits for does.
 fn adjust_chain(task: Option<u64>) {
     let mut next = task;
     for _ in 0..MAX_LOCK_DEPTH {

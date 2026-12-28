@@ -53,6 +53,8 @@ use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::cpufreq::{backend, Backend};
+pub(crate) use crate::cpufreq_common::kstrtobool;
+use crate::cpufreq_common::scan_uint;
 
 const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
 
@@ -380,40 +382,12 @@ fn fs_error(e: BoostError) -> FsError {
     }
 }
 
-/// `kstrtobool` (lib/kstrtox.c).
-pub(crate) fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
-    match (buf.first(), buf.get(1)) {
-        (Some(b'e' | b'E' | b'y' | b'Y' | b't' | b'T' | b'1'), _) => Ok(true),
-        (Some(b'd' | b'D' | b'n' | b'N' | b'f' | b'F' | b'0'), _) => Ok(false),
-        (Some(b'o' | b'O'), Some(b'n' | b'N')) => Ok(true),
-        (Some(b'o' | b'O'), Some(b'f' | b'F')) => Ok(false),
-        _ => Err(FsError::InvalidData),
-    }
-}
-
 // ── intel_pstate ───────────────────────────────────────────────────
 
 /// intel_pstate `turbo_is_disabled`: `MSR_IA32_MISC_ENABLE`'s
 /// `TURBO_DISABLE` on this CPU.
 fn turbo_is_disabled() -> bool {
     rdmsr_or_gp(MSR_IA32_MISC_ENABLE).is_ok_and(|v| v & MSR_IA32_MISC_ENABLE_TURBO_DISABLE != 0)
-}
-
-/// `sscanf(buf, "%u", &input) == 1`: white space, then decimal digits
-/// (no sign), truncated to 32 bits as the conversion stores them.
-fn scan_uint(data: &[u8]) -> Option<u32> {
-    let start = data
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))?;
-    let rest = &data[start..];
-    let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-    if n == 0 {
-        return None;
-    }
-    let v = rest[..n].iter().fold(0u64, |v, &d| {
-        v.wrapping_mul(10).wrapping_add(u64::from(d - b'0'))
-    });
-    Some(v as u32)
 }
 
 /// `store_no_turbo`: `-EINVAL` without a number; `!!clamp_t(int, input,

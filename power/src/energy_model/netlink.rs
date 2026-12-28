@@ -3,11 +3,11 @@
 // Copyright (c) 2025 Valve Corporation.
 // Linux sources for portions of this file:
 // - kernel/power/em_netlink.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/kernel/power/em_netlink.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/power/em_netlink.c
 //   Original author: Changwoo Min
 // - include/uapi/linux/dev_energymodel.h
 //   ((GPL-2.0 WITH Linux-syscall-note) OR BSD-3-Clause)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/include/uapi/linux/dev_energymodel.h
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/include/uapi/linux/dev_energymodel.h
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28.
 

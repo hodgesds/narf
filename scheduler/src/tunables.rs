@@ -238,8 +238,9 @@ pub fn __reset_base_slice() {
 
 /// `sysctl_sched_rt_period_us` default (Linux `kernel/sched/rt.c`).
 pub const DEFAULT_RT_PERIOD_US: u64 = 1_000_000;
-/// `sysctl_sched_rt_runtime_us` default: 95% of the period.
-pub const DEFAULT_RT_RUNTIME_US: i64 = 950_000;
+/// `sysctl_sched_rt_runtime_us` default: all of the period. The deadline servers
+/// keep time for the ordinary tasks.
+pub const DEFAULT_RT_RUNTIME_US: i64 = 1_000_000;
 
 static RT_PERIOD_US: AtomicU64 = AtomicU64::new(DEFAULT_RT_PERIOD_US);
 static RT_RUNTIME_US: AtomicI64 = AtomicI64::new(DEFAULT_RT_RUNTIME_US);

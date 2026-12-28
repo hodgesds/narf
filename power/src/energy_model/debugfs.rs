@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux sources for portions of this file:
 // - kernel/power/energy_model.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.0/kernel/power/energy_model.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/power/energy_model.c
 //   Original authors: Quentin Perret, Lukasz Luba
 // Linux kernel credits: see LICENSES.md.
 // Modified for NARF, 2026-12-28.
@@ -87,5 +87,13 @@ pub(super) fn create_domain(domain: &Domain) {
         for (name, value) in STATE_FILES {
             let _ = dir.create_file(name, state_file(cpu, at, value));
         }
+    }
+}
+
+/// The directory of the domain that was registered for `cpu` goes, after a test.
+#[cfg(feature = "wake-test")]
+pub(super) fn remove_domain(cpu: u32) {
+    if let Some(root) = DebugDir::root().child("energy_model") {
+        root.remove(&format!("cpu{cpu}"));
     }
 }

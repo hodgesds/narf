@@ -56,7 +56,7 @@ extern crate alloc;
 
 pub mod acpi_bus;
 #[cfg(target_arch = "aarch64")]
-mod arch_topology;
+pub mod arch_topology;
 pub mod attr_mode;
 pub mod attr_wait;
 pub mod bin_ops;
@@ -5194,7 +5194,7 @@ pub fn populate_cpu_devices() {
         }
     }
     #[cfg(target_arch = "aarch64")]
-    cpu_arm64::record_online(n);
+    cpu_arm64::init(n);
 }
 
 fn flat_cpu_locations(n: u32) -> Vec<CpuLocation> {

@@ -11,12 +11,12 @@ use narf_lib::tcb_arena::TcbArc;
 use super::bandwidth::{self, Limits};
 use super::entity::{Enqueue, Entity, Params};
 use super::{server, DlTask, Waiting};
-use crate::policy::pick_next_slot;
+use crate::policy::{pick_next_slot, CpuState};
 use crate::tcb::ArenaDeque;
 use crate::user_policy::DeadlineParams;
 use crate::{BudgetEligibility, ClassScheduler, CpuId, SchedClass, TaskSlot};
 
-fn entity(runtime: u64, deadline: u64, period: u64) -> Entity {
+pub(super) fn entity(runtime: u64, deadline: u64, period: u64) -> Entity {
     let mut se = Entity::default();
     se.set_params(Params {
         runtime,
@@ -27,9 +27,9 @@ fn entity(runtime: u64, deadline: u64, period: u64) -> Entity {
 }
 
 /// Queued, throttled, the runtime, the deadline and the timer.
-type Seen = (bool, bool, i64, u64, Option<u64>);
+pub(super) type Seen = (bool, bool, i64, u64, Option<u64>);
 
-fn seen(se: &Entity) -> Seen {
+pub(super) fn seen(se: &Entity) -> Seen {
     (se.queued, se.throttled, se.runtime, se.deadline, se.timer)
 }
 
@@ -181,6 +181,10 @@ fn smoke_deadline_reclaims_what_is_unused() -> TestResult {
     if used(limits.max, limits.max) != 105_076 {
         return TestResult::Fail("a task got more than all of a CPU");
     }
+    let default = Limits::of(1_000_000, 1_000_000);
+    if (default.max, default.ratio) != (1 << 20, 256) || !default.overflows(1024, (1 << 20) + 1) {
+        return TestResult::Fail("reservations may not have all of a CPU, or more than that");
+    }
     let free = Limits::of(1_000_000, -1);
     if (free.max, free.ratio) != (1 << 20, 256) || free.overflows(1024, u64::MAX) {
         return TestResult::Fail("without a limit there is one");
@@ -237,7 +241,7 @@ kernel_test_in!(
 );
 
 /// In cycles, long enough that no step waits for one on a slow machine.
-const SECONDS: u64 = 4_000_000_000;
+pub(super) const SECONDS: u64 = 4_000_000_000;
 
 fn bandwidth_checks() -> Result<(), &'static str> {
     let me = narf_lib::percpu::current_cpu();
@@ -253,7 +257,7 @@ fn bandwidth_checks() -> Result<(), &'static str> {
         return Err("one percent of a CPU was refused");
     }
     let task = TcbArc::new(DlTask::new());
-    task.configure(&params);
+    task.configure(&params, false);
     task.settle(me, true);
     if bandwidth::on_cpu(me) != (bandwidth, bandwidth) {
         return Err("a CPU does not count a task that is runnable there");
@@ -293,7 +297,7 @@ fn bandwidth_checks() -> Result<(), &'static str> {
     if !bandwidth::reserve(0, bandwidth) {
         return Err("bandwidth that was given back cannot be had");
     }
-    task.configure(&params);
+    task.configure(&params, false);
     task.settle(me, true);
     task.with_entity(|se| se.runtime = se.params.runtime as i64 / 2);
     task.owe(bandwidth);
@@ -475,8 +479,8 @@ fn smoke_deadline_server_parameters() -> TestResult {
     let me = narf_lib::percpu::current_cpu();
     let defaults = fair_server_params(me) == Some((50 * MS, 1000 * MS));
     let used = server::bandwidth(me) == 52_428;
-    // More than the 95% that reservations may have, on however many CPUs.
-    let all = Limits::of(1_000_000, 950_000).max * narf_lib::percpu::MAX_CPUS as u64;
+    // All that reservations may have, on however many CPUs.
+    let all = Limits::of(1_000_000, 1_000_000).max * narf_lib::percpu::MAX_CPUS as u64;
     bandwidth::exchange(0, all);
     let busy = set_fair_server_params(me, Some(60 * MS), None);
     bandwidth::give_back(all);
@@ -485,6 +489,10 @@ fn smoke_deadline_server_parameters() -> TestResult {
         && set_fair_server_params(usize::MAX, None, None) == Err(ParamError::Invalid)
         && busy == Err(ParamError::Busy)
         && fair_server_params(me) == Some((50 * MS, 1000 * MS));
+    let state = crate::policy::cpu_state(CpuId(me as u32));
+    crate::policy::__test_set_cpu_state(CpuId(me as u32), CpuState::Offline);
+    let gone = set_fair_server_params(me, Some(40 * MS), None) == Err(ParamError::Busy);
+    crate::policy::__test_set_cpu_state(CpuId(me as u32), state);
     let off = set_fair_server_params(me, Some(0), None).is_ok() && server::bandwidth(me) == 0;
     let real = slot_of(SchedClass::Realtime, None);
     let fair = slot_of(SchedClass::Default, None);
@@ -498,7 +506,7 @@ fn smoke_deadline_server_parameters() -> TestResult {
     if !defaults || !used {
         return TestResult::Fail("a server has not 50 ms in 1000 ms");
     }
-    if !refused {
+    if !refused || !gone {
         return TestResult::Fail("parameters that Linux refuses were taken");
     }
     if !off || started {

@@ -11,7 +11,7 @@
 //!   carries INTID `n + 32`): [`GicSpi::bind`] reserves the dispatch
 //!   slot (`intid & 0xFF`, what the aarch64 trap passes to `on_irq`),
 //!   configures trigger/route/enable at the distributor
-//!   (`narf_interrupts::aarch64::gic::configure_spi`) and exposes the
+//!   (`narf_interrupts::aarch64::gic::activate_spi`) and exposes the
 //!   line as an [`IrqLine`] (`wait_for_irq` with a deadline) or as a
 //!   synchronous handler.
 //! - **SMP2P virtual interrupts** (`interrupts-extended = <&wcss_smp2p_in
@@ -90,7 +90,7 @@ impl GicSpi {
             } else {
                 gic::SpiTrigger::Level
             };
-            if gic::configure_spi(intid, trig).is_err() {
+            if gic::activate_spi(intid, trig, true).is_err() {
                 let _ = narf_interrupts::vector::free(vector);
                 return Err(IrqBindError::OutOfRange(intid));
             }

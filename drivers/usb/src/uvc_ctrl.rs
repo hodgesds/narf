@@ -31,6 +31,8 @@
 //!   frequency reads GET_MIN/GET_MAX for its items, falling back to the UVC
 //!   1.1 set (disabled, 50 Hz, 60 Hz) when the camera answers neither.
 //!
+//! GET_INFO tells whether a control can be set.
+//!
 //! The payload length comes from GET_LEN when the camera answers it, and
 //! from the UVC 1.5 control tables when it does not (UVC requires GET_LEN
 //! only of extension units; Linux never asks for standard controls).
@@ -40,11 +42,13 @@ use core::future::Future;
 
 use narf_drivers_video::uvc::control::{
     ae_mode_menu_mask, decode_control_value, encode_control_value, power_line_menu_mask,
-    route_control, supported_controls, ControlKind, GET_CUR, GET_DEF, GET_LEN, GET_MAX, GET_MIN,
-    GET_RES,
+    route_control, supported_controls, ControlKind, GET_CUR, GET_DEF, GET_INFO, GET_LEN, GET_MAX,
+    GET_MIN, GET_RES,
 };
 use narf_drivers_video::uvc::ControlId;
-use narf_drivers_video::v4l2_ioctl::ControlState;
+use narf_drivers_video::v4l2_ioctl::{
+    ControlState, V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX, V4L2_CTRL_FLAG_READ_ONLY,
+};
 
 const EIO: i64 = 5;
 const EINVAL: i64 = 22;
@@ -147,7 +151,16 @@ pub async fn query_controls<P: UvcControlPipe>(
         let Some(len) = control_len(pipe, id, selector, unit).await else {
             continue;
         };
-        if let Some(state) = query_one(pipe, id, selector, unit, len).await {
+        if let Some(mut state) = query_one(pipe, id, selector, unit, len).await {
+            // `uvc_ctrl_get_flags`: D1 says that SET_CUR is supported. A camera
+            // that doesn't answer has all that UVC gives the control.
+            let info = query(pipe, GET_INFO, selector, unit, 1).await;
+            if info.is_some_and(|info| info[0] & 2 == 0) {
+                state.flags |= V4L2_CTRL_FLAG_READ_ONLY;
+            }
+            if id.kind() == ControlKind::Integer || id == ControlId::PowerLineFrequency {
+                state.flags |= V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
+            }
             out.push(BoundUvcControl { id, len, state });
         }
     }

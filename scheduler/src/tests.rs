@@ -4565,6 +4565,11 @@ fn smoke_scheduler_hotplug_error_variants_distinct() -> TestResult {
         HotPlugError::AuthorityRevoked,
         HotPlugError::OutOfRange,
         HotPlugError::NoChange,
+        HotPlugError::Busy,
+        HotPlugError::Unsupported,
+        HotPlugError::Denied,
+        HotPlugError::Firmware,
+        HotPlugError::DidNotStart,
     ];
     for (i, a) in all.iter().enumerate() {
         for (j, b) in all.iter().enumerate() {

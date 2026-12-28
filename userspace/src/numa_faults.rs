@@ -319,6 +319,7 @@ impl State {
         if local + shared == 0 || failed != 0 {
             let period = max.min(current.saturating_mul(2));
             periods.scan_period.store(period, Ordering::Relaxed);
+            self.locality = [0; 3];
             return Some(period);
         }
         let slot = i64::from(current.div_ceil(PERIOD_SLOTS as u32));
@@ -834,8 +835,8 @@ fn smoke_numa_scan_period_follows_locality() -> TestResult {
     if update(&mut state, [9, 1, 0], [10, 0]) != (1000, None) {
         return TestResult::Fail("the period went below its least");
     }
-    // A failed migration keeps what it found for the next time.
-    if update(&mut state, [9, 1, 1], [10, 0]) != (2000, Some(2000)) || state.locality != [9, 1, 1] {
+    // A failed migration.
+    if update(&mut state, [9, 1, 1], [10, 0]) != (2000, Some(2000)) || state.locality != [0; 3] {
         return TestResult::Fail("a failed migration did not slow the scan");
     }
     TestResult::Pass
