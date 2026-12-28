@@ -125,6 +125,8 @@ pub mod powercap;
 pub mod pstate;
 #[cfg(target_arch = "x86_64")]
 pub mod rapl;
+#[cfg(target_arch = "x86_64")]
+pub mod therm_throt;
 
 #[cfg(feature = "ctap-e2e")]
 mod ctap_e2e;
@@ -629,6 +631,17 @@ pub fn register_initcalls() {
         cpu_frequency::start();
         InitResult::Ok
     });
+    // Intel's thermal interrupt, before `cpufreq-init`, whose HWP notification
+    // comes through it. So a CPU that comes online has it first as well.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Late,
+        "thermal-throttle",
+        || match therm_throt::init() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        },
+    );
     // CPUFreq bring-up. Runs after `cpu-pstate` (Stage::Subsys). On
     // amd-pstate this registers the driver: every online CPU's policy is
     // brought up and its request written on that CPU. On HWP it lights

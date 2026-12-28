@@ -142,7 +142,7 @@ impl HwpFeatures {
 /// Vendor check — `GenuineIntel`. Mirrors `pstate::vendor_intel()`
 /// rather than depending on it because keeping the HWP module
 /// self-contained makes the vendor gate trivially auditable.
-fn vendor_intel() -> bool {
+pub(crate) fn vendor_intel() -> bool {
     // SAFETY: leaf 0 is always defined.
     let (_, ebx, ecx, edx) = unsafe { cpuid(0, 0) };
     // "Genu" "ineI" "ntel"

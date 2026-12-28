@@ -17,10 +17,10 @@
 //! The performance that a CPU guarantees, and on newer parts also its highest
 //! one, may change while it runs, for example with the power limit or with Intel
 //! Speed Select. The CPU then sets a bit in `IA32_HWP_STATUS` and interrupts
-//! through the thermal entry of its local APIC. 10 ms later, so that a series of
-//! changes is one, its governor worker takes the new capabilities over
-//! ([`crate::cpufreq`]). There is no other interrupt until `IA32_HWP_STATUS` is
-//! cleared, which the worker does last.
+//! through the thermal entry of its local APIC, whose handler asks here first
+//! ([`crate::therm_throt`]). 10 ms later, so that a series of changes is one, its
+//! governor worker takes the new capabilities over ([`crate::cpufreq`]). There is no
+//! other interrupt until `IA32_HWP_STATUS` is cleared, which the worker does last.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,9 +31,6 @@ use narf_time::timer::msecs_to_jiffies;
 
 use crate::hwp::HwpFeatures;
 use crate::pstate::{MSR_IA32_HWP_INTERRUPT, MSR_IA32_HWP_STATUS};
-
-const MSR_IA32_THERM_INTERRUPT: u32 = 0x19b;
-const MSR_IA32_PACKAGE_THERM_INTERRUPT: u32 = 0x1b2;
 
 /// `HWP_GUARANTEED_PERF_CHANGE_REQ` and `HWP_HIGHEST_PERF_CHANGE_REQ`, in
 /// `IA32_HWP_INTERRUPT`.
@@ -92,7 +89,7 @@ fn reaction(status: u64, watched: u64, enabled: bool) -> Reaction {
 }
 
 /// `notify_hwp_interrupt`: the thermal interrupt of a CPU.
-fn interrupt() {
+pub(crate) fn interrupt() {
     let watched = WATCHED.load(Ordering::Acquire);
     if watched == 0 {
         return;
@@ -122,13 +119,9 @@ fn notify_work(_: WorkRef) {
     }
 }
 
-/// Take the interrupt, once, before the first CPU enables it. In a task.
+/// Find out what changes interrupt, before the first CPU enables them.
 pub(crate) fn init() {
-    let Some((_, status)) = watched(&HwpFeatures::probe()) else {
-        return;
-    };
-    if WATCHED.load(Ordering::Acquire) == 0 {
-        narf_interrupts::dispatch::install(narf_interrupts::VECTOR_THERMAL, interrupt);
+    if let Some((_, status)) = watched(&HwpFeatures::probe()) {
         WATCHED.store(status, Ordering::Release);
     }
 }
@@ -142,14 +135,6 @@ pub(crate) fn enable_current() {
     let Some((request, _)) = watched(&HwpFeatures::probe()) else {
         return;
     };
-    // SAFETY: this is an Intel CPU, as only those have HWP, it runs tasks, so
-    // that its APIC is set up, and interrupts are masked.
-    if unsafe { narf_interrupts::x86_64::apic::enable_thermal_lvt() } {
-        // Nobody here counts throttling events. The entry was masked until now,
-        // whatever firmware chose to be told of.
-        let _ = wrmsr_or_gp_nested(MSR_IA32_THERM_INTERRUPT, 0);
-        let _ = wrmsr_or_gp_nested(MSR_IA32_PACKAGE_THERM_INTERRUPT, 0);
-    }
     ENABLED.set(narf_lib::percpu::current_cpu(), Ordering::Release);
     let _ = wrmsr_or_gp_nested(MSR_IA32_HWP_INTERRUPT, request);
     acknowledge();
@@ -228,7 +213,7 @@ mod tests {
         smoke_intel_hwp_notification_matches_linux
     );
 
-    /// A machine without HWP notifications has no handler and touches no MSR.
+    /// A machine without HWP notifications waits for none and touches no MSR.
     fn smoke_intel_hwp_notification_absent() -> TestResult {
         if HwpFeatures::probe().notification {
             return TestResult::Skip("this CPU has HWP notifications");
@@ -239,12 +224,7 @@ mod tests {
             interrupt();
             disable_current();
         });
-        let names =
-            narf_interrupts::dispatch::installed_handler_names(narf_interrupts::VECTOR_THERMAL);
-        if WATCHED.load(Ordering::Acquire) != 0
-            || !names.is_empty()
-            || !ENABLED.load(Ordering::Acquire).is_empty()
-        {
+        if WATCHED.load(Ordering::Acquire) != 0 || !ENABLED.load(Ordering::Acquire).is_empty() {
             return TestResult::Fail("an interrupt was set up that this CPU does not have");
         }
         TestResult::Pass

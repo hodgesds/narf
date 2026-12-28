@@ -4940,6 +4940,8 @@ with the types, limits and modes of `kernel/rcu/tree.c`.
 vector that has `/proc/irq/<n>/` and is added and removed with it, from
 interrupts §3's `irq_desc::describe`. `/proc/interrupts` prints the same
 chip, hwirq, flow and actions after each line's counts (`irq_seq_show`).
+Intel's thermal interrupt has no such line there, but is counted in `TRM`
+(`arch_show_interrupts`).
 `/sys/devices/system/clocksource/clocksource0/` carries `current_clocksource`
 (0644; a store is `sysfs_get_uname`, `EINVAL` when empty or ≥ 32 bytes, then
 records the override), `available_clocksource` (names each followed by a

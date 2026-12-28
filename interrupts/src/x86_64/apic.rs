@@ -361,7 +361,7 @@ pub fn x2apic_active() -> bool {
 /// nothing about how well the source kernel quiesced, which is what
 /// makes it correct for Linux→NARF and NARF→NARF alike. Owners
 /// reprogram their entry whole when they route it (PMI via
-/// `program_current_lvt_pc*`, thermal events via [`enable_thermal_lvt`]).
+/// `program_current_lvt_pc*`, thermal events via [`take_thermal_lvt`]).
 ///
 /// Writes go through `wrmsr_or_gp`: an LVT entry the CPU does not
 /// implement (CMCI without CPUID CMCI) faults instead of parking.
@@ -563,8 +563,8 @@ unsafe fn init_lapic_xapic() {
         );
         // Mask every LVT entry that could deliver a stale-vector
         // IRQ on the first `sti`. LVT_TIMER stays masked until
-        // `start_timer` arms it; the others stay masked until
-        // their owner programs them (the PMC and thermal entries).
+        // `start_timer` arms it, the others until their owner
+        // reprograms them, as in `park_inherited_lvt_x2apic`.
         // An inherited nonzero TPR would block low-priority vectors.
         core::ptr::write_volatile(tpr, 0);
         core::ptr::write_volatile(lvt_cmci, LVT_MASKED as u32);
@@ -1516,16 +1516,16 @@ const fn thermal_lvt(boot: u32, misc_enable: u64) -> ThermalLvt {
     }
 }
 
-/// Linux `intel_init_thermal`, the part for the APIC: have the thermal LVT entry
-/// of this CPU interrupt with [`crate::VECTOR_THERMAL`], for which the caller
-/// has a handler installed. Returns false where firmware keeps the entry for
-/// itself. Which events interrupt is for others to choose. An INIT masks the
-/// entry again, so call this anew when a CPU comes back.
+/// Linux `intel_init_thermal`, the part for the APIC: the thermal LVT entry of
+/// this CPU is for [`crate::VECTOR_THERMAL`] from here on, and is masked until
+/// [`mask_thermal_lvt`] says otherwise. Returns false where firmware keeps the
+/// entry for itself: then what it had there is back. An INIT resets the entry, so
+/// call this anew when a CPU comes back.
 ///
 /// # Safety
 /// CPL=0 on an Intel CPU, whose APIC bring-up is complete, with interrupts
 /// masked or no migration possible.
-pub unsafe fn enable_thermal_lvt() -> bool {
+pub unsafe fn take_thermal_lvt() -> bool {
     const MSR_IA32_MISC_ENABLE: u32 = 0x1a0;
     let misc_enable = narf_arch::x86_64::msr::rdmsr_or_gp_nested(MSR_IA32_MISC_ENABLE).unwrap_or(0);
     if !x2apic_active() && LAPIC_VA.load(Ordering::Acquire) == 0 {
@@ -1533,7 +1533,7 @@ pub unsafe fn enable_thermal_lvt() -> bool {
     }
     let choice = thermal_lvt(LVTTHMR_INIT.load(Ordering::Acquire), misc_enable);
     let value = match choice {
-        ThermalLvt::Take => u32::from(crate::VECTOR_THERMAL),
+        ThermalLvt::Take => u32::from(crate::VECTOR_THERMAL) | LVT_MASKED as u32,
         ThermalLvt::Firmware(boot) => boot,
     };
     // SAFETY: the caller's contract; without x2APIC the register page has its
@@ -1542,12 +1542,28 @@ pub unsafe fn enable_thermal_lvt() -> bool {
     choice == ThermalLvt::Take
 }
 
+/// Let the thermal LVT entry of this CPU interrupt, or not
+/// (`thermal_throttle_online`, `thermal_throttle_offline`).
+///
+/// # Safety
+/// As for [`take_thermal_lvt`], which returned true on this CPU. A handler for
+/// [`crate::VECTOR_THERMAL`] is installed.
+pub unsafe fn mask_thermal_lvt(masked: bool) {
+    // SAFETY: the caller's contract: the register was written before.
+    unsafe {
+        let entry = timer_read(LAPIC_LVTTHMR) & !(LVT_MASKED as u32);
+        let mask = if masked { LVT_MASKED as u32 } else { 0 };
+        timer_write(LAPIC_LVTTHMR, entry | mask);
+    }
+}
+
 /// `therm_lvt_init` and `intel_init_thermal`: firmware that takes thermal events
 /// in SMIs keeps them, everything else is taken over.
 fn smoke_thermal_lvt_leaves_smis_to_firmware() -> narf_kernel_test::TestResult {
     const TM1: u64 = 1 << 3;
     let ok = thermal_lvt(0x1_0000, TM1) == ThermalLvt::Take
         && thermal_lvt(0xfa, TM1) == ThermalLvt::Take
+        && thermal_lvt(0x400, TM1) == ThermalLvt::Take
         && thermal_lvt(0x200, TM1) == ThermalLvt::Firmware(0x200)
         && thermal_lvt(0x200, 0) == ThermalLvt::Take;
     if !ok {
@@ -1558,6 +1574,45 @@ fn smoke_thermal_lvt_leaves_smis_to_firmware() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!(
     "interrupts/thermal",
     smoke_thermal_lvt_leaves_smis_to_firmware
+);
+
+/// The entry of the running CPU is masked until it is let go, and keeps its
+/// vector.
+fn smoke_thermal_lvt_is_masked_until_wanted() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    if !crate::dispatch::installed_handler_names(crate::VECTOR_THERMAL).is_empty() {
+        return TestResult::Skip("the thermal monitor of this CPU is in use");
+    }
+    let vector = u32::from(crate::VECTOR_THERMAL);
+    let masked = vector | LVT_MASKED as u32;
+    let seen = narf_lib::sync::without_interrupts(|| {
+        // SAFETY: the APIC of the boot CPU is up, and what is changed here is put
+        // back before interrupts are on again. No thermal event is enabled.
+        unsafe {
+            if !x2apic_active() && LAPIC_VA.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            let before = timer_read(LAPIC_LVTTHMR);
+            let taken = take_thermal_lvt();
+            let entries = [None, Some(false), Some(true)].map(|mask| {
+                if let Some(mask) = mask.filter(|_| taken) {
+                    mask_thermal_lvt(mask);
+                }
+                timer_read(LAPIC_LVTTHMR)
+            });
+            timer_write(LAPIC_LVTTHMR, before);
+            taken.then_some(entries)
+        }
+    });
+    match seen {
+        None => TestResult::Skip("the thermal LVT entry belongs to firmware"),
+        Some(entries) if entries == [masked, vector, masked] => TestResult::Pass,
+        Some(_) => TestResult::Fail("the thermal LVT entry is not masked and unmasked"),
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "interrupts/thermal",
+    smoke_thermal_lvt_is_masked_until_wanted
 );
 
 /// The number of extended LVT entries (`APIC_EILVT_NR_MAX`), and the register of
