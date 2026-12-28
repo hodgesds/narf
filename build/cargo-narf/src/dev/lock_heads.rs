@@ -275,12 +275,19 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Whether `.name()` is called at `at`.
-    fn calls_bare(&self, at: usize, name: &str) -> bool {
-        self.at(at) == name
-            && self.before(at, 1) == "."
-            && self.at(at + 1) == "("
-            && self.at(at + 2) == ")"
+    /// Whether a lock is taken at `at`: `.lock()`, `.try_lock()`, either with the
+    /// `IrqsEnabled` of a plain spin lock, or `.lock_nested(level)`. Others that
+    /// are named so take what is no lock of ours.
+    fn takes_lock(&self, at: usize) -> bool {
+        let name = self.at(at);
+        if !matches!(name, "lock" | "try_lock" | "lock_nested")
+            || self.before(at, 1) != "."
+            || self.at(at + 1) != "("
+        {
+            return false;
+        }
+        let close = self.partner[at + 1];
+        name == "lock_nested" || close == at + 2 || self.before(close, 1) == "IrqsEnabled"
     }
 
     /// Where the expression at the end of the block that opens at `open` begins,
@@ -329,7 +336,7 @@ impl<'a> Source<'a> {
                     }
                     at = close;
                 }
-                _ if self.calls_bare(at, "lock") || self.calls_bare(at, "try_lock") => out.push(at),
+                _ if self.takes_lock(at) => out.push(at),
                 _ => {}
             }
             at += 1;
@@ -435,7 +442,7 @@ impl<'a> Source<'a> {
         }
         let name = self.before(open, 1);
         match self.before(open, 2) {
-            "." if name == "lock" => copies,
+            "." if matches!(name, "lock" | "lock_nested") => copies,
             "." => {
                 let bare = open + 1 == last;
                 let owned = (bare && OWNED.contains(&name)) || OWNED_WITH_ARGUMENTS.contains(&name);
@@ -479,7 +486,7 @@ impl<'a> Source<'a> {
     /// The first line in the bodies that locks what the head keeps locked.
     fn locks_again(&self, head: &Head<'_>, guards: &[usize]) -> Option<usize> {
         let path = |lock: usize| (self.receiver(lock), lock - 1);
-        for &guard in guards.iter().filter(|&&at| self.at(at) == "lock") {
+        for &guard in guards.iter().filter(|&&at| self.at(at) != "try_lock") {
             let held = path(guard);
             // `match self.lock() { self_ => … }`: another thing by that name.
             let renamed = head
@@ -492,7 +499,9 @@ impl<'a> Source<'a> {
                 .bodies
                 .iter()
                 .flat_map(|&(from, to)| from..to)
-                .find(|&at| self.calls_bare(at, "lock") && self.same(path(at), held));
+                .find(|&at| {
+                    self.takes_lock(at) && self.at(at) != "try_lock" && self.same(path(at), held)
+                });
             if let Some(at) = again {
                 return Some(self.tokens[at].line);
             }
@@ -592,6 +601,9 @@ fn a_lock_kept_for_nothing_is_found() {
         "if let Some(hook) = unsafe { X.lock().take() } { hook(); }",
         "while let Some(v) = X.lock().pop() { println!(\"{v}\"); }",
         "if let 0..=9 = *X.lock() { reset(); }",
+        "if let Some(w) = self.waker.lock(IrqsEnabled).take() { w.wake(); }",
+        "if let Some(w) = X.lock(narf_lib::sync::IrqsEnabled).take() { w.wake(); }",
+        "if let Some(w) = X.lock_nested(1).take() { w.wake(); }",
     ] {
         assert_eq!(lines(bad), [1usize], "{bad}");
     }
@@ -602,6 +614,7 @@ fn a_lock_taken_again_is_found() {
     for bad in [
         "match QUEUE.lock().push(entry) { Ok(()) => {} Err(e) => { QUEUE.lock().clear() } }",
         "if let Some(v) = self.a.b.lock().get(0) { self.a.b.lock().len(); }",
+        "if let Some(v) = self.a.b.lock().get(0) { self.a.b.lock_nested(1).len(); }",
         "if let Some(v) = self.get(1).lock().first() { v } else { self.get(1).lock().make() }",
         "if let Some(v) = crate::MAP.lock().iter().next() { crate::MAP.lock().x(v); }",
     ] {
@@ -628,6 +641,7 @@ fn a_lock_that_is_needed_or_gone_is_left_alone() {
         "if let Some(v) = f(|| X.lock().take()) { v.close(); }",
         "if let Some(v) = f(a, move |b| X.lock().get(b)).clone() { v.close(); }",
         // Another lock, or another thing by the name.
+        "if let Some(v) = vm.lock(range).take() { v.close(); }",
         "if let Some(v) = self.a.lock().get(0) { self.b.lock().add(v); }",
         "if let Some(v) = self.a.lock().get(0) { other.a.lock().add(v); }",
         "for node in node.lock().children.iter() { node.lock().show(); }",
@@ -664,7 +678,7 @@ fn no_lock_in_a_head_outlives_its_use() {
     for file in &files {
         let bytes = std::fs::read(file).expect("a source file can be read");
         let text = String::from_utf8_lossy(&bytes);
-        if !text.contains("lock()") {
+        if !text.contains(".lock") {
             continue;
         }
         scanned += 1;
