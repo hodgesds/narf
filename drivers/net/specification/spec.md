@@ -1003,7 +1003,10 @@ igb, the RTL8126 and RTL8127, r8169 and atl1c through their bring-up
 program, i40e through its recovery pump when the Admin Queue base is gone,
 the RTL8139 through `rtl8139_hw_start`, vmxnet3 by a reset and `ACTIVATE_DEV`,
 mlx4 by a reset of the function and its whole bring-up, mlx5 by its whole
-bring-up after a suspend that tore the HCA down.
+bring-up after a suspend that tore the HCA down. GENET is a platform device
+without a bus state of its own: `genet/src/engine.rs` stops the MAC and its DMA
+and powers the PHY down, and resume runs the bring-up program. It has no
+Wake-on-LAN, as in Linux on the BCM2711, whose node lacks the interrupt for it.
 Between the two callbacks the receive pumps, the link sampling and the
 transmit watchdogs touch no register.
 
@@ -1035,9 +1038,10 @@ A loadable driver on the shared platform (`module_platform.rs`) answers
 the callback, waits for the passes that run, stops the transmit queue, and keeps
 polling, transmits and ethtool out until the device is back. A driver that
 answers `Nic::wake_on_lan` gets the two ethtool operations and the wake flag of
-its function (`module_wake.rs`). `atheros.ko`, `forcedeth.ko`, `i40e.ko`,
-`igb.ko`, `mlx4_en.ko`, `mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and `vmxnet3.ko`
-do it. A driver with a datapath of its own, `e1000.ko`, `igc.ko` or `ixgbe.ko`,
+its function (`module_wake.rs`). `atheros.ko`, `forcedeth.ko`, `genet.ko`
+(without Wake-on-LAN), `i40e.ko`, `igb.ko`, `mlx4_en.ko`, `mlx5_core.ko`,
+`rtl8139.ko`, `tg3.ko` and `vmxnet3.ko` do it. `aqc1xx.ko` registers the whole
+`aq_pm_ops` with `narf_pci_pm_register`. A driver with a datapath of its own, `e1000.ko`, `igc.ko` or `ixgbe.ko`,
 registers the callback itself (`module_sleep.rs`): it lets no new pass start,
 asks to be called again while one runs, and holds them all for the time of the
 call. When igc does not stop, both builds start the port again and refuse the
