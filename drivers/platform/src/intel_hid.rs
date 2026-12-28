@@ -92,7 +92,7 @@ use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler_in_domain;
 use narf_aml::Value;
 use narf_input::{push_global, push_key, sw, InputEvent, KeyCode, SwitchEvent};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── ACPI device IDs ───────────────────────────────────────────────
 
@@ -395,9 +395,10 @@ static TABLET_STATE: AtomicU8 = AtomicU8::new(0);
 static DOCK_STATE: AtomicU8 = AtomicU8::new(0);
 
 type SwitchSubscriber = Box<dyn Fn(bool) + Send + Sync>;
-static TABLET_SUBSCRIBERS: IrqSafeSpinLock<Vec<SwitchSubscriber>> =
-    IrqSafeSpinLock::new(Vec::new());
-static DOCK_SUBSCRIBERS: IrqSafeSpinLock<Vec<SwitchSubscriber>> = IrqSafeSpinLock::new(Vec::new());
+static TABLET_SUBSCRIBERS: SharedRegistryLock<Vec<SwitchSubscriber>> =
+    SharedRegistryLock::new(Vec::new());
+static DOCK_SUBSCRIBERS: SharedRegistryLock<Vec<SwitchSubscriber>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn state_of(cell: &AtomicU8) -> Option<bool> {
     match cell.load(Ordering::SeqCst) {
@@ -447,7 +448,7 @@ pub fn publish_dock(on: bool) {
 
 fn publish_switch(
     cell: &AtomicU8,
-    subscribers: &IrqSafeSpinLock<Vec<SwitchSubscriber>>,
+    subscribers: &SharedRegistryLock<Vec<SwitchSubscriber>>,
     code: u16,
     on: bool,
 ) {
@@ -776,7 +777,7 @@ pub(crate) fn bind_vbtn(bus: &mut dyn MethodBus, path: &str) -> Device {
 
 // ── Production wiring ─────────────────────────────────────────────
 
-static DEVICES: IrqSafeSpinLock<Vec<Device>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Device>> = SharedRegistryLock::new(Vec::new());
 
 /// ACPI Notify trampoline: route to the bound device by path.
 fn on_notify(path: &str, value: u64) {

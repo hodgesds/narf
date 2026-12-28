@@ -171,7 +171,7 @@ use core::task::{Context, Poll};
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 // ── PCI device IDs ──────────────────────────────────────────────────
 //
@@ -3224,7 +3224,7 @@ fn read_cfg32(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, offset: u16) -
 
 // ── Driver-match registration ───────────────────────────────────────
 
-static CONTROLLER: IrqSafeSpinLock<Option<Arc<MeiDevice>>> = IrqSafeSpinLock::new(None);
+static CONTROLLER: SharedRegistryLock<Option<Arc<MeiDevice>>> = SharedRegistryLock::new(None);
 /// The MSI vector the HECI interrupt arrives on; 0 until one is routed.
 static IRQ_VECTOR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 

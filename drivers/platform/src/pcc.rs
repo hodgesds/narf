@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_acpi::{PccGas, PccReg, PccSubspace};
 use narf_aml::oregion::{FieldAccessError, OpRegionInfo};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Bytes of the shared-memory signature the OpRegion skips
 /// (`PCC_SIGNATURE_SIZE`).
@@ -387,7 +387,8 @@ fn port_write(_address: u64, _len: usize, _value: u64) -> Option<()> {
 // ── Channel table and the OpRegion handler ───────────────────────────
 
 /// Channels opened so far, by subspace ID (Linux `pcc_mbox_request_channel`).
-static CHANNELS: IrqSafeSpinLock<Vec<(u8, Arc<PccChannel>)>> = IrqSafeSpinLock::new(Vec::new());
+static CHANNELS: SharedRegistryLock<Vec<(u8, Arc<PccChannel>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// The channel for subspace `id`, mapping it on first use.
 pub fn channel(id: u8) -> Result<Arc<PccChannel>, PccError> {

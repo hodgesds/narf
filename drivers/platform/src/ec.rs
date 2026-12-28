@@ -50,7 +50,7 @@ use core::task::{Poll, Waker};
 use narf_aml::ec::{CMD_QR_EC, CMD_RD_EC, CMD_WR_EC};
 use narf_aml::ec_transaction::{self, transaction, EcPorts};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 #[derive(Debug)]
 pub enum DriverError {
@@ -375,7 +375,8 @@ pub enum PlatformEvent {
 
 type PlatformSubscriber = Box<dyn Fn(PlatformEvent) + Send + Sync + 'static>;
 
-static SUBSCRIBERS: IrqSafeSpinLock<Vec<PlatformSubscriber>> = IrqSafeSpinLock::new(Vec::new());
+static SUBSCRIBERS: SharedRegistryLock<Vec<PlatformSubscriber>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// SCI dispatch counters. Useful for tests + diagnostics.
 static SCI_FIRES: AtomicU64 = AtomicU64::new(0);

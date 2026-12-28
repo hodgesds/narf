@@ -69,7 +69,7 @@ use narf_filesystem::sysfs::Kobject;
 use narf_lib::errno::{
     EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPROBE_DEFER, ERANGE,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::intel_scu_ipc::{self, IntelScuIpcDev};
 
@@ -699,7 +699,7 @@ impl PmcUsb {
 }
 
 /// The bound devices (Linux's driver data).
-static PMC_DEVICES: IrqSafeSpinLock<Vec<Arc<PmcUsb>>> = IrqSafeSpinLock::new(Vec::new());
+static PMC_DEVICES: SharedRegistryLock<Vec<Arc<PmcUsb>>> = SharedRegistryLock::new(Vec::new());
 
 /// The bound PMC mux devices.
 pub fn pmc_usb_devices() -> Vec<Arc<PmcUsb>> {

@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::ec::{subscribe_platform_event, PlatformEvent};
 
@@ -46,9 +46,9 @@ pub enum Button {
 
 type Subscriber = Box<dyn Fn(Button) + Send + Sync + 'static>;
 
-static POWER_SUBS: IrqSafeSpinLock<Vec<Subscriber>> = IrqSafeSpinLock::new(Vec::new());
-static SLEEP_SUBS: IrqSafeSpinLock<Vec<Subscriber>> = IrqSafeSpinLock::new(Vec::new());
-static ANY_SUBS: IrqSafeSpinLock<Vec<Subscriber>> = IrqSafeSpinLock::new(Vec::new());
+static POWER_SUBS: SharedRegistryLock<Vec<Subscriber>> = SharedRegistryLock::new(Vec::new());
+static SLEEP_SUBS: SharedRegistryLock<Vec<Subscriber>> = SharedRegistryLock::new(Vec::new());
+static ANY_SUBS: SharedRegistryLock<Vec<Subscriber>> = SharedRegistryLock::new(Vec::new());
 
 static POWER_PRESSES: AtomicU64 = AtomicU64::new(0);
 static SLEEP_PRESSES: AtomicU64 = AtomicU64::new(0);
