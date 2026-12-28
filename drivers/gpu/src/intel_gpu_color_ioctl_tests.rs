@@ -976,7 +976,7 @@ fn smoke_intel_native_non_color_close_restores_and_retires_owned_front() -> Test
     #[cfg(target_arch = "x86_64")]
     let retained = {
         let fb = framebuffer(&mode, 7, true).unwrap();
-        let weak = Arc::downgrade(
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(
             &mode
                 .lock()
                 .framebuffer(fb)

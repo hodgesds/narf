@@ -101,7 +101,7 @@ impl Fixture {
             .lock()
             .iter()
             .filter(|o| !o.system())
-            .filter_map(|o| o.pin_scanout().ok())
+            .filter_map(|o| crate::amdgpu_gem::GemObject::pin_scanout(&o).ok())
             .collect();
         gem::dispatch(0xc020_6440, req.as_mut_ptr() as usize, &self.gem)?;
         let handle = u32::from_le_bytes(req[..4].try_into().unwrap());
@@ -453,7 +453,7 @@ fn kms_prepare_reclaims_idle_bos_excludes_all_targets_and_hands_off_pins() -> Te
     let (Ok(a), Ok(b), Ok(unrelated)) = (f.object(), f.object(), f.object()) else {
         return TestResult::Fail("evicted targets");
     };
-    let Ok(front_pin) = front.pin_scanout() else {
+    let Ok(front_pin) = crate::amdgpu_gem::GemObject::pin_scanout(&front) else {
         return TestResult::Fail("front pin");
     };
     if !a.system() || !b.system() || !unrelated.system() {
@@ -515,7 +515,7 @@ fn kms_prepare_failure_preserves_state_events_and_unrelated_bos() -> TestResult 
         return TestResult::Fail("framebuffers");
     };
     f.mode.lock().crtcs[0].primary_fb = Some(fa);
-    let Ok(_pin) = front.pin_scanout() else {
+    let Ok(_pin) = crate::amdgpu_gem::GemObject::pin_scanout(&front) else {
         return TestResult::Fail("front pin");
     };
     let mut req = f.flip(fb);
@@ -999,7 +999,7 @@ fn kms_prepare_invalid_requests_do_not_migrate_or_reclaim() -> TestResult {
         return TestResult::Fail("framebuffers");
     };
     f.mode.lock().crtcs[0].primary_fb = Some(fa);
-    let Ok(_pin) = front.pin_scanout() else {
+    let Ok(_pin) = crate::amdgpu_gem::GemObject::pin_scanout(&front) else {
         return TestResult::Fail("front pin");
     };
     let events = Events::new(crate::drm::card::DrmEventQueue::new());

@@ -1086,7 +1086,7 @@ fn smoke_mtl_xr30_partial_cancel_master_close_retention() -> TestResult {
         let Some(o) = wc_object() else {
             return TestResult::Pass;
         };
-        let weak = Arc::downgrade(&o);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&o);
         let b = fb(&mode, o, XR30, 7);
         request(&cpu, b, 3, 9, NONBLOCK | EVENT, None);
         let done = submit(&q, &cpu, &events);
@@ -1136,7 +1136,7 @@ fn smoke_mtl_xr30_partial_cancel_master_close_retention() -> TestResult {
         let Some(o) = wc_object() else {
             return TestResult::Pass;
         };
-        let weak = Arc::downgrade(&o);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&o);
         let b = fb(&mode, o, XR30, 7);
         request(&cpu, b, 0, 0, EVENT, None);
         let (done, _, nonblock) = admission(&q, &cpu, &events, 7, drm_uapi::DRM_IOCTL_MODE_ATOMIC)

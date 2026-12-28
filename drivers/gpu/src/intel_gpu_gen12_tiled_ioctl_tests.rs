@@ -765,7 +765,7 @@ fn smoke_gen12_x_cancel_master_handoff_retains_pending_view_until_linear_console
         let Some(fb) = frame(&mode, 7, true) else {
             continue;
         };
-        let held = Arc::downgrade(
+        let held = narf_lib::tcb_arena::TcbArc::downgrade(
             &mode
                 .lock()
                 .framebuffer(fb)

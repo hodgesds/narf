@@ -3,7 +3,6 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use alloc::sync::Weak;
 use narf_filesystem::DirOps;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
@@ -13,10 +12,17 @@ fn create(gem: &GemState, pages: u64) -> (u32, narf_lib::tcb_arena::TcbArc<GemOb
     let handle = gem.create(pages * PAGE, |_, _| Ok(())).unwrap();
     (handle, gem.object(handle).unwrap())
 }
-fn tracked(object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Option<Arc<CpuBacking>> {
-    BACKINGS.lock().iter().filter_map(Weak::upgrade).find(|b| {
-        narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object) && !b.retired.load(Ordering::Acquire)
-    })
+fn tracked(
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+) -> Option<narf_lib::tcb_arena::TcbArc<CpuBacking>> {
+    BACKINGS
+        .lock()
+        .iter()
+        .filter_map(narf_lib::tcb_arena::TcbWeak::upgrade)
+        .find(|b| {
+            narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object)
+                && !b.retired.load(Ordering::Acquire)
+        })
 }
 fn counts(object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Option<(usize, usize)> {
     tracked(object).map(|b| {
@@ -61,12 +67,12 @@ fn smoke_intel_cpu_mapping_pending_publication_and_retired_generation() -> TestR
         .unwrap();
     assert_eq!(counts(&object), Some((1, 1)));
     assert_eq!(map0.memory_type, MemoryType::WriteBack);
-    let old = Arc::downgrade(&tracked(&object).unwrap());
+    let old = narf_lib::tcb_arena::TcbArc::downgrade(&tracked(&object).unwrap());
     // Failed/unpublished mmap returns its pending count and all rows.
     drop(map0);
     assert!(counts(&object).is_none());
     assert!(old.upgrade().is_none());
-    let map1 = object.backing(PAGE, PAGE as usize).unwrap();
+    let map1 = crate::intel_gpu_gem::GemObject::backing(&object, PAGE, PAGE as usize).unwrap();
     assert_eq!(counts(&object), Some((1, 1)));
     published(map1.lifetime.as_ref());
     published(map1.lifetime.as_ref());
@@ -77,8 +83,8 @@ fn smoke_intel_cpu_mapping_pending_publication_and_retired_generation() -> TestR
     drop(map1);
     assert!(counts(&object).is_none());
     assert!(all.iter().all(|phys| !FRAMES.lock().contains_key(phys)));
-    assert!(object.backing(1, 4096).is_err());
-    assert!(object.backing(0, 0).is_err());
+    assert!(crate::intel_gpu_gem::GemObject::backing(&object, 1, 4096).is_err());
+    assert!(crate::intel_gpu_gem::GemObject::backing(&object, 0, 0).is_err());
     assert!(counts(&object).is_none());
     TestResult::Pass
 }
@@ -108,8 +114,8 @@ fn smoke_intel_cpu_mapping_actual_primary_render_and_prime_publication_hooks() -
     let gem = GemState::new();
     let (_, object) = create(&gem, 1);
     let prime = crate::drm_devfs_bridge::intel_dma_buf_file(index, object.clone());
-    let a = object.backing(0, 4096).unwrap();
-    let b = object.backing(0, 4096).unwrap();
+    let a = crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap();
+    let b = crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap();
     let c = prime.mmap_backing(0, 4096).unwrap();
     assert_eq!(counts(&object), Some((3, 3)));
     primary.mmap_published(a.lifetime.as_ref());
@@ -162,7 +168,7 @@ fn smoke_intel_cpu_mapping_real_fork_metadata_outlives_tokens_handles_and_prime(
     // SAFETY: the fixture exclusively owns this never-activated parent root.
     let child = unsafe { parent.clone_for_fork() }.unwrap();
     assert_eq!((aliases(frames[0]), aliases(frames[1])), (2, 4));
-    let weak = Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     gem.close(handle).unwrap();
     drop(prime);
     drop(whole);
@@ -218,16 +224,16 @@ fn smoke_intel_cpu_mapping_cpu_bar_census_retains_local_allocation() -> TestResu
     let pending = gem.prepare_vram(65536, None, &pool).unwrap();
     let object = pending.object();
     assert!(
-        object.backing(0, 4096).is_err(),
+        crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).is_err(),
         "private initialization stays private"
     );
     assert!(counts(&object).is_none());
-    let mut clear = object.begin_cpu_vram_clear().unwrap();
+    let mut clear = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object).unwrap();
     // SAFETY: test-owned RAM is not hardware and outlives clear and every BO.
     let fence = unsafe { clear.clear_next() }.unwrap();
     drop(clear);
     let handle = gem.publish_vram(pending, &fence, |_, _| Ok(())).unwrap();
-    let mapping = object.backing(0, 4096).unwrap();
+    let mapping = crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap();
     assert_eq!(mapping.memory_type, MemoryType::WriteCombining);
     assert_eq!(mapping.frames, [bar.phys.raw()]);
     assert_ne!(mapping.frames[0], object.pages().next().unwrap());
@@ -235,7 +241,7 @@ fn smoke_intel_cpu_mapping_cpu_bar_census_retains_local_allocation() -> TestResu
         mapping.frames[0]
     ));
     published(mapping.lifetime.as_ref());
-    let weak = Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     gem.close(handle).unwrap();
     drop(mapping);
     drop(object);
@@ -297,7 +303,7 @@ fn smoke_intel_dma_buf_kernel_mapping_writes_bar_and_system() -> TestResult {
     let gem = GemState::new();
     let pending = gem.prepare_vram(65536, None, &pool).unwrap();
     let local = pending.object();
-    let mut clear = local.begin_cpu_vram_clear().unwrap();
+    let mut clear = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&local).unwrap();
     // SAFETY: test-owned RAM is not hardware and outlives clear and every BO.
     let fence = unsafe { clear.clear_next() }.unwrap();
     drop(clear);
@@ -430,12 +436,12 @@ fn smoke_intel_vram_runtime_suspend_revokes_bar_mappings_and_gates_copies() -> T
     let gem = GemState::new();
     let pending = gem.prepare_vram(65536, None, &pool).unwrap();
     let object = pending.object();
-    let mut clear = object.begin_cpu_vram_clear().unwrap();
+    let mut clear = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object).unwrap();
     // SAFETY: test-owned RAM is not hardware and outlives clear and every BO.
     let fence = unsafe { clear.clear_next() }.unwrap();
     drop(clear);
     let handle = gem.publish_vram(pending, &fence, |_, _| Ok(())).unwrap();
-    let mapping = object.backing(0, 4096).unwrap();
+    let mapping = crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap();
     let phys = mapping.frames[0];
     const VA: u64 = 0x4102_0000_0000;
     map(&spaces[0], VA, &mapping.frames, mapping.memory_type);
@@ -494,7 +500,7 @@ fn smoke_intel_vram_runtime_suspend_revokes_bar_mappings_and_gates_copies() -> T
     drop(spaces);
     gem.close(handle).unwrap();
     drop(mapping);
-    let weak = Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     drop(object);
     assert!(weak.upgrade().is_none());
     assert_eq!(pool.used(), 0);
@@ -518,7 +524,7 @@ fn smoke_intel_and_amd_cpu_alias_providers_coexist_without_cross_release() -> Te
         .unwrap();
     let intel = GemState::new();
     let (_, object) = create(&intel, 1);
-    let b = object.backing(0, PAGE as usize).unwrap();
+    let b = crate::intel_gpu_gem::GemObject::backing(&object, 0, PAGE as usize).unwrap();
     assert_ne!(a.frames[0], b.frames[0]);
     assert!(narf_filesystem::mmap_relocation::retain_alias(a.frames[0]));
     assert!(narf_filesystem::mmap_relocation::retain_alias(b.frames[0]));

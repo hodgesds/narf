@@ -5176,7 +5176,7 @@ fn smoke_drm_navi48_dumb_buffers_scan_out_of_vram() -> TestResult {
         || handle == a.handle
         || !gem
             .object(handle)
-            .is_some_and(|o| alloc::sync::Arc::ptr_eq(&o, &object_a))
+            .is_some_and(|o| narf_lib::tcb_arena::TcbArc::ptr_eq(&o, &object_a))
         || u32::from_le_bytes(arg[4..8].try_into().unwrap()) != 200
         || u32::from_le_bytes(arg[36..40].try_into().unwrap()) != 1024
     {

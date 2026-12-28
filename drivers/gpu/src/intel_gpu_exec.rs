@@ -1241,7 +1241,10 @@ const PROBE_WORDS: [u32; 6] = [
 impl PpgttProbeResult {
     #[cfg(feature = "kernel-test")]
     pub(crate) fn weak_objects(&self) -> [narf_lib::tcb_arena::TcbWeak<GemObject>; 2] {
-        [Arc::downgrade(&self.code), Arc::downgrade(&self.data)]
+        [
+            narf_lib::tcb_arena::TcbArc::downgrade(&self.code),
+            narf_lib::tcb_arena::TcbArc::downgrade(&self.data),
+        ]
     }
 
     pub(crate) fn prepare(platform: GtPlatform) -> Result<(ResidentBatch, Self), FsError> {
@@ -1438,7 +1441,7 @@ pub mod tests {
             let object =
                 GemObject::private_system(8192).map_err(|_| "frame allocator unavailable")?;
             let physical = object.pages().next().ok_or("system page")?;
-            let retained = Arc::downgrade(&object);
+            let retained = narf_lib::tcb_arena::TcbArc::downgrade(&object);
             let mappings = vec![VmMapping {
                 object: Some(object.clone()),
                 va: 0x100000,
@@ -1500,7 +1503,8 @@ pub mod tests {
             batch.set_fault_vm(7, false, &mappings);
             let fault_object = GemObject::private_system(4096).map_err(|_| "fault backing")?;
             let fault_physical = fault_object.pages().next().ok_or("fault page")?;
-            let completion = Arc::new(crate::intel_gpu_fence::CompletionFence::new());
+            let completion =
+                narf_lib::tcb_arena::TcbArc::new(crate::intel_gpu_fence::CompletionFence::new());
             batch
                 .fault_map(
                     &[VmMapping {

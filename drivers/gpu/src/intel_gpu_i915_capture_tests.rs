@@ -609,7 +609,10 @@ fn smoke_i915_capture_shared_policy_all_engine_members_and_normal_state_save() -
                 previous = Some(context);
                 continue;
             }
-            assert!(Arc::ptr_eq(previous.as_ref().unwrap(), &context));
+            assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+                previous.as_ref().unwrap(),
+                &context
+            ));
             let registered = armed(&mut gt, &w, &fence, now + 1);
             let base = *registered.values().next().unwrap();
             assert_eq!(w.0.borrow().memory[&base].borrow()[0x1800 / 4], 0x51a7ca23);
@@ -650,7 +653,9 @@ fn smoke_i915_capture_prime_async_cancel_and_exact_terminal_ownership() -> TestR
         assert_eq!(source.dispatch_card(card, cmd, 64, &user), Some(Ok(0)))
     });
     let objects = original.map(|handle| source.gem.object(handle).unwrap());
-    let weak = objects.each_ref().map(Arc::downgrade);
+    let weak = objects
+        .each_ref()
+        .map(narf_lib::tcb_arena::TcbArc::downgrade);
     let file = crate::drm_devfs_bridge::DriDir
         .lookup(&alloc::format!("renderD{}", card + 128))
         .and_then(crate::drm_devfs_bridge::open_node)
@@ -1042,7 +1047,10 @@ fn smoke_i915_capture_storage_refusals_precede_context_and_dma_publication() -> 
     let object = source.gem.object(owned).unwrap();
     assert!(object.vm_owner().is_some());
     let imported = file.gem.import(&object).unwrap();
-    assert!(Arc::ptr_eq(&object, &file.gem.object(imported).unwrap()));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+        &object,
+        &file.gem.object(imported).unwrap()
+    ));
     refuse(imported, false);
     match source
         .gem
@@ -1056,10 +1064,7 @@ fn smoke_i915_capture_storage_refusals_precede_context_and_dma_publication() -> 
         }
     }
     *user.mapping.lock() = Some(
-        file.gem
-            .object(handles[1])
-            .unwrap()
-            .backing(0, 4096)
+        crate::intel_gpu_gem::GemObject::backing(&file.gem.object(handles[1]).unwrap(), 0, 4096)
             .unwrap(),
     );
     let pinned =

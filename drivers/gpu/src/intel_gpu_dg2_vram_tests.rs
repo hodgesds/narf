@@ -82,7 +82,7 @@ impl ClearBackend {
         narf_lib::tcb_arena::TcbWeak<GemObject>,
     ) {
         let request = self.clears.lock().pop().expect("private clear request");
-        let weak = Arc::downgrade(&request.object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&request.object);
         assert!(request.object.in_vram_pool(&self.pool));
         let fence = gt.clear_vram(now, request.object, request.epoch).unwrap();
         *request.reply.result.lock() = Some(Ok(fence.clone()));
@@ -216,7 +216,7 @@ fn smoke_dg2_vram_create_requires_actual_ccs_clear_before_handle_and_reuse() -> 
         let mut data = [0xff; 65536];
         object.read(0, &mut data).unwrap();
         assert!(data.iter().all(|b| *b == 0));
-        let view = object.backing(0, 65536).unwrap();
+        let view = crate::intel_gpu_gem::GemObject::backing(&object, 0, 65536).unwrap();
         assert_eq!(view.memory_type, narf_memory::MemoryType::WriteCombining);
         assert_eq!(view.frames.len(), 16);
         drop(view);
@@ -603,7 +603,7 @@ impl UserBackend for CpuOwner {
             if !object.in_vram_pool(&self.pool) {
                 return Err(FsError::NoDevice);
             }
-            let mut token = object.begin_cpu_vram_clear()?;
+            let mut token = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object)?;
             loop {
                 self.checks.fetch_add(1, Ordering::Relaxed);
                 if !self.access.load(Ordering::Acquire)

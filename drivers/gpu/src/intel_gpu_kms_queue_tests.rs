@@ -228,7 +228,7 @@ fn intel_kms_queued_close_and_worker_cancel_release_owned_lifetimes() -> TestRes
     for armed in [false, true] {
         let mode = mode();
         let fb = framebuffer(&mode, 7, false).unwrap();
-        let weak = Arc::downgrade(
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(
             &mode
                 .lock()
                 .framebuffer(fb)

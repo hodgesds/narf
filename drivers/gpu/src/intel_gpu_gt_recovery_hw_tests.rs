@@ -458,7 +458,7 @@ fn two_card_recovery_isolation() {
     // throughout the other card's fault, full reset and requalification.
     let second_baseline = second.arena.live_allocations();
     let handles = buffers(&second_file, &second_info, &second_user);
-    let code = Arc::downgrade(&second_file.gem.object(handles[0]).unwrap());
+    let code = narf_lib::tcb_arena::TcbArc::downgrade(&second_file.gem.object(handles[0]).unwrap());
     let data = second_file.gem.object(handles[1]).unwrap();
     let mut value = [0; 4];
     data.read(0x80, &mut value).unwrap();

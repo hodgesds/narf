@@ -557,10 +557,10 @@ fn smoke_i915_context_freq_hint_gen12_late_proto_and_lazy_sparse_media() -> Test
                 assert_eq!(word(&file, handles[1]), 0x4e415246);
             }
         }
-        assert!(states
+        assert!(states.iter().enumerate().all(|(i, a)| states
             .iter()
-            .enumerate()
-            .all(|(i, a)| states.iter().skip(i + 1).all(|b| !Arc::ptr_eq(a, b))));
+            .skip(i + 1)
+            .all(|b| !narf_lib::tcb_arena::TcbArc::ptr_eq(a, b))));
         hardware_stop(&mut gt, &w, 0x130044);
         drop(gt);
         assert_eq!(arena.live_allocations(), 0);
@@ -720,7 +720,8 @@ fn smoke_i915_context_freq_hint_cancel_close_missing_ack_and_authority_loss_reta
         let user = Cpu::new();
         let id = create(&file, card, &user, &[hint_param(0, 0, 0)]).unwrap();
         let handles = pair(&file, card, &user);
-        let weak = handles.map(|h| Arc::downgrade(&file.gem.object(h).unwrap()));
+        let weak =
+            handles.map(|h| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(h).unwrap()));
         raw(&user, handles, id, 1);
         let (context, fence) = {
             let mut call =
@@ -831,7 +832,7 @@ fn smoke_i915_context_freq_hint_reset_epoch_requires_fresh_context_and_policy() 
     let fresh = create(&file, card, &user, &[hint_param(0, 0, 0)]).unwrap();
     raw(&user, handles, fresh, 1);
     let (new, fence) = submit(&file, card, &user, &mailbox, &mut gt, 500);
-    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(!narf_lib::tcb_arena::TcbArc::ptr_eq(&old, &new));
     run(&mut gt, &w, &fence, 501, true);
     assert_eq!(word(&file, handles[1]), 0x4e415246);
     hardware_stop(&mut gt, &w, 0xdfc);

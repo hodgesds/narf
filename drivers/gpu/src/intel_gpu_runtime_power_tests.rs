@@ -113,7 +113,7 @@ struct Fixture {
     driver: Arc<Driver>,
     node: PciRuntimeNode,
     epoch: Arc<AtomicU64>,
-    control: Arc<Control>,
+    control: narf_lib::tcb_arena::TcbArc<Control>,
     power: Arc<Kobject>,
 }
 impl Fixture {

@@ -213,7 +213,7 @@ fn smoke_intel_x_tiled_fifo_pageflip_returns_linear_and_retires_old_window() -> 
         return TestResult::Pass;
     };
     let b = wc_frame(&mode, 7, false).unwrap();
-    let old = Arc::downgrade(
+    let old = narf_lib::tcb_arena::TcbArc::downgrade(
         &mode
             .lock()
             .framebuffer(a)

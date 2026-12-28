@@ -849,10 +849,7 @@ fn smoke_i915_object_async_imported_storage_refuses_before_context_or_dma() -> T
     }
     // USERPTR retains an actual pin over an allocator-owned model page.
     *user.mapping.lock() = Some(
-        file.gem
-            .object(handles[1])
-            .unwrap()
-            .backing(0, 4096)
+        crate::intel_gpu_gem::GemObject::backing(&file.gem.object(handles[1]).unwrap(), 0, 4096)
             .unwrap(),
     );
     let pinned =
@@ -937,7 +934,7 @@ fn smoke_i915_object_async_cancel_close_and_missing_retirement_keep_owners() -> 
         let handles = pair(&file, card, &user, 0x80, 0x18180006);
         let weak: Vec<_> = handles
             .into_iter()
-            .map(|handle| Arc::downgrade(&file.gem.object(handle).unwrap()))
+            .map(|handle| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(handle).unwrap()))
             .collect();
         let id = copy_context(&file, card, &user, 1);
         let baseline = arena.live_allocations();

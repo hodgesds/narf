@@ -9102,7 +9102,9 @@ mod tests {
             image: Some(image.clone()),
             pending: Some((
                 GemCursor {
-                    pin: Arc::new(object.pin_scanout().unwrap()),
+                    pin: narf_lib::tcb_arena::TcbArc::new(
+                        crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap(),
+                    ),
                     offset: 0,
                     pitch,
                     width: 64,
@@ -10251,7 +10253,9 @@ mod tests {
             let object = gem
                 .object(u32::from_le_bytes(b[0..4].try_into().unwrap()))
                 .ok_or("GEM object")?;
-            let pin = Arc::new(object.pin_scanout().map_err(|_| "pin")?);
+            let pin = narf_lib::tcb_arena::TcbArc::new(
+                crate::amdgpu_gem::GemObject::pin_scanout(&object).map_err(|_| "pin")?,
+            );
             // A 64x64 full-frame primary from a 128-pixel-pitch buffer.
             let f = PlaneFrame {
                 bo: Some(pin.clone()),

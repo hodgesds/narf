@@ -3190,7 +3190,8 @@ fn smoke_oa_syncs_infence_outfence_and_user_fence() -> TestResult {
     let backend = Backend::new(device(35, MTL, 1270));
     let wire = Wire::new();
     let config = add(&backend, &wire, 1, &[(0x9888, 1)]);
-    let table = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new()));
+    let table =
+        narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new()));
 
     // 1. Create in-fence (pre-signalled) and out-fence syncobjs:
     let in_fence = BinaryFence::signalled();

@@ -5076,7 +5076,7 @@ pub mod tests {
         let handle = gem.create(4096, |_, _| Ok(())).unwrap();
         let object = gem.object(handle).unwrap();
         object.write(0, &[0, 0, 0, 0, 0, 0, 0, 5]).unwrap();
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         let va = 0x1234_0000_0000;
         let request = ExecRequest {
             ring: 0,

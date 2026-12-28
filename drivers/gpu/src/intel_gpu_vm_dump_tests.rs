@@ -98,7 +98,7 @@ fn smoke_coredump_vm_dumpable_bind_split_replace_and_frozen_disclosure() -> Test
     assert_eq!(old.diagnostic_vm().mappings.len(), 1);
     assert_eq!(new.diagnostic_vm().mappings.len(), 2);
     assert_eq!(old.diagnostic_vm().mappings[0].length, 16384);
-    let weak = Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     gem.close(handle).unwrap();
     drop(object);
     drop(state);
@@ -403,7 +403,7 @@ fn smoke_coredump_vm_userptr_pins_and_vram_bar_refusal() -> TestResult {
     let pin = unsafe { narf_memory::address_space::UserPagePin::retain_ram(frame.start_address()) };
     let userptr = crate::intel_gpu_gem::GemObject::from_user_pins(alloc::vec![pin], 9).unwrap();
     narf_memory::frame::free_frame(frame);
-    let weak = Arc::downgrade(&userptr);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&userptr);
     let batch = ResidentBatch::from_vm(
         GtPlatform::Battlemage,
         &[mapping(Some(userptr.clone()), 0x10000)],

@@ -1144,10 +1144,10 @@ fn phoenix_client_epochs_separate_recovery_and_require_real_fences() -> TestResu
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
     let backend = Arc::new(FixtureBackend::new());
     let mut engine = Navi31Submitter::new_epoch(0, cfg, backend.clone(), 7);
-    assert_eq!(engine.publish(), Err(Error::Invalid));
+    assert_eq!(Navi31Submitter::publish(&engine), Err(Error::Invalid));
     engine.install_preamble(1).unwrap();
     Navi31Submitter::bind_card(&mut engine, CARD).unwrap();
-    engine.publish().unwrap();
+    Navi31Submitter::publish(&engine).unwrap();
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
     let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
     let ticket = run(engine.submit(&vm, &gfx_submission(17, VA), &health, &[])).unwrap();
@@ -1160,7 +1160,7 @@ fn phoenix_client_epochs_separate_recovery_and_require_real_fences() -> TestResu
     let next_backend = Arc::new(FixtureBackend::new());
     let next = Navi31Submitter::new_epoch(CARD, cfg, next_backend.clone(), 8);
     next.install_preamble(1).unwrap();
-    next.publish().unwrap();
+    Navi31Submitter::publish(&next).unwrap();
     assert_eq!(
         run(next.submit(&vm, &gfx_submission(18, VA), &health, &[])),
         Err(FsError::Canceled)
@@ -1197,9 +1197,9 @@ fn phoenix_automatic_recovery_is_budgeted_per_boot() -> TestResult {
     let hang = |epoch| {
         let engine = Navi31Submitter::new_epoch(CARD, cfg, Arc::new(FixtureBackend::new()), epoch);
         engine.install_preamble(1).unwrap();
-        engine.publish().unwrap();
+        Navi31Submitter::publish(&engine).unwrap();
         engine.jobs.lock().finish(FsError::Canceled);
-        run(engine.recover());
+        run(Navi31Submitter::recover(&engine));
         // No reset replaced the queues, so none is offered any more.
         assert!(crate::amdgpu_cs::submitter(CARD).is_none());
         assert_eq!(engine.jobs.lock().terminal, Some(FsError::NoDevice));
@@ -1233,7 +1233,7 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     let start = |epoch| {
         let engine = Navi31Submitter::new_epoch(CARD, cfg, Arc::new(FixtureBackend::new()), epoch);
         engine.install_preamble(1).unwrap();
-        engine.publish().unwrap();
+        Navi31Submitter::publish(&engine).unwrap();
         engine
     };
     // What `AMDGPU_CS` does with a job on the GFX ring.
@@ -1324,7 +1324,7 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
         let backend = Arc::new(FixtureBackend::new());
         let engine = Navi31Submitter::new_epoch(CARD, cfg, backend.clone(), epoch);
         engine.install_preamble(1).unwrap();
-        engine.publish().unwrap();
+        Navi31Submitter::publish(&engine).unwrap();
         (engine, backend)
     };
     let finish =
@@ -1494,7 +1494,7 @@ fn phoenix_vm_fault_leaves_every_client_running() -> TestResult {
     let backend = Arc::new(FixtureBackend::new());
     let engine = Navi31Submitter::new_epoch(CARD, cfg, backend.clone(), 9);
     engine.install_preamble(1).unwrap();
-    engine.publish().unwrap();
+    Navi31Submitter::publish(&engine).unwrap();
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
     let (faulting, other) = (
         narf_lib::tcb_arena::TcbArc::new(Health::default()),
@@ -1538,7 +1538,7 @@ fn phoenix_cp_fault_blames_the_faulting_rings_oldest_job() -> TestResult {
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
     let engine = Navi31Submitter::new_epoch(CARD, cfg, Arc::new(FixtureBackend::new()), 10);
     engine.install_preamble(1).unwrap();
-    engine.publish().unwrap();
+    Navi31Submitter::publish(&engine).unwrap();
     let mut watched = [None; RING_IDS];
     assert_eq!(
         deliver(&engine, &[gc_event(183, 0, 0)], 0),
@@ -1667,7 +1667,7 @@ fn phoenix_hang_watcher_times_out_jobs_and_takes_reset_requests() -> TestResult 
     let backend = Arc::new(FixtureBackend::new());
     let engine = Navi31Submitter::new_epoch(CARD, cfg, backend.clone(), 11);
     engine.install_preamble(1).unwrap();
-    engine.publish().unwrap();
+    Navi31Submitter::publish(&engine).unwrap();
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
     let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
     run(engine.submit(&vm, &gfx_submission(25, VA), &health, &[])).unwrap();
@@ -1712,7 +1712,7 @@ fn phoenix_engine(
     let backend = Arc::new(FixtureBackend::new());
     let engine = Navi31Submitter::new_epoch(card, cfg, backend.clone(), epoch);
     engine.install_preamble(1).unwrap();
-    engine.publish().unwrap();
+    Navi31Submitter::publish(&engine).unwrap();
     (engine, backend)
 }
 
@@ -2635,7 +2635,8 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     let mut second = gfx_submission(8, VA);
     let (handle, page) = gart::page(&gem);
     second.user_fence = Some((handle, 16));
-    let buffer = crate::amdgpu_gart::FenceBuffer::new(page.mapping(), 16);
+    let buffer =
+        crate::amdgpu_gart::FenceBuffer::new(crate::amdgpu_gem::GemObject::mapping(&page), 16);
     second.fence_buffer = Some(buffer.clone());
     let engine: Arc<dyn crate::amdgpu_cs::Submitter> = driver.clone();
     let receipt_a = vm

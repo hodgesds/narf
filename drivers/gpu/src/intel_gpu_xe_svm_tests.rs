@@ -415,7 +415,10 @@ fn smoke_xe_svm_option_off_refusal_and_mirror_bind_admission() -> TestResult {
             Ok(0)
         );
         let host = create_bo(&file, &info, &user, 4096, 0);
-        *user.mapping.lock() = Some(file.gem.object(host).unwrap().backing(0, 4096).unwrap());
+        *user.mapping.lock() = Some(
+            crate::intel_gpu_gem::GemObject::backing(&file.gem.object(host).unwrap(), 0, 4096)
+                .unwrap(),
+        );
         let prefetch = |start: u64, length: u64| op_with(mapping(0, start, 0, length, 0, 0), 4);
         // prefetch_ranges: 0x4000 becomes a 4 KiB range (the 2 MiB chunk
         // leaves the VMA, the 64 KiB one holds unmapped VA 0); the CPU hole
@@ -572,7 +575,8 @@ fn smoke_xe_svm_gpu_fault_populates_zaps_and_refaults() -> TestResult {
     let page = |user: &Cpu| {
         let handle = create_bo(&file, &info, user, 4096, 0);
         let object = file.gem.object(handle).unwrap();
-        *user.mapping.lock() = Some(object.backing(0, 4096).unwrap());
+        *user.mapping.lock() =
+            Some(crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap());
         object
     };
     let stored = |object: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>| {
@@ -796,7 +800,7 @@ fn smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation() -> TestResult {
     let vm = || Vm::new(false, true, true).unwrap();
     let vms = [vm(), vm(), vm()];
     for vm in &vms {
-        vm.assign_asid(&usm).unwrap();
+        crate::intel_gpu_xe_vm::Vm::assign_asid(&vm, &usm).unwrap();
     }
     // xa_alloc_cyclic from next_asid 0 over XA_LIMIT(1, XE_MAX_ASID - 1).
     assert_eq!(vms.each_ref().map(|vm| vm.asid()), [1, 2, 3]);
@@ -809,22 +813,22 @@ fn smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation() -> TestResult {
     assert_eq!(vms[0].asid(), 0);
     assert!(usm.asid_to_vm(1).is_none());
     let fourth = vm();
-    fourth.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&fourth, &usm).unwrap();
     assert_eq!(fourth.asid(), 4);
     // From next_asid XE_MAX_ASID - 1: that ASID, then the wrap to the
     // lowest free one.
     usm.set_next_asid(usm::MAX_ASID - 1);
     let top = vm();
-    top.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&top, &usm).unwrap();
     assert_eq!(top.asid(), 0xf_ffff);
     let wrapped = vm();
-    wrapped.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&wrapped, &usm).unwrap();
     assert_eq!(wrapped.asid(), 1);
     // A dropped VM's ASID is erased with it, so it is free again.
     drop(top);
     usm.set_next_asid(usm::MAX_ASID - 1);
     let again = vm();
-    again.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&again, &usm).unwrap();
     assert_eq!(again.asid(), 0xf_ffff);
 
     // xe_pagefault_queue_init: roundup_pow_of_two((total_num_eus +
@@ -861,7 +865,7 @@ fn smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation() -> TestResult {
     // in fault mode -EINVAL; a fault-mode VM without the address in any VMA
     // -EINVAL. Each reply sets PFR_SUCCESS (!!err).
     let lr = Vm::new(false, true, false).unwrap();
-    lr.assign_asid(&usm).unwrap();
+    crate::intel_gpu_xe_vm::Vm::assign_asid(&lr, &usm).unwrap();
     let mut nack = fault_desc(0x1000, 0, wrapped.asid());
     nack[0] |= 1 << 18;
     usm.push(guc::PageFault::from_guc(&nack).unwrap()).unwrap();
@@ -977,7 +981,11 @@ fn smoke_xe_svm_guc_fault_rebinds_running_job_and_acks() -> TestResult {
     // The process's one page at CPU, grabbed at VM_CREATE (gpusvm->mm).
     let host = create_bo(&file, &info, &user, 4096, 0);
     let host = file.gem.object(host).unwrap();
-    let mm = user.grab(host.backing(0, 4096).unwrap().frames[0]);
+    let mm = user.grab(
+        crate::intel_gpu_gem::GemObject::backing(&host, 0, 4096)
+            .unwrap()
+            .frames[0],
+    );
     user.space
         .map_region(cpu_vma(CPU, RegionPerms::READ | RegionPerms::WRITE))
         .unwrap();
@@ -1288,7 +1296,9 @@ fn smoke_xe_madvise_args_split_zap_and_autoreset() -> TestResult {
     let file = RenderFile::new();
     let user = Cpu::new();
     let page = create_bo(&file, &info, &user, 4096, 0);
-    *user.mapping.lock() = Some(file.gem.object(page).unwrap().backing(0, 4096).unwrap());
+    *user.mapping.lock() = Some(
+        crate::intel_gpu_gem::GemObject::backing(&file.gem.object(page).unwrap(), 0, 4096).unwrap(),
+    );
     let vm = Vm::with_svm(
         false,
         true,
@@ -1535,7 +1545,9 @@ fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
     let file = RenderFile::new();
     let user = Cpu::new();
     let page = create_bo(&file, &info, &user, 4096, 0);
-    *user.mapping.lock() = Some(file.gem.object(page).unwrap().backing(0, 4096).unwrap());
+    *user.mapping.lock() = Some(
+        crate::intel_gpu_gem::GemObject::backing(&file.gem.object(page).unwrap(), 0, 4096).unwrap(),
+    );
     user.space
         .map_region(cpu_vma(CPU, RegionPerms::READ | RegionPerms::WRITE))
         .unwrap();

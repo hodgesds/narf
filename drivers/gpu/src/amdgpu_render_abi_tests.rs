@@ -976,7 +976,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
     }
     let system_pte = vm.leaf_entry(0x2_0000_2000);
     reader.fail.store(true, Ordering::Release);
-    let cpu_writer = object.mapping();
+    let cpu_writer = crate::amdgpu_gem::GemObject::mapping(&object);
     let pinned = narf_scheduler::block_on_spin(async {
         let gate = lock_placement(CARD).await;
         crate::amdgpu_vm::relocate(&gate, &object, true).await
@@ -1150,7 +1150,7 @@ fn scanout_pin_holds_vram_placement_until_unpinned() -> TestResult {
             .unwrap()
     };
     assert!(!dcc.system() && !dcc.pinned());
-    let pin = dcc.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&dcc).unwrap();
     // amdgpu_bo_gpu_offset: the VRAM reservation's aperture address.
     let address = pin.address();
     assert!((0x8_0000_0000..0x8_0000_8000).contains(&address));
@@ -1158,7 +1158,7 @@ fn scanout_pin_holds_vram_placement_until_unpinned() -> TestResult {
     assert!(dcc.pinned());
     // Pinned twice (the old and the new commit's plane state), unpinned
     // only by the last.
-    let again = dcc.pin_scanout().unwrap();
+    let again = crate::amdgpu_gem::GemObject::pin_scanout(&dcc).unwrap();
     assert_eq!(again.address(), address);
     assert_eq!(dcc.relocate(false), Err(FsError::Busy));
     let (touched, result) = narf_scheduler::block_on_spin(async {
@@ -1182,11 +1182,14 @@ fn scanout_pin_holds_vram_placement_until_unpinned() -> TestResult {
     let both = state.get(create(&state, 4096, vram | gtt)).unwrap();
     assert_eq!(both.relocate(false), Ok(()));
     assert!(both.system());
-    assert_eq!(both.pin_scanout().err(), Some(FsError::OutOfMemory));
+    assert_eq!(
+        crate::amdgpu_gem::GemObject::pin_scanout(&both).err(),
+        Some(FsError::OutOfMemory)
+    );
     assert!(both.system() && !both.pinned());
     let preparation =
         narf_scheduler::block_on_spin(prepare_scanout(CARD, alloc::vec![both.clone()]));
-    let pin = both.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&both).unwrap();
     drop(preparation);
     assert!(!both.system() && pin.address() >= 0x8_0000_0000);
     drop(pin);
@@ -1196,11 +1199,14 @@ fn scanout_pin_holds_vram_placement_until_unpinned() -> TestResult {
     // GTT for every later move.
     let system_only = state.get(create(&state, 4096, gtt)).unwrap();
     assert!(system_only.system());
-    assert_eq!(system_only.pin_scanout().err(), Some(FsError::OutOfMemory));
+    assert_eq!(
+        crate::amdgpu_gem::GemObject::pin_scanout(&system_only).err(),
+        Some(FsError::OutOfMemory)
+    );
     let preparation =
         narf_scheduler::block_on_spin(prepare_scanout(CARD, alloc::vec![system_only.clone()]))
             .unwrap();
-    let pin = system_only.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&system_only).unwrap();
     drop(preparation);
     assert!(!system_only.system() && system_only.cpu_visible());
     assert!((0x8_0000_0000..0x8_0000_8000).contains(&pin.address()));
@@ -1288,7 +1294,7 @@ fn scanout_preparation_excludes_pressure_until_kms_pins() -> TestResult {
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
     }
-    let pin = a.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&a).unwrap();
     drop(preparation);
     assert!(try_placement(CARD).is_some());
     evict_visible_locked(&try_placement(CARD).unwrap(), || false);
@@ -1756,7 +1762,7 @@ fn amdgpu_dumb_buffers_live_in_visible_vram() -> TestResult {
     // Scanned out: pinned. Fill the rest with an idle unmapped GEM buffer;
     // the next dumb buffer evicts it (TTM's eviction) rather than falling
     // back to GTT itself.
-    let pin = object.pin_scanout().unwrap();
+    let pin = crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap();
     let other = create(&state, 6 * 4096, u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM));
     if state.get(other).unwrap().system() || pool.available() != 0 {
         return TestResult::Fail("filler not in VRAM");

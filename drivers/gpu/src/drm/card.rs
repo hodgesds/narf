@@ -4416,7 +4416,7 @@ pub mod tests {
     /// that event points the wait at the next one.
     fn event_wait_follows_the_front_flip_event() -> TestResult {
         let wait = DrmEventWait::new();
-        let _registration = wait.register();
+        let _registration = DrmEventWait::register(&wait);
         let mut queue = DrmEventQueue::with_wait(wait.clone());
         let mut card = Card::new("test", "test", (1, 0, 0));
         // Display 2's log: nothing else in the test image presents there.
@@ -4475,11 +4475,17 @@ pub mod tests {
     /// registration releases the reference the list held.
     fn event_wait_leaves_the_flip_wake_list_on_close() -> TestResult {
         let wait = DrmEventWait::new();
-        let registration = wait.register();
-        let listed = EVENT_WAITS.lock().iter().any(|w| Arc::ptr_eq(w, &wait));
+        let registration = DrmEventWait::register(&wait);
+        let listed = EVENT_WAITS
+            .lock()
+            .iter()
+            .any(|w| narf_lib::tcb_arena::TcbArc::ptr_eq(w, &wait));
         drop(registration);
-        let gone = !EVENT_WAITS.lock().iter().any(|w| Arc::ptr_eq(w, &wait));
-        if !listed || !gone || Arc::strong_count(&wait) != 1 {
+        let gone = !EVENT_WAITS
+            .lock()
+            .iter()
+            .any(|w| narf_lib::tcb_arena::TcbArc::ptr_eq(w, &wait));
+        if !listed || !gone || narf_lib::tcb_arena::TcbArc::strong_count(&wait) != 1 {
             return TestResult::Fail("event wait not added to and removed from the wake list");
         }
         TestResult::Pass

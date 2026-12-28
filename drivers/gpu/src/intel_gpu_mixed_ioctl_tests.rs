@@ -26,7 +26,7 @@ fn weak(
     mode: &ModeState,
     fb: u32,
 ) -> narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject> {
-    Arc::downgrade(
+    narf_lib::tcb_arena::TcbArc::downgrade(
         &mode
             .lock()
             .framebuffer(fb)
