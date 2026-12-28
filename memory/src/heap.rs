@@ -456,8 +456,8 @@ impl SpillPage {
     /// page is used again. Returns `(next page, entries)`.
     ///
     /// # Safety
-    /// `at` came off a ring's chain and nothing else uses the page while the
-    /// slice lives.
+    /// `at` is or was on a ring's chain and nothing else uses the page while
+    /// the slice lives.
     unsafe fn open<'a>(at: usize) -> (usize, &'a [DeferredFree]) {
         // SAFETY: caller contract; `DeferredFreeRing::push_spill` wrote it.
         let page = unsafe { &*(at as *const SpillPage) };
@@ -529,10 +529,16 @@ impl DeferredFreeRing {
         true
     }
 
-    /// Take the whole chain: its first page, 0 for none.
-    fn take_spill(&mut self) -> usize {
-        self.spilled = 0;
-        core::mem::take(&mut self.spill)
+    /// Take the first page off the chain, 0 for none.
+    fn pop_spill(&mut self) -> usize {
+        let at = self.spill;
+        if at != 0 {
+            // SAFETY: a page of this ring's chain, which only this CPU touches.
+            let (next, entries) = unsafe { SpillPage::open(at) };
+            self.spill = next;
+            self.spilled -= entries.len();
+        }
+        at
     }
 
     /// Queue one entry; `false` when full. Indices are normalized
@@ -665,8 +671,9 @@ pub fn deferred_irq_free_stats() -> (u64, u64, u64, usize) {
 /// backend. Sleepable, lock-free context only — the executor
 /// maintenance point (via `slab::drain_over_watermark`) and
 /// `slab::shrink` — because a drained free may take central locks,
-/// unmap a domain page, or return frames to the buddy. Takes what the
-/// ring and its spill pages hold now; returns the number freed. A no-op in IRQ
+/// unmap a domain page, or return frames to the buddy. Bounded to the
+/// ring and one spill page per call, since it runs between two tasks;
+/// returns the number freed, 0 when nothing is left. A no-op in IRQ
 /// context or with a spinlock held, so a stray call there cannot
 /// re-enter the locks the ring exists to avoid.
 pub fn drain_deferred_irq_frees() -> usize {
@@ -681,19 +688,16 @@ pub fn drain_deferred_irq_frees() -> usize {
         size: 0,
         align: 1,
     }; DEFERRED_IRQ_FREE_RING];
-    let Some((n, mut spill)) =
-        with_own_ring(|ring| (ring.drain_into(&mut batch), ring.take_spill()))
+    let Some((n, page)) = with_own_ring(|ring| (ring.drain_into(&mut batch), ring.pop_spill()))
     else {
         return 0;
     };
     let mut freed = complete_deferred(&batch[..n]);
-    while spill != 0 {
-        let page = spill;
-        // SAFETY: from the chain this call took; read before the page is
+    if page != 0 {
+        // SAFETY: this call took it off the chain; read before the page is
         // kept or freed below.
-        let (next, entries) = unsafe { SpillPage::open(page) };
+        let (_, entries) = unsafe { SpillPage::open(page) };
         freed += complete_deferred(entries);
-        spill = next;
         let kept = with_own_ring(|ring| {
             let keep = ring.spare == 0;
             if keep {
@@ -950,20 +954,19 @@ mod tests {
             }
         }
         assert_eq!((ring.pending(), ring.spare), (total, 0));
-        let mut at = ring.take_spill();
-        assert_eq!((ring.pending(), ring.spill), (0, 0));
+        let mut at = ring.pop_spill();
         let (mut pages, mut seen) = (0, std::vec![false; total]);
         while at != 0 {
             // SAFETY: from the chain, and freed only below.
-            let (next, entries) = unsafe { SpillPage::open(at) };
+            let (_, entries) = unsafe { SpillPage::open(at) };
             for entry in entries {
                 assert!(!core::mem::replace(&mut seen[entry.ptr], true));
             }
             // SAFETY: made by `page` above; its entries are not used again.
             drop(unsafe { std::boxed::Box::from_raw(at as *mut Page) });
-            (at, pages) = (next, pages + 1);
+            (at, pages) = (ring.pop_spill(), pages + 1);
         }
-        assert_eq!(pages, 3);
+        assert_eq!((pages, ring.pending()), (3, 0));
         assert!(seen.iter().all(|&seen| seen));
     }
 
@@ -1196,26 +1199,25 @@ mod allocation_failure_tests {
             let block = unsafe { BumpAllocator.alloc(layout) } as usize;
             HELD.lock()[at] = block;
         }
-        let _ = drain_deferred_irq_frees();
+        while drain_deferred_irq_frees() != 0 {}
         let held = HELD.lock();
-        // Interrupts are masked with the lock: the counts are this CPU's own.
-        let (_, _, leaked_before, pending_before) = deferred_irq_free_stats();
+        // Interrupts are masked with the lock, so what waits is this CPU's own.
+        let pending_before = deferred_irq_free_stats().3;
         let mut queued = 0;
         for &block in held.iter().filter(|&&block| block != 0) {
             defer_irq_free(block as *mut u8, layout);
             queued += 1;
         }
-        let (_, _, leaked, pending) = deferred_irq_free_stats();
+        let pending = deferred_irq_free_stats().3;
         drop(held);
-        let freed = drain_deferred_irq_frees();
+        while drain_deferred_irq_frees() != 0 {}
         if queued != BURST {
             return TestResult::Skip("no memory for the burst");
         }
-        if leaked != leaked_before || pending != pending_before + BURST {
+        if pending != pending_before + BURST {
             return TestResult::Fail("a full ring lost a deferred free");
         }
-        // This task may be on another CPU by now, whose ring it drained.
-        if freed == 0 && deferred_irq_free_stats().3 != 0 {
+        if deferred_irq_free_stats().3 != 0 {
             return TestResult::Fail("the drain left deferred frees behind");
         }
         TestResult::Pass

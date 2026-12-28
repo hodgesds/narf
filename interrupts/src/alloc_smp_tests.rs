@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock};
 use narf_lib::tcb_arena::TcbVec;
 use narf_memory::{deferred_free, domain_heap, heap, slab, tcb_arena, vmalloc};
 use narf_scheduler::{Affinity, CpuId, TaskSpec};
@@ -49,7 +49,9 @@ static MEETING: IrqSafeSpinLock<Meeting> = IrqSafeSpinLock::new(Meeting {
 });
 static FINISHED: AtomicUsize = AtomicUsize::new(0);
 static SERVED: AtomicUsize = AtomicUsize::new(0);
-/// How often the arena took new pages with [`MEETING`] held.
+/// Taken with interrupts masked, which its type does not expect.
+static GROWING: SpinLock<()> = SpinLock::new(());
+/// How often the arena took new pages with [`GROWING`] held.
 static GREW: AtomicUsize = AtomicUsize::new(0);
 
 /// Run `f` as code of `domain`: the global allocator routes by it. The domain
@@ -90,11 +92,6 @@ fn one_side(side: usize) {
             if meeting.registry.len() == 300 {
                 meeting.registry = TcbVec::new();
             }
-            // The arena keys new pages with the lock held: it flushes the
-            // other side's TLB while that side may wait for this lock.
-            if heavy && round < GROWING_ROUNDS {
-                GREW.fetch_add(usize::from(tcb_arena::take_new_pages()), Ordering::Relaxed);
-            }
             // The other domain's block is freed from this one's scope.
             let theirs = meeting.left_for[side].take();
             in_domain(domain, || free(theirs));
@@ -109,6 +106,16 @@ fn one_side(side: usize) {
                 // SAFETY: from this heap with this layout, freed once.
                 unsafe { domain_heap::free(buffer, window) };
             }
+        }
+        // The arena keys new pages under a plain lock, which flushes the other
+        // side's TLB while that side waits for the lock with interrupts masked.
+        if round < GROWING_ROUNDS {
+            narf_lib::sync::without_interrupts(|| {
+                let _growing = GROWING.lock(IrqsEnabled);
+                if heavy {
+                    GREW.fetch_add(usize::from(tcb_arena::take_new_pages()), Ordering::Relaxed);
+                }
+            });
         }
         // What the executor's maintenance does between two tasks.
         heap::drain_deferred_irq_frees();

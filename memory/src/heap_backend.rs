@@ -427,8 +427,9 @@ pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
 /// deferred exactly as `GlobalAlloc::dealloc` does it: a registry
 /// drops its shared buffers under its own lock, and a large one
 /// would otherwise go through the buddy and the vmalloc unmap there.
-/// As there, a block that finds the CPU's deferred ring full leaks,
-/// counted in `heap::deferred_irq_free_stats`.
+/// As there, a block is lost only when the CPU's deferred ring is full
+/// and the machine has no free page, counted in
+/// `heap::deferred_irq_free_stats`.
 ///
 /// # Safety
 /// `ptr` must have been returned by `alloc_shared(layout)` with the

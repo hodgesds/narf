@@ -28,7 +28,7 @@ use core::task::{Context, Poll, Waker};
 /// A waiter's part in the holder's progress: the holder may allocate, which can
 /// flush every CPU's TLB and wait for each to answer. The kernel answers for a
 /// caller with interrupts masked when that caller reads the clock.
-fn answer_other_cpus() {
+pub(crate) fn answer_other_cpus() {
     // Host tests wait for no CPU.
     #[cfg(target_os = "none")]
     // SAFETY: takes nothing and reads a clock.
