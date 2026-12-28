@@ -330,8 +330,9 @@ semaphore (10-second deadline), issue reset, wait one second without device
 access, wait up to two seconds for vendor ID, restore PCIe Device/Link
 Control and the type-0 header with Command last. Callers must own a fresh,
 parked D0 function without live DMA/IRQ resources. The module entry
-`driver_match::module_mlx4_reset(owner, token)` enforces the fresh-resource
-condition and exact owner/token lookup; `narf_mlx4_reset` exposes it through
+`driver_match::module_mlx4_reset(owner, token, resuming)` enforces the
+fresh-resource condition, except for a device whose RESUME callback runs, and
+exact owner/token lookup; `narf_mlx4_reset` exposes it through
 the KABI. Saved configuration remains kernel-owned, and no arbitrary PCI
 header writes become available to modules. Waits hold no context spinlock
 and block nested executor polling. Successful ownership is retained for

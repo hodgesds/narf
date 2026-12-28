@@ -1050,7 +1050,7 @@ fn smoke_vmxnet3_arp_wake_filter() -> TestResult {
         return TestResult::Fail("vmxnet3 ARP filter has the wrong shape");
     }
     let matches = |frame: &[u8; 42]| {
-        (0..42).all(|i| filter.mask[i / 8] >> (i % 8) & 1 == 0 || filter.pattern[i] == frame[i])
+        (0..42).all(|i| filter.mask[i / 8] & (1 << (i % 8)) == 0 || filter.pattern[i] == frame[i])
     };
     let mut request = [0x5A; 42];
     request[12..14].copy_from_slice(&[0x08, 0x06]);

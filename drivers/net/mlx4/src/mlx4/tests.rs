@@ -712,6 +712,161 @@ fn smoke_mlx4_copy_tso() -> TestResult {
     result
 }
 
+// ── System sleep ────────────────────────────────────────────────────
+
+/// The 32 bytes of the HCR of a firmware that answers every command with
+/// success and zeroes.
+static FIRMWARE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// `(opcode, input modifier, opcode modifier)`.
+static COMMANDS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u16, u32, u8)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+fn firmware() {
+    use core::sync::atomic::Ordering;
+    let registers = FIRMWARE.load(Ordering::Acquire) as *mut u32;
+    if registers.is_null() {
+        return;
+    }
+    // SAFETY: the test owns the eight dwords until it clears `FIRMWARE`.
+    unsafe {
+        let status = u32::from_be(registers.add(6).read_volatile());
+        if status & cmd::HCR_GO == 0 {
+            return;
+        }
+        let modifier = u32::from_be(registers.add(2).read_volatile());
+        let opcode = (status & cmd::HCR_OPCODE_MASK) as u16;
+        let op_modifier = ((status >> cmd::HCR_OPMOD_SHIFT) & 0xf) as u8;
+        COMMANDS.lock().push((opcode, modifier, op_modifier));
+        registers
+            .add(6)
+            .write_volatile((status & cmd::HCR_TOGGLE).to_be());
+    }
+}
+
+/// `mlx4_suspend` takes the port, the queues, the HCA and the firmware down in
+/// Linux's order. Nobody gives a command after that, and a resume that finds
+/// another firmware leaves the device down.
+fn smoke_mlx4_sleep_unloads_the_hca() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use narf_bus::{BarKind, BusAddr, BusDevice, BusKind, DeviceId, MmioRegion, PcieAddr};
+    use narf_memory::PhysAddr;
+
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    const DEPTH: usize = 64;
+    let pci = PcieAddr::new(0, 0, 0, 0);
+    let device = BusDevice {
+        addr: BusAddr::Pcie(pci),
+        id: DeviceId {
+            vendor: MLX4_VENDOR,
+            device: MLX4_DEV_CX3,
+            class: 0x020000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::Pcie {
+            addr: pci,
+            cfg_phys: PhysAddr::new(0),
+        },
+    };
+    let mut registers = [0u32; 8];
+    let hcr = registers.as_mut_ptr() as u64;
+    // Only the HCR of the BAR is there, and only it is used.
+    let bar = MmioRegion {
+        phys: PhysAddr::new(0),
+        virt: hcr.wrapping_sub(cmd::HCR_BASE),
+        len: cmd::HCR_BASE + 32,
+        kind: BarKind::Mmio32 {
+            prefetchable: false,
+        },
+    };
+    let (tx, _rx) = super::channel();
+    let mut dev = super::Mlx4Eth::new(&device, bar, bar, tx);
+    dev.dev_cap.log2_max_qp_sz = 6;
+    dev.dev_cap.log2_max_cq_sz = 7;
+    dev.dev_cap.log2_rsvd_mrws = 3;
+    dev.eq_number = 9;
+    dev.nic_state.lock().link_up = true;
+    let allocate = |len| super::alloc_dma(&device, len).expect("mlx4 test DMA");
+    *dev.datapath.lock() = Some(super::DatapathState {
+        qp_number: 0x45,
+        cq_number: 0x23,
+        data_lkey: 0x1234,
+        wq: allocate(DEPTH * super::SQ_STRIDE),
+        cq_buf: allocate(2 * DEPTH * cq::CQE_SIZE),
+        _eq: allocate(4096),
+        db_rec: allocate(4096),
+        rx_pool: allocate(4096),
+        tx_pool: allocate(4096),
+        tx_slots: super::TxSlotPool::new(DEPTH),
+        tx_frames: (0..DEPTH).map(|_| None).collect(),
+        sq_prod: 0,
+        rx_prod: 0,
+        cq_cons: 0,
+    });
+    COMMANDS.lock().clear();
+    FIRMWARE.store(hcr, Ordering::Release);
+    if !REGISTERED.swap(true, Ordering::AcqRel) {
+        narf_scheduler::sleep_pumps::register(firmware);
+    }
+    let result = (|| {
+        check!(dev.suspend().is_ok(), "an idle device did not suspend");
+        let seen = core::mem::take(&mut *COMMANDS.lock());
+        check!(
+            seen[..6]
+                == [
+                    (0x00a, 1, 0),
+                    (0x021, 0x45, 2),
+                    (0x017, 0x23, 1),
+                    (0x014, 9, 1),
+                    (0x00f, 8, 1),
+                    (0x008, 0, 0),
+                ],
+            "objects were not given back in order"
+        );
+        check!(
+            seen.len() == 22 && seen[6..20].iter().all(|c| c.0 == 0xff9),
+            "context memory stayed mapped"
+        );
+        check!(
+            seen[20..] == [(0xffb, 0, 0), (0xffe, 0, 0)],
+            "the firmware area stayed mapped"
+        );
+        check!(
+            !dev.nic_state().link_up && dev.tx_queue.is_stopped(),
+            "the stack still sends"
+        );
+        check!(
+            dev.transmit(&[0; 60], false) == Err(super::Mlx4Error::NoDatapath)
+                && dev.drain_datapath(1) == 0,
+            "the datapath outlived the suspend"
+        );
+        dev.poll_link();
+        check!(
+            COMMANDS.lock().is_empty(),
+            "a command went to a sleeping device"
+        );
+        // SAFETY: this firmware keeps no buffer.
+        let resumed = unsafe { dev.resume() };
+        check!(
+            resumed.is_err() && dev.datapath.lock().is_none(),
+            "a device without its firmware resumed"
+        );
+        check!(
+            dev.retired.lock().is_empty() && COMMANDS.lock()[0].0 == 0x004,
+            "resume did not start from scratch"
+        );
+        TestResult::Pass
+    })();
+    FIRMWARE.store(0, Ordering::Release);
+    for pages in [&dev._fw_area, &dev._icm, &dev.mtt_pages, &dev.retired] {
+        let pages = core::mem::take(&mut *pages.lock());
+        for page in pages {
+            page.free_completed();
+        }
+    }
+    result
+}
+
 fn smoke_mlx4_rx_cqe_tcp_csum_ok() -> TestResult {
     // A TCP RX completion with IP-OK and a folded checksum of 0xffff
     // reports the L4 checksum verified.
@@ -827,6 +982,7 @@ kernel_test_in!("drivers/net/mlx4", smoke_mlx4_query_port_decode);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_tx_wqe_tcp_udp_csum);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_lso_wqe);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_copy_tso);
+kernel_test_in!("drivers/net/mlx4", smoke_mlx4_sleep_unloads_the_hca);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_rx_cqe_tcp_csum_ok);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_rx_cqe_udp_csum_ok);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_rx_wqe);

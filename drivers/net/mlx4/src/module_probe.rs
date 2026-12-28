@@ -9,8 +9,34 @@ use crate::{
 };
 use alloc::sync::Arc;
 
-struct Nic(Arc<mlx4::Mlx4Eth>);
+struct Nic(Arc<mlx4::Mlx4Eth>, BusDevice);
 impl network::Nic for Nic {
+    fn sleeps(&self) -> bool {
+        true
+    }
+    fn suspend(&self) {
+        // The platform holds the datapath out, so there is nothing to wait for.
+        let _ = self.0.suspend();
+    }
+    fn resume(&self) -> Result<(), i32> {
+        // SAFETY: the PF was taken down in the suspend, and the kernel owns its
+        // saved PCI header.
+        let reset = crate::platform::result(unsafe { ffi::narf_mlx4_reset(self.1.token) })
+            .and_then(|()| self.1.enable());
+        if let Err(error) = reset {
+            self.0.abandon();
+            return Err(error);
+        }
+        // SAFETY: the function was reset just now.
+        unsafe { self.0.resume() }.map_err(|error| {
+            use core::fmt::Write;
+            let _ = writeln!(
+                crate::platform::console::Writer,
+                "mlx4: resume failed: {error:?}"
+            );
+            -5
+        })
+    }
     fn transmit(&self, frame: &[u8]) -> Result<(), i32> {
         self.0.transmit(frame, false).map_err(|error| match error {
             mlx4::Mlx4Error::TxSlotsExhausted => -11,
@@ -78,7 +104,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
         -5
     })?;
     let mac = controller.nic_state().mac;
-    network::publish(device, mac, Arc::new(Nic(controller)))
+    network::publish(device, mac, Arc::new(Nic(controller, device)))
 }
 pub fn register() -> i32 {
     for (id, name) in [

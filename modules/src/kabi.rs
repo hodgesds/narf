@@ -1233,14 +1233,18 @@ kernel_abi! {
     }
 
     /// Claim/reset a fresh ConnectX-3 PF, restoring kernel-captured PCI state.
-    /// Refuses another owner's token, other PCI IDs, and live resources.
+    /// Refuses another owner's token, other PCI IDs, and live resources. The
+    /// resources may be live while the device resumes: its RESUME callback is
+    /// running, and it rebuilds everything that the PF had.
     ///
     /// # Safety
-    /// The caller serializes this fresh probe after `narf_pci_prepare_probe`.
+    /// The caller serializes this fresh probe after `narf_pci_prepare_probe`,
+    /// or stopped the PF in its SUSPEND callback.
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_mlx4_reset(dev: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
-        narf_bus::driver_match::module_mlx4_reset(owner, dev)
+        let resuming = crate::module_pm::resuming(owner, dev);
+        narf_bus::driver_match::module_mlx4_reset(owner, dev, resuming)
     }
 
     /// Enable PCI command bits (e.g. `MEM_SPACE | BUS_MASTER`) on the module's

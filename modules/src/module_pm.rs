@@ -133,6 +133,8 @@ pub struct ModuleDevicePm {
     callback: ModulePmFn,
     cookie: u64,
     retired: AtomicBool,
+    /// RESUME runs.
+    resuming: AtomicBool,
 }
 
 impl core::fmt::Debug for ModuleDevicePm {
@@ -167,6 +169,7 @@ impl ModuleDevicePm {
             callback,
             cookie,
             retired: AtomicBool::new(false),
+            resuming: AtomicBool::new(false),
         })
     }
 
@@ -284,7 +287,9 @@ impl AsyncSystemPm for ModuleDevicePm {
         Box::pin(async move {
             let reset = narf_bus::module_usb::take_reset(self.owner, self.token);
             let arg = if reset { WAS_RESET } else { 0 };
+            self.resuming.store(true, Ordering::Release);
             let end = self.run_phase(event::RESUME, arg, PHASE_BUDGET_MS).await;
+            self.resuming.store(false, Ordering::Release);
             warn(self, "resume", end);
             if reset && end != PhaseEnd::Done {
                 narf_bus::module_usb::rebind(self.owner, self.token);
@@ -413,6 +418,15 @@ pub fn resume_after_reset(owner: u64, token: u64) -> bool {
         narf_bus::module_usb::rebind(owner, token);
     }
     end == PhaseEnd::Done
+}
+
+/// Whether the RESUME of the module's device runs now.
+pub fn resuming(owner: u64, token: u64) -> bool {
+    let entries = ENTRIES.lock();
+    let mut own = entries
+        .iter()
+        .filter(|e| e.owner == owner && e.token == token);
+    own.any(|e| e.resuming.load(Ordering::Acquire))
 }
 
 /// Live registrations (diagnostics and tests).

@@ -260,7 +260,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_netif_set_ipv4` | `(u64, u32, *const u8, *const u8, u32) -> i32` | stamp out-of-band IPv4 address/gateway/MTU (MBIM bearer) and raise carrier; requires `NetIface` |
 | `narf_usb4_native_control` | `(u64, *mut u32) -> i32` | cached platform USB4 `_OSC` grant mask (USB3/DP/PCIe/XDomain bits) for a live PCI NHI token; `-19` refused/foreign; requires `BusDevice` |
 | `narf_pci_firmware_query` | `(u64, u32, u32, *mut u8, usize, *mut usize) -> i32` | fixed Intel Wi-Fi BIOS query on the calling module's bound PCI device; requires `BusDevice`; source 1 ACPI key 1..12, source 2 Intel Wi-Fi DSM function 0..255, source 3 EFI catalog key 1..17; see below |
-| `narf_mlx4_reset` | `(u64) -> i32` | claim/reset a fresh ConnectX-3 PF, restoring kernel-captured PCI state |
+| `narf_mlx4_reset` | `(u64) -> i32` | claim/reset a fresh ConnectX-3 PF, or one whose RESUME callback runs, restoring kernel-captured PCI state |
 | `narf_msix_enable` | `(u64) -> i32` | discover/retain MSI-X; `-95` when unsupported; requires `BusDevice` |
 | `narf_device_pm_register` | `(u64, usize) -> i32` | register a NIC PM callback `extern "C" fn(device, event) -> errno`, pinned through the live module/domain gate; requires `BusDevice` |
 | `narf_pci_power` | `(u64, u32, u32) -> i32` | saved PCI/MSI-X lifecycle for module NICs: park, D3hot, restore D0, enable DMA, query PME / ASPM policy, disable unsafe endpoint L1; requires `BusDevice` |

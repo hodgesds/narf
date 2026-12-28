@@ -996,7 +996,8 @@ on resume, with empty rings and from what it recorded: e1000, ixgbe and
 forcedeth through their transmit recovery, igc through `reset_and_start`,
 igb, the RTL8126 and RTL8127, r8169 and atl1c through their bring-up
 program, i40e through its recovery pump when the Admin Queue base is gone,
-the RTL8139 through `rtl8139_hw_start`, vmxnet3 by a reset and `ACTIVATE_DEV`.
+the RTL8139 through `rtl8139_hw_start`, vmxnet3 by a reset and `ACTIVATE_DEV`,
+mlx4 by a reset of the function and its whole bring-up.
 Between the two callbacks the receive pumps, the link sampling and the
 transmit watchdogs touch no register.
 
@@ -1019,6 +1020,11 @@ from ULP and from the SMBus, resets it together with the MAC, and loads its
 settings from the NVM where the hardware does not. A step that fails is left
 out: the function sleeps in any case, and the reset on resume builds the rest
 again. A watchdog recovery still resets the MAC alone.
+
+A loadable driver on the shared platform (`module_platform.rs`) answers
+`Nic::sleeps` and has `Nic::suspend` and `Nic::resume`. The platform registers
+the callback, waits for the passes that run, stops the transmit queue, and keeps
+polling, transmits and ethtool out until the device is back.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 
