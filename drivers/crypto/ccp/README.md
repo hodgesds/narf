@@ -53,8 +53,12 @@ ten zero reads in a row is a device error). The passthrough engine is a
 memcpy channel in the DMA engine (`ccp-dmaengine`).
 
 Devices are matched by PCI id against Linux's `sp-pci.c` table: 0x1456,
-0x1486 and 0x15DF as CCP v5a, 0x1468 as v5b. PSP-only functions do not
-bind. Register and descriptor definitions are referenced against Linux's
+0x1486 and 0x15DF as CCP v5a, 0x1468 as v5b. PSP-only functions
+(0x14CA, 0x15C7, 0x1649, 0x1134, 0x17E0, 0x156E, 0x17D8, 0x115A) bind for
+system sleep alone: with a PM registration the bus puts them into D3, as in
+Linux. A CCP lets its requests finish before the sleep, holds new ones back
+(`ccp_dev_suspend`), and programs its queues again on resume; the module
+build has no sleep callbacks yet. Register and descriptor definitions are referenced against Linux's
 `ccp-dev-v5.c`, `ccp-dev.h`, `ccp-ops.c`, `ccp-crypto-*.c` and
 `sp-pci.c` (v7.3-rc4), cited under NARF's relicensing record.
 
