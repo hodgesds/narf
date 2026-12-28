@@ -383,7 +383,8 @@ fn came_up(dev: &NetIfaceSnapshot) {
 /// `addrconf_ifdown` for the state of the device: it is down, or IPv6 is over on it.
 pub(super) fn went_down(net_ns_id: u64, name: &str) {
     let devices = IDEVS.of(net_ns_id);
-    if let Some(state) = devices.lock().get_mut(name) {
+    let mut devices = devices.lock();
+    if let Some(state) = devices.get_mut(name) {
         state.flags &= !(IF_RS_SENT | IF_RA_RCVD | IF_READY);
         state.ra_mtu = 0;
         state.rs_next_ns = u64::MAX;

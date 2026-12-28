@@ -366,7 +366,7 @@ impl Tables {
                 } else {
                     other_in(others, id)?
                 };
-                let (node, at) = pol_route(table, dst, oif, flow, ask)?;
+                let (node, at) = pol_route(net_ns_id, table, dst, oif, flow, ask)?;
                 let found = &table.items(node)[at];
                 let answer = match refusal(found.kind) {
                     Some(errno) => refused(errno)?,
@@ -1062,6 +1062,7 @@ fn table_lookup(
 /// `flow` take to `dst` (`fib6_table_lookup`, `fib6_select_path`). One of several
 /// that share the packets is picked out of any device but with [`Oif::Only`].
 fn pol_route(
+    net_ns_id: u64,
     g: &mut Fib6,
     dst: &[u8; 16],
     oif: Oif<'_>,
@@ -1072,11 +1073,11 @@ fn pol_route(
         Oif::First(_) => Oif::Any,
         oif => oif,
     };
-    let (node, at) = choose(g, dst, best, ask)?;
+    let (node, at) = choose(net_ns_id, g, dst, best, ask)?;
     let held = g.items(node);
     let picked = if held.len() > 1 {
         let hash = flow.multipath_hash(dst);
-        let answering = sysctl::all(sysctl::Key::Forwarding) == 0;
+        let answering = sysctl::all(net_ns_id, sysctl::Key::Forwarding) == 0;
         change::select_path(held, at, hash, answering)
     } else {
         at
@@ -1085,7 +1086,7 @@ fn pol_route(
     match oif {
         Oif::Only(name) if !leaves_by(name) => Some((node, at)),
         Oif::First(name) if !leaves_by(name) => {
-            choose(g, dst, Oif::Only(name), ask).or(Some((node, picked)))
+            choose(net_ns_id, g, dst, Oif::Only(name), ask).or(Some((node, picked)))
         }
         _ => Some((node, picked)),
     }
@@ -1094,9 +1095,15 @@ fn pol_route(
 /// The place of the route to `dst`: one through a router that does not answer
 /// only if there is no other, not even a less specific one. A router
 /// itself does not look at that (`net->ipv6.devconf_all->forwarding`).
-fn choose(routes: &mut Fib6, dst: &[u8; 16], oif: Oif<'_>, ask: &mut bool) -> Option<(At, usize)> {
+fn choose(
+    net_ns_id: u64,
+    routes: &mut Fib6,
+    dst: &[u8; 16],
+    oif: Oif<'_>,
+    ask: &mut bool,
+) -> Option<(At, usize)> {
     let now = monotonic_ns();
-    let answering = if sysctl::all(sysctl::Key::Forwarding) == 0 {
+    let answering = if sysctl::all(net_ns_id, sysctl::Key::Forwarding) == 0 {
         select_up(routes, dst, oif, now, Some(ask))
     } else {
         None

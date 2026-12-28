@@ -356,7 +356,7 @@ pub(crate) fn allows_optimistic(net_ns_id: u64, iface: &str) -> bool {
 
 /// `IFA_F_OPTIMISTIC` where a new address that the device makes itself has it: not on a
 /// router.
-pub(super) fn optimistic_flag(net_ns_id: u64, iface: &str) -> u32 {
+pub(crate) fn optimistic_flag(net_ns_id: u64, iface: &str) -> u32 {
     if allows_optimistic(net_ns_id, iface) && sysctl::all(net_ns_id, Key::Forwarding) == 0 {
         IFA_F_OPTIMISTIC
     } else {
