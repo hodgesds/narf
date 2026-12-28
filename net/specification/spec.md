@@ -5164,11 +5164,11 @@ References (public-only, all IETF documents):
   limit 255; repeated sends do not flood duplicate solicitations while that
   resolution is pending. The complete UDP segment is retained on that
   neighbour's queue and emitted when the Neighbor Advertisement updates the
-  cache. The queues have the limits of the IPv4 ones
-  (`arp_cache::UNRES_QLEN_BYTES` per neighbour, oldest packet dropped first and
-  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). TCP
+  cache. A queue holds `net.ipv6.neigh.<dev>.unres_qlen_bytes`, and the oldest packet
+  is dropped first and not reported to the sender; as many neighbours have one as have
+  one of IPv4 (`arp_cache::GC_THRESH3`). TCP
   segments and forwarded packets wait there too (`neigh_output6`). When the
-  third solicitation has gone unanswered for a second the packets are dropped
+  last solicitation has gone unanswered for `retrans_time_ms` the packets are dropped
   (`ndisc_error_report`): a UDP socket hears of an unreachable address
   (`EHOSTUNREACH`, a soft error), `connect(2)` fails with `EHOSTUNREACH`, the
   raw ICMPv6 sockets read a Destination Unreachable code 3 about an ICMPv6
@@ -5240,16 +5240,58 @@ References (public-only, all IETF documents):
   Override flag (`__neigh_update`). An entry is created when a packet needs the
   neighbour, or by a Neighbor Solicitation for one of our addresses, a Router
   Advertisement or an accepted Redirect that carries the sender's or target's
-  link-layer address. A neighbour is asked three times, a second apart, and
-  is `NUD_FAILED` without an answer; an address not confirmed for 30 s (both times
-  are the device's, which an advertisement sets) is asked
-  for again five seconds after its next use. One work, due at the earliest of
+  link-layer address. How it goes on is what `net.ipv6.neigh.<dev>` of the device says
+  (`narf_lib::sysctl::neigh6`, `neigh_sysctl_template`), whose files start with those of
+  `neigh.default`, and of which an advertisement sets the times: programs are asked for a
+  neighbour `app_solicit` (0) times (RTM_GETNEIGH), then the link `mcast_solicit` (3)
+  times, `retrans_time_ms` (1000) apart, and it is `NUD_FAILED` without an answer; an
+  address not
+  confirmed for a random time between half and one and a half of
+  `base_reachable_time_ms` (30 s), drawn anew every five minutes, is asked for again
+  `delay_first_probe_time` (5 s) after its next use. One work, due at the earliest of
   their deadlines, asks again, gives up, ends address lifetimes and frees
   incomplete reassemblies. The table holds at most
-  `ndp::GC_THRESH3` = 1024 neighbours machine-wide; at the limit the namespace
-  that holds the most loses the one of least use. With 128 or more, idle ones
-  that are no default router leave after 60 s, and failed ones at the next
-  collection.
+  `net.ipv6.neigh.default.gc_thresh3` (1024) neighbours machine-wide; at the limit the
+  namespace that holds the most loses the one of least use. With `gc_thresh1` (128) or
+  more, idle ones that are no default router leave after `gc_stale_time` (60 s), and
+  failed ones at the next collection, which comes at once above `gc_thresh2` (512).
+- `ipv6::pneigh` has the addresses that this host answers solicitations for although
+  they are another node's (NTF_PROXY entries of RTM_NEWNEIGH, of a device or of all):
+  where `net.ipv6.conf.{all,<dev>}.proxy_ndp` is on and the device forwards, at once for
+  a solicitation to this host, else after a random part of `proxy_delay`, with at most
+  `proxy_qlen` that wait. RTM_GETNEIGH with NTF_PROXY dumps them.
+- `ipv6::forward` is `ip6_forward`: it looks up the route of a packet that is for
+  another host, or that a source route sends on, asks the inbound policies of IPsec,
+  takes one hop, hands neighbour discovery for a proxied address to this host, tells the
+  sender of a better router on its link (Redirect, limited for each destination) and
+  what stops the packet, and shows it to the netfilter hooks and to IPsec.
+- `ipv6::exthdrs` follows the extension headers of a packet that comes in
+  (`ip6_protocol_deliver_rcu`): hop-by-hop options before anything else, destination
+  options, Fragment and routing headers, in any order, until a protocol that is no
+  header; one that nobody knows is answered with Parameter Problem code 1. Options that
+  are not known are skipped, dropped or answered as their number says, and
+  `net.ipv6.max_{hbh,dst}_opts_number`, `max_hbh_length` and `max_dst_opts_length` bound
+  them. A routing header is followed for the types that the device is told to take, by
+  the smaller of `conf.all` and its own value, and none is type 0 (RFC 5095):
+  - type 2, unless `accept_source_route` is below 0, and the Home Address option, both
+    for mobile nodes that IPsec has a state for (`xfrm::mobility`, RFC 6275);
+  - type 3 where `rpl_seg_enabled` is on (`ipv6::rpl`, RFC 6554);
+  - type 4 where `seg6_enabled` is on (`ipv6::seg6`, RFC 8754). `seg6_require_hmac` 1
+    takes signed headers alone, 0 looks at a signature that is there, and -1 at none.
+    The generic netlink family `SEG6` sets and lists the keys of signatures.
+- `ipv6::ioam6` fills in the hop-by-hop option of in-situ telemetry (RFC 9197, RFC 9486)
+  of a packet that came in on a device with `ioam6_enabled`, if its IOAM namespace is
+  one that the generic netlink family `IOAM6` has added: `net.ipv6.ioam6_id` and the
+  `ioam6_id` of the devices, the time, the queue, the data of the namespace and its
+  schema. The group `ioam6_events` hears of each trace.
+- `ipv6::flowlabel::make` gives a packet without a flow label one of its flow, as
+  `net.ipv6.auto_flowlabels` and `IPV6_AUTOFLOWLABEL` say (`ip6_make_flowlabel`), but
+  none to neighbour discovery and to what a tunnel sends. That of a TCP connection
+  (`tcp::flow_label`) is random and changes when a segment times out, unless
+  `SO_TXREHASH` is off. `net.ipv6.flowlabel_reflect` gives connections (1), resets (2)
+  and echo replies (4) that of the packet they answer. `IPV6_FLOWLABEL_MGR` has a socket
+  hold labels alone or with a process, a user or all (`flowlabel::Held`), for as long as
+  it is open and for their linger time after that; `/proc/net/ip6_flowlabel` lists them.
 - `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
   current first hop of its destination, to another router on the link or to the
   destination itself, while the interface does not forward and
@@ -5273,6 +5315,11 @@ References (public-only, all IETF documents):
   is used only while no other route covers the destination, not even a less
   specific one; the router is asked again at most once a minute
   (`rt6_probe`).
+- `net.ipv6.*`, `net.ipv6.route.*` and `net.ipv6.icmp.*` have a value for each network
+  namespace (`narf_lib::sysctl::ipv6_net`), which starts with Linux's. `ipv6::icmp_limit`
+  has `icmp.ratelimit` and `ratemask` for each destination beside the bucket of the node,
+  and the requests that `icmp.echo_ignore_*` leave unanswered; `ipv6::dst_gc` goes by
+  `route.gc_*`.
 - The settings of a device are `narf_lib::sysctl::ipv6`'s (`Key`, with the
   numbers of DEVCONF_*), for `all`, `default` and each device of each network
   namespace; a write goes through `ipv6::conf::write`, which does what belongs to
@@ -5349,7 +5396,8 @@ References (public-only, all IETF documents):
   the initial, then ENOBUFS), and `use_tempaddr` and `use_optimistic` those of the
   device that has the address.
 - `ipv6::mib` counts the packets and messages of each device and namespace
-  (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, and `mib::render` is
+  (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, a datagram as
+  received when a program has read it, and `mib::render` is
   `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>`. `ipv6::mcast::own_groups` is
   what a device has joined by itself, for `/proc/net/igmp6`.
 - IPv6 address and route registries are keyed by immutable network-namespace
