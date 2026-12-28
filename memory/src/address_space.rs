@@ -3448,8 +3448,9 @@ impl Drop for MmUser {
 // adds 8 more, for a 1080-byte ceiling. 1112: the in-flight no-hint mmap
 // placements add a lock and a Vec header, 32 bytes; the intervals
 // themselves live on the heap. 1248: the peak RSS and size, and the shmem,
-// stack and code counters of `/proc/<pid>/status`.)
-const _: () = assert!(core::mem::size_of::<AddressSpace>() <= 1248);
+// stack and code counters of `/proc/<pid>/status`.) A kernel that checks its
+// lock orders keeps a few words more in each lock.
+const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1248);
 
 const MEMBARRIER_STATE_MASK: u32 = 0xFF;
 const LIVE_USER_TASKS_SHIFT: u32 = 8;

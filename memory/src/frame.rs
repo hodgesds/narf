@@ -314,9 +314,9 @@ impl ZoneCounters {
 }
 
 /// One buddy zone behind its lock, with the lock-free counter copy readers
-/// use instead of the lock. The zone is reachable only through [`Self::lock`]
-/// / [`Self::try_lock`], whose guard republishes the counters on release, so
-/// no path can change a zone and leave the copy stale.
+/// use instead of the lock. The zone is reachable only through [`Self::lock`],
+/// [`Self::lock_nested`] and [`Self::try_lock`], whose guard republishes the
+/// counters on release, so no path can change a zone and leave the copy stale.
 #[repr(C, align(64))]
 struct BuddyZoneLock {
     zone: IrqSafeSpinLock<BuddyZone>,
@@ -335,9 +335,18 @@ impl BuddyZoneLock {
     }
 
     #[inline]
+    #[track_caller]
     fn lock(&self) -> ZoneLockGuard<'_> {
+        self.lock_nested(0)
+    }
+
+    /// [`Self::lock`] with another zone's lock held. See
+    /// [`IrqSafeSpinLock::lock_nested`].
+    #[inline]
+    #[track_caller]
+    fn lock_nested(&self, nest: u8) -> ZoneLockGuard<'_> {
         ZoneLockGuard {
-            zone: self.zone.lock(),
+            zone: self.zone.lock_nested(nest),
             counters: &self.counters,
         }
     }
