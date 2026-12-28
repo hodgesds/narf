@@ -570,3 +570,40 @@ kernel_test_in!(
     "drivers/gpu/smu-phoenix",
     smu_phoenix_vcn_jpeg_power_follows_smu_power_gate
 );
+
+/// `smu_resume` after s0ix: the versions are read again, then both halves of
+/// the driver table's address are sent if one was set.
+fn smu_phoenix_resume_sends_the_driver_table_again() -> TestResult {
+    let mut e = engine(&[Some((RESP_OK, 0)); 8]);
+    e.versions = Some(Versions {
+        smu: 1,
+        driver_if: DRIVER_IF_VERSION,
+    });
+    if run(e.resume()).is_err() || e.io.log.iter().filter(|(at, _)| *at == MSG).count() != 2 {
+        return TestResult::Fail("a table was sent that never was set");
+    }
+    e.driver_table = Some(0x12_3456_7000);
+    e.io.log.clear();
+    if run(e.resume()).is_err() || e.driver_table != Some(0x12_3456_7000) {
+        return TestResult::Fail("the resume");
+    }
+    let sent: Vec<_> =
+        e.io.log
+            .iter()
+            .filter(|(at, _)| *at == ARG)
+            .map(|&(_, value)| value)
+            .collect();
+    if sent != [0, 0, 0x12, 0x3456_7000] {
+        return TestResult::Fail("versions, then the table address high and low");
+    }
+    // PMFW that does not answer fails the resume.
+    e.hung = true;
+    if run(e.resume()) != Err(Error::Hung) {
+        return TestResult::Fail("a dead PMFW counted as resumed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-phoenix",
+    smu_phoenix_resume_sends_the_driver_table_again
+);

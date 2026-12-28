@@ -1925,7 +1925,7 @@ pub(crate) enum GraphicsPm {
     /// never suspended, and all of it resumes in place.
     S0ix,
 }
-/// Why Raphael would not take Linux's s0ix path for a suspend-to-idle
+/// Why an APU would not take Linux's s0ix path for a suspend-to-idle
 /// (`amdgpu_acpi_is_s0ix_active` for an APU, in its order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum S0ix {
@@ -1955,6 +1955,12 @@ pub(crate) fn s0ix(gfxoff: bool, low_power_s0: bool, pmc: bool) -> S0ix {
     } else {
         S0ix::Active
     }
+}
+/// [`s0ix`] for this machine as it runs now.
+fn s0ix_now() -> S0ix {
+    let gfxoff = crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw()).gfxoff;
+    let low_power_s0 = narf_acpi::fadt_pm().is_some_and(|fadt| fadt.low_power_s0);
+    s0ix(gfxoff, low_power_s0, amd_pmc())
 }
 /// What the async resume must do from the state suspend left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2039,9 +2045,7 @@ async fn prepare_graphics_idle() {
     if crate::amdgpu_rdna2_client::backend() != crate::amdgpu_rdna2_client::Backend::Raphael {
         return;
     }
-    let gfxoff = crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw()).gfxoff;
-    let low_power_s0 = narf_acpi::fadt_pm().is_some_and(|fadt| fadt.low_power_s0);
-    let why = s0ix(gfxoff, low_power_s0, amd_pmc());
+    let why = s0ix_now();
     if why == S0ix::Active {
         prepare_graphics_s0ix().await;
         return;
@@ -2069,6 +2073,8 @@ async fn prepare_graphics_idle() {
 /// drop in the order of the resume: jobs, picture, sink discovery.
 #[derive(Default)]
 struct LeftOn {
+    /// Phoenix's IH, MMHUB and doorbells are stopped for s0ix.
+    engines: bool,
     jobs: Option<crate::amdgpu_gfx11_submit::Held>,
     _display: Option<crate::amdgpu_phoenix_kms::Suspended>,
     _scans: Option<crate::amdgpu_usbc::ScansHeld>,
@@ -2096,10 +2102,12 @@ const SCAN_END_MS: u64 = 5_000; // linux: n/a (NARF policy)
 /// - a delayed GFXOFF allow is delivered now (`amdgpu_device_prepare`), so GFX
 ///   powers itself down before the park.
 ///
-/// LINUX-GAP: Linux takes its s0ix path here (`amdgpu_acpi_is_s0ix_active`),
-/// which also turns the panel off and stops DCN, IH, the GC hub and the
-/// doorbells. The SoC enters S0i3 only after that. With the display engine on
-/// it stays in S0, so this suspend saves less power.
+/// On Linux's s0ix path (`amdgpu_acpi_is_s0ix_active`) IH, MMHUB and the
+/// doorbells stop as well, and start again in place.
+///
+/// LINUX-GAP: Linux also turns the panel off and stops DCN there. The SoC
+/// enters S0i3 only after that. With the display engine on it stays in S0, so
+/// this suspend saves less power.
 async fn prepare_phoenix_idle() -> Result<(), narf_power::device_pm::DevicePmError> {
     use core::fmt::Write as _;
     use narf_power::device_pm::DevicePmError;
@@ -2123,6 +2131,14 @@ async fn prepare_phoenix_idle() -> Result<(), narf_power::device_pm::DevicePmErr
     let picture = crate::amdgpu_phoenix_kms::suspend()
         .await
         .map_err(|_| refused("the display does not turn dark"))?;
+    let why = s0ix_now();
+    let mut left = LeftOn {
+        engines: false,
+        jobs,
+        _display: picture,
+        _scans: Some(scans),
+    };
+    let mut stopped = Ok(());
     if let Some(boot) = graphics_owner().await.get_phoenix() {
         if let Err(error) = boot.flush_gfx_off().await {
             let _ = writeln!(
@@ -2130,17 +2146,65 @@ async fn prepare_phoenix_idle() -> Result<(), narf_power::device_pm::DevicePmErr
                 "amdgpu: phoenix GFXOFF flush {error:?}"
             );
         }
+        if why == S0ix::Active && boot.queues_verified() {
+            left.engines = true;
+            // SAFETY: the rings are empty and held, the pipe is dark, and
+            // `wake_phoenix` runs before `left` lets anything go on.
+            stopped = unsafe { boot.suspend_s0ix() }.await;
+        }
     }
-    *LEFT_ON.lock() = Some(LeftOn {
-        jobs,
-        _display: picture,
-        _scans: Some(scans),
-    });
+    if let Err(error) = stopped {
+        let refusal = refused("the engines do not stop");
+        let _ = writeln!(narf_console::Writer, "amdgpu: phoenix s0ix: {error:?}");
+        wake_phoenix(left).await;
+        return Err(refusal);
+    }
     let _ = writeln!(
         narf_console::Writer,
-        "amdgpu: phoenix s2idle without s0ix: graphics and display stay powered"
+        "amdgpu: phoenix s2idle ({why:?}): engines {}, display powered",
+        if left.engines { "stopped" } else { "left on" }
     );
+    *LEFT_ON.lock() = Some(left);
     Ok(())
+}
+/// The resume of [`prepare_phoenix_idle`], and its undoing when it fails half
+/// way. The engines come back in place. If they do not, the GPU is reset, as
+/// after a hang, once nothing else is held back.
+async fn wake_phoenix(mut left: LeftOn) {
+    use core::fmt::Write as _;
+    let mut engines = Ok(());
+    if left.engines {
+        if let Some(boot) = graphics_owner().await.get_phoenix() {
+            // SAFETY: `prepare_phoenix_idle` ran `suspend_s0ix`, and `left`
+            // held everything back since.
+            engines = unsafe { boot.resume_s0ix() }.await;
+        }
+        if let Some(jobs) = &left.jobs {
+            jobs.reset_vmids();
+        }
+    }
+    let jobs = left.jobs.take();
+    // Without a lock: this starts the work held back.
+    drop(left);
+    let Err(error) = engines else {
+        drop(jobs);
+        return;
+    };
+    let _ = writeln!(
+        narf_console::Writer,
+        "amdgpu: phoenix engines did not resume in place ({error:?}); resetting the GPU"
+    );
+    match jobs {
+        Some(jobs) => jobs.recover().await,
+        None => {
+            if let Err(error) = crate::out_of_line::boxed!(recover()).await {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: phoenix recovery failed: {error:?}"
+                );
+            }
+        }
+    }
 }
 /// The async system-PM phase of the native Phoenix owner. There is none for S3
 /// and S4: the synchronous [`suspend`] refuses those.
@@ -2159,10 +2223,13 @@ impl narf_power::system_pm::AsyncSystemPm for PhoenixSystemPm {
         alloc::boxed::Box::pin(prepare_phoenix_idle())
     }
     fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
-        // Dropped without the lock: that starts the work held back.
-        let left = LEFT_ON.lock().take();
-        drop(left);
-        alloc::boxed::Box::pin(core::future::ready(Ok(())))
+        alloc::boxed::Box::pin(async {
+            let left = LEFT_ON.lock().take();
+            if let Some(left) = left {
+                wake_phoenix(left).await;
+            }
+            Ok(())
+        })
     }
 }
 /// The async half of Linux's s0ix suspend (`amdgpu_device_suspend` with

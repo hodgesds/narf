@@ -67,6 +67,7 @@ use crate::amdgpu_kernel_memory::{Allocator, Memory};
 use crate::amdgpu_mes::{self as mes, MesQueue};
 use crate::amdgpu_mes_hw::{self as meshw, PHOENIX_TOPOLOGY};
 use crate::amdgpu_navi22_gating as gating;
+use crate::amdgpu_nbio77_boot as nbio;
 use crate::amdgpu_raphael_gfxoff::{self as gfxoff, PowerGating};
 use crate::amdgpu_rdna2::options::BootOptions;
 use crate::amdgpu_smu_phoenix::{self as smu, Smu};
@@ -1930,21 +1931,27 @@ impl PhoenixColdBoot {
         }
     }
 
-    fn step_doorbells(&mut self) -> Result<(), Error> {
-        let layout = crate::amdgpu_nbio77_boot::Layout {
+    /// One NBIO sequence under this owner's PCI authority.
+    fn nbio(
+        &self,
+        f: impl FnOnce(&mut NbioIo, nbio::Layout) -> Result<(), nbio::Error>,
+    ) -> Result<(), Error> {
+        let layout = nbio::Layout {
             aperture: self.banks.nbio,
             pcie: self.banks.nbio_pcie,
             port: self.banks.rsmu,
             sdma: self.banks.sdma_range,
             common_base: self.banks.nbio_common,
         };
-        let bus = self.doorbells.bus_address();
         self.authority
-            .invoke(Op(|| {
-                crate::amdgpu_nbio77_boot::initialize(&mut NbioIo(self.gpu.regs), layout, bus)
-            }))
+            .invoke(Op(|| f(&mut NbioIo(self.gpu.regs), layout)))
             .map_err(|_| Error::Revoked)?
-            .map_err(Error::Nbio)?;
+            .map_err(Error::Nbio)
+    }
+
+    fn step_doorbells(&mut self) -> Result<(), Error> {
+        let bus = self.doorbells.bus_address();
+        self.nbio(|io, layout| nbio::initialize(io, layout, bus))?;
         // CP doorbell range (`gfx_v11_0_cp_set_doorbell_range`).
         let seq = gfx::build_cp_set_doorbell_range(self.banks.gc0);
         self.apply_sequence(&seq)
@@ -2533,6 +2540,61 @@ impl PhoenixColdBoot {
         schedule(self.gfxoff.release().map_err(Error::GfxOff)?);
         result
     }
+    /// The engine half of Linux's s0ix suspend, after the display, in its
+    /// reverse IP order:
+    /// - `ih_v6_0_hw_fini`;
+    /// - `gmc_v11_0_hw_fini`: MMHUB's fault interrupts and GART off;
+    /// - `soc21_common_hw_fini`: the doorbell apertures closed.
+    ///
+    /// GFX, SDMA, MES and the PSP are left alone: GFX stays in GFXOFF, and the
+    /// queues, page tables and the TMR stay as they are. The SMU gets no
+    /// message (`smu_disable_dpms` returns early for a GFX 11 APU in s0ix).
+    /// Every step runs even if one before it failed, as Linux logs and goes
+    /// on; the first error is returned.
+    ///
+    /// # Safety
+    /// The rings are empty and held, the GFXOFF allow is delivered, and
+    /// nothing uses the GPU until [`Self::resume_s0ix`].
+    pub(crate) async unsafe fn suspend_s0ix(&mut self) -> Result<(), Error> {
+        if !self.queues_verified() {
+            return Err(Error::Busy);
+        }
+        // SAFETY: forwarded; the held rings wait for no vector.
+        let ih = unsafe { self.ih.suspend() }
+            .await
+            .map_err(Error::Interrupts);
+        // SAFETY: forwarded; IH, the only MMHUB client that ran, is stopped.
+        let mmhub = unsafe { self.gmc.suspend_mmhub() }.map_err(Error::MemoryHubs);
+        let doorbells = self.nbio(nbio::disable_doorbells);
+        ih.and(mmhub).and(doorbells)
+    }
+    /// The engine half of Linux's s0ix resume, before the display, in its IP
+    /// order. All of it is in place, without a boot of any engine:
+    /// - `soc21_common_hw_init`: NBIO, the HDP remap, the doorbell aperture;
+    /// - `gmc_v11_0_hw_init`: MMHUB's GART on the same tables;
+    /// - `ih_v6_0_hw_init` on the same ring;
+    /// - `smu_resume`: PMFW answers and has the driver table again;
+    /// - `soc21_common_late_init`: the self-ring aperture.
+    ///
+    /// It also undoes a suspend that failed half way: a block that was not
+    /// stopped refuses with `Busy`, which is no error here.
+    ///
+    /// # Safety
+    /// `suspend_s0ix` ran and nothing has used the GPU since.
+    pub(crate) async unsafe fn resume_s0ix(&mut self) -> Result<(), Error> {
+        let bus = self.doorbells.bus_address();
+        self.nbio(nbio::initialize_common)?;
+        // SAFETY: forwarded.
+        match unsafe { self.gmc.resume_mmhub() }.await {
+            Ok(()) | Err(gmc31::Error::Busy) => {}
+            Err(error) => return Err(Error::MemoryHubs(error)),
+        }
+        self.nbio(nbio::prepare_ih)?;
+        // SAFETY: MMHUB and the NBIO's IH control are up again.
+        unsafe { self.ih.resume(&self.gmc) }.map_err(Error::Interrupts)?;
+        self.smu.resume().await.map_err(Error::Smu)?;
+        self.nbio(|io, layout| nbio::enable_selfring(io, layout, bus))
+    }
     /// Quiesce for a mode 2 reset: disable the IH rings. No client queues
     /// exist yet (no submitter), so there is nothing else to park. The
     /// coordinator is spent after [`Self::mode2_reset`]; the platform must
@@ -2540,6 +2602,10 @@ impl PhoenixColdBoot {
     /// rings' host write pointers live in contexts with no reset API).
     pub(crate) async fn quiesce_for_reset(&mut self) -> Result<(), Error> {
         self.withdraw_clients();
+        // An s0ix resume that failed may have left them stopped.
+        if self.ih.state() == ih::State::Prepared {
+            return Ok(());
+        }
         self.ih.disable().map_err(Error::Interrupts)
     }
     /// soc21_asic_reset -> smu_v13_0_4_mode2_reset: a synchronous

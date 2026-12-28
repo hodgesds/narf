@@ -17066,8 +17066,8 @@ ring and doorbell writes wake GFX, and the client path reads no GC register
 `READ_MMR_REG`, SMUIO timestamps). Reset UNGATEs first. Model-tested only;
 no APU hardware ran it.
 
-Suspend-to-idle leaves a natively driven Phoenix powered, as a Raphael without
-s0ix. Nothing runs on it meanwhile (`prepare_phoenix_idle`, the async phase
+Suspend-to-idle leaves the GFX of a natively driven Phoenix to GFXOFF and keeps
+its queues, page tables and firmware. Nothing runs on it meanwhile (`prepare_phoenix_idle`, the async phase
 `amdgpu-phoenix-graphics`):
 - a bring-up or reset that still runs ends first (`graphics_owner`), so that its
   queues and its display are there to be stopped;
@@ -17097,12 +17097,32 @@ It runs also if another device refused the suspend.
 No PMFW gets a message to power GFX down or up around a suspend, on this chip or
 an older APU. Linux sends none: ids 0x14 and 0x15 are other messages there.
 
-LINUX-GAP: Linux takes its s0ix path on this chip (`amdgpu_acpi_is_s0ix_active`,
-`amdgpu_device_suspend` with `in_s0ix`): `dm_suspend` turns the panel off and
-puts DCN and DMCUB to idle, IH, MMHUB, HDP and the doorbells are stopped, and
-GFX, SDMA, MES and PSP stay as they are. NARF does none of it. The SoC cannot
-enter S0i3 with the display engine on, so the machine sleeps in S0 and saves
-less power. S3 and S4 are refused before the hardware is touched. The entry
+The s0ix path follows if `amdgpu_acpi_is_s0ix_active` holds (`s0ix_now`: GFXOFF
+allowed, the FADT's low-power S0, a bound AMD PMC). Without it the engines stay
+as they are. `PhoenixColdBoot::suspend_s0ix` stops, in the order of
+`amdgpu_device_ip_suspend_phase2`:
+- IH (`ih_v6_0_hw_fini`): the self-interrupt timer and the ring off, both
+  pointers 0, 1 ms;
+- MMHUB (`gmc_v11_0_hw_fini`): every context with its fault interrupts, the L1
+  TLB, the advanced driver model and the L2 cache off, `L2_CNTL3` 0. The GFX hub
+  is not written;
+- the doorbell aperture, then the self-ring one (`soc21_common_hw_fini`).
+
+GFX, SDMA, MES, the PSP and the SMU get nothing, as in Linux. VCN and JPEG are
+power gated all the time, since nothing here drives them.
+`PhoenixColdBoot::resume_s0ix` starts them again in place: NBIO, HDP remap and
+the doorbell aperture (`soc21_common_hw_init`), MMHUB on the same tables with the
+client contexts and their faults, an HDP and TLB flush, IH on the same ring from
+offset 0, the PMFW versions and driver table (`smu_resume`), the self-ring
+aperture. Each client VMID is then flushed and its PASID mapped again before its
+next job (`amdgpu_vmid_reset_all`). A stop that fails is undone the same way and
+the suspend is refused. If the engines do not come back in place, the GPU goes
+through the recovery a hang takes (`Held::recover`): mode 2 reset and rebuild,
+the queued jobs end canceled.
+
+LINUX-GAP: Linux's `dm_suspend` also turns the panel off and puts DCN and DMCUB
+to idle. The SoC cannot enter S0i3 with the display engine on, so the machine
+sleeps in S0 and saves less power. S3 and S4 are refused before the hardware is touched. The entry
 without the async phase (`s2idle::suspend_to_idle`) is refused too.
 
 A generation-bound service polls/drains the selected IH6 rings in bounded batches
