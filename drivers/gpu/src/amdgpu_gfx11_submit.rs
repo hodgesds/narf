@@ -995,6 +995,23 @@ impl Held {
     pub(crate) fn intact(&self) -> bool {
         self.0.jobs.lock().terminal.is_none()
     }
+    /// `amdgpu_vmid_reset_all` after an s0ix sleep: the next job of each
+    /// client VMID flushes it and maps its PASID again.
+    pub(crate) fn reset_vmids(&self) {
+        self.0.vmids.lock().gpu_reset();
+    }
+    /// Reset the GPU, whose engines a system resume could not start again. The
+    /// queued jobs end as after any other reset, and none reaches the rings.
+    pub(crate) async fn recover(self) {
+        let engine = self.0.clone();
+        let _in_reset = crate::amdgpu_ctx::InReset::begin();
+        engine.jobs.lock().finish(FsError::Canceled);
+        engine.backend.withdraw();
+        // The hang watcher finds its queues withdrawn and ends.
+        drop(self);
+        crate::amdgpu_fence_navi22::notify_all();
+        Navi31Submitter::recover(&engine).await;
+    }
 }
 impl Drop for Held {
     fn drop(&mut self) {

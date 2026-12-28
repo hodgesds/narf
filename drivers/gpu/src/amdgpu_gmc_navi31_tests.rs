@@ -133,6 +133,8 @@ fn fixture_for_mm(die: Gfx11Die, mm: HubRegs, mm_vmhub: VmHubRegs) -> (Pool, Eng
         state: State::Prepared,
         aperture: None,
         geometry: None,
+        fault_irqs: false,
+        mmhub_suspended: false,
     };
     (pool, engine)
 }
@@ -1106,4 +1108,100 @@ fn gmc_geometry_rejects_out_of_range_memsize_and_allocations() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/gmc-navi31",
     gmc_geometry_rejects_out_of_range_memsize_and_allocations
+);
+
+/// An s0ix cycle of MMHUB (`mmhub_v3_0_1_gart_disable`, then the MMHUB half of
+/// `gmc_v11_0_gart_enable`). The suspend turns off the contexts with their
+/// fault interrupts, the L1 TLB, the advanced driver model and the L2 cache,
+/// and clears L2_CNTL3. The resume puts every MMHUB register back, the client
+/// contexts and their faults included. The GFX hub is never written, since
+/// GFXOFF keeps it.
+fn gmc_phoenix_s0ix_cycle_restores_mmhub_alone() -> TestResult {
+    let (_pool, mut engine) = fixture_for(Gfx11Die::Phoenix);
+    for (base, regs) in engine.layout.bases.into_iter().zip(engine.layout.vmhub) {
+        let ack = regs.inv_eng0_ack + regs.eng_distance * hub::KERNEL_INVALIDATE_ENGINE;
+        engine
+            .io
+            .registers
+            .insert(base + u64::from(ack) * 4, 0xffff);
+    }
+    if engine.suspend_mmhub() != Err(Error::Busy)
+        || run(engine.initialize_mmhub()).is_err()
+        || run(engine.initialize()).is_err()
+        || run(engine.prepare_clients()).is_err()
+        || engine.enable_phoenix_faults().is_err()
+    {
+        return TestResult::Fail("bring-up, or a suspend before it");
+    }
+    let (layout, before, from) = (
+        engine.layout,
+        engine.io.registers.clone(),
+        engine.io.writes.len(),
+    );
+    let (mm, contexts) = (layout.hubs[1], layout.vmhub[1]);
+    let at = |reg: u32| layout.bases[1] + u64::from(reg) * 4;
+    if run(engine.resume_mmhub()) != Err(Error::Busy) || engine.suspend_mmhub().is_err() {
+        return TestResult::Fail("resume before suspend, or the suspend");
+    }
+    let reg = |reg: u32| engine.io.registers.get(&at(reg)).copied().unwrap_or(0);
+    if (0..16).any(|c| reg(contexts.ctx0_cntl + c * contexts.ctx_distance) != 0)
+        || reg(mm.l1) & 0x41 != 0
+        || reg(mm.l2) & 1 != 0
+        || reg(mm.l2_3) != 0
+    {
+        return TestResult::Fail("mmhub_v3_0_1_gart_disable");
+    }
+    // S0i3 took the client contexts' tables with it.
+    for c in 1..16 {
+        let table = at(contexts.ctx0_pt_base_lo + c * contexts.ctx_addr_distance);
+        engine.io.registers.insert(table, 0);
+    }
+    if engine.suspend_mmhub() != Err(Error::Busy) || run(engine.resume_mmhub()).is_err() {
+        return TestResult::Fail("a second suspend, or the resume");
+    }
+    let cycle = &engine.io.writes[from..];
+    // The invalidation request is a command, not a setting.
+    if before.iter().any(|(address, value)| {
+        *address != at(mm.inv_req) && engine.io.registers.get(address) != Some(value)
+    }) {
+        return TestResult::Fail("a register is not as it was");
+    }
+    if cycle
+        .iter()
+        .any(|(address, _)| (0x10000..0x20000).contains(address))
+        || !cycle.contains(&(at(mm.inv_req), invalidate_request(0)))
+        || engine.state != State::ClientsReady
+    {
+        return TestResult::Fail("the GFX hub was written, or VMID 0 was not flushed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gmc-navi31",
+    gmc_phoenix_s0ix_cycle_restores_mmhub_alone
+);
+
+/// A resume whose TLB flush gets no answer reports it and leaves the hub
+/// marked as suspended, so nothing takes it for a working one.
+fn gmc_phoenix_s0ix_resume_reports_a_dead_hub() -> TestResult {
+    let (_pool, mut engine) = fixture_for(Gfx11Die::Phoenix);
+    if run(engine.initialize_mmhub()).is_err()
+        || run(engine.initialize()).is_err()
+        || engine.suspend_mmhub().is_err()
+    {
+        return TestResult::Fail("the suspend");
+    }
+    engine.io.stall = Some(0x20000 + u64::from(MM.inv_sem) * 4);
+    if run(engine.resume_mmhub()) != Err(Error::Timeout) || !engine.mmhub_suspended {
+        return TestResult::Fail("a dead hub counted as resumed");
+    }
+    engine.io.stall = None;
+    if run(engine.resume_mmhub()).is_err() || engine.mmhub_suspended {
+        return TestResult::Fail("a second try did not resume it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gmc-navi31",
+    gmc_phoenix_s0ix_resume_reports_a_dead_hub
 );

@@ -749,6 +749,15 @@ impl Dmub {
         Ok(Some(command))
     }
     pub async fn command(&mut self, command: [u8; 64]) -> Result<[u8; 64], Error> {
+        self.command_within(command, 200).await
+    }
+    /// [`Self::command`] for one the firmware may answer only after `ms`
+    /// milliseconds, like a panel power step with its own waits.
+    pub(crate) async fn command_within(
+        &mut self,
+        command: [u8; 64],
+        ms: u64,
+    ) -> Result<[u8; 64], Error> {
         if self.poisoned {
             return Err(Error::NotReady);
         }
@@ -781,7 +790,7 @@ impl Dmub {
         self.write = next;
         self.poisoned = true;
         self.write_reg(u64::from(self.table.inbox1_wptr), next);
-        let deadline = narf_time::Deadline::after_ms(200);
+        let deadline = narf_time::Deadline::after_ms(ms);
         loop {
             let read = self.reg(u64::from(self.table.inbox1_rptr));
             if read == next {

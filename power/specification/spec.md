@@ -807,6 +807,12 @@ Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
    with the length of the sleep, restart the HPET and its tick broadcast
    (`timer_pump::resume`), then the devices, and undo steps 3, 2 and 1.
 
+`suspend::set_display_engine_off(bool)` is the GPU driver's word, given in its
+part of step 3 of a suspend-to-idle and taken back at its resume, that the
+display engine is off in this sleep. An SoC driver reads it with
+`suspend::display_engine_off()` to know whether to expect S0i3. The default is
+"on".
+
 The synchronous entries `suspend` and `suspend_to_idle` start at step 4. A
 wakeup event during any of steps 2 to 4 (`pm_wakeup_pending()`) aborts the
 suspend.

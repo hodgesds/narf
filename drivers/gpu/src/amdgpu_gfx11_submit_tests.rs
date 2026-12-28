@@ -1749,6 +1749,19 @@ fn phoenix_suspend_drains_the_rings_and_holds_new_jobs() -> TestResult {
     crate::amdgpu_fence_navi22::notify_all();
     assert!(engine.retired(queued));
 
+    // `amdgpu_vmid_reset_all` after an s0ix sleep: the next job flushes its
+    // VMID and maps its PASID again, which the one before had no need to.
+    let plain = backend.last_emitted(Ring::Gfx).len();
+    let held = run(Navi31Submitter::hold(&engine, 0)).unwrap();
+    held.reset_vmids();
+    drop(held);
+    let mapped = submit();
+    run(Navi31Submitter::drain(engine.clone(), 0));
+    assert!(backend.last_emitted(Ring::Gfx).len() > plain);
+    backend.complete(Ring::Gfx, 3);
+    crate::amdgpu_fence_navi22::notify_all();
+    assert!(engine.retired(mapped));
+
     // A reset that began behind the held rings is seen.
     let held = run(Navi31Submitter::hold(&engine, 0)).unwrap();
     engine.jobs.lock().finish(FsError::Canceled);

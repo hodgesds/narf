@@ -516,6 +516,21 @@ pub fn pm_suspend_no_platform() -> bool {
     NO_PLATFORM.load(Ordering::Acquire)
 }
 
+/// Whether the display engine is off in this sleep.
+static DISPLAY_ENGINE_OFF: AtomicBool = AtomicBool::new(false);
+
+/// The GPU driver says whether it turned the display engine off for the
+/// suspend-to-idle that comes next. It takes that back at the resume.
+pub fn set_display_engine_off(off: bool) {
+    DISPLAY_ENGINE_OFF.store(off, Ordering::Release);
+}
+
+/// Whether the display engine is off in this sleep. An SoC reaches S0i3 only
+/// then. It counts as on unless its driver said otherwise.
+pub fn display_engine_off() -> bool {
+    DISPLAY_ENGINE_OFF.load(Ordering::Acquire)
+}
+
 /// Snapshot the current phase.
 #[inline]
 pub fn current_phase() -> SuspendPhase {

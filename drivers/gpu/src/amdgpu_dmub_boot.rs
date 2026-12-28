@@ -45,6 +45,8 @@ const REGION6_OFFSET: u32 = 0x19a;
 const REGION6_OFFSET_HIGH: u32 = 0x19b;
 const REGION6_TOP: u32 = 0x1a3;
 const ENABLE: u32 = 1 << 16;
+/// `dmub_fw_boot_status.bits.restore_required` in the status register.
+const RESTORE_REQUIRED: u32 = 1 << 3;
 const SOFT_RESET: u32 = 1 << 17;
 const HUB_RESET_BIT: u32 = 1 << 8;
 const STOP: u32 = (1 << 28) | (2 << 16);
@@ -548,6 +550,13 @@ impl<I: Io> Engine<I> {
             let status = io.read(regs.status);
             status != u32::MAX && status & 1 != 0 && io.read(regs.cntl) & ENABLE != 0
         })
+    }
+    fn restore_required(&mut self) -> Result<bool, Error> {
+        let status = self.regs.status;
+        match self.access(|io| io.read(status))? {
+            u32::MAX => Err(Error::BootTimeout),
+            status => Ok(status & RESTORE_REQUIRED != 0),
+        }
     }
     async fn stop(&mut self) -> Result<(), Error> {
         if matches!(self.state, State::Prepared | State::Stopped) {
@@ -1582,6 +1591,21 @@ impl Loader {
     pub(crate) async fn command(&mut self, command: [u8; 64]) -> Result<[u8; 64], Error> {
         let dmub = self.transport.as_mut().ok_or(Error::Busy)?;
         authorized(&self.engine.authority, dmub.command(command)).await
+    }
+    /// [`amdgpu_dmub::Dmub::command_within`] through the booted transport.
+    pub(crate) async fn command_within(
+        &mut self,
+        command: [u8; 64],
+        ms: u64,
+    ) -> Result<[u8; 64], Error> {
+        let dmub = self.transport.as_mut().ok_or(Error::Busy)?;
+        authorized(&self.engine.authority, dmub.command_within(command, ms)).await
+    }
+    /// `dmub_srv_get_fw_boot_status().restore_required`: DMCUB saved the DCN
+    /// registers before the SoC powered DCN off, and waits to be told to
+    /// restore them (`dcn31_z10_restore`).
+    pub(crate) fn restore_required(&mut self) -> Result<bool, Error> {
+        self.engine.restore_required()
     }
     pub(crate) async fn discover_sinks(&mut self) -> Result<Vec<crate::amdgpu_usbc::Sink>, Error> {
         let dmub = self.transport.as_mut().ok_or(Error::Busy)?;

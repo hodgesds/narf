@@ -241,6 +241,21 @@ fn smoke_power_suspend_phase_progression() -> TestResult {
 }
 kernel_test_in!("power", smoke_power_suspend_phase_progression);
 
+fn suspend_display_engine_counts_as_on_until_told() -> TestResult {
+    use crate::suspend::{display_engine_off, set_display_engine_off};
+    if display_engine_off() {
+        return TestResult::Fail("off without a driver that said so");
+    }
+    set_display_engine_off(true);
+    let off = display_engine_off();
+    set_display_engine_off(false);
+    if !off || display_engine_off() {
+        return TestResult::Fail("the driver's word was lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power", suspend_display_engine_counts_as_on_until_told);
+
 fn smoke_thermal_active_cooling_governor() -> TestResult {
     use crate::bootstrap_thermal_authority;
     use crate::thermal::{

@@ -541,10 +541,11 @@ impl Drop for Suspended {
     }
 }
 /// `dm_suspend` for the inherited mode: the last flip has landed, no commit
-/// reaches the hardware, and the pipe is blank. The link and the panel stay as
-/// firmware set them. `None` without a running display. A pipe that does not go
-/// dark fails the suspend, and the display goes on. A GPU reset that begins
-/// meanwhile keeps the pipe, and the caller finds out by its rings.
+/// reaches the hardware, and the pipe is blank. The link and the panel are the
+/// platform's to turn off (`amdgpu_phoenix_panel`). `None` without a running
+/// display. A pipe that does not go dark fails the suspend, and the display goes
+/// on. A GPU reset that begins meanwhile keeps the pipe, and the caller finds
+/// out by its rings.
 pub(crate) async fn suspend() -> Result<Option<Suspended>, Error> {
     if !running() {
         return Ok(None);
@@ -562,6 +563,32 @@ pub(crate) async fn suspend() -> Result<Option<Suspended>, Error> {
     }
     drop(owner);
     Ok(Some(suspended))
+}
+/// The inherited mode with its newest picture.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Inherited {
+    pub(crate) pipe: u8,
+    /// The surface programmed last. Its pin stays with the display.
+    pub(crate) surface: crate::amdgpu_dcn_hubp::Surface,
+    /// Whether the clients want the display on.
+    pub(crate) on: bool,
+}
+/// What the pipe shows, or shows again after a system suspend.
+pub(crate) async fn inherited() -> Option<Inherited> {
+    let owner = OWNER.lock().await;
+    let display = owner.current.as_ref()?;
+    let fb = display.meta.fb;
+    Some(Inherited {
+        pipe: display.hubp.instance(),
+        surface: crate::amdgpu_dcn_hubp::Surface {
+            address: display.address(display.newest()),
+            format: crate::amdgpu_dml::Format::Rgb32,
+            pitch: fb.pitch / 4,
+            viewport_width: fb.width,
+            viewport_height: fb.height,
+        },
+        on: MAILBOX.lock().on,
+    })
 }
 /// Withdraw a display whose card could not be published.
 pub(crate) async fn withdraw() {

@@ -9,7 +9,7 @@ use crate::{
     amdgpu::AmdGpu,
     amdgpu_dmub::Channel,
     amdgpu_dmub_boot::Loader,
-    amdgpu_dp_training::{self as training, Error, Limits, LinkIo, Settings},
+    amdgpu_dp_training::{self as training, Error, Limits, LinkIo, PanelLink, Settings},
 };
 use core::future::Future;
 use narf_bus::{BusDeviceCap, MmioRegion};
@@ -139,6 +139,11 @@ const DPHY_BYPASS: u32 = 0x0001_0000;
 const DPHY_FEC_FIELDS: u32 = 0x0000_0030;
 /// `DP_DPHY_PRBS_CNTL__DPHY_PRBS_EN`.
 const DPHY_PRBS_EN: u32 = 0x0000_0001;
+/// `CONNECTOR_ID_EDP`, for a PHY command's `connobj_id`.
+const CONNECTOR_EDP: u8 = 20;
+/// DPCD `DP_EDP_CONFIGURATION_SET`. Bit 0 is the panel's alternate scrambler
+/// reset.
+const EDP_CONFIGURATION_SET: u32 = 0x10a;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route {
@@ -234,6 +239,18 @@ struct Encoder<I: Io> {
     dig: DigWindow,
     state: State,
     settings: Option<Settings>,
+    /// The eDP panel on this link, if that is what it feeds.
+    panel: Option<PanelMode>,
+}
+/// `DP_PANEL_MODE_*` as `setup_panel_mode` writes them: which scrambler reset
+/// the link uses. The panel must use the same one, or it shows noise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PanelMode {
+    /// What DP_DPHY_INTERNAL_CTRL held while the panel was lit.
+    wanted: u32,
+    /// What it holds now. The security processor may lock the register, so the
+    /// panel is told what the register really says.
+    held: u32,
 }
 struct Op<F>(F);
 impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for Op<F> {
@@ -278,7 +295,7 @@ impl Encoder<Mmio> {
         let (base, dig) =
             crate::amdgpu_psp_ring::bank_for(gpu, crate::amdgpu_discovery::HW_ID_DCN, DIG_WINDOWS)
                 .map_err(|_| Error::Source)?;
-        let mut source = Self {
+        Ok(Self {
             io: Mmio {
                 regs: gpu.regs,
                 base,
@@ -288,11 +305,8 @@ impl Encoder<Mmio> {
             dig,
             state: State::Disabled,
             settings: None,
-        };
-        if source.read(source.dig.be_en_cntl)? & DIG_ENABLE != 0 {
-            return Err(Error::Source);
-        }
-        Ok(source)
+            panel: None,
+        })
     }
 }
 impl<I: Io> Encoder<I> {
@@ -324,11 +338,51 @@ impl<I: Io> Encoder<I> {
             Ok(())
         })?
     }
+    /// The construction check of an encoder no one uses yet.
+    fn idle(&mut self) -> Result<(), Error> {
+        if self.read(self.dig.be_en_cntl)? & DIG_ENABLE != 0 {
+            return Err(Error::Source);
+        }
+        Ok(())
+    }
+    /// Take over the encoder of a panel that firmware lit.
+    fn adopt(&mut self) -> Result<(), Error> {
+        let mode = self.read(DP_DPHY_INTERNAL_CTRL)?;
+        if self.read(self.dig.be_en_cntl)? & DIG_ENABLE == 0 || mode == u32::MAX {
+            return Err(Error::Source);
+        }
+        self.panel = Some(PanelMode {
+            wanted: mode,
+            held: mode,
+        });
+        self.state = State::Trained;
+        Ok(())
+    }
+    /// `setup_panel_mode`: the panel's scrambler reset mode, as far as the
+    /// register takes it.
+    fn setup_panel_mode(&mut self) -> Result<(), Error> {
+        let Some(mut panel) = self.panel else {
+            return self.update(DP_DPHY_INTERNAL_CTRL, u32::MAX, 0);
+        };
+        let reg = DP_DPHY_INTERNAL_CTRL + u64::from(self.route.backend) * DIG_STRIDE;
+        self.access(|io| io.write(reg, panel.wanted))?;
+        panel.held = self.read(DP_DPHY_INTERNAL_CTRL)?;
+        self.panel = Some(panel);
+        Ok(())
+    }
+    /// A PHY command for this link. The panel's names its connector as eDP.
+    fn command(&self, settings: Settings, action: u8, level: u8) -> [u8; 64] {
+        let mut command = phy_command(self.route, settings, action, level);
+        if self.panel.is_some() {
+            command[14] = CONNECTOR_EDP;
+        }
+        command
+    }
     fn pattern(&mut self, pattern: u8) -> Result<(), Error> {
         if pattern == 0 {
-            // `setup_panel_mode(DP_PANEL_MODE_DEFAULT)`: the whole register,
-            // not a field update, and 0 is ordinary DP rather than eDP.
-            self.update(DP_DPHY_INTERNAL_CTRL, u32::MAX, 0)?;
+            // `setup_panel_mode`: the whole register, not a field update. 0 is
+            // `DP_PANEL_MODE_DEFAULT`, ordinary DP rather than eDP.
+            self.setup_panel_mode()?;
             let enhanced = self.settings.ok_or(Error::Source)?.enhanced;
             // `DP_IDLE_BS_INTERVAL` 0x2000 with `DP_VBID_DISABLE` cleared,
             // per `set_dp_phy_pattern_passthrough_mode`.
@@ -399,6 +453,20 @@ impl<I: Io> Encoder<I> {
         };
         result
     }
+    /// Train the panel's link again as it was.
+    async fn retrain(&mut self, phy: &mut impl Phy, link: &PanelLink) -> Result<(), Error> {
+        if self.state != State::Disabled || self.panel.is_none() {
+            return Err(Error::Source);
+        }
+        self.state = State::Training;
+        let result = training::retrain(&mut Adapter { source: self, phy }, link).await;
+        self.state = if result.is_ok() {
+            State::Trained
+        } else {
+            State::Failed
+        };
+        result
+    }
     async fn disable(&mut self, phy: &mut impl Phy) -> Result<(), Error> {
         self.state = State::Failed;
         let settings = self.settings.unwrap_or(Settings {
@@ -406,7 +474,7 @@ impl<I: Io> Encoder<I> {
             lanes: 1,
             enhanced: false,
         });
-        phy.command(phy_command(self.route, settings, 0, 0)).await?;
+        phy.command(self.command(settings, 0, 0)).await?;
         if self.read(self.dig.be_en_cntl)? & DIG_ENABLE != 0 {
             return Err(Error::Source);
         }
@@ -432,7 +500,33 @@ impl Source {
         route: Route,
     ) -> Result<Self, Error> {
         // SAFETY: forwarded unchanged from this constructor's contract.
-        unsafe { Encoder::new(gpu, cap, route) }.map(Self)
+        let mut encoder = unsafe { Encoder::new(gpu, cap, route) }?;
+        encoder.idle()?;
+        Ok(Self(encoder))
+    }
+    /// The encoder of the panel firmware lit, for a link that runs.
+    ///
+    /// # Safety
+    /// As [`Self::new`], for a backend that carries the inherited panel.
+    pub(crate) unsafe fn adopt_panel(
+        gpu: &AmdGpu,
+        cap: Cap<BusDeviceCap, Write>,
+        route: Route,
+    ) -> Result<Self, Error> {
+        // SAFETY: forwarded unchanged from this constructor's contract.
+        let mut encoder = unsafe { Encoder::new(gpu, cap, route) }?;
+        encoder.adopt()?;
+        Ok(Self(encoder))
+    }
+    /// `enable_link_dp` for a panel: its link exactly as it was, at most four
+    /// attempts. After `ClockRecovery` or `Equalization` the source still
+    /// sends, as the panel may show the stream anyway.
+    pub(crate) async fn retrain(
+        &mut self,
+        phy: &mut impl Phy,
+        link: &PanelLink,
+    ) -> Result<(), Error> {
+        self.0.retrain(phy, link).await
     }
     pub fn state(&self) -> State {
         self.0.state()
@@ -510,9 +604,7 @@ impl<I: Io, P: Phy> LinkIo for Adapter<'_, I, P> {
         )?;
         // FEC is not negotiated for this uncompressed 8b/10b SST path.
         source.update(DP_DPHY_CNTL, DPHY_FEC_FIELDS, 0)?;
-        self.phy
-            .command(phy_command(source.route, settings, 1, 0))
-            .await?;
+        self.phy.command(source.command(settings, 1, 0)).await?;
         if source.read(source.dig.be_en_cntl)? & DIG_ENABLE == 0 {
             return Err(Error::Source);
         }
@@ -526,16 +618,25 @@ impl<I: Io, P: Phy> LinkIo for Adapter<'_, I, P> {
         if lanes.iter().any(|n| *n != level) {
             return Err(Error::Invalid);
         }
-        let command = phy_command(
-            self.source.route,
-            self.source.settings.ok_or(Error::Source)?,
-            11,
-            level,
-        );
+        let settings = self.source.settings.ok_or(Error::Source)?;
+        let command = self.source.command(settings, 11, level);
         self.phy.command(command).await
     }
     async fn disable(&mut self) -> Result<(), Error> {
         self.source.disable(self.phy).await
+    }
+    async fn panel_mode(&mut self) -> Result<(), Error> {
+        self.source.setup_panel_mode()?;
+        let Some(panel) = self.source.panel else {
+            return Ok(());
+        };
+        let mut set = [0];
+        self.read(EDP_CONFIGURATION_SET, &mut set).await?;
+        let wanted = set[0] & !1 | u8::from(panel.held != 0);
+        if set[0] != wanted {
+            self.write(EDP_CONFIGURATION_SET, &[wanted]).await?;
+        }
+        Ok(())
     }
     async fn delay_us(&mut self, microseconds: u32) {
         narf_time::SleepUntil::new(
