@@ -15,8 +15,8 @@ use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
 use crate::ipv6::addrs::{self, AddrState, Ifa6Config, Ipv6IfAddr};
-use crate::ipv6::{ndp, route};
-use crate::netlink_route::{self as rt, addrlabel, ReplyOptions, AF_INET6};
+use crate::ipv6::{conf, ndp, route};
+use crate::netlink_route::{self as rt, addrlabel, netconf, ReplyOptions, AF_INET6};
 
 type Outcome = Result<(), &'static str>;
 
@@ -846,3 +846,89 @@ fn programs_hear_of_the_options_for_them() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_addr", programs_hear_of_the_options_for_them);
+
+/// `addrconf_notify`, NETDEV_CHANGEMTU and NETDEV_CHANGENAME: a device whose MTU is below
+/// 1280 has no IPv6. Its settings end, which is told, it is in no dump, and with an MTU
+/// that is large enough it starts as a new one. Another name is told as both.
+fn a_device_too_small_for_ipv6_has_no_settings() -> TestResult {
+    const NET: u64 = 0x7636_002f;
+    const DEV: &str = "v6small-a";
+    const NEW: u16 = netconf::RTM_NEWNETCONF;
+    const DEL: u16 = netconf::RTM_DELNETCONF;
+    with_devices(NET, [DEV], |net, [dev]| {
+        let of_ipv6 = |body: &dyn Fn()| {
+            let kinds = [NEW, DEL];
+            let mut messages = told(net, body);
+            messages.retain(|m| kinds.contains(&kind_of(m)) && m[16] == AF_INET6);
+            messages.iter().map(|m| kind_of(m)).collect::<Vec<u16>>()
+        };
+        let resize = |mtu: u32| {
+            of_ipv6(&|| {
+                let _ = iface::set_mtu(DEV, mtu);
+            })
+        };
+        let request = || {
+            let mut body = alloc::vec![AF_INET6, 0, 0, 0];
+            put(&mut body, 1, &dev.to_ne_bytes());
+            body
+        };
+        // In the dumps of links and of settings, and what a request for the settings gets.
+        let shown = || {
+            let mut links = alloc::vec![0u8; 16];
+            links[0] = AF_INET6;
+            let links = ask(net, rt::RTM_GETLINK, rt::NLM_F_DUMP, true, &links);
+            let settings = [AF_INET6, 0, 0, 0];
+            let settings = ask(
+                net,
+                netconf::RTM_GETNETCONF,
+                rt::NLM_F_DUMP,
+                true,
+                &settings,
+            );
+            let one = ask(net, netconf::RTM_GETNETCONF, 0, true, &request());
+            (
+                links
+                    .iter()
+                    .any(|m| m.get(20..24) == Some(&dev.to_ne_bytes()[..])),
+                settings.iter().any(|m| word(m, 4, 1) == Some(dev)),
+                one.first().map_or(0, |m| error_of(m)),
+            )
+        };
+        set_conf(net, DEV, Key::HopLimit, 9);
+        if shown() != (true, true, 0) {
+            return Err("a device is not in the dumps of IPv6");
+        }
+        if resize(1279) != [DEL] || shown() != (false, false, EINVAL) {
+            return Err("a device whose MTU is too small has settings of IPv6");
+        }
+        if !conf::drops_all(net, DEV) {
+            return Err("a device whose MTU is too small has IPv6 packets");
+        }
+        if sysctl::has_device(net, DEV) || !resize(1000).is_empty() {
+            return Err("the settings outlived IPv6, or ended twice");
+        }
+        if resize(1280) != [NEW] || shown() != (true, true, 0) || conf::drops_all(net, DEV) {
+            return Err("IPv6 did not start with an MTU that is large enough");
+        }
+        let hop_limit = sysctl::device_in(net, DEV, Key::HopLimit);
+        if hop_limit != sysctl::default_value(net, Key::HopLimit) {
+            return Err("IPv6 started with the settings from before");
+        }
+        let renamed = of_ipv6(&|| {
+            let _ = iface::dev_change_name(net, DEV, "v6small-b");
+        });
+        if renamed != [DEL, NEW] {
+            return Err("another name is not the end and the start of the settings");
+        }
+        let _ = iface::set_mtu(DEV, 1279);
+        let moved = of_ipv6(&|| {
+            iface::set_net_ns(DEV, 0);
+            iface::set_net_ns(DEV, net);
+        });
+        if !moved.is_empty() || sysctl::has_device(net, DEV) {
+            return Err("a device without IPv6 has it in another namespace");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_addr", a_device_too_small_for_ipv6_has_no_settings);

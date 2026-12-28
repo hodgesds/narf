@@ -352,7 +352,11 @@ fn disabling_takes_the_addresses_away() -> TestResult {
         if !within(name, &[]).is_empty() || configure(name, addr, 0) != Err(22) {
             return Err("a device whose MTU is too small has IPv6");
         }
+        // With it, the device starts anew.
+        let mode = sysctl::default_value(0, Key::AddrGenMode);
+        sysctl::set_default(0, Key::AddrGenMode, sysctl::GEN_MODE_EUI64);
         iface::set_mtu(name, 1500);
+        sysctl::set_default(0, Key::AddrGenMode, mode);
         if within(name, &LINK_LOCAL).len() != 1 || sysctl::device(name, Key::Mtu) != 1500 {
             return Err("IPv6 did not start with an MTU that is large enough");
         }

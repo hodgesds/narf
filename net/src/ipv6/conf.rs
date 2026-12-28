@@ -255,9 +255,20 @@ pub(super) fn takes_none(net_ns_id: u64, name: &str) -> bool {
     name != "lo" && is_disabled(net_ns_id, name)
 }
 
-/// `idev->cnf.disable_ipv6`: the device takes and sends no IPv6 packets.
+/// `idev->cnf.disable_ipv6`.
 pub(crate) fn is_disabled(net_ns_id: u64, name: &str) -> bool {
     sysctl::device_in(net_ns_id, name, Key::DisableIpv6) != 0
+}
+
+/// Whether there was ever a device whose MTU is too small for IPv6: a packet looks for
+/// that of its device only then.
+static ANY_SMALL: AtomicBool = AtomicBool::new(false);
+
+/// `ip6_rcv_core`, `ip6_output`: the device takes and sends no IPv6 packets, since IPv6 is
+/// disabled on it, or it has none.
+pub(crate) fn drops_all(net_ns_id: u64, name: &str) -> bool {
+    let has_none = || iface::lookup_in(net_ns_id, name).is_some_and(|dev| !has_room(&dev));
+    is_disabled(net_ns_id, name) || (ANY_SMALL.load(Ordering::Acquire) && has_none())
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
@@ -308,20 +319,39 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             }
         }
         nn::NETDEV_CHANGEMTU => mtu_changed(dev, info.old_mtu),
+        // `addrconf_sysctl_unregister`, `addrconf_sysctl_register`.
+        nn::NETDEV_CHANGENAME if has_room(dev) => {
+            netconf::notify_gone(net_ns_id, dev.ifindex);
+            let place = netconf::Place::Device(name);
+            netconf::notify(net_ns_id, place, Changed::Everything);
+        }
         nn::NETDEV_UNREGISTER => {
             addrs::remove_interface(name);
-            IDEVS.of(net_ns_id).lock().remove(name);
-            super::mib::remove_device(net_ns_id, name);
-            netconf::notify_gone(net_ns_id, dev.ifindex);
+            forget(dev);
+            if has_room(dev) {
+                netconf::notify_gone(net_ns_id, dev.ifindex);
+            }
         }
         _ => return nn::NOTIFY_DONE,
     }
     nn::NOTIFY_OK
 }
 
-/// `ipv6_add_dev`: the device is a new one of its namespace.
+/// What IPv6 keeps for the device ends (`in6_dev_put`, `snmp6_unregister_dev`).
+fn forget(dev: &NetIfaceSnapshot) {
+    IDEVS.of(dev.net_ns_id).lock().remove(dev.name.as_str());
+    super::mib::remove_device(dev.net_ns_id, &dev.name);
+}
+
+/// `ipv6_add_dev`: the device is a new one of its namespace. One whose MTU is too small
+/// has no IPv6.
 pub(crate) fn device_came(dev: &NetIfaceSnapshot) {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
+    if !has_room(dev) {
+        ANY_SMALL.store(true, Ordering::Release);
+        iface::family_event(name, true, false);
+        return;
+    }
     let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
     // `IFF_NOARP`, `ARPHRD_NONE`.
@@ -395,16 +425,27 @@ pub(super) fn went_down(net_ns_id: u64, name: &str) {
 /// small for it, and starts anew where that was so before.
 fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
+    let had_room = dev.name == "lo" || old.is_none_or(|old| old >= IPV6_MIN_MTU);
     if !has_room(dev) {
-        addrs::device_down(net_ns_id, name);
-        addrs::flush(net_ns_id, name);
+        ANY_SMALL.store(true, Ordering::Release);
+        if had_room {
+            addrs::device_down(net_ns_id, name);
+            addrs::flush(net_ns_id, name);
+            forget(dev);
+            iface::family_event(name, true, false);
+            netconf::notify_gone(net_ns_id, dev.ifindex);
+        }
+        return;
+    }
+    if !had_room {
+        // Packets that were dropped have been counted.
+        forget(dev);
+        iface::family_event(name, true, true);
+        device_came(dev);
         return;
     }
     let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
-    if old.is_some_and(|old| old < IPV6_MIN_MTU) && dev.link_up {
-        came_up(dev);
-    }
 }
 
 /// `addrconf_init_auto_addrs`, `addrconf_dev_config`: the link-local address of the

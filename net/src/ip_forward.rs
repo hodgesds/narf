@@ -882,7 +882,7 @@ pub(crate) fn try_forward6_csum(
     // `ip6_rcv_core` drops these ahead of the routing decision.
     let counters = mib::of(net_ns_id, iface_in);
     counters.received(packet);
-    if crate::ipv6::conf::is_disabled(net_ns_id, iface_in) {
+    if crate::ipv6::conf::drops_all(net_ns_id, iface_in) {
         counters.ip(Ip6::InDiscards, 1);
         return false;
     }

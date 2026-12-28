@@ -1179,8 +1179,9 @@ pub fn register_static(pattern: &str, mac: [u8; 6], send: SendFn) -> &'static st
 /// they go with the device (`devinet_sysctl_unregister`).
 static DEV_CONF_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// `fn(iface_name, present)` — publish an interface's conf keys, or remove them.
-pub type DevConfFn = fn(&str, bool);
+/// `fn(iface_name, v6, present)` — publish the conf keys that an interface has for IPv4, or
+/// for IPv6, or remove them.
+pub type DevConfFn = fn(&str, bool, bool);
 
 /// Install the procfs registration hook. Idempotent.
 pub fn install_dev_conf_hook(hook: DevConfFn) {
@@ -1248,23 +1249,32 @@ fn reset_dev_conf(iface_name: &str) {
 /// Seed interface `iface_name`'s conf values and publish their keys, or forget
 /// both.
 fn dev_conf_event(iface_name: &str, present: bool) {
+    for v6 in [false, true] {
+        family_event(iface_name, v6, present);
+    }
+}
+
+/// [`dev_conf_event`] for IPv4 alone, or for IPv6: a device has a family no more while its
+/// MTU is too small for it.
+pub(crate) fn family_event(iface_name: &str, v6: bool, present: bool) {
     let v = DEV_CONF_HOOK.load(Ordering::Acquire);
     if v == 0 {
         // No procfs yet — still seed the value so the datapath has one.
-        if present {
-            narf_lib::sysctl::ipv4::init_device_conf(iface_name);
-            let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
-            narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface_name, 1500);
-        } else {
-            narf_lib::sysctl::ipv4::forget_device_conf(iface_name);
-            narf_lib::sysctl::ipv6::forget_device_conf(iface_name);
+        match (v6, present) {
+            (false, true) => narf_lib::sysctl::ipv4::init_device_conf(iface_name),
+            (false, false) => narf_lib::sysctl::ipv4::forget_device_conf(iface_name),
+            (true, true) => {
+                let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
+                narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface_name, 1500);
+            }
+            (true, false) => narf_lib::sysctl::ipv6::forget_device_conf(iface_name),
         }
         return;
     }
     // SAFETY: v was stored by install_dev_conf_hooks as a DevConfFn
     // fn-pointer; non-zero confirms it.
     let f: DevConfFn = unsafe { core::mem::transmute(v) };
-    f(iface_name, present);
+    f(iface_name, v6, present);
 }
 
 static OWNERSHIP_EPOCH: AtomicU64 = AtomicU64::new(1);

@@ -164,10 +164,10 @@ fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
             // `RTNLGRP_IPV4_IFADDR`.
             multicast(net_ns_id, 1 << (5 - 1), &message);
         }
-        conf::forget_device(name);
+        crate::iface::family_event(name, false, false);
         notify_gone(net_ns_id, dev.ifindex);
     } else if has_room && !had_room {
-        conf::init_device(name);
+        crate::iface::family_event(name, false, true);
         notify(net_ns_id, Target::Device(name), None);
     }
 }

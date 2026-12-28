@@ -1710,31 +1710,44 @@ fn dev_conf_path(iface: &str, key: DevKey) -> alloc::string::String {
     alloc::format!("sys/net/ipv4/conf/{iface}/{k}")
 }
 
-/// The interface `iface` came (`present`) or went: `devinet_sysctl_register`,
-/// `addrconf_sysctl_register` and `snmp6_register_dev`, or their `unregister`.
-pub fn dev_conf_event(iface: &str, present: bool) {
-    if present {
-        register_dev_conf(iface);
-        return;
+/// The interface `iface` has IPv4, or with `v6` IPv6, now (`present`), or no more:
+/// `devinet_sysctl_register`, or `addrconf_sysctl_register` and `snmp6_register_dev`, or
+/// their `unregister`.
+pub fn dev_conf_event(iface: &str, v6: bool, present: bool) {
+    match (v6, present) {
+        (false, true) => register_dev_conf4(iface),
+        (true, true) => register_dev_conf6(iface),
+        (false, false) => {
+            super::unregister_proc(&alloc::format!("sys/net/ipv4/conf/{iface}"));
+            narf_lib::sysctl::ipv4::forget_device_conf(iface);
+        }
+        (true, false) => {
+            super::net::dev_snmp6_event(iface, false);
+            super::unregister_proc(&alloc::format!("sys/net/ipv6/conf/{iface}"));
+            narf_lib::sysctl::ipv6::forget_device_conf(iface);
+        }
     }
-    super::net::dev_snmp6_event(iface, false);
-    for family in ["ipv4", "ipv6"] {
-        super::unregister_proc(&alloc::format!("sys/net/{family}/conf/{iface}"));
-    }
-    narf_lib::sysctl::ipv4::forget_device_conf(iface);
-    narf_lib::sysctl::ipv6::forget_device_conf(iface);
 }
 
-/// Publish `/proc/sys/net/ipv4/conf/<iface>/*` and seed the interface's
-/// settings from the matching `conf.default` keys.
+/// The interface `iface` is there with both.
 pub fn register_dev_conf(iface: &str) {
-    narf_lib::sysctl::ipv4::init_device_conf(iface);
-    // `ipv6_add_dev`: the device's IPv6 conf, seeded from conf.default. Its `mtu`
-    // starts at the Ethernet default until the stack sets it.
+    register_dev_conf4(iface);
+    register_dev_conf6(iface);
+}
+
+/// `ipv6_add_dev`: the device's IPv6 conf, seeded from conf.default. Its `mtu` starts at
+/// the Ethernet default until the stack sets it.
+fn register_dev_conf6(iface: &str) {
     let net_ns_id = device_net(iface).unwrap_or(0);
     narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface, 1500);
     conf6::register(Some(iface));
     super::net::dev_snmp6_event(iface, true);
+}
+
+/// Publish `/proc/sys/net/ipv4/conf/<iface>/*` and seed the interface's
+/// settings from the matching `conf.default` keys.
+fn register_dev_conf4(iface: &str) {
+    narf_lib::sysctl::ipv4::init_device_conf(iface);
     for key in DevKey::ALL {
         super::register_proc(
             &dev_conf_path(iface, key),
@@ -1825,20 +1838,24 @@ kernel_test_in!(
 /// writes nothing, and the next device of the name starts at `conf.default`.
 fn smoke_conf_of_a_gone_device_is_not_written() -> TestResult {
     const DEV: &str = "smoke-gone0";
+    let forget = || {
+        dev_conf_event(DEV, false, false);
+        dev_conf_event(DEV, true, false);
+    };
     register_dev_conf(DEV);
     let open = |family| match lookup_registry(&["sys", "net", family, "conf", DEV, "forwarding"]) {
         Some(ProcNodeSnapshot::File(f)) => Some(f),
         _ => None,
     };
     let (Some(v4), Some(v6)) = (open("ipv4"), open("ipv6")) else {
-        dev_conf_event(DEV, false);
+        forget();
         return TestResult::Fail("conf/<dev>/forwarding not registered");
     };
-    dev_conf_event(DEV, false);
+    forget();
     let refused = [v4, v6].map(|f| matches!(f.write(b"1\n"), Err(FsError::NotFound)));
     let gone = open("ipv4").is_none() && open("ipv6").is_none();
     let kept = narf_lib::sysctl::ipv4::has_device_conf(DEV);
-    dev_conf_event(DEV, false);
+    forget();
     if refused != [true, true] || kept {
         return TestResult::Fail("the conf of a device that is gone was written");
     }

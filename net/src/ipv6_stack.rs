@@ -607,9 +607,9 @@ fn build_frame_into(out: &mut [u8], spec: Ipv6FrameSpec<'_>) {
 }
 
 /// `ip6_output`: whether a packet out of `iface` is dropped, because IPv6 is disabled on
-/// it. The sender is not told.
+/// it or its MTU is too small for IPv6. The sender is not told.
 pub(crate) fn is_discarded(iface: &crate::iface::NetIfaceSnapshot) -> bool {
-    let discarded = crate::ipv6::conf::is_disabled(iface.net_ns_id, &iface.name);
+    let discarded = crate::ipv6::conf::drops_all(iface.net_ns_id, &iface.name);
     if discarded {
         mib::of(iface.net_ns_id, &iface.name).ip(Ip6::OutDiscards, 1);
     }
@@ -2681,7 +2681,7 @@ fn rx_frame_l2_at_csum(
     // `ip6_rcv_core`, before anything looks at the payload.
     let counters = mib::of(net_ns_id, iface);
     counters.received(frame_after_eth);
-    if crate::ipv6::conf::is_disabled(net_ns_id, iface) {
+    if crate::ipv6::conf::drops_all(net_ns_id, iface) {
         counters.ip(Ip6::InDiscards, 1);
         return false;
     }
