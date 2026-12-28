@@ -63,7 +63,7 @@ use narf_input::hid_device::{
     self, Change, HidDevice, HidIoError, ReportType, HID_MAX_BUFFER_SIZE, HID_MAX_DESCRIPTOR_SIZE,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_room, lock_with_spare, IrqSafeSpinLock};
 
 use crate::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_bin_attr,
@@ -1150,17 +1150,21 @@ fn publish(hid: &Arc<HidDevice>) {
     // A device the registry dropped without a `Removed` (its test-only
     // reset) would otherwise hold its minor forever.
     let dead: Vec<Published> = {
-        let mut published = PUBLISHED.lock();
         let mut dead = Vec::new();
-        let mut live = TcbVec::new();
-        for entry in core::mem::take(&mut *published) {
-            if entry.hid.is_alive() {
-                live.push(entry);
-            } else {
-                dead.push(entry);
-            }
+        let is_dead = |entry: &Published| !entry.hid.is_alive();
+        let mut published = lock_with_room(
+            || PUBLISHED.lock(),
+            &mut dead,
+            |all| all.iter().filter(|entry| is_dead(entry)).count(),
+        );
+        // One that dies from here on waits for the next device.
+        while dead.len() < dead.capacity() {
+            let Some(at) = published.iter().position(is_dead) else {
+                break;
+            };
+            dead.push(published.remove(at));
         }
-        *published = live;
+        drop(published);
         dead
     };
     for entry in &dead {
@@ -1175,7 +1179,7 @@ fn publish(hid: &Arc<HidDevice>) {
     }
     let node = connect(hid);
     let built = build_sysfs(hid, node.as_ref());
-    PUBLISHED.lock().push(Published {
+    lock_with_spare(|| PUBLISHED.lock(), 1).push(Published {
         hid: hid.clone(),
         node,
         kobj: built.kobj.clone(),

@@ -1850,21 +1850,17 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RawSocketSnapshot> {
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    let removed: Vec<Arc<PacketSock>> = {
-        let mut list = SKLIST.lock();
-        let taken = core::mem::take(&mut *list);
-        let mut gone = Vec::new();
-        let mut kept = TcbVec::new();
-        for sock in taken {
-            if sock.net_ns_id == net_ns_id {
-                gone.push(sock);
-            } else {
-                kept.push(sock);
-            }
-        }
-        *list = kept;
-        gone
-    };
+    let mut removed: Vec<Arc<PacketSock>> = Vec::new();
+    {
+        let of_it = |sock: &&Arc<PacketSock>| sock.net_ns_id == net_ns_id;
+        let mut list = lock_with_room(
+            || SKLIST.lock(),
+            &mut removed,
+            |list| list.iter().filter(of_it).count(),
+        );
+        removed.extend(list.iter().filter(of_it).cloned());
+        list.retain(|sock| sock.net_ns_id != net_ns_id);
+    }
     for sock in removed {
         unregister_prot_hook(&mut sock.inner.lock());
     }

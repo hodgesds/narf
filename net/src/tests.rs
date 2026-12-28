@@ -189,6 +189,37 @@ kernel_test_in!(
     smoke_network_namespace_transport_tables_are_isolated
 );
 
+/// A network namespace ends whatever number of packet sockets others have open.
+fn smoke_net_namespace_leaves_many_packet_sockets() -> TestResult {
+    use crate::raw_sock::{remove_namespace, snapshot_in, PacketSock, SOCK_RAW};
+
+    const STAYS: u64 = 603;
+    const ENDS: u64 = 604;
+    const SOCKETS: usize = 5000;
+    let open = |net_ns: u64| -> alloc::vec::Vec<_> {
+        (0..SOCKETS)
+            .map(|_| PacketSock::create(net_ns, SOCK_RAW, 0, 212_992))
+            .collect()
+    };
+    let stay = open(STAYS);
+    let end = open(ENDS);
+    remove_namespace(ENDS);
+    let left = (snapshot_in(STAYS).len(), snapshot_in(ENDS).len());
+    remove_namespace(STAYS);
+    let none = snapshot_in(STAYS).is_empty();
+    for sock in stay.iter().chain(&end) {
+        sock.release();
+    }
+    if left != (SOCKETS, 0) || !none {
+        return TestResult::Fail("a namespace took the wrong sockets with it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/namespace",
+    smoke_net_namespace_leaves_many_packet_sockets
+);
+
 fn smoke_net_loopback_register() -> TestResult {
     use crate::{bootstrap_authority, register_loopback_named, registry, Loopback};
 
