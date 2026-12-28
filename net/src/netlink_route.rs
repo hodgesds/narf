@@ -3635,7 +3635,8 @@ fn apply_mutation(
             };
             if hdr.msg_type == RTM_NEWADDR {
                 use crate::ipv6::addrs::{
-                    allows_optimistic, IFA_F_MANAGETEMPADDR, IFA_F_NODAD, IFA_F_OPTIMISTIC,
+                    allows_optimistic, IFA_F_MANAGETEMPADDR, IFA_F_MCAUTOJOIN, IFA_F_NODAD,
+                    IFA_F_OPTIMISTIC,
                 };
                 // `inet6_rtm_newaddr`: IFA_FLAGS instead of `ifa_flags` when
                 // present.
@@ -3699,6 +3700,11 @@ fn apply_mutation(
                     let errno = admin_errno(error);
                     if errno == EACCES {
                         *msg = Some("ipv6: IPv6 is disabled on this device");
+                    } else if !exists
+                        && flags & IFA_F_MCAUTOJOIN != 0
+                        && errno != narf_lib::errno::ENOBUFS as i32
+                    {
+                        *msg = Some("ipv6: Multicast auto join failed");
                     }
                     errno
                 });

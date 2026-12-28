@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::errno::{EINVAL, ENOENT, EOPNOTSUPP};
+use narf_lib::errno::{EADDRNOTAVAIL, EINVAL, ENOENT, EOPNOTSUPP};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{Key, Target};
 
@@ -368,6 +368,42 @@ fn sources_are_filtered_and_reported() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_mcast", sources_are_filtered_and_reported);
+
+/// `inet6_addr_add`, `ipv6_mc_config`, `ipv6_add_addr`: a group is an address only of a
+/// device that joins it for that, which is over with the address, and never a source.
+fn an_address_may_be_a_group() -> TestResult {
+    const JOINS: u32 = addrs::IFA_F_NODAD | addrs::IFA_F_MCAUTOJOIN;
+    with_device("mldt-auto", |name| {
+        let group = group(5, 0x7e);
+        let admin = crate::stack::kernel_admin(name).ok_or("no device")?;
+        let add = |addr: Addr, flags| {
+            let config = Ifa6Config {
+                flags,
+                ..Ifa6Config::default()
+            };
+            admin.add_ipv6(addr, 64, config)
+        };
+        let refused = |errno: i64| Err(crate::AdminError::DeviceError(errno as i32));
+        let is_member = || mcast::is_member(0, name, &group, None) == Some(true);
+        if add(group, addrs::IFA_F_NODAD) != refused(EADDRNOTAVAIL)
+            || add(source(1), JOINS) != refused(EINVAL)
+            || is_member()
+        {
+            return Err("a group that is not joined is an address, or another one is joined");
+        }
+        if add(group, JOINS) != Ok(()) || !is_member() {
+            return Err("the device has not joined the group that is its address");
+        }
+        if addrs::source_for(0, name, &group).is_some() {
+            return Err("a group is the source of a packet");
+        }
+        if admin.del_ipv6(group, 64) != Ok(()) || is_member() {
+            return Err("the group outlasts the address");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_mcast", an_address_may_be_a_group);
 
 /// `__mld_query_work`, `mld_process_v2`, `mld_marksources`: a query of version 2 is
 /// answered for all groups, for one, or for some sources of one, and only if a router on

@@ -8,7 +8,8 @@
 //! A device joins some groups by itself: those of all nodes (`ipv6_add_dev`), those of
 //! all routers while it forwards (`dev_forward_change`) and the solicited-node group of
 //! each of its addresses (`addrconf_join_solict`). The sockets join the others, with the
-//! sources that they want to hear there ([`filter`]). What changes is reported, a few
+//! sources that they want to hear there ([`filter`]), or an address of the device is one
+//! ([`autojoin`]). What changes is reported, a few
 //! times over, and what routers ask for is answered ([`report`], [`query`]): at a
 //! random time, as [`super::timer`] has it.
 //!
@@ -34,10 +35,12 @@ use crate::per_net::PerNet;
 use crate::raw_sock::ARPHRD_ETHER;
 use crate::tcb_map::TcbMap;
 
+mod autojoin;
 mod filter;
 mod query;
 mod report;
 
+pub(crate) use autojoin::{add_address, end_address};
 use filter::Filter;
 pub use filter::Mode;
 pub(crate) use query::{heard_query, heard_report};
@@ -757,6 +760,7 @@ pub(super) fn down(net_ns_id: u64, name: &str) {
 /// `ipv6_mc_destroy_dev`: the device is gone, or has no IPv6 any more. Only of the groups
 /// that it leaves by itself the listeners are told.
 pub(super) fn remove_device(net_ns_id: u64, name: &str) {
+    autojoin::remove_device(net_ns_id, name);
     down(net_ns_id, name);
     let gone = DEVICES.of(net_ns_id).lock().remove(name);
     let Some(dev) = gone else {
@@ -776,6 +780,7 @@ pub(super) fn remove_device(net_ns_id: u64, name: &str) {
 
 pub(super) fn remove_namespace(net_ns_id: u64) {
     DEVICES.remove(net_ns_id);
+    autojoin::remove_namespace(net_ns_id);
 }
 
 /// `ipv6_mc_dad_complete`: the first link-local address of the device is in use, from

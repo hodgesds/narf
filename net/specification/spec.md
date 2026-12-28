@@ -5356,7 +5356,9 @@ References (public-only, all IETF documents):
   address) and those of sockets, with the sources that all of them together want to
   hear (INCLUDE or EXCLUDE, `ip6_mc_add_src`, `ip6_mc_del_src`). The hardware filter of
   the device follows while it is up. The groups outlast its being down, and end with it
-  or with a MTU below 1280. A packet for a group that the device is not in goes no
+  or with a MTU below 1280. An address with `IFA_F_MCAUTOJOIN` is a group that the
+  device is in as long as it has it (`mcast::add_address`); without that a group is no
+  address, EADDRNOTAVAIL. A packet for a group that the device is not in goes no
   further, and one from a source that nobody in it wants counts as `Ip6InDiscards`.
 - Multicast Listener Discovery (RFC 2710, RFC 3810) tells the link of them: what is
   joined, left or filtered in another way is reported as often as the robustness says,

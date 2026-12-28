@@ -272,6 +272,8 @@ pub const IFA_F_OPTIMISTIC: u32 = 0x04;
 
 /// The kernel makes temporary addresses for this one (RFC 8981).
 pub const IFA_F_MANAGETEMPADDR: u32 = 0x100;
+/// The address is a group, which the device joins for as long as it has it.
+pub const IFA_F_MCAUTOJOIN: u32 = 0x400;
 
 /// `IFAPROT_KERNEL_LO`, `_RA` and `_LL`: `::1`, an address from an advertised prefix,
 /// and one that is made on the link.
@@ -289,7 +291,8 @@ const IFA_F_KEPT: u32 = IFA_F_NODAD
     | IFA_F_HOMEADDRESS
     | IFA_F_STABLE_PRIVACY
     | IFA_F_OPTIMISTIC
-    | IFA_F_MANAGETEMPADDR;
+    | IFA_F_MANAGETEMPADDR
+    | IFA_F_MCAUTOJOIN;
 
 /// Duplicate address detection of a tentative address (RFC 4862 §5.4).
 #[derive(Copy, Clone, Debug)]
@@ -646,7 +649,7 @@ fn add_configured(
         e.addr = entry.clone();
         e.noprefixroute = new.noprefixroute;
         // `inet6_addr_modify`.
-        e.flags = new.flags | (e.flags & IFA_F_STABLE_PRIVACY);
+        e.flags = new.flags | (e.flags & (IFA_F_STABLE_PRIVACY | IFA_F_MCAUTOJOIN));
         e.rt_priority = new.rt_priority;
         e.proto = new.proto;
         e.tstamp_ns = now_ns;
@@ -1708,7 +1711,8 @@ fn best_source(net_ns_id: u64, iface: &str, dst: &[u8; 16], this_device: bool) -
     let table = table.lock();
     table
         .iter()
-        .filter(|e| e.in_use() && (!this_device || e.addr.iface == iface))
+        .filter(|e| e.in_use() && e.addr.addr[0] != 0xff)
+        .filter(|e| !this_device || e.addr.iface == iface)
         .max_by_key(|e| score(e))
         .map(|e| e.addr.addr)
 }
