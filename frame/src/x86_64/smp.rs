@@ -322,7 +322,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     //     step 4b), so the LGDT/LTR window can't be interrupted before
     //     TR is valid.
     // SAFETY: kernel mode, IRQs masked, global allocator up (heap was
-    // promoted to slab before start_aps); runs exactly once per AP.
+    // promoted to slab before start_aps); runs once each time an AP starts.
     //
     // UNCONDITIONAL: per-CPU GDT/TSS/rsp0 + the IST stacks, the GS.base
     // PerCpu pointer, EFER.NXE, and the CR4/SSE/XSAVE parity bits are all
@@ -337,7 +337,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     let ap_block;
     let ap_gs_block;
     // SAFETY: kernel mode with IRQs still masked, the global allocator
-    // is up, and this runs exactly once per AP before it goes online,
+    // is up, and this runs before the AP goes online, once for each start,
     // so the per-CPU GDT/TSS, percpu, syscall, and CR4/EFER setup below
     // races nothing on this CPU.
     unsafe {

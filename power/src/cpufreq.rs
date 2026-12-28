@@ -313,6 +313,10 @@ static HWP_CHANGED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; 
 /// (`policy_is_inactive`).
 static OFFLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
+/// CPUs whose policy has been inactive since their worker last looked, though it
+/// may be active again ([`offline_worker`]).
+static INTERRUPTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
 /// CPUs that have a governor worker, or a hint applier on amd-pstate.
 static SERVED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
@@ -514,6 +518,7 @@ fn cpu_offline(cpu: usize) {
     };
     crate::cpufreq_boost::policy_offline(cpu);
     offline.store(true, Ordering::Release);
+    INTERRUPTED[cpu].store(true, Ordering::Release);
     match backend() {
         Backend::IntelHwp => hwp_offline(cpu),
         // `amd_pstate_cpu_offline`: the BIOS's minimum goes back.
@@ -628,7 +633,7 @@ async fn worker(cpu: usize) {
     // uptime since boot.
     anchor_util_baseline(cpu);
     loop {
-        if OFFLINE[cpu].load(Ordering::Acquire) {
+        if INTERRUPTED[cpu].load(Ordering::Acquire) {
             offline_worker(cpu).await;
         }
         // A deferrable timer, as the ondemand/conservative governors' `dbs`
@@ -650,9 +655,11 @@ async fn worker(cpu: usize) {
 }
 
 /// The worker of a CPU that goes offline. It is moved to another CPU, and back
-/// before the CPU's policy is active again.
+/// before the CPU's policy is active again. It restores the policy as well where
+/// the CPU then stayed online.
 async fn offline_worker(cpu: usize) {
     loop {
+        INTERRUPTED[cpu].store(false, Ordering::Release);
         while OFFLINE[cpu].load(Ordering::Acquire) {
             TickWait {
                 sleep: core::future::pending::<()>(),
@@ -660,11 +667,12 @@ async fn offline_worker(cpu: usize) {
             }
             .await;
         }
-        if narf_lib::percpu::current_cpu() == cpu {
+        if narf_lib::percpu::current_cpu() != cpu {
+            // This poll began before the task was sent back.
+            narf_scheduler::yield_now().await;
+        } else if !INTERRUPTED[cpu].load(Ordering::Acquire) {
             break;
         }
-        // This poll began before the task was sent back.
-        narf_scheduler::yield_now().await;
     }
     if backend() == Backend::IntelHwp {
         // `intel_pstate_cpu_online`.
@@ -2638,7 +2646,14 @@ pub fn __reset_for_test() {
     WORKERS_STARTED.store(false, Ordering::Release);
     TICK_COUNT.store(0, Ordering::Release);
     THERMAL_LIMIT_PERMILLE.store(1000, Ordering::Release);
-    let flags = [&EVENT_PENDING, &HWP_LOST, &HWP_CHANGED, &OFFLINE, &SERVED];
+    let flags = [
+        &EVENT_PENDING,
+        &HWP_LOST,
+        &HWP_CHANGED,
+        &OFFLINE,
+        &INTERRUPTED,
+        &SERVED,
+    ];
     for flag in flags.into_iter().flatten() {
         flag.store(false, Ordering::Release);
     }
