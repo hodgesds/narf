@@ -204,9 +204,9 @@ pub type DeferredProbeFn = fn() -> usize;
 static DEFERRED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(&'static str, DeferredProbeFn)>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
-/// Have [`probe_all`] call `retry` after its walk
-/// (`driver_deferred_probe_trigger`). For the bus cores whose devices are
-/// not Devicetree platform devices; `name` keys the registration.
+/// Have [`probe_all`], and a PCI walk that bound a device, call `retry` at the
+/// end (`driver_deferred_probe_trigger`). For the bus cores whose devices are not
+/// Devicetree platform devices; `name` keys the registration.
 pub fn register_deferred_probe(name: &'static str, retry: DeferredProbeFn) {
     let mut deferred = DEFERRED.lock();
     if !deferred.iter().any(|(n, _)| *n == name) {
@@ -214,13 +214,19 @@ pub fn register_deferred_probe(name: &'static str, retry: DeferredProbeFn) {
     }
 }
 
+/// Run what [`register_deferred_probe`] registered. Returns how many devices
+/// bound.
+pub(crate) fn probe_deferred() -> usize {
+    let deferred = DEFERRED.lock().clone();
+    deferred.iter().map(|(_, retry)| retry()).sum()
+}
+
 /// [`probe_blob`] over the boot Devicetree, if there is one (not on x86_64
 /// or a DTB-less boot), then the deferred probes of the other bus cores.
 /// Returns how many devices bound.
 pub fn probe_all() -> usize {
     let bound = probe_all_filtered(None);
-    let deferred = DEFERRED.lock().clone();
-    bound + deferred.iter().map(|(_, retry)| retry()).sum::<usize>()
+    bound + probe_deferred()
 }
 
 /// [`probe_all`] restricted to nodes claiming `compatible`.

@@ -42,7 +42,8 @@
 //!
 //! The debugfs statistics (`/sys/kernel/debug/amd_pmc`) are in
 //! the `debugfs` child module (`amd_pmc_debugfs.rs`), and the smart trace
-//! buffer is the `stb` one (`amd_pmc_stb.rs`).
+//! buffer is the `stb` one (`amd_pmc_stb.rs`). That of the boot before is the
+//! `mp2` one (`amd_pmc_mp2.rs`).
 //!
 //! Linux hands the RTC's alarm to Cezanne's PMFW on every suspend-to-idle. Here
 //! that is done when the SoC can reach S0i3 ([`State::reaches_s0i3`]).
@@ -966,6 +967,7 @@ pub fn init() -> Result<(), PmcError> {
     debugfs::register(
         info.scratch.is_some(),
         stb::probe(&PMC, debugfs::boot_cpu()),
+        mp2::probe(),
     );
     // amd_pmc_probe: the residency counter is 64 bits wide.
     narf_power::suspend_stats::pm_report_max_hw_sleep(u64::MAX);
@@ -978,6 +980,8 @@ pub fn init() -> Result<(), PmcError> {
 
 #[path = "amd_pmc_debugfs.rs"]
 mod debugfs;
+#[path = "amd_pmc_mp2.rs"]
+mod mp2;
 #[path = "amd_pmc_stb.rs"]
 mod stb;
 

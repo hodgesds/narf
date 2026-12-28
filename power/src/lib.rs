@@ -26,6 +26,7 @@ extern crate alloc;
 
 pub mod ac;
 pub mod acpi_device_pm;
+pub mod acpi_pm_domain;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
 pub mod acpi_work;
@@ -71,6 +72,7 @@ pub mod pci_pm;
 pub mod pci_sysfs_acpi;
 pub mod pci_wake;
 pub mod pcie_aspm_param;
+mod pcie_pme;
 pub mod pm_debug;
 pub mod pm_sync;
 pub mod pm_trace;

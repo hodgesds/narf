@@ -1134,7 +1134,7 @@ fn sync_fb_console_to_active_scanout() {
 /// ask each root's firmware which PCIe features NARF may take over and
 /// record the answer in `narf_bus::pci_osc`, which the `pcieport`
 /// driver, the AER and hot-plug interrupt walks and ASPM/LTR setup
-/// follow. A refusal, an error or no `_OSC` leaves AER, native hot-plug
+/// follow. A refusal, an error or no `_OSC` leaves AER, native hot-plug, PME
 /// and DPC with firmware on that root. Under `pcie_ports=compat` the
 /// roots are still queried, asking for nothing, as Linux does to report
 /// support; `native` / `dpc-native` override firmware for the port

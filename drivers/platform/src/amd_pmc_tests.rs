@@ -1011,3 +1011,93 @@ fn amd_pmc_trace_buffer_parameters() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_trace_buffer_parameters);
+
+/// An MP2 with a log: `valid` is its mark, and it answers a command after `busy`
+/// reads, or never.
+struct FakeMp2 {
+    valid: u32,
+    busy: Option<u32>,
+    asked: bool,
+    writes: Vec<(u32, u32)>,
+    regions: Vec<usize>,
+}
+impl mp2::Port for FakeMp2 {
+    fn read(&mut self, reg: u32) -> u32 {
+        match (reg, self.busy.as_mut()) {
+            (mp2::P2C_MSG1, _) => self.valid,
+            (_, Some(0)) if self.asked => 0xffff_f02a,
+            (_, Some(left)) if self.asked => {
+                *left -= 1;
+                0x12a
+            }
+            _ => 0,
+        }
+    }
+    fn write(&mut self, reg: u32, value: u32) {
+        self.asked |= reg == mp2::C2P_MSG0;
+        self.writes.push((reg, value));
+    }
+    fn region(&mut self, len: usize) -> Option<u64> {
+        self.regions.push(len);
+        Some(0x1_2345_6000)
+    }
+    fn copy(&mut self, out: &mut [u8]) {
+        out.fill(0x5a);
+    }
+}
+
+/// `mp2_stb.c`: the MP2 is asked for its log once, by the length that it tells,
+/// and only if it has one.
+fn amd_pmc_reads_the_trace_buffer_of_the_boot_before() -> TestResult {
+    use narf_filesystem::FsError;
+    // Two reads: what they gave, what was written, and the memory it took.
+    let ask = |valid, busy: Option<u32>| {
+        let port = FakeMp2 {
+            valid,
+            busy,
+            asked: false,
+            writes: Vec::new(),
+            regions: Vec::new(),
+        };
+        let timeout_ms = busy.map_or(1, |_| mp2::RESP_TIMEOUT_MS);
+        let mut mp2 = mp2::Mp2::new(port, timeout_ms);
+        let results = [(); 2].map(|()| {
+            narf_scheduler::block_on_spin(mp2.read())
+                .map(|log| (log.len(), log.iter().all(|b| *b == 0x5a)))
+        });
+        (results, mp2.port.writes, mp2.port.regions)
+    };
+    let command = [
+        (mp2::C2P_MSG1, 0x2345_6000),
+        (mp2::C2P_MSG1 + 4, 1),
+        (mp2::C2P_MSG0, 0x3a),
+    ];
+    for (valid, len) in [(0x1_000a, 0x800), (0x4_000a, 0x4000)] {
+        let (results, writes, regions) = ask(valid, Some(3));
+        if results != [Ok((len, true)); 2] || writes != command || regions != [len] {
+            return TestResult::Fail("the log and the one command for it");
+        }
+    }
+    for (valid, error) in [
+        (0x1_000b, FsError::BadChecksum),
+        (0x2_000a, FsError::InvalidData),
+    ] {
+        let (results, writes, regions) = ask(valid, Some(0));
+        if results != [Err(error); 2] || !writes.is_empty() || !regions.is_empty() {
+            return TestResult::Fail("an MP2 without a log was asked for it");
+        }
+    }
+    // No answer: a second read asks again, with the same memory.
+    let (results, writes, regions) = ask(0x1_000a, None);
+    if results != [Err(FsError::OperationNotSupported); 2]
+        || writes.len() != 2 * command.len()
+        || regions != [0x800]
+    {
+        return TestResult::Fail("an MP2 that does not answer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_reads_the_trace_buffer_of_the_boot_before
+);

@@ -1168,9 +1168,10 @@ PM's `acpi_enable_gpe` references coexist with a lease. Both firmware methods ma
 an existing failing method is a failure. The GPE lease preserves pre-existing
 and subsequently requested runtime enables. D3cold is refused because the
 power-resource/auxiliary-supply owner is absent. The route owner does not
-change D-state, claim native Root Port PME service or write a bridge through
-an endpoint capability. The current platform has no native PCIe-PME `_OSC`
-takeover; this API is specifically the firmware-owned route.
+change D-state or write a bridge through an endpoint capability. This API is the
+route that the firmware owns. Where `_OSC` gave PME to the system, the interrupt
+of the root port wakes it too while a route is armed (`narf_bus::pcie_pme`), and
+the PME status of the function is left to the owner of the route.
 
 `admits(SleepState, WakeState)` also checks the exact endpoint's optional
 `_S0W` or `_S3D`/`_S3W` bounds before choosing its D-state. An ancestor's
@@ -2318,6 +2319,7 @@ impl RuntimePmDevice {
     pub fn set_suspended(&self) -> Result<(), RpmError>;
     pub fn enable(&self);
     pub async fn disable(self: &Arc<Self>);
+    pub async fn barrier(self: &Arc<Self>);               // pm_runtime_barrier
     pub fn ignore_children(&self, enable: bool);
     pub async fn forbid(self: &Arc<Self>) -> Result<RpmOk, RpmError>;
     pub fn set_forbidden_active(&self) -> Result<(), RpmError>;
@@ -2397,6 +2399,25 @@ all-ones function, restores state, then runs the driver's
 shared node per upstream bridge, which is active and forbidden like an
 unbound Linux bridge. The older `DeviceRuntimePm` registry above remains
 the bare suspend/resume fan-out without usage counting.
+
+`pcie_pme::handle_request` answers the PME messages of `narf_bus::pcie_pme`
+(`pcie_pme_handle_request`): it finds the function with the requester ID, or the
+conventional PCI functions below the root port or PCIe to PCI bridge that spoke
+for them. A function whose PME status is set gets a wakeup event and a resume
+request, its PME goes off, and the PME poll list drops it.
+
+`acpi_pm_domain::AcpiCompanion` is the general ACPI PM domain (Linux v7.4
+`drivers/acpi/device_pm.c`, `acpi_general_pm_domain`) of a platform, I2C or SPI
+device. Its driver calls it at the places where the domain runs in Linux:
+`attach` before the probe (`acpi_dev_pm_attach`, power on), `detach` after the
+unbind (power off), `suspend(wakeup, Wake)` after the driver's runtime or late
+callback (`acpi_dev_suspend`: arm the wake GPE, then the deepest state that the
+target sleep state and `_SxD` / `_SxW` allow), `resume` before the driver's
+(`acpi_dev_resume`: D0, then the GPE off), `needs_resume` for a device that is
+runtime-suspended before a sleep (`acpi_dev_needs_resume`). `fix_up_power` is
+`acpi_device_fix_up_power`: `_PS0` for a device without `_PSC` and power
+resources, which counts as on. `power_off` puts the device into D3cold. The
+`power/acpi` tests cover each of these against a firmware model.
 
 `runtime_pm_sysfs` is the device `power/` group of
 drivers/base/power/sysfs.c (`pm_runtime_attr_group` plus the
@@ -2581,6 +2602,8 @@ when they do not come up, they are disconnected and nothing touches their
 power again. `pci_fixup` holds the quirks that change a function's sleep: D3hot
 and D3cold delays, `PCI_DEV_FLAGS_NO_D3`, PME states that do not work, and
 `amd_rp_pme_suspend` for the USB4 routers of Rembrandt, Phoenix and Hawk Point.
+It also has `quirk_apple_poweroff_thunderbolt`, which cuts the power of the
+Cactus Ridge controller of a Mac in S3 and S4 by methods of the firmware.
 The firmware may shorten both delays (`pci_acpi_optimize_delay`: `_DSM`
 functions 8 of the host bridge and 9 of the function). The fixups that write
 registers again after a sleep run from `narf_bus::pci_fixup`, for every function
@@ -2612,8 +2635,8 @@ driver's callback of the same phase:
 - freeze: `state_saved` cleared, the driver; freeze_noirq: the driver, then
   save unless the driver did; no D-state change.
 - thaw_noirq: power up, restore, the driver; thaw: the driver.
-- `pci_dev_pm_ops` has no freeze_late, thaw_early or restore_early: those
-  phases call nothing.
+- `pci_dev_pm_ops` has no freeze_late, thaw_early or restore_early: in those
+  phases the core calls the driver, and the PCI layer does nothing.
 
 `platform_pci_set_wakeup` is the optional `PciPlatformWake`; without one it
 succeeds, as Linux's `acpi_pci_wakeup` does with no wake-capable ACPI

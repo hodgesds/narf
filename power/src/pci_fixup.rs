@@ -5,7 +5,8 @@
 //   quirk_nvidia_hda_pm, quirk_ryzen_xhci_d3hot, quirk_remove_d3hot_delay,
 //   quirk_intel_pcie_pm, quirk_no_ata_d3, quirk_plx_pex_no_d3,
 //   pci_fixup_no_d0_pme,
-//   pci_fixup_no_msi_no_pme, pci_fixup_d3cold_delay_1sec.
+//   pci_fixup_no_msi_no_pme, pci_fixup_d3cold_delay_1sec,
+//   quirk_apple_poweroff_thunderbolt.
 // - arch/x86/pci/fixup.c (GPL-2.0): pci_fixup_amd_ehci_pme,
 //   pci_fixup_amd_fch_xhci_pme, amd_rp_pme_suspend, amd_rp_pme_resume,
 //   asus_disable_nvme_d3cold, quirk_tuxeo_rp_d3.
@@ -13,14 +14,19 @@
 
 //! The PCI fixups that change how a function sleeps: how long it needs after
 //! a power change, whether it may enter D3 and from which states its PME
-//! works. The fixups that write registers are in `narf_bus::pci_fixup`.
+//! works. The one that needs methods of the firmware is here too. The fixups that
+//! write registers are in `narf_bus::pci_fixup`.
 
 use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_bus::BusDevice;
+use narf_aml::Value;
+use narf_bus::{BusDevice, BusDeviceCap};
+use narf_capabilities::{Cap, Write};
 
+use crate::acpi_device_pm::{acpi_target_system_state, AcpiFirmware, Firmware};
+use crate::pci_acpi::AcpiPciPlatform;
 use crate::pci_bridge_d3::text;
 
 const INTEL: u16 = 0x8086;
@@ -145,6 +151,14 @@ impl Machine {
             && self.board_name == "APX958"
             && self.bios_version == "V1.00A00_20240108"
     }
+
+    /// `x86_apple_machine`.
+    fn is_apple(&self) -> bool {
+        matches!(
+            self.system_vendor.as_str(),
+            "Apple Inc." | "Apple Computer, Inc."
+        )
+    }
 }
 
 /// `asus_disable_nvme_d3cold`: the port above the disk of the ASUS B1400 does
@@ -194,6 +208,49 @@ pub(crate) fn pme_support(dev: &BusDevice, advertised: u8) -> u8 {
 /// PME may not count on D3 for the sleep.
 pub(crate) fn breaks_root_port_pme(dev: &BusDevice) -> bool {
     dev.id.vendor == AMD && matches!(dev.id.device, 0x162e | 0x162f | 0x1668 | 0x1669)
+}
+
+/// `PCI_DEVICE_ID_INTEL_CACTUS_RIDGE_4C`.
+const CACTUS_RIDGE_4C: u16 = 0x1547;
+
+/// `quirk_apple_poweroff_thunderbolt`, at the end of the noirq phase: a Mac does
+/// not cut the power of its Cactus Ridge controller in S3 by itself. Only the
+/// firmware can turn it on again, so this is not for suspend-to-idle.
+pub(crate) fn suspend_late(cap: &Cap<BusDeviceCap, Write>, dev: &BusDevice) {
+    const ACPI_STATE_S1: u8 = 1;
+    if (dev.id.vendor, dev.id.device) != (INTEL, CACTUS_RIDGE_4C)
+        || acpi_target_system_state() <= ACPI_STATE_S1
+        || !Machine::read().is_apple()
+        || !narf_bus::pci_state::is_switch_upstream_port(dev)
+    {
+        return;
+    }
+    let platform = AcpiPciPlatform::new(cap, *dev);
+    if let Some(bridge) = platform.as_ref().and_then(|p| p.companion()) {
+        cut_thunderbolt_power(&Firmware, bridge.path(), |ms| {
+            let deadline = narf_time::Deadline::after_ms(ms);
+            let _ = narf_scheduler::responsive_spin_until(|| false, deadline);
+        });
+    }
+}
+
+/// The methods are there only on the machines that need them, and only below the
+/// controller of the machine, not of a device outside.
+fn cut_thunderbolt_power(firmware: &dyn AcpiFirmware, bridge: &str, wait: impl FnOnce(u64)) {
+    let method = |name: &str| format!("{bridge}.DSB0.NHI0.{name}");
+    let (sxio, sxfp, sxlv) = (method("SXIO"), method("SXFP"), method("SXLV"));
+    if ![&sxio, &sxfp, &sxlv].iter().all(|m| firmware.exists(m)) {
+        return;
+    }
+    let run = |method: &str, argument| {
+        let _ = firmware.execute(method, &[Value::Integer(argument)]);
+    };
+    run(&sxio, 1);
+    run(&sxfp, 0);
+    wait(300);
+    run(&sxlv, 0);
+    run(&sxio, 0);
+    run(&sxlv, 0);
 }
 
 #[cfg(feature = "kernel-test")]
@@ -271,4 +328,44 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/pci_pm", sleep_fixups_by_machine);
+
+    /// `quirk_apple_poweroff_thunderbolt`: the calls and their order, and none on a
+    /// controller without the methods.
+    fn thunderbolt_power_of_a_mac() -> TestResult {
+        use crate::acpi_device_pm::tests::{exec, Model, Obj};
+        const SXIO: &str = "\\_SB.PCI0.P0P2.DSB0.NHI0.SXIO";
+        const SXFP: &str = "\\_SB.PCI0.P0P2.DSB0.NHI0.SXFP";
+        const SXLV: &str = "\\_SB.PCI0.P0P2.DSB0.NHI0.SXLV";
+        let bridge = "\\_SB.PCI0.P0P2";
+        let mut waited = 0;
+        let some = Model::new(&[(SXIO, Obj::Method), (SXFP, Obj::Method)], &[]);
+        cut_thunderbolt_power(&*some, bridge, |ms| waited += ms);
+        kt_assert_eq!(some.taken().is_empty() && waited == 0, true);
+        let all = Model::new(
+            &[
+                (SXIO, Obj::Method),
+                (SXFP, Obj::Method),
+                (SXLV, Obj::Method),
+            ],
+            &[],
+        );
+        cut_thunderbolt_power(&*all, bridge, |ms| waited += ms);
+        kt_assert_eq!(waited, 300);
+        let calls = [
+            exec(SXIO, &[1]),
+            exec(SXFP, &[0]),
+            exec(SXLV, &[0]),
+            exec(SXIO, &[0]),
+            exec(SXLV, &[0]),
+        ];
+        kt_assert_eq!(all.taken() == calls, true);
+        let machine = |vendor: &str| Machine {
+            system_vendor: String::from(vendor),
+            ..Machine::default()
+        };
+        kt_assert_eq!(machine("Apple Inc.").is_apple(), true);
+        kt_assert_eq!(machine("Apple").is_apple(), false);
+        TestResult::Pass
+    }
+    kernel_test_in!("power/pci_pm", thunderbolt_power_of_a_mac);
 }

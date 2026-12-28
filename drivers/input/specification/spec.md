@@ -143,8 +143,22 @@ wakeup device, `enabled` in its `power/wakeup` file, with the pin as its wake IR
 (`bus/` §3.16). Suspend sends SET_POWER(SLEEP) and leaves the pin alone. The PM
 core arms it in the noirq phase, if the device may wake the system then, and
 disarms it before the resume. An input report on a started non-RMI device, or an
-RMI ATTN report, is a wakeup event of the client. There is no regulator/GPIO
-power-down step for i2c-hid yet (Linux powers down when `!device_may_wakeup`).
+RMI ATTN report, is a wakeup event of the client.
+
+Power of an I2C-HID device (`i2c_hid_acpi`, Linux v7.4
+`drivers/hid/i2c-hid/i2c-hid-acpi.c` in the ACPI PM domain): the probe powers the
+ACPI device on, reads the descriptor address by `_DSM`, and runs `_PS0`
+(`acpi_device_fix_up_power`). After SET_POWER(SLEEP) the late suspend puts the
+device into the deepest state that its wakeup setting allows. The normal resume
+phase powers it on again, before SET_POWER(ON). A restore from hibernation runs
+the `_DSM` once more first. An unbound device is powered off. The shutdown hook
+sends SET_POWER(SLEEP), 500 ms at most for a device, and then puts it into
+D3cold. On the HP boards 8D9F, 8DA0 and 8DA1 an `ELAN2514` gets its interrupt
+route back by `\_SB.SGRA` after each power-on (`i2c_hid_acpi_restore_irq_route`).
+SET_POWER(ON) of a resume is sent a second time after 400 us if the device did not
+acknowledge it. A device without its adapter is offered again when one more
+adapter registered. A touchscreen that follows a panel (`drm_panel_follower`)
+is not handled: nothing here has panel followers.
 
 Device matching (issue #2813) keys on the HID descriptor VID:PID and the
 report descriptor, never on an ACPI `_HID` prefix. `i2c_hid_quirks::quirks_for`
@@ -155,9 +169,9 @@ applies `NO_IRQ_AFTER_RESET` (100 ms sleep instead of the reset-IRQ wait),
 `DELAY_WAKEUP_AFTER_RESUME` (1500 ms before the resume wakeup) on the PM
 path. `NO_WAKEUP_AFTER_RESET` needs no separate consumer: `reset()` powers
 on before RESET and the same-state short-circuit in `set_power` means no
-second wakeup is ever sent. `RESET_ON_RESUME`, `NO_SLEEP_ON_SUSPEND` and
-`RE_POWER_ON` rows are present in the table but their behaviour lives on
-the suspend/resume/probe paths (issues #2815/#2816).
+second wakeup is ever sent. `RESET_ON_RESUME` and `NO_SLEEP_ON_SUSPEND` act in
+the resume and the suspend (`i2c_hid_pm`), `RE_POWER_ON` at the end of the probe
+(`power_on_after_probe`).
 `i2c_hid_quirks::is_acpi_blacklisted` is Linux `i2c_hid_acpi_blacklist[]`
 (`CHPN0001`, `IDEA5002`); `bind_one` refuses those `_HID`s before any bus
 work. Goodix touchscreen `_HID`s (`GDIX1001`, `GDIX1002`, `GDIX1003`,

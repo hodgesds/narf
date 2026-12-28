@@ -849,6 +849,10 @@ pub fn probe_all(
             }
         }
     }
+    if bound > 0 {
+        // driver_bound: a device that waits may find its provider now.
+        crate::dt_match::probe_deferred();
+    }
     Ok(bound)
 }
 

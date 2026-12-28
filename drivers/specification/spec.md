@@ -531,8 +531,17 @@ registration, and the register cache across suspend.
   (`acpi_subsys_suspend_late`). A PCI function goes through
   `pci_pm::register_pci_driver_pm`. An Intel LPSS controller also keeps its
   private registers and is in reset meanwhile. A transfer in the sleep fails with
-  `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log. LINUX-GAP:
-  they have no runtime power management.
+  `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log.
+- They have runtime power management (`narf_power::runtime_pm`), with an
+  autosuspend delay of 1000 ms. A transfer holds a usage reference, which it takes
+  before the bus. An idle controller stops, and its ACPI device goes into the
+  deepest state (`acpi_subsys_runtime_suspend`); a PCI function goes into D3hot.
+  `power/` of the platform device has the files of it. In a sleep, a
+  runtime-suspended controller stays as it is if `acpi_dev_needs_resume` allows
+  that. It runs again in the early resume like the others. The controllers of Bay
+  Trail and Cherry Trail (`80860F41`, `808622C1`) are resumed before the sleep, and
+  so is a PCI function with an ACPI companion. One that the power unit shares
+  (`_SEM`) is never stopped.
 - The PSP uses the bus of an `AMDI0019` too (`amdpsp`,
   `i2c-designware-amdpsp.c`). A transfer gets it from the PSP and keeps it for
   100 ms. While the PSP uses it, the CPU asks again every 25 ms, for up to 10 s.
@@ -542,7 +551,9 @@ registration, and the register cache across suspend.
   controller; another one is not driven. The messages go through
   `narf_drivers_psp::platform_access`, by mailbox on Renoir and Cezanne (root
   complex 1022:1630) and by doorbell on later ones. Without a PSP that takes
-  them, the bus is not shared.
+  them, the controller gets no driver yet (`-EPROBE_DEFER`). It is offered again
+  each time that a PCI walk bound a device
+  (`narf_bus::register_deferred_probe`).
 - Each adapter is published as `/sys/devices/<parent>/i2c-<N>` (`name`,
   0200 `new_device` / `delete_device`, `uevent`, `subsystem`), the link
   `/sys/bus/i2c/devices/i2c-<N>`, the class device

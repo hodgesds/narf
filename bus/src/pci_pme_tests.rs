@@ -45,6 +45,9 @@ fn native_pme_words_preserve_power_and_current_endpoint_authority() -> TestResul
     if pme::arm(&write, &endpoint, WakeState::D3Hot) != Ok(()) || cfg.read32(0x84) != 0xa55a_dd03 {
         return TestResult::Fail("PME arm changed power/data fields or omitted W1C status");
     }
+    if !pme::armed_by_driver(&endpoint) {
+        return TestResult::Fail("the PCI core takes the PME of a driver");
+    }
     // This fixture is RAM, not a W1C hardware emulator. The literal one
     // written to bit15 above proves the native acknowledgement intent.
     if pme::arm(&write, &endpoint, WakeState::D0) != Err(PmeError::AlreadyEnabled)
@@ -54,6 +57,9 @@ fn native_pme_words_preserve_power_and_current_endpoint_authority() -> TestResul
     }
     if pme::disarm(&write, &endpoint) != Ok(true) || cfg.read32(0x84) != 0xa55a_dc03 {
         return TestResult::Fail("PME terminal cleanup lost status or unrelated PMCSR fields");
+    }
+    if pme::armed_by_driver(&endpoint) {
+        return TestResult::Fail("the driver kept a PME that it gave back");
     }
     write.revoke();
     cfg.write32(0x84, 0xa55a_5c03);

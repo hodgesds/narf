@@ -18,6 +18,8 @@
 //!   idle-mask scratch register: `SMU idlemask : 0x<mask>`.
 //! - `stb_read` (0644), with `amd_pmc.enable_stb`: the smart trace buffer
 //!   (`amd_pmc_stb.rs`).
+//! - `stb_read_previous_boot` (0644), on a machine whose MP2 keeps that buffer
+//!   over a reset (`amd_pmc_mp2.rs`).
 //!
 //! Every read is a live mailbox, metrics-table or FCH register read;
 //! nothing is cached but the mappings. `smu_fw_info` and `amd_pmc_idlemask`
@@ -317,8 +319,8 @@ fn show_idlemask() -> FsFuture<'static, String> {
 
 /// `amd_pmc_dbgfs_register`, once the PMC bound; `idlemask` when its CPU
 /// has an idle-mask scratch register, `stb_read` when `stb` says where that log
-/// is.
-pub(super) fn register(idlemask: bool, stb: Option<Source>) {
+/// is, `stb_read_previous_boot` when `mp2` has the one of the boot before.
+pub(super) fn register(idlemask: bool, stb: Option<Source>, mp2: bool) {
     let root = DebugDir::root();
     root.remove("amd_pmc");
     let Ok(dir) = root.create_dir("amd_pmc") else {
@@ -335,12 +337,19 @@ pub(super) fn register(idlemask: bool, stb: Option<Source>) {
             DebugFile::show_async(0o644, show_idlemask),
         );
     }
-    let stb_read = match stb {
-        Some(Source::Fifo) => DebugFile::capture(0o644, || Box::pin(stb::read_fifo(&PMC))),
-        Some(Source::Dram) => {
+    let stb_read = stb.map(|source| match source {
+        Source::Fifo => DebugFile::capture(0o644, || Box::pin(stb::read_fifo(&PMC))),
+        Source::Dram => {
             DebugFile::capture(0o644, || Box::pin(stb::read_dram(&PMC, stb::dump_whole())))
         }
-        None => return,
-    };
-    let _ = dir.create_file("stb_read", stb_read);
+    });
+    if let Some(file) = stb_read {
+        let _ = dir.create_file("stb_read", file);
+    }
+    if mp2 {
+        let _ = dir.create_file(
+            "stb_read_previous_boot",
+            DebugFile::capture(0o644, super::mp2::read),
+        );
+    }
 }

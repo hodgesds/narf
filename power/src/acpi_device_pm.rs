@@ -1185,6 +1185,16 @@ impl AcpiPm {
         result
     }
 
+    /// `acpi_device_fix_up_power`: a device without `_PSC` and power resources counts
+    /// as being in D0. Run its `_PS0`, for a firmware that left it off.
+    pub fn acpi_device_fix_up_power(&self, dev: &AcpiDevice) -> i32 {
+        let s = dev.state.lock().clone();
+        if s.power_resources || s.explicit_get || s.state != ACPI_STATE_D0 {
+            return 0;
+        }
+        self.acpi_dev_pm_explicit_set(dev, ACPI_STATE_D0)
+    }
+
     /// `acpi_device_init_power`.
     fn acpi_device_init_power(&self, dev: &AcpiDevice) -> i32 {
         let mut state = match self.acpi_device_get_power(dev) {

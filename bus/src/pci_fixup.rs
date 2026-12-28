@@ -32,10 +32,8 @@
 //! hidden SMBus of ICH6 laptops. `quirk_reroute_to_boot_interrupts_intel` sets
 //! a field of `struct pci_dev` that a sleep does not change.
 //! `pci_amd_enable_64bit_bar` runs only with `pci=big_root_window`, which NARF
-//! does not have.
-//!
-//! LINUX-GAP: `quirk_apple_poweroff_thunderbolt` (suspend_late) cuts the power
-//! of the Cactus Ridge controller of a Mac by AML, for S3 only.
+//! does not have. `quirk_apple_poweroff_thunderbolt` runs methods of the firmware
+//! and is in `narf_power`'s `pci_fixup`.
 
 extern crate alloc;
 

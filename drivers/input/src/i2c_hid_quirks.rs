@@ -63,10 +63,9 @@
 //! - `NO_SLEEP_ON_SUSPEND` — wired in [`crate::i2c_hid_pm`]'s
 //!   suspend path (issue #2816): suspend skips
 //!   `SET_POWER(SLEEP)` for it.
-//! - `RE_POWER_ON` — table row present so the lookup is
-//!   complete, but its behaviour lives on the probe path; it is
-//!   not consumed yet and must not be silently dropped from the
-//!   table when that lane lands.
+//! - `RE_POWER_ON` — wired in
+//!   [`crate::i2c_hid::I2cHidDriver::power_on_after_probe`]: one more
+//!   `SET_POWER(ON)` once the device is set up.
 
 /// `HID_ANY_ID` (`include/linux/hid.h`): wildcard product ID —
 /// the quirk applies to every product of the vendor.

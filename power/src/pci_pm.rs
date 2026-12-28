@@ -1043,6 +1043,28 @@ impl PciDevPm {
         }
     }
 
+    /// The port says that the function may have sent a PME. If its status agrees,
+    /// that is a wakeup event and a resume request. As the interrupt of the port
+    /// works, nobody has to poll the function any more.
+    pub(crate) fn pme_signalled(&self) -> bool {
+        if narf_bus::pci::pme::armed_by_driver(&self.device) {
+            // The driver looks for the status by itself.
+            return self.io.read_pmcsr() & PCI_PM_CTRL_PME_STATUS != 0;
+        }
+        if !self.pci_check_pme_status() {
+            return false;
+        }
+        self.stop_pme_poll();
+        narf_bus::wakeup::pm_wakeup_event(&self.device, 100);
+        self.pm_request_resume();
+        true
+    }
+
+    /// `dev->pme_poll = false`.
+    pub(crate) fn stop_pme_poll(&self) {
+        self.pme_poll.store(false, Ordering::Release);
+    }
+
     /// `pci_pme_restore`: PME_En as `wakeup_prepared` says; PME_Status
     /// acknowledged only when wakeup is not prepared.
     pub fn pci_pme_restore(&self) {
@@ -1409,6 +1431,21 @@ impl PciDevPm {
         devs
     }
 
+    /// The PM state of every function of a segment, the newest one first.
+    pub(crate) fn in_segment(segment: u16) -> Vec<Arc<PciDevPm>> {
+        let mut devs: Vec<Arc<PciDevPm>> = PCI_DEVS
+            .lock()
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .collect();
+        devs.retain(|d| match d.device.kind {
+            narf_bus::BusKind::Pcie { addr, .. } => addr.segment == segment && !d.disconnected(),
+            _ => false,
+        });
+        devs
+    }
+
     /// Ask the port again whether it may enter D3 at all. The firmware half
     /// can be unknown until the platform is there.
     pub(crate) fn refresh_d3_possible(&self) {
@@ -1579,6 +1616,7 @@ impl PciDevPm {
             self.pci_pm_set_unknown_state();
             self.quiesce_ehci();
         }
+        crate::pci_fixup::suspend_late(&self.cap, &self.device);
     }
 
     /// `pci_pm_poweroff_noirq` after the driver's `.poweroff_noirq`.
@@ -1586,6 +1624,7 @@ impl PciDevPm {
         if !self.pci_pm_suspend_noirq_common() {
             self.quiesce_ehci();
         }
+        crate::pci_fixup::suspend_late(&self.cap, &self.device);
     }
 
     /// Some firmware takes a set Command register of an EHCI controller for a
@@ -1818,8 +1857,8 @@ type PmResult = Result<(), DevicePmError>;
 /// Linux `pci_dev_pm_ops`. The PM core runs every device's normal callback,
 /// then every device's late one, then every device's noirq one
 /// ([`crate::device_pm`]); resume runs noirq, early, normal. `pci_dev_pm_ops`
-/// has no `freeze_late`, `thaw_early` or `restore_early`, so those phases
-/// call nothing, the driver's included.
+/// has no `freeze_late`, `thaw_early` or `restore_early`, so in those phases the
+/// core calls the driver itself (`device_suspend_late`, `device_resume_early`).
 impl DevicePmOps for PciSystemPm {
     fn handles_pci_power(&self) -> bool {
         true
@@ -1891,7 +1930,7 @@ impl DevicePmOps for PciSystemPm {
     }
     /// No `pci_pm_freeze_late`.
     fn freeze_late(&self) -> PmResult {
-        Ok(())
+        self.driver.freeze_late()
     }
     /// `pci_pm_freeze_noirq`: the state saved unless the driver did; no
     /// D-state change.
@@ -1907,7 +1946,7 @@ impl DevicePmOps for PciSystemPm {
     }
     /// No `pci_pm_thaw_early`.
     fn thaw_early(&self) -> PmResult {
-        Ok(())
+        self.driver.thaw_early()
     }
     /// `pci_pm_thaw`.
     fn thaw(&self) -> PmResult {
@@ -1939,7 +1978,7 @@ impl DevicePmOps for PciSystemPm {
     }
     /// No `pci_pm_restore_early`.
     fn restore_early(&self) -> PmResult {
-        Ok(())
+        self.driver.restore_early()
     }
     /// `pci_pm_restore`.
     fn restore(&self) -> PmResult {

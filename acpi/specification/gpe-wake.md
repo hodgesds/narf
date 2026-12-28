@@ -148,7 +148,7 @@ PME wiring or physical wake behavior.
 
 External GPE devices, PowerResource packages, MMIO GAS and aarch64 wake
 delivery require their own source-backed owners. Native PCIe Root Port PME
-service is a separate path requiring explicit bridge authority and IRQ setup.
+service is a separate path (`narf_bus::pcie_pme`).
 
 `any_gpe_status_set(skip)` is `acpi_any_gpe_status_set`: whether a GPE other
 than `skip` is latched and on. `events::any_fixed_event_status_set()` is

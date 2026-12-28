@@ -54,16 +54,19 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_aml::resource::ResourceItem;
 use narf_lib::mutex::Mutex as AsyncMutex;
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_memory::PhysAddr;
+use narf_power::runtime_pm::{RuntimePmDevice, SchedulerEnv};
 
-use crate::amdpsp::Arbitration;
+use crate::amdpsp::{Arbitration, NotShared};
 use crate::dw::{DwRegs, MmioDwRegs};
-use crate::dw_pm::{AdapterSleep, DwPm, DwSleep};
+use crate::dw_pm::{self, AdapterSleep, DwPm, DwSleep, Power};
 use crate::{I2cBus, I2cError, I2cOp};
 
 // ── ACPI HIDs we recognise ─────────────────────────────────────────
@@ -196,6 +199,8 @@ pub struct AmdFchI2c<R = MmioDwRegs> {
     enabled: AtomicBool,
     /// Whether the system sleeps, which ends every transfer.
     sleep: AdapterSleep,
+    /// The runtime power management, once the probe has set it up.
+    runtime: OnceLock<Arc<RuntimePmDevice>>,
     /// Cached last target address so we skip the IC_TAR write when
     /// back-to-back transfers go to the same device — the DW core
     /// requires the controller to be disabled to update IC_TAR, so
@@ -263,6 +268,7 @@ impl<R: DwRegs> AmdFchI2c<R> {
             arbitration: None,
             enabled: AtomicBool::new(false),
             sleep: AdapterSleep::new(),
+            runtime: OnceLock::new(),
             last_target: AtomicU8::new(0xff), // 0xff = sentinel "no cached target"
             bus_speed_hz: None,
             parent: None,
@@ -298,18 +304,6 @@ impl<R: DwRegs> AmdFchI2c<R> {
         let arbitration = make(&self.bus);
         self.arbitration = Some(arbitration.clone());
         arbitration
-    }
-
-    /// `i2c_dw_acquire_lock`, `f` and `i2c_dw_release_lock`, by the holder of the
-    /// bus where no other task runs. Its waits have a limit.
-    fn with_psp<T>(&self, f: impl FnOnce() -> T) -> T {
-        let Some(arbitration) = &self.arbitration else {
-            return f();
-        };
-        narf_scheduler::block_on_spin(arbitration.take());
-        let result = f();
-        narf_scheduler::block_on_spin(arbitration.release());
-        result
     }
 
     #[inline]
@@ -464,15 +458,19 @@ impl<R: DwRegs> DwSleep for AmdFchI2c<R> {
     fn sleep(&self) -> &AdapterSleep {
         &self.sleep
     }
+    fn runtime(&self) -> &OnceLock<Arc<RuntimePmDevice>> {
+        &self.runtime
+    }
+    fn arbitration(&self) -> Option<&Arbitration> {
+        self.arbitration.as_deref()
+    }
     fn stop(&self) {
-        self.with_psp(|| crate::dw_pm::disable(&self.regs));
+        dw_pm::disable(&self.regs);
     }
     fn start(&self) -> Result<(), I2cError> {
         self.last_target.store(0xff, Ordering::Release);
-        self.with_psp(|| {
-            self.probe_component_type()?;
-            self.enable()
-        })
+        dw_pm::wait_powered(|| self.probe_component_type())?;
+        self.enable()
     }
 }
 
@@ -482,6 +480,8 @@ impl<R: DwRegs> I2cBus for AmdFchI2c<R> {
         if !self.enabled.load(Ordering::Acquire) {
             return Err(I2cError::BadHardware);
         }
+        self.sleep.check(&self.name)?;
+        let _active = dw_pm::active(self).await?;
         // Take the bus async-mutex. The guard lives across the
         // .await calls below (FIFO-drain wait_until, STOP wait);
         // narf_lib::mutex::Mutex is the right primitive because
@@ -760,7 +760,14 @@ pub fn probe_all() -> usize {
             }
         }
     }
-    if total_found > 0 && count == 0 {
+    let waiting = DEFERRED.0.lock().clone();
+    for path in &waiting {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  amd-fch-i2c: {path} waits for the PSP that shares its bus"
+        );
+    }
+    if total_found > 0 && count == 0 && waiting.is_empty() {
         let _ = writeln!(
             narf_console::Writer,
             "  amd-fch-i2c: {} AMDI device(s) found in DSDT but none brought up — \
@@ -769,6 +776,35 @@ pub fn probe_all() -> usize {
         );
     }
     count
+}
+
+/// The controllers whose probe waits for another device (`-EPROBE_DEFER`), by
+/// their ACPI path.
+struct Deferred(IrqSafeSpinLock<Vec<String>>);
+
+static DEFERRED: Deferred = Deferred(IrqSafeSpinLock::new(Vec::new()));
+
+impl Deferred {
+    fn add(&self, path: &str) {
+        self.0.lock().push(path.to_string());
+    }
+
+    /// `deferred_probe_work_func`: offer each one again. A probe that still has to
+    /// wait adds its controller again. Returns how many bound.
+    fn retry(&self, probe: impl Fn(&str) -> bool) -> usize {
+        let waiting = core::mem::take(&mut *self.0.lock());
+        waiting.iter().filter(|path| probe(path)).count()
+    }
+}
+
+/// Probe the controllers that wait again: another device got its driver
+/// (`driver_deferred_probe_trigger`).
+pub(crate) fn probe_deferred() -> usize {
+    let bound = DEFERRED.retry(|path| probe_one(PSP_SHARED_HID, path).is_some());
+    if bound > 0 {
+        narf_aml::oregion::set_gsb_dispatcher(crate::gsb::dispatch);
+    }
+    bound
 }
 
 fn probe_one(hid: &str, path: &str) -> Option<()> {
@@ -806,6 +842,27 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         );
         return None;
     }
+    // i2c_dw_probe_lock_support, before anything that a second probe would do
+    // again.
+    let bus = Arc::new(AsyncMutex::new(()));
+    let arbitration = if hid == PSP_SHARED_HID {
+        match crate::amdpsp::probe(path, &bus) {
+            Ok(arbitration) => Some(arbitration),
+            Err(NotShared::NoPsp) => {
+                DEFERRED.add(path);
+                return None;
+            }
+            Err(NotShared::Taken) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  amd-fch-i2c: {path}: the PSP shares another bus already"
+                );
+                return None;
+            }
+        }
+    } else {
+        None
+    };
     // SAFETY: this serial platform probe owns the controller's CRS window;
     // the mapping covers every driver register and remains cache-owned.
     let mapping = match unsafe {
@@ -825,6 +882,10 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         }
     };
 
+    // The ACPI PM domain powers the device on before the probe.
+    let power = Power::acpi(path);
+    power.up();
+
     // Try to allocate + route an IRQ vector. Failure is non-fatal —
     // the driver falls back to polling.
     let irq_vec = res.gsi.and_then(|gsi| try_route_irq(gsi, res.irq_flags));
@@ -843,22 +904,12 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     driver.set_bus_speed_hz(crate::dw_speed::bus_speed_hz(path));
     let bus_speed = driver.bus_speed_hz();
 
-    if hid == PSP_SHARED_HID {
-        match crate::amdpsp::probe(path, &driver.bus) {
-            Ok(arbitration) => driver.arbitration = arbitration,
-            Err(error) => {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  amd-fch-i2c: {path} failed to probe lock support ({error:?})"
-                );
-                return None;
-            }
-        }
-    }
-    let up = driver.with_psp(|| {
+    driver.bus = bus;
+    driver.arbitration = arbitration;
+    let up = narf_scheduler::block_on_spin(dw_pm::with_lock(&driver, || {
         driver.probe_component_type().map_err(|e| ("probe", e))?;
         driver.enable().map_err(|e| ("enable", e))
-    });
+    }));
     if let Err((step, e)) = up {
         let _ = writeln!(
             narf_console::Writer,
@@ -875,12 +926,18 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     // platform device.
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
     let driver = Arc::new(driver);
+    let rpm = dw_pm::enable_runtime(path, &driver, &power, Arc::new(SchedulerEnv));
+    dw_pm::publish_runtime(driver.parent.as_deref(), &rpm);
     let registered = crate::registry::register_unique(driver.clone());
-    let pm = DwPm {
+    let pm = Arc::new(DwPm {
         controller: driver,
-        acpi: Some(path.to_string()),
-    };
-    narf_power::device_pm::register_device_pm_ops(path, Arc::new(pm));
+        power,
+        smart_suspend: true,
+        direct_complete: false,
+    });
+    narf_power::device_pm::register_device_pm_ops(path, pm.clone());
+    pm.register_async(path);
+    let _ = rpm.put();
     let _ = writeln!(
         narf_console::Writer,
         "  amd-fch-i2c: {} mmio={:#x}+{:#x} irq=GSI{}->v{} bus-speed={}",
@@ -945,4 +1002,32 @@ fn noop_irq() {}
 #[doc(hidden)]
 pub fn recognised_hids() -> &'static [&'static str] {
     AMD_FCH_HIDS
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// A controller whose probe has to wait is offered again until it binds.
+    fn smoke_deferred_controller_is_probed_again() -> TestResult {
+        let deferred = Deferred(IrqSafeSpinLock::new(Vec::new()));
+        deferred.add("I2CA");
+        deferred.add("I2CB");
+        let first = deferred.retry(|path| {
+            let binds = path == "I2CA";
+            if !binds {
+                deferred.add(path);
+            }
+            binds
+        });
+        if first != 1 || *deferred.0.lock() != ["I2CB"] {
+            return TestResult::Fail("a controller that still waits was forgotten");
+        }
+        if deferred.retry(|_| true) != 1 || deferred.retry(|_| true) != 0 {
+            return TestResult::Fail("a controller that bound was offered again");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-i2c", smoke_deferred_controller_is_probed_again);
 }

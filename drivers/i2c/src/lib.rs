@@ -225,6 +225,7 @@ pub trait I2cBus: Send + Sync + core::fmt::Debug {
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     narf_init::register(Stage::Device, "amd-fch-i2c", || {
+        narf_bus::register_deferred_probe("amd-fch-i2c", amd_fch::probe_deferred);
         let n = amd_fch::probe_all();
         if n == 0 {
             // No AMD FCH I2C controllers in the namespace — quiet

@@ -430,6 +430,15 @@ impl RuntimePmDevice {
     /// running transition, carries out a pending resume request first, then
     /// increments the disable depth and cancels pending requests.
     pub async fn disable(self: &Arc<Self>) {
+        self.settle(1).await;
+    }
+    /// `pm_runtime_barrier`: carries out a pending resume request, cancels every
+    /// other one, and waits for a running transition. A caller that holds a usage
+    /// reference knows after it that no suspend runs or will start.
+    pub async fn barrier(self: &Arc<Self>) {
+        self.settle(0).await;
+    }
+    async fn settle(self: &Arc<Self>, disable: u32) {
         loop {
             let resume = {
                 let i = self.inner.lock();
@@ -451,7 +460,7 @@ impl RuntimePmDevice {
                 continue;
             }
             Self::account(&mut i, now);
-            i.disable_depth += 1;
+            i.disable_depth += disable;
             i.request_pending = false;
             i.request = Request::None;
             i.timer_expires = 0;

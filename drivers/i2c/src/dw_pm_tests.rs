@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The DesignWare controllers in a sleep of the system, over the register model.
+//! The DesignWare controllers at run time and in a sleep of the system, over the
+//! register model. None has an ACPI device.
 
 use super::*;
 use crate::amd_fch::AmdFchI2c;
@@ -12,6 +13,7 @@ use crate::{I2cBus, I2cOp};
 use alloc::string::ToString;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::PhysAddr;
+use narf_power::runtime_pm::ManualEnv;
 
 const ADDR: u8 = 0x2c;
 const IC_TAR: u64 = 0x04;
@@ -40,10 +42,16 @@ fn fch_pm(model: &DwModel) -> Result<DwPm<AmdFchI2c<DwModel>>, I2cError> {
     let name = "smoke-dw-pm-fch".to_string();
     let controller = AmdFchI2c::with_regs(name, PhysAddr::new(0), 1024, None, model.clone());
     controller.enable()?;
-    Ok(DwPm {
+    Ok(pm(controller))
+}
+
+fn pm<C: DwSleep>(controller: C) -> DwPm<C> {
+    DwPm {
         controller: Arc::new(controller),
-        acpi: None,
-    })
+        power: Power::default(),
+        smart_suspend: true,
+        direct_complete: false,
+    }
 }
 
 /// `i2c_dw_suspend` and `i2c_dw_resume`: the controller is off in the sleep and
@@ -122,10 +130,7 @@ fn smoke_lpss_sleep_keeps_the_private_registers() -> TestResult {
     }
     // SAFETY: a register of the model.
     unsafe { model.write32(LPSS_IDLE_LTR, 0x1234) };
-    let pm = DwPm {
-        controller: Arc::new(controller),
-        acpi: None,
-    };
+    let pm = pm(controller);
     if pm.suspend_late().is_err() {
         return TestResult::Fail("an idle controller did not suspend");
     }
@@ -146,3 +151,126 @@ fn smoke_lpss_sleep_keeps_the_private_registers() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers-i2c", smoke_lpss_sleep_keeps_the_private_registers);
+
+/// A controller with runtime power management on a clock of its own, idle now.
+fn runtime_pm() -> Result<(DwModel, DwPm<AmdFchI2c<DwModel>>, Arc<ManualEnv>), &'static str> {
+    let model = model();
+    let pm = fch_pm(&model).map_err(|_| "enable failed against the DW model")?;
+    let env = ManualEnv::new();
+    let rpm = enable_runtime("smoke-dw-pm", &pm.controller, &pm.power, env.clone());
+    rpm.mark_last_busy();
+    let _ = rpm.put();
+    block_on_spin(env.run_pending());
+    Ok((model, pm, env))
+}
+
+fn verdict(result: Result<(), &'static str>) -> TestResult {
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+
+/// `i2c_dw_runtime_suspend` and `i2c_dw_runtime_resume`: the controller stops one
+/// second after the last transfer, and the next one starts it again.
+fn smoke_dw_runtime_suspends_after_a_second() -> TestResult {
+    verdict((|| {
+        let (model, pm, env) = runtime_pm()?;
+        let bus = &*pm.controller;
+        let running = || model.stored_reg(IC_ENABLE) & 1 != 0;
+        let later = |ms| {
+            env.advance_ms(ms);
+            block_on_spin(env.run_pending());
+        };
+        later(600);
+        store(bus, 1).map_err(|_| "a transfer failed")?;
+        later(600);
+        if !running() {
+            return Err("the controller stopped before its time");
+        }
+        later(400);
+        if running() {
+            return Err("an idle controller goes on");
+        }
+        lose(&model, IC_FS_SCL_HCNT);
+        lose(&model, IC_TAR);
+        store(bus, 2).map_err(|_| "a transfer did not start the controller")?;
+        if !running() || model.target_reg(ADDR, 0x10) != 2 {
+            return Err("a transfer to a stopped controller was lost");
+        }
+        if model.stored_reg(IC_FS_SCL_HCNT) == 0 {
+            return Err("the bus speed was not programmed again");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("drivers-i2c", smoke_dw_runtime_suspends_after_a_second);
+
+/// A runtime-suspended controller without anything to say to its ACPI device runs
+/// for the sleep, stops with the others, and works afterwards. No runtime suspend
+/// comes in between.
+fn smoke_dw_runtime_and_sleep_go_together() -> TestResult {
+    verdict((|| {
+        let (model, pm, env) = runtime_pm()?;
+        let bus = &*pm.controller;
+        let rpm = pm.runtime().ok_or("no runtime PM")?.clone();
+        env.advance_ms(1000);
+        block_on_spin(env.run_pending());
+        if !pm.runtime_suspended() {
+            return Err("an idle controller did not stop");
+        }
+        block_on_spin(pm.prepare_suspend()).map_err(|_| "the first phase failed")?;
+        let direct = pm.prepare().map_err(|_| "prepare failed")?;
+        pm.suspend().map_err(|_| "suspend failed")?;
+        if direct || rpm.status() != RpmStatus::Active {
+            return Err("the controller has to run for the devices behind it");
+        }
+        env.advance_ms(5000);
+        block_on_spin(env.run_pending());
+        store(bus, 1).map_err(|_| "a device could not use the bus in its suspend")?;
+        pm.suspend_late().map_err(|_| "suspend_late failed")?;
+        if model.stored_reg(IC_ENABLE) != 0 || store(bus, 2) != Err(I2cError::Suspended) {
+            return Err("the controller still ran in the sleep");
+        }
+        pm.resume_early().map_err(|_| "resume_early failed")?;
+        store(bus, 3).map_err(|_| "a transfer after the sleep failed")?;
+        pm.complete();
+        block_on_spin(pm.resume_from_suspend()).map_err(|_| "the last phase failed")?;
+        if rpm.state().usage_count != 0 || rpm.state().disable_depth != 0 {
+            return Err("the sleep left runtime PM blocked");
+        }
+        env.advance_ms(1000);
+        block_on_spin(env.run_pending());
+        if !pm.runtime_suspended() {
+            return Err("no runtime suspend after the sleep");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("drivers-i2c", smoke_dw_runtime_and_sleep_go_together);
+
+/// `dev_pm_skip_suspend`: a controller that stays runtime-suspended is not touched
+/// in the late phase, takes no transfer, and runs again after the sleep.
+fn smoke_dw_runtime_suspended_controller_stays_so() -> TestResult {
+    verdict((|| {
+        let (model, pm, env) = runtime_pm()?;
+        let bus = &*pm.controller;
+        env.advance_ms(1000);
+        block_on_spin(env.run_pending());
+        lose(&model, IC_FS_SCL_HCNT);
+        let touched = || model.stored_reg(IC_FS_SCL_HCNT) != 0;
+        pm.suspend_late().map_err(|_| "suspend_late failed")?;
+        if store(bus, 1).is_ok() || touched() {
+            return Err("a transfer started the controller in the sleep");
+        }
+        pm.resume_early().map_err(|_| "resume_early failed")?;
+        if !touched() || pm.runtime_suspended() {
+            return Err("the controller does not run after the sleep");
+        }
+        store(bus, 2).map_err(|_| "a transfer after the sleep failed")
+    })())
+}
+kernel_test_in!(
+    "drivers-i2c",
+    smoke_dw_runtime_suspended_controller_stays_so
+);

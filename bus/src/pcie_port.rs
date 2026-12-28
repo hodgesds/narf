@@ -48,9 +48,12 @@
 //! of sitting dead until reboot. Widening the subtree walk past
 //! the named source function is the remainder.
 //!
-//! Not wired, deliberately: PME port service (no platform wake
-//! route yet, #1851), INTx fallback for ports without MSI
-//! (declined when a service needs the vector), and threaded deferral of
+//! PME: root ports and Root Complex Event Collectors, if the
+//! firmware left it to the system ([`crate::pcie_pme`]).
+//!
+//! Not wired, deliberately: INTx fallback for ports without MSI
+//! and with it `pcie_pme=nomsi` (declined when AER, hot-plug or
+//! DPC needs the vector; without PME otherwise), and threaded deferral of
 //! the hot-plug dispatch — `hotplug_isr` dispatches inline, as
 //! its existing contract specifies; Linux `pciehp` threads it.
 
@@ -68,6 +71,9 @@ use crate::registry::BusDeviceCap;
 pub const BRIDGE_CLASS: u8 = 0x06;
 /// Bridge subclass 04.
 pub const BRIDGE_SUBCLASS: u8 = 0x04;
+/// `PCI_CLASS_SYSTEM_RCEC`: Root Complex Event Collector.
+const COLLECTOR_CLASS: u8 = 0x08;
+const COLLECTOR_SUBCLASS: u8 = 0x07;
 
 /// Which port services a port gets. Pure decision, fixture-tested.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -78,15 +84,21 @@ pub struct PortServices {
     pub hotplug: bool,
     /// Downstream Port Containment trigger + interrupt (#1845).
     pub dpc: bool,
+    /// Native power management events.
+    pub pme: bool,
 }
 
 impl PortServices {
     pub fn any(self) -> bool {
+        self.pme || self.beside_pme()
+    }
+    /// A service that [`port_isr`] looks after.
+    const fn beside_pme(self) -> bool {
         self.aer || self.hotplug || self.dpc
     }
 }
 
-/// Linux `get_port_device_capability` distilled to the two
+/// Linux `get_port_device_capability` distilled to the
 /// services wired here: AER needs a root port (Root Error
 /// registers exist only there / on RC event collectors, and the
 /// census ports are root ports) with an AER extended capability;
@@ -108,7 +120,12 @@ pub fn plan_services(
     // (PCIe Base 6.0 section 7.9.14); Linux `dpc_probe` binds
     // the same port types.
     let dpc = matches!(port_type, port_type::ROOT_PORT | port_type::DOWNSTREAM) && dpc_cap_present;
-    PortServices { aer, hotplug, dpc }
+    PortServices {
+        aer,
+        hotplug,
+        dpc,
+        pme: crate::pcie_pme::has_service(port_type),
+    }
 }
 
 /// Narrow the hardware plan to what firmware granted through the
@@ -119,13 +136,19 @@ pub fn plan_services(
 /// - AER needs `native_aer` (the AER control bit);
 /// - hot-plug needs `native_pcie_hotplug` (the native hot-plug bit);
 /// - DPC needs `native_aer` too, on root and downstream ports alike,
-///   unless `pcie_ports=dpc-native` (reported here as the DPC bit).
+///   unless `pcie_ports=dpc-native` (reported here as the DPC bit);
+/// - PME needs `native_pme` (the PME bit).
 pub fn gate_services(planned: PortServices, control: u32) -> PortServices {
     use crate::pci_osc::control as osc;
     let aer = planned.aer && control & osc::AER != 0;
     let hotplug = planned.hotplug && control & osc::NATIVE_HOTPLUG != 0;
     let dpc = planned.dpc && control & (osc::AER | osc::DPC) != 0;
-    PortServices { aer, hotplug, dpc }
+    PortServices {
+        aer,
+        hotplug,
+        dpc,
+        pme: planned.pme && control & osc::PME != 0,
+    }
 }
 
 /// Slot Control bits this driver sets for a slot with no
@@ -372,19 +395,35 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     // LTR setup below keep running as before (Linux does those in the
     // PCI core, independent of the port services); it just gets no
     // vector.
-    let services = gate_services(planned, crate::pci_osc::native_control(device.addr));
+    let mut services = gate_services(planned, crate::pci_osc::native_control(device.addr));
     if services != planned {
         PORT_SERVICES_WITHHELD_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
+    if services.pme {
+        crate::pcie_pme::quiet(&device);
+    }
+
     // MSI first: a port with services but no MSI capability is
     // declined before any source is enabled (INTx fallback is
-    // remainder).
-    let wired = if services.any() {
-        let mut msi =
-            crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
+    // remainder). One that has PME alone keeps its link setup.
+    let msi = if services.any() {
+        match crate::msi::enable_msi(&cap, &device, 1) {
+            Ok(msi) => Some(msi),
+            Err(_) if services.beside_pme() => return Err(ProbeError::NotForThisDriver),
+            Err(_) => {
+                services.pme = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let wired = if let Some(mut msi) = msi {
         let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
-        narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+        if services.beside_pme() {
+            narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+        }
         // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
         // affinity, so the interrupt core places the vector.
         // SAFETY: probe owns this function's config space; handler is
@@ -459,6 +498,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
                 let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
                 let _ = narf_interrupts::vector::free(vector);
                 return Err(ProbeError::BadDevice);
+            }
+            if services.pme {
+                crate::pcie_pme::probe(&cap, &device, vector);
             }
             Some(vector)
         }
@@ -625,9 +667,9 @@ fn same_card(card: &BusDevice, serial: Option<u64>) -> bool {
         && serial_number(card) == serial
 }
 
-/// `aer_disable_rootport` and `dpc_disable`, and `pciehp_suspend`:
-/// `pcie_port_device_suspend` for the port at `addr`. Nothing for a port
-/// without a service here.
+/// `aer_disable_rootport`, `dpc_disable`, `pcie_pme_suspend` and
+/// `pciehp_suspend`: `pcie_port_device_suspend` for the port at `addr`. Nothing
+/// for a port without a service here.
 ///
 /// The slot interrupt goes off only where the system owns PME, as in Linux:
 /// elsewhere firmware expects it on.
@@ -654,6 +696,9 @@ pub fn suspend_services(addr: crate::BusAddr) {
         if let Some(value) = cfg::read16(&device, control) {
             cfg::write16(&device, control, value & !(ctrl::EN_FATAL | ctrl::INT_EN));
         }
+    }
+    if port.services.pme {
+        crate::pcie_pme::suspend(addr);
     }
     if port.slot.is_some() {
         let serial = card(&device).as_ref().and_then(serial_number);
@@ -700,8 +745,8 @@ pub fn resume_noirq_services(addr: crate::BusAddr) -> bool {
     !slot.replaced
 }
 
-/// `aer_resume`, `dpc_resume` and `pciehp_resume`: `pcie_port_device_resume`
-/// for the port at `addr`.
+/// `aer_resume`, `dpc_resume`, `pcie_pme_resume` and `pciehp_resume`:
+/// `pcie_port_device_resume` for the port at `addr`.
 pub fn resume_services(addr: crate::BusAddr) {
     use crate::pci_cfg as cfg;
     let Some((port, device)) = wired(addr) else {
@@ -735,6 +780,9 @@ pub fn resume_services(addr: crate::BusAddr) {
         // SAFETY: cfg_phys/off captured at probe from the enumerated ECAM
         // window and the validated cap walk.
         unsafe { crate::pcie_dpc::configure_dpc(cfg_phys, off) };
+    }
+    if port.services.pme {
+        crate::pcie_pme::resume(addr);
     }
     if let Some((cfg_phys, off, caps)) = port.slot {
         // SAFETY: as above.
@@ -811,15 +859,20 @@ pub fn register_pci_driver() {
     // `pcie_ports=` applies on every platform, not only where ACPI
     // negotiated `_OSC`.
     crate::pci_osc::apply_cmdline_override();
-    crate::driver_match::register(PciMatch {
-        name: "pcieport",
-        kind: MatchKind::ClassFull {
-            class: BRIDGE_CLASS,
-            subclass: BRIDGE_SUBCLASS,
-            prog_if: 0,
-        },
-        probe,
-    });
+    for (class, subclass) in [
+        (BRIDGE_CLASS, BRIDGE_SUBCLASS),
+        (COLLECTOR_CLASS, COLLECTOR_SUBCLASS),
+    ] {
+        crate::driver_match::register(PciMatch {
+            name: "pcieport",
+            kind: MatchKind::ClassFull {
+                class,
+                subclass,
+                prog_if: 0,
+            },
+            probe,
+        });
+    }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -881,9 +934,14 @@ mod tests {
                 return TestResult::Fail("non-port type must get no port services");
             }
         }
-        // Slot present but not hot-plug capable, no AER cap: none.
-        if plan_services(port_type::ROOT_PORT, false, Some(0), false).any() {
-            return TestResult::Fail("root port with no AER and no HP slot must decline");
+        // Slot present but not hot-plug capable, no AER cap: PME alone.
+        let pme_only = plan_services(port_type::ROOT_PORT, false, Some(0), false);
+        if !pme_only.pme || pme_only.beside_pme() {
+            return TestResult::Fail("root port with no AER and no HP slot must get PME alone");
+        }
+        // An event collector signals PME for its integrated endpoints.
+        if !plan_services(port_type::RC_EC, false, None, false).pme || hp_only.pme {
+            return TestResult::Fail("PME belongs to root ports and event collectors");
         }
         // Slot Control enable is exactly HPIE|PDC (bits 5 and 3).
         if SLOT_CONTROL_ENABLE != 0x0028 {
@@ -917,19 +975,26 @@ mod tests {
             aer: true,
             hotplug: true,
             dpc: true,
+            pme: true,
         };
         // No negotiation or pcie_ports=native: nothing withheld.
         if gate_services(all, osc::ALL) != all {
             return TestResult::Fail("a full grant must keep every service");
         }
-        // Firmware grants hot-plug, AER and PCIe Capability control
+        // Firmware grants hot-plug, PME, AER and PCIe Capability control
         // (no DPC bit: NARF doesn't request it).
-        let granted = gate_services(all, osc::NATIVE_HOTPLUG | osc::AER | osc::PCIE_CAPABILITY);
+        let granted = gate_services(
+            all,
+            osc::NATIVE_HOTPLUG | osc::PME | osc::AER | osc::PCIE_CAPABILITY,
+        );
         if granted != all {
             return TestResult::Fail("DPC must follow the root's AER grant");
         }
         // Firmware keeps AER: DPC goes with it, hot-plug stays.
         let no_aer = gate_services(all, osc::NATIVE_HOTPLUG | osc::PCIE_CAPABILITY);
+        if no_aer.pme {
+            return TestResult::Fail("PME without the PME grant");
+        }
         if no_aer.aer || no_aer.dpc || !no_aer.hotplug {
             return TestResult::Fail("refused AER must drop AER and DPC, keep hot-plug");
         }
@@ -948,6 +1013,7 @@ mod tests {
             aer: false,
             hotplug: true,
             dpc: true,
+            pme: false,
         };
         if !gate_services(downstream, osc::AER).dpc {
             return TestResult::Fail("downstream DPC must follow the root's AER grant");
