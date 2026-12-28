@@ -493,7 +493,9 @@ pub fn enumerate() -> Vec<BatteryDevice> {
     BATTERY_HIDS
         .iter()
         .flat_map(|&hid| find_all_devices_by_hid(hid))
-        .map(|n| BatteryDevice { path: n.path })
+        .map(|n| BatteryDevice {
+            path: n.path.to_string(),
+        })
         .collect()
 }
 
@@ -536,7 +538,7 @@ fn resolve_info(
 /// read as empty. Any other shape reads as empty.
 fn package_string(pkg: &[Value], idx: usize) -> String {
     match &pkg[idx] {
-        Value::String(s) => s.clone(),
+        Value::String(s) => s.to_string(),
         Value::Buffer(b) => {
             let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
             core::str::from_utf8(&b[..end])
@@ -610,7 +612,7 @@ pub fn decode_bix_without_revision(v: &Value) -> Result<BatteryInfo, BatteryErro
     if pkg.len() < 19 {
         return Err(BatteryError::PackageTooShort);
     }
-    let mut shifted = Vec::with_capacity(pkg.len() + 1);
+    let mut shifted = narf_aml::shared_vec();
     shifted.push(Value::Integer(0));
     shifted.extend(pkg.iter().cloned());
     decode_bix(&Value::Package(shifted))
@@ -745,13 +747,17 @@ mod tests {
             Value::Integer(50),
             Value::Integer(12000),
         ];
-        status[2] = Value::String("50".into());
-        if decode_bst(&Value::Package(status)) != Err(BatteryError::InvalidField) {
+        status[2] = Value::String(narf_aml::SharedString::from("50"));
+        if decode_bst(&Value::Package(narf_aml::shared_vec_of(status)))
+            != Err(BatteryError::InvalidField)
+        {
             return TestResult::Fail("string battery telemetry silently became zero");
         }
         let mut info = vec![Value::Integer(0); 20];
         info[1] = Value::Integer(2);
-        if decode_bix(&Value::Package(info)) != Err(BatteryError::InvalidField) {
+        if decode_bix(&Value::Package(narf_aml::shared_vec_of(info)))
+            != Err(BatteryError::InvalidField)
+        {
             return TestResult::Fail("unknown battery unit was admitted as energy");
         }
         TestResult::Pass
@@ -765,28 +771,28 @@ mod tests {
         // Synthetic _BIX package representing a typical Li-ion laptop
         // battery: 50 Wh design, 47 Wh last-full, 12 V nominal,
         // 312 cycles, "BAT0/Li-ion/ACME".
-        let pkg = Value::Package(vec![
-            Value::Integer(0),                     // revision
-            Value::Integer(0),                     // power_unit = mW/mWh
-            Value::Integer(50_000),                // design_capacity (mWh)
-            Value::Integer(47_000),                // last_full_charge
-            Value::Integer(1),                     // technology = secondary
-            Value::Integer(12_000),                // design_voltage (mV)
-            Value::Integer(5_000),                 // warning
-            Value::Integer(2_500),                 // low
-            Value::Integer(312),                   // cycle_count
-            Value::Integer(80_000),                // measurement_accuracy
-            Value::Integer(60_000),                // max_sampling_time_ms
-            Value::Integer(1_000),                 // min_sampling_time_ms
-            Value::Integer(60_000),                // max_averaging_interval_ms
-            Value::Integer(1_000),                 // min_averaging_interval_ms
-            Value::Integer(100),                   // capacity_granularity_1
-            Value::Integer(100),                   // capacity_granularity_2
-            Value::String("Model-X".to_string()),  // model_number
-            Value::String("SN-12345".to_string()), // serial_number
-            Value::String("LIon".to_string()),     // battery_type
-            Value::String("ACME-OEM".to_string()), // oem_info
-        ]);
+        let pkg = Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(0),                                       // revision
+            Value::Integer(0),                                       // power_unit = mW/mWh
+            Value::Integer(50_000),                                  // design_capacity (mWh)
+            Value::Integer(47_000),                                  // last_full_charge
+            Value::Integer(1),                                       // technology = secondary
+            Value::Integer(12_000),                                  // design_voltage (mV)
+            Value::Integer(5_000),                                   // warning
+            Value::Integer(2_500),                                   // low
+            Value::Integer(312),                                     // cycle_count
+            Value::Integer(80_000),                                  // measurement_accuracy
+            Value::Integer(60_000),                                  // max_sampling_time_ms
+            Value::Integer(1_000),                                   // min_sampling_time_ms
+            Value::Integer(60_000),                                  // max_averaging_interval_ms
+            Value::Integer(1_000),                                   // min_averaging_interval_ms
+            Value::Integer(100),                                     // capacity_granularity_1
+            Value::Integer(100),                                     // capacity_granularity_2
+            Value::String(narf_aml::SharedString::from("Model-X")),  // model_number
+            Value::String(narf_aml::SharedString::from("SN-12345")), // serial_number
+            Value::String(narf_aml::SharedString::from("LIon")),     // battery_type
+            Value::String(narf_aml::SharedString::from("ACME-OEM")), // oem_info
+        ]));
         let bix = match decode_bix(&pkg) {
             Ok(b) => b,
             Err(_) => {
@@ -820,12 +826,12 @@ mod tests {
 
     fn smoke_battery_bst_state_bits() -> TestResult {
         // Case 1: discharging at 1 A, half full, 11.2 V.
-        let pkg = Value::Package(vec![
+        let pkg = Value::Package(narf_aml::shared_vec_of([
             Value::Integer(0b001), // discharging
             Value::Integer(1_000), // present_rate
             Value::Integer(23_500),
             Value::Integer(11_200),
-        ]);
+        ]));
         let bst = match decode_bst(&pkg) {
             Ok(b) => b,
             Err(_) => return TestResult::Fail("decode_bst rejected a well-formed 4-tuple"),
@@ -849,12 +855,12 @@ mod tests {
         // Case 2: charging + critical (firmware glitch — both can fire
         // during a low-battery start-charge sequence). Bit-truncate
         // mask covers the noise.
-        let pkg2 = Value::Package(vec![
+        let pkg2 = Value::Package(narf_aml::shared_vec_of([
             Value::Integer(0b110 | (0xff << 8)), // charging + critical + garbage
             Value::Integer(0xFFFF_FFFF),         // unknown rate
             Value::Integer(500),
             Value::Integer(11_500),
-        ]);
+        ]));
         let bst2 = decode_bst(&pkg2).unwrap();
         if !bst2.state.contains(BatteryStateBits::CHARGING) {
             return TestResult::Fail("CHARGING bit not parsed from charging-critical pkg");
@@ -878,12 +884,12 @@ mod tests {
         // for buggy firmware reporting negative 16-bit rates. A
         // 64-bit two's-complement -1000 mA must decode as 1000,
         // not fail the whole _BST read (Refs #2735).
-        let neg = Value::Package(vec![
+        let neg = Value::Package(narf_aml::shared_vec_of([
             Value::Integer(0b001),                 // discharging
             Value::Integer(0xffff_ffff_ffff_fc18), // -1000 as AML Integer
             Value::Integer(23_500),
             Value::Integer(11_200),
-        ]);
+        ]));
         let bst = match decode_bst(&neg) {
             Ok(b) => b,
             Err(_) => return TestResult::Fail("negative s16 rate rejected the _BST package"),
@@ -892,34 +898,34 @@ mod tests {
             return TestResult::Fail("negative s16 rate did not decode as its magnitude");
         }
         // -1 decodes as 1.
-        let neg_one = Value::Package(vec![
+        let neg_one = Value::Package(narf_aml::shared_vec_of([
             Value::Integer(0b001),
             Value::Integer(u64::MAX),
             Value::Integer(23_500),
             Value::Integer(11_200),
-        ]);
+        ]));
         if decode_bst(&neg_one).map(|b| b.present_rate) != Ok(1) {
             return TestResult::Fail("-1 rate did not decode as 1");
         }
         // The 0xFFFFFFFF unknown sentinel is untouched — it is a
         // positive 32-bit value, not a 64-bit negative.
-        let unknown = Value::Package(vec![
+        let unknown = Value::Package(narf_aml::shared_vec_of([
             Value::Integer(0b001),
             Value::Integer(0xFFFF_FFFF),
             Value::Integer(23_500),
             Value::Integer(11_200),
-        ]);
+        ]));
         if decode_bst(&unknown).map(|b| b.present_rate) != Ok(0xFFFF_FFFF) {
             return TestResult::Fail("unknown-rate sentinel changed by the fix-up");
         }
         // A large positive value above u32::MAX with a
         // non-negative low 16 bits is garbage, not a rate.
-        let garbage = Value::Package(vec![
+        let garbage = Value::Package(narf_aml::shared_vec_of([
             Value::Integer(0b001),
             Value::Integer(0x1_0000_0001),
             Value::Integer(23_500),
             Value::Integer(11_200),
-        ]);
+        ]));
         if decode_bst(&garbage) != Err(BatteryError::InvalidField) {
             return TestResult::Fail("out-of-range rate above u32::MAX was admitted");
         }
@@ -934,21 +940,21 @@ mod tests {
         // ACME-OEM". _BIF has no revision / cycle count /
         // measurement accuracy / sampling or averaging times, so
         // those must read as Linux's unknown markers.
-        let pkg = Value::Package(vec![
-            Value::Integer(0),                     // power_unit = mW/mWh
-            Value::Integer(50_000),                // design_capacity (mWh)
-            Value::Integer(47_000),                // last_full_charge
-            Value::Integer(1),                     // technology = secondary
-            Value::Integer(12_000),                // design_voltage (mV)
-            Value::Integer(5_000),                 // warning
-            Value::Integer(2_500),                 // low
-            Value::Integer(100),                   // capacity_granularity_1
-            Value::Integer(100),                   // capacity_granularity_2
-            Value::String("Model-X".to_string()),  // model_number
-            Value::String("SN-12345".to_string()), // serial_number
-            Value::String("LIon".to_string()),     // battery_type
-            Value::String("ACME-OEM".to_string()), // oem_info
-        ]);
+        let pkg = Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(0),                                       // power_unit = mW/mWh
+            Value::Integer(50_000),                                  // design_capacity (mWh)
+            Value::Integer(47_000),                                  // last_full_charge
+            Value::Integer(1),                                       // technology = secondary
+            Value::Integer(12_000),                                  // design_voltage (mV)
+            Value::Integer(5_000),                                   // warning
+            Value::Integer(2_500),                                   // low
+            Value::Integer(100),                                     // capacity_granularity_1
+            Value::Integer(100),                                     // capacity_granularity_2
+            Value::String(narf_aml::SharedString::from("Model-X")),  // model_number
+            Value::String(narf_aml::SharedString::from("SN-12345")), // serial_number
+            Value::String(narf_aml::SharedString::from("LIon")),     // battery_type
+            Value::String(narf_aml::SharedString::from("ACME-OEM")), // oem_info
+        ]));
         let bif = match decode_bif(&pkg) {
             Ok(b) => b,
             Err(_) => {
@@ -990,7 +996,9 @@ mod tests {
             Value::Package(p) => p,
             _ => return TestResult::Fail("unreachable"),
         };
-        buf_pkg[9] = Value::Buffer(vec![b'M', b'o', b'd', b'e', b'l', b'-', b'X', 0]);
+        buf_pkg[9] = Value::Buffer(narf_aml::shared_vec_of([
+            b'M', b'o', b'd', b'e', b'l', b'-', b'X', 0,
+        ]));
         let bif2 = match decode_bif(&Value::Package(buf_pkg)) {
             Ok(b) => b,
             Err(_) => return TestResult::Fail("decode_bif rejected a Buffer-form model string"),
@@ -1001,12 +1009,12 @@ mod tests {
         // A _BIF-sourced info still yields a real capacity ratio
         // — this is what _BIF-only firmware reports through sysfs
         // and the snapshot instead of 0/empty/Unknown.
-        let bst = Value::Package(vec![
+        let bst = Value::Package(narf_aml::shared_vec_of([
             Value::Integer(0b001),
             Value::Integer(1_000),
             Value::Integer(23_500),
             Value::Integer(11_200),
-        ]);
+        ]));
         let st = match decode_bst(&bst) {
             Ok(s) => s,
             Err(_) => return TestResult::Fail("decode_bst rejected a well-formed 4-tuple"),
@@ -1020,7 +1028,10 @@ mod tests {
     kernel_test_in!("power/battery", smoke_battery_bif_decode_maps_to_bix_shape);
 
     fn smoke_battery_bif_decode_rejects_short_pkg() -> TestResult {
-        let pkg = Value::Package(vec![Value::Integer(0), Value::Integer(0)]);
+        let pkg = Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(0),
+            Value::Integer(0),
+        ]));
         match decode_bif(&pkg) {
             Err(BatteryError::PackageTooShort) => {}
             _ => return TestResult::Fail("decode_bif accepted a 2-field package"),
@@ -1197,7 +1208,7 @@ mod tests {
             return TestResult::Fail("an EC timeout must be transient");
         }
         let bif = || {
-            decode_bif(&Value::Package(vec![
+            decode_bif(&Value::Package(narf_aml::shared_vec_of([
                 Value::Integer(1),
                 Value::Integer(4_000),
                 Value::Integer(3_800),
@@ -1207,11 +1218,11 @@ mod tests {
                 Value::Integer(200),
                 Value::Integer(10),
                 Value::Integer(10),
-                Value::String("M".to_string()),
-                Value::String("S".to_string()),
-                Value::String("LION".to_string()),
-                Value::String("OEM".to_string()),
-            ]))
+                Value::String(narf_aml::SharedString::from("M")),
+                Value::String(narf_aml::SharedString::from("S")),
+                Value::String(narf_aml::SharedString::from("LION")),
+                Value::String(narf_aml::SharedString::from("OEM")),
+            ])))
         };
         // A timed-out _BIX still falls back to _BIF, as Linux does.
         match resolve_info(Err(BatteryError::Timeout), bif) {
@@ -1243,12 +1254,15 @@ mod tests {
     );
 
     fn smoke_battery_decode_rejects_short_pkg() -> TestResult {
-        let pkg = Value::Package(vec![Value::Integer(0), Value::Integer(0)]);
+        let pkg = Value::Package(narf_aml::shared_vec_of([
+            Value::Integer(0),
+            Value::Integer(0),
+        ]));
         match decode_bix(&pkg) {
             Err(BatteryError::PackageTooShort) => {}
             _ => return TestResult::Fail("decode_bix accepted a 2-field package"),
         }
-        let pkg = Value::Package(vec![Value::Integer(0)]);
+        let pkg = Value::Package(narf_aml::shared_vec_of([Value::Integer(0)]));
         match decode_bst(&pkg) {
             Err(BatteryError::PackageTooShort) => {}
             _ => return TestResult::Fail("decode_bst accepted a 1-field package"),

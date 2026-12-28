@@ -189,6 +189,12 @@ vendor-quirk paths also consult explicitly cited upstream Linux GPL sources.
 
 ## Public interface
 
+Domain scoping (#4011 S4): the pump task is declared DRIVER_3.
+Socket fan-out crosses through shared-seam queues; mgmt/socket
+callers nest DRIVER_3 around core access (`with_core`/`reach`) and
+payloads are copied out to the caller's domain; BNEP net delivery
+and unregister nest DRIVER_0 around shared-seam frames.
+
 Controller drivers plug into the public `transport`, `controller` and `pm`
 registries. USB Bluetooth lives in `narf-drivers-bluetooth-btusb`. Intel PCIe
 Bluetooth lives in `narf-drivers-bluetooth-btintel-pcie` and can bind through

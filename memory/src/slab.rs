@@ -1386,9 +1386,10 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
 /// current: the block is reachable from every admitted scope, so it
 /// is the only correct home for a kernel-global object that foreign
 /// domains lock or dereference (per-CPU timer bases, workqueue
-/// pools). Never charges a domain quota and never falls back to a
-/// domain window. Pair with [`dealloc_shared`]; the backend-phase
-/// seam for callers that may run before slab promotion is
+/// pools, AML namespace/result objects, Bluetooth socket fan-out).
+/// Never charges a domain quota and never falls back to a domain
+/// window. Pair with [`dealloc_shared`]; the backend-phase seam for
+/// callers that may run before slab promotion is
 /// `heap_backend::alloc_shared`.
 pub fn alloc_shared(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     if layout.align() > PAGE_SIZE_USIZE {

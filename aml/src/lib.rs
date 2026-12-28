@@ -44,6 +44,7 @@
 //! namespace snapshot variant. This is an independent Rust implementation.
 
 #![no_std]
+#![feature(allocator_api)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
@@ -74,6 +75,7 @@ pub mod resource;
 pub mod serial_bus;
 #[doc(hidden)]
 pub mod serial_bus_fixture;
+pub mod shared;
 pub mod sleep_mutex;
 pub mod sync;
 pub mod table_load;
@@ -89,15 +91,25 @@ mod test_scope;
 #[cfg(feature = "kernel-test")]
 pub use test_scope::{TestNamespace, __test_namespace_scope};
 
+pub use narf_lib::id::DomainId;
+pub use shared::{
+    shared_bytes, shared_vec, shared_vec_of, try_shared_vec_of, SharedString, SharedVec,
+};
+
 /// Run-time AML value, used by the method evaluator + Field
 /// accessors. `Name(...)` flat-constant decoding stays in
 /// `NameValue` for backwards compat; `Value` is the live form.
+///
+/// The aggregate payloads allocate on the shared seam
+/// ([`shared`]): a result escapes the ACPI domain to callers in
+/// every other domain and in syscall context, so it must not be
+/// ACPI-tagged whoever evaluated it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Integer(u64),
-    String(String),
-    Buffer(Vec<u8>),
-    Package(Vec<Value>),
+    String(SharedString),
+    Buffer(SharedVec<u8>),
+    Package(SharedVec<Value>),
 }
 
 impl Value {
@@ -333,16 +345,17 @@ pub enum NameValue {
     /// `0` (ZeroOp), `1` (OneOp), `0xFF...` (OnesOp), or a typed
     /// integer literal.
     Integer(u64),
-    /// A null-terminated AsciiString literal.
-    String(String),
+    /// A null-terminated AsciiString literal. Shared-seam
+    /// allocation, as [`Value`]: namespace objects escape.
+    String(SharedString),
     /// Live mutable Buffer — used when CreateXxxField writes
-    /// splice into the underlying Buffer of a Name(...). The Vec
-    /// owns its bytes via the global allocator (slab) so updates
-    /// don't grow the AML store.
-    Buffer(Vec<u8>),
+    /// splice into the underlying Buffer of a Name(...). The vec
+    /// owns its bytes on the shared seam so updates don't grow
+    /// the AML store and foreign-domain readers don't fault.
+    Buffer(SharedVec<u8>),
     /// Live mutable Package — used by `Store(value, name)` when
     /// the destination was a `Name(BUF, Package(...))`.
-    Package(Vec<NameValue>),
+    Package(SharedVec<NameValue>),
     /// Any other unrecognised non-trivial body we don't decode.
     /// `(offset, length)` lets a future evaluator pick it up.
     Unparsed { offset: usize, length: usize },
@@ -352,7 +365,8 @@ pub enum NameValue {
 /// — children/parent links are derivable by string scan.
 #[derive(Clone, Debug)]
 pub struct AmlNode {
-    pub path: String,
+    /// Shared-seam path: node snapshots escape to every domain.
+    pub path: SharedString,
     pub kind: NodeKind,
     /// Legacy Processor() ProcID, matched to the MADT ACPI processor UID.
     pub processor_id: Option<u8>,
@@ -383,7 +397,7 @@ pub struct AmlNode {
 pub struct BufferFieldRef {
     /// Absolute path of the source Buffer (e.g. `\_SB.PCI0.CRS`).
     /// Empty for a field bound to an unnamed Buffer object (`bound`).
-    pub source_path: String,
+    pub source_path: SharedString,
     /// Bit offset into the source buffer.
     pub bit_offset: u64,
     /// Bit length of this field's slice.
@@ -400,7 +414,7 @@ pub struct BufferFieldRef {
 /// holds it sees them, and the field reads later stores to the object.
 #[derive(Clone, Debug)]
 struct BoundBuffer {
-    buffer: alloc::sync::Arc<IrqSafeSpinLock<Vec<u8>>>,
+    buffer: alloc::sync::Arc<IrqSafeSpinLock<SharedVec<u8>>, narf_memory::SharedAlloc>,
     /// Evaluator frame that created the field and removes it on return.
     frame: u64,
 }
@@ -428,11 +442,11 @@ pub const MAX_AML_STORE_BYTES: usize = 4 * 1024 * 1024;
 /// Backing storage. We collect every parsed node into one Vec
 /// behind an `IrqSafeSpinLock` — namespace builds are one-shot at
 /// boot and reads are typically cold.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Namespace {
-    nodes: Vec<AmlNode>,
+    nodes: SharedVec<AmlNode>,
     /// Canonical runtime objects; declarations remain owned NameValue snapshots.
-    live_values: alloc::collections::BTreeMap<String, eval::Object>,
+    live_values: LiveValues,
     /// Integer semantics selected by the actual DSDT revision. Unknown
     /// metadata cannot authorize strict 64-bit arithmetic.
     integer_width: Option<u8>,
@@ -440,12 +454,12 @@ struct Namespace {
     /// Method body offsets resolve cheaply. Each node's
     /// `method_body.0` is an offset into this Vec when the node
     /// was registered from `walk_aml_table`.
-    aml: Vec<u8>,
+    aml: SharedVec<u8>,
     /// `PowerResource(name, SystemLevel, ResourceOrder)` declarations:
     /// `(path, system_level, resource_order)`.
-    power_resources: Vec<(String, u8, u16)>,
-    load_assignments: Vec<load::Assignment>,
-    resolved_osi_names: Vec<String>,
+    power_resources: SharedVec<(SharedString, u8, u16)>,
+    load_assignments: SharedVec<load::Assignment>,
+    resolved_osi_names: SharedVec<SharedString>,
 }
 
 impl Namespace {
@@ -468,14 +482,88 @@ impl Namespace {
 }
 
 pub(crate) static NAMESPACE: IrqSafeSpinLock<Namespace> = IrqSafeSpinLock::new(Namespace {
-    nodes: Vec::new(),
-    live_values: alloc::collections::BTreeMap::new(),
+    nodes: SharedVec::new_in(narf_memory::SharedAlloc),
+    live_values: LiveValues::new(),
     integer_width: None,
-    aml: Vec::new(),
-    power_resources: Vec::new(),
-    load_assignments: Vec::new(),
-    resolved_osi_names: Vec::new(),
+    aml: SharedVec::new_in(narf_memory::SharedAlloc),
+    power_resources: SharedVec::new_in(narf_memory::SharedAlloc),
+    load_assignments: SharedVec::new_in(narf_memory::SharedAlloc),
+    resolved_osi_names: SharedVec::new_in(narf_memory::SharedAlloc),
 });
+
+/// Canonical runtime objects by absolute path, on the shared
+/// seam: evaluation in the ACPI domain inserts, readers in
+/// every domain look up. A sorted shared vec (binary search)
+/// rather than a `BTreeMap`, whose nodes would allocate in
+/// whichever domain inserted first; the live set is the names
+/// firmware actually stores to, far smaller than the namespace.
+#[derive(Debug)]
+struct LiveValues {
+    entries: SharedVec<(SharedString, eval::Object)>,
+}
+
+impl Default for Namespace {
+    fn default() -> Self {
+        Self {
+            nodes: shared_vec(),
+            live_values: LiveValues::new(),
+            integer_width: None,
+            aml: shared_vec(),
+            power_resources: shared_vec(),
+            load_assignments: shared_vec(),
+            resolved_osi_names: shared_vec(),
+        }
+    }
+}
+
+impl Default for LiveValues {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveValues {
+    const fn new() -> Self {
+        Self {
+            entries: SharedVec::new_in(narf_memory::SharedAlloc),
+        }
+    }
+
+    fn get(&self, path: &str) -> Option<&eval::Object> {
+        self.entries
+            .binary_search_by(|(p, _)| p.as_str().cmp(path))
+            .ok()
+            .map(|i| &self.entries[i].1)
+    }
+
+    fn insert(&mut self, path: SharedString, value: eval::Object) {
+        match self
+            .entries
+            .binary_search_by(|(p, _)| p.as_str().cmp(path.as_str()))
+        {
+            Ok(i) => self.entries[i].1 = value,
+            Err(i) => self.entries.insert(i, (path, value)),
+        }
+    }
+
+    fn get_or_insert(&mut self, path: SharedString, value: eval::Object) -> eval::Object {
+        if let Some(existing) = self.get(path.as_str()) {
+            return existing.clone();
+        }
+        self.insert(path.clone(), value);
+        self.get(path.as_str()).expect("just inserted").clone()
+    }
+
+    fn remove(&mut self, path: &str) {
+        if let Ok(i) = self.entries.binary_search_by(|(p, _)| p.as_str().cmp(path)) {
+            self.entries.remove(i);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 /// `PowerResource(name, SystemLevel, ResourceOrder)` of `path`: Linux
 /// `acpi_power_resource.system_level` / `.order` (`acpi_add_power_resource`
@@ -586,7 +674,7 @@ pub fn capture_boot_snapshot() {
         g.nodes
             .iter()
             .filter(|n| n.kind == NodeKind::Device)
-            .map(|n| n.path.clone())
+            .map(|n| n.path.to_string())
             .collect()
     };
     let n = {
@@ -715,7 +803,11 @@ pub fn dump_i2c_slaves() {
                 ..
             } = item
             {
-                i2c = Some((*slave_address, *connection_speed, resource_source.clone()));
+                i2c = Some((
+                    *slave_address,
+                    *connection_speed,
+                    resource_source.to_string(),
+                ));
                 break;
             }
         }
@@ -1030,7 +1122,7 @@ pub fn list_all_device_paths() -> alloc::vec::Vec<alloc::string::String> {
     g.nodes
         .iter()
         .filter(|n| n.kind == NodeKind::Device)
-        .map(|n| n.path.clone())
+        .map(|n| n.path.to_string())
         .collect()
 }
 
@@ -1040,7 +1132,7 @@ pub fn device_hid(device_path: &str) -> Option<alloc::string::String> {
     hid_path.push_str("._HID");
     let node = find_node(&hid_path)?;
     match &node.value {
-        Some(NameValue::String(s)) => Some(s.clone()),
+        Some(NameValue::String(s)) => Some(s.to_string()),
         Some(NameValue::Integer(v)) => Some(eisa_id_from_u32(*v as u32)),
         _ => None,
     }
@@ -1063,12 +1155,12 @@ pub fn device_cids(device_path: &str) -> alloc::vec::Vec<alloc::string::String> 
     };
     let mut out = alloc::vec::Vec::new();
     match &node.value {
-        Some(NameValue::String(s)) => out.push(s.clone()),
+        Some(NameValue::String(s)) => out.push(s.to_string()),
         Some(NameValue::Integer(v)) => out.push(eisa_id_from_u32(*v as u32)),
         Some(NameValue::Package(items)) => {
             for item in items.iter() {
                 match item {
-                    NameValue::String(s) => out.push(s.clone()),
+                    NameValue::String(s) => out.push(s.to_string()),
                     NameValue::Integer(v) => out.push(eisa_id_from_u32(*v as u32)),
                     _ => {}
                 }
@@ -1187,7 +1279,7 @@ pub fn find_all_devices_by_hid(hid: &str) -> Vec<AmlNode> {
     {
         let g = NAMESPACE.lock();
         for device in g.nodes.iter().filter(|n| n.kind == NodeKind::Device) {
-            paths.push(device.path.clone());
+            paths.push(device.path.to_string());
         }
     }
     for path in paths {
@@ -1227,7 +1319,7 @@ pub unsafe fn parse_namespace(rsdp_phys: PhysAddr) -> Result<u32, AmlError> {
     // ACPICA's predefined `\_GL_` Mutex (acpi_gbl_pre_defined_names), so
     // AML can name the global lock (`sync::GLOBAL_LOCK`).
     push_node(AmlNode {
-        path: String::from(sync::GLOBAL_LOCK),
+        path: SharedString::from(sync::GLOBAL_LOCK),
         kind: NodeKind::Mutex,
         processor_id: None,
         value: None,
@@ -1381,7 +1473,8 @@ pub(crate) fn namespace_rollback(mark: LoadMark) {
     {
         let mut g = NAMESPACE.lock();
         let from = mark.nodes.min(g.nodes.len());
-        let removed: Vec<String> = g.nodes.drain(from..).map(|n| n.path).collect();
+        let removed: SharedVec<SharedString> =
+            crate::shared::shared_vec_of(g.nodes.drain(from..).map(|n| n.path));
         for path in removed {
             if !g.nodes.iter().any(|n| n.path == path) {
                 g.live_values.remove(&path);
@@ -1583,21 +1676,21 @@ pub(crate) fn read_name_string(p: &mut Parser<'_>, parent: &str) -> Result<Strin
 
 /// Resolve a NameString relative to `parent`, producing a fully-
 /// qualified absolute path. NullName → `parent`.
-pub(crate) fn full_path(name: String, parent: &str) -> String {
+pub(crate) fn full_path(name: String, parent: &str) -> SharedString {
     if name.is_empty() {
         if parent.is_empty() {
-            String::from("\\")
+            SharedString::from("\\")
         } else {
-            String::from(parent)
+            SharedString::from(parent)
         }
     } else if name.starts_with('\\') {
-        name
+        SharedString::from(name)
     } else if parent.is_empty() || parent == "\\" {
-        let mut s = String::from("\\");
+        let mut s = SharedString::from("\\");
         s.push_str(&name);
         s
     } else {
-        let mut s = String::from(parent);
+        let mut s = SharedString::from(parent);
         s.push('.');
         s.push_str(&name);
         s
@@ -1651,7 +1744,7 @@ pub(crate) fn try_read_simple_value(
         STRING_PREFIX => {
             p.skip(1)?;
             // Null-terminated AsciiString.
-            let mut s = String::new();
+            let mut s = SharedString::new();
             loop {
                 let c = p.read_u8()?;
                 if c == 0 {
@@ -2219,8 +2312,8 @@ fn parse_term_list_inner(
                     NAMESPACE.lock().load_assignments.push(load::Assignment {
                         scope: parent.into(),
                         source: base + source..base + source_end,
-                        target,
-                        guards: guards.to_vec(),
+                        target: target.into(),
+                        guards: crate::shared::shared_vec_of(guards.iter().cloned()),
                     });
                 }
             }
@@ -2604,7 +2697,7 @@ fn push_node(n: AmlNode) {
 /// reachable from `find_node`. Without this the evaluator fails
 /// closed with `NameNotFound` instead of routing through
 /// `oregion::read_field` for the backing region.
-pub(crate) fn push_field_node(path: String) {
+pub(crate) fn push_field_node(path: SharedString) {
     push_node(AmlNode {
         path,
         kind: NodeKind::Field,
@@ -2655,14 +2748,14 @@ pub(crate) fn define_name(path: &str, value: NameValue) -> Result<(), AmlError> 
 /// bit-slice as Integer; writes splice into the source buffer.
 pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit_length: u64) {
     let node = AmlNode {
-        path: alloc::string::String::from(path),
+        path: SharedString::from(path),
         kind: NodeKind::BufferField,
         processor_id: None,
         value: None,
         method_body: (0, 0),
         method_flags: 0,
         buffer_field: Some(BufferFieldRef {
-            source_path: alloc::string::String::from(source_path),
+            source_path: SharedString::from(source_path),
             bit_offset,
             bit_length,
             bound: None,
@@ -2693,13 +2786,13 @@ pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit
 /// buffer, where ACPICA fails with `AE_ALREADY_EXISTS`.
 pub(crate) fn register_bound_buffer_field(
     path: &str,
-    buffer: alloc::sync::Arc<IrqSafeSpinLock<Vec<u8>>>,
+    buffer: alloc::sync::Arc<IrqSafeSpinLock<SharedVec<u8>>, narf_memory::SharedAlloc>,
     frame: u64,
     bit_offset: u64,
     bit_length: u64,
 ) -> Result<(), AmlError> {
     let field = BufferFieldRef {
-        source_path: String::new(),
+        source_path: SharedString::new(),
         bit_offset,
         bit_length,
         bound: Some(BoundBuffer { buffer, frame }),
@@ -2743,14 +2836,14 @@ pub(crate) fn remove_bound_fields(paths: &[String], frame: u64) {
             .as_ref()
             .and_then(|f| f.bound.as_ref())
             .is_some_and(|b| b.frame == frame);
-        !(owned && paths.contains(&n.path))
+        !(owned && paths.iter().any(|p| p == n.path.as_str()))
     });
 }
 
 /// The bound Buffer object of a method-created field, if `field` is one.
 pub(crate) fn bound_field_buffer(
     field: &BufferFieldRef,
-) -> Option<alloc::sync::Arc<IrqSafeSpinLock<Vec<u8>>>> {
+) -> Option<alloc::sync::Arc<IrqSafeSpinLock<SharedVec<u8>>, narf_memory::SharedAlloc>> {
     field.bound.as_ref().map(|b| b.buffer.clone())
 }
 
@@ -2759,7 +2852,7 @@ pub(crate) fn bound_field_buffer(
 /// then caches as `NameValue::Buffer` for subsequent O(1) reads
 /// and in-place writes (audit #9 — splice instead of append-and-
 /// repoint, so live updates don't bloat the AML store).
-pub fn read_name_as_buffer(path: &str) -> Option<alloc::vec::Vec<u8>> {
+pub fn read_name_as_buffer(path: &str) -> Option<SharedVec<u8>> {
     eval::named_buffer(path).ok()
 }
 

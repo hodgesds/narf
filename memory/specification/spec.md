@@ -169,7 +169,7 @@ impl DomainId {
     pub const IPC:         DomainId = DomainId(4);
     pub const TRACER:      DomainId = DomainId(5);
     pub const KEYS:        DomainId = DomainId(6);
-    pub const OBSERVE:     DomainId = DomainId(7);
+    pub const ACPI:        DomainId = DomainId(7);
     pub const USERSPACE_K: DomainId = DomainId(8);
     /// Driver slots 9..14, allocated by the driver framework.
     pub const fn driver(slot: u8) -> DomainId {

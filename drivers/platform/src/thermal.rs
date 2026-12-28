@@ -52,14 +52,14 @@ pub fn init() {
         return;
     }
 
-    // One task for every bridged zone. On its own stack: `_TMP` is AML,
-    // which sleeps for the EC and for AML mutexes, and a long evaluation
-    // must not keep the CPU from other tasks. Unscoped by design
-    // (#4011 S4): ACPI/thermal has no assigned domain key, `_TMP`
-    // evaluation allocates escaping namespace/result objects and
-    // calls region handlers in other domains, and a trip can drive
-    // passive cooling, fans and shutdown — see the domain position
-    // in `aml/src/interpreter.rs`. The stackful declared-scope
-    // mechanism exists; this pump does not pass its audit.
-    narf_scheduler::spawn_stackful(monitor());
+    // One task for every bridged zone, declared in the ACPI domain
+    // (#4011 S4). On its own stack: `_TMP` is AML, which sleeps for
+    // the EC and for AML mutexes, and a long evaluation must not
+    // keep the CPU from other tasks. Registration above ran
+    // pre-spawn in the FRAME initcall; the monitor's crossings are
+    // enumerated in `narf_power::acpi_thermal`: cooling callbacks
+    // nest their device domain, passive cooling is ACPI family,
+    // and critical shutdown nests a FRAME crossing. Evaluation
+    // results and namespace objects are shared-seam.
+    narf_scheduler::spawn_stackful_in_domain(monitor(), narf_lib::id::DomainId::ACPI);
 }

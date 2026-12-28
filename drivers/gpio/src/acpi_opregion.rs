@@ -64,7 +64,9 @@ fn controller_for(region_path: &str, resource_source: &str) -> Option<Arc<dyn Gp
 }
 
 /// The pins and controller name of a GPIO connection template.
-fn connection_pins(connection: &[u8]) -> Option<(alloc::vec::Vec<u16>, String)> {
+fn connection_pins(
+    connection: &[u8],
+) -> Option<(narf_aml::SharedVec<u16>, narf_aml::SharedString)> {
     let items = narf_aml::resource::decode_resource_template(connection).ok()?;
     items.into_iter().find_map(|item| match item {
         ResourceItem::GpioIo {
@@ -134,7 +136,10 @@ pub fn region_handler(
 
 /// Install [`region_handler`] for GeneralPurposeIo OpRegions.
 pub fn install() {
-    narf_aml::oregion::register_gpio_region_handler(region_handler);
+    narf_aml::oregion::register_gpio_region_handler_in_domain(
+        region_handler,
+        narf_lib::id::DomainId::DRIVER_3,
+    );
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

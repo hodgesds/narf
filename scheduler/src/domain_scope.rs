@@ -100,10 +100,26 @@ impl BuiltinDomainScope {
     /// unscoped, and narrowing to FRAME+FRAME would deny the caller
     /// domains it legitimately held.
     pub fn enter(domain: DomainId) -> Self {
+        Self::enter_inner(domain, true)
+    }
+
+    /// [`enter`](Self::enter) as a nested crossing
+    /// ([`NestedDomainScope`]): FRAME is a real FRAME-only
+    /// narrowing, so an executor/boot bind or shutdown section
+    /// inside another domain allocates shared/FRAME objects and
+    /// returns to the displaced rights on drop, pinned for the
+    /// whole crossing.
+    pub(crate) fn enter_crossing(domain: DomainId) -> Self {
+        Self::enter_inner(domain, false)
+    }
+
+    fn enter_inner(domain: DomainId, frame_noop: bool) -> Self {
         use narf_arch::DomainPrimitive;
 
         let preempt = crate::preempt_disable();
-        if domain == DomainId::FRAME || narf_arch::current_domain_byte() == domain.raw() {
+        if (frame_noop && domain == DomainId::FRAME)
+            || narf_arch::current_domain_byte() == domain.raw()
+        {
             return Self {
                 previous: None,
                 saved: None,
@@ -324,11 +340,18 @@ impl BuiltinDomainScope {
 /// escapes to FRAME/syscall/another domain or lazily grows a
 /// shared global — registration objects, rings and queues are
 /// built before the spawn, in FRAME, and the poll reports by
-/// value into them; and no callback into a subsystem that owns a
-/// different domain or reaches shutdown/suspend. A pump that
-/// registers its device inside its own future, fans packets out
-/// to sockets, or evaluates AML for notify/shutdown decisions
-/// does not pass, however stackful it is.
+/// value into them; and every callback into a subsystem that
+/// owns a different domain, or that reaches shutdown/suspend,
+/// nests that crossing explicitly with [`NestedDomainScope`]
+/// (single-domain rights plus FRAME, displaced rights restored),
+/// with cross-family data on the shared allocation seam or by
+/// copy. A pump that registers its device inside its own future
+/// does not pass, however stackful it is: registration is a
+/// FRAME bind phase before the spawn, or a FRAME crossing whose
+/// escaping objects are shared/FRAME allocated. AML evaluation
+/// itself nests the ACPI domain whoever called it, so an
+/// ACPI-declared pump evaluating AML is in its own domain and a
+/// foreign pump crosses into ACPI for the evaluation and back.
 #[derive(Debug)]
 #[must_use = "the declared domain scope ends when the guard is dropped"]
 pub struct StackfulDomainScope {
@@ -343,9 +366,35 @@ impl StackfulDomainScope {
     /// Enter `domain` for one poll of a stackful task. FRAME is a
     /// no-op. Called only from `task_body_rust`, on the task stack.
     pub(crate) fn enter_declared(domain: DomainId) -> Self {
+        Self::enter_inner(domain, true)
+    }
+
+    /// Enter `domain` as a nested crossing on a stackful task
+    /// ([`NestedDomainScope`]). Unlike the declared entry this is
+    /// not forced: already reporting `domain` means its rights
+    /// are live (the declared poll scope, or an outer crossing),
+    /// so nesting is the no-op. FRAME is a real crossing here,
+    /// not a no-op: a declared task's bind/registration phase and
+    /// the orderly-shutdown crossing run FRAME-only, allocating
+    /// shared/FRAME objects that escape, with the declared
+    /// domain denied until the guard drops.
+    fn enter_nested(domain: DomainId) -> Self {
+        if narf_arch::current_domain_byte() == domain.raw() {
+            return Self {
+                previous: None,
+                saved: None,
+                #[cfg(target_arch = "aarch64")]
+                tco: None,
+                _not_send: core::marker::PhantomData,
+            };
+        }
+        Self::enter_inner(domain, false)
+    }
+
+    fn enter_inner(domain: DomainId, declared: bool) -> Self {
         use narf_arch::DomainPrimitive;
 
-        if domain == DomainId::FRAME {
+        if declared && domain == DomainId::FRAME {
             return Self {
                 previous: None,
                 saved: None,
@@ -427,6 +476,102 @@ impl Drop for StackfulDomainScope {
         if let Some(previous) = self.previous {
             let _pin = crate::preempt_disable();
             crate::exit_domain_scope(previous);
+        }
+    }
+}
+
+/// A nested domain crossing inside synchronous code (#4011 S4):
+/// the guard every enumerated crossing enters — AML evaluation
+/// nesting ACPI from any caller, a region/notify/cooling handler
+/// nesting its family domain inside AML/thermal dispatch, a
+/// declared pump's bind phase or the shutdown path crossing to
+/// FRAME, a socket/mgmt caller nesting the Bluetooth pump's
+/// domain around `with_core`.
+///
+/// Shape follows the executing context, because the rights
+/// state does: on a stackful task the rights and reported byte
+/// are task context, so the crossing holds no preemption pin
+/// and may span the synchronous sleeps, parks and preemptions
+/// the crossing exists for (EC waits, bus transfers, transport
+/// `block_on`), exactly as [`StackfulDomainScope`] may. On an
+/// executor poll or boot code there is no task context to carry
+/// the rights, so the crossing is the pinned
+/// [`BuiltinDomainScope`] and must not sleep across a park —
+/// synchronous evaluation there already spins rather than parks
+/// (the AML `park` path is stackful-only), and the pin is the
+/// correctness-first price, stated at the call sites.
+///
+/// Nesting the domain already reported is the no-op (its rights
+/// are live); FRAME is a real narrowing to FRAME-only, not the
+/// [`BuiltinDomainScope::enter`] no-op, so a declared task can
+/// run an escaping-allocation phase in FRAME and return to its
+/// declared rights on drop. Dropping restores the displaced
+/// rights and byte, in reverse order of entry.
+#[derive(Debug)]
+#[must_use = "the nested domain crossing ends when the guard is dropped"]
+pub struct NestedDomainScope {
+    inner: NestedInner,
+}
+
+#[derive(Debug)]
+enum NestedInner {
+    Stackful(StackfulDomainScope),
+    Pinned(BuiltinDomainScope),
+}
+
+impl NestedDomainScope {
+    /// Cross into `domain` until the guard drops. See the type
+    /// docs for the stackful/executor shape and the FRAME
+    /// crossing.
+    pub fn enter(domain: DomainId) -> Self {
+        if crate::stackful::current_stackful_stack_top() != 0 {
+            Self {
+                inner: NestedInner::Stackful(StackfulDomainScope::enter_nested(domain)),
+            }
+        } else {
+            Self {
+                inner: NestedInner::Pinned(BuiltinDomainScope::enter_crossing(domain)),
+            }
+        }
+    }
+}
+
+/// A nested crossing held across `.await` points on a stackful
+/// task (#4011 S4): the runtime phase of a split-phase pump
+/// (I2C-HID report loop, USB supervisor runtime phases) whose
+/// future must stay `Send` for `spawn_stackful`. Rights and the
+/// reported byte are task context carried across parks,
+/// preemption and migration, so the guard is `Send` with the
+/// task; the displaced rights it restores on drop are the
+/// logical outer rights, wherever the task resumes. Entering
+/// off a stackful task is a programming error: there is no task
+/// context to carry the rights across an await, and the pinned
+/// shape ([`NestedDomainScope`]) must not span one.
+#[derive(Debug)]
+#[must_use = "the nested domain scope ends when the guard is dropped"]
+pub struct StackfulNestedScope {
+    _inner: StackfulDomainScope,
+}
+
+// SAFETY: the guard only ever exists on a stackful task (entry
+// asserts it), where domain rights are task context restored by
+// `kernel_switch` / direct handoff on whichever CPU resumes the
+// task. Moving the future (and the guard inside it) between
+// CPUs is the task migrating, which carries those rights; drop
+// restores the displaced logical rights on the resuming CPU.
+unsafe impl Send for StackfulNestedScope {}
+
+impl StackfulNestedScope {
+    /// Cross into `domain` until the guard drops. Stackful tasks
+    /// only; same-domain nesting is the no-op and FRAME is a
+    /// real FRAME-only narrowing, as [`NestedDomainScope`].
+    pub fn enter(domain: DomainId) -> Self {
+        assert!(
+            crate::stackful::current_stackful_stack_top() != 0,
+            "StackfulNestedScope::enter off a stackful task"
+        );
+        Self {
+            _inner: StackfulDomainScope::enter_nested(domain),
         }
     }
 }
@@ -594,6 +739,51 @@ mod tests {
         "scheduler/domain",
         smoke_builtin_domain_scope_nests_and_restores
     );
+
+    /// A nested crossing reports its domain, nests a second
+    /// domain and a FRAME crossing inside it, and restores in
+    /// reverse — the shape AML evaluation, region/notify
+    /// handlers and bind-phase FRAME sections rely on.
+    fn smoke_nested_domain_crossing_restores() -> TestResult {
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("not in FRAME before crossing");
+        }
+        {
+            let _acpi = NestedDomainScope::enter(DomainId::ACPI);
+            if narf_arch::current_domain_byte() != DomainId::ACPI.raw() {
+                return TestResult::Fail("crossing did not report ACPI");
+            }
+            {
+                let _same = NestedDomainScope::enter(DomainId::ACPI);
+                if narf_arch::current_domain_byte() != DomainId::ACPI.raw() {
+                    return TestResult::Fail("same-domain crossing changed the domain");
+                }
+            }
+            {
+                let _gpio = NestedDomainScope::enter(DomainId::DRIVER_3);
+                if narf_arch::current_domain_byte() != DomainId::DRIVER_3.raw() {
+                    return TestResult::Fail("handler crossing did not report DRIVER_3");
+                }
+            }
+            if narf_arch::current_domain_byte() != DomainId::ACPI.raw() {
+                return TestResult::Fail("handler crossing did not restore ACPI");
+            }
+            {
+                let _frame = NestedDomainScope::enter(DomainId::FRAME);
+                if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+                    return TestResult::Fail("FRAME crossing did not report FRAME");
+                }
+            }
+            if narf_arch::current_domain_byte() != DomainId::ACPI.raw() {
+                return TestResult::Fail("FRAME crossing did not restore ACPI");
+            }
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("crossing did not restore FRAME on drop");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/domain", smoke_nested_domain_crossing_restores);
 
     /// System calls run in USERSPACE_K and allocate from the shared heap,
     /// past what the quota of one domain's slab would allow all programs

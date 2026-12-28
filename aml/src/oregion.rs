@@ -17,7 +17,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::SharedAlloc;
+
+use crate::shared::{shared_bytes, SharedString, SharedVec};
 
 use crate::ec::{CMD_BD_EC, CMD_BE_EC, CMD_QR_EC, CMD_RD_EC, CMD_WR_EC};
 use crate::ec_transaction::{transaction, transaction_unlocked, EcIo, EcPorts};
@@ -87,7 +91,7 @@ impl RegionSpace {
 /// computed expressions produce `offset=0, length=0` stubs.
 #[derive(Clone, Debug)]
 pub struct OpRegionInfo {
-    pub path: String,
+    pub path: SharedString,
     pub space: RegionSpace,
     pub offset: u64,
     pub length: u64,
@@ -97,12 +101,12 @@ pub struct OpRegionInfo {
 #[derive(Clone, Debug)]
 pub struct FieldInfo {
     /// Absolute path to the field name.
-    pub path: String,
+    pub path: SharedString,
     /// Absolute path to the parent OpRegion (for plain Field) or
     /// the data register (for IndexField — the field's "region"
     /// is conceptually `_INDIRECT_`; reads/writes route through
     /// `index_field` below).
-    pub region_path: String,
+    pub region_path: SharedString,
     pub bit_offset: u64,
     pub bit_length: u64,
     /// ACPI access-type: 0=AnyAcc 1=ByteAcc 2=WordAcc 3=DWordAcc 4=QWordAcc
@@ -131,8 +135,8 @@ pub struct FieldInfo {
 /// Index/data register pair for an IndexField member.
 #[derive(Clone, Debug)]
 pub struct IndexFieldRef {
-    pub index_reg_path: String,
-    pub data_reg_path: String,
+    pub index_reg_path: SharedString,
+    pub data_reg_path: SharedString,
 }
 
 /// Bank-selector reference for a BankField member. Mirrors
@@ -143,7 +147,7 @@ pub struct IndexFieldRef {
 #[derive(Clone, Debug)]
 pub struct BankFieldRef {
     /// Absolute path of the bank-selector field.
-    pub bank_reg_path: String,
+    pub bank_reg_path: SharedString,
     /// Constant value written before each access.
     pub bank_value: u64,
 }
@@ -176,12 +180,13 @@ impl From<EcTxnTimeout> for FieldAccessError {
 
 #[derive(Clone, Debug)]
 struct RegionArgs {
-    path: String,
-    scope: String,
+    path: SharedString,
+    scope: SharedString,
     offset: core::ops::Range<usize>,
     length: core::ops::Range<usize>,
 }
-static DEFERRED_REGIONS: IrqSafeSpinLock<Vec<RegionArgs>> = IrqSafeSpinLock::new(Vec::new());
+static DEFERRED_REGIONS: IrqSafeSpinLock<SharedVec<RegionArgs>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 // Bound nested operand/Field cycles as well as concurrent unresolved accesses.
 static REGION_RESOLUTIONS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
@@ -192,9 +197,11 @@ impl Drop for Resolution {
     }
 }
 
-static REGIONS: IrqSafeSpinLock<Vec<OpRegionInfo>> = IrqSafeSpinLock::new(Vec::new());
+static REGIONS: IrqSafeSpinLock<SharedVec<OpRegionInfo>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 
-static FIELDS: IrqSafeSpinLock<Vec<FieldInfo>> = IrqSafeSpinLock::new(Vec::new());
+static FIELDS: IrqSafeSpinLock<SharedVec<FieldInfo>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 
 /// The `Connection()` in force for a Field unit (ACPI 6.5 §19.6.15):
 /// the resource template a GeneralPurposeIo / GenericSerialBus field
@@ -202,9 +209,9 @@ static FIELDS: IrqSafeSpinLock<Vec<FieldInfo>> = IrqSafeSpinLock::new(Vec::new()
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldConnection {
     /// `Connection(GpioIo(...){...})`: the template bytes.
-    Inline(Vec<u8>),
+    Inline(SharedVec<u8>),
     /// `Connection(NAME)`: absolute path of a Name holding the template.
-    Named(String),
+    Named(SharedString),
 }
 
 /// Connection of a Field unit, with the unit's pin index: its position
@@ -219,8 +226,8 @@ pub struct FieldConnectionInfo {
 
 /// Field path -> connection, kept beside `FIELDS` so `FieldInfo`'s
 /// shape is unchanged.
-static FIELD_CONNECTIONS: IrqSafeSpinLock<Vec<(String, FieldConnectionInfo)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static FIELD_CONNECTIONS: IrqSafeSpinLock<SharedVec<(SharedString, FieldConnectionInfo)>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 
 /// A GeneralPurposeIo OpRegion handler (Linux
 /// `acpi_gpio_adr_space_handler`): `region_path` names the region (its
@@ -236,12 +243,19 @@ pub type GpioRegionHandler = fn(
     write: Option<u64>,
 ) -> Result<u64, FieldAccessError>;
 
-static GPIO_REGION_HANDLER: IrqSafeSpinLock<Option<GpioRegionHandler>> = IrqSafeSpinLock::new(None);
+static GPIO_REGION_HANDLER: IrqSafeSpinLock<Option<(GpioRegionHandler, DomainId)>> =
+    IrqSafeSpinLock::new(None);
 
 /// Install the GeneralPurposeIo OpRegion handler (the GPIO driver does
-/// this once its controllers are registered).
+/// this once its controllers are registered). It runs nested in
+/// DRIVER_3, the input/GPIO family domain.
 pub fn register_gpio_region_handler(handler: GpioRegionHandler) {
-    *GPIO_REGION_HANDLER.lock() = Some(handler);
+    register_gpio_region_handler_in_domain(handler, DomainId::DRIVER_3);
+}
+
+/// Install the GPIO handler running nested in `domain` at dispatch.
+pub fn register_gpio_region_handler_in_domain(handler: GpioRegionHandler, domain: DomainId) {
+    *GPIO_REGION_HANDLER.lock() = Some((handler, domain));
 }
 
 /// The connection recorded for the Field unit at `path`.
@@ -266,8 +280,8 @@ pub struct FieldAccessAttrib {
 /// Field path -> `AccessAs` attribute, for units declared after an
 /// `AccessAs` with a nonzero attribute. Kept beside `FIELDS` like
 /// `FIELD_CONNECTIONS`.
-static FIELD_ATTRIBS: IrqSafeSpinLock<Vec<(String, FieldAccessAttrib)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static FIELD_ATTRIBS: IrqSafeSpinLock<SharedVec<(SharedString, FieldAccessAttrib)>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 
 /// The `AccessAs` attribute recorded for the Field unit at `path`.
 pub fn field_access_attrib(path: &str) -> Option<FieldAccessAttrib> {
@@ -310,21 +324,33 @@ pub type SerialRegionHandler = fn(
     buffer: &mut [u8],
 ) -> Result<(), FieldAccessError>;
 
-static SMBUS_REGION_HANDLER: IrqSafeSpinLock<Option<SerialRegionHandler>> =
+static SMBUS_REGION_HANDLER: IrqSafeSpinLock<Option<(SerialRegionHandler, DomainId)>> =
     IrqSafeSpinLock::new(None);
-static IPMI_REGION_HANDLER: IrqSafeSpinLock<Option<SerialRegionHandler>> =
+static IPMI_REGION_HANDLER: IrqSafeSpinLock<Option<(SerialRegionHandler, DomainId)>> =
     IrqSafeSpinLock::new(None);
 
 /// Install the SMBus OpRegion handler (the SMBus host driver does this
-/// once its controller is up).
+/// once its controller is up). It runs nested in DRIVER_3, the
+/// I2C/SMBus family domain.
 pub fn register_smbus_region_handler(handler: SerialRegionHandler) {
-    *SMBUS_REGION_HANDLER.lock() = Some(handler);
+    register_smbus_region_handler_in_domain(handler, DomainId::DRIVER_3);
+}
+
+/// Install the SMBus handler running nested in `domain` at dispatch.
+pub fn register_smbus_region_handler_in_domain(handler: SerialRegionHandler, domain: DomainId) {
+    *SMBUS_REGION_HANDLER.lock() = Some((handler, domain));
 }
 
 /// Install the IPMI OpRegion handler (Linux `acpi_ipmi`; the BMC driver
-/// does this once its system interface answers).
+/// does this once its system interface answers). It runs nested in
+/// the ACPI/platform domain.
 pub fn register_ipmi_region_handler(handler: SerialRegionHandler) {
-    *IPMI_REGION_HANDLER.lock() = Some(handler);
+    register_ipmi_region_handler_in_domain(handler, DomainId::ACPI);
+}
+
+/// Install the IPMI handler running nested in `domain` at dispatch.
+pub fn register_ipmi_region_handler_in_domain(handler: SerialRegionHandler, domain: DomainId) {
+    *IPMI_REGION_HANDLER.lock() = Some((handler, domain));
 }
 
 /// Call a region handler that is not one of ACPICA's own: it may sleep or
@@ -333,7 +359,23 @@ pub fn register_ipmi_region_handler(handler: SerialRegionHandler) {
 fn call_handler<T>(
     handler: impl FnOnce() -> Result<T, FieldAccessError>,
 ) -> Result<T, FieldAccessError> {
-    crate::interpreter::unlocked(handler).map_err(|_| FieldAccessError::Timeout)?
+    call_handler_in(DomainId::ACPI, handler)
+}
+
+/// As [`call_handler`], nesting the handler family's domain for the
+/// call: EC/IPMI/PCC in ACPI, GPIO/SMBus/GenericSerialBus in
+/// DRIVER_3. The handler's domain-tagged allocations must not
+/// escape to the evaluating caller; values cross by copy through
+/// the shared field buffers.
+fn call_handler_in<T>(
+    domain: DomainId,
+    handler: impl FnOnce() -> Result<T, FieldAccessError>,
+) -> Result<T, FieldAccessError> {
+    crate::interpreter::unlocked(|| {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(domain);
+        handler()
+    })
+    .map_err(|_| FieldAccessError::Timeout)?
 }
 
 /// Hold the interpreter over one field access: ACPICA's "op_region access
@@ -344,10 +386,12 @@ fn enter_interpreter() -> Result<crate::sync::EvaluationScope, FieldAccessError>
     crate::sync::evaluation_scope().map_err(|_| FieldAccessError::Timeout)
 }
 
-fn serial_handler(space: RegionSpace) -> Option<(SerialRegionHandler, usize)> {
+fn serial_handler(space: RegionSpace) -> Option<(SerialRegionHandler, DomainId, usize)> {
     match space {
-        RegionSpace::SmBus => (*SMBUS_REGION_HANDLER.lock()).map(|h| (h, SMBUS_BUFFER_SIZE)),
-        RegionSpace::Ipmi => (*IPMI_REGION_HANDLER.lock()).map(|h| (h, IPMI_BUFFER_SIZE)),
+        RegionSpace::SmBus => {
+            (*SMBUS_REGION_HANDLER.lock()).map(|(h, d)| (h, d, SMBUS_BUFFER_SIZE))
+        }
+        RegionSpace::Ipmi => (*IPMI_REGION_HANDLER.lock()).map(|(h, d)| (h, d, IPMI_BUFFER_SIZE)),
         _ => None,
     }
 }
@@ -364,15 +408,15 @@ fn serial_field_access(
     field: &FieldInfo,
     region: &OpRegionInfo,
     write: Option<&[u8]>,
-) -> Option<Result<Vec<u8>, FieldAccessError>> {
+) -> Option<Result<SharedVec<u8>, FieldAccessError>> {
     if field.index_field.is_some() || field.bank_field.is_some() {
         return None;
     }
-    let (handler, size) = serial_handler(region.space)?;
+    let (handler, domain, size) = serial_handler(region.space)?;
     let Some(address) = region.offset.checked_add(field.bit_offset / 8) else {
         return Some(Err(FieldAccessError::Unsupported));
     };
-    let mut buffer = alloc::vec![0u8; size];
+    let mut buffer = crate::shared::shared_vec_of(core::iter::repeat_n(0u8, size));
     if let Some(source) = write {
         let n = source.len().min(size);
         buffer[..n].copy_from_slice(&source[..n]);
@@ -382,7 +426,7 @@ fn serial_field_access(
         address,
         attrib: field_access_attrib(&field.path).unwrap_or_default(),
     };
-    Some(call_handler(|| handler(region, access, &mut buffer)).map(|()| buffer))
+    Some(call_handler_in(domain, || handler(region, access, &mut buffer)).map(|()| buffer))
 }
 
 /// `true` when `path` is a Field unit of an SMBus or IPMI region with a
@@ -403,7 +447,10 @@ pub fn is_serial_field(path: &str) -> bool {
 /// as the handler left it (ACPICA `acpi_ex_write_serial_bus`; AML reads it
 /// back with `Store(Store(BUFF, FLD), BUFF)`). `None` when `path` is not
 /// such a field (see `is_serial_field`).
-pub fn write_serial_field(path: &str, data: &[u8]) -> Option<Result<Vec<u8>, FieldAccessError>> {
+pub fn write_serial_field(
+    path: &str,
+    data: &[u8],
+) -> Option<Result<SharedVec<u8>, FieldAccessError>> {
     let field = field_for(path)?;
     let region = region_for(&field.region_path)?;
     serial_field_access(&field, &region, Some(data))
@@ -418,19 +465,27 @@ pub fn write_serial_field(path: &str, data: &[u8]) -> Option<Result<Vec<u8>, Fie
 pub type PccRegionHandler =
     fn(region: &OpRegionInfo, buffer: &mut [u8]) -> Result<(), FieldAccessError>;
 
-static PCC_REGION_HANDLER: IrqSafeSpinLock<Option<PccRegionHandler>> = IrqSafeSpinLock::new(None);
+static PCC_REGION_HANDLER: IrqSafeSpinLock<Option<(PccRegionHandler, DomainId)>> =
+    IrqSafeSpinLock::new(None);
 
 /// Region path -> internal buffer. ACPICA gives each PCC region one
 /// zeroed buffer of the region's length; field reads and writes go to it.
-static PCC_BUFFERS: IrqSafeSpinLock<Vec<(String, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+static PCC_BUFFERS: IrqSafeSpinLock<SharedVec<(SharedString, SharedVec<u8>)>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 
 /// Largest PCC region buffered; PCC regions are a subspace's
 /// communication space, a page or so.
 const PCC_MAX_REGION: u64 = 0x1_0000;
 
-/// Install the PCC OpRegion handler (Linux `acpi_init_pcc`).
+/// Install the PCC OpRegion handler (Linux `acpi_init_pcc`). It runs
+/// nested in the ACPI/platform domain.
 pub fn register_pcc_region_handler(handler: PccRegionHandler) {
-    *PCC_REGION_HANDLER.lock() = Some(handler);
+    register_pcc_region_handler_in_domain(handler, DomainId::ACPI);
+}
+
+/// Install the PCC handler running nested in `domain` at dispatch.
+pub fn register_pcc_region_handler_in_domain(handler: PccRegionHandler, domain: DomainId) {
+    *PCC_REGION_HANDLER.lock() = Some((handler, domain));
 }
 
 /// ACPICA `MASTER_SUBSPACE_COMMAND`: a write that touches the command
@@ -459,7 +514,7 @@ fn pcc_span(field: &FieldInfo) -> (usize, usize) {
 /// Run `f` on the region's internal buffer, creating it on first use.
 fn with_pcc_buffer<R>(
     region: &OpRegionInfo,
-    f: impl FnOnce(&mut Vec<u8>) -> R,
+    f: impl FnOnce(&mut SharedVec<u8>) -> R,
 ) -> Result<R, FieldAccessError> {
     if region.length == 0 || region.length > PCC_MAX_REGION {
         return Err(FieldAccessError::Unsupported);
@@ -470,7 +525,7 @@ fn with_pcc_buffer<R>(
         None => {
             buffers.push((
                 region.path.clone(),
-                alloc::vec![0u8; region.length as usize],
+                crate::shared::shared_vec_of(core::iter::repeat_n(0u8, region.length as usize)),
             ));
             buffers.len() - 1
         }
@@ -485,13 +540,15 @@ pub fn is_pcc_field(path: &str) -> bool {
 
 /// Read a PCC field from the internal buffer (no handler call). `None`
 /// when `path` is not a PCC field.
-pub fn read_pcc_field(path: &str) -> Option<Result<Vec<u8>, FieldAccessError>> {
+pub fn read_pcc_field(path: &str) -> Option<Result<SharedVec<u8>, FieldAccessError>> {
     let field = field_for(path)?;
     let region = pcc_region(&field)?;
     let (off, len) = pcc_span(&field);
     Some(
-        with_pcc_buffer(&region, |buf| buf.get(off..off + len).map(<[u8]>::to_vec))
-            .and_then(|b| b.ok_or(FieldAccessError::Unsupported)),
+        with_pcc_buffer(&region, |buf| {
+            buf.get(off..off + len).map(crate::shared::shared_bytes)
+        })
+        .and_then(|b| b.ok_or(FieldAccessError::Unsupported)),
     )
 }
 
@@ -522,11 +579,11 @@ fn pcc_write(
     if !pcc_is_command(off) {
         return Ok(());
     }
-    let Some(handler) = *PCC_REGION_HANDLER.lock() else {
+    let Some((handler, domain)) = *PCC_REGION_HANDLER.lock() else {
         return Ok(());
     };
     let mut buffer = snapshot;
-    call_handler(|| handler(region, &mut buffer))?;
+    call_handler_in(domain, || handler(region, &mut buffer))?;
     with_pcc_buffer(region, |buf| *buf = buffer)
 }
 
@@ -1255,7 +1312,7 @@ pub fn read_field_value(path: &str) -> Result<crate::Value, FieldAccessError> {
 fn read_region_field(
     field: &FieldInfo,
     region: &OpRegionInfo,
-) -> Result<Vec<u8>, FieldAccessError> {
+) -> Result<crate::shared::SharedVec<u8>, FieldAccessError> {
     let width = access_unit_bytes(field.access_kind);
     let access_bits = (width * 8) as u64;
     let first = field.bit_offset / access_bits * access_bits;
@@ -1271,6 +1328,7 @@ fn read_region_field(
     extract_field_bits(field.bit_offset, field.bit_length, width, |offset| {
         read_unit(region, offset, width)
     })
+    .map(|bytes| crate::shared::shared_bytes(&bytes))
 }
 
 /// Copy each access unit's overlapping bits directly to the result. Packing
@@ -1328,7 +1386,7 @@ fn gpio_field_access(
         return None;
     }
     let conn = field_connection(&field.path)?;
-    let handler = (*GPIO_REGION_HANDLER.lock())?;
+    let (handler, domain) = (*GPIO_REGION_HANDLER.lock())?;
     let Ok(bits) = u16::try_from(field.bit_length) else {
         return Some(Err(FieldAccessError::TooWide));
     };
@@ -1346,7 +1404,7 @@ fn gpio_field_access(
             v & ((1u64 << bits) - 1)
         }
     });
-    Some(call_handler(|| {
+    Some(call_handler_in(domain, || {
         handler(&field.region_path, &template, conn.pin_index, bits, value)
     }))
 }
@@ -1613,7 +1671,7 @@ fn read_unit(
         // Stage::Device) walks region.path → parent device →
         // I2cSerialBus _CRS → bus registry → block_on(transfer).
         // No dispatcher installed (test build, no I2C) → 0.
-        RegionSpace::GenericSerialBus => call_handler(|| {
+        RegionSpace::GenericSerialBus => call_handler_in(DomainId::DRIVER_3, || {
             Ok(gsb_dispatch(
                 &region.path,
                 byte_offset_in_region,
@@ -1708,7 +1766,7 @@ fn write_unit(
         // A timed-out EC fails the write (see `ec_unit_write`).
         // One gated (burst, when multi-byte) span, as for reads.
         RegionSpace::EmbeddedCtl => ec_write_unit(byte_offset_in_region, width, val),
-        RegionSpace::GenericSerialBus => call_handler(|| {
+        RegionSpace::GenericSerialBus => call_handler_in(DomainId::DRIVER_3, || {
             let _ = gsb_dispatch(
                 &region.path,
                 byte_offset_in_region,
@@ -1819,7 +1877,7 @@ pub fn __reset_for_test() {
 /// address zero or a fabricated size.
 pub(crate) fn parse_op_region_after_name(
     p: &mut Parser<'_>,
-    path: String,
+    path: SharedString,
     scope: &str,
     end: usize,
     base: usize,
@@ -1844,7 +1902,7 @@ pub(crate) fn parse_op_region_after_name(
         None => {
             DEFERRED_REGIONS.lock().push(RegionArgs {
                 path: path.clone(),
-                scope: scope.into(),
+                scope: SharedString::from(scope),
                 offset: base + offset..base + middle,
                 length: base + middle..base + stop,
             });
@@ -1961,7 +2019,7 @@ pub(crate) fn parse_indirect_field_body(
 /// Read the DefBuffer of an inline `Connection()`: BufferOp, PkgLength,
 /// a constant BufferSize, then the template bytes. Leaves the cursor at
 /// the end of the buffer package.
-fn read_connection_buffer(p: &mut Parser<'_>, list_end: usize) -> Result<Vec<u8>, AmlError> {
+fn read_connection_buffer(p: &mut Parser<'_>, list_end: usize) -> Result<SharedVec<u8>, AmlError> {
     p.read_u8()?; // BufferOp
     let pkg_start = p.pos;
     let pkg_len = read_pkg_length(p)?;
@@ -1989,7 +2047,7 @@ fn read_connection_buffer(p: &mut Parser<'_>, list_end: usize) -> Result<Vec<u8>
     let bytes = &p.buf[p.pos..end];
     // A template never needs zero fill past its initializer, so a
     // larger BufferSize keeps just the bytes the package holds.
-    let out = bytes[..bytes.len().min(size)].to_vec();
+    let out = shared_bytes(&bytes[..bytes.len().min(size)]);
     p.pos = end;
     Ok(out)
 }
@@ -2066,6 +2124,7 @@ fn parse_field_list_full(
                 // Also push a namespace node so eval.rs find_node can
                 // resolve the NameSeg and route Field reads through
                 // oregion::read_field instead of falling through to 0.
+                let field_path = SharedString::from(field_path.as_str());
                 crate::push_field_node(field_path.clone());
                 if let Some(conn) = &connection {
                     let mut table = FIELD_CONNECTIONS.lock();
@@ -2086,7 +2145,7 @@ fn parse_field_list_full(
                 }
                 register_field(FieldInfo {
                     path: field_path,
-                    region_path: alloc::string::String::from(region_path),
+                    region_path: SharedString::from(region_path),
                     bit_offset: bit_cursor,
                     bit_length: bit_len,
                     access_kind,
@@ -2130,7 +2189,9 @@ fn parse_field_list_full(
                 connection = Some(if p.peek() == Some(0x11) {
                     FieldConnection::Inline(read_connection_buffer(p, pkg_end)?)
                 } else {
-                    FieldConnection::Named(read_name_string(p, parent)?)
+                    FieldConnection::Named(SharedString::from(
+                        read_name_string(p, parent)?.as_str(),
+                    ))
                 });
                 pin_index = 0;
             }

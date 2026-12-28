@@ -11,17 +11,19 @@
 //! for NULL package slots, and exoparg1.c / exresolv.c for rejecting their reads.
 //! Independently implemented Rust descriptors; allocation limits are NARF policy.
 
+use crate::shared::{try_shared_vec_of, SharedString, SharedVec};
 use crate::{AmlError, NameValue, Value};
-use alloc::{
-    string::String,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::sync::{Arc, Weak};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::SharedAlloc;
 
-pub(super) type Slot = Arc<IrqSafeSpinLock<Object>>;
-pub(super) type Bytes = Arc<IrqSafeSpinLock<Vec<u8>>>;
-type Elements = Arc<IrqSafeSpinLock<Vec<Object>>>;
+// Interpreter objects escape the ACPI domain (live namespace
+// values, package elements, references held by callers), so
+// their descriptors and payloads allocate on the shared seam,
+// never ACPI-tagged. See `crate::shared`.
+pub(super) type Slot = Arc<IrqSafeSpinLock<Object>, SharedAlloc>;
+pub(super) type Bytes = Arc<IrqSafeSpinLock<SharedVec<u8>>, SharedAlloc>;
+type Elements = Arc<IrqSafeSpinLock<SharedVec<Object>>, SharedAlloc>;
 // Serialize package edge admission with insertion, including stores into
 // different packages on different CPUs. No evaluation/region IO occurs here.
 static PACKAGE_STORE_GATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
@@ -38,24 +40,27 @@ pub(crate) enum Object {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Reference {
-    Slot(Weak<IrqSafeSpinLock<Object>>),
-    Named(String),
+    Slot(Weak<IrqSafeSpinLock<Object>, SharedAlloc>),
+    Named(SharedString),
     Byte(Bytes, usize),
     Element(Elements, usize),
 }
 
 impl Object {
-    pub(super) fn buffer(bytes: Vec<u8>) -> Self {
-        Self::Buffer(Arc::new(IrqSafeSpinLock::new(bytes)))
+    pub(super) fn buffer(bytes: SharedVec<u8>) -> Self {
+        Self::Buffer(Arc::new_in(IrqSafeSpinLock::new(bytes), SharedAlloc))
     }
-    pub(super) fn string(string: String) -> Self {
-        Self::String(Arc::new(IrqSafeSpinLock::new(string.into_bytes())))
+    pub(super) fn string(string: SharedString) -> Self {
+        Self::String(Arc::new_in(
+            IrqSafeSpinLock::new(string.into_bytes()),
+            SharedAlloc,
+        ))
     }
-    pub(super) fn package(values: Vec<Self>) -> Self {
-        Self::Package(Arc::new(IrqSafeSpinLock::new(values)))
+    pub(super) fn package(values: SharedVec<Self>) -> Self {
+        Self::Package(Arc::new_in(IrqSafeSpinLock::new(values), SharedAlloc))
     }
     pub(super) fn slot(value: Self) -> Slot {
-        Arc::new(IrqSafeSpinLock::new(value))
+        Arc::new_in(IrqSafeSpinLock::new(value), SharedAlloc)
     }
     pub(super) fn from_value(value: Value) -> Result<Self, AmlError> {
         Self::from_value_at(value, 0)
@@ -68,12 +73,11 @@ impl Object {
             Value::Integer(value) => Self::Integer(value),
             Value::String(value) => Self::string(value),
             Value::Buffer(value) => Self::buffer(value),
-            Value::Package(values) => Self::package(
+            Value::Package(values) => Self::package(try_shared_vec_of(
                 values
                     .into_iter()
-                    .map(|v| Self::from_value_at(v, depth + 1))
-                    .collect::<Result<_, _>>()?,
-            ),
+                    .map(|v| Self::from_value_at(v, depth + 1)),
+            )?),
         })
     }
     pub(super) fn snapshot(&self) -> Result<Value, AmlError> {
@@ -99,12 +103,11 @@ impl Object {
             Self::Reference(Reference::Named(path)) => Value::String(path.clone()),
             Self::Package(elements) => {
                 let elements = elements.lock().clone();
-                Value::Package(
+                Value::Package(try_shared_vec_of(
                     elements
                         .iter()
-                        .map(|v| v.snapshot_with_named_references_at(depth + 1))
-                        .collect::<Result<_, _>>()?,
-                )
+                        .map(|v| v.snapshot_with_named_references_at(depth + 1)),
+                )?)
             }
             Self::Reference(reference) => reference
                 .read()?
@@ -119,18 +122,13 @@ impl Object {
         Ok(match self {
             Self::Uninitialized => return Err(AmlError::UninitializedElement),
             Self::Integer(value) => Value::Integer(*value),
-            Self::String(bytes) => {
-                Value::String(String::from_utf8_lossy(&bytes.lock()).into_owned())
-            }
+            Self::String(bytes) => Value::String(SharedString::from_utf8_lossy(&bytes.lock())),
             Self::Buffer(bytes) => Value::Buffer(bytes.lock().clone()),
             Self::Package(elements) => {
                 let elements = elements.lock().clone();
-                Value::Package(
-                    elements
-                        .iter()
-                        .map(|v| v.snapshot_at(depth + 1))
-                        .collect::<Result<_, _>>()?,
-                )
+                Value::Package(try_shared_vec_of(
+                    elements.iter().map(|v| v.snapshot_at(depth + 1)),
+                )?)
             }
             Self::Reference(reference) => reference.read()?.snapshot_at(depth + 1)?,
         })
@@ -164,18 +162,16 @@ impl Object {
         Ok(match self {
             Self::Uninitialized => Self::Uninitialized,
             Self::Integer(value) => Self::Integer(*value),
-            Self::String(bytes) => {
-                Self::String(Arc::new(IrqSafeSpinLock::new(bytes.lock().clone())))
-            }
+            Self::String(bytes) => Self::String(Arc::new_in(
+                IrqSafeSpinLock::new(bytes.lock().clone()),
+                SharedAlloc,
+            )),
             Self::Buffer(bytes) => Self::buffer(bytes.lock().clone()),
             Self::Package(values) => {
                 let values = values.lock().clone();
-                Self::package(
-                    values
-                        .iter()
-                        .map(|value| value.copy_at(depth + 1))
-                        .collect::<Result<_, _>>()?,
-                )
+                Self::package(try_shared_vec_of(
+                    values.iter().map(|value| value.copy_at(depth + 1)),
+                )?)
             }
             Self::Reference(reference) => Self::Reference(reference.clone()),
         })
@@ -239,18 +235,15 @@ impl Object {
         Ok(match self {
             Self::Uninitialized => NameValue::Uninitialized,
             Self::Integer(value) => NameValue::Integer(*value),
-            Self::String(bytes) => {
-                NameValue::String(String::from_utf8_lossy(&bytes.lock()).into_owned())
-            }
+            Self::String(bytes) => NameValue::String(SharedString::from_utf8_lossy(&bytes.lock())),
             Self::Buffer(bytes) => NameValue::Buffer(bytes.lock().clone()),
             Self::Package(elements) => {
                 let elements = elements.lock().clone();
-                NameValue::Package(
+                NameValue::Package(try_shared_vec_of(
                     elements
                         .iter()
-                        .map(|value| value.name_snapshot_at(depth + 1))
-                        .collect::<Result<_, _>>()?,
-                )
+                        .map(|value| value.name_snapshot_at(depth + 1)),
+                )?)
             }
             Self::Reference(reference) => reference.read()?.name_snapshot_at(depth + 1)?,
         })

@@ -128,7 +128,7 @@ fn smoke_acpi_scan_id_formats() -> TestResult {
         check(class_code(&cls).as_deref() == Some("010601"), "_CLS")?;
         let short = Value::Package(alloc::vec![
             Value::Integer(0x0c),
-            Value::String(String::new())
+            Value::String(crate::shared::SharedString::new())
         ]);
         check(
             class_code(&short).as_deref() == Some("0C0000"),

@@ -158,6 +158,23 @@ pub fn spawn_in_domain<F: Future<Output=()> + Send + 'static>(
 pub fn spawn_stackful_in_domain<F: Future<Output=()> + Send + 'static>(
     f: F, domain: DomainId,
 ) -> TaskId;
+pub fn spawn_stackful_on_boot_cpu_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+pub fn spawn_on_boot_cpu_in_domain<F: Future<Output=()> + Send + 'static>(
+    f: F, domain: DomainId,
+) -> TaskId;
+/// Nested crossing (#4011 S4): enter `domain` from inside another
+/// domain scope (or FRAME). Rights are single-domain plus FRAME,
+/// never a union: the displaced domain's rights and reported byte
+/// are saved and restored on drop, and entering FRAME is a real
+/// FRAME-only narrowing. Same-domain nesting is a no-op. On a
+/// stackful task the scope is non-pinning task context and may span
+/// sleeps/parks/preemption/migration/awaits; otherwise it is the
+/// pinned synchronous shape. Cross-family data travels on the
+/// shared allocation seam or by copy, never by widening rights.
+pub struct NestedDomainScope;
+impl NestedDomainScope { pub fn enter(domain: DomainId) -> Self; }
 /// Gives `f` back, unpolled, when there is no memory for a kernel stack.
 pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
     f: F,
@@ -2732,7 +2749,9 @@ to their domain; a spendthrift domain is throttled, not its individual tasks.
 
 Default budgets:
 - `DOMAIN_FRAME / CAPS / MEMORY_MGR` — uncapped (TCB).
-- Driver domains — 100 ms / sec / CPU each (tunable).
+- Driver domains and ACPI (7) — 100 ms / sec / CPU each (tunable). ACPI
+  slab quota is the default capped per-domain limit, root-raisable;
+  namespace/result allocation is on the shared seam, not the ACPI slab.
 - `DOMAIN_USERSPACE_K` — uncapped per-task; per-process caps
   set by `process/`.
 

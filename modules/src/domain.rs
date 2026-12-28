@@ -119,6 +119,12 @@ pub fn install_standard_domains() {
     register_domain("driver4", DomainId::DRIVER_4);
     register_domain("bpf", DomainId::BPF);
     register_domain("scratch", DomainId::SCRATCH);
+    // ACPI/platform/thermal (#4011 S4): key 7, reclaimed from the
+    // reserved-but-unused OBSERVE. Platform modules already
+    // declared `target_domain: "platform"` with no registered
+    // name to resolve it; both spellings land here.
+    register_domain("acpi", DomainId::ACPI);
+    register_domain("platform", DomainId::ACPI);
     // Named aliases for the common driver subsystems.
     register_domain("net", DomainId::DRIVER_0);
     register_domain("block", DomainId::DRIVER_1);

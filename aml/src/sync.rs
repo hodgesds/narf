@@ -28,9 +28,7 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
-use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
@@ -38,7 +36,10 @@ use core::task::{Context, Poll};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::shared::{shared_vec, SharedString, SharedVec};
 use crate::{AmlError, NodeKind};
+use narf_lib::id::DomainId;
+use narf_memory::SharedAlloc;
 
 /// ACPICA's OS-thread identity. Boot evaluation has no scheduler TaskId, so
 /// its CPU identity uses a disjoint enum tag rather than a colliding sentinel.
@@ -75,7 +76,7 @@ pub const MAX_INDEFINITE_WAIT_MS: u64 = 5_000;
 
 /// Runtime state for a single AML Mutex object.
 pub struct MutexState {
-    pub path: String,
+    pub path: SharedString,
     /// `SyncLevel` of the declaration.
     pub sync_level: u8,
     /// These two fields are published/released together under MUTEXES.
@@ -101,7 +102,7 @@ impl core::fmt::Debug for MutexState {
 
 /// Runtime state for a single AML Event object.
 pub struct EventState {
-    pub path: String,
+    pub path: SharedString,
     /// Signal count: 0 = not signaled, >0 = signaled (Wait consumes one).
     pub signaled: AtomicU32,
 }
@@ -120,8 +121,13 @@ impl core::fmt::Debug for EventState {
 pub type NotifyHandler = fn(target: &str, value: u64);
 
 struct NotifyEntry {
-    path: String,
+    path: SharedString,
     handler: NotifyHandler,
+    /// Domain the handler runs in, nested at dispatch. The
+    /// registry is shared-seam, so registration from any domain
+    /// is safe; the handler's own allocations are tagged with
+    /// this domain and must not escape to the evaluating caller.
+    domain: DomainId,
 }
 
 impl core::fmt::Debug for NotifyEntry {
@@ -134,13 +140,19 @@ impl core::fmt::Debug for NotifyEntry {
 
 // ── Global statics ────────────────────────────────────────────────────────────
 
-static MUTEXES: IrqSafeSpinLock<Vec<MutexState>> = IrqSafeSpinLock::new(Vec::new());
-static EVENTS: IrqSafeSpinLock<Vec<EventState>> = IrqSafeSpinLock::new(Vec::new());
+// Every runtime registry allocates on the shared seam: entries
+// are created by whichever domain evaluates or registers first
+// and read by all of them.
+static MUTEXES: IrqSafeSpinLock<SharedVec<MutexState>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
+static EVENTS: IrqSafeSpinLock<SharedVec<EventState>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 static EVALUATIONS: IrqSafeSpinLock<Evaluations> = IrqSafeSpinLock::new(Evaluations {
-    running: Vec::new(),
+    running: SharedVec::new_in(SharedAlloc),
     closed: None,
 });
-static HANDLERS: IrqSafeSpinLock<Vec<NotifyEntry>> = IrqSafeSpinLock::new(Vec::new());
+static HANDLERS: IrqSafeSpinLock<SharedVec<NotifyEntry>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 
 /// `struct acpi_thread_state`, one per owner that is evaluating AML.
 #[derive(Debug)]
@@ -150,12 +162,12 @@ struct Evaluation {
     depth: u32,
     /// `current_sync_level` of the innermost evaluation.
     sync_level: u8,
-    budget: Arc<crate::budget::ExecutionBudget>,
+    budget: Arc<crate::budget::ExecutionBudget, SharedAlloc>,
 }
 
 #[derive(Debug)]
 struct Evaluations {
-    running: Vec<Evaluation>,
+    running: SharedVec<Evaluation>,
     /// Set from [`stop_evaluations`] to [`allow_evaluations`].
     closed: Option<Closed>,
 }
@@ -209,11 +221,24 @@ pub(crate) struct EvaluationScope {
     /// The sync level of the evaluation around this one.
     outer_level: u8,
     interpreter: Option<crate::interpreter::Entered>,
+    /// AML evaluates in the ACPI domain whoever called it: a
+    /// driver task, syscall context, boot, or a module through
+    /// the AML kabi export (which then holds ACPI+FRAME, never
+    /// its own domain, and cannot be widened to FRAME by
+    /// evaluating). Results and namespace objects are
+    /// shared-seam, so they escape safely; region and Notify
+    /// handlers nest their own domains from inside. Dropped
+    /// after `run_notifies` in the `Drop` impl, so handlers
+    /// nest from ACPI.
+    domain: Option<narf_scheduler::domain_scope::NestedDomainScope>,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 pub(crate) fn evaluation_scope() -> Result<EvaluationScope, AmlError> {
     let mut scope = begin_evaluation()?;
+    scope.domain = Some(narf_scheduler::domain_scope::NestedDomainScope::enter(
+        DomainId::ACPI,
+    ));
     scope.interpreter = Some(crate::interpreter::enter()?);
     Ok(scope)
 }
@@ -221,7 +246,7 @@ pub(crate) fn evaluation_scope() -> Result<EvaluationScope, AmlError> {
 /// Snapshot once per evaluator frame, outside the opcode loop. Public reentry
 /// (including a region helper evaluating AML) shares its owner's budget.
 /// Parser-only decoding outside an evaluation gets a separate bounded walk.
-pub(crate) fn execution_budget() -> Arc<crate::budget::ExecutionBudget> {
+pub(crate) fn execution_budget() -> Arc<crate::budget::ExecutionBudget, SharedAlloc> {
     let owner = execution_owner();
     let budget = EVALUATIONS
         .lock()
@@ -229,7 +254,7 @@ pub(crate) fn execution_budget() -> Arc<crate::budget::ExecutionBudget> {
         .iter()
         .find(|evaluation| evaluation.owner == owner)
         .map(|evaluation| Arc::clone(&evaluation.budget));
-    budget.unwrap_or_else(|| Arc::new(crate::budget::ExecutionBudget::new()))
+    budget.unwrap_or_else(|| Arc::new_in(crate::budget::ExecutionBudget::new(), SharedAlloc))
 }
 
 /// An [`EvaluationScope`] without the interpreter. Waits while a system sleep
@@ -298,7 +323,7 @@ fn try_begin_evaluation(owner: ExecutionOwner, synchronous: bool) -> Option<Eval
             owner,
             depth: 1,
             sync_level: 0,
-            budget: Arc::new(crate::budget::ExecutionBudget::new()),
+            budget: Arc::new_in(crate::budget::ExecutionBudget::new(), SharedAlloc),
         });
         0
     };
@@ -306,6 +331,7 @@ fn try_begin_evaluation(owner: ExecutionOwner, synchronous: bool) -> Option<Eval
         owner,
         outer_level,
         interpreter: None,
+        domain: None,
         _not_send: core::marker::PhantomData,
     })
 }
@@ -456,7 +482,7 @@ fn ensure_mutex(path: &str) -> Result<(), AmlError> {
     // Double-check (benign on single-CPU but good hygiene).
     if !g.iter().any(|m| m.path == path) {
         g.push(MutexState {
-            path: String::from(path),
+            path: SharedString::from(path),
             sync_level,
             owner: None,
             depth: 0,
@@ -482,7 +508,7 @@ fn ensure_event(path: &str) -> Result<(), AmlError> {
     let mut g = EVENTS.lock();
     if !g.iter().any(|e| e.path == path) {
         g.push(EventState {
-            path: String::from(path),
+            path: SharedString::from(path),
             signaled: AtomicU32::new(0),
         });
     }
@@ -866,11 +892,30 @@ pub fn reset(path: &str) -> Result<(), AmlError> {
 
 /// Register a handler for Notify events targeting `target_path`.
 /// Multiple handlers for the same path are all called in order.
+/// The handler runs nested in the ACPI domain; a handler owned
+/// by another family registers with
+/// [`register_notify_handler_in_domain`] instead.
 pub fn register_notify_handler(target_path: &str, handler: NotifyHandler) {
+    register_notify_handler_in_domain(target_path, handler, DomainId::ACPI);
+}
+
+/// Register a Notify handler that runs nested in `domain` at
+/// dispatch: input/hotkey handlers in DRIVER_3, the module shim
+/// in FRAME (it re-nests the module's own domain per call), the
+/// platform/power family in ACPI. The handler reports by value,
+/// queues work, or re-evaluates AML (which re-nests ACPI); its
+/// domain-tagged allocations must not escape to the caller that
+/// queued the Notify.
+pub fn register_notify_handler_in_domain(
+    target_path: &str,
+    handler: NotifyHandler,
+    domain: DomainId,
+) {
     let mut g = HANDLERS.lock();
     g.push(NotifyEntry {
-        path: String::from(target_path),
+        path: SharedString::from(target_path),
         handler,
+        domain,
     });
 }
 
@@ -897,14 +942,18 @@ pub fn unregister_notify_handler(target_path: &str, handler: NotifyHandler) -> b
 pub fn dispatch_notify(target_path: &str, value: u64) {
     // Collect matching handlers without holding the lock while calling
     // them (avoids reentrancy issues with recursive AML evaluation).
-    let handlers: Vec<NotifyHandler> = {
+    let handlers: SharedVec<(NotifyHandler, DomainId)> = {
         let g = HANDLERS.lock();
-        g.iter()
-            .filter(|e| e.path == target_path)
-            .map(|e| e.handler)
-            .collect()
+        let mut out = shared_vec();
+        out.extend(
+            g.iter()
+                .filter(|e| e.path == target_path)
+                .map(|e| (e.handler, e.domain)),
+        );
+        out
     };
-    for h in handlers {
+    for (h, domain) in handlers {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(domain);
         h(target_path, value);
     }
 }
@@ -921,10 +970,11 @@ struct Notifies {
     owner: ExecutionOwner,
     /// The owner is running them.
     running: bool,
-    events: VecDeque<(String, u64)>,
+    events: VecDeque<(SharedString, u64), SharedAlloc>,
 }
 
-static NOTIFIES: IrqSafeSpinLock<Vec<Notifies>> = IrqSafeSpinLock::new(Vec::new());
+static NOTIFIES: IrqSafeSpinLock<SharedVec<Notifies>> =
+    IrqSafeSpinLock::new(SharedVec::new_in(SharedAlloc));
 
 /// The AML `Notify` operator (`acpi_ev_queue_notify_request`). As in ACPICA
 /// the handlers do not run inside the method: they run when the evaluation is
@@ -937,13 +987,17 @@ pub(crate) fn queue_notify(target_path: &str, value: u64) {
         return;
     }
     let owner = execution_owner();
-    let event = (String::from(target_path), value);
+    let event = (SharedString::from(target_path), value);
     let mut notifies = NOTIFIES.lock();
     let Some(index) = notifies.iter().position(|n| n.owner == owner) else {
         notifies.push(Notifies {
             owner,
             running: false,
-            events: VecDeque::from([event]),
+            events: {
+                let mut events = VecDeque::new_in(SharedAlloc);
+                events.push_back(event);
+                events
+            },
         });
         return;
     };
@@ -1167,7 +1221,7 @@ pub(crate) struct SyncFixture {
 impl SyncFixture {
     pub(crate) fn mutex(path: &'static str) -> Self {
         MUTEXES.lock().push(MutexState {
-            path: String::from(path),
+            path: SharedString::from(path),
             sync_level: 0,
             owner: None,
             depth: 0,
@@ -1178,7 +1232,7 @@ impl SyncFixture {
     }
     fn event(path: &'static str) -> Self {
         EVENTS.lock().push(EventState {
-            path: String::from(path),
+            path: SharedString::from(path),
             signaled: AtomicU32::new(0),
         });
         Self { path }

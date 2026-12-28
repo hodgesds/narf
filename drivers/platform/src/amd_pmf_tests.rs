@@ -215,13 +215,17 @@ fn take(log: &Log) -> Vec<Ev> {
 // ── Tests ────────────────────────────────────────────────────────────
 
 fn smoke_pmf_store_buffer_checks() -> TestResult {
-    let ok = Value::Buffer(alloc::vec![4, 0, 0xaa, 0xbb, 0xcc]);
+    let ok = Value::Buffer(narf_aml::shared_vec_of([4, 0, 0xaa, 0xbb, 0xcc]));
     let cases: [(Value, usize, Result<Vec<u8>, FwError>); 4] = [
         (Value::Integer(3), 2, Err(FwError::BadBuffer)),
-        (Value::Buffer(alloc::vec![1]), 1, Err(FwError::BadBuffer)),
+        (
+            Value::Buffer(narf_aml::shared_vec_of([1])),
+            1,
+            Err(FwError::BadBuffer),
+        ),
         // Header claims more than the buffer holds.
         (
-            Value::Buffer(alloc::vec![9, 0, 1, 2]),
+            Value::Buffer(narf_aml::shared_vec_of([9, 0, 1, 2])),
             2,
             Err(FwError::BadBuffer),
         ),

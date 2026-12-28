@@ -73,9 +73,15 @@ struct AcpiTransport {
 }
 impl AcpiTransport {
     fn dsm(&self, function: u64) -> Result<(), Error> {
-        narf_aml::eval::evaluate_dsm(&self.path, UUID, 1, function, Value::Package(Vec::new()))
-            .map(|_| ())
-            .map_err(|_| Error::Io)
+        narf_aml::eval::evaluate_dsm(
+            &self.path,
+            UUID,
+            1,
+            function,
+            Value::Package(narf_aml::shared_vec()),
+        )
+        .map(|_| ())
+        .map_err(|_| Error::Io)
     }
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error> {
         if offset
@@ -278,7 +284,7 @@ pub(crate) fn probe() -> narf_init::InitResult {
         };
         let path = node.path;
         let transport = AcpiTransport {
-            path: path.clone(),
+            path: path.to_string(),
             mapping,
             len: len as usize,
         };
@@ -295,7 +301,11 @@ pub(crate) fn probe() -> narf_init::InitResult {
         // a Notify. The PM gate excludes AML/CCI access while firmware
         // is asleep.
         let kick = register_notify_kick(&path);
-        narf_aml::sync::register_notify_handler(&path, ucsi_notify_handler);
+        narf_aml::sync::register_notify_handler_in_domain(
+            &path,
+            ucsi_notify_handler,
+            narf_lib::id::DomainId::DRIVER_3,
+        );
         // On its own stack: the mailbox methods are AML, which sleeps for the
         // EC and for AML mutexes.
         narf_scheduler::spawn_stackful(async move {

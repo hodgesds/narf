@@ -364,72 +364,82 @@ fn start_service(epoch: u64, card: u32, engine: &Arc<submit::Navi31Submitter>) {
     SERVICE.store(epoch, Ordering::Release);
     crate::amdgpu_vmid::track_ih_drains(true);
     let weak = Arc::downgrade(engine);
-    narf_scheduler::spawn(async move {
-        loop {
-            if SERVICE.load(Ordering::Acquire) != epoch {
-                return;
-            }
-            let Some(engine) = weak.upgrade() else { return };
-            let result = {
-                let mut owner = crate::amdgpu_platform::graphics_owner().await;
+    // Declared DRIVER_2 (#4011 S4): card registration
+    // (`ensure_card`, heap/table registration in `register`) is
+    // the FRAME bind phase and completes before this service
+    // spawns. BOs are created in syscall context on the shared
+    // heap, so they escape safely; the service touches GPU
+    // client state in DRIVER_2 and completions/fences cross by
+    // value/atomic.
+    narf_scheduler::spawn_in_domain(
+        async move {
+            loop {
                 if SERVICE.load(Ordering::Acquire) != epoch {
                     return;
                 }
-                owner
-                    .get_phoenix()
-                    .ok_or(crate::amdgpu_phoenix_boot::Error::Busy)
-                    .and_then(|boot| boot.pump_clients())
-            };
-            let pumped = match result {
-                Ok(pumped) => pumped,
-                Err(error) => {
-                    use core::fmt::Write as _;
-                    // A ring in an unknown state needs a reset, whose rebuilt
-                    // owner starts its own service. A device that is gone
-                    // cannot be reset.
-                    let reset =
-                        !error.device_lost() && crate::amdgpu_platform::gpu_recovery_enabled();
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "amdgpu: phoenix IH service failed {error:?}; {}",
-                        if reset {
-                            "resetting the GPU"
-                        } else {
-                            "client queues withdrawn"
-                        }
-                    );
-                    if reset {
-                        engine.request_reset();
-                    } else {
-                        submit::Navi31Submitter::unregister(card);
+                let Some(engine) = weak.upgrade() else { return };
+                let result = {
+                    let mut owner = crate::amdgpu_platform::graphics_owner().await;
+                    if SERVICE.load(Ordering::Acquire) != epoch {
+                        return;
                     }
+                    owner
+                        .get_phoenix()
+                        .ok_or(crate::amdgpu_phoenix_boot::Error::Busy)
+                        .and_then(|boot| boot.pump_clients())
+                };
+                let pumped = match result {
+                    Ok(pumped) => pumped,
+                    Err(error) => {
+                        use core::fmt::Write as _;
+                        // A ring in an unknown state needs a reset, whose rebuilt
+                        // owner starts its own service. A device that is gone
+                        // cannot be reset.
+                        let reset =
+                            !error.device_lost() && crate::amdgpu_platform::gpu_recovery_enabled();
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "amdgpu: phoenix IH service failed {error:?}; {}",
+                            if reset {
+                                "resetting the GPU"
+                            } else {
+                                "client queues withdrawn"
+                            }
+                        );
+                        if reset {
+                            engine.request_reset();
+                        } else {
+                            submit::Navi31Submitter::unregister(card);
+                        }
+                        return;
+                    }
+                };
+                for ring in (0..submit::RING_IDS).filter(|&ring| pumped.hung[ring]) {
+                    engine.ring_fault(ring);
+                }
+                if !engine.poll_clients() {
                     return;
                 }
-            };
-            for ring in (0..submit::RING_IDS).filter(|&ring| pumped.hung[ring]) {
-                engine.ring_fault(ring);
+                if pumped.pending {
+                    narf_scheduler::yield_now().await;
+                } else {
+                    // Idle: park on the fence change sequence, capped at the
+                    // old 1 ms poll so a lost notify still bounds staleness.
+                    // Host IH interrupts stay disabled (the owner polls), so
+                    // this cap is also the EOP discovery bound until the MSI
+                    // route is enabled and hardware-validated.
+                    // Captured after this pass's own poll_clients notify, so
+                    // only a later submission/EOP wakes the park.
+                    crate::amdgpu_fence_navi22::wait_change(
+                        crate::amdgpu_fence_navi22::change_sequence(),
+                        narf_time::monotonic_ns().saturating_add(1_000_000),
+                    )
+                    .await;
+                }
             }
-            if !engine.poll_clients() {
-                return;
-            }
-            if pumped.pending {
-                narf_scheduler::yield_now().await;
-            } else {
-                // Idle: park on the fence change sequence, capped at the
-                // old 1 ms poll so a lost notify still bounds staleness.
-                // Host IH interrupts stay disabled (the owner polls), so
-                // this cap is also the EOP discovery bound until the MSI
-                // route is enabled and hardware-validated.
-                // Captured after this pass's own poll_clients notify, so
-                // only a later submission/EOP wakes the park.
-                crate::amdgpu_fence_navi22::wait_change(
-                    crate::amdgpu_fence_navi22::change_sequence(),
-                    narf_time::monotonic_ns().saturating_add(1_000_000),
-                )
-                .await;
-            }
-        }
-    });
+        },
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 /// Publish only after the preamble and production packet probes completed.
 /// A failed/cancelled future keeps the backend in the coordinator; it never

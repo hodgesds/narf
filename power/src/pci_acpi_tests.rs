@@ -51,7 +51,7 @@ fn namespace(endpoint: bool) -> Arc<Model> {
         ("\\_SB.PCI0", Obj::Device),
         (
             "\\_SB.PCI0._HID",
-            Obj::Value(Value::String("PNP0A08".into()))
+            Obj::Value(Value::String(narf_aml::SharedString::from("PNP0A08")))
         ),
         ("\\_SB.PCI0.RP01", Obj::Device),
         ("\\_SB.PCI0.RP01._ADR", int(0x001c_0000)),
@@ -350,12 +350,12 @@ fn smoke_power_acpi_pci_irq_lookup_walks_bridges_and_links() -> TestResult {
         pkg(&rows
             .iter()
             .map(|(a, p, s, i)| {
-                Value::Package(alloc::vec![
+                Value::Package(narf_aml::shared_vec_of([
                     Value::Integer(*a),
                     Value::Integer(*p),
                     s.clone(),
                     Value::Integer(*i),
-                ])
+                ]))
             })
             .collect::<Vec<_>>())
     };
@@ -365,7 +365,7 @@ fn smoke_power_acpi_pci_irq_lookup_walks_bridges_and_links() -> TestResult {
             ("\\_SB.PCI0", Obj::Device),
             (
                 "\\_SB.PCI0._HID",
-                Obj::Value(Value::String("PNP0A08".into())),
+                Obj::Value(Value::String(narf_aml::SharedString::from("PNP0A08"))),
             ),
             (
                 "\\_SB.PCI0._PRT",
@@ -384,9 +384,9 @@ fn smoke_power_acpi_pci_irq_lookup_walks_bridges_and_links() -> TestResult {
             (
                 "\\_SB.LNKB._CRS",
                 // ExtendedInterrupt (ResourceConsumer, Level, ActiveHigh) {17}
-                Obj::Value(Value::Buffer(alloc::vec![
+                Obj::Value(Value::Buffer(narf_aml::shared_vec_of([
                     0x89, 0x06, 0x00, 0x01, 0x01, 0x11, 0x00, 0x00, 0x00, 0x79, 0x00,
-                ])),
+                ]))),
             ),
         ],
         &[],
@@ -479,22 +479,22 @@ fn smoke_power_acpi_pci_link_allocate_from_prs() -> TestResult {
         pkg(&rows
             .iter()
             .map(|(a, p, l)| {
-                Value::Package(alloc::vec![
+                Value::Package(narf_aml::shared_vec_of([
                     Value::Integer(*a),
                     Value::Integer(*p),
-                    Value::String((*l).into()),
+                    Value::String(narf_aml::SharedString::from(*l)),
                     Value::Integer(0),
-                ])
+                ]))
             })
             .collect::<Vec<_>>())
     };
-    let buf = |b: &[u8]| Obj::Value(Value::Buffer(b.to_vec()));
+    let buf = |b: &[u8]| Obj::Value(Value::Buffer(narf_aml::shared_bytes(b)));
     let model = Model::new(
         &[
             ("\\_SB.PCI0", Obj::Device),
             (
                 "\\_SB.PCI0._HID",
-                Obj::Value(Value::String("PNP0A08".into())),
+                Obj::Value(Value::String(narf_aml::SharedString::from("PNP0A08"))),
             ),
             (
                 "\\_SB.PCI0._PRT",

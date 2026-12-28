@@ -582,7 +582,7 @@ fn smoke_battery_hook_hp_acer() -> TestResult {
             })
             .method(ACER_WM, move |a| match int(a, 1) {
                 19 => ret(3031),
-                20 => Ok(Some(Value::Buffer(vec![
+                20 => Ok(Some(Value::Buffer(narf_aml::shared_vec_of([
                     1,
                     0,
                     0,
@@ -591,12 +591,12 @@ fn smoke_battery_hook_hp_acer() -> TestResult {
                     0,
                     0,
                     0,
-                ]))),
+                ])))),
                 21 => {
                     if let Some(Value::Buffer(b)) = a.get(2) {
                         hl.store(u64::from(b[2]), Ordering::Release);
                     }
-                    Ok(Some(Value::Buffer(vec![0; 4])))
+                    Ok(Some(Value::Buffer(narf_aml::shared_vec_of([0; 4]))))
                 }
                 _ => Err(AmlError::MethodNotFound),
             }),

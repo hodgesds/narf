@@ -140,7 +140,7 @@ pub fn irq_from_resources(items: &[ResourceItem]) -> Option<AcpiIrq> {
                 wake,
                 ..
             } => pins.first().map(|&pin| AcpiIrq::Gpio {
-                controller: resource_source.clone(),
+                controller: resource_source.to_string(),
                 pin,
                 wake_capable: *wake,
             }),
@@ -218,7 +218,7 @@ pub fn dsd_device_properties(dsd: &Value) -> Vec<(String, Value)> {
         for prop in props {
             if let Value::Package(kv) = prop {
                 if let [Value::String(key), value] = kv.as_slice() {
-                    out.push((key.clone(), value.clone()));
+                    out.push((key.to_string(), value.clone()));
                 }
             }
         }
@@ -239,11 +239,11 @@ fn dsd_compatible(handle: &str) -> Vec<String> {
         .find(|(name, _)| name == "compatible")
         .map(|(_, value)| value);
     match value {
-        Some(Value::String(s)) => alloc::vec![s],
+        Some(Value::String(s)) => alloc::vec![s.to_string()],
         Some(Value::Package(list)) => list
             .into_iter()
             .filter_map(|v| match v {
-                Value::String(s) => Some(s),
+                Value::String(s) => Some(s.to_string()),
                 _ => None,
             })
             .collect(),

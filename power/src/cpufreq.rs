@@ -2541,36 +2541,35 @@ mod smoke_tests {
     /// Builds the canonical 3-state table (max / mid / min) and
     /// verifies each field lines up with ACPI 6.5 §8.4.4.2.
     fn smoke_cpufreq_pss_decode() -> TestResult {
-        use alloc::vec;
         use narf_aml::Value;
 
         // 3-state table: 3500/2200/800 MHz at decreasing power.
-        let pss = Value::Package(vec![
-            Value::Package(vec![
+        let pss = Value::Package(narf_aml::shared_vec_of([
+            Value::Package(narf_aml::shared_vec_of([
                 Value::Integer(3500),   // CoreFreq MHz
                 Value::Integer(15_000), // Power mW
                 Value::Integer(10),     // TransitionLatency µs
                 Value::Integer(10),     // BusMasterLatency µs
                 Value::Integer(0xA1),   // Control
                 Value::Integer(0xA1),   // Status
-            ]),
-            Value::Package(vec![
+            ])),
+            Value::Package(narf_aml::shared_vec_of([
                 Value::Integer(2200),
                 Value::Integer(7_500),
                 Value::Integer(10),
                 Value::Integer(10),
                 Value::Integer(0xA2),
                 Value::Integer(0xA2),
-            ]),
-            Value::Package(vec![
+            ])),
+            Value::Package(narf_aml::shared_vec_of([
                 Value::Integer(800),
                 Value::Integer(2_000),
                 Value::Integer(10),
                 Value::Integer(10),
                 Value::Integer(0xA3),
                 Value::Integer(0xA3),
-            ]),
-        ]);
+            ])),
+        ]));
         let states = decode_pss_package(&pss);
         if states.len() != 3 {
             return TestResult::Fail("state count");
@@ -2585,18 +2584,18 @@ mod smoke_tests {
             return TestResult::Fail("control");
         }
         // Malformed sub-packages must be dropped (not panic).
-        let mixed = Value::Package(vec![
+        let mixed = Value::Package(narf_aml::shared_vec_of([
             Value::Integer(42),
-            Value::Package(vec![
+            Value::Package(narf_aml::shared_vec_of([
                 Value::Integer(2000),
                 Value::Integer(5000),
                 Value::Integer(10),
                 Value::Integer(10),
                 Value::Integer(1),
                 Value::Integer(1),
-            ]),
-            Value::Package(vec![Value::Integer(1)]), // too short
-        ]);
+            ])),
+            Value::Package(narf_aml::shared_vec_of([Value::Integer(1)])), // too short
+        ]));
         let mixed_states = decode_pss_package(&mixed);
         if mixed_states.len() != 1 {
             return TestResult::Fail("liberal decode");

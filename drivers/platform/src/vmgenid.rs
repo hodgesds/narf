@@ -293,16 +293,22 @@ mod tests {
     fn smoke_vmgenid_address() -> TestResult {
         let half = Value::Integer;
         kt_assert_eq!(
-            address(&Value::Package(alloc::vec![half(0x1234_5028), half(0x2)])),
+            address(&Value::Package(narf_aml::shared_vec_of([
+                half(0x1234_5028),
+                half(0x2)
+            ]))),
             Some(0x2_1234_5028)
         );
         kt_assert_eq!(address(&half(0x1000)), None);
-        kt_assert_eq!(address(&Value::Package(alloc::vec![half(1)])), None);
         kt_assert_eq!(
-            address(&Value::Package(alloc::vec![
+            address(&Value::Package(narf_aml::shared_vec_of([half(1)]))),
+            None
+        );
+        kt_assert_eq!(
+            address(&Value::Package(narf_aml::shared_vec_of([
                 half(1),
                 Value::String(String::from("2"))
-            ])),
+            ]))),
             None
         );
         TestResult::Pass

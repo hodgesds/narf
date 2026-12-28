@@ -413,16 +413,23 @@ impl Drop for VirtGpuResource {
         // stackful task instead, which can yield while the gate is busy; the
         // backing travels with it and is released only on the host's ack.
         let resource_id = self.resource_id;
-        let _ = narf_scheduler::spawn_stackful(async move {
-            if host_unref(resource_id) {
-                drop(backing);
-            } else {
-                // The host may still DMA through its resource backing. Leaking
-                // is bounded to the failed object and is safer than recycling
-                // pages.
-                core::mem::forget(backing);
-            }
-        });
+        // Declared DRIVER_2 (#4011 S4). Escaping BO handling: the
+        // backing travels with the task and is dropped only on
+        // the host's ack; on failure it is leaked (forgotten),
+        // never recycled while the host may DMA through it.
+        let _ = narf_scheduler::spawn_stackful_in_domain(
+            async move {
+                if host_unref(resource_id) {
+                    drop(backing);
+                } else {
+                    // The host may still DMA through its resource backing. Leaking
+                    // is bounded to the failed object and is safer than recycling
+                    // pages.
+                    core::mem::forget(backing);
+                }
+            },
+            narf_lib::id::DomainId::DRIVER_2,
+        );
     }
 }
 

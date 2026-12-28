@@ -31,34 +31,30 @@
 //!
 //! Task context only: an interrupt handler evaluates no AML.
 //!
-//! **Domain position (#4011 S4): AML runs in its caller's domain,
-//! and its platform callers run in FRAME — deliberately, for now.**
-//! The 16-key budget is full (DRIVER_0..4, BPF, FRAME_TCB) and
-//! ACPI/platform/thermal has no assigned key, so there is no domain
-//! to declare the SCI drain, the thermal monitor, or any other AML
-//! dispatch in. Declaring one of the driver domains would also be
-//! wrong on the audit, not just unassigned: evaluation allocates
-//! namespace `Name` values, method locals and result packages that
-//! escape to callers in every other domain and in syscall context
-//! (tagged with the evaluating domain, they would fault those
-//! consumers and charge its quota); operation-region handlers
-//! (EC, GPIO, SMBus, IPMI, PCC) and `Notify` handlers call back
-//! into drivers that own other domains; and thermal/notify paths
-//! reach passive cooling, fans and orderly shutdown. Stack depth
-//! is not the blocker — the method/nesting budgets in `lib.rs`
-//! bound recursion, the owner already runs preemption-pinned with
-//! the interpreter held and releases it to sleep, and a stackful
-//! declared scope can span those sleeps — the blockers are the key
-//! assignment and the escaping allocations. Until both are settled
-//! (a key for ACPI, and namespace/result allocation on a shared
-//! seam with region/notify handlers nesting their own scopes), a
-//! scoped driver task must not evaluate AML expecting isolation:
-//! it would tag AML's objects with its own domain. Neutralising
-//! evaluation to FRAME instead is not done either: it would widen
-//! a module caller's rights through the AML kabi export, which is
-//! a design call, not a declaration.
-
-use alloc::{string::String, vec::Vec};
+//! **Domain position (#4011 S4): AML evaluates in the ACPI
+//! domain, whoever called it.** Key 7, formerly the reserved
+//! OBSERVE key, is assigned to ACPI/platform (observability
+//! merges into TRACER; see security-model spec §4.1 for the
+//! audit). Every evaluation nests
+//! `NestedDomainScope::enter(DomainId::ACPI)` at
+//! `sync::evaluation_scope`, so a driver task, syscall context,
+//! boot code, or a module through the AML kabi export all
+//! evaluate with ACPI+FRAME rights and never their own domain;
+//! evaluating AML cannot widen a module caller to FRAME.
+//! Namespace objects, live values, method results, resource
+//! decodings and every runtime registry allocate on the shared
+//! seam (`crate::shared`), so they escape to callers in every
+//! domain without faulting them or charging ACPI's quota;
+//! evaluation-private locals stay ACPI-tagged and never escape.
+//! Operation-region handlers nest their family domain at
+//! dispatch (EC/IPMI/PCC in ACPI, GPIO/SMBus/GenericSerialBus
+//! in DRIVER_3), Notify handlers nest their registered domain,
+//! and the platform dispatch tasks (SCI drain, thermal monitor,
+//! _AEI drain, PMF) are declared ACPI. Stack depth is bounded
+//! by the method/nesting budgets in `lib.rs`; the owner already
+//! runs preemption-pinned with the interpreter held and
+//! releases it to sleep, and the nested scope spans those
+//! sleeps on a stackful task.
 
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -242,7 +238,7 @@ const SERIALIZED: u8 = 1 << 3;
 /// A method mutex that is held (`method_desc->method.mutex`).
 #[derive(Debug)]
 struct HeldMethod {
-    path: String,
+    path: crate::shared::SharedString,
     owner: ExecutionOwner,
     /// `acquisition_depth`: the owner's recursive calls.
     depth: u32,
@@ -252,7 +248,8 @@ struct HeldMethod {
     polled_on: Option<usize>,
 }
 
-static METHODS: IrqSafeSpinLock<Vec<HeldMethod>> = IrqSafeSpinLock::new(Vec::new());
+static METHODS: IrqSafeSpinLock<crate::shared::SharedVec<HeldMethod>> =
+    IrqSafeSpinLock::new(crate::shared::SharedVec::new_in(narf_memory::SharedAlloc));
 
 /// How an attempt to take a method mutex ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,7 +307,7 @@ fn try_begin(
     let mut methods = METHODS.lock();
     let Some(held) = methods.iter_mut().find(|m| m.path == path) else {
         methods.push(HeldMethod {
-            path: String::from(path),
+            path: crate::shared::SharedString::from(path),
             owner,
             depth: 1,
             outer_level,

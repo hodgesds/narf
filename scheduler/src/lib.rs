@@ -8346,6 +8346,34 @@ where
     spawn_with_spec(stackful::StackfulAdapter::new(f), TaskSpec::boot_cpu())
 }
 
+/// [`spawn_stackful_on_boot_cpu`] for a pump that declares a
+/// domain, as [`spawn_stackful_in_domain`] (the SCI drain: boot
+/// CPU for the SMI reason, ACPI domain for isolation).
+#[track_caller]
+pub fn spawn_stackful_on_boot_cpu_in_domain<F>(f: F, domain: DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_stackful_with_spec(
+        f,
+        TaskSpec::boot_cpu(),
+        StackfulOptions {
+            declared_domain: Some(domain),
+            ..Default::default()
+        },
+    )
+}
+
+/// [`spawn_on_boot_cpu`] for a service task that declares a
+/// domain, as [`spawn_in_domain`].
+#[track_caller]
+pub fn spawn_on_boot_cpu_in_domain<F>(f: F, domain: DomainId) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_with_spec_in_domain(f, TaskSpec::boot_cpu(), domain)
+}
+
 /// Options for tuning a stackful task's preemption behaviour.
 #[derive(Copy, Clone, Debug)]
 pub struct StackfulOptions {

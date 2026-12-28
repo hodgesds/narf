@@ -66,7 +66,7 @@ pub fn dsd_data_subnodes(dsd: &Value) -> Vec<(String, String)> {
         for entry in entries {
             if let Value::Package(kv) = entry {
                 if let [Value::String(key), Value::String(target)] = kv.as_slice() {
-                    out.push((key.clone(), target.clone()));
+                    out.push((key.to_string(), target.to_string()));
                 }
             }
         }

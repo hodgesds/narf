@@ -9,16 +9,18 @@
 
 #[derive(Debug)]
 pub(crate) struct TestRegions {
-    regions: alloc::vec::Vec<super::OpRegionInfo>,
-    fields: alloc::vec::Vec<super::FieldInfo>,
-    deferred: alloc::vec::Vec<super::RegionArgs>,
-    connections: alloc::vec::Vec<(alloc::string::String, super::FieldConnectionInfo)>,
-    gpio_handler: Option<super::GpioRegionHandler>,
-    attribs: alloc::vec::Vec<(alloc::string::String, super::FieldAccessAttrib)>,
-    smbus_handler: Option<super::SerialRegionHandler>,
-    ipmi_handler: Option<super::SerialRegionHandler>,
-    pcc_handler: Option<super::PccRegionHandler>,
-    pcc_buffers: alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)>,
+    regions: crate::shared::SharedVec<super::OpRegionInfo>,
+    fields: crate::shared::SharedVec<super::FieldInfo>,
+    deferred: crate::shared::SharedVec<super::RegionArgs>,
+    connections:
+        crate::shared::SharedVec<(crate::shared::SharedString, super::FieldConnectionInfo)>,
+    gpio_handler: Option<(super::GpioRegionHandler, narf_lib::id::DomainId)>,
+    attribs: crate::shared::SharedVec<(crate::shared::SharedString, super::FieldAccessAttrib)>,
+    smbus_handler: Option<(super::SerialRegionHandler, narf_lib::id::DomainId)>,
+    ipmi_handler: Option<(super::SerialRegionHandler, narf_lib::id::DomainId)>,
+    pcc_handler: Option<(super::PccRegionHandler, narf_lib::id::DomainId)>,
+    pcc_buffers:
+        crate::shared::SharedVec<(crate::shared::SharedString, crate::shared::SharedVec<u8>)>,
 }
 
 impl TestRegions {

@@ -290,7 +290,10 @@ fn smoke_aml_eval_store_buffer_name_round_trip() -> TestResult {
 
     // Buffer round-trip through the evaluator's own read path.
     let payload = alloc::vec![0xDE, 0xAD, 0xBE, 0xEF];
-    match crate::eval::evaluate_method("\\STB", &[crate::Value::Buffer(payload.clone())]) {
+    match crate::eval::evaluate_method(
+        "\\STB",
+        &[crate::Value::Buffer(crate::shared::shared_bytes(&payload))],
+    ) {
         Ok(crate::Value::Buffer(b)) if b == payload => {}
         Ok(_) => return TestResult::Fail("stored buffer did not read back as itself"),
         Err(_) => return TestResult::Fail("store method evaluation failed"),
@@ -306,15 +309,15 @@ fn smoke_aml_eval_store_buffer_name_round_trip() -> TestResult {
     }
 
     // Package round-trip (Integer + nested Buffer elements).
-    let pkg = crate::Value::Package(alloc::vec![
+    let pkg = crate::Value::Package(crate::shared::shared_vec_of([
         crate::Value::Integer(9),
-        crate::Value::Buffer(alloc::vec![1, 2]),
-    ]);
+        crate::Value::Buffer(crate::shared::shared_bytes(&[1, 2])),
+    ]));
     match crate::eval::evaluate_method("\\STP", &[pkg]) {
         Ok(crate::Value::Package(p)) => {
             if p.len() != 2
                 || p[0] != crate::Value::Integer(9)
-                || p[1] != crate::Value::Buffer(alloc::vec![1, 2])
+                || p[1] != crate::Value::Buffer(crate::shared::shared_bytes(&[1, 2]))
             {
                 return TestResult::Fail("stored package elements changed in transit");
             }
@@ -1052,8 +1055,8 @@ fn smoke_aml_resource_i2c_serial_bus_10bit() -> TestResult {
     buf.extend_from_slice(res_src);
     buf.extend_from_slice(&[0x79, 0x00]);
 
-    let items =
-        crate::resource::decode_resource_template(&buf).unwrap_or_else(|_| alloc::vec::Vec::new());
+    let items = crate::resource::decode_resource_template(&buf)
+        .unwrap_or_else(|_| crate::shared::shared_vec());
     match items.first() {
         Some(crate::resource::ResourceItem::I2cSerialBus {
             addr_10bit: true,
@@ -1107,8 +1110,8 @@ fn smoke_aml_resource_gpio_int_decode() -> TestResult {
     // EndTag
     buf.extend_from_slice(&[0x79, 0x00]);
 
-    let items =
-        crate::resource::decode_resource_template(&buf).unwrap_or_else(|_| alloc::vec::Vec::new());
+    let items = crate::resource::decode_resource_template(&buf)
+        .unwrap_or_else(|_| crate::shared::shared_vec());
     match items.first() {
         Some(crate::resource::ResourceItem::GpioInt {
             level_triggered: false,
@@ -1166,8 +1169,8 @@ fn smoke_aml_resource_gpio_io_decode() -> TestResult {
     buf.extend_from_slice(res_src);
     buf.extend_from_slice(&[0x79, 0x00]);
 
-    let items =
-        crate::resource::decode_resource_template(&buf).unwrap_or_else(|_| alloc::vec::Vec::new());
+    let items = crate::resource::decode_resource_template(&buf)
+        .unwrap_or_else(|_| crate::shared::shared_vec());
     match items.first() {
         Some(crate::resource::ResourceItem::GpioIo {
             shared: false,
@@ -1201,8 +1204,8 @@ fn smoke_aml_resource_serial_bus_unknown_type_falls_through() -> TestResult {
     buf.extend_from_slice(&[0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]);
     buf.extend_from_slice(&[0x79, 0x00]);
 
-    let items =
-        crate::resource::decode_resource_template(&buf).unwrap_or_else(|_| alloc::vec::Vec::new());
+    let items = crate::resource::decode_resource_template(&buf)
+        .unwrap_or_else(|_| crate::shared::shared_vec());
     match items.first() {
         Some(crate::resource::ResourceItem::Unknown { tag: 0x8E, .. }) => TestResult::Pass,
         _ => TestResult::Fail("SPI bus type should fall through to Unknown"),
@@ -1215,20 +1218,20 @@ kernel_test_in!(
 
 fn smoke_aml_prt_decode() -> TestResult {
     use crate::Value;
-    let entries_raw = alloc::vec![
-        Value::Package(alloc::vec![
+    let entries_raw = crate::shared::shared_vec_of([
+        Value::Package(crate::shared::shared_vec_of([
             Value::Integer(0x0001_FFFF),
             Value::Integer(0),  // INTA
             Value::Integer(0),  // no source name
             Value::Integer(16), // GSI 16
-        ]),
-        Value::Package(alloc::vec![
+        ])),
+        Value::Package(crate::shared::shared_vec_of([
             Value::Integer(0x0002_FFFF),
             Value::Integer(1), // INTB
-            Value::String(alloc::string::String::from("\\_SB.LNKB")),
+            Value::String(crate::shared::SharedString::from("\\_SB.LNKB")),
             Value::Integer(0),
-        ]),
-    ];
+        ])),
+    ]);
     let prt = match crate::resource::decode_prt(&entries_raw) {
         Ok(v) => v,
         Err(_) => return TestResult::Fail("decode_prt failed"),
@@ -1572,7 +1575,7 @@ fn sec1300_register_region(
     length: u64,
 ) {
     crate::oregion::register_region(crate::oregion::OpRegionInfo {
-        path: alloc::string::String::from(region_path),
+        path: crate::shared::SharedString::from(region_path),
         space,
         offset,
         length,
@@ -1587,8 +1590,8 @@ fn sec1300_register_field(
     access_kind: u8,
 ) {
     crate::oregion::register_field(crate::oregion::FieldInfo {
-        path: alloc::string::String::from(field_path),
-        region_path: alloc::string::String::from(region_path),
+        path: crate::shared::SharedString::from(field_path),
+        region_path: crate::shared::SharedString::from(region_path),
         bit_offset,
         bit_length,
         access_kind,
@@ -3154,7 +3157,7 @@ fn smoke_aml_evaluate_dsm_returns_value() -> TestResult {
         uuid,
         1,
         1,
-        crate::Value::Package(alloc::vec::Vec::new()),
+        crate::Value::Package(crate::shared::shared_vec()),
     ) {
         Ok(crate::Value::Integer(0x1234)) => TestResult::Pass,
         Ok(other) => {
@@ -3182,7 +3185,7 @@ fn smoke_aml_evaluate_dsm_missing_method_errors() -> TestResult {
         uuid,
         1,
         0,
-        crate::Value::Package(alloc::vec::Vec::new()),
+        crate::Value::Package(crate::shared::shared_vec()),
     ) {
         Err(crate::AmlError::MethodNotFound) => TestResult::Pass,
         _ => TestResult::Fail("missing _DSM should surface as MethodNotFound"),
@@ -3355,7 +3358,7 @@ fn smoke_aml_wmi_guid_method_path_encoding() -> TestResult {
     // WmiGuid.method_path() must encode "AA" as device.WMAA,
     // "BB" as device.WMBB, and an event GUID as device.WEAA.
     use crate::wmi::{WmiGuid, WDG_FLAG_EVENT, WDG_FLAG_METHOD};
-    let device_path = alloc::string::String::from("\\_SB.WMI0");
+    let device_path = crate::shared::SharedString::from("\\_SB.WMI0");
 
     let method_guid = WmiGuid {
         guid: [0u8; 16],
@@ -3462,7 +3465,7 @@ fn smoke_aml_wmi_subscribe_event_fires() -> TestResult {
     let guid_bytes = [0xCCu8; 16];
     let wmi_guid = WmiGuid {
         guid: guid_bytes,
-        device_path: alloc::string::String::from("\\_SB.WMID"),
+        device_path: crate::shared::SharedString::from("\\_SB.WMID"),
         object_id: [b'C', b'D'],
         instance_count: 1,
         flags: WDG_FLAG_EVENT,
@@ -3521,7 +3524,7 @@ fn smoke_aml_wmi_invoke_method_via_aml() -> TestResult {
     // eval::evaluate_method with the known correct path "\WITS".
     let wmi_guid = WmiGuid {
         guid: [0u8; 16],
-        device_path: alloc::string::String::from("\\"),
+        device_path: crate::shared::SharedString::from("\\"),
         object_id: [b'I', b'T'],
         instance_count: 1,
         flags: WDG_FLAG_METHOD,
@@ -3724,7 +3727,7 @@ fn smoke_aml_pr0_name_form_powers_resource() -> TestResult {
     // And evaluate_object must read it as the Package it is.
     match crate::eval::evaluate_object("\\DEV0._PR0", &[]) {
         Ok(Value::Package(p)) => {
-            if p.len() != 1 || p[0] != Value::String(alloc::string::String::from("\\PR00")) {
+            if p.len() != 1 || p[0] != Value::String(crate::shared::SharedString::from("\\PR00")) {
                 return TestResult::Fail("Name-form _PR0 decoded to wrong package");
             }
         }
@@ -4460,10 +4463,10 @@ fn smoke_aml_silent_zero_field_read_failure_errors() -> TestResult {
     // this file. The field is registered against a region that was
     // never registered, mirroring the strict evaluator's
     // missing-region receipt.
-    crate::push_field_node(alloc::string::String::from("\\SZF0"));
+    crate::push_field_node(crate::shared::SharedString::from("\\SZF0"));
     crate::oregion::register_field(crate::oregion::FieldInfo {
-        path: alloc::string::String::from("\\SZF0"),
-        region_path: alloc::string::String::from("\\SZF0.NONE"),
+        path: crate::shared::SharedString::from("\\SZF0"),
+        region_path: crate::shared::SharedString::from("\\SZF0.NONE"),
         bit_offset: 0,
         bit_length: 8,
         access_kind: 1,

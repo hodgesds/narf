@@ -250,13 +250,16 @@ pub fn start_watcher() {
         return;
     }
     // On its own stack: the providers evaluate AML, which sleeps.
-    narf_scheduler::spawn_stackful(async {
-        loop {
-            let deadline = narf_time::Deadline::after_ms(POLL_INTERVAL_MS);
-            narf_time::SleepUntil::new(deadline.as_instant()).await;
-            let _ = poll_once();
-        }
-    });
+    narf_scheduler::spawn_stackful_in_domain(
+        async {
+            loop {
+                let deadline = narf_time::Deadline::after_ms(POLL_INTERVAL_MS);
+                narf_time::SleepUntil::new(deadline.as_instant()).await;
+                let _ = poll_once();
+            }
+        },
+        narf_lib::id::DomainId::ACPI,
+    );
 }
 
 /// One-line transition log. Kept to transitions only (human-scale)

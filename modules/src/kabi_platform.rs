@@ -219,9 +219,9 @@ fn decode_aml_node(
             let bytes = &payload[off..end];
             if tag == AML_TAG_STRING {
                 let s = core::str::from_utf8(bytes).map_err(|_| -22)?;
-                Ok((narf_aml::Value::String(String::from(s)), 1))
+                Ok((narf_aml::Value::String(narf_aml::SharedString::from(s)), 1))
             } else {
-                Ok((narf_aml::Value::Buffer(bytes.to_vec()), 1))
+                Ok((narf_aml::Value::Buffer(narf_aml::shared_bytes(bytes)), 1))
             }
         }
         AML_TAG_PACKAGE => {
@@ -229,7 +229,7 @@ fn decode_aml_node(
             if len != 0 || count > AML_MAX_NODES {
                 return Err(-22);
             }
-            let mut children = Vec::new();
+            let mut children = narf_aml::shared_vec();
             let mut consumed = 1usize;
             for _ in 0..count {
                 if pos + consumed >= quads.len() / AML_QUAD_LEN {
@@ -531,7 +531,7 @@ fn rematch_acpi_driver(owner: u64) {
     for hid in &hids {
         for node in narf_aml::find_all_devices_by_hid(hid) {
             if !paths.iter().any(|p| p == &node.path) {
-                paths.push(node.path);
+                paths.push(node.path.to_string());
             }
         }
     }
@@ -684,7 +684,11 @@ pub fn register_notify_shim(owner: u64, path: &str, handler: usize, cookie: u64)
         first_for_path
     };
     if register_core_shim {
-        narf_aml::sync::register_notify_handler(path, kabi_notify_shim);
+        narf_aml::sync::register_notify_handler_in_domain(
+            path,
+            kabi_notify_shim,
+            narf_lib::id::DomainId::FRAME,
+        );
     }
     0
 }
@@ -1562,11 +1566,11 @@ fn smoke_kabi_platform_quad_round_trip() -> TestResult {
         _ => return TestResult::Fail("Integer result must round-trip"),
     }
     // String + Buffer + nested Package.
-    let v = narf_aml::Value::Package(vec![
-        narf_aml::Value::String(String::from("MLCS")),
-        narf_aml::Value::Buffer(vec![1, 2, 3]),
-        narf_aml::Value::Package(vec![narf_aml::Value::Integer(7)]),
-    ]);
+    let v = narf_aml::Value::Package(narf_aml::shared_vec_of([
+        narf_aml::Value::String(narf_aml::SharedString::from("MLCS")),
+        narf_aml::Value::Buffer(narf_aml::shared_bytes(&[1, 2, 3])),
+        narf_aml::Value::Package(narf_aml::shared_vec_of([narf_aml::Value::Integer(7)])),
+    ]));
     let need = encoded_aml_len(&v);
     // 5 quads (package + 3 children + 1 grandchild) + 4 + 3 payload bytes.
     if need != 5 * AML_QUAD_LEN + 7 {

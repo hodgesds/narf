@@ -142,6 +142,14 @@ also consult upstream Linux GPL sources.
 
 ## 3. Public interface
 
+Domain scoping (#4011 S4): supervisor tasks are the FRAME bind-all
+phase (enumeration, attach/detach, authorization — registration
+objects escape to every family; class probe callbacks and module
+shims nest their own domain). Runtime phases nest their family:
+input/serial pumps, bound-port resume, LED sync and Bluetooth wake
+in DRIVER_3, NIC wake in DRIVER_0; enumeration polls run FRAME with
+the interleaved input pumps in DRIVER_3 (`enumeration_wait::run`).
+
 Each xHCI host owns its PCI requester's `DmaDevice`. All command/event and
 transfer rings, contexts, scratchpads, endpoint streams and transfer staging
 allocate under that domain and coherent mask. No controller uses another

@@ -80,6 +80,9 @@ impl narf_power::thermal::CoolingDevice for Cooling {
     fn set_level(&self, level: u8) {
         self.0.request(thermal::cooling_state(level));
     }
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_0
+    }
 }
 
 #[cfg(feature = "builtin")]

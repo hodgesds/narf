@@ -113,7 +113,7 @@ enum Signal {
 }
 
 struct EvalState {
-    budget: Arc<crate::budget::ExecutionBudget>,
+    budget: Arc<crate::budget::ExecutionBudget, narf_memory::SharedAlloc>,
     locals: [Slot; 8],
     args: Vec<Slot>,
     /// Current method's scope path. Audit #15: ACPI 6.5 §5.3
@@ -575,7 +575,7 @@ pub fn power_on_all_devices() {
     use alloc::string::String;
     let mut work: alloc::vec::Vec<String> = alloc::vec::Vec::new();
     crate::for_each_device(|node| {
-        let mut pr0 = node.path.clone();
+        let mut pr0 = node.path.to_string();
         pr0.push_str("._PR0");
         if crate::find_node(&pr0).is_some() {
             work.push(pr0);
@@ -756,7 +756,7 @@ pub fn evaluate_dsm(
         s
     };
     let args = [
-        PublicValue::Buffer(uuid.to_vec()),
+        PublicValue::Buffer(crate::shared::shared_bytes(&uuid)),
         PublicValue::Integer(revision),
         PublicValue::Integer(function),
         args,
@@ -1354,7 +1354,7 @@ fn read_buffer_source(buf: &[u8], cur: &mut usize, state: &EvalState) -> Result<
 /// The SourceBuf operand of CreateXxxField / CreateField.
 enum FieldSource {
     /// A NameString naming a data object: the field follows that path.
-    Named(String),
+    Named(crate::shared::SharedString),
     /// Any other TermArg: the field refers to this Buffer object.
     Object(Bytes),
 }
@@ -1390,7 +1390,10 @@ fn read_field_source(
             let PublicValue::Buffer(bytes) = convert::to_buffer(&value.snapshot()?) else {
                 return Err(AmlError::TypeMismatch);
             };
-            Arc::new(narf_lib::sync::IrqSafeSpinLock::new(bytes))
+            Arc::new_in(
+                narf_lib::sync::IrqSafeSpinLock::new(bytes),
+                narf_memory::SharedAlloc,
+            )
         }
         _ => return Err(AmlError::TypeMismatch),
     };
@@ -1464,7 +1467,7 @@ fn read_bound_field(bytes: &Bytes, bit_offset: u64, bit_length: u64) -> Result<V
             return Err(AmlError::OperandValue);
         }
         let (start, length) = (bit_offset as usize, bit_length as usize);
-        let mut out = alloc::vec![0u8; length.div_ceil(8)];
+        let mut out = crate::shared::shared_vec_of(core::iter::repeat_n(0u8, length.div_ceil(8)));
         for (i, byte) in out.iter_mut().enumerate() {
             let bit = start + i * 8;
             let (index, shift) = (bit / 8, bit % 8);
@@ -1506,7 +1509,7 @@ fn write_bound_field(
     // Copy the source before locking the destination: it may be the same
     // buffer (`Store(Arg3, CDW1)` with CDW1 over Arg3).
     let data = match value.resolve()? {
-        Value::Integer(value) => value.to_le_bytes().to_vec(),
+        Value::Integer(value) => crate::shared::shared_bytes(&value.to_le_bytes()),
         Value::Buffer(source) | Value::String(source) => source.lock().clone(),
         _ => return Err(AmlError::TypeMismatch),
     };
@@ -1595,7 +1598,7 @@ fn eval_term_arg_inner(
             Value::Integer(v)
         }
         STRING_PREFIX => {
-            let mut s = String::new();
+            let mut s = crate::shared::SharedString::new();
             loop {
                 let c = next_u8(buf, cur)?;
                 if c == 0 {
@@ -1813,8 +1816,8 @@ fn eval_term_arg_inner(
         DEREF_OF_OP => match eval_term_arg_raw(buf, cur, state)? {
             Value::Reference(reference) => reference.read()?.resolve()?,
             Value::String(bytes) => {
-                let text =
-                    String::from_utf8(bytes.lock().clone()).map_err(|_| AmlError::TypeMismatch)?;
+                let text = String::from_utf8(bytes.lock().iter().copied().collect())
+                    .map_err(|_| AmlError::TypeMismatch)?;
                 let node = resolve_name(&text, &state.scope).ok_or(AmlError::NameNotFound)?;
                 named_object(&node.path)?
             }
@@ -1843,15 +1846,15 @@ fn eval_term_arg_inner(
                     let b = b.lock();
                     let start = idx.min(b.len());
                     let end = start.saturating_add(len).min(b.len());
-                    Value::buffer(b[start..end].to_vec())
+                    Value::buffer(crate::shared::shared_bytes(&b[start..end]))
                 }
                 Value::String(s) => {
                     let bytes = s.lock();
                     let start = idx.min(bytes.len());
                     let end = start.saturating_add(len).min(bytes.len());
-                    Value::string(
-                        alloc::string::String::from_utf8_lossy(&bytes[start..end]).into_owned(),
-                    )
+                    Value::string(crate::shared::SharedString::from_utf8_lossy(
+                        &bytes[start..end],
+                    ))
                 }
                 _ => Value::Integer(0),
             };
@@ -1891,7 +1894,7 @@ fn eval_term_arg_inner(
             let start = eval_term_arg(buf, cur, state)?.as_integer() as usize;
             let items = match pkg {
                 Value::Package(items) => items.lock().clone(),
-                _ => alloc::vec::Vec::new(),
+                _ => crate::shared::shared_vec(),
             };
             let mut found = u64::MAX;
             for (i, elem) in items.iter().enumerate().skip(start) {
@@ -1985,7 +1988,7 @@ fn eval_term_arg_inner(
             if length > MAX_BUFFER_BYTES {
                 return Err(AmlError::ExecutionLimit);
             }
-            let mut data = Vec::new();
+            let mut data = crate::shared::shared_vec();
             data.try_reserve_exact(length)
                 .map_err(|_| AmlError::ExecutionLimit)?;
             data.extend_from_slice(initializer);
@@ -2007,7 +2010,7 @@ fn eval_term_arg_inner(
             if count > MAX_PACKAGE_ELEMENTS {
                 return Err(AmlError::ExecutionLimit);
             }
-            let mut items = Vec::new();
+            let mut items = crate::shared::shared_vec();
             items
                 .try_reserve_exact(count)
                 .map_err(|_| AmlError::ExecutionLimit)?;
@@ -2273,7 +2276,11 @@ enum Target {
     Reference(Reference),
 }
 
-fn parse_named_path(buf: &[u8], cur: &mut usize, state: &EvalState) -> Result<String, AmlError> {
+fn parse_named_path(
+    buf: &[u8],
+    cur: &mut usize,
+    state: &EvalState,
+) -> Result<crate::shared::SharedString, AmlError> {
     let relative = !matches!(buf.get(*cur).copied(), Some(ROOT_CHAR | PARENT_PREFIX));
     let name = read_name_string(buf, cur, if relative { "\\" } else { &state.scope })?;
     let lookup = if relative {
@@ -2416,7 +2423,7 @@ fn named_object(path: &str) -> Result<Value, AmlError> {
         {
             continue;
         }
-        return Ok(ns.live_values.entry(path.into()).or_insert(value).clone());
+        return Ok(ns.live_values.get_or_insert(path.into(), value));
     }
     Err(AmlError::RecursionDepthExceeded)
 }
@@ -2429,7 +2436,7 @@ fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
         }
         NodeKind::Field if crate::oregion::is_pcc_field(path) => {
             let bytes = match value.resolve()?.snapshot()? {
-                PublicValue::Integer(v) => v.to_le_bytes().to_vec(),
+                PublicValue::Integer(v) => crate::shared::shared_bytes(&v.to_le_bytes()),
                 PublicValue::Buffer(b) => b,
                 PublicValue::String(s) => s.into_bytes(),
                 _ => return Err(AmlError::TypeMismatch),
@@ -2461,7 +2468,7 @@ fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
 /// Write an SMBus/IPMI field (ACPICA `acpi_ex_write_serial_bus`): the
 /// source must be a Buffer; the result is the transfer buffer the region
 /// handler filled in.
-fn write_serial_field(path: &str, value: Value) -> Result<Vec<u8>, AmlError> {
+fn write_serial_field(path: &str, value: Value) -> Result<crate::shared::SharedVec<u8>, AmlError> {
     let PublicValue::Buffer(bytes) = value.resolve()?.snapshot()? else {
         return Err(AmlError::TypeMismatch);
     };
@@ -2505,9 +2512,11 @@ fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {
             use core::fmt::Write as _;
             let source = match source {
                 PublicValue::String(string) => string.into_bytes(),
-                PublicValue::Integer(integer) => alloc::format!("{integer:016X}").into_bytes(),
+                PublicValue::Integer(integer) => {
+                    crate::shared::SharedString::from(alloc::format!("{integer:016X}")).into_bytes()
+                }
                 PublicValue::Buffer(buffer) => {
-                    let mut text = String::new();
+                    let mut text = crate::shared::SharedString::new();
                     for (index, byte) in buffer.iter().enumerate() {
                         if index != 0 {
                             text.push(' ');
@@ -2579,7 +2588,7 @@ fn cond_ref_of(buf: &[u8], cur: &mut usize, state: &mut EvalState) -> Result<Val
     }
 }
 
-pub(crate) fn named_buffer(path: &str) -> Result<Vec<u8>, AmlError> {
+pub(crate) fn named_buffer(path: &str) -> Result<crate::shared::SharedVec<u8>, AmlError> {
     let _sync_scope = crate::sync::evaluation_scope()?;
     match named_object(path)?.resolve()? {
         Value::Buffer(bytes) => Ok(bytes.lock().clone()),
@@ -2622,9 +2631,9 @@ fn value_to_name_value(value: PublicValue) -> NameValue {
         PublicValue::Integer(value) => NameValue::Integer(value),
         PublicValue::String(value) => NameValue::String(value),
         PublicValue::Buffer(value) => NameValue::Buffer(value),
-        PublicValue::Package(values) => {
-            NameValue::Package(values.into_iter().map(value_to_name_value).collect())
-        }
+        PublicValue::Package(values) => NameValue::Package(crate::shared::shared_vec_of(
+            values.into_iter().map(value_to_name_value),
+        )),
     }
 }
 
@@ -2655,7 +2664,7 @@ fn name_value_to_value(nv: NameValue) -> Result<Value, AmlError> {
         NameValue::String(s) => Ok(Value::string(s)),
         NameValue::Buffer(b) => Ok(Value::buffer(b)),
         NameValue::Package(p) => {
-            let mut out = alloc::vec::Vec::with_capacity(p.len());
+            let mut out = crate::shared::shared_vec();
             for item in p {
                 out.push(name_value_to_value(item)?);
             }

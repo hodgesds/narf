@@ -695,7 +695,7 @@ fn smoke_id_domain_constants_match_security_model() -> TestResult {
         (DomainId::IPC, 4, "IPC"),
         (DomainId::TRACER, 5, "TRACER"),
         (DomainId::KEYS, 6, "KEYS"),
-        (DomainId::OBSERVE, 7, "OBSERVE"),
+        (DomainId::ACPI, 7, "ACPI"),
         (DomainId::USERSPACE_K, 8, "USERSPACE_K"),
         (DomainId::DRIVER_0, 9, "DRIVER_0"),
         (DomainId::DRIVER_1, 10, "DRIVER_1"),

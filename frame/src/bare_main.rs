@@ -2303,7 +2303,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             (DomainId::IPC, "IPC"),
             (DomainId::TRACER, "TRACER"),
             (DomainId::KEYS, "KEYS"),
-            (DomainId::OBSERVE, "OBSERVE"),
+            (DomainId::ACPI, "ACPI"),
             (DomainId::USERSPACE_K, "USERSPACE_K"),
             (DomainId::DRIVER_0, "DRIVER_0"),
             (DomainId::DRIVER_1, "DRIVER_1"),

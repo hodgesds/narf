@@ -326,7 +326,7 @@ pub fn init() {
     // Locate the VPC2004 device.
     let devices = narf_aml::find_all_devices_by_hid(VPC_HID);
     if let Some(dev) = devices.first() {
-        *VPC_PATH.lock() = dev.path.clone();
+        *VPC_PATH.lock() = dev.path.to_string();
         // The VPC device is the probe: the profile backend's get
         // path reads through it.
         register_platform_profile();
