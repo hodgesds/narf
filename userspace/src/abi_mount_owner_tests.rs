@@ -35,6 +35,7 @@ const MNT_DETACH: u64 = 2;
 const FSCONFIG_SET_FLAG: u64 = 0;
 const FSCONFIG_CMD_CREATE: u64 = 6;
 const FSCONFIG_CMD_RECONFIGURE: u64 = 7;
+const FSCONFIG_CMD_CREATE_EXCL: u64 = 8;
 const OPEN_TREE_CLONE: u64 = 1;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const O_PATH: u64 = 0o10_000_000;
@@ -1064,3 +1065,165 @@ fn smoke_abi_mount_owner_new_sysfs_in_a_chroot() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_mount_owner_new_sysfs_in_a_chroot);
+
+/// `fsopen("sysfs", 0)`.
+fn fsopen_sysfs() -> i64 {
+    call(Syscall::Fsopen.raw(), a1(c"sysfs".as_ptr() as u64, 0)).unwrap_or(i64::MIN)
+}
+
+/// Mount what `context` made at `TARGET`.
+fn attach(context: i64) -> Result<(), &'static str> {
+    let mount = call(Syscall::Fsmount.raw(), a2(context as u64, 0, 0)).filter(|fd| *fd >= 0);
+    let mount = mount.ok_or("fsmount failed")? as u64;
+    let attached = call(
+        Syscall::MoveMount.raw(),
+        a4(
+            mount,
+            c"".as_ptr() as u64,
+            AT_FDCWD,
+            TARGET.as_ptr() as u64,
+            MOVE_MOUNT_F_EMPTY_PATH,
+        ),
+    );
+    let _ = call(Syscall::Close.raw(), a0(mount));
+    check(attached == Some(0), "move_mount failed")
+}
+
+/// `sysfs_init_fs_context`: a sysfs shows the network namespace that its context
+/// was made in, which the context keeps and the mount does not.
+fn smoke_abi_mount_owner_sysfs_shows_the_network_of_fsopen() -> TestResult {
+    with_setup(|| {
+        root_mount_points(&["/abi-mount-owner"]);
+        unshare(CLONE_NEWNS | CLONE_NEWNET)?;
+        let net = || crate::namespaces::current_net_ns(FAKE_TASK).ok_or("no network namespace");
+        let (first_id, first) = {
+            let first = net()?;
+            (first.id(), Arc::downgrade(&first))
+        };
+        let context = fsopen_sysfs();
+        check(context >= 0, "fsopen of sysfs failed")?;
+        unshare(CLONE_NEWNET)?;
+        check(
+            first.strong_count() > 0,
+            "a context does not keep its network namespace",
+        )?;
+        check(
+            create(context) == Some(0),
+            "fsconfig(CMD_CREATE) of a sysfs failed",
+        )?;
+        attach(context)?;
+        // The one superblock of a namespace tells which it is.
+        let shows = |net_ns: u64| {
+            let there = crate::handlers::current_fs_arc_at("/abi-mount-owner");
+            let sysfs = narf_filesystem::SysFs::for_mount(net_ns);
+            there.is_some_and(|there| there.backing_identity() == sysfs.backing_identity())
+        };
+        check(
+            shows(first_id) && !shows(net()?.id()),
+            "a sysfs shows another network namespace than that of fsopen",
+        )?;
+        let _ = call(Syscall::Close.raw(), a0(context as u64));
+        check(
+            first.strong_count() == 0 && shows(first_id),
+            "a mounted sysfs keeps a network namespace or shows another one",
+        )?;
+        check(
+            mount(c"sysfs", c"") == Some(0) && shows(net()?.id()),
+            "mount(2) of sysfs does not show the caller's network namespace",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mount_owner_sysfs_shows_the_network_of_fsopen
+);
+
+/// `kernfs_test_super`, `sget_fc`: the mounts of sysfs for one network namespace
+/// have one superblock, whose flags a new mount of it leaves alone.
+fn smoke_abi_mount_owner_sysfs_is_one_superblock() -> TestResult {
+    use narf_filesystem::sb_flags;
+    with_setup(|| {
+        root_mount_points(&["/abi-mount-owner", "/abi-mount-owner-sys"]);
+        unshare(CLONE_NEWNS | CLONE_NEWNET)?;
+        check(
+            mount_at(c"/abi-mount-owner-sys", c"sysfs", 0, c"") == Some(0),
+            "the host could not mount sysfs",
+        )?;
+        let context = fsopen_sysfs();
+        check(
+            command(context, FSCONFIG_CMD_CREATE_EXCL) == Some(EBUSY),
+            "CMD_CREATE_EXCL of a sysfs that is mounted is not EBUSY",
+        )?;
+        let context = fsopen_sysfs();
+        let set = call(
+            Syscall::Fsconfig.raw(),
+            a4(
+                context as u64,
+                FSCONFIG_SET_FLAG,
+                c"ro".as_ptr() as u64,
+                0,
+                0,
+            ),
+        );
+        check(
+            set == Some(0) && create(context) == Some(0),
+            "a second sysfs of the namespace was refused",
+        )?;
+        attach(context)?;
+        let at = |path| crate::handlers::current_fs_arc_at(path).ok_or("nothing is mounted there");
+        let (first, second) = (at("/abi-mount-owner-sys")?, at("/abi-mount-owner")?);
+        check(
+            first.backing_identity() == second.backing_identity()
+                && first.root().inode_attrs().dev == second.root().inode_attrs().dev,
+            "two mounts of a namespace's sysfs have two superblocks",
+        )?;
+        check(
+            sb_flags::of(&first) & sb_flags::RDONLY == 0,
+            "a new mount changed the flags of the superblock",
+        )?;
+        check(
+            remount(c"/abi-mount-owner-sys", MS_RDONLY, c"") == Some(0)
+                && sb_flags::of(&second) & sb_flags::RDONLY != 0
+                && remount(c"/abi-mount-owner-sys", 0, c"") == Some(0),
+            "a remount did not reach every mount of the superblock",
+        )?;
+        unshare(CLONE_NEWNET)?;
+        check(
+            mount_at(c"/abi-mount-owner-sys", c"sysfs", 0, c"") == Some(0),
+            "the sysfs of another network namespace was not mounted",
+        )?;
+        let other = at("/abi-mount-owner-sys")?;
+        check(
+            other.backing_identity() != first.backing_identity()
+                && other.root().inode_attrs().dev != first.root().inode_attrs().dev,
+            "two network namespaces have one sysfs",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mount_owner_sysfs_is_one_superblock);
+
+/// `kobj_ns_current_may_mount`: the context of a sysfs is for who administers the
+/// network namespace it is made in, for a new mount and for one that is there.
+fn smoke_abi_mount_owner_sysfs_context_is_the_network_admins() -> TestResult {
+    as_namespace_owner(|| {
+        let pick = || {
+            call(
+                Syscall::Fspick.raw(),
+                a2(AT_FDCWD, c"/abi-mount-owner-sys".as_ptr() as u64, 0),
+            )
+        };
+        check(
+            fsopen_sysfs() == EPERM && pick() == Some(EPERM),
+            "a sysfs context in a network namespace of the host's is not EPERM",
+        )?;
+        unshare(CLONE_NEWNET)?;
+        check(
+            fsopen_sysfs() >= 0 && pick().is_some_and(|fd| fd >= 0),
+            "the owner of the network namespace got no sysfs context",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mount_owner_sysfs_context_is_the_network_admins
+);

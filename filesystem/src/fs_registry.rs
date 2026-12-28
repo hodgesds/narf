@@ -98,11 +98,14 @@ pub fn check_disk_blocks(
 /// Source/options constructor retained for drivers and external filesystems.
 pub type FsBuilder = fn(source: &str, data: &str) -> Result<Arc<dyn FsInstance>, FsError>;
 pub type FsInit = fn(&MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError>;
+/// The filesystem of a network namespace.
+pub type FsOfNet = fn(u64) -> Arc<dyn FsInstance>;
 
 #[derive(Clone, Copy, Debug)]
 enum Constructor {
     Simple(FsBuilder),
     Context(FsInit),
+    Net(FsOfNet),
 }
 
 /// Whose CAP_SYS_ADMIN it takes to make a new instance of a type, beside the
@@ -152,6 +155,19 @@ impl FileSystemType {
         }
     }
 
+    /// A type that shows a network namespace, the one that its context was made in
+    /// (`kobj_ns_grab_current`), and is mounted by who administers that one.
+    pub const fn of_net(name: &'static str, instance: FsOfNet) -> Self {
+        Self {
+            name,
+            requires_device: false,
+            subtypes: false,
+            listed: true,
+            owner: MountOwner::Net,
+            constructor: Constructor::Net(instance),
+        }
+    }
+
     /// This descriptor for a type that Linux gives `FS_USERNS_MOUNT`. `owner`
     /// is the namespace its `init_fs_context` puts in `fc->user_ns`.
     pub const fn owned_by(mut self, owner: MountOwner) -> Self {
@@ -166,7 +182,18 @@ impl FileSystemType {
         self
     }
 
+    /// [`Self::init_in`] for the calling task's network namespace.
     pub fn init(&self, request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+        self.init_in(request, crate::sysfs::mounter_net_ns())
+    }
+
+    /// Make an instance, for a type that shows a network namespace that of
+    /// `net_ns` (`vfs_get_tree`).
+    pub fn init_in(
+        &self,
+        request: &MountRequest<'_>,
+        net_ns: u64,
+    ) -> Result<Arc<dyn FsInstance>, FsError> {
         let normalized;
         let mut request_view;
         let request = if self.requires_device {
@@ -196,6 +223,7 @@ impl FileSystemType {
         let fs = match self.constructor {
             Constructor::Simple(builder) => builder(request.source, request.options),
             Constructor::Context(init) => init(request),
+            Constructor::Net(instance) => Ok(instance(net_ns)),
         }?;
         if request.read_only && self.requires_device {
             // The superblock itself is read-only (mountinfo's per-sb `ro`).

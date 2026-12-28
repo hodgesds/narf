@@ -136,7 +136,7 @@ impl Kobject {
     }
 }
 
-/// A symlink of a directory in the sysfs of one network namespace.
+/// A symlink of a directory.
 #[derive(Clone, Debug)]
 pub(super) struct LinkNode {
     pub(super) dir: SysNetDir,
@@ -148,7 +148,7 @@ impl LinkNode {
     /// it leads to, which are the host's root's for all but a network device's.
     pub(super) fn owner(&self) -> (u32, u32) {
         let (kobj, name) = (&self.dir.kobj, self.name.as_str());
-        let link = kobj.symlink_in(name, self.dir.net_ns);
+        let link = kobj.symlink_in(name, self.dir.sb.net_ns);
         link.and_then(|link| link.owner)
             .or_else(|| kobj.set_owner(name))
             .unwrap_or((0, 0))
@@ -156,7 +156,7 @@ impl LinkNode {
 
     pub(super) fn chown<'a>(&self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
         let (kobj, name) = (&self.dir.kobj, self.name.as_str());
-        if kobj.set_net_link_owner(name, self.dir.net_ns, (uid, gid)) {
+        if kobj.set_net_link_owner(name, self.dir.sb.net_ns, (uid, gid)) {
             return Box::pin(async { Ok(()) });
         }
         if kobj.get_symlink(name).is_none() {

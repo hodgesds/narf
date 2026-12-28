@@ -70,8 +70,7 @@ pub(super) fn types() -> TcbVec<FileSystemType> {
         FileSystemType::new("procfs", |_| Ok(Arc::new(crate::procfs::ProcFs)))
             .owned_by(MountOwner::Pid)
             .alias(),
-        FileSystemType::new("sysfs", |_| Ok(Arc::new(crate::SysFs::new())))
-            .owned_by(MountOwner::Net),
+        FileSystemType::of_net("sysfs", crate::SysFs::for_mount),
         FileSystemType::new("devtmpfs", |_| Ok(Arc::new(crate::DevFs::new()))),
         FileSystemType::new("devfs", |_| Ok(Arc::new(crate::DevFs::new()))).alias(),
         FileSystemType::new("cgroup2", cgroup).owned_by(MountOwner::Cgroup),

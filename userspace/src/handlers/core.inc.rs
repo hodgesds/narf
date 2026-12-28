@@ -9153,21 +9153,65 @@ pub(crate) fn mount_admin(task: u64) -> bool {
     }
 }
 
+/// The namespaces that a filesystem context has of who made it
+/// (`alloc_fs_context`), whatever its user joins afterwards.
+#[derive(Clone)]
+pub(crate) struct ContextNamespaces {
+    /// `fc->cred->user_ns`.
+    #[cfg(feature = "container")]
+    user: Arc<crate::namespaces::UserNamespace>,
+    /// `fc->net_ns`, `None` for the initial one.
+    #[cfg(feature = "container")]
+    net: Option<Arc<crate::namespaces::NetNamespace>>,
+}
+
+impl ContextNamespaces {
+    pub(crate) fn of_caller() -> Self {
+        Self {
+            #[cfg(feature = "container")]
+            user: crate::namespaces::current_user_ns(current_task_id()),
+            #[cfg(feature = "container")]
+            net: crate::namespaces::current_net_ns(current_task_id()),
+        }
+    }
+
+    pub(crate) fn net_ns_id(&self) -> u64 {
+        #[cfg(feature = "container")]
+        let id = self.net.as_ref().map_or(0, |net| net.id());
+        #[cfg(not(feature = "container"))]
+        let id = 0;
+        id
+    }
+
+    /// `kobj_ns_current_may_mount`, which the context of a type that shows a
+    /// network namespace asks for when it is made, of the caller's.
+    pub(crate) fn may_have(&self, fs_type: &narf_filesystem::FileSystemType) -> bool {
+        fs_type.owner != narf_filesystem::MountOwner::Net || mount_capable(fs_type, self)
+    }
+}
+
 /// `fs/super.c::mount_capable` — may the current task make a new instance of
-/// `fs_type`? Asked beside [`mount_admin`], which is about where the instance
+/// `fs_type` with a context that was made in `made_in`? Asked beside
+/// [`mount_admin`], which is about where the instance
 /// goes. A type that is not made for user namespaces takes the host's
 /// CAP_SYS_ADMIN, whoever owns the mount namespace.
-pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
+///
+/// LINUX-GAP: the PID, IPC and cgroup namespace are the caller's here and in the
+/// constructors, not those that the context was made in.
+pub(crate) fn mount_capable(
+    fs_type: &narf_filesystem::FileSystemType,
+    made_in: &ContextNamespaces,
+) -> bool {
     #[cfg(feature = "container")]
     {
         use narf_filesystem::MountOwner;
         let task = current_task_id();
         let owner = match fs_type.owner {
             MountOwner::Host => return capable(CAP_SYS_ADMIN),
-            MountOwner::User => crate::namespaces::current_user_ns(task),
+            MountOwner::User => Arc::clone(&made_in.user),
             MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
             // No network namespace of its own: the host's.
-            MountOwner::Net => match crate::namespaces::current_net_ns(task) {
+            MountOwner::Net => match &made_in.net {
                 Some(net_ns) => net_ns.owner_user_ns(),
                 None => return capable(CAP_SYS_ADMIN),
             },
@@ -9193,7 +9237,7 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
     #[cfg(not(feature = "container"))]
     {
         // Every namespace is the host's.
-        let _ = fs_type;
+        let _ = (fs_type, made_in);
         capable(CAP_SYS_ADMIN)
     }
 }
@@ -9204,6 +9248,7 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
 /// superblock (`fc->global`: sysfs, cgroup) is the host's, whoever mounts it.
 pub(crate) fn new_superblock_owner(
     fs_type: &narf_filesystem::FileSystemType,
+    made_in: &ContextNamespaces,
 ) -> Option<Arc<dyn narf_filesystem::NsOwner>> {
     #[cfg(feature = "container")]
     {
@@ -9211,7 +9256,7 @@ pub(crate) fn new_superblock_owner(
         let task = current_task_id();
         let owner = match fs_type.owner {
             MountOwner::Host | MountOwner::Net | MountOwner::Cgroup => return None,
-            MountOwner::User => crate::namespaces::current_user_ns(task),
+            MountOwner::User => Arc::clone(&made_in.user),
             MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
             MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
         };
@@ -9223,7 +9268,7 @@ pub(crate) fn new_superblock_owner(
     #[cfg(not(feature = "container"))]
     {
         // Every namespace is the host's.
-        let _ = fs_type;
+        let _ = (fs_type, made_in);
         None
     }
 }

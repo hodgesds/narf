@@ -734,7 +734,8 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         return;
     };
     // `do_new_mount`: `if (!err && !mount_capable(fc)) err = -EPERM;`.
-    if !mount_capable(&fs_type) {
+    let made_in = ContextNamespaces::of_caller();
+    if !mount_capable(&fs_type, &made_in) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
@@ -762,12 +763,13 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     } else {
         source.as_str()
     };
-    ctx.set_return(match fs_type.init(&request) {
+    ctx.set_return(match fs_type.init_in(&request, made_in.net_ns_id()) {
         // `do_new_mount_fc`: `mount_too_revealing`.
         Ok(fs) => match unrevealing_mount_flags(&*fs, mnt_flags) {
             None => errno_ret(EPERM),
             Some(mnt_flags) => {
-                narf_filesystem::super_owner::record(&fs, new_superblock_owner(&fs_type));
+                let owner = new_superblock_owner(&fs_type, &made_in);
+                narf_filesystem::super_owner::record(&fs, owner);
                 match current_mount_arc_with_source(&auth, &target, fs, mnt_flags, Some(devname)) {
                     Ok(_) => SyscallReturn::ok(0),
                     Err(error) => {

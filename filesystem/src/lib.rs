@@ -4940,10 +4940,10 @@ pub trait DirOps: Send + Sync {
 
 /// [`FsInstance::inode_identity`] of the filesystems whose nodes are global, so
 /// that every mount shows the same ones. No object has such an address.
-/// LINUX-GAP: proc is one superblock for each PID namespace, and sysfs one for
-/// each network namespace.
+/// LINUX-GAP: proc is one superblock for each PID namespace.
 pub mod shared_inodes {
     pub const DEVTMPFS: usize = 1;
+    /// Of the initial network namespace. Every other one's has inodes of its own.
     pub const SYSFS: usize = 2;
     pub const PROC: usize = 3;
     pub const CGROUP2: usize = 4;
@@ -13498,7 +13498,7 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Fs, "procfs-mount", || {
         let auth = bootstrap_mount_authority();
         let _ = registry().mount(&auth, "/proc", procfs::ProcFs);
-        let _ = registry().mount(&auth, "/sys", sysfs::SysFs::new());
+        let _ = registry().mount_arc(&auth, "/sys", sysfs::SysFs::for_mount(0));
         sysfs::populate_all();
         // Populate the system-wide `/proc/sys/{fs,kernel,vm,net}/*` sysctl
         // keys and the `/proc/{stat,vmstat,…}` aggregate views. Without

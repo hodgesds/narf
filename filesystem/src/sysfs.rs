@@ -115,7 +115,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -7055,8 +7055,8 @@ pub fn populate_all() {
 // allocated, id 1. NARF keeps the same shape: a kobject takes its id when it
 // is created, an attribute or symlink when it is first looked up (NARF's
 // attribute maps hold callbacks, not nodes), and every id comes from one
-// counter so no two nodes share one. The whole mount is one superblock with
-// its own anonymous `st_dev`.
+// counter so no two nodes share one. Each network namespace has one superblock
+// (`kernfs_test_super`) with its own anonymous `st_dev`.
 
 const SYSFS_ROOT_INO: u64 = 1;
 /// `sysfs_create_dir_ns`: S_IRWXU | S_IRUGO | S_IXUGO.
@@ -7071,16 +7071,33 @@ pub fn kernfs_next_ino() -> u64 {
     KERNFS_NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
-/// The sysfs superblock's `st_dev`.
+/// The `st_dev` of the initial network namespace's sysfs.
 pub fn sysfs_dev() -> u64 {
     SYSFS_DEV.get()
 }
 
-/// `InodeAttrs` for a sysfs node: the sysfs superblock's `st_dev`.
-pub fn sysfs_attrs() -> crate::InodeAttrs {
-    crate::InodeAttrs {
-        dev: sysfs_dev(),
-        ..Default::default()
+/// `struct kernfs_super_info`, as the nodes of a sysfs have it.
+#[derive(Clone, Copy, Debug)]
+struct SuperInfo {
+    /// The network namespace whose devices it shows.
+    net_ns: u64,
+    /// `sb->s_dev`.
+    dev: u64,
+}
+
+impl SuperInfo {
+    fn initial() -> Self {
+        Self {
+            net_ns: 0,
+            dev: sysfs_dev(),
+        }
+    }
+
+    fn attrs(self) -> crate::InodeAttrs {
+        crate::InodeAttrs {
+            dev: self.dev,
+            ..Default::default()
+        }
     }
 }
 
@@ -7090,12 +7107,13 @@ pub fn sysfs_attrs() -> crate::InodeAttrs {
 /// mounts a sysfs.
 static MOUNTER_NET_NS: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the function that tells [`SysFs::new`] whose network devices it shows.
+/// Install the function that tells whose network devices a sysfs shows that the
+/// calling task mounts.
 pub fn install_mounter_net_ns(current: fn() -> u64) {
     MOUNTER_NET_NS.store(current as usize, Ordering::Release);
 }
 
-fn mounter_net_ns() -> u64 {
+pub(crate) fn mounter_net_ns() -> u64 {
     let ptr = MOUNTER_NET_NS.load(Ordering::Acquire);
     if ptr == 0 {
         return 0;
@@ -7106,12 +7124,19 @@ fn mounter_net_ns() -> u64 {
     current()
 }
 
-/// The sysfs `FsInstance`.  Mount at `/sys`.
+/// The sysfs `FsInstance` of a network namespace: a superblock, which every mount
+/// of sysfs for that namespace has.
 #[derive(Debug)]
 pub struct SysFs {
-    /// `kernfs_super_info::ns`: the network namespace whose devices it shows.
+    /// `kernfs_super_info::ns`: the network namespace whose devices it shows. It
+    /// does not keep the namespace, and a mount outlasts it.
     net_ns: u64,
+    /// The `st_dev` of one that is not the initial namespace's.
+    dev: crate::inode_id::LazyAnonDev,
 }
+
+/// The sysfs of each network namespace, while something has it.
+static INSTANCES: IrqSafeSpinLock<TcbMap<u64, Weak<SysFs>>> = IrqSafeSpinLock::new(TcbMap::new());
 
 impl Default for SysFs {
     fn default() -> Self {
@@ -7120,27 +7145,63 @@ impl Default for SysFs {
 }
 
 impl SysFs {
-    /// A sysfs that the calling task mounts.
+    /// A sysfs for the calling task beside the one that mounts have.
     pub fn new() -> Self {
         Self::of_net_ns(mounter_net_ns())
     }
 
+    /// A sysfs beside the one that the mounts for `net_ns` have.
     pub fn of_net_ns(net_ns: u64) -> Self {
-        Self { net_ns }
+        Self {
+            net_ns,
+            dev: crate::inode_id::LazyAnonDev::new(),
+        }
+    }
+
+    /// `kernfs_get_tree`, `kernfs_test_super`: the sysfs of `net_ns`, the one that
+    /// is there if there is one.
+    pub fn for_mount(net_ns: u64) -> Arc<dyn FsInstance> {
+        let new = Arc::new(Self::of_net_ns(net_ns));
+        let mut instances = INSTANCES.lock();
+        let there = instances.get(&net_ns).and_then(Weak::upgrade);
+        let Some(there) = there else {
+            instances.retain(|_, fs| fs.strong_count() != 0);
+            instances.insert(net_ns, Arc::downgrade(&new));
+            return new;
+        };
+        drop(instances);
+        let there: Arc<dyn FsInstance> = there;
+        if crate::active_of(&*there).is_none() && crate::sb_flags::of(&there) != 0 {
+            // The superblock was shut down, though something still has the object:
+            // the new one starts afresh.
+            crate::sb_flags::update(&there, 0, u64::MAX);
+        }
+        there
+    }
+
+    fn info(&self) -> SuperInfo {
+        SuperInfo {
+            net_ns: self.net_ns,
+            dev: match self.net_ns {
+                0 => sysfs_dev(),
+                _ => self.dev.get(),
+            },
+        }
     }
 }
 
 impl FsInstance for SysFs {
     fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(SysRoot {
-            net_ns: self.net_ns,
-        })
+        Arc::new(SysRoot { sb: self.info() })
     }
     fn name(&self) -> &str {
         "sysfs"
     }
     fn inode_identity(&self) -> usize {
-        crate::shared_inodes::SYSFS
+        match self.net_ns {
+            0 => crate::shared_inodes::SYSFS,
+            _ => self.backing_identity(),
+        }
     }
 }
 
@@ -7149,7 +7210,7 @@ impl FsInstance for SysFs {
 /// The `/sys` root directory: delegates to the root Kobject.
 #[derive(Debug)]
 struct SysRoot {
-    net_ns: u64,
+    sb: SuperInfo,
 }
 
 impl DirOps for SysRoot {
@@ -7157,7 +7218,7 @@ impl DirOps for SysRoot {
         get_root().ino()
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
     }
     fn dir_owners(&self) -> (u32, u32) {
         get_root().owner_of(SELF)
@@ -7176,24 +7237,20 @@ impl DirOps for SysRoot {
         // Text attrs: use find_attr_key so any dynamically-registered attr
         // is visible without a separate static allowlist.
         if let Some(attr_s) = kobj.find_attr_key(name) {
-            return Some(Arc::new(SysAttrFile::new(
-                kobj.clone(),
-                attr_s,
-                self.net_ns,
-            )));
+            return Some(Arc::new(SysAttrFile::new(kobj.clone(), attr_s, self.sb)));
         }
         // Sub-kobjects look like directories
         if let Some(kobj) = kobj.get_child(name) {
-            let net_ns = self.net_ns;
-            return Some(Arc::new(SysDirMarker { kobj, net_ns }));
+            let sb = self.sb;
+            return Some(Arc::new(SysDirMarker { kobj, sb }));
         }
         None
     }
 
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
         let kobj = get_root().get_child(name)?;
-        let net_ns = self.net_ns;
-        Some(Arc::new(SysNetDir { kobj, net_ns }))
+        let sb = self.sb;
+        Some(Arc::new(SysNetDir { kobj, sb }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -7239,11 +7296,11 @@ impl DirOps for SysRoot {
 }
 
 /// A directory that mirrors a `Kobject` node's children + attributes, as the sysfs
-/// of network namespace `net_ns` shows it.
+/// `sb` shows it.
 #[derive(Debug, Clone)]
 struct SysNetDir {
     kobj: Arc<Kobject>,
-    net_ns: u64,
+    sb: SuperInfo,
 }
 
 /// The directory of `kobj` as the sysfs of network namespace `net_ns` has it.
@@ -7251,7 +7308,7 @@ struct SysNetDir {
 pub(crate) fn __net_dir_for_test(kobj: &Arc<Kobject>, net_ns: u64) -> Arc<dyn DirOps> {
     Arc::new(SysNetDir {
         kobj: kobj.clone(),
-        net_ns,
+        sb: SysFs::of_net_ns(net_ns).info(),
     })
 }
 
@@ -7260,7 +7317,7 @@ impl DirOps for SysNetDir {
         self.kobj.ino()
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
     }
     fn dir_owners(&self) -> (u32, u32) {
         self.kobj.owner_of(SELF)
@@ -7281,7 +7338,7 @@ impl DirOps for SysNetDir {
             return Some(Arc::new(SysAttrFile::new(
                 self.kobj.clone(),
                 attr_s,
-                self.net_ns,
+                self.sb,
             )));
         }
         // Binary attrs. Previously omitted, which made every bin attr
@@ -7294,10 +7351,11 @@ impl DirOps for SysNetDir {
             return Some(Arc::new(SysBinAttrFile {
                 kobj: self.kobj.clone(),
                 attr_name: bin,
+                sb: self.sb,
             }));
         }
         // Symlinks (subsystem/device/driver, …) — readlink reads the target.
-        if let Some(link) = self.kobj.symlink_in(name, self.net_ns) {
+        if let Some(link) = self.kobj.symlink_in(name, self.sb.net_ns) {
             return Some(Arc::new(SysSymlinkFile {
                 target: link.target.into(),
                 ino: link.ino,
@@ -7308,23 +7366,23 @@ impl DirOps for SysNetDir {
             }));
         }
         // Child dirs look like files so resolve() can stat them
-        let net_ns = self.net_ns;
-        if let Some(kobj) = self.kobj.get_child_in(name, net_ns) {
-            return Some(Arc::new(SysDirMarker { kobj, net_ns }));
+        let sb = self.sb;
+        if let Some(kobj) = self.kobj.get_child_in(name, sb.net_ns) {
+            return Some(Arc::new(SysDirMarker { kobj, sb }));
         }
         None
     }
 
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        let net_ns = self.net_ns;
-        let kobj = self.kobj.get_child_in(name, net_ns)?;
-        Some(Arc::new(Self { kobj, net_ns }))
+        let sb = self.sb;
+        let kobj = self.kobj.get_child_in(name, sb.net_ns)?;
+        Some(Arc::new(Self { kobj, sb }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        let child_names = self.kobj.child_names_in(self.net_ns);
+        let child_names = self.kobj.child_names_in(self.sb.net_ns);
         let attr_names = self.kobj.attr_names();
-        let symlink_names = self.kobj.symlink_names_in(self.net_ns);
+        let symlink_names = self.kobj.symlink_names_in(self.sb.net_ns);
         let mut entries: Vec<DirEntry> = Vec::new();
         for n in child_names {
             let leaked: &'static str = Box::leak(n.into_boxed_str());
@@ -7350,14 +7408,14 @@ impl DirOps for SysNetDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        let child_names = self.kobj.child_names_in(self.net_ns);
+        let child_names = self.kobj.child_names_in(self.sb.net_ns);
         let attr_names = self.kobj.attr_names();
         // Binary attrs are files too. Omitting them here left every bin attr
         // absent from readdir — so `ls` denied the file existed even when a
         // by-name open would have worked, and consumers that scan a directory
         // (rather than opening a fixed path) never found it.
         let bin_attr_names = self.kobj.bin_attr_names();
-        let symlink_names = self.kobj.symlink_names_in(self.net_ns);
+        let symlink_names = self.kobj.symlink_names_in(self.sb.net_ns);
         let mut all: Vec<(String, FileType)> = Vec::new();
         for n in child_names {
             all.push((n, FileType::Dir));
@@ -7403,7 +7461,7 @@ impl SysKobjDir {
     fn dir(&self) -> SysNetDir {
         SysNetDir {
             kobj: self.kobj.clone(),
-            net_ns: 0,
+            sb: SuperInfo::initial(),
         }
     }
 }
@@ -7413,7 +7471,7 @@ impl DirOps for SysKobjDir {
         self.kobj.ino()
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        SuperInfo::initial().attrs()
     }
     fn dir_owners(&self) -> (u32, u32) {
         self.kobj.owner_of(SELF)
@@ -7463,7 +7521,7 @@ impl DirOps for SysKobjDir {
 #[derive(Debug)]
 struct SysDirMarker {
     kobj: Arc<Kobject>,
-    net_ns: u64,
+    sb: SuperInfo,
 }
 
 impl FileOps for SysDirMarker {
@@ -7472,7 +7530,7 @@ impl FileOps for SysDirMarker {
         self.kobj.ino()
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
     }
     fn owners(&self) -> (u32, u32) {
         self.kobj.owner_of(SELF)
@@ -7503,7 +7561,7 @@ impl FileOps for SysDirMarker {
     fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
         Some(Arc::new(SysNetDir {
             kobj: self.kobj.clone(),
-            net_ns: self.net_ns,
+            sb: self.sb,
         }))
     }
 }
@@ -7523,7 +7581,7 @@ impl FileOps for SysSymlinkFile {
         self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.node.dir.sb.attrs()
     }
     fn owners(&self) -> (u32, u32) {
         self.node.owner()
@@ -7568,6 +7626,7 @@ impl FileOps for SysSymlinkFile {
 struct SysBinAttrFile {
     kobj: Arc<Kobject>,
     attr_name: &'static str,
+    sb: SuperInfo,
 }
 
 impl fmt::Debug for SysBinAttrFile {
@@ -7591,7 +7650,7 @@ impl FileOps for SysBinAttrFile {
         self.kobj.node_ino(self.attr_name)
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
     }
     fn owners(&self) -> (u32, u32) {
         self.kobj.owner_of(self.attr_name)
@@ -7660,8 +7719,7 @@ struct SysAttrFile {
     /// The key into `kobj.attrs`; must be `&'static str` because it
     /// is stored as such in the `BTreeMap`.
     attr_name: &'static str,
-    /// The network namespace whose sysfs the file is in.
-    net_ns: u64,
+    sb: SuperInfo,
     events: Arc<AttrEvents>,
     observed: AtomicU64,
     /// What the last read from the start gave, of an attribute that does
@@ -7670,7 +7728,7 @@ struct SysAttrFile {
 }
 
 impl SysAttrFile {
-    fn new(kobj: Arc<Kobject>, attr_name: &'static str, net_ns: u64) -> Self {
+    fn new(kobj: Arc<Kobject>, attr_name: &'static str, sb: SuperInfo) -> Self {
         let events = kobj
             .attr_events
             .lock()
@@ -7684,7 +7742,7 @@ impl SysAttrFile {
         Self {
             kobj,
             attr_name,
-            net_ns,
+            sb,
             events,
             observed: AtomicU64::new(0),
             effect: IrqSafeSpinLock::new(ArenaString::new()),
@@ -7703,7 +7761,7 @@ impl SysAttrFile {
     /// The attribute's text, for a read at `offset`.
     fn show(&self, offset: u64) -> Result<String, FsError> {
         if let Some(attr) = self.kobj.net_attr(self.attr_name) {
-            return Ok((attr.show)(self.net_ns));
+            return Ok((attr.show)(self.sb.net_ns));
         }
         let effect = self.kobj.read_effects.lock().get(self.attr_name).cloned();
         let Some(effect) = effect else {
@@ -7739,7 +7797,7 @@ impl FileOps for SysAttrFile {
 
     fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
         // Path lookup may be cached; only dup/fork share an open's cursor.
-        let file = Self::new(self.kobj.clone(), self.attr_name, self.net_ns);
+        let file = Self::new(self.kobj.clone(), self.attr_name, self.sb);
         Some(Arc::new(file))
     }
 
@@ -7788,7 +7846,7 @@ impl FileOps for SysAttrFile {
         self.kobj.node_ino(self.attr_name)
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
     }
     fn owners(&self) -> (u32, u32) {
         self.kobj.owner_of(self.attr_name)
@@ -7847,7 +7905,7 @@ impl FileOps for SysAttrFile {
             return Box::pin(async { Err(FsError::PermissionDenied) });
         }
         let stored = match self.kobj.net_attr(self.attr_name) {
-            Some(attr) => Some((attr.store)(self.net_ns, buf)),
+            Some(attr) => Some((attr.store)(self.sb.net_ns, buf)),
             None => self.kobj.attr_store(self.attr_name, buf),
         };
         match stored {
@@ -7862,7 +7920,7 @@ impl FileOps for SysAttrFile {
 
     fn stat(&self) -> Stat {
         let text = match self.kobj.net_attr(self.attr_name) {
-            Some(attr) => Some((attr.show)(self.net_ns)),
+            Some(attr) => Some((attr.show)(self.sb.net_ns)),
             None => self.kobj.attr_show(self.attr_name),
         };
         let size = text.map_or(0, |text| text.len() as u64);
@@ -7885,7 +7943,7 @@ impl FileOps for SysAttrFile {
 pub fn mount_sysfs() {
     use crate::{bootstrap_mount_authority, registry};
     let auth = bootstrap_mount_authority();
-    let _ = registry().mount(&auth, "/sys", SysFs::new());
+    let _ = registry().mount_arc(&auth, "/sys", SysFs::for_mount(0));
     populate_all();
 }
 

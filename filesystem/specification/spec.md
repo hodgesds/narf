@@ -270,6 +270,9 @@ options, creator uid/gid and whether this is the initial mount namespace.
   devpts, bpf, binfmt_misc, overlay, fuse), `Pid` (proc), `Net` (sysfs), `Ipc`
   (mqueue) or `Cgroup` (cgroup, cgroup2). An alias has its type's. The mount
   system calls ask it; `init` does not, so a kernel caller may build any type.
+- `FileSystemType::of_net(name, fn(net_ns) -> Arc<dyn FsInstance>)` is a type that
+  shows a network namespace: `init_in(&MountRequest, net_ns)` makes the instance of
+  the one that the context was made in, `init` that of the calling task's.
 - `registered_fstypes()` snapshots this same catalog for `/proc/filesystems`,
   including unmounted types and the correct `nodev` classification.
 - Registration and lookup never probe devices or construct instances. Callback
@@ -645,6 +648,9 @@ callback. `populate_all()` snapshots callbacks and invokes them without its
 lock. Providers support explicit refresh after probes and use the existing
 kobject/class registration API. Every sysfs mount shares that live graph;
 mounting a new view never repopulates it or emits device ADD events.
+`SysFs::for_mount(net_ns)` is the one superblock of the sysfs of a network namespace,
+with its own `st_dev` and inodes; it shows that namespace's network devices and does
+not keep the namespace.
 `sysfs::class_device_unregister(class, name)` removes a class device's
 `/sys/class/<class>/<name>` entry (directory or link placement) at driver
 teardown, returning whether an entry was removed; a second call is a

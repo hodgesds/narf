@@ -47,7 +47,7 @@ use crate::handlers::{
     current_has_locked_children, current_mount_devname_at, current_mount_id_at, current_mount_list,
     current_mount_tree_on_top, current_share_mount_group, current_task_id, fd_path_for_task,
     mount_admin, mount_point_of, path_at_or_under, stat_path_dir_aware, unrevealing_mount_flags,
-    walk_empty_path, walk_path_at, CheckedPath, OpenLink,
+    walk_empty_path, walk_path_at, CheckedPath, ContextNamespaces, OpenLink,
 };
 use crate::syscall::{SyscallReturn, TrapContext};
 
@@ -67,8 +67,8 @@ const FSCONFIG_SET_PATH_EMPTY: u64 = 4;
 const FSCONFIG_SET_FD: u64 = 5;
 const FSCONFIG_CMD_CREATE: u64 = 6;
 const FSCONFIG_CMD_RECONFIGURE: u64 = 7;
-/// Like CMD_CREATE but refuses to reuse an existing superblock. Every NARF
-/// CMD_CREATE builds a fresh instance, so the two behave identically here.
+/// Like CMD_CREATE but refuses to reuse an existing superblock, as one of sysfs
+/// does whose network namespace has a mounted sysfs.
 const FSCONFIG_CMD_CREATE_EXCL: u64 = 8;
 // fsopen / fsmount / open_tree CLOEXEC bits.
 const FSOPEN_CLOEXEC: u64 = 0x0000_0001;
@@ -131,6 +131,8 @@ struct FsContext {
     uid: u32,
     gid: u32,
     phase: CtxPhase,
+    /// Keeps the network namespace, as `fc->net_ns` does.
+    made_in: ContextNamespaces,
 }
 
 /// `enum fs_context_phase` (`include/linux/fs_context.h`), reduced to the
@@ -648,7 +650,8 @@ pub fn build_fs_with_options(
     let Some(fs_type) = narf_filesystem::lookup_fstype(fsname) else {
         return Ok(None);
     };
-    build_fs_from_source(&fs_type, fsname, "", options, uid, gid, false).map(Some)
+    let made_in = ContextNamespaces::of_caller();
+    build_fs_from_source(&fs_type, fsname, "", options, (uid, gid), false, &made_in).map(Some)
 }
 
 fn build_fs_from_source(
@@ -656,24 +659,25 @@ fn build_fs_from_source(
     fsname: &str,
     source: &str,
     options: &str,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
     read_only: bool,
+    made_in: &ContextNamespaces,
 ) -> Result<Arc<dyn FsInstance>, FsError> {
     let source = apply_chroot(source);
+    let request = narf_filesystem::MountRequest {
+        fs_type: fsname,
+        source: &source,
+        options,
+        uid,
+        gid,
+        umask: crate::handlers::current_umask() as u16,
+        initial_namespace: crate::handlers::current_mount_namespace().is_none(),
+        read_only,
+    };
     fs_type
-        .init(&narf_filesystem::MountRequest {
-            fs_type: fsname,
-            source: &source,
-            options,
-            uid,
-            gid,
-            umask: crate::handlers::current_umask() as u16,
-            initial_namespace: crate::handlers::current_mount_namespace().is_none(),
-            read_only,
-        })
+        .init_in(&request, made_in.net_ns_id())
         .inspect(|fs| {
-            let owner = crate::handlers::new_superblock_owner(fs_type);
+            let owner = crate::handlers::new_superblock_owner(fs_type, made_in);
             narf_filesystem::super_owner::record(fs, owner);
         })
 }
@@ -1450,8 +1454,14 @@ pub fn sys_fsopen(ctx: &mut dyn TrapContext) {
     if narf_filesystem::lookup_fstype(&fsname).is_none() {
         narf_modules::request_fs_module(&fsname);
     }
-    if narf_filesystem::lookup_fstype(&fsname).is_none() {
+    let Some(fs_type) = narf_filesystem::lookup_fstype(&fsname) else {
         ctx.set_return(err(ENODEV));
+        return;
+    };
+    let made_in = ContextNamespaces::of_caller();
+    // `sysfs_init_fs_context`.
+    if !made_in.may_have(&fs_type) {
+        ctx.set_return(err(EPERM));
         return;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -1468,6 +1478,7 @@ pub fn sys_fsopen(ctx: &mut dyn TrapContext) {
                 uid,
                 gid,
                 phase: CtxPhase::CreateParams,
+                made_in,
             },
         )
     });
@@ -1610,17 +1621,19 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
             // and leaves the context as it is. It reads the caller's
             // namespaces, so not under the lock either. What it was asked
             // about is what gets built, whatever takes the name meanwhile.
-            // Linux settles the namespaces at `fsopen`; here the constructor
-            // uses the caller's, so those are the ones to ask about.
             crate::handlers::mount_types::register_mount_types();
-            let name = with_contexts(|m| {
+            let opened = with_contexts(|m| {
                 let c = m.get(&id)?;
-                (c.phase == CtxPhase::CreateParams).then(|| c.fsname.clone())
+                (c.phase == CtxPhase::CreateParams).then(|| (c.fsname.clone(), c.made_in.clone()))
             });
-            let fs_type = name.and_then(|name| narf_filesystem::lookup_fstype(&name));
-            if (fs_type.as_ref()).is_some_and(|fs_type| !crate::handlers::mount_capable(fs_type)) {
-                ctx.set_return(err(EPERM));
-                return;
+            let fs_type = opened.and_then(|(name, made_in)| {
+                narf_filesystem::lookup_fstype(&name).map(|fs_type| (fs_type, made_in))
+            });
+            if let Some((fs_type, made_in)) = &fs_type {
+                if !crate::handlers::mount_capable(fs_type, made_in) {
+                    ctx.set_return(err(EPERM));
+                    return;
+                }
             }
             // Claim the context, then release its IRQ-safe lock before the
             // constructor can wait for I/O or consult task namespace state.
@@ -1637,12 +1650,11 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                         .and_then(Clone::clone)
                         .unwrap_or_default(),
                     context_options(c),
-                    c.uid,
-                    c.gid,
+                    (c.uid, c.gid),
                     c.sb_flags & narf_filesystem::sb_flags::RDONLY != 0,
                 )))
             });
-            let (name, source, options, uid, gid, read_only) = match inputs {
+            let (name, source, options, ids, read_only) = match inputs {
                 Some(Ok(inputs)) => inputs,
                 Some(Err(())) => {
                     ctx.set_return(err(EBUSY));
@@ -1654,14 +1666,21 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                 }
             };
             let built = fs_type
-                .map(|fs_type| {
-                    build_fs_from_source(&fs_type, &name, &source, &options, uid, gid, read_only)
+                .map(|(fs_type, made_in)| {
+                    build_fs_from_source(
+                        &fs_type, &name, &source, &options, ids, read_only, &made_in,
+                    )
                 })
                 .transpose();
             let built = built.and_then(|fs| {
                 fs.map(|fs| {
+                    // `sget_fc` found one that is there.
+                    let reused = narf_filesystem::active_of(&*fs).is_some();
+                    if reused && cmd == FSCONFIG_CMD_CREATE_EXCL {
+                        return Err(FsError::Busy);
+                    }
                     let active = narf_filesystem::activate_created(&fs, Some(&source))?;
-                    Ok((fs, active))
+                    Ok((fs, active, reused))
                 })
                 .transpose()
             });
@@ -1673,8 +1692,9 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                     CtxPhase::Failed
                 };
                 match built {
-                    Ok(Some((fs, active))) => {
-                        if c.sb_mask != 0 {
+                    Ok(Some((fs, active, reused))) => {
+                        // The flags of a superblock are those it was made with.
+                        if c.sb_mask != 0 && !reused {
                             narf_filesystem::sb_flags::update(&fs, c.sb_flags, c.sb_mask);
                         }
                         c.created = Some(fs);
@@ -2461,6 +2481,13 @@ pub fn sys_fspick(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    let made_in = ContextNamespaces::of_caller();
+    // `fs_context_for_reconfigure` begins like `fs_context_for_mount`.
+    let fs_type = narf_filesystem::lookup_fstype(fs.fs_type());
+    if fs_type.is_some_and(|fs_type| !made_in.may_have(&fs_type)) {
+        ctx.set_return(err(EPERM));
+        return;
+    }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let fsname = String::from(fs.name());
     with_contexts(|m| {
@@ -2476,6 +2503,7 @@ pub fn sys_fspick(ctx: &mut dyn TrapContext) {
                 uid: 0,
                 gid: 0,
                 phase: CtxPhase::ReconfParams,
+                made_in,
             },
         )
     });
