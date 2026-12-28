@@ -3758,7 +3758,7 @@ of the queue the driver picks for the flow) and sent owned
 memory sent lent), ARP requests and replies (`tcp_stack::arp_xmit`), ping
 requests and echo replies that leave whole to a resolved neighbour,
 IPv6 UDP datagrams and ICMPv6 messages that fit the MTU
-(`ipv6_stack`'s `xmit_ipv6`) and forwarded IPv4 packets that fit
+(`ipv6_stack`'s `xmit_ipv6_tstamped`) and forwarded IPv4 packets that fit
 (`ip_forward::send_ipv4`); anything else — fragments, frames waiting on a
 neighbour, ICMP errors — is built in memory.
 A zero-copy pool that runs dry is grown by `txq::TX_POOL_GROW_STEP` (8)
@@ -5366,6 +5366,9 @@ References (public-only, all IETF documents):
 - `ipv6::echo` gives Echo Replies to ping sockets (`ping_rcv`), and `Within` takes an
   ICMPv6 message to an address of this host, or the copy of one to a group, through the
   netfilter hooks to the raw and ping sockets, and answers an Echo Request.
+  `Within::packet` is that packet for the transmit timestamps of its sender. A message
+  that leaves has its `SO_TIMESTAMPING` request with it (`send_icmp6_headers_in`), also
+  while it waits for the neighbour, and the first of its fragments is stamped.
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup of the first hop

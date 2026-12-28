@@ -11707,7 +11707,7 @@ impl SocketFile {
                 if dest.0 == LOOPBACK_V6 {
                     let hop_limit = u8::try_from(options.ipv6_unicast_hops).unwrap_or(64);
                     let fields = (hop_limit, options.ext.ipv6_tclass as u8);
-                    match narf_net::ipv6_stack::raw_passes_loopback(
+                    let received = match narf_net::ipv6_stack::raw_passes_loopback(
                         self.net_ns_id(),
                         LOOPBACK_V6,
                         protocol as u8,
@@ -11715,13 +11715,16 @@ impl SocketFile {
                         &ipc.headers,
                         buf,
                     ) {
-                        Ok(true) => {}
-                        // Dropped on its way in, which the sender does not see.
-                        Ok(false) => return SocketOpResult::Ok(buf.len() as u64),
+                        Ok(received) => received,
                         Err(narf_net::ipv6_stack::Icmp6SendError::MessageTooLong) => {
                             return SocketOpResult::Err(SockError::MsgSize);
                         }
                         Err(_) => return SocketOpResult::Err(SockError::PermDenied),
+                    };
+                    self.rawv6_stamp_on_lo(protocol as u8, fields, &ipc.headers, buf);
+                    if !received {
+                        // Dropped on its way in, which the sender does not see.
+                        return SocketOpResult::Ok(buf.len() as u64);
                     }
                     return self.deliver_icmp6_loopback(buf, dest, fields);
                 }
@@ -11791,6 +11794,8 @@ impl SocketFile {
                     } else {
                         64
                     };
+                    let sockc = self.send_sockc();
+                    let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
                     match narf_net::ipv6_stack::send_icmp6_headers_in(
                         net_ns_id,
                         &iface_name,
@@ -11807,11 +11812,16 @@ impl SocketFile {
                             nexthop,
                         ),
                         &ipc.headers,
+                        tstamp.clone(),
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
                             SocketOpResult::Ok(buf.len() as u64)
                         }
                         Err(narf_net::ipv6_stack::Icmp6SendError::MessageTooLong) => {
+                            // It takes no key.
+                            if let Some(req) = tstamp {
+                                req.abort(&sockc);
+                            }
                             let to = (dest.0, 0);
                             let error = self.ip6_too_long(to, ipc.oif, &ipc.headers, &options);
                             SocketOpResult::Err(error)

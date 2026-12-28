@@ -131,7 +131,8 @@ impl TxHeaders {
     }
 
     /// The whole packet from `source` to `destination`, with `l4` of `protocol`.
-    pub(crate) fn whole(
+    #[must_use]
+    pub fn whole(
         &self,
         source: &[u8; 16],
         destination: &[u8; 16],

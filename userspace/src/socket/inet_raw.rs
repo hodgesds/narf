@@ -6,6 +6,7 @@
 use super::send_ctl::{HeaderOptions, Ipc4};
 use super::*;
 use narf_net::icmp_sock::EchoSendOpts;
+use narf_net::sock_tstamp::TxReq;
 
 impl SocketFile {
     /// What this raw or ping socket, which is bound to `src`, 0 for no address, sends a
@@ -94,14 +95,34 @@ impl SocketFile {
         if let Some(error) = self.take_pending_error() {
             return SocketOpResult::Err(error);
         }
-        match raw::send(
+        // `skb_setup_tx_timestamp`, `ip_append_data`.
+        let sockc = self.send_sockc();
+        let tstamp = if hdrincl {
+            TxReq::sock_tx_timestamp(&self.tstamp, &sockc)
+        } else {
+            TxReq::ip_append(&self.tstamp, &sockc)
+        };
+        let sent = raw::send(
             protocol,
             self.net_ns_id(),
             dst.to_be_bytes(),
             data,
             options,
             connected.then_some(&self.inet_id),
-        ) {
+            tstamp.clone(),
+        );
+        // What has no route or is too long takes no key.
+        let refused = matches!(
+            sent,
+            Err(IcmpError2::Route(_)
+                | IcmpError2::NetworkUnreachable
+                | IcmpError2::LocalMsgSize { .. }
+                | IcmpError2::MsgTooLong)
+        );
+        if let Some(req) = tstamp.filter(|_| refused) {
+            req.abort(&sockc);
+        }
+        match sent {
             Ok(()) => SocketOpResult::Ok(data.len() as u64),
             Err(IcmpError2::LocalMsgSize { info }) => {
                 self.ip_local_error(errno::EMSGSIZE as u32, dst, 0, info);

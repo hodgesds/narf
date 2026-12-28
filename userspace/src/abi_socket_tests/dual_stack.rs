@@ -29,6 +29,7 @@ mod pkt_options;
 mod raw;
 mod receive_headers;
 mod send_messages;
+mod timestamps;
 
 const ANY6: [u8; 16] = [0; 16];
 const LOOP6: [u8; 16] = IN6ADDR_LOOPBACK;

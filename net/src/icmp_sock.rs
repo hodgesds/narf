@@ -1040,11 +1040,13 @@ fn handle_echo_request(
         mtu,
         true,
         iface::TxSkbInfo::default(),
+        None,
     );
 }
 
 /// Submit through the route's Ethernet device; queue unresolved next hops
-/// on that same device until their ARP reply arrives.
+/// on that same device until their ARP reply arrives. The first frame that
+/// leaves has the request `tstamp`.
 #[allow(clippy::too_many_arguments)]
 fn finish_output(
     ns: u64,
@@ -1055,20 +1057,25 @@ fn finish_output(
     mtu: u32,
     ignore_df: bool,
     info: iface::TxSkbInfo,
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 ) -> Result<(), crate::ip_output::OutputError> {
-    let transmit = move |iface: &iface::NetIfaceSnapshot, frame: &[u8]| {
+    let transmit = move |iface: &iface::NetIfaceSnapshot,
+                         frame: &[u8],
+                         mut tstamp: Option<&crate::sock_tstamp::TxReq>| {
+        let plain = crate::TxMeta::plain();
         crate::ip_output::ip_finish_output(ns, frame, ETH_HDR_LEN, mtu, ignore_df, |f| {
-            iface.xmit_meta_info(f, crate::TxMeta::plain(), info)
+            crate::sock_tstamp::xmit_tstamped(iface, f, plain, info, tstamp.take())
         })
     };
     if let Some(mac) = mac {
         frame[..6].copy_from_slice(&mac);
         if !crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
-            return frame
-                .xmit(&iface, crate::TxMeta::plain(), info)
+            let plain = crate::TxMeta::plain();
+            let tstamp = tstamp.as_ref();
+            return crate::sock_tstamp::xmit_buf_tstamped(&iface, frame, plain, info, tstamp)
                 .map_err(|()| crate::ip_output::OutputError::Output);
         }
-        return transmit(&iface, &frame.into_vec(&iface));
+        return transmit(&iface, &frame.into_vec(&iface), tstamp.as_ref());
     }
     let mut frame = frame.into_vec(&iface);
     let name = iface.name.clone();
@@ -1081,7 +1088,7 @@ fn finish_output(
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
                 frame[..6].copy_from_slice(&mac);
-                let _ = transmit(&iface, &frame);
+                let _ = transmit(&iface, &frame, tstamp.as_ref());
             }
         }),
     );

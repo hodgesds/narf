@@ -17,6 +17,7 @@ use narf_net::ipv6::route::{find_in, Flow6, NextHop};
 use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::ipv6_stack::{send_icmp6_headers_in, Icmp6SendError, Icmp6TxOpts};
 use narf_net::ping_table::{self, PingPlace};
+use narf_net::sock_tstamp::TxReq;
 
 use super::inet6_dgram::{is_elsewhere, mapped_v4, mc_source_v6, select_source_v6};
 use super::inet_dgram::{sin_of, RCV_SHUTDOWN, SEND_SHUTDOWN};
@@ -499,7 +500,13 @@ impl SocketFile {
             if whole && 40 + message.len() > mtu as usize {
                 return Err(SockError::MsgSize);
             }
-            return way.send(ns, message).map_err(error_of);
+            let tstamp = TxReq::ip_append(&self.tstamp, &self.send_sockc());
+            way.send(ns, message).map_err(error_of)?;
+            // Through `lo`, which stamps it at once.
+            if let Some(req) = tstamp {
+                super::tstamp::loopback_xmit_tstamps6(&req, &way.packet(message));
+            }
+            return Ok(());
         }
         let named = match oif {
             0 => None,
@@ -550,13 +557,16 @@ impl SocketFile {
             way.src = mc_source_v6(ns, egress);
         }
         self.ping_may_send()?;
+        if way.hop_limit == 0 {
+            // It does not leave, but counts (`SOF_TIMESTAMPING_OPT_ID`).
+            let _ = TxReq::ip_append(&self.tstamp, &self.send_sockc());
+        } else {
+            self.ping6_out(way, &device, None, options, message)?;
+        }
         if options.ext.ipv6_mc_loop && sockopt::host_joined_v6(ns, egress, &way.dst) {
             way.copy(ns, egress, message).map_err(error_of)?;
         }
-        if way.hop_limit == 0 {
-            return Ok(());
-        }
-        self.ping6_out(way, &device, None, options, message)
+        Ok(())
     }
 
     fn ping6_out(
@@ -567,6 +577,10 @@ impl SocketFile {
         options: &SockOptions,
         message: &[u8],
     ) -> Result<(), SockError> {
+        // `ip6_setup_cork` → `sock_tx_timestamp`, and the key that `__ip6_append_data`
+        // takes.
+        let sockc = self.send_sockc();
+        let tstamp = TxReq::ip_append(&self.tstamp, &sockc);
         let sent = send_icmp6_headers_in(
             self.net_ns_id(),
             device,
@@ -583,7 +597,12 @@ impl SocketFile {
                 nexthop,
             ),
             way.headers,
+            tstamp.clone(),
         );
+        // What is too long takes no key.
+        if let (Err(Icmp6SendError::MessageTooLong), Some(req)) = (&sent, tstamp) {
+            req.abort(&sockc);
+        }
         match sent {
             // Queued until the neighbour answers.
             Err(Icmp6SendError::NeighborPending) => Ok(()),

@@ -90,7 +90,8 @@ pub(super) fn route(
 }
 
 /// Send the caller's transport header, checksum and payload intact.
-/// With IP_HDRINCL the user provides the IP header and options too.
+/// With IP_HDRINCL the user provides the IP header and options too. `tstamp`
+/// is the `SO_TIMESTAMPING` request of the send.
 pub fn send(
     protocol: Protocol,
     ns: u64,
@@ -98,6 +99,7 @@ pub fn send(
     data: &[u8],
     options: SendOptions,
     inet_id: Option<&core::sync::atomic::AtomicU16>,
+    mut tstamp: Option<crate::sock_tstamp::TxReq>,
 ) -> Result<(), IcmpError2> {
     let optlen = options.route.optlen();
     let total = data.len() + if options.hdrincl { 0 } else { IPV4_HDR_LEN };
@@ -188,6 +190,13 @@ pub fn send(
         // Re-enter the RX path from process context on this namespace's lo,
         // before lo's xmit path would take its recursion guard. `route.dev`
         // is the namespace's loopback, so the net-ns is preserved.
+        if let Some(req) = &tstamp {
+            // `lo` stamps it at once (`loopback_xmit`).
+            let network = Some(ETH_HDR_LEN);
+            let (stamps, _) = req.frame_tstamp(&frame, &route.dev, ETHERTYPE_IPV4, network);
+            stamps.tstamp_sched();
+            stamps.skb_tx_timestamp();
+        }
         crate::tcp_stack::rx_handler_native_resolved(&route.dev, &mut frame, None);
         return Ok(());
     }
@@ -214,7 +223,8 @@ pub fn send(
             pieces.into_iter().try_for_each(|piece| {
                 let piece = iface::TxBuf::Mem(piece);
                 let dev = route.dev.clone();
-                finish_output(ns, piece, dev, route.nexthop, mac, mtu, false, info)
+                let tstamp = tstamp.take();
+                finish_output(ns, piece, dev, route.nexthop, mac, mtu, false, info, tstamp)
             })
         })
     } else {
@@ -227,6 +237,7 @@ pub fn send(
             mtu,
             !options.hdrincl && crate::ip_output::ip_sk_ignore_df(pmtudisc),
             info,
+            tstamp,
         )
     };
     sent.map_err(|e| match e {

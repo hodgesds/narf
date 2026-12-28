@@ -148,6 +148,19 @@ impl Within<'_> {
         }
     }
 
+    /// The packet of `message`, with its checksum, as `lo` sees it.
+    #[must_use]
+    pub fn packet(&self, message: &[u8]) -> Vec<u8> {
+        self.headers.whole(
+            &self.src,
+            &self.dst,
+            NEXT_HEADER_ICMPV6,
+            self.hop_limit,
+            self.traffic_class,
+            &stamped(&self.rx(0), message),
+        )
+    }
+
     /// Send `message` to `dst`, an address of this host. An Echo Request is answered
     /// before this returns.
     pub fn send(&self, net_ns_id: u64, message: &[u8]) -> Result<(), Icmp6SendError> {

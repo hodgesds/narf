@@ -643,6 +643,14 @@ pub(crate) fn loopback_xmit_tstamps(req: &ts::TxReq, frame: &[u8]) {
     tstamp.skb_tx_timestamp();
 }
 
+/// [`loopback_xmit_tstamps`] of the IPv6 `packet`.
+pub(super) fn loopback_xmit_tstamps6(req: &ts::TxReq, packet: &[u8]) {
+    let mut frame = alloc::vec![0u8; 12];
+    frame.extend_from_slice(&narf_net::pkt::ETHERTYPE_IPV6.to_be_bytes());
+    frame.extend_from_slice(packet);
+    loopback_xmit_tstamps(req, &frame);
+}
+
 impl SocketFile {
     /// A loopback TCP stream queued `payload`: `tcp_tx_timestamp` keys the
     /// send's request on its last byte, `lo` stamps the segment at once

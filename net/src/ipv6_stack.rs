@@ -653,17 +653,7 @@ fn build_frame_into(out: &mut [u8], spec: Ipv6FrameSpec<'_>) {
 /// buffer of the zero-copy pool of the queue the driver picks
 /// (`NetIfaceSnapshot::tx_buf` on the flow, ports read from a UDP body),
 /// with the traffic class and the flow label (`flowinfo`), and sent with
-/// `skb->priority`.
-fn xmit_ipv6(
-    iface: &crate::iface::NetIfaceSnapshot,
-    spec: Ipv6FrameSpec<'_>,
-    flowinfo: u32,
-    info: crate::iface::TxSkbInfo,
-) -> Result<(), ()> {
-    xmit_ipv6_tstamped(iface, spec, flowinfo, info, None)
-}
-
-/// [`xmit_ipv6`] with the packet's `SO_TIMESTAMPING` request, which the
+/// `skb->priority` and the packet's `SO_TIMESTAMPING` request, which the
 /// frame carries ([`crate::sock_tstamp::xmit_buf_tstamped`]).
 fn xmit_ipv6_tstamped(
     iface: &crate::iface::NetIfaceSnapshot,
@@ -958,6 +948,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
                     &packet.body,
                     packet.mtu,
                     packet.priority,
+                    packet.tstamp.as_ref(),
                 );
             }
             Pending6::Cont(cont) => cont(Some(mac)),
@@ -1022,6 +1013,8 @@ struct PendingIcmp6 {
     body: Vec<u8>,
     mtu: MtuBy,
     priority: u32,
+    /// The `SO_TIMESTAMPING` request of the message.
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 }
 
 #[doc(hidden)]
@@ -1750,6 +1743,7 @@ fn emit_icmp6_frame(
         &body,
         MtuBy::default(),
         0,
+        None,
     )
 }
 
@@ -1795,7 +1789,7 @@ fn icmp6_out(
 
 /// Send what [`icmp6_out`] made, in fragments if it exceeds the MTU
 /// (`ip6_finish_output`), which `mtu_by` says, with `skb->priority`,
-/// a hop limit and a traffic class.
+/// a hop limit and a traffic class. The first of them has the request `tstamp`.
 #[allow(clippy::too_many_arguments)]
 fn xmit_icmp6(
     iface: &crate::iface::NetIfaceSnapshot,
@@ -1807,6 +1801,7 @@ fn xmit_icmp6(
     body: &[u8],
     mtu_by: MtuBy,
     priority: u32,
+    mut tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), Icmp6SendError> {
     let packet = headers.packet(&dst_ip, NEXT_HEADER_ICMPV6, body);
     let destination = packet.first_hop;
@@ -1833,7 +1828,7 @@ fn xmit_icmp6(
         rx_queue: None,
         edt_ns: 0,
     };
-    let send = |next_header, body: &[u8]| {
+    let mut send = |next_header, body: &[u8]| {
         let spec = Ipv6FrameSpec {
             src_mac: iface.mac,
             dst_mac,
@@ -1843,7 +1838,8 @@ fn xmit_icmp6(
             hop_limit,
             body,
         };
-        xmit_ipv6(iface, spec, flowinfo, info).map_err(|_| Icmp6SendError::DeviceFailure)
+        xmit_ipv6_tstamped(iface, spec, flowinfo, info, tstamp.take())
+            .map_err(|_| Icmp6SendError::DeviceFailure)
     };
     if IPV6_HDR_LEN + whole.len() <= mtu as usize {
         return send(next_header, &whole);
@@ -1851,7 +1847,7 @@ fn xmit_icmp6(
     // What is cut, and the room for it behind the headers of every fragment.
     let body = &*packet.payload;
     let mtu = mtu.saturating_sub(packet.unfragmentable_len() as u32);
-    let send = |_fragment_header, fragment: &[u8]| {
+    let mut send = |_fragment_header, fragment: &[u8]| {
         let (next_header, body) = packet.fragment(fragment.to_vec());
         send(next_header, &body)
     };
@@ -2087,11 +2083,13 @@ pub fn send_icmp6_prio_in(
         priority,
         tx,
         &TxHeaders::default(),
+        None,
     )
 }
 
 /// [`send_icmp6_prio_in`] with the flow label and the extension headers `headers`.
-/// The traffic class is that by which the message is routed (`tx.by`).
+/// The traffic class is that by which the message is routed (`tx.by`). `tstamp` is the
+/// message's `SO_TIMESTAMPING` request.
 #[allow(clippy::too_many_arguments)]
 pub fn send_icmp6_headers_in(
     net_ns_id: u64,
@@ -2103,6 +2101,7 @@ pub fn send_icmp6_headers_in(
     priority: u32,
     tx: Icmp6TxOpts,
     headers: &TxHeaders,
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 ) -> Result<(), Icmp6SendError> {
     let iface =
         crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
@@ -2141,6 +2140,7 @@ pub fn send_icmp6_headers_in(
             body,
             mtu: tx.mtu(),
             priority,
+            tstamp,
         };
         queue_pending6(net_ns_id, iface_name, neighbor, len, Pending6::Icmp(packet));
         start_neighbor_resolution(net_ns_id, iface_name, src_ip, neighbor);
@@ -2156,6 +2156,7 @@ pub fn send_icmp6_headers_in(
         &body,
         tx.mtu(),
         priority,
+        tstamp.as_ref(),
     )
 }
 

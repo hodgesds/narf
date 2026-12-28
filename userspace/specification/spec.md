@@ -132,7 +132,8 @@ implemented native controls and both compact and verbose feature bitsets.
 Existing network namespace checks and `CAP_NET_ADMIN` policy precede mutations.
 `SIOCSHWTSTAMP`/`SIOCGHWTSTAMP` report the effective ALL/NONE RX and ON/OFF TX
 configuration. `SO_TIMESTAMPING` (`_OLD`/`_NEW`, `struct so_timestamping`)
-works on AF_PACKET, UDP, ping and TCP sockets (`sock_set_timestamping`); a
+works on AF_PACKET, UDP, TCP, raw and ping sockets of both families
+(`sock_set_timestamping`); a
 send's `SO_TIMESTAMPING` / `SCM_TS_OPT_ID` control messages apply to it
 (`__sock_cmsg_send`). TX reports (`SCHED`, `SND` software and hardware, TCP
 `ACK`; `OPT_ID`, `OPT_TSONLY`, `OPT_STATS`, `OPT_TX_SWHW`) share the error

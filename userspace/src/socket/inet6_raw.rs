@@ -9,7 +9,9 @@ use core::net::{IpAddr, SocketAddr};
 
 use narf_net::ipv6::echo::Within;
 use narf_net::ipv6::icmp6_sock::{self, Raw6Place};
+use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::ipv6_stack::Icmp6SendError;
+use narf_net::sock_tstamp::TxReq;
 
 use super::send_ctl::Ipc6;
 use super::*;
@@ -133,10 +135,33 @@ impl SocketFile {
             traffic_class: options.ext.ipv6_tclass as u8,
             headers: &ipc.headers,
         };
-        Some(way.send(ns, buf).map_err(|error| match error {
-            Icmp6SendError::MessageTooLong => SockError::MsgSize,
-            _ => SockError::PermDenied,
-        }))
+        let tstamp = TxReq::ip_append(&self.tstamp, &self.send_sockc());
+        if let Err(error) = way.send(ns, buf) {
+            return Some(Err(match error {
+                Icmp6SendError::MessageTooLong => SockError::MsgSize,
+                _ => SockError::PermDenied,
+            }));
+        }
+        if let Some(req) = tstamp {
+            super::tstamp::loopback_xmit_tstamps6(&req, &way.packet(buf));
+        }
+        Some(Ok(()))
+    }
+
+    /// `lo` stamps `body` of `protocol`, which the socket sends to the loopback address
+    /// with a hop limit and a traffic class, if it asks for that.
+    pub(super) fn rawv6_stamp_on_lo(
+        &self,
+        protocol: u8,
+        (hop_limit, traffic_class): (u8, u8),
+        headers: &TxHeaders,
+        body: &[u8],
+    ) {
+        if let Some(req) = TxReq::ip_append(&self.tstamp, &self.send_sockc()) {
+            let lo = &IN6ADDR_LOOPBACK;
+            let packet = headers.whole(lo, lo, protocol, hop_limit, traffic_class, body);
+            super::tstamp::loopback_xmit_tstamps6(&req, &packet);
+        }
     }
 
     /// `rawv6_recvmsg`, but for the error queue and a pending error.
