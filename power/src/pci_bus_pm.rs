@@ -43,6 +43,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_bus::pci_fixup::Pass;
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, PcieAddr};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -184,14 +185,18 @@ impl DevicePmOps for FunctionPm {
         Ok(())
     }
     fn resume_noirq(&self) -> PmResult {
-        if !self.hands_off() {
+        if self.hands_off() {
+            self.pci.fixup(Pass::ResumeEarly);
+        } else {
             self.pci.bus_resume_noirq();
             self.restart_noirq();
         }
         Ok(())
     }
     fn resume(&self) -> PmResult {
-        if !self.hands_off() {
+        if self.hands_off() {
+            self.pci.fixup(Pass::Resume);
+        } else {
             self.pci.bus_resume();
             self.restart();
         }
@@ -234,14 +239,18 @@ impl DevicePmOps for FunctionPm {
         Ok(())
     }
     fn restore_noirq(&self) -> PmResult {
-        if !self.hands_off() {
+        if self.hands_off() {
+            self.pci.fixup(Pass::ResumeEarly);
+        } else {
             self.pci.bus_restore_noirq();
             self.restart_noirq();
         }
         Ok(())
     }
     fn restore(&self) -> PmResult {
-        if !self.hands_off() {
+        if self.hands_off() {
+            self.pci.fixup(Pass::Resume);
+        } else {
             self.pci.bus_restore();
             self.restart();
         }
@@ -255,8 +264,8 @@ fn asleep(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> bool {
     power_state(cap, device).is_ok_and(|state| state != Some(PciPowerState::D0))
 }
 
-/// A function that is its driver's business. Only its ports have to know
-/// whether it still runs.
+/// A function that is its driver's business. Its ports have to know whether it
+/// still runs, and it gets the fixups of the resume.
 #[derive(Debug)]
 struct LeftAlone {
     cap: Cap<BusDeviceCap, Write>,
@@ -276,11 +285,16 @@ impl DevicePmOps for LeftAlone {
     fn suspend(&self) -> PmResult {
         Ok(())
     }
-    fn resume(&self) -> PmResult {
-        Ok(())
-    }
     fn suspend_noirq(&self) -> PmResult {
         self.tell_the_port()
+    }
+    fn resume_noirq(&self) -> PmResult {
+        narf_bus::pci_fixup::run(Pass::ResumeEarly, &self.device);
+        Ok(())
+    }
+    fn resume(&self) -> PmResult {
+        narf_bus::pci_fixup::run(Pass::Resume, &self.device);
+        Ok(())
     }
 }
 

@@ -2569,6 +2569,11 @@ when they do not come up, they are disconnected and nothing touches their
 power again. `pci_fixup` holds the quirks that change a function's sleep: D3hot
 and D3cold delays, `PCI_DEV_FLAGS_NO_D3`, PME states that do not work, and
 `amd_rp_pme_suspend` for the USB4 routers of Rembrandt, Phoenix and Hawk Point.
+The firmware may shorten both delays (`pci_acpi_optimize_delay`: `_DSM`
+functions 8 of the host bridge and 9 of the function). The fixups that write
+registers again after a sleep run from `narf_bus::pci_fixup`, for every function
+with or without a driver, at the two places of `pci_pm_resume_noirq` and
+`pci_pm_default_resume`.
 
 `PciDevPm::new` reads PMC once (`pm_cap`, `pme_support`, D1/D2) and runs
 `pci_pm_init`'s tail: a PME-capable function becomes wakeup-capable

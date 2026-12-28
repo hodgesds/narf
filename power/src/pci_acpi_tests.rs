@@ -681,3 +681,47 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_pci_storage_d3_and_need_resume
 );
+
+/// `pci_acpi_optimize_delay`: the host bridge's word on the reset, and the
+/// durations of the function itself, which win and only ever shorten.
+fn smoke_power_acpi_pci_delays() -> TestResult {
+    use crate::pci_pm::FirmwareDelays;
+    let delays = |extra: &[(&'static str, Obj)]| {
+        let model = namespace(true);
+        for (path, object) in extra {
+            model.set(path, object.clone());
+        }
+        platform(&model, 0).map(|p| p.delays())
+    };
+    let durations = |values: [u64; 5]| {
+        (
+            "\\_SB.PCI0.RP01.PXSX._DSM#9",
+            pkg(&values.map(Value::Integer)),
+        )
+    };
+    let reset = ("\\_SB.PCI0._DSM#8", int(1));
+    for (extra, d3hot_ms, d3cold_ms) in [
+        (alloc::vec![], None, None),
+        (alloc::vec![reset.clone()], None, Some(0)),
+        (
+            alloc::vec![durations([50_000, 0, 0, 3_999, 0])],
+            Some(3),
+            Some(50),
+        ),
+        (
+            alloc::vec![reset, durations([250_000, 0, 0, 10_000, 0])],
+            None,
+            Some(0),
+        ),
+    ] {
+        let want = FirmwareDelays {
+            d3hot_ms,
+            d3cold_ms,
+        };
+        if delays(&extra) != Some(want) {
+            return TestResult::Fail("the delays differ from pci_acpi_optimize_delay");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/acpi", smoke_power_acpi_pci_delays);

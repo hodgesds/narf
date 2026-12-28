@@ -343,6 +343,7 @@ pub fn pci_fixup_final(dev: &BusDevice) {
     apply_fixups(dev, multifunction, |function| {
         crate::pci::sibling_function(dev, function)
     });
+    crate::pci_fixup::run(crate::pci_fixup::Pass::Final, dev);
     // Linux registers the VMD LTR quirk as a final fixup on the
     // storage endpoint; it runs before the NVMe driver binds.
     apply_vmd_ltr_quirk(dev);

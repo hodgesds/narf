@@ -122,6 +122,19 @@ impl AcpiFirmware for Model {
         }
         Ok(true)
     }
+    /// The object at `X._DSM#function`.
+    fn evaluate_dsm(
+        &self,
+        device: &str,
+        _guid: [u8; 16],
+        revision: u64,
+        function: u64,
+    ) -> Option<Value> {
+        match self.get(&alloc::format!("{device}._DSM#{function}")) {
+            Some(Obj::Value(v)) if revision == 3 => Some(v),
+            _ => None,
+        }
+    }
     fn power_resource(&self, path: &str) -> Option<(u8, u16)> {
         self.resources
             .iter()

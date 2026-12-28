@@ -1389,10 +1389,26 @@ pub fn pci_slot::slots() -> Vec<PciSlot>;                      // address / max 
 pub fn pci_state::save_state(&Cap<BusDeviceCap, Write>, &BusDevice) -> Result<SavedPciState, PciError>;
 pub fn pci_state::restore_state(&Cap<BusDeviceCap, Write>, &BusDevice, &SavedPciState) -> Result<(), PciError>;
 pub fn pci_state::{suspend_ptm, resume_ptm, clear_root_pme_status, disable_enabled_device,
-    reenable_device, wait_for_secondary_bus, port_power, is_port_function}(..);
+    reenable_device, port_power, is_port_function}(..);
 pub fn pci_osc::ports_disabled() -> bool;                      // pcie_ports=compat
 pub fn pci_firmware::set_acpi_name_hook(fn(&BusDevice) -> Option<AcpiName>);
+pub enum pci_fixup::Pass { Header, Final, ResumeEarly, Resume }   // enum pci_fixup_pass
+pub fn pci_fixup::run(Pass, &BusDevice);                         // pci_fixup_device
+pub fn pci_ready::wait_for_secondary_bus(&Cap<BusDeviceCap, Write>, bridge: &BusDevice, delay_ms: u64) -> bool;
+pub fn pci_ready::answers(&BusDevice) -> bool;                   // the test of pci_dev_wait
+pub fn pci_ready::retrain_link_above(&Cap<BusDeviceCap, Write>, &BusDevice) -> bool;  // pcie_failed_link_retrain
+pub fn amd_smn::{read(PhysAddr, u32) -> Option<u32>, write(PhysAddr, u32, u32) -> bool};
 ```
+
+`pci_fixup` holds the fixups of drivers/pci/quirks.c and arch/x86/pci/fixup.c
+that write registers which the firmware programs again when the system leaves a
+sleep: the mode of AMD and JMicron SATA controllers, Ricoh's MMC function, the
+HD-audio function of NVIDIA GPUs, the MSI mapping of HyperTransport, boot
+interrupts, the enhanced atomics of Phoenix and Strix, and others. `Header` runs
+in the enumeration, before the class of the function is read, `Final` before a
+driver binds, and the other two in the resume. `pci_ready` waits for the
+functions below a bridge that got its power back. A link that stays down is
+trained at 2.5 GT/s and then at full speed, once.
 
 `pci_state` is `pci_save_state` and `pci_restore_state`: the 64-byte header of
 an endpoint or a bridge and the control registers of PCI Express, LTR, L1
