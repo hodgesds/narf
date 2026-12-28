@@ -422,6 +422,11 @@ pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
 /// it. A slab-phase block returns to the shared slab without
 /// consulting the domain-owner record.
 ///
+/// In an interrupt or under a spinlock the free is parked or
+/// deferred exactly as `GlobalAlloc::dealloc` does it: a registry
+/// drops its shared buffers under its own lock, and a large one
+/// would otherwise go through the buddy and the vmalloc unmap there.
+///
 /// # Safety
 /// `ptr` must have been returned by `alloc_shared(layout)` with the
 /// same layout, and freed exactly once.
@@ -434,6 +439,15 @@ pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout) {
         return;
     }
     if crate::heap::in_bootstrap(ptr) {
+        return;
+    }
+    if crate::context::is_atomic_context() {
+        if let Some(b) = current_backend() {
+            // SAFETY: caller contract; the backend that served
+            // `alloc_shared`. The deferred half completes through its
+            // `dealloc`, which finds no domain owner for the block.
+            unsafe { crate::heap::dealloc_atomic(b, ptr, layout) };
+        }
         return;
     }
     use core::sync::atomic::Ordering;
@@ -517,6 +531,43 @@ pub fn shared_vec<T>() -> SharedVec<T> {
 pub fn shared_vec_deque<T>() -> SharedVecDeque<T> {
     alloc::collections::VecDeque::new_in(SharedAlloc)
 }
+
+/// A registry that drops a large shared buffer under its own spinlock defers
+/// the free. Done inline it goes through the buddy, and for a scattered block
+/// through an unmap that waits for every CPU.
+fn smoke_shared_free_under_a_spinlock_is_deferred() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    if HEAP_BACKEND_KIND.load(core::sync::atomic::Ordering::Acquire) != K_SLAB {
+        return TestResult::Skip("the slab is not the heap");
+    }
+    // More than the atomic reserve parks, so that only the ring is left.
+    let layout = Layout::from_size_align(256 * 1024, 4096).expect("layout");
+    let block = alloc_shared(layout);
+    if block.is_null() {
+        return TestResult::Skip("no memory for a large block");
+    }
+    crate::heap::drain_deferred_irq_frees();
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    let (pending, drained_under_lock) = {
+        let _held = lock.lock();
+        // SAFETY: from `alloc_shared` with this layout, freed once.
+        unsafe { dealloc_shared(block, layout) };
+        let (_, _, _, pending) = crate::heap::deferred_irq_free_stats();
+        (pending, crate::heap::drain_deferred_irq_frees())
+    };
+    crate::heap::drain_deferred_irq_frees();
+    if pending == 0 {
+        return TestResult::Fail("a large shared free ran inline under a spinlock");
+    }
+    if drained_under_lock != 0 {
+        return TestResult::Fail("deferred frees were completed under a spinlock");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/heap",
+    smoke_shared_free_under_a_spinlock_is_deferred
+);
 
 #[cfg(test)]
 mod tests {

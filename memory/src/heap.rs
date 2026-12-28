@@ -541,6 +541,22 @@ fn defer_irq_free(ptr: *mut u8, layout: Layout) {
     }
 }
 
+/// Free in a context that may not wait: park the block in a magazine or a
+/// reserve, or queue it for the maintenance drain. Never completed inline.
+///
+/// # Safety
+/// `ptr`/`layout` as for `backend.dealloc`.
+pub(crate) unsafe fn dealloc_atomic(
+    backend: &'static dyn HeapBackend,
+    ptr: *mut u8,
+    layout: Layout,
+) {
+    // SAFETY: forwarded from the caller.
+    if unsafe { backend.try_dealloc_atomic(ptr, layout) }.is_err() {
+        defer_irq_free(ptr, layout);
+    }
+}
+
 /// `(queued, drained, overflow-leaked, pending on this CPU)` for the
 /// deferred IRQ-free ring.
 pub fn deferred_irq_free_stats() -> (u64, u64, u64, usize) {
@@ -559,10 +575,10 @@ pub fn deferred_irq_free_stats() -> (u64, u64, u64, usize) {
 /// `slab::shrink` — because a drained free may take central locks,
 /// unmap a domain page, or return frames to the buddy. Bounded to
 /// one ring per call; returns the number freed. A no-op in IRQ
-/// context, so a stray call there cannot re-enter the locks the ring
-/// exists to avoid.
+/// context or with a spinlock held, so a stray call there cannot
+/// re-enter the locks the ring exists to avoid.
 pub fn drain_deferred_irq_frees() -> usize {
-    if narf_lib::context::in_irq() {
+    if crate::context::inline_reclaim_unsafe() {
         return 0;
     }
     // Pop the whole ring under the mask, then free outside it: the
@@ -612,6 +628,7 @@ pub fn drain_deferred_irq_frees() -> usize {
 // the caller may hold arbitrary locks.
 unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        crate::leaf_lock::assert_none_held("heap allocation");
         crate::context::note_alloc_under_lock();
         if narf_lib::panic_cpu::on_this_cpu() {
             let block = crate::panic_reserve::alloc(layout);
@@ -673,6 +690,7 @@ unsafe impl GlobalAlloc for BumpAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        crate::leaf_lock::assert_none_held("heap free");
         // A null or misaligned free names no block this allocator
         // handed out; leak it rather than corrupt a free list.
         // (Mask compare on the hot path; valid frees never trip it.)
@@ -706,9 +724,7 @@ unsafe impl GlobalAlloc for BumpAllocator {
             // drain; it is never completed inline here.
             // SAFETY: caller asserts the pointer/layout pair came
             // from a prior `alloc` on this backend.
-            if unsafe { backend.try_dealloc_atomic(ptr, layout) }.is_err() {
-                defer_irq_free(ptr, layout);
-            }
+            unsafe { dealloc_atomic(backend, ptr, layout) };
             return;
         }
         // SAFETY: caller asserts the pointer/layout pair came from

@@ -96,6 +96,10 @@ pub unsafe fn pageattr::clear_pages_protection_key(
 // slots, cross-domain registries) so growth inside a domain
 // never re-keys storage to that domain. aarch64: untagged
 // Normal pages (no spare MTE tag for the TCB).
+// Its lock is a leaf lock: new pages are taken and keyed with no
+// arena lock held, since registries grow here under their own
+// locks. One whole keyed chunk is kept ready by the maintenance
+// drain, which also frees pages whose keying failed under a lock.
 pub fn tcb_arena::install(key_pages: bool) -> bool;
 pub fn tcb_arena::stats() -> tcb_arena::TcbArenaStats;
 pub struct GuardHit { pub stack_base: u64, pub stack_top: u64 }
@@ -119,9 +123,13 @@ unreused and the frames stay out of the buddy, so a stale
 translation never names reused memory; the free paths themselves
 never wait for a shootdown acknowledgement under whatever lock the
 caller holds (`GlobalAlloc::dealloc`, RCU reclaim, unload paths).
-`deferred_free::stats()` reports pending/deferred/drained counts and
-the counted inline fallbacks when the ring stays full through a
-drain. The allocator failure report follows the same rule: it prints
+`drain()` does nothing in an interrupt or with a spinlock held. A
+`vfree` or stack drop that finds the ring full there goes on an
+overflow list linked through the retired memory itself (Linux
+`vfree_atomic`), so it neither waits nor fails; the next drain that may
+run empties both. `deferred_free::stats()` reports
+pending/deferred/drained and overflowed counts and the counted inline
+fallbacks when the ring stays full through a drain. The allocator failure report follows the same rule: it prints
 through a try-lock console path inline when free, and otherwise
 defers the formatted text to the same drain.
 
@@ -3239,9 +3247,26 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   frees park in the magazine/reserve or queue on the freeing CPU's
   bounded deferred-free ring (overflow leaks, counted), completed by
   the executor maintenance drain — never inline, where a large/domain
-  free would unmap under `pt_lock`. DMA coherent allocation remains
+  free would unmap under `pt_lock`; `heap_backend::dealloc_shared`
+  takes the same path. The module heap (`domain_heap`) gives the blocks
+  of a large free back at once but leaves its pages mapped for the
+  domain's next allocation. DMA coherent allocation remains
   sleepable claim/install; `try_alloc_pages_atomic_zoned` is the
   bounded atomic building block under it.
+- **Leaf locks (`leaf_lock::LeafLock`).** The allocators serve each other
+  (the arena, the module heap and `valloc` take frames and page tables;
+  the slabs take all of those), so a lock that covers only bookkeeping
+  is a leaf: its holder reads and writes the guarded data and takes no
+  other leaf lock, allocates and frees nothing, maps nothing and waits
+  for no CPU. Leaf locks are the arena's, the deferred-free ring's, the
+  VA maps of `valloc`, kernel stacks and module text, the module heap's
+  pools, and the domain slab's window map, cross-domain free ring,
+  large-block and quarantine tables. Debug and `kernel-test` kernels
+  count them per CPU, and the global allocator, the frame allocator,
+  every page-table lock, the all-CPU TLB flush and `drain()` panic when
+  one is held, so a new nesting fails on one CPU the first time it runs
+  instead of hanging two. A guard in the head of a `match` or `if let`
+  is held through the arms (edition 2021); take the answer out first.
 - Direct (inline) reclaim is context-gated
   (`context::inline_reclaim_unsafe`: IRQ context, a spinlock held — plain
   locks counted, since they leave IRQs on — or, on x86_64, IRQs masked;
