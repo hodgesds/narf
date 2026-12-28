@@ -1422,7 +1422,9 @@ fn gen_consoles() -> Vec<u8> {
 
 fn gen_misc() -> Vec<u8> {
     let mut s = String::new();
-    // Standard misc devices.
+    // narf_power's cpu_latency_dev, then the standard misc devices.
+    let _ = writeln!(s, "257 cpu_wakeup_latency");
+    let _ = writeln!(s, "256 cpu_dma_latency");
     let _ = writeln!(s, "239 uhid");
     let _ = writeln!(s, "236 device-mapper");
     let _ = writeln!(s, "229 fuse");

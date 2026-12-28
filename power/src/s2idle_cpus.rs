@@ -20,11 +20,14 @@
 //! stand still no stall detector can count that against them. For the time
 //! between two waits [`touched`] tells it.
 //!
-//! A CPU without such a state halts. A halt enables interrupts, so Linux keeps
-//! the clocks running then, and its timers. Here the clocks stop all the same:
-//! only the handlers of the CPUs' own interrupts run in the wait, since those of
-//! the devices are held back ([`narf_interrupts::wake`]), and none of them waits
-//! for a clock.
+//! A CPU without such a state, or whose state takes longer to leave than
+//! `/dev/cpu_wakeup_latency` allows, takes its deepest idle state otherwise,
+//! often a halt. A halt serves the interrupt that ends it before it returns, so
+//! that CPU stops neither its timer nor the clocks: they run in the sleep then,
+//! on all CPUs, as only the last one stops them.
+//!
+//! The perf events of the CPUs stay on their counters. A task that is counted is
+//! frozen, and a CPU that waits counts next to nothing.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -123,25 +126,31 @@ fn tick_unfreeze(frozen: FrozenTick) {
     *depth -= 1;
 }
 
-/// `call_cpuidle_s2idle`: wait for one interrupt with the timer stopped. The
-/// last check for a wakeup is done, with interrupts off since then: one that
-/// came after it ends the wait at once. Returns with interrupts off, and the
-/// interrupt may still have to be served.
+/// `cpuidle_idle_call` in suspend-to-idle: wait for one interrupt, with the
+/// timer stopped if this CPU has a state for that. The last check for a wakeup
+/// is done, with interrupts off since then: one that came after it ends the wait
+/// at once. Returns with interrupts off. The interrupt may still have to be
+/// served.
 pub(super) fn idle_call() {
-    let plan = narf_power_core::executor::prepare_s2idle();
+    let limit_us = narf_power_core::qos::cpu_wakeup_latency_limit_us();
     let start = narf_time::raw_cycles();
-    let frozen = tick_freeze();
-    // SAFETY: interrupts are off, and no lock is held.
-    unsafe {
-        match &plan {
-            Some(plan) => narf_power_core::executor::enter_s2idle(plan),
-            None => narf_arch::idle_halt_then_disable(),
-        }
+    let waited = || narf_time::raw_cycles().wrapping_sub(start);
+    if let Some(plan) = narf_power_core::executor::prepare_s2idle(limit_us) {
+        let frozen = tick_freeze();
+        // SAFETY: interrupts are off, and no lock is held.
+        unsafe { narf_power_core::executor::enter_s2idle(&plan) };
+        tick_unfreeze(frozen);
+        narf_power_core::executor::account_s2idle(&plan, waited());
+        return;
     }
-    tick_unfreeze(frozen);
-    if let Some(plan) = &plan {
-        let cycles = narf_time::raw_cycles().wrapping_sub(start);
-        narf_power_core::executor::account_s2idle(plan, cycles);
+    // `tick_nohz_idle_stop_tick`. The timers that are due still ring.
+    narf_time::clockevent::set_idle_tick(true, None);
+    let plan = narf_power_core::executor::prepare_deepest(limit_us);
+    // Nothing stores there: such a plan waits for an interrupt.
+    static NO_WAKE_WORD: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: interrupts are off, no lock is held, and the word is a static.
+    if unsafe { narf_power_core::executor::enter_idle(plan, &NO_WAKE_WORD, 0) } {
+        narf_power_core::executor::account_idle(&plan, waited());
     }
 }
 
@@ -165,7 +174,8 @@ pub(super) fn touched() {
 /// not reach its deepest one.
 pub(super) fn all_have_a_deep_state() -> bool {
     let mut online = narf_lib::smp::online_bitmap().iter();
-    online.all(narf_power_core::executor::has_s2idle_state)
+    let limit_us = narf_power_core::qos::cpu_wakeup_latency_limit_us();
+    online.all(|cpu| narf_power_core::executor::has_s2idle_state(cpu, limit_us))
 }
 
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]

@@ -15,6 +15,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 mod creator;
 pub mod executor;
+pub mod qos;
 mod tests;
 pub use executor::{IdleContext, IdleDecision, IdleEntry, IdleHints, IdlePlan, IdleState};
 #[cfg(target_arch = "x86_64")]

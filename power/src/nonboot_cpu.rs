@@ -162,13 +162,11 @@ fn lifecycle_cap(
 }
 
 /// Suspend-to-idle's disable: `cpu` runs no task until [`unpark`]. It stays
-/// online, takes interrupts, and waits as `crate::s2idle` tells it.
+/// online, takes interrupts, and waits as `crate::s2idle` tells it. Its perf
+/// events stay on their counters.
 fn park(cpu: u32) -> Result<(), i32> {
     use narf_scheduler::cpu_lifecycle;
-    cpu_lifecycle::cpu_park(narf_scheduler::CpuId(cpu), &lifecycle_cap()).map_err(|_| -16)?;
-    // The firmware may clear the counters of a CPU that is deep asleep.
-    narf_lib::perf::cpu_down(cpu as usize, false);
-    Ok(())
+    cpu_lifecycle::cpu_park(narf_scheduler::CpuId(cpu), &lifecycle_cap()).map_err(|_| -16)
 }
 
 /// Undo [`park`].
@@ -214,9 +212,9 @@ fn default_enable(cpu: u32) -> Result<(), i32> {
     Ok(())
 }
 
-/// `perf_event_init_cpu`, also for a CPU that was only parked.
+/// `perf_event_init_cpu`, for a CPU that was stopped.
 fn perf_cpu_up(cpu: u32) {
-    if narf_lib::smp::is_online(cpu) {
+    if STOPPED.load(Ordering::Acquire) && narf_lib::smp::is_online(cpu) {
         narf_lib::perf::cpu_up(cpu as usize);
     }
 }
@@ -253,8 +251,8 @@ pub(crate) fn stop_firmware_methods() -> Result<(), i32> {
 ///
 /// `unplug` tells whether Linux takes the CPUs offline here, which ends the perf
 /// events of each. It does for a suspend to RAM. In suspend-to-idle they stay
-/// online: with `unplug` off they are parked and not stopped, and their events go
-/// on afterwards.
+/// online: with `unplug` off they are parked and not stopped, and perf does not
+/// see it.
 ///
 /// No CPU is disabled under a task that sleeps in a firmware method, for which
 /// the platform's sleep methods would wait. Tasks of the CPUs that are down get
@@ -287,7 +285,7 @@ fn disable_cpus(unplug: bool) -> Result<(), i32> {
             narf_lib::perf::cpu_down(*cpu as usize, true);
         }
         if let Err(e) = disable(*cpu) {
-            narf_lib::perf::cpu_up(*cpu as usize);
+            perf_cpu_up(*cpu);
             let enable = enable_fn();
             for cpu in plan.rollback(*cpu) {
                 let _ = enable(cpu);

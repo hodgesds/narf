@@ -4501,6 +4501,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-power-core",
+ "narf-rcu",
  "narf-scheduler",
  "narf-time",
  "zeroize",

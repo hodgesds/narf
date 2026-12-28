@@ -1272,14 +1272,26 @@ port of its `_CST`, with interrupts off (`executor::prepare_s2idle`,
 `enter_s2idle`); `tick_unfreeze` starts the clocks again on the first CPU that is
 back. A wakeup ends the wait of the suspending CPU, which then interrupts the
 others, and between two waits they halt with their timers running. `stateK/s2idle`
-in sysfs counts those waits. A CPU with no such state halts. Linux keeps the
-clocks running then, since a halt enables interrupts; NARF stops them all the
-same, as the handlers of the devices are held back in the wait.
-`scheduler::touch_stall_watchdog` tells the stall watchdog that no CPU was to
-serve its tasks up to then.
+in sysfs counts those waits.
+
+A CPU with no such state stops neither its timer nor the clocks, as in
+`cpuidle_idle_call`: it takes its deepest idle state without them
+(`executor::prepare_deepest`), often a halt, with only its tick stopped. The
+clocks then run in the whole sleep, since only the last CPU stops them, and
+`stateK/usage` counts the wait. `scheduler::touch_stall_watchdog` tells the stall
+watchdog after each wait that no CPU was to serve its tasks up to then. Perf
+events stay on the counters of their CPUs.
+
+`cpu_wakeup_latency_qos_limit` (`narf_power_core::qos`) bounds the exit latency of
+the state that a CPU may take in the sleep. A program sets it with
+`/dev/cpu_wakeup_latency`, as it sets the limit for a running system with
+`/dev/cpu_dma_latency` (`cpu_latency_dev.rs`, `kernel/power/qos.c`): an open file
+is a request, a write gives it microseconds, a read the smallest of all requests.
+The governor obeys both (`cpuidle_governor_latency_req`), and a new limit for the
+running system wakes the idle CPUs (`scheduler::wake_up_all_idle_cpus`).
 
 `can_reach_deepest_state()` says whether the hardware can reach its deepest state
-in this sleep: every CPU has such an idle state, and the graphics driver has said
+in this sleep: every CPU has such an idle state within the latency limit, and the graphics driver has said
 in its suspend that the display engine is off (`suspend::set_display_engine_off`). Each
 sleep begins with the display engine on.
 
@@ -3163,12 +3175,11 @@ own secondary CPUs before the jump, so none of them runs code the image
 overwrites.
 
 Every CPU leaves its perf counters before it loses them
-(`narf_lib::perf::cpu_down`): the boot CPU in the syscore phase of S3,
-around the loop of s2idle and around the capture and the jump of a hibernation, each secondary CPU
-before it stops. `cpu_up` puts its events back on counters. For S3 and
-hibernation the secondary CPUs are unplugged, which ends the perf events of
-those CPUs as Linux's CPU hotplug does; s2idle, where Linux keeps them online,
-keeps their events (`disable_nonboot_cpus(unplug)`).
+(`narf_lib::perf::cpu_down`): the boot CPU in the syscore phase of S3 and around
+the capture and the jump of a hibernation, each secondary CPU before it stops.
+`cpu_up` puts its events back on counters. The secondary CPUs are unplugged there,
+which ends the perf events of those CPUs as Linux's CPU hotplug does. In s2idle
+every CPU stays online and perf does nothing (`disable_nonboot_cpus(unplug)`).
 
 aarch64 has no restore yet: `SUPPORTED` is false there, and both entry
 points refuse up front.

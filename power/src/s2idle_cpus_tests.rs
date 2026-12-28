@@ -77,14 +77,55 @@ fn wait_for(done: impl Fn() -> bool) -> bool {
     true
 }
 
-/// The other CPUs are parked and wait in suspend-to-idle with their timers
-/// stopped, still online, and all come back.
+/// A CPU whose idle states all take longer to leave than a wakeup may take
+/// waits with the clocks running, and stops no timer.
+fn smoke_cpu_without_a_state_leaves_the_clocks() -> TestResult {
+    use narf_power_core::{executor, qos};
+    let here = narf_lib::percpu::current_cpu();
+    let polled = || executor::idle_state_usage(here).map_or(0, |rows| rows[0].usage);
+    executor::refresh_local_idle_states();
+    // A program that wants no latency at all: only POLL is left.
+    let request = qos::CPU_WAKEUP_LATENCY.add();
+    request.update(0);
+    let deep = all_have_a_deep_state();
+    let before = polled();
+    let slept = narf_time::boot_offset_ns();
+    let mut depth = 0;
+    narf_lib::sync::without_interrupts(|| {
+        with_others(1, 0, || {
+            idle_call();
+            depth = *DEPTH.lock();
+        });
+    });
+    narf_time::clockevent::restart_local_tick();
+    drop(request);
+    if deep {
+        return TestResult::Fail("a limit of 0 left a CPU its deep state");
+    }
+    if narf_time::boot_offset_ns() != slept {
+        return TestResult::Fail("a CPU without a state for it stopped the clocks");
+    }
+    if depth != 0 || polled() == before {
+        return TestResult::Fail("the CPU did not wait in its deepest state left");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/s2idle", smoke_cpu_without_a_state_leaves_the_clocks);
+
+/// The waits that a CPU has accounted, in every state.
+fn waits_of(cpu: usize) -> u64 {
+    let rows = narf_power_core::executor::idle_state_usage(cpu).unwrap_or_default();
+    rows.iter().map(|row| row.usage + row.s2idle_usage).sum()
+}
+
+/// The other CPUs are parked and wait in suspend-to-idle, those that have a
+/// state for it with their timers stopped. They stay online, and all come back.
 fn smoke_every_cpu_waits_and_comes_back() -> TestResult {
     use crate::nonboot_cpu::{disable_nonboot_cpus, enable_nonboot_cpus};
     let online = narf_lib::smp::online_bitmap();
     let here = narf_lib::percpu::current_cpu();
-    let others = online.without(here).iter().count() as u32;
-    if others == 0 || !narf_scheduler::user_task_smp_enabled() {
+    let others = online.without(here);
+    if others.iter().count() == 0 || !narf_scheduler::user_task_smp_enabled() {
         return TestResult::Skip("needs a second CPU that takes interrupts when idle");
     }
     if disable_nonboot_cpus(false).is_err() {
@@ -92,14 +133,23 @@ fn smoke_every_cpu_waits_and_comes_back() -> TestResult {
     }
     begin();
     // This CPU counts as one that never waits, so the clocks run on.
-    let enter = |entered: bool| {
-        super::super::__test_set_entered(entered);
+    let before: alloc::vec::Vec<u64> = others.iter().map(waits_of).collect();
+    super::super::__test_set_entered(true);
+    // Each interrupt ends a wait, and the CPU begins the next one.
+    let waited = wait_for(|| {
         wake_up_all_idle_cpus();
-        let want = if entered { others } else { 0 };
-        wait_for(|| *DEPTH.lock() == want)
-    };
-    let waited = enter(true);
-    let left = enter(false);
+        others
+            .iter()
+            .zip(&before)
+            .all(|(cpu, &n)| waits_of(cpu) > n)
+    });
+    let limit_us = narf_power_core::qos::cpu_wakeup_latency_limit_us();
+    let deep = |&cpu: &usize| narf_power_core::executor::has_s2idle_state(cpu, limit_us);
+    let want = others.iter().filter(deep).count() as u32;
+    let stopped = wait_for(|| *DEPTH.lock() == want);
+    super::super::__test_set_entered(false);
+    wake_up_all_idle_cpus();
+    let left = wait_for(|| *DEPTH.lock() == 0);
     let stayed_online = narf_lib::smp::online_bitmap() == online;
     enable_nonboot_cpus();
     if !left {
@@ -107,6 +157,9 @@ fn smoke_every_cpu_waits_and_comes_back() -> TestResult {
     }
     if !waited {
         return TestResult::Fail("a parked CPU did not enter suspend-to-idle");
+    }
+    if !stopped {
+        return TestResult::Fail("the wrong CPUs stopped their timers");
     }
     if !stayed_online {
         return TestResult::Fail("a CPU went offline for suspend-to-idle");

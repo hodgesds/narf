@@ -133,6 +133,42 @@ kernel_test_in!(
     smoke_abi_perf_sleeping_cpu_keeps_its_events
 );
 
+/// Suspend-to-idle parks the other CPUs, and their events run on meanwhile.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_perf_s2idle_leaves_the_events() -> TestResult {
+    use narf_power::nonboot_cpu::{disable_nonboot_cpus, enable_nonboot_cpus};
+    with_setup(|| {
+        let here = narf_lib::percpu::current_cpu();
+        let Some(cpu) = narf_lib::smp::online_bitmap().without(here).iter().next() else {
+            return Ok(());
+        };
+        if !narf_scheduler::user_task_smp_enabled() {
+            // Such a CPU takes no interrupt while it waits.
+            return Ok(());
+        }
+        let clock = match open_on(PERF_COUNT_SW_CPU_CLOCK, cpu) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("could not open an event of another CPU"),
+        };
+        if disable_nonboot_cpus(false).is_err() {
+            // A CPU is busy.
+            let _ = call(Syscall::Close.raw(), a0(clock));
+            return Ok(());
+        }
+        let before = read_times(clock);
+        pass_time();
+        let after = read_times(clock);
+        enable_nonboot_cpus();
+        let _ = call(Syscall::Close.raw(), a0(clock));
+        if after?[2] <= before?[2] {
+            return Err("an event of a parked CPU left its counter");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_s2idle_leaves_the_events);
+
 /// An event that goes on at another CPU keeps what it counted and counts there,
 /// and is that CPU's from then on.
 #[cfg(target_arch = "x86_64")]
