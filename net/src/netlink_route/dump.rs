@@ -1380,25 +1380,35 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     let net = d.net();
     d.cb.seq = base_seq(net, Counted::Ipv6);
-    if !d.place.begun {
+    // `::1`, which the table does not have, is the last of the addresses of `lo`.
+    let loopback = |d: &mut Dump<'_>| -> Result<(), i32> {
+        if d.place.begun {
+            return Ok(());
+        }
         if crate::ipv6::addrs::has_loopback(net) && (ifindex == 0 || ifindex == 1) {
             let message = build_newaddr_v6(&builtin_loopback_ipv6(), 1, d.seq, 0);
             d.push_target(message, flags, IFA_TARGET_NETNSID)?;
         }
         d.place.begun = true;
-    }
+        Ok(())
+    };
     // `inet6_dump_addr` walks the devices of one namespace only.
     let mut numbers = Numbers::new(net);
     loop {
         let addrs = crate::ipv6::addrs::list_from(net, d.place.index, d.place.last);
         if addrs.is_empty() {
+            loopback(d)?;
             // As in `dump_ifinfo`.
             d.cb.seq = base_seq(net, Counted::Ipv6);
             return Ok(());
         }
         for (at, ifa) in addrs {
             let addr = &ifa.addr;
-            let shown = numbers.of(&addr.iface).filter(|number| {
+            let number = numbers.of(&addr.iface);
+            if number.is_some_and(|number| number > 1) {
+                loopback(d)?;
+            }
+            let shown = number.filter(|number| {
                 addr.state != crate::ipv6::addrs::AddrState::Invalid
                     && (ifindex == 0 || ifindex == *number)
             });

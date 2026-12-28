@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::iface;
+use crate::ipv6::addrs::{self, AddrState, Ifa6Config, Ipv6IfAddr};
 use crate::netlink_route::{self as rt, addrlabel, ReplyOptions, AF_INET6};
 
 type Outcome = Result<(), &'static str>;
@@ -264,3 +265,68 @@ fn labels_are_listed_in_their_order() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_addr", labels_are_listed_in_their_order);
+
+/// Give `iface` the address `addr`/64, which is in use at once.
+fn give(net: u64, iface: &str, addr: [u8; 16], temporary: bool) {
+    let bound = Ipv6IfAddr {
+        iface: iface.into(),
+        addr,
+        prefix_len: 64,
+        state: AddrState::Preferred,
+        scope: addrs::scope_of(&addr),
+        preferred_deadline_ns: u64::MAX,
+        valid_deadline_ns: u64::MAX,
+        temporary,
+    };
+    addrs::add_in(net, bound);
+}
+
+/// `ipv6_get_saddr_eval`: a socket's preferences for temporary, public and care-of
+/// addresses come before `use_tempaddr` and before a home address; of equal addresses the
+/// newest is taken, and `::1` where none reaches the destination.
+fn a_source_is_chosen_by_the_preferences() -> TestResult {
+    const NET: u64 = 0x7636_0022;
+    const TMP: u32 = addrs::PREFER_SRC_TMP;
+    const PUBLIC: u32 = addrs::PREFER_SRC_PUBLIC;
+    const COA: u32 = addrs::PREFER_SRC_COA;
+    with_devices(NET, ["v6src-a"], |net, [_]| {
+        let dst = address("2001:db8::ff");
+        let source = |prefs| addrs::source_preferring(net, "v6src-a", &dst, prefs);
+        let _ = iface::change_namespace_loopback(net, iface::LoopbackChange::Link(true));
+        if source(0) != Some(addrs::LOOPBACK) {
+            return Err("without another address the source is not ::1");
+        }
+        let [public, temporary, home] = [1, 2, 3].map(|host| {
+            let mut addr = address("2001:db8::");
+            addr[15] = host;
+            addr
+        });
+        give(net, "v6src-a", public, false);
+        give(net, "v6src-a", temporary, true);
+        if [0, PUBLIC, TMP].map(source) != [Some(public), Some(public), Some(temporary)] {
+            return Err("the preferences do not choose between public and temporary");
+        }
+        let key = narf_lib::sysctl::ipv6::Key::UseTempaddr;
+        narf_lib::sysctl::ipv6::set_device_in(net, "v6src-a", key, 2);
+        if [0, PUBLIC, TMP].map(source) != [Some(temporary), Some(public), Some(temporary)] {
+            return Err("the preferences do not come before use_tempaddr");
+        }
+        let config = Ifa6Config {
+            flags: addrs::IFA_F_HOMEADDRESS | addrs::IFA_F_NODAD,
+            ..Ifa6Config::default()
+        };
+        if addrs::configure_in(net, "v6src-a", home, 64, config).is_err() {
+            return Err("setup: no home address");
+        }
+        if [0, COA, COA | PUBLIC].map(source) != [Some(home), Some(temporary), Some(public)] {
+            return Err("a care-of address is not preferred on demand alone");
+        }
+        let newest = address("2001:db8::4");
+        give(net, "v6src-a", newest, false);
+        if source(COA | PUBLIC) != Some(newest) {
+            return Err("of equal addresses the newest was not taken");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_addr", a_source_is_chosen_by_the_preferences);

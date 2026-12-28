@@ -52,8 +52,9 @@ const IPV6_ADDR_LOOPBACK: u32 = 0x10;
 const IPV6_ADDR_COMPATV4: u32 = 0x80;
 const IPV6_ADDR_MAPPED: u32 = 0x1000;
 
-/// `ipv6_addr_type`, as far as `ip6addrlbl_alloc` and `ipv6_addr_label` ask for it.
-fn special_type(addr: &[u8; 16]) -> u32 {
+/// `ipv6_addr_type`, as far as `ip6addrlbl_alloc`, `ipv6_addr_label` and
+/// `ipv6_saddr_preferred` ask for it: 0 for an address without a type of its own.
+pub(crate) fn special_type(addr: &[u8; 16]) -> u32 {
     if *addr == LOOPBACK {
         IPV6_ADDR_LOOPBACK
     } else if addr[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {

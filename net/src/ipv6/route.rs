@@ -195,7 +195,7 @@ impl NamespacedRoute {
         if !rule.finds_source() || flow.src != [0; 16] {
             return true;
         }
-        super::addrs::source_for(self.net_ns_id, &route.iface, dst)
+        super::addrs::source_preferring(self.net_ns_id, &route.iface, dst, flow.prefs)
             .is_some_and(|source| rule.has_source(key(&source)))
     }
 

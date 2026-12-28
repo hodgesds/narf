@@ -240,6 +240,8 @@ pub struct Tcb {
     /// `fl6->saddr` of the IPv6 route lookups, by which one of several equal
     /// routes is taken: 0 for a connection whose source came from its route.
     route_src6: [u8; 16],
+    /// [`ConnectOptions::srcprefs6`], which counts while there is no such source.
+    srcprefs6: u32,
     pub remote_port: u16,
     /// The next hop's MAC; all-zero until the neighbour resolves, in which
     /// case `emit_tcb_frame` queues frames on it (`neigh_output`).
@@ -982,7 +984,10 @@ fn segments6(
 }
 
 fn flow6(t: &Tcb) -> crate::ipv6::route::Flow6<'static> {
-    segments6(t.route_by, t.route_src6, t.local_port, t.remote_port)
+    crate::ipv6::route::Flow6 {
+        prefs: t.srcprefs6,
+        ..segments6(t.route_by, t.route_src6, t.local_port, t.remote_port)
+    }
 }
 
 /// `inet6_csk_route_req`, `inet6_csk_route_socket`: the device and the next hop
@@ -1288,6 +1293,7 @@ impl Tcb {
             local_addr6: [0; 16],
             remote_addr6: [0; 16],
             route_src6: [0; 16],
+            srcprefs6: 0,
             remote_port,
             remote_mac,
             nexthop: remote_addr,
@@ -2980,6 +2986,9 @@ pub struct ConnectOptions {
     pub priority: u32,
     /// `sk_mark`, `sk_uid` and `sk_tos` of the connecting socket.
     pub route_by: crate::route::RouteBy,
+    /// `IPV6_ADDR_PREFERENCES` of an AF_INET6 one
+    /// ([`crate::ipv6::addrs::source_preferring`]).
+    pub srcprefs6: u32,
     /// Who may be bound to the local port beside the connection.
     pub port_sharing: PortSharing,
 }
@@ -3384,12 +3393,18 @@ pub fn connect6_start_in(
     let bound_addr = options.local_addr6.filter(|a| *a != [0; 16]);
     let route_src = bound_addr.unwrap_or([0; 16]);
     let route = |local_port: u16| {
-        let flow = segments6(options.route_by, route_src, local_port, remote_port);
+        let flow = crate::ipv6::route::Flow6 {
+            prefs: options.srcprefs6,
+            ..segments6(options.route_by, route_src, local_port, remote_port)
+        };
         route6(net_ns_id, &remote_addr, options.oif, &flow)
     };
     let (mut dev, mut neighbor) = route(options.local_port)?;
     let local_addr = bound_addr
-        .or_else(|| crate::ipv6::addrs::source_for(net_ns_id, &dev.name, &remote_addr))
+        .or_else(|| {
+            let prefs = options.srcprefs6;
+            crate::ipv6::addrs::source_preferring(net_ns_id, &dev.name, &remote_addr, prefs)
+        })
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
     let id = fresh_tcb_id();
     let (id, arc) = loop {
@@ -3429,6 +3444,7 @@ pub fn connect6_start_in(
         )
         .with_net_ns(net_ns_id);
         tcb.route_src6 = route_src;
+        tcb.srcprefs6 = options.srcprefs6;
         tcb.oif = options.oif;
         tcb.route_by = options.route_by;
         tcb.priority = options.priority;

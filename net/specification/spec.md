@@ -5344,9 +5344,16 @@ References (public-only, all IETF documents):
   reaches every device (`addrconf_fixup_linkdown`).
 - `addrs::source_for(ns, dev, dst)` is `ipv6_dev_get_saddr`: of the addresses of all
   devices, or of `dev` alone for a neighbour or a group, the first by the rules of
-  RFC 6724 §5 (`pick_source_in` looks at `dev` alone always). The labels are those of
+  RFC 6724 §5 (`pick_source_in` looks at `dev` alone always), and `::1` where none
+  reaches as far as the destination. The labels are those of
   the namespace's table, and `use_tempaddr` and `use_optimistic` those of the
-  device that has the address.
+  device that has the address. The preferences of a socket
+  (`IPV6_ADDR_PREFERENCES`, RFC 5014) go into `addrs::source_preferring` and come
+  before `use_tempaddr`, in the choice at connect(2) and for each datagram, and in that of
+  a route whose addresses decide (`Flow6::prefs`).
+- The addresses of a namespace are kept, listed and compared in the order of
+  `ipv6_link_dev_addr`: by device, those with a larger scope first, and of one scope the
+  newest first.
 - The address labels of a namespace (`netlink_route::addrlabel`) are changed by
   RTM_NEWADDRLABEL and RTM_DELADDRLABEL and shown by RTM_GETADDRLABEL, for one address
   or in a dump in Linux's order. `ifal_index` names the one device whose addresses an

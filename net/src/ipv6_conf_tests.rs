@@ -405,8 +405,8 @@ fn each_mode_makes_its_link_local_address() -> TestResult {
             .collect();
         if states
             != [
-                (&STABLE[..], AddrState::Duplicate),
                 (&SECOND[..], AddrState::Tentative),
+                (&STABLE[..], AddrState::Duplicate),
             ]
         {
             return Err("the next identifier did not take the place of one that is taken");
@@ -991,7 +991,7 @@ fn temporary_addresses_come_and_go() -> TestResult {
             return Err("the next one came too early");
         }
         let _ = addrs::age_tick(start + 3596 * SECOND_NS);
-        if temporary() != [(3600, 7200), (7196, 10_796)] {
+        if temporary() != [(7196, 10_796), (3600, 7200)] {
             return Err("the next one did not come before the first is deprecated");
         }
         let _ = addrs::age_tick(start + 3700 * SECOND_NS);
@@ -1000,16 +1000,16 @@ fn temporary_addresses_come_and_go() -> TestResult {
             .map(|ifa| (ifa.addr.temporary, ifa.addr.state))
             .collect();
         let expected = [
-            (false, AddrState::Preferred),
-            (true, AddrState::Deprecated),
             (true, AddrState::Preferred),
+            (true, AddrState::Deprecated),
+            (false, AddrState::Preferred),
         ];
         if states != expected {
             return Err("the first one alone is not deprecated");
         }
         // Advertisements prolong none beyond the sysctls.
         let _ = advertise(3700);
-        if temporary() != [(3600, 7200), (7196, 10_796)] {
+        if temporary() != [(7196, 10_796), (3600, 7200)] {
             return Err("an advertisement prolonged a temporary address");
         }
         if !addrs::remove(name, &public) || !temporary().is_empty() {

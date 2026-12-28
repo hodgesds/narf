@@ -316,6 +316,9 @@ pub struct Flow6<'a> {
     pub proto: u8,
     pub sport: u16,
     pub dport: u16,
+    /// What the socket asks of a source while it has none (`rt6_srcprefs2flags`), see
+    /// [`crate::ipv6::addrs::source_preferring`].
+    pub prefs: u32,
     /// The packet itself if it came in, and for an ICMPv6 error from here the
     /// one that it is about: that goes the way of its flow (`mp_hash`).
     pub packet: Option<&'a [u8]>,
@@ -367,6 +370,7 @@ impl<'a> Flow6<'a> {
             proto: keys.proto,
             sport: keys.sport,
             dport: keys.dport,
+            prefs: 0,
             packet: Some(packet),
         }
     }

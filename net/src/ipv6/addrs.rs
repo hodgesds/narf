@@ -152,23 +152,34 @@ impl NamespacedAddr {
             None => addr.usable_state(now_ns),
         };
         let ifindex = crate::netlink_route::ifindex_for_name_in(net_ns_id, &addr.iface);
-        let ifindex = ifindex.unwrap_or(0);
+        Self {
+            dad,
+            announce: dad.is_none(),
+            cstamp_ns: now_ns,
+            tstamp_ns: now_ns,
+            ifindex: ifindex.unwrap_or(0),
+            ..Self::detached(net_ns_id, addr)
+        }
+    }
+
+    /// `addr` as it is, of no device yet.
+    fn detached(net_ns_id: u64, addr: Ipv6IfAddr) -> Self {
         Self {
             net_ns_id,
             addr,
-            dad,
-            announce: dad.is_none(),
+            dad: None,
+            announce: false,
             noprefixroute: false,
             nodad: false,
             flags: 0,
             tokenized: false,
             rt_priority: 0,
             proto: 0,
-            cstamp_ns: now_ns,
-            tstamp_ns: now_ns,
+            cstamp_ns: 0,
+            tstamp_ns: 0,
             public: None,
             regen_count: 0,
-            ifindex,
+            ifindex: 0,
             _memory: ObjMemory::default(),
         }
     }
@@ -456,6 +467,15 @@ fn mc_hw_addr(net_ns_id: u64, iface: &str, addr: &[u8; 16], add: bool) {
     }
 }
 
+/// `ipv6_link_dev_addr`: enter `new` where a listing and the choice of a source find it,
+/// the devices by their numbers, the addresses of one with the largest scope first, and
+/// the newest of those of one scope before the others.
+fn enter(table: &mut TcbVec<NamespacedAddr>, new: NamespacedAddr) {
+    let key = |e: &NamespacedAddr| (e.ifindex, -scope_bits(&e.addr.addr));
+    let at = table.partition_point(|e| key(e) < key(&new));
+    table.insert(at, new);
+}
+
 /// Add an IPv6 address binding (RFC 4862 §5.5.3).
 pub fn add(addr: Ipv6IfAddr) {
     add_in(iface_namespace(&addr.iface), addr);
@@ -490,7 +510,7 @@ fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
         let same = |e: &NamespacedAddr| e.addr.iface == addr.iface && e.addr.addr == addr.addr;
         let existed = g.iter().any(same);
         g.retain(|e| !same(e));
-        g.push(new);
+        enter(&mut g, new);
         existed
     };
     // Re-adding the same address (lifetime refresh) must not
@@ -660,7 +680,7 @@ fn add_configured(
         new.addr.state = entry.state;
         new.flags &= !IFA_F_OPTIMISTIC;
     }
-    g.push(new);
+    enter(&mut g, new);
     Ok(None)
 }
 
@@ -1025,7 +1045,7 @@ pub(super) fn autoconf_in(
                 return false;
             }
             changed(net_ns_id, Counted::Ipv6);
-            g.push(new);
+            enter(&mut g, new);
             None
         }
     };
@@ -1203,7 +1223,7 @@ pub(super) fn push(new: NamespacedAddr, iface: &str) {
             return;
         }
         changed(net_ns_id, Counted::Ipv6);
-        table.push(new);
+        enter(&mut table, new);
     }
     mc_hw_addr(net_ns_id, iface, &addr, true);
     super::timer::arm_at(due);
@@ -1628,17 +1648,36 @@ pub fn pick_source(iface: &str, dst: &[u8; 16]) -> Option<[u8; 16]> {
 
 /// The best source on `iface` for packets to `dst`, which is a neighbour.
 pub fn pick_source_in(net_ns_id: u64, iface: &str, dst: &[u8; 16]) -> Option<[u8; 16]> {
-    best_source(net_ns_id, iface, dst, true)
+    best_source(net_ns_id, iface, dst, true, 0)
 }
 
 /// `ipv6_dev_get_saddr`: the best source for packets to `dst` that leave through `iface`
 /// (RFC 6724 §5): an address of any device, unless `dst` is of this link alone.
 pub fn source_for(net_ns_id: u64, iface: &str, dst: &[u8; 16]) -> Option<[u8; 16]> {
+    source_preferring(net_ns_id, iface, dst, 0)
+}
+
+/// `IPV6_PREFER_SRC_TMP`, `_PUBLIC` and `_COA`: a socket that asks for temporary
+/// addresses, or for public ones, whatever `use_tempaddr` says, and for a care-of address
+/// instead of a home address (RFC 5014).
+pub const PREFER_SRC_TMP: u32 = 0x1;
+pub const PREFER_SRC_PUBLIC: u32 = 0x2;
+pub const PREFER_SRC_COA: u32 = 0x4;
+
+/// [`source_for`] a socket with the preferences `prefs`
+/// (`IPV6_ADDR_PREFERENCES`, `inet6_sk(sk)->srcprefs`), 0 for none.
+pub fn source_preferring(
+    net_ns_id: u64,
+    iface: &str,
+    dst: &[u8; 16],
+    prefs: u32,
+) -> Option<[u8; 16]> {
     best_source(
         net_ns_id,
         iface,
         dst,
         dst[0] == 0xff || scope_bits(dst) <= 2,
+        prefs,
     )
 }
 
@@ -1652,19 +1691,38 @@ fn scope_bits(addr: &[u8; 16]) -> i32 {
     }
 }
 
-/// `ipv6_get_saddr_eval`: of the addresses in use, the one that is first by the rules of
-/// `IPV6_SADDR_RULE_*` in their order; of equal ones the newest, which Linux has first
-/// in its lists.
-fn best_source(net_ns_id: u64, iface: &str, dst: &[u8; 16], this_device: bool) -> Option<[u8; 16]> {
+/// `ipv6_addr_orchid`: 2001:10::/28.
+fn is_orchid(addr: &[u8; 16]) -> bool {
+    addr[..3] == [0x20, 0x01, 0x00] && addr[3] & 0xf0 == 0x10
+}
+
+/// `ipv6_get_saddr_eval`: how good a source is, by the rules of `IPV6_SADDR_RULE_*` in
+/// their order; the greatest is the best.
+type Score = (bool, i32, bool, bool, bool, bool, bool, bool, u32, bool);
+
+/// Of the addresses in use the first of those with the best [`Score`].
+#[inline(never)]
+fn best_source(
+    net_ns_id: u64,
+    iface: &str,
+    dst: &[u8; 16],
+    this_device: bool,
+    prefs: u32,
+) -> Option<[u8; 16]> {
     // A destination and a source with one label go together.
     let label = |addr: &[u8; 16], ifindex| addrlabel::label_of(net_ns_id, addr, ifindex);
     let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
     let (dst_scope, dst_label) = (scope_bits(dst), label(dst, ifindex));
     let dst_bits = u128::from_be_bytes(*dst);
-    let score = |e: &NamespacedAddr| {
+    let prefers_home = prefs & PREFER_SRC_COA == 0;
+    let score = |e: &NamespacedAddr| -> Score {
         let a = &e.addr;
-        // The settings are those of the device that has the address.
-        let prefers_temporary = sysctl::device_in(net_ns_id, &a.iface, Key::UseTempaddr) >= 2;
+        // The settings are those of the device that has the address, unless the socket
+        // says something else.
+        let prefers_temporary = match prefs & (PREFER_SRC_PUBLIC | PREFER_SRC_TMP) {
+            0 => sysctl::device_in(net_ns_id, &a.iface, Key::UseTempaddr) >= 2,
+            asked => asked & PREFER_SRC_TMP != 0,
+        };
         // The smallest scope that reaches as far as the destination, or the largest.
         let scope = match scope_bits(&a.addr) {
             scope if scope >= dst_scope => -scope,
@@ -1676,22 +1734,42 @@ fn best_source(net_ns_id: u64, iface: &str, dst: &[u8; 16], this_device: bool) -
         (
             a.addr == *dst,
             scope,
-            !avoided,
-            e.flags & IFA_F_HOMEADDRESS != 0,
+            // `ipv6_saddr_preferred`: `::1`, and what stands for an IPv4 address.
+            !avoided || addrlabel::special_type(&a.addr) != 0,
+            (e.flags & IFA_F_HOMEADDRESS != 0) == prefers_home,
             a.iface == iface,
             label(&a.addr, e.ifindex) == dst_label,
             a.temporary == prefers_temporary,
+            is_orchid(&a.addr) == is_orchid(dst),
             same.min(u32::from(a.prefix_len)),
             !e.optimistic(),
         )
     };
-    let table = ADDRS.of(net_ns_id);
-    let table = table.lock();
-    table
-        .iter()
-        .filter(|e| e.in_use() && (!this_device || e.addr.iface == iface))
-        .max_by_key(|e| score(e))
-        .map(|e| e.addr.addr)
+    let best = {
+        let table = ADDRS.of(net_ns_id);
+        let table = table.lock();
+        let candidates = table.iter().filter(|e| {
+            e.in_use() && e.addr.addr[0] != 0xff && (!this_device || e.addr.iface == iface)
+        });
+        // The last of equal ones would be taken.
+        let best = candidates.rev().max_by_key(|e| score(e));
+        best.map(|e| (score(e), e.addr.addr))
+    };
+    // `::1`, which the table does not have, is among them too: where `lo` is the device,
+    // and where nothing reaches as far as the destination.
+    let reaches = best.is_some_and(|((_, scope, ..), _)| scope > -100);
+    let lo_counts = if this_device { iface == "lo" } else { !reaches };
+    if lo_counts && has_loopback(net_ns_id) {
+        let lo = NamespacedAddr {
+            ifindex: 1,
+            ..NamespacedAddr::detached(net_ns_id, loopback_ifaddr())
+        };
+        let score = score(&lo);
+        if best.is_none_or(|(best, _)| score > best) {
+            return Some(LOOPBACK);
+        }
+    }
+    best.map(|(_, addr)| addr)
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {

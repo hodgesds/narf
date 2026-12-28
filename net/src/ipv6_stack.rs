@@ -732,6 +732,9 @@ pub struct Udp6TxOpts {
     /// which the rules route the datagram.
     pub mark: u32,
     pub uid: u32,
+    /// `IPV6_ADDR_PREFERENCES` of the socket, for a source that the route chooses
+    /// ([`crate::ipv6::addrs::source_preferring`]).
+    pub prefs: u32,
     /// The hop limit is that of the device instead of the one that was given
     /// (`ip6_sk_dst_hoplimit` without `IPV6_UNICAST_HOPS`).
     pub device_hop_limit: bool,
@@ -1111,6 +1114,7 @@ pub fn send_udp_tstamped(
         proto: NEXT_HEADER_UDP,
         sport: source_port,
         dport: destination_port,
+        prefs: tx.prefs,
         ..Default::default()
     };
     let next_hop =
@@ -1125,7 +1129,7 @@ pub fn send_udp_tstamped(
         crate::iface::lookup_in(net_ns_id, &iface_name).ok_or(Udp6SendError::NetworkUnreachable)?;
     let source = match source {
         Some(addr) if addr != [0; 16] => addr,
-        _ => crate::ipv6::addrs::source_for(net_ns_id, &iface_name, &destination)
+        _ => crate::ipv6::addrs::source_preferring(net_ns_id, &iface_name, &destination, tx.prefs)
             .ok_or(Udp6SendError::NoSourceAddress)?,
     };
     if payload.len() > u16::MAX as usize - 8 {
