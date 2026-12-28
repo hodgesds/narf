@@ -773,6 +773,12 @@ both rearm level delivery after reading their respective transport.
 Reserved register
 slots are rejected as `InvalidPin` even when below the MMIO-derived pin count.
 
+A machine may have a second AMD bank, the RGPIO, with pins 256 to 271 in a window
+of its own. The `_DSD` property `pinctrl-resource-names` tells which memory window
+of the `_CRS` it is ("rgpio"). Its status register (0xf4) has a bit for each pin.
+The bank interrupts, sleeps and wakes the system through the same controller; it is
+left out if the main window does not hold exactly 256 registers.
+
 `GpioController::set_irq_wake(pin, on)` is `enable_irq_wake` for the interrupt of
 a pin. By default it arms the controller's vector. The AMD controller also sets
 the pin's wake bits for S0i3 and S3 (13 and 14), which its probe has cleared on
