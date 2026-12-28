@@ -585,6 +585,7 @@ impl Default for UinputControlFile {
 impl Drop for UinputControlFile {
     /// `uinput_release`: "destroy device".
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         self.unregister();
     }
 }
@@ -620,7 +621,8 @@ impl UinputControlFile {
         {
             return Err(FsError::InvalidData);
         }
-        let link = Arc::new(DeviceLink {
+        // The device calls it from every protection domain.
+        let link = narf_lib::sync::shared_arc(DeviceLink {
             channel: self.channel.clone(),
             device: self.channel.open(),
         });

@@ -499,8 +499,8 @@ pub fn __set_last_byte_cycles_for_test(cycles: u64) {
 }
 
 /// Evdev device node for the PS/2 mouse. Registered in `init()`.
-static MOUSE_EVDEV_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static MOUSE_EVDEV_NODE: narf_lib::sync::SharedRegistryLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Evdev id of the registered mouse node, if any. `init()` used
 /// to discard it, so no production path could ever unregister the
@@ -524,8 +524,8 @@ const PSMOUSE_ALPS_PRODUCT: u16 = 8;
 /// by `init()` when the negotiated pad is DUALPOINT (Linux
 /// `alps_init`); the IRQ path dispatches stick packets here
 /// instead of the pad node.
-static ALPS_DEV2_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static ALPS_DEV2_NODE: narf_lib::sync::SharedRegistryLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Evdev id of the registered trackstick node, if any (see
 /// [`MOUSE_EVDEV_ID`]: the re-probe hook needs it to unregister
@@ -542,8 +542,8 @@ static ALPS_DEV2_PTR: core::sync::atomic::AtomicPtr<DeviceNode> =
 /// (Linux `alps_report_bare_ps2_packet` +
 /// `alps_register_bare_ps2_mouse` work); see
 /// [`ALPS_DEV3_PENDING`].
-static ALPS_DEV3_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static ALPS_DEV3_NODE: narf_lib::sync::SharedRegistryLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Evdev id of the registered bare-mouse node, if any.
 static ALPS_DEV3_ID: narf_lib::sync::IrqSafeSpinLock<Option<DeviceId>> =
@@ -569,8 +569,8 @@ static ALPS_DEV3_PENDING: AtomicBool = AtomicBool::new(false);
 /// ride this node: it has its own registration, see
 /// [`elantech_trackpoint_caps`].
 /// Mirrors the mouse node's statics above.
-static PT_EVDEV_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PT_EVDEV_NODE: narf_lib::sync::SharedRegistryLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Evdev id of the registered trackpoint node, if any.
 static PT_EVDEV_ID: narf_lib::sync::IrqSafeSpinLock<Option<DeviceId>> =
@@ -632,8 +632,8 @@ static ELANTECH_MT: narf_lib::sync::IrqSafeSpinLock<Option<MtEvdevState>> =
 /// `elantech_setup_ps2`: a second input device, "ETPS/2 Elantech
 /// TrackPoint", registered only when the pad reports a
 /// trackpoint). Registered in `init()`; `None` otherwise.
-static ELANTECH_TP_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static ELANTECH_TP_NODE: narf_lib::sync::SharedRegistryLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 /// Evdev id of the registered trackpoint node, if any (needed
 /// to unregister it on re-probe, like `MOUSE_EVDEV_ID`).
 static ELANTECH_TP_ID: narf_lib::sync::IrqSafeSpinLock<Option<DeviceId>> =
@@ -2934,11 +2934,15 @@ fn reconnect_channel() {
 ///   (`psmouse_resync` failure arm issues the reconnect).
 /// * Reconnect → `reconnect_channel` (full re-probe).
 ///
+/// It also registers the bare PS/2 mouse behind an ALPS pad
+/// ([`maybe_register_alps_dev3`]).
+///
 /// Polls every 25 ms: error recovery is not latency-critical,
 /// and a quiet device must cost the worker nothing but a
 /// periodic wakeup.
 async fn recovery_task() {
     loop {
+        maybe_register_alps_dev3();
         match take_recovery_request() {
             0 => narf_time::sleep_ms(25).await,
             1 => {
@@ -4843,6 +4847,11 @@ pub fn __set_alps_dev2_node_for_test(id: DeviceId, node: &Arc<DeviceNode>) {
     *ALPS_DEV2_ID.lock() = Some(id);
 }
 
+/// Test-only: what the recovery worker does on each pass for an ALPS pad.
+pub fn __register_pending_alps_mouse_for_test() {
+    maybe_register_alps_dev3();
+}
+
 /// Test-only: point the ALPS bare-mouse dispatch at `node`
 /// (mirrors what the lazy registration does on the first bare
 /// packet). Same lifetime/ownership rules as
@@ -5159,12 +5168,18 @@ fn node_from_ptr<'a>(raw: *mut DeviceNode) -> Option<&'a DeviceNode> {
 
 /// Register the ALPS bare-mouse device (dev3) when a bare packet
 /// asked for it (see [`ALPS_DEV3_PENDING`]). Runs after the ALPS
-/// lock is dropped — the Linux workqueue equivalent — so no
-/// router lock is taken under the ALPS lock. Registration is
+/// lock is dropped, so no router lock is taken under the ALPS lock.
+/// Not in the interrupt: publishing a device makes its sysfs
+/// directory and its nodes. There the request stays pending for
+/// [`recovery_task`], as Linux's `alps_report_bare_ps2_packet`
+/// leaves it to `dev3_register_work`. Registration is
 /// infallible here (unlike Linux, where it can fail with
 /// `-ENOMEM` and later packets keep dropping); the pending flag
 /// is consumed either way.
 fn maybe_register_alps_dev3() {
+    if narf_lib::context::in_irq() {
+        return;
+    }
     if !ALPS_DEV3_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }

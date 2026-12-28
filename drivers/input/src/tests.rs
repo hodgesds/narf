@@ -24199,10 +24199,22 @@ mod alps_smokes {
         // First bare packet (0x09: left pressed, dx=5, dy=-3):
         // no evdev event anywhere — Linux drops it — but dev3
         // is registered for the next one.
+        // The packet comes in an interrupt, where no device is
+        // published; the worker does it.
+        narf_lib::context::enter_irq();
         feed(&[0x09, 5, 3]);
+        narf_lib::context::exit_irq();
         if reader1.poll_event().is_some() {
             return TestResult::Fail("first bare packet must not reach dev1");
         }
+        if ROUTER
+            .device_ids()
+            .into_iter()
+            .any(|id| ROUTER.caps(id).is_some_and(|c| c.name == "PS/2 ALPS Mouse"))
+        {
+            return TestResult::Fail("dev3 was registered in the interrupt");
+        }
+        i8042_mouse::__register_pending_alps_mouse_for_test();
         let dev3_id = match ROUTER.device_ids().into_iter().find(|id| {
             ROUTER
                 .caps(*id)

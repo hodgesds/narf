@@ -100,7 +100,7 @@ use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
 use narf_drivers_i2c::I2cBus;
 use narf_input::evdev::{DeviceId, DeviceNode};
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError, RetryPolicy};
@@ -253,7 +253,7 @@ pub fn release_device(bound: &mut BoundNodes, bus: &Arc<dyn I2cBus>, addr: u8) {
 /// pump is still alive — two pumps would both read the same
 /// device and double-deliver every report. The pump removes its
 /// path on exit.
-static BOUND_PATHS: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+static BOUND_PATHS: SharedRegistryLock<Vec<String>> = SharedRegistryLock::new(Vec::new());
 
 /// With no usable GPIO IRQ, read at most once per 16 ms polling interval.
 /// IRQ-wired devices have no timer wake while waiting for input.
@@ -1172,7 +1172,7 @@ async fn pump_task_inner(
             &hid_desc,
             report_desc_blob.clone(),
         ),
-        Arc::new(crate::i2c_hid_transport::I2cHidTransport::new({
+        narf_lib::sync::shared_arc(crate::i2c_hid_transport::I2cHidTransport::new({
             let mut raw = I2cHidDriver::from_descriptor(
                 driver.bus().clone(),
                 driver.addr(),

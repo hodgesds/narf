@@ -653,7 +653,7 @@ impl Drop for InputEventFile {
     fn drop(&mut self) {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         if let Some(erased) = self.take_effects() {
-            narf_scheduler::spawn(erased);
+            narf_scheduler::spawn_in_domain(erased, narf_lib::id::DomainId::DRIVER_3);
         }
     }
 }
