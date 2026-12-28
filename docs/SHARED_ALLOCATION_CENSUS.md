@@ -170,7 +170,7 @@ caller-routed heap:
   growth.
 - Migrated: `CapTable` slot buffers (birth and doubling
   growth), the scheduler authority `OWNERS` registry (heap
-  `BTreeMap` → arena linear table; cold control path), the
+  `BTreeMap` → `narf_lib::tcb_map::TcbMap`, a tree in the arena), the
   module domain registry (buffer and name bytes), and the
   bus device registry (entries copied out of the transient
   enumeration `Vec`). The capability object-table pools and
@@ -219,6 +219,7 @@ retirement lists. What it enters is shared, whichever domain the task runs in:
 | timer wheel, workqueues | an object that embeds a timer or a delayed work (network, writeback, devfreq, Wi-Fi watchdog) | made in `with_shared_alloc` |
 | `narf_lib::mutex::Mutex`, `Readiness`/`WaitQueue` | the waiters | the TCB arena, or a shared-allocation window for the map |
 | a list of wakers of a driver | the wakers | `narf_lib::waker_list::WakerList`, or `TcbVec`/`TcbDeque` where the list has more in it |
+| a registry, a list or a queue as long as programs make it | the rows | `narf_lib::tcb_map` (`TcbMap`, `TcbSet`, `TcbChunks`, `TcbQueue`) |
 | RCU retirement lists | the header, with the object behind it | made in `with_shared_alloc` |
 | block layer stage | the entry of a request, with its wakers | made in `with_shared_alloc` |
 

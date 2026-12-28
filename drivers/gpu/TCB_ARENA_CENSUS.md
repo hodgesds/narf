@@ -7,8 +7,10 @@ Scope: every production static/registry in `drivers/gpu/` and the objects
 behind the card/GEM/VM/submitter registries. Cross-domain structures
 (allocated at probe or by one open, touched from DRM syscalls, IRQ/work
 in other domains) move to the TCB arena (`TcbVec`/`TcbArc`/`TcbWeak`/
-`TcbDeque`/`TcbString`, plus the local `TcbMap`/`TcbSortedMap` tables in
-`src/tcb_map.rs`, since the alloc-crate maps have no arena seam).
+`TcbDeque`/`TcbString`, plus the tables in blocks of `narf_lib::tcb_map` for
+handles, queues and lists that programs lengthen, and the local
+`TcbMap`/`TcbSortedMap` tables in one piece of `src/tcb_map.rs`, which get
+their room before the lock is taken: `make_room`, `lock_with_room`).
 
 ## Migrated
 
@@ -79,6 +81,7 @@ in other domains) move to the TCB arena (`TcbVec`/`TcbArc`/`TcbWeak`/
 
 `TcbMap` is linear and used for cold control tables; `TcbSortedMap`
 (binary search) backs frame-owner, context/namespace, Xe VM/queue,
-USM ASID and eventfd point tables. Remaining linear scans: AMD/Intel
-GEM handle tables, AMD VM per-object mapping scan (relocation already
-walks registered VMs), CS-queue entity map, job-history entity scan.
+and eventfd point tables. GEM handles, buffer lists, contexts, USM ASIDs
+and the CS queue's entities are in trees (`narf_lib::tcb_map::TcbMap`).
+Remaining linear scans: AMD VM per-object mapping scan (relocation already
+walks registered VMs), job-history entity scan.

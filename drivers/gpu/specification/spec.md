@@ -312,6 +312,8 @@ fixed-mode KMS card when no native display driver registered one.
   - A console adopted onto another scanout (an AMD external DP stream)
     no longer matches the boot framebuffer, so the card's copies are
     dropped.
+- GETRESOURCES lists the framebuffers of the open that asks
+  (`file_priv->fbs`), and the card's CRTCs, encoders and connectors.
 - A dumb buffer exported through PRIME re-imports on the same present card
   through either primary-node open. This resolves the live buffer of the
   card's dumb table and its exact retained backing before attempting a
@@ -4651,7 +4653,9 @@ registers its whole CPU-frame set and retains the same BO/reservation. Local
 rows use CPU BAR addresses independently of GPU local addresses; WB/WC policy
 is unchanged. Primary/render/PRIME `mmap_published` clears the pending token
 only after leaves and owner exist; forwarding is idempotent and failed maps
-drop pending tokens. Physical-row aliases retain backing through unpublished
+drop pending tokens. The table of backings names an object by its address and
+holds no reference, and a retired backing leaves it while whoever retired it
+holds the backing, so nothing is freed with that lock held. Physical-row aliases retain backing through unpublished
 fork metadata, including lazy/PROT_NONE metadata after all tokens/handles/PRIME
 fds close. Retirement requires no token or metadata alias, and retired backing
 cannot be reused. Permanent filesystem provider dispatch preserves AMD aliases.

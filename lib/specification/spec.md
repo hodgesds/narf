@@ -120,6 +120,15 @@ pub fn snapshot_pre_reserved<G: Deref, U>(lock: impl Fn() -> G,
     most: impl Fn(&G::Target) -> usize,
     fill: impl Fn(&G::Target, &mut Vec<U>)) -> Vec<U>;
 
+/// The guard that `lock` takes on a table, once `more` rows fit in it without
+/// an allocation; `_in` where the table is a field of what the lock guards. The
+/// table grows with the lock free. Where there is no memory the guard comes
+/// without the room, and the insertion says so in its way.
+pub trait Roomy;  // Vec, VecDeque, TcbVec, TcbDeque, an Option of one
+pub fn lock_with_spare<G: DerefMut>(lock: impl Fn() -> G, more: usize) -> G;
+pub fn lock_with_spare_in<G: DerefMut, T: Roomy>(lock: impl Fn() -> G,
+    field: impl Fn(&mut G::Target) -> &mut T, more: usize) -> G;
+
 /// `context::might_fault`: every copy to or from user memory asks this. With
 /// debug assertions on it panics if this CPU holds a spinlock.
 pub fn might_fault();
@@ -140,8 +149,10 @@ acquisition, FIFO wake selection, and cancellation remain unchanged.
 moment, in one piece, and none beyond a small reserve in a driver's domain. So
 nothing whose length a program chooses is allocated there: a list is made with
 `snapshot_pre_reserved` or `lock_with_room`, and where that is not possible the
-allocation is a fallible one with the errno or the drop that Linux has. User
-memory is not touched there either: snapshot, unlock, copy.
+allocation is a fallible one with the errno or the drop that Linux has. A table
+that grows there lies in blocks (§3.20), or gets its room before
+(`lock_with_spare`). User memory is not touched there either: snapshot, unlock,
+copy.
 
 **Typestate IRQ safety.** `SpinLockGuard<'_, T, I: IrqState>` makes
 mixed-IRQ-context use a compile error. Acquiring a `SpinLock` from a
@@ -838,6 +849,33 @@ has to be done after an emission is raised as a `deferred_wake::Work`.
 
 `SpinLock`, `IrqSafeSpinLock`, the ticket locks and `Mutex` report the waits of
 their slow paths as `lock:contention_begin` and `lock:contention_end`.
+
+### 3.20 Tables as long as programs make them
+
+```rust
+pub struct TcbMap<K, V>;    // tcb_map: a `BTreeMap` in the TCB arena
+pub struct TcbSet<K>;       // a `BTreeSet`
+pub struct TcbChunks<T>;    // a `Vec` in blocks
+pub struct TcbQueue<T>;     // a `VecDeque` in blocks
+pub struct ByteQueue;       // byte_queue: the bytes of a stream, in pages
+```
+
+They are for a registry, a list or a queue under a spinlock whose length a
+program chooses. No block has more than 32 KiB, the most that a buddy
+allocator is asked for without compaction (Linux `PAGE_ALLOC_COSTLY_ORDER`), and
+growing moves no row, so neither the memory asked for nor the time that the
+lock is held for it grows with the table. The memory is that of the TCB arena
+(`tcb_arena::TcbAlloc`), whichever protection domain inserts; that of a
+`ByteQueue` is the caller's.
+
+`TcbMap` and `TcbSet` are the standard trees, which they dereference to, and
+their `range` of nothing is empty where the standard one panics. `TcbChunks`
+names a row by its place in constant time; `swap_remove` and `remove_range` are
+for the many, and `insert` and `remove` move the rows behind the place.
+`TcbQueue` pushes and pops at both ends in constant time. `try_reserve` and
+`try_reserve_one` are for whoever has an errno for having no memory.
+`ByteQueue::push` takes as many bytes as there is memory for and returns how
+many that were.
 
 ## 4. Invariants & safety properties
 
