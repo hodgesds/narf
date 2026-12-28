@@ -81,6 +81,19 @@ fn pixels(frame: &FrameMode) -> u64 {
     u64::from(frame.width) * u64::from(frame.height)
 }
 
+/// `UVC_MAX_PACKETS`: how many packets one transfer takes.
+const MAX_PACKETS: usize = 32;
+
+/// How much to ask a bulk endpoint with packets of `packet` bytes for at a time
+/// (`uvc_alloc_urb_buffers`): a payload of `max_payload` bytes, or as many
+/// packets of it as fit in `most` bytes.
+pub fn bulk_transfer_len(max_payload: u32, packet: u32, most: usize) -> usize {
+    let packet = packet.max(1) as usize;
+    let packets = (max_payload as usize).div_ceil(packet);
+    let fit = (most / packet).min(MAX_PACKETS);
+    packets.min(fit).max(1) * packet
+}
+
 /// One streaming alternate setting of the VideoStreaming interface.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StreamingAlt {

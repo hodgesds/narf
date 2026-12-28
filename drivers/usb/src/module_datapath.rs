@@ -50,7 +50,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_bus::driver_match::module_upcall_turn;
-use narf_bus::module_usb::{self, Completion, Datapath};
+use narf_bus::module_usb::{self, Completion, Datapath, VideoFrameInfo};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
@@ -1242,8 +1242,19 @@ fn video_done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32 {
     crate::module_video::done(owner, token, node, seq, status)
 }
 
-fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
-    crate::module_video::frame(owner, token, node, data)
+fn video_frame(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[u8]) -> i32 {
+    crate::module_video::frame(owner, token, node, info, data)
+}
+
+fn frame_number(owner: u64, token: u64) -> i32 {
+    let mut contexts = CONTEXTS.lock();
+    match find(&mut contexts, owner, token) {
+        Ok(ctx) => match ctx.device.controller() {
+            Some(controller) => i32::from(controller.frame_number()),
+            None => EOPNOTSUPP,
+        },
+        Err(e) => e,
+    }
 }
 
 fn video_ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
@@ -1282,6 +1293,7 @@ static DATAPATH: Datapath = Datapath {
     video_request,
     video_done,
     video_frame,
+    frame_number,
     video_ctrl_request,
     video_ctrl_data,
     video_ctrl_done,

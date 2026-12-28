@@ -228,6 +228,35 @@ impl VideoDevice {
         }
     }
 
+    /// Deliver a frame of the camera that [`crate::uvc::Decoder`] put together,
+    /// under the number and the time that it has. One that is damaged says so
+    /// (`uvc_queue_buffer_complete`).
+    pub fn deliver(&mut self, data: &[u8], sequence: u32, timestamp: u64, damaged: bool) {
+        if !self.streaming {
+            return;
+        }
+        self.sequence = sequence.wrapping_add(1);
+        if !crate::v4l2_ioctl::fill_queued_buffer(self, data, timestamp, sequence) {
+            return;
+        }
+        if damaged {
+            let mut filled = self.buffers.iter_mut();
+            let filled = filled.find(|buf| {
+                buf.state == crate::v4l2_ioctl::QState::Done && buf.sequence == sequence
+            });
+            if let Some(buf) = filled {
+                buf.failed = true;
+            }
+        }
+        self.refresh_readiness();
+    }
+
+    /// The length of the longest buffer, 0 without one.
+    pub fn longest_buffer(&self) -> u32 {
+        let lengths = self.buffers.iter().map(|buf| buf.length);
+        lengths.max().unwrap_or(0)
+    }
+
     /// `__vb2_queue_cancel`: nothing streams, and every buffer is userspace's.
     /// Whoever waits for a frame hears of it.
     pub(crate) fn cancel_queue(&mut self) {

@@ -653,6 +653,7 @@ use alloc::boxed::Box;
 
 use core::future::Future;
 
+use narf_drivers_video::uvc::decode::{Decoder, DecoderConfig, Frame};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uvc_probe::StreamingInterface;
@@ -808,18 +809,15 @@ impl UvcDevice {
     /// config is returned (FID/EOF machine, no picture size) — the pump
     /// then behaves exactly as before this lane.
     pub(crate) fn reassembly_config(&self) -> ReassemblyConfig {
-        let Some(negotiated) = self.negotiated else {
-            return ReassemblyConfig::default();
-        };
-        let stream_based = self.formats.iter().any(|f| {
-            f.format_index == negotiated.format_index
-                && f.pixel_fmt == narf_drivers_video::uvc::PixelFmt::StreamBased
-        });
-        ReassemblyConfig {
-            max_frame_size: negotiated_frame_limit(&self.formats, &negotiated),
-            stream_based,
-            framing_info: negotiated.framing_info,
-        }
+        self.decoder_config().bounds
+    }
+
+    /// What the frames of the negotiated stream look like.
+    pub(crate) fn decoder_config(&self) -> DecoderConfig {
+        self.negotiated
+            .map_or_else(DecoderConfig::default, |negotiated| {
+                DecoderConfig::for_stream(&self.formats, &negotiated)
+            })
     }
 }
 
@@ -846,6 +844,10 @@ pub trait UvcTransport: Sync {
     /// ([`crate::xhci::Xhci::id`]); fixtures are controller 0.
     fn controller_id(&self) -> u8 {
         0
+    }
+    /// The number of the current USB frame, if the controller tells it.
+    fn frame_number(&self) -> Option<u16> {
+        None
     }
     /// Host-to-device control transfer with an OUT data stage.
     fn control_out<'a>(
@@ -931,7 +933,7 @@ pub trait UvcTransport: Sync {
     /// device's packet boundary). Bulk transfers carry the same UVC
     /// payload header framing as isochronous packets (UVC §2.4.3.3),
     /// so the capture pump feeds them into the same
-    /// [`UvcFrameReassembler`] path.
+    /// [`Decoder`].
     fn bulk_in<'a>(
         &'a self,
         slot_id: u8,
@@ -943,6 +945,10 @@ pub trait UvcTransport: Sync {
 impl UvcTransport for crate::xhci::Xhci {
     fn controller_id(&self) -> u8 {
         self.id()
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        Some(crate::xhci::Xhci::frame_number(self))
     }
 
     fn control_out<'a>(
@@ -1789,7 +1795,7 @@ fn streaming_interface(idx: usize) -> Result<(u8, u8, StreamingInterface), UvcEr
 /// Store the device-accepted Probe/Commit control on the device
 /// record (see [`UvcDevice::negotiated`]) after a successful
 /// negotiation + activation, so the capture pump can derive its
-/// reassembler configuration from the negotiated stream parameters.
+/// decoder configuration from the negotiated stream parameters.
 fn retain_negotiated_stream(idx: usize, accepted: VsProbeCommit) {
     if let Some(device) = UVC_DEVICES
         .lock()
@@ -1885,7 +1891,7 @@ pub async fn commit_and_activate_video_stream_with<T: UvcTransport>(
         }
     };
     // Retain the device-accepted control before returning: the
-    // capture pump derives its reassembler configuration from it.
+    // capture pump derives its decoder configuration from it.
     // `VsProbeCommit` is `Copy`, so `accepted` is still available
     // for the return value below.
     retain_negotiated_stream(idx, accepted);
@@ -2017,6 +2023,43 @@ fn take_pump_exit_request(idx: usize, generation: u64) -> bool {
     false
 }
 
+/// Largest transfer that a transport takes: one page of an xHCI endpoint.
+const MAX_TRANSFER: usize = 4096;
+
+/// After so many failed transfers in a row a bulk stream has ended, and an
+/// isochronous one is asked less often.
+const MAX_ERRORS: u8 = 8;
+
+/// The host that a capture pump's packets arrive at.
+struct PumpHost<'t, T>(&'t T);
+
+impl<T: UvcTransport> narf_drivers_video::uvc::Host for PumpHost<'_, T> {
+    fn now(&self) -> u64 {
+        narf_time::monotonic_ns()
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        self.0.frame_number()
+    }
+}
+
+/// Hand `frames` to the readers of the node.
+fn deliver_frames(video_node: usize, frames: &mut Vec<Frame>) -> Result<(), UvcError> {
+    for frame in frames.drain(..) {
+        let device = narf_drivers_video::devfs_bridge::get_device(video_node)
+            .ok_or(UvcError::CaptureFailed)?;
+        device
+            .lock()
+            .deliver(&frame.data, frame.sequence, frame.timestamp, frame.damaged);
+    }
+    Ok(())
+}
+
+/// Let some service intervals pass while every packet is lost.
+async fn rest_after_errors() {
+    narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+}
+
 /// Transport-generic core of the capture pump, running under the
 /// stream `generation` it was spawned for.
 ///
@@ -2046,7 +2089,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
     transport: &T,
     generation: u64,
 ) -> Result<(), UvcError> {
-    let (slot_id, endpoint, video_node, reassembly, controller, hub_port) = {
+    let (slot_id, endpoint, video_node, config, controller, hub_port) = {
         let devices = UVC_DEVICES.lock();
         let device = devices
             .get(idx)
@@ -2056,21 +2099,27 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
             device.slot_id,
             device.active_stream.ok_or(UvcError::NoStreamingEndpoint)?,
             device.video_node,
-            // Snapshot the negotiated stream parameters with the
-            // endpoint: the reassembler completes stream-based
-            // segments on buffer fullness at the negotiated
-            // dwMaxVideoFrameSize and caps accumulation there (#1334).
-            // A stream negotiated before this lane (or a fixture pump
-            // with no negotiation on record) yields the legacy
-            // config, so the pump behaves exactly as before.
-            device.reassembly_config(),
+            // What the frames of the negotiated stream look like. Without a
+            // negotiation on record they have no size, and end by FID and EOF.
+            device.decoder_config(),
             device.controller,
             device.hub_port,
         )
     };
-    let packet_size = usize::try_from(endpoint.max_payload_size)
-        .unwrap_or(4096)
-        .clamp(1, 4096);
+    let config = match narf_drivers_video::devfs_bridge::get_device(video_node) {
+        Some(device) => config.within(device.lock().longest_buffer()),
+        None => return Err(UvcError::CaptureFailed),
+    };
+    let packet_size = match endpoint.transport {
+        // A payload, which is all that a service interval carries.
+        UvcStreamingTransport::Isochronous => usize::try_from(endpoint.max_payload_size)
+            .unwrap_or(MAX_TRANSFER)
+            .clamp(1, MAX_TRANSFER),
+        UvcStreamingTransport::Bulk => {
+            let packet = u32::from(endpoint.max_packet_size);
+            bulk_transfer_len(config.max_payload, packet, MAX_TRANSFER)
+        }
+    };
     // #808: isochronous streams run pipelined when the transport can
     // serve concurrent transfers; bulk streams and depth-1 transports
     // stay on the single-shot loop below.
@@ -2084,7 +2133,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
             slot_id,
             endpoint,
             video_node,
-            reassembly,
+            config,
             controller,
             hub_port,
             packet_size,
@@ -2092,7 +2141,9 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
         .await;
     }
     let mut packet = alloc::vec![0u8; packet_size];
-    let mut reassembler = UvcFrameReassembler::with_config(reassembly);
+    let mut decoder = Decoder::new(config);
+    let host = PumpHost(transport);
+    let mut frames = Vec::new();
     let mut consecutive_errors = 0u8;
 
     loop {
@@ -2100,7 +2151,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
             return Ok(());
         }
         // Bulk transfers carry the same UVC payload header framing
-        // as isochronous packets, so both feed the same reassembler
+        // as isochronous packets, so both feed the same decoder
         // below; only the receive call differs.
         let transfer = match endpoint.transport {
             UvcStreamingTransport::Isochronous => {
@@ -2121,28 +2172,51 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
                 if let Some((hub_slot, port)) = hub_port {
                     crate::attach::mark_port_activity(controller, hub_slot, port);
                 }
-                if reassembler.push(&packet[..received]) == ReassemblerOutcome::FrameComplete {
-                    let frame = reassembler.take_frame();
-                    // The transfer that completed this frame may
-                    // have straddled STREAMOFF (or a whole stream
-                    // toggle): re-check before delivering, and drop
-                    // the frame rather than deliver it into the
-                    // successor stream's reset queues.
+                let data = packet.get(..received).unwrap_or(&packet);
+                let mut done = |frame| frames.push(frame);
+                match endpoint.transport {
+                    UvcStreamingTransport::Isochronous => {
+                        decoder.packet(data, &host, &mut done);
+                    }
+                    UvcStreamingTransport::Bulk => {
+                        decoder.transfer(data, packet_size, &host, &mut done);
+                    }
+                }
+                // The transfer that completed a frame may have straddled
+                // STREAMOFF (or a whole stream toggle): re-check before
+                // delivering, and drop the frame rather than deliver it into
+                // the successor stream's reset queues.
+                if !frames.is_empty() {
                     if take_pump_exit_request(idx, generation) {
                         return Ok(());
                     }
-                    let device = narf_drivers_video::devfs_bridge::get_device(video_node)
-                        .ok_or(UvcError::CaptureFailed)?;
-                    device.lock().deliver_frame(frame);
+                    deliver_frames(video_node, &mut frames)?;
                 }
             }
-            Ok(_) => narf_scheduler::yield_now().await,
-            Err(_) => {
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                if consecutive_errors >= 8 {
-                    return Err(UvcError::CaptureFailed);
+            // Nothing to send, or the end of a payload that filled the
+            // transfers before.
+            Ok(_) => {
+                if endpoint.transport == UvcStreamingTransport::Bulk {
+                    decoder.transfer(&[], packet_size, &host, &mut |frame| frames.push(frame));
+                    if !frames.is_empty() {
+                        if take_pump_exit_request(idx, generation) {
+                            return Ok(());
+                        }
+                        deliver_frames(video_node, &mut frames)?;
+                    }
                 }
                 narf_scheduler::yield_now().await;
+            }
+            Err(_) => {
+                decoder.lost();
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                if consecutive_errors < MAX_ERRORS {
+                    narf_scheduler::yield_now().await;
+                } else if endpoint.transport == UvcStreamingTransport::Bulk {
+                    return Err(UvcError::CaptureFailed);
+                } else {
+                    rest_after_errors().await;
+                }
             }
         }
     }
@@ -2157,7 +2231,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
 /// round-robin with a no-op waker (the btrfs `noop_waker` idiom:
 /// the futures here are IRQ/self-waking, and the loop re-polls
 /// after every `yield_now`, so no wake is ever lost) and feeding
-/// completed packets to the reassembler strictly in submission
+/// completed packets to the decoder strictly in submission
 /// order. Only the ring head is ever consumed, so a late packet
 /// can never overtake an earlier one and frames complete in order.
 ///
@@ -2181,9 +2255,8 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
 /// is fed, and when no transfer completed, before yielding — so a
 /// stale pump consumes its in-flight completion (never leaving it
 /// queued for the successor stream) and still exits promptly with
-/// no traffic. Errors count in consumption order;
-/// eight consecutive errors end the pump with `CaptureFailed`,
-/// same as the single-shot loop.
+/// no traffic. A lost packet damages its frame and never ends the
+/// stream (`uvc_video_decode_isoc`).
 #[allow(clippy::too_many_arguments)] // pump context: identity + negotiated config + hub accounting.
 async fn pump_video_frames_pipelined<T: UvcTransport>(
     idx: usize,
@@ -2192,7 +2265,7 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
     slot_id: u8,
     endpoint: UvcStreamingEndpoint,
     video_node: usize,
-    reassembly: ReassemblyConfig,
+    config: DecoderConfig,
     controller: u8,
     hub_port: Option<(u8, u8)>,
     packet_size: usize,
@@ -2215,13 +2288,9 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
     let mut in_flight: [Option<IsochFut<'_>>; ISOC_DEPTH] = [None, None, None, None];
     let mut completed: [Option<IsochResult>; ISOC_DEPTH] = [None, None, None, None];
     let mut head = 0usize;
-    // Same negotiated completion/cap config as the single-shot
-    // loop: a stream-based stream completes on buffer fullness at
-    // the negotiated dwMaxVideoFrameSize (#1334), and a bounded
-    // frame-based stream caps accumulation there. The legacy
-    // default config completes a stream-based segment that signals
-    // neither FID nor EOF only at `MAX_FRAME_BYTES`.
-    let mut reassembler = UvcFrameReassembler::with_config(reassembly);
+    let mut decoder = Decoder::new(config);
+    let host = PumpHost(transport);
+    let mut frames = Vec::new();
     let mut consecutive_errors = 0u8;
 
     loop {
@@ -2264,7 +2333,7 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
             }
         }
         // Consume the ring head — and only the head — so packets
-        // feed the reassembler in submission order.
+        // feed the decoder in submission order.
         let Some((buf, result)) = completed[head].take() else {
             // No completion yet: the exit check lives here, after
             // the poll, rather than at the loop top. A stale pump
@@ -2305,18 +2374,15 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
                 // Clamp, don't trust: a transport reporting more
                 // bytes than its buffer held must not panic the pump.
                 let n = received.min(buf.len());
-                if reassembler.push(&buf[..n]) == ReassemblerOutcome::FrameComplete {
-                    let frame = reassembler.take_frame();
-                    let device = narf_drivers_video::devfs_bridge::get_device(video_node)
-                        .ok_or(UvcError::CaptureFailed)?;
-                    device.lock().deliver_frame(frame);
-                }
+                decoder.packet(&buf[..n], &host, &mut |frame| frames.push(frame));
+                deliver_frames(video_node, &mut frames)?;
             }
             Ok(_) => {}
             Err(_) => {
+                decoder.lost();
                 consecutive_errors = consecutive_errors.saturating_add(1);
-                if consecutive_errors >= 8 {
-                    return Err(UvcError::CaptureFailed);
+                if consecutive_errors >= MAX_ERRORS {
+                    rest_after_errors().await;
                 }
             }
         }
@@ -2346,7 +2412,7 @@ fn noop_waker() -> core::task::Waker {
 
 /// Pull one video transfer from the bound UVC device: one iso-IN
 /// packet on an isochronous stream, one bulk-IN transfer on a bulk
-/// stream. Caller feeds it into a [`UvcFrameReassembler`] to
+/// stream. Caller feeds it into a [`Decoder`] to
 /// stitch payloads back into whole frames. Returns the byte count.
 pub fn capture_one_packet(idx: usize, out: &mut [u8]) -> Result<usize, UvcError> {
     let (slot_id, endpoint) = {
@@ -3072,236 +3138,11 @@ pub use narf_drivers_video::uvc::commit::{
     ProbeCommitError, VsProbeCommit, FRAMING_EOF, FRAMING_FID, FRAMING_RESERVED_MASK,
 };
 
+use narf_drivers_video::uvc::negotiate::bulk_transfer_len;
 pub use narf_drivers_video::uvc::negotiate::negotiated_frame_limit;
-use narf_drivers_video::uvc::payload::append_within;
 pub use narf_drivers_video::uvc::payload::MAX_FRAME_BYTES;
 
-/// How a reassembler completes frames and bounds its buffer.
-///
-/// Mirror of `narf_drivers_video::uvc::payload::ReassemblyConfig`:
-/// the default is the legacy frame-based machine (FID/EOF completion,
-/// no bound but [`MAX_FRAME_BYTES`]). A stream-based stream
-/// configures the negotiated `dwMaxVideoFrameSize` bound plus
-/// `bmFramingInfo`, so segments complete on buffer fullness (UVC 1.5
-/// §2.4.3.7) when the device sends no usable FID/EOF. A frame-based stream may also configure
-/// a bound: the FID/EOF machine is unchanged and the bound acts as a
-/// safety net (length completion + cap) if EOF is lost.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ReassemblyConfig {
-    /// Negotiated `dwMaxVideoFrameSize` in bytes: the maximum frame
-    /// (frame-based) or codec-specific segment (stream-based) size.
-    /// The camera chooses it, so it counts up to [`MAX_FRAME_BYTES`], and
-    /// 0 stands for that.
-    pub max_frame_size: u32,
-    /// True for `VS_FORMAT_STREAM_BASED` streams.
-    pub stream_based: bool,
-    /// Negotiated `bmFramingInfo` (D0 = FID required, D1 = EOF may be
-    /// present). Consulted only when `stream_based` is true — for
-    /// known frame-based formats the field is ignored (§4.3.1.1).
-    pub framing_info: u8,
-}
-
-impl ReassemblyConfig {
-    /// The length at which a frame is complete, marked so or not.
-    pub fn frame_limit(&self) -> usize {
-        match self.max_frame_size {
-            0 => MAX_FRAME_BYTES as usize,
-            size => size.min(MAX_FRAME_BYTES) as usize,
-        }
-    }
-
-    /// Stream-based configuration: complete on buffer fullness at
-    /// `max_frame_size`, honour FID/EOF only per `framing_info`.
-    pub fn stream_based(max_frame_size: u32, framing_info: u8) -> Self {
-        Self {
-            max_frame_size,
-            stream_based: true,
-            framing_info,
-        }
-    }
-
-    /// Frame-based configuration with a bound: the FID/EOF machine
-    /// plus length completion and the cap at `max_frame_size`.
-    pub fn bounded(max_frame_size: u32) -> Self {
-        Self {
-            max_frame_size,
-            stream_based: false,
-            framing_info: 0,
-        }
-    }
-}
-
-// ── Frame reassembler ──────────────────────────────────────────────
-//
-// Drives a sequence of iso payloads through the FID/EOF state
-// machine to reassemble whole frames. The xHCI iso ring delivers
-// one payload per packet; this reassembler accumulates them into
-// a single buffer and yields a complete frame on EOF.
-//
-// Frame-based formats (uncompressed, MJPEG, DV) and
-// temporally-encoded formats (H.264, VP8 — `VS_FORMAT_FRAME_BASED`)
-// share this machine: the §2.4.3.3 header is identical and frame
-// boundaries come from the FID toggle with EOF completion
-// (§2.4.3.7). The payload-specific D4 bit and the STI/intra-coded
-// bit are decoded on the header but do not drive completion.
-//
-// Stream-based formats (`VS_FORMAT_STREAM_BASED`) use the same
-// machine with a [`ReassemblyConfig`]: FID/EOF are honoured only
-// when the negotiated `bmFramingInfo` says they are meaningful, and
-// a segment completes when the accumulated payload reaches the
-// negotiated `dwMaxVideoFrameSize` (buffer-fullness completion,
-// §2.4.3.7) — so a stream that signals neither bit still completes
-// frames instead of growing the buffer without bound. The bound
-// also caps accumulation in every mode (see [`push`](UvcFrameReassembler::push)).
-
-#[derive(Debug)]
-pub struct UvcFrameReassembler {
-    /// In-flight frame buffer.
-    pub buffer: Vec<u8>,
-    /// Current frame's FID bit. New frames flip this.
-    pub current_fid: bool,
-    /// True if any payload in the current frame had BFH.ERR set —
-    /// drop on EOF.
-    pub frame_errored: bool,
-    /// The current frame ended at its limit, delivered or dropped. What the
-    /// camera still sends of it, up to an EOF or the next FID, is not another
-    /// frame.
-    pub frame_over: bool,
-    /// Sequence number incremented on each completed frame.
-    pub frames_completed: u64,
-    /// Total frames dropped due to error since creation.
-    pub frames_dropped: u64,
-    /// Completion / cap configuration (default: legacy FID/EOF
-    /// machine, bounded by [`MAX_FRAME_BYTES`] alone).
-    pub config: ReassemblyConfig,
-    /// Payload bytes dropped because a push would have grown the
-    /// buffer past `config.frame_limit()`.
-    pub bytes_dropped_overflow: u64,
-}
-
-impl UvcFrameReassembler {
-    pub fn new() -> Self {
-        Self::with_config(ReassemblyConfig::default())
-    }
-
-    /// Build a reassembler with an explicit completion/cap config.
-    pub fn with_config(config: ReassemblyConfig) -> Self {
-        Self {
-            buffer: Vec::new(),
-            current_fid: false,
-            frame_errored: false,
-            frame_over: false,
-            frames_completed: 0,
-            frames_dropped: 0,
-            config,
-            bytes_dropped_overflow: 0,
-        }
-    }
-
-    /// What the reassembler did with the just-pushed packet.
-    ///
-    /// Completion, in order: a meaningful EOF; the accumulation
-    /// reaching `config.frame_limit()` (buffer-fullness completion,
-    /// the stream-based rule when the device signals no boundary);
-    /// a meaningful FID flip, which drops any partial frame and
-    /// starts a new one. The append is clamped to the remaining room:
-    /// the buffer never exceeds the limit, and the bytes beyond it are
-    /// dropped (counted in `bytes_dropped_overflow`). A stream-based
-    /// segment completes there and the next one starts. Any other
-    /// frame that has bytes beyond the limit is dropped like an errored
-    /// one (`uvc_video_decode_data`), and so is a frame there is no
-    /// memory for.
-    pub fn push(&mut self, packet: &[u8]) -> ReassemblerOutcome {
-        let hdr = match UvcPayloadHeader::parse(packet) {
-            Ok(h) => h,
-            Err(_) => return ReassemblerOutcome::Skipped,
-        };
-        let payload = &packet[hdr.length as usize..];
-        // In stream-based mode FID/EOF are meaningful only when the
-        // negotiated bmFramingInfo says so (Stream Based Payload 1.5
-        // §2.1; core §4.3.1.1). For known frame-based formats the
-        // field is ignored, so both bits are always meaningful there.
-        let fid_meaningful =
-            !self.config.stream_based || self.config.framing_info & FRAMING_FID != 0;
-        let eof_meaningful =
-            !self.config.stream_based || self.config.framing_info & FRAMING_EOF != 0;
-        // FID flip means we're entering a new frame — drop the
-        // in-flight buffer (it never saw EOF).
-        if fid_meaningful && hdr.fid() != self.current_fid {
-            self.buffer.clear();
-            self.frame_errored = false;
-            self.frame_over = false;
-            self.current_fid = hdr.fid();
-        }
-        let eof = eof_meaningful && hdr.is_eof();
-        if self.frame_over {
-            self.bytes_dropped_overflow += payload.len() as u64;
-            self.frame_over = !eof;
-            return ReassemblerOutcome::Appended;
-        }
-        if hdr.is_error() {
-            self.frame_errored = true;
-        }
-        let limit = self.config.frame_limit();
-        let take = payload.len().min(limit.saturating_sub(self.buffer.len()));
-        if take < payload.len() {
-            self.bytes_dropped_overflow += (payload.len() - take) as u64;
-            // A segment of a stream may end anywhere; a picture that has
-            // more than it can have is a broken one.
-            self.frame_errored |= !self.config.stream_based;
-        }
-        if !append_within(&mut self.buffer, &payload[..take], limit) {
-            self.buffer = Vec::new();
-            self.frame_errored = true;
-        }
-
-        let full = self.buffer.len() >= limit;
-        if eof || full {
-            self.frame_over = !eof && !self.config.stream_based;
-            if self.frame_errored {
-                self.buffer.clear();
-                self.frame_errored = false;
-                self.frames_dropped += 1;
-                return ReassemblerOutcome::Errored;
-            }
-            // An EOF with nothing before it ends no frame
-            // (`uvc_video_decode_end`).
-            if !self.buffer.is_empty() {
-                self.frames_completed += 1;
-                return ReassemblerOutcome::FrameComplete;
-            }
-        }
-        ReassemblerOutcome::Appended
-    }
-
-    /// Take ownership of the just-completed frame buffer, leaving
-    /// the reassembler ready for the next one.
-    pub fn take_frame(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
-        core::mem::swap(&mut out, &mut self.buffer);
-        out
-    }
-}
-
-impl Default for UvcFrameReassembler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// What [`UvcFrameReassembler::push`] did with a packet.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ReassemblerOutcome {
-    /// Packet bytes appended to the in-flight buffer, or left out as the
-    /// rest of a frame that is over; no frame completed.
-    Appended,
-    /// EOF saw a clean frame — buffer has a full frame ready.
-    FrameComplete,
-    /// EOF saw an error somewhere — buffer was dropped.
-    Errored,
-    /// Packet header didn't parse — skipped (logged + dropped).
-    Skipped,
-}
+pub use narf_drivers_video::uvc::payload::ReassemblyConfig;
 
 pub static UVC_MATCH: [crate::class_registry::UsbClassMatch; 1] =
     [crate::class_registry::UsbClassMatch::class_only(

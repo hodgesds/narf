@@ -3860,19 +3860,49 @@ kernel_abi! {
         narf_bus::module_usb::video_done(crate::symbols::current_execution_id().0, dev, node, seq, status)
     }
 
-    /// Deliver one whole reassembled frame of `len` bytes (at most 32 MiB)
-    /// to readers of video node `node`; it is copied before this returns.
-    /// `-ENOMEM` when there is no memory for the copy: the frame is lost and the
-    /// stream may go on.
+    /// Deliver one reassembled frame of `len` bytes to readers of video node
+    /// `node`; it is copied before this returns. `info` names three `u64`s: how
+    /// many frames the camera began before this one, when it was captured
+    /// (`narf_monotonic_ns`), and flags. Bit 0 says that the frame is damaged;
+    /// bit 1 that the stream has ended for good, for which there is no data.
+    /// `-EINVAL` for other flags.
     ///
     /// # Safety
-    /// `data` names `len` readable bytes.
+    /// `info` names three readable, aligned `u64`s, and `data` `len` readable
+    /// bytes (it may be null when `len` is 0).
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
-    fn narf_usb_video_frame(dev: u64, node: u32, data: *const u8, len: usize) -> i32 {
-        if data.is_null() || len == 0 || len > narf_bus::module_usb::MAX_VIDEO_FRAME { return -22; }
-        // SAFETY: non-null, bounded readable module storage; copied here.
-        let data = unsafe { core::slice::from_raw_parts(data, len) };
-        narf_bus::module_usb::video_frame(crate::symbols::current_execution_id().0, dev, node, data)
+    fn narf_usb_video_frame(
+        dev: u64, node: u32, info: *const u64, data: *const u8, len: usize,
+    ) -> i32 {
+        if info.is_null() || (data.is_null() && len != 0) { return -22; }
+        if len > narf_bus::module_usb::MAX_VIDEO_FRAME { return -22; }
+        // SAFETY: non-null; the module promises three aligned `u64`s.
+        let &[sequence, timestamp, flags] = unsafe { &*info.cast::<[u64; 3]>() };
+        if flags & !3 != 0 { return -22; }
+        let info = narf_bus::module_usb::VideoFrameInfo {
+            sequence: sequence as u32,
+            timestamp,
+            damaged: flags & 1 != 0,
+            ended: flags & 2 != 0,
+        };
+        let data = if len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: non-null, bounded readable module storage; copied here.
+            unsafe { core::slice::from_raw_parts(data, len) }
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_usb::video_frame(owner, dev, node, info, data)
+    }
+
+    /// The number of the USB frame, of a millisecond, that the controller of
+    /// `dev` is in: 0..=2047. `-EOPNOTSUPP` if the controller does not tell.
+    ///
+    /// # Safety
+    /// `dev` is this module's own token.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_frame_number(dev: u64) -> i32 {
+        narf_bus::module_usb::frame_number(crate::symbols::current_execution_id().0, dev)
     }
 
     /// Read the class request waiting on video node `node` into `out` as six
@@ -7234,6 +7264,8 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
     let setup = [0x80u8, 0x06, 0, 1, 0, 0, 18, 0];
     let eps = [0x81u8];
     let mut port_out = 0u32;
+    // What goes with a frame, with the end of a stream, and with neither.
+    let (frame, ended, odd) = ([1u64, 0, 0], [1u64, 0, 2], [1u64, 0, 4]);
     // SAFETY: every pointer below is either null (to prove rejection) or
     // names live, correctly sized local storage; callbacks are 0.
     let rejected = unsafe {
@@ -7257,8 +7289,11 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_video_register(UNKNOWN, 1, 0, 0, &mut port_out) == -22
             && narf_usb_video_register(UNKNOWN, 1, 1, 0, core::ptr::null_mut()) == -22
             && narf_usb_video_request(UNKNOWN, 0, core::ptr::null_mut()) == -22
-            && narf_usb_video_frame(UNKNOWN, 0, core::ptr::null(), 4) == -22
-            && narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), 0) == -22
+            && narf_usb_video_frame(UNKNOWN, 0, core::ptr::null(), buf.as_ptr(), 4) == -22
+            && narf_usb_video_frame(UNKNOWN, 0, frame.as_ptr(), core::ptr::null(), 4) == -22
+            && narf_usb_video_frame(UNKNOWN, 0, frame.as_ptr(), buf.as_ptr(), 0) == -22
+            && narf_usb_video_frame(UNKNOWN, 0, ended.as_ptr(), buf.as_ptr(), 4) == -22
+            && narf_usb_video_frame(UNKNOWN, 0, odd.as_ptr(), buf.as_ptr(), 4) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, core::ptr::null_mut(), 2) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 0) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 49) == -22
@@ -7299,7 +7334,8 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             narf_usb_video_register(UNKNOWN, 1, event as usize, 0, &mut port),
             narf_usb_video_request(UNKNOWN, 0, request.as_mut_ptr()),
             narf_usb_video_done(UNKNOWN, 0, 1, 0),
-            narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), buf.len()),
+            narf_usb_video_frame(UNKNOWN, 0, frame.as_ptr(), buf.as_ptr(), buf.len()),
+            narf_usb_frame_number(UNKNOWN),
             narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 2),
             narf_usb_video_ctrl_request(UNKNOWN, 0, ctrl_request.as_mut_ptr()),
             narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, buf.as_ptr(), 2),

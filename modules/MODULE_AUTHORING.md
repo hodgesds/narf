@@ -376,9 +376,10 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_serial_rx` | `(u64, u32, *const u8, usize) -> i32` | deliver received bytes to readers; returns bytes accepted |
 | `narf_usb_set_interface` | `(u64, u8, u8, usize, u64, *mut u64) -> i32` | select an alternate setting: reconfigure its endpoints (isochronous IN included) and send `SET_INTERFACE`; `-16` while a transfer is pending on the old endpoints; returns a request id |
 | `narf_usb_video_register` | `(u64, u8, usize, u64, *mut u32) -> i32` | publish `/dev/video<N>` for a VideoStreaming interface; formats and controls come from its descriptors; the event callback runs on each STREAMON / STREAMOFF and each relayed control request |
-| `narf_usb_video_request` | `(u64, u32, *mut u32) -> i32` | the waiting request as four `u32`s `[seq, op (1 start, 2 stop), payload bytes, frame bytes]`, once the camera is committed to the stream; `-11` when none waits |
+| `narf_usb_video_request` | `(u64, u32, *mut u32) -> i32` | the waiting request as four `u32`s `[seq, op (1 start, 2 stop, 3 start a stream whose frames all have that many bytes), payload bytes, frame bytes]`, once the camera is committed to the stream; `-11` when none waits |
 | `narf_usb_video_done` | `(u64, u32, u32, i32) -> i32` | answer request `seq` with 0 or a negative errno (which fails the ioctl) |
-| `narf_usb_video_frame` | `(u64, u32, *const u8, usize) -> i32` | deliver one whole frame (at most 32 MiB) to the node's readers |
+| `narf_usb_video_frame` | `(u64, u32, *const u64, *const u8, usize) -> i32` | deliver one frame to the node's readers, with three `u64`s `[frames begun before it, capture time in ns, flags (1 damaged, 2 the stream has ended: no data)]` |
+| `narf_usb_frame_number` | `(u64) -> i32` | the number of the USB frame that the controller is in (0..=2047); `-95` if it does not tell |
 | `narf_usb_video_ctrl_request` | `(u64, u32, *mut u32) -> i32` | the waiting control request as six `u32`s `[seq, bRequest, selector, unit, length, first 4 bytes of SET_CUR]`, for the camera's VideoControl interface, or its VideoStreaming interface if the unit is 0; `-11` when none waits |
 | `narf_usb_video_ctrl_data` | `(u64, u32, u32, *mut u8, usize) -> i32` | all the bytes that SET_CUR request `seq` sends (at most 48) |
 | `narf_usb_video_ctrl_done` | `(u64, u32, u32, i32, *const u8, usize) -> i32` | answer control request `seq` with 0 and the bytes a GET read (at most 48), or a negative errno |

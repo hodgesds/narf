@@ -25,8 +25,9 @@
 //!    alternate. Only then is the request answered, so a stream that cannot
 //!    start fails the ioctl.
 //! 4. **streaming** keeps [`TD_DEPTH`] transfers posted on the streaming
-//!    endpoint and feeds every completed payload, in submission order, to
-//!    the shared [`FrameReassembler`]; each whole frame goes to the node.
+//!    endpoint and feeds what completes, in submission order, to the shared
+//!    [`Decoder`]; each frame goes to the node with its number, its time and
+//!    whether it is damaged.
 //! 5. **STREAMOFF** cancels the posted transfers, drains them and selects
 //!    alternate setting 0 before it answers.
 //! 6. **requests to the camera**: the kernel builds the node's V4L2 control
@@ -53,8 +54,10 @@ use alloc::vec::Vec;
 use narf_module_rt::printkln;
 use narf_module_rt::sync::SpinLock;
 
+use crate::clock::Host;
+use crate::decode::{Decoder, DecoderConfig, Frame};
 use crate::negotiate::{self, StreamingAlt};
-use crate::payload::{FrameReassembler, PushResult, ReassemblyConfig};
+use crate::payload::ReassemblyConfig;
 use crate::probe::probe_uvc;
 use crate::streaming::parse_streaming_descriptors;
 
@@ -75,6 +78,12 @@ const RT_CLASS_INTERFACE_IN: u8 = 0xA1;
 /// `narf_usb_video_request` operations.
 const VIDEO_OP_START: u32 = 1;
 const VIDEO_OP_STOP: u32 = 2;
+/// Every frame of the stream has as many bytes as the request says.
+const VIDEO_OP_START_FIXED: u32 = 3;
+
+/// `narf_usb_video_frame` flags.
+const FRAME_DAMAGED: u64 = 1;
+const STREAM_ENDED: u64 = 2;
 
 /// Largest control payload the relay carries: PROBE and COMMIT of UVC 1.5.
 const CTRL_MAX: usize = 48;
@@ -86,8 +95,9 @@ const CONFIG_BUF: usize = 4096;
 const MAX_TRANSFER: usize = 4096;
 /// Streaming transfers kept posted: the xHCI isochronous pipeline depth.
 const TD_DEPTH: usize = 4;
-/// Consecutive failed streaming transfers before the stream is torn down.
-const MAX_STREAM_ERRORS: u32 = 32;
+/// Consecutive failed transfers after which a bulk stream has ended. Packets
+/// that an isochronous endpoint loses never end it.
+const MAX_STREAM_ERRORS: u32 = 8;
 
 const EAGAIN: i32 = -11;
 const EIO: i32 = -5;
@@ -148,7 +158,14 @@ unsafe extern "C" {
     ) -> i32;
     fn narf_usb_video_request(dev: u64, node: u32, out: *mut u32) -> i32;
     fn narf_usb_video_done(dev: u64, node: u32, seq: u32, status: i32) -> i32;
-    fn narf_usb_video_frame(dev: u64, node: u32, data: *const u8, len: usize) -> i32;
+    fn narf_usb_video_frame(
+        dev: u64,
+        node: u32,
+        info: *const u64,
+        data: *const u8,
+        len: usize,
+    ) -> i32;
+    fn narf_usb_frame_number(dev: u64) -> i32;
     fn narf_usb_video_ctrl_request(dev: u64, node: u32, out: *mut u32) -> i32;
     fn narf_usb_video_ctrl_data(dev: u64, node: u32, seq: u32, out: *mut u8, len: usize) -> i32;
     fn narf_usb_video_ctrl_done(
@@ -260,6 +277,20 @@ fn collect(token: u64, urb: u64, buf: &mut [u8]) -> Option<Result<usize, i32>> {
     }
 }
 
+/// The host that the packets of the camera with this token arrive at.
+struct Arrival(u64);
+
+impl Host for Arrival {
+    fn now(&self) -> u64 {
+        narf_module_rt::time::now_ns()
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        // SAFETY: the token is this module's own.
+        u16::try_from(unsafe { narf_usb_frame_number(self.0) }).ok()
+    }
+}
+
 // ── Device state ────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,12 +331,14 @@ struct State {
     /// starts.
     max_payload: u32,
     max_frame: u32,
+    /// Every frame has `max_frame` bytes.
+    fixed: bool,
     alt: Option<StreamingAlt>,
     td_len: usize,
     /// Streaming transfers, oldest first: payloads are fed in submission
     /// order.
     tds: VecDeque<u64>,
-    reassembler: FrameReassembler,
+    decoder: Decoder,
     stream_errors: u32,
     /// The relayed control request in flight (0 when none), its sequence
     /// number, and its IN length (0 for SET_CUR).
@@ -542,9 +575,10 @@ impl Device {
         };
         state.seq = seq;
         match op {
-            VIDEO_OP_START => {
+            VIDEO_OP_START | VIDEO_OP_START_FIXED => {
                 state.max_payload = max_payload;
                 state.max_frame = max_frame;
+                state.fixed = op == VIDEO_OP_START_FIXED;
                 self.start(state);
             }
             // Already stopped.
@@ -592,15 +626,17 @@ impl Device {
                     return;
                 };
                 // An isochronous request carries one service interval
-                // (one payload); a bulk request one payload transfer.
-                let wanted = if alt.isoch {
-                    alt.payload
+                // (one payload); a payload may take several bulk ones.
+                state.td_len = if alt.isoch {
+                    (alt.payload as usize).clamp(1, MAX_TRANSFER)
                 } else {
-                    state.max_payload
+                    negotiate::bulk_transfer_len(state.max_payload, alt.payload, MAX_TRANSFER)
                 };
-                state.td_len = (wanted as usize).clamp(1, MAX_TRANSFER);
-                let config = ReassemblyConfig::bounded(state.max_frame);
-                state.reassembler = FrameReassembler::with_config(config);
+                state.decoder = Decoder::new(DecoderConfig {
+                    bounds: ReassemblyConfig::bounded(state.max_frame),
+                    frame_bytes: state.fixed.then_some(state.max_frame),
+                    max_payload: state.max_payload,
+                });
                 state.stream_errors = 0;
                 if let Err(error) = self.refill(state) {
                     printkln!("uvcvideo.ko: streaming transfer refused ({error})");
@@ -629,31 +665,40 @@ impl Device {
     /// and take up STREAMOFF.
     fn stream(&self, state: &mut State) {
         let mut packet = vec![0u8; state.td_len];
+        let isoch = state.alt.is_some_and(|alt| alt.isoch);
+        let host = Arrival(self.token);
+        let node = state.node;
         while let Some(&urb) = state.tds.front() {
             let Some(result) = collect(self.token, urb, &mut packet) else {
                 break;
             };
             state.tds.pop_front();
+            let mut done = |frame| self.deliver(node, &frame);
             match result {
-                Ok(n) if n != 0 => {
+                // Nothing in a service interval is that the camera had nothing
+                // to send, and nothing in a bulk transfer may end a payload.
+                Ok(n) => {
                     state.stream_errors = 0;
-                    let payload = packet.get(..n).unwrap_or(&[]);
-                    if state.reassembler.push(payload) == PushResult::FrameComplete {
-                        let frame = state.reassembler.take_frame();
-                        self.deliver(state, &frame);
+                    let data = packet.get(..n).unwrap_or(&[]);
+                    if isoch {
+                        state.decoder.packet(data, &host, &mut done);
+                    } else {
+                        state.decoder.transfer(data, state.td_len, &host, &mut done);
                     }
                 }
-                // An empty service interval: the camera had nothing to send.
-                Ok(_) => {}
                 Err(ENODEV) => {
                     state.phase = Phase::Failed;
                     return;
                 }
-                Err(_) => state.stream_errors += 1,
+                Err(_) => {
+                    state.decoder.lost();
+                    state.stream_errors = state.stream_errors.saturating_add(1);
+                }
             }
         }
-        if state.stream_errors >= MAX_STREAM_ERRORS {
+        if !isoch && state.stream_errors >= MAX_STREAM_ERRORS {
             printkln!("uvcvideo.ko: streaming endpoint keeps failing; stopping");
+            self.hand_over(node, [0, 0, STREAM_ENDED], &[]);
             self.teardown(state, 0);
             return;
         }
@@ -679,15 +724,21 @@ impl Device {
         }
     }
 
-    fn deliver(&self, state: &State, frame: &[u8]) {
-        let Some(node) = state.node else {
+    fn deliver(&self, node: Option<u32>, frame: &Frame) {
+        let flags = if frame.damaged { FRAME_DAMAGED } else { 0 };
+        let info = [u64::from(frame.sequence), frame.timestamp, flags];
+        self.hand_over(node, info, &frame.data);
+    }
+
+    fn hand_over(&self, node: Option<u32>, info: [u64; 3], data: &[u8]) {
+        let Some(node) = node else {
             return;
         };
-        if frame.is_empty() {
-            return;
-        }
-        // SAFETY: `frame` is a live, readable slice; the kernel copies it.
-        let _ = unsafe { narf_usb_video_frame(self.token, node, frame.as_ptr(), frame.len()) };
+        // SAFETY: `info` and `data` are live and readable; the kernel copies
+        // them.
+        let _ = unsafe {
+            narf_usb_video_frame(self.token, node, info.as_ptr(), data.as_ptr(), data.len())
+        };
     }
 
     /// Cancel the streaming transfers, park the interface on alternate 0
@@ -747,7 +798,7 @@ impl Device {
     fn parked(&self, state: &mut State) {
         state.setup_urb = 0;
         state.alt = None;
-        state.reassembler = FrameReassembler::new();
+        state.decoder = Decoder::new(DecoderConfig::default());
         state.phase = Phase::Idle;
         let status = state.answer.take().unwrap_or(0);
         self.answer(state, state.seq, status);
@@ -844,10 +895,11 @@ fn probe(token: u64) -> Result<(), i32> {
             answer: None,
             max_payload: 0,
             max_frame: 0,
+            fixed: false,
             alt: None,
             td_len: 0,
             tds: VecDeque::new(),
-            reassembler: FrameReassembler::new(),
+            decoder: Decoder::new(DecoderConfig::default()),
             stream_errors: 0,
             ctrl_urb: 0,
             ctrl_seq: 0,

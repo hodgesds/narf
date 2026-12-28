@@ -3716,89 +3716,6 @@ fn smoke_usb_uvc_frame_based_header_decode() -> TestResult {
 }
 kernel_test_in!("drivers/usb/uvc", smoke_usb_uvc_frame_based_header_decode);
 
-fn smoke_usb_uvc_frame_based_h264_reassembly() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::new();
-    // Frame 1 (IDR, FID=0): two packets, 12-byte PTS+SCR headers,
-    // Annex-B-style NAL payload. FID=0 matches the reassembler's
-    // initial state, so no flip occurs.
-    let p1 = uvc_frame_based_packet(
-        bfh::EOH | bfh::PTS | bfh::SCR,
-        &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21],
-    );
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("first frame-based packet must Append");
-    }
-    let p2 = uvc_frame_based_packet(
-        bfh::EOH | bfh::PTS | bfh::SCR | bfh::EOF,
-        &[0xAA, 0xBB, 0xCC],
-    );
-    if r.push(&p2) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("EOF packet must complete the frame");
-    }
-    let frame1 = r.take_frame();
-    if frame1 != alloc::vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xAA, 0xBB, 0xCC,] {
-        return TestResult::Fail("frame 1 must reassemble byte-for-byte");
-    }
-    // Frame 2 (non-IDR, FID=1, intra-coded + payload-specific D4
-    // set): the D4 bit must not disturb framing, and the FID flip
-    // must start a new frame.
-    let p3 = uvc_frame_based_packet(
-        bfh::EOH | bfh::FID | bfh::PTS | bfh::SCR | bfh::PAYLOAD_SPECIFIC | bfh::STI,
-        &[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A],
-    );
-    if r.push(&p3) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("FID-flipped packet must start the next frame");
-    }
-    let p4 = uvc_frame_based_packet(
-        bfh::EOH | bfh::FID | bfh::PTS | bfh::SCR | bfh::EOF,
-        &[0xDE, 0xAD],
-    );
-    if r.push(&p4) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("EOF packet must complete frame 2");
-    }
-    let frame2 = r.take_frame();
-    if frame2 != alloc::vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0xDE, 0xAD] {
-        return TestResult::Fail("frame 2 must reassemble byte-for-byte");
-    }
-    // Truncated / malformed packets are skipped, never appended.
-    if r.push(&[12, bfh::EOH | bfh::PTS, 0x00, 0x00]) != ReassemblerOutcome::Skipped {
-        return TestResult::Fail("truncated header must Skip");
-    }
-    if r.push(&[2, bfh::EOH | bfh::PTS, 0xAA]) != ReassemblerOutcome::Skipped {
-        return TestResult::Fail("PTS flag without timestamp room must Skip");
-    }
-    if r.push(&[]) != ReassemblerOutcome::Skipped {
-        return TestResult::Fail("empty packet must Skip");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/usb/uvc", smoke_usb_uvc_frame_based_h264_reassembly);
-
-fn smoke_usb_uvc_frame_based_fid_flip_drops_partial() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::new();
-    // Partial frame, FID=0, never sees EOF.
-    let p1 = [2, bfh::EOH, 0x11, 0x22];
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("partial packet must Append");
-    }
-    // FID flip with EOF: the partial frame is dropped, and only the
-    // new packet's payload completes.
-    let p2 = [2, bfh::EOH | bfh::FID | bfh::EOF, 0x33];
-    if r.push(&p2) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("flipped EOF packet must complete");
-    }
-    if r.take_frame() != alloc::vec![0x33] {
-        return TestResult::Fail("FID flip must drop the partial frame's bytes");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_frame_based_fid_flip_drops_partial
-);
-
 // `bmFramingInfo` validation (#2503, UVC 1.5 §4.3.1.1 Table 4-47):
 // D1 (EOF may be present) without D0 (FID required) is a device
 // error, and D7..2 are reserved (0).
@@ -4007,209 +3924,10 @@ kernel_test_in!(
     smoke_usb_uvc_framing_ignored_for_frame_based
 );
 
-fn smoke_usb_uvc_reassembler_completes_two_packet_frame() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::new();
-    // Packet 1: header (length=2, BFH=EOH|FID), payload = [0xAA, 0xBB].
-    let p1 = [2, bfh::EOH | bfh::FID, 0xAA, 0xBB];
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("first packet must Append");
-    }
-    // Packet 2: header (length=2, BFH=EOH|FID|EOF), payload = [0xCC, 0xDD].
-    let p2 = [2, bfh::EOH | bfh::FID | bfh::EOF, 0xCC, 0xDD];
-    if r.push(&p2) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("second packet (EOF) must complete frame");
-    }
-    let frame = r.take_frame();
-    if frame != alloc::vec![0xAA, 0xBB, 0xCC, 0xDD] {
-        return TestResult::Fail("reassembled frame bytes wrong");
-    }
-    if r.frames_completed != 1 {
-        return TestResult::Fail("frames_completed must be 1");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_reassembler_completes_two_packet_frame
-);
-
-fn smoke_usb_uvc_reassembler_drops_errored_frame() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::new();
-    let p1 = [2, bfh::EOH | bfh::FID, 0xAA];
-    r.push(&p1);
-    // ERR set on EOF packet → reassembler must yield Errored + empty buf.
-    let p2 = [2, bfh::EOH | bfh::FID | bfh::EOF | bfh::ERR, 0xBB];
-    if r.push(&p2) != ReassemblerOutcome::Errored {
-        return TestResult::Fail("ERR on EOF must yield Errored");
-    }
-    if !r.buffer.is_empty() {
-        return TestResult::Fail("errored frame must clear buffer");
-    }
-    if r.frames_completed != 0 {
-        return TestResult::Fail("errored frame must NOT increment counter");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_reassembler_drops_errored_frame
-);
-
 // ── drivers/usb/uvc: stream-based reassembly (#1334) ───────────────
 // Mirror of the drivers/video smokes 9c–9e, through the USB
 // reassembler: length completion on buffer fullness, the accumulation
 // cap, and bmFramingInfo gating.
-
-fn smoke_usb_uvc_stream_based_completes_on_length_no_eof() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, ReassemblyConfig, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(16, 0));
-    // Four 4-byte payloads, constant FID=0, no EOF anywhere.
-    let p1 = [2, bfh::EOH, 0xA0, 0xA1, 0xA2, 0xA3];
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("first stream packet must Append");
-    }
-    let p2 = [2, bfh::EOH, 0xA4, 0xA5, 0xA6, 0xA7];
-    if r.push(&p2) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("second stream packet must Append");
-    }
-    if r.frames_completed != 0 {
-        return TestResult::Fail("no frame may complete before the bound");
-    }
-    // FID flip mid-segment must be ignored when D0 is clear.
-    let p3 = [2, bfh::EOH | bfh::FID, 0xA8, 0xA9, 0xAA, 0xAB];
-    if r.push(&p3) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("FID flip must be ignored (D0 clear), not reset");
-    }
-    if r.buffer.len() != 12 || r.buffer[0] != 0xA0 {
-        return TestResult::Fail("FID flip must not drop accumulated bytes");
-    }
-    let p4 = [2, bfh::EOH, 0xAC, 0xAD, 0xAE, 0xAF];
-    if r.push(&p4) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("16th byte must complete the frame on length");
-    }
-    if r.take_frame()
-        != alloc::vec![
-            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD,
-            0xAE, 0xAF,
-        ]
-    {
-        return TestResult::Fail("length-completed frame bytes wrong");
-    }
-    if r.frames_completed != 1 {
-        return TestResult::Fail("frames_completed should be 1");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_stream_based_completes_on_length_no_eof
-);
-
-fn smoke_usb_uvc_stream_based_buffer_cap() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, ReassemblyConfig, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(8, 0));
-    let p1 = [2, bfh::EOH, 1, 2, 3, 4, 5, 6];
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("first packet must Append");
-    }
-    if r.buffer.len() != 6 || r.bytes_dropped_overflow != 0 {
-        return TestResult::Fail("no bytes may drop below the bound");
-    }
-    // 6 more bytes would take the buffer to 12; only 2 fit.
-    let p2 = [2, bfh::EOH, 7, 8, 9, 10, 11, 12];
-    if r.push(&p2) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("push past the bound must complete the frame");
-    }
-    if r.buffer.len() != 8 {
-        return TestResult::Fail("buffer must never exceed the bound");
-    }
-    if r.take_frame() != alloc::vec![1, 2, 3, 4, 5, 6, 7, 8] {
-        return TestResult::Fail("capped frame must hold exactly the bound bytes");
-    }
-    if r.bytes_dropped_overflow != 4 {
-        return TestResult::Fail("4 excess bytes must be counted as dropped");
-    }
-    let p3 = [2, bfh::EOH, 0xAA, 0xBB];
-    if r.push(&p3) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("packet after a capped frame must Append");
-    }
-    if r.buffer != alloc::vec![0xAA, 0xBB] {
-        return TestResult::Fail("new frame must start clean after the cap");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/usb/uvc", smoke_usb_uvc_stream_based_buffer_cap);
-
-fn smoke_usb_uvc_stream_based_framing_bits() -> TestResult {
-    use crate::uvc::{
-        bfh, ReassemblerOutcome, ReassemblyConfig, UvcFrameReassembler, FRAMING_EOF, FRAMING_FID,
-    };
-    // D0|D1: FID flip drops the partial, EOF completes early.
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(
-        64,
-        FRAMING_FID | FRAMING_EOF,
-    ));
-    if r.push(&[2, bfh::EOH, 0x11, 0x22]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0|D1: first packet must Append");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID, 0x33]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0|D1: FID flip must drop the partial frame");
-    }
-    if r.buffer != alloc::vec![0x33] {
-        return TestResult::Fail("D0|D1: flip must drop the partial frame's bytes");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID | bfh::EOF, 0x44]) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("D0|D1: EOF must complete before the bound");
-    }
-    if r.take_frame() != alloc::vec![0x33, 0x44] {
-        return TestResult::Fail("D0|D1: EOF-completed frame bytes wrong");
-    }
-    // D1 alone (D0 clear): FID ignored, EOF honoured.
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(64, FRAMING_EOF));
-    if r.push(&[2, bfh::EOH, 0x11]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D1-only: first packet must Append");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID, 0x22]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D1-only: FID flip must be ignored, not reset");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID | bfh::EOF, 0x33]) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("D1-only: EOF must complete");
-    }
-    if r.take_frame() != alloc::vec![0x11, 0x22, 0x33] {
-        return TestResult::Fail("D1-only: frame must hold all three payloads");
-    }
-    // D0 alone: EOF ignored, FID flip resets, length is the fallback.
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(64, FRAMING_FID));
-    if r.push(&[2, bfh::EOH, 0x11, 0x22]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0-only: first packet must Append");
-    }
-    if r.push(&[2, bfh::EOH | bfh::EOF, 0x33, 0x44]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0-only: EOF must be ignored, not complete");
-    }
-    if r.buffer.len() != 4 {
-        return TestResult::Fail("D0-only: ignored EOF must still accumulate");
-    }
-    let mut p3 = alloc::vec![2u8, bfh::EOH | bfh::FID];
-    p3.extend([0x55u8; 60]);
-    if r.push(&p3) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0-only: FID flip must drop the partial frame");
-    }
-    if r.buffer.len() != 60 {
-        return TestResult::Fail("D0-only: flipped frame must hold 60 bytes");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID, 0x66, 0x77, 0x88, 0x99])
-        != ReassemblerOutcome::FrameComplete
-    {
-        return TestResult::Fail("D0-only: 64th byte must complete on length");
-    }
-    if r.frames_completed != 1 {
-        return TestResult::Fail("D0-only: frames_completed should be 1");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/usb/uvc", smoke_usb_uvc_stream_based_framing_bits);
 
 // The pump's config derivation: the negotiated control + the retained
 // format table select stream-based mode only for the negotiated
@@ -4280,72 +3998,6 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
 kernel_test_in!(
     "drivers/usb/uvc",
     smoke_usb_uvc_reassembly_config_from_negotiated
-);
-
-/// A frame that has more than its limit is dropped, and what is left of it is
-/// not another frame. Neither is an EOF on its own.
-fn smoke_usb_uvc_reassembler_drops_overlong_frame() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, ReassemblyConfig, UvcFrameReassembler};
-    // (packet, what became of it) on frames of 4 bytes.
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::bounded(4));
-    let packets: [(&[u8], ReassemblerOutcome); 13] = [
-        (&[2, bfh::EOH, 1, 2], ReassemblerOutcome::Appended),
-        // Complete at the last byte, and the EOF that comes on its own ends
-        // nothing.
-        (&[2, bfh::EOH, 3, 4], ReassemblerOutcome::FrameComplete),
-        (&[2, bfh::EOH | bfh::EOF], ReassemblerOutcome::Appended),
-        // One byte too many: dropped, with all that is left of it.
-        (
-            &[2, bfh::EOH | bfh::FID, 1, 2, 3],
-            ReassemblerOutcome::Appended,
-        ),
-        (&[2, bfh::EOH | bfh::FID, 4, 5], ReassemblerOutcome::Errored),
-        (&[2, bfh::EOH | bfh::FID, 6], ReassemblerOutcome::Appended),
-        (
-            &[2, bfh::EOH | bfh::FID | bfh::EOF, 7],
-            ReassemblerOutcome::Appended,
-        ),
-        // The next one, by its FID or after that EOF.
-        (
-            &[2, bfh::EOH | bfh::FID | bfh::EOF, 1, 2, 3],
-            ReassemblerOutcome::FrameComplete,
-        ),
-        (&[2, bfh::EOH, 1, 2, 3, 4, 5], ReassemblerOutcome::Errored),
-        (
-            &[2, bfh::EOH | bfh::FID, 1, 2, 3, 4],
-            ReassemblerOutcome::FrameComplete,
-        ),
-        // Longer than its limit, and that seen only in the next packet.
-        (&[2, bfh::EOH | bfh::FID, 5], ReassemblerOutcome::Appended),
-        (
-            &[2, bfh::EOH | bfh::FID | bfh::EOF],
-            ReassemblerOutcome::Appended,
-        ),
-        (&[2, bfh::EOH | bfh::EOF], ReassemblerOutcome::Appended),
-    ];
-    for (packet, outcome) in packets {
-        if r.push(packet) != outcome {
-            return TestResult::Fail("wrong outcome for a packet");
-        }
-        if outcome == ReassemblerOutcome::FrameComplete && !matches!(r.take_frame().len(), 3 | 4) {
-            return TestResult::Fail("wrong length of a frame");
-        }
-        if outcome != ReassemblerOutcome::Appended && !r.buffer.is_empty() {
-            return TestResult::Fail("bytes left of a frame that is over");
-        }
-    }
-    if (r.frames_completed, r.frames_dropped) != (3, 2) {
-        return TestResult::Fail("wrong number of frames");
-    }
-    // 5; 6 and 7; 5; 5.
-    if r.bytes_dropped_overflow != 5 {
-        return TestResult::Fail("wrong number of bytes left out");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_reassembler_drops_overlong_frame
 );
 
 /// An uncompressed frame is as long as the picture that was negotiated,
@@ -10804,6 +10456,10 @@ impl crate::uvc::UvcTransport for FixtureTransport {
         let mut state = self.state.lock();
         state.log.push(FixtureXfer::IsochIn);
         let packet = state.packets.pop_front().unwrap_or_default();
+        if packet.is_empty() {
+            // The controller lost it.
+            return Err(crate::xhci::XhciError::CmdFailed(4));
+        }
         let n = packet.len().min(out.len());
         out[..n].copy_from_slice(&packet[..n]);
         Ok(n)
@@ -15493,3 +15149,92 @@ fn smoke_usb_idle_suspend_spares_hid_ports() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/hub", smoke_usb_idle_suspend_spares_hid_ports);
+
+/// Frames reach the application under the numbers that the camera's count
+/// gives them, whether a buffer waited for them or not. One that lacks a packet
+/// has `V4L2_BUF_FLAG_ERROR`, and lost packets do not end the stream.
+fn smoke_uvc_frames_keep_their_numbers_e2e() -> TestResult {
+    const FLAG_ERROR: u32 = 0x40;
+    const PICTURE: usize = 640 * 480 * 2;
+    let (transport, idx, dev, ctx, events) = match uvc_fixture_bound(false, false) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if fixture_streamon(&dev, &events, &ctx) != Ok(0) {
+        return TestResult::Fail("STREAMON should succeed");
+    }
+    let generation = crate::uvc::UVC_DEVICES.lock()[idx].stream_generation;
+    let mut pump = Box::pin(crate::uvc::pump_video_frames_with(
+        idx,
+        &*transport,
+        generation,
+    ));
+    // The next frame, as (sequence, bytes, damaged).
+    let mut next = || {
+        for _ in 0..10_000 {
+            if fixture_poll(pump.as_mut()).is_ready() {
+                return None;
+            }
+            ctx.put_u32(4, 1);
+            ctx.put_u32(60, 1);
+            if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 17, 88)) == Ok(0) {
+                let damaged = ctx.get_u32(12) & FLAG_ERROR != 0;
+                return Some((ctx.get_u32(56), ctx.get_u32(8) as usize, damaged));
+            }
+        }
+        None
+    };
+    // The frame of the bind is not as long as its picture.
+    if next() != Some((0, 14, true)) {
+        return TestResult::Fail("a short uncompressed frame is delivered with the error flag");
+    }
+    // A whole picture, whose end is only that the next frame begins.
+    let mut left = PICTURE;
+    while left != 0 {
+        let len = left.min(1022);
+        transport.stage_packet(uvc_fixture_packet(0x80, &alloc::vec![7; len]));
+        left -= len;
+    }
+    transport.stage_packet(uvc_fixture_packet(0x81, b"a"));
+    if next() != Some((1, PICTURE, false)) {
+        return TestResult::Fail("the next frame ends one that has no mark at its end");
+    }
+    // Two frames that no buffer waits for, and then one that lost packets.
+    transport.stage_packet(uvc_fixture_packet(0x83, b"b"));
+    transport.stage_packet(uvc_fixture_packet(0x82, b"c"));
+    for _ in 0..100 {
+        if fixture_poll(pump.as_mut()).is_ready() {
+            return TestResult::Fail("the pump should go on");
+        }
+    }
+    if fixture_qbuf_index(&dev, &events, &ctx, 0).is_err() {
+        return TestResult::Fail("QBUF should succeed");
+    }
+    for _ in 0..12 {
+        transport.stage_packet(Vec::new());
+    }
+    transport.stage_packet(uvc_fixture_packet(0x83, b"last"));
+    let mut last = None;
+    let deadline = narf_time::Deadline::after_ns(5_000_000_000);
+    while last.is_none() && !deadline.expired() {
+        if fixture_poll(pump.as_mut()).is_ready() {
+            return TestResult::Fail("lost packets must not end the stream");
+        }
+        ctx.put_u32(4, 1);
+        ctx.put_u32(60, 1);
+        if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 17, 88)) == Ok(0) {
+            let damaged = ctx.get_u32(12) & FLAG_ERROR != 0;
+            last = Some((ctx.get_u32(56), ctx.get_u32(8), damaged));
+        }
+    }
+    drop(pump);
+    if fixture_streamoff(&dev, &events, &ctx) != Ok(0) {
+        return TestResult::Fail("STREAMOFF should succeed");
+    }
+    // Number 2 and 3 are those that were lost.
+    if last != Some((4, 4, true)) {
+        return TestResult::Fail("a gap in the numbers must tell of lost frames");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uvc", smoke_uvc_frames_keep_their_numbers_e2e);

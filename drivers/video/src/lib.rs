@@ -82,6 +82,7 @@ mod tests;
 /// reassembly), split out so the loadable `uvcvideo.ko` links the same code.
 pub use narf_drivers_video_uvcvideo as uvc;
 
+mod uvc_decode_tests;
 mod uvc_tests;
 
 // ── V4L2-compatible buffer-queue types ─────────────────────────────

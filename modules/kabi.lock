@@ -233,6 +233,7 @@ narf_usb_cancel 01eabf0e
 narf_usb_config_descriptor e73cb56a
 narf_usb_configure 7e819c29
 narf_usb_control 79d4a1c6
+narf_usb_frame_number 786fed5a
 narf_usb_netif_register_with_context bdd982ea
 narf_usb_netif_rx d9411d29
 narf_usb_netif_set_ipv4 04658b12
@@ -247,7 +248,7 @@ narf_usb_video_ctrl_data 563d8724
 narf_usb_video_ctrl_done f3c49ebb
 narf_usb_video_ctrl_request 0dad78ee
 narf_usb_video_done 03a4f481
-narf_usb_video_frame 8cadd2ba
+narf_usb_video_frame 039ed1d2
 narf_usb_video_register 302ff378
 narf_usb_video_request 70a63c54
 narf_usb_wait aaae5994

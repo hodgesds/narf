@@ -41,9 +41,10 @@
 //!   per node. The list is queried by a kernel task right after the node is
 //!   published, so it fills in shortly after the camera appears; until then
 //!   the node advertises no controls.
-//! * **Frames.** The module delivers whole reassembled frames with
-//!   `narf_usb_video_frame`; they are copied into the node exactly as the
-//!   built-in capture pump's `deliver_frame` does.
+//! * **Frames.** The module puts frames together with the decoder that the
+//!   built-in capture pump uses ([`narf_drivers_video::uvc::Decoder`]) and
+//!   delivers each with its number, its time and whether it is damaged
+//!   (`narf_usb_video_frame`), which goes into the node as the pump's does.
 //! * **Teardown.** Retiring the module's USB context (detach, declined
 //!   probe, unload) withdraws the node.
 //!
@@ -57,9 +58,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_bus::module_usb::{self, Completion};
+use narf_bus::module_usb::{self, Completion, VideoFrameInfo};
 use narf_drivers_video::devfs_bridge;
 use narf_drivers_video::uvc::commit::VsProbeCommit;
+use narf_drivers_video::uvc::decode::DecoderConfig;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
     ControlHookFuture, ControlOps, ProbeHookFuture, StreamHookFuture, StreamOps,
@@ -71,13 +73,15 @@ use crate::uvc_probe::StreamingInterface;
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EAGAIN: i32 = -11;
-const ENOMEM: i32 = -12;
 const ETIMEDOUT: i32 = -110;
 
 /// `narf_usb_video_request` op: start the stream the camera is committed to.
 pub const VIDEO_OP_START: u32 = 1;
 /// `narf_usb_video_request` op: stop streaming.
 pub const VIDEO_OP_STOP: u32 = 2;
+/// `narf_usb_video_request` op: [`VIDEO_OP_START`] for a stream whose frames
+/// all have as many bytes as the request says.
+pub const VIDEO_OP_START_FIXED: u32 = 3;
 
 /// How long STREAMON/STREAMOFF wait for the module's answer. `SET_INTERFACE`
 /// is a control transfer; five seconds is far past any device's answer and
@@ -357,21 +361,20 @@ pub(crate) fn done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> 
     .unwrap_or(0)
 }
 
-/// Deliver one whole frame to the node's readers. `-ENOMEM`, and the frame is
-/// lost, when there is no memory for the copy: it can be 32 MiB.
-pub(crate) fn frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
+/// Deliver one frame to the node's readers, or tell them that no more come.
+pub(crate) fn frame(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[u8]) -> i32 {
     if let Err(e) = owned(owner, token, node, |_| Ok(())) {
         return e;
     }
     let Some(dev) = devfs_bridge::get_device(node as usize) else {
         return ENODEV;
     };
-    let mut copy = Vec::new();
-    if copy.try_reserve_exact(data.len()).is_err() {
-        return ENOMEM;
+    let mut dev = dev.lock();
+    if !info.ended {
+        dev.deliver(data, info.sequence, info.timestamp, info.damaged);
+    } else if dev.streaming {
+        dev.set_queue_error();
     }
-    copy.extend_from_slice(data);
-    dev.lock().deliver_frame(copy);
     0
 }
 
@@ -643,9 +646,18 @@ fn start(node: usize, control: VsProbeCommit) -> StreamHookFuture {
         let streaming = streaming_of(node)?;
         let pipe = RelayPipe::new(node as u32);
         streaming.commit(&pipe, &control).await?;
-        let payload = control.max_payload_transfer_size;
-        let stream = [payload, control.max_video_frame_size];
-        ask(node, VIDEO_OP_START, stream).await
+        let config = DecoderConfig::for_stream(&streaming.formats, &control);
+        // A frame of any other length goes as far as the buffers.
+        let (op, frame) = match config.frame_bytes {
+            Some(bytes) => (VIDEO_OP_START_FIXED, bytes),
+            None => {
+                let device = devfs_bridge::get_device(node);
+                let longest = device.map_or(0, |device| device.lock().longest_buffer());
+                let bounds = config.within(longest).bounds;
+                (VIDEO_OP_START, bounds.max_frame_size)
+            }
+        };
+        ask(node, op, [config.max_payload, frame]).await
     })
 }
 

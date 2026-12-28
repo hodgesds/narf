@@ -2379,6 +2379,16 @@ impl Xhci {
         self.id
     }
 
+    /// The number of the current USB frame, which has 11 bits
+    /// (`xhci_get_frame`): MFINDEX counts microframes.
+    pub fn frame_number(&self) -> u16 {
+        // SAFETY: MFINDEX is the first runtime register (xHCI 1.2 §5.5.1), and
+        // `rts_off` is where these are in the mapped BAR. Reading it changes
+        // nothing.
+        let microframes = unsafe { self.mmio.read32(self.rts_off) };
+        ((microframes >> 3) & 0x7ff) as u16
+    }
+
     /// Install this controller's supervisor waker so the demux can poke
     /// it on a Port Status Change Event or Interrupt-IN Transfer Event.
     /// Replaces any previous waker.

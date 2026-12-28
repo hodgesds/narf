@@ -828,8 +828,9 @@ pub struct V4l2Buffer {
     pins: Vec<UserPagePin>,
     /// The dma-buf that a DMABUF buffer captures into.
     import: Option<Import>,
-    /// The last frame did not get into the buffer (`VB2_BUF_STATE_ERROR`).
-    failed: bool,
+    /// The last frame is damaged, or did not get into the buffer
+    /// (`VB2_BUF_STATE_ERROR`).
+    pub(crate) failed: bool,
 }
 
 /// `frames` as a list, if there is memory for it.

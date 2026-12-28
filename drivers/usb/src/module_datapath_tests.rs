@@ -445,15 +445,39 @@ fn smoke_module_datapath_video_node() -> TestResult {
             return TestResult::Fail("a request was pending before any STREAMON");
         }
         narf_drivers_video::v4l2_ioctl::__stream_for_test(&mut dev.lock());
-        if module_usb::video_frame(OWNER, token, node, b"FRAME") != 0
-            || module_usb::video_frame(OTHER, token, node, b"FRAME") != ENODEV
-            || module_usb::video_frame(OWNER, token, node, &[]) != EINVAL
+        let info = module_usb::VideoFrameInfo {
+            sequence: 7,
+            timestamp: 1234,
+            damaged: true,
+            ended: false,
+        };
+        if module_usb::video_frame(OWNER, token, node, info, b"FRAME") != 0
+            || module_usb::video_frame(OTHER, token, node, info, b"FRAME") != ENODEV
+            || module_usb::video_frame(OWNER, token, node, info, &[]) != EINVAL
         {
             return TestResult::Fail("frame delivery ownership or bounds not enforced");
+        }
+        let told = {
+            let g = dev.lock();
+            let buffer = g.buffers.first();
+            buffer.map(|b| (b.sequence, b.timestamp_ns, g.sequence))
+        };
+        if told != Some((7, 1234, 8)) {
+            return TestResult::Fail("a frame must keep the number and the time it has");
         }
         let taken = narf_drivers_video::v4l2_ioctl::__take_frame_for_test(&mut dev.lock());
         if taken != Some(b"FRAME".to_vec()) {
             return TestResult::Fail("delivered frame did not reach the node");
+        }
+        let ended = module_usb::VideoFrameInfo {
+            ended: true,
+            ..Default::default()
+        };
+        if module_usb::video_frame(OWNER, token, node, ended, b"FRAME") != EINVAL
+            || module_usb::video_frame(OWNER, token, node, ended, &[]) != 0
+            || !dev.lock().queue_error
+        {
+            return TestResult::Fail("the end of a stream must fail the queue");
         }
         // OWNER is no loaded module, so the call gate refuses to enter it and
         // the COMMIT never gets to the camera: STREAMON must fail, not succeed

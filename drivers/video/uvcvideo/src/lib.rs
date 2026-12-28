@@ -25,6 +25,9 @@
 //!   VC and VS interfaces and their class-specific descriptor blobs.
 //! - [`payload`] — UVC payload header decoder (BFH byte) and frame
 //!   reassembler (FID/EOF state machine).
+//! - [`decode`] — from the transfers of a stream to numbered frames, which both
+//!   drivers deliver.
+//! - [`clock`] — a frame's time by the camera's own clock.
 //! - [`xfer`] — Isochronous transfer depth scheduler + bulk fallback.
 //! - [`negotiate`] — format, frame and alternate-setting selection for
 //!   STREAMON, shared by both drivers.
@@ -56,8 +59,10 @@ extern crate alloc;
 
 use narf_driver_macros::narf_driver;
 
+pub mod clock;
 pub mod commit;
 pub mod control;
+pub mod decode;
 pub mod descriptor;
 pub mod format;
 pub mod negotiate;
@@ -121,6 +126,9 @@ pub use streaming::{
 };
 
 pub use probe::{is_video_interface, probe_uvc, EndpointInfo, ProbeError, UvcProbeResult};
+
+pub use clock::{Clock, Host};
+pub use decode::{Decoder, DecoderConfig, Frame};
 
 pub use payload::{
     FrameReassembler, PayloadError, PayloadHeader, PushResult, ReassemblyConfig, BFH_EOF, BFH_EOH,

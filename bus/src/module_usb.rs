@@ -168,9 +168,26 @@ pub const MAX_TRANSFER: usize = 4096;
 pub const MAX_CONFIG_DESCRIPTOR: usize = 4096;
 /// Most endpoints one `configure` request may name (DCI 2..=31).
 pub const MAX_CONFIGURE_ENDPOINTS: usize = 30;
-/// Largest frame a module video node accepts in one delivery: a 4K YUYV
-/// frame (3840 x 2160 x 2) with room to spare.
-pub const MAX_VIDEO_FRAME: usize = 32 << 20;
+/// Largest frame a module video node accepts in one delivery: what a
+/// camera's frame has at most (`narf_drivers_video::uvc::MAX_FRAME_BYTES`).
+pub const MAX_VIDEO_FRAME: usize = i32::MAX as usize;
+
+/// What a module says of a frame that it delivers.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VideoFrameInfo {
+    /// How many frames the camera began before this one.
+    pub sequence: u32,
+    /// When it was captured, by the monotonic clock in nanoseconds.
+    pub timestamp: u64,
+    /// Something of it is missing or wrong.
+    pub damaged: bool,
+    /// The stream has ended, and this is no frame.
+    pub ended: bool,
+}
+
+/// `(owner, token, node, info, data)`. See [`video_frame`].
+pub type VideoFrameHook =
+    fn(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[u8]) -> i32;
 
 /// Optional task-context completion notification. The callback is module
 /// text and only ever runs through [`call_module_usb_callback`].
@@ -235,8 +252,10 @@ pub struct Datapath {
     pub video_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 4], i32>,
     /// Answer request `seq` on the node.
     pub video_done: fn(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32,
-    /// Deliver one whole frame to the node.
-    pub video_frame: fn(owner: u64, token: u64, node: u32, data: &[u8]) -> i32,
+    /// Deliver one frame to the node.
+    pub video_frame: VideoFrameHook,
+    /// The number of the current USB frame; see [`frame_number`].
+    pub frame_number: fn(owner: u64, token: u64) -> i32,
     /// `[seq, bRequest, selector, unit, length, data]` of the control
     /// request waiting on the node.
     pub video_ctrl_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32>,
@@ -466,14 +485,24 @@ pub fn video_ctrl_done(
     }
 }
 
-/// Deliver one whole reassembled frame (at most [`MAX_VIDEO_FRAME`] bytes)
-/// to the node's readers; it is copied before this returns.
-pub fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
-    if data.is_empty() || data.len() > MAX_VIDEO_FRAME {
+/// Deliver one reassembled frame (at most [`MAX_VIDEO_FRAME`] bytes) to the
+/// node's readers, who get what `info` says of it; it is copied before this
+/// returns. A stream that ended has no data.
+pub fn video_frame(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[u8]) -> i32 {
+    if data.is_empty() != info.ended || data.len() > MAX_VIDEO_FRAME {
         return -22;
     }
     match datapath() {
-        Ok(d) => (d.video_frame)(owner, token, node, data),
+        Ok(d) => (d.video_frame)(owner, token, node, info, data),
+        Err(e) => e,
+    }
+}
+
+/// The number of the USB frame that the device's controller is in (0..=2047).
+/// `-EOPNOTSUPP` if the controller does not tell.
+pub fn frame_number(owner: u64, token: u64) -> i32 {
+    match datapath() {
+        Ok(d) => (d.frame_number)(owner, token),
         Err(e) => e,
     }
 }

@@ -1239,9 +1239,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   or `VIDIOC_PREPARE_BUF` on) and DMABUF memory, up to 32 buffers from
   `VIDIOC_REQBUFS` and `VIDIOC_CREATE_BUFS`, an MMAP buffer of at most
   `MAX_FRAME_BYTES` (`ENOMEM`), filled and dequeued in the order they were
-  queued in. A frame that no buffer waits for is lost and only
-  counted in `sequence`; one longer than its buffer comes with
-  `V4L2_BUF_FLAG_ERROR`. One `VIDIOC_DQBUF` at a time waits, which a signal
+  queued in. Every frame that the camera begins counts in `sequence`, so a gap
+  there says that no buffer waited for some. A frame that is damaged comes with
+  `V4L2_BUF_FLAG_ERROR`: the camera's error bit, a lost packet, more bytes than
+  its buffer has, or an uncompressed one that is not as long as its picture. One `VIDIOC_DQBUF` at a time waits, which a signal
   or `VIDIOC_STREAMOFF` ends. `poll` reports `POLLERR` while nothing streams
   or no buffer was queued yet.
 - Controls follow `uvc_ctrl.c`: GET_INFO tells at bind which can be set, a
@@ -1294,6 +1295,18 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   gating a live stream (`ParkFailed`) and parks an idle camera
   (`Parked`), and STREAMON resumes a gated port before negotiating
   (`ensure_uvc_port_awake`).
+- Both camera drivers make frames of a camera's transfers with
+  `uvc::Decoder` (`uvc_video_decode_isoc`, `uvc_video_decode_bulk`). A frame
+  ends at its EOF, when it has more than its buffer, or where the FID says that
+  the next begins. A payload on a bulk endpoint has one header and takes several
+  transfers; a short one ends it, or `dwMaxPayloadTransferSize` bytes. A frame's
+  time is the host's at its first packet (`CLOCK_MONOTONIC`), or with
+  `hwtimestamps` what the camera's clock says (`uvc::Clock`,
+  `uvc_video_clock_update`), for which the transport tells the number of the
+  current USB frame (`UvcTransport::frame_number`, `narf_usb_frame_number`).
+  Packets that an isochronous endpoint loses do not end the stream; eight
+  failed bulk transfers in a row do, and fail the queue. The loadable driver
+  says the same of each frame that it delivers with `narf_usb_video_frame`.
 - UVC payload headers (1.5 §2.4.3.3) are decoded by
   `uvc::UvcPayloadHeader::parse` (mirrored by `narf-drivers-video`'s
   `PayloadHeader::decode`) for every format class: frame-based
@@ -1309,24 +1322,22 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   so FID/EOF are optional — each bit is meaningful only when the
   negotiated `bmFramingInfo` says so (D0 = FID required, sender
   toggles FID at least every `dwMaxVideoFrameSize` bytes; D1 = EOF
-  may be present). Both reassemblers (`uvc::UvcFrameReassembler`,
-  mirrored by `narf-drivers-video`'s `FrameReassembler`) therefore
-  take a `ReassemblyConfig`: in stream-based mode FID/EOF are
+  may be present). The decoder (and the codec's `FrameReassembler`)
+  therefore takes a `ReassemblyConfig`: in stream-based mode FID/EOF are
   honoured only per `bmFramingInfo`, and a segment completes when
   accumulation reaches the negotiated `dwMaxVideoFrameSize` —
   buffer-fullness completion, the fallback §2.4.3.7 names
-  explicitly. That same negotiated size caps accumulation in every
-  mode: a segment ends there, and any other frame that has more is
-  dropped as a whole, with all that the camera still sends of it (up to
-  an EOF or the next FID). An EOF with nothing before it ends no frame.
-  So no stream can grow the buffer unbounded. The camera chooses that
-  size, so `uvc::negotiate::negotiated_frame_limit` holds it to
-  `MAX_FRAME_BYTES` (64 MiB) and an uncompressed format to the length
+  explicitly. A segment ends there. Any other frame ends as damaged when it
+  has more bytes than the longest buffer that the application asked for, and
+  what the camera still sends of it is left out. An EOF with nothing before it
+  ends no frame. So no stream can grow the buffer unbounded. The camera chooses
+  the negotiated size, so `uvc::negotiate::negotiated_frame_limit` holds it to
+  `MAX_FRAME_BYTES` (2 GiB) and an uncompressed format to the length
   of its picture, as `uvc_fixup_video_ctrl` does. Where a compressed
   format has 0 there, the frame descriptor's `dwMaxVideoFrameBufferSize`
   stands in. V4L2's `sizeimage` for a compressed format is that value,
-  or two bytes a pixel if that is more. A frame there is no memory for
-  is dropped. The pump derives the config from the negotiated control
+  or two bytes a pixel if that is more. Bytes that there is no memory for
+  are lost, and damage the frame. The pump derives the config from the negotiated control
   retained on the device record at activation
   (`UvcDevice::negotiated`); a stream-based format is recognised
   from the retained format table (`VS_FORMAT_STREAM_BASED`
