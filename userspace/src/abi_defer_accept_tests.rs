@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source: net/ipv4/tcp_minisocks.c (tcp_check_req),
+// net/ipv4/inet_connection_sock.c (reqsk_timer_handler, inet_csk_listen_stop),
+// net/ipv4/tcp.c (tcp_get_info).
+// Linux kernel credits: see LICENSES.md.
+
+//! Linux syscall ABI conformance — what a TCP listener says of its connections from
+//! within the host before accept(2), and `TCP_DEFER_ACCEPT` for those.
+
+use alloc::vec::Vec;
+
+use narf_filesystem::procfs::net::TcpRow;
+use narf_scheduler::narf_time::monotonic_ns;
+
+use crate::abi_test_support::*;
+
+const AF_INET: u64 = 2;
+const AF_INET6: u64 = 10;
+/// `SOCK_STREAM | SOCK_NONBLOCK`.
+const STREAM: u64 = 1 | 0o4000;
+const IPPROTO_TCP: u64 = 6;
+const TCP_DEFER_ACCEPT: u64 = 9;
+const TCP_INFO: u64 = 11;
+const ETIMEDOUT_ERR: i64 = -110;
+const SECOND: u64 = 1_000_000_000;
+
+fn sys(n: Syscall, args: SyscallArgs) -> Option<i64> {
+    call(n.raw(), args)
+}
+
+fn open(family: u64) -> Result<u64, &'static str> {
+    match sys(Syscall::SocketOpen, a2(family, STREAM, 0)) {
+        Some(fd) if fd >= 0 => Ok(fd as u64),
+        _ => Err("socket() setup failed"),
+    }
+}
+
+fn close(fd: u64) {
+    let _ = sys(Syscall::Close, a0(fd));
+}
+
+/// `127.0.0.1` as a `struct sockaddr_in` and `::1` as a `struct sockaddr_in6`.
+fn addresses(port: u16) -> [(u64, Vec<u8>); 2] {
+    let mut v4 = alloc::vec![0u8; 16];
+    v4[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+    v4[2..4].copy_from_slice(&port.to_be_bytes());
+    v4[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    let mut v6 = alloc::vec![0u8; 28];
+    v6[..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
+    v6[2..4].copy_from_slice(&port.to_be_bytes());
+    v6[23] = 1;
+    [(AF_INET, v4), (AF_INET6, v6)]
+}
+
+fn with_name(call: Syscall, fd: u64, addr: &[u8]) -> Option<i64> {
+    sys(call, a2(fd, addr.as_ptr() as u64, addr.len() as u64))
+}
+
+/// A listener at `addr` that takes `backlog` connections and has `TCP_DEFER_ACCEPT` set
+/// to `seconds`.
+fn listener(family: u64, addr: &[u8], backlog: u64, seconds: i32) -> Result<u64, &'static str> {
+    let fd = open(family)?;
+    let value = seconds.to_ne_bytes();
+    let args = a4(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, value.as_ptr() as u64, 4);
+    if sys(Syscall::SocketSetSockOpt, args) != Some(0)
+        || with_name(Syscall::SocketBind, fd, addr) != Some(0)
+        || sys(Syscall::SocketListen, a1(fd, backlog)) != Some(0)
+    {
+        return Err("setsockopt, bind or listen failed");
+    }
+    Ok(fd)
+}
+
+/// A client that is connected to `addr`.
+fn client(family: u64, addr: &[u8]) -> Result<u64, &'static str> {
+    let fd = open(family)?;
+    match with_name(Syscall::SocketConnect, fd, addr) {
+        Some(0) => Ok(fd),
+        _ => Err("a connection to a listener with TCP_DEFER_ACCEPT was refused"),
+    }
+}
+
+/// The connection that accept(2) returns, if it returns one.
+fn accept(listener: u64) -> Result<Option<u64>, &'static str> {
+    match sys(Syscall::SocketAccept4, a3(listener, 0, 0, 0o4000)) {
+        Some(fd) if fd >= 0 => Ok(Some(fd as u64)),
+        Some(EAGAIN) => Ok(None),
+        _ => Err("accept failed"),
+    }
+}
+
+fn send(fd: u64, data: &[u8]) -> bool {
+    let args = a3(fd, data.as_ptr() as u64, data.len() as u64, 0);
+    sys(Syscall::SocketSend, args) == Some(data.len() as i64)
+}
+
+fn recv(fd: u64, buf: &mut [u8]) -> Option<i64> {
+    let args = a3(fd, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
+    sys(Syscall::SocketRecv, args)
+}
+
+/// Whether accept(2) returns a connection from which exactly `data` can be read.
+fn accepts(listener: u64, data: &[u8]) -> Result<bool, &'static str> {
+    let Some(fd) = accept(listener)? else {
+        return Ok(false);
+    };
+    let mut buf = [0u8; 16];
+    let got = recv(fd, &mut buf);
+    close(fd);
+    Ok(got == Some(data.len() as i64) && buf.starts_with(data))
+}
+
+/// `tcpi_unacked` and `tcpi_sacked`: of a listener, how many connections wait for
+/// accept(2), and how many may.
+fn waiting(listener: u64) -> Result<(u32, u32), &'static str> {
+    let mut info = [0u8; 104];
+    let mut len = 104i32.to_ne_bytes();
+    let args = a4(
+        listener,
+        IPPROTO_TCP,
+        TCP_INFO,
+        info.as_mut_ptr() as u64,
+        len.as_mut_ptr() as u64,
+    );
+    if sys(Syscall::SocketGetSockOpt, args) != Some(0) || info[0] != 10 {
+        return Err("TCP_INFO of a listener failed");
+    }
+    let word = |at: usize| u32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
+    Ok((word(24), word(28)))
+}
+
+/// Run what is due on this CPU until `done`, for `seconds` at most.
+fn wait_until(
+    seconds: u64,
+    mut done: impl FnMut() -> Result<bool, &'static str>,
+) -> Result<bool, &'static str> {
+    let end = monotonic_ns() + seconds * SECOND;
+    while monotonic_ns() < end {
+        let _ = narf_scheduler::poll_one_round();
+        if done()? {
+            return Ok(true);
+        }
+        core::hint::spin_loop();
+    }
+    Ok(false)
+}
+
+/// `tcp_check_req`: accept(2) returns a connection when the client has sent data or a FIN,
+/// in the order in which that came. Until then it is half-open, and only the client's end
+/// is connected.
+fn smoke_abi_defer_accept_within_the_host() -> TestResult {
+    with_setup(|| {
+        for (family, addr) in addresses(31_060) {
+            let service = listener(family, &addr, 8, 3)?;
+            let first = client(family, &addr)?;
+            let second = client(family, &addr)?;
+            if accept(service)?.is_some() || waiting(service)? != (0, 8) {
+                return Err("accept returned a connection without data");
+            }
+            if family == AF_INET {
+                let rows = crate::socket::tcp4_loopback_snapshot_in(0);
+                let half_open = rows.iter().filter(|row| {
+                    row.local_port == 31_060
+                        && (row.row, row.state_code, row.timer_active, row.inode)
+                            == (TcpRow::Request, 3, 1, 0)
+                });
+                if half_open.count() != 2 {
+                    return Err("a connection that waits for data is not listed as half-open");
+                }
+            }
+            if !send(second, b"second") || !send(first, b"1st") || waiting(service)? != (2, 8) {
+                return Err("data did not establish the connections");
+            }
+            if !accepts(service, b"second")? || !accepts(service, b"1st")? {
+                return Err("accept does not go by when the data came");
+            }
+            let silent = client(family, &addr)?;
+            if accept(service)?.is_some() {
+                return Err("accept returned a connection without data after others");
+            }
+            close(silent);
+            if !accepts(service, b"")? {
+                return Err("a FIN did not establish the connection");
+            }
+            for fd in [first, second, service] {
+                close(fd);
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/defer_accept",
+    smoke_abi_defer_accept_within_the_host
+);
+
+/// `reqsk_timer_handler`: once the time of `TCP_DEFER_ACCEPT` is over the connection is
+/// accepted without data.
+fn smoke_abi_defer_accept_ends_with_its_time() -> TestResult {
+    with_setup(|| {
+        let [(family, addr), _] = addresses(31_061);
+        let service = listener(family, &addr, 8, 1)?;
+        let start = monotonic_ns();
+        let silent = client(family, &addr)?;
+        let mut accepted = None;
+        let came = wait_until(5, || {
+            accepted = accept(service)?;
+            Ok(accepted.is_some())
+        })?;
+        let waited = monotonic_ns() - start;
+        for fd in accepted.into_iter().chain([silent, service]) {
+            close(fd);
+        }
+        if !came {
+            return Err("a connection without data was never accepted");
+        }
+        if waited < SECOND * 9 / 10 {
+            return Err("a connection without data was accepted too early");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/defer_accept",
+    smoke_abi_defer_accept_ends_with_its_time
+);
+
+/// `tcp_conn_request`: half-open connections count against the backlog. One more has a SYN
+/// cookie stand for it, and does not wait; without cookies its SYN is dropped.
+fn smoke_abi_defer_accept_has_a_queue() -> TestResult {
+    with_setup(|| {
+        let set_syncookies = |text: &str| {
+            let path = b"/proc/sys/net/ipv4/tcp_syncookies\0";
+            let fd = match call_open(path.as_ptr() as u64, 1) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return false,
+            };
+            let args = a2(fd, text.as_ptr() as u64, text.len() as u64);
+            let written = sys(Syscall::Write, args);
+            close(fd);
+            written == Some(text.len() as i64)
+        };
+        let [(family, addr), _] = addresses(31_062);
+        let service = listener(family, &addr, 1, 60)?;
+        let clients = [client(family, &addr)?, client(family, &addr)?];
+        let late = open(family)?;
+        if !set_syncookies("0\n") {
+            return Err("tcp_syncookies could not be set");
+        }
+        let dropped = with_name(Syscall::SocketConnect, late, &addr);
+        let _ = set_syncookies("1\n");
+        if dropped != Some(ETIMEDOUT_ERR) || accept(service)?.is_some() {
+            return Err("a full queue of half-open connections took another");
+        }
+        if with_name(Syscall::SocketConnect, late, &addr) != Some(0) {
+            return Err("a SYN cookie did not take the connection");
+        }
+        let Some(accepted) = accept(service)? else {
+            return Err("a connection by a SYN cookie waited for data");
+        };
+        for fd in clients.into_iter().chain([late, accepted, service]) {
+            close(fd);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/defer_accept",
+    smoke_abi_defer_accept_has_a_queue
+);
+
+/// `inet_csk_listen_stop`: the client of a half-open connection does not notice that the
+/// listener is gone until it sends something. The port is free at once.
+fn smoke_abi_defer_accept_outlives_its_listener() -> TestResult {
+    with_setup(|| {
+        let [(family, addr), _] = addresses(31_063);
+        let service = listener(family, &addr, 8, 60)?;
+        let client = client(family, &addr)?;
+        close(service);
+        let mut buf = [0u8; 4];
+        if recv(client, &mut buf) != Some(EAGAIN) {
+            return Err("the end of the listener ended a half-open connection");
+        }
+        let next = open(family)?;
+        if with_name(Syscall::SocketBind, next, &addr) != Some(0) {
+            return Err("a half-open connection held the port of its listener");
+        }
+        if !send(client, b"data") {
+            return Err("the client of a half-open connection could not send");
+        }
+        if !wait_until(2, || Ok(recv(client, &mut buf) != Some(EAGAIN)))? {
+            return Err("data for a listener that is gone did not end the connection");
+        }
+        close(next);
+        close(client);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/defer_accept",
+    smoke_abi_defer_accept_outlives_its_listener
+);

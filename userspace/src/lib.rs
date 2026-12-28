@@ -209,6 +209,7 @@ mod abi_conntrack_sysctl_tests;
 mod abi_cpu_timer_tests;
 mod abi_create_race_tests;
 mod abi_creds_tests;
+mod abi_defer_accept_tests;
 mod abi_device_mmap_tests;
 mod abi_drm_prime_tests;
 mod abi_espintcp_tests;

@@ -32,7 +32,7 @@ const TIMEOUT_INIT: i32 = 1;
 const RTO_MAX: i32 = 120;
 
 /// `secs_to_retrans`: how many timeouts of a SYN-ACK take `seconds` or longer.
-pub(crate) fn secs_to_retrans(seconds: i32) -> u8 {
+pub fn secs_to_retrans(seconds: i32) -> u8 {
     if seconds <= 0 {
         return 0;
     }

@@ -2642,7 +2642,8 @@ answer to that completes the handshake (`tcp_check_req`, `syn_ack_recalc`). A
 connection that a SYN cookie opens has no place in the SYN queue and is not held
 back, and one that `accept` returns does not have the option. A connecting socket
 with the option leaves the last ACK of its handshake to its first data, for
-200 ms at most.
+200 ms at most. Connections within the host wait in the same way, in the socket
+layer (`socket/accept_queue.rs`).
 Dead accept-queue ids are pruned by `accept`/`listen_has_pending`. Removing a
 listener (close, shutdown, disconnect) resets and reaps the connections in its
 accept queue and drops the half-open ones without a segment

@@ -324,11 +324,14 @@ impl SocketFile {
             give_back();
             return result;
         }
-        let (a_to_b, b_to_a) = self.tcp_loopback_rings();
+        // `rskq_defer_accept`.
+        let defers = listener.options.lock().tcp_defer_accept != 0;
+        let half_open = defers.then(|| HalfOpen::new(listener));
+        let (a_to_b, b_to_a) = self.tcp_loopback_rings(half_open.clone());
         let child = listener.tcp_child_within_host(to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
-        if let Err(e) = listener.tcp_enqueue_child(child) {
+        if let Err(e) = listener.tcp_enqueue_child(child, half_open) {
             give_back();
             return SocketOpResult::Err(e);
         }
@@ -369,8 +372,12 @@ impl SocketFile {
     }
 
     /// Put `child` into the accept queue of this listener, if it still listens
-    /// and has room.
-    fn tcp_enqueue_child(&self, child: Arc<Self>) -> Result<(), SockError> {
+    /// and has room. With `TCP_DEFER_ACCEPT` it is `half_open` at first.
+    fn tcp_enqueue_child(
+        &self,
+        child: Arc<Self>,
+        half_open: Option<Arc<HalfOpen>>,
+    ) -> Result<(), SockError> {
         let mut state = self.state.lock();
         let (SocketState::InetListener {
             listening: true,
@@ -397,7 +404,21 @@ impl SocketFile {
             drop(state);
             return Err(SockError::AcceptQueueFull);
         }
-        pending.push_back(child);
+        let mut half_open = half_open;
+        if half_open.is_some() {
+            match pending.has_place_to_wait(*backlog) {
+                Some(true) => {}
+                // Established by the answer to a SYN cookie.
+                Some(false) => half_open = None,
+                None => {
+                    drop(state);
+                    return Err(SockError::AcceptQueueFull);
+                }
+            }
+        }
+        if !pending.push_back(child, half_open) {
+            return Ok(());
+        }
         // Durable accept wake; poll_readiness clears on accept.
         self.listener_readiness.set(narf_filesystem::POLL_IN, 0);
         // Linux wait-queue: fire on every event even at the same level.

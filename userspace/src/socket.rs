@@ -41,6 +41,7 @@ use narf_memory::SockMemcg;
 use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
 use narf_net::tcp::socket_buf::{ring_capacity_for, ring_trim};
 
+mod accept_queue;
 mod addrform;
 pub(crate) mod af_alg;
 mod alt;
@@ -82,6 +83,7 @@ mod udp_demux;
 mod udp_diag;
 mod ulp;
 pub(crate) mod xfrm;
+use accept_queue::{AcceptQueue, HalfOpen};
 pub use af_alg::{AF_ALG, SOL_ALG};
 pub use can::{
     AF_CAN, CAN_BCM, CAN_ISOTP, CAN_J1939, CAN_NPROTO, CAN_RAW, SOL_CAN_BCM, SOL_CAN_ISOTP,
@@ -2008,7 +2010,7 @@ enum SocketState {
         addr: u32,
         port: u16,
         backlog: u32,
-        pending: VecDeque<Arc<SocketFile>>,
+        pending: AcceptQueue,
         /// `Some(id)` once a kernel-stack listener is open (non-loopback
         /// binds); `None` for loopback-only listeners.
         listen_id: Option<u32>,
@@ -2085,7 +2087,7 @@ enum SocketState {
         addr: [u8; 16],
         port: u16,
         backlog: u32,
-        pending: VecDeque<Arc<SocketFile>>,
+        pending: AcceptQueue,
         listen_id: Option<u32>,
         /// TCP_LISTEN vs bound-only, as for `InetListener`.
         listening: bool,
@@ -2688,11 +2690,14 @@ impl SocketFile {
     /// The rings of a loopback TCP connection that this socket opens: the one it
     /// writes to, and the one it reads. What waits in a ring is memory of the
     /// socket that reads it. The other end has no cgroup until it is accepted.
-    fn tcp_loopback_rings(&self) -> (Arc<RingBuf>, Arc<RingBuf>) {
+    fn tcp_loopback_rings(&self, half_open: Option<Arc<HalfOpen>>) -> (Arc<RingBuf>, Arc<RingBuf>) {
         let ns = self.net_ns_id();
         let mine = self.memcg.lock().clone();
         (
-            Arc::new(RingBuf::new_tcp(ns, SockMemcg::default())),
+            Arc::new(RingBuf {
+                half_open,
+                ..RingBuf::new_tcp(ns, SockMemcg::default())
+            }),
             Arc::new(RingBuf::new_tcp(ns, mine)),
         )
     }
@@ -4983,17 +4988,21 @@ impl SocketFile {
         // `dispatch_inet6_stream` Connect arms — whichever takes the
         // lock first wins, and a connect that enqueued first raced a
         // live listener. The registry locks are released before this
-        // lock is taken, because `state` comes before them. The
-        // pending queue drops with the listener `Arc` once the
-        // racing connect's clone is released. Idempotent: a second
+        // lock is taken, because `state` comes before them. What was
+        // not accepted is closed after the lock is released
+        // (`inet_csk_listen_stop`). Idempotent: a second
         // release re-runs the self-guarded unpublish above (it cannot
         // evict a new listener that rebound the address since — the
         // port release is likewise idempotent) and re-clears this flag.
-        {
+        let unaccepted = {
             let mut state = self.state.lock();
             match &mut *state {
-                SocketState::InetListener { listening, .. }
-                | SocketState::Inet6Listener { listening, .. } => {
+                SocketState::InetListener {
+                    listening, pending, ..
+                }
+                | SocketState::Inet6Listener {
+                    listening, pending, ..
+                } => {
                     *listening = false;
                     // Terminal level for any waiter still armed on the
                     // accept cell (see `inet_stop_listening_locked`).
@@ -5002,10 +5011,12 @@ impl SocketFile {
                         | narf_filesystem::POLL_HUP;
                     self.set_listener_readiness_mask(bits);
                     self.listener_readiness.notify(bits);
+                    core::mem::take(pending)
                 }
-                _ => {}
+                _ => AcceptQueue::default(),
             }
-        }
+        };
+        drop(unaccepted);
         // #1103: retiring the listener's state is what closes the
         // ghost-connect window. Unpublishing the name above is not
         // enough: the state stayed `UnixListener`, so a `connect()`
@@ -11188,12 +11199,26 @@ impl SocketFile {
                         narf_net::tcp_stack::tcp_info(*tcb_id)
                     }
                     SocketState::InetListener {
-                        listening: true, ..
+                        listening: true,
+                        pending,
+                        backlog,
+                        listen_id,
+                        ..
                     }
                     | SocketState::Inet6Listener {
-                        listening: true, ..
+                        listening: true,
+                        pending,
+                        backlog,
+                        listen_id,
+                        ..
                     } => {
                         info[0] = 0x0A;
+                        // "listeners aliased fields: tcpi_unacked -> Number of children
+                        // ready for accept(), tcpi_sacked -> max backlog".
+                        let from_elsewhere = listen_id.map_or(0, narf_net::tcp::listing::accepting);
+                        put32(&mut info, 24, pending.len() as u32 + from_elsewhere);
+                        let most = narf_lib::sysctl::ipv4::clamp_backlog(*backlog as usize);
+                        put32(&mut info, 28, most as u32);
                         None
                     }
                     SocketState::InetConnected { .. } | SocketState::Inet6Connected { .. } => {
@@ -12821,7 +12846,7 @@ impl SocketFile {
                             addr: ip,
                             port,
                             backlog: 0,
-                            pending: VecDeque::new(),
+                            pending: AcceptQueue::default(),
                             listen_id: None,
                             listening: false,
                         };
@@ -12846,7 +12871,7 @@ impl SocketFile {
                                 addr,
                                 port,
                                 backlog: 0,
-                                pending: VecDeque::new(),
+                                pending: AcceptQueue::default(),
                                 listen_id: None,
                                 listening: false,
                             };
@@ -14219,7 +14244,7 @@ impl SocketFile {
                         addr: ip,
                         port,
                         backlog: 0,
-                        pending: VecDeque::new(),
+                        pending: AcceptQueue::default(),
                         listen_id: None,
                         listening: false,
                     };
@@ -14244,7 +14269,7 @@ impl SocketFile {
                         addr,
                         port,
                         backlog: 0,
-                        pending: VecDeque::new(),
+                        pending: AcceptQueue::default(),
                         listen_id: None,
                         listening: false,
                     };
@@ -15364,6 +15389,9 @@ pub struct RingBuf {
     owner_task: AtomicU64,
     /// The sockmap psocks this ring feeds (`socket/sockmap.rs`).
     psock: sockmap::RingPsock,
+    /// Until something is written here, the reader is not a socket that `accept` returns
+    /// (`TCP_DEFER_ACCEPT`).
+    half_open: Option<Arc<HalfOpen>>,
     /// Durable per-ring readiness cell — the sole readiness mechanism (there is
     /// no edge token). A RingBuf is SHARED: it
     /// is one endpoint's `rx` and the peer's `tx`, so its cell carries the full
@@ -15622,6 +15650,7 @@ impl RingBuf {
             capture_credentials: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),
             psock: sockmap::RingPsock::new(),
+            half_open: None,
             // A fresh ring is empty: writable (has space), not readable, not
             // closed.
             readiness: narf_lib::readiness::Readiness::new(
@@ -15720,6 +15749,11 @@ impl RingBuf {
             eof_held,
         } = sample;
         let closed = shutdown & Self::DIRECTION_CLOSED != 0;
+        if let Some(half_open) = self.half_open.as_ref() {
+            if data || closed || urgent_pending {
+                half_open.client_sent();
+            }
+        }
         let readable = data || (closed && !eof_held);
         // A closed ring reports OUT even when full: a writer parked on
         // EPOLLOUT must wake to discover EPIPE/ECONNRESET. Clearing OUT
@@ -18518,7 +18552,7 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
         addr: 0x7f00_0001,
         port: 41_220,
         backlog: 0,
-        pending: VecDeque::new(),
+        pending: AcceptQueue::default(),
         listen_id: None,
         listening: false,
     };
@@ -18539,7 +18573,7 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
         addr: 0x7f00_0001,
         port: 41_221,
         backlog: 5,
-        pending: VecDeque::new(),
+        pending: AcceptQueue::default(),
         listen_id: None,
         listening: true,
     };
@@ -19216,7 +19250,7 @@ fn smoke_wired_listener_readiness_shares_accept_cell() -> TestResult {
         addr: u32::from_be_bytes([10, 0, 2, 15]),
         port: 31_123,
         backlog: 1,
-        pending: VecDeque::new(),
+        pending: AcceptQueue::default(),
         listen_id: Some(LISTEN_ID),
         listening: true,
     };
@@ -19597,7 +19631,7 @@ fn smoke_wired_tcp_accept_reports_tcb_names() -> TestResult {
         addr: 0,
         port: 31_126,
         backlog: 4,
-        pending: VecDeque::new(),
+        pending: AcceptQueue::default(),
         listen_id: Some(listen_id),
         listening: true,
     };

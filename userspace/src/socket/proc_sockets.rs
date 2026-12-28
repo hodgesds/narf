@@ -4,6 +4,7 @@
 
 //! Live Unix, loopback TCP and raw IP sockets for Linux procfs sequence files.
 
+use super::accept_queue::Entry;
 use super::{SocketFile, SocketState, UnixAddr, AF_INET, AF_INET6, AF_UNIX, SOCK_RAW, SOCK_STREAM};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -127,7 +128,11 @@ pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs:
                     ),
                     _ => return None,
                 };
-            Some(narf_filesystem::procfs::net::TcbSnapshot {
+            let entry = match &*state {
+                SocketState::InetConnected { rx, .. } => rx.reader_entry(),
+                _ => Entry::Socket,
+            };
+            entry.row(narf_filesystem::procfs::net::TcbSnapshot {
                 row: narf_filesystem::procfs::net::TcpRow::Socket,
                 local_addr: local_addr.to_be_bytes(),
                 local_port,
@@ -189,7 +194,11 @@ pub fn tcp6_loopback_snapshot_in(
                     ),
                     _ => return None,
                 };
-            Some(narf_filesystem::procfs::net::Tcb6Snapshot {
+            let entry = match &*state {
+                SocketState::Inet6Connected { rx, .. } => rx.reader_entry(),
+                _ => Entry::Socket,
+            };
+            entry.row(narf_filesystem::procfs::net::Tcb6Snapshot {
                 row: narf_filesystem::procfs::net::TcpRow::Socket,
                 local_addr,
                 local_port,
