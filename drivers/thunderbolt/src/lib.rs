@@ -92,6 +92,11 @@ pub mod codec;
 #[cfg(feature = "module")]
 mod module_probe;
 
+#[cfg(all(test, feature = "module"))]
+extern crate std;
+#[cfg(all(test, feature = "module"))]
+mod module_tests;
+
 narf_driver! {
     name: "usb4-nhi",
     module: {

@@ -35,6 +35,11 @@ mod module_probe;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, feature = "module"))]
+extern crate std;
+#[cfg(all(test, feature = "module"))]
+mod module_tests;
+
 narf_driver! {
     name: "virtio_blk",
     module: {
