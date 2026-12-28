@@ -13785,7 +13785,9 @@ pub fn fd_path_of(pid: u64, n: u32) -> Option<narf_filesystem::procfs::ProcFdSna
         info: narf_filesystem::procfs::ProcFdInfo {
             pos,
             flags,
-            mnt_id: name.and_then(|name| name.mount_id).unwrap_or(0),
+            mnt_id: crate::file_handle::kernel_mount_id(&*ops)
+                .or_else(|| name.and_then(|name| name.mount_id))
+                .unwrap_or(0),
             ino: ops.ino(),
         },
         file: narf_filesystem::procfs::ProcFdFile(Some(ops)),
