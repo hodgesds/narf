@@ -169,14 +169,15 @@ pub fn mapping_info(name: &str) -> Option<MappingInfo> {
     let map = mapping(name)?;
     let table = map.live.table();
     let suspended = map.live.is_suspended();
+    let backings = table.map_or_else(Vec::new, |t| {
+        t.devices().iter().map(|d| (d.name, d.id)).collect()
+    });
     let md = map.metadata.lock();
     Some(MappingInfo {
         name: md.name.clone(),
         uuid: md.uuid.clone(),
         suspended,
-        backings: table.map_or_else(Vec::new, |t| {
-            t.devices().iter().map(|d| (d.name, d.id)).collect()
-        }),
+        backings,
     })
 }
 /// The geometry of mapped device `name` (`dm_blk_getgeo`), all zero until

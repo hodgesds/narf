@@ -121,6 +121,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::readiness::Readiness;
@@ -761,12 +762,9 @@ impl Kobject {
     }
 
     /// The children there are now.
-    fn children_now(&self) -> Vec<Arc<Kobject>> {
-        narf_lib::sync::snapshot_pre_reserved(
-            || self.children.lock(),
-            |children| children.len(),
-            |children, listed| listed.extend(children.iter().cloned()),
-        )
+    /// In pieces, as many ask with a spinlock held.
+    fn children_now(&self) -> TcbChunks<Arc<Kobject>> {
+        self.children.lock().iter().cloned().collect()
     }
 
     fn child_names_in(&self, net_ns: u64) -> Vec<String> {
@@ -878,6 +876,15 @@ impl Kobject {
     /// List symlink child names, as the initial network namespace has them.
     pub fn symlink_names(&self) -> Vec<String> {
         self.symlink_names_in(0)
+    }
+
+    /// [`Self::symlink_names`] in pieces, for a caller with a spinlock held.
+    fn symlinks_now(&self) -> TcbChunks<String> {
+        let name = |name: &ArenaString| String::from(name.as_str());
+        let mut names: TcbChunks<String> = self.symlinks.lock().keys().map(name).collect();
+        let net = self.net_symlinks.lock();
+        names.extend(net.keys().filter(|(of, _)| *of == 0).map(|(_, n)| name(n)));
+        names
     }
 
     fn symlink_names_in(&self, net_ns: u64) -> Vec<String> {
@@ -1624,7 +1631,7 @@ pub fn refresh_block_devices() {
         }
     }
     let mut published = BLOCK_PUBLICATION.lock();
-    let registered = narf_block::block_devices();
+    let registered = narf_block::block_devices_in_pieces();
     // A partition lives in its disk's directory.
     let placements: TcbMap<_, _> = registered
         .iter()
@@ -2993,10 +3000,9 @@ fn find_net_kobjects(
 
 fn remove_phy0_if_unused(root: &Arc<Kobject>, devices: &Arc<Kobject>) {
     let net_has_phy80211 = |net: &Arc<Kobject>| {
-        net.child_names().into_iter().any(|iface_name| {
-            net.get_child(&iface_name)
-                .is_some_and(|kobj| kobj.get_symlink("phy80211").is_some())
-        })
+        let devices = net.children_now();
+        let mut here = devices.iter().filter(|kobj| kobj.is_in(0));
+        here.any(|kobj| kobj.get_symlink("phy80211").is_some())
     };
     let still_used = devices.child_names().into_iter().any(|top_name| {
         if top_name == "virtual" {
@@ -3272,7 +3278,9 @@ pub fn sync_bridge_port(key: &str) {
 /// Hook type: the adjacency links (`upper_<name>`, `lower_<name>`, `master`) of
 /// the device of a [`NetIfaceInfo::key`], each with the [`NetIfaceInfo::name`] of
 /// the device of the same network namespace that it leads to.
-type NetLinksFn = fn(&str) -> Vec<(String, String)>;
+///
+/// They come in pieces: a spinlock is held, and programs make as many as they like.
+type NetLinksFn = fn(&str) -> TcbChunks<(String, String)>;
 
 static NET_LINKS_HOOK: narf_lib::sync::IrqSafeSpinLock<Option<NetLinksFn>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -3301,7 +3309,7 @@ fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
         return;
     };
     let links: BTreeMap<String, String> = links_of(key).into_iter().collect();
-    for old in kobj.symlink_names() {
+    for old in kobj.symlinks_now() {
         let adjacent = old == "master" || old.starts_with("upper_") || old.starts_with("lower_");
         if adjacent && !links.contains_key(&old) {
             kobj.remove_symlink(&old);

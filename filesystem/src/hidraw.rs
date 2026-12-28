@@ -58,6 +58,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_input::hid_device::{
     self, Change, HidDevice, HidIoError, ReportType, HID_MAX_BUFFER_SIZE, HID_MAX_DESCRIPTOR_SIZE,
@@ -268,7 +269,7 @@ struct NodeState {
     exist: bool,
     /// `hidraw->open`.
     open: u32,
-    lists: narf_lib::tcb_arena::TcbVec<Arc<HidrawList>>,
+    lists: TcbChunks<Arc<HidrawList>>,
 }
 
 /// One hidraw minor (`struct hidraw`).
@@ -996,7 +997,7 @@ fn connect(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
             state: IrqSafeSpinLock::new(NodeState {
                 exist: true,
                 open: 0,
-                lists: narf_lib::tcb_arena::TcbVec::new(),
+                lists: TcbChunks::new(),
             }),
             sink: AtomicU64::new(0),
             meta: IrqSafeSpinLock::new(NodeMeta::DEFAULT),

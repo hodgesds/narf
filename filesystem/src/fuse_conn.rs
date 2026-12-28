@@ -40,7 +40,7 @@ use core::sync::atomic::{
 };
 use core::task::{Context, Poll, Waker};
 use narf_lib::tcb_arena::TcbVec;
-use narf_lib::tcb_map::TcbQueue;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
@@ -1687,7 +1687,7 @@ impl FuseConnection {
         // Fail every outstanding request with -ENOTCONN so awaiters wake.
         let wakers = {
             let mut g = self.replies.lock();
-            let mut wakers = Vec::new();
+            let mut wakers = TcbChunks::new();
             for slot in g.values_mut() {
                 if slot.reply.is_none() {
                     slot.reply = Some(FuseReply {

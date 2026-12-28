@@ -647,7 +647,7 @@ type BridgeHandle = Arc<IrqSafeSpinLock<KvmBridge>>;
 /// global surface: registry + bridge + enable.
 #[derive(Debug)]
 struct KvmRegistry {
-    vms: narf_lib::tcb_arena::TcbVec<(u32, VmHandle)>,
+    vms: crate::tcb_map::TcbMap<u32, VmHandle>,
     next_vm_id: u32,
     bridge: BridgeHandle,
 }
@@ -655,7 +655,7 @@ struct KvmRegistry {
 impl Default for KvmRegistry {
     fn default() -> Self {
         Self {
-            vms: narf_lib::tcb_arena::TcbVec::new(),
+            vms: crate::tcb_map::TcbMap::new(),
             next_vm_id: 0,
             bridge: Arc::new(IrqSafeSpinLock::new(KvmBridge::default())),
         }
@@ -679,20 +679,16 @@ impl KvmRegistry {
         #[cfg(all(target_arch = "x86_64", not(test)))]
         vm.set_host_tsc_khz((narf_arch::x86_64::tsc::frequency_hz() / 1000) as u32);
         let handle: VmHandle = Arc::new(SpinLock::new(vm));
-        self.vms.push((id, Arc::clone(&handle)));
+        self.vms.insert(id, Arc::clone(&handle));
         (id, handle)
     }
 
     fn lookup(&self, id: u32) -> Option<VmHandle> {
-        self.vms
-            .iter()
-            .find(|(vm_id, _)| *vm_id == id)
-            .map(|(_, handle)| Arc::clone(handle))
+        self.vms.get(&id).cloned()
     }
 
     fn destroy_vm(&mut self, id: u32) -> Option<VmHandle> {
-        let pos = self.vms.iter().position(|(vm_id, _)| *vm_id == id)?;
-        Some(self.vms.remove(pos).1)
+        self.vms.remove(&id)
     }
 }
 

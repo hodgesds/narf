@@ -27,7 +27,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, snapshot_pre_reserved, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -238,7 +238,7 @@ impl DirNode {
         if !valid_name(name) {
             return Err(FsError::InvalidPath);
         }
-        let mut entries = self.entries.lock();
+        let mut entries = lock_with_spare(|| self.entries.lock(), 1);
         if entries.iter().any(|(n, _)| n.as_str() == name) {
             return Err(FsError::AlreadyExists);
         }
@@ -344,12 +344,11 @@ impl DebugDir {
 
     /// The names of this directory's entries, in creation order.
     pub fn names(&self) -> Vec<String> {
-        self.0
-            .entries
-            .lock()
-            .iter()
-            .map(|(n, _)| String::from(n.as_str()))
-            .collect()
+        snapshot_pre_reserved(
+            || self.0.entries.lock(),
+            |entries| entries.len(),
+            |entries, names| names.extend(entries.iter().map(|(n, _)| String::from(n.as_str()))),
+        )
     }
 
     /// `debugfs_create_file(name, file.mode, self, ...)`; `AlreadyExists`
@@ -463,12 +462,12 @@ pub(super) struct TreeDir(pub(super) Arc<DirNode>);
 impl TreeDir {
     pub(super) fn list(&self) -> Vec<(String, FileType)> {
         self.0.run_refresh();
-        self.0
-            .entries
-            .lock()
-            .iter()
-            .map(|(n, node)| (String::from(n.as_str()), node.file_type()))
-            .collect()
+        let shown = |(n, node): &(ArenaString, Node)| (String::from(n.as_str()), node.file_type());
+        snapshot_pre_reserved(
+            || self.0.entries.lock(),
+            |entries| entries.len(),
+            |entries, listed| listed.extend(entries.iter().map(shown)),
+        )
     }
 }
 
