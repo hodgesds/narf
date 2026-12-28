@@ -183,7 +183,8 @@ freely. The controller runs Linux's `AZX_DCAPS_PRESET_NVIDIA` (coherency
 config writes, 2 ms RIRB response delay, no MSI, DMA below 4 GiB, CORBRP
 self-clear, 8 codec slots); the other vendors' presets
 (`controller_preset`) likewise program TCSEL, snoop and position model per
-Linux. The pre-0x0008 MCP chipsets (Linux nvhdmi-mcp) are not claimed.
+Linux. TCSEL and the snoop bytes are written again when the controller wakes
+(`azx_init_pci`), since the PCI layer puts it into D3 for a system sleep. The pre-0x0008 MCP chipsets (Linux nvhdmi-mcp) are not claimed.
 
 Intel HDMI/DP display codecs (Linux `intelhdmi.c`'s ids and models; the TGL
 pin/port map that ADL-P through Nova Lake share) bind only when the Intel
