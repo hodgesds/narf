@@ -20,7 +20,7 @@ use narf_memory::reclaim::{AnonReclaimer, ReclaimCtx};
 #[cfg(target_arch = "x86_64")]
 use narf_memory::reclaim::{AnonScan, AnonWalk, ReclaimFlags, KSWAPD_THREADS_MAX};
 #[cfg(target_arch = "x86_64")]
-use narf_memory::FRAME_MAX_NUMA_NODES as MAX_NUMA_NODES;
+use narf_memory::{SharedSwapOut, FRAME_MAX_NUMA_NODES as MAX_NUMA_NODES};
 
 /// The default NARF anon-reclaim policy: walk resident user address spaces,
 /// swap out their coldest private-anonymous ranges until the target is met.
@@ -127,25 +127,34 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
     // While nothing was found that is not in use, the look goes on around the
     // node: kswapd takes a call that frees nothing for a sign that it has
     // nothing to give. A task that reclaims itself leaves that to kswapd.
+    let swap = !ctx.flags.contains(ReclaimFlags::NO_SWAP) && narf_memory::swap::has_free_slots();
     let whole_node = !direct && narf_memory::swap::has_free_slots();
-    let init = init_address_space();
     // Address spaces that had pages in this call, by root and in order.
     let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut found: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     let mut pages: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    if found.try_reserve_exact(LOOK).is_err() || pages.try_reserve_exact(LOOK).is_err() {
+    // Frames that several address spaces share after a fork.
+    let mut shared: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut of_all = SharedSwapOut::new();
+    if found.try_reserve_exact(LOOK).is_err()
+        || pages.try_reserve_exact(LOOK).is_err()
+        || shared.try_reserve_exact(LOOK).is_err()
+    {
         return 0;
     }
     let mut freed = 0usize;
     let mut looked = 0usize;
     while freed < target && (looked < budget || (whole_node && freed == 0)) {
         found.clear();
+        shared.clear();
         let mut last = None;
         for phys in frames.by_ref().take(LOOK) {
             looked += 1;
             last = Some(phys);
             if let Some(owner) = narf_memory::rmap::sole_owner(PhysAddr::new(phys)) {
                 found.push((owner.root.as_u64(), owner.va.as_u64()));
+            } else if swap && narf_memory::rmap::owner_count(PhysAddr::new(phys)) > 1 {
+                shared.push(phys);
             }
         }
         let Some(last) = last else {
@@ -158,9 +167,6 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
                 break;
             }
             let root = space[0].0;
-            if Some(root) == init {
-                continue;
-            }
             let first = match seen.binary_search(&root) {
                 Ok(_) => false,
                 Err(at) => {
@@ -172,16 +178,9 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
             pages.extend(space.iter().map(|&(_, va)| va));
             freed += swap_out_pages(ctx, scan, root, &pages, target - freed, first);
         }
+        freed += of_all.swap_out_frames(&shared, target.saturating_sub(freed), scan);
     }
     freed
-}
-
-/// The page-table root of init, whose pages stay.
-#[cfg(target_arch = "x86_64")]
-fn init_address_space() -> Option<u64> {
-    let (tid, _) = (crate::task::snapshot_identities().into_iter()).find(|&(_, pid)| pid == 1)?;
-    narf_scheduler::address_space_of_live(narf_scheduler::TaskId(tid))
-        .map(|aspace| aspace.root.as_u64())
 }
 
 /// Take up to `wanted` pages back from the address space with the page tables at
@@ -260,6 +259,7 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
     // Address spaces that were looked at, by root and in order: threads share
     // one.
     let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut of_all = SharedSwapOut::new();
     let mut freed = 0usize;
     for members in [true, false] {
         // The second pass goes through everybody else's memory and can only swap
@@ -273,7 +273,7 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
             }
             // As in `reclaim_anon_partitioned`.
             let member = memcg == 0 || narf_memory::memcg::is_member(pid, memcg);
-            if pid <= 1 || member != members {
+            if pid == 0 || member != members {
                 continue;
             }
             let Some(aspace) = narf_scheduler::address_space_of_live(TaskId(tid))
@@ -307,6 +307,9 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
                 let report = unsafe { aspace.swap_out_reclaim_plan(&plan, ctx) };
                 freed = freed.saturating_add(report.swapped_pages);
             }
+            if swap && freed < target {
+                freed += of_all.swap_out_of(&aspace, target - freed, scan);
+            }
         }
     }
     freed
@@ -333,12 +336,14 @@ impl TaskAnonReclaimer {
             ..AnonScan::ALL
         };
         let mut freed = 0usize;
+        let mut of_all = SharedSwapOut::new();
         for (tid, pid) in crate::task::snapshot_identities() {
             if freed >= target_pages {
                 break;
             }
-            // Never swap init (pid 1) or kernel identities (pid 0).
-            if pid <= 1 {
+            // Kernel identities have no memory of a program. Init's is like any
+            // other, as on Linux.
+            if pid == 0 {
                 continue;
             }
             // Only user processes have an address space; a kernel task or an
@@ -390,19 +395,19 @@ impl TaskAnonReclaimer {
                     narf_memory::reclaim::kswapd_worker_owns_addr(c.base.as_u64(), worker, workers)
                 });
             }
-            if candidates.is_empty() {
-                continue;
-            }
             let plan = plan_reclaim_ranges(&candidates, remaining, remaining);
-            if plan.ranges.is_empty() {
-                continue;
+            if !plan.ranges.is_empty() {
+                // SAFETY: `aspace` is a live identity-reachable root pinned by the
+                // `Arc`; the swap executor's per-page transition table keeps each
+                // selected page owned by this space for the transaction even under
+                // a concurrent fault on a sibling thread.
+                let report = unsafe { aspace.swap_out_reclaim_plan(&plan, ctx) };
+                freed = freed.saturating_add(report.swapped_pages);
             }
-            // SAFETY: `aspace` is a live identity-reachable root pinned by the
-            // `Arc`; the swap executor's per-page transition table keeps each
-            // selected page owned by this space for the transaction even under
-            // a concurrent fault on a sibling thread.
-            let report = unsafe { aspace.swap_out_reclaim_plan(&plan, ctx) };
-            freed = freed.saturating_add(report.swapped_pages);
+            // What it shares with others since a fork goes for all of them.
+            if freed < target_pages && partition.is_none_or(|(worker, _)| worker == 0) {
+                freed += of_all.swap_out_of(&aspace, target_pages - freed, scan);
+            }
         }
         freed
     }

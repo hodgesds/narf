@@ -3620,8 +3620,21 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   collects consecutive leaves ahead of the fault for one vector read/PTE
   commit. Teardown atomically clears all stable swap leaves and discards their
   slots as one backend batch. Fork gives the child a reference to each slot.
-  Shared, file-backed and locked pages, and pages another address space still
-  shares copy-on-write, stay resident.
+  Shared, file-backed and locked pages stay resident.
+- **A page that a fork shares leaves memory for all its owners or for none**
+  (`SharedSwapOut`, `swap_shared`; Linux `folio_check_references` and
+  `try_to_unmap` over every mapping). The reverse map names the owners. Each
+  address space registers a swap batch and marks its page `Evicting`; a page
+  that one of them has locked, pinned or used since the last look, or that has
+  more references than owners (a KSM page), stays for all of them. With every
+  owner's page marked the owners are settled: fork, mremap, munmap and mprotect
+  wait, migration refuses the page, and a COW break of it is made again later.
+  Then `swap_out_shared_owned` puts the same swap entry, one slot with a
+  reference for each owner, into every leaf, retires all translations, writes
+  the frame once, and asks again whether a pin or a kernel write reached it: if
+  so, every leaf comes back. Each owner then lets go under its region lock, and
+  the references to the frame are dropped after the last one. The slot counts
+  once in the swap of the cgroup that the frame is charged to.
 - A COW break removes a leaf that still maps the shared frame, and retires its
   translations, before it drops this owner's reference (`ptep_clear_flush`);
   `remap_page` or a fault then installs the private copy.

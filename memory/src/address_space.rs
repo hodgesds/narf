@@ -49,6 +49,9 @@ mod remote_access;
 mod shared_relocation;
 #[path = "stack_growth.rs"]
 mod stack_growth;
+#[cfg(target_arch = "x86_64")]
+#[path = "swap_shared.rs"]
+mod swap_shared;
 #[path = "vma_advice.rs"]
 mod vma_advice;
 #[path = "vma_lock.rs"]
@@ -73,6 +76,8 @@ pub(crate) use shared_relocation::{
 };
 pub use shared_relocation::{migrate_shared_frame_locked, with_revoked_shared_frames};
 pub use stack_growth::{set_stack_guard_gap, stack_guard_gap};
+#[cfg(target_arch = "x86_64")]
+pub use swap_shared::SharedSwapOut;
 pub use vma_advice::VmaAdvice;
 pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
 
@@ -1489,6 +1494,9 @@ struct RegionTable {
     /// which the ordered scan handles by seeking to the next region.
     #[cfg(target_arch = "x86_64")]
     anon_reclaim_cursor: Cell<u64>,
+    /// The same for the pages that other address spaces share (`swap_shared`).
+    #[cfg(target_arch = "x86_64")]
+    shared_reclaim_cursor: Cell<u64>,
     /// Pages may be left that `MADV_FREE` gave up. Without it a pass of reclaim need
     /// not look for them in all of the address space.
     #[cfg(target_arch = "x86_64")]
@@ -1801,6 +1809,8 @@ impl RegionTable {
             #[cfg(target_arch = "x86_64")]
             anon_reclaim_cursor: Cell::new(0),
             #[cfg(target_arch = "x86_64")]
+            shared_reclaim_cursor: Cell::new(0),
+            #[cfg(target_arch = "x86_64")]
             lazyfree: Cell::new(false),
         })
     }
@@ -1837,6 +1847,8 @@ impl RegionTable {
             settled: map_count::Settled::default(),
             #[cfg(target_arch = "x86_64")]
             anon_reclaim_cursor: Cell::new(0),
+            #[cfg(target_arch = "x86_64")]
+            shared_reclaim_cursor: Cell::new(0),
             #[cfg(target_arch = "x86_64")]
             lazyfree: Cell::new(false),
         }
@@ -2970,10 +2982,10 @@ fn install_demand_range(
     Ok(installed)
 }
 
-/// Whether swap-out has to leave a resident private frame where it is: it is
-/// pinned (Linux `folio_maybe_dma_pinned`), or it has another owner (a page
-/// fork still shares, a KSM page) and evicting it from one address space
-/// would free nothing.
+/// Whether swap-out from one address space has to leave a resident private frame
+/// where it is: it is pinned (Linux `folio_maybe_dma_pinned`), or it has another
+/// owner and evicting it here would free nothing. A page that a fork shares goes
+/// for all its owners at once ([`SharedSwapOut`]); a KSM page stays.
 #[cfg(target_arch = "x86_64")]
 fn swap_must_keep(phys: PhysAddr) -> bool {
     crate::frame::cow::is_pinned(phys) || crate::frame::cow::count(phys) > 1
@@ -15925,6 +15937,8 @@ impl AddressSpace {
         force: bool,
     ) -> Result<(), AddressSpaceError> {
         let mut waits = 0;
+        #[cfg(target_arch = "x86_64")]
+        self.wait_while_evicted(vaddr.as_u64() & !0xFFF);
         loop {
             // SAFETY: the caller's contract.
             match unsafe { self.cow_split_mode(vaddr, force) } {
@@ -16022,6 +16036,11 @@ impl AddressSpace {
             // A pinned page is this mapping's alone. A copy would part the
             // process from what the device writes.
             if crate::frame::cow::sharers(old_phys) <= 1 {
+                return Ok(());
+            }
+            // Reclaim swaps the page out for all its owners (`swap_shared`). The
+            // access is made again, and faults the page in once that is done.
+            if regions.swap_pages.contains_key(&v) {
                 return Ok(());
             }
             if regions.cow_pages.contains_key(&v) {
