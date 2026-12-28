@@ -8267,6 +8267,9 @@ mod tests {
         last_sent(lt).is_some_and(|(o, p)| o == opcode && p == params)
     }
 
+    /// The address of [`bredr_fixture`]'s controller.
+    const BREDR_OWN: [u8; 6] = [0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F];
+
     /// Powered controller with the event sink installed; CONNECTABLE
     /// and BONDABLE on when asked. Returns the previous sink.
     fn bredr_fixture(
@@ -8278,7 +8281,11 @@ mod tests {
         Option<narf_filesystem::bluetooth::MgmtEventSink>,
         bool,
     ) {
-        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let own = controller::ControllerInfo {
+            bd_addr: BREDR_OWN,
+            ..Default::default()
+        };
+        let (lt, index) = setup_controller(own);
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
         let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         if connectable {
@@ -8789,6 +8796,64 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_load_link_keys);
+
+    /// Nobody connects under this controller's own address, and an all-zero
+    /// link key is none: it is neither kept nor reported and the link ends,
+    /// also when the key comes before the link is up. A key for a peer with
+    /// no link is ignored.
+    fn smoke_mgmt_bredr_own_address_and_zero_key() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        let request = bd_then(&BREDR_OWN, &[0x0C, 0x02, 0x5A, 0x01]);
+        let event = bredr_event(EventCode::ConnectionRequest, &request);
+        feed(&lt, index, event);
+        let refused = sent_last(
+            &lt,
+            op::HCI_REJECT_CONNECTION_REQUEST,
+            &bd_then(&BREDR_OWN, &[0x0F]),
+        );
+        let key_event = |bd: &[u8; 6], key: [u8; 16]| {
+            let mut notify = bd_then(bd, &key);
+            notify.push(0x04); // unauthenticated combination P-192
+            bredr_event(EventCode::LinkKeyNotification, &notify)
+        };
+        let unknown = |bd: &[u8; 6]| {
+            link_key(index, bd).is_none()
+                && !CAPTURED
+                    .lock()
+                    .iter()
+                    .any(|e| u16::from_le_bytes([e[0], e[1]]) == EV_NEW_LINK_KEY)
+        };
+        let bd = [0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6];
+        feed(&lt, index, bredr_conn_complete(0, 0x0051, &bd));
+        feed(&lt, index, key_event(&bd, [0; 16]));
+        let ended = sent_last(&lt, op::HCI_DISCONNECT, &[0x51, 0x00, 0x05]) && unknown(&bd);
+
+        let early = [0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC];
+        feed(&lt, index, bredr_event(EventCode::PinCodeRequest, &early));
+        feed(&lt, index, key_event(&early, [0; 16]));
+        feed(&lt, index, bredr_conn_complete(0, 0x0052, &early));
+        let ended_early =
+            sent_last(&lt, op::HCI_DISCONNECT, &[0x52, 0x00, 0x05]) && unknown(&early);
+
+        let nobody = [0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6];
+        feed(&lt, index, key_event(&nobody, [0x77; 16]));
+        let ignored = unknown(&nobody);
+        bredr_teardown(previous);
+        if !ok {
+            return TestResult::Fail("fixture setup failed");
+        }
+        if !refused {
+            return TestResult::Fail("a connection from our own address was not refused");
+        }
+        if !ended || !ended_early {
+            return TestResult::Fail("a link with an all-zero key was not ended");
+        }
+        if !ignored {
+            return TestResult::Fail("a key for a peer with no link was recorded");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_own_address_and_zero_key);
 
     /// Connection Requests that are refused (Linux
     /// `hci_conn_request_evt`): a controller that is not

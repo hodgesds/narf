@@ -246,6 +246,9 @@ pub struct Pairing {
     /// A program on this host asked for the security of the link (Linux
     /// `HCI_CONN_AUTH_INITIATOR`).
     pub initiator: bool,
+    /// The controller gave an all-zero link key before the link was up:
+    /// the link ends as soon as it is.
+    pub zero_key: bool,
 }
 
 impl Pairing {
@@ -269,6 +272,7 @@ impl Pairing {
             waiting: None,
             mitm_required: false,
             initiator: false,
+            zero_key: false,
         }
     }
 
