@@ -938,8 +938,17 @@ pub fn set_policy_current(policy: Policy) -> Result<(), CpuFreqError> {
         if backend() != Backend::IntelHwp {
             s.last_desired = 0;
         }
+        tell_scheduler(cpu, s);
     }
     tick_cpu(cpu).map(|_| ())
+}
+
+/// `sugov_init` and `sugov_exit`: whether the CPU's governor is schedutil, on
+/// which energy aware scheduling depends (`cpufreq_ready_for_eas`). Under the
+/// lock of the slot, so that the scheduler hears of the last change last.
+fn tell_scheduler(cpu: usize, s: &PerCpu) {
+    let follows = s.hw_max_perf != 0 && s.policy == Policy::Balanced;
+    narf_scheduler::energy::set_frequency_follows_load(cpu as u32, follows);
 }
 
 fn apply_policy_to_slot(s: &mut PerCpu, policy: Policy) {
@@ -1323,6 +1332,7 @@ pub fn set_policy(cpu: u32, policy: Policy) -> Result<(), CpuFreqError> {
         // request bytes happen to match the cached write.
         s.last_desired = 0;
         s.last_hwp_request = None;
+        tell_scheduler(cpu, s);
     }
     if cpu == narf_lib::percpu::current_cpu() {
         let _ = tick_cpu(cpu);
@@ -1915,7 +1925,8 @@ fn seed_slot(slot: &mut PerCpu, lowest: u8, nominal: u8, highest: u8) {
     // Boot default of the HWP and `_PSS` backends: Performance. The
     // policy owns the window and EPP from the hardware bounds, so there
     // is exactly one place that decides what the default is
-    // (`Policy::default()`). amd-pstate's default follows the ACPI PM
+    // (`Policy::default()`), and it is not the one that the scheduler has to
+    // hear of ([`tell_scheduler`]). amd-pstate's default follows the ACPI PM
     // profile ([`crate::amd_pstate`]).
     apply_policy_to_slot(slot, Policy::default());
 }
@@ -2710,8 +2721,9 @@ pub fn __reset_for_test() {
     }
     {
         let mut pc = PERCPU.lock();
-        for slot in pc.iter_mut() {
+        for (cpu, slot) in pc.iter_mut().enumerate() {
             *slot = PerCpu::default();
+            tell_scheduler(cpu, slot);
         }
     }
     crate::amd_pstate::__reset_for_test();

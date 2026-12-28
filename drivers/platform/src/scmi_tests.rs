@@ -3,18 +3,21 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Fixture smokes: a scripted SCP-side mailbox peer answers
-//! base/clock/voltage conversations in the shared SMT channel
-//! when the doorbell rings, so DT discovery, transport
-//! execution, discovery-gated provider registration, and
-//! consumer clock/regulator operations run end-to-end.
+//! base/performance/clock/voltage conversations in the shared
+//! SMT channel when the doorbell rings, so DT discovery,
+//! transport execution, discovery-gated provider registration,
+//! the performance domains of the CPUs, and consumer
+//! clock/regulator operations run end-to-end.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_bus::of_cpu::FdtBuilder;
 use narf_firmware::scmi::{
     base_msg, clock_msg, protocol, smt_frame, MessageHeader, ScmiClient, ScmiError, Status,
     SMT_CHANNEL_ERROR, SMT_CHANNEL_FREE, SMT_HEADER_LEN,
 };
+use narf_firmware::scmi_perf::perf_msg;
 use narf_firmware::scmi_voltage::{voltage_msg, VOLTAGE_STATE_ON};
 use narf_firmware_fdt::pci::tests::{build_rooted, TreeNode};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -47,11 +50,20 @@ struct PeerDomain {
     name: &'static [u8],
 }
 
+#[derive(Default)]
+struct PeerPerformance {
+    version: u32,
+    power_scale: u32,
+    /// Attributes and levels: value, power, latency, frequency, index.
+    domains: Vec<([u32; 4], Vec<[u32; 5]>)>,
+}
+
 struct PeerInner {
     channel: Vec<u8>,
     protocols: Vec<u8>,
     clocks: Vec<PeerClock>,
     domains: Vec<PeerDomain>,
+    performance: PeerPerformance,
     mode: PeerMode,
     rings: u32,
 }
@@ -102,6 +114,7 @@ impl ScpPeer {
                         name: b"vdd2",
                     },
                 ],
+                performance: PeerPerformance::default(),
                 mode: PeerMode::Respond,
                 rings: 0,
             }),
@@ -218,6 +231,43 @@ fn dispatch(inner: &mut PeerInner, header: MessageHeader, payload: &[u32]) -> (i
                 out.push(0);
             }
             (0, out)
+        }
+        (protocol::PERFORMANCE, perf_msg::PROTOCOL_VERSION) => {
+            (0, words_payload(&[inner.performance.version]))
+        }
+        (protocol::PERFORMANCE, perf_msg::PROTOCOL_ATTRIBUTES) => {
+            let count = inner.performance.domains.len() as u32;
+            (
+                0,
+                words_payload(&[count | inner.performance.power_scale, 0, 0, 0]),
+            )
+        }
+        (protocol::PERFORMANCE, perf_msg::DOMAIN_ATTRIBUTES) => {
+            let Some((attributes, _)) = inner.performance.domains.get(payload[0] as usize) else {
+                return (-4, Vec::new());
+            };
+            let mut out = words_payload(attributes);
+            out.extend_from_slice(&[0u8; 16]);
+            (0, out)
+        }
+        (protocol::PERFORMANCE, perf_msg::DESCRIBE_LEVELS) => {
+            let Some((_, levels)) = inner.performance.domains.get(payload[0] as usize) else {
+                return (-4, Vec::new());
+            };
+            // Two levels in a reply.
+            let index = payload[1] as usize;
+            let left = levels.len().saturating_sub(index);
+            let page = left.min(2);
+            let size = if inner.performance.version >> 16 >= 4 {
+                5
+            } else {
+                3
+            };
+            let mut words = alloc::vec![page as u32 | ((left - page) as u32) << 16];
+            for level in levels.iter().skip(index).take(page) {
+                words.extend_from_slice(&level[..size]);
+            }
+            (0, words_payload(&words))
         }
         (protocol::CLOCK, clock_msg::PROTOCOL_ATTRIBUTES) => {
             (0, words_payload(&[inner.clocks.len() as u32]))
@@ -685,4 +735,178 @@ fn smoke_scmi_transport_timeout_and_error() -> TestResult {
 kernel_test_in!(
     "drivers/platform/scmi",
     smoke_scmi_transport_timeout_and_error
+);
+
+// ── Performance domains of the CPUs ──────────────────────────────
+
+const PERFORMANCE: u32 = 0x30;
+const OTHER: u32 = 0x31;
+const TABLE: u32 = 0x32;
+
+/// A tree whose performance node is also a clock and a power domain provider.
+/// `cpus` writes the properties of the CPUs, which have the affinities from 0.
+fn performance_tree(cpus: &[&dyn Fn(&mut FdtBuilder)]) -> Vec<u8> {
+    let mut b = FdtBuilder::new();
+    b.cells("#address-cells", &[2]).cells("#size-cells", &[1]);
+    b.begin("mailbox@40000000");
+    b.cells("#mbox-cells", &[1]).cells("phandle", &[1]);
+    b.end();
+    b.begin("scmi-shmem@60000000");
+    b.cells("reg", &[0, 0x6000_0000, 0x200])
+        .cells("phandle", &[2]);
+    b.end();
+    b.begin("other");
+    b.cells("#clock-cells", &[1])
+        .cells("#power-domain-cells", &[2]);
+    b.cells("phandle", &[OTHER]);
+    b.end();
+    b.begin("opp-table");
+    b.prop("opp-shared", &[]).cells("phandle", &[TABLE]);
+    b.end();
+    b.begin("firmware").begin("scmi");
+    b.string("compatible", "arm,scmi");
+    b.cells("mboxes", &[1, 0]).cells("shmem", &[2]);
+    b.cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+    b.begin("protocol@13");
+    b.cells("reg", &[u32::from(protocol::PERFORMANCE)]);
+    b.cells("#clock-cells", &[1])
+        .cells("#power-domain-cells", &[1]);
+    b.cells("phandle", &[PERFORMANCE]);
+    b.end().end().end();
+    b.begin("cpus");
+    b.cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+    for (at, properties) in cpus.iter().enumerate() {
+        b.begin(&alloc::format!("cpu@{at}"));
+        b.string("device_type", "cpu").cells("reg", &[at as u32]);
+        properties(&mut b);
+        b.end();
+    }
+    b.end();
+    b.finish()
+}
+
+/// For every model its first CPU, its CPUs, and the frequency (kHz) and power
+/// of its levels.
+type Models = Vec<(u32, u64, Vec<(u32, u32)>)>;
+
+/// What firmware with `performance` says of the CPUs of `blob`.
+fn models(
+    blob: &[u8],
+    performance: PeerPerformance,
+) -> Result<(narf_power::cpufreq_scmi_admission::ScmiPowerScale, Models), &'static str> {
+    let node = parse_dt(blob, "/firmware/scmi").map_err(|_| "the tree is not parsed")?;
+    let peer = ScpPeer::new(alloc::vec![protocol::PERFORMANCE]);
+    peer.inner.lock().performance = performance;
+    let report = bind(&node, peer_factory(&peer)).map_err(|_| "the node is not bound")?;
+    let (Some(found), Some(node)) = (&report.performance, &node.performance) else {
+        return Err("no performance domains are found");
+    };
+    let models = perf::cpu_domains(found, node, &Some::<u32>)
+        .iter()
+        .map(|domain| {
+            let levels = domain.policy.levels();
+            (
+                domain.cpu,
+                domain.cpus.low_u64(),
+                levels.map(|level| (level.freq_khz, level.power)).collect(),
+            )
+        })
+        .collect();
+    Ok((found.power_scale, models))
+}
+
+/// `scmi_cpu_domain_id`, `scmi_get_sharing_cpus`,
+/// `scmi_perf_describe_levels_get` and `mult_factor`.
+fn smoke_scmi_performance_domains_of_cpus() -> TestResult {
+    use narf_power::cpufreq_scmi_admission::ScmiPowerScale;
+    let by_clock = |b: &mut FdtBuilder| {
+        b.cells("clocks", &[PERFORMANCE, 0]);
+    };
+    let by_power_domain = |b: &mut FdtBuilder| {
+        b.cells("clocks", &[OTHER, 0]);
+        b.cells("power-domains", &[OTHER, 7, 7, PERFORMANCE, 1]);
+        b.prop("power-domain-names", b"psci\0perf\0");
+    };
+    // Its clock is not the firmware's.
+    let elsewhere = |b: &mut FdtBuilder| {
+        b.cells("clocks", &[OTHER, 1]);
+    };
+    let blob = performance_tree(&[&by_clock, &by_power_domain, &elsewhere, &by_clock]);
+    let performance = PeerPerformance {
+        version: 0x3_0000,
+        power_scale: 1 << 16,
+        domains: alloc::vec![
+            // A step of the level is a MHz.
+            (
+                [0, 0, 1_000_000, 1000],
+                alloc::vec![
+                    [500, 100, 5, 0, 0],
+                    [250, 40, 5, 0, 0],
+                    // The firmware repeats itself.
+                    [500, 999, 5, 0, 0],
+                    [1000, 400, 5, 0, 0],
+                ],
+            ),
+            // It does not say what a level is: kHz.
+            (
+                [0, 0, 0, 0],
+                alloc::vec![[600_000, 7, 5, 0, 0], [1_200_000, 21, 5, 0, 0]],
+            ),
+        ],
+    };
+    let expected = [
+        (
+            0,
+            0b1001,
+            alloc::vec![(250_000, 40), (500_000, 100), (1_000_000, 400)],
+        ),
+        (1, 0b0010, alloc::vec![(600_000, 7), (1_200_000, 21)]),
+    ];
+    match models(&blob, performance) {
+        Ok((ScmiPowerScale::MilliWatts, models)) if models == expected => TestResult::Pass,
+        Ok(_) => TestResult::Fail("the domains of the CPUs are not Linux's"),
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/platform/scmi",
+    smoke_scmi_performance_domains_of_cpus
+);
+
+/// `scmi_cpufreq_init` where the firmware has a domain for each CPU and the
+/// devicetree says that they share their levels, with the levels of version 4.
+fn smoke_scmi_performance_domains_share_levels() -> TestResult {
+    use narf_power::cpufreq_scmi_admission::ScmiPowerScale;
+    let shared = |domain: u32| {
+        move |b: &mut FdtBuilder| {
+            b.cells("clocks", &[PERFORMANCE, domain]);
+            b.cells("operating-points-v2", &[TABLE]);
+        }
+    };
+    let (first, second) = (shared(0), shared(1));
+    // The firmware has no such domain.
+    let unknown = |b: &mut FdtBuilder| {
+        b.cells("clocks", &[PERFORMANCE, 2]);
+    };
+    let blob = performance_tree(&[&first, &second, &unknown]);
+    // The level is not a frequency here, whatever the sustained one says.
+    let domain = (
+        [1 << 25, 0, 2_000_000, 20],
+        alloc::vec![[10, 3000, 5, 900_000, 0], [20, 8000, 5, 2_000_000, 1]],
+    );
+    let performance = PeerPerformance {
+        version: 0x4_0000,
+        power_scale: 1 << 17,
+        domains: alloc::vec![domain.clone(), domain],
+    };
+    let expected = [(0, 0b011, alloc::vec![(900_000, 3000), (2_000_000, 8000)])];
+    match models(&blob, performance) {
+        Ok((ScmiPowerScale::MicroWatts, models)) if models == expected => TestResult::Pass,
+        Ok(_) => TestResult::Fail("CPUs that share their levels do not share a model"),
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/platform/scmi",
+    smoke_scmi_performance_domains_share_levels
 );

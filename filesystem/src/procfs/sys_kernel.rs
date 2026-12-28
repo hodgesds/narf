@@ -678,6 +678,27 @@ fn write_sched_util_clamp_min_rt_default(v: &str) -> Result<(), FsError> {
     write_util_clamp(ClampSysctl::MinRtDefault, v)
 }
 
+/// `kernel.sched_energy_aware`. Empty on a machine that cannot place tasks by
+/// energy (`sched_energy_aware_handler`).
+fn read_sched_energy_aware() -> String {
+    narf_scheduler::energy::energy_aware()
+        .map_or(String::new(), |aware| format!("{}\n", u32::from(aware)))
+}
+
+/// `sched_energy_aware_handler`: a write needs `CAP_SYS_ADMIN`, then a machine
+/// that can place tasks by energy (`EOPNOTSUPP`), then a 0 or a 1.
+fn write_sched_energy_aware(v: &str) -> Result<(), FsError> {
+    use narf_scheduler::energy::{energy_aware, set_energy_aware};
+    if !crate::caller_capable(CAP_SYS_ADMIN) {
+        return Err(FsError::OperationNotPermitted);
+    }
+    if energy_aware().is_none() {
+        return Err(FsError::OperationNotSupported);
+    }
+    let aware = parse_dointvec_minmax(v, 0, 1)? != 0;
+    set_energy_aware(aware).map_err(|_| FsError::OperationNotSupported)
+}
+
 // kernel/printk: "<console> <default> <minimum> <default_console>\n"
 //
 // The first field is LIVE: `syslog(2)`'s SYSLOG_ACTION_CONSOLE_{OFF,ON,LEVEL}
@@ -1331,6 +1352,12 @@ pub fn register_all() {
         path: "kernel/sched_util_clamp_min_rt_default",
         read: read_sched_util_clamp_min_rt_default,
         write: Some(write_sched_util_clamp_min_rt_default),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_energy_aware",
+        read: read_sched_energy_aware,
+        write: Some(write_sched_energy_aware),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -2435,6 +2462,92 @@ fn smoke_kernel_sched_util_clamp() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_sched_util_clamp
+);
+
+/// `sched_energy_aware`: empty and `EOPNOTSUPP` on a machine of equal CPUs. On
+/// one of unequal CPUs whose governor follows the load, `CAP_SYS_ADMIN` turns
+/// it off and on.
+fn smoke_kernel_sched_energy_aware() -> TestResult {
+    use narf_lib::cpumask::CpuMask;
+    use narf_scheduler::cpu_capacity::{cpu_capacity, rebuild_sched_domains, set_cpu_capacity};
+    use narf_scheduler::energy::Switches;
+
+    register_all();
+    let Some(f) = lookup_sys("kernel/sched_energy_aware") else {
+        return TestResult::Fail("sched_energy_aware not found");
+    };
+    if f.perms() != 0o644 || !f.writable() {
+        return TestResult::Fail("sched_energy_aware is not a 0644 writable key");
+    }
+    let cpus = narf_lib::smp::online_bitmap();
+    if cpus.count() < 2 || narf_scheduler::current().smt_active() {
+        return TestResult::Skip("needs two CPUs and no SMT");
+    }
+    struct Restore {
+        hook: Option<fn(u32) -> bool>,
+        switches: Switches,
+        capacity: u32,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::__test_swap_caller_capable_hook(self.hook);
+            set_cpu_capacity(0, u64::from(self.capacity), 1024);
+            rebuild_sched_domains();
+            self.switches.__turn();
+        }
+    }
+    let _restore = Restore {
+        hook: crate::__test_swap_caller_capable_hook(Some(|cap| cap == CAP_SYS_ADMIN)),
+        switches: Switches::__now(),
+        capacity: cpu_capacity(0),
+    };
+    // No governor follows the load.
+    let ready = Switches {
+        aware: true,
+        frequency_invariant: true,
+        frequency_follows_load: cpus,
+    };
+    Switches {
+        frequency_follows_load: CpuMask::new(),
+        ..ready
+    }
+    .__turn();
+    if read_sys("kernel/sched_energy_aware").as_deref() != Some("")
+        || !matches!(f.write(b"1\n"), Err(FsError::OperationNotSupported))
+        || !matches!(f.write(b"2\n"), Err(FsError::OperationNotSupported))
+    {
+        return TestResult::Fail("a machine that cannot do it has a value, or takes one");
+    }
+    set_cpu_capacity(0, 512, 1024);
+    rebuild_sched_domains();
+    ready.__turn();
+    if read_sys("kernel/sched_energy_aware").as_deref() != Some("1\n") {
+        return TestResult::Fail("it is not on where it can be");
+    }
+    for (value, shown) in [("0\n", "0\n"), ("1\n", "1\n"), ("0x0\n", "0\n")] {
+        if f.write(value.as_bytes()).is_err()
+            || read_sys("kernel/sched_energy_aware").as_deref() != Some(shown)
+        {
+            return TestResult::Fail("a 0 or a 1 does not read back");
+        }
+    }
+    if [&b"2\n"[..], b"-1\n", b"x\n"]
+        .iter()
+        .any(|bad| !matches!(f.write(bad), Err(FsError::InvalidData)))
+    {
+        return TestResult::Fail("a value outside 0..=1 is not EINVAL");
+    }
+    crate::__test_swap_caller_capable_hook(Some(|cap| cap != CAP_SYS_ADMIN));
+    if !matches!(f.write(b"1\n"), Err(FsError::OperationNotPermitted))
+        || read_sys("kernel/sched_energy_aware").as_deref() != Some("0\n")
+    {
+        return TestResult::Fail("a write without CAP_SYS_ADMIN is not refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_sched_energy_aware
 );
 
 /// `kernel/printk` — four TAB-separated integers, the first of them live.

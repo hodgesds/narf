@@ -13,6 +13,7 @@ use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
+use crate::acpi_cpc::SPACE_SYSTEM_MEMORY;
 
 /// highest 196, nominal 140, lowest nonlinear 75, lowest 30.
 const CAP1_RAW: u64 = (196 << 24) | (140 << 16) | (75 << 8) | 30;

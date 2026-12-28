@@ -18,9 +18,11 @@
 //! (`of_clk_get` + `clk_get_rate`) and later by the cpufreq policy's
 //! `max_freq`. NARF has no clock framework and no aarch64 cpufreq driver,
 //! so the reference frequency is 1 for every CPU, which is what Linux
-//! uses for a CPU without a clock. Nor does it read the ACPI `_CPC` there,
-//! from which Linux takes the capacities of a machine without a devicetree
-//! (`topology_init_cpu_capacity_cppc`).
+//! uses for a CPU without a clock.
+//!
+//! The capacities of a machine with ACPI come from its `_CPC`
+//! (`topology_init_cpu_capacity_cppc`), which `narf_power::energy_model::cppc`
+//! reads.
 
 use super::{add_cpu_capacity, get_or_create_child, Kobject};
 use alloc::{format, vec, vec::Vec};
@@ -80,6 +82,14 @@ pub(super) fn init_capacities(n: u32) {
         n,
         &narf_arch::aarch64::cpu::mpidr_aff_of,
     );
+    // Every CPU has 1024 from the start. On a machine with ACPI it can be less
+    // by now (`narf_power::energy_model`).
+    if caps
+        .iter()
+        .all(|&capacity| capacity == SCHED_CAPACITY_SCALE)
+    {
+        return;
+    }
     for (cpu, &capacity) in (0u32..).zip(&caps) {
         set_cpu_capacity(cpu, capacity, SCHED_CAPACITY_SCALE);
     }

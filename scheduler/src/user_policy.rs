@@ -581,7 +581,10 @@ fn publish_with_control(
             order,
         };
         control.cputime.set_fair(!config.policy.needs_authority());
-        crate::uclamp::note_deadline(&control.cputime.clamps, config.deadline.bandwidth());
+        crate::uclamp::note_deadline(
+            &control.cputime.clamps,
+            config.policy == UserPolicy::Deadline,
+        );
         control.cputime.set_weight(match config.policy {
             UserPolicy::Idle => crate::pelt::IDLE_POLICY_WEIGHT,
             _ => crate::pelt::nice_weight(config.nice),

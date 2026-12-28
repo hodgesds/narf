@@ -182,14 +182,13 @@ fn smoke_uclamp_task_is_counted_where_it_runs() -> TestResult {
         return TestResult::Fail("a new value of the system does not reach a runnable task");
     }
     task.refresh(&queues);
-    task.set_class(Class::Deadline(256), &queues);
-    if at(1) != (0, 600) || queues[1].reserved.load(Ordering::Relaxed) != 256 {
-        return TestResult::Fail("a deadline task is clamped, or its bandwidth is not counted");
+    task.set_class(Class::Exempt, &queues);
+    if at(1) != (0, 600) || !idle(1) {
+        return TestResult::Fail("a deadline task is clamped");
     }
     task.enter(0, &queues);
     task.set_class(Class::Clamped, &queues);
-    let reserved = |cpu: usize| queues[cpu].reserved.load(Ordering::Relaxed);
-    if at(0) != (200, 600) || reserved(0) != 0 || reserved(1) != 0 {
+    if at(0) != (200, 600) || idle(0) {
         return TestResult::Fail("a task that is no deadline task any more is not clamped again");
     }
     task.leave(&queues);
@@ -323,13 +322,11 @@ fn smoke_uclamp_frequency_request() -> TestResult {
     if queue.perf(512, 0, 1024) != 300 || queue.perf(200, 0, 1024) != 200 {
         return TestResult::Fail("the maximum of a task is not kept to");
     }
-    queue.reserved.store(400, Ordering::Relaxed);
-    if queue.perf(512, 50, 1024) != 450 || queue.perf(200, 0, 1024) != 400 {
+    if queue.perf(512, 450, 1024) != 450 || queue.perf(200, 400, 1024) != 400 {
         return TestResult::Fail("a maximum takes from what is reserved");
     }
     // The task sleeps. Its maximum stays, so that what it leaves behind does not
     // ask for more than it could.
-    queue.reserved.store(0, Ordering::Relaxed);
     queue.leave([0, 300]);
     if queue.perf(512, 0, 1024) != 300 {
         return TestResult::Fail("an idle CPU forgot the maximum of its last task");

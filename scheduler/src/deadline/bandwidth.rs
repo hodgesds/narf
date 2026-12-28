@@ -238,6 +238,16 @@ pub(super) fn unscaled(cpu: usize, se: &Entity, runtime: u64) -> u64 {
     u64::try_from(ran).unwrap_or(u64::MAX)
 }
 
+/// Linux `cpu_bw_dl`: what the deadline tasks of `cpu` and its server use, or
+/// used until their 0-lag times come, in 1/1024 of a CPU.
+pub(crate) fn running_bandwidth(cpu: usize) -> u32 {
+    let running = CPUS
+        .get(cpu)
+        .map_or(0, |on_cpu| on_cpu.running.load(Ordering::Relaxed));
+    let share = (running * u64::from(SCHED_CAPACITY_SCALE)) >> BW_SHIFT;
+    share.min(u64::from(SCHED_CAPACITY_SCALE)) as u32
+}
+
 /// `u_inact` and `extra_bw`.
 fn spare(cpu: usize) -> (u64, u64) {
     let Some(on_cpu) = CPUS.get(cpu) else {

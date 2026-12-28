@@ -43,8 +43,8 @@
 //! from its utilisation clamps ([`crate::uclamp`]). No performance counter of the
 //! PMU is used.
 //!
-//! Not here, as in a Linux without it: the energy model
-//! (`find_energy_efficient_cpu`), which no driver registers.
+//! Where there is an energy model as well, [`crate::energy`] places the tasks
+//! that wake up while no CPU is overutilized.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 
@@ -100,12 +100,17 @@ impl Need {
 
 /// Linux `scale_rt_capacity`: what is left of `max` for ordinary tasks when
 /// realtime and deadline tasks use `other` and interrupts `irq`.
-fn scale_rt_capacity(max: u64, other: u64, irq: u64) -> u64 {
+pub(crate) fn scale_rt_capacity(max: u64, other: u64, irq: u64) -> u64 {
     if irq >= max || other >= max {
         return 1;
     }
-    // `scale_irq_capacity`.
-    ((max - other) * (max - irq) / max).max(1)
+    scale_irq_capacity(max - other, irq, max).max(1)
+}
+
+/// Linux `scale_irq_capacity`: `util` of the time that interrupts leave, as part
+/// of all the time.
+pub(crate) fn scale_irq_capacity(util: u64, irq: u64, max: u64) -> u64 {
+    util * (max - irq) / max
 }
 
 /// Linux `capacity_of(cpu)` at cycle `now`. Linux keeps the value of the last
@@ -150,18 +155,6 @@ impl DeadlineParams {
         let density = crate::deadline::to_ratio(self.deadline_cycles, self.runtime_cycles);
         (density >> 10).min(u64::from(SCHED_CAPACITY_SCALE)) as u32
     }
-
-    /// Linux `dl_bw` in 1/1024 of the best CPU: what the reservation takes of a
-    /// CPU. `None` for a task that is no deadline task.
-    pub(crate) fn bandwidth(&self) -> Option<u32> {
-        if self.runtime_cycles == 0 {
-            return None;
-        }
-        let scale = u128::from(SCHED_CAPACITY_SCALE);
-        let runtime = u128::from(self.runtime_cycles) * scale;
-        let share = runtime.div_ceil(u128::from(self.period_cycles.max(1)));
-        Some(share.min(scale) as u32)
-    }
 }
 
 /// Linux `arch_scale_cpu_capacity(cpu)`, which is also what
@@ -173,6 +166,7 @@ pub fn cpu_capacity(cpu: u32) -> u32 {
 /// Take new capacities into account (Linux `arch_rebuild_sched_domains`).
 pub fn rebuild_sched_domains() {
     crate::topology::current().rebuild_capacity_domains();
+    crate::energy::cpus_changed();
 }
 
 /// Which level of a CPU's domains is Linux's `sd_asym_cpucapacity`: the lowest
@@ -449,6 +443,18 @@ impl SchedTopology {
     /// Linux `sched_domain_span(per_cpu(sd_asym_cpucapacity, cpu))`.
     pub(crate) fn capacity_span(&self, cpu: usize) -> CpuMask {
         self.level_span(cpu, self.capacity_level(cpu))
+    }
+
+    /// The lowest domain of `cpu` from `sd_asym_cpucapacity` on that has `other`
+    /// too, which is where Linux `find_energy_efficient_cpu` looks for a CPU.
+    pub(crate) fn capacity_span_with(&self, cpu: usize, other: usize) -> CpuMask {
+        let lowest = self.capacity_level(cpu);
+        let levels = [LEVEL_LLC, LEVEL_NODE].into_iter();
+        levels
+            .filter(|&level| level <= lowest)
+            .map(|level| self.level_span(cpu, level))
+            .find(|span| span.contains(other))
+            .unwrap_or_else(|| self.level_span(cpu, LEVEL_ALL))
     }
 
     /// Whether the CPUs of `span` have unequal capacities, as those of a domain

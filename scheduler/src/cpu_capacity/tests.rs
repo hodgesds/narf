@@ -128,6 +128,7 @@ impl Machine<'_> {
                 ..RunQueue::default()
             },
             capacity_of: &|cpu| self.capacity(cpu),
+            overutilized: None,
             misfit_load: &|cpu| {
                 let load = self.loads.iter().find(|(at, _)| *at == cpu);
                 load.map_or(0, |(_, load)| *load)
@@ -756,7 +757,7 @@ kernel_test_in!(
     smoke_sched_misfit_and_fork_go_by_the_clamps
 );
 
-/// `rt_task_fits_capacity`, and `cpu_bw_dl`.
+/// `rt_task_fits_capacity`.
 fn smoke_sched_realtime_task_fits_by_its_minimum() -> TestResult {
     big_little(false);
     if MODEL.fits_realtime_task(0, BIG)
@@ -769,12 +770,6 @@ fn smoke_sched_realtime_task_fits_by_its_minimum() -> TestResult {
     equal();
     if !MODEL.fits_realtime_task(0, BIG) {
         return TestResult::Fail("a realtime task does not fit one of several equal CPUs");
-    }
-    if DeadlineParams::default().bandwidth().is_some()
-        || reservation(500).bandwidth() != Some(256)
-        || reservation(1).bandwidth() != Some(1)
-    {
-        return TestResult::Fail("the bandwidth of a reservation is not its share of the period");
     }
     TestResult::Pass
 }

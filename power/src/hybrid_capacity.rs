@@ -7,10 +7,11 @@
 //   Original authors: Dirk Brandewie
 // Related Linux source: arch/x86/kernel/cpu/aperfmperf.c.
 // Linux kernel credits: see LICENSES.md.
-// Modified for NARF, 2026-12-24. intel_pstate_set_itmt_prio,
+// Modified for NARF, 2026-12-28. intel_pstate_set_itmt_prio,
 // hwp_get_cpu_scaling, hybrid_init_cpu_capacity_scaling,
-// hybrid_update_cpu_capacity_scaling and hybrid_get_capacity_perf are adapted
-// from that file. The ranking first runs when every CPU has its policy, instead
+// hybrid_update_cpu_capacity_scaling, hybrid_get_capacity_perf,
+// hybrid_active_power, hybrid_get_cost and hybrid_register_perf_domain are
+// adapted from that file. The ranking first runs when every CPU has its policy, instead
 // of CPU by CPU.
 
 //! What Intel's HWP tells the scheduler about the cores of a machine: which
@@ -33,19 +34,23 @@
 //! capacities and the ranking are told anew (`hybrid_update_capacity`,
 //! `intel_pstate_hwp_offline`, `intel_pstate_set_itmt_prio`).
 //!
-//! LINUX-GAP: the energy model that `hybrid_register_perf_domain` adds is not
-//! here (NARF has none).
+//! With the capacities each CPU gets an artificial energy model
+//! ([`crate::energy_model`], `hybrid_register_perf_domain`), after which tasks
+//! fill the low-power E cores first, then the E cores and then the P cores. It
+//! is used while the governor is schedutil.
 
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_arch::x86_64::msr::rdmsr_safe_on_cpu;
+use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::{cpu_type, CpuType, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 
 use crate::cpufreq_extra::PerfCaps;
+use crate::energy_model::{self, ActivePower, Source, EM_MAX_POWER};
 
 const MSR_PLATFORM_INFO: u32 = 0xce;
 
@@ -55,6 +60,10 @@ const CORE_SCALING: u32 = 100_000;
 const HYBRID_ADL: u32 = 78_741;
 const HYBRID_MTL: u32 = 80_000;
 const HYBRID_LNL: u32 = 86_957;
+
+/// `HYBRID_EM_STATE_COUNT`: 40%, 60%, 80% and 100% of the capacity. The
+/// "frequencies" are 2 to 5.
+const EM_STATES: usize = 4;
 
 /// `CPPC_MAX_PERF`: what some overclocked systems report for every CPU.
 const CPPC_MAX_PERF: u64 = 0xff;
@@ -289,9 +298,67 @@ pub(crate) fn refresh() {
     if !CAPACITIES.load(Ordering::Acquire) {
         return;
     }
-    let _lock = LOCK.lock();
-    let cpus = crate::cpufreq::hwp_cpus();
-    tell_capacities(&cpus.perfs, crate::cpufreq_boost::no_turbo());
+    let no_turbo = crate::cpufreq_boost::no_turbo();
+    let cpus = {
+        let _lock = LOCK.lock();
+        let cpus = crate::cpufreq::hwp_cpus().perfs;
+        tell_capacities(&cpus, no_turbo);
+        cpus
+    };
+    // `hybrid_register_all_perf_domains` and `hybrid_update_perf_domain`, unless
+    // no CPU reports any performance. They look at the capacities themselves,
+    // so a refresh on another CPU does not disturb them.
+    let base_of = |cpu: u32| BASE_PERF[cpu as usize].load(Ordering::Relaxed);
+    if cpus
+        .iter()
+        .all(|hwp| capacity_perf(hwp, no_turbo, base_of(hwp.cpu)) == 0)
+    {
+        return;
+    }
+    for hwp in &cpus {
+        match energy_model::registered(hwp.cpu) {
+            true => energy_model::adjust_cpu_capacity(hwp.cpu),
+            false => register_perf_domain(hwp.cpu),
+        }
+    }
+}
+
+/// `hybrid_active_power`: nothing is known of the power.
+fn active_power(frequency: u64) -> Option<ActivePower> {
+    Some(ActivePower {
+        power: EM_MAX_POWER,
+        frequency: if frequency == 0 { 2 } else { frequency },
+    })
+}
+
+/// `hybrid_get_cost`. CPUs of one type fill up together. Those with the low
+/// power E cores' cost, which have no L3 cache, come first. From 60% of their
+/// capacity on the E cores cost no more, and the P cores follow them in the same
+/// way.
+fn em_cost(kind: CpuType, has_l3: bool, frequency: u64) -> u64 {
+    match kind {
+        CpuType::Atom => frequency + u64::from(has_l3),
+        _ => frequency + 2,
+    }
+}
+
+/// `hybrid_register_perf_domain`: each CPU is a domain of its own.
+fn register_perf_domain(cpu: u32) {
+    let kind = cpu_type(cpu);
+    let has_l3 = narf_arch::x86_64::cache_topology::cpu_caches(cpu as usize)
+        .iter()
+        .any(|cache| cache.geometry.level == 3);
+    let cost = |frequency: u64| Some(em_cost(kind, has_l3, frequency));
+    let source = Source {
+        nr_states: EM_STATES,
+        active_power: &active_power,
+        get_cost: Some(&cost),
+        microwatts: false,
+        set_inefficient: None,
+    };
+    let cpus = CpuMask::single(cpu as usize);
+    // It says itself why it does not work.
+    let _ = energy_model::register_perf_domain_no_update(cpu, &cpus, &source);
 }
 
 /// `hybrid_update_cpu_capacity_scaling`.
@@ -385,4 +452,28 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/hybrid", smoke_intel_hwp_ranks_cores);
+
+    /// `hybrid_active_power` and `hybrid_get_cost`: the four states of a low
+    /// power E core, an E core and a P core.
+    fn smoke_intel_hybrid_energy_costs_match_linux() -> TestResult {
+        let mut states = [0; EM_STATES];
+        let mut from = 0;
+        for state in &mut states {
+            let Some(at) = active_power(from).filter(|at| at.power == EM_MAX_POWER) else {
+                return TestResult::Fail("a state has no power, or the wrong one");
+            };
+            *state = at.frequency;
+            from = at.frequency + 1;
+        }
+        let costs = |kind, has_l3| states.map(|state| em_cost(kind, has_l3, state));
+        if states != [2, 3, 4, 5]
+            || costs(CpuType::Atom, false) != [2, 3, 4, 5]
+            || costs(CpuType::Atom, true) != [3, 4, 5, 6]
+            || costs(CpuType::Core, true) != [4, 5, 6, 7]
+        {
+            return TestResult::Fail("the states or their costs are not Linux's");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/hybrid", smoke_intel_hybrid_energy_costs_match_linux);
 }

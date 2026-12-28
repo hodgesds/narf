@@ -1428,6 +1428,8 @@ pub(crate) fn notify_cpu_state(cpu: CpuId, current: CpuState, idle: Option<CpuId
     if let Some(hook) = crate::cpu_state_hook() {
         hook(cpu, previous, current);
     }
+    // `cpuset_cpu_active` and `cpuset_cpu_inactive` build the domains again.
+    crate::energy::cpus_changed();
 }
 
 /// Publish an executor-owned Active/Idle edge without racing a lifecycle

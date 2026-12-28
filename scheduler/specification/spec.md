@@ -1357,8 +1357,9 @@ pub fn cpu_capacity(cpu: u32) -> u32;
 ```
 
 The callers are the devicetree's `capacity-dmips-mhz` on aarch64
-(`filesystem/src/sysfs/arch_topology.rs`) and Intel's HWP on hybrid parts
-without SMT (`power/src/hybrid_capacity.rs`). `SchedTopology::asym_capacity()`
+(`filesystem/src/sysfs/arch_topology.rs`), the `_CPC` of an aarch64 machine with
+ACPI (`power/src/energy_model/cppc.rs`) and Intel's HWP on hybrid parts without
+SMT (`power/src/hybrid_capacity.rs`). `SchedTopology::asym_capacity()`
 (Linux `sched_asym_cpucap_active`) is true once two CPUs differ. A machine of
 equal CPUs pays for one relaxed load of it at each decision and each time a CPU
 turns to something else, and its placement is the one described below,
@@ -1372,8 +1373,7 @@ of its realtime and deadline tasks, and of interrupt and stolen time
 (`scale_rt_capacity`), and less what a frequency limit takes (`set_cpu_limit`,
 Linux `cpufreq_update_pressure`; the HWP driver reports it). A task fits when a
 fifth of that stays free (`fits_capacity`), or by its utilisation clamps
-(`util_fits_cpu`, below). No PMU counter is used. There is no energy model, so
-`find_energy_efficient_cpu` has nothing to work with, as in Linux without one.
+(`util_fits_cpu`, below). No PMU counter is used.
 A realtime task needs a CPU as big as its effective minimum clamp
 (`rt_task_fits_capacity`), which is the biggest one if nobody has asked for less.
 When it wakes up on a smaller one it goes to a CPU that is big enough, busy ones
@@ -1438,7 +1438,7 @@ Each CPU counts its runnable tasks in five buckets per clamp, from the wake to
 the sleep, and has the highest value of them. An idle CPU keeps the maximum of
 its last task. Until somebody sets a clamp nothing is counted, and wakes, sleeps
 and ticks pay for one relaxed load (`sched_uclamp_used`). Deadline tasks have no
-clamps. The CPU keeps the sum of what they have reserved in their place.
+clamps, and what they use of their reservations counts instead (`cpu_bw_dl`).
 
 A task fits a CPU also when its maximum is not above the CPU's capacity, however
 much it uses, and does not when its minimum is above what the CPU has under its
@@ -1448,6 +1448,65 @@ CPUs that all miss the minimum the wake takes the one that comes closest
 `perf_request` holds what the governor asks for between the clamps of the CPU,
 above what interrupts and deadline tasks need (`sugov_effective_cpu_perf`). When
 a clamp of a CPU changes, its next tick calls the change hook.
+
+**Energy aware scheduling (`scheduler/src/energy.rs`).** Linux
+`find_energy_efficient_cpu` and what belongs to it, as of v7.4. A performance
+domain is the CPUs whose frequency changes together, with a table of what a unit
+of work costs at each frequency. `narf_power::energy_model` makes the tables.
+
+```rust
+pub struct PerfState { performance, frequency, power, cost: u64, inefficient: bool }
+pub struct PerfDomain { cpus: CpuMask, states: TcbVec<PerfState>, min_state, max_state: usize, skip_inefficient: bool }
+/// Replaces all domains. No CPU in two of them.
+pub fn set_perf_domains(domains: TcbVec<PerfDomain>);
+/// Linux `arch_scale_freq_invariant`, `cpufreq_ready_for_eas`.
+pub fn set_frequency_invariant(invariant: bool);
+pub fn set_frequency_follows_load(cpu: u32, follows: bool);
+/// Linux `build_perf_domains`: look at the conditions again.
+pub fn rebuild();
+/// `kernel.sched_energy_aware`. None, an error: this machine cannot do it.
+pub fn energy_aware() -> Option<bool>;
+pub fn set_energy_aware(aware: bool) -> Result<(), EnergyAwareImpossible>;
+```
+
+It is on while all of this holds (`sched_is_eas_possible`): the CPUs are of
+unequal capacity, there is no SMT, the load averages know the frequency, every
+CPU's governor is `schedutil`, every CPU has a table, and the administrator has
+not turned it off. The CPUs in question are the online ones that are not
+isolated. Everywhere else a wake, an enqueue and a tick pay for one relaxed load
+of a flag.
+
+- *Overutilized.* A CPU whose fair tasks use more than 80% of what it has left is
+  overutilized (`cpu_overutilized`), and then so is the machine. An enqueue and
+  the tick of a fair task find that out. A balance pass, once a millisecond per
+  CPU at most, looks at all CPUs and ends the state. While the machine is
+  overutilized, everything goes on as described in the rest of this chapter.
+- *A wake* of a fair task goes to the CPU where it adds the least energy, whether
+  that CPU is idle or not, before anything else is asked: neither a synchronous
+  wake nor an idle CPU nearby counts. Of each domain two CPUs are candidates, the
+  one with the most spare capacity and the one where the task was. Only CPUs
+  count that the task fits, that its affinity and cpuset allow, and whose core
+  runs its core scheduling cookie. The energy of a domain comes from its busiest
+  CPU, which sets the frequency with the reserve that schedutil adds, and from
+  what all its CPUs do. The task stays where it was unless another CPU costs less.
+  A search reads each CPU's averages once, takes no lock and allocates nothing. A
+  wake with interrupts masked is not placed; there the enqueue sends the task on
+  when its CPU activates it. A CPU that does not get to its queue keeps no task
+  for energy's sake.
+- *Balance.* An idle CPU takes no fair task from another CPU, and is not asked to,
+  except from one that does not get to its queue or is forced idle by core
+  scheduling (`sched_balance_find_src_group`, `sched_core_balance`). A running
+  task moves only if it has outgrown its CPU. Realtime and deadline tasks are
+  balanced as always.
+- *A fork or an exec* is placed as on any machine of unequal CPUs. A CPU counts as
+  overloaded by its utilisation only while tasks are placed by energy
+  (`group_is_overloaded`).
+
+For this each CPU also keeps how long its fair tasks were runnable
+(`runnable_avg`, on CPUs of unequal capacity), and, while tasks are placed by
+energy, what the tasks that are runnable now ask for: the sum of their estimates
+(`util_est`) and the number of realtime tasks. What deadline tasks need
+(`cpu_bw_dl`) and the utilisation clamps come from their own modules.
 
 **Extensibility by default (sched_ext posture).** The scheduler is
 extensible by default, in the shape of Linux `sched_ext`: a
@@ -1686,6 +1745,9 @@ pub struct TaskSpec {
     move cannot take it (contended queue, or a slot it does not move:
     non-default class or priority, a budget, a donation), the waker IPIs that
     idle CPU and its steal pass pulls the wake under the rules above.
+
+  While tasks are placed by energy (§3.2) the wake of a fair task looks for the
+  CPU that costs the least, and none of the rules here apply to it.
 
   On CPUs of unequal capacity the core first looks at the size of the wakee
   (`wake_by_capacity`; Linux `asym_fits_cpu`, `select_idle_capacity`). An idle

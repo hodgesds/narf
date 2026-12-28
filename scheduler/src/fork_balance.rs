@@ -140,9 +140,14 @@ pub(crate) struct Sums {
     pub capacity: u64,
     /// `sgs->group_misfit_task_load`.
     pub misfit: bool,
+    /// Linux `sched_energy_enabled() && !sgs->group_overutilized`.
+    pub not_overutilized: bool,
 }
 
-/// Linux `group_classify`, `group_is_overloaded` and `group_has_capacity`.
+/// Linux `group_classify`, `group_is_overloaded` and `group_has_capacity`. Where
+/// tasks are placed by energy, a group is overloaded only with an overutilized
+/// CPU, and the slow wakeup path does not look for one
+/// (`update_sg_wakeup_stats`).
 pub(crate) fn group_classify(imbalance_pct: u64, sums: &Sums) -> GroupType {
     let Sums {
         weight,
@@ -151,9 +156,11 @@ pub(crate) fn group_classify(imbalance_pct: u64, sums: &Sums) -> GroupType {
         runnable,
         capacity,
         misfit,
+        not_overutilized,
     } = *sums;
     let queues = capacity * imbalance_pct < runnable * 100;
-    if nr_running > weight && (capacity * 100 < util * imbalance_pct || queues) {
+    let overloaded = nr_running > weight && (capacity * 100 < util * imbalance_pct || queues);
+    if overloaded && !not_overutilized {
         return GroupType::Overloaded;
     }
     if misfit {
@@ -320,6 +327,7 @@ impl Request<'_> {
             weight: span.count() as u32,
             // "Assume that task can't fit any CPU of the group".
             misfit: asym,
+            not_overutilized: self.capacities.is_some() && crate::energy::enabled(),
             ..Sums::default()
         };
         // `update_group_capacity`.
@@ -894,15 +902,25 @@ mod tests {
                 runnable: u64::from(nr_running) * 1024,
                 capacity: 4096,
                 misfit,
+                not_overutilized: false,
             };
-            group_classify(117, &sums)
+            let no_short_cpu = Sums {
+                not_overutilized: true,
+                ..sums
+            };
+            (
+                group_classify(117, &sums),
+                group_classify(117, &no_short_cpu),
+            )
         };
-        if classify(3, 4096, false) != GroupType::HasSpare
-            || classify(4, 4096, false) != GroupType::FullyBusy
-            || classify(4, 400, false) != GroupType::HasSpare
-            || classify(5, 4096, false) != GroupType::Overloaded
-            || classify(3, 400, true) != GroupType::MisfitTask
-            || classify(5, 4096, true) != GroupType::Overloaded
+        let same = |kind: GroupType| (kind, kind);
+        // No group is overloaded where tasks are placed by energy.
+        if classify(3, 4096, false) != same(GroupType::HasSpare)
+            || classify(4, 4096, false) != same(GroupType::FullyBusy)
+            || classify(4, 400, false) != same(GroupType::HasSpare)
+            || classify(5, 4096, false) != (GroupType::Overloaded, GroupType::FullyBusy)
+            || classify(3, 400, true) != same(GroupType::MisfitTask)
+            || classify(5, 4096, true) != (GroupType::Overloaded, GroupType::MisfitTask)
         {
             return TestResult::Fail("group_classify differs from Linux");
         }

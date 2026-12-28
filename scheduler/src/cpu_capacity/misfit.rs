@@ -116,6 +116,8 @@ pub(super) struct Pass<'a> {
     pub run_queue: &'a dyn Fn(usize) -> RunQueue,
     /// Linux `capacity_of(cpu)`.
     pub capacity_of: &'a dyn Fn(usize) -> u64,
+    /// Linux `cpu_overutilized(cpu)`, where tasks are placed by energy.
+    pub overutilized: Option<&'a dyn Fn(usize) -> bool>,
     /// Linux `cpu_rq(cpu)->misfit_task_load`.
     pub misfit_load: &'a dyn Fn(usize) -> u64,
 }
@@ -215,6 +217,9 @@ impl Pass<'_> {
             misfit_load = misfit_load.max(load);
         }
         sums.misfit = misfit_load != 0;
+        sums.not_overutilized = self
+            .overutilized
+            .is_some_and(|overutilized| !group.iter().any(overutilized));
         Group {
             kind: group_classify(imbalance_pct(level), &sums),
             smt_balance: !local && level == Level::Llc && sums.weight > 1 && sums.nr_running > 1,
@@ -402,6 +407,7 @@ fn with_pass<R>(here: usize, newly_idle: bool, now: u64, f: impl FnOnce(&Pass<'_
         true => RunQueue::default(),
         false => run_queue_of(cpu, now),
     };
+    let overutilized = |cpu: usize| crate::energy::is_overutilized(cpu, now);
     f(&Pass {
         topology: crate::topology::current(),
         domain: crate::isolation::balanced(crate::schedulable_cpu_bits(CpuSet::ALL)),
@@ -409,6 +415,10 @@ fn with_pass<R>(here: usize, newly_idle: bool, now: u64, f: impl FnOnce(&Pass<'_
         sibling_idle: &sibling_idle,
         run_queue: &run_queue,
         capacity_of: &|cpu| capacity_of(cpu, now),
+        overutilized: match crate::energy::enabled() {
+            true => Some(&overutilized),
+            false => None,
+        },
         misfit_load: &load_of,
     })
 }

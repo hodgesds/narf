@@ -53,7 +53,7 @@ use narf_lib::cputime::exclusive_span;
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::tracepoint::{self, Tp};
 
-use crate::pelt::{Busy, Load, Tracker, QUEUES};
+use crate::pelt::{Busy, Demand, Load, Tracker, WakeLoad, QUEUES};
 use crate::task_trace::{Change, Last};
 
 /// Context of the code a CPU is executing (low bits of a context word).
@@ -327,6 +327,34 @@ impl TaskCputime {
             min,
             max,
         }
+    }
+
+    /// What a task that is being woken adds to a CPU. `None` for a real-time or
+    /// deadline one.
+    pub(crate) fn wake_load(&self) -> Option<WakeLoad> {
+        let fair = self.fair.load(Ordering::Relaxed);
+        fair.then(|| self.load.wake_load(self.sample().total_ns(), &QUEUES))
+    }
+
+    /// Count the task among the runnable ones of `cpu`, for [`crate::energy`].
+    /// Nothing to do where it is counted already, or for a `deadline` task.
+    pub(crate) fn note_runnable_on(&self, cpu: usize, deadline: bool) {
+        if self.load.counted_on() == Some(cpu) {
+            return;
+        }
+        let demand = match (self.fair.load(Ordering::Relaxed), deadline) {
+            (true, _) => {
+                let load = self.load.wake_load(self.sample().total_ns(), &QUEUES);
+                Demand::Fair(load.estimate as u32)
+            }
+            (false, false) => Demand::Realtime,
+            (false, true) => return self.load.uncount(&QUEUES),
+        };
+        self.load.count_on(cpu, demand, &QUEUES);
+    }
+
+    pub(crate) fn is_fair(&self) -> bool {
+        self.fair.load(Ordering::Relaxed)
     }
 
     /// Whether the task has a policy that Linux tracks the load of: not a

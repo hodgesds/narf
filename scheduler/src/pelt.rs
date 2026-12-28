@@ -325,12 +325,20 @@ struct QueueLoad {
     load_sum: u64,
     /// The CPU that the others used.
     other_sum: u64,
+    /// For how long fair tasks were runnable, added up over the tasks. Kept on
+    /// CPUs of unequal capacity only, where [`crate::energy`] reads it.
+    runnable_sum: Option<u64>,
     position: Position,
 }
 
 impl QueueLoad {
     fn util(&self) -> u64 {
         self.util_sum / u64::from(self.position.divider())
+    }
+
+    /// `runnable_avg`: 1024 for each task that is runnable all the time.
+    fn runnable(&self) -> u64 {
+        self.runnable_sum.unwrap_or(0) / u64::from(self.position.divider())
     }
 
     fn load(&self) -> u64 {
@@ -350,6 +358,9 @@ impl QueueLoad {
             for sum in [&mut self.util_sum, &mut self.load_sum, &mut self.other_sum] {
                 *sum = decay_wide(*sum, periods);
             }
+            if let Some(sum) = &mut self.runnable_sum {
+                *sum = decay_wide(*sum, periods);
+            }
         }
         match doing {
             Busy::Idle => {}
@@ -357,6 +368,9 @@ impl QueueLoad {
             Busy::Fair(weight) => {
                 self.util_sum += u64::from(contrib) << CAPACITY_SHIFT;
                 self.load_sum += u64::from(contrib) * u64::from(weight);
+                if let Some(sum) = &mut self.runnable_sum {
+                    *sum += u64::from(contrib) << CAPACITY_SHIFT;
+                }
             }
         }
     }
@@ -369,16 +383,22 @@ impl QueueLoad {
 
     /// A task that did `load` comes to this queue or leaves it
     /// (`attach_entity_load_avg`, `detach_entity_load_avg`).
-    fn add(&mut self, util: u64, load: u64) {
+    fn add(&mut self, util: u64, runnable: u64, load: u64) {
         let divider = u64::from(self.position.divider());
         self.util_sum += util * divider;
         self.load_sum += load * divider;
+        if let Some(sum) = &mut self.runnable_sum {
+            *sum += runnable * divider;
+        }
     }
 
-    fn remove(&mut self, util: u64, load: u64) {
+    fn remove(&mut self, util: u64, runnable: u64, load: u64) {
         let divider = u64::from(self.position.divider());
         self.util_sum = self.util_sum.saturating_sub(util * divider);
         self.load_sum = self.load_sum.saturating_sub(load * divider);
+        if let Some(sum) = &mut self.runnable_sum {
+            *sum = sum.saturating_sub(runnable * divider);
+        }
     }
 }
 
@@ -444,6 +464,35 @@ pub(crate) struct Queue {
     /// `rq->avg_irq`, a packed [`Share`]: the time that was no task's. Kept on
     /// CPUs of unequal capacity only, where [`crate::cpu_capacity`] reads it.
     irq: AtomicU64,
+    /// [`QueueLoad::runnable_sum`], and what of it left with its tasks.
+    runnable_sum: AtomicU64,
+    gone_runnable: AtomicU64,
+    /// What the tasks that are runnable now ask for ([`Demand`]). Kept while
+    /// tasks are placed by energy only. Any CPU writes.
+    estimate: AtomicU32,
+    realtime: AtomicU32,
+}
+
+/// What a runnable task asks of its CPU, apart from the averages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Demand {
+    /// `util_est` of a fair task, up to 1024.
+    Fair(u32),
+    Realtime,
+}
+
+/// What a CPU is used for: `cfs_rq->avg`, with what [`Demand`] adds up to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+    /// `util_avg`, `runnable_avg` and `util_est` of the fair tasks.
+    pub util: u64,
+    pub runnable: u64,
+    pub estimate: u64,
+    /// `cpu_util_rt` with `cpu_util_dl`, and `cpu_util_irq`.
+    pub other: u64,
+    pub irq: u64,
+    /// `rt_rq_is_runnable`.
+    pub realtime: bool,
 }
 
 /// By CPU.
@@ -474,14 +523,24 @@ impl Queue {
             gone_util: AtomicU64::new(0),
             gone_load: AtomicU64::new(0),
             irq: AtomicU64::new(0),
+            runnable_sum: AtomicU64::new(0),
+            gone_runnable: AtomicU64::new(0),
+            estimate: AtomicU32::new(0),
+            realtime: AtomicU32::new(0),
         }
     }
 
     fn load(&self) -> QueueLoad {
+        self.load_as(crate::topology::current().asym_capacity())
+    }
+
+    /// `unequal`: the CPUs are of unequal capacity.
+    fn load_as(&self, unequal: bool) -> QueueLoad {
         QueueLoad {
             util_sum: self.util_sum.load(Ordering::Relaxed),
             load_sum: self.load_sum.load(Ordering::Relaxed),
             other_sum: self.other_sum.load(Ordering::Relaxed),
+            runnable_sum: unequal.then(|| self.runnable_sum.load(Ordering::Relaxed)),
             position: Position {
                 period_contrib: self.period_contrib.load(Ordering::Relaxed),
                 rest_ns: self.rest_ns.load(Ordering::Relaxed),
@@ -493,6 +552,9 @@ impl Queue {
         self.util_sum.store(load.util_sum, Ordering::Relaxed);
         self.load_sum.store(load.load_sum, Ordering::Relaxed);
         self.other_sum.store(load.other_sum, Ordering::Relaxed);
+        if let Some(sum) = load.runnable_sum {
+            self.runnable_sum.store(sum, Ordering::Relaxed);
+        }
         let position = load.position;
         self.period_contrib
             .store(position.period_contrib, Ordering::Relaxed);
@@ -532,10 +594,11 @@ impl Queue {
         if at != 0 {
             let not_counted = excluded.saturating_sub(self.excluded.load(Ordering::Relaxed));
             let span = now.saturating_sub(at).saturating_sub(not_counted);
-            if crate::topology::current().asym_capacity() {
+            let unequal = crate::topology::current().asym_capacity();
+            if unequal {
                 self.count_irq(span, not_counted);
             }
-            let mut load = self.load();
+            let mut load = self.load_as(unequal);
             let mut behind = self.behind.load(Ordering::Relaxed);
             let lag = match was {
                 Busy::Idle => 0,
@@ -559,6 +622,7 @@ impl Queue {
             {
                 load.remove(
                     self.gone_util.swap(0, Ordering::Relaxed),
+                    self.gone_runnable.swap(0, Ordering::Relaxed),
                     self.gone_load.swap(0, Ordering::Relaxed),
                 );
             }
@@ -597,6 +661,13 @@ impl Queue {
     /// tasks: `cpu_util_rt` with `cpu_util_dl`, and `cpu_util_irq`, up to 1024.
     /// Both decay meanwhile on a CPU that is idle.
     pub(crate) fn pressure(&self, now: u64) -> (u64, u64) {
+        let (load, irq) = self.as_of(now);
+        (load.other().min(u64::from(CAPACITY)), irq)
+    }
+
+    /// The averages of a CPU, which may be another one, at cycle `now`, and
+    /// `cpu_util_irq`.
+    fn as_of(&self, now: u64) -> (QueueLoad, u64) {
         let mut load = self.load();
         let mut irq = Share::unpack(self.irq.load(Ordering::Relaxed));
         let at = self.at.load(Ordering::Relaxed);
@@ -605,8 +676,39 @@ impl Queue {
             load.advance(idle, Busy::Idle);
             irq.advance(idle, false);
         }
-        let most = u64::from(CAPACITY);
-        (load.other().min(most), u64::from(irq.get()).min(most))
+        (load, u64::from(irq.get()).min(u64::from(CAPACITY)))
+    }
+
+    /// All that energy aware placement asks of a CPU, as [`Self::pressure`].
+    pub(crate) fn usage(&self, now: u64) -> Usage {
+        let (load, irq) = self.as_of(now);
+        Usage {
+            util: load.util(),
+            runnable: load.runnable(),
+            estimate: u64::from(self.estimate.load(Ordering::Relaxed)),
+            other: load.other(),
+            irq,
+            realtime: self.realtime.load(Ordering::Relaxed) != 0,
+        }
+    }
+
+    fn demand(&self, demand: Demand) -> (&AtomicU32, u32) {
+        match demand {
+            Demand::Fair(estimate) => (&self.estimate, estimate),
+            Demand::Realtime => (&self.realtime, 1),
+        }
+    }
+
+    /// `util_est_enqueue` and `inc_rt_tasks`. From any CPU.
+    fn add_demand(&self, demand: Demand) {
+        let (sum, more) = self.demand(demand);
+        sum.fetch_add(more, Ordering::Relaxed);
+    }
+
+    /// The other way round. Whoever takes a demand back has added it before.
+    fn drop_demand(&self, demand: Demand) {
+        let (sum, less) = self.demand(demand);
+        sum.fetch_sub(less, Ordering::Relaxed);
     }
 
     /// `clock_task - rq_clock_pelt` at cycle `now`.
@@ -624,7 +726,11 @@ impl Queue {
     /// own.
     fn attach(&self, task: &Load, weight: u32) {
         let mut load = self.load();
-        load.add(u64::from(task.util()), task.load(u64::from(weight)));
+        load.add(
+            u64::from(task.util()),
+            u64::from(task.runnable()),
+            task.load(u64::from(weight)),
+        );
         self.store(&load);
     }
 
@@ -632,6 +738,10 @@ impl Queue {
     fn detach(&self, task: &Load, weight: u32) {
         self.gone_util
             .fetch_add(u64::from(task.util()), Ordering::Relaxed);
+        if crate::topology::current().asym_capacity() {
+            self.gone_runnable
+                .fetch_add(u64::from(task.runnable()), Ordering::Relaxed);
+        }
         self.gone_load
             .fetch_add(task.load(u64::from(weight)), Ordering::Relaxed);
     }
@@ -647,6 +757,13 @@ impl Queue {
             sum + u64::from(contrib) * u64::from(weight),
             Ordering::Relaxed,
         );
+        if crate::topology::current().asym_capacity() {
+            let sum = self.runnable_sum.load(Ordering::Relaxed);
+            self.runnable_sum.store(
+                sum + (u64::from(contrib) << CAPACITY_SHIFT),
+                Ordering::Relaxed,
+            );
+        }
     }
 }
 
@@ -708,6 +825,40 @@ pub(crate) struct Tracker {
     came_at: AtomicU64,
     behind: AtomicU64,
     left_behind: AtomicU64,
+    /// Where the task is counted among the runnable ones, and with what
+    /// ([`pack_demand`]). 0 for nowhere.
+    demand: AtomicU64,
+}
+
+/// The CPU, one higher, then two bits for the kind and thirty for the amount.
+fn pack_demand(cpu: usize, demand: Demand) -> u64 {
+    let (kind, amount) = match demand {
+        Demand::Fair(estimate) => (0, estimate),
+        Demand::Realtime => (1, 0),
+    };
+    ((cpu as u64 + 1) << 32) | (kind << 30) | u64::from(amount & ((1 << 30) - 1))
+}
+
+fn unpack_demand(word: u64) -> Option<(usize, Demand)> {
+    let cpu = (word >> 32).checked_sub(1)?;
+    let amount = word as u32 & ((1 << 30) - 1);
+    let demand = match (word >> 30) & 3 {
+        0 => Demand::Fair(amount),
+        _ => Demand::Realtime,
+    };
+    Some((cpu as usize, demand))
+}
+
+/// What a task that is being woken adds to a CPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WakeLoad {
+    /// `task_util(p)`, `p->se.avg.runnable_avg` and `_task_util_est(p)`.
+    pub util: u64,
+    pub runnable: u64,
+    pub estimate: u64,
+    /// The CPU whose averages it is in, and the one that counts its estimate.
+    pub averaged_on: Option<usize>,
+    pub counted_on: Option<usize>,
 }
 
 fn pack_home(cpu: usize, weight: u32) -> u64 {
@@ -738,6 +889,7 @@ impl Tracker {
             came_at: AtomicU64::new(0),
             behind: AtomicU64::new(0),
             left_behind: AtomicU64::new(0),
+            demand: AtomicU64::new(0),
         }
     }
 
@@ -798,6 +950,9 @@ impl Tracker {
         self.left_at.store(now, Ordering::Relaxed);
         let left = if runnable { RUNNABLE } else { ASLEEP };
         self.left.store(left, Ordering::Release);
+        if !runnable {
+            self.uncount(&QUEUES);
+        }
     }
 
     /// It is about to come to a CPU, for which it has waited `cycles`.
@@ -946,17 +1101,67 @@ impl Tracker {
     /// it is asleep, did (`sync_entity_load_avg`), and by what it used of late
     /// before it went to sleep. `ran_ns` is its CPU time so far.
     pub(crate) fn util_est(&self, ran_ns: u64, fair: bool, queues: &[Queue]) -> u32 {
+        let load = self.synced(ran_ns, fair, queues);
+        load.util().max(load.util_estimate())
+    }
+
+    /// The load as of now (`sync_entity_load_avg` for a task that is asleep).
+    fn synced(&self, ran_ns: u64, fair: bool, queues: &[Queue]) -> Load {
         let mut load = self.read(ran_ns, fair, queues);
         if fair && self.left.load(Ordering::Acquire) != NOT_LEFT {
             let left_at = self.left_at.load(Ordering::Relaxed);
             let away = narf_time::now_cycles().saturating_sub(left_at);
             load.advance(narf_time::cycles_to_ns(away), Doing::Sleep);
         }
-        load.util().max(load.util_estimate())
+        load
+    }
+
+    /// What a fair task that is being woken adds to a CPU. `ran_ns` is its CPU
+    /// time so far.
+    pub(crate) fn wake_load(&self, ran_ns: u64, queues: &[Queue]) -> WakeLoad {
+        let load = self.synced(ran_ns, true, queues);
+        let home = unpack_home(self.attached.load(Ordering::Relaxed));
+        let counted = unpack_demand(self.demand.load(Ordering::Relaxed));
+        WakeLoad {
+            util: u64::from(load.util()),
+            runnable: u64::from(load.runnable()),
+            estimate: u64::from(load.util_estimate()),
+            averaged_on: home.map(|(cpu, _)| cpu),
+            counted_on: counted.map(|(cpu, _)| cpu),
+        }
+    }
+
+    /// The CPU that counts the task among its runnable ones.
+    pub(crate) fn counted_on(&self) -> Option<usize> {
+        unpack_demand(self.demand.load(Ordering::Relaxed)).map(|(cpu, _)| cpu)
+    }
+
+    /// The task is runnable on `cpu`, and on no other one any more.
+    pub(crate) fn count_on(&self, cpu: usize, demand: Demand, queues: &[Queue]) {
+        queues[cpu].add_demand(demand);
+        self.recount(pack_demand(cpu, demand), queues);
+    }
+
+    /// The task sleeps, or is gone. One load for a task that is not counted.
+    #[inline]
+    pub(crate) fn uncount(&self, queues: &[Queue]) {
+        if self.demand.load(Ordering::Relaxed) != 0 {
+            self.recount(0, queues);
+        }
+    }
+
+    /// Whoever takes a count out of the word takes it from its queue as well, so
+    /// the sums come out even whoever is first.
+    #[inline(never)]
+    fn recount(&self, new: u64, queues: &[Queue]) {
+        if let Some((cpu, demand)) = unpack_demand(self.demand.swap(new, Ordering::AcqRel)) {
+            queues[cpu].drop_demand(demand);
+        }
     }
 
     /// The task, with `ran_ns` of CPU time, is gone (`task_dead_fair`).
     pub(crate) fn leave(&self, ran_ns: u64, queues: &[Queue]) {
+        self.uncount(queues);
         let attached = self.attached.swap(DETACHED, Ordering::Relaxed);
         if let Some((cpu, weight)) = unpack_home(attached) {
             let mut load = self.read(ran_ns, true, queues);

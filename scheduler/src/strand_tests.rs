@@ -35,6 +35,8 @@ use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::SharedRegistryLock;
 use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
+mod energy;
+
 use crate::affinity::{Affinity, CpuId, CpuSet};
 use crate::policy::{CpuState, TaskEnqueueReason};
 use crate::CpuMask;

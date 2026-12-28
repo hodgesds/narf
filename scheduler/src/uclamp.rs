@@ -219,9 +219,6 @@ pub(crate) struct ClampQueue {
     busy: AtomicBool,
     /// A value of the CPU is another one since its last tick.
     changed: AtomicBool,
-    /// Linux `cpu_bw_dl`: the share of the CPU that its deadline tasks have
-    /// reserved, which no clamp takes from them.
-    reserved: AtomicU32,
     buckets: SharedRegistryLock<[[Bucket; BUCKETS]; 2]>,
 }
 
@@ -235,7 +232,6 @@ impl ClampQueue {
             off: [const { AtomicU16::new(0) }; 2],
             busy: AtomicBool::new(false),
             changed: AtomicBool::new(false),
-            reserved: AtomicU32::new(0),
             buckets: SharedRegistryLock::new([[Bucket { value: 0, tasks: 0 }; BUCKETS]; 2]),
         }
     }
@@ -327,12 +323,12 @@ impl ClampQueue {
 
     /// Linux `sugov_effective_cpu_perf` with the limits of `effective_cpu_util`:
     /// what a CPU of `capacity` asks for that by itself would ask for `wanted`,
-    /// of which interrupts take `irq`. All in 1/1024 of the best CPU.
+    /// of which interrupts and
+    /// deadline tasks take `reserved`. All in 1/1024 of the best CPU.
     ///
     /// The maximum holds back the tasks that are counted here, and not what
     /// interrupts and reservations need.
-    fn perf(&self, wanted: u32, irq: u32, capacity: u32) -> u32 {
-        let reserved = irq + self.reserved.load(Ordering::Relaxed);
+    fn perf(&self, wanted: u32, reserved: u32, capacity: u32) -> u32 {
         let least = reserved.max(u32::from(self.get(Clamp::Min)));
         let most = u32::from(self.get(Clamp::Max)).min(capacity);
         least.max(wanted.min(most)).min(capacity)
@@ -357,10 +353,8 @@ const NOT_COUNTED: u16 = u16::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     Clamped,
-    /// A deadline task, with its bandwidth in 1/1024 of a CPU. It gets what it
-    /// has reserved.
-    Deadline(u32),
-    /// The governor's own worker, or a task that is gone.
+    /// A deadline task, which gets what it has reserved, the governor's own
+    /// worker, or a task that is gone.
     Exempt,
 }
 
@@ -504,21 +498,15 @@ impl TaskClamps {
                 self.set_counted(values);
                 queue.enter(values);
             }
-            Class::Deadline(bandwidth) => {
-                queue.reserved.fetch_add(bandwidth, Ordering::Relaxed);
-            }
             Class::Exempt => {}
         }
     }
 
     /// The other way round than [`Self::add`]. Under the lock.
-    fn remove(&self, class: Class, cpu: u32, queues: &[ClampQueue]) {
+    fn remove(&self, cpu: u32, queues: &[ClampQueue]) {
         let Some(queue) = queues.get(cpu as usize) else {
             return;
         };
-        if let Class::Deadline(bandwidth) = class {
-            queue.reserved.fetch_sub(bandwidth, Ordering::Relaxed);
-        }
         if let Some(values) = self.counted() {
             queue.leave(values);
             self.set_counted([NOT_COUNTED; 2]);
@@ -537,7 +525,7 @@ impl TaskClamps {
         let class = self.class.lock_without_shared_window();
         let was = self.on.swap(cpu, Ordering::Relaxed);
         if was != cpu {
-            self.remove(*class, was, queues);
+            self.remove(was, queues);
             self.add(*class, cpu, queues);
         }
     }
@@ -556,9 +544,9 @@ impl TaskClamps {
     /// counts it as it queues it.
     #[inline(never)]
     pub(crate) fn leave(&self, queues: &[ClampQueue]) {
-        let class = self.class.lock_without_shared_window();
+        let _class = self.class.lock_without_shared_window();
         let was = self.on.swap(NOWHERE, Ordering::Relaxed);
-        self.remove(*class, was, queues);
+        self.remove(was, queues);
     }
 
     /// The task is gone. Whoever still has a waker of it may wake it, and that
@@ -575,7 +563,7 @@ impl TaskClamps {
             return;
         }
         let on = self.on.load(Ordering::Relaxed);
-        self.remove(*class, on, queues);
+        self.remove(on, queues);
         *class = to;
         self.add(to, on, queues);
     }
@@ -705,10 +693,12 @@ pub(crate) fn note_exit(clamps: &TaskClamps) {
     clamps.retire(&QUEUES);
 }
 
-/// The task is a deadline task with this bandwidth in 1/1024 of a CPU, or, with
-/// `None`, one whose clamps count.
-pub(crate) fn note_deadline(clamps: &TaskClamps, bandwidth: Option<u32>) {
-    let class = bandwidth.map_or(Class::Clamped, Class::Deadline);
+/// The task is a deadline task, or one whose clamps count.
+pub(crate) fn note_deadline(clamps: &TaskClamps, deadline: bool) {
+    let class = match deadline {
+        true => Class::Exempt,
+        false => Class::Clamped,
+    };
     clamps.set_class(class, &QUEUES);
 }
 
@@ -815,12 +805,13 @@ pub fn fits_cpu(util: u64, min: u32, max: u32, cpu: usize) -> Fit {
 // ── The frequency ───────────────────────────────────────────────────
 
 /// What `cpu` asks the governor for, in thousandths of its own capacity, when it
-/// would ask for `wanted` without clamps: no less than the highest minimum of
+/// would ask for `wanted` by its load alone: no less than the highest minimum of
 /// its runnable tasks, and no more than their highest maximum. Deadline tasks and
 /// interrupts get what they need all the same. This is Linux
 /// `sugov_effective_cpu_perf` with the limits of `effective_cpu_util`.
 pub fn perf_request(cpu: usize, wanted: u16) -> u16 {
-    let Some(queue) = QUEUES.get(cpu).filter(|_| used()) else {
+    let deadline = crate::deadline::running_bandwidth(cpu);
+    let Some(queue) = QUEUES.get(cpu).filter(|_| used() || deadline != 0) else {
         return wanted;
     };
     let capacity = crate::cpu_capacity::cpu_capacity(cpu as u32).max(1);
@@ -828,7 +819,7 @@ pub fn perf_request(cpu: usize, wanted: u16) -> u16 {
         .get(cpu)
         .map_or(0, |queue| queue.pressure(narf_time::now_cycles()).1);
     let by_itself = u32::from(wanted.min(1000)) * capacity / 1000;
-    let perf = queue.perf(by_itself, irq as u32, capacity);
+    let perf = queue.perf(by_itself, irq as u32 + deadline, capacity);
     if perf == by_itself {
         return wanted;
     }

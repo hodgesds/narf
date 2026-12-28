@@ -45,7 +45,9 @@ pub(crate) use balance::{
     pullers_for, queued, Waiting,
 };
 pub use bandwidth::{__test_promised, exchange, give_back};
-pub(crate) use bandwidth::{can_do_without, refresh as refresh_bandwidth, within};
+pub(crate) use bandwidth::{
+    can_do_without, refresh as refresh_bandwidth, running_bandwidth, within,
+};
 pub use entity::to_ratio;
 pub(crate) use server::{fair_queued, prepare_cpu, tick};
 pub use server::{fair_server_params, set_fair_server_params, ParamError};
