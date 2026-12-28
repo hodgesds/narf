@@ -847,7 +847,11 @@ impl Core {
 /// Linux's `min3` does. The source becomes current when the user has
 /// not chosen one and it beats the current source's quality; its
 /// `init` failing then fails the registration.
+///
+/// The feeder, in its own domain, and the readers of `/dev/hwrng` call through
+/// it: `rng` is shared memory (`narf_lib::sync::shared_arc`).
 pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError> {
+    narf_memory::debug_assert_shared(&*rng);
     CORE.register(name, quality, rng)
 }
 
