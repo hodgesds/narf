@@ -159,6 +159,7 @@ use super::sack::{SackBlock, SackBook, SenderScoreboard};
 use super::socket_buf::{RecvBuf, SendBuf, DEFAULT_RCV_BUF, DEFAULT_SND_BUF};
 use super::state_machine::{DropCause, Shutdown, TcpState};
 use super::syncookies;
+use super::window;
 
 // ── Configuration constants ─────────────────────────────────────────
 
@@ -209,6 +210,7 @@ pub const TCP_MAXSEG: i32 = 2;
 pub const TCP_CORK: i32 = 3;
 pub const TCP_SYNCNT: i32 = 7;
 pub const TCP_DEFER_ACCEPT: i32 = 9;
+pub const TCP_WINDOW_CLAMP: i32 = 10;
 pub const TCP_THIN_LINEAR_TIMEOUTS: i32 = 16;
 pub const TCP_THIN_DUPACK: i32 = 17;
 pub const TCP_NOTSENT_LOWAT: i32 = 25;
@@ -393,9 +395,17 @@ pub struct Tcb {
     /// `tp->rcv_wup`: `rcv_nxt` when the last window was advertised (every
     /// outbound ACK). In-order bytes since then decide an immediate ACK.
     pub rcv_wup: u32,
-    /// The furthest right edge of any window advertised so far. The peer may
-    /// have sent up to it, so a smaller buffer since does not move it back.
+    /// The right edge of that window, `rcv_wup + rcv_wnd`: what the peer may
+    /// send ends here ([`super::window`]).
     pub rcv_adv: u32,
+    /// `tp->rcv_ssthresh`: the most that the next window offers. It grows with
+    /// the data that arrives.
+    pub rcv_ssthresh: u32,
+    /// `TCP_WINDOW_CLAMP`: the most that any window offers, 0 for no limit of
+    /// its own.
+    pub window_clamp: u32,
+    /// `sock_net(sk)->ipv4`: the sysctls about windows of its namespace.
+    pub(super) net: narf_lib::sysctl::tcp_net::Namespace,
     /// `icsk_ack.rcv_mss`: the peer's segment size as measured on receive
     /// (`tcp_measure_rcv_mss`), 0 until the first data segment arrives.
     pub rcv_mss_seen: u32,
@@ -1377,6 +1387,9 @@ impl Tcb {
             delayed_ack_deadline_cycles: 0,
             rcv_wup: 0,
             rcv_adv: 0,
+            rcv_ssthresh: u32::MAX,
+            window_clamp: 0,
+            net: narf_lib::sysctl::tcp_net::Namespace::Initial,
             rcv_mss_seen: 0,
             max_window: 0,
             bytes_acked: 0,
@@ -1431,11 +1444,10 @@ impl Tcb {
         }
     }
 
-    /// The first window is out: the 65535 bytes past RCV.NXT that a SYN or
-    /// SYN-ACK of ours carries (`send_syn`).
+    /// RCV.NXT is known: the first window, which a SYN or SYN-ACK of ours
+    /// carries, starts there.
     pub(crate) fn first_window_advertised(&mut self) {
-        self.rcv_wup = self.rcv_nxt;
-        self.rcv_adv = self.rcv_nxt.wrapping_add(u32::from(u16::MAX));
+        window::first_offer(self);
     }
 
     pub fn new_listener(id: u32, local_addr: [u8; 4], local_port: u16, backlog: usize) -> Self {
@@ -1522,6 +1534,7 @@ impl Tcb {
 
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
+        self.net = narf_lib::sysctl::tcp_net::of(net_ns_id);
         self.mem.set_net_ns(net_ns_id);
         if self.is_ipv6 {
             self.path_mtu6 = crate::ipv6_stack::path_mtu_to(net_ns_id, &self.remote_addr6);
@@ -2958,6 +2971,7 @@ pub struct TcpInfoSnapshot {
     pub notsent_bytes: u32,
     pub snd_wnd: u32,
     pub rcv_wnd: u32,
+    pub rcv_ssthresh: u32,
 }
 
 pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
@@ -3018,6 +3032,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         notsent_bytes: t.send_buf.len().min(u32::MAX as usize) as u32,
         snd_wnd: t.snd_wnd,
         rcv_wnd: t.rcv_wnd,
+        rcv_ssthresh: t.rcv_ssthresh.min(window::clamp(&t)),
     })
 }
 
@@ -3386,6 +3401,10 @@ pub struct ConnectOptions {
     pub inet6: bool,
     /// `sk_ipv6only` of that socket.
     pub v6only: bool,
+    /// `TCP_WINDOW_CLAMP`, 0 if it is not set.
+    pub window_clamp: u32,
+    /// `SO_RCVBUF` as `getsockopt` reports it, if the application set it.
+    pub rcvbuf: Option<u32>,
 }
 
 /// The ports of a namespace that sockets above this stack were bound to.
@@ -3512,6 +3531,7 @@ pub fn connect_start_in(
         tcb.nexthop = nexthop;
         tcb.oif = options.oif;
         tcb.priority = options.priority;
+        window::configure(&mut tcb, options.window_clamp, options.rcvbuf);
         tcb.route_by = options.route_by;
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
@@ -3845,6 +3865,7 @@ pub fn connect6_start_in(
         tcb.oif = options.oif;
         tcb.route_by = options.route_by;
         tcb.priority = options.priority;
+        window::configure(&mut tcb, options.window_clamp, options.rcvbuf);
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
         tcb.state = TcpState::SynSent;
@@ -4008,6 +4029,7 @@ pub fn connect_unheard_in(
         tcb.v4_mapped = options.inet6 && !tcb.is_ipv6;
         tcb.v6only = options.v6only;
         tcb.priority = options.priority;
+        window::configure(&mut tcb, options.window_clamp, options.rcvbuf);
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
         tcb.state = TcpState::SynSent;
@@ -4113,7 +4135,7 @@ pub fn recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
             super::mem::settle(&mut t);
             rcv_space_adjust(&mut t, n);
         }
-        (n, n > 0 && receive_window_update_due(&t))
+        (n, n > 0 && window::read_calls_for_ack(&mut t))
     };
     if window_update {
         send_ack(&arc, 0);
@@ -4438,7 +4460,7 @@ fn recv_errno_flags(
         }
         super::mem::settle(&mut t);
         rcv_space_adjust(&mut t, n);
-        let window_update = receive_window_update_due(&t);
+        let window_update = window::read_calls_for_ack(&mut t);
         drop(t);
         if window_update {
             send_ack(&arc, 0);
@@ -4794,6 +4816,7 @@ pub fn setsockopt_int(id: u32, opt: i32, val: i32) -> Result<(), ()> {
             t.rtt.rto_min_ns = val as u64 * 1_000;
         }
         TCP_DEFER_ACCEPT => t.defer_accept = defer::secs_to_retrans(val),
+        TCP_WINDOW_CLAMP => window::set_clamp(&mut t, val),
         TCP_THIN_LINEAR_TIMEOUTS => t.thin_linear_timeouts = val != 0,
         // Current Linux retains this legacy option as an accepted no-op.
         TCP_THIN_DUPACK => {}
@@ -4884,6 +4907,7 @@ pub fn getsockopt_int(id: u32, opt: i32) -> Result<i32, ()> {
         TCP_RTO_MAX_MS => (t.rtt.rto_max_ns / 1_000_000) as i32,
         TCP_RTO_MIN_US => (t.rtt.rto_min_ns / 1_000) as i32,
         TCP_DEFER_ACCEPT => defer::retrans_to_secs(t.defer_accept),
+        TCP_WINDOW_CLAMP => window::clamp(&t) as i32,
         TCP_THIN_LINEAR_TIMEOUTS => t.thin_linear_timeouts as i32,
         TCP_THIN_DUPACK => 0,
         TCP_NOTSENT_LOWAT => t.notsent_lowat as i32,
@@ -5601,6 +5625,7 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
         if ack_too { peer_tsval } else { 0 },
         policy,
     );
+    let window = window::syn_field(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
         &arc.lock(),
@@ -5608,7 +5633,7 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
         our_iss,
         if ack_too { ack } else { 0 },
         syn_flags(ack_too),
-        65535,
+        window,
         opts,
         &[],
         iface.offloads.tx_checksum,
@@ -5642,7 +5667,7 @@ fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
     };
     let (seq, ack, window, opt_bytes, dsack) = {
         let mut t = arc.lock();
-        let window = effective_advertised_window(&mut t);
+        let window = window::select(&mut t);
         let dsack = t.sack_book.dsack();
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
@@ -5764,7 +5789,7 @@ fn send_data(
     };
     let (ack, window, opt_bytes) = {
         let mut t = arc.lock();
-        let window = effective_advertised_window(&mut t);
+        let window = window::select(&mut t);
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         t.delayed_ack_deadline_cycles = 0;
@@ -5858,37 +5883,6 @@ fn mtu6(t: &Tcb) -> Option<u32> {
     link.into_iter().chain(path).min()
 }
 
-fn effective_advertised_window(t: &mut Tcb) -> u16 {
-    // `tcp_select_window`: closed for this once without memory. The next read
-    // opens it ([`receive_window_update_due`]), or a probe that finds memory.
-    let raw = match core::mem::take(&mut t.ack_no_memory) {
-        true => 0,
-        false => super::mem::offered_window(t),
-    };
-    t.rcv_wnd = raw;
-    // `tcp_select_window`: `tp->rcv_wup = tp->rcv_nxt` with every advertised
-    // window, which is every outbound ACK.
-    t.rcv_wup = t.rcv_nxt;
-    let edge = t.rcv_nxt.wrapping_add(raw);
-    if seq_gt(edge, t.rcv_adv) {
-        t.rcv_adv = edge;
-    }
-    t.opts.encode_our_window(raw)
-}
-
-/// Whether userspace has freed enough receive-buffer space to justify an
-/// immediate pure ACK/window update. `rcv_wnd` records the raw window carried
-/// by the most recent outbound segment. Waiting until at least one peer MSS
-/// has reopened avoids silly-window updates while still accumulating a series
-/// of small reads until forward progress can resume. A previously closed
-/// window is the exception: advertising even one freed byte promptly releases
-/// the peer from its exponentially backed-off persist probe timer.
-pub(crate) fn receive_window_update_due(t: &Tcb) -> bool {
-    let current = super::mem::offered_window(t);
-    let threshold = u32::from(t.opts.peer_mss.max(MIN_MSS));
-    current > t.rcv_wnd && (t.rcv_wnd == 0 || current >= t.rcv_wnd.saturating_add(threshold))
-}
-
 /// Microsecond clock for receive-buffer autotuning (`tp->tcp_mstamp`).
 fn mstamp_us() -> u64 {
     narf_scheduler::narf_time::monotonic_ns() / 1000
@@ -5921,6 +5915,8 @@ fn rcv_space_adjust(t: &mut Tcb, copied: usize) {
     let grown = grown.min(representable);
     if grown > limit {
         t.recv_buf.limit = grown as usize;
+        // "Make the window clamp follow along."
+        t.window_clamp = 0;
     }
 }
 
@@ -6338,7 +6334,7 @@ fn fire_retransmit(
         recovery::note_retransmit(&mut t, seq, end, false);
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
-        let window = effective_advertised_window(&mut t);
+        let window = window::select(&mut t);
         (seq, end, payload, fin, t.rcv_nxt, window, opts)
     };
     let iface = iface_for_tcb(&arc.lock());
@@ -6431,7 +6427,7 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         // connection is locked again.
         recovery::probe_sent(&mut t, false);
         super::mib::count(&t, super::mib::Mib::WinProbe, 1);
-        let window = effective_advertised_window(&mut t);
+        let window = window::select(&mut t);
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         // Zero-length probe at snd_una - 1 (Linux `tcp_xmit_probe_skb`): an
@@ -6540,7 +6536,7 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         t.tcp_timer_reduce();
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
-        let window = effective_advertised_window(&mut t);
+        let window = window::select(&mut t);
         (t.snd_una.wrapping_sub(1), window, opts, t.rcv_nxt)
     };
     let frame = build_tcb_frame(
@@ -7150,9 +7146,9 @@ fn send_data_queued(
     }
     let (ack, window, opt_bytes, owed, dsack) = {
         let mut t = arc.lock();
-        let owed = (t.rcv_wnd, t.rcv_wup, t.delayed_ack_deadline_cycles);
+        let owed = (window::last_offer(&t), t.delayed_ack_deadline_cycles);
         let dsack = t.sack_book.dsack();
-        let window = effective_advertised_window(&mut t);
+        let window = window::select(&mut t);
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         t.delayed_ack_deadline_cycles = 0;
@@ -7187,12 +7183,11 @@ fn send_data_queued(
     let mut t = arc.lock();
     if result == Err(TxRefusal::Busy) {
         if t.rcv_wup == ack {
-            t.rcv_wnd = owed.0;
-            t.rcv_wup = owed.1;
+            window::take_back(&mut t, owed.0);
         }
         t.sack_book.put_back(dsack);
         if t.delayed_ack_deadline_cycles == 0 {
-            t.delayed_ack_deadline_cycles = owed.2;
+            t.delayed_ack_deadline_cycles = owed.1;
             t.tcp_timer_reduce();
         }
         return result;
@@ -7578,6 +7573,8 @@ struct ListenerParams {
     way: Way,
     priority: u32,
     max_pacing_rate: u64,
+    window_clamp: u32,
+    rcvbuf: Option<u32>,
     port_sharing: PortSharing,
     timers: InheritedTimers,
     /// `TCP_SKB_CB(skb)->tcp_tw_isn`: our initial sequence number when the SYN
@@ -7596,6 +7593,8 @@ impl ListenerParams {
             way: Way { dif, ..way_of(&l) },
             priority: l.priority,
             max_pacing_rate: l.max_pacing_rate,
+            window_clamp: l.window_clamp,
+            rcvbuf: window::own_rcvbuf(&l),
             port_sharing: l.port_sharing,
             timers: InheritedTimers::of(&l),
             tw_isn,
@@ -7609,6 +7608,7 @@ impl ListenerParams {
         child.route_by = self.way.by;
         child.priority = self.priority;
         child.max_pacing_rate = self.max_pacing_rate;
+        window::configure(child, self.window_clamp, self.rcvbuf);
         // `__inet_inherit_port`.
         child.port_sharing = self.port_sharing;
         child.port_bound = true;
@@ -8110,8 +8110,8 @@ fn validate_incoming(
         false
     } else {
         // `tcp_sequence`. A FIN may lie just past the window, and with nothing
-        // left to read so may data, of which what fits is taken.
-        let window_end = receive_window_end(t);
+        // left to read so may data, which is taken whole.
+        let window_end = window::end(t);
         let data_end = end_seq.wrapping_sub(u32::from(hdr.flags & FLAG_FIN != 0));
         let beyond =
             seq_gt(seq, window_end) || (seq_gt(data_end, window_end) && t.recv_buf.has_data());
@@ -8194,18 +8194,6 @@ fn paws_failed(t: &mut Tcb, hdr: &TcpHeader, payload_len: usize, tsval: u32) -> 
     }
     mib::count(t, Mib::PawsEstab, 1);
     Some(Incoming::Ack(Mib::AckSkippedPaws))
-}
-
-/// The right edge of the window the peer may send into: the furthest one
-/// advertised (`Tcb::rcv_adv`), or further on with the space the reader freed
-/// since.
-fn receive_window_end(t: &Tcb) -> u32 {
-    let open = t.rcv_nxt.wrapping_add(t.recv_buf.window());
-    if seq_gt(t.rcv_adv, open) {
-        t.rcv_adv
-    } else {
-        open
-    }
 }
 
 /// [`ack_check`]'s verdict on an acknowledgement number.
@@ -8366,11 +8354,11 @@ fn check_req(
     if hdr.flags & FLAG_ACK != 0 && hdr.acknowledgement != t.iss.wrapping_add(1) {
         return ReqCheck::Reset;
     }
-    // `tcp_in_window` against the unscaled window of the SYN-ACK
+    // `tcp_in_window` against the window field of the SYN-ACK
     // (`tcp_synack_window`).
     let seq = hdr.sequence;
     let end_seq = seq.wrapping_add(seg_len(hdr, payload_len));
-    let win_end = t.rcv_nxt.wrapping_add(u32::from(u16::MAX));
+    let win_end = t.rcv_nxt.wrapping_add(t.rcv_wnd.min(u32::from(u16::MAX)));
     if paws {
         mib::count(t, Mib::PawsEstab, 1);
         return ReqCheck::Ack;
@@ -8523,7 +8511,7 @@ fn handle_rst(
             // TIME-WAIT answers no reset (`tcp_timewait_state_process`).
             let in_window = t.state != TcpState::TimeWait
                 && seq_geq(seg, t.rcv_nxt)
-                && seq_lt(seg, receive_window_end(&t));
+                && seq_lt(seg, window::end(&t));
             drop(t);
             if in_window {
                 send_challenge_ack(arc);
@@ -9350,7 +9338,7 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
         }
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
-        let window = effective_advertised_window(&mut t);
+        let window = window::select(&mut t);
         (seq, end, payload, fin, window, t.rcv_nxt, opts, counter)
     };
     let iface = iface_for_tcb(&arc.lock());
@@ -9404,7 +9392,7 @@ fn dsack_set(t: &mut Tcb, block: SackBlock) {
 /// `tcp_enter_quickack_mode` with `TCP_MAX_QUICKACKS`: the ACKs for the next
 /// segments are not delayed, up to 16 of them and no more than the window has
 /// pairs of segments.
-fn enter_quickack_mode(t: &mut Tcb) {
+pub(super) fn enter_quickack_mode(t: &mut Tcb) {
     let acks = match t.rcv_wnd / (2 * rcv_mss(t)) {
         0 => 2,
         acks => acks.min(16) as u8,
@@ -9444,22 +9432,20 @@ fn enqueue_recv(
     if let Some(tsecr) = tsecr.filter(|_| t.opts.timestamps_active) {
         rcv_rtt_measure_ts(&mut t, tsecr, payload.len());
     }
-    if !super::mem::may_queue_segment(&mut t, seq, payload.len()) {
+    let len = payload.len() as u32;
+    let end = seq.wrapping_add(len);
+    if !window::admits(&mut t, seq, end)
+        || !super::mem::may_queue_segment(&mut t, seq, payload.len())
+    {
         // A D-SACK is about the latest segment. What of this one was here
         // already is named all the same.
         t.sack_book.set_dsack(None);
-        let next = t.rcv_nxt;
-        if seq_lt(seq, next) {
-            let old = SackBlock {
-                left: seq,
-                right: next,
-            };
-            dsack_set(&mut t, old);
+        if let Some(block) = window::known_part(&t, seq) {
+            dsack_set(&mut t, block);
         }
         return false;
     }
     let before = t.rcv_nxt;
-    let end = seq.wrapping_add(payload.len() as u32);
     // `TCP_SKB_CB(skb)->has_rxtstamp`: `skb->tstamp` / `skb_hwtstamps`.
     super::tstamp::note_rx(&mut t, seq, payload.len());
     // `tp->rx_opt.dsack = 0`: a D-SACK is about the latest segment.
@@ -9476,8 +9462,9 @@ fn enqueue_recv(
     }
     if new_rcv != before {
         // "RFC5681. 4.2. SHOULD send immediate ACK, when gap in queue is
-        // filled", in part too (`__tcp_ack_snd_check`).
-        t.ack_now = gap;
+        // filled", in part too (`__tcp_ack_snd_check`), and one that says that
+        // there is no memory left.
+        t.ack_now = gap || t.ack_no_memory;
         // Contiguous bytes advanced — clear SACK ranges fully
         // covered.
         t.sack_book.prune_to(new_rcv);
@@ -9485,10 +9472,13 @@ fn enqueue_recv(
         // window of in-sequence data takes at least a round trip to arrive.
         let wnd = t.rcv_wnd;
         t.rcv_space.measure_window(new_rcv, wnd, mstamp_us());
+        if len >= 128 {
+            window::grow(&mut t, len);
+        }
     } else if let Some((left, right)) = queued.sack {
-        // Out-of-order segment: report what is held of it. One dropped for
-        // want of a window or of memory is held nowhere, and is not SACKed.
+        // Out-of-order segment: report what is held of it.
         t.sack_book.add_range(left, right);
+        window::grow(&mut t, len);
     }
     t.rcv_nxt = new_rcv;
     if !seq_lt(before, end) {
@@ -9500,7 +9490,6 @@ fn enqueue_recv(
     // capped at our advertised MSS. A GRO-merged segment carries many wire
     // segments; Linux reads its `gso_size`, and the cap gives the same answer
     // for a flow of full-sized segments.
-    let len = payload.len() as u32;
     if len >= rcv_mss(&t) {
         t.rcv_mss_seen = len.min(u32::from(t.opts.our_mss.max(MIN_MSS)));
     }
@@ -9567,10 +9556,11 @@ enum AckNeed {
     Now,
 }
 
-/// Receive window as it stood when the segment arrived: `(rcv_nxt, free)`.
+/// The receive window as it stood when the segment arrived: RCV.NXT and how much
+/// the peer may send.
 fn rcv_window(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> (u32, u32) {
     let t = arc.lock();
-    (t.rcv_nxt, t.recv_buf.window())
+    (t.rcv_nxt, window::receive_window(&t))
 }
 
 fn ack_need(hdr: &TcpHeader, payload_len: usize, advanced: bool, win: (u32, u32)) -> AckNeed {
@@ -9598,7 +9588,7 @@ fn ack_need(hdr: &TcpHeader, payload_len: usize, advanced: bool, win: (u32, u32)
 /// `icsk_ack.rcv_mss`: the measured peer segment size, or before any data
 /// `tcp_initialize_rcv_mss`'s `min(advmss, rcv_wnd / 2, TCP_MSS_DEFAULT)`
 /// floored at `TCP_MIN_MSS`.
-fn rcv_mss(t: &Tcb) -> u32 {
+pub(super) fn rcv_mss(t: &Tcb) -> u32 {
     if t.rcv_mss_seen != 0 {
         return t.rcv_mss_seen;
     }
@@ -9700,7 +9690,7 @@ pub fn __install_test_tcb_in(
     tcb.snd_una = iss;
     tcb.snd_nxt = iss;
     tcb.rcv_nxt = 0x20000;
-    tcb.rcv_adv = tcb.rcv_nxt.wrapping_add(u32::from(u16::MAX));
+    tcb.rcv_adv = tcb.rcv_nxt.wrapping_add(tcb.rcv_wnd);
     tcb.snd_wnd = 65535;
     tcb.send_buf.unacked_head_seq = iss;
     let (id, _arc) = install_tcb(tcb);

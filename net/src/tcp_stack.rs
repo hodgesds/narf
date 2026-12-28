@@ -51,7 +51,7 @@ pub use crate::tcp::core::{
     tick_retransmit, writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION, TCP_CORK,
     TCP_DEFER_ACCEPT, TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2,
     TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_RTO_MAX_MS, TCP_RTO_MIN_US,
-    TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
+    TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT, TCP_WINDOW_CLAMP,
 };
 pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
 pub use crate::tcp::core::{set_tls_tx, tls_sock_info, TlsSockInfo};

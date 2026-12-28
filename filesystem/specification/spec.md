@@ -5146,7 +5146,9 @@ namespace (`narf_lib::sysctl::conntrack::of`), with Linux's defaults in a new
 one. Their files (`narf_userspace::conntrack_sysctl`) belong to the namespace's
 root (`net_ctl_set_ownership`), and `CAP_NET_ADMIN` over it is as good
 (`net_ctl_permissions`). There is nothing for features that connection tracking
-does not have.
+does not have. `/proc/sys/net/ipv4/tcp_shrink_window` and
+`tcp_workaround_signed_windows` are of the same kind (`narf_lib::sysctl::tcp_net::of`,
+`narf_userspace::tcp_net_files`).
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or

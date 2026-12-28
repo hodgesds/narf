@@ -5047,9 +5047,12 @@ TCP options configured before a wired `connect` or `listen` are applied when
 the TCB is created. Accepted sockets inherit the listener's option state and
 apply the transport-effective values to the accepted child TCB.
 The pre-connect `TCP_SYNCNT` value is passed into active-open TCB creation.
-`TCP_NOTSENT_LOWAT`, `TCP_DEFER_ACCEPT`, and `TCP_THIN_LINEAR_TIMEOUTS` are
-forwarded to live TCBs and control write backpressure, accept readiness, and
-RTO backoff respectively. `TCP_THIN_DUPACK` matches current Linux as an
+`TCP_NOTSENT_LOWAT`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`, and
+`TCP_THIN_LINEAR_TIMEOUTS` are forwarded to live TCBs and control write
+backpressure, accept readiness, the largest window offered, and RTO backoff
+respectively. A connection reads its own `TCP_WINDOW_CLAMP`, which is at most its
+receive buffer; one that is opened later starts with it and with `SO_RCVBUF`, so
+that its SYN offers no more. `TCP_THIN_DUPACK` matches current Linux as an
 accepted no-op that reads back zero.
 
 The TCP socket-option compatibility surface validates and round-trips Linux

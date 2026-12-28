@@ -2664,7 +2664,7 @@ was dropped. The peer's FIN drops all of them.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
 IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
-64 KiB window the SYN-ACK advertised, with a timestamp that fails PAWS or with
+window field of the SYN-ACK, with a timestamp that fails PAWS or with
 an echo no SYN-ACK of ours carried with an ACK, a RST that fails any check is
 ignored, and none of these changes the child. A peer that sends its SYN again
 gets the SYN-ACK again at once; another SYN in the window, with or without an
@@ -2705,8 +2705,8 @@ SYN, or an echo of a timestamp none of its SYNs carried, and goes on waiting
 (`tcp_rcv_synsent_state_process`); the first wrong acknowledgement brings the
 next SYN forward to two jiffies from then. Every other segment without RST
 passes `tcp_validate_incoming`'s checks before it is processed, for IPv4 and
-IPv6 alike: PAWS, a sequence number within the advertised window (and no data
-past it while there is data left to read), no SYN, and an acknowledgement
+IPv6 alike: PAWS, a sequence number within the receive window (and no data
+past it while there is data left to read, `tcp_sequence`), no SYN, and an acknowledgement
 number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
 highest sequence number sent (RFC 5961 §5.2). A segment that fails changes
 nothing, `ts_recent` included, and is answered with the current ACK. Dropped in
@@ -2719,9 +2719,13 @@ connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
 limit) a second for the host. TIME-WAIT answers every segment but a reset and a
 bare ACK at `RCV.NXT` under the same limit, and a reset that fails PAWS does not
 end it (`tcp_timewait_state_process`). `tcp::mib` counts refusals, challenge
-ACKs and the answers held back. The advertised window ends at the furthest edge
-any ACK of ours carried (`Tcb::rcv_adv`): a smaller `SO_RCVBUF` since does not
-move it back. The peer's window in a SYN or SYN-ACK is taken as it stands, never
+ACKs and the answers held back. The receive window is what is left of the last
+window that was sent (`Tcb::rcv_adv` is its edge, `tcp::window`). A segment that
+starts in it is taken whole, also past the edge when there is nothing left to
+read: `RCV.NXT` is beyond the edge then and the window closed until the next one is
+sent, so a connection holds no more than `sk_rcvbuf` and one segment. With a closed
+window data is dropped (`TCPZeroWindowDrop`) and answered at once; a FIN without data
+is taken. The peer's window in a SYN or SYN-ACK is taken as it stands, never
 scaled (RFC 7323 §2.2), and one without an MSS option stands for 536 bytes, over
 IPv6 for 1220.
 A pure ACK is numbered with the highest sequence number sent, or with the end
@@ -3558,10 +3562,22 @@ fills, so an interrupted producer cannot strand descriptors indefinitely.
 The legacy `connect_in` / `send` / `recv` / `shutdown` (`Result<_, ()>`)
 remain for in-kernel callers that do not report errors.
 
-Successful `recv` / `recv_errno` calls track the last raw receive window sent
-on the connection. Once application reads cumulatively reopen at least one
-peer MSS, the stack emits an immediate pure ACK/window update; a sender is not
-left waiting for its persist timer after userspace has drained a full buffer.
+`tcp::window::select` picks the window of every segment that is sent, as
+`tcp_select_window` does. It is the free part of the receive buffer, at most
+`TCP_WINDOW_CLAMP` and what the window scale can say, and grows by two segments, or
+twice the size of a large one, with each that arrives (`rcv_ssthresh`,
+`tcp_grow_window`), down to four segments while TCP is short of memory. Less than a
+segment, or than a sixteenth of the buffer, is offered as 0. What was offered is not
+taken back, by a smaller `SO_RCVBUF` neither, unless `net.ipv4.tcp_shrink_window` is 1
+and the window has a scale, or there was no memory for the segment that is answered:
+that ACK closes the window. `TCPFromZeroWindowAdv`, `TCPToZeroWindowAdv` and
+`TCPWantZeroWindowAdv` count these. A `recv` that lets the window become at least twice
+what is left of it sends an ACK at once (`__tcp_cleanup_rbuf`), so a sender is not left
+waiting for its persist timer after userspace has drained a full buffer.
+A SYN and a SYN-ACK offer the whole segments that the buffer has room for, up to 65535
+bytes (`tcp_select_initial_window`); `net.ipv4.tcp_workaround_signed_windows` bounds them,
+and every window without a scale, to 32767. Both sysctls are per network namespace
+(`narf_lib::sysctl::tcp_net`).
 
 Timestamps (`tcp::tstamp`): the segment holding a request's key carries it
 on every transmission (`tcp_fragment_tstamp` / `tcp_gso_tstamp` keep it with

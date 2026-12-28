@@ -2606,7 +2606,7 @@ struct NetlinkUserPacket {
 }
 
 /// The options that a TCB takes as a number, as `options` stores them.
-fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
+fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 15] {
     [
         (narf_net::tcp_stack::TCP_NODELAY, opts.tcp_nodelay as i32),
         (narf_net::tcp_stack::TCP_KEEPALIVE, opts.keepalive as i32),
@@ -2628,6 +2628,10 @@ fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
         (
             narf_net::tcp_stack::TCP_DEFER_ACCEPT,
             opts.tcp_defer_accept as i32,
+        ),
+        (
+            narf_net::tcp_stack::TCP_WINDOW_CLAMP,
+            opts.tcp_window_clamp as i32,
         ),
         (
             narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS,
@@ -10352,6 +10356,7 @@ impl SocketFile {
                         TCP_RTO_MAX_MS => Some(narf_net::tcp_stack::TCP_RTO_MAX_MS),
                         TCP_RTO_MIN_US => Some(narf_net::tcp_stack::TCP_RTO_MIN_US),
                         TCP_DEFER_ACCEPT => Some(narf_net::tcp_stack::TCP_DEFER_ACCEPT),
+                        TCP_WINDOW_CLAMP => Some(narf_net::tcp_stack::TCP_WINDOW_CLAMP),
                         TCP_THIN_LINEAR_TIMEOUTS => {
                             Some(narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS)
                         }
@@ -11123,7 +11128,22 @@ impl SocketFile {
             }
             (IPPROTO_TCP, TCP_LINGER2) => write_u32(buf, opts.tcp_linger2 as u32),
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => write_u32(buf, opts.tcp_defer_accept),
-            (IPPROTO_TCP, TCP_WINDOW_CLAMP) => write_u32(buf, opts.tcp_window_clamp),
+            (IPPROTO_TCP, TCP_WINDOW_CLAMP) => {
+                let own = opts.tcp_window_clamp;
+                drop(opts);
+                // A connection has one of its own, at most the buffer
+                // (`tcp_init_buffer_space`).
+                let tcb = match &*self.state.lock() {
+                    SocketState::InetWired { tcb_id, .. }
+                    | SocketState::Inet6Wired { tcb_id, .. } => Some(*tcb_id),
+                    _ => None,
+                };
+                let of_tcb = tcb.and_then(|id| {
+                    let option = narf_net::tcp_stack::TCP_WINDOW_CLAMP;
+                    narf_net::tcp_stack::getsockopt_int(id, option).ok()
+                });
+                write_u32(buf, of_tcb.map_or(own, |clamp| clamp as u32))
+            }
             (IPPROTO_TCP, TCP_INFO) => {
                 // Nothing here comes from `options`, which `state` is not
                 // taken under.
@@ -11171,6 +11191,7 @@ impl SocketFile {
                     put32(&mut info, 20, t.rcv_mss);
                     put32(&mut info, 24, t.unacked);
                     put32(&mut info, 60, t.pmtu);
+                    put32(&mut info, 64, t.rcv_ssthresh);
                     put32(&mut info, 68, t.rtt_us);
                     put32(&mut info, 72, t.rttvar_us);
                     put32(&mut info, 76, t.snd_ssthresh);

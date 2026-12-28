@@ -422,7 +422,8 @@ impl RecvBuf {
     /// Accept a segment of length `data.len()` starting at `seq`.
     /// If it's contiguous with `rcv_nxt` it lands directly in
     /// `in_order`; otherwise it goes into the out-of-order pool. The caller
-    /// has made room for it ([`Self::can_ingest`]).
+    /// has seen that it is within the receive window (`tcp::window`), and has
+    /// made room for it ([`Self::can_ingest`]).
     pub fn queue(&mut self, mut seq: u32, mut data: &[u8], rcv_nxt: u32) -> Queued {
         let mut out = Queued {
             rcv_nxt,
@@ -445,16 +446,7 @@ impl RecvBuf {
             out.note_dup(seq, seq.wrapping_add(data.len() as u32));
             return out;
         }
-        // Clamp to the window's right edge, `rcv_nxt + window()`, so
-        // in-order + out-of-order bytes never exceed the buffer.
-        let offset = seq.wrapping_sub(rcv_nxt) as usize;
-        let window = self.window() as usize;
-        if offset >= window {
-            return out;
-        }
-        let take = data.len().min(window - offset);
-        let data = &data[..take];
-
+        let offset = seq.wrapping_sub(rcv_nxt);
         if offset == 0 {
             let before = self.received;
             self.in_order.extend(data);
@@ -462,8 +454,8 @@ impl RecvBuf {
             self.drain_ofo(rcv_nxt.wrapping_add(data.len() as u32), &mut out);
             out.rcv_nxt = rcv_nxt.wrapping_add((self.received - before) as u32);
         } else {
-            self.insert_ofo(self.received + offset as u64, data, &mut out);
-            out.sack = Some((seq, seq.wrapping_add(take as u32)));
+            self.insert_ofo(self.received + u64::from(offset), data, &mut out);
+            out.sack = Some((seq, seq.wrapping_add(data.len() as u32)));
         }
         out
     }
@@ -484,6 +476,12 @@ impl RecvBuf {
     pub fn can_ingest(&self, len: usize, in_order: bool) -> bool {
         let overhead = if in_order { 0 } else { OFO_RUN_OVERHEAD };
         self.charged() + len + overhead <= self.rcvbuf()
+    }
+
+    /// `sk_rmem_alloc > sk_rcvbuf`: more is held than the limit, since a
+    /// segment is taken whole.
+    pub fn is_past_limit(&self) -> bool {
+        self.charged() > self.rcvbuf()
     }
 
     /// Give a run's memory back that has left `ofo`.

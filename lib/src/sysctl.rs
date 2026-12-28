@@ -22,6 +22,8 @@
 //!
 //! Add to this module only when a knob genuinely spans that boundary.
 
+pub mod tcp_net;
+
 /// `net.core.*` tunables that span the procfs/datapath boundary.
 pub mod core {
     use core::sync::atomic::{AtomicU32, Ordering};

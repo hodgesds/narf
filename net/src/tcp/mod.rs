@@ -20,6 +20,7 @@
 //! - [`mib`] — the `TcpExt` counters of `/proc/net/netstat`.
 //! - [`defer`] — `TCP_DEFER_ACCEPT`.
 //! - [`listing`] — what `/proc/net/tcp` and `sock_diag` say of a connection.
+//! - `window` — the window offered to the peer, and what it lets in.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
 //!   `tcp_listen` / `tcp_connect` / `tcp_send` / etc. public API.
@@ -44,3 +45,4 @@ pub mod socket_buf;
 pub mod state_machine;
 mod syncookies;
 pub mod tstamp;
+pub(crate) mod window;

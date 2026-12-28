@@ -1667,29 +1667,29 @@ fn tcp_e2e_zero_window() -> Result<(), &'static str> {
         (t.recv_buf.window(), t.recv_buf.limit, t.opts.our_wscale)
     })
     .ok_or("server gone")?;
-    // A window below one scaling unit legitimately advertises as zero.
+    // What was offered can be sent, to the last scaling unit.
     if room >= 1 << wscale {
         return Err("zero window advertised while receive buffer had room");
     }
-    // Probe a few times while still closed: nothing may be accepted beyond
-    // the buffer limit.
+    // Probe a few times while still closed: nothing is accepted then. Each
+    // window was rounded up to a scaling unit, which is all that is held past
+    // the limit.
+    let held = || __with_tcb(c.server, |t| t.recv_buf.queued()).ok_or("server gone");
+    let before = held()?;
     for _ in 0..4 {
         advance_clock();
         while deliver_one() {}
     }
-    let used = __with_tcb(c.server, |t| {
-        t.recv_buf.limit - t.recv_buf.free_window() as usize
-    })
-    .ok_or("server gone")?;
-    if used > limit {
-        return Err("receiver accepted data beyond its buffer");
+    if held()? != before || before > limit + limit / 8 {
+        return Err("receiver accepted data beyond its window");
     }
 
     // Phase 2: the first application read must immediately advertise the
-    // reopened window. Waiting for a persist probe here limits a real receiver
-    // to roughly one receive-buffer window per probe interval.
+    // reopened window, if it makes room for a sixteenth of the buffer. Waiting for
+    // a persist probe here limits a real receiver to roughly one receive-buffer
+    // window per probe interval.
     clear_log();
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     let first = recv(c.server, &mut buf).map_err(|_| "initial window-opening recv failed")?;
     if first == 0 {
         return Err("initial window-opening recv returned no data");

@@ -245,6 +245,7 @@ impl SocketFile {
 
     /// What the connection of this socket, which is `bound`, is opened by.
     fn tcp_connect_options(&self, bound: Option<SocketAddr>) -> ConnectOptions {
+        const SOCK_RCVBUF_LOCK: i32 = 2;
         let port_sharing = self.tcp_port_sharing();
         let o = self.options.lock();
         ConnectOptions {
@@ -257,6 +258,8 @@ impl SocketFile {
             port_sharing,
             inet6: self.family() == AF_INET6,
             v6only: o.ipv6_v6only,
+            window_clamp: o.tcp_window_clamp,
+            rcvbuf: (o.ext.buf_lock & SOCK_RCVBUF_LOCK != 0).then_some(o.rcvbuf),
             ..Default::default()
         }
     }

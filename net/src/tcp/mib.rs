@@ -56,6 +56,15 @@ pub enum Mib {
     /// `TCPDeferAcceptDrop`: answers without data that `TCP_DEFER_ACCEPT` held
     /// back.
     DeferAcceptDrop,
+    /// `TCPZeroWindowDrop`: segments dropped because the window was closed.
+    ZeroWindowDrop,
+    /// `TCPFromZeroWindowAdv`: windows offered after a closed one.
+    FromZeroWindowAdv,
+    /// `TCPToZeroWindowAdv`: closed windows after an open one.
+    ToZeroWindowAdv,
+    /// `TCPWantZeroWindowAdv`: times the window would have been closed, had it not
+    /// been offered before.
+    WantZeroWindowAdv,
     /// `TCPOFOQueue`: segments queued past a gap.
     OfoQueue,
     /// `TCPOFOMerge`: pieces past a gap dropped because others hold their
@@ -173,6 +182,10 @@ const NAMES: [&str; COUNT] = [
     "TCPReqQFullDoCookies",
     "TCPReqQFullDrop",
     "TCPDeferAcceptDrop",
+    "TCPZeroWindowDrop",
+    "TCPFromZeroWindowAdv",
+    "TCPToZeroWindowAdv",
+    "TCPWantZeroWindowAdv",
     "TCPOFOQueue",
     "TCPOFOMerge",
     "TCPRcvCollapsed",

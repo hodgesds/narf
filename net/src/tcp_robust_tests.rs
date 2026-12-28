@@ -42,8 +42,10 @@ use crate::tcp::options::{
 use crate::tcp::recovery::{CaState, XmitTimer};
 use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
+use crate::tcp::window::receive_window;
 
 mod dual_stack;
+mod window;
 
 static CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
@@ -1551,52 +1553,6 @@ fn smoke_challenge_ack_limits_are_sysctls() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_challenge_ack_limits_are_sysctls);
 
-/// `tcp_sequence`: a segment that reaches past the advertised window is
-/// refused while there is data left to read, and otherwise cut to what fits.
-fn smoke_segment_across_the_window_edge() -> TestResult {
-    const IFACE: &str = "tcp-rob-edge";
-    const PORT: u16 = 40_129;
-    const RCV: u32 = 0x20000;
-    let local = [10, 0, 135, 1];
-    let peer = reset(IFACE, local);
-    let id = established(local, PORT, peer, 80);
-    let _ = __with_tcb_mut(id, |t| {
-        t.recv_buf.limit = 4_096;
-        t.rcv_adv = t.rcv_nxt;
-        t.rcv_wup = t.rcv_nxt;
-    });
-    let data = vec![0x33u8; 5_000];
-    let segment = |seq, len| {
-        inject(Seg {
-            flags: FLAG_ACK,
-            ack: 0x10000,
-            payload: &data[..len],
-            ..syn(local, PORT, peer, 80, seq)
-        });
-    };
-    let rcv_nxt = || __with_tcb(id, |t| t.rcv_nxt.wrapping_sub(RCV));
-    segment(RCV, 1_000);
-    let _ = drain();
-    let refused = counted([Mib::BeyondWindow], || segment(RCV + 1_000, 4_000));
-    let answers = tcp_frames(&drain()).len();
-    let after_refusal = rcv_nxt();
-    let mut buf = vec![0u8; 1_000];
-    let read = recv_errno(id, &mut buf);
-    let taken = counted([Mib::BeyondWindow], || segment(RCV + 1_000, 5_000));
-    let after_all = rcv_nxt();
-    tcp_core::remove_tcb(id);
-    let _ = drain();
-    iface::unregister(IFACE);
-    if refused != [1] || answers != 1 || after_refusal != Some(1_000) {
-        return TestResult::Fail("a segment past the window was not refused with an ACK");
-    }
-    if read != Ok(1_000) || taken != [0] || after_all != Some(1_000 + 4_096) {
-        return TestResult::Fail("with nothing left to read, what fits was not taken");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("net/tcp/robust", smoke_segment_across_the_window_edge);
-
 /// `tcp_established_options`: when data goes out before the ACK, the D-SACK
 /// block rides on its first segment, within the MSS, and on no other.
 fn smoke_dsack_goes_out_with_data() -> TestResult {
@@ -1900,8 +1856,8 @@ fn smoke_smaller_receive_buffer_keeps_the_advertised_window() -> TestResult {
         payload,
         ..syn(local, PORT, peer, 80, seq)
     };
-    // Data past a gap is acknowledged at once, which advertises the window:
-    // the whole buffer, then the smaller one.
+    // Data past a gap is acknowledged at once, which advertises the window: the
+    // whole buffer, and the same again when the buffer is smaller.
     inject(segment(RCV + 100, UNA, b"a"));
     let full = __with_tcb(id, |t| t.rcv_wnd).unwrap_or(0);
     if tcp_core::set_buffer_limits(id, None, Some(8_192)).is_err() {
@@ -1909,8 +1865,8 @@ fn smoke_smaller_receive_buffer_keeps_the_advertised_window() -> TestResult {
     }
     inject(segment(RCV + 200, UNA, b"b"));
     let small = __with_tcb(id, |t| t.rcv_wnd);
-    if full <= 200_000 || small != Some(4_096) {
-        return TestResult::Fail("setup: the two windows were not advertised");
+    if full <= 200_000 || small != Some(full) {
+        return TestResult::Fail("a smaller buffer took back what was offered");
     }
     if send(id, &[7; 100]) != Ok(100) {
         return TestResult::Fail("setup: send failed");
@@ -2594,13 +2550,16 @@ kernel_test_in!(
 
 // ── Resets (RFC 5961) ───────────────────────────────────────────────────
 
-/// Fill the receive buffer so the advertised window is 0.
+/// Send all that the receive window has room for, until it is 0.
 fn fill_receive_window(id: u32, local: [u8; 4], lport: u16, peer: [u8; 4], pport: u16) {
-    let (mut seq, limit) = __with_tcb(id, |t| (t.rcv_nxt, t.recv_buf.limit)).unwrap_or((0, 0));
     let chunk = [0x11u8; 1400];
-    let mut left = limit;
-    while left > 0 {
-        let n = left.min(chunk.len());
+    let window = || __with_tcb(id, |t| (t.rcv_nxt, receive_window(t))).unwrap_or((0, 0));
+    for _ in 0..1_000 {
+        let (seq, left) = window();
+        if left == 0 {
+            break;
+        }
+        let n = chunk.len().min(left as usize);
         inject(Seg {
             src: peer,
             dst: local,
@@ -2613,8 +2572,6 @@ fn fill_receive_window(id: u32, local: [u8; 4], lport: u16, peer: [u8; 4], pport
             options: Vec::new(),
             payload: &chunk[..n],
         });
-        seq = seq.wrapping_add(n as u32);
-        left -= n;
     }
 }
 
@@ -2627,7 +2584,7 @@ fn smoke_exact_rst_accepted_with_zero_window() -> TestResult {
     let peer = reset("tcp-rob-rst0", local);
     let id = established(local, 40_002, peer, 80);
     fill_receive_window(id, local, 40_002, peer, 80);
-    if __with_tcb(id, |t| t.recv_buf.window()).unwrap_or(1) != 0 {
+    if __with_tcb(id, receive_window) != Some(0) {
         return TestResult::Fail("setup: the receive window did not close");
     }
     let (rcv_nxt, queued) =
@@ -6184,7 +6141,7 @@ fn smoke_dsack_is_sent_once() -> TestResult {
     if __with_tcb(id, |t| t.rcv_nxt) != Some(0x20000 + 360) {
         return TestResult::Fail("the stream was not put together");
     }
-    let _ = __with_tcb_mut(id, |t| t.recv_buf.limit = t.recv_buf.in_order_len());
+    let _ = __with_tcb_mut(id, |t| t.rcv_adv = t.rcv_nxt);
     if arrive(360, 400) != Some(Vec::new()) {
         return TestResult::Fail("data dropped for want of a window was SACKed");
     }
@@ -6541,12 +6498,17 @@ fn smoke_tcp_receive_stops_at_tcp_mem() -> TestResult {
             at = next;
         }
         check(
+            __with_tcb(id, |t| t.rcv_wnd) == Some(0),
+            "the ACK of a segment without memory left the window open",
+        )?;
+        let refused = mib::get(0, Mib::BeyondWindow);
+        check(
             arrive(at) == (at, at as usize) && at < 8 * LEN,
             "segments were queued past tcp_mem[2]",
         )?;
         check(
-            __with_tcb(id, |t| t.rcv_wnd) == Some(0),
-            "the ACK of a segment without memory left the window open",
+            mib::get(0, Mib::BeyondWindow) == refused + 1,
+            "the closed window let a segment in while there was data to read",
         )?;
         let after = crate::sk_mem::mib_in(0);
         check(
