@@ -1204,6 +1204,17 @@ where
     kobj.store_attrs.lock().insert(name, Arc::new(store));
 }
 
+/// Add a text attribute that can only be written, declared with `mode` (as
+/// `DRIVER_ATTR_WO`, 0200). Reading it is refused, as kernfs refuses to open a
+/// file for reading that nobody may read.
+pub fn kobject_add_store_attr<G>(kobj: &Kobject, name: &'static str, mode: u16, store: G)
+where
+    G: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
+{
+    kobj.modes.lock().insert(name, mode);
+    kobject_add_fallible_writable_attr(kobj, name, || Err(FsError::PermissionDenied), store);
+}
+
 /// [`kobject_add_writable_attr`] for an attribute that every network namespace has
 /// for itself: both functions get the namespace whose sysfs the file is in.
 pub(crate) fn kobject_add_net_attr(
@@ -7570,8 +7581,21 @@ impl SysAttrFile {
         }
     }
 
+    /// `kernfs_get_active`: whether the attribute this file was opened for is
+    /// still there. One that came back under its name is another one.
+    fn active(&self) -> Result<(), FsError> {
+        let events = self.kobj.attr_events.lock().get(self.attr_name).cloned();
+        let same = events.is_some_and(|events| Arc::ptr_eq(&events, &self.events));
+        if same && self.kobj.attrs.lock().contains_key(self.attr_name) {
+            Ok(())
+        } else {
+            Err(FsError::NoDevice)
+        }
+    }
+
     /// The attribute's text, for a read at `offset`.
     fn show(&self, offset: u64) -> Result<String, FsError> {
+        self.active()?;
         if let Some(attr) = self.kobj.net_attr(self.attr_name) {
             return Ok((attr.show)(self.net_ns));
         }
@@ -7693,6 +7717,9 @@ impl FileOps for SysAttrFile {
     /// command line alone (Linux `kernfs_fop_open`).
     /// Linux ref: `sysfs_kf_write` (fs/sysfs/file.c:160).
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        if let Err(gone) = self.active() {
+            return Box::pin(async move { Err(gone) });
+        }
         let mode = self.kobj.attr_mode(self.attr_name);
         if mode.is_some_and(|mode| mode & 0o222 == 0) {
             return Box::pin(async { Err(FsError::PermissionDenied) });
