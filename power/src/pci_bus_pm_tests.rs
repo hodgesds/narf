@@ -206,6 +206,13 @@ fn smoke_pci_bus_pm_bare_function_stays_in_d0() -> TestResult {
     let idle = fixture(5, Kind::Bare, true, 0x0002);
     kt_assert_eq!(idle.suspend(|_| {}), [Op::Disable, Op::Save]);
     kt_assert_eq!(idle.resume(), [Op::Restore, Op::Reenable]);
+
+    // `driver_pm` put it into D3hot before the phases, and takes it out after.
+    let low = |f: &Fixture| *f.model.pmcsr.lock() = 0x000b;
+    kt_assert_eq!(idle.suspend(low), [Op::Disable]);
+    kt_assert_eq!(idle.state(), 3);
+    kt_assert!(idle.resume().is_empty());
+    kt_assert_eq!(idle.state(), 3);
     TestResult::Pass
 }
 kernel_test_in!(

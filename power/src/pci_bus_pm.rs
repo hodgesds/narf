@@ -28,7 +28,8 @@
 //!   may not master the bus. When such a driver has left bus mastering on, it
 //!   may still have transfers to it, and the function is left alone.
 //! - A display function with a driver ([`Kind::Left`]) is its driver's
-//!   business. Its ports stay in D0 while it does.
+//!   business, and so is one that its driver put to sleep before the bus ever
+//!   saw it. Its ports stay in D0 while it does.
 //!
 //! A driver that uses [`crate::pci_pm::PciSystemPm`] has all this already, and
 //! gets no second one.
@@ -140,7 +141,10 @@ impl FunctionPm {
     /// has the power of.
     fn enter_sleep(&self, sleep: impl FnOnce(&PciDevPm)) {
         self.pci.refresh_current_state();
-        if self.kind == Kind::Driver && self.pci.driver_left_low_power() {
+        // Without a registration the driver may still have another hook that
+        // ran earlier, like `driver_pm`.
+        let has_driver = self.kind == Kind::Driver || (self.kind == Kind::Bare && self.driven);
+        if has_driver && self.pci.driver_left_low_power() {
             self.hands_off.store(true, Ordering::Release);
         }
         if !self.hands_off() {
@@ -245,8 +249,14 @@ impl DevicePmOps for FunctionPm {
     }
 }
 
-/// A display function with a driver. Only its ports have to know whether it
-/// still runs.
+/// Whether the function is below D0. Without the capability there is only D0.
+fn asleep(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> bool {
+    use narf_bus::pci::{power_state, PciPowerState};
+    power_state(cap, device).is_ok_and(|state| state != Some(PciPowerState::D0))
+}
+
+/// A function that is its driver's business. Only its ports have to know
+/// whether it still runs.
 #[derive(Debug)]
 struct LeftAlone {
     cap: Cap<BusDeviceCap, Write>,
@@ -255,11 +265,7 @@ struct LeftAlone {
 
 impl LeftAlone {
     fn tell_the_port(&self) -> PmResult {
-        use narf_bus::pci::PciPowerState;
-        // Without the capability there is only D0.
-        let asleep = narf_bus::pci::power_state(&self.cap, &self.device)
-            .is_ok_and(|state| state != Some(PciPowerState::D0));
-        if !asleep {
+        if !asleep(&self.cap, &self.device) {
             crate::pci_pm::keep_port_in_d0(&self.device);
         }
         Ok(())
@@ -342,7 +348,16 @@ pub(crate) fn attach() {
             let driven = bound.iter().any(|(d, _)| d.addr == device.addr);
             let port = ports && narf_bus::pci_state::is_port_function(&device);
             let owners = device_pm::owners(device.addr);
-            let kind = kind_of(port, device.id.class, &owners, driven);
+            let kind = match kind_of(port, device.id.class, &owners, driven) {
+                // Its driver put it to sleep before the bus ever saw it, and
+                // setting it up here would wake it.
+                Kind::Bare
+                    if driven && PciDevPm::find(&device).is_none() && asleep(&cap, &device) =>
+                {
+                    Kind::Left
+                }
+                kind => kind,
+            };
             let pci = (kind != Kind::Left).then(|| PciDevPm::of(cap, device));
             (addr, device, kind, driven, pci)
         })
