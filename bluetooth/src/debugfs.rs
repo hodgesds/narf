@@ -258,17 +258,17 @@ fn refresh() {
     let Some(bt) = bt_dir() else {
         return;
     };
-    let live = controller::live_indices();
+    let indices = controller::live_indices();
     let stale: Vec<String> = bt
         .names()
         .into_iter()
-        .filter(|name| index_of(name).is_some_and(|i| !live.contains(&i)))
+        .filter(|name| index_of(name).is_some_and(|i| !indices.contains(&i)))
         .collect();
     for name in stale {
         bt.remove(&name);
     }
-    HW_ERROR.lock().retain(|index, _| live.contains(index));
-    for index in live {
+    HW_ERROR.lock().retain(|index, _| indices.contains(index));
+    for index in indices {
         let Some(dir) = bt.dir(&format!("hci{index}")) else {
             continue;
         };
