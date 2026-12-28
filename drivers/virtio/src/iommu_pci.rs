@@ -136,6 +136,36 @@ pub fn unattached_bypass(negotiated: u64, bypass: u8) -> bool {
     negotiated & (1u64 << VIRTIO_IOMMU_F_BYPASS) != 0 || bypass != 0
 }
 
+/// How many bits a DMA address may have behind this device, or `None` if it
+/// cannot be the backend of the DMA domains: those map single 4 KiB pages at
+/// any address from the second page on, below 4 GiB at least, and number
+/// themselves from 1 with 16 bits (Linux `viommu_probe` takes the same fields
+/// as `pgsize_bitmap`, `geometry` and `first_domain`..`last_domain`).
+pub fn usable_iova_bits(negotiated: u64, config: &IommuDeviceConfig) -> Option<u8> {
+    let has = |feature: u64| negotiated & (1u64 << feature) != 0;
+    // The lowest bit set is the smallest page.
+    if !has(VIRTIO_IOMMU_F_MAP_UNMAP) || config.page_size_mask & 0x1fff == 0 {
+        return None;
+    }
+    if has(VIRTIO_IOMMU_F_DOMAIN_RANGE)
+        && (config.domain_range_start > 1 || config.domain_range_end < u32::from(u16::MAX))
+    {
+        return None;
+    }
+    let widest = narf_io::iommu::PT_IOVA_BITS;
+    if !has(VIRTIO_IOMMU_F_INPUT_RANGE) {
+        return Some(widest);
+    }
+    if config.input_range_start > 0x1000 {
+        return None;
+    }
+    let bits = match config.input_range_end.checked_add(1) {
+        Some(size) => size.checked_ilog2()? as u8,
+        None => u64::BITS as u8,
+    };
+    (bits >= 32).then_some(bits.min(widest))
+}
+
 /// Read the §5.16.4 device-specific config out of the mapped Device cap.
 ///
 /// # Safety
@@ -507,9 +537,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) };
-    let map_unmap = dev.negotiated & (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP) != 0;
+    let usable = usable_iova_bits(dev.negotiated, &dev.config).is_some();
     *CONTROLLER.lock() = Some(Arc::new(dev));
-    if map_unmap {
+    if usable {
         // Under the boot policy: a silicon backend may already own
         // per-domain mode and `iommu=pt` keeps DMA identity — in
         // each case this stays a plain virtio-iommu driver. But if
@@ -531,8 +561,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             }
         }
     } else if claimed {
-        // No map/unmap feature: this endpoint cannot become the
-        // backend, so the claim must not leave it DMAing identity.
+        // No map/unmap feature, or ranges that the DMA domains do not
+        // fit in: this endpoint cannot become the backend, so the claim
+        // must not leave it DMAing identity.
         narf_io::iommu::release_backend_bringup();
         withdraw(&cap, &device);
         return Err(narf_bus::ProbeError::BadDevice);
@@ -662,6 +693,11 @@ impl narf_io::iommu::IommuHw for VirtioIommuBackend {
     }
     fn coherent_walk(&self) -> bool {
         true
+    }
+    fn iova_bits(&self) -> u8 {
+        with_controller(|c| usable_iova_bits(c.negotiated, &c.config))
+            .flatten()
+            .unwrap_or(32)
     }
     fn attach(
         &self,

@@ -12,8 +12,9 @@
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{
-    unattached_bypass, IommuDeviceConfig, IommuOp, ReqAttach, ReqDetach, ReqMap, ReqUnmap,
-    VIRTIO_IOMMU_ATTACH_F_BYPASS, VIRTIO_IOMMU_F_BYPASS, VIRTIO_IOMMU_F_BYPASS_CONFIG,
+    unattached_bypass, usable_iova_bits, IommuDeviceConfig, IommuOp, ReqAttach, ReqDetach, ReqMap,
+    ReqUnmap, VIRTIO_IOMMU_ATTACH_F_BYPASS, VIRTIO_IOMMU_F_BYPASS, VIRTIO_IOMMU_F_BYPASS_CONFIG,
+    VIRTIO_IOMMU_F_DOMAIN_RANGE, VIRTIO_IOMMU_F_INPUT_RANGE, VIRTIO_IOMMU_F_MAP_UNMAP,
     VIRTIO_IOMMU_MAP_F_READ, VIRTIO_IOMMU_MAP_F_WRITE, VIRTIO_IOMMU_PCI_DEVICE,
     VIRTIO_IOMMU_PCI_VENDOR,
 };
@@ -102,6 +103,65 @@ fn smoke_virtio_iommu_pci_config_decode() -> TestResult {
 kernel_test_in!(
     "drivers/virtio/iommu_pci",
     smoke_virtio_iommu_pci_config_decode
+);
+
+/// A device that translates fewer addresses than the page tables hold gets no
+/// address it would refuse, and one that the DMA domains do not fit is no
+/// backend.
+fn smoke_virtio_iommu_pci_usable_ranges() -> TestResult {
+    let all = (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP)
+        | (1u64 << VIRTIO_IOMMU_F_INPUT_RANGE)
+        | (1u64 << VIRTIO_IOMMU_F_DOMAIN_RANGE);
+    let wide = IommuDeviceConfig {
+        bypass: 0,
+        page_size_mask: !0xfff,
+        input_range_start: 0,
+        input_range_end: u64::MAX,
+        domain_range_start: 0,
+        domain_range_end: u32::MAX,
+        probe_size: 0,
+    };
+    let bits = |negotiated: u64, config: IommuDeviceConfig| usable_iova_bits(negotiated, &config);
+    let narrow = IommuDeviceConfig {
+        input_range_end: (1 << 39) - 1,
+        ..wide
+    };
+    if bits(all, wide) != Some(48) || bits(all, narrow) != Some(39) {
+        return TestResult::Fail("wrong width");
+    }
+    // A range that was not negotiated says nothing.
+    if bits(1u64 << VIRTIO_IOMMU_F_MAP_UNMAP, narrow) != Some(48) || bits(0, wide).is_some() {
+        return TestResult::Fail("features ignored");
+    }
+    let refused = [
+        IommuDeviceConfig {
+            page_size_mask: !0xffff,
+            ..wide
+        },
+        IommuDeviceConfig {
+            input_range_start: 0x10_0000,
+            ..wide
+        },
+        IommuDeviceConfig {
+            input_range_end: 0xffff,
+            ..wide
+        },
+        IommuDeviceConfig {
+            domain_range_end: 0xff,
+            ..wide
+        },
+    ];
+    if refused
+        .into_iter()
+        .any(|config| bits(all, config).is_some())
+    {
+        return TestResult::Fail("a device the DMA domains do not fit was taken");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/iommu_pci",
+    smoke_virtio_iommu_pci_usable_ranges
 );
 
 // ── Requests ───────────────────────────────────────────────────────
