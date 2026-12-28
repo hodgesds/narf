@@ -11,8 +11,8 @@
 //! the root's segment and bus-number range, before the `pcieport` driver
 //! probes. [`crate::pcie_port`], the AER and hot-plug interrupt walks
 //! and the ASPM/LTR setup then follow the root's grant, the way Linux
-//! reads `native_aer`, `native_pcie_hotplug`, `native_ltr` and
-//! `no_aspm`.
+//! reads `native_aer`, `native_pcie_hotplug`, `native_pme`, `native_ltr`
+//! and `no_aspm`.
 //!
 //! - No negotiation ran (a DT boot, or no ACPI namespace): every feature
 //!   is native, as before, the same as Linux on non-ACPI hosts.

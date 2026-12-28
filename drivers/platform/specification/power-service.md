@@ -89,5 +89,5 @@ acceptance work.
 
 ## 8. Open questions
 
-Native Root Port PME service, external-GPE blocks, MMIO wake registers and
+External-GPE blocks, MMIO wake registers and
 additional platform wake lines need their own explicit route owners.

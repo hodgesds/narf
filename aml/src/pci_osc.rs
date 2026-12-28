@@ -92,14 +92,17 @@ pub mod control {
 pub const NARF_SUPPORT: u32 =
     support::EXT_CONFIG | support::ASPM | support::CLOCK_PM | support::SEGMENTS | support::MSI;
 
-/// What NARF asks to control: the features `pcieport` turns on (native
-/// hot-plug, AER), LTR (Linux requests it whenever ASPM is built, and
-/// NARF enables LTR on endpoints), and PCIe Capability Structure control,
-/// which Linux always requests. DPC is not requested: Linux asks for it
-/// only with EDR, which NARF lacks, and lets DPC follow the AER grant.
-/// PME is not requested: NARF has no PME port service.
+/// What NARF asks to control (`calculate_control`): the features `pcieport`
+/// turns on (native hot-plug, PME, AER), LTR (Linux requests it whenever ASPM
+/// is built, and NARF enables LTR on endpoints), and PCIe Capability Structure
+/// control, which Linux always requests. DPC is not requested: Linux asks for
+/// it only with EDR, which NARF lacks, and lets DPC follow the AER grant.
+///
+/// Linux does not ask on an Apple machine and leaves PME alone there: that
+/// firmware fails `_OSC` once the system said that it is Darwin. NARF does not
+/// say so.
 pub const NARF_REQUEST: u32 =
-    control::NATIVE_HOTPLUG | control::AER | control::PCIE_CAPABILITY | control::LTR;
+    control::NATIVE_HOTPLUG | control::PME | control::AER | control::PCIE_CAPABILITY | control::LTR;
 
 /// How one root's negotiation ended.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

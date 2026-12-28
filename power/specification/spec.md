@@ -1168,9 +1168,10 @@ PM's `acpi_enable_gpe` references coexist with a lease. Both firmware methods ma
 an existing failing method is a failure. The GPE lease preserves pre-existing
 and subsequently requested runtime enables. D3cold is refused because the
 power-resource/auxiliary-supply owner is absent. The route owner does not
-change D-state, claim native Root Port PME service or write a bridge through
-an endpoint capability. The current platform has no native PCIe-PME `_OSC`
-takeover; this API is specifically the firmware-owned route.
+change D-state or write a bridge through an endpoint capability. This API is the
+route that the firmware owns. Where `_OSC` gave PME to the system, the interrupt
+of the root port wakes it too while a route is armed (`narf_bus::pcie_pme`), and
+the PME status of the function is left to the owner of the route.
 
 `admits(SleepState, WakeState)` also checks the exact endpoint's optional
 `_S0W` or `_S3D`/`_S3W` bounds before choosing its D-state. An ancestor's
@@ -2398,6 +2399,12 @@ all-ones function, restores state, then runs the driver's
 shared node per upstream bridge, which is active and forbidden like an
 unbound Linux bridge. The older `DeviceRuntimePm` registry above remains
 the bare suspend/resume fan-out without usage counting.
+
+`pcie_pme::handle_request` answers the PME messages of `narf_bus::pcie_pme`
+(`pcie_pme_handle_request`): it finds the function with the requester ID, or the
+conventional PCI functions below the root port or PCIe to PCI bridge that spoke
+for them. A function whose PME status is set gets a wakeup event and a resume
+request, its PME goes off, and the PME poll list drops it.
 
 `acpi_pm_domain::AcpiCompanion` is the general ACPI PM domain (Linux v7.4
 `drivers/acpi/device_pm.c`, `acpi_general_pm_domain`) of a platform, I2C or SPI

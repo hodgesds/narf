@@ -626,12 +626,27 @@ slots. The hot-plug and AER workers run on any CPU and hold
 `PORT_SERVICE_WORK` while they call drivers, so a driver is never
 probed or removed in the middle of a recovery that they drive.
 For a system sleep, `pcie_port::suspend_services(addr)` turns the AER and DPC
-interrupts off and notes the serial number of the card in a hot-plug slot,
+interrupts off, and the PME one unless it may wake the system, and notes the serial number of the card in a hot-plug slot,
 `resume_noirq_services(addr)` drops the slot events of the resume and returns
 `false` when another card is in the slot, and `resume_services(addr)` turns the
 services on again and brings a slot up or down that was filled, emptied or
 changed in the sleep.
-PME/DPC port services and INTx fallback remain unwired.
+INTx fallback remains unwired, and with it `pcie_pme=nomsi`.
+
+`pcie_pme` is the native PME service (Linux v7.4 `drivers/pci/pcie/pme.c`) of a
+root port or Root Complex Event Collector whose firmware granted PME through
+`_OSC`. The probe turns the PME interrupt off, clears Root Status, marks the port
+and the functions whose PME comes through it (those below it, or the integrated
+endpoints of the collector, `rcec.c`) as able to wake the system, and turns the
+interrupt on. The interrupt handler turns it off and starts a task. The task takes
+one message after the other out of Root Status, hands its requester ID to
+`set_request_handler`'s handler (`power/`), and turns the interrupt on again. It
+waits a second at most for a message that the port calls pending, where Linux has
+no limit. In a sleep the interrupt wakes the system (`enable_irq_wake`) if the
+port or a function below it may do that, or if the driver of one armed its PME
+itself (`pci::pme::armed_by_driver`). It is off otherwise. A port without MSI
+that has no other service gets no PME and keeps its link setup.
+
 Error recovery is `pcie_recovery::do_recovery` (Linux
 `pcie_do_recovery` voting: `error_detected` → `mmio_enabled` /
 slot-reset → `resume`); `do_recovery_with_flr` backs its reset arm

@@ -4,8 +4,9 @@
 
 //! Firmware-owned PCI PME -> fixed ACPI GPE -> SCI wake ownership.
 //!
-//! This module never claims native Root Port PME service or manufactures a
-//! wake GPE. Only exact AML PCI topology and the endpoint PM capability can
+//! This module never manufactures a wake GPE. Where the firmware gave PME to the
+//! system, the message also raises the interrupt of the root port
+//! (`narf_bus::pcie_pme`), which wakes the system while a route is armed. Only exact AML PCI topology and the endpoint PM capability can
 //! establish a route. Platform composition delegates the Power grant;
 //! drivers supply their existing endpoint Write capability.
 

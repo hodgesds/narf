@@ -1043,6 +1043,28 @@ impl PciDevPm {
         }
     }
 
+    /// The port says that the function may have sent a PME. If its status agrees,
+    /// that is a wakeup event and a resume request. As the interrupt of the port
+    /// works, nobody has to poll the function any more.
+    pub(crate) fn pme_signalled(&self) -> bool {
+        if narf_bus::pci::pme::armed_by_driver(&self.device) {
+            // The driver looks for the status by itself.
+            return self.io.read_pmcsr() & PCI_PM_CTRL_PME_STATUS != 0;
+        }
+        if !self.pci_check_pme_status() {
+            return false;
+        }
+        self.stop_pme_poll();
+        narf_bus::wakeup::pm_wakeup_event(&self.device, 100);
+        self.pm_request_resume();
+        true
+    }
+
+    /// `dev->pme_poll = false`.
+    pub(crate) fn stop_pme_poll(&self) {
+        self.pme_poll.store(false, Ordering::Release);
+    }
+
     /// `pci_pme_restore`: PME_En as `wakeup_prepared` says; PME_Status
     /// acknowledged only when wakeup is not prepared.
     pub fn pci_pme_restore(&self) {
@@ -1404,6 +1426,21 @@ impl PciDevPm {
                     && addr != me
                     && (secondary..=subordinate).contains(&addr.bus)
             }
+            _ => false,
+        });
+        devs
+    }
+
+    /// The PM state of every function of a segment, the newest one first.
+    pub(crate) fn in_segment(segment: u16) -> Vec<Arc<PciDevPm>> {
+        let mut devs: Vec<Arc<PciDevPm>> = PCI_DEVS
+            .lock()
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .collect();
+        devs.retain(|d| match d.device.kind {
+            narf_bus::BusKind::Pcie { addr, .. } => addr.segment == segment && !d.disconnected(),
             _ => false,
         });
         devs

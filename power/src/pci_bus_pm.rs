@@ -327,6 +327,7 @@ fn authority() -> Cap<BusDeviceCap, Write> {
 pub fn start() {
     STARTED.store(true, Ordering::Release);
     attach();
+    narf_bus::pcie_pme::set_request_handler(crate::pcie_pme::handle_request);
 }
 
 /// Turn the bus's part on or off for a fixture; returns what it was.
