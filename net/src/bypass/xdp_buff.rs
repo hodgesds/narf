@@ -214,7 +214,8 @@ impl<'a> XdpFrags<'a> {
     /// `aq_add_rx_fragment`'s `skb_frag_fill_page_desc` +
     /// `xdp_buff_set_frags_flag`: append a frag.
     pub fn push(&mut self, buf: &'a mut [u8], size: u32) {
-        self.frags.push(XdpFrag { buf, size });
+        // The program reads the list from its own domain.
+        narf_lib::sync::with_shared_alloc(|| self.frags.push(XdpFrag { buf, size }));
         self.has_frags = true;
     }
 }

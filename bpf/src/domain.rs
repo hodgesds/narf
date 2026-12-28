@@ -78,6 +78,12 @@ pub struct Confined {
     /// A saved hardware rights register belongs to the CPU that captured it.
     /// Prevent a guard from crossing an executor migration by construction.
     _not_send: core::marker::PhantomData<*mut ()>,
+    /// What a helper or kfunc keeps is the kernel's: a socket's queue, a
+    /// map's reference, a timer. The BPF domain has nothing of its own on
+    /// the kernel heap (map values, arenas, text and stacks have windows of
+    /// their own), so heap memory allocated while a program runs is shared.
+    /// Taken before the domain is left.
+    shared: Option<narf_lib::sync::SharedAllocScope>,
     /// The program does not see where the one that it interrupted was called.
     /// Before the next field, which keeps the guard on its CPU.
     _run: crate::perf::Run,
@@ -104,6 +110,7 @@ pub fn enter() -> Confined {
     let preempt = narf_scheduler::preempt_disable();
     let run = crate::perf::Run::begin();
     let guard_cleanup = Some(crate::types::GuardCleanupScope::enter());
+    let shared = Some(narf_lib::sync::SharedAllocScope::enter());
     #[cfg(target_arch = "x86_64")]
     {
         use narf_arch::x86_64::{pcid, pks, Pks};
@@ -123,6 +130,7 @@ pub fn enter() -> Confined {
                 prev_domain,
                 saved: Some(saved),
                 _not_send: core::marker::PhantomData,
+                shared,
                 _run: run,
                 _preempt: preempt,
                 guard_cleanup,
@@ -132,6 +140,7 @@ pub fn enter() -> Confined {
             prev_domain,
             saved: None,
             _not_send: core::marker::PhantomData,
+            shared,
             _run: run,
             _preempt: preempt,
             guard_cleanup,
@@ -152,6 +161,7 @@ pub fn enter() -> Confined {
                 prev_domain,
                 saved: Some(saved),
                 _not_send: core::marker::PhantomData,
+                shared,
                 _run: run,
                 _preempt: preempt,
                 guard_cleanup,
@@ -161,6 +171,7 @@ pub fn enter() -> Confined {
             prev_domain,
             saved: None,
             _not_send: core::marker::PhantomData,
+            shared,
             _run: run,
             _preempt: preempt,
             guard_cleanup,
@@ -171,6 +182,7 @@ pub fn enter() -> Confined {
         // No domain primitive on this target; execution is unconfined.
         Confined {
             _not_send: core::marker::PhantomData,
+            shared,
             _run: run,
             _preempt: preempt,
             guard_cleanup,
@@ -260,6 +272,7 @@ impl Drop for Confined {
         // still active. Normal release disarmed the slot; an abnormal program
         // termination leaves it armed and releases here.
         drop(self.guard_cleanup.take());
+        drop(self.shared.take());
         narf_scheduler::exit_domain_scope(self.prev_domain);
         #[cfg(target_arch = "x86_64")]
         if let Some(saved) = self.saved {

@@ -712,6 +712,34 @@ pub fn with_shared_alloc<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// [`with_shared_alloc`] as a guard, for a stretch that a closure cannot
+/// hold, such as one with a domain scope that is a guard itself. The same
+/// contract holds: synchronous, no context switch while it lives.
+#[derive(Debug)]
+#[must_use = "the window closes when the guard is dropped"]
+pub struct SharedAllocScope {
+    /// The window belongs to the CPU and the task that opened it.
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl SharedAllocScope {
+    /// Open a window. It nests in another one.
+    #[inline]
+    pub fn enter() -> Self {
+        shared_alloc_enter();
+        Self {
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for SharedAllocScope {
+    #[inline]
+    fn drop(&mut self) {
+        shared_alloc_exit();
+    }
+}
+
 /// `Arc::new(value)` in shared memory: for an object that code of
 /// another domain clones, drops or calls through, above all one that is
 /// about to become an `Arc<dyn Trait>` in a registry. What `value`
