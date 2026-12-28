@@ -2903,7 +2903,7 @@ pub fn listen6_on_in(
 fn accept_child_live(listen_id: u32, child_id: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     let child = lookup_tcb(child_id)?;
     let live = {
-        let t = child.lock();
+        let t = child.lock_nested(1);
         t.parent_listener == Some(listen_id) && t.state != TcpState::Closed
     };
     live.then_some(child)
@@ -2922,7 +2922,7 @@ pub fn accept(listen_id: u32) -> Result<Option<u32>, ()> {
         if let Some(child) = accept_child_live(listen_id, child_id) {
             // Ownership passes to the accepting socket: listener
             // teardown must no longer purge this connection.
-            child.lock().parent_listener = None;
+            child.lock_nested(1).parent_listener = None;
             return Ok(Some(child_id));
         }
     }
@@ -7912,7 +7912,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
             let timeout = narf_scheduler::narf_time::ns_to_cycles(
                 (l.defer_accept_secs as u64).saturating_mul(1_000_000_000),
             );
-            let mut child = arc.lock();
+            let mut child = arc.lock_nested(1);
             // Ownership follows REUSEPORT steering to this listener.
             child.parent_listener = Some(l.id);
             child.defer_accept_listener = Some(l.id);
@@ -7922,7 +7922,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
             return None;
         }
         if l.accept_queue.len() < l.backlog {
-            arc.lock().parent_listener = Some(l.id);
+            arc.lock_nested(1).parent_listener = Some(l.id);
             l.accept_queue.push_back(id);
             return Some(l.id);
         }

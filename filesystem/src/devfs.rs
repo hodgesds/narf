@@ -2196,7 +2196,7 @@ pub(crate) fn dynamic_unlink(
 fn dynamic_rmdir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Result<(), FsError> {
     let mut entries = nodes.lock();
     match entries.get(name) {
-        Some(DynamicNode::Directory(dir)) if dir.entries.lock().is_empty() => {
+        Some(DynamicNode::Directory(dir)) if dir.entries.lock_nested(1).is_empty() => {
             entries.remove(name);
             Ok(())
         }
@@ -2230,7 +2230,7 @@ pub(crate) fn dynamic_rename(
             return Err(FsError::Busy);
         }
         if let DynamicNode::Directory(dir) = target {
-            if !dir.entries.lock().is_empty() {
+            if !dir.entries.lock_nested(1).is_empty() {
                 return Err(FsError::Busy);
             }
         }
