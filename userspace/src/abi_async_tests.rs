@@ -2525,6 +2525,11 @@ fn smoke_abi_async_inotify_cgroup_events_modify() -> TestResult {
                 return Err("cgroup populated transition did not queue IN_MODIFY");
             }
 
+            // Changes within 10 ms are told together, later (`cgroup_file_notify`).
+            let end = narf_time::monotonic_ns() + 11_000_000;
+            while narf_time::monotonic_ns() < end {
+                core::hint::spin_loop();
+            }
             narf_filesystem::cgroupfs::task_exited(PID);
             narf_filesystem::cgroupfs::task_released(PID);
             let empty = read_events(ifd);

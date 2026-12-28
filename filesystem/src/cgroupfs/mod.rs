@@ -48,6 +48,7 @@ pub mod io;
 pub mod memory;
 #[cfg(feature = "cgroup-misc")]
 pub mod misc;
+mod notify;
 mod permission;
 #[cfg(feature = "cgroup-pids")]
 pub mod pids;
@@ -63,7 +64,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
@@ -261,23 +262,20 @@ pub struct Cgroup {
     /// Its pressure group (the system's for the root).
     #[cfg(feature = "cgroup-psi")]
     psi: narf_lib::tcb_arena::TcbArc<narf_scheduler::psi::PsiGroup>,
-    /// `cgroup.events` change generation. Bumped on every transition of
-    /// a field reported by `cgroup.events` (`populated`, `frozen`). An
-    /// open `cgroup.events` file (`CgroupAttrFile`) captures this value
-    /// and reports `POLLPRI` from `poll_readiness` while the live gen is
-    /// ahead of what that fd last read — the edge `kernfs_notify` systemd
-    /// waits on to detect an emptied (or frozen) cgroup. The generation is
-    /// per-open state (`kernfs_open_file::event`); the wake is
-    /// [`Self::events_wait`].
-    events_gen: AtomicU64,
-    /// `kernfs_open_node::poll`: the wait queue `cgroup.events` pollers sleep
-    /// on. [`Self::bump_events`] wakes it after advancing `events_gen`.
+    /// This cgroup, for a change of a file that its watchers are told of later.
+    me: Weak<Cgroup>,
+    /// The files that tell whoever watches them of a change, by name: `cgroup.events`,
+    /// and those of controllers. An open one (`CgroupAttrFile`) captures the generation
+    /// and reports `POLLPRI` from `poll_readiness` while the live one is ahead of what
+    /// that fd last read — the edge `kernfs_notify` systemd waits on to detect an emptied
+    /// (or frozen) cgroup. The generation is per-open state
+    /// (`kernfs_open_file::event`); the wake is [`Self::events_wait`].
+    event_files: IrqSafeSpinLock<TcbMap<&'static str, notify::EventFile>>,
+    /// `kernfs_open_node::poll`: the wait queue that the pollers of
+    /// `event_files` sleep on.
     events_wait: narf_lib::readiness::WaitQueue,
     /// Last-published `populated` bit, to detect transitions.
     last_populated: AtomicBool,
-    /// The same generation for the event files of controllers, by name. Their
-    /// pollers sleep on `events_wait` too.
-    file_gens: IrqSafeSpinLock<TcbMap<&'static str, u64>>,
     /// POSIX owner of this cgroup's DIRECTORY (`st_uid`/`st_gid`).
     ///
     /// Linux keeps ownership on the kernfs node: `cgroup_mkdir` stamps the
@@ -364,7 +362,7 @@ impl Drop for Cgroup {
 
 impl Cgroup {
     fn new_root() -> Arc<Self> {
-        Arc::new(Cgroup {
+        Arc::new_cyclic(|me| Cgroup {
             ino: alloc_cgroup_ino(),
             name: ArenaString::new(),
             parent: None,
@@ -388,10 +386,10 @@ impl Cgroup {
             psi_enabled: AtomicBool::new(true),
             #[cfg(feature = "cgroup-psi")]
             psi: psi::new_group(true),
-            events_gen: AtomicU64::new(0),
+            me: me.clone(),
+            event_files: IrqSafeSpinLock::new(TcbMap::new()),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
-            file_gens: IrqSafeSpinLock::new(TcbMap::new()),
             owner: IrqSafeSpinLock::new((0, 0)),
             file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator: (0, 0),
@@ -425,7 +423,7 @@ impl Cgroup {
         let perf_event = CssRef::new();
         perf_event.link("perf_event", Some(refs.clone()), parent.perf_event.get());
         let freezer = freezer::Freezer::new(parent.freezer.is_freezing());
-        Arc::new(Cgroup {
+        Arc::new_cyclic(|me| Cgroup {
             ino: alloc_cgroup_ino(),
             name: ArenaString::copy_from_str(&name),
             parent: Some(parent),
@@ -449,10 +447,10 @@ impl Cgroup {
             psi_enabled: AtomicBool::new(true),
             #[cfg(feature = "cgroup-psi")]
             psi: psi::new_group(false),
-            events_gen: AtomicU64::new(0),
+            me: me.clone(),
+            event_files: IrqSafeSpinLock::new(TcbMap::new()),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
-            file_gens: IrqSafeSpinLock::new(TcbMap::new()),
             owner: IrqSafeSpinLock::new(creator),
             file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator,
@@ -815,16 +813,6 @@ impl Cgroup {
         }
     }
 
-    /// Bump this cgroup's `cgroup.events` change generation, signalling
-    /// any fd polling its `cgroup.events` file (`POLLPRI`) that a
-    /// reported field changed.
-    fn bump_events(&self) {
-        self.events_gen.fetch_add(1, Ordering::AcqRel);
-        // `kernfs_notify`: wake the pollers after the generation they
-        // compare against has moved.
-        self.events_wait.wake(POLL_IN | POLL_PRI | crate::POLL_ERR);
-    }
-
     /// Absolute path of this cgroup's directory under `/sys/fs/cgroup`.
     fn abs_path(&self) -> String {
         let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
@@ -854,8 +842,8 @@ impl Cgroup {
         }
     }
 
-    /// `kernfs_notify`: the kernel changed what the file `name` of this cgroup
-    /// says.
+    /// `kernfs_notify` for inotify: the kernel changed what the file `name` of this
+    /// cgroup says. Told by inode, which is one in every mount of the hierarchy.
     fn file_changed(&self, name: &'static str) {
         crate::notify_modify(&crate::ModifiedFile {
             inodes: crate::shared_inodes::CGROUP2,
@@ -865,18 +853,9 @@ impl Cgroup {
         });
     }
 
-    /// `cgroup_file_notify` for the event file `name` of a controller.
-    fn notify_file(&self, name: &'static str) {
-        *self.file_gens.lock().get_or_insert_default(name) += 1;
-        self.events_wait.wake(POLL_IN | POLL_PRI | crate::POLL_ERR);
-        self.file_changed(name);
-    }
-
-    /// `cgroup_file_notify` for `cgroup.events`.
+    /// [`Self::notify_file`] for `cgroup.events`.
     fn events_changed(&self) {
-        self.bump_events();
-        // Told by inode, which is one in every mount of the hierarchy.
-        self.file_changed("cgroup.events");
+        self.notify_file("cgroup.events");
     }
 
     /// [`Self::notify_events`] for this cgroup alone.
@@ -884,7 +863,7 @@ impl Cgroup {
         let now = self.populated();
         let was = self.last_populated.swap(now, Ordering::AcqRel);
         if self.freezer.take_change() || now != was {
-            // POLLPRI (bump_events) is NOT enough: systemd never polls this
+            // POLLPRI alone is NOT enough: systemd never polls this
             // file. It registers
             //   inotify_add_watch(fd, "<cgroup>/cgroup.events", IN_MODIFY)
             // (systemd src/core/cgroup.c) and re-reads `populated` from
@@ -3218,6 +3197,12 @@ pub fn __test_swap_freeze_hook(h: Option<FreezeHook>) -> Option<FreezeHook> {
     core::mem::replace(&mut *FREEZE_HOOK.lock(), h)
 }
 
+/// Test seam: what the timer of [`Cgroup::notify_file`] does, for files that are due.
+#[doc(hidden)]
+pub fn __test_tell_the_late() {
+    notify::tell_the_late();
+}
+
 /// Install the kill hook (SIGKILL delivery).
 pub fn install_kill_hook(h: KillHook) {
     *KILL_HOOK.lock() = Some(h);
@@ -3319,10 +3304,12 @@ impl FileKind {
 
     /// How often the file of `cg` changed, if it is one that tells of it.
     fn generation(&self, cg: &Cgroup) -> u64 {
-        match self {
-            FileKind::Ctrl(_, file) => cg.file_gens.lock().get(file).copied().unwrap_or(0),
-            _ => cg.events_gen.load(Ordering::Acquire),
-        }
+        let name = match self {
+            FileKind::Ctrl(_, file) => *file,
+            _ => "cgroup.events",
+        };
+        let files = cg.event_files.lock();
+        files.get(name).map_or(0, |file| file.generation)
     }
 }
 
@@ -3330,10 +3317,10 @@ struct CgroupAttrFile {
     cg: Arc<Cgroup>,
     kind: FileKind,
     ino: u64,
-    /// For `cgroup.events`: the change generation this fd has observed.
-    /// Captured at open from `cg.events_gen` and re-synced on every
-    /// read; `poll_readiness` reports `POLLPRI` while `cg.events_gen` is
-    /// ahead of it. Unused (and untouched) for every other file.
+    /// For `cgroup.events` and the event files of controllers: the change
+    /// generation this fd has observed. Captured at open ([`FileKind::generation`])
+    /// and re-synced on every read; `poll_readiness` reports `POLLPRI` while the live
+    /// one is ahead of it. Unused (and untouched) for every other file.
     seen_gen: AtomicU64,
     /// Who opened the file for writing (`file->f_cred` and `ctx->ns`). `None`
     /// for one that was only looked up.

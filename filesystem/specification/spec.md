@@ -2242,7 +2242,9 @@ the inode numbers of the directory and the file, and the file's name) once for a
 mounts and queues the event for watches on that inode and on its directory.
 The callback runs after the filesystem notifier lock is released. `pids.events` and
 `pids.events.local` tell their watchers in both ways of a fork that `pids.max` refused
-(`pids_event`); the first one from a cgroup is logged.
+(`pids_event`); the first one from a cgroup is logged. The watchers of a file are told
+at most 100 times per second: changes within 10 ms of the last time are told together
+when these are over (`cgroup_file_notify`, `cgroupfs/notify.rs`).
 `cgroup.stat` has, for each controller, in how many cgroups from this one down it is on
 (`nr_subsys_*`), as `cgroup_stat_show` does. `nr_dying_descendants` and
 `nr_dying_subsys_*` count the removed cgroups below, and the controllers turned off or

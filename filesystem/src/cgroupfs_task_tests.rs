@@ -11,7 +11,10 @@ use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use super::{attach_pid, poll_once, read_attr, root_dir, stat_count, task_exited, write_attr};
+use super::{
+    attach_pid, poll_once, read_attr, root_dir, stat_count, task_exited, wait_for_notify_interval,
+    write_attr,
+};
 use crate::cgroupfs::{
     __test_swap_freeze_hook, enter_frozen, fork_thread_inherit, leader_exited, leave_frozen,
     thread_exited,
@@ -80,10 +83,11 @@ fn smoke_cgroup_is_frozen_once_all_tasks_sleep() -> TestResult {
             fork_thread_inherit(PID, PID, THREAD);
             let events = cg.lookup("cgroup.events").ok_or("no cgroup.events")?;
             let mut buf = [0; 64];
-            // Reading takes note of what there is.
+            // Reading takes note of what there is. The next change is told at once.
             let mut changed = || {
                 let changed = events.poll_readiness() & POLL_PRI != 0;
                 let _ = poll_once(events.read(0, &mut buf));
+                wait_for_notify_interval();
                 changed
             };
             let _ = changed();
@@ -578,4 +582,55 @@ fn smoke_cgroup_stat_counts_what_is_dying() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_stat_counts_what_is_dying
+);
+
+/// `cgroup_file_notify`: whoever watches a file is told of a change at once, and of those
+/// within the next 10 ms together when these are over.
+fn smoke_cgroup_file_notifications_are_merged() -> TestResult {
+    use crate::cgroupfs::__test_tell_the_late;
+
+    const PID: u64 = 4_100_000_181;
+    with_cgroup(
+        "t_merged",
+        |cg| {
+            let events = cg.lookup("cgroup.events").ok_or("no cgroup.events")?;
+            let mut buf = [0; 64];
+            let mut changed = || {
+                let changed = events.poll_readiness() & POLL_PRI != 0;
+                let _ = poll_once(events.read(0, &mut buf));
+                changed
+            };
+            let begin = narf_time::monotonic_ns();
+            attach_pid(cg, PID).map_err(|()| "attaching the pid failed")?;
+            if !changed() {
+                return Err("the first change was not told at once");
+            }
+            task_exited(PID);
+            attach_pid(cg, PID).map_err(|()| "attaching the pid again failed")?;
+            task_exited(PID);
+            let early = changed();
+            if early && narf_time::monotonic_ns() < begin + 10_000_000 {
+                return Err("a change was told less than 10 ms after the one before");
+            }
+            wait_for_notify_interval();
+            __test_tell_the_late();
+            if !early && !changed() {
+                return Err("the last changes were never told");
+            }
+            if !says(cg, "cgroup.events", "populated 0") {
+                return Err("the file does not say how it is now");
+            }
+            wait_for_notify_interval();
+            __test_tell_the_late();
+            if !early && changed() {
+                return Err("changes that came together were told twice");
+            }
+            Ok(())
+        },
+        || task_exited(PID),
+    )
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_file_notifications_are_merged
 );

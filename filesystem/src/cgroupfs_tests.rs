@@ -48,6 +48,15 @@ mod io_throttle;
 #[path = "cgroupfs_task_tests.rs"]
 mod tasks;
 
+/// Wait until the watchers of a file are told of a change at once again
+/// (`cgroup_file_notify`).
+fn wait_for_notify_interval() {
+    let end = narf_time::monotonic_ns() + 11_000_000;
+    while narf_time::monotonic_ns() < end {
+        core::hint::spin_loop();
+    }
+}
+
 /// The number that `cgroup.stat` of `dir` has for `key`.
 fn stat_count(dir: &Arc<dyn DirOps>, key: &str) -> u64 {
     let text = read_attr(dir, "cgroup.stat").unwrap_or_default();
@@ -479,6 +488,7 @@ fn smoke_cgroup_events_pollpri_edge() -> TestResult {
     }
 
     // populated 1 → 0 is a fresh edge on the same fd.
+    wait_for_notify_interval();
     task_exited(pid);
     if ev.poll_readiness() & POLL_PRI == 0 {
         return fail("POLLPRI not re-armed after empty transition", pid, name);
@@ -3995,6 +4005,7 @@ fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
 
     // Populated → empty. This is the edge systemd waits on for a
     // Type=forking service, so it is the one that must not be lost.
+    wait_for_notify_interval();
     task_exited(PID);
     let after_exit = SAW_CHILD.load(Ordering::Acquire);
     let root_after_exit = SAW_ROOT.load(Ordering::Acquire);
@@ -4074,6 +4085,7 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
         }
         attach_pid(&inner, PID).map_err(|()| "attaching a pid to t_evt_inner failed")?;
         let populated = SEEN.load(Ordering::Acquire);
+        wait_for_notify_interval();
         task_exited(PID);
         let emptied = SEEN.load(Ordering::Acquire);
         if (populated, emptied) != (1, 2) {
