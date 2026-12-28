@@ -41,7 +41,9 @@ use crate::per_net::PerNet;
 
 use super::route::{self, Route};
 use super::tempaddr::{self, Ends};
-use crate::netlink_route::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE, RTN_UNICAST};
+use crate::netlink_route::{
+    addrlabel, RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE, RTN_UNICAST,
+};
 
 /// IPv6 address state (RFC 4862 §5.5.4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -119,6 +121,8 @@ pub(super) struct NamespacedAddr {
     /// How many temporary addresses were tried for this one, or whether the next was
     /// made for a temporary one (`regen_count`).
     pub(super) regen_count: i32,
+    /// `ifp->idev->dev->ifindex`: 0 where the device is not registered.
+    pub(super) ifindex: u32,
     /// `ipv6_add_addr` allocates with `__GFP_ACCOUNT`. Empty for an address that
     /// the kernel gave itself.
     _memory: ObjMemory,
@@ -140,12 +144,15 @@ pub(crate) struct Ifa {
 
 impl NamespacedAddr {
     /// A new address of the kernel's own: used from now on where no duplicate address
-    /// detection runs for it.
+    /// detection runs for it. Not to be called with the lock over the addresses, since it
+    /// looks for the device.
     pub(super) fn new(net_ns_id: u64, mut addr: Ipv6IfAddr, dad: Option<Dad>, now_ns: u64) -> Self {
         addr.state = match dad {
             Some(_) => AddrState::Tentative,
             None => addr.usable_state(now_ns),
         };
+        let ifindex = crate::netlink_route::ifindex_for_name_in(net_ns_id, &addr.iface);
+        let ifindex = ifindex.unwrap_or(0);
         Self {
             net_ns_id,
             addr,
@@ -161,6 +168,7 @@ impl NamespacedAddr {
             tstamp_ns: now_ns,
             public: None,
             regen_count: 0,
+            ifindex,
             _memory: ObjMemory::default(),
         }
     }
@@ -466,6 +474,15 @@ pub(crate) fn add_for_task_in(net_ns_id: u64, addr: Ipv6IfAddr) -> Result<(), i3
 }
 
 fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
+    let new = NamespacedAddr {
+        addr: addr.clone(),
+        announce: false,
+        // Its owner installs its routes.
+        noprefixroute: true,
+        nodad: true,
+        _memory: memory,
+        ..NamespacedAddr::new(net_ns_id, addr.clone(), None, monotonic_ns())
+    };
     let existed = {
         let addrs = ADDRS.of_mut(net_ns_id);
         let mut g = addrs.lock();
@@ -473,15 +490,7 @@ fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr, memory: ObjMemory) {
         let same = |e: &NamespacedAddr| e.addr.iface == addr.iface && e.addr.addr == addr.addr;
         let existed = g.iter().any(same);
         g.retain(|e| !same(e));
-        g.push(NamespacedAddr {
-            addr: addr.clone(),
-            announce: false,
-            // Its owner installs its routes.
-            noprefixroute: true,
-            nodad: true,
-            _memory: memory,
-            ..NamespacedAddr::new(net_ns_id, addr.clone(), None, monotonic_ns())
-        });
+        g.push(new);
         existed
     };
     // Re-adding the same address (lifetime refresh) must not
@@ -974,6 +983,13 @@ pub(super) fn autoconf_in(
         valid_ns: addr.valid_deadline_ns,
         preferred_ns: addr.preferred_deadline_ns,
     };
+    let new = NamespacedAddr {
+        announce: dad.is_none() || used_now,
+        flags,
+        tokenized: made.tokenized,
+        proto: IFAPROT_KERNEL_RA,
+        ..NamespacedAddr::new(net_ns_id, addr.clone(), dad, now_ns)
+    };
     let known = {
         let addrs = ADDRS.of_mut(net_ns_id);
         let mut g = addrs.lock();
@@ -1009,13 +1025,7 @@ pub(super) fn autoconf_in(
                 return false;
             }
             changed(net_ns_id, Counted::Ipv6);
-            g.push(NamespacedAddr {
-                announce: dad.is_none() || used_now,
-                flags,
-                tokenized: made.tokenized,
-                proto: IFAPROT_KERNEL_RA,
-                ..NamespacedAddr::new(net_ns_id, addr.clone(), dad, now_ns)
-            });
+            g.push(new);
             None
         }
     };
@@ -1646,9 +1656,10 @@ fn scope_bits(addr: &[u8; 16]) -> i32 {
 /// `IPV6_SADDR_RULE_*` in their order; of equal ones the newest, which Linux has first
 /// in its lists.
 fn best_source(net_ns_id: u64, iface: &str, dst: &[u8; 16], this_device: bool) -> Option<[u8; 16]> {
-    // `ipv6_addr_label`: a destination and a source with one label go together.
-    let label = |addr: &[u8; 16]| crate::netlink_route::addrlabel_of(net_ns_id, addr);
-    let (dst_scope, dst_label) = (scope_bits(dst), label(dst));
+    // A destination and a source with one label go together.
+    let label = |addr: &[u8; 16], ifindex| addrlabel::label_of(net_ns_id, addr, ifindex);
+    let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
+    let (dst_scope, dst_label) = (scope_bits(dst), label(dst, ifindex));
     let dst_bits = u128::from_be_bytes(*dst);
     let score = |e: &NamespacedAddr| {
         let a = &e.addr;
@@ -1668,7 +1679,7 @@ fn best_source(net_ns_id: u64, iface: &str, dst: &[u8; 16], this_device: bool) -
             !avoided,
             e.flags & IFA_F_HOMEADDRESS != 0,
             a.iface == iface,
-            label(&a.addr) == dst_label,
+            label(&a.addr, e.ifindex) == dst_label,
             a.temporary == prefers_temporary,
             same.min(u32::from(a.prefix_len)),
             !e.optimistic(),

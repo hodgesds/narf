@@ -104,7 +104,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     iface::release_namespace(net_ns_id);
     ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
-    netlink_route::addrlabel_remove_namespace(net_ns_id);
+    netlink_route::addrlabel::remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
     netlink_route::nsid::removed_namespace(net_ns_id);
 }
@@ -144,6 +144,8 @@ pub mod ip_local;
 pub mod ip_output;
 pub mod ipv4;
 pub mod ipv6;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_addr_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_conf_tests;
 #[cfg(any(test, feature = "kernel-test"))]

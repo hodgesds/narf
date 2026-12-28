@@ -30,6 +30,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::addrlabel;
 use super::devices::{self, Device, Numbers};
 use super::link_ops::{LinkNet, LinkNets};
 use super::nsid::{self, net_by_id_capable};
@@ -684,6 +685,8 @@ struct Place {
     device: Option<alloc::string::String>,
     /// The last id of a namespace.
     nsid: Option<i32>,
+    /// The last address label.
+    label: Option<addrlabel::Place>,
     /// The first part of a listing with two is done.
     begun: bool,
 }
@@ -698,6 +701,7 @@ impl Default for Place {
             last: None,
             device: None,
             nsid: None,
+            label: None,
             begun: false,
         }
     }
@@ -2228,148 +2232,17 @@ fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
             return Err(EINVAL);
         }
     }
-    let messages: Vec<Vec<u8>> = addrlabel_table(d.net())
-        .into_iter()
-        .map(|(prefix, prefixlen, label)| {
-            let mut body = vec![AF_INET6, 0, prefixlen, 0];
-            body.extend_from_slice(&0i32.to_ne_bytes());
-            body.extend_from_slice(&0u32.to_ne_bytes());
-            push_rtattr(&mut body, 1, &prefix); // IFAL_ADDRESS
-            push_rtattr(&mut body, 2, &label.to_ne_bytes()); // IFAL_LABEL
-            frame_message(72, NLM_F_MULTI, d.seq, 0, &body) // RTM_NEWADDRLABEL
-        })
-        .collect();
-    d.push_rest(messages.into_iter(), 0)
-}
-/// One address-label entry: prefix, prefix length, label.
-type AddrLabel = ([u8; 16], u8, u32);
-
-/// The address-label tables (`ip6addrlbl_table` of each namespace),
-/// keyed by namespace id.
-type AddrLabelTables = crate::tcb_map::TcbMap<u64, narf_lib::tcb_arena::TcbVec<AddrLabel>>;
-
-static ADDRLABELS: narf_lib::sync::IrqSafeSpinLock<AddrLabelTables> =
-    narf_lib::sync::IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-
-/// Linux's default label table (`ip6addrlbl_init_table`).
-static ADDRLABEL_DEFAULTS: [AddrLabel; 10] = {
-    /// The prefix that begins with the words `a` and `b` and goes on with zeros.
-    const fn of(a: u16, b: u16, prefixlen: u8, label: u32) -> AddrLabel {
-        let prefix = core::net::Ipv6Addr::new(a, b, 0, 0, 0, 0, 0, 0);
-        (prefix.octets(), prefixlen, label)
-    }
-    let v4_mapped = core::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0);
-    [
-        of(0, 0, 0, 1),            // ::/0
-        of(0xfc00, 0, 7, 5),       // fc00::/7
-        of(0xfec0, 0, 10, 11),     // fec0::/10
-        of(0x2002, 0, 16, 2),      // 2002::/16
-        of(0x3ffe, 0, 16, 12),     // 3ffe::/16
-        of(0x2001, 0, 32, 6),      // 2001::/32
-        of(0x2001, 0x0010, 28, 7), // 2001:10::/28
-        (v4_mapped.octets(), 96, 4),
-        of(0, 0, 96, 3), // ::/96
-        (crate::ipv6::addrs::LOOPBACK, 128, 0),
-    ]
-};
-
-fn addrlabel_defaults() -> narf_lib::tcb_arena::TcbVec<AddrLabel> {
-    ADDRLABEL_DEFAULTS.into()
-}
-
-/// `ipv6_addr_label`: the label of the longest prefix that `addr` is in. A destination and
-/// a good source for it have the same (RFC 6724 §5). A namespace whose table nobody has
-/// asked for has the defaults.
-/// LINUX-GAP: a label for one device alone (`ifal_index`).
-pub(crate) fn addrlabel_of(net_ns_id: u64, addr: &[u8; 16]) -> u32 {
-    /// `IPV6_ADDR_LABEL_DEFAULT`.
-    const NO_LABEL: u32 = u32::MAX;
-    let tables = ADDRLABELS.lock();
-    let entries: &[AddrLabel] = match tables.get(&net_ns_id) {
-        Some(table) => table,
-        None => &ADDRLABEL_DEFAULTS,
-    };
-    entries
-        .iter()
-        .filter(|(prefix, len, _)| crate::ipv6::route::match_prefix(addr, prefix, *len))
-        .max_by_key(|(_, len, _)| *len)
-        .map_or(NO_LABEL, |(_, _, label)| *label)
-}
-
-/// `ip6addrlbl_net_exit`: namespace `net_ns_id` ended.
-pub(crate) fn addrlabel_remove_namespace(net_ns_id: u64) {
-    let table = ADDRLABELS.lock().remove(&net_ns_id);
-    // Freed without the lock.
-    drop(table);
-}
-
-/// The address-label table of a namespace, seeded with the defaults
-/// when first asked.
-fn addrlabel_table(net_ns_id: u64) -> Vec<AddrLabel> {
-    ADDRLABELS
-        .lock()
-        .entry(net_ns_id)
-        .or_insert_with(addrlabel_defaults)
-        .clone()
-        .into()
-}
-
-/// How many labels a namespace other than the initial one can have: each choice of a
-/// source looks through them, with interrupts off.
-const MAX_ADDRLABELS: usize = 64;
-
-/// `ip6addrlbl_add` / `ip6addrlbl_del`: one entry of the table.
-pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
-    const ENOBUFS: i32 = 105;
-    if !has_payload(request, IFADDRLBLMSG_LEN) || request[NLMSG_HDRLEN] != AF_INET6 {
-        return Err(EINVAL);
-    }
-    let prefixlen = request[NLMSG_HDRLEN + 2];
-    if prefixlen > 128 {
-        return Err(EINVAL);
-    }
-    let mut prefix = None;
-    let mut label = None;
-    let mut at = NLMSG_HDRLEN + IFADDRLBLMSG_LEN;
-    while at + 4 <= request.len() {
-        let len = usize::from(u16::from_ne_bytes([request[at], request[at + 1]]));
-        let kind = u16::from_ne_bytes([request[at + 2], request[at + 3]]);
-        if len < 4 || at + len > request.len() {
-            return Err(EINVAL);
+    let (net_ns_id, seq) = (d.net(), d.seq);
+    loop {
+        let entries = addrlabel::dumped(net_ns_id, d.place.label, seq, NLM_F_MULTI);
+        if entries.is_empty() {
+            return Ok(());
         }
-        let payload = &request[at + 4..at + len];
-        match kind {
-            1 if payload.len() == 16 => prefix = <[u8; 16]>::try_from(payload).ok(),
-            2 if payload.len() == 4 => {
-                label = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
-            }
-            _ => {}
+        for (place, message) in entries {
+            d.push(message, 0)?;
+            d.place.label = Some(place);
         }
-        at += len.next_multiple_of(4);
-    }
-    let prefix = prefix.ok_or(EINVAL)?;
-    let mut tables = ADDRLABELS.lock();
-    let entries = tables.entry(net_ns_id).or_insert_with(addrlabel_defaults);
-    if add {
-        let label = label.ok_or(EINVAL)?;
-        let full = net_ns_id != 0 && entries.len() >= MAX_ADDRLABELS;
-        match entries
-            .iter_mut()
-            .find(|(p, len, _)| *p == prefix && *len == prefixlen)
-        {
-            Some(entry) => entry.2 = label,
-            None if full => return Err(ENOBUFS),
-            None => entries.push((prefix, prefixlen, label)),
-        }
-        Ok(())
-    } else {
-        let before = entries.len();
-        entries.retain(|(p, len, _)| !(*p == prefix && *len == prefixlen));
-        if entries.len() == before {
-            Err(ENOENT)
-        } else {
-            Ok(())
-        }
+        d.reader.cond_resched();
     }
 }
 

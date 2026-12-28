@@ -82,6 +82,8 @@ pub const RTM_GETTCLASS: u16 = 42;
 pub const RTM_GETTFILTER: u16 = 46;
 pub const RTM_GETACTION: u16 = 50;
 pub const RTM_GETADDRLABEL: u16 = 74;
+const RTM_NEWMDB: u16 = 84;
+const RTM_DELMDB: u16 = 85;
 pub const RTM_GETMDB: u16 = 86;
 pub const RTM_NEWNSID: u16 = 88;
 pub const RTM_DELNSID: u16 = 89;
@@ -1404,6 +1406,10 @@ fn build_get_in(
     // nlmsg_pid=0; the requester's port ID is not echoed in reply headers.
     let pid = 0;
     let mut out = Vec::new();
+    if let Some(answer) = get_one(net_ns_id, req, strict, &mut None) {
+        out.push(answer.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+        return out;
+    }
     match hdr.msg_type {
         RTM_GETLINK => {
             // `rtnl_getlink`: IFLA_TARGET_NETNSID names the namespace of the
@@ -1562,7 +1568,7 @@ fn build_get_in(
             };
             out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
         }
-        // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
+        // LINUX-GAP: other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
         // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
         // without NLM_F_DUMP is answered with the (non-strict) dump.
         msg_type if dump::is_dump_type(msg_type) => {
@@ -1573,6 +1579,23 @@ fn build_get_in(
         }
     }
     out
+}
+
+/// The answer of a doit to `req`, a `RTM_GET*` without `NLM_F_DUMP`, whose errors have a
+/// text, which is left in `msg`. `None` for the other requests.
+fn get_one(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    msg: &mut Option<&'static str>,
+) -> Option<Result<Vec<u8>, i32>> {
+    let hdr = parse_hdr(req)?;
+    let family = *req.get(NLMSG_HDRLEN)?;
+    Some(match (hdr.msg_type, family) {
+        (RTM_GETADDRLABEL, AF_INET6) => addrlabel::get(net_ns_id, req, strict, hdr.seq, msg),
+        (RTM_GETADDRLABEL, _) => Err(EOPNOTSUPP),
+        _ => return None,
+    })
 }
 
 /// The route `ip_route_output_key_hash_rcu` produces for an RTM_GETROUTE
@@ -4130,18 +4153,19 @@ fn apply_mutation(
             }
         }
         RTM_NEWRULE | RTM_DELRULE => rule::apply(request, &hdr, authority, msg, events),
-        // RTM_NEWADDRLABEL / RTM_DELADDRLABEL, RTM_NEWMDB / RTM_DELMDB.
-        72 | 73 => {
+        addrlabel::RTM_NEWADDRLABEL | addrlabel::RTM_DELADDRLABEL => {
             if !authority.net_admin {
                 return Err(EPERM);
             }
-            dump::addrlabel_apply(authority.net_ns_id, request, hdr.msg_type == 72)
+            let add = hdr.msg_type == addrlabel::RTM_NEWADDRLABEL;
+            let replace = hdr.flags & NLM_F_REPLACE != 0;
+            addrlabel::change(authority.net_ns_id, request, add, replace, msg)
         }
-        84 | 85 => {
+        RTM_NEWMDB | RTM_DELMDB => {
             if !authority.net_admin {
                 return Err(EPERM);
             }
-            dump::mdb_apply(authority.net_ns_id, request, hdr.msg_type == 84)
+            dump::mdb_apply(authority.net_ns_id, request, hdr.msg_type == RTM_NEWMDB)
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
@@ -4170,6 +4194,10 @@ fn is_mutation(msg_type: u16) -> bool {
             | RTM_DELRULE
             | RTM_NEWNSID
             | RTM_DELNSID
+            | addrlabel::RTM_NEWADDRLABEL
+            | addrlabel::RTM_DELADDRLABEL
+            | RTM_NEWMDB
+            | RTM_DELMDB
     )
 }
 
@@ -4353,10 +4381,21 @@ pub fn build_replies_and_notifications_in(
             ));
             continue;
         }
-        if hdr.msg_type == RTM_GETNSID {
-            let mut msg = None;
-            let strict = options.strict_check;
-            match nsid::getid(request, net_ns_id, strict, options.nets, &mut msg) {
+        let mut msg = None;
+        let strict = options.strict_check;
+        let one = if hdr.msg_type == RTM_GETNSID {
+            Some(nsid::getid(
+                request,
+                net_ns_id,
+                strict,
+                options.nets,
+                &mut msg,
+            ))
+        } else {
+            get_one(net_ns_id, request, strict, &mut msg)
+        };
+        if let Some(answer) = one {
+            match answer {
                 Ok(reply) => {
                     replies.push(reply);
                     if wants_ack {
@@ -4771,13 +4810,14 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     Some((group, message))
 }
 
+#[path = "netlink_route/addrlabel.rs"]
+pub(crate) mod addrlabel;
 #[path = "netlink_route/bridge.rs"]
 pub(crate) mod bridge;
 #[path = "netlink_route/devices.rs"]
 mod devices;
 #[path = "netlink_route/dump.rs"]
 mod dump;
-pub(crate) use dump::{addrlabel_of, addrlabel_remove_namespace};
 mod getroute6;
 #[path = "netlink_route/inet6_link.rs"]
 pub(crate) mod inet6_link;

@@ -5345,9 +5345,14 @@ References (public-only, all IETF documents):
 - `addrs::source_for(ns, dev, dst)` is `ipv6_dev_get_saddr`: of the addresses of all
   devices, or of `dev` alone for a neighbour or a group, the first by the rules of
   RFC 6724 §5 (`pick_source_in` looks at `dev` alone always). The labels are those of
-  the namespace's table (RTM_NEWADDRLABEL, `addrlabel_of`; 64 at most in one other than
-  the initial, then ENOBUFS), and `use_tempaddr` and `use_optimistic` those of the
+  the namespace's table, and `use_tempaddr` and `use_optimistic` those of the
   device that has the address.
+- The address labels of a namespace (`netlink_route::addrlabel`) are changed by
+  RTM_NEWADDRLABEL and RTM_DELADDRLABEL and shown by RTM_GETADDRLABEL, for one address
+  or in a dump in Linux's order. `ifal_index` names the one device whose addresses an
+  entry is for; it comes before that for every device with a prefix of the same length,
+  and stays when the device goes. Each entry is charged to the memory cgroup of whoever
+  adds it (ENOMEM); there is no other limit.
 - `ipv6::mib` counts the packets and messages of each device and namespace
   (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, and `mib::render` is
   `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>`. `ipv6::mcast::own_groups` is
