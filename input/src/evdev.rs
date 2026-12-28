@@ -2565,7 +2565,7 @@ impl Drop for Reader {
     fn drop(&mut self) {
         // For in-kernel readers and drivers without effect memory. Where the
         // driver has to be told, whoever drops the reader calls
-        // [`FfDevice::disown`] before and [`FfDevice::flush_closed`] after.
+        // [`FfDevice::disown`] and then [`FfDevice::flush_closed`] before.
         if let Some(ff) = self.node.ff() {
             ff.abandon(self.client_id);
         }

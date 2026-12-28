@@ -346,8 +346,8 @@ impl FfDevice {
         }
 
         let _serial = self.changing.lock().await;
-        // Linux erases these before the close that ended their client
-        // returns, so a program that opens the device again finds room.
+        // The close that ended their client may have left these to a task. A
+        // program that opens the device again finds room all the same.
         self.erase_closed().await;
         let old = self.claim(&mut effect, owner)?;
         self.driver.upload(effect, old).await?;
