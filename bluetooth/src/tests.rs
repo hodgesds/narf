@@ -741,14 +741,20 @@ fn smoke_smp_initiator_just_works_walk() -> TestResult {
         return TestResult::Fail("should be in Done once the link is encrypted");
     }
 
-    // Re-feeding a PDU after Done → Protocol error.
+    // A PDU after Done is dropped, but a key that nobody waits for is not.
     let extra = crate::smp::Pdu {
         code: SMP_PAIRING_RANDOM,
         payload: vec![0u8; 16],
     };
-    match init.feed(&extra) {
-        Err(PairingError::Protocol) => {}
-        _ => return TestResult::Fail("post-Done feed should be Protocol error"),
+    if init.feed(&extra) != Ok(Vec::new()) || init.state != PairingState::Done {
+        return TestResult::Fail("a PDU out of turn changed a pairing that is done");
+    }
+    let key = crate::smp::Pdu {
+        code: crate::smp::SMP_SIGNING_INFORMATION,
+        payload: vec![0u8; 16],
+    };
+    if init.feed(&key) != Err(PairingError::KeyRejected) {
+        return TestResult::Fail("a key that was not agreed on was taken");
     }
     TestResult::Pass
 }

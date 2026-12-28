@@ -13,16 +13,21 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::tests::{
-    run_fixture, smp888_acl, smp888_bring_up_connect, smp888_encryption_change_event,
-    smp888_ltk_request_event, smp888_replenish, smp888_step_acls, smp888_step_event,
-    ScriptedTransport, SMP888_HANDLE, SMP888_LOCAL_ADDR, SMP888_PEER_ADDR,
+    gatt_client_bring_up_connected, run_fixture, set_bondable, smp888_acl, smp888_bring_up_connect,
+    smp888_encryption_change_event, smp888_ltk_request_event, smp888_replenish, smp888_step_acls,
+    smp888_step_event, ScriptedTransport, SMP888_HANDLE, SMP888_LOCAL_ADDR, SMP888_PEER_ADDR,
 };
-use super::{link_state, pump_once, smp_user_confirm, test_entropy, with_core, NarfSmpCrypto};
+use super::{
+    link_state, pump_once, smp_user_confirm, test_entropy, with_core, NarfSmpCrypto, SmpSession,
+};
 use crate::bond_store::{Bond, KeyRole};
+use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
 use crate::opcode as op;
 use crate::smp::{
-    Initiator, KeyOffer, Pdu, SecureConnections, SMP_FAILED_AUTH_REQUIREMENTS, SMP_PAIRING_FAILED,
-    SMP_PAIRING_REQUEST, SMP_PAIRING_RESPONSE,
+    Initiator, KeyOffer, Pdu, SecureConnections, SMP_ENCRYPTION_INFORMATION,
+    SMP_FAILED_AUTH_REQUIREMENTS, SMP_FAILED_KEY_REJECTED, SMP_IDENTITY_INFORMATION,
+    SMP_PAIRING_FAILED, SMP_PAIRING_KEYPRESS_NOTIFICATION, SMP_PAIRING_REQUEST,
+    SMP_PAIRING_RESPONSE, SMP_SECURITY_REQUEST,
 };
 
 /// Hand `pdus` to the pump as the peer's, and return its answers.
@@ -263,3 +268,84 @@ fn pair_securely(
     let _ = send(fake, &own);
     Ok(())
 }
+
+/// A PDU that comes out of turn is dropped and the pairing goes on, whatever
+/// the step, but for a key that nobody waits for, which ends it.
+fn smoke_pump_pdu_out_of_turn() -> TestResult {
+    run_fixture(|| {
+        test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let fake = Arc::new(ScriptedTransport::new());
+        smp888_bring_up_connect(&fake)?;
+        let stray = |code: u8, len: usize| Pdu {
+            code,
+            payload: alloc::vec![0x03; len],
+        };
+        let mut peer = Initiator::new(NarfSmpCrypto, SMP888_PEER_ADDR, SMP888_LOCAL_ADDR);
+        let mut to_pump = alloc::vec![peer.start()];
+        for _ in 0..3 {
+            let answer = send(&fake, &to_pump);
+            to_pump = receive(&mut peer, &answer)?;
+            let strays = [
+                stray(SMP_PAIRING_REQUEST, 6),
+                stray(SMP_PAIRING_RESPONSE, 6),
+                stray(SMP_ENCRYPTION_INFORMATION, 16),
+                stray(SMP_SECURITY_REQUEST, 1),
+                stray(SMP_PAIRING_KEYPRESS_NOTIFICATION, 1),
+                stray(0x0F, 1),
+            ];
+            if !send(&fake, &strays).is_empty() {
+                return Err("a PDU out of turn was answered");
+            }
+        }
+        let waits = with_core(0, |core| {
+            core.connections[0]
+                .smp
+                .as_ref()
+                .is_some_and(SmpSession::awaits_confirm)
+        });
+        if waits != Some(true) {
+            return Err("the pairing did not go on after PDUs out of turn");
+        }
+        let failed = Pdu {
+            code: SMP_PAIRING_FAILED,
+            payload: alloc::vec![SMP_FAILED_KEY_REJECTED],
+        };
+        if send(&fake, &[stray(SMP_IDENTITY_INFORMATION, 16)]) != [failed] {
+            return Err("a key that nobody waits for did not end the pairing");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_pdu_out_of_turn);
+
+/// The peripheral may start a pairing too, which is computed over the two
+/// ends of the link as they are. A peer that ends one loses the link.
+fn smoke_pump_peripheral_starts_a_pairing() -> TestResult {
+    run_fixture(|| {
+        test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let fake = Arc::new(ScriptedTransport::new());
+        let handle = gatt_client_bring_up_connected(fake.clone())?;
+        set_bondable(true);
+        let pdu = |code, payload: &[u8]| smp888_acl(handle, code, payload);
+        let request = pdu(SMP_PAIRING_REQUEST, &[0x03, 0x00, 0x09, 0x10, 0x00, 0x00]);
+        let answer = smp888_step_acls(&fake, &[request], handle);
+        if answer.first().and_then(|a| a.first()) != Some(&SMP_PAIRING_RESPONSE) {
+            return Err("the peripheral's Pairing Request was not answered");
+        }
+        let hung_up = || {
+            let [lo, hi] = handle.to_le_bytes();
+            let params = alloc::vec![lo, hi, DISCONNECT_REASON_AUTH_FAILURE];
+            fake.sent_command_params()
+                .contains(&(op::HCI_DISCONNECT, params))
+        };
+        if hung_up() {
+            return Err("the link was dropped before the peer ended the pairing");
+        }
+        let over = pdu(SMP_PAIRING_FAILED, &[0x08]);
+        if !smp888_step_acls(&fake, &[over], handle).is_empty() || !hung_up() {
+            return Err("the link outlived a pairing that its peer ended");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_peripheral_starts_a_pairing);

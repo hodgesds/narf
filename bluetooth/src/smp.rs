@@ -782,6 +782,13 @@ pub enum PairingError {
     /// A PDU of the peer is too short for what it is. The pump maps this
     /// to Pairing Failed 0x0A (Invalid Parameters).
     InvalidParameters,
+    /// The peer hands out a key that is not waited for. The pump maps
+    /// this to Pairing Failed 0x0F (Key Rejected), as Linux's
+    /// `smp_sig_channel` does.
+    KeyRejected,
+    /// This controller does no LE. The pump maps this to Pairing Failed
+    /// 0x05 (Pairing Not Supported).
+    NotSupported,
     /// The entropy source gave no randomness for a key or a nonce,
     /// so nothing derived from it leaves this side. The pump maps
     /// this to Pairing Failed 0x08.
@@ -1016,6 +1023,50 @@ fn refused_by_user(legacy: bool) -> PairingError {
 /// The CSRK this side hands out with the `dist_send` set, if it does.
 fn handed_out_csrk(csrk: &[u8; 16], dist_send: u8) -> Option<[u8; 16]> {
     (dist_send & DIST_SIGN != 0).then_some(*csrk)
+}
+
+/// What becomes of a PDU at the step that a pairing is at (Linux
+/// `smp_sig_channel`, `allow_cmd`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// It is what the step waits for.
+    Take,
+    /// It means nothing here, and the pairing goes on without it.
+    Drop,
+    /// A key that nobody waits for: the pairing ends.
+    Reject,
+}
+
+impl Turn {
+    /// The turn of a PDU with `code` where these are waited for.
+    fn of(code: u8, awaited: [Option<u8>; 2]) -> Self {
+        if code == SMP_PAIRING_FAILED || awaited.contains(&Some(code)) {
+            return Self::Take;
+        }
+        match code {
+            SMP_IDENTITY_INFORMATION
+            | SMP_IDENTITY_ADDRESS_INFORMATION
+            | SMP_SIGNING_INFORMATION => Self::Reject,
+            _ => Self::Drop,
+        }
+    }
+}
+
+/// The PDU with which the peer hands out its next key.
+fn next_key(legacy: Option<&LegacyKeys>, dist_expect: u8, got_identity: bool) -> Option<u8> {
+    if dist_expect & DIST_ENCKEY != 0 {
+        let named = legacy.is_some_and(|keys| keys.unnamed.is_some());
+        return Some(if named {
+            SMP_CENTRAL_IDENTIFICATION
+        } else {
+            SMP_ENCRYPTION_INFORMATION
+        });
+    }
+    match (dist_expect & DIST_IDKEY != 0, got_identity) {
+        (true, false) => Some(SMP_IDENTITY_INFORMATION),
+        (true, true) => Some(SMP_IDENTITY_ADDRESS_INFORMATION),
+        (false, _) => (dist_expect & DIST_SIGN != 0).then_some(SMP_SIGNING_INFORMATION),
+    }
 }
 
 /// Consume one peer Phase 3 PDU in §3.6.1 order. Returns true
@@ -1490,6 +1541,14 @@ impl<C: SmpCrypto> Initiator<C> {
                 .unwrap_or(SMP_FAILED_UNSPECIFIED);
             return Err(PairingError::PeerFailed(reason));
         }
+        match self.turn(rx.code) {
+            Turn::Take => {}
+            Turn::Drop => return Ok(Vec::new()),
+            Turn::Reject => {
+                self.state = PairingState::Failed;
+                return Err(PairingError::KeyRejected);
+            }
+        }
         match self.state {
             PairingState::SentRequest => self.on_response(rx),
             PairingState::SentPublicKey => self.on_peer_public_key(rx),
@@ -1498,22 +1557,33 @@ impl<C: SmpCrypto> Initiator<C> {
             PairingState::SentDhKeyCheck => self.on_dhkey_check(rx),
             PairingState::PasskeyWaitConfirm => self.on_passkey_confirm(rx),
             PairingState::PasskeyWaitRandom => self.on_passkey_random(rx),
-            PairingState::LegacyWaitConfirm if rx.code == SMP_PAIRING_CONFIRM => {
-                self.on_legacy_confirm(rx)
-            }
-            PairingState::LegacyWaitRandom if rx.code == SMP_PAIRING_RANDOM => {
-                self.on_legacy_random(rx)
-            }
+            PairingState::LegacyWaitConfirm => self.on_legacy_confirm(rx),
+            PairingState::LegacyWaitRandom => self.on_legacy_random(rx),
             PairingState::WaitDistribution => self.on_distribution(rx),
-            // AuthComplete parks the session until the pump
-            // reports encryption. A distribution PDU here is
-            // nonconformant (Phase 3 needs an encrypted link) —
-            // fail, do not buffer it. WaitUserConfirm /
-            // WaitPasskey park for the user; a peer PDU here is
-            // equally nonconformant — the peer must wait for our
-            // next move, not speak out of turn.
+            // No other step waits for the peer.
             _ => Err(PairingError::Protocol),
         }
+    }
+
+    /// What becomes of a PDU with `code` now. While the user is asked, and
+    /// until the link is encrypted, nothing is waited for from the peer.
+    pub fn turn(&self, code: u8) -> Turn {
+        let awaited = match self.state {
+            PairingState::SentRequest => Some(SMP_PAIRING_RESPONSE),
+            PairingState::SentPublicKey => Some(SMP_PAIRING_PUBLIC_KEY),
+            PairingState::WaitConfirm
+            | PairingState::PasskeyWaitConfirm
+            | PairingState::LegacyWaitConfirm => Some(SMP_PAIRING_CONFIRM),
+            PairingState::WaitRandom
+            | PairingState::PasskeyWaitRandom
+            | PairingState::LegacyWaitRandom => Some(SMP_PAIRING_RANDOM),
+            PairingState::SentDhKeyCheck => Some(SMP_PAIRING_DHKEY_CHECK),
+            PairingState::WaitDistribution => {
+                next_key(self.legacy.as_ref(), self.dist_expect, self.got_identity)
+            }
+            _ => None,
+        };
+        Turn::of(code, [awaited, None])
     }
 
     /// The CSRK this side hands out in the pairing, if it does.
@@ -2301,6 +2371,14 @@ impl<C: SmpCrypto> Responder<C> {
                 .unwrap_or(SMP_FAILED_UNSPECIFIED);
             return Err(PairingError::PeerFailed(reason));
         }
+        match self.turn(rx.code) {
+            Turn::Take => {}
+            Turn::Drop => return Ok(Vec::new()),
+            Turn::Reject => {
+                self.state = ResponderState::Failed;
+                return Err(PairingError::KeyRejected);
+            }
+        }
         match self.state {
             ResponderState::Idle => self.on_request(rx),
             // Some initiators copy bits from a Security Request that they do
@@ -2314,35 +2392,45 @@ impl<C: SmpCrypto> Responder<C> {
             ResponderState::WaitRandom => self.on_pairing_random(rx),
             ResponderState::PasskeyWaitRandom => self.on_passkey_random(rx),
             ResponderState::WaitDhKeyCheck => self.on_dhkey_check(rx),
-            ResponderState::LegacyWaitConfirm if rx.code == SMP_PAIRING_CONFIRM => {
-                self.on_legacy_confirm(rx)
-            }
-            ResponderState::LegacyWaitRandom if rx.code == SMP_PAIRING_RANDOM => {
-                self.on_legacy_random(rx)
-            }
+            ResponderState::LegacyWaitConfirm => self.on_legacy_confirm(rx),
+            ResponderState::LegacyWaitRandom => self.on_legacy_random(rx),
             ResponderState::WaitDistribution => self.on_distribution(rx),
             // The initiator's user may be quicker than ours.
-            ResponderState::WaitUserConfirm
-                if rx.code == self.comes_early() && self.held.is_none() =>
-            {
+            ResponderState::WaitUserConfirm | ResponderState::WaitPasskey => {
+                if rx.payload.len() < 16 {
+                    return Err(PairingError::InvalidParameters);
+                }
                 self.held = Some(rx.clone());
                 Ok(Vec::new())
             }
-            ResponderState::WaitPasskey
-                if rx.code == SMP_PAIRING_CONFIRM
-                    && rx.payload.len() >= 16
-                    && self.held.is_none() =>
-            {
-                self.held = Some(rx.clone());
-                Ok(Vec::new())
-            }
-            // AuthComplete parks the session until the pump
-            // reports encryption; a distribution PDU here is
-            // nonconformant — fail, do not buffer it. Any PDU but the
-            // two above that comes while the user is asked is equally
-            // nonconformant.
+            // No other step waits for the peer.
             _ => Err(PairingError::Protocol),
         }
+    }
+
+    /// What becomes of a PDU with `code` now. See [`Initiator::turn`]; the
+    /// initiator does not wait for this side's user.
+    pub fn turn(&self, code: u8) -> Turn {
+        let early = self.held.is_none();
+        let awaited = match self.state {
+            ResponderState::Idle => [Some(SMP_PAIRING_REQUEST), None],
+            ResponderState::GotRequest => [Some(SMP_PAIRING_PUBLIC_KEY), Some(SMP_PAIRING_CONFIRM)],
+            ResponderState::PasskeyWaitConfirm | ResponderState::LegacyWaitConfirm => {
+                [Some(SMP_PAIRING_CONFIRM), None]
+            }
+            ResponderState::WaitRandom
+            | ResponderState::PasskeyWaitRandom
+            | ResponderState::LegacyWaitRandom => [Some(SMP_PAIRING_RANDOM), None],
+            ResponderState::WaitDhKeyCheck => [Some(SMP_PAIRING_DHKEY_CHECK), None],
+            ResponderState::WaitUserConfirm => [early.then(|| self.comes_early()), None],
+            ResponderState::WaitPasskey => [early.then_some(SMP_PAIRING_CONFIRM), None],
+            ResponderState::WaitDistribution => {
+                let key = next_key(self.legacy.as_ref(), self.dist_expect, self.got_identity);
+                [key, None]
+            }
+            _ => [None, None],
+        };
+        Turn::of(code, awaited)
     }
 
     /// The PDU that the initiator may send while this side's user is still

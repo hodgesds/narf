@@ -4827,6 +4827,14 @@ impl SmpSession {
         }
     }
 
+    /// What becomes of a PDU with `code` at the step the pairing is at.
+    fn turn(&self, code: u8) -> smp::Turn {
+        match self {
+            SmpSession::Responder(r) => r.turn(code),
+            SmpSession::Initiator(i) => i.turn(code),
+        }
+    }
+
     /// Whether nothing is left to do for the pairing.
     fn is_done(&self) -> bool {
         match self {
@@ -4924,6 +4932,8 @@ fn smp_fail_reason(err: &PairingError) -> u8 {
         PairingError::OobNotAvailable => smp::SMP_FAILED_OOB_NOT_AVAILABLE,
         PairingError::AuthRequirements => smp::SMP_FAILED_AUTH_REQUIREMENTS,
         PairingError::KeySize => smp::SMP_FAILED_ENCRYPTION_KEY_SIZE,
+        PairingError::KeyRejected => smp::SMP_FAILED_KEY_REJECTED,
+        PairingError::NotSupported => smp::SMP_FAILED_PAIRING_NOT_SUPPORTED,
         PairingError::BlockedKey | PairingError::InvalidParameters => {
             smp::SMP_FAILED_INVALID_PARAMETERS
         }
@@ -6576,7 +6586,10 @@ impl PumpCore {
     }
 
     /// Feed one SMP PDU to the link's pairing session, starting one
-    /// where the PDU may (Linux `smp_sig_channel`). SMP on CID 0x0006
+    /// where the PDU may (Linux `smp_sig_channel`). One that comes out of
+    /// turn is dropped and the pairing goes on, unless it is a key that
+    /// nobody waits for. A peer that ends the pairing loses the link
+    /// (`smp_recv_cb`). SMP on CID 0x0006
     /// belongs to LE links; a BR/EDR link has its own channel for it,
     /// which this host does not offer.
     fn route_smp(&mut self, conn_idx: usize, pdu: &smp::Pdu) {
@@ -6584,19 +6597,24 @@ impl PumpCore {
             self.stats.frames_dropped_unrouted_cid += 1;
             return;
         }
-        let running = self.connections[conn_idx].smp.is_some();
-        if running && pdu.code == smp::SMP_SECURITY_REQUEST {
-            // What the peer asks for is under way (Linux's
-            // `smp_sig_channel` drops it too).
+        let running = self.connections[conn_idx].smp.as_ref();
+        if !crate::mgmt::low_energy(self.index as u16) {
+            let initiator = matches!(running, Some(SmpSession::Initiator(_)));
+            let outcome = SmpFeedOutcome::failed(&PairingError::NotSupported, initiator);
+            self.apply_smp_outcome(conn_idx, outcome);
+            return;
+        }
+        if running.is_some_and(|s| s.turn(pdu.code) == smp::Turn::Drop) {
             self.stats.frames_dropped_unrouted_cid += 1;
             return;
         }
-        if !running && !self.start_peer_pairing(conn_idx, pdu) {
+        if running.is_none() && !self.start_peer_pairing(conn_idx, pdu) {
             return;
         }
         // Feed the session; the outcome ends the session borrow
         // before any queue/store call.
         let refused = self.refuse_blocked(conn_idx, pdu);
+        let handle = self.connections[conn_idx].handle;
         let conn = &mut self.connections[conn_idx];
         let peer = conn.peer_addr;
         let Some(session) = conn.smp.as_mut() else {
@@ -6607,6 +6625,10 @@ impl PumpCore {
             None => session.feed(pdu, peer),
         };
         self.apply_smp_outcome(conn_idx, outcome);
+        if pdu.code == smp::SMP_PAIRING_FAILED {
+            // An error means that it is already on its way down.
+            let _ = self.hang_up(handle, gap::DISCONNECT_REASON_AUTH_FAILURE);
+        }
     }
 
     /// Why a key that a pairing hands out is not taken: userspace has blocked
@@ -6618,15 +6640,19 @@ impl PumpCore {
             _ => return None,
         };
         let conn = &self.connections[conn_idx];
-        conn.smp.as_ref().filter(|s| s.keys_the_link())?;
+        let session = conn.smp.as_ref()?;
+        if session.turn(pdu.code) != smp::Turn::Take {
+            return None;
+        }
         let key = pdu.payload.first_chunk::<16>()?;
         identity::is_blocked(self.index as u16, kind, key).then_some(PairingError::BlockedKey)
     }
 
     /// A PDU on a link with no pairing session. True when it opened a
     /// responder session and is to be fed to it. Only a Pairing Request
-    /// (to the peripheral) and a Security Request (to the central) mean
-    /// anything here; like Linux, everything else is ignored.
+    /// and a Security Request (to the central) mean
+    /// anything here; like Linux, everything else is ignored, but that a
+    /// peripheral has asked for security and the central will not have it.
     fn start_peer_pairing(&mut self, conn_idx: usize, pdu: &smp::Pdu) -> bool {
         let handle = self.connections[conn_idx].handle;
         let central = self.central.is_link(handle);
@@ -6634,7 +6660,6 @@ impl PumpCore {
             smp::SMP_SECURITY_REQUEST if pdu.payload.is_empty() => {
                 Some(smp::SMP_FAILED_INVALID_PARAMETERS)
             }
-            smp::SMP_PAIRING_REQUEST if central => Some(smp::SMP_FAILED_COMMAND_NOT_SUPPORTED),
             smp::SMP_SECURITY_REQUEST if !central => Some(smp::SMP_FAILED_COMMAND_NOT_SUPPORTED),
             smp::SMP_PAIRING_REQUEST => {
                 // The session refuses one that is too short.
@@ -6654,7 +6679,10 @@ impl PumpCore {
                 }
             }
             smp::SMP_PAIRING_FAILED => {
-                self.central_refused(conn_idx);
+                if self.central_refused(conn_idx) {
+                    crate::mgmt::auth_failed(self.index, &self.connections[conn_idx].peer_addr);
+                    let _ = self.hang_up(handle, gap::DISCONNECT_REASON_AUTH_FAILURE);
+                }
                 return false;
             }
             _ => {
@@ -6696,7 +6724,15 @@ impl PumpCore {
             self.queue_frame(handle, true, &BFrame::new(CID_SMP, req.encode()));
             return false;
         }
-        let mut responder = Responder::with_io_capability(NarfSmpCrypto, on_air, local, io);
+        // The pairing is computed over the addresses in the order of the
+        // link's two ends, whichever of them starts it.
+        let (initiating, responding) = if central {
+            (local, on_air)
+        } else {
+            (on_air, local)
+        };
+        let mut responder =
+            Responder::with_io_capability(NarfSmpCrypto, initiating, responding, io);
         responder.offer(self.key_offer());
         responder.required_level = self.central_answered(conn_idx).unwrap_or(BT_SECURITY_LOW);
         if let Some(oob) = oob {
@@ -20105,7 +20141,7 @@ mod tests {
         if let Err(m) = drive_request(&fake).and_then(|_| drive_rest(&fake, &sbox)) {
             return fail(m);
         }
-        // Early distribution PDU: Pairing Failed 0x08.
+        // Early distribution PDU: Pairing Failed 0x0F.
         let early = smp888_step_acls(
             &fake,
             &[smp888_acl(
@@ -20116,9 +20152,9 @@ mod tests {
             SMP888_HANDLE,
         );
         if early.len() != 1
-            || early[0] != alloc::vec![smp::SMP_PAIRING_FAILED, smp::SMP_FAILED_UNSPECIFIED]
+            || early[0] != alloc::vec![smp::SMP_PAIRING_FAILED, smp::SMP_FAILED_KEY_REJECTED]
         {
-            return fail("early distribution PDU did not fail the pairing with 0x08");
+            return fail("early distribution PDU did not fail the pairing with 0x0F");
         }
         if bond_count(0) != Some(0) {
             return fail("bond stored after failed pairing");

@@ -971,12 +971,15 @@ impl PumpCore {
     }
 
     /// The central will not do what this side asked it for, or cannot:
-    /// Pairing Failed came or went while no pairing was under way.
-    pub(super) fn central_refused(&mut self, conn_idx: usize) {
-        if self.central_answered(conn_idx).is_some() {
+    /// Pairing Failed came or went while no pairing was under way. True when
+    /// it had been asked.
+    pub(super) fn central_refused(&mut self, conn_idx: usize) -> bool {
+        let asked = self.central_answered(conn_idx).is_some();
+        if asked {
             let handle = self.connections[conn_idx].handle;
             self.link_security_settled(handle);
         }
+        asked
     }
 
     /// The socket on channel `local_cid` of the link `handle` asks for

@@ -14,7 +14,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     cmd_status, controller, current_settings, set_mode, EV_CMD_COMPLETE, OP_SET_SECURE_CONN,
-    SETTING_SECURE_CONN, STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS,
+    SETTING_LE, SETTING_SECURE_CONN, STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS,
 };
 use crate::smp::SecureConnections;
 
@@ -30,6 +30,11 @@ pub(crate) fn secure_connections(index: u16) -> SecureConnections {
     } else {
         SecureConnections::On
     }
+}
+
+/// Whether controller `index` does LE (mgmt SET_LE).
+pub(crate) fn low_energy(index: u16) -> bool {
+    current_settings(index) & SETTING_LE != 0
 }
 
 /// SET_SECURE_CONN: 0x00 off, 0x01 on, 0x02 on and nothing else. The setting

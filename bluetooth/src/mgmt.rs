@@ -51,7 +51,7 @@ use crate::opcode as op;
 mod secure_conn;
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) use secure_conn::__test_set_secure_conn;
-pub(crate) use secure_conn::secure_connections;
+pub(crate) use secure_conn::{low_energy, secure_connections};
 
 /// `struct mgmt_hdr` size: opcode(le16) + index(le16) + len(le16).
 pub const MGMT_HDR_SIZE: usize = 6;

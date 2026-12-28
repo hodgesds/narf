@@ -325,7 +325,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   queue (`hci_sock::drain_event` reads it once a pump is active), ACL frames
   are reassembled per connection and routed by CID — ATT to the
   per-controller `GattServer`, SMP to a per-connection SMP session
-  (`smp::Responder` for a Pairing Request to the Peripheral,
+  (`smp::Responder` for a Pairing Request, from either end of the link,
   `smp::Initiator` when the peer of a Central link sends a Security
   Request that no bond answers or the application calls
   `pump::smp_initiate_pairing`; other PDUs start nothing, and SMP is
@@ -918,7 +918,12 @@ identity and complete firmware/protocol enable before generic HCI commands.
   below 16 for FIPS. The LTK has the size agreed on, with zeroes above it.
   A response has the MITM bit of its request, or sets it when the link
   needs it; a Pairing Request that answers a Security Request has that
-  one's. A PDU that is too short is Invalid Parameters (0x0A). Crypto
+  one's. A PDU that is too short is Invalid Parameters (0x0A). Each step takes
+  the PDU it waits for (`turn`, Linux `allow_cmd`): any other is dropped and
+  the pairing goes on, but Identity Information, Identity Address Information
+  or Signing Information out of turn is Key Rejected (0x0F), and a Pairing
+  Failed always ends the pairing, and the link with Authentication Failure.
+  Crypto
   primitives injected through `SmpCrypto` trait (P-256 keygen +
   DH, AES-CMAC, RNG); keygen and RNG return `None` without entropy
   and DH returns `None` for a point off the curve. A session draws
