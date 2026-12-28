@@ -526,16 +526,12 @@ pub unsafe fn bring_up(common: &VirtioRegion, want: u64) -> Result<u64, VirtioPc
     unsafe { bring_up_select(common, |_| want) }
 }
 
-/// [`bring_up`] with the class want-mask chosen from the offered
-/// bitmap, for classes whose optional features are only meaningful
-/// in combination (virtio-gpu blob/context-init require VirGL).
+/// `virtio_reset_device`: reset the device and wait until it is done. It has no
+/// queue and answers no request after this.
 ///
 /// # Safety
 /// Caller owns the device's common-cfg region exclusively.
-pub unsafe fn bring_up_select(
-    common: &VirtioRegion,
-    want: impl FnOnce(u64) -> u64,
-) -> Result<u64, VirtioPciError> {
+pub unsafe fn reset(common: &VirtioRegion) -> Result<(), VirtioPciError> {
     // SAFETY: caller-owned common-cfg region.
     unsafe {
         common.write8(CC_DEVICE_STATUS, 0);
@@ -547,9 +543,25 @@ pub unsafe fn bring_up_select(
         || unsafe { common.read8(CC_DEVICE_STATUS) } == 0,
         narf_time::Deadline::after_ms(1_000),
     );
-    if !reset_done {
-        return Err(VirtioPciError::ResetTimeout);
+    if reset_done {
+        Ok(())
+    } else {
+        Err(VirtioPciError::ResetTimeout)
     }
+}
+
+/// [`bring_up`] with the class want-mask chosen from the offered
+/// bitmap, for classes whose optional features are only meaningful
+/// in combination (virtio-gpu blob/context-init require VirGL).
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively.
+pub unsafe fn bring_up_select(
+    common: &VirtioRegion,
+    want: impl FnOnce(u64) -> u64,
+) -> Result<u64, VirtioPciError> {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe { reset(common) }?;
     // SAFETY: same region.
     let offered = unsafe {
         common.write8(CC_DEVICE_STATUS, crate::VIRTIO_STATUS_ACKNOWLEDGE as u8);

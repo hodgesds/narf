@@ -39,6 +39,7 @@ pub(crate) mod req_gate;
 pub mod rng_pci;
 pub mod scsi_config;
 pub mod scsi_pci;
+pub(crate) mod sleep;
 pub mod snd_pci;
 pub mod vhost_model;
 pub mod video_pci;

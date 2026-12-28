@@ -28,6 +28,7 @@ use crate::pci::{
     CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::sleep::{park, unpark, Calls, Parked, QueueSlot};
 
 /// `VIRTIO_VSOCK_F_STREAM` (bit 0): stream socket type support.
 /// Negotiated when offered (#4106); the negotiated state is
@@ -226,6 +227,8 @@ pub struct VirtioVsockPci {
     rx_notify_off: u16,
     tx_notify_off: u16,
     pub irq_vector: Option<u8>,
+    negotiated: u64,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     /// F_STREAM was negotiated at bring-up.
     pub stream_negotiated: bool,
     msix: Option<narf_bus::MsixTable>,
@@ -362,6 +365,8 @@ impl VirtioVsockPci {
             rx_notify_off,
             tx_notify_off,
             irq_vector: None,
+            negotiated,
+            parked: IrqSafeSpinLock::new(None),
             stream_negotiated,
             msix: None,
             ready: true,
@@ -382,6 +387,41 @@ impl VirtioVsockPci {
         self.irq_vector = Some(v);
         self.msix = Some(table);
         Ok(v)
+    }
+
+    fn queues(&self) -> [(u16, &QueueSlot); 3] {
+        [
+            (0, &self.rx_queue),
+            (1, &self.tx_queue),
+            (2, &self.ev_queue),
+        ]
+    }
+
+    /// `virtio_vsock_freeze`. A sender gets `NoQueues` until the restore.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        // SAFETY: the driver owns the device, and its users wait for the
+        // controller lock.
+        let parked = unsafe { park(&self.common, &self.queues()) }?;
+        *self.parked.lock() = Some(parked);
+        Ok(())
+    }
+
+    /// `virtio_vsock_restore`.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        // SAFETY: the driver owns the device and the queue memory.
+        unsafe { unpark(&self.common, self.negotiated, parked, &self.queues()) }?;
+        if let Some(q) = self.rx_queue.lock().as_mut() {
+            let len = 4096 / u32::from(RX_PREPOST);
+            q.post_receive(self.rx_pool.dma_addr().raw(), RX_PREPOST, len);
+        }
+        let off = u64::from(self.rx_notify_off) * u64::from(self.notify_off_multiplier);
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: identity-mapped notify region.
+        unsafe { self.notify.write16(off, 0) };
+        Ok(())
     }
 
     /// Send a single vsock packet — `hdr` carries the destination
@@ -611,6 +651,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) };
     *CONTROLLER.lock() = Some(dev);
+    let sleep = Calls {
+        freeze: || with_controller(VirtioVsockPci::freeze).unwrap_or(Ok(())),
+        restore: || with_controller(VirtioVsockPci::restore).unwrap_or(Ok(())),
+    };
+    crate::sleep::register("virtio-vsock", cap, device, sleep);
     Ok(())
 }
 

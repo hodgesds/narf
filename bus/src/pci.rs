@@ -1030,6 +1030,15 @@ pub fn root_port_pme_d3cold(device: &BusDevice) -> Option<bool> {
     Some(pmc != u16::MAX && pmc & (1 << 15) != 0)
 }
 
+/// Whether the function keeps its registers from D3hot to D0
+/// (`PCI_PM_CTRL_NO_SOFT_RESET`). `false` without a power management capability.
+pub fn pm_no_soft_reset(device: &BusDevice) -> bool {
+    crate::pci_cfg::find_cap(device, crate::pci_cfg::CAP_ID_PM)
+        // PCI_PM_CTRL
+        .and_then(|pm| crate::pci_cfg::read16(device, pm + 4))
+        .is_some_and(|pmcsr| pmcsr != u16::MAX && pmcsr & (1 << 3) != 0)
+}
+
 /// The devfn of every hop from the root bus down to `device`: the root
 /// port (or root-bus function) first, `device` last, each
 /// `device << 3 | function`. This is the chain Linux `pci_set_of_node`

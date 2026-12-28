@@ -39,6 +39,7 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::device_pm::DevicePmError;
 
 use crate::pci::{
     discover, enable_msix_queue_affinity, map_cap, vp_vq_affinity, VirtioCaps, VirtioPciError,
@@ -646,6 +647,24 @@ unsafe fn setup_queue(
     Ok((buf, q, notify_off))
 }
 
+/// `virtio_fs_freeze`: a device keeps the open files of its mount, and no driver
+/// can give them back to it. Linux refuses the sleep, too.
+struct Sleep;
+
+impl crate::sleep::VirtioSleep for Sleep {
+    fn freeze(&self) -> Result<(), DevicePmError> {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "virtio-fs: suspend/resume not yet supported"
+        );
+        Err(DevicePmError::NotImplemented)
+    }
+    fn restore(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+}
+
 static CONTROLLER: IrqSafeSpinLock<Option<VirtioFsPci>> = IrqSafeSpinLock::new(None);
 
 pub fn is_probed() -> bool {
@@ -687,5 +706,6 @@ fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bu
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) };
     *CONTROLLER.lock() = Some(dev);
+    crate::sleep::register("virtio-fs", cap, device, Sleep);
     Ok(())
 }

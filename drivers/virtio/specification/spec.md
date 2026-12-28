@@ -274,6 +274,31 @@ across pause/resume, clears pending application data on RESET, and permits
 ALSA silence/boundary playback through the common PCM bridge. Rewrites affect
 unsubmitted packets; completed packets retain their completed ownership.
 
+System sleep (`src/sleep.rs`; Linux `virtio_pci_pm_ops`, `virtio_device_freeze`
+and `virtio_device_restore`): a device that keeps its registers in D3hot
+(`PCI_PM_CTRL_NO_SOFT_RESET`) is left alone in a suspend. Every other device,
+and every device in a hibernation, is reset by its driver's `freeze`. `park`
+takes the queues out of the driver, so that a late user gets `NoQueues`.
+`unpark` negotiates the same features and gives the device the same queues,
+empty, with their MSI-X vectors. A freeze that fails leaves the device running.
+
+| driver | `freeze` | `restore` |
+|---|---|---|
+| net | gate, reset, buffers back to the pools | receive buffers, queue pairs, RSS |
+| blk (and `virtio_blk.ko`), scsi | requests in progress end, new ones wait | event buffers (scsi), waiters go on |
+| console | reset | receive buffers, PORT_READY, then the control queue |
+| input, vsock, rng, i2c, pmem | reset | receive buffers or the next request |
+| gpu | fenced submissions end | resource 1 and the scanout again |
+| snd | the sound core stops the streams first | event buffers |
+| crypto | requests in progress fail | sessions are made again on use |
+| balloon | the guest gets every page back | as in Linux |
+| mem | refused with plugged memory, unless the sleep is suspend-to-idle or the device has PERSISTENT_SUSPEND | the config pump looks for a change |
+| fs | refused, as in Linux | |
+
+p9, gpio, iommu and video have no `freeze` in Linux v7.4. The bus leaves their
+functions running. The scanout of the gpu is the one resource that comes back:
+a program's 3D contexts are lost with the reset, as in Linux.
+
 ## 4. Invariants & safety properties
 
 - The driver never touches memory outside its DMA buffers + MMIO window +

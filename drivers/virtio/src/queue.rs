@@ -247,6 +247,37 @@ impl Virtqueue {
         }
     }
 
+    /// Make the queue as new: no request in it, the indices at zero. For a
+    /// device that was reset, before it gets the queue again.
+    pub fn reset(&mut self) {
+        let event_idx = self.event_idx;
+        // SAFETY: the memory of the layout is the same as at the first `new`, and
+        // a reset device does not access it.
+        *self = unsafe { Self::new(self.layout) };
+        self.event_idx = event_idx;
+    }
+
+    /// Post `count` buffers of `len` bytes that the device writes, one after the
+    /// other in memory from `first`. In a new queue, buffer n has descriptor n.
+    pub(crate) fn post_receive(&mut self, first: u64, count: u16, len: u32) {
+        for n in 0..u64::from(count) {
+            let buffer = VirtqDesc {
+                addr: first + n * u64::from(len),
+                len,
+                flags: VIRTQ_DESC_F_WRITE,
+                next: 0,
+            };
+            if self.add_buffer(&[buffer]).is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Where the rings are.
+    pub fn layout(&self) -> &VirtqueueLayout {
+        &self.layout
+    }
+
     pub fn capacity(&self) -> u16 {
         self.layout.capacity
     }
