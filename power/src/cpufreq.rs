@@ -379,10 +379,10 @@ pub fn start_workers() {
             return;
         }
         let cpus = narf_lib::smp::cpu_count() as usize;
-        for cpu in 0..cpus.min(MAX_CPUS) {
+        for (cpu, served) in SERVED.iter().enumerate().take(cpus) {
             if narf_lib::smp::is_online(cpu as u32) {
                 crate::cpufreq_boost::policy_online(cpu);
-                SERVED[cpu].store(true, Ordering::Release);
+                served.store(true, Ordering::Release);
                 narf_scheduler::spawn_with_spec(hint_applier(cpu), on_cpu(cpu));
             }
         }
