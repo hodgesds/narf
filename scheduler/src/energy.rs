@@ -164,12 +164,16 @@ static FOLLOWS_LOAD: AtomicCpuMask = AtomicCpuMask::new();
 struct State {
     /// Linux `sched_energy_present`.
     enabled: AtomicBool,
+    /// The tasks that can run are counted: for this module, or for a governor
+    /// ([`crate::cpufreq`]).
+    counted: AtomicBool,
     /// Linux `rd->overutilized`.
     overutilized: AtomicBool,
 }
 
 static STATE: State = State {
     enabled: AtomicBool::new(false),
+    counted: AtomicBool::new(false),
     overutilized: AtomicBool::new(false),
 };
 
@@ -184,6 +188,12 @@ static REBUILD: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 #[inline]
 pub(crate) fn enabled() -> bool {
     STATE.enabled.load(Ordering::Relaxed)
+}
+
+/// Whether [`note_runnable`] and [`note_enqueued`] are to be called.
+#[inline]
+pub(crate) fn counts_tasks() -> bool {
+    STATE.counted.load(Ordering::Relaxed)
 }
 
 /// Linux `!is_rd_overutilized(rd)`: wakes are placed by energy, and the load
@@ -275,6 +285,10 @@ pub fn rebuild() {
     if on != enabled() {
         STATE.enabled.store(on, Ordering::Release);
     }
+    let counted = on || crate::cpufreq::used();
+    if counted != counts_tasks() {
+        STATE.counted.store(counted, Ordering::Release);
+    }
 }
 
 /// [`rebuild`] when a CPU came up or went away. Nothing to do without a model.
@@ -348,7 +362,7 @@ pub(crate) struct CpuUse {
 }
 
 /// `cpu` at cycle `now`.
-fn cpu_use(cpu: usize, now: u64) -> CpuUse {
+pub(crate) fn cpu_use(cpu: usize, now: u64) -> CpuUse {
     let queue = crate::pelt::QUEUES.get(cpu);
     CpuUse {
         usage: queue.map_or(Usage::default(), |queue| queue.usage(now)),
@@ -410,7 +424,7 @@ impl CpuCapacity {
 
 /// Linux `effective_cpu_util` without the hints: how much a CPU whose fair tasks
 /// use `fair` is used in all.
-fn effective_util(fair: u64, usage: &Usage, scale: u64) -> u64 {
+pub(crate) fn effective_util(fair: u64, usage: &Usage, scale: u64) -> u64 {
     if usage.irq >= scale {
         return scale;
     }
@@ -424,7 +438,7 @@ fn effective_util(fair: u64, usage: &Usage, scale: u64) -> u64 {
 
 /// The hints of Linux `effective_cpu_util`: what the CPU needs at least, and
 /// what it should get at most.
-fn performance_hints(cpu: &CpuUse, scale: u64, clamped: bool) -> (u64, u64) {
+pub(crate) fn performance_hints(cpu: &CpuUse, scale: u64, clamped: bool) -> (u64, u64) {
     let usage = &cpu.usage;
     if usage.irq >= scale {
         return (scale, scale);
@@ -439,7 +453,7 @@ fn performance_hints(cpu: &CpuUse, scale: u64, clamped: bool) -> (u64, u64) {
 
 /// Linux `sugov_effective_cpu_perf`: the performance that schedutil asks for,
 /// with a quarter in reserve (`map_util_perf`).
-fn effective_perf(util: u64, min: u64, max: u64) -> u64 {
+pub(crate) fn effective_perf(util: u64, min: u64, max: u64) -> u64 {
     min.max(max.min(util + (util >> 2)))
 }
 
@@ -505,7 +519,7 @@ pub(crate) fn tick(cpu: usize, fair: impl FnOnce() -> bool) {
 }
 
 /// The task of `cell` can run, and will on `cpu` as far as is known now (Linux
-/// `util_est_enqueue`). Only while [`enabled`].
+/// `util_est_enqueue`). Only while [`counts_tasks`].
 #[inline(never)]
 pub(crate) fn note_runnable(cell: &crate::WakeCell, cpu: usize) {
     if let Some(time) = cell.cputime.as_deref() {
@@ -519,14 +533,16 @@ pub(crate) fn note_runnable(cell: &crate::WakeCell, cpu: usize) {
 }
 
 /// The task of `cell` was put into the queue of `cpu` (Linux
-/// `enqueue_task_fair`). Only while [`enabled`]. A `new` task starts with half of
-/// the capacity that its CPU has to spare, which says nothing about the CPU.
+/// `enqueue_task_fair`). Only while [`counts_tasks`]. A `new` task starts with
+/// half of the capacity that its CPU has to spare, which says nothing about the
+/// CPU.
 #[inline(never)]
 pub(crate) fn note_enqueued(cell: &crate::WakeCell, cpu: usize, new: bool) {
     note_runnable(cell, cpu);
     if !new && is_fair(cell) {
         check_cpu(cpu, narf_time::now_cycles());
     }
+    crate::cpufreq::update(cpu);
 }
 
 fn is_fair(cell: &crate::WakeCell) -> bool {

@@ -101,6 +101,7 @@ mod core_sched;
 pub mod cpu_capacity;
 pub mod cpu_hotplug;
 pub mod cpu_lifecycle;
+pub mod cpufreq;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
 mod cputime_tests;
@@ -8631,7 +8632,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     if uclamp::used() {
         uclamp::note_queued(&slot.awake, cpu);
     }
-    if energy::enabled() {
+    if energy::counts_tasks() {
         let new = matches!(reason, policy::TaskEnqueueReason::Admitted);
         energy::note_enqueued(&slot.awake, cpu, new);
     }
@@ -10346,10 +10347,10 @@ fn note_fresh_wake(cell: &WakeCell, home: u32) {
 
 /// Count a woken task among the runnable ones of its CPU, before that CPU can
 /// see it, run it and take it out again. One load unless tasks are placed by
-/// energy.
+/// energy or a cpufreq governor follows the load.
 #[inline]
 fn note_energy_wake(cell: &WakeCell) {
-    if energy::enabled() {
+    if energy::counts_tasks() {
         energy::note_runnable(cell, cell.cpu.load(Ordering::Acquire) as usize);
     }
 }
