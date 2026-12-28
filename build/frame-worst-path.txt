@@ -16,6 +16,6 @@
 # Both default kernel-test paths now run from a test syscall through
 # task exit, coredump, the usermode helper, socket close and TCP transmit.
 x86_64 84296 # RAISED from 81040 (#5583 estimate; pre-#5563 ceiling 83376): measured at ec7f5af ci 52210982154 after domain/alloc merges lengthened the seccomp-coredump-umh-TCP-ESP path; #5563 shrinks verified in-path (after_segment 2984->1512, send_ns_in 1224->168)
-aarch64 72384 # raised from 69400 (#5583 estimate, still under pre-#5563 72976): measured at ec7f5af ci 52210982154
+aarch64 71488 # lowered from 72384: measured at 3db5c4d ci 52353891704, after the path to the neighbour solicitation got shorter
 x86_64 native-ring 86208 # raised from 83500 (#5583 estimate, still under pre-#5563 87280): measured at ec7f5af ci 52210982154
 aarch64 native-ring 72368 # lowered from 74800 (#5583 estimate): measured at ec7f5af ci 52210982154
