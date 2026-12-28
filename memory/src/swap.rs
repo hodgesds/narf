@@ -399,9 +399,10 @@ pub trait SwapBackend: Send + Sync + 'static {
     }
 
     /// Demote up to `max_pages` RAM-held pages to the slower tier
-    /// (Linux zswap's shrinker `scan_objects`); returns pages demoted,
+    /// (Linux zswap's shrinker `scan_objects`), with a node in `ctx` those whose
+    /// compressed copy lies there; returns pages demoted,
     /// never more than `max_pages`. Slot identity must not change.
-    fn shrink(&self, _max_pages: usize) -> usize {
+    fn shrink(&self, _ctx: &crate::reclaim::ReclaimCtx, _max_pages: usize) -> usize {
         0
     }
 }
@@ -1276,21 +1277,22 @@ fn backend_snapshot() -> [Option<Arc<dyn SwapBackend>>; MAX_SWAP_AREAS] {
     out
 }
 
-fn swap_shrinker_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
-    backend_snapshot()
+fn swap_shrinker_count(ctx: &crate::reclaim::ReclaimCtx) -> usize {
+    let pages = backend_snapshot()
         .iter()
         .flatten()
         .map(|b| b.reclaimable_pages())
-        .fold(0usize, usize::saturating_add)
+        .fold(0usize, usize::saturating_add);
+    crate::slab::share_of_node(ctx, pages)
 }
 
-fn swap_shrinker_scan(_ctx: &crate::reclaim::ReclaimCtx, max_pages: usize) -> usize {
+fn swap_shrinker_scan(ctx: &crate::reclaim::ReclaimCtx, max_pages: usize) -> usize {
     let mut demoted = 0usize;
     for backend in backend_snapshot().iter().flatten() {
         if demoted >= max_pages {
             break;
         }
-        demoted = demoted.saturating_add(backend.shrink(max_pages - demoted));
+        demoted = demoted.saturating_add(backend.shrink(ctx, max_pages - demoted));
     }
     demoted.min(max_pages)
 }
@@ -1303,6 +1305,7 @@ fn swap_shrinker_scan(_ctx: &crate::reclaim::ReclaimCtx, max_pages: usize) -> us
 fn ensure_swap_shrinker() {
     crate::reclaim::register_shrinker(crate::reclaim::Shrinker {
         name: "zswap",
+        holds: crate::reclaim::Holds::Other,
         count: swap_shrinker_count,
         scan: swap_shrinker_scan,
     });

@@ -656,12 +656,36 @@ pub struct commit::CommittedPage(..);
 
 /// Cache reclaim is denominated exclusively in 4 KiB base pages. `count`
 /// returns an upper bound; `scan(n)` may free fewer pages but must neither free
-/// nor report more than `n`.
+/// nor report more than `n`. A context with a node is for what lies there: the
+/// caches of the heap count their blocks by `slab::node_of`, or take the share that
+/// the node has of the heap.
 pub struct Shrinker {
     pub name: &'static str,
-    pub count: fn() -> usize,
-    pub scan: fn(usize) -> usize,
+    pub holds: Holds,
+    pub count: fn(&ReclaimCtx) -> usize,
+    pub scan: fn(&ReclaimCtx, usize) -> usize,
 }
+/// Cached pages of files, memory of the kernel heap, or neither.
+pub enum Holds { File, Heap, Other }
+pub fn shrinkable_pages_of(ctx: &ReclaimCtx, holds: Holds) -> usize;
+pub fn slab::node_of(block: *const u8) -> usize;
+pub fn slab::is_on_node(ctx: &ReclaimCtx, block: *const u8) -> bool;
+pub fn slab::share_of_node(ctx: &ReclaimCtx, pages: usize) -> usize;
+/// What the pages of each node are used for (`pgdat->vm_stat`), in pages. A page
+/// counts on the node it lies on, from when it is taken for the use until it goes
+/// back to the frame allocator, whoever frees it. The frame of a program remembers
+/// what it holds beside its memory cgroup. Kernel stacks count while a task has them,
+/// the heap without its scattered blocks.
+pub enum vmstat::NodeItem {
+    AnonPages, File, Shmem, Slab, KernelStack, PageTables, SecPageTables, IommuPages,
+}
+pub fn vmstat::node_pages(node: Option<usize>, item: NodeItem) -> u64;
+/// The part of `Slab` that the caches in the heap could give back.
+pub fn vmstat::slab_reclaimable_pages(node: Option<usize>) -> u64;
+/// Tables that a guest or a device goes by, and pages of a graphics buffer that is
+/// a file in tmpfs on Linux.
+pub fn vmstat::count_secondary_tables(phys: PhysAddr, pages: i64, iommu: bool);
+pub fn frame::count_as_shmem(frame: PhysFrame, order: u8);
 pub fn register_shrinker(shrinker: Shrinker);
 /// The per-shrinker scan token guards `scan` only, never `count`
 /// or another shrinker's scan; a busy shrinker is excluded from
@@ -701,7 +725,9 @@ pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
 pub fn drain_pending_kswapd_wakes();
 /// `vm.zone_reclaim_mode`: before an allocation leaves a node that is below its
-/// low mark, take clean cache there. For callers that hold no lock.
+/// low mark, take clean cache there, if the node has more file cache than
+/// `vm.min_unmapped_ratio` or more cache in the heap than `vm.min_slab_ratio` (5)
+/// leaves it, and is that of the CPU or has none. For callers that hold no lock.
 pub fn node_reclaim(node: usize, zone: Zone) -> usize;
 /// The memory that lies on `node`, for a walk over its frames.
 pub fn node_ranges(node: usize) -> Vec<(u64, u64)>;

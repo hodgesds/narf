@@ -248,22 +248,27 @@ pub(super) fn register(cache: &SharedCache) {
     if !REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "fuse-entries",
+            holds: narf_memory::reclaim::Holds::Heap,
             count: shrinker_count,
             scan: shrinker_scan,
         });
     }
 }
 
-fn shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+fn shrinker_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     let registry = REGISTRY.lock();
-    registry
+    let pages = registry
         .iter()
         .filter_map(Weak::upgrade)
         .map(|cache| cache.lock().bytes / 4096)
-        .sum()
+        .sum();
+    narf_memory::slab::share_of_node(ctx, pages)
 }
 
-fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
+/// With a node in `ctx`, names that lie there go.
+fn shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
+    /// Names looked at under one hold of the lock.
+    const LOOK: usize = 256;
     let mut freed_bytes = 0usize;
     let want = nr.saturating_mul(4096);
     while freed_bytes < want {
@@ -278,12 +283,14 @@ fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
             let gone: Gone = {
                 let mut cache = cache.lock();
                 let mut gone = Vec::new();
-                while gone.len() < 64 && freed_bytes + gone_bytes(&gone) < want {
-                    let Some((_, oldest)) = cache.ages.pop_first() else {
-                        break;
-                    };
-                    cache.bytes -= oldest.1.len() + ENTRY_OVERHEAD;
-                    gone.extend(cache.entries.remove(&oldest));
+                let most = (want - freed_bytes).div_ceil(ENTRY_OVERHEAD).min(64);
+                let names: Vec<Name> = (cache.ages.values().take(LOOK))
+                    .filter(|name| narf_memory::slab::is_on_node(ctx, name.1.as_ptr()))
+                    .take(most)
+                    .cloned()
+                    .collect();
+                for name in names {
+                    gone.extend(cache.remove(&name));
                 }
                 gone
             };

@@ -2109,6 +2109,7 @@ fn smoke_cgroup_memory_high_queues_reclaim() -> TestResult {
     // Arm a mock shrinker only to prove that the charge hook does not call it.
     if !narf_memory::reclaim::__register_shrinker_first_for_test(narf_memory::reclaim::Shrinker {
         name: "cgroup-high-test",
+        holds: narf_memory::reclaim::Holds::Other,
         count: high_reclaim_count,
         scan: high_reclaim_scan,
     }) {
@@ -2211,6 +2212,7 @@ fn smoke_cgroup_memory_max_queues_without_inline_oom() -> TestResult {
 
     if !narf_memory::reclaim::__register_shrinker_first_for_test(narf_memory::reclaim::Shrinker {
         name: "cgroup-max-test",
+        holds: narf_memory::reclaim::Holds::Other,
         count: max_reclaim_count,
         scan: max_reclaim_scan,
     }) {

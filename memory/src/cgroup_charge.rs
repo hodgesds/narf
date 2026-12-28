@@ -322,51 +322,7 @@ impl Drop for KernelCharge {
     }
 }
 
-/// What a charged user page holds, for `memory.stat` and `memory.numa_stat`
-/// (Linux `NR_ANON_MAPPED`, `NR_FILE_PAGES`, `NR_SHMEM`). Shmem pages are
-/// file pages too, as in Linux: they count under both `file` and `shmem`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum MemcgPageKind {
-    /// Anonymous memory a task faults in.
-    Anon = 0,
-    /// A page-cache page of a regular file.
-    File = 1,
-    /// A tmpfs or shared-anonymous page.
-    Shmem = 2,
-}
-
-impl MemcgPageKind {
-    fn from_bits(bits: u32) -> Self {
-        match bits {
-            1 => Self::File,
-            2 => Self::Shmem,
-            _ => Self::Anon,
-        }
-    }
-}
-
-/// A frame's memcg word keeps the page kind above the cgroup id (ids stop at
-/// 65535, Linux `MEM_CGROUP_ID_MAX`).
-const MEMCG_KIND_SHIFT: u32 = 30;
-const MEMCG_ID_MASK: u32 = (1 << MEMCG_KIND_SHIFT) - 1;
-
-/// The word a frame charged to `id` records. 0 for no cgroup.
-pub(crate) fn encode_frame_memcg(id: MemcgId, kind: MemcgPageKind) -> u32 {
-    if id == 0 {
-        0
-    } else {
-        (id & MEMCG_ID_MASK) | ((kind as u32) << MEMCG_KIND_SHIFT)
-    }
-}
-
-/// Split a frame's memcg word into its cgroup id and page kind.
-pub(crate) fn decode_frame_memcg(word: u32) -> (MemcgId, MemcgPageKind) {
-    (
-        word & MEMCG_ID_MASK,
-        MemcgPageKind::from_bits(word >> MEMCG_KIND_SHIFT),
-    )
-}
+pub use crate::vmstat::PageKind as MemcgPageKind;
 
 /// `fn(MemcgId, node, kind, delta_bytes)`: a charged user page of `kind` on
 /// `node` appeared (`delta > 0`) or went away for memory cgroup `id` and its

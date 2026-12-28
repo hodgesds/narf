@@ -130,6 +130,7 @@ pub mod ioctl_domain;
 pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
+mod node_stat;
 pub mod ntty;
 pub mod overlay_access;
 pub mod overlay_redirect;

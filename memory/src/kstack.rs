@@ -74,6 +74,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::vmstat::{mod_node, mod_node_of, NodeItem};
 use crate::{PhysAddr, PhysFrame, VirtAddr};
 
 /// Top-level (PML4 / L0) slot holding every kernel stack. Free in both
@@ -318,8 +319,7 @@ pub fn stack_domain(addr: u64) -> Option<DomainId> {
     }
 }
 
-/// Bytes of frames mapped as kernel stacks, live and cached (Linux
-/// `NR_KERNEL_STACK_KB` counts the same pages).
+/// Bytes of frames mapped as kernel stacks, live and cached.
 static MAPPED_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Bytes of frames currently mapped as kernel stacks.
@@ -369,7 +369,14 @@ pub struct KernelStack {
     len: usize,
     /// Owning domain for a domain stack; `None` = ordinary FRAME stack.
     domain: Option<DomainId>,
+    /// The node of each page, [`NODE_BITS`] for one, from the lowest page up.
+    nodes: u128,
 }
+
+/// Bits for a node in [`KernelStack::nodes`].
+const NODE_BITS: u32 = 4;
+const _: () = assert!(crate::frame::MAX_NUMA_NODES <= 1 << NODE_BITS);
+const _: () = assert!(KSTACK_MAX_BYTES / 4096 * NODE_BITS as usize <= u128::BITS as usize);
 
 // SAFETY: a `KernelStack` uniquely owns its mapping; the handle is a pointer
 // and a length, with no thread affinity.
@@ -423,6 +430,7 @@ impl KernelStack {
             base: NonNull::dangling(),
             len: 0,
             domain: None,
+            nodes: 0,
         }
     }
 
@@ -497,6 +505,7 @@ impl KernelStack {
             }
         };
         let base = area_base() + slot as u64 * KSTACK_SLOT_BYTES;
+        let mut nodes = 0;
         for i in 0..pages {
             let frame = match crate::frame::alloc_frame() {
                 Ok(f) => f,
@@ -521,6 +530,9 @@ impl KernelStack {
                 MAP.lock().put(slot);
                 return Err(KstackError::NoMemory);
             }
+            let node = crate::frame::node_for_phys(phys.raw());
+            mod_node(node, NodeItem::KernelStack, 1);
+            nodes |= (node as u128) << (i as u32 * NODE_BITS);
         }
         // Publish the extent only once every page is mapped: the fault path
         // never reports a half-built stack.
@@ -532,6 +544,7 @@ impl KernelStack {
             base: unsafe { NonNull::new_unchecked(base as *mut u8) },
             len,
             domain,
+            nodes,
         })
     }
 
@@ -559,6 +572,21 @@ impl KernelStack {
     #[inline]
     pub fn domain(&self) -> Option<DomainId> {
         self.domain
+    }
+    /// The node that its lowest page lies on, and mostly the others with it.
+    #[inline]
+    pub fn node(&self) -> usize {
+        (self.nodes & ((1 << NODE_BITS) - 1)) as usize
+    }
+    /// The stack is no task's any more but kept for the next one, or with `false` it
+    /// is a task's again: `NR_KERNEL_STACK_KB` counts those of tasks.
+    pub fn set_spare(&self, spare: bool) {
+        let mut nodes = self.nodes;
+        for _ in 0..self.len.div_ceil(4096) {
+            let node = (nodes & ((1 << NODE_BITS) - 1)) as usize;
+            mod_node(node, NodeItem::KernelStack, if spare { -1 } else { 1 });
+            nodes >>= NODE_BITS;
+        }
     }
 }
 
@@ -634,6 +662,7 @@ unsafe fn unmap_pages(root: PhysAddr, base: u64, count: usize) {
     // SAFETY: forwarded; the stack is unused and holds no global leaf.
     unsafe {
         crate::paging::unmap_kernel_pages(root, VirtAddr::new(base), count as u64, &mut |phys| {
+            mod_node_of(phys, NodeItem::KernelStack, -1);
             crate::frame::free_frame(PhysFrame::new(phys))
         })
     };

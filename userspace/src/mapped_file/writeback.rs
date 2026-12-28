@@ -2914,6 +2914,7 @@ pub(crate) fn register_shrinker() {
     narf_filesystem::procfs::set_page_cache_stats_hook(super::page_cache_stats);
     narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
         name: "shared-file-pages",
+        holds: narf_memory::reclaim::Holds::File,
         count: shrink_count,
         scan: shrink_scan,
     });

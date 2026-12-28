@@ -2196,7 +2196,15 @@ impl GemState {
             (None, _) => GemObject::allocate(size, offset)?,
         };
         object.vm_owner = owner;
-        object.backing.lock().commit = commit;
+        {
+            let mut backing = object.backing.lock();
+            if matches!(placement, Placement::Shmem) {
+                for frame in backing.frames.iter() {
+                    narf_memory::frame::count_as_shmem(*frame, 0);
+                }
+            }
+            backing.commit = commit;
+        }
         if let Some(p) = pat {
             object.pat_index = Some(p);
         }
@@ -2917,11 +2925,25 @@ mod tests {
         smoke_purgeable_shrinker_reclaims_dontneed
     );
 
-    /// The pages of an i915 object count in `vm_committed_as`, as those of its shmem
-    /// file, until they are purged or the object goes; those of TTM do not.
+    /// The pages of an i915 object count in `vm_committed_as` and as shared memory, as
+    /// those of its shmem file, until they are purged or the object goes; those of TTM
+    /// do not.
     fn smoke_shmem_object_counts_as_committed() -> TestResult {
         use narf_memory::commit::memory_committed;
+        use narf_memory::vmstat::{node_pages, NodeItem};
+        /// More than the shared memory of others may change by meanwhile.
+        const PAGES: u64 = 512;
         let gem = GemState::new();
+        let shmem = node_pages(None, NodeItem::Shmem);
+        let large = gem
+            .create_placed(PAGES * PAGE, None, Placement::Shmem, |_, _| Ok(()))
+            .unwrap();
+        let grown = node_pages(None, NodeItem::Shmem).saturating_sub(shmem);
+        gem.close(large).unwrap();
+        let left = node_pages(None, NodeItem::Shmem).saturating_sub(shmem);
+        if grown < PAGES / 2 || left > PAGES / 2 {
+            return TestResult::Fail("a shmem object does not count as shared memory");
+        }
         let before = memory_committed();
         let make = |placement| {
             gem.create_placed(3 * PAGE, None, placement, |_, _| Ok(()))

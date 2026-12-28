@@ -217,6 +217,21 @@ impl<const N: usize> StackSlots<N> {
         self.len -= 1;
         self.slots[self.len].take()
     }
+    /// The stacks that lie on `node`; all of them for `None`.
+    fn count_on(&self, node: Option<usize>) -> usize {
+        (self.slots[..self.len].iter().flatten())
+            .filter(|stack| node.is_none_or(|node| stack.node() == node))
+            .count()
+    }
+    /// [`Self::pop`] for one of [`Self::count_on`].
+    fn pop_on(&mut self, node: Option<usize>) -> Option<KernelStack> {
+        let at = (self.slots[..self.len].iter()).rposition(|slot| {
+            let stack = slot.as_ref();
+            stack.is_some_and(|stack| node.is_none_or(|node| stack.node() == node))
+        })?;
+        self.slots.swap(at, self.len - 1);
+        self.pop()
+    }
 }
 
 #[repr(align(64))]
@@ -258,13 +273,9 @@ fn try_acquire_kernel_stack(
             let mag = unsafe { &mut *STACK_MAGS[cpu].inner.get() };
             mag.pop()
         });
-        if let Some(stack) = local {
-            KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
-            return Ok(stack);
-        }
         // Tier 2: global depot.
-        if let Some(stack) = STACK_DEPOT.lock().pop() {
-            KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
+        if let Some(stack) = local.or_else(|| STACK_DEPOT.lock().pop()) {
+            count_spare_stack(&stack, false);
             return Ok(stack);
         }
     }
@@ -360,7 +371,7 @@ fn recycle_kernel_stack(mut stack: KernelStack, used: usize) {
     stack[..STACK_CANARY_WORDS * 8].fill(0);
     // Counted as cached before it becomes reachable, so a concurrent pop's
     // decrement never runs ahead of it; undone below if it frees instead.
-    KSTACK_CACHED_BYTES.fetch_add(len, Ordering::Relaxed);
+    count_spare_stack(&stack, true);
 
     // Tier 1: this CPU's magazine.
     let overflow = narf_lib::sync::without_interrupts(|| {
@@ -376,13 +387,14 @@ fn recycle_kernel_stack(mut stack: KernelStack, used: usize) {
     // if the depot is full too, the handed-back `Box` drops below, freeing to
     // the buddy outside the lock.
     let buddy = STACK_DEPOT.lock().push(stack);
-    if buddy.is_some() {
-        KSTACK_CACHED_BYTES.fetch_sub(len, Ordering::Relaxed);
+    if let Some(stack) = buddy {
+        count_spare_stack(&stack, false);
     } else if !STACK_SHRINKER_REGISTERED.swap(true, Ordering::AcqRel) {
         // First stack parked in the depot: let reclaim and drop_caches
         // empty it. Registration writes a fixed array; it never allocates.
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "kstack-depot",
+            holds: narf_memory::reclaim::Holds::Other,
             count: stack_depot_count,
             scan: stack_depot_scan,
         });
@@ -392,6 +404,16 @@ fn recycle_kernel_stack(mut stack: KernelStack, used: usize) {
 /// Bytes of zeroed, still-mapped stacks parked in the per-CPU magazines and
 /// the depot.
 static KSTACK_CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// `stack` goes into the magazines or the depot, or out of them.
+fn count_spare_stack(stack: &KernelStack, spare: bool) {
+    if spare {
+        KSTACK_CACHED_BYTES.fetch_add(stack.len(), Ordering::Relaxed);
+    } else {
+        KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
+    }
+    stack.set_spare(spare);
+}
 
 /// `(live, cached)` kernel-stack bytes for `/proc/meminfo`'s `KernelStack`
 /// and stack-cache lines: every mapped stack (`kstack::mapped_bytes`) is
@@ -409,21 +431,22 @@ static STACK_SHRINKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// Base pages per default-size kernel stack.
 const STACK_PAGES: usize = DEFAULT_KERNEL_STACK_BYTES / 4096;
 
-/// Shrinker `count`: base pages of stacks in the global depot. The per-CPU
-/// magazines (Linux's per-CPU cached vmapped stacks) stay.
-fn stack_depot_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
-    STACK_DEPOT.lock().len * STACK_PAGES
+/// Shrinker `count`: base pages of stacks in the global depot, on one node if the
+/// pass is for one. The per-CPU magazines (Linux's per-CPU cached vmapped stacks)
+/// stay.
+fn stack_depot_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+    STACK_DEPOT.lock().count_on(ctx.node) * STACK_PAGES
 }
 
 /// Shrinker `scan`: unmap and free depot stacks, at most `nr_pages` pages'
 /// worth. Each is taken under the depot lock and dropped after it.
-fn stack_depot_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize {
+fn stack_depot_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize {
     let mut freed = 0usize;
     while freed + STACK_PAGES <= nr_pages {
-        let Some(stack) = STACK_DEPOT.lock().pop() else {
+        let Some(stack) = STACK_DEPOT.lock().pop_on(ctx.node) else {
             break;
         };
-        KSTACK_CACHED_BYTES.fetch_sub(stack.len(), Ordering::Relaxed);
+        count_spare_stack(&stack, false);
         drop(stack);
         freed += STACK_PAGES;
     }

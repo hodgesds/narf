@@ -334,6 +334,7 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
     if !SHRINKER_REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "page-cache",
+            holds: narf_memory::reclaim::Holds::File,
             count: page_cache_shrinker_count,
             scan: page_cache_shrinker_scan,
         });

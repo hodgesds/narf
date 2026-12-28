@@ -36,6 +36,7 @@ use narf_lib::percpu::current_cpu;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::buddy::{self, BuddyZone, MAX_ORDER};
+use crate::vmstat::{NodeItem, PageKind};
 use crate::PhysAddr;
 
 /// Page size in bytes. x86_64 / aarch64 both use 4 KiB as the base size.
@@ -1014,17 +1015,27 @@ static FRAME_CACHE_TUNING: [NodeCacheTuning; MAX_NUMA_NODES] =
 /// when the node has none of its own (Linux `zone_highsize`'s
 /// `nr_split_cpus`).
 fn node_cache_cpus(node: usize, cpus: usize) -> usize {
-    let local = (0..cpus as u32)
-        .filter(|&cpu| {
-            // SAFETY: narf-frame provides the `#[no_mangle]` definition.
-            unsafe { narf_cpu_to_node(cpu) as usize == node }
-        })
-        .count();
+    let local = cpus_of_node(node, cpus);
     if local == 0 {
         cpus.max(1)
     } else {
         local
     }
+}
+
+/// How many of the first `cpus` CPUs are on `node`.
+fn cpus_of_node(node: usize, cpus: usize) -> usize {
+    (0..cpus as u32)
+        .filter(|&cpu| {
+            // SAFETY: narf-frame provides the `#[no_mangle]` definition.
+            unsafe { narf_cpu_to_node(cpu) as usize == node }
+        })
+        .count()
+}
+
+/// Whether a CPU is on `node` (`node_state(node, N_CPU)`).
+pub(crate) fn node_has_cpus(node: usize) -> bool {
+    cpus_of_node(node, narf_lib::smp::cpu_id_bound()) != 0
 }
 
 /// Pure sizing: the tuning for a node of `managed` frames whose share of the
@@ -2816,32 +2827,41 @@ pub fn user_charged_bytes() -> u64 {
     }
 }
 
-/// Move the memory-cgroup charge of a migrating page from `old` to `new`.
-/// Call once the destination exists; the old frame's final free then
-/// uncharges nothing, and the new frame's uncharges the original cgroup.
-/// No-op without the `cgroup` feature.
+/// Move what is known of a migrating page from `old` to `new`: what it holds, and
+/// the memory cgroup it is charged to. Call once the destination exists; the old
+/// frame's final free then uncharges nothing, and the new frame's uncharges the
+/// original cgroup.
 pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
-    #[cfg(feature = "cgroup")]
-    {
-        // Migration moves one base page; a move across nodes moves its count
-        // in `memory.numa_stat` with it.
-        let (id, kind) =
-            crate::cgroup_charge::decode_frame_memcg(cow::transfer_frame_memcg(old, new));
-        let (from, to) = (phys_to_node(old.raw()), phys_to_node(new.raw()));
-        if id != 0 && from != to {
+    let Some((id, kind)) = crate::vmstat::split_frame_word(cow::transfer_frame_memcg(old, new))
+    else {
+        return;
+    };
+    // Migration moves one base page; a move across nodes moves its counts with it.
+    let (from, to) = (phys_to_node(old.raw()), phys_to_node(new.raw()));
+    if from != to {
+        crate::vmstat::count_kind(from, kind, -1);
+        crate::vmstat::count_kind(to, kind, 1);
+        #[cfg(feature = "cgroup")]
+        {
             crate::cgroup_charge::page_stat(id, from, kind, -(PAGE_SIZE as i64));
             crate::cgroup_charge::page_stat(id, to, kind, PAGE_SIZE as i64);
         }
     }
     #[cfg(not(feature = "cgroup"))]
-    let _ = (old, new);
+    let _ = id;
 }
 
-/// A memory-cgroup charge taken for an allocation that has not happened yet;
-/// the charged cgroup, 0 for nothing charged.
+/// A memory-cgroup charge taken for an allocation that has not happened yet: the
+/// charged cgroup, 0 for none, or `None` when the memory is not a program's.
 #[derive(Copy, Clone)]
-#[cfg_attr(not(feature = "cgroup"), allow(dead_code))]
-struct UserCharge(u32);
+struct UserCharge(Option<u32>);
+
+impl UserCharge {
+    /// Whether an allocation for `ctx` is memory of a program.
+    fn is_for(ctx: AllocContext) -> bool {
+        matches!(ctx, AllocContext::User | AllocContext::UserReserve)
+    }
+}
 
 /// Charge a user allocation of `bytes` to the current task's memory cgroup
 /// before it is made (Linux charges at fault time, `mem_cgroup_charge`).
@@ -2861,12 +2881,12 @@ fn charge_user_alloc(
     node: usize,
     bytes: u64,
 ) -> Result<UserCharge, FrameAllocError> {
-    if !matches!(ctx, AllocContext::User | AllocContext::UserReserve) {
-        return Ok(UserCharge(0));
+    if !UserCharge::is_for(ctx) {
+        return Ok(UserCharge(None));
     }
     let force = ctx == AllocContext::UserReserve;
     match crate::cgroup_charge::charge_current(bytes, force) {
-        Ok((id, _)) => Ok(UserCharge(id)),
+        Ok((id, _)) => Ok(UserCharge(Some(id))),
         Err((id, pid)) => Err(memcg_limit_hit(node, id, pid, bytes)),
     }
 }
@@ -2900,7 +2920,7 @@ pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, Frame
             Err(id) => Err((id, pid)),
         };
         match charged {
-            Ok((id, _)) => UserCharge(id),
+            Ok((id, _)) => UserCharge(Some(id)),
             Err((id, pid)) if needed => return Err(memcg_limit_hit(node, id, pid, PAGE_SIZE)),
             Err(_) => return Err(FrameAllocError::Exhausted),
         }
@@ -2908,7 +2928,7 @@ pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, Frame
     #[cfg(not(feature = "cgroup"))]
     let charge = {
         let _ = (id, needed);
-        UserCharge(0)
+        UserCharge(Some(0))
     };
     let frame = crate::mempolicy::alloc_frame_policied_uncharged(node, ahead as u64);
     commit_user_charge(charge, &frame, PAGE_SIZE);
@@ -2918,29 +2938,27 @@ pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, Frame
 #[cfg(not(feature = "cgroup"))]
 #[inline]
 fn charge_user_alloc(
-    _ctx: AllocContext,
+    ctx: AllocContext,
     _node: usize,
     _bytes: u64,
 ) -> Result<UserCharge, FrameAllocError> {
-    Ok(UserCharge(0))
+    Ok(UserCharge(UserCharge::is_for(ctx).then_some(0)))
 }
 
 /// Finish a charge taken by [`charge_user_alloc`]: record it on the block's
 /// head frame when the allocation succeeded, refund it when it failed.
 #[inline]
 fn commit_user_charge(charge: UserCharge, result: &Result<PhysFrame, FrameAllocError>, bytes: u64) {
-    #[cfg(feature = "cgroup")]
+    let Some(id) = charge.0 else {
+        return;
+    };
     match result {
-        Ok(frame) => record_frame_charge(
-            frame.start_address(),
-            charge.0,
-            crate::cgroup_charge::MemcgPageKind::Anon,
-            bytes,
-        ),
-        Err(_) => crate::cgroup_charge::uncharge_memcg(charge.0, bytes),
+        Ok(frame) => record_user_block(frame.start_address(), id, PageKind::Anon, bytes),
+        #[cfg(feature = "cgroup")]
+        Err(_) => crate::cgroup_charge::uncharge_memcg(id, bytes),
+        #[cfg(not(feature = "cgroup"))]
+        Err(_) => {}
     }
-    #[cfg(not(feature = "cgroup"))]
-    let _ = (charge, result, bytes);
 }
 
 /// Charge a `1 << order` block the caller has just allocated with kernel
@@ -2950,8 +2968,7 @@ fn commit_user_charge(charge: UserCharge, result: &Result<PhysFrame, FrameAllocE
 /// the caller must free the block and fail its operation (ENOMEM); a refusal
 /// also queues an OOM kill inside the cgroup at its limit. The block's final
 /// free (`free_frame` / `free_pages`) uncharges the same cgroup. A task with
-/// no memory cgroup, and kernel threads, charge nothing. No-op without the
-/// `cgroup` feature.
+/// no memory cgroup, and kernel threads, charge nothing.
 ///
 /// A cgroup at its limit first gives up clean page cache of its own, if it has
 /// any; that needs no waiting.
@@ -3013,63 +3030,71 @@ fn charge_frame_to_current_as(
     order: u8,
     shmem: bool,
 ) -> Result<(), FrameAllocError> {
+    let bytes = PAGE_SIZE << order;
+    let kind = if shmem {
+        PageKind::Shmem
+    } else {
+        PageKind::File
+    };
     #[cfg(feature = "cgroup")]
-    {
-        use crate::cgroup_charge::MemcgPageKind;
-        let bytes = PAGE_SIZE << order;
-        let kind = if shmem {
-            MemcgPageKind::Shmem
-        } else {
-            MemcgPageKind::File
-        };
+    let id = {
         let mut charged = crate::cgroup_charge::charge_current(bytes, false);
         // Not for tmpfs, whose callers hold the file's lock: a fault there waits
         // for reclaim instead.
-        if let (Err((id, _)), MemcgPageKind::File) = (charged, kind) {
+        if let (Err((id, _)), PageKind::File) = (charged, kind) {
             if crate::memcg::reclaim_file_at_limit(id, 1 << order) != 0 {
                 charged = crate::cgroup_charge::charge_current(bytes, false);
             }
         }
         match charged {
-            Ok((id, _)) => record_frame_charge(frame.start_address(), id, kind, bytes),
+            Ok((id, _)) => id,
             Err((id, pid)) => return Err(memcg_limit_hit(current_cpu_node(), id, pid, bytes)),
         }
-    }
+    };
     #[cfg(not(feature = "cgroup"))]
-    let _ = (frame, order, shmem);
+    let id = 0;
+    record_user_block(frame.start_address(), id, kind, bytes);
     Ok(())
 }
 
-/// Record on `head` that its `bytes` block is charged to memory cgroup `id`
-/// as a page of `kind`, and count it on the block's node.
-#[cfg(feature = "cgroup")]
-fn record_frame_charge(
-    head: PhysAddr,
-    id: u32,
-    kind: crate::cgroup_charge::MemcgPageKind,
-    bytes: u64,
-) {
-    if id == 0 {
-        return;
-    }
-    cow::set_frame_memcg(head, crate::cgroup_charge::encode_frame_memcg(id, kind));
-    crate::cgroup_charge::page_stat(id, phys_to_node(head.raw()), kind, bytes as i64);
+/// The `1 << order` block at `frame` holds `kind` until it is freed, and no memory
+/// cgroup is charged for it.
+pub(crate) fn count_uncharged(frame: PhysFrame, order: u8, kind: PageKind) {
+    record_user_block(frame.start_address(), 0, kind, PAGE_SIZE << order);
 }
 
-/// Return the memory-cgroup charge recorded on `head` for a `bytes` block
-/// that is being freed. Allocation-free.
+/// [`count_uncharged`] for a graphics buffer, whose pages are those of a file in
+/// tmpfs on Linux (`drm_gem_get_pages`).
+pub fn count_as_shmem(frame: PhysFrame, order: u8) {
+    count_uncharged(frame, order, PageKind::Shmem);
+}
+
+/// Record on `head` that its `bytes` block holds `kind` and is charged to memory
+/// cgroup `id` (0 for none), and count it on the block's node.
+fn record_user_block(head: PhysAddr, id: u32, kind: PageKind, bytes: u64) {
+    cow::set_frame_memcg(head, crate::vmstat::frame_word(id, kind));
+    let node = phys_to_node(head.raw());
+    crate::vmstat::count_kind(node, kind, (bytes / PAGE_SIZE) as i64);
+    #[cfg(feature = "cgroup")]
+    crate::cgroup_charge::page_stat(id, node, kind, bytes as i64);
+}
+
+/// The `bytes` block at `head` is being freed: count it no more, and return the
+/// memory-cgroup charge recorded on it. Allocation-free.
 #[inline]
 fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
+    let Some((id, kind)) = crate::vmstat::split_frame_word(cow::take_frame_memcg(head)) else {
+        return;
+    };
+    let node = phys_to_node(head.raw());
+    crate::vmstat::count_kind(node, kind, -((bytes / PAGE_SIZE) as i64));
     #[cfg(feature = "cgroup")]
-    {
-        let (id, kind) = crate::cgroup_charge::decode_frame_memcg(cow::take_frame_memcg(head));
-        if id != 0 {
-            crate::cgroup_charge::page_stat(id, phys_to_node(head.raw()), kind, -(bytes as i64));
-            crate::cgroup_charge::uncharge_memcg(id, bytes);
-        }
+    if id != 0 {
+        crate::cgroup_charge::page_stat(id, node, kind, -(bytes as i64));
+        crate::cgroup_charge::uncharge_memcg(id, bytes);
     }
     #[cfg(not(feature = "cgroup"))]
-    let _ = (head, bytes);
+    let _ = id;
 }
 
 /// Phys-address ceiling for early boot. While set, alloc_frame*
@@ -5694,6 +5719,7 @@ pub fn __pagetable_register(phys: u64) {
                 .compare_exchange(expected, phys, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                count_registered_table(phys, 1);
                 return;
             }
             continue 'retry;
@@ -5708,6 +5734,7 @@ pub fn __pagetable_register(phys: u64) {
                 )
                 .is_ok()
             {
+                count_registered_table(phys, 1);
                 return;
             }
             continue;
@@ -5733,6 +5760,7 @@ fn move_pagetable_registry_into_marks() {
             slot.store(PT_REGISTRY_TOMBSTONE, Ordering::Release);
         } else {
             remaining += 1;
+            count_page_table(value, 1);
         }
     }
     if remaining == 0 {
@@ -5743,15 +5771,23 @@ fn move_pagetable_registry_into_marks() {
     }
 }
 
-/// Frames carrying the page-table mark (Linux `NR_PAGETABLE`), counted on
-/// each mark transition. Hot-plugged frames tracked in the hash registry are
-/// not included.
-pub(crate) static PAGE_TABLE_FRAMES: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+/// `phys` is a page table now (1), or is one no more (-1): `NR_PAGETABLE` of its node.
+fn count_page_table(phys: u64, tables: i64) {
+    crate::vmstat::mod_node(phys_to_node(phys), NodeItem::PageTables, tables);
+}
 
-/// Page-table frames currently marked, for `/proc/meminfo`'s `PageTables`.
+/// [`count_page_table`] for a frame in the hash registry. While the flat table is not
+/// there, the node of a frame may not be known yet: the tables of the boot are counted
+/// as they move out of the registry.
+fn count_registered_table(phys: u64, tables: i64) {
+    if cow::flat_table_is_live() {
+        count_page_table(phys, tables);
+    }
+}
+
+/// Page-table frames there are, for `/proc/meminfo`'s `PageTables`.
 pub fn page_table_frames() -> usize {
-    PAGE_TABLE_FRAMES.load(Ordering::Relaxed)
+    crate::vmstat::node_pages(None, NodeItem::PageTables) as usize
 }
 
 /// Count of `__pagetable_register` calls that found no free slot. Stays
@@ -5775,12 +5811,15 @@ pub fn __pagetable_unregister(phys: u64) {
             return;
         }
         if value == phys {
-            let _ = slot.compare_exchange(
+            let taken = slot.compare_exchange(
                 phys,
                 PT_REGISTRY_TOMBSTONE,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
+            if taken.is_ok() {
+                count_registered_table(phys, -1);
+            }
             return;
         }
     }
@@ -6315,27 +6354,22 @@ pub mod cow {
     static FLAT_FRAMES: AtomicUsize = AtomicUsize::new(0);
     static FLAT_EPOCH: AtomicU32 = AtomicU32::new(0);
 
-    // ── Charged memory cgroup per frame (Linux `folio->memcg_data`) ────────
+    // ── What a user frame holds, and its memory cgroup (Linux `folio->memcg_data`) ──
     //
-    // One `MemcgId` word per boot-managed frame, beside the flat COW table and
-    // published with it: the memory cgroup a user page was charged to, so its
-    // final free uncharges that cgroup rather than whoever is running then.
-    // 0 = not charged (kernel memory, or no memory cgroup). Frames outside
-    // the flat range (hot-plugged RAM) use the sharded `SPILL_MEMCG` maps.
+    // One word per boot-managed frame, beside the flat COW table and published with
+    // it: what the page holds and the memory cgroup it was charged to
+    // (`vmstat::frame_word`), so its final free uncharges that cgroup rather than
+    // whoever is running then. 0 is kernel memory. Frames outside the flat range
+    // (hot-plugged RAM) use the sharded `SPILL_MEMCG` maps.
     // A word is written when its frame is charged, right after allocation and
     // before the frame is published to anyone else, and cleared by the single
     // final free; both are plain atomic swaps.
-    #[cfg(feature = "cgroup")]
     static MEMCG_WORDS: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
-    #[cfg(feature = "cgroup")]
     static MEMCG_FRAMES: AtomicUsize = AtomicUsize::new(0);
-    #[cfg(feature = "cgroup")]
     type MemcgMap = narf_lib::tcb_arena::TcbVec<(u64, u32)>;
-    #[cfg(feature = "cgroup")]
     static SPILL_MEMCG: [IrqSafeSpinLock<Option<MemcgMap>>; REFCOUNT_SHARDS] =
         [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
 
-    #[cfg(feature = "cgroup")]
     fn memcg_word(key: u64) -> Option<&'static AtomicU32> {
         let ptr = MEMCG_WORDS.load(Ordering::Acquire);
         let index = (key >> super::PAGE_SHIFT) as usize;
@@ -6347,10 +6381,9 @@ pub mod cow {
         Some(unsafe { &*ptr.add(index) })
     }
 
-    /// Record that `phys` (the head of a charged block) was charged to memory
-    /// cgroup `id`. The frame must be freshly allocated and not yet visible to
-    /// any other owner.
-    #[cfg(feature = "cgroup")]
+    /// Record `id`, a `vmstat::frame_word`, for `phys`, the head of a block of a
+    /// program. The frame must be freshly allocated and not yet visible to any other
+    /// owner.
     pub(crate) fn set_frame_memcg(phys: PhysAddr, id: u32) {
         if id == 0 {
             return;
@@ -6368,9 +6401,8 @@ pub mod cow {
         }
     }
 
-    /// Take (and clear) the memory cgroup `phys` was charged to; 0 if none.
+    /// Take (and clear) the word of `phys`; 0 if it has none.
     /// Allocation-free.
-    #[cfg(feature = "cgroup")]
     pub(crate) fn take_frame_memcg(phys: PhysAddr) -> u32 {
         if let Some(word) = memcg_word(phys.raw()) {
             return word.swap(0, Ordering::AcqRel);
@@ -6389,7 +6421,7 @@ pub mod cow {
     /// The memory cgroup `phys` is charged to, without changing it; 0 if none.
     #[cfg(feature = "cgroup")]
     pub fn frame_memcg(phys: PhysAddr) -> u32 {
-        crate::cgroup_charge::decode_frame_memcg(frame_memcg_word(phys)).0
+        crate::vmstat::split_frame_word(frame_memcg_word(phys)).map_or(0, |(id, _)| id)
     }
 
     #[cfg(feature = "cgroup")]
@@ -6408,10 +6440,9 @@ pub mod cow {
             .unwrap_or(0)
     }
 
-    /// Move a charge from `old` to `new` (page migration: Linux
+    /// Move the word of `old` to `new` (page migration: Linux
     /// `mem_cgroup_migrate`). The new frame inherits the old one's cgroup and
     /// the old frame's final free then uncharges nothing.
-    #[cfg(feature = "cgroup")]
     pub(crate) fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) -> u32 {
         let word = take_frame_memcg(old);
         set_frame_memcg(new, word);
@@ -6420,7 +6451,6 @@ pub mod cow {
 
     /// Allocate the per-frame memcg words for `frames` boot frames. Same
     /// timing contract as [`init_flat_table`]: before any user page exists.
-    #[cfg(feature = "cgroup")]
     fn init_memcg_words(frames: usize) {
         if !MEMCG_WORDS.load(Ordering::Acquire).is_null() {
             return;
@@ -6530,14 +6560,14 @@ pub mod cow {
                 .node_plus_one
                 .fetch_or(PAGE_TABLE_BIT, Ordering::AcqRel);
             if prev & PAGE_TABLE_BIT == 0 {
-                super::PAGE_TABLE_FRAMES.fetch_add(1, Ordering::Relaxed);
+                super::count_page_table(key, 1);
             }
         } else {
             let prev = slot
                 .node_plus_one
                 .fetch_and(!PAGE_TABLE_BIT, Ordering::AcqRel);
             if prev & PAGE_TABLE_BIT != 0 {
-                super::PAGE_TABLE_FRAMES.fetch_sub(1, Ordering::Relaxed);
+                super::count_page_table(key, -1);
             }
         }
         true
@@ -6718,6 +6748,11 @@ pub mod cow {
         }
     }
 
+    /// Whether [`init_flat_table`] has published the table.
+    pub(super) fn flat_table_is_live() -> bool {
+        !FLAT.load(Ordering::Acquire).is_null()
+    }
+
     /// One-time boot initialisation of the flat PFN-indexed table.
     ///
     /// Must run after the slab heap and `init_from_map` are live and
@@ -6791,7 +6826,6 @@ pub mod cow {
                 }
             }
         }
-        #[cfg(feature = "cgroup")]
         init_memcg_words(frames);
         FLAT_FRAMES.store(frames, Ordering::Relaxed);
         FLAT.store(base, Ordering::Release);

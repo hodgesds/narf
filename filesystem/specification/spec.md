@@ -2436,8 +2436,8 @@ accounted. Limits take a `K`, `M`, `G` or `T` suffix.
 huge-page region's effective policy, resident base-page equivalents grouped
 by SRAT node, and actual translation-leaf size.
 `/sys/devices/system/node/nodeN/{meminfo,numastat,vmstat}` exposes stable
-managed totals, live free/used pages, and the corresponding node-local
-event counters. Each node directory exposes Linux-compatible `cpuM` symlinks,
+managed totals, live free/used pages, what the pages are used for, and the
+corresponding node-local event counters. Each node directory exposes Linux-compatible `cpuM` symlinks,
 with reciprocal `cpuM/nodeN` links under `/sys/devices/system/cpu`; consumers
 such as `perf stat --per-node` use the symlink type and name to construct the
 CPU-to-node aggregation map. If firmware supplies no CPU-affinity table and
@@ -2455,9 +2455,15 @@ uses this note to identify kernel samples in persisted `perf.data`.
 `/proc/buddyinfo` reports live per-order free-block counts, while
 `/proc/zoneinfo` has the zones `DMA32` and `Normal` of each node with their
 managed totals, free pages and shares of the watermarks, and live NUMA events.
-The page-cache counters (`nr_file_pages`, `nr_dirty`, `nr_writeback`,
-`nr_mapped`) are kept for each node there, in `nodeN/vmstat` and in
-`nodeN/meminfo`. The page cache has one CLOCK ring for each node, and reclaim
+The counters of `enum node_stat_item` are kept for each node: file pages (shared
+memory among them), dirty, written and mapped ones, anonymous memory, shared
+memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in
+KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
+`/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
+`/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
+Reclaimable slab is what the caches in the kernel heap could give back.
+`MemAvailable` is `si_mem_available`: free pages, and page cache and reclaimable
+slab but for a part of them, above what the kernel keeps. The page cache has one CLOCK ring for each node, and reclaim
 for a node takes the pages that lie on it alone.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)

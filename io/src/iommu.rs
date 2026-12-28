@@ -2225,6 +2225,7 @@ impl IoPageTable {
     /// also simply fail where it would succeed unlocked).
     fn alloc_table_frame(coherent: bool) -> Result<u64, IoError> {
         let frame = narf_memory::alloc_pages_on(0, 0)?;
+        narf_memory::vmstat::count_secondary_tables(frame.start_address(), 1, true);
         let phys = frame.start_address().raw();
         let ptr = pt_ptr(phys);
         // SAFETY: freshly allocated, exclusively owned 4 KiB frame.
@@ -2396,11 +2397,15 @@ impl IoPageTable {
 /// Runs with no paging lock held.
 fn free_table_frames(frames: alloc::vec::Vec<u64>) {
     for phys in frames {
-        narf_memory::free_pages(
-            narf_memory::PhysFrame::new(narf_memory::PhysAddr::new(phys)),
-            0,
-        );
+        free_table_frame(phys);
     }
+}
+
+/// Free a frame of [`IoPageTable::alloc_table_frame`] that no table uses.
+fn free_table_frame(phys: u64) {
+    let phys = narf_memory::PhysAddr::new(phys);
+    narf_memory::vmstat::count_secondary_tables(phys, -1, true);
+    narf_memory::free_pages(narf_memory::PhysFrame::new(phys), 0);
 }
 
 /// Allocate `count` zeroed page-table frames with no lock held. On
@@ -2425,10 +2430,7 @@ fn alloc_table_frames(coherent: bool, count: usize) -> Result<alloc::vec::Vec<u6
 impl Drop for IoPageTable {
     fn drop(&mut self) {
         for &phys in &self.frames {
-            narf_memory::free_pages(
-                narf_memory::PhysFrame::new(narf_memory::PhysAddr::new(phys)),
-                0,
-            );
+            free_table_frame(phys);
         }
     }
 }

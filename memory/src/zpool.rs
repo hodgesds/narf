@@ -242,6 +242,14 @@ impl Zpool {
         Ok(())
     }
 
+    /// Where the compressed bytes of `h` are, to know the node they lie on.
+    pub(crate) fn block(&self, h: ZpoolHandle) -> Option<*const u8> {
+        match self.slot(h.0 as usize)? {
+            ZpoolSlot::Live { data, .. } => Some(data.as_ptr()),
+            ZpoolSlot::Free(_) => None,
+        }
+    }
+
     /// Drop a slot. Idempotent on the invalid-handle case — silently
     /// returns. (The `BlockDeviceSync` consumer calls `free` from
     /// hot paths and treats double-frees as benign.)

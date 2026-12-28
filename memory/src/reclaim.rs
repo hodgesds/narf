@@ -1664,12 +1664,34 @@ pub fn set_min_unmapped_ratio(percent: u64) {
     MIN_UNMAPPED_RATIO.store(percent.min(100), Ordering::Relaxed);
 }
 
+/// `vm.min_slab_ratio`: the same for what the heap could give back there.
+static MIN_SLAB_RATIO: AtomicU64 = AtomicU64::new(5);
+
+/// The live `vm.min_slab_ratio`.
+pub fn min_slab_ratio() -> u64 {
+    MIN_SLAB_RATIO.load(Ordering::Relaxed)
+}
+
+/// Set `vm.min_slab_ratio`, at most 100.
+pub fn set_min_slab_ratio(percent: u64) {
+    MIN_SLAB_RATIO.store(percent.min(100), Ordering::Relaxed);
+}
+
 /// The nodes that [`node_reclaim`] works on (`PGDAT_RECLAIM_LOCKED`), as a mask.
 static NODES_IN_RECLAIM: AtomicU64 = AtomicU64::new(0);
 
+/// Whether `node`, which `ctx` is for, has more cache of some kind than
+/// [`node_reclaim`] leaves there (`NODE_RECLAIM_FULL` if not).
+fn node_has_cache_to_spare(ctx: &ReclaimCtx, node: usize) -> bool {
+    let hundredth = crate::frame::node_total(node) as u64 / 100;
+    let has_over = |holds, ratio: u64| shrinkable_pages_of(ctx, holds) as u64 > hundredth * ratio;
+    has_over(Holds::File, min_unmapped_ratio()) || has_over(Holds::Heap, min_slab_ratio())
+}
+
 /// `node_reclaim`: with `vm.zone_reclaim_mode` set, make room on `node`, which
-/// `zone` ran low on, before the allocation goes to another node. For a caller that
-/// holds no lock; does nothing for others. Takes clean cache at once, and leaves
+/// `zone` ran low on, before the allocation goes to another node, if it has more
+/// cache than `vm.min_unmapped_ratio` or `vm.min_slab_ratio` leaves there. For a caller
+/// that holds no lock; does nothing for others. Takes clean cache at once, and leaves
 /// what it must write or unmap to the flusher and to kswapd. Returns the pages freed.
 #[cold]
 #[inline(never)]
@@ -1680,6 +1702,8 @@ pub fn node_reclaim(node: usize, zone: Zone) -> usize {
     // Nothing to do but for the node of a task that may wait (`NODE_RECLAIM_NOSCAN`).
     if mode == 0
         || node >= crate::frame::MAX_NUMA_NODES
+        // The CPUs of another node make room there themselves.
+        || (node != crate::frame::local_node() && crate::frame::node_has_cpus(node))
         || !under_low_watermark_node_zone(node, zone)
         || narf_lib::context::in_irq()
         || crate::context::may_hold_spinlock()
@@ -1695,9 +1719,7 @@ pub fn node_reclaim(node: usize, zone: Zone) -> usize {
     if NODES_IN_RECLAIM.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
         return 0;
     }
-    let least = crate::frame::node_total(node) as u64 * min_unmapped_ratio() / 100;
-    // Below that: `NODE_RECLAIM_FULL`.
-    let freed = if shrinkable_pages_ctx(&ctx) as u64 > least {
+    let freed = if node_has_cache_to_spare(&ctx, node) {
         // `memalloc_noreclaim_save`: what this allocates does not reclaim.
         let _scope = crate::context::MemallocScope::reclaim();
         shrink_all_ctx(&ctx)
@@ -1715,6 +1737,68 @@ pub fn node_reclaim(node: usize, zone: Zone) -> usize {
     }
     freed
 }
+
+/// `vm.min_slab_ratio` and `vm.min_unmapped_ratio` each decide for their own kind of
+/// cache whether a node is reclaimed from before another is used.
+fn smoke_reclaim_node_ratios() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    fn cached(_ctx: &ReclaimCtx) -> usize {
+        // Two hundredths of the node, whatever its size.
+        crate::frame::node_total(crate::frame::local_node()) / 100 * 2
+    }
+    fn free_all(_ctx: &ReclaimCtx, pages: usize) -> usize {
+        pages
+    }
+    let node = crate::frame::local_node();
+    let ctx = ReclaimCtx::for_node(node, 32);
+    let (unmapped, slab) = (min_unmapped_ratio(), min_slab_ratio());
+    let mut wrong = None;
+    if slab != 5 {
+        wrong = Some("vm.min_slab_ratio is not 5 at boot");
+    }
+    for (holds, name) in [(Holds::File, "ratio-file"), (Holds::Heap, "ratio-heap")] {
+        let before = shrinkable_pages_of(&ctx, holds) as u64;
+        let of_other = |holds| match holds {
+            Holds::File => Holds::Heap,
+            _ => Holds::File,
+        };
+        let other = shrinkable_pages_of(&ctx, of_other(holds)) as u64;
+        if !__register_shrinker_first_for_test(Shrinker {
+            name,
+            holds,
+            count: cached,
+            scan: free_all,
+        }) {
+            wrong = Some("test shrinker registry was full");
+            break;
+        }
+        let grown = shrinkable_pages_of(&ctx, holds) as u64;
+        let others = shrinkable_pages_of(&ctx, of_other(holds)) as u64;
+        // One hundredth for this kind, and all of the node for the other.
+        let (file, heap) = match holds {
+            Holds::File => (1, 100),
+            _ => (100, 1),
+        };
+        set_min_unmapped_ratio(file);
+        set_min_slab_ratio(heap);
+        let over = node_has_cache_to_spare(&ctx, node);
+        set_min_unmapped_ratio(100);
+        set_min_slab_ratio(100);
+        let none = node_has_cache_to_spare(&ctx, node);
+        __unregister_shrinker_for_test(name);
+        let least = cached(&ctx) as u64;
+        if grown < before / 2 + least || others > other + least / 2 {
+            wrong = Some("a cache counts as another kind");
+        } else if !over || none {
+            wrong = Some("the ratio of a kind of cache does not decide");
+        }
+    }
+    set_min_unmapped_ratio(unmapped);
+    set_min_slab_ratio(slab);
+    wrong.map_or(TestResult::Pass, TestResult::Fail)
+}
+narf_kernel_test::kernel_test_in!("memory/reclaim", smoke_reclaim_node_ratios);
 
 /// Nodes whose kswapd wake is pending: bit `node` set means a wake was
 /// requested but the hook has not run for it yet. `wake_kswapd` only sets
@@ -2259,11 +2343,25 @@ impl AnonScan {
 // registers module-level functions that act on its own global cache
 // registry. This keeps the registry `'static` and lock-simple.
 
+/// What the pages of a [`Shrinker`] are.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// Cached pages of files, which `vm.min_unmapped_ratio` is about.
+    File,
+    /// Memory of the kernel heap (`SLAB_RECLAIM_ACCOUNT`), which
+    /// `vm.min_slab_ratio` is about. It counts as reclaimable slab.
+    Heap,
+    /// Neither.
+    Other,
+}
+
 /// A registered reclaimable cache.
 #[derive(Copy, Clone, Debug)]
 pub struct Shrinker {
     /// Stable identifier for diagnostics (`"page-cache"`, `"dentry"`, …).
     pub name: &'static str,
+    /// What the pages are.
+    pub holds: Holds,
     /// Upper bound on the number of reclaimable base pages the cache
     /// holds within `ctx`'s scope. Node-blind caches report their
     /// global total for every ctx (the scan token prevents the
@@ -2340,6 +2438,17 @@ pub fn shrinkable_pages_ctx(ctx: &ReclaimCtx) -> usize {
     let snap = *SHRINKERS.lock();
     snap.iter()
         .flatten()
+        .map(|s| (s.count)(ctx))
+        .fold(0usize, |a, c| a.saturating_add(c))
+}
+
+/// Reclaimable base pages of the shrinkers whose pages are `holds`, within `ctx`'s
+/// scope. Allocation-free.
+pub fn shrinkable_pages_of(ctx: &ReclaimCtx, holds: Holds) -> usize {
+    let snap = *SHRINKERS.lock();
+    snap.iter()
+        .flatten()
+        .filter(|s| s.holds == holds)
         .map(|s| (s.count)(ctx))
         .fold(0usize, |a, c| a.saturating_add(c))
 }
@@ -3191,7 +3300,7 @@ mod shrinker_tests {
     use super::{
         __register_shrinker_first_for_test, __reset_shrinkers_for_test,
         __unregister_shrinker_for_test, claim_scan_token, register_shrinker, release_scan_token,
-        shrink_snapshot, ReclaimCtx, Shrinker, MAX_SHRINKERS,
+        shrink_snapshot, Holds, ReclaimCtx, Shrinker, MAX_SHRINKERS,
     };
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -3224,6 +3333,7 @@ mod shrinker_tests {
         MOCK_AVAIL.store(100, Ordering::Relaxed);
         let mock = Shrinker {
             name: "memory-mock-test",
+            holds: Holds::Other,
             count: mock_count,
             scan: mock_scan,
         };
@@ -3261,11 +3371,13 @@ mod shrinker_tests {
         const TEST: &str = "memory-registry-test";
         register_shrinker(Shrinker {
             name: LIVE,
+            holds: Holds::Other,
             count: production_count,
             scan: production_scan,
         });
         if !__register_shrinker_first_for_test(Shrinker {
             name: TEST,
+            holds: Holds::Other,
             count: mock_count,
             scan: mock_scan,
         }) {
@@ -3314,11 +3426,13 @@ mod shrinker_tests {
         let mut snap = [None; MAX_SHRINKERS];
         snap[0] = Some(Shrinker {
             name: "memory-mock-test",
+            holds: Holds::Other,
             count: mock_count,
             scan: mock_scan,
         });
         snap[1] = Some(Shrinker {
             name: "memory-second-test",
+            holds: Holds::Other,
             count: second_count,
             scan: second_scan,
         });

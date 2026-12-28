@@ -44,6 +44,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize
 
 use crate::frame::{self, AllocContext, FrameAllocError, PhysFrame, MAX_NUMA_NODES};
 use crate::reclaim::{Constraint, ReclaimTicket};
+use crate::vmstat::PageKind;
 
 // Every allocation in this module backs a userspace page — mempolicy is a
 // userspace NUMA policy applied on the demand-fault / mlock path — so all of
@@ -966,7 +967,9 @@ fn alloc_by(policy: Mempolicy, charge: Charge) -> Result<PhysFrame, FrameAllocEr
 /// policy even in a page fault: a range policy does not reach the cache of a
 /// regular file. It leaves the kernel its reserve, and is not charged.
 pub fn alloc_cache_frame() -> Result<PhysFrame, FrameAllocError> {
-    alloc_by(policy_of(PolicyOf::Task), Charge::Kernel)
+    let frame = alloc_by(policy_of(PolicyOf::Task), Charge::Kernel)?;
+    frame::count_uncharged(frame, 0, PageKind::File);
+    Ok(frame)
 }
 
 /// `1 << order` contiguous pages of page cache, by the policy of
@@ -980,7 +983,7 @@ pub fn alloc_cache_pages(order: u8, ctx: AllocContext) -> Result<PhysFrame, Fram
     } else if ctx == AllocContext::Kernel {
         alloc_by(policy_of(PolicyOf::Task), Charge::KernelReserve)?
     } else {
-        alloc_cache_frame()?
+        alloc_by(policy_of(PolicyOf::Task), Charge::Kernel)?
     };
     if let Err(error) = frame::charge_frame_to_current(frame, order) {
         if order == 0 {

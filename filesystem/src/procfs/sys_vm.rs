@@ -37,8 +37,8 @@
 //!     `narf_memory::reclaim::set_overcommit_mode`. `overcommit_ratio`,
 //!     `overcommit_kbytes`, `admin_reserve_kbytes` and `user_reserve_kbytes`
 //!     are the limits of its mode 2 (`narf_memory::commit`).
-//!   - `zone_reclaim_mode`, `min_unmapped_ratio` — reclaim of the local node
-//!     before another is used (`narf_memory::reclaim::node_reclaim`).
+//!   - `zone_reclaim_mode`, `min_unmapped_ratio`, `min_slab_ratio` — reclaim of
+//!     the local node before another is used (`narf_memory::reclaim::node_reclaim`).
 //!   - `drop_caches`      — write triggers `narf_memory::reclaim::drop_caches`.
 //!   - `max_map_count`    — the most mappings an address space may have
 //!     (`narf_memory::set_max_map_count`).
@@ -179,8 +179,9 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // zone_reclaim_mode and min_unmapped_ratio: whether, and with how much cache
-    // on it, a node is reclaimed from before an allocation goes to another one.
+    // zone_reclaim_mode, min_unmapped_ratio and min_slab_ratio: whether, and with
+    // how much cache on it, a node is reclaimed from before an allocation goes to
+    // another one.
     // Linux ref: `mm/vmscan.c` `node_reclaim`, `mm/page_alloc.c`
     // `sysctl_min_unmapped_ratio_sysctl_handler`.
     register_sysctl(SysctlEntry {
@@ -198,6 +199,15 @@ pub fn register_all() {
         read: || read_val(narf_memory::reclaim::min_unmapped_ratio()),
         write: Some(|s| {
             narf_memory::reclaim::set_min_unmapped_ratio(parse_u64_max(s, 100)?);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "vm/min_slab_ratio",
+        read: || read_val(narf_memory::reclaim::min_slab_ratio()),
+        write: Some(|s| {
+            narf_memory::reclaim::set_min_slab_ratio(parse_u64_max(s, 100)?);
             Ok(())
         }),
         perms: 0o644,

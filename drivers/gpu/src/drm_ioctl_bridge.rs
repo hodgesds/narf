@@ -192,6 +192,7 @@ fn alloc_guest_backing(dma: &narf_io::DmaDevice, size: usize) -> Result<GuestBac
             .alloc_coherent(chunk, narf_lib::id::DomainId::DRIVER_2)
             .map_err(|_| FsError::OutOfMemory)?;
         remaining = remaining.saturating_sub(segment.len());
+        segment.count_as_shmem();
         segments.push(segment);
     }
     Ok(GuestBacking {
@@ -8026,6 +8027,10 @@ fn handle_create_dumb(
     // Allocate contiguous physical pages via the buddy allocator.
     let frame =
         narf_memory::frame::alloc_pages_above_min(order).map_err(|_| invalid_at(line!()))?;
+    if commit.pages() != 0 {
+        // The pages of a shmem file.
+        narf_memory::frame::count_as_shmem(frame, order);
+    }
     let phys = frame.start_address().raw();
 
     // Zero the buffer so userspace doesn't see stale kernel data.

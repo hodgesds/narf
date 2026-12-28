@@ -3886,9 +3886,9 @@ fn page_cache_stats() -> PageCacheStats {
 
 /// Where every allocator-managed page is, in kB: Linux's `/proc/meminfo`
 /// split, with NARF lines for what Linux has no field for. The disjoint
-/// parts (`Reserved`, `Cached`, `AnonPages`, `Slab`, `KernelStack`,
-/// `NarfStackCache`, `PageTables`, `NarfUnaccounted`) sum to
-/// `MemTotal - MemFree`;
+/// parts (`Reserved`, `Cached`, `AnonPages`, `Slab`, `NarfHeapVmalloc`,
+/// `KernelStack`, `NarfStackCache`, `PageTables`, `SecPageTables`,
+/// `NarfUnaccounted`) sum to `MemTotal - MemFree`;
 /// `NarfUnaccounted` is the remainder no counter claims yet, so a growing
 /// value names a missing counter instead of hiding it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3896,14 +3896,17 @@ pub struct MemBreakdown {
     pub total_kb: u64,
     pub free_kb: u64,
     pub reserved_kb: u64,
+    /// The page cache, with the shared memory in it.
     pub cached_kb: u64,
-    /// User pages charged to memory cgroups that are not page cache.
     pub anon_kb: u64,
     /// Kernel heap. Kernel stacks are vmapped frames, not heap (`KernelStack`).
     pub slab_kb: u64,
+    /// Blocks of the kernel heap in scattered pages.
+    pub heap_vmalloc_kb: u64,
     pub kernel_stack_kb: u64,
     pub stack_cache_kb: u64,
     pub page_tables_kb: u64,
+    pub sec_page_tables_kb: u64,
     /// hugetlb pool pages taken from the buddy (boot-carved ones are in
     /// `reserved_kb`).
     pub hugetlb_kb: u64,
@@ -3919,9 +3922,11 @@ impl MemBreakdown {
         self.cached_kb
             + self.anon_kb
             + self.slab_kb
+            + self.heap_vmalloc_kb
             + self.kernel_stack_kb
             + self.stack_cache_kb
             + self.page_tables_kb
+            + self.sec_page_tables_kb
             + self.hugetlb_kb
     }
 }
@@ -3932,26 +3937,24 @@ pub fn mem_breakdown() -> MemBreakdown {
     let stats = narf_memory::frame::stats();
     let total_kb = stats.total as u64 * 4;
     let free_kb = stats.free as u64 * 4;
-    let heap_kb = narf_memory::slab::frames_held() as u64 * 4;
-    let (stack_live, stack_cached) = narf_scheduler::stackful::kernel_stack_bytes();
-    let kernel_stack_kb = stack_live as u64 / 1024;
-    let stack_cache_kb = stack_cached as u64 / 1024;
-    let cached_kb = page_cache_stats().pages as u64 * 4;
-    let user_charged_kb = narf_memory::frame::user_charged_bytes() / 1024;
+    let used = crate::node_stat::NodeUse::of(None);
+    let (_, stack_cached) = narf_scheduler::stackful::kernel_stack_bytes();
     let mut m = MemBreakdown {
         total_kb,
         free_kb,
         reserved_kb: stats.reserved as u64 * 4,
-        cached_kb,
-        anon_kb: user_charged_kb.saturating_sub(cached_kb),
-        slab_kb: heap_kb,
-        kernel_stack_kb,
-        stack_cache_kb,
-        page_tables_kb: narf_memory::frame::page_table_frames() as u64 * 4,
+        cached_kb: used.file() * 4,
+        anon_kb: used.anon * 4,
+        slab_kb: used.slab * 4,
+        heap_vmalloc_kb: narf_memory::slab::large_detail().vmalloc_frames as u64 * 4,
+        kernel_stack_kb: used.kernel_stack * 4,
+        stack_cache_kb: stack_cached as u64 / 1024,
+        page_tables_kb: used.page_tables * 4,
+        sec_page_tables_kb: used.sec_page_tables * 4,
         hugetlb_kb: narf_memory::hugetlb::buddy_backed_frames() * 4,
         unaccounted_kb: 0,
         shrinkable_kb: narf_memory::reclaim::shrinkable_pages() as u64 * 4,
-        user_charged_kb,
+        user_charged_kb: narf_memory::frame::user_charged_bytes() / 1024,
     };
     // `MemTotal` counts boot-reserved frames (kernel image, firmware and
     // excluded ranges) that the buddy never manages; they are a part of
@@ -3966,15 +3969,13 @@ pub fn mem_breakdown() -> MemBreakdown {
 pub(crate) fn gen_meminfo() -> String {
     use core::fmt::Write as _;
     let m = mem_breakdown();
+    let used = crate::node_stat::NodeUse::of(None);
     let cache = page_cache_stats();
     let mut s = String::new();
     let _ = writeln!(s, "MemTotal:     {:>10} kB", m.total_kb);
     let _ = writeln!(s, "MemFree:      {:>10} kB", m.free_kb);
-    // Without page-cache + slab accounting separated out we can't
-    // distinguish "available" from "free"; report the same value
-    // so the standard `free` math (`available = MemAvailable`)
-    // still produces a meaningful number.
-    let _ = writeln!(s, "MemAvailable: {:>10} kB", m.free_kb);
+    let available = crate::node_stat::available_pages() * 4;
+    let _ = writeln!(s, "MemAvailable: {available:>10} kB");
     let _ = writeln!(s, "Buffers:      {:>10} kB", 0);
     let _ = writeln!(s, "Cached:       {:>10} kB", m.cached_kb);
     let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
@@ -3991,11 +3992,15 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "Dirty:        {:>10} kB", dirty * 4);
     let _ = writeln!(s, "Writeback:    {:>10} kB", under_writeback * 4);
     let _ = writeln!(s, "AnonPages:    {:>10} kB", m.anon_kb);
+    let _ = writeln!(s, "Shmem:        {:>10} kB", used.shmem * 4);
+    let reclaimable_kb = (used.slab_reclaimable * 4).min(m.slab_kb);
+    let _ = writeln!(s, "KReclaimable: {reclaimable_kb:>10} kB");
     let _ = writeln!(s, "Slab:         {:>10} kB", m.slab_kb);
-    let _ = writeln!(s, "SReclaimable: {:>10} kB", 0);
-    let _ = writeln!(s, "SUnreclaim:   {:>10} kB", m.slab_kb);
+    let _ = writeln!(s, "SReclaimable: {reclaimable_kb:>10} kB");
+    let _ = writeln!(s, "SUnreclaim:   {:>10} kB", m.slab_kb - reclaimable_kb);
     let _ = writeln!(s, "KernelStack:  {:>10} kB", m.kernel_stack_kb);
     let _ = writeln!(s, "PageTables:   {:>10} kB", m.page_tables_kb);
+    let _ = writeln!(s, "SecPageTables:{:>10} kB", m.sec_page_tables_kb);
     // `vm_commit_limit()` and `vm_memory_committed()`.
     let commit_limit = narf_memory::commit::commit_limit() * 4;
     let committed = narf_memory::commit::memory_committed() * 4;
@@ -4012,6 +4017,8 @@ pub(crate) fn gen_meminfo() -> String {
         "NarfCacheUnwritten: {:>4} kB",
         cache.unwritten_unmapped * 4
     );
+    // Blocks of the kernel heap in scattered pages, which `Slab` does not count.
+    let _ = writeln!(s, "NarfHeapVmalloc: {:>7} kB", m.heap_vmalloc_kb);
     // Zeroed, still-mapped kernel stacks parked for reuse.
     let _ = writeln!(s, "NarfStackCache: {:>8} kB", m.stack_cache_kb);
     // User memory charged to memory cgroups (`AnonPages` + charged cache).
@@ -5228,9 +5235,8 @@ fn smoke_register_proc_then_read() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_register_proc_then_read);
 
-/// Linux exposes all three slab totals in `/proc/meminfo`. Keep the fields
-/// present and internally consistent even though NARF conservatively reports
-/// all heap-owned pages as unreclaimable for now.
+/// Linux exposes all three slab totals in `/proc/meminfo`, and the two parts add up.
+/// `MemAvailable` is there and no more than there is.
 fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
     let text = gen_meminfo();
     let value = |name: &str| {
@@ -5243,11 +5249,20 @@ fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
     let slab = value("Slab:");
     let reclaimable = value("SReclaimable:");
     let unreclaimable = value("SUnreclaim:");
-    if slab.is_some() && reclaimable == Some(0) && slab == unreclaimable {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("meminfo slab fields are missing or inconsistent")
+    if slab.is_none_or(|kb| kb == 0)
+        || slab != (reclaimable.zip(unreclaimable)).map(|(back, kept)| back + kept)
+    {
+        return TestResult::Fail("meminfo slab fields are missing or inconsistent");
     }
+    let (Some(available), Some(total), Some(_)) =
+        (value("MemAvailable:"), value("MemTotal:"), value("Shmem:"))
+    else {
+        return TestResult::Fail("meminfo lacks MemAvailable or Shmem");
+    };
+    if available == 0 || available > total {
+        return TestResult::Fail("MemAvailable is out of range");
+    }
+    TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs", smoke_meminfo_has_linux_slab_fields);
 
@@ -5304,7 +5319,9 @@ fn smoke_meminfo_breakdown_accounts_every_page() -> TestResult {
     }
     drop(heap);
     let after = mem_breakdown();
-    if (delta(before.slab_kb, mid.slab_kb) - 4096).abs() > SLACK_KB {
+    // Where the frame allocator had no block of four pages, they are scattered.
+    let heap = |m: &MemBreakdown| m.slab_kb + m.heap_vmalloc_kb;
+    if (delta(heap(&before), heap(&mid)) - 4096).abs() > SLACK_KB {
         return TestResult::Fail("4 MiB of heap did not show in Slab");
     }
     if (delta(before.page_tables_kb, mid.page_tables_kb) - tables_kb).abs() > SLACK_KB {
@@ -5314,7 +5331,7 @@ fn smoke_meminfo_breakdown_accounts_every_page() -> TestResult {
         return TestResult::Fail("the workload's pages fell into NarfUnaccounted");
     }
     if delta(before.page_tables_kb, after.page_tables_kb).abs() > SLACK_KB
-        || delta(before.slab_kb, after.slab_kb) > SLACK_KB
+        || delta(heap(&before), heap(&after)) > SLACK_KB
     {
         return TestResult::Fail("freeing did not return the pages");
     }

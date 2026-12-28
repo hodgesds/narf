@@ -1325,7 +1325,11 @@ const MEMORY_EVENTS: usize = MemoryEvent::SwapFail as usize + 1;
 const PAGE_KINDS: usize = 3;
 
 fn kind_index(kind: MemcgPageKind) -> usize {
-    kind as usize
+    match kind {
+        MemcgPageKind::Anon => 0,
+        MemcgPageKind::File => 1,
+        MemcgPageKind::Shmem => 2,
+    }
 }
 
 /// `narf_memory` page-statistics hook: a charged user page of `kind` on
