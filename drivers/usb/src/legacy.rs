@@ -4424,9 +4424,8 @@ async fn unbind_class_drivers(
     .await;
     crate::class_registry::dispatch_unbind(controller.id, slot);
     if let Some(rec) = bound.get(&slot).and_then(|b| b.rec.as_ref()) {
-        let _ = rec.release_drivers(|iface, owner| {
-            *owner == Owner::Driver("usbhid")
-                && crate::hid::raw::binds_interface(controller.id, slot, iface)
+        let _ = rec.release_drivers(|iface, _| {
+            crate::hid::raw::binds_interface(controller.id, slot, iface)
         });
     }
 }
@@ -4500,7 +4499,7 @@ async fn run_authorization(controller: &Arc<LegacyController>, bound: &mut BTree
         };
         if unbind {
             let owner = rec.owner(iface);
-            if owner == Some(Owner::Driver("usbhid"))
+            if matches!(owner, Some(Owner::Driver(_)))
                 && crate::hid::raw::unbind_interface(id, key.1, iface).await
             {
                 continue;

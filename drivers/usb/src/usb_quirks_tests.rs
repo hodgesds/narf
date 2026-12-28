@@ -445,6 +445,7 @@ fn smoke_usb_quirks_drivers_keep_awake() -> TestResult {
         // The device has no remote wakeup.
         ("cdc_ether", 0, false),
         // These do not resume their port, so it stays on.
+        ("usbkbd", 0, false),
         ("hub", 0, false),
         ("snd-usb-audio", 0, false),
         ("narf_module", 0, false),

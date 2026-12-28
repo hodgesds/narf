@@ -30,8 +30,10 @@
 //! 8-byte reports.
 //!
 //! Pipeline:
-//!   1. The USB supervisor addresses/configures a device and binds its
-//!      selected keyboard interface through `try_bind_kbd_already_addressed`.
+//!   1. A caller binds the keyboard interface of an addressed device through
+//!      `try_bind_kbd_already_addressed`. The USB supervisor does not: it
+//!      gives every keyboard to usbhid ([`raw`]), or to usbkbd (`usbkbd`) if
+//!      the report descriptor cannot be used.
 //!   2. `pump_all` — polls each bound keyboard once, diffs the new
 //!      report against the previous one, and emits press/release
 //!      events to both the console input ring and its evdev node.
@@ -48,6 +50,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub mod usage;
+mod usbkbd;
 pub use usage::usage_to_keycode;
 
 /// USB Interface Class for HID.

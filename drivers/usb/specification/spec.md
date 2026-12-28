@@ -1987,7 +1987,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     device, else the first) and set. Its HID interfaces bind through usbhid
     (`AttachOutcome::RawHid`): keyboards, mice, consumer controls, game pads
     and authenticators alike. A boot keyboard whose report descriptor cannot
-    be used is bound by the boot protocol. Else the device stays addressed for usbfs
+    be used goes to usbkbd. Else the device stays addressed for usbfs
     (`AttachOutcome::Unbound`). The supervisor counts both as claimed.
 - `hid::raw` is usbhid, on every host controller (`bind_interface`). An
   xHCI's supervisor pumps it with `pump_all`, that of an EHCI, OHCI or UHCI
@@ -2020,14 +2020,19 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     Interrupt-OUT reports go one at a time: the endpoint has one buffer.
     One that takes longer than 5 s is taken back on EHCI, OHCI and UHCI; on
     xHCI the next one waits until it is over. Unbinding ends the wait.
-  - A boot keyboard whose report descriptor cannot be used is switched to
-    the boot protocol and has that protocol's report descriptor.
+  - `hid::usbkbd` gets a boot keyboard whose report descriptor cannot be
+    read or does not parse, if its one endpoint is an interrupt IN
+    (`usb_kbd_probe`). The claim is `usbkbd`'s. It has an evdev node with the
+    keys of `usb_kbd_keycode` and five LEDs, which go out by SET_REPORT, and
+    no `/dev/hidrawN`. After a reset it is unbound and probed again. Linux
+    does not ask for the boot protocol; here SET_PROTOCOL is sent, and a
+    refusal is ignored. A device that `hid_ignore` names is left alone, while
+    Linux's usbkbd would take it.
   - Raw-bound devices stay out of idle suspend.
   - The interfaces that a driver of their own takes are registered too, and
-    their reports teed: the boot-protocol keyboard with
-    `register_binder_interface`, PTP and RMI4 / Elan touch pads and Wacom
-    tablets with `publish` and `tee`. So every HID interface has a
-    `/dev/hidrawN`.
+    their reports teed: PTP and RMI4 / Elan touch pads and Wacom
+    tablets with `publish` and `tee`. So every HID interface but usbkbd's has
+    a `/dev/hidrawN`.
   - `unbind_interface` releases one interface's binding (usbfs
     DISCONNECT, a deauthorized interface) and `detach` those of a device.
     The interface's pump gate stays closed from then on

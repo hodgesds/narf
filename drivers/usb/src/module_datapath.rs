@@ -516,7 +516,7 @@ fn rebind(owner: u64, token: u64) {
     let (controller, slot) = place(token);
     if let Some(dev) = crate::usbdev::find(controller, slot) {
         let held = |(iface, owner): (u8, Owner)| match owner {
-            Owner::Driver("usbhid") | Owner::File(_) => None,
+            Owner::Driver("usbhid" | "usbkbd") | Owner::File(_) => None,
             Owner::Driver(_) => Some(iface),
         };
         if let Some(iface) = dev.claims().into_iter().find_map(held) {

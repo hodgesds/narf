@@ -1600,20 +1600,6 @@ async fn bind_hub(xhci_dev: &Xhci, a: &Addressed) -> Result<AttachOutcome, ()> {
     Ok(AttachOutcome::Hub)
 }
 
-/// Whether the boot keyboard interface of the device in `slot`, if it has
-/// one, may bind.
-fn boot_keyboard_authorized(controller: u8, slot: u8) -> bool {
-    let Some(dev) = crate::usbdev::find(controller, slot) else {
-        return true;
-    };
-    let Some(cfg) = dev.configs.first() else {
-        return true;
-    };
-    hid::find_boot_keyboard(cfg)
-        .ok()
-        .is_none_or(|(i, _)| crate::usb_authorization::interface_authorized(&dev, i))
-}
-
 // ── Authorization in place ──────────────────────────────────────────
 
 /// Resume the hub port `dev` sits on if the idle pass suspended it
@@ -1748,7 +1734,7 @@ pub(crate) async fn unbind_interface_forced(
     match dev.owner(iface) {
         None => {}
         Some(Owner::File(_)) => crate::usbfs::disconnect_interface(dev, iface).await,
-        Some(Owner::Driver("usbhid")) if hid::raw::binds_interface(controller, dev.slot, iface) => {
+        Some(Owner::Driver(_)) if hid::raw::binds_interface(controller, dev.slot, iface) => {
             resume_for_change(xhci_dev, dev).await;
             let dcis = interface_dcis(xhci_dev, dev, &[iface]);
             hid::raw::unbind_interface(controller, dev.slot, iface).await;
@@ -1774,8 +1760,7 @@ pub(crate) async fn unbind_interface_forced(
                 .map(|(i, _)| i)
                 .filter(|&i| hid::raw::binds_interface(controller, dev.slot, i))
                 .collect();
-            let released =
-                dev.release_drivers(|i, o| *o == Owner::Driver("usbhid") && raw.contains(&i));
+            let released = dev.release_drivers(|i, _| raw.contains(&i));
             let dcis = interface_dcis(xhci_dev, dev, &released);
             if drop_endpoints(xhci_dev, dev, &dcis).await.is_ok() && dev.claims().is_empty() {
                 rebind_in_place(xhci_dev, dev).await;
@@ -1981,16 +1966,6 @@ async fn settle_outcome(
     }
     if hid::raw::bind_unclaimed(&usb).await > 0 {
         return AttachOutcome::RawHid;
-    }
-    // LINUX-GAP: a keyboard whose report descriptor cannot be used still
-    // types, by the boot protocol.
-    if hid::raw::has_boot_keyboard(&usb)
-        && boot_keyboard_authorized(xhci_dev.id(), slot_id)
-        && hid::try_bind_kbd_already_addressed(xhci_dev, slot_id, port, usb.speed(), usb.hub_port())
-            .await
-            .is_ok()
-    {
-        return AttachOutcome::Keyboard;
     }
     log_unknown_device_classes(xhci_dev, slot_id, port).await;
     AttachOutcome::Unbound

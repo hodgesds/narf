@@ -23,9 +23,12 @@
 //! - serves output and get/set report requests ([`UsbHidTransport`],
 //!   `usbhid_output_report` / `usbhid_raw_request`).
 //!
-//! Interfaces that a driver of their own has bound (touch pads, tablets, a
-//! boot keyboard whose descriptor cannot be used) publish through the same
-//! registry from their own pumps.
+//! A boot keyboard whose report descriptor cannot be used goes to usbkbd
+//! ([`super::usbkbd`]) instead, by the same steps and pumps, but without a HID
+//! device.
+//!
+//! Interfaces that a driver of their own has bound (touch pads, tablets)
+//! publish through the same registry from their own pumps.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -42,6 +45,7 @@ use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::pump_gate::PumpGate;
+use super::usbkbd;
 use crate::device::{USBDevice, UsbError};
 use crate::usbdev::{Owner, UsbDev};
 use crate::xhci::{EndpointConfig, EndpointKind, Xhci, USB_REQ_GET_DESCRIPTOR};
@@ -185,8 +189,8 @@ pub fn max_input_report(report_desc: &[u8]) -> usize {
     narf_hid::parse(report_desc).map_or(0, |desc| desc.max_report_len(FieldKind::Input))
 }
 
-/// usbhid's `hid->name`: manufacturer and product, else `HID vvvv:pppp`.
-pub fn hid_name(dev: &UsbDev) -> String {
+/// The manufacturer and the product, as far as `dev` names them.
+pub(super) fn maker_and_product(dev: &UsbDev) -> String {
     let mut name = dev.manufacturer.clone().unwrap_or_default();
     if let Some(p) = &dev.product {
         if !name.is_empty() {
@@ -194,10 +198,16 @@ pub fn hid_name(dev: &UsbDev) -> String {
         }
         name.push_str(p);
     }
+    truncate_to(&mut name, 127);
+    name
+}
+
+/// usbhid's `hid->name`: manufacturer and product, else `HID vvvv:pppp`.
+pub fn hid_name(dev: &UsbDev) -> String {
+    let mut name = maker_and_product(dev);
     if name.is_empty() {
         name = format!("HID {:04x}:{:04x}", dev.vendor(), dev.product_id());
     }
-    truncate_to(&mut name, 127);
     name
 }
 
@@ -429,6 +439,24 @@ pub(crate) fn now_ns() -> u64 {
     narf_time::cycles_to_ns(narf_time::raw_cycles())
 }
 
+/// Who gets the reports of a bound interface.
+#[derive(Debug)]
+enum User {
+    /// usbhid's device, for the HID drivers and `/dev/hidrawN`.
+    Hid(Arc<HidDevice>),
+    /// usbkbd.
+    Keyboard(usbkbd::Keyboard),
+}
+
+impl User {
+    fn report_in(&self, data: &[u8]) {
+        match self {
+            Self::Hid(dev) => dev.report_in(data),
+            Self::Keyboard(keyboard) => keyboard.report(data),
+        }
+    }
+}
+
 /// One raw-bound interface.
 #[derive(Debug)]
 struct RawBinding {
@@ -443,7 +471,7 @@ struct RawBinding {
     /// The interrupt endpoints as they were configured.
     eps: Vec<EndpointConfig>,
     transport: Arc<UsbHidTransport>,
-    dev: Arc<HidDevice>,
+    user: User,
 }
 
 static RAW: IrqSafeSpinLock<Vec<Arc<RawBinding>>> = IrqSafeSpinLock::new(Vec::new());
@@ -461,8 +489,8 @@ fn take(wanted: impl Fn(&RawBinding) -> bool) -> Vec<Arc<RawBinding>> {
 /// Why [`bind_interface`] did not bind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RawError {
-    /// Not a usable HID interface: no report descriptor, one that does not
-    /// parse, or no interrupt IN.
+    /// Not a usable HID interface: no report descriptor, one that cannot be
+    /// read or does not parse, or no interrupt IN.
     NotHid,
     /// Not a device for HID drivers (`hid_ignore`).
     Ignored,
@@ -502,6 +530,16 @@ impl<'a> Parent<'a> {
             vendor: self.usb.vendor_id(),
             product: self.usb.product_id(),
         }
+    }
+
+    /// `hid_ignore`.
+    fn ignored(&self, protocol: u8) -> bool {
+        let details = quirks::Details {
+            version: self.dev.bcd_device(),
+            protocol: Some(protocol),
+            name: &self.name,
+        };
+        quirks::ignored(self.id(), &details)
     }
 
     /// `usbhid_parse`: the report descriptor, corrected.
@@ -566,70 +604,45 @@ impl<'a> Parent<'a> {
             .await;
     }
 
-    /// SET_PROTOCOL. False if the device refuses it.
-    async fn set_protocol(&self, hi: &HidInterface, protocol: u16) -> bool {
-        self.usb
+    /// SET_PROTOCOL. A device may refuse it.
+    async fn set_protocol(&self, iface: u8, protocol: u16) {
+        let _ = self
+            .usb
             .control_out(
                 RT_CLASS_IFACE_OUT,
                 super::HID_REQ_SET_PROTOCOL,
                 protocol,
-                u16::from(hi.number),
+                u16::from(iface),
                 &[],
             )
-            .await
-            .is_ok()
+            .await;
     }
 
     /// `hid_post_reset`: whether the interface describes its reports as
-    /// `before` the reset. One in the boot protocol gets that again.
+    /// `before` the reset.
     async fn same_reports(&self, hi: &HidInterface, before: &[u8]) -> bool {
-        if before == BOOT_KEYBOARD {
-            return self.set_protocol(hi, super::HID_BOOT_PROTOCOL).await;
-        }
         self.report_descriptor(hi)
             .await
             .is_ok_and(|now| now == before)
     }
 
-    /// LINUX-GAP: a boot keyboard whose report descriptor cannot be used
-    /// still types, by the boot protocol, whose one report is always the same.
-    async fn boot_keyboard(&self, hi: &HidInterface) -> Option<(Vec<u8>, ReportDescriptor)> {
-        if !self.set_protocol(hi, super::HID_BOOT_PROTOCOL).await {
-            return None;
-        }
-        let parsed = narf_hid::parse(BOOT_KEYBOARD).ok()?;
-        Some((BOOT_KEYBOARD.to_vec(), parsed))
-    }
-
     /// `usbhid_probe` and `usbhid_start`: SET_IDLE(0), the report descriptor,
     /// the interrupt endpoints, the HID device and its input driver, and the
     /// first IN transfer.
-    async fn start(&self, hi: &HidInterface) -> Result<Arc<HidDevice>, RawError> {
-        let id = self.id();
-        let details = quirks::Details {
-            version: self.dev.bcd_device(),
-            protocol: Some(hi.protocol),
-            name: &self.name,
-        };
-        if quirks::ignored(id, &details) {
+    async fn start(&self, hi: &HidInterface) -> Result<(), RawError> {
+        if self.ignored(hi.protocol) {
             return Err(RawError::Ignored);
         }
-        let mut flags = quirks::lookup(id, self.dev.bcd_device());
+        let mut flags = quirks::lookup(self.id(), self.dev.bcd_device());
         if hi.is_boot_device() {
             // "Many keyboards and mice don't like to be polled for reports"
             flags |= quirks::NOGET;
         }
         let usb = &self.usb;
         self.set_idle(hi).await;
-        let described = self.report_descriptor(hi).await.and_then(|rdesc| {
-            let parsed = narf_hid::parse(&rdesc).map_err(|_| RawError::NotHid)?;
-            Ok((rdesc, parsed))
-        });
-        let (rdesc, parsed) = match described {
-            Ok(described) => described,
-            Err(e) if hi.is_boot_keyboard() => self.boot_keyboard(hi).await.ok_or(e)?,
-            Err(e) => return Err(e),
-        };
+        let described = self.report_descriptor(hi).await;
+        let rdesc = described.map_err(|_| RawError::NotHid)?;
+        let parsed = narf_hid::parse(&rdesc).map_err(|_| RawError::NotHid)?;
         let full_speed = flags & quirks::FULLSPEED_INTERVAL != 0;
         let application = parsed.top_level_apps.first().copied();
         let polled = |mut ep: EndpointConfig| {
@@ -655,55 +668,98 @@ impl<'a> Parent<'a> {
                 send_output(&dev, report).await;
             }
         }
+        let binding = self.adopt(hi.number, eps, in_len, transport, User::Hid(dev.clone()));
+        // Once the pump can find it, since a driver asks the device things.
+        dev.bind();
+        binding.begin().await?;
+        self.note_bound(hi.number, &dev.sysfs_name());
+        Ok(())
+    }
+
+    /// `usb_kbd_probe` for interface `iface` with the endpoint `ep`, which is
+    /// a boot keyboard's.
+    async fn start_keyboard(&self, iface: u8, ep: EndpointConfig) -> Result<(), RawError> {
+        if self.ignored(super::HID_PROTOCOL_KBD) {
+            return Err(RawError::Ignored);
+        }
+        // Linux does not ask for it. The reports of most keyboards look the
+        // same in the report protocol, but not those of all.
+        self.set_protocol(iface, super::HID_BOOT_PROTOCOL).await;
+        configure(&self.usb, &[ep])
+            .await
+            .map_err(RawError::Transfer)?;
+        let len = usize::from(ep.max_packet).clamp(1, usbkbd::REPORT_LEN) as u32;
+        let flags = quirks::lookup(self.id(), self.dev.bcd_device());
+        let transport = Arc::new(UsbHidTransport::new(self.usb.clone(), iface, None, flags));
+        let user = User::Keyboard(usbkbd::Keyboard::register(self.dev, &self.bus_name));
+        let binding = self.adopt(iface, alloc::vec![ep], len, transport, user);
+        binding.begin().await?;
+        narf_scheduler::spawn(light(binding));
+        self.note_bound(iface, "usbkbd");
+        Ok(())
+    }
+
+    /// Enter a binding, whose interrupt-IN endpoint is the first of `eps`.
+    fn adopt(
+        &self,
+        iface: u8,
+        eps: Vec<EndpointConfig>,
+        in_len: u32,
+        transport: Arc<UsbHidTransport>,
+        user: User,
+    ) -> Arc<RawBinding> {
         let binding = Arc::new(RawBinding {
-            controller: usb.controller_id(),
-            slot: usb.slot_id(),
-            usb: usb.clone(),
+            controller: self.usb.controller_id(),
+            slot: self.usb.slot_id(),
+            usb: self.usb.clone(),
             hub_port: self.dev.hub_port(),
-            iface: hi.number,
-            in_ep,
+            iface,
+            in_ep: eps[0],
             in_len,
             eps,
             transport,
-            dev: dev.clone(),
+            user,
         });
         RAW.lock().push(binding.clone());
-        // Once the pump can find it, since a driver asks the device things.
-        dev.bind();
-        if let Err(e) = usb.arm_interrupt_in(in_ep.dci(), in_len) {
-            take(|b| core::ptr::eq(b, Arc::as_ptr(&binding)));
-            binding.stop().await;
-            return Err(RawError::Transfer(e));
-        }
-        {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  usb-hid: {} iface={} on {}-{} ({})",
-                dev.sysfs_name(),
-                hi.number,
-                self.bus_name,
-                self.dev.devpath,
-                self.name
-            );
-        }
-        Ok(dev)
+        binding
+    }
+
+    fn note_bound(&self, iface: u8, what: &str) {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  usb-hid: {} iface={} on {}-{} ({})",
+            what,
+            iface,
+            self.bus_name,
+            self.dev.devpath,
+            self.name
+        );
     }
 }
 
-/// The report descriptor of a boot keyboard's report (HID 1.11, appendix B.1),
-/// with every key code there is.
-pub(super) const BOOT_KEYBOARD: &[u8] = &[
-    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, // Keyboard, Application
-    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, // The modifiers
-    0x75, 0x01, 0x95, 0x08, 0x81, 0x02, //
-    0x75, 0x08, 0x95, 0x01, 0x81, 0x01, // A reserved byte
-    0x05, 0x08, 0x19, 0x01, 0x29, 0x05, // Five LEDs
-    0x75, 0x01, 0x95, 0x05, 0x91, 0x02, //
-    0x75, 0x03, 0x95, 0x01, 0x91, 0x01, //
-    0x05, 0x07, 0x19, 0x00, 0x29, 0xff, 0x26, 0xff, 0x00, // Six keys
-    0x75, 0x08, 0x95, 0x06, 0x81, 0x00, 0xc0,
-];
+/// `usb_kbd_event` and `usb_kbd_led`: send usbkbd's LEDs, as long as the
+/// interface is bound.
+async fn light(binding: Arc<RawBinding>) {
+    let User::Keyboard(keyboard) = &binding.user else {
+        return;
+    };
+    let transport = &binding.transport;
+    let due = || {
+        let gone = transport.gate.held(PumpGate::UNBOUND);
+        if gone {
+            Some(None)
+        } else {
+            keyboard.leds_due().map(Some)
+        }
+    };
+    while let Some(Some(leds)) = usbkbd::CHANGED.wait(None, due).await {
+        let mut report = [0, leds];
+        let _ = transport
+            .raw_request(0, &mut report, ReportType::Output, true)
+            .await;
+    }
+}
 
 /// `configure_endpoints`, after the requests on endpoint 0 before it: another
 /// interface's input driver may be setting its LEDs or modes.
@@ -752,25 +808,43 @@ async fn send_output(dev: &HidDevice, mut report: Vec<u8>) {
 }
 
 /// Bind the HID interface at `offset` of `cfg` (the active
-/// configuration), and claim it.
-pub async fn bind_interface(
-    usb: &UsbDev,
-    cfg: &[u8],
-    offset: usize,
-) -> Result<Arc<HidDevice>, RawError> {
-    let hi = parse_interface(cfg, offset).ok_or(RawError::NotHid)?;
-    if !crate::usb_authorization::interface_authorized(usb, hi.number) {
+/// configuration), and claim it. usbkbd gets what usbhid cannot use.
+pub async fn bind_interface(usb: &UsbDev, cfg: &[u8], offset: usize) -> Result<(), RawError> {
+    let &number = cfg.get(offset + 2).ok_or(RawError::NotHid)?;
+    if !crate::usb_authorization::interface_authorized(usb, number) {
         return Err(RawError::Unauthorized);
     }
     let parent = Parent::of(usb).ok_or(RawError::Transfer(UsbError::StaleSlot))?;
-    let owner = Owner::Driver("usbhid");
-    usb.claim(hi.number, owner.clone())
-        .map_err(|_| RawError::Claimed)?;
-    let r = parent.start(&hi).await;
-    if r.is_err() {
-        usb.release(hi.number, &owner);
+    if let Some(hi) = parse_interface(cfg, offset) {
+        let bound = claimed(usb, number, USBHID, parent.start(&hi)).await;
+        if bound != Err(RawError::NotHid) {
+            return bound;
+        }
     }
-    r
+    let (number, ep) = usbkbd::parse_interface(cfg, offset).ok_or(RawError::NotHid)?;
+    let start = parent.start_keyboard(number, ep);
+    claimed(usb, number, USBKBD, start).await
+}
+
+const USBHID: &str = "usbhid";
+const USBKBD: &str = "usbkbd";
+
+/// `start` interface `iface` of `usb` with a claim of it for `driver`, which it
+/// keeps if that works.
+async fn claimed(
+    usb: &UsbDev,
+    iface: u8,
+    driver: &'static str,
+    start: impl core::future::Future<Output = Result<(), RawError>>,
+) -> Result<(), RawError> {
+    let owner = Owner::Driver(driver);
+    usb.claim(iface, owner.clone())
+        .map_err(|_| RawError::Claimed)?;
+    let result = start.await;
+    if result.is_err() {
+        usb.release(iface, &owner);
+    }
+    result
 }
 
 /// Bind every HID interface of the active configuration that nobody
@@ -793,6 +867,23 @@ pub async fn bind_unclaimed(usb: &UsbDev) -> usize {
 }
 
 impl RawBinding {
+    fn owner(&self) -> Owner {
+        Owner::Driver(match self.user {
+            User::Hid(_) => USBHID,
+            User::Keyboard(_) => USBKBD,
+        })
+    }
+
+    /// The first IN transfer. If it cannot be posted, the binding ends.
+    async fn begin(&self) -> Result<(), RawError> {
+        let armed = self.usb.arm_interrupt_in(self.in_ep.dci(), self.in_len);
+        if armed.is_err() {
+            take(|b| core::ptr::eq(b, self));
+            self.stop().await;
+        }
+        armed.map(|_| ()).map_err(RawError::Transfer)
+    }
+
     /// Hand every report that has arrived to the device, through `buf`. How
     /// many there were, and whether the endpoint failed.
     fn drain(&self, buf: &mut [u8; MAX_TRANSFER]) -> (usize, bool) {
@@ -806,7 +897,7 @@ impl RawBinding {
         loop {
             match self.usb.poll_interrupt_in(dci, window) {
                 Ok(Some(n)) => {
-                    self.dev.report_in(&window[..n.min(window.len())]);
+                    self.user.report_in(&window[..n.min(window.len())]);
                     reports += 1;
                 }
                 // xHCI posts the next transfer itself.
@@ -838,13 +929,16 @@ impl RawBinding {
 
     /// `hid_reset_resume`: the interface is started again after a reset of the
     /// device, in the slot that it had. False if it is another one now or does
-    /// not answer.
+    /// not answer, and for usbkbd, which has no `reset_resume`.
     async fn reset_resume(&self, parent: &Parent<'_>, cfg: &[u8]) -> bool {
         self.transport.lost.store(true, Ordering::Release);
+        let User::Hid(dev) = &self.user else {
+            return false;
+        };
         let Some(hi) = interface(cfg, self.iface) else {
             return false;
         };
-        let before = &self.dev.info().report_descriptor;
+        let before = &dev.info().report_descriptor;
         if !parent.same_reports(&hi, before).await {
             return false;
         }
@@ -855,7 +949,7 @@ impl RawBinding {
         {
             return false;
         }
-        self.dev.reset_resume();
+        dev.reset_resume();
         true
     }
 
@@ -863,7 +957,10 @@ impl RawBinding {
     /// on, and the device is gone.
     fn unregister(&self) {
         self.transport.gate.hold(PumpGate::UNBOUND);
-        hid_device::unregister(&self.dev);
+        match &self.user {
+            User::Hid(dev) => hid_device::unregister(dev),
+            User::Keyboard(keyboard) => keyboard.unregister(),
+        }
     }
 
     /// [`Self::unregister`], and `usb_disable_interface`: what is posted on
@@ -885,26 +982,6 @@ fn bindings_on(controller: u8) -> Vec<Arc<RawBinding>> {
         .filter(|b| b.controller == controller)
         .cloned()
         .collect()
-}
-
-/// Whether `usb` has a boot keyboard that a HID driver is for.
-pub(crate) fn has_boot_keyboard(usb: &UsbDev) -> bool {
-    let id = Id {
-        bus: narf_input::evdev::bus::USB,
-        vendor: usb.vendor(),
-        product: usb.product_id(),
-    };
-    let name = hid_name(usb);
-    let details = quirks::Details {
-        version: usb.bcd_device(),
-        protocol: Some(super::HID_PROTOCOL_KBD),
-        name: &name,
-    };
-    let keyboard = usb
-        .configs
-        .first()
-        .is_some_and(|cfg| super::find_boot_keyboard(cfg).is_ok());
-    keyboard && !quirks::ignored(id, &details)
 }
 
 /// Drain every interface bound here on `xhci` into its device's
@@ -971,7 +1048,9 @@ pub async fn unbind_interface(controller: u8, slot: u8, iface: u8) -> bool {
         return false;
     }
     if let Some(usb) = crate::usbdev::find(controller, slot) {
-        usb.release(iface, &Owner::Driver("usbhid"));
+        gone.iter().for_each(|b| {
+            usb.release(iface, &b.owner());
+        });
     }
     true
 }
@@ -985,7 +1064,7 @@ pub(crate) fn drop_bindings(dev: &UsbDev) -> Vec<u8> {
     let mut ifaces = Vec::new();
     for b in gone {
         b.unregister();
-        dev.release(b.iface, &Owner::Driver("usbhid"));
+        dev.release(b.iface, &b.owner());
         ifaces.push(b.iface);
     }
     ifaces
@@ -1025,7 +1104,7 @@ pub(crate) async fn reset_resume(dev: &UsbDev, cfg: &[u8]) -> Vec<u8> {
         if !dcis.is_empty() {
             let _ = b.usb.drop_endpoints(&dcis).await;
         }
-        dev.release(b.iface, &Owner::Driver("usbhid"));
+        dev.release(b.iface, &b.owner());
     }
     failed
 }
@@ -1051,7 +1130,9 @@ pub(super) async fn restart_published(dev: &UsbDev, cfg: &[u8], iface: u8) -> Op
             return None;
         }
     }
-    let _ = parent.set_protocol(&hi, super::HID_REPORT_PROTOCOL).await;
+    parent
+        .set_protocol(hi.number, super::HID_REPORT_PROTOCOL)
+        .await;
     parent.set_idle(&hi).await;
     let mut eps = alloc::vec![hi.in_ep];
     eps.extend(hi.out_ep);
@@ -1074,7 +1155,7 @@ pub fn pump_device(dev: &Arc<HidDevice>) -> usize {
     let target = RAW
         .lock()
         .iter()
-        .find(|b| Arc::ptr_eq(&b.dev, dev))
+        .find(|b| matches!(&b.user, User::Hid(d) if Arc::ptr_eq(d, dev)))
         .cloned();
     let Some(target) = target else {
         return 0;
@@ -1180,7 +1261,7 @@ pub async fn register_binder_interface(xhci: &Xhci, slot: u8, iface: u8) -> Opti
     // The binder has just set this configuration; record it before the
     // claim so recording it again later keeps the claim.
     usb.set_config_value(config_value);
-    let _ = usb.claim(iface, Owner::Driver("usbhid"));
+    let _ = usb.claim(iface, Owner::Driver(USBHID));
     let parent = Parent::of(&usb)?;
     let rdesc = parent.report_descriptor(&hi).await.ok()?;
     let transport = UsbHidTransport::new(

@@ -11,7 +11,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::hid::raw::{
     hid_interface_offsets, hid_name, hid_phys, interface, leds_off, max_input_report,
-    parse_interface, slot_name, with_id_byte, BOOT_KEYBOARD,
+    parse_interface, slot_name, with_id_byte,
 };
 use crate::usbdev::{self, UsbDevSpec};
 use crate::xhci::{EndpointKind, PortSpeed};
@@ -135,13 +135,6 @@ fn smoke_raw_boot_keyboard_starts_with_its_leds_off() -> TestResult {
         .and_then(|d| leds_off(&d));
     if none.is_some() {
         return TestResult::Fail("an output report without LEDs is not sent");
-    }
-    // The boot protocol's reports: 8 bytes in, one byte of LEDs out.
-    let boot = narf_hid::parse(BOOT_KEYBOARD).ok();
-    if boot.and_then(|d| leds_off(&d)).as_deref() != Some(&[0, 0][..])
-        || max_input_report(BOOT_KEYBOARD) != 8
-    {
-        return TestResult::Fail("a boot keyboard's report has no id");
     }
     TestResult::Pass
 }
