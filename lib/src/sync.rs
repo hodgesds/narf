@@ -1731,8 +1731,10 @@ impl Once {
     /// Run `init` exactly once, the first time any caller reaches this call.
     /// Other callers spin until initialisation finishes, so `init` must not
     /// sleep, and the timer does not take its caller off the CPU: a waiter
-    /// that cannot be preempted would spin where `init` has to go on. (Linux
-    /// `DO_ONCE` runs its function under a spinlock with interrupts off.)
+    /// that cannot be preempted would spin where `init` has to go on. Not for
+    /// an interrupt handler, which may have interrupted the claimer: like
+    /// Linux's `DO_ONCE_SLEEPABLE`, this leaves interrupts on for an `init`
+    /// that takes long. [`Self::call_once_irqsafe`] keeps them off.
     pub fn call_once<F: FnOnce()>(&self, init: F) {
         if self.is_completed() {
             return;
@@ -1761,6 +1763,16 @@ impl Once {
                     spin_loop();
                 }
             }
+        }
+    }
+
+    /// [`Self::call_once`] with interrupts off from the claim to the end of
+    /// `init`, as Linux's `DO_ONCE` (`__do_once_start`): a handler that takes
+    /// the CPU never finds the claimer that it interrupted, so handlers may
+    /// call this too. `init` must be short.
+    pub fn call_once_irqsafe<F: FnOnce()>(&self, init: F) {
+        if !self.is_completed() {
+            without_interrupts(|| self.call_once(init));
         }
     }
 
@@ -1806,9 +1818,13 @@ impl<T> OnceLock<T> {
     }
 
     /// Set the value; returns `Err(value)` if already initialised.
+    ///
+    /// The value is stored with interrupts off
+    /// ([`Once::call_once_irqsafe`]), so an interrupt handler may use the
+    /// cell too.
     pub fn set(&self, value: T) -> Result<(), T> {
         let mut value = Some(value);
-        self.once.call_once(|| {
+        self.once.call_once_irqsafe(|| {
             // SAFETY: we're inside the `call_once` winning branch, so this
             // is the sole writer; no reader can observe the cell until
             // `call_once` stores ONCE_DONE.

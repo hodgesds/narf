@@ -91,7 +91,10 @@ impl<T> IrqSafeSpinLock<T> {
 /// taken before the lock is won or the ticket drawn, and a failed
 /// `try_lock` gives it back: no holder is ever off the CPU while
 /// others spin. `Once::call_once` pins its claimer the same way for
-/// as long as `init` runs, so `init` must not sleep.
+/// as long as `init` runs, so `init` must not sleep, and an interrupt
+/// handler must not be the one that waits for it.
+/// `Once::call_once_irqsafe` runs a short `init` with interrupts off,
+/// for handlers too (Linux `DO_ONCE`); `OnceLock` stores its value so.
 pub fn plain_spinlocks_held() -> Option<u32>;
 pub fn set_plain_lock_preempt_hook(hook: fn(bool));
 pub struct TicketSpinLock<T>(…);

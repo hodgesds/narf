@@ -169,3 +169,25 @@ kernel_test_in!(
     "interrupts/routing",
     smoke_irq_handler_allocates_in_its_declared_domain
 );
+
+/// An interrupt that arrives while a cell is filled waits until the value is
+/// there, so a handler that uses the cell finds it.
+fn smoke_once_for_handlers_runs_masked() -> TestResult {
+    let was = narf_arch::interrupts_enabled();
+    // SAFETY: the vectors are installed long before the kernel tests run, and
+    // the state found above comes back below.
+    unsafe { narf_arch::enable_interrupts() };
+    let once = narf_lib::sync::Once::new();
+    let mut inside = true;
+    once.call_once_irqsafe(|| inside = narf_arch::interrupts_enabled());
+    let after = narf_arch::interrupts_enabled();
+    if !was {
+        // SAFETY: the test was entered with interrupts off.
+        unsafe { narf_arch::disable_interrupts() };
+    }
+    if inside || !after {
+        return TestResult::Fail("the once runs with interrupts on, or leaves them off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("interrupts/routing", smoke_once_for_handlers_runs_masked);
