@@ -1659,6 +1659,10 @@ unsafe extern "C" {
 extern "C" fn irq_dispatch_body(frame: *mut TrapFrame) {
     // SAFETY: `frame` is the live trap frame on the entry stack (shim contract).
     let frame = unsafe { &mut *frame };
+    // The handlers allocate as the kernel or as the domain that each declared,
+    // not as whatever they interrupted. Back in force before the reschedule
+    // tail in `dispatch_trap`, which switches away with the task's own.
+    let _routing = narf_arch::NeutralRouting::enter();
     // An interrupt on an idle CPU rejoins the RCU census before any handler
     // runs and leaves it again on return (Linux `rcu_irq_enter`/`_exit`).
     let _rcu = narf_rcu::IrqEntry::enter();
@@ -1967,6 +1971,7 @@ fn debug_kernel(frame: &mut TrapFrame) {
 
     // `local_db_save`: DR7 back when it drops.
     let _db = debugreg::NmiGuard::enter();
+    let _routing = narf_arch::NeutralRouting::enter();
     #[cfg(feature = "kernel-test")]
     super::debug_trap_tests::observe(frame);
     // SAFETY: CPL0, in the #DB handler of a kernel-mode trap.
@@ -2054,6 +2059,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // handler reads (a perf sample's user stack) would raise a #DB whose
         // IRET unmasks NMIs on this NMI's stack. Put back when it drops.
         let _db = narf_arch::x86_64::debugreg::NmiGuard::enter();
+        // As for an interrupt. The NMI may have come between the two halves of
+        // a change to this CPU's routing: it is put back exactly as found.
+        let _routing = narf_arch::NeutralRouting::enter();
         #[cfg(feature = "instruction-quantum")]
         let _nmi_account =
             narf_scheduler::interrupt_account_enter(narf_scheduler::InterruptKind::Nmi);
@@ -2160,8 +2168,13 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 narf_scheduler::rcu_user_tick();
             }
             // The interrupted task's events are still on their counters here;
-            // the preemption below may switch them out.
-            narf_userspace::perf_event::on_timer_tick();
+            // the preemption below may switch them out. It switches with the
+            // task's own allocation routing, which the kernel's work before and
+            // after it does not use.
+            {
+                let _routing = narf_arch::NeutralRouting::enter();
+                narf_userspace::perf_event::on_timer_tick();
+            }
             // Preemption hook for stackful kernel tasks. Runs AFTER
             // EOI so that yielding to the executor doesn't leave
             // the LAPIC's in-service bit set; subsequent timer
@@ -2187,6 +2200,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 #[cfg(feature = "stall-watchdog")]
                 stall_wd::stage(4);
             }
+            let _routing = narf_arch::NeutralRouting::enter();
             // RT CPU limits also count ticks in a user syscall. Signal
             // delivery remains at the safe return-to-user boundary.
             narf_userspace::handlers::realtime_watchdog_tick();
@@ -2266,6 +2280,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // probe / signal paths below (`super::mce`). After the IRQ path, so an
     // interrupt pays nothing for it.
     if frame.vector == 18 {
+        let _routing = narf_arch::NeutralRouting::enter();
         super::mce::machine_check(frame);
         return;
     }
@@ -2387,6 +2402,12 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 }
             }
         }
+        // The kernel took this fault, on a user page that a copy touched. What
+        // the address space needs to serve it (page tables, regions, a file's
+        // pages) is not the memory of the domain that copied. The service can
+        // sleep: the routing goes with the task. Not for a fault from user mode,
+        // where no scope is open and some paths below do not return.
+        let _routing = (!from_user).then(narf_arch::NeutralRouting::enter);
         // `trace_page_fault_entries`. Not on a stack that has run out.
         if from_user {
             narf_lib::tracepoint::page_fault_user(cr2, frame.rip, ec);
