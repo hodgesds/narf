@@ -2206,7 +2206,7 @@ async fn reclaim_vram_locked(
                 // have ended. TTM hands it on at once, behind the move's
                 // fence (`man->move`); here the allocation waits for them.
                 let jobs = crate::amdgpu_vm::jobs_reaching(card, &object);
-                crate::amdgpu_cs::settle_jobs(card, jobs, deadline).await;
+                crate::amdgpu_cs::settle_jobs(gate, jobs, deadline).await;
                 object.prune_retired();
                 settle_wipes(card, deadline).await;
             }

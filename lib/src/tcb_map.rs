@@ -1016,8 +1016,8 @@ mod tests {
             let mut rest = model.split_off(&at);
             if !sound(&tree)
                 || !sound(&tail)
-                || !tree.iter().map(|(k, _)| k).eq(model.keys())
-                || !tail.iter().map(|(k, _)| k).eq(rest.keys())
+                || !tree.keys().eq(model.keys())
+                || !tail.keys().eq(rest.keys())
             {
                 return TestResult::Fail("split_off cut at another key");
             }

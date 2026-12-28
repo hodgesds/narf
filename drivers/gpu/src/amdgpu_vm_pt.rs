@@ -253,7 +253,7 @@ impl Node {
     /// Let no entry and no fragment reach across the start of page `page`, so
     /// that what lies on one side of it can change alone. Every translation
     /// stays as it is.
-    fn cut(
+    pub(super) fn cut(
         &mut self,
         geometry: &Geometry,
         page: u64,
@@ -317,6 +317,35 @@ impl Node {
             _ => geometry.level_shift(level),
         };
         Ok(((page >> span) + 1) << span)
+    }
+
+    /// Take over the entries and the tables of `new`, the table of the same
+    /// addresses in a tree that was built apart ([`VmInner::build_tables`]).
+    /// Nothing here translates what they map. An empty table that one of its
+    /// entries takes the place of goes to `freed`.
+    fn graft(&mut self, geometry: &Geometry, mut new: Node, freed: &mut Vec<Node>) {
+        for index in 0..new.table.entries {
+            let entry = new.read(index);
+            if let Some(child) = new.children.remove(&index) {
+                if let Some(mine) = self.children.get_mut(&index) {
+                    mine.graft(geometry, child, freed);
+                    continue;
+                }
+                if geometry.format.translates(self.read(index)) {
+                    self.leaves -= 1;
+                }
+                // Leads to `child`, whose entries are complete.
+                self.set(index, entry);
+                self.children.insert(index, child);
+            } else if geometry.format.translates(entry) {
+                let table = self.children.remove(&index);
+                if table.is_some() || !geometry.format.translates(self.read(index)) {
+                    self.leaves += 1;
+                }
+                self.set(index, entry);
+                freed.extend(table);
+            }
+        }
     }
 
     /// Take the table at entry `index` out of the tree.
@@ -398,6 +427,55 @@ impl VmInner {
             .format
             .pte_flags(base_flags(system), mapping.vm_flags, bo_flags);
         self.write_fragments(&mut fragments(mapping, address), flags, true)
+    }
+
+    /// The entries for `mapping` in a tree of their own, for [`Self::graft`]
+    /// to add to this space's. This is the part of a mapping that can fail, and
+    /// it changes nothing.
+    pub(super) fn build_tables(
+        &self,
+        mapping: &Mapping,
+        address: &dyn Fn(u64) -> Option<(u64, u64)>,
+        system: bool,
+        bo_flags: u64,
+    ) -> Result<Node, FsError> {
+        let flags = self
+            .geometry
+            .format
+            .pte_flags(base_flags(system), mapping.vm_flags, bo_flags);
+        let heap = self.heap_for(self.root.lock().as_ref())?;
+        let mut pieces = fragments(mapping, address);
+        let mut tree = None;
+        // A tree of one mapping has no table that another takes the place of.
+        let mut freed = Vec::new();
+        while Self::write_step(
+            &self.geometry,
+            &mut tree,
+            heap.as_ref(),
+            &mut pieces,
+            flags,
+            &mut freed,
+        )? {}
+        if let Some(heap) = &heap {
+            commit(heap);
+        }
+        tree.ok_or(FsError::InvalidData)
+    }
+
+    /// Add `tree`, from [`Self::build_tables`], to this space's tables.
+    pub(super) fn graft(&self, tree: Node) {
+        let mut freed = Vec::new();
+        {
+            let mut root = self.root.lock();
+            match root.as_mut() {
+                Some(root) => root.graft(&self.geometry, tree, &mut freed),
+                None => *root = Some(tree),
+            }
+            if let Some(heap) = self.committed_heap() {
+                commit(&heap);
+            }
+        }
+        self.retire_tables(freed);
     }
 
     /// Rewrite an existing mapping after a coordinated move
@@ -509,20 +587,25 @@ impl VmInner {
     }
 
     /// Make both ends of `[va, va + size)` ends of an entry, before the range
-    /// is cleared or replaced. The only step of such an edit that needs memory:
-    /// ENOMEM leaves every translation as it was.
+    /// is cleared or replaced: in the tables, and in those that an edit before
+    /// this one still has to add. The only step of such an edit that needs
+    /// memory: ENOMEM leaves every translation as it was. Jobs may run
+    /// meanwhile.
     pub(super) fn cut_range(&self, va: u64, size: u64) -> Result<(), FsError> {
         for at in [va, va + size] {
             let mut root = self.root.lock();
             let heap = self.committed_heap();
             let Some(node) = root.as_mut() else {
-                return Ok(());
+                break;
             };
             let cut = node.cut(&self.geometry, at >> GPU_PAGE_SHIFT, heap.as_ref());
             if let Some(heap) = &heap {
                 commit(heap);
             }
             cut?;
+        }
+        for at in [va, va + size] {
+            self.cut_queued(at >> GPU_PAGE_SHIFT)?;
         }
         Ok(())
     }
@@ -534,9 +617,16 @@ impl VmInner {
     /// too, count in the TLB sequence, as Linux flushes for every mapping
     /// `amdgpu_vm_clear_freed` clears.
     pub(super) fn dematerialise(&self, va: u64, size: u64) {
+        // The tables a running job may still walk outlive it.
+        self.release(self.take_entries(va, size));
+    }
+
+    /// [`Self::dematerialise`] that gives the caller the tables which no longer
+    /// hold anything.
+    pub(super) fn take_entries(&self, va: u64, size: u64) -> Vec<Node> {
         let pages = size / GPU_PAGE_SIZE;
         if pages == 0 {
-            return;
+            return Vec::new();
         }
         let mut page = va / GPU_PAGE_SIZE;
         let last = page + (pages - 1);
@@ -565,8 +655,7 @@ impl VmInner {
             self.tlb_seq
                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         }
-        // The tables a running job may still walk outlive it.
-        self.release(cleared.tables);
+        cleared.tables
     }
 
     /// Hold tables that left the tree until no job can walk them, and have the
