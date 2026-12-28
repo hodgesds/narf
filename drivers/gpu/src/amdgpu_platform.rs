@@ -2075,6 +2075,8 @@ async fn prepare_graphics_idle() {
 struct LeftOn {
     /// Phoenix's IH, MMHUB and doorbells are stopped for s0ix.
     engines: bool,
+    /// The panel is off. The resume sets the display up again.
+    panel_off: bool,
     jobs: Option<crate::amdgpu_gfx11_submit::Held>,
     _display: Option<crate::amdgpu_phoenix_kms::Suspended>,
     _scans: Option<crate::amdgpu_usbc::ScansHeld>,
@@ -2091,23 +2093,144 @@ pub(crate) fn left_on() -> Option<bool> {
             .is_none_or(crate::amdgpu_gfx11_submit::Held::intact)
     })
 }
+/// Linux's `dm_suspend` with every stream off: the external one first, then the
+/// panel, then DCN itself. An error leaves the display on, or partly off.
+async fn display_off(display: &mut Display) -> Result<(), crate::amdgpu_phoenix_panel::Why> {
+    use crate::amdgpu_phoenix_panel::{Panel, Why};
+    let Display {
+        loader,
+        pool,
+        stream,
+        panel,
+        ..
+    } = display;
+    let external = stream.as_mut().filter(|s| s.pipeline.streaming());
+    let pipe = external.as_ref().map(|s| s.pipeline.pipe());
+    // SAFETY: the caller holds the display and suspended its commits.
+    unsafe { Panel::read(panel, loader, pool, pipe) }.await?;
+    let panel = panel.as_deref_mut().ok_or(Why::NoMode)?;
+    if let Some(stream) = external {
+        stream.asleep = true;
+        stream.pipeline.disable(loader).await?;
+    }
+    // SAFETY: as above, and the only other stream is off.
+    unsafe { panel.turn_off(loader) }.await
+}
+/// `dm_resume`: DCN and the panel come back, then the external stream if its
+/// sink is still there. A changed sink is left to the discovery that the
+/// suspend held back. False if the panel stays dark. With `show` off the
+/// panel's pipe stays blank, for a sleep that goes on.
+async fn display_on(display: &mut Display, show: bool) -> bool {
+    use core::fmt::Write as _;
+    let Display {
+        loader,
+        stream,
+        panel,
+        hdmi_detector,
+        attempted,
+        ..
+    } = display;
+    let lit = match panel.as_deref_mut() {
+        // SAFETY: the caller holds the display, its commits are suspended, and
+        // the memory hub runs.
+        Some(panel) => unsafe { panel.light(loader, show) }.await.is_ok(),
+        None => true,
+    };
+    if let Some(detector) = hdmi_detector {
+        detector.lock().await.reset_detection();
+    }
+    if let Some(running) = stream.as_mut().filter(|s| s.asleep) {
+        running.asleep = false;
+        let result = set_up_again(running, loader).await;
+        if !matches!(result, Ok(true)) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: phoenix external stream not set up again: {result:?}"
+            );
+            // HDMI discovery compares the sinks itself.
+            if running.hdmi.is_none() {
+                *stream = None;
+                *attempted = false;
+            }
+        }
+    }
+    lit
+}
+/// The external stream as it was. False if its DisplayPort sink is gone or
+/// another one took its place.
+async fn set_up_again(
+    running: &mut Stream,
+    loader: &mut Loader,
+) -> Result<bool, crate::amdgpu_dcn_display::Error> {
+    if running.hdmi.is_none() {
+        let sinks = loader.discover_sinks().await.unwrap_or_default();
+        if !sinks.iter().any(|sink| sink.edid == running.edid) {
+            return Ok(false);
+        }
+    }
+    // The clocks count as unknown again. The scanout is system memory, which
+    // kept its contents.
+    running.pipeline.start().await?;
+    running
+        .pipeline
+        .enable(
+            loader,
+            &running.scanout,
+            &running.timing,
+            &running.platform,
+            running.depth,
+            running.caps,
+        )
+        .await?;
+    Ok(true)
+}
+const RELIGHT_TRIES: u32 = 10; // linux: n/a (NARF policy)
+const RELIGHT_MS: u64 = 2_000; // linux: n/a (NARF policy)
+/// A panel that did not light at the resume gets more chances: it may need
+/// longer than Linux's waits. Ends with the first success, or when the next
+/// suspend takes the panel over.
+async fn relight() {
+    for _ in 0..RELIGHT_TRIES {
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(RELIGHT_MS).as_instant()).await;
+        let mut guard = DISPLAY.lock().await;
+        let Some(display) = guard.as_mut() else {
+            return;
+        };
+        if !display.panel_dark() {
+            return;
+        }
+        let Ok(paused) = crate::amdgpu_phoenix_kms::suspend().await else {
+            continue;
+        };
+        let lit = alloc::boxed::Box::pin(display_on(display, true)).await;
+        // Before the display's lock, which the next suspend takes first.
+        drop(paused);
+        if lit {
+            return;
+        }
+    }
+}
 /// How long a suspend waits for a sink discovery that has begun.
 const SCAN_END_MS: u64 = 5_000; // linux: n/a (NARF policy)
 /// Phoenix's suspend-to-idle. The GPU stays powered, but nothing runs on it
 /// and nothing reaches it until the resume:
 /// - sink discovery is held back (`amdgpu_dm_hpd_rx_irq_work_suspend`);
 /// - the rings are empty and new jobs stay queued;
-/// - the last flip has landed and the pipe is dark, with its mode and link as
-///   they were;
+/// - the last flip has landed and the pipe is dark;
 /// - a delayed GFXOFF allow is delivered now (`amdgpu_device_prepare`), so GFX
 ///   powers itself down before the park.
 ///
-/// On Linux's s0ix path (`amdgpu_acpi_is_s0ix_active`) IH, MMHUB and the
-/// doorbells stop as well, and start again in place.
+/// On Linux's s0ix path (`amdgpu_acpi_is_s0ix_active`) the panel and the
+/// external stream go off with DCN and its clocks (`dm_suspend`), so the SoC
+/// can enter S0i3. IH, MMHUB and the doorbells stop as well. All of it starts
+/// again in place.
 ///
-/// LINUX-GAP: Linux also turns the panel off and stops DCN there. The SoC
-/// enters S0i3 only after that. With the display engine on it stays in S0, so
-/// this suspend saves less power.
+/// A panel that this driver could not light again with certainty keeps its
+/// power ([`crate::amdgpu_phoenix_panel::Why`]). The SoC then stays in S0 and
+/// the suspend saves less.
+///
+/// The PCI function is left alone. amdgpu puts it in no D state here either
+/// (`amdgpu_pmops_suspend` for s0ix): the platform powers the GPU down.
 async fn prepare_phoenix_idle() -> Result<(), narf_power::device_pm::DevicePmError> {
     use core::fmt::Write as _;
     use narf_power::device_pm::DevicePmError;
@@ -2128,31 +2251,56 @@ async fn prepare_phoenix_idle() -> Result<(), narf_power::device_pm::DevicePmErr
     let jobs = crate::amdgpu_gfx11_submit::hold_for_suspend(RING_DRAIN_MS)
         .await
         .map_err(|_| refused("the rings are still busy"))?;
-    let picture = crate::amdgpu_phoenix_kms::suspend()
-        .await
-        .map_err(|_| refused("the display does not turn dark"))?;
     let why = s0ix_now();
     let mut left = LeftOn {
         engines: false,
+        panel_off: false,
         jobs,
-        _display: picture,
+        _display: None,
         _scans: Some(scans),
     };
     let mut stopped = Ok(());
-    if let Some(boot) = graphics_owner().await.get_phoenix() {
-        if let Err(error) = boot.flush_gfx_off().await {
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: phoenix GFXOFF flush {error:?}"
-            );
+    let mut display_is_off = false;
+    // The display's lock comes before the end of the commits, so that no
+    // `relight` runs beside this.
+    let mut guard = DISPLAY.lock().await;
+    left._display = crate::amdgpu_phoenix_kms::suspend()
+        .await
+        .map_err(|_| refused("the display does not turn dark"))?;
+    if let Some(display) = guard.as_mut() {
+        if let Some(boot) = display.graphics_phoenix.as_deref_mut() {
+            if let Err(error) = boot.flush_gfx_off().await {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: phoenix GFXOFF flush {error:?}"
+                );
+            }
         }
-        if why == S0ix::Active && boot.queues_verified() {
-            left.engines = true;
-            // SAFETY: the rings are empty and held, the pipe is dark, and
-            // `wake_phoenix` runs before `left` lets anything go on.
-            stopped = unsafe { boot.suspend_s0ix() }.await;
+        let ready = display
+            .graphics_phoenix
+            .as_ref()
+            .is_some_and(|boot| boot.queues_verified());
+        if why == S0ix::Active && ready {
+            match alloc::boxed::Box::pin(display_off(display)).await {
+                Ok(()) => (left.panel_off, display_is_off) = (true, true),
+                Err(why) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: phoenix panel stays powered: {why:?}"
+                    );
+                    // The resume tries again if this does not light it.
+                    left.panel_off = !alloc::boxed::Box::pin(display_on(display, false)).await;
+                }
+            }
+            if let Some(boot) = display.graphics_phoenix.as_deref_mut() {
+                left.engines = true;
+                // SAFETY: the rings are empty and held, the pipe is dark, and
+                // `wake_phoenix` runs before `left` lets anything go on.
+                stopped = unsafe { boot.suspend_s0ix() }.await;
+            }
         }
     }
+    drop(guard);
     if let Err(error) = stopped {
         let refusal = refused("the engines do not stop");
         let _ = writeln!(narf_console::Writer, "amdgpu: phoenix s0ix: {error:?}");
@@ -2161,31 +2309,42 @@ async fn prepare_phoenix_idle() -> Result<(), narf_power::device_pm::DevicePmErr
     }
     let _ = writeln!(
         narf_console::Writer,
-        "amdgpu: phoenix s2idle ({why:?}): engines {}, display powered",
-        if left.engines { "stopped" } else { "left on" }
+        "amdgpu: phoenix s2idle ({why:?}): engines {}, display {}",
+        if left.engines { "stopped" } else { "left on" },
+        if display_is_off { "off" } else { "powered" }
     );
     *LEFT_ON.lock() = Some(left);
     Ok(())
 }
 /// The resume of [`prepare_phoenix_idle`], and its undoing when it fails half
-/// way. The engines come back in place. If they do not, the GPU is reset, as
-/// after a hang, once nothing else is held back.
+/// way. The engines come back in place, then the display. If the engines do
+/// not, the GPU is reset, as after a hang, once nothing else is held back and
+/// the panel is lit: the new owner takes over the running pipe.
 async fn wake_phoenix(mut left: LeftOn) {
     use core::fmt::Write as _;
     let mut engines = Ok(());
-    if left.engines {
-        if let Some(boot) = graphics_owner().await.get_phoenix() {
-            // SAFETY: `prepare_phoenix_idle` ran `suspend_s0ix`, and `left`
-            // held everything back since.
-            engines = unsafe { boot.resume_s0ix() }.await;
+    let mut lit = true;
+    if let Some(display) = DISPLAY.lock().await.as_mut() {
+        if left.engines {
+            if let Some(boot) = display.graphics_phoenix.as_deref_mut() {
+                // SAFETY: `prepare_phoenix_idle` ran `suspend_s0ix`, and `left`
+                // held everything back since.
+                engines = unsafe { boot.resume_s0ix() }.await;
+            }
         }
-        if let Some(jobs) = &left.jobs {
-            jobs.reset_vmids();
+        if left.panel_off {
+            lit = alloc::boxed::Box::pin(display_on(display, true)).await;
         }
+    }
+    if let Some(jobs) = left.jobs.as_ref().filter(|_| left.engines) {
+        jobs.reset_vmids();
     }
     let jobs = left.jobs.take();
     // Without a lock: this starts the work held back.
     drop(left);
+    if !lit {
+        narf_scheduler::spawn(relight());
+    }
     let Err(error) = engines else {
         drop(jobs);
         return;
@@ -2643,8 +2802,8 @@ fn serve_clients(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
     );
 }
 /// Publish the native Phoenix submitter after fresh preamble/frame proofs.
-/// Suspend-to-idle leaves it powered ([`prepare_phoenix_idle`]); S3 and s0ix
-/// remain unavailable. GFX is gated afterwards, clients or not
+/// Suspend-to-idle keeps its contexts and queues ([`prepare_phoenix_idle`]). S3
+/// remains unavailable. GFX is gated afterwards, clients or not
 /// ([`gate_graphics_phoenix`]).
 async fn serve_clients_phoenix(
     graphics: &mut crate::amdgpu_phoenix_boot::PhoenixColdBoot,
@@ -2898,7 +3057,7 @@ fn free_hdmi_pipe(gpu: &AmdGpu, cap: &Cap<BusDeviceCap, Write>) -> Option<u8> {
 /// that has already failed once is unlikely to do better.
 async fn arm(display: &mut Display, sinks: &[crate::amdgpu_usbc::Sink]) {
     use core::fmt::Write as _;
-    if display.attempted || display.stream.is_some() {
+    if display.attempted || display.stream.is_some() || display.panel_dark() {
         return;
     }
     let Some(cap) = crate::amdgpu::pci_authority() else {
@@ -2990,6 +3149,8 @@ async fn arm(display: &mut Display, sinks: &[crate::amdgpu_usbc::Sink]) {
                     depth: Depth::Bpc8,
                     caps: sink.dpcd,
                     hdmi: None,
+                    edid: sink.edid.clone(),
+                    asleep: false,
                 });
             }
             Err(error) => {
@@ -3053,7 +3214,7 @@ async fn arm_hdmi(display: &mut Display) {
             }
         }
     }
-    if display.attempted {
+    if display.attempted || display.panel_dark() {
         return;
     }
     let Some(cap) = crate::amdgpu::pci_authority() else {
@@ -3205,7 +3366,10 @@ async fn arm_hdmi(display: &mut Display) {
             };
             // Validate with this generation's DML clocks/watermarks before writing
             // any pipe registers; try the next advertised timing if it fails.
-            if pipeline.plan(&timing, &scanout, &platform).is_err() {
+            if pipeline
+                .plan(&timing, &scanout.surface(), &platform)
+                .is_err()
+            {
                 continue;
             }
             if pipeline.select_hdmi(mode).is_err() {
@@ -3247,6 +3411,8 @@ async fn arm_hdmi(display: &mut Display) {
                 depth: Depth::Bpc8,
                 caps: [0; 16],
                 hdmi: Some((index, sink.edid.clone())),
+                edid: sink.edid.clone(),
+                asleep: false,
             });
             return;
         }
@@ -3273,12 +3439,19 @@ struct Stream {
     depth: Depth,
     caps: [u8; 16],
     hdmi: Option<(usize, Vec<u8>)>,
+    /// The sink's EDID, which tells whether it is the same after a sleep.
+    edid: Vec<u8>,
+    /// Phoenix's s0ix suspend turned it off ([`display_off`]).
+    asleep: bool,
 }
 struct Display {
     loader: Loader,
     // Every future scanout allocation must share this pool.
     pool: Arc<Pool>,
     stream: Option<Stream>,
+    /// Phoenix's inherited panel, from its first s0ix suspend on. Its clock
+    /// manager's buffer is known to firmware.
+    panel: Option<alloc::boxed::Box<crate::amdgpu_phoenix_panel::Panel>>,
     attempted: bool,
     hdmi_detector: Option<crate::amdgpu_apu_hdmi::Detection>,
     hdmi_attempt: Option<(usize, Vec<u8>)>,
@@ -3323,6 +3496,13 @@ struct Display {
         narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
         u64,
     )>,
+}
+impl Display {
+    /// Whether Phoenix's panel did not light after a sleep. Its pipe and its
+    /// encoder read as free then, but no other output may take them.
+    fn panel_dark(&self) -> bool {
+        self.panel.as_ref().is_some_and(|panel| panel.dark())
+    }
 }
 static DISPLAY: narf_lib::mutex::SharedMutex<Option<Display>> =
     narf_lib::mutex::SharedMutex::new(None);
@@ -3502,6 +3682,7 @@ pub(crate) fn start() -> bool {
         loader,
         pool,
         stream: None,
+        panel: None,
         attempted: false,
         hdmi_detector,
         hdmi_attempt: None,

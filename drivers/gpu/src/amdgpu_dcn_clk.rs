@@ -47,7 +47,14 @@ const MSG_SET_DRAM_ADDR_HIGH: u32 = 0x0e; // linux: n/a (DCN 3.1.4 path)
 const MSG_SET_DRAM_ADDR_LOW: u32 = 0x0f; // linux: n/a (DCN 3.1.4 path)
 const MSG_TRANSFER_TABLE_SMU2DRAM: u32 = 0x10; // linux: n/a (DCN 3.1.4 path)
 const MSG_SET_IDLE_OPTIMIZATIONS: u32 = 0x12; // linux: n/a (DCN 3.1.4 path)
+const MSG_ALLOW_ZSTATES: u32 = 0x15; // linux: n/a (DCN 3.1.4 path)
 const MSG_SET_DTBCLK: u32 = 0x17; // linux: n/a (DCN 3.1.4 path)
+
+/// `DCN_ZSTATE_SUPPORT_ALLOW`: Z8, Z9 and Z10.
+const ZSTATES_ALL: u32 = 1 << 8 | 1 << 9 | 1 << 10; // linux: n/a (DCN 3.1.4 path)
+/// `display_idle_optimization_u` with no display lit: `df_request_disabled`,
+/// `phy_ref_clk_off` and `s0i2_rdy`.
+const IDLE_NO_DISPLAY: u32 = 7; // linux: n/a (DCN 3.1.4 path)
 
 // DCN 3.1.5. Linux addresses C2PMSG_37/38 through a hard-coded MP1 base of
 // 0x16000 (`MP0_BASE` segment 0 in dcn315_smu.c, `_BASE_IDX 0` in
@@ -573,6 +580,41 @@ impl<I: Io> Engine<I> {
         consumers.notify(self.clocks).await?;
         Ok(self.clocks)
     }
+    /// `dcn314_update_clocks` with `safe_to_lower` and no display left. PMFW may
+    /// then power DCN off, which S0i3 needs. The two permissions come first, the
+    /// lower clocks after them, as there.
+    async fn enter_low_power(&mut self) -> Result<(), Error> {
+        if self.mailbox != Mailbox::Dcn314 {
+            return Err(Error::Unsupported);
+        }
+        self.send(MSG_ALLOW_ZSTATES, ZSTATES_ALL).await?;
+        self.send(MSG_SET_IDLE_OPTIMIZATIONS, IDLE_NO_DISPLAY)
+            .await?;
+        for message in [MSG_SET_HARD_MIN_DCFCLK, MSG_SET_MIN_DEEP_SLEEP_DCFCLK] {
+            // As in `apply`: a BIOS without DCFCLK DPM rejects these.
+            match self.send(message, 0).await {
+                Ok(_) | Err(Error::Rejected(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.send(MSG_SET_DISPCLK, mhz_ceil(MIN_DISPCLK_KHZ))
+            .await?;
+        self.send(MSG_SET_DPPCLK, mhz_ceil(DPPCLK_FLOOR_KHZ))
+            .await?;
+        self.clocks = Clocks::default();
+        Ok(())
+    }
+    /// The start of `dcn314_update_clocks` for a display that comes back:
+    /// neither permission holds any more. The clocks count as unknown, so the
+    /// next [`Self::apply`] sets each of them.
+    async fn leave_low_power(&mut self) -> Result<(), Error> {
+        if self.mailbox != Mailbox::Dcn314 {
+            return Err(Error::Unsupported);
+        }
+        self.clocks = Clocks::default();
+        self.send(MSG_ALLOW_ZSTATES, 0).await?;
+        self.send(MSG_SET_IDLE_OPTIMIZATIONS, 0).await.map(drop)
+    }
 }
 fn parse(words: &[u32; (TABLE_SIZE / 4) as usize]) -> Result<Levels, Error> {
     let array = |start: usize| {
@@ -783,7 +825,18 @@ impl ClockManager {
         }
         let levels = self.0.read_levels().await?;
         self.0.levels = Some(levels);
+        // dcn31_init_clocks: after a sleep PMFW runs at clocks of its own, so
+        // none counts as set.
+        self.0.clocks = Clocks::default();
         Ok(levels)
+    }
+    /// Let PMFW power DCN off, with every pipe and link off. DCN 3.1.4 only.
+    pub(crate) async fn enter_low_power(&mut self) -> Result<(), Error> {
+        self.0.enter_low_power().await
+    }
+    /// Take that back before the first register access of a mode set.
+    pub(crate) async fn leave_low_power(&mut self) -> Result<(), Error> {
+        self.0.leave_low_power().await
     }
     pub fn levels(&self) -> Option<Levels> {
         self.0.levels

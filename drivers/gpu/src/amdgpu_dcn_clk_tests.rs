@@ -787,3 +787,65 @@ kernel_test_in!(
     "drivers/gpu/dcn-clk",
     dcn_clk_rembrandt_phoenix_wck_ratios_follow_each_pstate
 );
+
+/// `dcn314_update_clocks` around a sleep without a display. PMFW gets both
+/// permissions before the lower clocks. The way back takes them away before
+/// any clock is raised, and then every clock is sent again.
+fn dcn_clk_low_power_and_back_follow_linux() -> TestResult {
+    let (_pool, mut engine) = started();
+    // A BIOS without DCFCLK DPM refuses the minimum, which changes nothing.
+    engine.io.reject = Some((MSG_SET_HARD_MIN_DCFCLK, 0xff));
+    if run(engine.enter_low_power()).is_err()
+        || engine.io.messages()
+            != [
+                (0x15, 0x700),
+                (0x12, 7),
+                (0x07, 0),
+                (0x08, 0),
+                (0x04, 100),
+                (0x06, 100),
+            ]
+    {
+        return TestResult::Fail("the way into the low power state");
+    }
+    engine.io.reject = None;
+    engine.io.writes.clear();
+    let request = Clocks {
+        dispclk_khz: 300_000,
+        dppclk_khz: 300_000,
+        dcfclk_khz: 400_000,
+        deep_sleep_dcfclk_khz: 8_000,
+        dtbclk_enabled: false,
+    };
+    // The cache as it was before the sleep must not hide a clock.
+    engine.clocks = request;
+    if run(engine.leave_low_power()).is_err()
+        || run(engine.apply(request, false, &mut Unattached)).is_err()
+        || engine.io.messages()
+            != [
+                (0x15, 0),
+                (0x12, 0),
+                (0x07, 400),
+                (0x08, 8),
+                (0x04, 300),
+                (0x06, 300),
+            ]
+    {
+        return TestResult::Fail("the way back");
+    }
+    // PMFW that refuses leaves the display engine on.
+    engine.io.reject = Some((MSG_SET_IDLE_OPTIMIZATIONS, 0xff));
+    if run(engine.enter_low_power()) != Err(Error::Rejected(0xff)) {
+        return TestResult::Fail("a refusal counted as entered");
+    }
+    engine.mailbox = Mailbox::Dcn315;
+    engine.io.writes.clear();
+    if run(engine.enter_low_power()) != Err(Error::Unsupported) || !engine.io.writes.is_empty() {
+        return TestResult::Fail("DCN 3.1.5 got DCN 3.1.4's messages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-clk",
+    dcn_clk_low_power_and_back_follow_linux
+);

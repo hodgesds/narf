@@ -208,7 +208,7 @@ impl Scanout {
             self.format.bytes_per_pixel() as u8 * 8,
         )
     }
-    fn surface(&self) -> Surface {
+    pub(crate) fn surface(&self) -> Surface {
         Surface {
             address: self.gpu_address(),
             format: self.format,
@@ -335,6 +335,49 @@ enum Output {
         source: amdgpu_dio::Source,
     },
     Hdmi(alloc::boxed::Box<crate::amdgpu_apu_hdmi::Output>),
+    Edp(alloc::boxed::Box<Edp>),
+}
+/// The panel firmware lit, taken over as it runs.
+#[derive(Debug)]
+struct Edp {
+    stream: Stream,
+    source: amdgpu_dio::Source,
+    panel: crate::amdgpu_edp::Panel,
+    /// The phase and modulo of the pixel clock's DTO.
+    dto: (u32, u32),
+}
+impl Edp {
+    /// `enable_link_dp` for the panel: its power, then its link as it was. A
+    /// link that does not train is reported and used, as Linux does: the panel
+    /// may show the stream anyway.
+    async fn enable_link(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        self.panel.power_on(loader).await?;
+        match self.source.retrain(loader, self.panel.link()).await {
+            Err(
+                error @ (crate::amdgpu_dp_training::Error::ClockRecovery
+                | crate::amdgpu_dp_training::Error::Equalization),
+            ) => {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: panel link not trained: {error:?}"
+                );
+                Ok(())
+            }
+            result => result.map_err(Error::Link),
+        }
+    }
+}
+
+impl Output {
+    /// The DisplayPort stream encoder, on an output that has one.
+    fn stream(&mut self) -> Option<&mut Stream> {
+        match self {
+            Self::Dp { stream, .. } => Some(stream),
+            Self::Edp(edp) => Some(&mut edp.stream),
+            Self::Hdmi(_) => None,
+        }
+    }
 }
 
 /// What the platform must tell the pipeline about itself. None of it can be
@@ -410,6 +453,101 @@ impl Pipeline {
             pipeline.gb_addr_config = Some(gb_addr_config);
             Ok(pipeline)
         }
+    }
+    /// The pipeline of the panel firmware lit on `pipe`, as it runs. Nothing is
+    /// written. [`Self::disable_panel`] turns it off.
+    ///
+    /// # Safety
+    /// As [`Self::new`], for the pipe, frontend and backend of the inherited
+    /// panel, whose plane no other owner programs while a call here runs.
+    pub(crate) unsafe fn adopt_panel(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pool: &Pool,
+        pipe: u8,
+        route: Route,
+        panel: crate::amdgpu_edp::Panel,
+        dto: (u32, u32),
+    ) -> Result<Self, Error> {
+        // SAFETY: the caller exclusively owns this route and its blocks.
+        unsafe {
+            let output = Output::Edp(alloc::boxed::Box::new(Edp {
+                stream: Stream::new(gpu, authority, route.frontend)?,
+                source: amdgpu_dio::Source::adopt_panel(gpu, authority, route)
+                    .map_err(Error::Link)?,
+                panel,
+                dto,
+            }));
+            let mut pipeline = Self::with_output(gpu, authority, pool, pipe, route, output)?;
+            pipeline.streaming = true;
+            Ok(pipeline)
+        }
+    }
+    /// What is known of the panel now, before it is turned off again.
+    pub(crate) fn refresh_panel(
+        &mut self,
+        panel: crate::amdgpu_edp::Panel,
+        dto: (u32, u32),
+    ) -> Result<(), Error> {
+        match &mut self.output {
+            Output::Edp(edp) if self.streaming => {
+                edp.panel = panel;
+                edp.dto = dto;
+                Ok(())
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+    /// The panel's backlight, picture, link and power off, in that order, and
+    /// its pipe with them. Every step runs even if one before it failed.
+    pub(crate) async fn disable_panel(&mut self, loader: &mut Loader) -> Result<(), Error> {
+        if !matches!(self.output, Output::Edp(_)) {
+            return Err(Error::Invalid);
+        }
+        self.tear_down(loader).await
+    }
+    /// Light the panel again with `surface`, on the mode it had. With `show`
+    /// off its plane stays dark, as it was.
+    pub(crate) async fn enable_panel(
+        &mut self,
+        loader: &mut Loader,
+        surface: &Surface,
+        timing: &Timing,
+        platform: &Platform,
+        depth: Depth,
+        show: bool,
+    ) -> Result<(), Error> {
+        if self.streaming {
+            return Err(Error::Invalid);
+        }
+        let Output::Edp(edp) = &mut self.output else {
+            return Err(Error::Invalid);
+        };
+        edp.panel.restore_pwm(loader).await?;
+        let plan = self.plan(timing, surface, platform)?;
+        match self
+            .bring_up(
+                loader, surface, timing, &plan, platform, depth, [0; 16], show,
+            )
+            .await
+        {
+            Ok(()) => {
+                self.streaming = true;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.tear_down(loader).await;
+                Err(error)
+            }
+        }
+    }
+    /// Let PMFW power DCN off, with every pipe off.
+    pub(crate) async fn enter_low_power(&mut self) -> Result<(), Error> {
+        Ok(self.clocks.enter_low_power().await?)
+    }
+    /// Take that back. The clocks are set anew by the next mode set.
+    pub(crate) async fn leave_low_power(&mut self) -> Result<(), Error> {
+        Ok(self.clocks.leave_low_power().await?)
     }
     unsafe fn with_output(
         gpu: &AmdGpu,
@@ -503,6 +641,10 @@ impl Pipeline {
         // SAFETY: forwarded unchanged from this function's contract.
         unsafe { inventory::platform(gpu, authority, vbios, &levels) }.map_err(Error::Inventory)
     }
+    /// The pipe, and with it the timing generator, this pipeline drives.
+    pub(crate) fn pipe(&self) -> u8 {
+        self.pipe
+    }
     pub fn streaming(&self) -> bool {
         self.streaming
     }
@@ -518,7 +660,7 @@ impl Pipeline {
                 output.select(stream);
                 Ok(())
             }
-            Output::Dp { .. } => Err(Error::Unsupported),
+            Output::Dp { .. } | Output::Edp(_) => Err(Error::Unsupported),
         }
     }
     /// Latch the firmware's clock levels. Nothing can be validated until this
@@ -533,7 +675,7 @@ impl Pipeline {
     pub fn plan(
         &mut self,
         timing: &Timing,
-        scanout: &Scanout,
+        surface: &Surface,
         platform: &Platform,
     ) -> Result<Plan, Error> {
         let levels = self.clocks.levels().ok_or(Error::Invalid)?;
@@ -541,7 +683,7 @@ impl Pipeline {
         // mode math has to be done against that, not the IP default.
         let crb = self.hubbub.plan(
             self.pipe,
-            scanout.width,
+            surface.viewport_width,
             timing.pixel_clock_khz,
             levels.max_dispclk_khz(),
         )?;
@@ -549,12 +691,12 @@ impl Pipeline {
             dcn: self.dcn,
             timing: *timing,
             plane: Plane {
-                format: scanout.format,
-                surface_width: scanout.width,
-                surface_height: scanout.height,
-                viewport_width: scanout.width,
-                viewport_height: scanout.height,
-                pitch: scanout.pitch,
+                format: surface.format,
+                surface_width: surface.viewport_width,
+                surface_height: surface.viewport_height,
+                viewport_width: surface.viewport_width,
+                viewport_height: surface.viewport_height,
+                pitch: surface.pitch,
                 // The scaler is bypassed, so one tap each.
                 h_taps: 1,
                 v_taps: 1,
@@ -693,9 +835,12 @@ impl Pipeline {
         if self.streaming {
             return Err(Error::Invalid);
         }
-        let plan = self.plan(timing, scanout, platform)?;
+        let surface = scanout.surface();
+        let plan = self.plan(timing, &surface, platform)?;
         match self
-            .bring_up(loader, scanout, timing, &plan, platform, depth, sink_caps)
+            .bring_up(
+                loader, &surface, timing, &plan, platform, depth, sink_caps, true,
+            )
             .await
         {
             Ok(()) => {
@@ -715,12 +860,13 @@ impl Pipeline {
     async fn bring_up(
         &mut self,
         loader: &mut Loader,
-        scanout: &Scanout,
+        surface: &Surface,
         timing: &Timing,
         plan: &Plan,
         platform: &Platform,
         depth: Depth,
         sink_caps: [u8; 16],
+        show: bool,
     ) -> Result<(), Error> {
         // 1. Clocks, with the per-pipe dividers following the global change.
         self.dccg.prepare_dpp(self.pipe).await?;
@@ -766,10 +912,17 @@ impl Pipeline {
             }
             // dcn31_program_pix_clk: a DP stream's pixel clock is its OTG's DP
             // DTO, which nothing else sets for a pipe the boot firmware left idle.
-            let reference =
-                clk::dp_dto_reference_khz(self.clocks.dprefclk_khz(), platform.dpref_spread);
-            self.dccg
-                .set_dp_dto(self.pipe, timing.pixel_clock_khz, reference)?;
+            if let Output::Edp(edp) = &self.output {
+                let (phase, modulo) = edp.dto;
+                self.dccg.restore_dp_dto(self.pipe, phase, modulo)?;
+                self.hubp.blank().await?;
+                self.hubp.select_vtg(self.pipe)?;
+            } else {
+                let reference =
+                    clk::dp_dto_reference_khz(self.clocks.dprefclk_khz(), platform.dpref_spread);
+                self.dccg
+                    .set_dp_dto(self.pipe, timing.pixel_clock_khz, reference)?;
+            }
             if self.route.channel == crate::amdgpu_dmub::Channel::Dpia {
                 self.dccg.set_dp_stream_clock(
                     self.route.aux,
@@ -788,11 +941,17 @@ impl Pipeline {
 
         // 3. The plane, blanked. The pattern generator paints black until the
         // link is up, so nothing undefined is ever sent to the sink.
-        self.dpp
-            .program(scanout.format, scanout.width, scanout.height)?;
+        self.dpp.program(
+            surface.format,
+            surface.viewport_width,
+            surface.viewport_height,
+        )?;
         self.mpc.mux_plane(self.pipe, self.pipe)?;
-        self.opp
-            .program(Encoding::Rgb, scanout.width, scanout.height)?;
+        self.opp.program(
+            Encoding::Rgb,
+            surface.viewport_width,
+            surface.viewport_height,
+        )?;
         self.opp.set_blank(true)?;
 
         // 4. The pipe, still blanked, with the deadlines this surface needs, on
@@ -800,12 +959,19 @@ impl Pipeline {
         self.hubbub
             .program_det_size(self.pipe, plan.crb.det_kbytes)?;
         self.hubp.set_unbounded_requesting(plan.crb.unbounded)?;
-        self.hubp.program(&scanout.surface(), &plan.registers)?;
+        self.hubp.program(surface, &plan.registers)?;
         self.hubp.blank().await?;
 
         // 5. Start the timing generator. It now sends blanked frames, which is
         // what the sink needs to see before and during training.
         self.otg.enable()?;
+        // dce110_apply_single_controller_ctx_to_hw: the front end takes this
+        // generator's pixels, whatever it took before.
+        if self.dcn == crate::amdgpu_dml::Dcn::Dcn314 {
+            if let Some(stream) = self.output.stream() {
+                stream.connect_to_otg(self.pipe)?;
+            }
+        }
 
         // 6. On a tunnel, ask the host router for the bandwidth this mode needs
         // before the link comes up. A tunnel shares its router with USB data and
@@ -849,16 +1015,26 @@ impl Pipeline {
                 stream.program(timing, depth, settings.rate)?;
             }
             Output::Hdmi(output) => output.enable().await?,
+            Output::Edp(edp) => {
+                edp.enable_link(loader).await?;
+                edp.stream
+                    .program(timing, depth, edp.panel.link().settings.rate)?;
+            }
         }
 
         // 9. Release pixels: the pipe first, then the encoder, then the
         // formatter. Unblanking the formatter last means the sink never sees a
         // frame the pipe was not yet fetching for.
-        self.hubp.unblank().await?;
-        if let Output::Dp { stream, .. } = &mut self.output {
+        if show {
+            self.hubp.unblank().await?;
+        }
+        if let Some(stream) = self.output.stream() {
             stream.unblank().await?;
         }
         self.opp.set_blank(false)?;
+        if let Output::Edp(edp) = &mut self.output {
+            edp.panel.backlight_on(loader).await?;
+        }
 
         // 10. dcn20_optimize_bandwidth: grow the compressed buffer once every
         // DET has applied, and — when this is the hub's only live pipe, so the
@@ -884,8 +1060,11 @@ impl Pipeline {
                 first = result;
             }
         };
+        if let Output::Edp(edp) = &mut self.output {
+            record(edp.panel.backlight_off(loader).await.map_err(Error::Link));
+        }
         record(self.opp.set_blank(true).map_err(Error::Hardware));
-        if let Output::Dp { stream, .. } = &mut self.output {
+        if let Some(stream) = self.output.stream() {
             record(stream.blank().await.map_err(Error::Hardware));
         }
         let hubp_stopped = if matches!(self.output, Output::Hdmi(_)) {
@@ -900,6 +1079,15 @@ impl Pipeline {
                 record(stream.reset().map_err(Error::Hardware));
             }
             Output::Hdmi(output) => record(output.disable().await.map_err(Error::Hdmi)),
+            // dcn31_reset_back_end_for_pipe: the timing stops first here.
+            // dp_disable_link_phy and edp_power_control(false) follow.
+            Output::Edp(edp) => {
+                edp.panel.sink_off(loader).await;
+                record(self.otg.disable().await.map_err(Error::Hardware));
+                record(edp.source.disable(loader).await.map_err(Error::Link));
+                record(edp.panel.power_off(loader).await.map_err(Error::Link));
+                record(edp.stream.reset().map_err(Error::Hardware));
+            }
         }
         // Linux's DP 8b/10b SST order: link down first so the sink never sees
         // TPS1, then `disable_stream` releases the front end's FIFO.
@@ -912,7 +1100,9 @@ impl Pipeline {
                     .map_err(Error::Tunnel),
             );
         }
-        record(self.otg.disable().await.map_err(Error::Hardware));
+        if !matches!(self.output, Output::Edp(_)) {
+            record(self.otg.disable().await.map_err(Error::Hardware));
+        }
         if let Output::Hdmi(output) = &mut self.output {
             record(output.stop_clock().map_err(Error::Hdmi));
         }
@@ -947,8 +1137,11 @@ impl Pipeline {
             );
         }
         self.streaming = false;
-        publish(None);
-        crate::scanout_access::wait_retired().await;
+        // The panel's surface is its KMS owner's, which keeps it.
+        if !matches!(self.output, Output::Edp(_)) {
+            publish(None);
+            crate::scanout_access::wait_retired().await;
+        }
         first
     }
     /// Take the stream down. Release the scanout only after `Ok(())`;

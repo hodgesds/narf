@@ -341,6 +341,8 @@ pub mod amdgpu_dmub_navi48;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_training;
 #[cfg(feature = "amdgpu")]
+mod amdgpu_edp;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_tunnel;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dpm;
@@ -773,6 +775,8 @@ pub(crate) mod amdgpu_phoenix_client;
 pub mod amdgpu_phoenix_firmware;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_phoenix_kms;
+#[cfg(feature = "amdgpu")]
+mod amdgpu_phoenix_panel;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_raphael_boot;
 #[cfg(feature = "amdgpu")]
