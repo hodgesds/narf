@@ -16000,8 +16000,8 @@ enum FutexPi {
 struct FutexWaiter {
     key: FutexKey,
     /// The `prio` of `futex_q::list`, the other way round: the real-time
-    /// priority of the task when it began to wait, 0 for none
-    /// ([`crate::futex_pi::normal_priority`]).
+    /// priority of the task when it began to wait, more than that for a deadline
+    /// task, 0 for none ([`crate::futex_pi::normal_priority`]).
     priority: u8,
     tid: u64,
     slot: u32,

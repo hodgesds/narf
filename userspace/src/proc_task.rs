@@ -23,6 +23,7 @@ use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::MmUser;
 
+use crate::futex_pi::Rank;
 use crate::handlers::{
     capable, current_address_space, current_task_id, proc_pid_to_tid, ptrace_may_access_mode,
     PtraceCreds, CAP_SYS_ADMIN,
@@ -33,8 +34,6 @@ use crate::namespaces::UserNamespace;
 const CAP_SYS_RESOURCE: u32 = 24;
 const CAP_AUDIT_CONTROL: u32 = 30;
 const CAP_PERFMON: u32 = 38;
-
-const SCHED_DEADLINE: u32 = 6;
 
 /// `MMF_DUMP_FILTER_DEFAULT`: private and shared anonymous memory, ELF headers
 /// and private huge pages.
@@ -316,13 +315,10 @@ pub(crate) fn priority_of(task: u64) -> ProcPriority {
     const DEFAULT_PRIO: i32 = 120;
     let (policy, rt_priority) = crate::handlers::sched_policy_of(task);
     let nice = crate::handlers::nice_of_task(task);
-    let effective = i32::from(crate::handlers::rt_priority_of(task));
-    let prio = if policy == SCHED_DEADLINE {
-        -1
-    } else if effective != 0 {
-        MAX_RT_PRIO - 1 - effective
-    } else {
-        DEFAULT_PRIO + nice
+    let prio = match crate::handlers::rank_of(task) {
+        Rank::Deadline(_) => -1,
+        Rank::Realtime(priority) => MAX_RT_PRIO - 1 - i32::from(priority),
+        Rank::Ordinary => DEFAULT_PRIO + nice,
     };
     ProcPriority {
         prio,

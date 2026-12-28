@@ -14,6 +14,7 @@
 //! ([`entity`]) sees to it that nobody gets more than was promised.
 //!
 //! - [`task`] is the reservation of a task, with its timers.
+//! - [`inherit`] is what a task that waits for a lock lends the one that has it.
 //! - [`server`] is that of the ordinary tasks of a CPU, which realtime and
 //!   deadline tasks could else starve.
 //! - [`bandwidth`] adds up what is promised, and what of it is in use, so that a
@@ -35,6 +36,7 @@ mod alarm;
 mod balance;
 mod bandwidth;
 mod entity;
+mod inherit;
 mod server;
 mod task;
 #[cfg(feature = "kernel-test")]
@@ -49,6 +51,8 @@ pub(crate) use bandwidth::{
     can_do_without, refresh as refresh_bandwidth, running_bandwidth, within,
 };
 pub use entity::to_ratio;
+pub(crate) use entity::Params;
+pub use inherit::{last_deadline, DeadlineLoan};
 pub(crate) use server::{fair_queued, prepare_cpu, tick};
 pub use server::{fair_server_params, set_fair_server_params, ParamError};
 pub use task::{admit, leave};
