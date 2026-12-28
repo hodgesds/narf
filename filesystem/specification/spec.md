@@ -2243,6 +2243,8 @@ mounts and queues the event for watches on that inode and on its directory.
 The callback runs after the filesystem notifier lock is released. `pids.events` and
 `pids.events.local` tell their watchers in both ways of a fork that `pids.max` refused
 (`pids_event`); the first one from a cgroup is logged.
+`cgroup.stat` has, for each controller, in how many cgroups from this one down it is on
+(`nr_subsys_*`), as `cgroup_stat_show` does.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
 the limits of `simple_xattr`.

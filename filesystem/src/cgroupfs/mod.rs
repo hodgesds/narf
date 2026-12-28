@@ -2689,6 +2689,58 @@ fn write_thread(dst: &Arc<Cgroup>, tid: u64, mover: &Mover, itself: bool) -> Res
     })
 }
 
+/// The controllers of the hierarchy in the order of `include/linux/cgroup_subsys.h`.
+/// `perf_event` is on in every cgroup and shows in no `cgroup.controllers`.
+const SUBSYS: [&str; 10] = [
+    "cpuset",
+    "cpu",
+    "io",
+    "memory",
+    "perf_event",
+    "hugetlb",
+    "pids",
+    "rdma",
+    "misc",
+    "dmem",
+];
+
+/// `cgroup_stat_show`. Nothing of a cgroup that was removed is left to count, nor of a
+/// controller that was turned off.
+fn render_stat(cg: &Arc<Cgroup>) -> String {
+    use core::fmt::Write as _;
+    // In how many cgroups from this one down each controller is on.
+    let mut on = [0_u64; SUBSYS.len()];
+    let mut count = |cg: &Cgroup| {
+        let states = cg.ctrl_state.lock();
+        for (on, name) in on.iter_mut().zip(SUBSYS) {
+            if name == "perf_event" || states.contains_key(name) {
+                *on += 1;
+            }
+        }
+    };
+    count(cg);
+    for (seen, below) in cg.descendants().enumerate() {
+        count(&below);
+        if seen % STEP == STEP - 1 {
+            rest();
+        }
+    }
+    let is_there = |name: &str| name == "perf_event" || controller::find(name).is_some();
+    let mut text = format!("nr_descendants {}\n", cg.nr_descendants());
+    for (name, on) in SUBSYS
+        .into_iter()
+        .zip(on)
+        .filter(|(name, _)| is_there(name))
+    {
+        let _ = writeln!(text, "nr_subsys_{name} {on}");
+    }
+    text.push_str("nr_dying_descendants 0\n");
+    for name in SUBSYS.into_iter().filter(|name| is_there(name)) {
+        let _ = writeln!(text, "nr_dying_subsys_{name} 0");
+    }
+    text
+}
+
 fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
     match f {
         CoreFile::Controllers => {
@@ -2743,10 +2795,7 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
             format!("populated {populated}\nfrozen {frozen}\n")
         }
         CoreFile::Type => cg.cgroup_type().as_str().to_string(),
-        CoreFile::Stat => format!(
-            "nr_descendants {}\nnr_dying_descendants 0\n",
-            cg.nr_descendants()
-        ),
+        CoreFile::Stat => render_stat(cg),
         CoreFile::StatLocal => format!("frozen_usec {}\n", cg.freezer.frozen_usec()),
         CoreFile::Freeze => format!("{}\n", u8::from(cg.freezer.is_asked())),
         CoreFile::Kill => "0\n".to_string(),

@@ -404,3 +404,38 @@ kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_pids_limit_and_its_events
 );
+
+/// `cgroup_stat_show`: `cgroup.stat` tells in how many cgroups a controller is on, from the
+/// one that is read down.
+#[cfg(feature = "cgroup-pids")]
+fn smoke_cgroup_stat_counts_controllers() -> TestResult {
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    super::with_root_controller("pids", "t_stat_subsys", |cg| {
+        let result = (|| {
+            let child = mkdir(cg, "child")?;
+            let on = |dir: &Arc<dyn DirOps>, count: &str| {
+                let line = alloc::format!("nr_subsys_pids {count}");
+                says(dir, "cgroup.stat", &line)
+            };
+            if !on(cg, "1") || !on(&child, "0") {
+                return Err("a controller counts where it is off");
+            }
+            write_attr(cg, "cgroup.subtree_control", b"+pids")
+                .map_err(|()| "enabling pids failed")?;
+            if !on(cg, "2") || !on(&child, "1") {
+                return Err("a controller does not count where it is on");
+            }
+            if !says(cg, "cgroup.stat", "nr_subsys_perf_event 2")
+                || !says(cg, "cgroup.stat", "nr_dying_subsys_pids 0")
+            {
+                return Err("cgroup.stat has not all lines of Linux");
+            }
+            Ok(())
+        })();
+        let _ = write_attr(cg, "cgroup.subtree_control", b"-pids");
+        let _ = poll_once(cg.rmdir("child"));
+        done(result)
+    })
+}
+#[cfg(feature = "cgroup-pids")]
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_stat_counts_controllers);
