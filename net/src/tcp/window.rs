@@ -156,6 +156,28 @@ pub(crate) fn configure(t: &mut Tcb, window_clamp: u32, rcvbuf: Option<u32>) {
     }
 }
 
+/// `tcp_init_buffer_space`, for a connection that is open now: the window leaves a part of
+/// the buffer to what the application has not read yet, by `tcp_app_win`, and "force
+/// reservation of one segment". A buffer that grows later is offered whole.
+pub(crate) fn opened(t: &mut Tcb) {
+    let app_win = t.net.app_win.load(Ordering::Relaxed);
+    let (space, mss) = (allowed_space(t), advmss(t));
+    let mut clamp = match t.window_clamp {
+        0 => space,
+        clamp => clamp.min(space),
+    };
+    if app_win != 0 {
+        if clamp == space && space > 4 * mss {
+            clamp = (space - (space >> app_win)).max(4 * mss);
+        }
+        if clamp > 2 * mss && clamp.saturating_add(mss) > space {
+            clamp = space.saturating_sub(mss).max(2 * mss);
+        }
+    }
+    t.window_clamp = clamp;
+    t.rcv_ssthresh = t.rcv_ssthresh.min(clamp);
+}
+
 /// `SO_RCVBUF` if the application set it (`SOCK_RCVBUF_LOCK`), as
 /// [`configure`] takes it.
 pub(super) fn own_rcvbuf(t: &Tcb) -> Option<u32> {

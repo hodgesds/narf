@@ -56,6 +56,7 @@ pub(crate) fn install() {
     install! {
         "shrink_window", shrink_window, 0, 1;
         "workaround_signed_windows", workaround_signed_windows, 0, u32::from(u8::MAX);
+        "app_win", app_win, 0, 31;
         "rfc1337", rfc1337, 0, u32::from(u8::MAX);
         "tw_reuse", tw_reuse, 0, 2;
         // At most `TCP_PAWS_MSL`.

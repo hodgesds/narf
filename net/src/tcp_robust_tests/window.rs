@@ -11,7 +11,7 @@ use narf_lib::sysctl::tcp_net;
 
 use super::*;
 use crate::tcp::core::{ConnectOptions, Tcb, TCP_WINDOW_CLAMP};
-use crate::tcp::window::configure;
+use crate::tcp::window::{configure, opened};
 
 const LOCAL: [u8; 4] = [10, 0, 135, 1];
 const PORT: u16 = 40_129;
@@ -291,6 +291,66 @@ fn smoke_window_grows_with_the_data_up_to_its_clamp() -> TestResult {
 kernel_test_in!(
     "net/tcp/robust",
     smoke_window_grows_with_the_data_up_to_its_clamp
+);
+
+/// `tcp_init_buffer_space`: the window of a connection that opens leaves room for a segment,
+/// and for a part of the buffer by `tcp_app_win`, but stays large enough for two or four.
+fn smoke_first_clamp_leaves_room_for_the_application() -> TestResult {
+    on_connection("tcp-rob-appwin", |peer, id| {
+        // The size of the buffer, `TCP_WINDOW_CLAMP`, `tcp_app_win` and the result.
+        for (space, own, app_win, clamp) in [
+            (100_000, 0, 31, 98_540),
+            (100_000, 0, 2, 75_000),
+            (100_000, 0, 0, 100_000),
+            (100_000, 200_000, 31, 98_540),
+            (100_000, 20_000, 31, 20_000),
+            (6_000, 0, 1, 4_540),
+            (4_096, 0, 31, 2_920),
+            (2_000, 0, 31, 2_000),
+        ] {
+            tcp_net::INITIAL.app_win.store(app_win, Ordering::Relaxed);
+            let opens_with = __with_tcb_mut(id, |t| {
+                t.opts.our_mss = 1_460;
+                t.recv_buf.limit = space;
+                t.window_clamp = own;
+                t.rcv_ssthresh = u32::MAX;
+                opened(t);
+                (t.window_clamp, t.rcv_ssthresh)
+            });
+            check(
+                opens_with == Some((clamp, clamp)),
+                "a connection opens with another window than on Linux",
+            )?;
+        }
+        tcp_net::INITIAL.app_win.store(31, Ordering::Relaxed);
+        // The handshake brings that about.
+        let listener =
+            tcp_core::listen_on_in(0, [0; 4], 7_962, 4, 0).map_err(|()| "setup: listen failed")?;
+        let _ = drain();
+        inject(syn(LOCAL, 7_962, peer, 84, 100));
+        let frames = drain();
+        let synack = tcp_frames(&frames);
+        let iss = frame_seq_ack(synack.first().ok_or("no SYN-ACK")?).0;
+        inject(Seg {
+            flags: FLAG_ACK,
+            ack: iss.wrapping_add(1),
+            ..syn(LOCAL, 7_962, peer, 84, 101)
+        });
+        let Ok(Some(child)) = tcp_core::accept(listener) else {
+            return Err("the handshake did not complete");
+        };
+        let room = __with_tcb(child, |t| {
+            t.recv_buf.limit as u32 - t.window_clamp == u32::from(t.opts.our_mss)
+        });
+        check(
+            room == Some(true),
+            "a new connection offers the whole of its buffer",
+        )
+    })
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_first_clamp_leaves_room_for_the_application
 );
 
 /// `tcp_select_initial_window`: a SYN and a SYN-ACK offer what `SO_RCVBUF` has room for,

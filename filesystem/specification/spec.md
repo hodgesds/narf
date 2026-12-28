@@ -5147,7 +5147,7 @@ one. Their files (`narf_userspace::conntrack_sysctl`) belong to the namespace's
 root (`net_ctl_set_ownership`), and `CAP_NET_ADMIN` over it is as good
 (`net_ctl_permissions`). There is nothing for features that connection tracking
 does not have. `/proc/sys/net/ipv4/tcp_shrink_window`,
-`tcp_workaround_signed_windows`, `tcp_max_tw_buckets`, `tcp_rfc1337`, `tcp_tw_reuse`,
+`tcp_workaround_signed_windows`, `tcp_app_win`, `tcp_max_tw_buckets`, `tcp_rfc1337`, `tcp_tw_reuse`,
 `tcp_tw_reuse_delay`, `tcp_pingpong_thresh`, `tcp_comp_sack_delay_ns`,
 `tcp_comp_sack_slack_ns` and `tcp_comp_sack_nr` are of the same kind (`narf_lib::sysctl::tcp_net::of`,
 `narf_userspace::tcp_net_files`).

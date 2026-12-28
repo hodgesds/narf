@@ -25,6 +25,9 @@ pub struct Tunables {
     /// Not 0, a peer that offers no window scale is offered 32767 bytes at most: it may
     /// take the field for a signed number.
     pub workaround_signed_windows: AtomicU32,
+    /// A connection starts with a window that leaves `1 / 2^app_win` of the buffer to what
+    /// waits for the application, and a segment at least; 0 has it be the whole buffer.
+    pub app_win: AtomicU32,
     /// How many connections may wait in TIME-WAIT, or without a socket in FIN-WAIT-2.
     /// Linux compares it as an unsigned number, so a negative one is no limit.
     pub max_tw_buckets: AtomicU32,
@@ -62,6 +65,7 @@ impl Tunables {
         Self {
             shrink_window: AtomicU32::new(0),
             workaround_signed_windows: AtomicU32::new(0),
+            app_win: AtomicU32::new(31),
             max_tw_buckets: AtomicU32::new(max_tw_buckets),
             rfc1337: AtomicU32::new(0),
             tw_reuse: AtomicU32::new(2),
@@ -133,6 +137,7 @@ pub fn __reset_for_test() {
             &INITIAL.workaround_signed_windows,
             &new.workaround_signed_windows,
         ),
+        (&INITIAL.app_win, &new.app_win),
         (&INITIAL.max_tw_buckets, &new.max_tw_buckets),
         (&INITIAL.rfc1337, &new.rfc1337),
         (&INITIAL.tw_reuse, &new.tw_reuse),

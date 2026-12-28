@@ -3597,8 +3597,10 @@ what is left of it sends an ACK at once (`__tcp_cleanup_rbuf`), so a sender is n
 waiting for its persist timer after userspace has drained a full buffer.
 A SYN and a SYN-ACK offer the whole segments that the buffer has room for, up to 65535
 bytes (`tcp_select_initial_window`); `net.ipv4.tcp_workaround_signed_windows` bounds them,
-and every window without a scale, to 32767. Both sysctls are per network namespace
-(`narf_lib::sysctl::tcp_net`).
+and every window without a scale, to 32767. A connection that has opened never offers more
+than its buffer less a segment and less the part that `net.ipv4.tcp_app_win` keeps for what
+the application has not read (`tcp_init_buffer_space`), until its buffer grows with the
+traffic. The three sysctls are per network namespace (`narf_lib::sysctl::tcp_net`).
 
 Timestamps (`tcp::tstamp`): the segment holding a request's key carries it
 on every transmission (`tcp_fragment_tstamp` / `tcp_gso_tstamp` keep it with

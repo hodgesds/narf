@@ -45,6 +45,7 @@ fn smoke_abi_tcp_net_keys() -> TestResult {
         for (name, default, taken, refused) in [
             ("shrink_window", 0, 1, 2),
             ("workaround_signed_windows", 0, 255, 256),
+            ("app_win", 31, 0, 32),
             ("rfc1337", 0, 255, 256),
             ("tw_reuse", 2, 0, 3),
             ("tw_reuse_delay", 1_000, 60_000, 60_001),

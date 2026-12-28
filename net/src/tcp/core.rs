@@ -8617,6 +8617,7 @@ fn handle_in_syn_sent(
         recovery::syn_acked(&mut t, parsed.timestamps.map(|(_, tsecr)| tsecr));
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
         keepalive::connected(&mut t);
+        window::opened(&mut t);
         t.tcp_timer_reduce();
     }
     // Final ACK of the handshake.
@@ -8700,6 +8701,7 @@ fn handle_in_syn_received(
         recovery::syn_acked(&mut t, parsed.timestamps.map(|(_, tsecr)| tsecr));
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
         keepalive::connected(&mut t);
+        window::opened(&mut t);
         t.tcp_timer_reduce();
     }
     note_urgent(arc, hdr, payload);
