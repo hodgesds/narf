@@ -24771,10 +24771,24 @@ pub(crate) fn coredump_identity(task: u64) -> CoredumpIdentity {
 /// process that wants the warning has to handle or block it.
 const SIGXCPU: u32 = 24;
 
+/// `check_dl_overrun`: a SCHED_DEADLINE task that asked for it with
+/// `SCHED_FLAG_DL_OVERRUN` has used up its runtime before its deadline.
+fn check_dl_overrun(task: u64) {
+    if !narf_scheduler::take_dl_overrun(narf_scheduler::TaskId(task)) {
+        return;
+    }
+    if let Some(pid) = task_to_pid_raw(task) {
+        kill_process(pid, SIGXCPU, GroupSigInfo::Kernel);
+    }
+}
+
 /// Linux RT watchdog: microseconds of CPU service since an actual block.
 /// Preemption and sched_yield do not reset it. Limits belong to the process;
 /// service belongs to the calling thread. Re-arm soft warnings every second.
 pub fn realtime_watchdog_tick() {
+    if narf_scheduler::current_is_deadline() {
+        check_dl_overrun(current_task_id());
+    }
     let runtime = narf_scheduler::stackful::current_realtime_runtime_ns() / 1_000;
     if runtime == 0 {
         return;

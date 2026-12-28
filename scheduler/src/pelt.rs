@@ -499,6 +499,12 @@ impl Queue {
         self.rest_ns.store(position.rest_ns, Ordering::Relaxed);
     }
 
+    /// How fast the clock of the averages runs, in 1/1024
+    /// ([`crate::topology::SchedTopology::scale_clock`]).
+    pub(crate) fn clock_rate(&self) -> u32 {
+        self.scale.load(Ordering::Relaxed)
+    }
+
     /// The CPU does this from cycle `now` on. `excluded` is how much of its time
     /// so far was no task's: interrupts and what the host took.
     #[inline]

@@ -1375,18 +1375,12 @@ utilisation clamps (Linux without `CONFIG_UCLAMP_TASK`), and no energy model, so
 `find_energy_efficient_cpu` has nothing to work with, as in Linux without one.
 Deadline admission counts a CPU for its capacity (`total_capacity`, Linux
 `dl_bw_capacity`). A deadline task needs a CPU of `runtime * 1024 / deadline`
-(`dl_task_fits_capacity`). When it wakes up on a smaller one it goes to a CPU
-that is big enough and runs no deadline task, idle ones first, or else to the
-biggest such CPU (`cpudl_find`). A wake with interrupts masked, such as a
-timer's, is not placed; there the enqueue sends the task on when its CPU
-activates it, as it does with a task that has outgrown the CPU that it ran on
-(`push_dl_task`), but only to a bigger CPU. On a CPU that is big enough its
-runtime is used up slower the less the CPU gets done (`dl_scaled_delta_exec`,
-without its part for the frequency), and the window of a dispatch is longer by
-the same factor.
-On one that is too small the runtime runs at full speed, unlike in Linux: slowed
-down, it would never be used up before the deadline fills it up again, and there
-is no deadline server here that would let ordinary tasks run.
+(`dl_task_fits_capacity`). When it wakes up on a smaller one, or has outgrown
+the one that it runs on, it goes to a CPU that is big enough and runs no deadline
+task, idle ones first, or else to the biggest such CPU (`cpudl_find`). Its runtime
+is used up slower the less its CPU gets done (`dl_scaled_delta_exec`), also on a
+CPU that is too small for it, and the window of a dispatch is longer by the same
+factor. See "`SCHED_DEADLINE` and the deadline server" in §3.
 
 **Extensibility by default (sched_ext posture).** The scheduler is
 extensible by default, in the shape of Linux `sched_ext`: a
@@ -1609,11 +1603,6 @@ pub struct TaskSpec {
   takes no tick and sends no kick, so the tick-side kick is only a second
   line: wakers and enqueuers act first (next item), and nothing relies on the
   stalled CPU's own tick or on any periodic backstop.
-  One case is left out of the next item, and of the lifted floor above: a
-  deadline task that was sent to a bigger CPU is not taken back by a smaller
-  one, also when the bigger one is inside a long system call. It waits until
-  that call ends or reaches a scheduling point, as it does in Linux without
-  kernel preemption.
 - **A wake or enqueue never waits behind a CPU that is not rescheduling**
   (Linux `try_to_wake_up` → `select_task_rq` → `select_idle_sibling`, and
   `nohz_balancer_kick` → `kick_ilb`). The waker classifies the wakee's
@@ -1827,10 +1816,11 @@ pub struct TaskSpec {
   and without a ranking the choice is unchanged (the nearest halted CPU
   above the victim). On CPUs of unequal capacity one that is not smaller than
   the victim comes first, and a smaller one is asked when no such CPU is idle:
-  queued work never waits for a big CPU while another one idles. Deadline tasks
-  are the exception: a thief leaves one that gets more done on the victim, even
-  when the victim runs another deadline task. Linux would then take a smaller
-  CPU that is free (`find_later_rq`).
+  queued work never waits for a big CPU while another one idles. A thief leaves
+  a deadline task that gets more done on the victim, but only if the victim gets
+  to it soon (`deadline::kept_by`): not when the victim runs one with an earlier
+  deadline (`find_later_rq` takes a smaller CPU that is free then) or does not
+  reschedule, as in a long system call.
 - **A task running alone is moved when a better core is idle** (active
   balance; Linux `need_active_balance` → `active_load_balance_cpu_stop`). A
   running task is in no queue, so no idle CPU can pull it. Its own CPU's tick
@@ -2466,12 +2456,18 @@ last check for work; the CPU then does not halt.
 ### Live Linux user-thread policies
 
 ```rust
-pub enum UserPolicy { Normal, Batch, Idle, Fifo, RoundRobin }
+pub enum UserPolicy { Normal, Batch, Idle, Fifo, RoundRobin, Deadline }
 pub struct UserScheduling {
     pub policy: UserPolicy,
     pub nice: i8,
     pub rt_priority: u8,       // 1..=99 for FIFO/RR; zero otherwise
     pub slice_cycles: u64,    // RR CPU quantum; zero = default fair slice
+    pub deadline: DeadlineParams, // zero unless policy is Deadline
+}
+pub struct DeadlineParams {
+    pub runtime_cycles: u64, pub deadline_cycles: u64, pub period_cycles: u64,
+    pub overrun: bool,        // SCHED_FLAG_DL_OVERRUN
+    pub reclaim: bool,        // SCHED_FLAG_RECLAIM
 }
 pub struct UserSchedulingAuthority { /* explicit per-CPU Cap<CpuBudget, Spend> grants */ }
 pub fn UserSchedulingAuthority::new(budgets: Vec<Cap<CpuBudget, Spend>>) -> Self; // budgets[cpu]; a CPU past the end has no grant
@@ -2485,6 +2481,16 @@ pub fn inherit_user_scheduling(parent: TaskId, child: TaskId, config: UserSchedu
     -> Result<(), UserSchedulingError>;
 pub fn yield_user_scheduling(id: TaskId);
 pub fn release_user_scheduling(id: TaskId);
+pub fn take_dl_overrun(id: TaskId) -> bool;
+pub fn current_is_deadline() -> bool;
+pub fn deadline::to_ratio(period: u64, runtime: u64) -> u64;   // of 1 << 20
+pub fn deadline::admit(id: TaskId, old: u64, new: u64) -> bool; // false: -EBUSY
+pub fn deadline::leave(id: TaskId, bandwidth: u64);            // at the 0-lag time
+pub fn deadline::exchange(old: u64, new: u64);
+pub fn deadline::give_back(bandwidth: u64);
+pub fn deadline::fair_server_params(cpu: usize) -> Option<(u64, u64)>; // ns
+pub fn deadline::set_fair_server_params(cpu: usize, runtime: Option<u64>,
+    period: Option<u64>) -> Result<(), ParamError>;
 pub fn stackful::current_realtime_runtime_ns() -> u64;
 pub fn stackful::realtime_irq_pending() -> bool;
 ```
@@ -2508,11 +2514,9 @@ RT IRQ returns may switch only after EOI/accounting, with existing own-stack,
 privilege and preemption guards. Kernel-mode user continuations defer to a safe
 completed syscall exit.
 
-Linux FIFO/RR threads share one strict per-CPU 1 s runtime pool. Its capacity
-is 95% minus native admitted RT reservations on that CPU. Pools survive thread
-exit and policy changes, retain overshoot debt, and never accumulate unused
-credit. Migration spends the destination pool and its delegated CPU grant.
-Revocation is checked at dispatch and parked maintenance; inherited grants
+Linux FIFO/RR threads have no runtime limit. The deadline server keeps time for
+ordinary tasks (below). Migration spends the delegated CPU grant of the
+destination. Revocation is checked at dispatch and parked maintenance; inherited grants
 retain revocation state. Any original per-task budget capability remains an
 additional revocation gate across policy changes, including RT promotion.
 Native admitted RT tasks retain their existing pinned reservation contract.
@@ -2520,10 +2524,63 @@ The frame delegates grants at boot; a scheduling setter cannot mint one.
 Explicit affinity requests and their descendants inherit the requested mask.
 Native boot-init/getty/shell placement pins stay per-task and do not restrict
 their workload descendants to the BSP.
-`SCHED_DEADLINE` requires separate EDF/CBS implementation and is unsupported.
 The priority that a waiter for a PI futex lends the owner comes in through the
 same setter (`userspace` `rt_mutex_setprio`); RT mutex inheritance is a separate
 contract.
+
+### `SCHED_DEADLINE` and the deadline server
+
+`scheduler/src/deadline.rs` and its submodules, after Linux
+`kernel/sched/deadline.c` and `cpudeadline.c`.
+
+- **Order.** The earliest absolute deadline runs first, before every realtime
+  task. A task that asks for `runtime` in each `period`, to be had by `deadline`,
+  has a reservation (`deadline::entity`, `struct sched_dl_entity`): what it runs
+  is taken from the runtime, scaled by the CPU's frequency and capacity
+  (`dl_scaled_delta_exec`); without runtime it waits for its next period, which a
+  hard hrtimer begins (`dl_task_timer`); one that ran too long pays with whole
+  periods; one that wakes up keeps its runtime and deadline only if that is no
+  more than its share (`dl_entity_overflow`, and `update_dl_revised_wakeup` for a
+  deadline before the end of the period). `sched_yield` gives up the rest of the
+  runtime. The window of a dispatch ends with the runtime.
+- **`SCHED_FLAG_DL_OVERRUN`** sends `SIGXCPU` at the next tick of the task
+  (`check_dl_overrun`).
+- **Bandwidth** (`deadline::bandwidth`). What is promised to tasks and servers is
+  at most `sched_rt_runtime_us` / `sched_rt_period_us` of the CPUs' capacity
+  (`-1`: no limit). Bandwidth is given back when a task leaves the class or ends,
+  at its 0-lag time (`inactive_task_timer`). A CPU goes offline only if the others
+  have enough for the deadline tasks (`dl_bw_deactivate`). Each CPU also counts
+  what its tasks have reserved (`this_bw`) and what of it is in use
+  (`running_bw`). A task with `SCHED_FLAG_RECLAIM` uses its runtime up slower by
+  the rest (`grub_reclaim`).
+- **Placement** (`deadline::balance`). With N CPUs those with the N earliest
+  deadlines run. Every CPU publishes the deadline that it runs and the earliest one
+  that waits there. A task that would wait claims a CPU without a deadline task,
+  or the one with the latest deadline if that is later than its own: when it is
+  queued (`select_task_rq_dl`, `task_woken_dl`), and when its CPU goes on with
+  another one (`push_dl_tasks`). A claim that loses against an earlier deadline is
+  tried again elsewhere, three times (`DL_MAX_TRIES`). A CPU whose deadline task
+  sleeps or waits for runtime pulls one that waits elsewhere (`pull_dl_task`). An
+  isolated CPU takes no part. A wake with interrupts masked, such as a timer's, is
+  placed when its CPU activates it.
+- **The deadline server** (`deadline::server`, Linux `rq->fair_server`) keeps
+  realtime and deadline tasks from starving the others: every CPU reserves 50 ms
+  in 1000 ms for its tasks below the realtime class, kernel tasks included. It is
+  deferred: from when an ordinary task waits behind a realtime or deadline one it
+  waits for its laxity to be zero, 950 ms later, less what ordinary tasks get to run
+  meanwhile. Then it takes part among the deadline tasks with its own deadline and
+  comes before every realtime task, until its runtime is used up. The policy picks
+  the task that it runs, from a queue without the realtime and deadline ones. Such
+  a task counts as a deadline task to placement and to core scheduling. The server
+  is active only while there is such a contention: it is stopped when the CPU idles,
+  when nobody waits, and when ordinary tasks had a whole runtime with nothing before
+  them. A CPU that runs no realtime or deadline task pays one relaxed load for a run
+  and one for a wake.
+- `/sys/kernel/debug/sched/fair_server/cpu<N>/{runtime,period}` are its parameters
+  in ns. A runtime of 0 switches it off. There is no other guard against realtime
+  starvation.
+- A deadline task lends no waiter of a lock its deadline, and borrows none
+  (`pi_se`).
 
 ## 4. Invariants & safety properties
 
@@ -2902,10 +2959,10 @@ against CPU, online-system, and capability-object-domain ceilings before the
 task becomes visible. The admitted task is CPU-pinned and retains an RAII
 reservation until its slot is destroyed. A label supplied through a generic
 spawn path is demoted to `Default`; native service requires successful
-admission. Linux FIFO/RR uses the separately delegated shared-pool interface
-in §3, with its own migration and queue-position rules. This provides bounded fixed-priority periodic service, but does not
-yet promise Linux `SCHED_DEADLINE`-style deadline-miss guarantees or
-transactional RT migration.
+admission. Linux FIFO/RR and `SCHED_DEADLINE` use the interface of §3, with
+migration and queue-position rules of their own. This provides bounded
+fixed-priority periodic service. A native task that needs the guarantees of
+`SCHED_DEADLINE` does not get them from this class.
 
 ### 8.7 CPU hot-plug PKS coherence (resolved)
 

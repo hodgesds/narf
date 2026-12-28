@@ -32,6 +32,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_observability::watchdog::{LockupKnob, LOCKUP_CONFIG};
+use narf_scheduler::deadline::ParamError;
 
 use super::sys::{register_sysctl, SysctlEntry};
 use crate::FsError;
@@ -57,7 +58,7 @@ static PID_MAX: AtomicU32 = AtomicU32::new(32768);
 static RANDOMIZE_VA_SPACE: AtomicU32 = AtomicU32::new(2);
 // `kernel.sched_rt_runtime_us` / `kernel.sched_rt_period_us` live in
 // the scheduler (`narf_scheduler::tunables`), which enforces them on
-// the RT pool and DL admission; procfs only presents them. Storing a
+// what deadline tasks may reserve; procfs only presents them. Storing a
 // second copy here would let a write read back correctly while
 // changing nothing.
 /// Boot value of `kernel.perf_event_paranoid`: 2, Linux's
@@ -610,12 +611,15 @@ fn read_sched_rt_runtime_us() -> String {
 }
 fn write_sched_rt_runtime_us(v: &str) -> Result<(), FsError> {
     let n: i64 = v.parse().map_err(|_| FsError::InvalidData)?;
-    // -1 means unlimited (no RT throttling); otherwise the scheduler
-    // bounds it to [1, sched_rt_period_us].
-    if narf_scheduler::tunables::set_rt_runtime_us(n) {
-        Ok(())
-    } else {
-        Err(FsError::InvalidData)
+    narf_scheduler::tunables::set_rt_runtime_us(n).map_err(rt_limit_error)
+}
+
+/// `sched_rt_handler`: -EBUSY if deadline tasks and servers have reserved more
+/// than the new limit allows.
+fn rt_limit_error(error: ParamError) -> FsError {
+    match error {
+        ParamError::Invalid => FsError::InvalidData,
+        ParamError::Busy => FsError::Busy,
     }
 }
 
@@ -624,11 +628,7 @@ fn read_sched_rt_period_us() -> String {
 }
 fn write_sched_rt_period_us(v: &str) -> Result<(), FsError> {
     let n: u64 = v.parse().map_err(|_| FsError::InvalidData)?;
-    if narf_scheduler::tunables::set_rt_period_us(n) {
-        Ok(())
-    } else {
-        Err(FsError::InvalidData)
-    }
+    narf_scheduler::tunables::set_rt_period_us(n).map_err(rt_limit_error)
 }
 
 fn read_sched_cfs_bandwidth_slice_us() -> String {
@@ -2252,7 +2252,7 @@ kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_lockup_sysctls);
 
 fn smoke_kernel_sched_rt_runtime_us_default() -> TestResult {
     register_all();
-    narf_scheduler::tunables::__reset_rt_throttle();
+    narf_scheduler::tunables::__reset_rt_limits();
     match read_sys("kernel/sched_rt_runtime_us") {
         Some(s) if s == "950000\n" => TestResult::Pass,
         _ => TestResult::Fail("kernel/sched_rt_runtime_us mismatch"),
@@ -2265,7 +2265,7 @@ kernel_test_in!(
 
 fn smoke_kernel_sched_rt_period_us_default() -> TestResult {
     register_all();
-    narf_scheduler::tunables::__reset_rt_throttle();
+    narf_scheduler::tunables::__reset_rt_limits();
     match read_sys("kernel/sched_rt_period_us") {
         Some(s) if s == "1000000\n" => TestResult::Pass,
         _ => TestResult::Fail("kernel/sched_rt_period_us mismatch"),
@@ -2274,6 +2274,41 @@ fn smoke_kernel_sched_rt_period_us_default() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_sched_rt_period_us_default
+);
+
+/// `sched_rt_handler`: what both files take, and that they do not go below what
+/// is reserved. The deadline servers have 5% of every CPU.
+fn smoke_kernel_sched_rt_limits_refuse() -> TestResult {
+    use narf_scheduler::tunables::{__reset_rt_limits, rt_period_us, rt_runtime_us};
+    __reset_rt_limits();
+    let invalid = |result| result == Err(FsError::InvalidData);
+    let refused = invalid(write_sched_rt_runtime_us("1000001"))
+        && invalid(write_sched_rt_runtime_us("-2"))
+        && invalid(write_sched_rt_period_us("0"))
+        && invalid(write_sched_rt_period_us("949999"))
+        && invalid(write_sched_rt_period_us("2147483648"));
+    let busy = write_sched_rt_runtime_us("49999") == Err(FsError::Busy);
+    let kept = (rt_period_us(), rt_runtime_us()) == (1_000_000, 950_000);
+    let taken = write_sched_rt_runtime_us("50000").is_ok()
+        && write_sched_rt_period_us("1000100") == Err(FsError::Busy)
+        && write_sched_rt_runtime_us("-1").is_ok()
+        && write_sched_rt_period_us("500000").is_ok()
+        && (rt_period_us(), rt_runtime_us()) == (500_000, -1);
+    __reset_rt_limits();
+    if !refused || !kept {
+        return TestResult::Fail("a value out of range was taken, or a refused one stayed");
+    }
+    if !busy {
+        return TestResult::Fail("the limit went below what the servers have reserved");
+    }
+    if !taken {
+        return TestResult::Fail("a value that leaves enough was refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_sched_rt_limits_refuse
 );
 
 /// `sched_cfs_bandwidth_slice_us`: 5000 unless set, and at least 1.

@@ -242,16 +242,15 @@ fn reservation(runtime_cycles: u64) -> DeadlineParams {
         deadline_cycles: 1000,
         period_cycles: 2000,
         overrun: false,
+        reclaim: false,
     }
 }
 
-/// `dl_task_fits_capacity` and `dl_scaled_delta_exec`: on a CPU that is big
-/// enough the runtime lasts longer the less gets done, and is used up by the
-/// deadline. On one that is too small it is used up at full speed, so that the
-/// task is throttled at all.
-fn smoke_sched_deadline_runtime_follows_capacity() -> TestResult {
+/// `dl_task_fits_capacity`: 436 in 1000 is 446/1024 and a bit, which is what a
+/// small CPU has.
+fn smoke_sched_deadline_task_fits_by_density() -> TestResult {
     big_little(false);
-    let (light, heavy) = (reservation(435), reservation(436));
+    let (light, heavy) = (reservation(436), reservation(437));
     if DeadlineParams::default().needed_capacity() != 0
         || light.needed_capacity() != LITTLE
         || heavy.needed_capacity() != LITTLE + 1
@@ -274,32 +273,15 @@ fn smoke_sched_deadline_runtime_follows_capacity() -> TestResult {
             "what a CPU has beyond the need of a task counts, or its lack not",
         );
     }
-    let window = MODEL.runtime_window(0, light.runtime_cycles, &light);
-    if window <= light.runtime_cycles
-        || window > light.deadline_cycles
-        || MODEL.scale_runtime(0, window, &light) < light.runtime_cycles
-        || MODEL.scale_runtime(0, window - 1, &light) >= light.runtime_cycles
-    {
-        return TestResult::Fail("the window on a small CPU does not end with the runtime");
-    }
-    if MODEL.runtime_window(0, 436, &heavy) != 436 || MODEL.scale_runtime(0, 436, &heavy) != 436 {
-        return TestResult::Fail("a task that is too big for its CPU is never throttled");
-    }
-    if MODEL.runtime_window(4, 436, &heavy) != 436 {
-        return TestResult::Fail("a big CPU stretches the runtime");
-    }
     equal();
-    if MODEL.runtime_window(0, 435, &light) != 435
-        || MODEL.scale_runtime(0, 435, &light) != 435
-        || !MODEL.fits_deadline_task(0, BIG)
-    {
-        return TestResult::Fail("equal CPUs change the runtime of a deadline task");
+    if !MODEL.fits_deadline_task(0, BIG) || MODEL.bigger_for_deadline_task(4, 0, BIG) {
+        return TestResult::Fail("equal CPUs are of unequal use to a deadline task");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "scheduler/capacity",
-    smoke_sched_deadline_runtime_follows_capacity
+    smoke_sched_deadline_task_fits_by_density
 );
 
 /// `cpudl_find`: a CPU without a deadline task that is big enough, else the

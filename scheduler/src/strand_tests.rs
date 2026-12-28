@@ -3180,10 +3180,26 @@ kernel_test_in!(
     smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu
 );
 
-/// An idle CPU does not take a deadline task from a CPU that is bigger for it,
-/// neither one that is staged there nor one in its ready queue. An equal CPU
-/// does.
-fn smoke_scheduler_small_cpu_does_not_steal_a_deadline_task() -> TestResult {
+/// A new deadline probe with this deadline, that no queue has yet.
+fn deadline_probe(slot: usize, deadline: u64) -> Option<crate::TaskSlot> {
+    let me = narf_lib::percpu::current_cpu();
+    crate::spawn_with_spec(Probe { slot, parks: 0 }, any_cpu_preferring(me));
+    let mut task = crate::READY[me].lock().as_mut()?.pop_back()?;
+    task.spec.class = crate::SchedClass::Deadline;
+    task.spec.budget.deadline_cycles = Some(deadline);
+    Some(task)
+}
+
+/// A minute from now, in cycles.
+fn in_a_minute() -> u64 {
+    narf_time::now_cycles() + narf_time::ns_to_cycles(60_000_000_000)
+}
+
+/// An idle CPU leaves a deadline task to a CPU that is bigger for it and gets to
+/// it soon, neither taking one that is staged there nor one in its ready queue.
+/// It takes one from a bigger CPU that does not reschedule, or that has one with
+/// an earlier deadline, and from an equal CPU.
+fn smoke_scheduler_small_cpu_leaves_a_deadline_task_to_a_big_one() -> TestResult {
     reset_probes();
     if live_aps().is_empty() || crate::topology::current().asym_capacity() {
         return TestResult::Skip("needs a second CPU, and CPUs that are equal");
@@ -3192,20 +3208,54 @@ fn smoke_scheduler_small_cpu_does_not_steal_a_deadline_task() -> TestResult {
         return TestResult::Skip("every CPU index has been online");
     };
     let me = narf_lib::percpu::current_cpu();
-    crate::spawn_with_spec(Probe { slot: 0, parks: 0 }, any_cpu_preferring(me));
-    let Some(mut slot) = crate::READY[me].lock().as_mut().and_then(|q| q.pop_front()) else {
+    let deadline = in_a_minute();
+    let Some(slot) = deadline_probe(0, deadline) else {
         stuck.release();
         return TestResult::Fail("spawned probe not found on this CPU");
     };
-    slot.spec.class = crate::SchedClass::Deadline;
     slot.awake.dl_capacity.store(1024, Ordering::Release);
+    // Whether this CPU leaves the task there. `None` if it was so slow to look
+    // that the other one counts as stuck.
+    let leaves = || {
+        for _ in 0..PARTNER_TRIES {
+            stuck.pass_scheduling_point();
+            let took = pull(stuck.0, me);
+            let slow = crate::cpu_not_rescheduling(stuck.0, narf_time::now_cycles());
+            if !took {
+                return Some(true);
+            }
+            if !slow {
+                return Some(false);
+            }
+            let back = crate::READY[me].lock().as_mut()?.pop_back()?;
+            crate::enqueue_on(stuck.0, back, TaskEnqueueReason::Requeued);
+        }
+        None
+    };
     resize(&[(me, 512)]);
     crate::enqueue_on(stuck.0, slot, TaskEnqueueReason::Requeued);
     let staged = staged_enqueues(stuck.0) == 1;
-    let took_staged = pull(stuck.0, me);
+    let leaves_staged = leaves();
     crate::drain_wake_list(stuck.0);
-    let took_queued = pull(stuck.0, me);
+    let leaves_queued = leaves();
+    // It runs one with an earlier deadline.
+    crate::deadline::publish(stuck.0, Some(deadline - 1), Some(deadline));
+    stuck.pass_scheduling_point();
+    let took_waiting = pull(stuck.0, me);
+    crate::deadline::publish(stuck.0, None, None);
+    let give_back = || {
+        let slot = crate::READY[me].lock().as_mut().and_then(|q| q.pop_back());
+        if let Some(slot) = slot {
+            crate::enqueue_on(stuck.0, slot, TaskEnqueueReason::Requeued);
+            crate::drain_wake_list(stuck.0);
+        }
+    };
+    give_back();
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(2 * crate::NOT_RESCHEDULING_NS));
+    let took_stranded = pull(stuck.0, me);
+    give_back();
     resize(&[(me, 1024)]);
+    stuck.pass_scheduling_point();
     let took_as_equal = pull(stuck.0, me);
     crate::poll_one_round();
     let ran = polls(0);
@@ -3213,8 +3263,17 @@ fn smoke_scheduler_small_cpu_does_not_steal_a_deadline_task() -> TestResult {
     if !staged {
         return TestResult::Fail("cross-CPU enqueue was not staged on the wake inbox");
     }
-    if took_staged || took_queued {
+    if leaves_staged.is_none() || leaves_queued.is_none() {
+        return TestResult::Skip("this machine is too slow for a CPU that reschedules");
+    }
+    if leaves_staged != Some(true) || leaves_queued != Some(true) {
         return TestResult::Fail("a deadline task was stolen by a CPU that is too small for it");
+    }
+    if !took_waiting {
+        return TestResult::Fail("a deadline task waited for another one beside an idle CPU");
+    }
+    if !took_stranded {
+        return TestResult::Fail("a deadline task waited for a CPU that does not reschedule");
     }
     if !took_as_equal || ran != 1 {
         return TestResult::Fail("a deadline task was not stolen by a CPU that is big enough");
@@ -3223,7 +3282,194 @@ fn smoke_scheduler_small_cpu_does_not_steal_a_deadline_task() -> TestResult {
 }
 kernel_test_in!(
     "scheduler/capacity",
-    smoke_scheduler_small_cpu_does_not_steal_a_deadline_task
+    smoke_scheduler_small_cpu_leaves_a_deadline_task_to_a_big_one
+);
+
+/// `push_dl_task`: a deadline task that would wait for one with an earlier
+/// deadline runs on another CPU, whether it comes to the queue or is in it when
+/// its CPU goes on. One with the earliest deadline stays.
+fn smoke_scheduler_deadline_task_that_waits_is_pushed() -> TestResult {
+    reset_probes();
+    let me = narf_lib::percpu::current_cpu();
+    let aps = crate::isolation::balanced(live_aps());
+    if aps.is_empty() {
+        return TestResult::Skip("needs a second CPU that really came up");
+    }
+    let deadline = in_a_minute();
+    let (Some(coming), Some(waiting), Some(mut first)) = (
+        deadline_probe(0, deadline),
+        deadline_probe(1, deadline),
+        deadline_probe(2, deadline - 2),
+    ) else {
+        reset_probes();
+        return TestResult::Fail("spawned probe not found on this CPU");
+    };
+    let mut running = crate::user_policy::tests::slot();
+    running.spec.class = crate::SchedClass::Deadline;
+    let ran_away = |slot: usize| {
+        wait_for(2_000_000_000, || polls(slot) == 1)
+            && aps.contains(PROBE_LAST_CPU[slot].load(Ordering::Acquire))
+    };
+    // As if a task with an earlier deadline ran here.
+    let runs = |next: Option<u64>| crate::deadline::publish(me, Some(deadline - 1), next);
+    runs(None);
+    crate::enable_work_stealing();
+    crate::enqueue_on(me, coming, TaskEnqueueReason::Requeued);
+    let came = ran_away(0);
+    // Nothing moves a task while stealing is off.
+    crate::disable_work_stealing();
+    crate::enqueue_on(me, waiting, TaskEnqueueReason::Requeued);
+    runs(Some(deadline));
+    crate::enable_work_stealing();
+    crate::deadline::push_waiting(me, &running);
+    let pushed = ran_away(1);
+    runs(None);
+    let stays = crate::deadline::enqueue_target(me, &mut first).is_none();
+    drop(first);
+    crate::deadline::publish(me, None, None);
+    crate::disable_work_stealing();
+    reset_probes();
+    if !came {
+        return TestResult::Fail("a deadline task was queued behind one with an earlier deadline");
+    }
+    if !pushed {
+        return TestResult::Fail("a deadline task that waits was not pushed");
+    }
+    if !stays {
+        return TestResult::Fail("the task with the earliest deadline left its CPU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/deadline",
+    smoke_scheduler_deadline_task_that_waits_is_pushed
+);
+
+/// `pull_dl_task`: a CPU whose deadline task stops takes one that waits
+/// elsewhere, unless that comes first there or has a later deadline than its own.
+fn smoke_scheduler_deadline_task_that_waits_is_pulled() -> TestResult {
+    reset_probes();
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let deadline = in_a_minute();
+    let Some(slot) = deadline_probe(0, deadline) else {
+        stuck.release();
+        return TestResult::Fail("spawned probe not found on this CPU");
+    };
+    crate::enqueue_on(stuck.0, slot, TaskEnqueueReason::Requeued);
+    crate::drain_wake_list(stuck.0);
+    let here = || {
+        crate::READY[me]
+            .lock()
+            .as_ref()
+            .is_some_and(|ready| !ready.is_empty())
+    };
+    // What runs there has the later deadline: it goes first at the next pick.
+    crate::deadline::publish(stuck.0, Some(deadline + 1), Some(deadline));
+    crate::deadline::pull_tasks(me);
+    let took_first = here();
+    crate::deadline::publish(stuck.0, Some(deadline - 2), Some(deadline));
+    crate::deadline::publish(me, Some(deadline - 1), None);
+    crate::deadline::pull_tasks(me);
+    let took_later = here();
+    crate::deadline::publish(me, None, None);
+    crate::deadline::pull_tasks(me);
+    let took = here();
+    crate::poll_one_round();
+    let ran = polls(0) == 1;
+    stuck.release();
+    if took_first {
+        return TestResult::Fail("a deadline task was pulled from a CPU that it runs on next");
+    }
+    if took_later {
+        return TestResult::Fail("a deadline task was pulled to wait behind another one");
+    }
+    if !took || !ran {
+        return TestResult::Fail("a CPU without a deadline task pulled none");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/deadline",
+    smoke_scheduler_deadline_task_that_waits_is_pulled
+);
+
+/// A realtime task that never stops: it is runnable again after each poll.
+struct Hog;
+
+static HOG_STOPS: AtomicBool = AtomicBool::new(false);
+static HOG_RUNS: AtomicBool = AtomicBool::new(false);
+
+impl Future for Hog {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<()> {
+        HOG_RUNS.store(true, Ordering::Release);
+        if HOG_STOPS.load(Ordering::Acquire) {
+            HOG_RUNS.store(false, Ordering::Release);
+            return Poll::Ready(());
+        }
+        ctx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// The deadline server on a CPU that a realtime task keeps busy: an ordinary
+/// task gets to run there after the period less the runtime, and never without
+/// the server.
+fn smoke_scheduler_realtime_hog_starves_nobody() -> TestResult {
+    use crate::deadline::set_fair_server_params;
+    const MS: u64 = 1_000_000;
+    reset_probes();
+    let me = narf_lib::percpu::current_cpu();
+    let Some(cpu) = live_aps().first() else {
+        return TestResult::Skip("needs a second CPU that really came up");
+    };
+    let there = || TaskSpec {
+        affinity: Affinity::pinned(CpuId(cpu as u32)),
+        ..TaskSpec::kernel_any()
+    };
+    HOG_STOPS.store(false, Ordering::Release);
+    HOG_RUNS.store(false, Ordering::Release);
+    let off = set_fair_server_params(cpu, Some(0), Some(100 * MS)).is_ok();
+    // Nothing spawns a realtime task without a reservation, which would limit it.
+    crate::spawn_with_spec(Hog, any_cpu_preferring(me));
+    let hog = crate::READY[me].lock().as_mut().and_then(|q| q.pop_back());
+    if let Some(mut hog) = hog {
+        hog.spec.class = crate::SchedClass::Realtime;
+        crate::enqueue_on(cpu, hog, TaskEnqueueReason::Migrated);
+    }
+    let hog_runs = wait_for(2_000_000_000, || HOG_RUNS.load(Ordering::Acquire));
+    crate::spawn_with_spec(Probe { slot: 0, parks: 0 }, there());
+    let starved = !wait_for(50 * MS, || polls(0) != 0);
+    let start = narf_time::monotonic_ns();
+    let on = set_fair_server_params(cpu, Some(10 * MS), None).is_ok();
+    let served = wait_for(5_000_000_000, || polls(0) == 1);
+    let waited = narf_time::monotonic_ns().saturating_sub(start);
+    HOG_STOPS.store(true, Ordering::Release);
+    let stopped =
+        || !HOG_RUNS.load(Ordering::Acquire) && !crate::cpu_running_task(CpuId(cpu as u32));
+    let _ = wait_for(1_000_000_000, stopped);
+    reset_probes();
+    if !off || !on || !hog_runs {
+        return TestResult::Fail("setup: no realtime task that keeps a CPU busy");
+    }
+    if !starved {
+        return TestResult::Fail("an ordinary task ran before a realtime one without the server");
+    }
+    if !served {
+        return TestResult::Fail("a realtime task starved an ordinary one");
+    }
+    if waited < 80 * MS {
+        return TestResult::Fail("the deadline server did not wait for zero laxity");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/deadline",
+    smoke_scheduler_realtime_hog_starves_nobody
 );
 
 /// Which CPUs a synchronous wake brings its wakee to (Linux
