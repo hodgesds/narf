@@ -12,17 +12,21 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_lib::mutex::{Mutex, MutexGuard};
 
-use crate::netfilter::conntrack::{self, ConntrackSnapshot};
+use crate::netfilter::conntrack::{self, ConntrackSnapshot, TcpSnapshot};
 use crate::netfilter::filter::{Filter, Ruleset};
 use crate::netfilter::{
-    Address, NetfilterAdminHandle, NetfilterRights, Tuple, NFPROTO_IPV4, NFPROTO_IPV6,
+    Address, L4Proto, NetfilterAdminHandle, NetfilterRights, Tuple, NFPROTO_IPV4, NFPROTO_IPV6,
     NFPROTO_UNSPEC,
 };
+#[cfg(any(test, feature = "kernel-test"))]
+use crate::netlink_dump::NoSocket;
+use crate::netlink_dump::{Callback, Dump, Reader, Skb, Walk};
 use crate::netlink_nft::{
     self, Message, Transaction, EINVAL, EMLINK, ENOENT, ENOMEM, EOPNOTSUPP, EPERM,
 };
@@ -31,6 +35,7 @@ const NLMSG_HDRLEN: usize = 16;
 /// Types below are netlink's own (`NLMSG_MIN_TYPE`).
 const NLMSG_MIN_TYPE: u16 = 0x10;
 const NLMSG_ERROR: u16 = 2;
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) const NLMSG_DONE: u16 = 3;
 const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
 const NFNL_MSG_BATCH_END: u16 = 0x11;
@@ -38,7 +43,6 @@ pub(crate) const NLM_F_REQUEST: u16 = 1;
 pub(crate) const NLM_F_MULTI: u16 = 2;
 pub(crate) const NLM_F_ACK: u16 = 4;
 pub(crate) const NLM_F_ECHO: u16 = 8;
-pub(crate) const NLM_F_DUMP_INTR: u16 = 0x10;
 pub(crate) const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_CAPPED: u16 = 0x100;
 pub(crate) const NLM_F_REPLACE: u16 = 0x100;
@@ -57,8 +61,16 @@ const IPCTNL_MSG_CT_GET: u16 = 1;
 const CTA_TUPLE_ORIG: u16 = 1;
 const CTA_TUPLE_REPLY: u16 = 2;
 const CTA_STATUS: u16 = 3;
+const CTA_PROTOINFO: u16 = 4;
 const CTA_TIMEOUT: u16 = 7;
+const CTA_USE: u16 = 11;
 const CTA_ID: u16 = 12;
+const CTA_PROTOINFO_TCP: u16 = 1;
+const CTA_PROTOINFO_TCP_STATE: u16 = 1;
+const CTA_PROTOINFO_TCP_WSCALE_ORIGINAL: u16 = 2;
+const CTA_PROTOINFO_TCP_WSCALE_REPLY: u16 = 3;
+const CTA_PROTOINFO_TCP_FLAGS_ORIGINAL: u16 = 4;
+const CTA_PROTOINFO_TCP_FLAGS_REPLY: u16 = 5;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_TUPLE_PROTO: u16 = 2;
 const CTA_IP_V4_SRC: u16 = 1;
@@ -74,9 +86,6 @@ const IPS_CONFIRMED: u32 = 1 << 3;
 const ERANGE: i32 = 34;
 const ERESTART: i32 = 85;
 const NLA_TYPE_MASK: u16 = !(3 << 14);
-/// About as many bytes, and as many messages, of a dump are made at a time.
-const DUMP_BYTES: usize = 16 * 1024;
-const DUMP_MESSAGES: usize = 64;
 
 /// What a request does in the name of the task that sent it.
 pub trait Sender {
@@ -160,8 +169,7 @@ fn address_attr<A: Address>() -> u16 {
 }
 
 /// The attribute type of the identifier in `CTA_TUPLE_PROTO` for ICMP and
-/// ICMPv6; those of the message's type and code are the next. Other protocols
-/// have ports.
+/// ICMPv6; those of the message's type and code are the next.
 fn icmp_attr(proto_num: u8) -> Option<u16> {
     match proto_num {
         1 => Some(CTA_PROTO_ICMP_ID),
@@ -170,8 +178,14 @@ fn icmp_attr(proto_num: u8) -> Option<u16> {
     }
 }
 
-/// `ctnetlink_dump_tuples`. The "ports" of an ICMP flow are the type and code
-/// and the identifier.
+/// Whether a tuple of protocol `proto_num` has ports. One without a tracker of its
+/// own has only its number.
+fn has_ports(proto_num: u8) -> bool {
+    matches!(L4Proto::from_u8(proto_num), L4Proto::Tcp | L4Proto::Udp)
+}
+
+/// `ctnetlink_dump_tuples`. An ICMP tuple has the type and code of the message
+/// in place of the source port and the identifier in place of the other.
 fn tuple<A: Address + AsRef<[u8]>>(
     src: A,
     dst: A,
@@ -189,13 +203,37 @@ fn tuple<A: Address + AsRef<[u8]>>(
         push_attr(&mut proto, id, &dport.to_be_bytes());
         push_attr(&mut proto, id + 1, &[kind]);
         push_attr(&mut proto, id + 2, &[code]);
-    } else {
+    } else if has_ports(proto_num) {
         push_attr(&mut proto, CTA_PROTO_SRC_PORT, &sport.to_be_bytes());
         push_attr(&mut proto, CTA_PROTO_DST_PORT, &dport.to_be_bytes());
     }
     let mut out = Vec::new();
     push_attr(&mut out, CTA_TUPLE_IP | NLA_F_NESTED, &ip);
     push_attr(&mut out, CTA_TUPLE_PROTO | NLA_F_NESTED, &proto);
+    out
+}
+
+/// `tcp_to_nlattr`.
+fn tcp_protoinfo(tcp: &TcpSnapshot) -> Vec<u8> {
+    let mut info = Vec::new();
+    push_attr(&mut info, CTA_PROTOINFO_TCP_STATE, &[tcp.state]);
+    let scales = [
+        CTA_PROTOINFO_TCP_WSCALE_ORIGINAL,
+        CTA_PROTOINFO_TCP_WSCALE_REPLY,
+    ];
+    for (kind, scale) in scales.into_iter().zip(tcp.scale) {
+        push_attr(&mut info, kind, &[scale]);
+    }
+    let flags = [
+        CTA_PROTOINFO_TCP_FLAGS_ORIGINAL,
+        CTA_PROTOINFO_TCP_FLAGS_REPLY,
+    ];
+    for (kind, flags) in flags.into_iter().zip(tcp.flags) {
+        // `struct nf_ct_tcp_flags`, whose mask is for changes.
+        push_attr(&mut info, kind, &[flags, 0]);
+    }
+    let mut out = Vec::new();
+    push_attr(&mut out, CTA_PROTOINFO_TCP | NLA_F_NESTED, &info);
     out
 }
 
@@ -230,7 +268,14 @@ fn encode_entry<A: Address + AsRef<[u8]>>(
     }
     push_attr(&mut body, CTA_STATUS, &status.to_be_bytes());
     push_attr(&mut body, CTA_TIMEOUT, &entry.timeout.to_be_bytes());
+    if let Some(tcp) = &entry.tcp {
+        push_attr(&mut body, CTA_PROTOINFO | NLA_F_NESTED, &tcp_protoinfo(tcp));
+    }
     push_attr(&mut body, CTA_ID, &(entry.id as u32).to_be_bytes());
+    // A query holds the flow that it found; a dump goes through the table and
+    // holds none.
+    let users = entry.use_count.saturating_sub(u32::from(multipart));
+    push_attr(&mut body, CTA_USE, &users.to_be_bytes());
     frame(
         (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW,
         if multipart { NLM_F_MULTI } else { 0 },
@@ -274,8 +319,10 @@ where
         let kind = *find_attr(proto, id + 1)?.first()?;
         let code = *find_attr(proto, id + 2)?.first()?;
         (u16::from_be_bytes([kind, code]), word(id)?)
-    } else {
+    } else if has_ports(proto_num) {
         (word(CTA_PROTO_SRC_PORT)?, word(CTA_PROTO_DST_PORT)?)
+    } else {
+        (0, 0)
     };
     Some(Tuple {
         src_ip,
@@ -342,7 +389,7 @@ impl<'a> Request<'a> {
 
 /// The ruleset of namespace `net_ns_id` as it is now, to list it. That makes
 /// no state for a namespace that has none.
-fn current_ruleset(net_ns_id: u64) -> Ruleset {
+pub(crate) fn current_ruleset(net_ns_id: u64) -> Ruleset {
     if net_ns_id == 0 {
         return crate::netfilter::filter::filter().fork().1;
     }
@@ -380,108 +427,57 @@ fn get_conntrack(net_ns_id: u64, message: Message<'_>, seq: u32) -> Result<Vec<u
     }
 }
 
-/// What a [`Dump`] lists.
-enum Listed {
-    /// The ruleset of a namespace.
-    Nftables {
-        net_ns_id: u64,
-        dump: netlink_nft::Dump,
-    },
-    /// The IPv4 flows of a namespace, then the IPv6 ones: which are left, and
-    /// the number of the next.
-    Flows {
-        net_ns_id: u64,
-        ipv4: bool,
-        ipv6: bool,
-        next: u64,
-    },
-}
-
-/// A listing whose reader has not seen its end (`struct netlink_callback`). It
-/// is made as it is read, so that it takes no more memory than its reader has
-/// room for, and keeps nothing else for a reader that does not come back.
-pub struct Dump {
+/// The IPv4 flows of a namespace, then the IPv6 ones (`ctnetlink_dump_table`):
+/// which are left, and the number of the next.
+struct Flows {
+    net_ns_id: u64,
     seq: u32,
-    listed: Listed,
-    ended: bool,
+    ipv4: bool,
+    ipv6: bool,
+    next: u64,
 }
 
-impl core::fmt::Debug for Dump {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Dump")
-            .field("seq", &self.seq)
-            .field("ended", &self.ended)
-            .finish_non_exhaustive()
+impl Flows {
+    /// Put `flows` into `skb`, until one does not fit: that is the next then.
+    fn put<A: Address + AsRef<[u8]>>(
+        &mut self,
+        flows: &[ConntrackSnapshot<A>],
+        behind: u64,
+        skb: &mut Skb,
+    ) -> Result<(), i32> {
+        for flow in flows {
+            self.next = flow.id;
+            skb.put(&encode_entry(flow, self.seq, true), 0)?;
+        }
+        self.next = behind;
+        Ok(())
     }
 }
 
-impl Dump {
-    /// `netlink_dump`: the next messages, `NLMSG_DONE` behind the last.
-    pub fn fill(&mut self, sender: &dyn Sender) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut bytes = 0;
-        while !self.ended && bytes < DUMP_BYTES && out.len() < DUMP_MESSAGES {
-            let made = out.len();
-            self.more(&mut out);
-            bytes += out[made..].iter().map(Vec::len).sum::<usize>();
-            sender.rest();
-        }
-        out
+impl Walk for Flows {
+    fn min_dump_alloc(&self) -> usize {
+        // A conntrack entry with both tuples and counters.
+        4096
     }
 
-    /// Whether [`Self::fill`] has given the last message.
-    pub fn ended(&self) -> bool {
-        self.ended
-    }
-
-    /// Add a few messages, or none, to `out`.
-    fn more(&mut self, out: &mut Vec<Vec<u8>>) {
-        let seq = self.seq;
-        let mut flags = NLM_F_MULTI;
-        let mut errno = 0;
-        match &mut self.listed {
-            Listed::Nftables { net_ns_id, dump } => {
-                let ruleset = current_ruleset(*net_ns_id);
-                match dump.next_of(&ruleset) {
-                    Ok(Some(message)) => {
-                        out.push(message);
-                        return;
-                    }
-                    Ok(None) => {}
-                    Err(error) => errno = error,
-                }
-                flags |= dump.interrupted(&ruleset);
+    fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
+        while self.ipv4 {
+            let mut behind = self.next;
+            match conntrack::page_in(self.net_ns_id, &mut behind) {
+                Some(flows) => self.put(&flows, behind, skb)?,
+                None => (self.ipv4, self.next) = (false, 0),
             }
-            Listed::Flows {
-                net_ns_id,
-                ipv4,
-                ipv6,
-                next,
-            } => {
-                if *ipv4 {
-                    match conntrack::page_in(*net_ns_id, next) {
-                        Some(flows) => {
-                            out.extend(flows.iter().map(|flow| encode_entry(flow, seq, true)));
-                        }
-                        None => (*ipv4, *next) = (false, 0),
-                    }
-                    return;
-                }
-                if *ipv6 {
-                    match conntrack::page6_in(*net_ns_id, next) {
-                        Some(flows) => {
-                            out.extend(flows.iter().map(|flow| encode_entry(flow, seq, true)));
-                        }
-                        None => *ipv6 = false,
-                    }
-                    return;
-                }
-            }
+            reader.cond_resched();
         }
-        self.ended = true;
-        // `netlink_dump_done`.
-        let result: i32 = -errno;
-        out.push(frame(NLMSG_DONE, flags, seq, &result.to_ne_bytes()));
+        while self.ipv6 {
+            let mut behind = self.next;
+            match conntrack::page6_in(self.net_ns_id, &mut behind) {
+                Some(flows) => self.put(&flows, behind, skb)?,
+                None => self.ipv6 = false,
+            }
+            reader.cond_resched();
+        }
+        Ok(())
     }
 }
 
@@ -493,16 +489,12 @@ pub enum Answer {
     /// The sender may not ask: this, and nothing for the rest of the datagram.
     Refused(Vec<Vec<u8>>),
     /// A listing to start, unless the socket still has one.
-    Dump(alloc::boxed::Box<Dump>),
+    Dump(Box<Dump>),
 }
 
 impl Answer {
-    fn dump(seq: u32, listed: Listed) -> Self {
-        Self::Dump(alloc::boxed::Box::new(Dump {
-            seq,
-            listed,
-            ended: false,
-        }))
+    fn dump(seq: u32, walk: impl Walk + 'static) -> Self {
+        Self::Dump(Dump::new(seq, Box::new(walk)))
     }
 }
 
@@ -522,21 +514,20 @@ fn answer_message(
             let answer = netlink_nft::get(&ruleset, message, request.seq, sender)?;
             Ok(match answer {
                 netlink_nft::Answer::Messages(messages) => Answer::Messages(messages),
-                netlink_nft::Answer::Dump(dump) => {
-                    Answer::dump(request.seq, Listed::Nftables { net_ns_id, dump })
-                }
+                netlink_nft::Answer::Dump(dump) => Answer::dump(request.seq, (net_ns_id, dump)),
             })
         }
         NFNL_SUBSYS_CTNETLINK if message.kind == IPCTNL_MSG_CT_GET => {
             if message.flags & NLM_F_DUMP != 0 {
                 let of = |family| message.family == family || message.family == NFPROTO_UNSPEC;
-                let listed = Listed::Flows {
+                let flows = Flows {
                     net_ns_id,
+                    seq: request.seq,
                     ipv4: of(NFPROTO_IPV4),
                     ipv6: of(NFPROTO_IPV6),
                     next: 0,
                 };
-                return Ok(Answer::dump(request.seq, listed));
+                return Ok(Answer::dump(request.seq, flows));
             }
             let flow = get_conntrack(net_ns_id, message, request.seq)?;
             Ok(Answer::Messages(alloc::vec![flow]))
@@ -878,11 +869,7 @@ pub(crate) fn build_replies_authorized(
                 replies.append(&mut messages);
                 break;
             }
-            Answer::Dump(mut dump) => {
-                while !dump.ended() {
-                    replies.append(&mut dump.fill(&Alone));
-                }
-            }
+            Answer::Dump(dump) => replies.append(&mut dump.into_messages(false, &NoSocket)),
         }
         if request.kind == NFNL_MSG_BATCH_BEGIN {
             break;
@@ -1013,6 +1000,89 @@ mod tests {
         "net/netlink_netfilter",
         point_query_finds_canonical_tuple_and_omits_multi_flag
     );
+
+    /// The record of the flow that `packet` begins, as a point query for it
+    /// returns it, without the headers.
+    fn record_of(packet: &mut [u8], attrs: &[u8]) -> Option<Vec<u8>> {
+        use crate::netfilter::{HookPoint, PktCtx, Verdict};
+        conntrack::__reset_for_test();
+        let verdict = conntrack::conntrack_hook(&mut PktCtx::new_ipv4(
+            HookPoint::LocalOut,
+            "",
+            "eth0",
+            packet,
+        ));
+        let mut body = alloc::vec![NFPROTO_IPV4, 0, 0, 0];
+        push_attr(&mut body, CTA_TUPLE_ORIG | NLA_F_NESTED, attrs);
+        let kind = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET;
+        let replies = build_replies(&frame(kind, NLM_F_REQUEST, 79, &body));
+        conntrack::__reset_for_test();
+        let reply = replies.into_iter().next()?;
+        let is_record =
+            reply[4..6] == ((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW).to_ne_bytes();
+        (verdict == Verdict::Accept && is_record).then(|| reply[NLMSG_HDRLEN + 4..].to_vec())
+    }
+
+    /// `ctnetlink_fill_info`: the record of a connection says how it stands,
+    /// and that of a ping has the ICMP fields in its tuple.
+    fn records_say_what_is_tracked() -> narf_kernel_test::TestResult {
+        let (us, them) = ([192, 0, 2, 1], [198, 51, 100, 2]);
+        let datagram = |proto: u8, l4: &[u8]| {
+            let mut packet = alloc::vec![0u8; 20];
+            packet[0] = 0x45;
+            packet[3] = 20 + l4.len() as u8;
+            packet[9] = proto;
+            packet[12..16].copy_from_slice(&us);
+            packet[16..20].copy_from_slice(&them);
+            packet.extend_from_slice(l4);
+            packet
+        };
+        // A SYN from port 4242 to port 443 that offers to scale by 7.
+        let mut syn = [0u8; 24];
+        syn[..2].copy_from_slice(&4242u16.to_be_bytes());
+        syn[2..4].copy_from_slice(&443u16.to_be_bytes());
+        syn[12] = 0x60;
+        syn[13] = 0x02;
+        syn[14] = 4;
+        syn[20..].copy_from_slice(&[3, 3, 7, 1]);
+        let attrs = tuple(us, them, 4242, 443, 6);
+        let Some(record) = record_of(&mut datagram(6, &syn), &attrs) else {
+            return narf_kernel_test::TestResult::Fail("no record of the connection");
+        };
+        narf_kernel_test::kt_assert_eq!(
+            find_attr(&record, CTA_STATUS),
+            Some(&IPS_CONFIRMED.to_be_bytes()[..])
+        );
+        let info =
+            find_attr(&record, CTA_PROTOINFO).and_then(|info| find_attr(info, CTA_PROTOINFO_TCP));
+        let of = |kind: u16| info.and_then(|info| find_attr(info, kind));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_STATE), Some(&[1][..]));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_WSCALE_ORIGINAL), Some(&[7][..]));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_WSCALE_REPLY), Some(&[0][..]));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_FLAGS_ORIGINAL), Some(&[1, 0][..]));
+        narf_kernel_test::kt_assert_eq!(of(CTA_PROTOINFO_TCP_FLAGS_REPLY), Some(&[0, 0][..]));
+
+        let mut ping = [8, 0, 0, 0, 0x12, 0x34, 0, 1];
+        let sum = crate::pkt::ip_checksum(&ping);
+        ping[2..4].copy_from_slice(&sum.to_be_bytes());
+        let attrs = tuple(us, them, 0x0800, 0x1234, 1);
+        let Some(record) = record_of(&mut datagram(1, &ping), &attrs) else {
+            return narf_kernel_test::TestResult::Fail("no record of the ping");
+        };
+        narf_kernel_test::kt_assert!(find_attr(&record, CTA_PROTOINFO).is_none());
+        narf_kernel_test::kt_assert_eq!(find_attr(&record, CTA_USE), Some(&2u32.to_be_bytes()[..]));
+        let answer = find_attr(&record, CTA_TUPLE_REPLY)
+            .and_then(|tuple| find_attr(tuple, CTA_TUPLE_PROTO))
+            .unwrap_or(&[]);
+        narf_kernel_test::kt_assert_eq!(find_attr(answer, CTA_PROTO_ICMP_ID + 1), Some(&[0][..]));
+        narf_kernel_test::kt_assert_eq!(
+            find_attr(answer, CTA_PROTO_ICMP_ID),
+            Some(&[0x12, 0x34][..])
+        );
+        narf_kernel_test::kt_assert!(find_attr(answer, CTA_PROTO_SRC_PORT).is_none());
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/netlink_netfilter", records_say_what_is_tracked);
 
     /// `ctnetlink_dump_tuples_ip` and `icmpv6_tuple_to_nlattr`: an ICMPv6 flow
     /// is listed in its own family and in all, and found by its tuple.

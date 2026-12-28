@@ -28,9 +28,11 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::netlink_dump::behind;
 use crate::pkt_ipv6::{
     self, append_nd_option, iter_nd_options, neighbor_advertisement, neighbor_solicitation,
     router_solicitation, ICMPV6_NEIGHBOR_ADVERTISEMENT, ICMPV6_NEIGHBOR_SOLICITATION,
@@ -102,6 +104,15 @@ struct NamespacedNeigh {
 }
 
 impl NamespacedNeigh {
+    /// The neighbour with the state that it has now.
+    fn shown(&self, now_ns: u64) -> Neigh {
+        let mut neigh = self.neigh.clone();
+        if neigh.state == NeighState::Reachable && !self.connected(now_ns) {
+            neigh.state = NeighState::Stale;
+        }
+        neigh
+    }
+
     fn new(net_ns_id: u64, neigh: Neigh, now_ns: u64) -> Self {
         Self {
             net_ns_id,
@@ -212,7 +223,7 @@ struct NeighUpdate {
     create: bool,
 }
 
-static NEIGH: IrqSafeSpinLock<Vec<NamespacedNeigh>> = IrqSafeSpinLock::new(Vec::new());
+static NEIGH: IrqSafeSpinLock<TcbVec<NamespacedNeigh>> = IrqSafeSpinLock::new(TcbVec::new());
 
 fn now_ns() -> u64 {
     narf_scheduler::narf_time::monotonic_ns()
@@ -231,7 +242,10 @@ fn iface_namespace(iface: &str) -> u64 {
 /// LINUX-GAP: `neigh_alloc` refuses the new neighbour if no other can go
 /// ("neighbor table overflow"), which lets whoever fills the table keep
 /// everybody else from reaching a new neighbour.
-fn make_room(table: &mut Vec<NamespacedNeigh>, now_ns: u64) -> Option<FailedNeigh> {
+fn make_room(
+    table: &mut narf_lib::tcb_arena::TcbVec<NamespacedNeigh>,
+    now_ns: u64,
+) -> Option<FailedNeigh> {
     if table.len() < GC_THRESH3 {
         return None;
     }
@@ -393,6 +407,7 @@ pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8
     if let Some(ha) = crate::wireguard::device::noarp_ha(iface)
         .or_else(|| crate::xfrm::dev::noarp_ha(iface))
         .or_else(|| crate::tun_pi::noarp_ha(iface))
+        .or_else(|| crate::ipvlan::noarp_ha(iface))
     {
         return Some(ha);
     }
@@ -430,13 +445,32 @@ pub fn neigh_list_in(net_ns_id: u64) -> Vec<Neigh> {
         .lock()
         .iter()
         .filter(|e| e.net_ns_id == net_ns_id)
-        .map(|e| {
-            let mut neigh = e.neigh.clone();
-            if neigh.state == NeighState::Reachable && !e.connected(now) {
-                neigh.state = NeighState::Stale;
-            }
-            neigh
+        .map(|e| e.shown(now))
+        .collect()
+}
+
+/// The next few of [`neigh_list_in`], each with its number: behind the one with
+/// the address `last`, which had the number `index`, or the first ones.
+pub(crate) fn neigh_list_from(
+    net_ns_id: u64,
+    index: usize,
+    last: Option<[u8; 16]>,
+) -> Vec<(usize, Neigh)> {
+    const TAKEN: usize = 32;
+    let now = now_ns();
+    let neighs = NEIGH.lock();
+    let from = last.map_or(0, |last| {
+        behind(&neighs, index, |e| {
+            e.net_ns_id == net_ns_id && e.neigh.ip == last
         })
+    });
+    neighs
+        .iter()
+        .enumerate()
+        .skip(from)
+        .filter(|(_, e)| e.net_ns_id == net_ns_id)
+        .take(TAKEN)
+        .map(|(at, e)| (at, e.shown(now)))
         .collect()
 }
 
@@ -579,7 +613,7 @@ struct NamespacedRouter {
     router: DefaultRouter,
 }
 
-static ROUTERS: IrqSafeSpinLock<Vec<NamespacedRouter>> = IrqSafeSpinLock::new(Vec::new());
+static ROUTERS: IrqSafeSpinLock<TcbVec<NamespacedRouter>> = IrqSafeSpinLock::new(TcbVec::new());
 
 pub fn routers() -> Vec<DefaultRouter> {
     routers_in(0)
@@ -1176,6 +1210,21 @@ pub fn __reset_for_test() {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     NEIGH.lock().retain(|entry| entry.net_ns_id != net_ns_id);
     ROUTERS.lock().retain(|entry| entry.net_ns_id != net_ns_id);
+}
+
+/// `neigh_ifdown`: forget the neighbours and routers of `iface`, which was set
+/// down, and what waited for an answer.
+pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
+    let of_device = |ns: u64, name: &str| ns == net_ns_id && name == iface;
+    NEIGH
+        .lock()
+        .retain(|entry| !of_device(entry.net_ns_id, &entry.neigh.iface));
+    ROUTERS
+        .lock()
+        .retain(|entry| !of_device(entry.net_ns_id, &entry.router.iface));
+    if iface != "lo" {
+        crate::ipv6_stack::remove_interface(iface);
+    }
 }
 
 /// Forget the neighbours and routers of an interface that is unregistered.

@@ -71,7 +71,10 @@ fn accept(
     mailbox: &Mailbox,
     gt: &mut GuCGt<Window, Arena>,
     now: u64,
-) -> (Arc<UserContext>, Arc<CompletionFence>) {
+) -> (
+    narf_lib::tcb_arena::TcbArc<UserContext>,
+    narf_lib::tcb_arena::TcbArc<CompletionFence>,
+) {
     let mut call = core::pin::pin!(file.ioctl_user(abi::GEM_EXECBUFFER2_WR, 64, user));
     assert_eq!(
         call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
@@ -606,7 +609,10 @@ fn smoke_i915_capture_shared_policy_all_engine_members_and_normal_state_save() -
                 previous = Some(context);
                 continue;
             }
-            assert!(Arc::ptr_eq(previous.as_ref().unwrap(), &context));
+            assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+                previous.as_ref().unwrap(),
+                &context
+            ));
             let registered = armed(&mut gt, &w, &fence, now + 1);
             let base = *registered.values().next().unwrap();
             assert_eq!(w.0.borrow().memory[&base].borrow()[0x1800 / 4], 0x51a7ca23);
@@ -647,7 +653,9 @@ fn smoke_i915_capture_prime_async_cancel_and_exact_terminal_ownership() -> TestR
         assert_eq!(source.dispatch_card(card, cmd, 64, &user), Some(Ok(0)))
     });
     let objects = original.map(|handle| source.gem.object(handle).unwrap());
-    let weak = objects.each_ref().map(Arc::downgrade);
+    let weak = objects
+        .each_ref()
+        .map(narf_lib::tcb_arena::TcbArc::downgrade);
     let file = crate::drm_devfs_bridge::DriDir
         .lookup(&alloc::format!("renderD{}", card + 128))
         .and_then(crate::drm_devfs_bridge::open_node)
@@ -660,8 +668,8 @@ fn smoke_i915_capture_prime_async_cancel_and_exact_terminal_ownership() -> TestR
         .each_ref()
         .map(|export| file.drm_prime_import_file(export).unwrap());
     assert_eq!(file.drm_prime_import_file(&exported[1]), Ok(handles[1]));
-    let prior_code = Arc::new(CompletionFence::new());
-    let prior_data = Arc::new(CompletionFence::new());
+    let prior_code = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
+    let prior_data = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu(&[(objects[0].clone(), true)], &prior_code).unwrap();
     reserve_gpu(&[(objects[1].clone(), true)], &prior_data).unwrap();
     let id = create(&*file, &user);
@@ -1039,7 +1047,10 @@ fn smoke_i915_capture_storage_refusals_precede_context_and_dma_publication() -> 
     let object = source.gem.object(owned).unwrap();
     assert!(object.vm_owner().is_some());
     let imported = file.gem.import(&object).unwrap();
-    assert!(Arc::ptr_eq(&object, &file.gem.object(imported).unwrap()));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+        &object,
+        &file.gem.object(imported).unwrap()
+    ));
     refuse(imported, false);
     match source
         .gem
@@ -1053,14 +1064,12 @@ fn smoke_i915_capture_storage_refusals_precede_context_and_dma_publication() -> 
         }
     }
     *user.mapping.lock() = Some(
-        file.gem
-            .object(handles[1])
-            .unwrap()
-            .backing(0, 4096)
+        crate::intel_gpu_gem::GemObject::backing(&file.gem.object(handles[1]).unwrap(), 0, 4096)
             .unwrap(),
     );
     let pinned =
-        GemObject::from_user_pins(user.pin_user_pages(0x4000, 1, true).unwrap(), 0x18).unwrap();
+        GemObject::from_user_pins(user.pin_user_pages(0x4000, 1, true).unwrap().into(), 0x18)
+            .unwrap();
     assert!(pinned.is_userptr());
     refuse(file.gem.import(&pinned).unwrap(), true); // existing ASYNC pin refusal
     let frame = narf_memory::frame::alloc_pages_on(0, 1).unwrap();
@@ -1141,7 +1150,7 @@ kernel_test_in!(
 
 struct Output {
     wire: User,
-    fences: IrqSafeSpinLock<Vec<Arc<dyn DrmFence>>>,
+    fences: SharedRegistryLock<Vec<Arc<dyn DrmFence>>>,
     fail: core::sync::atomic::AtomicBool,
 }
 impl IoctlContext for Output {
@@ -1176,7 +1185,7 @@ fn smoke_i915_capture_faultable_output_rollback_and_exact_native_fence() -> Test
     let file = RenderFile::new();
     let user = Output {
         wire: User::new(),
-        fences: IrqSafeSpinLock::new(Vec::new()),
+        fences: SharedRegistryLock::new(Vec::new()),
         fail: core::sync::atomic::AtomicBool::new(true),
     };
     let handles = make_buffers(&user.wire, |cmd| {
@@ -1238,7 +1247,7 @@ fn smoke_i915_capture_faultable_output_rollback_and_exact_native_fence() -> Test
         (17u64 << 32) | 0x12345678
     );
     let exported = user.fences.lock().pop().unwrap();
-    let exact: Arc<dyn DrmFence> = fence.clone();
+    let exact: Arc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
     assert!(Arc::ptr_eq(&exported, &exact));
     armed(&mut gt, &w, &fence, 601);
     let bytes = capture(&gt, &w, 59);

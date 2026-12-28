@@ -48,7 +48,9 @@ impl Plan {
         future: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
         let gains = self.qualification.gains()?;
-        let mut future = core::pin::pin!(future);
+        // Type-erased heap future (#4035): polling the caller's future
+        // inline inlined its whole state machine into this frame.
+        let mut future = crate::future_heap::build(move || future);
         core::future::poll_fn(|cx| {
             self.qualification
                 .invoke(gains, || future.as_mut().poll(cx))
@@ -87,7 +89,9 @@ impl Program {
         result
     }
     async fn fence<T>(&self, future: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-        let mut future = core::pin::pin!(future);
+        // Type-erased heap future (#4035): polling the caller's future
+        // inline inlined its whole state machine into this frame.
+        let mut future = crate::future_heap::build(move || future);
         core::future::poll_fn(|cx| {
             self.invoke(|| future.as_mut().poll(cx))
                 .unwrap_or_else(|e| Poll::Ready(Err(e)))

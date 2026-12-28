@@ -792,10 +792,13 @@ fn smoke_btrfs_bad_orphan_does_not_block_reclamation() -> TestResult {
     }
     // The bad orphan still holds a directory entry item, which its
     // eviction must refuse rather than leave pointing at nothing.
-    let entry = Edit::Upsert(
-        BtrfsKey::new(bad_ino, format::DIR_INDEX_KEY, 2),
-        alloc::vec![0u8; 64],
-    );
+    let mut body = alloc::vec![0u8; 31];
+    body[..8].copy_from_slice(&good_ino.to_le_bytes());
+    body[8] = format::INODE_ITEM_KEY;
+    body[27] = 1; // name_len
+    body[29] = format::FT_REG_FILE;
+    body[30] = b'x';
+    let entry = Edit::Upsert(BtrfsKey::new(bad_ino, format::DIR_INDEX_KEY, 2), body);
     if !matches!(
         poll_once(crate::write::__test_stage_fs_edits(&vol, &[entry])),
         Some(Ok(()))

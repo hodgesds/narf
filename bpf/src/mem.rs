@@ -354,7 +354,7 @@ pub fn declined_count() -> usize {
 
 // ── the sleepable (heap) stack ──────────────────────────────────────
 
-/// A heap stack owned by the program's future.
+/// A BPF-keyed stack owned by the program's future.
 ///
 /// Sleepable programs cannot use the per-CPU region: another task may run on
 /// this CPU while the program is parked at an await. Allocating here is
@@ -365,7 +365,12 @@ pub struct HeapStack {
     /// Interior mutability because [`BpfStack::acquire`] takes `&self` — the
     /// per-CPU provider has no other option, and one trait for both keeps the
     /// interpreter from branching on which stack it was handed.
-    bytes: UnsafeCell<alloc::boxed::Box<[u8]>>,
+    /// BPF-keyed storage (map-storage window), not general heap:
+    /// the sleepable stack is program memory and carries the BPF
+    /// key like the per-CPU stack region. Access runs inside the
+    /// BPF scope (`run_sleepable` re-enters per poll); `acquire`
+    /// opens the storage scope for its zeroing.
+    bytes: UnsafeCell<crate::storage::KeyedVec<u8>>,
     len: usize,
 }
 
@@ -380,7 +385,11 @@ impl HeapStack {
     #[must_use]
     pub fn new(bytes: usize) -> Self {
         Self {
-            bytes: UnsafeCell::new(alloc::vec![0u8; bytes].into_boxed_slice()),
+            // Infallible signature kept: the heap allocation this
+            // replaces panicked on exhaustion the same way.
+            bytes: UnsafeCell::new(
+                crate::storage::KeyedVec::zeroed(bytes).expect("sleepable BPF stack allocation"),
+            ),
             len: bytes,
         }
     }
@@ -405,6 +414,7 @@ impl BpfStack for HeapStack {
         if bytes > self.len {
             return None;
         }
+        let _storage = crate::storage::enter_storage();
         // SAFETY: the returned `StackFrame` borrows `self` for its whole
         // life, so a second `acquire` cannot overlap it, and `HeapStack` is
         // not `Sync` (the `UnsafeCell` sees to that) so no other thread holds

@@ -24,12 +24,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::classifier::{count_xdp_tx_drop, ClassifyError, XdpProgram};
 use super::xdp_buff::XdpFrame;
 use super::xdp_frame::{XdpFrameBuf, XdpFrameSeg, XdpMemType};
+use crate::iface::DevUid;
 
 // ── uapi ────────────────────────────────────────────────────────────
 
@@ -200,7 +202,7 @@ struct DevXdp {
     slots: [Option<XdpSlot>; 3],
 }
 
-static DEVS: IrqSafeSpinLock<Vec<DevXdp>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: IrqSafeSpinLock<TcbVec<DevXdp>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Whether any generic (`XDP_MODE_SKB`) program is attached anywhere, so the
 /// stack's RX path skips the lookup entirely when none is.
 static SKB_ANY: AtomicBool = AtomicBool::new(false);
@@ -520,8 +522,8 @@ fn dev_xdp_install(
                 "Native and generic XDP can't be active at the same time",
             ));
         }
-        let bound = prog.map_or(0, |p| p.dev_bound_ifindex());
-        if bound != 0 && crate::iface::ifindex_of(iface) != Some(bound) {
+        let bound = prog.map_or(0, |p| p.dev_bound_uid());
+        if bound != 0 && crate::iface::uid_of(iface).map(DevUid::raw) != Some(bound) {
             return Err(attach_err(EINVAL, "Program bound to different device"));
         }
         if bound != 0 && mode == XdpMode::Skb {
@@ -600,11 +602,11 @@ fn dev_xdp_attach_locked(iface: &str, req: XdpAttachReq) -> Result<(), ClassifyE
     }
     // Don't allow if an upper device already has a program
     // (`netdev_for_each_upper_dev_rcu`).
-    let uppers = crate::iface::ifindex_of(iface)
+    let uppers = crate::iface::uid_of(iface)
         .map(crate::netdev_adj::netdev_upper_devs)
         .unwrap_or_default();
     for upper in uppers {
-        let Some(upper) = crate::iface::lookup_ifindex(upper) else {
+        let Some(upper) = crate::iface::lookup_uid(upper) else {
             continue;
         };
         if dev_xdp_prog_count(&upper.name) > 0 {
@@ -784,6 +786,7 @@ pub fn xdp_ok_fwd_dev(target: &crate::iface::NetIfaceSnapshot, pktlen: usize) ->
 #[derive(Clone)]
 pub struct XdpRedirectTarget {
     pub dev: Arc<dyn XdpDevice>,
+    /// The device, as [`crate::iface::lookup_port`] takes it.
     pub ifindex: u32,
 }
 
@@ -818,7 +821,8 @@ fn xdp_enqueue_check(
 
 /// `xdp_do_redirect` for a `bpf_redirect(ifindex)` (`BPF_MAP_TYPE_UNSPEC`,
 /// `dev_xdp_enqueue`) of a frame of `len` bytes: `-EINVAL` for an unknown
-/// ifindex, else [`xdp_enqueue_check`]'s errno. `Ok` is the queued target;
+/// ifindex, else [`xdp_enqueue_check`]'s errno. `ifindex` is the target as
+/// [`crate::iface::lookup_port`] takes it. `Ok` is the queued target;
 /// the redirect has succeeded from here on (the driver counts
 /// `xdp_redirect`) and [`xdp_do_flush`] sends it.
 pub fn xdp_do_redirect(
@@ -826,7 +830,7 @@ pub fn xdp_do_redirect(
     len: usize,
     has_frags: bool,
 ) -> Result<XdpRedirectTarget, i32> {
-    let Some(target) = crate::iface::lookup_ifindex(ifindex) else {
+    let Some(target) = crate::iface::lookup_port(ifindex) else {
         return Err(-EINVAL);
     };
     let dev = xdp_enqueue_check(&target, len, has_frags)?;
@@ -895,7 +899,7 @@ pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
     if totalsize > SKB_WITH_OVERHEAD_PAGE {
         return None;
     }
-    let page = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let page = narf_io::alloc_staging(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
     let base = page.cpu_mut_ptr_at::<u8>(0);
     // SAFETY: the fresh page holds 4096 >= totalsize bytes and does not
     // overlap the frame's memory.
@@ -903,7 +907,7 @@ pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
     let headroom = totalsize - xdpf.data_seg().len as usize;
     let data = XdpFrameSeg {
         cpu: base as usize + headroom,
-        dma: page.dma_addr().raw() + headroom as u64,
+        dma: 0,
         len: xdpf.data_seg().len,
     };
     // SAFETY: `data` and the headroom in front of it are inside `page`,
@@ -932,7 +936,7 @@ pub fn xdp_frame_copy(frame: &XdpFrame<'_>, dev_rx: u32) -> Option<XdpFrameBuf> 
     if HEADROOM + len > SKB_WITH_OVERHEAD_PAGE {
         return None;
     }
-    let page = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let page = narf_io::alloc_staging(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
     let base = page.cpu_mut_ptr_at::<u8>(0);
     let mut at = HEADROOM;
     for part in core::iter::once(frame.data).chain(frame.frags().iter().copied()) {
@@ -943,7 +947,7 @@ pub fn xdp_frame_copy(frame: &XdpFrame<'_>, dev_rx: u32) -> Option<XdpFrameBuf> 
     }
     let data = XdpFrameSeg {
         cpu: base as usize + HEADROOM,
-        dma: page.dma_addr().raw() + HEADROOM as u64,
+        dma: 0,
         len: len as u32,
     };
     // SAFETY: the data and its headroom lie in `page`, which the frame owns.
@@ -1010,11 +1014,11 @@ pub fn xdp_redirect(ifindex: u32, frame: &[u8]) -> Result<(), i32> {
 /// then `generic_xdp_tx` — the target's ordinary transmit (a refused send is
 /// a drop, counted). Linux needs no XDP features here.
 pub fn xdp_do_generic_redirect(ifindex: u32, frame: &[u8]) -> Result<(), i32> {
-    let Some(target) = crate::iface::lookup_ifindex(ifindex) else {
+    let Some(target) = crate::iface::lookup_port(ifindex) else {
         return Err(-EINVAL);
     };
     xdp_ok_fwd_dev(&target, frame.len())?;
-    if crate::iface::send_on_ifindex(ifindex, frame).is_err() {
+    if crate::iface::send_on_in(target.net_ns_id, &target.name, frame).is_err() {
         count_xdp_tx_drop();
     }
     Ok(())

@@ -55,6 +55,7 @@ pub mod psi;
 pub mod rdma;
 pub mod root_flags;
 
+use crate::tcb_map::{ArenaString, TcbMap, TcbSet};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -147,8 +148,12 @@ static NEXT_CGROUP_INO: core::sync::atomic::AtomicU64 =
 static NEXT_CGROUP_ATTR_INO: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0x3000_0000);
 
-/// Linux `cgroup_mutex`: one change of the tree at a time, so that a limit of the
-/// hierarchy is compared with what the `mkdir` before has counted.
+/// Linux `cgroup_mutex`: one change at a time of the tree, of where tasks are and
+/// of which controllers a level has. A limit of the hierarchy is compared with
+/// what the `mkdir` before has counted, and a level that gets a controller has
+/// the same tasks until it has taken them over. Forks and exits do not wait for
+/// it. The settings of `cpu` and `cpuset`, for which Linux has
+/// `cfs_constraints_mutex` and `cpuset_mutex`, are written under it as well.
 static CGROUP_MUTEX: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
 
 /// Runtime toggle for the `CGEVT` populated-transition trace (kernel cmdline
@@ -191,14 +196,14 @@ pub struct Cgroup {
     /// Unique, stable inode / cgroup id (see [`NEXT_CGROUP_INO`]).
     ino: u64,
     /// Directory name (`""` for the root).
-    name: String,
+    name: ArenaString,
     /// Parent cgroup; `None` only for the root. Strong `Arc` — the tree
     /// is rooted in `CGROUP_ROOT` and is a DAG kept alive from the root.
     parent: Option<Arc<Cgroup>>,
     /// Distance from the root (root = 0). For `cgroup.max.depth`.
     depth: u64,
     /// Child cgroups by name.
-    children: IrqSafeSpinLock<BTreeMap<String, Arc<Cgroup>>>,
+    children: IrqSafeSpinLock<TcbMap<ArenaString, Arc<Cgroup>>>,
     /// How many cgroups are below this one (`nr_descendants`).
     nr_descendants: AtomicU64,
     /// How many of these there are: a set of member processes that is not
@@ -207,9 +212,9 @@ pub struct Cgroup {
     /// with its lock held, so this is never lower than what is there.
     nr_populated: AtomicU64,
     /// Pids of member processes (v2: a process is in exactly one cgroup).
-    members: IrqSafeSpinLock<BTreeSet<u64>>,
+    members: IrqSafeSpinLock<TcbSet<u64>>,
     /// Tids of member threads, for threaded cgroups.
-    threads: IrqSafeSpinLock<BTreeSet<u64>>,
+    threads: IrqSafeSpinLock<TcbSet<u64>>,
     /// Set once `"threaded"` is written to `cgroup.type`. Linux stores the
     /// same fact as `dom_cgrp != self`; the other three types ("domain",
     /// "domain threaded", "domain invalid") are derived from the tree on
@@ -225,10 +230,10 @@ pub struct Cgroup {
     /// them reads it under that lock, so nothing is added from then on.
     dead: AtomicBool,
     /// `cgroup.subtree_control`: controllers enabled for *children*.
-    enabled: IrqSafeSpinLock<BTreeSet<&'static str>>,
+    enabled: IrqSafeSpinLock<TcbSet<&'static str>>,
     /// Per-controller state active on *this* cgroup (its name is in the
     /// parent's `enabled` set). Keyed by controller name.
-    ctrl_state: IrqSafeSpinLock<BTreeMap<&'static str, Arc<dyn ControllerState>>>,
+    ctrl_state: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn ControllerState>>>,
     /// `cgroup.max.depth` / `cgroup.max.descendants` (`None` = "max").
     max_depth: IrqSafeSpinLock<Option<u64>>,
     max_descendants: IrqSafeSpinLock<Option<u64>>,
@@ -240,7 +245,7 @@ pub struct Cgroup {
     psi_enabled: AtomicBool,
     /// Its pressure group (the system's for the root).
     #[cfg(feature = "cgroup-psi")]
-    psi: Arc<narf_scheduler::psi::PsiGroup>,
+    psi: narf_lib::tcb_arena::TcbArc<narf_scheduler::psi::PsiGroup>,
     /// `cgroup.events` change generation. Bumped on every transition of
     /// a field reported by `cgroup.events` (`populated`, `frozen`). An
     /// open `cgroup.events` file (`CgroupAttrFile`) captures this value
@@ -272,7 +277,7 @@ pub struct Cgroup {
     /// INDIVIDUALLY, and Linux tracks each kernfs node separately, so a
     /// per-file entry is required rather than one owner for the whole
     /// cgroup. Absent entry = [`Self::creator`].
-    file_owners: IrqSafeSpinLock<BTreeMap<u64, (u32, u32)>>,
+    file_owners: IrqSafeSpinLock<TcbMap<u64, (u32, u32)>>,
     /// Who made the cgroup: `cgroup_add_file` gives them its interface files.
     /// Those of a controller that is enabled later have an entry in
     /// `file_owners` instead ([`Self::add_files`]).
@@ -280,7 +285,7 @@ pub struct Cgroup {
     /// The inode numbers of the interface files, by name. Lookup makes fresh
     /// `FileOps` objects, so what keeps a number the same across path walks is
     /// here; it goes with the cgroup.
-    attr_inos: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
+    attr_inos: IrqSafeSpinLock<TcbMap<&'static str, u64>>,
     /// Directory permission bits (kernfs default 0755).
     mode: IrqSafeSpinLock<u16>,
     /// Per-attribute-file permission bits, keyed by the file's inode.
@@ -293,15 +298,15 @@ pub struct Cgroup {
     /// never even reached, and the message named ownership — which is why
     /// fixing `set_owners` alone did not clear it. Absent entry = the
     /// kind-derived default from `stat()`.
-    file_modes: IrqSafeSpinLock<BTreeMap<u64, u16>>,
+    file_modes: IrqSafeSpinLock<TcbMap<u64, u16>>,
     /// The extended attributes of the directory and of its files, by inode
     /// (`kernfs_iattrs::xattrs`). They go with the cgroup.
-    xattrs: IrqSafeSpinLock<BTreeMap<u64, simple_xattr::Attrs>>,
+    xattrs: IrqSafeSpinLock<TcbMap<u64, simple_xattr::Attrs>>,
     /// `cgroup->bpf`: per-attach-type state that another subsystem hangs on
     /// this cgroup (BPF cgroup programs). Opaque here because cgroupfs sits
     /// below the BPF crate; dropped with the cgroup, as Linux's
     /// `cgroup_bpf_release` detaches a freed cgroup's programs.
-    attachments: IrqSafeSpinLock<BTreeMap<u32, CgroupAttachment>>,
+    attachments: IrqSafeSpinLock<TcbMap<u32, CgroupAttachment>>,
 }
 
 /// One entry of [`Cgroup`]'s attachment table. See [`Cgroup::attachment`].
@@ -343,20 +348,20 @@ impl Cgroup {
     fn new_root() -> Arc<Self> {
         Arc::new(Cgroup {
             ino: alloc_cgroup_ino(),
-            name: String::new(),
+            name: ArenaString::new(),
             parent: None,
             depth: 0,
-            children: IrqSafeSpinLock::new(BTreeMap::new()),
+            children: IrqSafeSpinLock::new(TcbMap::new()),
             nr_descendants: AtomicU64::new(0),
             nr_populated: AtomicU64::new(0),
-            members: IrqSafeSpinLock::new(BTreeSet::new()),
-            threads: IrqSafeSpinLock::new(BTreeSet::new()),
+            members: IrqSafeSpinLock::new(TcbSet::new()),
+            threads: IrqSafeSpinLock::new(TcbSet::new()),
             threaded: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
             kill_seq: AtomicU64::new(0),
             dead: AtomicBool::new(false),
-            enabled: IrqSafeSpinLock::new(BTreeSet::new()),
-            ctrl_state: IrqSafeSpinLock::new(BTreeMap::new()),
+            enabled: IrqSafeSpinLock::new(TcbSet::new()),
+            ctrl_state: IrqSafeSpinLock::new(TcbMap::new()),
             max_depth: IrqSafeSpinLock::new(None),
             max_descendants: IrqSafeSpinLock::new(None),
             #[cfg(feature = "cgroup-psi")]
@@ -367,13 +372,13 @@ impl Cgroup {
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
             owner: IrqSafeSpinLock::new((0, 0)),
-            file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
+            file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator: (0, 0),
-            attr_inos: IrqSafeSpinLock::new(BTreeMap::new()),
+            attr_inos: IrqSafeSpinLock::new(TcbMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
-            file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
-            xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            attachments: IrqSafeSpinLock::new(BTreeMap::new()),
+            file_modes: IrqSafeSpinLock::new(TcbMap::new()),
+            xattrs: IrqSafeSpinLock::new(TcbMap::new()),
+            attachments: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
 
@@ -382,7 +387,7 @@ impl Cgroup {
         // The child's active controllers = the parent's enabled set.
         // Build each child state, linking to the parent cgroup's state
         // for the same controller (for value inheritance) when present.
-        let mut state = BTreeMap::new();
+        let mut state = TcbMap::new();
         let enabled: Vec<_> = parent.enabled.lock().iter().copied().collect();
         for cname in enabled {
             if let Some(ctrl) = controller::find(cname) {
@@ -392,19 +397,19 @@ impl Cgroup {
         }
         Arc::new(Cgroup {
             ino: alloc_cgroup_ino(),
-            name,
+            name: ArenaString::copy_from_str(&name),
             parent: Some(parent),
             depth,
-            children: IrqSafeSpinLock::new(BTreeMap::new()),
+            children: IrqSafeSpinLock::new(TcbMap::new()),
             nr_descendants: AtomicU64::new(0),
             nr_populated: AtomicU64::new(0),
-            members: IrqSafeSpinLock::new(BTreeSet::new()),
-            threads: IrqSafeSpinLock::new(BTreeSet::new()),
+            members: IrqSafeSpinLock::new(TcbSet::new()),
+            threads: IrqSafeSpinLock::new(TcbSet::new()),
             threaded: AtomicBool::new(false),
             frozen: AtomicBool::new(false),
             kill_seq: AtomicU64::new(0),
             dead: AtomicBool::new(false),
-            enabled: IrqSafeSpinLock::new(BTreeSet::new()),
+            enabled: IrqSafeSpinLock::new(TcbSet::new()),
             ctrl_state: IrqSafeSpinLock::new(state),
             max_depth: IrqSafeSpinLock::new(None),
             max_descendants: IrqSafeSpinLock::new(None),
@@ -416,13 +421,13 @@ impl Cgroup {
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
             owner: IrqSafeSpinLock::new(creator),
-            file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
+            file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator,
-            attr_inos: IrqSafeSpinLock::new(BTreeMap::new()),
+            attr_inos: IrqSafeSpinLock::new(TcbMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
-            file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
-            xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
-            attachments: IrqSafeSpinLock::new(BTreeMap::new()),
+            file_modes: IrqSafeSpinLock::new(TcbMap::new()),
+            xattrs: IrqSafeSpinLock::new(TcbMap::new()),
+            attachments: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
 
@@ -445,11 +450,9 @@ impl Cgroup {
 
     /// The inode number of the interface file `name`.
     fn attr_ino(&self, name: &'static str) -> u64 {
-        *self
-            .attr_inos
-            .lock()
-            .entry(name)
-            .or_insert_with(|| NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed))
+        *self.attr_inos.lock().get_or_insert_with(name, || {
+            NEXT_CGROUP_ATTR_INO.fetch_add(1, Ordering::Relaxed)
+        })
     }
 
     /// The owner of the interface file whose inode is `ino`: who it was last
@@ -483,7 +486,7 @@ impl Cgroup {
     fn set_xattr(&self, ino: u64, name: &str, value: &[u8], flags: u32) -> Result<(), FsError> {
         let value = value.to_vec();
         let mut xattrs = self.xattrs.lock();
-        let old = simple_xattr::set(xattrs.entry(ino).or_default(), name, value, flags)?;
+        let old = simple_xattr::set(xattrs.get_or_insert_default(ino), name, value, flags)?;
         drop(xattrs);
         drop(old);
         Ok(())
@@ -492,7 +495,10 @@ impl Cgroup {
     /// `kernfs_xattr_get`.
     fn xattr(&self, ino: u64, name: &str) -> Result<Vec<u8>, FsError> {
         let xattrs = self.xattrs.lock();
-        let value = xattrs.get(&ino).and_then(|attrs| attrs.get(name)).cloned();
+        let value = xattrs
+            .get(&ino)
+            .and_then(|attrs| attrs.get(name))
+            .map(|v| v.as_slice().to_vec());
         value.ok_or(FsError::NotFound)
     }
 
@@ -566,11 +572,25 @@ impl Cgroup {
         &self,
         enter: impl Fn(&Cgroup) -> bool,
     ) -> impl Iterator<Item = Arc<Cgroup>> {
-        let mut stack: Vec<Arc<Cgroup>> = self.children.lock().values().rev().cloned().collect();
+        let mut stack: Vec<Arc<Cgroup>> = self
+            .children
+            .lock()
+            .entries()
+            .iter()
+            .rev()
+            .map(|(_, c)| c.clone())
+            .collect();
         core::iter::from_fn(move || loop {
             let cg = stack.pop()?;
             if enter(&cg) {
-                stack.extend(cg.children.lock().values().rev().cloned());
+                stack.extend(
+                    cg.children
+                        .lock()
+                        .entries()
+                        .iter()
+                        .rev()
+                        .map(|(_, c)| c.clone()),
+                );
                 return Some(cg);
             }
         })
@@ -601,7 +621,7 @@ impl Cgroup {
     }
 
     /// Take `id` out of `ids`, which is this cgroup's `members` or `threads`.
-    fn forget(&self, ids: &IrqSafeSpinLock<BTreeSet<u64>>, id: u64) {
+    fn forget(&self, ids: &IrqSafeSpinLock<TcbSet<u64>>, id: u64) {
         let mut ids = ids.lock();
         if ids.remove(&id) && ids.is_empty() {
             self.update_populated(false);
@@ -759,33 +779,13 @@ impl Cgroup {
         self.events_wait.wake(POLL_IN | POLL_PRI | crate::POLL_ERR);
     }
 
-    /// This cgroup's path below `top`: `""` for `top` itself, otherwise
-    /// `/a/b`. `None` if it is not in that subtree.
-    fn path_below(&self, top: &Cgroup) -> Option<String> {
-        let mut parts: Vec<&str> = Vec::new();
-        let mut cur = self;
-        while !core::ptr::eq(cur, top) {
-            parts.push(&cur.name);
-            cur = cur.parent.as_deref()?;
-        }
-        let mut path = String::new();
-        for part in parts.iter().rev() {
-            path.push('/');
-            path.push_str(part);
-        }
-        Some(path)
-    }
-
     /// Absolute path of this cgroup's directory under `/sys/fs/cgroup`.
-    ///
-    /// Built by walking to the root, since inotify watches are keyed by
-    /// PATH and systemd registers one per cgroup directory.
     fn abs_path(&self) -> String {
         let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
         let mut cur = Some(self);
         while let Some(c) = cur {
             if !c.name.is_empty() {
-                parts.push(&c.name);
+                parts.push(c.name.as_str());
             }
             cur = c.parent.as_deref();
         }
@@ -801,17 +801,26 @@ impl Cgroup {
     /// transitioned, then walk up so an ancestor watching `events` also
     /// signals when a descendant empties.
     fn notify_events(&self) {
-        // Looked up at the first transition, for the whole walk.
-        let mut mounts = None;
         let mut cur = Some(self);
         while let Some(cg) = cur {
-            cg.publish_events(&mut mounts);
+            cg.publish_events();
             cur = cg.parent.as_deref();
         }
     }
 
+    /// `kernfs_notify`: the kernel changed what the file `name` of this cgroup
+    /// says.
+    fn file_changed(&self, name: &'static str) {
+        crate::notify_modify(&crate::ModifiedFile {
+            inodes: crate::shared_inodes::CGROUP2,
+            dir: self.ino,
+            ino: self.attr_ino(name),
+            name,
+        });
+    }
+
     /// [`Self::notify_events`] for this cgroup alone.
-    fn publish_events(&self, mounts: &mut Option<Vec<CgroupMount>>) {
+    fn publish_events(&self) {
         let now = self.populated();
         let was = self.last_populated.swap(now, Ordering::AcqRel);
         if now != was {
@@ -838,25 +847,8 @@ impl Cgroup {
             // Fired for ancestors too (this walks up), because systemd
             // watches each cgroup directory it manages, not just the leaf.
             //
-            // inotify watches are keyed by the watcher's host-view path, so
-            // the event goes out under EVERY place the hierarchy is mounted,
-            // in any mount namespace, by the name the file has in that mount.
-            // An installed-root boot runs systemd chrooted at /mnt, where it
-            // watches /mnt/sys/fs/cgroup/<unit>/cgroup.events; an event
-            // published only under /sys/fs/cgroup never matched, so systemd
-            // missed every scope emptying and sat out the stop timeout
-            // (session-c1.scope: "A stop job is running ... (10s / 10s)" at
-            // every power-off, with its cgroup long empty).
-            for mount in mounts.get_or_insert_with(cgroup_mounts).iter() {
-                if let Some(rel) = self.path_below(&mount.top) {
-                    crate::notify_modify(&crate::ModifiedFile {
-                        path: &format!("{}{rel}/cgroup.events", mount.point),
-                        superblock: mount.superblock,
-                        dir: self.ino,
-                        ino: self.attr_ino("cgroup.events"),
-                    });
-                }
-            }
+            // Told by inode, which is one in every mount of the hierarchy.
+            self.file_changed("cgroup.events");
             if CGEVT_TRACE.load(Ordering::Relaxed) {
                 use core::fmt::Write as _;
                 let _ = writeln!(
@@ -871,76 +863,29 @@ impl Cgroup {
     }
 }
 
-/// A mount of the cgroup2 hierarchy.
-struct CgroupMount {
-    /// Its path, in some mount namespace.
-    point: String,
-    /// [`crate::FsInstance::backing_identity`] of what is mounted; 0 for the
-    /// place that is not registered.
-    superblock: usize,
-    /// The cgroup at its root.
-    top: Arc<Cgroup>,
-}
-
-/// Every mount of the cgroup2 hierarchy, in any mount namespace: at
-/// `/sys/fs/cgroup`, or e.g. `/mnt/sys/fs/cgroup` for a chrooted distro PID 1
-/// or a container that made its root of a directory. The canonical
-/// `/sys/fs/cgroup` always counts as one: in early boot and in model tests it
-/// is not registered.
-fn cgroup_mounts() -> Vec<CgroupMount> {
-    let mut mounts: Vec<CgroupMount> = crate::mounts_of_type("cgroup2")
-        .into_iter()
-        .filter_map(|(path, fs)| {
-            Some(CgroupMount {
-                point: String::from(path.trim_end_matches('/')),
-                superblock: fs.backing_identity(),
-                top: cgroup_of_dir(&*fs.root())?,
-            })
-        })
-        .collect();
-    let top = root();
-    let registered =
-        |mount: &CgroupMount| mount.point == "/sys/fs/cgroup" && mount.top.ino == top.ino;
-    if !mounts.iter().any(registered) {
-        mounts.push(CgroupMount {
-            point: String::from("/sys/fs/cgroup"),
-            superblock: 0,
-            top,
-        });
-    }
-    mounts.sort_unstable_by(|a, b| {
-        (&a.point, a.top.ino, a.superblock).cmp(&(&b.point, b.top.ino, b.superblock))
-    });
-    mounts.dedup_by(|a, b| {
-        a.point == b.point && a.top.ino == b.top.ino && a.superblock == b.superblock
-    });
-    mounts
-}
-
 // ── Global tree + reverse index ─────────────────────────────────────
 
 static CGROUP_ROOT: OnceLock<Arc<Cgroup>> = OnceLock::new();
 
 /// pid → its cgroup. Absent ⇒ implicitly the root cgroup.
-static TASK_CGROUP: IrqSafeSpinLock<BTreeMap<u64, Arc<Cgroup>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static TASK_CGROUP: IrqSafeSpinLock<TcbMap<u64, Arc<Cgroup>>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Linux TID -> cgroup override for members of a threaded subtree. Absent
 /// means the thread uses its process's `TASK_CGROUP` membership.
-static THREAD_CGROUP: IrqSafeSpinLock<BTreeMap<u64, Arc<Cgroup>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static THREAD_CGROUP: IrqSafeSpinLock<TcbMap<u64, Arc<Cgroup>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Linux TID -> outer TGID for threads recorded in `THREAD_CGROUP`.
 /// Kept outside `THREAD_CGROUP` (and never locked together with it) so
 /// whole-process exit (`task_exited`) and domain migration (`place`) can
 /// sweep or migrate all sibling threads belonging to a tgid.
-static THREAD_TGID: IrqSafeSpinLock<BTreeMap<u64, u64>> = IrqSafeSpinLock::new(BTreeMap::new());
+static THREAD_TGID: IrqSafeSpinLock<TcbMap<u64, u64>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Mutate the reverse index without recursively charging allocations made by
 /// the map itself. The charge hook resolves a pid through `TASK_CGROUP`, so a
-/// BTreeMap node allocation/free while this lock is held must be treated as
+/// arena-map buffer allocation/free while this lock is held must be treated as
 /// kernel cgroup metadata rather than charged to the current task.
-fn mutate_task_cgroup<R>(f: impl FnOnce(&mut BTreeMap<u64, Arc<Cgroup>>) -> R) -> R {
+fn mutate_task_cgroup<R>(f: impl FnOnce(&mut TcbMap<u64, Arc<Cgroup>>) -> R) -> R {
     let mut membership = TASK_CGROUP.lock();
     #[cfg(feature = "cgroup-memory")]
     let _charge_bypass = memory::bypass_charge();
@@ -969,14 +914,14 @@ impl From<FsError> for NotMoved {
 
 impl Placed {
     /// Those of them in `cg`.
-    fn ids(self, cg: &Cgroup) -> &IrqSafeSpinLock<BTreeSet<u64>> {
+    fn ids(self, cg: &Cgroup) -> &IrqSafeSpinLock<TcbSet<u64>> {
         match self {
             Placed::Process => &cg.members,
             Placed::Thread => &cg.threads,
         }
     }
 
-    fn with_index<R>(self, f: impl FnOnce(&mut BTreeMap<u64, Arc<Cgroup>>) -> R) -> R {
+    fn with_index<R>(self, f: impl FnOnce(&mut TcbMap<u64, Arc<Cgroup>>) -> R) -> R {
         match self {
             Placed::Process => mutate_task_cgroup(f),
             Placed::Thread => f(&mut THREAD_CGROUP.lock()),
@@ -1006,6 +951,10 @@ impl Placed {
                 self.leave(id, prev);
             } else {
                 charge_unasked(prev, id);
+                if placement(id).is_none() {
+                    // Its exit may have left the levels there before this.
+                    charge_chain(prev).iter().for_each(|cg| tell_gone(cg, id));
+                }
             }
         }
         entered
@@ -1059,12 +1008,12 @@ fn move_from_where_it_is<T>(
     }
 }
 
-/// Mutate a controller-state map without charging its own BTreeMap metadata.
+/// Mutate a controller-state map without charging its own arena-map metadata.
 /// The memory charge hook walks these maps, so an allocation or final `Arc`
 /// drop while one is locked must not recursively enter that walk.
 fn mutate_ctrl_state<R>(
     cg: &Cgroup,
-    f: impl FnOnce(&mut BTreeMap<&'static str, Arc<dyn ControllerState>>) -> R,
+    f: impl FnOnce(&mut TcbMap<&'static str, Arc<dyn ControllerState>>) -> R,
 ) -> R {
     let mut states = cg.ctrl_state.lock();
     #[cfg(feature = "cgroup-memory")]
@@ -1136,7 +1085,7 @@ fn root() -> Arc<Cgroup> {
                 cpuset.mark_hierarchy_root();
             }
             mutate_ctrl_state(&root, |states| {
-                states.entry(name).or_insert(state);
+                states.get_or_insert(name, state);
             });
         }
     }
@@ -1359,7 +1308,8 @@ fn vet_migration_dst(dst: &Arc<Cgroup>) -> Result<(), FsError> {
 
 /// Move process `pid` and all its threads into `dst`; if that fails the process
 /// stays put. The `cgroup.procs`-write path. `judge` decides whether the process
-/// may come out of the cgroup it is in, and it comes out of no other.
+/// may come out of the cgroup it is in, and it comes out of no other. A write
+/// holds [`CGROUP_MUTEX`].
 fn place(
     pid: u64,
     dst: &Arc<Cgroup>,
@@ -1409,6 +1359,7 @@ fn move_process(
     charge_unasked(dst, pid);
     Placed::Process.commit(pid, prev.as_ref(), dst)?;
     perf_cgroup_attach(pid);
+    settle_move(pid, src);
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
     freeze_on_move(
@@ -1621,26 +1572,68 @@ pub fn fork_inherit(parent_pid: u64, child_pid: u64) {
     place_forced(child_pid, || cgroup_of(parent_pid));
 }
 
-/// The controllers' part of Linux `cgroup_post_fork`: the thread `tid` of the
-/// process `tgid` (`tid == tgid` for a leader) is in its cgroup, its ids are
-/// published and it has not run yet. Its placement came before that, when no
-/// controller could reach the task.
-pub fn post_fork(tid: u64, tgid: u64) {
-    #[cfg(feature = "cgroup-cpuset")]
-    {
-        // A cgroup without the controller is in the cpuset of the nearest one
-        // above it that has it.
-        let mut level = Some(thread_cgroup_of(tid, tgid));
+/// The controllers' part of Linux `cgroup_post_fork`: the thread `tid` is in its
+/// cgroup, its ids are published and it has not run yet. Its placement came before
+/// that, when no controller could reach the task.
+///
+/// The nearest level that has `cpu`, and that for `cpuset`, takes the task: a
+/// cgroup without the controller leaves its tasks to the next one above it that
+/// has it. Which one that is can have changed since the task joined its levels,
+/// and can change now: neither `cgroup.subtree_control` nor a move waits for a
+/// fork, and nothing waits for an exit.
+pub fn post_fork(tid: u64) {
+    let nearest = |name: &'static str| {
+        let mut level = placement(tid);
         while let Some(cg) = level {
-            if let Some(state) = snapshot_ctrl_state(&cg, "cpuset") {
-                state.post_fork(tid);
-                break;
+            if let Some(state) = snapshot_ctrl_state(&cg, name) {
+                return Some((cg, state));
             }
             level = cg.parent.clone();
         }
+        None
+    };
+    for name in ["cpu", "cpuset"] {
+        let mut next = nearest(name);
+        while let Some((cg, state)) = next {
+            state.post_fork(tid);
+            if !sits_below(tid, &cg) {
+                state.on_detach(tid);
+            }
+            next = nearest(name).filter(|(_, now)| !Arc::ptr_eq(now, &state));
+        }
     }
-    #[cfg(not(feature = "cgroup-cpuset"))]
-    let _ = (tid, tgid);
+}
+
+/// The thread `tid` was moved, and `from` is where it was. A fork that made it and
+/// ends just now may have looked before the move, and told the levels there of it
+/// once more ([`post_fork`]).
+fn settle_move(tid: u64, from: &Arc<Cgroup>) {
+    let was = charge_chain(from);
+    // Nobody else moves it meanwhile, and one that exits leaves the levels where it
+    // is itself.
+    let now = placement(tid).map_or_else(Vec::new, |cg| charge_chain(&cg));
+    // Both end at the root, and the levels above both have the task still.
+    let both = was
+        .iter()
+        .rev()
+        .zip(now.iter().rev())
+        .take_while(|(was, now)| Arc::ptr_eq(was, now))
+        .count();
+    let left = was.len() - both;
+    was.iter()
+        .take(left)
+        .for_each(|level| tell_gone(level, tid));
+    post_fork(tid);
+}
+
+/// The thread `tid` is not at `level` any more. The states that know their tasks by
+/// id may have heard of it once too often; they can be told twice.
+fn tell_gone(level: &Cgroup, tid: u64) {
+    for (_, state) in snapshot_ctrl_states(level) {
+        if state.has(tid) == Some(true) {
+            state.on_detach(tid);
+        }
+    }
 }
 
 /// Linux `cgrp->dom_cgrp`: the nearest cgroup at or above `cg` that is not
@@ -1714,7 +1707,7 @@ fn place_thread(
     }
     if previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, dst)) {
         if tgid != 0 {
-            THREAD_TGID.lock().entry(tid).or_insert(tgid);
+            THREAD_TGID.lock().get_or_insert(tid, tgid);
         }
         return Ok(());
     }
@@ -1728,6 +1721,7 @@ fn place_thread(
     Placed::Thread.commit(tid, previous.as_ref(), dst)?;
     perf_cgroup_attach(tid);
     if let Some(old) = &previous {
+        settle_move(tid, old);
         old.notify_events();
     }
     if tgid != 0 {
@@ -1842,7 +1836,8 @@ pub fn attach_thread_by_path(
 
 /// The kernel's own move of the process `pid` into the cgroup at `path`
 /// (cgroupfs-relative, e.g. `/system.slice/foo.service`; `""` or `"/"` = the
-/// root cgroup): nobody's permission is asked.
+/// root cgroup): nobody's permission is asked. For a time when nobody else
+/// changes the hierarchy.
 pub fn attach_by_path(path: &str, pid: u64) -> Result<(), FsError> {
     let cur = cgroup_by_path(path).ok_or(FsError::NotFound)?;
     place(pid, &cur, |_| Ok(()))
@@ -2069,8 +2064,8 @@ fn initial_cgroup_namespace() -> Arc<CgroupNamespace> {
 
 /// pid → its cgroup namespace. A process appears here once it unshares or
 /// joins a namespace; absent means the shared initial namespace.
-static TASK_NS_ROOT: IrqSafeSpinLock<BTreeMap<u64, Arc<CgroupNamespace>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static TASK_NS_ROOT: IrqSafeSpinLock<TcbMap<u64, Arc<CgroupNamespace>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// `CLONE_NEWCGROUP`: make `pid`'s *current* cgroup its
 /// cgroup-namespace root, so subsequent `/proc/[pid]/cgroup` paths
@@ -2188,7 +2183,7 @@ fn cgroup_components(cg: &Arc<Cgroup>) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = cg.clone();
     while let Some(p) = cur.parent.clone() {
-        parts.push(cur.name.clone());
+        parts.push(String::from(cur.name.as_str()));
         cur = p;
     }
     parts.reverse();
@@ -2706,10 +2701,55 @@ fn vet_subtree_control_enable(cg: &Arc<Cgroup>, enable: &[&'static str]) -> Resu
     Ok(())
 }
 
+/// Every thread in `top` and below it.
+fn subtree_tids(top: &Arc<Cgroup>) -> Vec<u64> {
+    let mut tids = Vec::new();
+    cgroup_tids(top, &mut tids);
+    for below in top.descendants() {
+        cgroup_tids(&below, &mut tids);
+    }
+    tids
+}
+
+/// Where the thread `tid` is; `None` once it has exited.
+fn placement(tid: u64) -> Option<Arc<Cgroup>> {
+    // One lock at a time.
+    let own = { THREAD_CGROUP.lock().get(&tid).cloned() };
+    own.or_else(|| TASK_CGROUP.lock().get(&tid).cloned())
+}
+
+/// Whether the thread `tid` is in `top` or below it.
+fn sits_below(tid: u64, top: &Arc<Cgroup>) -> bool {
+    placement(tid).is_some_and(|cg| {
+        charge_chain(&cg)
+            .iter()
+            .any(|level| Arc::ptr_eq(level, top))
+    })
+}
+
+/// `cgroup_update_dfl_csses`: a controller was turned on for `child`, and its
+/// new `state` takes over `tids`, those that were there before, and any other it
+/// does not know. [`CGROUP_MUTEX`] keeps them from being moved, not from
+/// exiting.
+fn take_over(child: &Arc<Cgroup>, state: &Arc<dyn ControllerState>, tids: Vec<u64>) {
+    let enable = |tid: u64| {
+        state.on_enable(tid);
+        if !sits_below(tid, child) {
+            state.on_detach(tid);
+        }
+    };
+    tids.into_iter().for_each(enable);
+    for tid in subtree_tids(child) {
+        if state.has(tid) == Some(false) {
+            enable(tid);
+        }
+    }
+}
+
 /// Parse and apply a `cgroup.subtree_control` write: `+ctrl`/`-ctrl`
 /// tokens. A controller can only be enabled if it is available to this
 /// cgroup (in `cgroup.controllers`). Toggling propagates the controller
-/// state onto/off existing children.
+/// state onto/off existing children, with the tasks that they have.
 fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     let available: BTreeSet<&'static str> = cg.available_controllers().into_iter().collect();
     // Validate the whole write first (atomic: reject without applying).
@@ -2746,52 +2786,77 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     };
     vet_subtree_control_enable(cg, &newly_enabled)?;
 
+    let (mut on, mut off) = (Vec::new(), Vec::new());
+    // `children` before `enabled`, as `mkdir` takes them. A child that is made
+    // from here on starts with what `enabled` says.
+    let below: Vec<Arc<Cgroup>> = {
+        let children = cg.children.lock();
+        let mut enabled = cg.enabled.lock();
+        // Linux refuses to withdraw a controller while a child still delegates
+        // it to its own descendants. Otherwise that child would advertise an
+        // enabled controller which is no longer available from its parent.
+        for (&name, &enable) in &changes {
+            if !enable
+                && enabled.contains(name)
+                && children
+                    .values()
+                    .any(|child| child.enabled.lock().contains(name))
+            {
+                return Err(FsError::Busy);
+            }
+        }
+        for (name, enable) in changes {
+            if enable && enabled.insert(name) {
+                on.push(name);
+            } else if !enable && enabled.remove(name) {
+                off.push(name);
+            }
+        }
+        children.values().cloned().collect()
+    };
+
     let maker = Mover::current().fsids();
-    // `children` before `enabled`, as `mkdir` takes them.
-    let children = cg.children.lock();
-    let mut enabled = cg.enabled.lock();
-    // Linux refuses to withdraw a controller while a child still delegates
-    // it to its own descendants. Otherwise that child would advertise an
-    // enabled controller which is no longer available from its parent.
-    for (&name, &enable) in &changes {
-        if !enable
-            && enabled.contains(name)
-            && children
-                .values()
-                .any(|child| child.enabled.lock().contains(name))
-        {
-            return Err(FsError::Busy);
+    for name in on {
+        let Some(ctrl) = controller::find(name) else {
+            continue;
+        };
+        let parent_cs = snapshot_ctrl_state(cg, name);
+        for child in &below {
+            // A threaded child only takes threaded controllers (the mixable
+            // root can distribute both kinds).
+            if child.is_threaded() && !is_threaded_controller(name) {
+                continue;
+            }
+            let state = ctrl.new_state(parent_cs.clone());
+            child.add_files(state.files(), maker);
+            let tids = subtree_tids(child);
+            mutate_ctrl_state(child, |states| {
+                states.get_or_insert_with(name, || state.clone());
+            });
+            take_over(child, &state, tids);
         }
     }
-
-    for (name, enable) in changes {
-        if enable && enabled.insert(name) {
-            if let Some(ctrl) = controller::find(name) {
-                let parent_cs = cg.ctrl_state.lock().get(name).cloned();
-                for child in children.values() {
-                    // A threaded child only takes threaded controllers (the
-                    // mixable root can distribute both kinds).
-                    if child.is_threaded() && !is_threaded_controller(name) {
-                        continue;
-                    }
-                    let state = ctrl.new_state(parent_cs.clone());
-                    child.add_files(state.files(), maker);
-                    mutate_ctrl_state(child, |states| {
-                        states.entry(name).or_insert(state);
-                    });
-                }
+    for name in off {
+        let above = snapshot_ctrl_state(cg, name);
+        for child in &below {
+            let Some(state) = mutate_ctrl_state(child, |states| states.remove(name)) else {
+                continue;
+            };
+            // Pages still charged to the child's memory cgroup keep
+            // uncharging it (and its ancestors) until they are freed.
+            #[cfg(feature = "cgroup-memory")]
+            if name == "memory" {
+                memory::offline_memcg(&state);
             }
-        } else if !enable && enabled.remove(name) {
-            for child in children.values() {
-                let removed = mutate_ctrl_state(child, |states| states.remove(name));
-                // Pages still charged to the child's memory cgroup keep
-                // uncharging it (and its ancestors) until they are freed.
-                #[cfg(feature = "cgroup-memory")]
-                if let Some(state) = removed.filter(|_| name == "memory") {
-                    memory::offline_memcg(&state);
+            // The levels above have the tasks alone from now on. One that exited
+            // meanwhile may have left them before it was given to them; a state
+            // that knows its tasks by id can be told twice.
+            for tid in subtree_tids(child) {
+                state.on_disable(tid);
+                let gone = state.has(tid).is_some() && !sits_below(tid, child);
+                if let Some(above) = above.as_ref().filter(|_| gone) {
+                    above.on_detach(tid);
                 }
-                #[cfg(not(feature = "cgroup-memory"))]
-                drop(removed);
             }
         }
     }
@@ -3152,29 +3217,26 @@ impl FileOps for CgroupAttrFile {
             FileKind::Ctrl(_, file) => file,
             FileKind::CpuStatBase => "cpu.stat",
         };
-        let current;
-        let opener = match &self.opener {
-            Some(opener) => opener,
-            None => {
-                current = Mover::current();
-                &current
-            }
-        };
-        if let Err(e) = root_flags::check_file_write(opener.ns(), &self.cg, name) {
-            return Box::pin(async move { Err(e) });
-        }
-        let r = match &self.kind {
-            FileKind::Core(f) => store_core(&self.cg, *f, buf, opener),
-            FileKind::Ctrl(ctrl, file) => {
-                let st = snapshot_ctrl_state(&self.cg, ctrl);
-                match st {
-                    Some(s) => s.write(file, buf).map(|()| buf.len()),
-                    None => Err(FsError::NotFound),
+        let opener = self.opener.clone().unwrap_or_else(Mover::current);
+        Box::pin(async move {
+            root_flags::check_file_write(opener.ns(), &self.cg, name)?;
+            // The other controllers keep their settings consistent themselves.
+            let _one_at_a_time = match &self.kind {
+                FileKind::Core(_) | FileKind::Ctrl("cpu" | "cpuset", _) => {
+                    Some(CGROUP_MUTEX.lock().await)
                 }
+                _ => None,
+            };
+            match &self.kind {
+                FileKind::Core(f) => store_core(&self.cg, *f, buf, &opener),
+                FileKind::Ctrl(ctrl, file) => {
+                    let state = snapshot_ctrl_state(&self.cg, ctrl).ok_or(FsError::NotFound)?;
+                    state.write(file, buf)?;
+                    Ok(buf.len())
+                }
+                FileKind::CpuStatBase => Err(FsError::ReadOnly),
             }
-            FileKind::CpuStatBase => Err(FsError::ReadOnly),
-        };
-        Box::pin(async move { r })
+        })
     }
 
     fn stat(&self) -> Stat {
@@ -3290,7 +3352,7 @@ impl CgroupDir {
             return Err(FsError::Busy);
         }
         let child = Cgroup::new_child(name.to_string(), self.cg.clone(), creator);
-        children.insert(name.to_string(), child.clone());
+        children.insert(ArenaString::copy_from_str(name), child.clone());
         Ok(child)
     }
 
@@ -3491,7 +3553,7 @@ impl DirOps for CgroupDir {
             }
         }
         for name in self.cg.children.lock().keys() {
-            out.push((name.clone(), FileType::Dir));
+            out.push((String::from(name.as_str()), FileType::Dir));
         }
         out.into_iter().skip(cursor).take(max).collect()
     }

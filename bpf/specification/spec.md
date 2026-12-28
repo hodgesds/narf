@@ -21,8 +21,8 @@ extension mechanisms, and four attach surfaces (tracing/fentry, struct_ops,
 net classifier, perf).
 
 **Out of scope, permanently:** helper calls (we have one call ABI), `LD_ABS`/
-`LD_IND`, unprivileged BPF, and Linux's map-type zoo beyond the five native
-kinds in §3.4.
+`LD_IND`, unprivileged BPF, and Linux's map-type zoo beyond the native kinds in
+§3.4, §3.21 and §3.23.
 
 **Out of scope, for now:** offloaded programs and CO-RE relocation in-kernel
 (it is a userspace concern). Kfunc calls whose verifier metadata says the shim
@@ -242,9 +242,11 @@ range). The syscall layer applies `PR_SET_MDWE` before it, as Linux's
 ### 3.4 Maps
 
 Five native kinds behind a 9-method trait: `Array`, `Hash`, `PerCpuArray`,
-`PerCpuHash`, `RingBuf`. Everything else Linux makes a map type — LRU, LPM
-tries, bloom filters, queues/stacks, map-in-map, and the graph data-structure
-API — is an arena + kfunc library here, not kernel code.
+`PerCpuHash`, `RingBuf`, and those that hold kernel objects: the redirect maps,
+the socket maps (§3.21), perf event arrays and stack maps (§3.23). Everything
+else Linux makes a map type — LRU, LPM tries, bloom filters, queues/stacks,
+map-in-map, and the graph data-structure API — is an arena + kfunc library here,
+not kernel code.
 
 `BPF_MAP_LOOKUP_AND_DELETE_ELEM` is one map operation, not a userspace-visible
 lookup followed by delete: Hash and PerCpuHash copy the full syscall-width
@@ -278,6 +280,14 @@ that can still mutate the ring. That page is the only one of a ring buffer a
 mapping can write (`ringbuf_map_mmap_kern`): a writable `mmap` of any other
 range is `EPERM`, and a mapping made without `PROT_WRITE` never gains it.
 
+A devmap slot (`devmap::DevMap`) holds a network device. `SysWrite::update(net_ns_id,
+key, value, flags)` takes the caller's network namespace, of which the written
+ifindex is a number (`dev_map_update_elem`; `EINVAL` for one that no device has
+there). Lookups give that number back, and `BpfMap::devmap_lookup` the device
+(`narf_net::iface::DevUid::port`). A slot is empty again once its device ends or
+moves to another namespace (`dev_map_notification`). A program's `bpf_redirect`
+names a device of the namespace of the frame's own device.
+
 `BPF_PROG_BIND_MAP` adds an object-wide, post-load lifetime reference from a
 program to a map. It never extends the verifier-visible or executable map set:
 only maps resolved from the instruction image at load time may be addressed by
@@ -306,7 +316,9 @@ is `EFAULT`, an unopened fd is `EBADF`, and a live non-map/non-BTF fd is
 `BPF_OBJ_PIN` stores a strong reference to a map, program, or link in bpffs;
 `BPF_OBJ_GET` creates a fresh close-on-exec fd for that same object. Pinning
 therefore extends object lifetime without preserving the creating descriptor's
-map access mode. `BPF_F_PATH_FD` gives both commands `openat(2)` pathname
+map access mode. The pin of a map has a `MapFile` of its own, a user reference
+that is no open file: what goes when the map's file closes (§3.23) does not wait
+for the pin. `BPF_F_PATH_FD` gives both commands `openat(2)` pathname
 semantics through the existing VFS `resolve_at_path` contract: relative paths
 are anchored beneath a live directory fd, absolute paths ignore it, and a
 relative path reports `EBADF` or `ENOTDIR` before bpffs lookup. A nonzero
@@ -437,12 +449,13 @@ attaches both claim the resolved dispatch id in the single-owner table, so the
 two ABIs cannot attach independently to one physical hook.
 
 `BPF_PROG_TYPE_TRACEPOINT` (5) is an atomic program too, attached with
-`PERF_EVENT_IOC_SET_BPF` to a tracepoint event. Its context is the event's
+`PERF_EVENT_IOC_SET_BPF` or a link (§3.23) to a tracepoint event. Its context is the event's
 record as tracefs' `format` describes it, up to `TRACEPOINT_CTX` bytes. The
 first 8 bytes, the common fields, are not readable (`tp_prog_is_valid_access`),
 and `VerifiedProgram::ctx_reads` tells the attach how far the program reads:
 beyond the record's fixed fields is `EACCES`. `BpfProg::run_tracepoint(record)`
-runs it; `run_atomic` refuses it. The kfuncs that act on an XDP frame
+runs it, and `run_tracepoint_at(record, site)` with the place that hit the
+tracepoint (§3.23); `run_atomic` refuses it. The kfuncs that act on an XDP frame
 (`kfuncs::is_xdp_only`) are refused as `bpf_tracing_func_proto` has it.
 
 A ring buffer record that is committed with interrupts masked, as a tracepoint's
@@ -458,7 +471,9 @@ plain refusal and is not misclassified. `BpfProg::recursion_misses()` exposes
 the cumulative value through Linux's `bpf_prog_info.recursion_misses` field.
 The counter is independent of `BPF_ENABLE_STATS`, matching Linux: timing and
 successful-run counts pay the opt-in timestamp cost, while recursion refusals
-are counted whenever they occur.
+are counted whenever they occur. A program of a tracepoint that is not run
+because this CPU runs one already (`perf::activate`, §3.23) is counted too, as in
+`bpf_prog_run_array`'s `bpf_prog_inc_misses_counters`.
 
 ### 3.14 Rust-native typed tracing reads
 
@@ -553,7 +568,7 @@ handed in by `run_xdp_buff` / `run_xdp_meta`): 0 with the outputs written,
 also accepts packet or map memory there, NARF the stack only). They take a
 read-only context
 (`XdpMdCtx`), so the verifier keeps proven packet bounds across them, and a
-program calling one must be device-bound: `LoadMetadata::xdp_dev_bound_ifindex`
+program calling one must be device-bound: `LoadMetadata::xdp_dev_bound_uid`
 (`BPF_F_XDP_DEV_BOUND_ONLY` with `prog_ifindex`, `bpf_prog_dev_bound_init`),
 else `LoadError::MetadataKfuncNotDevBound` (`-EINVAL`, "metadata kfuncs
 require device-bound program"). A device-bound program attaches only to its
@@ -811,6 +826,70 @@ pages) are charged to the memory cgroup of the task that makes them until they
 go, whichever task drops them. Past `memory.max` the call is `ENOMEM`
 (`MapError::NoMemory`, `LoadError::NoMemory`), before a program is verified.
 
+### 3.23 Perf event programs, perf event arrays and stack maps
+
+`BPF_PROG_TYPE_PERF_EVENT` (7) runs at an overflow of a perf event.
+`BpfProg::run_perf_event(ctx, site)` runs it on a `struct bpf_perf_event_data`:
+the registers of `bpf_user_pt_regs_t` (`PERF_REGS_WORDS`: 21 on x86_64, 34 on
+aarch64), then `sample_period` and `addr`. All of it is read-only. A register is
+read whole; the other two are read whole or in part (`pe_prog_is_valid_access`).
+
+What such a program does with perf goes through two traits of `perf`, which
+`narf-userspace` implements. `Site` is the place that a program was called
+about: its call stacks, the event that overflowed, the cookie. Where it does not
+know the task's user mode (`knows_user`), both stack kfuncs return `-EFAULT` for
+that. `PerfOps` admits a file to an array and reads an event. The place belongs
+to one run on one CPU (`perf::at`), so a program that interrupts another sees
+its own. The kfuncs (`perf.rs`) have Linux's names, arguments in Linux's order,
+flags and errors; they are called like all others, by `BPF_PSEUDO_KFUNC_CALL`,
+not by a helper's number:
+
+| Kfunc | Program types |
+|---|---|
+| `bpf_perf_event_output` | those for tracing, XDP, socket filters, `CGROUP_DEVICE`, `SK_MSG`, `SK_SKB` |
+| `bpf_perf_event_read`, `bpf_perf_event_read_value` | all, with `CAP_PERFMON` |
+| `bpf_perf_prog_read_value` | `PERF_EVENT` |
+| `bpf_get_stackid`, `bpf_get_stack`, `bpf_get_attach_cookie` | those for tracing |
+
+All but the last take a GPL-compatible program, except for `bpf_get_stackid` in a
+`PERF_EVENT` program (`gpl_only`). A load is refused
+(`LoadError::PerfHelper`) for a call that the type or the license does not allow,
+and for one that takes a map when the program names no map of a fitting kind; a
+call that gets a wrong one of several maps returns `-EINVAL` instead. That goes
+for `narf_map_delete` too, on these two kinds from every program and on a socket
+map from one of a tracepoint or an event (`may_update_sockmap`): these drop no
+event and no socket where they run.
+
+`MapKind::PerfEventArray` (`BPF_MAP_TYPE_PERF_EVENT_ARRAY`, 4) holds files of
+`perf_event_open` by index. A syscall sets an element by descriptor
+(`PerfEventArray::set`) and removes it; nobody can look one up (`ENOTSUPP`, 524).
+An element goes with the map's file that it was set through (`MapFile::token`,
+`perf_event_fd_array_release`), unless the map was made with
+`BPF_F_PRESERVE_ELEMS`. Programs find an element without a lock, and one that is
+taken out is dropped after the last look (`inflight`).
+
+`MapKind::StackTrace` (`BPF_MAP_TYPE_STACK_TRACE`, 7) holds call stacks by the
+`jhash2` of their addresses, `roundup_pow_of_two(max_entries)` buckets of one
+stack each, with `BPF_F_FAST_STACK_CMP`, `BPF_F_REUSE_STACKID` and `EEXIST` as in
+`__bpf_get_stackid`. Elements are allocated with the map and pass between a free
+list and the buckets without a lock. With `BPF_F_STACK_BUILD_ID` an entry is a
+`struct bpf_stack_build_id`. LINUX-GAP: every one of them has
+`BPF_STACK_BUILD_ID_IP` and the address, as in Linux for a mapping that cannot be
+looked at.
+
+A program may run in an NMI, or in a breakpoint's trap with any lock held
+(`nmi::without_waiting`). There a map's lock is only tried, a bounded number of
+times for all of a run together, and the operation returns `-EDEADLK`; nothing
+allocates or frees; the kfunc registry is a plain pointer; and a wakeup is left
+to `narf_lib::deferred_wake`. Hash maps are always preallocated, which Linux
+demands of the maps of these programs. `perf::activate` is Linux's
+`bpf_prog_active`: one program of a tracepoint or an overflow at a time on a
+CPU. An event's program without native code has the interpreter's state in a
+slot of its CPU (`vmslot`), not on the stack of the NMI; the slots are made at
+the first load of such a program, which is `ENOMEM` without memory for them.
+LINUX-GAP: an array's elements have a lock here, so an array too can answer
+`-EDEADLK`, and the map syscalls do not raise `bpf_prog_active`.
+
 ## 4. Invariants
 
 Numbered for cross-reference from PR safety arguments. **This subsystem touches
@@ -911,17 +990,26 @@ the objects a task holds descriptors of needs more, as in Linux
 | Operation | Capability |
 |---|---|
 | load XDP, `CGROUP_DEVICE`, `SK_SKB`, `SK_MSG` (`is_net_admin_prog_type`) | `CAP_NET_ADMIN` |
-| load `TRACEPOINT`, `RAW_TRACEPOINT`, `TRACING` (`is_perfmon_prog_type`) | `CAP_PERFMON` |
+| load `TRACEPOINT`, `PERF_EVENT`, `RAW_TRACEPOINT`, `TRACING` (`is_perfmon_prog_type`) | `CAP_PERFMON` |
+| load another program that reads perf events (`EINVAL` without) | `CAP_PERFMON` |
+| load a program that hands on the address in a pointer (`allow_ptr_leaks`, `EINVAL` without) | `CAP_PERFMON` |
 | create a sockmap, sockhash, devmap or xskmap | `CAP_NET_ADMIN` |
 | `BPF_PROG_QUERY`; `BPF_PROG_DETACH` from an interface, or of a cgroup's program without its descriptor | `CAP_NET_ADMIN` |
 | `BPF_PROG_DETACH` from a probe | `CAP_PERFMON` |
 | `*_GET_NEXT_ID`, `*_GET_FD_BY_ID`, `BPF_TASK_FD_QUERY`, `BPF_ENABLE_STATS` | `CAP_SYS_ADMIN` |
 
-Each refusal is `EPERM`. The commands about ids check their attributes first: a
-`start_id` of `INT_MAX` or more is `EINVAL` for every caller. A program's
-capability is asked at load and not at attach: attaching takes the program's
-descriptor. `PERF_EVENT_IOC_SET_BPF` takes `TRACEPOINT` for the tracepoints that
-tracefs lists, and `RAW_TRACEPOINT` and `TRACING` for those of `narf-tracing`;
+Without `Program::allow_ptr_leaks` (`LoadMetadata::hides_pointers`) the verifier
+refuses a spilled pointer among the data of a kfunc (`bpf_perf_event_output`,
+`narf_map_update` and all others), a load or store of a part of one, and a store of a
+pointer anywhere but on the stack. LINUX-GAP: that goes for the values that the
+analysis has as pointers; Linux refuses more of the arithmetic.
+
+Each refusal is `EPERM` unless the table says otherwise. The commands about ids
+check their attributes first: a `start_id` of `INT_MAX` or more is `EINVAL` for
+every caller. A program's capability is asked at load and not at attach:
+attaching takes the program's descriptor. `PERF_EVENT_IOC_SET_BPF` takes
+`TRACEPOINT` for the tracepoints that tracefs lists, `RAW_TRACEPOINT` and
+`TRACING` for those of `narf-tracing`, and `PERF_EVENT` for every other event;
 another is `EINVAL`.
 
 `prog::set_unload_hook(fn(&BpfProg))` installs what is called with a program when

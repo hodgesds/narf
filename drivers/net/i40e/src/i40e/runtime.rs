@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/intel/i40e/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Stable interface ownership and replaceable, exclusively rebuilt hardware.
 //! Workers lease an Arc for a bounded operation; recovery withdraws publication
@@ -983,6 +984,7 @@ impl Hardware {
         // SAFETY: owned CSR mapping; this allocates unpublished backing.
         let hmc = unsafe {
             hmc::LanHmc::alloc(
+                &self.dma_device,
                 &self.csr,
                 self.pf_id,
                 self.queues.len() as u32,

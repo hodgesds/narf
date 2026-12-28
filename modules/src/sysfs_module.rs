@@ -31,7 +31,7 @@ use crate::loader::Module;
 ///
 /// Idempotent — re-installing on the same name replaces the
 /// previous kobject tree (which lets reloads work cleanly).
-pub fn install_module(module: &Arc<Module>) -> Arc<Kobject> {
+pub fn install_module(module: &narf_lib::tcb_arena::TcbArc<Module>) -> Arc<Kobject> {
     // The module kset, shared with built-in parameters
     // (`mod_sysfs_init`); its `uevent` comes with the kobject.
     let kobj = narf_filesystem::sysfs::module_kobject(module.name());
@@ -79,15 +79,17 @@ pub fn install_module(module: &Arc<Module>) -> Arc<Kobject> {
     let params_kobj = narf_filesystem::sysfs::class_device_register(kobj.clone(), "parameters");
     // The cleanest writable-attr install needs a static lifetime for
     // the attr name. Since module-supplied parameter names are dynamic,
-    // we currently leak the name into a static slot via Box::leak.
+    // we leak the name into a static slot from the TCB arena
+    // (`crate::leak_tcb_str`), so the buffer is not keyed to the
+    // registering module domain.
     // The number of modules + parameters in any sane system is small,
     // so the leak is bounded and equivalent to Linux's kobject_attr
     // strings (which are also typically static const).
     for p in &module.params {
-        let name_static: &'static str = Box::leak(p.name.clone().into_boxed_str());
+        let name_static: &'static str = crate::leak_tcb_str(&p.name);
         // Both show + store closures need their own Arc<ParamSlot>
-        // clone. The module owns the slot via its `params: Vec<ParamSlot>`
-        // — we capture a raw pointer through an Arc<Module> clone so the
+        // clone. The module owns the slot via its `params` table
+        // — we capture a raw pointer through a TcbArc<Module> clone so the
         // slot stays alive as long as the module does.
         let m_show = module.clone();
         let m_store = module.clone();
@@ -128,13 +130,14 @@ pub fn install_module(module: &Arc<Module>) -> Arc<Kobject> {
         // A name sysfs cannot carry (empty, or containing '/') and a
         // duplicate (two `.text` sections in one image) fall back to
         // the synthetic index name rather than colliding silently.
-        let usable =
-            !p.name.is_empty() && !p.name.contains('/') && !seen.iter().any(|n| n == &p.name);
+        let usable = !p.name.is_empty()
+            && !p.name.contains('/')
+            && !seen.iter().any(|n| n.as_str() == p.name.as_str());
         let nm: &'static str = if usable {
-            seen.push(p.name.clone());
-            Box::leak(p.name.clone().into_boxed_str())
+            seen.push(alloc::string::String::from(p.name.as_str()));
+            crate::leak_tcb_str(&p.name)
         } else {
-            Box::leak(format!(".sec{}", p.section_idx).into_boxed_str())
+            crate::leak_tcb_str(&format!(".sec{}", p.section_idx))
         };
         let addr = p.target_addr;
         kobject_add_attr_mode(&sections_kobj, nm, 0o400, move || {
@@ -148,16 +151,13 @@ pub fn install_module(module: &Arc<Module>) -> Arc<Kobject> {
 /// Remove `/sys/module/<name>/` for an unloaded module.
 ///
 /// Returns false if no entry for `name` was installed. The entry must go
-/// on unload: its attribute closures hold `Arc<Module>` clones, so leaving
+/// on unload: its attribute closures hold `TcbArc<Module>` clones, so leaving
 /// it would keep a dead module alive, and `get_or_create_child` returns an
 /// existing child rather than replacing it, so a reload would otherwise
 /// inherit the previous load's tree.
 pub fn remove_module(name: &str) -> bool {
     narf_filesystem::sysfs::remove_module_kobject(name)
 }
-
-// re-export Box so the macro-free path above compiles cleanly.
-use alloc::boxed::Box;
 
 /// Install `/sys/kernel/abi_hash`.
 ///

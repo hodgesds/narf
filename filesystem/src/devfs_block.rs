@@ -10,7 +10,9 @@
 //! I/O calls on the underlying driver.  Alignment is the caller's
 //! responsibility: the `BlockDeviceSync` trait takes LBA addresses
 //! and exact-multiple-of-lba_size byte slices, so `BlockFile` performs
-//! a read-modify-write (RMW) for any partial first or last block.
+//! a read-modify-write (RMW) for any partial first or last block. The
+//! writes of one device that meet in a block take turns
+//! ([`crate::block_node`]).
 //!
 //! This is the same strategy used by `blkdev_direct_IO` (Linux
 //! `fs/block_dev.c`) and `blk_rq_map_user` for unaligned transfers.
@@ -35,15 +37,17 @@
 //! `Arc<dyn FileOps>` to user space.  `BlockFile` itself does NOT
 //! re-check — it trusts the kernel open path.
 
+use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::{partition, registry::BlockDeviceSync, BlockError};
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::block_node::{BlockLimits, BlockNode};
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 
 // ── persistent owner/mode overlay ─────────────────────────────────────
@@ -73,8 +77,8 @@ struct BlockNodeAttr {
     perms: u16,
 }
 
-static BLOCK_NODE_ATTRS: IrqSafeSpinLock<BTreeMap<String, BlockNodeAttr>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static BLOCK_NODE_ATTRS: IrqSafeSpinLock<TcbMap<ArenaString, BlockNodeAttr>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Persisted owners for `name`, if a chown/chmod has ever touched it.
 fn block_attr_owners(name: &str) -> Option<(u32, u32)> {
@@ -90,11 +94,14 @@ fn block_attr_perms(name: &str) -> Option<u16> {
 /// `default_perms` seeds the entry the first time it is created.
 fn block_attr_set_owners(name: &str, uid: u32, gid: u32, default_perms: u16) {
     let mut map = BLOCK_NODE_ATTRS.lock();
-    let entry = map.entry(String::from(name)).or_insert(BlockNodeAttr {
-        uid: DEFAULT_UID,
-        gid: DEFAULT_GID,
-        perms: default_perms & 0o7777,
-    });
+    let entry = map.get_or_insert(
+        ArenaString::copy_from_str(name),
+        BlockNodeAttr {
+            uid: DEFAULT_UID,
+            gid: DEFAULT_GID,
+            perms: default_perms & 0o7777,
+        },
+    );
     entry.uid = uid;
     entry.gid = gid;
 }
@@ -102,11 +109,14 @@ fn block_attr_set_owners(name: &str, uid: u32, gid: u32, default_perms: u16) {
 /// Persist new permission bits for `name`, preserving any previously-set owner.
 fn block_attr_set_perms(name: &str, perms: u16) {
     let mut map = BLOCK_NODE_ATTRS.lock();
-    let entry = map.entry(String::from(name)).or_insert(BlockNodeAttr {
-        uid: DEFAULT_UID,
-        gid: DEFAULT_GID,
-        perms: 0,
-    });
+    let entry = map.get_or_insert(
+        ArenaString::copy_from_str(name),
+        BlockNodeAttr {
+            uid: DEFAULT_UID,
+            gid: DEFAULT_GID,
+            perms: 0,
+        },
+    );
     entry.perms = perms & 0o7777;
 }
 
@@ -147,6 +157,8 @@ pub struct BlockFile {
     /// chown/chmod persist in `BLOCK_NODE_ATTRS`. `None` for directly-
     /// constructed nodes (unit tests) that have no persistent `/dev` identity.
     pub name: Option<String>,
+    /// What this node has in common with the others of its device.
+    node: Arc<BlockNode>,
     /// An open description of the node has the device open.
     _opener: Option<narf_block::Opener>,
 }
@@ -230,7 +242,20 @@ impl BlockFile {
             perms: 0o660,
             rdev: 0,
             name: None,
+            node: BlockNode::unnamed(),
             _opener: None,
+        }
+    }
+
+    /// The node of `dev`, which is registered as `name` and has the device
+    /// number `rdev`.
+    pub(crate) fn named(dev: Arc<dyn BlockDeviceSync>, name: &str, rdev: u64) -> Self {
+        Self {
+            rdev,
+            node: BlockNode::of(name),
+            // Chown and chmod persist across lookups under this name.
+            name: Some(String::from(name)),
+            ..Self::from_dev(dev)
         }
     }
 
@@ -271,7 +296,11 @@ impl BlockFile {
         const BLKSSZGET: u32 = 0x1268; // _IO(0x12,104) -> int, logical sector size
         const BLKBSZGET: u32 = 0x8008_1270; // encoded size_t, but returns int soft block size
         const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12,114,size_t) -> u64 byte capacity
-        const BLKPBSZGET: u32 = 0x127B; // _IO(0x12,123) -> int, physical block size
+        const BLKBSZSET: u32 = 0x4008_1271; // encoded size_t, but reads an int
+        const BLKIOMIN: u32 = 0x1278; // _IO(0x12,120) -> unsigned int
+        const BLKIOOPT: u32 = 0x1279; // _IO(0x12,121) -> unsigned int
+        const BLKALIGNOFF: u32 = 0x127A; // _IO(0x12,122) -> int
+        const BLKPBSZGET: u32 = 0x127B; // _IO(0x12,123) -> unsigned int, physical block size
         const BLKDISCARD: u32 = 0x1277; // _IO(0x12,119), arg -> u64 range[2]
         const BLKSECDISCARD: u32 = 0x127D; // _IO(0x12,125), arg -> u64 range[2]
         const BLKZEROOUT: u32 = 0x127F; // _IO(0x12,127), arg -> u64 range[2]
@@ -299,18 +328,43 @@ impl BlockFile {
                 ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
                 Ok(0)
             }
-            BLKPBSZGET => {
-                // Physical block size. We don't track a separate physical
-                // size, so report the logical size (correct for 512n/4Kn;
-                // conservative for 512e).
-                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
+            BLKPBSZGET | BLKIOMIN | BLKIOOPT | BLKALIGNOFF => {
+                let l = narf_block::knobs::DeviceLimits::read(&*self.dev);
+                let value = match cmd {
+                    BLKPBSZGET => l.physical(),
+                    BLKIOMIN => l.topo.min_io(l.lbs),
+                    BLKIOOPT => l.topo.opt_io(l.lbs),
+                    _ => l.topo.alignment_offset_at(l.lbs, l.topo.start_sector),
+                };
+                ctx.write(arg, &value.to_le_bytes())?;
                 Ok(0)
             }
             BLKBSZGET => {
                 // Linux's historical command encodes sizeof(size_t), but
                 // blkdev_ioctl uses put_int. Writing eight bytes corrupts
                 // callers such as libblkid that pass a four-byte int.
-                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
+                let size = self.node.block_size(self.logical_block_size(), capacity);
+                ctx.write(arg, &size.to_le_bytes())?;
+                Ok(0)
+            }
+            BLKBSZSET => {
+                // `blkdev_bszset`.
+                const CAP_SYS_ADMIN: u32 = 21;
+                if !crate::caller_capable(CAP_SYS_ADMIN) {
+                    return Err(FsError::PermissionDenied);
+                }
+                if arg == 0 {
+                    return Err(FsError::InvalidData);
+                }
+                let mut size = [0u8; 4];
+                ctx.read(arg, &mut size)?;
+                if self.name.as_deref().is_some_and(is_claimed) {
+                    return Err(FsError::Busy);
+                }
+                let size = u32::from_le_bytes(size);
+                if !self.node.set_block_size(size, self.logical_block_size()) {
+                    return Err(FsError::InvalidData);
+                }
                 Ok(0)
             }
             BLKDISCARD | BLKSECDISCARD | BLKZEROOUT => {
@@ -352,6 +406,8 @@ impl BlockFile {
                 if crate::swapfile::is_active(self) {
                     return Err(FsError::Busy);
                 }
+                let blocks = start / bs..(start + len) / bs;
+                let _claimed = (len != 0).then(|| crate::wait_sync(self.node.claims.claim(blocks)));
                 if cmd == BLKZEROOUT {
                     // Write zeroes over the range in bounded chunks.
                     let zeroes = alloc::vec![0u8; 64 * 1024];
@@ -635,21 +691,40 @@ impl FileOps for BlockFile {
             perms: self.perms,
             rdev: self.rdev,
             name: self.name.clone(),
+            node: Arc::clone(&self.node),
             _opener: Some(opener),
         }))
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let result = self.read_sync(offset, buf);
-        Box::pin(async move { result })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let result = self.read_sync(offset, buf);
+            Box::pin(async move { result })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let result = self.write_sync(offset, buf);
-        Box::pin(async move { result })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            Box::pin(async move {
+                let block = u64::from(self.logical_block_size().max(1));
+                let end = offset.saturating_add(buf.len() as u64);
+                let _claimed = if buf.is_empty() {
+                    None
+                } else {
+                    let blocks = offset / block..end.div_ceil(block);
+                    Some(self.node.claims.claim(blocks).await)
+                };
+                self.write_sync(offset, buf)
+            })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         let size = self.byte_capacity();
         let bs = self.logical_block_size() as u64;
         let blocks = size.div_ceil(bs);
@@ -673,6 +748,7 @@ impl FileOps for BlockFile {
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         // Default root:disk (UID 0, GID 6) — matches Linux block-device udev
         // default (see /usr/lib/udev/rules.d/50-udev-default.rules) — unless a
         // chown has persisted a different owner for this node.
@@ -683,31 +759,40 @@ impl FileOps for BlockFile {
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        // Persist under the registry name so the new owner survives the next
-        // `/dev/<name>` lookup (which builds a brand-new `BlockFile`). A node
-        // with no persistent identity (direct construction) can't store this.
-        let result = match self.name.as_deref() {
-            Some(name) => {
-                block_attr_set_owners(name, uid, gid, self.perms);
-                Ok(())
-            }
-            None => Err(FsError::Unsupported),
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            // Persist under the registry name so the new owner survives the next
+            // `/dev/<name>` lookup (which builds a brand-new `BlockFile`). A node
+            // with no persistent identity (direct construction) can't store this.
+            let result = match self.name.as_deref() {
+                Some(name) => {
+                    block_attr_set_owners(name, uid, gid, self.perms);
+                    Ok(())
+                }
+                None => Err(FsError::Unsupported),
+            };
+            Box::pin(async move { result })
         };
-        Box::pin(async move { result })
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        let result = match self.name.as_deref() {
-            Some(name) => {
-                block_attr_set_perms(name, perms);
-                Ok(())
-            }
-            None => Err(FsError::Unsupported),
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let result = match self.name.as_deref() {
+                Some(name) => {
+                    block_attr_set_perms(name, perms);
+                    Ok(())
+                }
+                None => Err(FsError::Unsupported),
+            };
+            Box::pin(async move { result })
         };
-        Box::pin(async move { result })
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.rdev
     }
 
@@ -716,15 +801,26 @@ impl FileOps for BlockFile {
         (self.start_lba == 0 && self.lba_count == self.dev.capacity()).then(|| self.dev.clone())
     }
 
+    fn block_limits(&self) -> Option<BlockLimits> {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        Some(BlockLimits::of(&*self.dev))
+    }
+
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         0xd002_0000_0000_0000 | self.rdev.wrapping_add(1)
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         // Block devices are always immediately ready for I/O from
         // the VFS perspective; the underlying driver may block
         // internally but that happens inside read_sync/write_sync.
         crate::POLL_IN | crate::POLL_OUT
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
     }
 
     fn ioctl_user<'a>(
@@ -762,7 +858,99 @@ pub(crate) fn device_number(name: &str, minor: u32) -> (u32, u32) {
     crate::device_mapper::device_number(name)
         .or_else(|| crate::devfs_loop::device_number(name))
         .or_else(|| crate::devfs_zram::device_number(name))
+        .or_else(|| {
+            let majors = MAJORS.lock().clone();
+            majors.iter().find_map(|major| (major.number)(name))
+        })
         .unwrap_or((BLOCK_EXT_MAJOR, minor))
+}
+
+/// Whether a filesystem or a swap area has the registered device `name`, its
+/// disk or a partition of it for itself (`bd_prepare_to_claim`).
+fn is_claimed(name: &str) -> bool {
+    let claimed = crate::swapfile::claimed_with(name);
+    claimed
+        .iter()
+        .any(|name| crate::swapfile::device_holds_area(name))
+        || crate::mount_sources().iter().any(|source| {
+            crate::fs_registry::block_source_name(source)
+                .is_some_and(|mounted| claimed.contains(&mounted))
+        })
+}
+
+/// A block major that a driver of another crate has.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockMajor {
+    pub major: u32,
+    /// Its name in `/proc/devices`.
+    pub name: &'static str,
+    /// `(major, minor)` of a disk or partition of the driver, by name.
+    pub number: fn(&str) -> Option<(u32, u32)>,
+}
+
+static MAJORS: IrqSafeSpinLock<TcbVec<BlockMajor>> = IrqSafeSpinLock::new(TcbVec::new());
+
+/// `register_blkdev`. A major that is taken keeps its driver.
+pub fn register_blkdev(major: BlockMajor) {
+    let mut all = MAJORS.lock();
+    if !all.iter().any(|m| m.major == major.major) {
+        all.push(major);
+    }
+}
+
+/// The majors of [`register_blkdev`].
+pub(crate) fn block_majors() -> Vec<BlockMajor> {
+    MAJORS.lock().iter().copied().collect()
+}
+
+/// `add_disk` for a disk that a driver makes on demand: publish `dev` as
+/// `name`. This does not read the disk; call
+/// [`narf_block::registry::check_block_device`] when it can be read.
+pub fn add_disk(name: &'static str, dev: Arc<dyn BlockDeviceSync>) {
+    narf_block::registry::register_block_device_unread(name, dev);
+    crate::sysfs::refresh_block_devices();
+}
+
+/// `del_gendisk`: withdraw the disk `name`, its partitions first.
+pub fn del_disk(name: &str) {
+    let nodes = crate::sysfs::partition_nodes(name);
+    let change = partition::drop_partitions(name);
+    crate::sysfs::partitions_changed(name, &nodes, &change);
+    drop(change);
+    narf_block::unregister_block_device(name);
+    crate::sysfs::refresh_block_devices();
+}
+
+/// The size of the disk `name` or something else about it changed: bring
+/// sysfs up to date and announce it, with `RESIZE=1` when one size took the
+/// place of another (`set_capacity_and_notify`).
+pub fn disk_changed(name: &str, resized: bool) {
+    crate::sysfs::refresh_block_devices();
+    let env: &[(&str, &str)] = if resized { &[("RESIZE", "1")] } else { &[] };
+    crate::sysfs::block_uevent(name, crate::uevent::UeventAction::Change, env);
+}
+
+/// (Re)read the partition table of the disk `name`, replacing the partitions
+/// it has, unless one is in use. A disk without a valid table gets none, as
+/// on Linux. This reads the disk, so the caller must be able to wait.
+pub fn read_partitions(name: &str) {
+    use core::fmt::Write as _;
+    let nodes = crate::sysfs::partition_nodes(name);
+    let Some(disk) = narf_block::block_devices()
+        .into_iter()
+        .find(|entry| entry.name == name)
+    else {
+        return;
+    };
+    match partition::rescan(&disk) {
+        Ok((change, _)) => crate::sysfs::partitions_changed(name, &nodes, &change),
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "{name}: partition scan failed: {error:?}"
+            );
+        }
+    }
 }
 
 /// Attempt to resolve `name` as a registered block device, returning
@@ -771,12 +959,9 @@ pub(crate) fn device_number(name: &str, minor: u32) -> (u32, u32) {
 /// Called from `DevDir::lookup` after the static table misses.
 pub fn lookup_block_file(name: &str) -> Option<Arc<dyn FileOps>> {
     narf_block::find_block_device_indexed(name).map(|(minor, dev)| {
-        let mut file = BlockFile::from_dev(dev);
         let (major, minor) = device_number(name, minor);
-        file.rdev = crate::devfs::linux_makedev(major, minor);
-        // Carry the registry name so chown/chmod persist across lookups.
-        file.name = Some(String::from(name));
-        Arc::new(file) as Arc<dyn FileOps>
+        let rdev = crate::devfs::linux_makedev(major, minor);
+        Arc::new(BlockFile::named(dev, name, rdev)) as Arc<dyn FileOps>
     })
 }
 
@@ -808,15 +993,15 @@ use crate::{DirEntry, DirOps};
 // udev-created aliases persist, resolve on lookup, and appear in readdir
 // alongside the synthesised entries.
 static BY_UUID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 static BY_PARTUUID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 static BY_LABEL_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 static BY_ID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 static BY_PATH_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
 
 /// Drop all udev-created by-* symlinks (test isolation).
 #[doc(hidden)]
@@ -1428,8 +1613,12 @@ fn smoke_block_ioctl_sizes() -> TestResult {
         _ => return TestResult::Fail("BLKBSZGET did not succeed"),
     }
     let g = ctx.buf.lock();
-    if g.len() != 4 || u32::from_le_bytes(g[..4].try_into().unwrap()) != 512 {
+    if g.len() != 4 {
         return TestResult::Fail("BLKBSZGET must write exactly one C int");
+    }
+    // The size of the device allows for blocks of a page.
+    if u32::from_le_bytes(g[..4].try_into().unwrap()) != 4096 {
+        return TestResult::Fail("BLKBSZGET returned wrong block size");
     }
     drop(g);
 

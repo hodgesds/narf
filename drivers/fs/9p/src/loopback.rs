@@ -20,7 +20,8 @@
 //! - One root directory + N children. No nested directories.
 //! - Files are byte slices supplied at construction time.
 //! - `stat`'s uid / gid / muid are constants; atime / mtime are 0
-//!   unless a test sets them with [`LoopbackTransport::set_times`].
+//!   unless a test sets them with [`LoopbackTransport::set_times`] or the
+//!   client with a `Twstat`, which can change nothing else.
 //! - Supports only `READ` mode opens; rejects `WRITE`/`RDWR`.
 
 use alloc::boxed::Box;
@@ -55,6 +56,10 @@ pub struct LoopbackFile {
     /// stat(5) `atime` / `mtime`, seconds since the epoch.
     pub atime: u32,
     pub mtime: u32,
+    /// Refuse a `Twstat` with this `ename`, for tests of the client's errors.
+    pub wstat_error: Option<&'static str>,
+    /// Refuse a `Tstat` likewise.
+    pub stat_error: Option<&'static str>,
 }
 
 /// Per-fid state kept by the synthetic server.
@@ -110,6 +115,8 @@ impl LoopbackTransport {
                 version: 0,
                 atime: 0,
                 mtime: 0,
+                wstat_error: None,
+                stat_error: None,
             });
         }
         Arc::new(Self {
@@ -147,6 +154,32 @@ impl LoopbackTransport {
                 }
                 None => false,
             },
+        }
+    }
+
+    /// Make the server refuse every `Twstat` of the child `name` with `ename`.
+    /// Returns `false` if no such child exists.
+    pub fn refuse_wstat(&self, name: &str, ename: &'static str) -> bool {
+        let mut inner = self.inner.lock();
+        match inner.files.iter_mut().find(|f| f.name == name) {
+            Some(f) => {
+                f.wstat_error = Some(ename);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Make the server refuse every `Tstat` of the child `name` with `ename`.
+    /// Returns `false` if no such child exists.
+    pub fn refuse_stat(&self, name: &str, ename: &'static str) -> bool {
+        let mut inner = self.inner.lock();
+        match inner.files.iter_mut().find(|f| f.name == name) {
+            Some(f) => {
+                f.stat_error = Some(ename);
+                true
+            }
+            None => false,
         }
     }
 
@@ -498,6 +531,11 @@ impl LoopbackTransport {
                         return rerror(tag, "unknown fid");
                     }
                 };
+                let refusal = st.child.and_then(|idx| inner.files[idx].stat_error);
+                if let Some(ename) = refusal {
+                    drop(inner);
+                    return rerror(tag, ename);
+                }
                 let stat = match st.child {
                     Some(idx) => Self::file_stat(&inner.files[idx]),
                     None => Self::root_stat(inner.root_times),
@@ -514,6 +552,51 @@ impl LoopbackTransport {
                     stat.encode(w)?;
                     Ok(())
                 })
+            }
+            MsgType::Twstat => {
+                let fid = r.read_u32()?;
+                let outer = usize::from(r.read_u16()?);
+                let left = r.remaining();
+                let want = P9Stat::decode(&mut r)?;
+                let st = match inner.fids.get(&fid).copied() {
+                    Some(s) => s,
+                    None => {
+                        drop(inner);
+                        return rerror(tag, "unknown fid");
+                    }
+                };
+                // Only the times can change here. Any other field has to say
+                // "leave it alone" (stat(5)).
+                let mut rest = want.clone();
+                rest.atime = !0;
+                rest.mtime = !0;
+                if outer != left || r.remaining() != 0 || rest != P9Stat::blank() {
+                    drop(inner);
+                    return rerror(tag, "bogus wstat buffer");
+                }
+                if let Some(ename) = st.child.and_then(|idx| inner.files[idx].wstat_error) {
+                    drop(inner);
+                    return rerror(tag, ename);
+                }
+                let (mut atime, mut mtime) = match st.child {
+                    Some(idx) => (inner.files[idx].atime, inner.files[idx].mtime),
+                    None => inner.root_times,
+                };
+                if want.atime != !0 {
+                    atime = want.atime;
+                }
+                if want.mtime != !0 {
+                    mtime = want.mtime;
+                }
+                match st.child {
+                    Some(idx) => {
+                        inner.files[idx].atime = atime;
+                        inner.files[idx].mtime = mtime;
+                    }
+                    None => inner.root_times = (atime, mtime),
+                }
+                drop(inner);
+                frame_message(self.cap(), MsgType::Rwstat, tag, |_w| Ok(()))
             }
             MsgType::Tclunk => {
                 let fid = r.read_u32()?;

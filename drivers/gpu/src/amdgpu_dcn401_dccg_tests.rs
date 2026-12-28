@@ -95,7 +95,8 @@ fn engine() -> Engine<Fake> {
             dentist_pending: false,
             dentist_stall: false,
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout::resolve(&g).unwrap(),
         status: Status {
             state: State::Ready,
@@ -529,7 +530,7 @@ fn dcn401_dccg_constructor_and_matching_global_owner_are_required() -> TestResul
     let mut words = vec![0; 0x80000 / 4];
     let g = descriptor(&mut words);
     let before = words.clone();
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: owned RAM fixture, no constructor hardware writes.
     let mut d = unsafe { Dccg::new(&g, cap) }.unwrap();
     // SAFETY: matching retained fake device and exclusive DAL mailbox.

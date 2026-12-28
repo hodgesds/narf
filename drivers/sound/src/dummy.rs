@@ -123,6 +123,7 @@ impl DummyCard {
             // byte limit imposes, and configure() enforces the
             // byte form for every channel count.
             period_frames: (MIN_PERIOD_BYTES / 2, MAX_BUFFER_BYTES / 2),
+            period_bytes: PcmCapabilities::ANY_BYTES,
             periods: (1, MAX_PERIODS),
             buffer_bytes: (MIN_PERIOD_BYTES, MAX_BUFFER_BYTES),
             period_byte_alignment: 1,

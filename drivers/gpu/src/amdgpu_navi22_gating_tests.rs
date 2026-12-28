@@ -117,7 +117,8 @@ impl Io for Fake {
 fn engine() -> Engine<Fake> {
     Engine {
         io: Fake::new(),
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         cg_flags: NAVY_FLOUNDER_CG,
         sdma_count: 2,
         rom_force_on: true,
@@ -524,7 +525,13 @@ fn rdna2_gating_all_profiles_and_discovered_engines() -> TestResult {
             smuio.base_addrs[0] = 0x16800;
             gpu.ip_blocks.push(smuio);
             // SAFETY: inert maps, constructor must perform no I/O.
-            let owner = unsafe { Gating::new(&gpu, Cap::bootstrap()) };
+            let owner = unsafe {
+                Gating::new(
+                    &gpu,
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                )
+            };
             if owner
                 .as_ref()
                 .map(|g| (g.engine.sdma_count, g.engine.rom_force_on))
@@ -538,7 +545,15 @@ fn rdna2_gating_all_profiles_and_discovered_engines() -> TestResult {
                 .unwrap()
                 .revision = 255;
             // SAFETY: malformed discovery is refused before any register access.
-            if unsafe { Gating::new(&gpu, Cap::bootstrap()) }.is_ok() {
+            if unsafe {
+                Gating::new(
+                    &gpu,
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                )
+            }
+            .is_ok()
+            {
                 return TestResult::Fail("foreign MP1 accepted for gating");
             }
         }
@@ -567,7 +582,8 @@ fn raphael_engine(athub: Athub) -> Engine<Fake> {
     }
     Engine {
         io,
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         cg_flags: RAPHAEL_CG,
         sdma_count: 1,
         rom_force_on: false,
@@ -761,7 +777,13 @@ fn raphael_gating_resolves_raphaels_blocks() -> TestResult {
         gpu
     };
     // SAFETY: resolution performs no register access.
-    let resolve = |gpu: &AmdGpu, mask| unsafe { Gating::new_raphael(gpu, Cap::bootstrap(), mask) };
+    let resolve = |gpu: &AmdGpu, mask| unsafe {
+        Gating::new_raphael(
+            gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            mask,
+        )
+    };
     let Ok(g) = resolve(&build((2, 3, 0), Some((2, 1, 2)), 1), u64::MAX) else {
         return TestResult::Fail("Raphael gating refused");
     };

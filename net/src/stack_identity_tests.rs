@@ -78,7 +78,8 @@ impl Fixture {
         let iface = crate::registry()
             .register(&crate::bootstrap_authority(), Device::new(name.clone()))
             .map_err(|_| "source device registration")?;
-        let daemon = Cap::<StackDaemon, Invoke>::bootstrap();
+        let daemon = Cap::<StackDaemon, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let admin = control_registered(&StackAttach { iface, daemon })
             .map_err(|_| "actual source delegation")?
             .admin;

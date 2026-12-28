@@ -534,6 +534,12 @@ pub fn direct_compact(node: usize, order: usize) -> usize {
     if order == 0 || !crate::context::irqs_enabled() {
         return 0;
     }
+    // NoFs/NoIo/Atomic/memalloc allocations never compact: migration takes
+    // region/pt locks and allocates destinations, which deadlocks against
+    // a filesystem/writeback lock holder and recurses for reclaim itself.
+    if !crate::context::alloc_flags().may_reclaim() {
+        return 0;
+    }
     if !compaction_suitable(node, order) {
         return 0;
     }
@@ -1457,7 +1463,9 @@ mod tests {
     fn count_heap_allocs<R>(f: impl FnOnce() -> R) -> Option<(R, u64)> {
         use crate::{install_heap_backend, HeapAuthority, SLAB_BACKEND};
         use narf_capabilities::{Cap, Grant};
-        let cap: Cap<HeapAuthority, Grant> = Cap::<HeapAuthority, Grant>::bootstrap();
+        let cap: Cap<HeapAuthority, Grant> =
+            Cap::<HeapAuthority, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         install_heap_backend(&cap, &COUNTING_HEAP).ok()?;
         // IRQs masked for the window so this task stays on the armed CPU.
         let (r, n) = narf_lib::sync::without_interrupts(|| {

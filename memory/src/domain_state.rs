@@ -62,7 +62,7 @@ fn backend_active() -> bool {
 
 #[cfg(target_arch = "x86_64")]
 const fn inactive_arch_state() -> ArchSavedState {
-    narf_arch::x86_64::pks::SavedPkrs(0)
+    narf_arch::x86_64::pks::SavedPkrs(narf_arch::x86_64::pks::pkrs_for_neutral_frame())
 }
 
 #[cfg(target_arch = "aarch64")]

@@ -41,7 +41,6 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -395,12 +394,11 @@ pub(crate) fn acpi_device_present(path: &str) -> bool {
 }
 
 /// The resources a device's `_CRS` describes.
-pub(crate) fn acpi_crs(path: &str) -> Vec<ResourceItem> {
+pub(crate) fn acpi_crs(path: &str) -> narf_aml::SharedVec<ResourceItem> {
     match narf_aml::eval::evaluate_object(&format!("{path}._CRS"), &[]) {
-        Ok(narf_aml::Value::Buffer(b)) => {
-            narf_aml::resource::decode_resource_template(&b).unwrap_or_default()
-        }
-        _ => Vec::new(),
+        Ok(narf_aml::Value::Buffer(b)) => narf_aml::resource::decode_resource_template(&b)
+            .unwrap_or_else(|_| narf_aml::shared_vec()),
+        _ => narf_aml::shared_vec(),
     }
 }
 

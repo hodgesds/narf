@@ -12,6 +12,7 @@ use core::{
 };
 use narf_bus::pci::{PciError, PciPowerState};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::{
     runtime_pm::{ManualEnv, RpmFuture, RuntimePmOps},
     runtime_pm_pci::{register_with_io, PciPmIo, PciRuntimeNode, PciTarget},
@@ -25,7 +26,7 @@ fn run<T>(future: impl Future<Output = T>) -> T {
     narf_scheduler::block_on_spin(future)
 }
 struct Pci {
-    power: IrqSafeSpinLock<PciPowerState>,
+    power: SharedRegistryLock<PciPowerState>,
     lost: AtomicBool,
     reads: AtomicU32,
     writes: AtomicU32,
@@ -112,14 +113,14 @@ struct Fixture {
     driver: Arc<Driver>,
     node: PciRuntimeNode,
     epoch: Arc<AtomicU64>,
-    control: Arc<Control>,
+    control: narf_lib::tcb_arena::TcbArc<Control>,
     power: Arc<Kobject>,
 }
 impl Fixture {
     fn new(auto: bool) -> Self {
         let env = ManualEnv::new();
         let pci = Arc::new(Pci {
-            power: IrqSafeSpinLock::new(PciPowerState::D0),
+            power: SharedRegistryLock::new(PciPowerState::D0),
             lost: AtomicBool::new(false),
             reads: AtomicU32::new(0),
             writes: AtomicU32::new(0),

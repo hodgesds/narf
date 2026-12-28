@@ -689,7 +689,8 @@ fn engine_on(model: Model, layout: Layout) -> (Pool, Engine<Model>) {
             enc_count: 2,
             hw: Hw {
                 io: model,
-                authority: Cap::bootstrap(),
+                authority: Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
                 layout,
             },
             vcn,
@@ -1408,7 +1409,8 @@ fn vcn_navi22_cancellation_revocation_and_device_loss() -> TestResult {
     }
     // Authority revoked by the write that releases VCPU reset.
     let mut model = Model::new();
-    let authority: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let authority: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     model.revoke = Some((v(0, VCPU_CNTL), VCPU_CLK_EN, authority));
     let (_pool, mut e) = engine(model, 3);
     e.hw.authority = authority;

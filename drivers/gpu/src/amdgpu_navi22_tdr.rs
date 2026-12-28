@@ -29,7 +29,7 @@
 use crate::amdgpu_fence_navi22::{signaled, Engine};
 use crate::amdgpu_navi22_submit::MediaRing;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Linux default lockup timeout for every kernel queue and, as
 /// `video_timeout`, every client media ring.
@@ -151,7 +151,7 @@ pub struct Status {
     pub device_lost: bool,
     pub automatic_recovery: bool,
 }
-static STATUS: IrqSafeSpinLock<Status> = IrqSafeSpinLock::new(Status {
+static STATUS: SharedRegistryLock<Status> = SharedRegistryLock::new(Status {
     samples: 0,
     hangs: 0,
     last: None,
@@ -241,7 +241,7 @@ static JOBS: AtomicBool = AtomicBool::new(false);
 /// The detector while no job is in flight. Its lock also orders a detector
 /// that was stopped against its successor: only the detector of the current
 /// [`EPOCH`] registers here or takes [`JOBS`], checked under the lock.
-static JOB_WAKER: IrqSafeSpinLock<Option<core::task::Waker>> = IrqSafeSpinLock::new(None);
+static JOB_WAKER: SharedRegistryLock<Option<core::task::Waker>> = SharedRegistryLock::new(None);
 
 /// Work was emitted on a kernel queue (`Queue::next_seq`): the job start at
 /// which drm_sched arms its timeout. Wakes a parked detector.
@@ -551,7 +551,11 @@ async fn media_timeout(hang: Hang, ring: MediaRing, generation: u64) -> bool {
 pub(crate) fn start() {
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     wake_detector();
-    narf_scheduler::spawn(monitor(epoch, crate::amdgpu_fence_navi22::generation()));
+    // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+    narf_scheduler::spawn_in_domain(
+        monitor(epoch, crate::amdgpu_fence_navi22::generation()),
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 /// Stop the detector (recovery quiesce or device loss); a parked one is
 /// woken to exit.

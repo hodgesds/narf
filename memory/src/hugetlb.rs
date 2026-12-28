@@ -160,7 +160,7 @@ pub fn hugetlb_total_bytes() -> u64 {
 pub fn buddy_backed_frames() -> u64 {
     let pool = POOL.lock();
     pool.from_buddy_block.len() as u64 * HugeSize::M2.base_frames()
-        + pool.from_buddy_range.values().sum::<u64>()
+        + pool.from_buddy_range.iter().map(|&(_, n)| n).sum::<u64>()
 }
 
 // ── the writer's memory policy ────────────────────────────────────
@@ -252,7 +252,7 @@ fn alloc_fresh(
 ) -> Option<(u64, usize, PageOrigin)> {
     match size {
         HugeSize::M2 => {
-            let block = frame::alloc_pages_on_ctx(node, 9, AllocContext::Kernel).ok()?;
+            let block = frame::alloc_pages_on_ctx(node, 9, AllocContext::KernelAboveMin).ok()?;
             let phys = block.start_address().raw();
             let landed = frame::node_for_phys(phys).min(MAX_NUMA_NODES - 1);
             if (nodes_allowed >> landed) & 1 == 0 {

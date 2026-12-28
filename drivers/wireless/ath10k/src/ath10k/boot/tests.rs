@@ -210,7 +210,8 @@ kernel_test_in!(
 );
 
 fn smoke_ath10k_revoked_cap_blocks_mmio_and_dma_publication() -> TestResult {
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let (mut resources, io) = rig(false);
     let mut mmio = Mmio {
         cap,
@@ -273,7 +274,8 @@ fn smoke_ath10k_revoked_executable_or_board_blocks_real_bmi_mmio_and_pins_pendin
         };
         let (mut resources, io) = rig(false);
         let mut mmio = Mmio {
-            cap: Cap::<BusDeviceCap, Write>::bootstrap(),
+            cap: Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             io,
             sources: Some(source),
             power: None,

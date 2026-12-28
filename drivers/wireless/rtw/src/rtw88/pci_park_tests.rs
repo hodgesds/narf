@@ -248,9 +248,10 @@ fn smoke_realtek_revocation_prevents_bar_sizing_and_decode_changes() -> TestResu
     use narf_bus::BusDeviceCap;
     use narf_capabilities::{Cap, CapError, Write};
     // Fresh live BusDevice/Write fixture cap, minted via the safe
-    // `Cap::bootstrap` path (SEC-B5, #1293: `Cap::mint` is
+    // `Cap::bootstrap_with` path (SEC-B5, #1293: `Cap::mint` is
     // crate-private to `capabilities/`).
-    let cap: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let state = RefCell::new(MappingModel::new(BUS_MASTER | MEM_SPACE));
     if super::pci_park::invoke(&cap, || mapping(&state, false)) != Ok(Ok(7)) {
         return TestResult::Fail("current Realtek mapping invocation rejected");

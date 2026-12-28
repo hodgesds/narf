@@ -6,7 +6,7 @@
 use super::*;
 use crate::amdgpu_navi48_interrupts::{Observer, Source};
 use av1_320_words as d;
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     fn av1_320_bytes(&mut self, map: MmioRegion, at: u64, bytes: &[u8]) -> Result<(), Error> {
         self.access(|io, l| {
             for (i, word) in bytes.chunks(4).enumerate() {
@@ -40,7 +40,14 @@ impl<I: Io> Engine<I> {
         if self.reg(RPTR)? != self.wptr {
             return Err(Error::Busy);
         }
-        let decode_msg = d::keyframe_message(picture)?;
+        // Heap, not the async frame: the 3828-byte message is held
+        // across the arena-zeroing awaits below, and by value it put
+        // this future's poll frame over the 8 KiB budget on aarch64.
+        let mut decode_msg = alloc::vec![0u8; 3828];
+        let Ok(decode_msg_buf) = decode_msg.as_mut_slice().try_into() else {
+            return Err(Error::Invalid);
+        };
+        d::keyframe_message_into(picture, decode_msg_buf)?;
         let create = d::ib(base, d::Phase::Create)?;
         let decode = d::ib(base, d::Phase::Decode)?;
         let destroy = d::ib(base, d::Phase::Destroy)?;

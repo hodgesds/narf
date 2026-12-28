@@ -42,7 +42,7 @@
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::amdgpu_navi22_cs::RING_IDS;
 use crate::amdgpu_navi22_submit::{Ib, MediaRing};
@@ -343,8 +343,8 @@ struct Registered {
     vmids: crate::amdgpu_vmid::VmidManager,
     vcn0_harvested: bool,
 }
-static MEDIA: IrqSafeSpinLock<Option<Registered>> = IrqSafeSpinLock::new(None);
-static SESSIONS: IrqSafeSpinLock<Sessions> = IrqSafeSpinLock::new(Sessions::new());
+static MEDIA: SharedRegistryLock<Option<Registered>> = SharedRegistryLock::new(None);
+static SESSIONS: SharedRegistryLock<Sessions> = SharedRegistryLock::new(Sessions::new());
 
 /// The `amdgpu_navi22_cs` ring id of a media IP, when its ring takes jobs.
 pub fn ring_id(ip_type: u32, ip_instance: u32, ring: u32) -> Option<usize> {

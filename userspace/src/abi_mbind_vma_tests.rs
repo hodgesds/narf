@@ -179,8 +179,28 @@ fn smoke_abi_mbind_policy_goes_with_the_vma() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mbind_policy_goes_with_the_vma);
 
-/// A stack that grows keeps the policy of its lowest VMA for the new pages
-/// (`expand_downwards`), and the mapping above is none of its business.
+/// Neighbours with one policy are one range, whatever the order they were bound
+/// in.
+fn smoke_abi_mbind_joins_equal_neighbours() -> TestResult {
+    with_space(|| {
+        let base = anon(0, 8, false)?;
+        for page in [0, 2, 1, 5, 4, 3, 7, 6] {
+            if mbind(base + page * PAGE, 1, MPOL_BIND, NODE0) != Some(0) {
+                return Err("mbind of a mapped page failed");
+            }
+        }
+        let scope = crate::handlers::__test_mbind_scope();
+        if crate::handlers::__test_mbind_range_count(scope) != 1 {
+            return Err("neighbours with one policy were not joined");
+        }
+        let _ = call(Syscall::Munmap.raw(), a1(base, 8 * PAGE));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_joins_equal_neighbours);
+
+/// A stack that grows keeps the policy and the seal of its lowest VMA for the new
+/// pages (`expand_downwards`), and the mapping above is none of its business.
 fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
     use narf_memory::{Region, RegionPerms, VirtAddr};
     with_space(|| {
@@ -202,6 +222,9 @@ fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
         if mbind(stack, 1, MPOL_BIND, NODE0) != Some(0) || bound(guard) {
             return Err("mbind of the stack failed");
         }
+        if call(Syscall::Mseal.raw(), a2(stack, PAGE, 0)) != Some(0) {
+            return Err("mseal of the stack failed");
+        }
         // SAFETY: the test's address space has a live root of its own, and the
         // allocator and the direct map are up.
         if unsafe { space.try_grow_stack(VirtAddr::new(guard - PAGE)) }.is_err() {
@@ -212,6 +235,9 @@ fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
         }
         if bound(guard - 2 * PAGE) || bound(stack + PAGE) {
             return Err("the stack's policy reaches past the stack");
+        }
+        if call(Syscall::Munmap.raw(), a1(guard, PAGE)) != Some(EPERM) {
+            return Err("the grown part of a sealed stack was not sealed");
         }
         Ok(())
     })
@@ -564,7 +590,7 @@ fn smoke_abi_mempolicy_cache_page_takes_task_position() -> TestResult {
         let start = position();
         let cache = narf_memory::alloc_cache_frame();
         let after_cache = position();
-        let shared = narf_memory::alloc_shared_anonymous_frame(None, 7);
+        let shared = narf_memory::frame::alloc_shmem_frame(None, 7);
         let after_shared = position();
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
         let got = cache.is_ok() && shared.is_ok();
@@ -586,6 +612,39 @@ fn smoke_abi_mempolicy_cache_page_takes_task_position() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_mempolicy_cache_page_takes_task_position
+);
+
+/// When some nodes are full, only a task that can have memory there is killed for
+/// it (`oom_cpuset_eligible`): one whose own binding has none of them is spared, one
+/// without a binding is not.
+fn smoke_abi_mempolicy_oom_spares_tasks_of_other_nodes() -> TestResult {
+    use narf_memory::reclaim::Constraint;
+    with_setup(|| {
+        let may_die = |nodes| crate::oom::may_use_nodes(FAKE_TASK, Constraint::MemoryPolicy(nodes));
+        let unbound = may_die(NODE0 << 5);
+        let nodes = [NODE0];
+        let set = call(
+            Syscall::SetMempolicy.raw(),
+            a2(MPOL_BIND, nodes.as_ptr() as u64, 64),
+        );
+        let (same, other) = (may_die(NODE0), may_die(NODE0 << 5));
+        let machine = crate::oom::may_use_nodes(FAKE_TASK, Constraint::None);
+        let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
+        if set != Some(0) {
+            return Err("set_mempolicy(MPOL_BIND) failed");
+        }
+        if !unbound || !same || !machine {
+            return Err("a task that can have memory on the full nodes is spared");
+        }
+        if other {
+            return Err("a task bound to other nodes is killed for the full ones");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mempolicy_oom_spares_tasks_of_other_nodes
 );
 
 /// The task's binding places page-cache pages, shared anonymous ones and the
@@ -614,9 +673,9 @@ fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
         }
         let frames = [
             narf_memory::alloc_cache_frame(),
-            narf_memory::alloc_shared_anonymous_frame(None, 0),
+            narf_memory::frame::alloc_shmem_frame(None, 0),
             narf_memory::alloc_private_file_frame(u64::MAX, 0x1000),
-            narf_memory::alloc_new_mapping_frame(None, 0, true),
+            narf_memory::alloc_new_mapping_frame(None, 0),
         ];
         let _ = call(Syscall::SetMempolicy.raw(), a2(MPOL_DEFAULT, 0, 0));
         // `MAP_POPULATE` of a private mapping of a tmpfs file that has a policy.
@@ -625,7 +684,7 @@ fn smoke_abi_mempolicy_binds_cache_and_shared_pages() -> TestResult {
             nodemask: nodes[0],
             home_node: u32::MAX,
         };
-        let by_file = narf_memory::alloc_new_mapping_frame(Some(own), 0, true).map(node_of);
+        let by_file = narf_memory::alloc_new_mapping_frame(Some(own), 0).map(node_of);
         if by_file != Ok(1) {
             return Err("a private copy filled at mmap ignored the file's own policy");
         }

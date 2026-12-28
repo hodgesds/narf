@@ -1009,7 +1009,10 @@ impl PumpCore {
     }
 
     /// Do what sockets asked for while the core was lent out.
-    pub(super) fn apply_raises(&mut self, raises: Vec<super::ChannelRaise>) {
+    pub(super) fn apply_raises(
+        &mut self,
+        raises: alloc::vec::Vec<super::ChannelRaise, narf_memory::SharedAlloc>,
+    ) {
         for r in raises {
             self.raise_channel(r.handle, r.cid, r.sec_level, r.ask);
         }

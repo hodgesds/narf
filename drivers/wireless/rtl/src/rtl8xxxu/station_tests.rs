@@ -453,7 +453,8 @@ fn wmm_rates(protected: bool, rates: Option<&[u8]>) -> WmmFixture {
 }
 fn wmm_profile(protected: bool, rates: Option<&[u8]>, parameters: &[u8]) -> WmmFixture {
     let (control, link, mut rx, permission) = raw(protected);
-    let cap = narf_capabilities::Cap::bootstrap();
+    let cap = narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let domain = Arc::new(IrqSafeSpinLock::new(super::domain(17)));
     rx.install_wmm_model(super::super::super::wmm_runtime::Proof::model(
         super::native_calibration(permission.factory),

@@ -125,6 +125,18 @@ struct EngineState {
     /// phase instead of wherever the previous trigger's count was
     /// (Linux restarts a trigger's timer in its `activate` hook).
     trigger: Trigger,
+    /// The LED blinks by itself ([`crate::class::LedDevice::blink_set`]).
+    in_hardware: bool,
+}
+
+impl EngineState {
+    /// The next tick is the first one of whatever trigger there is then.
+    /// Returns whether the LED was blinking by itself.
+    fn restart(&mut self) -> bool {
+        self.ticks = 0;
+        self.trigger = Trigger::None;
+        core::mem::take(&mut self.in_hardware)
+    }
 }
 
 /// Period of one engine tick, in milliseconds. The worker
@@ -585,7 +597,7 @@ pub fn set_trigger_param(led_name: &str, attr: &str, value: &str) -> Result<(), 
 /// tick 0 of the current trigger.
 pub fn restart_phase(led_name: &str) {
     if let Some(s) = ENGINE.lock().iter_mut().find(|s| s.name == led_name) {
-        s.ticks = 0;
+        s.restart();
     }
 }
 
@@ -613,8 +625,17 @@ pub fn install_trigger(dev: &alloc::sync::Arc<dyn crate::class::LedDevice>, trig
         params.retain(|(i, _, _)| *i != id);
         params.extend(defaults.into_iter().map(|(a, v)| (id, a, v)));
     }
-    dev.set_trigger(trigger);
-    restart_phase(&name);
+    {
+        // The engine sees either the old trigger or the new one started anew.
+        let mut engine = ENGINE.lock();
+        let state = engine.iter_mut().find(|s| s.name == name);
+        // Linux turns the LED off between two triggers, which is what stops
+        // one that blinks by itself.
+        if state.is_some_and(EngineState::restart) {
+            dev.set_brightness(0);
+        }
+        dev.set_trigger(trigger);
+    }
     crate::sysfs_bridge::sync_trigger_attrs(dev);
 }
 
@@ -787,25 +808,39 @@ pub fn tick() {
 
     for dev in &devs {
         let trigger = dev.current_trigger();
+        let dev_name = dev.name();
         if matches!(trigger, Trigger::None) {
+            // The next trigger starts anew, also if it is the last one again.
+            if let Some(state) = eng.iter_mut().find(|s| s.name == dev_name) {
+                state.trigger = Trigger::None;
+            }
             continue;
         }
 
         // Find or create the per-LED tick counter.
-        let dev_name = dev.name();
         let state = if let Some(s) = eng.iter_mut().find(|s| s.name == dev_name) {
             s
         } else {
             eng.push(EngineState {
                 name: alloc::string::String::from(dev_name),
                 ticks: 0,
-                trigger: trigger.clone(),
+                trigger: Trigger::None,
+                in_hardware: false,
             });
             eng.last_mut().unwrap()
         };
         if state.trigger != trigger {
             state.trigger = trigger.clone();
             state.ticks = 0;
+            // `led_blink_set`, from `timer_trig_activate` and the stores of
+            // the two delays.
+            state.in_hardware = match trigger {
+                Trigger::Timer { on_ms, off_ms } => dev.blink_set(on_ms, off_ms),
+                _ => false,
+            };
+        }
+        if state.in_hardware {
+            continue;
         }
 
         let max = dev.max_brightness();

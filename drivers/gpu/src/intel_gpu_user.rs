@@ -234,7 +234,7 @@ pub trait UserBackend: core::fmt::Debug + Send + Sync {
     }
     /// `xe->usm` of a USM device under `narf.intel.svm=1`: its ASIDs and GPU
     /// page-fault queue. Default: none, so VMs carry no ASID.
-    fn usm(&self) -> Option<Arc<crate::intel_gpu_xe_usm::Usm>> {
+    fn usm(&self) -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_xe_usm::Usm>> {
         None
     }
     /// The Gen9/Gen11 SSEU layout the execlists owner read from the fuses,
@@ -260,9 +260,9 @@ pub trait UserBackend: core::fmt::Debug + Send + Sync {
     /// fence succeeds in `epoch`.
     fn clear_vram(
         &self,
-        _object: Arc<crate::intel_gpu_gem::GemObject>,
+        _object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         _epoch: u64,
-    ) -> FsFuture<'_, Arc<CompletionFence>> {
+    ) -> FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
     /// Zero an integrated Xe2/Xe3 object's flat-CCS metadata before its
@@ -270,9 +270,9 @@ pub trait UserBackend: core::fmt::Debug + Send + Sync {
     /// flat CCS to clear.
     fn clear_system_ccs(
         &self,
-        _object: Arc<crate::intel_gpu_gem::GemObject>,
+        _object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         _epoch: u64,
-    ) -> FsFuture<'_, Option<Arc<CompletionFence>>> {
+    ) -> FsFuture<'_, Option<narf_lib::tcb_arena::TcbArc<CompletionFence>>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
     /// Revalidate terminal initialization and current whole-DPA ownership at
@@ -281,9 +281,9 @@ pub trait UserBackend: core::fmt::Debug + Send + Sync {
     fn publish_vram<'a>(
         &'a self,
         _epoch: u64,
-        _pool: Arc<crate::intel_gpu_vram::Vram>,
-        _object: Arc<crate::intel_gpu_gem::GemObject>,
-        _fence: Arc<CompletionFence>,
+        _pool: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
+        _object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
+        _fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
         _publish: VramPublish<'a>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
@@ -296,7 +296,7 @@ pub trait UserBackend: core::fmt::Debug + Send + Sync {
         &self,
         _request: crate::intel_gpu_exec::copy::CopyRequest,
         _epoch: u64,
-    ) -> FsFuture<'_, Arc<CompletionFence>> {
+    ) -> FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
     /// Nonblocking policy requests serviced only by the retained GT owner.
@@ -345,13 +345,13 @@ pub trait UserBackend: core::fmt::Debug + Send + Sync {
     /// if the calling future/fd/context handle is subsequently dropped.
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>>;
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>>;
 
     fn submit_with_output<'a>(
         &'a self,
-        _context: Arc<UserContext>,
+        _context: narf_lib::tcb_arena::TcbArc<UserContext>,
         _batch: UserBatch,
         _output: UserOutput<'a>,
     ) -> OutputFuture<'a> {
@@ -359,8 +359,13 @@ pub trait UserBackend: core::fmt::Debug + Send + Sync {
     }
 }
 
-pub type OutputFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Arc<CompletionFence>, OutputError>> + Send + 'a>>;
+pub type OutputFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<narf_lib::tcb_arena::TcbArc<CompletionFence>, OutputError>>
+            + Send
+            + 'a,
+    >,
+>;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum OutputError {
@@ -389,12 +394,20 @@ impl core::fmt::Debug for UserOutput<'_> {
     }
 }
 impl UserOutput<'_> {
-    pub(crate) fn install(&self, fence: Arc<CompletionFence>) -> Result<(), InstallFdError> {
+    pub(crate) fn install(
+        &self,
+        fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
+    ) -> Result<(), InstallFdError> {
         self.user
-            .install_sync_file(vec![fence], &mut |fd| {
-                let value = u64::from(self.input) | ((fd as u32 as u64) << 32);
-                self.user.write(self.address, &value.to_le_bytes())
-            })
+            .install_sync_file(
+                vec![crate::intel_gpu_fence::CompletionFence::as_drm_fence(
+                    &fence,
+                )],
+                &mut |fd| {
+                    let value = u64::from(self.input) | ((fd as u32 as u64) << 32);
+                    self.user.write(self.address, &value.to_le_bytes())
+                },
+            )
             .map(|_| ())
     }
 }
@@ -412,7 +425,7 @@ struct State {
     banned: bool,
     valid: bool,
     image: Vec<u32>,
-    last: Option<Arc<CompletionFence>>,
+    last: Option<narf_lib::tcb_arena::TcbArc<CompletionFence>>,
     lost_pending: u32,
     /// Jobs of this context that hung and were removed from their engine.
     guilty: u32,
@@ -493,12 +506,14 @@ pub struct UserContext {
 }
 
 impl UserContext {
-    pub fn new() -> Arc<Self> {
+    pub fn new() -> narf_lib::tcb_arena::TcbArc<Self> {
         Self::for_engine(crate::intel_gpu_engine::Engine::Rcs0)
     }
 
     /// The engine is immutable: saved state belongs to one class's layout.
-    pub fn for_engine(engine: crate::intel_gpu_engine::Engine) -> Arc<Self> {
+    pub fn for_engine(
+        engine: crate::intel_gpu_engine::Engine,
+    ) -> narf_lib::tcb_arena::TcbArc<Self> {
         Self::with_placements(
             engine,
             crate::intel_gpu_engine::EngineSet::of(&[engine]),
@@ -513,7 +528,7 @@ impl UserContext {
         engine: crate::intel_gpu_engine::Engine,
         policy: Arc<CapturePolicy>,
         priority: i32,
-    ) -> Arc<Self> {
+    ) -> narf_lib::tcb_arena::TcbArc<Self> {
         let context = Self::with_placements(
             engine,
             crate::intel_gpu_engine::EngineSet::of(&[engine]),
@@ -528,7 +543,7 @@ impl UserContext {
     /// class-compatible image layout; firmware selects each physical engine.
     pub(crate) fn for_placements(
         placements: crate::intel_gpu_engine::EngineSet,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         Self::placements_with_policy(placements, None)
     }
 
@@ -536,7 +551,7 @@ impl UserContext {
         placements: crate::intel_gpu_engine::EngineSet,
         policy: Arc<CapturePolicy>,
         priority: i32,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         let context = Self::placements_with_policy(placements, Some(policy))?;
         context.set_i915_priority(priority);
         Ok(context)
@@ -545,7 +560,7 @@ impl UserContext {
     fn placements_with_policy(
         placements: crate::intel_gpu_engine::EngineSet,
         capture_policy: Option<Arc<CapturePolicy>>,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         let engine = placements.iter().next().ok_or(FsError::InvalidData)?;
         if placements
             .iter()
@@ -563,7 +578,7 @@ impl UserContext {
 
     pub(crate) fn for_parallel(
         lanes: Vec<crate::intel_gpu_engine::EngineSet>,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, FsError> {
         let first = lanes
             .first()
             .and_then(|set| set.iter().next())
@@ -605,8 +620,8 @@ impl UserContext {
         placements: crate::intel_gpu_engine::EngineSet,
         parallel: Option<ParallelPlacements>,
         capture_policy: Option<Arc<CapturePolicy>>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             serial: Mutex::new(()),
             engine,
             placements,
@@ -652,7 +667,7 @@ impl UserContext {
             .as_ref()
             .map(|parallel| parallel.lanes.as_slice())
     }
-    pub(crate) fn last(&self) -> Option<Arc<CompletionFence>> {
+    pub(crate) fn last(&self) -> Option<narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.state.lock().last.clone()
     }
     /// DRM_XE_EXEC_QUEUE_SET_PROPERTY_HANG_REPLAY_STATE: seed the context's saved
@@ -804,9 +819,9 @@ impl UserContext {
     /// guc_bump_inflight_request_prio raises a job's GuC priority only when
     /// the band is higher (a lower value), so no job is ever demoted. A job
     /// in flight takes the raise now; one not yet claimed takes it at claim.
-    pub(crate) fn queue_request(self: &Arc<Self>) -> QueuedRequest {
+    pub(crate) fn queue_request(this: &narf_lib::tcb_arena::TcbArc<Self>) -> QueuedRequest {
         let band = {
-            let mut state = self.state.lock();
+            let mut state = this.state.lock();
             let band = state.policy.0;
             let count = &mut state.queued[band as usize];
             *count = count.saturating_add(1);
@@ -816,7 +831,7 @@ impl UserContext {
             band
         };
         QueuedRequest {
-            context: self.clone(),
+            context: this.clone(),
             band,
             staged: false,
         }
@@ -906,8 +921,12 @@ impl UserContext {
         }
     }
 
-    pub(crate) fn claim(self: &Arc<Self>, epoch: u64, pages: u32) -> Result<ContextClaim, FsError> {
-        let mut state = self.state.lock();
+    pub(crate) fn claim(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        epoch: u64,
+        pages: u32,
+    ) -> Result<ContextClaim, FsError> {
+        let mut state = this.state.lock();
         Self::check_state_epoch(&mut state, epoch)?;
         if state.busy || state.last.as_ref().is_some_and(|f| f.result().is_none()) {
             return Err(FsError::WouldBlock);
@@ -917,7 +936,7 @@ impl UserContext {
             .filter(|n| *n != 0 && *n <= 13)
             .ok_or(FsError::InvalidData)? as usize
             * 1024
-            * self.parallel().map_or(1, <[_]>::len);
+            * this.parallel().map_or(1, <[_]>::len);
         if state.image.is_empty() {
             let bytes = words * 4;
             STATE_BYTES
@@ -946,7 +965,7 @@ impl UserContext {
             .map_or(own, |band| band as u32);
         state.job_policy = (own.min(behind), state.policy.1);
         Ok(ContextClaim {
-            context: self.clone(),
+            context: this.clone(),
             epoch,
             published: false,
         })
@@ -957,8 +976,11 @@ impl UserContext {
     /// The execlists owner's claim: [`Self::claim`]'s epoch, busy and
     /// priority discipline without a saved image. That owner keeps one
     /// hardware context per user context rather than restoring a pooled one.
-    pub(crate) fn claim_resident(self: &Arc<Self>, epoch: u64) -> Result<ContextClaim, FsError> {
-        let mut state = self.state.lock();
+    pub(crate) fn claim_resident(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        epoch: u64,
+    ) -> Result<ContextClaim, FsError> {
+        let mut state = this.state.lock();
         Self::check_state_epoch(&mut state, epoch)?;
         if state.busy || state.last.as_ref().is_some_and(|f| f.result().is_none()) {
             return Err(FsError::WouldBlock);
@@ -972,7 +994,7 @@ impl UserContext {
             .map_or(own, |band| band as u32);
         state.job_policy = (own.min(behind), state.policy.1);
         Ok(ContextClaim {
-            context: self.clone(),
+            context: this.clone(),
             epoch,
             published: false,
         })
@@ -989,7 +1011,7 @@ impl Drop for UserContext {
 /// (UserContext::queue_request).
 #[derive(Debug)]
 pub(crate) struct QueuedRequest {
-    context: Arc<UserContext>,
+    context: narf_lib::tcb_arena::TcbArc<UserContext>,
     band: u32,
     staged: bool,
 }
@@ -1021,7 +1043,7 @@ impl Drop for QueuedRequest {
 }
 
 pub(crate) struct ContextClaim {
-    context: Arc<UserContext>,
+    context: narf_lib::tcb_arena::TcbArc<UserContext>,
     epoch: u64,
     published: bool,
 }
@@ -1071,7 +1093,10 @@ impl ContextClaim {
             }
         }
     }
-    pub(crate) fn publish(mut self, fence: Arc<CompletionFence>) -> UserJob {
+    pub(crate) fn publish(
+        mut self,
+        fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
+    ) -> UserJob {
         {
             let mut state = self.context.state.lock();
             state.epoch = self.epoch;
@@ -1093,7 +1118,7 @@ impl Drop for ContextClaim {
 }
 
 pub(crate) struct UserJob {
-    context: Arc<UserContext>,
+    context: narf_lib::tcb_arena::TcbArc<UserContext>,
     epoch: u64,
 }
 impl UserJob {

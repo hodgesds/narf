@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! GSP live boot orchestration — the single runnable entry point.
 //!
@@ -285,6 +286,7 @@ pub struct GspLive {
 /// `bar0` is the mapped BAR0 window and the caller owns the GSP + SEC2
 /// Falcons exclusively.
 pub unsafe fn boot_gsp_full(
+    dma: &narf_io::DmaDevice,
     bar0: &MmioRegion,
     inputs: &GspBootInputs,
     budget: u32,
@@ -302,6 +304,7 @@ pub unsafe fn boot_gsp_full(
 
     // Build the GSP-RM image + radix3 + WprMeta in DMA memory.
     let image = match build_gsp_image(
+        dma,
         inputs.gsp_rm,
         inputs.bootloader,
         inputs.booter_load,
@@ -316,7 +319,7 @@ pub unsafe fn boot_gsp_full(
     };
 
     // Set up the RPC rings + rmargs/libos.
-    let mut rings = match GspRings::init() {
+    let mut rings = match GspRings::init(dma) {
         Ok(r) => r,
         Err(e) => return (BootReport::stop(BootStage::GspImageBuilt, e.into()), None),
     };

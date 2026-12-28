@@ -12,6 +12,7 @@ use crate::{FsError, FsInstance};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 mod builtins;
 
@@ -76,6 +77,22 @@ pub fn block_source_name(source: &str) -> Option<&str> {
     }
     (!name.is_empty() && !name.contains('/') && narf_block::find_block_device(name).is_some())
         .then_some(name)
+}
+
+/// `sb_min_blocksize` or `sb_set_blocksize` of a filesystem that takes blocks
+/// of at most `most` bytes: a disk with larger logical blocks is refused, with
+/// `complaint`, the line that the filesystem prints then, on the console.
+pub fn check_disk_blocks(
+    dev: &dyn narf_block::BlockDeviceSync,
+    most: u32,
+    complaint: core::fmt::Arguments<'_>,
+) -> Result<(), FsError> {
+    use core::fmt::Write as _;
+    if dev.lba_size() <= most {
+        return Ok(());
+    }
+    let _ = writeln!(narf_console::Writer, "{complaint}");
+    Err(FsError::InvalidData)
 }
 
 /// Source/options constructor retained for drivers and external filesystems.
@@ -190,7 +207,7 @@ impl FileSystemType {
 
 // Lazy installation also makes the core catalog available to early boot and
 // kernel tests. Initializing this Vec only copies descriptors, never calls init.
-static FSTYPES: IrqSafeSpinLock<Option<Vec<FileSystemType>>> = IrqSafeSpinLock::new(None);
+static FSTYPES: IrqSafeSpinLock<Option<TcbVec<FileSystemType>>> = IrqSafeSpinLock::new(None);
 
 /// Register or replace a descriptor. Replacement never accumulates duplicates.
 pub fn register_fs_type(fs_type: FileSystemType) {
@@ -317,7 +334,12 @@ pub fn lookup_fstype(name: &str) -> Option<FileSystemType> {
 
 /// Snapshot the same catalog used by mount and fsopen.
 pub fn registered_fstypes() -> Vec<FileSystemType> {
-    FSTYPES.lock().get_or_insert_with(builtins::types).clone()
+    FSTYPES
+        .lock()
+        .get_or_insert_with(builtins::types)
+        .iter()
+        .copied()
+        .collect()
 }
 
 /// Filesystem-type registration admission (#2952/#3978; Linux

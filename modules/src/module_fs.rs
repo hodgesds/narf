@@ -401,21 +401,25 @@ struct FsTypeEntry {
     ops: FsOps,
 }
 
-static TYPES: IrqSafeSpinLock<Vec<Arc<FsTypeEntry>>> = IrqSafeSpinLock::new(Vec::new());
+static TYPES: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<FsTypeEntry>>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// Interned type names. The VFS catalog keys on `&'static str`;
 /// reusing the leaked string keeps load/unload cycles from leaking
 /// more (the `module_block` names table, same reason).
-static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+static NAMES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<&'static str>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// Owners of live instances, one entry per instance. Kept apart from
 /// `TYPES` because an unregistered type's instances still count.
-static LIVE_INSTANCES: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
+static LIVE_INSTANCES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u64>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 fn intern(name: &str) -> &'static str {
     let mut names = NAMES.lock();
     if let Some(existing) = names.iter().find(|n| **n == name) {
         return existing;
     }
-    let leaked: &'static str = Box::leak(String::from(name).into_boxed_str());
+    let leaked: &'static str = crate::leak_tcb_str(name);
     names.push(leaked);
     leaked
 }
@@ -468,13 +472,13 @@ pub fn register(owner: u64, name: &[u8], flags: u32, ops: FsOps) -> i32 {
         if types.iter().any(|t| t.name == name) {
             return EBUSY;
         }
-        let entry = Arc::new(FsTypeEntry {
+        let entry = narf_lib::tcb_arena::TcbArc::new(FsTypeEntry {
             owner,
             name: intern(name),
             flags,
             ops,
         });
-        types.push(Arc::clone(&entry));
+        types.push(entry.clone());
         entry
     };
     // Publish into the VFS catalog without replacing: the catalog is
@@ -485,7 +489,9 @@ pub fn register(owner: u64, name: &[u8], flags: u32, ops: FsOps) -> i32 {
     let mut descriptor = FileSystemType::new(entry.name, module_fs_init);
     descriptor.requires_device = flags & FLAG_REQUIRES_DEV != 0;
     if !narf_filesystem::try_register_fs_type(descriptor) {
-        TYPES.lock().retain(|t| !Arc::ptr_eq(t, &entry));
+        TYPES
+            .lock()
+            .retain(|t| !narf_lib::tcb_arena::TcbArc::ptr_eq(t, &entry));
         return EBUSY;
     }
     0
@@ -581,7 +587,7 @@ fn module_fs_init(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsE
 /// transfers to the instance on success; on failure it is dropped
 /// and no instance is left behind.
 fn mount(
-    entry: &Arc<FsTypeEntry>,
+    entry: &narf_lib::tcb_arena::TcbArc<FsTypeEntry>,
     request: &MountRequest<'_>,
 ) -> Result<Arc<dyn FsInstance>, FsError> {
     let owner = entry.owner;
@@ -646,7 +652,7 @@ fn mount(
     };
     LIVE_INSTANCES.lock().push(owner);
     Ok(Arc::new(ModuleFsInstance {
-        entry: Arc::clone(entry),
+        entry: entry.clone(),
         instance,
         root,
         pinned,
@@ -766,7 +772,7 @@ fn errno_to_fs(rc: i32) -> FsError {
 /// unregistration) and the owner reference (so the module cannot
 /// unload under a live mount).
 struct ModuleFsInstance {
-    entry: Arc<FsTypeEntry>,
+    entry: narf_lib::tcb_arena::TcbArc<FsTypeEntry>,
     instance: u64,
     /// Root node resolved at mount (phase 2a); `None` is phase 1.
     root: Option<NodeInfo>,
@@ -836,7 +842,7 @@ impl Drop for ModuleFsInstance {
 /// writable type still refuses writes until the phase-2b write
 /// table lands, rather than dropping them silently.
 struct ModuleFsNode {
-    entry: Arc<FsTypeEntry>,
+    entry: narf_lib::tcb_arena::TcbArc<FsTypeEntry>,
     instance: u64,
     info: Option<NodeInfo>,
     /// Whether dropping this wrapper returns the lookup reference.
@@ -858,7 +864,7 @@ impl core::fmt::Debug for ModuleFsNode {
 
 impl ModuleFsNode {
     fn wrap(
-        entry: Arc<FsTypeEntry>,
+        entry: narf_lib::tcb_arena::TcbArc<FsTypeEntry>,
         instance: u64,
         info: Option<NodeInfo>,
         release_on_drop: bool,
@@ -895,7 +901,7 @@ impl ModuleFsNode {
             name.as_bytes(),
         )?;
         Ok(Self::wrap(
-            Arc::clone(&self.entry),
+            self.entry.clone(),
             self.instance,
             Some(child),
             true,
@@ -1029,7 +1035,7 @@ impl Drop for ModuleFsNode {
 
 impl FileOps for ModuleFsNode {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let entry = Arc::clone(&self.entry);
+        let entry = self.entry.clone();
         let instance = self.instance;
         let info = self.info;
         Box::pin(async move {
@@ -1063,7 +1069,7 @@ impl FileOps for ModuleFsNode {
         // Phase 2b: forward through the mutation table. Without
         // one, a read-only type says so and a writable type says
         // the table is absent — never a silent short write.
-        let entry = Arc::clone(&self.entry);
+        let entry = self.entry.clone();
         let instance = self.instance;
         let info = self.info;
         let refusal = self.mut_refusal();
@@ -1094,7 +1100,7 @@ impl FileOps for ModuleFsNode {
     }
 
     fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
-        let entry = Arc::clone(&self.entry);
+        let entry = self.entry.clone();
         let instance = self.instance;
         let info = self.info;
         let refusal = self.mut_refusal();
@@ -1120,7 +1126,7 @@ impl FileOps for ModuleFsNode {
         // Per-file fsync when the table supplies it; on a writable
         // type without it, syncfs is the honest durability point
         // (never the trait-default fake success).
-        let entry = Arc::clone(&self.entry);
+        let entry = self.entry.clone();
         let instance = self.instance;
         let info = self.info;
         Box::pin(async move {
@@ -1152,7 +1158,7 @@ impl FileOps for ModuleFsNode {
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        let entry = Arc::clone(&self.entry);
+        let entry = self.entry.clone();
         let instance = self.instance;
         let info = self.info;
         let refusal = self.mut_refusal();
@@ -1173,7 +1179,7 @@ impl FileOps for ModuleFsNode {
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        let entry = Arc::clone(&self.entry);
+        let entry = self.entry.clone();
         let instance = self.instance;
         let info = self.info;
         let refusal = self.mut_refusal();
@@ -1196,7 +1202,7 @@ impl FileOps for ModuleFsNode {
     fn stat_async<'a>(&'a self) -> FsFuture<'a, Stat> {
         // Phase-2b getattr refreshes the lookup-time cache; without
         // it the cached stat is the answer, as phase 2a documented.
-        let entry = Arc::clone(&self.entry);
+        let entry = self.entry.clone();
         let instance = self.instance;
         let info = self.info;
         let cached = self.stat();
@@ -1284,7 +1290,21 @@ impl DirOps for ModuleFsNode {
         let node_key = self
             .info
             .map_or(0, |i| if i.ino != 0 { i.ino } else { i.node });
-        (Arc::as_ptr(&self.entry) as usize, self.instance, node_key)
+        (
+            narf_lib::tcb_arena::TcbArc::as_ptr(&self.entry) as usize,
+            self.instance,
+            node_key,
+        )
+    }
+
+    /// The instance is the module's own handle, which no program is to see.
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        use narf_filesystem::InodeKey;
+        InodeKey {
+            dev: 0,
+            space: InodeKey::stand_in([self.instance, 0, 0]),
+            ino: DirOps::ino(self),
+        }
     }
 
     fn rcu_walkable(&self) -> bool {
@@ -1473,8 +1493,7 @@ impl DirOps for ModuleFsNode {
 
 impl FsInstance for ModuleFsInstance {
     fn root(&self) -> Arc<dyn DirOps> {
-        ModuleFsNode::wrap(Arc::clone(&self.entry), self.instance, self.root, false)
-            as Arc<dyn DirOps>
+        ModuleFsNode::wrap(self.entry.clone(), self.instance, self.root, false) as Arc<dyn DirOps>
     }
 
     fn name(&self) -> &str {
@@ -1549,7 +1568,7 @@ impl FsInstance for ModuleFsInstance {
 struct BlkHandle {
     owner: u64,
     id: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     dev: Arc<dyn BlockDeviceSync>,
     writable: bool,
 }
@@ -1565,7 +1584,8 @@ impl core::fmt::Debug for BlkHandle {
     }
 }
 
-static BLK_HANDLES: IrqSafeSpinLock<Vec<BlkHandle>> = IrqSafeSpinLock::new(Vec::new());
+static BLK_HANDLES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<BlkHandle>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_BLK_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 /// Open the block device `name` for `owner` (Linux
@@ -1589,7 +1609,7 @@ pub fn blk_open(owner: u64, name: &[u8], writable: bool) -> Result<u64, i32> {
     handles.push(BlkHandle {
         owner,
         id,
-        name: String::from(name),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
         dev,
         writable,
     });

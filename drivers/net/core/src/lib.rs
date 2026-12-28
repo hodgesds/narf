@@ -26,6 +26,7 @@ pub mod can_bittiming;
 pub mod can_mcan;
 pub mod can_mcan_host;
 pub mod can_socket;
+pub mod dim;
 pub mod phy;
 pub mod publish;
 pub mod rtl_phy;
@@ -49,6 +50,8 @@ pub enum NicModel {
     IntelIxgbe,
     /// Intel X710 / XL710 / XXV710 — "i40e".
     IntelI40e,
+    /// Amazon Elastic Network Adapter — "ena".
+    AmazonEna,
     /// Mellanox ConnectX-3 (MT27500 / MT27520) — "mlx4_core".
     MellanoxMlx4,
     /// Mellanox ConnectX-4 / 5 / 6 — "mlx5_core".
@@ -89,6 +92,7 @@ impl NicModel {
             NicModel::IntelIgc => (0x8086, 0x15F3),
             NicModel::IntelIxgbe => (0x8086, 0x10B6),
             NicModel::IntelI40e => (0x8086, 0x1572),
+            NicModel::AmazonEna => (0x1D0F, 0xEC20),
             NicModel::MellanoxMlx4 => (0x15B3, 0x1003),
             NicModel::MellanoxMlx5 => (0x15B3, 0x1013),
             NicModel::RealtekRtl8139 => (0x10EC, 0x8139),

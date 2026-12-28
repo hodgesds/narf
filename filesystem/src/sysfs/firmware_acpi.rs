@@ -32,6 +32,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -66,19 +67,19 @@ pub fn direct_map_read(phys: u64, buf: &mut [u8]) -> bool {
 /// What the ACPI crate found, kept so a sysfs rebuild can publish again.
 #[derive(Clone)]
 struct Source {
-    xsdt_entries: Vec<u64>,
+    xsdt_entries: TcbVec<u64>,
     dsdt: Option<u64>,
     read: PhysRead,
     /// Run-time tables installed before the first publication.
-    early: Vec<Arc<[u8]>>,
+    early: TcbVec<Arc<[u8]>>,
     /// Run-time tables installed since, in install order.
-    dynamic: Vec<Arc<[u8]>>,
+    dynamic: TcbVec<Arc<[u8]>>,
 }
 
 static SOURCE: IrqSafeSpinLock<Option<Source>> = IrqSafeSpinLock::new(None);
 
 /// Installs reported before [`publish_acpi_tables`] stored its source.
-static PENDING: IrqSafeSpinLock<Vec<Arc<[u8]>>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: IrqSafeSpinLock<TcbVec<Arc<[u8]>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Publish the firmware's ACPI tables: `xsdt_entries` are the RSDT/XSDT
 /// child pointers in table order, `dsdt` the DSDT address chosen from the
@@ -142,10 +143,10 @@ fn publish_with(xsdt_entries: &[u64], dsdt: Option<u64>, read: PhysRead, early: 
     let source = {
         let mut slot = SOURCE.lock();
         let source = Source {
-            xsdt_entries: xsdt_entries.to_vec(),
+            xsdt_entries: xsdt_entries.iter().copied().collect(),
             dsdt,
             read,
-            early,
+            early: early.into_iter().collect(),
             dynamic: core::mem::take(&mut *PENDING.lock()),
         };
         *slot = Some(source.clone());
@@ -256,14 +257,15 @@ fn table_names(list: &[[u8; 4]]) -> Vec<String> {
 /// Attribute names are `&'static str`: keep one copy of each name ever
 /// published.
 pub(super) fn intern(name: &str) -> &'static str {
-    static NAMES: IrqSafeSpinLock<BTreeMap<String, &'static str>> =
-        IrqSafeSpinLock::new(BTreeMap::new());
+    static NAMES: IrqSafeSpinLock<
+        crate::tcb_map::TcbMap<crate::tcb_map::ArenaString, &'static str>,
+    > = IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
     let mut names = NAMES.lock();
     if let Some(&n) = names.get(name) {
         return n;
     }
     let leaked: &'static str = alloc::boxed::Box::leak(String::from(name).into_boxed_str());
-    names.insert(String::from(name), leaked);
+    names.insert(crate::tcb_map::ArenaString::copy_from_str(name), leaked);
     leaked
 }
 

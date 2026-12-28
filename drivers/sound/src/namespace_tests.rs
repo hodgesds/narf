@@ -11,7 +11,7 @@ use crate::{
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use narf_filesystem::{FileOps, FileType, FsInstance};
+use narf_filesystem::{FileOps, FileType, FsError, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 #[derive(Debug, Default)]
@@ -217,6 +217,8 @@ test!(sound_namespace_metadata_and_links, {
     Ok(())
 });
 
+// The files of a card that is gone stay as they are and give their lease back
+// when they are closed, but do nothing (`snd_card_disconnect`).
 test!(sound_namespace_removal_preserves_open_lease, {
     let fixture = Fixture::new();
     let index = fixture.index;
@@ -254,12 +256,18 @@ test!(sound_namespace_removal_preserves_open_lease, {
     {
         return Err("removed card left a procfs entry");
     }
-    poll_once(file.write(0, &[0; 16])).map_err(|_| "removal invalidated an open PCM lease")?;
-    poll_once(file.flush(0)).map_err(|_| "PCM close flush did not drain")?;
-    if fixture.backend.written.load(Ordering::Acquire) != 32
-        || fixture.backend.drains.load(Ordering::Acquire) != 1
-    {
-        return Err("file I/O did not reach the backend");
+    if poll_once(file.write(0, &[0; 16])) != Err(FsError::NoDevice) {
+        return Err("a file of a removed card still plays");
+    }
+    if fixture.backend.written.load(Ordering::Acquire) != 16 {
+        return Err("a write after the removal reached the backend");
+    }
+    if !fixture.backend.claimed[0].load(Ordering::Acquire) {
+        return Err("removal took an open file's lease away");
+    }
+    let _ = poll_once(file.flush(0));
+    if fixture.backend.drains.load(Ordering::Acquire) != 0 {
+        return Err("a removed card was asked to play to the end");
     }
     drop(file);
     if fixture.backend.claimed[0].load(Ordering::Acquire) {
@@ -303,10 +311,7 @@ test!(sound_pcm_open_instances_own_exclusive_leases, {
         .open_instance_checked(true)
         .map_err(|_| "PCM open failed")?
         .ok_or("PCM open reused its lookup inode")?;
-    if !matches!(
-        node.open_instance_checked(true),
-        Err(narf_filesystem::FsError::Busy)
-    ) {
+    if !matches!(node.open_instance_checked(true), Err(FsError::Busy)) {
         return Err("second open shared the first PCM lease");
     }
     if fixture.backend.starts.load(Ordering::Acquire) != 0 {

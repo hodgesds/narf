@@ -88,8 +88,8 @@ kernel_test_in!(
     phoenix_client_layout_uses_nbio77_and_no_hdp52_read_cache
 );
 fn fixture() -> (Arc<Backend>, DmaBuffer) {
-    let bar = alloc_coherent(4096, DomainId::DRIVER_0).unwrap();
-    let wb = alloc_coherent(4096, DomainId::DRIVER_0).unwrap();
+    let bar = alloc_coherent(4096, DomainId::DRIVER_2).unwrap();
+    let wb = alloc_coherent(4096, DomainId::DRIVER_2).unwrap();
     for i in (0..4096).step_by(8) {
         // SAFETY: exclusive coherent fixture allocations, bounded writes.
         unsafe {
@@ -109,7 +109,16 @@ fn fixture() -> (Arc<Backend>, DmaBuffer) {
     let compute = ComputeContext::new(0, 0, 0, 0).unwrap();
     // SAFETY: inert fixture doorbells; no device consumes these fresh queues.
     (
-        unsafe { Backend::new(gfx, compute, wb, map, Cap::bootstrap()) },
+        unsafe {
+            Backend::new(
+                gfx,
+                compute,
+                wb,
+                map,
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+            )
+        },
         bar,
     )
 }
@@ -240,7 +249,7 @@ fn phoenix_clock_reads_discovered_smuio13_bank1_and_honors_revocation() -> TestR
     gpu.regs.len = words.len() as u64 * 4;
     words[0x16a00 + 0x2d] = 0x1234;
     words[0x16a00 + 0x2e] = 0x56789abc;
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let clock = crate::amdgpu_smuio14::ClockReader::new_phoenix(&gpu, cap).unwrap();
     assert_eq!(clock.read(), Some(0x123456789abc));
     words[0xf20 + 0xcc] = u32::MAX;

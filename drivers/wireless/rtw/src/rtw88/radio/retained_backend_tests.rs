@@ -252,7 +252,8 @@ fn smoke_rtw8822ce_actual_reserved_backend_composes_radio_park_disarm_and_failur
         let policy = super::super::power_policy_tests::domain();
         let source = super::super::power_policy_tests::source(
             super::super::power_policy_tests::image(board, &factory),
-            narf_capabilities::Cap::bootstrap(),
+            narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         );
         let permission = match owner.qualify_with(&factory, &policy, source) {
             Ok(permission) => permission,

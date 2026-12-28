@@ -1936,7 +1936,7 @@ struct CapturedData {
     port_open: bool,
 }
 
-trait Backend {
+trait Backend: Send {
     /// Per-interface radio selected by a validated MT7925 JOIN grant.
     fn vif_bands(&mut self) -> &mut [u8; 4];
     fn beacon_monitor(&mut self) -> &mut beacon::Monitor;

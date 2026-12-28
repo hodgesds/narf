@@ -116,6 +116,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 
 /// Maximum (and default) quality: full entropy, 1024 bits per 1024
 /// bits of output.
@@ -296,7 +297,7 @@ fn drive<F: Future>(fut: F) -> F::Output {
 pub type EntropySink = fn(buf: &[u8], entropy_bits: u32) -> bool;
 
 struct Source {
-    name: String,
+    name: TcbString,
     rng: Arc<dyn HwRng>,
     quality: AtomicU16,
     /// References: one for being current plus one per in-flight read.
@@ -312,8 +313,8 @@ struct Source {
 }
 
 struct Registry {
-    list: Vec<Arc<Source>>,
-    current: Option<Arc<Source>>,
+    list: TcbVec<TcbArc<Source>>,
+    current: Option<TcbArc<Source>>,
     /// `rng_selected`: the current choice (a name or "none") came
     /// from the user, so registrations do not override it.
     by_user: bool,
@@ -361,7 +362,7 @@ impl Drop for ConfigGuard<'_> {
 /// dropped with it even when the read's future is dropped half way.
 struct ReadRef<'a> {
     core: &'a Core,
-    src: Arc<Source>,
+    src: TcbArc<Source>,
 }
 
 impl Drop for ReadRef<'_> {
@@ -412,7 +413,7 @@ impl Core {
     const fn new(feeds: bool) -> Self {
         Self {
             reg: IrqSafeSpinLock::new(Registry {
-                list: Vec::new(),
+                list: TcbVec::new(),
                 current: None,
                 by_user: false,
             }),
@@ -446,7 +447,7 @@ impl Core {
 
     /// Drop a reference; the last one of a source that is no longer
     /// current runs its cleanup.
-    fn put(&self, src: &Arc<Source>) {
+    fn put(&self, src: &TcbArc<Source>) {
         let last = {
             let _reg = self.reg.lock();
             src.refs.fetch_sub(1, Ordering::AcqRel) == 1
@@ -460,7 +461,7 @@ impl Core {
     /// Under `config`: run `cleanup` if `src` is live with no
     /// references. `live` goes last: [`Core::unregister`] waits for it
     /// (Linux `complete(&rng->cleanup_done)` in `cleanup_rng_work`).
-    fn cleanup_if_idle(&self, src: &Arc<Source>) {
+    fn cleanup_if_idle(&self, src: &TcbArc<Source>) {
         let run = {
             let _reg = self.reg.lock();
             src.refs.load(Ordering::Acquire) == 0 && src.live.load(Ordering::Acquire)
@@ -473,14 +474,14 @@ impl Core {
 
     /// Under `config`: make `new` current (Linux `set_current_rng`),
     /// running its `init` first if it is not live.
-    fn set_current(&self, new: &Arc<Source>) -> Result<(), HwRngError> {
+    fn set_current(&self, new: &TcbArc<Source>) -> Result<(), HwRngError> {
         if !new.live.load(Ordering::Acquire) {
             new.rng.init()?;
             new.live.store(true, Ordering::Release);
         }
         let (old, was_none) = {
             let mut reg = self.reg.lock();
-            if reg.current.as_ref().is_some_and(|c| Arc::ptr_eq(c, new)) {
+            if reg.current.as_ref().is_some_and(|c| TcbArc::ptr_eq(c, new)) {
                 return Ok(());
             }
             new.refs.fetch_add(1, Ordering::AcqRel);
@@ -519,7 +520,7 @@ impl Core {
     fn enable_best(&self) -> Result<(), HwRngError> {
         let best = {
             let reg = self.reg.lock();
-            let mut best: Option<Arc<Source>> = None;
+            let mut best: Option<TcbArc<Source>> = None;
             for s in &reg.list {
                 let q = s.quality.load(Ordering::Relaxed);
                 if best
@@ -554,8 +555,8 @@ impl Core {
             quality.min(QUALITY_MAX)
         };
         let _cfg = self.config_lock();
-        let src = Arc::new(Source {
-            name: String::from(name),
+        let src = TcbArc::new(Source {
+            name: TcbString::copy_from_str(name),
             rng,
             quality: AtomicU16::new(quality),
             refs: AtomicUsize::new(0),
@@ -565,7 +566,7 @@ impl Core {
         });
         let take_over = {
             let mut reg = self.reg.lock();
-            if reg.list.iter().any(|s| s.name == name) {
+            if reg.list.iter().any(|s| s.name.as_str() == name) {
                 return Err(HwRngError::Exists);
             }
             reg.list.push(src.clone());
@@ -577,7 +578,7 @@ impl Core {
         };
         if take_over {
             if let Err(e) = self.set_current(&src) {
-                self.reg.lock().list.retain(|s| !Arc::ptr_eq(s, &src));
+                self.reg.lock().list.retain(|s| !TcbArc::ptr_eq(s, &src));
                 return Err(e);
             }
         }
@@ -602,16 +603,16 @@ impl Core {
 
     /// Take the source named `name` off the list; its cleanup follows
     /// the last read in flight.
-    fn remove(&self, name: &str) -> Option<Arc<Source>> {
+    fn remove(&self, name: &str) -> Option<TcbArc<Source>> {
         let _cfg = self.config_lock();
         let (removed, was_current) = {
             let mut reg = self.reg.lock();
-            let pos = reg.list.iter().position(|s| s.name == name)?;
+            let pos = reg.list.iter().position(|s| s.name.as_str() == name)?;
             let removed = reg.list.remove(pos);
             let was_current = reg
                 .current
                 .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(c, &removed));
+                .is_some_and(|c| TcbArc::ptr_eq(c, &removed));
             (removed, was_current)
         };
         if was_current && self.enable_best().is_err() {
@@ -692,7 +693,7 @@ impl Core {
             .lock()
             .current
             .as_ref()
-            .map_or_else(|| String::from("none"), |c| c.name.clone())
+            .map_or_else(|| String::from("none"), |c| String::from(c.name.as_str()))
     }
 
     fn available(&self) -> Vec<String> {
@@ -700,7 +701,7 @@ impl Core {
             .lock()
             .list
             .iter()
-            .map(|s| s.name.clone())
+            .map(|s| String::from(s.name.as_str()))
             .collect()
     }
 
@@ -717,12 +718,12 @@ impl Core {
             .ok_or(HwRngError::NoDevice)
     }
 
-    fn find(&self, name: &str) -> Option<Arc<Source>> {
+    fn find(&self, name: &str) -> Option<TcbArc<Source>> {
         self.reg
             .lock()
             .list
             .iter()
-            .find(|s| s.name == name)
+            .find(|s| s.name.as_str() == name)
             .cloned()
     }
 
@@ -1164,7 +1165,14 @@ fn start_feeder() {
         .compare_exchange(0, gen, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        narf_scheduler::spawn(feeder_task(gen));
+        // Built-in domain scoping (#4011 S4): the feeder declares
+        // DRIVER_4 ("crypto"). Audit: it reads the selected hardware
+        // RNG source (built-in device state, FRAME heap) and credits
+        // the pool sink; a module RNG source's read nests its module
+        // scope through the call gate. No foreign tagged heap,
+        // private slot or confined BPF window; sleeping is between
+        // polls, so the per-poll scope never spans it.
+        narf_scheduler::spawn_in_domain(feeder_task(gen), narf_lib::id::DomainId::DRIVER_4);
     }
 }
 

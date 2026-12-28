@@ -57,7 +57,8 @@ fn smoke_ae_native_terminal_park_withdraws_link_even_after_mac_failure() -> Test
                 prefetchable: false,
             },
         };
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         // SAFETY: exact private RAM mappings above stay exclusively owned
         // for this native adapter's lifetime; no actual endpoint is claimed.
         let io = unsafe { PciIo::new(device, cap, region) };

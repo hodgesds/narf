@@ -27,7 +27,7 @@
 //! controller before the platform owner; never acquire with that lock held.
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 /// `GFX_OFF_DELAY_ENABLE`: `msecs_to_jiffies(100)`.
 // linux: n/a (GFX_OFF_DELAY_ENABLE = msecs_to_jiffies(100) in amdgpu_gfx.c)
@@ -206,7 +206,7 @@ impl Controller {
     }
 }
 
-static CONTROLLER: Mutex<Controller> = Mutex::new(Controller::new());
+static CONTROLLER: SharedMutex<Controller> = SharedMutex::new(Controller::new());
 /// Fast path: false makes references inert unless a transition failed.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -230,7 +230,7 @@ impl Control for Platform {
     }
 }
 
-async fn controller() -> narf_lib::mutex::MutexGuard<'static, Controller> {
+async fn controller() -> narf_lib::mutex::SharedMutexGuard<'static, Controller> {
     let mut c = CONTROLLER.lock().await;
     let resets = RESETS.load(Ordering::Acquire);
     if c.resets != resets {
@@ -291,7 +291,8 @@ fn covers(lease: Option<u64>, enabled: bool, failed: bool, epoch: u64) -> bool {
 impl Drop for Reference {
     fn drop(&mut self) {
         if let Some(epoch) = self.epoch.take() {
-            narf_scheduler::spawn(release(epoch));
+            // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
+            narf_scheduler::spawn_in_domain(release(epoch), narf_lib::id::DomainId::DRIVER_2);
         }
     }
 }
@@ -335,7 +336,10 @@ pub(crate) async fn start() -> Result<(), Error> {
     ACTIVE_EPOCH.store(c.epoch, Ordering::Release);
     ENABLED.store(true, Ordering::Release);
     if let Some(generation) = c.allow()? {
-        narf_scheduler::spawn(delayed(c.epoch, generation));
+        narf_scheduler::spawn_in_domain(
+            delayed(c.epoch, generation),
+            narf_lib::id::DomainId::DRIVER_2,
+        );
     }
     Ok(())
 }

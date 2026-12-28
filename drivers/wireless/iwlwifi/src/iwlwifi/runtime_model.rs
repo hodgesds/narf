@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/intel/iwlwifi/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Private software firmware fixture. Every DMA/MMIO address below belongs
 //! to this fixture; no PCI configuration or physical device is accessed.
@@ -321,7 +322,8 @@ pub(in crate::iwlwifi) fn create_for_format(
     full: bool,
     format: rx_rfh::CompletionFormat,
 ) -> Result<(Hardware, Firmware), &'static str> {
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let mut registers = vec![0u32; 0x10000 / 4].into_boxed_slice();
     let region = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
@@ -357,6 +359,7 @@ pub(in crate::iwlwifi) fn create_for_format(
     }
     let address = PcieAddr::new(0, 0, 7, 0);
     let hardware = Hardware {
+        dma_device: narf_io::DmaDevice::coherent(),
         sc_identity: None,
         mmio,
         resources: core::mem::ManuallyDrop::new(Resources {
@@ -364,11 +367,12 @@ pub(in crate::iwlwifi) fn create_for_format(
             extra_rx: Vec::new(),
             commands: CommandQueue::new()?,
             boot: BootImage {
-                context: dma_alloc(4096)?,
-                scratch: Some(dma_alloc(4096)?),
-                iml: Some(dma_alloc(4096)?),
+                dma_device: narf_io::DmaDevice::coherent(),
+                context: dma_alloc_model(4096)?,
+                scratch: Some(dma_alloc_model(4096)?),
+                iml: Some(dma_alloc_model(4096)?),
                 iml_len: 0,
-                _info: Some(dma_alloc(4096)?),
+                _info: Some(dma_alloc_model(4096)?),
                 prepare: None,
                 phy_config: 0,
                 _sections: Vec::new(),
@@ -612,10 +616,10 @@ mod trace_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_iwl_trace_reads_actual_published_dma_slot_and_body() -> TestResult {
-        let Ok(body) = dma_alloc(24) else {
+        let Ok(body) = dma_alloc_model(24) else {
             return TestResult::Skip("iwlwifi fixture DMA allocation failed");
         };
-        let Ok(descriptors) = dma_alloc(1024) else {
+        let Ok(descriptors) = dma_alloc_model(1024) else {
             return TestResult::Skip("iwlwifi fixture DMA allocation failed");
         };
         let trace = TxTrace(

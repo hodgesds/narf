@@ -83,17 +83,21 @@
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// Boot-composition snapshot: registered initcall names per stage,
 /// in registration (= execution) order.
-static SNAPSHOT: IrqSafeSpinLock<Option<[Vec<&'static str>; 8]>> = IrqSafeSpinLock::new(None);
+static SNAPSHOT: IrqSafeSpinLock<Option<[TcbVec<&'static str>; 8]>> = IrqSafeSpinLock::new(None);
 
 /// Snapshot the composed initcall registry. Called once, from the
 /// kernel-test entry in `bare_main`, after boot init completes and
 /// before the harness runs any smoke.
 pub fn capture() {
-    let snap: [Vec<&'static str>; 8] =
-        core::array::from_fn(|i| narf_init::registered_names(narf_init::Stage::ALL[i]));
+    let snap: [TcbVec<&'static str>; 8] = core::array::from_fn(|i| {
+        narf_init::registered_names(narf_init::Stage::ALL[i])
+            .into_iter()
+            .collect()
+    });
     if narf_boot::args().value("census_dump").is_some() {
         for (i, names) in snap.iter().enumerate() {
             let stage = narf_init::Stage::ALL[i].name();
@@ -570,9 +574,24 @@ pub fn capture() {
 // DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
 // (after `cpu-idle`).
 // DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
+// DELTA (2026-12-25, five merges at once): Subsys gains
+// `usb-hid-touchpad-pm` (after `usb-serial-pm`), `fingerprint-bus-bind`
+// (after `wwan-usb-mbim`) and `acpi-gpes` (after `acpi-input`), Device gains
+// `pstore` (after `psmouse-extensions`), Late gains `perf-pmus` (before
+// `measured-boot`). Derived from the registration sites.
+// DELTA (2026-12-24, AC'97 and AudioPCI): Subsys gains `snd-intel8x0` and
+// `snd-ens137x` (after `hda-pci`, their order in `audio/src/lib.rs`).
+// DELTA (2026-12-24, Fusion MPT): Subsys gains `mptfusion` (after `mpt3sas`),
+// Late gains `mptfusion-monitor` (before `pvscsi-monitor`).
+// DELTA (2026-12-24, NBD): Subsys gains `nbd` (after `mptfusion`).
+// DELTA (2026-12-24, ENA): Subsys gains `ena` (after `e1000`).
+// DELTA (2026-12-24, ASIX): Subsys gains `usb-asix`, twice, each after
+// `usb-lan95xx` in `drivers/usb/src/lib.rs`.
+// DELTA (2026-12-25, hid-apple): Subsys gains `hid-apple-params` (before
+// `goodix-berlin-dt`, their order in `drivers/input/src/lib.rs`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
-// `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
+// `usb-r8152`, `usb-ax88179`, `usb-lan95xx` and `usb-asix` each register twice at
 // Subsys (pre-existing duplicate registrations; the census exists to
 // surface exactly this kind of drift — fixing them is not this lane's
 // scope).
@@ -634,6 +653,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "aqc1xx",
         "e100",
         "e1000",
+        "ena",
         "i40e",
         "realtek",
         "mlx4",
@@ -673,12 +693,15 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "megaraid",
         "smartpqi",
         "mpt3sas",
+        "mptfusion",
+        "nbd",
         "pvscsi",
         "sdhci",
         "rtsx",
         "usbfs-devfs",
         "usb-serial-devfs",
         "usb-serial-pm",
+        "usb-hid-touchpad-pm",
         "usb-ccid-devfs",
         "usb-fp-devfs",
         "usb-cdc-acm-devfs",
@@ -689,6 +712,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-r8152",
         "usb-ax88179",
         "usb-lan95xx",
+        "usb-asix",
         "usb-cdc-ncm",
         "usb-cdc-ecm",
         "usb-rndis",
@@ -706,6 +730,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-r8152",
         "usb-ax88179",
         "usb-lan95xx",
+        "usb-asix",
         #[cfg(not(feature = "btusb-no-builtin"))]
         "usb-btusb",
         "video-devfs",
@@ -717,6 +742,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "media-rtl2832",
         "media-tc358743",
         "wwan-usb-mbim",
+        "fingerprint-bus-bind",
         "ext-fs-factory",
         "ext4-fs-features",
         "fat-fs-factory",
@@ -742,6 +768,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acpi-buttons",
         #[cfg(not(feature = "acpi-input-module-only"))]
         "acpi-input",
+        "acpi-gpes",
         "acpi-ec-hotkeys",
         "intel-hid",
         "amd-asf",
@@ -794,12 +821,15 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "qxl-gpu-pci",
         "vmware-svga-pci",
         "nvidia-pci",
+        "hid-apple-params",
         "goodix-berlin-dt",
         "fb-intel-lnl-reset-exclusion",
         "fb-amdgpu-handoff-register",
         "fb-syscall-vtable",
         "fb-exit-observer",
         "hda-pci",
+        "snd-intel8x0",
+        "snd-ens137x",
         "acp6-pci",
         "acp63-sdw-pci",
         #[cfg(not(feature = "btintel-pcie-no-builtin"))]
@@ -822,7 +852,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 208
+    ], // subsys: 228
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -883,6 +913,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "i8042-kbd",
         "i8042-mouse",
         "psmouse-extensions",
+        "pstore",
         "brcmstb-pcie",
         "pcieport",
         "pci-probe-all",
@@ -893,7 +924,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ina226",
         "ina219",
         "sht3x",
-    ], // device: 55
+    ], // device: 58
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
@@ -903,6 +934,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "typec-usb-role-class",
         "usbpd-ucsi-acpi",
         "usbpd-tcpc-probe",
+        "mptfusion-monitor",
         "pvscsi-monitor",
         "scsi-media-monitor",
         "rtsx-card-poll",
@@ -974,6 +1006,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "cpufreq-init",
         "freq-invariance",
         "initramfs-mount-at-boot",
+        "perf-pmus",
         "measured-boot",
         "fb-console-install",
         "fb-wc-remap",
@@ -1002,7 +1035,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 104
+    ], // late: 109
 ];
 
 /// The recorded baseline for the running arch, if one has been
@@ -1030,6 +1063,7 @@ const NET_GROUP_NAMES: &[&str] = &[
     "aqc1xx",
     "e100",
     "e1000",
+    "ena",
     "i40e",
     "realtek",
     "mlx4",
@@ -1051,9 +1085,9 @@ const NET_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Names the storage facade registers when frame's
-/// `drivers-storage` group is selected: eight Subsys registrations,
-/// the Late PVSCSI, SCSI media, RTSX card-detect and two SDHCI monitors,
-/// and the Device-stage VMD registration, from
+/// `drivers-storage` group is selected: ten Subsys registrations,
+/// the Late Fusion-MPT, PVSCSI, SCSI media, RTSX card-detect and two
+/// SDHCI monitors, and the Device-stage VMD registration, from
 /// `narf_drivers_storage::register_initcalls`. Same maintenance
 /// rule as `NET_GROUP_NAMES`. (The two SDHCI Late names were
 /// missing from this table before #2929 even though the baseline
@@ -1068,9 +1102,12 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
     "megaraid",
     "smartpqi",
     "mpt3sas",
+    "mptfusion",
+    "nbd",
     "pvscsi",
     "sdhci",
     "rtsx",
+    "mptfusion-monitor",
     "pvscsi-monitor",
     "scsi-media-monitor",
     "rtsx-card-poll",

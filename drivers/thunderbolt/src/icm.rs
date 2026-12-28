@@ -509,7 +509,8 @@ mod tests {
         let mut storage = alloc::vec![0u32; MODEL_LEN / 4];
         let bar = model_bar(&mut storage, EN | AUTH);
         let before = storage.clone();
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         crate::runtime::retain(
             model_device(0x8086, 0x9A1B),
             cap,
@@ -556,7 +557,8 @@ mod tests {
         let mut storage = alloc::vec![u32::MAX; MODEL_LEN / 4];
         let bar = model_bar(&mut storage, u32::MAX);
         let before = storage.clone();
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         crate::runtime::retain(
             model_device(0x8086, 0x9A1D),
             cap,
@@ -594,7 +596,8 @@ mod tests {
         let mut storage = alloc::vec![0u32; MODEL_LEN / 4];
         let bar = model_bar(&mut storage, AUTH);
         let before = storage.clone();
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         crate::runtime::retain(
             model_device(0x8086, 0x463E),
             cap,
@@ -640,7 +643,8 @@ mod tests {
         // is inert for this fixture.
         let bar_b = model_bar(&mut storage_b, AUTH);
         let before_b = storage_b.clone();
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         crate::runtime::retain(
             model_device(0x8086, 0x9A1B),
             cap,

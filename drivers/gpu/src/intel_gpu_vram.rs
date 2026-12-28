@@ -199,7 +199,9 @@ pub struct Vram {
     /// (xe_vram.c dpa_base 0, io_start + tile offset).
     bar: u64,
     page_size: u64,
-    resident: IrqSafeSpinLock<alloc::vec::Vec<alloc::sync::Weak<crate::intel_gpu_gem::GemObject>>>,
+    resident: IrqSafeSpinLock<
+        narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject>>,
+    >,
 }
 
 #[derive(Debug, Default)]
@@ -224,7 +226,10 @@ impl Vram {
     /// `bar` is this function's LMEM BAR (BAR2) mapped write-combining, and
     /// `layout` was probed from the same device. No other kernel owner
     /// allocates from this VRAM except the recorded boot framebuffer.
-    pub unsafe fn new(bar: MmioRegion, layout: VramLayout) -> Result<Arc<Self>, VramError> {
+    pub unsafe fn new(
+        bar: MmioRegion,
+        layout: VramLayout,
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, VramError> {
         // SAFETY: forwarded exclusive, mapped-aperture contract.
         unsafe { Self::new_inner(bar, layout, 4096) }
     }
@@ -233,7 +238,10 @@ impl Vram {
     /// As `new`, with a layout qualified by `VramLayout::dg2`. Every returned
     /// allocation additionally requires a completed trusted flat-CCS clear
     /// before it can be published to a handle, CPU mapping or user VM.
-    pub unsafe fn new_dg2(bar: MmioRegion, layout: VramLayout) -> Result<Arc<Self>, VramError> {
+    pub unsafe fn new_dg2(
+        bar: MmioRegion,
+        layout: VramLayout,
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, VramError> {
         // SAFETY: the caller supplies the same exclusive aperture ownership.
         unsafe { Self::new_inner(bar, layout, 65536) }
     }
@@ -242,7 +250,7 @@ impl Vram {
         bar: MmioRegion,
         layout: VramLayout,
         page_size: u64,
-    ) -> Result<Arc<Self>, VramError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, VramError> {
         let len = bar
             .len
             .checked_sub(layout.tile_offset)
@@ -271,7 +279,7 @@ impl Vram {
         // prefix; the firmware console range is permanently protected.
         let pool = unsafe { Pool::from_owned_aperture(mapping, layout.tile_offset, &protected) }
             .map_err(|_| VramError::Mapping)?;
-        Ok(Arc::new(Self {
+        Ok(narf_lib::tcb_arena::TcbArc::new(Self {
             pool,
             unmapped: None,
             grant: None,
@@ -280,7 +288,7 @@ impl Vram {
             layout,
             bar: bar.phys.raw(),
             page_size,
-            resident: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+            resident: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
         }))
     }
 
@@ -291,13 +299,13 @@ impl Vram {
         bar: MmioRegion,
         layout: VramLayout,
         grant: Arc<crate::intel_gpu_gt::smallbar::DpaGrant>,
-    ) -> Result<Arc<Self>, VramError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<Self>, VramError> {
         if !grant.matches(bar, layout) || layout.tile_offset != 0 || bar.len >= layout.usable {
             return Err(VramError::Layout);
         }
         // SAFETY: the same receipt includes the existing CPU-visible prefix.
         let mut vram = unsafe { Self::new_inner(bar, layout, 4096)? };
-        let inner = Arc::get_mut(&mut vram).ok_or(VramError::Mapping)?;
+        let inner = narf_lib::tcb_arena::TcbArc::get_mut(&mut vram).ok_or(VramError::Mapping)?;
         let base = inner.pool.size();
         // SAFETY: this disjoint tail lies strictly before the source CCS/DSM
         // boundary. No CPU address or MmioRegion is created for it.
@@ -395,15 +403,18 @@ impl Vram {
         true
     }
 
-    pub(crate) fn track(&self, object: &Arc<crate::intel_gpu_gem::GemObject>) {
+    pub(crate) fn track(
+        &self,
+        object: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
+    ) {
         let mut resident = self.resident.lock();
         resident.retain(|weak| weak.strong_count() != 0);
         if !resident
             .iter()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .any(|live| Arc::ptr_eq(&live, object))
+            .filter_map(|weak| weak.upgrade())
+            .any(|live| narf_lib::tcb_arena::TcbArc::ptr_eq(&live, object))
         {
-            resident.push(Arc::downgrade(object));
+            resident.push(narf_lib::tcb_arena::TcbArc::downgrade(object));
         }
     }
 
@@ -412,12 +423,12 @@ impl Vram {
         visible_only: bool,
         min_bytes: u64,
         allow_scanout: bool,
-    ) -> alloc::vec::Vec<Arc<crate::intel_gpu_gem::GemObject>> {
+    ) -> alloc::vec::Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> {
         let mut resident = self.resident.lock();
         resident.retain(|weak| weak.strong_count() != 0);
         let mut chosen = alloc::vec::Vec::new();
         let mut gathered = 0u64;
-        for object in resident.iter().filter_map(alloc::sync::Weak::upgrade) {
+        for object in resident.iter().filter_map(|weak| weak.upgrade()) {
             if !object.in_vram_pool(self) {
                 continue;
             }
@@ -439,25 +450,28 @@ impl Vram {
 
     /// Every live object tracked in this pool. The upgraded references are
     /// collected before the list lock drops, and dropped after it.
-    fn resident_objects(&self) -> alloc::vec::Vec<Arc<crate::intel_gpu_gem::GemObject>> {
+    fn resident_objects(
+        &self,
+    ) -> alloc::vec::Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> {
         let mut resident = self.resident.lock();
         resident.retain(|weak| weak.strong_count() != 0);
-        resident
-            .iter()
-            .filter_map(alloc::sync::Weak::upgrade)
-            .collect()
+        resident.iter().filter_map(|weak| weak.upgrade()).collect()
     }
 
     /// `xe->pinned.late.external`: this pool's VRAM objects a dma-buf
     /// importer pins.
-    pub(crate) fn pinned_external(&self) -> alloc::vec::Vec<Arc<crate::intel_gpu_gem::GemObject>> {
+    pub(crate) fn pinned_external(
+        &self,
+    ) -> alloc::vec::Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> {
         let mut objects = self.resident_objects();
         objects.retain(|object| object.in_vram_pool(self) && object.externally_pinned());
         objects
     }
 
     /// Objects whose suspend backup awaits its in-place restore.
-    pub(crate) fn restore_pending(&self) -> alloc::vec::Vec<Arc<crate::intel_gpu_gem::GemObject>> {
+    pub(crate) fn restore_pending(
+        &self,
+    ) -> alloc::vec::Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> {
         let mut objects = self.resident_objects();
         objects.retain(|object| object.in_vram_pool(self) && object.restore_pending());
         objects
@@ -481,25 +495,28 @@ impl Vram {
 
     /// Reserve `size` bytes without accessing the BAR. The returned device
     /// range is exclusive, but its prior contents are not yet initialized.
-    pub fn allocate(self: &Arc<Self>, size: u64) -> Result<VramAllocation, FsError> {
-        if size == 0 || size % self.page_size != 0 {
+    pub fn allocate(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        size: u64,
+    ) -> Result<VramAllocation, FsError> {
+        if size == 0 || size % this.page_size != 0 {
             return Err(FsError::InvalidData);
         }
-        self.allocate_class(size, true)
+        Vram::allocate_class(this, size, true)
     }
     pub(crate) fn allocate_class(
-        self: &Arc<Self>,
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
         size: u64,
         visible: bool,
     ) -> Result<VramAllocation, FsError> {
-        if size == 0 || size % self.page_size != 0 {
+        if size == 0 || size % this.page_size != 0 {
             return Err(FsError::InvalidData);
         }
-        let _gate = self.allocation_gate.lock();
+        let _gate = this.allocation_gate.lock();
         let reservation = if !visible && size <= 128 * 1024 * 1024 {
-            self.unmapped
+            this.unmapped
                 .as_ref()
-                .and_then(|pool| pool.reserve_aligned(size, self.page_size).ok())
+                .and_then(|pool| pool.reserve_aligned(size, this.page_size).ok())
                 .map(LocalRange::Unmapped)
         } else {
             None
@@ -507,14 +524,14 @@ impl Vram {
         let reservation = match reservation {
             Some(range) => range,
             None => LocalRange::Visible(
-                self.pool
-                    .reserve_aligned(size, self.page_size)
+                this.pool
+                    .reserve_aligned(size, this.page_size)
                     .map_err(|_| FsError::OutOfMemory)?,
             ),
         };
         Ok(VramAllocation {
             reservation: Some(reservation),
-            vram: self.clone(),
+            vram: this.clone(),
         })
     }
 }
@@ -524,7 +541,7 @@ impl Vram {
 #[derive(Debug)]
 pub struct VramAllocation {
     reservation: Option<LocalRange>,
-    vram: Arc<Vram>,
+    vram: narf_lib::tcb_arena::TcbArc<Vram>,
 }
 
 #[derive(Debug)]
@@ -541,9 +558,9 @@ impl VramAllocation {
         self.vram.smallbar_access(m)
     }
     pub(crate) fn pool_is_ref(&self, pool: &Vram) -> bool {
-        core::ptr::eq(Arc::as_ptr(&self.vram), pool)
+        core::ptr::eq(&*self.vram, pool)
     }
-    pub(crate) fn pool(&self) -> &Arc<Vram> {
+    pub(crate) fn pool(&self) -> &narf_lib::tcb_arena::TcbArc<Vram> {
         &self.vram
     }
     pub(crate) fn page_size(&self) -> u64 {

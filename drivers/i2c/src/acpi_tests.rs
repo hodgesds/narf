@@ -67,7 +67,7 @@ fn serial_bus(addr: u16, source: &str) -> ResourceItem {
         addr_10bit: false,
         connection_speed: 400_000,
         slave_mode: false,
-        resource_source: String::from(source),
+        resource_source: narf_aml::SharedString::from(source),
         resource_source_index: 0,
     }
 }
@@ -80,8 +80,8 @@ fn gpio_int(pin: u16, wake: bool) -> ResourceItem {
         wake,
         pin_config: 0,
         debounce_timeout: 0,
-        pins: vec![pin],
-        resource_source: String::from("\\_SB.GPIO"),
+        pins: narf_aml::shared_vec_of([pin]),
+        resource_source: narf_aml::SharedString::from("\\_SB.GPIO"),
         resource_source_index: 0,
     }
 }
@@ -182,7 +182,7 @@ fn smoke_i2c_acpi_lookup() -> TestResult {
         let items = [
             ResourceItem::ExtendedIrq {
                 flags: 0x00,
-                gsis: vec![40],
+                gsis: narf_aml::shared_vec_of([40]),
             },
             gpio_int(3, false),
             ResourceItem::Irq {
@@ -201,7 +201,7 @@ fn smoke_i2c_acpi_lookup() -> TestResult {
         let items = [
             ResourceItem::ExtendedIrq {
                 flags: 0x11,
-                gsis: vec![40, 41],
+                gsis: narf_aml::shared_vec_of([40, 41]),
             },
             gpio_int(3, false),
         ];

@@ -94,7 +94,10 @@ fn submit(
     mailbox: &Mailbox,
     gt: &mut GuCGt<Window, Arena>,
     now: u64,
-) -> (Arc<UserContext>, Arc<CompletionFence>) {
+) -> (
+    narf_lib::tcb_arena::TcbArc<UserContext>,
+    narf_lib::tcb_arena::TcbArc<CompletionFence>,
+) {
     let mut call =
         core::pin::pin!(file.dispatch_card_user(card, abi::GEM_EXECBUFFER2_WR, 64, user));
     assert!(call
@@ -449,7 +452,7 @@ fn smoke_i915_context_freq_hint_all_profiles_actual_policy_and_repeated_retireme
                 Vec::new()
             };
             let id = create(&file, card, &user, &params).unwrap();
-            let mut previous: Option<Arc<UserContext>> = None;
+            let mut previous: Option<narf_lib::tcb_arena::TcbArc<UserContext>> = None;
             for pass in 0..2 {
                 file.gem
                     .object(handles[1])
@@ -463,7 +466,7 @@ fn smoke_i915_context_freq_hint_all_profiles_actual_policy_and_repeated_retireme
                 let (context, fence) = submit(&file, card, &user, &mailbox, &mut gt, now);
                 assert_eq!(context.engine(), Engine::Rcs0);
                 if let Some(old) = &previous {
-                    assert!(Arc::ptr_eq(old, &context));
+                    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(old, &context));
                 }
                 assert_eq!(context.configure_low_latency(), Err(FsError::Busy));
                 run(&mut gt, &w, &fence, now + 1, hint);
@@ -545,16 +548,19 @@ fn smoke_i915_context_freq_hint_gen12_late_proto_and_lazy_sparse_media() -> Test
                 if pass == 0 {
                     states.push(context.clone());
                 } else {
-                    assert!(Arc::ptr_eq(&states[slot as usize], &context));
+                    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+                        &states[slot as usize],
+                        &context
+                    ));
                 }
                 run(&mut gt, &w, &fence, now + 1, true);
                 assert_eq!(word(&file, handles[1]), 0x4e415246);
             }
         }
-        assert!(states
+        assert!(states.iter().enumerate().all(|(i, a)| states
             .iter()
-            .enumerate()
-            .all(|(i, a)| states.iter().skip(i + 1).all(|b| !Arc::ptr_eq(a, b))));
+            .skip(i + 1)
+            .all(|b| !narf_lib::tcb_arena::TcbArc::ptr_eq(a, b))));
         hardware_stop(&mut gt, &w, 0x130044);
         drop(gt);
         assert_eq!(arena.live_allocations(), 0);
@@ -607,7 +613,7 @@ fn smoke_i915_context_freq_hint_indexed_chain_order_holes_and_virtual_migration(
             assert_eq!(context.engine(), expected);
             run(&mut gt, &w, &fence, now + 1, true);
         }
-        let mut prior: Option<Arc<UserContext>> = None;
+        let mut prior: Option<narf_lib::tcb_arena::TcbArc<UserContext>> = None;
         for chosen in [0, 1] {
             w.0.borrow_mut().virtual_pick = Some(chosen);
             raw(&user, handles, id, 3);
@@ -618,7 +624,7 @@ fn smoke_i915_context_freq_hint_indexed_chain_order_holes_and_virtual_migration(
                 EngineSet::of(&[Engine::Bcs0, Engine::Bcs8])
             );
             if let Some(old) = &prior {
-                assert!(Arc::ptr_eq(old, &context));
+                assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(old, &context));
             }
             run(&mut gt, &w, &fence, now + 1, true);
             assert_eq!(
@@ -714,7 +720,8 @@ fn smoke_i915_context_freq_hint_cancel_close_missing_ack_and_authority_loss_reta
         let user = Cpu::new();
         let id = create(&file, card, &user, &[hint_param(0, 0, 0)]).unwrap();
         let handles = pair(&file, card, &user);
-        let weak = handles.map(|h| Arc::downgrade(&file.gem.object(h).unwrap()));
+        let weak =
+            handles.map(|h| narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(h).unwrap()));
         raw(&user, handles, id, 1);
         let (context, fence) = {
             let mut call =
@@ -825,7 +832,7 @@ fn smoke_i915_context_freq_hint_reset_epoch_requires_fresh_context_and_policy() 
     let fresh = create(&file, card, &user, &[hint_param(0, 0, 0)]).unwrap();
     raw(&user, handles, fresh, 1);
     let (new, fence) = submit(&file, card, &user, &mailbox, &mut gt, 500);
-    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(!narf_lib::tcb_arena::TcbArc::ptr_eq(&old, &new));
     run(&mut gt, &w, &fence, 501, true);
     assert_eq!(word(&file, handles[1]), 0x4e415246);
     hardware_stop(&mut gt, &w, 0xdfc);
@@ -886,10 +893,16 @@ fn smoke_i915_context_freq_hint_obeys_global_slpc_and_mixed_async_reservations()
     let code = file.gem.object(handles[0]).unwrap();
     let data = file.gem.object(handles[1]).unwrap();
     // Deliberately foreign reservation fences; native completion below is real.
-    let code_writer = Arc::new(CompletionFence::new());
-    let data_writer = Arc::new(CompletionFence::new());
-    code.import_fences(alloc::vec![code_writer.clone()], true);
-    data.import_fences(alloc::vec![data_writer.clone()], true);
+    let code_writer = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
+    let data_writer = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
+    code.import_fences(
+        alloc::vec![CompletionFence::as_drm_fence(&code_writer)],
+        true,
+    );
+    data.import_fences(
+        alloc::vec![CompletionFence::as_drm_fence(&data_writer)],
+        true,
+    );
     raw(&user, handles, id, 1);
     let flags = u64_at(&user.wire.load(288, 8), 0) | 0x40;
     user.wire.store(288, &flags.to_le_bytes()); // code ASYNC, data synchronous

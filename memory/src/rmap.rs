@@ -27,6 +27,7 @@
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::{PhysAddr, VirtAddr};
 
@@ -59,7 +60,7 @@ struct RmapShard {
 enum Owners {
     Empty,
     One(Owner),
-    Many(Vec<Owner>),
+    Many(TcbVec<Owner>),
 }
 
 /// Per-frame owners plus capacity promised to an in-flight failure-atomic
@@ -104,13 +105,15 @@ impl OwnerList {
                 // A normal publisher raced a promised first owner. Preserve
                 // the reservation by promoting with capacity for both; normal
                 // `add` is explicitly allowed to allocate.
-                let mut owners = Vec::with_capacity(self.reserved.saturating_add(1));
+                let mut owners = TcbVec::new();
+                owners.reserve(self.reserved.saturating_add(1));
                 owners.push(owner);
                 self.owners = Owners::Many(owners);
             }
             Owners::One(existing) => {
                 let first = *existing;
-                let mut owners = Vec::with_capacity(self.reserved.saturating_add(2));
+                let mut owners = TcbVec::new();
+                owners.reserve(self.reserved.saturating_add(2));
                 // Capacity promised to a failure-atomic alias is not available
                 // to this ordinary add.
                 owners.push(first);
@@ -130,15 +133,13 @@ impl OwnerList {
             Owners::Empty => return Err(()),
             Owners::One(owner) => {
                 let first = *owner;
-                let mut owners = Vec::new();
-                owners
-                    .try_reserve_exact(promised.saturating_add(1))
-                    .map_err(|_| ())?;
+                let mut owners = TcbVec::new();
+                owners.reserve(promised.saturating_add(1));
                 owners.push(first);
                 self.owners = Owners::Many(owners);
             }
             Owners::Many(owners) => {
-                owners.try_reserve_exact(promised).map_err(|_| ())?;
+                owners.reserve(promised);
             }
         }
         self.reserved = promised;
@@ -214,7 +215,7 @@ impl OwnerList {
         match &self.owners {
             Owners::Empty => Vec::new(),
             Owners::One(owner) => Vec::from([*owner]),
-            Owners::Many(owners) => owners.clone(),
+            Owners::Many(owners) => owners.iter().copied().collect(),
         }
     }
 }
@@ -230,7 +231,7 @@ enum RmapSlot {
 /// lookup logarithmic and allocated one node per newly-seen frame. This table
 /// grows in amortized chunks and keeps lookup O(1) on average.
 struct RmapTable {
-    slots: Vec<RmapSlot>,
+    slots: TcbVec<RmapSlot>,
     len: usize,
     tombstones: usize,
     retained_empty: usize,
@@ -239,7 +240,7 @@ struct RmapTable {
 impl RmapTable {
     fn new() -> Self {
         Self {
-            slots: Vec::new(),
+            slots: TcbVec::new(),
             len: 0,
             tombstones: 0,
             retained_empty: 0,
@@ -296,7 +297,7 @@ impl RmapTable {
         first_tombstone.expect("rmap table has no insertion slot")
     }
 
-    fn replace_slots(&mut self, slots: Vec<RmapSlot>) -> Vec<RmapSlot> {
+    fn replace_slots(&mut self, slots: TcbVec<RmapSlot>) -> TcbVec<RmapSlot> {
         debug_assert!(slots.len().is_power_of_two());
         let mut old = core::mem::replace(&mut self.slots, slots);
         self.len = 0;
@@ -311,18 +312,23 @@ impl RmapTable {
 
     fn rehash(&mut self, capacity: usize) {
         debug_assert!(capacity.is_power_of_two());
-        let mut slots = Vec::with_capacity(capacity);
-        slots.resize_with(capacity, || RmapSlot::Vacant);
+        let mut slots = TcbVec::new();
+        slots.reserve(capacity);
+        for _ in 0..capacity {
+            slots.push(RmapSlot::Vacant);
+        }
         drop(self.replace_slots(slots));
     }
 
-    fn try_empty_slots(capacity: usize) -> Option<Vec<RmapSlot>> {
+    fn try_empty_slots(capacity: usize) -> Option<TcbVec<RmapSlot>> {
         debug_assert!(capacity.is_power_of_two());
-        let mut slots = Vec::new();
-        if slots.try_reserve_exact(capacity).is_err() {
-            return None;
+        // TcbVec reserve is infallible (panics on OOM); the Option
+        // shape is kept for the caller's failure-atomic contract.
+        let mut slots = TcbVec::new();
+        slots.reserve(capacity);
+        for _ in 0..capacity {
+            slots.push(RmapSlot::Vacant);
         }
-        slots.resize_with(capacity, || RmapSlot::Vacant);
         Some(slots)
     }
 
@@ -575,7 +581,7 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
         }
         let mut owners = match core::mem::replace(&mut list.owners, Owners::Empty) {
             Owners::Many(owners) => owners,
-            _ => Vec::new(),
+            _ => TcbVec::new(),
         };
         let promised = list.reserved.checked_add(additional).ok_or(())?;
         if owners.try_reserve_exact(promised).is_err() {
@@ -604,7 +610,7 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
         );
         return Ok(());
     }
-    let mut owners = Vec::new();
+    let mut owners = TcbVec::new();
     owners.try_reserve_exact(additional).map_err(|_| ())?;
     map.try_prepare_insert()?;
     map.insert_prepared(

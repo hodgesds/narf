@@ -491,6 +491,7 @@ fn check(insns: &[Insn]) -> Result<crate::VerifiedProgram, VerifyError> {
         kfuncs: &[],
         maps: &[],
         objects: &[],
+        allow_ptr_leaks: true,
     })
 }
 
@@ -577,6 +578,7 @@ fn propagates_malformed_kfunc_descriptors() {
         kfuncs: &kfuncs,
         maps: &[],
         objects: &[],
+        allow_ptr_leaks: true,
     })
     .unwrap_err();
     assert_eq!(err, VerifyError::Kfunc(KfuncError::VoidArgument(0)));

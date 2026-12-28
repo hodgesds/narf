@@ -1103,15 +1103,15 @@ pub(crate) struct MediaGuc<
     /// GSCCS0 is scheduled beside them (`schedule_gsccs`).
     gsc: bool,
     /// The GSC kernel queue's newest job (`GscQueue`).
-    gsc_job: Option<alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>>,
+    gsc_job: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>>,
     /// The PXP kernel queues' newest job (`PxpQueue`).
-    pxp_job: Option<alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>>,
+    pxp_job: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>>,
     gmd: u32,
     topology: MediaTopology,
     /// VDBOX/VEBOX domains whose kernel wake request this owner wrote.
     wells: u16,
     deadline: u64,
-    defaults: Option<alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>>,
+    defaults: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>>,
     probes: alloc::vec::Vec<crate::intel_gpu_exec::PpgttProbeSubmission>,
     published: Option<MediaPublication>,
 }
@@ -1273,7 +1273,7 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
         now: u64,
         commands: &[u32],
     ) -> Result<
-        alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>,
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
         crate::intel_gpu_guc_gt::GtError,
     > {
         if !self.gsc || self.state != MediaGucState::Running {
@@ -1300,7 +1300,7 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
         now: u64,
         batch: crate::intel_gpu_exec::ResidentBatch,
     ) -> Result<
-        alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>,
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
         crate::intel_gpu_guc_gt::GtError,
     > {
         if !self.gsc || self.state != MediaGucState::Running {
@@ -1326,7 +1326,7 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
         now: u64,
         words: &[u32],
     ) -> Result<
-        alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>,
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
         crate::intel_gpu_guc_gt::GtError,
     > {
         let engine = self
@@ -1687,13 +1687,13 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
     pub(crate) fn submit_user(
         &mut self,
         now: u64,
-        context: alloc::sync::Arc<crate::intel_gpu_user::UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
         batch: crate::intel_gpu_user::UserBatch,
         output: Option<&crate::intel_gpu_user::UserOutput<'_>>,
     ) -> Result<
         (
             u16,
-            alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
         ),
         crate::intel_gpu_guc_gt::GtError,
     > {
@@ -1741,8 +1741,10 @@ impl<M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Clone>
         now: u64,
         session: &alloc::sync::Arc<crate::intel_gpu_oa::Session>,
         job: &crate::intel_gpu_oa::Job,
-    ) -> Result<alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>, narf_filesystem::FsError>
-    {
+    ) -> Result<
+        narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
+        narf_filesystem::FsError,
+    > {
         self.gt.submit_oa_job(now, session, job)
     }
 
@@ -1946,7 +1948,7 @@ impl<'a, M: MmioWindow + Clone, A: crate::intel_gpu_guc_boot::BootAllocator + Cl
     fn admit(
         &mut self,
         submitted: Result<
-            alloc::sync::Arc<crate::intel_gpu_fence::CompletionFence>,
+            narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
             crate::intel_gpu_guc_gt::GtError,
         >,
     ) -> Result<(), pxp::PxpError> {

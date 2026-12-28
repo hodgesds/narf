@@ -24,7 +24,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
     task::Poll,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 type Identity = (GtPlatform, EngineSet, u64);
 
@@ -51,13 +51,13 @@ impl Cached {
 #[derive(Debug)]
 pub(crate) struct Publication {
     platform: GtPlatform,
-    cached: IrqSafeSpinLock<Cached>,
+    cached: SharedRegistryLock<Cached>,
 }
 impl Publication {
     pub(crate) fn new(platform: GtPlatform) -> Self {
         Self {
             platform,
-            cached: IrqSafeSpinLock::new(Cached {
+            cached: SharedRegistryLock::new(Cached {
                 serial: 0,
                 worker: 0,
                 active: false,

@@ -33,6 +33,7 @@
 
 use super::chip_8922a::{self, EfuseBlock, EfuseBlockKind};
 use super::efuse::Io;
+use alloc::{vec, vec::Vec};
 
 // ── BE EFUSE registers and bits (Linux `reg.h`) ─────────────────────
 
@@ -682,19 +683,22 @@ impl BeFactory {
     /// block (8922D-only) and the DAV dump (8922A DAV sizes are 0).
     /// The autoload check is warn-and-continue in Linux, so a missing
     /// autoload bit does not fail this read.
+    #[inline(never)]
     pub(super) fn read(
         io: &mut impl Io,
         cut_is_cav: bool,
         hci: Hci,
     ) -> Result<BeFactory, BeEfuseError> {
         let _ = io.read16(SYS_WL_EFUSE_CTRL as u64) & AUTOLOAD_SUS as u16;
-        let mut phy_map = [0u8; chip_8922a::PHYSICAL_EFUSE_SIZE];
+        // Heap buffers (#4035): the physical map (0x1300) plus the HCI
+        // logical map (0x4800) as stack arrays made this a ~24 KiB frame.
+        let mut phy_map: Vec<u8> = vec![0u8; chip_8922a::PHYSICAL_EFUSE_SIZE];
         dump_physical(io, cut_is_cav, 0, &mut phy_map)?;
         let hci_block = match hci {
             Hci::Usb => (&chip_8922a::EFUSE_BLOCKS[3], EfuseBlockKind::HciDigUsb),
             _ => (&chip_8922a::EFUSE_BLOCKS[2], EfuseBlockKind::HciDigPcieSdio),
         };
-        let mut hci_log = [0u8; 0x4800];
+        let mut hci_log: Vec<u8> = vec![0u8; 0x4800];
         parse_logical_block(
             &phy_map,
             hci_block.0,
@@ -702,7 +706,7 @@ impl BeFactory {
             chip_8922a::SEC_CTRL_EFUSE_SIZE as u32,
             &mut hci_log,
         )?;
-        let mut rf_log = [0u8; 0x240];
+        let mut rf_log: Vec<u8> = vec![0u8; 0x240];
         parse_logical_block(
             &phy_map,
             &chip_8922a::EFUSE_BLOCKS[1],

@@ -108,7 +108,7 @@ pub(crate) fn sys_vmsplice(ctx: &mut dyn TrapContext) {
         return;
     }
     match direction {
-        VmspliceDirection::ToPipe => vmsplice_to_pipe(ctx, ops.as_ref(), &iov, nr, flags),
+        VmspliceDirection::ToPipe => vmsplice_to_pipe(ctx, fd, ops.as_ref(), &iov, nr, flags),
         VmspliceDirection::FromPipe => {
             let read_end = ops.as_any().and_then(|any| {
                 any.downcast_ref::<crate::pipe::PipeRead>()
@@ -119,7 +119,7 @@ pub(crate) fn sys_vmsplice(ctx: &mut dyn TrapContext) {
                     })
             });
             if let Some(read_end) = read_end {
-                vmsplice_from_pipe(ctx, read_end, &iov, nr, flags);
+                vmsplice_from_pipe(ctx, fd, read_end, &iov, nr, flags);
             } else {
                 // A pipe-shaped provider without a supported read-end
                 // transaction cannot satisfy SPLICE_TO_USER.
@@ -159,7 +159,8 @@ impl VmspliceReadEnd<'_> {
             Self::Named(fifo) => crate::pipe::read_to_iter(fifo, max, false, |offset, src, len| {
                 // SAFETY: retained pipe source and imported vmsplice destination.
                 unsafe { copy_raw_to_user(dst + offset as u64, src, len) }
-            }).map_err(|errno| match errno as i64 {
+            })
+            .map_err(|errno| match errno as i64 {
                 EAGAIN => VmspliceReadError::WouldBlock,
                 EBADF => VmspliceReadError::BadFd,
                 _ => VmspliceReadError::User(errno),
@@ -201,6 +202,7 @@ fn validate_vmsplice_iovecs(iov_buf: &[u8], nr: usize) -> Result<usize, u64> {
 /// Gather user memory described by `iov` INTO the pipe write end `fd`.
 fn vmsplice_to_pipe(
     ctx: &mut dyn TrapContext,
+    fd: u32,
     ops: &dyn narf_filesystem::FileOps,
     iov_buf: &[u8],
     nr: usize,
@@ -263,8 +265,7 @@ fn vmsplice_to_pipe(
                     break;
                 }
             };
-            poll_blocking(ops.write(0, &kbuf))
-                .unwrap_or(Err(narf_filesystem::FsError::ReadOnly))
+            poll_blocking(ops.write(0, &kbuf)).unwrap_or(Err(narf_filesystem::FsError::ReadOnly))
         };
         match w {
             Ok(0) if total == 0 && ops.write_should_block() => {
@@ -328,6 +329,10 @@ fn vmsplice_to_pipe(
             }
         }
     }
+    if total != 0 {
+        let modify = crate::fsnotify::bits::MODIFY;
+        crate::fsnotify::hooks::by_fd(current_task_id(), fd, modify);
+    }
     ctx.set_return(SyscallReturn::ok(total as u64));
 }
 
@@ -337,6 +342,7 @@ fn vmsplice_to_pipe(
 /// byte count — exactly Linux's iovec-at-a-time drain.
 fn vmsplice_from_pipe(
     ctx: &mut dyn TrapContext,
+    fd: u32,
     pipe: VmspliceReadEnd<'_>,
     iov_buf: &[u8],
     nr: usize,
@@ -402,6 +408,10 @@ fn vmsplice_from_pipe(
         if n < len {
             break; // pipe drained short — stop, matching Linux
         }
+    }
+    if total != 0 {
+        let access = crate::fsnotify::bits::ACCESS;
+        crate::fsnotify::hooks::by_fd(current_task_id(), fd, access);
     }
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

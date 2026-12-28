@@ -85,6 +85,12 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
 /// [`sys_writev`] with the `RWF_*` flags of a pwritev2(2) that writes at the
 /// file's own position. The caller has looked at them.
 pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
+    let fd = ctx.args().arg0 as u32;
+    vfs_writev(ctx, rwf);
+    socket_transferred(ctx, fd, crate::fsnotify::bits::MODIFY);
+}
+
+fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
     let task = current_task_id();
@@ -131,7 +137,11 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
         let payload = match gather_iovecs(&iovecs, 0, count.min(MAX_USER_COPY)) {
             Ok(payload) => payload,
             Err(errno) => {
-                ctx.set_return(errno_ret(packet.packet_copy_errno(count, None, errno as i64)));
+                ctx.set_return(errno_ret(packet.packet_copy_errno(
+                    count,
+                    None,
+                    errno as i64,
+                )));
                 return;
             }
         };
@@ -165,7 +175,12 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
                 handler_sys_socket_recv::sock_timeo_take(ctx, &sock)
             };
             handler_sys_socket_send::unix_send_from(
-                ctx, 0, &sock, count, resumed, nonblock,
+                ctx,
+                0,
+                &sock,
+                count,
+                resumed,
+                nonblock,
                 // SAFETY: the staging buffer has room for `len` bytes at `dst`.
                 |offset, dst, len| unsafe { copy_from_iovecs(&iovecs, offset, dst, len) },
             );
@@ -218,9 +233,11 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
         // SAFETY: each segment is guarded-copied without forming a reference
         // over uninitialized RAM. Ok is returned only after the entire supplied
         // range was initialized; a fault leaves that page unpublished.
-        unsafe { write_pipe_user(ctx, &endpoint, &pipe, count, |offset, dst, len| {
-            copy_from_iovecs(&iovecs, offset, dst, len)
-        }); }
+        unsafe {
+            write_pipe_user(ctx, &endpoint, &pipe, count, |offset, dst, len| {
+                copy_from_iovecs(&iovecs, offset, dst, len)
+            });
+        }
         return;
     }
 
@@ -248,6 +265,19 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
             }
         }
     };
+    // vfs_writev: rw_verify_area(WRITE, file, &f_pos, tot_len), on f_pos even
+    // under O_APPEND (see sys_write).
+    if !endpoint.ops.is_stream() {
+        let at = endpoint.description.offset();
+        let verified = rw_verify_area_file(endpoint.ops.as_ref(), at, count)
+            .and_then(|()| endpoint.may_write(Some(at), count));
+        if let Err(errno) = verified {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
+    // Not before the question above is answered: files share these locks, and whoever
+    // answers may append to one.
     let append = appends(&endpoint, rwf);
     let _append_guard = match lock_append(&endpoint, append) {
         Ok(guard) => guard,
@@ -256,16 +286,6 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
             return;
         }
     };
-    // vfs_writev: rw_verify_area(WRITE, file, &f_pos, tot_len), on f_pos even
-    // under O_APPEND (see sys_write).
-    if !endpoint.ops.is_stream() {
-        if let Err(errno) =
-            rw_verify_area_file(endpoint.ops.as_ref(), endpoint.description.offset(), count)
-        {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    }
 
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;
@@ -277,7 +297,9 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
     // RLIMIT_FSIZE, as `generic_write_checks` applies it to the whole iov
     // run: the limit is a property of the file position, not of any one
     // iovec, so it shortens the total and the loop below stops early.
-    if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+    let checked = swapfile_check(endpoint.ops.as_ref())
+        .and_then(|()| direct_io_check(&endpoint, offset, &iovecs));
+    if let Err(errno) = checked {
         ctx.set_return(errno_ret(errno));
         return;
     }
@@ -335,12 +357,11 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
             offset = endpoint.ops.stat().size;
         }
         // `generic_perform_write`: killable, see `killable_wait::write`.
-        let sync = crate::killable_wait::WriteSync::of_description(
-            endpoint.description.status_flags(),
-        )
-        .with_sb_flags(endpoint.description.sb_flags())
-        .with_inode_flags(endpoint.ops.inode_flags())
-        .with_rwf(rwf);
+        let sync =
+            crate::killable_wait::WriteSync::of_description(endpoint.description.status_flags())
+                .with_sb_flags(endpoint.description.sb_flags())
+                .with_inode_flags(endpoint.ops.inode_flags())
+                .with_rwf(rwf);
         let outcome = match write_step(&endpoint, task, offset, &mut payload, sync) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => {
@@ -428,7 +449,7 @@ pub(super) fn writev(ctx: &mut dyn TrapContext, rwf: u64) {
         endpoint.description.set_offset(offset);
     }
     if total != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
+        endpoint.transferred(crate::fsnotify::bits::MODIFY);
     }
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

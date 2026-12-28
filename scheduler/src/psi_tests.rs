@@ -8,10 +8,10 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{
     counted, update_averages, Averages, GroupCpu, Pct, PsiGroup, PsiTask, Resource, PSI_FREQ_NS,
@@ -157,7 +157,10 @@ fn smoke_psi_task_stalls_reach_groups() -> TestResult {
     let child = PsiGroup::new();
     let parent = PsiGroup::new();
     let other = PsiGroup::new();
-    super::set_process_groups(PID, Some(vec![Arc::clone(&child), Arc::clone(&parent)]));
+    super::set_process_groups(
+        PID,
+        Some(vec![TcbArc::clone(&child), TcbArc::clone(&parent)]),
+    );
     let task = PsiTask::new();
     task.__test_bind(PID);
 
@@ -191,7 +194,7 @@ fn smoke_psi_task_stalls_reach_groups() -> TestResult {
             }
         }
         // Move the process: its next stall counts in the new group only.
-        super::set_process_groups(PID, Some(vec![Arc::clone(&other)]));
+        super::set_process_groups(PID, Some(vec![TcbArc::clone(&other)]));
         task.__test_bind(PID);
         let before = child.total_us(Resource::Memory, false);
         task.__test_memstall(true);

@@ -13,7 +13,8 @@ fn smoke_obs_pmu_cycles_monotonic() -> TestResult {
     use crate::{read_cycles, ObsError, Pmu};
     use narf_capabilities::{Cap, Read};
 
-    let cap: Cap<Pmu, Read> = Cap::bootstrap();
+    let cap: Cap<Pmu, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let a = match read_cycles(&cap) {
         Ok(v) => v,
         Err(ObsError::NotAvailable) => {
@@ -42,7 +43,8 @@ fn smoke_obs_pmu_cap_gated() -> TestResult {
     use crate::{read_cycles, ObsError, Pmu};
     use narf_capabilities::{Cap, Read};
 
-    let cap: Cap<Pmu, Read> = Cap::bootstrap();
+    let cap: Cap<Pmu, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     match read_cycles(&cap) {
         Err(ObsError::Revoked) => TestResult::Pass,
@@ -119,7 +121,8 @@ fn smoke_obs_panic_snapshot_roundtrip() -> TestResult {
 
     static RING: FlightRing<ObservabilityEvent, SNAPSHOT_CAPACITY> = FlightRing::new();
 
-    let cap: Cap<Recorder, Grant> = Cap::bootstrap();
+    let cap: Cap<Recorder, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_panic_snapshot(&cap, &RING).is_err() {
         return TestResult::Fail("install_panic_snapshot returned Err with a live cap");
     }
@@ -181,12 +184,14 @@ fn smoke_obs_pmu_sample_into_ring() -> TestResult {
     __test_clear_panic_ring();
 
     static RING: FlightRing<ObservabilityEvent, SNAPSHOT_CAPACITY> = FlightRing::new();
-    let rec: Cap<Recorder, narf_capabilities::Grant> = Cap::bootstrap();
+    let rec: Cap<Recorder, narf_capabilities::Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_panic_snapshot(&rec, &RING).is_err() {
         return TestResult::Fail("install_panic_snapshot failed");
     }
 
-    let cap: Cap<Pmu, Read> = Cap::bootstrap();
+    let cap: Cap<Pmu, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if sample_pmu(&cap, &RING).is_err() {
         __test_clear_panic_ring();
         return TestResult::Fail("sample_pmu returned Err with a live cap");
@@ -247,7 +252,8 @@ fn smoke_obs_core_dump_bundles_snapshot() -> TestResult {
     }
 
     static RING: FlightRing<ObservabilityEvent, SNAPSHOT_CAPACITY> = FlightRing::new();
-    let rec: Cap<Recorder, Grant> = Cap::bootstrap();
+    let rec: Cap<Recorder, Grant> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if install_panic_snapshot(&rec, &RING).is_err() {
         return TestResult::Fail("install_panic_snapshot failed");
     }
@@ -310,7 +316,8 @@ fn smoke_obs_gdb_attach_legacy_no_transport() -> TestResult {
     // the real entry point is now `run_session` / `attach_com1`.
     use crate::{gdb, Debugger, GdbError};
     use narf_capabilities::{Cap, Invoke};
-    let cap: Cap<Debugger, Invoke> = Cap::bootstrap();
+    let cap: Cap<Debugger, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     match gdb::attach(&cap) {
         Err(GdbError::NotImplemented) => {}
         _ => return TestResult::Fail("legacy attach should still surface NotImplemented"),
@@ -331,7 +338,8 @@ fn smoke_obs_gdb_handshake_qsupported_then_halt() -> TestResult {
     use crate::{gdb, ArchRegs, Debugger};
     use narf_capabilities::{Cap, Invoke};
 
-    let cap: Cap<Debugger, Invoke> = Cap::bootstrap();
+    let cap: Cap<Debugger, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut transport = gdb::VecTransport::new();
     transport.push_packet("qSupported:multiprocess+");
     transport.push_packet("?");
@@ -361,7 +369,8 @@ fn smoke_obs_gdb_read_regs_packs_archregs() -> TestResult {
     use crate::{gdb, ArchRegs, Debugger};
     use narf_capabilities::{Cap, Invoke};
 
-    let cap: Cap<Debugger, Invoke> = Cap::bootstrap();
+    let cap: Cap<Debugger, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut transport = gdb::VecTransport::new();
     transport.push_packet("g");
     transport.push_packet("c");
@@ -417,7 +426,8 @@ fn smoke_obs_gdb_read_mem_via_test_shim() -> TestResult {
     }
     gdb::__test_install_memory(fake_peek, fake_poke);
 
-    let cap: Cap<Debugger, Invoke> = Cap::bootstrap();
+    let cap: Cap<Debugger, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut transport = gdb::VecTransport::new();
     transport.push_packet("mcafebabe,4");
     transport.push_packet("c");
@@ -439,7 +449,8 @@ fn smoke_obs_gdb_step_returns_from_session() -> TestResult {
     use crate::{gdb, ArchRegs, Debugger};
     use narf_capabilities::{Cap, Invoke};
 
-    let cap: Cap<Debugger, Invoke> = Cap::bootstrap();
+    let cap: Cap<Debugger, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut transport = gdb::VecTransport::new();
     transport.push_packet("s");
     let mut session = gdb::GdbSession::new(ArchRegs::default(), gdb::HaltReason::SigTrap);
@@ -458,7 +469,8 @@ fn smoke_obs_gdb_run_session_revoked_cap() -> TestResult {
     use crate::{gdb, ArchRegs, Debugger, GdbError};
     use narf_capabilities::{Cap, Invoke};
 
-    let cap: Cap<Debugger, Invoke> = Cap::bootstrap();
+    let cap: Cap<Debugger, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     let mut transport = gdb::VecTransport::new();
     let mut session = gdb::GdbSession::new(ArchRegs::default(), gdb::HaltReason::SigTrap);
@@ -533,7 +545,8 @@ fn smoke_obs_peek_provider_registration() -> TestResult {
         peek::__test_reset();
         return TestResult::Fail("provider did not register");
     }
-    let cap: Cap<Diagnostics, Read> = Cap::bootstrap();
+    let cap: Cap<Diagnostics, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut out = Vec::new();
     if peek::sample_all(&cap, &mut out).is_err() {
         peek::__test_reset();
@@ -587,7 +600,8 @@ kernel_test_in!(
 fn smoke_obs_pmu_read_cycles_revoked_cap_rejected() -> TestResult {
     use crate::{ObsError, Pmu};
     use narf_capabilities::{Cap, Read};
-    let cap: Cap<Pmu, Read> = Cap::bootstrap();
+    let cap: Cap<Pmu, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     match crate::read_cycles(&cap) {
         Err(ObsError::Revoked) => TestResult::Pass,
@@ -602,7 +616,8 @@ kernel_test_in!(
 fn smoke_obs_pmu_read_instructions_revoked_cap_rejected() -> TestResult {
     use crate::{ObsError, Pmu};
     use narf_capabilities::{Cap, Read};
-    let cap: Cap<Pmu, Read> = Cap::bootstrap();
+    let cap: Cap<Pmu, Read> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     match crate::read_instructions(&cap) {
         Err(ObsError::Revoked) => TestResult::Pass,
@@ -617,7 +632,8 @@ kernel_test_in!(
 fn smoke_obs_pmu_enable_user_reads_revoked_cap_rejected() -> TestResult {
     use crate::{ObsError, Pmu};
     use narf_capabilities::{Cap, Write};
-    let cap: Cap<Pmu, Write> = Cap::bootstrap();
+    let cap: Cap<Pmu, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     match crate::enable_user_reads(&cap) {
         Err(ObsError::Revoked) => TestResult::Pass,
@@ -788,7 +804,8 @@ fn smoke_obs_gdb_bp_install_restore_round_trip() -> TestResult {
     }
     gdb::__test_install_bp_hooks(fake_read, fake_write);
 
-    let cap: Cap<Debugger, Invoke> = Cap::bootstrap();
+    let cap: Cap<Debugger, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut transport = gdb::VecTransport::new();
     transport.push_packet("Z0,f0000000,1");
     transport.push_packet("c");
@@ -840,7 +857,8 @@ fn smoke_obs_gdb_bp_map_preserves_original_byte() -> TestResult {
     }
     gdb::__test_install_bp_hooks(fake_read2, fake_write2);
 
-    let cap: Cap<Debugger, Invoke> = Cap::bootstrap();
+    let cap: Cap<Debugger, Invoke> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
 
     // Z0 — install.
     {

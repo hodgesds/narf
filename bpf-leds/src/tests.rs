@@ -30,10 +30,10 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
         IrqSafeSpinLock::new(None);
     let mut g = SLOT.lock();
     if g.is_none() {
-        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(Cap::<
-            BpfProgLoad,
-            Grant,
-        >::bootstrap()));
+        let c: &'static _ = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        ));
         *g = Some(c);
     }
     g.expect("just installed")

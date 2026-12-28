@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! Owned linear/no-DPT X/Tile4 GEM scanout and primary-surface latch tracking.
 //!
@@ -120,6 +121,10 @@ pub(crate) fn skl_max_stride() -> u32 {
 /// successful zero-valued MMIO. It must not re-enter this presenter.
 pub unsafe trait ScanoutIo: MmioWindow {
     fn invalidate_ggtt(&self) -> bool;
+    /// Exact production BAR key used to recover its retained DMA requester.
+    fn dma_bar(&self) -> Option<u64> {
+        None
+    }
 
     /// A source-qualified fixed display14 opaque linear XR30 input profile.
     /// This is a retained current display/resource proof, not format discovery.
@@ -575,10 +580,11 @@ impl DptLayout {
 }
 
 struct Surface {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     /// The display page table a display-20 tiled surface is fetched through;
     /// `offset`/`pages` then map the table, not the framebuffer.
-    _dpt: Option<Arc<GemObject>>,
+    _dpt: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
+    _dma: Vec<Arc<narf_io::sg::PageList>>,
     /// Sub-tile `PLANE_OFFSET` when `_dpt` is present (whole-tile offsets are
     /// folded directly into the DPT entries starting at `offset`); a
     /// compressed view's is Linux's x/y ([`DptLayout::ccs`]).
@@ -1007,7 +1013,7 @@ impl<M: ScanoutIo> Presenter<M> {
     /// before any PTE changes. The caller must order future GPU/CPU writes.
     pub fn prepare(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
     ) -> Result<SurfaceId, ScanoutError> {
         self.ready()?;
@@ -1019,7 +1025,7 @@ impl<M: ScanoutIo> Presenter<M> {
 
     pub(crate) fn prepare_layout(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: View,
     ) -> Result<SurfaceId, ScanoutError> {
@@ -1051,7 +1057,7 @@ impl<M: ScanoutIo> Presenter<M> {
     /// the sub-tile residual in `PLANE_OFFSET`.
     fn prepare_dpt(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: View,
     ) -> Result<SurfaceId, ScanoutError> {
@@ -1079,10 +1085,13 @@ impl<M: ScanoutIo> Presenter<M> {
         if !object.idle(false) {
             return Err(ScanoutError::Busy);
         }
-        let frames: Vec<u64> = object
-            .pages()
-            .take((extent / GTT_PAGE_SIZE) as usize)
-            .collect();
+        let mut object_dma = None;
+        let frames: Vec<u64> =
+            crate::intel_gpu::dma::object_pages(self.io().dma_bar(), &object, &mut object_dma)
+                .map_err(|_| ScanoutError::Unavailable)?
+                .into_iter()
+                .take((extent / GTT_PAGE_SIZE) as usize)
+                .collect();
         if frames.len() as u64 != extent / GTT_PAGE_SIZE {
             return Err(ScanoutError::Bounds);
         }
@@ -1107,12 +1116,15 @@ impl<M: ScanoutIo> Presenter<M> {
             .write(0, &entries)
             .map_err(|_| ScanoutError::Unavailable)?;
         let pages = (layout.bytes() / GTT_PAGE_SIZE) as u32;
-        let ptes: Vec<u64> = table
-            .pages()
-            .take(pages as usize)
-            .map(|phys| crate::intel_gpu_gtt::encode_display_pte(self.format, phys, self.pat))
-            .collect::<Result<_, _>>()
-            .map_err(|_| ScanoutError::Bounds)?;
+        let mut table_dma = None;
+        let ptes: Vec<u64> =
+            crate::intel_gpu::dma::object_pages(self.io().dma_bar(), &table, &mut table_dma)
+                .map_err(|_| ScanoutError::Unavailable)?
+                .into_iter()
+                .take(pages as usize)
+                .map(|phys| crate::intel_gpu_gtt::encode_display_pte(self.format, phys, self.pat))
+                .collect::<Result<_, _>>()
+                .map_err(|_| ScanoutError::Bounds)?;
         if ptes.len() != pages as usize {
             return Err(ScanoutError::Bounds);
         }
@@ -1148,6 +1160,7 @@ impl<M: ScanoutIo> Presenter<M> {
             Surface {
                 object,
                 _dpt: Some(table),
+                _dma: object_dma.into_iter().chain(table_dma).collect(),
                 dpt_plane_offset: Some(plane_offset),
                 dpt_surf,
                 offset,
@@ -1196,7 +1209,7 @@ impl<M: ScanoutIo> Presenter<M> {
 
     fn prepare_object(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
     ) -> Result<SurfaceId, ScanoutError> {
         self.prepare_object_view(object, geometry, View::default())
@@ -1204,7 +1217,7 @@ impl<M: ScanoutIo> Presenter<M> {
 
     fn prepare_object_view(
         &mut self,
-        object: Arc<GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
         geometry: Geometry,
         view: View,
     ) -> Result<SurfaceId, ScanoutError> {
@@ -1217,12 +1230,15 @@ impl<M: ScanoutIo> Presenter<M> {
             return Err(ScanoutError::Busy);
         }
         let pages = extent.div_ceil(GTT_PAGE_SIZE) as u32;
-        let ptes: Vec<u64> = object
-            .pages()
-            .take(pages as usize)
-            .map(|phys| self.encode_surface_pte(&object, phys))
-            .collect::<Result<_, _>>()
-            .map_err(|_| ScanoutError::Bounds)?;
+        let mut object_dma = None;
+        let ptes: Vec<u64> =
+            crate::intel_gpu::dma::object_pages(self.io().dma_bar(), &object, &mut object_dma)
+                .map_err(|_| ScanoutError::Unavailable)?
+                .into_iter()
+                .take(pages as usize)
+                .map(|phys| self.encode_surface_pte(&object, phys))
+                .collect::<Result<_, _>>()
+                .map_err(|_| ScanoutError::Bounds)?;
         if ptes.len() != pages as usize {
             return Err(ScanoutError::Bounds);
         }
@@ -1261,6 +1277,7 @@ impl<M: ScanoutIo> Presenter<M> {
             Surface {
                 object,
                 _dpt: None,
+                _dma: object_dma.into_iter().collect(),
                 dpt_plane_offset: None,
                 dpt_surf: 0,
                 offset,

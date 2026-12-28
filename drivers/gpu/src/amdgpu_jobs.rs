@@ -16,7 +16,7 @@
 
 use crate::amdgpu_ctx::Health;
 use crate::amdgpu_fence_navi22::signaled;
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, vec::Vec};
 use narf_filesystem::FsError;
 use rustc_hash::FxBuildHasher;
 
@@ -32,7 +32,7 @@ const FAILED_KEPT: usize = 64;
 
 #[derive(Debug)]
 struct Pending {
-    health: Arc<Health>,
+    health: narf_lib::tcb_arena::TcbArc<Health>,
     hw: Option<u64>,
     vmid: u8,
     error: Option<FsError>,
@@ -123,9 +123,9 @@ mod tests {
         let mut jobs = Jobs::new(13);
         let done = ticket(13, 0, 5);
         let pending = ticket(13, 1, 9);
-        jobs.queued(done, &Arc::new(Health::default()));
+        jobs.queued(done, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
         jobs.published(done, done, 0);
-        let health = Arc::new(Health::default());
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         jobs.queued(pending, &health);
         jobs.published(pending, pending, 0);
         let mut completed = [0; RING_IDS];
@@ -154,7 +154,7 @@ mod tests {
         let mut jobs = Jobs::new(3);
         for (ring, seq) in [(1, 3), (1, 4), (0, 8)] {
             let t = ticket(3, ring, seq);
-            jobs.queued(t, &Arc::new(Health::default()));
+            jobs.queued(t, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
             jobs.published(t, t, 0);
         }
         jobs.hang(1);
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(jobs.error(ticket(3, 0, 8)), Some(FsError::Canceled));
         jobs.finish(FsError::Canceled);
         assert_eq!(jobs.error(ticket(3, 1, 3)), Some(FsError::TimedOut));
-        let late = Arc::new(Health::default());
+        let late = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let late_ticket = ticket(3, 0, 9);
         jobs.queued(late_ticket, &late);
         jobs.published(late_ticket, late_ticket, 0);
@@ -174,10 +174,10 @@ mod tests {
         completed[0] = u32::MAX - 1;
         wrap.observe(completed);
         let max = ticket(3, 0, u32::MAX);
-        wrap.queued(max, &Arc::new(Health::default()));
+        wrap.queued(max, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
         wrap.published(max, max, 0);
         let zero = ticket(3, 0, 0);
-        wrap.queued(zero, &Arc::new(Health::default()));
+        wrap.queued(zero, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
         wrap.published(zero, zero, 0);
         completed[0] = 0;
         wrap.observe(completed);
@@ -194,9 +194,9 @@ mod tests {
     fn rdna2_recovered_hang_fails_only_the_timed_out_job() -> TestResult {
         let mut jobs = Jobs::new(5);
         let (guilty, behind, other) = (
-            Arc::new(Health::default()),
-            Arc::new(Health::default()),
-            Arc::new(Health::default()),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
         );
         for (t, h, vmid) in [
             (ticket(5, 0, 7), &guilty, 3),
@@ -236,9 +236,9 @@ mod tests {
     fn rdna2_queue_reset_cancels_the_ring_behind_the_guilty_job() -> TestResult {
         let mut jobs = Jobs::new(6);
         let (guilty, behind, other) = (
-            Arc::new(Health::default()),
-            Arc::new(Health::default()),
-            Arc::new(Health::default()),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
         );
         for (t, h, vmid) in [
             (ticket(6, 1, 4), &guilty, 2),
@@ -274,7 +274,10 @@ mod tests {
     /// jobs of other contexts stay pending for their repeated fences.
     fn rdna3_queue_reset_keeps_the_jobs_of_other_contexts() -> TestResult {
         let mut jobs = Jobs::new(6);
-        let (guilty, innocent) = (Arc::new(Health::default()), Arc::new(Health::default()));
+        let (guilty, innocent) = (
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+        );
         let on = |ring, seq| ticket(6, ring, seq);
         for (t, h) in [
             (on(1, 4), &guilty),
@@ -321,7 +324,10 @@ mod tests {
             ticket(6, 5, 9), // VCN encode 0
             ticket(6, 7, 2), // JPEG
         ];
-        let health: Vec<Arc<Health>> = tickets.iter().map(|_| Arc::default()).collect();
+        let health: Vec<narf_lib::tcb_arena::TcbArc<Health>> = tickets
+            .iter()
+            .map(|_| narf_lib::tcb_arena::TcbArc::new(Health::default()))
+            .collect();
         for (t, h) in tickets.iter().zip(&health) {
             jobs.queued(*t, h);
             jobs.published(*t, *t, 0);
@@ -348,7 +354,7 @@ mod tests {
         }
         // The reset ring takes and completes new work.
         let new = ticket(6, 4, 5);
-        jobs.queued(new, &Arc::default());
+        jobs.queued(new, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
         jobs.published(new, new, 0);
         completed[4] = 5;
         jobs.observe(completed);
@@ -369,10 +375,10 @@ mod tests {
     fn rdna2_suspended_media_timeout_keeps_the_job_waiting() -> TestResult {
         let mut jobs = Jobs::new(6);
         let (late, other) = (ticket(6, 4, 3), ticket(6, 4, 4));
-        let health = Arc::new(Health::default());
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         jobs.queued(late, &health);
         jobs.published(late, late, 0);
-        jobs.queued(other, &Arc::default());
+        jobs.queued(other, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
         jobs.published(other, other, 0);
         jobs.time_out(4);
         if jobs.error(late).is_some()
@@ -401,7 +407,7 @@ mod tests {
         let mut jobs = Jobs::new(7);
         let (gfx, sdma, other) = (ticket(7, 0, 5), ticket(7, 2, 3), ticket(7, 1, 9));
         for t in [gfx, sdma, other] {
-            jobs.queued(t, &Arc::default());
+            jobs.queued(t, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
             jobs.published(t, t, 0);
         }
         jobs.observe_ring(0, 5);
@@ -438,9 +444,9 @@ mod tests {
     fn rdna2_jobs_record_their_signal_time() -> TestResult {
         let mut jobs = Jobs::new(21);
         let (first, media) = (ticket(21, 0, 5), ticket(21, 4, 2));
-        jobs.queued(first, &Arc::default());
+        jobs.queued(first, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
         jobs.published(first, first, 0);
-        jobs.queued(media, &Arc::default());
+        jobs.queued(media, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
         jobs.published(media, media, 0);
         if jobs.signal_time(first).is_some() || jobs.signal_time(media).is_some() {
             return TestResult::Fail("a pending job has a signal time");
@@ -479,8 +485,11 @@ mod tests {
     fn rdna2_queued_jobs_wait_for_publication() -> TestResult {
         let mut jobs = Jobs::new(9);
         let (queued, running) = (ticket(9, 0, 3), ticket(9, 0, 4));
-        jobs.queued(queued, &Arc::new(Health::default()));
-        jobs.queued(running, &Arc::default());
+        jobs.queued(queued, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
+        jobs.queued(
+            running,
+            &narf_lib::tcb_arena::TcbArc::new(Health::default()),
+        );
         jobs.published(running, running, 0);
         // The ring's completed sequence must actually pass the tickets:
         // under wrap-safe comparison `u32::MAX` sits just before 0, not
@@ -498,7 +507,7 @@ mod tests {
             return TestResult::Fail("a published job did not complete");
         }
         let failed = ticket(9, 0, 5);
-        jobs.queued(failed, &Arc::default());
+        jobs.queued(failed, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
         jobs.fail_queued(failed, FsError::TimedOut);
         if jobs.error(failed) != Some(FsError::TimedOut) || jobs.retired(failed) {
             return TestResult::Fail("a failed queued job kept no error or retired");
@@ -512,7 +521,7 @@ mod tests {
 
     fn rdna2_stale_writeback_and_late_publish_across_wrap() -> TestResult {
         let mut jobs = Jobs::new(11);
-        let health = Arc::default();
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let earlier = jobs.reserve(0, &health).unwrap();
         let later = jobs.reserve(0, &health).unwrap();
         let other = jobs.reserve(2, &health).unwrap();
@@ -540,7 +549,7 @@ mod tests {
 
     fn rdna2_fifo_drains_only_the_signalled_prefix() -> TestResult {
         let mut jobs = Jobs::new(11);
-        let health = Arc::default();
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let mut tickets = Vec::new();
         for _ in 0..300 {
             tickets.push(jobs.reserve(0, &health).unwrap());
@@ -568,7 +577,7 @@ mod tests {
 
     fn rdna2_failed_ticket_survives_history_pressure_and_wrap() -> TestResult {
         let mut jobs = Jobs::new(12);
-        let health = Arc::default();
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let failed = jobs.reserve(0, &health).unwrap();
         jobs.fail_queued(failed, FsError::TimedOut);
         for _ in 0..=FAILED_KEPT {
@@ -607,7 +616,7 @@ mod tests {
     /// left; so is every job of an earlier epoch, and none of a later one.
     fn rdna2_a_job_that_never_ran_is_gone_after_those_before_it() -> TestResult {
         let mut jobs = Jobs::new(9);
-        let health = Arc::default();
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let before = jobs.reserve(0, &health).unwrap();
         let failed = jobs.reserve(0, &health).unwrap();
         let after = jobs.reserve(0, &health).unwrap();
@@ -636,7 +645,9 @@ mod tests {
         jobs.observe_ring(0, 7);
         assert!(jobs.sweep_needed(0).is_none());
         let late_hold = jobs.sweep_needed(1).unwrap();
-        let t = jobs.reserve(0, &Arc::default()).unwrap();
+        let t = jobs
+            .reserve(0, &narf_lib::tcb_arena::TcbArc::new(Health::default()))
+            .unwrap();
         jobs.published(t, ticket(17, 0, 7), 0);
         jobs.swept(late_hold);
         let completed = jobs.sweep_needed(1).unwrap();
@@ -652,7 +663,7 @@ mod tests {
 
     fn rdna2_reset_racing_publication_and_recovery() -> TestResult {
         let mut jobs = Jobs::new(15);
-        let health = Arc::default();
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let t = jobs.reserve(4, &health).unwrap();
         jobs.observe_ring(4, u32::MAX - 1);
         jobs.cancel(4, u32::MAX - 1, 1);
@@ -662,7 +673,9 @@ mod tests {
         assert_eq!(jobs.error(t), Some(FsError::Canceled));
         assert_eq!(health.error(), Some(FsError::Canceled));
         assert!(jobs.rings[4].cancelled.is_empty());
-        let t = jobs.reserve(4, &Arc::default()).unwrap();
+        let t = jobs
+            .reserve(4, &narf_lib::tcb_arena::TcbArc::new(Health::default()))
+            .unwrap();
         jobs.published(t, ticket(15, 4, 2), 0);
         jobs.observe_ring(4, 2);
         assert_eq!(jobs.error(t), None);
@@ -704,7 +717,11 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
     /// Reserve the next nonzero sequence and publish its identity together.
     /// After wrap, backpressure a collision rather than replacing a live or
     /// quarantined ticket. Advance the cursor so retries can use later slots.
-    pub fn reserve(&mut self, id: usize, health: &Arc<Health>) -> Result<u64, FsError> {
+    pub fn reserve(
+        &mut self,
+        id: usize,
+        health: &narf_lib::tcb_arena::TcbArc<Health>,
+    ) -> Result<u64, FsError> {
         if let Some(error) = self.terminal {
             return Err(error);
         }
@@ -729,7 +746,7 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
         Ok(ticket)
     }
 
-    fn queued(&mut self, ticket: u64, health: &Arc<Health>) {
+    fn queued(&mut self, ticket: u64, health: &narf_lib::tcb_arena::TcbArc<Health>) {
         if self.terminal.is_some() {
             health.mark_canceled();
         }
@@ -1057,7 +1074,7 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
 }
 
 pub(crate) fn record_progress<const N: usize>(
-    ledger: &narf_lib::sync::IrqSafeSpinLock<Jobs<N>>,
+    ledger: &narf_lib::sync::SharedRegistryLock<Jobs<N>>,
     card: u32,
     observe: impl FnOnce(&mut Jobs<N>),
 ) -> Option<[u32; N]> {

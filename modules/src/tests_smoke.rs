@@ -12,7 +12,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -1016,7 +1015,7 @@ fn smoke_manifest_depends_parsed() -> TestResult {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("manifest parse"),
     };
-    if m.depends != vec![String::from("a"), String::from("b")] {
+    if m.depends.iter().map(|d| d.as_str()).collect::<Vec<_>>() != vec!["a", "b"] {
         return TestResult::Fail("depends=a,b not parsed");
     }
     // Empty entries are dropped.
@@ -1025,7 +1024,7 @@ fn smoke_manifest_depends_parsed() -> TestResult {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("manifest parse with empty entries"),
     };
-    if m.depends != vec![String::from("a"), String::from("b")] {
+    if m.depends.iter().map(|d| d.as_str()).collect::<Vec<_>>() != vec!["a", "b"] {
         return TestResult::Fail("empty depends entries must be dropped");
     }
     // A quoted value unwraps before splitting.
@@ -1034,7 +1033,7 @@ fn smoke_manifest_depends_parsed() -> TestResult {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("manifest parse with quoted depends"),
     };
-    if m.depends != vec![String::from("a"), String::from("b")] {
+    if m.depends.iter().map(|d| d.as_str()).collect::<Vec<_>>() != vec!["a", "b"] {
         return TestResult::Fail("quoted depends not unwrapped");
     }
     TestResult::Pass
@@ -1201,7 +1200,8 @@ fn smoke_cap_right_is_enforced() -> TestResult {
         required_caps: alloc::vec![crate::manifest::RequiredCap {
             kind: CapKind::BlockDevice,
             right,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     if crate::symbols::resolve("block_write_right", None, &manifest(0b0_0001)).is_ok() {
@@ -1412,6 +1412,90 @@ kernel_test_in!(
     smoke_frame_confinement_reclaims_scratch_key
 );
 
+fn smoke_operator_grant_default_denies_beyond_allowlist() -> TestResult {
+    use crate::manifest::RequiredCap;
+    use crate::operator_grant::{effective_caps, RIGHT_GRANT, RIGHT_READ, RIGHT_WRITE};
+    use narf_capabilities::CapKind;
+    let declared = [
+        // Ambient: ordinary driver caps at Read/Write.
+        RequiredCap {
+            kind: CapKind::BusDevice,
+            right: RIGHT_WRITE,
+        },
+        RequiredCap {
+            kind: CapKind::Firmware,
+            right: RIGHT_READ,
+        },
+        // Not ambient: Firmware at Write, a sensitive kind, and
+        // Grant at any kind (Grant satisfies every export gate).
+        RequiredCap {
+            kind: CapKind::Firmware,
+            right: RIGHT_WRITE,
+        },
+        RequiredCap {
+            kind: CapKind::Key,
+            right: RIGHT_READ,
+        },
+        RequiredCap {
+            kind: CapKind::BusDevice,
+            right: RIGHT_GRANT,
+        },
+    ];
+    let (effective, denied) = effective_caps(&declared, &[]);
+    if effective.len() != 2 || denied.len() != 3 {
+        return TestResult::Fail("self-declared caps beyond allowlist were not denied");
+    }
+    // An operator grant covers exactly what it names: Key:Read now
+    // effective, Firmware:Write and BusDevice:Grant still denied.
+    let grant = [RequiredCap {
+        kind: CapKind::Key,
+        right: RIGHT_READ,
+    }];
+    let (effective, denied) = effective_caps(&declared, &grant);
+    if effective.len() != 3 || denied.len() != 2 {
+        return TestResult::Fail("operator grant did not cover exactly the named cap");
+    }
+    // Grant parsing: load-param and name-keyed cmdline forms.
+    let parsed = crate::operator_grant::parse_grant("Key:Read,Domain:Invoke");
+    if parsed.map(|v| v.len()) != Ok(2) {
+        return TestResult::Fail("caps= grant did not parse");
+    }
+    if crate::operator_grant::parse_grant("Nope:Read").is_ok() {
+        return TestResult::Fail("bad caps= grant was accepted");
+    }
+    let cmdline = "other:Key:Grant;mine:Key:Read;*:Rng:Read";
+    match crate::operator_grant::cmdline_grant(cmdline, "mine") {
+        Ok(v) if v.len() == 2 => {}
+        _ => return TestResult::Fail("modules_caps= name matching wrong"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/operator_grant",
+    smoke_operator_grant_default_denies_beyond_allowlist
+);
+
+fn smoke_cross_module_refusal_policy() -> TestResult {
+    use crate::operator_grant::cross_module_refused;
+    use narf_lib::id::DomainId;
+    let resident = [DomainId::DRIVER_0];
+    // Unconfining backend + different-domain resident: refuse.
+    if !cross_module_refused(false, false, &resident, DomainId::DRIVER_1) {
+        return TestResult::Fail("cross-domain coexistence on unconfining backend allowed");
+    }
+    // Operator acceptance, separating backend, same domain, and no
+    // resident module all allow.
+    if cross_module_refused(false, true, &resident, DomainId::DRIVER_1)
+        || cross_module_refused(true, false, &resident, DomainId::DRIVER_1)
+        || cross_module_refused(false, false, &resident, DomainId::DRIVER_0)
+        || cross_module_refused(false, false, &[], DomainId::DRIVER_1)
+    {
+        return TestResult::Fail("cross-module policy refused an allowed load");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/operator_grant", smoke_cross_module_refusal_policy);
+
 fn smoke_lifecycle_loading_to_live() -> TestResult {
     crate::registry::__reset_for_test();
     crate::symbols::__reset_for_test();
@@ -1451,7 +1535,9 @@ fn smoke_lifecycle_rmmod_clean_unload() -> TestResult {
     crate::domain::install_standard_domains();
     crate::symbols::set_kernel_abi(0xBEEF);
     let mut m = arc_test_module("lc_unload", 0xBEEF);
-    Arc::get_mut(&mut m).unwrap().exit_addr = Some(record_exit_owner as usize);
+    narf_lib::tcb_arena::TcbArc::get_mut(&mut m)
+        .unwrap()
+        .exit_addr = Some(record_exit_owner as usize);
     // SAFETY: freshly built module in state `Loading` with `init_addr` =
     // `noop_init` (a real `extern "C"` fn), satisfying `invoke_init`.
     // SAFETY: Valid memory or trusted environment
@@ -1885,13 +1971,13 @@ kernel_test_in!(
 
 /// Build a tiny module manually (not via the ELF loader) so lifecycle
 /// tests don't need a real init function pointer.
-fn arc_test_module(name: &str, abi: u32) -> Arc<crate::loader::Module> {
+fn arc_test_module(name: &str, abi: u32) -> narf_lib::tcb_arena::TcbArc<crate::loader::Module> {
     let raw = format!(
         "name={}\nversion=0.1\nlicense=GPL-2.0-or-later\nauthor=t\ndescription=d\nkernel_abi=0x{:08x}\ntarget_domain=scratch\n",
         name, abi
     );
     let mf = Manifest::parse(raw.as_bytes(), abi).expect("manifest");
-    Arc::new(crate::loader::Module {
+    narf_lib::tcb_arena::TcbArc::new(crate::loader::Module {
         id: crate::symbols::alloc_module_id(),
         manifest: mf,
         domain: narf_lib::id::DomainId::SCRATCH,
@@ -1900,12 +1986,12 @@ fn arc_test_module(name: &str, abi: u32) -> Arc<crate::loader::Module> {
         // param paths, not the loader, so there is nothing to map. Every
         // consumer treats `None` as "already released".
         image: narf_lib::sync::IrqSafeSpinLock::new(None),
-        placements: Vec::new(),
-        kallsyms: Vec::new(),
+        placements: narf_lib::tcb_arena::TcbVec::new(),
+        kallsyms: narf_lib::tcb_arena::TcbVec::new(),
         init_addr: noop_init as usize,
         exit_addr: Some(noop_exit as usize),
-        params: Vec::new(),
-        deps: Vec::new(),
+        params: narf_lib::tcb_arena::TcbVec::new(),
+        deps: narf_lib::tcb_arena::TcbVec::new(),
         refcount: crate::refcount::RefCount::new(),
         state: narf_lib::sync::IrqSafeSpinLock::new(crate::lifecycle::ModuleState::Loading),
     })
@@ -1916,10 +2002,10 @@ fn arc_test_module_with_params(
     name: &str,
     abi: u32,
     params_bytes: &[u8],
-) -> Arc<crate::loader::Module> {
+) -> narf_lib::tcb_arena::TcbArc<crate::loader::Module> {
     let m = arc_test_module(name, abi);
     let slots = crate::params::parse_section(params_bytes);
-    // We can't mutate the Arc<Module>'s `params` Vec directly because
+    // We can't mutate the TcbArc<Module>'s `params` Vec directly because
     // it's behind Arc; rebuild a fresh Arc with the same fields.
     let new = crate::loader::Module {
         id: crate::symbols::alloc_module_id(),
@@ -1927,16 +2013,16 @@ fn arc_test_module_with_params(
         domain: m.domain,
         image_size: m.image_size,
         image: narf_lib::sync::IrqSafeSpinLock::new(None),
-        placements: Vec::new(),
-        kallsyms: Vec::new(),
+        placements: narf_lib::tcb_arena::TcbVec::new(),
+        kallsyms: narf_lib::tcb_arena::TcbVec::new(),
         init_addr: m.init_addr,
         exit_addr: m.exit_addr,
         params: slots,
-        deps: Vec::new(),
+        deps: narf_lib::tcb_arena::TcbVec::new(),
         refcount: crate::refcount::RefCount::new(),
         state: narf_lib::sync::IrqSafeSpinLock::new(crate::lifecycle::ModuleState::Loading),
     };
-    Arc::new(new)
+    narf_lib::tcb_arena::TcbArc::new(new)
 }
 
 extern "C" fn noop_init() -> i32 {
@@ -2327,7 +2413,7 @@ fn smoke_proc_modules_holders_reflect_dependencies() -> TestResult {
 
     // A consumer that links against it.
     let mut consumer = arc_test_module("consumer", 0);
-    match alloc::sync::Arc::get_mut(&mut consumer) {
+    match narf_lib::tcb_arena::TcbArc::get_mut(&mut consumer) {
         Some(m) => m.deps.push(provider_id),
         None => return TestResult::Fail("test module Arc was unexpectedly shared"),
     }
@@ -2562,6 +2648,180 @@ fn smoke_domain_fault_contained_by_trampoline() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("modules/domain", smoke_domain_fault_contained_by_trampoline);
 
+/// PKS hardware verification, CI arm: the same opt-in instrument
+/// the `pks_verify` boot flag runs on real silicon
+/// (`modules/src/pks_verify.rs`, `docs/PKS_VERIFICATION.md`),
+/// executed here so the fixture itself cannot rot, perf harness
+/// included (its TCG cycle counts measure the emulator and claim
+/// nothing). Under QEMU TCG `-cpu max` PKS is emulated and every
+/// executed step must pass — including the `PF_PK`/`PF_W`
+/// error-code bits, WD-only versus AD semantics, the per-CPU CR4
+/// cache and the live per-AP dispatch, none of which the older
+/// cross-domain smokes assert. Steps TCG cannot execute (VMX
+/// without nested virtualisation, CET the kernel has not
+/// enabled, FRAME-close while the gate refuses) print SKIP with
+/// the reason and are counted in the verdict line, never as
+/// passes. On a runner without PKS (KVM on AMD /
+/// pre-Sapphire-Rapids Intel) the verdict is Skip, which is
+/// honest about the backend and is not a pass. A TCG pass still
+/// proves nothing about silicon errata, firmware CPUID masking,
+/// AP ordering against a live IDT, S3 resume, or VMX PKRS
+/// loading; that is what the hardware run is for.
+#[cfg(target_arch = "x86_64")]
+fn smoke_pks_verify() -> TestResult {
+    match crate::pks_verify::run_with_perf() {
+        crate::pks_verify::Verdict::Pass => TestResult::Pass,
+        crate::pks_verify::Verdict::Skip => {
+            TestResult::Skip("no PKS backend on this CPU: nothing verified")
+        }
+        crate::pks_verify::Verdict::Fail => {
+            TestResult::Fail("pks-verify step failed; see pks-verify: lines above")
+        }
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("modules/domain", smoke_pks_verify);
+
+/// #4011 S2 aarch64 parity: a synchronous MTE tag-check fault inside
+/// armed module code is contained by the entry trampoline instead of
+/// panicking, and the classifier refuses everything that is not the
+/// enforcement refusal — FRAME/builtin, BPF, and non-enforcement
+/// faults keep the panic surface.
+///
+/// The fault is real: an untagged pointer into SCRATCH domain-heap
+/// memory, loaded from inside a SCRATCH scope, raises DFSC
+/// `0b010001` — so the trap handler, classifier, entry scan and
+/// trampoline resume all execute. The armed image range is the page
+/// holding the faulting function, standing in for a module image.
+/// Without MTE there is no enforcement fault to contain, so the
+/// live half skips (the classifier half still runs).
+#[cfg(target_arch = "aarch64")]
+fn smoke_aarch64_domain_fault_contained_by_trampoline() -> TestResult {
+    use core::alloc::Layout;
+    use narf_arch::aarch64::domain_fault::{
+        classify, contained_count, run_guarded, DomainFaultKind,
+    };
+    use narf_arch::aarch64::mte;
+    use narf_lib::id::DomainId;
+    use narf_memory::domain_heap;
+
+    // Classifier: only the tag-check refusal qualifies. ESR builder:
+    // EC in bits [31:26], DFSC in bits [5:0].
+    let esr = |ec: u64, dfsc: u64| (ec << 26) | dfsc;
+    let tag = Some(DomainFaultKind::TagCheck);
+    let cases = [
+        // Current-EL data abort, tag check, driver domain: contained.
+        (esr(0b10_0101, 0b01_0001), 15, tag),
+        (esr(0b10_0101, 0b01_0001), 9, tag),
+        // FRAME / unscoped builtin: kernel bug, never containment.
+        (esr(0b10_0101, 0b01_0001), 0, None),
+        // BPF domain: extable surface, no quarantine owner.
+        (esr(0b10_0101, 0b01_0001), 14, None),
+        // Lower-EL (EL0) data abort: signal surface.
+        (esr(0b10_0100, 0b01_0001), 15, None),
+        // Instruction abort from current EL: not a data fence.
+        (esr(0b10_0001, 0b01_0001), 15, None),
+        // Translation fault (null / unmapped): non-enforcement.
+        (esr(0b10_0101, 0b00_0111), 15, None),
+        // Permission fault (sealed text write): non-enforcement.
+        (esr(0b10_0101, 0b00_1111), 15, None),
+        // Alignment fault: non-enforcement.
+        (esr(0b10_0101, 0b10_0001), 15, None),
+    ];
+    for (esr, domain, want) in cases {
+        if classify(esr, domain) != want {
+            return TestResult::Fail("aarch64 domain fault classifier verdict drifted");
+        }
+    }
+
+    // Quarantine is one-way from Live and refuses re-entry by state:
+    // terminal, so the call gate's Live check turns every later
+    // entry away (and reports -EIO for the faulting one).
+    let module = arc_test_module("fault_quarantine_aarch64", 0x1226);
+    *module.state.lock() = crate::lifecycle::ModuleState::Live;
+    if !crate::fault_guard::quarantine(&module)
+        || *module.state.lock() != crate::lifecycle::ModuleState::Quarantined
+        || crate::fault_guard::quarantine(&module)
+    {
+        return TestResult::Fail("quarantine transition is not one-way from Live");
+    }
+
+    if !mte::supported() {
+        return TestResult::Skip("no MTE on this CPU: no enforcement fault to contain");
+    }
+    let layout = match Layout::from_size_align(64, 16) {
+        Ok(l) => l,
+        Err(_) => return TestResult::Fail("bad layout"),
+    };
+    let p = match domain_heap::alloc(layout, DomainId::SCRATCH) {
+        Some(p) => p,
+        None => return TestResult::Skip("the domain heap declined a SCRATCH allocation"),
+    };
+    let tagged = p as u64;
+    let plain = mte::with_tag(tagged, mte::UNTAGGED_KERNEL_TAG);
+    if tagged == plain {
+        // SAFETY: from `domain_heap::alloc` with this layout.
+        unsafe { domain_heap::free(p, layout) };
+        return TestResult::Skip("the domain heap returned an untagged pointer");
+    }
+
+    #[inline(never)]
+    extern "C" fn load_plain(ptr: u64) -> u64 {
+        // SAFETY: deliberately faulting load under the scope below;
+        // the trampoline is armed for exactly this page.
+        unsafe { core::ptr::read_volatile(ptr as *const u64) }
+    }
+
+    let owner = narf_scheduler::current_task_id().raw();
+    let pc = load_plain as usize as u64;
+    let (lo, hi) = (pc & !0xFFF, (pc & !0xFFF) + 0x1000);
+
+    // Normal return passes through untouched (tagged pointer, in
+    // scope: the access the fence permits).
+    let scope = crate::domain::enter(DomainId::SCRATCH);
+    let ok = run_guarded(owner, DomainId::SCRATCH.raw(), lo, hi, || {
+        load_plain(tagged)
+    });
+    crate::domain::exit(scope);
+    if ok.is_err() {
+        // SAFETY: from `domain_heap::alloc` with this layout.
+        unsafe { domain_heap::free(p, layout) };
+        return TestResult::Fail("guarded tagged load did not return");
+    }
+
+    let before = contained_count();
+    let scope = crate::domain::enter(DomainId::SCRATCH);
+    let outcome = run_guarded(owner, DomainId::SCRATCH.raw(), lo, hi, || load_plain(plain));
+    crate::domain::exit(scope);
+    // SAFETY: MRS SCTLR_EL1.
+    let tcf_after = unsafe { mte::tcf_mode() };
+    // SAFETY: from `domain_heap::alloc` with this layout, and no
+    // longer read.
+    unsafe { domain_heap::free(p, layout) };
+    match outcome {
+        Err(fault)
+            if fault.kind == DomainFaultKind::TagCheck
+                && mte::with_tag(fault.addr, mte::UNTAGGED_KERNEL_TAG) == plain
+                && fault.pc >= lo
+                && fault.pc < hi
+                && fault.domain == DomainId::SCRATCH.raw() => {}
+        Err(_) => return TestResult::Fail("contained aarch64 fault misclassified"),
+        Ok(_) => return TestResult::Fail("untagged in-scope load did not fault"),
+    }
+    if contained_count() != before + 1 {
+        return TestResult::Fail("contained aarch64 fault was not counted");
+    }
+    if tcf_after != mte::TCF_IGNORE {
+        return TestResult::Fail("TCF was left Sync after the contained fault");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!(
+    "modules/domain",
+    smoke_aarch64_domain_fault_contained_by_trampoline
+);
+
 /// Measurement for `domain-stacks.md`: what scrubbing the kernel stack on
 /// domain-scope exit would cost.
 ///
@@ -2757,7 +3017,9 @@ fn smoke_lifecycle_exit_preserves_device_kabi_owner() -> TestResult {
         OBSERVED.store(crate::symbols::current_execution_id().0, Ordering::Relaxed);
     }
     let mut module = arc_test_module("exit_device_owner", 0x1225);
-    Arc::get_mut(&mut module).unwrap().exit_addr = Some(exit as usize);
+    narf_lib::tcb_arena::TcbArc::get_mut(&mut module)
+        .unwrap()
+        .exit_addr = Some(exit as usize);
     // SAFETY: fixture init and exit addresses are real resident C functions.
     if unsafe { crate::loader::invoke_init(&module) }.is_err() {
         return TestResult::Fail("fixture init");

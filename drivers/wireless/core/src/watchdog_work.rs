@@ -92,7 +92,7 @@ fn run<D: Watchdog>(r: WorkRef) -> WorkFuture {
     let device = unsafe { &*(addr as *const WatchdogWork<D>) }
         .device
         .upgrade();
-    Box::pin(async move {
+    narf_scheduler::workqueue::work_future(async move {
         // `addr` (a usize, not a pointer) is what lives across the await.
         match device {
             Some(device) if !device.watchdog_stopped() => {

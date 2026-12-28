@@ -91,16 +91,19 @@
 //! that finds a tag free, not one of its hardware queue's.
 //!
 //! Lock order: `Stage::st` → `Entry::st` → `WakeList::wakers`. No lock is
-//! held across a driver call or a poll.
+//! held across a driver call or a poll, and no wake, allocation or
+//! waker drop runs under `WakeList::wakers` (snapshot-clone, unlock,
+//! then wake): the scheduler and allocator locks a wake reaches
+//! never nest inside it.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use narf_capabilities::{Cap, Read, Write};
 use narf_io::sg::PageList;
@@ -563,25 +566,93 @@ struct WakeList {
 
 impl WakeList {
     fn set(&self, idx: usize, waker: Option<&Waker>) {
-        let mut w = self.wakers.lock();
-        if w.len() <= idx {
-            w.resize(idx + 1, None);
+        // Clone the incoming waker and pre-grow the list outside the
+        // lock: neither an allocation nor the replaced waker's drop
+        // (a possible free) may run under `wakers`, whose wake path
+        // reaches the scheduler and the allocator. The grow path
+        // re-checks under the lock; a racing `set` that grew first
+        // just leaves the spare buffer to drop here, unlocked.
+        let mut incoming = waker.cloned();
+        let spare = {
+            let w = self.wakers.lock();
+            if w.len() > idx {
+                None
+            } else {
+                Some(w.capacity())
+            }
+        };
+        if let Some(capacity) = spare {
+            if capacity > idx {
+                // Capacity suffices; only the length needs extending,
+                // which allocates nothing.
+                let mut w = self.wakers.lock();
+                if w.len() <= idx {
+                    w.resize(idx + 1, None);
+                }
+            } else {
+                let mut grown: Vec<Option<Waker>> = Vec::with_capacity(idx + 1);
+                let mut w = self.wakers.lock();
+                if w.len() <= idx {
+                    if w.capacity() > idx {
+                        w.resize(idx + 1, None);
+                    } else {
+                        grown.append(&mut w);
+                        grown.resize(idx + 1, None);
+                        // Swap, not assign: the old buffer leaves in
+                        // `grown` and drops after the guard (reverse
+                        // declaration order), so its free also runs
+                        // unlocked.
+                        core::mem::swap(&mut *w, &mut grown);
+                    }
+                }
+            }
         }
-        match (&mut w[idx], waker) {
-            (Some(old), Some(new)) if old.will_wake(new) => {}
-            (slot, new) => *slot = new.cloned(),
-        }
+        let old = {
+            let mut w = self.wakers.lock();
+            match (&w[idx], &incoming) {
+                (Some(old), Some(new)) if old.will_wake(new) => None,
+                _ => core::mem::replace(&mut w[idx], incoming.take()),
+            }
+        };
+        // Replaced (or redundant) wakers drop unlocked.
+        drop(old);
+        drop(incoming);
     }
 
     /// Wake every part per `rq_affinity`, but for `but`, whose task is here.
     /// Returns whether any waits.
+    ///
+    /// The wakers are snapshot-cloned under the lock and woken after
+    /// dropping it: `complete_wake` reaches the scheduler (and, on
+    /// the `wake_on` path, an IPI), which may allocate — none of
+    /// that nests inside `wakers`. The snapshot buffer is sized
+    /// outside the lock so cloning into it allocates nothing under
+    /// it either; a list that grew in between retries with a bigger
+    /// buffer. Registered originals stay in the list, so dropping
+    /// the clones after the wakes is refcount-only.
     fn wake_parts(&self, but: Option<usize>) -> bool {
-        let wakers = self.wakers.lock();
-        let waiting = wakers.iter().enumerate().filter(|(i, _)| Some(*i) != but);
-        let mut any = false;
-        for waker in waiting.filter_map(|(_, w)| w.as_ref()) {
+        let mut snapshot: Vec<Waker> = Vec::new();
+        loop {
+            let len = self.wakers.lock().len();
+            if snapshot.capacity() < len {
+                snapshot = Vec::with_capacity(len);
+            }
+            let wakers = self.wakers.lock();
+            if wakers.len() > snapshot.capacity() {
+                continue;
+            }
+            snapshot.extend(
+                wakers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| Some(*i) != but)
+                    .filter_map(|(_, w)| w.clone()),
+            );
+            break;
+        }
+        let any = !snapshot.is_empty();
+        for waker in &snapshot {
             complete_wake(waker, &self.knobs, self.cpu);
-            any = true;
         }
         any
     }
@@ -983,7 +1054,7 @@ struct Tags {
     /// Tags in use.
     busy: u32,
     /// Which tags are in use, bit `n` for tag `n` (`bitmap_tags`).
-    words: Vec<u64>,
+    words: TcbVec<u64>,
 }
 
 impl Tags {
@@ -1024,9 +1095,9 @@ struct Hctx {
     sched_tags: Tags,
     /// Requests waiting for a tag, the scheduler's if there is one, oldest
     /// first.
-    waiting: VecDeque<Arc<Entry>>,
+    waiting: TcbDeque<Arc<Entry>>,
     /// The requests at the device, by tag (`tags->rqs`).
-    running: Vec<Option<Arc<Entry>>>,
+    running: TcbVec<Option<Arc<Entry>>>,
 }
 
 impl Hctx {
@@ -1062,15 +1133,15 @@ pub struct HctxTags {
 struct PlugList {
     task: u64,
     depth: u32,
-    entries: Vec<Arc<Entry>>,
+    entries: TcbVec<Arc<Entry>>,
 }
 
 #[derive(Default)]
 struct StageState {
-    hctx: Vec<Hctx>,
-    plugs: Vec<PlugList>,
+    hctx: TcbVec<Hctx>,
+    plugs: TcbVec<PlugList>,
     /// Flushes waiting for the stage to drain ahead of them.
-    flush_waiters: Vec<Waker>,
+    flush_waiters: TcbVec<Waker>,
     /// `q->elevator`: mq-deadline, or none.
     sched: Option<Box<Deadline<SchedReq>>>,
     /// Counts the changes of `sched`. A tag of an earlier one is void.
@@ -1124,7 +1195,12 @@ impl StageState {
                 return;
             };
             let Some((prio, dir, sector)) = entry.order() else {
-                h.waiting.remove(at);
+                let mut index = 0;
+                h.waiting.retain(|_| {
+                    let keep = index != at;
+                    index += 1;
+                    keep
+                });
                 continue;
             };
             let urgent = entry.urgent.load(Ordering::Relaxed);
@@ -1137,7 +1213,22 @@ impl StageState {
                 at += 1;
                 continue;
             }
-            if let Some(entry) = h.waiting.remove(at) {
+            let entry = {
+                let mut taken = None;
+                let mut index = 0;
+                let mut kept = TcbDeque::new();
+                while let Some(waiting) = h.waiting.pop_front() {
+                    if index == at {
+                        taken = Some(waiting);
+                    } else {
+                        kept.push_back(waiting);
+                    }
+                    index += 1;
+                }
+                h.waiting = kept;
+                taken
+            };
+            if let Some(entry) = entry {
                 let tag = SchedTag {
                     epoch: self.epoch,
                     hctx,
@@ -1205,16 +1296,39 @@ static KBLOCKD: OnceLock<&'static Workqueue> = OnceLock::new();
 static KBLOCKD_POLL: OnceLock<&'static Workqueue> = OnceLock::new();
 /// `blk_mq_run_work_fn`, for the disks whose [`Stage::run`] is set. One for
 /// each CPU, so that one that is slow to run its own holds up no other.
+///
+/// Built-in domain scoping (#4011 S4): the kblockd works declare
+/// DRIVER_1 ("block"). The audit: a run picks requests off the
+/// stage's FRAME-heap queues and polls the driver's completion
+/// future once per dispatch — built-in NVMe/SCSI/virtio-blk/NBD
+/// queues, no module `BlockQueue` in tree — touching the driver's
+/// own MMIO and DMA rings (coherent buffers are not CPU-domain
+/// tagged) and the request payload pages the submitter handed over.
+/// Completions wake submitters; they do not poll them inline.
+/// Layered queues nest their own scope where they have one
+/// (dm-crypt enters KEYS inside this scope). No foreign tagged
+/// heap, private slot or confined BPF window is on the path; a
+/// poll returns `Pending` rather than sleeping, so the scope's
+/// preemption pin spans one bounded dispatch pass (`RUN_MAX`).
 static RUN: [WorkStruct; MAX_CPUS] =
-    [const { WorkStruct::new(WorkFn::Sync(run_queues)) }; MAX_CPUS];
+    [const { WorkStruct::new_in_domain(WorkFn::Sync(run_queues), DomainId::DRIVER_1) }; MAX_CPUS];
 /// The same, later (`blk_mq_delay_run_hw_queues`), for those whose
 /// [`Stage::later`] is set, and with their restless requests.
-static RERUN: DelayedWork = DelayedWork::new(WorkFn::Sync(rerun_queues), false);
+static RERUN: DelayedWork =
+    DelayedWork::new_in_domain(WorkFn::Sync(rerun_queues), false, DomainId::DRIVER_1);
 /// For the disks with [`Stage::restless`] requests. One for all, since it is
 /// queued again and again while there are any.
-static POLL: WorkStruct = WorkStruct::new(WorkFn::Sync(poll_queues));
-/// The disks that had a request.
-static STAGES: IrqSafeSpinLock<Vec<Weak<QueueKnobs>>> = IrqSafeSpinLock::new(Vec::new());
+static POLL: WorkStruct = WorkStruct::new_in_domain(WorkFn::Sync(poll_queues), DomainId::DRIVER_1);
+/// The disks that had a request. Fixed storage, never a heap
+/// buffer: a stage is listed from the submit path (syscall, or a
+/// layered queue in KEYS) and walked by the DRIVER_1 kblockd work,
+/// so a buffer grown by the submitter would sit in its keyed slab
+/// for kblockd to fault on (the shared-allocation sweep). Past
+/// the cap a stage is not listed and its kicks find no work —
+/// the cap is far past any machine's disk count.
+pub const MAX_STAGES: usize = 256;
+static STAGES: IrqSafeSpinLock<[Option<Weak<QueueKnobs>>; MAX_STAGES]> =
+    IrqSafeSpinLock::new([const { None }; MAX_STAGES]);
 
 fn run_queues(_: WorkRef) {
     for_stages(false, |stage| &stage.run);
@@ -1234,13 +1348,12 @@ fn for_stages(restless: bool, flag: fn(&Stage) -> &AtomicBool) {
     let mut disks = Vec::new();
     {
         let mut stages = STAGES.lock();
-        disks.reserve(stages.len());
-        stages.retain(|w| {
-            let disk = w.upgrade();
-            let live = disk.is_some();
-            disks.extend(disk);
-            live
-        });
+        for slot in stages.iter_mut() {
+            match slot.as_ref().and_then(Weak::upgrade) {
+                Some(disk) => disks.push(disk),
+                None => *slot = None,
+            }
+        }
     }
     for knobs in disks {
         if flag(&knobs.stage).swap(false, Ordering::SeqCst) {
@@ -1269,7 +1382,7 @@ pub(crate) struct Stage {
     woken: AtomicBool,
     /// Which ones ([`WakeList::slot`]). When it is full the others are looked
     /// for: this is filled in interrupts, and never grows.
-    woken_slots: IrqSafeSpinLock<Vec<u64>>,
+    woken_slots: IrqSafeSpinLock<TcbVec<u64>>,
     /// Requests at the device are to be polled again and again
     /// ([`WakeList::restless`]).
     restless: AtomicBool,
@@ -1291,16 +1404,16 @@ impl Stage {
     pub(crate) const fn new() -> Self {
         Self {
             st: IrqSafeSpinLock::new(StageState {
-                hctx: Vec::new(),
-                plugs: Vec::new(),
-                flush_waiters: Vec::new(),
+                hctx: TcbVec::new(),
+                plugs: TcbVec::new(),
+                flush_waiters: TcbVec::new(),
                 sched: None,
                 epoch: 0,
             }),
             flush_waiting: AtomicUsize::new(0),
             backlog: AtomicBool::new(false),
             woken: AtomicBool::new(false),
-            woken_slots: IrqSafeSpinLock::new(Vec::new()),
+            woken_slots: IrqSafeSpinLock::new(TcbVec::new()),
             restless: AtomicBool::new(false),
             run: AtomicBool::new(false),
             later: AtomicBool::new(false),
@@ -1323,12 +1436,18 @@ impl Stage {
         let _ = KBLOCKD_POLL.get_or_init(|| {
             workqueue::alloc_ordered_workqueue("kblockd_poll", workqueue::WQ_MEM_RECLAIM)
         });
-        self.woken_slots.lock().reserve_exact(WOKEN_MAX);
+        self.woken_slots.lock().reserve(WOKEN_MAX);
         let mut stages = STAGES.lock();
         if !self.listed.load(Ordering::Acquire) {
-            stages.retain(|w| w.strong_count() != 0);
-            stages.push(Arc::downgrade(knobs));
-            self.listed.store(true, Ordering::Release);
+            for slot in stages.iter_mut() {
+                if slot.as_ref().is_some_and(|w| w.strong_count() == 0) {
+                    *slot = None;
+                }
+            }
+            if let Some(slot) = stages.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(Arc::downgrade(knobs));
+                self.listed.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1389,10 +1508,10 @@ impl Stage {
             .iter()
             .map(|h| HctxTags {
                 busy: h.tags.busy,
-                bitmap: h.tags.words.clone(),
+                bitmap: h.tags.words.iter().copied().collect(),
                 waiting: h.waiting.len(),
                 sched_busy: h.sched_tags.busy,
-                sched_bitmap: h.sched_tags.words.clone(),
+                sched_bitmap: h.sched_tags.words.iter().copied().collect(),
             })
             .collect()
     }
@@ -1508,7 +1627,9 @@ impl Stage {
             }
         };
         if self.woken.swap(false, Ordering::SeqCst) || restless {
-            let slots: Vec<u64> = self.woken_slots.lock().drain(..).collect();
+            let slots: Vec<u64> = core::mem::take(&mut *self.woken_slots.lock())
+                .into_iter()
+                .collect();
             let st = self.st.lock();
             if restless || slots.len() >= WOKEN_MAX {
                 let running = st.hctx.iter().flat_map(|h| h.running.iter().flatten());
@@ -1594,7 +1715,7 @@ impl Stage {
     }
 
     /// Move a plug's requests to their hardware queues and kick them.
-    fn flush_entries(&self, entries: Vec<Arc<Entry>>, knobs: &QueueKnobs) {
+    fn flush_entries(&self, entries: TcbVec<Arc<Entry>>, knobs: &QueueKnobs) {
         if entries.is_empty() {
             return;
         }
@@ -1674,13 +1795,15 @@ impl Stage {
     pub(crate) fn flush_barrier(&self, knobs: &Arc<QueueKnobs>) -> FlushBarrier {
         let entries = {
             let mut st = self.st.lock();
-            let mut plugged = Vec::new();
+            let mut plugged = narf_lib::tcb_arena::TcbVec::new();
             for plug in st.plugs.iter_mut() {
                 plugged.append(&mut plug.entries);
             }
             for e in plugged {
                 if st.hctx.len() <= e.hctx {
-                    st.hctx.resize_with(e.hctx + 1, Hctx::default);
+                    while st.hctx.len() < e.hctx + 1 {
+                        st.hctx.push(Hctx::default());
+                    }
                 }
                 st.hctx[e.hctx].waiting.push_back(e);
                 self.backlog.store(true, Ordering::SeqCst);
@@ -1705,7 +1828,7 @@ impl Stage {
         }
         FlushBarrier {
             knobs: knobs.clone(),
-            entries,
+            entries: entries.into(),
         }
     }
 
@@ -1732,7 +1855,7 @@ impl Stage {
 /// writes completed before it was submitted, not those at the device.
 pub(crate) struct FlushBarrier {
     knobs: Arc<QueueKnobs>,
-    entries: Vec<Arc<Entry>>,
+    entries: TcbVec<Arc<Entry>>,
 }
 
 impl FlushBarrier {
@@ -1799,7 +1922,7 @@ impl Plug {
                 None => st.plugs.push(PlugList {
                     task,
                     depth: 1,
-                    entries: Vec::new(),
+                    entries: TcbVec::new(),
                 }),
             }
         }
@@ -1999,7 +2122,12 @@ impl Path<'_> {
         stage.list(knobs);
         let mut st = stage.st.lock();
         if st.hctx.len() < nr_hw {
-            st.hctx.resize_with(nr_hw, Hctx::default);
+            while st.hctx.len() < nr_hw {
+                st.hctx.push(Hctx::default());
+            }
+            if st.hctx.len() > nr_hw {
+                st.hctx.truncate(nr_hw);
+            }
         }
         // 1. The task is plugged: merge with the plug's tail or join it.
         if let Some(plug) = st.plugs.iter_mut().find(|p| p.task == task) {
@@ -2023,7 +2151,7 @@ impl Path<'_> {
             let flushed = if flush {
                 core::mem::take(&mut plug.entries)
             } else {
-                Vec::new()
+                narf_lib::tcb_arena::TcbVec::new()
             };
             let entry = Entry::new(self, hctx, req);
             plug.entries.push(entry.clone());

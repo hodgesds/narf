@@ -10,10 +10,12 @@
 //! [`install`]. An out-of-tree crate could register a different policy the same
 //! way.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::address_space::AddressSpace;
 use narf_memory::oom::{OomKiller, OomVictim};
+use narf_memory::reclaim::Constraint;
 use narf_scheduler::TaskId;
 
 /// `oom_score_adj` sentinel meaning "never OOM-kill this task" (Linux
@@ -49,15 +51,97 @@ fn oom_badness_points(freed_pages: u64, adj: i16, total_pages: i64) -> i64 {
 /// greatest badness and SIGKILL it.
 struct ProcessOomKiller;
 
+/// How long another process is spared while a victim still has its memory. Linux
+/// gives up on a victim after its reaper has tried for a second
+/// (`MAX_OOM_REAP_RETRIES`); here nothing is freed before the exit.
+const VICTIM_NS: u64 = 2_000_000_000;
+
+/// A process that was killed for memory.
+#[derive(Clone)]
+struct Victim {
+    space: Weak<AddressSpace>,
+    /// The task that was picked.
+    tid: u64,
+    /// Until when its exit is waited for.
+    until: u64,
+}
+
+/// The process killed last because the machine was out of memory.
+static LAST_VICTIM: IrqSafeSpinLock<Option<Victim>> = IrqSafeSpinLock::new(None);
+
+/// Whether the memory of the last victim is about to come back at `now`, and a
+/// shortage with `constraint` can use it: `oom_evaluate_task` ends the selection at
+/// such a process, so that one shortage costs one process.
+fn victim_is_exiting(now: u64, constraint: Constraint) -> bool {
+    let last = LAST_VICTIM.lock().clone();
+    last.is_some_and(|victim| {
+        now < victim.until
+            && victim
+                .space
+                .upgrade()
+                .is_some_and(|space| space.memory_stats().resident_pages != 0)
+            && may_use_nodes(victim.tid, constraint)
+    })
+}
+
+/// `oom_cpuset_eligible`: whether `task` can have memory on the nodes that are full.
+/// For a policy's nodes the cpuset does not matter, and the other way round.
+pub(crate) fn may_use_nodes(task: u64, constraint: Constraint) -> bool {
+    match constraint {
+        Constraint::None => true,
+        Constraint::Cpuset(nodes) => crate::handlers::cpuset_nodes(task) & nodes != 0,
+        Constraint::MemoryPolicy(nodes) => {
+            crate::handlers::bound_nodes(task).is_none_or(|bound| bound & nodes != 0)
+        }
+    }
+}
+
+fn note_victim(victim: &OomVictim, now: u64) {
+    let last = Victim {
+        space: Arc::downgrade(&victim.address_space),
+        tid: victim.tid,
+        until: now.saturating_add(VICTIM_NS),
+    };
+    // The old one is dropped outside the lock.
+    let old = LAST_VICTIM.lock().replace(last);
+    drop(old);
+}
+
+/// `check_panic_on_oom`: `vm.panic_on_oom` asks for a panic instead of a kill; at
+/// a memory cgroup's limit and for some full nodes (`constrained`) only with the
+/// value 2.
+fn check_panic_on_oom(constrained: bool) {
+    match narf_filesystem::procfs::sys_vm::panic_on_oom() {
+        2 => panic!("Out of memory: compulsory panic_on_oom is enabled"),
+        1 if !constrained => panic!("Out of memory: system-wide panic_on_oom is enabled"),
+        _ => {}
+    }
+}
+
+/// The pages of files that are dirty or being written, and the pages written since
+/// boot. What is written can be freed, so kswapd waits for it before it asks for a
+/// kill.
+pub fn unwritten_file_pages() -> (usize, u64) {
+    crate::mapped_file::unwritten_pages()
+}
+
 static PROCESS_OOM_KILLER: ProcessOomKiller = ProcessOomKiller;
 
 impl ProcessOomKiller {
     /// Pick the highest-badness eligible user process and SIGKILL it, optionally
     /// RESTRICTED to `filter` (a cgroup subtree's member pids). `None` filter
     /// considers every task (global OOM); `Some(pids)` considers only listed
-    /// pids (cgroup `memory.max` OOM).
-    fn select_scoped(&self, filter: Option<&[u64]>) -> Option<OomVictim> {
-        let total_pages = narf_memory::frame::stats().total.max(1) as i64;
+    /// pids (cgroup `memory.max` OOM). `constraint`: the nodes that are full, whose
+    /// memory is then what `oom_score_adj` counts in.
+    fn select_scoped(&self, filter: Option<&[u64]>, constraint: Constraint) -> Option<OomVictim> {
+        let total_pages = match constraint.nodes() {
+            None => narf_memory::frame::stats().total,
+            Some(nodes) => (0..narf_memory::FRAME_MAX_NUMA_NODES)
+                .filter(|node| (nodes >> node) & 1 != 0)
+                .map(narf_memory::frame::node_total)
+                .sum(),
+        };
+        let total_pages = total_pages.max(1) as i64;
         let mut best: Option<(u64, u64, usize, i64, Arc<AddressSpace>)> = None;
 
         // Allocation-free batched walk: OOM selection must not ask the kernel
@@ -72,10 +156,8 @@ impl ProcessOomKiller {
             // locked address space can yield `Nothing` immediately, after
             // which selecting the same still-live task again burns the
             // emergency kernel reserve on repeated reports/signals without
-            // freeing a page. Linux marks an OOM victim and skips it on later
-            // selection passes. Pending group SIGKILL is NARF's equivalent
-            // terminal marker, so move on to another process while this one
-            // reaches its exit path.
+            // freeing a page. One that has not left after `VICTIM_NS` is
+            // passed over, as Linux does with `MMF_OOM_SKIP`.
             if crate::handlers::task_fatal_signal_pending(tid) {
                 return true;
             }
@@ -84,6 +166,9 @@ impl ProcessOomKiller {
                 if !pids.contains(&pid) {
                     return true;
                 }
+            }
+            if !may_use_nodes(tid, constraint) {
+                return true;
             }
             // Only user processes have an address space to reclaim; a kernel
             // task (or an already-reaped zombie off the ready queue) resolves
@@ -174,11 +259,30 @@ fn report_kill(tid: u64, pid: u64, rss_pages: usize) {
 
 impl OomKiller for ProcessOomKiller {
     fn select_victim(&self) -> Option<OomVictim> {
-        self.select_scoped(None)
+        self.select_victim_on(Constraint::None)
+    }
+
+    fn select_victim_on(&self, constraint: Constraint) -> Option<OomVictim> {
+        check_panic_on_oom(constraint != Constraint::None);
+        let now = narf_time::monotonic_ns();
+        if victim_is_exiting(now, constraint) {
+            return None;
+        }
+        let victim = self.select_scoped(None, constraint)?;
+        note_victim(&victim, now);
+        Some(victim)
     }
 
     fn select_victim_in(&self, pids: &[u64]) -> Option<OomVictim> {
-        self.select_scoped(Some(pids))
+        check_panic_on_oom(true);
+        let victim = self.select_scoped(Some(pids), Constraint::None)?;
+        let now = narf_time::monotonic_ns();
+        // The machine's OOM killer waits for this one as well, unless it waits for
+        // one of its own.
+        if !victim_is_exiting(now, Constraint::None) {
+            note_victim(&victim, now);
+        }
+        Some(victim)
     }
 }
 
@@ -209,4 +313,52 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/oom", smoke_oom_badness_adj_scaling);
+
+    /// While the last victim still has memory no other process is taken; not for
+    /// ever, and not once its memory is back.
+    fn smoke_oom_waits_for_its_victim() -> TestResult {
+        use narf_memory::{Region, RegionPerms, VirtAddr};
+
+        const BASE: u64 = 0x0000_0080_0000_0000;
+        // SAFETY: kernel tests run with paging and the frame allocator live; the
+        // space is never activated.
+        let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("no address space");
+        };
+        let space = Arc::new(space);
+        let Ok(frame) = narf_memory::alloc_frame() else {
+            return TestResult::Skip("no page");
+        };
+        let mapped = space.map_region(Region {
+            base: VirtAddr::new(BASE),
+            len: 4096,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![frame.start_address()].into(),
+        });
+        if mapped.is_err() {
+            narf_memory::free_frame(frame);
+            return TestResult::Fail("could not map a page");
+        }
+        let saved = LAST_VICTIM.lock().take();
+        let victim = OomVictim {
+            pid: 0,
+            tid: 0,
+            rss_pages: 1,
+            address_space: space,
+            retries_left: 0,
+        };
+        note_victim(&victim, 1000);
+        let waits = victim_is_exiting(1001, Constraint::None);
+        let gives_up = !victim_is_exiting(1000 + VICTIM_NS, Constraint::None);
+        drop(victim);
+        let gone = !victim_is_exiting(1001, Constraint::None);
+        *LAST_VICTIM.lock() = saved;
+        match (waits, gives_up, gone) {
+            (true, true, true) => TestResult::Pass,
+            (false, ..) => TestResult::Fail("the victim's exit is not waited for"),
+            (_, false, _) => TestResult::Fail("a victim that does not exit is waited for forever"),
+            _ => TestResult::Fail("a victim that is gone is waited for"),
+        }
+    }
+    kernel_test_in!("userspace/oom", smoke_oom_waits_for_its_victim);
 }

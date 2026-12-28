@@ -163,3 +163,41 @@ kernel_test_in!(
     "interrupts/spurious",
     smoke_irq_nobody_cared_disables_and_masks_source
 );
+
+static DOMAIN_HANDLER_CALLS: AtomicU32 = AtomicU32::new(0);
+
+fn domain_handler(_cookie: u64) -> IrqStatus {
+    DOMAIN_HANDLER_CALLS.fetch_add(1, Ordering::Relaxed);
+    IrqStatus::Handled
+}
+
+/// A handler installed with a declared domain records it, an
+/// undeclared handler records FRAME, an out-of-budget domain
+/// clamps to FRAME, and synchronous dispatch still runs the
+/// chain (scoping applies to real trap dispatch only).
+fn smoke_irq_handler_domain_declaration() -> TestResult {
+    let Ok(vector) = crate::vector::alloc() else {
+        return TestResult::Fail("no free vector");
+    };
+    dispatch::install_handler_named(vector, "undeclared", 1, domain_handler);
+    dispatch::install_handler_named_domain(vector, "declared", 2, domain_handler, 9);
+    dispatch::install_handler_named_domain(vector, "clamped", 3, domain_handler, 200);
+    if dispatch::installed_handler_domains(vector) != [0, 9, 0] {
+        dispatch::clear_handler(vector);
+        let _ = crate::vector::free(vector);
+        return TestResult::Fail("handler domains not recorded as declared");
+    }
+    let before = DOMAIN_HANDLER_CALLS.load(Ordering::Relaxed);
+    dispatch::on_irq(vector);
+    let ran = DOMAIN_HANDLER_CALLS.load(Ordering::Relaxed) - before;
+    dispatch::clear_handler(vector);
+    let _ = crate::vector::free(vector);
+    if ran != 3 {
+        return TestResult::Fail("synchronous dispatch did not run the chain");
+    }
+    if !dispatch::installed_handler_domains(vector).is_empty() {
+        return TestResult::Fail("clear_handler left handler domains behind");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("interrupts/dispatch", smoke_irq_handler_domain_declaration);

@@ -90,9 +90,9 @@ macro_rules! run {
 }
 
 #[inline(never)]
-fn heap_future<F: Future>(
+fn heap_future<'a, F: Future + 'a>(
     build: impl FnOnce() -> F,
-) -> core::pin::Pin<alloc::boxed::Box<super::future_heap::HeapFuture<F>>> {
+) -> core::pin::Pin<alloc::boxed::Box<super::future_heap::HeapFuture<'a, F::Output, F>>> {
     // Retain the explicit poll boundary as well as heap storage. Otherwise
     // LTO inlines the large native async poll into the fixture driver.
     alloc::boxed::Box::pin(super::future_heap::build(build))
@@ -5661,9 +5661,13 @@ fn smoke_ath11k_int_station_sends_management_frames() -> TestResult {
             matches!(run!(u.netdev.mgmt_tx(1, request(2437, true))), Ok(true)),
             "acknowledged on the operating channel"
         );
+        // The station assigns Sequence Control on transmit. Authentication
+        // and association already used 0x0000 and 0x0010 on this vif.
+        let mut expected = btm.clone();
+        expected[22..24].copy_from_slice(&0x0020u16.to_le_bytes());
         ensure!(
-            u.dev.st.borrow().world.mgmt.last() == Some(&btm),
-            "the frame as userspace wrote it"
+            u.dev.st.borrow().world.mgmt.last() == Some(&expected),
+            "userspace action frame with the next station sequence number"
         );
         ensure!(
             matches!(

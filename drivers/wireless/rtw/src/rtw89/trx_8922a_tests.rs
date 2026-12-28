@@ -30,7 +30,8 @@ struct Model {
 }
 impl Model {
     fn new() -> Self {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let region = MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
             virt: 0,
@@ -320,20 +321,23 @@ fn smoke_rtw8922a_trx_native_current_exact_source_surface_and_cancel() -> TestRe
         (0xb010, 0),
         (0x10000, 0xf000_01ff),
     ] {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         // SAFETY: exclusive inert aligned RAM register model; no real device.
         let mut io = unsafe { Native::new(&region, &cap, &cancel) };
         kt_assert_eq!(io.write32(a, v), Err(power::Error::Access));
         kt_assert_eq!(io.write32(0x8c40, 1), Err(power::Error::Access));
     }
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // SAFETY: exclusive inert aligned RAM model of the bounded source port.
     let mut io = unsafe { Native::new(&region, &cap, &cancel) };
     kt_assert_eq!(io.write32(0x8c40, 0x0ce6_0ce6), Ok(()));
     cap.revoke();
     kt_assert_eq!(io.write32(0x8c40, 0), Err(power::Error::Access));
     kt_assert_eq!(words[0x8c40 / 4], 0x0ce6_0ce6);
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     cancel.store(true, core::sync::atomic::Ordering::Release);
     // SAFETY: same inert RAM model; cancellation must deny before the effect.
     let mut denied = unsafe { Native::new(&region, &cap, &cancel) };

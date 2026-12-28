@@ -61,8 +61,11 @@ fn wc_frame(mode: &ModeState, owner: u64) -> Option<u32> {
         Err(error) => panic!("viewport WC framebuffer failed: {error:?}"),
     }
 }
-fn weak(mode: &ModeState, id: u32) -> alloc::sync::Weak<crate::intel_gpu_gem::GemObject> {
-    Arc::downgrade(
+fn weak(
+    mode: &ModeState,
+    id: u32,
+) -> narf_lib::tcb_arena::TcbWeak<crate::intel_gpu_gem::GemObject> {
+    narf_lib::tcb_arena::TcbArc::downgrade(
         &mode
             .lock()
             .framebuffer(id)
@@ -225,7 +228,7 @@ fn smoke_intel_viewport_uapi_joint_arm_requires_real_primary_and_dsb_completion(
     let gamma = gamma_blob(&mode, true);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     source_request(&cpu, fb, 3, 17, NONBLOCK | EVENT, Some((ctm, gamma)));
     let completed = submit(&queue, &cpu, &events);
     let fence = cpu.exported.lock()[0].clone();
@@ -301,7 +304,7 @@ fn smoke_intel_viewport_fifo_pageflip_inherits_origin_and_replaces_same_bo_view(
     let old = weak(&mode, a);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     source_request(&cpu, a, 3, 17, NONBLOCK, None);
     let first = submit(&queue, &cpu, &events);
     page_flip(&cpu, b);
@@ -380,7 +383,7 @@ fn smoke_intel_viewport_foreground_bounds_test_only_and_prearm_rollback() -> Tes
     let wb = frame(&mode, 7, false).unwrap();
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     source_request(&cpu, wb, 3, 17, NONBLOCK | TEST_ONLY, None);
     assert!(matches!(
         admission(&queue, &cpu, &events, 7, drm_uapi::DRM_IOCTL_MODE_ATOMIC),
@@ -473,7 +476,7 @@ fn smoke_intel_viewport_cancel_master_handoff_restores_offset_before_replacement
     let retained = weak(&mode, fb);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let platform = MockPlatform::new();
     let mut worker = worker(&platform);
     source_request(&cpu, fb, 3, 17, NONBLOCK | EVENT, None);
@@ -539,7 +542,7 @@ fn smoke_intel_viewport_reset_retires_commands_before_zeroing_offset_or_unmappin
         let new = weak(&mode, b);
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         let platform = MockPlatform::new();
         let mut worker = worker(&platform);
         source_request(&cpu, a, 3, 17, NONBLOCK, None);

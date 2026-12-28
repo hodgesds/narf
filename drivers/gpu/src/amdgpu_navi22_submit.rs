@@ -195,17 +195,25 @@ const KERNEL_TAIL_DWORDS: usize = 3 + 6;
 /// `amdgpu_copy_buffer`/`amdgpu_fill_buffer`: HDP flush before the packets,
 /// HDP read-cache invalidate after them and before the fence. The CPU-side
 /// flush before the doorbell and invalidate before fence reads remain.
+/// `gart_flush` comes first (`amdgpu_gart::kernel_flush`).
 fn kernel_words(
     l: Layout,
     instance: u32,
     ops: &[KernelOp],
-    address: u64,
-    seq: u32,
+    gart_flush: Option<(u64, u64)>,
+    (address, seq): (u64, u32),
 ) -> Result<Vec<u32>, Error> {
     if ops.is_empty() {
         return Err(Error::Invalid);
     }
-    let mut words = sdma_hdp_flush(l, instance);
+    let mut words = Vec::new();
+    if let Some(flush) = gart_flush {
+        words.extend(sdma_gart_flush(
+            Ring::Sdma(instance as u8).inv_engine(),
+            flush,
+        ));
+    }
+    words.extend(sdma_hdp_flush(l, instance));
     for &op in ops {
         let (src, dst, bytes, value) = match op {
             KernelOp::Fill { dst, bytes, value } => (None, dst, bytes, value),
@@ -273,6 +281,7 @@ pub(crate) fn submit_kernel<I: Io>(
     hw: &mut Hw<I>,
     queue: &mut Queue,
     ops: &[KernelOp],
+    gart_flush: Option<(u64, u64)>,
 ) -> Result<u32, Error> {
     if queue.kind != Kind::Sdma {
         return Err(Error::Invalid);
@@ -284,8 +293,8 @@ pub(crate) fn submit_kernel<I: Io>(
         hw.layout,
         sdma_instance(queue.engine)?,
         ops,
-        queue.address(FENCE),
-        seq,
+        gart_flush,
+        (queue.address(FENCE), seq),
     )?;
     if !fence::signaled(completed(hw, queue)?, throttle_seq(queue)) {
         return Err(Error::Busy);
@@ -610,18 +619,24 @@ pub(crate) const fn invalidate_request(vmid: u8) -> u32 {
     (1 << vmid) | 0xf8_0000
 }
 
+/// A flush of VMID 0 through invalidation engine `engine`, then its report.
+fn sdma_gart_flush(engine: u32, (address, value): (u64, u64)) -> Vec<u32> {
+    let mut w = alloc::vec![
+        8 | (4 << 8) | (engine << 16) | (0x1f << 24),
+        invalidate_request(0),
+        u32::MAX,
+        1 | (0x1f << 16),
+    ];
+    w.extend(pm4::sdma_fence_64(address, value));
+    w
+}
+
 /// Encode an SDMA submission; `f.wptr` places the IB packets.
 pub(crate) fn encode_sdma(l: Layout, f: &Frame<'_>) -> Vec<u32> {
     let base = l.segment(0);
     let mut w = Vec::new();
-    if let Some((address, value)) = f.writes.flush {
-        w.extend([
-            8 | (4 << 8) | (f.engine << 16) | (0x1f << 24),
-            invalidate_request(0),
-            u32::MAX,
-            1 | (0x1f << 16),
-        ]);
-        w.extend(pm4::sdma_fence_64(address, value));
+    if let Some(flush) = f.writes.flush {
+        w.extend(sdma_gart_flush(f.engine, flush));
     }
     if let Some((address, value)) = f.sync {
         // sdma_v5_2_ring_emit_pipeline_sync: POLL_REGMEM, mem, equal.

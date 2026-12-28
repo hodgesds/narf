@@ -74,7 +74,8 @@ pub enum DeviceLinkError {
     Unsupported,
 }
 
-static LINKS: IrqSafeSpinLock<Vec<DeviceLink>> = IrqSafeSpinLock::new(Vec::new());
+static LINKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<DeviceLink>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `device_link_add(consumer, supplier, flags)` for a stateless link. An
 /// existing link between the pair is returned with one more reference and
@@ -153,7 +154,7 @@ pub fn consumers_of(supplier: BusAddr) -> Vec<BusAddr> {
 
 /// Every link.
 pub fn links() -> Vec<DeviceLink> {
-    LINKS.lock().clone()
+    LINKS.lock().iter().cloned().collect()
 }
 
 /// `device_is_dependent(dev, target)`: `target` is `dev`, below `dev` on
@@ -318,9 +319,11 @@ fn apply_vmd_ltr_quirk(dev: &BusDevice) {
 
 /// Devices the final fixups already ran for (`pci_fixup_device(
 /// pci_fixup_final)` runs once per added device).
-static FIXED_UP: IrqSafeSpinLock<Vec<BusAddr>> = IrqSafeSpinLock::new(Vec::new());
+static FIXED_UP: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<BusAddr>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// Devices `quirk_jmicron_async_suspend` took async suspend away from.
-static ASYNC_QUIRKED: IrqSafeSpinLock<Vec<BusAddr>> = IrqSafeSpinLock::new(Vec::new());
+static ASYNC_QUIRKED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<BusAddr>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `pci_fixup_device(pci_fixup_final, dev)` for the fixups that shape
 /// system sleep, before a driver binds `dev`. Runs once per device.
@@ -429,7 +432,8 @@ pub fn async_suspend_quirked(addr: BusAddr) -> bool {
 // ── The device a probe binds ─────────────────────────────────────────
 
 /// The probes running, as (CPU, device): each CPU's innermost is its last.
-static PROBING: IrqSafeSpinLock<Vec<(usize, BusAddr)>> = IrqSafeSpinLock::new(Vec::new());
+static PROBING: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(usize, BusAddr)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// A probe of one device on one CPU, from [`enter_probe`] to its drop.
 #[must_use]

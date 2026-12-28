@@ -856,6 +856,121 @@ fn smoke_loop_control_and_refusals() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs_loop", smoke_loop_control_and_refusals);
 
+fn large_blocks() -> Result<(), &'static str> {
+    cleanup(216);
+    control_ioctl(LOOP_CTL_ADD, 216).map_err(|_| "add")?;
+    cleanup(217);
+    control_ioctl(LOOP_CTL_ADD, 217).map_err(|_| "add")?;
+    let node = lookup_loop_file("loop216").ok_or("node missing")?;
+    let backing = RamFile::new(256 * 1024 + 4096, 0x11);
+    let mut files = BTreeMap::new();
+    files.insert(3, backing.clone() as Arc<dyn FileOps>);
+    let ctx = TestContext::new(files);
+    let set = |size: u64| crate::wait_sync(node.ioctl_user(LOOP_SET_BLOCK_SIZE, size, &ctx));
+
+    if !matches!(set(65536), Err(FsError::NoDeviceAddress)) {
+        return Err("block size of an unbound device not ENXIO");
+    }
+    crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 3, &ctx)).map_err(|_| "set-fd")?;
+    let view = narf_block::find_block_device("loop216").ok_or("registry entry missing")?;
+    if !matches!(set(65536), Err(FsError::Busy)) || view.lba_size() != 512 {
+        return Err("block size of a claimed disk changed");
+    }
+    drop(view);
+    for bad in [3, 1000, 1 << 17, 1 << 20, u64::MAX] {
+        if !matches!(set(bad), Err(FsError::InvalidData)) {
+            return Err("bad block size not refused");
+        }
+    }
+    set(65536).map_err(|_| "64 KiB blocks refused")?;
+    let view = narf_block::find_block_device("loop216").ok_or("registry entry missing")?;
+    if (view.lba_size(), view.capacity()) != (65536, 4) {
+        return Err("geometry with 64 KiB blocks");
+    }
+    view.write(1, 1, &alloc::vec![0x22; 65536])
+        .map_err(|_| "block write")?;
+    drop(view);
+    // Parts of two blocks through the node leave the rest of both alone.
+    let part = [0x33u8; 200];
+    if crate::wait_sync(node.write(131072 - 100, &part)) != Ok(200) {
+        return Err("write across a block boundary");
+    }
+    {
+        let data = backing.0.lock();
+        if data[65535] != 0x11
+            || data[65536..131072 - 100].iter().any(|&b| b != 0x22)
+            || data[131072 - 100..131072 + 100] != part
+            || data[131072 + 100..].iter().any(|&b| b != 0x11)
+        {
+            return Err("large blocks were stored wrong");
+        }
+    }
+    let limits = node.block_limits().ok_or("no limits")?;
+    if (limits.logical, limits.io_min) != (65536, 65536) {
+        return Err("limits with 64 KiB blocks");
+    }
+    // On this disk, a second loop device with small blocks: no direct I/O.
+    let upper = lookup_loop_file("loop217").ok_or("second node missing")?;
+    let mut files = BTreeMap::new();
+    files.insert(3, node.clone());
+    let upper_ctx = TestContext::new(files);
+    let upper_ioctl =
+        |cmd, arg| crate::wait_sync(upper.ioctl_user(cmd, arg, &upper_ctx)).map(|_| ());
+    upper_ioctl(LOOP_SET_FD, 3).map_err(|_| "set-fd on the disk")?;
+    if upper_ioctl(LOOP_SET_DIRECT_IO, 1) != Err(FsError::InvalidData) {
+        return Err("direct I/O below the block of the disk underneath");
+    }
+    upper_ioctl(LOOP_SET_BLOCK_SIZE, 65536).map_err(|_| "large blocks on large blocks")?;
+    upper_ioctl(LOOP_SET_DIRECT_IO, 1).map_err(|_| "aligned direct I/O refused")?;
+    // It ends with an offset inside a block of the disk underneath.
+    let set_offset = |offset: u64| {
+        {
+            let mut mem = upper_ctx.mem.lock();
+            mem[..LOOP_INFO64_SIZE].fill(0);
+            put64(&mut mem, 24, offset);
+        }
+        upper_ioctl(LOOP_SET_STATUS64, 0)
+    };
+    set_offset(4096).map_err(|_| "offset refused")?;
+    if flags_of(&*upper, &upper_ctx)? & LO_FLAGS_DIRECT_IO != 0
+        || upper_ioctl(LOOP_SET_DIRECT_IO, 1) != Err(FsError::InvalidData)
+    {
+        return Err("direct I/O from inside a block of the disk underneath");
+    }
+    set_offset(65536).map_err(|_| "offset of a block refused")?;
+    upper_ioctl(LOOP_SET_DIRECT_IO, 1).map_err(|_| "direct I/O from a block refused")?;
+    // 512-byte blocks need none of that, so the flag goes.
+    upper_ioctl(LOOP_SET_BLOCK_SIZE, 512).map_err(|_| "small blocks again")?;
+    if flags_of(&*upper, &upper_ctx)? & LO_FLAGS_DIRECT_IO != 0 {
+        return Err("direct I/O kept with blocks too small for it");
+    }
+    upper_ioctl(LOOP_CLR_FD, 0).map_err(|_| "clr-fd of the second")?;
+    // 0 asks for the default, as does the next binding.
+    set(0).map_err(|_| "default block size")?;
+    if node.stat().size != 260 * 1024 {
+        return Err("capacity after the change back");
+    }
+    set(8192).map_err(|_| "8 KiB blocks refused")?;
+    crate::wait_sync(node.ioctl_user(LOOP_CLR_FD, 0, &ctx)).map_err(|_| "clr-fd")?;
+    crate::wait_sync(node.ioctl_user(LOOP_SET_FD, 3, &ctx)).map_err(|_| "second set-fd")?;
+    let size = narf_block::find_block_device("loop216").map(|d| d.lba_size());
+    if size != Some(512) {
+        return Err("block size of an earlier binding kept");
+    }
+    Ok(())
+}
+
+fn smoke_loop_large_blocks() -> TestResult {
+    let result = large_blocks();
+    cleanup(217);
+    cleanup(216);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/devfs_loop", smoke_loop_large_blocks);
+
 /// Flags of a bound device, as `LOOP_GET_STATUS64` reports them.
 fn flags_of(node: &dyn FileOps, ctx: &TestContext) -> Result<u32, &'static str> {
     crate::wait_sync(node.ioctl_user(LOOP_GET_STATUS64, 0, ctx)).map_err(|_| "get-status")?;

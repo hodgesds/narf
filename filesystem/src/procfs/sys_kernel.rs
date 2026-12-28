@@ -25,8 +25,9 @@
 
 extern crate alloc;
 
+use crate::tcb_map::ArenaString;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -41,15 +42,15 @@ use crate::FsError;
 // contend on a single lock.  String fields use IrqSafeSpinLock<String>;
 // numeric fields use atomics where possible.
 
-static HOSTNAME: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
-static DOMAINNAME: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
-static PRINTK_DEVKMSG: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
-static CORE_PATTERN: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+static HOSTNAME: IrqSafeSpinLock<ArenaString> = IrqSafeSpinLock::new(ArenaString::new());
+static DOMAINNAME: IrqSafeSpinLock<ArenaString> = IrqSafeSpinLock::new(ArenaString::new());
+static PRINTK_DEVKMSG: IrqSafeSpinLock<ArenaString> = IrqSafeSpinLock::new(ArenaString::new());
+static CORE_PATTERN: IrqSafeSpinLock<ArenaString> = IrqSafeSpinLock::new(ArenaString::new());
 
 static CORE_USES_PID: AtomicI32 = AtomicI32::new(0);
 /// `kernel.poweroff_cmd` (`kernel/reboot.c::poweroff_cmd`); `None` until
 /// first written = [`DEFAULT_POWEROFF_CMD`].
-static POWEROFF_CMD: IrqSafeSpinLock<Option<String>> = IrqSafeSpinLock::new(None);
+static POWEROFF_CMD: IrqSafeSpinLock<Option<ArenaString>> = IrqSafeSpinLock::new(None);
 static CORE_PIPE_LIMIT: AtomicU32 = AtomicU32::new(0);
 
 static PID_MAX: AtomicU32 = AtomicU32::new(32768);
@@ -75,7 +76,7 @@ static PERF_EVENT_MLOCK_KB: AtomicI32 = AtomicI32::new(PERF_EVENT_MLOCK_KB_DEFAU
 
 // ── boot_id — generated once, then fixed ────────────────────────
 
-static BOOT_ID: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+static BOOT_ID: IrqSafeSpinLock<ArenaString> = IrqSafeSpinLock::new(ArenaString::new());
 
 /// Format 16 bytes as an RFC-4122-shaped UUID string.
 /// Version bits (4) and variant bits (2) are set in the standard
@@ -109,7 +110,7 @@ fn boot_id() -> String {
     {
         let id = BOOT_ID.lock();
         if !id.is_empty() {
-            return id.clone();
+            return String::from(id.as_str());
         }
     }
     // Drawn with the lock dropped: a seed attempt may spin on the hardware
@@ -117,9 +118,9 @@ fn boot_id() -> String {
     let fresh = random_uuid();
     let mut id = BOOT_ID.lock();
     if id.is_empty() {
-        *id = fresh;
+        *id = ArenaString::copy_from_str(&fresh);
     }
-    id.clone()
+    String::from(id.as_str())
 }
 
 // ── Initialise string defaults ───────────────────────────────────
@@ -129,25 +130,25 @@ fn ensure_defaults() {
     {
         let mut g = HOSTNAME.lock();
         if g.is_empty() {
-            *g = String::from("narf");
+            *g = ArenaString::copy_from_str("narf");
         }
     }
     {
         let mut g = DOMAINNAME.lock();
         if g.is_empty() {
-            *g = String::from("(none)");
+            *g = ArenaString::copy_from_str("(none)");
         }
     }
     {
         let mut g = PRINTK_DEVKMSG.lock();
         if g.is_empty() {
-            *g = String::from("on");
+            *g = ArenaString::copy_from_str("on");
         }
     }
     {
         let mut g = CORE_PATTERN.lock();
         if g.is_empty() {
-            *g = String::from("core");
+            *g = ArenaString::copy_from_str("core");
         }
     }
 }
@@ -232,7 +233,7 @@ fn write_hostname(v: &str) -> Result<(), FsError> {
         Some(Err(())) => Err(FsError::PermissionDenied),
         Some(Ok(())) => Ok(()),
         None => {
-            *HOSTNAME.lock() = v.to_string();
+            *HOSTNAME.lock() = ArenaString::copy_from_str(v);
             Ok(())
         }
     }
@@ -263,7 +264,7 @@ fn write_domainname(v: &str) -> Result<(), FsError> {
         Some(Err(())) => Err(FsError::PermissionDenied),
         Some(Ok(())) => Ok(()),
         None => {
-            *DOMAINNAME.lock() = v.to_string();
+            *DOMAINNAME.lock() = ArenaString::copy_from_str(v);
             Ok(())
         }
     }
@@ -953,7 +954,7 @@ fn write_printk_devkmsg(v: &str) -> Result<(), FsError> {
     if v.len() > 64 {
         return Err(FsError::InvalidData);
     }
-    *PRINTK_DEVKMSG.lock() = v.to_string();
+    *PRINTK_DEVKMSG.lock() = ArenaString::copy_from_str(v);
     Ok(())
 }
 
@@ -984,7 +985,7 @@ fn write_core_pattern(v: &str) -> Result<(), FsError> {
     if v.len() > 128 {
         return Err(FsError::InvalidData);
     }
-    *CORE_PATTERN.lock() = v.to_string();
+    *CORE_PATTERN.lock() = ArenaString::copy_from_str(v);
     Ok(())
 }
 
@@ -1048,10 +1049,10 @@ pub const DEFAULT_POWEROFF_CMD: &str = "/sbin/poweroff";
 /// `kernel.poweroff_cmd` — the command `orderly_poweroff` runs as a usermode
 /// helper: `argv_split` on whitespace, argv[0] the program.
 pub fn poweroff_cmd() -> String {
-    POWEROFF_CMD
-        .lock()
-        .clone()
-        .unwrap_or_else(|| String::from(DEFAULT_POWEROFF_CMD))
+    POWEROFF_CMD.lock().as_ref().map_or_else(
+        || String::from(DEFAULT_POWEROFF_CMD),
+        |s| String::from(s.as_str()),
+    )
 }
 
 /// Set `kernel.poweroff_cmd`, as a write to the sysctl file does.
@@ -1073,7 +1074,7 @@ fn write_poweroff_cmd(v: &str) -> Result<(), FsError> {
     while !v.is_char_boundary(cut) {
         cut -= 1;
     }
-    *POWEROFF_CMD.lock() = Some(v[..cut].to_string());
+    *POWEROFF_CMD.lock() = Some(ArenaString::copy_from_str(&v[..cut]));
     Ok(())
 }
 
@@ -1464,7 +1465,7 @@ fn smoke_kernel_hostname_default() -> TestResult {
     if let Some(f) = lookup_sys("kernel/hostname") {
         let _ = f.write(b"narf\n");
     }
-    *HOSTNAME.lock() = String::from("narf");
+    *HOSTNAME.lock() = ArenaString::copy_from_str("narf");
     match read_sys("kernel/hostname") {
         Some(s) if s == "narf\n" => TestResult::Pass,
         Some(s) => {
@@ -1489,7 +1490,7 @@ fn smoke_kernel_hostname_write_roundtrip() -> TestResult {
     let wrote = f.write(b"testhost\n");
     let val = read_sys("kernel/hostname");
     // Restore.
-    *HOSTNAME.lock() = String::from("narf");
+    *HOSTNAME.lock() = ArenaString::copy_from_str("narf");
     if wrote.is_err() {
         return TestResult::Fail("hostname write was REFUSED (uts-admin check)");
     }
@@ -2042,7 +2043,7 @@ fn smoke_kernel_domainname_default() -> TestResult {
     if let Some(f) = lookup_sys("kernel/domainname") {
         let _ = f.write(b"(none)\n");
     }
-    *DOMAINNAME.lock() = String::from("(none)");
+    *DOMAINNAME.lock() = ArenaString::copy_from_str("(none)");
     match read_sys("kernel/domainname") {
         Some(s) if s == "(none)\n" => TestResult::Pass,
         _ => TestResult::Fail("kernel/domainname default mismatch"),

@@ -15,6 +15,8 @@
 use super::*;
 use alloc::string::String;
 use core::fmt::Write;
+#[cfg(feature = "kernel-test")]
+use narf_lib::sync::SharedRegistryLock;
 
 /// The open a handle table belongs to: `struct drm_file`'s identity.
 #[derive(Debug)]
@@ -74,14 +76,14 @@ pub(crate) struct OpenUsage {
 /// Test probe run between a walk's snapshot of an open's handles and its
 /// accounting of them.
 #[cfg(feature = "kernel-test")]
-pub(crate) static WALK_PROBE: IrqSafeSpinLock<Option<Arc<dyn Fn() + Send + Sync>>> =
-    IrqSafeSpinLock::new(None);
+pub(crate) static WALK_PROBE: SharedRegistryLock<Option<Arc<dyn Fn() + Send + Sync>>> =
+    SharedRegistryLock::new(None);
 
 /// One open's usage. The open's handle table is locked only for
 /// `table_objects`' snapshot; everything counted here is counted with it
 /// free, so a reader of fdinfo or a failure report never holds up the
 /// open's own handle lookups.
-fn open_usage(table: &Arc<GemTable>) -> OpenUsage {
+fn open_usage(table: &narf_lib::tcb_arena::TcbArc<GemTable>) -> OpenUsage {
     let objects = table_objects(core::slice::from_ref(table));
     #[cfg(feature = "kernel-test")]
     {
@@ -126,7 +128,7 @@ fn open_usage(table: &Arc<GemTable>) -> OpenUsage {
 
 /// Every open of `card` that holds a handle table, largest holder first.
 pub(crate) fn opens(card: u32) -> Vec<OpenUsage> {
-    let tables: Vec<Arc<GemTable>> = GEM_TABLES
+    let tables: Vec<narf_lib::tcb_arena::TcbArc<GemTable>> = GEM_TABLES
         .lock()
         .iter()
         .filter(|(c, _)| *c == card)

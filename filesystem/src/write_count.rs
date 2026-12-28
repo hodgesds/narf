@@ -20,12 +20,12 @@
 //! holds one, and what shares the description shares the count: a `fork` or an
 //! exit of a process with others changes no table.
 
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::fmt;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::tcb_map::TcbMap;
 use crate::{FileOps, FileType, InodeKey, SuperActive};
 
 /// `ETXTBSY`: the file is run and cannot be written to, or the other way round.
@@ -34,11 +34,12 @@ pub struct TextFileBusy;
 
 /// The files of a superblock that are written to or run. No other lock is taken
 /// under this one.
-pub(crate) struct WriteCounts(IrqSafeSpinLock<BTreeMap<InodeKey, i64>>);
+/// Arena-backed (#5565): open/exec in any domain counts here.
+pub(crate) struct WriteCounts(IrqSafeSpinLock<TcbMap<InodeKey, i64>>);
 
 impl WriteCounts {
     pub(crate) const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(BTreeMap::new()))
+        Self(IrqSafeSpinLock::new(TcbMap::new()))
     }
 }
 
@@ -84,6 +85,22 @@ impl WriteCount {
         Self::take(file, active, -1)
     }
 
+    /// `inode_is_open_for_write`, for `file` on the superblock `active`.
+    pub fn is_written(file: &dyn FileOps, active: Option<&SuperActive>) -> bool {
+        let mut key = file.inode_key();
+        if key.ino == 0 {
+            return false;
+        }
+        let table = match active {
+            Some(active) => active.write_counts(),
+            None => {
+                key.dev = file.inode_attrs().dev;
+                &UNMOUNTED
+            }
+        };
+        table.0.lock().get(&key).is_some_and(|count| *count > 0)
+    }
+
     fn take(
         file: &Arc<dyn FileOps>,
         active: Option<&SuperActive>,
@@ -119,7 +136,7 @@ impl WriteCount {
     fn add(mut self, by: i64) -> Result<Self, TextFileBusy> {
         {
             let mut table = self.table().0.lock();
-            let count = table.entry(self.key).or_insert(0);
+            let count = table.get_or_insert(self.key, 0);
             // One that was there is not 0, so what is refused was not made here.
             if count.signum() == -by.signum() {
                 return Err(TextFileBusy);

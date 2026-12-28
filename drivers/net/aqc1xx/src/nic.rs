@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! The NIC state machine — Linux `atlantic/aq_nic.c`.
 //!
@@ -2129,7 +2130,7 @@ impl AqNic {
     /// (`ndo_xdp_xmit` of an `xdp_frame` another device converted): busy
     /// beyond `AQ_CFG_SKB_FRAGS_MAX` descriptors or on a stopped queue
     /// (`aq_ring_update_queue_state` first), else `aq_nic_map_xdp` over the
-    /// frame's own memory at its DMA addresses — no copy — and
+    /// destination's mapped storage (foreign/CPU-only input is copied) and
     /// `hw_ring_tx_xmit`. The TX ring holds the frame until
     /// `aq_ring_tx_clean` returns it (`xdp_return_frame_rx_napi`); a busy
     /// frame comes back to the caller.
@@ -2138,6 +2139,45 @@ impl AqNic {
         ring_idx: u32,
         xdpf: narf_net::bypass::classifier::XdpFrameBuf,
     ) -> Result<(), narf_net::bypass::classifier::XdpFrameBuf> {
+        #[cfg(feature = "builtin")]
+        let xdpf = {
+            use narf_net::bypass::classifier::{XdpFrameBuf, XdpFrameSeg, XdpMemType};
+            let dma = crate::ring::ring_dev(&self.lock().hw.cfg).clone();
+            let prefix = xdpf.headroom as usize + narf_net::bypass::xdp_buff::XDP_FRAME_SIZE;
+            let Some(bytes) = prefix.checked_add(xdpf.len()) else {
+                return Err(xdpf);
+            };
+            let Ok(mut buffer) = dma.alloc_coherent(bytes, narf_driver_runtime::DomainId::DRIVER_0)
+            else {
+                return Err(xdpf);
+            };
+            let metadata = xdpf.meta();
+            buffer.as_mut_slice()[prefix - metadata.len()..prefix].copy_from_slice(metadata);
+            let view = xdpf.view();
+            let mut at = prefix;
+            for part in core::iter::once(view.data).chain(view.frags().iter().copied()) {
+                buffer.as_mut_slice()[at..at + part.len()].copy_from_slice(part);
+                at += part.len();
+            }
+            let data = XdpFrameSeg {
+                cpu: buffer.cpu_mut_ptr_at::<u8>(prefix as u64) as usize,
+                dma: buffer.dma_addr_at(prefix as u64).raw(),
+                len: xdpf.len() as u32,
+            };
+            // SAFETY: fresh owned buffer contains the initialized headroom,
+            // metadata and every payload byte; it lives through TX completion.
+            unsafe {
+                XdpFrameBuf::from_clone(
+                    data,
+                    xdpf.headroom,
+                    xdpf.metasize,
+                    buffer.len() as u32,
+                    XdpMemType::PageOrder0,
+                    xdpf.dev_rx,
+                    alloc::boxed::Box::new(buffer),
+                )
+            }
+        };
         let frags = 1 + xdpf.frag_segs().len() as u32;
         if frags > AQ_CFG_SKB_FRAGS_MAX || xdpf.is_empty() {
             return Err(xdpf);
@@ -2449,7 +2489,7 @@ pub fn aq_tx_chunks(len: usize) -> u32 {
 #[derive(Debug)]
 pub enum AqSkb<'a> {
     Lent(&'a [u8]),
-    Owned(narf_net::Frame),
+    Owned(narf_lib::tcb_arena::TcbBox<narf_net::Frame>),
 }
 
 impl AqSkb<'_> {
@@ -2505,8 +2545,12 @@ fn aq_tx_copy(
             narf_driver_runtime::DomainId::DRIVER_0,
         )
         .ok()?,
-        None => narf_driver_runtime::alloc_coherent(len, narf_driver_runtime::DomainId::DRIVER_0)
-            .ok()?,
+        None => crate::os::narf_io::dma_alloc_coherent(
+            &crate::os::narf_io::DmaDevice::coherent(),
+            len,
+            narf_driver_runtime::DomainId::DRIVER_0,
+        )
+        .ok()?,
     };
     // SAFETY: `buf` is a fresh coherent buffer of at least `frame.len()`
     // bytes nobody else references yet.
@@ -2667,7 +2711,7 @@ pub(crate) fn aq_nic_map_skb_from<'a>(
         }
         AqSkb::Owned(f) => (
             f.buf().dma_addr().raw() + u64::from(f.offset()),
-            crate::ring::AqTxData::Frame(f),
+            crate::ring::AqTxData::Frame(f.into_inner()),
         ),
     };
     // CHECKSUM_PARTIAL: an L4 checksum request (TSO implies one).

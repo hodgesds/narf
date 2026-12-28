@@ -17,18 +17,15 @@
 //!    else "Couldn't get a file descriptor referring to the console"),
 //!    `KDSKBENT` for every key, `KDSKBSENT`, `KDSKBDIACRUC`.
 //! 4. `KDFONTOP(KD_FONT_OP_GET)` decides whether the console driver has a
-//!    font at all; `ENOSYS` (a console driver without `con_font_get`, e.g.
-//!    dummycon) makes vconsole-setup skip the font instead of failing.
+//!    font at all (`crate::devfs_vt_font`); `ENOSYS` (a console driver without
+//!    `con_font_get`, e.g. dummycon) makes vconsole-setup skip the font instead
+//!    of failing.
 //!
 //! References: `drivers/tty/vt/vt_ioctl.c::vt_k_ioctl`,
-//! `drivers/tty/vt/keyboard.c` (`vt_do_*`), `drivers/tty/vt/vt.c::
-//! con_font_op`, `drivers/tty/vt/vc_screen.c`.
+//! `drivers/tty/vt/keyboard.c` (`vt_do_*`), `drivers/tty/vt/vc_screen.c`.
 //!
-//! LINUX-GAP: NARF's console driver has no loadable font, so every font
-//! operation ends where dummycon's does (-ENOSYS). `/dev/vcs*` show the text the
-//! framebuffer console keeps for each VT, and are empty without one. Its cells
-//! are one byte and have no attributes: every attribute reads as 0x07, and a
-//! written one is ignored. They send no `SIGIO`.
+//! LINUX-GAP: `/dev/vcs*` show the text the framebuffer console keeps for each VT,
+//! and are empty without one. They send no `SIGIO`.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -57,7 +54,6 @@ pub(crate) const KDGKBMETA: u32 = 0x4B62;
 pub(crate) const KDSKBMETA: u32 = 0x4B63;
 pub(crate) const KDGKBLED: u32 = 0x4B64;
 pub(crate) const KDSKBLED: u32 = 0x4B65;
-pub(crate) const KDFONTOP: u32 = 0x4B72;
 pub(crate) const KDGKBDIACRUC: u32 = 0x4BFA;
 pub(crate) const KDSKBDIACRUC: u32 = 0x4BFB;
 
@@ -74,34 +70,16 @@ const KIOCSOUND: u32 = 0x4B2F;
 const KDMAPDISP: u32 = 0x4B3C;
 const KDUNMAPDISP: u32 = 0x4B3D;
 const KDMKTONE: u32 = 0x4B30;
-const TIOCLINUX: u32 = 0x541C;
+pub(crate) const TIOCLINUX: u32 = 0x541C;
 
 /// `KB_101`.
 const KB_101: u8 = 0x02;
 /// `CAP_SYS_TTY_CONFIG`, `CAP_SYS_ADMIN`.
 const CAP_SYS_TTY_CONFIG: u32 = 26;
 const CAP_SYS_ADMIN: u32 = 21;
-/// `KD_FONT_OP_*`.
-const KD_FONT_OP_SET: u32 = 0;
-const KD_FONT_OP_GET: u32 = 1;
-const KD_FONT_OP_SET_DEFAULT: u32 = 2;
-const KD_FONT_OP_COPY: u32 = 3;
-const KD_FONT_OP_SET_TALL: u32 = 4;
-const KD_FONT_OP_GET_TALL: u32 = 5;
-/// `vt.c`: `max_font_width` / `_height` / `_glyphs`.
-const MAX_FONT_WIDTH: u32 = 64;
-const MAX_FONT_HEIGHT: u32 = 128;
-const MAX_FONT_GLYPHS: u32 = 512;
-
-/// `conv_8bit_to_uni` / `conv_uni_to_8bit` over the default (identity)
-/// user map. LINUX-GAP: `PIO_UNISCRNMAP` is not modelled, so the user map
-/// never changes.
+/// `conv_uni_to_8bit`, as a character of `struct kbdiacr`: -1 if there is none.
 fn conv_uni_to_8bit(uni: u32) -> u8 {
-    if uni < 0x100 {
-        uni as u8
-    } else {
-        0xFF // (unsigned char)-1
-    }
+    narf_console::vt::unicode_to_byte(uni).unwrap_or(0xFF)
 }
 
 /// More of `vt_ioctl` and `vt_k_ioctl`, on `vt` through a file of `port`.
@@ -142,7 +120,7 @@ fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64,
             // SAFETY: `arg` is the caller's `struct vt_sizes *`.
             unsafe { copy_in(arg, &mut raw)? };
             let [rows, cols] = [0, 2].map(|at| u16::from_ne_bytes([raw[at], raw[at + 1]]));
-            crate::vt::resize(cols, rows).map(|()| 0)
+            crate::vt::resize_all(cols, rows).map(|()| 0)
         }
         VT_RESIZEX => {
             let mut raw = [0u8; 12];
@@ -150,12 +128,17 @@ fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64,
             unsafe { copy_in(arg, &mut raw)? };
             let field = |i: usize| u16::from_ne_bytes([raw[2 * i], raw[2 * i + 1]]);
             let (cols, rows) = consize([0, 1, 2, 3, 4, 5].map(field))?;
-            crate::vt::resize(cols, rows).map(|()| 0)
+            crate::vt::resize_all(cols, rows).map(|()| 0)
         }
-        // Fonts have at most 256 characters.
+        // The bit of a cell that a font of 512 characters takes from the attribute.
         VT_GETHIFONTMASK => {
+            let font = narf_console::vt::font_ops(vt).map(|ops| (ops.font)(vt, 128));
+            let mask = match font {
+                Some(Ok(font)) if font.count > 256 => 0x100u16,
+                _ => 0,
+            };
             // SAFETY: `arg` is the caller's `unsigned short *`.
-            unsafe { copy_out(arg, &0u16.to_ne_bytes())? };
+            unsafe { copy_out(arg, &mask.to_ne_bytes())? };
             Ok(0)
         }
         // `struct vt_consizecsrpos { __u16 con_rows, con_cols, csr_row, csr_col; }`.
@@ -179,7 +162,7 @@ fn vt_screen_ioctl(port: &TtyPort, vt: u32, cmd: u32, arg: usize) -> Result<u64,
         KDGETKEYCODE | KDSETKEYCODE | KDKBDREP => keyboard_device_ioctl(cmd, arg),
         // "This could be easily finished."
         KDMAPDISP | KDUNMAPDISP => Err(FsError::InvalidData),
-        _ => Err(FsError::Unsupported),
+        _ => crate::devfs_vt_font::ioctl(vt_perm(port), vt, cmd, arg),
     }
 }
 
@@ -311,11 +294,7 @@ fn keyboard_device_ioctl(cmd: u32, arg: usize) -> Result<u64, FsError> {
 
 /// `tioclinux`: what the byte at `arg` says.
 ///
-/// There is never a selection, so there is nothing to paste, and the console keeps
-/// no lines to scroll back to, as fbcon.
-///
-/// LINUX-GAP: TIOCL_SETSEL, TIOCL_SELLOADLUT, TIOCL_SETKMSGREDIRECT and
-/// TIOCL_BLANKSCREEN are -EINVAL, and the screen is never blank.
+/// The console keeps no lines to scroll back to, as fbcon.
 fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
     if !is_callers_ctty(port) && !crate::caller_capable(CAP_SYS_ADMIN) {
         return Err(FsError::OperationNotPermitted);
@@ -332,18 +311,47 @@ fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
         3 | 5 | 11 if !crate::caller_capable(CAP_SYS_ADMIN) => {
             return Err(FsError::OperationNotPermitted);
         }
-        3 => return Ok(0),
+        // The paste itself is [`paste_ioctl`].
+        3 => return Err(FsError::WouldBlock),
+        // TIOCL_SETSEL.
+        2 => return crate::vt_select::select_ioctl(port, arg.wrapping_add(1)).map(|()| 0),
+        5 => return crate::vt_select::load_letters(arg.wrapping_add(4)).map(|()| 0),
+        11 => {
+            let mut to = [0u8; 1];
+            read(1, &mut to)?;
+            // -1 only asks.
+            if to[0] != 0xff {
+                let vt = u32::from(to[0]);
+                narf_console::vt::set_kmsg_vt(vt);
+                if crate::vt::is_allocated(vt) {
+                    narf_console::prepare_vt(vt);
+                }
+            }
+            return Ok(0);
+        }
         // TIOCL_SETVESABLANK, TIOCL_SCROLLCONSOLE.
         10 => return read(1, &mut [0; 1]).map(|_| 0),
         13 => return read(4, &mut [0; 4]).map(|_| 0),
         // TIOCL_GETSHIFTSTATE.
         6 => crate::vt::shift_state(),
-        // TIOCL_GETMOUSEREPORTING, TIOCL_GETKMSGREDIRECT: neither is on.
-        7 | 17 => 0,
+        // TIOCL_GETMOUSEREPORTING, of the VT in the foreground.
+        7 => vt_modes(crate::vt::active_vt()).0,
+        // TIOCL_GETKMSGREDIRECT.
+        17 => narf_console::vt::kmsg_vt() as u8,
         // TIOCL_GETFGCONSOLE counts from 0.
         12 => return Ok(u64::from(crate::vt::active_vt() - 1)),
-        // TIOCL_UNBLANKSCREEN, TIOCL_BLANKEDSCREEN, TIOCL_GETBRACKETEDPASTE.
-        4 | 15 | 16 => return Ok(0),
+        // TIOCL_UNBLANKSCREEN, TIOCL_BLANKSCREEN, TIOCL_BLANKEDSCREEN.
+        4 => {
+            crate::vt_blank::unblank();
+            return Ok(0);
+        }
+        14 => {
+            crate::vt_blank::blank_until_asked();
+            return Ok(0);
+        }
+        15 => return Ok(u64::from(crate::vt_blank::blanked())),
+        // TIOCL_GETBRACKETEDPASTE, of the VT of the file.
+        16 => return Ok(port.vt().map_or(0, |vt| u64::from(vt_modes(vt).1))),
         _ => return Err(FsError::InvalidData),
     };
     // SAFETY: the answer goes where the subcode was.
@@ -351,7 +359,24 @@ fn tioclinux(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
     Ok(0)
 }
 
-/// The KD* ioctls `vt_k_ioctl` routes to `keyboard.c` and `con_font_op`, on
+/// `vc_report_mouse`, `vc_bracketed_paste` of VT `vt`.
+fn vt_modes(vt: u32) -> (u8, bool) {
+    narf_console::vt::select_ops().map_or((0, false), |ops| (ops.modes)(vt))
+}
+
+/// `TIOCL_PASTESEL`, which sleeps while there is no room for the text; `None` for any other
+/// `TIOCLINUX`, and where [`tioclinux`] has the error.
+pub(crate) fn paste_ioctl(port: &TtyPort, arg: usize) -> Option<crate::FsFuture<'static, u64>> {
+    let mut code = [0u8; 1];
+    // SAFETY: `arg` is the caller's `char *`.
+    unsafe { copy_in(arg, &mut code) }.ok()?;
+    if code[0] != 3 || !crate::caller_capable(CAP_SYS_ADMIN) {
+        return None;
+    }
+    Some(Box::pin(crate::vt_select::Paste::new(port.vt()?)))
+}
+
+/// The KD* ioctls `vt_k_ioctl` routes to `keyboard.c`, and what else there is, on
 /// `vt` through a file of `port`.
 pub(crate) fn vt_keyboard_ioctl(
     port: &TtyPort,
@@ -509,11 +534,12 @@ pub(crate) fn vt_keyboard_ioctl(
                 .chunks_exact(size)
                 .map(|c| {
                     if size == 3 {
-                        // `conv_8bit_to_uni` over the identity user map.
+                        let [diacr, base, result] =
+                            [c[0], c[1], c[2]].map(narf_console::vt::byte_to_unicode);
                         crate::vt::DiacrUc {
-                            diacr: u32::from(c[0]),
-                            base: u32::from(c[1]),
-                            result: u32::from(c[2]),
+                            diacr,
+                            base,
+                            result,
                         }
                     } else {
                         let w = |o: usize| u32::from_ne_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]);
@@ -528,71 +554,7 @@ pub(crate) fn vt_keyboard_ioctl(
             crate::vt::set_accents(table);
             Ok(0)
         }
-        KDFONTOP => font_op(port, vt, arg),
         _ => vt_screen_ioctl(port, vt, cmd, arg),
-    }
-}
-
-/// `KDFONTOP` -> `con_font_op` for a console driver that has no font
-/// operations (`vc_sw->con_font_get/set/default == NULL`). `struct
-/// console_font_op { u32 op, flags, width, height, charcount; u8 *data; }` —
-/// 32 bytes on LP64, `data` at offset 24.
-fn font_op(port: &TtyPort, vt: u32, arg: usize) -> Result<u64, FsError> {
-    let mut raw = [0u8; 32];
-    // SAFETY: `arg` is the caller's `struct console_font_op *`.
-    unsafe { copy_in(arg, &mut raw)? };
-    let w = |o: usize| u32::from_ne_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
-    let (op, width, height, charcount) = (w(0), w(8), w(12), w(16));
-    let data = u64::from_ne_bytes(raw[24..32].try_into().unwrap_or([0; 8]));
-    // `if (!perm && op.op != KD_FONT_OP_GET) return -EPERM;`
-    if op != KD_FONT_OP_GET && !vt_perm(port) {
-        return Err(FsError::OperationNotPermitted);
-    }
-    // `if (vc->vc_mode != KD_TEXT) return -EINVAL;` comes before the missing
-    // driver operation.
-    let no_font_ops = || {
-        Err(if crate::vt::kd_mode(vt) == crate::vt::KD_TEXT {
-            FsError::NotImplemented
-        } else {
-            FsError::InvalidData
-        })
-    };
-    match op {
-        KD_FONT_OP_SET | KD_FONT_OP_SET_TALL => {
-            // `con_font_set`'s argument checks come first.
-            let vpitch = if op == KD_FONT_OP_SET_TALL {
-                height
-            } else {
-                32
-            };
-            if data == 0
-                || charcount > MAX_FONT_GLYPHS
-                || width == 0
-                || width > MAX_FONT_WIDTH
-                || height == 0
-                || height > MAX_FONT_HEIGHT
-                || vpitch < height
-            {
-                return Err(FsError::InvalidData);
-            }
-            no_font_ops()
-        }
-        KD_FONT_OP_GET | KD_FONT_OP_GET_TALL => {
-            // `if (vpitch > max_font_height) return -EINVAL;`
-            let vpitch = if op == KD_FONT_OP_GET_TALL {
-                height
-            } else {
-                32
-            };
-            if vpitch > MAX_FONT_HEIGHT {
-                return Err(FsError::InvalidData);
-            }
-            no_font_ops()
-        }
-        KD_FONT_OP_SET_DEFAULT => no_font_ops(),
-        // "was buggy and never really used"
-        KD_FONT_OP_COPY => Err(FsError::InvalidData),
-        _ => Err(FsError::NotImplemented),
     }
 }
 
@@ -687,7 +649,8 @@ impl DevVcs {
     /// `vcs_size`: how long the file is now. Empty without a framebuffer
     /// console.
     fn size(&self) -> usize {
-        let cells = narf_console::vt_text_size().map(|(cols, rows)| cols as usize * rows as usize);
+        let size = self.vt().ok().and_then(narf_console::vt_text_size);
+        let cells = size.map(|(cols, rows)| cols as usize * rows as usize);
         match (cells, self.kind) {
             (None, _) => 0,
             (Some(cells), VcsKind::Text) => cells,
@@ -701,17 +664,16 @@ impl DevVcs {
         let Some(text) = narf_console::vt_text(vt) else {
             return Vec::new();
         };
-        let chars = text.chars.iter().map(|&c| if c == 0 { b' ' } else { c });
         match self.kind {
-            VcsKind::Text => chars.collect(),
-            VcsKind::Unicode => chars.flat_map(|c| u32::from(c).to_ne_bytes()).collect(),
+            VcsKind::Text => text.cells.iter().map(|&cell| cell as u8).collect(),
+            VcsKind::Unicode => text.chars.iter().flat_map(|c| c.to_ne_bytes()).collect(),
             VcsKind::Attr => {
                 let clamp = |n: u32| n.min(0xFF) as u8;
                 let (col, row) = text.cursor;
                 [text.rows, text.cols, col, row]
                     .map(clamp)
                     .into_iter()
-                    .chain(chars.flat_map(|c| [c, 0x07]))
+                    .chain(text.cells.iter().flat_map(|cell| cell.to_ne_bytes()))
                     .collect()
             }
         }
@@ -721,8 +683,12 @@ impl DevVcs {
     /// `size` bytes, to VT `vt`.
     fn store(&self, vt: u32, size: usize, offset: usize, buf: &[u8]) -> usize {
         let buf = &buf[..buf.len().min(size - offset)];
+        if buf.is_empty() {
+            return 0;
+        }
         if self.kind == VcsKind::Text {
-            narf_console::write_vt_text(vt, offset, buf);
+            let glyphs: Vec<u16> = buf.iter().map(|&b| u16::from(b)).collect();
+            narf_console::write_vt_text(vt, offset, &glyphs, 0x00ff);
             return buf.len();
         }
         let at = |pos: usize| pos.checked_sub(offset).and_then(|i| buf.get(i)).copied();
@@ -735,14 +701,33 @@ impl DevVcs {
                 narf_console::set_vt_cursor(vt, col, row);
             }
         }
-        // The characters are at the even offsets.
-        let first = offset.max(VCSA_HEADER).next_multiple_of(2);
-        let cells: Vec<u8> = (first..offset + buf.len())
-            .step_by(2)
-            .filter_map(at)
-            .collect();
+        // A cell of which only one byte is written keeps the other.
+        let write = |pos: usize, cells: &[u16], mask: u16| {
+            narf_console::write_vt_text(vt, (pos - VCSA_HEADER) / 2, cells, mask);
+        };
+        let (mut first, end) = (offset.max(VCSA_HEADER), offset + buf.len());
+        if first % 2 != 0 {
+            if let Some(byte) = at(first) {
+                write(
+                    first,
+                    &[u16::from_ne_bytes([0, byte])],
+                    u16::from_ne_bytes([0, 0xff]),
+                );
+            }
+            first += 1;
+        }
+        let whole = buf.get(first.saturating_sub(offset)..).unwrap_or(&[]);
+        let pairs = whole.chunks_exact(2);
+        let cells: Vec<u16> = pairs.map(|b| u16::from_ne_bytes([b[0], b[1]])).collect();
         if !cells.is_empty() {
-            narf_console::write_vt_text(vt, (first - VCSA_HEADER) / 2, &cells);
+            write(first, &cells, 0xffff);
+        }
+        if let Some(byte) = at(end - 1).filter(|_| whole.len() % 2 != 0) {
+            write(
+                end - 1,
+                &[u16::from_ne_bytes([byte, 0])],
+                u16::from_ne_bytes([0xff, 0]),
+            );
         }
         buf.len()
     }

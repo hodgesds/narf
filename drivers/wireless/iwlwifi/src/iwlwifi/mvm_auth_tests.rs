@@ -11,8 +11,8 @@ use super::super::{
 use super::*;
 use alloc::{vec, vec::Vec};
 use core::{
-    cell::Cell,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -282,13 +282,16 @@ fn authority() -> Result<(), &'static str> {
             let mut f = fixture()?;
             let owner = f.owner.as_mut().unwrap();
             let cap = retained_source(owner);
-            let permitted = Cell::new(true);
+            let permitted = AtomicBool::new(true);
             {
-                let mut operation = pin!(owner.authenticate_open_using(|| if permitted.get() {
-                    Ok(policy())
-                } else {
-                    Err("test live policy revoked")
-                }));
+                let mut operation =
+                    pin!(
+                        owner.authenticate_open_using(|| if permitted.load(Ordering::Relaxed) {
+                            Ok(policy())
+                        } else {
+                            Err("test live policy revoked")
+                        })
+                    );
                 if !poll(operation.as_mut()).is_pending() {
                     return Err("auth authority missed enable wait");
                 }
@@ -315,7 +318,7 @@ fn authority() -> Result<(), &'static str> {
                 if revoke {
                     cap.revoke();
                 } else {
-                    permitted.set(false);
+                    permitted.store(false, Ordering::Relaxed);
                 }
                 if !matches!(poll(operation.as_mut()), Poll::Ready(Err(_))) {
                     return Err("lost current authority left auth wait/publication open");

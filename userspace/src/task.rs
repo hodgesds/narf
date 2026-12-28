@@ -53,7 +53,7 @@ pub struct Task {
     pub tid: u64,
     /// The same task-owned authority installed in its scheduler slot.
     #[cfg(feature = "native-ring")]
-    pub(crate) authority: Arc<narf_scheduler::CallerAuthority>,
+    pub(crate) authority: narf_lib::tcb_arena::TcbArc<narf_scheduler::CallerAuthority>,
     #[cfg(feature = "native-ring")]
     pub(crate) authority_control: narf_scheduler::AuthorityControl,
     /// Only this task's serialized Bootstrap/exec continuation replaces it.
@@ -134,7 +134,7 @@ pub struct Task {
     pub exit_code: AtomicI32,
     /// This thread's utime/stime (`task_struct::{utime, stime}`), maintained
     /// by the scheduler's exact CPU-time accounting; lock-free to read.
-    pub(crate) cputime: Arc<narf_scheduler::TaskCputime>,
+    pub(crate) cputime: narf_lib::tcb_arena::TcbArc<narf_scheduler::TaskCputime>,
     /// Last committed resctrl assignment, inherited by new children.
     #[cfg(target_arch = "x86_64")]
     pub(crate) resctrl_inherit: AtomicU64,
@@ -187,6 +187,11 @@ pub struct Task {
     /// `task->perf_event_ctxp` is `TASK_TOMBSTONE`: the task is past
     /// `perf_event_exit_task` and no perf event can be opened on it.
     pub(crate) perf_exited: AtomicBool,
+    /// `task_struct::unwind_info`: the user's frames that samples of the task
+    /// in the kernel leave for its return to user mode.
+    pub(crate) unwind: crate::perf_event::Unwind,
+    /// The page fault that the task resolves now, for perf.
+    pub(crate) served_fault: crate::perf_event::ServedFault,
 
     /// An exec or exit of the whole group, shared by its threads.
     pub(crate) group_exec: Arc<crate::group_exec::GroupExec>,
@@ -271,7 +276,9 @@ impl Task {
         // group of the task its pid already names; anything else (fork, the
         // first image) starts a group.
         let cputime = narf_scheduler::user_task_cputime(narf_scheduler::TaskId(tid))
-            .unwrap_or_else(|| Arc::new(narf_scheduler::TaskCputime::new()));
+            .unwrap_or_else(
+                || narf_lib::tcb_arena::TcbArc::new(narf_scheduler::TaskCputime::new()),
+            );
         let (process_cputime, io_group, group_exec) = crate::handlers::pid_to_task_raw(pid)
             .filter(|&leader| leader != tid)
             .and_then(task_get)
@@ -334,6 +341,8 @@ impl Task {
             rlimits_rebound: AtomicBool::new(false),
             group_exiting: core::sync::atomic::AtomicBool::new(false),
             perf_exited: AtomicBool::new(false),
+            unwind: crate::perf_event::Unwind::new(),
+            served_fault: crate::perf_event::ServedFault::new(),
             group_exec,
             seccomp_work: AtomicU8::new(crate::seccomp::SECCOMP_WORK_UNKNOWN),
             spec_flags: AtomicU8::new(0),
@@ -751,6 +760,20 @@ pub(crate) fn refresh_cgroup_id(tid: u64) -> bool {
     }
 }
 
+/// Pass `f` the task that this CPU executes. `None` for a kernel task, and
+/// between two tasks. Takes no lock and may run in an NMI.
+pub(crate) fn with_running_task<R>(f: impl FnOnce(&Task) -> R) -> Option<R> {
+    let ptr = narf_scheduler::stackful::current_user_context().cast::<Task>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `publish_current_task` installs `Arc::as_ptr(task)`, and the
+    // future of the task that this CPU executes retains that Arc. The caller
+    // runs on the task's stack or has interrupted it, so it stays that long.
+    let task = unsafe { &*ptr };
+    (task.tid == narf_scheduler::current_task_id().raw()).then(|| f(task))
+}
+
 /// The cgroup id of `tid` ([`Task::cgroup_id`]) while it is what this CPU
 /// executes. `None` for a kernel task, and between two tasks. Takes no lock and
 /// may run in an NMI.
@@ -1036,10 +1059,9 @@ pub(crate) fn thread_group_cpu_ns_try(tid: u64) -> Option<u64> {
         .map(narf_scheduler::TaskTimes::total_ns)
 }
 
-/// Non-blocking form for timer-trap callers (the unix-latency-trace
-/// diagnostics). `None` means registry lock contention; an absent task is a
-/// successful zero snapshot.
-#[cfg(feature = "unix-latency-trace")]
+/// Non-blocking form for an interrupt or NMI (perf's clocks, and the
+/// unix-latency-trace diagnostics). `None` means registry lock contention; an
+/// absent task is a successful zero snapshot.
 pub(crate) fn cpu_times_try(tid: u64) -> Option<narf_scheduler::TaskTimes> {
     let tasks = task_registry_shard(tid).tasks.try_lock()?;
     Some(
@@ -1383,7 +1405,7 @@ pub fn dbg_park_census(tag: &str) {
                             };
                             // The published level only: a provider's poll
                             // may consume what it reports, or sleep.
-                            let ready = e.ops.readiness().map_or(0, |cell| cell.mask());
+                            let ready = e.ops.readiness_mask().unwrap_or(0);
                             (k, ready)
                         })
                     })
@@ -1821,7 +1843,7 @@ pub fn dbg_stranded_poll_waiters() -> alloc::vec::Vec<StrandedPollWaiter> {
             // No file reference is taken, so none is dropped here.
             let always = crate::poll::POLL_ERR | crate::poll::POLL_HUP | crate::poll::POLL_NVAL;
             let ready = crate::fd::try_with_table(t.tid, |tbl| match tbl.get(fd as u32) {
-                Some(entry) => entry.ops.readiness().map_or(0, |cell| cell.mask()),
+                Some(entry) => entry.ops.readiness_mask().unwrap_or(0),
                 None => crate::poll::POLL_NVAL,
             })
             .unwrap_or(0);

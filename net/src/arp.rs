@@ -27,6 +27,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -135,7 +136,7 @@ impl ArpCache {
 // ── Global per-interface table ──────────────────────────────────────
 
 struct IfaceArp {
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     cache: ArpCache,
 }
 
@@ -148,7 +149,7 @@ impl fmt::Debug for IfaceArp {
     }
 }
 
-static ARP_CACHES: IrqSafeSpinLock<Vec<IfaceArp>> = IrqSafeSpinLock::new(Vec::new());
+static ARP_CACHES: IrqSafeSpinLock<TcbVec<IfaceArp>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Look up an IP → MAC mapping in the named interface's ARP cache.
 pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
@@ -170,7 +171,7 @@ pub fn insert(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     let mut cache = ArpCache::new();
     cache.insert(ip, mac);
     g.push(IfaceArp {
-        name: String::from(iface_name),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(iface_name),
         cache,
     });
 }
@@ -182,7 +183,7 @@ pub fn snapshot() -> Vec<(String, ArpEntry)> {
     let mut out = Vec::new();
     for iface in g.iter() {
         for entry in iface.cache.entries.iter().flatten() {
-            out.push((iface.name.clone(), *entry));
+            out.push((String::from(iface.name.as_str()), *entry));
         }
     }
     out

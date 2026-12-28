@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Strix Point (GC 11.5.0) cold boot: the sixteen-stage graphics bring-up in
 //! Linux order, mirroring [`crate::amdgpu_phoenix_boot`] but with the
@@ -67,6 +68,7 @@
 
 use crate::amdgpu::AmdGpu;
 use crate::amdgpu_cp_navi22::{self as cp22, Doorbells};
+use crate::amdgpu_dma::alloc_coherent;
 use crate::amdgpu_gc11_gating as gc11;
 use crate::amdgpu_gfx::{
     self as gfx, ComputeContext, Gfx11Sequence, GfxContext, GfxStep, SubmitError,
@@ -85,7 +87,7 @@ use crate::{amdgpu_discovery as ip, amdgpu_psp_ring::bank};
 use alloc::boxed::Box;
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
+use narf_driver_runtime::{DmaBuffer, DomainId};
 
 /// SDMA engine 0's doorbell assignment index
 /// (`AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0`, via `soc21_init_doorbell_index`,
@@ -183,7 +185,7 @@ impl SdmaRing {
             SDMA0_DOORBELL_INDEX,
             crate::amdgpu_ring::DoorbellKind::Sdma,
         )?;
-        let wb = alloc_coherent(4096, DomainId::DRIVER_0)
+        let wb = alloc_coherent(4096, DomainId::DRIVER_2)
             .map_err(|_| crate::amdgpu_ring::RingError::NoMemory)?;
         // SAFETY: identity-mapped, exclusive owner, bounded by the page.
         unsafe {
@@ -652,7 +654,7 @@ impl StrixColdBoot {
             let compute = ComputeContext::new(0, 0, 0, 0).map_err(Error::Compute)?;
             let mes_sched = MesQueue::new(MES_FRAMES, MES_SCHED_DOORBELL_DW).map_err(Error::Mes)?;
             let mes_kiq = MesQueue::new(MES_FRAMES, MES_KIQ_DOORBELL_DW).map_err(Error::Mes)?;
-            let ib_buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| Error::Allocation)?;
+            let ib_buf = alloc_coherent(4096, DomainId::DRIVER_2).map_err(|_| Error::Allocation)?;
             // The four byte bases this coordinator writes through directly.
             // GC idx 0's highest dword touched is CP_HQD_PQ_DOORBELL_CONTROL
             // (0x1fb8, queue-init); GC idx 1's is the topology's

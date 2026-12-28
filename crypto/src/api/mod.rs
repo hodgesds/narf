@@ -91,6 +91,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::{IrqSafeSpinLock, Once};
+use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 use zeroize::Zeroizing;
 
 /// Priority of the portable software set (Linux `*-generic`: 100).
@@ -514,7 +515,7 @@ struct Entry {
     instance: bool,
 }
 
-static ALGS: IrqSafeSpinLock<Vec<Arc<Entry>>> = IrqSafeSpinLock::new(Vec::new());
+static ALGS: IrqSafeSpinLock<TcbVec<TcbArc<Entry>>> = IrqSafeSpinLock::new(TcbVec::new());
 static GENERIC: Once = Once::new();
 static CPU: Once = Once::new();
 static RNG: Once = Once::new();
@@ -554,7 +555,8 @@ fn ensure_generic() {
 /// (Linux's `crypto_spawn`s): `(instance driver, inners)`. Instances a
 /// template module tracks itself ([`asym_tmpl`]) or never retires
 /// ([`templates_net`]) are not here.
-static SPAWNS: IrqSafeSpinLock<Vec<(String, Vec<Arc<Entry>>)>> = IrqSafeSpinLock::new(Vec::new());
+static SPAWNS: IrqSafeSpinLock<TcbVec<(TcbString, TcbVec<TcbArc<Entry>>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// The tested generic implementation of `name`, if any.
 ///
@@ -568,7 +570,7 @@ static SPAWNS: IrqSafeSpinLock<Vec<(String, Vec<Arc<Entry>>)>> = IrqSafeSpinLock
 /// block-cipher mode templates are handled the same way
 /// ([`templates_sym::reference`]): `lrw(aes)` over a CPU `ecb(aes)` is
 /// compared with `lrw` over `ecb-aes-generic`.
-fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
+fn generic_of(name: &str, kind: Kind) -> Option<TcbArc<Entry>> {
     let found = ALGS
         .lock()
         .iter()
@@ -589,7 +591,7 @@ fn generic_of(name: &str, kind: Kind) -> Option<Arc<Entry>> {
 }
 
 /// `hmac(<hash>)` over the generic `<hash>`, unregistered.
-fn hmac_reference(name: &str) -> Option<Arc<Entry>> {
+fn hmac_reference(name: &str) -> Option<TcbArc<Entry>> {
     let inner = name.strip_prefix("hmac(")?.strip_suffix(')')?;
     let base = generic_of(inner, Kind::Hash)?;
     // `lookup` refuses the template over a keyed hash too.
@@ -599,7 +601,7 @@ fn hmac_reference(name: &str) -> Option<Arc<Entry>> {
     let Imp::Hash(h) = &base.imp else {
         return None;
     };
-    Some(Arc::new(Entry {
+    Some(TcbArc::new(Entry {
         info: AlgInfo {
             name: String::from(name),
             driver: format!("hmac({})", base.info.driver),
@@ -656,7 +658,7 @@ fn register_as(info: AlgInfo, imp: Imp, instance: bool) -> Result<(), CryptoErro
     } else {
         TestState::Failed
     };
-    let entry = Arc::new(Entry {
+    let entry = TcbArc::new(Entry {
         info,
         imp,
         state,
@@ -686,7 +688,11 @@ fn register_spawned(info: AlgInfo, imp: Imp) -> Result<(), CryptoError> {
 /// Register a template instance built on `inners` (registered entries):
 /// [`register`], then record the spawns so the instance is retired with
 /// any of them.
-fn register_instance(info: AlgInfo, imp: Imp, inners: Vec<Arc<Entry>>) -> Result<(), CryptoError> {
+fn register_instance(
+    info: AlgInfo,
+    imp: Imp,
+    inners: Vec<TcbArc<Entry>>,
+) -> Result<(), CryptoError> {
     let driver = info.driver.clone();
     let r = register_as(info, imp, true);
     if !matches!(r, Ok(()) | Err(CryptoError::SelfTest)) {
@@ -696,15 +702,21 @@ fn register_instance(info: AlgInfo, imp: Imp, inners: Vec<Arc<Entry>>) -> Result
         let algs = ALGS.lock();
         let mut spawns = SPAWNS.lock();
         // Records of instances removed some other way (`api::user`).
-        spawns.retain(|(d, _)| *d != driver && algs.iter().any(|e| e.info.driver == *d));
-        spawns.push((driver, inners.clone()));
+        spawns.retain(|(d, _)| {
+            d.as_str() != driver.as_str()
+                && algs.iter().any(|e| e.info.driver.as_str() == d.as_str())
+        });
+        spawns.push((
+            TcbString::copy_from_str(&driver),
+            inners.iter().cloned().collect(),
+        ));
     }
     // An inner that left while the instance was being built.
-    let gone: Vec<Arc<Entry>> = {
+    let gone: Vec<TcbArc<Entry>> = {
         let algs = ALGS.lock();
         inners
             .into_iter()
-            .filter(|i| !algs.iter().any(|e| Arc::ptr_eq(e, i)))
+            .filter(|i| !algs.iter().any(|e| TcbArc::ptr_eq(e, i)))
             .collect()
     };
     if !gone.is_empty() {
@@ -715,15 +727,15 @@ fn register_instance(info: AlgInfo, imp: Imp, inners: Vec<Arc<Entry>>) -> Result
 
 /// Retire the instances built on implementations `fresh` displaces: the
 /// same name and kind, another driver, a priority not above its own.
-fn retire_displaced(fresh: &Arc<Entry>) {
+fn retire_displaced(fresh: &TcbArc<Entry>) {
     if SPAWNS.lock().is_empty() {
         return;
     }
-    let victims: Vec<Arc<Entry>> = ALGS
+    let victims: Vec<TcbArc<Entry>> = ALGS
         .lock()
         .iter()
         .filter(|q| {
-            !Arc::ptr_eq(q, fresh)
+            !TcbArc::ptr_eq(q, fresh)
                 && q.info.kind == fresh.info.kind
                 && q.info.name == fresh.info.name
                 && q.info.driver != fresh.info.driver
@@ -739,15 +751,15 @@ fn retire_displaced(fresh: &Arc<Entry>) {
 /// Unregister every tracked instance built on one of `victims`, then
 /// those built on the instances removed, and so on
 /// (`crypto_remove_spawns`). Handles already allocated keep working.
-fn remove_spawns(mut victims: Vec<Arc<Entry>>) {
+fn remove_spawns(mut victims: Vec<TcbArc<Entry>>) {
     while !victims.is_empty() {
-        let doomed: Vec<String> = {
+        let doomed: TcbVec<TcbString> = {
             let mut spawns = SPAWNS.lock();
-            let mut doomed = Vec::new();
+            let mut doomed = TcbVec::new();
             spawns.retain(|(driver, inners)| {
                 let hit = inners
                     .iter()
-                    .any(|i| victims.iter().any(|v| Arc::ptr_eq(i, v)));
+                    .any(|i| victims.iter().any(|v| TcbArc::ptr_eq(i, v)));
                 if hit {
                     doomed.push(driver.clone());
                 }
@@ -758,14 +770,14 @@ fn remove_spawns(mut victims: Vec<Arc<Entry>>) {
         if doomed.is_empty() {
             return;
         }
-        let removed: Vec<Arc<Entry>> = {
+        let removed: Vec<TcbArc<Entry>> = {
             let mut algs = ALGS.lock();
             let removed = algs
                 .iter()
-                .filter(|e| doomed.contains(&e.info.driver))
+                .filter(|e| doomed.iter().any(|d| d.as_str() == e.info.driver.as_str()))
                 .cloned()
                 .collect();
-            algs.retain(|e| !doomed.contains(&e.info.driver));
+            algs.retain(|e| !doomed.iter().any(|d| d.as_str() == e.info.driver.as_str()));
             removed
         };
         victims = removed;
@@ -777,7 +789,7 @@ fn remove_spawns(mut victims: Vec<Arc<Entry>>) {
 /// Handles already allocated from it keep working with it; new lookups
 /// no longer see it.
 pub fn unregister(driver: &str) -> bool {
-    let removed: Vec<Arc<Entry>> = {
+    let removed: Vec<TcbArc<Entry>> = {
         let mut algs = ALGS.lock();
         let removed = algs
             .iter()
@@ -788,12 +800,12 @@ pub fn unregister(driver: &str) -> bool {
         removed
     };
     let found = !removed.is_empty();
-    SPAWNS.lock().retain(|(d, _)| d != driver);
+    SPAWNS.lock().retain(|(d, _)| d.as_str() != driver);
     remove_spawns(removed);
     found
 }
 
-fn best(name: &str, kind: Kind) -> Option<Arc<Entry>> {
+fn best(name: &str, kind: Kind) -> Option<TcbArc<Entry>> {
     ALGS.lock()
         .iter()
         .filter(|e| e.info.name == name && e.info.kind == kind && e.state == TestState::Passed)
@@ -801,7 +813,7 @@ fn best(name: &str, kind: Kind) -> Option<Arc<Entry>> {
         .cloned()
 }
 
-fn registered_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
+fn registered_driver(driver: &str, kind: Kind) -> Option<TcbArc<Entry>> {
     ALGS.lock()
         .iter()
         .find(|e| e.info.driver == driver && e.info.kind == kind && e.state == TestState::Passed)
@@ -811,7 +823,7 @@ fn registered_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
 /// The algorithm with this driver name. A template instance
 /// (`hmac(md5-generic)`, `cbc(des-generic)`) that isn't registered is built
 /// on this lookup.
-fn by_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
+fn by_driver(driver: &str, kind: Kind) -> Option<TcbArc<Entry>> {
     by_driver_but_hmac(driver, kind).or_else(|| {
         if kind != Kind::Hash {
             return None;
@@ -823,7 +835,7 @@ fn by_driver(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
 
 /// [`by_driver`] without building an `hmac()`. The hash inside one is looked
 /// up here, so a name that nests them (`hmac(hmac(...))`) does not recurse.
-fn by_driver_but_hmac(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
+fn by_driver_but_hmac(driver: &str, kind: Kind) -> Option<TcbArc<Entry>> {
     ensure_generic();
     let find = || registered_driver(driver, kind);
     find()
@@ -846,7 +858,7 @@ fn by_driver_but_hmac(driver: &str, kind: Kind) -> Option<Arc<Entry>> {
 /// templates ([`asym_tmpl`]) over the current best inner, the network
 /// templates ([`templates_net`]) and the block-cipher mode templates
 /// ([`templates_sym`]).
-fn lookup(name: &str, kind: Kind) -> Result<Arc<Entry>, CryptoError> {
+fn lookup(name: &str, kind: Kind) -> Result<TcbArc<Entry>, CryptoError> {
     ensure_generic();
     asym_tmpl::instantiate(name, kind);
     if let Some(e) = best(name, kind) {
@@ -940,7 +952,7 @@ pub(crate) fn keyless(info: &AlgInfo) -> bool {
 
 /// A hash / MAC handle (`struct crypto_ahash`).
 pub struct HashTfm {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     key: Option<Zeroizing<Vec<u8>>>,
 }
 
@@ -1006,7 +1018,7 @@ impl HashTfm {
 
 /// A symmetric cipher handle (`struct crypto_skcipher`).
 pub struct SkcipherTfm {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     key: Option<Zeroizing<Vec<u8>>>,
 }
 
@@ -1117,7 +1129,7 @@ impl SkcipherTfm {
 /// function, for callers that build their own mode (CMAC over TDEA,
 /// key wrapping, a tweak). Synchronous.
 pub struct CipherTfm {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     key: Option<Box<dyn CipherKey>>,
 }
 
@@ -1189,7 +1201,7 @@ impl CipherTfm {
 
 /// An AEAD handle (`struct crypto_aead`).
 pub struct AeadTfm {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     key: Option<Zeroizing<Vec<u8>>>,
     tag_len: usize,
 }
@@ -1280,14 +1292,14 @@ impl AeadTfm {
     }
 }
 
-fn hash_tfm(e: Arc<Entry>) -> HashTfm {
+fn hash_tfm(e: TcbArc<Entry>) -> HashTfm {
     HashTfm {
         entry: e,
         key: None,
     }
 }
 
-fn aead_tfm(e: Arc<Entry>) -> AeadTfm {
+fn aead_tfm(e: TcbArc<Entry>) -> AeadTfm {
     let tag_len = e.info.out_size;
     AeadTfm {
         entry: e,
@@ -1379,7 +1391,7 @@ fn fresh(len: usize) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
 
 /// A signature handle (`struct crypto_sig`).
 pub struct SigTfm {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     pk: Option<Vec<u8>>,
     sk: Option<Zeroizing<Vec<u8>>>,
 }
@@ -1480,7 +1492,7 @@ impl SigTfm {
 
 /// A key-agreement handle (`struct crypto_kpp`).
 pub struct KppTfm {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     secret: Option<Zeroizing<Vec<u8>>>,
 }
 
@@ -1529,7 +1541,7 @@ impl KppTfm {
 
 /// A raw public-key encryption handle (`struct crypto_akcipher`).
 pub struct AkcipherTfm {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     pk: Option<Vec<u8>>,
     sk: Option<Zeroizing<Vec<u8>>>,
 }
@@ -1585,7 +1597,7 @@ impl AkcipherTfm {
 
 /// A DRBG handle (`struct crypto_rng`).
 pub struct RngTfm {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     state: Option<Box<dyn RngState>>,
 }
 
@@ -1653,7 +1665,7 @@ impl RngTfm {
 
 /// A KEM handle.
 pub struct KemTfm {
-    entry: Arc<Entry>,
+    entry: TcbArc<Entry>,
     dk: Option<Zeroizing<Vec<u8>>>,
 }
 
@@ -1871,12 +1883,12 @@ pub struct AlgRecord {
 /// registration order.
 pub fn list() -> Vec<AlgRecord> {
     ensure_generic();
-    let all: Vec<Arc<Entry>> = ALGS.lock().clone();
+    let all: Vec<TcbArc<Entry>> = ALGS.lock().iter().cloned().collect();
     all.iter()
         .map(|e| AlgRecord {
             info: e.info.clone(),
             state: e.state,
-            selected: best(&e.info.name, e.info.kind).is_some_and(|b| Arc::ptr_eq(&b, e)),
+            selected: best(&e.info.name, e.info.kind).is_some_and(|b| TcbArc::ptr_eq(&b, e)),
         })
         .collect()
 }

@@ -24,13 +24,17 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::iface::walk::{changed, Counted};
 use crate::ipv4::Ipv4Addr;
+use crate::obj_memory::ObjMemory;
 
 // ── IfaceAddr ──────────────────────────────────────────────────────────
 
@@ -77,20 +81,44 @@ pub fn prefix_to_mask(prefix_len: u8) -> u32 {
 
 struct Binding {
     address: IfaceAddr,
+    /// `ifa_address`: the other end of a point-to-point link, by which the
+    /// prefix goes; the address itself where there is none.
+    peer: Ipv4Addr,
     prefix_route: bool,
+    /// `inet_alloc_ifa` allocates with GFP_KERNEL_ACCOUNT. Empty for an address
+    /// that no program asked for.
+    _memory: ObjMemory,
+}
+
+impl Binding {
+    /// What an address and the route to its prefix take.
+    const MEMORY: usize = size_of::<Self>() + crate::route::FibAlias::MEMORY;
+
+    /// What the connected route of this address leads to.
+    fn prefix(&self) -> IfaceAddr {
+        IfaceAddr {
+            addr: self.peer,
+            ..self.address
+        }
+    }
 }
 
 fn prefix_source(addrs: &[Binding], prefix: IfaceAddr) -> Option<Ipv4Addr> {
     addrs
         .iter()
-        .find(|b| b.address.prefix_len == prefix.prefix_len && prefix.covers(b.address.addr))
+        .find(|b| b.address.prefix_len == prefix.prefix_len && prefix.covers(b.peer))
         .filter(|b| b.prefix_route)
         .map(|b| b.address.addr)
 }
 
 /// The addresses of each interface that has one, by its name.
-static IFACE_ADDRS: IrqSafeSpinLock<BTreeMap<String, Vec<Binding>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static IFACE_ADDRS: IrqSafeSpinLock<TcbMap<String, TcbVec<Binding>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
+
+/// Memory for one address more, asked for by the current task (`ENOBUFS`).
+pub(crate) fn addr_memory() -> Result<ObjMemory, i32> {
+    ObjMemory::take(Binding::MEMORY, narf_lib::errno::ENOBUFS as i32)
+}
 
 // ── Public API ─────────────────────────────────────────────────────────
 
@@ -108,44 +136,100 @@ pub fn iface_add_addr(iface_name: &str, addr: Ipv4Addr, prefix_len: u8) {
 /// with IFA_F_NOPREFIXROUTE, whose owner (NetworkManager) installs its own
 /// at the device's metric.
 pub fn iface_add_addr_with(iface_name: &str, addr: Ipv4Addr, prefix_len: u8, prefix_route: bool) {
-    let ns = crate::iface::lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
+    let memory = ObjMemory::default();
+    iface_add_peer(iface_name, addr, addr, prefix_len, prefix_route, memory);
+}
+
+/// [`iface_add_addr_with`] for an address whose link leads to `peer`: the
+/// connected route is the one to `peer/prefix_len`. An address that is there
+/// already keeps its peer.
+pub(crate) fn iface_add_peer(
+    iface_name: &str,
+    addr: Ipv4Addr,
+    peer: Ipv4Addr,
+    prefix_len: u8,
+    prefix_route: bool,
+    memory: ObjMemory,
+) {
+    let dev = crate::iface::lookup(iface_name);
+    let ns = dev.as_ref().map_or(0, |dev| dev.net_ns_id);
     let address = IfaceAddr { addr, prefix_len };
     let mut g = IFACE_ADDRS.lock();
+    changed(ns, Counted::Ipv4);
     let addrs = g.entry(String::from(iface_name)).or_default();
-    let old = prefix_source(addrs, address);
-    if let Some(b) = addrs.iter_mut().find(|b| b.address == address) {
-        b.prefix_route = prefix_route;
-    } else {
-        addrs.push(Binding {
-            address,
-            prefix_route,
-        });
+    let at = addrs.iter().position(|b| b.address == address);
+    let own = Binding {
+        address,
+        peer: at.map_or(peer, |at| addrs[at].peer),
+        prefix_route,
+        _memory: memory,
+    };
+    let prefix = own.prefix();
+    let old = prefix_source(addrs, prefix);
+    match at {
+        Some(at) => addrs[at] = own,
+        None => addrs.push(own),
     }
-    let new = prefix_source(addrs, address);
-    crate::route::update_connected_route(ns, iface_name, address, old, new);
+    let new = prefix_source(addrs, prefix);
+    crate::route::update_connected_route(ns, iface_name, prefix, old, new);
+    drop(g);
+    if let Some(dev) = dev {
+        if dev.no_carrier() {
+            crate::route::carrier_changed(ns, iface_name, false);
+        }
+        crate::route::recheck_device(&dev);
+    }
+}
+
+/// `fib_netdev_event`, NETDEV_UP: the routes to the prefixes of the addresses
+/// of `iface_name` are there again (`fib_add_ifaddr` for each address), and next
+/// hops out of it are used again.
+pub(crate) fn device_up(net_ns_id: u64, iface_name: &str) {
+    let g = IFACE_ADDRS.lock();
+    let mut seen = BTreeSet::new();
+    for b in g.get(iface_name).into_iter().flatten() {
+        // Only the first address of a prefix has a route ([`prefix_source`]).
+        let prefix = b.prefix();
+        let first = seen.insert((prefix.network().0, prefix.prefix_len));
+        if first && b.prefix_route {
+            let source = Some(b.address.addr);
+            crate::route::update_connected_route(net_ns_id, iface_name, prefix, source, source);
+        }
+    }
+    crate::route::device_up(net_ns_id, iface_name);
 }
 
 /// Replace the primary in place. A delete followed by an append would
 /// promote a secondary and choose it as the connected route's source.
 /// Uses the prefix-source rules of hodgesds/narf net/src/ifaddr.rs @ 100d233d6.
-pub(crate) fn replace_primary(ns: u64, name: &str, current: Ipv4Addr, address: IfaceAddr) {
+pub(crate) fn replace_primary(
+    ns: u64,
+    name: &str,
+    current: Ipv4Addr,
+    address: IfaceAddr,
+    memory: ObjMemory,
+) {
     let mut g = IFACE_ADDRS.lock();
+    changed(ns, Counted::Ipv4);
     let addrs = g.entry(String::from(name)).or_default();
     let old = addrs.iter().find(|b| b.address.addr == current);
     let prefix_route = old.is_none_or(|b| b.prefix_route);
     let previous = old.map(|b| b.address);
+    let previous_prefix = old.map(Binding::prefix);
     let before = prefix_source(addrs, address);
-    let prior_source = previous.and_then(|a| prefix_source(addrs, a));
+    let prior_source = previous_prefix.and_then(|a| prefix_source(addrs, a));
     // A boot-time address may exist only in the device snapshot.
     addrs.retain(|b| Some(b.address) != previous && b.address != address);
     addrs.insert(
         0,
         Binding {
             address,
+            peer: address.addr,
             prefix_route,
+            _memory: memory,
         },
     );
-    if let Some(prev) = previous {
+    if let Some(prev) = previous_prefix {
         if prev.prefix_len != address.prefix_len || !prev.covers(address.addr) {
             let left = prefix_source(addrs, prev);
             crate::route::update_connected_route(ns, name, prev, prior_source, left);
@@ -162,10 +246,13 @@ pub fn iface_del_addr(iface_name: &str, addr: Ipv4Addr, prefix_len: u8) {
     let address = IfaceAddr { addr, prefix_len };
     let mut g = IFACE_ADDRS.lock();
     if let Some(addrs) = g.get_mut(iface_name) {
-        let old = prefix_source(addrs, address);
+        changed(ns, Counted::Ipv4);
+        let own = addrs.iter().find(|b| b.address == address);
+        let prefix = own.map_or(address, Binding::prefix);
+        let old = prefix_source(addrs, prefix);
         addrs.retain(|b| b.address != address);
-        let new = prefix_source(addrs, address);
-        crate::route::update_connected_route(ns, iface_name, address, old, new);
+        let new = prefix_source(addrs, prefix);
+        crate::route::update_connected_route(ns, iface_name, prefix, old, new);
     }
 }
 
@@ -175,10 +262,22 @@ pub(crate) fn remove_interface(iface_name: &str) {
     IFACE_ADDRS.lock().remove(iface_name);
 }
 
+/// `ifa_address` of `address` on `iface_name`: the other end of its link, or
+/// the address itself.
+pub(crate) fn peer_of(iface_name: &str, address: IfaceAddr) -> Ipv4Addr {
+    let g = IFACE_ADDRS.lock();
+    let mut addrs = g.get(iface_name).into_iter().flatten();
+    let own = addrs.find(|b| b.address == address);
+    own.map_or(address.addr, |b| b.peer)
+}
+
 /// How many addresses the interfaces `names` have.
 pub(crate) fn held_by<'a>(names: impl Iterator<Item = &'a str>) -> usize {
     let g = IFACE_ADDRS.lock();
-    names.filter_map(|name| g.get(name)).map(Vec::len).sum()
+    names
+        .filter_map(|name| g.get(name))
+        .map(|addrs| addrs.len())
+        .sum()
 }
 
 /// Return a snapshot of all IPv4 addresses on the named interface.
@@ -196,6 +295,18 @@ pub(crate) fn holders(addr: Ipv4Addr) -> Vec<String> {
         .filter(|(_, addrs)| addrs.iter().any(|b| b.address.addr == addr))
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// Which of `names` is the first interface that has the address `addr`.
+pub(crate) fn position_of<'a>(
+    addr: Ipv4Addr,
+    mut names: impl Iterator<Item = &'a str>,
+) -> Option<usize> {
+    let g = IFACE_ADDRS.lock();
+    names.position(|name| {
+        g.get(name)
+            .is_some_and(|addrs| addrs.iter().any(|b| b.address.addr == addr))
+    })
 }
 
 /// Return the first address on the named interface, or `None`.

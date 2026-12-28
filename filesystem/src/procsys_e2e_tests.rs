@@ -331,46 +331,6 @@ kernel_test_in!(
 );
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Smoke 7 — net.ipv4.ip_local_port_range
-//
-// Write "10000 20000" → ephemeral_port_range() == (10000, 20000).
-//
-// Procfs half only. `ephemeral_port_range()` has no caller outside these
-// tests: `tcp::core` and `udp_sock` use the default range as constants, so
-// neither honours this range.
-// Linux ref: net/ipv4/inet_connection_sock.c inet_get_local_port_range()
-// ═══════════════════════════════════════════════════════════════════════════
-
-fn e2e_ip_local_port_range_propagates_to_accessor() -> TestResult {
-    sys_net::register_all();
-    sys_net::PORT_RANGE_LO.store(32768, Ordering::Relaxed);
-    sys_net::PORT_RANGE_HI.store(60999, Ordering::Relaxed);
-
-    let path = &["sys", "net", "ipv4", "ip_local_port_range"];
-    match sysctl_write(path, b"10000 20000\n") {
-        Some(Ok(_)) => {}
-        _ => return TestResult::Fail("ip_local_port_range write failed"),
-    }
-
-    let (lo, hi) = sys_net::ephemeral_port_range();
-
-    // Restore.
-    sys_net::PORT_RANGE_LO.store(32768, Ordering::Relaxed);
-    sys_net::PORT_RANGE_HI.store(60999, Ordering::Relaxed);
-
-    if lo != 10000 || hi != 20000 {
-        return TestResult::Fail(
-            "ip_local_port_range write did not propagate: ephemeral_port_range() mismatch",
-        );
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "procsys_e2e/net",
-    e2e_ip_local_port_range_propagates_to_accessor
-);
-
-// ═══════════════════════════════════════════════════════════════════════════
 // Smoke 8 — net.ipv6.conf.all.forwarding 1
 //
 // Write "1" → ipv6_forwarding() true. Restore "0".

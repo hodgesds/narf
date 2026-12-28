@@ -21,7 +21,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{intel_gpu::Generation, intel_gpu_aux::MmioWindow, intel_gpu_modeset::Mode};
 
@@ -1165,11 +1165,11 @@ pub struct VrrState {
     /// modeset disarms only auto-armed CMRR (a manual enable is the
     /// user's explicit setting); a manual request clears this flag.
     cmrr_auto: [AtomicBool; 4],
-    timings: [IrqSafeSpinLock<Option<VrrTimings>>; 4],
-    cmrr_timings: [IrqSafeSpinLock<Option<CmrrTimings>>; 4],
-    range: [IrqSafeSpinLock<Option<VrrRange>>; 4],
-    cmrr_rate: [IrqSafeSpinLock<Option<CmrrRate>>; 4],
-    mode: [IrqSafeSpinLock<Option<Mode>>; 4],
+    timings: [SharedRegistryLock<Option<VrrTimings>>; 4],
+    cmrr_timings: [SharedRegistryLock<Option<CmrrTimings>>; 4],
+    range: [SharedRegistryLock<Option<VrrRange>>; 4],
+    cmrr_rate: [SharedRegistryLock<Option<CmrrRate>>; 4],
+    mode: [SharedRegistryLock<Option<Mode>>; 4],
 }
 
 impl Default for VrrState {
@@ -1200,34 +1200,34 @@ impl VrrState {
                 AtomicBool::new(false),
             ],
             timings: [
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
             ],
             cmrr_timings: [
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
             ],
             range: [
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
             ],
             cmrr_rate: [
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
             ],
             mode: [
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
-                IrqSafeSpinLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
+                SharedRegistryLock::new(None),
             ],
         }
     }
@@ -1349,7 +1349,7 @@ impl VbtVrr {
     }
 }
 
-static VBT_VRR: IrqSafeSpinLock<VbtVrr> = IrqSafeSpinLock::new(VbtVrr::Missing);
+static VBT_VRR: SharedRegistryLock<VbtVrr> = SharedRegistryLock::new(VbtVrr::Missing);
 
 /// Install the probe's VBT facts ([`VbtVrr::Missing`] without a VBT).
 pub fn install_vbt(vbt: VbtVrr) {

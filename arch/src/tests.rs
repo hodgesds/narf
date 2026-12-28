@@ -4325,6 +4325,12 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
             && controls.exit & vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE != 0,
         "entry/exit controls wrong"
     );
+    // Permissive caps offer the PKRS load pair; both are taken.
+    check!(
+        controls.entry & vmx::entry_ctl::LOAD_IA32_PKRS != 0
+            && controls.exit & vmx::exit_ctl::LOAD_IA32_PKRS != 0,
+        "PKRS load controls must be taken as a pair when offered"
+    );
     // Missing EPT is a named refusal, not a downgrade.
     let no_ept = VmxCapabilityMsrs::from_raw(
         0x13 | (4096u64 << 32) | (6u64 << 50) | (1u64 << 55),
@@ -4366,6 +4372,7 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
         gdtr_base: 0xFFFF_8000_0000_1000,
         idtr_base: 0xFFFF_8000_0000_2000,
         efer: 0xD01,
+        pkrs: 0x5555_5555,
         ..HostState::default()
     };
     let config = GuestConfig {
@@ -4373,6 +4380,7 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
         rsp: 0x1000,
         eptp: eptp_value(0x20_0000),
         vpid: 1,
+        pkrs: 0xAAAA_AAAA,
     };
     let writes = build_vmcs_writes(controls, fixed, &host, &config, 0x30_0000);
     check!(writes.len > 64, "VMCS write list suspiciously short");
@@ -4394,6 +4402,8 @@ fn smoke_vmx_run_fixture_decode() -> TestResult {
             && writes.get(field::GUEST_RIP) == Some(0)
             && writes.get(field::GUEST_RFLAGS) == Some(0x2)
             && writes.get(field::HOST_CR4) == Some(host.cr4)
+            && writes.get(field::GUEST_IA32_PKRS) == Some(0xAAAA_AAAA)
+            && writes.get(field::HOST_IA32_PKRS) == Some(0x5555_5555)
             && writes.get(field::CR4_GUEST_HOST_MASK) == Some(vmx::CR4_VMXE)
             && writes.get(field::CR4_READ_SHADOW) == Some(0)
             && writes.get(field::HOST_RIP).is_none()
@@ -9301,7 +9311,7 @@ fn smoke_s3_resume_context_offsets_match_trampoline() -> TestResult {
     // consumes `ctx_offset::*` as `const` operands, so it cannot
     // disagree with the struct — but a field reorder would move all
     // of them together and invalidate the documented layout).
-    let want: [(usize, usize, &'static str); 11] = [
+    let want: [(usize, usize, &'static str); 12] = [
         (ctx_offset::CR0, 0, "ResumeContext.cr0 moved off +0"),
         (ctx_offset::CR3, 8, "ResumeContext.cr3 moved off +8"),
         (ctx_offset::CR4, 16, "ResumeContext.cr4 moved off +16"),
@@ -9329,6 +9339,7 @@ fn smoke_s3_resume_context_offsets_match_trampoline() -> TestResult {
         (ctx_offset::RSP, 64, "ResumeContext.rsp moved off +64"),
         (ctx_offset::EFER, 72, "ResumeContext.efer moved off +72"),
         (ctx_offset::XCR0, 104, "ResumeContext.xcr0 moved off +104"),
+        (ctx_offset::PKRS, 112, "ResumeContext.pkrs moved off +112"),
     ];
     for (got, expect, msg) in want {
         if got != expect {

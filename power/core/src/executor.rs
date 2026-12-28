@@ -9,6 +9,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use narf_capabilities::{Cap, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 pub const MAX_IDLE_STATES: usize = 16;
 const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
@@ -305,8 +306,7 @@ struct FirmwareStates {
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     len: usize,
 }
-static FIRMWARE: IrqSafeSpinLock<alloc::vec::Vec<FirmwareStates>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static FIRMWARE: IrqSafeSpinLock<TcbVec<FirmwareStates>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Boot/cold-path firmware publication, keyed by hardware APIC identity, not
 /// namespace enumeration order. Unsupported entries are filtered on the CPU

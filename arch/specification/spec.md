@@ -146,8 +146,30 @@ pub trait DomainPrimitive {
     /// performance-equivalent.
     unsafe fn set_rights(domain: u8, rights: Self::Rights);
 
+    /// FRAME-open scope: `frame` + FRAME_TCB + `target` reachable,
+    /// plus — on PKS — the protection key of the kernel stack the
+    /// caller is running on. Scope entry is routinely reached from
+    /// a third domain's stack (a USERSPACE_K syscall stack entering
+    /// KEYS, a driver task entering a module/BPF scope); a scope
+    /// that denied its own stack would fault on its first push.
+    /// This is the same stack-key invariant trap entry (union of
+    /// interrupted rights), syscall entry (stack-domain admission)
+    /// and `kernel_switch` (return PC stashed before neutralising)
+    /// maintain: live rights always allow the current stack's key.
     unsafe fn enter_domain(frame: u8, target: u8) -> Self::SavedState;
     unsafe fn exit_domain(saved: Self::SavedState);
+
+    /// FRAME-closed scope (#4011 S5): `target` read-write, the
+    /// FRAME_TCB key (15) read-only so the CPU can read the
+    /// IDT/GDT/TSS to deliver a trap, FRAME denied. `None` when
+    /// the backend cannot express closure (PCID, MTE).
+    unsafe fn enter_domain_only(target: u8) -> Option<Self::SavedState>;
+
+    /// IRQ-handler scope: FRAME + FRAME_TCB + `target` reachable,
+    /// every other domain denied. `None` when the backend has no
+    /// per-handler rights state (PCID, MTE); the handler then
+    /// runs with trap-entry rights.
+    unsafe fn enter_irq_scope(target: u8) -> Option<Self::SavedState>;
 }
 
 pub enum DomainBackend { Pks, Mte }
@@ -182,6 +204,16 @@ pub unsafe extern "C" fn aarch64::kernel_ctx::kernel_switch(
     out: *mut aarch64::kernel_ctx::KernelContext,
     incoming: *const aarch64::kernel_ctx::KernelContext,
 );
+/// A fresh context names its stack's protection key: on x86_64 the
+/// seeded rights are FRAME+TCB+stack-domain (neutral FRAME+TCB
+/// alone denies a domain-keyed stack and faults on the trampoline's
+/// first push); `None` is an ordinary FRAME stack. `kernel_switch`
+/// saves/restores the concrete PKRS verbatim, neutral included.
+/// aarch64 accepts the argument for parity; domain stacks refuse
+/// there, so fresh stacks are untagged.
+pub fn KernelContext::fresh(
+    stack_top: u64, entry: u64, arg: u64, stack_domain: Option<u8>,
+) -> Self;
 
 /// True only while the executing CPU owns a guarded kernel-user copy probe.
 /// Trap handlers use this to forbid reclaim parking until fixup/disarm.
@@ -899,15 +931,30 @@ pub mod debugreg {
 /// `hw_breakpoint_control`, `enable_step_tsk`, `clear_os_lock`): a task's
 /// EL0-only DBGB/DBGW slots and `MDSCR_EL1.MDE`/`SS`, armed by the scheduler
 /// while it runs; `MDSCR_EL1.KDE` stays clear. Every system-register access is
-/// fenced on both sides.
+/// fenced on both sides. The perf core's breakpoints have the slots that the task
+/// leaves free. A task gets past one of them by a step with none of that kind on.
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64::debug {
     pub const MAX_SLOTS: usize = 16;
     /// (breakpoint slots, watchpoint slots, DebugVer) of ID_AA64DFR0_EL1.
     pub fn slots() -> (usize, usize, u8);
+    /// Allocates what each CPU that can run needs to have breakpoints, before
+    /// the first is made. `false` when there is no memory.
+    pub fn prepare() -> bool;
     pub struct TaskDebug; // new, set_step, step, set_slots(bps, wps),
+                          // step_over(watch), stepped_over,
                           // unsafe switch_in(cpu)
     pub unsafe fn switch_out(cpu: usize);
+    /// The type (0: a breakpoint) and the byte select of an EL0 breakpoint.
+    pub struct PerfBreakpoint { addr: u64, control: u8, mask: u64 }
+    pub unsafe fn set_perf_breakpoints(cpu: usize, perf: &[PerfBreakpoint]);
+    /// The slots again after a reset (`hw_breakpoint_reset`).
+    pub unsafe fn restore(cpu: usize);
+    /// The numbers of the perf core's that an exception is for, and whether the
+    /// task has one there.
+    pub struct Hits { perf: u32, task: bool }
+    pub fn breakpoints_at(pc: u64) -> Hits;
+    pub fn watchpoints_at(addr: u64, store: bool) -> Hits;
 }
 
 /// Page Attribute Table, mirroring Linux `pat_bp_init` / `pat_cpu_init` /

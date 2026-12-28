@@ -89,7 +89,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_aml::find_all_devices_by_hid;
-use narf_aml::sync::register_notify_handler;
+use narf_aml::sync::register_notify_handler_in_domain;
 use narf_aml::Value;
 use narf_input::{push_global, push_key, sw, InputEvent, KeyCode, SwitchEvent};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -257,7 +257,7 @@ impl MethodBus for AmlBus {
             DSM_UUID,
             DSM_REVISION,
             0,
-            Value::Package(Vec::new()),
+            Value::Package(narf_aml::shared_vec()),
         ) {
             Ok(Value::Buffer(b)) => match b.len() {
                 0 => 0,
@@ -275,7 +275,7 @@ impl MethodBus for AmlBus {
                 DSM_UUID,
                 DSM_REVISION,
                 dsm_fn as u64,
-                Value::Package(Vec::new()),
+                Value::Package(narf_aml::shared_vec()),
             ) {
                 return Some(v);
             }
@@ -290,7 +290,7 @@ impl MethodBus for AmlBus {
                 DSM_UUID,
                 DSM_REVISION,
                 dsm_fn as u64,
-                Value::Package(alloc::vec![Value::Integer(arg)]),
+                Value::Package(narf_aml::shared_vec_of([Value::Integer(arg)])),
             )
             .is_ok()
         {
@@ -816,7 +816,11 @@ pub fn init() {
     for hid in FILTER_HIDS {
         for node in find_all_devices_by_hid(hid) {
             if let Some(dev) = bind_filter(&mut bus, &node.path, &dmi) {
-                register_notify_handler(&node.path, on_notify);
+                register_notify_handler_in_domain(
+                    &node.path,
+                    on_notify,
+                    narf_lib::id::DomainId::DRIVER_3,
+                );
                 DEVICES.lock().push(dev);
                 found += 1;
             }
@@ -825,7 +829,11 @@ pub fn init() {
     for hid in VBTN_HIDS {
         for node in find_all_devices_by_hid(hid) {
             let dev = bind_vbtn(&mut bus, &node.path);
-            register_notify_handler(&node.path, on_notify);
+            register_notify_handler_in_domain(
+                &node.path,
+                on_notify,
+                narf_lib::id::DomainId::DRIVER_3,
+            );
             DEVICES.lock().push(dev);
             found += 1;
         }

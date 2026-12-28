@@ -57,8 +57,9 @@ pub const XDP_OP_SETUP: u32 = 1;
 /// `u64` words, `c` the flags (`XDP_XMIT_FLUSH`).
 pub const XDP_OP_XMIT: u32 = 2;
 
-/// [`xdp_run`]'s verdicts (low byte; the redirect ifindex or cpumap CPU in
-/// bits 32..63).
+/// [`xdp_run`]'s verdicts (low byte; the redirect target, for [`redirect`], or the
+/// cpumap CPU in bits 32..63). The top bit of a target may be set, so only -4095 to
+/// -1 is an errno.
 pub const ACT_PASS: i64 = 0;
 pub const ACT_DROP: i64 = 1;
 pub const ACT_ABORTED: i64 = 2;
@@ -87,14 +88,14 @@ pub const RUN_FRAG_WORDS: usize = 3;
 pub(crate) struct ProgEntry {
     prog: Arc<dyn classifier::XdpProgram>,
     /// The interface it was attached to (what the program sees).
-    iface: Arc<str>,
+    iface: narf_lib::tcb_arena::TcbString,
 }
 
 /// The module's `ndo_bpf` / `ndo_xdp_xmit`.
 struct ModuleXdpDev {
     owner: u64,
     token: u64,
-    iface: Arc<str>,
+    iface: narf_lib::tcb_arena::TcbString,
     callback: ModuleXdpFn,
     features: u64,
 }
@@ -243,7 +244,7 @@ pub fn set_xdp(
         if d.xdp_iface.is_some() {
             return false;
         }
-        d.xdp_iface = Some(name.clone());
+        d.xdp_iface = Some(narf_lib::tcb_arena::TcbString::copy_from_str(&name));
         true
     });
     if !fresh {
@@ -252,7 +253,7 @@ pub fn set_xdp(
     let xdp = Arc::new(ModuleXdpDev {
         owner,
         token: dev,
-        iface: Arc::from(name.as_str()),
+        iface: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         callback,
         features,
     });
@@ -297,13 +298,15 @@ fn encode_action(act: XdpAction) -> i64 {
 /// `hard` and every frag address name writable module memory of their
 /// length for the call, none overlapping another.
 pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i64 {
-    let entry = match crate::kabi_data::OWNER_OBJS.lock().get(&h) {
+    let objs = crate::kabi_data::OWNER_OBJS.lock();
+    let entry = match objs.iter().find(|(k, _)| *k == h).map(|(_, e)| e) {
         Some(OwnerEntry {
             owner: o,
             obj: OwnerObj::Prog(p),
         }) if *o == owner => Some((p.prog.clone(), p.iface.clone())),
         _ => None,
     };
+    drop(objs);
     let Some((prog, iface)) = entry else {
         return i64::from(EINVAL);
     };
@@ -369,7 +372,7 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
     // thread gets is a copy.
     let cpumap = match act {
         XdpAction::RedirectCpu { cpu } => {
-            let dev_rx = narf_net::iface::ifindex_of(&iface).unwrap_or(0);
+            let dev_rx = narf_net::iface::port_of(&iface).unwrap_or(0);
             let r = xb.check_convert_to_frame().and_then(|()| {
                 classifier::xdp_frame_copy(&xb.as_frame(), dev_rx)
                     .ok_or(-12)
@@ -401,7 +404,8 @@ pub fn take_broadcast(out: &mut [u32]) -> (usize, bool) {
     classifier::take_xdp_broadcast(out)
 }
 
-/// `xdp_do_redirect(ifindex)` for a `len`-byte frame: the target's handle
+/// `xdp_do_redirect(ifindex)` for a `len`-byte frame, `ifindex` being a target from
+/// [`xdp_run`] or [`take_broadcast`]: the target's handle
 /// (the module's, like a `bq` entry's device reference), or
 /// `xdp_do_redirect`'s errno (`-EINVAL`, `-EOPNOTSUPP`, `-ENETDOWN`,
 /// `-EMSGSIZE`).
@@ -417,7 +421,8 @@ pub fn redirect(owner: u64, ifindex: u32, len: usize, has_frags: bool) -> Result
 /// # Safety
 /// The frame list names readable memory as [`decode_frames`] requires.
 pub unsafe fn flush(owner: u64, h: u64, rec: &[u64]) -> i32 {
-    let target = match crate::kabi_data::OWNER_OBJS.lock().get(&h) {
+    let objs = crate::kabi_data::OWNER_OBJS.lock();
+    let target = match objs.iter().find(|(k, _)| *k == h).map(|(_, e)| e) {
         Some(OwnerEntry {
             owner: o,
             obj: OwnerObj::Target(t),
@@ -427,6 +432,7 @@ pub unsafe fn flush(owner: u64, h: u64, rec: &[u64]) -> i32 {
         }),
         _ => None,
     };
+    drop(objs);
     let Some(target) = target else {
         return EINVAL;
     };
@@ -440,10 +446,12 @@ pub unsafe fn flush(owner: u64, h: u64, rec: &[u64]) -> i32 {
 
 /// The module's redirect target `h` goes.
 pub fn target_release(owner: u64, h: u64) -> i32 {
+    let objs = crate::kabi_data::OWNER_OBJS.lock();
     let is_target = matches!(
-        crate::kabi_data::OWNER_OBJS.lock().get(&h),
+        objs.iter().find(|(k, _)| *k == h).map(|(_, e)| e),
         Some(OwnerEntry { owner: o, obj: OwnerObj::Target(_) }) if *o == owner
     );
+    drop(objs);
     if is_target && crate::kabi_data::owner_release(owner, h) {
         0
     } else {
@@ -453,5 +461,8 @@ pub fn target_release(owner: u64, h: u64) -> i32 {
 
 /// The interface a module registered `ndo_bpf` for (smokes).
 pub(crate) fn xdp_iface(owner: u64, dev: u64) -> Option<String> {
-    with_dev_opt(owner, dev, |d| d.xdp_iface.clone()).flatten()
+    with_dev_opt(owner, dev, |d| {
+        d.xdp_iface.as_ref().map(|n| String::from(n.as_str()))
+    })
+    .flatten()
 }

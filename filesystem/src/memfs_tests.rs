@@ -39,8 +39,8 @@ use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::{
-    bootstrap_mount_authority, registry, resolve, FileType, FsDqBlk, FsError, FsInstance, MemFs,
-    QuotaKind, RamFs, RamFsOptions, TmpFs, TmpFsOptions, QIF_BLIMITS,
+    bootstrap_mount_authority, registry, resolve, DirOps, FileType, FsDqBlk, FsError, FsInstance,
+    MemFs, QuotaKind, RamFs, RamFsOptions, TmpFs, TmpFsOptions, QIF_BLIMITS,
 };
 
 // ── poll_once helper ──────────────────────────────────────────────────
@@ -2592,3 +2592,90 @@ kernel_test_in!(
     "filesystem/memfs/readdir",
     smoke_memfs_readdir_offsets_follow_simple_offset
 );
+
+/// `lock_rename`'s trap: a directory cannot move below itself, nor a name onto
+/// a directory that holds it, at any depth and after other moves; and the
+/// refused rename changes nothing.
+fn smoke_memfs_rename_keeps_a_tree() -> TestResult {
+    const RENAME_EXCHANGE: u32 = 2;
+    let fs = MemFs::new("memfs-tree");
+    let root = fs.root();
+    let mkdir = |dir: &dyn DirOps, name: &str| poll_once(dir.mkdir(name))?.ok();
+    let rename = |from: &dyn DirOps, old: &str, to: &dyn DirOps, new: &str, flags: u32| {
+        poll_once(from.rename_to(old, to, new, flags))
+    };
+    let (Some(a), Some(b)) = (mkdir(&*root, "a"), mkdir(&*root, "b")) else {
+        return TestResult::Fail("mkdir a, b failed");
+    };
+    let Some(deep) = mkdir(&*b, "c").and_then(|c| mkdir(&*c, "d")) else {
+        return TestResult::Fail("mkdir b/c/d failed");
+    };
+    if !matches!(poll_once(a.create("file")), Some(Ok(_))) {
+        return TestResult::Fail("create a/file failed");
+    }
+    for flags in [0, RENAME_EXCHANGE] {
+        // "x" has to be there for an exchange.
+        if flags == RENAME_EXCHANGE && mkdir(&*deep, "x").is_none() {
+            return TestResult::Fail("mkdir b/c/d/x failed");
+        }
+        if rename(&*root, "b", &*deep, "x", flags) != Some(Err(FsError::InvalidPath)) {
+            return TestResult::Fail("a directory moved below itself");
+        }
+    }
+    if rename(&*deep, "x", &*root, "b", 0) != Some(Err(FsError::Busy))
+        || rename(&*deep, "x", &*root, "b", RENAME_EXCHANGE) != Some(Err(FsError::InvalidPath))
+    {
+        return TestResult::Fail("a directory was replaced by what is in it");
+    }
+
+    // b/c goes to a/c. What is below follows, so a is above it now, not b.
+    if rename(&*b, "c", &*a, "c", 0) != Some(Ok(())) {
+        return TestResult::Fail("moving b/c to a/c failed");
+    }
+    if rename(&*root, "a", &*deep, "a", 0) != Some(Err(FsError::InvalidPath)) {
+        return TestResult::Fail("a directory moved below one that was moved into it");
+    }
+    if rename(&*root, "b", &*deep, "b", 0) != Some(Ok(())) {
+        return TestResult::Fail("a directory did not move below one that had left it");
+    }
+    // Two directories trade places, and then hold what they came to hold.
+    let Some(other) = mkdir(&*root, "other") else {
+        return TestResult::Fail("mkdir other failed");
+    };
+    let Some(e) = mkdir(&*other, "e") else {
+        return TestResult::Fail("mkdir other/e failed");
+    };
+    if rename(&*other, "e", &*a, "c", RENAME_EXCHANGE) != Some(Ok(())) {
+        return TestResult::Fail("exchanging a/c and other/e failed");
+    }
+    if rename(&*root, "other", &*deep, "o", 0) != Some(Err(FsError::InvalidPath))
+        || rename(&*root, "a", &*e, "a", 0) != Some(Err(FsError::InvalidPath))
+        || rename(&*a, "file", &*deep, "file", 0) != Some(Ok(()))
+    {
+        return TestResult::Fail("the exchanged directories have wrong parents");
+    }
+    if resolve(root.clone(), "other/e/d/file").is_err() || root.lookup_dir("a").is_none() {
+        return TestResult::Fail("names after the renames are wrong");
+    }
+
+    // A directory that was removed or replaced takes no more names.
+    let (Some(gone), Some(under)) = (mkdir(&*root, "gone"), mkdir(&*root, "under")) else {
+        return TestResult::Fail("mkdir gone, under failed");
+    };
+    if poll_once(root.rmdir("gone")) != Some(Ok(()))
+        || mkdir(&*root, "over").is_none()
+        || rename(&*root, "over", &*root, "under", 0) != Some(Ok(()))
+    {
+        return TestResult::Fail("removing and replacing a directory failed");
+    }
+    for dir in [&gone, &under] {
+        if !matches!(poll_once(dir.create("f")), Some(Err(FsError::NotFound)))
+            || !matches!(poll_once(dir.mkdir("d")), Some(Err(FsError::NotFound)))
+            || rename(&*deep, "file", &**dir, "f", 0) != Some(Err(FsError::NotFound))
+        {
+            return TestResult::Fail("a removed directory took a name");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/memfs", smoke_memfs_rename_keeps_a_tree);

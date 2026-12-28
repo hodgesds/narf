@@ -117,6 +117,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_capabilities::{CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use crate::bpf_text::{BPF_ARENA_BASE, BPF_ARENA_PML4_SLOT, BPF_TEXT_PML4_SLOT, SLOT_SPAN};
 use crate::{PhysAddr, VirtAddr};
@@ -350,14 +351,14 @@ impl ArenaSlot {
 /// instead of 128 KiB of bitmap.
 #[derive(Debug, Default)]
 struct FreeRanges {
-    runs: Vec<(u64, u64)>,
+    runs: TcbVec<(u64, u64)>,
 }
 
 impl FreeRanges {
     fn new(pages: u64) -> Self {
-        Self {
-            runs: alloc_crate::vec![(0, pages)],
-        }
+        let mut runs = TcbVec::new();
+        runs.push((0, pages));
+        Self { runs }
     }
 
     /// Is `page` still free?
@@ -403,6 +404,29 @@ impl FreeRanges {
         true
     }
 
+    /// Mark `page` free again, merging with adjacent runs. Rollback
+    /// path for a populate whose alias tagging failed.
+    fn give(&mut self, page: u64) {
+        if self.is_free(page) {
+            return;
+        }
+        let mut start = page;
+        let mut end = page + 1;
+        self.runs.retain(|&(s, e)| {
+            if e == start {
+                start = s;
+                false
+            } else if s == end {
+                end = e;
+                false
+            } else {
+                true
+            }
+        });
+        let i = self.runs.partition_point(|&(s, _)| s < start);
+        self.runs.insert(i, (start, end));
+    }
+
     /// First free page at or after `from`.
     fn first_free_from(&self, from: u64) -> Option<u64> {
         for &(s, e) in &self.runs {
@@ -424,7 +448,7 @@ struct Inner {
     free: FreeRanges,
     /// Populated pages, in population order. Indexed by nothing in
     /// particular — this is the backing store, `free` is the index.
-    frames: Vec<(u64, crate::frame::PhysFrame)>,
+    frames: TcbVec<(u64, crate::frame::PhysFrame)>,
 }
 
 /// A populated arena page: where the kernel sees it, and which frame is under
@@ -522,7 +546,7 @@ impl Arena {
             tag: pick_arena_tag(),
             inner: IrqSafeSpinLock::new(Inner {
                 free: FreeRanges::new(max_pages),
-                frames: Vec::new(),
+                frames: TcbVec::new(),
             }),
         })
     }
@@ -601,27 +625,75 @@ impl Arena {
     /// The callers are `bpf(2)`, arena creation, and the demand-fault path,
     /// none of which is one.
     pub fn populate(&self, page: usize) -> Result<ArenaPage, ArenaError> {
+        let mut inner = self.inner.lock();
+        let mut new_pages = Vec::new();
+        let out = self.populate_in(&mut inner, page, &mut new_pages);
+        self.finish_populate(&mut inner, new_pages, out)
+    }
+
+    /// Populate `count` pages starting at `from`. Alias tagging is
+    /// batched across the whole range: one `pageattr` call (one
+    /// all-CPU flush per 256-page chunk) instead of one per page.
+    pub fn populate_range(&self, from: usize, count: usize) -> Result<(), ArenaError> {
+        let mut inner = self.inner.lock();
+        let mut new_pages = Vec::new();
+        let mut result = Ok(());
+        for i in 0..count {
+            if let Err(e) = self.populate_in(&mut inner, from + i, &mut new_pages) {
+                result = Err(e);
+                break;
+            }
+        }
+        self.finish_populate(&mut inner, new_pages, result)
+    }
+
+    /// Tag the aliases of pages populated since `new_pages` was
+    /// empty, or roll them back whole if tagging fails: a populated
+    /// page whose direct-map alias stayed FRAME-keyed would be
+    /// reachable from every scope, which is exactly what the key
+    /// exists to prevent, so it is never published.
+    fn finish_populate<T>(
+        &self,
+        inner: &mut Inner,
+        new_pages: Vec<(u64, crate::frame::PhysFrame)>,
+        out: Result<T, ArenaError>,
+    ) -> Result<T, ArenaError> {
+        if new_pages.is_empty() {
+            return out;
+        }
+        let frames: Vec<crate::frame::PhysFrame> = new_pages.iter().map(|(_, f)| *f).collect();
+        if key_arena_aliases(&frames) {
+            return out;
+        }
+        for (page, frame) in new_pages {
+            // SAFETY: page mapped by populate_in under this lock and
+            // not yet published (populate has not returned).
+            unsafe { unmap_arena_pages(self.kva + page * 4096, 1) };
+            inner.frames.retain(|(p, _)| *p != page);
+            inner.free.give(page);
+            crate::frame::free_frame(frame);
+        }
+        Err(ArenaError::MapFailed)
+    }
+
+    fn populate_in(
+        &self,
+        inner: &mut Inner,
+        page: usize,
+        new_pages: &mut Vec<(u64, crate::frame::PhysFrame)>,
+    ) -> Result<ArenaPage, ArenaError> {
         let page = page as u64;
         if page >= self.max_pages {
             return Err(ArenaError::OutOfRange);
         }
         let kva = self.kva + page * 4096;
-
-        let mut inner = self.inner.lock();
         if !inner.free.is_free(page) {
             let phys = inner
                 .frames
                 .iter()
                 .find(|(p, _)| *p == page)
                 .map(|(_, f)| f.start_address())
-                // A page that is not free must be in `frames`: `take` and the
-                // push below happen under this one lock, and nothing else
-                // writes either. Surfacing it as a typed error rather than an
-                // `expect` keeps a bookkeeping bug from panicking the kernel
-                // from a page-fault handler.
                 .ok_or(ArenaError::OutOfRange)?;
-            // Already populated and already tagged with the arena's tag;
-            // derive the pointer rather than re-tagging.
             let tagged_kva = tagged_alias(kva, self.tag);
             return Ok(ArenaPage {
                 kva,
@@ -629,16 +701,16 @@ impl Arena {
                 phys,
             });
         }
-        let frame = crate::frame::alloc_frame().map_err(|_| ArenaError::NoFrame)?;
-        // Zero on populate: arena memory is program-visible and must not leak
-        // whatever the previous owner of the frame left behind.
-        // SAFETY: freshly-allocated frame, reachable through the kernel RAM
-        // accessor, exclusively ours until mapped below.
+        let frame = crate::frame::alloc_frame_above_min().map_err(|_| ArenaError::NoFrame)?;
+        // Zero on populate, through the direct-map alias while it is
+        // still FRAME-keyed; alias tagging happens in
+        // `finish_populate`, under the same lock, before populate
+        // returns and any mapping can name the frame.
+        // SAFETY: freshly-allocated frame, exclusively ours.
         unsafe {
             core::ptr::write_bytes(frame.start_address().kernel_mut_ptr::<u8>(), 0, 4096);
         }
-        // SAFETY: `kva` is a fresh page-aligned VA inside the arena window,
-        // whose top-level table `reserve_kernel_slots` installed at boot.
+        // SAFETY: `kva` is a fresh page-aligned VA inside the arena window.
         if let Err(e) = unsafe { map_arena_page(kva, frame.start_address()) } {
             crate::frame::free_frame(frame);
             return Err(e);
@@ -646,24 +718,15 @@ impl Arena {
         let phys = frame.start_address();
         inner.free.take(page);
         inner.frames.push((page, frame));
-        // SAFETY: the page is mapped Tagged Normal and exclusively ours.
-        // Tagging happens after the zeroing above, which went through the
-        // untagged direct-map alias: a store via a non-tagged alias may leave
-        // a location's tag UNKNOWN, so the tag has to be written last.
+        new_pages.push((page, frame));
+        // SAFETY: the page is mapped Tagged Normal and exclusively ours;
+        // granule tagging after the zeroing, as before.
         let tagged_kva = unsafe { tag_arena_page(kva, self.tag) };
         Ok(ArenaPage {
             kva,
             tagged_kva,
             phys,
         })
-    }
-
-    /// Populate `count` pages starting at `from`.
-    pub fn populate_range(&self, from: usize, count: usize) -> Result<(), ArenaError> {
-        for i in 0..count {
-            self.populate(from + i)?;
-        }
-        Ok(())
     }
 
     /// First page that is still unpopulated at or after `from`.
@@ -756,10 +819,47 @@ impl Drop for Arena {
             // userspace mapping holds a pointer into it (see above).
             unsafe { unmap_arena_pages(self.kva + first * 4096, last - first + 1) };
         }
-        for (_, frame) in frames {
-            crate::frame::free_frame(frame);
+        // Clear the BPF alias key before any frame returns to the
+        // buddy; a frame whose clear fails is leaked rather than
+        // reused still keyed. One batched call for the whole arena.
+        // Drop implies no live user mapping (see above), and the
+        // user leaf never carried the supervisor key in any case.
+        let phys_frames: Vec<crate::frame::PhysFrame> = frames.iter().map(|(_, f)| *f).collect();
+        if clear_arena_aliases(&phys_frames) {
+            for (_, frame) in frames {
+                crate::frame::free_frame(frame);
+            }
         }
     }
+}
+
+/// Key every kernel alias of `frames` to the BPF domain (x86_64).
+/// The userspace SHARED leaf is a separate user mapping and is not
+/// touched: supervisor keys do not apply to it, so a live user
+/// mapping neither blocks tagging nor changes behaviour. On
+/// aarch64 the per-arena granule tag is already alias-complete.
+#[cfg(target_arch = "x86_64")]
+fn key_arena_aliases(frames: &[crate::frame::PhysFrame]) -> bool {
+    // SAFETY: frames exclusively owned by the arena, cleared in Drop.
+    unsafe {
+        crate::pageattr::set_pages_protection_key(frames, narf_lib::id::DomainId::BPF.raw()).is_ok()
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn key_arena_aliases(_frames: &[crate::frame::PhysFrame]) -> bool {
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+fn clear_arena_aliases(frames: &[crate::frame::PhysFrame]) -> bool {
+    // SAFETY: exactly the frames key_arena_aliases tagged.
+    unsafe { crate::pageattr::clear_pages_protection_key(frames).is_ok() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn clear_arena_aliases(_frames: &[crate::frame::PhysFrame]) -> bool {
+    true
 }
 
 // ── Mapping ────────────────────────────────────────────────────────────
@@ -777,7 +877,17 @@ unsafe fn map_arena_page(va: u64, phys: PhysAddr) -> Result<(), ArenaError> {
     // snapshot-copied top-level kernel entry / the shared page tables, not the
     // global bit. Never `USER`: userspace reaches arena pages through its own
     // SHARED mapping of the same frames, not through this window.
-    let flags = PtFlags::WRITABLE | PtFlags::NO_EXEC;
+    // Key the window leaf to the BPF domain, unconditionally: PK
+    // bits are inert until CR4.PKS is set, so a page populated
+    // before PKS goes live is already keyed when it does — no
+    // re-key transition. Only a FRAME+BPF scope reaches it; neutral
+    // FRAME state denies the BPF key, and every other domain scope
+    // takes a protection-key `#PF`. The direct-map alias is keyed
+    // the same way (`key_arena_aliases`, batched per populate
+    // range), so no FRAME-keyed alias exists. The userspace SHARED
+    // alias is a separate user leaf and carries no supervisor key.
+    let flags =
+        PtFlags::WRITABLE | PtFlags::NO_EXEC | PtFlags::pk(narf_lib::id::DomainId::BPF.raw());
     // SAFETY: `root` is the recorded kernel root whose arena top-level entry
     // exists; `va` is fresh, page-aligned VA inside that window.
     unsafe { map_4kb(root, VirtAddr::new(va), phys, flags).map_err(|_| ArenaError::MapFailed) }
@@ -918,7 +1028,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 /// actually reads back what a program wrote — the live-MMU half of the arena
 /// that no host test can reach.
 fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let arena = match Arena::new(&cap, 64) {
         Ok(a) => a,
         Err(_) => return TestResult::Fail("Arena::new failed"),
@@ -947,7 +1058,9 @@ fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
     }
     // Freshly populated pages must be zeroed — arena memory is
     // program-visible and must never leak the previous owner's bytes.
-    // SAFETY: `va` names a page this call just mapped RW.
+    let _scope = crate::bpf_scope::enter();
+    // SAFETY: `va` names a page this call just mapped RW; the BPF
+    // scope is open for the touch (neutral FRAME denies the key).
     unsafe {
         let p = va as *mut u64;
         if p.read_volatile() != 0 {
@@ -973,6 +1086,29 @@ fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
     if arena.populate(64).is_ok() {
         return TestResult::Fail("populate accepted a page past max_pages");
     }
+    // The populated leaf and its direct-map alias are keyed to the
+    // BPF domain, so a foreign domain scope cannot reach this arena
+    // through either VA.
+    #[cfg(target_arch = "x86_64")]
+    if narf_arch::x86_64::pks::is_active() {
+        if crate::pageattr::protection_key_of_page(page.phys)
+            != Some(narf_lib::id::DomainId::BPF.raw())
+        {
+            return TestResult::Fail("arena direct-map alias is not BPF-keyed");
+        }
+        let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
+            return TestResult::Fail("arena root disappeared after populate");
+        };
+        // SAFETY: `root` is the recorded kernel root and `va` is the page
+        // this smoke just populated through it.
+        let Some(flags) = (unsafe { crate::x86_64::paging::flags_at(root, VirtAddr::new(va)) })
+        else {
+            return TestResult::Fail("arena leaf flags are unavailable");
+        };
+        if flags.pk_of() != narf_lib::id::DomainId::BPF.raw() {
+            return TestResult::Fail("arena page is not tagged to DomainId::BPF");
+        }
+    }
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_bpf_arena_populate_and_roundtrip);
@@ -987,7 +1123,8 @@ kernel_test_in!("memory", smoke_bpf_arena_populate_and_roundtrip);
 /// growth is now ordinary — and this test is what would go red if population
 /// were ever frozen again.
 fn smoke_bpf_arena_grows_after_its_frames_are_exposed() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let arena = match Arena::new(&cap, 8) {
         Ok(a) => a,
         Err(_) => return TestResult::Fail("Arena::new failed"),
@@ -1033,7 +1170,8 @@ kernel_test_in!("memory", smoke_bpf_arena_grows_after_its_frames_are_exposed);
 /// This is the property that makes one pinned base register enough: Linux needs
 /// one arena per program precisely because its handle is an absolute address.
 fn smoke_bpf_arena_slot_packs_several_arenas() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let slot = match ArenaSlot::reserve(&cap) {
         Ok(s) => s,
         Err(_) => return TestResult::Fail("ArenaSlot::reserve failed"),
@@ -1063,7 +1201,9 @@ fn smoke_bpf_arena_slot_packs_several_arenas() -> TestResult {
     if a.populate(0).is_err() || b.populate(0).is_err() {
         return TestResult::Fail("populate failed");
     }
-    // SAFETY: both pages were just mapped RW by `populate`.
+    let _scope = crate::bpf_scope::enter();
+    // SAFETY: both pages were just mapped RW by `populate`; BPF
+    // scope open for the touches.
     unsafe {
         (a.kva() as *mut u64).write_volatile(0xAAAA_AAAA_AAAA_AAAA);
         (b.kva() as *mut u64).write_volatile(0xBBBB_BBBB_BBBB_BBBB);
@@ -1081,7 +1221,8 @@ kernel_test_in!("memory", smoke_bpf_arena_slot_packs_several_arenas);
 /// A slot refuses an arena that would run past its usable region, and a refusal
 /// does not consume the space it declined.
 fn smoke_bpf_arena_slot_refuses_oversize_without_consuming() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let slot = match ArenaSlot::reserve(&cap) {
         Ok(s) => s,
         Err(_) => return TestResult::Fail("ArenaSlot::reserve failed"),
@@ -1149,7 +1290,8 @@ kernel_test_in!(
 
 /// A revoked `Cap<BpfArena, Grant>` cannot create an arena — invariant #5.
 fn smoke_bpf_arena_revoked_cap_cannot_create() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if Arena::new(&cap, 4).is_err() {
         return TestResult::Fail("Arena::new failed with a live cap");
     }
@@ -1195,14 +1337,14 @@ mod tests {
         assert!(f.take(4));
         assert!(!f.is_free(4));
         assert_eq!(f.free_pages(), 7);
-        assert_eq!(f.runs, alloc_crate::vec![(0, 4), (5, 8)]);
+        assert_eq!(f.runs.as_slice(), &[(0, 4), (5, 8)]);
         // Taking an already-taken page is a no-op failure, not a corruption.
         assert!(!f.take(4));
         // Head and tail cases.
         assert!(f.take(0));
-        assert_eq!(f.runs, alloc_crate::vec![(1, 4), (5, 8)]);
+        assert_eq!(f.runs.as_slice(), &[(1, 4), (5, 8)]);
         assert!(f.take(7));
-        assert_eq!(f.runs, alloc_crate::vec![(1, 4), (5, 7)]);
+        assert_eq!(f.runs.as_slice(), &[(1, 4), (5, 7)]);
     }
 
     #[test]
@@ -1310,7 +1452,8 @@ mod tests {
 /// arithmetic — allocate-then-free returns to the original count. Bracketing
 /// the drop is what makes the delta mean "frames this drop returned".
 fn smoke_bpf_arena_drop_returns_frames_to_the_buddy() -> TestResult {
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut arena = match Arena::new(&cap, 4) {
         Ok(a) => Some(a),
         Err(_) => return TestResult::Fail("Arena::new failed"),
@@ -1343,7 +1486,8 @@ kernel_test_in!("memory", smoke_bpf_arena_drop_returns_frames_to_the_buddy);
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn smoke_bpf_arena_drop_unmaps_its_range() -> TestResult {
     const PAGES: usize = 96;
-    let cap = ArenaCap::bootstrap();
+    let cap =
+        ArenaCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let Ok(arena) = Arena::new(&cap, PAGES) else {
         return TestResult::Fail("Arena::new failed");
     };

@@ -235,7 +235,10 @@ pub(super) fn fixture() -> Result<FixtureSources, &'static str> {
     let mut files = super::firmware::RegistryFiles::with_authority(read);
     files
         .source()
-        .bind_pci(Cap::<BusDeviceCap, Write>::bootstrap())
+        .bind_pci(
+            Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
+        )
         .map_err(|_| "fixture PCI cap binding")?;
     if files.load(IMAGE).map_err(|_| "source image copy")? != b"inert native image source"
         || files.load(BOARD).map_err(|_| "source board copy")? != b"inert native board source"
@@ -358,7 +361,8 @@ mod tests {
         (|| {
             let (source, _) = fixture()?;
             let cap = source.records.lock().pci.ok_or("source PCI cap missing")?;
-            let next = Cap::<BusDeviceCap, Write>::bootstrap();
+            let next = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             if source.bind_pci(next).is_ok() {
                 return Err("sealed native source was rebound to a successor PCI grant");
             }

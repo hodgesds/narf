@@ -759,7 +759,14 @@ fn psp_navi22_constructor_uses_gmc10_and_exact_ip_banks() -> TestResult {
     drop(s);
     let before = regs.clone();
     // SAFETY: register reads are backed by regs; unpublished VRAM is bookkeeping-only.
-    let mut psp = unsafe { Psp::new_navi22(&gpu, Cap::bootstrap(), &pool) }.unwrap();
+    let mut psp = unsafe {
+        Psp::new_navi22(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+        )
+    }
+    .unwrap();
     let mmio = &psp.session.engine.io;
     if mmio.mp0 != 0x40000
         || mmio.nbio != 0x3480
@@ -820,7 +827,8 @@ fn psp_navi22_constructor_uses_gmc10_and_exact_ip_banks() -> TestResult {
     if Layout::resolve(&gpu, Kind::Phoenix).is_ok() {
         return TestResult::Fail("Navi22 entered Phoenix path");
     }
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     authority.revoke();
     // SAFETY: same backed register model; revoked capability must block all reads.
     let revoked = unsafe { Psp::new_navi22(&gpu, authority, &pool) };
@@ -857,7 +865,16 @@ fn psp_navi22_constructor_rejects_unmapped_vram() -> TestResult {
             _ => gpu.fb_bar.virt = 4096,
         }
         // SAFETY: no hardware writes, all tested reads backed by regs.
-        if unsafe { Psp::new_navi22(&gpu, Cap::bootstrap(), &pool) }.is_ok() {
+        if unsafe {
+            Psp::new_navi22(
+                &gpu,
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+                &pool,
+            )
+        }
+        .is_ok()
+        {
             return TestResult::Fail("unmapped or mismatched TMR pool accepted");
         }
         if pool.available() != 16 << 20 {
@@ -872,7 +889,15 @@ fn psp_navi22_constructor_rejects_unmapped_vram() -> TestResult {
     regs[0x2000 + 0x16fd] = 0x7ff;
     regs[0x2000 + 0x16e7] = 0x100;
     // SAFETY: as above.
-    if unsafe { Psp::new_navi22(&gpu, Cap::bootstrap(), &pool) }.is_err() {
+    if unsafe {
+        Psp::new_navi22(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            &pool,
+        )
+    }
+    .is_err()
+    {
         return TestResult::Fail("FB_LOCATION_TOP used as the aperture end");
     }
     TestResult::Pass
@@ -912,7 +937,15 @@ fn psp_navi48_gmc12_hdp6_and_target_isolation() -> TestResult {
             gpu.ip_blocks[1] = ip(discovery::HW_ID_NBIF, nbio, 2, 0xd20);
             let before = regs.clone();
             // SAFETY: array-backed registers; no device receives the unused pool.
-            let mut psp = unsafe { Psp::new_navi48(&gpu, Cap::bootstrap(), &pool) }.unwrap();
+            let mut psp = unsafe {
+                Psp::new_navi48(
+                    &gpu,
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                    &pool,
+                )
+            }
+            .unwrap();
             if psp.kind != Kind::Navi48(revision)
                 || psp.session.fb_base != 0x8_0000_0000
                 || psp.session.fb_offset != 0x1_0000_0000
@@ -955,7 +988,8 @@ fn psp_navi48_gmc12_hdp6_and_target_isolation() -> TestResult {
             }
             regs[0xd20 + 0x12d] = 0;
         }
-        let authority = Cap::bootstrap();
+        let authority =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         authority.revoke();
         // SAFETY: revoked constructor cannot access even the array-backed MMIO.
         if !matches!(
@@ -993,7 +1027,15 @@ fn psp_navi48_rejects_incompatible_or_ambiguous_discovery() -> TestResult {
         let available = pool.available();
         let before = regs.clone();
         // SAFETY: unsupported profiles must fail before MMIO or allocations.
-        if unsafe { Psp::new_navi48(&gpu, Cap::bootstrap(), &pool) }.is_ok()
+        if unsafe {
+            Psp::new_navi48(
+                &gpu,
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+                &pool,
+            )
+        }
+        .is_ok()
             || pool.available() != available
             || regs != before
         {
@@ -1017,14 +1059,19 @@ fn gddr6_navi48_constructor_keeps_vram_unmodified() -> TestResult {
         size: 4096,
     };
     // SAFETY: constructor only validates/allocates; run is never called.
-    let trainer =
-        unsafe { crate::amdgpu_gddr6::Trainer::new_navi48(&gpu, Cap::bootstrap(), exchange) }
-            .unwrap();
+    let trainer = unsafe {
+        crate::amdgpu_gddr6::Trainer::new_navi48(
+            &gpu,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            exchange,
+        )
+    }
+    .unwrap();
     if trainer.state() != crate::amdgpu_gddr6::State::Prepared || regs != before {
         return TestResult::Fail("PSP14 training touched VRAM before run");
     }
     drop(trainer);
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     // SAFETY: revoked construction fails before touching mappings.
     if !matches!(
@@ -1068,7 +1115,15 @@ fn rdna2_psp_constructor_resolves_every_asic_without_writes() -> TestResult {
             drop(s);
             let before = regs.clone();
             // SAFETY: register reads are backed by regs; no device memory is published.
-            let psp = unsafe { Psp::new_rdna2(&gpu, Cap::bootstrap(), &pool) }.unwrap();
+            let psp = unsafe {
+                Psp::new_rdna2(
+                    &gpu,
+                    Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
+                    &pool,
+                )
+            }
+            .unwrap();
             let io = &psp.session.engine.io;
             if psp.kind.rdna2_profile() != Some(profile)
                 || io.mp0 != 0x40000
@@ -1084,7 +1139,8 @@ fn rdna2_psp_constructor_resolves_every_asic_without_writes() -> TestResult {
                 );
             }
             drop(psp);
-            let authority = Cap::bootstrap();
+            let authority = Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             authority.revoke();
             // SAFETY: revoked authority prevents even construction-time register reads.
             if unsafe { Psp::new_rdna2(&gpu, authority, &pool) }.err() != Some(Error::Revoked) {
@@ -1130,7 +1186,15 @@ fn rdna2_psp_rejects_cross_chip_sos_smc_and_graphics_before_submission() -> Test
         let (pool, s) = session();
         drop(s);
         // SAFETY: inert register storage; tested entry points reject before device writes.
-        let mut psp = unsafe { Psp::new_rdna2(&gpu, Cap::bootstrap(), &pool) }.unwrap();
+        let mut psp = unsafe {
+            Psp::new_rdna2(
+                &gpu,
+                Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+                &pool,
+            )
+        }
+        .unwrap();
         let before = regs.clone();
         let free = pool.available();
         for other in crate::amdgpu_rdna2::PROFILES {

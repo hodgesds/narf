@@ -38,7 +38,7 @@ fn put_clips(cpu: &Cpu, at: usize, rects: &[[u16; 4]]) {
 /// One DIRTYFB admission: `None` when admitted, else its error.
 #[cfg(target_arch = "x86_64")]
 fn admit_dirty(queue: &queue::Queue, open: u64, arg: u64, cpu: &Cpu) -> Option<FsError> {
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let geometry = Geometry {
         width: 64,
         height: 32,
@@ -283,7 +283,7 @@ impl Backend for Probe {
     }
     fn present<'a>(
         &'a mut self,
-        _: Arc<crate::intel_gpu_gem::GemObject>,
+        _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         _: Geometry,
     ) -> FsFuture<'a, FlipStamp> {
         self.seen.push(Damage::Full);
@@ -291,7 +291,7 @@ impl Backend for Probe {
     }
     fn present_damaged<'a>(
         &'a mut self,
-        _: Arc<crate::intel_gpu_gem::GemObject>,
+        _: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         _: Geometry,
         damage: &'a Damage,
     ) -> FsFuture<'a, FlipStamp> {

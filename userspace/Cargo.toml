@@ -53,6 +53,10 @@ narf-linux-perf-uapi = { path = "../compat/linux-perf-uapi" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 narf-modules      = { path = "../modules" }
 narf-power        = { path = "../power" }
+# kexec execute quiesce: PCI park, IOMMU teardown, MADT AP list.
+narf-bus          = { path = "../bus" }
+narf-io           = { path = "../io" }
+narf-acpi         = { path = "../acpi" }
 # hidraw ABI tests: a CTAPHID authenticator behind a scripted HID transport.
 narf-ctap2        = { path = "../ctap2", optional = true }
 async-trait       = { version = "0.1", optional = true }

@@ -48,6 +48,13 @@ The shared snapshot cache and its lifetime are NARF policy. -->
 
 ## 3. Public interface
 
+Domain scoping (#4011 S4): the power monitor is declared in the
+ACPI domain (key 7); cooling callbacks nest their device domain
+(hwmon DRIVER_3, iwlwifi DRIVER_0, ACPI fans/devfreq ACPI) and
+critical thermal shutdown nests a FRAME crossing. AML evaluation
+nests ACPI whoever called it, with namespace/result allocation on
+the shared seam.
+
 `battery::enumerate()` lists every device whose `_HID` is one of
 `battery::BATTERY_HIDS` (`PNP0C0A`, and `MSHW0146` for the Surface Go 3),
 as Linux `battery_device_ids`; the sysfs bridge, the notify handlers and the
@@ -57,6 +64,12 @@ platform battery all enumerate through it.
 and type failures remain errors. `_BIX`/`_BIF`/`_BST` require integer numeric
 fields and a supported power unit; `_BIX` remains first with `_BIF` fallback.
 AC `_PSR` likewise requires an integer and preserves evaluation failure.
+`AmlError::InterpreterTimeout` (another evaluation held the interpreter)
+maps to the same retryable `battery::BatteryError::Timeout` /
+`ac::AcError::Timeout` as an EC timeout. Sysfs and the service retain their
+last good battery state for either timeout. `ExecutionLimit` remains a
+firmware evaluation failure: exhausting an executed method's budget must not
+be hidden as mere interpreter contention.
 AC carries Linux's `ac_dmi_table` quirks (`ac::quirks`, matched on the
 SMBIOS system vendor and product name): the Kodlix GK45 (`ac_only`) reads
 on-line without evaluating `_PSR`, and on the ThinkPad e530 an adapter

@@ -3361,3 +3361,159 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_chattr_moves_the_map_of_a_directory
 );
+
+// ── `O_TMPFILE` (`ext4_tmpfile`) ────────────────────────────────────
+
+/// The links `file` has.
+fn links(file: &Arc<dyn FileOps>) -> u32 {
+    file.inode_attrs().nlink
+}
+
+fn free_inodes<B: narf_block::BlockDevice + 'static>(
+    volume: &Arc<Ext2Volume<B>>,
+) -> Result<u64, &'static str> {
+    run(volume.statfs())
+        .map(|stat| stat.files_free)
+        .map_err(|_| "statfs failed")
+}
+
+/// A file of `O_TMPFILE` in the root directory that holds `body`.
+fn unnamed_file<B: narf_block::BlockDevice + 'static>(
+    volume: &Arc<Ext2Volume<B>>,
+    body: &[u8],
+) -> Result<Arc<dyn FileOps>, &'static str> {
+    let file = run(volume.root().tmpfile(0o640, 7, 8)).map_err(|_| "O_TMPFILE failed")?;
+    if run(file.write(0, body)) != Ok(body.len()) {
+        return Err("write failed");
+    }
+    Ok(file)
+}
+
+fn file_holds<B: narf_block::BlockDevice + 'static>(
+    volume: &Arc<Ext2Volume<B>>,
+    name: &str,
+    body: &[u8],
+) -> Result<(), &'static str> {
+    let file = run(volume.root().lookup_async(name)).map_err(|_| "lookup failed")?;
+    let mut read = vec![0u8; body.len() + 16];
+    let count = run(file.read(0, &mut read)).map_err(|_| "read failed")?;
+    if &read[..count] == body {
+        Ok(())
+    } else {
+        Err("the named file does not read back")
+    }
+}
+
+/// Without a name the file is on the orphan list, goes with its last close, and
+/// is released by the mount after a crash; `linkat` takes it off the list and
+/// makes it an ordinary file, over a crash too.
+fn tmpfile_and_the_orphan_list() -> Result<(), &'static str> {
+    let (device, volume) = journaled_rw_volume().ok_or("mount failed")?;
+    let root = volume.root();
+    if !root.supports_tmpfile() {
+        return Err("no O_TMPFILE on ext4");
+    }
+    let free = free_inodes(&volume)?;
+    let short = unnamed_file(&volume, b"short-lived")?;
+    let ino = short.ino() as u32;
+    if links(&short) != 0 || short.owners() != (7, 8) || short.stat().mode.perms != 0o640 {
+        return Err("the file was not born with its mode, its owner and no link");
+    }
+    if run(volume.last_orphan()) != Ok(ino) {
+        return Err("the unnamed file is not on the orphan list");
+    }
+    drop(short);
+    run(root.syncfs()).map_err(|_| "sync failed")?;
+    if run(volume.last_orphan()) != Ok(0) || free_inodes(&volume)? != free {
+        return Err("the closed file was not released");
+    }
+
+    let lost = unnamed_file(&volume, b"lost in a crash")?;
+    let kept = unnamed_file(&volume, b"kept over a crash")?;
+    run(root.syncfs()).map_err(|_| "sync failed")?;
+    run(root.link_node("kept", kept.clone())).map_err(|_| "linkat failed")?;
+    if links(&kept) != 1 || run(volume.last_orphan()) != Ok(lost.ino() as u32) {
+        return Err("the named file is still an orphan");
+    }
+    run(root.link_node("more", kept.clone())).map_err(|_| "a second linkat failed")?;
+    if links(&kept) != 2 {
+        return Err("the second name was not counted");
+    }
+    run(kept.fsync(false)).map_err(|_| "fsync failed")?;
+
+    let crashed = RamBlockDevice::from_image(512, device.snapshot());
+    let after = run(Ext2Volume::mount(crashed, DomainId::DRIVER_0)).map_err(|_| "remount")?;
+    if run(after.last_orphan()) != Ok(0) || free_inodes(&after)? != free - 1 {
+        return Err("the mount after a crash did not release the unnamed file");
+    }
+    file_holds(&after, "kept", b"kept over a crash")?;
+    file_holds(&after, "more", b"kept over a crash")?;
+
+    // Its handles gone, the named file stays.
+    drop(kept);
+    drop(lost);
+    run(root.syncfs()).map_err(|_| "sync failed")?;
+    file_holds(&volume, "kept", b"kept over a crash")
+}
+
+fn smoke_ext4_tmpfile_and_the_orphan_list() -> TestResult {
+    match tmpfile_and_the_orphan_list() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_tmpfile_and_the_orphan_list
+);
+
+/// `vfs_link` of an open file: `O_EXCL` keeps an unnamed one without a name,
+/// one whose names are gone gets no other, a taken name stays, and none
+/// crosses to another filesystem. Without a journal it works alike.
+fn tmpfile_names() -> Result<(), &'static str> {
+    let ext2 = |content: &[u8]| {
+        let image = crate::testing::hard_link_image(content);
+        run(Ext2Volume::mount(
+            RamBlockDevice::from_image(512, image),
+            DomainId::DRIVER_0,
+        ))
+        .map_err(|_| "ext2 mount failed")
+    };
+    let volume = ext2(b"data")?;
+    let other = ext2(b"other")?;
+    let root = volume.root();
+    let free = free_inodes(&volume)?;
+
+    let exclusive = unnamed_file(&volume, b"exclusive")?;
+    exclusive.forbid_first_link();
+    if run(root.link_node("excl", exclusive.clone())) != Err(FsError::NotFound) {
+        return Err("a file of O_EXCL got a name");
+    }
+    let file = unnamed_file(&volume, b"named")?;
+    if run(root.link_node("data", file.clone())) != Err(FsError::Busy) || links(&file) != 0 {
+        return Err("linkat replaced a name");
+    }
+    if run(other.root().link_node("far", file.clone())) != Err(FsError::CrossDevice) {
+        return Err("a name was made on another filesystem");
+    }
+    run(root.link_node("named", file.clone())).map_err(|_| "linkat failed")?;
+    file_holds(&volume, "named", b"named")?;
+    run(root.unlink("named")).map_err(|_| "unlink failed")?;
+    if run(root.link_node("late", file.clone())) != Err(FsError::NotFound) {
+        return Err("an unlinked file got a new name");
+    }
+    drop((exclusive, file));
+    run(root.syncfs()).map_err(|_| "sync failed")?;
+    if free_inodes(&volume)? != free {
+        return Err("the closed files were not released");
+    }
+    Ok(())
+}
+
+fn smoke_ext2_tmpfile_names() -> TestResult {
+    match tmpfile_names() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/fs/ext2/journal", smoke_ext2_tmpfile_names);

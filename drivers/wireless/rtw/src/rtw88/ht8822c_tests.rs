@@ -386,7 +386,8 @@ impl cases::Fixture for Case {
     }
     fn make(protected: bool, mcs: u8, sgi: bool, qualified: bool) -> Result<Self, &'static str> {
         let e = setup(protected, true, true, None)?;
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let ht = cases::elements(true);
         let beacon = {
             let mut peer = e.h.peer.lock();

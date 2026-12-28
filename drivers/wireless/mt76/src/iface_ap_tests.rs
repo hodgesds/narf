@@ -61,7 +61,9 @@ pub(crate) fn bind_profile(
         .register(&authority, RegisteredIface(iface.clone()))
         .map_err(|_| "concrete registry grant")?;
     *iface.registration_cap.lock() = Some(cap);
-    let daemon = Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap();
+    let daemon =
+        Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let admin =
         narf_net::stack::control_registered(&narf_net::stack::StackAttach { iface: cap, daemon })
             .map_err(|_| "concrete delegated administration")?

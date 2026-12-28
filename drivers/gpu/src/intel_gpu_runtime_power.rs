@@ -9,12 +9,7 @@
 //! bounded request; the card worker executes it outside the GT mutex. Policy
 //! selection is distinct from live active/suspended state and callback errors.
 
-use alloc::{
-    format,
-    string::String,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{format, string::String, sync::Arc};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::{
     sysfs::{get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Kobject},
@@ -59,7 +54,9 @@ pub(crate) struct Control {
     auto_eligible: bool,
     state: IrqSafeSpinLock<State>,
 }
-static CONTROLS: IrqSafeSpinLock<Vec<(u32, Weak<Control>)>> = IrqSafeSpinLock::new(Vec::new());
+static CONTROLS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, narf_lib::tcb_arena::TcbWeak<Control>)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 impl Control {
     pub(crate) fn register(
@@ -67,11 +64,11 @@ impl Control {
         device: Arc<RuntimePmDevice>,
         epoch: Arc<AtomicU64>,
         auto_eligible: bool,
-    ) -> Arc<Self> {
+    ) -> narf_lib::tcb_arena::TcbArc<Self> {
         // This mailbox owns `control` / `autosuspend_delay_ms`; the generic
         // drivers/base/power group of the same function refuses its stores.
         narf_power::runtime_pm_sysfs::claim_policy(&device);
-        let control = Arc::new(Self {
+        let control = narf_lib::tcb_arena::TcbArc::new(Self {
             device,
             epoch,
             auto_eligible,
@@ -87,9 +84,12 @@ impl Control {
         let old = {
             let mut controls = CONTROLS.lock();
             if let Some(slot) = controls.iter_mut().find(|(card, _)| *card == index) {
-                Some(core::mem::replace(&mut slot.1, Arc::downgrade(&control)))
+                Some(core::mem::replace(
+                    &mut slot.1,
+                    narf_lib::tcb_arena::TcbArc::downgrade(&control),
+                ))
             } else {
-                controls.push((index, Arc::downgrade(&control)));
+                controls.push((index, narf_lib::tcb_arena::TcbArc::downgrade(&control)));
                 None
             }
         };
@@ -292,7 +292,7 @@ impl Drop for Applying<'_> {
         }
     }
 }
-fn lookup(index: u32) -> Option<Arc<Control>> {
+fn lookup(index: u32) -> Option<narf_lib::tcb_arena::TcbArc<Control>> {
     CONTROLS
         .lock()
         .iter()
@@ -316,7 +316,7 @@ pub(crate) fn populate_card(index: u32, parent: &Arc<Kobject>) {
 }
 fn populate(
     node: &Kobject,
-    resolve: impl Fn() -> Option<Arc<Control>> + Clone + Send + Sync + 'static,
+    resolve: impl Fn() -> Option<narf_lib::tcb_arena::TcbArc<Control>> + Clone + Send + Sync + 'static,
 ) {
     if node.has_attr(narf_power::runtime_pm_sysfs::DRIVER_GROUP_MARKER) {
         return;

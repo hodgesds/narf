@@ -25,7 +25,7 @@ fn run<T>(future: impl Future<Output = T>) -> T {
 const BAR: u64 = 0xdead_0000_0000;
 
 struct Pci {
-    power: IrqSafeSpinLock<PciPowerState>,
+    power: SharedRegistryLock<PciPowerState>,
     accesses: AtomicU32,
     env: Arc<ManualEnv>,
 }
@@ -118,7 +118,7 @@ impl Fixture {
             registry.pipe_lit(BAR, 0);
         }
         let pci = Arc::new(Pci {
-            power: IrqSafeSpinLock::new(PciPowerState::D0),
+            power: SharedRegistryLock::new(PciPowerState::D0),
             accesses: AtomicU32::new(0),
             env: env.clone(),
         });

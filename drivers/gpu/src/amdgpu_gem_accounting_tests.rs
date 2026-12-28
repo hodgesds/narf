@@ -52,7 +52,7 @@ fn create(
     pages: u64,
     domains: u32,
     flags: u32,
-) -> Result<Arc<GemObject>, FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
     let mut request = [0u8; 32];
     request[..8].copy_from_slice(&(pages * PAGE).to_le_bytes());
     request[8..16].copy_from_slice(&PAGE.to_le_bytes());
@@ -86,7 +86,7 @@ fn accounting_names_the_heap_its_holders_and_its_pins() -> TestResult {
     if b.import(&a1).is_err() {
         return TestResult::Fail("import");
     }
-    let Ok(pin) = a1.pin_scanout() else {
+    let Ok(pin) = crate::amdgpu_gem::GemObject::pin_scanout(&a1) else {
         return TestResult::Fail("pin");
     };
 
@@ -188,7 +188,7 @@ fn full_heap_falls_back_to_system_pages_or_is_refused_and_counted() -> TestResul
         if object.system() {
             return TestResult::Fail("fill landed outside VRAM");
         }
-        match object.pin_scanout() {
+        match crate::amdgpu_gem::GemObject::pin_scanout(&object) {
             Ok(pin) => pins.push(pin),
             Err(_) => return TestResult::Fail("pin"),
         }
@@ -295,9 +295,9 @@ fn a_walk_copies_the_handles_out_and_counts_with_the_table_free() -> TestResult 
     }
     let candidates = eviction_candidates(CARD);
     if candidates.len() != 3
-        || !Arc::ptr_eq(&candidates[0], &first)
-        || !Arc::ptr_eq(&candidates[1], &second)
-        || !Arc::ptr_eq(&candidates[2], &third)
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&candidates[0], &first)
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&candidates[1], &second)
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(&candidates[2], &third)
     {
         return TestResult::Fail("eviction candidates are not each buffer once, coldest first");
     }
@@ -325,7 +325,9 @@ fn a_failure_is_reported_with_the_placement_gate_released() -> TestResult {
     // to system pages.
     let mut pins = Vec::new();
     for _ in 0..2 {
-        match create(&state, 1, vram, 0).and_then(|object| object.pin_scanout()) {
+        match create(&state, 1, vram, 0)
+            .and_then(|object| crate::amdgpu_gem::GemObject::pin_scanout(&object))
+        {
             Ok(pin) => pins.push(pin),
             Err(_) => return TestResult::Fail("fill"),
         }

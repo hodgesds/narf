@@ -1104,7 +1104,8 @@ mod provision_tests {
                 cfg_phys: narf_memory::PhysAddr::new(0),
             },
         };
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         cap.revoke();
         let registers = MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
@@ -1307,7 +1308,8 @@ mod provision_tests {
                 _ => unreachable!(),
             },
         };
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         cap.revoke();
         if probe(device, cap) != Err(narf_bus::ProbeError::BadDevice) || is_probed() {
             return TestResult::Fail("EE quarantined function was re-probed");

@@ -96,6 +96,11 @@ fn squashfs_fstype_builder(source: &str, options: &str) -> Result<Arc<dyn FsInst
     }
     let name = source.strip_prefix("/dev/").unwrap_or(source);
     let dev = narf_block::find_block_device(name).ok_or(FsError::NotFound)?;
+    narf_filesystem::fs_registry::check_disk_blocks(
+        &*dev,
+        4096,
+        format_args!("squashfs: unable to set blocksize"),
+    )?;
     squashfs_factory(dev)
 }
 

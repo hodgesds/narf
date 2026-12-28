@@ -190,12 +190,15 @@ pub struct ConntrackSnapshot {
     pub l3proto: &'static str,
     /// 2 for IPv4, 10 for IPv6 (Linux AF_INET / AF_INET6).
     pub l3proto_num: u8,
-    /// "tcp", "udp", "icmp", ...
+    /// "tcp", "udp", "icmp", "icmpv6", ... or "unknown".
     pub l4proto: &'static str,
     /// IPPROTO number (6=tcp, 17=udp, 1=icmp).
     pub l4proto_num: u8,
     pub timeout: u32,
+    /// The state of a TCP connection; empty for any other flow.
     pub state: &'static str,
+    /// The ports of TCP and UDP; for ICMP `sport` has the type and the code of
+    /// the message and `dport` its identifier, and so for ICMPv6.
     pub orig_src: IpAddr,
     pub orig_dst: IpAddr,
     pub orig_sport: u16,
@@ -278,8 +281,9 @@ pub struct SnmpMib {
     pub tcp_in_errs: u64,
     pub tcp_out_rsts: u64,
     pub tcp_in_csum_errors: u64,
-    /// The `TcpExt` counters the stack keeps (`net::tcp::mib`), by their
-    /// name in `/proc/net/netstat`.
+    /// The `TcpExt` counters the stack keeps (`net::tcp::mib`, and
+    /// `net::sk_mem` those about memory), by their name in
+    /// `/proc/net/netstat`.
     pub tcp_ext: Vec<(&'static str, u64)>,
 
     // UDP
@@ -291,6 +295,10 @@ pub struct SnmpMib {
     pub udp_sndbuf_errors: u64,
     pub udp_in_csum_errors: u64,
     pub udp_ignored_multi: u64,
+    pub udp_mem_errors: u64,
+    pub udp6_in_errors: u64,
+    pub udp6_rcvbuf_errors: u64,
+    pub udp6_mem_errors: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -379,6 +387,7 @@ static IPV6_IFADDR_HOOK: AtomicUsize = AtomicUsize::new(0);
 static IPV6_ROUTE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static CONNTRACK_HOOK: AtomicUsize = AtomicUsize::new(0);
 static CONNTRACK_COUNT: OnceLock<fn(u64) -> usize> = OnceLock::new();
+static SOCK_MEM: OnceLock<fn(u64) -> SockMem> = OnceLock::new();
 static SNMP_HOOK: AtomicUsize = AtomicUsize::new(0);
 static IGMP_HOOK: AtomicUsize = AtomicUsize::new(0);
 static IGMP6_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -390,6 +399,33 @@ static RAW6_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// network namespace.
 pub fn install_conntrack_count(count: fn(u64) -> usize) {
     let _ = CONNTRACK_COUNT.set(count);
+}
+
+/// What `/proc/net/sockstat` and `sockstat6` show of the memory of sockets and
+/// fragments.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SockMem {
+    /// Pages held by the TCP and the UDP sockets of all namespaces.
+    pub tcp: u64,
+    pub udp: u64,
+    /// TCP sockets of all namespaces, and those that no process has any more.
+    pub tcp_sockets: u64,
+    pub tcp_orphans: u64,
+    /// Datagrams of the namespace that wait for more fragments, and their
+    /// bytes.
+    pub frag4: (usize, usize),
+    pub frag6: (usize, usize),
+}
+
+/// Install the source of [`SockMem`].
+pub fn install_sock_mem(sock_mem: fn(u64) -> SockMem) {
+    let _ = SOCK_MEM.set(sock_mem);
+}
+
+fn sock_mem(namespace: u64) -> SockMem {
+    SOCK_MEM
+        .get()
+        .map_or_else(SockMem::default, |sock_mem| sock_mem(namespace))
 }
 
 /// Install the per-subsystem snapshot hooks. Called by the net
@@ -791,6 +827,7 @@ fn render_sockstat(namespace: u64) -> Vec<u8> {
     let tcp = tcp_snapshot(namespace);
     let udp = udp_snapshot(namespace);
     let raw = raw_snapshot(namespace);
+    let mem = sock_mem(namespace);
     let tcp_inuse = tcp.iter().filter(|t| t.state_code != 0x06).count();
     let tcp_tw = tcp.len().saturating_sub(tcp_inuse);
     let used = tcp
@@ -801,13 +838,13 @@ fn render_sockstat(namespace: u64) -> Vec<u8> {
     let _ = writeln!(s, "sockets: used {used}");
     let _ = writeln!(
         s,
-        "TCP: inuse {tcp_inuse} orphan 0 tw {tcp_tw} alloc {} mem 0",
-        tcp.len()
+        "TCP: inuse {tcp_inuse} orphan {} tw {tcp_tw} alloc {} mem {}",
+        mem.tcp_orphans, mem.tcp_sockets, mem.tcp
     );
-    let _ = writeln!(s, "UDP: inuse {} mem 0", udp.len());
+    let _ = writeln!(s, "UDP: inuse {} mem {}", udp.len(), mem.udp);
     let _ = writeln!(s, "UDPLITE: inuse 0");
     let _ = writeln!(s, "RAW: inuse {}", raw.len());
-    let _ = writeln!(s, "FRAG: inuse 0 memory 0");
+    let _ = writeln!(s, "FRAG: inuse {} memory {}", mem.frag4.0, mem.frag4.1);
     s.into_bytes()
 }
 
@@ -818,7 +855,8 @@ fn render_sockstat6(namespace: u64) -> Vec<u8> {
     let _ = writeln!(s, "UDP6: inuse {}", udp6_snapshot(namespace).len());
     let _ = writeln!(s, "UDPLITE6: inuse 0");
     let _ = writeln!(s, "RAW6: inuse {}", raw6_snapshot(namespace).len());
-    let _ = writeln!(s, "FRAG6: inuse 0 memory 0");
+    let frag6 = sock_mem(namespace).frag6;
+    let _ = writeln!(s, "FRAG6: inuse {} memory {}", frag6.0, frag6.1);
     s.into_bytes()
 }
 
@@ -1016,7 +1054,12 @@ Icmp6OutErrors                 {}\n\
 Udp6InDatagrams                {}\n\
 Udp6NoPorts                    {}\n\
 Udp6InErrors                   {}\n\
-Udp6OutDatagrams               {}\n",
+Udp6OutDatagrams               {}\n\
+Udp6RcvbufErrors               {}\n\
+Udp6SndbufErrors               0\n\
+Udp6InCsumErrors               0\n\
+Udp6IgnoredMulti               0\n\
+Udp6MemErrors                  {}\n",
         m.ip_in_receives,
         m.ip_in_hdr_errors,
         m.ip_in_addr_errors,
@@ -1033,8 +1076,10 @@ Udp6OutDatagrams               {}\n",
         m.icmp_out_errors,
         m.udp_in_datagrams,
         m.udp_no_ports,
-        m.udp_in_errors,
+        m.udp6_in_errors,
         m.udp_out_datagrams,
+        m.udp6_rcvbuf_errors,
+        m.udp6_mem_errors,
     )
     .into_bytes()
 }
@@ -1301,11 +1346,11 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
     // UDP MIB
     let _ = writeln!(
         s,
-        "Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti",
+        "Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti MemErrors",
     );
     let _ = writeln!(
         s,
-        "Udp: {} {} {} {} {} {} {} {}",
+        "Udp: {} {} {} {} {} {} {} {} {}",
         m.udp_in_datagrams,
         m.udp_no_ports,
         m.udp_in_errors,
@@ -1314,6 +1359,7 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
         m.udp_sndbuf_errors,
         m.udp_in_csum_errors,
         m.udp_ignored_multi,
+        m.udp_mem_errors,
     );
     s.into_bytes()
 }
@@ -1361,8 +1407,7 @@ fn render_nf_conntrack(namespace: u64) -> Vec<u8> {
             "{:<8} {} {:<8} {} {} ",
             ct.l3proto, ct.l3proto_num, ct.l4proto, ct.l4proto_num, ct.timeout,
         );
-        // `tcp_print_conntrack`; other protocols have no state to show.
-        if ct.l4proto_num == 6 {
+        if !ct.state.is_empty() {
             let _ = write!(s, "{} ", ct.state);
         }
         print_tuple(
@@ -1404,7 +1449,7 @@ pub enum TableNamespace {
 }
 
 impl TableNamespace {
-    fn id(&self) -> u64 {
+    pub(super) fn id(&self) -> u64 {
         match self {
             Self::Initial => 0,
             Self::Private(namespace, _) => namespace.ns_id(),
@@ -1427,7 +1472,7 @@ pub fn install_namespace_resolver(resolve: NamespaceResolver) {
     let _ = NAMESPACE_RESOLVER.set(resolve);
 }
 
-fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
+pub(super) fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
     match NAMESPACE_RESOLVER.get() {
         Some(resolve) => resolve(target),
         None => target.is_none().then_some(TableNamespace::Initial),
@@ -1757,10 +1802,32 @@ fn smoke_sockstat_linux_shape_and_counts() -> TestResult {
     let ok = install_tcp_then(snap, || {
         let body = render_sockstat(0);
         let text = core::str::from_utf8(&body).unwrap_or("");
+        let line = |name: &str| -> Vec<&str> {
+            text.lines()
+                .find(|line| line.starts_with(name))
+                .map_or_else(Vec::new, |line| line.split_whitespace().collect())
+        };
+        // What the machine has beside this connection is counted too.
         text.starts_with("sockets: used ")
-            && text.contains("TCP: inuse 1 orphan 0 tw 0 alloc 1 mem 0\n")
+            && matches!(
+                line("TCP: ")[..],
+                [
+                    _,
+                    "inuse",
+                    "1",
+                    "orphan",
+                    _,
+                    "tw",
+                    "0",
+                    "alloc",
+                    _,
+                    "mem",
+                    _
+                ]
+            )
+            && matches!(line("UDP: ")[..], [_, "inuse", _, "mem", _])
             && text.contains("UDPLITE: inuse 0\n")
-            && text.ends_with("FRAG: inuse 0 memory 0\n")
+            && matches!(line("FRAG: ")[..], [_, "inuse", _, "memory", _])
     });
     if ok {
         TestResult::Pass
@@ -2063,6 +2130,7 @@ kernel_test_in!(
     smoke_snmp_tcp_has_15_standard_counters
 );
 
+/// The lines are those of Linux, to the space.
 fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
     static FAKE_CT: IrqSafeSpinLock<Vec<ConntrackSnapshot>> = IrqSafeSpinLock::new(Vec::new());
     let flow = ConntrackSnapshot {

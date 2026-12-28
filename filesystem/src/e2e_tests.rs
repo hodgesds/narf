@@ -630,7 +630,9 @@ fn smoke_e2e_efi_mount_visible_inside_installed_root() -> TestResult {
     if let Ok(handle) = root_handle {
         let _ = registry().unmount(&handle, "/mnt");
     }
-    let cleanup: Cap<MountPoint, Write> = Cap::<MountPoint, Write>::bootstrap();
+    let cleanup: Cap<MountPoint, Write> =
+        Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let _ = registry().unmount(&cleanup, INSTALLED_ROOT_EFI_SYSTEM_PARTITION_MOUNTPOINT);
     let _ = registry().unmount(&cleanup, EFI_SYSTEM_PARTITION_MOUNTPOINT);
     __reset_for_test();

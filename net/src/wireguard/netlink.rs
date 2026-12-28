@@ -31,7 +31,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use zeroize::Zeroize;
@@ -39,9 +38,10 @@ use zeroize::Zeroize;
 use super::addr::{Endpoint, AF_INET, AF_INET6};
 use super::allowedips::AllowedIp;
 use super::device::{
-    self, by_ifindex, DeviceSnapshot, PeerSnapshot, WgDevice, EBADR, EINVAL, ENODEV, EOPNOTSUPP,
-    EPERM, EPFNOSUPPORT,
+    self, by_uid, DeviceSnapshot, PeerPlace, PeerSnapshot, WgDevice, EBADR, EINVAL, ENODEV,
+    EOPNOTSUPP, EPERM, EPFNOSUPPORT,
 };
+use crate::iface::DevUid;
 use crate::netlink_generic::{
     DumpSkb, GenlFamily, GenlOperation, GenlReply, NetlinkCallback, RequestContext,
     GENL_UNS_ADMIN_PERM,
@@ -312,9 +312,10 @@ pub fn ensure_registered() {
         handler: no_context_handler,
     }) {
         let _ = crate::netlink_generic::register_context_handler(WG_GENL_ID, handle);
-        let _ = crate::netlink_generic::register_dump_handler(
+        let _ = crate::netlink_generic::register_dump(
             WG_GENL_ID,
             WG_CMD_GET_DEVICE,
+            Some(get_device_start),
             get_device_dumpit,
         );
     }
@@ -322,7 +323,10 @@ pub fn ensure_registered() {
 
 /// `lookup_interface`: exactly one of ifindex / ifname, in the requester's
 /// namespace, of kind `wireguard`.
-fn lookup_interface(tb: &[Option<&[u8]>], ctx: &RequestContext<'_>) -> Result<Arc<WgDevice>, i32> {
+fn lookup_interface(
+    tb: &[Option<&[u8]>],
+    ctx: &RequestContext<'_>,
+) -> Result<narf_lib::tcb_arena::TcbArc<WgDevice>, i32> {
     let ifindex = tb[usize::from(WGDEVICE_A_IFINDEX)];
     let ifname = tb[usize::from(WGDEVICE_A_IFNAME)];
     if ifindex.is_some() == ifname.is_some() {
@@ -333,10 +337,10 @@ fn lookup_interface(tb: &[Option<&[u8]>], ctx: &RequestContext<'_>) -> Result<Ar
     } else {
         ifname
             .and_then(ifname_of)
-            .and_then(|n| crate::iface::lookup_in(ctx.net_ns_id, n))
+            .and_then(|n| crate::iface::dev_get_by_name(ctx.net_ns_id, n))
     };
     let netdev = netdev.ok_or(ENODEV)?;
-    by_ifindex(netdev.ifindex).ok_or(EOPNOTSUPP)
+    by_uid(netdev.uid).ok_or(EOPNOTSUPP)
 }
 
 fn handle(
@@ -360,7 +364,7 @@ fn handle(
 // ── WG_CMD_GET_DEVICE ───────────────────────────────────────────────────
 
 /// `cb->args` layout of a dump in progress.
-const ARG_IFINDEX: usize = 0;
+const ARG_DEV: usize = 0;
 /// [`PHASE_HEAD`] (nothing sent yet), [`PHASE_PEERS`] or [`PHASE_DONE`].
 const ARG_PHASE: usize = 1;
 const PHASE_HEAD: u64 = 0;
@@ -368,12 +372,10 @@ const PHASE_PEERS: u64 = 1;
 const PHASE_DONE: u64 = 2;
 /// The id of the last peer dumped completely (`ctx->next_peer`).
 const ARG_CURSOR: usize = 2;
-/// The allowed-IPs generation while a peer is split (`allowedips_seq`).
-const ARG_AIP_SEQ: usize = 3;
-/// The allowed IP to resume at (`next_allowedip`), as a position.
-const ARG_AIP_POS: usize = 4;
-/// The peer whose allowed IPs are being continued (0: none).
-const ARG_AIP_PEER: usize = 5;
+/// The peer whose allowed IPs are being continued (0: none), and the last of them
+/// that was dumped (`next_allowedip`).
+const ARG_AIP_PEER: usize = 3;
+const ARG_AIP: usize = 4;
 
 fn put_allowedip(out: &mut Attrs, ip: &AllowedIp) {
     let mut a = Attrs::default();
@@ -423,7 +425,7 @@ fn device_head(d: &DeviceSnapshot) -> Attrs {
     a.put(WGDEVICE_A_LISTEN_PORT, &d.listen_port.to_ne_bytes());
     a.put(WGDEVICE_A_FWMARK, &d.fwmark.to_ne_bytes());
     a.put(WGDEVICE_A_IFINDEX, &d.ifindex.to_ne_bytes());
-    let mut name = Vec::from(d.name.as_bytes());
+    let mut name = Vec::from(crate::iface::ifname_of(&d.name).as_bytes());
     name.push(0);
     a.put(WGDEVICE_A_IFNAME, &name);
     if let (Some(private), Some(public)) = (&d.private_key, &d.public_key) {
@@ -433,34 +435,53 @@ fn device_head(d: &DeviceSnapshot) -> Attrs {
     a
 }
 
-/// `wg_get_device_start` + `wg_get_device_dumpit`: one message per pass,
-/// the device's attributes in the first, then as many peers as fit; a
-/// peer whose allowed IPs do not fit is continued in the next message
-/// (its public key repeated), unless the allowed IPs changed meanwhile.
-fn get_device_dumpit(
+/// `wg_get_device_start`.
+fn get_device_start(
     _: u8,
     raw: &[u8],
-    skb: &mut DumpSkb,
     cb: &mut NetlinkCallback,
     ctx: RequestContext<'_>,
 ) -> Result<(), i32> {
-    if cb.args[ARG_PHASE] == PHASE_DONE {
-        return Ok(());
-    }
     if !ctx.capable {
         return Err(EPERM);
     }
-    let dev = if cb.args[ARG_IFINDEX] == 0 {
-        let tb = parse(raw, &DEVICE_POLICY)?;
-        let dev = lookup_interface(&tb, &ctx)?;
-        cb.args[ARG_IFINDEX] = u64::from(dev.ifindex);
-        dev
-    } else {
-        by_ifindex(cb.args[ARG_IFINDEX] as u32).ok_or(ENODEV)?
-    };
-    let snap = dev.snapshot();
-    cb.seq = snap.update_gen;
+    let tb = parse(raw, &DEVICE_POLICY)?;
+    let dev = lookup_interface(&tb, &ctx)?;
+    cb.args[ARG_DEV] = u64::from(dev.uid.raw());
+    Ok(())
+}
+
+/// `wg_get_device_dump`: one message per pass, the device's attributes in the
+/// first, then as many peers as fit; a peer whose allowed IPs do not fit is
+/// continued in the next message (its public key repeated).
+fn get_device_dumpit(
+    _: u8,
+    _: &[u8],
+    skb: &mut DumpSkb<'_>,
+    cb: &mut NetlinkCallback,
+    _: RequestContext<'_>,
+) -> Result<(), i32> {
+    let dev = by_uid(DevUid::from_raw(cb.args[ARG_DEV] as u32));
+    if cb.args[ARG_PHASE] == PHASE_DONE {
+        if let Some(dev) = dev {
+            cb.seq = dev.update_gen();
+        }
+        return Ok(());
+    }
+    let dev = dev.ok_or(ENODEV)?;
     let room = skb.tailroom();
+    let place = PeerPlace {
+        peer: cb.args[ARG_CURSOR],
+        ip_of: cb.args[ARG_AIP_PEER],
+        ip: cb.args[ARG_AIP],
+    };
+    let snap = dev.snapshot(place, room);
+    cb.seq = snap.update_gen;
+    if snap.ended {
+        // The peer it stopped at was removed: the listing ends.
+        cb.args[ARG_PHASE] = PHASE_DONE;
+        return Ok(());
+    }
     let fresh = cb.args[ARG_PHASE] == PHASE_HEAD;
     let mut msg = if fresh {
         device_head(&snap)
@@ -468,106 +489,70 @@ fn get_device_dumpit(
         Attrs::default()
     };
 
-    // Where this pass starts: after the cursor; a cursor peer that went
-    // away ends the dump (the generation tells userspace to retry).
-    let start = if cb.args[ARG_CURSOR] == 0 {
-        Some(0)
-    } else {
-        snap.peers
-            .iter()
-            .position(|p| p.id == cb.args[ARG_CURSOR])
-            .map(|i| i + 1)
-    };
-    if start.is_none() {
-        // The peer the last message ended at is gone: end here; the
-        // changed generation marks the dump inconsistent.
-        cb.args[ARG_PHASE] = PHASE_DONE;
-        return Ok(());
-    }
     let mut done = true;
     let mut peers = Attrs::default();
-    let mut cursor = cb.args[ARG_CURSOR];
-    let mut cont: Option<(u64, u64, u64)> = None;
-    if let Some(start) = start {
-        for p in &snap.peers[start..] {
-            let continuing = cb.args[ARG_AIP_PEER] == p.id;
-            let head = peer_head(p, continuing);
-            let base = msg.len() + attr_size(peers.len());
-            if base + attr_size(head.len()) > room {
+    let mut next = PeerPlace {
+        peer: place.peer,
+        ..PeerPlace::default()
+    };
+    for p in &snap.peers {
+        let head = peer_head(p, place.ip_of == p.id);
+        let base = msg.len() + attr_size(peers.len());
+        if base + attr_size(head.len()) > room {
+            done = false;
+            if place.ip_of == p.id {
+                next = place;
+            }
+            break;
+        }
+        let mut list = Attrs::default();
+        for (at, ip) in &p.allowed_ips {
+            let mut one = Attrs::default();
+            put_allowedip(&mut one, ip);
+            let size = base + attr_size(head.len() + attr_size(list.len() + one.len()));
+            if size > room {
                 done = false;
+                next.ip_of = p.id;
                 break;
             }
-            let first = if continuing {
-                if cb.args[ARG_AIP_SEQ] != snap.allowedips_seq {
-                    // The allowed IPs changed under the split: stop listing
-                    // them (`goto no_allowedips`).
-                    p.allowed_ips.len()
-                } else {
-                    cb.args[ARG_AIP_POS] as usize
-                }
-            } else {
-                0
-            };
-            let mut list = Attrs::default();
-            let mut next = first;
-            let mut partial = false;
-            for ip in p.allowed_ips.iter().skip(first) {
-                let mut one = Attrs::default();
-                put_allowedip(&mut one, ip);
-                let size = base + attr_size(head.len() + attr_size(list.len() + one.len()));
-                if size > room {
-                    partial = true;
-                    break;
-                }
-                list.0.extend_from_slice(&one.0);
-                next += 1;
-            }
-            let mut peer = head;
-            if first < p.allowed_ips.len() {
-                peer.nest(WGPEER_A_ALLOWEDIPS, &list.0);
-            }
-            peers.nest(0, &peer.0);
-            if partial {
-                cont = Some((p.id, next as u64, snap.allowedips_seq));
-                done = false;
-                break;
-            }
-            cursor = p.id;
+            list.0.extend_from_slice(&one.0);
+            next.ip = *at;
         }
-        if !peers.is_empty() {
-            msg.nest(WGDEVICE_A_PEERS, &peers.0);
+        let mut peer = head;
+        if !p.allowed_ips.is_empty() {
+            peer.nest(WGPEER_A_ALLOWEDIPS, &list.0);
         }
+        peers.nest(0, &peer.0);
+        if !done {
+            if list.is_empty() {
+                // Those behind the message before are still to come.
+                next.ip = if place.ip_of == p.id { place.ip } else { 0 };
+            }
+            break;
+        }
+        next = PeerPlace {
+            peer: p.id,
+            ..PeerPlace::default()
+        };
     }
     if !done && !fresh && peers.is_empty() {
-        // Not even one peer fits an empty message: no progress is
-        // possible.
+        // Not even one peer fits an empty message.
         return Err(EMSGSIZE);
+    }
+    if !peers.is_empty() {
+        msg.nest(WGDEVICE_A_PEERS, &peers.0);
     }
     let reply = GenlReply {
         command: WG_CMD_GET_DEVICE,
         attrs: msg.0,
     };
-    if !skb.put(cb, reply, true) {
+    if !skb.put(cb, &reply, true) {
         return Err(EMSGSIZE);
     }
-    if done {
-        cb.args[ARG_PHASE] = PHASE_DONE;
-        return Ok(());
-    }
-    cb.args[ARG_PHASE] = PHASE_PEERS;
-    cb.args[ARG_CURSOR] = cursor;
-    match cont {
-        Some((peer, pos, seq)) => {
-            cb.args[ARG_AIP_PEER] = peer;
-            cb.args[ARG_AIP_POS] = pos;
-            cb.args[ARG_AIP_SEQ] = seq;
-        }
-        None => {
-            cb.args[ARG_AIP_PEER] = 0;
-            cb.args[ARG_AIP_POS] = 0;
-            cb.args[ARG_AIP_SEQ] = 0;
-        }
-    }
+    cb.args[ARG_PHASE] = if done { PHASE_DONE } else { PHASE_PEERS };
+    cb.args[ARG_CURSOR] = next.peer;
+    cb.args[ARG_AIP_PEER] = next.ip_of;
+    cb.args[ARG_AIP] = next.ip;
     Ok(())
 }
 
@@ -606,7 +591,7 @@ fn set_device(raw: &[u8], ctx: &RequestContext<'_>) -> Result<(), i32> {
     }
     if let Some(k) = tb[usize::from(WGDEVICE_A_PRIVATE_KEY)].and_then(key_of) {
         let mut k = zeroize::Zeroizing::new(k);
-        dev.set_private_key(&k);
+        WgDevice::set_private_key(&dev, &k);
         k.zeroize();
     }
     if let Some(peers) = tb[usize::from(WGDEVICE_A_PEERS)] {
@@ -620,7 +605,7 @@ fn set_device(raw: &[u8], ctx: &RequestContext<'_>) -> Result<(), i32> {
 
 /// `set_peer`.
 fn set_peer(
-    dev: &Arc<WgDevice>,
+    dev: &narf_lib::tcb_arena::TcbArc<WgDevice>,
     tb: &[Option<&[u8]>; WGPEER_A_MAX as usize + 1],
 ) -> Result<(), i32> {
     let public_key = tb[usize::from(WGPEER_A_PUBLIC_KEY)]
@@ -647,7 +632,7 @@ fn set_peer(
             if dev.is_own_public_key(&public_key) {
                 return Ok(());
             }
-            dev.create_peer(&public_key, psk.as_deref())?
+            WgDevice::create_peer(dev, &public_key, psk.as_deref())?
         }
     };
     if flags & WGPEER_F_REMOVE_ME != 0 {

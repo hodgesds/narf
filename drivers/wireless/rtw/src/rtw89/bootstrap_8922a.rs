@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained one-shot native RTL8922AE closed bootstrap.
@@ -21,7 +23,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::{id::DomainId, mutex::Mutex, sync::IrqSafeSpinLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,7 +325,10 @@ impl Supervisor {
         self.current()?;
         // Still unpublished, so an allocation failure can normally drop these
         // fresh maps. After adopt, every path retains them through uncertainty.
-        let storage = storage()?;
+        let dma_device =
+            narf_bus::dma::configure_masked(&self.device, super::tx_8922a::BUFFER_DMA_MASK)
+                .map_err(|_| Error::Memory)?;
+        let storage = storage(&dma_device)?;
         let factory = runtime
             .factory
             .as_ref()
@@ -350,8 +355,9 @@ impl Supervisor {
         let prepared = runtime.prepared.as_mut().ok_or(Error::Identity)?;
         // SAFETY: exact original live BAR/current authority, complete original
         // DMA owner retained above; no competing reset/removal/producer.
-        let mut dma_port =
-            unsafe { dma::Native::new(region, &self.authority) }.cancel_with(&self.removed);
+        let mut dma_port = unsafe { dma::Native::new(region, &self.authority) }
+            .with_device(&self.device)
+            .cancel_with(&self.removed);
         prepared.reset_program(&mut dma_port).map_err(Error::Dma)?;
         self.stage(Stage::Rings);
         // Select/authenticate both actual suits before granting PCI DMA.
@@ -459,9 +465,9 @@ fn select_firmware_plans(
     );
     Ok((normal, bb))
 }
-fn storage() -> Result<dma::Storage<DmaBuffer>, Error> {
+fn storage(dma: &narf_io::DmaDevice) -> Result<dma::Storage<DmaBuffer>, Error> {
     let allocate = |length| {
-        alloc_coherent_masked(length, DomainId::DRIVER_0, super::tx_8922a::BUFFER_DMA_MASK)
+        dma.alloc_coherent_masked(length, DomainId::DRIVER_0, super::tx_8922a::BUFFER_DMA_MASK)
             .map_err(|_| Error::Memory)
     };
     let mut tx = Vec::new();
@@ -632,7 +638,8 @@ mod tests {
     }
     fn smoke_rtw8922a_probe_retains_failed_original_and_refuses_replacement() -> TestResult {
         let device = device();
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         // Zero ECAM is refused by Binding before any config access/FLR/park.
         kt_assert!(probe(device, cap).is_err());
         let original = {
@@ -649,7 +656,8 @@ mod tests {
             Some(Error::Reset(pci_reset::Error::Unsupported))
         );
         kt_assert_eq!(probe(device, cap), Ok(()));
-        let other = Cap::<BusDeviceCap, Write>::bootstrap();
+        let other = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         // The broker mints a fresh cap for reprobe/detach. It is observation
         // only: the original native/reset authority slot is never replaced.
         kt_assert_eq!(probe(device, other), Ok(()));
@@ -681,7 +689,8 @@ mod tests {
         smoke_rtw8922a_probe_retains_failed_original_and_refuses_replacement
     );
     fn smoke_rtw8922a_legacy_unfenced_direct_probe_is_refused_before_hardware() -> TestResult {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         // SAFETY: malformed inert zero-ECAM fixture; the BE refusal must run
         // before any bus/MMIO action and does not assume a real reset receipt.
         let result = unsafe { super::super::pci::bring_up(&device(), &cap) };

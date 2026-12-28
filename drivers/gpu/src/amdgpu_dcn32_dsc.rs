@@ -152,7 +152,8 @@ pub(crate) mod tests {
         bench.model.0.lock().forbidden.push(d2(0xa1)..=d2(0xb2));
         let regs = Regs {
             window: crate::amdgpu_reg_window::Window::new(bench.gpu.regs),
-            authority: narf_capabilities::Cap::bootstrap(),
+            authority: narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         };
         let mut dsc = match Dsc32::bind(regs, u64::from(d2(0)) * 4, Profile::Dcn320) {
             Ok(d) => d,
@@ -219,7 +220,8 @@ pub(crate) mod tests {
         let bench = Bench::new();
         let regs = Regs {
             window: crate::amdgpu_reg_window::Window::new(bench.gpu.regs),
-            authority: narf_capabilities::Cap::bootstrap(),
+            authority: narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         };
         if Dsc32::bind(regs, u64::from(d2(0)) * 4, Profile::Dcn303).is_ok() {
             return TestResult::Fail("DCN32 DSC bound a DCN 3.0.3 profile");

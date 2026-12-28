@@ -25,6 +25,8 @@
 //!   is never held over a transmit, an interface setter, a notifier, the
 //!   adjacency lists or the proc and sysfs hooks: code takes what it needs,
 //!   drops the lock and acts. Neither registry lock below is taken under it.
+//!   The lock over the interface table is, for a slave's name
+//!   (`Slave::ifname`); nothing that holds that one takes this one.
 //! * `BONDS` (`bond_net->dev_list`) and `SLAVES` (`dev->rx_handler_data`) are
 //!   looked up and released at once.
 //! * A pending work holds a reference on its bond, so a bond that is deleted
@@ -59,16 +61,17 @@ mod proc;
 mod sysfs;
 mod xmit;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::workqueue::{DelayedWork, Workqueue};
 
-use crate::iface::{self, LinkDuplex, NetIfaceSnapshot};
+use crate::iface::{self, DevUid, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{LinkReq, RtnlLinkOps, RtnlSlaveOps};
 use crate::rtnl::rtnl_lock;
@@ -253,18 +256,26 @@ impl BondParams {
 
 /// What the bond has put into a device's receive filter, or wants there: one
 /// promiscuity and one allmulti reference and one reference per address.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 struct RxMode {
     promisc: bool,
     allmulti: bool,
     /// `(address, unicast)`.
-    addrs: Vec<([u8; 6], bool)>,
+    addrs: TcbVec<([u8; 6], bool)>,
+}
+
+impl PartialEq for RxMode {
+    fn eq(&self, other: &Self) -> bool {
+        self.promisc == other.promisc
+            && self.allmulti == other.allmulti
+            && self.addrs.as_slice() == other.addrs.as_slice()
+    }
 }
 
 /// One enslaved device (`struct slave`).
 #[derive(Clone, Debug)]
 struct Slave {
-    ifindex: u32,
+    uid: DevUid,
     name: String,
     /// The slave's address and MTU before enslaving, restored on release.
     perm_hwaddr: [u8; 6],
@@ -295,7 +306,7 @@ struct Slave {
     /// The receive filter entries the bond holds on the device.
     rx: RxMode,
     /// The VLAN ids, `(protocol, id)`, the bond holds on the device.
-    vids: Vec<(u16, u16)>,
+    vids: TcbVec<(u16, u16)>,
     /// `tlb_info.load`: bytes per second its peers got (balance-tlb,
     /// balance-alb).
     tlb_load: u64,
@@ -309,18 +320,18 @@ struct Slave {
 #[derive(Debug)]
 struct BondState {
     params: BondParams,
-    slaves: Vec<Slave>,
-    /// `curr_active_slave` / `primary_slave` as ifindexes, 0 for none.
-    curr_active: u32,
-    primary: u32,
+    slaves: TcbVec<Slave>,
+    /// `curr_active_slave` / `primary_slave`, [`DevUid::NONE`] for none.
+    curr_active: DevUid,
+    primary: DevUid,
     force_primary: bool,
     /// `current_arp_slave`: the slave that probes while none is active.
-    curr_arp_slave: u32,
+    curr_arp_slave: DevUid,
     /// `ndo_open` ran and `ndo_stop` did not since.
     open: bool,
     rr_tx_counter: u32,
     /// `usable_slaves`: what the hashing modes choose from.
-    usable: Vec<u32>,
+    usable: TcbVec<DevUid>,
     igmp_retrans: u32,
     /// Monitor rounds left in which the peers are told of the active slave.
     send_peer_notif: u32,
@@ -336,16 +347,24 @@ struct BondState {
 }
 
 impl BondState {
-    fn slave(&self, ifindex: u32) -> Option<&Slave> {
-        self.slaves.iter().find(|s| s.ifindex == ifindex)
+    fn slave(&self, uid: DevUid) -> Option<&Slave> {
+        self.slaves.iter().find(|s| s.uid == uid)
     }
 
-    fn slave_mut(&mut self, ifindex: u32) -> Option<&mut Slave> {
-        self.slaves.iter_mut().find(|s| s.ifindex == ifindex)
+    fn slave_mut(&mut self, uid: DevUid) -> Option<&mut Slave> {
+        self.slaves.iter_mut().find(|s| s.uid == uid)
     }
 
-    fn slave_name(&self, ifindex: u32) -> Option<&str> {
-        self.slave(ifindex).map(|s| s.name.as_str())
+    /// The name that programs see of a slave.
+    fn slave_name(&self, uid: DevUid) -> Option<Arc<str>> {
+        self.slave(uid).map(Slave::ifname)
+    }
+}
+
+impl Slave {
+    /// `slave->dev->name`.
+    fn ifname(&self) -> Arc<str> {
+        iface::ifname_of(&self.name)
     }
 }
 
@@ -353,9 +372,9 @@ impl BondState {
 struct BondDev {
     /// Identity of this device; also the transmit hook's cookie.
     id: u64,
-    /// NARF does not rename or renumber a registered device.
+    /// The kernel's own name of the device ([`iface::NetIfaceEntry::name`]).
     name: String,
-    ifindex: u32,
+    uid: DevUid,
     state: IrqSafeSpinLock<BondState>,
     /// `bond->wq`, ordered: one work of this bond at a time.
     wq: &'static Workqueue,
@@ -369,7 +388,7 @@ struct BondDev {
 impl BondDev {
     /// The bond's own device; `None` once it left the registry.
     fn dev(&self) -> Option<NetIfaceSnapshot> {
-        iface::lookup_ifindex(self.ifindex)
+        iface::lookup_uid(self.uid)
     }
 }
 
@@ -380,10 +399,10 @@ impl Drop for BondDev {
 }
 
 /// Every bond, oldest first.
-static BONDS: IrqSafeSpinLock<Vec<Arc<BondDev>>> = IrqSafeSpinLock::new(Vec::new());
+static BONDS: IrqSafeSpinLock<TcbVec<Arc<BondDev>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_BONDS: AtomicUsize = AtomicUsize::new(0);
-/// The bond of each slave by the slave's ifindex (`dev->rx_handler_data`).
-static SLAVES: IrqSafeSpinLock<BTreeMap<u32, Arc<BondDev>>> = IrqSafeSpinLock::new(BTreeMap::new());
+/// The bond of each slave (`dev->rx_handler_data`).
+static SLAVES: IrqSafeSpinLock<TcbMap<DevUid, Arc<BondDev>>> = IrqSafeSpinLock::new(TcbMap::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn active() -> bool {
@@ -402,11 +421,11 @@ fn bond_by_id(id: u64) -> Option<Arc<BondDev>> {
 }
 
 /// `bond_slave_get_rcu(dev)->bond`.
-fn bond_of_ifindex(ifindex: u32) -> Option<Arc<BondDev>> {
+fn bond_of_uid(uid: DevUid) -> Option<Arc<BondDev>> {
     if !active() {
         return None;
     }
-    SLAVES.lock().get(&ifindex).cloned()
+    SLAVES.lock().get(&uid).cloned()
 }
 
 /// `netif_is_bond_master`.
@@ -430,42 +449,42 @@ pub fn bond_of_slave(name: &str) -> Option<String> {
     if !active() {
         return None;
     }
-    bond_of_ifindex(iface::ifindex_of(name)?).map(|b| b.name.clone())
+    bond_of_uid(iface::uid_of(name)?).map(|b| b.name.clone())
 }
 
 /// `IFF_MASTER` of a bond (`bond_setup`) and `IFF_SLAVE` of a slave
 /// (`bond_enslave`) in `dev->flags`.
-pub fn dev_flags(name: &str, ifindex: u32) -> u32 {
+pub fn dev_flags(name: &str, uid: DevUid) -> u32 {
     const IFF_MASTER: u32 = 0x400;
     const IFF_SLAVE: u32 = 0x800;
     let mut flags = 0;
     if is_bond_master(name) {
         flags |= IFF_MASTER;
     }
-    if bond_of_ifindex(ifindex).is_some() {
+    if bond_of_uid(uid).is_some() {
         flags |= IFF_SLAVE;
     }
     flags
 }
 
-/// `(mode, miimon, active slave ifindex, slave ifindexes)` of a bond.
-pub fn bond_info(name: &str) -> Option<(u8, u32, u32, Vec<u32>)> {
+/// `(mode, miimon, active slave, slaves)` of a bond.
+pub fn bond_info(name: &str) -> Option<(u8, u32, DevUid, Vec<DevUid>)> {
     let bond = bond_by_name(name)?;
     let s = bond.state.lock();
     Some((
         s.params.mode,
         s.params.miimon,
         s.curr_active,
-        s.slaves.iter().map(|s| s.ifindex).collect(),
+        s.slaves.iter().map(|s| s.uid).collect(),
     ))
 }
 
 /// `(link, backup, inactive, link failure count)` of a slave.
 pub fn slave_info(name: &str) -> Option<(u8, bool, bool, u32)> {
-    let ifindex = iface::ifindex_of(name)?;
-    let bond = bond_of_ifindex(ifindex)?;
+    let uid = iface::uid_of(name)?;
+    let bond = bond_of_uid(uid)?;
     let s = bond.state.lock();
-    let slave = s.slave(ifindex)?;
+    let slave = s.slave(uid)?;
     Some((
         slave.link,
         slave.backup,
@@ -537,21 +556,21 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             return Err(e);
         }
     }
-    let ifindex = iface::ifindex_of(&name).unwrap_or(0);
+    let uid = iface::uid_of(&name).unwrap_or(DevUid::NONE);
     let bond = Arc::new(BondDev {
         id,
         name: name.clone(),
-        ifindex,
+        uid,
         state: IrqSafeSpinLock::new(BondState {
             params: BondParams::new(),
-            slaves: Vec::new(),
-            curr_active: 0,
-            primary: 0,
+            slaves: TcbVec::new(),
+            curr_active: DevUid::NONE,
+            primary: DevUid::NONE,
             force_primary: false,
-            curr_arp_slave: 0,
+            curr_arp_slave: DevUid::NONE,
             open: false,
             rr_tx_counter: 0,
-            usable: Vec::new(),
+            usable: TcbVec::new(),
             igmp_retrans: 0,
             send_peer_notif: 0,
             rx_mode: RxMode::default(),
@@ -613,10 +632,10 @@ fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
     main::bond_close(bond);
     loop {
         // One at a time: releasing may run other configuration.
-        let Some(ifindex) = bond.state.lock().slaves.last().map(|s| s.ifindex) else {
+        let Some(uid) = bond.state.lock().slaves.last().map(|s| s.uid) else {
             break;
         };
-        if main::bond_release_one(bond, ifindex, None, gone, true, false).is_err() {
+        if main::bond_release_one(bond, uid, None, gone, true, false).is_err() {
             break;
         }
     }
@@ -627,7 +646,7 @@ fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
 
 /// The bonds of one namespace (`bond_net->dev_list`), oldest first.
 fn bonds_in(net_ns_id: u64) -> Vec<Arc<BondDev>> {
-    let mut bonds: Vec<Arc<BondDev>> = BONDS.lock().clone();
+    let mut bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
     bonds.retain(|b| b.dev().is_some_and(|d| d.net_ns_id == net_ns_id));
     bonds
 }
@@ -648,6 +667,7 @@ pub static BOND_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: is_bond_master,
     fill_info: netlink::bond_fill_info,
     get_iflink: |_| None,
+    get_link_net: |_| None,
 };
 
 /// The slaves' side of `bond_link_ops`.
@@ -680,12 +700,17 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         // `bond_slave_netdev_event`. A driver may report carrier from
         // anywhere: no rtnl here.
         nn::NETDEV_UP | nn::NETDEV_CHANGE | nn::NETDEV_DOWN => {
-            if let Some(bond) = bond_of_ifindex(dev.ifindex) {
-                main::bond_slave_link_event(&bond, dev.ifindex, event);
+            if let Some(bond) = bond_of_uid(dev.uid) {
+                main::bond_slave_link_event(&bond, dev.uid, event);
+            }
+        }
+        nn::NETDEV_CHANGENAME => {
+            if let Some(bond) = bond_of_uid(dev.uid) {
+                main::bond_slave_renamed(&bond, dev);
             }
         }
         nn::NETDEV_FEAT_CHANGE => {
-            if let Some(bond) = bond_of_ifindex(dev.ifindex) {
+            if let Some(bond) = bond_of_uid(dev.uid) {
                 main::bond_compute_features(&bond);
             }
         }
@@ -693,12 +718,12 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         nn::NETDEV_NOTIFY_PEERS => send_peer_notifications(dev),
         // "Propagate to master device".
         nn::NETDEV_RESEND_IGMP => {
-            if let Some(bond) = bond_of_ifindex(dev.ifindex) {
+            if let Some(bond) = bond_of_uid(dev.uid) {
                 netdev_event(&bond.name, event);
             }
         }
         nn::NETDEV_UNREGISTER => {
-            if let Some(bond) = bond_by_name(&dev.name).filter(|b| b.ifindex == dev.ifindex) {
+            if let Some(bond) = bond_by_name(&dev.name).filter(|b| b.uid == dev.uid) {
                 // The registry dropped the device by another way than
                 // `bond_destroy`.
                 let _rtnl = rtnl_lock();
@@ -707,9 +732,9 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
                     proc::proc_rem_dev(&bond.name);
                 }
             }
-            if let Some(bond) = bond_of_ifindex(dev.ifindex) {
+            if let Some(bond) = bond_of_uid(dev.uid) {
                 let _rtnl = rtnl_lock();
-                let _ = main::bond_release_one(&bond, dev.ifindex, Some(dev), None, false, true);
+                let _ = main::bond_release_one(&bond, dev.uid, Some(dev), None, false, true);
             }
         }
         _ => {}
@@ -744,7 +769,7 @@ fn ensure_notifier() {
 /// Delete every bond, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let bonds: Vec<Arc<BondDev>> = BONDS.lock().clone();
+    let bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
     for bond in bonds {
         bond_destroy(&bond);
     }

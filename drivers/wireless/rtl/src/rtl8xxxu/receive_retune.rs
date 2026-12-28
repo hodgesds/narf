@@ -144,14 +144,12 @@ impl<C: ControlIo, B: PacketIo> Receiver<C, B> {
                     target.fence(
                         async {
                             if matches!(restart, Restart::Parked) {
-                                self.firmware
-                                    .restart_parked()
+                                crate::future_heap::build(|| self.firmware.restart_parked())
                                     .await
                                     .map_err(Error::Control)?;
                             } else {
-                                self.quiesce_restart().await?;
-                                self.firmware
-                                    .restart_stopped()
+                                crate::future_heap::build(|| self.quiesce_restart()).await?;
+                                crate::future_heap::build(|| self.firmware.restart_stopped())
                                     .await
                                     .map_err(Error::Control)?;
                             }
@@ -171,11 +169,13 @@ impl<C: ControlIo, B: PacketIo> Receiver<C, B> {
                             {
                                 return Err(Error::State);
                             }
-                            super::super::channel_runtime::initial20(
-                                &self.firmware,
-                                factory,
-                                channel,
-                            )
+                            crate::future_heap::build(|| {
+                                super::super::channel_runtime::initial20(
+                                    &self.firmware,
+                                    factory,
+                                    channel,
+                                )
+                            })
                             .await
                             .map_err(Error::Control)?;
                             // Exact RF readback precedes the new packet geometry.
@@ -190,15 +190,18 @@ impl<C: ControlIo, B: PacketIo> Receiver<C, B> {
                             self.wide = None;
                             if let Some(plan) = &wide_plan {
                                 self.wide = Some(
-                                    super::super::ht_runtime::WideProgram::install(
-                                        &self.firmware,
-                                        plan.clone(),
-                                    )
+                                    crate::future_heap::build(|| {
+                                        super::super::ht_runtime::WideProgram::install(
+                                            &self.firmware,
+                                            plan.clone(),
+                                        )
+                                    })
                                     .await?,
                                 );
                             } else if let Some(grant) = &ht {
                                 let gains = grant.gains()?;
-                                grant.program(&self.firmware, gains).await?;
+                                crate::future_heap::build(|| grant.program(&self.firmware, gains))
+                                    .await?;
                                 self.ht_gains = Some(gains);
                             }
                             self.ht = ht;
@@ -207,7 +210,7 @@ impl<C: ControlIo, B: PacketIo> Receiver<C, B> {
                                 .retarget_stopped(channel)
                                 .map_err(Error::Packet)?;
                             self.phase = Phase::Stopped;
-                            self.start().await
+                            crate::future_heap::build(|| self.start()).await
                         },
                         core::convert::identity,
                     ),

@@ -200,8 +200,10 @@ fn smoke_crypto_pq_cap_gated() -> TestResult {
     use narf_capabilities::{Cap, Grant, Read};
 
     fn kem<A: Kem>() -> Result<(), &'static str> {
-        let grant = Cap::<Key<A>, Grant>::bootstrap();
-        let read = Cap::<Key<A>, Read>::bootstrap();
+        let grant = Cap::<Key<A>, Grant>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+        let read = Cap::<Key<A>, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let (ek, dk) = kem_keypair(&grant).map_err(|_| "kem_keypair failed")?;
         let (ct, ss) = kem_encapsulate(&read, &ek).map_err(|_| "kem_encapsulate failed")?;
         let back = kem_decapsulate(&grant, &dk, &ct).map_err(|_| "kem_decapsulate failed")?;
@@ -214,8 +216,10 @@ fn smoke_crypto_pq_cap_gated() -> TestResult {
         return TestResult::Fail(e);
     }
 
-    let grant = Cap::<Key<SlhDsaShake128f>, Grant>::bootstrap();
-    let read = Cap::<Key<SlhDsaShake128f>, Read>::bootstrap();
+    let grant = Cap::<Key<SlhDsaShake128f>, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
+    let read = Cap::<Key<SlhDsaShake128f>, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let seeds = [3u8; 48];
     let Ok(sig) = slhdsa_sign(&grant, &seeds, b"m", b"") else {
         return TestResult::Fail("slhdsa_sign failed");

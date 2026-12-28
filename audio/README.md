@@ -28,7 +28,11 @@ digital-microphone (PDM) capture. The Realtek ALC codec fixup tables
 in `hda::quirks` are consumed by the live path: verified per-chip
 coef init (ALC256 family, ALC282/283, ALC897) and verified per-laptop
 pin quirks apply at probe/resume; the rescued unverified table is
-staged data the live path never consults. The SBC/mSBC
+staged data the live path never consults. Older PCI sound
+cards have crates of their own, on the same sound core: AC'97 controllers of
+Intel, SiS, nVidia, AMD and ALi chipsets (`intel8x0`) and the Ensoniq
+AudioPCI (`ens137x`), which are also what QEMU, VirtualBox and VMware
+emulate. The SBC/mSBC
 Bluetooth audio codecs also live here. Native PCM and mixer endpoints
 are published through `narf-drivers-sound`'s card and file bridge;
 VirtIO retains precedence as a backend when present.

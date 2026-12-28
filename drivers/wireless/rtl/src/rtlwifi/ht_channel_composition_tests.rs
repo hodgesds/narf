@@ -12,12 +12,14 @@ fn qualify(h: &Harness, channel: u8) {
     *h.device.environment_for_test().ht_channel.lock() = Some((
         channel,
         ht::tests::artifact_on_channel(&base, firmware, channel),
-        narf_capabilities::Cap::bootstrap(),
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     ));
     *h.device.environment_for_test().fallback_channel.lock() = Some((
         channel,
         fallback::tests::artifact_on_channel(&base, firmware, channel),
-        narf_capabilities::Cap::bootstrap(),
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
     ));
 }
 fn composition(protected: bool) -> TestResult {

@@ -21,8 +21,8 @@
 //! its own buffer instead (`xsk_rcv_zc`).
 
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -35,7 +35,7 @@ const ENOSPC: i32 = 28;
 const ENOBUFS: i32 = 105;
 
 /// The sockets XSK map slots name, by id (never 0).
-static XSKS: IrqSafeSpinLock<Vec<(u32, Weak<XdpSocket>)>> = IrqSafeSpinLock::new(Vec::new());
+static XSKS: IrqSafeSpinLock<TcbVec<(u32, Weak<XdpSocket>)>> = IrqSafeSpinLock::new(TcbVec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// The id an XSK map slot stores for `xs` (`rcu_assign_pointer(*map_entry,
@@ -123,9 +123,9 @@ pub fn xsk_rcv(id: u32, iface: &str, queue: u32, data: &[u8]) -> Result<(), i32>
 }
 
 /// `xsk_generic_rcv` — the stack's (generic XDP) redirect into an XSK map:
-/// as [`xsk_rcv`] on the skb's bytes. The device is the one named `iface` in
-/// `net_ns_id`: a socket bound to its namesake in another namespace is bound to
-/// another device (`xs->dev != xdp->rxq->dev`).
+/// as [`xsk_rcv`] on the skb's bytes. The device is the one with the key
+/// `iface` in `net_ns_id`: a socket that is bound in another namespace is bound
+/// to another device (`xs->dev != xdp->rxq->dev`), such as that one's `lo`.
 pub fn xsk_generic_rcv(
     id: u32,
     net_ns_id: u64,

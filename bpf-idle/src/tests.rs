@@ -23,7 +23,7 @@ fn load_cap() -> &'static Cap<BpfProgLoad, Grant> {
     let mut slot = SLOT.lock();
     if slot.is_none() {
         *slot = Some(alloc::boxed::Box::leak(alloc::boxed::Box::new(
-            Cap::bootstrap(),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         )));
     }
     slot.expect("just installed")
@@ -111,7 +111,8 @@ kernel_test_in!("bpf/idle", smoke_bpf_idle_governor_drives_power_slot);
 
 fn smoke_bpf_idle_governor_rejects_wrong_cap() -> TestResult {
     narf_power::init();
-    let wrong = Cap::<BpfProgLoad, Grant>::bootstrap();
+    let wrong = Cap::<BpfProgLoad, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let programs = match programs("bpfidle_bad", 1) {
         Ok(programs) => programs,
         Err(error) => return TestResult::Fail(error),

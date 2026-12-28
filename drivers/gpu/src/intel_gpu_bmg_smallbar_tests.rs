@@ -112,7 +112,7 @@ fn run_takeover(
     panic!("bounded source takeover did not finish")
 }
 struct ClearPending {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     epoch: u64,
     reply: Arc<Reply>,
 }
@@ -121,15 +121,15 @@ struct PublishReply {
 }
 struct PublishPending {
     epoch: u64,
-    pool: Arc<Vram>,
-    object: Arc<GemObject>,
-    fence: Arc<CompletionFence>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
     reply: Arc<PublishReply>,
 }
 struct Backend {
     ordinary: Arc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
-    pool: Arc<Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
     clears: IrqSafeSpinLock<Vec<ClearPending>>,
     publications: IrqSafeSpinLock<Vec<PublishPending>>,
 }
@@ -150,17 +150,17 @@ impl UserBackend for Backend {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.ordinary.submit(context, batch)
     }
     fn publish_vram<'a>(
         &'a self,
         epoch: u64,
-        pool: Arc<Vram>,
-        object: Arc<GemObject>,
-        fence: Arc<CompletionFence>,
+        pool: narf_lib::tcb_arena::TcbArc<Vram>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        fence: narf_lib::tcb_arena::TcbArc<CompletionFence>,
         publish: crate::intel_gpu_user::VramPublish<'a>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
@@ -192,7 +192,11 @@ impl UserBackend for Backend {
             publish(&mut current)
         })
     }
-    fn clear_vram(&self, object: Arc<GemObject>, epoch: u64) -> FsFuture<'_, Arc<CompletionFence>> {
+    fn clear_vram(
+        &self,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        epoch: u64,
+    ) -> FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             if !object.in_vram_pool(&self.pool) || self.status().is_none_or(|s| s.epoch != epoch) {
                 return Err(FsError::NoDevice);
@@ -224,7 +228,7 @@ impl Backend {
             .lock()
             .pop()
             .expect("postcopyout owner transaction");
-        let result = if !Arc::ptr_eq(&request.pool, &self.pool)
+        let result = if !narf_lib::tcb_arena::TcbArc::ptr_eq(&request.pool, &self.pool)
             || !request.object.in_vram_pool(&self.pool)
             || !request.object.initialization_complete(&request.fence)
             || request.epoch != core.epoch
@@ -242,13 +246,19 @@ impl Backend {
         };
         *request.reply.result.lock() = Some(result);
     }
-    fn accept(&self, core: &mut PowerRig) -> (Arc<CompletionFence>, alloc::sync::Weak<GemObject>) {
+    fn accept(
+        &self,
+        core: &mut PowerRig,
+    ) -> (
+        narf_lib::tcb_arena::TcbArc<CompletionFence>,
+        narf_lib::tcb_arena::TcbWeak<GemObject>,
+    ) {
         let request = self
             .clears
             .lock()
             .pop()
             .expect("actual raw create queued clear");
-        let weak = Arc::downgrade(&request.object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&request.object);
         let fence = if request.object.is_gpu_only() {
             core.gt
                 .clear_vram(core.now, request.object, request.epoch)
@@ -257,7 +267,8 @@ impl Backend {
             // Drive the actual visible CPU-clear owner as production does:
             // current region before every chunk, retained MERT transaction
             // before stores, then a fresh completed invalidation before reply.
-            let mut clear = request.object.begin_cpu_vram_clear().unwrap();
+            let mut clear =
+                crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&request.object).unwrap();
             let lease = core
                 .gt
                 .retain_cpu_vram_clear(request.object.clone(), request.epoch, core.now)
@@ -303,7 +314,7 @@ struct Rig {
     shadow: narf_memory::frame::PhysFrame,
     local: narf_bus::MmioRegion,
     prefix: Option<UnmappedReservation>,
-    pool: Arc<Vram>,
+    pool: narf_lib::tcb_arena::TcbArc<Vram>,
     backend: Arc<Backend>,
     info: DeviceInfo,
 }
@@ -446,7 +457,12 @@ impl Rig {
         drop(call);
         u32_at(&user.wire.load(64, 56), 28)
     }
-    fn copy(&mut self, source: Arc<GemObject>, destination: Arc<GemObject>, bytes: u64) {
+    fn copy(
+        &mut self,
+        source: narf_lib::tcb_arena::TcbArc<GemObject>,
+        destination: narf_lib::tcb_arena::TcbArc<GemObject>,
+        bytes: u64,
+    ) {
         let request = CopyRequest::new(source, 0, destination, 0, bytes).unwrap();
         let fence = self
             .core
@@ -545,14 +561,14 @@ fn smoke_bmg_smallbar_layout_and_dual_pool_literals() -> TestResult {
             assert!(!grant.matches(wrong, grant.layout));
         }
         drop(grant);
-        let hidden = rig.pool.allocate_class(BO, false).unwrap();
-        let visible = rig.pool.allocate(BO).unwrap();
+        let hidden = crate::intel_gpu_vram::Vram::allocate_class(&rig.pool, BO, false).unwrap();
+        let visible = Vram::allocate(&rig.pool, BO).unwrap();
         assert_eq!(hidden.device_address(), 0x100010000);
         assert_eq!(hidden.cpu_address(), None);
         assert_eq!(visible.device_address(), 0);
         assert_eq!(visible.cpu_address(), Some(rig.local.phys.raw()));
         assert_eq!(rig.pool.usage(), (HIGH_PREFIX + 2 * BO, BO));
-        assert!(rig.pool.allocate(4096).is_err());
+        assert!(Vram::allocate(&rig.pool, 4096).is_err());
         drop(hidden);
         drop(visible);
         let original = rig.w().0.borrow().regs[&0x1083a0];
@@ -675,11 +691,17 @@ fn smoke_bmg_smallbar_cpu_export_alias_and_profile_refusals() -> TestResult {
     let object = file.gem.object(handle).unwrap();
     assert_eq!(object.read(0, &mut [0]), Err(FsError::Unsupported));
     assert_eq!(object.write(0, &[1]), Err(FsError::Unsupported));
-    assert_eq!(object.backing(0, 4096).err(), Some(FsError::Unsupported));
+    assert_eq!(
+        crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).err(),
+        Some(FsError::Unsupported)
+    );
     assert_eq!(file.gem.mmap_offset(handle), Err(FsError::Unsupported));
     // xe_gem_prime_export admits a VRAM object; attachments decide
     // peer-to-peer or migration (intel_gpu_prime).
-    assert!(Arc::ptr_eq(&file.gem.export_object(handle).unwrap(), &object));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+        &file.gem.export_object(handle).unwrap(),
+        &object
+    ));
     {
         use crate::intel_gpu_prime::fixture::{Fabric, DISTANT, EXPORTER, PEER};
         use crate::intel_gpu_prime::{attach, Exporter};
@@ -691,13 +713,28 @@ fn smoke_bmg_smallbar_cpu_export_alias_and_profile_refusals() -> TestResult {
         // xe_dma_buf_attach: this nonvisible object's placement is VRAM
         // only, so an importer without a peer path is -EOPNOTSUPP.
         assert_eq!(
-            attach(object.clone(), exporter(), &Fabric, Some(EXPORTER), Some(DISTANT), true).err(),
+            attach(
+                object.clone(),
+                exporter(),
+                &Fabric,
+                Some(EXPORTER),
+                Some(DISTANT),
+                true
+            )
+            .err(),
             Some(FsError::Unsupported)
         );
         // A peer attaches, but xe_ttm_vram_mgr_alloc_sgt refuses VRAM that is
         // not wholly CPU-visible (-EOPNOTSUPP) and the pin-on-map is undone.
-        let peer =
-            attach(object.clone(), exporter(), &Fabric, Some(EXPORTER), Some(PEER), true).unwrap();
+        let peer = attach(
+            object.clone(),
+            exporter(),
+            &Fabric,
+            Some(EXPORTER),
+            Some(PEER),
+            true,
+        )
+        .unwrap();
         assert_eq!(
             narf_scheduler::block_on_spin(peer.map()).err(),
             Some(FsError::Unsupported)
@@ -712,7 +749,10 @@ fn smoke_bmg_smallbar_cpu_export_alias_and_profile_refusals() -> TestResult {
         Err(FsError::Unsupported)
     );
     let staged = GemObject::private_system(BO).unwrap();
-    assert_eq!(staged.backing(0, 4096).err(), Some(FsError::Unsupported));
+    assert_eq!(
+        crate::intel_gpu_gem::GemObject::backing(&staged, 0, 4096).err(),
+        Some(FsError::Unsupported)
+    );
     assert_eq!(file.gem.import(&staged), Err(FsError::Unsupported));
     let ordinary = file
         .gem
@@ -1022,7 +1062,7 @@ fn smoke_bmg_smallbar_reset_quarantine_no_early_reuse() -> TestResult {
     assert!(weak.upgrade().is_some());
     assert_eq!(rig.pool.used(), BO);
     // No CT reply/retirement. A second reservation cannot overlap this range.
-    let other = rig.pool.allocate_class(BO, false).unwrap();
+    let other = crate::intel_gpu_vram::Vram::allocate_class(&rig.pool, BO, false).unwrap();
     assert_eq!(other.device_address(), 2 * BO);
     rig.core.now = 3_000_000_000;
     rig.core.gt.begin_stop(rig.core.now).unwrap();
@@ -1036,7 +1076,7 @@ fn smoke_bmg_smallbar_reset_quarantine_no_early_reuse() -> TestResult {
     assert!(matches!(fence.result(), Some(Err(_))));
     assert!(weak.upgrade().is_none());
     assert_eq!(rig.pool.used(), BO);
-    let reused = rig.pool.allocate_class(BO, false).unwrap();
+    let reused = crate::intel_gpu_vram::Vram::allocate_class(&rig.pool, BO, false).unwrap();
     assert_eq!(reused.device_address(), BO);
     assert_eq!(reused.cpu_address(), None);
     drop(reused);
@@ -1076,7 +1116,7 @@ fn smoke_bmg_smallbar_usage_and_power_exclusion() -> TestResult {
         .pool
         .fixture_reserve_unmapped(rig.pool.total() - 2 * BO)
         .unwrap();
-    assert!(rig.pool.allocate_class(PAGE, false).is_err());
+    assert!(crate::intel_gpu_vram::Vram::allocate_class(&rig.pool, PAGE, false).is_err());
     let before = rig.pool.usage();
     request(&user, PAGE, 0, false);
     user.wire.store(80, &3u32.to_le_bytes());

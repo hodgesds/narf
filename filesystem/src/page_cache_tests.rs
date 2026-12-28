@@ -124,6 +124,35 @@ fn smoke_page_cache_never_evicts_dirty() -> TestResult {
 }
 kernel_test_in!("filesystem/page_cache", smoke_page_cache_never_evicts_dirty);
 
+/// Reclaim finds a clean page behind many dirty ones, and the last try before
+/// the OOM killer runs looks at the whole cache.
+fn smoke_page_cache_reclaim_looks_past_dirty_pages() -> TestResult {
+    reset_globals();
+    // More dirty pages than one window has, and than one call looks at.
+    for (dirty, last_try) in [(300, false), (2100, true)] {
+        let cache = PageCache::with_capacity(0);
+        for i in 0..=dirty {
+            cache.__insert_folio_for_test(key(i), clean_folio(1));
+            if i < dirty && !cache.mark_dirty(key(i)) {
+                return TestResult::Fail("mark_dirty on a resident page must succeed");
+            }
+        }
+        let freed = if last_try {
+            cache.shrink_memcg(0, 1, 0).freed
+        } else {
+            cache.shrink(1)
+        };
+        if freed != 1 || cache.lookup_folio(key(dirty)).is_some() {
+            return TestResult::Fail("the clean page behind dirty ones was not freed");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_reclaim_looks_past_dirty_pages
+);
+
 /// A page installed in a borrowed user PTE carries an external folio hold.
 /// Reclaim may evict it only after the last PTE releases that hold.
 fn smoke_page_cache_mapped_folio_is_pinned_until_unmap() -> TestResult {
@@ -302,6 +331,35 @@ fn smoke_page_cache_shrink_evicts_clean_keeps_dirty() -> TestResult {
 kernel_test_in!(
     "filesystem/page_cache",
     smoke_page_cache_shrink_evicts_clean_keeps_dirty
+);
+
+/// Eviction drops each folio outside the cache lock (one eviction per
+/// lock hold on every path), so a bulk shrink and a bulk ceiling
+/// enforcement must still account exactly across the relocks.
+fn smoke_page_cache_bulk_eviction_accounts_exactly() -> TestResult {
+    reset_globals();
+    let cache = PageCache::with_capacity(0);
+    for i in 0..300 {
+        cache.__insert_folio_for_test(key(i), clean_folio(0));
+    }
+    if cache.shrink(150) != 150 || cache.len() != 150 {
+        return TestResult::Fail("shrink(150) did not evict exactly half the cache");
+    }
+    if cache.shrink_memcg(0, 200, 0).freed != 150 || !cache.is_empty() {
+        return TestResult::Fail("shrink_memcg did not evict exactly the rest");
+    }
+    let capped = PageCache::with_capacity(16);
+    for i in 0..300 {
+        capped.__insert_folio_for_test(key(i), clean_folio(0));
+    }
+    if capped.len() != 16 {
+        return TestResult::Fail("ceiling enforcement did not hold across bulk inserts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_bulk_eviction_accounts_exactly
 );
 
 /// A hard capacity of 0 with no watermark set is unbounded — the

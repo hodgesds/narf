@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! amdgpu GEM buffer objects — `amdgpu_gem.c`.
 //!
@@ -37,7 +38,7 @@
 //! SYSTEM, and the CPU maps it through the BAR. Anything else — every APU
 //! buffer, a GTT buffer, or VRAM falling back to GTT when the heap is full —
 //! is system memory from the buddy allocator, which the GPU reaches as
-//! SYSTEM pages (the IOMMU runs identity mappings): power-of-two chunks
+//! SYSTEM pages through its requester DMA domain: power-of-two chunks
 //! covering exactly its pages, as TTM backs a GTT BO with scattered pages,
 //! within a GTT limit of half of RAM (TTM's default page limit).
 //!
@@ -78,7 +79,6 @@
 //! munmap leaves the GPU on the pinned frames, never on freed memory.
 //! `GEM_LIST_HANDLES` is not implemented and returns EINVAL.
 
-use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -118,7 +118,7 @@ fn mmap_handle(offset: u64) -> Option<u32> {
 }
 
 /// `DRM_IOCTL_GEM_CLOSE`'s command number — generic DRM, not amdgpu-private.
-const DRM_GEM_CLOSE_NR: u32 = 0x09;
+pub(crate) const DRM_GEM_CLOSE_NR: u32 = 0x09;
 
 const PAGE_SIZE: u64 = 4096;
 
@@ -153,17 +153,17 @@ pub struct UnmappedHeap {
 pub trait VramTransfer: Send + Sync + core::fmt::Debug {
     fn read<'a>(
         &'a self,
-        object: Arc<GemObject>,
-        source: Arc<GemPlacement>,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        source: narf_lib::tcb_arena::TcbArc<GemPlacement>,
         destination: &'a mut GemPlacement,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
     >;
     fn write<'a>(
         &'a self,
-        _object: Arc<GemObject>,
-        _source: Arc<GemPlacement>,
-        _destination: Arc<GemPlacement>,
+        _object: narf_lib::tcb_arena::TcbArc<GemObject>,
+        _source: narf_lib::tcb_arena::TcbArc<GemPlacement>,
+        _destination: narf_lib::tcb_arena::TcbArc<GemPlacement>,
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,
     > {
@@ -174,8 +174,8 @@ pub trait VramTransfer: Send + Sync + core::fmt::Debug {
 /// Each card's engine for moves that must not be CPU copies (a GFX12 DCC
 /// buffer's, `moves_by_engine`), by card index. Unlike the heap it stays
 /// registered while suspend's evict_all runs with the heap withdrawn.
-static TRANSFERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn VramTransfer>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static TRANSFERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, Arc<dyn VramTransfer>)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Let DRM card `card` move buffers through `transfer` (None: no engine)
 /// when its heap has no transfer past the BAR, or while the heap is
@@ -205,8 +205,8 @@ pub(crate) fn vram_transfer(card: u32) -> Option<Arc<dyn VramTransfer>> {
 
 pub(crate) async fn readback(
     gate: &PlacementGuard,
-    object: &Arc<GemObject>,
-    source: &Arc<GemPlacement>,
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    source: &narf_lib::tcb_arena::TcbArc<GemPlacement>,
     destination: &mut GemPlacement,
 ) -> Result<(), FsError> {
     let reader = vram_transfer(gate.card()).ok_or(FsError::Unsupported)?;
@@ -217,9 +217,9 @@ pub(crate) async fn readback(
 
 pub(crate) async fn upload(
     gate: &PlacementGuard,
-    object: &Arc<GemObject>,
-    source: &Arc<GemPlacement>,
-    destination: &Arc<GemPlacement>,
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    source: &narf_lib::tcb_arena::TcbArc<GemPlacement>,
+    destination: &narf_lib::tcb_arena::TcbArc<GemPlacement>,
 ) -> Result<(), FsError> {
     let writer = vram_transfer(gate.card()).ok_or(FsError::Unsupported)?;
     writer
@@ -265,7 +265,9 @@ pub(crate) fn hidden_destination(card: u32, object: &GemObject) -> Result<GemPla
         backing: Backing::Unmapped {
             _held: Arc::new(held),
         },
+        dma: None,
         gart: crate::amdgpu_gart::Entry::default(),
+        wipe: wipe_on_release(object.card, object.flags),
     })
 }
 
@@ -293,16 +295,23 @@ pub trait VramClear: Send + Sync + core::fmt::Debug {
 /// pool carries its own clearer, while visible-VRAM fills come from the
 /// card's registered clearer, if it has one. Stays registered while
 /// suspend's evict_all runs with the heap withdrawn.
-static CLEARERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn VramClear>)>> = IrqSafeSpinLock::new(Vec::new());
+static CLEARERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, Arc<dyn VramClear>)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Let DRM card `card` clear visible VRAM through `clearer` (None: no
 /// engine; callers fall back to a CPU zero).
 pub fn register_vram_clearer(card: u32, clearer: Option<Arc<dyn VramClear>>) {
-    let mut table = CLEARERS.lock();
-    table.retain(|(c, _)| *c != card);
-    if let Some(clearer) = clearer {
-        table.push((card, clearer));
-    }
+    let replaced = {
+        let mut table = CLEARERS.lock();
+        let at = table.iter().position(|(c, _)| *c == card);
+        let replaced = at.map(|at| table.swap_remove(at));
+        if let Some(clearer) = clearer {
+            table.push((card, clearer));
+        }
+        replaced
+    };
+    // Without the lock: what its requests keep may ask for a clearer.
+    drop(replaced);
 }
 
 /// Card `card`'s visible-VRAM clearer, if one is registered.
@@ -315,7 +324,8 @@ pub(crate) fn vram_clearer(card: u32) -> Option<Arc<dyn VramClear>> {
 }
 
 /// Each DRM card's client VRAM heap, by card index.
-static HEAPS: IrqSafeSpinLock<Vec<(u32, VramHeap)>> = IrqSafeSpinLock::new(Vec::new());
+static HEAPS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, VramHeap)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Let clients of DRM card `card` place buffers in `heap`, replacing any
 /// earlier heap. Buffers already created keep their placement.
@@ -365,7 +375,8 @@ fn vram_heap(card: u32) -> Option<VramHeap> {
 /// 0), by card index. Any other card treats the flag as Linux's
 /// pre-GFX12 parts do: no DCC placement, plain copies. Kept across heap
 /// withdrawal (suspend), so evict_all still knows what it moves.
-static DCC_ALIGNMENT: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static DCC_ALIGNMENT: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, u64)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Make DRM card `card` a GFX12 card whose GFX12_DCC buffers take VRAM
 /// alignment `alignment` ([`gmc_v12_dcc_alignment`]; None: not GFX12).
@@ -530,6 +541,28 @@ fn reserve_hidden(
     }
 }
 
+/// Whether card `card`'s VRAM has no room for `object`: past the BAR for a
+/// buffer without CPU access, in the visible heap for any other. False without
+/// such a heap, which the move itself reports.
+pub(crate) fn vram_full(card: u32, object: &GemObject) -> bool {
+    let Some(heap) = vram_heap(card) else {
+        return false;
+    };
+    let Some(align) = object.alignment.max(PAGE_SIZE).checked_next_power_of_two() else {
+        return false;
+    };
+    let (flags, bytes) = (object.flags, object.byte_len);
+    if flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) == 0 {
+        return reserve_visible(&heap, object.card, flags, bytes, align).is_err();
+    }
+    heap.unmapped
+        .as_ref()
+        .filter(|hidden| hidden.transfer.is_some())
+        .is_some_and(|hidden| {
+            reserve_hidden(&heap, hidden, object.card, flags, bytes, align).is_err()
+        })
+}
+
 /// `AMDGPU_GEM_DOMAIN_MASK`, from the mirror — it was hand-composed here
 /// until the mirror gained the composite the C header actually defines.
 const DOMAIN_MASK: u64 = uapi::AMDGPU_GEM_DOMAIN_MASK as u64;
@@ -592,7 +625,7 @@ fn domains_valid(domains: u64) -> bool {
 #[derive(Debug)]
 enum Backing {
     /// Buddy blocks `(address, order)`, in buffer order.
-    System(Vec<(u64, u8)>),
+    System(narf_lib::tcb_arena::TcbVec<(u64, u8)>),
     /// A VRAM pool reservation, held for its drop, which returns it to the
     /// pool. A clear still queued for the range holds it too ([`VramClear`]).
     Vram {
@@ -604,17 +637,17 @@ enum Backing {
         _held: Arc<crate::amdgpu_vram::UnmappedReservation>,
     },
     /// `GEM_USERPTR`: the caller's pinned pages, one per buffer page.
-    User(Vec<narf_memory::address_space::UserPagePin>),
+    User(narf_lib::tcb_arena::TcbVec<narf_memory::address_space::UserPagePin>),
     /// An imported foreign dma-buf's RAM pages, one per buffer page, kept
     /// alive by the exporter's lease (its placement or dumb backing).
     Foreign {
-        frames: Vec<u64>,
+        frames: narf_lib::tcb_arena::TcbVec<u64>,
         _lease: ForeignLease,
     },
 }
 /// What keeps a foreign dma-buf's pages allocated.
 pub(crate) struct ForeignLease(
-    #[allow(dead_code, reason = "held for its drop")] pub(crate) Arc<dyn Send + Sync>,
+    #[allow(dead_code, reason = "held for its drop")] pub(crate) alloc::boxed::Box<dyn Send + Sync>,
 );
 impl core::fmt::Debug for ForeignLease {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -636,7 +669,7 @@ pub(crate) const BO_GPU_READONLY: u64 = 1 << 63;
 #[derive(Debug)]
 pub struct GemObject {
     /// Address leases pin this storage, independently of shared handles.
-    placement: IrqSafeSpinLock<Arc<GemPlacement>>,
+    placement: IrqSafeSpinLock<narf_lib::tcb_arena::TcbArc<GemPlacement>>,
     /// Rounded allocation size, invariant across moves.
     pub byte_len: u64,
     /// `alignment` as requested, reported back by `GEM_OP`.
@@ -663,7 +696,8 @@ pub struct GemObject {
     /// flight: the old backing must stay allocated until those jobs signal,
     /// or the GPU reads freed memory. Pruned by [`GemObject::prune_retired`]
     /// once the reservation has no outstanding fences.
-    retired: IrqSafeSpinLock<Vec<Arc<GemPlacement>>>,
+    retired:
+        IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<GemPlacement>>>,
     /// monotonic_ns before which a lookup does not try to move the buffer
     /// again (0: no such time): set when a move was refused at publication.
     retry_ns: AtomicU64,
@@ -674,7 +708,7 @@ pub struct GemObject {
     /// The engine's clear of the buffer, kept past its completion to tell
     /// one that was given up ([`GemObject::clear_abandoned`]).
     clear: Option<CreateClear>,
-    stats: Option<Arc<stats::CardStats>>,
+    stats: Option<narf_lib::tcb_arena::TcbArc<stats::CardStats>>,
 }
 
 /// One address-stable backing generation. Retain an Arc while raw CPU frames,
@@ -686,8 +720,8 @@ pub struct GemPlacement {
     /// chunk, or the buffer's BAR window (0 for a buffer past the BAR,
     /// which the CPU cannot map). [`frames`](Self::frames) gives the rest.
     pub phys: u64,
-    /// What the GPU's page-table entries carry for the first page: the
-    /// first system chunk's address, or the physical VRAM address.
+    /// What the GPU's page-table entries carry for the first page: its
+    /// requester-mapped DMA address, or the physical VRAM address.
     /// [`gpu_at`](Self::gpu_at) gives any page.
     pub gpu: u64,
     /// The GPU reaches it as system memory (SYSTEM/SNOOPED entries).
@@ -695,15 +729,18 @@ pub struct GemPlacement {
     /// Rounded up to a page, as `bo_size` is reported back.
     pub byte_len: u64,
     backing: Backing,
+    dma: Option<narf_io::sg::PageList>,
     /// Where the card's VMID 0 reaches a one-page buffer in system memory.
     gart: crate::amdgpu_gart::Entry,
+    /// The card whose engine zeroes this VRAM before it goes back to its pool.
+    wipe: Option<u32>,
 }
 
 /// A CPU mapping retains both GEM identity and its address-stable backing.
 #[derive(Debug)]
 pub struct GemMapping {
-    _object: Arc<GemObject>,
-    placement: Arc<GemPlacement>,
+    _object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    placement: narf_lib::tcb_arena::TcbArc<GemPlacement>,
 }
 
 impl core::ops::Deref for GemMapping {
@@ -720,8 +757,8 @@ impl core::ops::Deref for GemMapping {
 /// replaced the framebuffer).
 #[derive(Debug)]
 pub struct ScanoutPin {
-    object: Arc<GemObject>,
-    placement: Arc<GemPlacement>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    placement: narf_lib::tcb_arena::TcbArc<GemPlacement>,
     /// The placement's GPU (frame-buffer aperture) address, which display
     /// fetch takes: amdgpu_bo_gpu_offset.
     address: u64,
@@ -733,7 +770,7 @@ impl ScanoutPin {
     pub fn address(&self) -> u64 {
         self.address
     }
-    pub fn object(&self) -> &Arc<GemObject> {
+    pub fn object(&self) -> &narf_lib::tcb_arena::TcbArc<GemObject> {
         &self.object
     }
     /// The pinned placement's size.
@@ -741,7 +778,7 @@ impl ScanoutPin {
         self.placement.byte_len
     }
     /// The pinned placement, for CPU copies of a buffer the CPU reaches.
-    pub fn placement(&self) -> &Arc<GemPlacement> {
+    pub fn placement(&self) -> &narf_lib::tcb_arena::TcbArc<GemPlacement> {
         &self.placement
     }
     /// Whether display may fetch the buffer with DCC: it is no GFX12 DCC
@@ -762,7 +799,7 @@ impl Drop for ScanoutPin {
 struct Metadata {
     tiling: u64,
     flags: u64,
-    data: Vec<u8>,
+    data: narf_lib::tcb_arena::TcbVec<u8>,
 }
 
 impl GemObject {
@@ -814,7 +851,7 @@ impl GemObject {
     }
     /// Retain a backing an async move replaced while jobs were still in
     /// flight: dropping it would free memory the GPU may still read.
-    pub(crate) fn retire_placement(&self, placement: Arc<GemPlacement>) {
+    pub(crate) fn retire_placement(&self, placement: narf_lib::tcb_arena::TcbArc<GemPlacement>) {
         self.retired.lock().push(placement);
     }
     /// Free retired backings once no fence is outstanding on the
@@ -830,20 +867,21 @@ impl GemObject {
             .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
             .is_empty()
         {
-            self.retired.lock().clear();
+            let retired = core::mem::take(&mut *self.retired.lock());
+            drop(retired);
         }
     }
     /// Refuse CPU/deferred/unregistered leases before asynchronous copying,
     /// not only at commit: a ring's user-fence write could race the copy.
     pub(crate) fn check_transfer_source(
         &self,
-        source: &Arc<GemPlacement>,
+        source: &narf_lib::tcb_arena::TcbArc<GemPlacement>,
         gpu_leases: usize,
     ) -> Result<(), FsError> {
         let placement = self.placement.lock();
-        if !Arc::ptr_eq(&placement, source)
-            || Arc::strong_count(&placement) != gpu_leases.saturating_add(2)
-            || Arc::weak_count(&placement) != 0
+        if !narf_lib::tcb_arena::TcbArc::ptr_eq(&placement, source)
+            || narf_lib::tcb_arena::TcbArc::strong_count(&placement) != gpu_leases.saturating_add(2)
+            || narf_lib::tcb_arena::TcbArc::weak_count(&placement) != 0
         {
             return Err(FsError::Busy);
         }
@@ -856,8 +894,8 @@ impl GemObject {
     }
     pub(crate) fn commit_transfer(
         &self,
-        source: &Arc<GemPlacement>,
-        destination: Arc<GemPlacement>,
+        source: &narf_lib::tcb_arena::TcbArc<GemPlacement>,
+        destination: narf_lib::tcb_arena::TcbArc<GemPlacement>,
     ) -> Result<(), FsError> {
         let mut placement = self.placement.lock();
         let allowed = if destination.system {
@@ -868,9 +906,9 @@ impl GemObject {
         };
         if !allowed
             || self.pinned()
-            || !Arc::ptr_eq(&placement, source)
-            || Arc::strong_count(&placement) != 2
-            || Arc::weak_count(&placement) != 0
+            || !narf_lib::tcb_arena::TcbArc::ptr_eq(&placement, source)
+            || narf_lib::tcb_arena::TcbArc::strong_count(&placement) != 2
+            || narf_lib::tcb_arena::TcbArc::weak_count(&placement) != 0
         {
             return Err(FsError::Busy);
         }
@@ -929,14 +967,14 @@ impl GemObject {
     /// past the BAR, and one that is not is refused rather than scanned out
     /// there. A VRAM placement is one reservation, so it is contiguous. The
     /// pin keeps the buffer, and that placement, until it drops.
-    pub fn pin_scanout(self: &Arc<Self>) -> Result<ScanoutPin, FsError> {
+    pub fn pin_scanout(this: &narf_lib::tcb_arena::TcbArc<Self>) -> Result<ScanoutPin, FsError> {
         // amdgpu_bo_pin checks no allowed domains: a buffer resident in
         // VRAM is pinned in place whatever it was created for.
-        let placement = self.placement.lock();
+        let placement = this.placement.lock();
         let address = match &placement.backing {
             Backing::Vram { _held } => _held.address(),
             Backing::Unmapped { _held }
-                if self.flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 =>
+                if this.flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 =>
             {
                 _held.address()
             }
@@ -947,9 +985,9 @@ impl GemObject {
         };
         // Every DCC placement is made at the card's DCC alignment
         // (`reserve_visible`); one that is not is never scanned out.
-        let dcc_aligned = match dcc_adjust(self.card, self.flags) {
+        let dcc_aligned = match dcc_adjust(this.card, this.flags) {
             0 => true,
-            dcc => self
+            dcc => this
                 .card
                 .and_then(vram_heap)
                 .and_then(|heap| address.checked_sub(heap.fb_base))
@@ -960,11 +998,11 @@ impl GemObject {
         }
         // Under the placement lock: no move can start between the check and
         // the count, and the pin's lease alone already stops one.
-        self.pin_count.fetch_add(1, Ordering::AcqRel);
-        self.leases.fetch_add(1, Ordering::AcqRel);
+        this.pin_count.fetch_add(1, Ordering::AcqRel);
+        this.leases.fetch_add(1, Ordering::AcqRel);
         Ok(ScanoutPin {
-            object: Arc::clone(self),
-            placement: Arc::clone(&placement),
+            object: this.clone(),
+            placement: placement.clone(),
             address,
             dcc_aligned,
         })
@@ -972,16 +1010,18 @@ impl GemObject {
     /// Acquire an address lease before exposing physical frames or PTEs.
     /// Every lease is counted, so a synchronous move copying the buffer
     /// with the lock free sees one taken (and dropped) meanwhile.
-    pub fn placement(&self) -> Arc<GemPlacement> {
+    pub fn placement(&self) -> narf_lib::tcb_arena::TcbArc<GemPlacement> {
         let placement = self.placement.lock();
         self.leases.fetch_add(1, Ordering::AcqRel);
-        Arc::clone(&placement)
+        placement.clone()
     }
 
-    pub fn mapping(self: &Arc<Self>) -> Arc<GemMapping> {
-        Arc::new(GemMapping {
-            _object: self.clone(),
-            placement: self.placement(),
+    pub fn mapping(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+    ) -> narf_lib::tcb_arena::TcbArc<GemMapping> {
+        narf_lib::tcb_arena::TcbArc::new(GemMapping {
+            _object: this.clone(),
+            placement: this.placement(),
         })
     }
 
@@ -1035,7 +1075,7 @@ impl GemObject {
         };
         // A CPU copy would move a GFX12 DCC buffer's compressed bytes
         // without decompressing them (`moves_by_engine`).
-        let eligible = |placement: &Arc<GemPlacement>| {
+        let eligible = |placement: &narf_lib::tcb_arena::TcbArc<GemPlacement>| {
             self.allowed_domains.load(Ordering::Acquire) & target != 0
                 && !self.pinned()
                 && !moves_by_engine(self)
@@ -1053,8 +1093,8 @@ impl GemObject {
         let (source, leases) = {
             let placement = self.placement.lock();
             if !eligible(&placement)
-                || Arc::strong_count(&placement) != 1
-                || Arc::weak_count(&placement) != 0
+                || narf_lib::tcb_arena::TcbArc::strong_count(&placement) != 1
+                || narf_lib::tcb_arena::TcbArc::weak_count(&placement) != 0
                 || !idle()
             {
                 return Err(FsError::Busy);
@@ -1062,22 +1102,29 @@ impl GemObject {
             if placement.system != to_vram {
                 return Ok(true);
             }
-            (Arc::clone(&placement), self.leases.load(Ordering::Acquire))
+            (placement.clone(), self.leases.load(Ordering::Acquire))
         };
         #[cfg(feature = "kernel-test")]
         relocate_copy_hook();
-        let destination =
-            Arc::new(source.copy_to(to_vram, self.card, self.alignment, self.flags)?);
-        let replaced = {
+        let destination = narf_lib::tcb_arena::TcbArc::new(source.copy_to(
+            to_vram,
+            self.card,
+            self.alignment,
+            self.flags,
+        )?);
+        let mut replaced = {
             let mut placement = self.placement.lock();
-            if !Arc::ptr_eq(&placement, &source) || !eligible(&placement) || !idle() {
+            if !narf_lib::tcb_arena::TcbArc::ptr_eq(&placement, &source)
+                || !eligible(&placement)
+                || !idle()
+            {
                 return Err(FsError::Busy);
             }
             // Ours and the object's must be the only leases, and nobody
             // may have taken (and dropped) another while the bytes were
             // copied.
-            if Arc::strong_count(&source) != 2
-                || Arc::weak_count(&source) != 0
+            if narf_lib::tcb_arena::TcbArc::strong_count(&source) != 2
+                || narf_lib::tcb_arena::TcbArc::weak_count(&source) != 0
                 || self.leases.load(Ordering::Acquire) != leases
             {
                 return Ok(false);
@@ -1086,8 +1133,9 @@ impl GemObject {
         };
         self.record_move();
         // The old backing returns to its allocator with the lock free.
-        drop(replaced);
         drop(source);
+        replaced_by_cpu(&mut replaced);
+        drop(replaced);
         Ok(true)
     }
 
@@ -1108,6 +1156,22 @@ impl GemObject {
     }
     pub fn gpu_at(&self, offset: u64) -> Option<u64> {
         self.placement().gpu_at(offset)
+    }
+
+    /// Attach the isolated model requester's mapping to fixture backing.
+    /// This requires an exclusive placement, before any VM or CPU lease.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn __map_dma_for_test(
+        &self,
+        domain: &Arc<narf_io::iommu::IommuDomain>,
+    ) -> Result<(), narf_io::IoError> {
+        let mut placement = self.placement.lock();
+        let placement = narf_lib::tcb_arena::TcbArc::get_mut(&mut placement)
+            .ok_or(narf_io::IoError::DomainMismatch)?;
+        let pages = placement.dma.as_mut().ok_or(narf_io::IoError::NotMapped)?;
+        pages.map_into_masked(domain, u32::MAX as u64, true)?;
+        placement.gpu = pages.dma_addr(0).ok_or(narf_io::IoError::NotMapped)?;
+        Ok(())
     }
     pub fn load_u64(&self, offset: u64) -> Option<u64> {
         self.placement().load_u64(offset)
@@ -1174,15 +1238,17 @@ impl GemPlacement {
             gpu: phys,
             system: true,
             byte_len,
-            backing: Backing::System(chunks),
+            backing: Backing::System(chunks.into_iter().collect()),
+            dma: None,
             gart: crate::amdgpu_gart::Entry::default(),
+            wipe: None,
         };
         if let Backing::System(chunks) = &placement.backing {
             for &(at, order) in chunks {
                 crate::amdgpu_vm::make_pte(at + (PAGE_SIZE << order) - PAGE_SIZE, 0)?;
             }
         }
-        Ok(placement)
+        placement.with_dma()
     }
     /// # Safety
     /// `source` names `bytes` CPU-readable bytes in a live, exclusively held
@@ -1317,7 +1383,9 @@ impl GemPlacement {
                 backing: Backing::Vram {
                     _held: Arc::new(reservation),
                 },
+                dma: None,
                 gart: crate::amdgpu_gart::Entry::default(),
+                wipe: wipe_on_release(card, flags),
             })
         } else {
             let Backing::Vram { _held } = &self.backing else {
@@ -1382,7 +1450,82 @@ impl GemPlacement {
     /// The address page-table entries carry for byte `offset` of the
     /// buffer, which must lie inside it.
     pub fn gpu_at(&self, offset: u64) -> Option<u64> {
-        self.locate(offset).map(|(at, _)| at)
+        if offset >= self.byte_len {
+            return None;
+        }
+        match &self.dma {
+            Some(pages) => pages
+                .dma_addr((offset / PAGE_SIZE) as usize)
+                .map(|addr| addr + offset % PAGE_SIZE),
+            None if self.system
+                && narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain =>
+            {
+                None
+            }
+            None => self.locate(offset).map(|(at, _)| at),
+        }
+    }
+
+    /// Device address and verified contiguous device bytes at `offset`.
+    /// GPU PTE builders must use this view, never `locate`'s CPU backing.
+    /// Adjacent physical pages need not have adjacent requester IOVAs.
+    pub(super) fn gpu_run(&self, offset: u64) -> Option<(u64, u64)> {
+        if offset >= self.byte_len {
+            return None;
+        }
+        match &self.dma {
+            Some(pages) => {
+                let first = (offset / PAGE_SIZE) as usize;
+                let within = offset % PAGE_SIZE;
+                let address = pages.dma_addr(first)?.checked_add(within)?;
+                let remaining = self.byte_len - offset;
+                let mut bytes = (PAGE_SIZE - within).min(remaining);
+                while bytes < remaining {
+                    let page = ((offset + bytes) / PAGE_SIZE) as usize;
+                    if pages.dma_addr(page)? != address.checked_add(bytes)? {
+                        break;
+                    }
+                    bytes += PAGE_SIZE.min(remaining - bytes);
+                }
+                Some((address, bytes))
+            }
+            None if self.system
+                && narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain =>
+            {
+                None
+            }
+            None => self.locate(offset),
+        }
+    }
+
+    fn with_dma(mut self) -> Result<Self, FsError> {
+        if !self.system {
+            return Ok(self);
+        }
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact((self.byte_len / PAGE_SIZE) as usize)
+            .map_err(|_| FsError::OutOfMemory)?;
+        for offset in (0..self.byte_len).step_by(PAGE_SIZE as usize) {
+            let (phys, _) = self.locate(offset).ok_or(FsError::InvalidData)?;
+            frames.push(narf_memory::PhysAddr::new(phys));
+        }
+        let mut pages = narf_io::sg::PageList::new(
+            frames,
+            self.byte_len as usize,
+            narf_lib::id::DomainId::DRIVER_2,
+        )
+        .map_err(|_| FsError::OutOfMemory)?;
+        let result = crate::amdgpu_dma::map_sg(&mut pages);
+        // Publish even a partial mapping to our teardown path before errors.
+        self.dma = Some(pages);
+        result.map_err(|_| FsError::OutOfMemory)?;
+        self.gpu = self
+            .dma
+            .as_ref()
+            .and_then(|p| p.dma_addr(0))
+            .ok_or(FsError::InvalidData)?;
+        Ok(self)
     }
 
     /// The CPU address of byte `offset` of the buffer, if 8 bytes from
@@ -1559,6 +1702,7 @@ fn free_backing(backing: &Backing, byte_len: u64) {
     if let Backing::System(chunks) = backing {
         free_chunks(chunks);
         GTT_USED.fetch_sub(byte_len, Ordering::Relaxed);
+        SYSTEM_USED.fetch_sub(byte_len, Ordering::Relaxed);
     }
 }
 
@@ -1566,24 +1710,107 @@ fn free_backing(backing: &Backing, byte_len: u64) {
 /// translation of it left (`amdgpu_gart::release`).
 struct Unbound {
     backing: Backing,
+    dma: Option<narf_io::sg::PageList>,
     byte_len: u64,
 }
 impl Drop for Unbound {
     fn drop(&mut self) {
-        free_backing(&self.backing, self.byte_len);
+        release_dma_backing(&mut self.dma, &mut self.backing, self.byte_len);
+    }
+}
+
+// Strict invalidation must finish before freeing buddy pages, user pins or
+// an imported exporter's lease. Failed invalidation retains all of them.
+fn release_dma_backing(dma: &mut Option<narf_io::sg::PageList>, backing: &mut Backing, bytes: u64) {
+    if dma.as_mut().is_some_and(|pages| pages.unmap().is_err()) {
+        core::mem::forget(core::mem::replace(
+            backing,
+            Backing::System(narf_lib::tcb_arena::TcbVec::new()),
+        ));
+        return;
+    }
+    free_backing(backing, bytes);
+}
+
+/// `VRAM_WIPE_ON_RELEASE`: what [`GemPlacement::wipe`] is for VRAM of a buffer
+/// of card `card` with create flags `flags`.
+fn wipe_on_release(card: Option<u32>, flags: u64) -> Option<u32> {
+    card.filter(|_| flags & u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE) != 0)
+}
+
+/// The CPU moved a buffer out of `replaced`: as after `ttm_bo_move_memcpy`, the
+/// range goes back to its pool at once. `amdgpu_move_blit` alone wipes what a
+/// buffer leaves. A backing that someone else still holds keeps its wipe.
+fn replaced_by_cpu(replaced: &mut narf_lib::tcb_arena::TcbArc<GemPlacement>) {
+    if let Some(placement) = narf_lib::tcb_arena::TcbArc::get_mut(replaced) {
+        placement.wipe = None;
+    }
+}
+
+/// VRAM that an engine still wipes for its release, by card.
+static WIPES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, Weak<dyn Send + Sync>)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+
+/// `amdgpu_bo_release_notify`, and `amdgpu_move_blit` for the VRAM that a
+/// buffer leaves: the card's engine zeroes the range, which goes back to its
+/// pool only then. No job can reach it any more, since the placement's leases
+/// waited for them. Without an engine, or with one that takes no work (the
+/// device is lost or suspended), the range goes back as it is, as in Linux; it
+/// is zeroed again before its next use anyway.
+fn wipe(card: u32, backing: &Backing, bytes: u64) {
+    let (address, held) = match backing {
+        Backing::Vram { _held } => (_held.address(), _held.clone() as Arc<dyn Send + Sync>),
+        Backing::Unmapped { _held } => (_held.address(), _held.clone() as Arc<dyn Send + Sync>),
+        _ => return,
+    };
+    let Some(clearer) = vram_clearer(card) else {
+        return;
+    };
+    let range = Arc::downgrade(&held);
+    if clearer.clear(address, bytes, held).is_ok() {
+        let mut wipes = WIPES.lock();
+        wipes.retain(|(_, range)| range.strong_count() != 0);
+        wipes.push((card, range));
+    }
+}
+
+/// Wait until the ranges that card `card`'s engine wipes are back in their
+/// pools, until monotonic `deadline_ns` or until a reset waits for the gate.
+async fn settle_wipes(card: u32, deadline_ns: u64) {
+    loop {
+        let pending = {
+            let mut wipes = WIPES.lock();
+            wipes.retain(|(_, range)| range.strong_count() != 0);
+            wipes.iter().any(|(c, _)| *c == card)
+        };
+        if !pending
+            || narf_time::monotonic_ns() >= deadline_ns
+            || crate::amdgpu_cs::resetting(card)
+            || ensure_placement_live(card).is_err()
+        {
+            return;
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
     }
 }
 
 impl Drop for GemPlacement {
     fn drop(&mut self) {
+        if let Some(card) = self.wipe {
+            wipe(card, &self.backing, self.byte_len);
+        }
         // Address leases outlive CPU/GPU mappings and the ring's user-fence
         // writes; the last lease returns this backing to its allocator.
         let Some(binding) = self.gart.take() else {
-            free_backing(&self.backing, self.byte_len);
+            release_dma_backing(&mut self.dma, &mut self.backing, self.byte_len);
             return;
         };
         let unbound = Unbound {
-            backing: core::mem::replace(&mut self.backing, Backing::System(Vec::new())),
+            dma: self.dma.take(),
+            backing: core::mem::replace(
+                &mut self.backing,
+                Backing::System(narf_lib::tcb_arena::TcbVec::new()),
+            ),
             byte_len: self.byte_len,
         };
         crate::amdgpu_gart::release(&binding, alloc::boxed::Box::new(unbound));
@@ -1593,22 +1820,26 @@ impl Drop for GemPlacement {
 /// One open's GEM handles, and the open's identity for accounting.
 #[derive(Debug)]
 struct GemTable {
-    handles: IrqSafeSpinLock<BTreeMap<u32, Arc<GemObject>>>,
+    handles: IrqSafeSpinLock<crate::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>,
     client: accounting::Client,
 }
 impl core::ops::Deref for GemTable {
-    type Target = IrqSafeSpinLock<BTreeMap<u32, Arc<GemObject>>>;
+    type Target =
+        IrqSafeSpinLock<crate::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>;
     fn deref(&self) -> &Self::Target {
         &self.handles
     }
 }
-static GEM_TABLES: IrqSafeSpinLock<Vec<(u32, Weak<GemTable>)>> = IrqSafeSpinLock::new(Vec::new());
+static GEM_TABLES: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, narf_lib::tcb_arena::TcbWeak<GemTable>)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 // DRM registration is append-only. One permanent cell per card makes a
 // quarantined reset exclude only that device, including after 16 cards.
 // The publication lock makes every concurrent lookup share one gate.
-static PLACEMENT_STATES: IrqSafeSpinLock<Vec<(u32, &'static PlacementState)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static PLACEMENT_STATES: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, &'static PlacementState)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_PLACEMENT_WAITER: AtomicU64 = AtomicU64::new(1);
 
 struct PlacementState {
@@ -1744,11 +1975,13 @@ pub(crate) fn try_placement_live(card: u32) -> Result<Option<PlacementGuard>, Fs
 /// Every live buffer created on each card, whatever holds it (a handle, a
 /// framebuffer, a CPU mapping, a PRIME export): TTM's view of the device's
 /// buffers, which its LRU walk evicts from.
-static CARD_OBJECTS: IrqSafeSpinLock<Vec<(u32, Weak<GemObject>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static CARD_OBJECTS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, narf_lib::tcb_arena::TcbWeak<GemObject>)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// The cards whose evictions walk every live buffer (`CARD_OBJECTS`) rather
 /// than the opens' handle tables.
-static LRU_CARDS: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static LRU_CARDS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u32>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Make DRM card `card`'s evictions (suspend's `evict_all`, pressure's
 /// `evict_visible_locked` and `reclaim_vram_locked`) walk every live buffer of the card,
@@ -1768,7 +2001,7 @@ pub fn set_lru_eviction(card: u32, on: bool) {
 /// its opens' handle tables hold. A buffer no recent CS named goes before
 /// one still in use, as TTM's LRU does; ties keep creation order (the sort
 /// is stable, and a fresh buffer's stamp is its creation time).
-fn eviction_candidates(card: u32) -> Vec<Arc<GemObject>> {
+fn eviction_candidates(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<GemObject>> {
     let mut candidates = if LRU_CARDS.lock().contains(&card) {
         card_objects(card)
     } else {
@@ -1788,8 +2021,8 @@ fn eviction_candidates(card: u32) -> Vec<Arc<GemObject>> {
 /// The registry's IRQ-safe lock is held only to upgrade its entries into
 /// storage reserved beforehand: nothing is allocated, compared or dropped
 /// under it.
-fn card_objects(card: u32) -> Vec<Arc<GemObject>> {
-    let mut objects: Vec<Arc<GemObject>> = Vec::new();
+fn card_objects(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<GemObject>> {
+    let mut objects: Vec<narf_lib::tcb_arena::TcbArc<GemObject>> = Vec::new();
     loop {
         let wanted = CARD_OBJECTS.lock().len();
         objects.reserve(wanted);
@@ -1813,8 +2046,10 @@ fn card_objects(card: u32) -> Vec<Arc<GemObject>> {
 /// to clone the references into storage reserved beforehand; a buffer under
 /// several handles or in several opens is dropped afterwards, outside
 /// every lock, in O(n log n).
-fn table_objects(tables: &[Arc<GemTable>]) -> Vec<Arc<GemObject>> {
-    let mut objects: Vec<Arc<GemObject>> = Vec::new();
+fn table_objects(
+    tables: &[narf_lib::tcb_arena::TcbArc<GemTable>],
+) -> Vec<narf_lib::tcb_arena::TcbArc<GemObject>> {
+    let mut objects: Vec<narf_lib::tcb_arena::TcbArc<GemObject>> = Vec::new();
     for table in tables {
         loop {
             let wanted = table.lock().len();
@@ -1829,7 +2064,7 @@ fn table_objects(tables: &[Arc<GemTable>]) -> Vec<Arc<GemObject>> {
         }
     }
     let mut seen = alloc::collections::BTreeSet::new();
-    objects.retain(|object| seen.insert(Arc::as_ptr(object) as usize));
+    objects.retain(|object| seen.insert(&**object as *const GemObject as usize));
     objects
 }
 
@@ -1859,13 +2094,18 @@ fn evict_visible_locked(gate: &PlacementGuard, fits: impl Fn() -> bool) {
 /// eviction and is returned with the list so far.
 pub(crate) async fn evict_all(
     gate: &PlacementGuard,
-) -> (Vec<(Arc<GemObject>, u64)>, Result<(), FsError>) {
+) -> (
+    Vec<(narf_lib::tcb_arena::TcbArc<GemObject>, u64)>,
+    Result<(), FsError>,
+) {
     let card = gate.card();
     let mut touched = Vec::new();
     for object in eviction_candidates(card) {
         if object.system()
             || object.pinned()
-            || touched.iter().any(|(o, _)| Arc::ptr_eq(o, &object))
+            || touched
+                .iter()
+                .any(|(o, _)| narf_lib::tcb_arena::TcbArc::ptr_eq(o, &object))
         {
             continue;
         }
@@ -1878,11 +2118,15 @@ pub(crate) async fn evict_all(
         }
         object.record_eviction();
     }
+    // The caller stops the engine next: first it ends its wipes, as
+    // `amdgpu_fence_wait_empty` has it end every job.
+    let deadline = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
+    settle_wipes(card, deadline).await;
     (touched, Ok(()))
 }
 /// Put back the allowed domains [`evict_all`] widened. Buffers stay where
 /// they are until validation promotes them.
-pub(crate) fn restore_domains(touched: Vec<(Arc<GemObject>, u64)>) {
+pub(crate) fn restore_domains(touched: Vec<(narf_lib::tcb_arena::TcbArc<GemObject>, u64)>) {
     for (object, original) in touched {
         object.allowed_domains.store(original, Ordering::Release);
     }
@@ -1901,7 +2145,7 @@ async fn reclaim_vram_locked(
     size: u64,
     align: u64,
     flags: u64,
-    excluded: &[Arc<GemObject>],
+    excluded: &[narf_lib::tcb_arena::TcbArc<GemObject>],
 ) -> bool {
     let card = gate.card();
     let no_cpu = flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0;
@@ -1913,8 +2157,17 @@ async fn reclaim_vram_locked(
                 }))
     };
     let deadline = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
+    // What was released already comes back first.
+    settle_wipes(card, deadline).await;
+    if fits() {
+        return true;
+    }
     for object in eviction_candidates(card) {
-        if object.system() || excluded.iter().any(|target| Arc::ptr_eq(target, &object)) {
+        if object.system()
+            || excluded
+                .iter()
+                .any(|target| narf_lib::tcb_arena::TcbArc::ptr_eq(target, &object))
+        {
             continue;
         }
         // The time to wait is spent. Only a buffer that no job can reach
@@ -1925,7 +2178,7 @@ async fn reclaim_vram_locked(
         {
             continue;
         }
-        if crate::amdgpu_vm::relocate(gate, &object, false)
+        if crate::amdgpu_vm::relocate_until(gate, &object, false, deadline)
             .await
             .is_ok()
         {
@@ -1937,6 +2190,7 @@ async fn reclaim_vram_locked(
                 let jobs = crate::amdgpu_vm::jobs_reaching(card, &object);
                 crate::amdgpu_cs::settle_jobs(card, jobs, deadline).await;
                 object.prune_retired();
+                settle_wipes(card, deadline).await;
             }
         }
         if fits() {
@@ -2171,7 +2425,7 @@ pub struct ScanoutPreparation {
 /// buffer before `pin_scanout` takes over its lifetime protection.
 pub async fn prepare_scanout(
     card: u32,
-    objects: Vec<Arc<GemObject>>,
+    objects: Vec<narf_lib::tcb_arena::TcbArc<GemObject>>,
 ) -> Result<ScanoutPreparation, FsError> {
     let gate = lock_placement_live(card).await?;
     prepare_scanout_locked(gate, objects).await
@@ -2181,15 +2435,18 @@ pub async fn prepare_scanout(
 /// outside a KMS spinlock. Errors occur before any KMS state/event change.
 pub(crate) async fn prepare_scanout_locked(
     gate: PlacementGuard,
-    mut objects: Vec<Arc<GemObject>>,
+    mut objects: Vec<narf_lib::tcb_arena::TcbArc<GemObject>>,
 ) -> Result<ScanoutPreparation, FsError> {
     let card = gate.card();
-    let mut unique: Vec<Arc<GemObject>> = Vec::with_capacity(objects.len());
+    let mut unique: Vec<narf_lib::tcb_arena::TcbArc<GemObject>> = Vec::with_capacity(objects.len());
     for object in objects.drain(..) {
         if object.card() != Some(card) {
             return Err(FsError::InvalidData);
         }
-        if !unique.iter().any(|other| Arc::ptr_eq(other, &object)) {
+        if !unique
+            .iter()
+            .any(|other| narf_lib::tcb_arena::TcbArc::ptr_eq(other, &object))
+        {
             unique.push(object);
         }
     }
@@ -2234,8 +2491,8 @@ pub(crate) async fn prepare_scanout_locked(
 /// them meanwhile.
 async fn pin_relocate(
     gate: &PlacementGuard,
-    object: &Arc<GemObject>,
-    unique: &[Arc<GemObject>],
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    unique: &[narf_lib::tcb_arena::TcbArc<GemObject>],
 ) -> Result<(), FsError> {
     let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
     let original = object.allowed_domains.fetch_or(vram, Ordering::AcqRel);
@@ -2272,7 +2529,7 @@ const RELOCATE_SETTLE_US: u64 = 1_000;
 /// (`amdgpu_vm::RELOCATE_WAIT_NS`), is not asked a second time.
 async fn relocate_settled(
     gate: &PlacementGuard,
-    object: &Arc<GemObject>,
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
     to_vram: bool,
 ) -> Result<(), FsError> {
     let waited_out = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
@@ -2287,8 +2544,8 @@ async fn relocate_settled(
 
 async fn relocate_for_scanout(
     gate: &PlacementGuard,
-    object: &Arc<GemObject>,
-    unique: &[Arc<GemObject>],
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    unique: &[narf_lib::tcb_arena::TcbArc<GemObject>],
 ) -> Result<(), FsError> {
     let card = gate.card();
     match relocate_settled(gate, object, true).await {
@@ -2317,7 +2574,7 @@ async fn relocate_for_scanout(
 /// Per-open GEM state. One of these per `/dev/dri/*` open on an amdgpu card.
 #[derive(Debug)]
 pub struct GemState {
-    objects: IrqSafeSpinLock<Option<Arc<GemTable>>>,
+    objects: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<GemTable>>>,
     next_handle: AtomicU32,
     /// The DRM card whose VRAM heap this open may place buffers in.
     card: Option<u32>,
@@ -2387,16 +2644,19 @@ impl GemState {
 
     fn insert(&self, mut object: GemObject) -> Result<u32, FsError> {
         object.stats = stats::for_card(object.card);
-        let object = Arc::new(object);
+        let object = narf_lib::tcb_arena::TcbArc::new(object);
         if let Some(card) = object.card {
             let mut all = CARD_OBJECTS.lock();
             all.retain(|(_, o)| o.strong_count() != 0);
-            all.push((card, Arc::downgrade(&object)));
+            all.push((card, narf_lib::tcb_arena::TcbArc::downgrade(&object)));
         }
         self.insert_shared(object)
     }
 
-    fn insert_shared(&self, object: Arc<GemObject>) -> Result<u32, FsError> {
+    fn insert_shared(
+        &self,
+        object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    ) -> Result<u32, FsError> {
         // Exhaustion is permanent: never wrap onto an existing object's id.
         let handle = self
             .next_handle
@@ -2425,13 +2685,16 @@ impl GemState {
     /// `drm_gem_handle_create`: a new handle in this open for `object`, even
     /// when the open already has one, so the caller may GEM_CLOSE it without
     /// touching its other handles (GETFB/GETFB2 hand these out).
-    pub fn handle_create(&self, object: &Arc<GemObject>) -> Result<u32, FsError> {
+    pub fn handle_create(
+        &self,
+        object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    ) -> Result<u32, FsError> {
         if object.card.is_none() || object.card != self.card {
             return Err(FsError::InvalidData);
         }
-        self.insert_shared(Arc::clone(object))
+        self.insert_shared(object.clone())
     }
-    pub fn import(&self, object: &Arc<GemObject>) -> Result<u32, FsError> {
+    pub fn import(&self, object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Result<u32, FsError> {
         if object.card.is_none() || object.card != self.card {
             return Err(FsError::InvalidData);
         }
@@ -2439,11 +2702,11 @@ impl GemState {
             .table()
             .lock()
             .iter()
-            .find(|(_, o)| Arc::ptr_eq(o, object))
+            .find(|(_, o)| narf_lib::tcb_arena::TcbArc::ptr_eq(o, object))
             .map(|(h, _)| *h);
         match existing {
             Some(handle) => Ok(handle),
-            None => self.insert_shared(Arc::clone(object)),
+            None => self.insert_shared(object.clone()),
         }
     }
 
@@ -2453,7 +2716,7 @@ impl GemState {
     /// alive by `lease`. Its placement never moves.
     pub(crate) fn import_foreign(
         &self,
-        frames: Vec<u64>,
+        frames: narf_lib::tcb_arena::TcbVec<u64>,
         lease: ForeignLease,
         dma_buf: Arc<narf_filesystem::dma_buf::DmaBufObject>,
     ) -> Result<u32, FsError> {
@@ -2470,17 +2733,22 @@ impl GemState {
         let first = frames[0];
         let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
         self.insert(GemObject {
-            placement: IrqSafeSpinLock::new(Arc::new(GemPlacement {
-                phys: first,
-                gpu: first,
-                system: true,
-                byte_len,
-                backing: Backing::Foreign {
-                    frames,
-                    _lease: lease,
-                },
-                gart: crate::amdgpu_gart::Entry::default(),
-            })),
+            placement: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbArc::new(
+                GemPlacement {
+                    phys: first,
+                    gpu: first,
+                    system: true,
+                    byte_len,
+                    backing: Backing::Foreign {
+                        frames,
+                        _lease: lease,
+                    },
+                    dma: None,
+                    gart: crate::amdgpu_gart::Entry::default(),
+                    wipe: None,
+                }
+                .with_dma()?,
+            )),
             byte_len,
             alignment: PAGE_SIZE,
             preferred_domains: AtomicU64::new(gtt),
@@ -2491,7 +2759,7 @@ impl GemState {
             dma_buf,
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
-            retired: IrqSafeSpinLock::new(Vec::new()),
+            retired: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             clear: None,
@@ -2499,25 +2767,27 @@ impl GemState {
         })
     }
 
-    fn table(&self) -> Arc<GemTable> {
+    fn table(&self) -> narf_lib::tcb_arena::TcbArc<GemTable> {
         let mut table = self.objects.lock();
-        Arc::clone(table.get_or_insert_with(|| {
-            let table = Arc::new(GemTable {
-                handles: IrqSafeSpinLock::new(BTreeMap::new()),
-                client: accounting::Client::new(),
-            });
-            if let Some(card) = self.card {
-                let mut tables = GEM_TABLES.lock();
-                tables.retain(|(_, t)| t.strong_count() != 0);
-                tables.push((card, Arc::downgrade(&table)));
-            }
-            table
-        }))
+        table
+            .get_or_insert_with(|| {
+                let table = narf_lib::tcb_arena::TcbArc::new(GemTable {
+                    handles: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
+                    client: accounting::Client::new(),
+                });
+                if let Some(card) = self.card {
+                    let mut tables = GEM_TABLES.lock();
+                    tables.retain(|(_, t)| t.strong_count() != 0);
+                    tables.push((card, narf_lib::tcb_arena::TcbArc::downgrade(&table)));
+                }
+                table
+            })
+            .clone()
     }
-    fn get(&self, handle: u32) -> Option<Arc<GemObject>> {
+    fn get(&self, handle: u32) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
         self.table().lock().get(&handle).cloned()
     }
-    fn validated(&self, handle: u32) -> Option<Arc<GemObject>> {
+    fn validated(&self, handle: u32) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
         let object = self.get(handle)?;
         // A validation names the buffer for this submission: it is hot now,
         // so evictions take colder buffers first.
@@ -2544,23 +2814,39 @@ impl GemState {
     /// reference goes, which is not necessarily here — a buffer still mapped
     /// into a process stays alive until the mapping is torn down.
     pub(crate) fn remove(&self, handle: u32) -> bool {
-        self.table().lock().remove(&handle).is_some()
+        self.take(handle).is_some()
+    }
+
+    /// [`Self::remove`], handing the reference to the caller.
+    pub(crate) fn take(&self, handle: u32) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
+        self.table().lock().remove(&handle)
+    }
+
+    /// Whether this open has a handle for `object`.
+    pub(crate) fn names(&self, object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> bool {
+        self.table()
+            .lock()
+            .values()
+            .any(|o| narf_lib::tcb_arena::TcbArc::ptr_eq(o, object))
     }
 
     /// The open's GEM table entry for `handle`, by its public name.
-    pub(crate) fn lookup(&self, handle: u32) -> Option<Arc<GemObject>> {
+    pub(crate) fn lookup(&self, handle: u32) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
         self.validated(handle)
     }
 
     /// The object named by `handle`, for the VM layer's range checks.
-    pub fn object(&self, handle: u32) -> Option<Arc<GemObject>> {
+    pub fn object(&self, handle: u32) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
         self.validated(handle)
     }
 
     /// Own-open identity capture without lookup's opportunistic promotion.
     /// KMS decodes handles before validation; it must migrate only after
     /// admitting the complete request under its placement guard.
-    pub(crate) fn object_unvalidated(&self, handle: u32) -> Option<Arc<GemObject>> {
+    pub(crate) fn object_unvalidated(
+        &self,
+        handle: u32,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
         self.get(handle)
     }
 
@@ -2648,13 +2934,15 @@ impl GemState {
         let flags = (DUMB_CREATE_FLAGS | u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE))
             & !u64::from(uapi::AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
         let mut object = GemObject {
-            placement: IrqSafeSpinLock::new(Arc::new(GemPlacement {
+            placement: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbArc::new(GemPlacement {
                 phys: map.phys.raw(),
                 gpu,
                 system: false,
                 byte_len,
                 backing: Backing::Vram { _held: reservation },
+                dma: None,
                 gart: crate::amdgpu_gart::Entry::default(),
+                wipe: wipe_on_release(self.card, flags),
             })),
             byte_len,
             // bp.byte_align 0: GEM_OP reports a page alignment of 0.
@@ -2667,7 +2955,7 @@ impl GemState {
             dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
-            retired: IrqSafeSpinLock::new(Vec::new()),
+            retired: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             clear: None,
@@ -2686,12 +2974,14 @@ impl GemState {
         &self,
         bytes: u64,
         gate: &PlacementGuard,
-    ) -> Result<(u32, Arc<GemObject>), FsError> {
+    ) -> Result<(u32, narf_lib::tcb_arena::TcbArc<GemObject>), FsError> {
         if self.card != Some(gate.card()) {
             return Err(FsError::InvalidData);
         }
         let object = GemObject {
-            placement: IrqSafeSpinLock::new(Arc::new(GemPlacement::new_system(bytes)?)),
+            placement: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbArc::new(
+                GemPlacement::new_system(bytes)?,
+            )),
             byte_len: bytes,
             alignment: PAGE_SIZE,
             preferred_domains: AtomicU64::new(u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT)),
@@ -2702,7 +2992,7 @@ impl GemState {
             dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
-            retired: IrqSafeSpinLock::new(Vec::new()),
+            retired: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             clear: None,
@@ -2741,7 +3031,11 @@ impl GemState {
     /// mapping holds until it is torn down (`FileOps::mmap_lifetime`), as
     /// Linux's VMA holds its GEM object. None for a buffer the CPU never
     /// maps: a userptr or a NO_CPU_ACCESS one.
-    pub fn mapping_object(&self, offset: u64, len: usize) -> Option<Arc<GemMapping>> {
+    pub fn mapping_object(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<GemMapping>> {
         let handle = mmap_handle(offset)?;
         let object = self.get(handle)?;
         if object.is_userptr()
@@ -2751,7 +3045,7 @@ impl GemState {
         }
         self.validated(handle)
             .filter(|o| len as u64 <= o.byte_len)
-            .map(|o| o.mapping())
+            .map(|o| GemObject::mapping(&o))
     }
 
     /// Resolve an `mmap` offset to the object's physical frames.
@@ -2775,12 +3069,15 @@ impl GemState {
     }
 }
 
-/// Bytes of system memory GEM buffers hold, against [`gtt_limit`].
+/// Bytes of system memory GEM buffers hold.
 static GTT_USED: AtomicU64 = AtomicU64::new(0);
+/// Bytes of system memory GEM buffers and page tables hold, against
+/// [`gtt_limit`].
+static SYSTEM_USED: AtomicU64 = AtomicU64::new(0);
 
-/// How much system memory GEM buffers may hold in all: half of RAM, TTM's
-/// default page limit (ttm_tt_pages_limit), which amdgpu also reports as
-/// its GTT size.
+/// How much system memory GEM buffers and page tables may hold in all: half of
+/// RAM, TTM's default page limit (ttm_tt_pages_limit), which amdgpu also
+/// reports as its GTT size.
 pub fn gtt_limit() -> u64 {
     (narf_memory::frame::stats().total as u64 * PAGE_SIZE) / 2
 }
@@ -2788,6 +3085,29 @@ pub fn gtt_limit() -> u64 {
 /// Bytes of system memory GEM buffers hold now.
 pub fn gtt_used() -> u64 {
     GTT_USED.load(Ordering::Relaxed)
+}
+
+/// Count `bytes` against [`gtt_limit`]; `NoSpace` beyond it.
+fn charge_system(bytes: u64) -> Result<(), FsError> {
+    let limit = gtt_limit();
+    SYSTEM_USED
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(bytes).filter(|&total| total <= limit)
+        })
+        .map(|_| ())
+        .map_err(|_| FsError::NoSpace)
+}
+
+/// Count a page table of `bytes`. Linux's are buffers (`amdgpu_vm_pt_create`),
+/// so TTM's page limit bounds them together with the clients' own. ENOMEM
+/// beyond it.
+pub(crate) fn charge_table(bytes: u64) -> Result<(), FsError> {
+    charge_system(bytes).map_err(|_| FsError::OutOfMemory)
+}
+
+/// A page table that [`charge_table`] counted is freed.
+pub(crate) fn uncharge_table(bytes: u64) {
+    SYSTEM_USED.fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// Return buddy blocks to the allocator.
@@ -2848,25 +3168,21 @@ fn alloc_blocks(
 /// ([`alloc_blocks`]), within the GTT limit.
 fn alloc_system(pages: u64) -> Result<Vec<(u64, u8)>, FsError> {
     let bytes = pages * PAGE_SIZE;
-    let limit = gtt_limit();
-    GTT_USED
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            used.checked_add(bytes).filter(|&total| total <= limit)
-        })
-        .map_err(|_| FsError::NoSpace)?;
+    charge_system(bytes)?;
     let chunks = alloc_blocks(
         pages,
         narf_memory::buddy::MAX_ORDER,
         |order| {
-            narf_memory::frame::alloc_pages_on(0, order)
+            narf_memory::frame::alloc_pages_above_min(order)
                 .ok()
                 .map(|frame| frame.start_address().raw())
         },
         |phys, order| free_chunks(&[(phys, order)]),
     )
     .inspect_err(|_| {
-        GTT_USED.fetch_sub(bytes, Ordering::Relaxed);
+        SYSTEM_USED.fetch_sub(bytes, Ordering::Relaxed);
     })?;
+    GTT_USED.fetch_add(bytes, Ordering::Relaxed);
     // Zero before userspace or the GPU can see it. This is not optional:
     // the pages come from the kernel's own allocator and may hold anything.
     for &(phys, order) in &chunks {
@@ -2912,7 +3228,7 @@ impl CreateRequest {
     /// The buffer over `placement`.
     fn object(&self, card: Option<u32>, placement: GemPlacement) -> GemObject {
         GemObject {
-            placement: IrqSafeSpinLock::new(Arc::new(placement)),
+            placement: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbArc::new(placement)),
             byte_len: self.byte_len,
             alignment: self.alignment,
             preferred_domains: AtomicU64::new(self.domains),
@@ -2923,7 +3239,7 @@ impl CreateRequest {
             dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
-            retired: IrqSafeSpinLock::new(Vec::new()),
+            retired: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             clear: None,
@@ -3039,7 +3355,9 @@ fn place_vram(
                 backing: Backing::Unmapped {
                     _held: reservation.clone(),
                 },
+                dma: None,
                 gart: crate::amdgpu_gart::Entry::default(),
+                wipe: wipe_on_release(state.card, req.flags),
             },
         );
         // Always cleared (AMDGPU_GEM_CREATE_VRAM_CLEARED, which parse_create
@@ -3079,7 +3397,9 @@ fn place_vram(
             backing: Backing::Vram {
                 _held: reservation.clone(),
             },
+            dma: None,
             gart: crate::amdgpu_gart::Entry::default(),
+            wipe: wipe_on_release(state.card, req.flags),
         },
     );
     // Always cleared (AMDGPU_GEM_CREATE_VRAM_CLEARED, which parse_create
@@ -3188,14 +3508,19 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
     let first = pins[0].phys().raw();
     let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
     let object = GemObject {
-        placement: IrqSafeSpinLock::new(Arc::new(GemPlacement {
-            phys: first,
-            gpu: first,
-            system: true,
-            byte_len: size,
-            backing: Backing::User(pins),
-            gart: crate::amdgpu_gart::Entry::default(),
-        })),
+        placement: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbArc::new(
+            GemPlacement {
+                phys: first,
+                gpu: first,
+                system: true,
+                byte_len: size,
+                backing: Backing::User(pins.into_iter().collect()),
+                dma: None,
+                gart: crate::amdgpu_gart::Entry::default(),
+                wipe: None,
+            }
+            .with_dma()?,
+        )),
         byte_len: size,
         alignment: PAGE_SIZE,
         preferred_domains: AtomicU64::new(gtt),
@@ -3210,7 +3535,7 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
         dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
         pin_count: AtomicU32::new(0),
         leases: AtomicU64::new(0),
-        retired: IrqSafeSpinLock::new(Vec::new()),
+        retired: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
         retry_ns: AtomicU64::new(0),
         last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
         clear: None,
@@ -3408,7 +3733,7 @@ fn metadata(state: &GemState, arg: usize) -> Result<u64, FsError> {
                 m.data.clear();
             } else {
                 m.flags = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-                m.data = bytes[28..28 + size].to_vec();
+                m.data = bytes[28..28 + size].iter().copied().collect();
             }
             Ok(0)
         }

@@ -397,7 +397,7 @@ impl DellSysman {
     }
 
     /// The instance's package, re-queried (`get_wmiobj_pointer`).
-    fn query(&self, kind: Kind, d: &AttrData) -> Result<Vec<Value>, FsError> {
+    fn query(&self, kind: Kind, d: &AttrData) -> Result<narf_aml::SharedVec<Value>, FsError> {
         match self.bus.query_block(kind.guid(), d.instance) {
             Some(Value::Package(p)) if p.len() >= kind.min_elements() => Ok(p),
             _ => Err(eio()),

@@ -34,6 +34,7 @@
 
 use super::*;
 use narf_net::alt_proto::{self, AltInfo, AltKind, VsockOptions};
+use narf_net::local_ports::LocalPorts;
 
 /// `VMADDR_CID_ANY` / `VMADDR_PORT_ANY` (vm_sockets.h).
 const VMADDR_ANY: u32 = 0xffff_ffff;
@@ -401,12 +402,10 @@ impl SocketFile {
                     return Err(SockError::AddrNotAvail);
                 }
                 // `__vsock_bind_connectible`, `vmci_transport_dgram_bind`:
-                // ports up to LAST_RESERVED_PORT (1023) are reserved.
-                if port < u32::from(INET_PROT_SOCK)
-                    && !crate::handlers::task_capable(
-                        crate::handlers::current_task_id(),
-                        CAP_NET_BIND_SERVICE,
-                    )
+                // ports up to LAST_RESERVED_PORT are reserved.
+                // The host's authority decides.
+                if port <= alt_proto::VSOCK_LAST_RESERVED_PORT
+                    && !crate::handlers::capable(CAP_NET_BIND_SERVICE)
                 {
                     return Err(SockError::Access);
                 }
@@ -422,7 +421,7 @@ impl SocketFile {
         if self.domain == AF_INET6 {
             let (ip, port) = inet6_sockaddr(addr)?;
             // `__inet6_bind` looks at the port before the address.
-            if bind && inet_port_denied(port) {
+            if bind && self.port_denied(port) {
                 return Err(SockError::Access);
             }
             let key = if ip == [0u8; 16] {
@@ -442,7 +441,7 @@ impl SocketFile {
         }
         let (ip, port) = parse_sockaddr_in(addr).ok_or(SockError::InvalidArg)?;
         if bind {
-            if inet_port_denied(port) {
+            if self.port_denied(port) {
                 return Err(SockError::Access);
             }
             if !inet4_bindable(self.net_ns_id(), ip, false) {
@@ -461,6 +460,12 @@ impl SocketFile {
         )
     }
 
+    /// The ports the kernel may give this socket.
+    fn alt_ports(&self) -> LocalPorts {
+        let range = self.options.lock().ext.ip_local_port_range;
+        LocalPorts::of(self.net_ns_id(), range)
+    }
+
     /// Dispatch one operation on an alt-protocol socket.
     pub(super) fn dispatch_alt(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         let Some(id) = self.alt_id() else {
@@ -473,7 +478,7 @@ impl SocketFile {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                match alt_proto::alt_bind(id, self.alt_net_ns(), dest, port) {
+                match alt_proto::alt_bind(id, self.alt_net_ns(), dest, port, &self.alt_ports()) {
                     Ok(_) => SocketOpResult::Ok(0),
                     Err(e) => SocketOpResult::Err(alt_err(e)),
                 }
@@ -492,7 +497,8 @@ impl SocketFile {
                 // An unbound listener autobinds an ephemeral port
                 // (`vsock_listen` / `inet_listen`).
                 if !info.bound {
-                    if let Err(e) = alt_proto::alt_bind(id, self.alt_net_ns(), 0, 0) {
+                    let ports = self.alt_ports();
+                    if let Err(e) = alt_proto::alt_bind(id, self.alt_net_ns(), 0, 0, &ports) {
                         return SocketOpResult::Err(alt_err(e));
                     }
                 }
@@ -565,7 +571,8 @@ impl SocketFile {
                 if !self.alt_dest_is_local(dest) && info.is_some_and(|i| i.peer.is_none()) {
                     return SocketOpResult::Err(SockError::NetUnreach);
                 }
-                match alt_proto::alt_connect(id, self.alt_net_ns(), dest, port) {
+                let ports = self.alt_ports();
+                match alt_proto::alt_connect(id, self.alt_net_ns(), dest, port, &ports) {
                     Ok(()) => {
                         // The listener (stream) or bound peer
                         // (datagram) changed level too.
@@ -602,7 +609,7 @@ impl SocketFile {
                         return SocketOpResult::Err(SockError::NetUnreach);
                     }
                     let net = self.alt_net_ns();
-                    let r = alt_proto::alt_sendto(id, net, dest, port, buf);
+                    let r = alt_proto::alt_sendto(id, net, dest, port, buf, &self.alt_ports());
                     if r.is_ok() {
                         if let Some(peer) = alt_proto::alt_lookup(info.kind, net, dest, port) {
                             wake_alt_socket(peer);

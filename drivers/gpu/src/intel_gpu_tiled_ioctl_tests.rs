@@ -153,7 +153,7 @@ fn smoke_intel_x_tiled_uapi_common_arm_and_both_hardware_witnesses() -> TestResu
     let gamma = gamma_blob(&mode, false);
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     request(&cpu, fb, NONBLOCK | EVENT, Some((ctm, gamma)));
     let complete = submit(&queue, &cpu, &events);
     let fence = cpu.exported.lock()[0].clone();
@@ -213,7 +213,7 @@ fn smoke_intel_x_tiled_fifo_pageflip_returns_linear_and_retires_old_window() -> 
         return TestResult::Pass;
     };
     let b = wc_frame(&mode, 7, false).unwrap();
-    let old = Arc::downgrade(
+    let old = narf_lib::tcb_arena::TcbArc::downgrade(
         &mode
             .lock()
             .framebuffer(a)
@@ -225,7 +225,7 @@ fn smoke_intel_x_tiled_fifo_pageflip_returns_linear_and_retires_old_window() -> 
     );
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     request(&cpu, a, NONBLOCK, None);
     let first = submit(&queue, &cpu, &events);
     let mut bytes = [0; 24];
@@ -353,7 +353,7 @@ fn smoke_intel_x_tiled_layout_extent_metadata_test_only_and_arch_refusal() -> Te
     );
     let queue = queue::Queue::new(mode.clone());
     let cpu = Cpu::new();
-    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let wb = frame(&mode, 7, true, false).unwrap();
     request(&cpu, wb, NONBLOCK | TEST_ONLY, None);
     let object = mode
@@ -417,7 +417,7 @@ fn smoke_intel_x_tiled_live_nodpt_resource_loss_refuses_before_dma() -> TestResu
         };
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         request(&cpu, fb, NONBLOCK | EVENT, None);
         let done = submit(&queue, &cpu, &events);
         let p = MockPlatform::new();
@@ -445,7 +445,7 @@ fn smoke_intel_x_tiled_cancel_partial_arm_reset_and_master_handoff_retain_owners
         };
         let queue = queue::Queue::new(mode.clone());
         let cpu = Cpu::new();
-        let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+        let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
         request(&cpu, fb, NONBLOCK | EVENT, None);
         let done = submit(&queue, &cpu, &events);
         let p = MockPlatform::new();

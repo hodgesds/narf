@@ -7,8 +7,8 @@
 //! namespace. Every event counted here is a loss or a timeout, so a locked
 //! map is cheap enough.
 
+use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -135,8 +135,7 @@ const NAMES: [&str; COUNT] = [
     "TCPWinProbe",
 ];
 
-static TABLE: IrqSafeSpinLock<BTreeMap<u64, Box<[u64; COUNT]>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static TABLE: IrqSafeSpinLock<TcbMap<u64, Box<[u64; COUNT]>>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `__NET_ADD_STATS(sock_net(sk), counter, n)`. A timer may still run for a
 /// connection that was removed, and its namespace with it: nothing is counted

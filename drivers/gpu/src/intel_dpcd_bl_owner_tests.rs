@@ -10,6 +10,7 @@ use crate::intel_gpu_aux::{AUX_CTL_DONE, AUX_CTL_MSGSIZE_SHIFT, AUX_CTL_SEND_BUS
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 const CTL: u64 = 0x64010;
 const DATA: u64 = 0x64014;
@@ -37,14 +38,14 @@ struct Hardware {
 }
 /// The fixture's display-power hold: counted while alive.
 #[derive(Debug)]
-struct Hold(Arc<IrqSafeSpinLock<Hardware>>);
+struct Hold(Arc<SharedRegistryLock<Hardware>>);
 impl Drop for Hold {
     fn drop(&mut self) {
         self.0.lock().held -= 1;
     }
 }
 #[derive(Clone, Debug)]
-struct Panel(Arc<IrqSafeSpinLock<Hardware>>);
+struct Panel(Arc<SharedRegistryLock<Hardware>>);
 impl Panel {
     fn new(wide: bool, bits: u8) -> Self {
         let mut dpcd = [0; 0x800];
@@ -54,7 +55,7 @@ impl Panel {
         dpcd[0x722] = if wide { 1 } else { 77 };
         dpcd[0x723] = if wide { 0x23 } else { 0x5a };
         dpcd[0x724..0x727].copy_from_slice(&[bits, bits, bits]);
-        Self(Arc::new(IrqSafeSpinLock::new(Hardware {
+        Self(Arc::new(SharedRegistryLock::new(Hardware {
             regs: [
                 (0x70008, 3 << 30),
                 (0x60400, 0x8a000006),

@@ -10,7 +10,7 @@
 //! until the translated fence passes. The guilty context is never replayed.
 
 use crate::{amdgpu_ctx::Health, amdgpu_gfx12_queue::Job};
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, vec::Vec};
 use narf_filesystem::FsError;
 use rustc_hash::FxBuildHasher;
 
@@ -26,7 +26,7 @@ struct Pending {
     physical: Option<u32>,
     skipped: bool,
     job: Job,
-    health: Arc<Health>,
+    health: narf_lib::tcb_arena::TcbArc<Health>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,7 +123,7 @@ impl RingWatch {
         ticket: u32,
         physical: u32,
         job: Job,
-        health: Arc<Health>,
+        health: narf_lib::tcb_arena::TcbArc<Health>,
         now: u64,
     ) -> u32 {
         let slot = self.live.get_mut(&ticket).expect("unreserved submission");
@@ -334,8 +334,8 @@ mod tests {
         Job::new(vmid, u16::from(vmid), 0x1000, &[(0x2000, 4)]).unwrap()
     }
     fn ring_watch_replay_preserves_tickets_and_memory() -> TestResult {
-        let a = Arc::new(Health::default());
-        let b = Arc::new(Health::default());
+        let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let mut w = RingWatch::new();
         w.issued = u32::MAX - 1;
         w.completed = u32::MAX - 1;
@@ -379,7 +379,7 @@ mod tests {
         {
             return TestResult::Fail("logical completion did not follow replay fence");
         }
-        let c = Arc::new(Health::default());
+        let c = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let reserved = w.reserve().unwrap();
         let next = w.submitted(reserved, 4, job(3), c, 10 * JOB_TIMEOUT_NS);
         if w.check(11 * JOB_TIMEOUT_NS + 1) != Some((next, 3))
@@ -395,7 +395,7 @@ mod tests {
         ring_watch_replay_preserves_tickets_and_memory
     );
     fn ring_watch_full_reset_preserves_ticket_namespace() -> TestResult {
-        let health = Arc::new(Health::default());
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let mut old = RingWatch::new();
         let reserved = old.reserve().unwrap();
         let ticket = old.submitted(reserved, 97, job(1), health.clone(), 0);
@@ -408,7 +408,13 @@ mod tests {
         }
         let mut new = old.successor();
         let reserved = new.reserve().unwrap();
-        let next = new.submitted(reserved, 1, job(2), Arc::new(Health::default()), 0);
+        let next = new.submitted(
+            reserved,
+            1,
+            job(2),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            0,
+        );
         if next != ticket + 1
             || new.progress(0, 1) != ticket
             || new.error(ticket) != Some(FsError::Canceled)
@@ -425,9 +431,21 @@ mod tests {
     fn ring_watch_front_timeout_rearms_on_completion() -> TestResult {
         let mut w = RingWatch::new();
         let reserved = w.reserve().unwrap();
-        w.submitted(reserved, 10, job(1), Arc::new(Health::default()), 0);
+        w.submitted(
+            reserved,
+            10,
+            job(1),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            0,
+        );
         let reserved = w.reserve().unwrap();
-        let second = w.submitted(reserved, 11, job(2), Arc::new(Health::default()), 1);
+        let second = w.submitted(
+            reserved,
+            11,
+            job(2),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            1,
+        );
         if w.progress(10, JOB_TIMEOUT_NS + 1) != 1
             || w.check(2 * JOB_TIMEOUT_NS).is_some()
             || w.check(2 * JOB_TIMEOUT_NS + 2) != Some((second, 2))
@@ -445,9 +463,21 @@ mod tests {
         w.issued = u32::MAX - 1;
         w.completed = u32::MAX - 1;
         let reserved = w.reserve().unwrap();
-        let last = w.submitted(reserved, u32::MAX, job(1), Arc::new(Health::default()), 0);
+        let last = w.submitted(
+            reserved,
+            u32::MAX,
+            job(1),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            0,
+        );
         let reserved = w.reserve().unwrap();
-        let next = w.submitted(reserved, 0, job(2), Arc::new(Health::default()), 0);
+        let next = w.submitted(
+            reserved,
+            0,
+            job(2),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            0,
+        );
         assert_eq!(last, u32::MAX);
         assert_eq!(next, 1);
         assert_eq!(w.progress(u32::MAX - 1, 1), u32::MAX - 1);
@@ -464,9 +494,9 @@ mod tests {
     fn ring_watch_late_pasid_fault_does_not_blame_reused_or_other_hub_vmid() -> TestResult {
         use crate::amdgpu_navi48_faults::{Hub, RecoveryScope};
         for case in 0..4 {
-            let a = Arc::new(Health::default());
-            let b = Arc::new(Health::default());
-            let c = Arc::new(Health::default());
+            let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
+            let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
+            let c = narf_lib::tcb_arena::TcbArc::new(Health::default());
             let mut rings = [const { RingWatch::new() }; 4];
             for (ring, (vmid, pasid, health)) in [
                 (5, 11, a.clone()),
@@ -517,8 +547,8 @@ mod tests {
         ring_watch_late_pasid_fault_does_not_blame_reused_or_other_hub_vmid
     );
     fn ring_watch_coordinated_fault_recovery_pins_every_ring_until_replay() -> TestResult {
-        let guilty = Arc::new(Health::default());
-        let healthy = Arc::new(Health::default());
+        let guilty = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let healthy = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let mut rings = [const { RingWatch::new() }; 3];
         for w in &mut rings {
             let reserved = w.reserve().unwrap();
@@ -527,7 +557,7 @@ mod tests {
             w.submitted(reserved, 11, job(2), healthy.clone(), 0);
             w.freeze();
         }
-        let refs = Arc::strong_count(&healthy);
+        let refs = narf_lib::tcb_arena::TcbArc::strong_count(&healthy);
         for w in &mut rings {
             assert_eq!(w.progress(99, 1), 0); // reset fence passed all old work
             assert!(w.refusing().is_some());
@@ -555,7 +585,7 @@ mod tests {
         for w in &mut rings {
             assert_eq!(w.progress(200, 2), 0);
         }
-        assert_eq!(Arc::strong_count(&healthy), refs);
+        assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&healthy), refs);
         for w in &mut rings {
             w.recovered(3);
         }
@@ -565,7 +595,7 @@ mod tests {
             assert_eq!(w.progress(100 + ring as u32, 5), 2);
             assert!(w.error(2).is_none());
         }
-        assert_eq!(Arc::strong_count(&healthy), 1);
+        assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&healthy), 1);
         TestResult::Pass
     }
     kernel_test_in!(
@@ -573,8 +603,8 @@ mod tests {
         ring_watch_coordinated_fault_recovery_pins_every_ring_until_replay
     );
     fn ring_watch_media_restart_cancels_sessions_and_commits_all_ledgers() -> TestResult {
-        let media_context = Arc::new(Health::default());
-        let healthy = Arc::new(Health::default());
+        let media_context = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let healthy = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let mut rings = [const { RingWatch::new() }; 4];
         let reserved = rings[0].reserve().unwrap();
         rings[0].submitted(reserved, 10, job(1), media_context.clone(), 0);
@@ -587,7 +617,7 @@ mod tests {
         for w in &mut rings {
             w.freeze();
         }
-        let retained = Arc::strong_count(&healthy);
+        let retained = narf_lib::tcb_arena::TcbArc::strong_count(&healthy);
         rings[3].stop(); // restarting VCN clears codec context
         assert_eq!(media_context.error(), Some(FsError::Canceled));
         for (ring, w) in rings.iter_mut().enumerate() {
@@ -600,7 +630,10 @@ mod tests {
             // which would otherwise pass sequence MAX at wrap.
             assert_eq!(w.progress(0, 1), 0);
         }
-        assert_eq!(Arc::strong_count(&healthy), retained);
+        assert_eq!(
+            narf_lib::tcb_arena::TcbArc::strong_count(&healthy),
+            retained
+        );
         // Platform drains all readers under READ_GENERATION before this
         // collective commit. Afterward it accepts only fresh hardware samples.
         for w in &mut rings {
@@ -614,7 +647,7 @@ mod tests {
             assert!(w.progress(u32::MAX, 4) != before);
             assert!(!w.busy());
         }
-        assert_eq!(Arc::strong_count(&healthy), 1);
+        assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&healthy), 1);
         TestResult::Pass
     }
     kernel_test_in!(
@@ -635,7 +668,7 @@ mod tests {
         if w.busy() || w.progress(0, 1) != 0 || w.check(JOB_TIMEOUT_NS + 1).is_some() {
             return TestResult::Fail("a reserved ticket completed or timed out");
         }
-        let health = Arc::new(Health::default());
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         w.submitted(first, 5, job(1), health, 0);
         if w.progress(5, 2) != first || w.busy() {
             return TestResult::Fail("a published reservation did not complete");
@@ -656,7 +689,7 @@ mod tests {
         // A gang constituent and a single-ring job reserve in one order
         // and emit in the other: the later ticket's hardware fence
         // passing must not complete the earlier ticket before it runs.
-        let health = Arc::new(Health::default());
+        let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let mut w = RingWatch::new();
         let earlier = w.reserve().unwrap();
         let later = w.reserve().unwrap();
@@ -683,12 +716,24 @@ mod tests {
         w.fail_ticket(failed, FsError::TimedOut);
         w.unreserve(failed);
         let later = w.reserve().unwrap();
-        w.submitted(later, 11, job(1), Arc::default(), 0);
+        w.submitted(
+            later,
+            11,
+            job(1),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            0,
+        );
         let done = w.progress(11, 1);
         assert!(w.retired(done, later));
         assert!(!w.retired(done, earlier) && !w.retired(done, failed));
         let abandoned = w.reserve().unwrap();
-        w.submitted(earlier, 12, job(1), Arc::default(), 2);
+        w.submitted(
+            earlier,
+            12,
+            job(1),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            2,
+        );
         let done = w.progress(11, 3);
         assert!(!w.retired(done, earlier));
         let done = w.progress(12, 4);
@@ -715,7 +760,13 @@ mod tests {
         let before = w.reserve().unwrap();
         let failed = w.reserve().unwrap();
         let after = w.reserve().unwrap();
-        w.submitted(before, 5, job(1), Arc::default(), 0);
+        w.submitted(
+            before,
+            5,
+            job(1),
+            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            0,
+        );
         w.fail_ticket(failed, FsError::TimedOut);
         assert!(!w.past(failed));
         w.unreserve(failed);

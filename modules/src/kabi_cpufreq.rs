@@ -88,7 +88,6 @@
 //! (SCMI/OPP) needs a different export set, designed when a backend
 //! exists (tracker #2932, Q7).
 
-use alloc::string::String;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Backend kind 0: Intel HWP (`IA32_HWP_CAPABILITIES` +
@@ -113,7 +112,7 @@ pub const CPUFREQ_KIND_ACPI_PSS: u32 = 2;
 #[derive(Debug)]
 struct CpufreqDriverEntry {
     owner: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     kind: u32,
     /// Required: `extern "C" fn(cpu: u32) -> i32`.
     init_cpu: usize,
@@ -167,7 +166,7 @@ pub fn register_cpufreq_driver(
     }
     *g = Some(CpufreqDriverEntry {
         owner,
-        name: String::from(name),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
         kind,
         init_cpu,
         program,

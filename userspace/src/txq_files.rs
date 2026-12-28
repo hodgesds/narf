@@ -48,15 +48,15 @@ const CAP_NET_ADMIN: u32 = 12;
 
 fn tx_queue_show(dev: &str, queue: u16, attr: &str) -> String {
     if matches!(attr, "xps_cpus" | "xps_rxqs" | "tx_maxrate") {
-        let Some(ifindex) = narf_net::iface::ifindex_of(dev) else {
+        let Some(uid) = narf_net::iface::uid_of(dev) else {
             return String::new();
         };
         return match attr {
-            "xps_cpus" => narf_net::xps::show_xps_cpus(ifindex, queue),
+            "xps_cpus" => narf_net::xps::show_xps_cpus(uid, queue),
             "xps_rxqs" => {
-                narf_net::xps::show_xps_rxqs(ifindex, queue, narf_net::rps::real_num_rx_queues(dev))
+                narf_net::xps::show_xps_rxqs(uid, queue, narf_net::rps::real_num_rx_queues(dev))
             }
-            _ => narf_net::xps::show_tx_maxrate(ifindex, queue),
+            _ => narf_net::xps::show_tx_maxrate(uid, queue),
         };
     }
     let Some(q) = txq_of(dev, queue) else {
@@ -87,9 +87,9 @@ fn xps_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), i32> 
     let iface = narf_net::iface::lookup(dev).ok_or(19)?;
     let text = core::str::from_utf8(data).map_err(|_| 22)?;
     match attr {
-        "xps_cpus" => narf_net::xps::store_xps_cpus(iface.ifindex, queue, text),
+        "xps_cpus" => narf_net::xps::store_xps_cpus(iface.uid, queue, text),
         "xps_rxqs" => narf_net::xps::store_xps_rxqs(
-            iface.ifindex,
+            iface.uid,
             queue,
             narf_net::rps::real_num_rx_queues(dev),
             text,
@@ -99,7 +99,7 @@ fn xps_store(dev: &str, queue: u16, attr: &str, data: &[u8]) -> Result<(), i32> 
             if let Some(driver) = iface.tx_backpressure() {
                 driver.tx_set_maxrate(queue, rate)?;
             }
-            narf_net::xps::set_tx_maxrate(iface.ifindex, queue, rate);
+            narf_net::xps::set_tx_maxrate(iface.uid, queue, rate);
             Ok(())
         }
         _ => Err(22),

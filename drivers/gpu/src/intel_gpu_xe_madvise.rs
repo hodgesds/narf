@@ -49,7 +49,7 @@
 //!   zapped range has no running table to apply to.
 use super::{pat_entry, svm::MirrorVma, State, Vm, MAX_VA};
 use crate::{intel_gpu_exec::VmMapping, intel_gpu_gt::GtPlatform, intel_gpu_uapi::u32_at};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use narf_filesystem::FsError;
 
 /// `DRM_XE_MEM_RANGE_ATTR_PREFERRED_LOC`.
@@ -204,13 +204,13 @@ fn bo_admits_atomic(object: &crate::intel_gpu_gem::GemObject, atomic: u32) -> bo
 /// give the parts inside a PAT index of `pat`. Returns whether any part
 /// changed (`skip_invalidation` false).
 fn advise_mappings(
-    mappings: &mut Vec<VmMapping>,
+    mappings: &mut narf_lib::tcb_arena::TcbVec<VmMapping>,
     start: u64,
     end: u64,
     pat: u8,
 ) -> Result<bool, FsError> {
     let mut changed = false;
-    let mut next = Vec::new();
+    let mut next = narf_lib::tcb_arena::TcbVec::new();
     next.try_reserve(mappings.len() + 2)
         .map_err(|_| FsError::OutOfMemory)?;
     for mapping in mappings.drain(..) {
@@ -315,14 +315,17 @@ fn advise_mirrors(
 /// reports retained truthfully; the shrinker reclaims a recorded
 /// DONTNEED object later, once unbound, under allocation pressure.
 fn advise_purgeable(state: &State, start: u64, end: u64, dontneed: bool) -> bool {
-    let mut objects: Vec<Arc<crate::intel_gpu_gem::GemObject>> = Vec::new();
+    let mut objects: Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> = Vec::new();
     for mapping in state
         .mappings
         .iter()
         .filter(|m| m.va < end && start < m.va + m.length)
     {
         if let Some(object) = &mapping.object {
-            if !objects.iter().any(|seen| Arc::ptr_eq(seen, object)) {
+            if !objects
+                .iter()
+                .any(|seen| narf_lib::tcb_arena::TcbArc::ptr_eq(seen, object))
+            {
                 objects.push(object.clone());
             }
         }
@@ -345,7 +348,7 @@ fn advise_purgeable(state: &State, start: u64, end: u64, dontneed: bool) -> bool
         for mapping in state.mappings.iter().filter(|m| {
             m.object
                 .as_ref()
-                .is_some_and(|other| Arc::ptr_eq(other, object))
+                .is_some_and(|other| narf_lib::tcb_arena::TcbArc::ptr_eq(other, object))
         }) {
             mine += 1;
             covered &= mapping.va >= start
@@ -421,7 +424,7 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<bool
     }
     if let Some(svm) = &vm.svm {
         if !changed.is_empty() {
-            svm.set_vmas(state, mirrors);
+            svm.set_vmas(state, mirrors.into());
         }
         // xe_vm_invalidate_madvise_range: zap the changed mirror parts.
         for (start, end) in changed {

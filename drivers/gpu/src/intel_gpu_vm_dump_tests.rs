@@ -14,11 +14,20 @@ use crate::{
 fn qword(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
-fn object(gem: &GemState, size: u64) -> (u32, Arc<crate::intel_gpu_gem::GemObject>) {
+fn object(
+    gem: &GemState,
+    size: u64,
+) -> (
+    u32,
+    narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
+) {
     let handle = gem.create(size, |_, _| Ok(())).unwrap();
     (handle, gem.object(handle).unwrap())
 }
-fn mapping(object: Option<Arc<crate::intel_gpu_gem::GemObject>>, va: u64) -> VmMapping {
+fn mapping(
+    object: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>>,
+    va: u64,
+) -> VmMapping {
     VmMapping {
         object,
         va,
@@ -61,8 +70,8 @@ fn smoke_coredump_vm_dumpable_bind_split_replace_and_frozen_disclosure() -> Test
     let bind = Bind::read(&wire, &vm, &gem, GtPlatform::Battlemage).unwrap();
     assert!(bind.mapping.as_ref().unwrap().dumpable);
     let mut state = State {
-        mappings: Vec::new(),
-        active: Vec::new(),
+        mappings: narf_lib::tcb_arena::TcbVec::new(),
+        active: narf_lib::tcb_arena::TcbVec::new(),
     };
     state.publish(state.prepare(&[bind], false).unwrap());
     // The submitted graph is fixed before a subsequent disclosure change.
@@ -89,7 +98,7 @@ fn smoke_coredump_vm_dumpable_bind_split_replace_and_frozen_disclosure() -> Test
     assert_eq!(old.diagnostic_vm().mappings.len(), 1);
     assert_eq!(new.diagnostic_vm().mappings.len(), 2);
     assert_eq!(old.diagnostic_vm().mappings[0].length, 16384);
-    let weak = Arc::downgrade(&object);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     gem.close(handle).unwrap();
     drop(object);
     drop(state);
@@ -392,9 +401,10 @@ fn smoke_coredump_vm_userptr_pins_and_vram_bar_refusal() -> TestResult {
     unsafe { core::ptr::write_bytes(frame.start_address().kernel_mut_ptr::<u8>(), 0x73, 4096) };
     // SAFETY: the allocation remains owned until after this retain completes.
     let pin = unsafe { narf_memory::address_space::UserPagePin::retain_ram(frame.start_address()) };
-    let userptr = crate::intel_gpu_gem::GemObject::from_user_pins(alloc::vec![pin], 9).unwrap();
+    let userptr =
+        crate::intel_gpu_gem::GemObject::from_user_pins(alloc::vec![pin].into(), 9).unwrap();
     narf_memory::frame::free_frame(frame);
-    let weak = Arc::downgrade(&userptr);
+    let weak = narf_lib::tcb_arena::TcbArc::downgrade(&userptr);
     let batch = ResidentBatch::from_vm(
         GtPlatform::Battlemage,
         &[mapping(Some(userptr.clone()), 0x10000)],

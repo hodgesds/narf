@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Concurrent P2P-client group netdev (`NL80211_CMD_NEW_INTERFACE` with
 //! `NL80211_IFTYPE_P2P_CLIENT`), beside the home station on the same radio.
@@ -391,7 +392,7 @@ impl P2pGroupIface {
             |data| narf_net::iface::on_rx_frame_from(&self.name, data),
             |data, epoch| {
                 let Ok(mut buffer) =
-                    narf_io::alloc_coherent(data.len(), narf_lib::id::DomainId::DRIVER_0)
+                    narf_io::alloc_staging(data.len(), narf_lib::id::DomainId::DRIVER_0)
                 else {
                     return Ok(());
                 };
@@ -416,7 +417,7 @@ impl P2pGroupIface {
         {
             return Err(());
         }
-        let mut buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+        let mut buffer = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| ())?;
         buffer.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         self.tx_ring

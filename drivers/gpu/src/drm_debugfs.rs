@@ -57,7 +57,8 @@ struct Made {
     links: Vec<String>,
 }
 
-static MADE: IrqSafeSpinLock<Vec<Made>> = IrqSafeSpinLock::new(Vec::new());
+static MADE: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Made>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `drm_core_init` → `debugfs_create_dir("dri", NULL)`, and the hook that
 /// keeps it in step with the registry.

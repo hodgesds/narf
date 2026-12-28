@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath9k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Private PCI adapter transferred from the retained calibrated AR9285 owner.
 use super::{
@@ -932,7 +933,7 @@ impl Native {
         #[cfg(feature = "builtin")]
         signal.set_vector(vector);
         *SIGNAL.lock() = Some(signal.clone());
-        narf_interrupts::install_handler_named(vector, "ath9k", 0, vector_irq);
+        narf_interrupts::install_handler_named_domain(vector, "ath9k", 0, vector_irq, 9);
         let msi = Msi {
             config,
             vector,
@@ -1155,7 +1156,8 @@ fn revoked_packet_authority(id: u16) -> Result<(), &'static str> {
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let bar = MmioRegion {
         phys: narf_memory::PhysAddr::new(0),
         virt: 0,
@@ -1658,15 +1660,10 @@ impl Port for Native {
             source.check()?;
         }
         self.access(active, || {
-            if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
-                return Err(Error::Access);
-            }
-            narf_io::alloc_coherent_masked(
-                bytes,
-                narf_lib::id::DomainId::DRIVER_0,
-                u64::from(u32::MAX),
-            )
-            .map_err(|_| Error::Memory)
+            narf_bus::dma::configure_masked(&self.device, u32::MAX.into())
+                .map_err(|_| Error::Memory)?
+                .alloc_coherent_masked(bytes, narf_lib::id::DomainId::DRIVER_0, u64::from(u32::MAX))
+                .map_err(|_| Error::Memory)
         })
     }
     fn master(&self, enabled: bool) -> Result<(), Error> {

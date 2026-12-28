@@ -1198,15 +1198,15 @@ fn e2e_aml_dword_acc_field_round_trip() -> TestResult {
 }
 kernel_test_in!("aml/e2e", e2e_aml_dword_acc_field_round_trip);
 
-// ── Smoke E18: Mutex acquire → critical section → release ────────────────────
+// ── Smoke E18: SharedMutex acquire → critical section → release ────────────────────
 //
-// Declare Mutex(\E18M, 0), then a Method that acquires it with timeout
+// Declare SharedMutex(\E18M, 0), then a Method that acquires it with timeout
 // 0xFFFF (wait forever), returns One, then releases. Tests the
 // acquire/release symmetry through the evaluator — any deadlock or
 // double-release would panic the test harness.
 
 fn e2e_aml_mutex_critical_section() -> TestResult {
-    // Mutex(\E18M, 0)
+    // SharedMutex(\E18M, 0)
     let mut blob = alloc::vec::Vec::new();
     blob.push(0x5B); // EXT_OP_PREFIX
     blob.push(0x01); // EXT_MUTEX_OP

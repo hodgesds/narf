@@ -25,7 +25,7 @@ impl Engine for Routes {
         &'a self,
         _: &'a crate::amdgpu_vm::VmState,
         _: &'a Submission,
-        _: &'a Arc<Health>,
+        _: &'a narf_lib::tcb_arena::TcbArc<Health>,
         _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })
@@ -209,7 +209,7 @@ kernel_test_in!(
 );
 fn navi4_gang_reset_remembers_completed_leader_errors_and_never_replays_peer() -> TestResult {
     let mut watches = [const { crate::amdgpu_ring_watch::RingWatch::new() }; RINGS];
-    let health = Arc::new(Health::default());
+    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
     let job = queues::Job::new(1, 0x44, 0x1234_0007, &[(0x10000, 8)]).unwrap();
     let mut tickets = [0; 2];
     for i in 0..2 {
@@ -241,7 +241,7 @@ kernel_test_in!(
 
 fn navi4_gang_follower_error_survives_aggregate_metadata_retirement() -> TestResult {
     let mut watches = [const { crate::amdgpu_ring_watch::RingWatch::new() }; RINGS];
-    let health = Arc::new(Health::default());
+    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
     let job = queues::Job::new(1, 0x45, 0x1234_0007, &[(0x10000, 8)]).unwrap();
     for watch in &mut watches[..2] {
         watch.reserve_errors(2).unwrap();
@@ -279,7 +279,7 @@ fn navi4_gang_unrelated_relocation_does_not_retire_error_signals() -> TestResult
             &'a self,
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a Submission,
-            _: &'a Arc<Health>,
+            _: &'a narf_lib::tcb_arena::TcbArc<Health>,
             _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Unsupported) })
@@ -341,7 +341,7 @@ fn navi4_gang_follower_reserved_below_watermark_stays_pending() -> TestResult {
     let leader = watches[0].reserve().unwrap();
     let follower = watches[1].reserve().unwrap();
     let later = watches[1].reserve().unwrap();
-    let health = Arc::new(Health::default());
+    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
     let job = queues::Job::new(1, 1, 0x1000, &[(0x2000, 4)]).unwrap();
     watches[0].submitted(leader, 7, job, health.clone(), 0);
     watches[1].submitted(later, 10, job, health.clone(), 0);

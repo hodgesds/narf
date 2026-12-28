@@ -7,7 +7,6 @@
 //! Bus knows neither firmware objects nor wireless Rust traits. A permanent
 //! family adapter registers these hooks; the module sees only owner-scoped,
 //! never-reused session/operation integers and copied protocol bytes.
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -64,8 +63,10 @@ struct Binding {
     host: &'static Host,
 }
 
-static HOSTS: IrqSafeSpinLock<Vec<&'static Host>> = IrqSafeSpinLock::new(Vec::new());
-static BINDINGS: IrqSafeSpinLock<Vec<Binding>> = IrqSafeSpinLock::new(Vec::new());
+static HOSTS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<&'static Host>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static BINDINGS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Binding>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 /// Register one permanent host per family. A replacement cannot silently

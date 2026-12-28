@@ -29,7 +29,6 @@
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -38,6 +37,8 @@ use core::task::{Poll, Waker};
 
 use async_trait::async_trait;
 use narf_hid::descriptor::{self, FieldKind, ReportDescriptor};
+use narf_hid::fixup;
+use narf_hid::quirks::{self, Details, Id};
 use narf_input::hid_device::{
     self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType, HID_MAX_DESCRIPTOR_SIZE,
 };
@@ -168,7 +169,7 @@ struct ChannelInner {
     requests: u32,
     request: Option<Request>,
     /// Events, without the zeros that end them.
-    queue: VecDeque<Vec<u8>>,
+    queue: narf_lib::tcb_arena::TcbDeque<narf_lib::tcb_arena::TcbVec<u8>>,
 }
 
 /// The file's read side, which the device holds on to as well.
@@ -196,7 +197,7 @@ impl Channel {
                 running: false,
                 requests: 0,
                 request: None,
-                queue: VecDeque::with_capacity(QUEUE_LEN),
+                queue: narf_lib::tcb_arena::TcbDeque::new(),
             }),
             readiness: Readiness::new(POLL_OUT | POLL_WRNORM),
             report: Mutex::new(()),
@@ -208,7 +209,7 @@ impl Channel {
         if inner.queue.len() >= QUEUE_LEN {
             return;
         }
-        inner.queue.push_back(event);
+        inner.queue.push_back(event.into_iter().collect());
         self.readiness
             .set_event(POLL_IN | POLL_RDNORM, 0, POLL_IN | POLL_RDNORM);
     }
@@ -440,7 +441,7 @@ struct Device {
     hid: Option<Arc<HidDevice>>,
     /// Whether its input reports start with an id, and the ids it has.
     numbered: bool,
-    input_reports: Vec<u8>,
+    input_reports: narf_lib::tcb_arena::TcbVec<u8>,
 }
 
 impl Device {
@@ -522,17 +523,30 @@ impl UhidFile {
     }
 
     /// `uhid_dev_create2`.
-    fn create(&self, info: HidInfo) -> Result<(), FsError> {
+    fn create(&self, mut info: HidInfo) -> Result<(), FsError> {
         if self.device.lock().is_some() {
             return Err(FsError::AlreadyStarted);
         }
-        let descriptor = &info.report_descriptor;
+        let descriptor = &mut info.report_descriptor;
         if descriptor.is_empty() || descriptor.len() > HID_MAX_DESCRIPTOR_SIZE {
             return Err(FsError::InvalidData);
         }
+        // `hid_add_device`, whose refusal the caller does not see either.
+        let id = Id {
+            bus: info.bus,
+            vendor: info.vendor as u16,
+            product: info.product as u16,
+        };
+        let details = Details {
+            version: info.version as u16,
+            protocol: None,
+            name: &info.name,
+        };
+        let refused = quirks::ignored(id, &details);
+        fixup::apply(id, None, descriptor);
         let reports = descriptor::parse(descriptor)
             .ok()
-            .filter(|reports| reports.within_limits(DATA_MAX as u32 - 1));
+            .filter(|reports| !refused && reports.within_limits(DATA_MAX as u32 - 1));
         let link = Arc::new(DeviceLink {
             channel: self.channel.clone(),
             device: self.channel.start(),
@@ -556,7 +570,7 @@ impl UhidFile {
             None => Device {
                 hid: None,
                 numbered: false,
-                input_reports: Vec::new(),
+                input_reports: narf_lib::tcb_arena::TcbVec::new(),
             },
         };
         *self.device.lock() = Some(Arc::new(device));
@@ -701,8 +715,9 @@ impl FileOps for UhidFile {
         self.channel.readiness.mask()
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        Some(&self.channel.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.channel.readiness);
+        true
     }
 
     fn stat(&self) -> Stat {

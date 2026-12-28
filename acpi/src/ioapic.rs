@@ -37,7 +37,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// IOREGSEL offset — write the register index you want to touch.
 const REG_IOREGSEL: u64 = 0x00;
@@ -92,7 +92,7 @@ pub struct IoApicHandle {
 /// every IOAPIC in the system because the few-microseconds
 /// boot-time programming we do here doesn't justify per-IOAPIC
 /// locks.
-static IOAPIC_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static IOAPIC_LOCK: SharedRegistryLock<()> = SharedRegistryLock::new(());
 
 /// Probe the IOAPIC at `base_phys`. Reads IOAPICVER to determine
 /// `max_redir_entry` (which `gsi_end` is computed from).

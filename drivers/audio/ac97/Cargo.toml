@@ -1,0 +1,24 @@
+# ac97 — codec support shared by the AC'97 controllers (Linux
+# snd-ac97-codec). Built in only, as are the controllers that use it.
+[package]
+name         = "narf-drivers-audio-ac97"
+description  = "AC'97 codec support."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+[lib]
+name = "narf_drivers_audio_ac97"
+path = "src/lib.rs"
+[features]
+kernel-test = []
+[dependencies]
+narf-console     = { path = "../../../console" }
+narf-drivers-sound = { path = "../../sound" }
+narf-kernel-test = { path = "../../../verification/kernel-test" }
+narf-lib         = { path = "../../../lib" }
+narf-scheduler   = { path = "../../../scheduler" }
+narf-time        = { path = "../../../time" }
+[lints]
+workspace = true

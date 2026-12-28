@@ -11,7 +11,10 @@ const UIO_MAXIOV: usize = 1024;
 const MSGHDR_SIZE: usize = 56;
 
 pub(super) enum SendMsgResult {
-    Sent { written: usize, complete: bool },
+    Sent {
+        written: usize,
+        complete: bool,
+    },
     WouldBlock,
     Error(i64),
     /// An error that raises no SIGPIPE even when it is EPIPE (a blocking
@@ -46,8 +49,8 @@ pub(crate) fn sys_socket_sendmsg(ctx: &mut dyn TrapContext) {
     };
     // SO_SNDTIMEO: pick up this call's deadline if it is re-executing.
     let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
-    let blocking_unix_stream = flags & 0x40 == 0
-        && !socket_listener_nonblock(current_task_id(), fd, sock.as_ref());
+    let blocking_unix_stream =
+        flags & 0x40 == 0 && !socket_listener_nonblock(current_task_id(), fd, sock.as_ref());
     let wait_ctx = if blocking_unix_stream {
         Some(ctx as &mut dyn TrapContext)
     } else {
@@ -65,7 +68,10 @@ pub(crate) fn sys_socket_sendmsg(ctx: &mut dyn TrapContext) {
             // MSG_NOSIGNAL is set (Linux sk_stream_error net/core/stream.c:194,
             // unix_stream_sendmsg net/unix/af_unix.c:2500). errno 32 == EPIPE.
             // Datagram/seqpacket EPIPEs never signal (see sys_socket_send).
-            if errno == EPIPE && flags & crate::socket::MSG_NOSIGNAL == 0 && sock.epipe_raises_sigpipe() {
+            if errno == EPIPE
+                && flags & crate::socket::MSG_NOSIGNAL == 0
+                && sock.epipe_raises_sigpipe()
+            {
                 raise_signal_pending(current_task_id(), 13); // SIGPIPE
             }
             ctx.set_return(errno_ret(errno));
@@ -218,8 +224,8 @@ pub(super) fn sendmsg_on_socket(
     // faults still happen after ancillary processing and before publication.
     for chunk in iov_raw.chunks_exact(16) {
         let ptr = u64::from_ne_bytes(chunk[..8].try_into().unwrap());
-        let len = (u64::from_ne_bytes(chunk[8..].try_into().unwrap()) as usize)
-            .min(total_len - copied);
+        let len =
+            (u64::from_ne_bytes(chunk[8..].try_into().unwrap()) as usize).min(total_len - copied);
         if len == 0 {
             continue;
         }
@@ -426,8 +432,13 @@ fn unix_stream_sendmsg_all(
     // first unit that is queued. A first attempt that queues nothing drops
     // what it was handed, so it gets a copy until one succeeds.
     let mut fds = Some(fds);
-    let outcome =
-        handler_sys_socket_send::unix_stream_send_loop(ctx, sock, total.len(), resumed_timeo, false, |done| {
+    let outcome = handler_sys_socket_send::unix_stream_send_loop(
+        ctx,
+        sock,
+        total.len(),
+        resumed_timeo,
+        false,
+        |done| {
             let unit_fds = match (&fds, done) {
                 (Some(f), 0) => f.clone(),
                 _ => alloc::vec::Vec::new(),
@@ -438,7 +449,8 @@ fn unix_stream_sendmsg_all(
                 fds = None;
             }
             Ok(n)
-        });
+        },
+    );
     match outcome {
         UnixSend::Done(written) => SendMsgResult::Sent {
             written,

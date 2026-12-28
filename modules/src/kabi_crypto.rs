@@ -106,23 +106,25 @@ const ELIBBAD: i32 = -80;
 struct Alg {
     owner: u64,
     handle: u64,
-    driver: String,
+    driver: narf_lib::tcb_arena::TcbString,
     kind: Kind,
     /// [`STATE_PENDING`], [`STATE_LIVE`], or a negative errno.
-    state: Arc<AtomicI32>,
-    live: Arc<AtomicBool>,
+    state: narf_lib::tcb_arena::TcbArc<AtomicI32>,
+    live: narf_lib::tcb_arena::TcbArc<AtomicBool>,
     /// Built at registration, consumed by [`flush_pending`].
     pending: Option<(AlgInfo, Imp)>,
 }
 
 struct Rng {
     owner: u64,
-    name: String,
-    live: Arc<AtomicBool>,
+    name: narf_lib::tcb_arena::TcbString,
+    live: narf_lib::tcb_arena::TcbArc<AtomicBool>,
 }
 
-static ALGS: IrqSafeSpinLock<Vec<Alg>> = IrqSafeSpinLock::new(Vec::new());
-static RNGS: IrqSafeSpinLock<Vec<Rng>> = IrqSafeSpinLock::new(Vec::new());
+static ALGS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Alg>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static RNGS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Rng>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static FLUSH_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -243,9 +245,9 @@ struct ModAlg {
     owner: u64,
     callback: usize,
     cookie: u64,
-    live: Arc<AtomicBool>,
+    live: narf_lib::tcb_arena::TcbArc<AtomicBool>,
     /// Algorithm name, for the fallback lookup.
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     kind: Kind,
     /// [`FLAG_NEED_FALLBACK`].
     flags: u32,
@@ -342,7 +344,7 @@ impl ModAlg {
         capi::list()
             .into_iter()
             .filter(|r| {
-                r.info.name == self.name
+                r.info.name == self.name.as_str()
                     && r.info.kind == self.kind
                     && !r.info.offload
                     && r.state == capi::TestState::Passed
@@ -810,13 +812,13 @@ pub fn register_alg_v2(
             .collect(),
         offload: true,
     };
-    let live = Arc::new(AtomicBool::new(true));
+    let live = narf_lib::tcb_arena::TcbArc::new(AtomicBool::new(true));
     let adapter = Arc::new(ModAlg {
         owner,
         callback,
         cookie,
         live: live.clone(),
-        name,
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         kind,
         flags: desc.flags,
         out_size: desc.out_size as usize,
@@ -831,31 +833,31 @@ pub fn register_alg_v2(
         Kind::Akcipher => Imp::Akcipher(adapter),
         _ => Imp::Aead(adapter),
     };
-    queue(owner, driver, kind, live, info, imp)
+    queue(owner, driver.into(), kind, live, info, imp)
 }
 
 /// Queue a validated registration for the self-test task; returns
 /// its handle, or `-EEXIST` when the driver name is already queued.
 fn queue(
     owner: u64,
-    driver: String,
+    driver: narf_lib::tcb_arena::TcbString,
     kind: Kind,
-    live: Arc<AtomicBool>,
+    live: narf_lib::tcb_arena::TcbArc<AtomicBool>,
     info: AlgInfo,
     imp: Imp,
 ) -> Result<u64, i32> {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     {
         let mut algs = ALGS.lock();
-        if algs.iter().any(|a| a.driver == driver) {
+        if algs.iter().any(|a| a.driver.as_str() == driver.as_str()) {
             return Err(EEXIST);
         }
         algs.push(Alg {
             owner,
             handle,
-            driver,
+            driver: narf_lib::tcb_arena::TcbString::copy_from_str(&driver),
             kind,
-            state: Arc::new(AtomicI32::new(STATE_PENDING)),
+            state: narf_lib::tcb_arena::TcbArc::new(AtomicI32::new(STATE_PENDING)),
             live,
             pending: Some((info, imp)),
         });
@@ -919,13 +921,13 @@ pub fn register_alg_v3(
         key_sizes: Vec::new(),
         offload: true,
     };
-    let live = Arc::new(AtomicBool::new(true));
+    let live = narf_lib::tcb_arena::TcbArc::new(AtomicBool::new(true));
     let adapter = Arc::new(ModAlg {
         owner,
         callback,
         cookie,
         live: live.clone(),
-        name,
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         kind,
         flags: desc.flags,
         out_size: desc.out_size as usize,
@@ -937,7 +939,7 @@ pub fn register_alg_v3(
         Kind::Sig => Imp::Sig(adapter),
         _ => Imp::Kem(adapter),
     };
-    queue(owner, driver, kind, live, info, imp)
+    queue(owner, driver.into(), kind, live, info, imp)
 }
 
 /// Start the registration task unless one is already queued.
@@ -1081,7 +1083,7 @@ struct ModRng {
     owner: u64,
     callback: usize,
     cookie: u64,
-    live: Arc<AtomicBool>,
+    live: narf_lib::tcb_arena::TcbArc<AtomicBool>,
 }
 
 impl HwRng for ModRng {
@@ -1122,7 +1124,7 @@ pub fn register_hwrng(owner: u64, name: &str, quality: u16, callback: usize, coo
     if !callback_ok(owner, callback) || name.is_empty() {
         return EINVAL;
     }
-    let live = Arc::new(AtomicBool::new(true));
+    let live = narf_lib::tcb_arena::TcbArc::new(AtomicBool::new(true));
     let rng = Arc::new(ModRng {
         owner,
         callback,
@@ -1134,7 +1136,7 @@ pub fn register_hwrng(owner: u64, name: &str, quality: u16, callback: usize, coo
     }
     RNGS.lock().push(Rng {
         owner,
-        name: String::from(name),
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(name),
         live,
     });
     0
@@ -1159,7 +1161,7 @@ pub fn unregister_hwrng(owner: u64, name: &str) -> i32 {
 
 /// Drop everything `owner` registered (module unload or failed init).
 pub fn retire_owner(owner: u64) {
-    let algs: Vec<Alg> = {
+    let algs: narf_lib::tcb_arena::TcbVec<Alg> = {
         let mut all = ALGS.lock();
         let (mine, rest) = core::mem::take(&mut *all)
             .into_iter()
@@ -1170,7 +1172,7 @@ pub fn retire_owner(owner: u64) {
     for a in &algs {
         drop_alg(a);
     }
-    let rngs: Vec<Rng> = {
+    let rngs: narf_lib::tcb_arena::TcbVec<Rng> = {
         let mut all = RNGS.lock();
         let (mine, rest) = core::mem::take(&mut *all)
             .into_iter()

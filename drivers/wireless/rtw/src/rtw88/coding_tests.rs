@@ -98,7 +98,7 @@ fn word5(d: &[u8; 48]) -> u32 {
 pub(super) fn composition<F: Fixture>() -> Result<(), &'static str> {
     let f = F::make(false, 255, true, true)?;
     let flags = if F::c21() { LDPC } else { LDPC | STBC };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_kind(&coding::KIND, record(&f, flags)?, cap, true)
         .map_err(|_| "distinct synthetic N2xC qualification")?;
     peer(&f, true, true)?;
@@ -150,8 +150,13 @@ pub(super) fn not_granted<F: Fixture>() -> Result<(), &'static str> {
     // Qualified, but the AP advertises neither LDPC nor RX STBC.
     let g = F::make(false, 255, true, true)?;
     let flags = if F::c21() { LDPC } else { LDPC | STBC };
-    g.stage_kind(&coding::KIND, record(&g, flags)?, Cap::bootstrap(), true)
-        .map_err(|_| "N2xC qualification")?;
+    g.stage_kind(
+        &coding::KIND,
+        record(&g, flags)?,
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        true,
+    )
+    .map_err(|_| "N2xC qualification")?;
     peer(&g, false, false)?;
     ht::join(&g)?;
     let d = uplink(&g, 4)?;
@@ -166,8 +171,13 @@ pub(super) fn not_granted<F: Fixture>() -> Result<(), &'static str> {
 pub(super) fn refusals<F: Fixture>() -> Result<(), &'static str> {
     let f = F::make(false, 255, true, true)?;
     let good = record(&f, LDPC)?;
-    if f.stage_kind(&coding::KIND, good.clone(), Cap::bootstrap(), false)
-        .is_ok()
+    if f.stage_kind(
+        &coding::KIND,
+        good.clone(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        false,
+    )
+    .is_ok()
     {
         return Err("unsigned N2xC admitted");
     }
@@ -191,13 +201,19 @@ pub(super) fn refusals<F: Fixture>() -> Result<(), &'static str> {
         cases.push(record(&f, STBC)?);
     }
     for b in cases {
-        if f.stage_kind(&coding::KIND, b, Cap::bootstrap(), true)
-            .is_ok()
+        if f.stage_kind(
+            &coding::KIND,
+            b,
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+            true,
+        )
+        .is_ok()
         {
             return Err("altered/foreign N2xC admitted");
         }
     }
-    let revoked = Cap::bootstrap();
+    let revoked =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     revoked.revoke();
     if f.stage_kind(&coding::KIND, good.clone(), revoked, true)
         .is_ok()
@@ -206,7 +222,7 @@ pub(super) fn refusals<F: Fixture>() -> Result<(), &'static str> {
     }
     // A qualified station tears down cleanly and keeps the HT link uncoded
     // when its staged continuation is revoked before association.
-    let late = Cap::bootstrap();
+    let late = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     f.stage_kind(&coding::KIND, good, late, true)
         .map_err(|_| "N2xC qualification")?;
     late.revoke();

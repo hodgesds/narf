@@ -1546,43 +1546,53 @@ fn finish_pump<B: BerlinBus + 'static, P: BerlinPower + 'static>(
     }
     core.enable_irq();
     let asserted_low = polarity == 1;
-    narf_scheduler::spawn_stackful(async move {
-        loop {
-            let pending = PUMP_PENDING[slot].swap(false, Ordering::AcqRel);
-            let asserted = level_triggered
-                && ctrl
-                    .read_pin(pin)
-                    .map(|high| high != asserted_low)
-                    .unwrap_or(false);
-            if pending || asserted {
-                for _ in 0..16 {
-                    match core.handle_irq().await {
-                        Ok(IrqOutcome::NoEvent) => break,
-                        Ok(_) => {
-                            if !level_triggered
-                                || !ctrl
-                                    .read_pin(pin)
-                                    .map(|high| high != asserted_low)
-                                    .unwrap_or(false)
-                            {
+    // Declared DRIVER_3 (#4011 S4): the core was probed and its
+    // evdev node registered before this spawn, in FRAME; the pump
+    // only drains its own device over its bus, reads/rearms its
+    // GPIO line, and reports contacts by value into the node's
+    // preallocated rings. Its per-frame updates Vec is allocated
+    // and freed inside the poll. No registration, AML, or
+    // cross-domain callback runs here.
+    narf_scheduler::spawn_stackful_in_domain(
+        async move {
+            loop {
+                let pending = PUMP_PENDING[slot].swap(false, Ordering::AcqRel);
+                let asserted = level_triggered
+                    && ctrl
+                        .read_pin(pin)
+                        .map(|high| high != asserted_low)
+                        .unwrap_or(false);
+                if pending || asserted {
+                    for _ in 0..16 {
+                        match core.handle_irq().await {
+                            Ok(IrqOutcome::NoEvent) => break,
+                            Ok(_) => {
+                                if !level_triggered
+                                    || !ctrl
+                                        .read_pin(pin)
+                                        .map(|high| high != asserted_low)
+                                        .unwrap_or(false)
+                                {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = writeln!(
+                                    narf_console::Writer,
+                                    "  goodix-berlin: irq drain failed ({e:?}), backing off"
+                                );
+                                narf_time::sleep_ms(100).await;
                                 break;
                             }
                         }
-                        Err(e) => {
-                            let _ = writeln!(
-                                narf_console::Writer,
-                                "  goodix-berlin: irq drain failed ({e:?}), backing off"
-                            );
-                            narf_time::sleep_ms(100).await;
-                            break;
-                        }
                     }
+                    let _ = ctrl.rearm_irq(pin);
                 }
-                let _ = ctrl.rearm_irq(pin);
+                narf_time::sleep_ms(1).await;
             }
-            narf_time::sleep_ms(1).await;
-        }
-    });
+        },
+        narf_lib::id::DomainId::DRIVER_3,
+    );
     Ok(())
 }
 

@@ -280,6 +280,84 @@ fn block_sizes_and_signatures() -> Result<(), &'static str> {
     );
     Ok(())
 }
+
+/// Tables on disks whose blocks are above the page: the DOS one, and a GPT
+/// whose header is in block 1, whose entries lie in blocks and whose
+/// partitions are counted in them.
+fn tables_in_large_blocks() -> Result<(), &'static str> {
+    for block_size in [8192u32, 16384, 32768, 65536] {
+        let size = block_size as usize;
+        let disk = Disk::new(16, block_size);
+        disk.put_table(0, &[(0x05, 4, 8)]);
+        disk.put_table(4, &[(0x83, 1, 3)]);
+        register_block_device(DISK, disk.clone());
+        scan_and_register_partitions(disk.clone(), DISK).map_err(|_| "scan of a DOS table")?;
+        check!(
+            listed(&[("ptdisk0p1", 4, 1, ""), ("ptdisk0p5", 5, 3, "1234abcd-05"),]),
+            "a DOS table in large blocks"
+        );
+
+        disk.put_table(0, &[(0xee, 1, 15)]);
+        {
+            let mut bytes = disk.bytes.lock();
+            let header = &mut bytes[size..][..size];
+            header.fill(0);
+            header[..8].copy_from_slice(b"EFI PART");
+            header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            header[12..16].copy_from_slice(&92u32.to_le_bytes());
+            header[72..80].copy_from_slice(&2u64.to_le_bytes());
+            header[80..84].copy_from_slice(&128u32.to_le_bytes());
+            header[84..88].copy_from_slice(&128u32.to_le_bytes());
+            // 16 KiB of entries, the second of them in use.
+            let entries = &mut bytes[2 * size..][..128 * 128];
+            entries.fill(0);
+            let entry = &mut entries[128..][..128];
+            entry[..32].fill(0x11);
+            entry[32..40].copy_from_slice(&6u64.to_le_bytes());
+            entry[40..48].copy_from_slice(&9u64.to_le_bytes());
+        }
+        let report = scan_and_register_partitions(disk.clone(), DISK).map_err(|_| "GPT scan")?;
+        let uuid = "11111111-1111-1111-1111-111111111111";
+        check!(
+            report.is_gpt && listed(&[("ptdisk0p2", 6, 4, uuid)]),
+            "a GPT in large blocks"
+        );
+        let partition = find_block_device("ptdisk0p2").ok_or("no partition")?;
+        let mut block = alloc::vec![0u8; size];
+        partition.read(1, 1, &mut block).map_err(|_| "read")?;
+        check!(
+            partition.lba_size() == block_size && block.iter().all(|&b| b == 7),
+            "a block of a partition"
+        );
+    }
+    Ok(())
+}
+fn smoke_partition_tables_in_large_blocks() -> TestResult {
+    with_registry(tables_in_large_blocks)
+}
+kernel_test_in!("block/partition", smoke_partition_tables_in_large_blocks);
+
+/// A disk whose block size no disk has is not registered.
+fn odd_block_sizes() -> Result<(), &'static str> {
+    for block_size in [0, 3, 256, 520, 0x2_0000, 0x10_0000] {
+        let disk = Arc::new(Disk {
+            bytes: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
+            block_size,
+            failing: AtomicBool::new(false),
+        });
+        register_block_device(DISK, disk);
+        check!(entry(DISK).is_none(), "an impossible disk was registered");
+    }
+    Ok(())
+}
+fn smoke_partition_odd_block_sizes_not_registered() -> TestResult {
+    with_registry(odd_block_sizes)
+}
+kernel_test_in!(
+    "block/partition",
+    smoke_partition_odd_block_sizes_not_registered
+);
+
 fn smoke_partition_block_sizes_and_signatures() -> TestResult {
     with_registry(block_sizes_and_signatures)
 }
@@ -507,18 +585,18 @@ kernel_test_in!("block/partition", smoke_partition_protected_growth);
 fn smoke_block_partition_scan_checks_block_size() -> TestResult {
     let scan = |block_size: u32| {
         let disk = Arc::new(Disk {
-            bytes: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
+            bytes: IrqSafeSpinLock::new(alloc::vec![0u8; 65536]),
             block_size,
             failing: AtomicBool::new(false),
         });
         scan_and_register_partitions(disk, DISK)
     };
-    for size in [0, 1, 256, 520, 8192, 0x8000_0000, u32::MAX] {
+    for size in [0, 1, 3, 256, 520, 0x2_0000, 0x10_0000, u32::MAX] {
         if scan(size) != Err(ScanError::Mbr(BlockIoError::DriverError)) {
             return TestResult::Fail("a block size the scan does not take was not refused");
         }
     }
-    for size in [512, 1024, 2048, 4096] {
+    for size in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
         // All zeroes, so there is no table; but the block was read.
         if !matches!(scan(size), Err(ScanError::MbrSignature(_))) {
             return TestResult::Fail("a supported block size was not read");

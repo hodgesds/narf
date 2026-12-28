@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! One retained legacy RAW station shared by async control and bounded native
 //! packet drains. DHCP never depends on a worker, executor poll or block_on.
@@ -625,7 +626,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         {
             return Err(());
         }
-        let memory = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+        let memory = narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
             .map_err(|_| ())?;
         let mut frame = Frame::new(memory, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(bytes);
@@ -923,7 +924,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
                 }
                 for bytes in &frames {
                     if let Ok(memory) =
-                        narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                        narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                     {
                         let mut frame = Frame::new(memory, bytes.len() as u32);
                         frame.payload_mut().copy_from_slice(bytes);
@@ -1740,7 +1741,7 @@ fn publish_with_mac(
         // a drain made progress (Linux `napi_schedule` when work remains).
         super::irq::spawn_service(
             &signal.clone(),
-            Box::pin(async move {
+            crate::ath10k::platform::future_heap::build(move || async move {
                 loop {
                     if worker.service_offchannel().await.is_err() {
                         super::pci::scan_cleanup_failed(worker.radio.clone());
@@ -1784,9 +1785,11 @@ fn publish_with_mac(
 fn spawn_replay(device: Arc<Native>) {
     // Built in the heap: the state of a scan and an association is large, and by
     // value it would be on the stack of the worker's poll.
-    narf_scheduler::spawn(future_heap::build(move || async move {
-        let _ = device.replay_retained().await;
-    }));
+    narf_scheduler::spawn(crate::ath10k::platform::future_heap::build(
+        move || async move {
+            let _ = device.replay_retained().await;
+        },
+    ));
 }
 /// Called under ACTIVE for the entire registration transaction, so retirement
 /// either prevents publication or observes its complete registered generation.

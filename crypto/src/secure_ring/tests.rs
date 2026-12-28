@@ -30,7 +30,7 @@ const MEAS: [u8; 32] = [0x5a; 32];
 const DIRECT: [u8; 32] = [0x11; 32];
 
 fn cap() -> KeyCap {
-    Cap::bootstrap()
+    Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)")
 }
 
 fn cfg_with(aead: Aead) -> Config {

@@ -106,7 +106,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_driver_runtime::DmaBuffer;
 use narf_filesystem::FsError;
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 use crate::amdgpu::SmuRegsOwned;
 use crate::amdgpu_dpm_level::apu::{ApuDpm, DpmSmu};
@@ -135,7 +135,7 @@ struct Retained {
     /// same mailbox, under the same lock.
     dpm: ApuDpm,
 }
-static TELEMETRY: Mutex<Option<Retained>> = Mutex::new(None);
+static TELEMETRY: SharedMutex<Option<Retained>> = SharedMutex::new(None);
 
 /// The last accepted `power_dpm_force_performance_level`, readable without
 /// the mailbox (`ForcedLevel::code`).

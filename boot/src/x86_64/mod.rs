@@ -624,6 +624,9 @@ unsafe fn parse_raw_bzimage(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // SAFETY: single-threaded boot, before any reader runs.
     unsafe { crate::firmware::store(crate::firmware::FirmwareHandoff::EMPTY) };
     let regions = kexec_firmware_carryover(regions, &parsed);
+    if parsed.after_kexec {
+        crate::record_after_kexec();
+    }
 
     Ok(BootInfo {
         memory_map: regions,

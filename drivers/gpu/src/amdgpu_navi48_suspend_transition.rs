@@ -98,8 +98,8 @@ mod tests {
     use core::sync::atomic::AtomicUsize;
     use core::task::Waker;
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_lib::mutex::Mutex;
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::mutex::SharedMutex;
+    use narf_lib::sync::SharedRegistryLock;
 
     fn poll<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
         future.poll(&mut Context::from_waker(Waker::noop()))
@@ -124,7 +124,7 @@ mod tests {
             let observe = cancelled.clone();
             let finished = Arc::new(AtomicUsize::new(0));
             let counts = finished.clone();
-            let tasks = Arc::new(IrqSafeSpinLock::new(Vec::<Cleanup>::new()));
+            let tasks = Arc::new(SharedRegistryLock::new(Vec::<Cleanup>::new()));
             let pending = tasks.clone();
             let mut operation = Box::pin(Retained::new(
                 async move {
@@ -194,7 +194,7 @@ mod tests {
         for stop in 1..=5 {
             let progress = Arc::new(AtomicUsize::new(0));
             let counts = progress.clone();
-            let tasks = Arc::new(IrqSafeSpinLock::new(Vec::<Cleanup>::new()));
+            let tasks = Arc::new(SharedRegistryLock::new(Vec::<Cleanup>::new()));
             let pending = tasks.clone();
             let mut resume = Box::pin(Retained::new(
                 async move {
@@ -224,9 +224,9 @@ mod tests {
     );
 
     fn navi48_pm_cancelled_transition_serializes_resume_and_new_suspend() -> TestResult {
-        let mutex = Arc::new(Mutex::new(()));
+        let mutex = Arc::new(SharedMutex::new(()));
         let counts = Arc::new(AtomicUsize::new(0));
-        let tasks = Arc::new(IrqSafeSpinLock::new(Vec::<Cleanup>::new()));
+        let tasks = Arc::new(SharedRegistryLock::new(Vec::<Cleanup>::new()));
         let pending = tasks.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let first_mutex = mutex.clone();

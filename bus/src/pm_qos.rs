@@ -17,7 +17,6 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -43,7 +42,8 @@ pub enum PmQosFlagsStatus {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Live requests: `(device, request id, flags)`.
-static REQUESTS: IrqSafeSpinLock<Vec<(BusAddr, u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static REQUESTS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(BusAddr, u64, u32)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// One `DEV_PM_QOS_FLAGS` request on a device, removed when dropped.
 #[derive(Debug)]

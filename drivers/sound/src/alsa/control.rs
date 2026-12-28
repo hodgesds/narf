@@ -3,14 +3,14 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use crate::mixer::{ControlId, ControlValue};
+use crate::mixer::{ControlId, ControlInfo, ControlKind, ControlValue};
 use alloc::{
     boxed::Box,
     collections::VecDeque,
     sync::{Arc, Weak},
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use narf_filesystem::{FsFuture, POLL_IN};
+use narf_filesystem::{FsFuture, POLL_ERR, POLL_IN, POLL_NVAL, POLL_OUT};
 use narf_lib::{readiness::Readiness, sync::IrqSafeSpinLock};
 mod user;
 use narf_lib::mutex::Mutex;
@@ -30,6 +30,8 @@ pub(crate) struct Control {
     events: IrqSafeSpinLock<Events>,
     ready: Readiness,
     active: AtomicBool,
+    /// The card was removed.
+    gone: AtomicBool,
 }
 impl core::fmt::Debug for Control {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -58,7 +60,7 @@ fn notify(card: u32, id: [u8; 64], mask: u32) {
     };
     for weak in clients {
         if let Some(client) = weak.upgrade() {
-            if client.card == card {
+            if client.card == card && !client.gone.load(Ordering::Acquire) {
                 let mut events = client.events.lock();
                 if events.subscribed {
                     if let Some(event) = events
@@ -86,7 +88,8 @@ fn wire_id_on(hardware: Option<&dyn crate::hardware::PcmDevice>, id: ControlId) 
     let wire = hardware.and_then(|hardware| hardware.control_wire(id));
     let mut b = [0; 64];
     put32(&mut b, 0, id.index + 1);
-    put32(&mut b, 4, id.kind.iface());
+    let iface = wire.as_ref().and_then(|wire| wire.iface);
+    put32(&mut b, 4, iface.unwrap_or(id.kind.iface()));
     if let Some(wire) = &wire {
         put32(&mut b, 8, wire.device);
         put32(&mut b, 60, wire.index);
@@ -132,6 +135,7 @@ impl Control {
             }),
             ready: Readiness::new(0),
             active: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
         });
         CLIENTS.lock().push(Arc::downgrade(&c));
         c
@@ -144,6 +148,9 @@ impl Control {
     }
     pub(crate) fn read<'a>(&'a self, out: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
+            if self.gone.load(Ordering::Acquire) {
+                return Err(FsError::NoDevice);
+            }
             self.active.store(true, Ordering::Release);
             let mut events = self.events.lock();
             if !events.subscribed {
@@ -179,6 +186,9 @@ impl Control {
         ctx: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
         Box::pin(async move {
+            if self.gone.load(Ordering::Acquire) {
+                return Err(FsError::NoDevice);
+            }
             self.active.store(true, Ordering::Release);
             if (cmd >> 8) & 255 != u32::from(b'U') {
                 return Ok((-25i64) as u64);
@@ -289,9 +299,13 @@ impl Control {
                     match nr {
                         0x11 => {
                             let metadata = mx.control_info(id).map_err(sound_error)?;
+                            let item = get32(&b, 84) as usize;
                             b[64..].fill(0);
-                            // SNDRV_CTL_ELEM_TYPE_{BOOLEAN, INTEGER, BYTES, IEC958}
-                            let ty = if id.kind.is_bytes() {
+                            // SNDRV_CTL_ELEM_TYPE_{BOOLEAN, INTEGER, ENUMERATED,
+                            // BYTES, IEC958}
+                            let ty = if id.kind.is_enum() {
+                                3
+                            } else if id.kind.is_bytes() {
                                 4
                             } else if id.kind.is_iec958() {
                                 5
@@ -309,8 +323,15 @@ impl Control {
                                 })
                                 .copied();
                             let access = if metadata.is_read_only { 1 | 4 } else { 3 }
-                                // TLV_READ | TLV_CALLBACK
-                                | if id.kind.has_tlv() { 0x10 | 0x1000_0000 } else { 0 };
+                                // TLV_READ, and TLV_CALLBACK for one computed
+                                // on each read
+                                | if id.kind.has_tlv() {
+                                    0x10 | 0x1000_0000
+                                } else if mx.has_tlv(id) {
+                                    0x10
+                                } else {
+                                    0
+                                };
                             put32(
                                 &mut b,
                                 68,
@@ -321,7 +342,16 @@ impl Control {
                             );
                             put32(&mut b, 76, lock.map_or(0, |(_, _, _, pid)| pid));
                             put32(&mut b, 72, metadata.channels as u32);
-                            if !id.kind.is_bytes() && !id.kind.is_iec958() {
+                            if id.kind.is_enum() {
+                                // snd_ctl_enum_info: the caller asks for one
+                                // item's name, the last one if past the end.
+                                let items = mx.control_items(id);
+                                let last =
+                                    items.len().checked_sub(1).ok_or(FsError::InvalidData)?;
+                                put32(&mut b, 80, items.len() as u32);
+                                put32(&mut b, 84, item.min(last) as u32);
+                                string(&mut b, 88, 64, items[item.min(last)]);
+                            } else if !id.kind.is_bytes() && !id.kind.is_iec958() {
                                 put64(&mut b, 80, metadata.value_min as i64 as u64);
                                 put64(&mut b, 88, metadata.value_max as i64 as u64);
                                 put64(&mut b, 96, metadata.step as i64 as u64);
@@ -332,6 +362,10 @@ impl Control {
                             b[64..].fill(0);
                             match mx.get_control_value(id).map_err(sound_error)? {
                                 ControlValue::Boolean(v) => put64(&mut b, 72, u64::from(v)),
+                                ControlValue::Integer { left, right } if id.kind.is_enum() => {
+                                    put32(&mut b, 72, left as u32);
+                                    put32(&mut b, 76, right as u32);
+                                }
                                 ControlValue::Integer { left, right } => {
                                     put64(&mut b, 72, left as i64 as u64);
                                     put64(&mut b, 80, right as i64 as u64);
@@ -361,7 +395,7 @@ impl Control {
                             }
                             let value = if id.kind.is_iec958() {
                                 ControlValue::iec958(&b[72..96])
-                            } else if id.kind == crate::mixer::ControlKind::ChannelMap {
+                            } else if id.kind == ControlKind::ChannelMap {
                                 let count =
                                     usize::from(mx.control_info(id).map_err(sound_error)?.channels);
                                 let mut values = Vec::with_capacity(count);
@@ -378,6 +412,13 @@ impl Control {
                                     return Err(FsError::InvalidData);
                                 }
                                 ControlValue::Boolean(value != 0)
+                            } else if matches!(
+                                id.kind,
+                                ControlKind::NamedInteger
+                                    | ControlKind::NamedSwitch
+                                    | ControlKind::NamedEnum
+                            ) {
+                                named_value(&b, id, &mx.control_info(id).map_err(sound_error)?)?
                             } else {
                                 let left = i32::try_from(get64(&b, 72) as i64)
                                     .map_err(|_| FsError::InvalidData)?;
@@ -498,6 +539,35 @@ impl Control {
     }
 }
 
+/// The value that ELEM_WRITE carries for a control the card named, within
+/// the control's range. A one-channel control ignores the second value,
+/// which callers leave unset.
+fn named_value(b: &[u8], id: ControlId, info: &ControlInfo) -> Result<ControlValue, FsError> {
+    let value = |channel: usize| {
+        let v = if id.kind.is_enum() {
+            i64::from(get32(b, 72 + 4 * channel))
+        } else {
+            get64(b, 72 + 8 * channel) as i64
+        };
+        i32::try_from(v)
+            .ok()
+            .filter(|v| (info.value_min..=info.value_max).contains(v))
+            .ok_or(FsError::InvalidData)
+    };
+    let left = value(0)?;
+    match info.channels {
+        ..=1 => Ok(ControlValue::Integer { left, right: left }),
+        2 => Ok(ControlValue::Integer {
+            left,
+            right: value(1)?,
+        }),
+        n => {
+            let values: Result<Vec<_>, _> = (0..usize::from(n)).map(value).collect();
+            Ok(ControlValue::integers(&values?))
+        }
+    }
+}
+
 fn name(id: &[u8]) -> &[u8] {
     let b = &id[16..60];
     &b[..b.iter().position(|x| *x == 0).unwrap_or(44)]
@@ -505,4 +575,12 @@ fn name(id: &[u8]) -> &[u8] {
 pub(crate) fn remove_card(card: u32) {
     user::remove_card(card);
     LOCKS.lock().retain(|l| l.0 != card);
+    let clients: Vec<_> = CLIENTS.lock().iter().filter_map(Weak::upgrade).collect();
+    for client in clients.iter().filter(|c| c.card == card) {
+        client.gone.store(true, Ordering::Release);
+        // `snd_disconnect_poll`.
+        client
+            .ready
+            .set(POLL_ERR | POLL_NVAL, POLL_IN | POLL_OUT | 0x40 | 0x100);
+    }
 }

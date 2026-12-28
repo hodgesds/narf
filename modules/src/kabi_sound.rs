@@ -77,12 +77,13 @@ fn sound_error(errno: i32) -> SoundError {
 /// `CardInfo` keeps them by reference, as Linux's `snd_card` fields
 /// outlive any one registration): each distinct string is leaked once.
 fn intern(s: &str) -> &'static str {
-    static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+    static NAMES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<&'static str>> =
+        IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
     let mut g = NAMES.lock();
     if let Some(found) = g.iter().copied().find(|n| *n == s) {
         return found;
     }
-    let leaked: &'static str = String::from(s).leak();
+    let leaked: &'static str = crate::leak_tcb_str(s);
     g.push(leaked);
     leaked
 }
@@ -93,12 +94,14 @@ fn format_of(code: u32) -> Option<SampleFormat> {
         snd_abi::SND_FORMAT_S20LE => SampleFormat::S20LE,
         snd_abi::SND_FORMAT_S24LE => SampleFormat::S24LE,
         snd_abi::SND_FORMAT_S32LE => SampleFormat::S32LE,
+        snd_abi::SND_FORMAT_U8 => SampleFormat::U8,
         _ => return None,
     })
 }
 
 fn format_code(format: SampleFormat) -> u32 {
     match format {
+        SampleFormat::U8 => snd_abi::SND_FORMAT_U8,
         SampleFormat::S16LE => snd_abi::SND_FORMAT_S16LE,
         SampleFormat::S20LE => snd_abi::SND_FORMAT_S20LE,
         SampleFormat::S24LE => snd_abi::SND_FORMAT_S24LE,
@@ -114,6 +117,12 @@ fn rate_of(hz: u32) -> Option<SampleRate> {
         96_000 => SampleRate::R96000,
         176_400 => SampleRate::R176400,
         192_000 => SampleRate::R192000,
+        5_512 => SampleRate::R5512,
+        8_000 => SampleRate::R8000,
+        11_025 => SampleRate::R11025,
+        16_000 => SampleRate::R16000,
+        22_050 => SampleRate::R22050,
+        32_000 => SampleRate::R32000,
         _ => return None,
     })
 }
@@ -177,6 +186,8 @@ fn kind_code(kind: ControlKind) -> u32 {
         ControlKind::Iec958Switch => 15,
         ControlKind::ChannelMap => 16,
         ControlKind::JackButton => 17,
+        // `kind_of` makes none of these for a module's card.
+        ControlKind::NamedInteger | ControlKind::NamedSwitch | ControlKind::NamedEnum => u32::MAX,
     }
 }
 
@@ -242,6 +253,7 @@ fn caps_of(c: &snd_abi::CSndCaps) -> Option<PcmCapabilities> {
             .filter_map(|(_, count)| channels_of(*count))
             .collect(),
         period_frames: (c.period_frames_min, c.period_frames_max),
+        period_bytes: PcmCapabilities::ANY_BYTES,
         periods: (c.periods_min, c.periods_max),
         buffer_bytes: (c.buffer_bytes_min, c.buffer_bytes_max),
         period_byte_alignment: c.period_byte_alignment.max(1),
@@ -322,16 +334,21 @@ struct ModuleCard {
     playback_default: HwParams,
     capture_default: HwParams,
     noninterleaved: bool,
-    controls: Vec<ControlId>,
+    controls: narf_lib::tcb_arena::TcbVec<ControlId>,
     /// Per-PCM-device static halves from the registration's
     /// trailing section: (capture, device, caps, name).
-    pcm_devices: Vec<(bool, u32, PcmCapabilities, Option<String>)>,
+    pcm_devices: narf_lib::tcb_arena::TcbVec<(
+        bool,
+        u32,
+        PcmCapabilities,
+        Option<narf_lib::tcb_arena::TcbString>,
+    )>,
     /// Per-control ALSA id placements from the registration's
     /// second trailing section: (control index, wire).
-    control_wires: Vec<(u32, ControlWire)>,
-    long_name: Option<String>,
-    mixer_name: Option<String>,
-    components: Option<String>,
+    control_wires: narf_lib::tcb_arena::TcbVec<(u32, ControlWire)>,
+    long_name: Option<narf_lib::tcb_arena::TcbString>,
+    mixer_name: Option<narf_lib::tcb_arena::TcbString>,
+    components: Option<narf_lib::tcb_arena::TcbString>,
     /// Weak self-reference, set at registration: `PcmDevice::open`
     /// receives only `&self`, and the stream lease must keep the card
     /// (and its generation identity) alive without a cycle.
@@ -405,11 +422,11 @@ impl PcmDevice for ModuleCard {
         self.pcm_devices
             .iter()
             .find(|(c, d, _, _)| *c == capture && *d == device)
-            .and_then(|(_, _, _, name)| name.clone())
+            .and_then(|(_, _, _, name)| name.as_ref().map(|n| String::from(n.as_str())))
     }
 
     fn controls(&self) -> Vec<ControlId> {
-        self.controls.clone()
+        self.controls.iter().cloned().collect()
     }
 
     fn control_wire(&self, id: ControlId) -> Option<ControlWire> {
@@ -420,15 +437,15 @@ impl PcmDevice for ModuleCard {
     }
 
     fn long_name(&self) -> Option<String> {
-        self.long_name.clone()
+        self.long_name.as_ref().map(|n| String::from(n.as_str()))
     }
 
     fn mixer_name(&self) -> Option<String> {
-        self.mixer_name.clone()
+        self.mixer_name.as_ref().map(|n| String::from(n.as_str()))
     }
 
     fn components(&self) -> Option<String> {
-        self.components.clone()
+        self.components.as_ref().map(|n| String::from(n.as_str()))
     }
 
     fn noninterleaved(&self) -> bool {
@@ -513,9 +530,9 @@ impl ModuleCard {
                     playback_default: self.playback_default,
                     capture_default: self.capture_default,
                     noninterleaved: self.noninterleaved,
-                    controls: Vec::new(),
-                    control_wires: Vec::new(),
-                    pcm_devices: Vec::new(),
+                    controls: narf_lib::tcb_arena::TcbVec::new(),
+                    control_wires: narf_lib::tcb_arena::TcbVec::new(),
+                    pcm_devices: narf_lib::tcb_arena::TcbVec::new(),
                     long_name: None,
                     mixer_name: None,
                     components: None,
@@ -712,7 +729,8 @@ struct SndReg {
     card: Arc<ModuleCard>,
 }
 
-static CARDS: IrqSafeSpinLock<Vec<SndReg>> = IrqSafeSpinLock::new(Vec::new());
+static CARDS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<SndReg>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// `snd_card_register`: the module's card in the facade registry;
@@ -743,7 +761,7 @@ pub(crate) fn card_register(
     let capture_caps = caps_of(&info.capture_caps).ok_or(EINVAL)?;
     let playback_default = params_of(&info.playback_default).ok_or(EINVAL)?;
     let capture_default = params_of(&info.capture_default).ok_or(EINVAL)?;
-    let mut controls = Vec::new();
+    let mut controls = narf_lib::tcb_arena::TcbVec::new();
     for control in &info.controls {
         let id = ControlId {
             index: control.index,
@@ -754,7 +772,7 @@ pub(crate) fn card_register(
         }
         controls.push(id);
     }
-    let mut pcm_devices = Vec::new();
+    let mut pcm_devices = narf_lib::tcb_arena::TcbVec::new();
     for device in &info.pcm_devices {
         if device.capture > 1 {
             return Err(EINVAL);
@@ -781,10 +799,10 @@ pub(crate) fn card_register(
             capture,
             device.device,
             caps_of(&device.caps).ok_or(EINVAL)?,
-            (!name.is_empty()).then(|| String::from(name)),
+            (!name.is_empty()).then(|| narf_lib::tcb_arena::TcbString::copy_from_str(name)),
         ));
     }
-    let mut control_wires = Vec::new();
+    let mut control_wires = narf_lib::tcb_arena::TcbVec::new();
     for wire in &info.control_wires {
         // The placement must name a registered control, sit
         // inside ALSA's device/index space, and be the only
@@ -810,6 +828,7 @@ pub(crate) fn card_register(
                 device: wire.device,
                 index: wire.index,
                 name: (!name.is_empty()).then(|| String::from(name)),
+                iface: None,
             },
         ));
     }
@@ -838,9 +857,12 @@ pub(crate) fn card_register(
         controls,
         pcm_devices,
         control_wires,
-        long_name: (!info.long_name.is_empty()).then_some(info.long_name),
-        mixer_name: (!info.mixer_name.is_empty()).then_some(info.mixer_name),
-        components: (!info.components.is_empty()).then_some(info.components),
+        long_name: (!info.long_name.is_empty())
+            .then(|| narf_lib::tcb_arena::TcbString::copy_from_str(&info.long_name)),
+        mixer_name: (!info.mixer_name.is_empty())
+            .then(|| narf_lib::tcb_arena::TcbString::copy_from_str(&info.mixer_name)),
+        components: (!info.components.is_empty())
+            .then(|| narf_lib::tcb_arena::TcbString::copy_from_str(&info.components)),
         self_weak: IrqSafeSpinLock::new(None),
     });
     *card.self_weak.lock() = Some(Arc::downgrade(&card));
@@ -975,7 +997,9 @@ pub(crate) fn retire_owner(owner: u64) {
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-static SND_SEEN: IrqSafeSpinLock<Vec<(u32, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+static SND_SEEN: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, narf_lib::tcb_arena::TcbVec<u8>)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static SND_VOLUME: IrqSafeSpinLock<(i32, i32)> = IrqSafeSpinLock::new((40, 41));
 
 /// `narf_snd_card_register`: the module's card is a facade card whose
@@ -997,7 +1021,7 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
     ) -> i32 {
         // SAFETY: the kernel lends `req_len` bytes.
         let req = unsafe { crate::kabi_ctl::arg_bytes(req, req_len) }.unwrap_or(&[]);
-        SND_SEEN.lock().push((op, req.to_vec()));
+        SND_SEEN.lock().push((op, req.iter().copied().collect()));
         match op {
             snd_abi::SND_OP_OPEN => {
                 crate::kabi_ctl::test_reply(abi::bytes_of(&abi::CU32 { v: 7 }), out, cap, out_len)

@@ -55,7 +55,7 @@ impl Fixture {
             ap_host: ap::Host::new(),
             monitor: alloc::boxed::Box::new(super::monitor::Host::new(false)),
             p2p: p2p::Host::new(),
-            state: Mutex::new(State {
+            state: Mutex::new(Box::new(State {
                 hardware,
                 scan_uid: 0,
                 scheduled: None,
@@ -77,7 +77,7 @@ impl Fixture {
                 pending_next: core::array::from_fn(|_| None),
                 tx_progress: false,
                 mlme: None,
-            }),
+            })),
             control: Mutex::new(None),
             publication: AtomicBool::new(false),
             source,
@@ -128,7 +128,7 @@ impl Fixture {
         let mut bytes = alloc::vec![6; 16];
         bytes[6..12].copy_from_slice(&[2; 6]);
         bytes[12..].copy_from_slice(&[8, 0, 0x45, 9]);
-        let buffer = super::super::runtime::dma_alloc(bytes.len())?;
+        let buffer = super::super::runtime::staging_alloc(bytes.len())?;
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(&bytes);
         self.producer.try_send(frame).unwrap();
@@ -341,7 +341,9 @@ fn smoke_iwl_publication_revocation_and_missing_authority_leave_endpoints_privat
             .as_ref()
             .unwrap()
             .__ring_ptr_for_test();
-        let authority = Cap::<narf_net::NetIface, Grant>::bootstrap();
+        let authority =
+            Cap::<narf_net::NetIface, Grant>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         if revoked {
             authority.revoke();
         }
@@ -362,7 +364,10 @@ fn smoke_iwl_publication_revocation_and_missing_authority_leave_endpoints_privat
             );
         }
         if device
-            .start_pumps_with_authority(Some(&Cap::bootstrap()))
+            .start_pumps_with_authority(Some(
+                &Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
+            ))
             .is_ok()
         {
             return TestResult::Fail(
@@ -411,7 +416,8 @@ fn smoke_iwl_registry_revocation_after_staging_does_not_publish_endpoints() -> T
         return TestResult::Skip("iwlwifi fixture DMA allocation failed");
     };
     let device = fixture.device.as_ref().unwrap();
-    let authority = Cap::<narf_net::NetIface, Grant>::bootstrap();
+    let authority = Cap::<narf_net::NetIface, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let original_tx = device.state.try_lock().unwrap().tx[1]
         .as_ref()
         .unwrap()

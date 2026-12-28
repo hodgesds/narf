@@ -681,7 +681,7 @@ fn smoke_vsock_buffer_size() -> TestResult {
             fd if fd >= 0 => fd as u64,
             _ => return Err("AF_VSOCK accept failed"),
         };
-        let bytes = [0x5au8; 10_000];
+        let bytes = alloc::vec![0x5au8; 10_000];
         if get(server, SIZE) != Ok([4096, 0]) || fill(client, &bytes) != 4096 {
             return Err("the receiver's buffer size does not limit a stream");
         }

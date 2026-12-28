@@ -68,7 +68,12 @@ fn sel(umc: u32, ch: u32) -> u32 {
 fn engine(caps: Caps) -> Engine<Fake> {
     let policy = Policy::new(caps, true, true);
     let layout = (policy.umc() || policy.fatal_polling()).then_some(LAYOUT);
-    Engine::new(Fake::default(), Cap::bootstrap(), layout, policy)
+    Engine::new(
+        Fake::default(),
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
+        layout,
+        policy,
+    )
 }
 fn event(client: u8, source: u8) -> ih::Event {
     ih::Event {
@@ -360,7 +365,7 @@ fn navi48_ras_device_loss_and_revocation_fail_closed() -> TestResult {
     // A UMC vector before arming is refused, not silently dropped.
     let mut e = engine(MEM);
     assert_eq!(e.handle(event(0x17, 0), P::Umc), Err(Error::Busy));
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     let mut e = Engine::new(
         Fake::default(),
         cap,

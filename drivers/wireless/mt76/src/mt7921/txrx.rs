@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/mediatek/mt76/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! MT7921 / MT7922 MAC TX descriptor (TXD) and RX descriptor (RXD)
 //! encoders — Stage-3.
@@ -434,9 +435,11 @@ pub unsafe fn submit_tx_frame(
     // Allocate a coherent buffer for this frame. The descriptor's
     // buf0 will point at it, so it stays live until the next time
     // this slot is reused (reap_tx).
-    let mut buf = crate::platform::dma::alloc_coherent(
+    let mut buf = crate::platform::dma::alloc_coherent_for(
+        &ring.dma,
         total_len.max(64),
         crate::platform::dma::DomainId::DRIVER_0,
+        u64::MAX,
     )
     .map_err(|_| TxRxError::BufferAllocFailed)?;
     let phys = buf.dma_addr().raw();

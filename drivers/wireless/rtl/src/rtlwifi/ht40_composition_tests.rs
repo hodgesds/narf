@@ -79,7 +79,8 @@ impl Wide {
             power::calibration_for_channel(&factory, primary)
         };
         let h = Harness::with_factory(protected, true, Some(db.clone()), false, factory);
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         *h.device.environment_for_test().ht_wide.lock() = Some((
             primary,
             artifact(&base, h.firmware.identity().unwrap(), g),
@@ -161,7 +162,8 @@ fn smoke_rtl8188ee_ht40_v4_full_program_binding_and_center_factory_group() -> Te
         let base = Arc::new(power::calibration_for_channel(&f, 6));
         let g = Geometry::new(6, 2).unwrap();
         let fw = h.firmware.identity().unwrap();
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let bytes = artifact(&base, fw, g);
         let q = ht::Grant::parse(base.clone(), fw, &bytes, Some([7; 32]), cap)
             .map_err(|_| "EE40 v4 parse")?;

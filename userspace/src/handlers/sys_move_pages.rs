@@ -41,7 +41,7 @@ pub(crate) fn migrate_registry_shared_page(
         if numa_node_for_phys(old) as usize == target {
             return Ok(());
         }
-        let new = narf_memory::alloc_frame_on_strict(target)
+        let new = narf_memory::frame::alloc_user_frame_on_strict(target)
             .map_err(|_| narf_memory::AddressSpaceError::OutOfRange)?;
         move_registry_frame(vtable, &spaces, old, new)
     })

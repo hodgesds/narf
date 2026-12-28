@@ -25,6 +25,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::arp_cache;
 use crate::iface;
+use crate::local_ports::{self, LocalPorts, PortSet};
 use crate::pkt::{ETH_HDR_LEN, IPV4_HDR_LEN};
 use crate::pkt_tcp::{ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN};
 use crate::route;
@@ -142,20 +143,24 @@ fn frame_ip_len(f: &[u8]) -> usize {
 
 // ── Ephemeral ports ─────────────────────────────────────────────────────
 
-/// Active-open ports come from `ip_local_port_range` (32768–60999), never
-/// repeat a tuple still in use (TIME-WAIT included), and run out with
-/// EADDRNOTAVAIL instead of wrapping.
+/// Active-open ports come from `ip_local_port_range`, never repeat a tuple
+/// still in use (TIME-WAIT included), and run out with EADDRNOTAVAIL instead
+/// of wrapping.
 fn smoke_connect_ports_stay_in_range_and_unique() -> TestResult {
     let local = [10, 0, 91, 1];
     let peer = reset("tcp-rob-ports", local);
     // The allocator walks the whole range once, never leaves it, never
     // repeats a port still in use, and then reports exhaustion.
+    const NS: u64 = 0x7063_6e6e;
+    let stored = local_ports::store_range(NS, "40000 40999");
+    let ports = LocalPorts::of(NS, 0);
+    local_ports::remove_namespace(NS);
+    if stored.is_err() {
+        return TestResult::Fail("cannot set ip_local_port_range");
+    }
     let mut used = BTreeSet::new();
-    loop {
-        let Some(p) = tcp_core::__pick_local_port_with_for_test(|p| used.contains(&p)) else {
-            break;
-        };
-        if !(tcp_core::LOCAL_PORT_LOW..=tcp_core::LOCAL_PORT_HIGH).contains(&p) {
+    while let Some(p) = ports.connect_port(0, |p| used.contains(&p)) {
+        if !(40000..=40999).contains(&p) {
             return TestResult::Fail("connect port outside ip_local_port_range");
         }
         if !used.insert(p) {
@@ -165,12 +170,11 @@ fn smoke_connect_ports_stay_in_range_and_unique() -> TestResult {
             return TestResult::Fail("the allocator never reported exhaustion");
         }
     }
-    let span = (tcp_core::LOCAL_PORT_HIGH - tcp_core::LOCAL_PORT_LOW) as usize + 1;
-    if used.len() != span {
+    if used.len() != 1000 {
         return TestResult::Fail("connect did not use the whole range before EADDRNOTAVAIL");
     }
     // A TIME-WAIT connection holds its tuple, and only that.
-    let held = tcp_core::LOCAL_PORT_LOW + 5;
+    let held = local_ports::range(0).0 + 5;
     let tw = __install_test_tcb(local, held, peer, 80, TcpState::TimeWait);
     let in_use = |rport, port| tcp_core::__local_port4_in_use_for_test(0, local, peer, rport, port);
     let only_that = in_use(80, held) && !in_use(80, held + 1) && !in_use(81, held);
@@ -197,14 +201,15 @@ kernel_test_in!(
 /// destinations are elsewhere.
 fn smoke_connect_ports_are_unrelated_between_destinations() -> TestResult {
     let local = [10, 0, 91, 1];
-    let span = i32::from(tcp_core::LOCAL_PORT_HIGH - tcp_core::LOCAL_PORT_LOW) + 1;
+    let (low, high) = local_ports::range(0);
+    let span = i32::from(high - low) + 1;
     let pick = |host: u8, rport| {
         tcp_core::__pick_local_port4_for_test(0, local, [198, 51, 100, host], rport).map(i32::from)
     };
     let Some(first) = pick(1, 443) else {
         return TestResult::Fail("no port for the first destination");
     };
-    // The steps in between, at most 8 each, plus room for a destination that
+    // The steps in between, at most 16 each, plus room for a destination that
     // shares the first one's table entry.
     let near = |port: i32| (port - first).rem_euclid(span) <= 64;
     let mut close = 0;
@@ -226,6 +231,181 @@ kernel_test_in!(
     "net/tcp/robust",
     smoke_connect_ports_are_unrelated_between_destinations
 );
+
+/// `connect()` asks the socket layer which ports are bound and leaves those
+/// out, whoever they are bound for, and the port comes from the namespace's
+/// `ip_local_port_range`.
+fn smoke_connect_leaves_out_bound_ports() -> TestResult {
+    let local = [10, 0, 91, 1];
+    let peer = reset("tcp-rob-bound", local);
+    let connect = |options| {
+        tcp_core::connect_start_in(0, peer, 80, options).map(|id| {
+            let port = tcp_core::endpoints(id).map(|(_, port, _, _)| port);
+            tcp_core::remove_tcb(id);
+            port
+        })
+    };
+    fn bound(_: u64) -> PortSet {
+        let mut ports = PortSet::default();
+        ports.insert(41000);
+        ports.insert(41003);
+        ports
+    }
+    let before = local_ports::show_range(0);
+    if local_ports::store_range(0, "41000 41003").is_err() {
+        return TestResult::Fail("cannot set ip_local_port_range");
+    }
+    let socket_layer = tcp_core::set_bound_ports(Some(bound));
+    let mut ports = Vec::new();
+    for _ in 0..8 {
+        ports.push(connect(tcp_core::ConnectOptions::default()));
+    }
+    let none_left = connect(tcp_core::ConnectOptions {
+        port_range: 41003 | (41003 << 16),
+        ..Default::default()
+    });
+    tcp_core::set_bound_ports(socket_layer);
+    let restored = local_ports::store_range(0, &before);
+    if restored.is_err() {
+        return TestResult::Fail("cannot restore ip_local_port_range");
+    }
+    if ports.iter().any(|p| !matches!(p, Ok(Some(41001 | 41002)))) {
+        return TestResult::Fail("connect took a bound port or one outside the range");
+    }
+    if none_left != Err(narf_lib::errno::EADDRNOTAVAIL as i32) {
+        return TestResult::Fail("connect without a free port is not EADDRNOTAVAIL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_connect_leaves_out_bound_ports);
+
+/// A connection from a port that was bound keeps other connections off it,
+/// whoever they go to, until nothing is left of it. One from a port that
+/// connect() chose does not.
+fn smoke_connect_leaves_out_ports_of_bound_connections() -> TestResult {
+    use crate::tcp::port_users;
+    let local = [10, 0, 91, 1];
+    let peer = reset("tcp-rob-inherit", local);
+    let connect = |rport, local_port| {
+        let options = tcp_core::ConnectOptions {
+            local_port,
+            port_range: 41010 | (41011 << 16),
+            ..Default::default()
+        };
+        tcp_core::connect_start_in(0, peer, rport, options)
+    };
+    let port_of = |id| tcp_core::endpoints(id).map(|(_, port, _, _)| port);
+    let Ok(bound) = connect(80, 41010) else {
+        return TestResult::Fail("connect from a bound port failed");
+    };
+    let others = [connect(81, 0), connect(82, 0)];
+    let ports = others.map(|id| id.ok().and_then(port_of));
+    let held = port_users::is_bound(0, 41010) && !port_users::is_bound(0, 41011);
+    let mut users = 0;
+    let _ = port_users::any(0, 41011, |_| {
+        users += 1;
+        false
+    });
+    tcp_core::remove_tcb(bound);
+    let freed = !port_users::is_bound(0, 41010);
+    for id in others.into_iter().flatten() {
+        tcp_core::remove_tcb(id);
+    }
+    if ports != [Some(41011); 2] {
+        return TestResult::Fail("connect took the port of a bound connection");
+    }
+    if !held || users != 2 {
+        return TestResult::Fail("the connections do not have their ports");
+    }
+    if !freed || port_users::any(0, 41011, |_| true) {
+        return TestResult::Fail("a connection that is gone has its port");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_connect_leaves_out_ports_of_bound_connections
+);
+
+/// `__inet_inherit_port`: a connection that a listener accepted has its port as
+/// one that was bound, and shares it with whom the listener does.
+fn smoke_accepted_connection_has_the_port_of_its_listener() -> TestResult {
+    use crate::tcp::port_users::{self, LocalAddr, PortSharing};
+    let local = [10, 0, 90, 1];
+    let peer = reset("tcp-rob-share", local);
+    let Ok(listener) = listen(local, 7_796, 4) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    let sharing = PortSharing {
+        reuseaddr: true,
+        ..PortSharing::default()
+    };
+    let shared = tcp_core::set_port_sharing(listener, sharing).is_ok();
+    let before = port_users::is_bound(0, 7_796);
+    inject(syn(local, 7_796, peer, 40_110, 1_000));
+    let bound = port_users::is_bound(0, 7_796) && port_users::all_reuse_address(0, 7_796);
+    let mut children = Vec::new();
+    let _ = port_users::any(0, 7_796, |user| {
+        children.push((user.addr, user.sharing));
+        false
+    });
+    tcp_core::remove_tcb(listener);
+    if !shared || before || !bound || children != [(LocalAddr::V4(local), sharing)] {
+        return TestResult::Fail("a passive connection does not have its listener's port");
+    }
+    if port_users::is_bound(0, 7_796) || port_users::any(0, 7_796, |_| true) {
+        return TestResult::Fail("a connection that ended with its listener has the port");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_accepted_connection_has_the_port_of_its_listener
+);
+
+/// SO_REUSEADDR of the connections of a port counts as each has it now, and an
+/// orphan in FIN-WAIT-2 is one that is waiting (`tcp_time_wait`).
+fn smoke_port_users_follow_their_connections() -> TestResult {
+    use crate::tcp::port_users::{self, PortSharing};
+    let local = [10, 0, 89, 1];
+    let peer = reset("tcp-rob-users", local);
+    let ids = [80, 81].map(|rport| established(local, 40_120, peer, rport));
+    let set = |id, reuseaddr| {
+        let sharing = PortSharing {
+            reuseaddr,
+            ..PortSharing::default()
+        };
+        let _ = tcp_core::set_port_sharing(id, sharing);
+        port_users::all_reuse_address(0, 40_120)
+    };
+    let steps = [
+        port_users::all_reuse_address(0, 40_120),
+        set(ids[0], true),
+        set(ids[1], true),
+        set(ids[1], true),
+        set(ids[0], false),
+    ];
+    if steps != [false, false, true, true, false] {
+        return TestResult::Fail("SO_REUSEADDR of a port is not that of its connections");
+    }
+    tcp_core::remove_tcb(ids[0]);
+    if !port_users::all_reuse_address(0, 40_120) {
+        return TestResult::Fail("a connection that is gone keeps others off its port");
+    }
+    let waiting = || port_users::any(0, 40_120, |user| user.time_wait);
+    let before = waiting();
+    __with_tcb_mut(ids[1], |t| {
+        t.state = TcpState::FinWait2;
+        t.orphan = true;
+    });
+    let after = waiting();
+    tcp_core::remove_tcb(ids[1]);
+    if before || !after {
+        return TestResult::Fail("an orphan in FIN-WAIT-2 is not one that waits");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_port_users_follow_their_connections);
 
 // ── MSS and options ─────────────────────────────────────────────────────
 
@@ -5083,3 +5263,247 @@ kernel_test_in!(
     "net/tcp/robust",
     smoke_tcp_syn_timeout_without_syncnt_is_the_sysctls
 );
+
+// ── Memory ──────────────────────────────────────────────────────────────
+
+/// Run `f` with the TCP sockets past `tcp_mem[2]`, or below `tcp_mem[0]`, as it
+/// tells the closure that it is given.
+fn with_tcp_memory(
+    f: impl FnOnce(&dyn Fn(bool)) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    use crate::sk_mem::{SkMem, TCP_MEM};
+    use ::core::sync::atomic::Ordering::Relaxed;
+    use narf_lib::sysctl::ipv4::TCP_MEM as LIMITS;
+
+    let kept = LIMITS.each_ref().map(|limit| limit.load(Relaxed));
+    let set = |limits: [u64; 3]| {
+        for (limit, value) in LIMITS.iter().zip(limits) {
+            limit.store(value, Relaxed);
+        }
+    };
+    // More pages than a CPU gathers before it counts them.
+    let mut others = SkMem::new(&TCP_MEM, 0, narf_memory::SockMemcg::default());
+    others.hold_anyway(1024 * narf_memory::PAGE_SIZE as usize);
+    let result = f(&|short| set(if short { [1; 3] } else { [i64::MAX as u64; 3] }));
+    set(kept);
+    result
+}
+
+fn check(ok: bool, why: &'static str) -> Result<(), &'static str> {
+    if ok {
+        Ok(())
+    } else {
+        Err(why)
+    }
+}
+
+fn verdict(result: Result<(), &'static str>) -> TestResult {
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+
+/// `tcp_sendmsg_locked` past `tcp_mem[2]`: a writer gets `tcp_wmem[0]` queued,
+/// then EAGAIN and a time to try again. One with more queued goes on until that
+/// is half its buffer, a little at a time. What is acknowledged goes back.
+fn send_without_memory(id: u32) -> Result<(), &'static str> {
+    use crate::tcp::core::send_errno;
+    let pages = || __with_tcb(id, |t| t.mem.pages());
+    let eagain = Err(narf_lib::errno::EAGAIN as i32);
+    with_tcp_memory(|short| {
+        short(true);
+        check(
+            send_errno(id, &[1; 1000]) == Ok(1000) && pages() == Some(1),
+            "a connection with nothing queued got no memory",
+        )?;
+        check(
+            send_errno(id, &[1; 3200]) == Ok(3096)
+                && send_errno(id, &[1]) == eagain
+                && pages() == Some(1),
+            "a send past tcp_mem[2] got more than tcp_wmem[0]",
+        )?;
+        let waits = __with_tcb(id, |t| {
+            (t.user_can_write(), t.mem_wait_deadline_cycles != 0)
+        });
+        check(
+            waits == Some((false, true)),
+            "a writer without memory has nothing to wait for",
+        )?;
+        let again = __with_tcb_mut(id, |t| {
+            t.mem_wait_deadline_cycles = 1;
+        });
+        tick_retransmit(&lookup_tcb(id).ok_or("no connection")?);
+        check(
+            again.is_some() && __with_tcb(id, |t| t.user_can_write()) == Some(true),
+            "a writer does not get to try again",
+        )?;
+        short(false);
+        // The buffer has shrunk as far as it goes.
+        __with_tcb_mut(id, |t| t.send_buf.limit = 1 << 20);
+        check(
+            send_errno(id, &vec![1; 100_000]) == Ok(100_000) && pages() >= Some(24),
+            "queued data is not counted",
+        )?;
+        short(true);
+        check(
+            send_errno(id, &vec![1; 8000]) == Ok(8000) && send_errno(id, &[1]) == eagain,
+            "a send buffer did not shrink to half of what is queued",
+        )?;
+        __with_tcb_mut(id, |t| {
+            let end = t
+                .send_buf
+                .unacked_head_seq
+                .wrapping_add(t.send_buf.len() as u32);
+            t.send_buf.ack(end);
+            crate::tcp::mem::__settle_for_test(t);
+        });
+        check(
+            pages() == Some(0),
+            "a connection holds memory for what was acknowledged",
+        )?;
+        __with_tcb_mut(id, |t| t.send_buf.limit = 1 << 20);
+        check(
+            matches!(send_errno(id, &vec![1; 500_000]), Ok(4097..=32_768)),
+            "a large send took all its memory past tcp_mem[2]",
+        )
+    })
+}
+
+fn smoke_tcp_send_stops_at_tcp_mem() -> TestResult {
+    let local = [10, 0, 98, 1];
+    let peer = reset("tcp-rob-wmem", local);
+    let id = established(local, 40_011, peer, 80);
+    // Nothing leaves, so nothing is acknowledged but by the test.
+    __with_tcb_mut(id, |t| t.snd_wnd = 0);
+    let result = send_without_memory(id);
+    tcp_core::remove_tcb(id);
+    verdict(result)
+}
+kernel_test_in!("net/tcp/robust", smoke_tcp_send_stops_at_tcp_mem);
+
+/// `tcp_data_queue` past `tcp_mem[2]`: a reader without anything to read gets
+/// what comes next, but no more; out-of-order data goes first, and what is
+/// dropped is not acknowledged.
+fn smoke_tcp_receive_stops_at_tcp_mem() -> TestResult {
+    let local = [10, 0, 98, 1];
+    let peer = reset("tcp-rob-rmem", local);
+    let id = established(local, 40_012, peer, 80);
+    const LEN: u32 = 5000;
+    let data = vec![7u8; LEN as usize];
+    let arrive = |at: u32| {
+        let base = 0x20000;
+        let ack = __with_tcb(id, |t| t.snd_una).unwrap_or(0);
+        inject(Seg {
+            src: peer,
+            dst: local,
+            sport: 80,
+            dport: 40_012,
+            seq: base + at,
+            ack,
+            flags: FLAG_ACK,
+            window: 65535,
+            options: Vec::new(),
+            payload: &data,
+        });
+        __with_tcb(id, |t| (t.rcv_nxt - base, t.recv_buf.queued())).unwrap_or((0, 0))
+    };
+    let before = crate::sk_mem::mib_in(0);
+    let result = with_tcp_memory(|short| {
+        short(false);
+        check(
+            arrive(20_000) == (0, LEN as usize),
+            "setup: an out-of-order segment was not kept",
+        )?;
+        short(true);
+        check(
+            arrive(0) == (LEN, LEN as usize)
+                && __with_tcb(id, |t| t.sack_book.is_empty()) == Some(true),
+            "out-of-order data did not make room, or is still acknowledged",
+        )?;
+        // The storage of the queue may have room for a little more.
+        let mut at = LEN;
+        for _ in 0..8 {
+            let next = arrive(at).0;
+            if next == at {
+                break;
+            }
+            at = next;
+        }
+        check(
+            arrive(at) == (at, at as usize) && at < 8 * LEN,
+            "segments were queued past tcp_mem[2]",
+        )?;
+        check(
+            __with_tcb(id, |t| t.rcv_wnd) == Some(0),
+            "the ACK of a segment without memory left the window open",
+        )?;
+        let after = crate::sk_mem::mib_in(0);
+        check(
+            after.tcp_ofo_pruned == before.tcp_ofo_pruned + 1
+                && after.tcp_rcvq_drop > before.tcp_rcvq_drop
+                && after.tcp_prune_called > before.tcp_prune_called,
+            "drops for want of memory are not counted",
+        )?;
+        let mut buf = vec![0u8; 16 * LEN as usize];
+        check(
+            recv_errno(id, &mut buf) == Ok(at as usize)
+                && __with_tcb(id, |t| t.mem.pages()) == Some(0),
+            "a connection holds memory for what was read",
+        )?;
+        check(
+            __with_tcb(id, |t| t.rcv_wnd > 0) == Some(true) && arrive(at).0 == at + LEN,
+            "a drained connection does not go on",
+        )
+    });
+    tcp_core::remove_tcb(id);
+    verdict(result)
+}
+kernel_test_in!("net/tcp/robust", smoke_tcp_receive_stops_at_tcp_mem);
+
+/// `tcp_check_oom` in `tcp_close`: past `tcp_max_orphans` a closed connection is
+/// reset instead of being left to finish by itself.
+fn smoke_tcp_close_past_max_orphans_resets() -> TestResult {
+    use ::core::sync::atomic::Ordering::Relaxed;
+    use narf_lib::sysctl::ipv4::TCP_MAX_ORPHANS;
+    let local = [10, 0, 98, 1];
+    let peer = reset("tcp-rob-orphan", local);
+    let before = (crate::sk_mem::mib_in(0), crate::tcp::mem::orphans());
+    let sockets = crate::sk_mem::TCP_MEM.sockets();
+    let kept = TCP_MAX_ORPHANS.load(Relaxed);
+
+    let left = established(local, 40_013, peer, 80);
+    let _ = close(left);
+    let left_alone = (lookup_tcb(left).is_some(), crate::tcp::mem::orphans());
+    drain();
+    TCP_MAX_ORPHANS.store(before.1 as u32 + 1, Relaxed);
+    let id = established(local, 40_014, peer, 80);
+    let _ = close(id);
+    TCP_MAX_ORPHANS.store(kept, Relaxed);
+    let reset_sent = tcp_frames(&drain())
+        .iter()
+        .any(|f| frame_flags(f) & FLAG_RST != 0);
+    let gone = lookup_tcb(id).is_none();
+    tcp_core::remove_tcb(left);
+    let after = crate::sk_mem::mib_in(0);
+
+    verdict((|| {
+        check(
+            left_alone == (true, before.1 + 1),
+            "a closed connection within the limit was not left to finish",
+        )?;
+        check(
+            reset_sent && gone,
+            "a closed connection past tcp_max_orphans was not reset",
+        )?;
+        check(
+            after.tcp_abort_on_memory == before.0.tcp_abort_on_memory + 1,
+            "TCPAbortOnMemory did not count the reset",
+        )?;
+        check(
+            crate::tcp::mem::orphans() == before.1 && crate::sk_mem::TCP_MEM.sockets() == sockets,
+            "connections that are gone are still counted",
+        )
+    })())
+}
+kernel_test_in!("net/tcp/robust", smoke_tcp_close_past_max_orphans_resets);

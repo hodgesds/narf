@@ -26,7 +26,7 @@
 //! - The sleep-pump that drives the retransmit / persist /
 //!   keepalive / delayed-ACK / TIME-WAIT timers between RX events.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -215,8 +215,8 @@ struct NeighTimer {
 
 type NeighKey = (alloc::string::String, [u8; 4]);
 
-static NEIGH_TIMERS: IrqSafeSpinLock<BTreeMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static NEIGH_TIMERS: IrqSafeSpinLock<TcbMap<NeighKey, alloc::sync::Arc<NeighTimer>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 /// Arm `nt` for monotonic `at_ns` (`neigh_add_timer`).
 fn neigh_timer_arm(nt: &alloc::sync::Arc<NeighTimer>, at_ns: u64) {
@@ -545,7 +545,7 @@ fn rx_handler_with(
             let mut ports = [0u32; crate::bypass::classifier::MAX_XDP_BROADCAST_PORTS];
             let (n, exclude_ingress) = crate::bypass::classifier::take_xdp_broadcast(&mut ports);
             let ingress = if exclude_ingress {
-                iface::ifindex_of(bypass_iface)
+                iface::port_of(bypass_iface)
             } else {
                 None
             };
@@ -713,14 +713,17 @@ fn dispatch_l3_proto(
             // lives on open draft #2038 and does not exist on main
             // yet; switching the arm once #2038 lands is a one-line
             // follow-up.
-            if ipv6_deliver_locally(net_ns_id, body) {
-                let iface = iface_name.unwrap_or("");
+            let iface = iface_name.unwrap_or("");
+            // `l3mdev_ip6_rcv`, as in `handle_ipv4`.
+            if let Some(l3s) = crate::ipvlan::l3_rcv(iface, ETHERTYPE_IPV6, body) {
+                let _ = crate::ipv6_stack::rx_l3s(net_ns_id, iface, &l3s, body, csum.l4);
+            } else if ipv6_deliver_locally(net_ns_id, body) {
                 let _ = crate::ipv6_stack::rx_frame_csum(net_ns_id, iface, body, csum.l4);
             } else if eth.dst[0] & 1 == 0 {
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer
                 // multicast/broadcast.
-                let _ = crate::ip_forward::try_forward6(net_ns_id, iface_name.unwrap_or(""), body);
+                let _ = crate::ip_forward::try_forward6_csum(net_ns_id, iface, body, csum.l4);
             }
         }
         _ => {}
@@ -782,6 +785,9 @@ fn handle_arp_input(
         }
     };
     let Some(dev) = dev else { return };
+    if crate::ipvlan::is_noarp(&dev.name) {
+        return; // `arp_rcv`: IFF_NOARP.
+    }
     if ethernet_dst.is_some_and(|dst| dst[0] & 1 == 0 && dst != dev.mac) {
         return; // arp_rcv ignores PACKET_OTHERHOST (including promiscuous taps).
     }
@@ -902,6 +908,9 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     )
     .with_net_ns(net_ns_id);
     ctx.csum_unnecessary = csum.l4;
+    if iface_in == "lo" {
+        ctx.ct = crate::netfilter::conntrack::looped(net_ns_id, body);
+    }
     // A fragment may stay in PRE_ROUTING, to come out as a whole datagram with
     // the last one.
     if crate::netfilter::nf_dispatch(&mut ctx) != crate::netfilter::Verdict::Accept {
@@ -919,6 +928,13 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     // which routes it on when `net.ipv4.ip_forward` allows and otherwise
     // drops. Without this step every packet reaching the stack was
     // delivered as if addressed to us.
+    //
+    // `l3mdev_ip_rcv`: what is for an ipvlan device in mode `l3s` is routed and
+    // delivered in that device's namespace, after LOCAL_IN of this one.
+    let l3s = crate::ipvlan::l3_rcv(iface_in, ETHERTYPE_IPV4, ctx.packet());
+    let (to_ns, to_dev) = l3s
+        .as_ref()
+        .map_or((net_ns_id, iface_in), |(ns, name)| (*ns, &**name));
     {
         use crate::ip_local::{handle_martian, martian, Martian};
         let decided = ctx.packet();
@@ -927,24 +943,26 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             // `martian_destination`, then `fib_validate_source`, for local
             // delivery and forwarding alike.
             let (src, dst) = (ip.src_ip, ip.dst_ip);
-            if let Some(why) = martian(net_ns_id, iface_in, src, dst, ip.protocol) {
+            if let Some(why) = martian(to_ns, to_dev, src, dst, ip.protocol) {
                 handle_martian(why, iface_in, eth, src, dst);
                 return;
             }
-            if !reverse_path_ok(net_ns_id, iface_in, ip.src_ip) {
+            if !reverse_path_ok(to_ns, to_dev, decided, ctx.mark) {
                 RP_FILTER_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 handle_martian(Martian::Source, iface_in, eth, src, dst);
                 return;
             }
-            if !crate::ip_local::deliver_locally_in(net_ns_id, ip.dst_ip)
+            if !crate::ip_local::deliver_locally_in(to_ns, ip.dst_ip)
                 && !is_dhcp_client_datagram(decided)
             {
                 crate::ip_forward::try_forward_from(
-                    net_ns_id,
-                    iface_in,
+                    to_ns,
+                    to_dev,
                     decided,
+                    ctx.mark,
                     csum.rx_queue,
                     ctx.frag_max_size,
+                    ctx.ct.clone(),
                 );
                 return;
             }
@@ -981,40 +999,60 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         // `inet_frag_reasm_finish`: the datagram is `CHECKSUM_UNNECESSARY`
         // only when every fragment was, else `CHECKSUM_NONE` and the
         // transport verifies its checksum over the whole payload.
-        local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), csum_unnecessary);
+        if l3s.is_some() {
+            crate::ipvlan::nf_input(to_dev, ctx.packet().len());
+        }
+        local_deliver_finish(to_ns, to_dev, eth, ctx.packet(), csum_unnecessary);
         return;
     }
 
     ctx.hook = crate::netfilter::HookPoint::LocalIn;
-    ctx.conntrack_id = None;
     if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
         return;
     }
-    local_deliver_finish(net_ns_id, iface_in, eth, ctx.packet(), ctx.csum_unnecessary);
+    if l3s.is_some() {
+        crate::ipvlan::nf_input(to_dev, ctx.packet().len());
+    }
+    local_deliver_finish(to_ns, to_dev, eth, ctx.packet(), ctx.csum_unnecessary);
 }
 
 /// Packets dropped by reverse-path filtering (Linux `LINUX_MIB_IPRPFILTER`,
 /// `IPReversePathFilter`).
 pub static RP_FILTER_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// `fib_validate_source` for a packet from `src` that arrived on
-/// `iface_in`. With the device's `rp_filter` mode at 0 every source passes.
+/// `fib_validate_source` for `packet`, which arrived on `iface_in`. With the
+/// device's `rp_filter` mode at 0 every source passes.
 /// Strict (1): the best route back to `src` must leave through `iface_in`.
 /// Loose (2 and above, `rpf == 1` being the only strict test): a route
 /// back must exist. Loopback and the unspecified source (DHCP, which
-/// `ip_route_input_slow` sends to `brd_input` unvalidated) are not checked.
-fn reverse_path_ok(net_ns_id: u64, iface_in: &str, src: [u8; 4]) -> bool {
-    if iface_in.is_empty() || iface_in == "lo" || src == [0; 4] {
+/// `ip_route_input_slow` sends to `brd_input` unvalidated) are not checked. The
+/// packet's `mark` counts where `src_valid_mark` says so (`IN_DEV_SRC_VMARK`).
+fn reverse_path_ok(net_ns_id: u64, iface_in: &str, packet: &[u8], mark: u32) -> bool {
+    if iface_in.is_empty() || iface_in == "lo" || packet[12..16] == [0; 4] {
         return true;
     }
     let mode = narf_lib::sysctl::ipv4::rp_filter_mode(iface_in);
     if mode == 0 {
         return true;
     }
-    match crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(src)) {
+    // `fib_lookup` alone: a packet that comes in takes no part in the choice
+    // between equal default routes (`fib_select_default`).
+    let flow = crate::route::Flow4::received(net_ns_id, iface_in, packet, mark);
+    // A rule can tell the way back of a packet that is passed on by the device
+    // it is to leave by.
+    let onward = crate::route::has_rules_in(net_ns_id)
+        && !crate::ip_local::deliver_locally_in(net_ns_id, flow.dst.0);
+    let out = onward.then(|| crate::route::lookup_raw(&flow)).flatten();
+    let marked = mark != 0 && narf_lib::sysctl::ipv4::src_valid_mark(iface_in);
+    let back = crate::route::Flow4 {
+        mark: if marked { mark } else { 0 },
+        ..flow.reversed(out.as_ref().map(|alias| alias.route.iface.as_str()))
+    };
+    match crate::route::find(&back) {
         // `last_resort`: no route back fails both modes.
-        None => false,
-        Some(route) => mode != 1 || route.iface == iface_in,
+        Err(_) => false,
+        // `fib_info_nh_uses_dev`: any of its next hops will do.
+        Ok(alias) => mode != 1 || alias.leaves_by(iface_in),
     }
 }
 
@@ -1191,9 +1229,11 @@ pub fn signal_icmp_error(
     );
 }
 
+/// `dif` is the device the error arrived on, 0 if that is not known.
 #[allow(clippy::too_many_arguments)]
 pub fn signal_icmp_error_in(
     net_ns_id: u64,
+    dif: u32,
     local_addr: [u8; 4],
     local_port: u16,
     remote_addr: [u8; 4],
@@ -1204,6 +1244,7 @@ pub fn signal_icmp_error_in(
 ) {
     crate::tcp::core::signal_icmp_error_in(
         net_ns_id,
+        dif,
         remote_addr,
         remote_port,
         local_addr,
@@ -1289,19 +1330,44 @@ pub fn nf_tx_filter_in(
     iface_out: &str,
     ipv4_packet: &mut [u8],
 ) -> crate::netfilter::Verdict {
-    {
+    nf_tx_filter_csum_in(net_ns_id, iface_out, ipv4_packet, false)
+}
+
+/// [`nf_tx_filter_in`] for a packet whose transport checksum the device will
+/// finish, if `csum_partial` ([`crate::TxMeta::csum_l4`]).
+pub(crate) fn nf_tx_filter_csum_in(
+    net_ns_id: u64,
+    iface_out: &str,
+    ipv4_packet: &mut [u8],
+    csum_partial: bool,
+) -> crate::netfilter::Verdict {
+    nf_tx_filter_ct_in(net_ns_id, iface_out, ipv4_packet, csum_partial, None)
+}
+
+/// [`nf_tx_filter_csum_in`] for a packet that is known to be of the flow `ct`, if
+/// any (`nf_ct_attach`).
+pub(crate) fn nf_tx_filter_ct_in(
+    net_ns_id: u64,
+    iface_out: &str,
+    ipv4_packet: &mut [u8],
+    csum_partial: bool,
+    ct: Option<crate::netfilter::conntrack::CtRef>,
+) -> crate::netfilter::Verdict {
+    let ct = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::LocalOut,
             "",
             iface_out,
             ipv4_packet,
         )
-        .with_net_ns(net_ns_id);
+        .with_net_ns(net_ns_id)
+        .with_conntrack(ct);
         let v = crate::netfilter::nf_dispatch(&mut ctx);
         if v != crate::netfilter::Verdict::Accept {
             return v;
         }
-    }
+        ctx.ct
+    };
     let v = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::PostRouting,
@@ -1309,7 +1375,9 @@ pub fn nf_tx_filter_in(
             iface_out,
             ipv4_packet,
         )
-        .with_net_ns(net_ns_id);
+        .with_net_ns(net_ns_id)
+        .with_conntrack(ct);
+        ctx.csum_partial = csum_partial;
         crate::netfilter::nf_dispatch(&mut ctx)
     };
     // IPsec output: a packet an outbound policy covers leaves transformed.

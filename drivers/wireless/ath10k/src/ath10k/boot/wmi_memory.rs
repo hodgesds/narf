@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! WMI host-memory allocations are retained with all CE/runtime DMA before
 //! INIT publishes their addresses; reset/drain is required before recycling.
@@ -34,7 +35,8 @@ impl HostMemory for PciBoot {
             if plan.bytes == 0 {
                 return Err(Error::Memory);
             }
-            let mut buffer = allocate(plan.bytes as usize).map_err(|_| Error::NoMemory)?;
+            let mut buffer =
+                allocate(&self.dma, plan.bytes as usize).map_err(|_| Error::NoMemory)?;
             let address = buffer.dma_address();
             if address == 0
                 || address & 3 != 0

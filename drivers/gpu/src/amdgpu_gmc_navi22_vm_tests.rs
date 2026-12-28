@@ -102,7 +102,7 @@ fn ready_with(extra: u64, protected: &[Range<u64>]) -> (Pool, Engine<Fake>) {
     (pool, engine)
 }
 fn dma(pages: usize) -> narf_io::DmaBuffer {
-    narf_io::alloc_coherent(pages * 4096, narf_lib::id::DomainId::DRIVER_0).unwrap()
+    narf_io::alloc_coherent(pages * 4096, narf_lib::id::DomainId::DRIVER_2).unwrap()
 }
 fn system(pages: usize) -> Arc<Buffer> {
     Arc::new(Buffer::system(dma(pages), false).unwrap())
@@ -209,9 +209,9 @@ kernel_test_in!(
     gart_navi22_binds_snooped_system_pages_and_unbinds_after_ack
 );
 
-/// The user fences' window is the table's last 510 entries and the addresses
-/// that they translate. It does not stop a restart, and ends with the GART.
-fn gart_navi22_window_is_the_end_of_the_gart() -> TestResult {
+/// `amdgpu_gart` has the GART from its fifth MiB on. That does not stop a
+/// restart, and ends with the GART.
+fn gart_navi22_window_is_the_rest_of_the_gart() -> TestResult {
     use crate::amdgpu_gart::tests::{place, Flushes};
     let window = |engine: &Engine<Fake>| {
         let gart = engine.gart.as_ref()?;
@@ -222,10 +222,10 @@ fn gart_navi22_window_is_the_end_of_the_gart() -> TestResult {
     let Some((first, info)) = window(&engine) else {
         return TestResult::Fail("an enabled GART has no window");
     };
-    let page = GART_SIZE / 4096 - 510;
+    let (page, pages) = (1024, (512 << 20) / 4096);
     let entries = bar(physical(info.table)) + page * 8;
-    if first != (entries, 510 * 8, info.start + page * 4096) {
-        return TestResult::Fail("the window is not the end of the GART");
+    if first != (entries, (pages - page) * 8, info.start + page * 4096) {
+        return TestResult::Fail("the window is not the rest of the GART");
     }
     // SAFETY: the engine and its registers are fakes; nothing runs on it.
     if unsafe { engine.rearm() }.is_err() || window(&engine).is_some() {
@@ -235,7 +235,7 @@ fn gart_navi22_window_is_the_end_of_the_gart() -> TestResult {
 }
 kernel_test_in!(
     "drivers/gpu/gmc-navi22",
-    gart_navi22_window_is_the_end_of_the_gart
+    gart_navi22_window_is_the_rest_of_the_gart
 );
 
 fn gart_navi22_timeout_cancel_and_order_fail_closed() -> TestResult {
@@ -350,7 +350,7 @@ fn vm_navi22_encodes_linux_pde_pte_and_invalidates_vmid() -> TestResult {
     let writes = engine.io.writes.len();
     run(engine.unmap(&vm, va)).unwrap();
     if translate(&engine, 1, va).is_some()
-        || Arc::strong_count(&vram) != 1
+        || alloc::sync::Arc::strong_count(&vram) != 1
         || engine.io.writes.len() <= writes
         || reg(&engine, MM_BASE, MM.inv_req) != 0xf8_0002
         || run(engine.unmap(&vm, va)) != Err(Error::Invalid)
@@ -445,8 +445,12 @@ fn vm_navi22_clients_cannot_reach_each_other_or_firmware() -> TestResult {
     if !reachable(&engine, vmid).0.is_empty()
         || table_base(&engine, vmid) != table_base(&engine, 15)
         || reachable(&engine, u32::from(b.vmid())).0.len() != 68
-        || keep[..4].iter().any(|b| Arc::strong_count(b) != 1)
-        || keep[4..].iter().any(|b| Arc::strong_count(b) != 2)
+        || keep[..4]
+            .iter()
+            .any(|b| alloc::sync::Arc::strong_count(b) != 1)
+        || keep[4..]
+            .iter()
+            .any(|b| alloc::sync::Arc::strong_count(b) != 2)
     {
         return TestResult::Fail("destroy left translations or retained buffers");
     }
@@ -471,7 +475,7 @@ fn vm_navi22_failures_retain_buffers_and_tables() -> TestResult {
         return TestResult::Fail("timed-out map replayed or released");
     }
     drop(engine);
-    if Arc::strong_count(&buffer) != 2 {
+    if alloc::sync::Arc::strong_count(&buffer) != 2 {
         return TestResult::Fail("possibly mapped buffer freed");
     }
     // Revocation before the first table store: nothing written, retained.
@@ -482,7 +486,7 @@ fn vm_navi22_failures_retain_buffers_and_tables() -> TestResult {
     engine.authority.revoke();
     if run(engine.map(&vm, mapping, buffer.clone())) != Err(Error::Revoked)
         || engine.io.stores != stores
-        || Arc::strong_count(&buffer) != 2
+        || alloc::sync::Arc::strong_count(&buffer) != 2
     {
         return TestResult::Fail("revoked map wrote tables or dropped buffer");
     }
@@ -492,7 +496,7 @@ fn vm_navi22_failures_retain_buffers_and_tables() -> TestResult {
     let buffer = Arc::new(engine.allocate_vram(4096, false).unwrap());
     run(engine.map(&vm, mapping, buffer.clone())).unwrap();
     engine.io.stall = Some(GFX_BASE + u64::from(GFX.inv_ack) * 4);
-    if !pending(engine.unmap(&vm, 0x1000)) || Arc::strong_count(&buffer) != 2 {
+    if !pending(engine.unmap(&vm, 0x1000)) || alloc::sync::Arc::strong_count(&buffer) != 2 {
         return TestResult::Fail("cancelled unmap released buffer");
     }
     engine.io.stall = None;

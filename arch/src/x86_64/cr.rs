@@ -19,20 +19,70 @@ use narf_lib::percpu::MAX_CPUS;
 /// CR4.PKS (bit 24) / CR4.PCIDE (bit 17) and decide whether to enter a FRAME
 /// isolation domain. Under KVM/SVM a `mov from CR4` VMEXITs, so reading the
 /// register on every syscall + trap cost ~248k VMEXITs/sec under a redis load
-/// (the dominant exit reason, ~half of all exit time). Those two bits are set
-/// once at boot and never change (the domain switch writes CR3, never CR4), so
-/// the cached value is always correct for the branch. `#[no_mangle]` because
-/// the entry assembly references it by symbol via RIP (a linker-private
+/// (the dominant exit reason, ~half of all exit time).
+///
+/// CR4 is per-CPU and the bits are NOT identical on every CPU at every
+/// moment: an AP mirrors CR4.PKS/PCIDE during bring-up (after its IDT is
+/// live), and a CPU whose CPUID masks PCID never sets CR4.PCIDE at all.
+/// A single global cache therefore lied in both directions — an AP's
+/// `write_cr4` without PKS cleared the bit for the BSP's trap prefix
+/// (handlers ran un-neutralised), and a trap on a not-yet-mirrored AP
+/// read the BSP's bit and RDMSR'd IA32_PKRS with CR4.PKS=0 (#GP in the
+/// prefix, recursively). Entry assembly therefore indexes
+/// [`NARF_X86_PER_CPU_CR4`] by IA32_TSC_AUX (RDTSCP) whenever RDTSCP is
+/// known present (`NARF_X86_NMI_GS_READY`, set by frame's percpu init;
+/// TSC_AUX is programmed before any AP loads the IDT), and falls back
+/// to this scalar only before that — BSP-only early boot, where the
+/// scalar is this CPU's own last write. `#[no_mangle]` because the
+/// entry assembly references these by symbol via RIP (a linker-private
 /// architecture ABI, like `NARF_X86_FRAME_PML4`).
 #[unsafe(no_mangle)]
 pub static NARF_X86_CACHED_CR4: AtomicU64 = AtomicU64::new(0);
 
-/// CPU-local CR4 snapshots for Rust hot paths. CR4 is architecturally
-/// per-CPU, so the linker-visible scalar above is suitable only for entry
-/// assembly on systems whose boot policy keeps the relevant bits identical.
-/// Rust code that needs the exact executing CPU's value must use
-/// [`cached_cr4`] instead.
-static PER_CPU_CACHED_CR4: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Non-zero once RDTSCP is known to exist, so the NMI entry may execute it
+/// to read TSC_AUX. Zero keeps every NMI on the CS rule. Defined here, not
+/// in frame, because arch entry assembly references it by symbol and
+/// arch-only links (fuzz targets) must resolve it.
+#[unsafe(no_mangle)]
+pub static NARF_X86_NMI_GS_READY: AtomicU64 = AtomicU64::new(0);
+
+/// Per-CPU CR4 snapshots, maintained by [`write_cr4`] on the executing
+/// CPU. Entry assembly indexes this by TSC_AUX; Rust code that needs
+/// the exact executing CPU's value uses [`cached_cr4`].
+#[unsafe(no_mangle)]
+pub static NARF_X86_PER_CPU_CR4: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Bound for the TSC_AUX index into [`NARF_X86_PER_CPU_CR4`], for the
+/// entry assembly's range check.
+#[unsafe(no_mangle)]
+pub static NARF_X86_PER_CPU_CR4_LEN: u64 = MAX_CPUS as u64;
+
+/// Ranges of the CR4-cache statics above, for `FRAME_TCB` tagging
+/// (frame/ `tcb`): trap, syscall and `kernel_switch` entry read
+/// them *before* widening/neutralising rights, so a FRAME-closed
+/// scope (key 0 denied, TCB read-only) must be able to read them
+/// or the first trap in the scope faults in the entry prefix,
+/// recursively. Writes (`write_cr4`) run in FRAME/ordinary scope
+/// rights, which leave the TCB key read-write.
+pub fn tcb_ranges() -> [(&'static str, u64, u64); 3] {
+    [
+        (
+            "cached CR4",
+            core::ptr::addr_of!(NARF_X86_CACHED_CR4) as u64,
+            core::mem::size_of_val(&NARF_X86_CACHED_CR4) as u64,
+        ),
+        (
+            "per-CPU CR4 cache",
+            core::ptr::addr_of!(NARF_X86_PER_CPU_CR4) as u64,
+            core::mem::size_of_val(&NARF_X86_PER_CPU_CR4) as u64,
+        ),
+        (
+            "per-CPU CR4 len",
+            core::ptr::addr_of!(NARF_X86_PER_CPU_CR4_LEN) as u64,
+            core::mem::size_of_val(&NARF_X86_PER_CPU_CR4_LEN) as u64,
+        ),
+    ]
+}
 
 /// Last CR4 value written through [`write_cr4`] on the executing CPU.
 ///
@@ -54,7 +104,7 @@ pub fn cached_cr4() -> u64 {
 #[inline]
 pub(crate) fn cached_cr4_for_cpu(cpu: usize) -> u64 {
     debug_assert!(cpu < MAX_CPUS, "CPU id out of CR4 cache range");
-    PER_CPU_CACHED_CR4[if cpu < MAX_CPUS { cpu } else { 0 }].load(Ordering::Acquire)
+    NARF_X86_PER_CPU_CR4[if cpu < MAX_CPUS { cpu } else { 0 }].load(Ordering::Acquire)
 }
 
 /// CR4 bit: PKS (bit 24). Enables supervisor protection keys
@@ -190,7 +240,7 @@ pub unsafe fn write_cr4(value: u64) {
     // never a torn one; feature bits change only during boot/AP bringup.
     let cpu = crate::current_cpu_id().raw() as usize;
     debug_assert!(cpu < MAX_CPUS, "CPU id out of CR4 cache range");
-    PER_CPU_CACHED_CR4[if cpu < MAX_CPUS { cpu } else { 0 }].store(value, Ordering::Release);
+    NARF_X86_PER_CPU_CR4[if cpu < MAX_CPUS { cpu } else { 0 }].store(value, Ordering::Release);
     NARF_X86_CACHED_CR4.store(value, Ordering::Release);
     compiler_fence(Ordering::SeqCst);
 }

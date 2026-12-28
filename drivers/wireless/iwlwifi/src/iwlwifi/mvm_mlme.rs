@@ -108,7 +108,7 @@ impl Owner {
     pub(in crate::iwlwifi) async fn mlme_authenticate_using(
         &mut self,
         frame: &AuthFrame,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<Option<(Vec<u8>, AuthOutcome)>, &'static str> {
         let body = frame.body();
         let result = self
@@ -131,7 +131,7 @@ impl Owner {
     pub(in crate::iwlwifi) async fn mlme_send_leave(
         &mut self,
         reason: u16,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if policy()
             .and_then(|domain| self.check_link_power(&domain))
@@ -165,7 +165,7 @@ impl Owner {
         subtype: u8,
         body: &[u8],
         expect: Option<&AuthFrame>,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<Option<(Vec<u8>, AuthOutcome)>, &'static str> {
         let link = self
             .prepared_active_link()
@@ -267,7 +267,7 @@ impl Owner {
         security: SecurityMode,
         elements: &[u8],
         prev_bssid: Option<[u8; 6]>,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<Option<(Vec<u8>, bool)>, &'static str> {
         for _ in 0..userspace::MAX_TRIES {
             let result = future_heap::build(|| {
@@ -300,7 +300,7 @@ impl Owner {
         security: SecurityMode,
         elements: &[u8],
         prev_bssid: Option<[u8; 6]>,
-        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: &mut (impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send),
     ) -> Result<super::AssociationStatus, &'static str> {
         let queue = self
             .prepared_management_queue()
@@ -365,7 +365,7 @@ impl Owner {
     pub(in crate::iwlwifi) async fn mlme_complete_using(
         &mut self,
         security: Option<&ExternalSecurity>,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         future_heap::build(|| self.prepare_data_using(&mut policy)).await?;
         if let Some(security) = security {

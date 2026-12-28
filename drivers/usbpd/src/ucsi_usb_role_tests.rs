@@ -264,23 +264,34 @@ fn smoke_ucsi_fwnode_caps_and_dsd() -> TestResult {
     if !caps_ok {
         return TestResult::Fail("connector data capability decode wrong");
     }
-    let prop = |k: &str, v: Value| Value::Package(vec![Value::String(k.to_string()), v]);
-    let dsd = Value::Package(vec![
-        Value::Buffer(vec![0; 16]),
-        Value::Package(vec![prop("foreign", Value::Integer(1))]),
-        Value::Buffer(DEVICE_PROPERTIES_UUID.to_vec()),
-        Value::Package(vec![
-            prop("usb-role-switch", Value::String(XHC.to_string())),
+    let prop = |k: &str, v: Value| {
+        Value::Package(narf_aml::shared_vec_of([
+            Value::String(narf_aml::SharedString::from(k)),
+            v,
+        ]))
+    };
+    let dsd = Value::Package(narf_aml::shared_vec_of([
+        Value::Buffer(narf_aml::shared_vec_of([0; 16])),
+        Value::Package(narf_aml::shared_vec_of([prop(
+            "foreign",
+            Value::Integer(1),
+        )])),
+        Value::Buffer(narf_aml::shared_bytes(&DEVICE_PROPERTIES_UUID)),
+        Value::Package(narf_aml::shared_vec_of([
+            prop(
+                "usb-role-switch",
+                Value::String(narf_aml::SharedString::from(XHC)),
+            ),
             prop("reg", Value::Integer(1)),
             Value::Integer(7),
-        ]),
-    ]);
+        ])),
+    ]));
     let props = dsd_device_properties(&dsd);
     if props.len() != 2
         || props[0]
             != (
                 "usb-role-switch".to_string(),
-                Value::String(XHC.to_string()),
+                Value::String(narf_aml::SharedString::from(XHC)),
             )
         || props[1] != ("reg".to_string(), Value::Integer(1))
         || !dsd_device_properties(&Value::Integer(0)).is_empty()

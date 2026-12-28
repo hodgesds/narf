@@ -47,7 +47,8 @@ fn engine(instance: u8) -> Engine<Fake> {
     io.values[OTG_CLOCK_CONTROL as usize + instance as usize * OTG_STRIDE as usize] = 0;
     Engine {
         io,
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         instance,
         state: State::Idle,
         profile: Profile::Dcn314,

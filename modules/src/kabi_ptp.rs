@@ -38,7 +38,7 @@ const ENOENT: i32 = -2;
 struct ModuleClock {
     ch: OpChannel,
     info: ptp_abi::CPhcInfo,
-    pins: Vec<phc::PinDesc>,
+    pins: narf_lib::tcb_arena::TcbVec<phc::PinDesc>,
 }
 
 impl ModuleClock {
@@ -101,7 +101,7 @@ impl phc::HardwareClock for ModuleClock {
         self.info.pps != 0
     }
     fn pin_config(&self) -> Vec<phc::PinDesc> {
-        self.pins.clone()
+        self.pins.iter().cloned().collect()
     }
     fn supported_extts_flags(&self) -> u32 {
         self.info.supported_extts_flags
@@ -134,7 +134,8 @@ struct PhcReg {
     clock: Arc<ModuleClock>,
 }
 
-static PHCS: IrqSafeSpinLock<Vec<PhcReg>> = IrqSafeSpinLock::new(Vec::new());
+static PHCS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<PhcReg>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `ptp_clock_register(&info, &pdev->dev)`: the module's clock in the PHC
 /// registry; its index (`/dev/ptpN`, `ptp_clock_index`).
@@ -156,7 +157,7 @@ pub(crate) fn phc_register(
     let clock = Arc::new(ModuleClock {
         ch: OpChannel::new(owner, dev, callback, cookie),
         info,
-        pins,
+        pins: pins.into_iter().collect(),
     });
     let index = phc::register(clock.clone());
     PHCS.lock().push(PhcReg {
@@ -252,7 +253,9 @@ pub(crate) fn retire_token(owner: u64, token: u64) {
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-static PHC_SEEN: IrqSafeSpinLock<Vec<(u32, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+static PHC_SEEN: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(u32, narf_lib::tcb_arena::TcbVec<u8>)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `narf_phc_register`: the module's clock is a registry PHC whose static
 /// half (caps, pins) is the registration's and whose ops reach the module;
@@ -271,7 +274,7 @@ fn smoke_kabi_ptp_clock_through_channel() -> TestResult {
     ) -> i32 {
         // SAFETY: the kernel lends `req_len` bytes.
         let req = unsafe { crate::kabi_ctl::arg_bytes(req, req_len) }.unwrap_or(&[]);
-        PHC_SEEN.lock().push((op, req.to_vec()));
+        PHC_SEEN.lock().push((op, req.iter().copied().collect()));
         match op {
             ptp_abi::PHC_OP_READ_NS => crate::kabi_ctl::test_reply(
                 abi::bytes_of(&abi::CU64 { v: 123_456_789 }),

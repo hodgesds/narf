@@ -44,7 +44,7 @@ pub(super) fn subscribe() {
     narf_power::ac::subscribe(|_| {
         // Unknown AC direction still requests a battery resync.
         if PENDING.lock().request(jiffies()) {
-            narf_scheduler::spawn(worker());
+            narf_scheduler::spawn_in_domain(worker(), narf_lib::id::DomainId::ACPI);
         }
     });
 }

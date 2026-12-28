@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Private coherent AX CH12 backend. Initialization requires stopped PCI DMA;
 //! activation requires the complete PCIe/BDRAM/DLE firmware-download owner.
@@ -13,7 +14,7 @@ use super::{
 };
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 
 // Linux pci.c::rtw89_pci_setup_mapping negotiates36 bits (then32). The
@@ -304,8 +305,7 @@ impl Native {
         depth: u16,
     ) -> Result<Self, Error> {
         authority.check_live().map_err(|_| Error::Access)?;
-        if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain
-            || chip == ChipId::Rtl8922A
+        if chip == ChipId::Rtl8922A
             || device.id.vendor != 0x10ec
             || ChipId::from_pci_did(device.id.device) != Some(chip)
         {
@@ -363,9 +363,11 @@ impl Native {
             return Err(Error::Busy);
         }
         let queue = CommandQueue::new(depth)?;
-        let ring =
-            alloc_coherent_masked(usize::from(depth) * 8, DomainId::DRIVER_0, DEVICE_DMA_MASK)
-                .map_err(|_| Error::NoMemory)?;
+        let dma = narf_bus::dma::configure_masked(&device, DEVICE_DMA_MASK)
+            .map_err(|_| Error::NoMemory)?;
+        let ring = dma
+            .alloc_coherent_masked(usize::from(depth) * 8, DomainId::DRIVER_0, DEVICE_DMA_MASK)
+            .map_err(|_| Error::NoMemory)?;
         // SAFETY: fresh, owned coherent allocation covers all depth*8 bytes.
         unsafe {
             core::ptr::write_bytes(ring.as_mut_ptr(), 0, usize::from(depth) * 8);

@@ -18,7 +18,7 @@
 //! (`net->mib.tls_statistics`), printed as `tls_statistics_seq_show`
 //! does — one `%-32s\t%lu` line per counter, in `tls_mib_list` order.
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -83,7 +83,7 @@ pub const NAMES: [&str; 17] = [
     "TlsRxRekeyReceived",
 ];
 
-static MIB: IrqSafeSpinLock<BTreeMap<u64, [u64; 17]>> = IrqSafeSpinLock::new(BTreeMap::new());
+static MIB: IrqSafeSpinLock<TcbMap<u64, [u64; 17]>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `TLS_INC_STATS` in network namespace `ns`.
 pub fn inc(ns: u64, stat: Stat) {

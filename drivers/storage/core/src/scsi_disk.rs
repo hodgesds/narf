@@ -119,6 +119,10 @@ pub trait ScsiHost: Send + Sync {
     fn reset(&self, _target: u32, _scope: ResetScope) -> bool {
         false
     }
+    /// The channel and id that users know `target` by.
+    fn address(&self, target: u32) -> (u32, u32) {
+        (0, target)
+    }
 }
 
 /// Standard INQUIRY data.
@@ -346,7 +350,7 @@ impl Prober<'_> {
     }
 
     fn new(host: &dyn ScsiHost, target: u32, lun: u8) -> Option<Prober<'_>> {
-        let buf = narf_io::dma_alloc_coherent(host.dma(), 4096, DomainId::DRIVER_0).ok()?;
+        let buf = narf_io::dma_alloc_coherent(host.dma(), 4096, DomainId::DRIVER_1).ok()?;
         Some(Prober {
             host,
             target,
@@ -508,7 +512,12 @@ impl ScsiDisk {
                 let (blocks, lba_size, ext) = p
                     .capacity(inq.spc_version >= 5)
                     .map_err(|_| AttachError::Unusable)?;
-                if !matches!(lba_size, 512 | 1024 | 2048 | 4096) || blocks == 0 {
+                // The sizes `sd_read_capacity` takes; a command carries at
+                // least one block.
+                if !narf_block::is_valid_block_size(lba_size)
+                    || lba_size > host.limits().max_transfer_bytes
+                    || blocks == 0
+                {
                     return Err(AttachError::Unusable);
                 }
                 (
@@ -556,7 +565,7 @@ impl ScsiDisk {
         let prov = get(0xB2).map_or_else(Default::default, |b| cmd::parse_provisioning(&b));
         let mut bounce = Vec::with_capacity(BOUNCE_BUFFERS);
         for _ in 0..BOUNCE_BUFFERS {
-            let b = narf_io::dma_alloc_coherent(host.dma(), BOUNCE_BYTES, DomainId::DRIVER_0)
+            let b = narf_io::dma_alloc_coherent(host.dma(), BOUNCE_BYTES, DomainId::DRIVER_1)
                 .map_err(|_| AttachError::NoMemory)?;
             bounce.push(Arc::new(b));
         }
@@ -963,7 +972,7 @@ impl ScsiDisk {
             Discard::Unmap { .. } => 24,
             _ => self.lba_size as usize,
         };
-        let buf = narf_io::dma_alloc_coherent(self.host.dma(), len, DomainId::DRIVER_0)
+        let buf = narf_io::dma_alloc_coherent(self.host.dma(), len, DomainId::DRIVER_1)
             .map_err(|_| Failure::Io)?;
         let c = if let Discard::Unmap { .. } = self.discard {
             let p = cmd::unmap_param(range.start, n);

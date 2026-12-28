@@ -55,12 +55,18 @@ pub fn create_network_namespace(net_ns_id: u64) {
     iface::create_namespace_loopback(net_ns_id);
 }
 
+/// The bytes that [`create_network_namespace`] takes, for its caller to charge
+/// (`net_cachep` is SLAB_ACCOUNT, and `lo` is a device like any other).
+pub const NETWORK_NAMESPACE_MEMORY: usize =
+    iface::NAMESPACE_MEMORY + size_of::<netfilter::namespace::NetfilterNamespace>();
+
 /// Reclaim kernel networking state after the final reference to a non-initial
 /// network namespace disappears.
 pub fn release_network_namespace(net_ns_id: u64) {
     if net_ns_id == 0 {
         return;
     }
+    netlink_route::nsid::remove_namespace(net_ns_id);
     // `wg_netns_pre_exit`: devices whose socket lived here.
     wireguard::device::netns_pre_exit(net_ns_id);
     // `default_device_ops` exits before the protocols: once its devices are
@@ -69,10 +75,12 @@ pub fn release_network_namespace(net_ns_id: u64) {
     netlink_route::link_ops::remove_namespace(net_ns_id);
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
+    local_ports::remove_namespace(net_ns_id);
     arp_cache::remove_namespace_pending(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
+    sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
@@ -85,6 +93,8 @@ pub fn release_network_namespace(net_ns_id: u64) {
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
+    // Last, so that nothing above gives it an id again.
+    netlink_route::nsid::removed_namespace(net_ns_id);
 }
 
 pub mod alt_proto;
@@ -99,12 +109,14 @@ pub mod bridge;
 pub mod bypass;
 pub mod can;
 pub mod cbpf;
+mod creator;
 pub mod dhcp;
 pub mod dns;
 pub mod dummy;
 #[cfg(any(test, feature = "kernel-test"))]
 mod dummy_tests;
 pub mod ethtool;
+pub mod fib_rules;
 pub mod fq;
 pub mod fq_codel;
 pub mod gro;
@@ -122,15 +134,24 @@ pub mod ipv4;
 pub mod ipv6;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_route_tests;
 pub mod ipv6_stack;
+pub mod ipvlan;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipvlan_tests;
 pub mod key;
 pub mod ktls;
 pub(crate) mod l2_fdb;
+pub mod local_ports;
+#[cfg(any(test, feature = "kernel-test"))]
+mod local_ports_tests;
 pub mod macsec;
 pub mod macvlan;
 #[cfg(any(test, feature = "kernel-test"))]
 mod macvlan_tests;
 pub mod mqtt;
+mod multipath;
 pub mod napi;
 pub mod native_emission;
 pub mod netdev_adj;
@@ -145,6 +166,7 @@ pub mod netfilter;
 pub mod netlink_audit;
 pub mod netlink_crypto;
 pub mod netlink_diag;
+pub mod netlink_dump;
 pub mod netlink_generic;
 pub mod netlink_netfilter;
 pub mod netlink_nft;
@@ -155,6 +177,7 @@ pub mod nft_expr;
 pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
+mod obj_memory;
 mod per_net;
 pub mod pkt;
 pub mod pkt_coap;
@@ -171,11 +194,14 @@ pub mod pkt_sctp;
 pub mod pkt_tcp;
 pub mod pkt_tftp;
 pub mod pkt_udp;
+mod prefix_trie;
 pub mod quic;
 pub mod raw_sock;
 pub mod readiness;
 pub mod resolv_conf;
 pub mod route;
+#[cfg(any(test, feature = "kernel-test"))]
+mod route_tests;
 pub mod rps;
 pub mod rss;
 pub mod rtnl;
@@ -187,6 +213,7 @@ pub mod sock_tstamp;
 pub mod dql;
 #[cfg(feature = "kernel-test")]
 mod scale_bench;
+pub mod sk_mem;
 pub mod skmsg;
 pub mod sntp;
 pub(crate) mod softnet;
@@ -194,6 +221,7 @@ pub mod stack;
 pub mod strparser;
 pub mod stun;
 pub mod tbf;
+pub(crate) mod tcb_map;
 pub mod tcp;
 pub mod tcp_bpf;
 pub mod tcp_stack;
@@ -222,8 +250,8 @@ pub mod xfrm;
 pub mod xps;
 pub use stack::{
     initial_loopback_admin, kernel_admin, AdminCap, AdminEmissionAuthority, AdminError,
-    AdminHandle, AdminIpv4Route, AdminIpv6Route, AttachError, ControlRetirement, StackAttach,
-    StackAttachReply, StackDaemon,
+    AdminHandle, AdminIpv4Route, AdminIpv4RouteKey, AdminIpv6Route, AdminIpv6RouteKey, AttachError,
+    ControlRetirement, StackAttach, StackAttachReply, StackDaemon,
 };
 
 // In-kernel test suites: compiled only under the `kernel-test` feature (or
@@ -464,6 +492,58 @@ impl Frame {
     #[inline]
     pub fn buf(&self) -> &DmaBuffer {
         &self.buf
+    }
+
+    /// Keep a same-domain frame in place; copy a CPU-only or foreign-domain
+    /// frame into this device's coherent allocation before publishing its
+    /// address. The original mapping belongs to its source and is not
+    /// retargeted. Only initialized payload bytes are copied.
+    pub fn prepare_dma(&mut self, device: &narf_io::DmaDevice) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_at(device, self.offset)
+    }
+
+    /// Prepare the payload at the destination's required headroom. The
+    /// payload and packet metadata survive a copy; new headroom is zeroed.
+    /// Failure leaves this frame unchanged.
+    pub fn prepare_dma_at(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        offset: u32,
+    ) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_in_at(device, self.buf.domain(), offset)
+    }
+
+    /// Prepare storage with the receiving CPU allocation label as well as
+    /// its DMA requester. The caller owns the frame and must have authority
+    /// to transfer its initialized bytes to the recipient.
+    pub fn prepare_dma_in(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        domain: narf_lib::id::DomainId,
+    ) -> Result<(), narf_io::IoError> {
+        self.prepare_dma_in_at(device, domain, self.offset)
+    }
+
+    fn prepare_dma_in_at(
+        &mut self,
+        device: &narf_io::DmaDevice,
+        domain: narf_lib::id::DomainId,
+        offset: u32,
+    ) -> Result<(), narf_io::IoError> {
+        if offset == self.offset
+            && self.buf.domain() == domain
+            && device.can_access_buffer(&self.buf)
+        {
+            return Ok(());
+        }
+        let end = (offset as usize)
+            .checked_add(self.len as usize)
+            .ok_or(narf_io::IoError::NoMemory)?;
+        let mut replacement = device.alloc_coherent(self.buf.len().max(end), domain)?;
+        replacement.as_mut_slice()[offset as usize..end].copy_from_slice(self.payload());
+        self.buf = replacement;
+        self.offset = offset;
+        Ok(())
     }
 
     /// Offset of the first payload byte within `buf`. Always 0 for
@@ -766,7 +846,7 @@ impl fmt::Debug for Entry {
 /// argument from `drivers/` applies identically here.
 #[derive(Debug)]
 pub struct Registry {
-    inner: IrqSafeSpinLock<Vec<Entry>>,
+    inner: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>>,
 }
 /// Control-only interface registration has no Ethernet metadata/frame ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -838,7 +918,8 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
         if entries.iter().any(|entry| entry.name == name) {
             return Ok(Err(ControlRegisterError::DuplicateName));
         }
-        let handle = Cap::<NetIface, Write>::bootstrap();
+        let handle = Cap::<NetIface, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         entries.push(Entry {
             iface: Box::new(self.iface),
             name,
@@ -852,7 +933,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
 }
 
 static REGISTRY: Registry = Registry {
-    inner: IrqSafeSpinLock::new(Vec::new()),
+    inner: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
 };
 
 /// Reference the global registry.
@@ -912,7 +993,9 @@ impl Registry {
         if q.iter().any(|e| e.name == name) {
             return Err(RegisterError::DuplicateName);
         }
-        let handle: Cap<NetIface, Write> = Cap::<NetIface, Write>::bootstrap();
+        let handle: Cap<NetIface, Write> =
+            Cap::<NetIface, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         q.push(Entry {
             iface: Box::new(iface),
             name,
@@ -1027,7 +1110,8 @@ impl Registry {
 /// calls this at boot and hands the result to whatever subsystem
 /// actually registers interfaces.
 pub fn bootstrap_authority() -> Cap<NetIface, Grant> {
-    Cap::<NetIface, Grant>::bootstrap()
+    Cap::<NetIface, Grant>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)")
 }
 
 /// Trusted network authority — a Grant cap minted once at boot and
@@ -1341,7 +1425,7 @@ pub struct TxMeta {
     /// IPsec offload (`xfrm_offload`): the frame is an ESP packet whose
     /// payload is still in the clear, for the device bound to the SA to
     /// encrypt, or a packet for a packet-offload SA. Only the interface
-    /// that [`crate::xfrm::device::XfrmTxOffload::ifindex`] names gets it
+    /// that [`crate::xfrm::device::XfrmTxOffload::dev`] names gets it
     /// as is; any other encrypts in software or drops it (see
     /// [`crate::xfrm::device`]).
     pub xfrm: Option<crate::xfrm::device::XfrmTxOffload>,

@@ -34,37 +34,16 @@ pub(super) fn scatter_to_iovecs(
     }
 }
 
-/// Fanotify has a stricter destination rule than an ordinary read: x86 keeps
-/// supervisor low-memory aliases mapped while a user CR3 is active, so event
-/// metadata must additionally prove that every destination page belongs to
-/// the active user address space before object fds can be published. Keep that
-/// policy confined to the fanotify branch; applying it to generic readv would
-/// reject valid guarded copies (including AP kernel-test scratch buffers).
-fn scatter_fanotify_to_iovecs(iovecs: &[ImportedRwIovec], mut bytes: &[u8]) -> Result<(), u64> {
-    for iovec in iovecs {
-        if bytes.is_empty() {
-            break;
-        }
-        let n = core::cmp::min(iovec.len, bytes.len());
-        if n != 0 {
-            validate_fanotify_copy_range(iovec.base, n)?;
-            // SAFETY: fanotify validation proved active-AS ownership and the
-            // guarded copy catches a racing unmap before fd publication.
-            unsafe { copy_to_user(iovec.base, &bytes[..n]) }?;
-            bytes = &bytes[n..];
-        }
-    }
-    if bytes.is_empty() {
-        Ok(())
-    } else {
-        Err(EFAULT as u64)
-    }
-}
-
 /// Linux readv(2): fd/mode validation precedes iovec import; the complete
 /// vector is range-checked before I/O; effective length is MAX_RW_COUNT-capped;
 /// and errors after a transferred prefix return that prefix.
 pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
+    let fd = ctx.args().arg0 as u32;
+    vfs_readv(ctx);
+    socket_transferred(ctx, fd, crate::fsnotify::bits::ACCESS);
+}
+
+fn vfs_readv(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
     let task = current_task_id();
@@ -215,17 +194,13 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    let fanotify_group = crate::mqueue::fanotify_active()
-        .then(|| crate::mqueue::fanotify_instance_of(task, fd_num))
-        .flatten();
-    if let Some(group) = fanotify_group {
-        let max = core::cmp::min(count, 64 * 1024);
-        match fanotify_read_to_user(task, group, max, |bytes| {
-            scatter_fanotify_to_iovecs(&iovecs, bytes)
-        }) {
-            Ok(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
-            Err(errno) => ctx.set_return(errno_ret(errno as i64)),
-        }
+    if endpoint.ops.fanotify_instance().is_some() {
+        // `do_loop_readv_writev`: one read for each buffer.
+        let parts: alloc::vec::Vec<_> = (iovecs.iter())
+            .filter(|iov| iov.len != 0)
+            .map(|iov| (iov.base, iov.len))
+            .collect();
+        handler_sys_read::read_fanotify(ctx, &endpoint, &parts);
         return;
     }
     if endpoint
@@ -247,7 +222,12 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
         })
     {
         match outcome {
-            Ok(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
+            Ok(n) => {
+                if n != 0 {
+                    endpoint.transferred(crate::fsnotify::bits::ACCESS);
+                }
+                ctx.set_return(SyscallReturn::ok(n as u64));
+            }
             Err(handler_sys_read::TransactionalReadError::User(errno)) => {
                 ctx.set_return(errno_ret(errno as i64));
             }
@@ -289,15 +269,22 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
     // vfs_readv: rw_verify_area(READ, file, &f_pos, tot_len) -> -EINVAL when
     // the position plus the vector length passes LLONG_MAX.
     if !endpoint.ops.is_stream() {
-        if let Err(errno) = rw_verify_area_file(endpoint.ops.as_ref(), offset, count) {
+        let verified = rw_verify_area_file(endpoint.ops.as_ref(), offset, count)
+            .and_then(|()| endpoint.may_read(Some(offset), count));
+        if let Err(errno) = verified {
             ctx.set_return(errno_ret(errno));
             return;
         }
+    }
+    if let Err(errno) = direct_io_check(&endpoint, offset, &iovecs) {
+        ctx.set_return(errno_ret(errno));
+        return;
     }
     let mut iov_index = 0usize;
     let mut iov_offset = 0usize;
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
+        handler_sys_read::read_ahead_of(&endpoint, offset, want);
         let mut staging = alloc::vec![0u8; want];
         let options = endpoint.read_options();
         let outcome = if endpoint.ops.nonblock_read_eagain()
@@ -399,5 +386,8 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
         endpoint.description.set_offset(offset);
     }
     endpoint.description.accessed(&*endpoint.ops);
+    if total != 0 {
+        endpoint.transferred(crate::fsnotify::bits::ACCESS);
+    }
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

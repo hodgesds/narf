@@ -492,7 +492,9 @@ impl Fixture {
                 RegisteredDevice(device.clone()),
             )
             .map_err(|_| "AP actual typed registration")?;
-        let daemon = Cap::<narf_net::StackDaemon, Invoke>::bootstrap();
+        let daemon =
+            Cap::<narf_net::StackDaemon, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
         let admin = narf_net::stack::control_registered(&narf_net::StackAttach { iface, daemon })
             .map_err(|_| "AP actual delegated control")?
             .admin;

@@ -271,7 +271,7 @@ fn smoke_xe_low_latency_all_qualified_profiles_submission_abi_and_retained_conte
         for (iteration, hint) in [false, true].into_iter().enumerate() {
             let queue =
                 create_hint(&file, &info, &user, vm, 1, &[[0, 0, 0, 0]], u32::from(hint)).unwrap();
-            let mut previous: Option<Arc<UserContext>> = None;
+            let mut previous: Option<narf_lib::tcb_arena::TcbArc<UserContext>> = None;
             for pass in 0..2 {
                 // Rewriting the original user flag cannot change the queue.
                 user.wire.store(80, &u32::from(!hint).to_le_bytes());
@@ -284,7 +284,7 @@ fn smoke_xe_low_latency_all_qualified_profiles_submission_abi_and_retained_conte
                 let now = 500 + iteration as u64 * 400 + pass * 100;
                 let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, now);
                 if let Some(old) = &previous {
-                    assert!(Arc::ptr_eq(old, &context));
+                    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(old, &context));
                 }
                 assert_eq!(context.configure_low_latency(), Err(FsError::Busy));
                 run_hint(&mut gt, &w, &fence, &mut registered, now + 1, hint);
@@ -320,7 +320,7 @@ fn smoke_xe_low_latency_virtual_parallel_migration_preserves_policy_and_join() -
             alloc::vec![[4, 0, 0, 0], [4, 1, 0, 0], [4, 1, 0, 0], [4, 2, 0, 0]]
         };
         let queue = create_hint(&file, &info, &user, vm, width, &rows, 1).unwrap();
-        let mut old: Option<Arc<UserContext>> = None;
+        let mut old: Option<narf_lib::tcb_arena::TcbArc<UserContext>> = None;
         for chosen in [0, 1] {
             w.0.borrow_mut().virtual_pick = Some(chosen);
             file.gem
@@ -341,7 +341,7 @@ fn smoke_xe_low_latency_virtual_parallel_migration_preserves_policy_and_join() -
             let now = 500 + u64::from(width) * 1000 + u64::from(chosen) * 200;
             let (context, fence) = accept(&file, &info, &user, &mailbox, &mut gt, now);
             if let Some(previous) = &old {
-                assert!(Arc::ptr_eq(previous, &context));
+                assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(previous, &context));
             }
             run_hint(&mut gt, &w, &fence, &mut BTreeMap::new(), now + 1, true);
             assert_eq!(user.read_u64_acquire(0x4080), Ok(0x4e415246));
@@ -378,7 +378,9 @@ fn smoke_xe_low_latency_cancel_close_and_missing_enable_ack_retain_every_lane_un
         let queue =
             create_hint(&file, &info, &user, vm, 2, &[[4, 0, 0, 0], [4, 1, 0, 0]], 1).unwrap();
         let handles = buffers(&file, &info, &user, vm);
-        let weak = handles.map(|handle| Arc::downgrade(&file.gem.object(handle).unwrap()));
+        let weak = handles.map(|handle| {
+            narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(handle).unwrap())
+        });
         exec_parallel(&user, queue, [0x1234_0000_0000; 2], &[]);
         let (context, fence) = {
             let mut call = Box::pin(file.dispatch_user(&info, xe::EXEC, 64, &user));
@@ -571,7 +573,7 @@ fn smoke_xe_low_latency_reset_epoch_refuses_old_context_and_fresh_queue_rewrites
     let _ = buffers(&file, &info, &user, vm);
     exec_wire(&user, queue, true, &[]);
     let (new, fence) = accept(&file, &info, &user, &mailbox, &mut gt, 500);
-    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(!narf_lib::tcb_arena::TcbArc::ptr_eq(&old, &new));
     run_hint(&mut gt, &w, &fence, &mut BTreeMap::new(), 501, true);
     hardware_stop(&mut gt, &w, 0xdfc);
     drop(gt);

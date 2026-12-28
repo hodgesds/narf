@@ -10,6 +10,7 @@ use core::{
     pin::Pin,
     task::{Context as TaskContext, Poll, Waker},
 };
+use narf_lib::sync::SharedRegistryLock;
 
 fn poll_sync<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut TaskContext::from_waker(Waker::noop()))
@@ -21,7 +22,7 @@ fn smoke_intel_busy_wait_deadline_cancel_and_cpu_copy() -> TestResult {
     let info = info(Generation::MeteorLake);
     let handle = file.gem.create(4096, |_, _| Ok(())).unwrap();
     let object = file.gem.object(handle).unwrap();
-    let completion = Arc::new(CompletionFence::new());
+    let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu(&[(object.clone(), true)], &completion).unwrap();
     let mut request = [0; 16];
     put32(&mut request, 0, handle);
@@ -80,7 +81,7 @@ fn smoke_intel_busy_wait_deadline_cancel_and_cpu_copy() -> TestResult {
     );
     *user.fail_write.lock() = None;
 
-    let reader = Arc::new(CompletionFence::new());
+    let reader = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu(&[(object.clone(), false)], &reader).unwrap();
     let mut copy = [0; 32];
     put32(&mut copy, 0, handle);
@@ -97,7 +98,7 @@ fn smoke_intel_busy_wait_deadline_cancel_and_cpu_copy() -> TestResult {
     let mut byte = [0];
     object.read(0, &mut byte).unwrap();
     assert_eq!(byte, [0x5a]);
-    let domain_reader = Arc::new(CompletionFence::new());
+    let domain_reader = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu(&[(object.clone(), false)], &domain_reader).unwrap();
     let mut domain = [0; 12];
     put32(&mut domain, 0, handle);
@@ -123,7 +124,7 @@ kernel_test_in!(
 
 struct SyncExportUser {
     user: User,
-    installed: IrqSafeSpinLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
+    installed: SharedRegistryLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
 }
 impl IoctlContext for SyncExportUser {
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
@@ -155,10 +156,10 @@ fn smoke_intel_prime_reservations_sync_file_and_copy_fault() -> TestResult {
     let alias = crate::drm_devfs_bridge::intel_dma_buf_file(2, object.clone());
     let ctx = SyncExportUser {
         user: User::new(),
-        installed: IrqSafeSpinLock::new(Vec::new()),
+        installed: SharedRegistryLock::new(Vec::new()),
     };
-    let a = Arc::new(CompletionFence::new());
-    let b = Arc::new(CompletionFence::new());
+    let a = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
+    let b = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu(&[(object.clone(), false)], &a).unwrap();
     reserve_gpu(&[(object.clone(), false)], &b).unwrap();
     ctx.user.store(64, &DMA_BUF_SYNC_READ.to_le_bytes());
@@ -194,7 +195,7 @@ fn smoke_intel_prime_reservations_sync_file_and_copy_fault() -> TestResult {
     b.signal(Err(JobError::Reset));
     assert!(ctx.installed.lock().iter().all(|f| f.is_signalled()));
     ctx.installed.lock().clear();
-    let writer = Arc::new(CompletionFence::new());
+    let writer = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
     reserve_gpu(&[(object.clone(), true)], &writer).unwrap();
     ctx.user.store(64, &DMA_BUF_SYNC_READ.to_le_bytes());
     *ctx.user.fail_write.lock() = Some(64);

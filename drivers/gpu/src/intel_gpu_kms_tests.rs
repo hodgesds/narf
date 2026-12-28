@@ -8,8 +8,10 @@
 
 use super::*;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::SharedRegistryLock;
 
 static NEXT_GGTT_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1 << 63);
 
@@ -126,7 +128,7 @@ pub(crate) const AUX_LOG: u64 = 1 << 40;
 pub(crate) const PANEL_LOG: u64 = 1 << 41;
 #[derive(Clone, Debug)]
 pub(crate) struct MockPlatform(
-    Arc<IrqSafeSpinLock<Hardware>>,
+    Arc<SharedRegistryLock<Hardware>>,
     Arc<AtomicBool>,
     bool,
     Option<crate::intel_gpu_gt::Gen12Platform>,
@@ -134,7 +136,7 @@ pub(crate) struct MockPlatform(
 impl MockPlatform {
     pub(crate) fn new() -> Self {
         let platform = Self(
-            Arc::new(IrqSafeSpinLock::new(Hardware {
+            Arc::new(SharedRegistryLock::new(Hardware {
                 ggtt_key: NEXT_GGTT_KEY.fetch_add(1, Ordering::Relaxed),
                 regs: [
                     (0x70180, 0x84000000),
@@ -1392,10 +1394,13 @@ pub(crate) fn complete<F: Future>(future: F) -> F::Output {
     }
     panic!("native KMS conversation did not finish");
 }
-pub(crate) fn object(wc: bool) -> Result<Arc<GemObject>, FsError> {
+pub(crate) fn object(wc: bool) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
     object_sized(wc, 8192)
 }
-pub(crate) fn object_sized(wc: bool, size: u64) -> Result<Arc<GemObject>, FsError> {
+pub(crate) fn object_sized(
+    wc: bool,
+    size: u64,
+) -> Result<narf_lib::tcb_arena::TcbArc<GemObject>, FsError> {
     use crate::intel_gpu_gem::{GemState, Placement};
     let gem = GemState::new();
     let handle = gem.create_placed(
@@ -1798,7 +1803,7 @@ fn smoke_kms_gt_reset_quarantines_owned_or_busy_state_without_waiting() -> TestR
         let front_platform = MockPlatform::new();
         let front_device = device(&front_platform);
         let front = object(true).unwrap();
-        let weak = Arc::downgrade(&front);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&front);
         let mut guard = complete(front_device.session()).unwrap();
         complete(guard.present(front, geometry())).unwrap();
         drop(guard);
@@ -1831,9 +1836,9 @@ fn smoke_kms_gt_recovery_waits_for_fresh_console_before_reclaim() -> TestResult 
         platform.0.lock().regs.insert(IER, (1 << 7) | 1);
         let device = device(&platform);
         let first = object(true).unwrap();
-        let first_weak = Arc::downgrade(&first);
+        let first_weak = narf_lib::tcb_arena::TcbArc::downgrade(&first);
         let second = object(true).unwrap();
-        let second_weak = Arc::downgrade(&second);
+        let second_weak = narf_lib::tcb_arena::TcbArc::downgrade(&second);
         let mut session = complete(device.session()).unwrap();
         complete(session.present(first, geometry())).unwrap();
         let mut pending = Box::pin(session.present(second, geometry()));
@@ -1926,11 +1931,12 @@ fn smoke_kms_gt_recovery_does_not_wait_for_retained_gpu_fences() -> TestResult {
         let platform = MockPlatform::new();
         let device = device(&platform);
         let gpu_owner = object(true).unwrap();
-        let weak = Arc::downgrade(&gpu_owner);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&gpu_owner);
         let mut session = complete(device.session()).unwrap();
         complete(session.present(gpu_owner.clone(), geometry())).unwrap();
         drop(session);
-        let fence = Arc::new(crate::intel_gpu_fence::CompletionFence::new());
+        let fence =
+            narf_lib::tcb_arena::TcbArc::new(crate::intel_gpu_fence::CompletionFence::new());
         crate::intel_gpu_gem::reserve_gpu_explicit(&[(gpu_owner.clone(), true)], &fence);
         assert!(!gpu_owner.idle(false));
         quarantine_reset_state(&device.state, &platform.1);
@@ -1958,9 +1964,9 @@ fn smoke_kms_gt_recovery_failure_retains_front_and_pending() -> TestResult {
         let platform = MockPlatform::new();
         let device = device(&platform);
         let front = object(true).unwrap();
-        let weak = Arc::downgrade(&front);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&front);
         let pending_object = object(true).unwrap();
-        let pending_weak = Arc::downgrade(&pending_object);
+        let pending_weak = narf_lib::tcb_arena::TcbArc::downgrade(&pending_object);
         let mut session = complete(device.session()).unwrap();
         complete(session.present(front, geometry())).unwrap();
         let mut pending = Box::pin(session.present(pending_object, geometry()));
@@ -2034,7 +2040,7 @@ fn smoke_kms_public_wc_flip_restore_and_retirement() -> TestResult {
     #[cfg(target_arch = "x86_64")]
     {
         let object = wc.unwrap();
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         let mut guard = complete(device.session()).unwrap();
         let stamp = complete(guard.present(object.clone(), geometry())).unwrap();
         assert_eq!(stamp.sequence, 41);
@@ -2092,9 +2098,9 @@ fn smoke_kms_cancelled_flip_drains_before_next_client_arms() -> TestResult {
         let platform = MockPlatform::new();
         let device = device(&platform);
         let first = object(true).unwrap();
-        let first_weak = Arc::downgrade(&first);
+        let first_weak = narf_lib::tcb_arena::TcbArc::downgrade(&first);
         let second = object(true).unwrap();
-        let second_weak = Arc::downgrade(&second);
+        let second_weak = narf_lib::tcb_arena::TcbArc::downgrade(&second);
         let mut guard = complete(device.session()).unwrap();
         let mut pending = Box::pin(guard.present(first.clone(), geometry()));
         assert!(once(pending.as_mut()).is_pending());
@@ -2146,7 +2152,7 @@ fn smoke_kms_timeout_retains_pending_pages_and_closes_admission() -> TestResult 
         let platform = MockPlatform::new();
         let device = device(&platform);
         let object = object(true).unwrap();
-        let weak = Arc::downgrade(&object);
+        let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
         let mut guard = complete(device.session()).unwrap();
         platform.0.lock().flips = false;
         platform.0.lock().tick_ns = 500_000_000;

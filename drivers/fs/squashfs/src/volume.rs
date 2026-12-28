@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! SquashFS volume I/O, metadata streams, inode decoding and data reads.
 //!
@@ -17,7 +19,7 @@ use alloc::vec::Vec;
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_filesystem::{FileType, FsError};
-use narf_io::{alloc_coherent, register_with_cap, resolve_cap, unregister, DmaBuffer};
+use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::id::DomainId;
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -244,7 +246,7 @@ impl<B: BlockDevice + 'static> SquashfsVolume<B> {
             return Err(FsError::InvalidData);
         }
 
-        let dma = alloc_coherent(logical, domain).map_err(|_| FsError::Io(BlockError::IOError))?;
+        let dma = alloc_staging(logical, domain).map_err(|_| FsError::Io(BlockError::IOError))?;
         let io = Mutex::new(VolumeIo {
             cap: register_with_cap(dma),
             block_size: logical,

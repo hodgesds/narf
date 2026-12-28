@@ -23,7 +23,7 @@ pub(super) fn offset(base: u64, reg: u32) -> u32 {
     };
     at >> 2
 }
-impl<I: Io> Engine<I> {
+impl<I: Io + Send> Engine<I> {
     fn dpg_words(&self) -> Result<alloc::vec::Vec<u32>, Error> {
         let mut words = alloc::vec::Vec::with_capacity(64);
         let mut put = |reg, value| words.extend_from_slice(&[offset(self.layout.vcn, reg), value]);

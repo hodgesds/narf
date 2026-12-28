@@ -8,7 +8,7 @@ use crate::{amdgpu, amdgpu_navi22_boot as boot, amdgpu_vram_boot as vram};
 use core::ops::Range;
 use narf_capabilities::{Cap, Read};
 use narf_graphics_driver::generic::GenericFb;
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::SharedMutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -20,9 +20,9 @@ pub enum Error {
     Memory(vram::Error),
 }
 
-static OWNER: Mutex<Option<boot::ColdBoot>> = Mutex::new(None);
-static RECOVERY: Mutex<crate::amdgpu_navi22_recovery::Recovery> =
-    Mutex::new(crate::amdgpu_navi22_recovery::Recovery::new());
+static OWNER: SharedMutex<Option<boot::ColdBoot>> = SharedMutex::new(None);
+static RECOVERY: SharedMutex<crate::amdgpu_navi22_recovery::Recovery> =
+    SharedMutex::new(crate::amdgpu_navi22_recovery::Recovery::new());
 
 /// Firmware progress only, never an acceleration-ready indication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,7 +315,7 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
 
 /// Serialised access to the retained owner for client submission
 /// (`amdgpu_navi22_cs`). Never held across a fence wait.
-pub(crate) async fn owner() -> narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>> {
+pub(crate) async fn owner() -> narf_lib::mutex::SharedMutexGuard<'static, Option<boot::ColdBoot>> {
     OWNER.lock().await
 }
 
@@ -324,7 +324,7 @@ pub(crate) async fn owner() -> narf_lib::mutex::MutexGuard<'static, Option<boot:
 pub(crate) async fn gc_owner() -> Result<
     (
         crate::amdgpu_navi22_gfxoff::Reference,
-        narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>>,
+        narf_lib::mutex::SharedMutexGuard<'static, Option<boot::ColdBoot>>,
     ),
     narf_filesystem::FsError,
 > {
@@ -703,7 +703,10 @@ struct Suspended {
     baco: Option<Baco>,
     /// The allowed domains runtime suspend's eviction widened, put back
     /// at resume (`crate::amdgpu_gem::restore_domains`).
-    domains: alloc::vec::Vec<(alloc::sync::Arc<crate::amdgpu_gem::GemObject>, u64)>,
+    domains: alloc::vec::Vec<(
+        narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+        u64,
+    )>,
 }
 /// How runtime suspend entered BACO (`sienna_cichlid_baco_enter`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2377,8 +2380,8 @@ fn group_running(
         .collect()
 }
 /// The CRTC each stream of the lit context shows.
-static GROUP_CRTCS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<usize>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static GROUP_CRTCS: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<usize>> =
+    narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// One monitor step for the multi-stream context, ahead of the single-pipe
 /// owner's: while a CRTC other than 0 wants a sink, CRTC 0's single pipe is
@@ -3096,7 +3099,7 @@ struct Frame {
     width: u32,
     height: u32,
     offset: u64,
-    bo: Option<alloc::sync::Arc<crate::amdgpu_gem::ScanoutPin>>,
+    bo: Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>>,
     ticket: Option<u64>,
     /// The rows that changed since the source's previous frame (DIRTYFB);
     /// None: all of them.
@@ -3586,7 +3589,7 @@ enum FlipPlan {
 /// followed the same way: the caller's follow (and its wait for retired
 /// CPU views) still precedes the frame's flip-complete event.
 async fn flip_unlocked(
-    mut owner: narf_lib::mutex::MutexGuard<'static, Option<boot::ColdBoot>>,
+    mut owner: narf_lib::mutex::SharedMutexGuard<'static, Option<boot::ColdBoot>>,
     kind: ArmedKind,
     external: u64,
     plan: FlipPlan,
@@ -3790,7 +3793,7 @@ enum Direct {
 /// same way.
 async fn present_direct(
     frame: &Frame,
-    pin: &alloc::sync::Arc<crate::amdgpu_gem::ScanoutPin>,
+    pin: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>,
     overlay: Option<&frame_copy::OverlayFrame>,
 ) -> Result<Direct, ScanError> {
     phase(Phase::Owner);
@@ -3877,7 +3880,7 @@ enum Blitted {
 /// primary, and its pin is kept the same way as the direct path's.
 async fn present_blit(
     frame: &Frame,
-    pin: &alloc::sync::Arc<crate::amdgpu_gem::ScanoutPin>,
+    pin: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::ScanoutPin>,
     overlay: Option<&frame_copy::OverlayFrame>,
 ) -> Result<Blitted, ScanError> {
     frame_copy::wait_rendered(pin).await?;
@@ -3920,7 +3923,7 @@ async fn present_blit(
     if ops.is_empty() {
         return Ok(Blitted::Unavailable);
     }
-    let held: alloc::sync::Arc<dyn Send + Sync> = pin.clone();
+    let held: alloc::sync::Arc<dyn Send + Sync> = alloc::sync::Arc::new(pin.clone());
     match crate::amdgpu_rdna2_vram::blit(&ops, held).await {
         Ok(()) => {}
         Err(narf_filesystem::FsError::NoDevice | narf_filesystem::FsError::Unsupported) => {
@@ -4354,7 +4357,7 @@ mod tests {
                 &'a self,
                 _: &'a crate::amdgpu_vm::VmState,
                 _: &'a Submission,
-                _: &'a Arc<crate::amdgpu_ctx::Health>,
+                _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
                 _: &'a [Arc<dyn narf_filesystem::DrmFence>],
             ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
                 Box::pin(async { Err(FsError::NoDevice) })

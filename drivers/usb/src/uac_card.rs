@@ -841,6 +841,7 @@ impl PcmDevice for UsbAudioCard {
             rates,
             channels,
             period_frames: (128, 4096),
+            period_bytes: PcmCapabilities::ANY_BYTES,
             periods: (2, 8),
             buffer_bytes: (frame * 128 * 2, frame * 4096 * 8),
             period_byte_alignment: frame,
@@ -1158,6 +1159,7 @@ impl PcmHardware for UacStream {
             channels: params.channels.count(),
             bytes_per_sample: params.format.bytes_per_sample() as u8,
             bit_depth: match params.format {
+                SampleFormat::U8 => 8,
                 SampleFormat::S16LE => 16,
                 SampleFormat::S20LE => 20,
                 SampleFormat::S24LE => 24,

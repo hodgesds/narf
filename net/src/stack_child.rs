@@ -225,7 +225,8 @@ impl narf_capabilities::CapOp<NetIface, Write> for Child<'_> {
             return Ok(Err(AdminError::NoIface));
         }
         Ok(Ok(Some(AdminHandle {
-            cap: Cap::<AdminCap, Invoke>::bootstrap(),
+            cap: Cap::<AdminCap, Invoke>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             iface_name: String::from(child.iface.name()),
             source: Some(AdminSource {
                 attach: StackAttach {

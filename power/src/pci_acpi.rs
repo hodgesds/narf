@@ -27,6 +27,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 use narf_aml::Value;
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -72,7 +73,7 @@ pub struct AcpiPciPlatform {
     companion: Option<Arc<AcpiDevice>>,
     /// The companions `acpi_pci_propagate_wakeup` walks: the upstream
     /// bridges' (nearest first), then the host bridge's.
-    upstream: Vec<Arc<AcpiDevice>>,
+    upstream: TcbVec<Arc<AcpiDevice>>,
 }
 
 impl fmt::Debug for AcpiPciPlatform {
@@ -150,7 +151,7 @@ impl AcpiPciPlatform {
             platform,
             device,
             companion,
-            upstream,
+            upstream: upstream.into_iter().collect(),
         }))
     }
 
@@ -385,8 +386,8 @@ impl fmt::Debug for DeferredAcpiPciPlatform {
     }
 }
 
-static PENDING: IrqSafeSpinLock<Vec<Weak<DeferredAcpiPciPlatform>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static PENDING: IrqSafeSpinLock<TcbVec<Weak<DeferredAcpiPciPlatform>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 impl DeferredAcpiPciPlatform {
     pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self> {
@@ -575,7 +576,7 @@ fn prt_rows(ns: &impl Namespace, owner: &str) -> Vec<PrtRow> {
             };
             let link = match source {
                 Value::Integer(0) => None,
-                Value::String(path) => Some(path.clone()),
+                Value::String(path) => Some(path.to_string()),
                 _ => return None,
             };
             Some(PrtRow {
@@ -617,11 +618,11 @@ const ISA_PENALTY: [u32; 16] = [
 ];
 
 /// `struct acpi_pci_link`'s IRQ state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Link {
-    path: String,
+    path: TcbString,
     /// `irq.possible` (`_PRS`), in firmware order.
-    possible: Vec<u32>,
+    possible: TcbVec<u32>,
     /// `irq.active` (0: none).
     active: u32,
     /// `irq.resource_type`: an Extended IRQ descriptor (else a small IRQ).
@@ -634,12 +635,12 @@ struct Link {
 
 /// `acpi_link_list` and `acpi_isa_irq_penalty[]`.
 struct Links {
-    links: Vec<Link>,
+    links: TcbVec<Link>,
     isa_penalty: [u32; 16],
 }
 
 static LINKS: IrqSafeSpinLock<Links> = IrqSafeSpinLock::new(Links {
-    links: Vec::new(),
+    links: TcbVec::new(),
     isa_penalty: ISA_PENALTY,
 });
 
@@ -686,7 +687,7 @@ fn link_possible(
             Some((irqs, false, level, active_low))
         }
         narf_aml::resource::ResourceItem::ExtendedIrq { flags, gsis } => {
-            Some((gsis.clone(), true, flags & 0x02 == 0, flags & 0x04 != 0))
+            Some((gsis.to_vec(), true, flags & 0x02 == 0, flags & 0x04 != 0))
         }
         _ => None,
     })
@@ -735,7 +736,7 @@ fn link_current(ns: &impl Namespace, path: &str) -> u32 {
 /// reports another. Returns the link's IRQ with its `_PRS` sense.
 fn acpi_pci_link_allocate(ns: &impl Namespace, path: &str) -> Option<PciIrq> {
     let mut links = LINKS.lock();
-    if !links.links.iter().any(|l| l.path == path) {
+    if !links.links.iter().any(|l| l.path.as_str() == path) {
         // acpi_pci_link_add: _PRS, then _CRS.
         let Ok(Some(Value::Buffer(prs))) = ns.object(&alloc::format!("{path}._PRS")) else {
             return None;
@@ -747,8 +748,8 @@ fn acpi_pci_link_allocate(ns: &impl Namespace, path: &str) -> Option<PciIrq> {
         }
         let active = link_current(ns, path);
         links.links.push(Link {
-            path: String::from(path),
-            possible,
+            path: TcbString::copy_from_str(path),
+            possible: possible.into_iter().collect(),
             active,
             extended,
             level,
@@ -756,7 +757,7 @@ fn acpi_pci_link_allocate(ns: &impl Namespace, path: &str) -> Option<PciIrq> {
             initialized: false,
         });
     }
-    let i = links.links.iter().position(|l| l.path == path)?;
+    let i = links.links.iter().position(|l| l.path.as_str() == path)?;
     let link = links.links[i].clone();
     let sense = |irq: u32| PciIrq {
         gsi: irq,
@@ -786,13 +787,17 @@ fn acpi_pci_link_allocate(ns: &impl Namespace, path: &str) -> Option<PciIrq> {
     // acpi_pci_link_set: _SRS, _STA, _CRS read back.
     let buffer = link_srs_buffer(&link, irq);
     drop(links);
-    if ns.execute(&alloc::format!("{path}._SRS"), &[Value::Buffer(buffer)]) != Ok(true) {
+    if ns.execute(
+        &alloc::format!("{path}._SRS"),
+        &[Value::Buffer(narf_aml::shared_bytes(&buffer))],
+    ) != Ok(true)
+    {
         return None;
     }
     // "BIOS reported IRQ %d, using IRQ %d": the IRQ set wins.
     let _ = link_current(ns, path);
     let mut links = LINKS.lock();
-    let l = links.links.iter_mut().find(|l| l.path == path)?;
+    let l = links.links.iter_mut().find(|l| l.path.as_str() == path)?;
     l.active = irq;
     l.initialized = true;
     if (irq as usize) < 16 {

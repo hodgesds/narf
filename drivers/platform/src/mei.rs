@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Intel MEI / HECI — the host interface to the Converged Security
 //! and Manageability Engine (CSME).
@@ -1378,8 +1379,9 @@ unsafe impl Sync for MeiDmaBuffer {}
 
 impl MeiDmaBuffer {
     /// `mei_cl_dma_alloc` (`dmam_alloc_coherent`), zeroed.
-    fn alloc(buffer_id: u8, len: usize) -> Result<Self, i32> {
-        let buf = narf_io::alloc_coherent(len, narf_lib::id::DomainId::DRIVER_0)
+    fn alloc(dma: &narf_io::DmaDevice, buffer_id: u8, len: usize) -> Result<Self, i32> {
+        let buf = dma
+            .alloc_coherent(len, narf_lib::id::DomainId::HOST)
             .map_err(|_| errno::ENOMEM)?;
         if buf.len() < len {
             return Err(errno::ENOMEM);
@@ -1503,6 +1505,7 @@ impl Drop for EventDisarm<'_> {
 /// complete.
 pub struct MeiDevice<R: HeciRegs = BarRegs> {
     regs: R,
+    dma: narf_io::DmaDevice,
     /// The link lock: serialises the circular buffers (a message is a
     /// multi-slot write followed by a doorbell and cannot interleave)
     /// and protects client state. Never held across a wait.
@@ -1566,13 +1569,17 @@ impl MeiDevice<BarRegs> {
         let regs = unsafe { BarRegs::new(mmio)? };
         let fw_status_1 = read_cfg32(cap, device, PCI_CFG_HFS_1);
         let fw_status_2 = read_cfg32(cap, device, PCI_CFG_HFS_2);
-        Self::bring_up_with(
+        let dma = narf_bus::dma::configure_masked(device, u64::MAX)
+            .map_err(|_| MeiError::BarMapFailed)?;
+        let mut dev = Self::bring_up_with(
             regs,
             device.id.device,
             fw_status_1,
             fw_status_2,
             MeiTimeouts::LINUX,
-        )
+        )?;
+        dev.dma = dma;
+        Ok(dev)
     }
 }
 
@@ -1581,13 +1588,15 @@ impl<R: HeciRegs + Clone> MeiDevice<R> {
     /// same registers and return the resulting device. The old device
     /// is left as it is; callers swap the new one in.
     pub fn restart(&self) -> Result<Self, MeiError> {
-        Self::bring_up_with(
+        let mut dev = Self::bring_up_with(
             self.regs.clone(),
             self.device_id,
             self.fw_status_1,
             self.fw_status_2,
             self.timeouts,
-        )
+        )?;
+        dev.dma = self.dma.clone();
+        Ok(dev)
     }
 }
 
@@ -1613,6 +1622,7 @@ impl<R: HeciRegs> MeiDevice<R> {
 
         let mut dev = Self {
             regs,
+            dma: narf_io::DmaDevice::coherent(),
             io: IrqSafeSpinLock::new(Link::new()),
             device_id,
             hbuf_depth,
@@ -2749,7 +2759,7 @@ impl<R: HeciRegs> MeiDevice<R> {
             }
         }
         // mei_cl_dma_alloc: allocated outside the link lock.
-        let buffer = Arc::new(MeiDmaBuffer::alloc(buffer_id, size)?);
+        let buffer = Arc::new(MeiDmaBuffer::alloc(&self.dma, buffer_id, size)?);
         {
             let mut link = self.io.lock();
             let Some(i) = link.host_index(handle) else {
@@ -3240,7 +3250,14 @@ fn route_msi(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> bool {
         let Ok(new) = vector::alloc() else {
             return false;
         };
-        dispatch::install_handler_named(new, "mei-me", 0, irq_handler);
+        // Declared HOST (#4011 S4): MEI shared buffers label HOST.
+        dispatch::install_handler_named_domain(
+            new,
+            "mei-me",
+            0,
+            irq_handler,
+            narf_lib::id::DomainId::HOST.raw(),
+        );
         IRQ_VECTOR.store(new, Ordering::Release);
         v = new;
     }

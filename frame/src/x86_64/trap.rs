@@ -117,6 +117,7 @@ mod stall_wd {
     use core::fmt::Write as _;
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
     use narf_console::TrapWriter;
+    use narf_lib::tcb_arena::TcbVec;
     use narf_observability::watchdog::{
         per_sec, permille, CpuSample, IrqShare, IrqStormWatch, Lockup, LockupSettings, LockupWatch,
         RunnableSample, RunnableWatch, IRQ_TOP_N, LOCKUP_CONFIG, RUNNABLE_THRESH_SECS,
@@ -195,7 +196,7 @@ mod stall_wd {
     /// most of it the per-vector baselines, so a static sized for
     /// `MAX_CPUS` would cost megabytes on a machine with a handful.
     struct State {
-        cpus: Box<[CpuWd]>,
+        cpus: TcbVec<CpuWd>,
         lockup: LockupWatch,
         runnable: RunnableWatch,
         storm: IrqStormWatch,
@@ -221,7 +222,7 @@ mod stall_wd {
             return;
         }
         let n = narf_lib::smp::cpu_id_bound();
-        let cpus: Box<[CpuWd]> = (0..n).map(|_| CpuWd::new()).collect();
+        let cpus: TcbVec<CpuWd> = (0..n).map(|_| CpuWd::new()).collect();
         let st = Box::new(State {
             cpus,
             lockup: LockupWatch::new(n),
@@ -1720,6 +1721,16 @@ fn note_fault_event(frame: &TrapFrame, addr: u64, note: impl FnOnce()) {
     });
 }
 
+/// Run `serve`, which resolves the page fault of `frame` at `addr` and may sleep,
+/// so that the software events that count the fault have both.
+fn serve_fault<R>(frame: &TrapFrame, addr: u64, serve: impl FnOnce() -> R) -> R {
+    if !narf_lib::perf::enabled() {
+        return serve();
+    }
+    let state = interrupted_state(frame);
+    narf_userspace::perf_event::with_fault(&state, addr, serve)
+}
+
 /// Count a page fault of the running task that was healed without I/O.
 fn account_minor_fault() {
     narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
@@ -1914,6 +1925,12 @@ pub extern "C" fn rust_trap_handler(frame: &mut TrapFrame) {
         // SAFETY: dispatch dropped IRQ guards and returned to the task stack;
         // common_trap keeps IRQs masked until its atomic return to user mode.
         unsafe { narf_scheduler::stackful::finish_user_return() };
+        // SAFETY: as above, before and after what perf has to do for the task,
+        // which takes interrupts.
+        while unsafe { narf_userspace::perf_event::finish_user_return() } {
+            // SAFETY: as above.
+            unsafe { narf_scheduler::stackful::finish_user_return() };
+        }
     }
 }
 
@@ -2465,7 +2482,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // finds nothing armed on the new CPU and panics, and this
                 // CPU's next task could consume a recovery into our stack.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
-                let r = crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user);
+                let r = serve_fault(frame, cr2, || {
+                    crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user)
+                });
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);
                 }
@@ -2484,7 +2503,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // whole address space outlived it (a kill storm's ~14 page
                 // tables and the pages of every such child). Should the hook
                 // return, take a fresh reference for the stack-grow attempt.
-                let refused = from_user && crate::bare::reclaim_wait::refused_at_limit(r);
+                let refused = from_user && crate::bare::reclaim_wait::refused_for_now(r);
                 let as_arc = if refused
                     || (from_user && narf_userspace::handlers::current_task_fatal_signal_pending())
                 {
@@ -2565,9 +2584,18 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // policy, so a guarded copy's recovery is lifted off this CPU,
                 // as for `demand_page` above.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
-                let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v);
+                let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v, from_user);
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);
+                }
+                if from_user && crate::bare::reclaim_wait::refused_for_now(split) {
+                    // As for a demand fault: signals first, then the store again.
+                    drop(as_arc);
+                    let mut ctx = X86TrapContext::from_int80(frame);
+                    if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
+                        hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
+                    }
+                    return;
                 }
                 // The file refused the store (`page_mkwrite`).
                 file_fault_bus |= split == Err(narf_memory::AddressSpaceError::Bus);
@@ -2579,8 +2607,14 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     let remapped = unsafe { as_arc.remap_page(v) };
                     // Reclaim can take the page between this fault and the
                     // remap. Its leaf is then a swap entry: the retried
-                    // access faults again and pages it back in.
-                    if remapped == Err(narf_memory::AddressSpaceError::InSwap) {
+                    // access faults again and pages it back in. A page of a
+                    // shared file can leave the mapping, or the mapping can go,
+                    // which the retried access finds out.
+                    if matches!(
+                        remapped,
+                        Err(narf_memory::AddressSpaceError::InSwap
+                            | narf_memory::AddressSpaceError::Unmapped)
+                    ) {
                         return;
                     }
                     if remapped.is_ok() {

@@ -27,8 +27,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::ip_fragment::{
-    self, __reset_for_test, __set_high_thresh_for_test, __usage_in, expire_at, stats_in,
-    ReasmStats, IPFRAG_HIGH_THRESH, IPFRAG_LOW_THRESH, IPFRAG_TIME_NS,
+    self, __reset_for_test, __set_high_thresh_for_test, expire_at, stats_in, usage_in, ReasmStats,
+    IPFRAG_HIGH_THRESH, IPFRAG_LOW_THRESH, IPFRAG_TIME_NS,
 };
 use crate::pkt::{
     ip_checksum, write_eth_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IPV4_HDR_LEN, IP_PROTO_ICMP,
@@ -183,7 +183,7 @@ fn smoke_ipfrag_udp_two_fragments_in_order() -> TestResult {
     if st.reqds != 2 || st.oks != 1 || st.fails != 0 {
         return TestResult::Fail("ReasmReqds/ReasmOKs/ReasmFails not 2/1/0");
     }
-    if __usage_in(0) != (0, 0) {
+    if usage_in(0) != (0, 0) {
         return TestResult::Fail("completed queue still holds memory");
     }
     expect_one(&got, &payload)
@@ -385,7 +385,7 @@ fn smoke_ipfrag_overlap_discards_datagram() -> TestResult {
         return TestResult::Fail("overlap must count exactly one ReasmFails");
     }
     // The discarded queue is gone; the trailing fragment opened a new one.
-    if __usage_in(0).0 != 1 {
+    if usage_in(0).0 != 1 {
         return TestResult::Fail("overlap did not discard the original queue");
     }
     // A clean retransmission of the whole datagram still gets through.
@@ -529,7 +529,7 @@ fn smoke_ipfrag_inconsistent_end_discards_queue() -> TestResult {
             Ok(g) if g.is_empty() => {}
             _ => return TestResult::Fail(why),
         }
-        if stats_in(0).fails != 1 || __usage_in(0).0 != 0 {
+        if stats_in(0).fails != 1 || usage_in(0).0 != 0 {
             return TestResult::Fail(why);
         }
     }
@@ -573,7 +573,7 @@ fn smoke_ipfrag_oversize_rejected() -> TestResult {
     if st.fails != 1 || st.oks != 0 || st.reqds != 45 {
         return TestResult::Fail("oversize must count 45 ReasmReqds, 1 ReasmFails, 0 ReasmOKs");
     }
-    if __usage_in(0) != (0, 0) {
+    if usage_in(0) != (0, 0) {
         return TestResult::Fail("oversize queue not freed");
     }
     TestResult::Pass
@@ -629,7 +629,7 @@ fn smoke_ipfrag_timeout_sends_time_exceeded_with_first_fragment() -> TestResult 
     if st.timeout != 1 || st.fails != 1 {
         return TestResult::Fail("expiry must count ReasmTimeout and ReasmFails");
     }
-    if __usage_in(0) != (0, 0) {
+    if usage_in(0) != (0, 0) {
         return TestResult::Fail("expired queue not freed");
     }
     TestResult::Pass
@@ -676,14 +676,14 @@ fn smoke_ipfrag_high_thresh_drops_new_fragments() -> TestResult {
     let dg = udp(5000, 39115, &payload);
     let mut id = 0x2000u16;
     // First halves of distinct datagrams until the threshold is crossed.
-    while __usage_in(0).1 <= 16 * 1024 {
+    while usage_in(0).1 <= 16 * 1024 {
         rx(&piece(IP_PROTO_UDP, id, &dg, 0, 504));
         id += 1;
         if id > 0x2100 {
             return TestResult::Fail("fragment memory never crossed the threshold");
         }
     }
-    let queued = __usage_in(0);
+    let queued = usage_in(0);
     let before: ReasmStats = stats_in(0);
     // Completing the first datagram is refused: memory is over the limit.
     match udp_roundtrip(39115, &[piece(IP_PROTO_UDP, 0x2000, &dg, 504, 504)]) {
@@ -697,13 +697,13 @@ fn smoke_ipfrag_high_thresh_drops_new_fragments() -> TestResult {
     if after.fails != before.fails + 2 || after.reqds != before.reqds + 2 {
         return TestResult::Fail("refused fragments must count ReasmReqds and ReasmFails");
     }
-    if __usage_in(0) != queued {
+    if usage_in(0) != queued {
         return TestResult::Fail("refused fragments changed the queue set");
     }
     // Expiry drains the memory and reassembly works again.
     let now = narf_scheduler::narf_time::monotonic_ns();
     let _ = expire_at(now + IPFRAG_TIME_NS);
-    if __usage_in(0) != (0, 0) {
+    if usage_in(0) != (0, 0) {
         return TestResult::Fail("expiry did not release fragment memory");
     }
     let frags = [
@@ -733,7 +733,7 @@ fn smoke_ipfrag_non_fragment_unaffected() -> TestResult {
     if got.len() != 2 || got.iter().any(|g| g.as_slice() != payload.as_slice()) {
         return TestResult::Fail("whole datagrams not delivered intact");
     }
-    if stats_in(0) != ReasmStats::default() || __usage_in(0) != (0, 0) {
+    if stats_in(0) != ReasmStats::default() || usage_in(0) != (0, 0) {
         return TestResult::Fail("a whole datagram went through reassembly");
     }
     TestResult::Pass
@@ -762,7 +762,7 @@ fn smoke_ipfrag_not_for_us_not_reassembled() -> TestResult {
     let cs = ip_checksum(&p[..IPV4_HDR_LEN]);
     p[10..12].copy_from_slice(&cs.to_be_bytes());
     rx(&p);
-    if stats_in(0).reqds != 0 || __usage_in(0) != (0, 0) {
+    if stats_in(0).reqds != 0 || usage_in(0) != (0, 0) {
         return TestResult::Fail("a fragment for another host entered reassembly");
     }
     TestResult::Pass

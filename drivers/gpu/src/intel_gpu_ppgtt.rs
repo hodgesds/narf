@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Modified 2026-12-26: separate Intel CPU backing from requester DMA addresses.
 
 //! PPGTT walker — per-process / per-context page tables for
 //! Gen12 (issue #1012).
@@ -51,6 +52,7 @@
 //! peer engine, a bug — and the honest answer is to say so.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::intel_gpu_gtt::{
@@ -195,56 +197,107 @@ pub trait PtMemory {
     fn live_tables(&self) -> u32;
 }
 
-/// Production [`PtMemory`]: table pages are host frames. The
-/// CPU reaches them through the kernel direct map; the GPU
-/// walker reaches them by the physical addresses programmed
-/// into the context PDPs. Ownership is exact — every allocated
-/// frame is in the map until freed.
+/// Production table pages keep CPU backing separate from their GPU address.
+/// Private graphs begin in staging memory; admission binds them exactly once
+/// to a requester before rewriting/publishing the PDP/PDE/PTE graph. Later
+/// fault-path tables allocate directly from that retained requester.
+#[derive(Debug)]
 pub struct FramePtMemory {
-    frames: BTreeMap<u64, narf_memory::frame::PhysFrame>,
-}
-
-impl core::fmt::Debug for FramePtMemory {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("FramePtMemory")
-            .field("live_tables", &self.frames.len())
-            .finish()
-    }
+    frames: BTreeMap<u64, Arc<narf_io::DmaBuffer>>,
+    mapped: Vec<Arc<narf_io::sg::PageList>>,
+    dma: Option<narf_io::DmaDevice>,
 }
 
 impl FramePtMemory {
-    /// An empty table-page allocator.
     pub fn new() -> Self {
         Self {
             frames: BTreeMap::new(),
+            mapped: Vec::new(),
+            dma: None,
         }
     }
 
     pub(crate) fn publish_for_device(&self) -> bool {
-        crate::intel_gpu_gtt::publish_system_pages(self.frames.values())
+        // SAFETY: all table buffers and their CPU aliases remain retained;
+        // private construction/fault publication excludes concurrent CPU edits.
+        unsafe {
+            crate::intel_gpu_gtt::publish_system_cpu(
+                self.frames.values().map(|buffer| buffer.cpu_ptr::<u8>()),
+            )
+        }
     }
 
-    /// Host-owned table pages, independent of every device-visible PTE.
-    /// Crash capture must never follow a possibly corrupt table entry.
+    /// CPU-owned frames for crash capture, independent of table entry bits.
     pub(crate) fn diagnostic_tables(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
-        self.frames.keys().copied()
+        self.frames.values().map(|buffer| buffer.phys_addr().raw())
     }
 
-    /// Raw pointer to entry `index` of the table at `phys`.
-    ///
-    /// # Safety
-    /// `phys` must name a frame this allocator owns and `index`
-    /// must be inside the table (< 512); entries are 8 bytes, so
-    /// the pointer lands inside that frame's direct-map page.
-    unsafe fn entry_ptr(&self, phys: u64, index: usize) -> *mut u64 {
-        debug_assert!(index < ENTRIES_PER_TABLE);
-        let frame = self
+    pub(crate) fn read_cpu_entry(&self, physical: u64, index: usize) -> u64 {
+        let buffer = self
             .frames
-            .get(&phys)
-            .expect("table page owned by allocator");
-        let base = frame.start_address().kernel_mut_ptr::<u8>();
-        // SAFETY: caller contract above.
-        unsafe { base.add(index * 8) as *mut u64 }
+            .values()
+            .find(|buffer| buffer.phys_addr().raw() == physical)
+            .expect("diagnostic page is owned");
+        assert!(index < ENTRIES_PER_TABLE);
+        // SAFETY: retained CPU view, one aligned dword-pair inside this page.
+        unsafe { core::ptr::read_volatile(buffer.cpu_ptr_at::<u64>((index * 8) as u64)) }
+    }
+
+    pub(crate) fn cpu_table_address(&self, address: u64) -> u64 {
+        self.frames
+            .get(&address)
+            .expect("owned table")
+            .phys_addr()
+            .raw()
+    }
+
+    pub(crate) fn requester(&self) -> Option<&narf_io::DmaDevice> {
+        self.dma.as_ref()
+    }
+
+    pub(crate) fn addresses_fit(&self, bits: u32) -> bool {
+        self.frames.keys().all(|address| address >> bits == 0)
+    }
+
+    /// Bind a private graph only once. A mapped graph must never be retargeted
+    /// while a GPU could retain its root or translations.
+    pub(crate) fn bind_requester(
+        &mut self,
+        tables: &mut Ppgtt,
+        dma: &narf_io::DmaDevice,
+        leaves: &BTreeMap<u64, u64>,
+    ) -> Result<(), PpgttError> {
+        if self.dma.is_some() {
+            return Err(PpgttError::AlreadyMapped);
+        }
+        let mut relocations = BTreeMap::new();
+        let mut buffers = BTreeMap::new();
+        let mut mapped = Vec::new();
+        for (&old, buffer) in &self.frames {
+            let view = dma
+                .map_buffer(buffer.clone())
+                .map_err(|_| PpgttError::OutOfMemory)?;
+            let address = view.dma_addr(0).ok_or(PpgttError::OutOfMemory)?;
+            encode_table_entry_with_pat(address, tables.table_pat)?;
+            relocations.insert(old, address);
+            buffers.insert(address, buffer.clone());
+            mapped.push(view);
+        }
+        // Full validation precedes the first rewrite; failure leaves the
+        // original graph intact and safe to tear down using its old keys.
+        tables.relocate(self, &relocations, leaves)?;
+        self.frames = buffers;
+        self.mapped = mapped;
+        self.dma = Some(dma.clone());
+        Ok(())
+    }
+
+    unsafe fn entry_ptr(&self, address: u64, index: usize) -> *mut u64 {
+        assert!(index < ENTRIES_PER_TABLE);
+        self.frames
+            .get(&address)
+            .expect("table page owned by allocator")
+            .cpu_mut_ptr_at::<u64>((index * 8) as u64)
     }
 }
 
@@ -256,33 +309,32 @@ impl Default for FramePtMemory {
 
 impl PtMemory for FramePtMemory {
     fn alloc_table(&mut self) -> Result<u64, PpgttError> {
-        let frame = narf_memory::frame::alloc_frame().map_err(|_| PpgttError::OutOfMemory)?;
-        let phys = frame.start_address().raw();
-        self.frames.insert(phys, frame);
-        for i in 0..ENTRIES_PER_TABLE {
-            self.write_entry(phys, i, 0);
-        }
-        Ok(phys)
+        let buffer = Arc::new(
+            match &self.dma {
+                Some(dma) => dma.alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_2),
+                None => narf_io::alloc_staging(4096, narf_lib::id::DomainId::DRIVER_2),
+            }
+            .map_err(|_| PpgttError::OutOfMemory)?,
+        );
+        let address = if self.dma.is_some() {
+            buffer.dma_addr().raw()
+        } else {
+            buffer.phys_addr().raw()
+        };
+        self.frames.insert(address, buffer);
+        Ok(address)
     }
-
-    fn free_table(&mut self, phys: u64) {
-        if let Some(frame) = self.frames.remove(&phys) {
-            narf_memory::frame::free_frame(frame);
-        }
+    fn free_table(&mut self, address: u64) {
+        self.frames.remove(&address);
     }
-
-    fn read_entry(&self, table_phys: u64, index: usize) -> u64 {
-        // SAFETY: walker only reads tables this allocator handed
-        // out, at in-table indices. Volatile because the GPU
-        // walker shares this memory with the CPU.
-        unsafe { core::ptr::read_volatile(self.entry_ptr(table_phys, index) as *const u64) }
+    fn read_entry(&self, address: u64, index: usize) -> u64 {
+        // SAFETY: only owned table keys and in-page slots reach this seam.
+        unsafe { core::ptr::read_volatile(self.entry_ptr(address, index)) }
     }
-
-    fn write_entry(&mut self, table_phys: u64, index: usize, val: u64) {
-        // SAFETY: same contract as `read_entry`.
-        unsafe { core::ptr::write_volatile(self.entry_ptr(table_phys, index), val) }
+    fn write_entry(&mut self, address: u64, index: usize, value: u64) {
+        // SAFETY: same owned-page contract as read_entry.
+        unsafe { core::ptr::write_volatile(self.entry_ptr(address, index), value) }
     }
-
     fn live_tables(&self) -> u32 {
         self.frames.len() as u32
     }
@@ -305,6 +357,59 @@ pub struct Ppgtt {
 }
 
 impl Ppgtt {
+    /// Replace CPU-backing addresses by requester addresses in a private
+    /// graph, preserving device-local and NULL leaves and every PAT/permission
+    /// bit. Linux gen8_ppgtt.c encodes dma_addr_t in both PDEs and PTEs.
+    fn relocate<M: PtMemory>(
+        &mut self,
+        memory: &mut M,
+        tables: &BTreeMap<u64, u64>,
+        leaves: &BTreeMap<u64, u64>,
+    ) -> Result<(), PpgttError> {
+        let root = *tables.get(&self.root).ok_or(PpgttError::NotMapped)?;
+        let mut scratch = self.scratch;
+        for address in &mut scratch {
+            if *address != 0 {
+                *address = *tables.get(address).ok_or(PpgttError::NotMapped)?;
+            }
+        }
+        let mut visited = BTreeSet::new();
+        let mut pending = alloc::vec![(self.root, 0u8)];
+        let mut writes = Vec::new();
+        while let Some((table, level)) = pending.pop() {
+            if !visited.insert(table) {
+                continue;
+            }
+            for index in 0..ENTRIES_PER_TABLE {
+                let entry = memory.read_entry(table, index);
+                if !pte_present(entry) {
+                    continue;
+                }
+                let old = pte_phys(entry);
+                let address = if level == self.leaf_level {
+                    if entry & (PTE_NULL | PTE_DM) != 0 {
+                        continue;
+                    }
+                    *leaves.get(&old).ok_or(PpgttError::NotMapped)?
+                } else {
+                    let next = *tables.get(&old).ok_or(PpgttError::NotMapped)?;
+                    pending.push((old, level + 1));
+                    next
+                };
+                if address & !PTE_PHYS_MASK != 0 {
+                    return Err(PpgttError::PhysOutOfRange);
+                }
+                writes.push((table, index, (entry & !PTE_PHYS_MASK) | address));
+            }
+        }
+        for (table, index, entry) in writes {
+            memory.write_entry(table, index, entry);
+        }
+        self.root = root;
+        self.scratch = scratch;
+        Ok(())
+    }
+
     /// Create an empty PPGTT: allocate and zero the PML4 root.
     pub fn new<M: PtMemory>(mem: &mut M) -> Result<Self, PpgttError> {
         Self::with_format(mem, PteFormat::Gen12)
@@ -1168,6 +1273,114 @@ pub mod tests {
             self.live
         }
     }
+
+    fn smoke_ppgtt_requester_relocation_nonidentity() -> TestResult {
+        for format in [
+            PteFormat::Gen8,
+            PteFormat::Gen12,
+            PteFormat::XeLpg,
+            PteFormat::Xe2,
+        ] {
+            let mut memory = FakePtMemory::new();
+            let level = if format == PteFormat::Xe2 { 4 } else { 3 };
+            let mut vm = Ppgtt::with_scratch_root_level(&mut memory, format, 2, 1, level).unwrap();
+            // Physical RAM above a 39-bit requester mask remains valid backing
+            // when its independently allocated IOVAs fit that mask.
+            let physical = 1u64 << 40;
+            let va = 0x1234_0000_0000;
+            vm.map_pages_with_pat(
+                &mut memory,
+                va,
+                [physical, physical + 4096].into_iter(),
+                1,
+                true,
+            )
+            .unwrap();
+            vm.map_device_with_pat(&mut memory, va + 8192, 0x45600000, 1, false)
+                .unwrap();
+            let old_root = vm.root_phys();
+            let tables: BTreeMap<_, _> = memory
+                .pages
+                .keys()
+                .enumerate()
+                .map(|(index, &old)| (old, 0x60000000 + index as u64 * 0x3000))
+                .collect();
+            let leaves = BTreeMap::from([(physical, 0x21000000), (physical + 4096, 0x32000000)]);
+            vm.relocate(&mut memory, &tables, &leaves).unwrap();
+            assert_eq!(vm.root_descriptor(), tables[&old_root] | 3 | (2 << 3));
+            assert_ne!(vm.root_phys(), old_root);
+            // CPU byte arrays stay the same allocations; only the device key
+            // changes. A CPU pointer derived from the IOVA cannot pass this.
+            let old = core::mem::take(&mut memory.pages);
+            for (physical, bytes) in old {
+                memory.pages.insert(tables[&physical], bytes);
+            }
+            assert_eq!(
+                vm.translate(&memory, va + 127),
+                Ok(WalkOutcome::Mapped(0x2100007f))
+            );
+            assert_eq!(
+                vm.translate(&memory, va + 4096 + 9),
+                Ok(WalkOutcome::Mapped(0x32000009))
+            );
+            assert_eq!(
+                vm.translate(&memory, va + 8192),
+                Ok(WalkOutcome::Mapped(0x45600000))
+            );
+            assert_eq!(vm.translate(&memory, va + 12288), Ok(WalkOutcome::Null));
+            vm.teardown(&mut memory);
+            assert_eq!(memory.live_tables(), 0);
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel/dma",
+        smoke_ppgtt_requester_relocation_nonidentity
+    );
+
+    fn smoke_ppgtt_requester_relocation_failure_is_atomic() -> TestResult {
+        let mut memory = FakePtMemory::new();
+        let mut vm = Ppgtt::new(&mut memory).unwrap();
+        vm.map_pages_with_pat(
+            &mut memory,
+            0x100000,
+            [0x50000000, 0x50001000].into_iter(),
+            1,
+            true,
+        )
+        .unwrap();
+        let root = vm.root_phys();
+        let before: BTreeMap<_, _> = memory
+            .pages
+            .iter()
+            .map(|(&page, bytes)| (page, bytes.borrow().clone()))
+            .collect();
+        let tables = memory
+            .pages
+            .keys()
+            .map(|&page| (page, page + 0x20000000))
+            .collect();
+        let leaves = BTreeMap::from([(0x50000000, 0x30000000)]); // second page missing
+        assert_eq!(
+            vm.relocate(&mut memory, &tables, &leaves),
+            Err(PpgttError::NotMapped)
+        );
+        assert_eq!(vm.root_phys(), root);
+        for (&page, bytes) in &memory.pages {
+            assert_eq!(*bytes.borrow(), before[&page]);
+        }
+        assert_eq!(
+            vm.translate(&memory, 0x101055),
+            Ok(WalkOutcome::Mapped(0x50001055))
+        );
+        vm.teardown(&mut memory);
+        assert_eq!(memory.live_tables(), 0);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel/dma",
+        smoke_ppgtt_requester_relocation_failure_is_atomic
+    );
 
     /// Independent reference walk, written from the PRM
     /// definition alone (shifts 39/30/21/12, 9-bit indices,

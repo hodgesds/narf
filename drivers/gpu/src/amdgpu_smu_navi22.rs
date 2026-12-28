@@ -18,7 +18,7 @@ use crate::{amdgpu::AmdGpu, amdgpu_discovery as discovery, amdgpu_smc_firmware a
 use alloc::vec::Vec;
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
-use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
 
 // linux-ctx: hdr=mp seg=0
 // linux: mmMP1_SMN_C2PMSG_66
@@ -2250,13 +2250,13 @@ pub struct Smu {
 /// never submission or presentation. The SMU is installed here when a
 /// boot completes (`ColdBoot::run`) and taken out again at recovery or
 /// teardown, so an empty slot means "no live SMU", never a stale one.
-static SMU: Mutex<Option<Smu>> = Mutex::new(None);
+static SMU: SharedMutex<Option<Smu>> = SharedMutex::new(None);
 
 /// Acquire the SMU11 mailbox for one transaction. Never held across a
 /// platform-owner acquisition: sensor reads take only this lock, and
 /// boot/power/media paths take it under the platform owner, in that
 /// order, so the two orders can never invert.
-pub(crate) async fn lock() -> MutexGuard<'static, Option<Smu>> {
+pub(crate) async fn lock() -> SharedMutexGuard<'static, Option<Smu>> {
     SMU.lock().await
 }
 

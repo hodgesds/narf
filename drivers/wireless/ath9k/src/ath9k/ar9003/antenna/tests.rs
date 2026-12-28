@@ -79,7 +79,8 @@ pub(in crate::ath9k) fn fixture(id: DeviceId, raw: u8) -> Result<QualifiedFixtur
     bytes[16..48].copy_from_slice(&request.identity);
     bytes[48..54].copy_from_slice(&request.mac);
     bytes[54..60].copy_from_slice(&[1, 20, 1, 1, 128, 30]);
-    let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+    let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let grant = Source::Verified {
         bytes,
         signer: Some([0x48; 32]),
@@ -224,7 +225,8 @@ impl<T, F: FnOnce() -> Result<T, Error>> CapOp<narf_bus::BusDeviceCap, Write> fo
 impl PortModel {
     fn new() -> Self {
         Self {
-            pci: Cap::bootstrap(),
+            pci: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             registers: RefCell::new(BTreeMap::from([(CONTROL, initial()), (DEFAULT, 1)])),
             writes: RefCell::new(Vec::new()),
             reads: Cell::new(0),

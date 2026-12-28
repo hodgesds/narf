@@ -53,7 +53,8 @@ fn fixture(event: Option<ModuleWirelessEventFn>) -> Option<Fixture> {
     let (owner, token, id, mac) = fresh_identity();
     let (netdev, ifindex) =
         narf_bus::driver_match::__install_module_netif_for_test(owner, token, mac)?;
-    let cap: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if insert_session(new_session(id, owner, token, cap, event)).is_err() {
         narf_bus::driver_match::__remove_module_device_for_test(token);
         return None;
@@ -598,7 +599,8 @@ fn smoke_module_host_register_wiphy_binds_to_the_module_netdev() -> TestResult {
         return TestResult::Fail("test fixture install failed");
     };
     // A second session for the same probe device is refused.
-    let cap2: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let cap2: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if insert_session(new_session(f.id + 1, f.owner, f.token, cap2, None)) != Err(-16) {
         return TestResult::Fail("duplicate wireless session for one probe device was accepted");
     }
@@ -684,7 +686,8 @@ kernel_test_in!(
 fn smoke_module_host_revoked_cap_ends_session() -> TestResult {
     narf_scheduler::__reset_queues_for_test();
     let (owner, token, id, mac) = fresh_identity();
-    let cap: Cap<BusDeviceCap, Write> = Cap::bootstrap();
+    let cap: Cap<BusDeviceCap, Write> =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     if insert_session(new_session(id, owner, token, cap, None)).is_err() {
         return TestResult::Fail("test session insert failed");
     }

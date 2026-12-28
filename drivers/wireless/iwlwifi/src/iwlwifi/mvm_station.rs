@@ -309,7 +309,7 @@ impl Owner {
     }
     pub(in crate::iwlwifi) fn station_receive(
         &mut self,
-        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<Option<super::LegacyReceive>, &'static str> {
         self.receive_data_using(policy)
     }
@@ -317,7 +317,7 @@ impl Owner {
         &mut self,
         bytes: &[u8],
         assist: u32,
-        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         self.transmit_data_assisted(bytes, assist, policy).await
     }
@@ -326,8 +326,8 @@ impl Owner {
     }
     pub(in crate::iwlwifi) async fn station_security(
         &mut self,
-        nonce: impl FnMut() -> Result<[u8; 32], &'static str>,
-        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        nonce: impl FnMut() -> Result<[u8; 32], &'static str> + Send,
+        policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         let mut policy = policy;
         if self.hardware.p2p_client_native().is_some() {
@@ -400,8 +400,8 @@ impl Owner {
         credential: Credential,
         source: super::power::TxPowerSource,
         stop: Arc<AtomicBool>,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
-        mut nonce: impl FnMut() -> Result<[u8; 32], &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
+        mut nonce: impl FnMut() -> Result<[u8; 32], &'static str> + Send,
     ) -> Result<(), &'static str> {
         let mode = credential.mode();
         self.station_prepare(
@@ -472,7 +472,7 @@ impl Owner {
         security: Option<(SecurityMode, &[u8])>,
         source: super::power::TxPowerSource,
         stop: Arc<AtomicBool>,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if self.phase != Phase::Configured {
             return Err("MVM station requires configured scan owner");
@@ -543,7 +543,7 @@ impl Owner {
     /// deauthentication) when current emission authority still exists.
     pub(in crate::iwlwifi) async fn station_close(
         &mut self,
-        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        mut policy: impl FnMut() -> Result<RegulatoryDomain, &'static str> + Send,
     ) -> Result<(), &'static str> {
         if self.phase == Phase::DataPrepared {
             // A userspace DEAUTHENTICATE/DISASSOCIATE names its own frame

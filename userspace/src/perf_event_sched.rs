@@ -323,6 +323,8 @@ pub(crate) struct SchedState<C: Copy> {
     pub(crate) ctx_task: CpuVec<u64>,
     pub(crate) times: TimeLedger,
     pub(crate) tasks: TaskCounts,
+    /// What a throttled group's clocks and software events do not count.
+    pub(crate) hold: super::hold::Hold,
 }
 
 impl<C: Copy> SchedState<C> {
@@ -334,6 +336,7 @@ impl<C: Copy> SchedState<C> {
             ctx_task: CpuVec::try_new(NO_TASK, cpus)?,
             times: TimeLedger::try_new(cpus)?,
             tasks: TaskCounts::default(),
+            hold: super::hold::Hold::default(),
         })
     }
 

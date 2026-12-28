@@ -23,6 +23,15 @@
 //! between the trampoline and the fault are abandoned without
 //! unwinding.
 //!
+//! Built-in FRAME-closed dispatch uses the same trampoline through
+//! [`BuiltinFaultGuard`]: the entry is armed before rights narrow
+//! (arming touches FRAME statics), the recovery stack-pointer slot
+//! lives in the domain's own slab grant (the trampoline publishes
+//! it with closed rights), and the recovery label widens PKRS to
+//! FRAME+TCB+domain before any Rust touches FRAME memory again.
+//! Only `PF_PK` faults are contained on that path, and arming
+//! failure refuses the dispatch instead of running unguarded.
+//!
 //! Abandonment is the contract, and it bounds what may be contained:
 //!
 //! * Only enforcement faults are recovered (see [`classify`]). A null
@@ -69,10 +78,11 @@ const STATE_CLAIMED: u8 = 2;
 /// Mirrors `narf_memory::x86_64::domain::PRIVATE_PML4_BASE`; duplicated
 /// because `arch` must not depend on `memory`.
 const PRIVATE_PML4_BASE: u64 = 256;
-/// Confined shared slots (BPF text/stack and arena), present only in
-/// the FRAME and BPF clones under PCID. Mirrors
-/// `narf_memory::bpf_text::{BPF_TEXT_PML4_SLOT, BPF_ARENA_PML4_SLOT}`.
-const CONFINED_SLOTS: [u64; 2] = [273, 275];
+/// Confined shared slots (BPF text/stack, arena, map storage),
+/// present only in the FRAME and BPF clones under PCID. Mirrors
+/// `narf_memory::bpf_text::{BPF_TEXT_PML4_SLOT, BPF_ARENA_PML4_SLOT}`
+/// and `narf_memory::bpf_map_store::MAP_STORE_L0_SLOT`.
+const CONFINED_SLOTS: [u64; 3] = [273, 275, 281];
 /// `DomainId::BPF` raw value; the confined slots are its windows.
 const BPF_DOMAIN: u8 = 14;
 
@@ -139,7 +149,14 @@ pub fn classify(error_code: u64, addr: u64, domain: u8) -> Option<DomainFaultKin
         let owner = (slot - PRIVATE_PML4_BASE) as u8;
         return (owner != domain).then_some(DomainFaultKind::PrivateSlot);
     }
-    if CONFINED_SLOTS.contains(&slot) && domain != BPF_DOMAIN {
+    if CONFINED_SLOTS.contains(&slot) {
+        // A foreign domain is refused the BPF windows under PCID;
+        // the BPF domain itself faults not-present on an
+        // unpopulated arena/map-store page. Both are enforcement
+        // refusals the BPF entry trampoline contains (the extable
+        // is consulted first, so JIT body faults keep their own
+        // recovery and only interp/kfunc faults reach here).
+        let _ = BPF_DOMAIN;
         return Some(DomainFaultKind::ConfinedSlot);
     }
     None
@@ -164,6 +181,13 @@ struct Entry {
     fault_rip: AtomicU64,
     fault_error: AtomicU64,
     fault_kind: AtomicU8,
+    /// 1 for a built-in FRAME-closed entry: only `PF_PK` is
+    /// contained, the recovery slot is caller-owned domain memory,
+    /// and recovery resumes at the widening label.
+    builtin: AtomicU8,
+    /// Caller-owned recovery-rsp slot for built-in entries
+    /// (domain-keyed memory); 0 = use `recovery_rsp` above.
+    recovery_slot: AtomicU64,
 }
 
 impl Entry {
@@ -179,6 +203,8 @@ impl Entry {
         fault_rip: AtomicU64::new(0),
         fault_error: AtomicU64::new(0),
         fault_kind: AtomicU8::new(0),
+        builtin: AtomicU8::new(0),
+        recovery_slot: AtomicU64::new(0),
     };
 }
 
@@ -229,6 +255,50 @@ core::arch::global_asm!(
     "pop rbp",
     "ret",
     ".size narf_domain_guarded_call, . - narf_domain_guarded_call",
+    // Built-in variant: SysV rdi=thunk, rsi=data, rdx=domain-owned
+    // recovery slot, rcx=widen PKRS value. The widen value rides in
+    // r12 (saved on the stack above, restored by the pops) so the
+    // recovery label can install it before touching FRAME memory.
+    ".global narf_domain_guarded_call_widen",
+    ".type narf_domain_guarded_call_widen, @function",
+    "narf_domain_guarded_call_widen:",
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "pushfq",
+    "mov rbx, rdx",
+    "mov r12, rcx",
+    "mov qword ptr [rbx], rsp",
+    "mov rax, rdi",
+    "mov rdi, rsi",
+    "call rax",
+    "mov qword ptr [rbx], 0",
+    "xor eax, eax",
+    "jmp 2f",
+    ".global narf_domain_guarded_call_widen_recover",
+    "narf_domain_guarded_call_widen_recover:",
+    // Widen first: FRAME+TCB+domain, so the Rust fault path and
+    // the scope-guard drop may touch FRAME statics. Registers
+    // only until the WRMSR; rsp names the domain stack, which
+    // both the closed and the widened rights allow.
+    "mov ecx, 0x6e1",
+    "mov eax, r12d",
+    "xor edx, edx",
+    "wrmsr",
+    "mov eax, 1",
+    "2:",
+    "popfq",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+    ".size narf_domain_guarded_call_widen, . - narf_domain_guarded_call_widen",
     ".popsection",
 );
 
@@ -239,11 +309,29 @@ unsafe extern "C" {
         recovery_rsp: *mut u64,
     ) -> u64;
     static narf_domain_guarded_call_recover: u8;
+    fn narf_domain_guarded_call_widen(
+        thunk: unsafe extern "C" fn(*mut u8),
+        data: *mut u8,
+        recovery_slot: *mut u64,
+        widen_pkrs: u64,
+    ) -> u64;
+    static narf_domain_guarded_call_widen_recover: u8;
 }
 
 /// Arm one entry. `None` when the table is full or the image range is
 /// empty; the caller then runs unguarded.
 fn arm(owner: u64, domain: u8, rip_lo: u64, rip_hi: u64) -> Option<&'static Entry> {
+    arm_inner(owner, domain, rip_lo, rip_hi, false, 0)
+}
+
+fn arm_inner(
+    owner: u64,
+    domain: u8,
+    rip_lo: u64,
+    rip_hi: u64,
+    builtin: bool,
+    recovery_slot: u64,
+) -> Option<&'static Entry> {
     if rip_lo >= rip_hi || domain == 0 {
         return None;
     }
@@ -259,6 +347,8 @@ fn arm(owner: u64, domain: u8, rip_lo: u64, rip_hi: u64) -> Option<&'static Entr
             entry.rip_hi.store(rip_hi, Ordering::Relaxed);
             entry.recovery_rsp.store(0, Ordering::Relaxed);
             entry.fault_kind.store(0, Ordering::Relaxed);
+            entry.builtin.store(u8::from(builtin), Ordering::Relaxed);
+            entry.recovery_slot.store(recovery_slot, Ordering::Relaxed);
             // Generation last: the trap scan keys innermost-wins on
             // it, and a half-published entry must not outrank a live
             // outer one. The recovery_rsp check in `recover` is the
@@ -276,7 +366,118 @@ fn arm(owner: u64, domain: u8, rip_lo: u64, rip_hi: u64) -> Option<&'static Entr
 
 fn disarm(entry: &Entry) {
     entry.recovery_rsp.store(0, Ordering::Release);
+    entry.recovery_slot.store(0, Ordering::Release);
+    entry.builtin.store(0, Ordering::Release);
     entry.state.store(STATE_FREE, Ordering::Release);
+}
+
+/// Armed built-in fault guard for one FRAME-closed dispatch.
+///
+/// Arm in FRAME/transition rights, run the work unit with FRAME
+/// closed, then [`finish`](Self::finish) after the scope guard has
+/// restored the outer rights. `recovery_slot` must name 8 bytes of
+/// domain-keyed memory (the dispatch's slab grant): the trampoline
+/// publishes its stack pointer there with closed rights, where
+/// the entry table's FRAME statics are denied. `widen_pkrs` is the
+/// FRAME+TCB+domain value the recovery label installs before any
+/// FRAME memory is touched again.
+#[derive(Debug)]
+pub struct BuiltinFaultGuard {
+    entry: &'static Entry,
+    domain: u8,
+    widen_pkrs: u64,
+    recovery_slot: *mut u64,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl BuiltinFaultGuard {
+    /// Arm one built-in entry. `None` (table full, FRAME domain,
+    /// null slot) refuses the dispatch: built-in closed work never
+    /// runs unguarded.
+    ///
+    /// # Safety
+    /// `recovery_slot` must stay live, domain-keyed and exclusively
+    /// owned by this guard until `finish`, and `widen_pkrs` must be
+    /// a defined PKRS value for a CPU with CR4.PKS live.
+    pub unsafe fn arm(
+        owner: u64,
+        domain: u8,
+        widen_pkrs: u64,
+        recovery_slot: *mut u64,
+    ) -> Option<Self> {
+        if recovery_slot.is_null() {
+            return None;
+        }
+        // SAFETY: caller contract above; the slot is zeroed here,
+        // in widened rights, before the trampoline publishes to it.
+        unsafe { core::ptr::write_volatile(recovery_slot, 0) };
+        let entry = arm_inner(owner, domain, 0, u64::MAX, true, recovery_slot as u64)?;
+        Some(Self {
+            entry,
+            domain,
+            widen_pkrs,
+            recovery_slot,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+
+    /// Run the work unit under the trampoline. On a contained
+    /// `PF_PK` fault the recovery label has already widened PKRS;
+    /// the caller quarantines the domain and still drops its scope
+    /// guard (whose transition restore is then a same-value write)
+    /// before `finish`. Captures must be abandonment-safe, as for
+    /// [`run_guarded`].
+    pub fn run<F: FnOnce() -> T, T>(&self, f: F) -> Result<T, DomainFault> {
+        struct Slot<F, T> {
+            f: Option<F>,
+            out: Option<T>,
+        }
+        let mut slot = Slot {
+            f: Some(f),
+            out: None,
+        };
+        unsafe extern "C" fn thunk<F: FnOnce() -> T, T>(data: *mut u8) {
+            // SAFETY: `data` is the `Slot<F, T>` owned by `run`,
+            // live for the whole trampoline call.
+            let slot = unsafe { &mut *data.cast::<Slot<F, T>>() };
+            if let Some(f) = slot.f.take() {
+                slot.out = Some(f());
+            }
+        }
+        // SAFETY: the trampoline preserves callee-saved registers
+        // and RFLAGS on both exits; on the fault exit it widens
+        // PKRS first. The recovery slot is domain-keyed per the
+        // `arm` contract, so publishing to it is legal with FRAME
+        // closed.
+        let faulted = unsafe {
+            narf_domain_guarded_call_widen(
+                thunk::<F, T>,
+                core::ptr::addr_of_mut!(slot).cast::<u8>(),
+                self.recovery_slot,
+                self.widen_pkrs,
+            ) != 0
+        };
+        if faulted {
+            let fault = DomainFault {
+                kind: DomainFaultKind::ProtectionKey,
+                addr: self.entry.fault_addr.load(Ordering::Acquire),
+                rip: self.entry.fault_rip.load(Ordering::Acquire),
+                error_code: self.entry.fault_error.load(Ordering::Acquire),
+                domain: self.domain,
+            };
+            core::mem::forget(slot);
+            return Err(fault);
+        }
+        match slot.out {
+            Some(value) => Ok(value),
+            None => unreachable!("builtin guard thunk returned no value"),
+        }
+    }
+
+    /// Disarm after the scope guard restored outer rights.
+    pub fn finish(self) {
+        disarm(self.entry);
+    }
 }
 
 /// Run `f` — one synchronous entry into module code — under the
@@ -379,8 +580,26 @@ pub fn recover(owner: u64, domain: u8, rip: u64, error_code: u64, addr: u64) -> 
         }
         if entry.owner.load(Ordering::Acquire) != owner
             || entry.domain.load(Ordering::Acquire) != domain
-            || entry.recovery_rsp.load(Ordering::Acquire) == 0
         {
+            continue;
+        }
+        // Built-in entries contain only the PKS enforcement fault;
+        // a private/confined-slot refusal there is not the closed
+        // scope's fault shape and keeps the panic surface.
+        let builtin = entry.builtin.load(Ordering::Acquire) != 0;
+        if builtin && kind != DomainFaultKind::ProtectionKey {
+            continue;
+        }
+        let slot = entry.recovery_slot.load(Ordering::Acquire);
+        let published = if slot != 0 {
+            // SAFETY: a non-zero slot is the guard's domain-owned
+            // recovery word, live until disarm; trap rights
+            // (FRAME+TCB+interrupted) allow the domain key.
+            unsafe { core::ptr::read_volatile(slot as *const u64) }
+        } else {
+            entry.recovery_rsp.load(Ordering::Acquire)
+        };
+        if published == 0 {
             continue;
         }
         let lo = entry.rip_lo.load(Ordering::Acquire);
@@ -419,7 +638,17 @@ pub fn recover(owner: u64, domain: u8, rip: u64, error_code: u64, addr: u64) -> 
         Ordering::Release,
     );
     CONTAINED.fetch_add(1, Ordering::Relaxed);
-    let rsp = entry.recovery_rsp.load(Ordering::Acquire);
-    let resume = core::ptr::addr_of!(narf_domain_guarded_call_recover) as u64;
+    let slot = entry.recovery_slot.load(Ordering::Acquire);
+    let rsp = if slot != 0 {
+        // SAFETY: as in the scan above.
+        unsafe { core::ptr::read_volatile(slot as *const u64) }
+    } else {
+        entry.recovery_rsp.load(Ordering::Acquire)
+    };
+    let resume = if entry.builtin.load(Ordering::Acquire) != 0 {
+        core::ptr::addr_of!(narf_domain_guarded_call_widen_recover) as u64
+    } else {
+        core::ptr::addr_of!(narf_domain_guarded_call_recover) as u64
+    };
     Some((resume, rsp))
 }

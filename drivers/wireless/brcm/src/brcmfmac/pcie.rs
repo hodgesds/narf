@@ -490,7 +490,8 @@ mod command_tests {
 
     fn smoke_brcmf_revoked_authority_blocks_native_register_operations() -> TestResult {
         use super::super::{boot::Bus as _, runtime::Bus as _};
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let mut calls = 0;
         if invoke_registers(&cap, || calls += 1).is_err() || calls != 1 {
             return TestResult::Fail("live register invocation did not execute");

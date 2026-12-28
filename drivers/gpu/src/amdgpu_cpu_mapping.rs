@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Revocable CPU mappings. Physical alias counts also retain backing during
 //! fork's interval between copying VMA metadata and publishing file owners.
@@ -20,12 +21,13 @@
 //! a backing's own placement slot is a leaf lock.
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
+use narf_lib::sync::IrqSafeSpinLock;
 
 #[derive(Debug)]
 struct CpuBacking {
-    object: Arc<GemObject>,
-    placement: IrqSafeSpinLock<Option<Arc<GemPlacement>>>,
-    frames: IrqSafeSpinLock<Vec<u64>>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    placement: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<GemPlacement>>>,
+    frames: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u64>>,
     owners: AtomicUsize,
     pending: AtomicUsize,
     moving: AtomicBool,
@@ -34,17 +36,21 @@ struct CpuBacking {
 }
 #[derive(Debug)]
 struct CpuMap {
-    backing: Arc<CpuBacking>,
+    backing: narf_lib::tcb_arena::TcbArc<CpuBacking>,
     published: AtomicBool,
 }
-type FrameOwners = BTreeMap<u64, (Arc<CpuBacking>, usize)>;
-static FRAMES: IrqSafeSpinLock<FrameOwners> = IrqSafeSpinLock::new(BTreeMap::new());
-static BACKINGS: IrqSafeSpinLock<Vec<Weak<CpuBacking>>> = IrqSafeSpinLock::new(Vec::new());
+type FrameOwners =
+    crate::tcb_map::TcbSortedMap<u64, (narf_lib::tcb_arena::TcbArc<CpuBacking>, usize)>;
+static FRAMES: IrqSafeSpinLock<FrameOwners> =
+    IrqSafeSpinLock::new(crate::tcb_map::TcbSortedMap::new());
+static BACKINGS: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbWeak<CpuBacking>>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Retire a backing with no mapping owner and no metadata alias. `moving`,
 /// `owners` and `retired` are all decided under `FRAMES`, which `relocate` and
 /// `backing` also take before relying on them.
-fn retire(backing: &Arc<CpuBacking>) {
+fn retire(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) {
     if backing.moving.load(Ordering::Acquire) || backing.owners.load(Ordering::Acquire) != 0 {
         return;
     }
@@ -55,9 +61,9 @@ fn retire(backing: &Arc<CpuBacking>) {
             || backing.moving.load(Ordering::Acquire)
             || backing.owners.load(Ordering::Acquire) != 0
             || keys.iter().any(|p| {
-                frames
-                    .get(p)
-                    .is_some_and(|(owner, n)| Arc::ptr_eq(owner, backing) && *n != 0)
+                frames.get(p).is_some_and(|(owner, n)| {
+                    narf_lib::tcb_arena::TcbArc::ptr_eq(owner, backing) && *n != 0
+                })
             })
         {
             return;
@@ -66,7 +72,7 @@ fn retire(backing: &Arc<CpuBacking>) {
         for key in keys.iter() {
             if frames
                 .get(key)
-                .is_some_and(|(owner, _)| Arc::ptr_eq(owner, backing))
+                .is_some_and(|(owner, _)| narf_lib::tcb_arena::TcbArc::ptr_eq(owner, backing))
             {
                 removed.extend(frames.remove(key).map(|(owner, _)| owner));
             }
@@ -152,7 +158,7 @@ pub(crate) fn prepare(object: &GemObject) -> Option<narf_filesystem::FsFuture<'s
 /// buffer's clear or move is pending ([`prepare`] waits for it); `NoDevice`
 /// for VRAM of a lost card and for a buffer whose clear was given up.
 pub(crate) fn backing(
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     offset: u64,
     len: usize,
 ) -> Result<narf_filesystem::MmapBacking, FsError> {
@@ -184,23 +190,23 @@ pub(crate) fn backing(
     let mut index = BACKINGS.lock();
     index.retain(|weak| weak.strong_count() != 0);
     let backing = loop {
-        let existing = index
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|b| Arc::ptr_eq(&b.object, &object) && !b.retired.load(Ordering::Acquire));
+        let existing = index.iter().filter_map(|weak| weak.upgrade()).find(|b| {
+            narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, &object)
+                && !b.retired.load(Ordering::Acquire)
+        });
         let backing = match existing {
             Some(backing) => backing,
             None => {
-                let backing = Arc::new(CpuBacking {
+                let backing = narf_lib::tcb_arena::TcbArc::new(CpuBacking {
                     object: object.clone(),
                     placement: IrqSafeSpinLock::new(Some(placement.clone())),
-                    frames: IrqSafeSpinLock::new(whole.clone()),
+                    frames: IrqSafeSpinLock::new(whole.iter().copied().collect()),
                     owners: AtomicUsize::new(0),
                     pending: AtomicUsize::new(0),
                     moving: AtomicBool::new(false),
                     retired: AtomicBool::new(false),
                 });
-                index.push(Arc::downgrade(&backing));
+                index.push(narf_lib::tcb_arena::TcbArc::downgrade(&backing));
                 backing
             }
         };
@@ -214,19 +220,22 @@ pub(crate) fn backing(
             .placement
             .lock()
             .as_ref()
-            .is_some_and(|lease| Arc::ptr_eq(lease, &placement));
-        if backing.moving.load(Ordering::Acquire) || !current || *keys != whole {
+            .is_some_and(|lease| narf_lib::tcb_arena::TcbArc::ptr_eq(lease, &placement));
+        if backing.moving.load(Ordering::Acquire) || !current || keys.as_slice() != whole.as_slice()
+        {
             return Err(FsError::Busy);
         }
         if keys.iter().any(|key| {
             registry
                 .get(key)
-                .is_some_and(|(owner, _)| !Arc::ptr_eq(owner, &backing))
+                .is_some_and(|(owner, _)| !narf_lib::tcb_arena::TcbArc::ptr_eq(owner, &backing))
         }) {
             return Err(FsError::Busy);
         }
         for &key in keys.iter() {
-            registry.entry(key).or_insert_with(|| (backing.clone(), 0));
+            if !registry.contains_key(&key) {
+                registry.insert(key, (backing.clone(), 0));
+            }
         }
         backing.owners.fetch_add(1, Ordering::AcqRel);
         backing.pending.fetch_add(1, Ordering::AcqRel);
@@ -263,7 +272,7 @@ pub(crate) fn published(lifetime: Option<&Arc<dyn narf_filesystem::MmapLifetime>
 
 /// The kernel's mapping of a dma-buf ([`vmap`]).
 struct KernelMap {
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
     /// Counts as a process's mapping of the buffer, so that it moves only as
     /// a mapped one does.
     _mapping: Option<Arc<dyn narf_filesystem::MmapLifetime>>,
@@ -284,7 +293,7 @@ impl narf_filesystem::dma_buf::DmaBufVmap for KernelMap {
 /// `amdgpu_dma_buf_vmap`: the kernel's mapping of `object`, after the clear or
 /// move that is still pending.
 pub(crate) async fn vmap(
-    object: Arc<GemObject>,
+    object: narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> Result<Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>, FsError> {
     if let Some(settled) = prepare(&object) {
         settled.await?;
@@ -299,7 +308,10 @@ pub(crate) async fn vmap(
 
 /// Prepare allocations before entering the CPU VM freeze. Registered GPU
 /// leases have already been released by Rebind, and the card gate is held.
-pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsError> {
+pub(crate) fn relocate(
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    to_vram: bool,
+) -> Result<(), FsError> {
     // The frozen commit is a CPU copy, which cannot move a GFX12 DCC
     // buffer's compressed bytes (amdgpu_vm::relocate moves an unmapped one
     // through its engine; a CPU-mapped one stays put).
@@ -310,8 +322,11 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
         BACKINGS
             .lock()
             .iter()
-            .filter_map(Weak::upgrade)
-            .find(|b| Arc::ptr_eq(&b.object, object) && !b.retired.load(Ordering::Acquire))
+            .filter_map(|weak| weak.upgrade())
+            .find(|b| {
+                narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object)
+                    && !b.retired.load(Ordering::Acquire)
+            })
     };
     let backing = match mapped() {
         Some(backing) => backing,
@@ -323,14 +338,14 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
             result => return result,
         },
     };
-    let source = {
+    let mut source = {
         let placement = object.placement.lock();
         if backing.moving.swap(true, Ordering::AcqRel) {
             return Err(FsError::Busy);
         }
         placement.clone()
     };
-    struct Moving(Arc<CpuBacking>);
+    struct Moving(narf_lib::tcb_arena::TcbArc<CpuBacking>);
     impl Drop for Moving {
         fn drop(&mut self) {
             self.0.moving.store(false, Ordering::Release);
@@ -349,11 +364,11 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
             return object.relocate(to_vram);
         }
         // The registered generation must be exactly the current one.
-        if *keys != old
+        if keys.as_slice() != old.as_slice()
             || keys.iter().any(|key| {
                 !frames
                     .get(key)
-                    .is_some_and(|(owner, _)| Arc::ptr_eq(owner, &backing))
+                    .is_some_and(|(owner, _)| narf_lib::tcb_arena::TcbArc::ptr_eq(owner, &backing))
             })
         {
             return Err(FsError::Busy);
@@ -368,7 +383,7 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
         .placement
         .lock()
         .as_ref()
-        .is_some_and(|lease| Arc::ptr_eq(lease, &source));
+        .is_some_and(|lease| narf_lib::tcb_arena::TcbArc::ptr_eq(lease, &source));
     // Expected leases: object storage, `source`, and the backing's own. Any
     // other (a job's user fence, legacy raw mapping) pins this generation.
     if backing.pending.load(Ordering::Acquire) != 0
@@ -387,7 +402,7 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
     {
         return Err(FsError::Busy);
     }
-    let destination = Arc::new(destination(object, to_vram)?);
+    let destination = narf_lib::tcb_arena::TcbArc::new(destination(object, to_vram)?);
     let new = destination.frames(0, object.byte_len as usize)?;
     {
         let mut frames = FRAMES.lock();
@@ -402,7 +417,7 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
     // no allocation, no fence sampling, no lock above the placement locks.
     let result = narf_filesystem::mmap_relocation::relocate(&old, &new, alias_count, &mut || {
         let lease = backing.placement.lock().take().ok_or(FsError::Busy)?;
-        if !Arc::ptr_eq(&lease, &source) {
+        if !narf_lib::tcb_arena::TcbArc::ptr_eq(&lease, &source) {
             *backing.placement.lock() = Some(lease);
             return Err(FsError::Busy);
         }
@@ -428,7 +443,7 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
             retired.push(owner);
         }
         if result.is_ok() {
-            *keys = new;
+            *keys = new.iter().copied().collect();
         }
         retired
     };
@@ -436,6 +451,9 @@ pub(crate) fn relocate(object: &Arc<GemObject>, to_vram: bool) -> Result<(), FsE
     // `moving` clears first, then `source` (possibly the old generation's
     // last lease) is released after every alias and row is retired.
     drop(moving);
+    if result.is_ok() {
+        super::replaced_by_cpu(&mut source);
+    }
     drop(source);
     result
 }
@@ -474,7 +492,9 @@ pub(crate) fn destination(object: &GemObject, to_vram: bool) -> Result<GemPlacem
         backing: Backing::Vram {
             _held: Arc::new(held),
         },
+        dma: None,
         gart: crate::amdgpu_gart::Entry::default(),
+        wipe: super::wipe_on_release(object.card, object.flags),
     })
 }
 
@@ -482,8 +502,8 @@ pub(crate) fn destination(object: &GemObject, to_vram: bool) -> Result<GemPlacem
 /// before the freeze together with an empty unsignalled-fence set.
 fn commit(
     object: &GemObject,
-    source: &Arc<GemPlacement>,
-    destination: &Arc<GemPlacement>,
+    source: &narf_lib::tcb_arena::TcbArc<GemPlacement>,
+    destination: &narf_lib::tcb_arena::TcbArc<GemPlacement>,
     generation: u64,
 ) -> Result<(), FsError> {
     let mut placement = object.placement.lock();
@@ -492,9 +512,9 @@ fn commit(
     } else {
         uapi::AMDGPU_GEM_DOMAIN_VRAM
     };
-    if !Arc::ptr_eq(&placement, source)
-        || Arc::strong_count(source) != 2
-        || Arc::weak_count(source) != 0
+    if !narf_lib::tcb_arena::TcbArc::ptr_eq(&placement, source)
+        || narf_lib::tcb_arena::TcbArc::strong_count(source) != 2
+        || narf_lib::tcb_arena::TcbArc::weak_count(source) != 0
         || destination.byte_len != object.byte_len
         || object.allowed_domains.load(Ordering::Acquire) & u64::from(domain) == 0
         || object.dma_buf.resv.generation() != generation
@@ -535,12 +555,15 @@ fn cpu_run(placement: &GemPlacement, offset: u64) -> Result<(u64, u64), FsError>
 
 /// Test view: whether `object` has a live, unretired CPU backing.
 #[cfg(feature = "kernel-test")]
-fn live_backing(object: &Arc<GemObject>) -> bool {
+fn live_backing(object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> bool {
     BACKINGS
         .lock()
         .iter()
-        .filter_map(Weak::upgrade)
-        .any(|b| Arc::ptr_eq(&b.object, object) && !b.retired.load(Ordering::Acquire))
+        .filter_map(|weak| weak.upgrade())
+        .any(|b| {
+            narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object)
+                && !b.retired.load(Ordering::Acquire)
+        })
 }
 
 #[cfg(feature = "kernel-test")]

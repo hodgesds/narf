@@ -15,9 +15,9 @@ use super::super::{
 use super::*;
 use alloc::vec;
 use core::{
-    cell::Cell,
     future::Future,
     pin::{pin, Pin},
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context as TaskContext, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1205,13 +1205,13 @@ fn smoke_gen2_wpa2_every_native_wait_rechecks_current_policy_and_source() -> Tes
                 model.seed(&mut f.firmware);
                 let owner = f.owner.as_mut().unwrap();
                 let source = retained_source(owner);
-                let denied = Cell::new(false);
+                let denied = AtomicBool::new(false);
                 {
                     let mut op = pin!(owner.secure_using(
                         PMK,
                         || Ok(SNONCE),
                         || {
-                            if denied.get() {
+                            if denied.load(Ordering::Relaxed) {
                                 Err("fixture removed host grant")
                             } else {
                                 Ok(policy())
@@ -1233,7 +1233,7 @@ fn smoke_gen2_wpa2_every_native_wait_rechecks_current_policy_and_source() -> Tes
                     if revoke {
                         source.revoke();
                     } else {
-                        denied.set(true);
+                        denied.store(true, Ordering::Relaxed);
                     }
                     for receipt in core::mem::take(&mut model.held) {
                         Device::inject(&mut f.firmware, receipt);

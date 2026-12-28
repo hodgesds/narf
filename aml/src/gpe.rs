@@ -12,7 +12,6 @@
 
 extern crate alloc;
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_acpi::gpe_wake::{self, GpeDispatch};
@@ -32,19 +31,12 @@ use crate::{NodeKind, Value};
 pub struct GpeHandler {
     pub gpe_num: u32,
     /// Fully-qualified AML path of the `_Lxx` or `_Exx` method, if any.
-    pub aml_path: Option<String>,
+    pub aml_path: Option<crate::shared::SharedString>,
     /// Native (kernel-side) handler function pointer, if any.
     pub native: Option<fn(u32)>,
     /// `ACPI_GPE_AUTO_ENABLED`: [`update_all_gpes`] holds a runtime
     /// reference for the method.
     auto_enabled: bool,
-}
-
-impl GpeHandler {
-    /// `ACPI_GPE_DISPATCH_METHOD`: the method runs, no handler replaced it.
-    fn runs_method(&self) -> bool {
-        self.native.is_none() && self.aml_path.is_some()
-    }
 }
 
 impl core::fmt::Debug for GpeHandler {
@@ -60,11 +52,53 @@ impl core::fmt::Debug for GpeHandler {
 
 // ── Global handler table ──────────────────────────────────────────────────────
 
-static HANDLERS: IrqSafeSpinLock<Vec<GpeHandler>> = IrqSafeSpinLock::new(Vec::new());
+/// Arena-backed stored form: handlers register from table load
+/// / native registration in driver domains and dispatch runs in
+/// the SCI drain (ACPI domain); neither the table nor a method
+/// path may key to the registering domain. `GpeHandler` stays
+/// the snapshot shape the test swap API exchanges, its path on
+/// the shared seam.
+struct StoredHandler {
+    gpe_num: u32,
+    aml_path: Option<narf_lib::tcb_arena::TcbString>,
+    native: Option<fn(u32)>,
+    auto_enabled: bool,
+}
+
+impl StoredHandler {
+    fn runs_method(&self) -> bool {
+        self.native.is_none() && self.aml_path.is_some()
+    }
+    fn snapshot(&self) -> GpeHandler {
+        GpeHandler {
+            gpe_num: self.gpe_num,
+            aml_path: self
+                .aml_path
+                .as_ref()
+                .map(|p| crate::shared::SharedString::from(p.as_str())),
+            native: self.native,
+            auto_enabled: self.auto_enabled,
+        }
+    }
+    fn from_snapshot(handler: &GpeHandler) -> Self {
+        Self {
+            gpe_num: handler.gpe_num,
+            aml_path: handler
+                .aml_path
+                .as_ref()
+                .map(|p| narf_lib::tcb_arena::TcbString::copy_from_str(p)),
+            native: handler.native,
+            auto_enabled: handler.auto_enabled,
+        }
+    }
+}
+
+static HANDLERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<StoredHandler>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Snapshot of a handler's dispatch targets: an optional native function
 /// pointer and an optional fully-qualified AML method path.
-type HandlerSnapshot = (Option<fn(u32)>, Option<String>);
+type HandlerSnapshot = (Option<fn(u32)>, Option<crate::shared::SharedString>);
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -154,12 +188,12 @@ pub fn install_aml_handlers() -> u32 {
         let mut g = HANDLERS.lock();
         if let Some(existing) = g.iter_mut().find(|h| h.gpe_num == gpe_num) {
             if existing.aml_path.is_none() {
-                existing.aml_path = Some(node.path.clone());
+                existing.aml_path = Some(narf_lib::tcb_arena::TcbString::copy_from_str(&node.path));
             }
         } else {
-            g.push(GpeHandler {
+            g.push(StoredHandler {
                 gpe_num,
-                aml_path: Some(node.path.clone()),
+                aml_path: Some(narf_lib::tcb_arena::TcbString::copy_from_str(&node.path)),
                 native: None,
                 auto_enabled: false,
             });
@@ -181,7 +215,7 @@ pub fn register_native_handler(gpe_num: u32, handler: fn(u32)) {
         existing.native = Some(handler);
         core::mem::take(&mut existing.auto_enabled)
     } else {
-        g.push(GpeHandler {
+        g.push(StoredHandler {
             gpe_num,
             aml_path: None,
             native: Some(handler),
@@ -319,7 +353,12 @@ pub fn dispatch(gpe_num: u32) -> bool {
     let (native, aml_path): HandlerSnapshot = {
         let g = HANDLERS.lock();
         match g.iter().find(|h| h.gpe_num == gpe_num) {
-            Some(h) => (h.native, h.aml_path.clone()),
+            Some(h) => (
+                h.native,
+                h.aml_path
+                    .as_ref()
+                    .map(|p| crate::shared::SharedString::from(p.as_str())),
+            ),
             None => return false,
         }
     };
@@ -383,7 +422,12 @@ pub fn __reset_for_test() {
 /// Replace the handler table; returns the old one, to put back. Test-only.
 #[doc(hidden)]
 pub fn __swap_handlers_for_test(handlers: Vec<GpeHandler>) -> Vec<GpeHandler> {
-    core::mem::replace(&mut *HANDLERS.lock(), handlers)
+    let stored: narf_lib::tcb_arena::TcbVec<StoredHandler> =
+        handlers.iter().map(StoredHandler::from_snapshot).collect();
+    core::mem::replace(&mut *HANDLERS.lock(), stored)
+        .iter()
+        .map(StoredHandler::snapshot)
+        .collect()
 }
 
 /// Replace the table-load hook; returns the old one. Test-only.

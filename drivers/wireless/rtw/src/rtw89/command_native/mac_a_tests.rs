@@ -9,7 +9,7 @@ fn smoke_rtw8852a_native_mac_port_encloses_each_actual_access_in_original_grants
     for revoke in [false, true] {
         let mut words = vec![0u32; 0x10000 / 4];
         let bus =
-            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         let region = narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
             virt: words.as_mut_ptr() as u64,

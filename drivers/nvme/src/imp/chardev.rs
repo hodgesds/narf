@@ -386,15 +386,25 @@ impl FileOps for NvmeCharDev {
     // the interface (Linux returns -EINVAL). Report EOF / zero so a
     // stray read doesn't error spuriously.
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Ok(0) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async { Ok(0) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let n = buf.len();
-        Box::pin(async move { Ok(n) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let n = buf.len();
+            Box::pin(async move { Ok(n) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Stat {
             size: 0,
             blocks: 0,
@@ -411,7 +421,13 @@ impl FileOps for NvmeCharDev {
     /// range (240) with the controller instance as the minor. smartctl
     /// keys off the path, not the exact dev_t.
     fn rdev(&self) -> u64 {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         (u64::from(NVME_CHAR_MAJOR) << 8) | (self.instance as u64 & 0xFF)
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
     }
 
     fn ioctl_user<'a>(
@@ -559,15 +575,25 @@ impl NvmeNsCharDev {
 
 impl FileOps for NvmeNsCharDev {
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Ok(0) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async { Ok(0) }) };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let n = buf.len();
-        Box::pin(async move { Ok(n) })
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let n = buf.len();
+            Box::pin(async move { Ok(n) })
+        };
+        narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Stat {
             size: 0,
             blocks: 0,
@@ -577,6 +603,10 @@ impl FileOps for NvmeNsCharDev {
             },
             mtime_cycles: 0,
         }
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
     }
 
     fn ioctl_user<'a>(

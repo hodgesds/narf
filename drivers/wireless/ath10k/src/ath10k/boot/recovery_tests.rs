@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 use super::*;
 use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
@@ -116,7 +117,8 @@ kernel_test_in!(
 
 fn smoke_ath10k_recovery_real_cap_revocation_before_and_after_master_disable() -> TestResult {
     for during in [false, true] {
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let revoke = cap.derive::<Write>().unwrap();
         let mut mmio = Mmio {
             cap,
@@ -172,15 +174,21 @@ fn smoke_ath10k_recovery_retired_physical_drop_preserves_successor_and_pins_dma(
             device_id: 1,
         },
     };
-    let resources = Resources::allocate(hardware).unwrap();
+    let resources = Resources::allocate(
+        &crate::ath10k::platform::dma::DmaDevice::coherent(),
+        hardware,
+    )
+    .unwrap();
     let old_addresses = [
         resources.request.dma_address(),
         resources.response.dma_address(),
         resources.diag.dma_address(),
     ];
     let mut owner = PciBoot {
+        dma: crate::ath10k::platform::dma::DmaDevice::coherent(),
         mmio: Mmio {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sources: None,
             power: None,
             io: RawMmio(MmioRegion {
@@ -227,7 +235,11 @@ fn smoke_ath10k_recovery_retired_physical_drop_preserves_successor_and_pins_dma(
     if words.iter().any(|value| *value != 0x1234) {
         return TestResult::Fail("late retired physical Drop modified successor hardware");
     }
-    let fresh = Resources::allocate(hardware).unwrap();
+    let fresh = Resources::allocate(
+        &crate::ath10k::platform::dma::DmaDevice::coherent(),
+        hardware,
+    )
+    .unwrap();
     if [
         fresh.request.dma_address(),
         fresh.response.dma_address(),
@@ -268,8 +280,10 @@ fn smoke_ath10k_recovery_reclaimable_retired_drop_frees_without_hardware_access(
         },
     };
     let make = |words: &mut Vec<u32>, reclaimable: bool| PciBoot {
+        dma: crate::ath10k::platform::dma::DmaDevice::coherent(),
         mmio: Mmio {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sources: None,
             power: None,
             io: RawMmio(MmioRegion {
@@ -284,7 +298,13 @@ fn smoke_ath10k_recovery_reclaimable_retired_drop_frees_without_hardware_access(
         hardware,
         registers,
         device,
-        resources: ManuallyDrop::new(Resources::allocate(hardware).unwrap()),
+        resources: ManuallyDrop::new(
+            Resources::allocate(
+                &crate::ath10k::platform::dma::DmaDevice::coherent(),
+                hardware,
+            )
+            .unwrap(),
+        ),
         hif: ManuallyDrop::new(None),
         hif_live: false,
         mission_pending: true,
@@ -452,8 +472,10 @@ fn smoke_ath10k_failed_scan_expired_firmware_still_uses_live_pci_to_reset() -> T
         },
     };
     let mut owner = PciBoot {
+        dma: crate::ath10k::platform::dma::DmaDevice::coherent(),
         mmio: Mmio {
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             sources: Some(source.clone()),
             power: None,
             io: RawMmio(MmioRegion {
@@ -468,7 +490,13 @@ fn smoke_ath10k_failed_scan_expired_firmware_still_uses_live_pci_to_reset() -> T
         hardware,
         registers,
         device,
-        resources: ManuallyDrop::new(Resources::allocate(hardware).unwrap()),
+        resources: ManuallyDrop::new(
+            Resources::allocate(
+                &crate::ath10k::platform::dma::DmaDevice::coherent(),
+                hardware,
+            )
+            .unwrap(),
+        ),
         hif: ManuallyDrop::new(None),
         hif_live: false,
         mission_pending: true,

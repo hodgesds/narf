@@ -32,7 +32,8 @@ impl CheckedPort {
         port.set8(0x60, 2); // Independent AE GPIO input: radio-on, low-active.
         Self {
             port,
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
             master: Arc::new(core::sync::atomic::AtomicBool::new(false)),
             factory: None,
         }

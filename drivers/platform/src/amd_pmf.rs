@@ -335,7 +335,7 @@ pub struct AmlFirmware {
 impl Firmware for AmlFirmware {
     fn apmf(&mut self, func: u32, param: Option<&[u8]>) -> Result<Value, FwError> {
         let arg = match param {
-            Some(b) => Value::Buffer(b.to_vec()),
+            Some(b) => Value::Buffer(narf_aml::shared_bytes(b)),
             None => Value::Integer(0),
         };
         let path = format!("{}.APMF", self.device);
@@ -711,7 +711,10 @@ static PUSH_WORKER: AtomicBool = AtomicBool::new(false);
 fn defer_push(job: &AtomicBool) {
     job.store(true, Ordering::SeqCst);
     if !PUSH_WORKER.swap(true, Ordering::SeqCst) {
-        narf_scheduler::spawn_stackful(async { push_worker() });
+        narf_scheduler::spawn_stackful_in_domain(
+            async { push_worker() },
+            narf_lib::id::DomainId::ACPI,
+        );
     }
 }
 
@@ -828,7 +831,7 @@ pub fn init() -> Result<(), PmfError> {
     *amd_smu::lock(&MAILBOX, WaitMode::Spin) = Some(mailbox);
 
     let mut fw = AmlFirmware {
-        device: device.path.clone(),
+        device: device.path.to_string(),
     };
     let st = probe_state(&mut fw);
     if let Some(st) = &st {
@@ -852,7 +855,10 @@ pub fn init() -> Result<(), PmfError> {
         }
         if st.hb_interval != 0 && st.version == PMF_IF_V1 {
             // On its own stack: `APMF` is AML, which sleeps.
-            narf_scheduler::spawn_stackful(heartbeat_v1(device.path.clone(), st.hb_interval));
+            narf_scheduler::spawn_stackful_in_domain(
+                heartbeat_v1(device.path.to_string(), st.hb_interval),
+                narf_lib::id::DomainId::ACPI,
+            );
         }
         if st.supported(APMF_FUNC_SBIOS_HEARTBEAT_V2) {
             let _ = heartbeat_v2_load(&mut fw);

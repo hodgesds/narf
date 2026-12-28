@@ -130,7 +130,8 @@ impl Environment for WideEnvironment {
         if owner.spec.wrong_receipt {
             bytes[64] ^= 1;
         }
-        let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+        let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let grant = match (ht40::Source::Verified {
             bytes,
             signer: Some([0x85; 32]),
@@ -233,7 +234,8 @@ impl Owner {
         let grant = ht::Source::Verified {
             bytes: ht::tests::record(&facts, self.spec.mask),
             signer: Some([0x85; 32]),
-            cap: Cap::<FirmwareBlob, Read>::bootstrap(),
+            cap: Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         }
         .load(facts)?;
         grant.readback(&model)?;
@@ -303,7 +305,8 @@ impl Owner {
                 let source = crate::ath9k::tx_ba::Source::Verified {
                     bytes,
                     signer: Some([0x85; 32]),
-                    cap: Cap::bootstrap(),
+                    cap: Cap::bootstrap_with(&crate::creator::creator())
+                        .expect("creator-gated mint (#1538)"),
                 }
                 .load(base)?;
                 *model.tx_ba.borrow_mut() = Some(source);
@@ -707,7 +710,8 @@ fn smoke_ar9285_ht40_expected_receipt_unknown_record_and_ignored_writes_fail_clo
             if (ht40::Source::Verified {
                 bytes: bad,
                 signer: Some([0x85; 32]),
-                cap: Cap::bootstrap(),
+                cap: Cap::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
             })
             .load(facts.clone())
             .is_ok()
@@ -718,7 +722,8 @@ fn smoke_ar9285_ht40_expected_receipt_unknown_record_and_ignored_writes_fail_clo
         if (ht40::Source::Verified {
             bytes,
             signer: None,
-            cap: Cap::bootstrap(),
+            cap: Cap::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)"),
         })
         .load(facts)
         .is_ok()

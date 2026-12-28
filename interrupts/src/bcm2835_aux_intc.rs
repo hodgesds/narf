@@ -59,7 +59,6 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use narf_firmware_fdt as fdt;
 
 /// Compatible this driver claims (`IRQCHIP_DECLARE`).
@@ -151,7 +150,10 @@ enum Parent {
 #[derive(Debug)]
 struct State {
     va: u64,
-    children: Vec<Child>,
+    /// Arena-backed: child lines are requested from driver
+    /// probe (possibly in a domain) and walked by the chained
+    /// handler in FRAME; the buffer must not key to the probe.
+    children: narf_lib::tcb_arena::TcbVec<Child>,
     parent: Option<Parent>,
 }
 
@@ -294,7 +296,7 @@ fn probe_dt(blob: &'static [u8]) -> bool {
         }
         *guard = Some(State {
             va: mapping.va(),
-            children: Vec::new(),
+            children: narf_lib::tcb_arena::TcbVec::new(),
             parent: None,
         });
     }

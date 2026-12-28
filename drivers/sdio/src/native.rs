@@ -723,7 +723,8 @@ mod tests {
                 cfg_phys: narf_memory::PhysAddr::new(0),
             },
         };
-        let authority = Cap::<BusDeviceCap, Write>::bootstrap();
+        let authority = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         authority.revoke();
         let region = MmioRegion {
             phys: narf_memory::PhysAddr::new(0),

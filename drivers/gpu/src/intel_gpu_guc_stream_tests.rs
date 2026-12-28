@@ -303,7 +303,7 @@ fn smoke_guc_stream_descriptor_cached_authority_dup_and_worker_request() -> Test
         Err(FsError::OperationNotPermitted)
     );
     assert_eq!(file.poll_readiness(), POLL_ERR | POLL_HUP);
-    assert!(file.readiness().is_none());
+    assert!(file.readiness_mask().is_none());
     drop(file);
     drop(duplicate);
     assert!(

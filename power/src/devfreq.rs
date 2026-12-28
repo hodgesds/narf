@@ -86,6 +86,7 @@ use narf_bus::opp::{Opp, OppError, OppEvent, OppTable};
 use narf_filesystem::FsError;
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 use narf_scheduler::workqueue::{
     alloc_workqueue, cancel_delayed_work, queue_delayed_work, DelayedWork, WorkFn, WorkFuture,
     WorkRef, Workqueue, WQ_FREEZABLE, WQ_MEM_RECLAIM, WQ_UNBOUND,
@@ -240,6 +241,15 @@ pub struct DevfreqProfile {
     pub freq_table: Option<Vec<u64>>,
     /// `is_cooling_device`: register a `devfreq-<name>` cooling device.
     pub is_cooling_device: bool,
+    /// Domain the monitor and deferred re-evaluation works run in
+    /// (#4011 S4). The callbacks are the registering driver's, so
+    /// the domain is the driver's to declare — a GPU devfreq device
+    /// declares DRIVER_2, as its service tasks do. `FRAME` (the
+    /// default) is unscoped, exactly as before. Declaring one is
+    /// the census audit: the governor and device callbacks must not
+    /// touch another domain's tagged heap, private slot or confined
+    /// BPF window.
+    pub domain: narf_lib::id::DomainId,
 }
 
 impl Default for DevfreqProfile {
@@ -250,6 +260,7 @@ impl Default for DevfreqProfile {
             timer: DevfreqTimer::Deferrable,
             freq_table: None,
             is_cooling_device: false,
+            domain: narf_lib::id::DomainId::FRAME,
         }
     }
 }
@@ -325,9 +336,9 @@ pub trait Governor: Send + Sync {
 struct Stats {
     total_trans: u32,
     /// `max_state * max_state`, `[from * max_state + to]`.
-    trans_table: Vec<u32>,
+    trans_table: TcbVec<u32>,
     /// Jiffies per level.
-    time_in_state: Vec<u64>,
+    time_in_state: TcbVec<u64>,
     last_update: u64,
 }
 
@@ -371,7 +382,7 @@ struct DevfreqState {
     /// The passive governor's notifier on its parent device.
     passive_nb: Option<u64>,
     /// `p_data->cpu_data_list`.
-    cpu_data: Vec<CpuData>,
+    cpu_data: TcbVec<CpuData>,
     /// Released: no callback runs any more.
     removed: bool,
 }
@@ -413,7 +424,7 @@ struct Regs {
     sysfs: Option<sysfs::Node>,
     user_min: Option<Arc<FreqQosRequest>>,
     user_max: Option<Arc<FreqQosRequest>>,
-    qos_nb: Vec<u64>,
+    qos_nb: TcbVec<u64>,
     opp_nb: Option<u64>,
     /// The cooling device and the handle it was registered under.
     cooling: Option<(
@@ -425,20 +436,23 @@ struct Regs {
 /// `struct devfreq`.
 pub struct Devfreq {
     /// `dev_name(devfreq->dev.parent)`, also the device's own name.
-    name: String,
+    name: TcbString,
     this: Weak<Devfreq>,
     dev: Arc<dyn DevfreqDevice>,
     opp_table: Arc<OppTable>,
     /// `freq_table[max_state]`, fixed at registration.
-    freq_table: Vec<u64>,
+    freq_table: TcbVec<u64>,
     data: GovernorData,
     is_cooling_device: bool,
+    /// Declared domain of the monitor/deferred works; see
+    /// [`DevfreqProfile::domain`].
+    domain: narf_lib::id::DomainId,
     /// The parent device's frequency QoS.
     qos: Arc<FreqQos>,
     /// `devfreq->lock`.
     mutex: Mutex<()>,
     state: IrqSafeSpinLock<DevfreqState>,
-    transition: IrqSafeSpinLock<Vec<(u64, TransitionNotifier)>>,
+    transition: IrqSafeSpinLock<TcbVec<(u64, TransitionNotifier)>>,
     deferred: IrqSafeSpinLock<Deferred>,
     next_id: AtomicU64,
     suspend_count: AtomicI32,
@@ -506,9 +520,9 @@ fn same_governor(a: &Arc<dyn Governor>, b: &Arc<dyn Governor>) -> bool {
 }
 
 /// `devfreq_list`, oldest first (Linux prepends; its walks are mirrored).
-static DEVICES: IrqSafeSpinLock<Vec<Arc<Devfreq>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<Arc<Devfreq>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `devfreq_governor_list`, newest first (`list_add`).
-static GOVERNORS: IrqSafeSpinLock<Vec<Arc<dyn Governor>>> = IrqSafeSpinLock::new(Vec::new());
+static GOVERNORS: IrqSafeSpinLock<TcbVec<Arc<dyn Governor>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// `devfreq_list_lock`'s serialising role (see the module docs).
 static LIST_LOCK: Mutex<()> = Mutex::new(());
 static INIT: narf_lib::sync::Once = narf_lib::sync::Once::new();
@@ -563,17 +577,21 @@ fn find_governor(name: &str) -> Option<Arc<dyn Governor>> {
 
 /// The registered governors, newest first.
 pub fn governors() -> Vec<Arc<dyn Governor>> {
-    GOVERNORS.lock().clone()
+    GOVERNORS.lock().iter().cloned().collect()
 }
 
 /// The registered devices, oldest first.
 pub fn devices() -> Vec<Arc<Devfreq>> {
-    DEVICES.lock().clone()
+    DEVICES.lock().iter().cloned().collect()
 }
 
 /// The device named `name`.
 pub fn find_device(name: &str) -> Option<Arc<Devfreq>> {
-    DEVICES.lock().iter().find(|d| d.name == name).cloned()
+    DEVICES
+        .lock()
+        .iter()
+        .find(|d| d.name.as_str() == name)
+        .cloned()
 }
 
 /// `devfreq_add_governor`: `-EINVAL` when the name is taken. Devices
@@ -653,9 +671,14 @@ struct DevfreqWork {
 
 impl DevfreqWork {
     /// Leak a new work running `f`.
-    fn leak(f: fn(WorkRef) -> WorkFuture, deferrable: bool, df: Weak<Devfreq>) -> usize {
+    fn leak(
+        f: fn(WorkRef) -> WorkFuture,
+        deferrable: bool,
+        df: Weak<Devfreq>,
+        domain: narf_lib::id::DomainId,
+    ) -> usize {
         let w: &'static DevfreqWork = Box::leak(Box::new(DevfreqWork {
-            dw: DelayedWork::new(WorkFn::Async(f), deferrable),
+            dw: DelayedWork::new_in_domain(WorkFn::Async(f), deferrable, domain),
             df,
         }));
         w as *const DevfreqWork as usize
@@ -712,7 +735,7 @@ fn monitor_run(r: WorkRef) -> WorkFuture {
     let addr = r.as_ptr() as usize;
     // SAFETY: running, so alive: a canceller frees only a pending work.
     let df = unsafe { DevfreqWork::at(addr) }.df.clone();
-    Box::pin(async move {
+    narf_scheduler::workqueue::work_future(async move {
         let keep = match df.upgrade() {
             None => false,
             Some(df) => {
@@ -762,7 +785,7 @@ fn deferred_run(r: WorkRef) -> WorkFuture {
     let addr = r.as_ptr() as usize;
     // SAFETY: running, so alive: a canceller frees only a pending work.
     let df = unsafe { DevfreqWork::at(addr) }.df.clone();
-    Box::pin(async move {
+    narf_scheduler::workqueue::work_future(async move {
         if let Some(df) = df.upgrade() {
             let g = df.lock().await;
             let mine = {
@@ -813,6 +836,11 @@ impl Devfreq {
     /// The device's name (`dev_name(devfreq->dev.parent)`).
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The declared domain of the monitor/deferred works.
+    pub fn domain(&self) -> narf_lib::id::DomainId {
+        self.domain
     }
 
     /// The device's OPP table.
@@ -1001,7 +1029,7 @@ impl Devfreq {
             if d.pending.is_some() {
                 return;
             }
-            let addr = DevfreqWork::leak(deferred_run, false, self.this.clone());
+            let addr = DevfreqWork::leak(deferred_run, false, self.this.clone(), self.domain);
             d.pending = Some(addr);
             addr
         };
@@ -1096,6 +1124,7 @@ impl Devfreq {
                 monitor_run,
                 st.timer == DevfreqTimer::Deferrable,
                 self.this.clone(),
+                self.domain,
             );
             st.monitor = Some(addr);
             (addr, st.polling_ms)
@@ -1517,12 +1546,13 @@ pub async fn devfreq_add_device(
     let max_state = freq_table.len();
     let initial = cfg.profile.initial_freq;
     let df = Arc::new_cyclic(|this| Devfreq {
-        name: cfg.name,
+        name: TcbString::copy_from_str(&cfg.name),
         this: this.clone(),
         dev,
-        freq_table,
+        freq_table: freq_table.into_iter().collect(),
         data: cfg.data,
         is_cooling_device: cfg.profile.is_cooling_device,
+        domain: cfg.profile.domain,
         qos: FreqQos::new(),
         mutex: Mutex::new(()),
         state: IrqSafeSpinLock::new(DevfreqState {
@@ -1542,17 +1572,25 @@ pub async fn devfreq_add_device(
             },
             stats: Stats {
                 total_trans: 0,
-                trans_table: alloc::vec![0; max_state * max_state],
-                time_in_state: alloc::vec![0; max_state],
+                trans_table: {
+                    let mut table = TcbVec::new();
+                    table.resize(max_state * max_state, 0);
+                    table
+                },
+                time_in_state: {
+                    let mut times = TcbVec::new();
+                    times.resize(max_state, 0);
+                    times
+                },
                 last_update: narf_time::timer::jiffies(),
             },
             user: None,
             passive_nb: None,
-            cpu_data: Vec::new(),
+            cpu_data: TcbVec::new(),
             removed: false,
         }),
         opp_table: table,
-        transition: IrqSafeSpinLock::new(Vec::new()),
+        transition: IrqSafeSpinLock::new(TcbVec::new()),
         deferred: IrqSafeSpinLock::new(Deferred::default()),
         next_id: AtomicU64::new(1),
         suspend_count: AtomicI32::new(0),
@@ -1591,7 +1629,7 @@ pub async fn devfreq_add_device(
         let mut r = df.regs.lock();
         r.user_min = Some(Arc::new(min));
         r.user_max = Some(Arc::new(max));
-        r.qos_nb = ids;
+        r.qos_nb = ids.into_iter().collect();
     }
     let started = match find_governor(&cfg.governor) {
         None => Err(FsError::InvalidData),
@@ -1758,7 +1796,8 @@ pub trait CpufreqSource: Send + Sync {
 static CPUFREQ: IrqSafeSpinLock<Option<Arc<dyn CpufreqSource>>> = IrqSafeSpinLock::new(None);
 /// The passive devices following the CPU (`CPUFREQ_TRANSITION_NOTIFIER`
 /// registrations).
-static CPUFREQ_FOLLOWERS: IrqSafeSpinLock<Vec<Weak<Devfreq>>> = IrqSafeSpinLock::new(Vec::new());
+static CPUFREQ_FOLLOWERS: IrqSafeSpinLock<TcbVec<Weak<Devfreq>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 
 /// Install (or remove) the cpufreq backend passive devices follow.
 pub fn set_cpufreq_source(src: Option<Arc<dyn CpufreqSource>>) {

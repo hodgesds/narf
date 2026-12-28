@@ -249,7 +249,8 @@ mod tests {
             state: state.clone(),
             events: events.clone(),
         };
-        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
         let result = invoke(&cap, || {
             map_prepared(&mut config, || {
                 events.borrow_mut().push((3, state.get()));

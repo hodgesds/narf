@@ -41,6 +41,8 @@
 
 extern crate alloc;
 
+#[cfg(any(test, feature = "kernel-test"))]
+mod creator;
 pub mod gdb;
 pub mod kallsyms;
 pub mod peek;

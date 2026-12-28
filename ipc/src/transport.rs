@@ -34,9 +34,8 @@
 //! signatures and their typed error variants; new code that wants
 //! transport-polymorphism uses the trait.
 
-use alloc::collections::VecDeque;
-
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbDeque;
 
 /// Generic transport seam for a bounded ring of `T`.
 ///
@@ -94,7 +93,7 @@ pub trait RingTransport<T>: Send + Sync {
 ///
 /// Not the right choice for hot-path IPC: every op takes a spinlock.
 pub struct VecRing<T> {
-    inner: IrqSafeSpinLock<VecDeque<T>>,
+    inner: IrqSafeSpinLock<TcbDeque<T>>,
     cap: usize,
 }
 
@@ -103,7 +102,7 @@ impl<T> VecRing<T> {
     pub fn new(cap: usize) -> Self {
         assert!(cap > 0, "VecRing capacity must be non-zero");
         Self {
-            inner: IrqSafeSpinLock::new(VecDeque::with_capacity(cap)),
+            inner: IrqSafeSpinLock::new(TcbDeque::new()),
             cap,
         }
     }

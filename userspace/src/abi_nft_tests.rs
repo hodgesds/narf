@@ -99,17 +99,18 @@ fn waiting(fd: u64) -> Result<Vec<(u16, i64)>, &'static str> {
     let mut replies = Vec::new();
     // More than the connections that earlier tests can have left.
     for _ in 0..5000 {
-        let mut reply = [0u8; 512];
-        let args = a3(fd, reply.as_mut_ptr() as u64, 512, MSG_DONTWAIT);
-        match call(Syscall::SocketRecv.raw(), args) {
-            Some(n) if n >= 20 => {
-                let kind = u16::from_ne_bytes([reply[4], reply[5]]);
-                let errno = [reply[16], reply[17], reply[18], reply[19]];
-                let errno = i64::from(i32::from_ne_bytes(errno));
-                replies.push((kind, if kind == NLMSG_ERROR { errno } else { 0 }));
-            }
+        let mut datagram = alloc::vec![0u8; 8192];
+        let args = a3(fd, datagram.as_mut_ptr() as u64, 8192, MSG_DONTWAIT);
+        let n = match call(Syscall::SocketRecv.raw(), args) {
+            Some(n) if n >= 20 => n as usize,
             Some(EAGAIN) => return Ok(replies),
             _ => return Err("reading an nfnetlink answer failed"),
+        };
+        for reply in narf_net::netlink_dump::messages(&datagram[..n]) {
+            let kind = u16::from_ne_bytes([reply[4], reply[5]]);
+            let errno = [reply[16], reply[17], reply[18], reply[19]];
+            let errno = i64::from(i32::from_ne_bytes(errno));
+            replies.push((kind, if kind == NLMSG_ERROR { errno } else { 0 }));
         }
     }
     Err("an nfnetlink answer did not end")
@@ -501,6 +502,7 @@ fn smoke_abi_nft_filters_broadcast_copies() -> TestResult {
     const IPPROTO_IP: u64 = 0;
     const IP_MULTICAST_IF: u64 = 32;
     with_hooks(|| {
+        let _devices = broadcast_devices()?;
         let [(family, mut addr), _] = loopback(47_125);
         let on = |call_nr: Syscall, fd: u64, addr: &[u8]| {
             let args = a2(fd, addr.as_ptr() as u64, addr.len() as u64);
@@ -514,7 +516,9 @@ fn smoke_abi_nft_filters_broadcast_copies() -> TestResult {
         let sender = socket(family, SOCK_DGRAM, 0)?;
         let one = 1u32.to_ne_bytes();
         let args = a4(sender, SOL_SOCKET, SO_BROADCAST, one.as_ptr() as u64, 4);
-        let _ = call(Syscall::SocketSetSockOpt.raw(), args);
+        if call(Syscall::SocketSetSockOpt.raw(), args) != Some(0) {
+            return Err("SO_BROADCAST failed");
+        }
         addr[4..8].fill(255);
         if on(Syscall::SocketConnect, sender, &addr) != Some(0) {
             return Err("connect to the broadcast address failed");

@@ -16,11 +16,11 @@ use crate::netfilter::{
     conntrack, filter, namespace, HookPoint, NetfilterAdminHandle, NetfilterRights, PktCtx,
     Verdict, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFPROTO_UNSPEC,
 };
+use crate::netlink_dump::{messages, Dump, NoSocket, GOODSIZE};
 use crate::netlink_netfilter::{
     answer, build_replies_authorized, frame, push_attr, push_string_attr, Alone, Answer, Sender,
     NFNL_SUBSYS_NFTABLES, NLMSG_DONE, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_DUMP_INTR, NLM_F_ECHO, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE,
-    NLM_F_REQUEST,
+    NLM_F_ECHO, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 use crate::netlink_nft::*;
 use crate::nft_expr::Expr;
@@ -288,6 +288,7 @@ impl Nft {
             PktCtx::new_ipv4_ref(hook, "", "", packet)
         };
         let mut ctx = ctx.with_net_ns(self.ns);
+        let _ = conntrack::conntrack_in(&mut ctx);
         match hook {
             HookPoint::PreRouting => filter::filter_prerouting(&mut ctx),
             HookPoint::LocalIn => filter::filter_input(&mut ctx),
@@ -366,6 +367,30 @@ pub(crate) fn drop_all(ns: u64, family: u8, num: u32) -> bool {
             family,
             2,
             &chain("all", Some((num, 0)), Some(NF_DROP)),
+        ),
+    ]);
+    let admin = NetfilterAdminHandle::for_request(ns);
+    build_replies_authorized(ns, &request, Some(&admin)).is_empty()
+}
+
+/// Give namespace `ns` a table of family inet with a rule at the input hook that
+/// reads `ct state`, so that its connections are tracked.
+pub(crate) fn read_state(ns: u64) -> bool {
+    let request = batch(&[
+        message(NFT_MSG_NEWTABLE, NLM_F_CREATE, NFPROTO_INET, 1, &table()),
+        message(
+            NFT_MSG_NEWCHAIN,
+            NLM_F_CREATE,
+            NFPROTO_INET,
+            2,
+            &chain("in", Some((1, 0)), None),
+        ),
+        message(
+            NFT_MSG_NEWRULE,
+            APPEND,
+            NFPROTO_INET,
+            3,
+            &rule("in", &[ct_state()]),
         ),
     ]);
     let admin = NetfilterAdminHandle::for_request(ns);
@@ -1549,11 +1574,18 @@ fn rule_counter(rules: &[Vec<u8>]) -> Option<(u64, u64)> {
     Some((number(2)?, number(1)?))
 }
 
+/// The messages of the next datagram of `dump`.
+fn fill(dump: &mut Dump) -> Vec<Vec<u8>> {
+    let datagram = dump.next_datagram(0, 0, false, &NoSocket);
+    messages(&datagram.messages).map(<[u8]>::to_vec).collect()
+}
+
 /// `netlink_dump`: a listing is made in pieces as it is read, each from the
 /// ruleset of its moment. In between it keeps none, and when it is no longer
-/// the one that the listing began with, the messages say so
+/// the one that the piece before was made from, the next message says so
 /// (`nl_dump_check_consistent`).
 fn nft_listing_in_pieces() -> TestResult {
+    const NLM_F_DUMP_INTR: u16 = 0x10;
     const NO_DUMP: TestResult = TestResult::Fail("a dump is no listing");
     let nft = Nft::with_input(0x7566_7730);
     let start = |kind: u16, attrs: &Attrs| {
@@ -1572,8 +1604,8 @@ fn nft_listing_in_pieces() -> TestResult {
     let Some(mut dump) = start(NFT_MSG_GETRULE, &Attrs::new()) else {
         return NO_DUMP;
     };
-    let seen = dump.fill(&Alone);
-    kt_assert!(!dump.ended() && seen.len() < 100);
+    let mut seen = fill(&mut dump);
+    kt_assert!(!dump.ended() && !seen.is_empty() && seen.len() <= GOODSIZE / 200);
     let marks = NLM_F_MULTI | NLM_F_APPEND;
     kt_assert!(seen.iter().all(|rule| flags(rule) == marks));
 
@@ -1582,15 +1614,19 @@ fn nft_listing_in_pieces() -> TestResult {
     kt_assert!(old.upgrade().is_none());
     let mut rest = Vec::new();
     while !dump.ended() {
-        rest.append(&mut dump.fill(&Alone));
+        rest.append(&mut fill(&mut dump));
     }
     let done = rest.pop().unwrap_or_default();
-    kt_assert_eq!(seen.len() + rest.len(), 301);
-    let marks = marks | NLM_F_DUMP_INTR;
-    kt_assert!(rest.iter().all(|rule| flags(rule) == marks));
-    kt_assert_eq!(flags(&done), NLM_F_MULTI | NLM_F_DUMP_INTR);
+    kt_assert_eq!(flags(&rest[0]), marks | NLM_F_DUMP_INTR);
+    kt_assert!(rest[1..].iter().all(|rule| flags(rule) == marks));
+    kt_assert_eq!(flags(&done), NLM_F_MULTI);
     kt_assert_eq!(&done[16..20], &[0; 4]);
-    kt_assert!(dump.fill(&Alone).is_empty());
+    seen.append(&mut rest);
+    let handles: Vec<_> = seen
+        .iter()
+        .map(|rule| attr(&rule[20..], NFTA_RULE_HANDLE).map(<[u8]>::to_vec))
+        .collect();
+    kt_assert!(handles.len() == 301 && handles.is_sorted_by(|a, b| a < b));
 
     // A set takes as many messages, each beginning behind the last key.
     let numbers = set("s", 1, 0, 4);
@@ -1608,12 +1644,12 @@ fn nft_listing_in_pieces() -> TestResult {
     let Some(mut dump) = start(NFT_MSG_GETSETELEM, &of) else {
         return NO_DUMP;
     };
-    let mut listed = dump.fill(&Alone);
+    let mut listed = fill(&mut dump);
     kt_assert!(!dump.ended());
     let other = set("other", 1, 0, 4);
     kt_assert_eq!(nft.call(NFT_MSG_NEWSET, NLM_F_CREATE, &other), 0);
     while !dump.ended() {
-        listed.append(&mut dump.fill(&Alone));
+        listed.append(&mut fill(&mut dump));
     }
     kt_assert!(listed.len() > 3);
     let sum: usize = listed
@@ -1626,12 +1662,12 @@ fn nft_listing_in_pieces() -> TestResult {
     let Some(mut dump) = start(NFT_MSG_GETSETELEM, &of) else {
         return NO_DUMP;
     };
-    dump.fill(&Alone);
+    fill(&mut dump);
     let gone = Attrs::new()
         .str(NFTA_SET_TABLE, "t")
         .str(NFTA_SET_NAME, "s");
     kt_assert_eq!(nft.call(NFT_MSG_DELSET, 0, &gone), 0);
-    let end = dump.fill(&Alone);
+    let end = fill(&mut dump);
     kt_assert!(dump.ended() && end.len() == 1);
     kt_assert_eq!(&end[0][16..20], &(-ENOENT).to_ne_bytes());
     TestResult::Pass
@@ -1979,9 +2015,12 @@ fn nft_chains_run_around_tracking_and_translation() -> TestResult {
     };
     let pass = |packet: &mut Vec<u8>, from: &str, to: &str| {
         let mut ctx = PktCtx::new_ipv4(HookPoint::PreRouting, from, "", packet).with_net_ns(nft.ns);
+        ctx.csum_unnecessary = true;
         let accepted = crate::netfilter::nf_dispatch(&mut ctx) == Verdict::Accept;
-        let mut ctx =
-            PktCtx::new_ipv4(HookPoint::PostRouting, from, to, packet).with_net_ns(nft.ns);
+        let ct = ctx.ct.take();
+        let mut ctx = PktCtx::new_ipv4(HookPoint::PostRouting, from, to, packet)
+            .with_net_ns(nft.ns)
+            .with_conntrack(ct);
         accepted && crate::netfilter::nf_dispatch(&mut ctx) == Verdict::Accept
     };
     let mut syn = segment(REMOTE, SERVER, 0x02);
@@ -2005,6 +2044,7 @@ fn nft_chains_run_around_tracking_and_translation() -> TestResult {
     let packet = ipv6(6, &tcp(80)[20..]);
     let mut ctx =
         PktCtx::new_ipv6_ref(HookPoint::PreRouting, "lan", "", &packet).with_net_ns(nft.ns);
+    ctx.csum_unnecessary = true;
     kt_assert_eq!(crate::netfilter::nf_dispatch(&mut ctx), Verdict::Accept);
     let seen = counted(&["untracked", "raw", "new"]);
     kt_assert_eq!(seen, alloc::vec![4, 0, 2]);

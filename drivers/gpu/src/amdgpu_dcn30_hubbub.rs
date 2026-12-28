@@ -396,7 +396,7 @@ mod tests {
                 writes: Vec::new(),
                 stuck: None,
             },
-            Cap::bootstrap(),
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)"),
         )
     }
     fn set() -> WatermarkSet {

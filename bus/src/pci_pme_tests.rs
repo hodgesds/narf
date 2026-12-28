@@ -18,7 +18,8 @@ fn native_pme_words_preserve_power_and_current_endpoint_authority() -> TestResul
     cfg.write32(0x34, 0x80);
     cfg.write32(0x80, 0x4803_0001); // PM version3, PME D0+D3hot, capID1
     cfg.write32(0x84, 0xa55a_5c03); // D3hot plus unrelated PMCSR and data word
-    let write = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let write = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let read: Cap<crate::BusDeviceCap, Read> = match write.derive() {
         Ok(cap) => cap,
         Err(_) => return TestResult::Fail("could not derive current endpoint Read authority"),
@@ -82,7 +83,8 @@ fn malformed_or_unavailable_native_pm_capabilities_never_arm() -> TestResult {
     cfg.write32(0x34, 0x80);
     cfg.write32(0x80, 0xffff_0001);
     cfg.write32(0x84, 0);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     if pme::arm(&cap, &endpoint, WakeState::D0) != Err(PmeError::Unavailable)
         || cfg.read32(0x84) != 0
     {

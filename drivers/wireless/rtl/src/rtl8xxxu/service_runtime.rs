@@ -334,7 +334,7 @@ impl<C: ControlIo, B: packet_transport::Io, E: Environment> Service<C, B, E> {
             return Err(Error::Profile);
         }
         if candidate.channel() != self.channel()? {
-            self.select_channel(candidate.channel()).await?;
+            crate::future_heap::build(|| self.select_channel(candidate.channel())).await?;
         }
         if !self.cache.iter().any(|entry| {
             entry.candidate.bssid() == bssid
@@ -345,7 +345,7 @@ impl<C: ControlIo, B: packet_transport::Io, E: Environment> Service<C, B, E> {
             // transition it needs a new genuine target response; an older
             // display entry alone cannot authorize authentication.
             if candidate.probe_response() {
-                self.probe_current(ssid, &[], 0, false).await?;
+                crate::future_heap::build(|| self.probe_current(ssid, &[], 0, false)).await?;
             }
             let deadline = self.now()?.checked_add(2_000).ok_or(Error::State)?;
             for _ in 0..20_000 {
@@ -404,10 +404,7 @@ impl<C: ControlIo, B: packet_transport::Io, E: Environment> Service<C, B, E> {
             armed: true,
         };
         let result = async {
-            self.station
-                .as_mut()
-                .unwrap()
-                .begin(now)
+            crate::future_heap::build(|| self.station.as_mut().unwrap().begin(now))
                 .await
                 .map_err(Error::Station)?;
             // Independent bounded iteration count also terminates a stalled
@@ -421,12 +418,11 @@ impl<C: ControlIo, B: packet_transport::Io, E: Environment> Service<C, B, E> {
                         .take()
                         .or_else(|| environment.fresh_nonce().ok())
                 };
-                self.station
-                    .as_mut()
-                    .unwrap()
-                    .step_with_nonce(now, nonce)
-                    .await
-                    .map_err(Error::Station)?;
+                crate::future_heap::build(|| {
+                    self.station.as_mut().unwrap().step_with_nonce(now, nonce)
+                })
+                .await
+                .map_err(Error::Station)?;
                 if self.connected_peer().is_some() {
                     return Ok(());
                 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Retained RTL8852B/RTL8852C polling RXQ/RPQ ownership. No IRQ or NIC
@@ -12,7 +14,7 @@ use super::{
     rx_packet::{Assembler, Event, BUFFER_SIZE},
 };
 use alloc::vec::Vec;
-use narf_io::{alloc_coherent_masked, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 
 const DMA_MASK: u64 = (1 << 40) - 1;
@@ -45,13 +47,19 @@ struct Ring {
     wp: u16,
 }
 impl Ring {
-    fn allocate(regs: RxRingRegs, depth: u16, chip: ChipId) -> Result<Self, Error> {
-        let descriptors =
-            alloc_coherent_masked(usize::from(depth) * 8, DomainId::DRIVER_0, DEVICE_DMA_MASK)
-                .map_err(|_| Error::Memory)?;
+    fn allocate(
+        dma: &narf_io::DmaDevice,
+        regs: RxRingRegs,
+        depth: u16,
+        chip: ChipId,
+    ) -> Result<Self, Error> {
+        let descriptors = dma
+            .alloc_coherent_masked(usize::from(depth) * 8, DomainId::DRIVER_0, DEVICE_DMA_MASK)
+            .map_err(|_| Error::Memory)?;
         let mut buffers = Vec::with_capacity(depth as usize);
         for slot in 0..depth {
-            let buffer = alloc_coherent_masked(BUFFER_SIZE, DomainId::DRIVER_0, DEVICE_DMA_MASK)
+            let buffer = dma
+                .alloc_coherent_masked(BUFFER_SIZE, DomainId::DRIVER_0, DEVICE_DMA_MASK)
                 .map_err(|_| Error::Memory)?;
             let bd = descriptor(buffer.dma_addr().raw(), BUFFER_SIZE)?;
             // SAFETY: fresh owned allocations; slot is below depth and each
@@ -265,13 +273,11 @@ impl Rx {
         let chip = self.chip;
         let c = chip == ChipId::Rtl8852C;
         stopped(io, chip)?;
-        if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain {
-            return Err(power::Error::Unsupported.into());
-        }
+        let dma = io.dma_device()?;
         let regs = addr_set_for_chip(chip).rx;
         self.rings = Some([
-            Ring::allocate(regs[0], depth, chip)?,
-            Ring::allocate(regs[1], depth, chip)?,
+            Ring::allocate(&dma, regs[0], depth, chip)?,
+            Ring::allocate(&dma, regs[1], depth, chip)?,
         ]);
         // LTR follows the actual PCIe DEVCTL2 value; no caller boolean can
         // invent host permission. The existing bounded/cycle-checked walker

@@ -77,6 +77,48 @@ fn note_fault_event(frame: &TrapFrame, addr: u64, note: impl FnOnce()) {
     });
 }
 
+/// Run `serve`, which resolves the page fault of `frame` at `addr` and may sleep,
+/// so that the software events that count the fault have both.
+fn serve_fault<R>(frame: &TrapFrame, addr: u64, serve: impl FnOnce() -> R) -> R {
+    if !narf_lib::perf::enabled() {
+        return serve();
+    }
+    let state = interrupted_state(frame);
+    narf_userspace::perf_event::with_fault(&state, addr, serve)
+}
+
+/// `do_breakpoint`, `do_watchpoint` and `try_step_suspended_breakpoints` for the
+/// exception `ec` that the running task took in user mode: perf events count
+/// their breakpoints, and the task goes on past them by a step without any. A
+/// breakpoint of its tracer's is for the tracer to get past. Returns whether that
+/// was all, with no signal for the exception itself.
+fn serve_debug_exception(frame: &mut TrapFrame, ec: u64, esr: u64, far: u64) -> bool {
+    use narf_arch::aarch64::debug;
+    use narf_scheduler::stackful::with_current_user_debug;
+    /// `DBG_SPSR_SS`.
+    const SPSR_SS: u64 = 1 << 21;
+    /// `ESR_ELx_WNR`.
+    const WNR: u64 = 1 << 6;
+    let watch = ec == EC_WATCHPT_LOW;
+    let hits = match ec {
+        EC_SOFTSTP_LOW => {
+            return with_current_user_debug(debug::TaskDebug::stepped_over).unwrap_or(false);
+        }
+        EC_BREAKPT_LOW => debug::breakpoints_at(frame.elr),
+        EC_WATCHPT_LOW => debug::watchpoints_at(far, esr & WNR != 0),
+        _ => return false,
+    };
+    if hits.perf != 0 {
+        narf_userspace::perf_event::on_user_breakpoints(hits.perf, &interrupted_state(frame));
+    }
+    // Also past one that is nobody's.
+    if hits.perf != 0 || !hits.task {
+        let _ = with_current_user_debug(|task| task.step_over(watch));
+        frame.spsr |= SPSR_SS;
+    }
+    !hits.task
+}
+
 /// Count a page fault of the running task that was healed without I/O.
 fn account_minor_fault() {
     narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
@@ -394,8 +436,9 @@ const FSC_ALIGNMENT: u64 = 0b10_0001;
 ///   vector 1.
 /// - BREAKPT_LOW / WATCHPT_LOW → `breakpoint_handler` / `do_watchpoint` and
 ///   ptrace's `ptrace_hbptriggered`: SIGTRAP/TRAP_HWBKPT at the PC / FAR →
-///   `narf_userspace::SYNC_HW_BREAKPOINT`. Only a task's ptrace
-///   breakpoints, watchpoints and stepping arm these, all EL0-only.
+///   `narf_userspace::SYNC_HW_BREAKPOINT`. These are for a task's own
+///   breakpoints, watchpoints and stepping, all EL0-only;
+///   [`serve_debug_exception`] has taken what is perf's.
 const fn el0_signal_route(ec: u64, esr: u64, far: u64, pc: u64, sp: u64) -> Option<(u64, u64)> {
     match ec {
         EC_DATA_ABORT_LOWER_EL | EC_INSTRUCTION_ABORT_LOWER_EL => {
@@ -429,9 +472,8 @@ enum HealOutcome {
     /// The address is mapped but its backing file refused the page
     /// (`VM_FAULT_SIGBUS`): SIGBUS/BUS_ADRERR.
     Bus,
-    /// There was no room at a cgroup's limit, and the task was signalled: deliver
-    /// what signals there are, and re-execute the instruction. Only for an abort
-    /// from EL0.
+    /// There was no memory, and the task was signalled: deliver what signals there
+    /// are, and re-execute the instruction. Only for an abort from EL0.
     Refused,
 }
 
@@ -597,6 +639,15 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         el0_far = unsafe { sysreg::read_far_el1() };
     }
 
+    if from_el0 && serve_debug_exception(frame, ec, esr, el0_far) {
+        // perf_sigtrap
+        let mut ctx = Aarch64TrapContext::from_svc(frame);
+        if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
+            hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
+        }
+        return;
+    }
+
     // A user exception nothing healed raises the user's signal through the
     // same hook x86 uses (Linux `el0t_64_sync_handler`), instead of taking the
     // fatal path: handlers run, and with none installed the default action
@@ -680,11 +731,51 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // the healing arm above so a demand-paged buffer isn't silently
         // zeroed.
         if let Some(rec) = narf_memory::bpf_extable::try_recover(frame.elr) {
-            // One label per program, no per-fault-site stub.
-            if !rec.zero_reg.is_none() {
-                zero_trap_frame_gpr(frame, rec.zero_reg.0);
+            // A resume PC that is not instruction-aligned would eret
+            // straight into a PC-alignment fault (ESR EC=0x22,
+            // FAR=ELR odd — the wild-PC shape seen in CI); refuse it
+            // and take the fatal path with the original frame instead.
+            if rec.resume_pc & 0b11 == 0 {
+                // One label per program, no per-fault-site stub.
+                if !rec.zero_reg.is_none() {
+                    zero_trap_frame_gpr(frame, rec.zero_reg.0);
+                }
+                frame.elr = rec.resume_pc;
+                return;
             }
-            frame.elr = rec.resume_pc;
+            let _ = writeln!(
+                TrapWriter,
+                "aarch64: refusing misaligned BPF resume PC {:#x} from ELR {:#x}",
+                rec.resume_pc, frame.elr
+            );
+        }
+
+        // Domain-enforcement fault containment (#4011 S2, aarch64 parity
+        // with the x86_64 hook): a module inside its domain scope that
+        // touched another domain's tagged memory takes a synchronous MTE
+        // tag-check fault; resume at the entry trampoline, which
+        // quarantines the module, instead of panicking the kernel.
+        // Placement mirrors x86_64: after every legitimate recovery
+        // surface (demand paging, COW, BPF extable) and before
+        // `probe::consume`, whose single-shot latch a contained fault
+        // must not consume. The classifier (tag-check DFSC only; FRAME
+        // and BPF refused) and the armed-entry match (owner task, open
+        // domain, PC inside the module image) are the gate — builtins,
+        // BPF and non-enforcement faults fall through unchanged to the
+        // panic surface. The frame has no SP slot (`RESTORE_ALL_GPRS`
+        // ends on the interrupted stack), so the recovery SP rides in
+        // the `x9` slot and the recovery label adopts it as SP; the
+        // vector-saved SCTLR/GCR restore puts TCF back to the mode the
+        // module faulted in before the `eret`.
+        if let Some((resume_pc, recovery_sp)) = narf_arch::aarch64::domain_fault::recover(
+            narf_scheduler::current_task_id().raw(),
+            narf_arch::current_domain_byte(),
+            frame.elr,
+            esr,
+            far,
+        ) {
+            frame.elr = resume_pc;
+            frame.x9 = recovery_sp;
             return;
         }
 
@@ -696,9 +787,16 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // instead of taking the fatal path. `consume` returns 0 when no probe
         // is armed, so ordinary kernel bugs still fall through to the printer.
         let recovery = narf_arch::aarch64::probe::consume(esr);
-        if recovery != 0 {
+        if recovery != 0 && recovery & 0b11 == 0 {
             frame.elr = recovery;
             return;
+        }
+        if recovery != 0 {
+            let _ = writeln!(
+                TrapWriter,
+                "aarch64: refusing misaligned probe recovery PC {recovery:#x} from ELR {:#x}",
+                frame.elr
+            );
         }
         // No entry / no armed probe — fatal, by design. A missing BPF entry is
         // a JIT bug, and resuming anyway would turn it into a corrupt register.
@@ -706,9 +804,10 @@ fn dispatch_sync(frame: &mut TrapFrame) {
 
     // The exit call at the end of a panic or of the kernel tests, with no
     // hypervisor to take it: step over it (`signal_exit` then returns).
-    if ec == EC_UNKNOWN && !from_el0 {
+    if ec == EC_UNKNOWN && !from_el0 && frame.elr & 0b11 == 0 {
         // SAFETY: the CPU has just fetched and refused this very instruction,
-        // so its address is mapped, aligned and readable at EL1.
+        // so its address is mapped, aligned and readable at EL1. The
+        // alignment check keeps a wild ELR from faulting this read.
         let insn = unsafe { (frame.elr as *const u32).read_volatile() };
         if insn == narf_arch::aarch64::SEMIHOSTING_HLT {
             frame.elr += 4;
@@ -775,11 +874,13 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
         }
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
-            let r = crate::bare::reclaim_wait::demand_page(&as_arc, v, from_el0);
+            let r = serve_fault(frame, far, || {
+                crate::bare::reclaim_wait::demand_page(&as_arc, v, from_el0)
+            });
             if r.is_ok() {
                 return HealOutcome::Healed;
             }
-            if from_el0 && crate::bare::reclaim_wait::refused_at_limit(r) {
+            if from_el0 && crate::bare::reclaim_wait::refused_for_now(r) {
                 return HealOutcome::Refused;
             }
             // The file refused a mapped page: SIGBUS, never a stack grow.
@@ -813,14 +914,23 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
     if is_write && is_perm_fault {
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
-            let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v);
+            let split = crate::bare::reclaim_wait::split_shared_page(&as_arc, v, from_el0);
+            if from_el0 && crate::bare::reclaim_wait::refused_for_now(split) {
+                return HealOutcome::Refused;
+            }
             // The file refused the store (`page_mkwrite`).
             bus |= split == Err(narf_memory::AddressSpaceError::Bus);
             if split.is_ok() {
                 // SAFETY: same identity-map argument; the region was just
                 // touched by the split.
-                let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
-                if remap_ok {
+                let remapped = unsafe { as_arc.remap_page(v) };
+                // A page of a shared file can leave the mapping between this fault
+                // and the remap, or the mapping can go: the retried access faults
+                // again and finds that out.
+                if remapped == Err(narf_memory::AddressSpaceError::Unmapped) {
+                    return HealOutcome::Healed;
+                }
+                if remapped.is_ok() {
                     // A COW split heals without I/O: a minor fault.
                     note_fault_event(frame, far, account_minor_fault);
                     if from_el0 {

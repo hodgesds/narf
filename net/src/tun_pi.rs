@@ -13,6 +13,7 @@
 //! are here too; the `/dev/net/tun` chardev says who asks ([`TunCaller`]).
 
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbVec;
 
 /// `IFF_TUN`: IP packet device.
 pub const IFF_TUN: u16 = 0x0001;
@@ -454,7 +455,7 @@ const INVALID_ID: u32 = u32::MAX;
 #[derive(Clone, Debug)]
 struct TunDev {
     id: u64,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     kind: TunKind,
     flags: u16,
     persist: bool,
@@ -462,10 +463,10 @@ struct TunDev {
     group: u32,
     /// `tun->numqueues`: the files attached.
     numqueues: u32,
-    queue: Vec<Vec<u8>>,
+    queue: TcbVec<Vec<u8>>,
 }
 
-static DEVS: IrqSafeSpinLock<Vec<TunDev>> = IrqSafeSpinLock::new(Vec::new());
+static DEVS: IrqSafeSpinLock<TcbVec<TunDev>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_DEVS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -535,8 +536,8 @@ pub fn tun_set_iff(
     caller: &TunCaller<'_>,
 ) -> Result<(u64, String), i32> {
     let _rtnl = crate::rtnl::rtnl_lock();
-    if iface::lookup_in(caller.net_ns_id, name_template).is_some() {
-        return tun_attach(name_template, flags, caller);
+    if let Some(dev) = iface::dev_get_by_name(caller.net_ns_id, name_template) {
+        return tun_attach(&dev.name, flags, caller);
     }
     if !caller.net_admin {
         return Err(EPERM);
@@ -569,8 +570,7 @@ pub fn tun_set_iff(
         // Linux); the registry carries the zero address.
         TunKind::Tun => [0; 6],
     };
-    // `dev_get_valid_name`. NARF names are unique across namespaces: one that
-    // another namespace uses is taken (-EEXIST).
+    // `dev_get_valid_name`.
     let name =
         iface::try_register_with_context(caller.net_ns_id, template, mac, id, tun_xmit_ctx, 0)?;
     iface::set_send_info(&name, id, tun_hard_start_xmit);
@@ -589,20 +589,20 @@ pub fn tun_set_iff(
         let mut g = DEVS.lock();
         g.push(TunDev {
             id,
-            name: name.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
             kind,
             flags,
             persist: false,
             owner: INVALID_ID,
             group: INVALID_ID,
             numqueues: 1,
-            queue: Vec::new(),
+            queue: TcbVec::new(),
         });
         NR_DEVS.store(g.len(), Ordering::Release);
     }
     // `register_netdevice`: the device as it is once set up.
     netlink_route::rtmsg_ifinfo(caller.net_ns_id, &name, netlink_route::RTM_NEWLINK);
-    Ok((id, name))
+    Ok((id, String::from(&*iface::ifname_of(&name))))
 }
 
 /// The half of `tun_set_iff` for a device that exists, with `tun_attach`.
@@ -637,10 +637,16 @@ fn tun_attach(name: &str, flags: u16, caller: &TunCaller<'_>) -> Result<(u64, St
         dev.flags = flags;
     }
     dev.numqueues += 1;
-    let name = dev.name.clone();
+    let name = String::from(dev.name.as_str());
     drop(g);
     update_carrier(id);
-    Ok((id, name))
+    Ok((id, String::from(&*iface::ifname_of(&name))))
+}
+
+/// The name that programs see of the device `id` (`TUNGETIFF`).
+pub fn tun_name(id: u64) -> Option<String> {
+    let name = String::from(DEVS.lock().iter().find(|d| d.id == id)?.name.as_str());
+    Some(String::from(&*iface::ifname_of(&name)))
 }
 
 /// `netif_carrier_on` for a device with a file attached, `netif_carrier_off`
@@ -651,7 +657,7 @@ fn update_carrier(id: u64) {
         DEVS.lock()
             .iter()
             .find(|d| d.id == id)
-            .map(|d| (d.name.clone(), d.numqueues != 0))
+            .map(|d| (String::from(d.name.as_str()), d.numqueues != 0))
     };
     while let Some((name, carrier)) = attached() {
         iface::set_link_metadata(&name, carrier, None, None);
@@ -707,7 +713,11 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     if !active() {
         return;
     }
-    let names: Vec<String> = DEVS.lock().iter().map(|d| d.name.clone()).collect();
+    let names: Vec<String> = DEVS
+        .lock()
+        .iter()
+        .map(|d| String::from(d.name.as_str()))
+        .collect();
     for name in names {
         if iface::lookup_in(net_ns_id, &name).is_some() {
             let _ = tun_delete(&name);
@@ -879,7 +889,11 @@ pub fn tun_write(id: u64, packet: &[u8]) -> Result<usize, i32> {
 /// Every tun/tap device, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let names: Vec<String> = DEVS.lock().iter().map(|d| d.name.clone()).collect();
+    let names: Vec<String> = DEVS
+        .lock()
+        .iter()
+        .map(|d| String::from(d.name.as_str()))
+        .collect();
     for name in names {
         let _ = tun_delete(&name);
     }

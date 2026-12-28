@@ -117,7 +117,8 @@ impl Owner {
             let grant = ht::Source::Verified {
                 bytes,
                 signer: Some([0x85; 32]),
-                cap: Cap::<FirmwareBlob, Read>::bootstrap(),
+                cap: Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+                    .expect("creator-gated mint (#1538)"),
             }
             .load(facts)?;
             grant.readback(&model)?;
@@ -431,7 +432,8 @@ fn smoke_ar9285_channel_v2_grants_bind_actual_calibration_and_all_occupied_rules
     let fa = facts(&a);
     let fb = facts(&b);
     let bytes = ht::tests::record(&fa, 255);
-    let cap = Cap::<FirmwareBlob, Read>::bootstrap();
+    let cap = Cap::<FirmwareBlob, Read>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     if (ht::Source::Verified {
         bytes: bytes.clone(),
         signer: Some([0x85; 32]),

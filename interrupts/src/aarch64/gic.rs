@@ -1073,7 +1073,7 @@ mod acpi_probe_tests {
     fn smoke_acpi_gic_description() -> TestResult {
         // QEMU virt ACPI shape: GICv3, GICR discovery range, two GICC.
         let madt = MadtGic {
-            cpu_interfaces: alloc::vec![
+            cpu_interfaces: [
                 Gicc {
                     flags: GICC_ENABLED | GICC_GICR_VALID,
                     gicr_base_address: 0x080A_0000,
@@ -1086,18 +1086,22 @@ mod acpi_probe_tests {
                     mpidr: 1,
                     ..Gicc::default()
                 },
-            ],
+            ]
+            .into_iter()
+            .collect(),
             distributor: Some(Gicd {
                 gic_id: 0,
                 physical_base_address: 0x0800_0000,
                 system_vector_base: 0,
                 gic_version: 3,
             }),
-            redistributors: alloc::vec![Gicr {
+            redistributors: [Gicr {
                 discovery_range_base_address: 0x080A_0000,
                 discovery_range_length: 0x00F6_0000,
-            }],
-            translators: alloc::vec![],
+            }]
+            .into_iter()
+            .collect(),
+            translators: narf_lib::tcb_arena::TcbVec::new(),
         };
         let Some(d) = acpi_description(&madt, true, 0) else {
             return TestResult::Fail("usable MADT GIC refused");

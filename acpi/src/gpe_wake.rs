@@ -10,7 +10,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::GpeBlockInfo;
 
@@ -78,7 +78,8 @@ impl Slot {
     }
 }
 
-static CONTROL: IrqSafeSpinLock<[Slot; MAX_GPES]> = IrqSafeSpinLock::new([Slot::EMPTY; MAX_GPES]);
+static CONTROL: SharedRegistryLock<[Slot; MAX_GPES]> =
+    SharedRegistryLock::new([Slot::EMPTY; MAX_GPES]);
 static ARMED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 // FADT parsing is a boot-time operation. Tokens also retain the exact block
 // identity so a reparse can never make cleanup target a different register.
@@ -805,7 +806,7 @@ struct TestPorts {
 }
 
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
-static TEST_PORTS: IrqSafeSpinLock<Option<TestPorts>> = IrqSafeSpinLock::new(None);
+static TEST_PORTS: SharedRegistryLock<Option<TestPorts>> = SharedRegistryLock::new(None);
 
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
 #[derive(Copy, Clone)]

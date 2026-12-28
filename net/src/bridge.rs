@@ -31,15 +31,16 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use crate::tcb_map::TcbMap;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbString};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::iface::{self, NetIfaceSnapshot};
+use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps, RtnlSlaveOps};
@@ -49,6 +50,7 @@ mod port;
 mod stp;
 mod sysfs;
 pub(crate) use port::{default_pvid, port_info, set_port_attrs, set_port_state};
+pub(crate) use sysfs::renamed as sysfs_renamed;
 pub use sysfs::{
     brport_sysfs_show, brport_sysfs_store, install_port_sysfs_hook, BRPORT_SYSFS_ATTRS,
 };
@@ -137,8 +139,8 @@ pub const BR_STATE_BLOCKING: u8 = 4;
 
 #[derive(Clone, Debug)]
 struct Port {
-    ifindex: u32,
-    name: String,
+    uid: DevUid,
+    name: TcbString,
     /// `p->port_no`.
     port_no: u16,
     state: u8,
@@ -168,7 +170,7 @@ struct Port {
 #[derive(Clone, Debug)]
 struct Bridge {
     id: u64,
-    name: String,
+    name: TcbString,
     /// `br->dev->flags & IFF_UP`.
     up: bool,
     /// `BR_KERNEL_STP`, else `BR_NO_STP`.
@@ -200,14 +202,14 @@ struct Bridge {
     mcast_querier: u8,
     vlan_filtering: u8,
     vlan_default_pvid: u16,
-    ports: Vec<Port>,
-    /// `br->fdb_hash_tbl`: MAC to port ifindex. Shared with the per-frame
-    /// copies of this structure.
-    fdb: Arc<Fdb<u32>>,
+    ports: TcbVec<Port>,
+    /// `br->fdb_hash_tbl`: MAC to port. Shared with the per-frame copies of this
+    /// structure.
+    fdb: TcbArc<Fdb<DevUid>>,
     /// `br->fdb_max_learned`; 0 is no limit.
     fdb_max_learned: u32,
     /// `br->mdb_hash_tbl`, shared likewise.
-    mdb: Arc<Mdb>,
+    mdb: TcbArc<Mdb>,
 }
 
 impl Bridge {
@@ -219,7 +221,7 @@ impl Bridge {
         bridge_id[2..].copy_from_slice(&mac);
         Self {
             id,
-            name: String::from(name),
+            name: TcbString::copy_from_str(name),
             up: false,
             stp: false,
             bridge_id,
@@ -241,10 +243,10 @@ impl Bridge {
             mcast_querier: 0,
             vlan_filtering: 0,
             vlan_default_pvid: 1,
-            ports: Vec::new(),
-            fdb: Arc::new(Fdb::new()),
+            ports: TcbVec::new(),
+            fdb: TcbArc::new(Fdb::new()),
             fdb_max_learned: 0,
-            mdb: Arc::new(Mdb::new()),
+            mdb: TcbArc::new(Mdb::new()),
         }
     }
 
@@ -258,83 +260,140 @@ impl Bridge {
     }
 }
 
-/// The ports a report for a group came from, with the time of the last one
-/// (monotonic milliseconds).
-type Members = Vec<(u32, u64)>;
+/// The ports a report for a group came from, with the time of the last
+/// one (monotonic milliseconds) and whether an administrator put the
+/// port in the group (`MDB_PERMANENT`, which does not age).
+type Members = TcbVec<(DevUid, u64, bool)>;
 
-/// Multicast snooping: the known groups.
+/// Multicast snooping: the known groups, by group address as Linux
+/// keeps them (`br_mdb_entry`); a frame's group MAC finds its groups
+/// by the address it was derived from.
 #[derive(Debug)]
 struct Mdb {
-    groups: IrqSafeSpinLock<BTreeMap<[u8; 6], Members>>,
+    groups: IrqSafeSpinLock<TcbMap<[u8; 4], Members>>,
+}
+
+/// The group MAC of an IPv4 multicast group.
+fn group_mac(group: &[u8; 4]) -> [u8; 6] {
+    [0x01, 0x00, 0x5e, group[1] & 0x7f, group[2], group[3]]
 }
 
 impl Mdb {
     fn new() -> Self {
         Self {
-            groups: IrqSafeSpinLock::new(BTreeMap::new()),
+            groups: IrqSafeSpinLock::new(TcbMap::new()),
         }
     }
 
-    /// The member ports of a known group.
-    fn members(&self, group: &[u8; 6]) -> Option<Vec<u32>> {
+    /// The member ports of the groups a frame to `mac` is for.
+    fn members(&self, mac: &[u8; 6]) -> Option<Vec<DevUid>> {
         let groups = self.groups.lock();
-        groups
-            .get(group)
-            .map(|ports| ports.iter().map(|(port, _)| *port).collect())
+        let mut ports: Vec<DevUid> = Vec::new();
+        for (group, members) in groups.iter() {
+            if group_mac(group) == *mac {
+                for (port, ..) in members {
+                    if !ports.contains(port) {
+                        ports.push(*port);
+                    }
+                }
+            }
+        }
+        (!ports.is_empty()).then_some(ports)
     }
 
     /// `br_multicast_ngroups_get`: how many groups a port is a member of.
-    fn joined(&self, port: u32) -> usize {
+    fn joined(&self, port: DevUid) -> usize {
         let groups = self.groups.lock();
         groups
             .values()
-            .filter(|ports| ports.iter().any(|(p, _)| *p == port))
+            .filter(|ports| ports.iter().any(|(p, ..)| *p == port))
             .count()
     }
 
     /// `br_multicast_add_group`: `false` when the group is new and the table
     /// is full.
-    fn join(&self, group: [u8; 6], port: u32, now_ms: u64) -> bool {
+    fn join(&self, group: [u8; 4], port: DevUid, now_ms: u64) -> bool {
+        self.add(group, port, now_ms, false)
+    }
+
+    fn add(&self, group: [u8; 4], port: DevUid, now_ms: u64, permanent: bool) -> bool {
         let mut groups = self.groups.lock();
         if let Some(ports) = groups.get_mut(&group) {
-            match ports.iter().position(|(p, _)| *p == port) {
-                Some(at) => ports[at].1 = now_ms,
-                None => ports.push((port, now_ms)),
+            match ports.iter().position(|(p, ..)| *p == port) {
+                Some(at) => {
+                    ports[at].1 = now_ms;
+                    ports[at].2 |= permanent;
+                }
+                None => ports.push((port, now_ms, permanent)),
             }
             return true;
         }
         if groups.len() >= MCAST_HASH_MAX {
             return false;
         }
-        groups.insert(group, alloc::vec![(port, now_ms)]);
+        groups.insert(group, [(port, now_ms, permanent)].into_iter().collect());
         true
     }
 
-    fn leave(&self, group: &[u8; 6], port: u32) {
-        if let Some(ports) = self.groups.lock().get_mut(group) {
-            ports.retain(|(p, _)| *p != port);
+    /// Whether `port` was in `group`, and is no more.
+    fn remove(&self, group: &[u8; 4], port: DevUid) -> bool {
+        let mut groups = self.groups.lock();
+        let Some(ports) = groups.get_mut(group) else {
+            return false;
+        };
+        let had = ports.iter().any(|(p, ..)| *p == port);
+        ports.retain(|(p, ..)| *p != port);
+        if ports.is_empty() {
+            groups.remove(group);
+        }
+        had
+    }
+
+    fn leave(&self, group: &[u8; 4], port: DevUid) {
+        // A permanent entry is an administrator's; a leave does not
+        // take it away.
+        let mut groups = self.groups.lock();
+        if let Some(ports) = groups.get_mut(group) {
+            ports.retain(|(p, _, permanent)| *p != port || *permanent);
+            if ports.is_empty() {
+                groups.remove(group);
+            }
         }
     }
 
     /// `br_multicast_disable_port`: the port is a member of no group any more.
-    fn leave_all(&self, port: u32) {
+    fn leave_all(&self, port: DevUid) {
         self.groups.lock().retain(|_, ports| {
-            ports.retain(|(p, _)| *p != port);
+            ports.retain(|(p, ..)| *p != port);
             !ports.is_empty()
         });
     }
 
     /// `br_multicast_port_group_expired`: memberships that no report renewed
-    /// leave, and so does a group without members.
+    /// leave, and so does a group without members. Permanent ones stay.
     fn age(&self, now_ms: u64) {
         self.groups.lock().retain(|_, ports| {
-            ports.retain(|(_, seen)| now_ms.saturating_sub(*seen) < MCAST_MEMBERSHIP_INTERVAL_MS);
+            ports.retain(|(_, seen, permanent)| {
+                *permanent || now_ms.saturating_sub(*seen) < MCAST_MEMBERSHIP_INTERVAL_MS
+            });
             !ports.is_empty()
         });
     }
+
+    /// Every group with its ports: (group, port, permanent).
+    fn dump(&self) -> Vec<([u8; 4], DevUid, bool)> {
+        let groups = self.groups.lock();
+        let mut out = Vec::new();
+        for (group, ports) in groups.iter() {
+            for (port, _, permanent) in ports {
+                out.push((*group, *port, *permanent));
+            }
+        }
+        out
+    }
 }
 
-static BRIDGES: IrqSafeSpinLock<Vec<Bridge>> = IrqSafeSpinLock::new(Vec::new());
+static BRIDGES: IrqSafeSpinLock<TcbVec<Bridge>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_BRIDGES: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -353,7 +412,11 @@ pub(crate) fn has_ip(net_ns_id: u64, ip: [u8; 4]) -> bool {
     if !active() {
         return false;
     }
-    let names: Vec<String> = BRIDGES.lock().iter().map(|b| b.name.clone()).collect();
+    let names: Vec<String> = BRIDGES
+        .lock()
+        .iter()
+        .map(|b| String::from(b.name.as_str()))
+        .collect();
     names.iter().any(|name| {
         let mut addrs = iface::get_addrs(name).into_iter();
         addrs.any(|(addr, _)| addr.0 == ip) && iface::lookup_in(net_ns_id, name).is_some()
@@ -369,7 +432,7 @@ pub fn bridge_of_port(name: &str) -> Option<String> {
         .lock()
         .iter()
         .find(|b| b.ports.iter().any(|p| p.name == name))
-        .map(|b| b.name.clone())
+        .map(|b| String::from(b.name.as_str()))
 }
 
 fn bridge_by_name(name: &str) -> Option<Bridge> {
@@ -584,7 +647,7 @@ fn bridge_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
 /// `br_dev_delete`: the ports leave, and the bridge keeps its address.
 fn bridge_dellink(name: &str) -> Result<(), i32> {
     let bridge = bridge_by_name(name).ok_or(ENODEV)?;
-    for port in &bridge.ports {
+    for port in bridge.ports.iter() {
         let _ = del_nbp(name, &port.name, true);
     }
     {
@@ -696,6 +759,7 @@ pub static BRIDGE_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     owns: bridge_owns,
     fill_info: bridge_fill_info,
     get_iflink: |_| None,
+    get_link_net: |_| None,
 };
 
 /// The ports' side of `br_link_ops`.
@@ -717,7 +781,7 @@ fn recalculate_address(name: &str) {
     if iface::lookup(name).is_none_or(|dev| dev.addr_assign_type == NET_ADDR_SET) {
         return;
     }
-    let address = |ifindex| iface::lookup_ifindex(ifindex).map(|port| port.mac);
+    let address = |uid| iface::lookup_uid(uid).map(|port| port.mac);
     let changed = stp::with(|b| b.name == name, |stp| stp.recalculate_bridge_id(address));
     let Some(mac) = changed.flatten() else {
         return;
@@ -809,7 +873,7 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
         return Err(EINVAL);
     }
     if bridge_of_port(port_name).is_some()
-        || crate::netdev_adj::netdev_master_upper_dev_get(port.ifindex).is_some()
+        || crate::netdev_adj::netdev_master_upper_dev_get(port.uid).is_some()
     {
         link_ops::set_extack("bridge: port already has a master");
         return Err(EBUSY);
@@ -849,8 +913,8 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
     }
     sysfs::sync(port_name);
     recalculate_address(bridge_name);
-    port::carrier_check(port.ifindex);
-    crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_NEWLINK, port.ifindex);
+    port::carrier_check(port.uid);
+    crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_NEWLINK, port.uid);
     Ok(())
 }
 
@@ -876,32 +940,32 @@ pub(crate) fn port_unregister(name: &str) {
 /// `del_nbp`. A device that does not `stay` keeps its receive mode, which goes
 /// with it: its driver may have let go of the hardware already.
 fn del_nbp(bridge_name: &str, port_name: &str, stay: bool) -> Result<(), i32> {
-    let ifindex = {
+    let uid = {
         let g = BRIDGES.lock();
         let bridge = g.iter().find(|b| b.name == bridge_name).ok_or(ENODEV)?;
         let port = bridge.ports.iter().find(|p| p.name == port_name);
-        port.ok_or(EINVAL)?.ifindex
+        port.ok_or(EINVAL)?.uid
     };
     let disable = |stp: &mut stp::Stp<'_>| {
-        if let Some(at) = stp.port_of(ifindex) {
+        if let Some(at) = stp.port_of(uid) {
             stp.disable_port(at);
         }
     };
     stp::with(|b| b.name == bridge_name, disable);
-    crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_DELLINK, ifindex);
+    crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_DELLINK, uid);
     let gone = stp::with(
         |b| b.name == bridge_name,
         |stp| {
             disable(stp);
-            let rx = stp.port_of(ifindex).map(|at| stp.br.ports.remove(at).rx);
+            let rx = stp.port_of(uid).map(|at| stp.br.ports.remove(at).rx);
             (stp.br.fdb.clone(), rx.unwrap_or_default())
         },
     );
     let (fdb, rx) = gone.ok_or(ENODEV)?;
-    fdb.retain(|e| e.dst != ifindex);
+    fdb.retain(|e| e.dst != uid);
     sysfs::sync(port_name);
     iface::netdev_rx_handler_unregister(port_name);
-    if let Some(port) = iface::lookup_ifindex(ifindex) {
+    if let Some(port) = iface::lookup_uid(uid) {
         // Files closed for a task that is no more take a tap device away where
         // nothing can yield to the holder of rtnl. Without the lock the link
         // is left to `netdev_unregistered`.
@@ -921,9 +985,9 @@ fn del_nbp(bridge_name: &str, port_name: &str, stay: bool) -> Result<(), i32> {
     Ok(())
 }
 
-/// `br_fdb_update`: `mac` was seen on `port_ifindex`. A bridge with an
+/// `br_fdb_update`: `mac` was seen on `port`. A bridge with an
 /// ageing time of 0 learns nothing and floods.
-fn learn(bridge: &Bridge, mac: [u8; 6], port_ifindex: u32) {
+fn learn(bridge: &Bridge, mac: [u8; 6], port: DevUid) {
     if mac[0] & 1 != 0 || bridge.hold_time() == 0 {
         return;
     }
@@ -931,24 +995,22 @@ fn learn(bridge: &Bridge, mac: [u8; 6], port_ifindex: u32) {
         learned: bridge.fdb_max_learned,
         total: 0,
     };
-    bridge
-        .fdb
-        .learn(mac, port_ifindex, l2_fdb::now_ms(), limits);
+    bridge.fdb.learn(mac, port, l2_fdb::now_ms(), limits);
 }
 
-/// `should_deliver`: whether a frame from port `ingress` (0 for the bridge
-/// device), an isolated one with `isolated`, may leave through `port`.
-fn should_deliver(port: &Port, ingress: u32, isolated: bool) -> bool {
-    (port.ifindex != ingress || port.has(port::BR_HAIRPIN_MODE))
+/// `should_deliver`: whether a frame from port `ingress` ([`DevUid::NONE`] for
+/// the bridge device), an isolated one with `isolated`, may leave through `port`.
+fn should_deliver(port: &Port, ingress: DevUid, isolated: bool) -> bool {
+    (port.uid != ingress || port.has(port::BR_HAIRPIN_MODE))
         && port.state == BR_STATE_FORWARDING
         && !(isolated && port.has(port::BR_ISOLATED))
 }
 
 /// Forward `frame` within `bridge`: to the FDB port for the
-/// destination, or flood to every port except `ingress` (0 = the
-/// bridge device itself). Returns true when the frame should also be
-/// delivered locally on the bridge device.
-fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> bool {
+/// destination, or flood to every port except `ingress`
+/// ([`DevUid::NONE`]: the bridge device itself). Returns true when the
+/// frame should also be delivered locally on the bridge device.
+fn forward(bridge: &Bridge, frame: &[u8], ingress: DevUid, meta: crate::TxMeta) -> bool {
     if frame.len() < crate::pkt::ETH_HDR_LEN {
         return false;
     }
@@ -965,12 +1027,12 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> 
     let isolated = bridge
         .ports
         .iter()
-        .any(|p| p.ifindex == ingress && p.has(port::BR_ISOLATED));
+        .any(|p| p.uid == ingress && p.has(port::BR_ISOLATED));
     match known {
-        Some(ifindex) => {
-            let to = bridge.ports.iter().find(|p| p.ifindex == ifindex);
+        Some(uid) => {
+            let to = bridge.ports.iter().find(|p| p.uid == uid);
             if to.is_some_and(|p| should_deliver(p, ingress, isolated)) {
-                if let Some(dev) = iface::lookup_ifindex(ifindex).filter(port_usable) {
+                if let Some(dev) = iface::lookup_uid(uid).filter(port_usable) {
                     let _ = dev.xmit_meta_info(frame, meta, iface::TxSkbInfo::default());
                 }
             }
@@ -978,7 +1040,7 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> 
         }
         None => {
             // Multicast snooping: known group -> members only.
-            let members: Option<Vec<u32>> = if bridge.mcast_snooping != 0 && dst[0] & 1 != 0 {
+            let members: Option<Vec<DevUid>> = if bridge.mcast_snooping != 0 && dst[0] & 1 != 0 {
                 bridge.mdb.members(&dst)
             } else {
                 None
@@ -991,17 +1053,17 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> 
                 _ if dst[0] & 1 != 0 => port::BR_MCAST_FLOOD,
                 _ => port::BR_FLOOD,
             };
-            let always = members.is_some() || (ingress == 0 && flag != port::BR_FLOOD);
-            for port in &bridge.ports {
+            let always = members.is_some() || (ingress == DevUid::NONE && flag != port::BR_FLOOD);
+            for port in bridge.ports.iter() {
                 if !(always || port.has(flag)) || !should_deliver(port, ingress, isolated) {
                     continue;
                 }
                 if let Some(members) = &members {
-                    if !members.contains(&port.ifindex) {
+                    if !members.contains(&port.uid) {
                         continue;
                     }
                 }
-                if let Some(dev) = iface::lookup_ifindex(port.ifindex) {
+                if let Some(dev) = iface::lookup_uid(port.uid) {
                     if port_usable(&dev) {
                         let _ = dev.xmit_meta_info(frame, meta, iface::TxSkbInfo::default());
                     }
@@ -1069,16 +1131,16 @@ fn br_handle_frame(
             };
             if !forwards {
                 // `br_handle_local_finish`: the port's own stack gets it.
-                let own = bridge.ports.iter().find(|p| p.ifindex == port.ifindex);
+                let own = bridge.ports.iter().find(|p| p.uid == port.uid);
                 if own.is_some_and(|p| {
                     p.has(port::BR_LEARNING)
                         && matches!(p.state, BR_STATE_LEARNING | BR_STATE_FORWARDING)
                 }) {
                     let src: [u8; 6] = frame[6..12].try_into().unwrap();
-                    learn(&bridge, src, port.ifindex);
+                    learn(&bridge, src, port.uid);
                 }
                 if address == 0x00 {
-                    port::receive_bpdu(&bridge_name, port.ifindex, frame);
+                    port::receive_bpdu(&bridge_name, port.uid, frame);
                 }
                 return Pass(None);
             }
@@ -1090,7 +1152,7 @@ fn br_handle_frame(
             let pvid = bridge
                 .ports
                 .iter()
-                .find(|p| p.ifindex == port.ifindex)
+                .find(|p| p.uid == port.uid)
                 .map_or(bridge.vlan_default_pvid, |p| p.pvid);
             if vid != 0 && vid != pvid && vid != bridge.vlan_default_pvid {
                 return Consumed;
@@ -1098,7 +1160,7 @@ fn br_handle_frame(
         }
         // A port learns in the learning state and forwards in the
         // forwarding one; others take no data.
-        let own = bridge.ports.iter().find(|p| p.ifindex == port.ifindex);
+        let own = bridge.ports.iter().find(|p| p.uid == port.uid);
         let (state, learning) = own.map_or((BR_STATE_DISABLED, false), |p| {
             (p.state, p.has(port::BR_LEARNING))
         });
@@ -1109,18 +1171,14 @@ fn br_handle_frame(
         // The tables are shared with `bridge`: a just-learned destination
         // forwards.
         if learning {
-            learn(&bridge, src, port.ifindex);
+            learn(&bridge, src, port.uid);
         }
-        snoop_igmp(
-            &bridge,
-            port.ifindex,
-            untagged.as_deref().unwrap_or(&frame[..]),
-        );
+        snoop_igmp(&bridge, port.uid, untagged.as_deref().unwrap_or(&frame[..]));
         if state == BR_STATE_LEARNING {
             return Consumed;
         }
     }
-    let local = forward(&bridge, frame, port.ifindex, crate::TxMeta::plain());
+    let local = forward(&bridge, frame, port.uid, crate::TxMeta::plain());
     if local && dev.link_up {
         let multicast = frame.first().is_some_and(|b| b & 1 != 0);
         let bytes = frame.len().saturating_sub(crate::pkt::ETH_HDR_LEN) as u64;
@@ -1154,7 +1212,7 @@ fn bridge_hard_start_xmit(
         iface::note_tx_dropped(&bridge.name, 1);
         return Err(());
     }
-    let _local = forward(&bridge, frame, 0, meta);
+    let _local = forward(&bridge, frame, DevUid::NONE, meta);
     Ok(())
 }
 
@@ -1167,7 +1225,7 @@ fn bridge_open_stop(name: &str, up: bool) -> Result<(), i32> {
         |stp| {
             if up {
                 stp.enable_bridge(|port| {
-                    iface::lookup_ifindex(port).is_some_and(|dev| port_usable(&dev))
+                    iface::lookup_uid(port).is_some_and(|dev| port_usable(&dev))
                 });
             } else {
                 stp.disable_bridge();
@@ -1180,7 +1238,11 @@ fn bridge_open_stop(name: &str, up: bool) -> Result<(), i32> {
 /// Every bridge, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let names: Vec<String> = BRIDGES.lock().iter().map(|b| b.name.clone()).collect();
+    let names: Vec<String> = BRIDGES
+        .lock()
+        .iter()
+        .map(|b| String::from(b.name.as_str()))
+        .collect();
     for name in names {
         let _ = bridge_dellink(&name);
     }
@@ -1188,7 +1250,7 @@ pub fn __reset_for_test() {
 
 /// IGMP snooping (`br_multicast_ipv4_rcv`): membership reports
 /// join the port to the group; leaves remove it.
-fn snoop_igmp(bridge: &Bridge, port_ifindex: u32, frame: &[u8]) {
+fn snoop_igmp(bridge: &Bridge, port: DevUid, frame: &[u8]) {
     if frame.len() < 14 + 20 + 8 || frame[12..14] != [0x08, 0x00] {
         return;
     }
@@ -1202,7 +1264,6 @@ fn snoop_igmp(bridge: &Bridge, port_ifindex: u32, frame: &[u8]) {
     if group[0] & 0xf0 != 0xe0 {
         return;
     }
-    let mac = [0x01, 0x00, 0x5e, group[1] & 0x7f, group[2], group[3]];
     if bridge.mcast_snooping == 0 {
         return;
     }
@@ -1210,32 +1271,27 @@ fn snoop_igmp(bridge: &Bridge, port_ifindex: u32, frame: &[u8]) {
         0x16 | 0x12 | 0x22 => {
             // Membership report: join. `br_multicast_new_group`: a full
             // table turns snooping off, and groups are flooded.
-            if !bridge.mdb.join(mac, port_ifindex, l2_fdb::now_ms()) {
+            if !bridge.mdb.join(group, port, l2_fdb::now_ms()) {
                 if let Some(b) = BRIDGES.lock().iter_mut().find(|b| b.id == bridge.id) {
                     b.mcast_snooping = 0;
                 }
             }
         }
-        0x17 => bridge.mdb.leave(&mac, port_ifindex),
+        0x17 => bridge.mdb.leave(&group, port),
         _ => {}
     }
 }
 
 /// FDB add (`RTM_NEWNEIGH` bridge family / `bridge fdb add`).
-pub fn fdb_add(
-    bridge_name: &str,
-    mac: [u8; 6],
-    port_ifindex: u32,
-    is_static: bool,
-) -> Result<(), i32> {
+pub fn fdb_add(bridge_name: &str, mac: [u8; 6], port: DevUid, is_static: bool) -> Result<(), i32> {
     fdb_of(bridge_name)
         .ok_or(ENODEV)?
-        .set(mac, port_ifindex, is_static, FdbLimits::default());
+        .set(mac, port, is_static, FdbLimits::default());
     Ok(())
 }
 
 /// The table of a bridge.
-fn fdb_of(bridge_name: &str) -> Option<Arc<Fdb<u32>>> {
+fn fdb_of(bridge_name: &str) -> Option<TcbArc<Fdb<DevUid>>> {
     BRIDGES
         .lock()
         .iter()
@@ -1252,8 +1308,8 @@ pub fn fdb_del(bridge_name: &str, mac: [u8; 6]) -> Result<(), i32> {
     }
 }
 
-/// FDB dump (`bridge fdb show`): (mac, port ifindex, static).
-pub fn fdb_dump(bridge_name: &str) -> Vec<([u8; 6], u32, bool)> {
+/// FDB dump (`bridge fdb show`): (mac, port, static).
+pub fn fdb_dump(bridge_name: &str) -> Vec<([u8; 6], DevUid, bool)> {
     let Some(fdb) = fdb_of(bridge_name) else {
         return Vec::new();
     };
@@ -1261,6 +1317,41 @@ pub fn fdb_dump(bridge_name: &str) -> Vec<([u8; 6], u32, bool)> {
         .into_iter()
         .map(|(mac, e)| (mac, e.dst, e.is_static))
         .collect()
+}
+
+/// The multicast table of a bridge.
+fn mdb_of(bridge_name: &str) -> Option<TcbArc<Mdb>> {
+    BRIDGES
+        .lock()
+        .iter()
+        .find(|b| b.name == bridge_name)
+        .map(|b| b.mdb.clone())
+}
+
+/// MDB dump (`bridge mdb show`): (group, port, permanent).
+pub fn mdb_dump(bridge_name: &str) -> Vec<([u8; 4], DevUid, bool)> {
+    mdb_of(bridge_name).map_or_else(Vec::new, |mdb| mdb.dump())
+}
+
+/// MDB add (`RTM_NEWMDB` / `bridge mdb add`): a permanent entry.
+pub fn mdb_add(bridge_name: &str, group: [u8; 4], port: DevUid) -> Result<(), i32> {
+    if mdb_of(bridge_name)
+        .ok_or(ENODEV)?
+        .add(group, port, l2_fdb::now_ms(), true)
+    {
+        Ok(())
+    } else {
+        Err(28) // ENOSPC: the table is full
+    }
+}
+
+/// MDB delete (`RTM_DELMDB` / `bridge mdb del`).
+pub fn mdb_del(bridge_name: &str, group: [u8; 4], port: DevUid) -> Result<(), i32> {
+    if mdb_of(bridge_name).ok_or(ENODEV)?.remove(&group, port) {
+        Ok(())
+    } else {
+        Err(2) // ENOENT
+    }
 }
 
 /// `br_fdb_cleanup` and the group timers of every bridge
@@ -1286,18 +1377,23 @@ mod kernel_smoke {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
+    /// A port that no device is.
+    const fn port(n: u32) -> DevUid {
+        DevUid::from_raw(i32::MAX as u32 - n)
+    }
+
     fn smoke_bridge() -> TestResult {
         // FDB learn/forward decision without devices: unknown floods
         // (local=true), known forwards (local=false).
         let bridge = Bridge::new(0, "br-smoke-nonexistent", [0x02, 0, 0, 0, 0, 1]);
-        learn(&bridge, [0x02, 0, 0, 0, 0, 9], 77);
+        learn(&bridge, [0x02, 0, 0, 0, 0, 9], port(77));
         let mut frame = [0u8; 14];
         frame[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 9]);
-        if forward(&bridge, &frame, 1, crate::TxMeta::plain()) {
+        if forward(&bridge, &frame, port(1), crate::TxMeta::plain()) {
             return TestResult::Fail("known dst must not deliver locally");
         }
         frame[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 8]);
-        if !forward(&bridge, &frame, 1, crate::TxMeta::plain()) {
+        if !forward(&bridge, &frame, port(1), crate::TxMeta::plain()) {
             return TestResult::Fail("unknown dst must flood");
         }
         TestResult::Pass
@@ -1328,6 +1424,63 @@ mod kernel_smoke {
         [0x02, 0, 0, 0xfd, 0, i]
     }
 
+    /// `find_portno`: a port has the lowest number that no other port of its bridge
+    /// has, whatever the device's own number is.
+    fn smoke_bridge_ports_have_the_lowest_numbers() -> TestResult {
+        const PORTS: [&str; 3] = ["brportt0", "brportt1", "brportt2"];
+        let run = (|| -> Result<(), &'static str> {
+            create(None)?;
+            let dummy = link_ops::rtnl_link_ops_get("dummy").ok_or("no dummy kind")?;
+            for name in PORTS {
+                let req = LinkReq {
+                    ifname: Some(name),
+                    ..LinkReq::default()
+                };
+                (dummy.newlink)(&req, None).map_err(|_| "no dummy")?;
+            }
+            let numbers = || -> Vec<(String, u16)> {
+                let ports = bridge_by_name(NAME).map_or_else(TcbVec::new, |bridge| bridge.ports);
+                ports
+                    .into_iter()
+                    .map(|p| (String::from(p.name.as_str()), p.port_no))
+                    .collect()
+            };
+            let named = |name: &str, number| (String::from(name), number);
+            add_port(NAME, PORTS[0]).map_err(|_| "the first port refused")?;
+            add_port(NAME, PORTS[1]).map_err(|_| "the second port refused")?;
+            if numbers() != [named(PORTS[0], 1), named(PORTS[1], 2)] {
+                return Err("the ports do not count from 1");
+            }
+            // The first is the root port and a member of a group.
+            const GROUP: [u8; 6] = [0x01, 0x00, 0x5e, 1, 2, 3];
+            if let Some(bridge) = BRIDGES.lock().iter_mut().find(|b| b.name == NAME) {
+                bridge.root_port = 1;
+                bridge.mdb.join([239, 1, 2, 3], bridge.ports[0].uid, 0);
+            }
+            remove_port(NAME, PORTS[0]).map_err(|_| "the port stayed")?;
+            add_port(NAME, PORTS[2]).map_err(|_| "the third port refused")?;
+            if numbers() != [named(PORTS[1], 2), named(PORTS[2], 1)] {
+                return Err("a number that is free again was not given");
+            }
+            let bridge = bridge_by_name(NAME).ok_or("no bridge")?;
+            if bridge.root_port != 0 {
+                return Err("a new port took the place of the root port that left");
+            }
+            if bridge.mdb.members(&GROUP).is_some() {
+                return Err("a port that left is still in a group");
+            }
+            Ok(())
+        })();
+        let run = result(run);
+        if let Some(dellink) = link_ops::rtnl_link_ops_get("dummy").and_then(|ops| ops.dellink) {
+            for name in PORTS {
+                let _ = dellink(name);
+            }
+        }
+        run
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_ports_have_the_lowest_numbers);
+
     /// `IFLA_BR_FDB_MAX_LEARNED` limits what a bridge learns,
     /// `IFLA_BR_FDB_N_LEARNED` reports it and cannot be set, and learned
     /// addresses leave after `IFLA_BR_AGEING_TIME`.
@@ -1337,9 +1490,9 @@ mod kernel_smoke {
             put_attr(&mut data, IFLA_BR_FDB_MAX_LEARNED, &2u32.to_ne_bytes());
             let bridge = create(Some(&data))?;
             for i in 1..=5 {
-                learn(&bridge, mac(i), 77);
+                learn(&bridge, mac(i), port(77));
             }
-            fdb_add(NAME, mac(9), 78, true).map_err(|_| "static entry")?;
+            fdb_add(NAME, mac(9), port(78), true).map_err(|_| "static entry")?;
             if fdb_dump(NAME).len() != 3 {
                 return Err("want two learned addresses and the static entry");
             }
@@ -1361,7 +1514,7 @@ mod kernel_smoke {
                 return Err("an address left before 300 seconds");
             }
             age_tables(now + 301_000);
-            if fdb_dump(NAME) != [(mac(9), 78, true)] {
+            if fdb_dump(NAME) != [(mac(9), port(78), true)] {
                 return Err("want only the static entry after 300 seconds");
             }
             Ok(())
@@ -1388,18 +1541,20 @@ mod kernel_smoke {
         result((|| -> Result<(), &'static str> {
             let bridge = create(None)?;
             for i in 0..MCAST_HASH_MAX as u16 {
-                snoop_igmp(&bridge, 77, &report(i));
+                snoop_igmp(&bridge, port(77), &report(i));
             }
             let snooping = || bridge_by_name(NAME).map(|b| b.mcast_snooping);
             let groups = || bridge.mdb.groups.lock().len();
             if groups() != MCAST_HASH_MAX || snooping() != Some(1) {
                 return Err("the groups up to the limit were not kept");
             }
-            snoop_igmp(&bridge, 78, &report(0));
-            if bridge.mdb.members(&[0x01, 0, 0x5e, 1, 0, 0]) != Some(alloc::vec![77, 78]) {
+            snoop_igmp(&bridge, port(78), &report(0));
+            if bridge.mdb.members(&[0x01, 0, 0x5e, 1, 0, 0])
+                != Some(alloc::vec![port(77), port(78)])
+            {
                 return Err("a port could not join a known group of a full table");
             }
-            snoop_igmp(&bridge, 77, &report(MCAST_HASH_MAX as u16));
+            snoop_igmp(&bridge, port(77), &report(MCAST_HASH_MAX as u16));
             if groups() != MCAST_HASH_MAX || snooping() != Some(0) {
                 return Err("a full table must turn snooping off and take no more");
             }

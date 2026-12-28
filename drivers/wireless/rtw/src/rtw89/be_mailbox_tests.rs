@@ -32,7 +32,7 @@ impl Model {
             },
         };
         let cap =
-            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap();
+            narf_capabilities::Cap::<narf_bus::BusDeviceCap, narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         Self {
             words: [(0x3f0, 0x02200000)].into_iter().collect(),
             ops: Vec::new(),

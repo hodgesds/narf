@@ -154,7 +154,8 @@ fn navi48_msi_readback_failure_and_revocation_prevent_delivery() -> TestResult {
             .any(|w| w.0 == 2 && w.1 == 0x82 && w.2 & 1 != 0));
     }
     let (mut io, l) = fixture(true, true);
-    let authority = Cap::<BusDeviceCap, Write>::bootstrap();
+    let authority = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     authority.revoke();
     let msg = x86_message(63, 1).unwrap();
     assert!(authority.invoke(Op(|| program(&mut io, l, msg))).is_err());

@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_drivers_i2c::smbus::SmbusOp;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::*;
 
@@ -22,7 +22,7 @@ type Logged = (u8, bool, Vec<u8>);
 /// Records each submitted command; reads return 0xA0, 0xA1, ...
 #[derive(Debug)]
 struct FakeOwner {
-    log: IrqSafeSpinLock<Vec<(usize, Vec<Logged>)>>,
+    log: SharedRegistryLock<Vec<(usize, Vec<Logged>)>>,
     fail: AtomicBool,
 }
 
@@ -48,7 +48,7 @@ impl DdcOwner for FakeOwner {
 
 fn smoke_amdgpu_dm_i2c_adapter() -> TestResult {
     let owner = Arc::new(FakeOwner {
-        log: IrqSafeSpinLock::new(Vec::new()),
+        log: SharedRegistryLock::new(Vec::new()),
         fail: AtomicBool::new(false),
     });
     let adapter = DmI2cAdapter::new(String::from("dm-test"), 3, owner.clone(), 1);

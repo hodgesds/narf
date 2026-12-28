@@ -77,7 +77,8 @@ fn read_flock_from_user(layout: Ia32Flock, ptr: u64) -> Result<UFlock, ()> {
     // range-validates it and SMAP-brackets the read into the sized `bytes`.
     unsafe { copy_from_user(&mut bytes, ptr) }.map_err(|_| ())?;
     let i16_at = |o: usize| i16::from_le_bytes([bytes[o], bytes[o + 1]]);
-    let i32_at = |o: usize| i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let i32_at =
+        |o: usize| i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
     let i64_at = |o: usize| i64::from_le_bytes(bytes[o..o + 8].try_into().unwrap_or([0; 8]));
     Ok(match layout {
         Ia32Flock::Native => {
@@ -215,9 +216,7 @@ unsafe fn fasync_action_wake_by_ref(ptr: *const ()) {
     deliver_fasync(&wake);
 }
 
-fn fasync_event_waker(
-    description: &crate::fd::Description,
-) -> core::task::Waker {
+fn fasync_event_waker(description: &crate::fd::Description) -> core::task::Waker {
     let wake = alloc::sync::Arc::new(FasyncWake {
         description: alloc::sync::Arc::downgrade(description),
     });
@@ -253,9 +252,7 @@ fn fasync_signal_domain(
         crate::fd::FasyncOwner::Tid(target) | crate::fd::FasyncOwner::Process(target) => {
             Some(target)
         }
-        crate::fd::FasyncOwner::ProcessGroup(group) => {
-            pgrp_task_snapshot(group).first().copied()
-        }
+        crate::fd::FasyncOwner::ProcessGroup(group) => pgrp_task_snapshot(group).first().copied(),
     };
     if target.is_some_and(|target| same_thread_group(task, target)) {
         return None;
@@ -356,10 +353,7 @@ fn resolve_fasync_task(caller: u64, visible: i32) -> Option<u64> {
     find_task_by_vpid(caller, visible)
 }
 
-fn fasync_owner_to_user(
-    caller: u64,
-    state: crate::fd::FasyncSnapshot,
-) -> (i32, i32) {
+fn fasync_owner_to_user(caller: u64, state: crate::fd::FasyncSnapshot) -> (i32, i32) {
     match state.owner {
         crate::fd::FasyncOwner::None => (state.owner_type, 0),
         crate::fd::FasyncOwner::Tid(task) => {
@@ -401,17 +395,15 @@ struct RwHintEntry {
 
 type RwHintKey = (u64, u64, usize);
 const RW_HINT_SHARDS: usize = 32;
-static RW_HINTS: [
-    narf_lib::sync::IrqSafeSpinLock<
-        Option<alloc::collections::BTreeMap<RwHintKey, RwHintEntry>>,
-    >;
-    RW_HINT_SHARDS
-] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; RW_HINT_SHARDS];
+static RW_HINTS: [narf_lib::sync::IrqSafeSpinLock<
+    Option<alloc::collections::BTreeMap<RwHintKey, RwHintEntry>>,
+>; RW_HINT_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; RW_HINT_SHARDS];
 
 fn rw_hint_key(ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> RwHintKey {
     let attrs = ops.inode_attrs();
     let ino = ops.ino();
-    if attrs.tracked && ino != 0 {
+    // Without a device number the inode number says nothing.
+    if attrs.tracked && attrs.dev != 0 && ino != 0 {
         (attrs.dev, ino, 0)
     } else {
         (0, 0, alloc::sync::Arc::as_ptr(ops) as *const () as usize)
@@ -559,7 +551,11 @@ fn try_record_lock(
         } else {
             table_owner
         },
-        kind: if is_ofd { LockKind::Ofd } else { LockKind::Posix },
+        kind: if is_ofd {
+            LockKind::Ofd
+        } else {
+            LockKind::Posix
+        },
         pid: task_to_pid_raw(task).unwrap_or(task),
         ty: uf.l_type,
         start,
@@ -778,11 +774,7 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
                     | narf_filesystem::POLL_ERR
                     | narf_filesystem::POLL_HUP;
                 if ops
-                    .arm_readiness_persistent(
-                        description.fasync_waiter_id(),
-                        interest,
-                        &waker,
-                    )
+                    .arm_readiness_persistent(description.fasync_waiter_id(), interest, &waker)
                     .is_some()
                 {
                     description.set_fasync_enabled(true, fd as i32);
@@ -801,6 +793,7 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
         // pinned description stays valid even if a CLONE_FILES sibling closes
         // this numeric fd while the readiness callback is installed.
         description.set_status_flags(new_flags);
+        ops.status_flags_changed(requested, mask);
         let _ = fd::with_table(task, |table| {
             if table
                 .description(fd)
@@ -817,10 +810,7 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
             socket.set_nonblock(new & crate::socket::O_NONBLOCK != 0);
         }
         if let Some(id) = ops.mq_queue_id() {
-            let _ = narf_filesystem::mqueuefs::set_nonblock(
-                id,
-                new & crate::fd::O_NONBLOCK != 0,
-            );
+            let _ = narf_filesystem::mqueuefs::set_nonblock(id, new & crate::fd::O_NONBLOCK != 0);
         }
         // `fs/pipe.c::is_packetized` re-reads `filp->f_flags` on every
         // write, so O_DIRECT set (or cleared) here changes subsequent packet
@@ -831,7 +821,10 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
         {
             pipe.set_packetized(new & crate::fd::O_DIRECT != 0);
         }
-        if let Some(fifo) = ops.as_any().and_then(|any| any.downcast_ref::<narf_filesystem::fifo::FifoHandle>()) {
+        if let Some(fifo) = ops
+            .as_any()
+            .and_then(|any| any.downcast_ref::<narf_filesystem::fifo::FifoHandle>())
+        {
             fifo.set_packetized(new & crate::fd::O_DIRECT != 0);
         }
         ctx.set_return(SyscallReturn::ok(0));
@@ -1033,10 +1026,12 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
                     return;
                 } else {
                     match owner_type {
-                        F_OWNER_TID => resolve_fasync_task(task, visible)
-                            .map(crate::fd::FasyncOwner::Tid),
-                        F_OWNER_PID => resolve_fasync_task(task, visible)
-                            .map(crate::fd::FasyncOwner::Process),
+                        F_OWNER_TID => {
+                            resolve_fasync_task(task, visible).map(crate::fd::FasyncOwner::Tid)
+                        }
+                        F_OWNER_PID => {
+                            resolve_fasync_task(task, visible).map(crate::fd::FasyncOwner::Process)
+                        }
                         F_OWNER_PGRP => {
                             let group = pgid_from_user(visible as u64);
                             (!pgrp_task_snapshot(group).is_empty())
@@ -1080,8 +1075,8 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
     }
 
     if cmd == F_GET_RW_HINT || cmd == F_SET_RW_HINT {
-        let Some(ops) = fd::with_table(task, |table| table.get(fd).map(|entry| entry.ops.clone()))
-            .flatten()
+        let Some(ops) =
+            fd::with_table(task, |table| table.get(fd).map(|entry| entry.ops.clone())).flatten()
         else {
             ctx.set_return(errno_ret(EBADF));
             return;
@@ -1189,7 +1184,9 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
 
     // Resizing takes a sleepable pipe mutex; release the fd table first.
     if cmd == 1031 {
-        let Some(ops) = fd::with_table(task, |table| table.get(fd).map(|entry| entry.ops.clone())).flatten() else {
+        let Some(ops) =
+            fd::with_table(task, |table| table.get(fd).map(|entry| entry.ops.clone())).flatten()
+        else {
             ctx.set_return(errno_ret(EBADF));
             return;
         };

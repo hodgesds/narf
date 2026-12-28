@@ -539,7 +539,7 @@ impl EncryptedBlockDevice {
         };
         Ok(Self {
             inner,
-            data_offset_lbas: u64::from(unlocked.header.payload_offset),
+            data_offset_lbas: u64::from(unlocked.header.payload_offset) / unlocked.block_sectors,
             data_size_bytes: None,
             iv_tweak: 0,
             crypto_sector_size: luks1::SECTOR_BYTES,
@@ -873,7 +873,7 @@ fn check_geometry(
         return Err(DmCryptError::UnsupportedSectorSize);
     }
     let backing_lba = u64::from(inner.lba_size());
-    if !(512..=4096).contains(&backing_lba) || !backing_lba.is_power_of_two() {
+    if !crate::is_valid_block_size(inner.lba_size()) {
         return Err(DmCryptError::InvalidGeometry);
     }
     let offset = params
@@ -1295,7 +1295,7 @@ pub trait VolumeKeySlotService: Send + Sync {
 
 fn header_region_len(inner: &dyn BlockDeviceSync) -> Result<usize, BlockIoError> {
     let lba = inner.lba_size() as usize;
-    if !(512..=4096).contains(&lba) || !lba.is_power_of_two() {
+    if !crate::is_valid_block_size(inner.lba_size()) {
         return Err(BlockIoError::DriverError);
     }
     if inner.capacity() <= DATA_OFFSET_LBAS {

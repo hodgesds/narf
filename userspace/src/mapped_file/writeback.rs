@@ -1337,7 +1337,10 @@ async fn write_range(
             check_written_pages_match_file(ops, &batch.pages, size).await;
         }
         let generation = ops.mmap_cache_generation();
-        wrote += batch.finish(generation);
+        let done = batch.finish(generation);
+        // A batch at a time: reclaim watches it to tell whether writes get on.
+        PAGES_WRITTEN.fetch_add(done as u64, Ordering::Relaxed);
+        wrote += done;
         drop(guard);
         if let Some(error) = failure {
             return Err(error);
@@ -1447,16 +1450,17 @@ pub(super) fn note_writer(ops: &Arc<dyn FileOps>) {
 /// before the filesystem's own locks and the cache lock; a writeback batch
 /// takes it before the cache lock and the filesystem's locks too. Callers
 /// hold none of those.
-pub(crate) async fn write_and_note(
+pub(crate) async fn write_and_note_with_options(
     ops: Arc<dyn FileOps>,
     offset: u64,
     bytes: Vec<u8>,
+    options: narf_filesystem::WriteOptions,
 ) -> (Result<usize, FsError>, Vec<u8>) {
     // A pipe, socket or anon-inode file has no pages to keep in step with:
     // Linux reaches `generic_perform_write` only through a file's
     // `address_space`, and `eventfd_write` or `sock_write_iter` never does.
     if !super::holds_file_pages(ops.as_ref()) {
-        let result = ops.write(offset, &bytes).await;
+        let result = ops.write_with_options(offset, &bytes, options).await;
         return (result, bytes);
     }
     let entry = entry_identity(ops.as_ref())
@@ -1481,7 +1485,7 @@ pub(crate) async fn write_and_note(
     } else {
         write_stamp()
     };
-    let result = ops.write(offset, &bytes).await;
+    let result = ops.write_with_options(offset, &bytes, options).await;
     if let Ok(written) = result {
         if written != 0 && written <= bytes.len() {
             super::note_file_written(&ops, offset, &bytes[..written], stamp);
@@ -2358,23 +2362,53 @@ fn next_swept(
 
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static PAGES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// The flusher works for reclaim: it unmaps clean pages, and writes dirty ones
+/// that are still mapped, which no counter has.
+static RECLAIM_PASS: AtomicBool = AtomicBool::new(false);
 static WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether reclaim runs, for the machine or for one node, whose tasks may use no
+/// other.
+fn memory_is_low() -> bool {
+    use narf_memory::reclaim::{under_low_watermark, under_low_watermark_node};
+
+    under_low_watermark() || (0..narf_memory::FRAME_MAX_NUMA_NODES).any(under_low_watermark_node)
+}
 
 /// One pass of the flusher (`wb_writeback`).
 async fn background_pass() {
     PASSES.fetch_add(1, Ordering::Relaxed);
     super::release_deferred_slots();
     // A batch at a time, yielding between batches, until the request is met
-    // or nothing more can be freed.
-    let mut wanted = RECLAIM_WANTED.swap(0, Ordering::AcqRel);
-    while wanted != 0 {
-        let freed = reclaim_mapped(wanted);
+    // or nothing more is found to free.
+    // Set before the request is taken, so that `unwritten` sees one of the two.
+    RECLAIM_PASS.store(true, Ordering::SeqCst);
+    let mut wanted = RECLAIM_WANTED.swap(0, Ordering::SeqCst);
+    if wanted == 0 {
+        RECLAIM_PASS.store(false, Ordering::SeqCst);
+    }
+    // A window of dirty pages says nothing about those behind it.
+    const MAX_EMPTY_WINDOWS: usize = 16;
+    let mut to_unmap = UNMAP_WANTED.swap(0, Ordering::AcqRel);
+    let mut empty = 0;
+    while wanted != 0 && empty < MAX_EMPTY_WINDOWS {
+        let mut freed = reclaim_mapped(wanted);
+        let unmapped = unmap_cache_pages(to_unmap.min(wanted.saturating_sub(freed)));
+        to_unmap = to_unmap.saturating_sub(unmapped);
+        freed += unmapped;
         narf_scheduler::yield_now().await;
         if freed == 0 {
-            break;
+            empty += 1;
         }
         wanted = wanted.saturating_sub(freed);
     }
+    // Reclaim wants more than there is of clean pages: the mapped dirty ones are
+    // written without waiting for their time (Linux `WB_REASON_VMSCAN`).
+    let mapped = if wanted != 0 && memory_is_low() {
+        Select::All
+    } else {
+        Select::Aged
+    };
 
     // Pages nobody maps: all of them. They cannot change any more, and they
     // are memory the cache cannot release until they are on the file.
@@ -2400,9 +2434,6 @@ async fn background_pass() {
             &mut budget,
         )
         .await;
-        if let Ok(progress) = &outcome {
-            PAGES_WRITTEN.fetch_add(progress.wrote as u64, Ordering::Relaxed);
-        }
         pass_outcome(&file, &ops, &outcome);
         narf_scheduler::yield_now().await;
     }
@@ -2427,13 +2458,10 @@ async fn background_pass() {
             &file,
             &ops,
             (from, u64::MAX),
-            Plan::background(Select::Aged),
+            Plan::background(mapped),
             &mut budget,
         )
         .await;
-        if let Ok(progress) = &outcome {
-            PAGES_WRITTEN.fetch_add(progress.wrote as u64, Ordering::Relaxed);
-        }
         cursor = match &outcome {
             Ok(Progress {
                 resume: Some(offset),
@@ -2445,6 +2473,7 @@ async fn background_pass() {
         narf_scheduler::yield_now().await;
     }
     *SWEEP_CURSOR.lock() = cursor;
+    RECLAIM_PASS.store(false, Ordering::SeqCst);
 
     collect_unused();
 }
@@ -2522,7 +2551,7 @@ fn writeback_interval_ms() -> u64 {
 /// flusher was kicked during the pass — while anybody can still dirty a
 /// page or pages wait.
 fn wb_workfn(_: narf_scheduler::workqueue::WorkRef) -> narf_scheduler::workqueue::WorkFuture {
-    alloc::boxed::Box::pin(async {
+    narf_scheduler::workqueue::work_future(async {
         // Kicks before this pass are served by it.
         KICKED.store(false, Ordering::Release);
         background_pass().await;
@@ -2601,17 +2630,72 @@ const PAGES_PER_CACHED_PAGE: usize = 1;
 /// The reclaimer's view of the cache: unmapped clean pages kept for reuse
 /// (frame plus clean image each). Dirty pages are not reclaimable — they
 /// are the only copy of their data — and the flusher is kicked instead.
-fn shrink_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+fn shrink_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     // Every clean page is reclaimable, mapped or not; only dirty ones are
-    // the sole copy of their data.
-    SHARED_FILE_PAGES.try_lock().map_or(0, |pages| {
+    // the sole copy of their data. Mapped pages of the filesystems' own caches
+    // count here too: the flusher unmaps them, and their cache's shrinker
+    // frees them.
+    let clean = |pages: &SharedFilePages| {
         pages.by_phys.len().saturating_sub(pages.idle_dirty.len()) * PAGES_PER_CACHED_PAGE
-    })
+    };
+    let last_try = narf_memory::reclaim::ReclaimFlags::LAST_TRY;
+    let here = if ctx.flags.contains(last_try) {
+        // Only kswapd makes the last try, and it holds no lock. A cache that is
+        // in use just now must not read as empty.
+        clean(&SHARED_FILE_PAGES.lock())
+    } else {
+        SHARED_FILE_PAGES
+            .try_lock()
+            .map_or(0, |pages| clean(&pages))
+    };
+    here.saturating_add(cache_pages_to_unmap(ctx))
+}
+
+/// Mapped pages of the filesystems' own caches that reclaim is to have unmapped.
+/// None while those caches hold more clean pages that nobody maps, which go first
+/// (Linux `inactive_is_low`), and none for `drop_caches`, which leaves mapped pages
+/// alone. The last try before an OOM kill takes them all.
+fn cache_pages_to_unmap(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+    use narf_filesystem::writeback::{node_page_state_snapshot, NodeStat};
+    use narf_memory::reclaim::ReclaimFlags;
+
+    let mapped = narf_filesystem::page_cache::mapped_pages();
+    if mapped == 0 || ctx.flags.contains(ReclaimFlags::DROP_CACHES) {
+        return 0;
+    }
+    if ctx.flags.contains(ReclaimFlags::LAST_TRY) {
+        return mapped;
+    }
+    let busy = node_page_state_snapshot(NodeStat::FileDirty)
+        + node_page_state_snapshot(NodeStat::Writeback);
+    let clean = node_page_state_snapshot(NodeStat::FilePages).saturating_sub(busy) as usize;
+    if clean.saturating_sub(mapped) > mapped {
+        0
+    } else {
+        mapped
+    }
+}
+
+/// How many unmapped pages wait to be written, and how many pages were written
+/// since boot. While the flusher works for reclaim, or is about to, it is one page
+/// at least: what it writes then may be mapped still.
+pub(super) fn unwritten() -> (usize, u64) {
+    let asked = RECLAIM_WANTED.load(Ordering::SeqCst) != 0 || RECLAIM_PASS.load(Ordering::SeqCst);
+    (
+        IDLE_DIRTY_PAGES
+            .load(Ordering::Relaxed)
+            .max(usize::from(asked)),
+        PAGES_WRITTEN.load(Ordering::Relaxed),
+    )
 }
 
 /// Mapped clean pages reclaim has asked for and the flusher has yet to
 /// unmap and free.
 static RECLAIM_WANTED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many of [`cache_pages_to_unmap`] the flusher has yet to see to: the largest
+/// request, not the sum of all. A pass that is still short asks again.
+static UNMAP_WANTED: AtomicUsize = AtomicUsize::new(0);
 
 /// Free up to `nr_pages` pages of clean cache, oldest listed first (Linux
 /// `shrink_folio_list` on the inactive list). Unmapped clean pages go at
@@ -2620,7 +2704,7 @@ static RECLAIM_WANTED: AtomicUsize = AtomicUsize::new(0);
 /// the rest of the request goes to the flusher, which unmaps and frees them
 /// from task context (kswapd's `try_to_unmap`). Never waits, never
 /// allocates: a cache lock already held frees nothing this time.
-fn shrink_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize {
+fn shrink_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize {
     let want = nr_pages / PAGES_PER_CACHED_PAGE;
     if want == 0 {
         return 0;
@@ -2644,7 +2728,14 @@ fn shrink_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usiz
         }
     }
     if freed < want {
-        RECLAIM_WANTED.fetch_add(want - freed, Ordering::AcqRel);
+        if cache_pages_to_unmap(ctx) != 0 {
+            UNMAP_WANTED.fetch_max(want - freed, Ordering::AcqRel);
+        }
+        RECLAIM_WANTED.fetch_add(want - freed, Ordering::SeqCst);
+        // Files that are only read through their mappings started no flusher.
+        if narf_memory::context::irqs_enabled() {
+            ensure_flusher();
+        }
         kick();
     } else if IDLE_DIRTY_PAGES.load(Ordering::Relaxed) != 0 {
         kick();
@@ -2666,6 +2757,45 @@ const RECLAIM_SCAN_FACTOR: usize = 4;
 
 /// Where the reclaim scan over mapped pages resumes.
 static RECLAIM_CURSOR: AtomicU64 = AtomicU64::new(0);
+
+/// The same for the mapped pages of the filesystems' own caches.
+static FS_RECLAIM_CURSOR: AtomicU64 = AtomicU64::new(0);
+
+/// Unmap up to `target` clean pages of the filesystems' own caches from every
+/// mapper, after which the caches' shrinker can free them. Returns how many are not
+/// mapped any more.
+fn unmap_cache_pages(target: usize) -> usize {
+    use narf_filesystem::page_cache::{is_mapped_page, mapped_clean_pages, MappedPage};
+
+    /// Pages looked at in one go.
+    const LOOK: usize = 32;
+    let mut pages = [MappedPage::default(); LOOK];
+    let mut places = [(0u64, PhysAddr::new(0)); LOOK];
+    let mut unmapped = 0usize;
+    for _ in 0..BATCH_PAGES / LOOK {
+        if unmapped >= target {
+            break;
+        }
+        let from = FS_RECLAIM_CURSOR.load(Ordering::Relaxed);
+        let (found, next) = mapped_clean_pages(from, &mut pages);
+        FS_RECLAIM_CURSOR.store(next, Ordering::Relaxed);
+        if found == 0 && next == from {
+            break;
+        }
+        let pages = &mut pages[..found];
+        pages.sort_unstable_by_key(|page| (page.anchor, page.offset));
+        for file in pages.chunk_by(|a, b| a.anchor == b.anchor) {
+            for (place, page) in places.iter_mut().zip(file) {
+                *place = (page.offset, PhysAddr::new(page.phys));
+            }
+            super::unmap_pages(file[0].anchor, &places[..file.len()]);
+        }
+        unmapped += (pages.iter())
+            .filter(|page| !is_mapped_page(page.phys))
+            .count();
+    }
+    unmapped
+}
 
 /// Unmap up to `target` clean mapped pages from every mapper and free them
 /// (Linux `shrink_folio_list` → `try_to_unmap` → `folio_free`). A page that
@@ -2754,6 +2884,7 @@ pub(crate) fn register_shrinker() {
         super::shared_page_write_fault,
     );
     narf_filesystem::page_cache::install_mkclean_hook(super::mkclean_page);
+    narf_filesystem::page_cache::install_unmap_hook(super::unmap_cached_pages);
     narf_filesystem::procfs::set_page_cache_stats_hook(super::page_cache_stats);
     narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
         name: "shared-file-pages",

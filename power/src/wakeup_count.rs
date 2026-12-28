@@ -15,7 +15,7 @@
 //! sysfs `wakeup_count` file to it remains the remainder.
 
 use alloc::string::String;
-use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 /// One wakeup source (Linux `struct wakeup_source`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub struct WakeupAccounting {
     events: u64,
     /// Count saved by `pm_save_wakeup_count`, when armed.
     saved: Option<u64>,
-    sources: Vec<WakeupSource>,
+    sources: TcbVec<WakeupSource>,
 }
 
 impl WakeupAccounting {

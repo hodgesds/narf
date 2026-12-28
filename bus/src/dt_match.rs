@@ -57,9 +57,12 @@ impl core::fmt::Debug for DtMatch {
     }
 }
 
-static REGISTRY: IrqSafeSpinLock<Vec<DtMatch>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<DtMatch>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 /// `(node path, driver name)` of every node a probe bound.
-static BOUND: IrqSafeSpinLock<Vec<(String, &'static str)>> = IrqSafeSpinLock::new(Vec::new());
+static BOUND: IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<(narf_lib::tcb_arena::TcbString, &'static str)>,
+> = IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register (or replace, keyed by `name`) a DT driver.
 pub fn register(m: DtMatch) {
@@ -81,12 +84,16 @@ pub fn unregister(name: &str) {
 
 /// Snapshot of the registered DT drivers.
 pub fn registered() -> Vec<DtMatch> {
-    REGISTRY.lock().clone()
+    REGISTRY.lock().iter().cloned().collect()
 }
 
 /// Snapshot of `(node path, driver name)` bindings.
 pub fn bound() -> Vec<(String, &'static str)> {
-    BOUND.lock().clone()
+    BOUND
+        .lock()
+        .iter()
+        .map(|(path, name)| (String::from(path.as_str()), *name))
+        .collect()
 }
 
 /// Every registered driver claiming a node whose `compatible`
@@ -163,13 +170,19 @@ fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
     });
     let mut n = 0;
     for (path, claimants) in todo {
-        if BOUND.lock().iter().any(|(p, _)| *p == path) {
+        if BOUND
+            .lock()
+            .iter()
+            .any(|(p, _)| p.as_str() == path.as_str())
+        {
             continue;
         }
         for m in claimants {
             match (m.probe)(blob, &path) {
                 Ok(()) => {
-                    BOUND.lock().push((path.clone(), m.name));
+                    BOUND
+                        .lock()
+                        .push((narf_lib::tcb_arena::TcbString::copy_from_str(&path), m.name));
                     n += 1;
                     break;
                 }
@@ -188,8 +201,8 @@ fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
 /// drivers again. Returns how many bound.
 pub type DeferredProbeFn = fn() -> usize;
 
-static DEFERRED: IrqSafeSpinLock<Vec<(&'static str, DeferredProbeFn)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static DEFERRED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(&'static str, DeferredProbeFn)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Have [`probe_all`] call `retry` after its walk
 /// (`driver_deferred_probe_trigger`). For the bus cores whose devices are

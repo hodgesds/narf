@@ -25,6 +25,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -49,11 +50,11 @@ const IFF_UP: u32 = 1;
 #[derive(Clone, Debug)]
 struct VethEnd {
     id: u64,
-    name: String,
-    peer: String,
+    name: narf_lib::tcb_arena::TcbString,
+    peer: narf_lib::tcb_arena::TcbString,
 }
 
-static ENDS: IrqSafeSpinLock<Vec<VethEnd>> = IrqSafeSpinLock::new(Vec::new());
+static ENDS: IrqSafeSpinLock<TcbVec<VethEnd>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_ENDS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -74,7 +75,7 @@ pub fn peer_of(name: &str) -> Option<String> {
     ENDS.lock()
         .iter()
         .find(|e| e.name == name)
-        .map(|e| e.peer.clone())
+        .map(|e| String::from(e.peer.as_str()))
 }
 
 fn valid_ether_addr(mac: &[u8]) -> bool {
@@ -184,19 +185,16 @@ fn register_end(
 }
 
 /// `veth_newlink`: create both ends or neither. The peer is in the namespace
-/// its own attributes name, else in that of the request; one without
-/// attributes is where the device goes.
+/// its own attributes name, else as [`LinkReq::peer_net`] says.
 fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let peer = parse_peer(data)?;
     let named_net = match &peer {
-        Some(peer) => link_ops::requested_net(req.nets, peer.attrs)?,
+        Some(peer) => link_ops::peer_net(req.nets, peer.attrs)?,
         None => None,
     };
-    let peer_ns = match (&named_net, &peer) {
-        (Some(net), _) => net.net_ns_id,
-        (None, Some(_)) => req.net_ns_id,
-        (None, None) => req.target_ns.unwrap_or(req.net_ns_id),
-    };
+    let peer_ns = named_net
+        .as_ref()
+        .map_or_else(|| req.peer_net(peer.is_some()), |net| net.net_ns_id);
     let peer = peer.unwrap_or(PeerReq {
         name: None,
         address: None,
@@ -214,6 +212,11 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     // "if (ifmp && (dev->ifindex != 0)) peer->ifindex = ifmp->ifi_index;"
     let index_b = if req.ifindex != 0 { peer.ifindex } else { 0 };
     let name_b = register_end(peer_pattern, mac_b, id_b, index_b, peer.mtu, peer_ns)?;
+    if peer.name.is_some() {
+        let _ = iface::with_features(&name_b, |dev| {
+            dev.name_assign_type = iface::NET_NAME_USER;
+        });
+    }
     let name_a = match register_end(pattern, mac_a, id_a, req.ifindex, req.mtu, req.dev_net()) {
         Ok(name) => name,
         Err(e) => {
@@ -225,13 +228,13 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         let mut g = ENDS.lock();
         g.push(VethEnd {
             id: id_a,
-            name: name_a.clone(),
-            peer: name_b.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name_a),
+            peer: narf_lib::tcb_arena::TcbString::copy_from_str(&name_b),
         });
         g.push(VethEnd {
             id: id_b,
-            name: name_b.clone(),
-            peer: name_a.clone(),
+            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name_b),
+            peer: narf_lib::tcb_arena::TcbString::copy_from_str(&name_a),
         });
         NR_ENDS.store(g.len(), Ordering::Release);
     }
@@ -267,7 +270,7 @@ fn veth_hard_start_xmit(
         .lock()
         .iter()
         .find(|e| e.id == cookie)
-        .map(|e| e.peer.clone())
+        .map(|e| String::from(e.peer.as_str()))
         .ok_or(())?;
     let Some(dev) = iface::lookup(&peer) else {
         return Ok(());
@@ -284,7 +287,7 @@ fn veth_dellink(name: &str) -> Result<(), i32> {
     let peer = {
         let mut g = ENDS.lock();
         let at = g.iter().position(|e| e.name == name).ok_or(ENODEV)?;
-        let peer = g[at].peer.clone();
+        let peer = String::from(g[at].peer.as_str());
         g.retain(|e| e.name != name && e.name != peer);
         NR_ENDS.store(g.len(), Ordering::Release);
         peer
@@ -301,8 +304,8 @@ fn veth_owns(name: &str) -> bool {
     is_veth(name)
 }
 
-fn veth_get_iflink(name: &str) -> Option<u32> {
-    peer_of(name).and_then(|peer| iface::ifindex_of(&peer))
+fn veth_link(name: &str) -> Option<iface::DevUid> {
+    peer_of(name).and_then(|peer| iface::uid_of(&peer))
 }
 
 /// The `veth` rtnl link kind (`veth_link_ops`).
@@ -314,13 +317,18 @@ pub static VETH_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     dellink: Some(veth_dellink),
     owns: veth_owns,
     fill_info: |_| None,
-    get_iflink: veth_get_iflink,
+    get_iflink: |name| link_ops::iflink_of(veth_link(name)),
+    get_link_net: |name| link_ops::net_of_link(veth_link(name)),
 };
 
 /// Every veth pair, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let names: Vec<String> = ENDS.lock().iter().map(|e| e.name.clone()).collect();
+    let names: Vec<String> = ENDS
+        .lock()
+        .iter()
+        .map(|e| String::from(e.name.as_str()))
+        .collect();
     for name in names {
         let _ = veth_dellink(&name);
     }

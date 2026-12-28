@@ -228,19 +228,30 @@ impl FifoNode {
     /// bits, owned by root (0, 0). The shared buffer starts empty with no
     /// openers.
     pub fn new(ino: u64, perms: u16) -> Self {
+        Self::new_owned(ino, perms, 0, 0)
+    }
+
+    /// [`Self::new`] for a FIFO of `uid:gid`.
+    pub fn new_owned(ino: u64, perms: u16, uid: u32, gid: u32) -> Self {
         FifoNode {
             ino,
             shared: Arc::new(FifoShared::new()),
-            perms: AtomicU32::new((perms & 0o777) as u32),
-            uid: AtomicU32::new(0),
-            gid: AtomicU32::new(0),
+            perms: AtomicU32::new((perms & 0o7777) as u32),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
         }
     }
 
     /// The FIFO's permission bits — read by the per-open handle's `stat`
     /// so `chmod` on the path is reflected through either surface.
     fn perms(&self) -> u16 {
-        (self.perms.load(Ordering::Relaxed) & 0o777) as u16
+        (self.perms.load(Ordering::Relaxed) & 0o7777) as u16
+    }
+
+    /// The permission and special bits, for the ACL code of the filesystem that
+    /// has the node.
+    pub(crate) fn mode_bits(&self) -> &AtomicU32 {
+        &self.perms
     }
 }
 
@@ -281,13 +292,15 @@ impl FileOps for FifoNode {
         Box::pin(async move {
             self.uid.store(uid, Ordering::Relaxed);
             self.gid.store(gid, Ordering::Relaxed);
+            // `chown_common`: ATTR_KILL_SUID | ATTR_KILL_SGID.
+            self.perms.fetch_and(!0o6000, Ordering::Relaxed);
             Ok(())
         })
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            self.perms.store((perms & 0o777) as u32, Ordering::Relaxed);
+            self.perms.store((perms & 0o7777) as u32, Ordering::Relaxed);
             Ok(())
         })
     }
@@ -698,6 +711,16 @@ impl FileOps for FifoHandle {
         self.ino
     }
 
+    /// The named FIFO's, as [`Self::inode_attrs`].
+    fn inode_key(&self) -> crate::InodeKey {
+        let unnamed = crate::InodeKey {
+            dev: 0,
+            space: 0,
+            ino: self.ino,
+        };
+        (self.inode_owner.as_ref()).map_or(unnamed, |inode| inode.inode_key())
+    }
+
     /// The named FIFO's: `fstat` of the open file and `stat` of its name
     /// report one inode.
     fn inode_attrs(&self) -> crate::InodeAttrs {
@@ -715,6 +738,25 @@ impl FileOps for FifoHandle {
     fn update_atime(&self) {
         if let Some(inode) = &self.inode_owner {
             inode.update_atime();
+        }
+    }
+
+    fn attrs_due(&self, mask: u32, sync: crate::StatSync) -> bool {
+        let inode = self.inode_owner.as_ref();
+        inode.is_some_and(|inode| inode.attrs_due(mask, sync))
+    }
+
+    fn refresh_attrs<'a>(&'a self) -> FsFuture<'a, ()> {
+        match &self.inode_owner {
+            Some(inode) => inode.refresh_attrs(),
+            None => Box::pin(async { Ok(()) }),
+        }
+    }
+
+    fn set_new_times<'a>(&'a self, times: crate::NewTimes) -> FsFuture<'a, ()> {
+        match &self.inode_owner {
+            Some(inode) => inode.set_new_times(times),
+            None => Box::pin(async { Err(FsError::Unsupported) }),
         }
     }
 
@@ -861,8 +903,9 @@ impl FileOps for FifoHandle {
         true
     }
 
-    fn readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
-        Some(&self.shared.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        f(&self.shared.readiness);
+        true
     }
 
     fn arm_readiness(&self, task_id: u64, interest: u32, waker: &Waker) -> Option<Poll<u32>> {

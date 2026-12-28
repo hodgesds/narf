@@ -11,7 +11,7 @@ use narf_filesystem::{IoctlContext, MmapBacking};
 
 struct Cpu {
     wire: User,
-    mapping: IrqSafeSpinLock<Option<MmapBacking>>,
+    mapping: SharedRegistryLock<Option<MmapBacking>>,
     fail_report: core::sync::atomic::AtomicBool,
     pin_calls: core::sync::atomic::AtomicU32,
     /// The process's VMAs: 0x4000 read/write and 0x6000 read-only. USERPTR
@@ -22,7 +22,7 @@ struct Cpu {
     /// modelling a racing munmap/remap during the pin.
     invalidate_on_pin: core::sync::atomic::AtomicU32,
     /// What `remote_mm` grabs (`None`: the context offers none).
-    remote: IrqSafeSpinLock<Option<Arc<dyn narf_filesystem::RemoteMm>>>,
+    remote: SharedRegistryLock<Option<Arc<dyn narf_filesystem::RemoteMm>>>,
 }
 /// The modelled process's pins of `pages` from `address`: each page's VMA
 /// must be readable (and writable for a write pin), and every page is the
@@ -57,9 +57,9 @@ fn model_pins(
                 // SAFETY: the caller's BO frame is a live allocator frame the
                 // fixture retains across this call.
                 unsafe {
-                    narf_memory::address_space::UserPagePin::retain_ram(
-                        narf_memory::PhysAddr::new(frame),
-                    )
+                    narf_memory::address_space::UserPagePin::retain_ram(narf_memory::PhysAddr::new(
+                        frame,
+                    ))
                 }
             })
         })
@@ -118,12 +118,12 @@ impl Cpu {
             .unwrap();
         Self {
             wire: User::new(),
-            mapping: IrqSafeSpinLock::new(None),
+            mapping: SharedRegistryLock::new(None),
             fail_report: core::sync::atomic::AtomicBool::new(false),
             pin_calls: core::sync::atomic::AtomicU32::new(0),
             space: Arc::new(space),
             invalidate_on_pin: core::sync::atomic::AtomicU32::new(0),
-            remote: IrqSafeSpinLock::new(None),
+            remote: SharedRegistryLock::new(None),
         }
     }
     /// Offer `remote_mm`: this process's address space, every page backed
@@ -236,16 +236,16 @@ impl UserBackend for Native {
     }
     fn clear_vram(
         &self,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         epoch: u64,
-    ) -> FsFuture<'_, Arc<CompletionFence>> {
+    ) -> FsFuture<'_, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async move {
             if self.status().is_none_or(|status| {
                 status.epoch != epoch || status.platform != GtPlatform::Battlemage
             }) {
                 return Err(FsError::NoDevice);
             }
-            let mut clear = object.begin_cpu_vram_clear()?;
+            let mut clear = crate::intel_gpu_gem::GemObject::begin_cpu_vram_clear(&object)?;
             loop {
                 // SAFETY: this native fixture exclusively owns its fake
                 // LMEM RAM aperture, without PCI power transitions.
@@ -257,9 +257,9 @@ impl UserBackend for Native {
     }
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         self.mailbox.submit(context, batch)
     }
 }
@@ -515,7 +515,9 @@ fn buffers(file: &RenderFile, info: &DeviceInfo, user: &Cpu, vm: u32) -> [u32; 2
     let words = [0x10000002u32, 0x80, 0x2345, 0x4e415246, 0x05000000, 0];
     let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
     file.gem.object(code).unwrap().write(4096, &bytes).unwrap();
-    *user.mapping.lock() = Some(file.gem.object(data).unwrap().backing(0, 4096).unwrap());
+    *user.mapping.lock() = Some(
+        crate::intel_gpu_gem::GemObject::backing(&file.gem.object(data).unwrap(), 0, 4096).unwrap(),
+    );
     let pat = batch_pat(info.platform);
     bind_wire(
         user,
@@ -687,7 +689,9 @@ fn smoke_xe_native_exec_user_fence_close_and_retirement() -> TestResult {
         }
         let queue = create_queue_instance(&file, &info, &user, vm, class, logical);
         let handles = buffers(&file, &info, &user, vm);
-        let objects = handles.map(|handle| Arc::downgrade(&file.gem.object(handle).unwrap()));
+        let objects = handles.map(|handle| {
+            narf_lib::tcb_arena::TcbArc::downgrade(&file.gem.object(handle).unwrap())
+        });
         let output = file.syncobjs.lock().create(0).unwrap();
         let core = file.syncobjs.lock().get(output).unwrap().core().clone();
         let value = 0x1122334455667788;
@@ -696,7 +700,14 @@ fn smoke_xe_native_exec_user_fence_close_and_retirement() -> TestResult {
         bind_wire(
             &user,
             vm,
-            &[mapping(handles[0], BATCH_VA, 4096, 4096, batch_pat(platform), 1)],
+            &[mapping(
+                handles[0],
+                BATCH_VA,
+                4096,
+                4096,
+                batch_pat(platform),
+                1,
+            )],
             &[],
         );
         assert_eq!(bind_now(&file, &info, &user), Ok(0));
@@ -732,7 +743,7 @@ fn smoke_xe_native_exec_user_fence_close_and_retirement() -> TestResult {
             Poll::Ready(Some(Ok(0)))
         );
         let payload = core.find_fence(9).unwrap();
-        let exact: Arc<dyn narf_filesystem::DrmFence> = fence.clone();
+        let exact: Arc<dyn narf_filesystem::DrmFence> = CompletionFence::as_drm_fence(&fence);
         assert!(so::to_drm_leaves(&payload)
             .iter()
             .any(|leaf| Arc::ptr_eq(leaf, &exact)));
@@ -838,7 +849,8 @@ fn smoke_xe_userptr_bind_exec_validation_and_retirement() -> TestResult {
         // The process's own page: a separate allocation from the data BO.
         let host = create_bo(&file, &info, &user, 4096, 0);
         let host_object = file.gem.object(host).unwrap();
-        *user.mapping.lock() = Some(host_object.backing(0, 4096).unwrap());
+        *user.mapping.lock() =
+            Some(crate::intel_gpu_gem::GemObject::backing(&host_object, 0, 4096).unwrap());
         let data = file.gem.object(handles[1]).unwrap();
         // vm_bind_ioctl_check_args refusals, before any page is faulted.
         for op in [
@@ -994,7 +1006,8 @@ fn smoke_xe_userptr_invalidation_repins_zaps_and_refuses() -> TestResult {
     let _ = buffers(&file, &info, &user, vm);
     let host = create_bo(&file, &info, &user, 4096, 0);
     let host_object = file.gem.object(host).unwrap();
-    *user.mapping.lock() = Some(host_object.backing(0, 4096).unwrap());
+    *user.mapping.lock() =
+        Some(crate::intel_gpu_gem::GemObject::backing(&host_object, 0, 4096).unwrap());
     let mut registered = BTreeMap::new();
     let mut exec = |user: &Cpu, batch: bool, now: u64, gt: &mut GuCGt<Window, Arena>| {
         userptr_exec(
@@ -1037,7 +1050,8 @@ fn smoke_xe_userptr_invalidation_repins_zaps_and_refuses() -> TestResult {
     user.space
         .map_region(cpu_vma(0x4000, RegionPerms::READ | RegionPerms::WRITE))
         .unwrap();
-    *user.mapping.lock() = Some(fresh_object.backing(0, 4096).unwrap());
+    *user.mapping.lock() =
+        Some(crate::intel_gpu_gem::GemObject::backing(&fresh_object, 0, 4096).unwrap());
     assert_eq!(exec(&user, true, 200, &mut gt), Ok(0));
     assert_eq!(user.pin_calls.load(Relaxed), pins + 1);
     let mut value = [0; 4];
@@ -1240,7 +1254,7 @@ fn smoke_xe_vram_placement_queries_mmap_execution_and_reuse() -> TestResult {
     let mut prior = [0xffu8; 8192];
     object.read(0, &mut prior).unwrap();
     assert!(prior.iter().all(|b| *b == 0));
-    let cpu_view = object.backing(0, 8192).unwrap();
+    let cpu_view = crate::intel_gpu_gem::GemObject::backing(&object, 0, 8192).unwrap();
     assert_eq!(
         cpu_view.memory_type,
         narf_memory::MemoryType::WriteCombining
@@ -1250,7 +1264,10 @@ fn smoke_xe_vram_placement_queries_mmap_execution_and_reuse() -> TestResult {
     drop(cpu_view);
     // xe_gem_prime_export admits a VRAM object; attachments decide
     // peer-to-peer or migration (intel_gpu_prime).
-    assert!(Arc::ptr_eq(&file.gem.export_object(handle).unwrap(), &object));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+        &file.gem.export_object(handle).unwrap(),
+        &object
+    ));
     assert_eq!(u64_at(&xe_query(&file, &info, &user, 1), 112), 8192);
     // Execute: the batch's store lands in VRAM through a DM-bit PPGTT leaf.
     let vm = create_vm(&file, &info, &user);
@@ -1493,7 +1510,7 @@ fn smoke_xe_igpu_wc_objects_scanout_noncoherent_binds_and_restore() -> TestResul
     let mut back = [0; 4];
     object.read(4000, &mut back).unwrap();
     assert_eq!(&back, b"narf");
-    let view = object.backing(0, 8192).unwrap();
+    let view = crate::intel_gpu_gem::GemObject::backing(&object, 0, 8192).unwrap();
     assert_eq!(view.memory_type, narf_memory::MemoryType::WriteCombining);
     assert_eq!(view.frames, pages);
     drop(view);
@@ -1525,7 +1542,8 @@ fn smoke_xe_igpu_wc_objects_scanout_noncoherent_binds_and_restore() -> TestResul
     let words = [0x10000002u32, 0x80, 0x2345, 0x4e415246, 0x05000000, 0];
     let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
     file.gem.object(code).unwrap().write(4096, &bytes).unwrap();
-    *user.mapping.lock() = Some(object.backing(0, 4096).unwrap());
+    *user.mapping.lock() =
+        Some(crate::intel_gpu_gem::GemObject::backing(&object, 0, 4096).unwrap());
     bind_wire(
         &user,
         vm,
@@ -1604,23 +1622,23 @@ impl UserBackend for CcsBackend {
     }
     fn submit<'a>(
         &'a self,
-        _: Arc<UserContext>,
+        _: narf_lib::tcb_arena::TcbArc<UserContext>,
         _: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         Box::pin(async { Err(FsError::NoDevice) })
     }
     fn clear_system_ccs(
         &self,
-        object: Arc<crate::intel_gpu_gem::GemObject>,
+        object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
         epoch: u64,
-    ) -> FsFuture<'_, Option<Arc<CompletionFence>>> {
+    ) -> FsFuture<'_, Option<narf_lib::tcb_arena::TcbArc<CompletionFence>>> {
         Box::pin(async move {
             if epoch != 7 || object.is_vram() {
                 return Err(FsError::NoDevice);
             }
             self.clears
                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-            let fence = Arc::new(CompletionFence::new());
+            let fence = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
             fence.signal(Ok(()));
             Ok(Some(fence))
         })
@@ -1664,8 +1682,9 @@ fn smoke_xe2_compressed_binds_clear_flat_ccs_once() -> TestResult {
     assert_eq!(&words[15..], &[0x1301_0003, 0, 0, 0, 0, 0x0500_0000, 0]);
     // Refused off the integrated Xe2/Xe3 parts.
     let object = crate::intel_gpu_gem::GemObject::private_system(4096).unwrap();
-    assert!(crate::intel_gpu_exec::prepare_system_ccs_clear(GtPlatform::Battlemage, object)
-        .is_err());
+    assert!(
+        crate::intel_gpu_exec::prepare_system_ccs_clear(GtPlatform::Battlemage, object).is_err()
+    );
     let vm = create_vm(&file, &info, &user);
     let wb = create_placed(&file, &info, &user, 8192, 1, 0, 1).unwrap();
     if !cfg!(target_arch = "x86_64") {
@@ -1728,7 +1747,9 @@ fn smoke_xe_bind_keeps_i915_read_only_userptr_read_only() -> TestResult {
     let vm = create_vm(&file, &info, &user);
     // The process's page, at 0x4000 read/write and 0x6000 read-only.
     let host = create_placed(&file, &info, &user, 4096, 1, 0, 1).unwrap();
-    *user.mapping.lock() = Some(file.gem.object(host).unwrap().backing(0, 4096).unwrap());
+    *user.mapping.lock() = Some(
+        crate::intel_gpu_gem::GemObject::backing(&file.gem.object(host).unwrap(), 0, 4096).unwrap(),
+    );
     let userptr = |address, flags| {
         let mut wire = [0; 24];
         put64(&mut wire, 0, address);
@@ -1746,10 +1767,7 @@ fn smoke_xe_bind_keeps_i915_read_only_userptr_read_only() -> TestResult {
     };
     let bound = |handle| file.gem.object(handle).unwrap().vm_bound();
     for flags in [0, 8] {
-        assert_eq!(
-            bind(read_only, 0x10_0000, flags),
-            Err(FsError::InvalidData)
-        );
+        assert_eq!(bind(read_only, 0x10_0000, flags), Err(FsError::InvalidData));
     }
     assert!(!bound(read_only));
     assert_eq!(bind(read_only, 0x10_0000, 1), Ok(0));

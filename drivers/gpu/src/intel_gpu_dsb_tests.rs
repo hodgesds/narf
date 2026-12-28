@@ -23,7 +23,7 @@ fn smoke_dsb_ggtt_ledger_exclusive_fixed_idempotent_and_per_bar() -> TestResult 
     let q = MockPlatform::new();
     let a = Ledger::for_bar(p.ggtt_key().unwrap(), 0x1000000).unwrap();
     let again = Ledger::for_bar(p.ggtt_key().unwrap(), 0x1000000).unwrap();
-    assert!(Arc::ptr_eq(&a, &again));
+    assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(&a, &again));
     for _ in 0..2 {
         assert!(a.allows(Kind::Console(0), 16 * 1024 * 1024, 32 * 1024 * 1024));
         assert!(a.allows(Kind::Console(3), 112 * 1024 * 1024, 32 * 1024 * 1024));
@@ -38,12 +38,15 @@ fn smoke_dsb_ggtt_ledger_exclusive_fixed_idempotent_and_per_bar() -> TestResult 
         Err(FsError::Busy)
     ));
     let b = Ledger::for_bar(q.ggtt_key().unwrap(), 0x1000000).unwrap();
-    let full = a.reserve_dsb(16 * 1024 * 1024).unwrap();
-    assert!(matches!(again.reserve_dsb(4096), Err(FsError::OutOfMemory)));
-    let other = b.reserve_dsb(4096).unwrap();
+    let full = crate::intel_gpu_ggtt_ranges::Ledger::reserve_dsb(&a, 16 * 1024 * 1024).unwrap();
+    assert!(matches!(
+        crate::intel_gpu_ggtt_ranges::Ledger::reserve_dsb(&again, 4096),
+        Err(FsError::OutOfMemory)
+    ));
+    let other = crate::intel_gpu_ggtt_ranges::Ledger::reserve_dsb(&b, 4096).unwrap();
     assert_eq!(full.start, other.start);
     drop(full);
-    let free = a.reserve_dsb(4096).unwrap();
+    let free = crate::intel_gpu_ggtt_ranges::Ledger::reserve_dsb(&a, 4096).unwrap();
     assert_eq!(free.start, other.start);
     assert!(matches!(
         Ledger::for_bar(u64::MAX, GGTT_ARRAY_BASE),
@@ -51,7 +54,10 @@ fn smoke_dsb_ggtt_ledger_exclusive_fixed_idempotent_and_per_bar() -> TestResult 
     ));
     let small = Ledger::for_bar(u64::MAX - 1, GGTT_ARRAY_BASE + 8).unwrap();
     assert!(!small.allows(Kind::Gt, 256 * 1024 * 1024, 4096));
-    assert!(matches!(small.reserve_dsb(4096), Err(FsError::Unsupported)));
+    assert!(matches!(
+        crate::intel_gpu_ggtt_ranges::Ledger::reserve_dsb(&small, 4096),
+        Err(FsError::Unsupported)
+    ));
     TestResult::Pass
 }
 kernel_test_in!(
@@ -189,7 +195,7 @@ fn smoke_dsb_timeout_drop_retains_real_dma_pages_and_exclusive_lease() -> TestRe
     let Some(mut owner) = transport(&p) else {
         return TestResult::Pass;
     };
-    let object = Arc::downgrade(owner.object.as_ref().unwrap());
+    let object = narf_lib::tcb_arena::TcbArc::downgrade(owner.object.as_ref().unwrap());
     let ledger = Ledger::for_bar(p.ggtt_key().unwrap(), 0x1000000).unwrap();
     let start = owner.lease.as_ref().unwrap().start;
     p.stall_dsb(0, true);
@@ -200,7 +206,12 @@ fn smoke_dsb_timeout_drop_retains_real_dma_pages_and_exclusive_lease() -> TestRe
     drop(owner);
     assert!(object.upgrade().is_some());
     assert_eq!(p.dsb_mappings(), mapping);
-    assert!(ledger.reserve_dsb(BYTES).unwrap().start >= start + BYTES);
+    assert!(
+        crate::intel_gpu_ggtt_ranges::Ledger::reserve_dsb(&ledger, BYTES)
+            .unwrap()
+            .start
+            >= start + BYTES
+    );
     TestResult::Pass
 }
 kernel_test_in!(

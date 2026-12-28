@@ -22,7 +22,7 @@
 //! it has its own reset domain (`intel_engine_reset`), falling back to a
 //! full GT reset otherwise.
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
@@ -555,11 +555,11 @@ fn context_on(
     engine: &mut Engine,
     contexts: &mut Vec<Context>,
     setup: &[u32],
-    user: &Arc<UserContext>,
+    user: &narf_lib::tcb_arena::TcbArc<UserContext>,
 ) -> Result<ContextId, SubmitError> {
     if let Some(context) = contexts
         .iter()
-        .find(|c| core::ptr::eq(c.user.as_ptr(), Arc::as_ptr(user)))
+        .find(|c| core::ptr::eq(c.user.as_ptr(), narf_lib::tcb_arena::TcbArc::as_ptr(user)))
     {
         return Ok(context.id);
     }
@@ -571,7 +571,7 @@ fn context_on(
         }
     }
     contexts.push(Context {
-        user: Arc::downgrade(user),
+        user: narf_lib::tcb_arena::TcbArc::downgrade(user),
         id,
     });
     Ok(id)
@@ -590,7 +590,7 @@ struct Job {
 }
 
 struct Context {
-    user: Weak<UserContext>,
+    user: narf_lib::tcb_arena::TcbWeak<UserContext>,
     id: ContextId,
 }
 
@@ -726,7 +726,7 @@ impl Runtime {
     /// The hardware engine and context for `user`'s engine.
     fn context_for(
         &mut self,
-        user: &Arc<UserContext>,
+        user: &narf_lib::tcb_arena::TcbArc<UserContext>,
     ) -> Result<(&mut Engine, ContextId), SubmitError> {
         let which = user.engine();
         if which == HwEngine::Rcs0 {
@@ -1118,7 +1118,7 @@ impl Owner {
         }
     }
 
-    async fn run(self: Arc<Self>) {
+    async fn run(this: narf_lib::tcb_arena::TcbArc<Self>) {
         let mut attempts = 0;
         // The card takes one render backend for the owner's life: publish it
         // after the first successful bring-up only. A bring-up after a full
@@ -1130,39 +1130,39 @@ impl Owner {
             // System sleep: once the runtime is gone (stopped for the sleep,
             // or reset while draining) the GT stays down until the resume
             // reopens admission (`intel_gt_resume` is the bring-up below).
-            while !self.sleep.lock().admits() {
+            while !this.sleep.lock().admits() {
                 sleep_us(1000).await;
             }
-            if let Err(error) = self.bring_up().await {
+            if let Err(error) = this.bring_up().await {
                 let _ = error;
-                log(self.index, "bring-up failed");
+                log(this.index, "bring-up failed");
                 attempts += 1;
                 if attempts >= 3 {
-                    log(self.index, "GT closed");
+                    log(this.index, "GT closed");
                     return;
                 }
-                self.tear_down().await;
+                this.tear_down().await;
                 continue;
             }
             if !published {
-                let backend = Arc::new(Backend(self.clone()));
-                if self.card.install_user_backend(backend).is_err() {
-                    log(self.index, "render backend already installed");
+                let backend = Arc::new(Backend(this.clone()));
+                if this.card.install_user_backend(backend).is_err() {
+                    log(this.index, "render backend already installed");
                     return;
                 }
                 published = true;
-                log(self.index, "engines published");
+                log(this.index, "engines published");
             }
             attempts = 0;
             loop {
                 // A sleep that began while this runtime was coming up: stop
                 // it here, as the preparation would have.
-                if self.sleep.lock().asleep() {
-                    self.stop_gt(true).await;
+                if this.sleep.lock().asleep() {
+                    this.stop_gt(true).await;
                     break;
                 }
                 let (service, busy) = {
-                    let mut state = self.state.lock().await;
+                    let mut state = this.state.lock().await;
                     let Some(runtime) = state.as_mut() else {
                         break;
                     };
@@ -1172,15 +1172,15 @@ impl Owner {
                 let full_reset = match service {
                     Service::Ok => false,
                     Service::Lost => {
-                        log(self.index, "completion lost; resetting the GT");
+                        log(this.index, "completion lost; resetting the GT");
                         true
                     }
                     Service::Hung(engine, request) => {
-                        match self.reset_engine(engine, request).await {
+                        match this.reset_engine(engine, request).await {
                             Ok(()) => false,
                             Err(_) => {
                                 log(
-                                    self.index,
+                                    this.index,
                                     "engine reset unavailable or failed; resetting the GT",
                                 );
                                 true
@@ -1189,10 +1189,10 @@ impl Owner {
                     }
                 };
                 if full_reset {
-                    self.tear_down().await;
+                    this.tear_down().await;
                     break;
                 }
-                self.pause(if busy { 50 } else { 1000 }).await;
+                this.pause(if busy { 50 } else { 1000 }).await;
             }
         }
     }
@@ -1281,9 +1281,9 @@ impl Owner {
 
     async fn submit(
         &self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> Result<Arc<CompletionFence>, FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<CompletionFence>, FsError> {
         // intel_gt_suspend_prepare's unready: no new request once a system
         // sleep began.
         if !self.sleep.lock().admits() {
@@ -1308,7 +1308,7 @@ impl Owner {
             .filter(|r| r.epoch == epoch)
             .ok_or(FsError::NoDevice)?;
         runtime.unpark()?;
-        let claim = context.claim_resident(epoch)?;
+        let claim = crate::intel_gpu_user::UserContext::claim_resident(&context, epoch)?;
         let (engine, id) = runtime.context_for(&context).map_err(submit_error)?;
         engine.set_band(id, claim.band()).map_err(submit_error)?;
         let submission = engine.submit_resident(id, batch.0).map_err(submit_error)?;
@@ -1334,7 +1334,7 @@ fn submit_error(error: SubmitError) -> FsError {
 }
 
 #[derive(Debug)]
-struct Backend(Arc<Owner>);
+struct Backend(narf_lib::tcb_arena::TcbArc<Owner>);
 
 impl UserBackend for Backend {
     fn status(&self) -> Option<UserStatus> {
@@ -1369,17 +1369,18 @@ impl UserBackend for Backend {
 
     fn submit<'a>(
         &'a self,
-        context: Arc<UserContext>,
+        context: narf_lib::tcb_arena::TcbArc<UserContext>,
         batch: UserBatch,
-    ) -> FsFuture<'a, Arc<CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<CompletionFence>> {
         alloc::boxed::Box::pin(self.0.submit(context, batch))
     }
 }
 
 // ── Installation ────────────────────────────────────────────────────
 
-static PENDING: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<Owner>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static PENDING: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<Owner>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Stage the execlists owner for a Gen9/Gen11 function. `false` when the
 /// platform is not one of them, or another owner holds the function.
@@ -1402,7 +1403,7 @@ pub(crate) fn install(
     {
         return false;
     }
-    PENDING.lock().push(Arc::new(Owner {
+    PENDING.lock().push(narf_lib::tcb_arena::TcbArc::new(Owner {
         index,
         platform,
         wa,
@@ -1433,7 +1434,7 @@ pub(crate) fn start_pending() {
             narf_power::system_pm::register_async_system_pm(&name, pm.clone());
             narf_power::device_pm::register_device_pm_ops(&name, pm);
         }
-        narf_scheduler::spawn(async move { owner.run().await });
+        narf_scheduler::spawn(async move { Owner::run(owner).await });
     }
 }
 
@@ -1599,7 +1600,7 @@ impl Owner {
 }
 
 /// The owner's system-sleep participant.
-struct SleepPm(Arc<Owner>);
+struct SleepPm(narf_lib::tcb_arena::TcbArc<Owner>);
 
 impl core::fmt::Debug for SleepPm {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1850,26 +1851,31 @@ pub mod tests {
     /// banned.
     fn smoke_legacy_owner_claim_resident() -> TestResult {
         let ctx = UserContext::new();
-        let claim = ctx.claim_resident(5).unwrap();
-        if ctx.claim_resident(5).err() != Some(FsError::WouldBlock) {
+        let claim = crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5).unwrap();
+        if crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5).err()
+            != Some(FsError::WouldBlock)
+        {
             return TestResult::Fail("a claimed context is busy");
         }
-        let fence = Arc::new(CompletionFence::new());
+        let fence = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         let job = claim.publish(fence.clone());
         job.finish(false);
-        if ctx.claim_resident(5).err() != Some(FsError::WouldBlock) {
+        if crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5).err()
+            != Some(FsError::WouldBlock)
+        {
             return TestResult::Fail("the last fence must be terminal");
         }
         fence.signal(Ok(()));
-        match ctx.claim_resident(5) {
+        match crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5) {
             Ok(claim) => drop(claim),
             Err(_) => return TestResult::Fail("an idle context claims again"),
         }
-        if ctx.claim_resident(5).is_err() {
+        if crate::intel_gpu_user::UserContext::claim_resident(&ctx, 5).is_err() {
             return TestResult::Fail("dropping an unpublished claim frees the context");
         }
-        if ctx.claim_resident(6).err() != Some(crate::intel_gpu_user::io_error())
-            || ctx.claim_resident(6).is_ok()
+        if crate::intel_gpu_user::UserContext::claim_resident(&ctx, 6).err()
+            != Some(crate::intel_gpu_user::io_error())
+            || crate::intel_gpu_user::UserContext::claim_resident(&ctx, 6).is_ok()
         {
             return TestResult::Fail("a context from an older epoch is banned");
         }

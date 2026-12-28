@@ -558,7 +558,7 @@ fn vram_boot_revalidates_pci_authority_before_mmio() -> TestResult {
         // Synthetic fixture: no discovery blob, so no GC table.
         gc_info: None,
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     cap.revoke();
     // SAFETY: revoked authority prevents MMIO to the deliberately null mapping.
     if unsafe { Plan::read(&gpu, &cap, BAR_BASE..BAR_BASE + MIB, &[]) }.err()
@@ -642,7 +642,7 @@ fn navi22_vram_checks_gmc_dcn_size_and_authority() -> TestResult {
         .collect(),
         vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: owned RAM registers; BAR0 is never dereferenced by inventory.
     if unsafe { Plan::read_navi22(&gpu, &cap, None, &[]) }.is_err() || regs != before {
         return TestResult::Fail("GMC10/DCN30 inventory modified hardware or rejected a valid map");
@@ -968,7 +968,7 @@ fn raphael_vram_initializes_only_an_idle_display_aperture() -> TestResult {
             .to_vec(),
         vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: exclusive RAM-backed register fixture; no VRAM is dereferenced.
     let read = |boot| unsafe { Plan::read_optional(&gpu, &cap, boot, &[]) };
     regs[amdgpu_dmub::Regs::DCN314.cntl as usize] = 1 << 16;
@@ -1140,7 +1140,8 @@ fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
         gc_info: None,
     };
     let firmware = crate::amdgpu_dmub::tests::fixture_firmware();
-    let authority = Cap::bootstrap();
+    let authority =
+        Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: RAM-backed model owns the complete register/VRAM mappings. They
     // outlive the loader; only construction/drop run, never hardware boot.
     let loader = match unsafe {
@@ -1241,7 +1242,7 @@ fn navi48_vram_checks_gmc12_dcn4_and_training() -> TestResult {
         .collect(),
         vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: owned RAM registers; BAR0 is never dereferenced by inventory.
     if unsafe { Plan::read_navi48(&gpu, &cap, None, &[]) }.is_err() || regs != before {
         return TestResult::Fail("GMC12/DCN4 inventory modified hardware or rejected a valid map");
@@ -1386,7 +1387,7 @@ fn navi31_vram_checks_gmc11_dcn32_and_training() -> TestResult {
         .collect(),
         vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: owned RAM registers; BAR0 is never dereferenced by inventory.
     if unsafe { Plan::read_navi31(&gpu, &cap, None, &[]) }.is_err() || regs != before {
         return TestResult::Fail("GMC11/DCN32 inventory modified hardware or rejected a valid map");
@@ -1578,7 +1579,8 @@ fn navi31_vram_per_die_fb_triplets() -> TestResult {
             .collect(),
             vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
         };
-        let cap = Cap::bootstrap();
+        let cap =
+            Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
         // SAFETY: owned RAM registers; BAR0 is never dereferenced by inventory.
         if unsafe { Plan::read_navi31(&gpu, &cap, None, &[]) }.is_err() {
             return TestResult::Fail("Navi3 die rejected its own framebuffer triplet");
@@ -1650,7 +1652,7 @@ fn navi31_vram_per_die_fb_triplets() -> TestResult {
         .collect(),
         vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
     };
-    let cap = Cap::bootstrap();
+    let cap = Cap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
     // SAFETY: same RAM-only read fixture.
     if unsafe { Plan::read_navi31(&gpu, &cap, None, &[]) }.err() != Some(Error::Invalid) {
         return TestResult::Fail("Navi32 accepted the Navi31 framebuffer triplet");

@@ -276,13 +276,8 @@ async fn run_crash(root: &Arc<dyn DirOps>) -> Result<(), (&'static str, FsError)
 
 /// The root's filesystem UUID from its superblock (canonical lowercase).
 fn ext4_uuid(dev: &dyn narf_block::BlockDeviceSync) -> Option<String> {
-    let lba = dev.lba_size() as usize;
-    if lba == 0 || lba > 1024 || 1024 % lba != 0 {
-        return None;
-    }
     let mut sb = alloc::vec![0u8; 1024];
-    dev.read((1024 / lba) as u64, (1024 / lba) as u16, &mut sb)
-        .ok()?;
+    narf_block::registry::read_bytes(dev, 1024, &mut sb).ok()?;
     if sb[56..58] != crate::EXT2_SUPER_MAGIC.to_le_bytes() {
         return None;
     }

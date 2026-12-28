@@ -824,6 +824,19 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "thp_fault_fallback 0");
     let _ = writeln!(s, "thp_collapse_alloc 0");
     let _ = writeln!(s, "thp_collapse_alloc_failed 0");
+    // NARF allocator-deadlock programme counters (not Linux fields):
+    // global allocations entered while a spinlock may have been held,
+    // and slab double-free confirmations cut short by the scan cap.
+    let _ = writeln!(
+        s,
+        "alloc_under_lock {}",
+        narf_memory::context::alloc_under_lock_count()
+    );
+    let _ = writeln!(
+        s,
+        "double_free_scan_truncations {}",
+        narf_memory::slab::double_free_scan_truncations()
+    );
 
     s.into_bytes()
 }
@@ -1359,15 +1372,23 @@ fn gen_devices() -> Vec<u8> {
     let _ = writeln!(s, "{} hidraw", crate::hidraw::HIDRAW_MAJOR);
     let _ = writeln!(s);
     let _ = writeln!(s, "Block devices:");
-    let _ = writeln!(s, "  1 ramdisk");
-    let _ = writeln!(s, "  7 loop");
-    let _ = writeln!(s, "  8 sd");
-    let _ = writeln!(s, " 11 sr");
-    let _ = writeln!(s, " 65 sd");
-    let _ = writeln!(s, "{} zram", crate::devfs_zram::ZRAM_MAJOR);
-    let _ = writeln!(s, "252 virtblk");
-    let _ = writeln!(s, "253 device-mapper");
-    let _ = writeln!(s, "259 blkext");
+    let mut block = alloc::vec![
+        (1, "ramdisk"),
+        (7, "loop"),
+        (8, "sd"),
+        (11, "sr"),
+        (65, "sd"),
+        (crate::devfs_zram::ZRAM_MAJOR, "zram"),
+        (252, "virtblk"),
+        (253, "device-mapper"),
+        (259, "blkext"),
+    ];
+    let registered = crate::devfs_block::block_majors();
+    block.extend(registered.iter().map(|m| (m.major, m.name)));
+    block.sort_by_key(|(major, _)| *major);
+    for (major, name) in block {
+        let _ = writeln!(s, "{major:>3} {name}");
+    }
     s.into_bytes()
 }
 
@@ -1891,6 +1912,30 @@ fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/aggregate",
     smoke_vmstat_slab_unreclaimable_uses_page_units
+);
+
+/// `/proc/vmstat` publishes the allocator-deadlock counters.
+fn smoke_vmstat_publishes_alloc_deadlock_counters() -> TestResult {
+    let bytes = gen_vmstat();
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return TestResult::Fail("vmstat is not valid UTF-8");
+    };
+    let has = |name: &str| {
+        text.lines().any(|line| {
+            line.strip_prefix(name)
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .is_some()
+        })
+    };
+    if has("alloc_under_lock ") && has("double_free_scan_truncations ") {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("vmstat is missing allocator-deadlock counters")
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/aggregate",
+    smoke_vmstat_publishes_alloc_deadlock_counters
 );
 
 /// /proc/vmstat `numa_*` are the sums of the per-node counters, not a

@@ -736,7 +736,7 @@ All five require `BlockDevice`. They are implemented in the modules crate
 reach both the bus DMA table and the block registry.
 
 - **A real disk.** `narf_blk_register` validates the name (lowercase ASCII,
-  at most 31 bytes, unused) and geometry (`[block size 512..=4096, capacity,
+  at most 31 bytes, unused) and geometry (`[block size 512..=65536, capacity,
   max blocks <= 1 MiB of data, flags]`; bit 0 volatile write cache, bit 1
   read-only), checks that the caller holds a live probe context for `dev`
   (`narf_bus::module_device_live` for PCI, `module_usb::context_live` for
@@ -986,6 +986,15 @@ are carried by the next two sections.
 
 ## Module netdev datapath: owned frames, queue contract, pools, rings, XDP
 
+DMA allocations are resolved through the live device token, with separate
+CPU and device addresses. `narf_txpool_create_for(dev, buf_len, cap)` creates
+a requester-bound TX pool under a conservative 32-bit mask and the module's
+effective CPU label. Prefer it to the legacy unscoped pool constructor,
+whose refill is refused under PerDomain mode. Owned-frame handoff prepares
+the frame for the destination requester before constructing its bus-address
+record; a busy refusal retains the resulting frame and metadata. A pool
+refuses foreign requester buffers during recycling.
+
 Status: **implemented**; `aqc1xx.ko` is the first consumer. Kernel side in
 `modules/src/kabi_data.rs` (TX), `kabi_data_rx.rs` (registry adapter) and
 `kabi_data_xdp.rs` (XDP); smokes in `kabi_data_tests.rs` (`modules/kabi`).
@@ -1010,6 +1019,7 @@ narf_txq_create(ring_len, max_frame_descs) -> u64                          NetIf
 narf_txq_op(txq, op, a, b) -> i64                                          NetIface
 narf_txq_release(txq) -> i32                                               NetIface
 narf_txpool_create(buf_len, cap) -> u64                                    DmaBuffer
+narf_txpool_create_for(dev, buf_len, cap) -> u64                           DmaBuffer
 narf_txpool_op(pool, op, arg) -> i64                                       DmaBuffer
 narf_txpool_release(pool) -> i32                                           DmaBuffer
 narf_txf_free(dev, frame) -> i32                                           NetIface
@@ -1137,8 +1147,11 @@ record — `data`, `data_end`, `queue_index`, frags flag with
 `rxq->frag_size`, `nr_frags`, `data_meta` (`data + 1` for a buffer
 prepared without metadata room, as Atlantic's is), then per frag address,
 reach and size — runs the program there, and writes back the window,
-`data_meta`, frags flag, frag count and sizes with the verdict (low byte; the redirect ifindex or cpumap CPU in bits
-32..63). The program sees the interface it was attached to, never a name the
+`data_meta`, frags flag, frag count and sizes with the verdict (low byte; the
+redirect target or cpumap CPU in bits 32..63). A target is for
+`narf_xdp_redirect` only: it names a device whatever network namespace that is
+in, and its top bit may be set, so of the negative results only -4095 to -1 are
+errnos. The program sees the interface it was attached to, never a name the
 module supplies. `narf_xdp_redirect` / `narf_xdp_flush` /
 `narf_xdp_target_release` are `xdp_do_redirect` (the checks and errnos of
 `__xdp_enqueue`), `xdp_do_flush` (frames lent for the call) and the end of

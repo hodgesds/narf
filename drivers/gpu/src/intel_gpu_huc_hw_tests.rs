@@ -18,7 +18,7 @@ use core::{
     task::{Context, Waker},
 };
 use narf_filesystem::{FsError, FsFuture};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // Kernel smokes run sequentially. Modes independently withhold ACK/status;
 // production never sees these controls or a synthetic status register.
@@ -220,8 +220,8 @@ struct QueryReply {
 }
 #[derive(Debug)]
 struct Backend {
-    status: IrqSafeSpinLock<Option<UserStatus>>,
-    query: IrqSafeSpinLock<QueryReply>,
+    status: SharedRegistryLock<Option<UserStatus>>,
+    query: SharedRegistryLock<QueryReply>,
 }
 impl UserBackend for Backend {
     fn status(&self) -> Option<UserStatus> {
@@ -243,9 +243,9 @@ impl UserBackend for Backend {
     }
     fn submit<'a>(
         &'a self,
-        _: Arc<UserContext>,
+        _: narf_lib::tcb_arena::TcbArc<UserContext>,
         _: UserBatch,
-    ) -> FsFuture<'a, Arc<crate::intel_gpu_fence::CompletionFence>> {
+    ) -> FsFuture<'a, narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>> {
         Box::pin(async { Err(FsError::NoDevice) })
     }
 }
@@ -262,13 +262,13 @@ impl Backend {
 }
 fn raw_info(gt: &GuCGt<Window, Arena>) -> (Arc<Backend>, DeviceInfo) {
     let backend = Arc::new(Backend {
-        status: IrqSafeSpinLock::new(Some(UserStatus {
+        status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform: huc::PLATFORM,
             submission_version: gt.submission_version(),
             engines: gt.engines().unwrap(),
         })),
-        query: IrqSafeSpinLock::new(QueryReply {
+        query: SharedRegistryLock::new(QueryReply {
             requested: false,
             result: None,
             waker: None,
@@ -600,7 +600,8 @@ fn production_huc_ptes() {
         },
     };
     let cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write> =
-        narf_capabilities::Cap::bootstrap();
+        narf_capabilities::Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let arena = SharedArena::new(GgttArena::for_gt(bar, cap, huc::PLATFORM));
     let bytes = css();
     let mut boot = GuCBoot::stage_images(

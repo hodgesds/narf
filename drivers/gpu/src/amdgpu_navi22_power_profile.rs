@@ -198,7 +198,7 @@ pub fn parse(text: &str) -> Result<ProfileWrite, FsError> {
 
 /// Linux `kstrtol(s, 0, ..)`: an optional sign, then `0x` hex, a leading
 /// `0` octal, or decimal; the value must fit a `long`.
-fn kstrtol(token: &str) -> Result<i64, FsError> {
+pub(crate) fn kstrtol(token: &str) -> Result<i64, FsError> {
     let (negative, digits) = match token.as_bytes().first() {
         Some(b'-') => (true, &token[1..]),
         Some(b'+') => (false, &token[1..]),

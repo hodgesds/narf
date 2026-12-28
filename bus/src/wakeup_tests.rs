@@ -26,7 +26,8 @@ fn smoke_bus_pci_pm_init_marks_wakeup_capable_and_quiets_pme() -> TestResult {
         crate::ecam::__test_windows(&[(narf_memory::PhysAddr::new(cfg.phys), cfg.ptr, 4096)])
     };
     let dev = fake_pcie(0x7f41, 1, 0x1d6a, 0x04c0, 0x020000, cfg.phys);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // PME from D0, D3hot and D3cold (PMC 0xc803); PMCSR in D3hot with a
     // stale PME_Status and PME_En left on by firmware.
     pm_window(&cfg, 0b11001, 0x8103);
@@ -73,7 +74,8 @@ kernel_test_in!(
 
 fn smoke_bus_device_wakeup_flags_match_linux() -> TestResult {
     let dev = fake_pcie(0x7f42, 1, 0x1d6a, 0x94c0, 0x020000, 0);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     // device_wakeup_enable on a device that cannot wake: -EINVAL.
     if wakeup::device_set_wakeup_enable(&cap, &dev, true) != Err(WakeupError::NotCapable)
         || WakeupError::NotCapable.errno() != 22
@@ -121,7 +123,8 @@ fn smoke_bus_device_wakeup_flags_match_linux() -> TestResult {
         return TestResult::Fail("device_init_wakeup(false) must clear both flags");
     }
     // A revoked device capability changes nothing.
-    let revoked = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let revoked = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     revoked.revoke();
     if wakeup::device_set_wakeup_capable(&revoked, &dev, true) != Err(WakeupError::AuthorityRevoked)
         || wakeup::device_can_wakeup(&dev)
@@ -146,7 +149,8 @@ fn smoke_bus_wakeup_source_stats_and_sysfs() -> TestResult {
     crate::registry::install(alloc::vec![dev]);
     let saved_hook = wakeup::__test_swap_sysfs_hook(Some(hook));
     HOOK_CALLS.store(0, Ordering::Release);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let r = (|| {
         // Not capable: `wakeup` is an empty line, writes are -EINVAL.
         if wakeup::wakeup_show(&dev) != "\n"
@@ -259,7 +263,8 @@ kernel_test_in!("bus/wakeup", smoke_bus_pm_qos_flags_follow_requests);
 /// / `device_wakeup_disarm_wake_irqs`: only a device that may wake gets its
 /// wake IRQ armed, and the disarm undoes exactly that.
 fn smoke_bus_wake_irq_arms_only_devices_that_may_wake() -> TestResult {
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let dev = fake_pcie(0x7f42, 2, 0x1d6a, 0x04c0, 0x020000, 0);
     let Ok(v) = narf_interrupts::vector::alloc() else {
         return TestResult::Skip("no free vector");
@@ -325,7 +330,8 @@ fn smoke_bus_wakeup_source_ids_and_class() -> TestResult {
     let saved_hook = wakeup::__test_swap_class_hook(Some(hook));
     ADDS.store(0, Ordering::Release);
     REMOVES.store(0, Ordering::Release);
-    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     let r = (|| {
         wakeup::device_init_wakeup(&cap, &a, true).map_err(|_| "enable a")?;
         wakeup::device_init_wakeup(&cap, &b, true).map_err(|_| "enable b")?;

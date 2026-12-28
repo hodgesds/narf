@@ -100,8 +100,9 @@ pub fn encode_blocks(blocks: &[SackBlock]) -> Vec<u8> {
 /// Decode SACK blocks from the option payload (i.e. the `value`
 /// slice after the 2-byte kind/length header has been stripped).
 pub fn decode_blocks(payload: &[u8]) -> Vec<SackBlock> {
-    let mut out = Vec::new();
     let n = payload.len() / 8;
+    // Pre-reserved to the wire cap: the pushes below never grow it.
+    let mut out = Vec::with_capacity(n.min(MAX_SACK_BLOCKS));
     for i in 0..n.min(MAX_SACK_BLOCKS) {
         let off = i * 8;
         let left = u32::from_be_bytes([
@@ -138,10 +139,39 @@ pub struct SackBook {
     dsack: Option<SackBlock>,
 }
 
+/// The blocks for one segment, in a fixed-capacity stack buffer:
+/// `take_blocks` runs under the TCB lock on tick and send paths,
+/// where collecting into a fresh `Vec` allocated under that lock
+/// every segment. Derefs to the block slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SackBlocks {
+    blocks: [SackBlock; MAX_SACK_BLOCKS],
+    len: usize,
+}
+
+impl core::ops::Deref for SackBlocks {
+    type Target = [SackBlock];
+
+    fn deref(&self) -> &[SackBlock] {
+        &self.blocks[..self.len]
+    }
+}
+
 impl SackBook {
     pub const fn new() -> Self {
         Self {
             blocks: Vec::new(),
+            dsack: None,
+        }
+    }
+
+    /// A book whose block ring is pre-reserved to the wire cap, so
+    /// `add_range` under the TCB lock never grows it. Made at TCB
+    /// creation, outside any lock; `new` remains for the TIME-WAIT
+    /// reset that deliberately sheds capacity.
+    pub fn with_capacity() -> Self {
+        Self {
+            blocks: Vec::with_capacity(MAX_SACK_BLOCKS),
             dsack: None,
         }
     }
@@ -166,14 +196,24 @@ impl SackBook {
     }
 
     /// The blocks for the next segment: the duplicate first, and this once
-    /// only (`tcp_options_write`).
-    pub fn take_blocks(&mut self) -> Vec<SackBlock> {
-        let dsack = self.dsack.take();
-        dsack
+    /// only (`tcp_options_write`). No allocation: the result is a
+    /// fixed-capacity stack buffer (see [`SackBlocks`]).
+    pub fn take_blocks(&mut self) -> SackBlocks {
+        let mut out = SackBlocks {
+            blocks: [SackBlock { left: 0, right: 0 }; MAX_SACK_BLOCKS],
+            len: 0,
+        };
+        for block in self
+            .dsack
+            .take()
             .into_iter()
             .chain(self.blocks.iter().copied())
             .take(MAX_SACK_BLOCKS)
-            .collect()
+        {
+            out.blocks[out.len] = block;
+            out.len += 1;
+        }
+        out
     }
 
     /// Add a range. Merges with any adjacent / overlapping
@@ -183,27 +223,23 @@ impl SackBook {
         if left == right {
             return;
         }
-        // Sweep to merge overlaps / adjacencies; collect the
-        // surviving ranges.
-        let mut survivors = Vec::with_capacity(self.blocks.len() + 1);
-        for b in self.blocks.drain(..) {
+        // Sweep to merge overlaps / adjacencies in place: this
+        // runs under the TCB lock, so it allocates nothing. The
+        // ring was pre-reserved to the wire cap at TCB creation
+        // (`with_capacity`); truncating before the head insert
+        // keeps the insert inside that reservation even for a
+        // book made by `new`.
+        self.blocks.retain(|b| {
             if seq_overlaps_or_adjacent(b.left, b.right, left, right) {
-                // Merge in place.
                 left = seq_min(b.left, left);
                 right = seq_max(b.right, right);
+                false
             } else {
-                survivors.push(b);
+                true
             }
-        }
-        // New / merged range at the head (MRU).
-        let mut next = Vec::with_capacity(MAX_SACK_BLOCKS);
-        next.push(SackBlock { left, right });
-        for b in survivors {
-            if next.len() < MAX_SACK_BLOCKS {
-                next.push(b);
-            }
-        }
-        self.blocks = next;
+        });
+        self.blocks.truncate(MAX_SACK_BLOCKS - 1);
+        self.blocks.insert(0, SackBlock { left, right });
     }
 
     /// Drop any block fully covered by `(0, snd_una)` — i.e. data
@@ -424,6 +460,35 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/sack", book_keeps_mru_order);
+
+    fn book_pre_reserved_and_take_blocks_alloc_free() -> narf_kernel_test::TestResult {
+        let mut b = SackBook::with_capacity();
+        let cap = b.blocks.capacity();
+        narf_kernel_test::kt_assert!(cap >= MAX_SACK_BLOCKS);
+        for i in 0..8u32 {
+            b.add_range(1000 + i * 2000, 2000 + i * 2000);
+        }
+        // add_range under the TCB lock must not grow the ring.
+        narf_kernel_test::kt_assert_eq!(b.blocks.capacity(), cap);
+        narf_kernel_test::kt_assert_eq!(b.blocks().len(), MAX_SACK_BLOCKS);
+        b.set_dsack(Some(SackBlock {
+            left: 10,
+            right: 20,
+        }));
+        let taken = b.take_blocks();
+        narf_kernel_test::kt_assert_eq!(taken.len(), MAX_SACK_BLOCKS);
+        narf_kernel_test::kt_assert_eq!(
+            taken[0],
+            SackBlock {
+                left: 10,
+                right: 20
+            }
+        );
+        // The duplicate is reported once only.
+        narf_kernel_test::kt_assert!(b.dsack().is_none());
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/sack", book_pre_reserved_and_take_blocks_alloc_free);
 
     /// An ACK names a few ranges; the ones before it stay known.
     fn scoreboard_remembers_and_merges() -> narf_kernel_test::TestResult {

@@ -28,7 +28,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_block::scsi_device::ScsiData;
-use narf_drivers_storage_core::ata_id::{self, AtaFeatures};
+use narf_drivers_storage_core::ata_id::{self, identify_sector_bytes as sector_bytes, AtaFeatures};
 use narf_drivers_storage_core::req_gate::{give_way, KeepCpu};
 use narf_drivers_storage_core::satl::{self, AtaEnd, AtaFailure};
 use narf_drivers_storage_core::scsi_cmd::{RawSense, SENSE_BYTES};
@@ -358,15 +358,6 @@ pub fn rw_taskfile(id: &Id, write: bool, dma: bool, lba: u64, count: u32) -> Opt
     })
 }
 
-/// Sector size in bytes (`ata_id_logical_sector_size`).
-fn sector_bytes(id: &Id) -> u32 {
-    if id::word(id, 106) & 0xD000 == 0x5000 {
-        (u32::from(id::word(id, 118)) << 16 | u32::from(id::word(id, 117))).saturating_mul(2)
-    } else {
-        512
-    }
-}
-
 /// Whether a packet command moves data the bus master may carry: whole
 /// medium blocks, as many as there is room for. Everything else goes by
 /// programmed I/O, which copes with any length.
@@ -470,7 +461,7 @@ impl Channel {
         dma_ok: bool,
         io: Box<dyn Io>,
     ) -> Result<Self, IoError> {
-        let alloc = |n| narf_io::dma_alloc_coherent(&host.dma, n, DomainId::DRIVER_0);
+        let alloc = |n| narf_io::dma_alloc_coherent(&host.dma, n, DomainId::DRIVER_1);
         // The allocator aligns to the size: the table stays within 64 KiB.
         let prd = alloc(4096)?;
         let bounce = alloc(XFER_BYTES)?;

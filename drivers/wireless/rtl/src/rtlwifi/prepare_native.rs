@@ -237,9 +237,9 @@ pub(super) async fn prepare_rtl8821ae(
         return Err(Error::State);
     }
     if firmware.status().stage == super::firmware_transport::Stage::Detected {
-        firmware.initialize_registered().await?;
+        crate::future_heap::build(|| firmware.initialize_registered()).await?;
         let prepared = allocate(firmware, 128)?;
-        prepare_retained(&retained, prepared).await?;
+        crate::future_heap::build(|| prepare_retained(&retained, prepared)).await?;
         let mut storage = retained.lock().await;
         storage
             .as_mut()
@@ -585,16 +585,14 @@ pub(super) async fn prepare_rtl8192de(
         return Err(Error::State);
     }
     if firmware.status().stage == super::firmware_transport::Stage::Detected {
-        let info = firmware.initialize_registered().await?;
+        let info = crate::future_heap::build(|| firmware.initialize_registered()).await?;
         let mut prepared = allocate(firmware, 128)?;
         prepared.bind_rtl8192de_mode(mode)?;
         prepared.bind_rtl8192de_firmware(info.version);
-        prepare_retained(&retained, prepared).await?;
+        crate::future_heap::build(|| prepare_retained(&retained, prepared)).await?;
         let mut storage = retained.lock().await;
-        storage
-            .as_mut()
-            .ok_or(Error::State)?
-            .configure_rtl8192de(&factory, interface_index)
+        let prepared = storage.as_mut().ok_or(Error::State)?;
+        crate::future_heap::build(|| prepared.configure_rtl8192de(&factory, interface_index))
             .await?;
     } else if firmware.status().stage != super::firmware_transport::Stage::Ready {
         return Err(Error::State);
@@ -607,7 +605,7 @@ pub(super) async fn prepare_rtl8192de(
     }
     let domain = crate::platform::regdb::ensure_domain()
         .map_err(|_| Error::Power(super::channel_power::Error::Policy))?;
-    admit_rtl8192de(prepared, &factory, &domain, channel).await
+    crate::future_heap::build(|| admit_rtl8192de(prepared, &factory, &domain, channel)).await
 }
 
 /// RadioConfigured/ChannelConfigured → MacConfigured with a staged `N92D`
@@ -708,22 +706,37 @@ pub(super) async fn initialize_registered_on_channel(
     // 5 GHz plan, 92DE per function bandset); every other profile stays on
     // 2.4 GHz channels 1-11.
     if firmware.device_id() == super::regs::RTL_DEV_8821AE {
-        return prepare_rtl8821ae(firmware, retained, factory, channel).await;
+        return crate::future_heap::build(move || {
+            prepare_rtl8821ae(firmware, retained, factory, channel)
+        })
+        .await;
     }
     if firmware.device_id() == super::regs::RTL_DEV_8192DE {
-        return prepare_rtl8192de(firmware, retained, factory, channel).await;
+        return crate::future_heap::build(move || {
+            prepare_rtl8192de(firmware, retained, factory, channel)
+        })
+        .await;
     }
     if !(1..=11).contains(&channel) {
         return Err(Error::State);
     }
     if firmware.device_id() == super::regs::RTL_DEV_8192EE {
-        return prepare_rtl8192ee(firmware, retained, factory, channel).await;
+        return crate::future_heap::build(move || {
+            prepare_rtl8192ee(firmware, retained, factory, channel)
+        })
+        .await;
     }
     if super::rtl8192ce::is_8192ce(firmware.device_id()) {
-        return prepare_rtl8192ce(firmware, retained, factory, channel).await;
+        return crate::future_heap::build(move || {
+            prepare_rtl8192ce(firmware, retained, factory, channel)
+        })
+        .await;
     }
     if firmware.device_id() == super::regs::RTL_DEV_8723BE {
-        return prepare_rtl8723be(firmware, retained, factory, channel).await;
+        return crate::future_heap::build(move || {
+            prepare_rtl8723be(firmware, retained, factory, channel)
+        })
+        .await;
     }
     if firmware.device_id() != super::regs::RTL_DEV_8188EE {
         return Err(Error::State);
@@ -734,11 +747,8 @@ pub(super) async fn initialize_registered_on_channel(
         let prepared = allocate(firmware, 128)?;
         prepare_retained(&retained, prepared).await?;
         let mut storage = retained.lock().await;
-        storage
-            .as_mut()
-            .ok_or(Error::State)?
-            .configure_radio(profile)
-            .await?;
+        let prepared = storage.as_mut().ok_or(Error::State)?;
+        crate::future_heap::build(|| prepared.configure_radio(profile)).await?;
     } else if firmware.status().stage != super::firmware_transport::Stage::Ready {
         return Err(Error::State);
     }
@@ -756,7 +766,7 @@ pub(super) async fn initialize_registered_on_channel(
         .permission(&domain, channel)
         .map_err(Error::Power)?;
     if prepared.phase() == super::prepare::Phase::RadioConfigured {
-        prepared.configure_channel(permission).await?;
+        crate::future_heap::build(|| prepared.configure_channel(permission)).await?;
     }
     if prepared.phase() == super::prepare::Phase::ChannelConfigured {
         prepared.configure_mac(&factory)?;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-3-Clause
 // SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 //! Exact Linux AX PCIe MAC-pre-init policy. No system-memory DMA publication.
@@ -13,6 +15,11 @@ use super::{
 /// Serialized config/PHY transactions. Native methods invoke current authority;
 /// a failed primary config access may use Linux's explicit AX DBI fallback.
 pub trait Interface: Io {
+    /// Models use identity memory; native adapters override with their PCI
+    /// requester. An identity context cannot allocate under PerDomain mode.
+    fn dma_device(&self) -> Result<narf_io::DmaDevice, Error> {
+        Ok(narf_io::DmaDevice::coherent())
+    }
     async fn config_read8(&mut self, address: u16) -> Result<u8, Error>;
     async fn config_write8(&mut self, address: u16, value: u8) -> Result<(), Error>;
     async fn config_read16(&mut self, address: u16) -> Result<u16, Error> {

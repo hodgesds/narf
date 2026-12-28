@@ -187,7 +187,7 @@ impl VirtioBalloonPci {
                 return Err(VirtioPciError::QueueTooSmall);
             }
             let qsize = 4u16.min(qmax);
-            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -225,9 +225,9 @@ impl VirtioBalloonPci {
         // Scratch DMA buffers for the per-call PFN arrays. One page
         // each → 1024 PFNs per submission. Allocated once at probe so
         // inflate / deflate don't allocate on the hot path.
-        let inflate_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let inflate_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let deflate_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let deflate_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         // DRIVER_OK.
@@ -264,7 +264,7 @@ impl VirtioBalloonPci {
         let (free_page_q, free_page_q_buf, free_page_notify_off) = mk_q(free_page);
         let (reporting_q, reporting_q_buf, reporting_notify_off) = mk_q(reporting);
         let stats_buf = if stats_q.is_some() {
-            let b = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            let b = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             // SAFETY: page-sized DMA.
             unsafe {

@@ -246,8 +246,12 @@ fn smoke_mldsa_cap_gated_keys() -> TestResult {
         kt_assert!(fips_allowed(alg));
     }
 
-    let sign_cap = Cap::<Key<MlDsaSign<MlDsa65>>, Invoke>::bootstrap();
-    let verify_cap = Cap::<Key<MlDsaVerify<MlDsa65>>, Read>::bootstrap();
+    let sign_cap =
+        Cap::<Key<MlDsaSign<MlDsa65>>, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+    let verify_cap =
+        Cap::<Key<MlDsaVerify<MlDsa65>>, Read>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let seed = [0x21u8; 32];
     let Ok(pk) = mldsa_public_key(&sign_cap, &seed) else {
         return TestResult::Fail("cap-gated ML-DSA public key failed");
@@ -291,7 +295,8 @@ fn smoke_mldsa_cap_gated_keys() -> TestResult {
         Err(e) => kt_assert_eq!(e, KeyError::EntropyUnavailable),
     }
     // A key of another set does not verify through this set's handle.
-    let cap44 = Cap::<Key<MlDsaSign<MlDsa44>>, Invoke>::bootstrap();
+    let cap44 = Cap::<Key<MlDsaSign<MlDsa44>>, Invoke>::bootstrap_with(&crate::creator::creator())
+        .expect("creator-gated mint (#1538)");
     kt_assert_eq!(
         mldsa_public_key(&cap44, &seed).map(|p| p.len()),
         Ok(ParamSet::MlDsa44.public_key_len())

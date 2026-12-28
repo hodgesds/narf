@@ -661,11 +661,12 @@ pub fn install_dp_irq_handlers(
     }
     for i in 0..n_vectors {
         if let Some(cookie) = dp_vector_cookie(mask, config, i as u32) {
-            crate::ath11k::platform::irq::install_handler_named(
+            crate::ath11k::platform::irq::install_handler_named_domain(
                 base_irq + i,
                 "ath11k-dp",
                 cookie,
                 dp_msi_irq,
+                9,
             );
         }
     }
@@ -678,8 +679,8 @@ pub fn set_dp_irqs_enabled(on: bool) {
 }
 
 /// Register access the runtime can move between tasks.
-pub trait RtIo: ChipIo + Send + 'static {}
-impl<T: ChipIo + Send + 'static> RtIo for T {}
+pub trait RtIo: ChipIo + Send + Sync + 'static {}
+impl<T: ChipIo + Send + Sync + 'static> RtIo for T {}
 
 /// A QMI session the runtime can move between tasks.
 pub trait RtQmi: QmiFw + Send + 'static {}
@@ -1344,6 +1345,9 @@ fn is_multicast(a: &[u8]) -> bool {
 /// address 01-80-C2-00-00-03).
 pub const PAE_GROUP_ADDR: [u8; 6] = [0x01, 0x80, 0xC2, 0x00, 0x00, 0x03];
 
+type RetainedCore<Io, Irq, Q> = alloc::boxed::Box<Ath11kCore<CeHif<Io, Irq>, Q>>;
+type RecoverySetup<Io, Irq, Q> = (RetainedCore<Io, Irq, Q>, alloc::boxed::Box<DpHooks>);
+
 impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     /// A runtime over a ready core and its DP.
     #[inline(never)]
@@ -1354,7 +1358,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     // Recovery already owns this same core allocation. Retain it while
     // rebuilding the smaller runtime rather than copying the core twice.
     #[inline(never)]
-    fn from_retained_core(core: alloc::boxed::Box<Ath11kCore<CeHif<Io, Irq>, Q>>, dp: Dp) -> Self {
+    fn from_retained_core(core: RetainedCore<Io, Irq, Q>, dp: Dp) -> Self {
         let own = core.mac_addr.unwrap_or_default();
         let mut vdevs = Vec::with_capacity(WCN6855_MAX_VDEVS);
         for _ in 0..WCN6855_MAX_VDEVS {
@@ -4123,6 +4127,79 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         current.take().map(alloc::boxed::Box::new)
     }
 
+    // Release the transport teardown temporaries before polling firmware
+    // and assembling the replacement runtime.
+    #[inline(never)]
+    fn rebuild_core(
+        &self,
+        core: RetainedCore<Io, Irq, Q>,
+        mut dp: Dp,
+    ) -> Result<RecoverySetup<Io, Irq, Q>, TransportError> {
+        let (dp_cfg, sizes, msi) = (dp.cfg, dp.sizes, dp.msi());
+        let (mut hif, qmi, cfg) = core.into_retained_parts();
+        dp.pdev_free(&mut hif.ce.hal);
+        hif.ce.cleanup_pipes();
+        dp.pdev_reo_cleanup(&mut hif.ce.hal);
+        dp.free(&mut hif.ce.hal);
+        hif.ce.hal.srng_clear();
+        hif.ce.crash_flush = false;
+        let core = self.replace_core(hif, qmi, cfg)?;
+        let hooks = alloc::boxed::Box::new(DpHooks::new(Some(dp_cfg), 0, sizes, msi));
+        Ok((core, hooks))
+    }
+
+    // On failure the HIF and QMI session must be parked together.
+    // Keep that transfer out of the old core's teardown frame.
+    #[inline(never)]
+    fn replace_core(
+        &self,
+        hif: CeHif<Io, Irq>,
+        qmi: Q,
+        cfg: super::core::CoreConfig,
+    ) -> Result<RetainedCore<Io, Irq, Q>, TransportError> {
+        match Ath11kCore::new_boxed(hif, qmi, cfg) {
+            Ok(c) => Ok(c),
+            Err((e, hif, qmi)) => {
+                let te = TransportError::new(
+                    step::RECOVERY_CORE,
+                    (e.step & 0xffff) << 16 | (e.detail & 0xffff),
+                    e.errno,
+                );
+                te.report("ath11k recovery: core");
+                self.park(alloc::boxed::Box::new((hif, qmi)));
+                Err(te)
+            }
+        }
+    }
+
+    // The by-value DP and runtime are needed only once firmware is ready.
+    #[inline(never)]
+    fn recovered_runtime(
+        &self,
+        core: RetainedCore<Io, Irq, Q>,
+        hooks: &mut DpHooks,
+        r: Result<(), TransportError>,
+    ) -> Result<alloc::boxed::Box<Rt<Io, Irq, Q>>, TransportError> {
+        let dp = hooks.dp.take();
+        let (core, dp) = match (r, dp) {
+            (Ok(()), Some(dp)) => (core, dp),
+            (r, dp) => {
+                let e = r
+                    .err()
+                    .unwrap_or(TransportError::new(step::DP_MISSING, 0, ENODEV));
+                let te = TransportError::new(
+                    step::RECOVERY_CORE,
+                    (e.step & 0xffff) << 16 | (e.detail & 0xffff),
+                    e.errno,
+                );
+                te.report("ath11k recovery: core");
+                self.park(alloc::boxed::Box::new((core, dp)));
+                return Err(te);
+            }
+        };
+        Ok(alloc::boxed::Box::new(Rt::from_retained_core(core, dp)))
+    }
+
     /// The common reconstruction tail for a firmware-reset recovery and an
     /// expected system-suspend cold cycle. `record_recovery_failure` is true
     /// only for a transport-reported crash: system resume failures still park
@@ -4198,62 +4275,18 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         // restart_work → ath11k_core_reconfigure_on_crash.
         let Rt {
             core,
-            mut dp,
+            dp,
             vdevs,
             stats,
             reset,
             thermal,
             ..
         } = *rt;
-        let (dp_cfg, sizes, msi) = (dp.cfg, dp.sizes, dp.msi());
-        let (mut hif, qmi, cfg) = (*core).into_parts();
-        dp.pdev_free(&mut hif.ce.hal);
-        hif.ce.cleanup_pipes();
-        dp.pdev_reo_cleanup(&mut hif.ce.hal);
-        dp.free(&mut hif.ce.hal);
-        hif.ce.hal.srng_clear();
-        hif.ce.crash_flush = false;
-        // Box the rebuilt core and the DP hooks: both are large by-value
-        // structs, and holding them by value across `qmi_firmware_ready`
-        // blew the 8 KiB kernel stack-frame budget (this closure measured
-        // 17_896 bytes on main at 4a67c1cc). Holding `Box`es keeps the
-        // future's state and the poll's by-value moves pointer-sized. The
-        // original core allocation is retained in the rebuilt runtime.
-        let mut core = match Ath11kCore::new(hif, qmi, cfg) {
-            Ok(c) => alloc::boxed::Box::new(c),
-            Err((e, hif, qmi)) => {
-                let te = TransportError::new(
-                    step::RECOVERY_CORE,
-                    (e.step & 0xffff) << 16 | (e.detail & 0xffff),
-                    e.errno,
-                );
-                te.report("ath11k recovery: core");
-                self.park(alloc::boxed::Box::new((hif, qmi)));
-                return Err(te);
-            }
-        };
-        let mut hooks = alloc::boxed::Box::new(DpHooks::new(Some(dp_cfg), 0, sizes, msi));
+        let (mut core, mut hooks) = self.rebuild_core(core, dp)?;
         // Heap-own the nested firmware/DP setup future too: boxed core and
         // hooks alone do not bound an inlined child poll's temporary frame.
         let r = super::future_heap::build(|| core.qmi_firmware_ready(&mut *hooks)).await;
-        let dp = hooks.dp.take();
-        let (core, dp) = match (r, dp) {
-            (Ok(()), Some(dp)) => (core, dp),
-            (r, dp) => {
-                let e = r
-                    .err()
-                    .unwrap_or(TransportError::new(step::DP_MISSING, 0, ENODEV));
-                let te = TransportError::new(
-                    step::RECOVERY_CORE,
-                    (e.step & 0xffff) << 16 | (e.detail & 0xffff),
-                    e.errno,
-                );
-                te.report("ath11k recovery: core");
-                self.park(alloc::boxed::Box::new((core, dp)));
-                return Err(te);
-            }
-        };
-        let mut rt = alloc::boxed::Box::new(Rt::from_retained_core(core, dp));
+        let mut rt = self.recovered_runtime(core, &mut hooks, r)?;
         // A completed physical transport reset terminates old untagged
         // statistics transactions; reuse the physical cache identity.
         self.tx_power_stats.lock().reset();
@@ -5483,7 +5516,12 @@ static STRANDED_RT: IrqSafeSpinLock<Option<Arc<PciShared>>> = IrqSafeSpinLock::n
 /// latched by the layer that failed; nothing here panics or blocks the
 /// caller (it runs in the probe-spawned MHI task).
 pub async fn start_pci(core: super::core::PciCore, dp: Dp) {
-    let rt = Rt::new(core, dp);
+    attach_pci(Rt::new(core, dp));
+}
+
+// Drop the core/DP construction temporaries before publishing the runtime.
+#[inline(never)]
+fn attach_pci(rt: Rt<super::core::Bar0, MsiCeIrq, super::pci::Wlfw>) {
     // One MAC + netdev per allocated pdev (`ath11k_mac_register` per
     // `ar`), in allocation order, each on its own global vdev slot.
     // The single-pdev path is exactly the old one: pdev 0, vdev slot 0,
@@ -5513,6 +5551,18 @@ pub async fn start_pci(core: super::core::PciCore, dp: Dp) {
     }
     let initial_reg = rt.core.reg_info.clone();
     let shared = Shared::new(rt, secure_random);
+    register_pci_radios(shared, hw_cfg, single, radios, initial_reg);
+}
+
+// As for AHB, keep the MAC construction frame separate from PCI startup.
+#[inline(never)]
+fn register_pci_radios(
+    shared: Arc<PciShared>,
+    hw_cfg: super::mac::MacConfig,
+    single: bool,
+    radios: Vec<(u32, DeviceCaps)>,
+    initial_reg: Option<alloc::boxed::Box<wmi::RegInfo>>,
+) {
     for (slot, (mac_id, caps)) in radios.iter().enumerate() {
         let slot = slot as u32;
         let cfg = hw_cfg.with_vdev(if single { 0 } else { slot });

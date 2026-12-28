@@ -403,8 +403,19 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// `fat_alloc_clusters` for one cluster: scan from `prev_free + 1`,
     /// wrapping at `max_cluster`, for a free entry; mark it end-of-chain
     /// and make it `prev_free`. A known zero free count, or a full scan
-    /// that finds nothing, is `NoSpace` (ENOSPC).
+    /// that finds nothing, is `NoSpace` (ENOSPC), unless a file that was
+    /// removed gives some back.
     pub async fn allocate_cluster(&self) -> Result<u32, FsError> {
+        self.free_removed().await;
+        match self.allocate_free_cluster().await {
+            Err(FsError::NoSpace) if self.free_all_removed().await => {
+                self.allocate_free_cluster().await
+            }
+            result => result,
+        }
+    }
+
+    async fn allocate_free_cluster(&self) -> Result<u32, FsError> {
         let mut st = self.fat.lock().await;
         if st.free_valid && st.free_clusters == Some(0) {
             return Err(FsError::NoSpace);

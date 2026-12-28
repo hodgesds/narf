@@ -215,7 +215,8 @@ mod tests {
                 Ok(())
             );
             let (ordinary, _) = crate::rtw89::be_packet_qualification::tests::revocable();
-            let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+            let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+                .expect("creator-gated mint (#1538)");
             let cancel = AtomicBool::new(false);
             let mut words = vec![0u32; 0x40000 / 4];
             for (a, v) in [

@@ -12,7 +12,7 @@ use super::{interval, Io, INTERVAL_NS, MAX_AGE_NS};
 use alloc::{format, string::String};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 const UNIT: u64 = 0x145938;
 const SKU: u64 = 0x145930;
@@ -118,13 +118,13 @@ struct State {
 #[derive(Debug)]
 pub(super) struct Power {
     admission: AtomicU64,
-    state: IrqSafeSpinLock<State>,
+    state: SharedRegistryLock<State>,
 }
 impl Power {
     pub(super) fn new() -> Self {
         Self {
             admission: AtomicU64::new(0),
-            state: IrqSafeSpinLock::new(State {
+            state: SharedRegistryLock::new(State {
                 epoch: 0,
                 next: 1,
                 sampled: None,

@@ -16,10 +16,11 @@
 //!   and [`HidDevice::subscribe`];
 //! - in-kernel raw clients through [`HidDevice::subscribe`].
 //!
-//! USB HID and I2C-HID turn their devices' reports into input events
-//! themselves. A transport that does not, `/dev/uhid`, calls
-//! [`HidDevice::bind`], and the driver installed with [`set_probe`]
-//! (hid-generic, in the input driver crate) takes the device.
+//! I2C-HID and the USB touch pads and tablets turn their devices' reports
+//! into input events themselves. The transports that do not, usbhid and
+//! `/dev/uhid`, call [`HidDevice::bind`], and the probe installed with
+//! [`set_probe`] (in the input driver crate) gives the device its driver,
+//! hid-generic or that of a PlayStation controller.
 //!
 //! Identity follows `struct hid_device`. Vendor, product and version are
 //! 32-bit, as sysfs prints them in `HID_ID=%04X:%08X:%08X`, and devices
@@ -98,6 +99,26 @@ pub trait HidTransport: Send + Sync + core::fmt::Debug {
         kind: ReportType,
         set: bool,
     ) -> Result<usize, HidIoError>;
+
+    /// `hid_ll_driver::request` of an output report that an input driver made:
+    /// `data` starts with the id only if the report has one
+    /// (`hid_output_report`). A transport without a request of its own has
+    /// [`Self::output_report`] and then [`Self::raw_request`] asked, as
+    /// `hidinput_led_worker` does.
+    async fn request_output(&self, id: u8, data: &mut [u8]) -> Result<usize, HidIoError> {
+        match self.output_report(data).await {
+            Err(HidIoError::Unsupported) => {
+                self.raw_request(id, data, ReportType::Output, true).await
+            }
+            sent => sent,
+        }
+    }
+
+    /// The quirks of the device as the transport knows them, in
+    /// `HID_QUIRK_*` bits (`hdev->quirks`).
+    fn quirks(&self) -> u32 {
+        0
+    }
 
     /// `hid_ll_driver::open`: someone wants the device's reports now. Called
     /// with a lock held, so it must return at once.
@@ -222,8 +243,18 @@ impl HidDevice {
         let Some(driver) = probe.and_then(|probe| probe(self)) else {
             return false;
         };
-        *self.driver.lock() = Some(driver);
-        true
+        // `unregister` says that the device is gone before it takes the
+        // driver, so one that comes later is dropped here.
+        let late = {
+            let mut slot = self.driver.lock();
+            if self.is_alive() {
+                *slot = Some(driver);
+                None
+            } else {
+                Some(driver)
+            }
+        };
+        late.is_none()
     }
 
     /// `hid_hw_open`: someone reads the device; the first one opens it.

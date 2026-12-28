@@ -68,6 +68,11 @@ entry stub's 32-bit delta arithmetic cannot run an image placed
 above 4 GiB, so claiming it would crash on big-RAM hosts instead
 of failing at load time.
 
+NARF's own `kexec_file_load` has no such probe and takes this
+image; only the kexec-tools front end refuses it, also with NARF as
+the source kernel. `packaging/test-kexec-narf-narf.sh` therefore
+makes the system call itself (`packaging/kexec-file-load.c`).
+
 ## Initrd and cmdline handling
 
 Neither is embedded in the bzImage file. The protocol carries both
@@ -149,7 +154,10 @@ included — at dense logical ids in ascending APIC-ID order, so
 `start_aps` brings the firmware boot CPU up as an ordinary AP
 instead of leaving it offline (#4158 slice 1, pinned by the
 `acpi/madt` smoke). Duplicate APIC IDs in the MADT collapse to
-one logical CPU. What is *not* yet verified is the end-to-end
+one logical CPU. When NARF is the source kernel, `kexec -e` moves
+to its boot CPU before it parks the others, as Linux does: INIT
+restarts the firmware boot CPU at the reset vector instead of
+making it wait for a SIPI. What is *not* yet verified is the end-to-end
 result: that is the guest-kexec harness run (slice 6) at
 `--cpus 4`, then real hardware.
 

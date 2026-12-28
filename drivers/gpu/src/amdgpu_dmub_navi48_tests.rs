@@ -292,7 +292,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
             cea: false,
             cea_seen: Vec::new(),
         },
-        authority: Cap::bootstrap(),
+        authority: Cap::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)"),
         layout: Layout {
             dcn: DCN,
             nbio: NBIO,

@@ -228,7 +228,7 @@ pub(super) fn peek(tid: u64, n: u64, dr6: u64) -> u64 {
 /// `ptrace_set_debugreg` of DR0..DR3 or DR7 of thread `tid`: EIO for the
 /// others (DR6 is the stop's).
 pub(super) fn poke(tid: u64, n: u64, val: u64) -> Result<(), i64> {
-    crate::perf_event::with_room_for_ptrace_breakpoints(tid, |room| {
+    crate::perf_event::with_room_for_ptrace_breakpoints(tid, 0, |room| {
         let mut threads = THREADS.lock();
         let mut thread = threads.get(&tid).copied().unwrap_or_default();
         // A DR7 write that fails keeps what its undo leaves, as Linux's does.

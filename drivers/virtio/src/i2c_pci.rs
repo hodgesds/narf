@@ -171,7 +171,7 @@ impl VirtioI2cPci {
         if !qsize.is_power_of_two() {
             qsize = 1 << (15 - qsize.leading_zeros() as u16);
         }
-        let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+        let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout = VirtqueueLayout::new(qsize, q_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -268,7 +268,7 @@ impl I2cBus for VirtioI2cPci {
         let scratch = narf_io::dma_alloc_coherent(
             &self.dma,
             (hdr_bytes + data_bytes).max(4096),
-            DomainId::DRIVER_0,
+            DomainId::DRIVER_3,
         )
         .map_err(|_| I2cError::BadHardware)?;
         let base = scratch.dma_addr().raw();

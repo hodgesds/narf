@@ -76,7 +76,7 @@ fn actual_field_value_and_method_preserve_type() -> TestResult {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), address.kernel_mut_ptr::<u8>(), bytes.len());
     }
     register_region(OpRegionInfo {
-        path: "\\STRR".into(),
+        path: narf_lib::tcb_arena::TcbString::copy_from_str("\\STRR"),
         space: RegionSpace::SystemMemory,
         offset: address.raw(),
         length: bytes.len() as u64,
@@ -89,7 +89,7 @@ fn actual_field_value_and_method_preserve_type() -> TestResult {
     ] {
         register_field(FieldInfo {
             path: path.into(),
-            region_path: "\\STRR".into(),
+            region_path: narf_lib::tcb_arena::TcbString::copy_from_str("\\STRR"),
             bit_offset: offset,
             bit_length: length,
             access_kind: kind,
@@ -117,8 +117,8 @@ fn actual_field_value_and_method_preserve_type() -> TestResult {
     let unaligned = read_field_value("\\UNAL");
     narf_memory::frame::free_frame(frame);
     if parsed.is_err()
-        || wide != Ok(Value::Buffer(bytes[..16].to_vec()))
-        || method != Ok(Value::Buffer(bytes[..16].to_vec()))
+        || wide != Ok(Value::Buffer(crate::shared::shared_bytes(&bytes[..16])))
+        || method != Ok(Value::Buffer(crate::shared::shared_bytes(&bytes[..16])))
     {
         return TestResult::Fail("typed wide Field or method return");
     }

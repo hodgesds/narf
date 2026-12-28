@@ -30,9 +30,6 @@
 //!   owned-frame path ([`crate::kabi_data::XMIT_OWNED`]), as built-in
 //!   Atlantic's TX pump hands its frames to `aq_ndev_start_xmit`.
 
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_ipc::{channel, Consumer, Producer};
@@ -63,12 +60,12 @@ struct QueueRing {
 /// What the adapter and the module's exports share.
 pub(crate) struct RingState {
     ifindex: u32,
-    name: String,
+    name: narf_lib::tcb_arena::TcbString,
     domain: DomainId,
     nrx: AtomicU32,
     ntx: AtomicU32,
     rss: IrqSafeSpinLock<Option<narf_net::rss::RssConfig>>,
-    affinity: IrqSafeSpinLock<Vec<narf_net::rss::QueueAffinity>>,
+    affinity: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<narf_net::rss::QueueAffinity>>,
     rx_prod: IrqSafeSpinLock<Option<Producer<Frame, RX_RING_N>>>,
     queues: [OnceLock<QueueRing>; RING_QUEUES_MAX],
     /// A consumer asked for the aggregate ring (built in:
@@ -97,7 +94,7 @@ impl RingState {
 
 /// The registered `Interface`.
 struct ModuleNetIf {
-    state: Arc<RingState>,
+    state: narf_lib::tcb_arena::TcbArc<RingState>,
     rx_cons: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx_prod: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
 }
@@ -166,7 +163,11 @@ impl narf_net::Interface for ModuleNetIf {
 }
 
 /// The ring state of `(owner, dev, ifindex)`.
-fn state(owner: u64, dev: u64, ifindex: u32) -> Result<Arc<RingState>, i32> {
+fn state(
+    owner: u64,
+    dev: u64,
+    ifindex: u32,
+) -> Result<narf_lib::tcb_arena::TcbArc<RingState>, i32> {
     if !narf_bus::driver_match::module_device_live(owner, dev) {
         return Err(ENODEV);
     }
@@ -194,14 +195,14 @@ pub fn publish_rings(owner: u64, dev: u64, ifindex: u32, domain: DomainId) -> i3
     };
     let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
     let (tx_prod, mut tx_cons) = channel::<Frame, TX_RING_N>();
-    let state = Arc::new(RingState {
+    let state = narf_lib::tcb_arena::TcbArc::new(RingState {
         ifindex,
         name: tx.name.clone(),
         domain,
         nrx: AtomicU32::new(1),
         ntx: AtomicU32::new(1),
         rss: IrqSafeSpinLock::new(None),
-        affinity: IrqSafeSpinLock::new(Vec::new()),
+        affinity: IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new()),
         rx_prod: IrqSafeSpinLock::new(Some(rx_prod)),
         queues: [const { OnceLock::new() }; RING_QUEUES_MAX],
         all_attached: AtomicBool::new(false),
@@ -246,7 +247,7 @@ pub fn publish_rings(owner: u64, dev: u64, ifindex: u32, domain: DomainId) -> i3
 
 /// The device went away: the adapter leaves the registry and its producers
 /// close, so ring consumers see the end.
-pub(crate) fn retire(state: &Arc<RingState>) {
+pub(crate) fn retire(state: &narf_lib::tcb_arena::TcbArc<RingState>) {
     state.retired.store(true, Ordering::Release);
     let _ = narf_net::registry().unregister(&state.name);
     drop(state.rx_prod.lock().take());
@@ -344,7 +345,7 @@ pub fn ring_rx(
             None => return ENOENT,
         }
     };
-    let Ok(buf) = narf_io::alloc_coherent(bytes.len().max(1), s.domain) else {
+    let Ok(buf) = narf_io::alloc_staging(bytes.len().max(1), s.domain) else {
         return -12;
     };
     let mut frame = Frame::with_offset_on_queue(buf, 0, bytes.len() as u32, queue);

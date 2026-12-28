@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/wireless/ath/ath10k/. See LICENSES.md.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! Original-source AP frontend. Dynamic socket/interface work stays outside
 //! Radio; the native transition sees only fixed guards and original policy.
@@ -325,81 +326,103 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
         current().map_err(error)?;
         let mut terminal = None;
         let result = match operation {
-            Operation::Start(config, settings) if self.go => radio
-                .go_start(
-                    self.mac,
-                    *config,
-                    *settings,
-                    emission.clone(),
-                    policy.clone(),
-                    &current,
-                )
+            Operation::Start(config, settings) if self.go => {
+                crate::ath10k::platform::future_heap::build(|| {
+                    radio.go_start(
+                        self.mac,
+                        *config,
+                        *settings,
+                        emission.clone(),
+                        policy.clone(),
+                        &current,
+                    )
+                })
                 .await
-                .map(|()| true),
-            Operation::Start(config, settings) => radio
-                .ap_start(
-                    *config,
-                    *settings,
-                    emission.clone(),
-                    policy.clone(),
-                    &current,
-                )
+                .map(|()| true)
+            }
+            Operation::Start(config, settings) => {
+                crate::ath10k::platform::future_heap::build(|| {
+                    radio.ap_start(
+                        *config,
+                        *settings,
+                        emission.clone(),
+                        policy.clone(),
+                        &current,
+                    )
+                })
                 .await
-                .map(|()| true),
-            Operation::Stop => radio.ap_cleanup(&current).await.map(|()| true),
-            Operation::Beacon(head, tail, probe) => radio
-                .ap_set_beacon(
-                    (head, tail, probe),
-                    emission.clone(),
-                    policy.domain(),
-                    &current,
-                )
+                .map(|()| true)
+            }
+            Operation::Stop => {
+                crate::ath10k::platform::future_heap::build(|| radio.ap_cleanup(&current))
+                    .await
+                    .map(|()| true)
+            }
+            Operation::Beacon(head, tail, probe) => {
+                crate::ath10k::platform::future_heap::build(|| {
+                    radio.ap_set_beacon(
+                        (head, tail, probe),
+                        emission.clone(),
+                        policy.domain(),
+                        &current,
+                    )
+                })
                 .await
-                .map(|()| true),
-            Operation::Add(station) => radio
-                .ap_add_station(station, emission.clone(), policy.domain(), &current)
+                .map(|()| true)
+            }
+            Operation::Add(station) => crate::ath10k::platform::future_heap::build(|| {
+                radio.ap_add_station(station, emission.clone(), policy.domain(), &current)
+            })
+            .await
+            .map(|()| true),
+            Operation::Set(station) => crate::ath10k::platform::future_heap::build(|| {
+                radio.ap_set_station(station, emission.clone(), policy.domain(), &current)
+            })
+            .await
+            .map(|()| true),
+            Operation::Delete(peer) => crate::ath10k::platform::future_heap::build(|| {
+                radio.ap_del_station(peer, emission.clone(), policy.domain(), &current)
+            })
+            .await
+            .map(|()| true),
+            Operation::Key(key) => crate::ath10k::platform::future_heap::build(|| {
+                radio.ap_add_key(key, emission.clone(), policy.domain(), &current)
+            })
+            .await
+            .map(|()| true),
+            Operation::DeleteKey(index, pairwise, peer) => {
+                crate::ath10k::platform::future_heap::build(|| {
+                    radio.ap_del_key(
+                        index,
+                        pairwise,
+                        peer,
+                        emission.clone(),
+                        policy.domain(),
+                        &current,
+                    )
+                })
                 .await
-                .map(|()| true),
-            Operation::Set(station) => radio
-                .ap_set_station(station, emission.clone(), policy.domain(), &current)
-                .await
-                .map(|()| true),
-            Operation::Delete(peer) => radio
-                .ap_del_station(peer, emission.clone(), policy.domain(), &current)
-                .await
-                .map(|()| true),
-            Operation::Key(key) => radio
-                .ap_add_key(key, emission.clone(), policy.domain(), &current)
-                .await
-                .map(|()| true),
-            Operation::DeleteKey(index, pairwise, peer) => radio
-                .ap_del_key(
-                    index,
-                    pairwise,
-                    peer,
-                    emission.clone(),
-                    policy.domain(),
-                    &current,
-                )
-                .await
-                .map(|()| true),
+                .map(|()| true)
+            }
             Operation::DefaultKey(index, flags) => radio
                 .ap_default_key(index, flags, emission.clone(), policy.domain())
                 .map(|()| true),
-            Operation::Control(request) => radio
-                .ap_tx_control(request, emission.clone(), policy.domain(), &current)
-                .await
-                .map(|(ack, capture)| {
-                    terminal = Some(capture);
-                    ack
-                }),
-            Operation::Management(request) => radio
-                .ap_tx_management(request, emission.clone(), policy.domain(), &current)
-                .await
-                .map(|(ack, capture)| {
-                    terminal = Some(capture);
-                    ack
-                }),
+            Operation::Control(request) => crate::ath10k::platform::future_heap::build(|| {
+                radio.ap_tx_control(request, emission.clone(), policy.domain(), &current)
+            })
+            .await
+            .map(|(ack, capture)| {
+                terminal = Some(capture);
+                ack
+            }),
+            Operation::Management(request) => crate::ath10k::platform::future_heap::build(|| {
+                radio.ap_tx_management(request, emission.clone(), policy.domain(), &current)
+            })
+            .await
+            .map(|(ack, capture)| {
+                terminal = Some(capture);
+                ack
+            }),
         };
         if result.is_ok() && !stopping && terminal.is_none() {
             terminal = Some(radio.ap_capture().map_err(error)?);
@@ -646,7 +669,7 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
             match received.event {
                 Event::Data(mut bytes) => {
                     if let Ok(memory) =
-                        narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                        narf_io::alloc_staging(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
                     {
                         let mut frame = Frame::new(memory, bytes.len() as u32);
                         frame.payload_mut().copy_from_slice(&bytes);

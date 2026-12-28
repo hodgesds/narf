@@ -786,7 +786,7 @@ mod tests {
             let mut mmio = alloc::vec![0u32;4*1024*1024];
             let (_, mut bar) = identity();
             bar.virt = mmio.as_mut_ptr() as u64;
-            let cap=narf_capabilities::Cap::<narf_bus::BusDeviceCap,narf_capabilities::Write>::bootstrap();
+            let cap=narf_capabilities::Cap::<narf_bus::BusDeviceCap,narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
             let platform = crate::intel_gpu_gt::GtPlatform::Integrated(
                 crate::intel_gpu::Generation::LunarLake,
             );
@@ -1032,7 +1032,7 @@ mod tests {
             let mut mmio = alloc::vec![0u32;4*1024*1024];
             let (_, mut bar) = identity();
             bar.virt = mmio.as_mut_ptr() as u64;
-            let cap=narf_capabilities::Cap::<narf_bus::BusDeviceCap,narf_capabilities::Write>::bootstrap();
+            let cap=narf_capabilities::Cap::<narf_bus::BusDeviceCap,narf_capabilities::Write>::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
             let platform = crate::intel_gpu_gt::GtPlatform::Integrated(
                 crate::intel_gpu::Generation::PantherLake,
             );

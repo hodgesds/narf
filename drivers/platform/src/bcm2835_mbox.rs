@@ -28,6 +28,7 @@
 //   bcm283x.dtsi / bcm2711.dtsi (GPL-2.0): node shapes and values
 //   mirrored in the fixture tests.
 // Modified for NARF. Attribution updated 2026-12-13.
+// Modified 2026-12-26: requester-scoped DMA and CPU/device address separation.
 
 //! VideoCore mailbox + firmware property interface
 //! (`brcm,bcm2835-mbox` / `raspberrypi,bcm2835-firmware`, Pi 4, #3571).
@@ -1932,7 +1933,7 @@ impl LiveFirmwareTransport {
             .map(|range| range.cpu + range.size - 1)
             .min()
             .ok_or(Error::NoDmaRange)?;
-        let buffer = narf_io::alloc_coherent_masked(
+        let buffer = narf_io::alloc_staging_masked(
             PROPERTY_BUFFER_BYTES,
             narf_lib::id::DomainId::DRIVER_0,
             mask,

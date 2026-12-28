@@ -71,7 +71,9 @@ fn fixture() -> Result<Fixture, &'static str> {
     let parent = narf_net::registry()
         .register(&grant, device(name.clone(), None))
         .map_err(|_| "actual socket parent registration")?;
-    let daemon = Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap();
+    let daemon =
+        Cap::<narf_net::stack::StackDaemon, Invoke>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
     let parent_admin = narf_net::stack::control_registered(&narf_net::stack::StackAttach {
         iface: parent,
         daemon,

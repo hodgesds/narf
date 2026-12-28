@@ -34,11 +34,11 @@
 //!   written, when a command had both.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::scsi_device::{self, host_status, Change, ScsiData, ScsiDevice, ScsiResult};
 use narf_lib::errno::{
@@ -841,7 +841,7 @@ struct Job {
 
 /// The jobs of a device, and whether a task is at them ([`run_jobs`]).
 struct Jobs {
-    queue: VecDeque<Job>,
+    queue: narf_lib::tcb_arena::TcbDeque<Job>,
     running: bool,
 }
 
@@ -851,14 +851,14 @@ struct NodeMeta {
     uid: u32,
     gid: u32,
     perms: u16,
-    access_acl: Option<Vec<u8>>,
+    access_acl: Option<narf_lib::tcb_arena::TcbVec<u8>>,
 }
 
 const ACL_XATTR: &str = "system.posix_acl_access";
 
 /// Who has the device open.
 struct OpenState {
-    files: Vec<Arc<SgFile>>,
+    files: narf_lib::tcb_arena::TcbVec<Arc<SgFile>>,
     exclusive: bool,
     /// The device is gone (`detaching`), and sysfs knows.
     detached: bool,
@@ -877,7 +877,7 @@ struct SgNode {
 
 /// `sg_index_idr`. A minor is free again once its device is gone and nobody
 /// has it open any more.
-static NODES: IrqSafeSpinLock<Vec<Arc<SgNode>>> = IrqSafeSpinLock::new(Vec::new());
+static NODES: IrqSafeSpinLock<TcbVec<Arc<SgNode>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Carry out what is queued for a device, in a task of its own: a command may
 /// take minutes, and the drivers let other tasks run while they wait only
@@ -1042,6 +1042,7 @@ impl core::fmt::Debug for OpenSg {
 
 impl Drop for OpenSg {
     fn drop(&mut self) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         if let Some(file) = self.file.take() {
             self.node.release(&file);
         }
@@ -1051,19 +1052,28 @@ impl Drop for OpenSg {
 impl FileOps for OpenSg {
     /// Only [`UserIo`] can do it: a request holds pointers.
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async { Err(FsError::InvalidData) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::InvalidData) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = { Box::pin(async { Err(FsError::InvalidData) }) };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn sync_io(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         true
     }
 
     fn user_io(&self) -> Option<&dyn UserIo> {
         self.file.as_ref().map(|f| f as &dyn UserIo)
+    }
+
+    fn ioctl_domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_1
     }
 
     fn ioctl_user<'a>(
@@ -1088,6 +1098,7 @@ impl FileOps for OpenSg {
     }
 
     fn stat(&self) -> Stat {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         Stat {
             size: 0,
             blocks: 0,
@@ -1100,76 +1111,118 @@ impl FileOps for OpenSg {
     }
 
     fn rdev(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.node.rdev()
     }
 
     fn ino(&self) -> u64 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::devfs::char_device_inode(self.node.rdev())
     }
 
     fn owners(&self) -> (u32, u32) {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         let meta = self.node.meta.lock();
         (meta.uid, meta.gid)
     }
 
     fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
-        {
-            let mut meta = self.node.meta.lock();
-            meta.uid = uid;
-            meta.gid = gid;
-        }
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            {
+                let mut meta = self.node.meta.lock();
+                meta.uid = uid;
+                meta.gid = gid;
+            }
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        self.node.meta.lock().perms = perms & 0o7777;
-        Box::pin(async { Ok(()) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            self.node.meta.lock().perms = perms & 0o7777;
+            Box::pin(async { Ok(()) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
-        let acl = self.node.meta.lock().access_acl.clone();
-        let r = acl.filter(|_| name == ACL_XATTR).ok_or(FsError::NotFound);
-        Box::pin(async move { r })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let acl = self
+                .node
+                .meta
+                .lock()
+                .access_acl
+                .as_ref()
+                .map(|acl| acl.as_slice().to_vec());
+            let r = acl.filter(|_| name == ACL_XATTR).ok_or(FsError::NotFound);
+            Box::pin(async move { r })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], _flags: u32) -> FsFuture<'a, ()> {
-        let r = if name == ACL_XATTR {
-            self.node.meta.lock().access_acl = Some(value.to_vec());
-            Ok(())
-        } else {
-            Err(FsError::Unsupported)
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let r = if name == ACL_XATTR {
+                self.node.meta.lock().access_acl = Some(value.iter().copied().collect());
+                Ok(())
+            } else {
+                Err(FsError::Unsupported)
+            };
+            Box::pin(async move { r })
         };
-        Box::pin(async move { r })
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
-        let mut out = Vec::new();
-        if self.node.meta.lock().access_acl.is_some() {
-            out.extend_from_slice(ACL_XATTR.as_bytes());
-            out.push(0);
-        }
-        Box::pin(async move { Ok(out) })
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let mut out = Vec::new();
+            if self.node.meta.lock().access_acl.is_some() {
+                out.extend_from_slice(ACL_XATTR.as_bytes());
+                out.push(0);
+            }
+            Box::pin(async move { Ok(out) })
+        };
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let r = if name == ACL_XATTR && self.node.meta.lock().access_acl.take().is_some() {
-            Ok(())
-        } else {
-            Err(FsError::NotFound)
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        let __inner = {
+            let r = if name == ACL_XATTR && self.node.meta.lock().access_acl.take().is_some() {
+                Ok(())
+            } else {
+                Err(FsError::NotFound)
+            };
+            Box::pin(async move { r })
         };
-        Box::pin(async move { r })
+        crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_1, __inner)
     }
 
-    fn readiness(&self) -> Option<&Readiness> {
-        self.file.as_ref().map(|f| &f.readiness)
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
+        match self.file.as_ref().map(|f| &f.readiness) {
+            Some(cell) => {
+                f(cell);
+                true
+            }
+            None => false,
+        }
     }
 
     fn poll_readiness(&self) -> u32 {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         self.file.as_ref().map_or(0, |f| f.readiness.mask())
     }
 
     /// `nonseekable_open`.
     fn is_stream(&self) -> bool {
+        let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         true
     }
 }
@@ -1283,12 +1336,12 @@ fn attach(device: &Arc<ScsiDevice>) {
             minor,
             device: device.clone(),
             open: IrqSafeSpinLock::new(OpenState {
-                files: Vec::new(),
+                files: narf_lib::tcb_arena::TcbVec::new(),
                 exclusive: false,
                 detached: false,
             }),
             jobs: IrqSafeSpinLock::new(Jobs {
-                queue: VecDeque::new(),
+                queue: narf_lib::tcb_arena::TcbDeque::new(),
                 running: false,
             }),
             // `devtmpfs` makes it `root:root 0600`.

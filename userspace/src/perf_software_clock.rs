@@ -131,6 +131,7 @@ fn clock_expired(timer: &HrTimer) -> HrtimerRestart {
             cpu,
             narf_time::local_clock(),
             excluded(clock.flags, user, current == 0),
+            || bpf::allows(clock.event_id, clock.last_period, None, 0),
         );
         if let Some(spent) = overflow.sample {
             let staged = capture_clock_sample(

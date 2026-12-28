@@ -53,20 +53,21 @@
 //! (5 s at most) and emits in queue order. The admission permit is held
 //! only around each emit attempt, never across a throttle wait.
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::amdgpu_cp_navi22::FenceReader;
 use crate::amdgpu_navi22_submit::{Ib, Ring, RingState, VmRef};
 use crate::amdgpu_uapi as uapi;
 
 use crate::amdgpu_jobs as jobs;
-static CURRENT: IrqSafeSpinLock<Option<Weak<Submitter>>> = IrqSafeSpinLock::new(None);
+static CURRENT: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbWeak<Submitter>>> =
+    IrqSafeSpinLock::new(None);
 
 /// How many times every client submission was abandoned (kernel tests).
 #[cfg(feature = "kernel-test")]
@@ -78,7 +79,7 @@ pub(crate) fn abandoned() -> u32 {
 pub(crate) fn abandon(error: FsError) {
     #[cfg(feature = "kernel-test")]
     ABANDONED.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-    let current = CURRENT.lock().as_ref().and_then(Weak::upgrade);
+    let current = CURRENT.lock().as_ref().and_then(|weak| weak.upgrade());
     if let Some(current) = current {
         current.jobs.lock().finish(error);
         for queue in &current.queues {
@@ -98,7 +99,7 @@ pub(crate) fn hung(engine: crate::amdgpu_fence_navi22::Engine, generation: u64) 
         Engine::Sdma3 => 9,
         _ => return,
     };
-    let current = CURRENT.lock().as_ref().and_then(Weak::upgrade);
+    let current = CURRENT.lock().as_ref().and_then(|weak| weak.upgrade());
     if let Some(current) = current.filter(|current| current.epoch == generation) {
         let _ = current.progress();
         // Failure-only evidence, before recovery withdraws this owner.
@@ -146,8 +147,8 @@ pub(crate) fn fence_interrupt(engine: crate::amdgpu_fence_navi22::Engine) {
     }
 }
 /// The current submitter of `generation`, if one is registered.
-fn current(generation: u64) -> Option<Arc<Submitter>> {
-    let current = CURRENT.lock().as_ref().and_then(Weak::upgrade);
+fn current(generation: u64) -> Option<narf_lib::tcb_arena::TcbArc<Submitter>> {
+    let current = CURRENT.lock().as_ref().and_then(|weak| weak.upgrade());
     current.filter(|current| current.epoch == generation)
 }
 /// A VCN engine reset force-completed `cancelled` (client ring, last
@@ -338,7 +339,7 @@ pub struct Submitter {
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
     /// One hardware emitter per ring selects ready context heads.
     queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
-    jobs: IrqSafeSpinLock<jobs::Jobs<RING_IDS>>,
+    jobs: SharedRegistryLock<jobs::Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
     /// cached per-ring sequences without touching the device while neither
@@ -502,7 +503,12 @@ impl Submitter {
         }
         match switch_gfx_profile(true).await {
             Ok(()) => {
-                narf_scheduler::spawn(workload_idle_watch(self.epoch));
+                // DRIVER_2: as gfx11's idle watch — sleep, workload
+                // scalars, SMU profile switch; no client state.
+                narf_scheduler::spawn_in_domain(
+                    workload_idle_watch(self.epoch),
+                    narf_lib::id::DomainId::DRIVER_2,
+                );
             }
             Err(error) => {
                 use core::fmt::Write;
@@ -540,35 +546,35 @@ impl Submitter {
         }
     }
     /// Emit eligible entity heads and record their hardware fences.
-    async fn drain(self: Arc<Self>, id: usize) {
+    async fn drain(this: narf_lib::tcb_arena::TcbArc<Self>, id: usize) {
         loop {
-            let Some((guard, ready)) = self.queues[id].next(self.card).await else {
+            let Some((guard, ready)) = this.queues[id].next(this.card).await else {
                 return;
             };
             let job = guard.job();
             if job.health.lost_vram() {
                 job.health.mark_canceled();
                 let ticket = job.ticket;
-                self.jobs.lock().fail_queued(ticket, FsError::Canceled);
+                this.jobs.lock().fail_queued(ticket, FsError::Canceled);
                 guard.disarm();
                 continue;
             }
-            let error = job.health.error().or(self.jobs.lock().terminal);
+            let error = job.health.error().or(this.jobs.lock().terminal);
             if let Some(error) = error {
                 let ticket = job.ticket;
-                self.jobs.lock().fail_queued(ticket, error);
+                this.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
                 continue;
             }
             if let Err(error) = ready {
                 let ticket = job.ticket;
-                self.jobs.lock().fail_queued(ticket, error);
+                this.jobs.lock().fail_queued(ticket, error);
                 guard.disarm();
                 continue;
             }
-            if let Err(error) = self.emit(job, id).await {
+            if let Err(error) = this.emit(job, id).await {
                 let ticket = job.ticket;
-                self.jobs.lock().fail_queued(ticket, error);
+                this.jobs.lock().fail_queued(ticket, error);
             }
             guard.disarm();
         }
@@ -862,7 +868,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         &'a self,
         vm: &'a crate::amdgpu_vm::VmState,
         submission: &'a crate::amdgpu_cs::Submission,
-        health: &'a alloc::sync::Arc<crate::amdgpu_ctx::Health>,
+        health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
@@ -905,7 +911,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
                     this,
                     move |s| &s.queues[id],
-                    move |s| s.drain(id),
+                    move |s| Submitter::drain(s, id),
                 ));
             }
             Ok(ticket)
@@ -957,6 +963,9 @@ pub async fn register(boot: &mut crate::amdgpu_navi22_boot::ColdBoot) {
     let Some(reader) = boot.client_fence_reader() else {
         return;
     };
+    // Before any queue takes a job, the kernel's included.
+    let window = boot.memory().ok().and_then(|gmc| gmc.gart_window());
+    crate::amdgpu_gart::attach(card, window);
     // Publish the SDMA copy/clear engine whenever the stage can be
     // reserved, independent of the unmapped pool: on a ReBAR system there
     // is no VRAM past the BAR, but visible VRAM still moves and clears
@@ -1033,8 +1042,6 @@ pub async fn register(boot: &mut crate::amdgpu_navi22_boot::ColdBoot) {
             );
         }
     }
-    let window = boot.memory().ok().and_then(|gmc| gmc.gart_window());
-    crate::amdgpu_gart::attach(card, window);
     crate::amdgpu_vcn_navi22_cs::register(boot, first, last);
     crate::amdgpu_rdna2_client::set_backend(crate::amdgpu_rdna2_client::Backend::Navi22);
     install(card, reader, vmids);
@@ -1062,7 +1069,7 @@ pub(crate) async fn soft_recover(
     let Some(ring) = RINGS[id] else {
         return false;
     };
-    let current = CURRENT.lock().as_ref().and_then(Weak::upgrade);
+    let current = CURRENT.lock().as_ref().and_then(|weak| weak.upgrade());
     let Some(current) = current.filter(|current| current.epoch == generation) else {
         return false;
     };
@@ -1112,7 +1119,7 @@ pub(crate) async fn reset_queue(
     let Some(ring) = RINGS[id] else {
         return false;
     };
-    let current = CURRENT.lock().as_ref().and_then(Weak::upgrade);
+    let current = CURRENT.lock().as_ref().and_then(|weak| weak.upgrade());
     let Some(current) = current.filter(|current| current.epoch == generation) else {
         return false;
     };
@@ -1229,7 +1236,7 @@ fn install(
     reader: crate::amdgpu_cp_navi22::FenceReader,
     vmids: crate::amdgpu_vmid::VmidManager,
 ) {
-    let submitter = Arc::new(Submitter {
+    let submitter = narf_lib::tcb_arena::TcbArc::new(Submitter {
         card,
         // The fence generation advances during quiesce, before restart
         // registers this submitter. The recovery counter advances later.
@@ -1239,13 +1246,13 @@ fn install(
         rings: [const { IrqSafeSpinLock::new(RingState::new()) }; RING_IDS],
         admission: [const { crate::amdgpu_admission::Queue::new() }; RING_IDS],
         queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
-        jobs: IrqSafeSpinLock::new(jobs::Jobs::new(crate::amdgpu_fence_navi22::generation())),
+        jobs: SharedRegistryLock::new(jobs::Jobs::new(crate::amdgpu_fence_navi22::generation())),
         last_change: core::sync::atomic::AtomicU64::new(0),
         sampled_at: core::sync::atomic::AtomicU64::new(0),
         workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
     });
-    *CURRENT.lock() = Some(Arc::downgrade(&submitter));
-    crate::amdgpu_cs::register_submitter(card, submitter);
+    *CURRENT.lock() = Some(narf_lib::tcb_arena::TcbArc::downgrade(&submitter));
+    crate::amdgpu_cs::register_submitter_arena(card, submitter);
 }
 
 /// Raphael's [`register`]: the graphics coordinator's verified queues, the
