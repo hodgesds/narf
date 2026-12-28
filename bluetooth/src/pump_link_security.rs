@@ -107,8 +107,19 @@ impl LinkCipher {
         self.smp_deadline = Some(Deadline::after_ms(SMP_TIMEOUT_MS));
     }
 
+    /// The level the link's key gives it (`BT_SECURITY_*`).
+    pub(super) fn level(&self) -> u8 {
+        self.sec_level
+    }
+
+    /// Whether the controller says that it encrypts a BR/EDR link with
+    /// AES-CCM.
+    pub(super) fn uses_ccm(&self) -> bool {
+        self.enabled == ENCRYPTED_AES_CCM
+    }
+
     /// Whether the key's length is known to be too short for any channel.
-    fn key_too_short(&self) -> bool {
+    pub(super) fn key_too_short(&self) -> bool {
         self.key_size.is_some_and(|size| size < MIN_ENC_KEY_SIZE)
     }
 
@@ -404,14 +415,22 @@ impl PumpCore {
         let conn = &mut self.connections[conn_idx];
         conn.cipher.starting = false;
         conn.cipher.asked_central = None;
+        // The level of the key an LE link that was encrypted already ran on.
+        let before = (conn.le && conn.cipher.enabled != 0).then_some(conn.cipher.sec_level);
         if status == 0 {
             conn.cipher.enabled = enabled;
             conn.cipher.key_size = None;
             conn.cipher.sec_level = BT_SECURITY_LOW;
             if enabled == 0 {
                 self.encryption_stopped(conn_idx);
+                self.report_security_level(handle);
             } else {
+                self.note_level_due(conn_idx);
                 self.learn_key(conn_idx);
+                let conn = &self.connections[conn_idx];
+                if conn.le && before != Some(conn.cipher.sec_level) {
+                    self.report_security_level(handle);
+                }
                 // A pairing with nothing left to hand out is over now that
                 // the link has its key.
                 let conn = &mut self.connections[conn_idx];
@@ -479,6 +498,7 @@ impl PumpCore {
             self.key_size_reads.push_back(Some(handle));
         } else {
             self.connections[conn_idx].cipher.key_size = Some(0);
+            self.report_due_level(handle);
         }
     }
 
@@ -513,6 +533,7 @@ impl PumpCore {
             } else {
                 self.channels_secured(conn_idx);
             }
+            self.report_due_level(handle);
         }
         self.link_security_settled(handle);
     }
@@ -530,6 +551,7 @@ impl PumpCore {
             if let Some(conn) = self.connection_mut(handle) {
                 conn.cipher.peer_ssp = Some(true);
             }
+            self.name_link(handle, false);
         }
     }
 
@@ -561,6 +583,7 @@ impl PumpCore {
         if let Some(conn) = self.connection_mut(handle) {
             conn.cipher.peer_ssp = Some(ssp);
         }
+        self.name_link(handle, page.status == 0);
         self.link_security_settled(handle);
     }
 
@@ -583,6 +606,7 @@ impl PumpCore {
             if let Some(conn) = self.connection_mut(handle) {
                 conn.cipher.peer_ssp = Some(status != STATUS_UNKNOWN_COMMAND);
             }
+            self.name_link(handle, false);
             self.link_security_settled(handle);
         }
     }

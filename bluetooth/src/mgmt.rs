@@ -148,6 +148,7 @@ const EV_DEVICE_ADDED: u16 = 0x001a;
 const EV_DEVICE_REMOVED: u16 = 0x001b;
 const EV_ADVERTISING_ADDED: u16 = 0x0023;
 const EV_ADVERTISING_REMOVED: u16 = 0x0024;
+const EV_SECURITY_LEVEL_CHANGED: u16 = 0x0034;
 
 // Status codes (mgmt.h MGMT_STATUS_*). The three the pump's
 // pairing-completion hooks report are `pub(crate)`.
@@ -1178,7 +1179,9 @@ fn get_connections(index: u16) -> Vec<u8> {
     if current_settings(index) & SETTING_POWERED == 0 {
         return cmd_status(index, OP_GET_CONNECTIONS, STATUS_NOT_POWERED);
     }
-    let conns = crate::pump::connections(index as usize).unwrap_or_default();
+    // Those userspace has been told of, as Linux `get_connections`.
+    let mut conns = crate::pump::connections(index as usize).unwrap_or_default();
+    conns.retain(|c| c.told);
     let mut data = Vec::with_capacity(2 + 7 * conns.len());
     data.extend_from_slice(&(conns.len() as u16).to_le_bytes());
     for conn in conns {
@@ -3965,6 +3968,27 @@ pub(crate) fn device_disconnected(
     ));
 }
 
+/// SECURITY_LEVEL_CHANGED event (0x0034, Linux
+/// `mgmt_security_level_changed`): address and type + the length of the
+/// rest (1) + two records of type (2, LE), length (1) and value (1): 0x0000
+/// the `BT_SECURITY_*` level of the link, 0x0001 its encryption, 0x00 none,
+/// 0x01 E0, 0x02 AES-CCM.
+pub(crate) fn security_level_changed(
+    index: usize,
+    le: bool,
+    peer: &[u8; 7],
+    level: u8,
+    encryption: u8,
+) {
+    let mut data = link_addr_info(le, peer).to_vec();
+    data.extend_from_slice(&[8, 0x00, 0x00, 1, level, 0x01, 0x00, 1, encryption]);
+    narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+        EV_SECURITY_LEVEL_CHANGED,
+        index as u16,
+        &data,
+    ));
+}
+
 /// AUTH_FAILED event (0x0011) for an LE peer: a pairing with it has failed
 /// (Linux `smp_failure`).
 pub(crate) fn auth_failed(index: usize, peer: &[u8; 7]) {
@@ -4482,6 +4506,7 @@ const EVENTS: &[u16] = &[
     EV_DEVICE_REMOVED,
     EV_ADVERTISING_ADDED,
     EV_ADVERTISING_REMOVED,
+    EV_SECURITY_LEVEL_CHANGED,
 ];
 
 /// [`handle_from`] for a trusted socket.
@@ -8071,6 +8096,30 @@ mod tests {
         let _ = crate::pump::pump_once(index as usize);
         body.push(0x03);
         let went = captured(EV_DEVICE_DISCONNECTED, index, &body);
+        // An LE link that is encrypted without a bond has a key that nobody
+        // vouched for, and no security once encryption stops.
+        let mut levels = [false; 2];
+        lt.enqueue_event(le_conn_complete_event(
+            0x0041,
+            [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5],
+        ));
+        for (on, level) in [(1u8, [2, 1, 0, 1, 2]), (0, [1, 1, 0, 1, 0])] {
+            CAPTURED.lock().clear();
+            feed(
+                &lt,
+                index,
+                Event {
+                    code: EventCode::EncryptionChange as u8,
+                    params: alloc::vec![0x00, 0x41, 0x00, on],
+                },
+            );
+            let mut body = le_addr_info(&known).to_vec();
+            body.extend_from_slice(&[8, 0, 0, 1]);
+            body.extend_from_slice(&level);
+            levels[usize::from(on)] = captured(EV_SECURITY_LEVEL_CHANGED, index, &body);
+        }
+        lt.enqueue_event(disconnection_complete_event(0x0041));
+        let _ = crate::pump::pump_once(index as usize);
         // Unknown Connection Identifier follows a cancel; Connection Failed
         // to be Established is a failure.
         let failed = [0x02, 0x3E].map(|status| {
@@ -8095,6 +8144,9 @@ mod tests {
         cleanup_mgmt();
         if !came || !went {
             return TestResult::Fail("an LE link was not reported under its peer's identity");
+        }
+        if levels != [true, true] {
+            return TestResult::Fail("the security of an LE link was not reported");
         }
         if failed != [false, true] {
             return TestResult::Fail("a connect that failed, and only that, is to be reported");
@@ -8733,14 +8785,56 @@ mod tests {
             index,
             bredr_event(EventCode::ConnectionRequest, &request),
         );
+        let listed = |want: u8| {
+            let r = handle(&mgmt_cmd(OP_GET_CONNECTIONS, index, &[]));
+            is_cmd_complete(&r, OP_GET_CONNECTIONS, STATUS_SUCCESS) && r[0][9] == want
+        };
+        let features = |status: u8, handle: u8| {
+            let params = [status, handle, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            bredr_event(EventCode::ReadRemoteSupportedFeaturesComplete, &params)
+        };
         feed(&lt, index, bredr_conn_complete(0, 0x0021, &bd));
-        // Address type, flags, the length and the Class of Device record.
-        let known = [0x00, 0, 0, 0, 0, 5, 0, 4, 0x0D, 0x0C, 0x02, 0x5A];
-        let came = captured(EV_DEVICE_CONNECTED, index, &bd_then(&bd, &known));
+        // The peer is asked its name before userspace hears of the link.
+        feed(&lt, index, features(0, 0x21));
+        let asks = sent_last(
+            &lt,
+            op::HCI_REMOTE_NAME_REQUEST,
+            &bd_then(&bd, &[0x02, 0x00, 0x00, 0x00]),
+        );
+        let early = listed(0)
+            && !CAPTURED
+                .lock()
+                .iter()
+                .any(|e| u16::from_le_bytes([e[0], e[1]]) == EV_DEVICE_CONNECTED);
+        let mut name = [0u8; 248];
+        name[..2].copy_from_slice(b"ab");
+        let mut answer = status_bd(0, &bd);
+        answer.extend_from_slice(&name);
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::RemoteNameRequestComplete, &answer),
+        );
+        // Address type, flags, the length, the name and the Class of Device
+        // record.
+        let known = [
+            0x00, 0, 0, 0, 0, 9, 0, 3, 0x09, b'a', b'b', 4, 0x0D, 0x0C, 0x02, 0x5A,
+        ];
+        let came = captured(EV_DEVICE_CONNECTED, index, &bd_then(&bd, &known)) && listed(1);
         feed(&lt, index, disconnection_complete_event(0x0021));
-        let went = captured(EV_DEVICE_DISCONNECTED, index, &bd_then(&bd, &[0x00, 0x03]));
+        let went = captured(EV_DEVICE_DISCONNECTED, index, &bd_then(&bd, &[0x00, 0x03]))
+            && captured(
+                EV_SECURITY_LEVEL_CHANGED,
+                index,
+                &bd_then(&bd, &[0x00, 8, 0, 0, 1, 0, 1, 0, 1, 0]),
+            );
 
+        // A peer whose features cannot be read is not asked.
+        CAPTURED.lock().clear();
         feed(&lt, index, bredr_conn_complete(0, 0x0022, &bd));
+        feed(&lt, index, features(0x1A, 0x22));
+        let nameless = [0x00, 0, 0, 0, 0, 5, 0, 4, 0x0D, 0x0C, 0x02, 0x5A];
+        let bare = captured(EV_DEVICE_CONNECTED, index, &bd_then(&bd, &nameless));
         feed(
             &lt,
             index,
@@ -8749,6 +8843,12 @@ mod tests {
         feed(&lt, index, disconnection_complete_event(0x0022));
         let lost = captured(EV_DEVICE_DISCONNECTED, index, &bd_then(&bd, &[0x00, 0x04]));
 
+        // One that ends before it was reported leaves no trace.
+        CAPTURED.lock().clear();
+        feed(&lt, index, bredr_conn_complete(0, 0x0023, &bd));
+        feed(&lt, index, disconnection_complete_event(0x0023));
+        let silent = CAPTURED.lock().is_empty();
+
         feed(&lt, index, bredr_conn_complete(0x04, 0, &bd));
         let body = bd_then(&bd, &[0x00, STATUS_CONNECT_FAILED_TEST]);
         let failed = captured(EV_CONNECT_FAILED, index, &body);
@@ -8756,11 +8856,14 @@ mod tests {
         if !ok {
             return TestResult::Fail("fixture power-on / CONNECTABLE / BONDABLE failed");
         }
-        if !came || !went {
-            return TestResult::Fail("a BR/EDR link was not reported with its peer's class");
+        if !asks || !early {
+            return TestResult::Fail("a BR/EDR link was reported before its peer's name was known");
         }
-        if !lost || !failed {
-            return TestResult::Fail("the end of a BR/EDR link has the wrong reason");
+        if !came || !went || !bare {
+            return TestResult::Fail("a BR/EDR link was not reported with its peer's name, class");
+        }
+        if !lost || !failed || !silent {
+            return TestResult::Fail("the end of a BR/EDR link was not reported as it should");
         }
         TestResult::Pass
     }

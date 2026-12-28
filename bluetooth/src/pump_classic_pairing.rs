@@ -240,26 +240,6 @@ impl PumpCore {
         self.send_classic(&cmd);
     }
 
-    /// The name and the class of a BR/EDR peer, as far as they are known, in
-    /// the records that Linux `mgmt_device_connected` makes of them.
-    pub(super) fn classic_eir(&self, bd: &[u8; 6]) -> Vec<u8> {
-        let found = self.classic.peer(bd);
-        let name = found.map(|p| p.name_bytes()).unwrap_or_default();
-        let class = if self.called_by.0 == *bd {
-            self.called_by.1
-        } else {
-            found.map(|p| p.class_of_device).unwrap_or_default()
-        };
-        let mut eir = Vec::with_capacity(name.len() + 7);
-        if !name.is_empty() {
-            gap::append_record(&mut eir, gap::AD_COMPLETE_LOCAL_NAME, name);
-        }
-        if class != [0; 3] {
-            gap::append_record(&mut eir, gap::AD_CLASS_OF_DEVICE, &class);
-        }
-        eir
-    }
-
     /// Link Key Request (§7.7.23): answer from the store, unless the
     /// key is unauthenticated and this pairing needs MITM — then the
     /// controller is told there is no key and pairs afresh.

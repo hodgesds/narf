@@ -214,6 +214,10 @@ use crate::transport::{HciTransport, TransportError};
 mod link_security;
 use link_security::{Gate, HeldDlc, LinkCipher};
 
+#[path = "pump_link_report.rs"]
+mod link_report;
+use link_report::{LinkReport, NameRequest};
+
 #[path = "pump_classic_pairing.rs"]
 mod classic_pairing;
 pub(crate) use classic_pairing::classic_pin_must_be_full;
@@ -586,6 +590,8 @@ struct Connection {
     /// The peer no longer has the key it bonded with (Linux
     /// `HCI_CONN_AUTH_FAILURE`).
     auth_failure: bool,
+    /// What userspace knows of the link.
+    report: LinkReport,
     dispatcher: l2cap::Dispatcher,
     smp: Option<SmpSession>,
     /// GATT client record, present only on central-role
@@ -633,6 +639,7 @@ impl Connection {
             on_air: peer_addr,
             own_on_air: [0; 7],
             auth_failure: false,
+            report: LinkReport::default(),
             dispatcher: l2cap::Dispatcher::new(),
             smp: None,
             client: None,
@@ -810,18 +817,17 @@ pub struct PumpCore {
     /// Write_Scan_Enable mode awaiting its Command Complete; applied
     /// to `classic.scan_mode` only on success.
     pending_scan_mode: Option<u8>,
-    /// BD_ADDR of the in-flight HCI_Remote_Name_Request, if any.
-    /// Only one name request may be outstanding (the controller
-    /// rejects a second with Command Disallowed); cleared on its
-    /// Remote Name Request Complete, or on a refused Command
-    /// Status (no Complete follows a refusal).
-    pending_name: Option<[u8; 6]>,
+    /// The HCI_Remote_Name_Requests in flight, in issue order. One ends
+    /// with its Remote Name Request Complete, or with a refused Command
+    /// Status (no Complete follows a refusal): a controller that is busy
+    /// with one may refuse a second with Command Disallowed.
+    name_requests: Vec<NameRequest>,
     /// Handles with a host-initiated HCI Disconnect in flight, in
     /// issue order (issue #1527): [`PumpCore::disconnect`] sends
     /// HCI_Disconnect and records the handle here; the
     /// Disconnection Complete removes it, or a refused Command
     /// Status does (no Complete follows a refusal — same
-    /// discipline as `pending_name`). Command Status events arrive
+    /// discipline as `name_requests`). Command Status events arrive
     /// in issue order (Vol 4 Part E §7.7.15: one status per
     /// command, in order), so a refused status belongs to the
     /// oldest entry. A second disconnect for a handle already
@@ -962,7 +968,7 @@ impl PumpCore {
             last_sync_transfer: None,
             pending_page: None,
             pending_scan_mode: None,
-            pending_name: None,
+            name_requests: Vec::new(),
             disconnecting: VecDeque::new(),
             pending_inquiry_mode: None,
             bonds: BondStore::new(),
@@ -4583,7 +4589,7 @@ impl PumpCore {
             .classic
             .peer(&bd_addr)
             .ok_or(ClassicError::UnknownPeer)?;
-        if self.pending_name.is_some() {
+        if !self.name_requests.is_empty() {
             return Err(ClassicError::NameRequestPending);
         }
         match self.classic.phase {
@@ -4595,10 +4601,11 @@ impl PumpCore {
             peer.page_scan_repetition_mode,
             peer.clock_offset,
         );
-        self.send_command_obj(&cmd)
-            .map_err(|_| ClassicError::Transport)?;
-        self.pending_name = Some(bd_addr);
-        Ok(())
+        if self.send_name_request(bd_addr, &cmd) {
+            Ok(())
+        } else {
+            Err(ClassicError::Transport)
+        }
     }
 
     /// Advance the classic state machine on a completed
@@ -4679,15 +4686,9 @@ impl PumpCore {
                     self.pending_inquiry_mode = None;
                 }
             }
-            op::HCI_REMOTE_NAME_REQUEST => {
-                // Refused name request: no Remote Name Request
-                // Complete follows, so the pending slot is freed
-                // here. An accepted request keeps it until the
-                // Complete event arrives (see dispatch_event).
-                if status != 0 {
-                    self.pending_name = None;
-                }
-            }
+            // Refused name request: no Remote Name Request Complete
+            // follows.
+            op::HCI_REMOTE_NAME_REQUEST => self.on_name_request_status(status),
             _ => {}
         }
     }
@@ -5725,9 +5726,9 @@ impl PumpCore {
                 .peers
                 .iter()
                 .rfind(|p| central_completed && p.address_type == peer[0] && p.address == peer[1..])
-                .map(|p| p.ad_data.as_slice())
+                .map(|p| p.ad_data.clone())
                 .unwrap_or_default();
-            crate::mgmt::device_connected(self.index, true, &peer, central_completed, advertised);
+            self.tell_le_link(handle, central_completed, &advertised);
             self.sysfs_track_connect(handle, true, &peer);
             // An outbound open waiting on this link sends its
             // channel-open request now (#1532).
@@ -6060,16 +6061,10 @@ impl PumpCore {
                         self.release_handle_claims(cc.handle);
                         self.forget_link_packets(cc.handle);
                         self.connections.retain(|c| c.handle != cc.handle);
-                        self.connections
-                            .push(Connection::new(cc.handle, false, peer));
-                        let known = self.classic_eir(&cc.bd_addr);
-                        crate::mgmt::device_connected(
-                            self.index,
-                            false,
-                            &peer,
-                            classic_completed,
-                            &known,
-                        );
+                        let mut conn = Connection::new(cc.handle, false, peer);
+                        conn.report =
+                            LinkReport::classic(classic_completed, self.classic_class(&cc.bd_addr));
+                        self.connections.push(conn);
                         self.sysfs_track_connect(cc.handle, false, &peer);
                         self.read_peer_features(cc.handle);
                         // An outbound open waiting on this link
@@ -6095,6 +6090,12 @@ impl PumpCore {
             }
             code if code == EventCode::DisconnectionComplete as u8 => {
                 if let Some(dc) = DisconnectionComplete::parse(event) {
+                    if dc.status != 0 {
+                        // The link is still up (Linux
+                        // `mgmt_disconnect_failed`).
+                        self.disconnect_failed(dc.handle, dc.status);
+                        return;
+                    }
                     self.release_handle_claims(dc.handle);
                     // A pending outbound open on this link can never
                     // complete, and a completed one lost its
@@ -6119,10 +6120,7 @@ impl PumpCore {
                     // A host-initiated disconnect resolves here
                     // (issue #1527): drop the in-flight record
                     // wherever it sits in issue order and complete
-                    // the mgmt DISCONNECT — SUCCESS when the
-                    // controller tore the link down, FAILED when
-                    // the event itself reports the disconnect
-                    // failed. An UNPAIR-driven disconnect has no
+                    // the mgmt DISCONNECT. An UNPAIR-driven disconnect has no
                     // pending mgmt record and completes nothing.
                     let disconnecting = self
                         .disconnecting
@@ -6130,13 +6128,7 @@ impl PumpCore {
                         .position(|h| *h == dc.handle)
                         .and_then(|i| self.disconnecting.remove(i));
                     if let Some(conn) = self.connection(dc.handle) {
-                        crate::mgmt::device_disconnected(
-                            self.index,
-                            conn.le,
-                            &conn.peer_addr,
-                            dc.reason,
-                            conn.auth_failure,
-                        );
+                        Self::tell_link_down(self.index, conn, dc.reason);
                     }
                     self.forget_link_packets(dc.handle);
                     self.connections.retain(|c| c.handle != dc.handle);
@@ -6173,11 +6165,7 @@ impl PumpCore {
                         crate::mgmt::disconnect_complete(
                             self.index,
                             dc.handle,
-                            if dc.status == 0 {
-                                crate::mgmt::STATUS_SUCCESS
-                            } else {
-                                crate::mgmt::STATUS_FAILED
-                            },
+                            crate::mgmt::STATUS_SUCCESS,
                         );
                     }
                 }
@@ -6189,12 +6177,8 @@ impl PumpCore {
                 // own Complete. A failed Complete (non-zero status)
                 // frees the slot but records no name.
                 if let Some(rn) = RemoteNameRequestComplete::parse(event) {
-                    if self.pending_name == Some(rn.bd_addr) {
-                        self.pending_name = None;
-                        if rn.status == 0 {
-                            self.classic.note_remote_name(&rn.bd_addr, rn.name_bytes());
-                        }
-                    }
+                    let name = (rn.status == 0).then(|| rn.name_bytes());
+                    self.on_remote_name(rn.bd_addr, name);
                 }
             }
             code if code == EventCode::NumberOfCompletedPackets as u8 => {
@@ -8730,6 +8714,8 @@ pub struct PumpConnectionInfo {
     pub handle: u16,
     pub peer_addr: [u8; 7],
     pub le: bool,
+    /// Userspace has been told of it with DEVICE_CONNECTED.
+    pub told: bool,
 }
 
 /// Live connections on controller `index`, if it has a pump.
@@ -8748,6 +8734,7 @@ pub fn connections(index: usize) -> Option<Vec<PumpConnectionInfo>> {
                     handle: conn.handle,
                     peer_addr: conn.peer_addr,
                     le: conn.le,
+                    told: conn.is_told(),
                 })
                 .collect()
         })
