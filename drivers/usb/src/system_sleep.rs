@@ -14,6 +14,7 @@
 //! supervisor, its disks and the drivers start nothing new. Then the devices
 //! whose `power/wakeup` allows it may wake the system, and the bus goes down
 //! (`xhci::sleep`). The controllers themselves follow in the device phase.
+//! EHCI, OHCI and UHCI controllers do the same in `legacy::sleep`.
 //!
 //! Hibernation leaves the buses up, because the image may go to a USB disk.
 
@@ -29,28 +30,28 @@ use crate::attach::HUBS;
 use crate::hub::UsbHub;
 use crate::usb_power::Sleeper;
 use crate::xhci::{self, Xhci};
-use crate::{attach, control, msc, reset_resume, usb_power};
+use crate::{attach, control, legacy, msc, reset_resume, usb_power};
 
 /// `USB_RESUME_TIMEOUT` and TRSMRCY: a hub port signals the resume, then
 /// the device has time to recover (`usb_port_resume`).
-const PORT_RESUME_MS: u64 = 40 + 10;
+pub(crate) const PORT_RESUME_MS: u64 = 40 + 10;
 /// `usb_port_suspend`: a device has up to 10 ms to suspend.
-const PORT_SUSPEND_MS: u64 = 10;
+pub(crate) const PORT_SUSPEND_MS: u64 = 10;
 
 /// What wakes the system on one controller.
 #[derive(Debug, Default)]
-struct Armed {
+pub(crate) struct Armed {
     /// The devices with remote wakeup set.
-    devices: Vec<Sleeper>,
+    pub(crate) devices: Vec<Sleeper>,
     /// Hub ports that suspended, in the order they went down.
-    ports: Vec<(u8, u8)>,
+    pub(crate) ports: Vec<(u8, u8)>,
     /// A device lost its port ([`cut_off`]), so that it needs a reset.
     cut_off: bool,
 }
 
 /// The hub ports between the devices in `slots` and the root hub, each
 /// after every port behind it. `port_of` gives the hub port of a slot.
-fn ports_above(slots: &[u8], port_of: impl Fn(u8) -> Option<(u8, u8)>) -> Vec<(u8, u8)> {
+pub(crate) fn ports_above(slots: &[u8], port_of: impl Fn(u8) -> Option<(u8, u8)>) -> Vec<(u8, u8)> {
     let port_of = &port_of;
     // USB allows five hubs in a row.
     let above =
@@ -251,6 +252,7 @@ impl UsbSystemPm {
                 None => resume(&xhci, &Armed::default()).await,
             }
         }
+        legacy::sleep::resume_all(&armed).await;
     }
 }
 
@@ -267,6 +269,15 @@ impl AsyncSystemPm for UsbSystemPm {
             for xhci in xhci::controllers() {
                 match suspend(&xhci).await {
                     Ok(armed) => self.armed.lock().push((xhci.id(), armed)),
+                    Err(error) => {
+                        self.resume_all().await;
+                        return Err(error);
+                    }
+                }
+            }
+            for controller in legacy::controllers() {
+                match legacy::sleep::suspend(&controller).await {
+                    Ok(armed) => self.armed.lock().push((controller.id(), armed)),
                     Err(error) => {
                         self.resume_all().await;
                         return Err(error);

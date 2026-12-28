@@ -215,7 +215,7 @@ pub(crate) fn publish_root_hub(k: &Arc<Kobject>, hub: &RootHub) {
     kobject_add_attr(k, "tx_lanes", move || format!("{lanes}\n"));
     kobject_add_attr(k, "removable", || String::from("unknown\n"));
     crate::usb_authorization::publish_root_hub(k, hub);
-    crate::usb_power::publish_root_hub(k, hub.busnum);
+    crate::usb_power::publish_root_hub(k, hub);
 }
 
 /// A device's kobject went away: forget its quirks.

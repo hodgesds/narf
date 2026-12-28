@@ -431,12 +431,14 @@ fn root_hub_device(busnum: u8) -> WakeupDevice {
     WakeupDevice::Usb(UsbName::new(busnum, []))
 }
 
-/// `power/wakeup` of the root hub of bus `busnum`, whose kobject is `k`. It can
-/// always wake the system (`usb_add_hcd`), and does so for a connect or a
-/// disconnect once the file says `enabled`.
-pub(crate) fn publish_root_hub(k: &Arc<Kobject>, busnum: u8) {
-    let device = wakeup::usb_device_init_wakeup(UsbName::new(busnum, []), true, false);
-    pm_wakeup_attr_group(k, device, true);
+/// `power/wakeup` of root hub `hub`, whose kobject is `k`. It can wake the
+/// system (`usb_add_hcd`) unless its controller has a fault there, and does so
+/// for a connect or a disconnect once the file says `enabled`.
+pub(crate) fn publish_root_hub(k: &Arc<Kobject>, hub: &crate::usbdev::RootHub) {
+    let capable = crate::legacy::controller_by_id(hub.controller)
+        .is_none_or(|controller| controller.root_hub_can_wake());
+    let device = wakeup::usb_device_init_wakeup(UsbName::new(hub.busnum, []), capable, false);
+    pm_wakeup_attr_group(k, device, capable);
 }
 
 /// `do_remote_wakeup` of a controller's USB 2 or USB 3 root hub.

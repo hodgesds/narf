@@ -179,8 +179,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   interfaces through usbhid (`hid::raw::bind_unclaimed`) and
   pumps them. EHCI root ports that train
   full/low-speed are released to a companion OHCI/UHCI via
-  `PORTSC.PortOwner`; with no companion they are logged and
-  left (EHCI has no TT of its own). UHCI is x86_64-only (I/O
+  `PORTSC.PortOwner`, which has the port until the hardware takes
+  it back when the device goes (`companion_owns`); with no
+  companion they are logged and left (EHCI has no TT of its own). UHCI is x86_64-only (I/O
   BAR); other architectures decline its probe.
   `USBDevice` is the unified class-driver handle across xHCI
   and legacy controllers: `controller_id()` is in one space
@@ -463,10 +464,34 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   - The port of a device with `USB_QUIRK_DISCONNECT_SUSPEND` goes off once
     everything is suspended (`cut_off`), and the device gets a reset at the
     resume.
-  - LINUX-GAP: a controller other than xHCI has no USB persist, and every
-    device behind it is enumerated again. Of a module's driver only the single
-    transfers and the requests to its disks count as work, unless its PM
-    callback waits for more.
+  - EHCI, OHCI and UHCI controllers (`legacy_sleep.rs`): the same hook holds
+    each of them, which ends the round of its supervisor (up to 10 s), sets
+    remote wakeup, suspends the hub ports above and cuts off as on xHCI. No
+    disk driver works behind them, so there is nothing to flush. Then the bus
+    stops: EHCI suspends each of its ports and halts (`ehci_bus_suspend`),
+    OHCI stops its lists and goes to UsbSuspend (`ohci_rh_suspend`), UHCI goes
+    into Global Suspend if the root hub may wake the system and otherwise only
+    halts (`suspend_rh`). Queued transfers stay in the schedules and go on
+    after the sleep. A wakeup that is pending refuses the suspend.
+  - Their PM callbacks turn the interrupts off, and the PCI layer uses D3.
+    `Regs::asleep` keeps everybody off the registers there. The root hub has
+    `power/wakeup`, off by default. The faults of single models that Linux
+    knows are in `wakes_from_bus`, `suspends_ports_first`, `uhci_wakes` and
+    `keeps_wake_signal`.
+  - At the resume a controller kept its state if EHCI still has `CONFIGFLAG`,
+    OHCI is in UsbSuspend or UsbResume without a list, and UHCI is stopped in
+    Global Suspend (`uhci_kept`; as in Linux, one that slept without it never
+    counts). The hook then signals the resume. Any other controller starts
+    anew with all ports off (`restart`), and the supervisor detaches its
+    devices and enumerates them again. EHCI comes after its companions, since
+    it takes all ports when it starts.
+  - For the snapshot of a hibernation EHCI and OHCI stop their lists and keep
+    the bus awake, and UHCI goes into Global Suspend. The restored image
+    starts all of them anew.
+  - LINUX-GAP: a controller other than xHCI has no USB persist: after a lost
+    state every device behind it is enumerated again. Of a module's driver
+    only the single transfers and the requests to its disks count as work,
+    unless its PM callback waits for more.
 - Which CPU: supervisors, class pumps without completions of their own and
   module requests run on any CPU. The slot table lock is waited for when
   another CPU holds it; `NotReady` from it means a controller reset only.
