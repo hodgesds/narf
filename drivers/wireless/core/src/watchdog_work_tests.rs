@@ -61,7 +61,7 @@ fn smoke_wireless_watchdog_work_requeues_and_frees_itself() -> TestResult {
     });
     // 5 ms period: the first run is a full period away, then it repeats.
     start_jiffies(&probe, 5);
-    if Arc::weak_count(&probe) != 1 || Arc::strong_count(&probe) != 1 {
+    if TcbArc::weak_count(&probe) != 1 || TcbArc::strong_count(&probe) != 1 {
         return TestResult::Fail("the work must hold the device only weakly");
     }
     if probe.steps.load(Ordering::Acquire) != 0 {
@@ -71,7 +71,7 @@ fn smoke_wireless_watchdog_work_requeues_and_frees_itself() -> TestResult {
         return TestResult::Fail("the watchdog work did not re-queue itself");
     }
     probe.stopped.store(true, Ordering::Release);
-    if !wait(|| Arc::weak_count(&probe) == 0) {
+    if !wait(|| TcbArc::weak_count(&probe) == 0) {
         return TestResult::Fail("a stopped device's watchdog work was not freed");
     }
     let steps = probe.steps.load(Ordering::Acquire);

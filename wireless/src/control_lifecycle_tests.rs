@@ -5,7 +5,6 @@
 //! Real NEW/DEL dispatch, registration and exact-socket terminal ownership.
 //! Held callbacks model only the shared boundary; native MCU tests are separate.
 use super::*;
-use alloc::sync::Weak;
 use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbWeak;
 use narf_net::netlink_generic::{

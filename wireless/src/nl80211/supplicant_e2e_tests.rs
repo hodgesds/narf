@@ -329,7 +329,7 @@ fn bss_status(replies: &[Vec<u8>]) -> Option<Option<u32>> {
 fn smoke_nl80211_wpa_supplicant_wpa2_psk_end_to_end() -> TestResult {
     register();
     let _restore = Restore(install_event_sink(capture));
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(PskStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(PskStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         connected: IrqSafeSpinLock::new(None),
@@ -821,7 +821,7 @@ fn smoke_nl80211_wpa_supplicant_wpa3_sae_offload_end_to_end() -> TestResult {
         }
     }
     let _cleanup = Cleanup(install_event_sink(capture));
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(SaeStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(SaeStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         connected: IrqSafeSpinLock::new(None),
@@ -970,7 +970,7 @@ fn smoke_nl80211_rfkill_blocked_wiphy_refuses_scan_and_connect() -> TestResult {
     register();
     crate::rfkill::__test_reset();
     RFKILL_HANDLES.lock().clear();
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(SaeStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(SaeStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         connected: IrqSafeSpinLock::new(None),

@@ -15,8 +15,8 @@ use narf_capabilities::{Cap, Invoke, Write};
 use narf_net::netlink_generic::DeferredReplySink;
 #[path = "offchannel_receive_conversation_tests.rs"]
 mod receive;
-use narf_wireless::{ap_control::RadioControlAuthority, MgmtTxRequest, WirelessNetIface};
 use narf_lib::tcb_arena::TcbArc;
+use narf_wireless::{ap_control::RadioControlAuthority, MgmtTxRequest, WirelessNetIface};
 #[derive(Debug)]
 struct Source {
     live: narf_net::native_emission::ProviderLifetime,
@@ -135,7 +135,7 @@ struct Bound {
 }
 impl Bound {
     fn new(h: &Harness) -> Result<Self, &'static str> {
-        let iface: TcbArc<dyn WirelessNetIface> = Arc::new(Registered(h.device.clone()));
+        let iface: TcbArc<dyn WirelessNetIface> = TcbArc::new(Registered(h.device.clone()));
         let cap = narf_net::registry()
             .register(
                 &narf_net::bootstrap_authority(),

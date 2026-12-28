@@ -1597,7 +1597,7 @@ mod tests {
     }
     fn setup() -> (Interface, Arc<Model>) {
         let name = crate::iface::register("nic-control%d", [2, 1, 2, 3, 4, 5], send);
-        let m = Arc::new(Model(
+        let m = narf_lib::tcb_arena::TcbArc::new(Model(
             IrqSafeSpinLock::new(defaults()),
             IrqSafeSpinLock::new(alloc::vec::Vec::new()),
         ));
@@ -2327,7 +2327,7 @@ mod tests {
             [2, 3, 4, 5, 6, 8],
             send,
         ));
-        crate::iface::set_device_control(&name.0, TcbArc::new(Counts));
+        crate::iface::set_device_control(&name.0, narf_lib::tcb_arena::TcbArc::new(Counts));
         let mut b = [0; 24];
         put(&mut b, 0, 0x37);
         b[8] = 0x14;
@@ -2637,7 +2637,7 @@ mod tests {
         s.eee = false;
         crate::iface::set_device_control(
             &name.0,
-            Arc::new(Multigig(
+            narf_lib::tcb_arena::TcbArc::new(Multigig(
                 IrqSafeSpinLock::new(s),
                 IrqSafeSpinLock::new(Coalesce::default()),
             )),
@@ -2756,7 +2756,7 @@ mod tests {
             [2, 9, 9, 9, 9, 2],
             send,
         ));
-        let m = Arc::new(Multigig(
+        let m = narf_lib::tcb_arena::TcbArc::new(Multigig(
             IrqSafeSpinLock::new(defaults()),
             IrqSafeSpinLock::new(Coalesce {
                 rx_usecs: 256,
@@ -2902,7 +2902,7 @@ mod tests {
             [2, 9, 9, 9, 9, 3],
             send,
         ));
-        let m = Arc::new(Classifier(IrqSafeSpinLock::new(Vec::new())));
+        let m = narf_lib::tcb_arena::TcbArc::new(Classifier(IrqSafeSpinLock::new(Vec::new())));
         crate::iface::set_device_control(&name.0, m.clone());
         let put64 = |b: &mut [u8], at: usize, v: u64| {
             b[at..at + 8].copy_from_slice(&v.to_ne_bytes());
@@ -3070,7 +3070,7 @@ mod tests {
             [2, 9, 9, 9, 9, 4],
             send,
         ));
-        let m = Arc::new(FeatureNic {
+        let m = narf_lib::tcb_arena::TcbArc::new(FeatureNic {
             sets: IrqSafeSpinLock::new(Vec::new()),
             vlans: IrqSafeSpinLock::new(Vec::new()),
             fail: core::sync::atomic::AtomicBool::new(false),
@@ -3240,7 +3240,7 @@ mod tests {
             [2, 9, 9, 9, 9, 6],
             send,
         ));
-        let m = Arc::new(VlanNic {
+        let m = narf_lib::tcb_arena::TcbArc::new(VlanNic {
             calls: IrqSafeSpinLock::new(Vec::new()),
             fail_vid: core::sync::atomic::AtomicU16::new(0),
             present: core::sync::atomic::AtomicBool::new(true),
@@ -3395,7 +3395,7 @@ mod tests {
     }
     fn smoke_rtnetlink_mqprio_offload() -> TestResult {
         let name = Interface(crate::iface::register("mqprio%d", [2, 9, 9, 9, 9, 5], send));
-        let m = Arc::new(TcNic(IrqSafeSpinLock::new(Vec::new())));
+        let m = narf_lib::tcb_arena::TcbArc::new(TcNic(IrqSafeSpinLock::new(Vec::new())));
         crate::iface::set_device_control(&name.0, m.clone());
         let Some(ifindex) = crate::netlink_route::ifindex_for_name(&name.0) else {
             return TestResult::Fail("no ifindex");
@@ -3543,7 +3543,7 @@ mod tests {
     }
     fn smoke_ethtool_phy_tunables_module_eeprom_phys_id() -> TestResult {
         let name = Interface(crate::iface::register("phyctl%d", [2, 9, 9, 9, 9, 6], send));
-        let m = Arc::new(PhyNic {
+        let m = narf_lib::tcb_arena::TcbArc::new(PhyNic {
             tunables: IrqSafeSpinLock::new([3, 0]),
             leds: IrqSafeSpinLock::new(Vec::new()),
             blink_hz: 2,
@@ -3713,7 +3713,9 @@ mod tests {
         let name = Interface(crate::iface::register("tstamp%d", [2, 9, 9, 9, 9, 7], send));
         crate::iface::set_device_control(
             &name.0,
-            Arc::new(TstampNic(IrqSafeSpinLock::new(HwTstampConfig::default()))),
+            narf_lib::tcb_arena::TcbArc::new(TstampNic(IrqSafeSpinLock::new(
+                HwTstampConfig::default(),
+            ))),
         );
         let req = |tx_type, rx_filter| HwTstampConfig {
             flags: 0,
@@ -3812,7 +3814,7 @@ mod tests {
     /// netlink `ethnl_set_*` skip a request that changes nothing.
     fn smoke_ethtool_per_op_set_hooks_follow_linux_core() -> TestResult {
         let name = Interface(crate::iface::register("per-op%d", [2, 9, 9, 9, 9, 5], send));
-        let m = Arc::new(PerOp(
+        let m = narf_lib::tcb_arena::TcbArc::new(PerOp(
             IrqSafeSpinLock::new(defaults()),
             IrqSafeSpinLock::new(Vec::new()),
         ));
@@ -4132,7 +4134,7 @@ mod tests {
     fn smoke_ethtool_per_op_gets_and_set_channels() -> TestResult {
         use core::sync::atomic::Ordering;
         let name = Interface(crate::iface::register("get-op%d", [2, 9, 9, 9, 8, 5], send));
-        let m = Arc::new(GetOps {
+        let m = narf_lib::tcb_arena::TcbArc::new(GetOps {
             settings_calls: core::sync::atomic::AtomicU32::new(0),
             wol: IrqSafeSpinLock::new(WolInfo {
                 supported: 0x21,
@@ -4273,7 +4275,7 @@ mod tests {
     fn smoke_ethtool_set_channels_xsk_busy() -> TestResult {
         use crate::bypass::{classifier, FlowKey, XdpSocket};
         let name = Interface(crate::iface::register("xsk-ch%d", [2, 9, 9, 9, 8, 6], send));
-        let m = Arc::new(GetOps {
+        let m = narf_lib::tcb_arena::TcbArc::new(GetOps {
             settings_calls: core::sync::atomic::AtomicU32::new(0),
             wol: IrqSafeSpinLock::new(WolInfo::default()),
             channels: IrqSafeSpinLock::new(Channels {
@@ -4500,7 +4502,7 @@ mod tests {
         // of it, autoneg on, 1000 full.
         let speeds: u128 = 0x3f | (1 << 47);
         let specials: u128 = (1 << ETHTOOL_LINK_MODE_AUTONEG) | (1 << ETHTOOL_LINK_MODE_TP);
-        let m = Arc::new(NlSets {
+        let m = narf_lib::tcb_arena::TcbArc::new(NlSets {
             ks: IrqSafeSpinLock::new(LinkKsettings {
                 supported: speeds | specials,
                 advertising: speeds | specials,

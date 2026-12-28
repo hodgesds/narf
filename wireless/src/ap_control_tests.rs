@@ -739,7 +739,7 @@ fn ap_authority_fences_mode_aba_receiver_replacement_and_closed_source() -> Test
     };
     crate::registry::unregister(fixture.radio.name());
     let replacement: TcbArc<dyn WirelessNetIface> =
-        Arc::new(Radio::new(fixture.radio.name.clone()));
+        TcbArc::new(Radio::new(fixture.radio.name.clone()));
     crate::registry::register(replacement);
     if replacement_guard.current() != Err(WirelessError::Denied) {
         return TestResult::Fail("same-name replacement resurrected the old AP object");

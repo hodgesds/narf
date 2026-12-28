@@ -793,7 +793,7 @@ pub mod future_heap {
 /// `narf-drivers-wireless-core::watchdog_work`: the periodic step as a task
 /// on the module's executor, holding the device weakly.
 pub mod watchdog_work {
-    use alloc::{boxed::Box, sync::Arc};
+    use alloc::boxed::Box;
     use core::{future::Future, pin::Pin};
 
     /// A device whose watchdog step runs periodically.

@@ -6,7 +6,7 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 type CollapseVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 

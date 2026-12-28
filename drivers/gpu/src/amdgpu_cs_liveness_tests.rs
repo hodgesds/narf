@@ -186,7 +186,7 @@ fn cs_kernel_dependency_wait_refuses_terminal_card() -> TestResult {
     // it need not wait for a timeout or the quarantined admission mutex.
     let result = narf_scheduler::block_on_spin(wait_kernel(
         CARD,
-        alloc::vec![Arc::new(Never) as TcbArc<dyn narf_filesystem::DrmFence>],
+        alloc::vec![TcbArc::new(Never) as TcbArc<dyn narf_filesystem::DrmFence>],
         narf_time::monotonic_ns(),
         false,
     ));

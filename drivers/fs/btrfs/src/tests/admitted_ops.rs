@@ -7,7 +7,7 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Create, write and unlink files in one transaction (and, second, with a
 /// commit every 8 files) on a small fixture until something says no. Each

@@ -7,7 +7,7 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 const PAGE: usize = 4096;
 

@@ -7,7 +7,6 @@
 //! drivers/cpuidle/sysfs.c.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::of_cpu::FdtBuilder;

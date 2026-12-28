@@ -10,7 +10,7 @@
 
 use super::*;
 use narf_filesystem::{FileOps, FsInstance};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The simulated running operation below: joined, released, done.
 static RUNNING_JOINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

@@ -1174,7 +1174,7 @@ mod tests {
         let fence_drop = Arc::new(AtomicU64::new(u64::MAX));
         {
             let _instance = enter_instance(DomainId::DRIVER_2);
-            let fence: TcbArc<dyn DrmFence> = Arc::new(TestFence(fence_drop.clone()));
+            let fence: TcbArc<dyn DrmFence> = TcbArc::new(TestFence(fence_drop.clone()));
             let mut report = |_fd: i32| Ok(());
             if scoped.install_sync_file(alloc::vec![fence], &mut report) != Ok(4) {
                 return TestResult::Fail("install_sync_file refused");

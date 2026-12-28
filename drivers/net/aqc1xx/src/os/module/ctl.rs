@@ -25,7 +25,7 @@ use narf_module_rt::sync::SpinLock;
 
 use super::ffi;
 use super::net::narf_net::iface::DeviceControl;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The type universe [`abi`] encodes (`super::nic`, `super::rss`).
 pub(crate) use super::ctl_nic as nic;

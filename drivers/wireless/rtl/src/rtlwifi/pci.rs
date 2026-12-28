@@ -1158,7 +1158,7 @@ mod provision_tests {
         if ae.attach_transport(prepared.clone()).is_err() {
             return TestResult::Fail("AE capsule refused the prepared transport");
         }
-        let native = Arc::new(super::super::interface::Device::new(
+        let native = narf_lib::tcb_arena::TcbArc::new(super::super::interface::Device::new(
             controller.name,
             prepared,
             controller.factory.as_ref().unwrap().clone(),

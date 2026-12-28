@@ -62,7 +62,7 @@ type Mounts = (TcbArc<dyn FsInstance>, TcbArc<dyn FsInstance>);
 /// A filesystem with the files `f` (owned by 5:6) and `d/g` (7:7), and `x`,
 /// whose owner 5000 the map leaves out; as itself, and ID-mapped.
 fn fixture() -> Result<Mounts, &'static str> {
-    let fs: TcbArc<dyn FsInstance> = Arc::new(MemFs::new("idmap-src"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("idmap-src"));
     let root = fs.root();
     let make = |dir: &Arc<dyn DirOps>, name: &str, uid, gid| {
         now(dir.create_with_attrs(name, 0o640, uid, gid)).map_err(|_| "creating a file failed")
@@ -328,7 +328,7 @@ kernel_test_in!("filesystem/idmap", smoke_idmap_binds_keep_the_mapping);
 /// what it can hold (`ovl_upper_mnt_idmap`). A directory it cannot hold is not
 /// copied up in part.
 fn overlay_stores_through_the_upper_mapping() -> Outcome {
-    let fs: TcbArc<dyn FsInstance> = Arc::new(MemFs::new("idmap-ovl-upper"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("idmap-ovl-upper"));
     let lower = MemFs::new("idmap-ovl-lower").root();
     for (name, id) in [("held", 100_007), ("unheld", 7)] {
         let dir = now(lower.mkdir(name)).map_err(|_| "creating a directory failed")?;

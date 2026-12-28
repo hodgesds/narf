@@ -267,7 +267,6 @@ pub fn install_entropy() {
 /// module executor that sleeps one period between steps.
 pub mod watchdog_work {
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::pin::Pin;
 

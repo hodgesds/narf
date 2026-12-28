@@ -3971,7 +3971,7 @@ fn check_shared_reservation(
     first: &Arc<dyn FileOps>,
     second: &Arc<dyn FileOps>,
 ) -> Result<(), &'static str> {
-    let fence: TcbArc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x77));
+    let fence: TcbArc<dyn narf_filesystem::DrmFence> = TcbArc::new(PendingTestFence(0x77));
     let ctx = DmaBufCtx::new(fence.clone());
     if dma_buf_ioctl(first, &ctx, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, 7) != Some(0) {
         return Err("IMPORT_SYNC_FILE(WRITE) on the PRIME dma-buf failed");
@@ -4042,7 +4042,7 @@ fn smoke_drm_virtgpu_prime_exports_share_dma_resv() -> TestResult {
     if let Err(message) = check_shared_reservation(&first, &second) {
         return TestResult::Fail(message);
     }
-    let gpu_write: TcbArc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x99));
+    let gpu_write: TcbArc<dyn narf_filesystem::DrmFence> = TcbArc::new(PendingTestFence(0x99));
     resource.dma_buf.resv.add_fence(
         gpu_write.clone(),
         narf_filesystem::dma_buf::DmaResvUsage::Write,
@@ -4068,7 +4068,7 @@ kernel_test_in!(
 fn smoke_drm_virtgpu_scanout_waits_for_pending_write() -> TestResult {
     let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x46, 4096);
     resource.dma_buf.resv.add_fence(
-        Arc::new(PendingTestFence(0xa0)),
+        TcbArc::new(PendingTestFence(0xa0)),
         narf_filesystem::dma_buf::DmaResvUsage::Write,
     );
     match crate::drm_ioctl_bridge::wait_virgl_scanout_writes(&resource) {
@@ -4117,7 +4117,7 @@ fn write_atomic_in_fence(ctx: &DmaBufCtx, flags: u32, fd: i32) {
 /// pending fences hit the bounded kernel-only fallback; TEST_ONLY validates but
 /// does not consume the fence.
 fn smoke_drm_atomic_in_fence_validation_and_wait() -> TestResult {
-    let pending: TcbArc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0xa1));
+    let pending: TcbArc<dyn narf_filesystem::DrmFence> = TcbArc::new(PendingTestFence(0xa1));
     let ctx = DmaBufCtx::with_len(128, pending);
 
     write_atomic_in_fence(&ctx, 0, 7);
@@ -5177,7 +5177,7 @@ fn smoke_drm_navi48_dumb_buffers_scan_out_of_vram() -> TestResult {
         || handle == a.handle
         || !gem
             .object(handle)
-            .is_some_and(|o| narf_lib::tcb_arena::TcbArc::ptr_eq(&o, &object_a))
+            .is_some_and(|o| TcbArc::ptr_eq(&o, &object_a))
         || u32::from_le_bytes(arg[4..8].try_into().unwrap()) != 200
         || u32::from_le_bytes(arg[36..40].try_into().unwrap()) != 1024
     {

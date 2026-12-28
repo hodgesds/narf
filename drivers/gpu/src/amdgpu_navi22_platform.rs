@@ -4358,7 +4358,7 @@ mod tests {
                 _: &'a crate::amdgpu_vm::VmState,
                 _: &'a Submission,
                 _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-                _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
+                _: &'a [narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>],
             ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
                 Box::pin(async { Err(FsError::NoDevice) })
             }

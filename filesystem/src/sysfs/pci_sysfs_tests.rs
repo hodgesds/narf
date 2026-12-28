@@ -10,7 +10,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::pci_resources::{IORESOURCE_IO, IORESOURCE_MEM, IORESOURCE_PREFETCH};

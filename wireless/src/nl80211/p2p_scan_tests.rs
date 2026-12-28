@@ -17,7 +17,7 @@ fn reply_attr(reply: &GenlReply, kind: u16) -> Option<Vec<u8>> {
 }
 
 fn smoke_nl80211_wdev_scan_routing_keeps_ifindex_scans() -> TestResult {
-    let iface: TcbArc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(InterfaceStub {
         name: "nlwifi-wscan",
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),

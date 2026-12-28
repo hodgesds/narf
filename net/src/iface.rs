@@ -6396,7 +6396,6 @@ mod zc_tx_tests {
     kernel_test_in!("net/iface", smoke_iface_zero_copy_tx_acquire);
 
     fn smoke_iface_zero_copy_tx_pools_preserve_queue_affinity() -> TestResult {
-        use alloc::sync::Arc;
         use narf_lib::id::DomainId;
 
         let name = register("zc-queues-selftest", [2, 0, 0, 0, 0, 2], dummy_send);
@@ -6408,7 +6407,7 @@ mod zc_tx_tests {
         enable_zero_copy_tx_pools(
             &name,
             dummy_send_frame,
-            alloc::vec![Arc::clone(&q0), Arc::clone(&q1)],
+            alloc::vec![TcbArc::clone(&q0), TcbArc::clone(&q1)],
             16,
         );
 
@@ -6440,7 +6439,6 @@ mod zc_tx_tests {
     );
 
     fn smoke_iface_zero_copy_tx_ipv4_flow_affinity() -> TestResult {
-        use alloc::sync::Arc;
         use narf_lib::id::DomainId;
 
         let name = register("zc-flow-selftest", [2, 0, 0, 0, 0, 3], dummy_send);
@@ -6452,7 +6450,7 @@ mod zc_tx_tests {
         enable_zero_copy_tx_pools_with_affinity(
             &name,
             dummy_send_frame,
-            alloc::vec![Arc::clone(&q0), Arc::clone(&q1)],
+            alloc::vec![TcbArc::clone(&q0), TcbArc::clone(&q1)],
             16,
             true,
         );
@@ -6490,7 +6488,6 @@ mod zc_tx_tests {
     /// even when its flow hash names another queue, and an empty bound pool
     /// is backpressure, never a buffer borrowed from another queue's ring.
     fn smoke_iface_zero_copy_tx_bound_queue_pool() -> TestResult {
-        use alloc::sync::Arc;
         use narf_lib::id::DomainId;
 
         let name = register("zc-bound-selftest", [2, 0, 0, 0, 0, 4], dummy_send);
@@ -6502,7 +6499,7 @@ mod zc_tx_tests {
         enable_zero_copy_tx_pools_with_affinity(
             &name,
             dummy_send_frame,
-            alloc::vec![Arc::clone(&q0), Arc::clone(&q1)],
+            alloc::vec![TcbArc::clone(&q0), TcbArc::clone(&q1)],
             16,
             true,
         );
@@ -6718,7 +6715,7 @@ mod device_control_tests {
         let group = [0x33, 0x33, 0, 0, 0, 9];
         for unicast_filter in [false, true] {
             let name = register("ctl-flt%d", [2, 0, 0, 0, 0, 8], send);
-            let model = Arc::new(FilterModel {
+            let model = narf_lib::tcb_arena::TcbArc::new(FilterModel {
                 unicast_filter,
                 promiscuous: AtomicBool::new(false),
             });
@@ -6759,7 +6756,7 @@ mod device_control_tests {
 
     fn smoke_iface_device_control_commit_reject_and_reentrancy() -> TestResult {
         let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
-        let model = Arc::new(ControlModel {
+        let model = narf_lib::tcb_arena::TcbArc::new(ControlModel {
             name: name.clone(),
             observed: IrqSafeSpinLock::new(None),
             reentrant_rejected: core::sync::atomic::AtomicBool::new(false),
@@ -6888,7 +6885,7 @@ mod device_control_tests {
         let run = |mtu: bool| {
             let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
             let ifindex = ifindex_of(&name).unwrap_or(0);
-            let model = Arc::new(JoinsMeanwhile {
+            let model = narf_lib::tcb_arena::TcbArc::new(JoinsMeanwhile {
                 ifindex,
                 joined: IrqSafeSpinLock::new(None),
                 seen: IrqSafeSpinLock::new(Vec::new()),

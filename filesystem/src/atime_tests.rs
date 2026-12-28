@@ -182,7 +182,7 @@ kernel_test_in!(
 /// `atime_needs_update` leaves an inode alone whose owner the mount does not
 /// know.
 fn smoke_atime_idmapped_owner_must_be_known() -> TestResult {
-    let fs: TcbArc<dyn FsInstance> = Arc::new(MemFs::new("atime-idmap"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("atime-idmap"));
     let root = fs.root();
     for (name, uid) in [("known", 5), ("unknown", 5000)] {
         if now(root.create_with_attrs(name, 0o640, uid, uid)).is_err() {

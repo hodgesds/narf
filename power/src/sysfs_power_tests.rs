@@ -5,7 +5,6 @@
 //! `/sys/power` formats against Linux `kernel/power/{main,hibernate}.c`.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;

@@ -330,7 +330,7 @@ impl Public {
         let name = name
             .map(alloc::string::String::from)
             .unwrap_or_else(|| narf_net::iface::reserve_name("r89mon%d").into());
-        let device = Arc::new(interface::Device::new_selected(
+        let device = TcbArc::new(interface::Device::new_selected(
             &name,
             OWN,
             lifecycle.clone(),
@@ -407,7 +407,7 @@ fn public_capture() -> Result<(), &'static str> {
     let desired = Desired::new();
     let lifecycle = Arc::new(Lifecycle::new(Driver::new()));
     let name = narf_net::iface::reserve_name("r89mon-pending%d");
-    let old = Arc::new(interface::Device::new_selected(
+    let old = TcbArc::new(interface::Device::new_selected(
         name,
         OWN,
         lifecycle.clone(),
