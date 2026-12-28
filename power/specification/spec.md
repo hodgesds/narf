@@ -2550,9 +2550,9 @@ in its suspend to keep the power of its function to itself. The kinds:
 | --- | --- |
 | PCIe port or event collector (not with `pcie_ports=compat`) | `narf_bus::pcie_port::{suspend_services, resume_noirq_services, resume_services}`, saved, D3 with `bridge_d3` |
 | with a registration of a driver | saved, `pci_prepare_to_sleep`; left alone when the driver put it into a low-power state |
-| without one | bus mastering off, saved, stays in D0 (`pci_pm_default_suspend`) |
+| without one: no driver, or one that has no PM callbacks in Linux either (`cxgb4`, `enic`) | bus mastering off, saved, stays in D0 (`pci_pm_default_suspend`) |
 | without one, but its driver put it into a low-power state through `driver_pm` | left alone, its ports may enter D3 |
-| without one, but its driver still masters the bus | left alone in D0, its ports too |
+| without one, but Linux has callbacks for its driver, and it still masters the bus | left alone in D0, its ports too |
 | display class with a driver | the driver's; its ports stay in D0 while it is in D0 |
 
 `bridge_d3` (`pci_bridge_d3_possible`, `pci_bridge_d3_update`): a root,
