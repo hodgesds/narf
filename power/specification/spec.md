@@ -2602,6 +2602,8 @@ when they do not come up, they are disconnected and nothing touches their
 power again. `pci_fixup` holds the quirks that change a function's sleep: D3hot
 and D3cold delays, `PCI_DEV_FLAGS_NO_D3`, PME states that do not work, and
 `amd_rp_pme_suspend` for the USB4 routers of Rembrandt, Phoenix and Hawk Point.
+It also has `quirk_apple_poweroff_thunderbolt`, which cuts the power of the
+Cactus Ridge controller of a Mac in S3 and S4 by methods of the firmware.
 The firmware may shorten both delays (`pci_acpi_optimize_delay`: `_DSM`
 functions 8 of the host bridge and 9 of the function). The fixups that write
 registers again after a sleep run from `narf_bus::pci_fixup`, for every function

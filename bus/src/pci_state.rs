@@ -705,6 +705,11 @@ pub fn is_switch_downstream_port(device: &BusDevice) -> bool {
     pci_cfg::pcie_type(device) == Some(port_type::DOWNSTREAM)
 }
 
+/// Whether the function is the upstream port of a switch.
+pub fn is_switch_upstream_port(device: &BusDevice) -> bool {
+    pci_cfg::pcie_type(device) == Some(port_type::UPSTREAM)
+}
+
 /// Read [`PortPower`] of `device`.
 pub fn port_power(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> PortPower {
     const EXT_VNDR: u16 = 0x0b;

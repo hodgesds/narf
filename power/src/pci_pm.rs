@@ -1616,6 +1616,7 @@ impl PciDevPm {
             self.pci_pm_set_unknown_state();
             self.quiesce_ehci();
         }
+        crate::pci_fixup::suspend_late(&self.cap, &self.device);
     }
 
     /// `pci_pm_poweroff_noirq` after the driver's `.poweroff_noirq`.
@@ -1623,6 +1624,7 @@ impl PciDevPm {
         if !self.pci_pm_suspend_noirq_common() {
             self.quiesce_ehci();
         }
+        crate::pci_fixup::suspend_late(&self.cap, &self.device);
     }
 
     /// Some firmware takes a set Command register of an EHCI controller for a
