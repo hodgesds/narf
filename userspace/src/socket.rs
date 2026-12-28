@@ -774,10 +774,26 @@ impl SocketFile {
             return None;
         }
         if corked || flags & MSG_MORE != 0 {
-            let mut o = self.options.lock();
-            if o.ext.udp_cork_buf.len() + buf.len() > narf_net::udp_cork::MAX_UDP_PAYLOAD {
-                return Some(SocketOpResult::Err(SockError::MsgSize));
-            }
+            // A longer buffer, allocated with the lock free.
+            let mut longer = Vec::new();
+            let mut o = loop {
+                let mut o = self.options.lock();
+                let corked = &mut o.ext.udp_cork_buf;
+                let need = corked.len() + buf.len();
+                if need > narf_net::udp_cork::MAX_UDP_PAYLOAD {
+                    return Some(SocketOpResult::Err(SockError::MsgSize));
+                }
+                if need <= corked.capacity() {
+                    break o;
+                }
+                if need <= longer.capacity() {
+                    longer.append(corked);
+                    core::mem::swap(corked, &mut longer);
+                    break o;
+                }
+                drop(o);
+                longer.reserve(need.max(2 * longer.capacity()));
+            };
             if o.ext.udp_cork_buf.is_empty() {
                 o.ext.udp_cork_addr = addr.cloned();
             }
@@ -3753,17 +3769,16 @@ impl SocketFile {
         }
         // Not before there is room: a send that waits comes here once.
         self.broadcast_netlink_user(buf, destination, sender_cred);
-        target
-            .netlink_user_inbox
-            .lock()
-            .push_back(NetlinkUserPacket {
-                payload: buf.to_vec(),
-                sender_portid: sender,
-                sender_cred,
-                group: 0,
-                group_mask: 0,
-                nsid: None,
-            });
+        // Copied before the inbox is locked: it is as long as the caller likes.
+        let packet = NetlinkUserPacket {
+            payload: buf.to_vec(),
+            sender_portid: sender,
+            sender_cred,
+            group: 0,
+            group_mask: 0,
+            nsid: None,
+        };
+        target.netlink_user_inbox.lock().push_back(packet);
         // Durable targeted wake: fire BOTH the target's `uevent_readiness` cell
         // (a NetlinkUevent monitor arms this one — the load-bearing logind
         // group-2 sd-device case, whose broadcast lands in this inbox) AND its
@@ -3839,17 +3854,15 @@ impl SocketFile {
                 target.netlink_overrun();
                 continue;
             }
-            target
-                .netlink_user_inbox
-                .lock()
-                .push_back(NetlinkUserPacket {
-                    payload: buf.to_vec(),
-                    sender_portid: sender,
-                    sender_cred,
-                    group,
-                    group_mask,
-                    nsid: origin.nsid,
-                });
+            let packet = NetlinkUserPacket {
+                payload: buf.to_vec(),
+                sender_portid: sender,
+                sender_cred,
+                group,
+                group_mask,
+                nsid: origin.nsid,
+            };
+            target.netlink_user_inbox.lock().push_back(packet);
             // Durable, targeted, lost-wake-proof wake on ARRIVAL. Fire BOTH the
             // target's `uevent_readiness` cell — armed by a NetlinkUevent
             // monitor's epoll registration (`Arm::Uevent`); the load-bearing
@@ -11909,6 +11922,7 @@ impl SocketFile {
 
     fn deliver_icmp6_loopback(&self, buf: &[u8], dest: ([u8; 16], u16, u32)) -> SocketOpResult {
         let limit = self.options.lock().rcvbuf as usize;
+        let payload = buf.to_vec();
         let mut state = self.state.lock();
         if let SocketState::Inet6Raw {
             inbox, rx_bytes, ..
@@ -11927,7 +11941,7 @@ impl SocketFile {
                 destination: dest.0,
                 hop_limit: 64,
                 traffic_class: 0,
-                payload: buf.to_vec(),
+                payload,
                 gso_size: 0,
                 tstamp_ns: rx_tstamp_now_ns(),
                 hwtstamp_ns: None,

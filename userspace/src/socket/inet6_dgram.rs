@@ -1391,6 +1391,7 @@ pub(super) fn deliver_wire(
         return false;
     };
     target.udp_save_rxhash();
+    let kept = payload.to_vec();
     let mut state = target.state.lock();
     let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state else {
         return false;
@@ -1408,7 +1409,7 @@ pub(super) fn deliver_wire(
         destination: dst_ip,
         hop_limit: i32::from(meta.ttl),
         traffic_class: meta.tos,
-        payload: payload.to_vec(),
+        payload: kept,
         gso_size: 0,
         tstamp_ns: super::rx_tstamp_now_ns(),
         hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),

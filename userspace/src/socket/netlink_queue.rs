@@ -330,8 +330,9 @@ impl SocketFile {
             return false;
         }
         let truesize = skb_truesize(message.len(), 0);
+        let message = message.to_vec();
         if let Some(queue) = self.state.lock().netlink_queue() {
-            queue.push_back(message.to_vec());
+            queue.push_back(message);
             let mut origins = self.netlink_reply_groups.lock();
             origins.push_back((origin, truesize));
         } else {
