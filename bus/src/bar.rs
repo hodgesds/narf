@@ -113,7 +113,7 @@ mod probe_tests;
 #[path = "bar_fixture.rs"]
 mod fixture;
 #[cfg(feature = "test-ram-bars")]
-pub use fixture::{__test_ram_bars, TestRamBars};
+pub use fixture::{TestRamBars, __test_ram_bars};
 
 trait Config {
     fn read16(&mut self, offset: u64) -> u16;
