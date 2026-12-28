@@ -42,13 +42,20 @@
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::task::{Context, Poll};
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::{TcbMap, TcbQueue};
 
 use narf_lib::byte_queue::ByteQueue;
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+
+use narf_scheduler::narf_time::hrtimer::{
+    hrtimer_start_range_ns, ClockId, HrTimer, HrtimerMode, HrtimerRestart,
+};
 
 use crate::iface::DevUid;
 use crate::netdev_notifier as nn;
@@ -149,6 +156,7 @@ pub mod errno {
     pub const EMSGSIZE: i32 = 90;
     pub const EPERM: i32 = 1;
     pub const EACCES: i32 = 13;
+    pub const ECOMM: i32 = 70;
     pub const EPROTO: i32 = 71;
     pub const EBADMSG: i32 = 74;
     pub const EILSEQ: i32 = 84;
@@ -535,13 +543,21 @@ pub fn register_device(
     Ok((name, ifindex))
 }
 
-/// What the protocols do when a device leaves (`raw_notify`,
-/// `bcm_notify`, `isotp_notify`, `j1939_netdev_notify`), by its
-/// end or a move to another network namespace, and when one
-/// arrives by a move.
+/// What the protocols do when a device is taken down or
+/// leaves (`raw_notify`, `bcm_notify`, `isotp_notify`,
+/// `j1939_netdev_notify`), by its end or a move to another
+/// network namespace, and when one arrives by a move.
 fn can_netdev_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     let dev = info.dev;
     if dev.hatype() != ARPHRD_CAN || dev.net_ns_id != 0 {
+        return nn::NOTIFY_DONE;
+    }
+    if event == nn::NETDEV_DOWN {
+        // `j1939_ecu_unmap_all`.
+        J1939_CLAIMS.lock().retain(|c| c.ifindex != dev.ifindex);
+        for sock in live_socks() {
+            sock.device_down(dev.ifindex);
+        }
         return nn::NOTIFY_DONE;
     }
     let number = match event {
@@ -808,8 +824,11 @@ pub mod isotp {
     pub const WAIT_TX_DONE: u32 = 0x0400;
     pub const SF_BROADCAST: u32 = 0x0800;
     pub const CF_BROADCAST: u32 = 0x1000;
-    /// Every defined flag bit.
-    pub const FLAG_MASK: u32 = 0x1fff;
+    pub const DYN_FC_PARMS: u32 = 0x2000;
+
+    /// `CAN_ISOTP_FRAME_TXTIME_ZERO`: the `frame_txtime` that
+    /// means none; 0 leaves it as it is.
+    pub const FRAME_TXTIME_ZERO: u32 = 0xffff_ffff;
 }
 
 /// `struct can_isotp_options`.
@@ -827,7 +846,7 @@ impl Default for IsotpOptions {
     fn default() -> Self {
         Self {
             flags: 0,
-            frame_txtime: 0,
+            frame_txtime: ISOTP_FRAME_TXTIME_NS,
             ext_address: 0,
             txpad_content: 0xcc,
             rxpad_content: 0xcc,
@@ -913,18 +932,35 @@ fn now_ns() -> u64 {
     monotonic_ns()
 }
 
+/// The socket that sent a frame (`can_skb_prv` and the uid of
+/// `can_set_skb_uid`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Origin {
+    /// [`CanSock::id`].
+    sock: u64,
+    /// By which the socket knows the frame's echo, 0 when it
+    /// does not wait for it.
+    uid: u32,
+}
+
+impl From<u64> for Origin {
+    fn from(sock: u64) -> Self {
+        Self { sock, uid: 0 }
+    }
+}
+
 /// A frame a protocol state machine wants on the wire:
-/// `(ifindex, frame, origin socket id)`. State machines
+/// `(ifindex, frame, origin)`. State machines
 /// collect these under their socket lock and the caller
 /// transmits them after dropping it, so a local peer's
 /// response (ISO-TP flow control, a J1939 CTS) never
 /// re-enters a held lock.
-type TxAction = (u32, CanFrame, Option<u64>);
+type TxAction = (u32, CanFrame, Option<Origin>);
 
 /// Transmit one frame to a device and loop it back to local
 /// sockets, as `can_send` does. The shared tail of every
 /// protocol's send path.
-fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<u64>) -> Result<(), i32> {
+fn transmit_frame(ifindex: u32, frame: &CanFrame, origin: Option<Origin>) -> Result<(), i32> {
     frame.validate_tx()?;
     let (device, fd_capable, up) = {
         let devices = DEVICES.lock();
@@ -1073,8 +1109,7 @@ fn j1939_give_up(ifindex: u32) {
 
 // The protocol timer: one delayed work item ticking every
 // socket with an armed deadline (BCM cyclic TX / RX
-// timeout and throttle, ISO-TP separation and flow-control
-// timeouts, J1939 TP/ETP pacing and timeouts, address
+// timeout and throttle, J1939 TP/ETP pacing and timeouts, address
 // claim validation). Armed on demand, disarmed when no
 // socket has a deadline.
 static TIMER_ARMED: AtomicBool = AtomicBool::new(false);
@@ -1116,6 +1151,7 @@ pub fn tick(now: u64) {
     for sock in live_socks() {
         actions.extend(sock.tick(now));
         any_timer |= sock.has_timer();
+        sock.arm_isotp();
     }
     // Address claims validate on the same tick.
     validate_claims(now);
@@ -1502,7 +1538,7 @@ impl CanSock {
         self.wake_readers();
         let mut result = Ok(buf.len());
         for frame in direct {
-            if let Err(e) = transmit_frame(ifindex, &frame, Some(self.id)) {
+            if let Err(e) = transmit_frame(ifindex, &frame, Some(self.id.into())) {
                 // TX_SEND reports the failure; a cyclic task
                 // stays armed and its timer retries.
                 if head.opcode == bcm::TX_SEND {
@@ -1612,7 +1648,7 @@ fn bcm_offer(state: &mut BcmState, ifindex: u32, frame: &CanFrame, now: u64) -> 
     messages
 }
 
-fn bcm_tick(state: &mut BcmState, now: u64, origin: u64) -> (Vec<TxAction>, Vec<CanMessage>) {
+fn bcm_tick(state: &mut BcmState, now: u64, origin: Origin) -> (Vec<TxAction>, Vec<CanMessage>) {
     let mut actions = Vec::new();
     let mut messages = Vec::new();
     let Some(ifindex) = state.connected_ifindex else {
@@ -1718,75 +1754,188 @@ fn bcm_has_timer(state: &BcmState) -> bool {
 
 // ── CAN_ISOTP: ISO 15765-2 transport ─────────────────────────────
 
-/// Flow-control / consecutive-frame timeout (`N_Bs`/`N_Cr`
-/// in ISO 15765-2; Linux uses one second).
-const ISOTP_TIMEOUT_NS: u64 = 1_000_000_000;
+/// `ISOTP_FC_TIMEOUT`: how long either side waits for the
+/// other one's next frame.
+const ISOTP_FC_TIMEOUT_NS: u64 = 1_000_000_000;
+/// `ISOTP_ECHO_TIMEOUT`: how long a frame may take to go out.
+const ISOTP_ECHO_TIMEOUT_NS: u64 = 2_000_000_000;
 /// `max_pdu_size` as it is unless the module is told otherwise
 /// (`DEFAULT_MAX_PDU_SIZE`): the longest message sent or
 /// received. The wire format (FD escape length) admits far more.
 const ISOTP_MAX_PAYLOAD: usize = 8300;
-/// How many consecutive frames are built at once, with the
-/// socket's lock held. The timer goes on with the others.
-const ISOTP_BURST: usize = 64;
+/// `MAX_12BIT_PDU_SIZE`.
+const ISOTP_MAX_12BIT: usize = 4095;
+/// `CAN_ISOTP_DEFAULT_FRAME_TXTIME`.
+const ISOTP_FRAME_TXTIME_NS: u32 = 50_000;
+/// `CAN_ISOTP_DEFAULT_PAD_CONTENT`.
+const ISOTP_PAD_CONTENT: u8 = 0xcc;
+/// `ISOTP_TX_RESULT_SLOTS`.
+const ISOTP_RESULTS: usize = 4;
 
+// N_PCI types, in the high half of the PCI byte.
+const N_PCI_SF: u8 = 0x00;
+const N_PCI_FF: u8 = 0x10;
+const N_PCI_CF: u8 = 0x20;
+const N_PCI_FC: u8 = 0x30;
+
+// Flow status of a flow control frame.
+const ISOTP_FC_CTS: u8 = 0;
+const ISOTP_FC_WT: u8 = 1;
+const ISOTP_FC_OVFLW: u8 = 2;
+/// `FC_CONTENT_SZ`: flow status, block size and STmin.
+const ISOTP_FC_LEN: usize = 3;
+
+/// `so->tx.state` while there is a transfer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IsotpTxPhase {
+    /// `ISOTP_WAIT_FIRST_FC`.
+    FirstFc,
+    /// `ISOTP_WAIT_FC`.
+    Fc,
+    /// `ISOTP_SENDING`.
+    Sending,
+}
+
+/// The message being sent. One of its frames is on its way at
+/// a time: the echo of a frame, which comes when the
+/// controller has taken it, is what sends the next.
 struct IsotpTx {
     data: Vec<u8>,
-    offset: usize,
-    seq: u8,
-    block_remaining: Option<u32>,
-    stmin_ns: u64,
-    wait_fc: bool,
+    idx: usize,
+    sn: u8,
+    phase: IsotpTxPhase,
+    /// Consecutive frames since the last flow control.
+    bs: u32,
+    /// How many the peer takes before the next one, 0 for all.
+    fc_bs: u8,
+    /// `tx_gap`: the least time between two of them.
+    gap_ns: u64,
+    /// `cfecho`: the [`Origin::uid`] of the frame that is on
+    /// its way, 0 for none.
+    echo: u32,
+    /// `txtimer` and `echotimer`: when to give up.
     deadline: Option<u64>,
+    /// `txfrtimer`: when to send the next frame.
+    send_at: Option<u64>,
 }
 
 struct IsotpRx {
     data: Vec<u8>,
     total: usize,
-    seq: u8,
-    since_fc: u32,
+    ll_dl: usize,
+    sn: u8,
+    /// Consecutive frames since the last flow control.
+    bs: u32,
+    /// When the last one came, 0 after a flow control.
     last_cf_ns: u64,
-    deadline: Option<u64>,
+    deadline: u64,
 }
 
-#[derive(Default)]
 struct IsotpState {
+    /// [`CanSock::id`].
+    sock: u64,
     bound: Option<CanAddr>,
     opts: IsotpOptions,
     fc: IsotpFcOptions,
     ll: IsotpLlOptions,
-    tx_stmin_us: u32,
-    rx_stmin_us: u32,
+    frame_txtime_ns: u32,
+    tx_stmin_ns: u32,
+    rx_stmin_ns: u32,
     tx: Option<IsotpTx>,
     rx: Option<IsotpRx>,
+    /// The number of the last message sent.
+    tx_gen: u32,
+    /// What became of the last few: number and errno, 0 for
+    /// one that was sent whole.
+    tx_results: [(u32, i32); ISOTP_RESULTS],
+}
+
+/// What a frame or a timer makes an ISO-TP socket do.
+#[derive(Default)]
+struct IsotpOut {
+    actions: Vec<TxAction>,
+    messages: Vec<CanMessage>,
+    /// `sk_err`.
+    error: Option<i32>,
+}
+
+/// `padlen`: the shortest frame that `len` bytes fit in, of
+/// at least 8.
+fn isotp_padlen(len: usize) -> usize {
+    [8, 12, 16, 20, 24, 32, 48]
+        .into_iter()
+        .find(|size| len <= *size)
+        .unwrap_or(CANFD_MAX_DLEN)
+}
+
+/// The time that STmin `stmin` of a flow control says; a
+/// reserved value is the longest (ISO 15765-2).
+fn isotp_stmin_ns(stmin: u8) -> u64 {
+    match stmin {
+        0x00..=0x7f => u64::from(stmin) * 1_000_000,
+        0xf1..=0xf9 => u64::from(stmin - 0xf0) * 100_000,
+        _ => 0x7f * 1_000_000,
+    }
+}
+
+/// `can_set_skb_uid`: a number for a frame whose echo is
+/// waited for, never 0.
+fn next_frame_uid() -> u32 {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let uid = LAST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if uid != 0 {
+            return uid;
+        }
+    }
 }
 
 impl IsotpState {
+    fn new(sock: u64) -> Self {
+        Self {
+            sock,
+            bound: None,
+            opts: IsotpOptions::default(),
+            fc: IsotpFcOptions::default(),
+            ll: IsotpLlOptions::default(),
+            frame_txtime_ns: ISOTP_FRAME_TXTIME_NS,
+            tx_stmin_ns: 0,
+            rx_stmin_ns: 0,
+            tx: None,
+            rx: None,
+            tx_gen: 0,
+            tx_results: [(0, 0); ISOTP_RESULTS],
+        }
+    }
+
+    fn has(&self, flag: u32) -> bool {
+        self.opts.flags & flag != 0
+    }
+
+    /// The bytes before the PCI: the extended address.
     fn ext_len(&self) -> usize {
-        usize::from(self.opts.flags & isotp::EXTEND_ADDR != 0)
+        usize::from(self.has(isotp::EXTEND_ADDR))
     }
 
     fn is_fd(&self) -> bool {
         self.ll.mtu == CANFD_MTU as u8
     }
 
-    /// Build one link-layer frame carrying `pci_and_data`
-    /// (extended-address byte already included by caller
-    /// position 0 when enabled), padded per TX_PADDING.
-    fn frame(&self, can_id: u32, pci_and_data: &[u8]) -> CanFrame {
-        let mut data = [0u8; CANFD_MAX_DLEN];
-        let mut len = pci_and_data.len().min(CANFD_MAX_DLEN);
-        data[..len].copy_from_slice(&pci_and_data[..len]);
-        if self.opts.flags & isotp::TX_PADDING != 0 && len < self.ll.tx_dl as usize {
-            for byte in &mut data[len..self.ll.tx_dl as usize] {
-                *byte = self.opts.txpad_content;
-            }
-            len = self.ll.tx_dl as usize;
+    /// `!isotp_register_rxid`: such a socket only sends.
+    fn is_broadcast(&self) -> bool {
+        self.has(isotp::SF_BROADCAST | isotp::CF_BROADCAST)
+    }
+
+    /// The first `len` of `data` as a frame of this socket.
+    fn frame(&self, can_id: u32, len: usize, mut data: [u8; CANFD_MAX_DLEN]) -> CanFrame {
+        if self.ext_len() == 1 {
+            data[0] = self.opts.ext_address;
         }
         CanFrame {
             can_id,
             len: len as u8,
             flags: if self.is_fd() {
-                CANFD_FDF | self.ll.tx_flags
+                CANFD_FDF | (self.ll.tx_flags & (CANFD_BRS | CANFD_ESI))
             } else {
                 0
             },
@@ -1794,418 +1943,684 @@ impl IsotpState {
         }
     }
 
-    fn fc_frame(&self, status: u8) -> Option<CanFrame> {
-        let bound = self.bound?;
-        if bound.tx_id == NO_CAN_ID || self.opts.flags & isotp::LISTEN_MODE != 0 {
+    /// `isotp_fill_dataframe`: a frame with as much of
+    /// `payload` as it has room for behind the first `pcilen`
+    /// bytes, and how much that is.
+    fn data_frame(&self, can_id: u32, pcilen: usize, payload: &[u8]) -> (CanFrame, usize) {
+        let space = usize::from(self.ll.tx_dl).saturating_sub(pcilen);
+        let taken = payload.len().min(space);
+        let mut len = pcilen + taken;
+        let mut data = [0u8; CANFD_MAX_DLEN];
+        if taken < space {
+            if self.has(isotp::TX_PADDING) {
+                len = isotp_padlen(len);
+                data[..len].fill(self.opts.txpad_content);
+            } else if len > CAN_MAX_DLEN {
+                // "mandatory padding for CAN FD frames"
+                len = isotp_padlen(len);
+                data[..len].fill(ISOTP_PAD_CONTENT);
+            }
+        }
+        data[pcilen..pcilen + taken].copy_from_slice(&payload[..taken]);
+        (self.frame(can_id, len, data), taken)
+    }
+
+    /// The first or only frame of `payload`, whether it is the
+    /// only one, and how much it has of it. `None` for a
+    /// message that has to fit in one frame and does not.
+    fn first_frame(&self, can_id: u32, payload: &[u8]) -> Option<(CanFrame, bool, usize)> {
+        let ae = self.ext_len();
+        let tx_dl = usize::from(self.ll.tx_dl);
+        let size = payload.len();
+        // "take care of a potential SF_DL ESC offset for TX_DL > 8"
+        let escape = usize::from(tx_dl > CAN_MAX_DLEN);
+        if size <= tx_dl - 1 - ae - escape {
+            // "SF_DL ESC offset optimization"
+            let escape = if size < CAN_MAX_DLEN - ae { 0 } else { escape };
+            let (mut frame, taken) = self.data_frame(can_id, 1 + ae + escape, payload);
+            if escape == 0 {
+                // `N_PCI_SF` is 0.
+                frame.data[ae] = size as u8;
+            } else {
+                frame.data[ae] = N_PCI_SF;
+                frame.data[ae + 1] = size as u8;
+            }
+            return Some((frame, true, taken));
+        }
+        if self.has(isotp::SF_BROADCAST) {
             return None;
         }
-        let mut pci = alloc::vec![0u8; self.ext_len()];
-        if self.ext_len() == 1 {
-            pci[0] = self.opts.ext_address;
-        }
-        pci.extend_from_slice(&[0x30 | status, self.fc.bs, self.fc.stmin]);
-        Some(self.frame(bound.tx_id, &pci))
-    }
-}
-
-fn isotp_stmin_ns(stmin: u8) -> u64 {
-    match stmin {
-        0x00..=0x7f => stmin as u64 * 1_000_000,
-        0xf1..=0xf9 => (stmin as u64 - 0xf0) * 100_000,
-        _ => 0,
-    }
-}
-
-/// Send as many consecutive frames as block size and
-/// separation time allow at `now`.
-fn isotp_tx_pump(state: &mut IsotpState, now: u64) -> Vec<CanFrame> {
-    let mut frames = Vec::new();
-    let Some(bound) = state.bound else {
-        return frames;
-    };
-    let ext = state.ext_len();
-    let ext_address = state.opts.ext_address;
-    let capacity = (state.ll.tx_dl as usize).saturating_sub(1 + ext);
-    loop {
-        let pci = {
-            let Some(tx) = &mut state.tx else {
-                break;
-            };
-            if tx.wait_fc || tx.offset >= tx.data.len() {
-                break;
-            }
-            if tx.block_remaining == Some(0) {
-                tx.wait_fc = true;
-                tx.deadline = Some(now.saturating_add(ISOTP_TIMEOUT_NS));
-                break;
-            }
-            if !frames.is_empty() && tx.stmin_ns > 0 {
-                tx.deadline = Some(now.saturating_add(tx.stmin_ns));
-                break;
-            }
-            if frames.len() >= ISOTP_BURST {
-                tx.deadline = Some(now);
-                break;
-            }
-            let take = capacity.min(tx.data.len() - tx.offset);
-            let mut pci = alloc::vec![0u8; ext];
-            if ext == 1 {
-                pci[0] = ext_address;
-            }
-            pci.push(0x20 | (tx.seq & 0x0f));
-            pci.extend_from_slice(&tx.data[tx.offset..tx.offset + take]);
-            tx.offset += take;
-            tx.seq = (tx.seq + 1) & 0x0f;
-            if let Some(block) = &mut tx.block_remaining {
-                *block = block.saturating_sub(1);
-            }
-            pci
+        // `isotp_create_fframe`.
+        let mut data = [0u8; CANFD_MAX_DLEN];
+        let pci = if size > ISOTP_MAX_12BIT {
+            data[ae] = N_PCI_FF;
+            data[ae + 2..ae + 6].copy_from_slice(&(size as u32).to_be_bytes());
+            6
+        } else {
+            data[ae] = N_PCI_FF | (size >> 8) as u8;
+            data[ae + 1] = size as u8;
+            2
         };
-        frames.push(state.frame(bound.tx_id, &pci));
-        if state
-            .tx
-            .as_ref()
-            .is_some_and(|tx| tx.offset >= tx.data.len())
-        {
-            state.tx = None;
-            break;
+        let start = ae + pci;
+        let taken = tx_dl - start;
+        data[start..tx_dl].copy_from_slice(&payload[..taken]);
+        Some((self.frame(can_id, tx_dl, data), false, taken))
+    }
+
+    /// `isotp_send_fc`. A classic frame of it is padded to 8
+    /// bytes, as one of CAN FD is.
+    fn send_fc(&mut self, status: u8) -> Option<TxAction> {
+        let bound = self.bound?;
+        let ae = self.ext_len();
+        let mut data = [0u8; CANFD_MAX_DLEN];
+        let mut len = ae + ISOTP_FC_LEN;
+        if self.has(isotp::TX_PADDING) {
+            len = CAN_MAX_DLEN;
+            data[..len].fill(self.opts.txpad_content);
+        }
+        data[ae] = N_PCI_FC | status;
+        data[ae + 1] = self.fc.bs;
+        data[ae + 2] = self.fc.stmin;
+        if let Some(rx) = &mut self.rx {
+            rx.bs = 0;
+            rx.last_cf_ns = 0;
+        }
+        let frame = self.frame(bound.tx_id, len, data);
+        Some((bound.ifindex, frame, Some(Origin::from(self.sock))))
+    }
+
+    /// `isotp_send_cframe`: the next consecutive frame, whose
+    /// echo is waited for from now on.
+    fn send_cframe(&mut self, now: u64) -> Option<TxAction> {
+        let bound = self.bound?;
+        let mut tx = self.tx.take()?;
+        let ae = self.ext_len();
+        let (mut frame, taken) = self.data_frame(bound.tx_id, 1 + ae, &tx.data[tx.idx..]);
+        frame.data[ae] = N_PCI_CF | tx.sn;
+        let uid = next_frame_uid();
+        tx.idx += taken;
+        tx.sn = (tx.sn + 1) % 16;
+        tx.bs += 1;
+        tx.echo = uid;
+        tx.send_at = None;
+        tx.deadline = Some(now.saturating_add(ISOTP_ECHO_TIMEOUT_NS));
+        self.tx = Some(tx);
+        let origin = Origin {
+            sock: self.sock,
+            uid,
+        };
+        Some((bound.ifindex, frame, Some(origin)))
+    }
+
+    /// The transfer is over, with errno `error` or 0.
+    fn end_tx(&mut self, error: i32) {
+        if self.tx.take().is_some() {
+            self.tx_results[self.tx_gen as usize % ISOTP_RESULTS] = (self.tx_gen, error);
         }
     }
-    frames
+
+    /// `isotp_tx_gen_done` and `isotp_get_tx_result`: the
+    /// errno or 0 of transfer `gen`, once it is over.
+    fn tx_result(&self, gen: u32) -> Option<i32> {
+        if self.tx.is_some() && self.tx_gen == gen {
+            return None;
+        }
+        let (of, error) = self.tx_results[gen as usize % ISOTP_RESULTS];
+        // "report failure rather than risk a false success"
+        Some(if of == gen { error } else { errno::ECOMM })
+    }
+
+    /// `check_pad`: whether `frame` is filled up from byte
+    /// `start` on as this socket wants it.
+    fn is_padded(&self, frame: &CanFrame, start: usize) -> bool {
+        if !self.has(isotp::CHK_PAD_LEN | isotp::CHK_PAD_DATA) {
+            return true;
+        }
+        let len = usize::from(frame.len);
+        if !self.has(isotp::RX_PADDING) {
+            // `check_optimized`: no longer than it has to be.
+            return self.has(isotp::CHK_PAD_LEN)
+                && if len <= CAN_MAX_DLEN {
+                    len == start
+                } else {
+                    len == isotp_padlen(start)
+                };
+        }
+        if self.has(isotp::CHK_PAD_LEN) && len != isotp_padlen(len) {
+            return false;
+        }
+        !self.has(isotp::CHK_PAD_DATA)
+            || frame.data[start.min(len)..len]
+                .iter()
+                .all(|byte| *byte == self.opts.rxpad_content)
+    }
+
+    /// `isotp_rcv_echo`: the frame that this socket sent as
+    /// `uid` went out.
+    fn echo(&mut self, uid: u32, now: u64, out: &mut IsotpOut) {
+        let Some(tx) = self.tx.as_mut().filter(|tx| uid != 0 && tx.echo == uid) else {
+            return;
+        };
+        tx.echo = 0;
+        tx.deadline = None;
+        if tx.phase != IsotpTxPhase::Sending {
+            return;
+        }
+        if tx.idx >= tx.data.len() {
+            self.end_tx(0);
+        } else if tx.fc_bs != 0 && tx.bs >= u32::from(tx.fc_bs) {
+            tx.phase = IsotpTxPhase::Fc;
+            tx.deadline = Some(now.saturating_add(ISOTP_FC_TIMEOUT_NS));
+        } else if tx.gap_ns == 0 {
+            out.actions.extend(self.send_cframe(now));
+        } else {
+            tx.send_at = Some(now.saturating_add(tx.gap_ns));
+        }
+    }
+
+    /// `isotp_rcv`: a frame of the bus, or of another socket
+    /// of this machine.
+    fn receive(&mut self, ifindex: u32, frame: &CanFrame, now: u64, out: &mut IsotpOut) {
+        let Some(bound) = self.bound else {
+            return;
+        };
+        if self.is_broadcast()
+            || bound.ifindex != ifindex
+            || frame.can_id != bound.rx_id
+            || frame.is_fd() != self.is_fd()
+        {
+            return;
+        }
+        let ae = self.ext_len();
+        if ae == 1 && frame.data[0] != self.opts.rx_ext_address {
+            return;
+        }
+        let pci = frame.data[ae];
+        let kind = pci & 0xf0;
+        if self.has(isotp::HALF_DUPLEX)
+            && ((self.tx.is_some() && kind != N_PCI_FC) || (self.rx.is_some() && kind == N_PCI_FC))
+        {
+            return;
+        }
+        match kind {
+            N_PCI_FC => self.receive_fc(frame, now, out),
+            N_PCI_SF if usize::from(frame.len) <= CAN_MAX_DLEN => {
+                self.receive_sf(frame, 1 + ae, usize::from(pci & 0x0f), out);
+            }
+            // In a longer frame only the escape form is valid.
+            N_PCI_SF if pci & 0x0f == 0 => {
+                self.receive_sf(frame, 2 + ae, usize::from(frame.data[1 + ae]), out);
+            }
+            N_PCI_FF => self.receive_ff(frame, now, out),
+            N_PCI_CF => self.receive_cf(frame, now, out),
+            _ => {}
+        }
+    }
+
+    /// `isotp_rcv_fc`.
+    fn receive_fc(&mut self, frame: &CanFrame, now: u64, out: &mut IsotpOut) {
+        let ae = self.ext_len();
+        let end = ae + ISOTP_FC_LEN;
+        let is_good = usize::from(frame.len) >= end && self.is_padded(frame, end);
+        let is_dynamic = self.has(isotp::DYN_FC_PARMS);
+        let forced = (self.has(isotp::FORCE_TXSTMIN)).then_some(u64::from(self.tx_stmin_ns));
+        let txtime = u64::from(self.frame_txtime_ns);
+        let Some(tx) = self
+            .tx
+            .as_mut()
+            .filter(|tx| tx.phase != IsotpTxPhase::Sending)
+        else {
+            return;
+        };
+        tx.deadline = None;
+        if !is_good {
+            self.end_tx(errno::EBADMSG);
+            out.error = Some(errno::EBADMSG);
+            return;
+        }
+        // "get static/dynamic communication params from first/every FC frame"
+        if tx.phase == IsotpTxPhase::FirstFc || is_dynamic {
+            tx.fc_bs = frame.data[ae + 1];
+            let stmin = forced.unwrap_or_else(|| isotp_stmin_ns(frame.data[ae + 2]));
+            tx.gap_ns = txtime + stmin;
+            tx.phase = IsotpTxPhase::Fc;
+        }
+        let error = match frame.data[ae] & 0x0f {
+            ISOTP_FC_CTS => {
+                tx.bs = 0;
+                tx.phase = IsotpTxPhase::Sending;
+                out.actions.extend(self.send_cframe(now));
+                return;
+            }
+            ISOTP_FC_WT => {
+                tx.deadline = Some(now.saturating_add(ISOTP_FC_TIMEOUT_NS));
+                return;
+            }
+            // "overflow on receiver side - report 'message too long'"
+            ISOTP_FC_OVFLW => errno::EMSGSIZE,
+            _ => errno::EBADMSG,
+        };
+        self.end_tx(error);
+        out.error = Some(error);
+    }
+
+    /// `isotp_rcv_sf`: a message of `len` bytes from byte
+    /// `pcilen` on.
+    fn receive_sf(&mut self, frame: &CanFrame, pcilen: usize, len: usize, out: &mut IsotpOut) {
+        self.rx = None;
+        let end = pcilen + len;
+        if len == 0 || end > usize::from(frame.len) {
+            return;
+        }
+        if !self.is_padded(frame, end) {
+            out.error = Some(errno::EBADMSG);
+            return;
+        }
+        out.messages
+            .extend(self.message(frame.data[pcilen..end].to_vec()));
+    }
+
+    /// `data` for the reader, from the address that this
+    /// socket is bound to.
+    fn message(&self, data: Vec<u8>) -> Option<CanMessage> {
+        Some(CanMessage {
+            data: CanData::piece(data),
+            addr: self.bound?,
+        })
+    }
+
+    /// `isotp_rcv_ff`.
+    fn receive_ff(&mut self, frame: &CanFrame, now: u64, out: &mut IsotpOut) {
+        self.rx = None;
+        let ae = self.ext_len();
+        let ll_dl = usize::from(frame.len);
+        // "the first frame has to use the entire frame up to LL_DL length"
+        if ll_dl != isotp_padlen(ll_dl) {
+            return;
+        }
+        let pci = &frame.data[ae..ae + 6];
+        let short = (usize::from(pci[0] & 0x0f) << 8) | usize::from(pci[1]);
+        let (total, pci_len) = if short != 0 {
+            (short, 2)
+        } else {
+            let long = u32::from_be_bytes([pci[2], pci[3], pci[4], pci[5]]);
+            (long as usize, 6)
+        };
+        let escape = usize::from(ll_dl > CAN_MAX_DLEN);
+        if total + ae + escape + pci_len < ll_dl {
+            return;
+        }
+        let mut data = Vec::new();
+        if total > ISOTP_MAX_PAYLOAD || data.try_reserve_exact(total).is_err() {
+            out.actions.extend(self.send_fc(ISOTP_FC_OVFLW));
+            return;
+        }
+        let first = &frame.data[ae + pci_len..ll_dl];
+        data.extend_from_slice(&first[..first.len().min(total)]);
+        self.rx = Some(IsotpRx {
+            data,
+            total,
+            ll_dl,
+            sn: 1,
+            bs: 0,
+            last_cf_ns: 0,
+            deadline: now.saturating_add(ISOTP_FC_TIMEOUT_NS),
+        });
+        if !self.has(isotp::LISTEN_MODE) {
+            out.actions.extend(self.send_fc(ISOTP_FC_CTS));
+        }
+    }
+
+    /// `isotp_rcv_cf`.
+    fn receive_cf(&mut self, frame: &CanFrame, now: u64, out: &mut IsotpOut) {
+        let ae = self.ext_len();
+        let len = usize::from(frame.len);
+        let forced = self.has(isotp::FORCE_RXSTMIN);
+        let rx_stmin = u64::from(self.rx_stmin_ns);
+        let Some(rx) = &mut self.rx else {
+            return;
+        };
+        let missing = rx.total - rx.data.len();
+        // Only the last one may be shorter than the first frame.
+        if len > rx.ll_dl || (len < rx.ll_dl && missing > rx.ll_dl - ae - 1) {
+            return;
+        }
+        if forced {
+            if now.saturating_sub(rx.last_cf_ns) < rx_stmin {
+                return;
+            }
+            rx.last_cf_ns = now;
+        }
+        if frame.data[ae] & 0x0f != rx.sn {
+            self.rx = None;
+            out.error = Some(errno::EILSEQ);
+            return;
+        }
+        rx.sn = (rx.sn + 1) % 16;
+        let start = ae + 1;
+        let end = len.min(start + missing).max(start);
+        // Within the room that the first frame made.
+        rx.data.extend_from_slice(&frame.data[start..end]);
+        if rx.data.len() < rx.total {
+            rx.deadline = now.saturating_add(ISOTP_FC_TIMEOUT_NS);
+            rx.bs += 1;
+            let is_block = self.fc.bs != 0 && rx.bs >= u32::from(self.fc.bs);
+            if is_block && !self.has(isotp::LISTEN_MODE) {
+                out.actions.extend(self.send_fc(ISOTP_FC_CTS));
+            }
+            return;
+        }
+        let Some(rx) = self.rx.take() else {
+            return;
+        };
+        if self.is_padded(frame, end) {
+            out.messages.extend(self.message(rx.data));
+        } else {
+            out.error = Some(errno::EBADMSG);
+        }
+    }
+
+    /// `isotp_tx_timeout`, `isotp_txfr_timer_handler` and
+    /// `isotp_rx_timer_handler`.
+    fn tick(&mut self, now: u64) -> IsotpOut {
+        let mut out = IsotpOut::default();
+        let is_due = |at: Option<u64>| at.is_some_and(|at| at <= now);
+        if self.tx.as_ref().is_some_and(|tx| is_due(tx.deadline)) {
+            // "report 'communication error on send'"
+            self.end_tx(errno::ECOMM);
+            out.error = Some(errno::ECOMM);
+        } else if self.tx.as_ref().is_some_and(|tx| is_due(tx.send_at)) {
+            out.actions.extend(self.send_cframe(now));
+        }
+        if self.rx.as_ref().is_some_and(|rx| rx.deadline <= now) {
+            self.rx = None;
+            out.error = Some(errno::ETIMEDOUT);
+        }
+        out
+    }
+
+    /// When [`Self::tick`] has something to do next.
+    fn next_timer(&self) -> Option<u64> {
+        let (deadline, send_at) =
+            (self.tx.as_ref()).map_or((None, None), |tx| (tx.deadline, tx.send_at));
+        let rx = self.rx.as_ref().map(|rx| rx.deadline);
+        [deadline, send_at, rx].into_iter().flatten().min()
+    }
+}
+
+/// `txfrtimer`, `echotimer`, `txtimer` and `rxtimer` of every
+/// ISO-TP socket: one that expires at the first of their times
+/// and has a worker look at the sockets. The gap between two
+/// frames is far shorter than the period of the other
+/// protocols' timer.
+static ISOTP_TIMER: HrTimer =
+    HrTimer::new(isotp_timer_fn, ClockId::Monotonic, HrtimerMode::ABS_SOFT);
+/// When [`ISOTP_TIMER`] expires, `u64::MAX` when nothing waits.
+static ISOTP_TIMER_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+static ISOTP_WORK: narf_scheduler::workqueue::WorkStruct =
+    narf_scheduler::workqueue::WorkStruct::new_in_domain(
+        narf_scheduler::workqueue::WorkFn::Sync(isotp_work_fn),
+        narf_lib::id::DomainId::DRIVER_0,
+    );
+
+fn isotp_timer_fn(_: &HrTimer) -> HrtimerRestart {
+    // SAFETY: the work is a static.
+    unsafe {
+        narf_scheduler::workqueue::queue_work(
+            narf_scheduler::workqueue::system_highpri_wq(),
+            &ISOTP_WORK,
+        )
+    };
+    HrtimerRestart::NoRestart
+}
+
+fn isotp_work_fn(_: narf_scheduler::workqueue::WorkRef) {
+    // Before the look at the sockets, after which their first
+    // time is set again.
+    ISOTP_TIMER_AT.store(u64::MAX, Ordering::Release);
+    tick(now_ns());
+}
+
+/// Has [`ISOTP_TIMER`] expire at `at` or earlier.
+fn arm_isotp_timer(mut at: u64) {
+    if ISOTP_TIMER_AT.fetch_min(at, Ordering::AcqRel) <= at {
+        return;
+    }
+    loop {
+        // SAFETY: the timer is a static.
+        unsafe { hrtimer_start_range_ns(&ISOTP_TIMER, at, 0, HrtimerMode::ABS_SOFT) };
+        // Another one's earlier start may have come before this
+        // one, which then undid it.
+        let first = ISOTP_TIMER_AT.load(Ordering::Acquire);
+        if first >= at {
+            return;
+        }
+        at = first;
+    }
+}
+
+/// Waits until `over` has an answer about the ISO-TP state of
+/// a socket, asked again whenever one of its transfers ends.
+struct IsotpWait<'a, F> {
+    sock: &'a CanSock,
+    id: u64,
+    over: F,
+}
+
+impl<F: FnMut(&IsotpState) -> Option<i32>> IsotpWait<'_, F> {
+    fn look(&mut self) -> Option<i32> {
+        match &self.sock.inner.lock().proto {
+            ProtoState::Isotp(state) => (self.over)(state),
+            _ => None,
+        }
+    }
+}
+
+impl<F: FnMut(&IsotpState) -> Option<i32> + Unpin> Future for IsotpWait<'_, F> {
+    type Output = i32;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<i32> {
+        let this = self.get_mut();
+        if let Some(answer) = this.look() {
+            return Poll::Ready(answer);
+        }
+        // The cell may still say what was true before.
+        this.sock.wake_readers();
+        let level = this.sock.readiness.arm(this.id, POLL_OUT, cx.waker());
+        // It may have ended before the waker was there.
+        if let Some(answer) = this.look() {
+            return Poll::Ready(answer);
+        }
+        if level.is_ready() {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+impl<F> Drop for IsotpWait<'_, F> {
+    fn drop(&mut self) {
+        self.sock.readiness.disarm(self.id);
+    }
 }
 
 impl CanSock {
-    fn isotp_send(&self, buf: &[u8]) -> Result<usize, i32> {
-        let now = now_ns();
-        let (ifindex, mut direct) = {
+    /// `isotp_bind`.
+    fn isotp_bind(&self, addr: CanAddr) -> Result<(), i32> {
+        /// "give feedback on wrong CAN-ID value".
+        fn is_can_id(id: u32) -> bool {
+            let mask = if id & CAN_EFF_FLAG != 0 {
+                CAN_EFF_FLAG | CAN_EFF_MASK
+            } else {
+                CAN_SFF_MASK
+            };
+            id & !mask == 0
+        }
+        let device = device_info(addr.ifindex).filter(|_| self.net_ns_id == 0);
+        let is_down = device.as_ref().is_some_and(|device| !device.up);
+        {
             let mut inner = self.inner.lock();
-            if inner.released {
-                return Err(errno::ENOTCONN);
-            }
             let ProtoState::Isotp(state) = &mut inner.proto else {
                 return Err(errno::EINVAL);
             };
-            let Some(bound) = state.bound else {
-                return Err(errno::EADDRNOTAVAIL);
-            };
-            if bound.tx_id == NO_CAN_ID {
-                return Err(errno::ENOTCONN);
+            let is_broadcast = state.is_broadcast();
+            if !is_can_id(addr.tx_id) || !(is_broadcast || is_can_id(addr.rx_id)) {
+                return Err(errno::EINVAL);
             }
+            if addr.ifindex == 0 {
+                return Err(errno::ENODEV);
+            }
+            if state.bound.is_some() {
+                return Err(errno::EINVAL);
+            }
+            if !is_broadcast && addr.rx_id == addr.tx_id {
+                return Err(errno::EADDRNOTAVAIL);
+            }
+            let device = device.ok_or(errno::ENODEV)?;
+            if state.is_fd() && !device.fd_capable {
+                return Err(errno::EINVAL);
+            }
+            state.bound = Some(CanAddr {
+                ifindex: addr.ifindex,
+                rx_id: addr.rx_id,
+                tx_id: addr.tx_id,
+                ..CanAddr::default()
+            });
+            inner.bound_ifindex = addr.ifindex;
+            if is_down {
+                inner.pending_error = Some(errno::ENETDOWN);
+            }
+        }
+        if is_down {
+            self.wake_readers();
+        }
+        Ok(())
+    }
+
+    fn isotp_wait<F: FnMut(&IsotpState) -> Option<i32> + Unpin>(
+        &self,
+        over: F,
+    ) -> IsotpWait<'_, F> {
+        /// Apart from the task ids that others wait under.
+        const WAITER: u64 = 1 << 63;
+        IsotpWait {
+            sock: self,
+            id: WAITER | NEXT_SOCK_ID.fetch_add(1, Ordering::Relaxed),
+            over,
+        }
+    }
+
+    /// `isotp_sendmsg`: start to send `buf`. With
+    /// `CAN_ISOTP_WAIT_TX_DONE` the caller has to wait for the
+    /// transfer whose number is returned
+    /// ([`Self::isotp_sent`]).
+    pub fn isotp_start(&self, buf: &[u8]) -> Result<Option<u32>, i32> {
+        let now = now_ns();
+        // Copied with the lock free.
+        let data = if buf.len() <= ISOTP_MAX_PAYLOAD {
+            buf.to_vec()
+        } else {
+            Vec::new()
+        };
+        let (ifindex, frame, uid, gen, waits) = {
+            let mut inner = self.inner.lock();
+            let is_released = inner.released;
+            let ProtoState::Isotp(state) = &mut inner.proto else {
+                return Err(errno::EINVAL);
+            };
+            let bound = (state.bound.filter(|_| !is_released)).ok_or(errno::EADDRNOTAVAIL)?;
             if state.tx.is_some() {
                 return Err(errno::EAGAIN);
             }
-            if buf.is_empty() || buf.len() > ISOTP_MAX_PAYLOAD {
+            if data.is_empty() {
                 return Err(errno::EINVAL);
             }
-            if state.opts.flags & isotp::HALF_DUPLEX != 0 && state.rx.is_some() {
-                return Err(errno::EBUSY);
-            }
-            let ext = state.ext_len();
-            let tx_dl = state.ll.tx_dl as usize;
-            let mut pci = alloc::vec![0u8; ext];
-            if ext == 1 {
-                pci[0] = state.opts.ext_address;
-            }
-            // Single frame: classic PCI length, or the FD
-            // escape form (PCI 0x00, length byte) above 7.
-            let sf_capacity = if state.is_fd() && buf.len() > 7 {
-                tx_dl.saturating_sub(2 + ext)
+            let (frame, is_only, taken) =
+                state.first_frame(bound.tx_id, &data).ok_or(errno::EINVAL)?;
+            let is_broadcast = state.has(isotp::CF_BROADCAST);
+            // "set timer for FC-less operation (STmin = 0)"
+            let gap = if state.has(isotp::FORCE_TXSTMIN) {
+                state.tx_stmin_ns
             } else {
-                tx_dl.saturating_sub(1 + ext).min(7)
+                state.frame_txtime_ns
             };
-            if buf.len() <= sf_capacity {
-                if state.is_fd() && buf.len() > 7 {
-                    pci.extend_from_slice(&[0x00, buf.len() as u8]);
-                } else {
-                    pci.push(buf.len() as u8);
-                }
-                pci.extend_from_slice(buf);
-                (bound.ifindex, alloc::vec![state.frame(bound.tx_id, &pci)])
+            // Only the first frame of a transfer with flow control has no
+            // echo that anything waits for.
+            let (phase, uid, timeout) = if is_only || is_broadcast {
+                (
+                    IsotpTxPhase::Sending,
+                    next_frame_uid(),
+                    ISOTP_ECHO_TIMEOUT_NS,
+                )
             } else {
-                if state.opts.flags & isotp::SF_BROADCAST != 0 {
-                    return Err(errno::EINVAL);
-                }
-                if buf.len() > 4095 {
-                    pci.extend_from_slice(&[0x10, 0x00]);
-                    pci.extend_from_slice(&(buf.len() as u32).to_be_bytes());
-                } else {
-                    pci.push(0x10 | ((buf.len() >> 8) as u8 & 0x0f));
-                    pci.push((buf.len() & 0xff) as u8);
-                }
-                let header = pci.len();
-                let take = tx_dl.saturating_sub(header).min(buf.len());
-                pci.extend_from_slice(&buf[..take]);
-                let ff = state.frame(bound.tx_id, &pci);
-                let cf_broadcast = state.opts.flags & isotp::CF_BROADCAST != 0;
-                state.tx = Some(IsotpTx {
-                    data: buf.to_vec(),
-                    offset: take,
-                    seq: 1,
-                    block_remaining: None,
-                    stmin_ns: 0,
-                    wait_fc: !cf_broadcast,
-                    deadline: (!cf_broadcast).then(|| now.saturating_add(ISOTP_TIMEOUT_NS)),
-                });
-                let mut frames = alloc::vec![ff];
-                if cf_broadcast {
-                    frames.extend(isotp_tx_pump(state, now));
-                }
-                (bound.ifindex, frames)
-            }
+                (IsotpTxPhase::FirstFc, 0, ISOTP_FC_TIMEOUT_NS)
+            };
+            state.tx_gen = state.tx_gen.wrapping_add(1);
+            state.tx = Some(IsotpTx {
+                data,
+                idx: taken,
+                sn: 1,
+                phase,
+                bs: 0,
+                fc_bs: 0,
+                gap_ns: u64::from(gap),
+                echo: uid,
+                deadline: Some(now.saturating_add(timeout)),
+                send_at: None,
+            });
+            let waits = state.has(isotp::WAIT_TX_DONE);
+            (bound.ifindex, frame, uid, state.tx_gen, waits)
         };
-        for frame in direct.drain(..) {
-            if let Err(e) = transmit_frame(ifindex, &frame, Some(self.id)) {
-                let mut inner = self.inner.lock();
-                if let ProtoState::Isotp(state) = &mut inner.proto {
-                    state.tx = None;
-                }
-                return Err(e);
-            }
-        }
         self.wake_readers();
-        arm_timer();
-        Ok(buf.len())
+        let origin = Origin { sock: self.id, uid };
+        if let Err(error) = transmit_frame(ifindex, &frame, Some(origin)) {
+            self.isotp_abandon(gen);
+            return Err(error);
+        }
+        self.arm_timers();
+        Ok(waits.then_some(gen))
     }
-}
 
-/// Offer one received frame to an ISO-TP socket. Returns
-/// response frames and completed messages.
-fn isotp_offer(
-    state: &mut IsotpState,
-    ifindex: u32,
-    frame: &CanFrame,
-    now: u64,
-) -> (Vec<TxAction>, Vec<CanMessage>, Option<i32>) {
-    let mut actions = Vec::new();
-    let mut messages = Vec::new();
-    let mut pending_error = None;
-    let Some(bound) = state.bound else {
-        return (actions, messages, pending_error);
-    };
-    if bound.ifindex != 0 && bound.ifindex != ifindex {
-        return (actions, messages, pending_error);
-    }
-    if frame.can_id != bound.rx_id || frame.is_fd() != state.is_fd() || frame.is_rtr() {
-        return (actions, messages, pending_error);
-    }
-    let ext = state.ext_len();
-    if ext == 1 {
-        let want = if state.opts.flags & isotp::RX_EXT_ADDR != 0 {
-            state.opts.rx_ext_address
-        } else {
-            state.opts.ext_address
-        };
-        if frame.len == 0 || frame.data[0] != want {
-            return (actions, messages, pending_error);
-        }
-    }
-    if frame.len as usize <= ext {
-        return (actions, messages, pending_error);
-    }
-    if state.opts.flags & (isotp::RX_PADDING | isotp::CHK_PAD_LEN) != 0
-        && (frame.len as usize) < state.ll.tx_dl as usize
-    {
-        return (actions, messages, pending_error);
-    }
-    let pci = frame.data[ext];
-    let payload = &frame.data[ext + 1..frame.len as usize];
-    match pci >> 4 {
-        0 => {
-            // Single frame (with FD escape length).
-            let (len, data) = if pci & 0x0f == 0 {
-                if payload.is_empty() {
-                    return (actions, messages, pending_error);
-                }
-                (payload[0] as usize, &payload[1..])
-            } else {
-                (pci as usize & 0x0f, payload)
-            };
-            if len == 0 || len > data.len() {
-                return (actions, messages, pending_error);
-            }
-            if state.opts.flags & isotp::CHK_PAD_DATA != 0 {
-                let pad_start = ext + 1 + usize::from(pci & 0x0f == 0) + len;
-                if frame.data[pad_start..frame.len as usize]
-                    .iter()
-                    .any(|b| *b != state.opts.rxpad_content)
-                {
-                    return (actions, messages, pending_error);
-                }
-            }
-            if state.opts.flags & isotp::HALF_DUPLEX != 0 && state.tx.is_some() {
-                return (actions, messages, pending_error);
-            }
-            messages.push(CanMessage {
-                data: CanData::piece(data[..len].to_vec()),
-                addr: bound,
-            });
-        }
-        1 => {
-            // First frame.
-            if state.opts.flags & isotp::SF_BROADCAST != 0 {
-                return (actions, messages, pending_error);
-            }
-            if state.opts.flags & isotp::HALF_DUPLEX != 0 && state.tx.is_some() {
-                return (actions, messages, pending_error);
-            }
-            let (total, data) = if pci & 0x0f == 0 && payload.first() == Some(&0) {
-                if payload.len() < 5 {
-                    return (actions, messages, pending_error);
-                }
-                (
-                    u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize,
-                    &payload[5..],
-                )
-            } else {
-                if payload.is_empty() {
-                    return (actions, messages, pending_error);
-                }
-                (
-                    ((pci as usize & 0x0f) << 8) | payload[0] as usize,
-                    &payload[1..],
-                )
-            };
-            if total <= data.len() {
-                return (actions, messages, pending_error);
-            }
-            if total > ISOTP_MAX_PAYLOAD {
-                if let Some(fc) = state.fc_frame(2) {
-                    actions.push((ifindex, fc, None));
-                }
-                return (actions, messages, pending_error);
-            }
-            state.rx = Some(IsotpRx {
-                data: data.to_vec(),
-                total,
-                seq: 1,
-                since_fc: 0,
-                last_cf_ns: now,
-                deadline: Some(now.saturating_add(ISOTP_TIMEOUT_NS)),
-            });
-            if state.opts.flags & isotp::CF_BROADCAST == 0 {
-                if let Some(fc) = state.fc_frame(0) {
-                    actions.push((ifindex, fc, None));
-                }
+    /// Transfer `gen` goes no further (`err_event_drop`),
+    /// unless it is over and another one runs.
+    pub fn isotp_abandon(&self, gen: u32) {
+        if let ProtoState::Isotp(state) = &mut self.inner.lock().proto {
+            if state.tx_gen == gen {
+                state.end_tx(errno::ECOMM);
             }
         }
-        2 => {
-            // Consecutive frame.
-            let Some(rx) = &mut state.rx else {
-                return (actions, messages, pending_error);
-            };
-            if pci & 0x0f != rx.seq {
-                state.rx = None;
-                pending_error = Some(errno::EPROTO);
-                return (actions, messages, pending_error);
-            }
-            if state.opts.flags & isotp::FORCE_RXSTMIN != 0
-                && now
-                    < rx.last_cf_ns
-                        .saturating_add(state.rx_stmin_us as u64 * 1_000)
-            {
-                return (actions, messages, pending_error);
-            }
-            let take = payload.len().min(rx.total - rx.data.len());
-            rx.data.extend_from_slice(&payload[..take]);
-            rx.seq = (rx.seq + 1) & 0x0f;
-            rx.since_fc += 1;
-            rx.last_cf_ns = now;
-            rx.deadline = Some(now.saturating_add(ISOTP_TIMEOUT_NS));
-            if rx.data.len() >= rx.total {
-                let rx = state.rx.take().expect("rx checked above");
-                messages.push(CanMessage {
-                    data: CanData::piece(rx.data),
-                    addr: bound,
-                });
-            } else if state.fc.bs > 0
-                && rx.since_fc >= state.fc.bs as u32
-                && state.opts.flags & isotp::CF_BROADCAST == 0
-            {
-                if let Some(rx) = &mut state.rx {
-                    rx.since_fc = 0;
-                }
-                if let Some(fc) = state.fc_frame(0) {
-                    actions.push((ifindex, fc, None));
-                }
-            }
-        }
-        3 => {
-            // Flow control for our transmission.
-            if payload.len() < 2 {
-                return (actions, messages, pending_error);
-            }
-            match pci & 0x0f {
-                0 => {
-                    let bs = payload[0];
-                    let stmin_ns = if state.opts.flags & isotp::FORCE_TXSTMIN != 0 {
-                        state.tx_stmin_us as u64 * 1_000
-                    } else {
-                        isotp_stmin_ns(payload[1])
-                    };
-                    if let Some(tx) = &mut state.tx {
-                        tx.wait_fc = false;
-                        tx.block_remaining = (bs > 0).then_some(bs as u32);
-                        tx.stmin_ns = stmin_ns;
-                        tx.deadline = None;
-                    }
-                    for frame in isotp_tx_pump(state, now) {
-                        actions.push((ifindex, frame, None));
-                    }
-                }
-                1 => {
-                    // Wait: extend the flow-control deadline.
-                    if let Some(tx) = &mut state.tx {
-                        tx.deadline = Some(now.saturating_add(ISOTP_TIMEOUT_NS));
-                    }
-                }
-                2 => {
-                    state.tx = None;
-                    pending_error = Some(errno::ECONNREFUSED);
-                }
-                _ => {}
-            }
-        }
-        _ => {}
+        self.wake_senders();
     }
-    (actions, messages, pending_error)
-}
 
-fn isotp_tick(state: &mut IsotpState, now: u64, origin: u64) -> (Vec<TxAction>, Option<i32>) {
-    let mut actions = Vec::new();
-    let mut pending_error = None;
-    if let Some(bound) = state.bound {
-        let tx_due = state
-            .tx
-            .as_ref()
-            .is_some_and(|tx| tx.deadline.is_some_and(|d| d <= now));
-        if tx_due {
-            if state.tx.as_ref().is_some_and(|tx| tx.wait_fc) {
-                state.tx = None;
-                pending_error = Some(errno::ETIMEDOUT);
-            } else {
-                if let Some(tx) = &mut state.tx {
-                    tx.deadline = None;
-                }
-                for frame in isotp_tx_pump(state, now) {
-                    actions.push((bound.ifindex, frame, Some(origin)));
-                }
-            }
+    /// Waits until transfer `gen` is over, and returns what
+    /// became of it.
+    pub async fn isotp_sent(&self, gen: u32) -> Result<(), i32> {
+        let error = self.isotp_wait(|state| state.tx_result(gen)).await;
+        // "drain to avoid stale error for a later poll()/SO_ERROR"
+        self.inner.lock().pending_error = None;
+        self.wake_readers();
+        match error {
+            0 => Ok(()),
+            error => Err(error),
         }
     }
-    if state
-        .rx
-        .as_ref()
-        .is_some_and(|rx| rx.deadline.is_some_and(|d| d <= now))
-    {
-        state.rx = None;
-        pending_error = Some(errno::ETIMEDOUT);
-    }
-    (actions, pending_error)
-}
 
-fn isotp_has_timer(state: &IsotpState) -> bool {
-    state.tx.as_ref().is_some_and(|tx| tx.deadline.is_some())
-        || state.rx.as_ref().is_some_and(|rx| rx.deadline.is_some())
+    /// Whether a message is on its way, for which a close has
+    /// to wait ([`Self::isotp_idle`]).
+    pub fn is_isotp_sending(&self) -> bool {
+        match &self.inner.lock().proto {
+            ProtoState::Isotp(state) => state.tx.is_some(),
+            _ => false,
+        }
+    }
+
+    /// `isotp_release`: "wait for a running pdu to finish".
+    pub async fn isotp_idle(&self) {
+        if self.protocol == CAN_ISOTP {
+            self.isotp_wait(|state| state.tx.is_none().then_some(0))
+                .await;
+        }
+    }
 }
 
 // ── CAN_J1939: SAE J1939 ─────────────────────────────────────────
@@ -2695,7 +3110,7 @@ impl CanSock {
                 }
             }
         };
-        if let Err(e) = transmit_frame(ifindex, &frame, Some(self.id)) {
+        if let Err(e) = transmit_frame(ifindex, &frame, Some(self.id.into())) {
             if session_started {
                 let mut inner = self.inner.lock();
                 if let ProtoState::J1939(state) = &mut inner.proto {
@@ -3269,7 +3684,7 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
     (actions, messages, err_messages, pending_error)
 }
 
-fn j1939_tick(state: &mut J1939State, now: u64, origin: u64) -> (Vec<TxAction>, Option<i32>) {
+fn j1939_tick(state: &mut J1939State, now: u64, origin: Origin) -> (Vec<TxAction>, Option<i32>) {
     let mut actions = Vec::new();
     let mut pending_error = None;
     let Some(bound) = state.bound else {
@@ -3346,10 +3761,10 @@ enum ProtoState {
 }
 
 impl ProtoState {
-    fn new(protocol: u32) -> Self {
+    fn new(protocol: u32, sock: u64) -> Self {
         match protocol {
             CAN_BCM => Self::Bcm(BcmState::default()),
-            CAN_ISOTP => Self::Isotp(IsotpState::default()),
+            CAN_ISOTP => Self::Isotp(IsotpState::new(sock)),
             CAN_J1939 => Self::J1939(J1939State::default()),
             _ => Self::Raw,
         }
@@ -3386,6 +3801,13 @@ impl CanSock {
             .set(mask, !mask & (POLL_IN | POLL_OUT | POLL_ERR));
     }
 
+    /// A transfer is over: `wake_up_interruptible(&so->wait)`.
+    /// Also when another one has begun meanwhile.
+    fn wake_senders(&self) {
+        self.wake_readers();
+        self.readiness.notify(POLL_OUT);
+    }
+
     fn has_timer(&self) -> bool {
         let inner = self.inner.lock();
         if inner.released {
@@ -3394,8 +3816,27 @@ impl CanSock {
         match &inner.proto {
             ProtoState::Raw => false,
             ProtoState::Bcm(state) => bcm_has_timer(state),
-            ProtoState::Isotp(state) => isotp_has_timer(state),
+            // Its deadlines have a timer of their own.
+            ProtoState::Isotp(_) => false,
             ProtoState::J1939(state) => j1939_has_timer(state),
+        }
+    }
+
+    /// Has the ISO-TP timer look after this socket.
+    fn arm_isotp(&self) {
+        let next = match &self.inner.lock().proto {
+            ProtoState::Isotp(state) => state.next_timer(),
+            _ => None,
+        };
+        if let Some(at) = next {
+            arm_isotp_timer(at);
+        }
+    }
+
+    fn arm_timers(&self) {
+        self.arm_isotp();
+        if self.has_timer() {
+            arm_timer();
         }
     }
 
@@ -3408,15 +3849,15 @@ impl CanSock {
             let (actions, messages, err_messages, pending_error) = match &mut inner.proto {
                 ProtoState::Raw => (Vec::new(), Vec::new(), Vec::new(), None),
                 ProtoState::Bcm(state) => {
-                    let (actions, messages) = bcm_tick(state, now, self.id);
+                    let (actions, messages) = bcm_tick(state, now, self.id.into());
                     (actions, messages, Vec::new(), None)
                 }
                 ProtoState::Isotp(state) => {
-                    let (actions, pending_error) = isotp_tick(state, now, self.id);
-                    (actions, Vec::new(), Vec::new(), pending_error)
+                    let out = state.tick(now);
+                    (out.actions, out.messages, Vec::new(), out.error)
                 }
                 ProtoState::J1939(state) => {
-                    let (actions, pending_error) = j1939_tick(state, now, self.id);
+                    let (actions, pending_error) = j1939_tick(state, now, self.id.into());
                     (actions, Vec::new(), Vec::new(), pending_error)
                 }
             };
@@ -3434,7 +3875,10 @@ impl CanSock {
             }
             (actions, queued)
         };
-        if queued || !actions.is_empty() {
+        // A transfer that timed out left its error.
+        if queued && self.protocol == CAN_ISOTP {
+            self.wake_senders();
+        } else if queued || !actions.is_empty() {
             self.wake_readers();
         }
         actions
@@ -3447,55 +3891,7 @@ impl CanSock {
         match self.protocol {
             CAN_RAW => self.bind(addr.ifindex),
             CAN_BCM => Err(errno::EOPNOTSUPP),
-            CAN_ISOTP => {
-                if addr.ifindex != 0 && (self.net_ns_id != 0 || device_info(addr.ifindex).is_none())
-                {
-                    return Err(errno::ENODEV);
-                }
-                let sanitize = |id: u32| -> u32 {
-                    if id == NO_CAN_ID {
-                        NO_CAN_ID
-                    } else if id & CAN_EFF_FLAG != 0 {
-                        id & (CAN_EFF_FLAG | CAN_EFF_MASK)
-                    } else {
-                        id & CAN_SFF_MASK
-                    }
-                };
-                let rx_id = sanitize(addr.rx_id);
-                let tx_id = sanitize(addr.tx_id);
-                let mut inner = self.inner.lock();
-                let ProtoState::Isotp(state) = &mut inner.proto else {
-                    return Err(errno::EINVAL);
-                };
-                if state.bound.is_some() {
-                    return Err(errno::EINVAL);
-                }
-                let broadcast = state.opts.flags & (isotp::SF_BROADCAST | isotp::CF_BROADCAST) != 0;
-                if !broadcast && (rx_id == NO_CAN_ID || tx_id == NO_CAN_ID) {
-                    return Err(errno::EINVAL);
-                }
-                if tx_id == NO_CAN_ID {
-                    return Err(errno::EINVAL);
-                }
-                if rx_id == tx_id && state.opts.flags & isotp::SF_BROADCAST == 0 {
-                    return Err(errno::EINVAL);
-                }
-                if state.is_fd() {
-                    if let Some(info) = device_info(addr.ifindex) {
-                        if !info.fd_capable {
-                            return Err(errno::EINVAL);
-                        }
-                    }
-                }
-                state.bound = Some(CanAddr {
-                    ifindex: addr.ifindex,
-                    rx_id,
-                    tx_id,
-                    ..CanAddr::default()
-                });
-                inner.bound_ifindex = addr.ifindex;
-                Ok(())
-            }
+            CAN_ISOTP => self.isotp_bind(addr),
             CAN_J1939 => {
                 if addr.ifindex == 0 || self.net_ns_id != 0 || device_info(addr.ifindex).is_none() {
                     return Err(errno::ENODEV);
@@ -3608,7 +4004,7 @@ impl CanSock {
         match self.protocol {
             CAN_RAW => self.send(buf, addr.map(|a| a.ifindex)),
             CAN_BCM => self.bcm_send(buf),
-            CAN_ISOTP => self.isotp_send(buf),
+            CAN_ISOTP => self.isotp_start(buf).map(|_| buf.len()),
             CAN_J1939 => self.j1939_send(buf, addr),
             _ => Err(errno::EINVAL),
         }
@@ -3674,12 +4070,8 @@ impl CanSock {
         }
     }
 
-    pub fn set_isotp_options(&self, opts: IsotpOptions) -> Result<(), i32> {
-        if opts.flags & !isotp::FLAG_MASK != 0
-            || (opts.flags & isotp::SF_BROADCAST != 0 && opts.flags & isotp::CF_BROADCAST != 0)
-        {
-            return Err(errno::EINVAL);
-        }
+    pub fn set_isotp_options(&self, mut opts: IsotpOptions) -> Result<(), i32> {
+        const BROADCAST: u32 = isotp::SF_BROADCAST | isotp::CF_BROADCAST;
         let mut inner = self.inner.lock();
         let ProtoState::Isotp(state) = &mut inner.proto else {
             return Err(errno::ENOPROTOOPT);
@@ -3687,7 +4079,25 @@ impl CanSock {
         if state.bound.is_some() {
             return Err(errno::EISCONN);
         }
+        // "no separate rx_ext_address is given => use ext_address"
+        if opts.flags & isotp::RX_EXT_ADDR == 0 {
+            opts.rx_ext_address = opts.ext_address;
+        }
+        // "these broadcast flags are not allowed together": the
+        // options are taken without the second, and refused.
+        let is_wrong = opts.flags & BROADCAST == BROADCAST;
+        if is_wrong {
+            opts.flags &= !isotp::CF_BROADCAST;
+        }
+        match opts.frame_txtime {
+            0 => {}
+            isotp::FRAME_TXTIME_ZERO => state.frame_txtime_ns = 0,
+            ns => state.frame_txtime_ns = ns,
+        }
         state.opts = opts;
+        if is_wrong {
+            return Err(errno::EINVAL);
+        }
         Ok(())
     }
 
@@ -3727,9 +4137,6 @@ impl CanSock {
         if ll.mtu == CAN_MTU as u8 && (ll.tx_dl > CAN_MAX_DLEN as u8 || ll.tx_flags != 0) {
             return Err(errno::EINVAL);
         }
-        if ll.tx_flags & !(CANFD_BRS | CANFD_ESI | CANFD_FDF) != 0 {
-            return Err(errno::EINVAL);
-        }
         let mut inner = self.inner.lock();
         let ProtoState::Isotp(state) = &mut inner.proto else {
             return Err(errno::ENOPROTOOPT);
@@ -3741,18 +4148,15 @@ impl CanSock {
         Ok(())
     }
 
-    /// `(tx_stmin_us, rx_stmin_us)`.
+    /// `force_tx_stmin` and `force_rx_stmin`, in ns.
     pub fn isotp_stmin(&self) -> Option<(u32, u32)> {
         match &self.inner.lock().proto {
-            ProtoState::Isotp(state) => Some((state.tx_stmin_us, state.rx_stmin_us)),
+            ProtoState::Isotp(state) => Some((state.tx_stmin_ns, state.rx_stmin_ns)),
             _ => None,
         }
     }
 
-    pub fn set_isotp_stmin(&self, tx: bool, us: u32) -> Result<(), i32> {
-        if us > 1_000_000 {
-            return Err(errno::EINVAL);
-        }
+    pub fn set_isotp_stmin(&self, tx: bool, ns: u32) -> Result<(), i32> {
         let mut inner = self.inner.lock();
         let ProtoState::Isotp(state) = &mut inner.proto else {
             return Err(errno::ENOPROTOOPT);
@@ -3761,9 +4165,9 @@ impl CanSock {
             return Err(errno::EISCONN);
         }
         if tx {
-            state.tx_stmin_us = us;
+            state.tx_stmin_ns = ns;
         } else {
-            state.rx_stmin_us = us;
+            state.rx_stmin_ns = ns;
         }
         Ok(())
     }
@@ -3898,8 +4302,9 @@ impl CanSock {
     }
 
     pub fn create_proto(net_ns_id: u64, rcvbuf: usize, protocol: u32) -> Arc<Self> {
+        let id = NEXT_SOCK_ID.fetch_add(1, Ordering::Relaxed);
         let sock = Arc::new(Self {
-            id: NEXT_SOCK_ID.fetch_add(1, Ordering::Relaxed),
+            id,
             net_ns_id,
             protocol,
             inner: IrqSafeSpinLock::new(SockInner {
@@ -3914,7 +4319,7 @@ impl CanSock {
                 released: false,
                 broadcast: false,
                 pending_error: None,
-                proto: ProtoState::new(protocol),
+                proto: ProtoState::new(protocol, id),
             }),
             readiness: Readiness::new(POLL_OUT),
         });
@@ -3970,13 +4375,24 @@ impl CanSock {
     /// `raw_bind`: bind to one device by ifindex, or to all
     /// devices with 0. A nonzero ifindex must name a CAN
     /// device in this socket's namespace.
+    /// One that is down reports ENETDOWN at once.
     pub fn bind(&self, ifindex: u32) -> Result<(), i32> {
-        if ifindex != 0 && (self.net_ns_id != 0 || device_info(ifindex).is_none()) {
+        let device = device_info(ifindex).filter(|_| self.net_ns_id == 0);
+        if ifindex != 0 && device.is_none() {
             return Err(errno::ENODEV);
         }
-        let mut inner = self.inner.lock();
-        inner.bound_ifindex = ifindex;
-        inner.raw_bound = true;
+        let is_down = device.is_some_and(|device| !device.up);
+        {
+            let mut inner = self.inner.lock();
+            inner.bound_ifindex = ifindex;
+            inner.raw_bound = true;
+            if is_down {
+                inner.pending_error = Some(errno::ENETDOWN);
+            }
+        }
+        if is_down {
+            self.wake_readers();
+        }
         Ok(())
     }
 
@@ -4065,7 +4481,7 @@ impl CanSock {
         if frame.is_fd() && !fd_capable {
             return Err(errno::EMSGSIZE);
         }
-        transmit_frame(ifindex, &frame, Some(self.id))?;
+        transmit_frame(ifindex, &frame, Some(self.id.into()))?;
         Ok(buf.len())
     }
 
@@ -4082,17 +4498,21 @@ impl CanSock {
     /// transmitted frames, `None` for wire reception.
     /// Protocol responses (flow control, CTS, …) are
     /// transmitted after the socket lock drops.
-    fn offer(&self, ifindex: u32, frame: &CanFrame, origin: Option<u64>) {
+    fn offer(&self, ifindex: u32, frame: &CanFrame, origin: Option<Origin>) {
         if self.net_ns_id != 0 {
             return;
         }
-        // A transport socket never receives its own frames;
-        // BCM subscriptions do see local transmissions, and
-        // CAN_RAW decides by its loopback options below.
-        if origin == Some(self.id) && matches!(self.protocol, CAN_ISOTP | CAN_J1939) {
+        // A transport socket never receives its own frames: they
+        // tell an ISO-TP one that they went out. BCM
+        // subscriptions do see local transmissions, and CAN_RAW
+        // decides by its loopback options below.
+        let own = origin.filter(|origin| origin.sock == self.id);
+        if own.is_some() && self.protocol == CAN_J1939 {
             return;
         }
         let now = now_ns();
+        // Whether a transfer is over, for the ones that wait to send.
+        let mut ended = false;
         let (mut actions, queued) = {
             let mut inner = self.inner.lock();
             if inner.released {
@@ -4108,12 +4528,12 @@ impl CanSock {
                             let class = frame.error_class().unwrap_or(0);
                             inner.options.err_filter & class != 0
                         } else {
-                            let loopback_ok = match origin {
-                                Some(id) if id == self.id => {
+                            let loopback_ok = match (own, origin) {
+                                (Some(_), _) => {
                                     inner.options.loopback && inner.options.recv_own_msgs
                                 }
-                                Some(_) => inner.options.loopback,
-                                None => true,
+                                (None, Some(_)) => inner.options.loopback,
+                                (None, None) => true,
                             };
                             let fd_ok = !frame.is_fd() || inner.options.fd_frames;
                             let matched = if inner.options.join_filters {
@@ -4149,9 +4569,14 @@ impl CanSock {
                     }
                 }
                 ProtoState::Isotp(state) => {
-                    let (actions, messages, pending_error) =
-                        isotp_offer(state, ifindex, frame, now);
-                    (actions, messages, Vec::new(), pending_error)
+                    let was_sending = state.tx.is_some();
+                    let mut out = IsotpOut::default();
+                    match own {
+                        Some(origin) => state.echo(origin.uid, now, &mut out),
+                        None => state.receive(ifindex, frame, now, &mut out),
+                    }
+                    ended = was_sending && state.tx.is_none();
+                    (out.actions, out.messages, Vec::new(), out.error)
                 }
                 ProtoState::J1939(state) => j1939_offer(state, ifindex, frame, now),
             };
@@ -4171,16 +4596,16 @@ impl CanSock {
         };
         for action in &mut actions {
             if action.2.is_none() {
-                action.2 = Some(self.id);
+                action.2 = Some(self.id.into());
             }
         }
-        if queued || !actions.is_empty() {
+        if ended {
+            self.wake_senders();
+        } else if queued || !actions.is_empty() {
             self.wake_readers();
         }
+        self.arm_timers();
         queue_tx_actions(actions);
-        if self.has_timer() {
-            arm_timer();
-        }
     }
 
     /// Protocol release: leave the fan-out set, cancel
@@ -4202,7 +4627,7 @@ impl CanSock {
                     state.connected_ifindex = None;
                 }
                 ProtoState::Isotp(state) => {
-                    state.tx = None;
+                    state.end_tx(errno::ECOMM);
                     state.rx = None;
                     state.bound = None;
                 }
@@ -4217,10 +4642,28 @@ impl CanSock {
                 claim.owner = None;
             }
         });
-        self.readiness.set(0, POLL_IN | POLL_ERR);
+        self.readiness.set(POLL_OUT, POLL_IN | POLL_ERR);
+        self.readiness.notify(POLL_OUT);
         SOCKS
             .lock()
             .retain(|w| w.upgrade().is_some_and(|sock| !core::ptr::eq(&*sock, self)));
+    }
+
+    /// The device `ifindex` was taken down: a socket bound to
+    /// it gets ENETDOWN. J1939 ends its transfers too.
+    fn device_down(&self, ifindex: u32) {
+        {
+            let mut inner = self.inner.lock();
+            if inner.released || inner.bound_ifindex != ifindex {
+                return;
+            }
+            inner.pending_error = Some(errno::ENETDOWN);
+            if let ProtoState::J1939(state) = &mut inner.proto {
+                state.tx = None;
+                state.rx.clear();
+            }
+        }
+        self.wake_readers();
     }
 
     /// The device `ifindex` left: a socket bound to it is
@@ -4240,7 +4683,7 @@ impl CanSock {
                 ProtoState::Raw => {}
                 ProtoState::Bcm(state) => *state = BcmState::default(),
                 ProtoState::Isotp(state) => {
-                    state.tx = None;
+                    state.end_tx(errno::ECOMM);
                     state.rx = None;
                     state.bound = None;
                 }
@@ -4251,7 +4694,7 @@ impl CanSock {
                 }
             }
         }
-        self.wake_readers();
+        self.wake_senders();
     }
 
     pub fn set_rcvbuf(&self, rcvbuf: usize) {
@@ -4278,7 +4721,7 @@ pub fn deliver_rx(dev: DevUid, frame: &CanFrame) {
 
 /// A frame of device `ifindex` for the sockets, looped back
 /// from a local transmit if `origin` is set.
-fn fan_out(ifindex: u32, frame: &CanFrame, origin: Option<u64>) {
+fn fan_out(ifindex: u32, frame: &CanFrame, origin: Option<Origin>) {
     for sock in live_socks() {
         sock.offer(ifindex, frame, origin);
     }
@@ -4362,6 +4805,10 @@ mod tests {
         let rx = CanSock::create(0, 1 << 20);
         tx.bind(ifindex).expect("bind tx");
         rx.bind(ifindex).expect("bind rx");
+        // `raw_bind` reports that the device is down.
+        let mut buf = [0u8; 72];
+        assert_eq!(tx.recv(&mut buf, false), Err(errno::ENETDOWN));
+        assert_eq!(rx.recv(&mut buf, false), Err(errno::ENETDOWN));
         // Down device refuses transmit.
         assert_eq!(tx.send(&classic(0x123, &[1]), None), Err(errno::ENETDOWN));
         // Bring the netdev up through the registry: ndo_open
@@ -4373,7 +4820,6 @@ mod tests {
         // Loopback: the other socket receives, the sender does
         // not (recv-own off by default).
         tx.send(&classic(0x123, &[1, 2, 3]), None).expect("send");
-        let mut buf = [0u8; 72];
         let (n, full, from) = rx.recv(&mut buf, false).expect("rx recv");
         assert_eq!((n, full, from), (16, 16, ifindex));
         assert_eq!(CanFrame::unpack(&buf[..n]).expect("frame").id(), 0x123);
@@ -4433,6 +4879,8 @@ mod tests {
         assert!(crate::iface::set_link_state(&name, false));
         set_bitrate(ifindex, 250_000, 1_000_000).expect("bitrate");
         assert_eq!(device_info(ifindex).expect("info").bitrate, 250_000);
+        // `raw_notify` on NETDEV_DOWN.
+        assert_eq!(rx.recv(&mut buf, false), Err(errno::ENETDOWN));
 
         tx.release();
         rx.release();
@@ -4605,6 +5053,13 @@ mod tests {
         let (name, ifindex, _device) = up_device();
         let a = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
         let b = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
+        // No pause between the frames, for which a timer would
+        // have to run.
+        let no_gap = IsotpOptions {
+            frame_txtime: isotp::FRAME_TXTIME_ZERO,
+            ..IsotpOptions::default()
+        };
+        a.set_isotp_options(no_gap).expect("a options");
         a.bind_addr(CanAddr {
             ifindex,
             rx_id: 0x124,
@@ -4644,6 +5099,7 @@ mod tests {
         // FD link layer with escape single frame + segmented.
         let c = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
         let d = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
+        c.set_isotp_options(no_gap).expect("c options");
         for sock in [&c, &d] {
             sock.set_isotp_ll_options(IsotpLlOptions {
                 mtu: CANFD_MTU as u8,
@@ -5314,6 +5770,12 @@ mod kernel_smoke {
         let result = (|| -> Result<(), &'static str> {
             let dev = crate::iface::uid_of(&name).ok_or("no device")?;
             sock.bind(ifindex).map_err(|_| "bind refused")?;
+            if sock.recv(&mut buf, false) != Err(errno::ENETDOWN) {
+                return Err("a socket was not told that its device is down");
+            }
+            if !crate::iface::set_link_state(&name, true) {
+                return Err("cannot bring the controller up");
+            }
             deliver_rx(dev, &frame);
             if sock.recv(&mut buf, false).map(|got| got.2) != Ok(ifindex) {
                 return Err("a bound socket did not get the device's frame");
@@ -5330,6 +5792,9 @@ mod kernel_smoke {
             }
             crate::iface::dev_change_net_namespace(&name, 0).map_err(|_| "move back refused")?;
             let ifindex = crate::iface::ifindex_of(&name).ok_or("the device is gone")?;
+            if !crate::iface::set_link_state(&name, true) {
+                return Err("cannot bring the controller up after the move");
+            }
             // Its filters went with the device.
             sock.bind(ifindex)
                 .map_err(|_| "bind after the move refused")?;
@@ -5341,6 +5806,11 @@ mod kernel_smoke {
             deliver_rx(dev, &frame);
             if sock.recv(&mut buf, false).map(|got| got.2) != Ok(ifindex) {
                 return Err("the device that came back has no frames");
+            }
+            if !crate::iface::set_link_state(&name, false)
+                || sock.recv(&mut buf, false) != Err(errno::ENETDOWN)
+            {
+                return Err("a socket was not told that its device went down");
             }
             Ok(())
         })();
@@ -5354,69 +5824,394 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/can", smoke_can_sockets_lose_a_device_that_moves);
 
-    /// A receiver that asks for no pause gets a long message in pieces that are
-    /// small enough to be built with the socket's lock held.
-    fn smoke_isotp_sends_a_long_message_in_bursts() -> TestResult {
-        let total = 4095;
-        let mut state = IsotpState {
-            bound: Some(CanAddr::default()),
-            ..IsotpState::default()
-        };
+    const TX_ID: u32 = 0x100;
+    const RX_ID: u32 = 0x200;
+
+    fn isotp_state(flags: u32) -> IsotpState {
+        let mut state = IsotpState::new(1);
+        state.opts.flags = flags;
+        state.bound = Some(CanAddr {
+            ifindex: IFINDEX,
+            tx_id: TX_ID,
+            rx_id: RX_ID,
+            ..CanAddr::default()
+        });
+        state
+    }
+
+    /// One that has sent the first frame of `total` bytes.
+    fn isotp_sender(flags: u32, total: usize) -> IsotpState {
+        let mut state = isotp_state(flags);
+        state.tx_gen = 1;
         state.tx = Some(IsotpTx {
             data: alloc::vec![0x5a; total],
-            offset: 6,
-            seq: 1,
-            block_remaining: None,
-            stmin_ns: 0,
-            wait_fc: false,
-            deadline: None,
+            idx: 6,
+            sn: 1,
+            phase: IsotpTxPhase::FirstFc,
+            bs: 0,
+            fc_bs: 0,
+            gap_ns: 0,
+            echo: 0,
+            deadline: Some(NOW + ISOTP_FC_TIMEOUT_NS),
+            send_at: None,
         });
-        let mut sent = 6;
-        while let Some(tx) = &mut state.tx {
-            tx.deadline = None;
-            let frames = isotp_tx_pump(&mut state, 5);
-            if frames.is_empty() || frames.len() > ISOTP_BURST {
-                return TestResult::Fail("a burst has too few or too many frames");
+        state
+    }
+
+    fn isotp_peer_frame(bytes: &[u8]) -> CanFrame {
+        let mut data = [0u8; CANFD_MAX_DLEN];
+        data[..bytes.len()].copy_from_slice(bytes);
+        CanFrame {
+            can_id: RX_ID,
+            len: bytes.len() as u8,
+            flags: 0,
+            data,
+        }
+    }
+
+    fn isotp_receive(state: &mut IsotpState, bytes: &[u8], now: u64) -> IsotpOut {
+        let mut out = IsotpOut::default();
+        state.receive(IFINDEX, &isotp_peer_frame(bytes), now, &mut out);
+        out
+    }
+
+    fn isotp_echo(state: &mut IsotpState, uid: u32, now: u64) -> IsotpOut {
+        let mut out = IsotpOut::default();
+        state.echo(uid, now, &mut out);
+        out
+    }
+
+    /// The one consecutive frame of `actions`: its number, its bytes and the
+    /// uid that its echo has.
+    fn one_cframe(actions: &[TxAction]) -> Option<(u8, usize, u32)> {
+        match actions {
+            [(_, frame, Some(origin))] if frame.data[0] & 0xf0 == N_PCI_CF && origin.uid != 0 => {
+                Some((frame.data[0] & 0x0f, usize::from(frame.len) - 1, origin.uid))
             }
-            sent += frames.iter().map(|f| usize::from(f.len) - 1).sum::<usize>();
-            let waits = state.tx.as_ref().map(|tx| tx.deadline);
-            if waits.is_some_and(|deadline| deadline != Some(5)) {
-                return TestResult::Fail("nothing goes on with the rest");
+            _ => None,
+        }
+    }
+
+    /// `isotp_rcv_echo` and `isotp_send_cframe`: a long message whose receiver
+    /// asks for no pause goes out a frame at a time, each after the echo of the
+    /// one before, and stops for the flow control after a block.
+    fn smoke_isotp_sends_a_frame_after_the_echo_of_the_last() -> TestResult {
+        const BLOCK: u8 = 5;
+        let total = ISOTP_MAX_PAYLOAD;
+        let mut state = isotp_sender(isotp::FORCE_TXSTMIN, total);
+        let mut sent = 6;
+        let mut sn = 1;
+        while sent < total {
+            let mut out = isotp_receive(&mut state, &[0x30, BLOCK, 0], NOW);
+            for _ in 0..BLOCK {
+                let Some((number, len, uid)) = one_cframe(&out.actions) else {
+                    return TestResult::Fail("not one consecutive frame at a time");
+                };
+                if number != sn {
+                    return TestResult::Fail("a wrong sequence number");
+                }
+                sn = (sn + 1) % 16;
+                sent += len;
+                // Another frame of this socket went out, or an old one.
+                if !isotp_echo(&mut state, 0, NOW).actions.is_empty()
+                    || !isotp_echo(&mut state, uid.wrapping_sub(1), NOW)
+                        .actions
+                        .is_empty()
+                {
+                    return TestResult::Fail("the echo of another frame sent the next");
+                }
+                out = isotp_echo(&mut state, uid, NOW);
+                if sent >= total {
+                    break;
+                }
+            }
+            if !out.actions.is_empty() {
+                return TestResult::Fail("a frame was sent past the block");
             }
         }
-        if sent != total {
+        if sent != total || state.tx_result(1) != Some(0) {
             return TestResult::Fail("the message was not sent whole");
         }
         TestResult::Pass
     }
-    kernel_test_in!("net/can", smoke_isotp_sends_a_long_message_in_bursts);
+    kernel_test_in!(
+        "net/can",
+        smoke_isotp_sends_a_frame_after_the_echo_of_the_last
+    );
+
+    /// `isotp_txfr_timer_handler`: STmin and `frame_txtime` run from the echo.
+    fn smoke_isotp_keeps_the_gap_from_the_echo() -> TestResult {
+        for (stmin, gap) in [(0u8, 50_000), (0x7f, 127_050_000), (0xf3, 350_000)] {
+            let mut state = isotp_sender(0, 100);
+            let out = isotp_receive(&mut state, &[0x30, 0, stmin], NOW);
+            let Some((_, _, uid)) = one_cframe(&out.actions) else {
+                return TestResult::Fail("the flow control sent no frame");
+            };
+            let echo_at = NOW + 7;
+            if !isotp_echo(&mut state, uid, echo_at).actions.is_empty() {
+                return TestResult::Fail("the next frame did not wait");
+            }
+            if state.next_timer() != Some(echo_at + gap) {
+                return TestResult::Fail("a wrong gap");
+            }
+            if !state.tick(echo_at + gap - 1).actions.is_empty() {
+                return TestResult::Fail("a frame was sent too early");
+            }
+            if one_cframe(&state.tick(echo_at + gap).actions).is_none() {
+                return TestResult::Fail("no frame was sent after the gap");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_isotp_keeps_the_gap_from_the_echo);
+
+    /// How a transfer ends that does not go through, and that
+    /// `isotp_get_tx_result` still knows it when the next one runs.
+    fn smoke_isotp_says_why_a_transfer_ended() -> TestResult {
+        let ends: [(&[u8], i32); 4] = [
+            (&[0x32, 0, 0], errno::EMSGSIZE),
+            (&[0x35, 0, 0], errno::EBADMSG),
+            (&[0x30, 0], errno::EBADMSG),
+            // The receiver takes it, and no echo comes.
+            (&[0x30, 0, 0], errno::ECOMM),
+        ];
+        for (answer, error) in ends {
+            let mut state = isotp_sender(0, 100);
+            let mut out = isotp_receive(&mut state, answer, NOW);
+            if error == errno::ECOMM {
+                if state.tick(NOW + ISOTP_ECHO_TIMEOUT_NS - 1).error.is_some() {
+                    return TestResult::Fail("a frame had too little time to go out");
+                }
+                out = state.tick(NOW + ISOTP_ECHO_TIMEOUT_NS);
+            }
+            if out.error != Some(error) || state.tx_result(1) != Some(error) {
+                return TestResult::Fail("a transfer ended with a wrong error");
+            }
+            state.tx_gen = 2;
+            state.tx = isotp_sender(0, 100).tx;
+            if state.tx_result(1) != Some(error) || state.tx_result(2).is_some() {
+                return TestResult::Fail("the next transfer hides how the last one ended");
+            }
+        }
+        let mut state = isotp_sender(0, 100);
+        isotp_receive(&mut state, &[0x31, 0, 0], NOW + 5);
+        if state.next_timer() != Some(NOW + 5 + ISOTP_FC_TIMEOUT_NS) {
+            return TestResult::Fail("a receiver that asks to wait is not waited for");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_isotp_says_why_a_transfer_ended);
+
+    /// `isotp_sendmsg` between two sockets of a controller: the longest
+    /// message arrives, and the controller got each of its frames once.
+    fn smoke_isotp_transfers_the_longest_message() -> TestResult {
+        // The first frame has 2 bytes of it, the others 7, and the flow
+        // control is one more.
+        const FRAMES: usize = 2 + (ISOTP_MAX_PAYLOAD - 2).div_ceil(7);
+        let device = Arc::new(SmallFifo {
+            room: core::sync::atomic::AtomicUsize::new(FRAMES),
+            sent: IrqSafeSpinLock::new(Vec::new()),
+        });
+        let Ok((name, ifindex)) = register_device("can%d", "small_fifo", false, device.clone())
+        else {
+            return TestResult::Fail("cannot register a controller");
+        };
+        let sender = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
+        let receiver = CanSock::create_proto(0, 1 << 20, CAN_ISOTP);
+        let result = (|| -> Result<(), &'static str> {
+            if !crate::iface::set_link_state(&name, true) {
+                return Err("cannot bring the controller up");
+            }
+            sender
+                .set_isotp_options(IsotpOptions {
+                    flags: isotp::FORCE_TXSTMIN | isotp::WAIT_TX_DONE,
+                    ..IsotpOptions::default()
+                })
+                .map_err(|_| "options refused")?;
+            for (sock, tx_id, rx_id) in [(&sender, TX_ID, RX_ID), (&receiver, RX_ID, TX_ID)] {
+                let addr = CanAddr {
+                    ifindex,
+                    tx_id,
+                    rx_id,
+                    ..CanAddr::default()
+                };
+                sock.bind_addr(addr).map_err(|_| "bind refused")?;
+            }
+            let message: Vec<u8> = (0..ISOTP_MAX_PAYLOAD).map(|i| (i % 251) as u8).collect();
+            if sender.isotp_start(&message) != Ok(Some(1)) {
+                return Err("the message was refused");
+            }
+            let mut buf = alloc::vec![0u8; ISOTP_MAX_PAYLOAD];
+            // Another CPU may be sending the frames.
+            for _ in 0..10_000_000 {
+                if !sender.is_isotp_sending() {
+                    break;
+                }
+                queue_tx_actions(Vec::new());
+                core::hint::spin_loop();
+            }
+            if sender.is_isotp_sending() {
+                return Err("the message did not get through");
+            }
+            let mut got = Err(errno::EAGAIN);
+            for _ in 0..10_000_000 {
+                got = receiver
+                    .recv_msg(&mut buf, false, false)
+                    .map(|(len, _, _)| len);
+                if got != Err(errno::EAGAIN) {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if got != Ok(message.len()) || buf != message {
+                return Err("another message arrived");
+            }
+            if device.sent.lock().len() != FRAMES {
+                return Err("a wrong number of frames was sent");
+            }
+            Ok(())
+        })();
+        sender.release();
+        receiver.release();
+        unregister_device(&name);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    }
+    kernel_test_in!("net/can", smoke_isotp_transfers_the_longest_message);
+
+    #[derive(Debug, Default)]
+    struct WokenFlag(AtomicBool);
+
+    impl alloc::task::Wake for WokenFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// `CAN_ISOTP_WAIT_TX_DONE` and `isotp_release`: who waits for the end of
+    /// a transfer is woken by it, and hears how it ended.
+    fn smoke_isotp_waits_for_the_end_of_a_transfer() -> TestResult {
+        let device = Arc::new(SmallFifo {
+            room: core::sync::atomic::AtomicUsize::new(100),
+            sent: IrqSafeSpinLock::new(Vec::new()),
+        });
+        let Ok((name, ifindex)) = register_device("can%d", "small_fifo", false, device) else {
+            return TestResult::Fail("cannot register a controller");
+        };
+        let sock = CanSock::create_proto(0, 1 << 16, CAN_ISOTP);
+        let result = (|| -> Result<(), &'static str> {
+            let dev = crate::iface::uid_of(&name).ok_or("no device")?;
+            if !crate::iface::set_link_state(&name, true) {
+                return Err("cannot bring the controller up");
+            }
+            sock.set_isotp_options(IsotpOptions {
+                flags: isotp::WAIT_TX_DONE,
+                ..IsotpOptions::default()
+            })
+            .map_err(|_| "options refused")?;
+            sock.bind_addr(CanAddr {
+                ifindex,
+                tx_id: TX_ID,
+                rx_id: RX_ID,
+                ..CanAddr::default()
+            })
+            .map_err(|_| "bind refused")?;
+            // One frame is out as soon as the controller has it.
+            if sock.isotp_start(&[1; 7]) != Ok(Some(1)) || sock.is_isotp_sending() {
+                return Err("a single frame did not go out");
+            }
+            if sock.isotp_start(&[1; 100]) != Ok(Some(2)) {
+                return Err("a long message was refused");
+            }
+            if sock.isotp_start(&[1; 100]) != Err(errno::EAGAIN) {
+                return Err("two messages at a time");
+            }
+            let woken = Arc::new(WokenFlag::default());
+            let waker = core::task::Waker::from(woken.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut sent = core::pin::pin!(sock.isotp_sent(2));
+            let mut idle = core::pin::pin!(sock.isotp_idle());
+            if sent.as_mut().poll(&mut cx).is_ready() || idle.as_mut().poll(&mut cx).is_ready() {
+                return Err("the end of the transfer was not waited for");
+            }
+            deliver_rx(dev, &isotp_peer_frame(&[0x32, 0, 0]));
+            if !woken.0.load(Ordering::Acquire) {
+                return Err("the end of the transfer woke nobody");
+            }
+            if sent.as_mut().poll(&mut cx) != Poll::Ready(Err(errno::EMSGSIZE))
+                || idle.as_mut().poll(&mut cx).is_pending()
+            {
+                return Err("the refusal did not end the transfer");
+            }
+            // The sender has the error, so the next read has not.
+            if sock.recv(&mut [0u8; 8], false) != Err(errno::EAGAIN) {
+                return Err("an error was reported twice");
+            }
+            Ok(())
+        })();
+        sock.release();
+        unregister_device(&name);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    }
+    kernel_test_in!("net/can", smoke_isotp_waits_for_the_end_of_a_transfer);
+
+    /// `isotp_bind`: which addresses it takes, and that a controller which is
+    /// down is reported by the next read.
+    fn smoke_isotp_bind_checks_its_address() -> TestResult {
+        let device = Arc::new(SmallFifo {
+            room: core::sync::atomic::AtomicUsize::new(0),
+            sent: IrqSafeSpinLock::new(Vec::new()),
+        });
+        let Ok((name, ifindex)) = register_device("can%d", "small_fifo", false, device) else {
+            return TestResult::Fail("cannot register a controller");
+        };
+        let sock = CanSock::create_proto(0, 1 << 16, CAN_ISOTP);
+        let bind = |ifindex: u32, tx_id: u32, rx_id: u32| {
+            sock.bind_addr(CanAddr {
+                ifindex,
+                tx_id,
+                rx_id,
+                ..CanAddr::default()
+            })
+        };
+        let result = [
+            (bind(ifindex, 0x800, RX_ID), Err(errno::EINVAL)),
+            (bind(ifindex, TX_ID, NO_CAN_ID), Err(errno::EINVAL)),
+            (bind(0, TX_ID, RX_ID), Err(errno::ENODEV)),
+            (bind(ifindex, TX_ID, TX_ID), Err(errno::EADDRNOTAVAIL)),
+            (bind(ifindex, TX_ID, RX_ID), Ok(())),
+            (bind(ifindex, TX_ID, RX_ID), Err(errno::EINVAL)),
+            (
+                sock.recv(&mut [0u8; 8], false).map(|_| ()),
+                Err(errno::ENETDOWN),
+            ),
+        ];
+        sock.release();
+        unregister_device(&name);
+        if result.iter().any(|(got, want)| got != want) {
+            return TestResult::Fail("a bind had another result than on Linux");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_isotp_bind_checks_its_address);
 
     /// `isotp_rcv_ff`: a message of `max_pdu_size` bytes is asked for, with
     /// the 32-bit length on a classic link too, and a longer one is refused
     /// with the overflow status.
     fn smoke_isotp_takes_messages_up_to_its_limit() -> TestResult {
         for (total, status) in [(ISOTP_MAX_PAYLOAD, 0x30), (ISOTP_MAX_PAYLOAD + 1, 0x32)] {
-            let mut state = IsotpState {
-                bound: Some(CanAddr {
-                    ifindex: IFINDEX,
-                    tx_id: 0x100,
-                    rx_id: 0x200,
-                    ..CanAddr::default()
-                }),
-                ..IsotpState::default()
-            };
-            let mut data = [0u8; CANFD_MAX_DLEN];
-            data[0] = 0x10;
-            data[2..6].copy_from_slice(&(total as u32).to_be_bytes());
-            let first = CanFrame {
-                can_id: 0x200,
-                len: 8,
-                flags: 0,
-                data,
-            };
-            let (actions, _, error) = isotp_offer(&mut state, IFINDEX, &first, 5);
-            let answer = actions.first().map(|(_, frame, _)| frame.data[0]);
-            if answer != Some(status) || error.is_some() {
+            let mut state = isotp_state(0);
+            let mut first = [0u8; CAN_MAX_DLEN];
+            first[0] = 0x10;
+            first[2..6].copy_from_slice(&(total as u32).to_be_bytes());
+            let out = isotp_receive(&mut state, &first, NOW);
+            let answer = out.actions.first().map(|(_, frame, _)| frame.data[0]);
+            if answer != Some(status) || out.error.is_some() {
                 return TestResult::Fail("a wrong flow control for the size");
             }
             if state.rx.is_some() != (status == 0x30) {

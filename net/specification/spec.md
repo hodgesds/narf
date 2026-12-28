@@ -4533,7 +4533,8 @@ up), and carrier follows administrative state and bus-off
 (`can::report_state(uid, state)`, which also tells the sockets).
 Received frames enter via `can::deliver_rx(uid, frame)`. The sockets
 are those of the initial network namespace: one bound to a device
-that ends or leaves it gets `ENODEV` and is unbound. The socket
+that ends or leaves it gets `ENODEV` and is unbound, and one whose
+device is down at the bind or goes down gets `ENETDOWN`. The socket
 surface is the whole registered `PF_CAN` family (`can_create`
 errnos for the reserved TP16/TP20/MCNET numbers): `CAN_RAW`
 (bind by `sockaddr_can` ifindex, 0 = all devices; frame-sized
@@ -4546,11 +4547,18 @@ frames, classic and FD link layers, extended addressing,
 padding, broadcast modes, `SOL_CAN_ISOTP` options) and
 `CAN_J1939` (static and NAME-claimed addressing, bind/connect/
 filter/promisc, TP BAM/RTS-CTS and ETP transport, `SOL_CAN_J1939`
-options), all with Linux delivery semantics and one shared
-protocol timer (`can::tick`). An ISO-TP message has at most 8300 bytes, the
+options), all with Linux delivery semantics. BCM and J1939 share a
+protocol timer of 1 ms (`can::tick`); ISO-TP has a high-resolution one, armed for
+the first time that any of its sockets waits for. An ISO-TP message has at most 8300 bytes, the
 default `max_pdu_size`; an empty or a longer one is `EINVAL`, and an announced longer one is
-refused with an overflow flow-control frame. At most 64 of its frames are built
-at once, and the timer goes on with the rest. A J1939 message has at most
+refused with an overflow flow-control frame. One frame of it is on its way at a
+time: the echo of a consecutive frame, which comes when the controller has taken
+it, sends the next one, after the pause of STmin and `frame_txtime` (50 us unless
+set) counted from there; the end of a block waits for the next flow control. A
+frame whose echo does not come within 2 s and a flow control that does not come
+within 1 s end the transfer with `ECOMM`, and an overflow status with `EMSGSIZE`.
+`CAN_ISOTP_WAIT_TX_DONE` makes the send wait for the end and return its error; a
+close waits for a message on its way until a signal comes. A J1939 message has at most
 7 * 0xffffff bytes (`EMSGSIZE`; a broadcast of more than 1785 `EDESTADDRREQ`). A
 receiver collects one in pages, and refuses one of more than 4 MiB less 320 bytes,
 which Linux has no buffer for, or for whose data there is no memory, with reason 2

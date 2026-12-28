@@ -1173,6 +1173,9 @@ pub enum SockError {
     /// `ETIMEDOUT` — a listener of this host has no room for the connection.
     /// A blocking connect waits for that first.
     AcceptQueueFull,
+    /// `-ERESTARTSYS`: a signal ended the call before it did anything, and it
+    /// may be made again.
+    Restart,
     /// An errno produced by the kernel TCP stack (`narf_net::tcp::core`'s
     /// `*_errno` calls), which already chose Linux's errno for the condition
     /// (e.g. ECONNRESET, ETIMEDOUT, EHOSTUNREACH). Positive value.
@@ -1225,6 +1228,7 @@ impl SockError {
             Self::NoProtoOpt => errno::ENOPROTOOPT as i32,
             Self::TooManyRefs => errno::ETOOMANYREFS as i32,
             Self::AcceptQueueFull => errno::ETIMEDOUT as i32,
+            Self::Restart => errno::EINTR as i32,
             Self::Stack(e) => e,
         }
     }
@@ -4830,6 +4834,8 @@ impl SocketFile {
             | SocketState::InetWired { .. }
             | SocketState::Inet6Wired { .. }
             | SocketState::AltProto { .. } => return true,
+            // Nothing in a registry, but its close has to wait.
+            SocketState::Can { sock } => return sock.is_isotp_sending(),
             SocketState::InetConnected { .. } | SocketState::Inet6Connected { .. } => true,
             _ => false,
         };
@@ -4857,6 +4863,7 @@ impl SocketFile {
             Tcb(u32),
             None,
         }
+        self.finish_can_sending();
         let bound_path = self.bound_unix_path.lock().clone();
         let reg = {
             let state = self.state.lock();
