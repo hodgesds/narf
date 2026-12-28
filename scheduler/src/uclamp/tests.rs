@@ -355,6 +355,8 @@ fn smoke_uclamp_wake_and_sleep_reach_the_cpu() -> TestResult {
             let request = request(Some(300), Some(600));
             cputime.clamps.set_scheduler(&request, false, &QUEUES);
         }
+        // Asleep. A new task is runnable.
+        cell.flag.store(false, Ordering::SeqCst);
         cell
     };
     let clamps = || (rq(far, Clamp::Min), rq(far, Clamp::Max), rq_is_idle(far));
