@@ -1059,7 +1059,11 @@ fn smoke_pcid_confined_slot_policy() -> TestResult {
     let frame = DomainId::FRAME.raw();
     let bpf = DomainId::BPF.raw();
 
-    for slot in [BPF_TEXT_PML4_SLOT, BPF_ARENA_PML4_SLOT] {
+    for slot in [
+        BPF_TEXT_PML4_SLOT,
+        BPF_ARENA_PML4_SLOT,
+        crate::bpf_map_store::MAP_STORE_L0_SLOT,
+    ] {
         if !clone_keeps_slot(frame, slot) {
             return TestResult::Fail("FRAME must keep the BPF slots: it loads and JITs");
         }
@@ -1102,7 +1106,11 @@ fn smoke_pcid_confined_slots_applied() -> TestResult {
         return TestResult::Skip("PCID enforcer not active (PKS-class CPU)");
     }
 
-    for slot in [BPF_TEXT_PML4_SLOT, BPF_ARENA_PML4_SLOT] {
+    for slot in [
+        BPF_TEXT_PML4_SLOT,
+        BPF_ARENA_PML4_SLOT,
+        crate::bpf_map_store::MAP_STORE_L0_SLOT,
+    ] {
         for d in 0u8..16 {
             match (shared_slot_present(d, slot), clone_keeps_slot(d, slot)) {
                 (Some(true), true) | (Some(false), false) => {}

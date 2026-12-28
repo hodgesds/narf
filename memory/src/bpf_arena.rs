@@ -403,6 +403,29 @@ impl FreeRanges {
         true
     }
 
+    /// Mark `page` free again, merging with adjacent runs. Rollback
+    /// path for a populate whose alias tagging failed.
+    fn give(&mut self, page: u64) {
+        if self.is_free(page) {
+            return;
+        }
+        let mut start = page;
+        let mut end = page + 1;
+        self.runs.retain(|&(s, e)| {
+            if e == start {
+                start = s;
+                false
+            } else if s == end {
+                end = e;
+                false
+            } else {
+                true
+            }
+        });
+        let i = self.runs.partition_point(|&(s, _)| s < start);
+        self.runs.insert(i, (start, end));
+    }
+
     /// First free page at or after `from`.
     fn first_free_from(&self, from: u64) -> Option<u64> {
         for &(s, e) in &self.runs {
@@ -601,27 +624,75 @@ impl Arena {
     /// The callers are `bpf(2)`, arena creation, and the demand-fault path,
     /// none of which is one.
     pub fn populate(&self, page: usize) -> Result<ArenaPage, ArenaError> {
+        let mut inner = self.inner.lock();
+        let mut new_pages = Vec::new();
+        let out = self.populate_in(&mut inner, page, &mut new_pages);
+        self.finish_populate(&mut inner, new_pages, out)
+    }
+
+    /// Populate `count` pages starting at `from`. Alias tagging is
+    /// batched across the whole range: one `pageattr` call (one
+    /// all-CPU flush per 256-page chunk) instead of one per page.
+    pub fn populate_range(&self, from: usize, count: usize) -> Result<(), ArenaError> {
+        let mut inner = self.inner.lock();
+        let mut new_pages = Vec::new();
+        let mut result = Ok(());
+        for i in 0..count {
+            if let Err(e) = self.populate_in(&mut inner, from + i, &mut new_pages) {
+                result = Err(e);
+                break;
+            }
+        }
+        self.finish_populate(&mut inner, new_pages, result)
+    }
+
+    /// Tag the aliases of pages populated since `new_pages` was
+    /// empty, or roll them back whole if tagging fails: a populated
+    /// page whose direct-map alias stayed FRAME-keyed would be
+    /// reachable from every scope, which is exactly what the key
+    /// exists to prevent, so it is never published.
+    fn finish_populate<T>(
+        &self,
+        inner: &mut Inner,
+        new_pages: Vec<(u64, crate::frame::PhysFrame)>,
+        out: Result<T, ArenaError>,
+    ) -> Result<T, ArenaError> {
+        if new_pages.is_empty() {
+            return out;
+        }
+        let frames: Vec<crate::frame::PhysFrame> = new_pages.iter().map(|(_, f)| *f).collect();
+        if key_arena_aliases(&frames) {
+            return out;
+        }
+        for (page, frame) in new_pages {
+            // SAFETY: page mapped by populate_in under this lock and
+            // not yet published (populate has not returned).
+            unsafe { unmap_arena_pages(self.kva + page * 4096, 1) };
+            inner.frames.retain(|(p, _)| *p != page);
+            inner.free.give(page);
+            crate::frame::free_frame(frame);
+        }
+        Err(ArenaError::MapFailed)
+    }
+
+    fn populate_in(
+        &self,
+        inner: &mut Inner,
+        page: usize,
+        new_pages: &mut Vec<(u64, crate::frame::PhysFrame)>,
+    ) -> Result<ArenaPage, ArenaError> {
         let page = page as u64;
         if page >= self.max_pages {
             return Err(ArenaError::OutOfRange);
         }
         let kva = self.kva + page * 4096;
-
-        let mut inner = self.inner.lock();
         if !inner.free.is_free(page) {
             let phys = inner
                 .frames
                 .iter()
                 .find(|(p, _)| *p == page)
                 .map(|(_, f)| f.start_address())
-                // A page that is not free must be in `frames`: `take` and the
-                // push below happen under this one lock, and nothing else
-                // writes either. Surfacing it as a typed error rather than an
-                // `expect` keeps a bookkeeping bug from panicking the kernel
-                // from a page-fault handler.
                 .ok_or(ArenaError::OutOfRange)?;
-            // Already populated and already tagged with the arena's tag;
-            // derive the pointer rather than re-tagging.
             let tagged_kva = tagged_alias(kva, self.tag);
             return Ok(ArenaPage {
                 kva,
@@ -630,15 +701,15 @@ impl Arena {
             });
         }
         let frame = crate::frame::alloc_frame_above_min().map_err(|_| ArenaError::NoFrame)?;
-        // Zero on populate: arena memory is program-visible and must not leak
-        // whatever the previous owner of the frame left behind.
-        // SAFETY: freshly-allocated frame, reachable through the kernel RAM
-        // accessor, exclusively ours until mapped below.
+        // Zero on populate, through the direct-map alias while it is
+        // still FRAME-keyed; alias tagging happens in
+        // `finish_populate`, under the same lock, before populate
+        // returns and any mapping can name the frame.
+        // SAFETY: freshly-allocated frame, exclusively ours.
         unsafe {
             core::ptr::write_bytes(frame.start_address().kernel_mut_ptr::<u8>(), 0, 4096);
         }
-        // SAFETY: `kva` is a fresh page-aligned VA inside the arena window,
-        // whose top-level table `reserve_kernel_slots` installed at boot.
+        // SAFETY: `kva` is a fresh page-aligned VA inside the arena window.
         if let Err(e) = unsafe { map_arena_page(kva, frame.start_address()) } {
             crate::frame::free_frame(frame);
             return Err(e);
@@ -646,24 +717,15 @@ impl Arena {
         let phys = frame.start_address();
         inner.free.take(page);
         inner.frames.push((page, frame));
-        // SAFETY: the page is mapped Tagged Normal and exclusively ours.
-        // Tagging happens after the zeroing above, which went through the
-        // untagged direct-map alias: a store via a non-tagged alias may leave
-        // a location's tag UNKNOWN, so the tag has to be written last.
+        new_pages.push((page, frame));
+        // SAFETY: the page is mapped Tagged Normal and exclusively ours;
+        // granule tagging after the zeroing, as before.
         let tagged_kva = unsafe { tag_arena_page(kva, self.tag) };
         Ok(ArenaPage {
             kva,
             tagged_kva,
             phys,
         })
-    }
-
-    /// Populate `count` pages starting at `from`.
-    pub fn populate_range(&self, from: usize, count: usize) -> Result<(), ArenaError> {
-        for i in 0..count {
-            self.populate(from + i)?;
-        }
-        Ok(())
     }
 
     /// First page that is still unpopulated at or after `from`.
@@ -756,10 +818,47 @@ impl Drop for Arena {
             // userspace mapping holds a pointer into it (see above).
             unsafe { unmap_arena_pages(self.kva + first * 4096, last - first + 1) };
         }
-        for (_, frame) in frames {
-            crate::frame::free_frame(frame);
+        // Clear the BPF alias key before any frame returns to the
+        // buddy; a frame whose clear fails is leaked rather than
+        // reused still keyed. One batched call for the whole arena.
+        // Drop implies no live user mapping (see above), and the
+        // user leaf never carried the supervisor key in any case.
+        let phys_frames: Vec<crate::frame::PhysFrame> = frames.iter().map(|(_, f)| *f).collect();
+        if clear_arena_aliases(&phys_frames) {
+            for (_, frame) in frames {
+                crate::frame::free_frame(frame);
+            }
         }
     }
+}
+
+/// Key every kernel alias of `frames` to the BPF domain (x86_64).
+/// The userspace SHARED leaf is a separate user mapping and is not
+/// touched: supervisor keys do not apply to it, so a live user
+/// mapping neither blocks tagging nor changes behaviour. On
+/// aarch64 the per-arena granule tag is already alias-complete.
+#[cfg(target_arch = "x86_64")]
+fn key_arena_aliases(frames: &[crate::frame::PhysFrame]) -> bool {
+    // SAFETY: frames exclusively owned by the arena, cleared in Drop.
+    unsafe {
+        crate::pageattr::set_pages_protection_key(frames, narf_lib::id::DomainId::BPF.raw()).is_ok()
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn key_arena_aliases(_frames: &[crate::frame::PhysFrame]) -> bool {
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+fn clear_arena_aliases(frames: &[crate::frame::PhysFrame]) -> bool {
+    // SAFETY: exactly the frames key_arena_aliases tagged.
+    unsafe { crate::pageattr::clear_pages_protection_key(frames).is_ok() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn clear_arena_aliases(_frames: &[crate::frame::PhysFrame]) -> bool {
+    true
 }
 
 // ── Mapping ────────────────────────────────────────────────────────────
@@ -777,22 +876,17 @@ unsafe fn map_arena_page(va: u64, phys: PhysAddr) -> Result<(), ArenaError> {
     // snapshot-copied top-level kernel entry / the shared page tables, not the
     // global bit. Never `USER`: userspace reaches arena pages through its own
     // SHARED mapping of the same frames, not through this window.
-    let mut flags = PtFlags::WRITABLE | PtFlags::NO_EXEC;
-    // Key the window leaf to the owning BPF domain, as `bpf_stack` does for
-    // the per-CPU stack: a confined program (FRAME+BPF) and neutral FRAME
-    // state (all keys allowed) reach it, every other domain scope takes a
-    // protection-key `#PF` instead of reading or scribbling another
-    // program's arena. PK bits are meaningful only after PKS is enabled.
-    // The userspace SHARED alias is a separate user leaf over the same
-    // frame and carries no supervisor key, so this does not change the
-    // user mapping. The direct-map alias of the frame stays FRAME-keyed,
-    // as it does for the BPF stack and the per-domain slab: alias-complete
-    // tagging (`pageattr`) is refused for pages under a live user mapping
-    // and costs an all-CPU flush per populate, so it is a named remainder,
-    // not silently claimed here.
-    if narf_arch::x86_64::pks::is_active() {
-        flags |= PtFlags::pk(narf_lib::id::DomainId::BPF.raw());
-    }
+    // Key the window leaf to the BPF domain, unconditionally: PK
+    // bits are inert until CR4.PKS is set, so a page populated
+    // before PKS goes live is already keyed when it does — no
+    // re-key transition. Only a FRAME+BPF scope reaches it; neutral
+    // FRAME state denies the BPF key, and every other domain scope
+    // takes a protection-key `#PF`. The direct-map alias is keyed
+    // the same way (`key_arena_aliases`, batched per populate
+    // range), so no FRAME-keyed alias exists. The userspace SHARED
+    // alias is a separate user leaf and carries no supervisor key.
+    let flags =
+        PtFlags::WRITABLE | PtFlags::NO_EXEC | PtFlags::pk(narf_lib::id::DomainId::BPF.raw());
     // SAFETY: `root` is the recorded kernel root whose arena top-level entry
     // exists; `va` is fresh, page-aligned VA inside that window.
     unsafe { map_4kb(root, VirtAddr::new(va), phys, flags).map_err(|_| ArenaError::MapFailed) }
@@ -963,7 +1057,9 @@ fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
     }
     // Freshly populated pages must be zeroed — arena memory is
     // program-visible and must never leak the previous owner's bytes.
-    // SAFETY: `va` names a page this call just mapped RW.
+    let _scope = crate::bpf_scope::enter();
+    // SAFETY: `va` names a page this call just mapped RW; the BPF
+    // scope is open for the touch (neutral FRAME denies the key).
     unsafe {
         let p = va as *mut u64;
         if p.read_volatile() != 0 {
@@ -989,10 +1085,16 @@ fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
     if arena.populate(64).is_ok() {
         return TestResult::Fail("populate accepted a page past max_pages");
     }
-    // The populated leaf is keyed to the BPF domain when PKS is live, so a
-    // foreign domain scope cannot reach this arena through its window VA.
+    // The populated leaf and its direct-map alias are keyed to the
+    // BPF domain, so a foreign domain scope cannot reach this arena
+    // through either VA.
     #[cfg(target_arch = "x86_64")]
     if narf_arch::x86_64::pks::is_active() {
+        if crate::pageattr::protection_key_of_page(page.phys)
+            != Some(narf_lib::id::DomainId::BPF.raw())
+        {
+            return TestResult::Fail("arena direct-map alias is not BPF-keyed");
+        }
         let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
             return TestResult::Fail("arena root disappeared after populate");
         };
@@ -1098,7 +1200,9 @@ fn smoke_bpf_arena_slot_packs_several_arenas() -> TestResult {
     if a.populate(0).is_err() || b.populate(0).is_err() {
         return TestResult::Fail("populate failed");
     }
-    // SAFETY: both pages were just mapped RW by `populate`.
+    let _scope = crate::bpf_scope::enter();
+    // SAFETY: both pages were just mapped RW by `populate`; BPF
+    // scope open for the touches.
     unsafe {
         (a.kva() as *mut u64).write_volatile(0xAAAA_AAAA_AAAA_AAAA);
         (b.kva() as *mut u64).write_volatile(0xBBBB_BBBB_BBBB_BBBB);

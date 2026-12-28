@@ -78,10 +78,11 @@ const STATE_CLAIMED: u8 = 2;
 /// Mirrors `narf_memory::x86_64::domain::PRIVATE_PML4_BASE`; duplicated
 /// because `arch` must not depend on `memory`.
 const PRIVATE_PML4_BASE: u64 = 256;
-/// Confined shared slots (BPF text/stack and arena), present only in
-/// the FRAME and BPF clones under PCID. Mirrors
-/// `narf_memory::bpf_text::{BPF_TEXT_PML4_SLOT, BPF_ARENA_PML4_SLOT}`.
-const CONFINED_SLOTS: [u64; 2] = [273, 275];
+/// Confined shared slots (BPF text/stack, arena, map storage),
+/// present only in the FRAME and BPF clones under PCID. Mirrors
+/// `narf_memory::bpf_text::{BPF_TEXT_PML4_SLOT, BPF_ARENA_PML4_SLOT}`
+/// and `narf_memory::bpf_map_store::MAP_STORE_L0_SLOT`.
+const CONFINED_SLOTS: [u64; 3] = [273, 275, 281];
 /// `DomainId::BPF` raw value; the confined slots are its windows.
 const BPF_DOMAIN: u8 = 14;
 
@@ -148,7 +149,14 @@ pub fn classify(error_code: u64, addr: u64, domain: u8) -> Option<DomainFaultKin
         let owner = (slot - PRIVATE_PML4_BASE) as u8;
         return (owner != domain).then_some(DomainFaultKind::PrivateSlot);
     }
-    if CONFINED_SLOTS.contains(&slot) && domain != BPF_DOMAIN {
+    if CONFINED_SLOTS.contains(&slot) {
+        // A foreign domain is refused the BPF windows under PCID;
+        // the BPF domain itself faults not-present on an
+        // unpopulated arena/map-store page. Both are enforcement
+        // refusals the BPF entry trampoline contains (the extable
+        // is consulted first, so JIT body faults keep their own
+        // recovery and only interp/kfunc faults reach here).
+        let _ = BPF_DOMAIN;
         return Some(DomainFaultKind::ConfinedSlot);
     }
     None

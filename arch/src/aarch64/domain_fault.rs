@@ -43,10 +43,10 @@
 //!     code and its PC is not in a module image, so the entry match
 //!     refuses it; an unscoped builtin also runs as FRAME, which
 //!     the classifier refuses outright;
-//!   - BPF — the BPF domain is refused by the classifier itself.
-//!     BPF has its own recovery surface (the extable fixup for JIT
-//!     probe loads, checked before this hook) and no quarantine
-//!     owner to charge a contained fault to;
+//!   - BPF JIT faults — the extable fixup is checked before this
+//!     hook, so native body faults keep their own recovery; an
+//!     interp/kfunc tag fault in the BPF domain is contained here
+//!     and charged to the program as `Trap::DomainFault`;
 //!   - a non-enforcement fault — translation, permission (sealed
 //!     text), alignment, instruction abort, an EL0 abort, or any
 //!     fault on a CPU without MTE, where no tag check can fire and
@@ -99,8 +99,7 @@ const STATE_FREE: u8 = 0;
 const STATE_ARMED: u8 = 1;
 const STATE_CLAIMED: u8 = 2;
 
-/// `DomainId::BPF` raw value. Refused by [`classify`]: BPF faults
-/// belong to the extable/verifier surface, not module quarantine.
+/// `DomainId::BPF` raw value, for the module docs above.
 const BPF_DOMAIN: u8 = 14;
 
 // ESR_EL1 fields (Arm ARM DDI0487 D5.4): EC in bits [31:26], the
@@ -148,17 +147,20 @@ pub struct DomainFault {
 ///
 /// `domain` is the domain whose scope is open. Returns `None` for
 /// everything else — EL0 aborts, instruction aborts, translation /
-/// permission / alignment faults, FRAME, and the BPF domain — which
+/// permission / alignment faults and FRAME — which
 /// keep their existing recovery surfaces and, failing those, the
 /// panic surface. Builtins are refused here when unscoped (FRAME)
 /// and by the armed-entry match in [`recover`] when scoped: no
 /// entry is ever armed for builtin code.
 pub fn classify(esr: u64, domain: u8) -> Option<DomainFaultKind> {
-    if domain == 0 || domain == BPF_DOMAIN {
+    if domain == 0 {
         // FRAME is the TCB: it may reach every domain, so a FRAME
         // fault is a kernel bug, never a containment candidate.
-        // BPF has the extable and no quarantine owner (see the
-        // module docs).
+        // BPF is contained like any other domain: the extable is
+        // consulted first for JIT faults, and the BPF entry
+        // trampoline (armed by `narf_bpf::domain::run_guarded`)
+        // is the quarantine owner for interp/kfunc tag faults.
+        let _ = BPF_DOMAIN;
         return None;
     }
     if (esr >> EC_SHIFT) & EC_MASK != EC_DATA_ABORT_CURRENT_EL {

@@ -291,22 +291,34 @@ impl JitImage {
         self.alloc.as_ref().map_or(0, |a| a.len)
     }
 
-    /// Bytes of emitted text for privileged program introspection.
-    ///
-    /// The allocation remains mapped read-execute for this image's lifetime;
-    /// sealing removes writable aliases, not read access through its program
-    /// VA. `BPF_OBJ_GET_INFO_BY_FD` holds the owning program `Arc` while it
-    /// copies this slice, so reclamation cannot race the read.
+    /// Entry VA, for perf notes that name the image without
+    /// reading it. 0 when there is no allocation.
     #[inline]
     #[must_use]
-    pub fn text(&self) -> &[u8] {
+    pub fn entry_addr(&self) -> u64 {
+        if self.alloc.is_some() {
+            self.entry
+        } else {
+            0
+        }
+    }
+
+    /// Copy of the emitted text for privileged introspection.
+    ///
+    /// The text window leaf and its direct-map alias are BPF-keyed,
+    /// so a FRAME-side reader cannot borrow the bytes: neutral
+    /// FRAME state denies the BPF key on PKS hardware. The copy
+    /// runs inside the BPF storage scope; the caller holds the
+    /// owning program `Arc`, so reclamation cannot race it.
+    #[must_use]
+    pub fn text_copy(&self) -> alloc::vec::Vec<u8> {
         let Some(a) = self.alloc.as_ref() else {
-            return &[];
+            return alloc::vec::Vec::new();
         };
-        // SAFETY: `a.va..a.va+a.len` is the live mapping owned by this image.
-        // It remains readable until `JitImage::drop`, which cannot run while
-        // this borrow exists.
-        unsafe { core::slice::from_raw_parts(a.as_ptr(), a.len) }
+        let _scope = crate::storage::enter_storage();
+        // SAFETY: `a.va..a.va+a.len` is the live mapping owned by
+        // this image, BPF scope open for the read.
+        unsafe { core::slice::from_raw_parts(a.as_ptr(), a.len) }.to_vec()
     }
 
     /// Whether the emitted code dereferences the arena slot base.
@@ -605,8 +617,8 @@ pub fn try_compile(
     // the arena epilogue, which is a wrong answer rather than a crash and so is
     // exactly the kind that goes unnoticed.
     debug_assert!(
-        compiled.faults.0.iter().all(|f| f.arena),
-        "codegen produced a non-arena fault entry that gate 3 should have refused"
+        compiled.faults.0.iter().all(|f| f.arena || f.prologue),
+        "codegen produced a fault entry that is neither arena nor prologue"
     );
     // An arena entry resumes at the arena epilogue and zeroes nothing: the
     // program stops. `GpReg::NONE` is what says so — see `emit_arena_epilogue`

@@ -54,7 +54,7 @@ fn a64_words(code: &[u8]) -> Vec<u32> {
 ///   stp  x21, x22, [sp, #16]
 ///   stp  x24, x25, [sp, #32]
 ///   stur x30, [sp, #48]      ; the link register, which BLR clobbers
-///   stur x3,  [sp, #56]      ; the arena slot base, in the frame's padding
+///   stur x3,  [sp, #64]      ; the arena slot base, in the frame's padding
 ///   add x26, sp, #0  ; anchor the entry sp for abort recovery
 ///   mov x24, x2      ; fuel, before anything writes x2 (R2)
 ///   mov x25, x0      ; frame top, before anything writes x0 (R0)
@@ -73,11 +73,11 @@ fn a64_words(code: &[u8]) -> Vec<u32> {
 /// constant pins a bug as faithfully as it pins a fix — which is exactly how
 /// the x86-64 prologue once shipped without `push rbp` and its test passed.
 const A64_PROLOGUE: [u32; 9] = [
-    0xa9bc_53f3,
+    0xa9bb_53f3,
     0xa901_5bf5,
     0xa902_67f8,
-    0xf803_03fe,
-    0xf803_83e3,
+    0xa903_6bfe,
+    0xf804_03e3,
     0x9100_03fa, // add x26, sp, #0 (anchor)
     0xaa02_03f8,
     0xaa00_03f9,
@@ -85,12 +85,12 @@ const A64_PROLOGUE: [u32; 9] = [
 ];
 
 /// `ldp x21,x22,[sp,#16]; ldp x24,x25,[sp,#32]; ldur x30,[sp,#48];`
-/// `ldp x19,x20,[sp],#64; ret`
+/// `ldp x19,x20,[sp],#80; ret`
 const A64_RESTORE: [u32; 5] = [
     0xa941_5bf5,
     0xa942_67f8,
-    0xf843_03fe,
-    0xa8c4_53f3,
+    0xa943_6bfe,
+    0xa8c5_53f3,
     0xd65f_03c0,
 ];
 
@@ -185,8 +185,8 @@ fn a64_image(items: &[Decoded]) -> (Vec<u32>, core::ops::Range<usize>) {
     let c = aarch64::compile(&verified(items)).expect("should compile");
     assert_eq!(c.entry_off, 0);
     assert!(
-        c.faults.0.is_empty(),
-        "a program with no arena access has nothing to record"
+        c.faults.0.iter().all(|f| f.prologue),
+        "a program with no arena access records only prologue sites"
     );
     let w = a64_words(&c.code);
     assert_eq!(
@@ -1278,8 +1278,8 @@ fn a64_an_arena_access_inside_a_suspendable_subprogram_keeps_entry_sp() {
     let compiled = aarch64::compile(&prog)
         .expect("explicit continuation calls keep the entry-relative arena slot valid");
     assert_eq!(compiled.return_points.len(), 1);
-    assert_eq!(compiled.faults.0.len(), 1);
-    assert!(compiled.faults.0[0].arena);
+    assert_eq!(compiled.faults.0.iter().filter(|f| f.arena).count(), 1);
+    assert!(compiled.faults.0.iter().any(|f| f.arena));
     assert!(
         !a64_words(&compiled.code)
             .into_iter()
@@ -1321,7 +1321,7 @@ fn a64_an_arena_store_takes_the_slot_relative_shape() {
             0xf2c0_0010, // movk x16, #0, lsl #32
             0xf2e0_0010, // movk x16, #0, lsl #48
             0x8b10_0129, // add  x9, x9, x16   — x9 is now the handle
-            0xf843_83f1, // ldur x17, [sp,#56] — the parked slot base
+            0xf844_03f1, // ldur x17, [sp,#64] — the parked slot base
             0x8b09_0231, // add  x17, x17, x9  — the address
             0xd280_0030, // movz x16, #1       — the stored value
             0xf2a0_0010, // movk x16, #0, lsl #16
@@ -1336,12 +1336,25 @@ fn a64_an_arena_store_takes_the_slot_relative_shape() {
     // The value is materialised *after* the address, because `emit_arena_addr`
     // uses x16 as scratch for the displacement. Reversing the two would store a
     // displacement instead of a value, and the golden above is what says so.
-    assert_eq!(c.faults.0.len(), 1);
-    assert!(c.faults.0[0].arena);
-    assert_eq!(c.faults.0[0].dst_host_reg, None);
+    assert_eq!(c.faults.0.iter().filter(|f| f.arena).count(), 1);
+    assert!(c.faults.0.iter().any(|f| f.arena));
+    assert_eq!(
+        c.faults
+            .0
+            .iter()
+            .find(|f| f.arena)
+            .expect("arena fault")
+            .dst_host_reg,
+        None
+    );
     // The faulting word is the `stur`, not the address arithmetic before it.
     assert_eq!(
-        c.faults.0[0].fault_off as usize,
+        c.faults
+            .0
+            .iter()
+            .find(|f| f.arena)
+            .expect("arena fault")
+            .fault_off as usize,
         (A64_PROLOGUE.len() + 2 + 12) * 4
     );
 }
@@ -1366,17 +1379,26 @@ fn a64_the_arena_fixup_is_the_epilogue_and_not_the_next_instruction() {
         0,
         None,
     );
-    let arena_epi = w.len()
-        - A64_FAULT_EPILOGUE.len()
-        - A64_ARENA_UNALIGNED_EPILOGUE.len()
-        - A64_ARENA_EPILOGUE.len();
+    let arena_epi = c
+        .faults
+        .0
+        .iter()
+        .find(|f| f.arena)
+        .expect("arena fault")
+        .fixup_off as usize
+        / 4;
     assert_eq!(
         &w[arena_epi..arena_epi + A64_ARENA_EPILOGUE.len()],
         &A64_ARENA_EPILOGUE,
         "the exception-table target must remain the arena-fault epilogue"
     );
     assert_eq!(
-        c.faults.0[0].fixup_off as usize,
+        c.faults
+            .0
+            .iter()
+            .find(|f| f.arena)
+            .expect("arena fault")
+            .fixup_off as usize,
         arena_epi * 4,
         "the fixup must name the arena epilogue, not the next instruction"
     );
@@ -1406,7 +1428,7 @@ fn a64_an_arena_load_and_a_register_store_take_the_same_shape() {
         &body[..4],
         &[
             0x2a02_03e9, // mov  w9, w2
-            0xf843_83f1, // ldur x17, [sp,#56]
+            0xf844_03f1, // ldur x17, [sp,#64]
             0x8b09_0231, // add  x17, x17, x9
             0xf840_0223, // ldur x3, [x17]
         ],
@@ -1433,7 +1455,7 @@ fn a64_an_arena_load_and_a_register_store_take_the_same_shape() {
         &body[..4],
         &[
             0x2a02_03e9, // mov  w9, w2
-            0xf843_83f1, // ldur x17, [sp,#56]
+            0xf844_03f1, // ldur x17, [sp,#64]
             0x8b09_0231, // add  x17, x17, x9
             0xf800_0223, // stur x3, [x17]
         ],
@@ -1468,7 +1490,7 @@ fn a64_a_non_arena_access_keeps_the_plain_shape() {
         "a non-arena store must keep the plain addressing shape, got {:08x}",
         body[4]
     );
-    assert!(c.faults.0.is_empty());
+    assert!(c.faults.0.iter().all(|f| f.prologue));
 }
 
 #[test]
@@ -1489,8 +1511,8 @@ fn a64_an_arena_atomic_uses_the_slot_relative_shape_and_records_its_fault() {
         None,
     );
     let c = aarch64::compile(&prog).expect("the arena atomic compiles");
-    assert_eq!(c.faults.0.len(), 1);
-    let fault = c.faults.0[0];
+    assert_eq!(c.faults.0.iter().filter(|f| f.arena).count(), 1);
+    let fault = *c.faults.0.iter().find(|f| f.arena).expect("arena fault");
     assert!(fault.arena && fault.fixup_off > fault.fault_off);
     let words = a64_words(&c.code);
     assert_eq!(
@@ -1521,8 +1543,8 @@ fn a64_a_fetching_bitwise_arena_atomic_lowers_via_lse() {
         None,
     );
     let c = aarch64::compile(&prog).expect("the fetching bitwise arena atomic lowers on aarch64");
-    assert_eq!(c.faults.0.len(), 1);
-    assert!(c.faults.0[0].arena);
+    assert_eq!(c.faults.0.iter().filter(|f| f.arena).count(), 1);
+    assert!(c.faults.0.iter().any(|f| f.arena));
 }
 
 #[test]
@@ -1546,8 +1568,8 @@ fn a64_a_fetching_bitwise_and_arena_atomic_faults_at_the_ldclr() {
         None,
     );
     let c = aarch64::compile(&prog).expect("an AND fetching bitwise arena atomic lowers");
-    assert_eq!(c.faults.0.len(), 1);
-    assert!(c.faults.0[0].arena);
+    assert_eq!(c.faults.0.iter().filter(|f| f.arena).count(), 1);
+    assert!(c.faults.0.iter().any(|f| f.arena));
 }
 
 // ── differential: reference evaluator vs. emulated native code ───────
@@ -2057,14 +2079,25 @@ fn a64_execute_with_continuation(
             // ADD (immediate)
             let sh = (w >> 22) & 1;
             let imm = u64::from((w >> 10) & 0xfff) << (12 * sh);
-            let v = cpu.read(rn, wide).wrapping_add(imm);
-            cpu.write(rd, wide, v);
+            // ADD (immediate): register 31 is `sp` on both sides.
+            let a = if rn == 31 { cpu.sp } else { cpu.read(rn, wide) };
+            let v = a.wrapping_add(imm);
+            if rd == 31 {
+                cpu.sp = v;
+            } else {
+                cpu.write(rd, wide, v);
+            }
         } else if w & 0x7f80_0000 == 0x5100_0000 {
             // SUB (immediate)
             let sh = (w >> 22) & 1;
             let imm = u64::from((w >> 10) & 0xfff) << (12 * sh);
-            let v = cpu.read(rn, wide).wrapping_sub(imm);
-            cpu.write(rd, wide, v);
+            let a = if rn == 31 { cpu.sp } else { cpu.read(rn, wide) };
+            let v = a.wrapping_sub(imm);
+            if rd == 31 {
+                cpu.sp = v;
+            } else {
+                cpu.write(rd, wide, v);
+            }
         } else if w & 0x7fe0_8000 == 0x1b00_0000 {
             // MADD Rd, Rn, Rm, Ra
             let ra = (w >> 10) & 31;
@@ -2899,14 +2932,15 @@ fn a64_the_prologue_saves_x30_because_blr_clobbers_it() {
     // someone updated the constant to match.
     let c = aarch64::compile(&verified(&[mov(0, 42), EXIT])).expect("compiles");
     let w = a64_words(&c.code);
+    // x30 pairs with the anchor x26 in an STP/LDP at a scaled offset.
     let x30_ur = |load: bool| {
-        let base = if load { 0xF840_0000u32 } else { 0xF800_0000 };
+        let base = if load { 0xA940_0000u32 } else { 0xA900_0000 };
         w.iter()
             .copied()
             .filter(move |&x| {
-                (x & 0xFFE0_0000) == base && (x & 0x1F) == 30 && ((x >> 5) & 0x1F) == 31
+                (x & 0xFFC0_0000) == base && (x & 0x1F) == 30 && ((x >> 5) & 0x1F) == 31
             })
-            .map(a64_ldst_ur_bytes)
+            .map(a64_stp_pre_bytes)
             .collect::<Vec<i32>>()
     };
     let saves = x30_ur(false);
@@ -2939,8 +2973,8 @@ fn a64_the_claimed_frame_is_sixteen_byte_aligned_and_holds_every_saved_slot() {
     let x30_off = w
         .iter()
         .copied()
-        .find(|&x| (x & 0xFFE0_0000) == 0xF800_0000 && (x & 0x1F) == 30)
-        .map(a64_ldst_ur_bytes)
+        .find(|&x| (x & 0xFFC0_0000) == 0xA900_0000 && (x & 0x1F) == 30)
+        .map(a64_stp_pre_bytes)
         .expect("the prologue must store x30");
     assert!(
         x30_off + 8 <= frame,
