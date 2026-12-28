@@ -546,9 +546,11 @@ pub mod ipv4 {
             }
         }
         // `alloc_large_system_hash("TCP established")`: a bucket for each
-        // 128 KiB, of which there are half as many orphans.
+        // 128 KiB, of which there are half as many orphans, and connections in
+        // TIME-WAIT.
         let buckets = (all / 32).max(1).next_power_of_two().min(512 * 1024);
         TCP_MAX_ORPHANS.store((buckets / 2) as u32, Ordering::Relaxed);
+        super::tcp_net::set_max_tw_buckets((buckets / 2) as u32);
     }
 
     /// `net.ipv4.tcp_rmem[2]`: the most receive-buffer autotuning may give

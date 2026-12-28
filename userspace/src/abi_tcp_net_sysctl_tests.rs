@@ -45,6 +45,9 @@ fn smoke_abi_tcp_net_keys() -> TestResult {
         for (name, default, taken, refused) in [
             ("shrink_window", 0, 1, 2),
             ("workaround_signed_windows", 0, 255, 256),
+            ("rfc1337", 0, 255, 256),
+            ("tw_reuse", 2, 0, 3),
+            ("tw_reuse_delay", 1_000, 60_000, 60_001),
         ] {
             if value(name)? != default {
                 return Err("a TCP key has another default");
@@ -56,6 +59,14 @@ fn smoke_abi_tcp_net_keys() -> TestResult {
             if set_to < 2 || after != Ok(taken) || too_much != EINVAL {
                 return Err("a TCP key does not take what it should");
             }
+        }
+        // An `int`, the default of which goes by the memory of the machine.
+        let limit = value("max_tw_buckets")?;
+        let set_to = set("max_tw_buckets", "5000\n");
+        let after = value("max_tw_buckets");
+        let _ = set("max_tw_buckets", &format!("{limit}\n"));
+        if limit < 1 || set_to != 5 || after != Ok(5000) {
+            return Err("tcp_max_tw_buckets does not take a number");
         }
         Ok(())
     })

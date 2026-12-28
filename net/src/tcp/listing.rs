@@ -23,7 +23,8 @@ pub enum RowKind {
     Socket,
     /// `TCP_NEW_SYN_RECV`: a half-open connection of a listener.
     Request,
-    /// `TCP_TIME_WAIT`: what is left of a connection after its end.
+    /// `TCP_TIME_WAIT`: what is left of a connection after its end for the socket, in
+    /// TIME-WAIT or FIN-WAIT-2.
     TimeWait,
 }
 
@@ -85,16 +86,13 @@ impl<A> TcbSnapshot<A> {
         user_hz(self.timer_expires_ns)
     }
 
-    /// The entry of `t` at these addresses.
+    /// The entry of `t` at these addresses. [`super::tw`] makes those of the last kind.
     pub(super) fn of(t: &Tcb, id: u32, local_addr: A, remote_addr: A) -> Self {
         let now = narf_time::now_cycles();
         let until = |deadline: u64| narf_time::cycles_to_ns(deadline.saturating_sub(now));
-        let kind = if t.state == TcpState::TimeWait {
-            RowKind::TimeWait
-        } else if t.state == TcpState::SynReceived && t.in_syn_queue {
-            RowKind::Request
-        } else {
-            RowKind::Socket
+        let kind = match t.state == TcpState::SynReceived && t.in_syn_queue {
+            true => RowKind::Request,
+            false => RowKind::Socket,
         };
         let socket = kind == RowKind::Socket;
         let (timer_active, deadline) = if t.retx_deadline_cycles != 0 {
@@ -103,8 +101,8 @@ impl<A> TcbSnapshot<A> {
             (4, t.persist_deadline_cycles)
         } else if let Some(deadline) = t.keepalive_deadline_cycles() {
             (2, deadline)
-        } else if t.time_wait_deadline_cycles != 0 {
-            (3, t.time_wait_deadline_cycles)
+        } else if t.fin_wait2_deadline_cycles != 0 {
+            (2, t.fin_wait2_deadline_cycles)
         } else {
             (0, now)
         };
@@ -123,10 +121,10 @@ impl<A> TcbSnapshot<A> {
                 true => t.send_buf.len().min(u32::MAX as usize) as u32,
                 false => 0,
             },
-            rx_queue: match kind {
-                RowKind::Socket if listens => t.accept_queue.len() as u32,
-                RowKind::Socket => t.recv_buf.in_order_len().min(i32::MAX as usize) as u32,
-                _ => 0,
+            rx_queue: match socket {
+                true if listens => t.accept_queue.len() as u32,
+                true => t.recv_buf.in_order_len().min(i32::MAX as usize) as u32,
+                false => 0,
             },
             retrnsmt: t.rto_count,
             timer_active,

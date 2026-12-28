@@ -68,6 +68,7 @@ use crate::tcp::core::{
 };
 use crate::tcp::recovery::XmitTimer;
 use crate::tcp::state_machine::{Shutdown, TcpState};
+use crate::tcp::tw;
 
 mod defer_accept;
 
@@ -469,23 +470,10 @@ fn advance_clock() -> bool {
     fired
 }
 
-/// Expire every TIME-WAIT timer (the 2·MSL reaper) and tick.
+/// Let 2·MSL pass for every connection in TIME-WAIT.
 fn expire_time_wait() {
-    for id in live_ids() {
-        let tw = __with_tcb_mut(id, |t| {
-            if t.state == TcpState::TimeWait {
-                t.time_wait_deadline_cycles = 1;
-                true
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
-        if tw {
-            if let Some(arc) = lookup_tcb(id) {
-                tick_retransmit(&arc);
-            }
-        }
+    for id in tw::__ids() {
+        let _ = tw::__age(id, 60_000);
     }
 }
 
@@ -605,8 +593,12 @@ fn open() -> Result<Conn, &'static str> {
     })
 }
 
+/// The state of a connection, also of one that goes on without its socket.
 fn state_of(id: u32) -> Option<TcpState> {
-    __with_tcb(id, |t| t.state)
+    match tw::__of(id) {
+        Some((state, ..)) => Some(state),
+        None => __with_tcb(id, |t| t.state),
+    }
 }
 
 // ── Data helpers ────────────────────────────────────────────────────────────
@@ -1100,9 +1092,12 @@ fn tcp_e2e_graceful_close(client_closes_first: bool) -> Result<(), &'static str>
     if state_of(active) != Some(TcpState::TimeWait) {
         return Err("active closer not in TIME-WAIT after the peer's FIN");
     }
-    expire_time_wait();
     if lookup_tcb(active).is_some() {
-        return Err("TIME-WAIT TCB not reaped after 2*MSL");
+        return Err("a closed socket outlived its connection's last state");
+    }
+    expire_time_wait();
+    if state_of(active).is_some() {
+        return Err("TIME-WAIT not over after 2*MSL");
     }
     if live_ids() != vec![c.listener] {
         return Err("TCBs leaked after both sides closed");
@@ -2044,7 +2039,7 @@ fn tcp_e2e_errno_reset_time_wait_keeps_unread_data() -> Result<(), &'static str>
     set_fault(Fault::None);
     tcp_core::__send_rst_for_test(c.server).ok_or("server TCB gone before the RST")?;
     while deliver_one() {}
-    if lookup_tcb(c.client).is_some() {
+    if tw::__of(c.client).is_some() {
         return Err("TIME-WAIT not ended by the RST");
     }
     let mut b = [0u8; 4];

@@ -57,6 +57,7 @@ use crate::resolv_conf;
 
 mod bound_device;
 mod defer_accept;
+mod time_wait;
 
 // ── TX-capture cell ─────────────────────────────────────────────────
 //

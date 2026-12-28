@@ -42,9 +42,11 @@ use crate::tcp::options::{
 use crate::tcp::recovery::{CaState, XmitTimer};
 use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
+use crate::tcp::tw;
 use crate::tcp::window::receive_window;
 
 mod dual_stack;
+mod tw_socks;
 mod window;
 
 static CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
@@ -79,6 +81,15 @@ fn reset(name: &'static str, local: [u8; 4]) -> [u8; 4] {
 /// rcv_nxt 0x20000, peer window 65535).
 fn established(local: [u8; 4], lport: u16, peer: [u8; 4], pport: u16) -> u32 {
     __install_test_tcb(local, lport, peer, pport, TcpState::Established)
+}
+
+/// What is left of such a connection in TIME-WAIT, whose socket is closed. The
+/// answer is the id that it had.
+fn time_wait(local: [u8; 4], lport: u16, peer: [u8; 4], pport: u16) -> u32 {
+    let id = established(local, lport, peer, pport);
+    __with_tcb_mut(id, |t| t.orphan = true);
+    tw::__start(id);
+    id
 }
 
 struct Seg<'a> {
@@ -183,11 +194,11 @@ fn smoke_connect_ports_stay_in_range_and_unique() -> TestResult {
     }
     // A TIME-WAIT connection holds its tuple, and only that.
     let held = local_ports::range(0).0 + 5;
-    let tw = __install_test_tcb(local, held, peer, 80, TcpState::TimeWait);
+    let waiting = time_wait(local, held, peer, 80);
     let in_use = |rport, port| tcp_core::__local_port4_in_use_for_test(0, local, peer, rport, port);
     let only_that = in_use(80, held) && !in_use(80, held + 1) && !in_use(81, held);
     let picked = tcp_core::__pick_local_port4_for_test(0, local, peer, 80);
-    tcp_core::remove_tcb(tw);
+    tw::__end(waiting);
     if !only_that {
         return TestResult::Fail("connect mistook which tuple a TIME-WAIT connection holds");
     }
@@ -371,8 +382,8 @@ kernel_test_in!(
     smoke_accepted_connection_has_the_port_of_its_listener
 );
 
-/// SO_REUSEADDR of the connections of a port counts as each has it now, and an
-/// orphan in FIN-WAIT-2 is one that is waiting (`tcp_time_wait`).
+/// SO_REUSEADDR of the connections of a port counts as each has it now, and one in
+/// TIME-WAIT is one that is waiting, and has its port until that is over.
 fn smoke_port_users_follow_their_connections() -> TestResult {
     use crate::tcp::port_users::{self, PortSharing};
     let local = [10, 0, 89, 1];
@@ -402,14 +413,15 @@ fn smoke_port_users_follow_their_connections() -> TestResult {
     }
     let waiting = || port_users::any(0, 40_120, |user| user.time_wait);
     let before = waiting();
-    __with_tcb_mut(ids[1], |t| {
-        t.state = TcpState::FinWait2;
-        t.orphan = true;
-    });
-    let after = waiting();
+    tw::__start(ids[1]);
     tcp_core::remove_tcb(ids[1]);
+    let after = waiting() && port_users::all_reuse_address(0, 40_120);
+    tw::__end(ids[1]);
     if before || !after {
-        return TestResult::Fail("an orphan in FIN-WAIT-2 is not one that waits");
+        return TestResult::Fail("a connection in TIME-WAIT is not one that waits");
+    }
+    if port_users::any(0, 40_120, |_| true) {
+        return TestResult::Fail("a connection has its port after TIME-WAIT");
     }
     TestResult::Pass
 }
@@ -1653,7 +1665,7 @@ fn smoke_time_wait_answers_unexpected_segments() -> TestResult {
     const RCV: u32 = 0x20000;
     let local = [10, 0, 136, 1];
     let peer = reset(IFACE, local);
-    let id = __install_test_tcb(local, PORT, peer, 80, TcpState::TimeWait);
+    let id = time_wait(local, PORT, peer, 80);
     let _ = drain();
     let mut wrong = false;
     for (seq, flags, answers, skipped) in [
@@ -1675,11 +1687,7 @@ fn smoke_time_wait_answers_unexpected_segments() -> TestResult {
         wrong |= counts != [skipped] || tcp_frames(&drain()).len() != answers;
     }
     // A reset from before what the peer has sent since does not end it either.
-    let _ = __with_tcb_mut(id, |t| {
-        t.opts.timestamps_active = true;
-        t.opts
-            .store_ts_recent(1_000_000, narf_scheduler::narf_time::now_cycles());
-    });
+    tw::__stamp(id, 1_000_000);
     let late = counted([Mib::PawsTimewait], || {
         inject(Seg {
             flags: FLAG_RST,
@@ -1688,8 +1696,8 @@ fn smoke_time_wait_answers_unexpected_segments() -> TestResult {
         });
     });
     wrong |= late != [1] || !tcp_frames(&drain()).is_empty();
-    let state = __with_tcb(id, |t| t.state);
-    tcp_core::remove_tcb(id);
+    let state = tw::__of(id).map(|(state, ..)| state);
+    tw::__end(id);
     iface::unregister(IFACE);
     if wrong {
         return TestResult::Fail("TIME-WAIT did not answer as tcp_timewait_state_process does");
@@ -2403,9 +2411,8 @@ fn smoke_time_wait_new_syn_reopens() -> TestResult {
         return TestResult::Fail("setup: listen failed");
     };
     __with_tcb_mut(listener, |t| t.syn_queue_len = 100);
-    let tw = __install_test_tcb(local, 7_795, peer, 40_100, TcpState::TimeWait);
-    let old_nxt = __with_tcb(tw, |t| t.snd_nxt);
-    let rcv_nxt = __with_tcb(tw, |t| t.rcv_nxt).unwrap_or(0);
+    let old = time_wait(local, 7_795, peer, 40_100);
+    let (old_nxt, rcv_nxt) = (0x10000u32, 0x20000u32);
     let _ = drain();
     inject(syn(
         local,
@@ -2414,7 +2421,7 @@ fn smoke_time_wait_new_syn_reopens() -> TestResult {
         40_100,
         rcv_nxt.wrapping_add(100_000),
     ));
-    if lookup_tcb(tw).is_some() {
+    if tw::__of(old).is_some() {
         return TestResult::Fail("a new SYN did not end TIME-WAIT");
     }
     let frames = drain();
@@ -2422,7 +2429,7 @@ fn smoke_time_wait_new_syn_reopens() -> TestResult {
         return TestResult::Fail("the listener did not answer the new SYN with a SYN-ACK");
     }
     let new_iss = tcp_frames(&frames).first().map(|f| frame_seq_ack(f).0);
-    if new_iss != old_nxt.map(|nxt| nxt.wrapping_add(65_537)) {
+    if new_iss != Some(old_nxt.wrapping_add(65_537)) {
         return TestResult::Fail("the reopened connection does not number from past the old one");
     }
     TestResult::Pass
@@ -2438,19 +2445,19 @@ fn smoke_time_wait_old_syn_ignored() -> TestResult {
     if listen(local, 7_796, 16).is_err() {
         return TestResult::Fail("setup: listen failed");
     }
-    let tw = __install_test_tcb(local, 7_796, peer, 40_101, TcpState::TimeWait);
-    let rcv_nxt = __with_tcb(tw, |t| t.rcv_nxt).unwrap_or(0);
+    let old = time_wait(local, 7_796, peer, 40_101);
+    let state = |id| tw::__of(id).map(|(state, ..)| state);
+    let rcv_nxt = 0x20000u32;
     let _ = drain();
     inject(syn(local, 7_796, peer, 40_101, rcv_nxt.wrapping_sub(1_000)));
-    if __with_tcb(tw, |t| t.state) != Some(TcpState::TimeWait) {
+    if state(old) != Some(TcpState::TimeWait) {
         return TestResult::Fail("an old duplicate SYN ended TIME-WAIT");
     }
     if syn_acks(&drain()) != 0 {
         return TestResult::Fail("an old duplicate SYN opened a connection");
     }
     // No listener: the TIME-WAIT connection stays, whatever the sequence.
-    let tw2 = __install_test_tcb(local, 7_797, peer, 40_102, TcpState::TimeWait);
-    let rcv_nxt = __with_tcb(tw2, |t| t.rcv_nxt).unwrap_or(0);
+    let alone = time_wait(local, 7_797, peer, 40_102);
     inject(syn(
         local,
         7_797,
@@ -2458,7 +2465,7 @@ fn smoke_time_wait_old_syn_ignored() -> TestResult {
         40_102,
         rcv_nxt.wrapping_add(100_000),
     ));
-    if __with_tcb(tw2, |t| t.state) != Some(TcpState::TimeWait) {
+    if state(alone) != Some(TcpState::TimeWait) {
         return TestResult::Fail("a SYN with no listener ended TIME-WAIT");
     }
     if syn_acks(&drain()) != 0 {
@@ -2724,145 +2731,7 @@ fn smoke_reordered_segment_survives_paws() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_reordered_segment_survives_paws);
 
-// ── Close, TIME-WAIT and orphans ────────────────────────────────────────
-
-/// Walk an established connection through our close to FIN-WAIT-2 (the
-/// peer ACKs our FIN). Returns the FIN's sequence number.
-fn close_to_fin_wait2(id: u32, local: [u8; 4], lport: u16, peer: [u8; 4], pport: u16) -> u32 {
-    let _ = close(id);
-    let (fin_seq, rcv_nxt) = __with_tcb(id, |t| (t.fin_seq, t.rcv_nxt)).unwrap_or((0, 0));
-    inject(Seg {
-        src: peer,
-        dst: local,
-        sport: pport,
-        dport: lport,
-        seq: rcv_nxt,
-        ack: fin_seq.wrapping_add(1),
-        flags: FLAG_ACK,
-        window: 65535,
-        options: Vec::new(),
-        payload: &[],
-    });
-    fin_seq
-}
-
-/// A TIME-WAIT connection keeps no send/receive buffer capacity or
-/// retransmit state (Linux swaps in a small `tcp_timewait_sock`).
-fn smoke_time_wait_holds_no_buffers() -> TestResult {
-    let local = [10, 0, 96, 1];
-    let peer = reset("tcp-rob-tw", local);
-    let id = established(local, 40_005, peer, 80);
-    __with_tcb_mut(id, |t| {
-        t.cong.cwnd = 1 << 20;
-        t.snd_wnd = 1 << 20;
-    });
-    // Data both ways, all of it acknowledged and read.
-    let _ = send(id, &[0x33; 32 * 1024]);
-    let snd_nxt = __with_tcb(id, |t| t.snd_nxt).unwrap_or(0);
-    let rcv_nxt = __with_tcb(id, |t| t.rcv_nxt).unwrap_or(0);
-    inject(Seg {
-        src: peer,
-        dst: local,
-        sport: 80,
-        dport: 40_005,
-        seq: rcv_nxt,
-        ack: snd_nxt,
-        flags: FLAG_ACK,
-        window: 65535,
-        options: Vec::new(),
-        payload: &[0x44; 1000],
-    });
-    let mut sink = [0u8; 2000];
-    let _ = recv_errno(id, &mut sink);
-    close_to_fin_wait2(id, local, 40_005, peer, 80);
-    let rcv_nxt = __with_tcb(id, |t| t.rcv_nxt).unwrap_or(0);
-    let snd_nxt = __with_tcb(id, |t| t.snd_nxt).unwrap_or(0);
-    inject(Seg {
-        src: peer,
-        dst: local,
-        sport: 80,
-        dport: 40_005,
-        seq: rcv_nxt,
-        ack: snd_nxt,
-        flags: FLAG_ACK | FLAG_FIN,
-        window: 65535,
-        options: Vec::new(),
-        payload: &[],
-    });
-    // Even after the route changes, a retransmitted FIN needs an ACK on
-    // the device paired with the connection's cached peer MAC.
-    let _ = drain();
-    iface::register("tcp-tw-other", [2, 0, 0, 0, 0, 0x32], capture_send);
-    route::route_add(route::Route {
-        net_ns_id: 0,
-        dst: route::Ipv4Net {
-            addr: crate::ipv4::Ipv4Addr(peer),
-            prefix_len: 32,
-        },
-        gateway: None,
-        iface: "tcp-tw-other".into(),
-        src_hint: None,
-        metric: 0,
-        scope: route::Scope::Link,
-        table: route::TABLE_MAIN,
-        protocol: route::RTPROT_KERNEL,
-    });
-    inject(Seg {
-        src: peer,
-        dst: local,
-        sport: 80,
-        dport: 40_005,
-        seq: rcv_nxt,
-        ack: snd_nxt,
-        flags: FLAG_FIN | FLAG_ACK,
-        window: 65535,
-        options: Vec::new(),
-        payload: &[],
-    });
-    if !tcp_frames(&drain())
-        .iter()
-        .any(|f| f[6..12] == [2, 0, 0, 0, 0, 0x31] && frame_flags(f) == FLAG_ACK)
-    {
-        return TestResult::Fail("TIME-WAIT ACK lost the egress of its cached neighbour");
-    }
-    let held = __with_tcb(id, |t| {
-        (
-            t.state,
-            t.send_buf.capacity() + t.recv_buf.capacity(),
-            t.retx_queue.capacity(),
-        )
-    });
-    match held {
-        Some((TcpState::TimeWait, 0, 0)) => TestResult::Pass,
-        Some((TcpState::TimeWait, _, _)) => {
-            TestResult::Fail("a TIME-WAIT connection still holds buffer capacity")
-        }
-        _ => TestResult::Fail("setup: did not reach TIME-WAIT"),
-    }
-}
-kernel_test_in!("net/tcp/robust", smoke_time_wait_holds_no_buffers);
-
-/// An orphaned connection in FIN-WAIT-2 is torn down after `tcp_fin_timeout`
-/// if the peer never sends its FIN; before, it lived forever.
-fn smoke_orphan_fin_wait2_times_out() -> TestResult {
-    let local = [10, 0, 97, 1];
-    let peer = reset("tcp-rob-fw2", local);
-    let id = established(local, 40_006, peer, 80);
-    close_to_fin_wait2(id, local, 40_006, peer, 80);
-    let armed = __with_tcb(id, |t| (t.state, t.time_wait_deadline_cycles != 0));
-    if armed != Some((TcpState::FinWait2, true)) {
-        return TestResult::Fail("an orphaned FIN-WAIT-2 connection has no fin timeout");
-    }
-    __with_tcb_mut(id, |t| t.time_wait_deadline_cycles = 1);
-    if let Some(arc) = lookup_tcb(id) {
-        tick_retransmit(&arc);
-    }
-    if lookup_tcb(id).is_some() {
-        return TestResult::Fail("the orphaned FIN-WAIT-2 connection outlived tcp_fin_timeout");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("net/tcp/robust", smoke_orphan_fin_wait2_times_out);
+// ── Close and orphans ──────────────────────────────────────────────────
 
 /// close() with received data still unread resets the connection (Linux
 /// `tcp_close`: `data_was_unread` → `tcp_send_active_reset`) instead of
@@ -6237,8 +6106,8 @@ fn smoke_closing_sends_the_rest_of_its_data() -> TestResult {
     }
     // The FIN is the last thing in the stream.
     let _ = answer(arrived + 1);
-    match __with_tcb(id, |t| t.state) {
-        Some(TcpState::TimeWait) => TestResult::Pass,
+    match tw::__of(id) {
+        Some((TcpState::TimeWait, ..)) => TestResult::Pass,
         _ => TestResult::Fail("the FIN was not sent, or its ACK did not lead to TIME-WAIT"),
     }
 }

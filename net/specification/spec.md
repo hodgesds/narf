@@ -2650,7 +2650,8 @@ accept queue and drops the half-open ones without a segment
 `tcp::core::snapshot_in`, `snapshot6_in` and `connections_from` give the rows of
 `/proc/net/tcp`, `tcp6` and `sock_diag` (`tcp::listing::TcbSnapshot`). Its `kind`
 tells a socket from a half-open connection of a listener (`RowKind::Request`:
-`TCP_SYN_RECV`, the SYN-ACK timer, no queues, no inode) and from one in TIME-WAIT;
+`TCP_SYN_RECV`, the SYN-ACK timer, no queues, no inode) and from one without a socket
+in TIME-WAIT or FIN-WAIT-2 (`RowKind::TimeWait`: the time it waits yet);
 of a listener the queues are the connections that wait for `accept` and, in
 `sock_diag`, the most that may.
 Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
@@ -2706,8 +2707,8 @@ SYN, or an echo of a timestamp none of its SYNs carried, and goes on waiting
 next SYN forward to two jiffies from then. Every other segment without RST
 passes `tcp_validate_incoming`'s checks before it is processed, for IPv4 and
 IPv6 alike: PAWS, a sequence number within the receive window (and no data
-past it while there is data left to read, `tcp_sequence`), no SYN, and an acknowledgement
-number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
+past it while there is data left to read, `tcp_sequence`), no SYN, and an
+acknowledgement number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
 highest sequence number sent (RFC 5961 §5.2). A segment that fails changes
 nothing, `ts_recent` included, and is answered with the current ACK. Dropped in
 silence are a late ACK without data that fails PAWS and, in ESTABLISHED, an
@@ -2716,9 +2717,25 @@ older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
-limit) a second for the host. TIME-WAIT answers every segment but a reset and a
-bare ACK at `RCV.NXT` under the same limit, and a reset that fails PAWS does not
-end it (`tcp_timewait_state_process`). `tcp::mib` counts refusals, challenge
+limit) a second for the host.
+`tcp::tw` has what is left of a connection that is over for its socket
+(`tcp_time_wait`): one in TIME-WAIT, for a minute, and one in FIN-WAIT-2 whose socket is
+closed, for as long as below. It is found by its two ends and its device, answers
+without a socket and keeps the local port, and the connection's memory is given back. A
+socket that is still open is TCP_CLOSE then, with what is left to read. In TIME-WAIT every
+segment but a reset and a bare ACK at `RCV.NXT` is acknowledged, one without data within
+`tcp_invalid_ratelimit` only once; a SYN that is no old duplicate goes to the listener;
+and a reset at `RCV.NXT` ends it, unless it fails PAWS or `net.ipv4.tcp_rfc1337` is set. In
+FIN-WAIT-2 a segment out of the window is acknowledged within the same limit
+(`TCPACKSkippedFinWait2`), new data and a SYN in the window are reset, the peer's FIN leads
+to TIME-WAIT, and a reset in the window ends the wait (`tcp_timewait_state_process`). A
+network namespace has `net.ipv4.tcp_max_tw_buckets` of them at most, by default one for each
+256 KiB of memory up to 262144; a connection past that is over at once
+(`TCPTimeWaitOverflow`). An active open takes over the ends of one in TIME-WAIT if that had
+timestamps (`tcp_twsk_unique`): from a bound port always, and from one that the kernel picks
+as `net.ipv4.tcp_tw_reuse` says (2: on the loopback device alone), after
+`tcp_tw_reuse_delay` milliseconds. These sysctls are per network namespace
+(`narf_lib::sysctl::tcp_net`). `tcp::mib` counts refusals, challenge
 ACKs and the answers held back. The receive window is what is left of the last
 window that was sent (`Tcb::rcv_adv` is its edge, `tcp::window`). A segment that
 starts in it is taken whole, also past the edge when there is nothing left to
@@ -3595,11 +3612,17 @@ not-yet-sent bytes); listeners receive `EINVAL`. User-set `SO_SNDBUF` and
 the advertised-window share of the doubled Linux-visible value).
 
 `close_linger(id, true)` is `SO_LINGER { .l_onoff = 1, .l_linger = 0 }` and
-aborts an active connection with an RST. A regular close with unread received
-data also resets, rather than presenting a clean FIN. A regular close marks a
-FIN-WAIT connection orphaned; FIN-WAIT-2 then expires after `tcp_fin_timeout`
-(60 seconds). TIME-WAIT keeps only tuple/sequence/timestamp state plus unread
-receive bytes; it releases its send/retransmit and SACK storage.
+aborts an active connection with an RST (`TCPAbortOnData`). A regular close with
+unread received data also resets (`TCPAbortOnClose`), rather than presenting a clean
+FIN. A listener, or a connect that has not succeeded, is gone without a word. Otherwise
+the connection goes on by itself, and once its FIN is acknowledged it waits for the
+peer's (`tcp::fin_wait`): for `tcp_fin_timeout` (60 seconds), or what `TCP_LINGER2`
+says, and at least three and a half retransmission timeouts. Past a minute it waits for
+the first part of that with its socket's memory. A negative `TCP_LINGER2` resets it
+instead (`TCPAbortOnLinger`).
+Data that nobody will read is answered with a reset, and ends the connection
+(RFC 1122 §4.2.2.13, `TCPAbortOnData`): in FIN-WAIT-1 and FIN-WAIT-2 after a close or
+`shutdown(SHUT_RD)`, and past the peer's FIN in any state.
 
 The core functions remain non-blocking. The userspace socket layer implements
 blocking stream `send`/`write` and `MSG_WAITALL` as a re-executed wait loop:
@@ -3761,9 +3784,11 @@ watchdog stops with it. e1000, igb, ixgbe, r8169, forcedeth and igc use it.
 ### Network timers
 
 Every network timer is a timer-wheel `timer_list`: one per TCP connection
-(retransmit, delayed ACK, zero-window probe, keepalive, TIME-WAIT / orphan
-FIN-WAIT-2, transmit-wait probe, deferred accept — armed for the earliest
-deadline, holding a TCB reference while pending), one per IPv4 fragment
+(retransmit, delayed ACK, zero-window probe, keepalive, orphan FIN-WAIT-2
+past a minute, transmit-wait probe, deferred accept — armed for the earliest
+deadline, holding a TCB reference while pending), one per part of the table of
+connections in TIME-WAIT (`tcp::tw`, armed for the first that ends), one per IPv4
+fragment
 queue (`ip_expire`), one per resolving neighbour (`neigh_timer_handler`:
 retransmit every `RETRANS_TIME`, give up after the probe budget), and the
 neighbour table's periodic GC (`neigh_periodic_work`: every 15 s once the
@@ -3920,7 +3945,7 @@ socket lock protects protocol state.
 | `connect`: no answer | `ETIMEDOUT` (or the soft ICMP error) | `tcp_write_err` |
 | RST in ESTABLISHED / FIN-WAIT / CLOSING / LAST-ACK | `ECONNRESET` | `tcp_reset` |
 | RST in CLOSE-WAIT | `EPIPE` | `tcp_reset` |
-| RST in TIME-WAIT | ends TIME-WAIT; no error (unread bytes, then `0`) | `tcp_timewait_state_process` (`tcp_rfc1337` = 0) |
+| RST in TIME-WAIT | ends TIME-WAIT unless `tcp_rfc1337` is set; no error (unread bytes, then `0`) | `tcp_timewait_state_process` |
 | retransmit or keepalive give-up | `sk_err_soft` if set, else `ETIMEDOUT` | `tcp_write_err` |
 | ICMP error once established | soft only: `SO_ERROR`, or the errno of a later timeout; never aborts | `tcp_v4_err` (RFC 1122 §4.2.3.9) |
 | ICMP FRAG_NEEDED / REDIRECT / SOURCE_QUENCH; quoted seq outside `[snd_una, snd_nxt]` | ignored | `tcp_v4_err` |

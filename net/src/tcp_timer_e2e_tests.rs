@@ -76,6 +76,7 @@ use crate::tcp::core::{
 use crate::tcp::retransmit::{RttEstimator, RTO_MAX_NS, RTO_MIN_NS};
 use crate::tcp::sack::{SackBlock, SackBook, SenderScoreboard};
 use crate::tcp::state_machine::{Shutdown, TcpState};
+use crate::tcp::tw;
 
 // ── Shared TX-capture cell ─────────────────────────────────────────────────
 //
@@ -1389,7 +1390,7 @@ kernel_test_in!("net/tcp/timer", smoke_shutdown_syn_sent_queues_fin);
 // Smoke 18 — TIME-WAIT 2*MSL expiry removes TCB
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// RFC 9293 §3.4.2: TCB must persist in TIME-WAIT for 2*MSL (60s here).
+// RFC 9293 §3.4.2: a connection must persist in TIME-WAIT for 2*MSL (60s here).
 // Linux: `tcp_time_wait`.
 
 fn smoke_time_wait_2msl_expiry() -> TestResult {
@@ -1454,41 +1455,18 @@ fn smoke_time_wait_2msl_expiry() -> TestResult {
     );
     let _ = timer_drain_captured();
 
-    // Server should now be in TIME-WAIT.
-    let state = __with_tcb(child_id, |t| t.state);
-    match state {
-        Some(TcpState::TimeWait) => {}
-        other => {
-            // May already be removed if FIN-WAIT-2 simultaneous close path
-            // differs slightly; accept Closed or None as well.
-            if other == Some(TcpState::Closed) || other.is_none() {
-                // Already gone — check it's not in the table.
-                if lookup_tcb(child_id).is_none() {
-                    let _ = close(listen_id);
-                    return TestResult::Pass;
-                }
-            }
-            return TestResult::Fail("server not in TIME-WAIT after FIN exchange");
-        }
+    // Server should now be in TIME-WAIT, for 2*MSL and no longer.
+    if !matches!(tw::__of(child_id), Some((TcpState::TimeWait, ..))) {
+        return TestResult::Fail("server not in TIME-WAIT after FIN exchange");
+    }
+    if !tw::__age(child_id, 59_000) {
+        return TestResult::Fail("TIME-WAIT was over before 2*MSL");
+    }
+    if tw::__age(child_id, 1_000) {
+        return TestResult::Fail("TIME-WAIT goes on after 2*MSL");
     }
 
-    // Before deadline: TCB must still be present.
-    if lookup_tcb(child_id).is_none() {
-        return TestResult::Fail("TCB vanished before 2*MSL deadline");
-    }
-
-    // ── Drive 2*MSL expiry: set time_wait_deadline_cycles = 1 ──
-    __with_tcb_mut(child_id, |t| t.time_wait_deadline_cycles = 1);
-    {
-        let arc = lookup_tcb(child_id).unwrap();
-        tick_retransmit(&arc);
-    }
-
-    // After expiry the TCB must be gone.
-    if lookup_tcb(child_id).is_some() {
-        return TestResult::Fail("TCB still in table after 2*MSL TIME-WAIT expiry");
-    }
-
+    let _ = close(child_id);
     let _ = close(listen_id);
     TestResult::Pass
 }

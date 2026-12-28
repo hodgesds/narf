@@ -2099,8 +2099,12 @@ fn tcp_established(listen_port: u16, client_port: u16, client_iss: u32) -> Optio
     Some((server?, client_iss, server_iss))
 }
 
+/// The state of a connection, also of one that goes on without its socket.
 fn tcp_state(id: u32) -> Option<crate::tcp::state_machine::TcpState> {
-    crate::tcp::core::__with_tcb(id, |t| t.state)
+    match crate::tcp::tw::__of(id) {
+        Some((state, ..)) => Some(state),
+        None => crate::tcp::core::__with_tcb(id, |t| t.state),
+    }
 }
 
 // RFC 5961 §3.2 as Linux `tcp_validate_incoming` applies it — the

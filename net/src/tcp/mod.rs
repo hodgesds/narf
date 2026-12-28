@@ -21,6 +21,8 @@
 //! - [`defer`] — `TCP_DEFER_ACCEPT`.
 //! - [`listing`] — what `/proc/net/tcp` and `sock_diag` say of a connection.
 //! - `window` — the window offered to the peer, and what it lets in.
+//! - `fin_wait` — what follows our FIN, with a socket or without.
+//! - [`tw`] — connections in TIME-WAIT, and in FIN-WAIT-2 without a socket.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
 //!   `tcp_listen` / `tcp_connect` / `tcp_send` / etc. public API.
@@ -32,6 +34,7 @@ pub mod autotune;
 pub mod congestion;
 pub mod core;
 pub mod defer;
+mod fin_wait;
 pub mod listing;
 pub mod mem;
 pub mod mib;
@@ -45,4 +48,5 @@ pub mod socket_buf;
 pub mod state_machine;
 mod syncookies;
 pub mod tstamp;
+pub mod tw;
 pub(crate) mod window;

@@ -4,8 +4,8 @@
 // (tcp_sk_init, tcp_set_hashinfo) of v6.17.
 // Linux kernel credits: see LICENSES.md.
 
-//! `net.ipv4.tcp_*` about the window that a connection offers, of which each network
-//! namespace has its own values. A connection keeps the [`Namespace`] it is in, so
+//! `net.ipv4.tcp_*` about the window that a connection offers and about the wait after
+//! its end, of which each network namespace has its own values. A connection keeps the [`Namespace`] it is in, so
 //! that a segment takes no lock to read them.
 
 use alloc::collections::BTreeMap;
@@ -24,20 +24,49 @@ pub struct Tunables {
     /// Not 0, a peer that offers no window scale is offered 32767 bytes at most: it may
     /// take the field for a signed number.
     pub workaround_signed_windows: AtomicU32,
+    /// How many connections may wait in TIME-WAIT, or without a socket in FIN-WAIT-2.
+    /// Linux compares it as an unsigned number, so a negative one is no limit.
+    pub max_tw_buckets: AtomicU32,
+    /// Not 0, a reset does not end TIME-WAIT (RFC 1337).
+    pub rfc1337: AtomicU32,
+    /// Whether a new connection from here may take over the ends of one in TIME-WAIT:
+    /// 0 not, 1 it may, 2 on the loopback device alone.
+    pub tw_reuse: AtomicU32,
+    /// How long that one has waited then, in milliseconds.
+    pub tw_reuse_delay: AtomicU32,
+}
+
+/// `max_tw_buckets` of a new namespace.
+static MAX_TW_BUCKETS: AtomicU32 = AtomicU32::new(4096);
+
+/// The machine's memory is known, and with it how many connections may wait in each
+/// namespace.
+pub(super) fn set_max_tw_buckets(buckets: u32) {
+    MAX_TW_BUCKETS.store(buckets, Ordering::Relaxed);
+    INITIAL.max_tw_buckets.store(buckets, Ordering::Relaxed);
 }
 
 impl Tunables {
     /// `tcp_sk_init`.
-    const fn defaults() -> Self {
+    const fn defaults(max_tw_buckets: u32) -> Self {
         Self {
             shrink_window: AtomicU32::new(0),
             workaround_signed_windows: AtomicU32::new(0),
+            max_tw_buckets: AtomicU32::new(max_tw_buckets),
+            rfc1337: AtomicU32::new(0),
+            tw_reuse: AtomicU32::new(2),
+            tw_reuse_delay: AtomicU32::new(1000),
         }
+    }
+
+    /// Those of a namespace that is made now.
+    fn new() -> Self {
+        Self::defaults(MAX_TW_BUCKETS.load(Ordering::Relaxed))
     }
 }
 
 /// The initial namespace's.
-pub static INITIAL: Tunables = Tunables::defaults();
+pub static INITIAL: Tunables = Tunables::defaults(4096);
 
 /// Those of the other namespaces, by id, once something asked for them.
 static PRIVATE: SharedRegistryLock<BTreeMap<u64, TcbArc<Tunables>>> =
@@ -70,7 +99,7 @@ pub fn of(net_ns_id: u64) -> Namespace {
     let mut namespaces = PRIVATE.lock();
     let tunables = namespaces
         .entry(net_ns_id)
-        .or_insert_with(|| TcbArc::new(Tunables::defaults()));
+        .or_insert_with(|| TcbArc::new(Tunables::new()));
     Namespace::Private(tunables.clone())
 }
 
@@ -83,13 +112,17 @@ pub fn remove_namespace(net_ns_id: u64) {
 
 /// The values of the initial namespace back where they start. Test-only.
 pub fn __reset_for_test() {
-    let new = Tunables::defaults();
+    let new = Tunables::new();
     for (value, default) in [
         (&INITIAL.shrink_window, &new.shrink_window),
         (
             &INITIAL.workaround_signed_windows,
             &new.workaround_signed_windows,
         ),
+        (&INITIAL.max_tw_buckets, &new.max_tw_buckets),
+        (&INITIAL.rfc1337, &new.rfc1337),
+        (&INITIAL.tw_reuse, &new.tw_reuse),
+        (&INITIAL.tw_reuse_delay, &new.tw_reuse_delay),
     ] {
         value.store(default.load(Ordering::Relaxed), Ordering::Relaxed);
     }

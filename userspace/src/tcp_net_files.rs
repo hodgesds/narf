@@ -14,6 +14,13 @@ use narf_lib::sysctl::tcp_net::{of, Tunables};
 
 use crate::net_sysctl::NetSysctl;
 
+/// `proc_dointvec`: any `int`, which is kept as its bits.
+fn store_int(value: &AtomicU32, text: &str) -> Result<(), FsError> {
+    let new = text.parse::<i32>().map_err(|_| FsError::InvalidData)?;
+    value.store(new as u32, Ordering::Relaxed);
+    Ok(())
+}
+
 /// `proc_dou8vec_minmax` and `proc_douintvec_minmax`: a number from `least` to `most`.
 fn store(value: &AtomicU32, text: &str, least: u32, most: u32) -> Result<(), FsError> {
     match text.parse::<u32>() {
@@ -42,5 +49,16 @@ pub(crate) fn install() {
     install! {
         "shrink_window", shrink_window, 0, 1;
         "workaround_signed_windows", workaround_signed_windows, 0, u32::from(u8::MAX);
+        "rfc1337", rfc1337, 0, u32::from(u8::MAX);
+        "tw_reuse", tw_reuse, 0, 2;
+        // At most `TCP_PAWS_MSL`.
+        "tw_reuse_delay", tw_reuse_delay, 1, 60_000;
     }
+    NetSysctl {
+        path: "net/ipv4/tcp_max_tw_buckets",
+        read: |ns| format!("{}\n", of(ns).max_tw_buckets.load(Ordering::Relaxed) as i32),
+        write: |ns, text| store_int(&of(ns).max_tw_buckets, text),
+        append: None,
+    }
+    .register();
 }
