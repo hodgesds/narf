@@ -13237,6 +13237,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     if let (Some((_, before)), Some((perms, node))) = (before, node()) {
         let scope = as_ref.identity();
         let (last, passes) = with_numa_scan(scope, |scan| {
+            scan.sample_touched();
             (scan.touch(page.as_u64(), task, cpu), scan.passes)
         });
         let rss_pages = as_ref.memory_stats().resident_pages;
@@ -13274,6 +13275,14 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     // rewrite a leaf. Always remap, also providing rollback after ENOMEM.
     // SAFETY: the hint record proves this active AS retains the page backing.
     unsafe { as_ref.remap_page(page) }.is_ok()
+}
+
+/// A window of samples of the address space `scope` is over: tell the scheduler
+/// how many pages the process uses.
+fn numa_footprint(space: &AddressSpace, scope: u64) {
+    let rss_pages = space.memory_stats().resident_pages;
+    let pages = with_numa_scan(scope, |scan| scan.end_window(rss_pages));
+    narf_scheduler::cache_aware::note_footprint(space, pages);
 }
 
 /// `mm->numa_scan_seq`.
@@ -13389,13 +13398,17 @@ pub fn numa_balance_tick() {
     {
         *stamp = stamp.saturating_add(2 * tick_ns);
     }
-    let mut next = with_numa_scan(scope, |scan| scan.cursor);
+    let (mut next, full) = with_numa_scan(scope, |scan| (scan.cursor, scan.window_full()));
+    if full {
+        numa_footprint(&as_ref, scope);
+    }
     for _ in 0..SEARCH_BUDGET {
         let candidate = as_ref
             .next_numa_hint_candidate(VirtAddr::new(next))
             .or_else(|| {
                 // `reset_ptenuma_scan`.
                 with_numa_scan(scope, |scan| scan.passes += 1);
+                numa_footprint(&as_ref, scope);
                 as_ref.next_numa_hint_candidate(VirtAddr::new(AddressSpace::USER_FIXED_FLOOR))
             });
         let Some(candidate) = candidate else {
@@ -13409,7 +13422,10 @@ pub fn numa_balance_tick() {
         // SAFETY: candidate was obtained from this live AS's resident table;
         // the method revalidates it under the region lock.
         if unsafe { as_ref.protect_numa_hint_page(candidate) }.unwrap_or(false) {
-            with_numa_scan(scope, |scan| scan.cursor = next);
+            with_numa_scan(scope, |scan| {
+                scan.cursor = next;
+                scan.sample();
+            });
             return;
         }
     }
