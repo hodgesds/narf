@@ -292,7 +292,9 @@ impl<T: Copy + Send + Sync> Ring<T> {
                 // Slot still being written (in-progress marker
                 // present, or not yet caught up). Spin briefly — this
                 // is a single-producer ring so the in-progress window
-                // is one memcpy of T.
+                // is one memcpy of T, unless an interrupt stretches it that
+                // waits for this CPU.
+                narf_lib::sync::service_masked_spin();
                 core::hint::spin_loop();
             }
         }

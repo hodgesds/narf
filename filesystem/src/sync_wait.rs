@@ -231,7 +231,9 @@ fn wait_in_task_poll<F: Future>(
     // The task cannot migrate during its own poll: this stays its CPU.
     let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
     let nest = !NESTING[cpu].swap(true, Ordering::AcqRel);
-    let flag = Arc::new(Flag(AtomicBool::new(false)));
+    // Shared: whoever ends the wait may run in another protection domain than
+    // the task that waits.
+    let flag = narf_lib::sync::with_shared_alloc(|| Arc::new(Flag(AtomicBool::new(false))));
     let waker = Waker::from(Arc::clone(&flag));
     let mut cx = Context::from_waker(&waker);
     let out = loop {

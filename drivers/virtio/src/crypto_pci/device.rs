@@ -40,6 +40,7 @@ use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::waker_list::WakerList;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::engine::{Queue, Reply, Transport, XportError, XportFuture};
@@ -163,7 +164,7 @@ struct HwQueue {
     /// process context ([`HwQueue::reap`]).
     done: IrqSafeSpinLock<Vec<Arc<ReqState>>>,
     /// Owners waiting for descriptors.
-    space: IrqSafeSpinLock<Vec<Waker>>,
+    space: WakerList,
     irq: AtomicBool,
     _ring: DmaBuffer,
 }
@@ -198,10 +199,7 @@ impl HwQueue {
             }
         }
         if n > 0 {
-            let waiting = core::mem::take(&mut *self.space.lock());
-            for w in waiting {
-                w.wake();
-            }
+            self.space.wake_all();
         }
         n
     }
@@ -287,10 +285,7 @@ impl HwQueue {
         for st in &posted {
             st.finish(FAILED);
         }
-        let waiting = core::mem::take(&mut *self.space.lock());
-        for w in waiting {
-            w.wake();
-        }
+        self.space.wake_all();
         drop(posted);
         drop(vq);
         self.reap();
@@ -364,12 +359,7 @@ impl Future for ReqFuture {
                         this.st = Some(st);
                     }
                     Ok(None) => {
-                        {
-                            let mut g = this.q.space.lock();
-                            if !g.iter().any(|w| w.will_wake(cx.waker())) {
-                                g.push(cx.waker().clone());
-                            }
-                        }
+                        this.q.space.add(cx.waker());
                         if this.q.process_used() > 0 || this.slice_elapsed(cx) {
                             continue;
                         }
@@ -849,7 +839,7 @@ impl VirtioCryptoPci {
             vq: IrqSafeSpinLock::new(Some(vq)),
             slots: IrqSafeSpinLock::new(slots),
             done: IrqSafeSpinLock::new(Vec::with_capacity(size as usize)),
-            space: IrqSafeSpinLock::new(Vec::new()),
+            space: WakerList::new(),
             irq: AtomicBool::new(irq),
             _ring: ring,
         }))

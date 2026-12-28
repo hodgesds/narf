@@ -353,6 +353,7 @@ impl PollGate {
     pub fn stop(&self) -> PollStopped<'_> {
         self.stopped.fetch_add(1, Ordering::SeqCst);
         while self.polling.load(Ordering::SeqCst) {
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
         PollStopped(self)

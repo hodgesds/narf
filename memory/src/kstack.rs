@@ -72,8 +72,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::leaf_lock::LeafLock;
 use crate::{PhysAddr, PhysFrame, VirtAddr};
 
 /// Top-level (PML4 / L0) slot holding every kernel stack. Free in both
@@ -118,7 +118,7 @@ struct SlotMap {
     hint: usize,
 }
 
-static MAP: IrqSafeSpinLock<SlotMap> = IrqSafeSpinLock::new(SlotMap {
+static MAP: LeafLock<SlotMap> = LeafLock::new(SlotMap {
     // Slot 0 is permanently reserved: it is the guard under slot 1.
     words: {
         let mut w = [0u64; WORDS];
@@ -147,6 +147,17 @@ impl SlotMap {
     fn put(&mut self, slot: usize) {
         self.words[slot / 64] &= !(1u64 << (slot % 64));
     }
+}
+
+/// A free slot of `map`, after a drain if there is none before.
+fn take_slot(map: &LeafLock<SlotMap>) -> Option<usize> {
+    // A statement of its own: the drain takes this lock too, and a guard in
+    // the head of a `match` would live through the arms.
+    let slot = map.lock().take();
+    slot.or_else(|| {
+        crate::deferred_free::drain();
+        map.lock().take()
+    })
 }
 
 /// Base of the area in force (the fixed default until one is chosen).
@@ -315,6 +326,37 @@ pub fn stack_domain(addr: u64) -> Option<DomainId> {
     match DOMAIN[slot].load(Ordering::Acquire) {
         0xFF => None,
         raw => Some(DomainId::new(raw)),
+    }
+}
+
+/// Slots of dropped stacks that found the deferred-free ring full where it
+/// may not be drained. Not in the stack itself: its domain can write there
+/// until it is unmapped.
+static RETIRED: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
+/// Bits set in [`RETIRED`], so that a drain with none does not scan.
+static RETIRED_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+/// Mark the dropped stack at `base` for [`take_retired_slots`]. Takes no lock.
+pub(crate) fn retire_slot(base: u64) {
+    let slot = ((base - area_base()) / KSTACK_SLOT_BYTES) as usize;
+    RETIRED[slot / 64].fetch_or(1 << (slot % 64), Ordering::Release);
+    RETIRED_SLOTS.fetch_add(1, Ordering::Release);
+}
+
+/// Hand every marked stack to `free` as base and mapped length, once each.
+pub(crate) fn take_retired_slots(mut free: impl FnMut(u64, usize)) {
+    if RETIRED_SLOTS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for (index, word) in RETIRED.iter().enumerate() {
+        let mut bits = word.swap(0, Ordering::Acquire);
+        while bits != 0 {
+            let slot = index * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            RETIRED_SLOTS.fetch_sub(1, Ordering::Relaxed);
+            let pages = PAGES[slot].load(Ordering::Acquire) as usize;
+            free(area_base() + slot as u64 * KSTACK_SLOT_BYTES, pages * 4096);
+        }
     }
 }
 
@@ -489,16 +531,7 @@ impl KernelStack {
         // drain unmaps them; under churn, drain before slots run
         // out, and once more on exhaustion before refusing.
         crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
-        // Bound first: the drain gives slots back under `MAP`, and a guard in
-        // the head of a `match` lives through its arms.
-        let first = MAP.lock().take();
-        let slot = match first {
-            Some(slot) => slot,
-            None => {
-                crate::deferred_free::drain();
-                MAP.lock().take().ok_or(KstackError::NoSlot)?
-            }
-        };
+        let slot = take_slot(&MAP).ok_or(KstackError::NoSlot)?;
         let base = area_base() + slot as u64 * KSTACK_SLOT_BYTES;
         for i in 0..pages {
             let frame = match crate::frame::alloc_frame() {
@@ -834,3 +867,68 @@ fn smoke_kstack_domain_keyed() -> TestResult {
     }
 }
 kernel_test_in!("memory/kstack", smoke_kstack_domain_keyed);
+
+/// With every slot taken the answer is that there is none. Regression: the
+/// second look, after a drain, waited for the map lock that the first still
+/// held. On a map of its own: the stacks of other CPUs need the real one.
+fn smoke_kstack_no_free_slot_is_an_answer() -> TestResult {
+    static FULL: LeafLock<SlotMap> = LeafLock::new(SlotMap {
+        words: [u64::MAX; WORDS],
+        hint: 1,
+    });
+    if take_slot(&FULL).is_some() {
+        return TestResult::Fail("a slot from a full map");
+    }
+    FULL.lock().put(70);
+    let freed = take_slot(&FULL);
+    if freed != Some(70) || take_slot(&FULL).is_some() {
+        return TestResult::Fail("the one free slot was not the one taken");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/kstack", smoke_kstack_no_free_slot_is_an_answer);
+
+/// More stacks dropped under a spinlock than the deferred-free ring holds are
+/// unmapped by the next drain that may run, and not under the lock.
+fn smoke_kstack_drops_under_a_spinlock_overflow() -> TestResult {
+    const STACKS: usize = crate::deferred_free::CAPACITY + 8;
+    let mut stacks = [const { None }; STACKS];
+    for stack in &mut stacks {
+        *stack = KernelStack::alloc(4096).ok();
+    }
+    let bases = stacks.each_ref().map(|s| s.as_ref().map(KernelStack::base));
+    let inline = crate::deferred_free::stats().inline_fallbacks;
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    {
+        let _held = lock.lock();
+        stacks.iter_mut().for_each(|stack| *stack = None);
+    }
+    let unmapped_inline = crate::deferred_free::stats().inline_fallbacks != inline;
+    let mut left = STACKS;
+    for _ in 0..100_000_000u32 {
+        crate::deferred_free::drain();
+        // Another CPU may hold the drain claim and wait for this one's answer.
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+        if crate::deferred_free::pending() == 0 {
+            left = bases.iter().flatten().filter(|&&at| mapped(at)).count();
+            if left == 0 {
+                break;
+            }
+        }
+    }
+    if bases.iter().any(Option::is_none) {
+        return TestResult::Skip("no memory for the stacks");
+    }
+    if unmapped_inline {
+        return TestResult::Fail("a stack was unmapped with a spinlock held");
+    }
+    if left != 0 {
+        return TestResult::Fail("a dropped stack was never unmapped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/kstack",
+    smoke_kstack_drops_under_a_spinlock_overflow
+);

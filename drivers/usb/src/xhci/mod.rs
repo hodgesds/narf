@@ -80,6 +80,7 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 // Spec-aligned submodules. These factor out the register-field decode,
 // TRB encode/decode helpers, and PCI-class matching constants so each
@@ -692,7 +693,7 @@ pub struct Xhci {
     /// Per-endpoint completion wakers `(slot, dci, waker)`: the demux wakes
     /// an endpoint's owner when a Transfer Event for it arrives, the shape
     /// of a Linux URB completion handler (`btusb_intr_complete`).
-    endpoint_wakers: IrqSafeSpinLock<Vec<(u8, u8, core::task::Waker)>>,
+    endpoint_wakers: IrqSafeSpinLock<TcbVec<(u8, u8, core::task::Waker)>>,
     /// A command-ring abort is in progress (`cmd_abort`): new commands
     /// are queued without ringing the doorbell, as Linux's
     /// `CMD_RING_STATE_ABORTED` suppresses `xhci_ring_cmd_db`, and a
@@ -2328,7 +2329,7 @@ impl Xhci {
             supervisor_kicks: AtomicU64::new(0),
             supervisor_waiters: narf_lib::readiness::WaitQueue::new(),
             port_events: AtomicU64::new(0),
-            endpoint_wakers: IrqSafeSpinLock::new(Vec::new()),
+            endpoint_wakers: IrqSafeSpinLock::new(TcbVec::new()),
             cmd_abort_active: core::sync::atomic::AtomicBool::new(false),
             cmd_last_completion: AtomicU64::new(0),
             fatal_error: core::sync::atomic::AtomicBool::new(false),

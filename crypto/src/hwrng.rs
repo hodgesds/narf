@@ -286,6 +286,7 @@ fn drive<F: Future>(fut: F) -> F::Output {
         }
         if !narf_scheduler::cooperative_yield() {
             let _ = narf_scheduler::poll_one_round_nested();
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
     }

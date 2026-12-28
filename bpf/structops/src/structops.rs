@@ -381,6 +381,7 @@ impl InstallPermit {
             if let Ok(permit) = Self::try_acquire() {
                 return permit;
             }
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
     }

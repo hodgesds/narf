@@ -228,6 +228,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
         if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
             return out;
         }
+        crate::sync::answer_other_cpus();
         core::hint::spin_loop();
     }
 }
