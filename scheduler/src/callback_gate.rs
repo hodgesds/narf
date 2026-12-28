@@ -151,11 +151,10 @@ impl CallbackGate {
     /// callback owns then has to last until the last run is over, which a
     /// reference count sees to.
     ///
-    /// # Deadlocks
-    ///
-    /// If a run waits for something that only the caller can do, as in Linux. An
-    /// async `Mutex` that the caller has and the callback takes is such a thing,
-    /// and is not noticed.
+    /// The caller must not have anything else that a run waits for, such as an
+    /// async `Mutex`. That is a deadlock, and Linux hangs on it. Here the wait
+    /// ends after 30 seconds, with a line on the console.
+    #[track_caller]
     pub fn close_and_wait(&self) -> bool {
         self.close();
         let own = StackRuns::own();
@@ -176,7 +175,12 @@ impl CallbackGate {
             runs == if inside { waiting } else { 0 }
         };
         if may_wait() {
+            let limit = narf_time::Deadline::after_ms(LIMIT_MS);
             while !over() {
+                if limit.expired() {
+                    report_stuck(core::panic::Location::caller());
+                    break;
+                }
                 wait_for_holder();
             }
         }
@@ -188,6 +192,19 @@ impl CallbackGate {
         }
         over
     }
+}
+
+/// How long a callback is waited for: longer than any device takes to answer.
+const LIMIT_MS: u64 = 30_000;
+
+#[cold]
+fn report_stuck(at: &core::panic::Location<'_>) {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        narf_console::Writer,
+        "callback_gate: {at} took a callback back that still runs after {} s",
+        LIMIT_MS / 1_000
+    );
 }
 
 /// Whether the caller may wait for a callback that another stack runs.
