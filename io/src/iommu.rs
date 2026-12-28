@@ -1581,6 +1581,24 @@ pub trait IommuHw: Send + Sync {
     fn direct_mappings(&self, _bdf: Bdf) -> alloc::vec::Vec<DirectMapping> {
         alloc::vec::Vec::new()
     }
+    /// Addresses that `bdf` may not use for DMA, although nothing is mapped
+    /// there for it: the device behind the unit decodes them itself (Linux
+    /// `IOMMU_RESV_RESERVED` and `IOMMU_RESV_MSI` of `get_resv_regions`).
+    /// [`IommuDomain::attach`] keeps them out of the domain's DMA addresses,
+    /// and fails when the unit does not tell. The windows that belong to an
+    /// architecture are not listed here. Default: none.
+    fn reserved_ranges(&self, _bdf: Bdf) -> Result<alloc::vec::Vec<ReservedRange>, IoError> {
+        Ok(alloc::vec::Vec::new())
+    }
+    /// Whether the unit keeps the mappings of a domain itself, from
+    /// [`Self::map_range`], and forgets them with the domain's last
+    /// requester (virtio-iommu). [`IommuDomain::attach`] sends them again
+    /// then (Linux `viommu_replay_mappings`). Such a unit answers
+    /// `map_range` without an interrupt, because it may be asked with the
+    /// domain locked. Default: the unit walks the domain's page table.
+    fn holds_mappings(&self) -> bool {
+        false
+    }
     /// Push one mapping to a request-based backend (virtio-iommu
     /// MAP). Page-table backends ignore this: their PTEs are the
     /// mapping. Called after the bookkeeping PTEs are visible.
@@ -1594,9 +1612,22 @@ pub trait IommuHw: Send + Sync {
     ) -> Result<(), IoError> {
         Ok(())
     }
+    /// [`Self::map_range`] for a mapping that the unit may have already,
+    /// which then is no error.
+    fn map_range_again(
+        &self,
+        domain_id: u16,
+        iova: u64,
+        phys: u64,
+        len: u64,
+        perms: IommuPerms,
+    ) -> Result<(), IoError> {
+        self.map_range(domain_id, iova, phys, len, perms)
+    }
     /// Remove one mapping from a request-based backend
     /// (virtio-iommu UNMAP, which also invalidates). Called from
-    /// teardown before `flush_iotlb`.
+    /// teardown before `flush_iotlb`. A domain that the unit no longer
+    /// has translates nothing, so that is no error.
     fn unmap_range(&self, _domain_id: u16, _iova: u64, _len: u64) -> Result<(), IoError> {
         Ok(())
     }
@@ -1609,6 +1640,16 @@ pub struct DirectMapping {
     pub start: u64,
     pub end: u64,
     pub perms: IommuPerms,
+}
+
+/// Addresses that a device cannot use for DMA ([`IommuHw::reserved_ranges`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReservedRange {
+    pub start: u64,
+    /// The last address, not the one after it.
+    pub last: u64,
+    /// The device's interrupt messages go here, past the translation.
+    pub msi: bool,
 }
 
 static BACKEND: IrqSafeSpinLock<Option<&'static dyn IommuHw>> = IrqSafeSpinLock::new(None);
@@ -2455,6 +2496,12 @@ struct Paging {
     iova_bits: u8,
     retain_tables: bool,
     attached: TcbVec<(Bdf, AttachState)>,
+    /// For a unit that [`IommuHw::holds_mappings`]: which of the domains it
+    /// has had under this ID it has now, or 0 while it has none. Every one
+    /// starts with the mappings that are live at that moment.
+    on_unit: u64,
+    /// The last value of `on_unit` other than 0.
+    unit_domains: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -2486,7 +2533,67 @@ impl Paging {
             iova_bits,
             retain_tables: false,
             attached: TcbVec::new(),
+            on_unit: 0,
+            unit_domains: 0,
         })
+    }
+
+    /// Keep `range` out of the DMA addresses (Linux
+    /// `iova_reserve_iommu_regions`). Fails when a mapping of the domain is
+    /// there already: the requester that joins could not use it.
+    fn reserve_range(&mut self, range: ReservedRange) -> Result<(), IoError> {
+        let pages = 1u64 << (self.iova_bits - 12);
+        let (lo, hi) = (range.start >> 12, (range.last >> 12).min(pages - 1));
+        if lo > hi || self.iova.try_reserve(lo, hi) {
+            Ok(())
+        } else {
+            Err(IoError::DomainMismatch)
+        }
+    }
+
+    /// Give a unit that holds mappings itself what it does not have yet, after
+    /// a requester was attached: `direct` are the identity ranges of that
+    /// requester, and `fresh` those of them that no other had before.
+    ///
+    /// The unit forgets a domain with its last requester, so the first one
+    /// that is attached brings all live mappings with it. No mapping may go
+    /// meanwhile, or the unit would keep one of freed memory. The caller
+    /// holds the domain's lock for that, as Linux holds `mappings_lock`.
+    fn send_mappings(
+        &mut self,
+        domain_id: u16,
+        direct: &[DirectMapping],
+        fresh: &[DirectMapping],
+    ) -> Result<(), IoError> {
+        let hw = self.hw.0;
+        let first = self.on_unit == 0;
+        for m in if first { direct } else { fresh } {
+            hw.map_range(domain_id, m.start, m.start, m.end - m.start, m.perms)?;
+        }
+        if first {
+            for (pfn, pages) in self.iova.live_ranges() {
+                let iova = pfn << 12;
+                let pte = walk(self.pt.format, self.pt.root, iova).ok_or(IoError::NotMapped)?;
+                hw.map_range(
+                    domain_id,
+                    iova,
+                    pte & PTE_OA_MASK,
+                    pages << 12,
+                    self.pt.format.leaf_perms(pte),
+                )?;
+            }
+            self.unit_domains += 1;
+            self.on_unit = self.unit_domains;
+        }
+        Ok(())
+    }
+
+    /// `bdf` is not attached any more, or never was.
+    fn forget_requester(&mut self, bdf: Bdf) {
+        self.attached.retain(|(b, _)| *b != bdf);
+        if self.attached.is_empty() {
+            self.on_unit = 0;
+        }
     }
 
     /// Validate a direct mapping and reserve its IOVA range (the
@@ -2503,22 +2610,23 @@ impl Paging {
         if m.end - m.start > crate::amd_vi::MAX_DIRECT_MAP_BYTES {
             return Err(IoError::NoMemory);
         }
-        self.iova.reserve(lo, hi);
+        if !self.iova.try_reserve(lo, hi) {
+            return Err(IoError::DomainMismatch);
+        }
         Ok(Some(self.pt.missing_tables_range(lo, hi - lo + 1)))
     }
 
     /// Install a claimed direct mapping 1:1 from pre-allocated table
-    /// frames (pages already mapped identically are kept).
-    /// Request-based backends need the identity range pushed too;
-    /// domain id is not known here, and direct mappings are
-    /// per-device firmware ranges the virtio backend does not
-    /// report, so this is a no-op for it today.
+    /// frames (pages already mapped identically are kept). Returns whether
+    /// a page was new. A request-based backend gets the range afterwards,
+    /// from [`Self::send_mappings`].
     fn map_direct_install(
         &mut self,
         m: DirectMapping,
         spare: &mut alloc::vec::Vec<u64>,
-    ) -> Result<(), IoError> {
+    ) -> Result<bool, IoError> {
         let (lo, hi) = (m.start >> 12, (m.end - 1) >> 12);
+        let mut fresh = false;
         for pfn in lo..=hi {
             let iova = pfn << 12;
             if let Some(pte) = walk(self.pt.format, self.pt.root, iova) {
@@ -2528,8 +2636,30 @@ impl Paging {
                 return Err(IoError::DomainMismatch);
             }
             self.pt.map_page_prealloc(iova, iova, m.perms, spare)?;
+            fresh = true;
         }
-        Ok(())
+        Ok(fresh)
+    }
+}
+
+/// The turn to change who is attached to a domain whose mappings its unit
+/// holds (Linux `group->mutex`): the unit makes and drops such a domain with
+/// its requesters, so what one attach has to send depends on the others.
+struct MembershipTurn<'a>(&'a core::sync::atomic::AtomicBool);
+
+impl<'a> MembershipTurn<'a> {
+    fn take(taken: &'a core::sync::atomic::AtomicBool) -> Self {
+        while taken.swap(true, Ordering::Acquire) {
+            narf_lib::sync::service_masked_spin();
+            core::hint::spin_loop();
+        }
+        Self(taken)
+    }
+}
+
+impl Drop for MembershipTurn<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -2551,6 +2681,8 @@ pub struct IommuDomain {
     devices: core::sync::atomic::AtomicU32,
     /// Per-domain translation, built lazily in `PerDomain` mode.
     paging: IrqSafeSpinLock<Option<Paging>>,
+    /// Taken by a [`MembershipTurn`].
+    membership: core::sync::atomic::AtomicBool,
 }
 
 impl IommuDomain {
@@ -2563,6 +2695,7 @@ impl IommuDomain {
             mappings: core::sync::atomic::AtomicUsize::new(0),
             devices: core::sync::atomic::AtomicU32::new(0),
             paging: IrqSafeSpinLock::new(None),
+            membership: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2802,8 +2935,14 @@ impl IommuDomain {
         if mode() == IommuMode::PerDomain {
             self.ensure_paging()?;
             let (hw, root) = self.paging_hw_root().ok_or(IoError::NotMapped)?;
-            // Backend query (allocates its answer) unlocked.
+            // Backend queries (they allocate their answer) unlocked.
+            let reserved = hw.reserved_ranges(bdf)?;
             let direct = hw.direct_mappings(bdf);
+            let _turn = hw
+                .holds_mappings()
+                .then(|| MembershipTurn::take(&self.membership));
+            // The direct mappings that were not in the domain yet.
+            let mut fresh = alloc::vec::Vec::with_capacity(direct.len());
             // Pre-reserve registry storage unlocked so the claim
             // pushes below do not allocate under either lock.
             tcb_reserve_outside_lock(&ATTACHED, 1);
@@ -2877,7 +3016,12 @@ impl IommuDomain {
             // Direct mappings: claim each range, allocate its table
             // frames unlocked, install under the lock.
             let direct_result = (|| -> Result<(), IoError> {
-                for m in direct {
+                for range in reserved {
+                    let mut guard = self.paging.lock();
+                    let p = guard.as_mut().ok_or(IoError::NotMapped)?;
+                    p.reserve_range(range)?;
+                }
+                for &m in &direct {
                     let missing = {
                         let mut guard = self.paging.lock();
                         let Some(p) = guard.as_mut() else {
@@ -2915,7 +3059,9 @@ impl IommuDomain {
                         }
                     };
                     free_table_frames(spare);
-                    result?;
+                    if result? {
+                        fresh.push(m);
+                    }
                 }
                 Ok(())
             })();
@@ -2928,6 +3074,17 @@ impl IommuDomain {
             if let Err(error) = hw.attach(bdf, self.domain_id, root, PT_LEVELS) {
                 self.release_attach_claim(bdf, error == IoError::Timeout);
                 return Err(error);
+            }
+            if hw.holds_mappings() {
+                let sent = match self.paging.lock().as_mut() {
+                    Some(p) => p.send_mappings(self.domain_id, &direct, &fresh),
+                    None => Err(IoError::NotMapped),
+                };
+                if let Err(error) = sent {
+                    let blocked = hw.detach(bdf, self.domain_id).is_ok();
+                    self.release_attach_claim(bdf, !blocked);
+                    return Err(error);
+                }
             }
             {
                 let mut guard = self.paging.lock();
@@ -2952,7 +3109,7 @@ impl IommuDomain {
         m: DirectMapping,
         spare: &mut alloc::vec::Vec<u64>,
         storage: &mut Option<TcbVec<u64>>,
-    ) -> Result<Result<(), IoError>, ()> {
+    ) -> Result<Result<bool, IoError>, ()> {
         let mut guard = self.paging.lock();
         let Some(p) = guard.as_mut() else {
             return Ok(Err(IoError::NotMapped));
@@ -2985,7 +3142,7 @@ impl IommuDomain {
             let mut guard = self.paging.lock();
             if let Some(p) = guard.as_mut() {
                 p.retain_tables |= retain;
-                p.attached.retain(|(b, _)| *b != bdf);
+                p.forget_requester(bdf);
             }
         }
         ATTACHED.lock().retain(|(b, _)| *b != bdf);
@@ -2997,6 +3154,10 @@ impl IommuDomain {
     /// under the paging lock; the backend detach wait runs unlocked,
     /// and a failed detach restores the live claim.
     pub fn detach(&self, bdf: Bdf) -> Result<(), IoError> {
+        let holds_mappings = self
+            .paging_hw_root()
+            .is_some_and(|(hw, _)| hw.holds_mappings());
+        let _turn = holds_mappings.then(|| MembershipTurn::take(&self.membership));
         let claimed = {
             let mut guard = self.paging.lock();
             match guard.as_mut() {
@@ -3023,7 +3184,7 @@ impl IommuDomain {
             {
                 let mut guard = self.paging.lock();
                 if let Some(p) = guard.as_mut() {
-                    p.attached.retain(|(b, _)| *b != bdf);
+                    p.forget_requester(bdf);
                 }
             }
             ATTACHED.lock().retain(|(b, _)| *b != bdf);
@@ -3200,21 +3361,42 @@ impl IommuDomain {
         core::sync::atomic::fence(Ordering::SeqCst);
         // Publish to request-based backends and sync caching-mode
         // units, unlocked: both may wait on hardware completion.
-        let published = hw
-            .map_range(self.domain_id, pfn << 12, phys_base, pages << 12, perms)
-            .and_then(|()| hw.sync_map(self.domain_id, pfn << 12, pages << 12));
+        // A unit that holds mappings itself and has no such domain now gets
+        // this one with the others, when a requester is attached.
+        let holds_mappings = hw.holds_mappings();
+        let sent_to = if holds_mappings {
+            self.paging.lock().as_ref().map_or(0, |p| p.on_unit)
+        } else {
+            0
+        };
+        let mut published = Ok(());
+        if !holds_mappings || sent_to != 0 {
+            published = hw.map_range(self.domain_id, pfn << 12, phys_base, pages << 12, perms);
+        }
+        let published =
+            published.and_then(|()| hw.sync_map(self.domain_id, pfn << 12, pages << 12));
         if let Err(e) = published {
             self.rollback_map(pfn, true)?;
             return Err(e);
         }
-        {
+        let live = {
             let mut guard = self.paging.lock();
-            let live = guard.as_mut().is_some_and(|p| p.iova.mark_live(pfn));
-            if !live {
-                drop(guard);
-                self.rollback_map(pfn, true)?;
-                return Err(IoError::NotMapped);
-            }
+            guard.as_mut().ok_or(IoError::NotMapped).and_then(|p| {
+                // A requester was attached since: what it brought did not
+                // include this mapping, which was not live yet.
+                if p.on_unit != 0 && p.on_unit != sent_to {
+                    hw.map_range_again(self.domain_id, pfn << 12, phys_base, pages << 12, perms)?;
+                }
+                if p.iova.mark_live(pfn) {
+                    Ok(())
+                } else {
+                    Err(IoError::NotMapped)
+                }
+            })
+        };
+        if let Err(e) = live {
+            self.rollback_map(pfn, true)?;
+            return Err(e);
         }
         self.mappings.fetch_add(1, Ordering::Relaxed);
         Ok((pfn << 12) | offset)

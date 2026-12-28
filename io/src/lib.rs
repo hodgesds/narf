@@ -33,6 +33,7 @@ pub mod iommu_group_domain;
 #[doc(hidden)]
 pub mod iommu_model;
 mod iommu_perdomain_tests;
+mod iommu_unit_mappings_tests;
 pub mod iova;
 #[cfg(target_arch = "x86_64")]
 pub mod irq_remap;

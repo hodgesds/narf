@@ -301,6 +301,9 @@ fn iova_alloc_exhaustion_and_reserve() -> TestResult {
         return TestResult::Fail("2-page block not at pfn 2");
     }
     a.reserve(8, 8);
+    if a.free(8).is_some() || a.try_reserve(7, 8) || !a.try_reserve(8, 8) {
+        return TestResult::Fail("reserved and allocated pages mixed up");
+    }
     if a.alloc(1, u64::MAX, false) != Some(1) {
         return TestResult::Fail("last free pfn not handed out");
     }
