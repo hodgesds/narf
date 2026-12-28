@@ -1156,7 +1156,7 @@ fn smoke_ena_model_interface() -> TestResult {
     kt_assert_eq!(r.sent().pop().map(|s| s.bytes), Some(frame));
 
     // Installing a program gives every receive queue a transmit queue.
-    let xdp = EnaXdp(Arc::downgrade(port));
+    let xdp = EnaXdp(TcbArc::downgrade(port));
     let program = Arc::new(Program(AtomicU32::new(0)));
     let info = || XdpProgInfo {
         prog: program.clone(),

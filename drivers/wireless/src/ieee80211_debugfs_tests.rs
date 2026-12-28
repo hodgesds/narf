@@ -32,8 +32,8 @@ struct FakeRadio {
 }
 
 impl FakeRadio {
-    fn new(name: &'static str, wiphy: u64, mac80211: bool) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(name: &'static str, wiphy: u64, mac80211: bool) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             name,
             wiphy,
             mac80211,

@@ -26,7 +26,7 @@ impl Environment for PmEnv {
     }
 }
 type PmDevice = Device<Fake, ChannelLink, PmEnv>;
-static ACTIVE_PM: IrqSafeSpinLock<Option<Arc<PmDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_PM: IrqSafeSpinLock<Option<TcbArc<PmDevice>>> = IrqSafeSpinLock::new(None);
 fn send_pm(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_PM.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -36,7 +36,7 @@ fn drain_pm() -> bool {
     device.is_some_and(|device| device.drain())
 }
 struct Harness {
-    device: Arc<PmDevice>,
+    device: TcbArc<PmDevice>,
     link: ChannelLink,
     control: Fake,
     source: Cap<FirmwareBlob, Read>,

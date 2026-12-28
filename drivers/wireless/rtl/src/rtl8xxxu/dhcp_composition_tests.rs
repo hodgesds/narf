@@ -571,7 +571,7 @@ impl Environment for Env {
     }
 }
 type ModelDevice = Device<Fake, Link, Env>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<ModelDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<ModelDevice>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_TEST.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -591,7 +591,7 @@ fn complete<T>(future: impl Future<Output = T>) -> Result<T, &'static str> {
     Err("native EU fixture conversation did not complete")
 }
 struct Harness {
-    device: Arc<ModelDevice>,
+    device: TcbArc<ModelDevice>,
     link: Link,
     env: Env,
     name: String,

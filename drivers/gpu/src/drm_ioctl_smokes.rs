@@ -3983,7 +3983,7 @@ fn check_shared_reservation(
         return Err("EXPORT_SYNC_FILE did not report the installed fd");
     }
     let exported = ctx.exported.lock().take().unwrap_or_default();
-    if exported.len() != 1 || !Arc::ptr_eq(&exported[0], &fence) {
+    if exported.len() != 1 || !TcbArc::ptr_eq(&exported[0], &fence) {
         return Err("the second export did not see the fence imported through the first");
     }
     if dma_buf_ioctl(first, &ctx, 0x4008_6204, 0, 0) != Some((-25i64) as u64) {
@@ -4052,7 +4052,10 @@ fn smoke_drm_virtgpu_prime_exports_share_dma_resv() -> TestResult {
         return TestResult::Fail("EXPORT_SYNC_FILE after a GPU write failed");
     }
     let exported = ctx.exported.lock().take().unwrap_or_default();
-    if !exported.iter().any(|fence| Arc::ptr_eq(fence, &gpu_write)) {
+    if !exported
+        .iter()
+        .any(|fence| TcbArc::ptr_eq(fence, &gpu_write))
+    {
         return TestResult::Fail("EXPORT_SYNC_FILE(READ) missed the resource's GPU write fence");
     }
     TestResult::Pass

@@ -556,10 +556,11 @@ fn smoke_i915_xe_shared_wb_reservations_syncobjs_and_private_vm_lifetimes() -> T
         accepted
     };
     let output = core.fence().unwrap();
-    let exact: TcbArc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&legacy);
+    let exact: TcbArc<dyn DrmFence> =
+        crate::intel_gpu_fence::CompletionFence::as_drm_fence(&legacy);
     assert!(crate::drm::syncobj::to_drm_leaves(&output)
         .iter()
-        .any(|f| Arc::ptr_eq(f, &exact)));
+        .any(|f| TcbArc::ptr_eq(f, &exact)));
     assert!(!output.is_signalled());
     // The Xe dependency path sees the same i915 out-fence. Cancelling its
     // waiter must not cancel the already admitted virtual job or its fence.

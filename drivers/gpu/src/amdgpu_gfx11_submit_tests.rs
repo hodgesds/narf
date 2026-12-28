@@ -1345,7 +1345,8 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     let (gem, vm, handle) = client_space(CARD, VA, 0x2000);
     let ctx = crate::amdgpu_ctx::CtxState::new();
     let (idle, busy) = (ctx.alloc(0).unwrap(), ctx.alloc(0).unwrap());
-    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs =
+        narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let lists = crate::amdgpu_bo_list::BoListTable::new();
     let open = CsOpen {
         vm: &vm,
@@ -1882,7 +1883,7 @@ struct Client {
     handle: u32,
     ctx: crate::amdgpu_ctx::CtxState,
     id: u32,
-    syncobjs: narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    syncobjs: narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     lists: crate::amdgpu_bo_list::BoListTable,
 }
 impl Client {
@@ -1895,7 +1896,9 @@ impl Client {
             handle,
             id: ctx.alloc(0).unwrap(),
             ctx,
-            syncobjs: narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
+            syncobjs: narf_lib::sync::SharedRegistryLock::new(
+                crate::drm::syncobj::SyncObjTable::new(),
+            ),
             lists: crate::amdgpu_bo_list::BoListTable::new(),
         }
     }

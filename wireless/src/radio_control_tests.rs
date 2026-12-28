@@ -167,7 +167,7 @@ fn namesake_fresh_bind() -> Result<(), &'static str> {
     narf_net::registry().unregister(&name);
     narf_net::iface::unregister(&name);
     let name = narf_net::iface::register(&name, fixture.radio.mac(), reject);
-    let replacement = Arc::new(Radio::new(name.clone()));
+    let replacement = TcbArc::new(Radio::new(name.clone()));
     let net_cap = narf_net::registry()
         .register(
             &narf_net::bootstrap_authority(),

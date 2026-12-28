@@ -213,7 +213,11 @@ fn admission(
 ) -> Result<queue::Submitted, queue::SubmitError> {
     run(admit(q, open, cmd, 64, cpu, Some(events), geometry(), 1))
 }
-fn submit(q: &queue::Queue, cpu: &Cpu, events: &Events) -> Arc<queue::Completion> {
+fn submit(
+    q: &queue::Queue,
+    cpu: &Cpu,
+    events: &Events,
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     let admitted = admission(q, cpu, events, 7, drm_uapi::DRM_IOCTL_MODE_ATOMIC)
         .unwrap()
         .unwrap();

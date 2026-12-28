@@ -135,7 +135,7 @@ fn with_ifindex(ifindex: u32, rest: &[(u16, &[u8])]) -> Vec<u8> {
 
 fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
     register();
-    let ops = Arc::new(OpsIface {
+    let ops = TcbArc::new(OpsIface {
         base: InterfaceStub {
             name: NAME,
             rx: IrqSafeSpinLock::new(None),

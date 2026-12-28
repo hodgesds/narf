@@ -1923,8 +1923,8 @@ fn dispatch_placed(
     bytes: &[u8],
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
-    fences: &[Arc<dyn crate::drm::syncobj::DmaFence>],
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    fences: &[TcbArc<dyn crate::drm::syncobj::DmaFence>],
 ) -> Result<u64, FsError> {
     vm.make_edits();
     let jobs = unfinished_jobs(vm, bytes)?;
@@ -2354,7 +2354,7 @@ fn dispatch_inner(
     // amdgpu_gem_va_update_vm: the fence of the last update, a signalled one
     // if none is left.
     if let Some(timeline) = timeline {
-        let fence: Arc<dyn crate::drm::syncobj::DmaFence> = match vm.last_update() {
+        let fence: TcbArc<dyn crate::drm::syncobj::DmaFence> = match vm.last_update() {
             Some(update) => update,
             None => crate::drm::syncobj::stub(),
         };

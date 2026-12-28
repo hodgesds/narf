@@ -2028,7 +2028,7 @@ impl Guard {
         // it consumes the reservation and lets another driver allocate it.
         // Explicit names still exercise their original endpoint identity.
         let test_name = Some(name.unwrap_or_else(|| narf_net::iface::reserve_name("iwlsc%d")));
-        let device = Arc::new_cyclic(|me| Device {
+        let device = TcbArc::new_cyclic(|me| Device {
             test_name,
             me: me.clone(),
             radio_control: Arc::new(narf_wireless::ap_control::ExclusiveControl::new()),
@@ -2138,7 +2138,7 @@ impl Drop for Guard {
         let active = ACTIVE.lock().take();
         drop(active);
         if let Some(device) = self.device.take() {
-            let Ok(device) = Arc::try_unwrap(device) else {
+            let Ok(device) = TcbArc::try_unwrap(device) else {
                 // A failed lifecycle regression must retain the device-side
                 // model storage while a spawned owner still holds Hardware.
                 core::mem::forget(wire);
@@ -2796,12 +2796,12 @@ fn smoke_sc_socket_owner_close_waits_for_native_m4_then_tears_down() -> TestResu
                 && device.state.try_lock().is_none(),
             "Sc owner-close fixture did not hold native association state",
         )?;
-        let baseline = Arc::strong_count(device);
+        let baseline = TcbArc::strong_count(device);
         // This is the actual registered NETLINK_URELEASE -> autodisconnect
         // worker, not a copied decision or a direct disassociate() invocation.
         narf_net::netlink_generic::notify_release(0, PORTID);
         narf_scheduler::poll_one_round();
-        let waited_for_association = Arc::strong_count(device) == baseline + 1;
+        let waited_for_association = TcbArc::strong_count(device) == baseline + 1;
         {
             let mut harness = HARNESS.lock();
             let wire = &mut harness.as_mut().unwrap().1;
@@ -2819,7 +2819,7 @@ fn smoke_sc_socket_owner_close_waits_for_native_m4_then_tears_down() -> TestResu
         loop {
             let _ = service();
             narf_scheduler::poll_one_round();
-            if Arc::strong_count(device) == baseline {
+            if TcbArc::strong_count(device) == baseline {
                 worker_complete = true;
                 break;
             }

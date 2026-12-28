@@ -3407,7 +3407,6 @@ kernel_test_in!(
 
 use crate::txq::{TxBackpressure, TxQueue, TxQueueGeometry, TxRefusal};
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 
 /// Makes the ordinary transmit hook refuse, as a device with no descriptor
 /// left does.
@@ -3471,8 +3470,8 @@ struct FakeNic {
 }
 
 impl FakeNic {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             queue: TxQueue::new(TxQueueGeometry {
                 ring_len: FAKE_RING_LEN,
                 max_frame_descs: 2,
@@ -3627,7 +3626,7 @@ fn backpressure_conn(
     name: &'static str,
     local: [u8; 4],
     port: u16,
-) -> (Arc<FakeNic>, u32, [u8; 4]) {
+) -> (TcbArc<FakeNic>, u32, [u8; 4]) {
     CAPTURE_REFUSES.store(false, ::core::sync::atomic::Ordering::SeqCst);
     tcp_core::__reset_for_test();
     route::__reset_for_test();
@@ -4233,7 +4232,7 @@ fn smoke_tx_sender_parks_and_rebinds_when_its_queue_is_replaced() -> TestResult 
     let rebound = __with_tcb(id, |t| {
         t.tx_bind
             .as_ref()
-            .is_some_and(|bind| Arc::ptr_eq(bind.account.queue(), &new_queue))
+            .is_some_and(|bind| TcbArc::ptr_eq(bind.account.queue(), &new_queue))
     });
     if rebound != Some(true) || nic.held().is_empty() {
         return TestResult::Fail("the connection did not bind to the new queue and resume");
@@ -4773,7 +4772,7 @@ fn txpool_neigh_send(frame: crate::Frame, _meta: crate::TxMeta) -> Result<(), ()
 fn smoke_txpool_unresolved_neighbour_returns_pool_buffer() -> TestResult {
     let local = [10, 0, 127, 1];
     let peer = reset("txpool-neigh", local);
-    let pool = Arc::new(narf_io::pool::DmaPool::new(
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new(
         2048,
         narf_lib::id::DomainId::DRIVER_0,
         4,

@@ -48,8 +48,8 @@ mod tests {
         drains: AtomicUsize,
     }
     impl Sink {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
+        fn new() -> TcbArc<Self> {
+            TcbArc::new(Self {
                 sends: AtomicUsize::new(0),
                 drains: AtomicUsize::new(0),
             })

@@ -549,7 +549,7 @@ impl WirelessNetIface for Radio {
         .await
     }
 }
-struct Registered(Arc<Radio>);
+struct Registered(TcbArc<Radio>);
 impl Interface for Registered {
     fn name(&self) -> &str {
         self.0.name()
@@ -593,7 +593,7 @@ struct Fixture {
     cap: Cap<narf_net::NetIface, narf_capabilities::Write>,
     _binding: Binding,
     ifindex: u32,
-    radio: Arc<Radio>,
+    radio: TcbArc<Radio>,
     iface: TcbArc<dyn WirelessNetIface>,
     source: Arc<Source>,
     admin: AdminHandle,
@@ -613,7 +613,7 @@ fn reject(_: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
 fn fixture() -> Result<Fixture, &'static str> {
     let name = narf_net::iface::register("ap-current-proof%d", [2, 0, 0, 0, 0x76, 0x40], reject);
     let binding = Binding(name.clone());
-    let radio = Arc::new(Radio::new(name.clone()));
+    let radio = TcbArc::new(Radio::new(name.clone()));
     let iface: TcbArc<dyn WirelessNetIface> = radio.clone();
     let authority = narf_net::bootstrap_authority();
     let cap = narf_net::registry()

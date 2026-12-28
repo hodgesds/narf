@@ -1249,7 +1249,7 @@ fn smoke_i915_capture_faultable_output_rollback_and_exact_native_fence() -> Test
     );
     let exported = user.fences.lock().pop().unwrap();
     let exact: TcbArc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
-    assert!(Arc::ptr_eq(&exported, &exact));
+    assert!(TcbArc::ptr_eq(&exported, &exact));
     armed(&mut gt, &w, &fence, 601);
     let bytes = capture(&gt, &w, 59);
     let range = &vm(&bytes)[0x101c0..];

@@ -20,7 +20,7 @@ type Peer = firmware_transport::station_composition_tests::Peer;
 pub(super) trait Fixture: Sized {
     type Io: firmware_transport::Io + 'static;
     fn make(protected: bool, mcs: u8, sgi: bool, qualified: bool) -> Result<Self, &'static str>;
-    fn device(&self) -> &Arc<interface::Device<Self::Io>>;
+    fn device(&self) -> &narf_lib::tcb_arena::TcbArc<interface::Device<Self::Io>>;
     fn peer(&self) -> &Arc<narf_lib::sync::IrqSafeSpinLock<Peer>>;
     fn pump(&self);
     fn received(&self) -> Vec<Vec<u8>>;

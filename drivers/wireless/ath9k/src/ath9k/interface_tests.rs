@@ -18,7 +18,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::{udp_ipv4, NetworkPlan};
 type TestDevice = Device<Arc<Model>, Arc<Env>>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<TestDevice>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_TEST.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -28,7 +28,7 @@ fn drain() -> bool {
     device.is_some_and(|device| device.drain())
 }
 struct Harness {
-    device: Arc<TestDevice>,
+    device: TcbArc<TestDevice>,
     model: Arc<Model>,
     peer: Arc<IrqSafeSpinLock<Peer>>,
     env: Arc<Env>,

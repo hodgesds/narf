@@ -320,7 +320,7 @@ kernel_test_in!(
     smoke_rtw8852b_monitor_original_native_channel_prefix_source_and_raw_rx
 );
 struct Public {
-    device: Arc<interface::Device<Driver>>,
+    device: TcbArc<interface::Device<Driver>>,
     lifecycle: Arc<Lifecycle<Driver>>,
     sockets: Vec<TcbArc<narf_net::raw_sock::PacketSock>>,
 }

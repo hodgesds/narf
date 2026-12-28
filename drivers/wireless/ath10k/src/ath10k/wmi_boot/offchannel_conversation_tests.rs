@@ -57,7 +57,7 @@ impl DeferredReplySink for Source {
         Ok(())
     }
 }
-struct Registered(Arc<ModelDevice>);
+struct Registered(TcbArc<ModelDevice>);
 #[async_trait::async_trait]
 impl WirelessNetIface for Registered {
     fn radio_control_generation(&self) -> Option<core::num::NonZeroU64> {

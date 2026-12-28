@@ -31,14 +31,25 @@ const LOST: u8 = 2;
 
 /// The fence of one edit: what `amdgpu_vm_clear_freed` leaves in
 /// `vm->last_update`.
-#[derive(Debug, Default)]
-pub(crate) struct Update(AtomicU8);
+#[derive(Debug)]
+pub(crate) struct Update {
+    state: AtomicU8,
+    /// For a sync_file, which holds the fence itself.
+    self_weak: TcbWeak<Self>,
+}
 
 impl Update {
+    pub(crate) fn new() -> TcbArc<Self> {
+        TcbArc::new_cyclic(|self_weak| Self {
+            state: AtomicU8::new(QUEUED),
+            self_weak: self_weak.clone(),
+        })
+    }
+
     /// Whether the tables have the edit: `None` while it is queued, an error
     /// once the card was lost before.
     pub(crate) fn made(&self) -> Option<Result<(), FsError>> {
-        match self.0.load(Ordering::Acquire) {
+        match self.state.load(Ordering::Acquire) {
             QUEUED => None,
             MADE => Some(Ok(())),
             _ => Some(Err(FsError::NoDevice)),
@@ -48,7 +59,7 @@ impl Update {
     /// The first end counts: a fence that failed stays so.
     fn end(&self, state: u8) {
         let _ = self
-            .0
+            .state
             .compare_exchange(QUEUED, state, Ordering::AcqRel, Ordering::Acquire);
     }
 
@@ -85,8 +96,13 @@ impl crate::drm::syncobj::DmaFence for Update {
     fn driver_name(&self) -> &str {
         "amdgpu"
     }
-    fn drm_leaves(self: Arc<Self>) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
-        Some(alloc::vec![self as Arc<dyn narf_filesystem::DrmFence>])
+    fn drm_leaves(
+        &self,
+        _this: &TcbArc<dyn crate::drm::syncobj::DmaFence>,
+    ) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
+        Some(alloc::vec![
+            self.self_weak.upgrade()? as TcbArc<dyn narf_filesystem::DrmFence>
+        ])
     }
 }
 
@@ -117,7 +133,7 @@ struct Edit {
     tables: Option<Node>,
     /// The buffers behind the ranges, which outlive their entries.
     removed: TcbVec<TcbArc<MappedObject>>,
-    update: Arc<Update>,
+    update: TcbArc<Update>,
 }
 impl Drop for Edit {
     /// Made, or its address space is gone, and every translation with it.
@@ -212,7 +228,7 @@ pub(super) async fn serve(space: TcbWeak<VmInner>) {
 impl VmInner {
     /// The last edit that is still queued, which a job submitted now has to
     /// wait for: `vm->last_update`.
-    pub(crate) fn last_update(&self) -> Option<Arc<Update>> {
+    pub(crate) fn last_update(&self) -> Option<TcbArc<Update>> {
         self.edits
             .lock()
             .queue
@@ -259,7 +275,7 @@ impl VmInner {
             clear,
             tables,
             removed,
-            update: Arc::new(Update::default()),
+            update: Update::new(),
         });
     }
 

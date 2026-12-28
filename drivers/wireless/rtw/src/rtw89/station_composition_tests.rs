@@ -1081,7 +1081,7 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
 }
 
 type TestDevice = Device<DriverModel>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<TestDevice>>> = IrqSafeSpinLock::new(None);
 /// AP for the next `Harness` build (PMF/SAE profiles); consumed once.
 static NEXT_AP: IrqSafeSpinLock<Option<Box<FakeAp>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: TxMeta) -> Result<(), ()> {
@@ -1105,7 +1105,7 @@ fn complete<T>(future: impl Future<Output = T>) -> T {
     panic!("RTL8852B retained station fixture stalled");
 }
 struct Harness {
-    device: Arc<TestDevice>,
+    device: TcbArc<TestDevice>,
     lifecycle: Arc<Lifecycle<DriverModel>>,
     peer: Arc<IrqSafeSpinLock<Peer>>,
     env: Arc<Env>,
@@ -1398,7 +1398,7 @@ impl Drop for Harness {
         let mut active = ACTIVE_TEST.lock();
         if active
             .as_ref()
-            .is_some_and(|held| Arc::ptr_eq(held, &self.device))
+            .is_some_and(|held| TcbArc::ptr_eq(held, &self.device))
         {
             *active = None;
         }

@@ -67,7 +67,7 @@ pub(super) struct QueuedGang {
     pub submission: Submission,
     pub health: narf_lib::tcb_arena::TcbArc<Health>,
     pub deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
-    pub update: Option<Arc<crate::amdgpu_vm::Update>>,
+    pub update: Option<TcbArc<crate::amdgpu_vm::Update>>,
     pub pair: Pair,
     pub tickets: [u64; 2],
 }

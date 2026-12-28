@@ -470,7 +470,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     old.signal(Ok(()));
     new.signal(Ok(()));
     let interfering = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
-    let mutator = Arc::new(MutateOther {
+    let mutator = TcbArc::new(MutateOther {
         target: a.clone(),
         fence: interfering.clone(),
         fired: core::sync::atomic::AtomicBool::new(true),
@@ -493,7 +493,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     let live = a.dma_buf.resv.fences(DmaResvUsage::Read);
     let foreign: TcbArc<dyn DrmFence> = CompletionFence::as_drm_fence(&interfering);
     assert_eq!(live.len(), 1);
-    assert!(Arc::ptr_eq(&live[0], &foreign));
+    assert!(TcbArc::ptr_eq(&live[0], &foreign));
     assert_eq!(
         b.busy(),
         0,
@@ -507,7 +507,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     // The same interleaving is valid for ASYNC A. A stale snapshot must not
     // prune the new foreign fence inserted after it was sampled.
     let later = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
-    let mutator = Arc::new(MutateOther {
+    let mutator = TcbArc::new(MutateOther {
         target: a.clone(),
         fence: later.clone(),
         fired: core::sync::atomic::AtomicBool::new(true),
@@ -771,7 +771,7 @@ fn smoke_i915_object_async_publication_output_failure_and_exact_fence() -> TestR
         .unwrap();
     let exact: TcbArc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
     let exported = fds.sync_file_fences(17).unwrap().pop().unwrap();
-    assert!(Arc::ptr_eq(&exact, &exported));
+    assert!(TcbArc::ptr_eq(&exact, &exported));
     assert_eq!(
         u64_at(&fds.wire.load(120, 8), 0),
         (17u64 << 32) | 0x12345678

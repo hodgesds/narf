@@ -3160,7 +3160,7 @@ kernel_test_in!("net/bonding", smoke_bond_joins_a_group_during_an_mtu_change);
 fn smoke_bond_busy_slave_gets_the_receive_mode_later() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
-        let driver = [0, 1].map(|_| alloc::sync::Arc::new(BusyDriver::default()));
+        let driver = [0, 1].map(|_| narf_lib::tcb_arena::TcbArc::new(BusyDriver::default()));
         iface::set_device_control(S0, driver[0].clone());
         iface::set_device_control(S1, driver[1].clone());
         enslave_and_up()?;

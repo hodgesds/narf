@@ -1106,7 +1106,7 @@ mod provision_tests {
         let mut controller = fixture();
         let admitted = provisioning(Some(&controller)).unwrap();
         if !Arc::ptr_eq(&admitted.firmware, controller.firmware.as_ref().unwrap())
-            || !Arc::ptr_eq(&admitted.interface, controller.interface.as_ref().unwrap())
+            || !TcbArc::ptr_eq(&admitted.interface, controller.interface.as_ref().unwrap())
             || !Arc::ptr_eq(
                 &admitted.firmware.lifecycle(),
                 &admitted.interface.lifecycle,
@@ -1190,10 +1190,10 @@ mod provision_tests {
                 }
             }
         }
-        let first = Arc::new(fixture());
+        let first = TcbArc::new(fixture());
         let mut other = fixture();
         other.bus_addr = narf_bus::BusAddr::Pcie(narf_bus::PcieAddr::new(0xfffd, 0xfc, 0x19, 0));
-        let second = Arc::new(other);
+        let second = TcbArc::new(other);
         let mut cleanup = Cleanup(alloc::vec![first.clone(), second.clone()]);
         let Some(claim) = functions::Claim::acquire(first.bus_addr).ok().flatten() else {
             return TestResult::Fail("first exact-function reservation refused");
@@ -1252,7 +1252,7 @@ mod provision_tests {
             return TestResult::Fail("quarantine escaped its original BDF");
         }
         functions::reclaimed(&first);
-        let fresh = Arc::new(fixture());
+        let fresh = TcbArc::new(fixture());
         functions::Claim::acquire(fresh.bus_addr)
             .unwrap()
             .unwrap()

@@ -146,7 +146,8 @@ impl Submitter for Instant {
 fn submit_with_user_fence(card: u32, gem: &GemState, fence_bo: u32) -> (Result<u64, FsError>, u64) {
     let vm = crate::amdgpu_vm::VmState::new();
     let ctxs = crate::amdgpu_ctx::CtxState::new();
-    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs =
+        narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let ib_bo = create(gem, 4096, uapi::AMDGPU_GEM_DOMAIN_GTT as u64);
     // GEM_VA MAP the IB buffer at a high VA, as radeonsi does.
     let mut va = [0u8; 40];
@@ -757,7 +758,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
             _: u64,
             _: Arc<dyn Send + Sync>,
         ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, FsError> {
-            Ok(Arc::new(Done))
+            Ok(TcbArc::new(Done))
         }
     }
     #[derive(Debug)]
@@ -898,7 +899,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
             self.is_signalled()
         }
     }
-    let moving = Arc::new(Moving(core::sync::atomic::AtomicBool::new(false)));
+    let moving = TcbArc::new(Moving(core::sync::atomic::AtomicBool::new(false)));
     let fence: TcbArc<dyn narf_filesystem::DrmFence> = moving.clone();
     object.dma_buf().resv.add_fence(
         fence.clone(),
@@ -907,7 +908,7 @@ fn rdna2_hidden_readback_preserves_vm_and_rolls_back_failure() -> TestResult {
     if !vm
         .kernel_fences()
         .iter()
-        .any(|pending| Arc::ptr_eq(pending, &fence))
+        .any(|pending| TcbArc::ptr_eq(pending, &fence))
     {
         return TestResult::Fail("VM missed a move fence attached after GEM_VA");
     }

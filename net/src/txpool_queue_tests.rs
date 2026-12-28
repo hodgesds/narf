@@ -20,7 +20,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_io::pool::DmaPool;
@@ -47,8 +46,8 @@ struct RssNic {
 }
 
 impl RssNic {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             rss: RssConfig::standard(QUEUES, RSS_TABLE),
             queues: (0..QUEUES)
                 .map(|_| {
@@ -104,11 +103,11 @@ fn owned_send(_frame: crate::Frame, _meta: crate::TxMeta) -> Result<(), ()> {
 
 /// A registered interface with one prefilled pool per queue, flow-affine as
 /// igc publishes it, and `nic` as its transmit-queue contract.
-fn pooled_iface(name: &str, nic: &Arc<RssNic>) -> Result<iface::NetIfaceSnapshot, &'static str> {
+fn pooled_iface(name: &str, nic: &TcbArc<RssNic>) -> Result<iface::NetIfaceSnapshot, &'static str> {
     let name = iface::register(name, [2, 0, 0, 0, 0x7a, 0x11], plain_send);
     let mut pools = Vec::new();
     for _ in 0..QUEUES {
-        let pool = Arc::new(DmaPool::new(2048, DomainId::DRIVER_0, 8));
+        let pool = TcbArc::new(DmaPool::new(2048, DomainId::DRIVER_0, 8));
         if pool.prefill(8) != 8 {
             return Err("could not prefill a queue's TX pool");
         }

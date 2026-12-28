@@ -373,7 +373,7 @@ mod tests {
         seq: usize,
         health: narf_lib::tcb_arena::TcbArc<Health>,
         deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
-        update: Option<Arc<crate::amdgpu_vm::Update>>,
+        update: Option<TcbArc<crate::amdgpu_vm::Update>>,
         order: Option<LaneOrder>,
     }
     impl SchedJob for Job {
@@ -390,7 +390,11 @@ mod tests {
             self.order.as_ref()
         }
     }
-    fn job(seq: usize, ctx: &narf_lib::tcb_arena::TcbArc<Health>, gate: Option<&Arc<Gate>>) -> Job {
+    fn job(
+        seq: usize,
+        ctx: &narf_lib::tcb_arena::TcbArc<Health>,
+        gate: Option<&TcbArc<Gate>>,
+    ) -> Job {
         Job {
             seq,
             health: ctx.clone(),
@@ -464,7 +468,7 @@ mod tests {
             jobs.and_then(|jobs| jobs.front())
                 .is_some_and(|entry| entry.deadline.is_some())
         };
-        let (made, lost) = (Arc::new(Update::default()), Arc::new(Update::default()));
+        let (made, lost) = (Update::new(), Update::new());
         for (seq, update) in [(1, &made), (2, &lost)] {
             q.try_push(Job {
                 update: Some(update.clone()),
@@ -474,7 +478,7 @@ mod tests {
         }
         q.try_push(job(3, &b, None)).unwrap();
         assert_eq!(emit(&q), 3);
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         q.try_push(job(4, &b, Some(&gate))).unwrap();
         assert!(poll(&q).is_pending());
         assert!(!limited(&a) && limited(&b));

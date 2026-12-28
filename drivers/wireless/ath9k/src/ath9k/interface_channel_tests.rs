@@ -59,7 +59,7 @@ impl Environment for ChannelEnvironment {
     }
 }
 struct Owner {
-    current: Mutex<Option<Arc<TestDevice>>>,
+    current: Mutex<Option<TcbArc<TestDevice>>>,
     generation: AtomicU32,
     models: IrqSafeSpinLock<Vec<Arc<Model>>>,
     peers: IrqSafeSpinLock<Vec<Arc<IrqSafeSpinLock<Peer>>>>,
@@ -80,7 +80,7 @@ impl Owner {
         *owner.current.try_lock().unwrap() = Some(device);
         owner
     }
-    fn device(&self) -> Arc<TestDevice> {
+    fn device(&self) -> TcbArc<TestDevice> {
         self.current.try_lock().unwrap().clone().unwrap()
     }
     fn model(&self) -> Arc<Model> {
@@ -89,7 +89,7 @@ impl Owner {
     fn peer(&self) -> Arc<IrqSafeSpinLock<Peer>> {
         self.peers.lock().last().unwrap().clone()
     }
-    fn prepare(self: &Arc<Self>, frequency: u16) -> Result<Arc<TestDevice>, Error> {
+    fn prepare(self: &Arc<Self>, frequency: u16) -> Result<TcbArc<TestDevice>, Error> {
         let receipt = channel_receipt(frequency, 40).map_err(|_| Error::State)?;
         let channel = ((frequency - 2407) / 5) as u8;
         let model = Model::new();
@@ -280,7 +280,7 @@ fn smoke_ar9285_channels_full_reset_calibration_receipts_and_native_open_wpa2_ip
                 if peer.lock().uplink.last() != Some(&bytes) {
                     return TestResult::Fail("real DMA/AP exact DATA after retune");
                 }
-                if !Arc::ptr_eq(&old, &device)
+                if !TcbArc::ptr_eq(&old, &device)
                     && (!old.closed.load(Ordering::Acquire)
                         || old.link_up()
                         || old.connected_bssid().is_some()
@@ -384,7 +384,7 @@ fn smoke_ar9285_channel_retune_wedged_dma_and_bad_policy_do_not_prepare_successo
         }))
         .is_ok()
             || owner.models.lock().len() != 1
-            || !Arc::ptr_eq(&old, &owner.device())
+            || !TcbArc::ptr_eq(&old, &owner.device())
             || !old.closed.load(Ordering::Acquire)
             || old.link_up()
         {

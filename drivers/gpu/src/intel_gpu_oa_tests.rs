@@ -2482,7 +2482,7 @@ fn smoke_execbuffer_extension_table_is_timeline_fences_only() -> TestResult {
     use crate::drm::syncobj::SyncObjTable;
     use crate::intel_gpu_exec_sync::SyncRequest;
     let wire = Wire::new();
-    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
+    let table = narf_lib::sync::SharedRegistryLock::new(SyncObjTable::new());
     // The proposed ext_perf (name 1) never merged into Linux: like every
     // name outside execbuf_extensions[] it is -EINVAL, whatever trailing
     // words a fictitious flags/oa_format layout would have read.
@@ -3190,8 +3190,9 @@ fn smoke_oa_syncs_infence_outfence_and_user_fence() -> TestResult {
     let backend = Backend::new(device(35, MTL, 1270));
     let wire = Wire::new();
     let config = add(&backend, &wire, 1, &[(0x9888, 1)]);
-    let table =
-        narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new()));
+    let table = narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::SharedRegistryLock::new(
+        SyncObjTable::new(),
+    ));
 
     // 1. Create in-fence (pre-signalled) and out-fence syncobjs:
     let in_fence = BinaryFence::signalled();

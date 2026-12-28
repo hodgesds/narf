@@ -1761,7 +1761,7 @@ impl Drop for Harness {
                 let mut active = ACTIVE.lock();
                 if active
                     .as_ref()
-                    .is_some_and(|device| Arc::ptr_eq(device, &self.device))
+                    .is_some_and(|device| TcbArc::ptr_eq(device, &self.device))
                 {
                     active.take()
                 } else {

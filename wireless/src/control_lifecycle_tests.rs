@@ -14,11 +14,11 @@ use narf_net::netlink_generic::{
 pub(in crate::ap_control::tests) struct Factory {
     parent: TcbWeak<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
-    children: Arc<IrqSafeSpinLock<Vec<Arc<ControlRadio>>>>,
+    children: Arc<IrqSafeSpinLock<Vec<TcbArc<ControlRadio>>>>,
 }
 pub(super) type RetirementHook = fn(&ControlRadio) -> Result<(), WirelessError>;
 pub(super) struct Successor {
-    radio: Arc<Radio>,
+    radio: TcbArc<Radio>,
     iface: TcbArc<dyn WirelessNetIface>,
     admin: AdminHandle,
     ifindex: u32,
@@ -30,7 +30,7 @@ fn seed_successor(child: &ControlRadio) -> Result<(), WirelessError> {
     // unrelated ordinary station with the same name before old DEL returns.
     let name = narf_net::iface::register(child.name(), [2, 0, 0, 0, 0x76, 0x41], reject);
     let binding = Binding(name.clone());
-    let radio = Arc::new(Radio::new(name));
+    let radio = TcbArc::new(Radio::new(name));
     radio.mode.store(2, Ordering::Release);
     let iface: TcbArc<dyn WirelessNetIface> = radio.clone();
     let cap = narf_net::registry()
@@ -150,7 +150,7 @@ pub(in crate::ap_control::tests) async fn create(
     let parent = factory.parent.upgrade().ok_or(WirelessError::Denied)?;
     let mut inner = Radio::new(name.into());
     inner.serial = radio.serial.clone();
-    let child = Arc::new(ControlRadio {
+    let child = TcbArc::new(ControlRadio {
         inner,
         namespace: 0,
         physical: parent.wiphy_id(),
