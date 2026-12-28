@@ -515,6 +515,15 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
         }
     }
 
+    /// [`Self::lock`] for one of a chain of locks made at the same place, each
+    /// taken with the one before it held, as a clock's and its parent's. The
+    /// caller says with this that the chain has no circles ([`crate::lockdep`]).
+    #[inline]
+    #[track_caller]
+    pub fn lock_chained(&self) -> IrqSafeSpinLockGuard<'_, T> {
+        self.lock_nested(lockdep::chained(&self.inner.map))
+    }
+
     /// Non-blocking acquire. Disables IRQs, attempts the lock exactly
     /// once; on failure restores the caller's IRQ state and returns
     /// `None` instead of spinning with interrupts masked.

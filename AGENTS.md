@@ -237,9 +237,11 @@ addresses or parent before child, and the second one is taken with
 kernel test in which an order is found wrong fails, with the places of both locks
 and of the acquisitions printed above it.
 
-**Call subscribers with nothing locked.** `narf_lib::notifier::NotifierChain`
+**Call subscribers with nothing locked.** `narf_scheduler::notifier::NotifierChain`
 is the list of callbacks for an event: a callback may sleep if the caller may,
-and may register or unregister.
+and may register or unregister. **Taking a callback back waits** until nobody is
+in it (`callback_gate::CallbackGate`), but not where the caller has a lock. So take
+it back with nothing locked that it may want.
 
 **`block_on` takes interrupts.** Entered with IRQs masked from process
 context (only the kernel-test harness, on the BSP), it unmasks them for

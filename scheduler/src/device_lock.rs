@@ -183,7 +183,7 @@ impl<T: ?Sized> DeviceLock<T> {
     /// The lock, or the CPU mark of who has it, and this CPU's. `waited` is
     /// whether the caller waits for it.
     #[track_caller]
-    fn attempt(&self, nest: u8, waited: bool) -> Result<DeviceGuard<'_, T>, (u32, u32)> {
+    fn attempt(&self, waited: bool) -> Result<DeviceGuard<'_, T>, (u32, u32)> {
         let cpu = KeepCpu::new();
         let mark = narf_lib::percpu::current_cpu() as u32 + 1;
         match self
@@ -191,7 +191,7 @@ impl<T: ?Sized> DeviceLock<T> {
             .compare_exchange(0, mark, Ordering::Acquire, Ordering::Relaxed)
         {
             Ok(_) => {
-                lockdep::taken(&self.map, nest, waited);
+                lockdep::taken(&self.map, 0, waited);
                 Ok(DeviceGuard {
                     lock: self,
                     _cpu: cpu,
@@ -211,20 +211,7 @@ impl<T: ?Sized> DeviceLock<T> {
     /// itself.
     #[track_caller]
     pub fn lock(&self) -> DeviceGuard<'_, T> {
-        self.lock_nested(0)
-    }
-
-    /// [`Self::lock`] for one of a chain of locks made at the same place, each
-    /// taken with the one before it held, as a clock's and its parent's. The caller
-    /// says with this that the chain has no circles ([`narf_lib::lockdep`]).
-    #[track_caller]
-    pub fn lock_chained(&self) -> DeviceGuard<'_, T> {
-        self.lock_nested(lockdep::chained(&self.map))
-    }
-
-    #[track_caller]
-    fn lock_nested(&self, nest: u8) -> DeviceGuard<'_, T> {
-        match self.wait_unless_here(nest) {
+        match self.lock_unless_here() {
             Some(guard) => guard,
             None => panic!("DeviceLock taken again on the CPU of its holder"),
         }
@@ -234,17 +221,12 @@ impl<T: ?Sized> DeviceLock<T> {
     /// pump or a timer callback does: `None` if this CPU has the lock already.
     #[track_caller]
     pub fn lock_unless_here(&self) -> Option<DeviceGuard<'_, T>> {
-        self.wait_unless_here(0)
-    }
-
-    #[track_caller]
-    fn wait_unless_here(&self, nest: u8) -> Option<DeviceGuard<'_, T>> {
         if !lockdep::holds(&self.map) {
-            lockdep::before(&self.map, nest);
+            lockdep::before(&self.map, 0);
         }
         let mut spins = 0;
         loop {
-            match self.attempt(nest, true) {
+            match self.attempt(true) {
                 Ok(guard) => return Some(guard),
                 Err((holder, mark)) if holder == mark => return None,
                 Err(_) => wait_step(&mut spins),
@@ -255,7 +237,7 @@ impl<T: ?Sized> DeviceLock<T> {
     /// Take the lock if it is free.
     #[track_caller]
     pub fn try_lock(&self) -> Option<DeviceGuard<'_, T>> {
-        self.attempt(0, false).ok()
+        self.attempt(false).ok()
     }
 
     /// [`Self::lock`] for a task that would rather let others run than spin
@@ -361,10 +343,15 @@ impl<T> SleepingLock<T> {
 
 impl<T: ?Sized> SleepingLock<T> {
     #[track_caller]
-    fn guard<'a>(&'a self, data: MutexGuard<'a, T>, waited: bool) -> SleepingGuard<'a, T> {
+    fn guard<'a>(
+        &'a self,
+        data: MutexGuard<'a, T>,
+        nest: u8,
+        waited: bool,
+    ) -> SleepingGuard<'a, T> {
         SleepingGuard {
             data,
-            _held: crate::lock_order::taken(&self.map, 0, waited),
+            _held: crate::lock_order::taken(&self.map, nest, waited),
             _nested: block_nested(),
         }
     }
@@ -372,16 +359,29 @@ impl<T: ?Sized> SleepingLock<T> {
     /// Take the lock, waiting for its holder.
     #[track_caller]
     pub fn lock(&self) -> SleepingGuard<'_, T> {
-        crate::lock_order::before(&self.map, 0);
+        self.lock_nested(0)
+    }
+
+    /// [`Self::lock`] for one of a chain of locks made at the same place, each
+    /// taken with the one before it held, as a clock's and its parent's. The caller
+    /// says with this that the chain has no circles ([`narf_lib::lockdep`]).
+    #[track_caller]
+    pub fn lock_chained(&self) -> SleepingGuard<'_, T> {
+        self.lock_nested(crate::lock_order::chained(&self.map))
+    }
+
+    #[track_caller]
+    fn lock_nested(&self, nest: u8) -> SleepingGuard<'_, T> {
+        crate::lock_order::before(&self.map, nest);
         if let Some(data) = self.mutex.try_lock() {
-            return self.guard(data, true);
+            return self.guard(data, nest, true);
         }
         let mut turn = core::pin::pin!(self.mutex.lock());
         // Polled again after each step, so nothing has to wake it.
         let mut ctx = Context::from_waker(Waker::noop());
         loop {
             if let Poll::Ready(data) = turn.as_mut().poll(&mut ctx) {
-                return self.guard(data, true);
+                return self.guard(data, nest, true);
             }
             wait_for_holder();
         }
@@ -391,7 +391,7 @@ impl<T: ?Sized> SleepingLock<T> {
     #[track_caller]
     pub fn try_lock(&self) -> Option<SleepingGuard<'_, T>> {
         let data = self.mutex.try_lock()?;
-        Some(self.guard(data, false))
+        Some(self.guard(data, 0, false))
     }
 
     /// Take the lock, waiting for its holder no longer than until `deadline`.

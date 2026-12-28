@@ -827,6 +827,7 @@ impl<T: ?Sized> DeviceLock<T> {
 pub struct device_lock::SleepingLock<T: ?Sized>;
 impl<T: ?Sized> SleepingLock<T> {
     pub fn lock(&self) -> SleepingGuard<'_, T>;
+    pub fn lock_chained(&self) -> SleepingGuard<'_, T>;      // child, then parent
     pub fn try_lock(&self) -> Option<SleepingGuard<'_, T>>;
     pub fn lock_until(&self, deadline: Deadline) -> Option<SleepingGuard<'_, T>>;
 }
@@ -838,6 +839,7 @@ pub struct sleep_pumps::NestedBlock;             // from block_nested()
 
 pub mod lock_order {                             // for narf_lib::lockdep
     pub fn before(map: &LockMap, nest: u8);
+    pub fn chained(map: &LockMap) -> u8;
     pub fn taken(map: &LockMap, nest: u8, waited: bool) -> HeldSleeping<'_>;
 }
 ```
@@ -873,6 +875,52 @@ pub mod lock_order {                             // for narf_lib::lockdep
 - `block_on_any` gives way to the CPU's other tasks between polls where the
   caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
   Its future must poll its device or be completed by an interrupt or a timer.
+
+#### 3.1.0.1 Callbacks (`callback_gate`, `notifier`)
+
+```rust
+pub struct callback_gate::CallbackGate;
+impl CallbackGate {
+    pub const fn new() -> Self;
+    pub fn run<R>(&self, callback: impl FnOnce() -> R) -> Option<R>;  // None if closed
+    pub fn close(&self);
+    pub fn close_and_wait(&self) -> bool;            // whether no other run is left
+}
+pub fn callback_gate::may_wait() -> bool;            // whether that waits here
+
+pub struct notifier::NotifierId(u64);
+pub struct notifier::NotifierChain<E: 'static>(…);
+impl<E: 'static> NotifierChain<E> {
+    pub const fn new() -> Self;
+    pub fn register<F>(&self, call: F) -> NotifierId
+        where F: Fn(&E) + Send + Sync + 'static;
+    pub fn unregister(&self, id: NotifierId) -> bool;
+    pub fn call(&self, event: &E);
+    pub fn clear(&self);
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+```
+
+- A `CallbackGate` counts the runs of one callback. Once `close` returns, no run
+  begins. `close_and_wait` also waits for the runs in progress, on whatever stack
+  they are, as `wait_for_holder` does for the holder of a lock.
+- It does not wait for a run on the caller's own stack, so that a callback may
+  take itself off. Runs that wait in it do not wait for each other.
+- It does not wait if the caller may not sleep (interrupts masked or served,
+  preemption off, an RCU read section, a spin lock) or has a `DeviceLock`, a
+  `SleepingLock` or the rtnl lock, which a run may want. The owner of the callback
+  then keeps what it uses alive until the last run is over.
+- The caller must not have an async `Mutex` that a run waits for: nothing notices
+  that. The wait then ends after 30 seconds, with a line on the console.
+- The runs of a stack are listed in its task, or its CPU for the executor's stack.
+  A task that is killed while it sleeps in a callback takes its runs off the count.
+- The callbacks of a `NotifierChain` run in the order they were registered, and
+  **no lock is held around one**: it may sleep if the caller of `call` may, and may
+  use the chain. A callback that is registered during a `call` gets the next event.
+  `unregister` and `clear` close the gate of a callback and wait as above. What its
+  closure owns lives until the last run is over. The list and the closures are in
+  the shared arena, so any domain may register or call.
 
 #### 3.1.1 Pluggable scheduling policy
 

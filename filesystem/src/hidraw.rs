@@ -67,7 +67,7 @@ use narf_lib::sync::{shared_arc, with_shared_alloc, IrqSafeSpinLock, SharedRegis
 
 use crate::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_bin_attr,
-    kobject_add_uevent_attr, kobject_emit_uevent, Kobject,
+    kobject_add_uevent_attr, kobject_emit_uevent, Kobject, SettleRemovals,
 };
 use crate::uevent::{uevent_value, UeventAction};
 use crate::{
@@ -1151,6 +1151,7 @@ fn remove_sysfs(entry: &Published) {
 
 /// `hid_add_device` + `hidraw_connect`, as the publisher sees them.
 fn publish(hid: &Arc<HidDevice>) {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = PUBLICATION.lock();
     // A device the registry dropped without a `Removed` (its test-only
     // reset) would otherwise hold its minor forever.
@@ -1191,6 +1192,7 @@ fn publish(hid: &Arc<HidDevice>) {
 
 /// `hidraw_disconnect` + `hid_destroy_device`.
 fn unpublish(hid: &Arc<HidDevice>) {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = PUBLICATION.lock();
     let entry = {
         let mut published = PUBLISHED.lock();
@@ -1235,6 +1237,7 @@ pub fn populate_hidraw_class() {
 /// fixtures that rebuild sysfs or the HID registry start clean.
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = PUBLICATION.lock();
     let entries = core::mem::take(&mut *PUBLISHED.lock());
     for entry in &entries {

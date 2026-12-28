@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler;
-use narf_lib::notifier::NotifierChain;
+use narf_scheduler::notifier::NotifierChain;
 
 use crate::ec::{subscribe_platform_event, PlatformEvent};
 

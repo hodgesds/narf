@@ -135,15 +135,14 @@ pub fn add_attr(
         Some(show) => published::show(move || show()),
         None => published::show(|| Err(eio())),
     };
-    kobj.attrs.lock().insert(name, show);
-    match store {
+    // The callbacks before are dropped at the end, with no lock held.
+    let _show = kobj.attrs.lock().insert(name, show);
+    let _store = match store {
         Some(store) => {
             let store = published::store(move |data: &[u8]| store(data));
-            kobj.store_attrs.lock().insert(name, store);
+            kobj.store_attrs.lock().insert(name, store)
         }
-        None => {
-            kobj.store_attrs.lock().remove(name);
-        }
-    }
+        None => kobj.store_attrs.lock().remove(name),
+    };
     kobj.modes.lock().insert(name, mode);
 }

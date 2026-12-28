@@ -193,6 +193,18 @@ impl<'a> View<'a> {
         (0..self.len()).rev().find(|&at| self.get(at).lock == lock)
     }
 
+    /// How many of them were made at the same place as `map`.
+    fn made_with(self, map: &LockMap) -> u8 {
+        let same = |held: &Held| {
+            // SAFETY: the address of the `LockMap` of a lock that is held, and
+            // whose guard borrows it.
+            let other = unsafe { &*(held.lock as *const LockMap) };
+            other.site == map.site
+        };
+        let count = self.newest_first().filter(same).count();
+        count.min(usize::from(u8::MAX)) as u8
+    }
+
     /// False if there is no room.
     fn push(self, held: Held) -> bool {
         let depth = self.len();
@@ -665,16 +677,13 @@ pub fn holds(map: &LockMap) -> bool {
 /// How many locks made where this one is the CPU holds: the nesting level for the
 /// next of a chain of locks, however long, that has no circles.
 pub fn chained(map: &LockMap) -> u8 {
-    let held = on_cpu(|cpu, _, _| {
-        let same = |held: &Held| {
-            // SAFETY: the address of the `LockMap` of a lock that this CPU holds,
-            // and whose guard borrows it.
-            let other = unsafe { &*(held.lock as *const LockMap) };
-            other.site == map.site
-        };
-        cpu.held.view().newest_first().filter(same).count()
-    });
-    held.min(usize::from(u8::MAX)) as u8
+    on_cpu(|cpu, _, _| cpu.held.view().made_with(map))
+}
+
+/// [`chained`] for a lock whose holder may sleep, and a caller whose stack holds
+/// the sleeping locks `stack`.
+pub fn chained_sleeping(stack: &SleepingStack, map: &LockMap) -> u8 {
+    on_cpu(|_, _, _| stack.view().made_with(map))
 }
 
 /// The caller, whose stack holds the sleeping locks `stack`, is about to wait for

@@ -757,6 +757,12 @@ pub(crate) fn current_callback_state(
     current_part(|task| &task.callback)
 }
 
+/// [`current_part`]: the callbacks that run on it.
+pub(crate) fn current_callback_runs() -> Option<core::ptr::NonNull<crate::callback_gate::StackRuns>>
+{
+    current_part(|task| &task.callback_runs)
+}
+
 /// Whether the task of `cell` has a stack of its own, is not running, and has a
 /// lock there that others may wait for: one that it took with a
 /// [`NestedBlock`](crate::sleep_pumps::NestedBlock) or a
@@ -3401,6 +3407,8 @@ pub struct KernelTask {
     lock_holds: AtomicU32,
     /// The sleeping locks held on this stack, in a kernel that checks their order.
     sleeping_locks: narf_lib::lockdep::SleepingStack,
+    /// The callbacks that run on this stack, for who waits until they are over.
+    callback_runs: crate::callback_gate::StackRuns,
     /// What is kept for a module's callback that runs on this stack.
     callback: crate::callback_state::CallbackState,
     /// The future being driven. Pinned in a Box so its address is
@@ -3756,6 +3764,7 @@ impl KernelTask {
             nested_blocks: AtomicU32::new(0),
             lock_holds: AtomicU32::new(0),
             sleeping_locks: narf_lib::lockdep::SleepingStack::new(),
+            callback_runs: crate::callback_gate::StackRuns::new(),
             callback: crate::callback_state::CallbackState::new(),
             future: crate::tcb::ArenaFuture::new(future),
             stack,
@@ -4760,9 +4769,11 @@ pub fn record_stack_wait(_wait: Pin<&StackWait>) -> Option<StackWaitRecord<'_>> 
 }
 
 impl KernelTask {
-    /// Unlink a wait entry still linked from this task's stack. Runs only
-    /// once the task has stopped running for good, before the stack goes.
-    fn detach_stack_wait(&self) {
+    /// Unlink what is still linked from this task's stack: a wait entry, and
+    /// the callbacks it was in. Runs only once the task has stopped running
+    /// for good, before the stack goes.
+    fn detach_from_stack(&self) {
+        self.callback_runs.abandon();
         let wait = self
             .stack_wait
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
@@ -4781,7 +4792,7 @@ impl Drop for KernelTask {
     /// RCU, so by the time this runs the slots are already clear; re-clear
     /// here in case a `KernelTask` is ever freed by some other path.
     fn drop(&mut self) {
-        self.detach_stack_wait();
+        self.detach_from_stack();
         self.unbind_wake_cell();
         self.drop_active_poll_waker();
         self.clear_current_slots();
@@ -6765,8 +6776,8 @@ impl Drop for StackfulAdapter {
         // (the field's own drop glue is a no-op under `ManuallyDrop`).
         let task = unsafe { core::mem::ManuallyDrop::take(&mut self.inner) };
         // A task dropped mid-park (budget kill, revoked cap) never unwinds:
-        // unlink its on-stack wait entry while the stack is still mapped.
-        task.detach_stack_wait();
+        // unlink what is on its stack while that is still mapped.
+        task.detach_from_stack();
         task.unbind_wake_cell();
         task.clear_current_slots();
         // This is the RCU-deferred reclaim: after the grace period below the

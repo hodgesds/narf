@@ -457,7 +457,8 @@ struct SemWaitShard(IrqSafeSpinLock<Option<SemWaitState>>);
 static SEM_WAIT_SHARDS: [SemWaitShard; SEM_WAIT_SHARD_COUNT] =
     [const { SemWaitShard(IrqSafeSpinLock::new(None)) }; SEM_WAIT_SHARD_COUNT];
 
-const _: () = assert!(core::mem::size_of::<SemWaitShard>() == 64);
+// A kernel that checks lock orders has larger locks.
+const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<SemWaitShard>() == 64);
 
 struct SemLookupCacheEntry {
     object: IpcObjectKey,

@@ -8,6 +8,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_module_rt::sync::SleepingLock;
+
 use crate::dt::{clk, ffi, register_dt, DtDevice, Lock};
 use crate::{enable_bit, REG_ENABLES, REG_WINDOW};
 
@@ -15,8 +17,9 @@ struct AuxClk {
     dev: DtDevice,
     parent: Option<(u32, Vec<u32>)>,
     /// Gates whose parent reference this provider holds (bit per
-    /// clock id), so the combined consumer KABI stays balanced.
-    parent_held: Lock<u32>,
+    /// clock id), so the combined consumer KABI stays balanced. Held
+    /// while the parent is prepared, which may sleep.
+    parent_held: SleepingLock<u32>,
     /// Serialises the `AUX_ENABLES` read-modify-write.
     gate_lock: Lock<()>,
 }
@@ -90,14 +93,11 @@ impl AuxClk {
                 self.parent_release(id);
                 0
             }
-            // enable: parent first, then the gate bit.
-            5 => match self.parent_acquire(id) {
-                Ok(()) => {
-                    self.set_gate(bit, true);
-                    0
-                }
-                Err(e) => e,
-            },
+            // enable: the parent is held since prepare.
+            5 => {
+                self.set_gate(bit, true);
+                0
+            }
             // disable: gate bit off; parent drops at unprepare.
             6 => {
                 self.set_gate(bit, false);
@@ -149,7 +149,7 @@ extern "C" fn probe(token: u64, _reserved: u64) -> i32 {
     let aux = Arc::new(AuxClk {
         dev,
         parent,
-        parent_held: Lock::new(0),
+        parent_held: SleepingLock::new(0),
         gate_lock: Lock::new(()),
     });
     DEVICES.lock().push(aux.clone());
