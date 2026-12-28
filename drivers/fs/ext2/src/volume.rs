@@ -34,7 +34,7 @@ use narf_filesystem::{
 use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use narf_time::now_wall;
 
 use super::group_desc::GroupDesc;
@@ -100,6 +100,14 @@ struct VolumeIo {
     /// Byte size of each pooled scratch buffer (a multiple of `lbs`, >= `lbs`).
     /// Bounds how many blocks one multi-block `BlockRequest` can read at once.
     scratch_bytes: usize,
+}
+
+impl VolumeIo {
+    /// Have `waker` woken when a buffer is back. Whoever returns one may run in
+    /// another protection domain than the task that waits.
+    fn wait_for_scratch(&mut self, id: u64, waker: &Waker) {
+        with_shared_alloc(|| self.scratch_waiters.insert(id, waker.clone()));
+    }
 }
 
 impl Drop for VolumeIo {
@@ -192,7 +200,7 @@ impl<'a> core::future::Future for AcquireScratch<'a> {
                     *waker = cx.waker().clone();
                 }
             } else {
-                io.scratch_waiters.insert(id, cx.waker().clone());
+                io.wait_for_scratch(id, cx.waker());
             }
         } else {
             let id = loop {
@@ -202,7 +210,7 @@ impl<'a> core::future::Future for AcquireScratch<'a> {
                     break candidate;
                 }
             };
-            io.scratch_waiters.insert(id, cx.waker().clone());
+            io.wait_for_scratch(id, cx.waker());
             self.waiter_id = Some(id);
         }
         Poll::Pending

@@ -110,7 +110,7 @@ use narf_io::sg::PageList;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, OnceLock};
 use narf_memory::PhysAddr;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, WorkStruct, Workqueue};
 
@@ -293,12 +293,18 @@ struct Req {
     ioprio: u16,
     user_tag: u64,
     /// The payload in LBA order (one piece unless merged).
+    /// Shared memory, like the whole [`Entry`]: see [`Req::one_piece`].
     pieces: Vec<Piece>,
     /// Never merged with (`REQ_NOMERGE`: a split child, a FUA write).
     nomerge: bool,
 }
 
 impl Req {
+    /// [`Self::pieces`] of a request that is not merged.
+    fn one_piece(piece: Piece) -> Vec<Piece> {
+        with_shared_alloc(|| alloc::vec![piece])
+    }
+
     fn bytes(&self) -> usize {
         self.pieces.iter().map(|p| p.bytes).sum()
     }
@@ -372,7 +378,8 @@ fn issue(inner: &Arc<dyn BlockQueue>, req: Req) -> (BoxedCompletion, Option<Cap<
     // Re-describe the pieces as one page list.
     let head = req.pieces.first().map_or(0, Piece::head);
     let mut frames = Vec::new();
-    let mut keep = Vec::new();
+    // Dropped by whoever lets go of the list last.
+    let mut keep = with_shared_alloc(|| Vec::with_capacity(req.pieces.len()));
     let mut domain = None;
     for piece in &req.pieces {
         let Some(f) = piece.frames() else {
@@ -387,7 +394,7 @@ fn issue(inner: &Arc<dyn BlockQueue>, req: Req) -> (BoxedCompletion, Option<Cap<
     }
     let total = req.bytes();
     let list = match PageList::new(frames, head + total, domain.unwrap_or(DomainId::FRAME)) {
-        Ok(list) => list.with_owner(Box::new(keep)),
+        Ok(list) => list.with_owner(with_shared_alloc(|| Box::new(keep))),
         Err(_) => {
             return (
                 ready_completion(user_tag, Err(BlockError::InvalidRange)),
@@ -590,7 +597,8 @@ impl WakeList {
                     w.resize(idx + 1, None);
                 }
             } else {
-                let mut grown: Vec<Option<Waker>> = Vec::with_capacity(idx + 1);
+                let mut grown: Vec<Option<Waker>> =
+                    with_shared_alloc(|| Vec::with_capacity(idx + 1));
                 let mut w = self.wakers.lock();
                 if w.len() <= idx {
                     if w.capacity() > idx {
@@ -747,33 +755,37 @@ struct Entry {
 impl Entry {
     fn new(path: &Path<'_>, hctx: usize, req: Req) -> Arc<Self> {
         let user_tag = req.user_tag;
-        Arc::new(Self {
-            hctx,
-            key: path.key,
-            inner: path.inner.clone(),
-            accounting: path.accounting.clone(),
-            knobs: path.knobs.clone(),
-            lbs: path.lbs(),
-            start_sector: path.start_sector,
-            writes: req.dir() == Dir::Write,
-            urgent: AtomicBool::new(false),
-            st: IrqSafeSpinLock::new(EntryState {
-                phase: Phase::Queued(req),
-                parts: alloc::vec![Part {
-                    user_tag,
-                    alive: true,
-                    done: false,
-                }],
-            }),
-            wake: Arc::new(WakeList {
-                wakers: IrqSafeSpinLock::new(Vec::new()),
-                woken: AtomicBool::new(false),
-                restless: AtomicBool::new(false),
-                driven: AtomicBool::new(false),
-                slot: AtomicU64::new(0),
-                cpu: narf_lib::percpu::current_cpu() as u32,
+        // Shared: a task of any protection domain submits it, and the block
+        // workers and the device's completion go through it.
+        with_shared_alloc(|| {
+            Arc::new(Self {
+                hctx,
+                key: path.key,
+                inner: path.inner.clone(),
+                accounting: path.accounting.clone(),
                 knobs: path.knobs.clone(),
-            }),
+                lbs: path.lbs(),
+                start_sector: path.start_sector,
+                writes: req.dir() == Dir::Write,
+                urgent: AtomicBool::new(false),
+                st: IrqSafeSpinLock::new(EntryState {
+                    phase: Phase::Queued(req),
+                    parts: alloc::vec![Part {
+                        user_tag,
+                        alive: true,
+                        done: false,
+                    }],
+                }),
+                wake: Arc::new(WakeList {
+                    wakers: IrqSafeSpinLock::new(Vec::new()),
+                    woken: AtomicBool::new(false),
+                    restless: AtomicBool::new(false),
+                    driven: AtomicBool::new(false),
+                    slot: AtomicU64::new(0),
+                    cpu: narf_lib::percpu::current_cpu() as u32,
+                    knobs: path.knobs.clone(),
+                }),
+            })
         })
     }
 
@@ -849,21 +861,28 @@ impl Entry {
         {
             return None;
         }
-        if back {
-            req.pieces.extend(new.pieces.iter().cloned());
-        } else {
-            let mut pieces = new.pieces.clone();
-            pieces.append(&mut req.pieces);
-            req.pieces = pieces;
+        // Shared, as in `Self::new`.
+        with_shared_alloc(|| {
+            if back {
+                req.pieces.extend(new.pieces.iter().cloned());
+            } else {
+                let mut pieces = new.pieces.clone();
+                pieces.append(&mut req.pieces);
+                req.pieces = pieces;
+            }
+        });
+        if !back {
             req.lba = new.lba;
         }
         req.blocks = blocks;
         let idx = st.parts.len();
-        st.parts.push(Part {
+        let part = Part {
             user_tag: new.user_tag,
             alive: true,
             done: false,
-        });
+        };
+        // Shared, as in `Self::new`.
+        with_shared_alloc(|| st.parts.push(part));
         Some((idx, !back))
     }
 
@@ -2028,7 +2047,7 @@ impl Path<'_> {
             ioprio: current_ioprio(),
             user_tag,
             nomerge: matches!(req.op, BlockOp::Write { fua: true }),
-            pieces: alloc::vec![Piece { payload, bytes }],
+            pieces: Req::one_piece(Piece { payload, bytes }),
         })
     }
 
@@ -2052,14 +2071,14 @@ impl Path<'_> {
             ioprio: current_ioprio(),
             user_tag,
             nomerge: matches!(req.op, BlockOp::Write { fua: true }),
-            pieces: alloc::vec![Piece {
+            pieces: Req::one_piece(Piece {
                 payload: Payload::Pages {
                     cap: req.pages,
                     list,
                     offset: req.offset,
                 },
                 bytes,
-            }],
+            }),
         })
     }
 
@@ -2108,7 +2127,7 @@ impl Path<'_> {
                 ioprio: req.ioprio,
                 user_tag: req.user_tag,
                 nomerge: true,
-                pieces: alloc::vec![piece.slice(at, bytes)],
+                pieces: Req::one_piece(piece.slice(at, bytes)),
             }));
             lba += u64::from(blocks);
             at += bytes;

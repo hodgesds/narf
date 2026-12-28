@@ -6,42 +6,14 @@
 
 //! Waiting for a condition that another task brings about.
 
-use alloc::vec::Vec;
 use core::future::{poll_fn, Future};
 use core::pin::{pin, Pin};
-use core::task::{Poll, Waker};
+use core::task::Poll;
 
-use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::Deadline;
 
 /// `wait_queue_head_t`: the tasks to wake when something changes.
-#[derive(Debug)]
-pub struct Wakers(IrqSafeSpinLock<Vec<Waker>>);
-
-impl Default for Wakers {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Wakers {
-    pub const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Vec::new()))
-    }
-
-    pub fn add(&self, waker: &Waker) {
-        let mut all = self.0.lock();
-        if !all.iter().any(|w| w.will_wake(waker)) {
-            all.push(waker.clone());
-        }
-    }
-
-    /// Wake them all. Call after the change is there to be seen.
-    pub fn wake(&self) {
-        let all = core::mem::take(&mut *self.0.lock());
-        all.into_iter().for_each(Waker::wake);
-    }
-}
+pub use narf_lib::waker_list::WakerList as Wakers;
 
 /// `wait_event`: wait until `ready` has something.
 pub async fn until<T>(on: &Wakers, ready: impl FnMut() -> Option<T>) -> T {

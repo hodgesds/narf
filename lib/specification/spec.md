@@ -439,6 +439,24 @@ then calls `wake`, which wakes every waiter whose interest intersects `bits`
 by reference under the queue lock (IRQ-safe, allocation-free). Either the
 waiter's computation sees the change or the wake finds the waiter queued.
 
+```rust
+pub struct WakerList;
+impl WakerList {
+    pub const fn new() -> Self;
+    pub fn add(&self, waker: &Waker);
+    pub fn wake_all(&self);
+    pub fn take(&self) -> TcbVec<Waker>;
+}
+```
+
+`WakerList` (`waker_list`) is for waiters that look at a condition themselves:
+add the waker, look, sleep. `wake_all` wakes and forgets everyone. Under its
+lock the list only compares, moves in and moves out wakers; cloning, growing,
+waking and dropping happen outside, so a wake or a drop may use the list again
+and the lock orders with no other. The entries of `WakerList`, `Readiness`,
+`WaitQueue` and `mutex::Mutex` are never allocated from the heap of the
+waiter's protection domain, because whoever wakes them may run in another.
+
 ### 3.8 Deferred IRQ wakes
 
 `deferred_wake::{push_pending_iter, try_push_one}` publish wakers to a bounded
