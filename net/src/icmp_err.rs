@@ -130,6 +130,36 @@ impl<'a, A> Quoted<'a, A> {
 /// Tells the raw and ping sockets of the userspace layer.
 pub type Hook<A> = fn(&Quoted<'_, A>);
 
+/// Tells the TCP socket of the connection with a number that the error ends its
+/// handshake.
+pub type OpeningHook<A> = fn(u32, &Quoted<'_, A>);
+
+static OPENING4: IrqSafeSpinLock<Option<OpeningHook<[u8; 4]>>> = IrqSafeSpinLock::new(None);
+static OPENING6: IrqSafeSpinLock<Option<OpeningHook<[u8; 16]>>> = IrqSafeSpinLock::new(None);
+
+/// Install the hooks for TCP.
+pub fn install_opening(ipv4: OpeningHook<[u8; 4]>, ipv6: OpeningHook<[u8; 16]>) {
+    *OPENING4.lock() = Some(ipv4);
+    *OPENING6.lock() = Some(ipv6);
+}
+
+/// `ip_icmp_error` in `tcp_v4_err`: an error about the connection `id`, which is being
+/// opened, goes to the error queue of its socket before the connection ends.
+pub(crate) fn tell_opening4(id: u32, error: &Quoted<'_, [u8; 4]>) {
+    let hook = *OPENING4.lock();
+    if let Some(hook) = hook {
+        hook(id, error);
+    }
+}
+
+/// `ipv6_icmp_error` in `tcp_v6_err`.
+pub(crate) fn tell_opening6(id: u32, error: &Quoted<'_, [u8; 16]>) {
+    let hook = *OPENING6.lock();
+    if let Some(hook) = hook {
+        hook(id, error);
+    }
+}
+
 static HOOK4: IrqSafeSpinLock<Option<Hook<[u8; 4]>>> = IrqSafeSpinLock::new(None);
 static HOOK6: IrqSafeSpinLock<Option<Hook<[u8; 16]>>> = IrqSafeSpinLock::new(None);
 

@@ -5192,6 +5192,10 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   `IP_HDRINCL` the whole packet; a ping socket is told of a source quench and a redirect
   as `EREMOTEIO`. A pending error is reported by the next send or receive and by
   `POLLERR`.
+- An ICMP error that ends the handshake of a TCP socket is in its error queue too,
+  whatever `IP_RECVERR` says, with the segment from its TCP header on (`opening4`,
+  `opening6`; `tcp_v4_err`, `tcp_v6_err`), and so is that nobody answers for the next
+  hop. To read it there takes it out of `SO_ERROR`.
 - `shutdown` with an invalid `how` is `EINVAL`, and on an unconnected socket
   sets the bits but returns `ENOTCONN`. `listen`/`accept` are `EOPNOTSUPP`.
   `getsockname` on an unbound socket is `0.0.0.0:0`. Addresses are returned

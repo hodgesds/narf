@@ -3647,6 +3647,12 @@ header has left, over IPv6 by the hop limit of the error. A request and TIME-WAI
 for nothing. A connection within the host has no segments: there the TTL counts at
 the connect, which ends with `ETIMEDOUT`.
 
+An ICMP error about a segment that is on its way (`tcp::icmp_error::worth`) ends a
+handshake; that of a connection that a listener has not opened yet only if it is a hard
+one (`tcp_req_err`). An open connection goes on: with `IP_RECVERR`, over IPv6
+`IPV6_RECVERR`, its socket has the error as `sk_err` at once, else `SO_ERROR` and a
+timeout say it. TIME-WAIT hears of none.
+
 Where no socket says a TTL it is `net.ipv4.ip_default_ttl` (1 to 255), for every packet
 over IPv4 that a namespace sends: each has its own, a new one 64
 (`ip_sysctl::default_ttl`). `/proc/net/snmp` shows it as `DefaultTTL`.

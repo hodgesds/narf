@@ -50,6 +50,9 @@ pub struct IpFields {
     /// `np->flow_label`: that of the address which the socket was connected to
     /// (`IPV6_FLOWINFO_SEND`).
     pub flow_label: u32,
+    /// `IP_RECVERR` and `IPV6_RECVERR`: the socket hears of ICMP errors at once.
+    pub recverr: bool,
+    pub recverr6: bool,
 }
 
 impl Default for IpFields {
@@ -63,6 +66,8 @@ impl Default for IpFields {
             tclass: 0,
             min_hop_limit: 0,
             flow_label: 0,
+            recverr: false,
+            recverr6: false,
         }
     }
 }
@@ -201,7 +206,7 @@ pub(crate) fn refuses_error6(
 }
 
 /// Whether Linux has a request sock for `t` (TCP_NEW_SYN_RECV), not a full one.
-fn is_request(t: &Tcb) -> bool {
+pub(super) fn is_request(t: &Tcb) -> bool {
     t.state == TcpState::SynReceived && t.in_syn_queue
 }
 

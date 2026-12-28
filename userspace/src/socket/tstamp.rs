@@ -256,7 +256,13 @@ impl SocketFile {
         // `sk_err` is the error at the head of the queue, and is over with the
         // last one that is read.
         if next.is_some() || entry.icmp_errno().is_some() {
-            *self.pending_error.lock() = next;
+            match self.kernel_tcb_id() {
+                // The connection has the error of its socket.
+                Some(id) => {
+                    narf_net::tcp::core::set_sk_err(id, next.map_or(0, SockError::errno));
+                }
+                None => *self.pending_error.lock() = next,
+            }
         }
         let charge = entry.charge();
         self.err_rmem.fetch_sub(

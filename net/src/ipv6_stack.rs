@@ -3141,50 +3141,26 @@ fn handle_icmp6(
     };
     match hdr.typ {
         ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_TIME_EXCEEDED | ICMPV6_PARAMETER_PROBLEM => {
-            if let Some(invoking_bytes) = body.get(8..) {
-                if let Ok(invoking) = Ipv6Header::decode(invoking_bytes) {
-                    let payload = &invoking_bytes[IPV6_HDR_LEN..];
-                    if let Some(l4) = skip_extension_headers(invoking.next_header, payload) {
-                        if l4.proto == NEXT_HEADER_TCP {
-                            if let Some(tcp) = payload.get(l4.offset..l4.offset + 8) {
-                                let orig_src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
-                                let orig_dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-                                let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
-                                if crate::tcp::ip_fields::refuses_error6(
-                                    net_ns_id,
-                                    ifindex,
-                                    (invoking.src_ip, orig_src_port),
-                                    (invoking.dst_ip, orig_dst_port),
-                                    hop_limit,
-                                ) {
-                                    deliver_raw();
-                                    return true;
-                                }
-                                crate::tcp::core::signal_icmp6_error_in(
-                                    net_ns_id,
-                                    ifindex,
-                                    invoking.dst_ip,
-                                    orig_dst_port,
-                                    invoking.src_ip,
-                                    orig_src_port,
-                                    hdr.typ,
-                                    hdr.code,
-                                    seq,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            let segment = quoted_segment6(body).filter(|(local, peer, _)| {
+                !crate::tcp::ip_fields::refuses_error6(net_ns_id, ifindex, *local, *peer, hop_limit)
+            });
+            let opening = segment.and_then(|(local, peer, seq)| {
+                crate::tcp::icmp_error::opening6(net_ns_id, ifindex, local, peer, seq)
+            });
             let rx = ErrorRx::now(dst_ip, ifindex, hop_limit, class_of(ctx.invoking));
-            notify_quoted6(net_ns_id, src_ip, body, rx);
+            notify_quoted6(net_ns_id, src_ip, body, rx, opening);
+            if let Some((local, peer, seq)) = segment {
+                crate::tcp::core::signal_icmp6_error_in(
+                    net_ns_id, ifindex, peer.0, peer.1, local.0, local.1, hdr.typ, hdr.code, seq,
+                );
+            }
             deliver_raw();
             true
         }
         ICMPV6_PACKET_TOO_BIG => {
             update_path_mtu(net_ns_id, iface, ifindex, hop_limit, body);
             let rx = ErrorRx::now(dst_ip, ifindex, hop_limit, class_of(ctx.invoking));
-            notify_quoted6(net_ns_id, src_ip, body, rx);
+            notify_quoted6(net_ns_id, src_ip, body, rx, None);
             deliver_raw();
             true
         }
@@ -3474,10 +3450,38 @@ fn flowinfo_of(packet: &[u8]) -> u32 {
     word.map_or(0, |word| u32::from_be_bytes(*word) & 0x0fff_ffff)
 }
 
+/// The address and the port of who sent a segment, those of whom it is for, and its
+/// sequence number.
+type Segment6 = (([u8; 16], u16), ([u8; 16], u16), u32);
+
+/// Those of the segment that the ICMPv6 error `body` quotes, if it quotes one.
+fn quoted_segment6(body: &[u8]) -> Option<Segment6> {
+    let quoted = body.get(8..)?;
+    let sent = Ipv6Header::decode(quoted).ok()?;
+    let payload = &quoted[IPV6_HDR_LEN..];
+    let l4 = skip_extension_headers(sent.next_header, payload)?;
+    if l4.proto != NEXT_HEADER_TCP {
+        return None;
+    }
+    let tcp = payload.get(l4.offset..l4.offset + 8)?;
+    Some((
+        (sent.src_ip, u16::from_be_bytes([tcp[0], tcp[1]])),
+        (sent.dst_ip, u16::from_be_bytes([tcp[2], tcp[3]])),
+        u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+    ))
+}
+
 /// `icmpv6_notify`: tell the socket that sent the packet which the ICMPv6 error `body`
-/// from `offender_ip` quotes, if that is a UDP datagram, and the raw and ping sockets.
+/// from `offender_ip` quotes, if that is a UDP datagram or a segment of the connection
+/// `opening`, which is being opened, and the raw and ping sockets.
 #[inline(never)]
-fn notify_quoted6(net_ns_id: u64, offender_ip: [u8; 16], body: &[u8], mut rx: ErrorRx<[u8; 16]>) {
+fn notify_quoted6(
+    net_ns_id: u64,
+    offender_ip: [u8; 16],
+    body: &[u8],
+    mut rx: ErrorRx<[u8; 16]>,
+    opening: Option<u32>,
+) {
     let Some(quoted) = body.get(8..) else {
         return;
     };
@@ -3520,7 +3524,7 @@ fn notify_quoted6(net_ns_id: u64, offender_ip: [u8; 16], body: &[u8], mut rx: Er
     }
     // "Checkin header including 8 bytes of inner protocol header."
     if data.len() >= 8 {
-        crate::icmp_err::tell6(&crate::icmp_err::Quoted {
+        let quoted = crate::icmp_err::Quoted {
             net_ns_id,
             offender: offender_ip,
             icmp_type: body[0],
@@ -3532,7 +3536,11 @@ fn notify_quoted6(net_ns_id: u64, offender_ip: [u8; 16], body: &[u8], mut rx: Er
             local: sent.src_ip,
             peer: sent.dst_ip,
             rx,
-        });
+        };
+        if let Some(id) = opening {
+            crate::icmp_err::tell_opening6(id, &quoted);
+        }
+        crate::icmp_err::tell6(&quoted);
     }
 }
 

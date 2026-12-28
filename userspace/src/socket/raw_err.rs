@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/raw.c (raw_icmp_error, raw_err), net/ipv4/ping.c
-// (ping_err), net/ipv6/raw.c (raw6_icmp_error, rawv6_err).
+// (ping_err), net/ipv6/raw.c (raw6_icmp_error, rawv6_err), net/ipv4/tcp_ipv4.c
+// (tcp_v4_err), net/ipv6/tcp_ipv6.c (tcp_v6_err).
 // Linux kernel credits: see LICENSES.md.
 
-//! What raw and ping sockets hear of ICMP errors about their packets.
+//! What raw and ping sockets hear of ICMP errors about their packets, and TCP sockets of
+//! those that end a handshake.
 
 use core::net::IpAddr;
 
@@ -43,8 +45,8 @@ impl SocketFile {
     }
 
     /// `ip_icmp_error`: an entry of the error queue that holds what the error quotes
-    /// behind the first `headers` bytes.
-    fn queue_icmp_error(&self, error: &Quoted<'_, [u8; 4]>, errno: i32, headers: usize) {
+    /// behind the first `headers` bytes, of a packet to the port `port`.
+    fn queue_icmp_error(&self, error: &Quoted<'_, [u8; 4]>, errno: i32, headers: usize, port: u16) {
         let payload = error.packet.get(headers..).unwrap_or_default();
         let rx = ErrorRx {
             headers: headers as u16,
@@ -59,7 +61,7 @@ impl SocketFile {
             info: error.info,
             offender_ip: error.offender,
             name_ip: error.peer,
-            name_port: 0,
+            name_port: port,
             payload: payload.to_vec(),
             data: if extensions {
                 rx.rfc4884(payload)
@@ -71,7 +73,13 @@ impl SocketFile {
     }
 
     /// `ipv6_icmp_error`.
-    fn queue_icmp6_error(&self, error: &Quoted<'_, [u8; 16]>, errno: i32, headers: usize) {
+    fn queue_icmp6_error(
+        &self,
+        error: &Quoted<'_, [u8; 16]>,
+        errno: i32,
+        headers: usize,
+        port: u16,
+    ) {
         let payload = error.packet.get(headers..).unwrap_or_default();
         let rx = ErrorRx {
             headers: headers as u16,
@@ -86,7 +94,7 @@ impl SocketFile {
             info: error.info,
             offender_ip: error.offender,
             name_ip: error.peer,
-            name_port: 0,
+            name_port: port,
             payload: payload.to_vec(),
             data: if extensions {
                 rx.rfc4884(payload)
@@ -114,7 +122,7 @@ impl SocketFile {
         if recverr {
             // Who gives the header gets it back.
             let headers = if hdrincl { 0 } else { error.transport };
-            self.queue_icmp_error(error, errno, headers);
+            self.queue_icmp_error(error, errno, headers, 0);
         }
         if recverr || connected && hard {
             self.report_error(errno);
@@ -132,7 +140,7 @@ impl SocketFile {
         }
         let connected = self.ping.lock().peer.is_some();
         if self.options.lock().ext.ip_recverr {
-            self.queue_icmp_error(error, errno, error.transport);
+            self.queue_icmp_error(error, errno, error.transport, 0);
         } else if !hard || !connected {
             return;
         }
@@ -144,7 +152,7 @@ impl SocketFile {
         let (errno, hard) = icmpv6_err_convert(error.icmp_type, error.icmp_code);
         let connected = self.ping.lock().peer.is_some();
         if self.options.lock().ipv6_recverr {
-            self.queue_icmp6_error(error, errno, error.transport);
+            self.queue_icmp6_error(error, errno, error.transport, 0);
         } else if !hard || !connected {
             return;
         }
@@ -164,11 +172,40 @@ impl SocketFile {
             hard = pmtudisc == IPV6_PMTUDISC_DO;
         }
         if recverr {
-            self.queue_icmp6_error(error, errno, error.transport);
+            self.queue_icmp6_error(error, errno, error.transport, 0);
         }
         if recverr || connected && hard {
             self.report_error(errno);
         }
+    }
+}
+
+/// The socket of the TCP connection `id` of a namespace, and the port that a segment
+/// `quoted` is for.
+fn opening(id: u32, namespace: u64, quoted: &[u8]) -> Option<(Arc<SocketFile>, u16)> {
+    let (_, inode) = crate::handlers::tcb_socket(id)?;
+    let mut families = [AF_INET, AF_INET6].into_iter();
+    let socket = families.find_map(|family| proc_sockets::tcp_socket(family, inode))?;
+    let port = quoted.get(2..4)?;
+    let port = u16::from_be_bytes([port[0], port[1]]);
+    (socket.net_ns_id() == namespace).then_some((socket, port))
+}
+
+/// `tcp_v4_err`: the error queue of a socket has an error about its handshake, also
+/// without IP_RECVERR.
+pub(super) fn opening4(id: u32, error: &Quoted<'_, [u8; 4]>) {
+    let converted = icmp_err_convert(error.icmp_type, error.icmp_code);
+    let socket = opening(id, error.net_ns_id, error.body());
+    if let (Some((errno, _)), Some((socket, port))) = (converted, socket) {
+        socket.queue_icmp_error(error, errno, error.transport, port);
+    }
+}
+
+/// `tcp_v6_err`.
+pub(super) fn opening6(id: u32, error: &Quoted<'_, [u8; 16]>) {
+    let (errno, _) = icmpv6_err_convert(error.icmp_type, error.icmp_code);
+    if let Some((socket, port)) = opening(id, error.net_ns_id, error.body()) {
+        socket.queue_icmp6_error(error, errno, error.transport, port);
     }
 }
 

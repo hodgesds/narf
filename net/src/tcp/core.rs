@@ -1078,7 +1078,11 @@ fn neigh_failed(arc: &Arc<IrqSafeSpinLock<Tcb>>, frame: &[u8]) {
     let Some((seq, ..)) = segment_span(frame, v6) else {
         return;
     };
-    apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq);
+    if let Some(id) = super::icmp_error::opening(arc, seq) {
+        let net_ns_id = arc.lock().net_ns_id;
+        super::icmp_error::next_hop_failed(net_ns_id, id, &frame[ETH_HDR_LEN..]);
+    }
+    apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq, true);
 }
 
 // ── per-connection timer (timer_list) ─────────────────────────────
@@ -3854,8 +3858,8 @@ pub(crate) fn queued_bytes(id: u32) -> usize {
     }
 }
 
-/// `sk->sk_err = err` for connection `id`, which reports it once.
-pub(crate) fn set_sk_err(id: u32, err: i32) {
+/// `sk->sk_err = err` for connection `id`, which reports it once; 0 takes it back.
+pub fn set_sk_err(id: u32, err: i32) {
     if let Some(t) = lookup_tcb(id) {
         t.lock().sk_err = err;
     } else if let Some(ts) = TOMBSTONES.lock().as_mut().and_then(|m| m.get_mut(&id)) {
@@ -10257,7 +10261,8 @@ pub const ICMP_UNREACH_FATAL: [bool; 16] = [
 ///   errno (`tcp_done_with_error`), which is what `connect` reports;
 /// - otherwise it is only a soft error (`sk_err_soft`, RFC 1122 §4.2.3.9):
 ///   the connection keeps retrying, and the error surfaces via SO_ERROR or
-///   as the errno if it later times out. (NARF has no IP_RECVERR.)
+///   as the errno if it later times out. A socket with IP_RECVERR has it as
+///   `sk_err` at once ([`super::icmp_error`]).
 pub fn signal_icmp_error(
     remote_ip: [u8; 4],
     remote_port: u16,
@@ -10310,7 +10315,9 @@ pub fn signal_icmp_error_in(
         ICMP_TIME_EXCEEDED => errno::EHOSTUNREACH,
         _ => return,
     } as i32;
-    apply_icmp_error(&arc, err, seq);
+    // `ICMP_NET_UNREACH`, `ICMP_HOST_UNREACH`.
+    let hard = icmp_type != ICMP_DEST_UNREACH || icmp_code <= 1;
+    apply_icmp_error(&arc, err, seq, hard);
 }
 
 /// Apply an ICMPv6 error about one of our IPv6 TCP segments to its
@@ -10351,7 +10358,8 @@ pub(crate) fn signal_icmp6_error_in(
         crate::pkt_ipv6::ICMPV6_PARAMETER_PROBLEM => errno::EPROTO,
         _ => return,
     } as i32;
-    apply_icmp_error(&arc, err, seq);
+    let (_, hard) = crate::ipv6_stack::icmpv6_err_convert(icmp_type, icmp_code);
+    apply_icmp_error(&arc, err, seq, hard);
 }
 
 /// `IPV6_MTU_DISCOVER` on a connection (`ip6_sk_accept_pmtu`).
@@ -10418,26 +10426,22 @@ pub(crate) fn packet_too_big6(
     true
 }
 
-fn apply_icmp_error(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, seq: u32) {
-    let fatal = {
-        let mut t = arc.lock();
-        if t.state == TcpState::Closed {
-            return;
+fn apply_icmp_error(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, seq: u32, hard: bool) {
+    use super::icmp_error::{worth, Worth};
+    let mut t = arc.lock();
+    match worth(&t, seq, hard) {
+        Worth::Nothing => {}
+        Worth::End => {
+            drop(t);
+            abort_tcb(arc, err, DropCause::IcmpError);
         }
-        // `between(seq, snd_una, snd_nxt)`, inclusive at both ends.
-        if !(seq_geq(seq, t.snd_una) && seq_leq(seq, t.snd_nxt)) {
-            return;
+        Worth::Told { at_once: false } => t.sk_err_soft = err,
+        Worth::Told { at_once: true } => {
+            t.sk_err = err;
+            let id = t.id;
+            drop(t);
+            crate::readiness::notify(id as u64);
         }
-        match t.state {
-            TcpState::SynSent | TcpState::SynReceived => true,
-            _ => {
-                t.sk_err_soft = err;
-                false
-            }
-        }
-    };
-    if fatal {
-        abort_tcb(arc, err, DropCause::IcmpError);
     }
 }
 

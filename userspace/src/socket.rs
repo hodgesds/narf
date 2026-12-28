@@ -1861,6 +1861,8 @@ impl SockOptions {
             tclass: self.ext.ipv6_tclass as u8,
             min_hop_limit: self.ext.ipv6_minhopcount as u8,
             flow_label: self.ext.ipv6_flow_label,
+            recverr: self.ext.ip_recverr,
+            recverr6: self.ipv6_recverr,
         }
     }
 
@@ -3226,6 +3228,7 @@ impl SocketFile {
             // `install_udp_icmp_hook` just replaces the single sink slot.
             narf_net::udp_sock::install_udp_icmp_hook(Self::deliver_udp_icmp_error);
             narf_net::icmp_err::install(raw_err::raw_or_ping4, raw_err::raw_or_ping6);
+            narf_net::icmp_err::install_opening(raw_err::opening4, raw_err::opening6);
         }
         socket
     }

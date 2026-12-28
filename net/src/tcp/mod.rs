@@ -29,6 +29,7 @@
 pub mod autotune;
 pub mod congestion;
 pub mod core;
+pub(crate) mod icmp_error;
 pub mod ip_fields;
 pub mod mem;
 pub mod mib;

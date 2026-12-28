@@ -1210,7 +1210,7 @@ pub(crate) fn deliver_error_rx(
     ) {
         rx.original_len = u16::from(icmp_body[5]) * 4;
     }
-    crate::icmp_err::tell4(&crate::icmp_err::Quoted {
+    let quoted = crate::icmp_err::Quoted {
         net_ns_id,
         offender: from_ip,
         icmp_type,
@@ -1222,7 +1222,8 @@ pub(crate) fn deliver_error_rx(
         local: orig_src_ip,
         peer: orig_dst_ip,
         rx,
-    });
+    };
+    crate::icmp_err::tell4(&quoted);
     if matches!(icmp_type, ICMP_SOURCE_QUENCH | ICMP_REDIRECT) {
         // No news for UDP and TCP.
         return;
@@ -1281,10 +1282,14 @@ pub(crate) fn deliver_error_rx(
                 return;
             }
             let seq = u32::from_be_bytes([orig_l4[4], orig_l4[5], orig_l4[6], orig_l4[7]]);
+            let (local, peer) = ((orig_src_ip, orig_src_port), (orig_dst_ip, orig_dst_port));
             if too_long {
-                let (local, peer) = ((orig_src_ip, orig_src_port), (orig_dst_ip, orig_dst_port));
                 crate::tcp::pmtu::fragmentation_needed(net_ns_id, dif, (local, peer), seq, info);
                 return;
+            }
+            let opening = crate::tcp::icmp_error::opening4(net_ns_id, dif, local, peer, seq);
+            if let Some(id) = opening {
+                crate::icmp_err::tell_opening4(id, &quoted);
             }
             crate::tcp_stack::signal_icmp_error_in(
                 net_ns_id,
