@@ -740,5 +740,9 @@ pub(super) fn uncharge(uid: u32, bytes: usize) {
 
 /// What each user has, for `/proc/key-users`.
 pub(super) fn usage() -> Vec<(u32, Usage)> {
-    USERS.lock().iter().map(|(&uid, &u)| (uid, u)).collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || USERS.lock(),
+        |users| users.len(),
+        |users, usage| usage.extend(users.iter().map(|(&uid, &u)| (uid, u))),
+    )
 }

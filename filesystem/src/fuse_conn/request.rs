@@ -17,7 +17,7 @@ use core::task::{Context, Poll};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_lib::sync::{lock_with_spare, snapshot_pre_reserved, IrqSafeSpinLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::{
@@ -407,16 +407,17 @@ fn queue_timeout_check() {
 /// `fuse_check_timeout`: a server that holds a request for longer than it said
 /// it would loses its connection.
 fn check_timeouts(_: WorkRef) {
-    let conns: Vec<Arc<FuseConnection>> = {
-        let mut timed = TIMED.lock();
-        let conns: Vec<_> = timed
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|conn| conn.is_connected())
-            .collect();
-        *timed = conns.iter().map(Arc::downgrade).collect();
-        conns
-    };
+    let (conns, gone): (Vec<Arc<FuseConnection>>, Vec<_>) = snapshot_pre_reserved(
+        || TIMED.lock(),
+        |timed| timed.len(),
+        |timed, conns| conns.extend(timed.iter().filter_map(Weak::upgrade)),
+    )
+    .into_iter()
+    .partition(|conn| conn.is_connected());
+    TIMED.lock().retain(|held| {
+        let is_gone = gone.iter().any(|conn| held.as_ptr() == Arc::as_ptr(conn));
+        held.strong_count() != 0 && !is_gone
+    });
     let now = narf_time::monotonic_ns();
     for conn in &conns {
         conn.abort_expired(now);

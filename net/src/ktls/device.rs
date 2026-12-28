@@ -306,11 +306,12 @@ pub fn tls_device_down(dev: DevUid) -> usize {
             e.epoch = next_epoch();
         }
     }
-    let ctxs: Vec<Arc<TlsDevCtx>> = {
-        let mut live = LIVE.lock();
-        live.retain(|w| w.strong_count() > 0);
-        live.iter().filter_map(Weak::upgrade).collect()
-    };
+    LIVE.lock().retain(|w| w.strong_count() > 0);
+    let ctxs: Vec<Arc<TlsDevCtx>> = narf_lib::sync::snapshot_pre_reserved(
+        || LIVE.lock(),
+        |live| live.len(),
+        |live, ctxs| ctxs.extend(live.iter().filter_map(Weak::upgrade)),
+    );
     ctxs.iter().filter(|ctx| ctx.device_down(dev)).count()
 }
 

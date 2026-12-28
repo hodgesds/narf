@@ -40,6 +40,7 @@ use crate::per_net::PerNet;
 use super::route::{self, Route};
 use crate::netlink_route::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE, RTN_UNICAST};
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_lib::tcb_map::TcbChunks;
 
 /// IPv6 address state (RFC 4862 §5.5.4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1118,16 +1119,15 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6IfAddrSnapshot> {
         net_ns_id == 0 || crate::iface::namespace_loopback(net_ns_id).is_none_or(|lo| lo.up);
     // Copy the table out before resolving ifindexes: the interface registry
     // has its own lock, which is never taken under ADDRS.
+    let table = ADDRS.of(net_ns_id);
     let entries: Vec<Ipv6IfAddr> = loopback_up
         .then(loopback_ifaddr)
         .into_iter()
-        .chain(
-            ADDRS
-                .of(net_ns_id)
-                .lock()
-                .iter()
-                .map(|entry| entry.addr.clone()),
-        )
+        .chain(narf_lib::sync::snapshot_pre_reserved(
+            || table.lock(),
+            |addrs| addrs.len(),
+            |addrs, listed| listed.extend(addrs.iter().map(|entry| entry.addr.clone())),
+        ))
         .collect();
     entries
         .into_iter()
@@ -1172,16 +1172,16 @@ pub fn is_local_on_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
 /// The interfaces, in any namespace, that have `addr`, or will have it unless
 /// another node turns out to.
 pub(crate) fn holders(addr: &[u8; 16]) -> Vec<String> {
-    let mut names = Vec::new();
+    let mut names = TcbChunks::new();
     ADDRS.for_each(|table| names.extend(holders_among(table, addr)));
-    names
+    names.into_iter().collect()
 }
 
 /// [`holders`] in namespace `net_ns_id`.
 pub(crate) fn holders_in(net_ns_id: u64, addr: &[u8; 16]) -> Vec<String> {
     let table = ADDRS.of(net_ns_id);
-    let table = table.lock();
-    holders_among(&table, addr).collect()
+    let names: TcbChunks<String> = holders_among(&table.lock(), addr).collect();
+    names.into_iter().collect()
 }
 
 fn holders_among<'a>(
@@ -1197,7 +1197,7 @@ fn holders_among<'a>(
 /// Walk every address and demote/expire per the current time
 /// (`addrconf_verify_rtnl`). Returns when the next lifetime ends.
 pub fn age_tick(now_ns: u64) -> Option<u64> {
-    let mut expired: Vec<(u64, String, [u8; 16])> = Vec::new();
+    let mut expired: TcbChunks<(u64, String, [u8; 16])> = TcbChunks::new();
     let mut next: Option<u64> = None;
     ADDRS.for_each(|g| {
         for e in g.iter_mut() {

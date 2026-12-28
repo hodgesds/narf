@@ -30,6 +30,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::iface::walk::by_ifindex_from;
 use crate::netlink_generic::{
@@ -901,7 +902,7 @@ fn netdevice_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo
         NETDEV_UNREGISTER => {
             notify(info.dev, NETDEV_CMD_DEV_DEL_NTF);
             let name = info.dev.name.clone();
-            let gone: Vec<u32> = NAPIS
+            let gone: TcbChunks<u32> = NAPIS
                 .lock()
                 .iter()
                 .filter(|n| n.ifname == name)

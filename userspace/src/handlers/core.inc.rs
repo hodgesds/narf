@@ -25898,20 +25898,20 @@ type ShmAttachmentRow = (ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>);
 ///
 /// BTreeMap has no stable fallible entry API: inserting a post-mremap
 /// destination could therefore invoke the kernel allocation-error handler
-/// after page tables had already changed. The rows of an address space are a
-/// compact list, which retains O(log n) exact lookup through binary search
+/// after page tables had already changed. The rows of an address space are an
+/// ordered list in short pieces, which retains O(log n) exact lookup through binary search
 /// while allowing callers to reserve both the outer key slot and inner
 /// attachment slot before mutation. Insertion and removal shift O(n) records,
 /// which is acceptable for low-frequency SysV topology changes and does not
 /// affect normal `shmdt` lookup complexity.
 ///
-/// Each address space has a list of its own. One for all of them would be as
-/// long as every process together makes it, and it grows under a spinlock,
-/// where there is no long piece of memory to be had.
+/// Each address space has a list of its own. It grows under a spinlock, where
+/// there is no long piece of memory to be had, and a process may have 65530
+/// attachments.
 #[derive(Default)]
 struct ShmAttachmentRegistry {
     /// None is empty, but for a moment in [`Self::try_reserve_key`].
-    spaces: alloc::collections::BTreeMap<u64, alloc::vec::Vec<ShmAttachmentRow>>,
+    spaces: alloc::collections::BTreeMap<u64, narf_lib::tcb_map::TcbChunks<ShmAttachmentRow>>,
 }
 
 impl ShmAttachmentRegistry {
@@ -25919,18 +25919,26 @@ impl ShmAttachmentRegistry {
         Self::default()
     }
 
-    fn search(rows: &[ShmAttachmentRow], key: ShmAttachmentKey) -> Result<usize, usize> {
-        rows.binary_search_by_key(&key, |(row_key, _)| *row_key)
+    /// The place of the row for `key`, or else where it belongs.
+    fn search(
+        rows: &narf_lib::tcb_map::TcbChunks<ShmAttachmentRow>,
+        key: ShmAttachmentKey,
+    ) -> Result<usize, usize> {
+        let at = rows.partition_point(|(row_key, _)| *row_key < key);
+        match rows.get(at) {
+            Some((row_key, _)) if *row_key == key => Ok(at),
+            _ => Err(at),
+        }
     }
 
     fn get(&self, key: &ShmAttachmentKey) -> Option<&alloc::vec::Vec<ShmAttachment>> {
-        let rows = self.as_slice(key.0);
+        let rows = self.spaces.get(&key.0)?;
         let index = Self::search(rows, *key).ok()?;
         Some(&rows[index].1)
     }
 
     fn get_mut(&mut self, key: &ShmAttachmentKey) -> Option<&mut alloc::vec::Vec<ShmAttachment>> {
-        let rows = self.as_slice_mut(key.0);
+        let rows = self.spaces.get_mut(&key.0)?;
         let index = Self::search(rows, *key).ok()?;
         Some(&mut rows[index].1)
     }
@@ -25939,18 +25947,13 @@ impl ShmAttachmentRegistry {
         self.get(key).is_some()
     }
 
-    fn as_slice(&self, as_key: u64) -> &[ShmAttachmentRow] {
-        match self.spaces.get(&as_key) {
-            Some(rows) => rows,
-            None => &[],
-        }
+    /// The rows of an address space, by the address of the attachment.
+    fn rows(&self, as_key: u64) -> impl Iterator<Item = &ShmAttachmentRow> {
+        self.spaces.get(&as_key).into_iter().flatten()
     }
 
-    fn as_slice_mut(&mut self, as_key: u64) -> &mut [ShmAttachmentRow] {
-        match self.spaces.get_mut(&as_key) {
-            Some(rows) => rows,
-            None => &mut [],
-        }
+    fn rows_mut(&mut self, as_key: u64) -> impl Iterator<Item = &mut ShmAttachmentRow> {
+        self.spaces.get_mut(&as_key).into_iter().flatten()
     }
 
     /// Ensure a key exists and its value Vec can accept `additional` records.
@@ -26005,7 +26008,7 @@ impl ShmAttachmentRegistry {
     }
 
     /// Take out all attachments of an address space.
-    fn remove_space(&mut self, as_key: u64) -> alloc::vec::Vec<ShmAttachmentRow> {
+    fn remove_space(&mut self, as_key: u64) -> narf_lib::tcb_map::TcbChunks<ShmAttachmentRow> {
         self.spaces.remove(&as_key).unwrap_or_default()
     }
 
@@ -26234,10 +26237,13 @@ fn shm_fork_process(
     let inherited = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        let mut inherited = alloc::vec::Vec::new();
+        let mut inherited = narf_lib::tcb_map::TcbChunks::new();
         // One row at a time, as a copy of all would be made under the lock.
-        for row in 0..map.as_slice(parent_key).len() {
-            let ((_, base), entries) = map.as_slice(parent_key)[row].clone();
+        let mut row = 0;
+        while let Some(((_, base), entries)) =
+            (map.spaces.get(&parent_key)).and_then(|rows| rows.get(row).cloned())
+        {
+            row += 1;
             for mut entry in entries {
                 for &(lo, hi) in &withheld {
                     shm_punch_fragments(&mut entry.fragments, lo, hi);
@@ -26299,7 +26305,7 @@ pub fn drop_address_space_shm(address_space_id: u64) {
     let attached = SHM_ATTACHMENTS
         .lock()
         .as_ref()
-        .is_some_and(|map| !map.as_slice(address_space_id).is_empty());
+        .is_some_and(|map| map.spaces.contains_key(&address_space_id));
     if tracked || attached {
         shm_close_address_spaces(&[address_space_id], 0);
     } else if let Some(map) = SHM_MAPPING_TRANSACTIONS.lock().as_mut() {
@@ -26332,10 +26338,10 @@ fn shm_close_address_spaces(closing_keys: &[u64], pid: u64) {
             .flat_map(|&key| map.remove_space(key))
             .flat_map(|(_, entries)| entries)
             .map(|attachment| (attachment.ipc_ns, attachment.shmid))
-            .collect::<alloc::vec::Vec<_>>()
+            .collect::<narf_lib::tcb_map::TcbChunks<_>>()
     };
     let now = shm_now_seconds();
-    let mut destroy = alloc::vec::Vec::new();
+    let mut destroy = narf_lib::tcb_map::TcbChunks::new();
     {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
@@ -26493,8 +26499,7 @@ fn shm_object_at(as_key: u64, uaddr: u64) -> Option<(u64, u64)> {
         let attachments = SHM_ATTACHMENTS.lock();
         let attachment = attachments
             .as_ref()?
-            .as_slice(as_key)
-            .iter()
+            .rows(as_key)
             .flat_map(|(_, entries)| entries)
             .filter(|attachment| shm_attachment_covers(attachment, uaddr, uaddr + 1))
             .min_by_key(|attachment| attachment.pending_mremap.is_some())?;
@@ -26525,7 +26530,7 @@ fn shm_prepare_punch_capacity(
     let mut attachments = SHM_ATTACHMENTS.lock();
     let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
     let mut detach_bound = 0usize;
-    for ((key, _), entries) in map.as_slice_mut(as_key) {
+    for ((key, _), entries) in map.rows_mut(as_key) {
         if *key != as_key {
             continue;
         }
@@ -26710,7 +26715,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         let mut source = None;
         let mut saw_partial = false;
         if let Some(map) = attachments.as_ref() {
-            for ((key, _), entries) in map.as_slice(as_key) {
+            for ((key, _), entries) in map.rows(as_key) {
                 if *key != as_key {
                     continue;
                 }
@@ -26991,11 +26996,11 @@ fn shm_punch_fragments(fragments: &mut alloc::vec::Vec<(u64, u64)>, lo: u64, hi:
 /// attachments detach; partially covered ones retain the surviving fragments
 /// so a later `shmdt(original_base)` still finds and removes them.
 fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
-    let mut detached_ids = alloc::vec::Vec::new();
+    let mut detached_ids = narf_lib::tcb_map::TcbChunks::new();
     {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        for (_, entries) in map.as_slice_mut(as_key) {
+        for (_, entries) in map.rows_mut(as_key) {
             let mut surviving = alloc::vec::Vec::new();
             for mut attachment in core::mem::take(entries) {
                 // A prepared mremap alias occupies its destination slot before
@@ -27020,7 +27025,7 @@ fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
         return;
     }
     let now = shm_now_seconds();
-    let mut destroy = alloc::vec::Vec::new();
+    let mut destroy = narf_lib::tcb_map::TcbChunks::new();
     {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);

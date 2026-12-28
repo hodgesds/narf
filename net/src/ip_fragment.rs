@@ -52,6 +52,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::pkt::ip_checksum;
 
@@ -785,12 +786,12 @@ fn expire_queue(net_ns_id: u64, dir: &mut Fqdir, key: &FragKey) -> Option<Expire
 /// queues expired.
 #[doc(hidden)]
 pub fn expire_at(now_ns: u64) -> usize {
-    let mut owed: Vec<Expired> = Vec::new();
+    let mut owed: TcbChunks<Expired> = TcbChunks::new();
     let mut expired = 0;
     {
         let mut all = FQDIRS.lock();
         for (&net_ns_id, dir) in all.iter_mut() {
-            let dead: Vec<FragKey> = dir
+            let dead: TcbChunks<FragKey> = dir
                 .queues
                 .iter()
                 .filter(|(_, q)| now_ns.saturating_sub(q.created_ns) >= IPFRAG_TIME_NS)

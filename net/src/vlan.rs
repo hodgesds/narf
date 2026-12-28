@@ -1394,16 +1394,17 @@ impl iface::DeviceControl for VlanControl {
             }
         }
         {
-            let mut s = v.rx.0.lock();
-            if s.uninit {
-                return Ok(());
-            }
             let addrs = config.addresses.iter().map(|a| (a.addr, a.unicast));
-            s.want = RxMode {
+            let want = RxMode {
                 promisc: config.promiscuous,
                 allmulti: config.all_multicast,
                 addrs: addrs.collect(),
             };
+            let mut s = v.rx.0.lock();
+            if s.uninit {
+                return Ok(());
+            }
+            s.want = want;
         }
         // Linux's two operations return nothing: what a busy real device did
         // not take is passed on later.

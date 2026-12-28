@@ -1091,7 +1091,8 @@ impl Registry {
 
     /// Snapshot every driver-backed interface without exposing its frame rings.
     pub fn snapshots(&self) -> Vec<InterfaceSnapshot> {
-        self.inner
+        let found: narf_lib::tcb_map::TcbChunks<InterfaceSnapshot> = self
+            .inner
             .lock()
             .iter()
             .filter(|entry| entry.iface.control_namespace().is_none())
@@ -1102,7 +1103,8 @@ impl Registry {
                 link_up: entry.iface.link_up(),
                 is_loopback: entry.iface.is_loopback(),
             })
-            .collect()
+            .collect();
+        found.into_iter().collect()
     }
 }
 

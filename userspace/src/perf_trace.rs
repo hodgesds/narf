@@ -472,7 +472,7 @@ pub(super) fn untrack(task: u64, id: u64) {
 /// here on is for the events there.
 pub(super) fn leave(task: u64) {
     let scope = Scope::Task(task);
-    let ids: Vec<u64> = EVENTS
+    let ids: TcbChunks<u64> = EVENTS
         .lock()
         .iter()
         .filter(|(_, entry)| entry.place(scope).is_some())

@@ -72,6 +72,16 @@ pub const BOOT_ACTIVATION_COOKIE: u32 =
 // holding an IRQ-masking lock across allocation, callbacks, or backing I/O.
 static CONTROL: Mutex<()> = Mutex::new(());
 static DEVICES: IrqSafeSpinLock<TcbVec<Arc<Mapping>>> = IrqSafeSpinLock::new(TcbVec::new());
+
+/// Every mapped device.
+fn mappings() -> Vec<Arc<Mapping>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |maps| maps.len(),
+        |maps, listed| listed.extend(maps.iter().cloned()),
+    )
+}
+
 /// `dm-<minor>` for every minor ever used.
 static NAMES: IrqSafeSpinLock<TcbMap<u32, &'static str>> = IrqSafeSpinLock::new(TcbMap::new());
 /// Registry name of the mapping [`activate_boot_root`] published, while listed.

@@ -4040,7 +4040,7 @@ impl SocketFile {
     }
 
     pub fn local_groups(&self) -> Vec<u32> {
-        self.local_groups.lock().clone()
+        narf_lib::sync::vec_snapshot_pre_reserved(&self.local_groups)
     }
 
     /// The connected peer's credentials (SO_PEERCRED source).
@@ -4057,7 +4057,7 @@ impl SocketFile {
     }
 
     pub fn peer_groups(&self) -> Vec<u32> {
-        self.peer_groups.lock().clone()
+        narf_lib::sync::vec_snapshot_pre_reserved(&self.peer_groups)
     }
 
     /// Whether `SO_PASSCRED` is enabled — recvmsg attaches SCM_CREDENTIALS.

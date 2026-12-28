@@ -494,12 +494,22 @@ impl Cgroup {
 
     /// `kernfs_xattr_get`.
     fn xattr(&self, ino: u64, name: &str) -> Result<Vec<u8>, FsError> {
-        let xattrs = self.xattrs.lock();
-        let value = xattrs
-            .get(&ino)
-            .and_then(|attrs| attrs.get(name))
-            .map(|v| v.as_slice().to_vec());
-        value.ok_or(FsError::NotFound)
+        // Up to 64 KiB (`XATTR_SIZE_MAX`).
+        let mut value = Vec::new();
+        let xattrs = narf_lib::sync::lock_with_room(
+            || self.xattrs.lock(),
+            &mut value,
+            |xattrs| {
+                let attrs = xattrs.get(&ino);
+                attrs
+                    .and_then(|attrs| attrs.get(name))
+                    .map_or(0, |v| v.len())
+            },
+        );
+        let held = xattrs.get(&ino).and_then(|attrs| attrs.get(name));
+        value.extend_from_slice(held.ok_or(FsError::NotFound)?);
+        drop(xattrs);
+        Ok(value)
     }
 
     /// `kernfs_iop_listxattr`.

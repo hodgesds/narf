@@ -417,7 +417,11 @@ fn find(x: &XfrmState, e: &EncapTmpl) -> Option<Arc<Ctx>> {
     if !any() {
         return None;
     }
-    let all: Vec<Arc<Ctx>> = CTXS.lock().values().cloned().collect();
+    let all: Vec<Arc<Ctx>> = narf_lib::sync::snapshot_pre_reserved(
+        || CTXS.lock(),
+        |ctxs| ctxs.len(),
+        |ctxs, all| all.extend(ctxs.values().cloned()),
+    );
     all.into_iter().find(|c| {
         if c.net_ns_id != x.net_ns_id || c.family != x.family {
             return false;

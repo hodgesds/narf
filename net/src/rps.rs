@@ -59,6 +59,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::cpumask::{CpuMask, CPU_MASK_WORDS};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::iface::{DevUid, NetIfaceSnapshot};
 
@@ -1277,7 +1278,7 @@ pub fn render_softnet_stat() -> String {
 /// Forget the RX queue state of the device `dev` (unregister).
 pub(crate) fn remove_device(dev: DevUid) {
     let mut g = QUEUES.lock();
-    let keys: Vec<(DevUid, u16)> = g.keys().copied().filter(|k| k.0 == dev).collect();
+    let keys: TcbChunks<(DevUid, u16)> = g.keys().copied().filter(|k| k.0 == dev).collect();
     for k in keys {
         if let Some(q) = g.remove(&k) {
             if q.map.is_some() {
