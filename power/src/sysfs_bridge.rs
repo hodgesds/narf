@@ -1670,6 +1670,13 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
     kobject_add_attr(&policy, "affected_cpus", move || alloc::format!("{cpu}\n"));
     kobject_add_attr(&policy, "related_cpus", move || alloc::format!("{cpu}\n"));
     crate::cpufreq_boost::register_policy(&policy, cpu);
+    // `show` and `store` of cpufreq.c: `-EBUSY` for an inactive policy.
+    narf_filesystem::sysfs::kobject_guard_attrs(&policy, move || match crate::cpufreq::is_offline(
+        cpu,
+    ) {
+        true => Err(FsError::Busy),
+        false => Ok(()),
+    });
 }
 
 /// Register the cpufreq policy attributes for every CPU online at

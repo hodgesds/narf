@@ -14,14 +14,22 @@
 //! depends on `narf-tracing`, so that would be a cycle. `bpf(2)` lives in
 //! `narf-userspace`, which depends on this.
 //!
-//! ## What Phase 1 is
+//! ## Interpreter, verifier, JIT
 //!
-//! Everything here runs interpreted, and the interpreter never dereferences a
-//! program-supplied address: pointers index synthetic regions and every access
-//! is bounds-checked (see [`interp`]). That is what makes it safe to run
-//! programs before the abstract interpreter lands, and it is what the JIT will
-//! trade away for the extable and the arena guard slots — so the JIT must not
-//! be enabled before the real verifier is. [`provisional`] is the reminder.
+//! The abstract-interpreter verifier has landed and the JIT is
+//! live behind its gates ([`jit_glue`]: verifier `Ok` required —
+//! never the [`provisional`] fallthrough, which now accepts
+//! nothing — plus the arena/fault-site/pointer-certificate
+//! gates). Programs the JIT declines still run interpreted, and
+//! the interpreter never dereferences a program-supplied
+//! address: pointers index synthetic regions and every access is
+//! bounds-checked (see [`interp`]). JITed code trades those
+//! runtime checks for the verifier's proofs plus the extable
+//! whole-body abort range (a non-probe fault stops the program
+//! as `Trap::DomainFault`) and the arena guard slots, inside the
+//! BPF domain ([`domain`]: per-CPU stack, arena window and JIT
+//! text are keyed to it on PKS; FRAME still reachable, map
+//! storage still on the general heap).
 //!
 //! The [`ringbuf`] map kind is complete: a program produces to it through
 //! kfuncs (`bpf_ringbuf_output`, and reserve/submit/discard), and a consumer

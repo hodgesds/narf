@@ -4424,6 +4424,15 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 if started > 0 {
                     narf_scheduler::enable_work_stealing();
                     let _ = writeln!(console::Writer, "  smp: work-stealing enabled");
+                    // As on x86_64. `TLBI` reaches every CPU by itself.
+                    #[cfg(feature = "user-task-smp")]
+                    {
+                        narf_scheduler::enable_user_task_smp();
+                        let _ = writeln!(
+                            console::Writer,
+                            "  smp: user-task SMP enabled (TLBI broadcast)"
+                        );
+                    }
                 }
 
                 // Promote bump arena to slab allocator so allocations/deallocations
@@ -7033,7 +7042,7 @@ fn run_async_demo() -> ! {
 
     // IOMMU init moved before the initcall stages (see "IOMMU probe
     // before any initcall" above) so no driver holds a physical DMA
-    // address when the `iommu.passthrough=0` opt-in is evaluated.
+    // address when translated-by-default is evaluated.
 
     // NOTE: do NOT call narf_scheduler::init() here. It already
     // ran before AP bring-up (line ~1247) and the queues survive.

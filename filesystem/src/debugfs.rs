@@ -59,6 +59,8 @@
 //!   tuned (`sched_boost`).
 //! - `llc_balancing/` — Linux's directory for cache-aware scheduling
 //!   (`sched_llc`).
+//! - `fair_server/` — the runtime and the period of each CPU's deadline server
+//!   (`sched_server`).
 //!
 //! Drivers build their directories and files with the entry tree
 //! ([`DebugDir`], [`DebugFile`]: Linux `debugfs_create_dir` /
@@ -78,6 +80,7 @@ mod blk_mq;
 mod sched_boost;
 mod sched_linux;
 mod sched_llc;
+mod sched_server;
 mod tree;
 pub use sched_linux::sched_base_slice_ns;
 pub use tree::{copy_at, DebugDir, DebugFile, ReadAtFn, ShowAsyncFn, ShowFn, StoreFn, WriteAtFn};
@@ -414,7 +417,8 @@ impl crate::FsInstance for DebugFs {
 // `get_next_ino()` numbers when created (`debugfs_get_inode`,
 // fs/debugfs/inode.c). NARF's tree is fixed, so the numbers are assigned by
 // position in creation order: root 1, `sched/` 2, knob `i` 3 + i, and
-// `sched/boost/` and its files from `sched_boost::INO`.
+// `sched/boost/` and `sched/fair_server/` and their files from the `INO` of
+// `sched_boost` and `sched_server`.
 const DEBUGFS_ROOT_INO: u64 = 1;
 const DEBUGFS_SCHED_INO: u64 = 2;
 static DEBUGFS_DEV: crate::inode_id::LazyAnonDev = crate::inode_id::LazyAnonDev::new();
@@ -525,8 +529,8 @@ impl DirOps for DebugRoot {
     }
 }
 
-/// `/sys/kernel/debug/sched` — enumerates [`SCHED_KNOBS`], then `boost/` and
-/// `llc_balancing/`.
+/// `/sys/kernel/debug/sched` — enumerates [`SCHED_KNOBS`], then `boost/`,
+/// `fair_server/` and `llc_balancing/`.
 #[derive(Debug)]
 struct SchedDir;
 
@@ -546,6 +550,7 @@ impl DirOps for SchedDir {
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
         match name {
             "boost" => Some(Arc::new(sched_boost::BoostDir)),
+            "fair_server" => Some(Arc::new(sched_server::ServerDir)),
             sched_llc::NAME => Some(Arc::new(sched_llc::LlcDir)),
             _ => None,
         }
@@ -555,11 +560,12 @@ impl DirOps for SchedDir {
             name: k.name.into(),
             file_type: FileType::File,
         });
-        let dirs = ["boost", sched_llc::NAME].into_iter();
-        Box::new(knobs.chain(dirs.map(|name| DirEntry {
+        let dirs = ["boost", "fair_server", sched_llc::NAME];
+        let dirs = dirs.into_iter().map(|name| DirEntry {
             name: name.into(),
             file_type: FileType::Dir,
-        })))
+        });
+        Box::new(knobs.chain(dirs))
     }
 }
 

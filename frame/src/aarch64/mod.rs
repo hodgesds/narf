@@ -77,4 +77,6 @@ pub unsafe fn init_traps() {
     }
     // SAFETY: EL1 on the boot CPU, before any user task.
     unsafe { narf_arch::aarch64::el0_access::init_current_cpu() };
+    // The first, so what it has is what there is.
+    let _ = narf_arch::aarch64::cpufeature::add_current_cpu();
 }

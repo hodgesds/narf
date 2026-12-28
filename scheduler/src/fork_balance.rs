@@ -33,8 +33,9 @@
 
 use narf_lib::cpumask::CpuMask;
 
-use crate::cpu_capacity::{capacity_greater, fits_capacity, SCHED_CAPACITY_SCALE};
+use crate::cpu_capacity::{capacity_greater, Need, SCHED_CAPACITY_SCALE};
 use crate::topology::SchedTopology;
+use crate::uclamp::Fit;
 
 /// Linux `SCHED_CAPACITY_SCALE`, the capacity of every CPU of a machine whose
 /// CPUs are equal.
@@ -94,15 +95,14 @@ pub(crate) struct Request<'a> {
 
 /// CPUs of unequal capacity, and what the task needs of one.
 pub(crate) struct Capacities<'a> {
-    /// Linux `task_util_est(p)`.
-    pub util: u64,
+    pub need: Need,
     /// Linux `capacity_of(cpu)`.
     pub capacity_of: &'a dyn Fn(usize) -> u64,
 }
 
 /// The levels of the scheduling domains, lowest first.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Level {
+pub(crate) enum Level {
     /// The threads of a core.
     Smt,
     /// The cores that share an L2 (Linux `SD_CLUSTER`).
@@ -117,7 +117,7 @@ enum Level {
 
 /// Linux `enum group_type`, those that the slow wakeup path knows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum GroupType {
+pub(crate) enum GroupType {
     HasSpare,
     FullyBusy,
     /// The task fits none of the group's CPUs.
@@ -140,20 +140,25 @@ struct Group {
 
 /// What [`group_classify`] looks at.
 #[derive(Copy, Clone, Debug, Default)]
-struct Sums {
-    weight: u32,
-    nr_running: u32,
-    util: u64,
+pub(crate) struct Sums {
+    pub weight: u32,
+    pub nr_running: u32,
+    pub util: u64,
     /// The runnable average is not kept per CPU here; the tasks that are
     /// runnable now stand for it, each for the capacity of its CPU.
-    runnable: u64,
-    capacity: u64,
+    pub runnable: u64,
+    pub capacity: u64,
     /// `sgs->group_misfit_task_load`.
-    misfit: bool,
+    pub misfit: bool,
+    /// Linux `sched_energy_enabled() && !sgs->group_overutilized`.
+    pub not_overutilized: bool,
 }
 
-/// Linux `group_classify`, `group_is_overloaded` and `group_has_capacity`.
-fn group_classify(imbalance_pct: u64, sums: &Sums) -> GroupType {
+/// Linux `group_classify`, `group_is_overloaded` and `group_has_capacity`. Where
+/// tasks are placed by energy, a group is overloaded only with an overutilized
+/// CPU, and the slow wakeup path does not look for one
+/// (`update_sg_wakeup_stats`).
+pub(crate) fn group_classify(imbalance_pct: u64, sums: &Sums) -> GroupType {
     let Sums {
         weight,
         nr_running,
@@ -161,9 +166,11 @@ fn group_classify(imbalance_pct: u64, sums: &Sums) -> GroupType {
         runnable,
         capacity,
         misfit,
+        not_overutilized,
     } = *sums;
     let queues = capacity * imbalance_pct < runnable * 100;
-    if nr_running > weight && (capacity * 100 < util * imbalance_pct || queues) {
+    let overloaded = nr_running > weight && (capacity * 100 < util * imbalance_pct || queues);
+    if overloaded && !not_overutilized {
         return GroupType::Overloaded;
     }
     if misfit {
@@ -203,7 +210,7 @@ fn adjust_numa_imbalance(imbalance: u32, dst_running: u32, imb_numa_nr: u32) -> 
 }
 
 /// `sd->imbalance_pct` (`sd_init`).
-const fn imbalance_pct(level: Level) -> u64 {
+pub(crate) const fn imbalance_pct(level: Level) -> u64 {
     match level {
         Level::Smt => 110,
         Level::Cluster | Level::Llc | Level::Node | Level::Numa(_) => 117,
@@ -213,7 +220,7 @@ const fn imbalance_pct(level: Level) -> u64 {
 impl Request<'_> {
     /// Call `f` with one CPU of each NUMA node in the domains and that node's
     /// span.
-    fn each_node(&self, f: &mut dyn FnMut(usize, &CpuMask)) {
+    pub(crate) fn each_node(&self, f: &mut dyn FnMut(usize, &CpuMask)) {
         let mut rest = self.domain;
         while let Some(cpu) = rest.first() {
             let node = self.topology.node_peers(cpu).with(cpu);
@@ -248,7 +255,7 @@ impl Request<'_> {
     }
 
     /// Linux `sched_domain_span(sd)`.
-    fn span(&self, cpu: usize, level: Level) -> CpuMask {
+    pub(crate) fn span(&self, cpu: usize, level: Level) -> CpuMask {
         let mut span = self.topology.smt_mask(cpu);
         if level == Level::Cluster {
             span |= self.topology.cluster_span(cpu);
@@ -265,7 +272,7 @@ impl Request<'_> {
     }
 
     /// Linux `sched_group_span`: the span of `cpu`'s domain below `level`.
-    fn group_span(&self, cpu: usize, level: Level) -> CpuMask {
+    pub(crate) fn group_span(&self, cpu: usize, level: Level) -> CpuMask {
         match level {
             Level::Smt => CpuMask::single(cpu),
             Level::Cluster => self.span(cpu, Level::Smt),
@@ -345,6 +352,7 @@ impl Request<'_> {
             weight: span.count() as u32,
             // "Assume that task can't fit any CPU of the group".
             misfit: asym,
+            not_overutilized: self.capacities.is_some() && crate::energy::enabled(),
             ..Sums::default()
         };
         // `update_group_capacity`.
@@ -366,8 +374,12 @@ impl Request<'_> {
             let mut most = CAPACITY;
             if let Some(capacities) = &self.capacities {
                 most = u64::from(self.topology.cpu_capacity(cpu));
-                sums.misfit =
-                    sums.misfit && !fits_capacity(capacities.util, (capacities.capacity_of)(cpu));
+                // `task_fits_cpu`.
+                sums.misfit = sums.misfit
+                    && self
+                        .topology
+                        .fits(cpu, &capacities.need, (capacities.capacity_of)(cpu))
+                        != Fit::Yes;
             }
             sums.nr_running = sums.nr_running.saturating_add(queue.nr_running);
             sums.runnable += u64::from(queue.nr_running) * most;
@@ -1017,15 +1029,25 @@ mod tests {
                 runnable: u64::from(nr_running) * 1024,
                 capacity: 4096,
                 misfit,
+                not_overutilized: false,
             };
-            group_classify(117, &sums)
+            let no_short_cpu = Sums {
+                not_overutilized: true,
+                ..sums
+            };
+            (
+                group_classify(117, &sums),
+                group_classify(117, &no_short_cpu),
+            )
         };
-        if classify(3, 4096, false) != GroupType::HasSpare
-            || classify(4, 4096, false) != GroupType::FullyBusy
-            || classify(4, 400, false) != GroupType::HasSpare
-            || classify(5, 4096, false) != GroupType::Overloaded
-            || classify(3, 400, true) != GroupType::MisfitTask
-            || classify(5, 4096, true) != GroupType::Overloaded
+        let same = |kind: GroupType| (kind, kind);
+        // No group is overloaded where tasks are placed by energy.
+        if classify(3, 4096, false) != same(GroupType::HasSpare)
+            || classify(4, 4096, false) != same(GroupType::FullyBusy)
+            || classify(4, 400, false) != same(GroupType::HasSpare)
+            || classify(5, 4096, false) != (GroupType::Overloaded, GroupType::FullyBusy)
+            || classify(3, 400, true) != same(GroupType::MisfitTask)
+            || classify(5, 4096, true) != (GroupType::Overloaded, GroupType::MisfitTask)
         {
             return TestResult::Fail("group_classify differs from Linux");
         }

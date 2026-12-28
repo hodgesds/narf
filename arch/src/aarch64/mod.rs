@@ -11,6 +11,7 @@ pub mod cache;
 pub mod cache_topology;
 pub mod cpu;
 pub mod cpu_facts;
+pub mod cpufeature;
 pub mod cpuid;
 pub mod debug;
 pub mod domain_fault;

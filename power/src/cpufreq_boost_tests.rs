@@ -170,6 +170,19 @@ fn cpufreq_boost_intel_no_turbo() -> TestResult {
         } else if cleared != Some(Ok(())) || cpufreq::turbo_capped(A as u32) || no_turbo() {
             return Err("no_turbo=0 must lift the cap");
         }
+        // `store_hwp_dynamic_boost`: `kstrtouint` and `!!input`.
+        for (input, stored, shown) in [
+            (&b"2\n"[..], Ok(()), "1\n"),
+            (b"-1", Err(FsError::InvalidData), "1\n"),
+            (b"1 ", Err(FsError::InvalidData), "1\n"),
+            (b"0", Ok(()), "0\n"),
+        ] {
+            if dir.attr_store("hwp_dynamic_boost", input) != Some(stored)
+                || dir.attr_show("hwp_dynamic_boost").as_deref() != Some(shown)
+            {
+                return Err("hwp_dynamic_boost is not read and written as in Linux");
+            }
+        }
         Ok(())
     })();
     reset();

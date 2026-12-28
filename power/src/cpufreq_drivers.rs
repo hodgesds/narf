@@ -651,16 +651,19 @@ mod tests {
                     level: 200,
                     freq_khz: 600_000,
                     latency_us: 50,
+                    power: 0,
                 },
                 ScmiLevel {
                     level: 800,
                     freq_khz: 1_800_000,
                     latency_us: 50,
+                    power: 0,
                 },
                 ScmiLevel {
                     level: 1600,
                     freq_khz: 3_000_000,
                     latency_us: 50,
+                    power: 0,
                 },
             ],
         )

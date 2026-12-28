@@ -53,7 +53,7 @@ use narf_lib::cputime::exclusive_span;
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::tracepoint::{self, Tp};
 
-use crate::pelt::{Busy, Load, Tracker, QUEUES};
+use crate::pelt::{Busy, Demand, Load, Tracker, WakeLoad, QUEUES};
 use crate::task_trace::{Change, Last};
 
 /// Context of the code a CPU is executing (low bits of a context word).
@@ -163,6 +163,8 @@ pub struct TaskCputime {
     avx512_cycles: AtomicU64,
     /// Its pressure-stall state (`psi_flags`).
     pub(crate) psi: crate::psi::PsiTask,
+    /// Its utilisation clamps (`uclamp_req`, `uclamp`).
+    pub(crate) clamps: crate::uclamp::TaskClamps,
     /// What the tracepoints say of it.
     pub(crate) trace: crate::task_trace::TaskTrace,
 }
@@ -217,6 +219,7 @@ impl TaskCputime {
             #[cfg(target_arch = "x86_64")]
             avx512_cycles: AtomicU64::new(0),
             psi: crate::psi::PsiTask::new(),
+            clamps: crate::uclamp::TaskClamps::new(),
             trace: crate::task_trace::TaskTrace::new(),
         }
     }
@@ -266,6 +269,9 @@ impl TaskCputime {
         self.psi.depart(this_cpu(), runnable);
         self.trace.depart(this_cpu(), runnable, now);
         if !runnable {
+            if crate::uclamp::used() {
+                crate::uclamp::note_sleep(&self.clamps);
+            }
             self.voluntary_switches.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -283,6 +289,9 @@ impl TaskCputime {
         self.load
             .arrive(now, self.folded().total_ns(), weight, &QUEUES, cpu);
         self.psi.arrive(cpu);
+        if crate::uclamp::used() {
+            crate::uclamp::note_arrive(&self.clamps, cpu);
+        }
     }
 
     #[inline]
@@ -311,6 +320,44 @@ impl TaskCputime {
         let fair = self.fair.load(Ordering::Relaxed);
         let ran_ns = self.sample().total_ns();
         u64::from(self.load.util_est(ran_ns, fair, &QUEUES))
+    }
+
+    /// What the task needs of a CPU: [`Self::util_est`] and its clamps.
+    pub(crate) fn need(&self) -> crate::cpu_capacity::Need {
+        let (min, max) = self.clamps.both();
+        crate::cpu_capacity::Need {
+            util: self.util_est(),
+            min,
+            max,
+        }
+    }
+
+    /// What a task that is being woken adds to a CPU. `None` for a real-time or
+    /// deadline one.
+    pub(crate) fn wake_load(&self) -> Option<WakeLoad> {
+        let fair = self.fair.load(Ordering::Relaxed);
+        fair.then(|| self.load.wake_load(self.sample().total_ns(), &QUEUES))
+    }
+
+    /// Count the task among the runnable ones of `cpu`, for [`crate::energy`].
+    /// Nothing to do where it is counted already, or for a `deadline` task.
+    pub(crate) fn note_runnable_on(&self, cpu: usize, deadline: bool) {
+        if self.load.counted_on() == Some(cpu) {
+            return;
+        }
+        let demand = match (self.fair.load(Ordering::Relaxed), deadline) {
+            (true, _) => {
+                let load = self.load.wake_load(self.sample().total_ns(), &QUEUES);
+                Demand::Fair(load.estimate as u32)
+            }
+            (false, false) => Demand::Realtime,
+            (false, true) => return self.load.uncount(&QUEUES),
+        };
+        self.load.count_on(cpu, demand, &QUEUES);
+    }
+
+    pub(crate) fn is_fair(&self) -> bool {
+        self.fair.load(Ordering::Relaxed)
     }
 
     /// Whether the task has a policy that Linux tracks the load of: not a
@@ -505,6 +552,7 @@ impl Drop for TaskCputime {
     fn drop(&mut self) {
         self.load.leave(self.folded().total_ns(), &QUEUES);
         self.psi.exit();
+        crate::uclamp::note_exit(&self.clamps);
     }
 }
 
@@ -742,6 +790,9 @@ pub(crate) fn load_tick() {
         let scale = frequency.map(|at| crate::topology::current().scale_clock(cpu, at));
         QUEUES[cpu].tick(narf_time::now_cycles(), excluded_cycles(&CELLS[cpu]), scale);
     });
+    if crate::uclamp::used() {
+        crate::uclamp::tick(this_cpu());
+    }
     if tracepoint::enabled(Tp::SchedStatRuntime) {
         with_running_task(crate::task_trace::tick);
     }

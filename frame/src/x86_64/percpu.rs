@@ -209,16 +209,24 @@ pub unsafe fn init_ap(cpu_id: u32, kernel_stack_top: u64, irq_stack_top: u64) ->
     // allocation owns its page outright; it is leaked, never
     // freed, so the tag can never be reused under another key.
     let layout = core::alloc::Layout::from_size_align(4096, 4096).expect("page layout");
-    // SAFETY: layout is non-zero; null is handled by the fallback.
-    let page = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    // A CPU that was off has its page already.
+    let own = NARF_X86_NMI_KERNEL_GS
+        .get(cpu_id as usize)
+        .map(|slot| slot.load(Ordering::Acquire))
+        .filter(|addr| *addr != 0 && addr.is_multiple_of(4096));
+    let page = match own {
+        Some(addr) => addr as *mut u8,
+        // SAFETY: layout is non-zero; null is handled by the fallback.
+        None => unsafe { alloc::alloc::alloc_zeroed(layout) },
+    };
     let (pc, tag_range): (&'static PerCpu, (u64, u64)) = if page.is_null() {
         (
             alloc::boxed::Box::leak(alloc::boxed::Box::new(PerCpu::new(cpu_id))),
             (0, 0),
         )
     } else {
-        // SAFETY: fresh zeroed page, exclusively owned, leaked;
-        // PerCpu is 64 bytes at its base.
+        // SAFETY: a page that this CPU has for itself and good, and does not
+        // use yet; PerCpu is 64 bytes at its base.
         let pc = unsafe {
             core::ptr::write(page.cast::<PerCpu>(), PerCpu::new(cpu_id));
             &*page.cast::<PerCpu>()
@@ -325,22 +333,16 @@ pub unsafe fn set_kernel_stack_top(top: u64) {
 /// an IRQ already in flight is not on the stack being replaced.
 pub fn guard_irq_stack() {
     const GUARDED_IRQ_STACK_BYTES: usize = 16 * 1024;
-    match super::tcb::alloc_trap_stack(GUARDED_IRQ_STACK_BYTES) {
-        Ok(stack) => {
-            let (base, stack_top) = (stack.base(), stack.top());
-            let top = stack_top - 8; // Linux top-8 convention, as `init_*`
-            core::mem::forget(stack); // per-CPU, lives as long as the CPU
-                                      // SAFETY: CPL0 with kernel GS (boot / AP bring-up); gs:[24] is
-                                      // `irq_stack_top`, read only by this CPU's IRQ shim.
+    let irq = narf_memory::kstack::CpuStack::Irq;
+    match super::tcb::own_trap_stack(irq, 0, GUARDED_IRQ_STACK_BYTES) {
+        Ok((_, stack_top)) => {
+            // Linux top-8 convention, as `init_*`.
+            let top = stack_top - 8;
+            // SAFETY: CPL0 with kernel GS (boot / AP bring-up); gs:[24] is
+            // `irq_stack_top`, read only by this CPU's IRQ shim.
             unsafe {
                 core::arch::asm!("mov gs:[24], {t}", t = in(reg) top, options(nostack, preserves_flags));
             }
-            narf_memory::kstack::set_cpu_stack(
-                narf_memory::kstack::CpuStack::Irq,
-                0,
-                base,
-                stack_top,
-            );
         }
         Err(e) => {
             use core::fmt::Write;

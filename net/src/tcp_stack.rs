@@ -1288,6 +1288,7 @@ pub fn init() {
     {
         arp_cache::start_periodic_gc();
         crate::l2_fdb::start_ageing();
+        crate::gro::register_cpu_dead();
     }
 }
 

@@ -18,17 +18,9 @@ pub struct AarchCacheCaps {
     pub cwg_bytes: u16,
 }
 
-fn read_ctr_el0() -> u64 {
-    let v: u64;
-    // SAFETY: CTR_EL0 readable at EL1 / EL0 (subject to SCTLR.UCT).
-    unsafe {
-        asm!("mrs {}, ctr_el0", out(reg) v, options(nomem, nostack));
-    }
-    v
-}
-
+/// Line sizes that hold on every CPU ([`super::cpufeature::ctr_el0`]).
 pub fn caps() -> AarchCacheCaps {
-    let ctr = read_ctr_el0();
+    let ctr = super::cpufeature::ctr_el0();
     let imin = (ctr & 0xF) as u16;
     let dmin = ((ctr >> 16) & 0xF) as u16;
     let cwg = ((ctr >> 24) & 0xF) as u16;

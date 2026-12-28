@@ -591,6 +591,8 @@ pub fn capture() {
 // `usb-lan95xx` in `drivers/usb/src/lib.rs`.
 // DELTA (2026-12-25, hid-apple): Subsys gains `hid-apple-params` (before
 // `goodix-berlin-dt`, their order in `drivers/input/src/lib.rs`).
+// DELTA (2026-12-28, energy model): Subsys gains `energy-model` (after
+// `devfreq`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179`, `usb-lan95xx` and `usb-asix` each register twice at
@@ -838,6 +840,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         #[cfg(not(feature = "btintel-pcie-no-builtin"))]
         "btintel-pcie",
         "devfreq",
+        "energy-model",
         "lps0",
         "s3-resume-hook",
         "cpu-pstate",

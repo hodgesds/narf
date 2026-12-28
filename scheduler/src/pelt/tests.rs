@@ -142,13 +142,13 @@ fn smoke_pelt_new_task_takes_after_its_queue() -> TestResult {
     if share >= spare || started(&queue, 335) != (share, share) {
         return TestResult::Fail("a task of less weight starts with less");
     }
-    queue.add(0, 3 * 1024);
+    queue.add(0, 0, 3 * 1024);
     let share = util * 1024 / (queue.load() + 1);
     if started(&queue, 1024) != (share, share) || share >= spare {
         return TestResult::Fail("what the queue uses is divided among all that want it");
     }
     queue.advance(500 * MS, Busy::Fair(1024));
-    queue.add(100, 0);
+    queue.add(100, 0, 0);
     if started(&queue, 1024) != (0, 0) {
         return TestResult::Fail("a CPU that is all used has nothing for a new task");
     }
@@ -338,3 +338,72 @@ fn smoke_pelt_keeps_the_last_frequency() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/pelt", smoke_pelt_keeps_the_last_frequency);
+
+/// `runnable_avg` of a queue, which counts the tasks that wait as well, on CPUs of
+/// unequal capacity only.
+fn smoke_pelt_queue_counts_what_is_runnable() -> TestResult {
+    let mut queue = QueueLoad {
+        runnable_sum: Some(0),
+        ..QueueLoad::default()
+    };
+    let near = |value: u64, expected: u64| value.abs_diff(expected) <= 2;
+    queue.advance(500 * MS, Busy::Fair(1024));
+    if queue.runnable() != queue.util() || !near(queue.util(), 1024) {
+        return TestResult::Fail("one task that runs is not runnable all the time");
+    }
+    queue.add(100, 700, 0);
+    if !near(queue.runnable(), 1724) || !near(queue.util(), 1124) {
+        return TestResult::Fail("a task that comes does not bring its averages");
+    }
+    // 32 periods.
+    queue.advance(32 * 1024 * 1024, Busy::Idle);
+    if !near(queue.runnable(), 862) {
+        return TestResult::Fail("32 periods do not halve what was runnable");
+    }
+    queue.remove(50, 350, 0);
+    if !near(queue.runnable(), 512) {
+        return TestResult::Fail("a task that leaves does not take its averages along");
+    }
+    let mut equal = QueueLoad::default();
+    equal.advance(500 * MS, Busy::Fair(1024));
+    equal.add(100, 700, 0);
+    if equal.runnable() != 0 {
+        return TestResult::Fail("CPUs of equal capacity keep an average that nobody reads");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/pelt", smoke_pelt_queue_counts_what_is_runnable);
+
+/// `util_est_enqueue` and `inc_rt_tasks`: a task counts on one
+/// CPU, where it is runnable, and nowhere once it sleeps.
+fn smoke_pelt_counts_runnable_tasks_once() -> TestResult {
+    let queues = [Queue::new(), Queue::new()];
+    let tasks = [Tracker::new(), Tracker::new()];
+    let asked = |cpu: usize| {
+        let usage = queues[cpu].usage(narf_time::now_cycles());
+        (usage.estimate, usage.realtime)
+    };
+    tasks[0].count_on(0, Demand::Fair(300), &queues);
+    tasks[1].count_on(0, Demand::Realtime, &queues);
+    if asked(0) != (300, true) || asked(1) != (0, false) {
+        return TestResult::Fail("a queue does not add up what its tasks ask for");
+    }
+    // They move, and change what they ask for.
+    tasks[0].count_on(1, Demand::Fair(200), &queues);
+    tasks[1].count_on(1, Demand::Fair(100), &queues);
+    if asked(0) != (0, false) || asked(1) != (300, false) {
+        return TestResult::Fail("a task that moved is not counted where it is");
+    }
+    if tasks[0].counted_on() != Some(1) || tasks[0].wake_load(0, &queues).counted_on != Some(1) {
+        return TestResult::Fail("a task does not know where it is counted");
+    }
+    for task in &tasks {
+        task.uncount(&queues);
+        task.uncount(&queues);
+    }
+    if asked(0) != (0, false) || asked(1) != (0, false) || tasks[0].counted_on().is_some() {
+        return TestResult::Fail("a task that sleeps still counts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/pelt", smoke_pelt_counts_runnable_tasks_once);

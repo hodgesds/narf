@@ -136,7 +136,7 @@ fn sync_icache_after_write(_perms: RegionPerms, _ptr: *mut u8, _len: usize) {
     if _perms.contains(RegionPerms::EXEC) && _len != 0 {
         // SAFETY: `ptr..ptr+len` lies in the kernel direct map of a frame the
         // caller still holds under the region lock.
-        unsafe { narf_arch::aarch64::asm::flush_icache_range(_ptr as u64, _len as u64) };
+        unsafe { narf_arch::aarch64::asm::sync_icache_aliases(_ptr as u64, _len as u64) };
     }
 }
 

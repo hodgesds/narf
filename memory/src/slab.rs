@@ -1393,10 +1393,18 @@ pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
         return Err(SlabError::LayoutUnsupported);
     }
 
-    // Slice 2 of #4165: with `domain_slab` on, an allocation made inside the
-    // scope of a domain that has its own slab is served from that domain's
-    // keyed window pages, with its quota charged and no shared-heap
-    // fallback. One relaxed load when the flag is off.
+    // Slice 2 of #4165: `domain_slab` is on by default
+    // (`domain_slab=off` opts out). An allocation made inside the
+    // scope of a domain that has its own slab is served from that
+    // domain's keyed window pages, quota charged; this dispatcher
+    // itself never falls back — a refusal propagates. Past a
+    // driver domain's quota the global allocator quarantines the
+    // allocation in the domain's module-heap window
+    // (`domain::alloc_past_quota`, charged over the limit and
+    // counted in `quarantine_fallbacks`); there is no shared-heap
+    // fallback. Domains without their own slab (FRAME,
+    // USERSPACE_K) and the flag-off case take the shared heap
+    // below. One relaxed load when the flag is off.
     if domain::enabled() {
         let dom = narf_lib::assert::current_domain();
         if domain::has_own_slab(dom) {
@@ -2723,6 +2731,12 @@ fn flush_local_magazines() -> usize {
         }
         moved
     })
+}
+
+/// `slub_cpu_dead`, on the CPU itself before it stops: what it has at hand goes
+/// back to the central lists. Between two polls of its executor.
+pub fn flush_this_cpu() {
+    let _ = flush_local_magazines();
 }
 
 /// `(empty tracked frames, legacy FIFO blocks)` on class `c`'s central list.

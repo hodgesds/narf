@@ -4486,10 +4486,10 @@ impl core::fmt::Debug for UserTaskFuture {
 }
 
 #[cfg(target_arch = "aarch64")]
-// SAFETY: identical reasoning to the x86_64 impl — single-CPU
-// cooperative executor, the future never escapes the executor's
-// Pin<Box<...>>, the UnsafeCell-wrapped JmpBuf is only written by
-// poll between install_current and setjmp.
+// SAFETY: one CPU at a time polls the future, and it goes to another only
+// between polls, under the run queue's locks. The future never escapes the
+// executor's Pin<Box<...>>, and the UnsafeCell-wrapped JmpBuf is only written
+// by poll between install_current and setjmp, on the CPU that then uses it.
 unsafe impl Send for UserTaskFuture {}
 
 #[cfg(target_arch = "aarch64")]
@@ -4898,7 +4898,7 @@ impl core::future::Future for UserTaskFuture {
         // stack. TTBR0 still names this task's tagged user root; the scheduler
         // owns restoration of the saved incoming `(root, ASID)` immediately
         // after this poll returns. Restoring here would be redundant and a
-        // full TLBI would defeat lifetime-scoped ASID retention.
+        // full TLBI would defeat what the ASID is for.
         // SAFETY: Valid memory or trusted environment
         unsafe {
             core::arch::asm!(

@@ -17,7 +17,8 @@
 // writes through to it the way `__setscheduler_params` writes `static_prio`.
 //
 // Configuration this models, where Linux's answer is config-dependent:
-//   * !CONFIG_UCLAMP_TASK   — util-clamp requests are -EOPNOTSUPP.
+//   * CONFIG_UCLAMP_TASK    — the clamps are in the scheduler
+//                              (`narf_scheduler::uclamp`), not in this table.
 //   * !CONFIG_SCHED_CLASS_EXT — SCHED_EXT is not a valid policy to SET
 //                              (the priority-range query still knows it).
 //   * !CONFIG_RT_GROUP_SCHED — no per-cgroup RT runtime refusal.
@@ -26,10 +27,10 @@
 //   * One root domain spanning every online CPU; DL admission
 //     bandwidth follows the live `sched_rt_runtime_us` /
 //     `sched_rt_period_us` sysctls (950000 / 1000000 by default, `-1`
-//     runtime admitting a full CPU per online CPU). SCHED_DEADLINE
-//     tasks run EDF above RT under a per-task CBS server in the
-//     scheduler; `SCHED_FLAG_DL_OVERRUN` records a pending overrun
-//     there (SIGXCPU delivery is not wired yet).
+//     for no limit), and the deadline servers of the CPUs have their
+//     part of it. The sum is the scheduler's (`narf_scheduler::deadline`),
+//     which knows when a task that leaves has used up its last period.
+//     `check_dl_overrun` sends the SIGXCPU of `SCHED_FLAG_DL_OVERRUN`.
 
 static SCHED_UPDATES: narf_lib::sync::IrqSafeSpinLock<()> =
     narf_lib::sync::IrqSafeSpinLock::new(());
@@ -95,6 +96,7 @@ fn apply_user_scheduling_from(
             deadline_cycles: narf_time::ns_to_cycles(state.dl_deadline),
             period_cycles: narf_time::ns_to_cycles(state.dl_period),
             overrun: state.dl_flags & SCHED_FLAG_DL_OVERRUN != 0,
+            reclaim: state.dl_flags & SCHED_FLAG_RECLAIM != 0,
         }
     } else {
         narf_scheduler::DeadlineParams::default()
@@ -175,8 +177,9 @@ const SCHED_FLAG_RECLAIM: u64 = 0x02;
 const SCHED_FLAG_DL_OVERRUN: u64 = 0x04;
 const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
 const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
-/// `SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX`.
-const SCHED_FLAG_UTIL_CLAMP: u64 = 0x20 | 0x40;
+const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
+const SCHED_FLAG_UTIL_CLAMP: u64 = SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX;
 /// `SCHED_FLAG_ALL` — every flag the ABI defines. A flag outside this is a
 /// caller expecting something no kernel does.
 const SCHED_FLAG_ALL: u64 = SCHED_FLAG_RESET_ON_FORK
@@ -193,22 +196,12 @@ const SCHED_FLAG_SUGOV: u64 = 0x1000_0000;
 const SCHED_DL_FLAGS: u64 = SCHED_FLAG_RECLAIM | SCHED_FLAG_DL_OVERRUN | SCHED_FLAG_SUGOV;
 
 /// `SCHED_ATTR_SIZE_VER0` (`include/uapi/linux/sched/types.h:7`) — the first
-/// published `struct sched_attr`, and the largest NARF knows.
-///
-/// Linux's current `sizeof(struct sched_attr)` is `SCHED_ATTR_SIZE_VER1`
-/// (56): VER1 added `sched_util_min`/`sched_util_max`, which need uclamp
-/// support in the scheduler. NARF has none, so it reports VER0 — which is
-/// not a shortfall in the ABI but a legitimate configuration of it. A
-/// modern caller passing 56 bytes with those fields ZERO is accepted
-/// (`copy_struct_from_user` ignores a zero tail); one that actually sets
-/// them gets -E2BIG, which is exactly what a pre-VER1 kernel answers and is
-/// how the caller learns to stop asking.
+/// published `struct sched_attr`, which every caller has at least.
 const SCHED_ATTR_SIZE_VER0: usize = 48;
-/// `SCHED_ATTR_SIZE_VER1` — named so the `SCHED_FLAG_UTIL_CLAMP` rule can
-/// cite the size it requires.
+/// `SCHED_ATTR_SIZE_VER1`: with `sched_util_min` and `sched_util_max`.
 const SCHED_ATTR_SIZE_VER1: usize = 56;
-/// The largest `sched_attr` this kernel understands.
-const SCHED_ATTR_SIZE: usize = SCHED_ATTR_SIZE_VER0;
+/// `sizeof(struct sched_attr)`: the largest this kernel understands.
+const SCHED_ATTR_SIZE: usize = SCHED_ATTR_SIZE_VER1;
 
 /// `include/uapi/asm-generic/resource.h`.
 const RLIMIT_RTPRIO: usize = 14;
@@ -225,21 +218,6 @@ const DL_PERIOD_MAX_NS: u64 = (1u64 << 22) * 1000;
 const DL_PERIOD_MIN_NS: u64 = 100 * 1000;
 /// `kernel/sched/sched.h::DL_SCALE`.
 const DL_SCALE: u32 = 10;
-/// `kernel/sched/sched.h::BW_SHIFT`.
-const BW_SHIFT: u32 = 20;
-/// `dl_b->bw` = `to_ratio(global_rt_period(), global_rt_runtime())`
-/// over the live RT sysctls; `-1` runtime is `RUNTIME_INF`, a full
-/// CPU of bandwidth per online CPU.
-fn dl_bw() -> u64 {
-    let runtime_us = narf_scheduler::tunables::rt_runtime_us();
-    if runtime_us < 0 {
-        return 1u64 << BW_SHIFT;
-    }
-    dl_to_ratio(
-        narf_scheduler::tunables::rt_period_us().saturating_mul(1000),
-        (runtime_us as u64).saturating_mul(1000),
-    )
-}
 
 /// The scheduling half of one task's `task_struct`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -268,6 +246,14 @@ impl SchedState {
         dl_flags: 0,
         custom_slice: 0,
     };
+
+    /// `p->dl.dl_bw`, 0 for a task that is no deadline task.
+    fn dl_bandwidth(&self) -> u64 {
+        if !dl_policy(self.policy) {
+            return 0;
+        }
+        narf_scheduler::deadline::to_ratio(self.dl_period, self.dl_runtime)
+    }
 }
 
 /// Sparse: an absent row is [`SchedState::DEFAULT`].
@@ -281,8 +267,9 @@ static SCHED_STATE_ROWS: AtomicUsize = AtomicUsize::new(0);
 pub fn sched_param_init() {
     let rows = SCHED_STATE_TABLE.lock().replace(BTreeMap::new());
     SCHED_STATE_ROWS.store(0, Ordering::Release);
-    for task in rows.unwrap_or_default().into_keys() {
+    for (task, state) in rows.unwrap_or_default() {
         crate::futex_pi::set_normal_priority(task, 0);
+        narf_scheduler::deadline::give_back(state.dl_bandwidth());
     }
 }
 
@@ -350,6 +337,10 @@ pub(crate) fn rt_mutex_setprio(task: u64) -> bool {
 /// scheduled, so its scheduler record stays and goes with its slot.
 fn sched_state_release(task: u64, parks: bool) {
     let _update = SCHED_UPDATES.lock();
+    let bandwidth = read_sched_state(task).dl_bandwidth();
+    if bandwidth != 0 {
+        narf_scheduler::deadline::leave(narf_scheduler::TaskId(task), bandwidth);
+    }
     if !parks {
         narf_scheduler::release_user_scheduling(narf_scheduler::TaskId(task));
     }
@@ -494,19 +485,12 @@ fn task_slice_ns(state: &SchedState) -> u64 {
     }
 }
 
-/// `kernel/sched/sched.h::to_ratio(period, runtime)`.
-fn dl_to_ratio(period: u64, runtime: u64) -> u64 {
-    if period == 0 {
-        return 0;
-    }
-    ((u128::from(runtime) << BW_SHIFT) / u128::from(period)) as u64
-}
-
-/// The kernel-side `struct sched_attr`, VER0 layout:
+/// The kernel-side `struct sched_attr`, VER1 layout:
 ///
 /// ```text
 /// u32 size; u32 sched_policy; u64 sched_flags; s32 sched_nice;
 /// u32 sched_priority; u64 sched_runtime, sched_deadline, sched_period;
+/// u32 sched_util_min, sched_util_max;
 /// ```
 #[derive(Clone, Copy, Default)]
 struct SchedAttr {
@@ -520,6 +504,9 @@ struct SchedAttr {
     runtime: u64,
     deadline: u64,
     period: u64,
+    /// `__u32` on the wire, where -1 asks for the default.
+    util_min: u32,
+    util_max: u32,
 }
 
 impl SchedAttr {
@@ -535,6 +522,17 @@ impl SchedAttr {
             runtime: u64_at(24),
             deadline: u64_at(32),
             period: u64_at(40),
+            util_min: u32_at(48),
+            util_max: u32_at(52),
+        }
+    }
+
+    /// What the flags say about the utilisation clamps.
+    fn clamps(&self) -> narf_scheduler::uclamp::ClampRequest {
+        let given = |flag: u64, value: u32| (self.flags & flag != 0).then_some(value as i32);
+        narf_scheduler::uclamp::ClampRequest {
+            min: given(SCHED_FLAG_UTIL_CLAMP_MIN, self.util_min),
+            max: given(SCHED_FLAG_UTIL_CLAMP_MAX, self.util_max),
         }
     }
 
@@ -548,6 +546,8 @@ impl SchedAttr {
         b[24..32].copy_from_slice(&self.runtime.to_ne_bytes());
         b[32..40].copy_from_slice(&self.deadline.to_ne_bytes());
         b[40..48].copy_from_slice(&self.period.to_ne_bytes());
+        b[48..52].copy_from_slice(&self.util_min.to_ne_bytes());
+        b[52..56].copy_from_slice(&self.util_max.to_ne_bytes());
         b
     }
 }
@@ -609,59 +609,18 @@ fn sched_dl_param_changed(state: &SchedState, attr: &SchedAttr) -> bool {
 }
 
 /// `kernel/sched/deadline.c::sched_dl_overflow` — `true` means the
-/// admission test FAILED (-EBUSY).
-///
-/// One root domain spanning every online CPU, so `dl_b->total_bw` is the
-/// sum over every SCHED_DEADLINE row and the capacity is
-/// `cap_scale(dl_b->bw, dl_bw_capacity(cpu))`: `bw * cpus` where the CPUs are
-/// equal, and less where some of them can do less.
-fn sched_dl_overflow(state: &SchedState, policy: i32, attr: &SchedAttr) -> bool {
-    let period = if attr.period != 0 {
-        attr.period
-    } else {
-        attr.deadline
-    };
-    let new_bw = if dl_policy(policy) {
-        dl_to_ratio(period, attr.runtime)
-    } else {
-        0
-    };
-    let old_bw = if dl_policy(state.policy) {
-        dl_to_ratio(state.dl_period, state.dl_runtime)
-    } else {
-        0
-    };
+/// admission test FAILED (-EBUSY). Otherwise the scheduler holds the new
+/// bandwidth for `task` in place of the old one. One root domain spans every
+/// online CPU.
+fn sched_dl_overflow(task: u64, state: &SchedState, new: &SchedState) -> bool {
+    let (old_bw, new_bw) = (state.dl_bandwidth(), new.dl_bandwidth());
     // "!deadline task may carry old deadline bandwidth"
-    if new_bw == old_bw && dl_policy(state.policy) {
+    let same = new_bw == old_bw && dl_policy(state.policy);
+    // Leaving SCHED_DEADLINE always succeeds, and gives the bandwidth up later.
+    if same || !dl_policy(new.policy) {
         return false;
     }
-    let online = narf_scheduler::online_cpu_set().mask();
-    let cpus = narf_scheduler::cpu_capacity::total_capacity(&online);
-    let scale = u64::from(narf_scheduler::cpu_capacity::SCHED_CAPACITY_SCALE);
-    let capacity = dl_bw() * cpus.max(1) / scale;
-    let total_bw: u64 = SCHED_STATE_TABLE
-        .lock()
-        .as_ref()
-        .map(|m| {
-            m.values()
-                .filter(|st| dl_policy(st.policy))
-                .map(|st| dl_to_ratio(st.dl_period, st.dl_runtime))
-                .sum()
-        })
-        .unwrap_or(0);
-    // `__dl_overflow`: `cap_scale(dl_b->bw, cap) < total_bw - old_bw + new_bw`.
-    let overflows = |old: u64| capacity < total_bw - old + new_bw;
-    match (dl_policy(policy), dl_policy(state.policy)) {
-        // Entering SCHED_DEADLINE.
-        (true, false) => overflows(0),
-        // Changing an existing reservation.
-        (true, true) => overflows(old_bw),
-        // Leaving SCHED_DEADLINE always succeeds.
-        (false, true) => false,
-        // `err = -1` falls through when neither side is a deadline policy;
-        // callers only ask when one is.
-        (false, false) => true,
-    }
+    !narf_scheduler::deadline::admit(narf_scheduler::TaskId(task), old_bw, new_bw)
 }
 
 /// `kernel/sched/syscalls.c::is_nice_reduction` — may `task` hold `nice`
@@ -780,9 +739,11 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
     if attr.flags & SCHED_FLAG_SUGOV != 0 {
         return Err(EINVAL);
     }
-    // `uclamp_validate` without CONFIG_UCLAMP_TASK.
-    if attr.flags & SCHED_FLAG_UTIL_CLAMP != 0 {
-        return Err(EOPNOTSUPP);
+    // "Update task specific 'requested' clamps".
+    let clamps = attr.clamps();
+    if !clamps.is_empty() {
+        narf_scheduler::uclamp::validate(narf_scheduler::TaskId(task), &clamps)
+            .map_err(|_| EINVAL)?;
     }
 
     // "If not changing anything there's no need to proceed further, but
@@ -797,7 +758,7 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
         } else {
             false
         };
-        if !changed {
+        if !changed && clamps.is_empty() {
             apply_user_scheduling(task, &state, read_nice(task))?;
             write_sched_state(
                 task,
@@ -819,8 +780,20 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
             return Err(EPERM);
         }
     }
-    if (dl_policy(policy) || dl_policy(state.policy)) && sched_dl_overflow(&state, policy, attr) {
-        return Err(EBUSY);
+
+    let id = narf_scheduler::TaskId(task);
+    // "Keep" is meant of all that `__setscheduler_params` sets: the policy that
+    // came with the call has been checked, and is left alone as well.
+    if attr.flags & SCHED_FLAG_KEEP_PARAMS != 0 {
+        write_sched_state(
+            task,
+            SchedState {
+                reset_on_fork,
+                ..state
+            },
+        );
+        narf_scheduler::uclamp::set_scheduler(id, &clamps);
+        return Ok(());
     }
 
     // `__setscheduler_params`. SCHED_DEADLINE is admitted here and
@@ -856,16 +829,30 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
             };
         }
     }
+    if sched_dl_overflow(task, &state, &next) {
+        return Err(EBUSY);
+    }
     let nice = if fair_policy(policy) {
         attr.nice
     } else {
         read_nice(task)
     };
-    apply_user_scheduling(task, &next, nice)?;
+    if let Err(error) = apply_user_scheduling(task, &next, nice) {
+        if dl_policy(policy) {
+            // It keeps what it had.
+            narf_scheduler::deadline::exchange(next.dl_bandwidth(), state.dl_bandwidth());
+        }
+        return Err(error);
+    }
     if fair_policy(policy) {
         let _ = write_nice_raw(task, nice);
     }
     write_sched_state(task, next);
+    narf_scheduler::uclamp::set_scheduler(id, &clamps);
+    if dl_policy(state.policy) && !dl_policy(policy) {
+        // `switched_from_dl`.
+        narf_scheduler::deadline::leave(narf_scheduler::TaskId(task), state.dl_bandwidth());
+    }
     Ok(())
 }
 
@@ -944,7 +931,8 @@ fn sched_fork_denied(parent: u64) -> bool {
 /// current->static_prio`) — unless `reset_on_fork` is set, in which case an
 /// RT/DL parent's child restarts as SCHED_NORMAL at nice 0, a fair parent's
 /// child loses only a negative nice and any custom slice, and the flag itself
-/// is consumed.
+/// is consumed. The utilisation clamps of the parent come along, or none with
+/// `reset_on_fork` (`uclamp_fork`).
 ///
 /// Nice is per-thread (NICE_TABLE is keyed by task), so this applies to
 /// CLONE_THREAD children exactly as to new processes.
@@ -952,7 +940,8 @@ fn sched_fork(parent: u64, child: u64) {
     let _update = SCHED_UPDATES.lock();
     let mut nice = read_nice(parent);
     let mut st = read_sched_state(parent);
-    if st.reset_on_fork {
+    let reset = st.reset_on_fork;
+    if reset {
         if dl_policy(st.policy) || rt_policy(st.policy) {
             st = SchedState::DEFAULT;
             nice = 0;
@@ -966,6 +955,11 @@ fn sched_fork(parent: u64, child: u64) {
     // explicitly delegated per-CPU grants and inherits before it can run.
     apply_user_scheduling_from(child, &st, nice, Some(parent))
         .expect("registered fork child must inherit its parent's scheduling grant");
+    narf_scheduler::uclamp::fork(
+        narf_scheduler::TaskId(parent),
+        narf_scheduler::TaskId(child),
+        reset,
+    );
     if st != SchedState::DEFAULT {
         write_sched_state(child, st);
     }
@@ -974,13 +968,26 @@ fn sched_fork(parent: u64, child: u64) {
     }
 }
 
-/// An exec by the thread `from` goes on as the task `to`: same policy, priority
-/// and nice. Nothing is forked, so `reset_on_fork` neither acts nor is spent.
+/// An exec by the thread `from` goes on as the task `to`: same policy, priority,
+/// nice and clamps. Nothing is forked, so `reset_on_fork` neither acts nor is spent.
 fn sched_exec_adopt(from: u64, to: u64) {
     let _update = SCHED_UPDATES.lock();
     let (st, nice) = (read_sched_state(from), read_nice(from));
+    let had = read_sched_state(to).dl_bandwidth();
     if apply_user_scheduling_from(to, &st, nice, Some(from)).is_ok() {
+        if had != 0 {
+            narf_scheduler::deadline::leave(narf_scheduler::TaskId(to), had);
+        }
         write_sched_state(to, st);
         let _ = write_nice_raw(to, nice);
+        narf_scheduler::uclamp::fork(
+            narf_scheduler::TaskId(from),
+            narf_scheduler::TaskId(to),
+            false,
+        );
+        if dl_policy(st.policy) {
+            // The reservation goes on in `to`, and `from` has none to give up.
+            write_sched_state(from, SchedState { dl_runtime: 0, ..st });
+        }
     }
 }

@@ -7,10 +7,11 @@
 //   Original authors: Dirk Brandewie
 // Related Linux source: arch/x86/kernel/cpu/aperfmperf.c.
 // Linux kernel credits: see LICENSES.md.
-// Modified for NARF, 2026-12-24. intel_pstate_set_itmt_prio,
+// Modified for NARF, 2026-12-28. intel_pstate_set_itmt_prio,
 // hwp_get_cpu_scaling, hybrid_init_cpu_capacity_scaling,
-// hybrid_update_cpu_capacity_scaling and hybrid_get_capacity_perf are adapted
-// from that file. The ranking runs once when every CPU has its policy, instead
+// hybrid_update_cpu_capacity_scaling, hybrid_get_capacity_perf,
+// hybrid_active_power, hybrid_get_cost and hybrid_register_perf_domain are
+// adapted from that file. The ranking first runs when every CPU has its policy, instead
 // of CPU by CPU.
 
 //! What Intel's HWP tells the scheduler about the cores of a machine: which
@@ -28,24 +29,28 @@
 //! deterministic even approximately". `intel_pstate=no_cas` keeps the ranking.
 //!
 //! A CPU that comes online or back from a system sleep reads its capabilities
-//! again, and one that goes offline is left out: then the capacities are told
-//! anew (`hybrid_update_capacity`, `intel_pstate_hwp_offline`). The second does
-//! not happen today: the CPU's governor worker is bound to it, and
-//! `cpu_take_offline` refuses a CPU with a bound task.
+//! again, and so does one that interrupts because they changed
+//! ([`crate::hwp_notify`]). One that goes offline is left out. Each time the
+//! capacities and the ranking are told anew (`hybrid_update_capacity`,
+//! `intel_pstate_hwp_offline`, `intel_pstate_set_itmt_prio`).
 //!
-//! LINUX-GAP: the energy model that `hybrid_register_perf_domain` adds is not
-//! here (NARF has none), and neither is the HWP interrupt, after which Linux
-//! reads the capabilities again (`intel_pstate_notify_work`).
+//! With the capacities each CPU gets an artificial energy model
+//! ([`crate::energy_model`], `hybrid_register_perf_domain`), after which tasks
+//! fill the low-power E cores first, then the E cores and then the P cores. It
+//! is used while the governor is schedutil.
 
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_arch::x86_64::msr::rdmsr_safe_on_cpu;
+use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::{cpu_type, CpuType, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 
 use crate::cpufreq_extra::PerfCaps;
+use crate::energy_model::{self, ActivePower, Source, EM_MAX_POWER};
 
 const MSR_PLATFORM_INFO: u32 = 0xce;
 
@@ -56,6 +61,10 @@ const HYBRID_ADL: u32 = 78_741;
 const HYBRID_MTL: u32 = 80_000;
 const HYBRID_LNL: u32 = 86_957;
 
+/// `HYBRID_EM_STATE_COUNT`: 40%, 60%, 80% and 100% of the capacity. The
+/// "frequencies" are 2 to 5.
+const EM_STATES: usize = 4;
+
 /// `CPPC_MAX_PERF`: what some overclocked systems report for every CPU.
 const CPPC_MAX_PERF: u64 = 0xff;
 
@@ -64,7 +73,6 @@ const CPPC_MAX_PERF: u64 = 0xff;
 pub(crate) struct HwpPerf {
     pub(crate) cpu: u32,
     pub(crate) highest: u8,
-    pub(crate) guaranteed: u8,
 }
 
 /// What is known of the online CPUs.
@@ -94,14 +102,18 @@ impl HwpCpus {
 
 /// `cpu->pstate.max_pstate_physical`: the performance at which MPERF counts.
 static BASE_PERF: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+/// Every CPU has its policy, or will not get one: they can be ranked.
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// They have been ranked once.
+static RANKED: AtomicBool = AtomicBool::new(false);
 /// `hybrid_max_perf_cpu` is set: the scheduler knows the CPUs' capacities.
 static CAPACITIES: AtomicBool = AtomicBool::new(false);
 /// `hybrid_capacity_lock`: who tells the scheduler reads what the CPUs reach
 /// under it, so that the last one to tell has read the last state.
 static LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
-/// A CPU has gone offline since the scheduler was told.
-static STALE: AtomicBool = AtomicBool::new(false);
+/// `sched_itmt_work`: rank the CPUs. In a task of its own, as that asks the
+/// firmware and every CPU, and never twice at a time.
+static RANK: WorkStruct = WorkStruct::new(WorkFn::Sync(rank_work));
 
 /// `intel_hybrid_scaling_factor`, by model of family 6.
 fn hybrid_scaling_factor(family: u32, model: u32) -> Option<u32> {
@@ -150,13 +162,12 @@ fn itmt_prio(hwp: HwpPerf, cppc: Option<&PerfCaps>) -> i32 {
         .unwrap_or(i32::from(hwp.highest))
 }
 
-/// `hybrid_get_capacity_perf`.
-fn capacity_perf(hwp: &HwpPerf, no_turbo: bool) -> u32 {
-    u32::from(if no_turbo {
-        hwp.guaranteed
-    } else {
-        hwp.highest
-    })
+/// `hybrid_get_capacity_perf`. `base`: [`BASE_PERF`] of the CPU.
+fn capacity_perf(hwp: &HwpPerf, no_turbo: bool, base: u32) -> u32 {
+    match no_turbo {
+        true => base,
+        false => u32::from(hwp.highest),
+    }
 }
 
 /// `intel_pstate=no_cas`.
@@ -167,40 +178,63 @@ fn capacities_forbidden(cmdline: &str) -> bool {
 }
 
 /// A CPU has its HWP policy, or will not get one. Once that is known of all, rank
-/// them, in a task of its own (`sched_itmt_work`): that asks the firmware and
-/// every CPU.
+/// them.
 pub(crate) fn cpu_online() {
     let cpus = crate::cpufreq::hwp_cpus();
-    if cpus.awaited == 0 && !cpus.perfs.is_empty() && !STARTED.swap(true, Ordering::AcqRel) {
-        narf_scheduler::spawn(async move { rank(&cpus) });
+    if cpus.awaited == 0 && !cpus.perfs.is_empty() {
+        STARTED.store(true, Ordering::Release);
+        cpu_changed();
     }
 }
 
-/// `intel_pstate_set_itmt_prio` for each CPU, and
-/// `hybrid_init_cpu_capacity_scaling`.
-fn rank(cpus: &HwpCpus) {
-    if cpus.left_out != 0 {
-        let _ = writeln!(
-            narf_console::Writer,
-            "  cpufreq: {} CPUs without an HWP policy are not ranked",
-            cpus.left_out
-        );
+/// A CPU has come online, or has other HWP capabilities than before: tell the
+/// scheduler what it reaches, and rank the CPUs again.
+pub(crate) fn cpu_changed() {
+    refresh();
+    if STARTED.load(Ordering::Acquire) {
+        // SAFETY: `RANK` is a static.
+        unsafe { schedule_work(&RANK) };
     }
-    let cpus = &cpus.perfs;
+}
+
+fn rank_work(_: WorkRef) {
+    let cpus = crate::cpufreq::hwp_cpus();
+    if !RANKED.swap(true, Ordering::AcqRel) {
+        return rank(&cpus);
+    }
     let caps = crate::cpufreq_extra::cpc_perf_caps_by_msr();
-    let caps_of = |cpu: u32| {
-        caps.iter()
-            .find(|(at, _)| *at == cpu as usize)
-            .map(|(_, caps)| caps)
-    };
+    let (lowest, highest) = set_itmt_prios(&cpus.perfs, &caps);
+    if CAPACITIES.load(Ordering::Acquire) {
+        // One may be online for the first time.
+        find_base_perfs(&cpus.perfs, &caps);
+        refresh();
+    } else if highest > lowest {
+        narf_scheduler::sched_set_itmt_support();
+    }
+}
+
+/// What the firmware says of a CPU.
+fn caps_of(caps: &[(usize, PerfCaps)], cpu: u32) -> Option<&PerfCaps> {
+    caps.iter()
+        .find(|(at, _)| *at == cpu as usize)
+        .map(|(_, caps)| caps)
+}
+
+/// `intel_pstate_set_itmt_prio` for each CPU. The lowest and the highest rank.
+fn set_itmt_prios(cpus: &[HwpPerf], caps: &[(usize, PerfCaps)]) -> (i32, i32) {
     let (mut lowest, mut highest) = (i32::MAX, i32::MIN);
     for &hwp in cpus {
-        let prio = itmt_prio(hwp, caps_of(hwp.cpu));
+        let prio = itmt_prio(hwp, caps_of(caps, hwp.cpu));
         narf_scheduler::sched_set_itmt_core_prio(prio, hwp.cpu);
         lowest = lowest.min(prio);
         highest = highest.max(prio);
     }
-    // `hybrid_init_cpu_capacity_scaling`.
+    (lowest, highest)
+}
+
+/// `max_pstate_physical` of each CPU. Whether a step of performance is not the
+/// same kHz on all of them (`hwp_is_hybrid`).
+fn find_base_perfs(cpus: &[HwpPerf], caps: &[(usize, PerfCaps)]) -> bool {
     let (family, model) = crate::cpufreq_extra::family_model();
     let factor = hybrid_scaling_factor(family, model);
     // SAFETY: CPUID is always defined in kernel mode; leaf 7 is read only if it
@@ -211,14 +245,33 @@ fn rank(cpus: &HwpCpus) {
     };
     let mut hwp_is_hybrid = false;
     for hwp in cpus {
-        let scaling = cpu_scaling(factor, hybrid, cpu_type(hwp.cpu), caps_of(hwp.cpu));
+        let scaling = cpu_scaling(factor, hybrid, cpu_type(hwp.cpu), caps_of(caps, hwp.cpu));
         hwp_is_hybrid |= scaling != CORE_SCALING;
-        let info = rdmsr_safe_on_cpu(hwp.cpu, MSR_PLATFORM_INFO).unwrap_or(0);
+        // It may have gone offline.
+        let Ok(info) = rdmsr_safe_on_cpu(hwp.cpu, MSR_PLATFORM_INFO) else {
+            continue;
+        };
         let ratio = (info >> 8) as u32 & 0xff;
         if let Some(base) = BASE_PERF.get(hwp.cpu as usize) {
             base.store(base_perf(ratio, scaling), Ordering::Relaxed);
         }
     }
+    hwp_is_hybrid
+}
+
+/// Rank the CPUs for the first time, and `hybrid_init_cpu_capacity_scaling`.
+fn rank(cpus: &HwpCpus) {
+    if cpus.left_out != 0 {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  cpufreq: {} CPUs without an HWP policy are not ranked",
+            cpus.left_out
+        );
+    }
+    let cpus = &cpus.perfs;
+    let caps = crate::cpufreq_extra::cpc_perf_caps_by_msr();
+    let (lowest, highest) = set_itmt_prios(cpus, &caps);
+    let hwp_is_hybrid = find_base_perfs(cpus, &caps);
     // `cpu_smt_possible`.
     let smt = narf_scheduler::current().smt_active();
     let by_capacity = hwp_is_hybrid && !smt && !capacities_forbidden(narf_boot::cmdline());
@@ -245,37 +298,81 @@ pub(crate) fn refresh() {
     if !CAPACITIES.load(Ordering::Acquire) {
         return;
     }
-    let _lock = LOCK.lock();
-    STALE.store(false, Ordering::Release);
-    let cpus = crate::cpufreq::hwp_cpus();
-    tell_capacities(&cpus.perfs, crate::cpufreq_boost::no_turbo());
-}
-
-/// A CPU goes offline. Callable from anywhere: the next governor tick of another
-/// CPU does the work.
-pub(crate) fn note_offline() {
-    STALE.store(true, Ordering::Release);
-}
-
-/// [`refresh`] if a CPU went offline.
-pub(crate) fn refresh_if_stale() {
-    if STALE.load(Ordering::Relaxed) {
-        refresh();
+    let no_turbo = crate::cpufreq_boost::no_turbo();
+    let cpus = {
+        let _lock = LOCK.lock();
+        let cpus = crate::cpufreq::hwp_cpus().perfs;
+        tell_capacities(&cpus, no_turbo);
+        cpus
+    };
+    // `hybrid_register_all_perf_domains` and `hybrid_update_perf_domain`, unless
+    // no CPU reports any performance. They look at the capacities themselves,
+    // so a refresh on another CPU does not disturb them.
+    let base_of = |cpu: u32| BASE_PERF[cpu as usize].load(Ordering::Relaxed);
+    if cpus
+        .iter()
+        .all(|hwp| capacity_perf(hwp, no_turbo, base_of(hwp.cpu)) == 0)
+    {
+        return;
     }
+    for hwp in &cpus {
+        match energy_model::registered(hwp.cpu) {
+            true => energy_model::adjust_cpu_capacity(hwp.cpu),
+            false => register_perf_domain(hwp.cpu),
+        }
+    }
+}
+
+/// `hybrid_active_power`: nothing is known of the power.
+fn active_power(frequency: u64) -> Option<ActivePower> {
+    Some(ActivePower {
+        power: EM_MAX_POWER,
+        frequency: if frequency == 0 { 2 } else { frequency },
+    })
+}
+
+/// `hybrid_get_cost`. CPUs of one type fill up together. Those with the low
+/// power E cores' cost, which have no L3 cache, come first. From 60% of their
+/// capacity on the E cores cost no more, and the P cores follow them in the same
+/// way.
+fn em_cost(kind: CpuType, has_l3: bool, frequency: u64) -> u64 {
+    match kind {
+        CpuType::Atom => frequency + u64::from(has_l3),
+        _ => frequency + 2,
+    }
+}
+
+/// `hybrid_register_perf_domain`: each CPU is a domain of its own.
+fn register_perf_domain(cpu: u32) {
+    let kind = cpu_type(cpu);
+    let has_l3 = narf_arch::x86_64::cache_topology::cpu_caches(cpu as usize)
+        .iter()
+        .any(|cache| cache.geometry.level == 3);
+    let cost = |frequency: u64| Some(em_cost(kind, has_l3, frequency));
+    let source = Source {
+        nr_states: EM_STATES,
+        active_power: &active_power,
+        get_cost: Some(&cost),
+        microwatts: false,
+        set_inefficient: None,
+    };
+    let cpus = CpuMask::single(cpu as usize);
+    // It says itself why it does not work.
+    let _ = energy_model::register_perf_domain_no_update(cpu, &cpus, &source);
 }
 
 /// `hybrid_update_cpu_capacity_scaling`.
 fn tell_capacities(cpus: &[HwpPerf], no_turbo: bool) {
     use narf_scheduler::cpu_capacity::{rebuild_sched_domains, set_cpu_capacity};
-    let most = cpus.iter().map(|hwp| capacity_perf(hwp, no_turbo)).max();
-    let most = most.unwrap_or(0);
+    let base_of = |cpu: u32| BASE_PERF[cpu as usize].load(Ordering::Relaxed);
+    let perf_of = |hwp: &HwpPerf| capacity_perf(hwp, no_turbo, base_of(hwp.cpu));
+    let most = cpus.iter().map(perf_of).max().unwrap_or(0);
     let mut known = cpus.iter().peekable();
     for cpu in 0..narf_lib::smp::cpu_count().min(MAX_CPUS as u32) {
         let (perf, of, ratio) = match known.next_if(|hwp| hwp.cpu == cpu) {
             Some(hwp) if most != 0 => {
-                let perf = capacity_perf(hwp, no_turbo);
-                let base = BASE_PERF[cpu as usize].load(Ordering::Relaxed);
-                (perf, most, (perf << 10).checked_div(base))
+                let perf = perf_of(hwp);
+                (perf, most, (perf << 10).checked_div(base_of(cpu)))
             }
             // `hybrid_clear_cpu_capacity`: no CPU reports any performance.
             Some(_) => (1, 1, Some(1 << 10)),
@@ -324,7 +421,6 @@ mod tests {
         let hwp = HwpPerf {
             cpu: 3,
             highest: 62,
-            guaranteed: 40,
         };
         let cppc = |highest_perf: u64| PerfCaps {
             highest_perf,
@@ -336,8 +432,8 @@ mod tests {
         {
             return TestResult::Fail("the rank is not CPPC's, or HWP's where that says nothing");
         }
-        if capacity_perf(&hwp, false) != 62 || capacity_perf(&hwp, true) != 40 {
-            return TestResult::Fail("without turbo a CPU reaches its guaranteed performance");
+        if capacity_perf(&hwp, false, 40) != 62 || capacity_perf(&hwp, true, 40) != 40 {
+            return TestResult::Fail("without turbo a CPU reaches its base performance");
         }
         // One is not ready yet, and one will never be.
         let mut cpus = HwpCpus::default();
@@ -356,4 +452,28 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/hybrid", smoke_intel_hwp_ranks_cores);
+
+    /// `hybrid_active_power` and `hybrid_get_cost`: the four states of a low
+    /// power E core, an E core and a P core.
+    fn smoke_intel_hybrid_energy_costs_match_linux() -> TestResult {
+        let mut states = [0; EM_STATES];
+        let mut from = 0;
+        for state in &mut states {
+            let Some(at) = active_power(from).filter(|at| at.power == EM_MAX_POWER) else {
+                return TestResult::Fail("a state has no power, or the wrong one");
+            };
+            *state = at.frequency;
+            from = at.frequency + 1;
+        }
+        let costs = |kind, has_l3| states.map(|state| em_cost(kind, has_l3, state));
+        if states != [2, 3, 4, 5]
+            || costs(CpuType::Atom, false) != [2, 3, 4, 5]
+            || costs(CpuType::Atom, true) != [3, 4, 5, 6]
+            || costs(CpuType::Core, true) != [4, 5, 6, 7]
+        {
+            return TestResult::Fail("the states or their costs are not Linux's");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/hybrid", smoke_intel_hybrid_energy_costs_match_linux);
 }

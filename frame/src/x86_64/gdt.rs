@@ -454,21 +454,18 @@ pub fn guard_ist_stacks() {
         tss = core::ptr::addr_of_mut!(TSS);
     }
     for i in 0..IST_COUNT {
-        let Ok(stack) = super::tcb::alloc_trap_stack(IST_STACK_BYTES) else {
+        let exception = narf_memory::kstack::CpuStack::Exception;
+        let Ok((_, top)) = super::tcb::own_trap_stack(exception, i, IST_STACK_BYTES) else {
             return; // keep the remaining boot-time stacks
         };
-        let base = stack.base();
-        let top = stack.top() & !0xF;
-        core::mem::forget(stack); // per-CPU, lives as long as the CPU
-                                  // SAFETY: `tss` is this CPU's live TSS; `ist[i]` is at byte offset
-                                  // 36 + 8 i (packed, so unaligned write), read by the CPU on IST entry.
+        // SAFETY: `tss` is this CPU's live TSS; `ist[i]` is at byte offset
+        // 36 + 8 i (packed, so unaligned write), read by the CPU on IST entry.
         unsafe {
             tss.cast::<u8>()
                 .add(36 + i * 8)
                 .cast::<u64>()
                 .write_unaligned(top);
         }
-        narf_memory::kstack::set_cpu_stack(narf_memory::kstack::CpuStack::Exception, i, base, top);
     }
 }
 
@@ -486,13 +483,10 @@ pub fn guard_ist_stacks() {
 /// here, the stack still works, it is just unguarded).
 pub fn guard_rsp0_stack() {
     use core::sync::atomic::Ordering;
-    let Ok(stack) = super::tcb::alloc_trap_stack(KERNEL_RSP0_BYTES) else {
+    let entry = narf_memory::kstack::CpuStack::Entry;
+    let Ok((_, top)) = super::tcb::own_trap_stack(entry, 0, KERNEL_RSP0_BYTES) else {
         return;
     };
-    let base = stack.base();
-    let top = stack.top() & !0xF;
-    core::mem::forget(stack); // per-CPU baseline, lives as long as the CPU
-    narf_memory::kstack::set_cpu_stack(narf_memory::kstack::CpuStack::Entry, 0, base, top);
     let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
     let old = KERNEL_STACK_BASELINE
         .get(cpu)
@@ -501,8 +495,9 @@ pub fn guard_rsp0_stack() {
     // The live entry target is the boot baseline (or was never
     // captured, in which case gs:[8] still names it): retarget both
     // entry slots at the guarded stack. A live per-task target
-    // (old != 0 and gs:[8] != old) keeps running on its own stack.
-    if old == 0 || super::percpu::kernel_stack_top() == old {
+    // (old != 0 and gs:[8] != old) keeps running on its own stack. A CPU
+    // that was off has its baseline still, and a boot stack in both slots.
+    if old == 0 || old == top || super::percpu::kernel_stack_top() == old {
         // SAFETY: CPL=0 with kernel GS (boot / AP bring-up, as the
         // other guard steps); `top` is the guarded stack just leaked.
         unsafe {
@@ -576,7 +571,7 @@ const _: () = {
 };
 
 /// Install a per-AP GDT + TSS on the calling CPU. Allocates this AP's
-/// own `ApCpuBlock` (leaked — lives forever), points `TSS.rsp0` and
+/// own `ApCpuBlock` when it first starts (leaked — lives forever), points `TSS.rsp0` and
 /// the IST entries at this CPU's stacks, then `LGDT` + reloads
 /// the data segments + `LTR`. Returns the top of this CPU's `rsp0`
 /// stack so the caller can mirror it into `PerCpu.kernel_stack_top`
@@ -591,20 +586,33 @@ const _: () = {
 /// into `IA32_GS_BASE`.
 ///
 /// # Safety
-/// Must run once per AP, in kernel mode with IRQs masked, after the
-/// global allocator is up. The returned stack top stays valid for the
-/// lifetime of the system (the block is leaked).
+/// Must run once each time an AP starts, in kernel mode with IRQs masked, after
+/// the global allocator is up. The returned stack top stays valid for the
+/// lifetime of the system (the block is leaked, and used again by an AP that
+/// was off).
 pub unsafe fn init_ap() -> (u64, u64, u64, u64) {
     use alloc::alloc::{alloc_zeroed, Layout};
 
+    let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
     let layout = Layout::new::<ApCpuBlock>();
-    // SAFETY: non-zero-size layout; global allocator is up by AP
-    // bring-up (heap promoted to slab before start_aps).
-    let block = unsafe { alloc_zeroed(layout) } as *mut ApCpuBlock;
+    // A CPU that was off has its block already.
+    let own = TSS_PTRS
+        .get(cpu)
+        .map(|slot| slot.load(core::sync::atomic::Ordering::Acquire))
+        .filter(|tss| !tss.is_null());
+    let block = match own {
+        Some(tss) => tss
+            .cast::<u8>()
+            .wrapping_sub(core::mem::offset_of!(ApCpuBlock, tss)),
+        // SAFETY: non-zero-size layout; global allocator is up by AP
+        // bring-up (heap promoted to slab before start_aps).
+        None => unsafe { alloc_zeroed(layout) },
+    } as *mut ApCpuBlock;
     assert!(!block.is_null(), "AP per-CPU block allocation failed");
 
-    // SAFETY: `block` is a fresh, uniquely-owned, zeroed allocation
-    // sized for `ApCpuBlock`; all field writes below stay in bounds.
+    // SAFETY: `block` is this CPU's own allocation for good, zeroed when it was
+    // made and sized for `ApCpuBlock`; all field writes below stay in bounds, and
+    // the CPU, which has just started, uses none of them yet.
     unsafe {
         let tss_ptr = core::ptr::addr_of_mut!((*block).tss).cast::<u8>();
 
@@ -639,7 +647,6 @@ pub unsafe fn init_ap() -> (u64, u64, u64, u64) {
         // Record THIS AP's TSS pointer (keyed by logical id, set in TSC_AUX by
         // `_ap_start_rust` before this call) so `set_kernel_rsp0` retargets the
         // AP's own TSS, not the static BSP one, on per-task kernel-stack updates.
-        let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
         if let Some(slot) = TSS_PTRS.get(cpu) {
             slot.store(
                 core::ptr::addr_of_mut!((*block).tss),

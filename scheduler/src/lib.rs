@@ -102,13 +102,16 @@ mod cache_tests;
 pub mod cgroup;
 mod core_sched;
 pub mod cpu_capacity;
+pub mod cpu_hotplug;
 pub mod cpu_lifecycle;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
 mod cputime_tests;
+pub mod deadline;
 pub mod domain_scope;
 pub mod donation;
 pub mod eevdf;
+pub mod energy;
 mod fork_balance;
 pub mod frame_close;
 pub mod isolation;
@@ -127,6 +130,7 @@ pub mod task_trace;
 pub mod tcb;
 mod topology;
 pub mod tunables;
+pub mod uclamp;
 pub mod unwind;
 mod user_policy;
 mod wake_affine;
@@ -210,10 +214,10 @@ pub use topology::{
 };
 pub use user_policy::{
     alloc_user_task_id, core_sched_cookie, core_sched_create, core_sched_exec, core_sched_fork,
-    core_sched_set_group, core_sched_share, inherit_user_scheduling, release_user_scheduling,
-    set_user_scheduling, take_dl_overrun, user_scheduling, user_task_cputime,
-    yield_user_scheduling, DeadlineParams, UserPolicy, UserScheduling, UserSchedulingAuthority,
-    UserSchedulingError,
+    core_sched_set_group, core_sched_share, current_is_deadline, inherit_user_scheduling,
+    release_user_scheduling, set_user_scheduling, take_dl_overrun, user_scheduling,
+    user_task_cputime, yield_user_scheduling, DeadlineParams, UserPolicy, UserScheduling,
+    UserSchedulingAuthority, UserSchedulingError,
 };
 
 // re-export the Invoke rights marker for callers who need to type a
@@ -1112,6 +1116,10 @@ impl Drop for TaskSlot {
         TOTAL_TASKS.fetch_sub(1, Ordering::Relaxed);
         // Whatever path removed the slot, it no longer shapes a run queue.
         retire_class_fifo_shape(self);
+        // Nor does it ask anything of a CPU, though its account may be read on.
+        if let Some(cputime) = self.awake.cputime.as_deref() {
+            uclamp::note_exit(&cputime.clamps);
+        }
         // The task's user reference, unless its exit already gave it up
         // (`exit_mm`). The registry entry, not `addr_space`, is the one
         // `scheduler_attach_user_task` paired with: an exec moves it at once,
@@ -1579,19 +1587,18 @@ pub(crate) fn take_wake_next(cpu: u32) -> u64 {
 }
 
 /// Master switch for running *user* tasks on multiple CPUs. Off by
-/// default. Boot flips it on ONLY when cross-CPU TLB shootdown is
-/// wired (x2APIC active → the `invlpg_global` broadcast hook is
-/// installed), which is the soundness prerequisite: a thread group
-/// sharing an address space across cores needs every munmap /
-/// mprotect / madvise / COW-resolve to invalidate peer TLBs. Under
-/// xAPIC fallback the hook is absent, so this stays off and user
+/// default. Boot flips it on once APs are online and every munmap /
+/// mprotect / madvise / COW-resolve invalidates peer TLBs, which a thread
+/// group sharing an address space across cores needs: by the shootdown
+/// IPI on x86_64 (the `invlpg_global` broadcast hook), by the broadcast
+/// `TLBI` on aarch64. While it is off user
 /// tasks remain BOOT-pinned (see [`TaskSpec::user_task`] and the
 /// `addr_space` floor in `steal::StealStrategy::allow_steal`).
 static USER_SMP_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Enable user-task SMP (migration + AP initial placement). Call once
-/// at boot, after confirming the TLB-shootdown broadcast hook is
-/// installed (x2APIC) and APs are online. Idempotent.
+/// at boot, when TLB invalidations reach other CPUs and APs are online.
+/// Idempotent.
 pub fn enable_user_task_smp() {
     USER_SMP_ENABLED.store(true, Ordering::Release);
 }
@@ -1942,6 +1949,10 @@ pub(crate) struct WakeCell {
     /// ([`DeadlineParams::needed_capacity`]), 0 for every other task. Written
     /// with `rt_priority`, for the same reader.
     dl_capacity: AtomicU32,
+    /// A wake left the task on its CPU without asking [`energy`] for a better
+    /// one: with interrupts masked, or because it could not be moved from there.
+    /// Its activation asks ([`energy_enqueue_target`]).
+    unplaced: AtomicBool,
     /// Excludes executor dispatch/work stealing while another task is directly
     /// running this continuation. Protected by the home run-queue lock when it
     /// transitions false->true; cleared before control returns to the executor.
@@ -2369,7 +2380,7 @@ fn direct_handoff_slot_eligible(slot: &TaskSlot, destination: CpuId) -> bool {
         && slot.spec.affinity.allowed.contains(destination)
         && slot.spec.class == SchedClass::Default
         && slot.spec.priority == Priority::NORMAL
-        && slot.spec.cgroup.is_default()
+        && slot.spec.cgroup.runs_as_default()
         && slot.spec.budget == ResourceBudget::unthrottled()
         && slot.spec.budget_cap.is_none()
         && slot.donation.is_none()
@@ -2398,6 +2409,8 @@ fn sync_wake_affine_wanted(source: usize, current: usize, wakee: &WakeCell) -> b
         && sync_wake_affine_has_local_capacity(
             RUNNABLE_STATE[current].peer.load(Ordering::Acquire),
         )
+        // Linux asks `find_energy_efficient_cpu` before it thinks of affinity.
+        && !energy::in_charge()
         // An isolated CPU is in no scheduling domain with the other one, and
         // the domains that hold far nodes together take no affine wakes.
         && !isolation::is_isolated(current)
@@ -2407,9 +2420,15 @@ fn sync_wake_affine_wanted(source: usize, current: usize, wakee: &WakeCell) -> b
         && wakee_fits_cpu(current, wakee)
 }
 
+/// What `wakee`, a fair task, needs of a CPU.
+fn wakee_need(wakee: &WakeCell) -> cpu_capacity::Need {
+    let cputime = wakee.cputime.as_deref();
+    cputime.map_or(cpu_capacity::Need::unclamped(0), TaskCputime::need)
+}
+
 /// Linux `asym_fits_cpu`: on CPUs of unequal capacity, whether `cpu` is big
-/// enough for what `wakee` used of late. A deadline task goes by its
-/// reservation, and any CPU will do for a realtime task.
+/// enough for what `wakee` used of late and for its clamps. A deadline task goes
+/// by its reservation, and a realtime task by the least that it asks for.
 #[inline]
 fn wakee_fits_cpu(cpu: usize, wakee: &WakeCell) -> bool {
     let topology = topology::current();
@@ -2417,15 +2436,23 @@ fn wakee_fits_cpu(cpu: usize, wakee: &WakeCell) -> bool {
         return true;
     }
     if wakee.user_rt.load(Ordering::Acquire) {
-        return topology.fits_deadline_task(cpu, wakee.dl_capacity.load(Ordering::Acquire));
+        return fits_strict_task(topology, cpu, wakee);
     }
-    let util = wakee.cputime.as_deref().map_or(0, TaskCputime::util_est);
     let capacity = cpu_capacity::capacity_of(cpu, narf_time::now_cycles());
-    cpu_capacity::fits_capacity(util, capacity)
+    topology.fits(cpu, &wakee_need(wakee), capacity) == uclamp::Fit::Yes
+}
+
+/// Whether `cpu` is big enough for `wakee`, a realtime or deadline task (Linux
+/// `rt_task_fits_capacity`, `dl_task_fits_capacity`).
+fn fits_strict_task(topology: &topology::SchedTopology, cpu: usize, wakee: &WakeCell) -> bool {
+    match wakee.dl_capacity.load(Ordering::Acquire) {
+        0 => topology.fits_realtime_task(cpu, uclamp::realtime_capacity(wakee)),
+        needed => topology.fits_deadline_task(cpu, needed),
+    }
 }
 
 /// [`SchedTopology::select_idle_capacity`] from `start` on, for `wakee`, which
-/// uses `util`. A CPU whose core runs another cookie than the wakee's is not
+/// needs `need`. A CPU whose core runs another cookie than the wakee's is not
 /// idle for it. Linux asks that (`sched_cpu_cookie_match`) only on equal CPUs,
 /// in `__select_idle_cpu`, and here the wakee would wait on a CPU that is forced
 /// idle.
@@ -2433,7 +2460,7 @@ fn wakee_fits_cpu(cpu: usize, wakee: &WakeCell) -> bool {
 fn select_idle_by_capacity(
     start: usize,
     wakee: &WakeCell,
-    util: u64,
+    need: cpu_capacity::Need,
     idle: &dyn Fn(usize) -> bool,
 ) -> Option<usize> {
     let now = narf_time::now_cycles();
@@ -2448,7 +2475,7 @@ fn select_idle_by_capacity(
     topology::current().select_idle_capacity(
         start,
         &cpu_capacity::CapacityScan {
-            util,
+            need,
             usable: &usable,
             idle: &idle,
             sibling_idle: &cpu_sibling_idle,
@@ -2478,8 +2505,7 @@ fn sync_wake_idle_cpu(source: usize, current: usize, wakee: &WakeCell) -> Option
         return Some(source as u32);
     }
     if topology.asym_capacity() {
-        let util = wakee.cputime.as_deref().map_or(0, TaskCputime::util_est);
-        return select_idle_by_capacity(current, wakee, util, &cpu_available_idle)
+        return select_idle_by_capacity(current, wakee, wakee_need(wakee), &cpu_available_idle)
             .map(|cpu| cpu as u32);
     }
     let allowed_set = task_affinity(TaskId(wakee.task));
@@ -2957,6 +2983,7 @@ fn new_wake_cell_with_cputime(
         user_rt: AtomicBool::new(false),
         rt_priority: core::sync::atomic::AtomicI8::new(0),
         dl_capacity: AtomicU32::new(0),
+        unplaced: AtomicBool::new(false),
         idle_worker: AtomicBool::new(false),
         at_user: AtomicBool::new(true),
         direct_eligible: AtomicBool::new(direct_eligible),
@@ -3350,7 +3377,7 @@ fn publish_possible_class(cpu: usize, rank: u8) {
 fn slot_breaks_class_fifo(slot: &TaskSlot) -> bool {
     slot.spec.class != SchedClass::Default
         || slot.spec.priority != Priority::NORMAL
-        || !slot.spec.cgroup.is_default()
+        || !slot.spec.cgroup.runs_as_default()
         || slot.spec.budget != ResourceBudget::unthrottled()
         || slot.spec.budget_cap.is_some()
 }
@@ -3546,6 +3573,10 @@ pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
     if running == TaskId::NONE.raw() {
         return CurrentPriority::Idle;
     }
+    if deadline::serves(cpu) {
+        // An ordinary task that the deadline server runs.
+        return CurrentPriority::Known(SchedClass::Deadline, Priority::NORMAL);
+    }
     read_current_sched(cpu, running, |s| {
         let class = SchedClass::from_rank(s.class_rank.load(Ordering::Relaxed));
         let priority = Priority(s.priority.load(Ordering::Relaxed));
@@ -3646,34 +3677,51 @@ fn lowest_priority_cpu(
 }
 
 /// [`lowest_priority_cpu`] over the live CPUs in `allowed` other than
-/// `exclude` that take part in scheduling.
+/// `exclude` that take part in scheduling, for a realtime task that needs a CPU
+/// of `needed` ([`uclamp::realtime_capacity`]). Linux `cpupri_find_fitness`: a CPU
+/// that is big enough comes before one that runs something weaker, and without
+/// such a CPU the size does not count.
 pub(crate) fn lowest_priority_allowed(
     exclude: usize,
     allowed: CpuMask,
-    class: SchedClass,
     priority: Priority,
+    needed: u32,
 ) -> Option<usize> {
-    lowest_priority_cpu(
-        allowed
-            .without(exclude)
-            .iter()
-            .filter(|&cpu| cpu_schedulable(cpu))
-            .map(|cpu| (cpu, current_priority(cpu))),
-        class,
-        priority,
-    )
+    let topology = topology::current();
+    let among = |fits: &dyn Fn(usize) -> bool| {
+        lowest_priority_cpu(
+            allowed
+                .without(exclude)
+                .iter()
+                .filter(|&cpu| cpu_schedulable(cpu) && fits(cpu))
+                .map(|cpu| (cpu, current_priority(cpu))),
+            SchedClass::Realtime,
+            priority,
+        )
+    };
+    if topology.asym_capacity() {
+        let big_enough = among(&|cpu| topology.fits_realtime_task(cpu, needed));
+        if big_enough.is_some() {
+            return big_enough;
+        }
+    }
+    among(&|_| true)
 }
 
 /// Where an RT task of `priority` homed on `home` should run instead:
 /// `None` while it can preempt (or is already running ahead of) home's
 /// current task; otherwise the lowest-priority allowed CPU it can
 /// preempt — busy fair CPUs included, not only idle siblings (Linux
-/// `select_task_rq_rt` / `find_lowest_rq`).
-fn rt_wake_target(home: usize, allowed: CpuMask, priority: Priority) -> Option<usize> {
-    if !priority_blocked_by(SchedClass::Realtime, priority, current_priority(home)) {
+/// `select_task_rq_rt` / `find_lowest_rq`). It also leaves a `home` that is too
+/// small for `needed`, but only for a CPU that is not.
+fn rt_wake_target(home: usize, allowed: CpuMask, priority: Priority, needed: u32) -> Option<usize> {
+    let blocked = priority_blocked_by(SchedClass::Realtime, priority, current_priority(home));
+    let topology = topology::current();
+    if !blocked && topology.fits_realtime_task(home, needed) {
         return None;
     }
-    lowest_priority_allowed(home, allowed, SchedClass::Realtime, priority)
+    lowest_priority_allowed(home, allowed, priority, needed)
+        .filter(|&target| blocked || topology.fits_realtime_task(target, needed))
 }
 
 /// Boolean adapter for callers that do not retain a deferred wake decision.
@@ -3795,6 +3843,8 @@ pub(crate) fn clear_need_resched(cpu: usize) {
 // idle (`group_smt_balance`).
 // There the idle CPU's balance pass finds nothing to detach and has the busy
 // CPU's stopper push its running task (`rq->active_balance`, `rq->push_cpu`).
+// The third case, a task that needs a bigger CPU, is `cpu_capacity::misfit`'s,
+// which has the move done here.
 //
 // Here the busy CPU decides on its own tick, where Linux also evaluates the
 // trigger (`nohz_balancer_kick`: `sched_asym(sd, i, cpu)` over the idle CPUs,
@@ -3817,6 +3867,8 @@ struct ActiveBalance {
     failed: AtomicU32,
     /// The running task the pending push names.
     task: AtomicU64,
+    /// The pending push is for [`cpu_capacity::misfit`].
+    misfit: AtomicBool,
     /// The tick does not look again before this cycle count.
     next: AtomicU64,
 }
@@ -3826,6 +3878,7 @@ static ACTIVE_BALANCE: [ActiveBalance; narf_lib::percpu::MAX_CPUS] = [const {
         push_cpu: AtomicU32::new(0),
         failed: AtomicU32::new(0),
         task: AtomicU64::new(0),
+        misfit: AtomicBool::new(false),
         next: AtomicU64::new(0),
     }
 }; narf_lib::percpu::MAX_CPUS];
@@ -3861,6 +3914,10 @@ fn active_balance_from_tick(cpu: usize) {
         // The named task no longer runs here (it exited, or handed the
         // CPU to another task): the decision was about a task running alone.
         state.push_cpu.store(0, Ordering::Relaxed);
+    }
+    if !topology.asym_packing() && !topology.smt_active() && !by_cache {
+        // What is left of it is `cpu_capacity::misfit`'s.
+        return;
     }
     let now = narf_time::now_cycles();
     if now < state.next.load(Ordering::Relaxed) {
@@ -3912,19 +3969,22 @@ fn active_balance_from_tick(cpu: usize) {
         None
     } else {
         with_placement_view(|view| {
-            let push = topology.active_balance_target(cpu, candidates, view);
-            if push.is_some_and(|push| push.immediate) {
-                return push;
+            if energy::in_charge() {
+                // Without an overutilized CPU, only a misfit task is a reason to
+                // balance (`sched_balance_find_src_group`), and
+                // [`cpu_capacity::misfit`] sees to those.
+                return None;
             }
-            let misfit = || misfit_push(cpu, candidates, now, view);
-            if !by_cache {
-                return push.or_else(misfit);
+            let push = topology.active_balance_target(cpu, candidates, view);
+            if !by_cache || push.is_some_and(|push| push.immediate) {
+                return push;
             }
             // `llc_balance`: asym packing and a task that is too big for its CPU
             // come first. `group_classify`: `group_smt_balance` comes after.
-            misfit()
-                .or_else(|| cache_aware::push_target(cpu, candidates, now, view))
-                .or(push)
+            match cpu_capacity::misfit::is_marked(cpu) {
+                true => push,
+                false => cache_aware::push_target(cpu, candidates, now, view).or(push),
+            }
         })
     };
     let Some(push) = push else {
@@ -3943,29 +4003,19 @@ fn active_balance_from_tick(cpu: usize) {
         }
     }
     state.task.store(task, Ordering::Relaxed);
+    state.misfit.store(false, Ordering::Relaxed);
     state.push_cpu.store(push.dst as u32 + 1, Ordering::Release);
     NEED_RESCHED[cpu].store(true, Ordering::Release);
 }
 
-/// Where the task running alone on `cpu`, this CPU, goes when it needs a bigger
-/// one (Linux `check_misfit_status` in `nohz_balancer_kick`, and what the
-/// balance pass that it asks for then does).
-fn misfit_push(
-    cpu: usize,
-    candidates: CpuMask,
-    now: u64,
-    view: &topology::CpuView<'_>,
-) -> Option<ActivePush> {
-    let topology = topology::current();
-    if !topology.asym_capacity() {
-        return None;
-    }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let util = stackful::current_fair_util()?;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let util = 0;
-    let capacity_of = |cpu: usize| cpu_capacity::capacity_of(cpu, now);
-    topology.misfit_target(cpu, util, candidates, &capacity_of, view)
+/// Have the executor of `cpu`, this CPU, move the running `task` to `dst`,
+/// which has more capacity for it. From the tick, with no push pending.
+fn push_misfit(cpu: usize, task: u64, dst: usize) {
+    let state = &ACTIVE_BALANCE[cpu];
+    state.task.store(task, Ordering::Relaxed);
+    state.misfit.store(true, Ordering::Relaxed);
+    state.push_cpu.store(dst as u32 + 1, Ordering::Release);
+    NEED_RESCHED[cpu].store(true, Ordering::Release);
 }
 
 /// Whether a push is pending on `cpu` for its running task `current`: the
@@ -3977,10 +4027,17 @@ fn active_push_pending(cpu: usize, current: u64) -> bool {
     state.push_cpu.load(Ordering::Relaxed) != 0 && state.task.load(Ordering::Relaxed) == current
 }
 
-/// Take `cpu`'s pending push: all of it, or only one naming `task`. Returns
-/// the task and the destination. Interrupts are masked for the pair, which
-/// this CPU's tick writes.
-fn take_active_push(cpu: usize, task: Option<u64>) -> Option<(u64, usize)> {
+/// What a CPU's tick has decided about its running task.
+#[derive(Copy, Clone)]
+struct PendingPush {
+    task: u64,
+    dst: usize,
+    misfit: bool,
+}
+
+/// Take `cpu`'s pending push: all of it, or only one naming `task`. Interrupts
+/// are masked for its words, which this CPU's tick writes.
+fn take_active_push(cpu: usize, task: Option<u64>) -> Option<PendingPush> {
     let state = ACTIVE_BALANCE.get(cpu)?;
     if state.push_cpu.load(Ordering::Relaxed) == 0 {
         return None;
@@ -3992,28 +4049,42 @@ fn take_active_push(cpu: usize, task: Option<u64>) -> Option<(u64, usize)> {
             return None;
         }
         state.push_cpu.store(0, Ordering::Relaxed);
-        Some((named, dst as usize - 1))
+        Some(PendingPush {
+            task: named,
+            dst: dst as usize - 1,
+            misfit: state.misfit.load(Ordering::Relaxed),
+        })
     })
 }
 
 /// Whether `slot` may be pushed to `dst` now. The destination is checked
 /// again because the decision is a tick old: it must still be an idle CPU on
-/// an idle core, so two sources that chose it do not both land there. The
+/// an idle core, so two sources that chose it do not both land there. For a
+/// misfit the CPU alone has to be idle ([`cpu_capacity::misfit::may_take`]). The
 /// task passes what an idle thief's steal requires of it, except the
 /// cache-hot test, which a running task always fails and Linux's active
 /// balance skips (`LBF_ACTIVE_LB`). An idle core takes a task of any cookie
 /// (`sched_core_cookie_match`).
 fn active_push_allowed(
     slot: &TaskSlot,
-    dst: usize,
+    push: PendingPush,
     now: u64,
     strategy: Option<&dyn crate::steal::StealStrategy>,
 ) -> bool {
+    let dst = push.dst;
     let to = CpuId(dst as u32);
+    let free = match push.misfit {
+        true => {
+            let cookie = slot.awake.core_cookie.load(Ordering::Relaxed);
+            cpu_capacity::misfit::may_take(dst, cookie)
+        }
+        false => {
+            cpu_available_idle(dst) && topology::current().is_core_idle(dst, &cpu_sibling_idle)
+        }
+    };
     STEAL_ENABLED.load(Ordering::Acquire)
         && narf_lib::smp::is_online(to.0)
-        && cpu_available_idle(dst)
-        && topology::current().is_core_idle(dst, &cpu_sibling_idle)
+        && free
         && slot.rt_reservation.is_none()
         && !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
         && slot.spec.affinity.allowed.contains(to)
@@ -4028,18 +4099,18 @@ fn active_push_allowed(
 /// was running. A push naming another task stays pending for the next round
 /// ([`run_pending_active_push`]).
 fn active_push_target(cpu: usize, slot: &TaskSlot) -> Option<usize> {
-    let (_, dst) = take_active_push(cpu, Some(slot.id.raw()))?;
+    let push = take_active_push(cpu, Some(slot.id.raw()))?;
     let strategy = crate::steal::snapshot();
     if !active_push_allowed(
         slot,
-        dst,
+        push,
         narf_time::now_cycles(),
         strategy.as_deref().map(|s| &**s),
     ) {
         return None;
     }
     ACTIVE_BALANCE[cpu].failed.store(0, Ordering::Relaxed);
-    Some(dst)
+    Some(push.dst)
 }
 
 /// Executor-round handler for a push still pending on `cpu`: the named task
@@ -4048,7 +4119,7 @@ fn active_push_target(cpu: usize, slot: &TaskSlot) -> Option<usize> {
 /// still eligible, as [`run_pending_migration`] does; drop the request
 /// otherwise (the task slept, exited or was stolen).
 fn run_pending_active_push(cpu: usize) {
-    let Some((task, dst)) = take_active_push(cpu, None) else {
+    let Some(push) = take_active_push(cpu, None) else {
         return;
     };
     let strategy = crate::steal::snapshot();
@@ -4058,8 +4129,8 @@ fn run_pending_active_push(cpu: usize) {
         let mut q = READY[cpu].lock();
         let dq = q.as_mut()?;
         let pos = dq.iter().position(|slot| {
-            slot.id.raw() == task
-                && active_push_allowed(slot, dst, now, strategy.as_deref().map(|s| &**s))
+            slot.id.raw() == push.task
+                && active_push_allowed(slot, push, now, strategy.as_deref().map(|s| &**s))
         })?;
         let slot = dq.remove(pos)?;
         if let Some(scheduler) = scheduler.filter(|p| policy::observes_queue_events(*p)) {
@@ -4075,7 +4146,7 @@ fn run_pending_active_push(cpu: usize) {
     });
     if let Some(slot) = slot {
         ACTIVE_BALANCE[cpu].failed.store(0, Ordering::Relaxed);
-        enqueue_on(dst, slot, policy::TaskEnqueueReason::Migrated);
+        enqueue_on(push.dst, slot, policy::TaskEnqueueReason::Migrated);
     }
 }
 
@@ -4293,6 +4364,7 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
     if cpu >= CURRENT_SCHED.len() {
         return;
     }
+    deadline::tick(cpu);
     let snap = &CURRENT_SCHED[cpu];
     if snap.id.load(Ordering::Relaxed) != current_id {
         return;
@@ -4391,6 +4463,9 @@ fn wake_race_stamp(cell: &WakeCell) {
     if let Some(cputime) = cell.cputime.as_ref() {
         let home = cell.cpu.load(Ordering::Relaxed) as usize;
         cputime.psi.wake(home);
+        if uclamp::used() {
+            uclamp::note_wake(&cputime.clamps, home);
+        }
         cputime.trace.wake(home);
     }
     if !WAKE_RACE_ENABLED.load(Ordering::Relaxed) {
@@ -4615,6 +4690,29 @@ static FREQ_HINT_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// the cpufreq side does.
 pub fn set_freq_hint_hook(f: fn(CpuId, policy::FreqHint)) {
     FREQ_HINT_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// Who wants to know that a task goes on after a wait for I/O. 0: nobody.
+static IO_WAIT_END_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Have `f` called on a CPU when a task goes on there after it waited for I/O,
+/// as Linux calls `cpufreq_update_util` with `SCHED_CPUFREQ_IOWAIT` when it puts
+/// such a task on a run queue. In the task's context. `f` may not sleep or
+/// allocate.
+pub fn set_io_wait_end_hook(f: fn()) {
+    IO_WAIT_END_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// A task goes on after it waited for I/O.
+#[inline]
+pub(crate) fn note_io_wait_end() {
+    let hook = IO_WAIT_END_HOOK.load(Ordering::Acquire);
+    if hook == 0 {
+        return;
+    }
+    // SAFETY: the only value but 0 is a `fn()`, from `set_io_wait_end_hook`.
+    let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(hook) };
+    f();
 }
 
 /// Deliver a frequency hint for `cpu` to the installed governor hook,
@@ -5236,7 +5334,9 @@ pub(crate) fn kick_idle_balance_from_tick() {
     // the rest of this function offers queued work to an idle CPU.
     let now = narf_time::now_cycles();
     cache_aware::tick(cpu, now);
+    energy::tick(cpu, || current_is_fair(cpu));
     active_balance_from_tick(cpu);
+    cpu_capacity::misfit::from_tick(cpu);
     refresh_idle_scan(cpu, now);
     if !idle_balance_work_held(cpu) {
         return;
@@ -5285,6 +5385,18 @@ pub(crate) fn kick_idle_balance_from_tick() {
     if let Some(target) = idle_puller_target(cpu, candidates, ready) {
         kick_idle_balance(target);
     }
+}
+
+/// Whether `cpu`, this CPU, runs a task that Linux's fair class would have.
+fn current_is_fair(cpu: usize) -> bool {
+    let task = CURRENT_TASK[cpu].0.load(Ordering::Acquire);
+    let sched = &CURRENT_SCHED[cpu];
+    task != TaskId::NONE.raw()
+        && sched.id.load(Ordering::Relaxed) == task
+        && !matches!(
+            SchedClass::from_rank(sched.class_rank.load(Ordering::Relaxed)),
+            SchedClass::Realtime | SchedClass::Deadline
+        )
 }
 
 /// Whether `cpu` holds work an idle CPU could take from it: staged wakes, or
@@ -6239,8 +6351,10 @@ pub fn __reset_queues_for_test() {
         state.push_cpu.store(0, Ordering::Relaxed);
         state.failed.store(0, Ordering::Relaxed);
         state.task.store(0, Ordering::Relaxed);
+        state.misfit.store(false, Ordering::Relaxed);
         state.next.store(0, Ordering::Relaxed);
     }
+    cpu_capacity::misfit::reset_for_test();
     policy::__reset_balance_state_for_test();
     eevdf::__reset_idle_bypass_for_test();
     user_policy::reset_for_test();
@@ -6356,6 +6470,9 @@ struct TaskAffinityEntry {
     /// the child to its cgroup before publishing it). Registration
     /// merges into such an entry instead of dropping its cpuset mask.
     registered: bool,
+    /// The CPUs that its masks name are offline: `affinity` is a stand-in until
+    /// one of them is back (`cpu_hotplug::return_tasks`).
+    displaced: bool,
 }
 
 /// What decides where a task may run besides its own masks.
@@ -6511,6 +6628,7 @@ fn register_placed_task(
         realtime_pinned,
         inherit_request,
         registered: true,
+        displaced: false,
     });
     let generation = TASK_AFFINITY_GENERATION[shard]
         .fetch_add(1, Ordering::Release)
@@ -6546,7 +6664,16 @@ pub fn online_cpu_set() -> CpuSet {
 /// lifecycle checks remain authoritative when the task is admitted.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId> {
     let here = narf_lib::percpu::current_cpu();
-    select_balanced_cpu(here, allowed, first, None, None, None, None)
+    let need = child_need(None, false);
+    select_balanced_cpu(
+        here,
+        allowed,
+        first,
+        None,
+        None,
+        need,
+        MemoryHome::default(),
+    )
 }
 
 /// [`select_fork_cpu`] for a child of the user task that runs here. One that
@@ -6554,16 +6681,20 @@ pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId> {
 /// balancing found most of it (`p->numa_preferred_nid`).
 /// `footprint` is how many bytes of that memory are resident; it matters on a
 /// machine whose last-level caches differ in size
-/// ([`last_level_caches_differ`]).
+/// ([`last_level_caches_differ`]). `reset` says that the child does not get the
+/// clamps of its parent (`p->sched_reset_on_fork`).
 pub fn select_fork_cpu_near(
     allowed: CpuSet,
     first: CpuId,
     node: Option<u32>,
     footprint: Option<u64>,
+    reset: bool,
 ) -> Option<CpuId> {
     let here = narf_lib::percpu::current_cpu();
     let parent = Some(current_task_id());
-    select_balanced_cpu(here, allowed, first, node, footprint, parent, None)
+    let need = child_need(parent, reset);
+    let memory = MemoryHome { node, footprint };
+    select_balanced_cpu(here, allowed, first, parent, None, need, memory)
 }
 
 /// Whether placement asks for the size of a process
@@ -6595,24 +6726,44 @@ fn placement_cookie(parent: Option<TaskId>) -> u64 {
 struct ExecLoad {
     load: u64,
     util: u64,
-    /// What it needs of a CPU, where they are of unequal capacity.
-    util_est: u64,
+}
+
+/// What a new task needs of a CPU: nothing yet
+/// (`init_entity_runnable_average`), but for the clamps that a user task has
+/// from its parent, the running task. Those are the default ones if `reset`
+/// (`sched_reset_on_fork`).
+fn child_need(parent: Option<TaskId>, reset: bool) -> cpu_capacity::Need {
+    let mut need = cpu_capacity::Need::unclamped(0);
+    if parent.is_some() && topology::current().asym_capacity() {
+        (need.min, need.max) = uclamp::of_child(reset);
+    }
+    need
+}
+
+/// What is known of the memory that a task to be placed works with.
+#[derive(Clone, Copy, Debug, Default)]
+struct MemoryHome {
+    /// The node that holds most of it (`p->numa_preferred_nid`).
+    node: Option<u32>,
+    /// How many bytes of it are resident.
+    footprint: Option<u64>,
 }
 
 /// Linux `select_task_rq`: [`fork_balance::find_dst_cpu`] from the CPU `from`,
 /// and `select_fallback_rq` when its answer is not allowed. `parent` is the task
 /// whose cookie and policy the placed one has, if any: [`fork_parent`], or the
 /// task that execs. `exec` is the load of the running task when that task itself
-/// is to be placed (`WF_EXEC`).
+/// is to be placed (`WF_EXEC`). `need` is what the placed one needs, and counts on
+/// CPUs of unequal capacity.
 #[inline(never)]
 fn select_balanced_cpu(
     from: usize,
     allowed: CpuSet,
     first: CpuId,
-    numa_preferred: Option<u32>,
-    footprint: Option<u64>,
     parent: Option<TaskId>,
     exec: Option<ExecLoad>,
+    need: cpu_capacity::Need,
+    memory: MemoryHome,
 ) -> Option<CpuId> {
     let eligible = match schedulable_cpu_bits(allowed) {
         active if active.is_empty() => allowed.intersection(online_cpu_set()).mask(),
@@ -6623,8 +6774,7 @@ fn select_balanced_cpu(
     let topology = topology::current();
     let capacity_of = |cpu: usize| cpu_capacity::capacity_of(cpu, now);
     let capacities = topology.asym_capacity().then(|| fork_balance::Capacities {
-        // A child has used nothing yet (`init_entity_runnable_average`).
-        util: exec.map_or(0, |own| own.util_est),
+        need,
         capacity_of: &capacity_of,
     });
     let cookie = placement_cookie(parent);
@@ -6636,8 +6786,8 @@ fn select_balanced_cpu(
         first: first.0 as usize,
         // A child has its parent's policy.
         idle_policy: parent.is_some() && current_is_sched_idle(here),
-        numa_preferred,
-        footprint,
+        numa_preferred: memory.node,
+        footprint: memory.footprint,
         size_bias_pct: tunables::llc_size_bias_pct(),
         fits: &|cpu| core_sched::fits(cpu, cookie),
         run_queue: &|cpu| balance_run_queue(cpu, here, exec, now),
@@ -6673,17 +6823,18 @@ pub fn sched_exec(node: Option<u32>) -> bool {
     };
     let here = narf_lib::percpu::current_cpu();
     let first = CpuId(here as u32);
-    let util_est = match topology::current().asym_capacity() {
-        true => stackful::current_fair_util().unwrap_or(0),
-        false => 0,
-    };
-    let exec = Some(ExecLoad {
-        load,
-        util,
-        util_est,
-    });
+    let need = topology::current()
+        .asym_capacity()
+        .then(stackful::current_fair_need)
+        .flatten()
+        .unwrap_or(cpu_capacity::Need::unclamped(0));
+    let exec = Some(ExecLoad { load, util });
     // Nothing is known yet about the memory of the new program.
-    match select_balanced_cpu(here, affinity.allowed, first, node, None, Some(me), exec) {
+    let memory = MemoryHome {
+        node,
+        footprint: None,
+    };
+    match select_balanced_cpu(here, affinity.allowed, first, Some(me), exec, need, memory) {
         Some(target) if target != first => stackful::migrate_current(target.0),
         _ => false,
     }
@@ -6869,6 +7020,7 @@ fn move_to_housekeeping(spread: bool, due: impl Fn(&TaskAffinityEntry, CpuSet) -
                         let held = core::mem::replace(&mut entry.placement.held, false);
                         let preferred = entry.affinity.preferred.filter(|_| !held);
                         entry.user_mask = allowed;
+                        entry.displaced = false;
                         entry.affinity = effective_affinity(allowed, entry.cpuset_mask, preferred);
                         let generation = TASK_AFFINITY_GENERATION[shard]
                             .fetch_add(1, Ordering::Release)
@@ -6940,6 +7092,7 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
         // Somebody named its CPUs, so `release_boot_tasks` leaves it alone.
         entry.placement.held = false;
         entry.inherit_request = true;
+        entry.displaced = false;
         entry.affinity = effective_affinity(user_mask, entry.cpuset_mask, None);
         let generation = TASK_AFFINITY_GENERATION[shard]
             .fetch_add(1, Ordering::Release)
@@ -6980,6 +7133,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
                 realtime_pinned: false,
                 inherit_request: false,
                 registered: false,
+                displaced: false,
             });
         }
         let entry = entries
@@ -6995,6 +7149,7 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
         }
         entry.cpuset_mask = mask;
         entry.affinity = affinity;
+        entry.displaced = false;
         if !entry.registered {
             // Not in any queue yet: its registration takes this along.
             return true;
@@ -7035,6 +7190,7 @@ pub fn clear_task_cpuset_mask(id: TaskId) -> bool {
         }
         entry.cpuset_mask = CpuSet::ALL;
         entry.affinity = affinity;
+        entry.displaced = false;
         let generation = TASK_AFFINITY_GENERATION[shard]
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1);
@@ -7470,9 +7626,10 @@ fn target_cpu(spec: &TaskSpec) -> usize {
                 };
                 let allowed = spec.affinity.allowed;
                 let parent = fork_parent(spec);
-                if let Some(chosen) =
-                    select_balanced_cpu(from, allowed, first, None, None, parent, None)
-                {
+                let need = child_need(parent, false);
+                let memory = MemoryHome::default();
+                let chosen = select_balanced_cpu(from, allowed, first, parent, None, need, memory);
+                if let Some(chosen) = chosen {
                     return chosen.0 as usize;
                 }
             }
@@ -7746,9 +7903,9 @@ pub(crate) fn prepare_cpu_queues(cpu: usize) {
 
 /// Everything per-CPU that must exist before `cpu` runs work, so
 /// that no first use allocates under a lock: the scheduler queues'
-/// ring floors, the workqueue pools, and the timer-wheel and
-/// hrtimer bases. Called at boot for the online CPUs, on AP entry
-/// (`run_forever`, before the CPU is published Active), and from
+/// ring floors, the workqueue pools, the timer-wheel and
+/// hrtimer bases, and the deadline server. Called at boot for the
+/// online CPUs, on AP entry (`run_forever`, before the CPU is published Active), and from
 /// `cpu_bring_up` before a hotplugged CPU is published online.
 /// Sleepable context; every step is idempotent. The lazy
 /// first-use paths that remain (`pool_for`, `this_cpu_bases`,
@@ -7762,6 +7919,7 @@ pub(crate) fn prepare_cpu(cpu: usize) {
     workqueue::workqueue_prepare_cpu(cpu);
     narf_time::timer::timers_prepare_cpu(cpu);
     narf_time::hrtimer::hrtimers_prepare_cpu(cpu);
+    deadline::prepare_cpu(cpu);
 }
 
 /// False→true wake transitions for tasks owned by [`PARKED`]. The raw waker
@@ -7868,6 +8026,9 @@ fn parked_wake_push(cell: &WakeCell) -> Option<u32> {
                 cell.wake_list.store(inbox.stamp(cpu), Ordering::Relaxed);
                 inbox.len.fetch_add(1, Ordering::Release);
                 inbox.head.store(ptr, Ordering::Release);
+            }
+            if !cell.user_rt.load(Ordering::Relaxed) {
+                deadline::fair_queued(cpu);
             }
             // Kick the CPU actually owning this queued node. Migration may change
             // cell.cpu before the raw waker issues its ordinary placement kick.
@@ -8399,71 +8560,24 @@ fn park_slot(
     }
 }
 
-/// Where a runnable deadline task goes instead of `cpu`, which is too small for
-/// it: a bigger CPU, if one is free. Linux decides that in `select_task_rq_dl`,
-/// where a timer's wake is one like any other, and in `push_dl_task`. Here a wake
-/// with interrupts masked is not placed ([`wake_place_and_kick`]), and this is
-/// the first look at its task. `sched_setattr` can also make a task too big for
-/// the CPU that it runs on.
+/// Where a fair task goes instead of `cpu`, on which a wake left it although
+/// tasks are placed by energy ([`WakeCell::unplaced`]). Linux asks
+/// `find_energy_efficient_cpu` in every wake, one with interrupts masked as well.
 // Out of line, so that its CPU masks are not in the frame of `enqueue_on`.
 #[inline(never)]
-fn deadline_enqueue_target(cpu: usize, slot: &mut TaskSlot) -> Option<usize> {
-    let topology = topology::current();
-    let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
-    if topology.fits_deadline_task(cpu, needed)
+fn energy_enqueue_target(cpu: usize, slot: &mut TaskSlot) -> Option<usize> {
+    if !slot.awake.unplaced.swap(false, Ordering::Relaxed)
+        || !energy::in_charge()
         || slot.rt_reservation.is_some()
         || !STEAL_ENABLED.load(Ordering::Acquire)
         || !slot.awake.executor_runnable()
-        || (slot.awake.mm.is_user() && !user_task_smp_enabled())
-        || isolation::is_isolated(cpu)
     {
         return None;
     }
     refresh_slot_affinity(slot);
-    let target = find_deadline_cpu(cpu, slot.spec.affinity.allowed.mask(), needed)?;
-    topology
-        .bigger_for_deadline_task(target, cpu, needed)
-        .then_some(target)
-}
-
-/// [`topology::SchedTopology::deadline_target`] among the CPUs of `allowed` that
-/// run no deadline task now. The task's cookie has no say, as in Linux
-/// (`find_later_rq`): a deadline task takes the core from every other class.
-fn find_deadline_cpu(home: usize, allowed: CpuMask, needed: u32) -> Option<usize> {
-    let me = narf_lib::percpu::current_cpu();
-    let free: CpuMask = allowed
-        .iter()
-        .filter(|&cpu| {
-            cpu_schedulable(cpu)
-                && !isolation::is_isolated(cpu)
-                && priority_outranks(
-                    SchedClass::Deadline,
-                    Priority::NORMAL,
-                    current_priority(cpu),
-                )
-        })
-        .collect();
-    let idle = |cpu: usize| match cpu == me {
-        true => waker_cpu_idle(me),
-        false => cpu_available_idle(cpu),
-    };
-    topology::current().deadline_target(home, needed, &free, &idle)
-}
-
-/// The CPUs that may take `slot` from the queue of `cpu`: of a deadline task not
-/// those that would leave it to `cpu`, as the bigger one
-/// ([`StealMode::admits`]).
-fn pullers_for(cpu: usize, slot: &TaskSlot) -> CpuMask {
-    let allowed = slot.spec.affinity.allowed.mask();
-    let topology = topology::current();
-    if slot.spec.class != SchedClass::Deadline || !topology.asym_capacity() {
-        return allowed;
-    }
-    let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
-    allowed
-        .iter()
-        .filter(|&other| !topology.bigger_for_deadline_task(cpu, other, needed))
-        .collect()
+    let allowed = slot.spec.affinity.allowed;
+    energy::select_cpu(&slot.awake, cpu)
+        .filter(|&target| target != cpu && allowed.contains(CpuId(target as u32)))
 }
 
 /// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
@@ -8482,7 +8596,8 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     // RT task that cannot run on `cpu` — a stronger or equal RT task is
     // current there — goes to the lowest-priority allowed CPU it can
     // preempt, busy fair CPUs included, instead of queueing behind the
-    // stronger RT task while fair work runs elsewhere. An explicit
+    // stronger RT task while fair work runs elsewhere. So does one on a CPU
+    // that is too small for it, if a bigger one will have it. An explicit
     // `wake_on` destination wins; an admitted reservation is pinned by
     // its single-CPU affinity and never retargets. The recursive call
     // cannot bounce back: at the destination the task preempts the
@@ -8496,9 +8611,9 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         && slot_is_dispatchable(&slot, narf_time::now_cycles())
     {
         refresh_slot_affinity(&mut slot);
-        if let Some(target) =
-            rt_wake_target(cpu, slot.spec.affinity.allowed.mask(), slot.spec.priority)
-        {
+        let allowed = slot.spec.affinity.allowed.mask();
+        let needed = uclamp::realtime_capacity(&slot.awake);
+        if let Some(target) = rt_wake_target(cpu, allowed, slot.spec.priority, needed) {
             if matches!(reason, policy::TaskEnqueueReason::Admitted) {
                 trace_new_task(&slot.awake, cpu);
             }
@@ -8506,13 +8621,26 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
             return;
         }
     }
-    // The same for a deadline task on a CPU that is too small for it. It cannot
-    // bounce back either: each step goes to a bigger CPU.
-    if !explicit_wake_cpu && slot.spec.class == SchedClass::Deadline {
-        if let Some(target) = deadline_enqueue_target(cpu, &mut slot) {
-            let cell = slot.awake.clone();
+    // The same for a deadline task that would wait here, or on a CPU that is too
+    // small for it. It has claimed the CPU that it goes to, so it cannot bounce
+    // back unless one with an earlier deadline comes there first.
+    if slot.spec.class == SchedClass::Deadline {
+        if !explicit_wake_cpu {
+            if let Some(target) = deadline::enqueue_target(cpu, &mut slot) {
+                let cell = slot.awake.clone();
+                enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
+                user_policy::note_rt_wake(&cell, target as u32);
+                return;
+            }
+        }
+        if slot_is_dispatchable(&slot, narf_time::now_cycles()) {
+            deadline::queued(cpu, &slot);
+        }
+    }
+    // And for a task whose wake did not look for the CPU that costs the least.
+    if slot.awake.unplaced.load(Ordering::Relaxed) && !explicit_wake_cpu {
+        if let Some(target) = energy_enqueue_target(cpu, &mut slot) {
             enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
-            user_policy::note_rt_wake(&cell, target as u32);
             return;
         }
     }
@@ -8563,6 +8691,14 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         return;
     }
 
+    if uclamp::used() {
+        uclamp::note_queued(&slot.awake, cpu);
+    }
+    if energy::enabled() {
+        let new = matches!(reason, policy::TaskEnqueueReason::Admitted);
+        energy::note_enqueued(&slot.awake, cpu, new);
+    }
+
     // The slot is now entering the policy-visible runnable set. Publish every
     // conservative class shortcut guard before READY or the remote inbox can
     // expose it.
@@ -8599,9 +8735,11 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         policy::cpu_state(CpuId(cpu as u32)),
         policy::CpuState::Active | policy::CpuState::Idle
     );
-    let allowed = pullers_for(cpu, &slot);
+    let allowed = deadline::pullers_for(cpu, &slot);
     let cookie = slot.awake.core_cookie.load(Ordering::Relaxed);
     let pullable = user_task_smp_enabled() || !slot.awake.mm.is_user();
+    let fair = is_fair_class(slot.spec.class);
+    let kept = fair && energy::in_charge();
     if cpu != me && cpu < narf_lib::percpu::MAX_CPUS && target_drains {
         // A target that is awake but not rescheduling drains its inbox only
         // when it gets back to its executor, and an IPI does not bring that
@@ -8611,6 +8749,9 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         // come. The target still gets its reschedule request (no IPI: it is
         // not halted), so this is still at most one IPI per enqueue.
         wake_list_push(cpu, slot, reason);
+        if fair {
+            deadline::fair_queued(cpu);
+        }
         if pullable
             && cpu_not_rescheduling(cpu, narf_time::now_cycles())
             && kick_idle_puller(cpu, allowed.without(cpu), cookie)
@@ -8648,12 +8789,17 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         }
         len
     });
+    if fair {
+        deadline::fair_queued(cpu);
+    }
     // A local enqueue that leaves this CPU with stealable surplus (the same
     // rule a thief applies: running task plus queued slots exceed one) wakes
     // one halted allowed peer, so its steal pass takes the backlog instead of
     // waiting for its own tick (Linux `nohz_balancer_kick` on nr_running >= 2).
+    // Nobody would take a fair task while [`energy`] is in charge.
     if target_drains
         && pullable
+        && !kept
         && victim_has_stealable_surplus(cpu_running_task(CpuId(cpu as u32)), qlen)
     {
         let _ = kick_idle_puller(cpu, allowed.without(cpu), cookie);
@@ -8935,6 +9081,7 @@ where
     // What it uses is taken off the CPU's capacity (`avg_rt`).
     if let Some(cputime) = awake.cputime.as_deref() {
         cputime.set_fair(false);
+        uclamp::note_realtime(&cputime.clamps);
     }
     #[cfg(feature = "native-ring")]
     let authority = authority::prepare(id, opts.declared_domain.unwrap_or(opts.domain));
@@ -9331,7 +9478,7 @@ where
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let direct_eligible = spec.class == SchedClass::Default
         && spec.priority == Priority::NORMAL
-        && spec.cgroup.is_default()
+        && spec.cgroup.runs_as_default()
         && spec.budget == ResourceBudget::unthrottled()
         && spec.budget_cap.is_none();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -10260,6 +10407,16 @@ fn note_fresh_wake(cell: &WakeCell, home: u32) {
     }
 }
 
+/// Count a woken task among the runnable ones of its CPU, before that CPU can
+/// see it, run it and take it out again. One load unless tasks are placed by
+/// energy.
+#[inline]
+fn note_energy_wake(cell: &WakeCell) {
+    if energy::enabled() {
+        energy::note_runnable(cell, cell.cpu.load(Ordering::Acquire) as usize);
+    }
+}
+
 /// Publish a consuming wake, leaving parked activation to the executor. An
 /// exact local handoff can claim the indexed parked owner before that drain.
 #[inline]
@@ -10268,6 +10425,7 @@ fn publish_owned_wake(cell: &WakeCell) -> (u32, Option<u32>) {
     let notified = if prev_awake {
         None
     } else {
+        note_energy_wake(cell);
         parked_wake_push(cell)
     };
     // Home publication precedes the parked token, so load home after staging
@@ -10304,6 +10462,7 @@ unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
     let prev_awake = cell.publish_wake(Ordering::SeqCst);
     let mut notified = None;
     if !prev_awake {
+        note_energy_wake(cell);
         if urgent {
             wake_affine::record_wakee(task);
             // Place the wakee before anything tells its CPU of the wake (Linux
@@ -10334,6 +10493,7 @@ unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
         && home as usize == narf_lib::percpu::current_cpu()
         && rt_wakee_blocked(cell, home as usize).is_none()
         && wakee_fits_cpu(home as usize, cell)
+        && !energy::in_charge()
     {
         // A wakee of this CPU stays. Unlike the generic opt-in wake-next
         // policy, publish the one-shot hint unconditionally: direct handoff is
@@ -10401,6 +10561,7 @@ pub fn wake_preempt_task(waker: Waker, expected_task: u64) {
             if home as usize == cpu
                 && expected_task != current_task_id().raw()
                 && cell.direct_eligible.load(Ordering::Acquire)
+                && !energy::in_charge()
             {
                 // Keep the sleeping owner indexed in PARKED. The existing
                 // claim revalidates ownership, policy, affinity and budgets;
@@ -10429,8 +10590,9 @@ pub fn wake_preempt_task(waker: Waker, expected_task: u64) {
 /// runnable and dispatchable (not throttled), affinity-permitted, its
 /// published scheduling still current, a user task only under user-task
 /// SMP, and never an admitted reservation (pinned to its admission CPU).
-/// A deadline task leaves only a CPU that is too small for it
-/// ([`wake_deadline_task`]).
+/// A deadline task leaves only a CPU that is too small for it or that another
+/// one runs on ([`wake_deadline_task`]). While tasks are placed by energy, any
+/// other task on the same terms as a realtime one.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn wakee_migratable(slot: &TaskSlot, dest: CpuId) -> bool {
     let by_class = match slot.spec.class {
@@ -10438,9 +10600,10 @@ fn wakee_migratable(slot: &TaskSlot, dest: CpuId) -> bool {
         SchedClass::Deadline => {
             let home = slot.awake.cpu.load(Ordering::Acquire) as usize;
             let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
-            !topology::current().fits_deadline_task(home, needed)
+            deadline::claims(home) || !topology::current().fits_deadline_task(home, needed)
         }
-        _ => false,
+        // The balancer will not make up for a task that a wake could not move.
+        _ => energy::in_charge() && slot.donation.is_none(),
     };
     direct_handoff_slot_eligible(slot, dest)
         || (by_class
@@ -10623,6 +10786,18 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // already relies on.
     let wakee = unsafe { &*cell };
     let rt_blocked = rt_wakee_blocked(wakee, h);
+    // `rt_priority` is 0 for a deadline task only.
+    if wakee.user_rt.load(Ordering::Acquire)
+        && wakee.rt_priority.load(Ordering::Acquire) == 0
+        && deadline::claims(h)
+        && !isolation::is_isolated(h)
+        && narf_arch::current::asm::interrupts_enabled()
+    {
+        // Its CPU runs another one, or expects one.
+        let needed = wakee.dl_capacity.load(Ordering::Acquire);
+        wake_deadline_task(wakee, home, needed, notified);
+        return;
+    }
     let core_cookie = wakee.core_cookie.load(Ordering::Relaxed);
     let me = narf_lib::percpu::current_cpu();
     let remote = h != me;
@@ -10695,7 +10870,8 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     // `pull_rt_task`), and kick it so a fair task there yields promptly.
     if let Some(priority) = rt_blocked {
         let allowed_mask = allowed_set.map_or(CpuMask::FULL, |set| set.mask());
-        if let Some(t) = lowest_priority_allowed(h, allowed_mask, SchedClass::Realtime, priority) {
+        let needed = uclamp::realtime_capacity(wakee);
+        if let Some(t) = lowest_priority_allowed(h, allowed_mask, priority, needed) {
             if try_migrate_wakee_to(home, t as u32, cell) {
                 note_wake_placement(WakePlacement::Moved);
                 schedstat::note_ttwu_move(home, t as u32, t == me);
@@ -10797,26 +10973,37 @@ fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Optio
         || !STEAL_ENABLED.load(Ordering::Acquire)
         || h >= CPU_HALTED.len()
         || isolation::is_isolated(h)
-        || !narf_arch::current::asm::interrupts_enabled()
     {
         return false;
     }
     // SAFETY: a wake with a task has a cell, which the caller of
     // `wake_place_and_kick` pins for that call.
     let wakee = unsafe { &*cell };
+    if !narf_arch::current::asm::interrupts_enabled() {
+        if energy::in_charge() {
+            wakee.unplaced.store(true, Ordering::Relaxed);
+        }
+        return false;
+    }
     let topology = topology::current();
     if wakee.user_rt.load(Ordering::Acquire) {
-        // `rt_task_fits_capacity`: a realtime task runs on any CPU.
-        let needed = wakee.dl_capacity.load(Ordering::Acquire);
-        return !topology.fits_deadline_task(h, needed)
-            && wake_deadline_task(wakee, home, needed, notified);
+        if fits_strict_task(topology, h, wakee) {
+            return false;
+        }
+        return match wakee.dl_capacity.load(Ordering::Acquire) {
+            0 => wake_realtime_task(wakee, home),
+            needed => wake_deadline_task(wakee, home, needed, notified),
+        };
     }
     // A policy with a placement of its own is asked for it, as on equal CPUs.
     // One that cannot be looked at now is taken for such.
     if policy::try_with_scheduler(CpuId(home), policy::uses_core_placement) != Some(true) {
         return false;
     }
-    let Some(util) = wakee.cputime.as_deref().map(TaskCputime::util_est) else {
+    if energy::in_charge() && wake_by_energy(wakee, home, notified) {
+        return true;
+    }
+    let Some(need) = wakee.cputime.as_deref().map(TaskCputime::need) else {
         return false;
     };
     let me = narf_lib::percpu::current_cpu();
@@ -10828,7 +11015,7 @@ fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Optio
             && CURRENT_TASK[h].0.load(Ordering::Acquire) == TaskId::NONE.raw()
             && WAKE_PRESSURE[h].load(Ordering::Acquire) < 2);
     // `asym_fits_cpu`.
-    let home_fits = cpu_capacity::fits_capacity(util, cpu_capacity::capacity_of(h, now))
+    let home_fits = topology.fits(h, &need, cpu_capacity::capacity_of(h, now)) == uclamp::Fit::Yes
         && (!topology.smt_active() || topology.is_core_idle(h, &cpu_sibling_idle));
     if home_fits && (home_idle || h == me) {
         return false;
@@ -10842,7 +11029,7 @@ fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Optio
             cpu_available_idle(cpu)
         }
     };
-    let target = select_idle_by_capacity(h, wakee, util, &idle);
+    let target = select_idle_by_capacity(h, wakee, need, &idle);
     let Some(target) = target.filter(|&target| target != h) else {
         return false;
     };
@@ -10853,6 +11040,36 @@ fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Optio
             notify_wake_cpu_once(target as u32, notified);
             note_wake_placement(WakePlacement::PullKick);
         }
+    }
+    true
+}
+
+/// Linux `select_task_rq_fair` while no CPU is overutilized: the wakee goes to
+/// the CPU that `find_energy_efficient_cpu` names, or stays at `home`, idle or
+/// not. Returns whether the wake is dealt with.
+///
+/// A `home` that is not rescheduling ([`cpu_not_rescheduling`]) keeps nothing;
+/// what is done about it does not depend on energy.
+#[inline(never)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn wake_by_energy(wakee: &WakeCell, home: u32, notified: Option<u32>) -> bool {
+    let h = home as usize;
+    wakee.unplaced.store(false, Ordering::Relaxed);
+    let Some(target) = energy::select_cpu(wakee, h) else {
+        return false;
+    };
+    if target == h {
+        let stalled = h != narf_lib::percpu::current_cpu()
+            && cpu_not_rescheduling(h, narf_time::now_cycles());
+        if !stalled {
+            notify_wake_cpu_once(home, notified);
+        }
+        return !stalled;
+    }
+    if !move_wakee(wakee, home, target as u32) {
+        // Somebody else has the queue of `home` now. It looks again itself.
+        wakee.unplaced.store(true, Ordering::Relaxed);
+        notify_wake_cpu_once(home, notified);
     }
     true
 }
@@ -10869,18 +11086,45 @@ fn move_wakee(wakee: &WakeCell, home: u32, target: u32) -> bool {
     moved
 }
 
-/// Linux `select_task_rq_dl` with `dl_task_fits_capacity`: a deadline task that
-/// needs more than its CPU `home` has goes to a CPU that is big enough and runs
-/// no deadline task, and preempts what runs there. Always deals with the wake.
+/// Linux `select_task_rq_rt` with `rt_task_fits_capacity`: a realtime task whose
+/// CPU `home` is too small for it goes to a CPU that is big enough, busy ones
+/// included, and preempts what runs there. Of those it takes the one that runs
+/// the weakest task. `false` when there is none, or the task cannot be moved from
+/// here: then it is placed by its priority alone, and the enqueue looks again
+/// ([`rt_wake_target`]).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn wake_realtime_task(wakee: &WakeCell, home: u32) -> bool {
+    let raw = wakee.rt_priority.load(Ordering::Acquire);
+    if !(1..=99).contains(&raw) {
+        return false;
+    }
+    let allowed = task_affinity(TaskId(wakee.task)).map_or(CpuMask::FULL, |set| set.mask());
+    let needed = uclamp::realtime_capacity(wakee);
+    let Some(target) = rt_wake_target(home as usize, allowed, Priority(-raw), needed) else {
+        return false;
+    };
+    if !topology::current().fits_realtime_task(target, needed)
+        || !move_wakee(wakee, home, target as u32)
+    {
+        return false;
+    }
+    user_policy::note_rt_wake(wakee, target as u32);
+    true
+}
+
+/// Linux `select_task_rq_dl` with `dl_task_fits_capacity`: a deadline task whose
+/// CPU `home` runs another one, or is too small for it, goes to a CPU that runs
+/// none and is big enough if there is one, and preempts what runs there. Always
+/// deals with the wake.
 ///
-/// When every CPU that it may use runs a deadline task, it stays. Linux would
-/// then take the CPU whose task has the latest deadline (`cpudl_maximum`), if
-/// this one's is earlier.
+/// When every CPU that it may use runs a deadline task, it stays for now. Its
+/// deadline is not known before it is queued there, and then `home` compares it
+/// with those of the others ([`deadline::enqueue_target`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn wake_deadline_task(wakee: &WakeCell, home: u32, needed: u32, notified: Option<u32>) -> bool {
     let allowed = task_affinity(TaskId(wakee.task)).map_or(CpuMask::FULL, |set| set.mask());
-    let target =
-        find_deadline_cpu(home as usize, allowed, needed).filter(|&target| target != home as usize);
+    let target = deadline::find_free_cpu(home as usize, allowed, needed)
+        .filter(|&target| target != home as usize);
     match target {
         Some(target) if move_wakee(wakee, home, target as u32) => {
             user_policy::note_rt_wake(wakee, target as u32);
@@ -11385,6 +11629,7 @@ pub fn poll_one_round() -> usize {
         slot.advance_vfloor(cpu);
         boost::note_dispatch(cpu, &slot);
         publish_current_sched(cpu, &slot);
+        deadline::push_waiting(cpu, &slot);
         let waker = make_waker(slot.awake.clone());
         let mut ctx = Context::from_waker(&waker);
         let start = Instant::now();
@@ -11394,7 +11639,7 @@ pub fn poll_one_round() -> usize {
             publish_budget_window(cpu, start.as_cycles(), view, &slot.spec.budget);
             view
         });
-        let user_budget = user_policy::begin(&slot, cpu, start.as_cycles());
+        let user_budget = deadline::begin_run(&slot, cpu, start.as_cycles());
         if let Some(view) = user_budget {
             publish_user_rt_window(cpu, start.as_cycles(), view);
         }
@@ -11440,7 +11685,9 @@ pub fn poll_one_round() -> usize {
             .cycles_since(start)
             .saturating_sub(interrupt_elapsed)
             .saturating_sub(stackful::take_direct_foreign_cycles());
-        user_policy::charge(&slot, cpu, elapsed);
+        if deadline::end_run(&slot, cpu, elapsed) {
+            deadline::pull_tasks(cpu);
+        }
         policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
         let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
         // Weighted EEVDF: charge the cycles this dispatch ran to the
@@ -11770,7 +12017,7 @@ fn may_stop_tick(governor_allows: bool) -> bool {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Debug, Default)]
 struct AddressSpaceHandoff {
-    incoming_root: Option<u64>,
+    incoming_root: Option<IncomingRoot>,
     active: Option<Arc<AddressSpace>>,
 }
 
@@ -11817,7 +12064,7 @@ impl AddressSpaceHandoff {
             // Preserve the complete architecture root, including PCID/ASID,
             // once for the exact restore at the end of this handoff scope.
             // SAFETY: scheduler execution is CPL0/EL1.
-            self.incoming_root = Some(unsafe { read_active_address_space_root() });
+            self.incoming_root = Some(unsafe { save_active_address_space_root() });
         }
 
         if next.activate().is_ok() {
@@ -11902,11 +12149,26 @@ impl AddressSpaceHandoff {
     }
 }
 
+/// The complete CR3 value.
+#[cfg(target_arch = "x86_64")]
+type IncomingRoot = u64;
+/// The complete TTBR0_EL1 value, with what tells whether its ASID still belongs to
+/// it by the time it is restored.
+#[cfg(target_arch = "aarch64")]
+type IncomingRoot = narf_memory::aarch64::context::SavedRoot;
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_active_address_space_root() -> u64 {
     // SAFETY: forwarded CPL0 contract.
     unsafe { narf_arch::x86_64::cr::read_cr3() }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn save_active_address_space_root() -> IncomingRoot {
+    // SAFETY: forwarded CPL0 contract.
+    unsafe { read_active_address_space_root() }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -11943,7 +12205,7 @@ unsafe fn restore_active_address_space_root(root: u64, cpu: usize) {
     });
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
 #[inline]
 unsafe fn read_active_address_space_root() -> u64 {
     // SAFETY: forwarded EL1 contract.
@@ -11952,11 +12214,17 @@ unsafe fn read_active_address_space_root() -> u64 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn restore_active_address_space_root(root: u64, _cpu: usize) {
-    // SAFETY: `root` is the complete `(root, ASID)` TTBR0 value captured on
-    // this CPU, and the retained Arc keeps the outgoing root live until after
-    // this restore. Lifetime-scoped ASIDs need no switch-time invalidation.
-    unsafe { narf_arch::aarch64::sysreg::write_ttbr0_el1(root) };
+unsafe fn save_active_address_space_root() -> IncomingRoot {
+    // SAFETY: forwarded EL1 contract.
+    unsafe { narf_memory::aarch64::context::save() }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn restore_active_address_space_root(root: IncomingRoot, _cpu: usize) {
+    // SAFETY: `root` was saved on this CPU, and the retained Arc keeps the
+    // outgoing root live until after this restore.
+    unsafe { narf_memory::aarch64::context::restore(root) };
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -12151,6 +12419,7 @@ pub fn run_until_empty() {
             slot.advance_vfloor(cpu);
             boost::note_dispatch(cpu, &slot);
             publish_current_sched(cpu, &slot);
+            deadline::push_waiting(cpu, &slot);
 
             // Linux-style `active_mm` handoff: a task of the address space
             // this CPU already has loaded, whether from the previous dispatch
@@ -12174,7 +12443,7 @@ pub fn run_until_empty() {
                 publish_budget_window(cpu, start.as_cycles(), view, &slot.spec.budget);
                 view
             });
-            let user_budget = user_policy::begin(&slot, cpu, start.as_cycles());
+            let user_budget = deadline::begin_run(&slot, cpu, start.as_cycles());
             if let Some(view) = user_budget {
                 publish_user_rt_window(cpu, start.as_cycles(), view);
             }
@@ -12266,7 +12535,9 @@ pub fn run_until_empty() {
                 .cycles_since(start)
                 .saturating_sub(interrupt_elapsed)
                 .saturating_sub(stackful::take_direct_foreign_cycles());
-            user_policy::charge(&slot, cpu, elapsed);
+            if deadline::end_run(&slot, cpu, elapsed) {
+                deadline::pull_tasks(cpu);
+            }
             policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
             let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
             // Weighted EEVDF: charge the cycles this dispatch ran to the
@@ -12423,6 +12694,7 @@ pub fn run_until_empty() {
                 .as_ref()
                 .is_none_or(|parked| parked.busy_len() == 0);
         if !local_dispatchable {
+            deadline::nothing_runs(cpu);
             if !held_back {
                 core_sched::release(cpu);
             }
@@ -13352,6 +13624,7 @@ fn try_steal_one(cpu: usize) -> bool {
     if !STEAL_ENABLED.load(Ordering::Acquire) {
         return false;
     }
+    energy::balance();
     let strategy = match crate::steal::snapshot() {
         Some(s) => s,
         // No strategy installed (pre-`init` very early boot). The
@@ -13376,7 +13649,11 @@ fn try_steal_one(cpu: usize) -> bool {
         }
         _ => IdleBalance::NewlyIdle,
     };
-    steal_pass(cpu, &**strategy, online, narf_lib::smp::is_online, kind)
+    let stole = steal_pass(cpu, &**strategy, online, narf_lib::smp::is_online, kind);
+    if !stole {
+        cpu_capacity::misfit::newly_idle(cpu);
+    }
+    stole
 }
 
 /// Linux's `enum cpu_idle_type` for an idle steal pass.
@@ -13554,27 +13831,61 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
     try_steal_counted(victim, cpu, strategy).is_some()
 }
 
+/// Whether [`energy`] keeps the fair tasks of `victim` where they are: Linux
+/// `sched_balance_find_src_group`, which finds the machine balanced while no CPU
+/// is overutilized. A victim that runs none of its tasks is another matter, be it
+/// stalled or forced idle (`sched_core_balance`), and so is one with a policy
+/// that places its tasks itself.
+fn keeps_fair_tasks(victim: usize) -> bool {
+    energy::in_charge()
+        && !cpu_not_rescheduling(victim, narf_time::now_cycles())
+        && !core_sched::forced_idle(victim)
+        && policy::try_with_scheduler(CpuId(victim as u32), policy::uses_core_placement)
+            != Some(false)
+}
+
+/// Whether Linux has the task of this class in its fair class, or in `sched_ext`.
+const fn is_fair_class(class: SchedClass) -> bool {
+    !matches!(class, SchedClass::Realtime | SchedClass::Deadline)
+}
+
 /// Which tasks a steal/pull may take. `Any` is the idle thief's search. It
-/// leaves a deadline task to a victim that is bigger for it than the thief.
+/// leaves a deadline task to a victim that is bigger for it than the thief and
+/// gets to it soon, and takes a fair one only if `fair` says so
+/// ([`keeps_fair_tasks`]).
 /// `RealtimePull` is a busy-but-weaker CPU pulling only an RT task that
 /// would preempt its current task (Linux `pull_rt_task`): taking a fair
 /// task there would just move queueing from one busy CPU to another.
+/// `DeadlinePull` is a CPU whose deadline task has stopped (Linux
+/// `pull_dl_task`).
 #[derive(Copy, Clone)]
 enum StealMode {
-    Any { victim: usize, thief: usize },
+    Any {
+        victim: usize,
+        thief: usize,
+        fair: bool,
+    },
     RealtimePull(CurrentPriority),
+    DeadlinePull {
+        victim: usize,
+        thief: usize,
+    },
 }
 
 impl StealMode {
     fn admits(self, slot: &TaskSlot) -> bool {
         match self {
-            StealMode::Any { victim, thief } => {
-                slot.spec.class != SchedClass::Deadline
-                    || !topology::current().bigger_for_deadline_task(
-                        victim,
-                        thief,
-                        slot.awake.dl_capacity.load(Ordering::Acquire),
-                    )
+            StealMode::Any {
+                victim,
+                thief,
+                fair,
+            } => match slot.spec.class {
+                SchedClass::Deadline => !deadline::kept_by(victim, thief, slot),
+                SchedClass::Realtime => true,
+                _ => fair,
+            },
+            StealMode::DeadlinePull { victim, thief } => {
+                deadline::pull_candidate(slot, victim, thief)
             }
             StealMode::RealtimePull(current) => {
                 slot.spec.class == SchedClass::Realtime
@@ -13666,7 +13977,11 @@ fn try_steal_counted(
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
 ) -> Option<usize> {
-    let mode = StealMode::Any { victim, thief: cpu };
+    let mode = StealMode::Any {
+        victim,
+        thief: cpu,
+        fair: !keeps_fair_tasks(victim),
+    };
     try_steal_counted_mode(victim, cpu, strategy, mode)
 }
 
@@ -14346,6 +14661,9 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if matches!(state, CpuState::Active | CpuState::Idle) {
         return false;
     }
+    if cpu_hotplug::is_dying(cpu) {
+        cpu_hotplug::play_dead(cpu);
+    }
     // The CPU that asked goes on at the acknowledgement: it may stop this one
     // at any instruction from there on, or take over what it retired to RCU
     // (`rcutree_report_cpu_dead` comes before `rcutree_migrate_callbacks`). So
@@ -14383,7 +14701,8 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if state_after_publish == CpuState::Draining {
         cpu_lifecycle::acknowledge_drain(cpu);
     }
-    if matches!(state_after_publish, CpuState::Active | CpuState::Idle) {
+    let dying = cpu_hotplug::is_dying(cpu);
+    if dying || matches!(state_after_publish, CpuState::Active | CpuState::Idle) {
         CPU_HALTED[cpu].store(false, Ordering::SeqCst);
         narf_memory::tlb_shootdown::mark_busy(cpu as u32);
         narf_rcu::exit_idle();
@@ -14391,7 +14710,7 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
             // SAFETY: restores the state masked above.
             unsafe { narf_arch::enable_interrupts() };
         }
-        return false;
+        return dying;
     }
 
     if interrupts_were_enabled {
@@ -14442,6 +14761,7 @@ pub fn run_forever() -> ! {
     // executor leaves RCU idle before every poll.)
     CPU_HALTED[cpu].store(false, Ordering::SeqCst);
     narf_memory::tlb_shootdown::mark_busy(cpu as u32);
+    cpu_hotplug::note_start(cpu);
     // Prepare this CPU's queues, workqueue pools and timer bases
     // before it is published Active: after that, wakes and work
     // can land here from any context, and none of them may
@@ -15105,6 +15425,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         user_rt: AtomicBool::new(false),
         rt_priority: core::sync::atomic::AtomicI8::new(0),
         dl_capacity: AtomicU32::new(0),
+        unplaced: AtomicBool::new(false),
         idle_worker: AtomicBool::new(false),
         at_user: AtomicBool::new(true),
         direct_eligible: AtomicBool::new(false),

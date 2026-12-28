@@ -16,9 +16,10 @@
 // - Documentation/devicetree/bindings/firmware/arm,scmi.yaml
 //   (GPL-2.0) `mboxes`/`shmem`, `protocol@14` `#clock-cells`,
 //   `protocol@17` `regulators/regulator@N` node shapes.
-// Modified for NARF. Attribution updated 2026-12-19.
+// Modified for NARF. Attribution updated 2026-12-28.
 
-//! SCMI mailbox transport + clock/voltage providers (#1051).
+//! SCMI mailbox transport + clock/voltage providers and the
+//! performance domains of the CPUs (#1051).
 //!
 //! On firmware-managed boards clocks and voltage rails sit
 //! behind SCMI: the OS asks the platform firmware over a
@@ -40,10 +41,11 @@
 //!   not registered defers its probe instead of guessing a
 //!   doorbell register.
 //! - **DT discovery**: [`parse_dt`] decodes the `arm,scmi`
-//!   node — `mboxes`/`shmem`, the `protocol@14` clock node,
-//!   and the `protocol@17` regulator children — including
-//!   dedicated per-protocol channels when the tree states
-//!   them.
+//!   node — `mboxes`/`shmem`, the `protocol@13` performance
+//!   node with the CPUs that name it, the `protocol@14` clock
+//!   node, and the `protocol@17` regulator children —
+//!   including dedicated per-protocol channels when the tree
+//!   states them.
 //! - **Providers**: [`bind`] runs base-protocol discovery,
 //!   gates registration on the protocols the firmware
 //!   actually lists (never register clocks/rails that would
@@ -52,9 +54,12 @@
 //!   DT regulator child into `narf_regulator`, in the
 //!   provider-registration plan's order (voltage before
 //!   clock).
+//! - **Performance domains** ([`perf`]): the levels and powers
+//!   of the domains that CPUs are in, which give those CPUs
+//!   their energy model.
 //!
 //! The fixture in `scmi_tests.rs` is a scripted SCP-side
-//! mailbox peer: it answers base/clock/voltage conversations
+//! mailbox peer: it answers base/performance/clock/voltage conversations
 //! in the shared channel when the doorbell rings, so the
 //! whole path — DT parse, transport, discovery gating,
 //! provider registration, consumer clock/regulator
@@ -75,6 +80,9 @@ use narf_firmware::scmi::{
 use narf_firmware::scmi_provider::{protocol_id, Discovery, ProviderRegistry};
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
+
+#[path = "scmi_perf.rs"]
+pub mod perf;
 
 pub const COMPATIBLE: &str = "arm,scmi";
 
@@ -385,6 +393,7 @@ pub struct VoltageNode {
 pub struct DtScmi {
     pub path: String,
     pub channel: ChannelDesc,
+    pub performance: Option<perf::PerfNode>,
     pub clock: Option<ClockNode>,
     pub voltage: Option<VoltageNode>,
 }
@@ -560,6 +569,7 @@ pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
         .ok_or(DtError::NotFound)?;
     let channel = parse_channel(&nodes, scmi)?;
 
+    let mut performance = None;
     let mut clock = None;
     let mut voltage = None;
     for child in nodes
@@ -573,6 +583,12 @@ pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
             continue;
         };
         match protocol_id {
+            x if x == u32::from(protocol::PERFORMANCE) => {
+                performance = Some(perf::PerfNode {
+                    channel: parse_dedicated_channel(&nodes, child)?,
+                    cpus: perf::parse_cpus(blob, &nodes, child.phandle()),
+                });
+            }
             x if x == u32::from(protocol::CLOCK) => {
                 if child.u32_prop("#clock-cells") != Some(1) {
                     return Err(DtError::BadClockNode);
@@ -622,6 +638,7 @@ pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
     Ok(DtScmi {
         path: String::from(path),
         channel,
+        performance,
         clock,
         voltage,
     })
@@ -883,6 +900,8 @@ pub struct BindReport {
     pub protocols: Vec<u8>,
     pub clock_registered: bool,
     pub regulators_registered: usize,
+    /// The performance domains of the CPUs.
+    pub performance: Option<perf::Performance>,
 }
 
 /// Build a handle for one channel through the caller's
@@ -907,7 +926,8 @@ fn make_handle(
 
 /// Bind one parsed SCMI node: base discovery, then register
 /// the clock and voltage providers the firmware offers and
-/// the tree describes, in registration-plan order. A
+/// the tree describes, in registration-plan order, and read
+/// the performance domains that CPUs are in. A
 /// protocol the firmware does not list, or the tree does
 /// not describe, registers nothing — its consumers defer,
 /// honestly.
@@ -937,6 +957,7 @@ pub fn bind(
 
     let mut clock_registered = false;
     let mut regulators_registered = 0usize;
+    let mut performance = None;
     for &protocol in &plan[..plan_count] {
         match protocol {
             protocol_id::VOLTAGE_DOMAIN => {
@@ -975,6 +996,21 @@ pub fn bind(
                 );
                 clock_registered = true;
             }
+            protocol_id::PERFORMANCE => {
+                // Nobody else uses a domain without CPUs.
+                let used = |perf: &&perf::PerfNode| !perf.cpus.is_empty();
+                let Some(perf) = node.performance.as_ref().filter(used) else {
+                    continue;
+                };
+                if registry.register(protocol).is_err() {
+                    continue;
+                }
+                let handle = match &perf.channel {
+                    Some(desc) => make_handle(desc, &make_channel)?,
+                    None => base_handle.clone(),
+                };
+                performance = perf::discover(&handle, perf).ok();
+            }
             _ => {}
         }
     }
@@ -984,6 +1020,7 @@ pub fn bind(
         protocols,
         clock_registered,
         regulators_registered,
+        performance,
     })
 }
 
@@ -1155,6 +1192,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         },
         report.regulators_registered,
     );
+    if let (Some(performance), Some(perf)) = (&report.performance, &node.performance) {
+        perf::register_energy_models(performance, perf);
+    }
     BOUND_PATHS.lock().push(String::from(path));
     Ok(())
 }

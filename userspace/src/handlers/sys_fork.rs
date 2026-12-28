@@ -81,7 +81,9 @@ pub(super) fn fork_cpu(
         .then(narf_scheduler::current_address_space)
         .flatten()
         .map(|space| space.memory_stats().resident_pages.saturating_mul(4096));
-    narf_scheduler::select_fork_cpu_near(allowed, preferred, node, footprint).or(rotated)
+    // `uclamp_fork`: such a child does not start with the clamps of its parent.
+    let reset = read_sched_state(current_task_id()).reset_on_fork;
+    narf_scheduler::select_fork_cpu_near(allowed, preferred, node, footprint, reset).or(rotated)
 }
 
 /// Boot trace (level 7, debug): the first few forks record the child's allowed CPUs and

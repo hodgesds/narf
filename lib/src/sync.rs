@@ -846,7 +846,7 @@ impl<T: ?Sized> Drop for SharedRegistryLockGuard<'_, T> {
 
 /// How many locks that disable IRQs each CPU holds. Counted on both
 /// architectures: the IRQ flag alone does not tell a caller that holds a
-/// lock from one that may sleep -- an aarch64 system call runs with IRQs
+/// lock from one that may sleep -- an aarch64 abort is handled with IRQs
 /// off from its entry on, and on x86_64 a masked entry (the kernel-test
 /// harness, a trap continuation) is indistinguishable from a held lock,
 /// while a holder that re-enables IRQs inside its section looks

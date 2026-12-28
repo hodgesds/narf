@@ -745,9 +745,8 @@ fn load_weight(priority: &super::ProcPriority) -> u64 {
 /// `/proc/<pid>/sched`: `kernel/sched/debug.c::proc_sched_show_task`.
 ///
 /// The block that `kernel.sched_schedstats` adds is absent, as it is on a Linux
-/// kernel where that is off, and so are the lines of `CONFIG_UCLAMP_TASK` and
-/// `CONFIG_SCHED_CLASS_EXT`, which NARF is without (`sched_setattr` refuses
-/// them too).
+/// kernel where that is off, and so is the line of `CONFIG_SCHED_CLASS_EXT`,
+/// which NARF is without (`sched_setattr` refuses that policy too).
 ///
 /// `se.avg` is up to date for a running task, where Linux shows what its last
 /// tick left.
@@ -795,6 +794,16 @@ fn render_sched(pid: u64, task: u64) -> String {
         ("se.avg.util_avg", average(u64::from(load.util_sum))),
         ("se.avg.last_update_time", load.last_update_ns),
         ("se.avg.util_est", u64::from(load.util_est)),
+        ("uclamp.min", u64::from(sched.clamps.min)),
+        ("uclamp.max", u64::from(sched.clamps.max)),
+        (
+            "effective uclamp.min",
+            u64::from(sched.clamps.effective_min),
+        ),
+        (
+            "effective uclamp.max",
+            u64::from(sched.clamps.effective_max),
+        ),
     ] {
         count(&mut s, name, value as i64);
     }
@@ -2093,6 +2102,12 @@ fn test_sched_snapshot(_pid: u64) -> super::ProcSchedSnapshot {
             last_update_ns: 8_000_000,
             util_est: 959,
         },
+        clamps: super::ProcClamps {
+            min: 300,
+            max: 900,
+            effective_min: 200,
+            effective_max: 800,
+        },
         numa: super::ProcNuma {
             scan_seq: Some(6),
             pages_migrated: 4,
@@ -2142,6 +2157,10 @@ fn smoke_sched_files_report_the_tasks_accounting() -> TestResult {
         ("se.avg.util_avg", "452"),
         ("se.avg.last_update_time", "8000000"),
         ("se.avg.util_est", "959"),
+        ("uclamp.min", "300"),
+        ("uclamp.max", "900"),
+        ("effective uclamp.min", "200"),
+        ("effective uclamp.max", "800"),
         ("mm->numa_scan_seq", "6"),
         ("numa_pages_migrated", "4"),
         ("numa_preferred_nid", "1"),

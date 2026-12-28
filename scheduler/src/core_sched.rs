@@ -819,6 +819,14 @@ pub(crate) fn start(cpu: usize, slot: &TaskSlot, wait: bool) -> Result<(), u64> 
         return Ok(());
     };
     let mut entity = Entity::of(slot);
+    if entity.class.rank() < SchedClass::Realtime.rank() {
+        if let Some(deadline) = crate::deadline::serving_deadline(cpu) {
+            // "p->dl_server" makes it one of the deadline class (`__task_prio`).
+            entity.class = SchedClass::Deadline;
+            entity.priority = Priority::NORMAL;
+            entity.deadline = deadline;
+        }
+    }
     let floors = crate::vfloors(cpu);
     let limits = Limits {
         turn: crate::tunables::base_slice_cycles() / SLICE_PARTS,
@@ -1826,7 +1834,8 @@ mod tests {
         let wakee = crate::new_wake_cell(crate::TaskId(u64::MAX - 1), here as u32, true);
         let place = |cookie: u64| {
             wakee.core_cookie.store(cookie, Ordering::SeqCst);
-            crate::select_idle_by_capacity(ap, &wakee, 1, &|cpu| cpu == ap)
+            let need = crate::cpu_capacity::Need::unclamped(1);
+            crate::select_idle_by_capacity(ap, &wakee, need, &|cpu| cpu == ap)
         };
         let (placed, misplaced) = (place(7), place(8));
         if foreign {

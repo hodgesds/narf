@@ -44,6 +44,8 @@ mod freezer_user;
 mod ia32_user;
 #[cfg(target_arch = "x86_64")]
 mod live_irq;
+#[cfg(all(target_arch = "aarch64", feature = "user-mode-e2e"))]
+mod migrate_user;
 #[cfg(feature = "user-mode-e2e")]
 mod pipe_abi;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]

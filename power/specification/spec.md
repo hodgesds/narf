@@ -377,20 +377,103 @@ performance, from `_CPC` or, without one or when it says 255, from
 differ, asym packing is turned on (`sched_set_itmt_support`). On a hybrid part
 whose cores have one thread each, the same HWP values become the CPUs'
 capacities instead (`hybrid_init_cpu_capacity_scaling`), with `no_turbo` the
-guaranteed ones, and each CPU's frequency is measured against its own highest
-one (`arch_set_cpu_capacity`). `intel_pstate=no_cas` on the command line keeps
-the ranking. When a CPU comes online or the machine wakes up from sleep, the
-CPU's governor worker turns HWP on again, reads what the CPU reaches now, moves
-the policy's limits to that and writes the request
-(`intel_pstate_hwp_reenable`). Then, and when a CPU goes offline or `no_turbo`
-changes, the capacities of all CPUs are told anew (`hybrid_update_capacity`).
-A CPU with an HWP policy does not go offline today: `cpu_take_offline` refuses
-it with `Busy`, because the CPU's governor worker is bound to it, and nothing
-moves or stops such a worker. In Linux the policy's CPU goes offline
-(`intel_pstate_cpu_offline`). What is said here of offline CPUs takes effect
-once that is possible.
-Not here: the energy model (`hybrid_register_perf_domain`) and the HWP
-notification interrupt, after which Linux reads the capabilities again.
+base performance (`max_pstate_physical`), and each CPU's frequency is measured
+against its own highest one (`arch_set_cpu_capacity`). `intel_pstate=no_cas` on
+the command line keeps the ranking. When a CPU comes online or the machine wakes
+up from sleep, the CPU's governor worker turns HWP on again, reads what the CPU
+reaches now, moves the policy's limits to that and writes the request
+(`intel_pstate_hwp_reenable`). Then, and when the CPU's capabilities change, a CPU
+goes offline or `no_turbo` changes, the capacities of all CPUs are told anew
+(`hybrid_update_capacity`); the first two rank the CPUs anew as well.
+With the capacities each CPU gets an energy model of its own
+(`hybrid_register_perf_domain`): four states at 40, 60, 80 and 100% of its
+capacity, at costs that have low-power E cores (those without an L3 cache) fill up
+first, E cores from 60% of that on, and P cores last. Tasks are placed by it while
+the governor of every CPU is `schedutil`.
+
+**The HWP notification** (`power/src/hwp_notify.rs`). A CPU with
+`X86_FEATURE_HWP_NOTIFY` interrupts when its guaranteed performance changes, and
+with `X86_FEATURE_HWP_HIGHEST_PERF_CHANGE` when its highest one does
+(`intel_pstate_enable_hwp_interrupt`). The interrupt comes through the thermal LVT
+entry (`narf_interrupts::x86_64::apic::enable_thermal_lvt`, vector 0xfa, `TRM` in
+`/proc/interrupts`), unless firmware takes thermal events in SMIs. 10 ms later the
+CPU's governor worker takes the capabilities over: `cpuinfo_max_freq`, the
+policy's limits and the request, capacity and rank follow
+(`intel_pstate_notify_work`). It then clears `IA32_HWP_STATUS`, before which the
+CPU does not interrupt again. The interrupt is off while the machine sleeps and
+while the CPU is offline.
+
+**A CPU goes offline** (`cpufreq_offline`, `cpufreq_online`; a step of
+`narf_scheduler::cpu_hotplug`). Before it stops, a CPU with an HWP policy asks for
+its lowest performance with the EPP that saves most, so that it does not hold up
+the other thread of its core (`intel_pstate_hwp_offline`), and its capacity goes
+back to the default. On amd-pstate the BIOS's minimum goes back into the request.
+The policy keeps its settings, and its files fail with EBUSY until the CPU is
+back. Then the CPU's governor worker, which ran nowhere meanwhile, restores the
+policy as after a system sleep.
+
+**`hwp_dynamic_boost`** (`power/src/hwp_boost.rs`, under
+`/sys/devices/system/cpu/intel_pstate/`, 0 or 1). While it is 1, a CPU on which
+two waits for I/O end within two ticks gets a higher minimum in its HWP request:
+half way to the guaranteed performance, then that, then the maximum
+(`intel_pstate_hwp_boost_up`). The minimum goes back at the first tick after 3 ms
+without one. Not under the `performance` and `userspace` policies. It is 1 at boot
+where the FADT says enterprise or performance server.
+
+**The energy model of the CPUs** (`power/src/energy_model.rs`, Linux
+`kernel/power/energy_model.c`).
+
+```rust
+pub struct Source<'a> { nr_states, active_power: &dyn Fn(khz) -> Option<ActivePower>,
+    get_cost: Option<&dyn Fn(khz) -> Option<u64>>, microwatts: bool, set_inefficient: Option<SetInefficient> }
+pub fn register_perf_domain(cpu: u32, cpus: &CpuMask, source: &Source<'_>) -> Result<(), EmError>;
+pub fn register_perf_domain_no_update(..) -> Result<(), EmError>;       // em_dev_register_pd_no_update
+pub fn compute_perf_domain_costs(states: &mut [PerfState]) -> Result<(), EmError>;
+pub fn update_perf_domain(cpu: u32, states: TcbVec<PerfState>) -> Result<(), EmError>;
+pub fn adjust_cpu_capacity(cpu: u32);  pub fn check_capacity_update();
+pub fn update_chip_binning(cpu: u32, power_of: &dyn Fn(khz) -> Option<ActivePower>) -> Result<(), EmError>;
+pub fn update_performance_limits(cpu: u32, min_khz: u64, max_khz: u64) -> Result<(), EmError>;
+pub fn registered(cpu: u32) -> bool;  pub fn perf_domain(cpu: u32) -> Option<PerfDomain>;
+```
+
+A source registers the CPUs that change their frequency together, all of one
+capacity, and gives the frequency and power of each state, in microwatts. The
+performance of a state is linear in its frequency, and its cost is ten times its
+power by its performance. A state that costs no less than a faster one is
+inefficient, and is left out if the cpufreq driver leaves it out as well. A
+source without power gives costs instead (an artificial model). Every change
+goes to the scheduler (`narf_scheduler::energy`, `scheduler/` §3.2). Only CPUs have
+a model, no devfreq devices.
+
+| Source | Linux | When |
+|--------|-------|------|
+| Intel hybrid parts (`hybrid_capacity.rs`) | `hybrid_register_perf_domain` | with the capacities |
+| Devicetree operating points (`energy_model/opp.rs`) | `dev_pm_opp_of_register_em` | aarch64 boot (`Stage::Late`) |
+| ACPI `_CPC`, `_PSD` and the MADT's efficiency classes (`energy_model/cppc.rs`) | `cppc_cpufreq_register_em` | aarch64 boot (`Stage::Late`) |
+| SCMI performance domains (`cpufreq_scmi_admission.rs`) | `scmi_cpufreq_register_em` | when the SCMI node binds (`drivers/platform/src/scmi_perf.rs`, `Stage::Device`) |
+
+In Linux the last three are asked for by the cpufreq driver. NARF has none on
+aarch64, so there the tables are made, and no governor follows the load, which
+energy aware scheduling needs. SCMI comes first: its CPUs keep that model. The
+devicetree says which domain a CPU is in (`clocks`, or `power-domains` with the
+name `perf`), and an `opp-shared` table can join domains; the firmware gives the
+levels, their power and its unit, without which there is no model. An SCMI node
+binds once the driver of its mailbox has registered a doorbell.
+
+The power of an operating point is its `opp-microwatt`, or
+`dynamic-power-coefficient * V^2 * f`. On a machine with ACPI
+the `_CPC` gives the capacities too (`topology_init_cpu_capacity_cppc`). It is read
+from integers and memory; a register in a PCC subspace cannot be read, and leaves
+every CPU at 1024 with no model. Where the highest performance of a `_CPC` rounds
+to more than its highest step, for which Linux looks without an end, it is taken as
+that step.
+
+`/sys/kernel/debug/energy_model/cpu<N>/` has `cpus`, `flags`, `id` and for each
+state `ps:<kHz>/{frequency,power,cost,performance,inefficient}`. The generic
+netlink family `dev-energymodel` (`kernel/power/em_netlink.c`, id 0x1D, resolved by
+name) answers `GET_PERF_DOMAINS` and `GET_PERF_TABLE`, and tells its group `event`
+of new and changed domains. `kernel.sched_energy_aware` is described in
+`filesystem/` §3.13.
 
 On `amd-pstate-epp` the files are those of Linux's `setpolicy` driver
 (`cpufreq.c`, `amd-pstate.c`; see "amd-pstate (active mode)" below):
@@ -748,7 +831,14 @@ directly through the frequency-hint hook
 anchor and clamps into the window, `FreqHint::Clear` withdraws it.
 Hints are sticky until replaced or cleared, and the hook itself only
 stores atomics and wakes the worker (rate-limited like the edge hook),
-so it is safe from any policy hook. On amd-pstate, which has no
+so it is safe from any policy hook. On `_PSS` the sampled utilisation, or a
+`FreqHint::Util` in its place, is held between the utilisation clamps of the
+CPU's tasks (`narf_scheduler::uclamp::perf_request`, Linux
+`sugov_effective_cpu_perf`). The worker leaves itself out of them, a clamp that
+changes wakes it at the CPU's next tick, and a maximum that the tasks have
+reached is written even inside the hysteresis band (`sugov_hold_freq`). HWP and
+amd-pstate choose by themselves and do not see the clamps, as in Linux's active
+modes. On amd-pstate, which has no
 governor worker, a per-CPU hint applier (spawned pinned by
 `start_workers`) applies the stored hint as the policy's
 minimum-frequency request — util interpolates the cpuinfo range, an
@@ -784,7 +874,8 @@ registration re-resolve on late load (Linux cpu-drivers.rst §1.2),
 and the kind-vs-hardware `-ENODEV` check. The `_PSS` backend is
 still a stub (`read_pss_package` returns `None`, `write_desired_pss`
 is a deferred no-op) and is not a module candidate until the backend
-is real. There is no aarch64 cpufreq backend and no SCMI transport;
+is real. There is no aarch64 cpufreq backend: of SCMI's performance
+protocol only discovery is there, for the energy model (§3.2);
 an ARM driver needs a different export set, designed when a backend
 exists.
 
@@ -2181,8 +2272,8 @@ registration, suspend pass) → device mutex (passive parent before child)
 the next update, that work, or `flush_pending_update` (which the
 `min_freq` / `max_freq` stores call before returning) applies it.
 LINUX-GAP: NARF drives no devfreq-capable hardware (no SoC GPU, memory
-controller, bus monitor, interconnect, and no SCMI transport or perf
-driver: `narf-scmi` holds only traits), so no device registers outside
+controller, bus monitor, interconnect, and no driver for the SCMI
+performance domains of devices), so no device registers outside
 kernel tests and `/sys/class/devfreq` stays empty; no cpufreq backend
 installs a `CpufreqSource` (no CPU OPP tables), so a CPU-following passive
 device fails with `-EPROBE_DEFER`; class devices have no `power/` group;
@@ -3441,29 +3532,12 @@ can opt in.
 
 ### 8.2 E-core / P-core energy model (resolved)
 
-**Decision:** **`power/` exposes per-class energy curves
-that `scheduler/` consumes**. Each `CpuClass` (`Performance`,
-`Efficient`, `Mixed`) has a model:
-
-```rust
-pub struct EnergyCurve {
-    pub perf_at_freq:    fn(MHz) -> PerfScore,    // monotonic
-    pub power_at_freq:   fn(MHz) -> Milliwatt,    // monotonic
-    pub min_freq:        MHz,
-    pub max_freq:        MHz,
-    pub idle_power:      Milliwatt,
-}
-```
-
-The scheduler picks the (cpu_class, freq) tuple that
-minimises `power / perf` for each task subject to its
-deadline / interactivity hint. RT tasks are treated as
-"max perf at any energy"; Idle tasks as "min energy at any
-perf."
-
-The energy curves are populated from CPUID (x86_64) /
-PSCI/SCMI (aarch64) at boot. Platforms without published
-curves get a heuristic default (linear power vs. freq).
+**Decision:** **Linux's energy model and energy aware
+scheduling**. `power/` has a table for each performance domain
+(`energy_model`, §3.2), and `scheduler/` places the tasks that
+wake up by it (`narf_scheduler::energy`). Realtime and deadline
+tasks do not go by energy. A platform that says nothing about
+power has no model, and its scheduler works as without one.
 
 ### 8.3 AML evaluation (current implementation)
 
@@ -3523,7 +3597,7 @@ This keeps the framework uniform — SCMI is just another bus
 - `DState` enum (D0..D3Cold).
 - `Cap<DevicePm, _>`, `Cap<FreqHint, _>`, `Cap<Power, _>`.
 - `DeviceRuntimePm::transition(target: DState)`.
-- `EnergyCurve` accessor.
+- `energy_model::perf_domain(cpu)`.
 
 `POWER_ABI_MAJOR = 1`, `POWER_ABI_MINOR = 0`.
 

@@ -92,6 +92,23 @@ pub fn alloc_trap_stack(
     narf_memory::kstack::KernelStack::alloc(len)
 }
 
+/// `(base, top)` of the running CPU's guarded stack `which`: the one that it had
+/// before it was off, or a new one that it keeps for good.
+pub fn own_trap_stack(
+    which: narf_memory::kstack::CpuStack,
+    index: usize,
+    len: usize,
+) -> Result<(u64, u64), narf_memory::kstack::KstackError> {
+    if let Some(stack) = narf_memory::kstack::cpu_stack(which, index) {
+        return Ok(stack);
+    }
+    let stack = alloc_trap_stack(len)?;
+    let (base, top) = (stack.base(), stack.top() & !0xF);
+    core::mem::forget(stack);
+    narf_memory::kstack::set_cpu_stack(which, index, base, top);
+    Ok((base, top))
+}
+
 /// Tag one VA range's pages `FRAME_TCB` on every kernel alias,
 /// logging the outcome and returning whether it tagged. Failure
 /// leaves the range FRAME-keyed and is reported, never silently

@@ -282,6 +282,14 @@ pub fn set_cpu_stack(which: CpuStack, index: usize, base: u64, top: u64) {
     }
 }
 
+/// The running CPU's own stack `which`, if [`set_cpu_stack`] recorded one: a CPU
+/// that was off and starts again uses it anew.
+pub fn cpu_stack(which: CpuStack, index: usize) -> Option<(u64, u64)> {
+    let stacks = cpu_stacks();
+    let stack = stacks.get(which as usize + index)?;
+    (stack.1 != 0).then_some(*stack)
+}
+
 /// `(base, top)` of the stacks recorded for the running CPU, `(0, 0)` for one
 /// that is not. Lock-free; for a context that cannot leave the CPU.
 pub fn cpu_stacks() -> [(u64, u64); CPU_STACKS] {
