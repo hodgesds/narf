@@ -113,18 +113,19 @@ impl AddressSpace {
         true
     }
 
-    /// Wait until no swap-out has the page at `va`, or for as long as a caller
-    /// that cannot sleep may.
-    pub(super) fn wait_while_evicted(&self, va: u64) {
+    /// Wait until no swap-out has the page at `va`. `false`: one has it still, and the
+    /// caller, which cannot sleep, has waited for as long as it may.
+    pub(super) fn wait_while_evicted(&self, va: u64) -> bool {
         let mut wait = vma_lock::SwapWait::new(&self.vma_transaction);
         while matches!(
             self.regions.lock().swap_pages.get(&va),
             Some(SwapPageState::Evicting { .. })
         ) {
             if !wait.pause() && wait.gave_up() {
-                break;
+                return false;
             }
         }
+        true
     }
 
     /// Put into `found` the frames of shared pages at `from` and above that `scan`

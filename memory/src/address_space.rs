@@ -15923,7 +15923,14 @@ impl AddressSpace {
     ///   initialised.
     pub unsafe fn cow_split_on_write(&self, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.cow_split_mode(vaddr, false) }
+        let split = unsafe { self.cow_split_mode(vaddr, false) };
+        if split != Err(AddressSpaceError::InSwap) {
+            return split;
+        }
+        // The access is made again, and faults the page in once it has left.
+        #[cfg(target_arch = "x86_64")]
+        self.wait_while_evicted(vaddr.as_u64() & !0xFFF);
+        Ok(())
     }
 
     /// [`Self::cow_split_mode`] outside a page fault (`get_user_pages`): waits for
@@ -15937,11 +15944,17 @@ impl AddressSpace {
         force: bool,
     ) -> Result<(), AddressSpaceError> {
         let mut waits = 0;
-        #[cfg(target_arch = "x86_64")]
-        self.wait_while_evicted(vaddr.as_u64() & !0xFFF);
         loop {
             // SAFETY: the caller's contract.
             match unsafe { self.cow_split_mode(vaddr, force) } {
+                // Once reclaim is done with the page it may be here still. A caller
+                // that cannot sleep that long looks for it again itself.
+                #[cfg(target_arch = "x86_64")]
+                Err(AddressSpaceError::InSwap) => {
+                    if !self.wait_while_evicted(vaddr.as_u64() & !0xFFF) {
+                        return Ok(());
+                    }
+                }
                 Err(AddressSpaceError::ReclaimPressure(ticket))
                     if crate::reclaim::wait_to_retry(
                         crate::FrameAllocError::ReservePressure(ticket),
@@ -15962,6 +15975,8 @@ impl AddressSpace {
     /// read-only text after fork, a `PROT_NONE` page — which is how a
     /// debugger plants a breakpoint without writing through to the frame the
     /// tracee's parent (or the vDSO master) still maps.
+    ///
+    /// `InSwap`: reclaim is about to take the shared page from all its owners.
     ///
     /// # Safety
     /// As [`Self::cow_split_on_write`].
@@ -16038,10 +16053,9 @@ impl AddressSpace {
             if crate::frame::cow::sharers(old_phys) <= 1 {
                 return Ok(());
             }
-            // Reclaim swaps the page out for all its owners (`swap_shared`). The
-            // access is made again, and faults the page in once that is done.
+            // Reclaim swaps the page out for all its owners (`swap_shared`).
             if regions.swap_pages.contains_key(&v) {
-                return Ok(());
+                return Err(AddressSpaceError::InSwap);
             }
             if regions.cow_pages.contains_key(&v) {
                 // A peer owns this exact copy. The trap path retries the

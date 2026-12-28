@@ -7,12 +7,13 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{swap_out_of_all, AddressSpace, SharedSwapOut};
-use crate::address_space::{Region, RegionPerms, UserPagePin};
+use crate::address_space::{AddressSpaceError, Region, RegionPerms, UserPagePin};
 use crate::reclaim::AnonScan;
 use crate::x86_64::paging::{__set_accessed_for_test, translate};
 use crate::{PhysAddr, VirtAddr, ZramBackend};
@@ -188,6 +189,8 @@ kernel_test_in!("memory/swap", smoke_swap_shared_page_stays_for_all);
 
 static RACE: IrqSafeSpinLock<Option<(Arc<AddressSpace>, u64)>> = IrqSafeSpinLock::new(None);
 static HELD: IrqSafeSpinLock<Option<UserPagePin>> = IrqSafeSpinLock::new(None);
+/// The write fault did not see that the page was on its way out.
+static COPIED: AtomicBool = AtomicBool::new(false);
 
 /// While the page is on its way out: a write fault that wants a copy of it, and
 /// somebody who takes hold of it.
@@ -195,7 +198,8 @@ fn write_and_hold() {
     let target = RACE.lock().clone();
     if let Some((space, at)) = target {
         // SAFETY: the test's live root.
-        let _ = unsafe { space.cow_split_on_write(VirtAddr::new(at)) };
+        let split = unsafe { space.cow_split_mode(VirtAddr::new(at), false) };
+        COPIED.store(split != Err(AddressSpaceError::InSwap), Ordering::Relaxed);
         let held = space.get_user_page(VirtAddr::new(at));
         *HELD.lock() = held;
     }
@@ -216,6 +220,10 @@ fn smoke_swap_shared_page_held_on_the_way_out() -> TestResult {
         crate::swap::__test_after_swap_commit(None);
         *RACE.lock() = None;
         let held = HELD.lock().take();
+        check(
+            !COPIED.load(Ordering::Relaxed),
+            "a write copied a page on its way out",
+        )?;
         check(held.is_some(), "nobody got hold of the page")?;
         check(done == Ok(false), "a page somebody holds was swapped out")?;
         check(both_have(both, at, phys), "an owner lost the held page")?;
