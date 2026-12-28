@@ -29,7 +29,7 @@
 use crate::tcb_map::TcbMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::arp_cache;
 use crate::iface;

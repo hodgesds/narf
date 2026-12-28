@@ -6,8 +6,7 @@
 //! `container_of` in the callback, and `timer_shutdown_sync` at teardown
 //! (kernel/time/timer.c, include/linux/timer.h).
 //!
-//! A driver that embeds a [`TimerList`] itself has four things to get right,
-//! each of which froze or crashed a machine at some point:
+//! A driver that embeds a [`TimerList`] itself has four things to get right:
 //!
 //! - The timer is a link of its CPU's wheel, which every protection domain
 //!   follows, so it may not come from the heap of the domain that probes the
