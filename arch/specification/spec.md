@@ -195,7 +195,14 @@ pub fn current_domain_byte() -> u8;        // the reported domain, windows or no
 pub fn enter_domain_scope(domain: u8) -> AllocRouting; // sets the windows aside
 pub fn exit_domain_scope(previous: AllocRouting);
 pub fn replace_shared_alloc_windows(windows: u8) -> u8;
-/// FRAME and no window until it drops: interrupts, faults, foreign work.
+/// Which loadable module's code runs here; carried with the routing word.
+pub struct ModuleContext { pub callback: u64, pub init: u64 } // 0: none
+pub fn module_context() -> ModuleContext;
+pub fn replace_module_context(next: ModuleContext) -> ModuleContext;
+pub fn swap_module_callback(id: u64) -> u64;
+pub fn swap_module_init(id: u64) -> u64;
+/// FRAME, no window and no module until it drops: interrupts, faults,
+/// foreign work.
 pub struct NeutralRouting;
 impl NeutralRouting { pub fn enter() -> Self; }
 
@@ -1118,7 +1125,7 @@ pub mod kernel_fpu {
   `enter_domain_scope` sets the open shared-allocation windows aside with the
   domain, so code inside a scope allocates its own memory wherever the scope
   was opened, and `exit_domain_scope` puts both back. A task switch carries the
-  whole `AllocRouting`. An interrupt body, an NMI, the service of a page fault
+  whole `AllocRouting` and the `ModuleContext`. An interrupt body, an NMI, the service of a page fault
   that the kernel took, and the kernel's part of a tick's exit path run under
   `NeutralRouting` and leave the word as they found it before anything is
   rescheduled. Every change finds its CPU and touches that CPU's word with

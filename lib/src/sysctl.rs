@@ -95,7 +95,7 @@ pub mod conntrack {
     use core::ops::Deref;
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    use crate::sync::IrqSafeSpinLock;
+    use crate::sync::SharedRegistryLock;
 
     /// `nf_conntrack_max`: the most flows one network namespace tracks,
     /// IPv4 and IPv6 together. The network stack's boot sizes it by RAM
@@ -183,8 +183,8 @@ pub mod conntrack {
     pub static INITIAL: Tunables = Tunables::defaults();
 
     /// Those of the other namespaces, by id, once something asked for them.
-    static PRIVATE: IrqSafeSpinLock<BTreeMap<u64, Arc<Tunables>>> =
-        IrqSafeSpinLock::new(BTreeMap::new());
+    static PRIVATE: SharedRegistryLock<BTreeMap<u64, Arc<Tunables>>> =
+        SharedRegistryLock::new(BTreeMap::new());
 
     /// The [`Tunables`] of one namespace. Tracking keeps them, so that a
     /// packet takes no lock to read them.
@@ -288,7 +288,7 @@ pub mod ipv4 {
     use alloc::string::String;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-    use crate::sync::IrqSafeSpinLock;
+    use crate::sync::SharedRegistryLock;
 
     /// `net.ipv4.ip_forward`, which Linux aliases to
     /// `net.ipv4.conf.all.forwarding`. Non-zero means: route packets that are
@@ -430,8 +430,8 @@ pub mod ipv4 {
 
     /// Per-interface conf, for interfaces that have been seeded. Absent means
     /// "inherit the `conf.default` value".
-    static DEV_CONF: IrqSafeSpinLock<BTreeMap<String, DevConf>> =
-        IrqSafeSpinLock::new(BTreeMap::new());
+    static DEV_CONF: SharedRegistryLock<BTreeMap<String, DevConf>> =
+        SharedRegistryLock::new(BTreeMap::new());
 
     /// `net.ipv4.icmp_echo_ignore_all`. Non-zero means: do not answer ICMP
     /// echo requests at all. Linux default 0 (`icmp_sk_init`,
@@ -1007,7 +1007,7 @@ pub mod ipv6 {
     use alloc::string::String;
     use core::sync::atomic::{AtomicI32, Ordering};
 
-    use crate::sync::IrqSafeSpinLock;
+    use crate::sync::SharedRegistryLock;
 
     /// A per-device IPv6 key.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1138,8 +1138,8 @@ pub mod ipv6 {
     static DEFAULT: [AtomicI32; KEYS] = defaults();
 
     /// The values of each interface that has some of its own, by its name.
-    static DEV_CONF: IrqSafeSpinLock<BTreeMap<String, [i32; KEYS]>> =
-        IrqSafeSpinLock::new(BTreeMap::new());
+    static DEV_CONF: SharedRegistryLock<BTreeMap<String, [i32; KEYS]>> =
+        SharedRegistryLock::new(BTreeMap::new());
 
     /// `conf.all.<key>`.
     pub fn all(key: Key) -> i32 {

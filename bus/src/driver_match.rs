@@ -2727,7 +2727,7 @@ pub fn module_upcall_turn(owner: u64) -> Arc<Mutex<()>> {
     }
     // Forget the modules that have no such task any more.
     turns.retain(|(_, turn)| Arc::strong_count(turn) > 1);
-    let turn = Arc::new(Mutex::new(()));
+    let turn = narf_lib::sync::shared_arc(Mutex::new(()));
     turns.push((owner, turn.clone()));
     turn
 }

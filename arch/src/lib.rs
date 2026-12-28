@@ -32,9 +32,10 @@ pub use aarch64::uaccess::access_user_u64_guarded;
 pub use x86_64::smap::access_user_u64_guarded;
 
 pub use routing::{
-    current_domain_byte, current_routing, enter_domain_scope, exit_domain_scope,
-    narf_arch_current_domain, replace_routing, replace_shared_alloc_windows, set_routing,
-    AllocRouting, NeutralRouting,
+    current_domain_byte, current_routing, enter_domain_scope, exit_domain_scope, module_context,
+    narf_arch_current_domain, replace_module_context, replace_routing,
+    replace_shared_alloc_windows, set_routing, swap_module_callback, swap_module_init,
+    AllocRouting, ModuleContext, NeutralRouting,
 };
 
 mod tests;

@@ -2626,8 +2626,8 @@ contract.
   aarch64 system calls and early boot run that way.
 - The synchronous-wake and `sched_yield` direct-transfer paths restore the
   callee's saved
-  architecture domain state, reported domain byte and shared-allocation
-  windows before its first
+  architecture domain state, reported domain byte, shared-allocation
+  windows and module context before its first
   instruction, and captures both before returning to the exact root task or
   its executor continuation. A direct root return requires that root's own
   runnable flag and refuses any urgent publication naming a different task;

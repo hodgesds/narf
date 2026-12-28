@@ -9,7 +9,7 @@
 //! scope opened inside a shared window allocates from its own domain, and the
 //! window is back when the scope ends. An interrupt starts with neither the
 //! domain nor the window of what it interrupted. A switch to another task
-//! takes over the whole word.
+//! takes over the whole word, and with it the [`ModuleContext`] beside it.
 //!
 //! The word says nothing about rights: those are `IA32_PKRS`, the PCID root or
 //! `SCTLR_EL1`, and [`crate::DomainPrimitive`] changes them. On a CPU where no
@@ -21,9 +21,21 @@
 //! another task runs. An NMI can still come between them. Its own changes are
 //! undone when it returns, so it leaves the word as it found it.
 
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
+
+/// Store `next` and return the value before, on a word that only this CPU
+/// uses. Two plain accesses instead of a locked one: interrupts are masked, and
+/// an NMI in between puts back what it found.
+macro_rules! exchange {
+    ($word:expr, $next:expr) => {{
+        let word = $word;
+        let before = word.load(Ordering::Acquire);
+        word.store($next, Ordering::Release);
+        before
+    }};
+}
 
 /// The reported domain and the depth of open shared-allocation windows, as
 /// one value to save and put back.
@@ -79,6 +91,65 @@ impl AllocRouting {
 
 static ROUTING: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(0) }; MAX_CPUS];
 
+/// Which loadable module's code this CPU runs: by module id, 0 for none. What
+/// an export registers or hands out belongs to that module.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleContext {
+    /// The module whose callback runs through a call gate.
+    pub callback: u64,
+    /// The module whose `init` runs.
+    pub init: u64,
+}
+
+struct ModuleCell {
+    callback: AtomicU64,
+    init: AtomicU64,
+}
+
+/// Beside [`ROUTING`] and carried with it: an export can sleep, and the CPU
+/// then runs a task that is no module's, or another's.
+static MODULE: [ModuleCell; MAX_CPUS] = [const {
+    ModuleCell {
+        callback: AtomicU64::new(0),
+        init: AtomicU64::new(0),
+    }
+}; MAX_CPUS];
+
+fn on_this_cpus_module<R: Default>(f: impl FnOnce(&ModuleCell) -> R) -> R {
+    narf_lib::sync::without_interrupts(|| {
+        MODULE
+            .get(crate::current::cpu::current_cpu() as usize)
+            .map_or_else(R::default, f)
+    })
+}
+
+/// The module context in force on this CPU.
+#[must_use]
+pub fn module_context() -> ModuleContext {
+    on_this_cpus_module(|cell| ModuleContext {
+        callback: cell.callback.load(Ordering::Acquire),
+        init: cell.init.load(Ordering::Acquire),
+    })
+}
+
+/// Put `next` in force on this CPU and return what it displaced.
+pub fn replace_module_context(next: ModuleContext) -> ModuleContext {
+    on_this_cpus_module(|cell| ModuleContext {
+        callback: exchange!(&cell.callback, next.callback),
+        init: exchange!(&cell.init, next.init),
+    })
+}
+
+/// Enter or leave a callback of module `id`; returns the one before.
+pub fn swap_module_callback(id: u64) -> u64 {
+    on_this_cpus_module(|cell| exchange!(&cell.callback, id))
+}
+
+/// Enter or leave the `init` of module `id`; returns the one before.
+pub fn swap_module_init(id: u64) -> u64 {
+    on_this_cpus_module(|cell| exchange!(&cell.init, id))
+}
+
 /// Run `f` on this CPU's word, with no way to another CPU in between.
 #[inline]
 fn on_this_cpu(f: impl FnOnce(&AtomicU16) -> u16) -> AllocRouting {
@@ -99,7 +170,7 @@ pub fn current_routing() -> AllocRouting {
 /// Put `next` in force on this CPU and return what it displaced.
 #[inline]
 pub fn replace_routing(next: AllocRouting) -> AllocRouting {
-    on_this_cpu(|word| word.swap(next.0, Ordering::AcqRel))
+    on_this_cpu(|word| exchange!(word, next.0))
 }
 
 /// Put back what [`current_routing`], [`replace_routing`] or
@@ -154,9 +225,8 @@ pub fn exit_domain_scope(previous: AllocRouting) {
 #[inline]
 pub fn shared_alloc_enter() {
     let _ = on_this_cpu(|word| {
-        let now = AllocRouting(word.load(Ordering::Acquire));
-        word.store(now.opened().0, Ordering::Release);
-        now.0
+        let opened = AllocRouting(word.load(Ordering::Acquire)).opened();
+        exchange!(word, opened.0)
     });
 }
 
@@ -164,9 +234,8 @@ pub fn shared_alloc_enter() {
 #[inline]
 pub fn shared_alloc_exit() {
     let _ = on_this_cpu(|word| {
-        let now = AllocRouting(word.load(Ordering::Acquire));
-        word.store(now.closed().0, Ordering::Release);
-        now.0
+        let closed = AllocRouting(word.load(Ordering::Acquire)).closed();
+        exchange!(word, closed.0)
     });
 }
 
@@ -177,19 +246,15 @@ pub fn shared_alloc_exit() {
 pub fn replace_shared_alloc_windows(windows: u8) -> u8 {
     on_this_cpu(|word| {
         let now = AllocRouting(word.load(Ordering::Acquire));
-        word.store(
-            AllocRouting::new(now.domain(), windows).0,
-            Ordering::Release,
-        );
-        now.0
+        exchange!(word, AllocRouting::new(now.domain(), windows).0)
     })
     .windows()
 }
 
 /// Work that does not belong to what this CPU was doing: an interrupt handler,
 /// a function that another CPU asked for, a page fault served for a copy, a
-/// timer or a pump that a waiter runs. It allocates as the kernel does, and the
-/// interrupted code's routing is back when the guard drops.
+/// timer or a pump that a waiter runs. It allocates as the kernel does and is no
+/// module's code, and the interrupted state is back when the guard drops.
 ///
 /// Rights are the caller's to set. The guard follows a task that moves, since
 /// the scheduler carries the word; it must not outlive the context (interrupt
@@ -198,6 +263,7 @@ pub fn replace_shared_alloc_windows(windows: u8) -> u8 {
 #[must_use = "the interrupted routing is restored when the guard drops"]
 pub struct NeutralRouting {
     displaced: AllocRouting,
+    module: ModuleContext,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
@@ -206,6 +272,7 @@ impl NeutralRouting {
     pub fn enter() -> Self {
         Self {
             displaced: replace_routing(AllocRouting::NEUTRAL),
+            module: replace_module_context(ModuleContext::default()),
             _not_send: core::marker::PhantomData,
         }
     }
@@ -220,6 +287,7 @@ impl NeutralRouting {
 impl Drop for NeutralRouting {
     #[inline]
     fn drop(&mut self) {
+        replace_module_context(self.module);
         set_routing(self.displaced);
     }
 }
@@ -299,11 +367,19 @@ mod tests {
         assert_eq!(narf_arch_current_domain(), KEYS);
         shared_alloc_enter();
         assert_eq!(narf_arch_current_domain(), 0);
+        let context = ModuleContext {
+            callback: 7,
+            init: 3,
+        };
+        assert_eq!(swap_module_init(3), 0);
+        assert_eq!(swap_module_callback(7), 0);
         {
             let interrupt = NeutralRouting::enter();
             assert_eq!(current_routing(), AllocRouting::NEUTRAL);
             assert_eq!(interrupt.displaced(), AllocRouting::new(KEYS, 1));
+            assert_eq!(module_context(), ModuleContext::default());
         }
+        assert_eq!(replace_module_context(ModuleContext::default()), context);
         assert_eq!(current_routing(), AllocRouting::new(KEYS, 1));
         shared_alloc_exit();
         exit_domain_scope(inner);

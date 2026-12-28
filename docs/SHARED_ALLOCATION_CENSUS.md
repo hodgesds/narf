@@ -238,3 +238,25 @@ A new driver uses `DeviceTimer` and `WakerList` rather than a `TimerList` or a
 which such code deadlocked: waiting for a timer callback inside that callback
 (the last reference to the device went away there), and waking or dropping a
 waker with the list locked.
+
+## Loadable modules
+
+Every `kernel_abi!` export runs in a shared-allocation window
+(`modules::kabi::KabiCrossing`), whoever calls it and on every backend. What it
+registers (driver matches, netdevs, blocks, algorithms, clocks, PM layers,
+their names and boxed callbacks) is read by system calls and by other drivers
+long after the module's scope is left. The exports that hand memory to the
+module itself take the domain from `caller_domain()`:
+
+| Export | Memory |
+|---|---|
+| `narf_kmalloc` | the caller's `domain_heap` window |
+| `narf_dma_alloc`, `narf_dma_alloc_mapped`, `narf_accel_dma_alloc` | pages labelled with the caller's domain |
+| `narf_txpool_create`, `narf_txpool_create_for`, `narf_netif_set_tx_frame_callback`, `narf_netif_publish_rings` | the frame pools of the caller's domain |
+
+A callback from an export into a module goes through the call gate. Its scope
+sets the window aside, so the module's allocations there are its own.
+
+Registries that built-in drivers use as well hold shared memory by type or at
+the constructor: the clock providers and handles, the per-interface sysctl
+values, the ends of an IPC ring, and the default IOMMU domain of a group.

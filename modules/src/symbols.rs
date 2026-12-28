@@ -81,57 +81,45 @@ pub fn alloc_module_id() -> ModuleId {
 // serialised by the lifecycle claim in `loader`, but attribution
 // must not depend on every caller remembering to claim — direct
 // `invoke_init` callers (tests, boot autoload) get correct
-// attribution from the per-CPU slot alone. Caveat, shared with the
-// execution context: an init that sleeps and resumes on another CPU
-// leaves its slot set on the first; the claim bounds that to one
-// init at a time, and the restore on return clears the slot of
-// whichever CPU it resumes on.
+// attribution from the per-CPU slot alone.
+//
+// Both contexts live in `narf_arch::routing`, beside the reported
+// domain, because they move with the task: an export that sleeps
+// comes back on any CPU, and meanwhile the first one runs code that
+// is not this module's. The scheduler carries them across every
+// switch, and an interrupt starts with neither.
 
-static CURRENT_INIT_MODULE_ID: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
-    [const { AtomicU64::new(KERNEL_MODULE_ID.0) }; narf_lib::percpu::MAX_CPUS];
-
-fn init_context_slot() -> &'static AtomicU64 {
-    &CURRENT_INIT_MODULE_ID[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
-}
-
-/// Module whose non-lifecycle callback is executing through a kernel call
-/// gate. Datapath exports use this owner id to keep opaque device handles from
-/// becoming ambient authority shared by every loaded module.
-static CURRENT_EXECUTION_MODULE_ID: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
-    [const { AtomicU64::new(KERNEL_MODULE_ID.0) }; narf_lib::percpu::MAX_CPUS];
-
-fn execution_context_slot() -> &'static AtomicU64 {
-    &CURRENT_EXECUTION_MODULE_ID
-        [narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
-}
+const _: () = assert!(KERNEL_MODULE_ID.0 == 0, "no module means the kernel");
 
 /// Set this CPU's module-init attribution context.
 pub fn set_init_context(id: ModuleId) {
-    init_context_slot().store(id.0, Ordering::Release);
+    let _ = swap_init_context(id);
 }
 
 /// Replace this CPU's init attribution and return the previous
 /// value, so `loader::invoke_init` restores an enclosing init's
 /// context exactly instead of resetting to the kernel sentinel.
 pub fn swap_init_context(id: ModuleId) -> ModuleId {
-    ModuleId(init_context_slot().swap(id.0, Ordering::AcqRel))
+    ModuleId(narf_arch::swap_module_init(id.0))
 }
 
 /// Retrieve the ID of the module whose init is running on this
 /// CPU, or `KERNEL_MODULE_ID` if no init is in progress here.
 pub fn current_init_id() -> ModuleId {
-    ModuleId(init_context_slot().load(Ordering::Acquire))
+    ModuleId(narf_arch::module_context().init)
 }
 
 /// Replace the current callback owner and return the previous value so nested
-/// kernel-to-module calls can restore it exactly.
+/// kernel-to-module calls can restore it exactly. Datapath exports use this
+/// owner id to keep opaque device handles from becoming ambient authority
+/// shared by every loaded module.
 pub fn swap_execution_context(id: ModuleId) -> ModuleId {
-    ModuleId(execution_context_slot().swap(id.0, Ordering::AcqRel))
+    ModuleId(narf_arch::swap_module_callback(id.0))
 }
 
 /// Owner of the module callback currently running through a call gate.
 pub fn current_execution_id() -> ModuleId {
-    ModuleId(execution_context_slot().load(Ordering::Acquire))
+    ModuleId(narf_arch::module_context().callback)
 }
 
 /// The module on whose behalf the current export call runs: the call-gate
@@ -409,12 +397,8 @@ pub fn __reset_for_test() {
     // The frame registers the stack-protector pair once, at boot, and only it
     // knows the addresses: keep them, `register_all` below cannot restore them.
     KSYMTAB.lock().retain(is_runtime_export);
-    for owner in &CURRENT_INIT_MODULE_ID {
-        owner.store(KERNEL_MODULE_ID.0, Ordering::Release);
-    }
-    for owner in &CURRENT_EXECUTION_MODULE_ID {
-        owner.store(KERNEL_MODULE_ID.0, Ordering::Release);
-    }
+    // The other CPUs' contexts go with their tasks.
+    narf_arch::replace_module_context(narf_arch::ModuleContext::default());
     // Reset to the BOOT state, not to an empty table. Since `kabi` began
     // registering a real ABI surface at `Stage::Subsys`, clearing outright
     // would leave every subsequent module load in this boot unable to resolve
