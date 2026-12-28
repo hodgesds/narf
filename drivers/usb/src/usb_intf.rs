@@ -216,6 +216,47 @@ pub fn strip_interfaces(config: &[u8], keep: impl Fn(u8) -> bool) -> Vec<u8> {
     out
 }
 
+/// `config` without the endpoints that `keep`, given their interface and
+/// address, refuses: their descriptors and those that follow each up to the
+/// next endpoint or interface, with `wTotalLength` and `bNumEndpoints` to
+/// match. `None` if it refuses none.
+pub fn strip_endpoints(config: &[u8], keep: impl Fn(u8, u8) -> bool) -> Option<Vec<u8>> {
+    if config.len() < 9 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(config.len());
+    // The interface being copied: its number, and where it is in `out`.
+    let mut iface: Option<(u8, usize)> = None;
+    let mut skipping = false;
+    let mut stripped = false;
+    walk(config, |at, len| {
+        match config[at + 1] {
+            0x04 | 0x0b => {
+                skipping = false;
+                iface = (config[at + 1] == 0x04 && len >= 9).then(|| (config[at + 2], out.len()));
+            }
+            0x05 if len >= 7 => {
+                let refused = iface.filter(|&(number, _)| !keep(number, config[at + 2]));
+                skipping = refused.is_some();
+                if let Some((_, descriptor)) = refused {
+                    stripped = true;
+                    out[descriptor + 4] = out[descriptor + 4].saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        if !skipping {
+            out.extend_from_slice(&config[at..at + len]);
+        }
+    });
+    if !stripped {
+        return None;
+    }
+    let total = u16::try_from(out.len()).unwrap_or(u16::MAX);
+    out[2..4].copy_from_slice(&total.to_le_bytes());
+    Some(out)
+}
+
 /// The interface record of `iface`'s current setting (`cur_altsetting`),
 /// falling back to setting 0.
 pub fn current_setting(dev: &UsbDev, iface: u8) -> Option<Interface> {

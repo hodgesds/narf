@@ -294,6 +294,17 @@ pub(crate) static USB_INTERFACE_QUIRK_LIST: &[(u16, u8, u8, u8, u32)] = &[
     (0x046d, 0x0e, 1, 0, RESET_RESUME),
 ];
 
+/// `usb_endpoint_ignore`: the endpoints that a device with
+/// `USB_QUIRK_ENDPOINT_IGNORE` does not really have, as (idVendor, idProduct,
+/// bInterfaceNumber, bEndpointAddress).
+#[rustfmt::skip]
+pub(crate) static USB_ENDPOINT_IGNORE: &[(u16, u16, u8, u8)] = &[
+    (0x06f8, 0xb000, 5, 0x01),
+    (0x06f8, 0xb000, 5, 0x81),
+    (0x0926, 0x0202, 1, 0x85),
+    (0x0926, 0x0208, 1, 0x85),
+];
+
 /// `usb_amd_resume_quirk_list`: added for devices on an AMD Yangtze or
 /// Taishan chipset's root ports (`usb_amd_resume_quirk`).
 #[rustfmt::skip]

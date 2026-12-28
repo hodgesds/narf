@@ -1996,9 +1996,14 @@ async fn class_cascade(
     // see the configuration without them.
     let authorized_view =
         |cfg: alloc::vec::Vec<u8>| match crate::usbdev::find(xhci_dev.id(), slot_id) {
-            Some(dev) => crate::usb_intf::strip_interfaces(&cfg, |i| {
-                crate::usb_authorization::interface_authorized(&dev, i)
-            }),
+            Some(dev) => {
+                let (vid, pid) = (dev.vendor(), dev.product_id());
+                let quirks = crate::usb_quirks::of_dev(&dev);
+                let parsed = crate::usb_quirks::without_ignored_endpoints(vid, pid, quirks, &cfg);
+                crate::usb_intf::strip_interfaces(parsed.as_deref().unwrap_or(&cfg), |i| {
+                    crate::usb_authorization::interface_authorized(&dev, i)
+                })
+            }
             None => cfg,
         };
     if let Some(cfg_blob) = fetch_full_config(xhci_dev, slot_id)

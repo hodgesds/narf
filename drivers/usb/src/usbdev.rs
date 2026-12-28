@@ -100,6 +100,9 @@ pub struct UsbDev {
     pub descriptor: [u8; 18],
     /// Every configuration descriptor, full length, in index order.
     pub configs: Vec<Vec<u8>>,
+    /// `configs` as `usb_parse_configuration` keeps them, if that leaves out
+    /// an endpoint ([`crate::usb_quirks::without_ignored_endpoints`]).
+    parsed: Option<Vec<Vec<u8>>>,
     /// The BOS descriptor set (`udev->bos`), read when bcdUSB is 0x0201
     /// or later.
     pub bos: Option<crate::bos::Bos>,
@@ -237,10 +240,17 @@ impl UsbDev {
         find(self.controller, self.slot).is_some_and(|d| Arc::ptr_eq(&d, self))
     }
 
-    /// The active configuration's descriptor blob.
+    /// Every configuration descriptor (`udev->config`), without the endpoints
+    /// that a quirk says to ignore.
+    pub fn parsed_configs(&self) -> &[Vec<u8>] {
+        self.parsed.as_deref().unwrap_or(&self.configs)
+    }
+
+    /// The active configuration's descriptor blob, from
+    /// [`Self::parsed_configs`].
     pub fn active_config(&self) -> Option<&[u8]> {
         let value = self.config_value();
-        self.configs
+        self.parsed_configs()
             .iter()
             .find(|c| c.len() >= 9 && c[5] == value)
             .map(|c| c.as_slice())
@@ -595,6 +605,7 @@ pub fn root_hub_record(hub: &RootHub) -> UsbDev {
         parent_slot: None,
         descriptor,
         configs: alloc::vec![blob[18..].to_vec()],
+        parsed: None,
         bos: None,
         manufacturer: None,
         product: None,
@@ -690,6 +701,18 @@ pub async fn fetch_config(xhci: &Xhci, slot: u8, index: u8) -> Option<Vec<u8>> {
         .ok()?;
     full.truncate(n);
     Some(full)
+}
+
+/// [`UsbDev::parsed`] for a device with `quirks`.
+fn parse_configs(descriptor: &[u8; 18], quirks: u32, configs: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    let vid = u16::from_le_bytes([descriptor[8], descriptor[9]]);
+    let pid = u16::from_le_bytes([descriptor[10], descriptor[11]]);
+    let parse = |c: &Vec<u8>| crate::usb_quirks::without_ignored_endpoints(vid, pid, quirks, c);
+    let parsed: Vec<Option<Vec<u8>>> = configs.iter().map(parse).collect();
+    parsed.iter().any(Option::is_some).then(|| {
+        let all = parsed.into_iter().zip(configs);
+        all.map(|(p, c)| p.unwrap_or_else(|| c.clone())).collect()
+    })
 }
 
 /// What [`register`] needs to know about where the device sits.
@@ -788,6 +811,7 @@ pub async fn register(
         }),
         parent_slot: at.parent_slot,
         descriptor,
+        parsed: parse_configs(&descriptor, q, &configs),
         configs,
         bos,
         manufacturer,
@@ -859,6 +883,7 @@ pub(crate) async fn register_legacy(
         }),
         parent_slot: at.parent_slot,
         descriptor,
+        parsed: parse_configs(&descriptor, q, &configs),
         configs,
         bos,
         manufacturer,
@@ -1071,6 +1096,11 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
         }),
         parent_slot: None,
         descriptor: spec.descriptor,
+        parsed: parse_configs(
+            &spec.descriptor,
+            crate::usb_quirks::detect(&spec.descriptor, false),
+            &spec.configs,
+        ),
         configs: spec.configs,
         bos: None,
         manufacturer: None,

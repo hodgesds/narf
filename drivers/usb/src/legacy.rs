@@ -4014,7 +4014,8 @@ async fn enumerate(
     bound: &BTreeMap<u8, Bound>,
     reset_again: ResetAgain<'_>,
 ) -> Option<(u8, [u8; 18], Vec<Vec<u8>>)> {
-    let _ = bound;
+    let hub = parent.and_then(|(slot, _)| bound.get(&slot)?.rec.as_deref());
+    let hub_quirks = hub.map_or(0, crate::usb_quirks::of_dev);
     controller.alloc_device(0, root_port, parent, speed, tt)?;
     let dev0 = crate::device::USBDevice::new_legacy(controller.clone(), 0, root_port, speed);
     let mut head = [0u8; 8];
@@ -4056,11 +4057,7 @@ async fn enumerate(
         controller.remove_device(0).await;
         return None;
     };
-    if dev0
-        .control_out(0x00, 5, u16::from(addr), 0, &[])
-        .await
-        .is_err()
-    {
+    if !set_address(controller, &dev0, addr, set_address_ms(hub_quirks)).await {
         controller.remove_device(0).await;
         return None;
     }
@@ -4094,6 +4091,34 @@ async fn enumerate(
         return None;
     }
     Some((addr, descriptor, configs))
+}
+
+/// How long a device has to take its address behind a hub with `quirks`
+/// (`hub_set_address`).
+fn set_address_ms(quirks: u32) -> u64 {
+    if quirks & crate::usb_quirks::flags::SHORT_SET_ADDRESS_REQ_TIMEOUT != 0 {
+        500
+    } else {
+        5_000
+    }
+}
+
+/// SET_ADDRESS to `dev0`, the device that is at address 0. Whether it took
+/// `addr` within `ms`.
+async fn set_address(
+    controller: &LegacyController,
+    dev0: &crate::device::USBDevice,
+    addr: u8,
+    ms: u64,
+) -> bool {
+    let setup = [0x00, crate::control::REQ_SET_ADDRESS, addr, 0, 0, 0, 0, 0];
+    let sent = controller
+        .submit_control(0, dev0.generation(), setup, false, 0, &[])
+        .await;
+    match sent {
+        Ok(token) => controller.wait_token(&token, None, ms).await.is_ok(),
+        Err(_) => false,
+    }
 }
 
 /// Configuration descriptor `index` in full.
@@ -4252,7 +4277,11 @@ async fn configure(controller: &Arc<LegacyController>, bound: &mut Bound) {
     {
         return;
     }
-    let Some(cfg) = bound.configs.iter().find(|c| c.get(5) == Some(&value)) else {
+    let configs = match &bound.rec {
+        Some(rec) => rec.parsed_configs(),
+        None => bound.configs.as_slice(),
+    };
+    let Some(cfg) = configs.iter().find(|c| c.get(5) == Some(&value)) else {
         return;
     };
     let cfg = cfg.clone();
@@ -5708,6 +5737,25 @@ mod legacy_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/legacy", root_port_power_can_be_switched);
+
+    /// Only a hub with SHORT_SET_ADDRESS_REQ_TIMEOUT shortens the wait, and only
+    /// that of SET_ADDRESS.
+    fn address_request_is_short_behind_a_quirked_hub() -> TestResult {
+        use crate::usb_quirks::{detect, flags};
+        let mut aptiv = [0u8; 18];
+        aptiv[8..12].copy_from_slice(&[0x48, 0x2c, 0x32, 0x01]);
+        if set_address_ms(detect(&aptiv, false)) != 500 {
+            return TestResult::Fail("the quirk does not shorten the wait");
+        }
+        if set_address_ms(flags::HUB_SLOW_RESET) != 5_000 || set_address_ms(0) != 5_000 {
+            return TestResult::Fail("another hub shortens the wait");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/legacy",
+        address_request_is_short_behind_a_quirked_hub
+    );
 
     fn stopped_controller_releases_memory_at_once() -> TestResult {
         let Some((c, _window)) = rig(Kind::Ehci) else {

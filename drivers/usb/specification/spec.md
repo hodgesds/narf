@@ -1848,7 +1848,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   LINEAR_{U,}FRAME_INTR_BINTERVAL quirks), the active configuration and
   altsettings, the interface claims as `Driver=` and a bound hub's port
   count as `MxCh`. `B:` is always 0/800 us: xhci-hcd claims no periodic
-  bandwidth. LINUX-GAP: ENDPOINT_IGNORE drops nothing (as above).
+  bandwidth.
 - `usb_sysfs` publishes the Linux topology under the xHCI's PCI
   kobject:
   - **Root hubs (`usbN`):** published at Stage::Late, so empty buses
@@ -1915,8 +1915,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     (xHCI endpoint context), DELAY_CTRL_MSG (xHCI control path),
     IGNORE_REMOTE_WAKEUP (never asked to wake), DISCONNECT_SUSPEND (the port
     goes off in a system sleep), HUB_SLOW_RESET, NO_BOS, FORCE_ONE_CONFIG, WINDOWS_CONFIG_REQ_SIZE.
-    LINUX-GAP (recorded only): NO_LPM, SHORT_SET_ADDRESS_REQ_TIMEOUT,
-    ENDPOINT_IGNORE.
+    ENDPOINT_IGNORE leaves the endpoints of `usb_endpoint_ignore` out of
+    `UsbDev::parsed_configs`, which drivers, usbfs and sysfs work with; the
+    raw descriptors keep them. Behind a hub with
+    SHORT_SET_ADDRESS_REQ_TIMEOUT a device on an EHCI, OHCI or UHCI
+    controller has 500 ms to take its address, not 5 s. An xHCI gives up
+    after 250 ms behind any hub.
+    LINUX-GAP (recorded only): NO_LPM.
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,

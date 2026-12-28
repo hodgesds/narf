@@ -312,3 +312,59 @@ fn smoke_usb_quirks_device_files() -> TestResult {
     verdict(r)
 }
 kernel_test_in!("drivers/usb/quirks", smoke_usb_quirks_device_files);
+
+/// The endpoints of `usb_endpoint_ignore` are left out of what drivers see. The
+/// raw descriptors keep them, and so does any other device.
+fn smoke_usb_quirks_endpoint_ignore() -> TestResult {
+    #[rustfmt::skip]
+    let raw: Vec<u8> = alloc::vec![
+        9, 2, 57, 0, 2, 1, 0, 0x80, 50,
+        // Interface 0 has an endpoint with the same address.
+        9, 4, 0, 0, 1, 1, 2, 0, 0,
+        7, 5, 0x85, 1, 0x40, 0, 1,
+        9, 4, 1, 0, 2, 1, 2, 0, 0,
+        7, 5, 0x85, 1, 0x40, 0, 1,
+        // Belongs to the endpoint before it.
+        9, 0x25, 1, 0, 0, 0, 0, 0, 0,
+        7, 5, 0x02, 2, 0x40, 0, 0,
+    ];
+    let device = |pid| {
+        usbdev::__spec_for_test(UsbDevSpec {
+            controller: 6,
+            slot: 3,
+            busnum: 7,
+            devnum: 3,
+            root_port: 1,
+            route: 0,
+            devpath: String::from("1"),
+            speed: PortSpeed::High,
+            descriptor: descriptor(0x0926, pid),
+            configs: alloc::vec![raw.clone()],
+            config: 1,
+        })
+    };
+    let quirked = device(0x0202);
+    let Some(config) = quirked.active_config() else {
+        return TestResult::Fail("no active configuration");
+    };
+    let addresses = |config: &[u8], iface| -> Vec<u8> {
+        let endpoints = crate::usb_intf::alt_endpoints(config, iface, 0);
+        endpoints.iter().map(|ep| ep[2]).collect()
+    };
+    if addresses(config, 0) != [0x85] || addresses(config, 1) != [0x02] {
+        return TestResult::Fail("the wrong endpoints are ignored");
+    }
+    let count = crate::usb_intf::alt_descriptor(config, 1, 0).map(|d| d[4]);
+    if count != Some(1) || config.len() != raw.len() - 16 || usize::from(config[2]) != config.len()
+    {
+        return TestResult::Fail("the configuration does not match what is left of it");
+    }
+    if quirked.configs[0] != raw {
+        return TestResult::Fail("the raw descriptors changed");
+    }
+    if device(0x0203).active_config() != Some(raw.as_slice()) {
+        return TestResult::Fail("another device lost an endpoint");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/quirks", smoke_usb_quirks_endpoint_ignore);
