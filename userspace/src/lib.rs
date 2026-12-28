@@ -573,6 +573,9 @@ pub fn release_pid(pid: ProcessId) {
     // state that already says `exited`. See `pidfd::forget_pid`.
     pidfd::forget_pid(raw);
     handlers::cad_pid_released(raw);
+    // `release_task`: the process had its pid until now, and counted for `pids.max`.
+    #[cfg(feature = "cgroup")]
+    narf_filesystem::cgroupfs::task_released(raw);
     PID_IDR.lock().remove(raw);
 }
 

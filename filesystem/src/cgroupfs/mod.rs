@@ -64,6 +64,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use threadgroup::{Attach, Change};
@@ -263,6 +264,9 @@ pub struct Cgroup {
     events_wait: narf_lib::readiness::WaitQueue,
     /// Last-published `populated` bit, to detect transitions.
     last_populated: AtomicBool,
+    /// The same generation for the event files of controllers, by name. Their
+    /// pollers sleep on `events_wait` too.
+    file_gens: IrqSafeSpinLock<TcbMap<&'static str, u64>>,
     /// POSIX owner of this cgroup's DIRECTORY (`st_uid`/`st_gid`).
     ///
     /// Linux keeps ownership on the kernfs node: `cgroup_mkdir` stamps the
@@ -374,6 +378,7 @@ impl Cgroup {
             events_gen: AtomicU64::new(0),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
+            file_gens: IrqSafeSpinLock::new(TcbMap::new()),
             owner: IrqSafeSpinLock::new((0, 0)),
             file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator: (0, 0),
@@ -423,6 +428,7 @@ impl Cgroup {
             events_gen: AtomicU64::new(0),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
+            file_gens: IrqSafeSpinLock::new(TcbMap::new()),
             owner: IrqSafeSpinLock::new(creator),
             file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator,
@@ -820,6 +826,13 @@ impl Cgroup {
             ino: self.attr_ino(name),
             name,
         });
+    }
+
+    /// `cgroup_file_notify` for the event file `name` of a controller.
+    fn notify_file(&self, name: &'static str) {
+        *self.file_gens.lock().get_or_insert_default(name) += 1;
+        self.events_wait.wake(POLL_IN | POLL_PRI | crate::POLL_ERR);
+        self.file_changed(name);
     }
 
     /// [`Self::notify_events`] for this cgroup alone.
@@ -1376,6 +1389,9 @@ fn move_process(
             return Ok(());
         }
         detach_chain(prev, pid);
+    } else {
+        // Whoever had the id before is gone.
+        release(pid);
     }
     charge_unasked(dst, pid);
     Placed::Process.commit(pid, prev.as_ref(), dst)?;
@@ -1415,6 +1431,9 @@ fn try_place_forced(pid: u64, dst: &Arc<Cgroup>, fork: Option<&mut Fork>) -> boo
             return true;
         }
         detach_chain(prev, pid);
+    } else {
+        // Whoever had the id before is gone.
+        release(pid);
     }
     match fork {
         Some(fork) => fork.charge(dst, pid),
@@ -1517,12 +1536,7 @@ impl Fork {
                     ForkCharge::Uncounted => {}
                     ForkCharge::Counted => fork.counted.push(state),
                     ForkCharge::Refused => {
-                        state.fork_refused(true);
-                        for above in chain.iter().skip(level + 1) {
-                            if let Some(state) = snapshot_ctrl_state(above, name) {
-                                state.fork_refused(false);
-                            }
-                        }
+                        tell_of_refusal(&chain, level, name);
                         return None;
                     }
                 }
@@ -1589,6 +1603,30 @@ impl Drop for Fork {
     fn drop(&mut self) {
         for state in &self.counted {
             state.cancel_fork();
+        }
+    }
+}
+
+/// Linux `pids_event`: a fork into the first cgroup of `chain` was refused by the
+/// controller `name` at `level`. The levels from there up count that, and their event
+/// files change.
+fn tell_of_refusal(chain: &[Arc<Cgroup>], level: usize, name: &'static str) {
+    use core::fmt::Write as _;
+    let state_of = |cg: &Arc<Cgroup>| Some((cg.clone(), snapshot_ctrl_state(cg, name)?));
+    if let Some((cg, state)) = chain.iter().find_map(state_of) {
+        if state.fork_failed() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "cgroup: fork rejected by {name} controller in {}",
+                cgroup_path(&cg)
+            );
+        }
+    }
+    for (above, (cg, state)) in chain.iter().skip(level).filter_map(state_of).enumerate() {
+        for &file in state.fork_refused(above == 0) {
+            if !cg.is_root() {
+                cg.notify_file(file);
+            }
         }
     }
 }
@@ -1705,8 +1743,10 @@ fn place_thread(
         }
         return Ok(());
     }
-    if let Some(old) = &previous {
-        detach_chain(old, tid);
+    match &previous {
+        Some(old) => detach_chain(old, tid),
+        // Whoever had the id before is gone.
+        None => release(tid),
     }
     match fork {
         Some(fork) => fork.charge(dst, tid),
@@ -1884,14 +1924,15 @@ fn forget_thread(tid: u64) {
     }
 }
 
-/// A process exited: drop its membership and uncharge controllers.
+/// A process exited: drop its membership and uncharge controllers, but for what counts
+/// it until it is reaped ([`task_released`]).
 pub fn task_exited(pid: u64) {
     let _change = Change::begin();
     let cg = mutate_task_cgroup(|membership| membership.remove(&pid));
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, None);
     if let Some(cg) = cg {
-        detach_chain(&cg, pid);
+        exit_chain(&cg, pid);
         cg.forget(&cg.members, pid);
         cg.notify_events();
     }
@@ -1914,6 +1955,48 @@ pub fn task_exited(pid: u64) {
         forget_thread(tid);
     }
     TASK_NS_ROOT.lock().remove(&pid);
+}
+
+/// The states that count a process which has exited, by its id, until it is reaped.
+static ZOMBIES: IrqSafeSpinLock<TcbMap<u64, Counting>> = IrqSafeSpinLock::new(TcbMap::new());
+
+type Counting = TcbVec<Arc<dyn ControllerState>>;
+
+/// Linux `cgroup_task_release`, from `release_task`: the process that had the id `id` was
+/// reaped, or nobody waits for it, and nothing has the id any more. Does nothing for the
+/// id of something else.
+pub fn task_released(id: u64) {
+    release(id);
+}
+
+fn release(id: u64) {
+    // Most are in no cgroup that counts them.
+    let states = { ZOMBIES.lock().remove(&id) };
+    if let Some(states) = states {
+        for state in states.iter() {
+            state.on_release(id);
+        }
+    }
+}
+
+/// [`detach_chain`] for the process `pid`, which exited: what counts it on goes to
+/// [`ZOMBIES`].
+fn exit_chain(cg: &Arc<Cgroup>, pid: u64) {
+    let mut counting = Counting::new();
+    for node in charge_chain(cg) {
+        for (_, state) in snapshot_ctrl_states(&node) {
+            // What the root counts shows nowhere (`pids_uncharge` leaves it out).
+            if state.counts_zombies() && !node.is_root() {
+                counting.push(state);
+            } else {
+                state.on_detach(pid);
+            }
+        }
+    }
+    if !counting.is_empty() {
+        let before = { ZOMBIES.lock().insert(pid, counting) };
+        drop(before);
+    }
 }
 
 /// Test-only seam for the lock/allocator recursion that can occur when a
@@ -3081,6 +3164,24 @@ fn render_cpu_stat_base(cg: &Arc<Cgroup>) -> String {
     )
 }
 
+impl FileKind {
+    fn is_events(&self) -> bool {
+        matches!(
+            self,
+            FileKind::Core(CoreFile::Events)
+                | FileKind::Ctrl(_, "pids.events" | "pids.events.local")
+        )
+    }
+
+    /// How often the file of `cg` changed, if it is one that tells of it.
+    fn generation(&self, cg: &Cgroup) -> u64 {
+        match self {
+            FileKind::Ctrl(_, file) => cg.file_gens.lock().get(file).copied().unwrap_or(0),
+            _ => cg.events_gen.load(Ordering::Acquire),
+        }
+    }
+}
+
 struct CgroupAttrFile {
     cg: Arc<Cgroup>,
     kind: FileKind,
@@ -3100,7 +3201,7 @@ impl CgroupAttrFile {
     /// generation so this fd starts level with the live state (no
     /// spurious POLLPRI on the first poll after open).
     fn open(cg: Arc<Cgroup>, kind: FileKind) -> Arc<dyn FileOps> {
-        let seen_gen = AtomicU64::new(cg.events_gen.load(Ordering::Acquire));
+        let seen_gen = AtomicU64::new(kind.generation(&cg));
         let name = match &kind {
             FileKind::Core(file) => file.file_name(),
             FileKind::Ctrl(_, file) => file,
@@ -3116,9 +3217,10 @@ impl CgroupAttrFile {
         })
     }
 
-    /// True for the one file with edge-poll semantics (`cgroup.events`).
+    /// True for a file with edge-poll semantics (`cgroup.events`, and the event
+    /// files of `pids`).
     fn is_events(&self) -> bool {
-        matches!(self.kind, FileKind::Core(CoreFile::Events))
+        self.kind.is_events()
     }
 }
 
@@ -3221,7 +3323,7 @@ impl FileOps for CgroupAttrFile {
         // fd one generation behind (POLLPRI stays set) rather than
         // silently swallowing the edge.
         if self.is_events() {
-            let gen = self.cg.events_gen.load(Ordering::Acquire);
+            let gen = self.kind.generation(&self.cg);
             self.seen_gen.store(gen, Ordering::Release);
         }
         // Linux `cgroup_procs_start`: processes of a threaded subtree belong
@@ -3306,7 +3408,7 @@ impl FileOps for CgroupAttrFile {
         if !self.is_events() {
             return POLL_IN | crate::POLL_OUT;
         }
-        let live = self.cg.events_gen.load(Ordering::Acquire);
+        let live = self.kind.generation(&self.cg);
         let seen = self.seen_gen.load(Ordering::Acquire);
         if live != seen {
             POLL_IN | POLL_PRI

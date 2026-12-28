@@ -4086,6 +4086,7 @@ fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
             }
         })();
         narf_filesystem::cgroupfs::task_exited(me);
+        narf_filesystem::cgroupfs::task_released(me);
         let _ = call_rmdir(DIR.as_ptr() as u64);
         let _ = cgroup_file_write(ROOT_CONTROL, b"-pids");
         outcome

@@ -34,7 +34,7 @@ use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::cgroupfs::{fork_inherit, task_exited, CgroupFs};
+use crate::cgroupfs::{fork_inherit, CgroupFs};
 use crate::{DirOps, FileType, FsError, FsInstance};
 
 #[cfg(feature = "cgroup-hugetlb")]
@@ -44,6 +44,15 @@ mod hugetlb;
 #[cfg(feature = "cgroup-io")]
 #[path = "cgroupfs_io_tests.rs"]
 mod io_throttle;
+
+#[path = "cgroupfs_task_tests.rs"]
+mod tasks;
+
+/// The process `pid` exits and is reaped.
+fn task_exited(pid: u64) {
+    crate::cgroupfs::task_exited(pid);
+    crate::cgroupfs::task_released(pid);
+}
 
 // Single-poll future driver — every cgroupfs future is Ready on first
 // poll (no external await points).

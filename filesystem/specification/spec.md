@@ -2240,7 +2240,9 @@ dependency boundary through `set_modify_notifier(ModifyNotifier)`; the
 boot-installed notifier gets a `ModifiedFile` (the hierarchy's `inode_identity`,
 the inode numbers of the directory and the file, and the file's name) once for all
 mounts and queues the event for watches on that inode and on its directory.
-The callback runs after the filesystem notifier lock is released.
+The callback runs after the filesystem notifier lock is released. `pids.events` and
+`pids.events.local` tell their watchers in both ways of a fork that `pids.max` refused
+(`pids_event`); the first one from a cgroup is logged.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
 the limits of `simple_xattr`.
@@ -2264,7 +2266,9 @@ thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
 call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
 `EAGAIN` when a controller of `dst` takes no more tasks. `attach_by_path` and `attach_thread_by_path` are
 the kernel's own moves and ask no permission. `thread_exited(tid)`
-removes per-thread membership and controller charges, and
+removes per-thread membership and controller charges. `task_exited(pid)` does so for a
+process, but the levels that had it in `pids.current` count it until
+`task_released(pid)`, when it was reaped and its pid goes back (`pids_release`).
 `thread_becomes_leader(tid, pid)` puts a process where the thread is that runs
 its new program (`de_thread`). Automatic threaded-subtree type propagation is not
 yet provided.
