@@ -44,6 +44,7 @@
 //! per-CPU slot ([`SecPathScope`]) and is what [`policy_check4`] /
 //! the IPv6 equivalent compare with the policy's templates.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -101,6 +102,12 @@ pub(crate) fn without_sec_path<R>(receive: impl FnOnce() -> R) -> R {
     let cpu = current_cpu().min(MAX_CPUS - 1);
     let prev = CURRENT[cpu].swap(ptr::null_mut(), Ordering::Relaxed);
     let _scope = SecPathScope { cpu, prev };
+    receive()
+}
+
+/// Run `receive` for a packet with the security path `sp`.
+pub(crate) fn with_sec_path<R>(mut sp: Box<SecPath>, receive: impl FnOnce() -> R) -> R {
+    let _scope = SecPathScope::enter(&mut sp);
     receive()
 }
 
@@ -210,6 +217,11 @@ pub(crate) fn dispatch6(
             }
         }
         _ => {}
+    }
+    let mut dst = [0u8; 16];
+    dst.copy_from_slice(&pkt[24..40]);
+    if crate::ipv6::addrs::has_no_policy(net_ns_id, &dst) {
+        return None;
     }
     (!policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET6, iface)).then_some(true)
 }
@@ -800,6 +812,11 @@ pub(crate) fn policy_check_flow(n: &NetXfrm, dir: u8, fl: &Flow, if_id: u32) -> 
     }
 }
 
+/// `skb_sec_path`: whether the packet that this CPU handles came out of IPsec.
+pub(crate) fn has_sec_path() -> bool {
+    !current().entries().is_empty()
+}
+
 /// The forwarding check (`xfrm4_route_forward`'s `__xfrm_policy_check(…,
 /// XFRM_POLICY_FWD, …)`) for an IPv4 packet received on `iface_in`:
 /// `false` to drop.
@@ -808,4 +825,14 @@ pub(crate) fn forward_check4(net_ns_id: u64, iface_in: &str, pkt: &[u8]) -> bool
         return true;
     };
     policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET, iface_in)
+}
+
+/// The same of `ip6_forward` for an IPv6 packet, unless `disable_policy` is set for all
+/// devices or for `iface_in`.
+pub(crate) fn forward_check6(net_ns_id: u64, iface_in: &str, pkt: &[u8]) -> bool {
+    let Some(n) = super::net_if_exists(net_ns_id) else {
+        return true;
+    };
+    narf_lib::sysctl::ipv6::disables_policy(net_ns_id, iface_in)
+        || policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET6, iface_in)
 }

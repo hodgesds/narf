@@ -27,10 +27,10 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 
 use narf_lib::errno::{EACCES, EINVAL, ENOBUFS};
 use narf_lib::sysctl::ipv6::{self as sysctl, Key};
+use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use narf_lib::tcb_arena::TcbVec;
 use narf_scheduler::narf_time::monotonic_ns;
 
@@ -119,6 +119,8 @@ pub(super) struct NamespacedAddr {
     restarts: bool,
     /// `ifp->peer_addr`: the one address at the other end of the link.
     peer: Option<[u8; 16]>,
+    /// Packets to it are taken in whatever the IPsec policies say (`f6i->dst_nopolicy`).
+    nopolicy: bool,
     /// `ifp->rt_priority`: the metric of its prefix route, 0 for the usual one.
     rt_priority: u32,
     /// Who gave it (`IFAPROT_*`), 0 for nobody in particular.
@@ -178,6 +180,8 @@ impl NamespacedAddr {
         let ifindex = crate::netlink_route::ifindex_for_name_in(net_ns_id, &addr.iface);
         Self {
             dad,
+            // `addrconf_f6i_alloc`.
+            nopolicy: sysctl::disables_policy(net_ns_id, &addr.iface),
             announce: dad.is_none(),
             cstamp_ns: now_ns,
             tstamp_ns: now_ns,
@@ -192,6 +196,7 @@ impl NamespacedAddr {
             net_ns_id,
             addr,
             dad: None,
+            nopolicy: false,
             announce: false,
             noprefixroute: false,
             nodad: false,
@@ -467,10 +472,9 @@ pub(crate) struct DadProbe {
 
 const SECOND_NS: u64 = 1_000_000_000;
 
-/// RETRANS_TIME of the device: how long an answer to a probe may take
-/// (`addrconf_dad_work`: HZ/100 or more).
+/// How long an answer to a probe may take (`addrconf_dad_work`).
 fn dad_wait_ns(net_ns_id: u64, iface: &str) -> u64 {
-    u64::from(super::conf::get(net_ns_id, iface).retrans_ms.max(10)) * 1_000_000
+    super::ndp::retrans_ns(net_ns_id, iface)
 }
 
 pub(super) static ADDRS: PerNet<TcbVec<NamespacedAddr>> = PerNet::new(TcbVec::new());
@@ -1210,8 +1214,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     let flags = failed.flags & (IFA_F_STABLE_PRIVACY | IFA_F_MANAGETEMPADDR);
     let (failed, proto) = (failed.addr, failed.proto);
     let retry = dad.map_or(1, |dad| dad.regenerated.saturating_add(1));
-    let limit = sysctl::IDGEN_RETRIES.load(Ordering::Relaxed);
-    if u32::from(retry) > limit {
+    if i64::from(retry) > net6::get(net_ns_id, NetKey::IdgenRetries) {
         return;
     }
     let Some(next) = super::ifid::stable(net_ns_id, iface, addr, retry) else {
@@ -1224,9 +1227,7 @@ pub(super) fn dad_failed_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     }
     let mut dad = Dad::begin(net_ns_id, iface, false, retry);
     if let Some(dad) = &mut dad {
-        // `idgen_delay`.
-        let wait = sysctl::IDGEN_DELAY.load(Ordering::Relaxed);
-        let wait = u64::from(wait) * 1_000_000_000;
+        let wait = net6::seconds_ns(net_ns_id, NetKey::IdgenDelay);
         dad.next_ns = dad.next_ns.max(monotonic_ns()).saturating_add(wait);
     }
     let addr = Ipv6IfAddr {
@@ -1596,6 +1597,14 @@ pub fn is_local_in(net_ns_id: u64, addr: &[u8; 16]) -> bool {
         .any(|e| &e.addr.addr == addr && e.in_use())
 }
 
+/// `ipv6_chk_home_addr`: whether `addr` is the home address of this host, a mobile node.
+pub(super) fn is_home_address(net_ns_id: u64, addr: &[u8; 16]) -> bool {
+    let table = ADDRS.of(net_ns_id);
+    let table = table.lock();
+    let is = |e: &NamespacedAddr| e.addr.addr == *addr && e.flags & IFA_F_HOMEADDRESS != 0;
+    table.iter().any(is)
+}
+
 /// True iff `addr` is bound to a specific interface, or will be unless another
 /// node turns out to have it.
 pub fn is_local_on(iface: &str, addr: &[u8; 16]) -> bool {
@@ -1706,8 +1715,28 @@ pub fn pick_source_in(net_ns_id: u64, iface: &str, dst: &[u8; 16]) -> Option<[u8
     best_source(net_ns_id, iface, dst, true, 0)
 }
 
+/// `addrconf_disable_policy_idev`: whether packets to the addresses of `iface`, or of
+/// every device, are taken in whatever the IPsec policies say.
+pub(super) fn set_nopolicy(net_ns_id: u64, iface: Option<&str>, on: bool) {
+    let table = ADDRS.of_mut(net_ns_id);
+    let mut table = table.lock();
+    let of_device = |e: &&mut NamespacedAddr| iface.is_none_or(|iface| e.addr.iface == iface);
+    for e in table.iter_mut().filter(of_device) {
+        e.nopolicy = on;
+    }
+}
+
+/// `DST_NOPOLICY`: whether a packet to `addr`, one of this host, is taken in whatever the
+/// IPsec policies say.
+pub(crate) fn has_no_policy(net_ns_id: u64, addr: &[u8; 16]) -> bool {
+    let table = ADDRS.of(net_ns_id);
+    let table = table.lock();
+    table.iter().any(|e| e.nopolicy && e.addr.addr == *addr)
+}
+
 /// `ipv6_dev_get_saddr`: the best source for packets to `dst` that leave through `iface`
-/// (RFC 6724 §5): an address of any device, unless `dst` is of this link alone.
+/// (RFC 6724 §5): an address of any device, unless `dst` is of this link alone or
+/// `iface` uses its own only (`use_oif_addrs_only`).
 pub fn source_for(net_ns_id: u64, iface: &str, dst: &[u8; 16]) -> Option<[u8; 16]> {
     source_preferring(net_ns_id, iface, dst, 0)
 }
@@ -1731,7 +1760,9 @@ pub fn source_preferring(
         net_ns_id,
         iface,
         dst,
-        dst[0] == 0xff || scope_bits(dst) <= 2,
+        dst[0] == 0xff
+            || scope_bits(dst) <= 2
+            || sysctl::device_in(net_ns_id, iface, Key::UseOifAddrsOnly) != 0,
         prefs,
     )
 }

@@ -29,7 +29,7 @@ fn seconds(net_ns_id: u64, iface: &str, key: Key) -> u64 {
 /// one is made: every attempt at one may take its duplicate address detection.
 pub(super) fn regen_advance_ns(net_ns_id: u64, iface: &str) -> u64 {
     let count = |key| u64::try_from(sysctl::device_in(net_ns_id, iface, key)).unwrap_or(0);
-    let probe_ms = u64::from(conf::get(net_ns_id, iface).retrans_ms.max(10));
+    let probe_ms = super::ndp::retrans_ns(net_ns_id, iface) / 1_000_000;
     let attempts = count(Key::RegenMaxRetry).saturating_mul(count(Key::DadTransmits));
     (count(Key::RegenMinAdvance) + attempts.saturating_mul(probe_ms) / 1000)
         .saturating_mul(SECOND_NS)

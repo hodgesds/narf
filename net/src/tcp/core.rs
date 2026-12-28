@@ -153,6 +153,7 @@ fn rxtx_note_tx() {
         );
     }
 }
+use super::flow_label::{self, Arrived6, ConnLabel, SocketLabel};
 use super::mib::{self, Mib};
 use super::sack::{SackBlock, SackBook, SenderScoreboard};
 use super::socket_buf::{RecvBuf, SendBuf, DEFAULT_RCV_BUF, DEFAULT_SND_BUF};
@@ -270,6 +271,8 @@ pub struct Tcb {
     /// `sk_mark`, `sk_uid` and `sk_tos`, by which the rules route the segments.
     /// A passive child has those of its listener (`inet_csk_route_req`).
     pub route_by: crate::route::RouteBy,
+    /// The flow labels of its IPv6 segments.
+    pub(super) label6: ConnLabel,
     /// Who may be bound to the local port beside this connection.
     pub port_sharing: PortSharing,
     /// The local port came from a bind(), this connection's or its
@@ -578,6 +581,8 @@ struct Way {
     /// which is answered, or of the route so far. 0 for none.
     dif: u32,
     by: crate::route::RouteBy,
+    /// The flow label of an answer by IPv6, 0 for none of its own.
+    label: u32,
 }
 
 impl Way {
@@ -764,6 +769,7 @@ fn emit_tcb_frame_on(
     let iface_name = dev.name.as_str();
     let (net_ns_id, is_ipv6, priority, tstamp, unheard) = {
         let mut tcb = arc.lock();
+        flow_label::stamp(&tcb, frame.bytes_mut());
         // The `SO_TIMESTAMPING` request of the key this segment holds.
         let tstamp = if tcb.tstamp.is_some() {
             let v6 = tcb.is_ipv6;
@@ -1336,6 +1342,7 @@ impl Tcb {
             oif: 0,
             priority: 0,
             route_by: crate::route::RouteBy::default(),
+            label6: ConnLabel::new(SocketLabel::default()),
             port_sharing: PortSharing::default(),
             port_bound: false,
             max_pacing_rate: u64::MAX,
@@ -3517,6 +3524,8 @@ pub struct ConnectOptions {
     /// `IPV6_ADDR_PREFERENCES` of an AF_INET6 one
     /// ([`crate::ipv6::addrs::source_preferring`]).
     pub srcprefs6: u32,
+    /// What that socket says of flow labels.
+    pub label6: SocketLabel,
     /// Who may be bound to the local port beside the connection.
     pub port_sharing: PortSharing,
     /// The connecting socket is an AF_INET6 one. An IPv4 peer is one at a
@@ -3592,8 +3601,8 @@ pub fn connect_start_in(
     let way = Way {
         net_ns_id,
         oif: options.oif,
-        dif: 0,
         by: options.route_by,
+        ..Way::default()
     };
     let peer = (remote_addr, remote_port);
     let bound_addr = options.local_addr.unwrap_or([0; 4]);
@@ -3989,6 +3998,7 @@ pub fn connect6_start_in(
         tcb.srcprefs6 = options.srcprefs6;
         tcb.oif = options.oif;
         tcb.route_by = options.route_by;
+        tcb.label6 = ConnLabel::new(options.label6);
         tcb.priority = options.priority;
         tcb.port_bound = options.local_port != 0;
         tcb.port_sharing = options.port_sharing;
@@ -5386,8 +5396,8 @@ fn way_of(t: &Tcb) -> Way {
     Way {
         net_ns_id: t.net_ns_id,
         oif: t.oif,
-        dif: 0,
         by: t.route_by,
+        ..Way::default()
     }
 }
 
@@ -5677,6 +5687,20 @@ fn build_tcb_frame(
     }
 }
 
+/// `ip6_default_advmss`: the MSS that this host offers for connections over IPv6 out of
+/// `dev`, at least `net.ipv6.route.min_adv_mss`.
+pub(crate) fn advmss6(dev: &iface::NetIfaceSnapshot) -> u16 {
+    use narf_lib::sysctl::ipv6_net::{get, NetKey};
+    let least = u32::try_from(get(dev.net_ns_id, NetKey::RouteMinAdvMss)).unwrap_or(0);
+    let mss = crate::ipv6::conf::mtu(dev).saturating_sub(60).max(least);
+    // Longer ones than any packet can be mean "any MSS" (`IPV6_MAXPLEN`).
+    let most = u32::from(u16::MAX) - TCP_HDR_MIN as u32;
+    match u16::try_from(mss) {
+        Ok(mss) if u32::from(mss) <= most => mss.max(MIN_MSS),
+        _ => u16::MAX,
+    }
+}
+
 /// `tcp_parse_options` for the peer's SYN or SYN-ACK. Without an MSS option it
 /// takes segments of 536 bytes, over IPv6 of the 1220 that its least MTU leaves
 /// (`mss_clamp`).
@@ -5741,7 +5765,7 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
         )
     };
     if arc.lock().is_ipv6 {
-        mss = mss.min(iface.mtu.saturating_sub(60).max(MIN_MSS as u32) as u16);
+        mss = mss.min(advmss6(&iface));
     }
     // For a SYN-ACK the TSecr must echo the peer's most recent TSval
     // (captured into `ts_recent` from the incoming SYN), NOT the ACK
@@ -7476,6 +7500,18 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
 /// `inet6_lookup_listener` and `inet6_match` compare the device a socket is
 /// bound to.
 pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment: &[u8], dif: u32) {
+    handle_segment6_from(net_ns_id, src, dst, segment, Arrived6 { dif, label: 0 });
+}
+
+/// [`handle_segment6_on`] for a segment that arrived as `rx` says (`tcp_v6_rcv`).
+pub fn handle_segment6_from(
+    net_ns_id: u64,
+    src: [u8; 16],
+    dst: [u8; 16],
+    segment: &[u8],
+    rx: Arrived6,
+) {
+    let dif = rx.dif;
     let (hdr, _) = match TcpHeader::decode(segment) {
         Ok(header) => header,
         Err(_) => return,
@@ -7486,7 +7522,7 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         if let Some(isn) = time_wait_accepts_syn(&arc, &hdr, segment) {
             if let Some(listen_arc) = listener() {
                 abort_tcb(&arc, 0, DropCause::Graceful);
-                accept_into_listen6(&listen_arc, src, dst, &hdr, segment, dif, Some(isn));
+                accept_into_listen6(&listen_arc, src, dst, &hdr, segment, rx, Some(isn));
                 return;
             }
         }
@@ -7505,12 +7541,13 @@ pub fn handle_segment6_on(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
         return;
     }
     if let Some(listener) = listener() {
-        accept_into_listen6(&listener, src, dst, &hdr, segment, dif, None);
+        accept_into_listen6(&listener, src, dst, &hdr, segment, rx, None);
         return;
     }
     let way = Way {
         net_ns_id,
         dif,
+        label: flow_label::of_reset(net_ns_id, rx.label),
         ..Way::default()
     };
     let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
@@ -7575,6 +7612,7 @@ fn send_stateless_rst6(
         false,
         0,
     );
+    flow_label::stamp_reset(net_ns_id, way.label, &mut frame[ETH_HDR_LEN..]);
     if !crate::netfilter::ipv6_passes(
         net_ns_id,
         &crate::netfilter::HOOKS_OUT,
@@ -7731,6 +7769,8 @@ struct ListenerParams {
     priority: u32,
     max_pacing_rate: u64,
     port_sharing: PortSharing,
+    /// The flow labels of the child.
+    label6: ConnLabel,
     timers: InheritedTimers,
     /// `TCP_SKB_CB(skb)->tcp_tw_isn`: our initial sequence number when the SYN
     /// reopens a TIME-WAIT connection.
@@ -7749,6 +7789,7 @@ impl ListenerParams {
             priority: l.priority,
             max_pacing_rate: l.max_pacing_rate,
             port_sharing: l.port_sharing,
+            label6: l.label6,
             timers: InheritedTimers::of(&l),
             tw_isn,
         }
@@ -7759,6 +7800,7 @@ impl ListenerParams {
         child.v6only = self.v6only;
         child.oif = self.way.oif;
         child.route_by = self.way.by;
+        child.label6 = self.label6;
         child.priority = self.priority;
         child.max_pacing_rate = self.max_pacing_rate;
         // `__inet_inherit_port`.
@@ -7942,10 +7984,12 @@ fn accept_into_listen6(
     dst: [u8; 16],
     hdr: &TcpHeader,
     segment: &[u8],
-    dif: u32,
+    rx: Arrived6,
     tw_isn: Option<u32>,
 ) {
-    let mut listener = ListenerParams::of(listen_arc, dif, tw_isn);
+    let mut listener = ListenerParams::of(listen_arc, rx.dif, tw_isn);
+    listener.label6 = listener.label6.of_child(rx.label);
+    listener.way.label = listener.label6.own();
     // `tcp_v6_init_req`: a link-local peer is one only on the device its SYN
     // arrived on, so the connection is bound to that.
     listener.way.oif = listener.way.oif6(&src);

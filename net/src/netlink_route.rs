@@ -261,6 +261,8 @@ pub const NUD_STALE: u16 = 0x04;
 pub const NUD_DELAY: u16 = 0x08;
 pub const NUD_PROBE: u16 = 0x10;
 pub const NUD_FAILED: u16 = 0x20;
+pub const NUD_NOARP: u16 = 0x40;
+pub const NUD_PERMANENT: u16 = 0x80;
 pub const NTF_ROUTER: u8 = 0x80;
 pub const FR_ACT_TO_TBL: u8 = 1;
 
@@ -896,6 +898,23 @@ fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
         push_rtattr(&mut body, NDA_LLADDR, &mac);
     }
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, pid, &body)
+}
+
+/// `neigh_app_ns`: the programs that enter neighbours are asked for the address of the
+/// IPv6 neighbour `ip` on `iface`.
+pub(crate) fn ask_programs6(net_ns_id: u64, iface: &str, ip: &[u8; 16]) {
+    let Some(ifindex) = ifindex_for_name_in(net_ns_id, iface) else {
+        return;
+    };
+    // `struct ndmsg`.
+    let mut body = alloc::vec![AF_INET6, 0, 0, 0];
+    body.extend_from_slice(&ifindex.to_ne_bytes());
+    body.extend_from_slice(&NUD_INCOMPLETE.to_ne_bytes());
+    body.extend_from_slice(&[0, 0]);
+    push_rtattr(&mut body, NDA_DST, ip);
+    let message = frame_message(RTM_GETNEIGH, NLM_F_REQUEST, 0, 0, &body);
+    // `RTNLGRP_NEIGH`.
+    multicast(net_ns_id, 1 << (3 - 1), &message);
 }
 
 fn build_qdisc_msg(
@@ -3918,6 +3937,13 @@ fn apply_mutation(
             }
             dump::fdb_apply(authority.net_ns_id, request, hdr.msg_type == RTM_NEWNEIGH)
         }
+        RTM_NEWNEIGH | RTM_DELNEIGH if proxy_neigh::is_named(request) => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            let enters = hdr.msg_type == RTM_NEWNEIGH;
+            proxy_neigh::apply(authority.net_ns_id, request, enters, msg)
+        }
         RTM_NEWNEIGH | RTM_DELNEIGH => {
             if request.len() < NLMSG_HDRLEN + 12 {
                 return Err(EINVAL);
@@ -3970,7 +3996,13 @@ fn apply_mutation(
                     .del_ipv6_neighbor(dst.try_into().map_err(|_| EINVAL)?)
                     .map_err(admin_errno),
                 (RTM_NEWNEIGH, AF_INET6) if dst.len() == 16 => {
-                    let state = if state & NUD_REACHABLE != 0 {
+                    let lasts = state & (NUD_PERMANENT | NUD_NOARP) != 0;
+                    if lasts && mac.is_none() {
+                        // `__neigh_update`.
+                        *msg = Some("No link layer address given");
+                        return Err(EINVAL);
+                    }
+                    let state = if lasts || state & NUD_REACHABLE != 0 {
                         crate::ipv6::ndp::NeighState::Reachable
                     } else if state & NUD_STALE != 0 {
                         crate::ipv6::ndp::NeighState::Stale
@@ -3989,6 +4021,7 @@ fn apply_mutation(
                             mac,
                             state,
                             flags & NTF_ROUTER != 0,
+                            lasts,
                         )
                         .map_err(admin_errno)
                 }
@@ -4580,6 +4613,8 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     let (msg_type, group) = match hdr.msg_type {
         RTM_NEWLINK | RTM_SETLINK => (RTM_NEWLINK, 1),
         RTM_DELLINK => (RTM_DELLINK, 1),
+        // Nobody is told of proxy neighbours.
+        RTM_NEWNEIGH | RTM_DELNEIGH if proxy_neigh::is_named(request) => return None,
         RTM_NEWNEIGH | RTM_DELNEIGH => (hdr.msg_type, 1u32 << (3 - 1)),
         // [`crate::ipv6::addrs`] tells of an IPv6 address itself.
         RTM_NEWADDR | RTM_DELADDR if family == AF_INET6 => return None,
@@ -4658,6 +4693,7 @@ pub mod netconf4;
 mod next_hop;
 #[path = "netlink_route/nsid.rs"]
 pub mod nsid;
+mod proxy_neigh;
 mod rule;
 #[path = "netlink_route/stats.rs"]
 pub mod stats;

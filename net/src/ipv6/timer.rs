@@ -16,6 +16,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use narf_lib::sysctl::{ipv6_net as sysctl, neigh6};
 use narf_scheduler::narf_time::{monotonic_ns, timer::ns_to_jiffies};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
@@ -25,9 +26,17 @@ const TICK_NS: u64 = 1_000_000_000;
 /// The longest the work sleeps with something left to wait for.
 const LONGEST_NS: u64 = 3_600 * 1_000_000_000;
 
-/// How often idle neighbours and expired routes are collected:
-/// `nd_tbl.gc_interval` and `ip6_rt_gc_interval`, 30 seconds.
-const GC_INTERVAL_NS: u64 = 30_000_000_000;
+/// How often idle neighbours and expired routes are collected: every
+/// `net.ipv6.route.gc_interval` of the namespace that wants it most often, and at least
+/// every half `net.ipv6.neigh.default.base_reachable_time`, which is 15 seconds.
+fn gc_interval_ns() -> u64 {
+    // `round_jiffies`: whole seconds.
+    let half = neigh6::default_value(neigh6::Var::BaseReachableTime) / 2000;
+    let seconds = sysctl::least(sysctl::NetKey::RouteGcInterval)
+        .min(i64::from(half))
+        .clamp(1, 30);
+    u64::try_from(seconds).unwrap_or(1) * TICK_NS
+}
 
 static DEADLINE_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(deadline_fn), false);
 /// Deferrable: collecting does not wake an idle CPU.
@@ -90,7 +99,7 @@ pub(crate) fn arm_gc() {
         workqueue::queue_delayed_work(
             workqueue::system_power_efficient_wq(),
             &GC_WORK,
-            ns_to_jiffies(GC_INTERVAL_NS),
+            ns_to_jiffies(gc_interval_ns()),
         )
     };
 }
@@ -114,9 +123,9 @@ fn deadline_fn(_: WorkRef) {
     let next = [
         next_neighbour,
         next_probe,
+        super::pneigh::timer_pass(now),
         super::conf::timer_pass(now),
         super::mcast::timer_pass(now),
-        super::anycast::timer_pass(now),
         super::addrs::age_tick(now),
         crate::ipv6_stack::expire_reassemblies(now),
     ];

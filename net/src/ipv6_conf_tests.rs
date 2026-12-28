@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
+use narf_lib::sysctl::neigh6::{self, Var};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface::{
@@ -89,7 +90,7 @@ fn listen(net_ns_id: u64, group: u32, message: &[u8]) {
 }
 
 /// The messages to `group` that `body` made the kernel send to namespace `net_ns_id`.
-fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
+pub(crate) fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
     TOLD.lock().clear();
     let prior = rt::install_event_sink(listen);
     body();
@@ -107,7 +108,7 @@ fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
 }
 
 /// The payload of attribute `kind` behind the `head` bytes of the family's header.
-fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
+pub(crate) fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
     let mut rest = message.get(rt::NLMSG_HDRLEN + head..)?;
     loop {
         let len = usize::from(u16::from_ne_bytes([*rest.first()?, *rest.get(1)?]));
@@ -921,8 +922,10 @@ fn advertisements_are_told_of() -> TestResult {
         if hear(IFINFO, 0xc0, (60_000, 5), &[]).len() != 1 {
             return Err("the times of neighbours are not told of");
         }
-        let state = conf::get(0, name);
-        if (state.reachable_ms, state.retrans_ms) != (60_000, 10) {
+        let time = |var| neigh6::get(0, name, var);
+        if (time(Var::BaseReachableTime), time(Var::RetransTime)) != (60_000, 10)
+            || time(Var::GcStaleTime) != 180_000
+        {
             return Err("the times of neighbours are not those that were advertised");
         }
         let told_of = hear(PREFIX, 0, (0, 0), &prefix);

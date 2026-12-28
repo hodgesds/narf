@@ -1962,10 +1962,6 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         Err(err) if d.strict => return Err(err),
         Err(_) => (0, 0),
     };
-    // `pneigh_dump_table`: NARF keeps no proxy neighbour entries.
-    if proxy {
-        return Ok(());
-    }
     let flags = if dev_idx != 0 || master_idx != 0 {
         NLM_F_DUMP_FILTERED
     } else {
@@ -1978,6 +1974,23 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
     };
     let family = d.family;
     let mut numbers = Numbers::new(d.net_ns_id);
+    // `pneigh_dump_table`, for `nd_tbl` alone: IPv4 has no such entries.
+    while proxy && (family == 0 || family == AF_INET6) {
+        let entries = crate::ipv6::pneigh::list_from(d.net_ns_id, d.place.index);
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            if let Some(ifindex) = numbers.of(&entry.iface).filter(|ifindex| keep(*ifindex)) {
+                d.push(super::proxy_neigh::build(&entry, ifindex, d.seq), flags)?;
+            }
+            d.place.index += 1;
+        }
+        d.reader.cond_resched();
+    }
+    if proxy {
+        return Ok(());
+    }
     // `neigh_dump_table` over `arp_tbl`: the table resolution uses, the
     // one `/proc/net/arp` lists. `neigh_fill_info` carries NDA_LLADDR
     // only for a NUD_VALID entry.
@@ -2032,6 +2045,9 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         for (at, entry) in entries {
             let state = match entry.state {
                 crate::ipv6::ndp::NeighState::Incomplete => NUD_INCOMPLETE,
+                crate::ipv6::ndp::NeighState::Reachable if entry.deadline_ns == 0 => {
+                    super::NUD_PERMANENT
+                }
                 crate::ipv6::ndp::NeighState::Reachable => NUD_REACHABLE,
                 crate::ipv6::ndp::NeighState::Stale => NUD_STALE,
                 crate::ipv6::ndp::NeighState::Delay => NUD_DELAY,

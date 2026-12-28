@@ -47,6 +47,7 @@ mod alt;
 pub(crate) mod can;
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
+mod flow_label;
 mod inet6_dgram;
 mod inet_connect;
 mod inet_dgram;
@@ -719,6 +720,7 @@ pub const IP_MULTICAST_TTL: u32 = 33;
 pub const IPV6_V6ONLY: u32 = 26;
 pub const IPV6_UNICAST_HOPS: u32 = 16;
 pub const IPV6_MTU_DISCOVER: u32 = 23;
+pub const IPV6_FLOWLABEL_MGR: u32 = 32;
 pub const IPV6_MTU: u32 = 24;
 pub const IPV6_RECVERR: u32 = 25;
 pub const IPV6_RECVPKTINFO: u32 = 49;
@@ -2800,6 +2802,7 @@ impl SocketFile {
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
         let _ = narf_net::tcp::core::set_route_by(id, self.route_by(&opts));
+        narf_net::tcp::flow_label::set(id, flow_label::of_connection(&opts));
         narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
@@ -3051,7 +3054,8 @@ impl SocketFile {
         } else {
             SocketState::Fresh
         };
-        let options = SockOptions::of_new_socket(domain, kind, protocol);
+        let mut options = SockOptions::of_new_socket(domain, kind, protocol);
+        options.ext.ipv6_repflow = domain == AF_INET6 && flow_label::reflects(net_ns_id);
         let sndbuf = options.sndbuf as usize;
         let socket = Arc::new_cyclic(|self_weak| Self {
             domain,
@@ -11975,6 +11979,8 @@ impl SocketFile {
                             device_mtu: options.ipv6_mtu_discover >= 3,
                             by: flow.by,
                             nexthop,
+                            flowinfo: u32::from(flow.by.tos) << 20,
+                            auto_label: options.ext.ipv6_autoflowlabel.into(),
                         },
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
@@ -14530,13 +14536,24 @@ impl SocketFile {
                     && (!link_local || a.ifindex == device)
             })
         };
-        if !freebind && !has {
+        if !has && !self.can_bind_nonlocal_v6() {
             return Err(SockError::AddrNotAvail);
         }
         if link_local && scope_id != 0 {
             self.set_device_option(scope_id);
         }
         Ok(())
+    }
+
+    /// `ipv6_can_nonlocal_bind`: whether the socket may be bound to an IPv6 address that
+    /// this host has not (`net.ipv6.ip_nonlocal_bind`, IP_FREEBIND, IP_TRANSPARENT).
+    fn can_bind_nonlocal_v6(&self) -> bool {
+        use narf_lib::sysctl::ipv6_net::{is_on, NetKey};
+        let own = {
+            let o = self.options.lock();
+            o.ip_freebind || o.ext.ip_transparent
+        };
+        own || is_on(self.net_ns_id(), NetKey::IpNonlocalBind)
     }
 
     /// The address checks of `tcp_v6_connect`, and the device the connection

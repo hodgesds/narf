@@ -44,9 +44,8 @@ counters! {
 }
 
 counters! {
-    /// `snmp6_udp6_list`; the errors of memory are `sk_mem`'s.
-    /// LINUX-GAP: `Udp6InDatagrams` counts what a socket was given, not what a program
-    /// has read.
+    /// `snmp6_udp6_list`; the errors of memory are `sk_mem`'s. `Udp6InDatagrams` are those
+    /// that programs have read ([`datagram_read`]).
     Udp6: InDatagrams, NoPorts, InErrors, OutDatagrams, RcvbufErrors, SndbufErrors, InCsumErrors,
     IgnoredMulti, MemErrors,
 }
@@ -236,6 +235,29 @@ fn start(net_ns_id: u64, name: &str) -> Counters {
         remove_device(net_ns_id, name);
     }
     counters
+}
+
+/// Count `what` of the datagrams of a namespace, whatever device they are of.
+fn count_udp(net_ns_id: u64, what: Udp6) {
+    let mibs = MIBS.of_mut(net_ns_id);
+    let mut mibs = mibs.lock();
+    let all = mibs.all.get_or_insert_with(Mib::new);
+    add(&all.udp[what as usize], 1);
+}
+
+/// `udpv6_recvmsg`: a program in namespace `net_ns_id` has read a datagram.
+pub fn datagram_read(net_ns_id: u64) {
+    count_udp(net_ns_id, Udp6::InDatagrams);
+}
+
+/// `udp_v6_send_skb`: a socket has sent a datagram to this host.
+pub fn datagram_looped(net_ns_id: u64) {
+    count_udp(net_ns_id, Udp6::OutDatagrams);
+}
+
+/// `__udp6_lib_rcv`: nobody here has the port of a datagram of this host.
+pub fn datagram_unclaimed(net_ns_id: u64) {
+    count_udp(net_ns_id, Udp6::NoPorts);
 }
 
 /// `snmp6_unregister_dev`.

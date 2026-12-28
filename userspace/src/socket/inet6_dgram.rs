@@ -482,7 +482,8 @@ impl SocketFile {
                     || narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), ip)
             }
         };
-        if (!bindable || is_elsewhere(self.net_ns_id(), ip, dev)) && !freebind && !multicast {
+        let nonlocal = || mapped_v4(ip).is_none() && self.can_bind_nonlocal_v6();
+        if (!bindable || is_elsewhere(self.net_ns_id(), ip, dev)) && !multicast && !nonlocal() {
             return Err(SockError::AddrNotAvail);
         }
         Ok(scope)
@@ -791,10 +792,7 @@ impl SocketFile {
             return Ok(());
         };
         let nowhere = dev == 0 && inet6_is_link_local(&source);
-        let any = {
-            let o = self.options.lock();
-            o.ip_freebind || o.ext.ip_transparent
-        };
+        let any = self.can_bind_nonlocal_v6();
         let on_host = source == LOOPBACK || narf_net::ipv6::addrs::is_local_in(ns, &source);
         let ours = (on_host && !is_elsewhere(ns, &source, dev))
             || own_anycast(ns, &(source, 0, dev), 0, 0).is_some();
@@ -1035,6 +1033,7 @@ impl SocketFile {
                     uid: self.sk_uid,
                     prefs: options.ext.ipv6_srcprefs,
                     device_hop_limit: hop_limit < 0,
+                    auto_label: options.ext.ipv6_autoflowlabel.into(),
                 },
                 tstamp.clone(),
             );
@@ -1114,6 +1113,7 @@ impl SocketFile {
             Ok(received) => received,
             Err(_) => return SocketOpResult::Err(SockError::PermDenied),
         };
+        narf_net::ipv6::mib::datagram_looped(self.net_ns_id());
         // A rule that drops it on its way in does not tell the sender.
         if !received {
             return SocketOpResult::Ok(buf.len() as u64);
@@ -1145,8 +1145,11 @@ impl SocketFile {
                 },
                 gso,
             );
-        } else if connected == Some(dest) {
-            self.set_pending_error(SockError::ConnectionRefused);
+        } else {
+            narf_net::ipv6::mib::datagram_unclaimed(self.net_ns_id());
+            if connected == Some(dest) {
+                self.set_pending_error(SockError::ConnectionRefused);
+            }
         }
         // Through `lo`, which stamps it at once.
         if let Some(req) = tstamp {
@@ -1299,6 +1302,7 @@ impl SocketFile {
                 uid: self.sk_uid,
                 prefs: options.ext.ipv6_srcprefs,
                 device_hop_limit: false,
+                auto_label: options.ext.ipv6_autoflowlabel.into(),
             },
             tstamp,
         ) {
@@ -1359,6 +1363,10 @@ impl SocketFile {
                     inet4: packet.inet4_rx,
                 });
                 if !peek {
+                    // One that came by IPv4 is none of IPv6's (`is_udp4`).
+                    if mapped_v4(&packet.peer_addr).is_none() {
+                        narf_net::ipv6::mib::datagram_read(self.net_ns_id());
+                    }
                     inbox.pop_front();
                     rmem.release(full_len + DGRAM_TRUESIZE_OVERHEAD);
                     // See `inet_dgram_recv`: emptied under the state lock.

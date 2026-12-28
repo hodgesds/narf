@@ -3,14 +3,14 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Anycast addresses: several hosts have them, and a packet for one goes to the nearest
-//! (net/ipv6/anycast.c of v6.17; RFC 4291 §2.6).
+//! (net/ipv6/anycast.c of v7.4; RFC 4291 §2.6).
 //!
 //! A router has that of its subnet by itself, for each of its addresses
 //! (`addrconf_join_anycast`), and sockets ask for others (`IPV6_JOIN_ANYCAST`). The host
-//! takes packets for them, but sends none from them: whoever answers does so from an
-//! address of its own. Neighbours are told of them in a way that lets every host with
-//! the address speak (RFC 4861 §7.2.7): after a random while, and without overriding
-//! what another one has said.
+//! takes packets for them, but the choice of a source never falls on one. Neighbours are
+//! told of them in a way that lets every host with the address speak (RFC 4861 §7.2.7):
+//! after a random while, and without overriding what another one has said
+//! ([`super::pneigh`]).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,18 +18,15 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::errno::{EADDRNOTAVAIL, EINVAL, ENODEV, ENOENT};
-use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{self as sysctl, Key};
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 use narf_scheduler::narf_time::monotonic_ns;
 
-use super::ndp::{self, NdRxResult};
 use super::route::{self, Flow6, NextHop};
 use super::{addrs, conf, mcast};
 use crate::iface;
 use crate::netlink_route::addr_groups::{self, Change, Kind};
 use crate::per_net::PerNet;
-use crate::pkt_ipv6::NA_FLAG_SOLICITED;
 use crate::tcb_map::TcbMap;
 
 /// `struct ifacaddr6`.
@@ -137,14 +134,12 @@ fn tell(net_ns_id: u64, name: &str, change: Change, shared: &Shared) {
 pub(super) fn remove_device(net_ns_id: u64, name: &str) {
     let gone = DEVICES.of(net_ns_id).lock().remove(name);
     HELD.fetch_sub(gone.map_or(0, |list| list.len()), Ordering::AcqRel);
-    WAITING.lock().retain(|w| !w.is_on(net_ns_id, name));
 }
 
 pub(super) fn remove_namespace(net_ns_id: u64) {
     let gone = core::mem::take(&mut *DEVICES.of(net_ns_id).lock());
     DEVICES.remove(net_ns_id);
     HELD.fetch_sub(gone.values().map(|list| list.len()).sum(), Ordering::AcqRel);
-    WAITING.lock().retain(|w| w.net_ns_id != net_ns_id);
 }
 
 /// Whether any device of any namespace has one.
@@ -181,7 +176,9 @@ pub(crate) fn is_shared(net_ns_id: u64, name: &str, addr: &[u8; 16]) -> bool {
     if is_for(net_ns_id, name, addr) {
         return true;
     }
-    let taken = route::taken_in(net_ns_id, addr, Some(name), &Flow6::default());
+    let of_link = addrs::scope_of(addr) == addrs::AddrScope::LinkLocal;
+    let dev = of_link.then_some(name);
+    let taken = route::taken_in(net_ns_id, addr, dev, &Flow6::default());
     taken.is_ok_and(|taken| {
         let own = &taken.own;
         own.gateway.is_none() && own.prefix_len < 127 && own.prefix == *addr
@@ -253,132 +250,6 @@ fn first_up(net_ns_id: u64) -> Option<String> {
 /// may be gone.
 pub fn leave_from_socket(net_ns_id: u64, ifindex: u32, addr: &[u8; 16]) {
     let _ = leave(net_ns_id, &iface::name_of_in(net_ns_id, ifindex), addr);
-}
-
-/// `NEIGH_VAR(PROXY_DELAY)` and `PROXY_QLEN`: how long the answer to a solicitation that
-/// several hosts have got waits at most, and how many of a device do.
-const LONGEST_NS: u64 = 800_000_000;
-const MOST_WAITING: usize = 64;
-
-/// A neighbour that has asked for an anycast address, and waits for the answer
-/// (`pneigh_enqueue`).
-#[derive(Clone, Debug)]
-struct Waiting {
-    due_ns: u64,
-    net_ns_id: u64,
-    iface: TcbString,
-    asked: Asked,
-}
-
-/// A solicitation for an anycast address.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Asked {
-    /// Who asks, `::` for one that wants the address for itself.
-    pub(super) source: [u8; 16],
-    pub(super) target: [u8; 16],
-    /// Its hardware address, if it has given it.
-    pub(super) lladdr: Option<[u8; 6]>,
-    /// It has asked a group.
-    pub(super) to_group: bool,
-}
-
-impl Waiting {
-    fn is_on(&self, net_ns_id: u64, name: &str) -> bool {
-        self.net_ns_id == net_ns_id && self.iface.as_str() == name
-    }
-}
-
-static WAITING: IrqSafeSpinLock<TcbVec<Waiting>> = IrqSafeSpinLock::new(TcbVec::new());
-
-/// `ndisc_recv_ns` for an address that is no address of the device alone: somebody on
-/// its link asks for it.
-pub(super) fn asked(net_ns_id: u64, iface: &str, asked: Asked) -> NdRxResult {
-    if !is_held(net_ns_id, Some(iface), &asked.target) {
-        return NdRxResult::Ignored;
-    }
-    if !asked.to_group {
-        return answer(net_ns_id, iface, &asked);
-    }
-    let waiting = Waiting {
-        due_ns: monotonic_ns().saturating_add(addrs::random_below(LONGEST_NS)),
-        net_ns_id,
-        iface: TcbString::from(iface),
-        asked,
-    };
-    let due_ns = waiting.due_ns;
-    {
-        let mut table = WAITING.lock();
-        let others = table.iter().filter(|w| w.is_on(net_ns_id, iface)).count();
-        if others > MOST_WAITING {
-            return NdRxResult::Ignored;
-        }
-        table.push(waiting);
-    }
-    super::timer::arm_at(due_ns);
-    NdRxResult::Updated
-}
-
-/// `ndisc_send_na` for it: from an address of this host alone.
-fn answer(net_ns_id: u64, iface: &str, asked: &Asked) -> NdRxResult {
-    let wants_it = asked.source == [0; 16];
-    let to = if wants_it {
-        addrs::ALL_NODES_MULTICAST
-    } else {
-        asked.source
-    };
-    let mut flags = ndp::router_flag(iface);
-    if !wants_it {
-        flags |= NA_FLAG_SOLICITED;
-        if asked.lladdr.is_some() {
-            ndp::heard_solicitation(net_ns_id, iface, asked.source, asked.lladdr);
-        }
-    }
-    let Some(own) = addrs::source_for(net_ns_id, iface, &to) else {
-        return NdRxResult::Ignored;
-    };
-    let mac = iface::mac_in(net_ns_id, iface).filter(|_| asked.to_group);
-    NdRxResult::SendBody {
-        body: ndp::advertisement(flags, asked.target, mac),
-        src_ip: own,
-        dst_ip: to,
-        dst_mac: asked.lladdr,
-    }
-}
-
-/// `neigh_proxy_process`: send the answers that are due at `now_ns`. Returns when the
-/// next one is.
-pub(crate) fn timer_pass(now_ns: u64) -> Option<u64> {
-    if mcast::is_tested() {
-        return None;
-    }
-    run(now_ns)
-}
-
-pub(crate) fn run(now_ns: u64) -> Option<u64> {
-    let mut due = Vec::new();
-    let mut next = None;
-    WAITING.lock().retain(|w| {
-        if w.due_ns <= now_ns {
-            due.push(w.clone());
-            return false;
-        }
-        next = next.into_iter().chain([w.due_ns]).min();
-        true
-    });
-    for Waiting {
-        net_ns_id,
-        iface,
-        asked,
-        ..
-    } in &due
-    {
-        // The device may not have the address any more.
-        if is_held(*net_ns_id, Some(iface.as_str()), &asked.target) {
-            let answer = answer(*net_ns_id, iface, asked);
-            crate::ipv6_stack::send_neighbour_answer(*net_ns_id, iface, answer);
-        }
-    }
-    next
 }
 
 /// The anycast addresses of the device `name`, the last one first (`idev->ac_list`), each

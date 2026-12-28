@@ -304,6 +304,11 @@ pub struct SockOptExt {
     pub ipv6_flowinfo_send: bool,
     /// `None` until IPV6_AUTOFLOWLABEL is set (`AUTOFLOWLABEL_SET`).
     pub ipv6_autoflowlabel: Option<bool>,
+    /// `np->repflow`: connections that the socket accepts have the flow label of their
+    /// SYN. `net.ipv6.flowlabel_reflect` says what a new socket starts with.
+    pub ipv6_repflow: bool,
+    /// `np->ipv6_fl_list` (`IPV6_FLOWLABEL_MGR`).
+    pub ipv6_flow_labels: narf_net::ipv6::flowlabel::Held,
     pub ipv6_minhopcount: i32,
     pub ipv6_router_alert: bool,
     pub ipv6_router_alert_isolate: bool,
@@ -412,6 +417,8 @@ impl Default for SockOptExt {
             ipv6_recvfragsize: false,
             ipv6_flowinfo_send: false,
             ipv6_autoflowlabel: None,
+            ipv6_repflow: false,
+            ipv6_flow_labels: narf_net::ipv6::flowlabel::Held::default(),
             ipv6_minhopcount: 0,
             ipv6_router_alert: false,
             ipv6_router_alert_isolate: false,

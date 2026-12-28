@@ -5216,7 +5216,8 @@ does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavai
 extended statistics at zero. `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>` use
 Linux's one-counter-per-line format; `procfs::net::install_snmp6(fn(ns,
 Option<device>) -> String)` installs what they show. A program sees in `dev_snmp6` the
-devices of its network namespace, by their names there.
+devices of its network namespace, by their names there. `/proc/net/ip6_flowlabel` lists
+the flow labels that programs hold in the namespace.
 The supported surface and known partial projections are tracked in
 `filesystem/PROCFS_LINUX_COMPAT_AUDIT.md`.
 
@@ -5508,13 +5509,15 @@ coverage are recorded in
 `procfs::sys_net` serves `/proc/sys/net`. Those that the socket layer registers for itself
 (`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
 `net/vsock/child_ns_mode`) are its reader's network
-namespace's. `net/ipv4/conf`, `net/ipv4/ip_forward` and `net/ipv6/conf` are those of the
-namespace whose task opens a file:
-its `all`, `default` and `lo` too, which a new namespace starts with as
-`net/core/devconf_inherit_init_net` says, and which its root may write
-(`narf_lib::sysctl::{ipv4_conf, ipv6}`). The others hold for the machine, where Linux has
-them once for each network namespace, and only the initial namespace writes them. Any
-other write is `EPERM`, and one to a
+namespace's. `net/ipv4/conf`, `net/ipv4/ip_forward` and `net/ipv6` are those of the
+namespace whose task opens a file, and its root may write them: `conf`
+(`narf_lib::sysctl::{ipv4_conf, ipv6}`) with `all`, `default` and `lo`, which a new
+namespace starts with as `net/core/devconf_inherit_init_net` says, `ipv6/neigh`
+(`narf_lib::sysctl::neigh6`), whose `gc_*` are in the initial one alone, and the values
+of the namespace (`narf_lib::sysctl::ipv6_net`), of which those of `ipv6/route` are for
+namespaces of the host's users. The others hold for the machine, where Linux has them
+once for each network namespace, and only the initial namespace writes them. Any other
+write is `EPERM`, and one to a
 device that is gone is `ENOENT`; reads are not restricted. `conf` has the
 directories of the devices of the reader's namespace, `all`, `default` and `lo`
 only: `install_device_names(DeviceNames { net, key, shown })` tells the namespace of a

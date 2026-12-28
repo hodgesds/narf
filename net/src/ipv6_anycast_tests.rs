@@ -12,10 +12,13 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::errno::{EADDRNOTAVAIL, EINVAL, ENODEV, ENOENT};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{Key, Target};
+use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
+use narf_lib::sysctl::neigh6::{self, Var};
+use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
 use crate::ipv6::addrs::{self, Ifa6Config};
-use crate::ipv6::{anycast, conf, mcast, ndp};
+use crate::ipv6::{anycast, conf, mcast, ndp, pneigh};
 use crate::ipv6_mcast_tests::{answer, request, told};
 use crate::netlink_route::{self as rt, addr_groups as ag};
 use crate::pkt_ipv6::pseudo_checksum;
@@ -25,7 +28,9 @@ type Addr = [u8; 16];
 
 const MAC: [u8; 6] = [0x02, 0, 0, 0, 0x6d, 0x72];
 const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x6d, 0x99];
-const LATER: u64 = u64::MAX - 1;
+/// `proxy_delay` of the device, long enough for a test, and that as nanoseconds.
+const DELAY_MS: i32 = 60_000;
+const DELAY_NS: u64 = 60_000_000_000;
 
 /// The frames that the device of the test sent.
 static SENT: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
@@ -221,6 +226,7 @@ fn neighbours_are_told_of_a_shared_address() -> TestResult {
         const OVERRIDE: u8 = 0x20;
         const SOLICITED: u8 = 0x40;
         let shared = global(6, 7);
+        neigh6::set(0, name, Var::ProxyDelay, DELAY_MS);
         let _ = anycast::join(0, name, &shared);
         let ask = |to: Addr| {
             let body = icmp(6, to, ndp::build_ns(shared, PEER_MAC));
@@ -236,7 +242,7 @@ fn neighbours_are_told_of_a_shared_address() -> TestResult {
         if !sent(136).is_empty() {
             return Err("a solicitation to a group is answered at once");
         }
-        let _ = anycast::run(LATER);
+        let _ = pneigh::timer_pass(monotonic_ns() + DELAY_NS);
         if !sound(&sent(136)) {
             return Err("a solicitation for a shared address is not answered as such");
         }
@@ -246,7 +252,7 @@ fn neighbours_are_told_of_a_shared_address() -> TestResult {
         }
         ask(addrs::solicited_node_multicast(&shared));
         let _ = anycast::leave(0, name, &shared);
-        let _ = anycast::run(LATER);
+        let _ = pneigh::timer_pass(monotonic_ns() + DELAY_NS);
         if !sent(136).is_empty() {
             return Err("a neighbour is told of an address that is gone");
         }
@@ -276,6 +282,18 @@ fn packets_for_a_shared_address_are_taken() -> TestResult {
             || replies[0].1[4..] != [0, 1, 0, 2, 0x55]
         {
             return Err("an echo is not answered from an address of the host alone");
+        }
+        net6::set(0, NetKey::AnycastSrcEchoReply, 1);
+        let replies = ping();
+        net6::set(0, NetKey::AnycastSrcEchoReply, 0);
+        if replies.len() != 1 || replies[0].0 != shared {
+            return Err("anycast_src_echo_reply does not answer from the shared address");
+        }
+        net6::set(0, NetKey::IcmpEchoIgnoreAnycast, 1);
+        let replies = ping();
+        net6::set(0, NetKey::IcmpEchoIgnoreAnycast, 0);
+        if !replies.is_empty() {
+            return Err("echo_ignore_anycast lets a request have its answer");
         }
         // A SYN to a port that is closed: no RST.
         let mut syn = alloc::vec![0x30, 0x39, 0x7a, 0x69, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 2, 4, 0];
@@ -323,6 +341,13 @@ fn no_error_goes_to_a_shared_address() -> TestResult {
         let _ = anycast::join(0, name, &global(8, 9));
         if tell(global(8, 9)) != suppressed {
             return Err("an error goes to an address that this host shares");
+        }
+        net6::set(0, NetKey::IcmpErrorAnycastAsUnicast, 1);
+        crate::ipv6_stack::icmp6_error_rate_limiter().__reset_for_test();
+        let told = tell(global(8, 9));
+        net6::set(0, NetKey::IcmpErrorAnycastAsUnicast, 0);
+        if told.is_err() {
+            return Err("error_anycast_as_unicast does not let a shared address hear errors");
         }
         Ok(())
     })

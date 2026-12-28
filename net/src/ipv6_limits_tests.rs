@@ -28,7 +28,7 @@ use crate::ipv6::exception::{ExceptionTable, MAX_EXCEPTIONS};
 use crate::ipv6::ndp::{self, NdRxResult, Neigh, NeighState, RaPrefix, Resolution};
 use crate::ipv6::route::{self, NextHop, Route};
 use crate::ipv6::slaac::{self, SlaacConfig};
-use crate::ipv6_stack::{self, Fragment6, FRAG_REASSEMBLY_TIMEOUT_NS, IPV6_FRAG_HIGH_THRESH};
+use crate::ipv6_stack::{self, Fragment6, FRAG_REASSEMBLY_TIMEOUT_NS};
 use crate::pkt_ipv6::{
     neighbor_advertisement, packet_too_big, pseudo_checksum, router_advertisement, Ipv6Header,
     NA_FLAG_OVERRIDE, NA_FLAG_ROUTER, NA_FLAG_SOLICITED, NEXT_HEADER_FRAGMENT, NEXT_HEADER_HBH,
@@ -1583,6 +1583,8 @@ kernel_test_in!("net/ipv6_limits", smoke_v6_fragments_stay_apart);
 /// `ip6frag_high_thresh`: a namespace whose reassemblies use that much memory
 /// takes no more fragments until some time out; another namespace does.
 fn smoke_v6_reassembly_memory_is_bounded() -> TestResult {
+    /// `IPV6_FRAG_HIGH_THRESH`, which each namespace starts with.
+    const HIGH_THRESH: usize = 4 * 1024 * 1024;
     const FULL: u64 = 7_306;
     const OTHER: u64 = 7_307;
     let now = monotonic_ns();
@@ -1603,7 +1605,7 @@ fn smoke_v6_reassembly_memory_is_bounded() -> TestResult {
     let after = ipv6_stack::reassembly_usage_in(FULL).0;
     ipv6_stack::remove_namespace_reassemblies(FULL);
     ipv6_stack::remove_namespace_reassemblies(OTHER);
-    if queues >= 100 || memory > IPV6_FRAG_HIGH_THRESH + 2 * payload.len() {
+    if queues >= 100 || memory > HIGH_THRESH + 2 * payload.len() {
         return TestResult::Fail("reassembly used more memory than its threshold");
     }
     if queues < 60 {

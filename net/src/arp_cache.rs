@@ -731,13 +731,24 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
         }
     }
 
-    /// Queue `frame`, of `len` bytes, on the neighbour `key`. Past
-    /// [`UNRES_QLEN_BYTES`] the neighbour's oldest frames make room; past
+    /// [`Self::push_within`] [`UNRES_QLEN_BYTES`].
+    pub(crate) fn push(
+        &mut self,
+        key: NeighKey<A>,
+        len: usize,
+        frame: T,
+    ) -> (TcbDeque<(usize, T)>, Option<NeighKey<A>>) {
+        self.push_within(UNRES_QLEN_BYTES, key, len, frame)
+    }
+
+    /// Queue `frame`, of `len` bytes, on the neighbour `key`. Past `most`
+    /// bytes the neighbour's oldest frames make room; past
     /// [`GC_THRESH3`] neighbours the one that has waited longest does.
     /// Returns the frames that left, for the caller to free outside the
     /// table's lock, and that neighbour.
-    pub(crate) fn push(
+    pub(crate) fn push_within(
         &mut self,
+        most: usize,
         key: NeighKey<A>,
         len: usize,
         frame: T,
@@ -767,7 +778,7 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
             );
         }
         if let Some(queue) = self.queues.get_mut(&key) {
-            while queue.bytes.saturating_add(charge) > UNRES_QLEN_BYTES {
+            while queue.bytes.saturating_add(charge) > most {
                 let Some(old) = queue.frames.pop_front() else {
                     break;
                 };

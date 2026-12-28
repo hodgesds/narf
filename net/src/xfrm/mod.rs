@@ -55,6 +55,7 @@ pub(crate) mod hash;
 pub mod input;
 pub mod ipcomp;
 pub mod migrate;
+pub(crate) mod mobility;
 pub mod netlink;
 pub mod output;
 pub mod policy;
@@ -77,6 +78,8 @@ mod hash_tests;
 mod ipcomp_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod migrate_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod mobility_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod offload_tests;
 #[cfg(any(test, feature = "kernel-test"))]

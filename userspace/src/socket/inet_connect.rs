@@ -255,6 +255,7 @@ impl SocketFile {
             priority: o.ext.priority,
             route_by: self.route_by(&o),
             srcprefs6: o.ext.ipv6_srcprefs,
+            label6: flow_label::of_connection(&o),
             port_sharing,
             inet6: self.family() == AF_INET6,
             v6only: o.ipv6_v6only,

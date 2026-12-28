@@ -22,21 +22,40 @@
 //! - `mcast`  — the groups of a device, and what routers are told of them.
 //! - `mld`    — the messages of Multicast Listener Discovery (RFC 2710, RFC 3810).
 //! - `exception` — per-destination path MTUs and redirects, bounded.
+//! - `forward` — packets for other hosts, and Redirects.
+//! - `exthdrs` — extension headers.
+//! - `flowlabel` — flow labels, those of packets and those that programs hold.
+//! - `seg6` — segment routing.
+//! - `rpl` — the source routes of low-power networks.
+//! - `ioam6` — what nodes say of themselves in the packets that pass them.
+//! - `pneigh` — the addresses that this host answers for (`proxy_ndp`).
+//! - `dst_gc` — when the latter are looked over (`net.ipv6.route.gc_*`).
+//! - `icmp_limit` — how many ICMPv6 messages a destination gets, and which echo requests
+//!   are answered (`net.ipv6.icmp.*`).
 //! - `timer`  — what retransmits, expires and collects the state above.
 
 pub mod addrs;
 pub mod anycast;
 pub mod conf;
 pub mod dhcpv6;
+pub(crate) mod dst_gc;
 pub(crate) mod exception;
+pub(crate) mod exthdrs;
+pub mod flowlabel;
+pub(crate) mod forward;
 pub mod icmp6_sock;
+pub(crate) mod icmp_limit;
 mod ifid;
+pub(crate) mod ioam6;
 pub mod mcast;
 pub mod mib;
 pub mod mld;
 pub mod ndp;
+pub(crate) mod pneigh;
 mod ra;
 pub mod route;
+mod rpl;
+pub(crate) mod seg6;
 pub mod slaac;
 mod tempaddr;
 pub(crate) mod timer;

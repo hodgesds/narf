@@ -124,6 +124,9 @@ impl Conf6 {
             Dir::Default => ipv6::default_value(net_ns_id, key),
             Dir::Device(iface) => ipv6::device_in(net_ns_id, iface, key),
         };
+        if key.is_unsigned() {
+            return Ok(format!("{}\n", v as u32));
+        }
         Ok(format!("{v}\n"))
     }
 
@@ -164,14 +167,14 @@ impl ProcFile for Conf6 {
     }
 
     fn writable(&self) -> bool {
-        true
+        !self.key.is_some_and(Key::is_read_only)
     }
 
     fn perms(&self) -> u16 {
-        if self.key.is_some() {
-            0o644
-        } else {
-            0o600
+        match self.key {
+            Some(_) if self.writable() => 0o644,
+            Some(_) => 0o444,
+            None => 0o600,
         }
     }
 
@@ -187,6 +190,9 @@ impl ProcFile for Conf6 {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        if !self.writable() {
+            return Err(FsError::ReadOnly);
+        }
         self.device_is_there()?;
         let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -194,7 +200,12 @@ impl ProcFile for Conf6 {
             self.set_secret(text)?;
             return Ok(buf.len());
         };
-        let v = text.parse::<i32>().map_err(|_| FsError::InvalidData)?;
+        let v = if key.is_unsigned() {
+            text.parse::<u32>().map(|v| v as i32)
+        } else {
+            text.parse::<i32>()
+        };
+        let v = v.map_err(|_| FsError::InvalidData)?;
         let (min, max) = key.bounds();
         if !(min..=max).contains(&v) {
             return Err(FsError::InvalidData);
@@ -226,6 +237,17 @@ fn conf6_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
         }
         if ipv6::all(0, Key::MaxAddresses) != before {
             return Err("a namespace changed conf.all of the initial one");
+        }
+        let routed = file(NET, Dir::All, Some(Key::McForwarding));
+        if routed.perms() != 0o444 || routed.write(b"1\n") != Err(FsError::ReadOnly) {
+            return Err("mc_forwarding can be written");
+        }
+        let wide = file(NET, dev(), Some(Key::Ioam6IdWide));
+        if wide.read() != b"4294967295\n" || wide.write(b"4294967294\n").is_err() {
+            return Err("ioam6_id_wide has not 32 bits");
+        }
+        if wide.read() != b"4294967294\n" || wide.write(b"-1\n").is_ok() {
+            return Err("ioam6_id_wide is below 0");
         }
         let secret = file(NET, dev(), None);
         let mut buf = [0u8; 64];

@@ -240,8 +240,11 @@ pub mod conntrack {
 pub mod multipath {
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    /// `net.ipv4.fib_multipath_hash_policy`, as [`IPV6_HASH_POLICY`]; IPv4 has no
-    /// flow label, and 0 is the addresses alone. Linux default 0.
+    /// `net.ipv4.fib_multipath_hash_policy`: the hash of a flow is that of its
+    /// addresses (0), of its addresses, protocol and ports (1), as 0 but of what a
+    /// tunnel carries (2), or of [`IPV4_HASH_FIELDS`] (3). That of IPv6, which each
+    /// network namespace has its own of (`super::ipv6_net`), counts the flow label and
+    /// the protocol too for 0. Linux default 0.
     pub static IPV4_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
 
     /// `net.ipv4.fib_multipath_hash_fields`.
@@ -256,31 +259,26 @@ pub mod multipath {
     /// random number of this boot.
     pub static HASH_SEED: AtomicU32 = AtomicU32::new(0);
 
-    /// `net.ipv6.fib_multipath_hash_policy`: the hash of a flow is that of its
-    /// addresses, flow label and protocol (0), of its addresses, protocol and
-    /// ports (1), as 0 but of what a tunnel carries (2), or of
-    /// [`IPV6_HASH_FIELDS`] (3). Linux default 0.
-    pub static IPV6_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv6.fib_multipath_hash_fields`.
-    pub static IPV6_HASH_FIELDS: AtomicU32 = AtomicU32::new(DEFAULT_FIELDS);
-
     /// `FIB_MULTIPATH_HASH_FIELD_DEFAULT_MASK`: the addresses and the protocol.
     const DEFAULT_FIELDS: u32 = 0x7;
     /// `FIB_MULTIPATH_HASH_FIELD_ALL_MASK`.
     pub const ALL_FIELDS: u32 = 0xfff;
 
     /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields` of an address
-    /// family.
-    pub fn hash_policy(v6: bool) -> (u32, u32) {
-        let (policy, fields) = if v6 {
-            (&IPV6_HASH_POLICY, &IPV6_HASH_FIELDS)
-        } else {
-            (&IPV4_HASH_POLICY, &IPV4_HASH_FIELDS)
-        };
+    /// family in namespace `net_ns_id`.
+    pub fn hash_policy(net_ns_id: u64, v6: bool) -> (u32, u32) {
+        use super::ipv6_net::{get, NetKey};
+        if v6 {
+            // A write is within the bounds of both.
+            let number = |key| u32::try_from(get(net_ns_id, key)).unwrap_or(0);
+            return (
+                number(NetKey::FibMultipathHashPolicy),
+                number(NetKey::FibMultipathHashFields),
+            );
+        }
         (
-            policy.load(Ordering::Relaxed),
-            fields.load(Ordering::Relaxed),
+            IPV4_HASH_POLICY.load(Ordering::Relaxed),
+            IPV4_HASH_FIELDS.load(Ordering::Relaxed),
         )
     }
 
@@ -839,4 +837,6 @@ pub mod ipv4 {
 
 pub mod ipv4_conf;
 pub mod ipv6;
+pub mod ipv6_net;
 pub mod mld;
+pub mod neigh6;

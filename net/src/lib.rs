@@ -155,11 +155,29 @@ mod ipv6_anycast_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_conf_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_devconf_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_exthdrs_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_flowlabel_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_ioam6_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_mcast_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_neigh_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_net_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_pneigh_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_route_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_rpl_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_seg6_tests;
 pub mod ipv6_stack;
 pub mod ipvlan;
 #[cfg(any(test, feature = "kernel-test"))]

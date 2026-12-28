@@ -276,8 +276,14 @@ impl Way {
         } else {
             (smark.v & smark.m) | (self.mark & !smark.m)
         };
+        // XFRM_TYPE_LOCAL_COADDR, XFRM_TYPE_REMOTE_COADDR.
+        let src = match x.proto {
+            IPPROTO_DSTOPTS => x.dynm.lock().coaddr.unwrap_or(x.saddr),
+            IPPROTO_ROUTING => self.src,
+            _ => x.saddr,
+        };
         Self {
-            src: x.saddr,
+            src,
             mark,
             proto,
             sport,
@@ -675,7 +681,7 @@ fn transport_split(pkt: &[u8]) -> Option<(usize, u8)> {
 
 /// `ipv6_find_tlv(skb, off, IPV6_TLV_HAO) >= 0` for the options header at
 /// `off` (a malformed header has none).
-fn has_hao(pkt: &[u8], off: usize) -> bool {
+pub(super) fn has_hao(pkt: &[u8], off: usize) -> bool {
     let Some(&hl) = pkt.get(off + 1) else {
         return false;
     };
@@ -776,6 +782,12 @@ fn output_x(x: &XfrmState, pkt: Vec<u8>, hw: bool) -> Result<(Vec<u8>, Option<Hw
     }
     if x.check_expire().is_err() {
         return Err(Mib::OutStateExpired);
+    }
+    if super::mobility::is_mobile(x) {
+        let len = pkt.len();
+        let out = super::mobility::output(x, pkt)?;
+        x.account(len);
+        return Ok((out, None));
     }
     let inner_v6 = pkt[0] >> 4 == 6;
     let outer_v6 = x.family == AF_INET6;
