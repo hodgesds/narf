@@ -2399,6 +2399,19 @@ shared node per upstream bridge, which is active and forbidden like an
 unbound Linux bridge. The older `DeviceRuntimePm` registry above remains
 the bare suspend/resume fan-out without usage counting.
 
+`acpi_pm_domain::AcpiCompanion` is the general ACPI PM domain (Linux v7.4
+`drivers/acpi/device_pm.c`, `acpi_general_pm_domain`) of a platform, I2C or SPI
+device. Its driver calls it at the places where the domain runs in Linux:
+`attach` before the probe (`acpi_dev_pm_attach`, power on), `detach` after the
+unbind (power off), `suspend(wakeup, Wake)` after the driver's runtime or late
+callback (`acpi_dev_suspend`: arm the wake GPE, then the deepest state that the
+target sleep state and `_SxD` / `_SxW` allow), `resume` before the driver's
+(`acpi_dev_resume`: D0, then the GPE off), `needs_resume` for a device that is
+runtime-suspended before a sleep (`acpi_dev_needs_resume`). `fix_up_power` is
+`acpi_device_fix_up_power`: `_PS0` for a device without `_PSC` and power
+resources, which counts as on. `power_off` puts the device into D3cold. The
+`power/acpi` tests cover each of these against a firmware model.
+
 `runtime_pm_sysfs` is the device `power/` group of
 drivers/base/power/sysfs.c (`pm_runtime_attr_group` plus the
 `CONFIG_PM_ADVANCED_DEBUG` files): `runtime_status`, `control` (rw),

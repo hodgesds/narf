@@ -26,6 +26,7 @@ extern crate alloc;
 
 pub mod ac;
 pub mod acpi_device_pm;
+pub mod acpi_pm_domain;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
 pub mod acpi_work;
