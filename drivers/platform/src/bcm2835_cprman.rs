@@ -89,7 +89,6 @@
 //!   derived from them.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
@@ -1164,7 +1163,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             None => String::from("unstated"),
         },
     );
-    narf_clk::register_provider(node.phandle, Arc::new(provider));
+    narf_clk::register_provider(node.phandle, narf_lib::sync::shared_arc(provider));
     *BOUND.lock() = Some(node);
     Ok(())
 }

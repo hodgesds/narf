@@ -1452,7 +1452,7 @@ pub fn try_init_default() {
     // firmware-published TPM control area or the architectural
     // locality-0 window, and `probe` maps it before touching it.
     if let Ok(dev) = unsafe { Tpm::probe(base) } {
-        let dev = Arc::new(dev);
+        let dev = narf_lib::sync::shared_arc(dev);
         // Lifecycle (#942): a powered-on TPM rejects every command
         // with TPM_RC_INITIALIZE until TPM2_Startup, and this is
         // the only production path that can submit it — measured

@@ -64,7 +64,8 @@ use alloc::vec::Vec;
 
 use narf_capabilities::{CapKind, CapType};
 use narf_firmware_fdt as fdt;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
 
 /// Why a clock operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,13 +321,18 @@ impl Clock {
 // provider they resolved through (they are live consumers of it),
 // and new resolutions see the new provider.
 
-static PROVIDERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn ClockProvider>)>> =
-    IrqSafeSpinLock::new(Vec::new());
-static HANDLES: IrqSafeSpinLock<Vec<(u32, Vec<u32>, Clock)>> = IrqSafeSpinLock::new(Vec::new());
+static PROVIDERS: SharedRegistryLock<Vec<(u32, Arc<dyn ClockProvider>)>> =
+    SharedRegistryLock::new(Vec::new());
+static HANDLES: SharedRegistryLock<Vec<(u32, Vec<u32>, Clock)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register `provider` as the clock provider at DT phandle
 /// `phandle`, replacing any previous provider there.
+///
+/// Every consumer calls through it, in its own domain: `provider` is shared
+/// memory (`narf_lib::sync::shared_arc`).
 pub fn register_provider(phandle: u32, provider: Arc<dyn ClockProvider>) {
+    narf_memory::debug_assert_shared(&*provider);
     {
         let mut providers = PROVIDERS.lock();
         if let Some(slot) = providers.iter_mut().find(|(ph, _)| *ph == phandle) {
@@ -369,6 +375,8 @@ pub fn lookup(phandle: u32, specifier: &[u32]) -> Result<Clock, ClockError> {
         .find(|(ph, _)| *ph == phandle)
         .map(|(_, provider)| provider.clone())
         .ok_or(ClockError::Deferred)?;
+    // The handle is cached for the consumers that come after this one.
+    let _shared = SharedAllocScope::enter();
     let clock = Clock {
         inner: Arc::new(Inner {
             phandle: Some(phandle),
@@ -637,7 +645,7 @@ pub fn register_dt_fixed_clocks(blob: &[u8]) -> usize {
         if rate_hz == 0 {
             return;
         }
-        register_provider(phandle, Arc::new(FixedClock::new(u64::from(rate_hz))));
+        register_provider(phandle, shared_arc(FixedClock::new(u64::from(rate_hz))));
         registered += 1;
     });
     // Pass 2: fixed-factor clocks over an already-registered
@@ -690,7 +698,7 @@ pub fn register_dt_fixed_clocks(blob: &[u8]) -> usize {
         let Some(provider) = FixedFactorClock::new(parent, mult, div) else {
             continue;
         };
-        register_provider(phandle, Arc::new(provider));
+        register_provider(phandle, shared_arc(provider));
         registered += 1;
     }
     registered

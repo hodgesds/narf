@@ -844,6 +844,7 @@ dependencies = [
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-module-rt",
  "narf-scheduler",
  "narf-time",
@@ -1148,6 +1149,7 @@ dependencies = [
  "narf-firmware-fdt",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]
@@ -1491,6 +1493,7 @@ dependencies = [
  "narf-io",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]
@@ -4518,6 +4521,7 @@ dependencies = [
  "narf-capabilities",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-scheduler",
 ]
 
@@ -4540,6 +4544,7 @@ dependencies = [
  "narf-firmware-fdt",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]
@@ -4636,6 +4641,7 @@ dependencies = [
  "narf-crypto",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
  "narf-scheduler",
 ]
 

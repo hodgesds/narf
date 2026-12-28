@@ -151,7 +151,7 @@ pub fn register_memcpy(
     if !kernel && !narf_bus::driver_match::module_device_live(owner, token) {
         return Err(ENODEV);
     }
-    let provider = Arc::new(ModDma {
+    let provider = narf_lib::sync::shared_arc(ModDma {
         owner,
         token,
         callback,

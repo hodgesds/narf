@@ -971,7 +971,7 @@ pub fn bind(
                 }
                 narf_clk::register_provider(
                     clock.phandle,
-                    Arc::new(ScmiClockProvider { handle, num_clocks }),
+                    narf_lib::sync::shared_arc(ScmiClockProvider { handle, num_clocks }),
                 );
                 clock_registered = true;
             }
@@ -1042,7 +1042,7 @@ fn register_regulators(
         let initial_on = handle
             .with_client(|c| c.voltage_config_get(rail.domain_id))
             .unwrap_or(false);
-        let provider = Arc::new(ScmiRegulatorProvider {
+        let provider = narf_lib::sync::shared_arc(ScmiRegulatorProvider {
             handle: handle.clone(),
             domain_id: rail.domain_id,
             levels,
