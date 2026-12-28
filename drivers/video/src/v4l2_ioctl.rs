@@ -15,7 +15,8 @@
 //! - `VIDIOC_QUERYCAP` — capabilities (`VIDEO_CAPTURE | STREAMING | ...`).
 //! - `VIDIOC_ENUM_FMT` / `ENUM_FRAMESIZES` / `ENUM_FRAMEINTERVALS`.
 //! - `VIDIOC_G_FMT` / `S_FMT` / `TRY_FMT` (single-planar capture).
-//! - `VIDIOC_REQBUFS` / `QUERYBUF` / `QBUF` / `DQBUF` (MMAP memory).
+//! - `VIDIOC_REQBUFS` / `CREATE_BUFS` / `QUERYBUF` / `PREPARE_BUF` / `QBUF` /
+//!   `DQBUF` / `EXPBUF`, with MMAP, USERPTR and DMABUF memory, and `mmap()`.
 //! - `VIDIOC_STREAMON` / `STREAMOFF`. When the device carries
 //!   [`StreamOps`] (installed by its class driver), STREAMON first
 //!   awaits the driver's hardware start — for UVC, the COMMIT, endpoint
@@ -69,12 +70,15 @@ use alloc::vec::Vec;
 
 use core::future::Future;
 use core::pin::Pin;
+use core::task::Poll;
 
 use narf_filesystem::{
-    dma_buf::DmaBufVmap, FileOps, FileType, FsError, FsFuture, IoctlContext, MmapLifetime, Mode,
-    Stat,
+    dma_buf::DmaBufVmap, killable::interruptible, FileOps, FileType, FsError, FsFuture,
+    IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR, POLL_IN,
 };
+use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::address_space::UserPagePin;
 use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 use narf_memory::PhysAddr;
 
@@ -85,9 +89,9 @@ use crate::uvc::RawFormat;
 // ── Linux errno values (asm-generic/errno-base.h, errno.h) ─────────────────
 
 const ENOENT: i64 = 2;
-const EINTR: i64 = 4;
 const EIO: i64 = 5;
 const EAGAIN: i64 = 11;
+const EFAULT: i64 = 14;
 const EBUSY: i64 = 16;
 const EINVAL: i64 = 22;
 const ENODEV: i64 = 19;
@@ -95,6 +99,8 @@ const ENOTTY: i64 = 25;
 const ENOMEM: i64 = 12;
 const EACCES: i64 = 13;
 const ERANGE: i64 = 34;
+const EBADR: i64 = 53;
+const ENOBUFS: i64 = 105;
 
 /// Encode a negative errno as the `u64` ioctl return value.
 #[inline]
@@ -169,6 +175,8 @@ const VIDIOC_ENUM_FRAMEINTERVALS: u32 = vidioc(IOC_READ_WRITE, 75, SZ_FRMIVALENU
 const VIDIOC_DQEVENT: u32 = vidioc(IOC_READ, 89, SZ_EVENT);
 const VIDIOC_SUBSCRIBE_EVENT: u32 = vidioc(IOC_WRITE, 90, SZ_EVENT_SUBSCRIPTION);
 const VIDIOC_UNSUBSCRIBE_EVENT: u32 = vidioc(IOC_WRITE, 91, SZ_EVENT_SUBSCRIPTION);
+const VIDIOC_CREATE_BUFS: u32 = vidioc(IOC_READ_WRITE, 92, SZ_CREATE_BUFFERS);
+const VIDIOC_PREPARE_BUF: u32 = vidioc(IOC_READ_WRITE, 93, SZ_BUFFER);
 const VIDIOC_G_SELECTION: u32 = vidioc(IOC_READ_WRITE, 94, SZ_SELECTION);
 const VIDIOC_QUERY_EXT_CTRL: u32 = vidioc(IOC_READ_WRITE, 103, SZ_QUERY_EXT_CTRL);
 
@@ -194,12 +202,22 @@ const V4L2_BUF_FLAG_MAPPED: u32 = 0x0000_0001;
 const V4L2_BUF_FLAG_QUEUED: u32 = 0x0000_0002;
 const V4L2_BUF_FLAG_DONE: u32 = 0x0000_0004;
 const V4L2_BUF_FLAG_ERROR: u32 = 0x0000_0040;
+const V4L2_BUF_FLAG_PREPARED: u32 = 0x0000_0400;
 const V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC: u32 = 0x0000_2000;
+/// The timestamp is that of the start of the exposure.
+const V4L2_BUF_FLAG_TSTAMP_SRC_SOE: u32 = 0x0001_0000;
+const V4L2_BUF_FLAG_REQUEST_FD: u32 = 0x0080_0000;
 
 const V4L2_BUF_CAP_SUPPORTS_MMAP: u32 = 1 << 0;
 const V4L2_BUF_CAP_SUPPORTS_USERPTR: u32 = 1 << 1;
 const V4L2_BUF_CAP_SUPPORTS_DMABUF: u32 = 1 << 2;
 const V4L2_BUF_CAP_SUPPORTS_ORPHANED_BUFS: u32 = 1 << 4;
+const V4L2_BUF_CAP_SUPPORTS_MAX_NUM_BUFFERS: u32 = 1 << 7;
+/// `vb2_set_flags_and_caps` for a queue like uvcvideo's.
+const BUF_CAPS: u32 = V4L2_BUF_CAP_SUPPORTS_MMAP
+    | V4L2_BUF_CAP_SUPPORTS_USERPTR
+    | V4L2_BUF_CAP_SUPPORTS_DMABUF
+    | V4L2_BUF_CAP_SUPPORTS_ORPHANED_BUFS;
 
 /// `v4l2_captureparm.capability` — `V4L2_CAP_TIMEPERFRAME`.
 const V4L2_CAP_TIMEPERFRAME: u32 = 0x1000;
@@ -228,7 +246,6 @@ const V4L2_CTRL_WHICH_DEF_VAL: u32 = 0x0f00_0000;
 
 // Events (videodev2.h).
 const V4L2_EVENT_ALL: u32 = 0;
-const V4L2_EVENT_EOS: u32 = 2;
 const V4L2_EVENT_CTRL: u32 = 3;
 const V4L2_EVENT_CTRL_CH_VALUE: u32 = 1 << 0;
 const V4L2_EVENT_SUB_FL_SEND_INITIAL: u32 = 1 << 0;
@@ -261,8 +278,12 @@ const V4L2_PIX_FMT_NV12: u32 = fourcc(b'N', b'V', b'1', b'2');
 /// Page size for buffer backing.
 const PAGE: usize = 4096;
 
-/// `O_CLOEXEC` (x86_64 `asm-generic`): `v4l2_exportbuffer.flags` may carry it.
+/// `v4l2_exportbuffer.flags` (asm-generic/fcntl.h).
 const O_CLOEXEC: u32 = 0o2_000_000;
+const O_ACCMODE: u32 = 3;
+
+/// `VB2_MAX_FRAME`: the most buffers in a queue.
+const MAX_BUFFERS: usize = 32;
 
 // ── Struct sizes (64-bit UAPI layout, videodev2.h) ─────────────────────────
 //
@@ -309,6 +330,9 @@ const SZ_CROP: usize = 20;
 const SZ_SELECTION: usize = 64;
 /// `v4l2_exportbuffer`: type/index/plane/flags/fd + reserved[11].
 const SZ_EXPORTBUFFER: usize = 64;
+/// `v4l2_create_buffers`: index/count/memory, a `v4l2_format` at offset 16,
+/// capabilities/flags/max_num_buffers + reserved[5].
+const SZ_CREATE_BUFFERS: usize = 256;
 
 const _: () = assert!(SZ_CAPABILITY == 104);
 const _: () = assert!(SZ_FMTDESC == 64);
@@ -331,6 +355,7 @@ const _: () = assert!(SZ_CROPCAP == 44);
 const _: () = assert!(SZ_CROP == 20);
 const _: () = assert!(SZ_SELECTION == 64);
 const _: () = assert!(SZ_EXPORTBUFFER == 64);
+const _: () = assert!(SZ_CREATE_BUFFERS == 16 + SZ_FORMAT + 32);
 
 // ── Native-endian field accessors ──────────────────────────────────────────
 //
@@ -669,6 +694,11 @@ impl FdEvents {
         Self::default()
     }
 
+    /// Whether the file waits for events at all.
+    pub fn has_subscriptions(&self) -> bool {
+        !self.subs.is_empty()
+    }
+
     /// `true` when at least one event is queued (drives `POLL_PRI`).
     pub fn has_events(&self) -> bool {
         !self.queue.is_empty()
@@ -710,17 +740,19 @@ pub enum QState {
     Done,
 }
 
-/// One `V4L2_MEMORY_MMAP` capture buffer, backing a user mapping.
+/// One buffer of the capture queue (`vb2_v4l2_buffer`).
 #[derive(Debug)]
 pub struct V4l2Buffer {
-    /// Physical frames backing this buffer, in order: those of `own`, or the
-    /// exporter's of `import`. Empty for a USERPTR buffer and for a dma-buf
-    /// that its exporter writes.
+    /// Physical frames backing this buffer, in order: those of `own`, the
+    /// pages of `pins` or the exporter's of `import`. Empty while there is no
+    /// memory, and for a dma-buf that its exporter writes.
     pub frames: Vec<PhysFrame>,
-    /// Usable byte length (page-rounded `sizeimage`).
+    /// Where in the first of `frames` the buffer starts.
+    offset: usize,
+    /// `v4l2_buffer.length`.
     pub length: u32,
-    /// `mmap()` offset cookie reported in `v4l2_buffer.m.offset`.
-    pub mmap_offset: u32,
+    /// The least that memory which an application brings must have.
+    min_length: u32,
     /// Bytes filled by the last capture into this buffer.
     pub bytesused: u32,
     /// Capture sequence number stamped when the buffer is filled.
@@ -729,19 +761,32 @@ pub struct V4l2Buffer {
     pub timestamp_ns: u64,
     /// Queue state.
     pub state: QState,
+    /// Its memory is ready for a capture (`vb2_buffer::prepared`).
+    prepared: bool,
+    /// Its place in the queue. The buffer that was queued first is filled
+    /// first and dequeued first.
+    turn: u64,
     /// Memory model: `V4L2_MEMORY_MMAP` / `USERPTR` / `DMABUF`.
     pub memory: u32,
+    /// `v4l2_buffer.m`: the cookie to `mmap()` the buffer with, the address of
+    /// a USERPTR buffer or the descriptor of a DMABUF buffer.
+    m: u64,
     /// The memory of an MMAP buffer.
     pub own: Option<Arc<PoolFrames>>,
-    /// USERPTR target address supplied at `QBUF` (0 otherwise).
-    pub userptr: u64,
-    /// USERPTR capture staging: the pump copies here (it runs outside the
-    /// caller's address space); `DQBUF` copies this to `userptr` via `ctx`.
-    pub staged: Vec<u8>,
+    /// The pages of a USERPTR buffer.
+    pins: Vec<UserPagePin>,
     /// The dma-buf that a DMABUF buffer captures into.
     import: Option<Import>,
     /// The last frame did not get into the buffer (`VB2_BUF_STATE_ERROR`).
     failed: bool,
+}
+
+/// `frames` as a list, if there is memory for it.
+fn frame_list(frames: impl ExactSizeIterator<Item = PhysFrame>) -> Option<Vec<PhysFrame>> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(frames.len()).ok()?;
+    list.extend(frames);
+    Some(list)
 }
 
 /// The memory of one MMAP buffer (vb2's `plane.mem_priv`). It goes with its
@@ -752,7 +797,8 @@ pub struct PoolFrames(Vec<PhysFrame>);
 impl PoolFrames {
     /// `pages` zeroed pages.
     fn alloc(pages: usize) -> Option<Arc<Self>> {
-        let mut pool = Self(Vec::with_capacity(pages));
+        let mut pool = Self(Vec::new());
+        pool.0.try_reserve_exact(pages).ok()?;
         for _ in 0..pages {
             let frame = alloc_frame_above_min().ok()?;
             // SAFETY: the frame is new and nobody else's; its direct-map
@@ -794,14 +840,13 @@ impl core::fmt::Debug for Import {
 /// `__prepare_dmabuf`: the first `len` bytes of the dma-buf `file` for the
 /// capture copy to write, as `vb2_vmalloc_map_dmabuf` maps them: through the
 /// exporter where it has a way of its own, otherwise as the frames returned.
-/// `None` for a file of another kind, one that is too short, and one whose
-/// memory the kernel cannot write.
+/// `None` for one that is shorter, and one whose memory the kernel cannot
+/// write.
 async fn import_dmabuf(file: Arc<dyn FileOps>, len: usize) -> Option<(Vec<PhysFrame>, Import)> {
-    if !narf_filesystem::dma_buf::is_dma_buf_file(&*file) {
+    if file.stat().size < len as u64 {
         return None;
     }
     let map = match file.dma_buf_vmap() {
-        Some(_) if file.stat().size < len as u64 => return None,
         Some(map) => Some(map.await.ok()?),
         None => None,
     };
@@ -827,6 +872,48 @@ async fn import_dmabuf(file: Arc<dyn FileOps>, len: usize) -> Option<(Vec<PhysFr
 }
 
 impl V4l2Buffer {
+    /// The buffer at `index` of a queue, of `length` bytes. `None` if there is
+    /// no memory for an MMAP buffer; the others get theirs with QBUF.
+    fn new(index: usize, memory: u32, length: u32) -> Option<Self> {
+        let mut own = None;
+        let mut frames = Vec::new();
+        if memory == V4L2_MEMORY_MMAP {
+            let pool = PoolFrames::alloc((length as usize).div_ceil(PAGE))?;
+            frames = frame_list(pool.0.iter().copied())?;
+            own = Some(pool);
+        }
+        Some(V4l2Buffer {
+            frames,
+            offset: 0,
+            length,
+            min_length: length,
+            bytesused: 0,
+            sequence: 0,
+            timestamp_ns: 0,
+            state: QState::Dequeued,
+            prepared: false,
+            turn: 0,
+            memory,
+            // `__setup_offsets`: a cookie that says which buffer it is.
+            m: if own.is_some() {
+                (index << 15) as u64
+            } else {
+                0
+            },
+            own,
+            pins: Vec::new(),
+            import: None,
+            failed: false,
+        })
+    }
+
+    /// Give the buffer back to userspace without a frame.
+    pub(crate) fn cancel(&mut self) {
+        self.state = QState::Dequeued;
+        self.prepared = false;
+        self.failed = false;
+    }
+
     /// `vb2_buffer_in_use`: whether anybody but the pool uses the memory.
     fn mapped(&self) -> bool {
         self.own
@@ -834,40 +921,31 @@ impl V4l2Buffer {
             .is_some_and(|own| Arc::strong_count(own) > 1)
     }
 
-    /// Record a captured frame. For frame-backed buffers (MMAP / imported
-    /// DMABUF) copy straight into the physical frames, unless the dma-buf's
-    /// exporter does it; for USERPTR stage the bytes until `DQBUF` can write
-    /// them into the caller's address space. Returns the number of bytes
-    /// recorded (`bytesused`), or `None` if the exporter could not write them.
+    /// Record a captured frame: straight into the buffer's pages, unless the
+    /// exporter of a dma-buf does it. Returns the number of bytes recorded
+    /// (`bytesused`), or `None` if they could not be written.
     fn fill(&mut self, data: &[u8]) -> Option<u32> {
         let total = data.len().min(self.length as usize);
+        let mut rest = &data[..total];
         if let Some(map) = self.import.as_ref().and_then(|import| import.map.as_ref()) {
-            return map.write(0, &data[..total]).ok().map(|()| total as u32);
+            return map.write(0, rest).ok().map(|()| total as u32);
         }
-        if self.frames.is_empty() {
-            // USERPTR: stage for a later `ctx.write` at DQBUF time.
-            self.staged.clear();
-            self.staged.extend_from_slice(&data[..total]);
-            return Some(total as u32);
-        }
-        let mut remaining = total;
-        let mut src = 0usize;
+        let mut offset = self.offset;
         for frame in &self.frames {
-            if remaining == 0 {
+            if rest.is_empty() {
                 break;
             }
-            let n = remaining.min(PAGE);
-            let dst = frame.start_address().kernel_mut_ptr::<u8>();
-            // SAFETY: `frame` is a 4 KiB frame backing this buffer; its
+            let (now, later) = rest.split_at(rest.len().min(PAGE - offset));
+            let page = frame.start_address().kernel_mut_ptr::<u8>();
+            // SAFETY: `frame` is a 4 KiB frame that this buffer keeps; its
             // direct-map pointer is a valid, writable kernel VA for the whole
-            // page, and `n <= PAGE`. Source and destination do not overlap.
-            unsafe {
-                core::ptr::copy_nonoverlapping(data[src..].as_ptr(), dst, n);
-            }
-            src += n;
-            remaining -= n;
+            // page, and `offset + now.len() <= PAGE`. The source is kernel
+            // memory of the capture, which does not overlap.
+            unsafe { core::ptr::copy_nonoverlapping(now.as_ptr(), page.add(offset), now.len()) };
+            rest = later;
+            offset = 0;
         }
-        Some(total as u32)
+        rest.is_empty().then_some(total as u32)
     }
 }
 
@@ -1083,7 +1161,7 @@ fn named<'t>(
 
 /// What a camera would answer that takes `wish` as it is and says no more than
 /// its descriptors do.
-pub fn agreed(formats: &[FmtEntry], mut wish: VsProbeCommit) -> VsProbeCommit {
+fn agreed(formats: &[FmtEntry], mut wish: VsProbeCommit) -> VsProbeCommit {
     if let Some((format, size)) = named(formats, &wish) {
         wish.max_video_frame_size = frame_bytes(format, size);
     }
@@ -1178,7 +1256,7 @@ pub(crate) fn map_buffer(
     let own = g
         .buffers
         .iter()
-        .filter(|b| b.mmap_offset as u64 == offset)
+        .filter(|b| b.m == offset)
         // Only an MMAP buffer has memory of its own to map.
         .find_map(|b| b.own.clone())
         .ok_or(FsError::InvalidData)?;
@@ -1218,8 +1296,7 @@ pub(crate) fn release(
         }
         let ops = g.stream_ops.filter(|_| g.streaming);
         let stop = ops.map(|ops| (ops.stop, g.index));
-        g.streaming = false;
-        g.clear_queue_error();
+        g.cancel_queue();
         let buffers = core::mem::take(&mut g.buffers);
         // An exporter may have more to do when its dma-buf goes.
         g.releasing = stop.is_some() || buffers.iter().any(|buf| buf.import.is_some());
@@ -1263,6 +1340,8 @@ fn is_queue_request(cmd: u32) -> bool {
         cmd,
         VIDIOC_S_FMT
             | VIDIOC_REQBUFS
+            | VIDIOC_CREATE_BUFS
+            | VIDIOC_PREPARE_BUF
             | VIDIOC_QBUF
             | VIDIOC_EXPBUF
             | VIDIOC_DQBUF
@@ -1271,8 +1350,8 @@ fn is_queue_request(cmd: u32) -> bool {
     )
 }
 
-/// The requests that set the queue up, start or stop it, or ask the camera for
-/// a format. They go one at a time ([`VideoDevice::queue_lock`]).
+/// The requests that change the queue, but for DQBUF, which may wait, or that ask
+/// the camera for a format. They go one at a time ([`VideoDevice::queue_lock`]).
 fn changes_queue(cmd: u32) -> bool {
     matches!(
         cmd,
@@ -1280,6 +1359,9 @@ fn changes_queue(cmd: u32) -> bool {
             | VIDIOC_TRY_FMT
             | VIDIOC_S_PARM
             | VIDIOC_REQBUFS
+            | VIDIOC_CREATE_BUFS
+            | VIDIOC_PREPARE_BUF
+            | VIDIOC_QBUF
             | VIDIOC_STREAMON
             | VIDIOC_STREAMOFF
     )
@@ -1295,7 +1377,10 @@ fn changes_queue(cmd: u32) -> bool {
 #[derive(Debug)]
 struct VideoDmaBuf {
     memory: Arc<PoolFrames>,
+    /// The length of `memory`, which `stat` tells without a look at it.
     byte_len: usize,
+    /// `O_ACCMODE` of the flags it was exported with.
+    access: u32,
     inode: narf_filesystem::inode_id::InodeId,
 }
 
@@ -1320,7 +1405,7 @@ impl FileOps for VideoDmaBuf {
     fn stat(&self) -> Stat {
         Stat {
             size: self.byte_len as u64,
-            blocks: (self.byte_len as u64).div_ceil(512),
+            blocks: (self.byte_len / 512) as u64,
             mode: Mode {
                 file_type: FileType::Special,
                 perms: 0o600,
@@ -1331,14 +1416,18 @@ impl FileOps for VideoDmaBuf {
 
     /// Alias the capture buffer's frames into the importer's address space.
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let off = offset as usize;
-        let frames = &self.memory.0;
-        if off % PAGE != 0 || off + len > frames.len() * PAGE {
+        let end = off.checked_add(len);
+        if off % PAGE != 0 || end.is_none_or(|end| end > self.byte_len) {
             return Err(FsError::InvalidData);
         }
         let start = off / PAGE;
         let pages = len.div_ceil(PAGE);
-        Ok(frames
+        Ok(self
+            .memory
+            .0
             .iter()
             .skip(start)
             .take(pages)
@@ -1346,8 +1435,20 @@ impl FileOps for VideoDmaBuf {
             .collect())
     }
 
+    /// Writable only if it was exported so.
+    fn mmap_max_prot(&self, _offset: u64) -> u32 {
+        const PROT_WRITE: u32 = 2;
+        if self.access == 0 {
+            7 & !PROT_WRITE
+        } else {
+            7
+        }
+    }
+
     /// A mapping keeps the frames, past this fd and past the pool.
     fn mmap_lifetime(&self, _offset: u64, _len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         Some(self.memory.clone() as Arc<dyn MmapLifetime>)
     }
 }
@@ -1359,26 +1460,24 @@ fn expbuf(
     b: &mut [u8],
     ctx: &dyn IoctlContext,
 ) -> Result<u64, FsError> {
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
+    let (index, plane) = (rd_u32(b, 4) as usize, rd_u32(b, 8));
+    let flags = rd_u32(b, 12);
+    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE
+        || plane != 0
+        || flags & !(O_CLOEXEC | O_ACCMODE) != 0
+    {
         return Ok(errno(EINVAL));
     }
-    let index = rd_u32(b, 4) as usize;
-    let flags = rd_u32(b, 12);
-    let (memory, byte_len) = {
-        let g = dev.lock();
-        let Some(buf) = g.buffers.get(index) else {
-            return Ok(errno(EINVAL));
-        };
-        // `vb2_core_expbuf`: an imported buffer is its exporter's to export.
-        let Some(own) = &buf.own else {
-            return Ok(errno(EINVAL));
-        };
-        (own.clone(), buf.length as usize)
+    // `vb2_core_expbuf`: an imported buffer is its exporter's to export.
+    let own = dev.lock().buffers.get(index).and_then(|b| b.own.clone());
+    let Some(memory) = own else {
+        return Ok(errno(EINVAL));
     };
     // Shared header: installed into the caller's fd table.
     let dmabuf = narf_filesystem::ioctl_domain::shared_file(VideoDmaBuf {
+        byte_len: memory.0.len() * PAGE,
         memory,
-        byte_len,
+        access: flags & O_ACCMODE,
         inode: narf_filesystem::dma_buf::dma_buf_inode(),
     });
     let fd = ctx.install_file(dmabuf, flags & O_CLOEXEC != 0)?;
@@ -1421,7 +1520,8 @@ pub fn dispatch<'a>(
         }
         let queue_lock = dev.lock().queue_lock.clone();
         let turn = if changes_queue(cmd) {
-            Some(queue_lock.lock().await)
+            let lock = interruptible(queue_lock.lock()).await;
+            Some(lock.ok_or(FsError::Restart)?)
         } else {
             None
         };
@@ -1433,6 +1533,8 @@ pub fn dispatch<'a>(
             wait_for_release(&dev).await;
         }
         let ret = handle(&dev, cmd, &mut buf, arg, ctx, &events).await?;
+        // The caller's memory may take a while to come.
+        drop(turn);
 
         if ret == 0 && dir & IOC_READ != 0 {
             ctx.write(arg, &buf)?;
@@ -1490,7 +1592,9 @@ async fn handle(
 ) -> Result<u64, FsError> {
     // `check_fmt`: a camera has the single-planar capture queue alone.
     let buf_type = match cmd {
-        VIDIOC_ENUM_FMT | VIDIOC_QUERYBUF | VIDIOC_QBUF | VIDIOC_DQBUF | VIDIOC_REQBUFS => 4,
+        VIDIOC_ENUM_FMT | VIDIOC_QUERYBUF | VIDIOC_PREPARE_BUF | VIDIOC_QBUF | VIDIOC_DQBUF
+        | VIDIOC_REQBUFS => 4,
+        VIDIOC_CREATE_BUFS => 16,
         VIDIOC_G_FMT | VIDIOC_S_FMT | VIDIOC_TRY_FMT | VIDIOC_G_PARM | VIDIOC_S_PARM
         | VIDIOC_CROPCAP | VIDIOC_G_SELECTION => 0,
         _ => usize::MAX,
@@ -1498,11 +1602,16 @@ async fn handle(
     if buf_type != usize::MAX && rd_u32(b, buf_type) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
         return Ok(errno(EINVAL));
     }
-    // `vb2_ioctl_qbuf` and its like. QUERYBUF is for everybody, and REQBUFS
-    // looks at its arguments first.
+    // `vb2_ioctl_qbuf` and its like. QUERYBUF is for everybody, and REQBUFS and
+    // CREATE_BUFS look at their arguments first.
     if matches!(
         cmd,
-        VIDIOC_QBUF | VIDIOC_EXPBUF | VIDIOC_DQBUF | VIDIOC_STREAMON | VIDIOC_STREAMOFF
+        VIDIOC_PREPARE_BUF
+            | VIDIOC_QBUF
+            | VIDIOC_EXPBUF
+            | VIDIOC_DQBUF
+            | VIDIOC_STREAMON
+            | VIDIOC_STREAMOFF
     ) && is_busy(&dev.lock(), events)
     {
         return Ok(errno(EBUSY));
@@ -1515,13 +1624,15 @@ async fn handle(
         VIDIOC_TRY_FMT => s_fmt(dev, b, false).await,
         VIDIOC_ENUM_FRAMESIZES => enum_framesizes(dev, b),
         VIDIOC_ENUM_FRAMEINTERVALS => enum_frameintervals(dev, b),
-        VIDIOC_REQBUFS => reqbufs(dev, b, events),
+        VIDIOC_REQBUFS => reqbufs(dev, b, events).await,
+        VIDIOC_CREATE_BUFS => create_bufs(dev, b, events).await,
         VIDIOC_QUERYBUF => querybuf(dev, b),
-        VIDIOC_QBUF => qbuf(dev, b, ctx).await?,
+        VIDIOC_PREPARE_BUF => prepare_buf(dev, b, ctx).await,
+        VIDIOC_QBUF => qbuf(dev, b, ctx).await,
         VIDIOC_EXPBUF => expbuf(dev, b, ctx)?,
         VIDIOC_DQBUF => dqbuf(dev, b, ctx).await?,
-        VIDIOC_STREAMON => streamon(dev, b, true, events).await,
-        VIDIOC_STREAMOFF => streamon(dev, b, false, events).await,
+        VIDIOC_STREAMON => streamon(dev, b, true).await,
+        VIDIOC_STREAMOFF => streamon(dev, b, false).await,
         VIDIOC_G_PARM => g_parm(dev, b),
         VIDIOC_S_PARM => s_parm(dev, b).await,
         VIDIOC_G_CTRL => g_ctrl(dev, b).await,
@@ -1750,121 +1861,166 @@ fn enum_frameintervals(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) ->
     errno(EINVAL)
 }
 
+/// `__vb2_queue_alloc`: `count` buffers of `length` bytes, the first of them at
+/// `first` in the queue, or as many as there is memory for.
+async fn alloc_buffers(first: usize, count: usize, memory: u32, length: u32) -> Vec<V4l2Buffer> {
+    /// How much memory is cleared before others get to run.
+    const AT_ONCE: usize = 16 << 20;
+    let mut buffers = Vec::new();
+    let mut cleared = 0;
+    for index in first..first + count {
+        let Some(buffer) = V4l2Buffer::new(index, memory, length) else {
+            break;
+        };
+        cleared += buffer.frames.len() * PAGE;
+        buffers.push(buffer);
+        if cleared >= AT_ONCE {
+            cleared = 0;
+            narf_scheduler::yield_now().await;
+        }
+    }
+    buffers
+}
+
+/// `vb2_verify_memory_type`.
+fn is_memory(memory: u32) -> bool {
+    matches!(
+        memory,
+        V4L2_MEMORY_MMAP | V4L2_MEMORY_USERPTR | V4L2_MEMORY_DMABUF
+    )
+}
+
 /// `vb2_ioctl_reqbufs`: replace the pool. Buffers that are still mapped or
 /// exported keep their memory for as long as they are.
-fn reqbufs(
+async fn reqbufs(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> u64 {
-    // Clamp to a sane maximum (vb2 caps at VB2_MAX_FRAME = 32).
-    let count = rd_u32(b, 0).min(32);
-    let memory = rd_u32(b, 8);
-    if !matches!(
-        memory,
-        V4L2_MEMORY_MMAP | V4L2_MEMORY_USERPTR | V4L2_MEMORY_DMABUF
-    ) {
+    let (mut count, memory) = (rd_u32(b, 0), rd_u32(b, 8));
+    if !is_memory(memory) {
         return errno(EINVAL);
     }
-    let (old, sizeimage) = {
+    let (old, length) = {
         let mut g = dev.lock();
-        if g.streaming || is_busy(&g, events) {
+        if is_busy(&g, events) || g.streaming || g.waiting_in_dqbuf && count != 0 {
             return errno(EBUSY);
         }
-        g.clear_queue_error();
-        g.owner = None;
+        g.cancel_queue();
+        if count == 0 {
+            g.owner = None;
+        }
         (
             core::mem::take(&mut g.buffers),
             g.control.max_video_frame_size,
         )
     };
     drop(old);
-
-    let pages = (sizeimage as usize).div_ceil(PAGE).max(1);
-    let buf_bytes = (pages * PAGE) as u32;
-    let mut buffers = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        // Only MMAP buffers are kernel-backed up front; USERPTR/DMABUF
-        // buffers get their backing at QBUF time.
-        let own = if memory == V4L2_MEMORY_MMAP {
-            let Some(own) = PoolFrames::alloc(pages) else {
-                // `vb2_core_reqbufs`: the caller gets as many as there are.
-                break;
-            };
-            Some(own)
-        } else {
-            None
-        };
-        buffers.push(V4l2Buffer {
-            frames: own.as_ref().map_or(Vec::new(), |own| own.0.clone()),
-            length: buf_bytes,
-            mmap_offset: i * buf_bytes,
-            bytesused: 0,
-            sequence: 0,
-            timestamp_ns: 0,
-            state: QState::Dequeued,
-            memory,
-            own,
-            userptr: 0,
-            staged: Vec::new(),
-            import: None,
-            failed: false,
-        });
-    }
-    if buffers.is_empty() && count > 0 {
-        return errno(ENOMEM);
-    }
-    let count = buffers.len() as u32;
-    {
+    if count != 0 {
+        if length == 0 {
+            return errno(EINVAL);
+        }
+        let buffers = alloc_buffers(0, MAX_BUFFERS.min(count as usize), memory, length).await;
+        if buffers.is_empty() {
+            return errno(ENOMEM);
+        }
+        count = buffers.len() as u32;
         // Nobody else set the queue or the format up meanwhile: the caller
         // has the queue lock.
         let mut g = dev.lock();
-        if count > 0 {
-            g.owner = Some(Arc::downgrade(events));
-        }
+        g.owner = Some(Arc::downgrade(events));
         g.buffers = buffers;
-        g.refresh_readiness();
     }
-
     wr_u32(b, 0, count); // count
-                         // Advertise the supported memory models (vb2 sets these capability bits).
-    wr_u32(
-        b,
-        12,
-        V4L2_BUF_CAP_SUPPORTS_MMAP
-            | V4L2_BUF_CAP_SUPPORTS_USERPTR
-            | V4L2_BUF_CAP_SUPPORTS_DMABUF
-            | V4L2_BUF_CAP_SUPPORTS_ORPHANED_BUFS,
-    );
-    b[16] = 0; // flags (__u8)
+    wr_u32(b, 12, BUF_CAPS); // capabilities
+    wr_u32(b, 16, 0); // flags (__u8), reserved[3]
+    0
+}
+
+/// `vb2_ioctl_create_bufs`: more buffers, of a size that the caller chooses.
+async fn create_bufs(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    b: &mut [u8],
+    events: &Arc<IrqSafeSpinLock<FdEvents>>,
+) -> u64 {
+    let (count, memory) = (rd_u32(b, 4) as usize, rd_u32(b, 8));
+    let length = rd_u32(b, 44); // format.fmt.pix.sizeimage
+    if !is_memory(memory) {
+        return errno(EINVAL);
+    }
+    let first = dev.lock().buffers.len();
+    let mut created = 0;
+    if count != 0 {
+        {
+            let g = dev.lock();
+            if is_busy(&g, events) {
+                return errno(EBUSY);
+            }
+            if length == 0 {
+                return errno(EINVAL);
+            }
+            if first >= MAX_BUFFERS {
+                return errno(ENOBUFS);
+            }
+            match g.buffers.first() {
+                None if g.waiting_in_dqbuf => return errno(EBUSY),
+                Some(buf) if buf.memory != memory => return errno(EINVAL),
+                _ => {}
+            }
+            // `uvc_queue_setup`: a frame has to fit.
+            if length < g.control.max_video_frame_size {
+                return errno(EINVAL);
+            }
+        }
+        // No frame is longer, so there is no memory for a longer buffer.
+        if memory == V4L2_MEMORY_MMAP && length > crate::uvc::MAX_FRAME_BYTES {
+            return errno(ENOMEM);
+        }
+        let count = count.min(MAX_BUFFERS - first);
+        let mut buffers = alloc_buffers(first, count, memory, length).await;
+        if buffers.is_empty() {
+            return errno(ENOMEM);
+        }
+        created = buffers.len();
+        // The caller has the queue lock, see `reqbufs`.
+        let mut g = dev.lock();
+        g.owner = Some(Arc::downgrade(events));
+        g.buffers.append(&mut buffers);
+    }
+    wr_u32(b, 0, first as u32); // index
+    wr_u32(b, 4, created as u32); // count
+    wr_u32(b, 24 + 28, V4L2_PIX_FMT_PRIV_MAGIC); // format.fmt.pix.priv
+    b[224..].fill(0);
+    wr_u32(b, 224, BUF_CAPS | V4L2_BUF_CAP_SUPPORTS_MAX_NUM_BUFFERS); // capabilities
+    wr_u32(b, 232, MAX_BUFFERS as u32); // max_num_buffers
     0
 }
 
 /// `__fill_v4l2_buffer`: the `v4l2_buffer` that describes `buf` at `index`.
 fn write_buffer_desc(b: &mut [u8], index: u32, buf: &V4l2Buffer) {
-    for byte in b.iter_mut().take(SZ_BUFFER) {
-        *byte = 0;
-    }
-    wr_u32(b, 0, index); // index
-    wr_u32(b, 4, V4L2_BUF_TYPE_VIDEO_CAPTURE); // type
-    wr_u32(b, 8, buf.bytesused); // bytesused
-    let mut flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+    b.fill(0);
+    let mut flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
     if buf.mapped() {
         flags |= V4L2_BUF_FLAG_MAPPED;
     }
     match buf.state {
         QState::Queued => flags |= V4L2_BUF_FLAG_QUEUED,
+        QState::Done if buf.failed => flags |= V4L2_BUF_FLAG_DONE | V4L2_BUF_FLAG_ERROR,
         QState::Done => flags |= V4L2_BUF_FLAG_DONE,
+        QState::Dequeued if buf.prepared => flags |= V4L2_BUF_FLAG_PREPARED,
         QState::Dequeued => {}
     }
-    if buf.failed {
-        flags |= V4L2_BUF_FLAG_ERROR;
-    }
+    let us = buf.timestamp_ns / 1_000;
+    wr_u32(b, 0, index); // index
+    wr_u32(b, 4, V4L2_BUF_TYPE_VIDEO_CAPTURE); // type
+    wr_u32(b, 8, buf.bytesused); // bytesused
     wr_u32(b, 12, flags); // flags
     wr_u32(b, 16, V4L2_FIELD_NONE); // field
+    wr_u64(b, 24, us / 1_000_000); // timestamp.tv_sec
+    wr_u64(b, 32, us % 1_000_000); // timestamp.tv_usec
     wr_u32(b, 56, buf.sequence); // sequence
     wr_u32(b, 60, buf.memory); // memory
-    wr_u32(b, 64, buf.mmap_offset); // m.offset
+    wr_u64(b, 64, buf.m); // m
     wr_u32(b, 72, buf.length); // length
 }
 
@@ -1878,110 +2034,207 @@ fn querybuf(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     0
 }
 
+/// The memory that an application brings for a buffer.
+struct Memory {
+    m: u64,
+    offset: usize,
+    length: u32,
+    frames: Vec<PhysFrame>,
+    pins: Vec<UserPagePin>,
+    import: Option<Import>,
+}
+
+/// `__prepare_userptr` and `__prepare_dmabuf`: hold the memory that the
+/// `v4l2_buffer` `b` names for a buffer of at least `min_length` bytes. `None`
+/// if it is what the buffer has already, `current` being its address and length.
+async fn get_memory(
+    b: &[u8],
+    ctx: &dyn IoctlContext,
+    min_length: u32,
+    current: Option<(u64, u32)>,
+) -> Result<Option<Memory>, i64> {
+    let mut length = rd_u32(b, 72);
+    if rd_u32(b, 60) == V4L2_MEMORY_USERPTR {
+        let address = rd_u64(b, 64);
+        if current == Some((address, length)) {
+            return Ok(None);
+        }
+        if length < min_length {
+            return Err(EINVAL);
+        }
+        let offset = address as usize % PAGE;
+        let pages = (offset + length as usize).div_ceil(PAGE) as u64;
+        let pins = ctx.pin_user_pages(address - offset as u64, pages, true);
+        let pins = pins.map_err(|e| match e {
+            FsError::OutOfMemory => ENOMEM,
+            _ => EFAULT,
+        })?;
+        let frames = pins.iter().map(|pin| PhysFrame::containing(pin.phys()));
+        let frames = frame_list(frames).ok_or(ENOMEM)?;
+        return Ok(Some(Memory {
+            m: address,
+            offset,
+            length,
+            frames,
+            pins,
+            import: None,
+        }));
+    }
+    let fd = rd_i32(b, 64);
+    let file = ctx.file(fd).map_err(|_| EINVAL)?;
+    if !narf_filesystem::dma_buf::is_dma_buf_file(&*file) {
+        return Err(EINVAL);
+    }
+    if length == 0 {
+        length = file.stat().size.min(u64::from(u32::MAX)) as u32;
+    }
+    if length < min_length {
+        return Err(EINVAL);
+    }
+    let import = import_dmabuf(file, length as usize).await;
+    let (frames, import) = import.ok_or(EFAULT)?;
+    Ok(Some(Memory {
+        m: u64::from(fd as u32),
+        offset: 0,
+        length,
+        frames,
+        pins: Vec::new(),
+        import: Some(import),
+    }))
+}
+
+/// `vb2_queue_or_prepare_buf` and `__buf_prepare`: check the `v4l2_buffer` `b` of
+/// a QBUF, or of a PREPARE_BUF if not `queue`, and get the memory of its buffer
+/// ready. Answers the buffer's index. The caller has the queue lock.
+async fn prepare(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    b: &[u8],
+    ctx: &dyn IoctlContext,
+    queue: bool,
+) -> Result<usize, i64> {
+    let index = rd_u32(b, 0) as usize;
+    let (memory, min_length, current) = {
+        let mut g = dev.lock();
+        let failed = g.queue_error;
+        let buf = g.buffers.get_mut(index).ok_or(EINVAL)?;
+        if rd_u32(b, 60) != buf.memory {
+            return Err(EINVAL);
+        }
+        // uvcvideo takes no requests of a media device.
+        if rd_u32(b, 12) & V4L2_BUF_FLAG_REQUEST_FD != 0 {
+            return Err(if queue { EBADR } else { EINVAL });
+        }
+        // A failed queue takes no buffers until it is reset.
+        if queue && failed {
+            return Err(EIO);
+        }
+        if buf.state != QState::Dequeued || buf.prepared && !queue {
+            return Err(EINVAL);
+        }
+        if failed {
+            return Err(EIO);
+        }
+        if buf.prepared {
+            return Ok(index);
+        }
+        (buf.bytesused, buf.sequence, buf.timestamp_ns) = (0, 0, 0);
+        let current = (!buf.pins.is_empty()).then_some((buf.m, buf.length));
+        (buf.memory, buf.min_length, current)
+    };
+    let mut memory = match memory {
+        V4L2_MEMORY_MMAP => None,
+        _ => get_memory(b, ctx, min_length, current).await?,
+    };
+    {
+        let mut g = dev.lock();
+        let buf = g.buffers.get_mut(index).ok_or(EINVAL)?;
+        if let Some(new) = &mut memory {
+            buf.m = new.m;
+            buf.offset = new.offset;
+            buf.length = new.length;
+            core::mem::swap(&mut buf.frames, &mut new.frames);
+            core::mem::swap(&mut buf.pins, &mut new.pins);
+            core::mem::swap(&mut buf.import, &mut new.import);
+        }
+        buf.prepared = true;
+    }
+    // What the buffer had goes without the lock, see `Import`.
+    drop(memory);
+    Ok(index)
+}
+
+/// `vb2_ioctl_prepare_buf`: get a buffer's memory ready before it is queued.
+async fn prepare_buf(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    b: &mut [u8],
+    ctx: &dyn IoctlContext,
+) -> u64 {
+    match prepare(dev, b, ctx, false).await {
+        Ok(_) => querybuf(dev, b),
+        Err(e) => errno(e),
+    }
+}
+
+/// `vb2_ioctl_qbuf`: hand a buffer to the driver.
 async fn qbuf(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
     ctx: &dyn IoctlContext,
-) -> Result<u64, FsError> {
-    let index = rd_u32(b, 0) as usize;
-    let memory = rd_u32(b, 60);
-    // vb2_core_qbuf: a failed queue takes no buffers until it is reset.
-    if dev.lock().queue_error {
-        return Ok(errno(EIO));
-    }
-    // For DMABUF, resolve the imported file's frames before taking the lock.
-    let mut imported = None;
-    if memory == V4L2_MEMORY_DMABUF {
-        // `__prepare_dmabuf`: EINVAL for a descriptor that is not a dma-buf,
-        // and for a dma-buf shorter than the buffer.
-        let file = ctx.file(rd_i32(b, 64)).map_err(|_| FsError::InvalidData)?;
-        let length = dev.lock().buffers.get(index).map(|buf| buf.length as usize);
-        if let Some(len) = length {
-            imported = import_dmabuf(file, len).await;
-        }
-        if imported.is_none() {
-            return Ok(errno(EINVAL));
-        }
-    }
-    // The import that this one replaces, which goes after the lock.
-    let mut replaced = None;
-    let mut g = dev.lock();
-    let Some(buf) = g.buffers.get_mut(index) else {
-        return Ok(errno(EINVAL));
+) -> u64 {
+    let index = match prepare(dev, b, ctx, true).await {
+        Ok(index) => index,
+        Err(e) => return errno(e),
     };
-    // The memory model must match what REQBUFS set up.
-    if buf.memory != memory {
-        return Ok(errno(EINVAL));
-    }
-    // Re-queuing an already-queued buffer is EINVAL (vb2: __vb2_qbuf).
-    if buf.state == QState::Queued {
-        return Ok(errno(EINVAL));
-    }
-    match memory {
-        V4L2_MEMORY_USERPTR => buf.userptr = rd_u64(b, 64),
-        V4L2_MEMORY_DMABUF => {
-            if let Some((frames, import)) = imported.take() {
-                buf.frames = frames;
-                replaced = buf.import.replace(import);
-            }
+    {
+        let mut g = dev.lock();
+        g.waiting_for_buffers = false;
+        g.turns += 1;
+        let turn = g.turns;
+        if let Some(buf) = g.buffers.get_mut(index) {
+            buf.state = QState::Queued;
+            buf.turn = turn;
         }
-        _ => {}
     }
-    buf.state = QState::Queued;
-    buf.bytesused = 0;
-    buf.failed = false;
-    write_buffer_desc(b, index as u32, buf);
-    drop(g);
-    drop(replaced);
-    Ok(0)
+    querybuf(dev, b)
 }
 
-/// The buffer that was filled first.
-fn first_done(g: &VideoDevice) -> Option<usize> {
-    let done = g.buffers.iter().enumerate();
-    let done = done.filter(|(_, buf)| buf.state == QState::Done);
-    done.min_by_key(|(_, buf)| buf.sequence).map(|(i, _)| i)
+/// The buffer in `state` that was queued first.
+fn first_in(g: &VideoDevice, state: QState) -> Option<usize> {
+    let buffers = g.buffers.iter().enumerate();
+    let buffers = buffers.filter(|(_, buf)| buf.state == state);
+    buffers.min_by_key(|(_, buf)| buf.turn).map(|(i, _)| i)
 }
 
-/// Fill the first `Queued` buffer with `data`, stamping `ts_ns` and the next
-/// sequence number, and mark it `Done`. Returns `false` if no buffer is queued.
-/// This is the *live* capture path: the driver calls it the moment a frame
-/// completes, so the timestamp reflects capture time, not dequeue time.
-pub fn fill_queued_buffer(dev: &mut VideoDevice, data: &[u8], ts_ns: u64) -> bool {
-    let seq = dev.sequence;
-    let Some(idx) = dev.buffers.iter().position(|b| b.state == QState::Queued) else {
+/// Fill the first queued buffer with `data`, the frame with number `sequence`,
+/// which was captured at `ts_ns`, and mark it `Done`. Returns `false` if no
+/// buffer is queued. The driver calls this the moment a frame completes, so the
+/// timestamp reflects capture time, not dequeue time.
+pub(crate) fn fill_queued_buffer(
+    dev: &mut VideoDevice,
+    data: &[u8],
+    ts_ns: u64,
+    sequence: u32,
+) -> bool {
+    let Some(idx) = first_in(dev, QState::Queued) else {
         return false;
     };
     let buf = &mut dev.buffers[idx];
     let used = buf.fill(data);
-    buf.failed = used.is_none();
+    // As in Linux a frame that is too long for its buffer is damaged.
+    buf.failed = used.is_none_or(|used| (used as usize) < data.len());
     buf.bytesused = used.unwrap_or(0);
-    buf.sequence = seq;
+    buf.sequence = sequence;
     buf.timestamp_ns = ts_ns;
     buf.state = QState::Done;
-    dev.sequence = dev.sequence.wrapping_add(1);
     true
 }
 
 #[doc(hidden)]
 /// Test-only: have `dev` stream into one queued buffer of a page.
 pub fn __stream_for_test(dev: &mut VideoDevice) {
-    let own = PoolFrames::alloc(1);
-    dev.buffers = vec![V4l2Buffer {
-        frames: own.as_ref().map_or(Vec::new(), |own| own.0.clone()),
-        length: PAGE as u32,
-        mmap_offset: 0,
-        bytesused: 0,
-        sequence: 0,
-        timestamp_ns: 0,
-        state: QState::Queued,
-        memory: V4L2_MEMORY_MMAP,
-        own,
-        userptr: 0,
-        staged: Vec::new(),
-        import: None,
-        failed: false,
-    }];
+    let buffer = V4l2Buffer::new(0, V4L2_MEMORY_MMAP, PAGE as u32);
+    dev.buffers = buffer.into_iter().collect();
+    dev.buffers[0].state = QState::Queued;
     dev.streaming = true;
 }
 
@@ -1989,7 +2242,7 @@ pub fn __stream_for_test(dev: &mut VideoDevice) {
 /// Test-only: the frame in the buffer of [`__stream_for_test`], which is then
 /// queued again. `None` before there is one.
 pub fn __take_frame_for_test(dev: &mut VideoDevice) -> Option<Vec<u8>> {
-    let index = first_done(dev)?;
+    let index = first_in(dev, QState::Done)?;
     let buf = &mut dev.buffers[index];
     let mut data = vec![0u8; buf.bytesused as usize];
     let page = buf.frames.first()?.start_address().kernel_ptr::<u8>();
@@ -2000,83 +2253,92 @@ pub fn __take_frame_for_test(dev: &mut VideoDevice) -> Option<Vec<u8>> {
     Some(data)
 }
 
+/// The one request that waits for a frame, for as long as this lives
+/// (`vb2_queue::waiting_in_dqbuf`).
+struct FrameWait<'d> {
+    dev: &'d Arc<IrqSafeSpinLock<VideoDevice>>,
+    readiness: Arc<Readiness>,
+}
+
+impl FrameWait<'_> {
+    fn id(&self) -> u64 {
+        Arc::as_ptr(self.dev) as usize as u64
+    }
+
+    /// Wait until there is a frame, or none will come.
+    async fn over(&self) {
+        core::future::poll_fn(|cx| {
+            // The waker is there before the look, so no change gets past it.
+            let interest = POLL_IN | POLL_ERR;
+            let ready = self.readiness.arm(self.id(), interest, cx.waker());
+            {
+                let g = self.dev.lock();
+                if !g.streaming || g.queue_error || first_in(&g, QState::Done).is_some() {
+                    return Poll::Ready(());
+                }
+            }
+            if ready.is_ready() {
+                // It was not left there, for a frame that is gone by now.
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+impl Drop for FrameWait<'_> {
+    fn drop(&mut self) {
+        self.readiness.disarm(self.id());
+        self.dev.lock().waiting_in_dqbuf = false;
+    }
+}
+
+/// `vb2_core_dqbuf`: take the buffer that was filled first, and wait for one if
+/// the file is not `O_NONBLOCK`.
 async fn dqbuf(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
     ctx: &dyn IoctlContext,
 ) -> Result<u64, FsError> {
-    // Streaming must be active and buffers queued (vb2: EINVAL otherwise).
-    {
-        let g = dev.lock();
-        // A failed stream (`vb2_queue_error`) fails DQBUF (`-EIO`).
-        if g.queue_error {
-            return Ok(errno(EIO));
-        }
-        if !g.streaming || g.buffers.iter().all(|b| b.state == QState::Dequeued) {
-            return Ok(errno(EINVAL));
-        }
-    }
-
-    // Loop until a buffer completes. Non-blocking opens get EAGAIN immediately;
-    // blocking opens park on the wheel and retry (matches vb2_dqbuf).
+    let mut wait = None;
     loop {
-        {
+        let over = {
             let mut g = dev.lock();
-            if let Some(idx) = first_done(&g) {
-                // Dequeued state → write_buffer_desc emits flags without
-                // QUEUED/DONE (the buffer is now owned by userspace).
-                g.buffers[idx].state = QState::Dequeued;
-                let ns = g.buffers[idx].timestamp_ns;
-                // USERPTR: the capture pump staged the bytes in kernel memory;
-                // copy them into the caller's address space now (we are in the
-                // DQBUF syscall, so `ctx` targets the right process).
-                let userptr_copy = if g.buffers[idx].memory == V4L2_MEMORY_USERPTR {
-                    let used = g.buffers[idx].bytesused as usize;
-                    Some((
-                        g.buffers[idx].userptr,
-                        g.buffers[idx].staged[..used].to_vec(),
-                    ))
-                } else {
-                    None
-                };
-                write_buffer_desc(b, idx as u32, &g.buffers[idx]);
-                g.buffers[idx].failed = false;
-                if g.buffers[idx].memory == V4L2_MEMORY_USERPTR {
-                    wr_u64(b, 64, g.buffers[idx].userptr); // m.userptr echo
-                }
-                wr_u64(b, 24, ns / 1_000_000_000); // timestamp.tv_sec
-                wr_u64(b, 32, (ns % 1_000_000_000) / 1_000); // timestamp.tv_usec
+            if g.waiting_in_dqbuf && wait.is_none() {
+                return Ok(errno(EBUSY));
+            }
+            if !g.streaming && !g.disconnected {
+                return Ok(errno(EINVAL));
+            }
+            // The stream died or the camera was unplugged.
+            if g.queue_error {
+                return Ok(errno(EIO));
+            }
+            if let Some(index) = first_in(&g, QState::Done) {
+                let buf = &mut g.buffers[index];
+                write_buffer_desc(b, index as u32, buf);
+                wr_u32(b, 12, rd_u32(b, 12) & !V4L2_BUF_FLAG_DONE);
+                buf.state = QState::Dequeued;
+                buf.prepared = false;
                 g.refresh_readiness();
-                drop(g);
-                if let Some((addr, bytes)) = userptr_copy {
-                    ctx.write(addr, &bytes)?;
-                }
                 return Ok(0);
             }
-        }
-        if ctx.nonblocking() {
-            return Ok(errno(EAGAIN));
-        }
-        // Park ~2 ms then retry; a captured frame or STREAMOFF wakes progress.
-        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(2).as_instant()).await;
-        let g = dev.lock();
-        // The stream died or the camera was unplugged while we waited:
-        // `__vb2_wait_for_done_vb` returns -EIO on `q->error`.
-        if g.queue_error {
-            return Ok(errno(EIO));
-        }
-        if !g.streaming {
-            return Ok(errno(EINTR));
+            if ctx.nonblocking() {
+                return Ok(errno(EAGAIN));
+            }
+            g.waiting_in_dqbuf = true;
+            let readiness = g.readiness.clone();
+            wait.get_or_insert_with(|| FrameWait { dev, readiness })
+                .over()
+        };
+        if interruptible(over).await.is_none() {
+            return Err(FsError::Restart);
         }
     }
 }
 
-async fn streamon(
-    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
-    b: &mut [u8],
-    on: bool,
-    events: &IrqSafeSpinLock<FdEvents>,
-) -> u64 {
+async fn streamon(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], on: bool) -> u64 {
     // arg points to an `int` buf-type.
     if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
         return errno(EINVAL);
@@ -2086,15 +2348,16 @@ async fn streamon(
         // the lock; the device lock is never held across the hardware
         // call (the capture pump takes it to deliver frames).
         let (ops, node, mut control) = {
-            let g = dev.lock();
-            if g.buffers.is_empty() {
-                return errno(EINVAL);
-            }
+            let mut g = dev.lock();
             if g.streaming {
                 // Already streaming: STREAMON is a no-op success and
                 // must not re-run the hardware negotiation.
                 return 0;
             }
+            if g.buffers.is_empty() {
+                return errno(EINVAL);
+            }
+            g.sequence = 0;
             (g.stream_ops, g.index, g.control)
         };
         if let Some(ops) = ops {
@@ -2115,36 +2378,28 @@ async fn streamon(
                 return errno(if e > 0 { e } else { EIO });
             }
         }
-        dev.lock().streaming = true;
+        let mut g = dev.lock();
+        if g.disconnected {
+            // Unplugged meanwhile: nothing would end the stream any more.
+            return errno(ENODEV);
+        }
+        g.streaming = true;
         return 0;
     }
     // STREAMOFF: reverse the composition first (stop the capture pump,
     // release the streaming alternate setting), then reset local state.
-    // The hook's result is ignored — local teardown always completes.
-    let (ops, node, was_streaming) = {
+    // The hook's result is ignored — local teardown always completes, also
+    // where nothing streams.
+    let (ops, node) = {
         let mut g = dev.lock();
-        let was = g.streaming;
+        let ops = g.stream_ops.filter(|_| g.streaming);
         g.streaming = false;
-        (g.stream_ops, g.index, was)
+        (ops, g.index)
     };
-    if was_streaming {
-        if let Some(ops) = ops {
-            let _ = (ops.stop)(node).await;
-        }
+    if let Some(ops) = ops {
+        let _ = (ops.stop)(node).await;
     }
-    let mut g = dev.lock();
-    // STREAMOFF returns all buffers to the dequeued state and drops any
-    // pending captured frames (vb2_streamoff).
-    for buf in g.buffers.iter_mut() {
-        buf.state = QState::Dequeued;
-        buf.bytesused = 0;
-        buf.failed = false;
-    }
-    g.clear_queue_error();
-    g.refresh_readiness();
-    drop(g);
-    // Signal end-of-stream to subscribers (vb2 queues V4L2_EVENT_EOS).
-    events.lock().enqueue(V4L2_EVENT_EOS, 0, [0u8; 64]);
+    dev.lock().cancel_queue();
     0
 }
 

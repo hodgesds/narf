@@ -13814,8 +13814,8 @@ fn fixture_qbuf_all(
 /// QBUF one capture buffer by index: the standard capture-loop
 /// step of returning a dequeued buffer so the pump can fill it
 /// again. Without it a multi-frame dequeue loop strands every
-/// buffer in the dequeued state and DQBUF goes EINVAL once none
-/// is queued.
+/// buffer in the dequeued state, and the frames after that are
+/// lost.
 fn fixture_qbuf_index(
     dev: &FixtureDevice,
     events: &FixtureEvents,

@@ -1235,6 +1235,15 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   (`deactivate_video_stream`: capture-pump stop request, then
   `SET_INTERFACE` to alternate setting 0) before local buffer state is
   reset, and so does the last close of the open that has the buffer queue.
+- The buffer queue is videobuf2's: MMAP, USERPTR (pinned from `VIDIOC_QBUF`
+  or `VIDIOC_PREPARE_BUF` on) and DMABUF memory, up to 32 buffers from
+  `VIDIOC_REQBUFS` and `VIDIOC_CREATE_BUFS`, an MMAP buffer of at most
+  `MAX_FRAME_BYTES` (`ENOMEM`), filled and dequeued in the order they were
+  queued in. A frame that no buffer waits for is lost and only
+  counted in `sequence`; one longer than its buffer comes with
+  `V4L2_BUF_FLAG_ERROR`. One `VIDIOC_DQBUF` at a time waits, which a signal
+  or `VIDIOC_STREAMOFF` ends. `poll` reports `POLLERR` while nothing streams
+  or no buffer was queued yet.
   The composition (bind, negotiate, activate, deactivate, pump)
   is generic over the narrow `UvcTransport` seam (control in/out,
   endpoint configuration, isochronous receive, bulk receive); production implements

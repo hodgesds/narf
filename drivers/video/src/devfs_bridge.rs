@@ -125,8 +125,15 @@ pub struct VideoDevice {
     /// The last close of `owner` has happened, and a task is still stopping
     /// the stream or giving up the buffers.
     pub(crate) releasing: bool,
-    /// Running capture sequence counter, stamped into dequeued buffers.
+    /// Number of the next frame since `STREAMON`, whether a buffer waits for it
+    /// or not.
     pub sequence: u32,
+    /// How many buffers were queued so far, which gives each its place.
+    pub(crate) turns: u64,
+    /// A `DQBUF` waits for a frame.
+    pub(crate) waiting_in_dqbuf: bool,
+    /// No buffer was queued since the queue was set up or stopped.
+    pub(crate) waiting_for_buffers: bool,
     /// Poll/epoll readiness cell. `POLL_IN` is raised when a frame is ready
     /// (a `Done` buffer) and cleared when drained. Shared (`Arc`) with every
     /// [`VideoFile`] so `FileOps::with_readiness` can borrow it without taking
@@ -172,6 +179,9 @@ impl VideoDevice {
             queue_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             releasing: false,
             sequence: 0,
+            turns: 0,
+            waiting_in_dqbuf: false,
+            waiting_for_buffers: true,
             readiness: Arc::new(Readiness::new(0)),
             queue_error: false,
             disconnected: false,
@@ -194,10 +204,28 @@ impl VideoDevice {
     /// `poll`/`select`/`epoll`/`DQBUF` waiters wake. A frame that no buffer
     /// waits for is lost (`uvc_queue_get_current_buffer`).
     pub fn deliver_frame(&mut self, data: Vec<u8>) {
+        if !self.streaming {
+            return;
+        }
+        let sequence = self.sequence;
+        self.sequence = sequence.wrapping_add(1);
         let ts = narf_time::monotonic_ns();
-        if self.streaming && crate::v4l2_ioctl::fill_queued_buffer(self, &data, ts) {
+        if crate::v4l2_ioctl::fill_queued_buffer(self, &data, ts, sequence) {
             self.refresh_readiness();
         }
+    }
+
+    /// `__vb2_queue_cancel`: nothing streams, and every buffer is userspace's.
+    /// Whoever waits for a frame hears of it.
+    pub(crate) fn cancel_queue(&mut self) {
+        self.streaming = false;
+        self.waiting_for_buffers = true;
+        self.clear_queue_error();
+        for buf in &mut self.buffers {
+            buf.cancel();
+        }
+        self.refresh_readiness();
+        self.readiness.notify(POLL_IN | POLL_ERR);
     }
 
     /// Recompute the `POLL_IN` readiness level from the current buffer
@@ -569,13 +597,32 @@ impl FileOps for VideoFile {
         (81u64 << 8) | self.dev.lock().index as u64
     }
 
-    /// Current readiness level: `POLL_IN` when a captured frame is ready
-    /// (a `Done` buffer), plus `POLL_PRI` when a V4L2 event is pending for this fd (`DQEVENT`).
+    /// `vb2_poll`: `POLL_IN` when a captured frame is ready (a `Done` buffer),
+    /// or `POLL_ERR` where none will come: while nothing streams, no buffer was
+    /// queued yet, or the queue failed. `POLL_PRI` when a V4L2 event is pending
+    /// for this fd (`DQEVENT`).
+    ///
+    /// Linux leaves `POLLERR` out for a caller that asks for events alone, which
+    /// this does not know. It takes a file that subscribed to events for one.
     fn poll_readiness(&self) -> u32 {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let mut mask = self.readiness.mask();
-        if self.open.events.lock().has_events() {
+        let (pending, subscribed) = {
+            let events = self.open.events.lock();
+            (events.has_events(), events.has_subscriptions())
+        };
+        let idle = {
+            let dev = self.dev.lock();
+            !dev.streaming || dev.waiting_for_buffers
+        };
+        if idle && !subscribed {
+            mask |= POLL_ERR;
+        }
+        if mask & POLL_ERR != 0 {
+            mask &= !POLL_IN;
+        }
+        if pending || mask & POLL_HUP != 0 {
             mask |= POLL_PRI;
         }
         mask
@@ -588,6 +635,37 @@ impl FileOps for VideoFile {
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         f(&self.readiness);
         true
+    }
+
+    /// The cell knows only of frames and of a queue that failed. The rest of
+    /// [`Self::poll_readiness`] counts too for who starts to wait.
+    fn arm_readiness(
+        &self,
+        task_id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let armed = self.readiness.arm(task_id, interest, waker);
+        let ready = self.poll_readiness() & interest;
+        if ready == 0 {
+            return Some(armed);
+        }
+        self.readiness.disarm(task_id);
+        Some(core::task::Poll::Ready(ready))
+    }
+
+    fn arm_readiness_persistent(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let _ = self.readiness.arm_persistent(id, interest, waker);
+        Some(self.poll_readiness() & interest)
     }
 
     /// V4L2 `VIDIOC_*` ioctl surface (format/controls/streaming buffers).
@@ -614,6 +692,27 @@ impl FileOps for VideoFile {
         Ok(Some(
             Arc::new(VideoFile::new(self.dev.clone())) as Arc<dyn FileOps>
         ))
+    }
+
+    /// `vb2_mmap`: a buffer is mapped shared and readable.
+    fn validate_mmap(
+        &self,
+        _offset: u64,
+        _len: usize,
+        prot: u32,
+        flags: u32,
+    ) -> Result<u32, FsError> {
+        const PROT_READ: u32 = 1;
+        const MAP_SHARED: u32 = 1;
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        if self.dev.lock().disconnected {
+            return Err(FsError::NoDevice);
+        }
+        if flags & MAP_SHARED == 0 || prot & PROT_READ == 0 {
+            return Err(FsError::InvalidData);
+        }
+        Ok(prot)
     }
 
     /// `mmap(2)` a `V4L2_MEMORY_MMAP` capture buffer. `offset` is the cookie
@@ -799,6 +898,8 @@ pub mod v4l2_tests {
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     use narf_filesystem::IoctlContext;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_memory::address_space::UserPagePin;
+    use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
 
     /// Base user-address the mock copies to/from (nonzero, like a real arg).
     const ARG: u64 = 512;
@@ -823,6 +924,19 @@ pub mod v4l2_tests {
         nonblock: bool,
         /// Files "installed" via `install_file`, indexed by returned fd.
         installed: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
+        /// The pages that are mapped at [`PAGES`].
+        pages: Vec<PhysFrame>,
+    }
+
+    /// Where the pages of a [`Mock`] are.
+    const PAGES: u64 = 0x10_0000;
+
+    impl Drop for Mock {
+        fn drop(&mut self) {
+            for page in self.pages.drain(..) {
+                free_frame(page);
+            }
+        }
     }
     impl Mock {
         fn new(nonblock: bool) -> Self {
@@ -830,7 +944,27 @@ pub mod v4l2_tests {
                 mem: IrqSafeSpinLock::new(vec![0u8; 8192]),
                 nonblock,
                 installed: IrqSafeSpinLock::new(Vec::new()),
+                pages: Vec::new(),
             }
+        }
+        /// With `count` zeroed pages.
+        fn with_pages(count: usize) -> Option<Self> {
+            let mut mock = Self::new(true);
+            for _ in 0..count {
+                let page = alloc_frame().ok()?;
+                // SAFETY: the page is new and nobody else's.
+                unsafe {
+                    core::ptr::write_bytes(page.start_address().kernel_mut_ptr::<u8>(), 0, 4096);
+                }
+                mock.pages.push(page);
+            }
+            Some(mock)
+        }
+        /// The byte at `at` of the pages.
+        fn page_byte(&self, at: usize) -> u8 {
+            let page = self.pages[at / 4096].start_address();
+            // SAFETY: the page is this mock's, and `at % 4096` is within it.
+            unsafe { *page.kernel_ptr::<u8>().add(at % 4096) }
         }
         fn installed_file(&self, fd: i32) -> Arc<dyn FileOps> {
             self.installed.lock()[fd as usize].clone()
@@ -885,6 +1019,22 @@ pub mod v4l2_tests {
                 .cloned()
                 .ok_or(FsError::BadFd)
         }
+        fn pin_user_pages(
+            &self,
+            address: u64,
+            pages: u64,
+            _writable: bool,
+        ) -> Result<Vec<UserPagePin>, FsError> {
+            let first = address.checked_sub(PAGES).ok_or(FsError::BadAddress)? / 4096;
+            let range = first as usize..(first + pages) as usize;
+            let pages = self.pages.get(range).ok_or(FsError::BadAddress)?;
+            let pin = |page: &PhysFrame| {
+                // SAFETY: the mock has the page, which came from `alloc_frame`,
+                // and gives it back with `free_frame`.
+                unsafe { UserPagePin::retain_ram(page.start_address()) }
+            };
+            Ok(pages.iter().map(pin).collect())
+        }
     }
 
     /// Drive a bridge future to completion. The V4L2 handlers are immediately
@@ -938,6 +1088,66 @@ pub mod v4l2_tests {
         __reset_for_test();
         let idx = register_video(name);
         get_device(idx).unwrap()
+    }
+
+    /// Bytes of a frame of the camera that [`small`] makes.
+    const SMALL: u32 = 48 * 32 * 2;
+
+    /// A camera whose frames take less than a page.
+    fn small() -> Arc<IrqSafeSpinLock<VideoDevice>> {
+        use crate::uvc::{FrameMode, PixelFmt, StreamFormat};
+        __reset_for_test();
+        let format = StreamFormat {
+            format_index: 1,
+            pixel_fmt: PixelFmt::Yuyv,
+            guid_format: None,
+            default_frame_index: 1,
+            color: None,
+            frames: vec![FrameMode {
+                frame_index: 1,
+                width: 48,
+                height: 32,
+                max_frame_bytes: SMALL,
+                frame_intervals: vec![333_333],
+                continuous_min: None,
+                continuous_max: None,
+                continuous_step: None,
+                default_frame_interval: 333_333,
+            }],
+        };
+        let formats = crate::v4l2_ioctl::uvc_to_v4l2_formats(&[format]);
+        let idx = register_video_with_formats("SmallCam", formats, None);
+        get_device(idx).unwrap()
+    }
+
+    /// REQBUFS.
+    fn request(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, m: &Mock, count: u32, memory: u32) -> u64 {
+        m.put_u32(0, count);
+        m.put_u32(4, 1);
+        m.put_u32(8, memory);
+        ioctl(dev, m, ioc(DIR_WR, 8, 20))
+    }
+
+    const QUERYBUF: u32 = 9;
+    const QBUF: u32 = 15;
+    const DQBUF: u32 = 17;
+    const PREPARE_BUF: u32 = 93;
+
+    /// The request `nr` on MMAP buffer `index`.
+    fn on_buffer(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, m: &Mock, nr: u32, index: u32) -> u64 {
+        for off in 0..22 {
+            m.put_u32(off * 4, 0);
+        }
+        m.put_u32(0, index);
+        m.put_u32(4, 1);
+        m.put_u32(60, 1);
+        ioctl(dev, m, ioc(DIR_WR, nr, 88))
+    }
+
+    /// STREAMON or STREAMOFF.
+    fn stream(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, m: &Mock, on: bool) -> u64 {
+        m.put_u32(0, 1);
+        ioctl(dev, m, ioc(DIR_W, if on { 18 } else { 19 }, 4))
     }
 
     // v4l2 fourccs for assertions.
@@ -1054,10 +1264,10 @@ pub mod v4l2_tests {
         if m.get_u32(0) != 2 {
             return TestResult::Fail("REQBUFS should grant 2 buffers");
         }
-        if m.get_u32(12) & 0x1 == 0 {
-            return TestResult::Fail("REQBUFS caps should advertise SUPPORTS_MMAP");
+        if m.get_u32(12) != 0x17 {
+            return TestResult::Fail("REQBUFS caps should be those of a camera on Linux");
         }
-        // QUERYBUF index 1 → MMAP, offset == length of one buffer.
+        // QUERYBUF index 1 → MMAP, with a cookie of its own.
         m.put_u32(0, 1);
         m.put_u32(4, 1);
         if ioctl(&dev, &m, ioc(DIR_WR, 9, 88)) != 0 {
@@ -1068,12 +1278,11 @@ pub mod v4l2_tests {
         }
         let length = m.get_u32(72);
         let offset = m.get_u32(64);
-        let expect = (640u32 * 480 * 2).div_ceil(4096) * 4096;
-        if length != expect {
-            return TestResult::Fail("buffer length should be page-rounded sizeimage");
+        if length != 640 * 480 * 2 {
+            return TestResult::Fail("buffer length should be sizeimage");
         }
-        if offset != expect {
-            return TestResult::Fail("buffer 1 offset should equal one buffer length");
+        if offset != 1 << 15 {
+            return TestResult::Fail("the cookie should say which buffer it is");
         }
         // REQBUFS(0) frees the pool.
         m.put_u32(0, 0);
@@ -1976,7 +2185,7 @@ pub mod v4l2_tests {
                 return TestResult::Fail("REQBUFS should succeed");
             }
             let length = dev.lock().buffers.first().map(|b| b.length);
-            if length != Some(want.div_ceil(4096) * 4096) {
+            if length != Some(want) {
                 return TestResult::Fail("a buffer is not as long as sizeimage");
             }
             m.put_u32(0, 0);
@@ -2366,6 +2575,299 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", deliver_frame_readiness_and_timestamp);
 
+    /// CREATE_BUFS adds buffers of a size that the caller chooses to the queue,
+    /// if a frame fits in them and they are of the queue's kind.
+    fn create_bufs_adds_to_the_queue() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let create = |count: u32, memory: u32, size: u32| {
+            for off in 0..64 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(4, count);
+            m.put_u32(8, memory);
+            m.put_u32(16, 1); // format.type
+            m.put_u32(44, size); // format.fmt.pix.sizeimage
+            ioctl(&dev, &m, ioc(DIR_WR, 92, 256))
+        };
+        let made = || (m.get_u32(0), m.get_u32(4));
+        if create(0, 1, 0) != 0 || made() != (0, 0) {
+            return TestResult::Fail("CREATE_BUFS of no buffer is a question");
+        }
+        if m.get_u32(224) != 0x97 || m.get_u32(232) != 32 {
+            return TestResult::Fail("CREATE_BUFS should tell what the queue can do");
+        }
+        if create(2, 1, SMALL) != 0 || made() != (0, 2) {
+            return TestResult::Fail("CREATE_BUFS should make two buffers");
+        }
+        if create(1, 1, 8192) != 0 || made() != (2, 1) {
+            return TestResult::Fail("CREATE_BUFS should add a longer buffer");
+        }
+        for (memory, size) in [(1, 0), (1, SMALL - 1), (2, SMALL), (3, SMALL)] {
+            if create(1, memory, size) != eno(22) {
+                return TestResult::Fail("another kind of buffer or a short one is EINVAL");
+            }
+        }
+        if create(1, 1, crate::uvc::MAX_FRAME_BYTES + 1) != eno(12) {
+            return TestResult::Fail("a buffer is no longer than the longest frame");
+        }
+        if on_buffer(&dev, &m, QUERYBUF, 2) != 0
+            || m.get_u32(64) != 2 << 15
+            || m.get_u32(72) != 8192
+        {
+            return TestResult::Fail("QUERYBUF should tell the new buffer");
+        }
+        if create(100, 1, SMALL) != 0 || made() != (3, 29) {
+            return TestResult::Fail("a queue should have up to 32 buffers");
+        }
+        if create(1, 1, SMALL) != eno(105) {
+            return TestResult::Fail("CREATE_BUFS on a full queue should be ENOBUFS");
+        }
+        if request(&dev, &m, 0, 1) != 0 || !dev.lock().buffers.is_empty() {
+            return TestResult::Fail("REQBUFS 0 should free them all");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", create_bufs_adds_to_the_queue);
+
+    /// A buffer is prepared once and queued once, and STREAMOFF gives it back.
+    fn buffers_change_state_as_in_videobuf2() -> TestResult {
+        const STATE: u32 = 0x407; // MAPPED, QUEUED, DONE, PREPARED
+        let dev = small();
+        let m = Mock::new(true);
+        if request(&dev, &m, 2, 1) != 0 {
+            return TestResult::Fail("REQBUFS should succeed");
+        }
+        if on_buffer(&dev, &m, PREPARE_BUF, 0) != 0 || m.get_u32(12) & STATE != 0x400 {
+            return TestResult::Fail("PREPARE_BUF should prepare the buffer");
+        }
+        if on_buffer(&dev, &m, PREPARE_BUF, 0) != eno(22) {
+            return TestResult::Fail("PREPARE_BUF of a prepared buffer should be EINVAL");
+        }
+        if on_buffer(&dev, &m, QBUF, 0) != 0 || m.get_u32(12) & STATE != 2 {
+            return TestResult::Fail("QBUF should queue a prepared buffer");
+        }
+        for nr in [QBUF, PREPARE_BUF] {
+            if on_buffer(&dev, &m, nr, 0) != eno(22) || on_buffer(&dev, &m, nr, 2) != eno(22) {
+                return TestResult::Fail("a queued buffer and one that is not there are EINVAL");
+            }
+            // The other kinds of memory.
+            for memory in [0, 2, 4] {
+                m.put_u32(0, 1);
+                m.put_u32(60, memory);
+                if ioctl(&dev, &m, ioc(DIR_WR, nr, 88)) != eno(22) {
+                    return TestResult::Fail("a buffer of another kind should be EINVAL");
+                }
+            }
+        }
+        for (nr, want) in [(QBUF, 53), (PREPARE_BUF, 22)] {
+            m.put_u32(0, 1);
+            m.put_u32(12, 0x80_0000); // V4L2_BUF_FLAG_REQUEST_FD
+            m.put_u32(60, 1);
+            if ioctl(&dev, &m, ioc(DIR_WR, nr, 88)) != eno(want) {
+                return TestResult::Fail("a camera takes no media requests");
+            }
+        }
+        // Nothing streams yet, but the buffer comes back all the same.
+        if stream(&dev, &m, false) != 0
+            || on_buffer(&dev, &m, QUERYBUF, 0) != 0
+            || m.get_u32(12) & STATE != 0
+        {
+            return TestResult::Fail("STREAMOFF should give the buffer back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", buffers_change_state_as_in_videobuf2);
+
+    /// Buffers are filled and dequeued in the order in which they were queued.
+    /// A frame that no buffer waits for is counted, and one that does not fit
+    /// is marked.
+    fn frames_fill_buffers_in_turn() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        if request(&dev, &m, 3, 1) != 0 || stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("REQBUFS and STREAMON should succeed");
+        }
+        let deliver = |bytes: u32| dev.lock().deliver_frame(vec![0x11; bytes as usize]);
+        let queue = |index| on_buffer(&dev, &m, QBUF, index) == 0;
+        deliver(1); // 0, lost
+        if !queue(2) || !queue(0) {
+            return TestResult::Fail("QBUF should succeed");
+        }
+        deliver(10); // 1
+        deliver(SMALL + 1); // 2
+        deliver(20); // 3, lost
+        if !queue(1) {
+            return TestResult::Fail("QBUF should succeed");
+        }
+        deliver(30); // 4
+        for (index, bytes, sequence, error) in [(2, 10, 1, 0), (0, SMALL, 2, 0x40), (1, 30, 4, 0)] {
+            if on_buffer(&dev, &m, DQBUF, 0) != 0 {
+                return TestResult::Fail("DQBUF should succeed");
+            }
+            let got = (
+                m.get_u32(0),
+                m.get_u32(8),
+                m.get_u32(56),
+                m.get_u32(12) & 0x47,
+            );
+            if got != (index, bytes, sequence, error) {
+                return TestResult::Fail("DQBUF should give the frames in their order");
+            }
+        }
+        if on_buffer(&dev, &m, DQBUF, 0) != eno(11) {
+            return TestResult::Fail("DQBUF of a stream with no buffer queued should be EAGAIN");
+        }
+        // The next stream counts from 0.
+        if stream(&dev, &m, false) != 0 || stream(&dev, &m, true) != 0 || !queue(1) {
+            return TestResult::Fail("the stream should start again");
+        }
+        deliver(5);
+        if on_buffer(&dev, &m, DQBUF, 0) != 0 || m.get_u32(56) != 0 {
+            return TestResult::Fail("STREAMON should start the count again");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", frames_fill_buffers_in_turn);
+
+    /// Counts how often it is woken.
+    struct Wakes(AtomicUsize);
+
+    impl alloc::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// One DQBUF at a time waits, until there is a frame or none will come.
+    fn dqbuf_waits_for_a_frame() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let blocking = Mock::new(false);
+        blocking.put_u32(4, 1);
+        blocking.put_u32(60, 1);
+        let dqbuf = || {
+            let events = Arc::new(IrqSafeSpinLock::new(crate::v4l2_ioctl::FdEvents::new()));
+            let cmd = ioc(DIR_WR, DQBUF, 88);
+            crate::v4l2_ioctl::dispatch(dev.clone(), cmd, ARG, &blocking, events)
+        };
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        if request(&dev, &m, 1, 1) != 0 || stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("REQBUFS and STREAMON should succeed");
+        }
+
+        let mut call = dqbuf();
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQBUF should wait for a frame");
+        }
+        if !matches!(dqbuf().as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(16)) {
+            return TestResult::Fail("a second DQBUF should be EBUSY");
+        }
+        if on_buffer(&dev, &m, QBUF, 0) != 0 {
+            return TestResult::Fail("QBUF while a DQBUF waits should succeed");
+        }
+        dev.lock().deliver_frame(vec![0x22; 7]);
+        if wakes.0.load(Ordering::Relaxed) == 0 {
+            return TestResult::Fail("a frame should wake DQBUF");
+        }
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(0))) || blocking.get_u32(8) != 7 {
+            return TestResult::Fail("DQBUF should give the frame");
+        }
+        drop(call);
+
+        let mut call = dqbuf();
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQBUF should wait for the next frame");
+        }
+        wakes.0.store(0, Ordering::Relaxed);
+        if stream(&dev, &m, false) != 0 || wakes.0.load(Ordering::Relaxed) == 0 {
+            return TestResult::Fail("STREAMOFF should wake DQBUF");
+        }
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(22)) {
+            return TestResult::Fail("DQBUF should be EINVAL once the stream is off");
+        }
+        drop(call);
+
+        // One that is given up leaves nothing.
+        if stream(&dev, &m, true) != 0 || dqbuf().as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQBUF should wait in the next stream");
+        }
+        if dev.lock().waiting_in_dqbuf {
+            return TestResult::Fail("nobody waits any more");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", dqbuf_waits_for_a_frame);
+
+    /// `poll` reports an error where no frame will come, except to a file that
+    /// waits for events.
+    fn poll_tells_whether_a_frame_will_come() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let file = VideoFile::new(dev.clone());
+        let arm = || file.arm_readiness(1, POLL_IN | POLL_ERR, Waker::noop());
+        if file.poll_readiness() != POLL_ERR || arm() != Some(Poll::Ready(POLL_ERR)) {
+            return TestResult::Fail("a camera that does not stream should be POLLERR");
+        }
+        if request(&dev, &m, 1, 1) != 0 || stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("REQBUFS and STREAMON should succeed");
+        }
+        if file.poll_readiness() != POLL_ERR {
+            return TestResult::Fail("a stream that never had a buffer should be POLLERR");
+        }
+        if on_buffer(&dev, &m, QBUF, 0) != 0 {
+            return TestResult::Fail("QBUF should succeed");
+        }
+        if file.poll_readiness() != 0 || arm() != Some(Poll::Pending) {
+            return TestResult::Fail("poll should wait for a frame");
+        }
+        dev.lock().deliver_frame(vec![0; 8]);
+        if file.poll_readiness() != POLL_IN || arm() != Some(Poll::Ready(POLL_IN)) {
+            return TestResult::Fail("poll should tell of the frame");
+        }
+        if stream(&dev, &m, false) != 0 || file.poll_readiness() != POLL_ERR {
+            return TestResult::Fail("STREAMOFF should take the frame back");
+        }
+        // SUBSCRIBE_EVENT(V4L2_EVENT_CTRL, V4L2_CID_BRIGHTNESS)
+        m.put_u32(0, 3);
+        m.put_u32(4, 0x0098_0900);
+        m.put_u32(8, 0);
+        if file_ioctl(&file, &m, ioc(DIR_W, 90, 32)) != 0 || file.poll_readiness() != 0 {
+            return TestResult::Fail("a file that waits for events should wait");
+        }
+        file.disarm_readiness(1);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", poll_tells_whether_a_frame_will_come);
+
+    /// A buffer is mapped by its cookie, shared and readable, and no further
+    /// than it goes.
+    fn mmap_takes_a_whole_buffer() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let file = VideoFile::new(dev.clone());
+        if request(&dev, &m, 2, 1) != 0 {
+            return TestResult::Fail("REQBUFS should succeed");
+        }
+        // PROT_READ 1, PROT_WRITE 2; MAP_SHARED 1, MAP_PRIVATE 2
+        for (prot, flags, allowed) in [(3, 1, true), (1, 1, true), (3, 2, false), (2, 1, false)] {
+            if file.validate_mmap(0, 4096, prot, flags).is_ok() != allowed {
+                return TestResult::Fail("a mapping should be shared and readable");
+            }
+        }
+        let want = dev.lock().buffers[1].frames[0].start_address().raw();
+        if file.mmap_frames(1 << 15, 4096).ok() != Some(vec![want]) {
+            return TestResult::Fail("the cookie should map its buffer");
+        }
+        if file.mmap_frames(4096, 4096).is_ok() || file.mmap_frames(0, 8192).is_ok() {
+            return TestResult::Fail("no buffer is there");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", mmap_takes_a_whole_buffer);
+
     /// EXT_CTRLS: set/get via the pointed-to control array, with clamping and
     /// an error_idx on an unknown id.
     fn ext_ctrls_get_set_clamp() -> TestResult {
@@ -2540,6 +3042,23 @@ pub mod v4l2_tests {
             Ok(frames) if frames.first() == Some(&want) => {}
             _ => return TestResult::Fail("dma-buf should alias the buffer's frame"),
         }
+        // Exported for reading only, and for both.
+        let export = |plane: u32, flags: u32| {
+            m.put_u32(0, 1);
+            m.put_u32(4, 0);
+            m.put_u32(8, plane);
+            m.put_u32(12, flags);
+            ioctl(&dev, &m, ioc(DIR_WR, 16, 64))
+        };
+        for (flags, prot) in [(0, 5), (2, 7)] {
+            let exported = export(0, flags) == 0;
+            if !exported || m.installed_file(m.get_i32(16)).mmap_max_prot(0) != prot {
+                return TestResult::Fail("a dma-buf is writable only if it is exported so");
+            }
+        }
+        if export(1, 0) != eno(22) || export(0, 0o4000) != eno(22) {
+            return TestResult::Fail("EXPBUF of another plane or with other flags is EINVAL");
+        }
         let memory = Arc::downgrade(dev.lock().buffers[0].own.as_ref().unwrap());
         m.put_u32(0, 0);
         m.put_u32(4, 1);
@@ -2559,51 +3078,67 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", expbuf_exports_dmabuf);
 
-    /// USERPTR: QBUF a user address, deliver a frame, and DQBUF copies the
-    /// captured bytes into that address.
+    /// A frame goes straight to the application's memory, which may start
+    /// anywhere in a page and is held from QBUF on.
     fn userptr_qbuf_dqbuf_roundtrip() -> TestResult {
-        let dev = fresh("c");
-        let m = Mock::new(true);
-        // REQBUFS 1 USERPTR.
-        m.put_u32(0, 1);
-        m.put_u32(4, 1);
-        m.put_u32(8, 2); // V4L2_MEMORY_USERPTR
-        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 || m.get_u32(0) != 1 {
+        const AT: usize = 3000;
+        let dev = small();
+        let Some(m) = Mock::with_pages(2) else {
+            return TestResult::Skip("no pages");
+        };
+        if request(&dev, &m, 1, 2) != 0 || m.get_u32(0) != 1 {
             return TestResult::Fail("REQBUFS USERPTR should grant 1");
         }
-        if m.get_u32(12) & (1 << 1) == 0 {
-            return TestResult::Fail("caps should advertise SUPPORTS_USERPTR");
+        let queue = |address: u64, length: u32| {
+            for off in 0..22 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(4, 1); // type
+            m.put_u32(60, 2); // memory USERPTR
+            m.put_u32(64, address as u32);
+            m.put_u32(68, (address >> 32) as u32);
+            m.put_u32(72, length);
+            ioctl(&dev, &m, ioc(DIR_WR, QBUF, 88))
+        };
+        let address = PAGES + AT as u64;
+        if queue(address, SMALL - 1) != eno(22) {
+            return TestResult::Fail("memory that a frame does not fit in should be EINVAL");
         }
-        // QBUF 0 with a user pointer at ARG + 1024, length 64.
-        let uptr = ARG + 1024;
-        for off in 0..22 {
-            m.put_u32(off * 4, 0);
+        if queue(address + 4096, SMALL) != eno(14) || queue(1000, SMALL) != eno(14) {
+            return TestResult::Fail("memory that is not there should be EFAULT");
         }
-        m.put_u32(4, 1); // type
-        m.put_u32(60, 2); // memory USERPTR
-        m.put_u32(64, uptr as u32);
-        m.put_u32(68, (uptr >> 32) as u32);
-        m.put_u32(72, 64); // length
-        if ioctl(&dev, &m, ioc(DIR_WR, 15, 88)) != 0 {
-            return TestResult::Fail("QBUF USERPTR should succeed");
+        if stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("STREAMON should succeed");
         }
-        // STREAMON, deliver a frame, DQBUF.
-        m.put_u32(0, 1);
-        ioctl(&dev, &m, ioc(DIR_W, 18, 4));
-        dev.lock().deliver_frame(alloc::vec![0x5Au8; 64]);
-        for off in 0..22 {
-            m.put_u32(off * 4, 0);
+        // The second time the memory is held already.
+        for byte in [0x5A, 0xA5] {
+            if queue(address, SMALL) != 0 {
+                return TestResult::Fail("QBUF USERPTR should succeed");
+            }
+            dev.lock().deliver_frame(vec![byte; SMALL as usize]);
+            for off in 0..22 {
+                m.put_u32(off * 4, 0);
+            }
+            m.put_u32(4, 1);
+            m.put_u32(60, 2);
+            if ioctl(&dev, &m, ioc(DIR_WR, DQBUF, 88)) != 0 {
+                return TestResult::Fail("DQBUF USERPTR should succeed");
+            }
+            if m.get_u32(8) != SMALL
+                || m.get_u32(64) != address as u32
+                || m.get_u32(68) != 0
+                || m.get_u32(72) != SMALL
+            {
+                return TestResult::Fail("DQBUF should tell the frame and where it is");
+            }
+            let end = AT + SMALL as usize;
+            let bytes = [AT - 1, AT, 4095, 4096, end - 1, end].map(|at| m.page_byte(at));
+            if bytes != [0, byte, byte, byte, byte, 0] {
+                return TestResult::Fail("the frame should fill the memory and no more");
+            }
         }
-        m.put_u32(4, 1);
-        m.put_u32(60, 2);
-        if ioctl(&dev, &m, ioc(DIR_WR, 17, 88)) != 0 {
-            return TestResult::Fail("DQBUF USERPTR should succeed");
-        }
-        if m.get_u32(8) != 64 {
-            return TestResult::Fail("bytesused should be 64");
-        }
-        if m.get_u32(1024) != 0x5A5A_5A5A {
-            return TestResult::Fail("captured bytes should land in the user pointer");
+        if stream(&dev, &m, false) != 0 || request(&dev, &m, 0, 2) != 0 {
+            return TestResult::Fail("the queue should be given up");
         }
         TestResult::Pass
     }
@@ -2749,6 +3284,10 @@ pub mod v4l2_tests {
         m.installed.lock().push(Arc::new(file(needed)));
         if queue_dmabuf(&dev, &m, 0) != eno(22) {
             return TestResult::Fail("QBUF of a dma-buf that is too short should be EINVAL");
+        }
+        m.put_u32(72, needed as u32); // length
+        if ioctl(&dev, &m, ioc(DIR_WR, QBUF, 88)) != eno(14) {
+            return TestResult::Fail("a dma-buf shorter than is said should be EFAULT");
         }
         if queue_dmabuf(&dev, &m, 1) != 0 {
             return TestResult::Fail("QBUF of a dma-buf in device memory should succeed");
