@@ -358,7 +358,7 @@ pub(super) struct FairLock {
 struct FairState {
     held: bool,
     /// Waiters in arrival order: ticket and the waker to call.
-    queue: alloc::collections::VecDeque<(u64, Option<Waker>)>,
+    queue: narf_lib::tcb_map::TcbQueue<(u64, Option<Waker>)>,
     /// Ticket the lock was handed to and not yet claimed, if any.
     granted: Option<u64>,
     next_ticket: u64,
@@ -369,7 +369,7 @@ impl FairLock {
         Self {
             state: IrqSafeSpinLock::new(FairState {
                 held: false,
-                queue: alloc::collections::VecDeque::new(),
+                queue: narf_lib::tcb_map::TcbQueue::new(),
                 granted: None,
                 next_ticket: 0,
             }),

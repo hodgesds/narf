@@ -10091,7 +10091,7 @@ struct QueueEntry {
     lost: bool,
 }
 
-type SigqueueMap = BTreeMap<(u64, u32), alloc::collections::VecDeque<QueueEntry>>;
+type SigqueueMap = BTreeMap<(u64, u32), narf_lib::tcb_map::TcbQueue<QueueEntry>>;
 
 /// What became of a signal that was sent (`__send_signal_locked`).
 enum Sent {
@@ -10329,7 +10329,7 @@ impl PendingQueue {
         }
     }
 
-    fn queue_of(&mut self, signum: u32) -> &mut alloc::collections::VecDeque<QueueEntry> {
+    fn queue_of(&mut self, signum: u32) -> &mut narf_lib::tcb_map::TcbQueue<QueueEntry> {
         let map = self.infos.get_or_insert_with(BTreeMap::new);
         map.entry((self.key, signum)).or_default()
     }
@@ -19289,7 +19289,8 @@ pub(crate) fn ptrace_signal_siginfo(signum: u32, queued: Option<QueuedSiginfo>) 
 /// is, is not there.
 pub(crate) fn peek_queued_siginfo(key: u64, index: u64) -> Option<[u8; 128]> {
     let queue = PendingQueue::lock(key);
-    let mut queued: alloc::vec::Vec<(u64, u32, QueuedSiginfo)> = queue
+    // By place, whoever queued them.
+    let mut queued: narf_lib::tcb_map::TcbMap<u64, (u32, QueuedSiginfo)> = queue
         .infos
         .as_ref()?
         .range((key, 1)..=(key, 64))
@@ -19297,13 +19298,12 @@ pub(crate) fn peek_queued_siginfo(key: u64, index: u64) -> Option<[u8; 128]> {
             entries
                 .iter()
                 .filter(|entry| !entry.lost)
-                .map(move |entry| (entry.place, signum, entry.info))
+                .map(move |entry| (entry.place, (signum, entry.info)))
         })
         .collect();
-    queued.extend(crate::posix_timer::queued_siginfos(&queue));
+    crate::posix_timer::queued_siginfos(&queue, &mut queued);
     drop(queue);
-    queued.sort_unstable_by_key(|&(place, ..)| place);
-    let (_, signum, info) = *queued.get(usize::try_from(index).ok()?)?;
+    let &(signum, info) = queued.values().nth(usize::try_from(index).ok()?)?;
     Some(ptrace_signal_siginfo(signum, Some(info)))
 }
 

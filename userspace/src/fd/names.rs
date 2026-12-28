@@ -45,6 +45,7 @@ use narf_filesystem::{
     DirOps, FileOps, FileType, FsInstance, HeldInode, InodeHold, InodeKey, MountView, SuperActive,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use super::OpenFileDescription;
 use crate::fsnotify::mark;
@@ -276,7 +277,7 @@ fn deleted_key(path: &str) -> Arc<str> {
     Arc::from(alloc::format!("\0{path}"))
 }
 
-type Files = Vec<Weak<OpenFileDescription>>;
+type Files = TcbChunks<Weak<OpenFileDescription>>;
 type Names = BTreeMap<Arc<str>, Files>;
 
 const SHARDS: usize = 64;

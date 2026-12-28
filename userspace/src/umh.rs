@@ -33,6 +33,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_filesystem::write_count::WriteCount;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::process::{load_user_process_from_path, resolve_exec_file};
 
@@ -61,7 +62,7 @@ fn rooted_path(root: Option<&str>, path: &str) -> String {
 }
 
 /// The tasks that are loading a helper, by task id.
-static LOADING: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
+static LOADING: IrqSafeSpinLock<TcbChunks<u64>> = IrqSafeSpinLock::new(TcbChunks::new());
 /// Entries in [`LOADING`], written under its lock.
 static LOADING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
