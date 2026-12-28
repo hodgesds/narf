@@ -1172,9 +1172,7 @@ fn activate_inactive(wg: &mut WqInner) -> Option<Waker> {
     if wg.nr_active >= wg.limit {
         return None;
     }
-    let Some(w) = wg.inactive.pop_front() else {
-        return None;
-    };
+    let w = wg.inactive.pop_front()?;
     w.flags.fetch_and(!INACTIVE, Ordering::AcqRel);
     let pool = w.pool.load(Ordering::Acquire);
     if pool.is_null() {
