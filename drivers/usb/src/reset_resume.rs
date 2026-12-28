@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux sources for this file:
+// - drivers/usb/core/hub.c (GPL-2.0): check_port_resume_type,
+//   wait_for_connected, finish_port_resume, usb_reset_and_verify_device.
+// - drivers/usb/core/driver.c (GPL-2.0): usb_resume_device,
+//   usb_resume_interface, unbind_marked_interfaces, rebind_marked_interfaces.
+// Linux kernel credits: see LICENSES.md.
+
+//! USB persist: devices that go on after a sleep in which their port lost its
+//! state, or their controller was reset.
+//!
+//! Such a device has forgotten its address and its configuration. If its
+//! `power/persist` allows it, it is reset, addressed and configured again, and
+//! it stays the device it was, provided that all of its descriptors and its
+//! serial number are the same as before. Otherwise another device may have
+//! come to the port, so the old one is disconnected.
+//!
+//! The drivers that can go on with a device after a reset (Linux: those with
+//! `reset_resume`) are those of hubs and disks. A device with another driver is
+//! disconnected and found again by the supervisor, which binds the driver anew.
+//!
+//! All of this runs in the resume of the bus, before the class drivers resume
+//! and while the supervisor is still held. So it must not wait for either.
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use narf_time::Deadline;
+
+use crate::attach::{self, HUBS};
+use crate::hub::{self, UsbHub};
+use crate::usb_quirks::flags;
+use crate::usbdev::{self, Owner, UsbDev};
+use crate::xhci::{PortSpeed, Route, Topology, Xhci, MAX_CONTROLLERS};
+use crate::{class_registry, control, hid, msc, usb_authorization, usb_port, usb_power, usbfs};
+
+/// `wait_for_connected`: how long a device may take to show up on its port.
+const CONNECT_MS: u64 = 2_000;
+const CONNECT_POLL_MS: u64 = 20;
+/// `PORT_INIT_TRIES`.
+const PORT_INIT_TRIES: usize = 4;
+/// `USB_CLASS_HID`.
+const CLASS_HID: u8 = 3;
+
+/// The controllers on which [`run`] works now.
+static RUNNING: [AtomicBool; MAX_CONTROLLERS] = [const { AtomicBool::new(false) }; MAX_CONTROLLERS];
+
+/// The recovery epoch of each controller for which [`run`] has already dropped
+/// the bindings of the devices that are gone.
+static SETTLED: [AtomicU64; MAX_CONTROLLERS] =
+    [const { AtomicU64::new(u64::MAX) }; MAX_CONTROLLERS];
+
+/// Whether [`run`] sets the devices of `controller` up again. Its disks take
+/// no request then.
+pub(crate) fn is_running(controller: u8) -> bool {
+    RUNNING
+        .get(usize::from(controller))
+        .is_some_and(|running| running.load(Ordering::SeqCst))
+}
+
+struct Running(u8);
+
+impl Running {
+    fn start(controller: u8) -> Self {
+        Self::set(controller, true);
+        Self(controller)
+    }
+
+    fn set(controller: u8, on: bool) {
+        if let Some(running) = RUNNING.get(usize::from(controller)) {
+            running.store(on, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        Self::set(self.0, false);
+    }
+}
+
+/// The root ports whose device went on after the reset that began `epoch`, as
+/// a bit mask. `None` if [`run`] did not follow that reset, so that every
+/// binding still has to go.
+pub(crate) fn claimed_after_reset(xhci: &Xhci, epoch: u64) -> Option<u128> {
+    let settled = SETTLED.get(usize::from(xhci.id()))?;
+    if settled.load(Ordering::SeqCst) != epoch {
+        return None;
+    }
+    let ports = (1..=xhci.max_ports()).filter(|&port| xhci.slot_for_route(port, 0).is_some());
+    Some(ports.fold(0u128, |mask, port| mask | (1u128 << (port & 127))))
+}
+
+/// What a port says about its device after the sleep.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Port {
+    /// It is on, and the device kept its state.
+    On,
+    /// It lost its power, or the device is not there or does not answer.
+    Lost,
+    /// The hub gives no answer. The supervisor looks into it.
+    Unknown,
+}
+
+/// What happens to a device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Step {
+    /// It kept its state and goes on.
+    Stay,
+    /// It is reset and goes on (`udev->reset_resume`).
+    Reset,
+    /// It is disconnected. The supervisor finds what is on the port.
+    Detach,
+}
+
+/// What decides about a device, apart from its port.
+#[derive(Copy, Clone, Debug)]
+struct Policy {
+    /// Its drivers can go on after a reset.
+    in_place: bool,
+    /// `udev->persist_enabled`.
+    persist: bool,
+    /// Its `USB_QUIRK_*` flags.
+    quirks: u32,
+}
+
+/// `check_port_resume_type` and the start of `finish_port_resume`. `above` is
+/// the step of the hub that the device is on.
+fn decide(port: Port, above: Step, policy: Policy) -> Step {
+    if above == Step::Detach {
+        return Step::Detach;
+    }
+    // A hub that is reset switches its ports off.
+    let lost = above == Step::Reset || port == Port::Lost;
+    let wanted = port != Port::Unknown && policy.quirks & flags::RESET_RESUME != 0;
+    if !lost && !wanted {
+        return Step::Stay;
+    }
+    let allowed = policy.quirks & flags::RESET == 0 && (policy.persist || !lost);
+    if allowed && policy.in_place {
+        Step::Reset
+    } else {
+        Step::Detach
+    }
+}
+
+/// Whether the drivers of `dev` can go on after a reset. A device without a
+/// driver can as well: it keeps its `authorized`. usbfs is no driver here, its
+/// claims end with the reset, as in Linux.
+fn goes_on(dev: &UsbDev) -> bool {
+    if is_hub(dev) || msc::is_bound(dev.controller, dev.slot) {
+        return true;
+    }
+    // Some HID drivers of narf bind without a claim.
+    let driven = |(_, owner): &(u8, Owner)| matches!(owner, Owner::Driver(_));
+    !dev.claims().iter().any(driven) && !dev.interfaces().iter().any(|i| i.class == CLASS_HID)
+}
+
+fn is_hub(dev: &UsbDev) -> bool {
+    HUBS.of(dev.controller)
+        .lock()
+        .iter()
+        .any(|h| h.hub.slot_id == dev.slot)
+}
+
+/// The port that a device is on.
+enum Place {
+    Root(u8),
+    Hub {
+        hub: UsbHub,
+        route: Route,
+        tier: u32,
+        port: u8,
+    },
+}
+
+impl Place {
+    fn of(dev: &UsbDev) -> Option<Self> {
+        if dev.parent_slot.is_none() {
+            return Some(Self::Root(dev.root_port));
+        }
+        let (slot, port) = dev.hub_port()?;
+        let hubs = HUBS.of(dev.controller).lock();
+        let parent = hubs.iter().find(|h| h.hub.slot_id == slot)?;
+        Some(Self::Hub {
+            hub: parent.hub,
+            route: parent.route_string,
+            tier: parent.tier,
+            port,
+        })
+    }
+
+    async fn state(&self, xhci: &Xhci) -> Port {
+        let on = match self {
+            Self::Root(port) => xhci.root_port_enabled(*port),
+            Self::Hub { hub, port, .. } => match hub.port_status(xhci, *port).await {
+                Ok(status) => status & u32::from(hub::PSTAT_ENABLE) != 0,
+                Err(_) => return Port::Unknown,
+            },
+        };
+        if on {
+            Port::On
+        } else {
+            Port::Lost
+        }
+    }
+
+    async fn connected(&self, xhci: &Xhci) -> bool {
+        match self {
+            Self::Root(port) => xhci.port_connected(*port),
+            Self::Hub { hub, port, .. } => hub
+                .port_status(xhci, *port)
+                .await
+                .is_ok_and(|status| status & u32::from(hub::PSTAT_CONNECTION) != 0),
+        }
+    }
+
+    /// `wait_for_connected`.
+    async fn wait_connected(&self, xhci: &Xhci, by: Deadline) -> bool {
+        loop {
+            if self.connected(xhci).await {
+                return true;
+            }
+            if by.expired() {
+                return false;
+            }
+            narf_time::sleep_ms(CONNECT_POLL_MS).await;
+        }
+    }
+
+    /// `hub_port_reset`. Gives the speed that the device has now.
+    async fn reset(&self, xhci: &Xhci) -> Option<PortSpeed> {
+        match self {
+            Self::Root(port) => {
+                xhci.port_reset(*port).await.ok()?;
+                xhci.port_speed(*port)
+            }
+            Self::Hub { hub, port, .. } => {
+                // The supervisor need not compare the device once more, unless
+                // the connection changes again.
+                let _ = xhci
+                    .control_out(
+                        hub.slot_id,
+                        hub::RT_HOST_TO_DEV_CLASS_OTHER,
+                        hub::REQ_CLEAR_FEATURE,
+                        hub::C_PORT_CONNECTION,
+                        u16::from(*port),
+                        &[],
+                    )
+                    .await;
+                hub.port_reset(xhci, *port).await.ok()?;
+                hub.port_speed(xhci, *port).await.ok()
+            }
+        }
+    }
+
+    fn topology(&self, speed: PortSpeed) -> Topology {
+        match self {
+            Self::Root(_) => Topology::ROOT,
+            Self::Hub {
+                hub,
+                route,
+                tier,
+                port,
+            } => hub.child_topology(*route, *tier, *port, speed),
+        }
+    }
+}
+
+/// The port of `dev`. A device whose port is on but that does not answer counts
+/// as lost if it `goes_on` after a reset (`retry_reset_resume`).
+async fn port_state(xhci: &Xhci, dev: &UsbDev, goes_on: bool) -> Port {
+    let Some(place) = Place::of(dev) else {
+        return Port::Unknown;
+    };
+    let port = place.state(xhci).await;
+    if port == Port::On && goes_on && !usbdev::still_there(xhci, dev.slot, false).await {
+        return Port::Lost;
+    }
+    port
+}
+
+/// The step for each of `devs`, which come parents first. After a reset of the
+/// controller (`kept` is false) every device has lost its state.
+async fn plan(xhci: &Xhci, devs: Vec<Arc<UsbDev>>, kept: bool) -> Vec<(Arc<UsbDev>, Step)> {
+    let mut steps: Vec<(Arc<UsbDev>, Step)> = Vec::new();
+    for dev in devs {
+        let above = steps
+            .iter()
+            .find(|(hub, _)| dev.parent_slot == Some(hub.slot))
+            .map_or(if kept { Step::Stay } else { Step::Reset }, |&(_, s)| s);
+        let policy = Policy {
+            in_place: goes_on(&dev),
+            persist: usb_power::persist_enabled(&dev),
+            quirks: crate::usb_quirks::of_dev(&dev),
+        };
+        let port = if above == Step::Stay {
+            port_state(xhci, &dev, policy.in_place).await
+        } else {
+            Port::Lost
+        };
+        let step = decide(port, above, policy);
+        steps.push((dev, step));
+    }
+    steps
+}
+
+/// `unbind_marked_interfaces`: the interfaces of `dev` whose driver cannot go
+/// on lose it. Gives their numbers.
+async fn let_go(dev: &UsbDev) -> Vec<u8> {
+    let mut ifaces = Vec::new();
+    for (iface, owner) in dev.claims() {
+        if matches!(owner, Owner::File(_)) {
+            usbfs::disconnect_interface(dev, iface).await;
+            ifaces.push(iface);
+        }
+    }
+    ifaces.extend(hid::raw::drop_bindings(dev));
+    if !is_hub(dev) && !msc::is_bound(dev.controller, dev.slot) {
+        // One that holds none of its interfaces.
+        attach::unbind_classes(dev.controller, dev.slot);
+    }
+    ifaces
+}
+
+/// `usb_disconnect`. Nothing here waits for a driver, which may itself wait for
+/// the end of the resume.
+fn disconnect(dev: &UsbDev) {
+    // The hub goes first, so nothing below finds it again.
+    let _ = attach::take_hub(dev.controller, dev.slot);
+    attach::unbind_classes(dev.controller, dev.slot);
+    let _ = hid::raw::drop_bindings(dev);
+    usbdev::remove(dev.controller, dev.slot);
+}
+
+/// `usb_reset_and_verify_device`. False if the device is gone, does not work or
+/// is another one. Its slot is free then.
+async fn restore(xhci: &Xhci, dev: &UsbDev, connected_by: Deadline) -> bool {
+    let Some(place) = Place::of(dev) else {
+        return false;
+    };
+    if !place.wait_connected(xhci, connected_by).await {
+        return false;
+    }
+    for _ in 0..PORT_INIT_TRIES {
+        if xhci.needs_recovery() {
+            return false;
+        }
+        match place.reset(xhci).await {
+            Some(speed) if speed == dev.speed => {}
+            // LINUX-GAP: a SuperSpeed device that comes back at the other
+            // SuperSpeed rate may be the same.
+            Some(_) => return false,
+            None => continue,
+        }
+        if xhci.take_slot(dev.slot).await.is_err() {
+            continue;
+        }
+        let addressed = xhci
+            .readdress_device(
+                dev.slot,
+                dev.generation,
+                dev.root_port,
+                dev.speed,
+                place.topology(dev.speed),
+            )
+            .await
+            .is_ok();
+        let done = addressed && usbdev::unchanged(xhci, dev).await && configure(xhci, dev).await;
+        if done {
+            return true;
+        }
+        let _ = xhci.give_back_slot(dev.slot).await;
+        if addressed {
+            return false;
+        }
+    }
+    false
+}
+
+/// The configuration that `dev` had, and its drivers' part of the reset
+/// (`usb_resume_interface` with `reset_resume`).
+async fn configure(xhci: &Xhci, dev: &UsbDev) -> bool {
+    let value = dev.config_value();
+    let Some(config) = dev.active_config() else {
+        return value == 0;
+    };
+    let setup = control::set_configuration(value);
+    let set = xhci
+        .control_out(
+            dev.slot,
+            setup.bm_request_type,
+            setup.b_request,
+            setup.w_value,
+            setup.w_index,
+            &[],
+        )
+        .await;
+    if set.is_err() {
+        return false;
+    }
+    // Every interface is at setting 0 again.
+    dev.set_config_value(value);
+    if is_hub(dev) {
+        restart_hub(xhci, dev, config).await
+    } else if msc::is_bound(dev.controller, dev.slot) {
+        msc::reset_resume(xhci, dev.slot, config).await.is_ok()
+    } else {
+        true
+    }
+}
+
+/// `hub_reset_resume`: the hub is set up as in its probe, and its ports get
+/// their power back.
+async fn restart_hub(xhci: &Xhci, dev: &UsbDev, config: &[u8]) -> bool {
+    let Some(iface) = hub::find_hub_interface(config) else {
+        return false;
+    };
+    let (_, _, protocol) = dev.class_triple();
+    let Ok(mut hub) = UsbHub::attach(xhci, dev.slot, iface, protocol, dev.speed, config).await
+    else {
+        return false;
+    };
+    let marked = xhci
+        .mark_as_hub(
+            dev.slot,
+            hub.descriptor.num_ports,
+            hub.is_multi_tt(),
+            hub.descriptor.tt_think_time(),
+        )
+        .await;
+    if marked.is_err() {
+        return false;
+    }
+    // Without it the supervisor's walk sees the changes of the ports.
+    let _ = hub.activate(xhci).await;
+    usb_port::hub_was_reset(xhci.id(), dev.slot);
+    let mut hubs = HUBS.of(xhci.id()).lock();
+    let Some(binding) = hubs.iter_mut().find(|h| h.hub.slot_id == dev.slot) else {
+        return false;
+    };
+    binding.hub = hub;
+    binding.suspended_downstream = 0;
+    true
+}
+
+/// Take apart what does not go on, after a reset of the controller, which freed
+/// every slot.
+fn drop_all_but(xhci: &Xhci, resets: &[u8]) {
+    let controller = xhci.id();
+    usb_authorization::controller_reset_except(controller, resets);
+    attach::detach_bindings_except(controller, resets);
+    // Of the hubs' ports only those with a device that goes on stay taken.
+    let taken: Vec<(u8, u8)> = usbdev::all()
+        .iter()
+        .filter(|d| d.controller == controller)
+        .filter_map(|d| d.hub_port())
+        .collect();
+    for hub in HUBS.of(controller).lock().iter_mut() {
+        hub.bound_downstream &= taken
+            .iter()
+            .filter(|(slot, _)| *slot == hub.hub.slot_id)
+            .fold(0u64, |ports, (_, port)| ports | (1u64 << (port & 63)));
+    }
+    if let Some(settled) = SETTLED.get(usize::from(controller)) {
+        settled.store(xhci.recovery_epoch(), Ordering::SeqCst);
+    }
+}
+
+/// `usb_resume` for the devices of a controller that is held after a sleep.
+/// `kept` is false if the controller was reset, so that no slot is left. Every
+/// wait in here has a limit.
+pub(crate) async fn run(xhci: &Xhci, kept: bool) {
+    let controller = xhci.id();
+    let _running = Running::start(controller);
+    if xhci.needs_recovery()
+        || class_registry::probing(controller, None)
+        || !xhci.quiet_in_sleep().await
+    {
+        // The supervisor resets the controller, waits for the drivers that are
+        // still binding, or looks at each port.
+        if !kept {
+            usb_authorization::controller_reset(controller);
+            attach::detach_all_bindings(controller);
+        }
+        return;
+    }
+    let _user = xhci.sleep_user();
+
+    let mut devs = usbdev::all();
+    devs.retain(|d| d.controller == controller);
+    devs.sort_by_key(|d| attach::route_level(d.route));
+    let mut steps = Box::pin(plan(xhci, devs, kept)).await;
+
+    // Children first, so that a hub is still there for them.
+    let mut unbound: Vec<(Arc<UsbDev>, Vec<u8>)> = Vec::new();
+    for (dev, step) in steps.iter().rev() {
+        match step {
+            Step::Reset => unbound.push((dev.clone(), let_go(dev).await)),
+            Step::Detach if kept => disconnect(dev),
+            Step::Detach | Step::Stay => {}
+        }
+        if kept && *step != Step::Stay {
+            // `restore` finds out if it did not go.
+            let _ = xhci.give_back_slot(dev.slot).await;
+        }
+    }
+    steps.retain(|&(_, step)| step == Step::Reset);
+    if !kept {
+        let resets: Vec<u8> = steps.iter().map(|(dev, _)| dev.slot).collect();
+        drop_all_but(xhci, &resets);
+    }
+
+    // The ports of all devices settle at the same time. Those of a hub do once
+    // it has its power back.
+    let mut connected_by = Deadline::after_ms(CONNECT_MS);
+    let mut gone: Vec<u8> = Vec::new();
+    for (dev, _) in &steps {
+        // Its hub did not come back.
+        let orphan = dev.parent_slot.is_some_and(|hub| gone.contains(&hub));
+        if !orphan && Box::pin(restore(xhci, dev, connected_by)).await {
+            if is_hub(dev) {
+                connected_by = Deadline::after_ms(CONNECT_MS);
+            }
+            continue;
+        }
+        gone.push(dev.slot);
+        disconnect(dev);
+        // What is on the port now is a new device.
+        usb_authorization::port_disconnected(controller, dev.root_port, dev.route);
+    }
+    unbound.retain(|(dev, _)| !gone.contains(&dev.slot));
+    for (dev, ifaces) in &unbound {
+        for &iface in ifaces {
+            usb_authorization::rebind_interface(dev, iface);
+        }
+    }
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "reset_resume_tests.rs"]
+mod tests;

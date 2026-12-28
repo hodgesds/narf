@@ -875,16 +875,18 @@ pub fn remove(controller: u8, slot: u8) -> Option<Arc<UsbDev>> {
     Some(removed)
 }
 
-/// Forget every device on `controller` (controller recovery).
-pub fn remove_controller(controller: u8) -> Vec<Arc<UsbDev>> {
+/// Forget every device on `controller` (controller recovery) but those in the
+/// slots `keep`.
+pub(crate) fn remove_controller(controller: u8, keep: &[u8]) -> Vec<Arc<UsbDev>> {
+    let goes = |d: &Arc<UsbDev>| d.controller == controller && !keep.contains(&d.slot);
     // Children attach after their hubs: unpublish newest first.
-    for dev in all().iter().rev().filter(|d| d.controller == controller) {
+    for dev in all().iter().rev().filter(|d| goes(d)) {
         crate::usb_sysfs::unpublish_device(dev);
     }
     let removed: Vec<Arc<UsbDev>> = {
         let mut g = DEVICES.lock();
-        let (gone, keep): (Vec<_>, Vec<_>) = g.drain(..).partition(|d| d.controller == controller);
-        *g = keep;
+        let (gone, stay): (Vec<_>, Vec<_>) = g.drain(..).partition(goes);
+        *g = stay;
         gone
     };
     for d in &removed {
@@ -908,49 +910,93 @@ const ANSWER_MS: u64 = 5_000;
 /// `usb_get_descriptor` asks this often after an error.
 const DESCRIPTOR_TRIES: usize = 3;
 
-/// Whether the device that was enumerated in `slot` is still there, as
-/// `finish_port_resume` asks after a sleep. A port with a new connection
-/// (`reconnected`) may have another device of the same kind, so there the
-/// configurations and the serial number count too (`descriptors_changed`).
-pub(crate) async fn still_there(xhci: &Xhci, slot: u8, reconnected: bool) -> bool {
+/// How the device in a slot answers when it is asked for its descriptor.
+enum Answer {
+    Descriptor([u8; 18]),
+    /// Somebody else uses its endpoint 0, so it is there.
+    Busy,
+    Nothing,
+}
+
+async fn ask(xhci: &Xhci, slot: u8) -> Answer {
     let deadline = narf_time::Deadline::after_ms(ANSWER_MS);
     // Another transfer on endpoint 0 (usbfs) goes first.
     let patience = narf_time::Deadline::after_ms(2_000);
     let mut errors = 0;
-    let descriptor = loop {
+    loop {
         match xhci.get_device_descriptor(slot).await {
-            Ok(descriptor) => break descriptor,
+            Ok(descriptor) => return Answer::Descriptor(descriptor),
             Err(crate::xhci::XhciError::CmdTimeout) if !deadline.expired() => {}
-            Err(crate::xhci::XhciError::CmdTimeout) => return false,
+            Err(crate::xhci::XhciError::CmdTimeout) => return Answer::Nothing,
             Err(crate::xhci::XhciError::NotReady) if !patience.expired() => {
                 narf_time::sleep_ms(5).await;
             }
-            // Still in use, so the device answers somebody.
-            Err(crate::xhci::XhciError::NotReady) => return true,
+            Err(crate::xhci::XhciError::NotReady) => return Answer::Busy,
             Err(_) => {
                 errors += 1;
                 if errors >= DESCRIPTOR_TRIES {
-                    return false;
+                    return Answer::Nothing;
                 }
             }
         }
+    }
+}
+
+/// Whether the device that was enumerated in `slot` is still there, as
+/// `finish_port_resume` asks after a sleep. A port with a new connection
+/// (`reconnected`) may have another device of the same kind, so there
+/// [`same_device`] compares the rest too.
+pub(crate) async fn still_there(xhci: &Xhci, slot: u8, reconnected: bool) -> bool {
+    let descriptor = match ask(xhci, slot).await {
+        Answer::Descriptor(descriptor) => descriptor,
+        Answer::Busy => return true,
+        Answer::Nothing => return false,
     };
     let Some(dev) = find(xhci.id(), slot) else {
         return true;
     };
-    if !crate::usb_authorization::same_descriptor(&dev.descriptor, &descriptor) {
+    if !reconnected {
+        return crate::usb_authorization::same_descriptor(&dev.descriptor, &descriptor);
+    }
+    same_device(xhci, &dev, &descriptor).await
+}
+
+/// Whether `dev`, which was just reset and addressed, is the device that it
+/// was before (`usb_reset_and_verify_device`).
+pub(crate) async fn unchanged(xhci: &Xhci, dev: &UsbDev) -> bool {
+    match ask(xhci, dev.slot).await {
+        Answer::Descriptor(descriptor) => same_device(xhci, dev, &descriptor).await,
+        Answer::Busy | Answer::Nothing => false,
+    }
+}
+
+/// `descriptors_changed`, the other way round: whether the device in the slot
+/// of `dev`, which gave `descriptor`, has all descriptors and the serial number
+/// of `dev`. Two devices of a kind without a serial number look the same.
+async fn same_device(xhci: &Xhci, dev: &UsbDev, descriptor: &[u8; 18]) -> bool {
+    if !crate::usb_authorization::same_descriptor(&dev.descriptor, descriptor) {
         return false;
     }
-    if !reconnected {
-        return true;
+    let slot = dev.slot;
+    let bos = if dev.bcd_usb() >= 0x0201 {
+        crate::bos::fetch(xhci, slot, crate::usb_quirks::of_dev(dev)).await
+    } else {
+        None
+    };
+    let mut configs = Vec::new();
+    for index in 0..dev.configs.len() {
+        configs.extend(fetch_config(xhci, slot, index as u8).await);
     }
-    for (index, config) in dev.configs.iter().enumerate() {
-        if fetch_config(xhci, slot, index as u8).await.as_ref() != Some(config) {
-            return false;
-        }
+    if !same_sets(dev, bos.as_ref(), &configs) {
+        return false;
     }
     let serial = crate::hid::identity::fetch_product_string(xhci, slot, descriptor[16]);
     same_serial(dev.serial.as_deref(), serial).await
+}
+
+/// Whether `bos` and `configs` are the descriptor sets of `dev`.
+pub(crate) fn same_sets(dev: &UsbDev, bos: Option<&crate::bos::Bos>, configs: &[Vec<u8>]) -> bool {
+    bos.map(|b| &b.raw) == dev.bos.as_ref().map(|b| &b.raw) && configs == dev.configs
 }
 
 /// `descriptors_changed`: whether the serial number is the `known` one, by

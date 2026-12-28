@@ -323,19 +323,43 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   - The resume restores the registers and the state (CRS) and runs the
     controller; the hook then brings the ports to U0. After a save or
     restore error, a timeout, or on a model that Linux resets on resume, the
-    hook runs `recover_controller`, powers the ports, and drops every binding,
-    and the supervisor enumerates all devices again. The reset empties the
-    event ring: the controller starts over with cycle 1, and an entry of an
-    earlier lap would pass for a new event.
-  - A device whose port is off after the sleep, on a root port or on a hub,
-    was replaced or lost its power. The supervisor detaches it and finds it
-    again (`Xhci::root_port_enabled`, `PortWalk::dropped`). A USB 3 port
-    turns itself on for a new device, so every other device has to answer
-    with the device descriptor it had (`usbdev::still_there`,
-    `finish_port_resume`). After a new connection on a port that is on, in a
-    sleep or not, its configurations count too, and so does its serial number
-    if the enumeration could read it (`PortWalk::reconnected`,
-    `descriptors_changed`).
+    hook runs `recover_controller` and powers the ports, and every device has
+    lost its state. The reset empties the event ring: the controller starts
+    over with cycle 1, and an entry of an earlier lap would pass for a new
+    event.
+  - USB persist (`reset_resume`, Linux `usb_reset_and_verify_device`): a device
+    whose port is off after the sleep, or whose controller or hub was reset,
+    goes on as the same device if its `power/persist` allows it. So does one
+    with `USB_QUIRK_RESET_RESUME` after every sleep. The hook gives it up to
+    2 s to connect, then resets it, addresses it in up to four tries and
+    compares its device, BOS and configuration descriptors and its serial
+    number with those from before (`usbdev::unchanged`,
+    `descriptors_changed`). Without a serial number two devices of a kind look
+    the same, as in Linux. Then its configuration is set again. A device that
+    fails any of this is disconnected, with all devices behind it.
+  - The device keeps its slot number and its generation
+    (`Xhci::take_slot`, `Xhci::readdress_device`), so its records, its number,
+    its sysfs entries and open usbfs files stay. Receipts of earlier transfers
+    stay stale (`bulk_owner::renew_serials`).
+  - Hubs, disks (Bulk-Only and UAS) and devices without a driver go on in
+    this way. A disk keeps its block device. Its requests wait until the pipes
+    are set up again, its unit attentions are cleared, and it has up to 30 s
+    to spin up (`msc::reset_resume`). If a disk says that its removable medium
+    was changed, it is bound anew. The interfaces that a disk has for usbhid
+    or usbfs are unbound, and the supervisor probes them again
+    (`unbind_marked_interfaces`, `rebind_marked_interfaces`). A device with any
+    other driver is disconnected, and the supervisor enumerates it again.
+  - The hook does this parents first, before it lets go of the controller and
+    before the class drivers resume, so it waits for none of them. While a
+    driver still binds, or if the controller failed, it leaves every device to
+    the supervisor, which enumerates again what lost its state.
+  - The supervisor looks at every port after the sleep. A device whose port is
+    off then is detached and found again (`Xhci::root_port_enabled`,
+    `PortWalk::dropped`). A USB 3 port turns itself on for a new device, so
+    every other device has to answer with the device descriptor it had
+    (`usbdev::still_there`, `finish_port_resume`). After a new connection on a
+    port that is on, in a sleep or not, its other descriptors and its serial
+    number count too (`PortWalk::reconnected`, `descriptors_changed`).
   - USB audio: the `snd-usb-audio` hook stops the open streams before the bus
     goes down, and they do not refuse the sleep. Their users get `ESTRPIPE`
     until they resume or prepare them, which selects the interface and the
@@ -345,8 +369,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     the controllers only halt and run around the snapshot. The resumed image
     resets every controller. A power-off that failed runs them again
     instead, because the image that is then dropped may be on a USB disk.
-  - LINUX-GAP: there is no reset-resume (`power/persist`), so a disk that
-    has to be enumerated again is a new disk. These controller quirks are
+  - LINUX-GAP: only hubs and disks have a `reset_resume`. After hibernation,
+    and on a controller other than xHCI, there is no USB persist, and every
+    device is enumerated again. If the medium of one logical unit was changed,
+    all units of the device are bound anew. A SuperSpeed device that comes back
+    at the other SuperSpeed rate counts as another device, and a hub port gets
+    no warm reset. These controller quirks are
     missing: Intel's stuck PME, unused SSIC ports, missing CAS and Panther
     Point port switch, ASMedia's flow control, and the compliance mode timer.
     SuperSpeed devices behind a hub get no U3 of their own, so one that may
@@ -1750,8 +1778,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     root port), toggled by `usbcore.quirks` (`VID:PID:letters`, 0644,
     `quirks_param_set`), before it reads the configurations; the
     interface list is matched once they are read. `usb_quirks::of*`
-    answers consumers. Honoured: STRING_FETCH_255, RESET_RESUME (no
-    autosuspend), NO_SET_INTF (usbfs), RESET (persist off),
+    answers consumers. Honoured: STRING_FETCH_255, RESET_RESUME (reset
+    after a system sleep, no autosuspend), NO_SET_INTF (usbfs), RESET (persist
+    off, no reset after a sleep),
     HONOR_BNUMINTERFACES, DELAY_INIT, LINEAR_{U,}FRAME_INTR_BINTERVAL
     (xHCI endpoint context), DELAY_CTRL_MSG (xHCI control path),
     HUB_SLOW_RESET, NO_BOS, FORCE_ONE_CONFIG, WINDOWS_CONFIG_REQ_SIZE.
@@ -1761,7 +1790,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,
-    `persist` (recorded only). `control` / `level` and the delay drive
+    `persist` (see system sleep). `control` / `level` and the delay drive
     the idle pass: "on" or a negative delay keeps the device's hub port
     out of `idle_suspend_pass` and resumes it; the delay replaces the
     fixed window per port (`idle_suspend_candidates_by`,
@@ -1784,7 +1813,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     (`descriptors_changed`) or the port stays empty for 2 s
     (`HUB_DEBOUNCE_TIMEOUT`). A device whose port reports a connect change
     is detached unless the port is enabled and the device still answers with
-    its device descriptor, configurations and serial number
+    its descriptors and serial number
     (`hub_port_connect_change`). After a system sleep each device is asked
     for its device descriptor. The
     supervisor applies written values in place (`run_pending`):

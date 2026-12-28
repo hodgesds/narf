@@ -124,6 +124,7 @@ pub mod ext_caps;
 pub mod lpm;
 pub mod op;
 pub mod probe;
+mod readdress;
 pub mod scratchpad;
 mod sleep;
 pub(crate) use sleep::User;

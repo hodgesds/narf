@@ -16,6 +16,18 @@
 //! the status/data pipes completes independently of every other
 //! tag sharing the endpoint.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// The first serial of a new [`State`].
+static FIRST_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// Have the endpoints that are configured from now on count elsewhere. A
+/// device that is addressed again under its old generation needs it, or a
+/// receipt from before could name one of its new transfers.
+pub(super) fn renew_serials() {
+    FIRST_SERIAL.fetch_add(1 << 40, Ordering::Relaxed);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     In,
@@ -116,9 +128,9 @@ pub(super) struct State {
     stalled_after: usize,
 }
 impl State {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            next: 1,
+            next: FIRST_SERIAL.load(Ordering::Relaxed),
             pending: None,
             stalled_after: 0,
         }
@@ -987,9 +999,10 @@ impl ControlState {
 /// stop/drain/removal API (`Xhci::reclaim_slot`) drives a slot through
 /// Disable Slot completion, hardware-event drain, queued-event purge and
 /// DMA release first, and only then calls `reclaim` to make the slot id
-/// allocatable again. A reclaimed slot is always re-addressed under a
+/// allocatable again. A reclaimed slot is re-addressed under a
 /// fresh, never-before-used generation (the controller-global generation
-/// counter is monotonic), so a stale handle can never match it.
+/// counter is monotonic), so a stale handle can never match it. Only a device
+/// that goes on after a reset gets its own old generation back (`rename`).
 pub(super) struct Slots {
     generations: [u64; 256],
 }
@@ -1014,6 +1027,15 @@ impl Slots {
     }
     pub fn matches(&self, slot: u8, generation: u64) -> bool {
         generation != 0 && self.generations[usize::from(slot)] == generation
+    }
+    /// Give the live occupant of `slot` another generation: the one that the
+    /// same device had before it was reset. False if `from` is not live there.
+    pub fn rename(&mut self, slot: u8, from: u64, to: u64) -> bool {
+        if from == u64::MAX || to == 0 || to == u64::MAX || !self.matches(slot, from) {
+            return false;
+        }
+        self.generations[usize::from(slot)] = to;
+        true
     }
     pub fn release_unpublished(&mut self, slot: u8, generation: u64) {
         if self.matches(slot, generation) {

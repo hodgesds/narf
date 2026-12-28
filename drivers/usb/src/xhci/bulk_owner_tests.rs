@@ -444,6 +444,46 @@ fn smoke_xhci_slot_reclaim_cycle() -> TestResult {
 }
 kernel_test_in!("drivers/usb/xhci", smoke_xhci_slot_reclaim_cycle);
 
+/// A device that goes on after a reset gets its generation back in the new
+/// slot, but a receipt from before the reset stays stale: it must not name a
+/// transfer that the device does now.
+fn smoke_xhci_readdressed_slot_keeps_its_generation() -> TestResult {
+    let mut before = State::new();
+    let Ok(old) = before.begin(id(), Direction::In, 512, || 0x1234_5000) else {
+        return TestResult::Fail("bulk begin failed");
+    };
+    let mut slots = Slots::new();
+    if slots.begin(5, 42).is_err() {
+        return TestResult::Fail("fresh slot did not reserve");
+    }
+    slots.retire(5);
+    if slots.rename(5, 42, 42) || slots.rename(5, u64::MAX, 42) {
+        return TestResult::Fail("a retired slot came back to life");
+    }
+    if slots.reclaim(5).is_err() || slots.begin(5, 43).is_err() {
+        return TestResult::Fail("slot did not reserve again");
+    }
+    if slots.rename(5, 41, 42) || slots.rename(5, 43, 0) || !slots.matches(5, 43) {
+        return TestResult::Fail("a slot of another device was renamed");
+    }
+    if !slots.rename(5, 43, 42) || !slots.matches(5, 42) || slots.matches(5, 43) {
+        return TestResult::Fail("the device did not get its generation back");
+    }
+    renew_serials();
+    let mut after = State::new();
+    let Ok(new) = after.begin(id(), Direction::In, 512, || 0x1234_5000) else {
+        return TestResult::Fail("bulk begin failed after the reset");
+    };
+    if after.validate(42, &old) != Err(Error::Stale) || after.validate(42, &new).is_err() {
+        return TestResult::Fail("a receipt from before the reset names a new transfer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci",
+    smoke_xhci_readdressed_slot_keeps_its_generation
+);
+
 /// Halt recovery: an idle endpoint degenerates to no-ops; a retained
 /// TD enters quarantine under its stop identity (foreign generation
 /// is stale, a second begin is busy, the token validates busy while

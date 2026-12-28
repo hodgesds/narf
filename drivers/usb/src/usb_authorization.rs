@@ -271,12 +271,21 @@ pub(crate) fn confirm(dev: &UsbDev) -> bool {
 /// again: each decision goes on only for the device it was made for. Runs
 /// while [`crate::usbdev`] still knows them.
 pub(crate) fn controller_reset(controller: u8) {
+    controller_reset_except(controller, &[]);
+}
+
+/// [`controller_reset`] where the devices in the slots `keep` stay registered.
+/// Their decisions stay as they are.
+pub(crate) fn controller_reset_except(controller: u8, keep: &[u8]) {
     let devices = crate::usbdev::all();
     DEVICES.lock().retain_mut(|d| {
         if d.loc.0 != controller {
             return true;
         }
         if let Some(dev) = devices.iter().find(|dev| loc_of(dev) == d.loc) {
+            if keep.contains(&dev.slot) {
+                return true;
+            }
             d.was = Some(dev.clone());
         }
         d.empty_since = None;
@@ -483,6 +492,12 @@ fn request_interface(k: DevKey, busnum: u8, iface: u8, value: bool) {
     if was && !value {
         queue(k.0, Job::Unbind(k, iface));
     }
+}
+
+/// `usb_rebind_intf`: have the supervisor look for a driver for interface
+/// `iface` of `dev`, which lost its driver over a reset.
+pub(crate) fn rebind_interface(dev: &UsbDev, iface: u8) {
+    queue(dev.controller, Job::Probe(key(dev), iface));
 }
 
 fn queue(controller: u8, job: Job) {

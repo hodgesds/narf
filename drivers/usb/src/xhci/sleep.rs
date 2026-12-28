@@ -19,8 +19,8 @@
 //! its state, and the PCI layer puts it into D3 with PME armed.
 //!
 //! The resume runs the other way. A controller that kept its state goes on
-//! where it stopped. One that lost it is reset, and every device behind it
-//! is found again (Linux `xhci_resume` with `reset_registers`).
+//! where it stopped. One that lost it is reset, and the devices behind it
+//! are set up again (Linux `xhci_resume` with `reset_registers`).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -538,6 +538,16 @@ impl Xhci {
         self.sleep.held()
     }
 
+    /// Wait until nothing runs any more on a controller that a suspend holds.
+    pub(crate) async fn quiet_in_sleep(&self) -> bool {
+        self.sleep.drained(WORK_MS).await
+    }
+
+    /// Whether [`Self::suspend_bus`] put the bus to sleep.
+    pub(crate) fn bus_sleeps(&self) -> bool {
+        self.sleep.bus_suspended.load(Ordering::SeqCst)
+    }
+
     /// The suspend's own use of a controller that it holds.
     pub(crate) fn sleep_user(&self) -> User<'_> {
         self.sleep.users.fetch_add(1, Ordering::SeqCst);
@@ -727,8 +737,8 @@ impl Xhci {
     }
 
     /// Bring the bus back after [`Self::suspend_bus`], whether that ended
-    /// well or not. False when the controller had to be reset: its devices
-    /// are gone and the supervisor finds them again.
+    /// well or not. False when the controller had to be reset: its slots are
+    /// gone, and its devices have to be set up again (`reset_resume`).
     pub(crate) async fn resume_bus(&self) -> bool {
         let kept = !self.sleep.lost.swap(false, Ordering::SeqCst);
         if kept {
