@@ -250,6 +250,14 @@ fn is_admin() -> bool {
         .is_some_and(|current| (current.is_admin)())
 }
 
+/// The size of the current task's address space, where the mode looks at it.
+fn current_total_vm() -> Option<u64> {
+    if overcommit_mode() != OvercommitMode::Never {
+        return None;
+    }
+    CURRENT_TASK.get().and_then(|current| (current.total_vm)())
+}
+
 fn log(message: Message) {
     if let Some(current) = CURRENT_TASK.get() {
         (current.log)(message);
@@ -341,6 +349,26 @@ impl Committed {
         }
     }
 
+    /// Hold `pages` of shared memory without a reservation (`VM_NORESERVE`), which an
+    /// object gets at once for the current task: they are allowed if the last one is
+    /// (`shmem_acct_blocks`, which asks for each).
+    pub fn of_shared_pages(pages: u64) -> Result<Self, NotEnough> {
+        let mut held = Self::new();
+        if pages == 0 {
+            return Ok(held);
+        }
+        acct(pages as i64);
+        held.pages = pages;
+        if is_enough(1, current_total_vm()) {
+            return Ok(held);
+        }
+        drop(held);
+        log(Message::Refused {
+            bytes: crate::PAGE_SIZE,
+        });
+        Err(NotEnough)
+    }
+
     /// Hold what `other` does, too.
     pub fn join(&mut self, mut other: Self) {
         self.pages += core::mem::take(&mut other.pages);
@@ -364,11 +392,7 @@ pub struct CommittedPage(());
 impl CommittedPage {
     /// For the current task, whatever address space the file is mapped in.
     pub fn new() -> Result<Self, NotEnough> {
-        // Only mode 2 looks at the size.
-        let total_vm = (overcommit_mode() == OvercommitMode::Never)
-            .then(|| CURRENT_TASK.get().and_then(|current| (current.total_vm)()))
-            .flatten();
-        Self::new_for(total_vm)
+        Self::new_for(current_total_vm())
     }
 
     fn new_for(total_vm: Option<u64>) -> Result<Self, NotEnough> {
@@ -666,6 +690,41 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/commit", smoke_commit_of_shared_memory_goes_with_it);
+
+    /// Pages that an object without a reservation gets at once are allowed as if it got
+    /// them one by one.
+    fn smoke_commit_of_shared_pages_goes_by_the_last_one() -> TestResult {
+        let _settings = Settings::save();
+        let before = memory_committed();
+        // Together they could never fit, which mode 0 does not ask of single pages.
+        crate::reclaim::set_overcommit_mode(OvercommitMode::Heuristic as u8);
+        let more_than_fits = crate::frame::managed_pages() + crate::swap::total_swap_pages() + 1;
+        let held = Committed::of_shared_pages(more_than_fits);
+        if held.is_err() || memory_committed() != before + more_than_fits {
+            return TestResult::Fail("mode 0 refused pages that come one by one");
+        }
+        drop(held);
+        let room = room_for_test();
+        let _never = Settings::never(before + room);
+        let some = Committed::of_shared_pages(room / 2);
+        if some.as_ref().map(Committed::pages) != Ok(room / 2)
+            || memory_committed() != before + room / 2
+        {
+            return TestResult::Fail("mode 2 refused pages that are allowed");
+        }
+        if Committed::of_shared_pages(room * 2).is_ok() || memory_committed() != before + room / 2 {
+            return TestResult::Fail("mode 2 allowed more pages than its limit");
+        }
+        drop(some);
+        if memory_committed() != before {
+            return TestResult::Fail("pages count that nobody holds");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/commit",
+        smoke_commit_of_shared_pages_goes_by_the_last_one
+    );
 
     /// `reserve_mem_notifier`: a reserve that the kernel took follows the memory, one
     /// that an operator set stays as long as there is so much.

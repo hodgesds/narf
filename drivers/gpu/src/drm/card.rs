@@ -451,6 +451,8 @@ pub struct DumbBacking {
     /// this handle (and the handle an import resolves back to) shares it,
     /// as Linux shares one `dma_resv` per GEM object.
     pub dma_buf: Arc<narf_filesystem::dma_buf::DmaBufObject>,
+    /// What the buffer holds of `vm_committed_as`, until its pages go.
+    pub commit: narf_memory::commit::Committed,
 }
 
 /// A VirGL object imported through PRIME into the primary node's GEM
@@ -2906,8 +2908,17 @@ impl Card {
             mmap_offset,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         Ok(handle)
+    }
+
+    /// The dumb buffer `gem_handle` holds `commit` until its pages go.
+    pub fn commit_dumb_backing(&mut self, gem_handle: u32, commit: narf_memory::commit::Committed) {
+        if let Some(backing) = (self.dumb_backings.iter_mut()).find(|b| b.gem_handle == gem_handle)
+        {
+            backing.commit = commit;
+        }
     }
 
     /// Drop one reference the caller owns on the dumb backing named by

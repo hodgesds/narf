@@ -644,6 +644,9 @@ pub struct commit::Committed { .. }
 impl commit::Committed {
     pub fn charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
     pub fn try_charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
+    /// Pages that an object without a reservation (`VM_NORESERVE`: a graphics buffer
+    /// of a driver with shmem objects) gets at once for the current task.
+    pub fn of_shared_pages(pages: u64) -> Result<Self, NotEnough>;
     pub fn settle(&mut self, pages: u64);
 }
 /// The same for shared memory: its size, or its pages one by one, for which mode 2
