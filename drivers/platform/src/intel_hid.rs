@@ -91,8 +91,8 @@ use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler_in_domain;
 use narf_aml::Value;
 use narf_input::{push_global, push_key, sw, InputEvent, KeyCode, SwitchEvent};
-use narf_lib::notifier::NotifierChain;
 use narf_scheduler::device_lock::SleepingLock;
+use narf_scheduler::notifier::NotifierChain;
 
 // ── ACPI device IDs ───────────────────────────────────────────────
 

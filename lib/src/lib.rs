@@ -46,7 +46,6 @@ pub mod intrusive;
 pub mod kstat;
 pub mod lockdep;
 pub mod mutex;
-pub mod notifier;
 pub mod panic_cpu;
 pub mod percpu;
 pub mod perf;

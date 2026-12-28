@@ -13,6 +13,7 @@
 //! layout every other projection shares.
 
 use alloc::sync::{Arc, Weak};
+use core::sync::atomic::Ordering;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
@@ -122,14 +123,23 @@ pub(crate) fn read(
 ) -> Option<Result<usize, FsError>> {
     let read = find(kobj, name)?.read?;
     let size = kobj.bin_attr_size(name).unwrap_or(0);
+    let mut n = buf.len();
     if size != 0 {
         if offset >= size {
             return Some(Ok(0));
         }
-        let n = buf.len().min((size - offset) as usize);
-        return Some(read(offset, &mut buf[..n]));
+        n = n.min((size - offset) as usize);
     }
-    Some(read(offset, buf))
+    Some(active(kobj, name, || read(offset, &mut buf[..n])))
+}
+
+/// Run a callback of the attribute; `-ENODEV` once that is removed.
+fn active<R>(
+    kobj: &Kobject,
+    name: &str,
+    call: impl FnOnce() -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    kobj.active(name, call).unwrap_or(Err(FsError::NoDevice))
 }
 
 /// `sysfs_kf_bin_write`, clamped to the attribute size like Linux:
@@ -152,7 +162,7 @@ pub(crate) fn write(
     if n == 0 {
         return Some(Ok(0));
     }
-    Some(write(offset, &buf[..n]))
+    Some(active(kobj, name, || write(offset, &buf[..n])))
 }
 
 /// `pci_mmap_fits`: a mapping of `len` bytes at byte offset `offset` must
@@ -177,7 +187,7 @@ pub(crate) fn validate_mmap(
     let Some(mmap) = ops.mmap else {
         return Some(Err(FsError::Unsupported));
     };
-    Some(mmap().and_then(|m| {
+    Some(active(kobj, name, || mmap()).and_then(|m| {
         if fits(&m, offset, len) {
             Ok(())
         } else {
@@ -195,7 +205,11 @@ pub(crate) fn mmap_backing(
     len: usize,
 ) -> Option<Result<crate::MmapBacking, FsError>> {
     let mmap = find(kobj, name)?.mmap?;
-    let m = match mmap() {
+    let m = match active(kobj, name, || {
+        // The removal waits for this, and then takes the mapping back.
+        kobj.mapped.store(true, Ordering::Release);
+        mmap()
+    }) {
         Ok(m) => m,
         Err(e) => return Some(Err(e)),
     };
