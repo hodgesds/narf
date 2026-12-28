@@ -426,6 +426,17 @@ size except quick and block read. SMBus-only hosts override both.
 
 - **piix4** has no raw I2C: `transfer` returns `Unsupported`.
 - **i801** reports the sizes its `transfer` mapping executes, without raw I2C.
+  - The registers are in BAR 0 if that is memory, and else in BAR 4, which is
+    I/O ports. A host whose BAR 4 has no address is refused (`i801_probe`).
+  - A transaction that does not end in 200 ms is stopped with `KILL` and fails
+    with `Timeout`. After each one the firmware may use the host again
+    (`SMBHSTSTS_INUSE_STS`).
+  - Once AML below the PCI function uses one of the ports, the host belongs to
+    the firmware, and transfers fail with `Busy` (`i801_acpi_io_handler`).
+    Without an ACPI device to watch, a host whose ports are in a region of AML
+    is refused (`acpi_check_resource_conflict`).
+  - A reboot or a power-off gives the firmware its settings back
+    (`i801_shutdown`).
 
 `I2cError` maps one-to-one onto Linux errnos:
 
