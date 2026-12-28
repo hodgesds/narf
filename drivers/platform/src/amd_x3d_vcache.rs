@@ -18,22 +18,23 @@
 //! cpufreq driver reads it again and hands it to the scheduler
 //! (`narf_power::amd_pstate::update_limits`, `sched_set_itmt_core_prio`). This
 //! driver only sets the mode: at probe, on a write to `amd_x3d_mode`, and again
-//! after a system sleep.
-//!
-//! LINUX-GAP: the driver does not unbind, as no NARF platform driver does.
+//! after a system sleep. Unbinding it leaves the firmware's mode as it is.
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::fmt::Write as _;
+use alloc::vec::Vec;
 
 use narf_aml::{SharedString, Value};
-use narf_filesystem::sysfs::{get_or_create_child, get_root, kobject_add_writable_attr, Kobject};
+use narf_filesystem::sysfs::{kobject_add_fallible_writable_attr, kobject_remove_attr, Kobject};
 use narf_filesystem::{wait_sync, FsError};
 use narf_lib::mutex::{Mutex, MutexGuard};
-use narf_power::device_pm::{self, DevicePmError, DevicePmOps};
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
 use crate::firmware_attributes::sysfs_match_string;
+use crate::platform_driver::{
+    platform_driver_register, DriverData, PlatformDevice, ProbeError, ENODEV,
+};
 
 /// `amd_3d_vcache_driver.driver.name`.
 pub const DRIVER_NAME: &str = "amd_x3d_vcache";
@@ -41,6 +42,8 @@ pub const DRIVER_NAME: &str = "amd_x3d_vcache";
 const DEVICE_ID: &str = "AMDI0101";
 /// `module_param(x3d_mode, charp, 0)` of the module `amd_3d_vcache`.
 const MODE_PARAM: &str = "amd_3d_vcache.x3d_mode";
+/// `DEVICE_ATTR_RW(amd_x3d_mode)`.
+const MODE_ATTR: &str = "amd_x3d_mode";
 
 const DSM_REVISION_ID: u64 = 0;
 const DSM_SET_X3D_MODE: u64 = 1;
@@ -53,7 +56,6 @@ const X3D_GUID: [u8; 16] = [
 /// `amd_x3d_mode_strings`, indexed by `enum amd_x3d_mode_type`.
 const MODE_STRINGS: [&str; 2] = ["frequency", "cache"];
 
-const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 
 /// The device's `_DSM` method under [`X3D_GUID`].
@@ -89,14 +91,14 @@ fn check_dsm(dsm: &dyn Dsm) -> bool {
 struct X3dDev {
     dsm: Box<dyn Dsm>,
     /// `curr_mode`, an index of [`MODE_STRINGS`]. Held while the firmware
-    /// changes the mode.
-    mode: Mutex<usize>,
+    /// changes the mode. `None` once the driver is off the device.
+    mode: Mutex<Option<usize>>,
 }
 
 impl X3dDev {
     /// `amd_x3d_probe`, up to the attribute: `mode` is the module parameter.
     /// The error is Linux's, and what it prints.
-    fn probe(dsm: Box<dyn Dsm>, mode: &str) -> Result<Self, (i32, &'static str)> {
+    fn probe(dsm: Box<dyn Dsm>, mode: &str) -> Result<Self, ProbeError> {
         if !check_dsm(dsm.as_ref()) {
             return Err((ENODEV, "no _DSM to set the mode"));
         }
@@ -106,7 +108,7 @@ impl X3dDev {
         };
         let data = Self {
             dsm,
-            mode: Mutex::new(0),
+            mode: Mutex::new(Some(0)),
         };
         match data.mode_switch(mode) {
             Ok(()) => Ok(data),
@@ -116,24 +118,27 @@ impl X3dDev {
 
     /// Only waits when the lock is taken: a resume runs where it cannot sleep,
     /// with everything stopped that could hold it.
-    fn lock(&self) -> MutexGuard<'_, usize> {
+    fn lock(&self) -> MutexGuard<'_, Option<usize>> {
         (self.mode.try_lock()).unwrap_or_else(|| wait_sync(self.mode.lock()))
     }
 
     /// `amd_x3d_mode_switch`. A failure keeps the old mode.
     fn mode_switch(&self, new_state: usize) -> Result<(), FsError> {
         let mut mode = self.lock();
+        if mode.is_none() {
+            return Err(FsError::NoDevice);
+        }
         // The argument is the integer itself, not a package of it.
         let argument = Value::Integer(new_state as u64);
         if self.dsm.evaluate(DSM_SET_X3D_MODE, argument).is_none() {
             return Err(FsError::InvalidData);
         }
-        *mode = new_state;
+        *mode = Some(new_state);
         Ok(())
     }
 
     /// `amd_x3d_get_mode`.
-    fn mode(&self) -> usize {
+    fn mode(&self) -> Option<usize> {
         *self.lock()
     }
 
@@ -144,8 +149,9 @@ impl X3dDev {
     }
 
     /// `amd_x3d_mode_show`.
-    fn show(&self) -> String {
-        alloc::format!("{}\n", MODE_STRINGS[self.mode()])
+    fn show(&self) -> Result<String, FsError> {
+        let mode = self.mode().ok_or(FsError::NoDevice)?;
+        Ok(alloc::format!("{}\n", MODE_STRINGS[mode]))
     }
 }
 
@@ -156,20 +162,31 @@ impl DevicePmOps for X3dDev {
 
     /// `amd_x3d_resume_handler`: the firmware has forgotten the mode.
     fn resume(&self) -> Result<(), DevicePmError> {
-        self.mode_switch(self.mode())
+        let Some(mode) = self.mode() else {
+            return Ok(());
+        };
+        self.mode_switch(mode)
             .map_err(|_| DevicePmError::DriverError)
     }
 }
 
-/// `DEVICE_ATTR_RW(amd_x3d_mode)`.
-fn add_mode_attr(node: &Kobject, data: &Arc<X3dDev>) {
-    let (show, store) = (data.clone(), data.clone());
-    kobject_add_writable_attr(
-        node,
-        "amd_x3d_mode",
-        move || show.show(),
-        move |buf: &[u8]| store.store(buf),
-    );
+impl DriverData for X3dDev {
+    /// `amd_x3d_groups`.
+    fn add_groups(self: &Arc<Self>, node: &Kobject) {
+        let (show, store) = (self.clone(), self.clone());
+        kobject_add_fallible_writable_attr(
+            node,
+            MODE_ATTR,
+            move || show.show(),
+            move |buf: &[u8]| store.store(buf),
+        );
+    }
+
+    fn remove(&self, node: &Kobject) {
+        kobject_remove_attr(node, MODE_ATTR);
+        // Waits for a write that is under way, and ends one that comes late.
+        *self.lock() = None;
+    }
 }
 
 /// `module_platform_driver(amd_3d_vcache_driver)`: bind every present
@@ -179,40 +196,23 @@ pub fn probe_all() -> narf_init::InitResult {
     use crate::intel_scu_ipc::{
         acpi_device_name, acpi_device_present, acpi_modalias, acpi_platform_device_node,
     };
-    use narf_drivers_extcon::fwnode::relative_link;
 
     let mode = narf_boot::args()
         .value(MODE_PARAM)
         .unwrap_or(MODE_STRINGS[0]);
-    let mut bound = false;
+    let mut devices = Vec::new();
     for device in narf_aml::find_all_devices_by_hid(DEVICE_ID) {
         if !acpi_device_present(&device.path) {
             continue;
         }
         let name = acpi_device_name(&device.path, DEVICE_ID);
-        let data = match X3dDev::probe(Box::new(AmlDsm(device.path.clone())), mode) {
-            Ok(data) => Arc::new(data),
-            // `call_driver_probe`: no word about a device that is not there.
-            Err((ENODEV, _)) => continue,
-            Err((errno, why)) => {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "{DRIVER_NAME} {name}: {why}, probe failed with error -{errno}"
-                );
-                continue;
-            }
-        };
         let modalias = acpi_modalias(&device.path, DEVICE_ID);
         let node = acpi_platform_device_node(&device.path, &name, DRIVER_NAME, &modalias);
-        let bus = get_or_create_child(&get_or_create_child(&get_root(), "bus"), "platform");
-        let driver = get_or_create_child(&get_or_create_child(&bus, "drivers"), DRIVER_NAME);
-        driver.add_symlink(name.clone(), relative_link(&driver, &node));
-        node.add_symlink("driver", relative_link(&node, &driver));
-        add_mode_attr(&node, &data);
-        device_pm::register_device_pm_ops(&name, data);
-        bound = true;
+        let path = device.path.clone();
+        let probe = move || X3dDev::probe(Box::new(AmlDsm(path.clone())), mode);
+        devices.push(PlatformDevice::new(node, modalias, Box::new(probe)));
     }
-    if bound {
+    if !devices.is_empty() && platform_driver_register(DRIVER_NAME, devices) {
         narf_init::InitResult::Ok
     } else {
         narf_init::InitResult::NotPresent
@@ -222,9 +222,11 @@ pub fn probe_all() -> narf_init::InitResult {
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
+    use narf_filesystem::sysfs::{get_or_create_child, get_root, SysKobjDir};
+    use narf_filesystem::DirOps;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
+    use narf_power::device_pm;
 
     /// Firmware that answers function 0 with `functions` and records the
     /// modes it is given; `broken` makes the call fail.
@@ -274,7 +276,7 @@ mod tests {
         let Ok(data) = probe(&fw, "cache") else {
             return TestResult::Fail("the device did not bind");
         };
-        if fw.last_mode() != Some(Value::Integer(1)) || data.show() != "cache\n" {
+        if fw.last_mode() != Some(Value::Integer(1)) || data.show().as_deref() != Ok("cache\n") {
             return TestResult::Fail("the parameter's mode was not set");
         }
         if probe(&fw, "Cache").err() != Some(EINVAL) {
@@ -306,9 +308,9 @@ mod tests {
         };
         let data = Arc::new(data);
         let node = Kobject::new_root("test-amd-x3d");
-        add_mode_attr(&node, &data);
-        let read = || node.attr_show("amd_x3d_mode");
-        let write = |text: &str| node.attr_store("amd_x3d_mode", text.as_bytes());
+        data.add_groups(&node);
+        let read = || node.attr_show(MODE_ATTR);
+        let write = |text: &str| node.attr_store(MODE_ATTR, text.as_bytes());
         if read().as_deref() != Some("frequency\n") {
             return TestResult::Fail("the default mode is not shown");
         }
@@ -344,4 +346,136 @@ mod tests {
         "drivers/platform/amd_x3d_vcache",
         smoke_amd_x3d_mode_attribute
     );
+
+    /// `unbind` takes the driver off the device, with its file, its links and its
+    /// part in a system sleep; `bind` probes the device again, which sets the mode
+    /// of the module parameter.
+    fn smoke_amd_x3d_unbind_and_bind() -> TestResult {
+        const DRIVER: &str = "narf_x3d_test";
+        const DEVICE: &str = "NARFX3D:00";
+        let _registry = device_pm::__test_isolate_registry();
+        let devices = get_or_create_child(&get_or_create_child(&get_root(), "devices"), "platform");
+        let node = get_or_create_child(&devices, DEVICE);
+        let fw = Firmware::new(Value::Integer(0b11));
+        let model = fw.clone();
+        let probe = move || X3dDev::probe(Box::new(Model(model.clone())), "frequency");
+        let modalias = String::from("acpi:NARFX3D:");
+        let device = PlatformDevice::new(node.clone(), modalias, Box::new(probe));
+        let bound = platform_driver_register(DRIVER, Vec::from([device]));
+        let bus = get_or_create_child(&get_or_create_child(&get_root(), "bus"), "platform");
+        let drivers = get_or_create_child(&bus, "drivers");
+        let driver = get_or_create_child(&drivers, DRIVER);
+
+        let (dir, device_dir) = (
+            SysKobjDir {
+                kobj: driver.clone(),
+            },
+            SysKobjDir { kobj: node.clone() },
+        );
+        let write = |dir: &SysKobjDir, file: &str, text: &str| match dir.lookup(file) {
+            Some(file) => wait_sync(file.write(0, text.as_bytes())).map(|_| ()),
+            None => Err(FsError::NotFound),
+        };
+        // What there is of the binding, all of it or nothing.
+        let is_bound = || {
+            driver.get_symlink(DEVICE).as_deref() == Some("../../../../devices/platform/NARFX3D:00")
+                && node.get_symlink("driver").as_deref()
+                    == Some("../../../bus/platform/drivers/narf_x3d_test")
+                && node.attr_show("uevent").as_deref()
+                    == Some("DRIVER=narf_x3d_test\nMODALIAS=acpi:NARFX3D:\n")
+                && node.has_attr(MODE_ATTR)
+                && device_pm::device_count() == 1
+        };
+        let is_unbound = || {
+            driver.get_symlink(DEVICE).is_none()
+                && node.get_symlink("driver").is_none()
+                && node.attr_show("uevent").as_deref() == Some("MODALIAS=acpi:NARFX3D:\n")
+                && !node.has_attr(MODE_ATTR)
+                && device_pm::device_count() == 0
+        };
+        let result = (|| {
+            if !bound || !is_bound() {
+                return Err("the device was not bound");
+            }
+            if ["bind", "unbind"].map(|file| driver.attr_mode(file)) != [Some(0o200); 2] {
+                return Err("bind and unbind are not for root to write alone");
+            }
+            if write(&dir, "bind", DEVICE) != Err(FsError::Busy) {
+                return Err("a bound device was bound again");
+            }
+            for name in ["NARFX3D:0", "NARFX3D:01", ""] {
+                if write(&dir, "unbind", name) != Err(FsError::NoDevice)
+                    || write(&dir, "bind", name) != Err(FsError::NoDevice)
+                {
+                    return Err("an unknown device was taken");
+                }
+            }
+            if write(&device_dir, MODE_ATTR, "cache") != Ok(()) {
+                return Err("the mode was not switched");
+            }
+            let open = device_dir.lookup(MODE_ATTR).ok_or("the mode has no file")?;
+
+            if write(&dir, "unbind", "NARFX3D:00\n") != Ok(()) || !is_unbound() {
+                return Err("something of the binding is left");
+            }
+            if write(&dir, "unbind", DEVICE) != Err(FsError::NoDevice) {
+                return Err("a device without a driver was unbound");
+            }
+            let gone = || {
+                wait_sync(open.read(0, &mut [0; 16])) == Err(FsError::NoDevice)
+                    && wait_sync(open.write(0, b"frequency")) == Err(FsError::NoDevice)
+            };
+            if !gone() || fw.last_mode() != Some(Value::Integer(1)) {
+                return Err("an open file still reaches the device");
+            }
+
+            *fw.broken.lock() = true;
+            let refused = write(&dir, "bind", DEVICE);
+            *fw.broken.lock() = false;
+            if refused != Err(FsError::InvalidData) || !is_unbound() {
+                return Err("a device was bound whose probe failed");
+            }
+            if write(&dir, "bind", "NARFX3D:00\n") != Ok(()) || !is_bound() {
+                return Err("the device was not bound again");
+            }
+            if node.attr_show(MODE_ATTR).as_deref() != Some("frequency\n")
+                || fw.last_mode() != Some(Value::Integer(0))
+            {
+                return Err("the parameter's mode was not set again");
+            }
+            if !gone() {
+                return Err("a file of the old binding reaches the new one");
+            }
+            Ok(())
+        })();
+        drivers.remove_child(DRIVER);
+        devices.remove_child(DEVICE);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(why) => TestResult::Fail(why),
+        }
+    }
+    kernel_test_in!(
+        "drivers/platform/amd_x3d_vcache",
+        smoke_amd_x3d_unbind_and_bind
+    );
+
+    /// A write that got hold of the driver before it was unbound does not reach the
+    /// firmware afterwards, nor does the end of a system sleep.
+    fn smoke_amd_x3d_late_write() -> TestResult {
+        let fw = Firmware::new(Value::Integer(0b11));
+        let Ok(data) = probe(&fw, "cache") else {
+            return TestResult::Fail("the device did not bind");
+        };
+        data.remove(&Kobject::new_root("test-amd-x3d-late"));
+        if data.store(b"frequency") != Err(FsError::NoDevice)
+            || data.show() != Err(FsError::NoDevice)
+            || data.resume().is_err()
+            || fw.modes.lock().len() != 1
+        {
+            return TestResult::Fail("the device was used after it was unbound");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/platform/amd_x3d_vcache", smoke_amd_x3d_late_write);
 }

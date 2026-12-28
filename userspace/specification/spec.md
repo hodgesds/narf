@@ -5542,6 +5542,14 @@ failed migration, double it. A new thread starts a little later than its parent
 (`init_numa_balancing`). Linux protects a window of 256 MiB per period; NARF
 samples one page.
 
+The scan also estimates how many pages the process uses, which Linux gets by adding
+up the faults of its threads (`sched_cache_grp->footprint`): 32 samples, or all of a
+pass that is shorter, stand for a pass, and the share of them that was touched is
+taken for the share of the resident pages in use. Each window halves the estimate
+and adds what it found, as `task_numa_placement` does, and tells the scheduler
+(`narf_scheduler::cache_aware::note_footprint`), which gathers no process on a cache
+that is too small for it.
+
 `handlers::proc_thread_sched_snapshot(visible_tid)` resolves a thread in the
 reader's PID namespace and returns the same `ProcSchedSnapshot` used by the
 process scheduler files, using the thread's own TaskId. The cold

@@ -225,6 +225,10 @@ pub mod think_lmi;
 #[cfg(target_arch = "x86_64")]
 pub mod firmware_attributes;
 
+/// Binding of platform devices to their driver, with `bind` and `unbind` in sysfs.
+#[cfg(target_arch = "x86_64")]
+mod platform_driver;
+
 /// Platform driver registry — vendor probe + per-driver init dispatch.
 /// Identifies OEM via SMBIOS Type-1 manufacturer and routes to the
 /// appropriate per-vendor driver at Stage::Subsys.

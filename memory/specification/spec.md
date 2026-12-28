@@ -2540,10 +2540,13 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 **Scheduler state (`sched_cache`, Linux `mm->sched_cache_grp`).**
 `AddressSpace::sched_cache_group()` is what cache-aware scheduling keeps for a
 process (`SchedCacheGroup`: run time per CPU, CPUs visited, average number of
-running threads, preferred last-level cache). `init_sched_cache_group(cpus)`
-makes it, once, when the second thread starts; without memory the process goes
-without. Only the scheduler reads and writes it. `try_resident_bytes()` is the
-resident memory for a caller in an interrupt: `None` while a lock is taken.
+running threads, pages in use, preferred last-level cache). It is a
+`TcbArc`, because every thread holds a reference of its own, which the scheduler
+reads while the thread is switched out and its address space may be gone.
+`init_sched_cache_group(cpus)` makes it, once, when the second thread starts;
+without memory the process goes without. Only the scheduler reads and writes it.
+`try_resident_bytes()` is the resident memory for a caller in an interrupt:
+`None` while a lock is taken.
 
 ## 4. Invariants & safety properties
 

@@ -560,7 +560,16 @@ pub(crate) struct Scan {
     /// `numa_next_scan`: no thread samples before this, in ns of the monotonic
     /// clock.
     pub(crate) next_scan_ns: u64,
+    /// The pages sampled in the current window, and how many of them were
+    /// touched.
+    sampled: u32,
+    touched_samples: u32,
+    /// `sched_cache_grp->footprint`: the pages that the process uses.
+    footprint: u64,
 }
+
+/// How many samples tell how much of its memory a process uses.
+const FOOTPRINT_WINDOW: u32 = 32;
 
 impl Scan {
     pub(crate) const fn at(cursor: u64) -> Self {
@@ -569,7 +578,46 @@ impl Scan {
             passes: 0,
             touched: BTreeMap::new(),
             next_scan_ns: 0,
+            sampled: 0,
+            touched_samples: 0,
+            footprint: 0,
         }
+    }
+
+    /// Another page is sampled.
+    pub(crate) fn sample(&mut self) {
+        self.sampled += 1;
+    }
+
+    /// Whether [`Self::end_window`] is due. Asked before the next sample, so that
+    /// the last one had as long to be touched as the others.
+    pub(crate) fn window_full(&self) -> bool {
+        self.sampled >= FOOTPRINT_WINDOW
+    }
+
+    /// A sampled page was touched, now or in an earlier window.
+    pub(crate) fn sample_touched(&mut self) {
+        self.touched_samples = (self.touched_samples + 1).min(self.sampled);
+    }
+
+    /// The part of `task_numa_placement` that keeps `grp->footprint`. Returns it.
+    ///
+    /// Linux protects windows of 256 MiB and counts each page that is touched in
+    /// one pass over the address space, half of it still in the pass after, and
+    /// so on. Here one page is protected at a time, and a pass can take days. So
+    /// a window of samples stands for a pass: the share of them that was touched
+    /// is taken for the share of the `rss_pages` that the process uses, sampled or
+    /// not. A pass that ends early ends the window, and has then sampled every
+    /// page.
+    pub(crate) fn end_window(&mut self, rss_pages: u64) -> u64 {
+        if self.sampled != 0 {
+            let used = u128::from(rss_pages) * u128::from(self.touched_samples);
+            let used = (used / u128::from(self.sampled)) as u64;
+            self.footprint = (self.footprint - self.footprint / 2).saturating_add(used);
+            self.sampled = 0;
+            self.touched_samples = 0;
+        }
+        self.footprint
     }
 
     /// `folio_xchg_last_cpupid`.
@@ -696,6 +744,42 @@ fn smoke_numa_faults_follow_passes_and_groups() -> TestResult {
     }
 }
 kernel_test_in!("userspace", smoke_numa_faults_follow_passes_and_groups);
+
+/// `grp->footprint`: of what the process uses by the share of touched samples,
+/// half is left in the next window.
+fn smoke_numa_scan_estimates_the_pages_in_use() -> TestResult {
+    let mut scan = Scan::at(0x1000);
+    if scan.end_window(1000) != 0 {
+        return TestResult::Fail("pages in use without a sample");
+    }
+    // Samples, how many are touched, and then `old - old / 2 + new`.
+    for (sampled, touched, footprint) in [
+        (32, 8, 250),
+        (32, 0, 125),
+        // More touches than samples: some are from the window before.
+        (32, 40, 1063),
+        // The end of a pass over few pages.
+        (3, 1, 532 + 333),
+    ] {
+        for _ in 0..sampled {
+            if scan.window_full() {
+                return TestResult::Fail("a window ended early");
+            }
+            scan.sample();
+        }
+        if scan.window_full() != (sampled == 32) {
+            return TestResult::Fail("a window does not end with its last sample");
+        }
+        for _ in 0..touched {
+            scan.sample_touched();
+        }
+        if scan.end_window(1000) != footprint {
+            return TestResult::Fail("not the pages in use");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace", smoke_numa_scan_estimates_the_pages_in_use);
 
 /// The scan remembers who touched a page last.
 fn smoke_numa_scan_remembers_touches() -> TestResult {

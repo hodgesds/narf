@@ -417,8 +417,8 @@ impl crate::FsInstance for DebugFs {
 // `get_next_ino()` numbers when created (`debugfs_get_inode`,
 // fs/debugfs/inode.c). NARF's tree is fixed, so the numbers are assigned by
 // position in creation order: root 1, `sched/` 2, knob `i` 3 + i, and
-// `sched/boost/` and `sched/fair_server/` and their files from the `INO` of
-// `sched_boost` and `sched_server`.
+// `sched/boost/`, `sched/fair_server/` and `sched/llc_balancing/` and their files
+// from the `INO` of `sched_boost`, `sched_server` and `sched_llc`.
 const DEBUGFS_ROOT_INO: u64 = 1;
 const DEBUGFS_SCHED_INO: u64 = 2;
 static DEBUGFS_DEV: crate::inode_id::LazyAnonDev = crate::inode_id::LazyAnonDev::new();

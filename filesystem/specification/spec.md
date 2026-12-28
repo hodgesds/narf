@@ -680,14 +680,19 @@ read propagates the callback error to the caller. Kernel callers can use
 
 `sysfs::kobject_add_attr_mode(kobj, name, mode, show)` declares a text
 attribute with a mode other than the default 0444 (0644 with a store)
-(`sysfs::attr_mode::kobject_set_attr_mode` re-modes an existing one, e.g. a
-0200 store-only attribute), and
+(`sysfs::attr_mode::kobject_set_attr_mode` re-modes an existing one),
+`sysfs::kobject_add_store_attr(kobj, name, mode, store)` one that can only be
+written, and
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
 with its `bin_attribute` mode and size, which `stat` reports
 (`sysfs::bin_blob_read(bytes)` reads a fixed blob). sysfs nodes are owned by
 root, so the open path's mode check keeps a 0400 attribute root-only. A write
 to an attribute whose declared mode has no write bit is `PermissionDenied`
 even when it has a store, which is then the boot command line's alone.
+
+A file that is open when `sysfs::kobject_remove_attr` removes its attribute answers
+reads and writes with `NoDevice` from then on, also when an attribute of that name
+comes back (`kernfs_get_active`).
 
 `sysfs::publish_dmi(&RawTable)` projects an SMBIOS table as Linux's
 `dmi-id.c` and `dmi_scan.c::dmi_init` do, and the built-in `dmi` provider

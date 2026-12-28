@@ -1999,8 +1999,8 @@ pub struct TaskSpec {
     the node outranks the core's most preferred CPU. The most preferred such
     CPU is the destination. The move is immediate.
   - *Cache balance* (`group_llc_balance`): the task's process prefers another
-    last-level cache, and an allowed CPU there sits on a fully idle core. See
-    *Cache-aware scheduling* below. The move is immediate.
+    last-level cache, and an allowed CPU there is idle. See *Cache-aware
+    scheduling* below. The move is immediate.
   - *SMT balance* (`group_smt_balance`): another CPU of the task's core is
     running a task, and an allowed CPU in the LLC sits on a fully idle core.
     Under asym packing the destination is the most preferred such core and
@@ -2036,7 +2036,8 @@ pub struct TaskSpec {
   handoff ran, at the top of its next round), through the ordinary
   `enqueue_on(.., Migrated)` path, after re-checking that the destination is
   still an idle CPU on an idle core (for a misfit, an idle CPU whose core takes
-  the task's cookie), that the task's current affinity and the
+  the task's cookie; for *Cache balance* likewise, and of the cache that the
+  process prefers), that the task's current affinity and the
   steal strategy's `allow_steal` admit it, and that the slot is dispatchable.
   The cache-hot window does not apply (`LBF_ACTIVE_LB`). A task that slept,
   exited or was pulled in between is not moved. The state is written only by
@@ -2047,48 +2048,84 @@ pub struct TaskSpec {
 - **Cache-aware scheduling** (`scheduler/src/cache_aware.rs`, Linux
   `CONFIG_SCHED_CACHE`) gathers the threads of one process on one last-level
   cache while that has room. It acts on machines with more than one such cache;
-  others pay one load per tick. Process data is in the address space
-  (`narf_memory::sched_cache::SchedCacheGroup`), made when the second thread
-  starts.
-  - Each tick adds the time since the last one to the process that runs there
-    and to its CPU, as series that halve with every epoch
-    (`epoch_period`, 10 jiffies). Linux adds the exact run time; a tick is a
-    sample of it. Once per epoch the first tick of the process sums up its
-    share of each CPU per cache (`task_cache_work`). The cache with the largest
-    sum becomes the preferred one if that is more than twice the present
-    one's. CPUs not visited for `epoch_affinity_timeout` (5) epochs are
-    forgotten, and so is the preference of a process that did not run as long.
-  - No cache is preferred by a process with one user, or by one whose running
+  others pay one load per tick, per switch between two tasks and per idle search.
+  - *Process data* (`narf_memory::sched_cache::SchedCacheGroup`, Linux
+    `sched_cache_grp`) is made when the second thread starts. The address space
+    and every thread hold a reference: a thread gets its own when it is spawned
+    (`sched_cache_fork`), changes it with its address space
+    (`sched_cache_exec_mmap`) and gives it up when it exits
+    (`sched_cache_exit_mm`). It is in the task's `TaskCputime`, and is read on the
+    CPU that runs the task with interrupts masked, or under the lock of the queue
+    where the task waits.
+  - *Run time* (`account_mm_sched`): whenever a task leaves a CPU, and in the
+    tick, the CPU time that it used since the last time is added to what its
+    process ran on that CPU and to what the CPU ran of all processes. Realtime,
+    deadline and kernel tasks do not count. Both are series that halve with every
+    epoch (`epoch_period`, 10 ms, in jiffies). A CPU's epochs begin when it next
+    accounts something, for as many periods as have passed. Only the CPU itself
+    writes either; there is no lock.
+  - *Preferred cache* (`task_tick_cache`, `task_cache_work`): the first tick of a
+    process in each epoch sums up its share of each CPU per cache. The cache with
+    the largest sum becomes the preferred one if that is more than twice the
+    present one's. A CPU where nothing is left of the process is not looked at
+    again until the process runs there. If NUMA balancing wants the running
+    thread on a node, only that node, the present one and that of the preferred
+    cache are looked at (`get_scan_cpumasks`). A process that no tick has looked
+    at for `epoch_affinity_timeout` (5) epochs has no preference.
+  - No cache is preferred by a process with one thread, or by one whose running
     threads, averaged, times the threads per core, reach 80% of the cache's
-    CPUs times `aggr_tolerance` (`invalid_llc_nr`).
+    CPUs times `aggr_tolerance` (`invalid_llc_nr`), or by one that uses more
+    pages than the cache holds times `1 + (aggr_tolerance - 1) * 256`
+    (`exceed_llc_capacity`). With an `aggr_tolerance` of 0 none ever is, and with
+    100 neither limit counts. Both are checked whenever run time is accounted, by
+    the scan, and before a task goes to a cache. CPUs that balancing does not use
+    take their part out of a cache (`get_effective_llc_bytes`). The pages in use
+    come from the process layer (`cache_aware::note_footprint`), which knows them
+    where NUMA balancing samples the memory. As in Linux there is no such limit
+    elsewhere.
   - A move towards or away from the preferred cache follows `can_migrate_llc`:
     a cache has room below `overaggr_pct` (50; half as much again without SMT)
     percent utilisation, and may be `imb_pct` (20) percent busier than the
     other. The utilisation and the capacity of a cache are sums that are
     refreshed together with its scan bound, once per millisecond and CPU of the
     cache, by its own CPUs or, when they all sleep, by who compares it. No
-    balancing decision adds them up under a lock of the victim. Asym packing
-    comes first.
-  - *Nothing waits on one cache while only CPUs of others are idle.* An idle CPU
-    of another cache leaves a waiting thread that `can_migrate_llc` keeps where
-    it is only while another CPU of the thread's cache is idle, in its affinity,
-    on a core that takes its cookie (§3.3.1) and, where CPUs are of unequal
-    capacity, big enough for it. It then wakes
-    such a CPU for the thread. It does so for at most 10 ms, counted from the
-    first time and not from when the thread began to wait, since each of two
-    busy threads that share a CPU is dispatched every few milliseconds; for the
-    70 ms after that any CPU may take the thread. A CPU that does not reschedule
-    keeps nothing. Linux refuses as long as the averages say so
-    (`LBF_LLC_PINNED` keeps `nr_balance_failed` from growing).
-  - On CPUs of unequal capacity a thread that fits its CPU neither goes to the
-    preferred cache on a CPU that is too small for it, nor is it taken by one
-    while its own cache has an idle CPU for it (`task_misfits_asym_cpu`, within
-    the limits of a refusal above). A thread that is too big for its CPU goes to
-    a bigger one first (*Misfit*, `llc_balance`), and for its cache only to a CPU
-    that is not smaller (`capacity_greater`). Linux lets it go to a smaller one
-    as well, from where the balancing of misfits brings it back, so that it goes
-    to and fro. The capacity of a cache is what its CPUs have left
-    (`capacity_of`).
+    balancing decision adds them up under a lock of the victim. The capacity is
+    what the CPUs have left (`capacity_of`). Asym packing comes first.
+  - *Pull for the cache* (`group_llc_balance`, `migrate_llc_task`): an idle CPU
+    first looks for one waiting thread that prefers its cache, on the CPU where
+    the most of them wait of the cache where the most of them wait. A CPU that
+    runs such a thread leaves a hint for the cache (a mask per cache, written when
+    a thread is accounted away from its cache); who balances counts the threads in
+    the queues of the hinted CPUs, at most 32 in each, and takes back a hint that
+    no longer holds. Linux keeps the counts as tasks come and go (`llc_counts`).
+  - *Refusal* (`migrate_degrades_llc`): otherwise an idle CPU of another cache
+    leaves a waiting thread that `can_migrate_llc` keeps where it is, for as long
+    as that says so. It wakes an idle CPU of the thread's cache for it. A thread
+    with a core scheduling cookie is not kept, nor is one on a CPU that does not
+    reschedule.
+  - *Nobody waits for a CPU that will not come.* A thread is kept only while
+    another CPU of its cache is in its affinity, on a core that takes it, not too
+    small for it, and either idle or busy for less of its time than `overaggr_pct`
+    allows, so that it soon looks for work itself. And of the balance passes
+    (one millisecond per CPU of the domain apart) that refused the thread on one
+    CPU, two may fail to get it another one (`cache_nice_tries + 1`); then any CPU
+    may take it. The count starts again when the thread has moved, or was not
+    refused for four passes. Linux looks at the averages only and does not count
+    such a pass (`LBF_LLC_PINNED`), so threads bound to a few CPUs of a cache that
+    is otherwise idle share those for ever.
+  - *Push* (`need_active_balance`): a thread that runs alone goes to an idle CPU of
+    its preferred cache, on an idle core if there is one (`should_we_balance`),
+    and not to one that is ranked lower. After two pushes that did not come about
+    the other reasons to move it get their turn. A push that is carried out later
+    than the preference holds is dropped (`migrate_llc_task_wrong_dst`).
+  - On CPUs of unequal capacity a waiting thread that fits its CPU does not go to
+    one that is too small for it (`task_misfits_asym_cpu`); for one that fits
+    neither, the preference decides. A running one that is too big for its CPU goes
+    to a bigger one first (*Misfit*, `llc_balance`). For its cache a thread that
+    runs alone goes only to a noticeably bigger CPU, unless its core has another
+    busy thread or the two CPUs are the same and L2 clusters are known
+    (`sched_balance_find_src_rq`). So a thread that is too big for every CPU does
+    not go to and fro between its cache and the balancing of misfits.
   - NUMA balancing comes first (`get_pref_llc`): a thread whose memory was found
     on another node than that of the preferred cache has no preferred cache. The
     process layer tells the scheduler that node with
@@ -2097,10 +2134,11 @@ pub struct TaskSpec {
   - On a node whose caches differ in size, a process with more memory resident
     than its cache holds prefers the largest cache that its running threads fit
     in, whose best core is not ranked lower and whose biggest CPU is no smaller.
+    The pages in use then have to fit that cache, not the one where a thread runs.
     Not in Linux; `sched/llc_size_bias_pct` of 0 turns it off.
-  - The switch and the values are in `sched/llc_balancing/`. Not taken over:
-    the limit by the pages that NUMA balancing saw in use
-    (`exceed_llc_capacity`).
+  - The switch and the values are in `sched/llc_balancing/`. Linux shows nothing
+    else of this, in neither `sched/debug` nor `/proc/schedstat`, and neither does
+    NARF.
 - Runtime affinity updates are published in a task-identity registry so
   a currently-polled slot cannot miss them. A parked slot whose queue is
   excluded is moved immediately; a running cooperative continuation is
