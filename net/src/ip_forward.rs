@@ -834,13 +834,14 @@ pub(crate) fn ip6_forward_error(
     iface_in: &str,
     packet: &[u8],
     kind: crate::ipv6_stack::Icmp6ErrorKind,
+    mark: u32,
 ) {
     let mut dst = [0u8; 16];
     dst.copy_from_slice(&packet[24..40]);
     let Some(src) = crate::ipv6::addrs::pick_source_in(net_ns_id, iface_in, &dst) else {
         return;
     };
-    let _ = crate::ipv6_stack::send_icmp6_error_in(net_ns_id, iface_in, src, kind, packet);
+    let _ = crate::ipv6_stack::send_marked_error(net_ns_id, iface_in, src, kind, packet, mark);
 }
 
 /// `icmpv6_send` for a packet that has no route: the code for `why`, or `None`
@@ -915,7 +916,7 @@ pub(crate) fn try_forward6_csum(
     let packet = &*packet;
     // `ipv6_rcv`: the first hook comes before the routing decision.
     let first = [crate::netfilter::HookPoint::PreRouting];
-    let Some(ct) = crate::netfilter::ipv6_hooks(
+    let Some(passed) = crate::netfilter::ipv6_hooks(
         net_ns_id,
         &first,
         iface_in,
@@ -930,14 +931,16 @@ pub(crate) fn try_forward6_csum(
         net_ns_id,
         iface_in,
         packet,
-        ct,
+        ct: passed.ct,
+        mark: passed.mark,
         source_routed: false,
     })
 }
 
 /// `ip6_finish_output2` for a transit packet whose next hop is not known:
 /// `frame`, which lacks only the destination MAC, waits for the neighbour. If
-/// that does not answer, the sender is told (`ndisc_error_report`).
+/// that does not answer, the sender is told (`ndisc_error_report`); `mark` is that of the
+/// packet.
 #[inline(never)]
 pub(crate) fn ip6_forward_queue(
     net_ns_id: u64,
@@ -945,6 +948,7 @@ pub(crate) fn ip6_forward_queue(
     egress: alloc::string::String,
     next_hop: [u8; 16],
     mut frame: Vec<u8>,
+    mark: u32,
 ) {
     let Some(src) = crate::ipv6::addrs::pick_source_in(net_ns_id, &egress, &next_hop) else {
         return;
@@ -958,6 +962,7 @@ pub(crate) fn ip6_forward_queue(
                 &iface_in,
                 &frame[ETH_HDR_LEN..],
                 crate::ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(3),
+                mark,
             );
             return;
         };

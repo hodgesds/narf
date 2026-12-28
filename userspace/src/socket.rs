@@ -11412,7 +11412,10 @@ impl SocketFile {
                 // `ping_sendmsg` accepts an ICMP Echo Request including its
                 // eight-byte header. The kernel owns the checksum and echo
                 // identifier; userspace supplies the sequence and payload.
-                if buf.len() < 8 || buf[0] != narf_net::pkt::ICMP_ECHO_REQUEST || buf[1] != 0 {
+                // `ping_supported`: an extended one (RFC 8335) too.
+                let probe = buf.first() == Some(&narf_net::icmp_probe::REQUEST);
+                let echo = probe || buf.first() == Some(&narf_net::pkt::ICMP_ECHO_REQUEST);
+                if buf.len() < 8 || !echo || buf[1] != 0 {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
                 if flags & MSG_OOB != 0 {
@@ -11472,6 +11475,7 @@ impl SocketFile {
                         },
                         priority,
                         route_by: self.route_by(&o),
+                        probe,
                     }
                 };
                 let sent = narf_net::icmp_sock::icmp_echo_send_tstamped(
@@ -11553,8 +11557,8 @@ impl SocketFile {
                         let full_len = 8 + payload.len();
                         let mut reply = Vec::with_capacity(full_len);
                         reply.extend_from_slice(&[
-                            narf_net::pkt::ICMP_ECHO_REPLY,
-                            0,
+                            rx.kind,
+                            rx.code,
                             0,
                             0,
                             (echo.identifier >> 8) as u8,

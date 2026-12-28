@@ -142,6 +142,12 @@ pub struct EchoRxMeta {
     pub tos: u8,
     pub ifindex: u32,
     pub dst: [u8; 4],
+    /// The type and the code of the message: 0 and 0 for an Echo Reply, or those of an
+    /// extended one ([`crate::icmp_probe`]).
+    pub kind: u8,
+    pub code: u8,
+    /// `skb->mark`.
+    pub mark: u32,
     /// `skb->tstamp` (CLOCK_REALTIME nanoseconds) and the driver's
     /// `skb_hwtstamps`, set when the reply is queued (`sock_recv_cmsgs`).
     pub tstamp_ns: i64,
@@ -160,6 +166,8 @@ pub struct EchoSendOpts {
     pub priority: u32,
     /// `sk_mark`, `sk_uid` and `ipc.tos`, by which the rules route the message.
     pub route_by: crate::route::RouteBy,
+    /// An extended echo request (`ICMP_EXT_ECHO`) instead of an echo request.
+    pub probe: bool,
 }
 
 impl EchoSendOpts {
@@ -528,7 +536,11 @@ pub fn icmp_echo_send_tstamped(
     set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
 
     let icmp_off = ETH_HDR_LEN + IPV4_HDR_LEN;
-    frame[icmp_off] = ICMP_ECHO_REQUEST;
+    frame[icmp_off] = if opts.probe {
+        crate::icmp_probe::REQUEST
+    } else {
+        ICMP_ECHO_REQUEST
+    };
     frame[icmp_off + 1] = 0; // code
     frame[icmp_off + 2] = 0; // checksum placeholder
     frame[icmp_off + 3] = 0;
@@ -790,11 +802,11 @@ pub fn on_icmp_rx_csum(
     }
 
     match icmp_type {
-        ICMP_ECHO_REQUEST => {
+        ICMP_ECHO_REQUEST | crate::icmp_probe::REQUEST => {
             // Answer ping requests addressed to us.
-            handle_echo_request(net_ns_id, src_ip, dst_ip, icmp_body, meta.tos);
+            handle_echo_request(net_ns_id, src_ip, dst_ip, icmp_body, &meta);
         }
-        ICMP_ECHO_REPLY => {
+        ICMP_ECHO_REPLY | crate::icmp_probe::REPLY => {
             // Deliver to waiting echo sockets.
             handle_echo_reply(net_ns_id, src_ip, icmp_body, meta);
         }
@@ -823,8 +835,10 @@ fn handle_echo_request(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
     icmp_body: &[u8],
-    tos: u8,
+    meta: &EchoRxMeta,
 ) {
+    use narf_lib::sysctl::ipv4_net::{is_on, NetKey};
+    let tos = meta.tos;
     if icmp_body.len() < 8 {
         return;
     }
@@ -835,8 +849,29 @@ fn handle_echo_request(
         return;
     }
     let identifier = u16::from_be_bytes([icmp_body[4], icmp_body[5]]);
-    let seq = u16::from_be_bytes([icmp_body[6], icmp_body[7]]);
     let payload = &icmp_body[8..];
+    // `icmp_echo`: the rest of the header is as in the request.
+    let mut header = [ICMP_ECHO_REPLY, icmp_body[1], 0, 0];
+    let mut seq = [icmp_body[6], icmp_body[7]];
+    let probe = icmp_body[0] == crate::icmp_probe::REQUEST;
+    if probe {
+        let Some((code, state)) = crate::icmp_probe::answer(net_ns_id, icmp_body) else {
+            return;
+        };
+        header[..2].copy_from_slice(&[crate::icmp_probe::REPLY, code]);
+        seq[1] = state;
+    }
+    // `icmp_reply`: the limit of the host first.
+    let limited = crate::icmp_limit::allows(net_ns_id, header[0], header[1], false);
+    let Some(limited) = limited else {
+        return;
+    };
+    // `IP4_REPLY_MARK`.
+    let mark = if meta.mark != 0 && is_on(net_ns_id, NetKey::FwmarkReflect) {
+        meta.mark
+    } else {
+        0
+    };
 
     // Wave-47: reply via the iface that owns the route to the requester.
     let iface::Ipv4Egress {
@@ -845,11 +880,12 @@ fn handle_echo_request(
         src,
     } = {
         // `icmp_reply`: from the address that was asked, with the type of service
-        // of the request and no mark (`fwmark_reflect` is off).
+        // of the request, and with `fwmark_reflect` its mark.
         let asked = EchoSendOpts {
             src: Some(dst_ip).filter(|ip| iface::is_local_addr_in(net_ns_id, *ip)),
             route_by: crate::route::RouteBy {
                 tos,
+                mark,
                 ..Default::default()
             },
             ..Default::default()
@@ -865,8 +901,12 @@ fn handle_echo_request(
     // emit an ARP request: a dropped packet must cost nothing, or the drop
     // becomes its own amplifier.
     if sysctl::icmp_echo_ignore_broadcasts()
+        && !probe
         && crate::ip_local::is_broadcast_or_multicast_on(&iface.name, dst_ip)
     {
+        return;
+    }
+    if !limited.allows(net_ns_id, src_ip, &iface.name) {
         return;
     }
     // `icmp_reply` runs in the RX path: an unresolved neighbour queues the
@@ -927,12 +967,9 @@ fn handle_echo_request(
     set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
 
     let icmp_off = ETH_HDR_LEN + IPV4_HDR_LEN;
-    frame[icmp_off] = ICMP_ECHO_REPLY;
-    frame[icmp_off + 1] = 0;
-    frame[icmp_off + 2] = 0;
-    frame[icmp_off + 3] = 0;
+    frame[icmp_off..icmp_off + 4].copy_from_slice(&header);
     frame[icmp_off + 4..icmp_off + 6].copy_from_slice(&identifier.to_be_bytes());
-    frame[icmp_off + 6..icmp_off + 8].copy_from_slice(&seq.to_be_bytes());
+    frame[icmp_off + 6..icmp_off + 8].copy_from_slice(&seq);
     if !payload.is_empty() {
         frame[icmp_off + 8..icmp_off + 8 + payload.len()].copy_from_slice(payload);
     }
@@ -1034,6 +1071,8 @@ fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: Ec
             peer: src_ip,
             payload: icmp_body[ICMP_ECHO_HDR_LEN..].to_vec(),
             rx: EchoRxMeta {
+                kind: icmp_body[0],
+                code: icmp_body[1],
                 tstamp_ns: crate::sock_tstamp::now_real_ns(),
                 hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
                 ..meta

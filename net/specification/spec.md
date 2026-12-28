@@ -5308,7 +5308,10 @@ References (public-only, all IETF documents):
   ICMPv4 errors and echo replies have the same limits by
   `net.ipv4.icmp_ratemask` and `icmp_ratelimit`, and with
   `icmp_errors_extension_mask` an error names the device that the packet
-  came in on (RFC 5837). RX answers Echo Requests
+  came in on (RFC 5837). Extended echo requests (RFC 8335) of both families are
+  answered while `net.ipv4.icmp_echo_enable_probe` is on (`icmp_probe`).
+  With `fwmark_reflect` of its family an error or echo reply is routed by the
+  mark that the hooks left the packet with. RX answers Echo Requests
   (RFC 4443 §2.2 source rules) and solicited NS→NA replies (RFC 4861
   §7.2.4, including the DAD-probe multicast reply) through the same
   surface; `ndp::on_ns` returns the reply body plus its IPv6

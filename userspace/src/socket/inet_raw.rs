@@ -28,6 +28,7 @@ impl SocketFile {
                         o.ext.ip_uc_index
                     },
                     route_by: self.route_by(&o),
+                    probe: false,
                 },
                 ttl: o.ip_ttl as u8,
                 tos: o.ip_tos as u8,

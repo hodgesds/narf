@@ -41,6 +41,7 @@ use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use narf_lib::sysctl::neigh6;
 
 use crate::arp_cache::{NeighCont, PendingTable};
+use crate::icmp_probe;
 use crate::ipv6::exthdrs::{self, Chain, Step};
 use crate::ipv6::mib::{self, Icmp6, Ip6, Udp6};
 use crate::ipv6::{anycast, flowlabel, icmp6_sock, icmp_ext, icmp_limit, mcast, mld, ndp, slaac};
@@ -2087,8 +2088,10 @@ fn large_icmp6(net_ns_id: u64, destination: [u8; 16], message: &[u8]) -> Option<
 /// Remember `message` if it is large. An echo reply is not: whoever asked chose
 /// where it goes and what it says.
 fn note_large_icmp6(net_ns_id: u64, destination: [u8; 16], message: &[u8]) {
-    if message.first() == Some(&ICMPV6_ECHO_REPLY)
-        || IPV6_HDR_LEN + message.len() <= crate::pkt_ipv6::ICMPV6_MIN_MTU
+    if matches!(
+        message.first(),
+        Some(&(ICMPV6_ECHO_REPLY | icmp_probe::REPLY6))
+    ) || IPV6_HDR_LEN + message.len() <= crate::pkt_ipv6::ICMPV6_MIN_MTU
     {
         return;
     }
@@ -2519,6 +2522,65 @@ pub fn send_icmp6_error_in(
     kind: Icmp6ErrorKind,
     invoking: &[u8],
 ) -> Result<(), Icmp6SendError> {
+    send_marked_error(net_ns_id, iface_name, src_ip, kind, invoking, 0)
+}
+
+/// `IP6_REPLY_MARK`: what the host answers a packet with the mark `mark` has that mark too
+/// if `net.ipv6.fwmark_reflect` says so.
+fn reply_mark(net_ns_id: u64, mark: u32) -> u32 {
+    if mark != 0 && net6::is_on(net_ns_id, NetKey::FwmarkReflect) {
+        mark
+    } else {
+        0
+    }
+}
+
+/// `icmpv6_route_lookup`: the device that an error from `source` about `invoking`, which came
+/// in on `iface`, leaves by to `destination`, its first hop, and its source: another one if
+/// that was not what the packet was sent to. Without a route, or for an address of the link
+/// alone, it goes back where the packet came from. `None` if a rule wants no such packets.
+fn error_way(
+    net_ns_id: u64,
+    iface: &str,
+    (source, destination): (&[u8; 16], &[u8; 16]),
+    invoking: &[u8],
+    by: crate::route::RouteBy,
+) -> Option<(String, Option<[u8; 16]>, [u8; 16])> {
+    use crate::ipv6::route::{find_in, Flow6, NextHop};
+    let back = || Some((String::from(iface), None, *source));
+    if is_link_local(destination) || crate::ipv6::addrs::is_local_in(net_ns_id, destination) {
+        return back();
+    }
+    let flow = Flow6 {
+        by,
+        src: *source,
+        proto: NEXT_HEADER_ICMPV6,
+        packet: Some(invoking),
+        ..Default::default()
+    };
+    let (out, nexthop) = match find_in(net_ns_id, destination, None, &flow) {
+        Ok(NextHop::Direct(out)) => (out, *destination),
+        Ok(NextHop::Gateway { iface, gateway }) => (iface, gateway),
+        Ok(NextHop::Unreachable) | Err(None) => return back(),
+        Err(Some(_)) => return None,
+    };
+    let mut source = *source;
+    if out != iface && invoking.get(24..40) != Some(&source[..]) {
+        let own = crate::ipv6::addrs::source_for(net_ns_id, &out, destination);
+        source = own.unwrap_or(source);
+    }
+    Some((out, Some(nexthop), source))
+}
+
+/// [`send_icmp6_error_in`] about a packet that had the mark `mark` (`icmp6_send`).
+pub(crate) fn send_marked_error(
+    net_ns_id: u64,
+    iface_name: &str,
+    src_ip: [u8; 16],
+    kind: Icmp6ErrorKind,
+    invoking: &[u8],
+    mark: u32,
+) -> Result<(), Icmp6SendError> {
     if !error_may_originate(kind, invoking) {
         return Err(Icmp6SendError::ErrorSuppressed);
     }
@@ -2537,14 +2599,19 @@ pub fn send_icmp6_error_in(
     }
     let body = kind.body(invoking);
     let body = icmp_ext::append(net_ns_id, iface_name, &body, invoking).unwrap_or(body);
-    let sent = send_icmp6_in(
-        net_ns_id,
-        iface_name,
-        src_ip,
-        dst_ip,
-        &body,
-        crate::ipv6::conf::hop_limit(net_ns_id, iface_name),
-    );
+    let by = crate::route::RouteBy {
+        mark: reply_mark(net_ns_id, mark),
+        ..Default::default()
+    };
+    let way = error_way(net_ns_id, iface_name, (&src_ip, &dst_ip), invoking, by);
+    let (out, nexthop, src_ip) = way.ok_or(Icmp6SendError::NetworkUnreachable)?;
+    let tx = Icmp6TxOpts {
+        by,
+        nexthop,
+        ..Default::default()
+    };
+    let hop_limit = crate::ipv6::conf::hop_limit(net_ns_id, &out);
+    let sent = send_icmp6_prio_in(net_ns_id, &out, src_ip, dst_ip, &body, hop_limit, 0, tx);
     if sent == Err(Icmp6SendError::MessageTooLong) {
         mib::of(net_ns_id, iface_name).icmp(Icmp6::OutErrors);
     }
@@ -2553,13 +2620,14 @@ pub fn send_icmp6_error_in(
 
 /// `icmpv6_send` about `packet`, whole as it came in on `iface` in a frame to `l2_dst`: from
 /// the address that it was sent to, if that is one of this host, an anycast one too, else
-/// from the best one.
+/// from the best one. `mark` is what the hooks left the packet with.
 pub(crate) fn answer_error(
     net_ns_id: u64,
     iface: &str,
     l2_dst: L2Dst,
     kind: Icmp6ErrorKind,
     packet: &[u8],
+    mark: u32,
 ) {
     if l2_dst == L2Dst::Multicast && !kind.allows_multicast_dst() {
         return;
@@ -2575,7 +2643,7 @@ pub(crate) fn answer_error(
         crate::ipv6::addrs::source_for(net_ns_id, iface, &ip.src_ip)
     };
     if let Some(source) = source {
-        let _ = send_icmp6_error_in(net_ns_id, iface, source, kind, packet);
+        let _ = send_marked_error(net_ns_id, iface, source, kind, packet, mark);
     }
 }
 
@@ -2840,11 +2908,11 @@ fn local_input(received: Received<'_>) -> bool {
         &chain.packet,
         csum_unnecessary,
         None,
-    )
-    .is_some();
-    if !passed {
+    );
+    let Some(passed) = passed else {
         return false;
-    }
+    };
+    chain.mark = passed.mark;
     // `ip6_mc_input`: a packet for a group that the device is not in is nobody's.
     let to = chain.dst();
     if to[0] == 0xff && mcast::is_member(net_ns_id, iface, &to, None) == Some(false) {
@@ -2900,6 +2968,7 @@ fn local_input(received: Received<'_>) -> bool {
         fragmented,
         care_of: chain.care_of,
         nhoff: chain.nhoff,
+        mark: chain.mark,
     };
     Chain::within_sec_path(sec_path, || dispatch_l4(net_ns_id, iface, chain.at, ctx))
 }
@@ -3025,6 +3094,8 @@ struct Icmp6ErrorCtx<'a> {
     care_of: Option<usize>,
     /// Where the packet says which protocol it is for.
     nhoff: usize,
+    /// `skb->mark`.
+    mark: u32,
 }
 
 /// `ip6_protocol_deliver_rcu` for the packet of `err_ctx`, whose headers up to `at` are done
@@ -3100,7 +3171,7 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
             // `ICMPV6_UNK_NEXTHDR`.
             let kind = Icmp6ErrorKind::ParameterProblem(1, err_ctx.nhoff as u32);
             let sent = exthdrs::as_sent(whole, err_ctx.care_of);
-            answer_error(net_ns_id, iface, err_ctx.l2_dst, kind, &sent);
+            answer_error(net_ns_id, iface, err_ctx.l2_dst, kind, &sent, err_ctx.mark);
             false
         }
     }
@@ -3206,12 +3277,13 @@ fn handle_udp6(
     // a link-layer multicast/broadcast frame suppresses per
     // §2.4(e.4)/(e.5). Every failure drops silently.
     if !delivered && err_ctx.l2_dst != L2Dst::Multicast {
-        let _ = send_icmp6_error_in(
+        let _ = send_marked_error(
             net_ns_id,
             iface,
             dst_ip,
             Icmp6ErrorKind::DestinationUnreachable(4),
             &exthdrs::as_sent(err_ctx.invoking, err_ctx.care_of),
+            err_ctx.mark,
         );
     }
     true
@@ -3263,12 +3335,11 @@ fn handle_icmp6(
         return true;
     }
     counters.icmp_message(hdr.typ, false);
-    // `rawv6_local_deliver`, to the sockets of the arrival device's namespace.
-    let deliver_raw = || {
-        icmp6_sock::on_rx_on(
-            net_ns_id, ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body,
-        );
-    };
+    // `rawv6_local_deliver`, to the sockets of the arrival device's namespace: before and
+    // whatever the host does about the message.
+    icmp6_sock::on_rx_on(
+        net_ns_id, ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body,
+    );
     match hdr.typ {
         ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_TIME_EXCEEDED | ICMPV6_PARAMETER_PROBLEM => {
             if let Some(invoking_bytes) = body.get(8..) {
@@ -3297,20 +3368,16 @@ fn handle_icmp6(
                 }
             }
             notify_quoted_udp6(net_ns_id, ifindex, src_ip, body);
-            deliver_raw();
             true
         }
         ICMPV6_PACKET_TOO_BIG => {
             update_path_mtu(net_ns_id, iface, ifindex, body);
             notify_quoted_udp6(net_ns_id, ifindex, src_ip, body);
-            deliver_raw();
             true
         }
-        ICMPV6_ECHO_REQUEST => {
+        ICMPV6_ECHO_REQUEST | icmp_probe::REQUEST6 => {
             // Build a matching Echo Reply and transmit it (RFC 4443
             // §4.2: id, sequence and data are echoed unmodified).
-            // Per Linux icmpv6_rcv(): the kernel answers Echo Requests
-            // itself; raw/ping sockets do not see inbound type 128.
             if body.len() < 8 {
                 return false;
             }
@@ -3319,10 +3386,11 @@ fn handle_icmp6(
             if src_ip == [0; 16] || src_ip[0] == 0xff {
                 return true;
             }
-            let id = u16::from_be_bytes([body[4], body[5]]);
-            let seq = u16::from_be_bytes([body[6], body[7]]);
-            let payload = &body[8..];
-            let reply = icmp6_sock::build_echo_reply(id, seq, payload);
+            // An extended one (RFC 8335) asks for a device.
+            let probe = hdr.typ == icmp_probe::REQUEST6;
+            if probe && !icmp_probe::is_on(net_ns_id) {
+                return true;
+            }
             // RFC 4443 §2.2(a)/(b) + §4.2: a unicast request is
             // answered from the address it was sent to; a
             // multicast/anycast request from a unicast address of
@@ -3332,6 +3400,16 @@ fn handle_icmp6(
             };
             if !icmp_limit::allows(net_ns_id, iface, ICMPV6_ECHO_REPLY, &src_ip) {
                 return true;
+            }
+            // The checksum is that of the whole once it leaves.
+            let mut reply = body.to_vec();
+            reply[0] = ICMPV6_ECHO_REPLY;
+            reply[2..4].fill(0);
+            if probe {
+                let Some((code, state)) = icmp_probe::answer(net_ns_id, body) else {
+                    return true;
+                };
+                (reply[0], reply[1], reply[7]) = (icmp_probe::REPLY6, code, state);
             }
             // The reply has the traffic class of the request, and its label if
             // `flowlabel_reflect` says so.
@@ -3343,6 +3421,10 @@ fn handle_icmp6(
                     asked
                 } else {
                     asked & !flowlabel::MASK
+                },
+                by: crate::route::RouteBy {
+                    mark: reply_mark(net_ns_id, ctx.mark),
+                    ..Default::default()
                 },
                 ..Default::default()
             };
@@ -3356,10 +3438,7 @@ fn handle_icmp6(
             }
             true
         }
-        ICMPV6_ECHO_REPLY => {
-            deliver_raw();
-            true
-        }
+        ICMPV6_ECHO_REPLY => true,
         ICMPV6_NEIGHBOR_SOLICITATION | ICMPV6_NEIGHBOR_ADVERTISEMENT | ICMPV6_REDIRECT
             if !from_link =>
         {
@@ -3407,12 +3486,11 @@ fn handle_icmp6(
             // `ndisc_router_discovery`: a device whose `accept_ra` is off
             // takes no router, route, prefix or MTU from the RA
             // (`ipv6_accept_ra`). NetworkManager turns it off on the
-            // devices it manages and reads the RA itself, from the raw
-            // socket below.
+            // devices it manages and reads the RA itself, from a raw
+            // socket.
             if from_link {
                 take_advertisement(net_ns_id, iface, src_ip, body);
             }
-            deliver_raw();
             true
         }
         ICMPV6_ROUTER_SOLICITATION => {
@@ -3420,7 +3498,6 @@ fn handle_icmp6(
             if from_link {
                 ndp::on_rs_in(net_ns_id, iface, src_ip, body);
             }
-            deliver_raw();
             true
         }
         ICMPV6_REDIRECT => {
@@ -3434,7 +3511,6 @@ fn handle_icmp6(
             if asked && router_alert(ctx.invoking) == Some(0) {
                 mcast::heard_query(net_ns_id, iface, body);
             }
-            deliver_raw();
             true
         }
         mld::REPORT_V1 => {
@@ -3447,13 +3523,9 @@ fn handle_icmp6(
                 addr.copy_from_slice(group);
                 mcast::heard_report(net_ns_id, iface, &addr);
             }
-            deliver_raw();
             true
         }
-        _ => {
-            deliver_raw();
-            true
-        }
+        _ => true,
     }
 }
 

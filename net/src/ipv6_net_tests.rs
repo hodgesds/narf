@@ -74,6 +74,15 @@ pub(crate) fn link_local(last: u8) -> [u8; 16] {
     a
 }
 
+/// How many IPv4 packets with the protocol ICMP were sent since the last look.
+pub(crate) fn icmp4_sent() -> usize {
+    let frames = core::mem::take(&mut *SENT.lock());
+    let icmp = |frame: &&Vec<u8>| {
+        frame[12..14] == [8, 0] && frame.get(ETH_HDR_LEN + 9) == Some(&crate::pkt::IP_PROTO_ICMP)
+    };
+    frames.iter().filter(icmp).count()
+}
+
 /// Run `body` with a new namespace `net` that has the devices `names`, each up, with an
 /// address `global(<its place>, 1)` of 64 bits and the neighbour `global(<its place>, 2)`.
 pub(crate) fn with_net(net: u64, names: &[&str], body: impl FnOnce(u64) -> Outcome) -> TestResult {
@@ -280,6 +289,44 @@ fn errors_are_limited_for_each_destination() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_net", errors_are_limited_for_each_destination);
+
+/// `icmpv6_rcv`, `icmpv6_echo_reply`: an extended echo request (RFC 8335) is answered with the
+/// state of the device that it names, while `net.ipv4.icmp_echo_enable_probe` is on. An echo
+/// reply has the code of the request.
+fn extended_echo_requests_are_answered() -> TestResult {
+    const NAME: &str = "v6net-probe";
+    with_net(0x7636_00b5, &[NAME], |net| {
+        let (from, ours) = (global(0, 2), global(0, 1));
+        let ask = |kind: u8, code: u8, rest: &[u8]| {
+            let mut body = alloc::vec![kind, code, 0, 0, 0, 7, 3, 1];
+            body.extend_from_slice(rest);
+            let sum = ipv6_stack::icmp6_checksum(from, ours, &body);
+            body[2..4].copy_from_slice(&sum.to_be_bytes());
+            let _ = ipv6_stack::rx_frame_csum(net, NAME, &packet(from, ours, 58, &body), false);
+            let answer = sent().pop()?;
+            let right = ipv6_stack::icmp6_checksum(ours, from, &answer[IPV6_HDR_LEN..]) == 0;
+            right.then(|| answer[IPV6_HDR_LEN..].to_vec())
+        };
+        // By the number of the device.
+        let mut object = alloc::vec![0x20, 0, 0, 0, 0, 8, 3, 2];
+        object.extend_from_slice(&iface::ifindex_of(NAME).unwrap_or(0).to_be_bytes());
+        if ask(160, 0, &object).is_some() {
+            return Err("a probe is answered although icmp_echo_enable_probe is off");
+        }
+        ipv4_net::set(net, ipv4_net::NetKey::IcmpEchoEnableProbe, 1);
+        let answer = ask(160, 0, &object).ok_or("a probe is not answered")?;
+        // Up, with an IPv6 address and no IPv4 one.
+        if answer[..2] != [161, 0] || answer[4..8] != [0, 7, 3, 0b101] || answer[8..] != object {
+            return Err("the answer to a probe does not say what state the device is in");
+        }
+        let echo = ask(128, 5, b"narf").ok_or("an echo request is not answered")?;
+        if echo[..2] != [129, 5] || echo[4..] != [0, 7, 3, 1, b'n', b'a', b'r', b'f'] {
+            return Err("an echo reply is not what the request was");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_net", extended_echo_requests_are_answered);
 
 /// `icmp6_ext_append`: with `errors_extension_mask` an error has 128 bytes of the packet and
 /// then the number, an address, the name and the MTU of the device that this came in on.

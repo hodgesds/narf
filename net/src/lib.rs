@@ -140,6 +140,7 @@ pub mod http;
 pub mod http2;
 mod icmp_ext4;
 pub mod icmp_limit;
+pub mod icmp_probe;
 pub mod icmp_sock;
 pub mod iface;
 pub mod ifaddr;

@@ -37,6 +37,8 @@ pub(crate) struct Transit<'a> {
     pub(crate) packet: &'a [u8],
     /// The flow that the first hook found it to be of.
     pub(crate) ct: Option<CtRef<[u8; 16]>>,
+    /// The mark that it left the hook with (`skb->mark`).
+    pub(crate) mark: u32,
     /// A routing header has sent it here (`opt->srcrt`).
     pub(crate) source_routed: bool,
 }
@@ -81,14 +83,16 @@ pub(crate) fn forward(transit: Transit<'_>) -> bool {
         iface_in,
         packet,
         ref ct,
+        mark,
         source_routed,
     } = transit;
     let counters = mib::of(net_ns_id, iface_in);
     let (src, dst) = (addr_at(packet, 8), addr_at(packet, 24));
-    let tell = |kind| ipf::ip6_forward_error(net_ns_id, iface_in, packet, kind);
+    let tell = |kind| ipf::ip6_forward_error(net_ns_id, iface_in, packet, kind, mark);
     // An address of the link alone is on the one that the packet came from.
     let scope = ndp::is_link_local(&dst).then_some(iface_in);
-    let flow = Flow6::received(iface_in, packet);
+    let mut flow = Flow6::received(iface_in, packet);
+    flow.by.mark = mark;
     let found = match route::find_in(net_ns_id, &dst, scope, &flow) {
         Ok(NextHop::Direct(iface)) => Ok((iface, dst)),
         Ok(NextHop::Gateway { iface, gateway }) => Ok((iface, gateway)),
@@ -208,7 +212,7 @@ pub(crate) fn forward(transit: Transit<'_>) -> bool {
     };
     if mac.is_none() {
         ipf::IP6_FORWARD_NEIGH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-        ipf::ip6_forward_queue(net_ns_id, iface_in, egress_name, next_hop, frame);
+        ipf::ip6_forward_queue(net_ns_id, iface_in, egress_name, next_hop, frame, mark);
         return true;
     }
     if iface::send_on(&egress_name, &frame).is_ok() {

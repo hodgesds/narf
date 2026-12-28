@@ -97,6 +97,8 @@ pub(crate) struct Chain<'a> {
     pub(crate) care_of: Option<usize>,
     /// What IPsec's states for mobility say of it, if it met any.
     pub(crate) sec_path: Option<Box<SecPath>>,
+    /// The mark that the hooks left it with (`skb->mark`).
+    pub(crate) mark: u32,
     /// A routing header has been done with (`opt->srcrt`).
     routed: bool,
 }
@@ -134,6 +136,7 @@ impl<'a> Chain<'a> {
             at: IPV6_HDR_LEN,
             care_of: None,
             sec_path: None,
+            mark: 0,
             routed: false,
         }
     }
@@ -205,6 +208,7 @@ impl<'a> Chain<'a> {
             self.l2_dst,
             kind,
             &self.as_sent(),
+            self.mark,
         );
     }
 
@@ -476,6 +480,7 @@ impl<'a> Chain<'a> {
             iface_in: self.iface,
             packet: &self.packet,
             ct: None,
+            mark: self.mark,
             source_routed: self.routed,
         };
         Self::within_sec_path(self.sec_path.take(), || forward(transit));
