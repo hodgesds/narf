@@ -4171,43 +4171,21 @@ impl E1000 {
     /// Linux `e1000_get_wol` of e1000e and of e1000: the supported and the
     /// armed `WAKE_*` options. Only an e1000e wakes on a link change.
     pub fn wol(&self) -> (u32, u32) {
-        use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
         let wake = *self.wake.lock();
         let can_wake = self.can_wake();
-        let frames = WAKE_UCAST | WAKE_MCAST | WAKE_BCAST | WAKE_MAGIC;
-        let supported = if sleep::Part::of(self.did).is_some() {
-            if !can_wake {
-                return (0, 0);
-            }
-            frames | WAKE_PHY
+        if sleep::Part::of(self.did).is_none() {
+            self.classic().wol(wake.eeprom_wol, can_wake, wake.wufc)
+        } else if can_wake {
+            let supported = wol::WAKE_FRAMES | crate::wake::WAKE_PHY;
+            (supported, wol::options(wake.wufc))
         } else {
-            if self.classic().excluded(wake.eeprom_wol) {
-                return (0, 0);
-            }
-            if !can_wake {
-                return (frames, 0);
-            }
-            frames
-        };
-        let mut wolopts = 0;
-        for (filter, option) in [
-            (sleep::WUFC_EX, WAKE_UCAST),
-            (sleep::WUFC_MC, WAKE_MCAST),
-            (sleep::WUFC_BC, WAKE_BCAST),
-            (sleep::WUFC_MAG, WAKE_MAGIC),
-            (sleep::WUFC_LNKC, WAKE_PHY),
-        ] {
-            if wake.wufc & filter != 0 {
-                wolopts |= option;
-            }
+            (0, 0)
         }
-        (supported, wolopts)
     }
 
     /// Linux `e1000_set_wol` of e1000e and of e1000: the next system sleep
     /// arms these.
     pub fn set_wol(&self, wolopts: u32) -> Result<(), i32> {
-        use crate::wake::{WAKE_BCAST, WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
         const EOPNOTSUPP: i32 = 95;
         let (supported, _) = self.wol();
         if supported == 0 || !self.can_wake() {
@@ -4218,18 +4196,7 @@ impl E1000 {
         if wolopts & !supported != 0 {
             return Err(EOPNOTSUPP);
         }
-        let mut wufc = 0;
-        for (option, filter) in [
-            (WAKE_UCAST, sleep::WUFC_EX),
-            (WAKE_MCAST, sleep::WUFC_MC),
-            (WAKE_BCAST, sleep::WUFC_BC),
-            (WAKE_MAGIC, sleep::WUFC_MAG),
-            (WAKE_PHY, sleep::WUFC_LNKC),
-        ] {
-            if wolopts & option != 0 {
-                wufc |= filter;
-            }
-        }
+        let wufc = wol::filters(wolopts);
         let function = {
             let mut wake = self.wake.lock();
             wake.wufc = wufc;

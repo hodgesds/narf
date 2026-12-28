@@ -27,6 +27,9 @@ const PFGEN_CTRL: u64 = 0x0009_2400;
 const GLGEN_RSTCTL: u64 = 0x000B_8180;
 const GLGEN_RSTAT: u64 = 0x000B_8188;
 const GLNVM_ULD: u64 = 0x000B_6008;
+const GLNVM_SRCTL: u64 = 0x000B_6110;
+const PFPM_APM: u64 = 0x000B_8080;
+const PFPM_WUFC: u64 = 0x0006_B400;
 const PF_FUNC_RID: u64 = 0x0009_C000;
 const PFLAN_QALLOC: u64 = 0x001C_0400;
 const PF_ATQBAL: u64 = 0x0008_0000;
@@ -91,6 +94,8 @@ struct Fw {
     opcodes: Vec<u16>,
     driver_name: Vec<u8>,
     filters: Vec<[u8; 6]>,
+    /// `mac_address_write`: the flags, and the address in its two parts.
+    mac_writes: Vec<(u16, u16, u32)>,
     vsi: Vec<u8>,
     link_up: bool,
     auto_tx: bool,
@@ -230,7 +235,16 @@ fn firmware(m: &Model, fw: &mut Fw, desc: &mut [u8; 32]) {
             desc[16 + 3] = 0x08;
             desc[16 + 4] = u8::from(fw.link_up);
         }
-        0x0003 | 0x0110 | 0x0605 => {}
+        0x0108 => fw.mac_writes.push((
+            le16(&desc[16..18]),
+            le16(&desc[18..20]),
+            u32::from_le_bytes(desc[20..24].try_into().unwrap()),
+        )),
+        // nvm_read: no word disables Wake-on-LAN, and it is no OCP card.
+        0x0701 => data(2).fill(0),
+        // debug_read_register: no port of PRTGEN_CNF is disabled.
+        0xff03 => desc[28..32].fill(0),
+        0x0003 | 0x0008 | 0x0009 | 0x0110 | 0x0605 => {}
         other => panic!("unexpected admin command {other:#x}"),
     }
     desc[0..2].copy_from_slice(&(flags | AQ_DD | AQ_CMP).to_le_bytes());
@@ -331,6 +345,10 @@ fn on_write(m: &mut Model, bar: u64, off: u64, value: u32) {
             fw.tx_head = 0;
             fw.rx_next = 0;
         }
+        // A word of shadow RAM: DONE, and 0 in GLNVM_SRDATA.
+        GLNVM_SRCTL => {
+            m.regs.insert((BAR, off), value | (1 << 31));
+        }
         PF_ATQH => fw.atq_head = value,
         PF_ATQT => run_atq(m, fw, value),
         PF_ARQH => fw.arq_head = value,
@@ -385,8 +403,15 @@ fn setup() {
     m.bar_len = 4 << 20;
     m.write_hook = Some(on_write);
     m.read_hook = Some(on_read);
+    power_on(&mut m);
+}
+
+/// The registers of a PF that just got its power: what the NVM loads.
+fn power_on(m: &mut Model) {
+    m.regs.retain(|&(bar, _), _| bar != BAR);
     for (reg, value) in [
         (GLNVM_ULD, 0x18),
+        (GLNVM_SRCTL, 1 << 31),
         (GLGEN_RSTCTL, 1),
         (PF_FUNC_RID, PF_ID),
         (
@@ -441,7 +466,39 @@ fn sent() -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn module_probe_datapath_and_recovery() {
+fn module_matches_linux_i40e() {
+    probe_datapath_and_recovery();
+    x722_firmware_wakes_on_magic_packets();
+}
+
+/// An X722 has its firmware look for the magic packet
+/// (`i40e_enable_mc_magic_wake`), before the admin queue goes.
+fn x722_firmware_wakes_on_magic_packets() {
+    *hw::MODEL.lock().unwrap() = Model::default();
+    setup();
+    hw::MODEL.lock().unwrap().device = 0x37d0;
+    assert_eq!(crate::module_probe::register(), 0);
+    assert_eq!(hw::probe(TOKEN + 1), 0);
+    assert_eq!(hw::wol(), (0x20, 0x20));
+    fw(|fw| fw.opcodes.clear());
+    assert_eq!(hw::suspend(), 0);
+    fw(|fw| {
+        assert_eq!(fw.opcodes, [0x0108u16, 0x0108, 0x0003]);
+        // LAA_WOL, then MC_MAG_EN | WOL_PRESERVE_ON_PFR | UPDATE_MC_MAG.
+        assert_eq!(
+            fw.mac_writes,
+            [
+                (0x4000u16, 0x001bu16, 0x21aa_bbccu32),
+                (0xc300, 0x001b, 0x21aa_bbcc)
+            ]
+        );
+    });
+    assert_eq!((reg(PFPM_APM), reg(PFPM_WUFC)), (1, 2));
+    assert_eq!(hw::resume(), 0);
+    crate::module_probe::exit();
+}
+
+fn probe_datapath_and_recovery() {
     setup();
     assert_eq!(crate::module_probe::register(), 0);
 
@@ -463,12 +520,13 @@ fn module_probe_datapath_and_recovery() {
         assert_eq!(fw.pf_resets, 0);
         // get_version, driver_version, clear_pxe_mode, MAC read, switch,
         // VSI read, VLAN update, queue-map update, VSI re-read, filters,
-        // link restart, link status.
+        // link restart, link status; then the NVM word on Wake-on-LAN, with
+        // the NVM owned, and the four ports.
         assert_eq!(
             fw.opcodes,
             [
                 0x0001u16, 0x0002, 0x0110, 0x0107, 0x0200, 0x0212, 0x0211, 0x0211, 0x0212, 0x0250,
-                0x0250, 0x0605, 0x0607
+                0x0250, 0x0605, 0x0607, 0x0008, 0x0009, 0xff03, 0xff03, 0xff03, 0xff03
             ]
         );
         assert_eq!(fw.driver_name, b"narf-i40e");
@@ -677,13 +735,62 @@ fn module_probe_datapath_and_recovery() {
     assert_eq!(received(), [back]);
     assert_eq!(hw::MODEL.lock().unwrap().tx_completed, 4);
 
+    // A sleep tears the PF down and arms the magic packet, which i40e_probe
+    // switched on (i40e_io_suspend); resume resets and rebuilds the PF.
+    assert_eq!(hw::wol(), (0x20, 0x20));
+    assert_eq!(hw::MODEL.lock().unwrap().wakeup, Some(true));
+    assert_eq!(hw::set_wol(0x01), -95, "magic packet only");
+    fw(|fw| fw.opcodes.clear());
+    assert_eq!(hw::suspend(), 0);
+    assert_eq!(hw::transmit(TOKEN, &frame(0xb0, 60)), -100);
+    fw(|fw| {
+        assert_eq!(fw.opcodes, [0x0003u16], "the firmware arms by itself");
+        assert_eq!(fw.pf_resets, 1);
+        fw.opcodes.clear();
+    });
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert_eq!((rd(&m, PFPM_APM), rd(&m, PFPM_WUFC)), (1, 2));
+        assert_eq!(rd(&m, QTX_ENA0) & QENA_REQ, 0);
+        assert_eq!(rd(&m, QRX_ENA0) & QENA_REQ, 0);
+        assert_eq!(rd(&m, PFINT_ICR0_ENA), 0);
+        assert_eq!(rd(&m, PFHMC_SDDATALOW), 0, "SD 0 invalidated");
+        assert_eq!(rd(&m, PF_ATQBAL), 0);
+        assert!(!m.carrier);
+        power_on(&mut m);
+    }
+    assert_eq!(hw::resume(), 0);
+    fw(|fw| {
+        assert_eq!(fw.pf_resets, 2);
+        assert_eq!(fw.opcodes.first(), Some(&0x0001u16));
+    });
+    assert_eq!((reg(PFPM_APM), reg(PFPM_WUFC)), (0, 0));
+    assert_eq!(reg(QTX_ENA0), QENA_REQ | QENA_STAT);
+    assert_eq!(reg(PFINT_ICR0_ENA), 0x4439_0000);
+    assert_eq!(reg(PFINT_DYN_CTL0), 0x1B);
+    let _ = hw::poll(TOKEN);
+    let woken = frame(0xba, 60);
+    assert_eq!(hw::transmit(TOKEN, &woken), 0);
+    assert_eq!(sent(), [woken.clone()]);
+    inject(&woken, RXD_DD | RXD_EOF);
+    let _ = hw::poll(TOKEN);
+    assert_eq!(received(), [woken]);
+    assert_eq!(hw::MODEL.lock().unwrap().tx_completed, 5);
+
+    // With the magic packet off nothing is armed.
+    assert_eq!(hw::set_wol(0), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().wakeup, Some(false));
+    assert_eq!(hw::suspend(), 0);
+    assert_eq!((reg(PFPM_APM), reg(PFPM_WUFC)), (0, 0));
+    assert_eq!(hw::resume(), 0);
+
     // Unload: queues stopped, firmware told, SD invalidated, PF reset and
     // bus mastering off before the DMA mappings are released.
     fw(|fw| fw.opcodes.clear());
     crate::module_probe::exit();
     fw(|fw| {
         assert_eq!(fw.opcodes, [0x0003u16]);
-        assert_eq!(fw.pf_resets, 2);
+        assert_eq!(fw.pf_resets, 4);
     });
     let m = hw::MODEL.lock().unwrap();
     assert!(!m.retain);

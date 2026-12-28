@@ -643,7 +643,8 @@ powers the link down). The ethtool surface is a driver-local read struct
 parameters, WoL, RSS sizes, live RX/TX counters). ethtool sets the WoL
 filters that the suspend program arms (`igb_set_wol`); the port-A-or-APME
 gate, the 82576 and I350 NVM words and the I350 boards that start with WoL
-off are `igb/nvm.rs`.
+off are `igb/nvm.rs`. `sleep.rs` holds the filters and the suspend program;
+`igb.ko` compiles both files too.
 Suspend masks interrupts, disables queue 0, and arms WoL or stops DMA and
 powers the PHY down; resume clears WUS, programs the station address, the
 link settings, the VLAN filter and the rings again, for D3 may have reset
@@ -830,10 +831,10 @@ frame itself and builds its descriptors from the shared builders.
   programs `WOL_CTRL` via `atl1c_power_saving` (magic + link-change, with the
   AR8161 rev 0xc1 pattern quirk), off at first, and its resume powers the PHY
   again. vmxnet3 hands the device a filter for its address, one for an ARP
-  request, and the magic packet (`Vmxnet3_PMConf`), off at first. `tg3.ko`
-  has the magic packet, as the board's configuration says at first. The
-  built-in tg3 has no Wake-on-LAN: it brings the chip no further than its
-  reset. The e1000e parts (82574L, I217, I218, I219) follow
+  request, and the magic packet (`Vmxnet3_PMConf`), off at first. tg3 has
+  the magic packet on a BCM5750, 5752, 5755 or 5787, as the board's
+  configuration says at first. The other Tigon3 chips have no Wake-on-LAN: the
+  driver brings them no further than their reset. The e1000e parts (82574L, I217, I218, I219) follow
   `e1000_sleep.rs`, see 3.3. On a classic 8254x `e1000_wol.rs` reads the
   serial EEPROM, whose wake bit chooses the magic packet at probe. It arms
   WUC/WUFC for unicast, multicast, broadcast and magic frames. ethtool cannot
@@ -1002,7 +1003,10 @@ igb, the RTL8126 and RTL8127, r8169 and atl1c through their bring-up
 program, i40e through its recovery pump when the Admin Queue base is gone,
 the RTL8139 through `rtl8139_hw_start`, vmxnet3 by a reset and `ACTIVATE_DEV`,
 mlx4 by a reset of the function and its whole bring-up, mlx5 by its whole
-bring-up after a suspend that tore the HCA down.
+bring-up after a suspend that tore the HCA down. GENET is a platform device
+without a bus state of its own: `genet/src/engine.rs` stops the MAC and its DMA
+and powers the PHY down, and resume runs the bring-up program. It has no
+Wake-on-LAN, as in Linux on the BCM2711, whose node lacks the interrupt for it.
 Between the two callbacks the receive pumps, the link sampling and the
 transmit watchdogs touch no register.
 
@@ -1032,8 +1036,17 @@ K1 stays off.
 A loadable driver on the shared platform (`module_platform.rs`) answers
 `Nic::sleeps` and has `Nic::suspend` and `Nic::resume`. The platform registers
 the callback, waits for the passes that run, stops the transmit queue, and keeps
-polling, transmits and ethtool out until the device is back. `mlx4_en.ko`,
-`mlx5_core.ko`, `rtl8139.ko`, `tg3.ko` and `vmxnet3.ko` do it.
+polling, transmits and ethtool out until the device is back. A driver that
+answers `Nic::wake_on_lan` gets the two ethtool operations and the wake flag of
+its function (`module_wake.rs`). `atheros.ko`, `forcedeth.ko`, `genet.ko`
+(without Wake-on-LAN), `i40e.ko`, `igb.ko`, `mlx4_en.ko`, `mlx5_core.ko`,
+`rtl8139.ko`, `tg3.ko` and `vmxnet3.ko` do it. `aqc1xx.ko` registers the whole
+`aq_pm_ops` with `narf_pci_pm_register`. A driver with a datapath of its own, `e1000.ko`, `igc.ko` or `ixgbe.ko`,
+registers the callback itself (`module_sleep.rs`): it lets no new pass start,
+asks to be called again while one runs, and holds them all for the time of the
+call. When igc does not stop, both builds start the port again and refuse the
+sleep. Both start with the magic packet on, as `igc_probe` does. `e1000.ko`
+asks the EEPROM of its 82540EM, as the built-in driver does.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 
@@ -1211,9 +1224,12 @@ queue instead of failing the device. Unload stops the engines, restores
 the MAC and PHY, releases the semaphore, disables MSI and clears bus
 mastering; the receiver is not restarted (unlike `nv_close`), and DMA is
 released only when the engines are verifiably off and the management
-unit does not share the MAC. Not covered: checksum/TSO/VLAN offloads,
-statistics, WoL and power management, MSI-X, INTx, forced speed and
-ethtool paths, jumbo frames, the per-gear backoff seed tables and
+unit does not share the MAC. `nv_suspend` stops the device but leaves the
+receiver on with the station filter, saves the registers and `nv_resume`
+writes them back before it opens the device again; `nv_set_wol` arms the
+magic packet, with the words of `src/wol.rs`, which both builds compile. Not
+covered: checksum/TSO/VLAN offloads, statistics, MSI-X, INTx, forced speed
+and its ethtool paths, jumbo frames, the per-gear backoff seed tables and
 dynamic interrupt moderation. Host KABI-model coverage is
 `src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
 real `.ko`, checks its 40 match rows and probe rejection, and unloads it.
@@ -1235,7 +1251,11 @@ single-buffer descriptors with MTU 1500 (1522-byte frames). RX cleaning is
 serialized between the poller and the synchronous drain callback. A TX
 timeout resets the TX queue in place; a fatal cause, AQ timeout or failed
 queue reset rebuilds the PF, and only a failed rebuild marks the device
-dead. RSS/multi-queue, offloads, VLAN, MTU changes, SR-IOV, DCB, PTP and PM
+dead. A sleep tears the PF down as before a reset, arms the magic packet in
+the firmware (X722) and in the PFPM registers (`i40e_io_suspend`), and resume
+resets and rebuilds the PF; which port may wake comes from `i40e/nvm.rs`, the
+rest from `i40e/wol.rs`, both compiled from the built-in sources.
+RSS/multi-queue, offloads, VLAN, MTU changes, SR-IOV, DCB and PTP
 are built-in only. The module is licensed GPL-2.0-only because it compiles
 GPL-2.0-only built-in files.
 
@@ -1329,7 +1349,9 @@ ids (`BUILTIN_ONLY_DEV_IDS`) and leaves the 82599/X540 ids to the module.
 The two sets partition the built-in match table; the
 `smoke_ixgbe_link_mac_family_table` kernel test checks that no id is in both and
 none is in neither. The x86_64 release kernel selects the feature and
-`packaging/release-modules.toml` autoloads `ixgbe.ko`.
+`packaging/release-modules.toml` autoloads `ixgbe.ko`. The module sleeps with
+`ixgbe/pm.rs` and `ixgbe/wol.rs` of the built-in driver, resets the MAC on
+resume and runs the program of its probe again with empty rings.
 
 ### Wired module bring-up (atl1c)
 
@@ -1366,24 +1388,30 @@ TX ring stalled for 5 s rebuild the chip with TX admissions quiesced
 (`atl1c_common_task`). Unload disables interrupts, resets the MAC,
 restores the address, powers the PHY down, releases INTx and clears bus
 mastering; DMA retention is dropped only when the MAC and its queues are
-verifiably stopped. Checksum/TSO/VLAN offloads, multicast filter lists,
-jumbo frames, MSI, ASPM, WoL and PM are built-in only or not covered.
+verifiably stopped. A sleep follows `atl1c_suspend` and `atl1c_resume`, with the words of
+`src/wol.rs`, which both builds compile: without a filter the PHY loses its
+power; with the magic packet or the link change armed it takes the partner's
+slowest mode, and the receiver stays on. Checksum/TSO/VLAN offloads, multicast
+filter lists, jumbo frames, MSI and ASPM are built-in only or not covered.
 Host KABI-model coverage is `src/module_tests.rs`; the
 `modules/e2e/wired` kernel smoke loads the real `.ko`, checks its six
 match rows and probe rejection, and unloads it.
 
 ### Wired module bring-up (tg3)
 
-`narf-drivers-net-tg3` exposes `register() -> i32` and, under
-`--no-default-features --features module`, compiles
-`src/module_probe.rs` over `drivers/net/module_platform.rs`; the built-in
-`tg3.rs` path is unchanged. The facade feature `tg3-module-only`
-suppresses the built-in PCI registration. The module claims the 20
+`narf-drivers-net-tg3` exposes `register() -> i32`. Both builds run the chip
+code of `src/datapath.rs` and `src/power.rs`. What that needs of the system is
+`src/host_module.rs` in `tg3.ko`, over `drivers/net/module_platform.rs`, and
+`src/host_builtin.rs` in the kernel. `src/module_probe.rs` and `src/netdev.rs`
+are the interface, the interrupt and the probe of each. The facade feature
+`tg3-module-only` suppresses the built-in PCI registration. The code runs the 20
 `tg3_pci_tbl` rows of the BCM5750, 5752, 5755 and 5787 families and
 refuses, with `-ENODEV`, any other ASIC revision read from
 `MISC_HOST_CTRL`, the 5750 A0, and boards whose SRAM configuration names
-a SerDes PHY or APE firmware. Vendor config dwords (`MISC_HOST_CTRL`,
-`PCISTATE`) go through `narf_pci_config_read32`/`_write32`; PCI command
+a SerDes PHY or APE firmware. The built-in driver has `Tg3Nic` for those, and
+for the other chips of its table: it resets the chip and starts none of its
+engines, so a sleep finds nothing to stop. In the module, vendor config dwords
+(`MISC_HOST_CTRL`, `PCISTATE`) go through `narf_pci_config_read32`/`_write32`; PCI command
 bits through `narf_pci_command`. The PCI Express device control and
 status writes of `tg3_chip_reset` are not issued, because the kernel owns
 that capability. NIC SRAM (bootcode mailboxes, ring control blocks) is
@@ -1408,7 +1436,7 @@ signatures. Unload halts the chip, releases INTx and clears bus
 mastering; DMA buffers are released only when the DMA engines and bus
 mastering read back off.
 
-A system sleep (`module_power.rs`) follows `tg3_suspend` and
+A system sleep (`power.rs`) follows `tg3_suspend` and
 `tg3_power_down_prepare`: the chip is halted, and the PHY offers no gigabit
 unless the board can feed it from the auxiliary supply. With Wake-on-LAN the MAC
 looks for a magic packet, the PHY stays on and an add-in card changes to the
@@ -1419,6 +1447,8 @@ Wake-on-LAN starts on, and ethtool changes it (`tg3_get_wol`,
 management are not covered. Host KABI-model coverage is
 `src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
 real `.ko`, checks its match rows and probe rejection, and unloads it.
+`src/netdev_tests.rs` is a kernel test of the built-in driver over a register
+model.
 
 ### Wired module bring-up (mlx5)
 

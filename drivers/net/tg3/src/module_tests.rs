@@ -21,8 +21,6 @@ const PHY: u64 = 101;
 const CONFIG: u64 = 102;
 const COUNTERS: u64 = 103;
 const CHIP_RESETS: u64 = 0;
-/// `device_set_wakeup_enable` as the driver left it.
-const WAKEUP: u64 = 4;
 
 /// BCM5751 A1: ASIC 5750, chip revision id 0x4001.
 const MISC_5751: u32 = 0x4001_0000;
@@ -53,70 +51,6 @@ extern "C" fn narf_pci_config_write32(_: u64, offset: u16, value: u32) -> i32 {
         .regs
         .insert((CONFIG, u64::from(offset)), value);
     0
-}
-
-/// `CtlFn` of the control ABI.
-type Ethtool = extern "C" fn(u64, u32, *const u8, usize, *mut u8, usize, *mut usize) -> i32;
-static ETHTOOL: std::sync::Mutex<Option<(Ethtool, u64)>> = std::sync::Mutex::new(None);
-
-#[unsafe(no_mangle)]
-extern "C" fn narf_netif_set_ethtool_callback(
-    _: u64,
-    _: u32,
-    version: u32,
-    callback: usize,
-    cookie: u64,
-    _: *const u8,
-    names: usize,
-) -> i32 {
-    assert_eq!((version, names), (2, 0));
-    // SAFETY: the driver passes a function of this signature.
-    let callback = unsafe { core::mem::transmute::<usize, Ethtool>(callback) };
-    *ETHTOOL.lock().unwrap() = Some((callback, cookie));
-    0
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn narf_pci_pm_op(_: u64, op: u32, arg: u32) -> i32 {
-    assert_eq!(op, 4, "device_set_wakeup_enable");
-    let mut m = hw::MODEL.lock().unwrap();
-    m.regs.insert((COUNTERS, WAKEUP), arg);
-    0
-}
-
-/// `ETH_OP_WOL`: the supported and the armed options.
-fn wol() -> (u32, u32) {
-    let (callback, cookie) = ETHTOOL.lock().unwrap().unwrap();
-    let (mut reply, mut len) = ([0u8; 32], 0);
-    let rc = callback(
-        cookie,
-        26,
-        core::ptr::null(),
-        0,
-        reply.as_mut_ptr(),
-        reply.len(),
-        &mut len,
-    );
-    assert_eq!((rc, len), (0, 16));
-    let word = |at: usize| u32::from_ne_bytes(reply[at..at + 4].try_into().unwrap());
-    (word(0), word(4))
-}
-
-/// `ETH_OP_SET_WOL`.
-fn set_wol(wolopts: u32) -> i32 {
-    let (callback, cookie) = ETHTOOL.lock().unwrap().unwrap();
-    let mut info = [0u8; 16];
-    info[4..8].copy_from_slice(&wolopts.to_ne_bytes());
-    let mut len = 0;
-    callback(
-        cookie,
-        27,
-        info.as_ptr(),
-        info.len(),
-        core::ptr::null_mut(),
-        0,
-        &mut len,
-    )
 }
 
 /// tg3 register side effects: the PCI memory window onto NIC SRAM, the
@@ -445,14 +379,14 @@ fn module_datapath_matches_linux_tg3() {
 
     // tg3_get_wol and tg3_set_wol: the magic packet, off on this board.
     const WAKE_MAGIC: u32 = 0x20;
-    assert_eq!(wol(), (WAKE_MAGIC, 0));
+    assert_eq!(hw::wol(), (WAKE_MAGIC, 0));
     assert_eq!(
-        set_wol(WAKE_MAGIC | 0x1),
+        hw::set_wol(WAKE_MAGIC | 0x1),
         -22,
         "tg3 wakes on no link change"
     );
-    assert_eq!(set_wol(WAKE_MAGIC), 0);
-    assert_eq!(wol(), (WAKE_MAGIC, WAKE_MAGIC));
+    assert_eq!(hw::set_wol(WAKE_MAGIC), 0);
+    assert_eq!(hw::wol(), (WAKE_MAGIC, WAKE_MAGIC));
 
     // tg3_suspend with Wake-on-LAN: the halted chip looks for the magic
     // packet at 10 or 100 Mbps, on auxiliary power.
@@ -462,7 +396,7 @@ fn module_datapath_matches_linux_tg3() {
     {
         let m = hw::MODEL.lock().unwrap();
         assert!(!m.carrier);
-        assert_eq!(m.reg(COUNTERS, WAKEUP), 1);
+        assert_eq!(m.wakeup, Some(true));
         assert_eq!(m.reg(COUNTERS, CHIP_RESETS), resets + 1, "tg3_halt");
         assert_eq!(m.reg(BAR, 0x4c00) & 0x2, 0, "write DMA stopped");
         assert_eq!(m.reg(BAR, 0x68) & 0x2, 0x2, "chip interrupts masked");
@@ -519,12 +453,12 @@ fn module_datapath_matches_linux_tg3() {
 
     // Without Wake-on-LAN the PHY is powered down and the card stays on the
     // main supply.
-    assert_eq!(set_wol(0), 0);
-    assert_eq!(wol(), (WAKE_MAGIC, 0));
+    assert_eq!(hw::set_wol(0), 0);
+    assert_eq!(hw::wol(), (WAKE_MAGIC, 0));
     assert_eq!(hw::suspend(), 0);
     {
         let m = hw::MODEL.lock().unwrap();
-        assert_eq!(m.reg(COUNTERS, WAKEUP), 0);
+        assert_eq!(m.wakeup, Some(false));
         assert_eq!(m.reg(PHY, 0x00), 0x0800, "BMCR_PDOWN");
         assert_eq!(m.reg(BAR, 0x400) & 0x0004_0000, 0);
         assert_eq!(m.reg(BAR, 0x468) & 0x2, 0, "receiver off");

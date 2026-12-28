@@ -2052,6 +2052,8 @@ fn smoke_tg3_multi_instance_cookie_dispatch() -> TestResult {
         matches!(&d.kind, BusKind::Pcie { .. })
             && d.id.vendor == tg3::BCM_VENDOR
             && tg3::SUPPORTED_DEVICE_IDS.contains(&d.id.device)
+            // Those have their own interface, `crate::netdev` of the driver.
+            && !tg3::has_datapath(d.id.device)
     });
     if !has_tg3 {
         if tg3::instance_count() != 0 {

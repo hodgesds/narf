@@ -18,7 +18,10 @@
 //!   `igb_setup_rctl`, `igb_setup_srrctl`, `igb_alloc_rx_buffers`;
 //! * interrupts: `igb_configure_msix` (single shared vector);
 //! * datapath: `igb_clean_tx_irq` (including its hang check),
-//!   `igb_clean_rx_irq` (frame-error drop, non-EOP handling).
+//!   `igb_clean_rx_irq` (frame-error drop, non-EOP handling);
+//! * system sleep: `__igb_shutdown`, `igb_resume`, `igb_set_wol`, with the
+//!   programs of `sleep.rs` and `igb/nvm.rs`, which the built-in driver runs
+//!   too.
 //!
 //! Deliberate choices for the module path:
 //! * `CTRL.VME` is cleared: no VLAN tag is stripped, so tagged frames reach
@@ -34,6 +37,10 @@ use crate::platform::{
     self, alloc_dma, ffi, map_bar, network, scheduler, time::Deadline, BusDevice, DmaBuffer,
     MmioRegion,
 };
+use crate::sleep::{
+    self, WolFilters, RCTL_BAM, RCTL_EN, RCTL_LPE, RCTL_MPE, RCTL_SECRC, RCTL_UPE, REG_CTRL,
+    REG_EIMC, REG_IMC, REG_RCTL, REG_RXDCTL0, REG_TCTL, REG_TXDCTL0, TCTL_PSP,
+};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
@@ -48,26 +55,20 @@ const DEVICES: [(u16, &[u8]); 10] = [
     (0x157B, b"igb-i210-copper-flashless"),
     (0x157C, b"igb-i210-serdes-flashless"),
     (0x1539, b"igb-i211-copper"),
-    (0x10C9, b"igb-82576"),
-    (0x150A, b"igb-82576-ns"),
-    (0x1521, b"igb-i350-copper"),
+    (sleep::IGB_82576, b"igb-82576"),
+    (sleep::IGB_82576_NS, b"igb-82576-ns"),
+    (sleep::IGB_I350_COPPER, b"igb-i350-copper"),
 ];
 
 // Registers (Linux e1000_regs.h). Queue 0 uses the legacy 0x2800/0x3800
 // aliases, exactly as the built-in driver does.
-const REG_CTRL: u64 = 0x0000;
 const REG_STATUS: u64 = 0x0008;
 const REG_EECD: u64 = 0x0010;
-const REG_MDIC: u64 = 0x0020;
 const REG_VET: u64 = 0x0038;
 const REG_ICR: u64 = 0x00C0;
 const REG_IMS: u64 = 0x00D0;
-const REG_IMC: u64 = 0x00D8;
-const REG_RCTL: u64 = 0x0100;
-const REG_TCTL: u64 = 0x0400;
 const REG_GPIE: u64 = 0x1514;
 const REG_EIMS: u64 = 0x1524;
-const REG_EIMC: u64 = 0x1528;
 const REG_EIAC: u64 = 0x152C;
 const REG_EIAM: u64 = 0x1530;
 const REG_EITR0: u64 = 0x1680;
@@ -79,13 +80,11 @@ const REG_RDLEN: u64 = 0x2808;
 const REG_SRRCTL: u64 = 0x280C;
 const REG_RDH: u64 = 0x2810;
 const REG_RDT: u64 = 0x2818;
-const REG_RXDCTL: u64 = 0x2828;
 const REG_TDBAL: u64 = 0x3800;
 const REG_TDBAH: u64 = 0x3804;
 const REG_TDLEN: u64 = 0x3808;
 const REG_TDH: u64 = 0x3810;
 const REG_TDT: u64 = 0x3818;
-const REG_TXDCTL: u64 = 0x3828;
 const REG_RLPML: u64 = 0x5004;
 const REG_RAL0: u64 = 0x5400;
 const REG_RAH0: u64 = 0x5404;
@@ -105,21 +104,7 @@ const STATUS_SPEED_MASK: u32 = 0b11 << 6;
 const STATUS_SPEED_100: u32 = 0b01 << 6;
 const STATUS_GIO_MASTER_ENABLE: u32 = 1 << 19;
 const EECD_AUTO_RD: u32 = 1 << 9;
-const MDIC_PHY_ADDR: u32 = 1 << 21;
-const MDIC_OP_WRITE: u32 = 0b01 << 26;
-const MDIC_READY: u32 = 1 << 28;
-const MDIC_ERROR: u32 = 1 << 30;
-const PHY_BMCR: u32 = 0;
-const BMCR_ANENABLE: u32 = 0x1000;
-const BMCR_ANRESTART: u32 = 0x0200;
-const RCTL_EN: u32 = 1 << 1;
-const RCTL_UPE: u32 = 1 << 3;
-const RCTL_MPE: u32 = 1 << 4;
-const RCTL_LPE: u32 = 1 << 5;
-const RCTL_BAM: u32 = 1 << 15;
-const RCTL_SECRC: u32 = 1 << 26;
 const TCTL_EN: u32 = 1 << 1;
-const TCTL_PSP: u32 = 1 << 3;
 const TCTL_CT_MASK: u32 = 0xFF << 4;
 const TCTL_CT_DEFAULT: u32 = 15 << 4;
 const TCTL_RTLC: u32 = 1 << 24;
@@ -170,6 +155,7 @@ const ENABLE_TIMEOUT_MS: u64 = 100;
 
 const STATE_RUNNING: u8 = 0;
 const STATE_FAILED: u8 = 1;
+const STATE_SUSPENDED: u8 = 2;
 
 /// Queue-0 RX/TX causes on vector 0 (82576 and 82580+ share this layout
 /// for queue 0: RX in byte 0, TX in byte 1).
@@ -204,8 +190,8 @@ fn quiesce(mmio: &MmioRegion) -> bool {
     write32(mmio, REG_IMC, !0);
     write32(mmio, REG_EIMC, !0);
     write32(mmio, REG_RCTL, read32(mmio, REG_RCTL) & !RCTL_EN);
-    write32(mmio, REG_TXDCTL, read32(mmio, REG_TXDCTL) & !QUEUE_ENABLE);
-    write32(mmio, REG_RXDCTL, read32(mmio, REG_RXDCTL) & !QUEUE_ENABLE);
+    write32(mmio, REG_TXDCTL0, read32(mmio, REG_TXDCTL0) & !QUEUE_ENABLE);
+    write32(mmio, REG_RXDCTL0, read32(mmio, REG_RXDCTL0) & !QUEUE_ENABLE);
     write32(mmio, REG_TCTL, read32(mmio, REG_TCTL) & !TCTL_EN);
     let _ = read32(mmio, REG_STATUS);
     write32(
@@ -240,19 +226,20 @@ fn reset_mac(mmio: &MmioRegion) -> Result<(), i32> {
     Ok(())
 }
 
-/// Clause-22 PHY write through MDIC (Linux `igb_write_phy_reg_mdic`).
-fn phy_write(mmio: &MmioRegion, reg: u32, data: u32) -> bool {
-    write32(
-        mmio,
-        REG_MDIC,
-        (data & 0xFFFF) | ((reg & 0x1F) << 16) | MDIC_PHY_ADDR | MDIC_OP_WRITE,
-    );
-    let mut mdic = 0;
-    let ready = wait_for(mmio, 10, |m| {
-        mdic = read32(m, REG_MDIC);
-        mdic & MDIC_READY != 0
-    });
-    ready && mdic & MDIC_ERROR == 0
+/// BAR0 for the programs that this build shares with the built-in driver.
+struct Bank<'a>(&'a MmioRegion);
+
+impl sleep::RegBank for Bank<'_> {
+    fn read32(&self, offset: u64) -> u32 {
+        read32(self.0, offset)
+    }
+    fn write32(&self, offset: u64, value: u32) {
+        write32(self.0, offset, value);
+    }
+    fn wait(&self, us: u64, mut ready: impl FnMut() -> bool) -> bool {
+        scheduler::responsive_spin_until(|| self.0.failed() || ready(), Deadline::after_us(us))
+            && !self.0.failed()
+    }
 }
 
 fn read_mac(mmio: &MmioRegion) -> [u8; 6] {
@@ -329,6 +316,10 @@ struct Igb {
     rx_discard: AtomicBool,
     status: AtomicU32,
     state: AtomicU8,
+    /// `IGB_FLAG_WOL_SUPPORTED`.
+    wol_supported: bool,
+    /// `adapter->wol`, a `WUFC` word.
+    wol: AtomicU32,
 }
 
 impl Igb {
@@ -417,7 +408,7 @@ impl Igb {
             Self::write_desc(&self.tx_ring, slot, 0, 0);
         }
         let base = self.tx_ring.dma_addr().raw();
-        self.wr(REG_TXDCTL, self.rd(REG_TXDCTL) & !QUEUE_ENABLE);
+        self.wr(REG_TXDCTL0, self.rd(REG_TXDCTL0) & !QUEUE_ENABLE);
         self.wr(REG_TDBAL, base as u32);
         self.wr(REG_TDBAH, (base >> 32) as u32);
         self.wr(REG_TDLEN, RING_BYTES as u32);
@@ -426,7 +417,7 @@ impl Igb {
         *tx = TxRing::new();
         tx.progress_ns = narf_module_rt::time::now_ns();
         fence(Ordering::SeqCst);
-        self.enable_queue(REG_TXDCTL)
+        self.enable_queue(REG_TXDCTL0)
     }
 
     /// Program link, address filter, both rings and the interrupt block
@@ -443,7 +434,11 @@ impl Igb {
         );
         // Fiber/SerDes parts have no MDIO PHY; like the built-in driver
         // this kick is best-effort.
-        let _ = phy_write(&self.mmio, PHY_BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
+        sleep::phy_write(
+            &Bank(&self.mmio),
+            sleep::PHY_BMCR,
+            sleep::PHY_BMCR_ANENABLE | sleep::PHY_BMCR_ANRESTART,
+        );
         let _ = wait_for(&self.mmio, 50, |m| read32(m, REG_STATUS) & STATUS_LU != 0);
 
         // Receive address 0 (Linux `igb_rar_set`).
@@ -462,7 +457,7 @@ impl Igb {
         );
 
         // Receive (Linux `igb_configure_rx_ring` + `igb_setup_rctl`).
-        self.wr(REG_RXDCTL, self.rd(REG_RXDCTL) & !QUEUE_ENABLE);
+        self.wr(REG_RXDCTL0, self.rd(REG_RXDCTL0) & !QUEUE_ENABLE);
         for slot in 0..RX_RING_LEN {
             self.arm_rx(slot);
         }
@@ -482,7 +477,7 @@ impl Igb {
         self.rx_head.store(0, Ordering::Release);
         self.rx_discard.store(false, Ordering::Release);
         fence(Ordering::SeqCst);
-        if !self.enable_queue(REG_RXDCTL) {
+        if !self.enable_queue(REG_RXDCTL0) {
             return Err(-110);
         }
         self.wr(REG_RDT, (RX_RING_LEN - 1) as u32);
@@ -599,7 +594,7 @@ impl Igb {
     /// Caller holds `tx_clean` and the kernel has quiesced admissions.
     fn recover_tx_ring(&self) -> bool {
         let mut tx = self.tx.lock();
-        self.disable_queue(REG_TXDCTL) && self.configure_tx(&mut tx)
+        self.disable_queue(REG_TXDCTL0) && self.configure_tx(&mut tx)
     }
 
     /// Full MAC re-initialisation (Linux `igb_reinit_locked`). Caller holds
@@ -797,7 +792,67 @@ impl network::Nic for Igb {
     }
 
     fn failed(&self) -> bool {
-        !self.running()
+        self.state.load(Ordering::Acquire) == STATE_FAILED || self.mmio.failed()
+    }
+
+    fn sleeps(&self) -> bool {
+        true
+    }
+
+    /// Linux `__igb_shutdown`.
+    fn suspend(&self) {
+        let link_up = self.rd(REG_STATUS) & STATUS_LU != 0;
+        self.state.store(STATE_SUSPENDED, Ordering::Release);
+        // A master that does not drain loses its access with the bus's D3.
+        let _ = quiesce(&self.mmio);
+        let filters = WolFilters::from_wufc(self.wol.load(Ordering::Acquire));
+        let program = sleep::wol_suspend_program(filters, link_up, false);
+        sleep::suspend_plan(&Bank(&self.mmio), &program, 0);
+    }
+
+    /// Linux `igb_resume`: the reset and the whole program of the probe, with
+    /// empty rings.
+    fn resume(&self) -> Result<(), i32> {
+        self.wr(sleep::REG_WUS, sleep::wus_clear_word());
+        self.wr(sleep::REG_WUC, 0);
+        self.wr(sleep::REG_WUFC, 0);
+        if let Err(error) = reset_mac(&self.mmio).and_then(|()| self.configure()) {
+            narf_module_rt::printkln!("igb(.ko): no restart after a sleep ({error})");
+            self.fail();
+            let _ = quiesce(&self.mmio);
+            return Err(error);
+        }
+        self.state.store(STATE_RUNNING, Ordering::Release);
+        if self.irq.is_some() {
+            self.wr(REG_EIMS, VECTOR0);
+        }
+        Ok(())
+    }
+
+    fn wake_on_lan(&self) -> Option<&dyn platform::wake::WakeOnLan> {
+        Some(self)
+    }
+}
+
+impl platform::wake::WakeOnLan for Igb {
+    /// Linux `igb_get_wol`.
+    fn wol(&self) -> (u32, u32) {
+        if self.wol_supported {
+            let armed = WolFilters::from_wufc(self.wol.load(Ordering::Acquire));
+            (WolFilters::ALL_WOLOPTS, armed.wolopts())
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Linux `igb_set_wol`.
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        let filters = WolFilters::from_wolopts(wolopts).ok_or(-95)?;
+        if !self.wol_supported {
+            return if wolopts == 0 { Ok(false) } else { Err(-95) };
+        }
+        self.wol.store(filters.to_wufc(), Ordering::Release);
+        Ok(wolopts != 0)
     }
 }
 
@@ -845,6 +900,19 @@ fn bring_up(token: u64) -> Result<(), i32> {
         narf_module_rt::printkln!("igb(.ko): no valid MAC address in RAL0/RAH0");
         return Err(-5);
     }
+    let mut id = [0u8; 16];
+    // SAFETY: live device token and a writable record of this size.
+    platform::result(unsafe { ffi::narf_pci_identity(token, id.as_mut_ptr(), id.len()) })?;
+    let half = |at: usize| u16::from_le_bytes([id[at], id[at + 1]]);
+    // A function that has no PME refuses the flag.
+    let can_wake = platform::wake::set_wakeup_enable(token, false);
+    let board = crate::nvm::wol_board(
+        &Bank(&mmio),
+        device.device,
+        id[15] & 7,
+        (half(4), half(6)),
+        can_wake,
+    );
     let tx_ring = alloc_dma(&device, RING_BYTES).map_err(|()| -12)?;
     let rx_ring = alloc_dma(&device, RX_RING_LEN * DESC_LEN).map_err(|()| -12)?;
     let tx_bufs = alloc_pages(&device, TX_RING_LEN / BUFS_PER_PAGE)?;
@@ -872,6 +940,12 @@ fn bring_up(token: u64) -> Result<(), i32> {
         rx_discard: AtomicBool::new(false),
         status: AtomicU32::new(0),
         state: AtomicU8::new(STATE_RUNNING),
+        wol_supported: board.supported,
+        wol: AtomicU32::new(if board.magic {
+            WolFilters::magic_only().to_wufc()
+        } else {
+            0
+        }),
     });
     let published = device
         .enable()
@@ -882,6 +956,8 @@ fn bring_up(token: u64) -> Result<(), i32> {
         let _ = quiesce(&igb.mmio);
         return Err(error);
     }
+    // `igb_probe` sets the flag also where no filter is armed at first.
+    platform::wake::set_wakeup_enable(token, board.supported);
     CONTROLLERS.lock().push(igb);
     let [m0, m1, m2, m3, m4, m5] = mac;
     narf_module_rt::printkln!(

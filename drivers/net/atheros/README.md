@@ -31,10 +31,13 @@ KABI and the shared wired-NIC module platform
   5 s TX stall rebuild the chip with TX quiesced.
 - Unload: MAC reset, address restored, PHY powered down, INTx released,
   bus mastering off, then DMA retention dropped.
+- System sleep and Wake-on-LAN (magic packet, link change) as
+  `atl1c_suspend`, `atl1c_resume` and `atl1c_set_wol`, with `src/wol.rs`
+  of the built-in driver.
 
 Not covered by the module: checksum/TSO/VLAN offloads, multicast filter
 lists (all-multicast is used), jumbo frames, MSI, ASPM (kept off), the
-`athr_mt` multi-queue mode, WoL and PM. The built-in path is unchanged.
+`athr_mt` multi-queue mode. The built-in path is unchanged.
 The facade feature `atheros-module-only` leaves the PCI ids to the
 loaded `atheros.ko`. Host tests: `src/module_tests.rs`
 (`cargo test -p narf-drivers-net-atheros --no-default-features

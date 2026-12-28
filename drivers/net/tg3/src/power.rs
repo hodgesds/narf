@@ -10,7 +10,7 @@
 // - drivers/net/ethernet/broadcom/tg3.h (GPL-2.0-only)
 //   Derived work from Linux v7.4. Modified for NARF. See LICENSES.md.
 
-//! The system sleep of the loadable tg3 and its Wake-on-LAN: `tg3_suspend`,
+//! The system sleep of the tg3 and its Wake-on-LAN: `tg3_suspend`,
 //! `tg3_power_down_prepare`, `tg3_resume`, `tg3_get_wol` and `tg3_set_wol`.
 //!
 //! The claimed chips have no CPMU, no APE and one port, so the steps for
@@ -19,34 +19,8 @@
 
 use super::*;
 
-unsafe extern "C" {
-    /// KSYMTAB: `op` 4 is `device_set_wakeup_enable(arg)`.
-    fn narf_pci_pm_op(dev: u64, op: u32, arg: u32) -> i32;
-    /// KSYMTAB: the ethtool operations of an interface.
-    fn narf_netif_set_ethtool_callback(
-        dev: u64,
-        ifindex: u32,
-        version: u32,
-        callback: usize,
-        cookie: u64,
-        priv_names: *const u8,
-        priv_len: usize,
-    ) -> i32;
-}
-
-const PM_OP_SET_WAKEUP_ENABLE: u32 = 4;
-/// `CTL_ABI_VERSION`, and two operations with their record, `CWolInfo`: the
-/// supported options, the armed ones and a password that tg3 does not use.
-const CTL_ABI_VERSION: u32 = 2;
-const ETH_OP_WOL: u32 = 26;
-const ETH_OP_SET_WOL: u32 = 27;
-const WOL_INFO_LEN: usize = 16;
 const WAKE_MAGIC: u32 = 1 << 5;
-const EEXIST: i32 = -17;
-const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
-const EOPNOTSUPP: i32 = -95;
-const ENOBUFS: i32 = -105;
 
 const CLOCK_CTRL_ALTCLK: u32 = 0x0000_1000;
 const MAC_MODE_MAGIC_PKT_ENABLE: u32 = 0x0004_0000;
@@ -77,12 +51,11 @@ const SWARB_REQ_CLR0: u32 = 0x0000_0010;
 
 impl Tg3 {
     /// `tg3_suspend`.
-    pub(super) fn power_off(&self) {
-        // Whoever was in the datapath is out after these.
-        let _rx = self.rx.lock();
-        let _tx = self.tx.lock();
+    pub fn power_off(&self) {
         let mut hw = self.hw.lock();
-        self.state.store(SUSPENDED, Ordering::Release);
+        if !self.leave_rings() {
+            return;
+        }
         // The chip that does not stop is reset on the way back.
         let _ = self.halt(&mut hw, Kind::Shutdown);
         hw.init_complete = false;
@@ -90,23 +63,19 @@ impl Tg3 {
     }
 
     /// `tg3_resume`: the whole bring-up with empty rings.
-    pub(super) fn power_on(&self) -> Result<(), i32> {
-        let mut rx = self.rx.lock();
-        let mut tx = self.tx.lock();
+    pub fn power_on(&self) -> Result<(), i32> {
         let mut hw = self.hw.lock();
         self.needs_reset.store(false, Ordering::Release);
         self.irq_off.store(false, Ordering::Release);
         hw.init_complete = true;
-        if let Err(error) = self.init_hw(&mut rx, &mut tx, &mut hw, !self.board.keep_link) {
-            narf_module_rt::printkln!("tg3: no restart after a sleep; interface down");
+        if let Err(error) = self.init_hw(&mut hw, !self.board.keep_link) {
+            log!("tg3: no restart after a sleep; interface down");
             self.disable_ints(&mut hw);
             self.state.store(FAILED, Ordering::Release);
             return Err(error);
         }
         self.state.store(RUNNING, Ordering::Release);
-        if self.intx.load(Ordering::Acquire) {
-            self.enable_ints(&mut hw);
-        }
+        self.start_ints(&mut hw);
         Ok(())
     }
 
@@ -249,49 +218,8 @@ impl Tg3 {
         }
     }
 
-    /// `device_set_wakeup_enable`. An unchanged flag is no error here.
-    fn set_wakeup_enable(&self, enable: bool) -> bool {
-        // SAFETY: the KABI checks the token against this module.
-        let rc =
-            unsafe { narf_pci_pm_op(self.device.token, PM_OP_SET_WAKEUP_ENABLE, enable.into()) };
-        rc == 0 || rc == EEXIST
-    }
-
-    /// The Wake-on-LAN end of `tg3_get_eeprom_hw_cfg`, and the ethtool
-    /// operations.
-    pub(super) fn offer_wol(&self) {
-        // The switch refuses a function that cannot wake.
-        let can_wake = self.set_wakeup_enable(true);
-        self.can_wake.store(can_wake, Ordering::Release);
-        let wol = can_wake && self.board.wol;
-        self.wol.store(wol, Ordering::Release);
-        if can_wake && !wol {
-            self.set_wakeup_enable(false);
-        }
-        let token = self.device.token;
-        let Some(ifindex) = network::ifindex(token) else {
-            return;
-        };
-        // SAFETY: `ethtool` has the KABI signature and stays mapped until the
-        // device goes; there are no private flags.
-        let rc = unsafe {
-            narf_netif_set_ethtool_callback(
-                token,
-                ifindex,
-                CTL_ABI_VERSION,
-                ethtool as *const () as usize,
-                token,
-                core::ptr::null(),
-                0,
-            )
-        };
-        if rc != 0 {
-            narf_module_rt::printkln!("tg3: no ethtool operations ({rc})");
-        }
-    }
-
     /// `tg3_get_wol`: the supported and the armed options.
-    fn wol_options(&self) -> (u32, u32) {
+    pub fn wol_options(&self) -> (u32, u32) {
         let option = |on: &AtomicBool| {
             if on.load(Ordering::Acquire) {
                 WAKE_MAGIC
@@ -302,56 +230,14 @@ impl Tg3 {
         (option(&self.can_wake), option(&self.wol))
     }
 
-    /// `tg3_set_wol`.
-    fn set_wol(&self, wolopts: u32) -> i32 {
+    /// `tg3_set_wol`. Returns whether the function may wake the system.
+    pub fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
         let magic = wolopts & WAKE_MAGIC != 0;
         if wolopts & !WAKE_MAGIC != 0 || (magic && !self.can_wake.load(Ordering::Acquire)) {
-            return EINVAL;
+            return Err(EINVAL);
         }
-        let set = self.set_wakeup_enable(magic);
-        self.wol.store(magic && set, Ordering::Release);
-        0
-    }
-}
-
-/// The ethtool operations of the interface: Wake-on-LAN alone.
-extern "C" fn ethtool(
-    token: u64,
-    op: u32,
-    request: *const u8,
-    request_len: usize,
-    reply: *mut u8,
-    reply_cap: usize,
-    reply_len: *mut usize,
-) -> i32 {
-    let Some(nic) = lookup(token) else {
-        return ENODEV;
-    };
-    match op {
-        ETH_OP_WOL => {
-            let (supported, wolopts) = nic.wol_options();
-            let mut info = [0u8; WOL_INFO_LEN];
-            info[..4].copy_from_slice(&supported.to_ne_bytes());
-            info[4..8].copy_from_slice(&wolopts.to_ne_bytes());
-            // SAFETY: the kernel lends a writable length and `reply_cap` bytes.
-            unsafe {
-                reply_len.write(WOL_INFO_LEN);
-                if reply_cap < WOL_INFO_LEN {
-                    return ENOBUFS;
-                }
-                core::ptr::copy_nonoverlapping(info.as_ptr(), reply, WOL_INFO_LEN);
-            }
-            0
-        }
-        ETH_OP_SET_WOL => {
-            if request.is_null() || request_len != WOL_INFO_LEN {
-                return EINVAL;
-            }
-            let mut wolopts = [0u8; 4];
-            // SAFETY: the kernel lends `request_len` readable bytes.
-            unsafe { core::ptr::copy_nonoverlapping(request.add(4), wolopts.as_mut_ptr(), 4) };
-            nic.set_wol(u32::from_ne_bytes(wolopts))
-        }
-        _ => EOPNOTSUPP,
+        let wake = self.io.host.set_wake(magic);
+        self.wol.store(wake, Ordering::Release);
+        Ok(wake)
     }
 }

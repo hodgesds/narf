@@ -39,6 +39,7 @@
 //!   Linux only applies it on `DEV_HAS_POWER_CNTRL` parts when the
 //!   MAC is not in use, neither of which NARF models.
 
+#[cfg(feature = "builtin")]
 use narf_driver_runtime::MmioRegion;
 
 // ── ethtool WAKE_* (include/uapi/linux/ethtool.h) ───────────────────
@@ -95,9 +96,11 @@ pub trait RegBank {
 }
 
 /// Live `RegBank` over an `MmioRegion`.
+#[cfg(feature = "builtin")]
 #[derive(Debug)]
 pub struct MmioRegBank<'a>(pub &'a MmioRegion);
 
+#[cfg(feature = "builtin")]
 impl RegBank for MmioRegBank<'_> {
     fn read32(&self, offset: u64) -> u32 {
         // SAFETY: the caller owns the BAR0 mapping behind this bank.
@@ -230,7 +233,7 @@ pub const fn resume_words() -> ResumeWords {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "builtin"))]
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};

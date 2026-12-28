@@ -7,9 +7,27 @@
 //   Derived work from Linux v7.4. Modified for NARF. See LICENSES.md.
 
 //! Shadow RAM reads, and what they and the port registers say about
-//! Wake-on-LAN of this PF.
+//! Wake-on-LAN of this PF. `i40e.ko` compiles this file too, with the
+//! `Hardware` of `module_hw.rs`.
 
 use super::*;
+#[cfg(feature = "module")]
+use crate::platform::{scheduler as narf_scheduler, time as narf_time};
+
+/// `I40E_DEV_ID_KX_X722`.
+pub const I40E_DEV_KX_X722: u16 = 0x37CE;
+/// `I40E_DEV_ID_QSFP_X722`.
+pub const I40E_DEV_QSFP_X722: u16 = 0x37CF;
+/// `I40E_DEV_ID_SFP_X722`.
+pub const I40E_DEV_SFP_X722: u16 = 0x37D0;
+/// `I40E_DEV_ID_1G_BASE_T_X722`.
+pub const I40E_DEV_1G_BASE_T_X722: u16 = 0x37D1;
+/// `I40E_DEV_ID_10G_BASE_T_X722`.
+pub const I40E_DEV_10G_BASE_T_X722: u16 = 0x37D2;
+/// `I40E_DEV_ID_SFP_I_X722`.
+pub const I40E_DEV_SFP_I_X722: u16 = 0x37D3;
+/// `I40E_DEV_ID_SFP_X722_A`.
+pub const I40E_DEV_SFP_X722_A: u16 = 0x0DDA;
 
 /// `I40E_GLNVM_SRCTL`: one word of shadow RAM, by its address.
 pub const REG_GLNVM_SRCTL: u64 = 0x000B_6110;
@@ -33,6 +51,8 @@ const PRTGEN_CNF_PORT_DIS: u32 = 1 << 0;
 const NVM_RESOURCE_ID: u16 = 1;
 /// `I40E_RESOURCE_READ`.
 const RESOURCE_READ: u16 = 1;
+/// `LIBIE_AQ_RC_EBUSY`: another PF owns the resource.
+const AQ_RC_EBUSY: u16 = 12;
 /// `I40E_AQ_NVM_LAST_CMD`.
 const AQ_NVM_LAST_CMD: u8 = 0x01;
 /// How long another owner may keep the NVM. Linux waits up to
@@ -74,14 +94,13 @@ impl Hardware {
         let deadline = narf_time::Deadline::after_ms(NVM_ACQUIRE_MS);
         loop {
             let (_, wb) = self.aq_exchange(AqOpcode::RequestResource, params, None, 0)?;
-            let rc = AqError::from_retval(wb.retval);
-            if rc.is_ok() {
+            if wb.retval == 0 {
                 break;
             }
             // The owner's time that is left: none of it means a refusal.
             let left = u32::from_le_bytes([wb.params[4], wb.params[5], wb.params[6], wb.params[7]]);
-            if rc != AqError::Ebusy || left == 0 || deadline.expired() {
-                return Err(I40eError::AdminQueueError(rc));
+            if wb.retval != AQ_RC_EBUSY || left == 0 || deadline.expired() {
+                return Err(I40eError::from_retval(wb.retval));
             }
             let _ =
                 narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_ms(10));

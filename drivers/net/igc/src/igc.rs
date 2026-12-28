@@ -1848,8 +1848,7 @@ impl Igc {
                     .map_err(|_| IgcError::BarMapFailed)?;
             }
         }
-        self.hw.write(0x5800, 0);
-        self.hw.write(0x5808, 0); // WoL disabled
+        hardware::disarm_wake(&self.hw);
         Ok(())
     }
 }
@@ -2043,7 +2042,7 @@ impl narf_power::device_pm::DevicePmOps for Igc {
             return Err(narf_power::device_pm::DevicePmError::DriverError);
         }
         self.state.store(SUSPENDED, Ordering::Release);
-        self.hw.write(0x18, self.hw.read(0x18) & !0x10000000);
+        hardware::release_control(&self.hw);
         Ok(())
     }
     fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -2199,6 +2198,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // list. Make the initial all-multicast policy explicit in IFF_ALLMULTI;
         // an administrator can subsequently install a selective group list.
         let _ = narf_net::iface::dev_set_allmulti(iface.net_ns_id, iface.ifindex, 1);
+    }
+    // `igc_probe`: a function that can wake starts with the magic packet on.
+    let _ = narf_bus::wakeup::device_set_wakeup_enable(&cap, &device, true);
+    if narf_bus::wakeup::device_may_wakeup(&device) {
+        controller.settings.lock().wake = crate::wake::WAKE_MAGIC;
     }
     narf_power::device_pm::register_device_pm_ops(controller.name(), controller.clone());
     narf_bus::pcie_recovery::register_error_callback(controller.device.addr, controller.clone());

@@ -12,8 +12,10 @@ crate implements `HwNic`.
 Dual-build: the built-in build compiles the real driver; the `.ko`
 build (`src/module_probe.rs`) is a single-queue datapath over the device
 KABI and the shared module platform — reset, MAC, queue-0 advanced RX/TX
-rings, one MSI-X vector or polling, queued TX with ring recovery, and an
-exit-time DMA quiesce. See §6 of the specification.
+rings, one MSI-X vector or polling, queued TX with ring recovery, system
+sleep with Wake-on-LAN, and an exit-time DMA quiesce. Both builds compile
+`src/sleep.rs` (suspend program, wake filters) and `src/igb/nvm.rs` (which
+ports may wake). See §6 of the specification.
 
 - Spec: [`../specification/igb.md`](../specification/igb.md) ·
   [drivers/net specification](../specification/spec.md)

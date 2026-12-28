@@ -26,9 +26,12 @@
 //!   resets the MAC and rebuilds the rings, as `atl1c_check_link_status`;
 //! * INTx with Linux's `ISR_DIS_INT` handshake when a line can be bound,
 //!   the budgeted poller otherwise; hardware errors and the TX watchdog
-//!   rebuild the chip with TX admissions quiesced (`atl1c_common_task`).
+//!   rebuild the chip with TX admissions quiesced (`atl1c_common_task`);
+//! * a system sleep and Wake-on-LAN (`atl1c_suspend`, `atl1c_resume`,
+//!   `atl1c_set_wol`), with the words of the built-in driver's `wol.rs`.
 
 use crate::platform::{self, ffi, network, time::Deadline, BusDevice, DmaBuffer, Lock, MmioRegion};
+use crate::wol;
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
 
@@ -207,21 +210,6 @@ const MASTER_CTRL_OOB_DIS: u32 = 1 << 6;
 const MASTER_CTRL_WAKEN_25M: u32 = 1 << 5;
 const MASTER_CTRL_SOFT_RST: u32 = 1 << 0;
 
-// GPHY_CTRL.
-const GPHY_CTRL_PWDOWN_HW: u32 = 1 << 14;
-const GPHY_CTRL_PHY_PLL_ON: u32 = 1 << 13;
-const GPHY_CTRL_SEL_ANA_RST: u32 = 1 << 12;
-const GPHY_CTRL_HIB_PULSE: u32 = 1 << 11;
-const GPHY_CTRL_HIB_EN: u32 = 1 << 10;
-const GPHY_CTRL_PHY_IDDQ: u32 = 1 << 7;
-const GPHY_CTRL_GATE_25M_EN: u32 = 1 << 5;
-const GPHY_CTRL_LED_MODE: u32 = 1 << 2;
-const GPHY_CTRL_100AB_EN: u32 = 1 << 17;
-const GPHY_CTRL_EXT_RESET: u32 = 1 << 0;
-const GPHY_CTRL_CLS: u32 = GPHY_CTRL_LED_MODE | GPHY_CTRL_100AB_EN | GPHY_CTRL_PHY_PLL_ON;
-/// Linux `GPHY_CTRL_EXT_RST_TO`: 80 polls of 10 us.
-const GPHY_CTRL_EXT_RST_US: u64 = 800;
-
 // IDLE_STATUS.
 const IDLE_STATUS_TXQ_BUSY: u32 = 1 << 3;
 const IDLE_STATUS_RXQ_BUSY: u32 = 1 << 2;
@@ -357,6 +345,7 @@ const MII_BMSR: u16 = 0x01;
 const MII_PHYSID1: u16 = 0x02;
 const MII_PHYSID2: u16 = 0x03;
 const MII_ADVERTISE: u16 = 0x04;
+const MII_LPA: u16 = 0x05;
 const MII_CTRL1000: u16 = 0x09;
 const MII_GIGA_PSSR: u16 = 0x11;
 const MII_IER: u16 = 0x12;
@@ -479,6 +468,10 @@ const RX_BUDGET: usize = 64;
 const RUNNING: u8 = 0;
 const FAILED: u8 = 1;
 const STOPPED: u8 = 2;
+const SUSPENDED: u8 = 3;
+
+/// Linux `AT_SUSPEND_LINK_TIMEOUT`: polls of 100 ms for the slow link.
+const AT_SUSPEND_LINK_TIMEOUT: u32 = 100;
 
 /// Linux `enum atl1c_nic_type`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -731,19 +724,13 @@ impl Hw {
     /// (`ATL1C_HIB_DISABLE` is never set). False when the PHY's
     /// link-change interrupt could not be enabled.
     fn phy_reset(&self) -> bool {
-        let mut ctrl = self.rd(REG_GPHY_CTRL);
-        ctrl &= !(GPHY_CTRL_EXT_RESET
-            | GPHY_CTRL_PHY_IDDQ
-            | GPHY_CTRL_GATE_25M_EN
-            | GPHY_CTRL_PWDOWN_HW
-            | GPHY_CTRL_CLS);
-        ctrl |= GPHY_CTRL_SEL_ANA_RST | GPHY_CTRL_HIB_EN | GPHY_CTRL_HIB_PULSE;
-        self.wr(REG_GPHY_CTRL, ctrl);
+        let (hold, release) = wol::phy_reset_words(self.rd(REG_GPHY_CTRL));
+        self.wr(REG_GPHY_CTRL, hold);
         self.flush();
         udelay(10);
-        self.wr(REG_GPHY_CTRL, ctrl | GPHY_CTRL_EXT_RESET);
+        self.wr(REG_GPHY_CTRL, release);
         self.flush();
-        udelay(GPHY_CTRL_EXT_RST_US);
+        udelay(wol::PHY_RESET_WAIT_US);
         let l2cb = matches!(self.chip, Chip::L2cB | Chip::L2cB2);
         let l1d = matches!(self.chip, Chip::L1d | Chip::L1d2);
         self.with_phy(|phy| {
@@ -801,17 +788,10 @@ impl Hw {
         self.with_phy(|phy| {
             phy.read(MII_PHYSID1)?;
             phy.read(MII_PHYSID2)?;
-            phy.write(
-                MII_ADVERTISE,
-                ADVERTISE_PAUSE_CAP
-                    | ADVERTISE_PAUSE_ASYM
-                    | ADVERTISE_10HALF
-                    | ADVERTISE_10FULL
-                    | ADVERTISE_100HALF
-                    | ADVERTISE_100FULL,
-            )?;
-            phy.write(MII_CTRL1000, giga)?;
-            phy.write(MII_BMCR, BMCR_RESET | BMCR_ANENABLE | BMCR_ANRESTART)
+            phy.restart_autoneg(
+                ADVERTISE_10HALF | ADVERTISE_10FULL | ADVERTISE_100HALF | ADVERTISE_100FULL,
+                giga,
+            )
         })
         .map_err(|()| -5)
     }
@@ -1147,31 +1127,71 @@ impl Hw {
         );
     }
 
-    /// Linux `atl1c_power_saving(hw, 0)` as `atl1c_phy_disable` calls it
-    /// after `atl1c_down` (link speed 0, no full duplex): no wake-up
-    /// sources, PHY powered down.
-    fn power_down(&self) {
-        let mut master = self.rd(REG_MASTER_CTRL);
-        let mut mac = self.rd(REG_MAC_CTRL);
-        let mut phy = self.rd(REG_GPHY_CTRL);
-        mac = field_set(
-            mac,
-            MAC_CTRL_SPEED_MASK,
-            MAC_CTRL_SPEED_SHIFT,
-            MAC_CTRL_SPEED_10_100,
+    /// Linux `atl1c_phy_to_ps_link`: go to the slowest mode of the partner.
+    /// Returns the speed and full duplex that the link then has.
+    fn phy_to_ps_link(&self) -> (u32, bool) {
+        let restarted = self.with_phy(|phy| {
+            let link = self.link_status(phy);
+            let lpa = if link {
+                phy.read(MII_LPA).unwrap_or(0)
+            } else {
+                0
+            };
+            let target = wol::ps_link_target(link, lpa);
+            let Some(modes) = target.advertise else {
+                return Err((10, false));
+            };
+            let _ = phy.restart_autoneg(modes, 0);
+            Ok(lpa != 0)
+        });
+        match restarted {
+            Err(no_link) => return no_link,
+            Ok(false) => return (0, true),
+            Ok(true) => {}
+        }
+        for _ in 0..AT_SUSPEND_LINK_TIMEOUT {
+            msleep(100);
+            let link = self.with_phy(|phy| {
+                self.link_status(phy)
+                    .then(|| self.speed_and_duplex(phy).unwrap_or((0, true)))
+            });
+            if let Some(link) = link {
+                return link;
+            }
+        }
+        (0, true)
+    }
+
+    /// Linux `atl1c_power_saving`. With no wake-up source the PHY loses its
+    /// power.
+    fn power_saving(&self, wufc: u32, speed: u32, full_duplex: bool) {
+        let program = wol::power_saving_program(
+            self.rd(REG_MASTER_CTRL),
+            self.rd(REG_MAC_CTRL),
+            self.rd(REG_GPHY_CTRL),
+            wufc,
+            speed == 1000,
+            full_duplex,
+            self.chip == Chip::L2cB && self.revision == wol::L2CB_V11_REV,
         );
-        mac &= !(MAC_CTRL_DUPLX | MAC_CTRL_RX_EN | MAC_CTRL_TX_EN);
-        phy &= !(GPHY_CTRL_EXT_RESET | GPHY_CTRL_CLS);
-        phy |= GPHY_CTRL_SEL_ANA_RST
-            | GPHY_CTRL_HIB_PULSE
-            | GPHY_CTRL_HIB_EN
-            | GPHY_CTRL_PHY_IDDQ
-            | GPHY_CTRL_PWDOWN_HW;
-        master |= MASTER_CTRL_CLK_SEL_DIS;
-        self.wr(REG_MASTER_CTRL, master);
-        self.wr(REG_MAC_CTRL, mac);
-        self.wr(REG_GPHY_CTRL, phy);
-        self.wr(REG_WOL_CTRL, 0);
+        if wufc != 0 {
+            self.with_phy(|phy| {
+                if wol::phy_wake_setup(wufc) {
+                    let _ = phy.write(MII_IER, IER_LINK_UP);
+                }
+                let _ = phy.read(MII_ISR);
+            });
+        }
+        wol::apply_power_saving(&mut &*self, &program);
+    }
+}
+
+impl wol::RegBank for &Hw {
+    fn read32(&self, offset: u64) -> u32 {
+        self.rd(offset)
+    }
+    fn write32(&mut self, offset: u64, value: u32) {
+        self.wr(offset, value);
     }
 }
 
@@ -1218,6 +1238,16 @@ impl Phy<'_> {
 
     fn write(&self, reg: u16, value: u16) -> Result<(), ()> {
         self.core(false, 0, reg, Some(value)).map(|_| ())
+    }
+
+    /// Linux `atl1c_restart_autoneg` and `atl1c_phy_setup_adv`.
+    fn restart_autoneg(&self, modes: u16, giga: u16) -> Result<(), ()> {
+        self.write(
+            MII_ADVERTISE,
+            ADVERTISE_PAUSE_CAP | ADVERTISE_PAUSE_ASYM | modes,
+        )?;
+        self.write(MII_CTRL1000, giga)?;
+        self.write(MII_BMCR, BMCR_RESET | BMCR_ANENABLE | BMCR_ANRESTART)
     }
 
     fn read_ext(&self, dev: u8, reg: u16) -> Result<u16, ()> {
@@ -1335,6 +1365,8 @@ struct Atl1c {
     speed: AtomicU32,
     full_duplex: AtomicBool,
     state: AtomicU8,
+    /// Linux `adapter->wol`, a mask of `AT_WUFC_*`.
+    wufc: AtomicU32,
     rx_errors: AtomicU32,
     tx_errors: AtomicU32,
 }
@@ -1717,6 +1749,10 @@ impl Atl1c {
     /// Linux `atl1c_intr`, run in task context by the bound INTx line; the
     /// RX and TX parts are the NAPI passes Linux schedules from it.
     fn interrupt(&self) -> i32 {
+        if self.state.load(Ordering::Acquire) == SUSPENDED {
+            // Of another function on the line: this one's are masked.
+            return self.unmask_line();
+        }
         if !self.running() {
             return 1;
         }
@@ -1835,7 +1871,8 @@ impl Atl1c {
             self.hw.set_aspm(0);
             let reset = self.hw.reset_mac();
             self.hw.set_mac_addr(&self.mac);
-            self.hw.power_down();
+            // `atl1c_phy_disable`.
+            self.hw.power_saving(0, 0, false);
             reset
         };
         if self.intx.swap(false, Ordering::AcqRel) {
@@ -2016,7 +2053,82 @@ impl network::Nic for Atl1c {
     }
 
     fn failed(&self) -> bool {
-        !self.running() || self.hw.mmio.failed()
+        !matches!(self.state.load(Ordering::Acquire), RUNNING | SUSPENDED) || self.hw.mmio.failed()
+    }
+
+    fn sleeps(&self) -> bool {
+        true
+    }
+
+    /// Linux `atl1c_suspend`.
+    fn suspend(&self) {
+        {
+            // Both rings held: no post or ring read is mid-flight.
+            let _rx = self.rx.lock();
+            let _tx = self.tx.lock();
+            self.state.store(SUSPENDED, Ordering::Release);
+            // `atl1c_down`.
+            self.hw.irq_disable();
+            self.hw.set_aspm(0);
+            // A MAC that does not get idle has its receiver and transmitter
+            // off all the same.
+            let _ = self.hw.reset_mac();
+            msleep(1);
+            self.speed.store(0, Ordering::Release);
+        }
+        let wufc = self.wufc.load(Ordering::Acquire);
+        let (speed, full_duplex) = if wufc != 0 {
+            self.hw.phy_to_ps_link()
+        } else {
+            (0, false)
+        };
+        self.hw.power_saving(wufc, speed, full_duplex);
+    }
+
+    /// Linux `atl1c_resume`.
+    fn resume(&self) -> Result<(), i32> {
+        let hw = &self.hw;
+        hw.wr(REG_WOL_CTRL, 0);
+        hw.reset_pcie();
+        let _ = hw.phy_reset();
+        let reset = hw.reset_mac();
+        let _ = hw.phy_init();
+        let mut rx = self.rx.lock();
+        let mut tx = self.tx.lock();
+        // `atl1c_up`.
+        if let Err(error) = reset.and_then(|()| self.configure(&mut rx, &mut tx)) {
+            self.state.store(FAILED, Ordering::Release);
+            hw.irq_disable();
+            let _ = hw.stop_mac();
+            narf_module_rt::printkln!("atl1c: no restart after a sleep; interface down");
+            return Err(error);
+        }
+        self.reset_pending.store(false, Ordering::Release);
+        self.link_event.store(false, Ordering::Release);
+        self.state.store(RUNNING, Ordering::Release);
+        let _ = self.check_link(false);
+        self.irq_enable();
+        Ok(())
+    }
+
+    fn wake_on_lan(&self) -> Option<&dyn platform::wake::WakeOnLan> {
+        Some(self)
+    }
+}
+
+impl platform::wake::WakeOnLan for Atl1c {
+    /// Linux `atl1c_get_wol`.
+    fn wol(&self) -> (u32, u32) {
+        let armed = wol::WolFilters::from_wufc(self.wufc.load(Ordering::Acquire));
+        (wol::wol_supported_opts(), wol::wol_opts(armed))
+    }
+
+    /// Linux `atl1c_set_wol`.
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        let filters = wol::wol_filters_from_opts(wolopts).map_err(|_| -95)?;
+        let wufc = filters.to_wufc();
+        self.wufc.store(wufc, Ordering::Release);
+        Ok(wufc != 0)
     }
 }
 
@@ -2141,6 +2253,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
         speed: AtomicU32::new(0),
         full_duplex: AtomicBool::new(false),
         state: AtomicU8::new(RUNNING),
+        wufc: AtomicU32::new(0),
         rx_errors: AtomicU32::new(0),
         tx_errors: AtomicU32::new(0),
     });

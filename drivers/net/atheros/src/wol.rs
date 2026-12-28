@@ -39,6 +39,7 @@
 //! read at bring-up, exactly as Linux keys it off
 //! `hw->nic_type == athr_l2c_b && hw->revision_id == L2CB_V11`.
 
+#[cfg(feature = "builtin")]
 use narf_driver_runtime::MmioRegion;
 
 // ── ethtool WAKE_* (include/uapi/linux/ethtool.h) ───────────────────
@@ -197,9 +198,11 @@ pub trait RegBank {
 }
 
 /// Live `RegBank` over an `MmioRegion`.
+#[cfg(feature = "builtin")]
 #[derive(Debug)]
 pub struct MmioRegBank<'a>(pub &'a MmioRegion);
 
+#[cfg(feature = "builtin")]
 impl RegBank for MmioRegBank<'_> {
     fn read32(&self, offset: u64) -> u32 {
         // SAFETY: the caller owns the BAR0 mapping behind this bank.
@@ -502,7 +505,7 @@ impl WakeStatus {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "builtin"))]
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};

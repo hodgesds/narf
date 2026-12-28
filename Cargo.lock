@@ -2301,6 +2301,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-power",
  "narf-regulator",
  "narf-scheduler",
  "narf-time",

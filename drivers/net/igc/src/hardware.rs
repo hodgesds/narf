@@ -1018,7 +1018,6 @@ pub(crate) fn set_rss_fields(r: &impl Registers, udp4: bool, udp6: bool) {
 
 /// Linux wake flags differ from WUFC. Engines remain DMA-disabled while
 /// the always-on wake comparator and PHY stay powered in D3.
-#[cfg(feature = "builtin")]
 pub(crate) fn wake(r: &impl Registers, flags: u32) -> Result<bool, IgcError> {
     if flags & !0x2f != 0 {
         return Err(IgcError::Other("unsupported wake flags"));
@@ -1028,10 +1027,14 @@ pub(crate) fn wake(r: &impl Registers, flags: u32) -> Result<bool, IgcError> {
         filter &= !1;
     }
     if filter != 0 {
-        r.write(0, r.read(0) | 0x00100000);
+        // igc_setup_rctl: the receive unit runs, its queues do not.
+        let mut rctl = r.read(0x100) & !(0x3000 | 0xc0 | 0x30000 | 4);
+        rctl |= 2 | 0x20 | 0x8000 | 0x0400_0000; // EN, LPE, BAM, SECRC
         if flags & 4 != 0 {
-            r.write(0x100, r.read(0x100) | 0x10);
+            rctl |= 0x10; // MPE
         }
+        r.write(0x100, rctl);
+        r.write(0, r.read(0) | 0x00100000);
         phy_transaction(r, || {
             let v = mdio(r, 0, None)?;
             mdio(r, 0, Some(v & !0x800))?;
@@ -1046,6 +1049,18 @@ pub(crate) fn wake(r: &impl Registers, flags: u32) -> Result<bool, IgcError> {
     }
     r.flush();
     Ok(filter != 0)
+}
+
+/// Clear the wake filters and, as `__igc_resume` does, the wake status (W1C).
+pub(crate) fn disarm_wake(r: &impl Registers) {
+    r.write(0x5800, 0);
+    r.write(0x5808, 0);
+    r.write(0x5810, u32::MAX);
+}
+
+/// `igc_release_hw_control`: the firmware may take the function over.
+pub(crate) fn release_control(r: &impl Registers) {
+    r.write(0x18, r.read(0x18) & !0x1000_0000);
 }
 
 #[cfg(feature = "builtin")]

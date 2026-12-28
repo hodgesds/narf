@@ -34,9 +34,12 @@
 //! * a TX descriptor not completed within `NV_WATCHDOG_TIMEO` (5 s), or an
 //!   `NVREG_IRQ_RECOVER_ERROR` event, rebuilds both rings and restarts the
 //!   engines (the `nv_do_nic_poll` recovery path) and resets the KABI TX
-//!   queue instead of failing the device.
+//!   queue instead of failing the device;
+//! * a system sleep and Wake-on-LAN follow `nv_suspend`, `nv_resume` and
+//!   `nv_set_wol`, with the filter words of the built-in driver's `wol.rs`.
 
 use crate::platform::{self, ffi, network, time::Deadline, BusDevice, Lock};
+use crate::wol;
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
 
@@ -56,6 +59,7 @@ mod kabi {
         ) -> i32;
         pub fn narf_msi_set_enabled(dev: u64, enabled: u32) -> i32;
         pub fn narf_random_bytes(buf: *mut u8, len: usize) -> i32;
+        pub fn narf_pci_config_write32(dev: u64, offset: u16, value: u32) -> i32;
     }
 }
 
@@ -338,7 +342,6 @@ const MIICTL_INUSE: u32 = 0x08000;
 const MIICTL_WRITE: u32 = 0x00400;
 const MIICTL_ADDRSHIFT: u32 = 5;
 const REG_MII_DATA: u64 = 0x194;
-const REG_WAKEUP_FLAGS: u64 = 0x200;
 const REG_MGMT_GET_VERSION: u64 = 0x204;
 const MGMTUNITGETVERSION: u32 = 0x01;
 const REG_MGMT_VERSION: u64 = 0x208;
@@ -511,6 +514,11 @@ const NO_VECTOR: u32 = u32::MAX;
 const RUNNING: u8 = 0;
 const FAILED: u8 = 1;
 const STOPPED: u8 = 2;
+const SUSPENDED: u8 = 3;
+
+// Linux `NV_MSI_PRIV_OFFSET` and `NV_MSI_PRIV_VALUE`, in configuration space.
+const NV_MSI_PRIV_OFFSET: u16 = 0x68;
+const NV_MSI_PRIV_VALUE: u32 = 0xffff_ffff;
 
 /// Linux `DESC_VER_1..3`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1308,6 +1316,10 @@ struct ForceDeth {
     /// MSI delivery is on and IrqMask is live.
     msi: AtomicBool,
     state: AtomicU8,
+    /// Linux `np->wolenabled`.
+    wol: AtomicBool,
+    /// Linux `np->saved_config_space`: the registers of a device that sleeps.
+    saved: Lock<Vec<u32>>,
     rx_errors: AtomicU32,
     tx_errors: AtomicU32,
 }
@@ -1937,6 +1949,9 @@ impl ForceDeth {
         );
         regs.write(REG_MII_SPEED, MIISPEED_BIT8 | MIIDELAY);
         regs.write(REG_MII_MASK, MII_LINKCHANGE);
+        if self.wol.load(Ordering::Acquire) {
+            regs.write(wol::REG_WAKEUP_FLAGS, wol::WAKEUPFLAGS_ENABLE);
+        }
         let power = regs.read(REG_POWER_STATE);
         if power & POWERSTATE_POWEREDUP == 0 {
             regs.write(REG_POWER_STATE, POWERSTATE_POWEREDUP | power);
@@ -2031,7 +2046,6 @@ impl ForceDeth {
         if self.running() {
             regs.write(REG_IRQ_MASK, self.chip.irqmask);
         }
-        narf_module_rt::printkln!("forcedeth: MSI enabled");
     }
 
     // ── Failure, recovery and unload ───────────────────────────────────
@@ -2138,6 +2152,18 @@ impl ForceDeth {
         release_sema(&self.regs, &self.chip, self.mgmt_sema);
     }
 
+    /// The part of Linux `nv_close` that stops the device. Callers hold the
+    /// link, RX and TX locks.
+    fn halt(&self, state: u8) {
+        self.state.store(state, Ordering::Release);
+        // Otherwise stop_tx bricks the NIC.
+        self.update_pause(false, false);
+        self.stop_rxtx();
+        self.txrx_reset();
+        self.disable_hw_irqs();
+        self.regs.push();
+    }
+
     /// Module unload: Linux `nv_close` (leaving the receiver stopped, since
     /// the rings are about to go) and `nv_remove`; bus mastering is proven
     /// off before the kernel may free the DMA mappings.
@@ -2147,13 +2173,7 @@ impl ForceDeth {
             let _state = self.link.lock();
             let _rx = self.rx.lock();
             let _tx = self.tx.lock();
-            self.state.store(STOPPED, Ordering::Release);
-            // Otherwise stop_tx bricks the NIC.
-            self.update_pause(false, false);
-            self.stop_rxtx();
-            self.txrx_reset();
-            self.disable_hw_irqs();
-            self.regs.push();
+            self.halt(STOPPED);
             self.restore_mac_addr();
             self.restore_phy();
             self.mgmt_release_sema();
@@ -2498,7 +2518,97 @@ impl network::Nic for ForceDeth {
     }
 
     fn failed(&self) -> bool {
-        !self.running() || self.regs.failed()
+        !matches!(self.state.load(Ordering::Acquire), RUNNING | SUSPENDED) || self.regs.failed()
+    }
+
+    fn sleeps(&self) -> bool {
+        true
+    }
+
+    /// Linux `nv_suspend`.
+    fn suspend(&self) {
+        let regs = &self.regs;
+        {
+            let _state = self.link.lock();
+            let _rx = self.rx.lock();
+            let _tx = self.tx.lock();
+            // `nv_close`.
+            self.halt(SUSPENDED);
+            self.carrier.store(false, Ordering::Release);
+            // `nv_drain_rxtx`: the receiver goes on without a buffer.
+            for slot in 0..TX_RING {
+                self.clear_desc(self.tx_desc(slot));
+            }
+            for slot in 0..RX_RING {
+                self.clear_desc(self.rx_desc(slot));
+            }
+            fence(Ordering::SeqCst);
+            // There is no `phy_power_down` parameter: the PHY and the receiver
+            // stay on also without Wake-on-LAN, as by default in Linux.
+            self.txrx_gate(false);
+            regs.write(REG_PACKET_FILTER, PFF_ALWAYS | PFF_MYADDR);
+            self.start_rx();
+        }
+        let saved: Vec<u32> = (0..self.chip.register_size)
+            .step_by(4)
+            .map(|off| regs.read(off))
+            .collect();
+        *self.saved.lock() = saved;
+    }
+
+    /// Linux `nv_resume`.
+    fn resume(&self) -> Result<(), i32> {
+        let regs = &self.regs;
+        let saved = core::mem::take(&mut *self.saved.lock());
+        for (off, value) in (0..).step_by(4).zip(saved) {
+            regs.write(off, value);
+        }
+        if self.chip.has(DEV_NEED_MSI_FIX) {
+            // Linux ignores the result.
+            // SAFETY: the KABI checks the device and the offset.
+            let _ = unsafe {
+                kabi::narf_pci_config_write32(
+                    self.device.token,
+                    NV_MSI_PRIV_OFFSET,
+                    NV_MSI_PRIV_VALUE,
+                )
+            };
+        }
+        // Whether the PHY does a gigabit does not change over a sleep.
+        let mut phy = self.phy;
+        if phy_init(regs, &self.chip, &mut phy).is_err() {
+            narf_module_rt::printkln!("forcedeth: PHY init failed");
+        }
+        if let Err(error) = self.open() {
+            self.state.store(FAILED, Ordering::Release);
+            self.quiesce();
+            narf_module_rt::printkln!("forcedeth: no restart after a sleep; interface down");
+            return Err(error);
+        }
+        self.state.store(RUNNING, Ordering::Release);
+        self.enable_irqs();
+        Ok(())
+    }
+
+    fn wake_on_lan(&self) -> Option<&dyn platform::wake::WakeOnLan> {
+        Some(self)
+    }
+}
+
+impl platform::wake::WakeOnLan for ForceDeth {
+    /// Linux `nv_get_wol`.
+    fn wol(&self) -> (u32, u32) {
+        let enabled = self.wol.load(Ordering::Acquire);
+        (wol::wol_supported_opts(), wol::wol_opts(enabled))
+    }
+
+    /// Linux `nv_set_wol`.
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        let enabled = wol::set_wol(wolopts, self.wol.load(Ordering::Acquire));
+        self.wol.store(enabled, Ordering::Release);
+        self.regs
+            .write(wol::REG_WAKEUP_FLAGS, wol::wakeup_flags(enabled));
+        Ok(enabled)
     }
 }
 
@@ -2556,7 +2666,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
     );
     regs.write(REG_MAC_ADDR_B, u32::from_le_bytes([mac[4], mac[5], 0, 0]));
     // No wake-on-LAN.
-    regs.write(REG_WAKEUP_FLAGS, 0);
+    regs.write(wol::REG_WAKEUP_FLAGS, 0);
     if chip.has(DEV_HAS_POWER_CNTRL) {
         // Take the PHY and the NIC out of low-power mode.
         let mut power = regs.read(REG_POWER_STATE2) & !POWERSTATE2_POWERUP_MASK;
@@ -2641,6 +2751,8 @@ fn bring_up(token: u64) -> Result<(), i32> {
         vector: AtomicU32::new(NO_VECTOR),
         msi: AtomicBool::new(false),
         state: AtomicU8::new(RUNNING),
+        wol: AtomicBool::new(false),
+        saved: Lock::new(Vec::new()),
         rx_errors: AtomicU32::new(0),
         tx_errors: AtomicU32::new(0),
     });
@@ -2657,6 +2769,9 @@ fn bring_up(token: u64) -> Result<(), i32> {
         return Err(error);
     }
     nic.enable_irqs();
+    if nic.msi.load(Ordering::Acquire) {
+        narf_module_rt::printkln!("forcedeth: MSI enabled");
+    }
     narf_module_rt::printkln!(
         "forcedeth: {:04x}:{:04x} rev {:#04x} desc v{} PHY {:04x}@{}{}, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         device.vendor,

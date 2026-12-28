@@ -12,7 +12,8 @@
 //! Linux-ported reset, SFP+/PHY link and flow-control code the built-in
 //! driver uses (`module_hw` includes those files). X550, X550EM and E610 stay
 //! built-in only: their link bring-up needs the firmware PHY and admin-queue
-//! paths the module ABI does not carry.
+//! paths the module ABI does not carry. Both builds sleep and wake on LAN with
+//! `ixgbe/pm.rs` and `ixgbe/wol.rs`.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -45,6 +46,12 @@ pub mod ixgbe;
 mod module_hw;
 #[cfg(feature = "module")]
 mod module_probe;
+#[cfg(feature = "module")]
+#[path = "../../module_sleep.rs"]
+mod sleep;
+#[cfg(feature = "module")]
+#[path = "../../module_wake.rs"]
+mod wake;
 
 narf_driver! {
     name: "ixgbe",

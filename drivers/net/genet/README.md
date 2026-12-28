@@ -31,7 +31,13 @@ delivers plain slices with no `RxMeta` channel — and GENET has
 no hardware TSO in Linux, so TSO/VLAN-insert/SCTP requests are
 rejected rather than sent partially offloaded.
 
-Not yet: multi-queue, RX checksum advertisement, WoL/EEE,
+A system sleep stops the MAC and powers the PHY down, and resume runs
+the bring-up program again (`engine.rs`, which `genet.ko` shares). There
+is no Wake-on-LAN, as in Linux on the BCM2711, whose node lacks the
+interrupt for it. The PHY keeps the set-up of the firmware, so it does
+not go to the deeper IDDQ state that Linux resets it from.
+
+Not yet: multi-queue, RX checksum advertisement, EEE,
 link/MDIO interrupts (link is polled), loadable-module build
 (blocked on the module DT datapath export), hardware
 validation. DMA buffers are allocated below 4 GiB and descriptor

@@ -11,8 +11,9 @@ frame preemption), `traffic.rs` (flow rules and traffic scheduling),
 `tests.rs`.
 
 Dual-build: the built-in build compiles the real driver; the module
-build registers through the device C ABI and shares reset, PHY, and
-queue programming with the built-in path.
+build registers through the device C ABI and shares reset, PHY, queue
+and Wake-on-LAN programming with the built-in path. Both sleep and wake on
+LAN; the host tests of the module are in `module_tests.rs`.
 
 - Spec: [drivers/net specification](../specification/spec.md)
 - Research: [drivers/net research](../research/README.md)
