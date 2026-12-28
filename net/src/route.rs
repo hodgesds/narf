@@ -58,6 +58,7 @@ use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, Place, PrefixTrie};
 use crate::tcb_map::TcbMap;
+use narf_lib::tcb_map::TcbChunks;
 
 mod hops;
 mod nexthop;
@@ -627,23 +628,21 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
     let table = fib.new_table(alias.route.table);
     let (dst, rank) = (alias.route.dst, alias.rank());
     let node = table.find(key(dst.addr), dst.prefix_len);
-    let held: &[FibAlias] = match node {
-        Some(node) => table.items(node),
-        None => &[],
-    };
-    let first = held.partition_point(|a| a.rank() < rank);
-    let equals = held[first..].partition_point(|a| a.rank() == rank);
+    let equals = node.map_or(0..0, |node| {
+        let held = table.items(node);
+        held.partition_point(|a| a.rank() < rank)..held.partition_point(|a| a.rank() <= rank)
+    });
+    let first = equals.start;
     let mut place = first;
-    if let (Some(node), 1..) = (node, equals) {
+    if let Some(node) = node.filter(|_| !equals.is_empty()) {
+        let held = table.items(node);
         if has(NLM_F_EXCL) {
             return Err(EEXIST as i32);
         }
-        let twin = held[first..first + equals]
-            .iter()
-            .position(|a| a.same_info(&alias));
+        let twin = equals.clone().find(|at| held[*at].same_info(&alias));
         if has(NLM_F_REPLACE) {
             return match twin {
-                Some(0) => Ok(()),
+                Some(at) if at == first => Ok(()),
                 Some(_) => Err(EEXIST as i32),
                 None if !any_iface
                     && (held[first].route.iface != alias.route.iface
@@ -664,7 +663,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
             return Err(EEXIST as i32);
         }
         if has(NLM_F_APPEND) {
-            place += equals;
+            place = equals.end;
         }
     }
     if !has(NLM_F_CREATE) {
@@ -916,7 +915,8 @@ pub fn snapshot() -> Vec<RouteSnapshot> {
 pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
     let fib = ROUTE_TABLE.of(net_ns_id);
     let fib = fib.lock();
-    let mut out = Vec::new();
+    // In pieces, as there are as many as programs make.
+    let mut out = TcbChunks::new();
     for a in fib
         .table(TABLE_MAIN)
         .into_iter()
@@ -957,7 +957,8 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
             irtt: 0,
         });
     }
-    out
+    drop(fib);
+    out.into_iter().collect()
 }
 
 /// Longest-prefix-match lookup for `dst`.

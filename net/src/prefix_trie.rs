@@ -10,9 +10,9 @@
 //! A path without a fork is one step, so a lookup looks at no more nodes than
 //! an address has bits, however many prefixes there are. It allocates nothing.
 //! The nodes are in one table, in pieces as it can be long and grows under a
-//! spinlock, and name each other by their place in it: no function here calls itself, not even to free a tree.
+//! spinlock, and name each other by their place in it: no function here calls
+//! itself, not even to free a tree.
 
-use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::TcbChunks;
 
 /// No node.
@@ -32,7 +32,8 @@ struct Node<T> {
     /// Where the next bit is 0, and where it is 1.
     child: [u32; 2],
     /// Empty where two prefixes part that have no common one of their own.
-    items: TcbVec<T>,
+    /// In pieces, as a prefix has a value for each metric that a program gives.
+    items: TcbChunks<T>,
 }
 
 #[derive(Clone, Debug)]
@@ -132,11 +133,11 @@ impl<T> PrefixTrie<T> {
         None
     }
 
-    pub(crate) fn items(&self, at: At) -> &[T] {
+    pub(crate) fn items(&self, at: At) -> &TcbChunks<T> {
         &self.nodes[at.0 as usize].items
     }
 
-    pub(crate) fn items_mut(&mut self, at: At) -> &mut [T] {
+    pub(crate) fn items_mut(&mut self, at: At) -> &mut TcbChunks<T> {
         &mut self.nodes[at.0 as usize].items
     }
 
@@ -147,7 +148,7 @@ impl<T> PrefixTrie<T> {
         key: u128,
         len: u8,
         item: T,
-        place: impl FnOnce(&[T]) -> usize,
+        place: impl FnOnce(&TcbChunks<T>) -> usize,
     ) {
         let at = self.node_for(key & mask(len), len);
         let items = &mut self.nodes[at as usize].items;
@@ -186,14 +187,7 @@ impl<T> PrefixTrie<T> {
                 return;
             };
             let before = n.items.len();
-            let mut at = 0;
-            while at < n.items.len() {
-                if keep(&mut n.items.as_mut_slice()[at]) {
-                    at += 1;
-                } else {
-                    n.items.remove(at);
-                }
-            }
+            n.items.retain_mut(&mut keep);
             let removed = before - n.items.len();
             if removed != 0 {
                 self.len -= removed;
@@ -456,7 +450,7 @@ impl<T> PrefixTrie<T> {
             len,
             parent,
             child: [NIL; 2],
-            items: TcbVec::new(),
+            items: TcbChunks::new(),
         };
         self.used += 1;
         if self.free != NIL {
@@ -493,7 +487,7 @@ impl<T> PrefixTrie<T> {
             }
             let n = &mut self.nodes[at as usize];
             n.child = [NIL; 2];
-            n.items = TcbVec::new();
+            n.items = TcbChunks::new();
             n.parent = self.free;
             self.free = at;
             self.used -= 1;

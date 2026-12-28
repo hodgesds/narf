@@ -337,6 +337,14 @@ impl<T> TcbChunks<T> {
             .get_mut(at % Self::CHUNK)
     }
 
+    pub fn first(&self) -> Option<&T> {
+        self.get(0)
+    }
+
+    pub fn first_mut(&mut self) -> Option<&mut T> {
+        self.get_mut(0)
+    }
+
     pub fn last(&self) -> Option<&T> {
         self.get(self.len.checked_sub(1)?)
     }
@@ -541,6 +549,11 @@ impl<T> TcbChunks<T> {
         self.groups.iter().flatten().flatten()
     }
 
+    /// The rows, as the slices that they lie in.
+    pub fn pieces(&self) -> impl Iterator<Item = &[T]> {
+        self.groups.iter().flatten().map(TcbVec::as_slice)
+    }
+
     pub fn iter_mut(&mut self) -> ChunksIterMut<'_, T> {
         self.groups.iter_mut().flatten().flatten()
     }
@@ -603,6 +616,12 @@ impl<T> Default for TcbChunks<T> {
 impl<T: Clone> Clone for TcbChunks<T> {
     fn clone(&self) -> Self {
         self.iter().cloned().collect()
+    }
+}
+
+impl<T: PartialEq> PartialEq for TcbChunks<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other)
     }
 }
 
