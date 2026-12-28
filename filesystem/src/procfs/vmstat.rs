@@ -89,11 +89,27 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("compact_daemon_free_scanned", 0),
         ("htlb_buddy_alloc_success", 0),
         ("htlb_buddy_alloc_fail", 0),
-        ("unevictable_pgs_culled", 0),
-        ("unevictable_pgs_scanned", 0),
-        ("unevictable_pgs_rescued", 0),
-        ("unevictable_pgs_mlocked", 0),
-        ("unevictable_pgs_munlocked", 0),
+        (
+            "unevictable_pgs_culled",
+            events(VmEvent::UnevictablePgculled)
+        ),
+        (
+            "unevictable_pgs_scanned",
+            events(VmEvent::UnevictablePgscanned)
+        ),
+        (
+            "unevictable_pgs_rescued",
+            events(VmEvent::UnevictablePgrescued)
+        ),
+        (
+            "unevictable_pgs_mlocked",
+            events(VmEvent::UnevictablePgmlocked)
+        ),
+        (
+            "unevictable_pgs_munlocked",
+            events(VmEvent::UnevictablePgmunlocked)
+        ),
+        // The end of a mapping unlocks its pages before they are freed.
         ("unevictable_pgs_cleared", 0),
         ("unevictable_pgs_stranded", 0),
         ("thp_fault_alloc", 0),

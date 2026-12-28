@@ -718,7 +718,13 @@ pub fn frame::count_as_shmem(frame: PhysFrame, order: u8);
 /// and by request, and of files and anonymous ones; what caches of the kernel were
 /// told to look at, runs of kswapd, writes to `vm.drop_caches`, and OOM kills; what the
 /// allocator gave out and got back, pages that moved, compaction, swap transfers and the
-/// balloon. Those of scans count by node.
+/// balloon; copies of KSM pages, pages given up with `MADV_FREE`, and pages that are
+/// locked in memory or not any more. Those of scans count by node.
+///
+/// The reverse map marks each entry whose mapping is locked (`rmap::set_locked`): the
+/// first such entry of a page and the end of the last one count. The mark is made where
+/// a page comes into a locked region, under the same hold of the region lock, and by
+/// mlock and munlock for the pages that are there; it goes with the entry.
 pub enum vmstat::VmEvent { .. }
 pub fn vmstat::count_event(event: VmEvent, n: u64);
 pub fn vmstat::count_node_event(node: usize, event: VmEvent, n: u64);

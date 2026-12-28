@@ -380,6 +380,17 @@ pub enum VmEvent {
     CompactFreeScanned,
     /// `COMPACTISOLATED`: pages it took aside for one or the other.
     CompactIsolated,
+    /// `UNEVICTABLE_PGMLOCKED`: pages that are locked in memory from then on.
+    UnevictablePgmlocked,
+    /// `UNEVICTABLE_PGMUNLOCKED`: those that are not any more.
+    UnevictablePgmunlocked,
+    /// `UNEVICTABLE_PGCULLED`: pages that reclaim leaves alone from then on, because they
+    /// are locked or of shared memory, which has no swap.
+    UnevictablePgculled,
+    /// `UNEVICTABLE_PGRESCUED`: those that it may take again.
+    UnevictablePgrescued,
+    /// `UNEVICTABLE_PGSCANNED`: pages looked at for that when a segment was unlocked.
+    UnevictablePgscanned,
 }
 
 impl VmEvent {
@@ -394,7 +405,7 @@ impl VmEvent {
 }
 
 const NODE_EVENTS: usize = VmEvent::LAST_OF_NODES as usize + 1;
-const EVENTS: usize = VmEvent::CompactIsolated as usize + 1;
+const EVENTS: usize = VmEvent::UnevictablePgscanned as usize + 1;
 
 /// A pass of reclaim adds up what it counts, so all CPUs share these.
 static NODE_EVENT_COUNTS: [[AtomicU64; NODE_EVENTS]; MAX_NUMA_NODES] =

@@ -2520,7 +2520,8 @@ pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_r
 dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
 reclaim then finds used (they are mapped at once, so no fault tells); `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
-`compact_free_scanned` and `compact_isolated`.
+`compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
+mappings, and for those of shared memory, which has no swap and so is never evictable.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 

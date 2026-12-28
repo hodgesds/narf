@@ -3092,6 +3092,8 @@ pub fn alloc_shmem_frame(
         free_frame(frame);
         return Err(error);
     }
+    // It has no swap (`mapping_set_unevictable`).
+    count_event(VmEvent::UnevictablePgculled, 1);
     Ok(frame)
 }
 
@@ -3163,6 +3165,7 @@ pub(crate) fn count_uncharged(frame: PhysFrame, order: u8, kind: PageKind) {
 pub fn count_as_shmem(frame: PhysFrame, order: u8) {
     count_uncharged(frame, order, PageKind::Shmem);
     cow::set_frame_memcg(frame.start_address(), crate::vmstat::graphics_word());
+    count_event(VmEvent::UnevictablePgculled, 1 << order);
 }
 
 /// Record on `head` that its `bytes` block holds `kind` and is charged to memory

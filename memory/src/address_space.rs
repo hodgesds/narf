@@ -37,6 +37,8 @@ mod guard_ranges;
 mod ksm_vm;
 #[path = "map_count.rs"]
 mod map_count;
+#[path = "mlock.rs"]
+mod mlock;
 #[path = "nofault.rs"]
 mod nofault;
 #[path = "page_monitor.rs"]
@@ -8265,6 +8267,7 @@ impl AddressSpace {
             self.flush_region_broadcast(source, len >> 12);
         }
         self.flush_region_broadcast(destination, len >> 12);
+        self.mark_locked_pages(destination_lo, destination_hi);
         self.bump_mmap_cursor_past(destination_lo, len);
         let eager = source_perms.contains(RegionPerms::LOCKED)
             && !source_perms.contains(RegionPerms::LOCK_ONFAULT)
@@ -11010,6 +11013,7 @@ impl AddressSpace {
         // region-lock transaction. An overlapping unmap cannot free `phys`
         // between the leaf install and rmap registration.
         crate::rmap::add_reserved(phys, self.root, VirtAddr::new(v));
+        self.mark_if_locked(perms, phys, v);
         regions.demand_pages.remove(v);
         Ok(true)
     }
@@ -11898,6 +11902,7 @@ impl AddressSpace {
                         // left absent may still have its owner: add it once.
                         if !crate::rmap::contains_owner(phys, self.root, va) {
                             crate::rmap::add(phys, self.root, va);
+                            self.mark_if_locked(perms, phys, v);
                         }
                         Ok(())
                     }
@@ -12370,6 +12375,7 @@ impl AddressSpace {
                                     }
                                     regions.acct.add_resident(perms, 1);
                                     crate::rmap::add_reserved(phys, self.root, VirtAddr::new(va));
+                                    self.mark_if_locked(perms, phys, va);
                                     regions.demand_pages.remove(va);
                                     installed += 1;
                                 } else {
@@ -12494,6 +12500,7 @@ impl AddressSpace {
                     // As the x86_64 twin: add a surviving owner only once.
                     if !crate::rmap::contains_owner(phys, self.root, va) {
                         crate::rmap::add(phys, self.root, va);
+                        self.mark_if_locked(perms, phys, v);
                     }
                     Ok(())
                 }
@@ -12987,6 +12994,9 @@ impl AddressSpace {
             drop(regions);
             drop(huge);
         }
+        if current.is_some() {
+            self.settle_locked_pages(0, Self::USER_HALF_END);
+        }
         drop(vma_guard);
         drop(quiesced);
         if current == Some(FutureLockPolicy::Eager)
@@ -13009,6 +13019,8 @@ impl AddressSpace {
         // Every LOCKED bit is now clear, so locked_vm is exactly zero
         // (guard/exempt regions never carry accountable lock bytes).
         regions.acct.locked_bytes = 0;
+        drop(regions);
+        self.settle_locked_pages(0, Self::USER_HALF_END);
         Ok(())
     }
 
@@ -13149,6 +13161,9 @@ impl AddressSpace {
                 RegionPerms::LOCK_ONFAULT,
                 false,
             )?;
+            drop(g);
+            drop(huge);
+            self.settle_locked_pages(lo, covered_hi);
             if covered_hi < hi {
                 return Err(AddressSpaceError::Unmapped);
             }
@@ -13256,6 +13271,9 @@ impl AddressSpace {
             RegionPerms::LOCK_ONFAULT,
             true,
         )?;
+        drop(regions);
+        drop(huge);
+        self.settle_locked_pages(lo, covered_hi);
         if covered_hi < hi {
             return Err(AddressSpaceError::Unmapped);
         }
@@ -13290,6 +13308,9 @@ impl AddressSpace {
             RegionPerms::LOCKED,
             false,
         )?;
+        drop(g);
+        drop(huge);
+        self.settle_locked_pages(lo, covered_hi);
         if covered_hi < hi {
             return Err(AddressSpaceError::Unmapped);
         }
@@ -15070,7 +15091,9 @@ impl AddressSpace {
     /// page-table root must remain live for the duration of the call.
     pub unsafe fn materialize(&self) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded from this method's contract.
-        unsafe { self.materialize_window(None) }
+        let result = unsafe { self.materialize_window(None) };
+        self.mark_locked_pages(0, Self::USER_HALF_END);
+        result
     }
 
     /// Materialize only the VMA named by `receipt` if that exact publication
@@ -15173,7 +15196,9 @@ impl AddressSpace {
             .filter(|end| *end <= Self::USER_HALF_END)
             .ok_or(AddressSpaceError::OutOfRange)?;
         // SAFETY: range validation above plus the caller's live-root contract.
-        unsafe { self.materialize_window(Some((lo, hi))) }
+        let result = unsafe { self.materialize_window(Some((lo, hi))) };
+        self.mark_locked_pages(lo, hi);
+        result
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -16112,8 +16137,10 @@ impl AddressSpace {
                 region.store_backing(page_idx, new_phys);
                 // This owner's page now maps its private copy: move its rmap
                 // entry (other COW sharers of `old_phys` keep theirs).
+                let perms = region.perms;
                 crate::rmap::remove(old_phys, self.root, VirtAddr::new(v));
                 crate::rmap::add(new_phys, self.root, VirtAddr::new(v));
+                self.mark_if_locked(perms, new_phys, v);
                 regions.cow_pages.remove(&v);
                 // wp_page_copy's ptep_clear_flush: once this owner's
                 // reference is gone the other may be reclaimed or unmapped,
@@ -16260,6 +16287,7 @@ impl AddressSpace {
         // translation of `page_va` was already invalidated before the copy.
         crate::rmap::remove(old_phys, self.root, page_va);
         crate::rmap::add(new_phys, self.root, page_va);
+        self.mark_locked_pages(v, v + 4096);
         crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
         Ok(old_node)
     }
@@ -16534,6 +16562,7 @@ impl AddressSpace {
         // `page_va` before it copied, so nothing can reach `old_phys` now.
         crate::rmap::remove(old_phys, self.root, page_va);
         crate::rmap::add(new_phys, self.root, page_va);
+        self.mark_locked_pages(page_va.as_u64(), page_va.as_u64() + 4096);
         crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
         Ok(new_phys)
     }
@@ -16616,6 +16645,7 @@ impl AddressSpace {
         drop(regions);
         crate::rmap::remove(expected_src, self.root, page_va);
         crate::rmap::add(dst, self.root, page_va);
+        self.mark_locked_pages(page_va.as_u64(), page_va.as_u64() + 4096);
         self.flush_region_broadcast(page_va, 1);
         Ok(())
     }
@@ -17968,14 +17998,15 @@ impl AddressSpace {
                     Some(&SwapPageState::Loading),
                     "swap-in ownership transition changed before publish"
                 );
-                {
+                let perms = {
                     let region = table
                         .containing_backing_mut(va)
                         .expect("swap-in region disappeared during transaction");
                     let index = ((va - region.base.as_u64()) >> 12) as usize;
                     assert_eq!(region.phys[index], PhysAddr::new(0));
                     region.store_backing(index, *phys);
-                }
+                    region.perms
+                };
                 // Swapped back in: one more resident page (in-place
                 // backing write, invisible to the insert/remove
                 // accounting primitives).
@@ -17984,6 +18015,7 @@ impl AddressSpace {
                 // A page without a leaf has one too, as after
                 // mprotect(PROT_NONE).
                 crate::rmap::add(*phys, self.root, VirtAddr::new(va));
+                self.mark_if_locked(perms, *phys, va);
                 table.swap_pages.remove(&va);
             }
         });
