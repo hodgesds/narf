@@ -1455,7 +1455,7 @@ impl Stage {
     /// in an interrupt.
     fn note_woken(&self, slot: u64) {
         let mut slots = self.woken_slots.lock();
-        if slots.len() < slots.capacity() {
+        if slots.len() < slots.capacity().min(WOKEN_MAX) {
             slots.push(slot);
         }
         drop(slots);
@@ -1627,11 +1627,20 @@ impl Stage {
             }
         };
         if self.woken.swap(false, Ordering::SeqCst) || restless {
-            let slots: Vec<u64> = core::mem::take(&mut *self.woken_slots.lock())
-                .into_iter()
-                .collect();
+            // Copied and emptied, not taken: `note_woken`, in interrupts, only
+            // fills what room the buffer has.
+            let mut slots: Vec<u64> = Vec::with_capacity(WOKEN_MAX);
+            let full = {
+                let mut noted = self.woken_slots.lock();
+                let full = noted.len() >= noted.capacity().min(WOKEN_MAX);
+                if !full {
+                    slots.extend_from_slice(noted.as_slice());
+                }
+                noted.clear();
+                full
+            };
             let st = self.st.lock();
-            if restless || slots.len() >= WOKEN_MAX {
+            if restless || full {
                 let running = st.hctx.iter().flat_map(|h| h.running.iter().flatten());
                 woken.extend(running.filter(all).cloned());
             } else {
@@ -2231,6 +2240,39 @@ static IOPRIO: OnceLock<IoprioLookup> = OnceLock::new();
 pub fn install_ioprio(lookup: IoprioLookup) {
     let _ = IOPRIO.set(lookup);
 }
+
+/// A stage that was reaped still has room for the wakes that come next, in
+/// interrupts, where it cannot grow. Without it, a wake was not noted and the
+/// next kick found nothing to poll.
+fn smoke_block_reap_keeps_room_for_wakes() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let stage = Stage::new();
+    // As `Stage::list` does with a disk's first request.
+    stage.woken_slots.lock().reserve(WOKEN_MAX);
+    for round in 0..3u64 {
+        stage.note_woken(round);
+        if stage.woken_slots.lock().as_slice() != [round] {
+            return TestResult::Fail("a wake after a reap was not noted");
+        }
+        stage.reap(false);
+        if !stage.woken_slots.lock().is_empty() {
+            return TestResult::Fail("a reap left what it had looked at");
+        }
+    }
+    // More than there is room for: the rest are looked for.
+    for slot in 0..WOKEN_MAX as u64 + 8 {
+        stage.note_woken(slot);
+    }
+    if stage.woken_slots.lock().len() != WOKEN_MAX {
+        return TestResult::Fail("the noted wakes grew past their buffer");
+    }
+    stage.reap(false);
+    if stage.woken_slots.lock().capacity() < WOKEN_MAX {
+        return TestResult::Fail("a reap gave the buffer away");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("block/queue-knobs", smoke_block_reap_keeps_room_for_wakes);
 
 fn part(entry: Arc<Entry>, idx: usize) -> BoxedCompletion {
     Box::pin(PartFuture {
