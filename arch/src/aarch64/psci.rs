@@ -121,7 +121,8 @@ const MPIDR_HWID_MASK: u64 = 0xff_00ff_ffff;
 /// Only X0..X3 are read back: the PSCI functions NARF calls return
 /// at most four words, and SMCCC v1.1+ (DEN0028 §2.7) mandates the
 /// callee preserve X4..X17, so the compiler may keep live values
-/// there across the call.
+/// there across the call. It counts as an access to memory: a CPU that it
+/// starts, or this one when it goes off, relies on every store before it.
 ///
 /// # Safety
 /// CPL = 0 (EL1). Issuing SMCs has well-defined semantics on
@@ -140,7 +141,7 @@ pub unsafe fn smc(fn_id: u32, arg1: u64, arg2: u64, arg3: u64) -> [u64; 4] {
             inout("x1") x1,
             inout("x2") x2,
             inout("x3") x3,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
     [x0, x1, x2, x3]
@@ -167,7 +168,7 @@ pub unsafe fn hvc(fn_id: u32, arg1: u64, arg2: u64, arg3: u64) -> [u64; 4] {
             inout("x1") x1,
             inout("x2") x2,
             inout("x3") x3,
-            options(nomem, nostack),
+            options(nostack),
         );
     }
     [x0, x1, x2, x3]

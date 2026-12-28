@@ -528,6 +528,18 @@ pub fn remap_mmio(cpu_index: u32) {
     map_gicr(cpu_index);
 }
 
+/// `broken_rdists` of Linux v7.4: whether `cpu_index`, for which [`remap_mmio`]
+/// has run, must stay offline. ACPI names each CPU's redistributor in the CPU's
+/// GICC entry, without a GICR range, and has none for this CPU.
+pub fn lacks_rdist(cpu_index: u32) -> bool {
+    let unknown = GICR_PA
+        .get(cpu_index as usize)
+        .is_some_and(|pa| pa.load(Ordering::Acquire) == 0);
+    !is_v2()
+        && unknown
+        && super::its::firmware_rdists().is_some_and(|(regions, _, _)| regions.is_empty())
+}
+
 /// Raw `GICD_TYPER` (ITLinesNumber [4:0] on both versions; GICv3 adds
 /// IDbits [23:19] and LPIS bit 17, which the ITS sizes its tables from).
 pub fn gicd_typer() -> u32 {

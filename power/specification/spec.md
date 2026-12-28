@@ -3238,7 +3238,9 @@ that run end (`narf_aml::sync::stop_evaluations`; `FirmwareBusy` if one does not
 within `pm_freeze_timeout`). Then each secondary CPU is parked between polls with
 its queue intact and stopped (`cpu_lifecycle::cpu_park`, `stop_parked`,
 scheduler §3.5.1). If one of them cannot be stopped, as an aarch64 CPU of a spin
-table, there is no hibernation (`NoCpuHotplug`, Linux `cpus_are_stuck_in_kernel`).
+table, or one that never came online may still run in the kernel
+(`cpu_lifecycle::cpus_are_stuck`), there is no hibernation (`NoCpuHotplug`, Linux
+`cpus_are_stuck_in_kernel`).
 The image is written on the boot CPU alone. The restored image restarts the CPUs
 before its devices' restore callbacks; a failure restarts them before thawing. The
 resume stops the boot kernel's own secondary CPUs before the jump, so none of them

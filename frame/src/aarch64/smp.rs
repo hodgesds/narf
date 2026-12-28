@@ -249,7 +249,7 @@ fn wait_online(logical: u32) -> bool {
     while !narf_lib::smp::is_online(logical) {
         spins += 1;
         if spins > 10_000_000 {
-            let _ = writeln!(Writer, "  smp: AP {} never reported online", logical);
+            cpu_hotplug::report_no_show(logical);
             return false;
         }
         core::hint::spin_loop();
@@ -298,6 +298,23 @@ pub unsafe fn start_aps(psci_present: bool, dtb_phys: Option<u64>) -> u32 {
             }
         };
 
+        // Map this AP's GIC redistributor from the BSP, before the AP runs.
+        // The AP would otherwise have to `ioremap` its own frame inside
+        // `gic::init_ap`, which means allocating and taking the vmalloc locks
+        // on a CPU that is still mid-bring-up with interrupts masked. Doing it
+        // here keeps that work on the BSP and bounds it to CPUs that actually
+        // start, rather than pre-mapping all MAX_CPUS frames.
+        narf_interrupts::aarch64::gic::remap_mmio(logical);
+
+        if narf_interrupts::aarch64::gic::lacks_rdist(logical) {
+            let _ = writeln!(
+                Writer,
+                "  smp: AP aff={:#x} kept offline: no GICR base address in its GICC entry",
+                target_aff
+            );
+            continue;
+        }
+
         // Allocate one contiguous stack block. The AP starts with the MMU off,
         // so AP_STACKS carries its physical top; smp_entry.S rebases the empty
         // stack to the high direct map immediately after enabling the MMU.
@@ -320,14 +337,7 @@ pub unsafe fn start_aps(psci_present: bool, dtb_phys: Option<u64>) -> u32 {
         unsafe { narf_arch::aarch64::cache::clean_inval_to_poc(slot as usize, 8) };
         compiler_fence(Ordering::SeqCst);
 
-        // Map this AP's GIC redistributor from the BSP, before the AP runs.
-        // The AP would otherwise have to `ioremap` its own frame inside
-        // `gic::init_ap`, which means allocating and taking the vmalloc locks
-        // on a CPU that is still mid-bring-up with interrupts masked. Doing it
-        // here keeps that work on the BSP and bounds it to CPUs that actually
-        // start, rather than pre-mapping all MAX_CPUS frames.
-        narf_interrupts::aarch64::gic::remap_mmio(logical);
-
+        cpu_hotplug::begin_boot();
         let released = match start {
             StartMethod::Psci => {
                 cpu_hotplug::note_psci_cpu(logical);

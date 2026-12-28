@@ -231,8 +231,19 @@ fn smoke_cpu_down_asks_the_architecture() -> TestResult {
         let can = hotpluggable(there) || cpu_lifecycle::can_stop(there);
         (can, cpu_down(there, &cap))
     });
+    let stuck = [true, false].map(|stuck| {
+        let answer: fn() -> bool = if stuck { || true } else { || false };
+        cpu_lifecycle::set_physical_hooks(PhysicalHooks {
+            stuck: answer,
+            ..hooks
+        });
+        cpu_lifecycle::cpus_are_stuck()
+    });
     cpu_lifecycle::set_physical_hooks(hooks);
 
+    if stuck != [true, false] {
+        return TestResult::Fail("a CPU that is stuck in the kernel is not reported");
+    }
     if refused
         != [
             (false, Err(HotPlugError::Unsupported)),
