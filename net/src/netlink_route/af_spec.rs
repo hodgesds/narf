@@ -4,7 +4,7 @@
 
 //! `IFLA_AF_SPEC` of a link: what each family says about the device, and sets
 //! (`rtnl_fill_link_af`, `validate_linkmsg` and `do_setlink`, net/core/rtnetlink.c, and
-//! `inet_af_ops`, net/ipv4/devinet.c of v6.17). The part of IPv6 is [`super::inet6_link`]'s.
+//! `inet_af_ops`, net/ipv4/devinet.c of v7.4). The part of IPv6 is [`super::inet6_link`]'s.
 
 use alloc::vec::Vec;
 

@@ -5362,7 +5362,10 @@ References (public-only, all IETF documents):
   header; one that nobody knows is answered with Parameter Problem code 1. Options that
   are not known are skipped, dropped or answered as their number says, and
   `net.ipv6.max_{hbh,dst}_opts_number`, `max_hbh_length` and `max_dst_opts_length` bound
-  them. A routing header is followed for the types that the device is told to take, by
+  them. A fragment that ends past the longest packet or not at a multiple of 8, a first
+  one that ends before the header of the protocol above, and one within a packet that was
+  put together of fragments are dropped, and their sender is told (code 0 or 3). A routing
+  header is followed for the types that the device is told to take, by
   the smaller of `conf.all` and its own value, and none is type 0 (RFC 5095):
   - type 2, unless `accept_source_route` is below 0, and the Home Address option, both
     for mobile nodes that IPsec has a state for (`xfrm::mobility`, RFC 6275);

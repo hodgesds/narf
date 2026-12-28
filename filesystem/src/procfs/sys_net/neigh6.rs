@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! `/proc/sys/net/ipv6/neigh/{default,<dev>}/*` (`neigh_sysctl_register`,
-//! net/core/neighbour.c of v6.17): the values are `narf_lib::sysctl::neigh6`'s. `default`
+//! net/core/neighbour.c of v7.4): the values are `narf_lib::sysctl::neigh6`'s. `default`
 //! is in the initial namespace alone, and a namespace of other users than the host's has
 //! none of these files.
 

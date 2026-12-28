@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! `net.ipv6.conf.{all,default,<dev>}.*` (Linux `ipv6_devconf`, `net/ipv6/addrconf.c`
-//! of v6.17).
+//! of v7.4).
 //!
 //! The values live here because the IPv6 stack in `narf-net` reads them and
 //! `narf-filesystem` publishes them. Each network namespace has its own `all` and

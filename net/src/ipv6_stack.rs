@@ -405,7 +405,14 @@ pub(crate) fn process_fragment_in(
     // discarded, and so is a non-final fragment whose length is not a
     // multiple of 8 octets.
     let end = offset + payload.len();
+    // The rest of its datagram goes with it.
     if end > usize::from(u16::MAX) || (more && payload.len() % 8 != 0) {
+        let gone = FRAGS
+            .lock()
+            .get_mut(&net_ns_id)
+            .and_then(|frags| frags.remove(&key));
+        drop(gone);
+        mib::of(net_ns_id, fragment.iface).ip(Ip6::ReasmFails, 1);
         return (None, Vec::new());
     }
 
@@ -3061,6 +3068,13 @@ fn local_input(received: Received<'_>) -> bool {
         let step = match chain.next_header() {
             NEXT_HEADER_DESTINATION_OPTIONS => chain.destination_options(),
             NEXT_HEADER_ROUTING => chain.routing(),
+            // `IP6SKB_FRAGMENTED`: a packet is one of fragments once.
+            NEXT_HEADER_FRAGMENT if fragmented => {
+                mib::of(net_ns_id, iface).ip(Ip6::InHdrErrors, 1);
+                let at = chain.at as u32;
+                chain.tell(Icmp6ErrorKind::ParameterProblem(exthdrs::HEADER_FIELD, at));
+                return false;
+            }
             NEXT_HEADER_FRAGMENT => match reassemble(&mut chain, now_ns, csum_unnecessary) {
                 Ok(right) => {
                     (csum_unnecessary, fragmented) = (right, true);
@@ -3096,9 +3110,26 @@ fn reassemble(chain: &mut Chain<'_>, now_ns: u64, csum_unnecessary: bool) -> Res
     let (net_ns_id, iface) = (chain.net_ns_id, chain.iface);
     let counters = mib::of(net_ns_id, iface);
     counters.ip(Ip6::ReasmReqds, 1);
-    let Some(header) = chain.packet.get(chain.at..chain.at + HEADER_LEN) else {
+    let refuse = |chain: &Chain<'_>, code: u8, pointer: usize| {
         counters.ip(Ip6::InHdrErrors, 1);
-        return Err(false);
+        chain.tell(Icmp6ErrorKind::ParameterProblem(code, pointer as u32));
+        Err(false)
+    };
+    let Some(header) = chain.packet.get(chain.at..chain.at + HEADER_LEN) else {
+        return refuse(chain, exthdrs::HEADER_FIELD, chain.at);
+    };
+    let word = u16::from_be_bytes([header[2], header[3]]);
+    let (offset, more) = (usize::from(word & !7), word & 1 != 0);
+    let behind = chain.at + HEADER_LEN;
+    if offset == 0 && more && exthdrs::upper_header_is_cut(&chain.packet, behind, header[0]) {
+        return refuse(chain, exthdrs::HEADERS_CUT, 0);
+    }
+    // `ip6_frag_queue`: it ends past the longest packet, or not where the next can begin.
+    let len = chain.packet.len() - behind;
+    let problem = if offset + len > usize::from(u16::MAX) {
+        Some(chain.at + 2)
+    } else {
+        (more && len % 8 != 0).then_some(4)
     };
     let as_sent = chain.as_sent();
     let (assembled, expired) = process_fragment_in(
@@ -3123,6 +3154,9 @@ fn reassemble(chain: &mut Chain<'_>, now_ns: u64, csum_unnecessary: bool) -> Res
     );
     drop(as_sent);
     send_reassembly_timeouts(&expired);
+    if let Some(pointer) = problem {
+        return refuse(chain, exthdrs::HEADER_FIELD, pointer);
+    }
     // Without it, more is to come.
     let (next_header, body, csum_unnecessary) = assembled.ok_or(true)?;
     let len = chain.at - IPV6_HDR_LEN + body.len();

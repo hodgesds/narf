@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! IPv6 on a device (`struct inet6_dev`, `addrconf_notify`, net/ipv6/addrconf.c of
-//! v6.17), and what a write to `net.ipv6.conf.*` does beside the value
+//! v7.4), and what a write to `net.ipv6.conf.*` does beside the value
 //! (`addrconf_sysctl_*`). The values are `narf_lib::sysctl::ipv6`'s.
 
 use alloc::string::String;

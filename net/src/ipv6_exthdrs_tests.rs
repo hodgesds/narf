@@ -42,6 +42,55 @@ fn answer(net: u64, name: &str, packet: &[u8]) -> Option<(u8, u8, u32)> {
 
 const ANSWERED: Option<(u8, u8, u32)> = Some((129, 0, 0));
 
+/// `ipv6_frag_rcv`, `ip6_frag_queue`: the sender is told of a fragment that cannot be part
+/// of a packet, and of a first one without all headers.
+fn fragments_that_fit_nowhere_are_answered() -> TestResult {
+    const NAME: &str = "v6ext-frag";
+    with_net(0x7636_0094, &[NAME], |net| {
+        let (from, ours) = (global(0, 2), global(0, 1));
+        let fragment = |next: u8, word: u16, payload: &[u8]| {
+            let mut body = alloc::vec![next, 0];
+            body.extend_from_slice(&word.to_be_bytes());
+            body.extend_from_slice(&[0, 0, 0, 9]);
+            body.extend_from_slice(payload);
+            answer(net, NAME, &packet(from, ours, 44, &body))
+        };
+        if fragment(17, 0xfff8, &[0; 16]) != Some((4, 0, 42)) {
+            return Err("the sender of a fragment past the longest packet is not told");
+        }
+        if fragment(17, 8 | 1, &[0; 12]) != Some((4, 0, 4)) {
+            return Err("the sender of a fragment that ends anywhere is not told");
+        }
+        // A TCP header has 20 bytes; the 4 options in front of a UDP header take 8.
+        for (next, payload) in [(6u8, &[0; 16][..]), (60, &[17, 0, 1, 4, 0, 0, 0, 0][..])] {
+            if fragment(next, 1, payload) != Some((4, 3, 0)) {
+                return Err("the sender of a fragment without all headers is not told");
+            }
+        }
+        if fragment(17, 1, &[0; 8]).is_some() {
+            return Err("a first fragment with all headers is refused");
+        }
+        let cut = packet(from, ours, 44, &[17, 0, 0, 1]);
+        if answer(net, NAME, &cut) != Some((4, 0, 40)) {
+            return Err("the sender of half a fragment header is not told");
+        }
+        // Together a packet with a Fragment header.
+        let mut first = alloc::vec![44, 0, 0, 1, 0, 0, 0, 10, 17, 0, 0, 1, 0, 0, 0, 11];
+        first.extend_from_slice(&[0; 8]);
+        let mut last = alloc::vec![44, 0, 0, 16, 0, 0, 0, 10];
+        last.extend_from_slice(&[0; 8]);
+        let told = [first, last].map(|body| answer(net, NAME, &packet(from, ours, 44, &body)));
+        if told != [None, Some((4, 0, 40))] {
+            return Err("the sender of a fragment of a fragment is not told");
+        }
+        if ipv6_stack::reassembly_usage_in(net).0 != 1 {
+            return Err("a fragment that fits nowhere is kept");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_exthdrs", fragments_that_fit_nowhere_are_answered);
+
 /// `ip6_parse_tlv`, `ip6_tlvopt_unknown`: the upper bits of an unknown option say what is
 /// done, padding says nothing, and `net.ipv6.max_*` limit how many options there are and how
 /// long they are.

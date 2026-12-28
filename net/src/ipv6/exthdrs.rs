@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Extension headers of packets that come in (net/ipv6/exthdrs.c and exthdrs_core.c of
-//! v6.17): the options for every hop and for the destination, how many and how long of
+//! v7.4): the options for every hop and for the destination, how many and how long of
 //! them `net.ipv6.max_*_opts_*` allow, and the source routes that `net.ipv6.conf` has the
 //! host follow.
 
@@ -41,8 +41,10 @@ const ROUTING_MOBILE: u8 = 2;
 const ROUTING_SEGMENTS: u8 = 4;
 
 /// Codes of Parameter Problem: `ICMPV6_HDR_FIELD`, `ICMPV6_UNK_OPTION`.
-pub(super) const HEADER_FIELD: u8 = 0;
+pub(crate) const HEADER_FIELD: u8 = 0;
 const UNKNOWN_OPTION: u8 = 2;
+/// `ICMPV6_HDR_INCOMP`: the first fragment has not all headers (RFC 8200 §4.5).
+pub(crate) const HEADERS_CUT: u8 = 3;
 
 /// Where the addresses of the IPv6 header are.
 pub(super) const SRC_AT: usize = 8;
@@ -196,7 +198,7 @@ impl<'a> Chain<'a> {
     }
 
     /// `icmpv6_send`.
-    pub(super) fn tell(&self, kind: Icmp6ErrorKind) {
+    pub(crate) fn tell(&self, kind: Icmp6ErrorKind) {
         ipv6_stack::answer_error(
             self.net_ns_id,
             self.iface,
@@ -479,6 +481,38 @@ impl<'a> Chain<'a> {
         Self::within_sec_path(self.sec_path.take(), || forward(transit));
         false
     }
+}
+
+/// `ipv6frag_thdr_truncated`: whether `packet`, a first fragment whose headers of type `next`
+/// and on begin at `at`, ends before the header of the protocol above IPv6 does.
+pub(crate) fn upper_header_is_cut(packet: &[u8], mut at: usize, mut next: u8) -> bool {
+    const TCP: u8 = 6;
+    const UDP: u8 = 17;
+    const FRAGMENT: u8 = 44;
+    const AUTH: u8 = 51;
+    const ICMPV6: u8 = 58;
+    // `ipv6_skip_exthdr`: a header that is cut itself is another matter.
+    while matches!(next, 0 | 43 | FRAGMENT | AUTH | 59 | 60) {
+        let Some(&[following, len]) = packet.get(at..).and_then(<[u8]>::first_chunk::<2>) else {
+            return false;
+        };
+        at += match next {
+            59 => return false,
+            FRAGMENT => match packet.get(at + 2..at + 4) {
+                Some(&[high, low]) if u16::from_be_bytes([high, low]) & !7 == 0 => 8,
+                _ => return false,
+            },
+            AUTH => (usize::from(len) + 2) * 4,
+            _ => (usize::from(len) + 1) * 8,
+        };
+        next = following;
+    }
+    let len = match next {
+        TCP => 20,
+        UDP | ICMPV6 => 8,
+        _ => 1,
+    };
+    at + len > packet.len()
 }
 
 /// [`Chain::as_sent`].

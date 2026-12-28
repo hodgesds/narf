@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! `net.ipv6.*` but for `conf` and `neigh`: `struct netns_sysctl_ipv6` of Linux v6.17
+//! `net.ipv6.*` but for `conf` and `neigh`: `struct netns_sysctl_ipv6` of Linux v7.4
 //! (`ipv6_table_template`, net/ipv6/sysctl_net_ipv6.c, with those of `route`, `icmp` and
 //! the reassembly, and `inet6_net_init`).
 //!
