@@ -20823,7 +20823,8 @@ mod dma_addr_source_guard {
     /// A handler that declares no domain is denied every driver's memory,
     /// its own driver's too, on a machine that enforces them. The two calls
     /// that declare none are for the kernel core; a driver uses
-    /// `narf_interrupts::IrqAction` or `install_handler_named_domain`.
+    /// `narf_interrupts::IrqAction` or `install_handler_named_domain`, and so
+    /// does the bus, whose handlers stand in for drivers'.
     #[test]
     fn drivers_declare_the_domain_of_their_interrupt_handlers() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -20832,6 +20833,7 @@ mod dma_addr_source_guard {
             .expect("cargo narf manifest dir has a workspace grandparent")
             .to_path_buf();
         let mut files = Vec::new();
+        rust_sources(&root.join("bus/src"), &mut files);
         rust_sources(&root.join("drivers"), &mut files);
         assert!(files.len() > 100, "the source walk found nothing");
         let mut offenders = Vec::new();

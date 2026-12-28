@@ -1429,6 +1429,23 @@ fn module_irq_claim_stub(cookie: u64) -> narf_interrupts::IrqStatus {
     narf_interrupts::IrqStatus::Handled
 }
 
+/// The hard half of a module's interrupt on the device behind `token`.
+///
+/// Its domain is FRAME, not the module's: the module's own handler is not
+/// called from it, but later from the poller, which is a task inside the
+/// module's call gate. What the hard half reads (`DEVICE_CTXS`, the BARs and
+/// vectors of a context) is in TCB memory, which every handler scope reaches,
+/// and its one write goes to a device register. A module's domain would only
+/// add the module's memory to what an interrupt can touch.
+fn module_irq_action(token: u64) -> narf_interrupts::IrqAction {
+    narf_interrupts::IrqAction {
+        name: MODULE_IRQ_HANDLER_NAME,
+        cookie: token,
+        handler: module_irq_claim_stub,
+        domain: narf_lib::id::DomainId::FRAME,
+    }
+}
+
 struct DeviceOp<F>(F);
 
 impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for DeviceOp<F> {
@@ -2538,12 +2555,7 @@ pub fn module_msix_claim(owner: u64, token: u64) -> Result<u16, i32> {
         }
     }
 
-    narf_interrupts::install_handler_named(
-        vector,
-        MODULE_IRQ_HANDLER_NAME,
-        token,
-        module_irq_claim_stub,
-    );
+    module_irq_action(token).install(vector);
     let enabled = cap.invoke(DeviceOp(|| {
         // SAFETY: the table entry and hard handler are installed before
         // delivery is enabled, and this context owns device config space.
@@ -3019,12 +3031,7 @@ pub fn module_msi_enable(owner: u64, token: u64, want: u16) -> Result<ModuleMsiG
         }
     };
     for i in 0..n {
-        narf_interrupts::install_handler_named(
-            base + i,
-            MODULE_IRQ_HANDLER_NAME,
-            token,
-            module_irq_claim_stub,
-        );
+        module_irq_action(token).install(base + i);
     }
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g
