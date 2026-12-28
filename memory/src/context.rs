@@ -205,10 +205,12 @@ impl AllocContext {
 // re-enter reclaim, request OOM, or compact — deadlocking against the very
 // locks reclaim needs, or killing a process to satisfy the reclaimer.
 //
-// The scope is per-CPU, not per-task: `memory` cannot see the current task.
-// That is sound only for a synchronous section — the guard must not be held
-// across an `.await`, a yield, or anything that can migrate the task to
-// another CPU or run another task on this one. The guard is `!Send` so it
+// `memory` cannot see the current task, so the scope is kept by the CPU. It is the
+// task's all the same, as Linux's `current->flags` is: when a task with a stack of
+// its own gives up the CPU inside one, as it does for a device that is busy, the
+// scheduler takes the scope along ([`leave_scopes`], [`return_to_scopes`]), and the
+// timer does not switch the task out. The guard must not be held across an
+// `.await`, which can go on in another task. The guard is `!Send` so it
 // cannot be moved into a spawned future; callers wrap each synchronous
 // chunk (kswapd wraps one reclaim chunk, never its park/await loop). An IRQ
 // landing inside a scope observes the flags too: that only makes its
@@ -322,13 +324,46 @@ pub fn in_memalloc_scope() -> bool {
     SCOPE_DEPTH[scope_cpu()].load(core::sync::atomic::Ordering::Acquire) > 0
 }
 
+/// The scopes of a task that is off the CPU: their flags, and how many they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TaskScopes {
+    flags: u32,
+    depth: u32,
+}
+
+/// The running task gives up this CPU: take its scopes off it. For the scheduler,
+/// which puts them back with [`return_to_scopes`]. The caller cannot leave the CPU
+/// meanwhile.
+#[inline]
+pub fn leave_scopes() -> TaskScopes {
+    use core::sync::atomic::Ordering;
+    let cpu = scope_cpu();
+    if SCOPE_DEPTH[cpu].load(Ordering::Acquire) == 0 {
+        return TaskScopes::default();
+    }
+    TaskScopes {
+        flags: SCOPE_FLAGS[cpu].swap(0, Ordering::AcqRel),
+        depth: SCOPE_DEPTH[cpu].swap(0, Ordering::AcqRel),
+    }
+}
+
+/// The task that [`leave_scopes`] was called for runs again, on this CPU.
+#[inline]
+pub fn return_to_scopes(scopes: TaskScopes) {
+    use core::sync::atomic::Ordering;
+    if scopes.depth != 0 {
+        let cpu = scope_cpu();
+        SCOPE_FLAGS[cpu].store(scopes.flags, Ordering::Release);
+        SCOPE_DEPTH[cpu].store(scopes.depth, Ordering::Release);
+    }
+}
+
 /// RAII memalloc scope: installs `flags` (unioned with any outer scope) for
 /// a synchronous section and restores the previous flags on drop. Nesting
 /// is LIFO, including an IRQ landing inside the section. Must not be held
-/// across an `.await` or yield — see the module note above.
+/// across an `.await` — see the module note above.
 #[derive(Debug)]
 pub struct MemallocScope {
-    cpu: usize,
     previous: u32,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -336,12 +371,16 @@ pub struct MemallocScope {
 impl MemallocScope {
     pub fn enter(flags: AllocFlags) -> Self {
         use core::sync::atomic::Ordering;
-        let cpu = scope_cpu();
-        let previous = SCOPE_FLAGS[cpu].load(Ordering::Acquire);
-        SCOPE_FLAGS[cpu].store(previous | flags.0, Ordering::Release);
-        SCOPE_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
+        // Masked, so that the timer does not move the task between the two: from
+        // then on it does not.
+        let previous = narf_lib::sync::without_interrupts(|| {
+            let cpu = scope_cpu();
+            let previous = SCOPE_FLAGS[cpu].load(Ordering::Acquire);
+            SCOPE_FLAGS[cpu].store(previous | flags.0, Ordering::Release);
+            SCOPE_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
+            previous
+        });
         Self {
-            cpu,
             previous,
             _not_send: core::marker::PhantomData,
         }
@@ -380,13 +419,12 @@ impl MemallocScope {
 impl Drop for MemallocScope {
     fn drop(&mut self) {
         use core::sync::atomic::Ordering;
-        debug_assert_eq!(
-            scope_cpu(),
-            self.cpu,
-            "MemallocScope dropped on another CPU: held across migration/await"
-        );
-        SCOPE_DEPTH[self.cpu].fetch_sub(1, Ordering::AcqRel);
-        SCOPE_FLAGS[self.cpu].store(self.previous, Ordering::Release);
+        narf_lib::sync::without_interrupts(|| {
+            let cpu = scope_cpu();
+            let depth = SCOPE_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+            debug_assert_ne!(depth, 0, "MemallocScope held across an await");
+            SCOPE_FLAGS[cpu].store(self.previous, Ordering::Release);
+        });
     }
 }
 

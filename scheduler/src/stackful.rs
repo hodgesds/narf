@@ -851,7 +851,7 @@ fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32, u32)> {
 }
 
 /// Whether preempting the interrupted continuation now would switch it out
-/// inside a QSBR read section or holding an IRQ-safe spinlock.
+/// inside a QSBR read section or a memalloc scope, or holding an IRQ-safe spinlock.
 ///
 /// A preempted task is requeued and may be stolen, so it can resume on another
 /// CPU and drop its guard there. Unlike a voluntary park this is nobody's bug:
@@ -865,6 +865,7 @@ fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32, u32)> {
 fn preempt_would_carry_cpu_local_state() -> bool {
     narf_rcu::reader_nesting() != 0
         || narf_lib::sync::irq_safe_locks_held().is_some_and(|held| held != 0)
+        || narf_memory::context::in_memalloc_scope()
 }
 
 #[cold]
@@ -5711,6 +5712,9 @@ unsafe fn yield_current_stackful_from(
         unsafe { (*p).resume_irqs_masked.store(true, Ordering::Release) };
         MASKED_EXCEPTION_RETURN.inner[cpu].store(true, Ordering::Release);
     }
+    // What the task's allocations may do is its own (Linux `current->flags`). The
+    // scopes of a frame around a nested round are not this task's to take.
+    let scopes = (!crate::in_nested_round(cpu)).then(narf_memory::context::leave_scopes);
     // Reuse the task/cpu identity validated above. No migration is possible
     // until kernel_switch hands control to the executor.
     // SAFETY: `p` is the live current task required by this function's contract.
@@ -5793,6 +5797,9 @@ unsafe fn yield_current_stackful_from(
         if masked_trap_park {
             (*p).resume_irqs_masked.store(false, Ordering::Release);
         }
+    }
+    if let Some(scopes) = scopes {
+        narf_memory::context::return_to_scopes(scopes);
     }
     // The task may have migrated while switched out, so use the freshly-read
     // resume CPU with the same still-live task.
@@ -13455,6 +13462,66 @@ pub mod tests {
     kernel_test_in!(
         "scheduler/stackful",
         smoke_declared_stackful_scope_spans_sync_yield
+    );
+
+    /// What the allocations of a task may do goes with it when it gives up the CPU
+    /// in the middle of reclaim, and is not left to who runs there next.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_memalloc_scope_goes_with_the_task() -> TestResult {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        use narf_memory::context::{
+            explicit_alloc_flags, in_memalloc_scope, AllocFlags, MemallocScope,
+        };
+
+        // bit0: in reclaim before the switch; bit1: after it; bit2: also after an
+        // inner scope; bit3: none left at the end.
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        SEEN.store(0, Ordering::Release);
+        let mut task = KernelTask::new(async {
+            let reclaims = || explicit_alloc_flags().contains(AllocFlags::MEMALLOC);
+            let see = |bit: u8, seen: bool| {
+                SEEN.fetch_or(u8::from(seen) << bit, Ordering::AcqRel);
+            };
+            let scope = MemallocScope::reclaim();
+            see(0, reclaims());
+            {
+                let _inner = MemallocScope::atomic();
+                cooperative_yield();
+                see(1, reclaims() && explicit_alloc_flags().is_atomic());
+            }
+            see(2, reclaims() && !explicit_alloc_flags().is_atomic());
+            drop(scope);
+            see(
+                3,
+                !in_memalloc_scope() && explicit_alloc_flags() == AllocFlags::NONE,
+            );
+        });
+        let mut exec_ctx = KernelContext::default();
+        let waker = KernelTask::no_op_waker();
+        if in_memalloc_scope() {
+            return TestResult::Fail("the test starts inside a scope");
+        }
+        // SAFETY: single test-owned task/context, no concurrent poll.
+        if unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Pending {
+            return TestResult::Fail("the task did not give up the CPU");
+        }
+        let left = in_memalloc_scope() || explicit_alloc_flags() != AllocFlags::NONE;
+        // SAFETY: same live task/context as the first round-trip.
+        if unsafe { task.poll_to_yield(&mut exec_ctx, &waker) } != Poll::Ready(()) {
+            return TestResult::Fail("the task did not complete");
+        }
+        if left {
+            return TestResult::Fail("the scope of a task stayed on the CPU");
+        }
+        if SEEN.load(Ordering::Acquire) != 0b1111 || in_memalloc_scope() {
+            return TestResult::Fail("a task came back without its scopes");
+        }
+        TestResult::Pass
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_memalloc_scope_goes_with_the_task
     );
     #[cfg(target_arch = "aarch64")]
     kernel_test_in!(

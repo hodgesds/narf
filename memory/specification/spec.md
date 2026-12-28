@@ -3270,7 +3270,10 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `context::Gfp` (= `AllocFlags`): `KERNEL` (sleepable, may reclaim),
   `NOFS`/`NOIO` (ambient `MemallocScope` restrictions), `ATOMIC`
   (never blocks), composable via `union`; `MemallocScope::atomic()`
-  installs the atomic restriction for a synchronous section. Entry
+  installs the atomic restriction for a synchronous section. A scope is its
+  task's: the timer does not switch the task out inside one, and when the task
+  gives up the CPU itself, the scheduler takes the scope off the CPU
+  (`context::leave_scopes`) and puts it back where the task goes on. Entry
   points: `slab::alloc_gfp` / `alloc_shared_gfp` (fallible),
   `slab::try_alloc_atomic` / `try_alloc_shared_atomic`,
   `frame::alloc_pages_gfp` / `try_alloc_pages_atomic[_zoned]`.
