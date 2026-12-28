@@ -843,9 +843,14 @@ impl<T: ?Sized + core::marker::Unsize<U>, U: ?Sized> core::ops::CoerceUnsized<Tc
 }
 impl<T> TcbArc<T> {
     pub fn new(value: T) -> Self {
+        Self::try_new(value).expect("TcbArc allocation failure")
+    }
+
+    /// [`Self::new`], or `None` without memory.
+    pub fn try_new(value: T) -> Option<Self> {
         let layout = Layout::new::<TcbArcInner<T>>();
         let (raw, arena) = alloc(layout);
-        let ptr = NonNull::new(raw.cast::<TcbArcInner<T>>()).expect("TcbArc allocation failure");
+        let ptr = NonNull::new(raw.cast::<TcbArcInner<T>>())?;
         // SAFETY: fresh allocation; weak=1 is the implicit weak
         // held by all strong refs (std Arc shape).
         unsafe {
@@ -858,8 +863,34 @@ impl<T> TcbArc<T> {
                 data: value,
             })
         };
-        Self {
+        Some(Self {
             ptr,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Give up the handle but not its reference, as `Arc::into_raw`:
+    /// for an owner that keeps it in an atomic pointer.
+    pub fn into_raw(this: Self) -> *const T {
+        // SAFETY: the reference that `this` holds keeps the block alive,
+        // and the address of a field needs no reference to the block.
+        let raw = unsafe { core::ptr::addr_of!((*this.ptr.as_ptr()).data) };
+        core::mem::forget(this);
+        raw
+    }
+
+    /// The handle that [`Self::into_raw`] gave up.
+    ///
+    /// # Safety
+    /// `raw` came from [`Self::into_raw`], and its reference was not
+    /// taken back since.
+    pub unsafe fn from_raw(raw: *const T) -> Self {
+        let offset = core::mem::offset_of!(TcbArcInner<T>, data);
+        // SAFETY: caller contract; `data` is that far into a live block.
+        let inner = unsafe { raw.byte_sub(offset) }.cast_mut();
+        Self {
+            // SAFETY: a live block is not at address zero.
+            ptr: unsafe { NonNull::new_unchecked(inner.cast::<TcbArcInner<T>>()) },
             _marker: PhantomData,
         }
     }

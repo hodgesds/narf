@@ -1739,6 +1739,7 @@ mod tests {
 
     /// Work that waits asks only idle CPUs to come that may run it, the ones whose
     /// core is idle or runs its cookie, and stays with its cache only for those.
+    /// Work with a cookie does not stay for its cache.
     fn smoke_core_sched_queued_work_asks_a_cpu_that_fits() -> TestResult {
         use crate::policy::{CpuState, __test_set_cpu_state};
 
@@ -1764,8 +1765,10 @@ mod tests {
             (mask.contains(pair.other), kept)
         };
         let ((own, own_kept), (foreign, foreign_kept)) = (asks(7), asks(8));
+        let (_, kept_beside_cookie) = asks(0);
         release(pair.here);
         let (beside_nobody, _) = asks(8);
+        let (_, plain_kept) = asks(0);
         crate::__test_set_cpu_halted(pair.other, false);
         __test_set_cpu_state(sibling, CpuState::Offline);
         if !own || !beside_nobody {
@@ -1774,11 +1777,14 @@ mod tests {
         if foreign {
             return TestResult::Fail("an idle CPU was asked for a task that its core refuses");
         }
-        if !own_kept && !crate::topology::current().asym_capacity() {
+        if !plain_kept && !crate::topology::current().asym_capacity() {
             return TestResult::Fail("a task was not left to an idle CPU of its cache");
         }
-        if foreign_kept {
-            return TestResult::Fail("a task waits for a CPU of its cache that its cookie bars");
+        if kept_beside_cookie {
+            return TestResult::Fail("a task waits for a CPU of its cache whose core bars it");
+        }
+        if own_kept || foreign_kept {
+            return TestResult::Fail("a task with a cookie was kept for its cache");
         }
         TestResult::Pass
     }

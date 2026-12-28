@@ -1065,6 +1065,10 @@ pub fn exit_mm(id: TaskId) -> bool {
     let Some(space) = take_live_user_address_space(id) else {
         return false;
     };
+    // Only the task itself: others may look at one that waits.
+    if id == current_task_id() {
+        cputime::with_running_task(cache_aware::exit_mm);
+    }
     let before = EXIT_MMAP_COUNT.load(Ordering::Relaxed);
     mmput(&space);
     if EXIT_MMAP_COUNT.load(Ordering::Relaxed) != before {
@@ -1140,6 +1144,9 @@ impl Drop for TaskSlot {
         // A stored waker can keep the wake cell for longer than the task
         // lives; it must not keep the address space.
         drop(self.awake.mm.take());
+        if let Some(task) = self.awake.cputime.as_deref() {
+            cache_aware::exit_mm(task);
+        }
         unregister_task_affinity(self.id);
         if self.user_scheduling.is_some() {
             user_policy::release_user_scheduling(self.id);
@@ -1966,9 +1973,9 @@ pub(crate) struct WakeCell {
     /// balancing uses it as Linux's `se.exec_start`-shaped cache-hot signal;
     /// zero means the task has never run and remains freely placeable.
     last_run_cycles: AtomicU64,
-    /// Since when idle CPUs of other last-level caches have been kept from the
-    /// task ([`cache_aware::Pull::refuses`]), in cycles; zero for never. A
-    /// dispatch leaves it alone.
+    /// How often idle CPUs of other last-level caches were kept from the task,
+    /// and when last ([`cache_aware::Pull::refuses`]); zero for never. A dispatch
+    /// leaves it alone.
     cache_held: AtomicU64,
     /// Whom the task wakes synchronously, how often it changes partners, and
     /// whether it sleeps right after.
@@ -3790,7 +3797,7 @@ pub(crate) fn clear_need_resched(cpu: usize) {
 // A task that runs alone on its CPU is in no queue, so no idle CPU can pull
 // it. Linux moves it all the same in three cases: a more preferred idle core
 // exists (asym packing, `asym_active_balance`), its process prefers another
-// last-level cache that has an idle core (`group_llc_balance`, `cache_aware`),
+// last-level cache that has an idle CPU (`group_llc_balance`, `cache_aware`),
 // or the task shares its core with another running task while a whole core is
 // idle (`group_smt_balance`).
 // There the idle CPU's balance pass finds nothing to detach and has the busy
@@ -3810,21 +3817,30 @@ pub(crate) fn clear_need_resched(cpu: usize) {
 /// the interval, and `sd->nr_balance_failed`).
 #[repr(align(64))]
 struct ActiveBalance {
-    /// Destination CPU + 1; zero when no push is pending.
+    /// Destination CPU + 1; zero when no push is pending. With
+    /// [`PUSH_FOR_CACHE`] the push is one of `migrate_llc_task`.
     push_cpu: AtomicU32,
     /// Consecutive passes that found this CPU's core shared while a core was
     /// idle, without moving the task.
     failed: AtomicU32,
+    /// Consecutive passes that would have moved the task to the cache that its
+    /// process prefers, and did not.
+    cache_failed: AtomicU32,
     /// The running task the pending push names.
     task: AtomicU64,
     /// The tick does not look again before this cycle count.
     next: AtomicU64,
 }
 
+/// In [`ActiveBalance::push_cpu`]: the task goes to its preferred last-level
+/// cache (`LBF_ACTIVE_LB_LLC`).
+const PUSH_FOR_CACHE: u32 = 1 << 31;
+
 static ACTIVE_BALANCE: [ActiveBalance; narf_lib::percpu::MAX_CPUS] = [const {
     ActiveBalance {
         push_cpu: AtomicU32::new(0),
         failed: AtomicU32::new(0),
+        cache_failed: AtomicU32::new(0),
         task: AtomicU64::new(0),
         next: AtomicU64::new(0),
     }
@@ -3908,6 +3924,9 @@ fn active_balance_from_tick(cpu: usize) {
         ))
     };
     let candidates = isolation::balanced((allowed.unwrap_or(CpuMask::EMPTY) & online).without(cpu));
+    // "Skip cache aware tagging if nr_balanced_failed is sufficiently high."
+    let cache_failed = state.cache_failed.load(Ordering::Relaxed);
+    let mut for_cache = false;
     let push = if candidates.is_empty() {
         None
     } else {
@@ -3922,11 +3941,24 @@ fn active_balance_from_tick(cpu: usize) {
             }
             // `llc_balance`: asym packing and a task that is too big for its CPU
             // come first. `group_classify`: `group_smt_balance` comes after.
-            misfit()
-                .or_else(|| cache_aware::push_target(cpu, candidates, now, view))
-                .or(push)
+            let to_cache = || {
+                if !cache_aware::insists(cache_failed) {
+                    return None;
+                }
+                let dst = cache_aware::push_target(cpu, candidates, now, view)?;
+                for_cache = true;
+                Some(ActivePush {
+                    dst,
+                    immediate: true,
+                })
+            };
+            misfit().or_else(to_cache).or(push)
         })
     };
+    if by_cache {
+        let failed = if for_cache { cache_failed + 1 } else { 0 };
+        state.cache_failed.store(failed, Ordering::Relaxed);
+    }
     let Some(push) = push else {
         // Linux `out_balanced`.
         state.failed.store(0, Ordering::Relaxed);
@@ -3943,7 +3975,10 @@ fn active_balance_from_tick(cpu: usize) {
         }
     }
     state.task.store(task, Ordering::Relaxed);
-    state.push_cpu.store(push.dst as u32 + 1, Ordering::Release);
+    let how = if for_cache { PUSH_FOR_CACHE } else { 0 };
+    state
+        .push_cpu
+        .store((push.dst as u32 + 1) | how, Ordering::Release);
     NEED_RESCHED[cpu].store(true, Ordering::Release);
 }
 
@@ -3977,10 +4012,18 @@ fn active_push_pending(cpu: usize, current: u64) -> bool {
     state.push_cpu.load(Ordering::Relaxed) != 0 && state.task.load(Ordering::Relaxed) == current
 }
 
-/// Take `cpu`'s pending push: all of it, or only one naming `task`. Returns
-/// the task and the destination. Interrupts are masked for the pair, which
-/// this CPU's tick writes.
-fn take_active_push(cpu: usize, task: Option<u64>) -> Option<(u64, usize)> {
+/// A push that the tick recorded: the task, where it goes, and whether that is
+/// to be with its process ([`PUSH_FOR_CACHE`]).
+#[derive(Copy, Clone)]
+struct PendingPush {
+    task: u64,
+    dst: usize,
+    for_cache: bool,
+}
+
+/// Take `cpu`'s pending push: all of it, or only one naming `task`. Interrupts
+/// are masked for the pair, which this CPU's tick writes.
+fn take_active_push(cpu: usize, task: Option<u64>) -> Option<PendingPush> {
     let state = ACTIVE_BALANCE.get(cpu)?;
     if state.push_cpu.load(Ordering::Relaxed) == 0 {
         return None;
@@ -3992,32 +4035,49 @@ fn take_active_push(cpu: usize, task: Option<u64>) -> Option<(u64, usize)> {
             return None;
         }
         state.push_cpu.store(0, Ordering::Relaxed);
-        Some((named, dst as usize - 1))
+        Some(PendingPush {
+            task: named,
+            dst: (dst & !PUSH_FOR_CACHE) as usize - 1,
+            for_cache: dst & PUSH_FOR_CACHE != 0,
+        })
     })
 }
 
-/// Whether `slot` may be pushed to `dst` now. The destination is checked
+/// The push that `cpu` took was carried out (Linux: "Active balancing done, reset
+/// the failure counter").
+fn active_push_done(cpu: usize) {
+    let state = &ACTIVE_BALANCE[cpu];
+    state.failed.store(0, Ordering::Relaxed);
+    state.cache_failed.store(0, Ordering::Relaxed);
+}
+
+/// Whether `slot` may be pushed as `push` says now. The destination is checked
 /// again because the decision is a tick old: it must still be an idle CPU on
-/// an idle core, so two sources that chose it do not both land there. The
-/// task passes what an idle thief's steal requires of it, except the
-/// cache-hot test, which a running task always fails and Linux's active
-/// balance skips (`LBF_ACTIVE_LB`). An idle core takes a task of any cookie
-/// (`sched_core_cookie_match`).
+/// an idle core, so two sources that chose it do not both land there. For the
+/// cache of its process a task shares a core, but the process must still prefer
+/// that cache (`migrate_llc_task_wrong_dst`). The task passes what an idle
+/// thief's steal requires of it, except the cache-hot test, which a running task
+/// always fails and Linux's active balance skips (`LBF_ACTIVE_LB`). An idle core
+/// takes a task of any cookie (`sched_core_cookie_match`), and a busy one those of
+/// its own.
 fn active_push_allowed(
     slot: &TaskSlot,
-    dst: usize,
+    push: PendingPush,
     now: u64,
     strategy: Option<&dyn crate::steal::StealStrategy>,
 ) -> bool {
+    let dst = push.dst;
     let to = CpuId(dst as u32);
     STEAL_ENABLED.load(Ordering::Acquire)
         && narf_lib::smp::is_online(to.0)
         && cpu_available_idle(dst)
-        && topology::current().is_core_idle(dst, &cpu_sibling_idle)
+        && core_sched::accepts(dst).admits(slot.awake.core_cookie.load(Ordering::Relaxed))
+        && (push.for_cache || topology::current().is_core_idle(dst, &cpu_sibling_idle))
         && slot.rt_reservation.is_none()
         && !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
         && slot.spec.affinity.allowed.contains(to)
         && slot_is_dispatchable(slot, now)
+        && (!push.for_cache || cache_aware::slot_prefers(slot, dst))
         && strategy.is_some_and(|strategy| {
             strategy.allow_steal(to, &policy::TaskMeta::from_slot_at(slot, now))
         })
@@ -4028,18 +4088,18 @@ fn active_push_allowed(
 /// was running. A push naming another task stays pending for the next round
 /// ([`run_pending_active_push`]).
 fn active_push_target(cpu: usize, slot: &TaskSlot) -> Option<usize> {
-    let (_, dst) = take_active_push(cpu, Some(slot.id.raw()))?;
+    let push = take_active_push(cpu, Some(slot.id.raw()))?;
     let strategy = crate::steal::snapshot();
     if !active_push_allowed(
         slot,
-        dst,
+        push,
         narf_time::now_cycles(),
         strategy.as_deref().map(|s| &**s),
     ) {
         return None;
     }
-    ACTIVE_BALANCE[cpu].failed.store(0, Ordering::Relaxed);
-    Some(dst)
+    active_push_done(cpu);
+    Some(push.dst)
 }
 
 /// Executor-round handler for a push still pending on `cpu`: the named task
@@ -4048,7 +4108,7 @@ fn active_push_target(cpu: usize, slot: &TaskSlot) -> Option<usize> {
 /// still eligible, as [`run_pending_migration`] does; drop the request
 /// otherwise (the task slept, exited or was stolen).
 fn run_pending_active_push(cpu: usize) {
-    let Some((task, dst)) = take_active_push(cpu, None) else {
+    let Some(push) = take_active_push(cpu, None) else {
         return;
     };
     let strategy = crate::steal::snapshot();
@@ -4058,8 +4118,8 @@ fn run_pending_active_push(cpu: usize) {
         let mut q = READY[cpu].lock();
         let dq = q.as_mut()?;
         let pos = dq.iter().position(|slot| {
-            slot.id.raw() == task
-                && active_push_allowed(slot, dst, now, strategy.as_deref().map(|s| &**s))
+            slot.id.raw() == push.task
+                && active_push_allowed(slot, push, now, strategy.as_deref().map(|s| &**s))
         })?;
         let slot = dq.remove(pos)?;
         if let Some(scheduler) = scheduler.filter(|p| policy::observes_queue_events(*p)) {
@@ -4074,8 +4134,8 @@ fn run_pending_active_push(cpu: usize) {
         Some(slot)
     });
     if let Some(slot) = slot {
-        ACTIVE_BALANCE[cpu].failed.store(0, Ordering::Relaxed);
-        enqueue_on(dst, slot, policy::TaskEnqueueReason::Migrated);
+        active_push_done(cpu);
+        enqueue_on(push.dst, slot, policy::TaskEnqueueReason::Migrated);
     }
 }
 
@@ -6238,6 +6298,7 @@ pub fn __reset_queues_for_test() {
     for state in ACTIVE_BALANCE.iter() {
         state.push_cpu.store(0, Ordering::Relaxed);
         state.failed.store(0, Ordering::Relaxed);
+        state.cache_failed.store(0, Ordering::Relaxed);
         state.task.store(0, Ordering::Relaxed);
         state.next.store(0, Ordering::Relaxed);
     }
@@ -9356,6 +9417,7 @@ where
     // expose the task to the OOM selector/reaper.
     addr_space.scheduler_attach_user_task();
     register_live_user_address_space(id, &addr_space);
+    cache_aware::fork(&user_scheduling.control.cputime, &addr_space);
     awake.mm.put(Some(addr_space));
     #[cfg(feature = "native-ring")]
     let authority = prepare_user_authority(id);
@@ -9680,6 +9742,7 @@ pub fn replace_address_space(id: TaskId, new_arc: Arc<AddressSpace>) -> Option<A
         // never observe it with a zero live-task count.
         new_arc.scheduler_attach_user_task();
         replace_live_user_address_space(id, &new_arc);
+        cputime::with_running_task(|task| cache_aware::exec_mmap(task, &new_arc));
         let previous_active = {
             let mut g = active_user_as_slot().lock();
             let previous = g.take();
@@ -9762,6 +9825,7 @@ pub fn adopt_address_space(id: TaskId, new_arc: Arc<AddressSpace>) -> Option<Arc
     );
     new_arc.scheduler_attach_user_task();
     register_live_user_address_space(id, &new_arc);
+    cputime::with_running_task(|task| cache_aware::exec_mmap(task, &new_arc));
     active_user_as_slot().lock().replace(new_arc)
 }
 
@@ -9778,6 +9842,9 @@ fn replace_queued_address_space(
     }
     new_arc.scheduler_attach_user_task();
     replace_live_user_address_space(slot.id, new_arc);
+    if let Some(task) = slot.awake.cputime.as_deref() {
+        cache_aware::exec_mmap(task, new_arc);
+    }
     Some(slot.awake.mm.replace(new_arc.clone()))
 }
 
@@ -13431,6 +13498,9 @@ fn steal_pass(
     if nr_migrate == 0 {
         return false;
     }
+    if cache_aware::active() && steal_for_cache(cpu, strategy, &online, &still_online) {
+        return true;
+    }
     let max = narf_lib::percpu::MAX_CPUS;
     let thief = crate::affinity::CpuId(cpu as u32);
     // Wakes staged on a victim (its wake inbox and woken parked tasks) are
@@ -13495,6 +13565,33 @@ fn steal_pass(
     moved
 }
 
+/// `group_llc_balance` with `migrate_llc_task`: before anything else the idle
+/// `cpu` takes one waiting task whose process prefers its last-level cache, from
+/// the CPU where the most of them wait.
+#[inline(never)]
+fn steal_for_cache(
+    cpu: usize,
+    strategy: &dyn crate::steal::StealStrategy,
+    online: &CpuMask,
+    still_online: &dyn Fn(u32) -> bool,
+) -> bool {
+    let waiting = |victim: usize| {
+        let ready = READY[victim].try_lock()?;
+        let queue = ready.as_ref()?;
+        let prefers = |slot: &&TaskSlot| {
+            slot.awake.executor_runnable() && cache_aware::slot_prefers(slot, cpu)
+        };
+        let looked_at = queue.iter().take(BALANCE_QUEUE_SCAN);
+        Some(looked_at.filter(prefers).count())
+    };
+    let Some(victim) = cache_aware::busiest_wanting(cpu, online, &waiting) else {
+        return false;
+    };
+    still_online(victim as u32)
+        && try_steal_counted_mode(victim, cpu, strategy, StealMode::ForCache { thief: cpu })
+            .is_some()
+}
+
 /// Move tasks from `victim` to `cpu` (Linux `detach_tasks`): one for a
 /// newly-idle pass; for an idle-balance pass, half the victim's runnable
 /// tasks (`calculate_imbalance` for one-CPU groups: `sibling_imbalance`
@@ -13556,12 +13653,14 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
 
 /// Which tasks a steal/pull may take. `Any` is the idle thief's search. It
 /// leaves a deadline task to a victim that is bigger for it than the thief.
-/// `RealtimePull` is a busy-but-weaker CPU pulling only an RT task that
+/// `ForCache` is `migrate_llc_task`: only tasks whose process prefers the
+/// last-level cache of the thief. `RealtimePull` is a busy-but-weaker CPU pulling only an RT task that
 /// would preempt its current task (Linux `pull_rt_task`): taking a fair
 /// task there would just move queueing from one busy CPU to another.
 #[derive(Copy, Clone)]
 enum StealMode {
     Any { victim: usize, thief: usize },
+    ForCache { thief: usize },
     RealtimePull(CurrentPriority),
 }
 
@@ -13576,6 +13675,7 @@ impl StealMode {
                         slot.awake.dl_capacity.load(Ordering::Acquire),
                     )
             }
+            StealMode::ForCache { thief } => cache_aware::slot_prefers(slot, thief),
             StealMode::RealtimePull(current) => {
                 slot.spec.class == SchedClass::Realtime
                     && priority_outranks(SchedClass::Realtime, slot.spec.priority, current)

@@ -271,6 +271,20 @@ impl SchedTopology {
         }
     }
 
+    /// Whether the smallest domain that has both CPUs has CPUs of unequal
+    /// capacity (`SD_ASYM_CPUCAPACITY`), where their caches are not the same.
+    pub(crate) fn unequal_between(&self, a: usize, b: usize) -> bool {
+        if !self.asym_capacity() {
+            return false;
+        }
+        let node = self.node_peers(a);
+        let own = self.cpu_capacity(a);
+        !node.contains(b)
+            || (node & self.registered_cpus())
+                .iter()
+                .any(|cpu| self.cpu_capacity(cpu) != own)
+    }
+
     /// Linux `get_actual_cpu_capacity(cpu)`: the capacity under the frequency
     /// limits that are in force.
     pub(crate) fn actual_capacity(&self, cpu: usize) -> u64 {

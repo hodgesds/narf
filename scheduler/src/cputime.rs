@@ -153,6 +153,8 @@ pub struct TaskCputime {
     migrations: AtomicU64,
     /// `numa_preferred_nid` plus one; zero for none.
     numa_preferred: AtomicU32,
+    /// Which process it is one of, and what of its CPU time that one knows.
+    pub(crate) cache: crate::cache_aware::TaskCache,
     /// When it last came to a CPU, in TSC cycles (`se.exec_start`).
     exec_start_cycles: AtomicU64,
     /// Its virtual runtime as of the last pick, in cycles (`se.vruntime`).
@@ -212,6 +214,7 @@ impl TaskCputime {
             weight: AtomicU32::new(crate::pelt::nice_weight(0)),
             migrations: AtomicU64::new(0),
             numa_preferred: AtomicU32::new(0),
+            cache: crate::cache_aware::TaskCache::new(),
             exec_start_cycles: AtomicU64::new(0),
             vruntime_cycles: AtomicU64::new(0),
             #[cfg(target_arch = "x86_64")]
@@ -289,6 +292,12 @@ impl TaskCputime {
     fn fair_weight(&self) -> Option<u32> {
         let fair = self.fair.load(Ordering::Relaxed);
         fair.then(|| self.weight.load(Ordering::Relaxed))
+    }
+
+    /// See [`Self::set_fair`].
+    #[inline]
+    pub(crate) fn is_fair(&self) -> bool {
+        self.fair.load(Ordering::Relaxed)
     }
 
     /// What the task did lately (`se.avg`).
@@ -842,11 +851,14 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
         // SAFETY: caller contract — `left` was installed until now, and
         // whoever switches keeps it until this returns; `task` is installed.
         let (left, arrived) = unsafe { (left.as_ref(), task.as_ref()) };
+        // One that goes on in another context neither leaves nor arrives.
+        let left = left.filter(|_| changed);
+        let arrived = arrived.filter(|_| changed);
+        crate::cache_aware::switched(cpu, now, left, arrived);
         crate::task_trace::change(&Change {
             cpu,
-            // One that goes on in another context neither leaves nor arrives.
-            left: left.filter(|_| changed),
-            arrived: arrived.filter(|_| changed),
+            left,
+            arrived,
             idle: new & CTX_MASK == CTX_IDLE,
             from,
         });

@@ -3886,6 +3886,36 @@ fn smoke_scheduler_active_push_moves_queued_task_without_poll_return() -> TestRe
         }
     }
 
+    // A push for the cache that the task's process prefers is dropped when that
+    // is not the cache any more (`migrate_llc_task_wrong_dst`). This task never
+    // had one.
+    if failure.is_none() {
+        if let Some(task) = take_probe_here(2, 0, None) {
+            let id = task.id;
+            task.awake.cpu.store(me as u32, Ordering::Release);
+            crate::note_runnable_peer(me as u32, id.raw());
+            if let Some(q) = crate::READY[me].lock().as_mut() {
+                q.push_back(task);
+            }
+            narf_lib::sync::without_interrupts(|| {
+                arm(id.raw());
+                crate::ACTIVE_BALANCE[me]
+                    .push_cpu
+                    .fetch_or(crate::PUSH_FOR_CACHE, Ordering::Relaxed);
+                crate::run_pending_active_push(me);
+            });
+            let here = crate::READY[me]
+                .lock()
+                .as_ref()
+                .is_some_and(|q| q.iter().any(|slot| slot.id == id));
+            if pending() || !here || staged_enqueues(1) != 1 {
+                failure = Some("a task went to a cache that its process does not prefer");
+            }
+        } else {
+            failure = Some("could not prepare the probe without a cache");
+        }
+    }
+
     if !stealing {
         crate::disable_work_stealing();
     }

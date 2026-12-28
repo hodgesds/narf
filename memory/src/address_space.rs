@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 #[path = "demand_wait.rs"]
 mod demand_wait;
@@ -3334,7 +3335,7 @@ pub struct AddressSpace {
     deferred_flush: IrqSafeSpinLock<DeferredFlush>,
     /// Linux `mm->sched_cache_grp`; empty until the process has a second
     /// thread.
-    sched_cache: narf_lib::sync::OnceLock<Box<[crate::sched_cache::SchedCacheGroup; 1]>>,
+    sched_cache: narf_lib::sync::OnceLock<TcbArc<crate::sched_cache::SchedCacheGroup>>,
     /// Per-AS mmap cursor: next free virt for a no-hint mmap.
     /// Lives here (not on a single global) so each process gets its
     /// own monotonically-increasing arena instead of a shared race.
@@ -3865,8 +3866,8 @@ impl AddressSpace {
     /// What cache-aware scheduling knows about the process (Linux
     /// `mm->sched_cache_grp`).
     #[inline]
-    pub fn sched_cache_group(&self) -> Option<&crate::sched_cache::SchedCacheGroup> {
-        self.sched_cache.get().map(|group| &group[0])
+    pub fn sched_cache_group(&self) -> Option<&TcbArc<crate::sched_cache::SchedCacheGroup>> {
+        self.sched_cache.get()
     }
 
     /// Linux `mm_init_sched`, for CPU ids below `cpus`. Here it runs when the

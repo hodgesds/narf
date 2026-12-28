@@ -1034,3 +1034,29 @@ fn smoke_tcb_dyn_payload_and_fallback_census() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("lib", smoke_tcb_dyn_payload_and_fallback_census);
+
+/// A handle that is kept as a raw pointer holds its reference until it is taken
+/// back, also for a payload that is aligned more than the counts before it.
+fn smoke_tcb_arc_as_a_raw_pointer() -> TestResult {
+    use crate::tcb_arena::TcbArc;
+    #[repr(align(64))]
+    struct Line(u32);
+    let Some(arc) = TcbArc::try_new(Line(42)) else {
+        return TestResult::Skip("no memory");
+    };
+    let raw = TcbArc::into_raw(arc.clone());
+    if TcbArc::strong_count(&arc) != 2 || raw != TcbArc::as_ptr(&arc) {
+        return TestResult::Fail("the raw pointer holds no reference to the payload");
+    }
+    // SAFETY: `raw` came from `into_raw`, and this takes its reference back.
+    let back = unsafe { TcbArc::from_raw(raw) };
+    if !TcbArc::ptr_eq(&back, &arc) || back.0 != 42 {
+        return TestResult::Fail("another handle came back");
+    }
+    drop(back);
+    if TcbArc::strong_count(&arc) != 1 {
+        return TestResult::Fail("a reference was lost or left over");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_tcb_arc_as_a_raw_pointer);
