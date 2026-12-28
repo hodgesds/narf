@@ -15,7 +15,7 @@
 # and heap-building its sub-futures (ci 50838322944).
 # Both default kernel-test paths now run from a test syscall through
 # task exit, coredump, the usermode helper, socket close and TCP transmit.
-x86_64 81040 # task exit through coredump, umh and socket close to TCP and ESP-in-TCP after heaping the espintcp drain chunk and MAC-only ND lookup (#5563)
-aarch64 69400 # test syscall through process exit and exec teardown after heaping the espintcp drain chunk and MAC-only ND lookup (#5563)
-x86_64 native-ring 83500 # native-ring inlining of the same system call path after #5563
-aarch64 native-ring 74800 # native-ring inlining of the same path after #5563
+x86_64 84296 # RAISED from 81040 (#5583 estimate; pre-#5563 ceiling 83376): measured at ec7f5af ci 52210982154 after domain/alloc merges lengthened the seccomp-coredump-umh-TCP-ESP path; #5563 shrinks verified in-path (after_segment 2984->1512, send_ns_in 1224->168)
+aarch64 72384 # raised from 69400 (#5583 estimate, still under pre-#5563 72976): measured at ec7f5af ci 52210982154
+x86_64 native-ring 86208 # raised from 83500 (#5583 estimate, still under pre-#5563 87280): measured at ec7f5af ci 52210982154
+aarch64 native-ring 72368 # lowered from 74800 (#5583 estimate): measured at ec7f5af ci 52210982154
