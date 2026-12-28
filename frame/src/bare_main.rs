@@ -4484,7 +4484,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // disturbed by the deliberate faults. On silicon
             // without PKS the verdict line is SKIP, never PASS.
             #[cfg(target_arch = "x86_64")]
-            if narf_boot::args().has_flag("pks_verify") {
+            if narf_boot::args().has_flag("pks_verify_perf") {
+                let _ = narf_modules::pks_verify::run_with_perf();
+            } else if narf_boot::args().has_flag("pks_verify") {
                 let _ = narf_modules::pks_verify::run();
             }
             // Stack-protector runtime pair for loadable modules:

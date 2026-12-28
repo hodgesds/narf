@@ -147,6 +147,7 @@ pub mod cr4 {
     pub const SMEP: u64 = 1 << 20;
     pub const SMAP: u64 = 1 << 21;
     pub const PKE: u64 = 1 << 22;
+    pub const PKS: u64 = 1 << 24;
 }
 
 /// IA32_EFER bits.
@@ -211,6 +212,7 @@ pub mod guest_msr {
     pub const SYSENTER_EIP: u32 = 0x0000_0176;
     pub const DEBUGCTL: u32 = 0x0000_01D9;
     pub const PAT: u32 = 0x0000_0277;
+    pub const PKRS: u32 = 0x0000_06E1;
     pub const EFER: u32 = 0xC000_0080;
     pub const STAR: u32 = 0xC000_0081;
     pub const LSTAR: u32 = 0xC000_0082;
@@ -268,7 +270,8 @@ pub const CR4_GUEST_SUPPORTED: u64 = cr4::VME
     | cr4::OSXSAVE
     | cr4::SMEP
     | cr4::SMAP
-    | cr4::PKE;
+    | cr4::PKE
+    | cr4::PKS;
 
 /// EPT violation qualification bit 12 (same meaning as
 /// [`intr_info::NMI_UNBLOCKING`]).
@@ -320,6 +323,12 @@ pub struct GuestControls {
     pub rdtscp: bool,
     /// `INVPCID` enabled for the guest.
     pub invpcid: bool,
+    /// PKRS load controls set: entry loads the guest IA32_PKRS
+    /// field, every exit saves it and loads the host field.
+    /// Guest PKS (CPUID leaf 7 ECX bit 31, CR4.PKS, IA32_PKRS)
+    /// is exposed only then; without it the guest sees no PKS
+    /// and the host rights are never guest-reachable.
+    pub pkrs: bool,
 }
 
 fn require(caps: ControlCaps, bit: u32, name: &'static str) -> Result<(), VmxError> {
@@ -429,11 +438,18 @@ pub fn compute_guest_controls(caps: &VmxCapabilityMsrs) -> Result<GuestControls,
         return Err(VmxError::MissingControl("INVEPT single-context"));
     }
 
-    let exit_desired = vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE
+    // PKRS save/restore, taken only as a pair (see vmx_run's
+    // compute_controls): a part without PKS offers neither.
+    let pkrs = caps.vm_exit.can_enable(vmx::exit_ctl::LOAD_IA32_PKRS)
+        && caps.vm_entry.can_enable(vmx::entry_ctl::LOAD_IA32_PKRS);
+    let mut exit_desired = vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE
         | vmx::exit_ctl::SAVE_IA32_EFER
         | vmx::exit_ctl::LOAD_IA32_EFER
         | vmx::exit_ctl::SAVE_IA32_PAT
         | vmx::exit_ctl::LOAD_IA32_PAT;
+    if pkrs {
+        exit_desired |= vmx::exit_ctl::LOAD_IA32_PKRS;
+    }
     for (bit, name) in [
         (
             vmx::exit_ctl::HOST_ADDRESS_SPACE_SIZE,
@@ -446,7 +462,10 @@ pub fn compute_guest_controls(caps: &VmxCapabilityMsrs) -> Result<GuestControls,
     ] {
         require(caps.vm_exit, bit, name)?;
     }
-    let entry_desired = vmx::entry_ctl::LOAD_IA32_EFER | vmx::entry_ctl::LOAD_IA32_PAT;
+    let mut entry_desired = vmx::entry_ctl::LOAD_IA32_EFER | vmx::entry_ctl::LOAD_IA32_PAT;
+    if pkrs {
+        entry_desired |= vmx::entry_ctl::LOAD_IA32_PKRS;
+    }
     for (bit, name) in [
         (vmx::entry_ctl::LOAD_IA32_EFER, "load IA32_EFER on entry"),
         (vmx::entry_ctl::LOAD_IA32_PAT, "load IA32_PAT on entry"),
@@ -474,6 +493,7 @@ pub fn compute_guest_controls(caps: &VmxCapabilityMsrs) -> Result<GuestControls,
         vpid,
         rdtscp,
         invpcid,
+        pkrs,
     })
 }
 
@@ -759,6 +779,10 @@ pub struct GuestState {
     pub cr4: u64,
     pub efer: u64,
     pub pat: u64,
+    /// Guest IA32_PKRS (low 32 bits defined). Carried in the
+    /// VMCS guest-state field when the PKRS load controls are
+    /// set; ignored otherwise.
+    pub pkrs: u64,
     pub segs: [Segment; 8],
     pub gdtr_base: u64,
     pub gdtr_limit: u32,
@@ -849,6 +873,11 @@ pub fn validate_state(s: &GuestState) -> Result<(), StateError> {
     if !pat_valid(s.pat) {
         return Err(StateError::Pat);
     }
+    if s.pkrs >> 32 != 0 {
+        // IA32_PKRS bits 63:32 are reserved; a VM entry loading
+        // them would fail its guest-state checks.
+        return Err(StateError::Cr4);
+    }
     Ok(())
 }
 
@@ -900,6 +929,9 @@ pub fn write_guest_state(
     vmcs.write(field::CR4_READ_SHADOW, s.cr4);
     vmcs.write(field::GUEST_IA32_EFER, s.efer);
     vmcs.write(field::GUEST_IA32_PAT, s.pat);
+    if vmcs.read(field::VM_ENTRY_CONTROLS) & u64::from(vmx::entry_ctl::LOAD_IA32_PKRS) != 0 {
+        vmcs.write(field::GUEST_IA32_PKRS, s.pkrs & 0xFFFF_FFFF);
+    }
     for reg in SegReg::ALL {
         let (sel, base, limit, ar) = reg.fields();
         let seg = s.segs[reg as usize];
@@ -969,6 +1001,13 @@ pub fn read_guest_state(vmcs: &dyn VmcsAccess) -> GuestState {
         ),
         efer: vmcs.read(field::GUEST_IA32_EFER),
         pat: vmcs.read(field::GUEST_IA32_PAT),
+        pkrs: if vmcs.read(field::VM_ENTRY_CONTROLS) & u64::from(vmx::entry_ctl::LOAD_IA32_PKRS)
+            != 0
+        {
+            vmcs.read(field::GUEST_IA32_PKRS) & 0xFFFF_FFFF
+        } else {
+            0
+        },
         gdtr_base: vmcs.read(field::GUEST_GDTR_BASE),
         gdtr_limit: vmcs.read(field::GUEST_GDTR_LIMIT) as u32,
         idtr_base: vmcs.read(field::GUEST_IDTR_BASE),
@@ -1922,6 +1961,17 @@ impl GuestVcpu {
         unsafe {
             vmcs.write(field::HOST_CR3, cr::read_cr3());
             vmcs.write(field::HOST_CR4, cr::read_cr4());
+            // Host PKRS changes with domain scopes between
+            // exits; refresh the field the exit will load, as
+            // with CR3/CR4 above.
+            if self.controls.pkrs {
+                let host_pkrs = if cr::read_cr4() & cr4::PKS != 0 {
+                    msr::rdmsr(guest_msr::PKRS)
+                } else {
+                    0
+                };
+                vmcs.write(field::HOST_IA32_PKRS, host_pkrs & 0xFFFF_FFFF);
+            }
         }
         if vmcs.errors() != 0 {
             self.state = VcpuState::Faulted;
@@ -2127,6 +2177,9 @@ pub fn write_host_state(vmcs: &mut dyn VmcsAccess, host: &HostState) {
     vmcs.write(field::HOST_TR_SELECTOR, u64::from(host.tr_selector));
     vmcs.write(field::HOST_IA32_PAT, host.pat);
     vmcs.write(field::HOST_IA32_EFER, host.efer);
+    if vmcs.read(field::VM_EXIT_CONTROLS) & u64::from(vmx::exit_ctl::LOAD_IA32_PKRS) != 0 {
+        vmcs.write(field::HOST_IA32_PKRS, host.pkrs & 0xFFFF_FFFF);
+    }
     vmcs.write(field::HOST_IA32_SYSENTER_CS, u64::from(host.sysenter_cs));
     vmcs.write(field::HOST_CR0, host.cr0);
     vmcs.write(field::HOST_CR3, host.cr3);
@@ -2458,6 +2511,11 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool, env
             guest_msr::SYSENTER_ESP => Some(vmcs.read(field::GUEST_IA32_SYSENTER_ESP)),
             guest_msr::SYSENTER_EIP => Some(vmcs.read(field::GUEST_IA32_SYSENTER_EIP)),
             guest_msr::PAT => Some(vmcs.read(field::GUEST_IA32_PAT)),
+            guest_msr::PKRS
+                if vcpu.controls.pkrs && vmcs.read(field::CR4_READ_SHADOW) & cr4::PKS != 0 =>
+            {
+                Some(vmcs.read(field::GUEST_IA32_PKRS) & 0xFFFF_FFFF)
+            }
             guest_msr::KVM_WALL_CLOCK => Some(vcpu.msrs.pv_wall_clock),
             guest_msr::KVM_SYSTEM_TIME => Some(vcpu.msrs.pv_system_time),
             guest_msr::KVM_WALL_CLOCK_NEW => Some(vcpu.msrs.pv_wall_clock_new),
@@ -2537,6 +2595,14 @@ fn emulate_msr(vcpu: &mut GuestVcpu, vmcs: &mut dyn VmcsAccess, write: bool, env
         }
         guest_msr::PAT if pat_valid(value) => {
             vmcs.write(field::GUEST_IA32_PAT, value);
+            true
+        }
+        guest_msr::PKRS
+            if vcpu.controls.pkrs
+                && vmcs.read(field::CR4_READ_SHADOW) & cr4::PKS != 0
+                && value >> 32 == 0 =>
+        {
+            vmcs.write(field::GUEST_IA32_PKRS, value);
             true
         }
         guest_msr::KVM_WALL_CLOCK if pv_registration_ok(value, env) => {
@@ -2639,6 +2705,9 @@ pub fn guest_cpuid(
                 ecx |= 1 << 4;
             } else {
                 ecx &= !(1 << 4);
+            }
+            if !controls.pkrs {
+                ecx &= !(1 << 31); // PKS not exposed
             }
         }
         0xD if subleaf == 1 => {
@@ -3797,6 +3866,57 @@ mod tests {
         env.cpuid = (0, 0, 1 << 22, 0);
         assert_eq!(guest_cpuid(&env, c, 7, 0, 0).2, 1 << 22);
         assert_eq!(guest_cpuid(&env, lean, 7, 0, 0).2, 0);
+    }
+
+    #[test]
+    fn pkrs_controls_state_cpuid_and_msr() {
+        // Permissive caps take the load pair and expose PKS.
+        let c = controls();
+        assert!(c.pkrs);
+        assert!(c.controls.entry & vmx::entry_ctl::LOAD_IA32_PKRS != 0);
+        assert!(c.controls.exit & vmx::exit_ctl::LOAD_IA32_PKRS != 0);
+        let mut env = Env::new();
+        env.cpuid = (0, 0, 1 << 31, 0);
+        assert_eq!(guest_cpuid(&env, c, 7, 0, 0).2, 1 << 31);
+        let no_pkrs = GuestControls { pkrs: false, ..c };
+        assert_eq!(guest_cpuid(&env, no_pkrs, 7, 0, 0).2, 0);
+        // Guest state round-trips through the VMCS field, and the
+        // host field is written from the captured host value.
+        let mut s = flat32();
+        s.pkrs = 0xAAAA_AAAA;
+        let host = HostState {
+            pkrs: 0x5555_5555,
+            ..HostState::default()
+        };
+        let mut v = vcpu();
+        let mut vmcs = SoftVmcs::new();
+        v.setup_vmcs(&mut vmcs, &host, 0x5000 | 0x1E);
+        write_guest_state(&mut vmcs, &s, FIXED, [0; 4]);
+        assert_eq!(vmcs.read(field::HOST_IA32_PKRS), 0x5555_5555);
+        assert_eq!(read_guest_state(&vmcs).pkrs, 0xAAAA_AAAA);
+        // IA32_PKRS MSR: #GP while guest CR4.PKS is clear, then
+        // read/write through the guest field once set.
+        v.regs.rcx = u64::from(guest_msr::PKRS);
+        exit(&mut vmcs, 31, 0, 2);
+        dispatch_exit(&mut v, &mut vmcs, &env);
+        assert!(v.pending_event().is_some());
+        v.pending_event = None;
+        vmcs.write(field::CR4_READ_SHADOW, cr4::PKS);
+        v.regs.rax = 0x1234_5678;
+        v.regs.rdx = 0;
+        exit(&mut vmcs, 32, 0, 2);
+        dispatch_exit(&mut v, &mut vmcs, &env);
+        assert_eq!(v.pending_event(), None);
+        assert_eq!(vmcs.read(field::GUEST_IA32_PKRS), 0x1234_5678);
+        v.regs.rax = 0;
+        exit(&mut vmcs, 31, 0, 2);
+        dispatch_exit(&mut v, &mut vmcs, &env);
+        assert_eq!(v.regs.rax, 0x1234_5678);
+        // Reserved upper bits #GP.
+        v.regs.rdx = 1;
+        exit(&mut vmcs, 32, 0, 2);
+        dispatch_exit(&mut v, &mut vmcs, &env);
+        assert!(v.pending_event().is_some());
     }
 
     #[test]

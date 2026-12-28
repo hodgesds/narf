@@ -31,12 +31,30 @@ pub const MSR_IA32_PL0_SSP: u32 = 0x6A4;
 pub const MSR_IA32_PL3_SSP: u32 = 0x6A7;
 pub const MSR_IA32_INTERRUPT_SSP_TABLE: u32 = 0x6A8;
 
-const SH_STK_EN: u64 = 1 << 0;
-const WR_SHSTK_EN: u64 = 1 << 1;
-const ENDBR_EN: u64 = 1 << 2;
-const NO_TRACK_EN: u64 = 1 << 4;
+pub const SH_STK_EN: u64 = 1 << 0;
+pub const WR_SHSTK_EN: u64 = 1 << 1;
+pub const ENDBR_EN: u64 = 1 << 2;
+pub const NO_TRACK_EN: u64 = 1 << 4;
 
-const CR4_CET: u64 = 1 << 23;
+pub const CR4_CET: u64 = 1 << 23;
+
+/// Read IA32_S_CET (supervisor CET configuration).
+///
+/// # Safety
+/// CPL=0 and CR4.CET set (the MSR is only defined then).
+pub unsafe fn read_s_cet() -> u64 {
+    // SAFETY: caller-asserted CR4.CET.
+    unsafe { rdmsr(MSR_IA32_S_CET) }
+}
+
+/// Read IA32_U_CET (user CET configuration).
+///
+/// # Safety
+/// CPL=0 and CR4.CET set.
+pub unsafe fn read_u_cet() -> u64 {
+    // SAFETY: caller-asserted CR4.CET.
+    unsafe { rdmsr(MSR_IA32_U_CET) }
+}
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CetCaps {
