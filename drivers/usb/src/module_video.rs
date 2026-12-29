@@ -176,6 +176,7 @@ struct Port {
     pu_unit_id: u8,
     ct_unit_id: u8,
     controls: Vec<(ControlId, u8)>,
+    extension_units: Vec<crate::uvc_xu::Unit>,
 }
 
 /// Modules register ports and answer their requests, ioctls post them: what the
@@ -260,6 +261,11 @@ pub(crate) fn register(
     devfs_bridge::set_control_ops(node, MODULE_CONTROL_OPS);
     let node = node as u32;
     push_port(node, owner, token, event, streaming);
+    let units = with_shared_alloc(|| crate::uvc_xu::units(&probe.vc_cs_blob));
+    if let Some(port) = PORTS.lock().iter_mut().find(|p| p.node == node) {
+        port.extension_units = units;
+    }
+    narf_drivers_video::uvc_xu::set_hook(node as usize, xu_query);
     narf_scheduler::spawn(async move {
         if query {
             install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
@@ -286,6 +292,7 @@ fn push_port(node: u32, owner: u64, token: u64, event: Completion, streaming: St
         pu_unit_id: 0,
         ct_unit_id: 0,
         controls: Vec::new(),
+        extension_units: Vec::new(),
     });
 }
 
@@ -628,7 +635,10 @@ impl RelayPipe {
 
 impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
     async fn get(&self, request: u8, selector: u8, unit: u8, buf: &mut [u8]) -> Result<usize, ()> {
-        let len = buf.len().min(CTRL_MAX);
+        let len = buf.len();
+        if len > CTRL_MAX {
+            return Err(());
+        }
         let (bytes, n) = self.relay(request, selector, unit, len, &[]).await?;
         let n = n.min(len);
         buf[..n].copy_from_slice(&bytes[..n]);
@@ -658,6 +668,22 @@ fn bound_control(node: usize, id: u32) -> Result<(ControlId, u8, u8, u8), i64> {
         .find(|(control, _)| control.v4l2_id() == id)
         .ok_or(i64::from(-ENODEV))?;
     Ok((control, len, port.pu_unit_id, port.ct_unit_id))
+}
+
+fn xu_query(
+    node: usize,
+    query: narf_drivers_video::uvc_xu::XuQuery,
+) -> narf_drivers_video::uvc_xu::XuFuture {
+    Box::pin(async move {
+        let units = {
+            let ports = PORTS.lock();
+            let port = ports.iter().find(|p| p.node as usize == node);
+            port.map(|p| p.extension_units.clone())
+        };
+        let units = units.ok_or(i64::from(-ENODEV))?;
+        let pipe = RelayPipe::new(node as u32);
+        crate::uvc_xu::query(&pipe, &units, query).await
+    })
 }
 
 fn control_get(node: usize, id: u32) -> ControlHookFuture {

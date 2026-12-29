@@ -1256,6 +1256,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   each request goes to the camera once for all of them, and a set leaves the
   others. The items of the power line menu are those that the camera takes
   (`uvc_ctrl_filter_plf_mapping`).
+- `narf_drivers_video::uvc_xu::query` asks the driver of a node for a control of
+  an Extension Unit (`uvc_xu_ctrl_query`): only one that the unit's descriptor
+  names (`ENOENT`), of the size that GET_LEN gives (`ENOBUFS`), and only what
+  GET_INFO says that it supports (`EBADRQC`). The controls of
+  `uvc_ctrl_is_privacy_control` are `EACCES`. The module's relay carries 48 bytes
+  at most.
 - Controls follow `uvc_ctrl.c`: GET_INFO tells at bind which can be set, a
   request for several is checked whole before the camera is asked for
   anything and reports `error_idx`, and a control that an automatic one has

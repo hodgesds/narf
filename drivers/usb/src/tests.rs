@@ -3971,6 +3971,7 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
         pu_unit_id: 0,
         ct_unit_id: 0,
         controls: alloc::vec![],
+        extension_units: alloc::vec![],
         hub_port: None,
         last_stream: None,
         suspended_stream: None,

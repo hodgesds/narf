@@ -84,6 +84,7 @@ pub use narf_drivers_video_uvcvideo as uvc;
 
 mod uvc_decode_tests;
 mod uvc_tests;
+pub mod uvc_xu;
 
 // ── V4L2-compatible buffer-queue types ─────────────────────────────
 

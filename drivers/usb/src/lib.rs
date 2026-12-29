@@ -103,6 +103,7 @@ pub mod uvc;
 pub mod uvc_ctrl;
 mod uvc_params;
 mod uvc_probe;
+pub mod uvc_xu;
 pub mod wbdi;
 pub mod xhci;
 pub mod xpad;

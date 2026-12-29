@@ -775,10 +775,12 @@ pub struct UvcDevice {
     /// here via `route_control`.
     pub ct_unit_id: u8,
     /// Controls the device's PU/CT descriptors advertise, with the
-    /// wire length each reported via GET_LEN. The V4L2 control list
+    /// size of the UVC control that each is in. The V4L2 control list
     /// installed on the `/dev/video<N>` node mirrors this table;
     /// controls absent from it are never advertised.
     pub controls: Vec<UvcControl>,
+    /// The Extension Units, whose controls an ioctl may ask for.
+    pub extension_units: Vec<crate::uvc_xu::Unit>,
     /// Hub context for hub idle-suspend accounting: `Some((parent hub
     /// slot id, downstream port))` when the camera sits behind a hub,
     /// `None` on a root port. Recorded at bind (MSC/NCM/CDC-ACM
@@ -1455,6 +1457,10 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
                 len: b.len,
             })
             .collect(),
+        extension_units: probe
+            .as_ref()
+            .map(|p| crate::uvc_xu::units(&p.vc_cs_blob))
+            .unwrap_or_default(),
         hub_port,
         last_stream: None,
         suspended_stream: None,
@@ -1483,6 +1489,7 @@ pub async fn try_bind_video_already_addressed(
     if let Some(video_node) = video_node {
         narf_drivers_video::devfs_bridge::set_stream_ops(video_node, video_stream_ops());
         narf_drivers_video::devfs_bridge::set_control_ops(video_node, video_control_ops());
+        narf_drivers_video::uvc_xu::set_hook(video_node, video_xu_query);
     }
     Ok(idx)
 }
@@ -2761,6 +2768,43 @@ fn video_control_set(
         let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
         let controller = controller_of(idx).ok_or(ERRNO_ENODEV)?;
         control_set_with(&*controller, node, id, value).await
+    })
+}
+
+/// Transport-generic request to an Extension Unit of the camera of
+/// `/dev/video<node>` ([`crate::uvc_xu::query`]).
+pub async fn xu_query_with<T: UvcTransport>(
+    transport: &T,
+    node: usize,
+    query: narf_drivers_video::uvc_xu::XuQuery,
+) -> Result<Vec<u8>, i64> {
+    let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
+    let (units, slot_id, interface) = {
+        let devices = UVC_DEVICES.lock();
+        let device = devices.get(idx).filter(|device| !device.detached);
+        let device = device.ok_or(ERRNO_ENODEV)?;
+        (
+            device.extension_units.clone(),
+            device.slot_id,
+            device.vc_iface,
+        )
+    };
+    let pipe = UvcPipe {
+        transport,
+        slot_id,
+        interface,
+    };
+    crate::uvc_xu::query(&pipe, &units, query).await
+}
+
+fn video_xu_query(
+    node: usize,
+    query: narf_drivers_video::uvc_xu::XuQuery,
+) -> narf_drivers_video::uvc_xu::XuFuture {
+    Box::pin(async move {
+        let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
+        let controller = controller_of(idx).ok_or(ERRNO_ENODEV)?;
+        xu_query_with(&*controller, node, query).await
     })
 }
 

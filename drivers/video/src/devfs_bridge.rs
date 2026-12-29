@@ -106,6 +106,9 @@ pub struct VideoDevice {
     /// nodes with no hardware behind them: G_CTRL/S_CTRL then keep
     /// their cache-only behaviour.
     pub control_ops: Option<crate::v4l2_ioctl::ControlOps>,
+    /// Carries requests to the Extension Units of a camera
+    /// ([`crate::uvc_xu::set_hook`]).
+    pub xu_hook: Option<crate::uvc_xu::XuHook>,
     /// Whether `VIDIOC_STREAMON` is active.
     pub streaming: bool,
     /// Hardware streaming hooks installed by the owning class driver
@@ -177,6 +180,7 @@ impl VideoDevice {
             controls: crate::v4l2_ioctl::default_controls(),
             controls_pending: false,
             control_ops: None,
+            xu_hook: None,
             streaming: false,
             stream_ops: None,
             buffers: Vec::new(),
