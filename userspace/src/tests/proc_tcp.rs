@@ -281,7 +281,7 @@ struct Segments {
 fn segments_within_host(family: u16) -> Result<(), &'static str> {
     use crate::socket::{
         tcp_established_within_host as established, SockError, IPPROTO_TCP, MSG_PEEK, SOL_SOCKET,
-        SO_LINGER, TCP_MAXSEG,
+        SO_KEEPALIVE, SO_LINGER, TCP_KEEPIDLE, TCP_LINGER2, TCP_MAXSEG,
     };
     use narf_lib::sysctl::tcp_mib::TcpMib;
     use narf_net::iface::{change_namespace_loopback, LoopbackChange};
@@ -467,6 +467,60 @@ fn segments_within_host(family: u16) -> Result<(), &'static str> {
     drop(server);
     drop(client);
     counted(4, 0, 0, "setup: the end of the connection with TCP_MAXSEG")?;
+
+    // The listener's options are those of what it accepts, and a TCP_LINGER2 below 0
+    // leaves the other end no time for its FIN.
+    let set = |at: &Socket, level: u32, name: u32, value: i32| {
+        ok(at.0.dispatch_op(SocketOp::SetSockOpt {
+            level,
+            name,
+            value: &value.to_ne_bytes(),
+        }))
+    };
+    let options = [
+        (SOL_SOCKET, SO_KEEPALIVE, 0, 1),
+        (IPPROTO_TCP, TCP_KEEPIDLE, 7200, 30_000),
+        (IPPROTO_TCP, TCP_LINGER2, 0, -1),
+    ];
+    for (level, name, _, value) in options {
+        set(&listener, level, name, value)?;
+    }
+    let client = connect()?;
+    let server = accept(&listener)?;
+    for (level, name, usual, value) in options {
+        set(&listener, level, name, usual)?;
+        let mut now = [0; 4];
+        match server.0.dispatch_op(SocketOp::GetSockOpt {
+            level,
+            name,
+            buf: &mut now,
+        }) {
+            SocketOpResult::OptValue { .. } if i32::from_ne_bytes(now) == value => {}
+            _ => return Err("an accepted socket has not the options of its listener"),
+        }
+    }
+    counted(
+        3,
+        0,
+        0,
+        "setup: a connection with the options of the listener",
+    )?;
+    drop(server);
+    counted(
+        3,
+        1,
+        1,
+        "a TCP_LINGER2 below 0 is not a FIN, its ACK and a reset",
+    )?;
+    drop(client);
+    counted(0, 0, 0, "the other end sent a FIN after the reset")?;
+    // The FIN of the other end came first, so that there is no FIN-WAIT-2.
+    let client = connect()?;
+    let server = accept(&listener)?;
+    set(&server, IPPROTO_TCP, TCP_LINGER2, -1)?;
+    drop(client);
+    drop(server);
+    counted(7, 0, 0, "a close in CLOSE-WAIT is a reset")?;
 
     // A listener that stops resets what it has not accepted.
     let client = connect()?;

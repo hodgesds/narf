@@ -433,6 +433,12 @@ impl End {
         }
     }
 
+    /// `__tcp_close`, `tcp_rcv_state_process`: the socket of this end, which is closed,
+    /// had a TCP_LINGER2 below 0. In FIN-WAIT-2 a reset ends the connection.
+    pub fn leave_fin_wait(&self) {
+        self.connection.reset();
+    }
+
     /// `tcp_rcv_state_process`, `tcp_timewait_state_process`: this end sends `len` bytes
     /// to one that takes none any more. If its FIN was sent too, it answers with a reset.
     #[cold]

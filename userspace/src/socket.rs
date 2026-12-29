@@ -1909,6 +1909,16 @@ impl SockOptions {
         }
     }
 
+    /// `sk_clone`, `inet_csk_clone_lock`: those that a socket has which this listener
+    /// accepts. The cookie and the multicast groups stay with the listener.
+    fn of_accepted(&self) -> Self {
+        let mut options = self.clone();
+        options.ext.cookie = 0;
+        options.ext.ip_mc_list = Vec::new();
+        options.ext.ipv6_mc_list = Vec::new();
+        options
+    }
+
     fn sk_filter(&self) -> Option<narf_net::raw_sock::SkFilter> {
         use narf_net::raw_sock::SkFilter;
         match self.bpf_filter.as_ref() {
@@ -13004,7 +13014,7 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(lid) {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        let options = self.options.lock().clone();
+                        let options = self.options.lock().of_accepted();
                         *child.options.lock() = options;
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
@@ -14395,7 +14405,7 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(listen_id) {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        let options = self.options.lock().clone();
+                        let options = self.options.lock().of_accepted();
                         *child.options.lock() = options;
                         // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
                         // for a link-local peer is where its SYN arrived.
@@ -15382,14 +15392,18 @@ impl Drop for SocketFile {
         if let Some((rx, tx)) = self.loopback_rings() {
             // `tcp_close`: a FIN, or an RST when received data was unread or
             // SO_LINGER leaves no time.
-            let abort = rx.has_data() || {
+            let (no_linger, no_fin_wait) = {
                 let opts = self.options.lock();
-                opts.linger_on && opts.linger_sec == 0
+                (opts.linger_on && opts.linger_sec == 0, opts.tcp_linger2 < 0)
             };
+            let abort = no_linger || rx.has_data();
             if let Some(end) = &tx.writer {
                 end.close(abort);
+                if no_fin_wait {
+                    end.leave_fin_wait();
+                }
             }
-            Self::psock_loopback_fin(&rx, &tx, abort);
+            Self::psock_loopback_fin(&rx, &tx, abort || no_fin_wait);
         }
         let closed = match &*self.state.lock() {
             // `unix_release_sock`: a stream/seqpacket endpoint closing with

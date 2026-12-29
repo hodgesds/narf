@@ -329,6 +329,8 @@ impl SocketFile {
         let (a_to_b, b_to_a, end) = self.tcp_loopback_rings(to.ip(), maxseg.unwrap_or(0));
         let child = listener.tcp_child_within_host(to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
+        child.keepalive_within_host();
+        child.rto_max_within_host();
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
         if let Err(e) = listener.tcp_enqueue_child(child, &end) {
             give_back();
@@ -351,26 +353,24 @@ impl SocketFile {
     }
 
     /// The socket that this listener will accept for a connection within the
-    /// host to `to` that arrives on device `dev` (`sk_clone_lock`): it starts
-    /// with the listener's timestamping state, device and IPV6_V6ONLY.
+    /// host to `to` that arrives on device `dev` (`sk_clone`): it starts with
+    /// the listener's options, timestamping state and device.
     fn tcp_child_within_host(&self, to: SocketAddr, dev: u32) -> Arc<Self> {
         let child =
             Self::with_protocol_in(self.family(), SOCK_STREAM, 0, self.net_ns_id(), false, None);
         child.inherit_tstamp(self);
-        let (bound, v6only) = {
-            let o = self.options.lock();
-            (o.bindtodevice_index != 0, o.ipv6_v6only)
-        };
-        child.options.lock().ipv6_v6only = v6only;
-        // The device of `ir_iif`, as for a connection from elsewhere.
-        if bound || matches!(to.ip(), IpAddr::V6(ip) if inet6_is_link_local(&ip.octets())) {
-            child.set_device_option(dev);
-        }
         #[cfg(feature = "container")]
         let namespace = self.net_namespace.lock().clone();
         #[cfg(feature = "container")]
         if let Some(namespace) = namespace {
             child.set_net_namespace(namespace);
+        }
+        let options = self.options.lock().of_accepted();
+        let bound = options.bindtodevice_index != 0;
+        *child.options.lock() = options;
+        // The device of `ir_iif`, as for a connection from elsewhere.
+        if bound || matches!(to.ip(), IpAddr::V6(ip) if inet6_is_link_local(&ip.octets())) {
+            child.set_device_option(dev);
         }
         child
     }
