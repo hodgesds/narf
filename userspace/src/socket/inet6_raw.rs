@@ -197,7 +197,7 @@ impl SocketFile {
                 make_sockaddr_in6_scoped(packet.peer_addr, packet.peer_port, packet.scope_id);
             let result = received(&packet.payload, buf, peer);
             if !peek {
-                *rx_bytes -= packet.payload.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
+                *rx_bytes -= packet.truesize();
                 inbox.pop_front();
             }
             return result;
@@ -275,8 +275,7 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
         if *rx_bytes >= limit {
             continue;
         }
-        *rx_bytes += packet.body.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
-        inbox.push_back(DgramPacket6 {
+        let received = DgramPacket6 {
             peer_addr: packet.source,
             // `rawv6_recvmsg`.
             peer_port: 0,
@@ -296,7 +295,9 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
             pkt_len: 0,
             inet4_rx: None,
             headers: narf_net::rx_headers::current(),
-        });
+        };
+        *rx_bytes += received.truesize();
+        inbox.push_back(received);
         drop(state);
         socket.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
         socket.dgram_readiness.notify(narf_filesystem::POLL_IN);

@@ -2589,6 +2589,13 @@ struct DgramPacket6 {
     headers: narf_net::rx_headers::RxHeaders,
 }
 
+impl DgramPacket6 {
+    /// `skb->truesize`: the payload, the extension headers and the buffer's own cost.
+    fn truesize(&self) -> usize {
+        self.payload.len() + self.headers.size() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Inet6RecvAncillary {
     pub destination: [u8; 16],

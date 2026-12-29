@@ -111,6 +111,12 @@ impl RxHeaders {
         Self::of(&packet, packet.len(), 0)
     }
 
+    /// The length of the extension headers, which a receive queue holds with the packet.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.chain.as_ref().map_or(0, |(_, chain)| chain.len())
+    }
+
     /// `ipv6_opt_accepted`: whether the packet has one of those that are `asked` for.
     #[must_use]
     pub fn has(&self, asked: &Asked) -> bool {

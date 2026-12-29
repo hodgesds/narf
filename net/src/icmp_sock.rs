@@ -118,9 +118,10 @@ pub enum ReplyIp {
 }
 
 impl EchoReply {
-    /// `skb->truesize`: the ICMP message and the buffer's own cost.
+    /// `skb->truesize`: the ICMP message, the headers that are kept with it and the
+    /// buffer's own cost.
     fn truesize(&self) -> usize {
-        self.message.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD
+        self.message.len() + self.headers.size() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD
     }
 
     fn seq(&self) -> u16 {
