@@ -1629,7 +1629,9 @@ object that goes, then of the groups that lose it, first of the one that got its
 or lost one last (`remove_nexthop_from_groups`), and of the IPv6 routes of each right
 behind it. All but the reading needs CAP_NET_ADMIN over the namespace. An object counts
 towards the 65536 addresses, routes and rules that a namespace other than the initial
-one has at most, and so does each member of a group.
+one has at most, and so does each member of a group. Linux has only the memory for a
+bound; here the number bounds the time that a change of a table takes with interrupts
+off, beside the charge to the memory cgroup.
 LINUX-GAP: tunnels (NHA_ENCAP) are `EOPNOTSUPP`.
 
 **Groups that keep a flow where it is** (`nexthop::resilient`, NHA_GROUP_TYPE 1). The
