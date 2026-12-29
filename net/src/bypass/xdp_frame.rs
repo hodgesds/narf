@@ -152,9 +152,6 @@ impl XdpFrameBuf {
         mem_type: XdpMemType,
         mem: Box<dyn Send>,
     ) -> Result<Self, i32> {
-        // The frame may be freed by another device or CPU, in any domain.
-        narf_memory::debug_assert_shared(frags.as_slice());
-        narf_memory::debug_assert_shared(&*mem);
         // Assure headroom is available for storing info.
         if info.headroom.saturating_sub(info.metasize) < XDP_FRAME_SIZE as u32
             || frags.len() > XDP_MAX_FRAGS
@@ -181,6 +178,11 @@ impl XdpFrameBuf {
     /// The `skb_shared_info` frags.
     pub fn frag_segs(&self) -> &[XdpFrameSeg] {
         &self.frags
+    }
+
+    /// What the frame keeps its memory alive with.
+    pub fn owner(&self) -> Option<&(dyn Send + 'static)> {
+        self.mem.as_deref()
     }
 
     /// `xdp_frame_has_frags`.

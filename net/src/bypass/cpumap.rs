@@ -73,6 +73,7 @@ static INLINE_FOR_TEST: AtomicBool = AtomicBool::new(false);
 /// the redirecting driver.
 pub fn cpu_map_enqueue(cpu: u32, xdpf: XdpFrameBuf) -> Result<(), i32> {
     let _stack = crate::crossing::into_stack();
+    super::xdp_dev::debug_assert_frame_shared(&xdpf);
     let c = cpu as usize;
     if c >= MAX_CPUS || c >= narf_lib::smp::online_count() as usize {
         return Err(-EINVAL);

@@ -857,6 +857,15 @@ pub fn xdp_do_flush(target: &XdpRedirectTarget, frames: &[XdpFrame<'_>]) {
     }
 }
 
+/// Another device or CPU frees a frame that a driver hands over, in whichever
+/// domain that is, so what it holds has to be shared memory.
+pub(super) fn debug_assert_frame_shared(frame: &XdpFrameBuf) {
+    narf_memory::debug_assert_shared(frame.frag_segs());
+    if let Some(owner) = frame.owner() {
+        narf_memory::debug_assert_shared(owner);
+    }
+}
+
 /// `xdp_do_flush` → `bq_xmit_all` for frames handed over: the target's
 /// `ndo_xdp_xmit(.., XDP_XMIT_FLUSH)` takes them; those it did not take are
 /// returned (`xdp_return_frame_rx_napi`) and counted as XDP send drops.
@@ -866,6 +875,7 @@ pub fn xdp_do_flush_frames(target: &XdpRedirectTarget, frames: Vec<XdpFrameBuf>)
     if n == 0 {
         return;
     }
+    frames.iter().for_each(debug_assert_frame_shared);
     let sent = match target.dev.xdp_xmit_frames(frames, XDP_XMIT_FLUSH) {
         Ok(s) => (s as usize).min(n),
         Err(_) => 0,
@@ -969,6 +979,7 @@ pub fn xdp_enqueue_multi_frames(
     frame: XdpFrameBuf,
 ) -> (Vec<(XdpRedirectTarget, XdpFrameBuf)>, Result<(), i32>) {
     let _stack = crate::crossing::into_stack();
+    debug_assert_frame_shared(&frame);
     let mut out = Vec::with_capacity(targets.len());
     let mut it = targets.into_iter().peekable();
     while let Some(t) = it.next() {
