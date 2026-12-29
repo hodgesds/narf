@@ -1803,7 +1803,7 @@ the new device is made in.
 its addresses and routes, the old namespace gets `RTM_DELLINK` and the new one
 `RTM_NEWLINK`. `lo`, bridges, bonds and the devices of a wiphy
 (`install_wireless_dev_hook`) do not move (`EINVAL`). The move, `RTM_DELLINK` and
-the address requests hold `rtnl_lock`. A process that has exited has no
+the address requests hold `rtnl_lock`, and so does RTM_NEWROUTE. A process that has exited has no
 namespaces but its PID and user ones: `IFLA_NET_NS_PID` is `ESRCH`, its
 `/proc/<pid>/ns` files cannot be opened, and its pidfd's namespace ioctls are
 `ESRCH`.
