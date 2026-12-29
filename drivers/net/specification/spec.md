@@ -1045,7 +1045,10 @@ its function (`module_wake.rs`). `atheros.ko`, `forcedeth.ko`, `genet.ko`
 registers the callback itself (`module_sleep.rs`): it lets no new pass start,
 asks to be called again while one runs, and holds them all for the time of the
 call. When igc does not stop, both builds start the port again and refuse the
-sleep. Both start with the magic packet on, as `igc_probe` does. `e1000.ko`
+sleep. Both start with the magic packet on, as `igc_probe` does. A directed
+packet that woke the system is not lost: the resume of both builds reads it from
+the wake packet memory and gives it to the stack (`hardware::wake_packet`,
+`igc_deliver_wake_packet`). `e1000.ko`
 asks the EEPROM of its 82540EM, as the built-in driver does.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)

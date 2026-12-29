@@ -864,19 +864,33 @@ fn resume(state: &DeviceState, regs: &ModuleRegisters) -> i32 {
 /// Start the port again and let the passes run. A port that does not start
 /// stays down.
 fn wake_up(state: &DeviceState, regs: &ModuleRegisters) -> Result<(), i32> {
-    let started = restart(state, regs);
+    let mut memory = [core::mem::MaybeUninit::uninit(); super::hardware::WUPM_BYTES];
+    let started = restart(state, regs, &mut memory);
     if started.is_err() {
         log("igc(.ko): no restart after a sleep; interface down\n");
         let _ = super::hardware::quiesce(regs, 1);
         state.ready.store(false, Ordering::Release);
     }
     state.asleep.store(false, Ordering::Release);
-    started
+    if let Some(packet) = started? {
+        let ifindex = state.ifindex.load(Ordering::Acquire);
+        // SAFETY: the packet stays writable for this synchronous delivery, and
+        // `ifindex` is the interface registered on `dev`.
+        let _ = unsafe { narf_netif_rx(regs.dev, ifindex, packet.as_mut_ptr(), packet.len()) };
+    }
+    Ok(())
 }
 
 /// Reset the controller and run the program of the probe with empty rings.
-fn restart(state: &DeviceState, regs: &ModuleRegisters) -> Result<(), i32> {
+/// Returns the packet that woke the system, read into `memory`.
+fn restart<'a>(
+    state: &DeviceState,
+    regs: &ModuleRegisters,
+    memory: &'a mut [core::mem::MaybeUninit<u8>; super::hardware::WUPM_BYTES],
+) -> Result<Option<&'a mut [u8]>, i32> {
     super::hardware::reset(regs, 1).map_err(|_| -5)?;
+    // Before the status goes.
+    let woke = super::hardware::wake_packet(regs, memory);
     super::hardware::disarm_wake(regs);
     super::hardware::setup_phy(regs, state.gigabit.load(Ordering::Relaxed)).map_err(|_| -5)?;
     program_rings(state, regs)?;
@@ -885,7 +899,7 @@ fn restart(state: &DeviceState, regs: &ModuleRegisters) -> Result<(), i32> {
     if state.msix.load(Ordering::Acquire) {
         arm_interrupts(regs.dev, regs.bar)?;
     }
-    Ok(())
+    Ok(woke)
 }
 
 /// Register igc's primary match through the kernel ABI.

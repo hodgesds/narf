@@ -7,6 +7,7 @@
 //! Register access and deadlines are injected so tests run the real protocol.
 
 use super::protocol::IgcError;
+use core::mem::MaybeUninit;
 
 #[cfg(feature = "builtin")]
 pub(crate) fn wait_until(us: u64, ready: impl FnMut() -> bool) -> bool {
@@ -1056,6 +1057,38 @@ pub(crate) fn disarm_wake(r: &impl Registers) {
     r.write(0x5800, 0);
     r.write(0x5808, 0);
     r.write(0x5810, u32::MAX);
+}
+
+/// What the wake packet memory holds of a packet (`IGC_WUPM_BYTES`).
+pub(crate) const WUPM_BYTES: usize = 128;
+/// The filters that keep their packet (`WAKE_PKT_WUS`): directed exact, ARP,
+/// IPv4, IPv6 and neighbor solicitation.
+const WAKE_PKT_WUS: u32 = 0x4 | 0x20 | 0x40 | 0x80 | 0x400;
+
+/// The packet that woke the system (`igc_deliver_wake_packet`), read into
+/// `memory` before [`disarm_wake`] clears the status. `None` when no packet
+/// did, or when the controller did not keep all of it.
+pub(crate) fn wake_packet<'a>(
+    r: &impl Registers,
+    memory: &'a mut [MaybeUninit<u8>; WUPM_BYTES],
+) -> Option<&'a mut [u8]> {
+    const ETH_HLEN: usize = 14;
+    if r.read(0x5810) & WAKE_PKT_WUS == 0 {
+        return None;
+    }
+    let len = (r.read(0x5900) & 0xfff) as usize; // WUPL
+    if !(ETH_HLEN..=WUPM_BYTES).contains(&len) {
+        return None;
+    }
+    for (i, word) in memory[..len.next_multiple_of(4)].chunks_mut(4).enumerate() {
+        let bytes = r.read(0x5a00 + i as u64 * 4).to_le_bytes(); // WUPM
+        for (slot, byte) in word.iter_mut().zip(bytes) {
+            slot.write(byte);
+        }
+    }
+    // SAFETY: the loop wrote the first `len` bytes, and `memory` stays lent
+    // for as long as the slice lives.
+    Some(unsafe { core::slice::from_raw_parts_mut(memory.as_mut_ptr().cast::<u8>(), len) })
 }
 
 /// `igc_release_hw_control`: the firmware may take the function over.

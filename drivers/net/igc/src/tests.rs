@@ -1787,6 +1787,39 @@ fn smoke_igc_phy_policy_pause_eee_wake() -> TestResult {
 }
 kernel_test_in!("drivers/net/igc", smoke_igc_phy_policy_pause_eee_wake);
 
+/// `igc_deliver_wake_packet`: a packet is taken only from the filters that
+/// keep it (`WAKE_PKT_WUS`), and only when all of it fits in WUPM.
+fn smoke_igc_wake_packet() -> TestResult {
+    let m = Model::new();
+    m.regs
+        .borrow_mut()
+        .extend((0..32u64).map(|i| (0x5a00 + i * 4, 0x0302_0100 + i as u32 * 0x0404_0404)));
+    // WUS, WUPL, the length of the packet.
+    for (status, length, want) in [
+        (0x4, 0xf000 | 61, Some(61)),
+        (0x20, 128, Some(128)),
+        (0x400, 60, Some(60)),
+        (0x2, 60, None),
+        (0x4, 129, None),
+        (0x4, 0, None),
+    ] {
+        m.regs.borrow_mut().insert(0x5810, status);
+        m.regs.borrow_mut().insert(0x5900, length);
+        let mut memory = [core::mem::MaybeUninit::uninit(); hardware::WUPM_BYTES];
+        let packet = hardware::wake_packet(&m, &mut memory);
+        check!(
+            packet.as_ref().map(|p| p.len()) == want,
+            "wrong choice of the wake packet"
+        );
+        check!(
+            packet.is_none_or(|p| p.iter().enumerate().all(|(i, b)| usize::from(*b) == i)),
+            "wake packet read in a wrong order"
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/igc", smoke_igc_wake_packet);
+
 fn smoke_igc_clock_frequency_and_timestamp_slots() -> TestResult {
     let m = Model::new();
     crate::ptp::write(&m, 12_000_000_123).unwrap();

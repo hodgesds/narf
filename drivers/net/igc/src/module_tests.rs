@@ -30,6 +30,8 @@ const RAH0: u64 = 0x5404;
 const WUC: u64 = 0x5800;
 const WUFC: u64 = 0x5808;
 const WUS: u64 = 0x5810;
+const WUPL: u64 = 0x5900;
+const WUPM: u64 = 0x5A00;
 const SWSM: u64 = 0x5B50;
 const RDBAL0: u64 = 0xC000;
 const RDT0: u64 = 0xC018;
@@ -78,9 +80,11 @@ fn read(p: &mut Port, off: u64) -> u32 {
 fn write(p: &mut Port, off: u64, value: u32) {
     match off {
         CTRL if value & CTRL_DEV_RST != 0 => {
-            let woke = p.reg(WUS);
+            // The wake status and the packet outlive it.
+            let woke = p.regs.range(WUS..WUPM + 0x80);
+            let woke: vec::Vec<_> = woke.map(|(reg, value)| (*reg, *value)).collect();
             power_on(p);
-            p.regs.insert(WUS, woke);
+            p.regs.extend(woke);
         }
         CTRL if value & CTRL_PHY_RST != 0 => {
             p.phy.insert(0, 0x1140);
@@ -239,6 +243,35 @@ fn a_sleep_arms_the_magic_packet_and_resume_programs_the_port_again() {
         assert_eq!(p.received, vec![vec![3; 60]]);
         assert_eq!(p.sent, vec![vec![1; 60], vec![4; 60]]);
     });
+}
+
+/// `igc_deliver_wake_packet`: the stack gets the packet that woke the system,
+/// ahead of the frames of the ring.
+#[test]
+fn a_resume_delivers_the_packet_that_woke_the_system() {
+    let _g = bench::serial();
+    let token = probed(true);
+    assert_eq!(set_wol(token, 2), 0);
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    with_port(token, |p| {
+        assert_eq!(p.reg(WUFC), 4, "EX");
+        power_on(p);
+        p.regs.extend([(WUS, 4), (WUPL, 60)]);
+        p.regs.extend((0..15).map(|i| (WUPM + i * 4, 0x0807_0605)));
+    });
+    assert_eq!(system_sleep(token, 2, 0), 0);
+    with_port(token, |p| {
+        assert_eq!(p.received, vec![[5, 6, 7, 8].repeat(15)]);
+        assert_eq!(p.reg(WUS), 0);
+        receive(p, 0, 9);
+    });
+    assert_eq!(datapath_poll(token), 0);
+    with_port(token, |p| assert_eq!(p.received[1], vec![9; 60]));
+
+    // It comes only once.
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    assert_eq!(system_sleep(token, 2, 0), 0);
+    with_port(token, |p| assert_eq!(p.received.len(), 2));
 }
 
 /// Without a wake option the PHY powers down (`igc_power_down_phy_copper_base`)
