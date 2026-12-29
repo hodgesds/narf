@@ -9,22 +9,16 @@
 //! When a UVC camera probes (USB class 0x0E), the driver calls
 //! [`register_video`] which:
 //!
-//! 1. Allocates the next `/dev/video<N>` index.
+//! 1. Takes the lowest free `/dev/video<N>` number.
 //! 2. Registers a [`VideoFile`] node, whose ioctls and mappings
 //!    ([`crate::v4l2_ioctl`]) stream the camera's frames.
-//! 3. Registers `/sys/class/video4linux/video<N>/` kobject with `dev`,
-//!    `name`, and `index` attributes.
+//! 3. Publishes the node in sysfs (`node_sysfs.rs`).
 //!
 //! ## FileOps
 //!
 //! - `read`, `write` → `EINVAL`: `uvc_fops` has neither.
-//! - `poll_readiness` → `POLL_IN` when a frame is ready.
-//!
-//! ## Sysfs
-//!
-//! - `/sys/class/video4linux/video<N>/dev`   → `"81:<N>\n"`
-//! - `/sys/class/video4linux/video<N>/name`  → camera device string
-//! - `/sys/class/video4linux/video<N>/index` → decimal index
+//! - `poll_readiness_for` → `POLL_IN` when a frame is ready, `POLL_PRI` for an
+//!   event.
 //!
 //! ## Linux reference
 //!
@@ -39,16 +33,18 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use core::future::Future;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, MmapLifetime, Mode, Stat,
-    POLL_ERR, POLL_HUP, POLL_IN, POLL_PRI,
+    POLL_ERR, POLL_HUP, POLL_IN, POLL_PRI, POLL_RDNORM,
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uvc::commit::VsProbeCommit;
+
+#[path = "node_sysfs.rs"]
+mod node_sysfs;
 
 // ── Major number ─────────────────────────────────────────────────────────
 
@@ -58,12 +54,32 @@ use crate::uvc::commit::VsProbeCommit;
 /// (`drivers/media/v4l2-core/v4l2-dev.c:__video_register_device:918`).
 pub const VIDEO_MAJOR: u32 = 81;
 
+/// What `poll` says of a frame that waits.
+const READABLE: u32 = POLL_IN | POLL_RDNORM;
+
 // ── Index allocator ───────────────────────────────────────────────────────
 
-static VIDEO_NEXT_INDEX: AtomicUsize = AtomicUsize::new(0);
+/// `VIDEO_NUM_DEVICES`: how many nodes there can be.
+const MAX_NODES: usize = 256;
 
-fn alloc_index() -> usize {
-    VIDEO_NEXT_INDEX.fetch_add(1, Ordering::Relaxed)
+/// The numbers in use (`devnode_nums`). A number is free again once its node is
+/// unregistered and nobody has it open any more.
+static NUMBERS: IrqSafeSpinLock<Vec<(usize, Weak<SharedDevice>)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+type SharedDevice = IrqSafeSpinLock<VideoDevice>;
+
+/// Give the device that `new` makes the lowest free number, and register it.
+/// `None` if all numbers are taken.
+fn add_node(new: impl FnOnce(usize) -> VideoDevice) -> Option<usize> {
+    let mut numbers = NUMBERS.lock();
+    numbers.retain(|(_, node)| node.strong_count() != 0);
+    let number = (0..MAX_NODES).find(|n| numbers.iter().all(|(taken, _)| taken != n))?;
+    let node = Arc::new(IrqSafeSpinLock::new(new(number)));
+    numbers.push((number, Arc::downgrade(&node)));
+    drop(numbers);
+    VIDEO_NODES.lock().push(node);
+    Some(number)
 }
 
 // ── Per-device state ──────────────────────────────────────────────────────
@@ -106,9 +122,8 @@ pub struct VideoDevice {
     /// nodes with no hardware behind them: G_CTRL/S_CTRL then keep
     /// their cache-only behaviour.
     pub control_ops: Option<crate::v4l2_ioctl::ControlOps>,
-    /// Carries requests to the Extension Units of a camera
-    /// ([`crate::uvc_xu::set_hook`]).
-    pub xu_hook: Option<crate::uvc_xu::XuHook>,
+    /// The camera's extension units ([`set_extension_units`]).
+    pub(crate) extension_units: Option<Arc<dyn crate::v4l2_ioctl::ExtensionUnits>>,
     /// Whether `VIDIOC_STREAMON` is active.
     pub streaming: bool,
     /// Hardware streaming hooks installed by the owning class driver
@@ -123,8 +138,12 @@ pub struct VideoDevice {
     /// or to the last close.
     pub(crate) owner: Option<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
     /// How many opens there are of each `enum v4l2_priority`
-    /// (`v4l2_prio_state`).
-    pub(crate) opens: [usize; 4],
+    /// (`v4l2_prio_state`), of all nodes of the camera.
+    pub(crate) opens: Arc<IrqSafeSpinLock<[usize; 4]>>,
+    /// Set for the metadata node of a camera, which has no pictures.
+    pub(crate) meta: Option<crate::v4l2_ioctl::MetaStream>,
+    /// The metadata node of this camera. Its lock is taken after this one.
+    pub(crate) meta_node: Option<Arc<SharedDevice>>,
     /// The files that subscribed to events.
     pub(crate) listeners: Vec<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
     /// Whoever sets the queue up, starts or stops it has it to themselves
@@ -180,12 +199,14 @@ impl VideoDevice {
             controls: crate::v4l2_ioctl::default_controls(),
             controls_pending: false,
             control_ops: None,
-            xu_hook: None,
+            extension_units: None,
             streaming: false,
             stream_ops: None,
             buffers: Vec::new(),
             owner: None,
-            opens: [0; 4],
+            opens: Arc::new(IrqSafeSpinLock::new([0; 4])),
+            meta: None,
+            meta_node: None,
             listeners: Vec::new(),
             queue_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             releasing: false,
@@ -210,49 +231,43 @@ impl VideoDevice {
 
     /// `v4l2_prio_max`: the highest priority of an open, 0 without one.
     pub(crate) fn highest_priority(&self) -> u32 {
-        let highest = self.opens.iter().rposition(|opens| *opens != 0);
+        let highest = self.opens.lock().iter().rposition(|opens| *opens != 0);
         highest.unwrap_or(0) as u32
     }
 
-    /// Deliver a freshly captured frame from the driver's capture pump.
-    ///
-    /// The frame is copied straight into the first queued buffer and stamped
-    /// with a monotonic capture timestamp, and `POLL_IN` is raised so blocked
-    /// `poll`/`select`/`epoll`/`DQBUF` waiters wake. A frame that no buffer
-    /// waits for is lost (`uvc_queue_get_current_buffer`).
+    /// Deliver a freshly captured frame of a camera that numbers none, as the one
+    /// after the last and with the time that it is now.
     pub fn deliver_frame(&mut self, data: Vec<u8>) {
-        if !self.streaming {
-            return;
-        }
-        let sequence = self.sequence;
-        self.sequence = sequence.wrapping_add(1);
-        let ts = narf_time::monotonic_ns();
-        if crate::v4l2_ioctl::fill_queued_buffer(self, &data, ts, sequence) {
-            self.refresh_readiness();
-        }
+        self.deliver(&data, self.sequence, narf_time::monotonic_ns(), false);
     }
 
     /// Deliver a frame of the camera that [`crate::uvc::Decoder`] put together,
     /// under the number and the time that it has. One that is damaged says so
     /// (`uvc_queue_buffer_complete`).
+    ///
+    /// The frame is copied straight into the first queued buffer, and `POLL_IN`
+    /// is raised so blocked `poll`/`select`/`epoll`/`DQBUF` waiters wake. A
+    /// frame that no buffer waits for is lost (`uvc_queue_get_current_buffer`).
+    /// The metadata of the frame ([`crate::v4l2_ioctl::deliver_header`]) goes
+    /// with it.
     pub fn deliver(&mut self, data: &[u8], sequence: u32, timestamp: u64, damaged: bool) {
         if !self.streaming {
             return;
         }
         self.sequence = sequence.wrapping_add(1);
-        if !crate::v4l2_ioctl::fill_queued_buffer(self, data, timestamp, sequence) {
+        let filled =
+            crate::v4l2_ioctl::fill_queued_buffer(self, data, timestamp, sequence, damaged);
+        let Some(failed) = filled else {
             return;
-        }
-        if damaged {
-            let mut filled = self.buffers.iter_mut();
-            let filled = filled.find(|buf| {
-                buf.state == crate::v4l2_ioctl::QState::Done && buf.sequence == sequence
-            });
-            if let Some(buf) = filled {
-                buf.failed = true;
+        };
+        // `vb2_buffer_done` wakes for every frame, not for the first alone.
+        self.readiness.set_event(READABLE, 0, READABLE);
+        if let Some(meta) = &self.meta_node {
+            let mut meta = meta.lock();
+            if crate::v4l2_ioctl::complete_metadata(&mut meta, timestamp, sequence, failed) {
+                meta.readiness.set_event(READABLE, 0, READABLE);
             }
         }
-        self.refresh_readiness();
     }
 
     /// The length of the longest buffer, 0 without one.
@@ -270,8 +285,11 @@ impl VideoDevice {
         for buf in &mut self.buffers {
             buf.cancel();
         }
+        if let Some(meta) = &mut self.meta {
+            meta.forget();
+        }
         self.refresh_readiness();
-        self.readiness.notify(POLL_IN | POLL_ERR);
+        self.readiness.notify(READABLE | POLL_ERR);
     }
 
     /// Recompute the `POLL_IN` readiness level from the current buffer
@@ -282,9 +300,9 @@ impl VideoDevice {
             .iter()
             .any(|b| b.state == crate::v4l2_ioctl::QState::Done);
         if ready {
-            self.readiness.set(POLL_IN, 0);
+            self.readiness.set(READABLE, 0);
         } else {
-            self.readiness.set(0, POLL_IN);
+            self.readiness.set(0, READABLE);
         }
     }
 
@@ -297,24 +315,23 @@ impl VideoDevice {
     }
 
     /// Clear a queue error (`STREAMOFF` / `REQBUFS`, as vb2's
-    /// `__vb2_queue_cancel` does). A disconnected device stays failed.
+    /// `__vb2_queue_cancel` does).
     pub fn clear_queue_error(&mut self) {
-        if self.disconnected {
-            return;
-        }
         self.queue_error = false;
         self.readiness.set(0, POLL_ERR);
     }
 
-    /// The device was unplugged: fail the queue and every later ioctl and
-    /// wake every waiter with `POLLERR | POLLHUP`. Linux ref:
-    /// `uvc_disconnect` → `uvc_queue_cancel(queue, 1)` and
-    /// `video_unregister_device`.
-    pub fn disconnect(&mut self) {
+    /// `vb2_video_unregister_device`: the camera is gone. Every later ioctl is
+    /// `ENODEV` and `poll` says so, the stream is over, and the queue has no owner
+    /// and no buffers, which the caller lets go of without the device lock.
+    #[must_use]
+    pub(crate) fn disconnect(&mut self) -> Vec<crate::v4l2_ioctl::V4l2Buffer> {
         self.disconnected = true;
-        self.streaming = false;
-        self.queue_error = true;
+        self.cancel_queue();
+        let buffers = core::mem::take(&mut self.buffers);
+        self.give_up_queue();
         self.readiness.set(POLL_ERR | POLL_HUP, 0);
+        buffers
     }
 
     /// The queue has no buffers, stream or owner any more.
@@ -329,7 +346,8 @@ impl VideoDevice {
 static VIDEO_NODES: IrqSafeSpinLock<Vec<Arc<IrqSafeSpinLock<VideoDevice>>>> =
     IrqSafeSpinLock::new(Vec::new());
 
-/// Register a new UVC camera device; returns the allocated video<N> index.
+/// Register a new UVC camera device; returns the number of its node, or
+/// `usize::MAX`, which no node has, if there is none left.
 ///
 /// `name` is the camera device string (from the USB product descriptor
 /// or a default like `"USB Video Device"`).
@@ -337,13 +355,10 @@ static VIDEO_NODES: IrqSafeSpinLock<Vec<Arc<IrqSafeSpinLock<VideoDevice>>>> =
 /// Linux ref: `__video_register_device` in
 /// `drivers/media/v4l2-core/v4l2-dev.c`.
 pub fn register_video(name: &str) -> usize {
-    let idx = alloc_index();
-    let dev = Arc::new(IrqSafeSpinLock::new(VideoDevice::new(idx, name.into())));
-    VIDEO_NODES.lock().push(dev);
-
-    // Register sysfs kobject: /sys/class/video4linux/video<N>/
-    register_sysfs(idx, name);
-
+    let Some(idx) = add_node(|idx| VideoDevice::new(idx, name.into())) else {
+        return usize::MAX;
+    };
+    node_sysfs::publish(idx, 0, name);
     idx
 }
 
@@ -357,19 +372,45 @@ pub fn register_video_with_formats(
     formats: Vec<crate::v4l2_ioctl::FmtEntry>,
     control: Option<VsProbeCommit>,
 ) -> usize {
-    let idx = alloc_index();
     let formats = if formats.is_empty() {
         crate::v4l2_ioctl::default_formats()
     } else {
         formats
     };
-    let mut dev = VideoDevice::with_formats(idx, name.into(), formats);
-    if let Some(control) = control {
-        dev.set_control(control);
-    }
-    VIDEO_NODES.lock().push(Arc::new(IrqSafeSpinLock::new(dev)));
-    register_sysfs(idx, name);
+    let new = |idx| {
+        let mut dev = VideoDevice::with_formats(idx, name.into(), formats);
+        if let Some(control) = control {
+            dev.set_control(control);
+        }
+        dev
+    };
+    let Some(idx) = add_node(new) else {
+        return usize::MAX;
+    };
+    node_sysfs::publish(idx, 0, name);
+    add_meta_node(idx, name);
     idx
+}
+
+/// `uvc_meta_register`: give the camera of node `video` a metadata node. It has to do
+/// without if there is no number left.
+fn add_meta_node(video: usize, name: &str) {
+    let Some(dev) = get_device(video) else {
+        return;
+    };
+    let opens = dev.lock().opens.clone();
+    let new = |idx| {
+        let mut meta = VideoDevice::new(idx, name.into());
+        crate::v4l2_ioctl::MetaStream::attach(&mut meta);
+        meta.opens = opens;
+        meta
+    };
+    let Some(number) = add_node(new) else {
+        return;
+    };
+    let meta = get_device(number);
+    dev.lock().meta_node = meta;
+    node_sysfs::publish(number, 1, name);
 }
 
 /// Start a registered video device from what its camera streams by default,
@@ -462,6 +503,22 @@ pub fn set_control_ops(index: usize, ops: crate::v4l2_ioctl::ControlOps) -> bool
     }
 }
 
+/// Tell the extension units of the camera of a registered video device, which
+/// `UVCIOC_CTRL_QUERY` asks. Called by the class driver, right after registration.
+/// Returns `false` when no device with `index` is registered.
+pub fn set_extension_units(
+    index: usize,
+    units: Arc<dyn crate::v4l2_ioctl::ExtensionUnits>,
+) -> bool {
+    match get_device(index) {
+        Some(dev) => {
+            dev.lock().extension_units = Some(units);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Retrieve the device state for video<N>, if registered.
 pub fn get_device(index: usize) -> Option<Arc<IrqSafeSpinLock<VideoDevice>>> {
     VIDEO_NODES
@@ -476,72 +533,46 @@ pub fn device_count() -> usize {
     VIDEO_NODES.lock().len()
 }
 
-/// Detach half of [`register_video`] / [`register_video_with_formats`]:
-/// remove the node with `index` from the registry, so later lookups
-/// (`get_device`, devfs resolution) no longer find it and a replug
-/// publishes under a fresh index. Returns `false` when no node with
-/// `index` is registered (already detached, or never bound) — the
-/// call is idempotent by construction.
+/// Detach half of [`register_video`] / [`register_video_with_formats`]
+/// (`uvc_unregister_video`): the node with `index` goes from the registry, `/dev`
+/// and sysfs, and its queue is given up. Returns `false` when no node with
+/// `index` is registered (already detached, or never bound).
 ///
-/// Lookup is by the node's `index` field, never by vector position,
-/// so removing one entry never renumbers another node's `/dev/video<N>`
-/// minor. Already-open file handles keep their `Arc` to the removed
-/// device; the owning class driver must have already stopped its
-/// capture pump (see `uvc::detach_uvc`), so no new frames arrive
-/// after removal. Indices are never recycled, mirroring
-/// `serial::devfs_bridge::unregister_tty_usb`.
-///
-/// Known remainder: the `/sys/class/video4linux/video<N>` kobject
-/// registered by `register_sysfs` has no in-tree removal API, so it
-/// lingers after detach; the live paths (devfs node, registry) are
-/// the ones withdrawn here.
+/// Lookup is by the node's `index` field, never by vector position, so removing
+/// one entry never renumbers another node. Who has the node open keeps the
+/// device: its ioctls are `ENODEV`, `poll` says `POLLHUP`, and a `DQBUF` that waits
+/// is `EINVAL`. The number is free again after the last close. The class driver
+/// must have stopped its capture pump already.
 pub fn unregister_video(index: usize) -> bool {
-    let mut nodes = VIDEO_NODES.lock();
-    // Open file handles keep their `Arc`: tell them the device is gone, so a
-    // reader parked in `DQBUF` or `poll` wakes instead of waiting forever.
-    for node in nodes.iter() {
+    let node = {
+        let mut nodes = VIDEO_NODES.lock();
+        let at = nodes.iter().position(|d| d.lock().index == index);
+        at.map(|at| nodes.remove(at))
+    };
+    let Some(node) = node else {
+        return false;
+    };
+    node_sysfs::withdraw(index);
+    let (buffers, meta) = {
         let mut dev = node.lock();
-        if dev.index == index {
-            dev.disconnect();
-        }
+        (dev.disconnect(), dev.meta_node.take())
+    };
+    if let Some(meta) = meta {
+        let number = meta.lock().index;
+        unregister_video(number);
     }
-    let before = nodes.len();
-    nodes.retain(|d| d.lock().index != index);
-    nodes.len() != before
+    // An exporter may have more to do when its dma-buf goes.
+    if buffers.iter().any(|buf| buf.is_imported()) {
+        narf_scheduler::spawn(async move { drop(buffers) });
+    }
+    true
 }
 
-/// Test-only: reset the global registry and index counter.
+/// Test-only: reset the global registry and the numbers.
 #[doc(hidden)]
 pub fn __reset_for_test() {
     VIDEO_NODES.lock().clear();
-    VIDEO_NEXT_INDEX.store(0, Ordering::Relaxed);
-}
-
-// ── Sysfs class registration ──────────────────────────────────────────────
-
-/// Register `/sys/class/video4linux/video<N>/` for one camera.
-///
-/// Linux ref: `v4l2_device_register_subdev_nodes` and
-/// `video_register_device` → `device_create` flow in
-/// `drivers/media/v4l2-core/v4l2-dev.c:__video_register_device`
-/// (GPL-2.0-or-later).
-fn register_sysfs(idx: usize, camera_name: &str) {
-    use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
-
-    let v4l2_class = class_register("video4linux");
-    let node_name = format!("video{}", idx);
-    let kobj = class_device_register(v4l2_class, &node_name);
-
-    // /sys/class/video4linux/video<N>/dev → "81:<N>\n"
-    let dev_str = format!("{}:{}\n", VIDEO_MAJOR, idx);
-    kobject_add_attr(&kobj, "dev", move || dev_str.clone());
-
-    // /sys/class/video4linux/video<N>/name → camera device string
-    let name_owned = alloc::string::String::from(camera_name);
-    kobject_add_attr(&kobj, "name", move || format!("{}\n", name_owned));
-
-    // /sys/class/video4linux/video<N>/index → decimal index
-    kobject_add_attr(&kobj, "index", move || format!("{}\n", idx));
+    NUMBERS.lock().clear();
 }
 
 // ── devfs file node ───────────────────────────────────────────────────────
@@ -562,9 +593,10 @@ impl Drop for VideoOpen {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if self.counted {
-            let mut dev = self.dev.lock();
+            let opens = self.dev.lock().opens.clone();
+            let mut opens = opens.lock();
             let priority = self.events.lock().priority as usize;
-            dev.opens[priority] = dev.opens[priority].saturating_sub(1);
+            opens[priority] = opens[priority].saturating_sub(1);
         }
         crate::v4l2_ioctl::release(&self.dev, &self.events);
     }
@@ -596,9 +628,9 @@ impl VideoFile {
     fn with(dev: Arc<IrqSafeSpinLock<VideoDevice>>, counted: bool) -> Self {
         let events = crate::v4l2_ioctl::FdEvents::new();
         let readiness = {
-            let mut dev = dev.lock();
+            let dev = dev.lock();
             if counted {
-                dev.opens[events.priority as usize] += 1;
+                dev.opens.lock()[events.priority as usize] += 1;
             }
             dev.readiness.clone()
         };
@@ -661,32 +693,35 @@ impl FileOps for VideoFile {
         (81u64 << 8) | self.dev.lock().index as u64
     }
 
-    /// `vb2_poll`: `POLL_IN` when a captured frame is ready (a `Done` buffer),
-    /// or `POLL_ERR` where none will come: while nothing streams, no buffer was
-    /// queued yet, or the queue failed. `POLL_PRI` when a V4L2 event is pending
-    /// for this fd (`DQEVENT`).
-    ///
-    /// Linux leaves `POLLERR` out for a caller that asks for events alone, which
-    /// this does not know. It takes a file that subscribed to events for one.
+    /// All that [`Self::poll_readiness_for`] knows.
     fn poll_readiness(&self) -> u32 {
+        self.poll_readiness_for(0, u32::MAX)
+    }
+
+    /// `v4l2_poll` and `vb2_poll`. Whoever asks for frames is told of one, or of
+    /// an error where none will come: while nothing streams, no buffer was queued
+    /// yet, or the queue failed. `POLL_PRI` is for an event of this file
+    /// (`DQEVENT`), and alone for a file that asks for no frames. Without its
+    /// camera the node says all but that there is a frame.
+    fn poll_readiness_for(&self, _offset: u64, interest: u32) -> u32 {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let mut mask = self.readiness.mask();
-        let (pending, subscribed) = {
-            let events = self.open.events.lock();
-            (events.has_events(), events.has_subscriptions())
-        };
-        let idle = {
+        let mut mask = 0;
+        {
             let dev = self.dev.lock();
-            !dev.streaming || dev.waiting_for_buffers
-        };
-        if idle && !subscribed {
-            mask |= POLL_ERR;
+            if dev.disconnected {
+                return POLL_ERR | POLL_HUP | POLL_PRI;
+            }
+            if interest & READABLE != 0 {
+                let idle = !dev.streaming || dev.waiting_for_buffers;
+                mask = if idle || dev.queue_error {
+                    POLL_ERR
+                } else {
+                    self.readiness.mask() & READABLE
+                };
+            }
         }
-        if mask & POLL_ERR != 0 {
-            mask &= !POLL_IN;
-        }
-        if pending || mask & POLL_HUP != 0 {
+        if self.open.events.lock().has_events() {
             mask |= POLL_PRI;
         }
         mask
@@ -711,8 +746,13 @@ impl FileOps for VideoFile {
     ) -> Option<core::task::Poll<u32>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let armed = self.readiness.arm(task_id, interest, waker);
-        let ready = self.poll_readiness() & interest;
+        // The error of the queue is for who waits for frames.
+        let on_cell = match interest & READABLE {
+            0 => interest & !POLL_ERR,
+            _ => interest,
+        };
+        let armed = self.readiness.arm(task_id, on_cell, waker);
+        let ready = self.poll_readiness_for(0, interest) & interest;
         if ready == 0 {
             return Some(armed);
         }
@@ -729,7 +769,19 @@ impl FileOps for VideoFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let _ = self.readiness.arm_persistent(id, interest, waker);
-        Some(self.poll_readiness() & interest)
+        Some(self.poll_readiness_for(0, interest) & interest)
+    }
+
+    fn arm_readiness_persistent_exclusive(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let _ = self.readiness.arm_persistent_exclusive(id, interest, waker);
+        Some(self.poll_readiness_for(0, interest) & interest)
     }
 
     /// V4L2 `VIDIOC_*` ioctl surface (format/controls/streaming buffers).
@@ -898,6 +950,91 @@ pub mod tests {
         smoke_uvc_detach_unregisters_node
     );
 
+    /// The directory of a node in sysfs.
+    fn node_kobject(name: &str) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+        let devices = narf_filesystem::sysfs::sysfs_root().get_child("devices")?;
+        let class = devices.get_child("virtual")?.get_child("video4linux")?;
+        class.get_child(name)
+    }
+
+    /// A node is in sysfs with what udev asks for, and gone with its camera.
+    fn nodes_come_and_go_in_sysfs() -> TestResult {
+        use narf_filesystem::sysfs::{class_register, sysfs_root};
+        use narf_filesystem::uevent::{UeventAction, UeventReader};
+        narf_filesystem::sysfs::__reset_for_test();
+        __reset_for_test();
+        let first = register_video("Cam A");
+        let second = register_video("A camera with a name of more than 31 bytes");
+        let Some(kobj) = node_kobject("video1") else {
+            return TestResult::Fail("video1 has no directory");
+        };
+        for (attr, want) in [
+            ("name", "A camera with a name of more th\n"),
+            ("index", "0\n"),
+            ("dev", "81:1\n"),
+            ("dev_debug", "0\n"),
+            ("uevent", "MAJOR=81\nMINOR=1\nDEVNAME=video1\n"),
+        ] {
+            if kobj.attr_show(attr).as_deref() != Some(want) {
+                return TestResult::Fail("a node should have the attributes of v4l2-dev");
+            }
+        }
+        for (text, taken, now) in [
+            ("0x1f\n", true, "31\n"),
+            ("010", true, "8\n"),
+            ("65536", false, "8\n"),
+            ("-1", false, "8\n"),
+        ] {
+            let stored = kobj.attr_store("dev_debug", text.as_bytes());
+            if stored.is_some_and(|r| r.is_ok()) != taken
+                || kobj.attr_show("dev_debug").as_deref() != Some(now)
+            {
+                return TestResult::Fail("dev_debug should take a number of 16 bits");
+            }
+        }
+        let mut events = UeventReader::new();
+        let chars = || sysfs_root().get_child("dev")?.get_child("char");
+        let linked = || chars().is_some_and(|dir| dir.get_symlink("81:1").is_some());
+        if !linked() || !unregister_video(second) {
+            return TestResult::Fail("/sys/dev/char should know the node");
+        }
+        let class = class_register("video4linux");
+        if linked() || class.get_symlink("video1").is_some() || node_kobject("video1").is_some() {
+            return TestResult::Fail("a node should leave nothing in sysfs");
+        }
+        let removed = events.drain(16).into_iter().any(|event| {
+            event.action == UeventAction::Remove
+                && event.devpath == "/devices/virtual/video4linux/video1"
+                && event.subsystem == "video4linux"
+        });
+        if !removed {
+            return TestResult::Fail("the end of a node should be a uevent");
+        }
+        unregister_video(first);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/devfs_bridge", nodes_come_and_go_in_sysfs);
+
+    /// `devnode_find`: the lowest free number, and it is free after the last close.
+    fn numbers_are_used_again() -> TestResult {
+        __reset_for_test();
+        let first = register_video("Cam A");
+        let second = register_video("Cam B");
+        let open = VideoFile::new(get_device(first).unwrap());
+        unregister_video(first);
+        let third = register_video("Cam C");
+        drop(open);
+        let fourth = register_video("Cam D");
+        for index in [second, third, fourth] {
+            unregister_video(index);
+        }
+        if (first, second, third, fourth) != (0, 1, 2, 0) {
+            return TestResult::Fail("a number should be free after the last close");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/devfs_bridge", numbers_are_used_again);
+
     /// /sys/class/video4linux/video0/name returns the camera string.
     fn smoke_video_sysfs_name_attr() -> TestResult {
         narf_filesystem::sysfs::__reset_for_test();
@@ -905,11 +1042,14 @@ pub mod tests {
         let _idx = register_video("TestCam");
         use narf_filesystem::sysfs::class_register;
         let class = class_register("video4linux");
-        let child = class.get_child("video0");
-        if child.is_none() {
-            return TestResult::Fail("video0 kobject not found under video4linux");
+        if class.get_symlink("video0").as_deref()
+            != Some("../../devices/virtual/video4linux/video0")
+        {
+            return TestResult::Fail("video0 should be linked under video4linux");
         }
-        let kobj = child.unwrap();
+        let Some(kobj) = node_kobject("video0") else {
+            return TestResult::Fail("video0 has no directory");
+        };
         let val = kobj.attr_show("name");
         match val {
             Some(s) if s.contains("TestCam") => TestResult::Pass,
@@ -958,12 +1098,17 @@ pub mod tests {
 pub mod v4l2_tests {
     use super::*;
     use alloc::vec;
-    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     use narf_filesystem::IoctlContext;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_memory::address_space::UserPagePin;
     use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
+
+    mod compat32;
+    mod formats;
+    mod metadata;
+    mod units;
 
     /// Base user-address the mock copies to/from (nonzero, like a real arg).
     const ARG: u64 = 512;
@@ -986,6 +1131,8 @@ pub mod v4l2_tests {
     struct Mock {
         mem: IrqSafeSpinLock<Vec<u8>>,
         nonblock: bool,
+        /// The caller is a 32-bit program.
+        compat: bool,
         /// Files "installed" via `install_file`, indexed by returned fd.
         installed: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
         /// The pages that are mapped at [`PAGES`].
@@ -1007,6 +1154,7 @@ pub mod v4l2_tests {
             Self {
                 mem: IrqSafeSpinLock::new(vec![0u8; 8192]),
                 nonblock,
+                compat: false,
                 installed: IrqSafeSpinLock::new(Vec::new()),
                 pages: Vec::new(),
             }
@@ -1069,6 +1217,9 @@ pub mod v4l2_tests {
         }
         fn nonblocking(&self) -> bool {
             self.nonblock
+        }
+        fn in_compat_syscall(&self) -> bool {
+            self.compat
         }
         fn install_file(&self, file: Arc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
             let mut t = self.installed.lock();
@@ -1503,7 +1654,21 @@ pub mod v4l2_tests {
         if ioctl(&dev, &m, ioc(DIR_WR, 15, 88)) != 0 {
             return TestResult::Fail("QBUF after STREAMOFF should succeed again");
         }
-        // Unplug: the open handle keeps its device, which now refuses all.
+        // Unplug: the open handle keeps its device, which now refuses all. Whoever
+        // waits for a frame hears that nothing streams.
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_W, 18, 4)) != 0 {
+            return TestResult::Fail("STREAMON should succeed again");
+        }
+        let file = VideoFile::new(dev.clone());
+        let waker = Waker::from(Arc::new(Wakes(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+        blocking.put_u32(4, 1);
+        blocking.put_u32(60, 1);
+        let mut call = file.ioctl_user(ioc(DIR_WR, 17, 88), ARG, &blocking);
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQBUF should wait for a frame");
+        }
         let index = dev.lock().index;
         if !unregister_video(index) {
             return TestResult::Fail("unregister_video should remove the node");
@@ -1515,9 +1680,12 @@ pub mod v4l2_tests {
         if ioctl(&dev, &m, ioc(DIR_W, 19, 4)) != eno(19) {
             return TestResult::Fail("ioctls on an unplugged camera should be ENODEV");
         }
-        dev.lock().clear_queue_error();
-        if !dev.lock().queue_error {
-            return TestResult::Fail("an unplugged camera's queue must stay failed");
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(22)) {
+            return TestResult::Fail("a DQBUF that waited should be EINVAL");
+        }
+        let g = dev.lock();
+        if g.streaming || !g.buffers.is_empty() || g.owner.is_some() {
+            return TestResult::Fail("an unplugged camera should have no queue");
         }
         TestResult::Pass
     }
@@ -1679,15 +1847,19 @@ pub mod v4l2_tests {
         if format(5).0 != eno(5) || format(64).0 != eno(5) || format(4) != (0, 640, 12_345) {
             return TestResult::Fail("a format the camera refuses should be EIO and not be set");
         }
-        // With buffers the format stays, and the camera is not asked.
+        // With buffers the format stays, but the camera has its say first.
         m.put_u32(0, 1);
         m.put_u32(4, 1);
         m.put_u32(8, 1);
         ioctl(&dev, &m, ioc(DIR_WR, 8, 20));
-        ASKED.lock().clear();
-        if format(5).0 != eno(16) {
+        if format(5).0 != eno(5) {
+            return TestResult::Fail("S_FMT with buffers should ask the camera first");
+        }
+        *ANSWER.lock() = Ok(answer);
+        if format(5).0 != eno(16) || format(64).0 != 0 {
             return TestResult::Fail("S_FMT with buffers should be EBUSY");
         }
+        ASKED.lock().clear();
         m.put_u32(0, 1);
         if ioctl(&dev, &m, ioc(DIR_W, 18, 4)) != 0 || *STARTED.lock() != Some(answer) {
             return TestResult::Fail("STREAMON should commit the camera to its answer");
@@ -2184,10 +2356,9 @@ pub mod v4l2_tests {
     kernel_test_in!("drivers/video/v4l2", register_with_formats_advertises_real);
 
     /// `sizeimage` and the buffers have room for as much as the camera says a
-    /// compressed frame has, up to `MAX_FRAME_BYTES`. An uncompressed frame is
-    /// as long as its picture.
+    /// compressed frame has. An uncompressed frame is as long as its picture.
     fn compressed_frames_fit_their_buffers() -> TestResult {
-        use crate::uvc::{FrameMode, PixelFmt, StreamFormat, MAX_FRAME_BYTES};
+        use crate::uvc::{FrameMode, PixelFmt, StreamFormat};
         const HD: u32 = 1280 * 720 * 2;
         let format = |format_index, pixel_fmt, width, height, max_frame_bytes| StreamFormat {
             format_index,
@@ -2212,10 +2383,10 @@ pub mod v4l2_tests {
             (PixelFmt::Mjpeg, 1280, 720, HD + 589, HD + 589),
             (PixelFmt::Mjpeg, 1280, 720, 1000, HD),
             (PixelFmt::Mjpeg, 1280, 720, 0, HD),
-            (PixelFmt::Mjpeg, 1280, 720, u32::MAX, MAX_FRAME_BYTES),
+            (PixelFmt::Mjpeg, 1280, 720, u32::MAX, u32::MAX),
             (PixelFmt::Yuyv, 1280, 720, u32::MAX, HD),
             (PixelFmt::Nv12, 1280, 720, u32::MAX, HD / 4 * 3),
-            (PixelFmt::Yuyv, u16::MAX, u16::MAX, 0, MAX_FRAME_BYTES),
+            (PixelFmt::Yuyv, u16::MAX, u16::MAX, 0, u32::MAX),
         ] {
             __reset_for_test();
             let formats = [format(1, pixel_fmt, width, height, told)];
@@ -2241,7 +2412,7 @@ pub mod v4l2_tests {
                     return TestResult::Fail("TRY_FMT or S_FMT reports a wrong sizeimage");
                 }
             }
-            if want == MAX_FRAME_BYTES {
+            if want == u32::MAX {
                 // Not to take that much memory here.
                 continue;
             }
@@ -2688,8 +2859,13 @@ pub mod v4l2_tests {
                 return TestResult::Fail("another kind of buffer or a short one is EINVAL");
             }
         }
-        if create(1, 1, crate::uvc::MAX_FRAME_BYTES + 1) != eno(12) {
-            return TestResult::Fail("a buffer is no longer than the longest frame");
+        // More than there is RAM is ENOMEM before any of it is taken.
+        let pages = narf_memory::frame::stats().total;
+        if pages < 1 << 20 && create(1, 1, u32::MAX) != eno(12) {
+            return TestResult::Fail("a buffer is no longer than there is memory for");
+        }
+        if dev.lock().buffers.len() != 3 {
+            return TestResult::Fail("a refused buffer should leave the queue alone");
         }
         if on_buffer(&dev, &m, QUERYBUF, 2) != 0
             || m.get_u32(64) != 2 << 15
@@ -2881,15 +3057,24 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", dqbuf_waits_for_a_frame);
 
-    /// `poll` reports an error where no frame will come, except to a file that
-    /// waits for events.
+    /// `poll` reports an error where no frame will come, and to who waits for
+    /// events alone nothing but an event.
     fn poll_tells_whether_a_frame_will_come() -> TestResult {
+        const BRIGHTNESS: u32 = 0x0098_0900;
+        const EVENTS: u32 = POLL_PRI | POLL_ERR | POLL_HUP;
         let dev = small();
         let m = Mock::new(true);
         let file = VideoFile::new(dev.clone());
-        let arm = || file.arm_readiness(1, POLL_IN | POLL_ERR, Waker::noop());
-        if file.poll_readiness() != POLL_ERR || arm() != Some(Poll::Ready(POLL_ERR)) {
-            return TestResult::Fail("a camera that does not stream should be POLLERR");
+        let ask = |interest: u32| file.poll_readiness_for(0, interest) & interest;
+        let arm = |interest: u32| file.arm_readiness(1, interest, Waker::noop());
+        // POLLIN and POLLRDNORM say the same.
+        for frames in [POLL_IN | POLL_ERR, POLL_RDNORM | POLL_ERR] {
+            if ask(frames) != POLL_ERR || arm(frames) != Some(Poll::Ready(POLL_ERR)) {
+                return TestResult::Fail("a camera that does not stream should be POLLERR");
+            }
+        }
+        if ask(EVENTS) != 0 || arm(EVENTS) != Some(Poll::Pending) {
+            return TestResult::Fail("who asks for events should wait for one");
         }
         if request(&dev, &m, 1, 1) != 0 || stream(&dev, &m, true) != 0 {
             return TestResult::Fail("REQBUFS and STREAMON should succeed");
@@ -2900,27 +3085,73 @@ pub mod v4l2_tests {
         if on_buffer(&dev, &m, QBUF, 0) != 0 {
             return TestResult::Fail("QBUF should succeed");
         }
-        if file.poll_readiness() != 0 || arm() != Some(Poll::Pending) {
+        if file.poll_readiness() != 0 || arm(POLL_IN | POLL_ERR) != Some(Poll::Pending) {
             return TestResult::Fail("poll should wait for a frame");
         }
         dev.lock().deliver_frame(vec![0; 8]);
-        if file.poll_readiness() != POLL_IN || arm() != Some(Poll::Ready(POLL_IN)) {
+        if file.poll_readiness() != POLL_IN | POLL_RDNORM
+            || arm(POLL_RDNORM | POLL_ERR) != Some(Poll::Ready(POLL_RDNORM))
+            || arm(EVENTS) != Some(Poll::Pending)
+        {
             return TestResult::Fail("poll should tell of the frame");
+        }
+        dev.lock().set_queue_error();
+        if ask(POLL_IN | POLL_ERR) != POLL_ERR || arm(EVENTS) != Some(Poll::Pending) {
+            return TestResult::Fail("a queue that failed is for who waits for frames");
         }
         if stream(&dev, &m, false) != 0 || file.poll_readiness() != POLL_ERR {
             return TestResult::Fail("STREAMOFF should take the frame back");
         }
-        // SUBSCRIBE_EVENT(V4L2_EVENT_CTRL, V4L2_CID_BRIGHTNESS)
+        // SUBSCRIBE_EVENT(V4L2_EVENT_CTRL, V4L2_CID_BRIGHTNESS), then S_CTRL by
+        // another file.
         m.put_u32(0, 3);
-        m.put_u32(4, 0x0098_0900);
+        m.put_u32(4, BRIGHTNESS);
         m.put_u32(8, 0);
-        if file_ioctl(&file, &m, ioc(DIR_W, 90, 32)) != 0 || file.poll_readiness() != 0 {
-            return TestResult::Fail("a file that waits for events should wait");
+        if file_ioctl(&file, &m, ioc(DIR_W, 90, 32)) != 0 || ask(EVENTS) != 0 {
+            return TestResult::Fail("SUBSCRIBE_EVENT should succeed");
+        }
+        m.put_u32(0, BRIGHTNESS);
+        m.put_u32(4, 21);
+        if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != 0
+            || ask(EVENTS) != POLL_PRI
+            || arm(EVENTS) != Some(Poll::Ready(POLL_PRI))
+            || ask(POLL_IN | EVENTS) != POLL_ERR | POLL_PRI
+        {
+            return TestResult::Fail("poll should tell of the event");
         }
         file.disarm_readiness(1);
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", poll_tells_whether_a_frame_will_come);
+
+    /// Every frame wakes who watches the file, also while there is one that
+    /// nobody took (`EPOLLET`).
+    fn every_frame_wakes_the_watcher() -> TestResult {
+        let dev = small();
+        let m = Mock::new(true);
+        let file = VideoFile::new(dev.clone());
+        if request(&dev, &m, 2, 1) != 0
+            || stream(&dev, &m, true) != 0
+            || on_buffer(&dev, &m, QBUF, 0) != 0
+            || on_buffer(&dev, &m, QBUF, 1) != 0
+        {
+            return TestResult::Fail("the stream should start");
+        }
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        if file.arm_readiness_persistent(1, POLL_IN | POLL_ERR, &waker) != Some(0) {
+            return TestResult::Fail("there is no frame yet");
+        }
+        for want in 1..=2 {
+            dev.lock().deliver_frame(vec![0; 8]);
+            if wakes.0.load(Ordering::Relaxed) != want {
+                return TestResult::Fail("a frame should wake the watcher once");
+            }
+        }
+        file.disarm_readiness(1);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", every_frame_wakes_the_watcher);
 
     /// A buffer is mapped by its cookie, shared and readable, and no further
     /// than it goes.
@@ -3208,14 +3439,14 @@ pub mod v4l2_tests {
             return TestResult::Fail("empty DQEVENT should be ENOENT");
         }
         // V4L2_EVENT_SUB_FL_SEND_INITIAL: its value and flags.
-        if subscribe(90, 3, CONTRAST, 1) != 0 || dequeue() != Ok([CONTRAST, 3, 32, 0, 0]) {
+        if subscribe(90, 3, CONTRAST, 1) != 0 || dequeue() != Ok([CONTRAST, 3, 32, 0, 1]) {
             return TestResult::Fail("the control's state should come first");
         }
         if !set(BRIGHTNESS, 10) || !set(CONTRAST, 5) || !set(BRIGHTNESS, 11) {
             return TestResult::Fail("S_CTRL should succeed");
         }
         // The second change of the brightness took the place of the first.
-        if dequeue() != Ok([CONTRAST, 1, 5, 1, 2]) || dequeue() != Ok([BRIGHTNESS, 1, 11, 0, 3]) {
+        if dequeue() != Ok([CONTRAST, 1, 5, 1, 3]) || dequeue() != Ok([BRIGHTNESS, 1, 11, 0, 4]) {
             return TestResult::Fail("each control should have one event with its last value");
         }
         // What the file does itself it knows, unless it asks to be told.
@@ -3237,7 +3468,7 @@ pub mod v4l2_tests {
         m.put_u32(0, BRIGHTNESS);
         m.put_u32(4, 14);
         if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &events) != 0
-            || dequeue() != Ok([BRIGHTNESS, 1, 14, 0, 5])
+            || dequeue() != Ok([BRIGHTNESS, 1, 14, 0, 6])
         {
             return TestResult::Fail("a file that asks for it should hear of its own change");
         }
@@ -3274,24 +3505,25 @@ pub mod v4l2_tests {
         if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != 0 || wakes.0.load(Ordering::Relaxed) == 0 {
             return TestResult::Fail("a change should wake DQEVENT");
         }
-        if file.poll_readiness() != POLL_PRI {
+        if file.poll_readiness_for(0, POLL_PRI | POLL_ERR) != POLL_PRI {
             return TestResult::Fail("poll should tell of the event");
         }
         if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(0))) || blocking.get_u32(16) != 9 {
             return TestResult::Fail("DQEVENT should give the event");
         }
         drop(call);
-        // An unplugged camera ends the wait.
+        // Without its camera the wait goes on (`v4l2_event_dequeue` looks for an
+        // event alone), and the next request is ENODEV.
         let mut call = file.ioctl_user(ioc(DIR_R, 89, 136), ARG, &blocking);
         if call.as_mut().poll(&mut cx).is_ready() {
             return TestResult::Fail("DQEVENT should wait for the next event");
         }
-        wakes.0.store(0, Ordering::Relaxed);
         let index = dev.lock().index;
-        if !unregister_video(index) || wakes.0.load(Ordering::Relaxed) == 0 {
-            return TestResult::Fail("the end of the camera should wake DQEVENT");
+        if !unregister_video(index) || call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("the end of the camera is no event");
         }
-        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(19)) {
+        drop(call);
+        if file_ioctl(&file, &m, ioc(DIR_R, 89, 136)) != eno(19) {
             return TestResult::Fail("DQEVENT should be ENODEV without the camera");
         }
         TestResult::Pass
@@ -3303,10 +3535,12 @@ pub mod v4l2_tests {
     fn selection_reports_full_frame() -> TestResult {
         let dev = fresh("c"); // default YUYV 640x480
         let m = Mock::new(true);
-        // CROPCAP.
-        m.put_u32(0, 1);
-        if ioctl(&dev, &m, ioc(DIR_WR, 58, 44)) != 0 {
-            return TestResult::Fail("CROPCAP should succeed");
+        // CROPCAP, with the multi-planar type too, which comes back as it was.
+        for buf_type in [9, 1] {
+            m.put_u32(0, buf_type);
+            if ioctl(&dev, &m, ioc(DIR_WR, 58, 44)) != 0 || m.get_u32(0) != buf_type {
+                return TestResult::Fail("CROPCAP should succeed");
+            }
         }
         if m.get_u32(12) != 640 || m.get_u32(16) != 480 {
             return TestResult::Fail("CROPCAP bounds should be the full frame");
@@ -3315,11 +3549,18 @@ pub mod v4l2_tests {
             return TestResult::Fail("pixelaspect should be 1:1");
         }
         // G_SELECTION: CROP, CROP_DEFAULT, CROP_BOUNDS, COMPOSE.
-        for (target, want) in [(0, eno(22)), (1, 0), (2, 0), (0x100, eno(22))] {
+        for (buf_type, target, want) in [
+            (1, 0, eno(22)),
+            (1, 1, 0),
+            (1, 2, 0),
+            (1, 0x100, eno(22)),
+            (9, 1, 0),
+            (13, 1, eno(22)),
+        ] {
             for off in 0..16 {
                 m.put_u32(off * 4, 0);
             }
-            m.put_u32(0, 1); // type
+            m.put_u32(0, buf_type);
             m.put_u32(4, target);
             if ioctl(&dev, &m, ioc(DIR_WR, 94, 64)) != want {
                 return TestResult::Fail("G_SELECTION knows the crop limits alone");
@@ -3437,6 +3678,21 @@ pub mod v4l2_tests {
         }
         if queue(address + 4096, SMALL) != eno(14) || queue(1000, SMALL) != eno(14) {
             return TestResult::Fail("memory that is not there should be EFAULT");
+        }
+        // Refused memory takes along what the buffer had.
+        if queue(address, SMALL) != 0 || stream(&dev, &m, true) != 0 {
+            return TestResult::Fail("memory that a frame fits in should be taken");
+        }
+        if stream(&dev, &m, false) != 0 || queue(1000, SMALL) != eno(14) {
+            return TestResult::Fail("STREAMOFF should give the buffer back");
+        }
+        let left = {
+            let g = dev.lock();
+            let buf = &g.buffers[0];
+            [buf.frames.len(), buf.pins.len(), buf.length as usize]
+        };
+        if left != [0, 0, 0] {
+            return TestResult::Fail("a buffer kept memory after a refused QBUF");
         }
         if stream(&dev, &m, true) != 0 {
             return TestResult::Fail("STREAMON should succeed");

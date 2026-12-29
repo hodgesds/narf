@@ -66,7 +66,8 @@ use narf_drivers_video::uvc::negotiate::Bandwidth;
 use narf_drivers_video::uvc::quirks;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
-    ControlHookFuture, ControlOps, ProbeHookFuture, StreamHookFuture, StreamOps,
+    ControlHookFuture, ControlOps, ExtensionUnit, ExtensionUnits, ProbeHookFuture,
+    StreamHookFuture, StreamOps, UnitHookFuture,
 };
 use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
@@ -176,7 +177,6 @@ struct Port {
     pu_unit_id: u8,
     ct_unit_id: u8,
     controls: Vec<(ControlId, u8)>,
-    extension_units: Vec<crate::uvc_xu::Unit>,
 }
 
 /// Modules register ports and answer their requests, ioctls post them: what the
@@ -261,11 +261,12 @@ pub(crate) fn register(
     devfs_bridge::set_control_ops(node, MODULE_CONTROL_OPS);
     let node = node as u32;
     push_port(node, owner, token, event, streaming);
-    let units = with_shared_alloc(|| crate::uvc_xu::units(&probe.vc_cs_blob));
-    if let Some(port) = PORTS.lock().iter_mut().find(|p| p.node == node) {
-        port.extension_units = units;
-    }
-    narf_drivers_video::uvc_xu::set_hook(node as usize, xu_query);
+    // Ioctls ask them.
+    let units = with_shared_alloc(|| {
+        let units = crate::uvc_xu::units(&probe.vc_cs_blob);
+        Arc::new(CameraUnits { node, units })
+    });
+    devfs_bridge::set_extension_units(node as usize, units);
     narf_scheduler::spawn(async move {
         if query {
             install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
@@ -292,7 +293,6 @@ fn push_port(node: u32, owner: u64, token: u64, event: Completion, streaming: St
         pu_unit_id: 0,
         ct_unit_id: 0,
         controls: Vec::new(),
-        extension_units: Vec::new(),
     });
 }
 
@@ -670,20 +670,22 @@ fn bound_control(node: usize, id: u32) -> Result<(ControlId, u8, u8, u8), i64> {
     Ok((control, len, port.pu_unit_id, port.ct_unit_id))
 }
 
-fn xu_query(
-    node: usize,
-    query: narf_drivers_video::uvc_xu::XuQuery,
-) -> narf_drivers_video::uvc_xu::XuFuture {
-    Box::pin(async move {
-        let units = {
-            let ports = PORTS.lock();
-            let port = ports.iter().find(|p| p.node as usize == node);
-            port.map(|p| p.extension_units.clone())
-        };
-        let units = units.ok_or(i64::from(-ENODEV))?;
-        let pipe = RelayPipe::new(node as u32);
-        crate::uvc_xu::query(&pipe, &units, query).await
-    })
+/// The Extension Units of the camera of `/dev/video<node>`.
+#[derive(Debug)]
+struct CameraUnits {
+    node: u32,
+    units: Vec<ExtensionUnit>,
+}
+
+impl ExtensionUnits for CameraUnits {
+    fn units(&self) -> Vec<ExtensionUnit> {
+        self.units.clone()
+    }
+
+    fn query(&self, request: u8, unit: u8, selector: u8, data: Vec<u8>) -> UnitHookFuture {
+        let pipe = RelayPipe::new(self.node);
+        Box::pin(async move { crate::uvc_xu::query(&pipe, request, unit, selector, data).await })
+    }
 }
 
 fn control_get(node: usize, id: u32) -> ControlHookFuture {

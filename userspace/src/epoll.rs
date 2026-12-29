@@ -262,9 +262,9 @@ impl EpollRegistration {
         let Some(file) = item.file.upgrade() else {
             return false;
         };
-        let cur = file.poll_readiness_at(item.offset);
         let want = item.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
-        let ready = cur & (want | EPOLLERR | EPOLLHUP);
+        let want = want | EPOLLERR | EPOLLHUP;
+        let ready = file.poll_readiness_for(item.offset, want) & want;
         if ready == 0 {
             return false;
         }
@@ -921,7 +921,7 @@ impl Drop for EpollWaiters {
 fn poll_item_readiness(item: &EpollSnapshot) -> u32 {
     item.file
         .upgrade()
-        .map(|o| o.poll_readiness_at(item.offset))
+        .map(|o| o.poll_readiness_for(item.offset, item.events | EPOLLERR | EPOLLHUP))
         .unwrap_or(0)
 }
 
@@ -1990,10 +1990,13 @@ impl EpollInstance {
             // Query current readiness — polled outside the fd-table lock so a
             // nested-epoll child can't deadlock on it (see poll_fd_readiness).
             let sub_id = registration.sub_id.load(Ordering::Acquire);
+            let events = registration.state.lock().events;
+            let interest = events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
+            let interest = interest | EPOLLERR | EPOLLHUP;
             let file = registration.file.upgrade();
             let cur_mask = file
                 .as_ref()
-                .map(|file| file.poll_readiness_at(registration.offset))
+                .map(|file| file.poll_readiness_for(registration.offset, interest))
                 .unwrap_or(0);
 
             let mut keep_ready = false;

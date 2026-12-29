@@ -657,6 +657,7 @@ use core::future::Future;
 
 use narf_drivers_video::uvc::decode::{Decoder, DecoderConfig, Frame};
 use narf_drivers_video::uvc::negotiate::Bandwidth;
+use narf_drivers_video::v4l2_ioctl::{ExtensionUnit, ExtensionUnits, UnitHookFuture};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uvc_probe::StreamingInterface;
@@ -779,8 +780,6 @@ pub struct UvcDevice {
     /// installed on the `/dev/video<N>` node mirrors this table;
     /// controls absent from it are never advertised.
     pub controls: Vec<UvcControl>,
-    /// The Extension Units, whose controls an ioctl may ask for.
-    pub extension_units: Vec<crate::uvc_xu::Unit>,
     /// Hub context for hub idle-suspend accounting: `Some((parent hub
     /// slot id, downstream port))` when the camera sits behind a hub,
     /// `None` on a root port. Recorded at bind (MSC/NCM/CDC-ACM
@@ -1428,6 +1427,11 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         video_node,
         bound_controls.iter().map(|b| b.state).collect(),
     );
+    if let Some(p) = &probe {
+        let units = crate::uvc_xu::units(&p.vc_cs_blob);
+        let units = alloc::sync::Arc::new(CameraUnits { video_node, units });
+        narf_drivers_video::devfs_bridge::set_extension_units(video_node, units);
+    }
     let mut g = UVC_DEVICES.lock();
     let idx = g.len();
     g.push(UvcDevice {
@@ -1457,10 +1461,6 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
                 len: b.len,
             })
             .collect(),
-        extension_units: probe
-            .as_ref()
-            .map(|p| crate::uvc_xu::units(&p.vc_cs_blob))
-            .unwrap_or_default(),
         hub_port,
         last_stream: None,
         suspended_stream: None,
@@ -1489,7 +1489,6 @@ pub async fn try_bind_video_already_addressed(
     if let Some(video_node) = video_node {
         narf_drivers_video::devfs_bridge::set_stream_ops(video_node, video_stream_ops());
         narf_drivers_video::devfs_bridge::set_control_ops(video_node, video_control_ops());
-        narf_drivers_video::uvc_xu::set_hook(video_node, video_xu_query);
     }
     Ok(idx)
 }
@@ -2773,39 +2772,49 @@ fn video_control_set(
 
 /// Transport-generic request to an Extension Unit of the camera of
 /// `/dev/video<node>` ([`crate::uvc_xu::query`]).
-pub async fn xu_query_with<T: UvcTransport>(
+pub async fn unit_query_with<T: UvcTransport>(
     transport: &T,
     node: usize,
-    query: narf_drivers_video::uvc_xu::XuQuery,
+    request: u8,
+    unit: u8,
+    selector: u8,
+    data: Vec<u8>,
 ) -> Result<Vec<u8>, i64> {
     let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
-    let (units, slot_id, interface) = {
+    let (slot_id, interface) = {
         let devices = UVC_DEVICES.lock();
         let device = devices.get(idx).filter(|device| !device.detached);
         let device = device.ok_or(ERRNO_ENODEV)?;
-        (
-            device.extension_units.clone(),
-            device.slot_id,
-            device.vc_iface,
-        )
+        (device.slot_id, device.vc_iface)
     };
     let pipe = UvcPipe {
         transport,
         slot_id,
         interface,
     };
-    crate::uvc_xu::query(&pipe, &units, query).await
+    crate::uvc_xu::query(&pipe, request, unit, selector, data).await
 }
 
-fn video_xu_query(
-    node: usize,
-    query: narf_drivers_video::uvc_xu::XuQuery,
-) -> narf_drivers_video::uvc_xu::XuFuture {
-    Box::pin(async move {
-        let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
-        let controller = controller_of(idx).ok_or(ERRNO_ENODEV)?;
-        xu_query_with(&*controller, node, query).await
-    })
+/// The Extension Units of the camera of `/dev/video<video_node>`.
+#[derive(Debug)]
+struct CameraUnits {
+    video_node: usize,
+    units: Vec<ExtensionUnit>,
+}
+
+impl ExtensionUnits for CameraUnits {
+    fn units(&self) -> Vec<ExtensionUnit> {
+        self.units.clone()
+    }
+
+    fn query(&self, request: u8, unit: u8, selector: u8, data: Vec<u8>) -> UnitHookFuture {
+        let node = self.video_node;
+        Box::pin(async move {
+            let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
+            let controller = controller_of(idx).ok_or(ERRNO_ENODEV)?;
+            unit_query_with(&*controller, node, request, unit, selector, data).await
+        })
+    }
 }
 
 /// The [`narf_drivers_video::v4l2_ioctl::ControlOps`] installed on every

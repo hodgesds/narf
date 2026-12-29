@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! `UVCIOC_CTRL_QUERY`: a request of an application to a control of one of the
+//! camera's extension units.
+//!
+//! Linux ref: `uvc_xu_ctrl_query` and `uvc_ctrl_init_xu_ctrl` in
+//! `drivers/media/usb/uvc/uvc_ctrl.c`, `uvc_v4l2_compat_ioctl32` in `uvc_v4l2.c`
+//! there (v7.4).
+
+use super::*;
+
+const UVCIOC_CTRL_QUERY: u32 = 0xC010_7521;
+const UVCIOC_CTRL_QUERY32: u32 = 0xC00C_7521;
+
+const EBADRQC: i64 = 56;
+
+// Requests of the USB video class.
+const SET_CUR: u8 = 0x01;
+const GET_CUR: u8 = 0x81;
+const GET_MIN: u8 = 0x82;
+const GET_MAX: u8 = 0x83;
+const GET_RES: u8 = 0x84;
+const GET_LEN: u8 = 0x85;
+const GET_INFO: u8 = 0x86;
+const GET_DEF: u8 = 0x87;
+
+/// `UVC_CONTROL_CAP_GET` and `UVC_CONTROL_CAP_SET`
+const CAP_GET: u8 = 1 << 0;
+const CAP_SET: u8 = 1 << 1;
+
+/// The controls that could turn off what shows that the camera is on, by the unit's
+/// GUID and selector (`uvc_ctrl_is_privacy_control`).
+const PRIVACY_CONTROLS: [([u8; 16], u8); 2] = [
+    (
+        [
+            0x82, 0x06, 0x61, 0x63, 0x70, 0x50, 0xab, 0x49, 0xb8, 0xcc, 0xb3, 0x85, 0x5e, 0x8d,
+            0x22, 0x1f,
+        ],
+        1,
+    ),
+    (
+        [
+            0x21, 0x2d, 0xe5, 0xff, 0x30, 0x80, 0x2c, 0x4e, 0x82, 0xd9, 0xf5, 0x87, 0xd0, 0x05,
+            0x40, 0xbd,
+        ],
+        9,
+    ),
+];
+
+/// An extension unit as its descriptor has it.
+#[derive(Clone, Debug)]
+pub struct ExtensionUnit {
+    /// `bUnitID`
+    pub id: u8,
+    /// `guidExtensionCode`
+    pub guid: [u8; 16],
+    /// `bmControls`: bit 0 stands for selector 1.
+    pub controls: Vec<u8>,
+}
+
+/// What a request to a unit gives back, or an errno.
+pub type UnitHookFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, i64>> + Send>>;
+
+/// The extension units of a camera, which its class driver knows.
+pub trait ExtensionUnits: Send + Sync + core::fmt::Debug {
+    fn units(&self) -> Vec<ExtensionUnit>;
+
+    /// `uvc_query_ctrl`: the class request `request` to control `selector` of
+    /// `unit`, with `data` as its data stage. Answers those bytes, which the camera
+    /// has replaced if it is one of the GET requests.
+    fn query(&self, request: u8, unit: u8, selector: u8, data: Vec<u8>) -> UnitHookFuture;
+}
+
+/// The length of a control and its GET_INFO, which the camera is asked for when
+/// the control is first used.
+async fn control_info(
+    units: &dyn ExtensionUnits,
+    unit: u8,
+    selector: u8,
+) -> Result<(usize, u8), i64> {
+    let length = units.query(GET_LEN, unit, selector, vec![0; 2]).await?;
+    let info = units.query(GET_INFO, unit, selector, vec![0; 1]).await?;
+    match (&length[..], &info[..]) {
+        (&[low, high], &[info]) => Ok((usize::from(u16::from_le_bytes([low, high])), info)),
+        _ => Err(EIO),
+    }
+}
+
+/// `UVCIOC_CTRL_QUERY` in either layout. `None` if `cmd` is another request, or
+/// the node a metadata node.
+pub(super) async fn ctrl_query(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    cmd: u32,
+    arg: u64,
+    ctx: &dyn IoctlContext,
+) -> Result<Option<u64>, FsError> {
+    let len = match cmd {
+        UVCIOC_CTRL_QUERY => 16,
+        UVCIOC_CTRL_QUERY32 if ctx.in_compat_syscall() => 12,
+        _ => return Ok(None),
+    };
+    let units = {
+        let g = dev.lock();
+        if g.meta.is_some() {
+            return Ok(None);
+        }
+        g.extension_units.clone()
+    };
+    let mut b = [0u8; 16];
+    ctx.read(arg, &mut b[..len])?;
+    let at = if len == 16 {
+        rd_u64(&b, 8)
+    } else {
+        u64::from(rd_u32(&b, 8))
+    };
+    let (unit, selector, request) = (b[0], b[1], b[2]);
+    let asked = usize::from(u16::from_ne_bytes([b[4], b[5]]));
+
+    let Some(units) = units else {
+        return Ok(Some(errno(ENOENT)));
+    };
+    let found = units.units().into_iter().find(|entity| entity.id == unit);
+    let known = found.filter(|entity| {
+        let bit = usize::from(selector).wrapping_sub(1);
+        let byte = entity.controls.get(bit / 8);
+        byte.is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
+    });
+    let Some(entity) = known else {
+        return Ok(Some(errno(ENOENT)));
+    };
+    if PRIVACY_CONTROLS.contains(&(entity.guid, selector)) {
+        return Ok(Some(errno(EACCES)));
+    }
+    let Ok((length, info)) = control_info(&*units, unit, selector).await else {
+        return Ok(Some(errno(ENOENT)));
+    };
+    let (size, allowed) = match request {
+        GET_CUR => (length, info & CAP_GET != 0),
+        SET_CUR => (length, info & CAP_SET != 0),
+        GET_MIN | GET_MAX | GET_RES | GET_DEF => (length, true),
+        GET_LEN => (2, true),
+        GET_INFO => (1, true),
+        _ => return Ok(Some(errno(EINVAL))),
+    };
+    if size != asked {
+        return Ok(Some(errno(ENOBUFS)));
+    }
+    if !allowed {
+        return Ok(Some(errno(EBADRQC)));
+    }
+    let mut data = vec![0u8; size];
+    if request == SET_CUR {
+        ctx.read(at, &mut data)?;
+    }
+    let data = match units.query(request, unit, selector, data).await {
+        Ok(data) if data.len() == size => data,
+        Ok(_) => return Ok(Some(errno(EIO))),
+        Err(e) => return Ok(Some(errno(e))),
+    };
+    if request != SET_CUR {
+        ctx.write(at, &data)?;
+    }
+    ctx.write(arg, &b[..len])?;
+    Ok(Some(0))
+}

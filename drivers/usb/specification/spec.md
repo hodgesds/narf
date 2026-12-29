@@ -1242,26 +1242,35 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   reset, and so does the last close of the open that has the buffer queue.
 - The buffer queue is videobuf2's: MMAP, USERPTR (pinned from `VIDIOC_QBUF`
   or `VIDIOC_PREPARE_BUF` on) and DMABUF memory, up to 32 buffers from
-  `VIDIOC_REQBUFS` and `VIDIOC_CREATE_BUFS`, an MMAP buffer of at most
-  `MAX_FRAME_BYTES` (`ENOMEM`), filled and dequeued in the order they were
-  queued in. Every frame that the camera begins counts in `sequence`, so a gap
-  there says that no buffer waited for some. A frame that is damaged comes with
-  `V4L2_BUF_FLAG_ERROR`: the camera's error bit, a lost packet, more bytes than
-  its buffer has, or an uncompressed one that is not as long as its picture. One `VIDIOC_DQBUF` at a time waits, which a signal
-  or `VIDIOC_STREAMOFF` ends. `poll` reports `POLLERR` while nothing streams
-  or no buffer was queued yet.
+  `VIDIOC_REQBUFS` and `VIDIOC_CREATE_BUFS`, as long as there is memory for,
+  filled and dequeued in the order they were queued in. Every frame that the
+  camera begins counts in `sequence`, so a gap there says that no buffer waited
+  for some. A frame that is damaged comes with `V4L2_BUF_FLAG_ERROR`: the
+  camera's error bit, a lost packet, more bytes than its buffer has, or an
+  uncompressed one that is not as long as its picture. One `VIDIOC_DQBUF` at a
+  time waits, which a signal or `VIDIOC_STREAMOFF` ends. `poll` for a frame
+  reports `POLLERR` while nothing streams or no buffer was queued yet; `poll`
+  for `POLLPRI` alone tells of events and nothing else.
 - Every standard control that is one number in `uvc_ctrl_mappings` of Linux v7.4
   is one of the node's, with its data type (`ControlId::field`). Several may be
   fields of one UVC control (pan and tilt, the components of the white balance):
   each request goes to the camera once for all of them, and a set leaves the
   others. The items of the power line menu are those that the camera takes
   (`uvc_ctrl_filter_plf_mapping`).
-- `narf_drivers_video::uvc_xu::query` asks the driver of a node for a control of
-  an Extension Unit (`uvc_xu_ctrl_query`): only one that the unit's descriptor
-  names (`ENOENT`), of the size that GET_LEN gives (`ENOBUFS`), and only what
-  GET_INFO says that it supports (`EBADRQC`). The controls of
-  `uvc_ctrl_is_privacy_control` are `EACCES`. The module's relay carries 48 bytes
-  at most.
+- `UVCIOC_CTRL_QUERY` asks the driver of a node for a control of an Extension
+  Unit (`uvc_xu_ctrl_query`) through `v4l2_ioctl::ExtensionUnits`: only one that
+  the unit's descriptor names (`ENOENT`), of the size that GET_LEN gives
+  (`ENOBUFS`), and only what GET_INFO says that it supports (`EBADRQC`). The
+  controls of `uvc_ctrl_is_privacy_control` are `EACCES`.
+- A camera's second node (`drivers/video/src/meta_node.rs`, `uvc_metadata.c`)
+  is of `V4L2_BUF_TYPE_META_CAPTURE` with a queue of its own. The capture
+  pump, or the module with `narf_usb_video_header`, calls
+  `v4l2_ioctl::deliver_header(node, header, sof)` for each payload that says
+  something new, and delivers the frame at its end, which completes one buffer
+  of each node with the same time and `sequence`.
+- 32-bit programs use both nodes through `drivers/video/src/compat_ioctl32.rs`
+  (`v4l2-compat-ioctl32.c`): the number of a request names its layout, with
+  32-bit and 64-bit times.
 - Controls follow `uvc_ctrl.c`: GET_INFO tells at bind which can be set, a
   request for several is checked whole before the camera is asked for
   anything and reports `error_idx`, and a control that an automatic one has
@@ -1508,11 +1517,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   reached via `dispatch_unbind` on the supervisor's detach path; UVC
   binding itself stays in the attach cascade, and the registry probe
   always declines. `uvc::detach_all_uvc()` is the wholesale variant
-  for controller-recovery teardown. Indices are not recycled; a
-  replugged camera republishes under a fresh index. Known remainder:
-  the `/sys/class/video4linux/video<N>` kobject has no in-tree
-  removal API, so it lingers after detach; the live paths (devfs
-  node, registry) are the ones withdrawn.
+  for controller-recovery teardown. The node leaves `/dev` and sysfs
+  (`/sys/devices/virtual/video4linux/video<N>`, its links in
+  `/sys/class/video4linux` and `/sys/dev/char`) with a `remove` uevent;
+  its buffers are freed, a `DQBUF` that waits is `EINVAL`, and an open
+  file gets `ENODEV` and `POLLHUP`. A new camera gets the lowest number
+  that no node and no open file has.
 - `cdc_acm_bridge::register_tty_acm(transport)` / `unregister_tty_acm(index)`
   are the publish/withdraw pair for CDC-ACM's `/dev/ttyACM<N>` nodes
   (major 166): the ACM bind path registers after its endpoints are
