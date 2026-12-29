@@ -29,17 +29,67 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
-use crate::vmstat::{counts_when_mapped, mod_node_of, NodeItem};
+use crate::vmstat::{count_event, counts_when_mapped, kind_of, mod_node_of};
+use crate::vmstat::{NodeItem, PageKind, VmEvent};
 use crate::{PhysAddr, VirtAddr};
 
 /// One mapping of a physical frame: the address space (page-table root) and the
 /// virtual address at which the frame is mapped there.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, Debug)]
 pub struct Owner {
     /// Architecture page-table root (`pml4` phys) naming the address space.
     pub root: PhysAddr,
-    /// Page-aligned virtual address the frame is mapped at in `root`.
+    /// Page-aligned virtual address the frame is mapped at in `root`. In the table its
+    /// bit 0 says that the mapping is locked in memory ([`Self::is_locked`]).
     pub va: VirtAddr,
+}
+
+/// The same mapping, locked or not.
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root && self.plain().va == other.plain().va
+    }
+}
+impl Eq for Owner {}
+
+impl Owner {
+    /// Of a locked mapping, as mlock(2) makes it.
+    const LOCKED: u64 = 1;
+
+    fn is_locked(&self) -> bool {
+        self.va.as_u64() & Self::LOCKED != 0
+    }
+
+    fn with_lock(self, locked: bool) -> Self {
+        let va = self.va.as_u64() & !Self::LOCKED;
+        Self {
+            root: self.root,
+            va: VirtAddr::new(va | u64::from(locked)),
+        }
+    }
+
+    /// With the address alone, for others than the table.
+    fn plain(self) -> Self {
+        self.with_lock(false)
+    }
+}
+
+/// `__mlock_folio` and `__munlock_folio`: the first mapping of the page at `phys` that is
+/// locked came, or the last one went. Reclaim leaves a page of shared memory alone
+/// whether it is locked or not, so that does not cease to be evictable, or become it.
+fn count_lock(phys: PhysAddr, locked: bool) {
+    let (done, moved) = if locked {
+        (VmEvent::UnevictablePgmlocked, VmEvent::UnevictablePgculled)
+    } else {
+        (
+            VmEvent::UnevictablePgmunlocked,
+            VmEvent::UnevictablePgrescued,
+        )
+    };
+    count_event(done, 1);
+    if kind_of(phys) != Some(PageKind::Shmem) {
+        count_event(moved, 1);
+    }
 }
 
 // Same 64-way sharding transform as the COW refcount table: a frame always maps
@@ -196,18 +246,55 @@ impl OwnerList {
         }
     }
 
-    fn remove(&mut self, owner: Owner) {
+    /// `PG_mlocked`: one of the mappings is locked.
+    fn is_locked(&self) -> bool {
+        match &self.owners {
+            Owners::Empty => false,
+            Owners::One(owner) => owner.is_locked(),
+            Owners::Many(owners) => owners.iter().any(Owner::is_locked),
+        }
+    }
+
+    /// Whether `owner` of the frame `key` is locked, from now on.
+    fn set_locked(&mut self, key: u64, owner: Owner, locked: bool) {
+        let before = self.is_locked();
+        let found = match &mut self.owners {
+            Owners::Empty => None,
+            Owners::One(existing) => Some(existing).filter(|existing| **existing == owner),
+            Owners::Many(owners) => owners.iter_mut().find(|existing| **existing == owner),
+        };
+        if let Some(existing) = found {
+            *existing = existing.with_lock(locked);
+        }
+        let after = self.is_locked();
+        if before != after {
+            count_lock(PhysAddr::new(key), after);
+        }
+    }
+
+    /// Drop `owner` of the frame `key`.
+    fn remove(&mut self, key: u64, owner: Owner) {
+        let mut locked = false;
         match &mut self.owners {
             Owners::Empty => {}
             Owners::One(existing) => {
                 if *existing == owner {
+                    locked = existing.is_locked();
                     self.owners = Owners::Empty;
                 }
             }
-            Owners::Many(owners) => owners.retain(|existing| *existing != owner),
+            Owners::Many(owners) => owners.retain(|existing| {
+                let goes = *existing == owner;
+                locked |= goes && existing.is_locked();
+                !goes
+            }),
+        }
+        if locked && !self.is_locked() {
+            count_lock(PhysAddr::new(key), false);
         }
     }
 
+    /// A locked mapping stays locked where it moves.
     fn move_owner(&mut self, old: Owner, new: Owner) -> bool {
         match &mut self.owners {
             Owners::Empty => false,
@@ -215,7 +302,7 @@ impl OwnerList {
                 if *existing != old {
                     return false;
                 }
-                *existing = new;
+                *existing = new.with_lock(existing.is_locked());
                 true
             }
             Owners::Many(owners) => {
@@ -223,9 +310,12 @@ impl OwnerList {
                     return false;
                 };
                 if old != new && owners.contains(&new) {
-                    owners.swap_remove(old_index);
+                    let locked = owners.swap_remove(old_index).is_locked();
+                    for owner in owners.iter_mut().filter(|owner| **owner == new) {
+                        *owner = owner.with_lock(locked || owner.is_locked());
+                    }
                 } else {
-                    owners[old_index] = new;
+                    owners[old_index] = new.with_lock(owners[old_index].is_locked());
                 }
                 true
             }
@@ -235,8 +325,8 @@ impl OwnerList {
     fn snapshot(&self) -> Vec<Owner> {
         match &self.owners {
             Owners::Empty => Vec::new(),
-            Owners::One(owner) => Vec::from([*owner]),
-            Owners::Many(owners) => owners.iter().copied().collect(),
+            Owners::One(owner) => Vec::from([owner.plain()]),
+            Owners::Many(owners) => owners.iter().copied().map(Owner::plain).collect(),
         }
     }
 }
@@ -887,7 +977,7 @@ pub(crate) fn remove_batch(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
                 }
                 if let Some(list) = map.get_mut(key) {
                     let was_nonempty = list.len() != 0;
-                    list.remove(Owner { root, va });
+                    list.remove(key, Owner { root, va });
                     list.count_mapped(key);
                     if was_nonempty && list.len() == 0 && list.reserved == 0 {
                         became_empty = true;
@@ -943,7 +1033,7 @@ fn remove_owner(key: u64, owner: Owner) -> Option<usize> {
     g.as_mut().and_then(|map| {
         let became_empty = if let Some(list) = map.get_mut(key) {
             let was_nonempty = list.len() != 0;
-            list.remove(owner);
+            list.remove(key, owner);
             list.count_mapped(key);
             was_nonempty && list.len() == 0 && list.reserved == 0
         } else {
@@ -997,6 +1087,20 @@ pub fn move_owner(phys: PhysAddr, root: PhysAddr, old_va: VirtAddr, new_va: Virt
     list.move_owner(old, new)
 }
 
+/// `mlock_vma_folio` and `munlock_vma_folio`: whether the mapping of `phys` at `va` under
+/// `root` is locked in memory. Nothing if there is no such mapping. Its end unlocks it
+/// too. Allocation-free.
+pub(crate) fn set_locked(phys: PhysAddr, root: PhysAddr, va: VirtAddr, locked: bool) {
+    let key = phys.raw();
+    if key == 0 {
+        return;
+    }
+    let mut g = RMAP[shard(key)].map.lock();
+    if let Some(list) = g.as_mut().and_then(|map| map.get_mut(key)) {
+        list.set_locked(key, Owner { root, va }, locked);
+    }
+}
+
 /// What `phys` holds is known only now, as after a move of the page to another frame:
 /// count it as mapped if it is and if that kind of page does.
 pub(crate) fn count_mapped(phys: PhysAddr) {
@@ -1035,8 +1139,8 @@ pub fn sole_owner(phys: PhysAddr) -> Option<Owner> {
     }
     let guard = RMAP[shard(key)].map.lock();
     match guard.as_ref().and_then(|m| m.get(key)).map(|l| &l.owners) {
-        Some(Owners::One(owner)) => Some(*owner),
-        Some(Owners::Many(owners)) if owners.len() == 1 => Some(owners[0]),
+        Some(Owners::One(owner)) => Some(owner.plain()),
+        Some(Owners::Many(owners)) if owners.len() == 1 => Some(owners[0].plain()),
         _ => None,
     }
 }
@@ -1051,8 +1155,8 @@ pub(crate) fn any_owner(phys: PhysAddr, mut f: impl FnMut(&Owner) -> bool) -> bo
     }
     let guard = RMAP[shard(key)].map.lock();
     match guard.as_ref().and_then(|m| m.get(key)).map(|l| &l.owners) {
-        Some(Owners::One(owner)) => f(owner),
-        Some(Owners::Many(owners)) => owners.iter().any(f),
+        Some(Owners::One(owner)) => f(&owner.plain()),
+        Some(Owners::Many(owners)) => owners.iter().any(|owner| f(&owner.plain())),
         _ => false,
     }
 }

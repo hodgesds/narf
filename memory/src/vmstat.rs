@@ -62,9 +62,11 @@ pub enum NodeItem {
     Balloon,
     /// `NR_VMALLOC`: pages of the vmalloc area.
     Vmalloc,
+    /// `NR_ZSPAGES`: pages that hold compressed pages, of swap or of a zram disk.
+    ZsPages,
 }
 
-const ITEMS: usize = NodeItem::Vmalloc as usize + 1;
+const ITEMS: usize = NodeItem::ZsPages as usize + 1;
 
 /// The counters are kept this many times. CPUs with a different remainder share none.
 const SHARDS: usize = 64;
@@ -228,7 +230,14 @@ const GRAPHICS: u32 = 1 << (KIND_SHIFT - 1);
 pub(crate) const ACTIVE: u32 = 1 << 28;
 /// `PG_referenced`: it was used once.
 pub(crate) const REFERENCED: u32 = 1 << 27;
-const MEMCG_MASK: u32 = REFERENCED - 1;
+/// `PG_readahead`: it came back from swap beside another one, and nobody has been seen
+/// to use it.
+pub(crate) const READAHEAD: u32 = 1 << 26;
+/// `folio_test_ksm`: KSM merged it, and it is in the stable tree.
+pub(crate) const KSM: u32 = 1 << 25;
+/// `PG_workingset`: it was active once ([`crate::workingset`]).
+pub(crate) const WORKINGSET: u32 = 1 << 24;
+const MEMCG_MASK: u32 = WORKINGSET - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
@@ -301,6 +310,22 @@ pub enum VmEvent {
     Pgrefill,
     /// `NR_VMSCAN_WRITE`: pages that reclaim wrote to swap.
     VmscanWrite,
+    /// `NR_VMSCAN_IMMEDIATE`: dirty pages of files that reclaim met, and left to the
+    /// flusher.
+    VmscanImmediate,
+    /// `WORKINGSET_REFAULT_ANON`: pages that came back from swap ([`crate::workingset`]).
+    WorkingsetRefaultAnon,
+    /// `WORKINGSET_REFAULT_FILE`: pages of files that were read again after reclaim took
+    /// them.
+    WorkingsetRefaultFile,
+    /// `WORKINGSET_ACTIVATE_ANON`: those that came back so soon that they are active.
+    WorkingsetActivateAnon,
+    /// `WORKINGSET_ACTIVATE_FILE`.
+    WorkingsetActivateFile,
+    /// `WORKINGSET_RESTORE_ANON`: those of them that were active before.
+    WorkingsetRestoreAnon,
+    /// `WORKINGSET_RESTORE_FILE`.
+    WorkingsetRestoreFile,
     // Counted for the whole machine.
     /// `PGALLOC_DMA32`: pages that the allocator gave out of that zone.
     PgallocDma32,
@@ -354,11 +379,40 @@ pub enum VmEvent {
     Nrswpin,
     /// `NRSWPOUT`: transfers to them.
     Nrswpout,
+    /// `SWAP_RA_HIT`: pages of [`Self::SwapRa`] that turned out to be used when reclaim
+    /// looked at them.
+    SwapRaHit,
+    /// `COW_KSM`: writes to a page that KSM merged, for which it was copied.
+    CowKsm,
+    /// `PGREUSE`: writes to a page that was shared once and has one owner left, who
+    /// goes on with it.
+    Pgreuse,
+    /// `PGLAZYFREE`: pages that a program gave up with `MADV_FREE`.
+    Pglazyfree,
+    /// `PGLAZYFREED`: those of them that reclaim took.
+    Pglazyfreed,
+    /// `COMPACTMIGRATE_SCANNED`: pages that compaction looked at to move them away.
+    CompactMigrateScanned,
+    /// `COMPACTFREE_SCANNED`: pages it looked at to move others there.
+    CompactFreeScanned,
+    /// `COMPACTISOLATED`: pages it took aside for one or the other.
+    CompactIsolated,
+    /// `UNEVICTABLE_PGMLOCKED`: pages that are locked in memory from then on.
+    UnevictablePgmlocked,
+    /// `UNEVICTABLE_PGMUNLOCKED`: those that are not any more.
+    UnevictablePgmunlocked,
+    /// `UNEVICTABLE_PGCULLED`: pages that reclaim leaves alone from then on, because they
+    /// are locked or of shared memory, which has no swap.
+    UnevictablePgculled,
+    /// `UNEVICTABLE_PGRESCUED`: those that it may take again.
+    UnevictablePgrescued,
+    /// `UNEVICTABLE_PGSCANNED`: pages looked at for that when a segment was unlocked.
+    UnevictablePgscanned,
 }
 
 impl VmEvent {
     /// The last one that is counted for each node.
-    const LAST_OF_NODES: Self = Self::VmscanWrite;
+    const LAST_OF_NODES: Self = Self::WorkingsetRestoreFile;
 
     /// The place among [`NODE_EVENT_COUNTS`]; `None` for one of the whole machine.
     fn of_nodes(self) -> Option<usize> {
@@ -368,7 +422,7 @@ impl VmEvent {
 }
 
 const NODE_EVENTS: usize = VmEvent::LAST_OF_NODES as usize + 1;
-const EVENTS: usize = VmEvent::Nrswpout as usize + 1;
+const EVENTS: usize = VmEvent::UnevictablePgscanned as usize + 1;
 
 /// A pass of reclaim adds up what it counts, so all CPUs share these.
 static NODE_EVENT_COUNTS: [[AtomicU64; NODE_EVENTS]; MAX_NUMA_NODES] =
@@ -475,6 +529,8 @@ impl Reclaimer {
 pub struct ReclaimTally {
     by: Option<Reclaimer>,
     of_memcg: bool,
+    /// The pass takes everything because somebody asked for that.
+    drops: bool,
     file: bool,
     /// The node and the cgroup of the last page. Neighbours mostly have the same.
     node: usize,
@@ -489,6 +545,7 @@ impl ReclaimTally {
         Self {
             by: Reclaimer::of(ctx),
             of_memcg: ctx.memcg != 0,
+            drops: ctx.flags.contains(ReclaimFlags::DROP_CACHES),
             file,
             node: 0,
             memcg: 0,
@@ -497,10 +554,25 @@ impl ReclaimTally {
         }
     }
 
+    /// Whether the pages that the pass takes go for want of room, so that it says
+    /// something if they come back ([`crate::workingset`]).
+    pub fn makes_room(&self) -> bool {
+        !self.drops
+    }
+
     /// The pass looks at `pages` pages at `phys`.
     pub fn scanned(&mut self, phys: PhysAddr, pages: usize) {
         if self.goes_on_at(phys) {
             self.scanned += pages as u64;
+        }
+    }
+
+    /// The pass meets `pages` dirty pages of a file at `phys` and leaves them to the
+    /// flusher.
+    pub fn dirty(&mut self, phys: PhysAddr, pages: usize) {
+        if self.by.is_some() {
+            let node = crate::frame::node_for_phys(phys.raw());
+            count_node_event(node, VmEvent::VmscanImmediate, pages as u64);
         }
     }
 

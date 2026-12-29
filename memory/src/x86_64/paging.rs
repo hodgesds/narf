@@ -555,6 +555,60 @@ pub unsafe fn write_identity<T>(phys: PhysAddr, value: T) {
     }
 }
 
+/// How much memory the direct map has in pages of 4 KiB, of 2 MiB and of 1 GiB, each in
+/// KiB (`direct_pages_count` of `arch/x86/mm/pat/set_memory.c`). It reaches far beyond the
+/// memory there is; that part does not count. A page that was split counts with all that
+/// it was split into.
+pub fn direct_map_kib() -> [u64; 3] {
+    const GIB_KIB: u64 = 1 << 20;
+    const MIB2_KIB: u64 = 2 << 10;
+
+    /// Entry `index` of the table at `table`, which may be split meanwhile.
+    ///
+    /// # Safety
+    /// `table` is a page table of the kernel, which is never freed.
+    unsafe fn entry(table: PhysAddr, index: usize) -> PageTableEntry {
+        let table = table.kernel_ptr::<PageTable>();
+        // SAFETY: by the caller, and `index` is one of the 512.
+        unsafe { core::ptr::read_volatile(&raw const (*table).entries[index]) }
+    }
+
+    let mut sizes = [0; 3];
+    let base = crate::direct_map_base();
+    if base == 0 {
+        return sizes;
+    }
+    let end = crate::direct_map_phys_end().min(crate::frame::phys_alloc_ceiling());
+    // SAFETY: only read, at CPL 0. Every root has the tables of the kernel half.
+    let root = unsafe { read_cr3() };
+    for gib in 0..end.div_ceil(1 << 30) {
+        let at = WalkIndices::from_virt(VirtAddr::new(base + (gib << 30)));
+        // SAFETY: the active root, and below it the tables of the direct map, which stay.
+        let pdpt = unsafe { entry(root, at.pml4) };
+        if !pdpt.is_present() {
+            continue;
+        }
+        // SAFETY: as above.
+        let pd = unsafe { entry(pdpt.addr(), at.pdpt) };
+        if !pd.is_present() {
+            continue;
+        }
+        if pd.flags().contains(PtFlags::HUGE_PAGE) {
+            sizes[2] += GIB_KIB;
+            continue;
+        }
+        for index in 0..512 {
+            // SAFETY: as above.
+            let pt = unsafe { entry(pd.addr(), index) };
+            if pt.is_present() {
+                let large = pt.flags().contains(PtFlags::HUGE_PAGE);
+                sizes[usize::from(large)] += MIB2_KIB;
+            }
+        }
+    }
+    sizes
+}
+
 /// Read the currently-active PML4 physical address from CR3.
 ///
 /// # Safety
@@ -2498,6 +2552,7 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
 
     let _pt_guard = pt_lock_for(pml4_phys).lock();
     let mut marked = 0;
+    let mut given_up = 0;
     let per_page_invalidate = pages <= TLB_SINGLE_PAGE_FLUSH_CEILING;
     // SAFETY: root is identity-reachable per the caller's contract and the
     // per-root mutation lock remains held for the complete walk.
@@ -2543,6 +2598,7 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
         );
         pt.entries[idx.pt] = PageTableEntry::new(leaf.addr(), flags);
         marked += 1;
+        given_up += u64::from(!leaf.flags().contains(PtFlags::LAZYFREE));
         if per_page_invalidate {
             // SAFETY: the just-rewritten leaf owns this page-aligned VA.
             unsafe { invlpg(virt) };
@@ -2553,6 +2609,8 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
         // non-global flush retires stale-D local translations.
         unsafe { flush_user_tlb_local() };
     }
+    // `folio_mark_lazyfree`: one that was given up before counts no more.
+    crate::vmstat::count_event(crate::vmstat::VmEvent::Pglazyfree, given_up);
     Ok(marked)
 }
 

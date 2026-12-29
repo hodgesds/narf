@@ -226,6 +226,7 @@ pub(crate) fn zone_items(node: Option<usize>, zone: Option<Zone>) -> Vec<(&'stat
             zone_pages(node, zone, NodeItem::WritePending),
         ),
         ("nr_mlock", lists.mlocked),
+        ("nr_zspages", zone_pages(node, zone, NodeItem::ZsPages)),
         ("nr_free_cma", 0),
     ]
 }
@@ -330,13 +331,32 @@ impl NodeUse {
             ("nr_slab_unreclaimable", self.slab - self.slab_reclaimable),
             ("nr_isolated_anon", 0),
             ("nr_isolated_file", 0),
+            // There is a table in place of the nodes of a tree.
             ("workingset_nodes", 0),
-            ("workingset_refault_anon", 0),
-            ("workingset_refault_file", 0),
-            ("workingset_activate_anon", 0),
-            ("workingset_activate_file", 0),
-            ("workingset_restore_anon", 0),
-            ("workingset_restore_file", 0),
+            (
+                "workingset_refault_anon",
+                event(VmEvent::WorkingsetRefaultAnon)
+            ),
+            (
+                "workingset_refault_file",
+                event(VmEvent::WorkingsetRefaultFile)
+            ),
+            (
+                "workingset_activate_anon",
+                event(VmEvent::WorkingsetActivateAnon)
+            ),
+            (
+                "workingset_activate_file",
+                event(VmEvent::WorkingsetActivateFile)
+            ),
+            (
+                "workingset_restore_anon",
+                event(VmEvent::WorkingsetRestoreAnon)
+            ),
+            (
+                "workingset_restore_file",
+                event(VmEvent::WorkingsetRestoreFile)
+            ),
             ("workingset_nodereclaim", 0),
             ("nr_anon_pages", self.anon),
             ("nr_mapped", self.mapped),
@@ -350,7 +370,10 @@ impl NodeUse {
             ("nr_file_pmdmapped", 0),
             ("nr_anon_transparent_hugepages", 0),
             ("nr_vmscan_write", event(VmEvent::VmscanWrite)),
-            ("nr_vmscan_immediate_reclaim", 0),
+            (
+                "nr_vmscan_immediate_reclaim",
+                event(VmEvent::VmscanImmediate),
+            ),
             ("nr_dirtied", files(NodeStat::Dirtied)),
             ("nr_written", files(NodeStat::Written)),
             ("nr_throttled_written", 0),

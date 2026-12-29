@@ -73,6 +73,7 @@ pub mod mmu_notifier;
 pub mod module_text;
 pub mod numa_tier;
 pub mod oom;
+pub mod page_blocks;
 pub mod pageattr;
 pub mod pager;
 pub mod panic_reserve;
@@ -101,9 +102,11 @@ pub mod text_poke;
 pub mod tlb_shootdown;
 pub mod vmalloc;
 pub mod vmstat;
+pub mod workingset;
 pub mod wx;
 pub mod zpool;
 pub mod zram;
+mod zspages;
 pub mod zswap;
 
 #[cfg(feature = "kernel-test")]

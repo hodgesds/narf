@@ -259,6 +259,7 @@ impl AddressSpace {
         r.store_backing(idx, kpage);
         crate::rmap::remove(old, self.root, VirtAddr::new(va));
         crate::rmap::add(kpage, self.root, VirtAddr::new(va));
+        self.mark_if_locked(perms, kpage, va);
         // SAFETY: caller contract; the region lock is held. A failed
         // install leaves the page unmapped (and invalidated): its next
         // access faults `kpage` in from the backing.

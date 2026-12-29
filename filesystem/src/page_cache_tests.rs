@@ -258,6 +258,37 @@ fn smoke_page_cache_never_evicts_dirty() -> TestResult {
 }
 kernel_test_in!("filesystem/page_cache", smoke_page_cache_never_evicts_dirty);
 
+/// A dirty page that reclaim meets counts, on its node, and not where nobody reclaims.
+fn smoke_page_cache_counts_dirty_pages_met() -> TestResult {
+    use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+    use narf_memory::vmstat::{events, VmEvent};
+
+    reset_globals();
+    let cache = PageCache::with_capacity(0);
+    cache.__insert_folio_for_test(key(0), clean_folio(0));
+    if !cache.mark_dirty(key(0)) {
+        return TestResult::Fail("mark_dirty on a resident page must succeed");
+    }
+    let met = || events(VmEvent::VmscanImmediate);
+    let before = met();
+    cache.shrink(1);
+    if met() != before {
+        return TestResult::Fail("a pass that is no reclaim counts");
+    }
+    let ctx = ReclaimCtx {
+        flags: ReclaimFlags::KSWAPD,
+        ..ReclaimCtx::global(1)
+    };
+    if cache.shrink_for(&ctx, 1) != 0 || met() == before {
+        return TestResult::Fail("a dirty page that reclaim met does not count");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_counts_dirty_pages_met
+);
+
 /// Reclaim finds a clean page behind many dirty ones, and the last try before
 /// the OOM killer runs looks at the whole cache.
 fn smoke_page_cache_reclaim_looks_past_dirty_pages() -> TestResult {
@@ -780,6 +811,68 @@ mod fill_protocol {
     kernel_test_in!(
         "filesystem/page_cache",
         smoke_page_cache_get_or_fill_coalesces_concurrent_misses
+    );
+
+    /// A page that reclaim took and that is read again counts; one that was invalidated
+    /// or truncated since, or that `vm.drop_caches` took, does not.
+    fn smoke_page_cache_page_read_again_counts() -> TestResult {
+        use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+        use narf_memory::vmstat::{events, VmEvent};
+
+        reset_globals();
+        narf_memory::workingset::init();
+        let cache = PageCache::with_capacity(0);
+        let gate = AtomicBool::new(true);
+        let runs = AtomicUsize::new(0);
+        let read = || {
+            let filled = poll(&mut gated_fill(&cache, 4, &gate, &runs, 1, false));
+            matches!(filled, Poll::Ready(Ok(_)))
+        };
+        let take = |flags| {
+            let ctx = ReclaimCtx {
+                flags,
+                ..ReclaimCtx::global(1)
+            };
+            // The first pass may find the page used.
+            cache.shrink_for(&ctx, 1) + cache.shrink_for(&ctx, 1) == 1
+        };
+        let again = || events(VmEvent::WorkingsetRefaultFile);
+        let before = again();
+        if !read() || !take(ReclaimFlags::KSWAPD) || !read() {
+            return TestResult::Fail("a page is not read, taken and read again");
+        }
+        if again() != before + 1 {
+            return TestResult::Fail("a page that is read again does not count");
+        }
+        let cuts: [fn(&PageCache); 3] = [
+            |cache| {
+                cache.invalidate_range(0, 0, 4, 5);
+            },
+            |cache| {
+                cache.remove_range(0, 0, 0, u64::MAX);
+            },
+            |_| {},
+        ];
+        for (index, cut) in cuts.into_iter().enumerate() {
+            let flags = if index == 2 {
+                ReclaimFlags::DROP_CACHES
+            } else {
+                ReclaimFlags::KSWAPD
+            };
+            let taken = take(flags);
+            cut(&cache);
+            if !taken || !read() {
+                return TestResult::Fail("a page is not taken and read again");
+            }
+            if again() != before + 1 {
+                return TestResult::Fail("a page that did not go for want of room counts");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/page_cache",
+        smoke_page_cache_page_read_again_counts
     );
 
     /// Invalidation is per key. A write that invalidates the page being

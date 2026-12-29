@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::frame::{cow, MAX_NUMA_NODES};
 use crate::vmstat::{
     count_event, count_node_event, mod_node_of, node_pages, split_frame_word, NodeItem, PageKind,
-    VmEvent, ACTIVE, REFERENCED,
+    VmEvent, ACTIVE, READAHEAD, REFERENCED, WORKINGSET,
 };
 use crate::PhysAddr;
 
@@ -73,6 +73,7 @@ pub fn mark_accessed(phys: PhysAddr, pages: usize) {
         if (before ^ after) & ACTIVE != 0 {
             count_word(phys, after, pages as i64);
             count_event(VmEvent::Pgactivate, pages as u64);
+            crate::workingset::age(crate::frame::node_for_phys(phys.raw()), pages);
         }
     }
 }
@@ -116,19 +117,22 @@ pub(crate) fn look_at_lists(node: Option<usize>) {
 }
 
 /// A pass of reclaim meets the folio of `pages` pages at `phys`. Whether it is active, and
-/// so stays this time. Makes it inactive where those are few (`shrink_active_list`).
-pub fn passes_over(phys: PhysAddr, pages: usize) -> bool {
+/// so stays this time. Makes it inactive where those are few (`shrink_active_list`), and
+/// in a pass for a memory cgroup, `memcg`: how many it has of each is not known, and its
+/// pages that came back soon are all active.
+pub fn passes_over(memcg: u32, phys: PhysAddr, pages: usize) -> bool {
     let word = cow::frame_memcg_word(phys);
     if word & ACTIVE == 0 {
         return false;
     }
     let node = crate::frame::node_for_phys(phys.raw());
     let list = usize::from(active_item(word) == Some(NodeItem::ActiveFile));
-    if (FEW_INACTIVE[list].load(Ordering::Relaxed) >> node) & 1 == 0 {
+    if memcg == 0 && (FEW_INACTIVE[list].load(Ordering::Relaxed) >> node) & 1 == 0 {
         return true;
     }
     count_node_event(node, VmEvent::Pgrefill, pages as u64);
-    let rest = |word: u32| (word & ACTIVE != 0).then_some(word & !(ACTIVE | REFERENCED));
+    let rest =
+        |word: u32| (word & ACTIVE != 0).then_some((word & !(ACTIVE | REFERENCED)) | WORKINGSET);
     if let Some((before, _)) = cow::change_frame_word(phys, rest) {
         count_word(phys, before, -(pages as i64));
         count_event(VmEvent::Pgdeactivate, pages as u64);
@@ -137,10 +141,18 @@ pub fn passes_over(phys: PhysAddr, pages: usize) -> bool {
 }
 
 /// `folio_check_references` for the anonymous page at `phys`, whose accessed bit was as
-/// given: whether reclaim may take it.
+/// given: whether reclaim may take it. `memcg` is as in [`passes_over`].
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(crate) fn may_go(phys: PhysAddr, accessed: bool) -> bool {
-    if passes_over(phys, 1) {
+pub(crate) fn may_go(memcg: u32, phys: PhysAddr, accessed: bool) -> bool {
+    if accessed && cow::frame_memcg_word(phys) & READAHEAD != 0 {
+        // A page that was read ahead is mapped at once, so its accessed bit tells of the
+        // first use and not a fault (`swap_update_readahead`).
+        let hit = |word: u32| (word & READAHEAD != 0).then_some(word & !READAHEAD);
+        if cow::change_frame_word(phys, hit).is_some() {
+            count_event(VmEvent::SwapRaHit, 1);
+        }
+    }
+    if passes_over(memcg, phys, 1) {
         return false;
     }
     if accessed {
@@ -151,12 +163,24 @@ pub(crate) fn may_go(phys: PhysAddr, accessed: bool) -> bool {
     !accessed
 }
 
+/// The page at `phys` came back from swap because the one before it was needed
+/// (`folio_set_readahead`).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn mark_read_ahead(phys: PhysAddr) {
+    cow::change_frame_word(phys, |word| (word != 0).then_some(word | READAHEAD));
+}
+
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
     use crate::frame::{alloc_user_frame, free_frame, transfer_frame_memcg};
     use crate::vmstat::events;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// For a pass over everybody's pages.
+    fn may_go(phys: PhysAddr, accessed: bool) -> bool {
+        super::may_go(0, phys, accessed)
+    }
 
     /// A page that is used twice is active, wherever it moves, until reclaim meets it
     /// while inactive ones are few, or it is freed; reclaim passes over it before that.
@@ -203,6 +227,13 @@ mod tests {
             }
             may_go(to, true);
             may_go(to, true);
+            // A pass for a cgroup does not know that its inactive ones are few.
+            FEW_INACTIVE[0].store(0, Ordering::Relaxed);
+            if super::may_go(1, to, false) || is_active(to) {
+                return Err("a pass for a cgroup leaves its pages active");
+            }
+            may_go(to, true);
+            may_go(to, true);
             Ok(())
         })();
         free_frame(frame);
@@ -220,4 +251,34 @@ mod tests {
         result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
     }
     kernel_test_in!("memory/active", smoke_page_used_twice_is_active);
+
+    /// A page that was read ahead counts as a hit when it is first seen used, and once.
+    fn smoke_swap_read_ahead_hit_counts_once() -> TestResult {
+        let Ok(frame) = alloc_user_frame() else {
+            return TestResult::Skip("no memory");
+        };
+        let phys = frame.start_address();
+        let kind = crate::vmstat::kind_of(phys);
+        let hits = || events(VmEvent::SwapRaHit);
+        let before = hits();
+        may_go(phys, true);
+        let own = hits() - before;
+        mark_read_ahead(phys);
+        may_go(phys, false);
+        let unused = hits() - before;
+        may_go(phys, true);
+        let used = hits() - before;
+        may_go(phys, true);
+        let again = hits() - before;
+        let same = crate::vmstat::kind_of(phys) == kind;
+        free_frame(frame);
+        if (own, unused) != (0, 0) {
+            return TestResult::Fail("a page that nobody read ahead or used is a hit");
+        }
+        if (used, again) != (1, 1) || !same {
+            return TestResult::Fail("a page that was read ahead and used is not one hit");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/active", smoke_swap_read_ahead_hit_counts_once);
 }

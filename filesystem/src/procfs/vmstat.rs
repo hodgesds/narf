@@ -7,9 +7,9 @@
 //! `/proc/vmstat` and `/proc/zoneinfo`, with the names and the order of Linux v7.4.
 //!
 //! The names are those of a kernel with `CONFIG_NUMA`, `CONFIG_SWAP`, `CONFIG_COMPACTION`,
-//! `CONFIG_TRANSPARENT_HUGEPAGE`, `CONFIG_HUGETLB_PAGE`, `CONFIG_BALLOON`, `CONFIG_KSM` and
-//! `CONFIG_NUMA_BALANCING`, and without `CONFIG_ZONE_DMA`, `CONFIG_ZONE_DEVICE`,
-//! `CONFIG_CMA`, `CONFIG_ZSMALLOC` and `CONFIG_ZSWAP`. A node has the zones DMA32 and
+//! `CONFIG_TRANSPARENT_HUGEPAGE`, `CONFIG_HUGETLB_PAGE`, `CONFIG_BALLOON`, `CONFIG_KSM`,
+//! `CONFIG_ZSMALLOC` and `CONFIG_NUMA_BALANCING`, and without `CONFIG_ZONE_DMA`,
+//! `CONFIG_ZONE_DEVICE`, `CONFIG_CMA` and `CONFIG_ZSWAP`. A node has the zones DMA32 and
 //! Normal; Movable is there and has no memory.
 
 use alloc::string::String;
@@ -44,11 +44,11 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("pgfree", events(VmEvent::Pgfree)),
         ("pgactivate", events(VmEvent::Pgactivate)),
         ("pgdeactivate", events(VmEvent::Pgdeactivate)),
-        ("pglazyfree", 0),
+        ("pglazyfree", events(VmEvent::Pglazyfree)),
         ("pgfault", faults),
         ("pgmajfault", major_faults),
-        ("pglazyfreed", 0),
-        ("pgreuse", 0),
+        ("pglazyfreed", events(VmEvent::Pglazyfreed)),
+        ("pgreuse", events(VmEvent::Pgreuse)),
         (
             "pgscan_direct_throttle",
             events(VmEvent::PgscanDirectThrottle),
@@ -75,9 +75,12 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("thp_migration_success", 0),
         ("thp_migration_fail", 0),
         ("thp_migration_split", 0),
-        ("compact_migrate_scanned", 0),
-        ("compact_free_scanned", 0),
-        ("compact_isolated", 0),
+        (
+            "compact_migrate_scanned",
+            events(VmEvent::CompactMigrateScanned)
+        ),
+        ("compact_free_scanned", events(VmEvent::CompactFreeScanned)),
+        ("compact_isolated", events(VmEvent::CompactIsolated)),
         ("compact_stall", events(VmEvent::Compactstall)),
         ("compact_fail", events(VmEvent::Compactfail)),
         ("compact_success", events(VmEvent::Compactsuccess)),
@@ -86,11 +89,27 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("compact_daemon_free_scanned", 0),
         ("htlb_buddy_alloc_success", 0),
         ("htlb_buddy_alloc_fail", 0),
-        ("unevictable_pgs_culled", 0),
-        ("unevictable_pgs_scanned", 0),
-        ("unevictable_pgs_rescued", 0),
-        ("unevictable_pgs_mlocked", 0),
-        ("unevictable_pgs_munlocked", 0),
+        (
+            "unevictable_pgs_culled",
+            events(VmEvent::UnevictablePgculled)
+        ),
+        (
+            "unevictable_pgs_scanned",
+            events(VmEvent::UnevictablePgscanned)
+        ),
+        (
+            "unevictable_pgs_rescued",
+            events(VmEvent::UnevictablePgrescued)
+        ),
+        (
+            "unevictable_pgs_mlocked",
+            events(VmEvent::UnevictablePgmlocked)
+        ),
+        (
+            "unevictable_pgs_munlocked",
+            events(VmEvent::UnevictablePgmunlocked)
+        ),
+        // The end of a mapping unlocks its pages before they are freed.
         ("unevictable_pgs_cleared", 0),
         ("unevictable_pgs_stranded", 0),
         ("thp_fault_alloc", 0),
@@ -123,11 +142,12 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("balloon_deflate", events(VmEvent::BalloonDeflate)),
         ("balloon_migrate", 0),
         ("swap_ra", events(VmEvent::SwapRa)),
-        ("swap_ra_hit", 0),
+        ("swap_ra_hit", events(VmEvent::SwapRaHit)),
         ("swpin_zero", 0),
         ("swpout_zero", 0),
+        // No page that KSM merged goes to swap.
         ("ksm_swpin_copy", 0),
-        ("cow_ksm", 0),
+        ("cow_ksm", events(VmEvent::CowKsm)),
     ]);
     #[cfg(target_arch = "x86_64")]
     items.extend([
@@ -308,11 +328,12 @@ mod tests {
     /// zone of a node has the lines of `zoneinfo_show_print` in their order.
     fn smoke_vmstat_and_zoneinfo_are_as_in_linux() -> TestResult {
         /// Some from every part of `vmstat_text`, first and last ones among them.
-        const NAMES: [&str; 30] = [
+        const NAMES: [&str; 31] = [
             "nr_free_pages",
             "nr_free_pages_blocks",
             "nr_zone_write_pending",
             "nr_mlock",
+            "nr_zspages",
             "nr_free_cma",
             "numa_hit",
             "numa_other",

@@ -690,9 +690,9 @@ pub enum vmstat::NodeItem {
     /// Pages of `Shmem` that programs have mapped: from the first owner that `rmap`
     /// knows of the frame to the last, without those of graphics buffers.
     ShmemMapped,
-    /// Pages of files that are dirty or being written, pages in a balloon, and pages of
-    /// the vmalloc area.
-    WritePending, Balloon, Vmalloc,
+    /// Pages of files that are dirty or being written, pages in a balloon, pages of the
+    /// vmalloc area, and pages with what swap and zram disks have compressed.
+    WritePending, Balloon, Vmalloc, ZsPages,
 }
 pub fn vmstat::node_pages(node: Option<usize>, item: NodeItem) -> u64;
 pub fn vmstat::zone_pages(node: Option<usize>, zone: Option<Zone>, item: NodeItem) -> u64;
@@ -718,7 +718,13 @@ pub fn frame::count_as_shmem(frame: PhysFrame, order: u8);
 /// and by request, and of files and anonymous ones; what caches of the kernel were
 /// told to look at, runs of kswapd, writes to `vm.drop_caches`, and OOM kills; what the
 /// allocator gave out and got back, pages that moved, compaction, swap transfers and the
-/// balloon. Those of scans count by node.
+/// balloon; copies of KSM pages, pages given up with `MADV_FREE`, and pages that are
+/// locked in memory or not any more. Those of scans count by node.
+///
+/// The reverse map marks each entry whose mapping is locked (`rmap::set_locked`): the
+/// first such entry of a page and the end of the last one count. The mark is made where
+/// a page comes into a locked region, under the same hold of the region lock, and by
+/// mlock and munlock for the pages that are there; it goes with the entry.
 pub enum vmstat::VmEvent { .. }
 pub fn vmstat::count_event(event: VmEvent, n: u64);
 pub fn vmstat::count_node_event(node: usize, event: VmEvent, n: u64);
@@ -795,8 +801,30 @@ pub fn set_unmap_files_hook(hook: fn(&ReclaimCtx) -> usize);
 /// that it was used again and so is active. Reclaim passes over an active page, and makes
 /// it inactive if the inactive ones of its kind are few on the node.
 pub fn active::mark_accessed(phys: PhysAddr, pages: usize);
-pub fn active::passes_over(phys: PhysAddr, pages: usize) -> bool;
+pub fn active::passes_over(memcg: u32, phys: PhysAddr, pages: usize) -> bool;
 pub fn active::is_active(phys: PhysAddr) -> bool;
+
+/// What each page block of 2 MiB is used for (`/proc/pagetypeinfo`): it goes to another
+/// migratetype when the allocator takes at least half of it from the lists of one for the
+/// other. The allocator goes by its lists alone.
+pub const page_blocks::PAGE_BLOCK_ORDER: u8;
+pub fn frame::page_block_counts(node: usize, zone: Zone) -> [u64; NUM_MIGRATE_TYPES];
+/// KiB of memory in the direct map by 4 KiB, 2 MiB and 1 GiB pages. x86_64 only.
+pub fn paging::direct_map_kib() -> [u64; 3];
+
+/// Pages that come back soon after reclaim took them (`mm/workingset.c`). A page that is
+/// taken leaves the time of its node's clock behind, an anonymous one beside its swap
+/// slot, one of a file in a table with a place for each page of memory. The clock goes on
+/// by one for each page taken or activated. If no more went by than there are pages in
+/// use, the page is active from the start. The table is made at the first cache that
+/// registers for reclaim and never grows; a page is found by a hash of cache, filesystem,
+/// inode and index, so a wrong match (1 in 2^29) costs an activation, never data.
+pub fn workingset::init();
+pub struct workingset::File(..);
+pub fn workingset::File::new(cache: u64, fs_id: u32, inode: u64) -> File;
+pub fn workingset::File::evicted(self, first: u64, phys: PhysAddr, pages: usize);
+pub fn workingset::File::refault(self, first: u64, phys: PhysAddr, pages: usize);
+pub fn workingset::File::forget(self, first: u64, end: u64);
 /// `nr_mapped`, `nr_dirty` and `nr_writeback` of pages that only mappings of a file
 /// brought in.
 pub fn vmstat::count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse);
@@ -916,7 +944,9 @@ pub fn install_default_swap_if_unset();
 /// decompressed under a lock per group of pages. `read` allocates nothing. A
 /// page that repeats a word takes no pool memory; one that compresses to more
 /// than 3/4 is kept as it is. `limit_pages` (0: none) bounds the pool's
-/// memory at each write.
+/// memory at each write. The pool has pages of its own (`memory/src/zspages.rs`,
+/// `NR_ZSPAGES`): places of one size share a page, which goes back to the
+/// allocator with the last of them.
 pub struct ZramStore { /* … */ }
 impl ZramStore {
     pub fn new(pages: u64, streams: usize) -> Result<Self, ZramError>;
@@ -3556,9 +3586,11 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   node-local direct-compaction path before giving up, matching Linux's
   separation between kswapd and order-aware kcompactd work.
 - The zram backend owns one encoder scratch buffer under its existing pool
-  lock and reuses it across a batch. Each successful page-out fallibly allocates
-  only the exact compressed payload; encoder scratch is never charged as
-  persistent swap storage and an allocation failure leaves the batch resident.
+  lock and reuses it across a batch. Each successful page-out takes a place in a
+  page of the pool (`memory/src/zspages.rs`), and a new page only when none has a
+  free place of that size; the page is freed with its last place. Encoder scratch
+  is never charged as persistent swap storage and an allocation failure leaves the
+  batch resident.
   The zpool slot directory and zram slot-to-handle index grow in fallible
   page-sized chunks, so sustained reclaim never depends on geometrically
   doubling a multi-megabyte physically contiguous metadata vector.

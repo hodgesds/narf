@@ -22,6 +22,8 @@ use alloc::sync::Arc;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::address_space::AddressSpace;
+#[cfg(target_arch = "x86_64")]
+use crate::vmstat::{count_event, VmEvent};
 use crate::PhysAddr;
 
 /// Resolve a page-table root (`pml4` phys) to its live address space. Implemented
@@ -345,10 +347,13 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
         let mut reserved = BlockFrameSet::new();
 
         // Pass 1: classify each frame; reserve the free ones.
+        let mut movable = 0;
         for i in 0..count {
             let phys = frame_at(i);
+            count_event(VmEvent::CompactMigrateScanned, 1);
             if crate::rmap::owner_count(phys) >= 1 {
                 // Movable: evacuated in pass 2.
+                movable += 1;
             } else if crate::frame::reserve_frame_range(phys, 1) {
                 reserved.insert(i); // was free, now held
             } else {
@@ -357,6 +362,8 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
                 return Err(CompactError::Unmovable);
             }
         }
+
+        count_event(VmEvent::CompactIsolated, movable);
 
         // Pass 2: migrate movable pages out. Destinations can be neither our
         // reserved frames (out of the free lists) nor the not-yet-migrated
@@ -702,6 +709,9 @@ fn compact_span(
 ) -> (usize, u64, u64) {
     let mut migrated = 0usize;
     let mut scanned = 0usize;
+    // Of `scanned`, what the free scanner looked at; and pages taken aside.
+    let mut free_scanned = 0usize;
+    let mut isolated = 0u64;
     'sweep: while migrated < budget && migrate_cur < free_cur {
         // Advance the migrate scanner to the next single-owner movable source.
         loop {
@@ -718,6 +728,7 @@ fn compact_span(
             migrate_cur += 1;
         }
         let src = PhysAddr::new(migrate_cur << 12);
+        isolated += 1;
 
         // Advance the free scanner DOWN to the next reservable free frame on this
         // node, strictly above the migrate cursor.
@@ -727,11 +738,13 @@ fn compact_span(
                 break;
             }
             scanned += 1;
+            free_scanned += 1;
             let cand = PhysAddr::new(free_cur << 12);
             let claimed = crate::frame::node_for_phys(cand.raw()) == node
                 && crate::frame::reserve_frame_range(cand, 1);
             free_cur -= 1;
             if claimed {
+                isolated += 1;
                 dst = Some(cand);
                 break;
             }
@@ -748,6 +761,12 @@ fn compact_span(
         }
         migrate_cur += 1;
     }
+    count_event(
+        VmEvent::CompactMigrateScanned,
+        (scanned - free_scanned) as u64,
+    );
+    count_event(VmEvent::CompactFreeScanned, free_scanned as u64);
+    count_event(VmEvent::CompactIsolated, isolated);
     (migrated, migrate_cur, free_cur)
 }
 
@@ -1751,6 +1770,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn smoke_compact_dualscan_moves_page_upward() -> TestResult {
         use super::compact_span;
+        use crate::vmstat::{events, VmEvent};
         use crate::{Region, RegionPerms, VirtAddr};
 
         __reset_resolver_for_test();
@@ -1809,7 +1829,20 @@ mod tests {
                 return TestResult::Fail("setup: source page should have one owner");
             }
             // Sweep the span; only the one movable source should migrate.
+            let counted = [
+                VmEvent::CompactMigrateScanned,
+                VmEvent::CompactFreeScanned,
+                VmEvent::CompactIsolated,
+            ];
+            let before = counted.map(events);
             let (migrated, _mc, _fc) = compact_span(node, lo_frame, hi_frame, 8, 64);
+            let after = counted.map(events);
+            // One page and its new place at least, and no more than there are.
+            if !(after.iter().zip(&before).zip([1, 1, 2]))
+                .all(|((after, before), least)| (least..=64).contains(&(after - before)))
+            {
+                return TestResult::Fail("compaction does not count what it looks at and takes");
+            }
             if migrated != 1 {
                 return TestResult::Fail("dual-scanner should migrate exactly one page");
             }

@@ -2491,7 +2491,12 @@ bandwidth coordinates exist. Writing `nodeN` selects manual mode.
 `/sys/kernel/notes` is a binary sysfs attribute containing the exact
 linker-retained GNU build-ID note for the running NARF kernel. Linux perf
 uses this note to identify kernel samples in persisted `perf.data`.
-`/proc/buddyinfo` reports live per-order free-block counts, while
+`/proc/buddyinfo` reports live per-order free-block counts, and `/proc/pagetypeinfo` those of
+each migratetype and how many page blocks are of each type; both have a line for each zone
+that has memory, and none for one without. `/proc/meminfo` ends as on x86 with `DirectMap4k`,
+`DirectMap2M` and `DirectMap1G`: the memory that the direct map has in pages of that size, read
+from its tables (aarch64 has no such lines). There is no `HardwareCorrupted`, as without
+`CONFIG_MEMORY_FAILURE`.
 `/proc/zoneinfo` has the zones `DMA32`, `Normal` and `Movable` (which has no memory)
 of each node as `zoneinfo_show_print` of Linux v7.4 writes them: the counters of the node
 with its first zone that has memory, free, spanned, present and managed pages, the node's
@@ -2499,7 +2504,8 @@ shares of the watermarks, the counters of the zone, its NUMA events, and the cac
 CPU with its bounds. `/proc/vmstat` has the names and the order of `vmstat_text`
 (`filesystem/src/procfs/vmstat.rs` names the configuration), then `nr_unstable` and two
 counters of narf; `nodeN/vmstat` has the part up to `enum node_stat_item`.
-What programs, files and mlock(2) have counts by zone too. A block counts once in the NUMA
+What programs, files and mlock(2) have counts by zone too, and so do the pages with what
+swap and zram disks have compressed (`nr_zspages`). A block counts once in the NUMA
 events, and with all its pages in `pgalloc_*` and `pgfree`. `pgscan_*`, `pgsteal_*` and
 `nr_vmscan_write` are counted by node.
 The counters of `enum node_stat_item` are kept for each node: file pages (shared
@@ -2512,10 +2518,13 @@ memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymou
 memory and of the page cache is active or inactive: active is what was used again after
 its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
-reclaim meets it while inactive ones are few (`inactive_is_low`). `memory.stat` and
-`memory.numa_stat` have the active and inactive ones of a cgroup and those below it
-(`MemcgOps::count_active`). `pgactivate`,
-`pgdeactivate` and `pgrefill` count that (`memory/src/active.rs`).
+reclaim meets it while inactive ones are few (`inactive_is_low`), or in a pass for a
+memory cgroup. `memory.stat` and `memory.numa_stat` have the active and inactive ones of
+a cgroup and those below it (`MemcgOps::count_active`). `pgactivate`, `pgdeactivate` and
+`pgrefill` count that (`memory/src/active.rs`). A page that comes back soon after reclaim
+took it is active at once: `workingset_refault_*`, `workingset_activate_*` and
+`workingset_restore_*` (`memory/src/workingset.rs`). `workingset_nodes` and
+`workingset_nodereclaim` are 0: there are no tree nodes for such pages.
 `/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
 Reclaimable slab is what the caches in the kernel heap could give back.
@@ -2529,7 +2538,12 @@ names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned
 `pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`, and what pages went through:
 `pgpgin`, `pgpgout`, `pswpin`, `pswpout`, `nrswpin`, `nrswpout`, `swap_ra`, `pgmigrate_*`,
 `compact_stall`, `compact_fail`, `compact_success` and `balloon_*`. `vm.drop_caches` tells the
-pages of files (1) from the kernel's caches (2).
+pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_reclaim`,
+dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
+reclaim then finds used (they are mapped at once, so no fault tells); `cow_ksm` and
+`pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
+`compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
+mappings, and for those of shared memory, which has no swap and so is never evictable.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 
@@ -6046,8 +6060,9 @@ longer needs it. The write policy for disks (`narf.disks=`) does not apply.
 
 LZ4 is the only `comp_algorithm`; any other is `EINVAL`, as for one that a Linux
 kernel was built without. There is no writeback (`CONFIG_ZRAM_WRITEBACK`), no
-recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool has
-nothing to compact, so `compact` only checks that the device is configured.
+recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool
+moves nothing between its pages, so `compact` only checks that the device is
+configured.
 
 `sysfs::kobject_add_read_effect_attr` (crate-private) is for an attribute that
 does something when it is read, like `hot_add`: its callback runs once for a
