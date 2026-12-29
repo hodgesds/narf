@@ -46,6 +46,7 @@ use super::{
     RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
 };
 
+use super::neightbl::{self, RTM_GETNEIGHTBL};
 use super::netconf::{self, RTM_GETNETCONF};
 use super::netconf4;
 use super::stats::{self, RTM_GETSTATS};
@@ -311,7 +312,7 @@ fn validate_nla(
 }
 
 /// `__nla_validate_parse` over `len` bytes of attributes starting at `head`.
-fn nla_parse(
+pub(super) fn nla_parse(
     req: &[u8],
     head: usize,
     len: isize,
@@ -594,6 +595,8 @@ enum Table {
     Netconf4,
     /// `inet6_netconf_dump_devconf`.
     Netconf6,
+    /// `neightbl_dump_info`.
+    NeighTables,
 }
 
 /// The `rtnl_msg_handlers[family][type].dumpit` table for the families
@@ -632,6 +635,7 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETNETCONF, 0) => &[Table::Netconf4, Table::Netconf6],
         (RTM_GETNETCONF, AF_INET) => &[Table::Netconf4],
         (RTM_GETNETCONF, AF_INET6) => &[Table::Netconf6],
+        (RTM_GETNEIGHTBL, 0) => &[Table::NeighTables],
         _ => return None,
     })
 }
@@ -663,6 +667,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
             | RTM_GETNSID
             | RTM_GETSTATS
             | RTM_GETNETCONF
+            | RTM_GETNEIGHTBL
     )
 }
 
@@ -864,6 +869,7 @@ impl Walk for Listing {
             | Table::Stats
             | Table::Netconf4
             | Table::Netconf6
+            | Table::NeighTables
             | Table::Nexthop] => false,
             _ => true,
         }
@@ -910,6 +916,7 @@ impl Table {
             Self::Stats => dump_stats(d),
             Self::Netconf4 => dump_netconf(d, false),
             Self::Netconf6 => dump_netconf(d, true),
+            Self::NeighTables => dump_neigh_tables(d),
         }
     }
 }
@@ -1215,6 +1222,49 @@ fn dump_netconf(d: &mut Dump<'_>, v6: bool) -> Result<(), i32> {
         ]
     };
     d.push_rest(messages.into_iter(), 0)
+}
+
+/// `neightbl_dump_info`: each neighbour table, and behind it its values for each device.
+fn dump_neigh_tables(d: &mut Dump<'_>) -> Result<(), i32> {
+    // `neightbl_valid_dump_info`.
+    if d.strict {
+        let wrong = if !has_payload(d.req, neightbl::NDTMSG_LEN) {
+            Some("Invalid header for neighbor table dump request")
+        } else if d.req[NLMSG_HDRLEN + 1..NLMSG_HDRLEN + 4] != [0; 3] {
+            Some("Invalid values in header for neighbor table dump request")
+        } else if has_attrs(d.req, neightbl::NDTMSG_LEN) {
+            Some("Invalid data after header in neighbor table dump request")
+        } else {
+            None
+        };
+        if let Some(wrong) = wrong {
+            d.cb.extack.set(wrong);
+            return Err(EINVAL);
+        }
+    }
+    let (net_ns_id, seq, wanted) = (d.net_ns_id, d.seq, d.family);
+    while let Some(family) = neightbl::FAMILIES.get(d.place.index).copied() {
+        if wanted == 0 || wanted == family {
+            if !d.place.begun {
+                d.push(neightbl::of_table(net_ns_id, family, seq), 0)?;
+                d.place.begun = true;
+            }
+            d.for_each_device(|d, device| {
+                let name = device.name();
+                if !neightbl::has_parms(net_ns_id, family, name) {
+                    return Ok(());
+                }
+                let ifindex = device.ifindex();
+                let message = neightbl::of_device(net_ns_id, family, name, ifindex, seq);
+                d.push(message, 0)
+            })?;
+        }
+        *d.place = Place {
+            index: d.place.index + 1,
+            ..Place::default()
+        };
+    }
+    Ok(())
 }
 
 /// `inet6_valid_dump_ifinfo`, the strict-only validator of

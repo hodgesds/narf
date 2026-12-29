@@ -1644,7 +1644,7 @@ pub(crate) fn build_get_in(
             out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
         }
         // These are for dumps alone.
-        addr_groups::RTM_GETMULTICAST | addr_groups::RTM_GETANYCAST => {
+        addr_groups::RTM_GETMULTICAST | addr_groups::RTM_GETANYCAST | neightbl::RTM_GETNEIGHTBL => {
             out.push(build_error(EOPNOTSUPP, seq, pid, req));
         }
         // LINUX-GAP: other RTM_GET* doits (neigh_get, tc_get_qdisc,
@@ -4096,6 +4096,12 @@ fn apply_mutation(
             let replace = hdr.flags & NLM_F_REPLACE != 0;
             addrlabel::change(authority.net_ns_id, request, add, replace, msg)
         }
+        neightbl::RTM_SETNEIGHTBL => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            neightbl::set(authority.net_ns_id, request, msg)
+        }
         RTM_NEWMDB | RTM_DELMDB => {
             if !authority.net_admin {
                 return Err(EPERM);
@@ -4131,6 +4137,7 @@ fn is_mutation(msg_type: u16) -> bool {
             | RTM_DELNSID
             | addrlabel::RTM_NEWADDRLABEL
             | addrlabel::RTM_DELADDRLABEL
+            | neightbl::RTM_SETNEIGHTBL
             | RTM_NEWMDB
             | RTM_DELMDB
     )
@@ -4748,6 +4755,7 @@ pub mod link_ops;
 mod multipath;
 #[path = "netlink_route/nduseropt.rs"]
 pub(crate) mod nduseropt;
+mod neightbl;
 #[path = "netlink_route/netconf.rs"]
 pub mod netconf;
 #[path = "netlink_route/netconf4.rs"]
@@ -4770,5 +4778,7 @@ mod tests;
 mod dump_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod multipath_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod neightbl_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rule_tests;

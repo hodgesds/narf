@@ -5412,6 +5412,10 @@ References (public-only, all IETF documents):
   (`mcast_solicit`), `retrans_time_ms` apart; a known address is asked `ucast_solicit` times
   and then the link `mcast_resolicit` times; `app_solicit` questions go to programs. Two
   answers of different hosts within `locktime` (1 s) leave the first.
+- `netlink_route::neightbl` shows both tables (RTM_GETNEIGHTBL, `ip ntable`), with
+  `struct ndt_config` (a table is a list, so that what is said of a hash is 0) and
+  `struct ndt_stats`, and changes them (RTM_SETNEIGHTBL): the values of a device, or of
+  `default`, which the devices do not follow then.
 - `ipv6::pneigh` has the addresses that this host answers solicitations for although
   they are another node's (NTF_PROXY entries of RTM_NEWNEIGH, of a device or of all):
   where `net.ipv6.conf.{all,<dev>}.proxy_ndp` is on and the device forwards, at once for

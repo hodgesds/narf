@@ -82,6 +82,13 @@ pub(crate) fn timer_pass(now_ns: u64) -> Option<u64> {
     next
 }
 
+/// `tbl->proxy_queue.qlen` of a namespace.
+pub(crate) fn waiting_in(net_ns_id: u64) -> usize {
+    let waiting = WAITING.lock();
+    let ours = waiting.iter().filter(|w| w.net_ns_id == net_ns_id);
+    ours.count()
+}
+
 /// `pneigh_queue_purge`.
 fn forget_waiting(iface: &str) {
     WAITING.lock().retain(|w| w.iface.as_str() != iface);

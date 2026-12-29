@@ -70,9 +70,14 @@ pub(super) fn retrans_ns(net_ns_id: u64, iface: &str) -> u64 {
 /// `parms->reachable_time` of the device: between a half of BASE_REACHABLE_TIME and one
 /// and a half of it.
 pub(crate) fn reachable_ms(net_ns_id: u64, iface: &str) -> u32 {
-    neigh6::reachable_ms(net_ns_id, iface).unwrap_or_else(|| {
+    table_reachable_ms(net_ns_id, Some(iface))
+}
+
+/// [`reachable_ms`], or with `None` that of `neigh.default` of the namespace.
+pub(crate) fn table_reachable_ms(net_ns_id: u64, iface: Option<&str>) -> u32 {
+    ND.reachable_ms(net_ns_id, iface).unwrap_or_else(|| {
         let random = addrs::random_below(1 << 32) as u32;
-        neigh6::draw_reachable_ms(net_ns_id, iface, random)
+        ND.draw_reachable_ms(net_ns_id, iface, random)
     })
 }
 
@@ -447,11 +452,14 @@ pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
 /// the table.
 fn neigh_update_in(net_ns_id: u64, iface: &str, ip: [u8; 16], up: NeighUpdate) -> bool {
     let now = now_ns();
+    ND.add_stat(net_ns_id, Stat::Lookups, 1);
     let mut gone = Vec::new();
     let mut ends = 0;
     let resolved = {
         let mut g = NEIGH.lock();
-        let at = match g.iter().position(|e| e.is(net_ns_id, iface, &ip)) {
+        let known = g.iter().position(|e| e.is(net_ns_id, iface, &ip));
+        ND.add_stat(net_ns_id, Stat::Hits, usize::from(known.is_some()));
+        let at = match known {
             // `ndisc_recv_na`: too late an answer is none.
             Some(at) if !up.create && g[at].neigh.state == NeighState::Failed => return false,
             Some(at) => at,
@@ -596,6 +604,20 @@ pub fn neigh_list_in(net_ns_id: u64) -> Vec<Neigh> {
         .collect()
 }
 
+/// The neighbours of namespace `net_ns_id`.
+pub(crate) fn entries_in(net_ns_id: u64) -> usize {
+    let table = NEIGH.lock();
+    let ours = table.iter().filter(|e| e.net_ns_id == net_ns_id);
+    ours.count()
+}
+
+/// Those of one device.
+pub(crate) fn count_on(net_ns_id: u64, iface: &str) -> usize {
+    let table = NEIGH.lock();
+    let on = |e: &&NamespacedNeigh| e.net_ns_id == net_ns_id && e.neigh.iface == iface;
+    table.iter().filter(on).count()
+}
+
 /// The next few of [`neigh_list_in`], each with its number: behind the one with
 /// the address `last`, which had the number `index`, or the first ones.
 pub(crate) fn neigh_list_from(
@@ -709,6 +731,7 @@ pub(crate) fn timer_pass(now_ns: u64) -> (Vec<NeighProbe>, Vec<FailedNeigh>, Opt
         if e.probes >= e.max_probes() {
             failed.push((e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip));
             e.fail(now_ns);
+            ND.add_stat(e.net_ns_id, Stat::ResFailed, 1);
             continue;
         }
         let next_ns = now_ns.saturating_add(retrans_ns(e.net_ns_id, &e.neigh.iface));
@@ -724,12 +747,17 @@ pub(crate) fn timer_pass(now_ns: u64) -> (Vec<NeighProbe>, Vec<FailedNeigh>, Opt
 static LAST_DRAWN_NS: AtomicU64 = AtomicU64::new(0);
 const DRAW_NS: u64 = 300 * 1_000_000_000;
 
+/// `tbl->last_rand`.
+pub(crate) fn drawn_ns() -> u64 {
+    LAST_DRAWN_NS.load(Ordering::Relaxed)
+}
+
 /// `neigh_periodic_work`: with `gc_thresh1` neighbours or more, remove those
 /// that did not answer, and those that are neither confirmed nor being asked
 /// for, are no default router and have not been used for `gc_stale_time`. Removes the
 /// default routers whose lifetime has ended too. Returns whether any of either is left.
 pub(crate) fn gc_pass(now_ns: u64) -> bool {
-    if now_ns.saturating_sub(LAST_DRAWN_NS.load(Ordering::Relaxed)) > DRAW_NS {
+    if now_ns.saturating_sub(drawn_ns()) > DRAW_NS {
         LAST_DRAWN_NS.store(now_ns, Ordering::Relaxed);
         ND.redraw_reachable_times();
     }
@@ -1036,6 +1064,7 @@ pub(crate) fn on_ns_in(
         }
         // RFC 4861 §7.2.3: remember who asks, the packets they are about to
         // send have to be answered.
+        count_question(net_ns_id, to_group);
         if sll.is_some() {
             heard_solicitation(net_ns_id, iface, src_ip, sll);
         }
@@ -1065,6 +1094,16 @@ pub(crate) fn on_ns_in(
         to_group,
     };
     super::pneigh::asked(net_ns_id, iface, asked)
+}
+
+/// Somebody asks for an address of this host, `to_group` or where it knows it.
+pub(super) fn count_question(net_ns_id: u64, to_group: bool) {
+    let stat = if to_group {
+        Stat::RcvProbesMcast
+    } else {
+        Stat::RcvProbesUcast
+    };
+    ND.add_stat(net_ns_id, stat, 1);
 }
 
 /// `ndisc_update` with what a solicitation said of `source`, who sent it.

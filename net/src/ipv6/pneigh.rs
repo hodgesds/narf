@@ -172,6 +172,13 @@ struct Waiting {
 
 static WAITING: IrqSafeSpinLock<TcbVec<Waiting>> = IrqSafeSpinLock::new(TcbVec::new());
 
+/// `tbl->proxy_queue.qlen` of a namespace.
+pub(crate) fn waiting_in(net_ns_id: u64) -> usize {
+    let waiting = WAITING.lock();
+    let ours = waiting.iter().filter(|w| w.net_ns_id == net_ns_id);
+    ours.count()
+}
+
 /// `ndisc_recv_ns` for an address that is none of the device alone: whether it is answered
 /// for there, as an anycast address of the device or as a proxy neighbour, and whether the
 /// node that has it is a router.
@@ -229,6 +236,7 @@ fn answer(net_ns_id: u64, iface: &str, asked: &Asked, router: bool) -> NdRxResul
     let mut says = if router { NA_FLAG_ROUTER } else { 0 };
     if !wants_it {
         says |= NA_FLAG_SOLICITED;
+        ndp::count_question(net_ns_id, asked.to_group);
         if asked.lladdr.is_some() {
             ndp::heard_solicitation(net_ns_id, iface, asked.source, asked.lladdr);
         } else if asked.to_group && !ndp::is_known(net_ns_id, iface, &asked.source) {
