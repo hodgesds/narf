@@ -428,8 +428,9 @@ pub(crate) fn keeps_debug_keys(index: u16) -> bool {
 /// Advertising mode recorded by SET_ADVERTISING (0x0029), keyed by
 /// HCI index: 0 = off, 1 = on respecting the connectable setting,
 /// 2 = connectable. The settings bitmap carries only the on/off
-/// bit (SETTING_ADVERTISING); the mode lives here because the
-/// bitmap cannot distinguish 0x01 from 0x02.
+/// bit (SETTING_ADVERTISING), which says nothing of the instances of
+/// ADD_ADVERTISING (Linux `get_current_settings`); the mode lives here
+/// because the bitmap cannot distinguish 0x01 from 0x02.
 static ADVERTISING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
 
 /// Appearance recorded by SET_APPEARANCE (0x0043), keyed by HCI
@@ -2247,7 +2248,9 @@ fn set_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if record_only {
         ADVERTISING.lock().insert(index, val);
         let new = set_setting_bit(index, SETTING_ADVERTISING, val != 0);
-        publish_but(from, &new_settings(index, new));
+        if new != settings {
+            publish_but(from, &new_settings(index, new));
+        }
         return cmd_complete(
             index,
             OP_SET_ADVERTISING,
@@ -2457,19 +2460,6 @@ fn adv_record_only(index: u16, settings: u32) -> bool {
         || advertising_mode(index) != 0
 }
 
-/// Reconcile SETTING_ADVERTISING with global mode + instance and
-/// publish NEW_SETTINGS when it moves. Returns the bitmap.
-fn refresh_advertising_bit(index: u16, from: MgmtSocket) -> u32 {
-    let want = advertising_active(index);
-    let current = current_settings(index);
-    if (current & SETTING_ADVERTISING != 0) == want {
-        return current;
-    }
-    let new = set_setting_bit(index, SETTING_ADVERTISING, want);
-    publish_but(from, &new_settings(index, new));
-    new
-}
-
 /// ADD_ADVERTISING (0x003e): `instance (1) + flags (4) + duration
 /// (2) + timeout (2) + adv_data_len (1) + scan_rsp_len (1) + data`
 /// in, `instance (1)` out (`mgmt_cp/rp_add_advertising`). Instance
@@ -2543,7 +2533,6 @@ fn add_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
             return cmd_status(index, OP_ADD_ADVERTISING, status);
         }
     }
-    refresh_advertising_bit(index, from);
     if is_new {
         publish_but(from, &frame(EV_ADVERTISING_ADDED, index, &[id]));
     }
@@ -2603,7 +2592,6 @@ fn remove_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
             return cmd_status(index, OP_REMOVE_ADVERTISING, status);
         }
     }
-    refresh_advertising_bit(index, from);
     for removed_id in removed {
         publish_but(from, &frame(EV_ADVERTISING_REMOVED, index, &[removed_id]));
     }
@@ -2634,7 +2622,6 @@ fn drop_timed_instances(index: u16) {
     if ended.is_empty() {
         return;
     }
-    let _ = set_setting_bit(index, SETTING_ADVERTISING, advertising_active(index));
     for id in ended {
         let event = frame(EV_ADVERTISING_REMOVED, index, &[id]);
         narf_filesystem::bluetooth::publish_mgmt_event(&event);
@@ -2677,7 +2664,6 @@ pub fn tick_advertising(index: u16, seconds: u32) -> Vec<u8> {
     if !adv_record_only(index, settings) {
         let _ = apply_advertising_with(index, settings);
     }
-    refresh_advertising_bit(index, MgmtSocket::NONE);
     for id in &expired {
         narf_filesystem::bluetooth::publish_mgmt_event(&frame(
             EV_ADVERTISING_REMOVED,

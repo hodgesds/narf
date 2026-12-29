@@ -37,6 +37,9 @@ const REMOVE_DEVICE: u16 = 0x0034;
 const ADD_ADVERTISING: u16 = 0x003e;
 const SET_DEVICE_FLAGS: u16 = 0x0050;
 
+/// `MGMT_SETTING_ADVERTISING`.
+const SETTING_ADVERTISING: u32 = 1 << 10;
+
 /// LE features: LL Privacy, and LE Extended Advertising.
 const LL_PRIVACY: [u8; 8] = [0x40, 0, 0, 0, 0, 0, 0, 0];
 const EXTENDED: [u8; 8] = [0, 0x10, 0, 0, 0, 0, 0, 0];
@@ -489,6 +492,33 @@ fn smoke_pump_set_advertising_comes_first() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_set_advertising_comes_first);
+
+/// The ADVERTISING setting is that of SET_ADVERTISING alone, whether an
+/// instance is on the air or not (Linux `get_current_settings`).
+fn smoke_pump_advertising_setting_is_for_set_advertising() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        let is_set = || crate::mgmt::current_settings(0) & SETTING_ADVERTISING != 0;
+        // Instance 1, connectable, without a duration, timeout or data.
+        radio.set(ADD_ADVERTISING, &[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+        if is_set() || identity::advertised(0).is_none() {
+            return Err("an instance has set ADVERTISING, or is not on the air");
+        }
+        radio.set(SET_ADVERTISING, &[2])?;
+        if !is_set() {
+            return Err("SET_ADVERTISING has not set ADVERTISING");
+        }
+        radio.set(SET_ADVERTISING, &[0])?;
+        if is_set() || identity::advertised(0).is_none() {
+            return Err("ADVERTISING stayed set, or the instance did not come back");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "bluetooth/pump",
+    smoke_pump_advertising_setting_is_for_set_advertising
+);
 
 /// With SET_ADVERTISING on, a socket that connects has its peer come by a
 /// directed advertisement. The one to everybody goes on when the socket
