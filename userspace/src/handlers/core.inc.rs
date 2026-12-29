@@ -16735,6 +16735,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     };
 
+    // `dup_task_struct`: the memory cgroup of the caller pays for the kernel stack.
+    let Some(kernel_stack) = narf_scheduler::stackful::UserStack::new() else {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    };
+
     // `copy_creds`: the user namespace of the child, which is gone again if the
     // clone fails.
     #[cfg(feature = "container")]
@@ -16879,8 +16885,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 return;
             }
         };
-        // dup_mmap leaves VM_DONTCOPY VMAs out of the child.
-        if crate::mapped_file::finish_fork_address_space(&dup).is_err() {
+        // Its page tables may have taken the cgroup past its `memory.max`. dup_mmap
+        // leaves VM_DONTCOPY VMAs out of the child.
+        if !narf_memory::kmem::make_up_for_tables()
+            || crate::mapped_file::finish_fork_address_space(&dup).is_err()
+        {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
@@ -17369,6 +17378,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ),
         None => crate::user_task::prepare_user_process_initial(proc, child_spec),
     };
+    pending_child.set_kernel_stack(kernel_stack);
     let child_tid = pending_child.task_id();
     // Inherit policy before publishing the PID/TID. A remote setter must
     // not have an accepted update overwritten by late fork inheritance.

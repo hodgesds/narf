@@ -314,6 +314,7 @@ pub unsafe fn new_user_pml4_on(node: usize) -> Result<PhysAddr, PageTableAllocEr
         return Err(PageTableAllocError::NoFrame);
     }
     crate::frame::__pagetable_register(phys.raw());
+    crate::kmem::charge_table(phys);
 
     // Build the new PML4 from scratch rather than copying the full
     // parent PML4 and only patching PML4[1]. The full-copy approach
@@ -403,6 +404,7 @@ pub unsafe fn new_user_pml4_on(node: usize) -> Result<PhysAddr, PageTableAllocEr
             );
         }
         crate::frame::__pagetable_register(user_pdpt_phys.raw());
+        crate::kmem::charge_table(user_pdpt_phys);
         // Only PDPT[0] remains private/empty. Entries 1..512 are all
         // overwritten from the fixed-width kernel snapshot below, so a
         // whole-page zero first is redundant on every fork.
@@ -3523,6 +3525,10 @@ unsafe fn ensure_next_table(
     let frame = crate::alloc_frame().map_err(|_| MapError::FrameExhausted)?;
     let phys = frame.start_address();
     crate::frame::__pagetable_register(phys.raw());
+    // `GFP_PGTABLE_USER`, but not `GFP_PGTABLE_KERNEL`.
+    if flags.contains(PtFlags::USER) {
+        crate::kmem::charge_table(phys);
+    }
     // Caller promises identity-mapped reachability; the unsafe lives
     // inside PageTable::zero_at.
     PageTable::zero_at(phys.kernel_mut_ptr::<PageTable>());

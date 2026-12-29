@@ -118,6 +118,11 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     if signals_go_before_fork(ctx) {
         return;
     }
+    // `dup_task_struct`: the memory cgroup of the caller pays for the kernel stack.
+    let Some(kernel_stack) = narf_scheduler::stackful::UserStack::new() else {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    };
     // Per-uid RLIMIT_NPROC. kernel.threads-max below bounds the whole
     // MACHINE; this bounds ONE user, so a single unprivileged account cannot
     // consume every task that bound allows.
@@ -180,6 +185,11 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
             return;
         }
     };
+    // Its page tables may have taken the cgroup past its `memory.max`.
+    if !narf_memory::kmem::make_up_for_tables() {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     // dup_mmap leaves VM_DONTCOPY VMAs out of the child (a dup failure there
     // is ENOMEM too); the child is not yet runnable.
     if crate::mapped_file::finish_fork_address_space(&child_as).is_err() {
@@ -394,7 +404,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     if let Some(cpu) = fork_cpu(place, vfork) {
         child_spec.affinity.preferred = Some(cpu);
     }
-    let pending_child = match child_state {
+    let mut pending_child = match child_state {
         Some(state) => crate::user_task::prepare_user_process_resume(
             proc,
             state,
@@ -405,6 +415,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         // with synthetic TrapContexts whose stub returns false).
         None => crate::user_task::prepare_user_process_initial(proc, child_spec),
     };
+    pending_child.set_kernel_stack(kernel_stack);
     let child_tid = pending_child.task_id();
     // Inherit policy before publishing the PID/TID. A remote setter must
     // not have an accepted update overwritten by late fork inheritance.

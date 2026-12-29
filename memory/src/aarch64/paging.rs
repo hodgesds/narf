@@ -584,6 +584,7 @@ pub unsafe fn new_user_ttbr0() -> Result<PhysAddr, PageTableAllocError> {
             core::mem::size_of::<PageTable>(),
         );
     }
+    crate::kmem::charge_table(phys);
     Ok(phys)
 }
 
@@ -788,8 +789,12 @@ fn is_canonical(v: VirtAddr) -> bool {
 
 /// Install a next-level table descriptor at `entry`, allocating a
 /// fresh frame if the entry is currently empty. Returns the phys
-/// address of the next-level table.
-unsafe fn ensure_next_table(entry: &mut PageTableEntry) -> Result<PhysAddr, MapError> {
+/// address of the next-level table. The memory cgroup of the current task is
+/// charged for one that maps `virt` for a program.
+unsafe fn ensure_next_table(
+    entry: &mut PageTableEntry,
+    virt: VirtAddr,
+) -> Result<PhysAddr, MapError> {
     if entry.is_valid() {
         // Must be a TABLE (bit 1 = 1) — BLOCK entries stop the walk.
         if (entry.0 & 0b11) != 0b11 {
@@ -807,6 +812,9 @@ unsafe fn ensure_next_table(entry: &mut PageTableEntry) -> Result<PhysAddr, MapE
             0,
             core::mem::size_of::<PageTable>(),
         );
+    }
+    if virt.as_u64() >> 48 == 0 {
+        crate::kmem::charge_table(next);
     }
     // Table descriptor: low bits 0b11 = valid + table.
     *entry = PageTableEntry(next.raw() | 0b11);
@@ -851,9 +859,9 @@ pub(crate) unsafe fn map_2mb_locked(
     }
     let idx = WalkIndices::from_virt(virt);
     let l0 = unsafe { &mut *root.kernel_mut_ptr::<PageTable>() };
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0])? };
+    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt)? };
     let l1 = unsafe { &mut *l1_phys.kernel_mut_ptr::<PageTable>() };
-    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1])? };
+    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1], virt)? };
     let l2 = unsafe { &mut *l2_phys.kernel_mut_ptr::<PageTable>() };
     if l2.entries[idx.l2].is_valid() {
         return Err(MapError::AlreadyMapped);
@@ -904,7 +912,7 @@ pub(crate) unsafe fn map_1gb_locked(
     }
     let idx = WalkIndices::from_virt(virt);
     let l0 = unsafe { &mut *root.kernel_mut_ptr::<PageTable>() };
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0])? };
+    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt)? };
     let l1 = unsafe { &mut *l1_phys.kernel_mut_ptr::<PageTable>() };
     if l1.entries[idx.l1].is_valid() {
         return Err(MapError::AlreadyMapped);
@@ -1054,21 +1062,21 @@ unsafe fn map_4kb_locked(
     // table just dereferenced; `ensure_next_table` only allocates an
     // identity-mapped frame and writes a table descriptor through it.
     // SAFETY: Valid memory or trusted environment
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0])? };
+    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt)? };
 
     // SAFETY: `l1_phys` is the L1 table phys addr `ensure_next_table`
     // just returned — an identity-mapped, page-aligned `PageTable`.
     // SAFETY: Valid memory or trusted environment
     let l1 = unsafe { &mut *(l1_phys.kernel_mut_ptr::<PageTable>()) };
     // SAFETY: as above; borrows a live entry of the L1 table.
-    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1])? };
+    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1], virt)? };
 
     // SAFETY: `l2_phys` is the identity-mapped L2 table phys addr
     // returned by `ensure_next_table`.
     // SAFETY: Valid memory or trusted environment
     let l2 = unsafe { &mut *(l2_phys.kernel_mut_ptr::<PageTable>()) };
     // SAFETY: as above; borrows a live entry of the L2 table.
-    let l3_phys = unsafe { ensure_next_table(&mut l2.entries[idx.l2])? };
+    let l3_phys = unsafe { ensure_next_table(&mut l2.entries[idx.l2], virt)? };
 
     // SAFETY: `l3_phys` is the identity-mapped L3 table phys addr
     // returned by `ensure_next_table`.
@@ -1126,21 +1134,21 @@ unsafe fn map_4kb_scatter_range_locked(
 
             // SAFETY: each live table is identity-reachable and every missing
             // level is allocated while the root mutation lock remains held.
-            let l1_phys = match unsafe { ensure_next_table(&mut l0.entries[idx.l0]) } {
+            let l1_phys = match unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt) } {
                 Ok(phys) => phys,
                 Err(error) => return (attempted, Err(error)),
             };
             // SAFETY: ensure_next_table returned a verified table descriptor.
             let l1 = unsafe { &mut *(l1_phys.kernel_mut_ptr::<PageTable>()) };
             // SAFETY: as above — `l1` is root-locked and identity-reachable.
-            let l2_phys = match unsafe { ensure_next_table(&mut l1.entries[idx.l1]) } {
+            let l2_phys = match unsafe { ensure_next_table(&mut l1.entries[idx.l1], virt) } {
                 Ok(phys) => phys,
                 Err(error) => return (attempted, Err(error)),
             };
             // SAFETY: ensure_next_table returned a verified table descriptor.
             let l2 = unsafe { &mut *(l2_phys.kernel_mut_ptr::<PageTable>()) };
             // SAFETY: as above — `l2` is root-locked and identity-reachable.
-            let l3_phys = match unsafe { ensure_next_table(&mut l2.entries[idx.l2]) } {
+            let l3_phys = match unsafe { ensure_next_table(&mut l2.entries[idx.l2], virt) } {
                 Ok(phys) => phys,
                 Err(error) => return (attempted, Err(error)),
             };

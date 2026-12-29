@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{swap_out_of_all, AddressSpace, SharedSwapOut};
+use super::{swap_out_of_all, AddressSpace, LateUser, SharedSwapOut};
 use crate::address_space::{AddressSpaceError, Region, RegionPerms, UserPagePin};
 use crate::reclaim::AnonScan;
 use crate::x86_64::paging::{__set_accessed_for_test, translate, PtFlags};
@@ -262,7 +262,7 @@ fn smoke_swap_shared_pass_takes_unused_pages() -> TestResult {
         child.scheduler_attach_user_task();
         let pass = || SharedSwapOut {
             spaces: [&parent, &child]
-                .map(|space| (space.root.as_u64(), space.mmget_not_zero()))
+                .map(|space| (space.root.as_u64(), LateUser::of(space)))
                 .into(),
             ..SharedSwapOut::new()
         };

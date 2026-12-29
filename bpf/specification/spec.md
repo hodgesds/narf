@@ -823,7 +823,9 @@ raw-context execution and `BPF_PROG_TEST_RUN` refuse both program types.
 
 A map (its footprint) and a program (its object and instructions, in whole
 pages) are charged to the memory cgroup of the task that makes them until they
-go, whichever task drops them. Past `memory.max` the call is `ENOMEM`
+go, whichever task drops them. `memory.stat` has a program as `vmalloc`, a per-CPU
+map as `percpu`, and another map as `vmalloc` above 32 KiB and as
+`slab_unreclaimable` up to that. Past `memory.max` the call is `ENOMEM`
 (`MapError::NoMemory`, `LoadError::NoMemory`), before a program is verified.
 
 ### 3.23 Perf event programs, perf event arrays and stack maps

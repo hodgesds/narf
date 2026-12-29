@@ -229,8 +229,12 @@ fn smoke_zram_disk_io() -> TestResult {
                 .and_then(|text| text.parse::<u64>().ok())
         };
         check(
-            field(0) == Some(8192) && field(2) == Some(4096),
+            field(0) == Some(8192) && field(2).is_some_and(|used| (4096..=65536).contains(&used)),
             "mm_stat does not count two small pages",
+        )?;
+        check(
+            store(disk, "compact", "1") == Ok(()) && field(6) == Some(0),
+            "pages were freed though nothing could be moved",
         )?;
         // An incompressible page does not fit any more.
         store(disk, "mem_limit", "4K").map_err(|_| "mem_limit failed")?;

@@ -245,10 +245,11 @@ pub fn install_page_charge_hooks(
 );
 /// (feature `cgroup`) Kernel memory charged to the current task's memory
 /// cgroup by its owner; None = refused at memory.max. Drop uncharges that
-/// cgroup.
+/// cgroup. memory.stat has it as slab_unreclaimable, or as what `of` names.
 pub struct KernelCharge { .. }
 impl KernelCharge {
     pub fn current(bytes: u64) -> Option<Self>;
+    pub fn of(item: KernelItem, bytes: u64) -> Option<Self>;
     pub fn current_anyway(bytes: u64) -> Self;
 }
 /// The memory cgroup that the buffers of a socket are charged to, by whole
@@ -270,6 +271,28 @@ impl SockMemcg {
 /// (feature `cgroup`) Give back what the CPUs keep for the sockets of cgroup
 /// `root` and below; how many pages that is.
 pub fn sock_memcg::drain(root: u32) -> bool;
+/// The rows of memory.stat for memory of the kernel; `Other` has none of its own.
+pub enum kmem::KernelItem {
+    Stack, PageTables, SecPageTables, Percpu, Vmalloc,
+    SlabReclaimable, SlabUnreclaimable, Other,
+}
+/// Whole pages of the kernel that the cgroup of the task that called `charge`
+/// pays for until this is dropped, through a stock of each CPU. At memory.max
+/// `charge` reclaims, waits, and has the OOM killer asked; `None` is a refusal
+/// after that. Who may not wait is let through. Without feature `cgroup` it
+/// charges nothing.
+pub struct kmem::KernelPages { .. }
+impl kmem::KernelPages {
+    pub const NONE: Self;
+    pub fn charge(item: KernelItem, node: usize, pages: u32) -> Option<Self>;
+}
+/// The same for a frame just allocated, until that is freed.
+pub fn kmem::charge_frame(frame: PhysFrame, item: KernelItem) -> bool;
+/// Reclaim and wait for room if page tables that the current task made took a
+/// cgroup past its memory.max; whether there is room. With no lock held.
+pub fn kmem::make_up_for_tables() -> bool;
+/// (feature `cgroup`) Pages that the CPUs keep charged for `root` and below.
+pub fn kmem::stocked(root: u32) -> u64;
 pub fn sock_memcg::stocked(root: u32) -> u64;
 pub fn alloc_folio(order: u8) -> Option<Folio>;     // 2^order base frames
 /// Contiguous kernel block with every byte at or below `limit_phys`
@@ -813,21 +836,30 @@ pub fn drain_pending_kswapd_wakes();
 /// than `vm.min_slab_ratio` (5) leaves it. The value 1 takes clean pages that nobody has
 /// mapped and the kernel's caches; 4 unmaps mapped ones too, and 4 with 2 swaps out.
 /// Dirty pages of files are left to the flusher, which is woken. Not for callers that
-/// hold a spinlock or may not reclaim, nor for the heap.
+/// hold a spinlock or may not reclaim. The heap grows with its own locks held and makes
+/// room as soon as it has let go of them; the kswapd of the node swaps out for it.
 pub fn zone_reclaim_mode() -> u32;
 pub fn set_node_reclaim_distance(distance: u32);
-/// The unmapping and swapping part of it, by the task itself, before it allocates: the
-/// allocation holds locks. A page fault from user mode has it done, `mlock` and whatever
-/// else brings a program's pages in, `MAP_POPULATE`, `execve`, and the system calls that
-/// read or write a file, once as they begin. Not a system call that finds a page of its
-/// buffer missing later on, which may hold a driver's lock. The hook looks whether the task
-/// may sleep and has the stack for it, and calls `make_room_outside`: no lock held,
-/// interrupts on.
+/// All of it, by the task itself, before it allocates: the allocation itself holds locks.
+/// A page fault has it done, also when a system call finds a page of its buffer missing,
+/// each allocation of pages for the cache of a file, `mlock` and whatever else brings a
+/// program's pages in, `MAP_POPULATE`, `execve`, pipes and the buffers of devices. The
+/// caller may hold locks that sleep, but none that the device under a swap area needs for a
+/// request, since a page it touches can have to come back from there too. The hook looks
+/// whether the task may sleep and has the stack for it, and calls `make_room_outside` with
+/// interrupts on. `may_swap` is false for a thread of the kernel, which the swap device may
+/// wait for: that has pages unmapped only.
 pub fn node_reclaim_unmaps() -> bool;
-pub enum RoomFor { Page { space: u64, va: u64 }, Task }
+pub enum RoomFor { Page { space: u64, va: u64 }, Task, Cache { order: u8 } }
 pub fn make_room_first(what: RoomFor);
 pub fn set_make_room_hook(hook: fn(RoomFor)) -> Option<fn(RoomFor)>;
-pub fn make_room_outside(what: RoomFor);
+pub fn make_room_outside(what: RoomFor, may_swap: bool);
+/// Users of an address space that reclaim takes (`mmput_async`). One that turns out to be
+/// the last is left to a worker, which the hook has call `put_last_users`: closing the
+/// files that were mapped may need locks that the task which reclaims holds.
+impl LateUser { pub fn of(space: &Arc<AddressSpace>) -> Option<LateUser>; }
+pub fn set_last_user_hook(hook: fn());
+pub fn put_last_users();
 /// What it asks of the caches: the mapped and the dirty pages of a node in those of the
 /// filesystems, and to unmap clean pages of files for a pass.
 pub fn set_node_files_hook(hook: fn(usize) -> NodeFiles);
@@ -988,6 +1020,10 @@ pub trait SwapBackend: Send + Sync {
     fn gives_up_on_load(&self, slot: SwapSlot) -> bool;
     /// It may lie on a disk that turns: readahead goes by the slots.
     fn rotational(&self) -> bool;
+    /// For an area whose pages are compressed in memory: how many pages moving them
+    /// together could free, and to do that. 0 for others.
+    fn compactable_pages(&self) -> usize;
+    fn compact(&self, max_pages: usize) -> usize;
 }
 /// The swap cache (`mm/swap_state.c`): the pages in memory that have a slot, by slot, for
 /// everybody whose swap entry names it. A page in it is as it is in its slot. The cache
@@ -1017,11 +1053,15 @@ pub fn install_default_swap_if_unset();
 /// zram's table and pool (`memory/src/zram.rs`), without the disk around it:
 /// pages by number, compressed with LZ4 under no lock, looked up and
 /// decompressed under a lock per group of pages. `read` allocates nothing. A
-/// page that repeats a word takes no pool memory; one that compresses to more
-/// than 3/4 is kept as it is. `limit_pages` (0: none) bounds the pool's
-/// memory at each write. The pool has pages of its own (`memory/src/zspages.rs`,
-/// `NR_ZSPAGES`): places of one size share a page, which goes back to the
-/// allocator with the last of them.
+/// page that repeats a word takes no pool memory; one that compresses to 3625
+/// bytes or more (`zs_huge_class_size`) is kept as it is. `limit_pages` (0:
+/// none) bounds the pool's memory at each write. The pool has pages of its own
+/// (`memory/src/zspages.rs`, `NR_ZSPAGES`) in the size classes of zsmalloc:
+/// zspages of one to eight pages, in which an object can go over the end of a
+/// page. A zspage goes back to the allocator with its last object. `compact`
+/// (`zs_compact`) moves objects out of nearly empty zspages, never one that is
+/// being read, and the shrinker "zsmalloc" does it for all stores and swap
+/// areas in memory when memory is short.
 pub struct ZramStore { /* … */ }
 impl ZramStore {
     pub fn new(pages: u64, streams: usize) -> Result<Self, ZramError>;
@@ -1032,6 +1072,7 @@ impl ZramStore {
     pub fn stats(&self) -> ZramStats;
     pub fn reset_max_used(&self);
     pub fn pages(&self) -> u64;
+    pub fn compact(&self);
 }
 pub enum ZramError { OutOfRange, NoMemory, Corrupt }
 /// zswap-first: a bounded compressed cache fronts a block swap tier.
@@ -2971,12 +3012,22 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   locked fallback; reinstalling the buddy publishes its lock-free kind only
   after the pointer is authoritative. Allocator replacement still requires the
   caller's documented ownership quiescence.
-- Memory-cgroup charging (feature `cgroup`) covers user memory only. A
+- Memory-cgroup charging (feature `cgroup`) covers user memory, and that of the
+  kernel for which someone asks. A
   `User`/`UserReserve` allocation, and a page-cache or shmem frame passed to
   `charge_frame_to_current`, is charged to the current task's memory cgroup
   before it is handed out; `Kernel` allocations (`alloc_frame`,
   `alloc_pages_on`, `alloc_pages_below`, the heap) are never charged, so no
-  kernel allocation can fail on a cgroup limit. An object whose number or size
+  kernel allocation can fail on a cgroup limit. Some are charged afterwards by
+  who made them (`kmem`): the kernel stack of a new task and a page of a pipe,
+  which are refused at `memory.max` as a user page is, and the page tables of a
+  program. Those are made with locks held, so they are charged past the limit,
+  and the page fault or `fork` that made them reclaims and waits before it
+  returns. The word of such a frame has the cgroup and what the frame holds, and
+  its free gives the charge back like that of a user page. These charges, and
+  only these, go through a stock of 64 pages for each CPU, which counts in
+  `memory.current` and is taken back at a limit, when the CPU serves another
+  cgroup, and when the cgroup is removed. An object whose number or size
   a task chooses is charged by its owner instead, with a `KernelCharge` that
   lives as long as the object (Linux `GFP_KERNEL_ACCOUNT`); its bytes count in
   `memory.current` and are not user memory. The buffers of a socket are charged

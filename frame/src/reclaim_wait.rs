@@ -406,6 +406,7 @@ fn stack_left() -> usize {
 /// a driver, which does not reach what others allocated.
 pub(crate) fn reclaim_in_place(what: InPlaceFor, reclaim: &mut dyn FnMut()) {
     let has_stack = match narf_scheduler::stackful::current_stack_range() {
+        Some(_) if what == InPlaceFor::Unmapping => stack_left() >= RECLAIM_STACK,
         Some(_) => stack_left() >= IN_PLACE_STACK,
         None => what == InPlaceFor::Pages,
     };
@@ -462,20 +463,19 @@ fn reclaim_here(ticket: ReclaimTicket, may_swap: bool) -> bool {
     freed != 0
 }
 
-/// With the value 4 of `vm.zone_reclaim_mode`, before a task that holds no lock allocates
-/// for `what` ([`narf_memory::reclaim::make_room_first`]): have it unmap and swap out on
-/// its own node, if that is low on memory. The allocation cannot do it itself, since it
-/// holds locks. Not a thread of the kernel: the swap device may wait for what that does.
+/// With the value 4 of `vm.zone_reclaim_mode`, before a task allocates for `what`
+/// ([`narf_memory::reclaim::make_room_first`]): have it unmap and swap out on its own
+/// node, if that is low on memory. The allocation cannot do it itself, since it holds
+/// locks. A thread of the kernel swaps nothing out: the swap device may wait for what it
+/// does. A device's own code that gets here with a spinlock held does nothing at all.
 #[cold]
 #[inline(never)]
 pub(crate) fn make_room_on_own_node(what: RoomFor) {
-    if !may_sleep()
-        || stack_left() < RECLAIM_STACK
-        || narf_scheduler::stackful::current_user_context().is_null()
-    {
+    if !may_sleep() || narf_memory::context::may_hold_spinlock() || stack_left() < RECLAIM_STACK {
         return;
     }
-    as_the_kernel(|| narf_memory::reclaim::make_room_outside(what));
+    let may_swap = !narf_scheduler::stackful::current_user_context().is_null();
+    as_the_kernel(|| narf_memory::reclaim::make_room_outside(what, may_swap));
 }
 
 /// [`narf_memory::reclaim::make_room_first`] for the page at `vaddr`.
@@ -559,7 +559,7 @@ fn retry_after_pressure(
 ///
 /// `user`: the access was made in user mode, so that any signal ends the wait;
 /// see [`refused_for_now`]. The task then holds no lock at all, and may swap pages out
-/// itself; a system call that copies may be inside the driver of the very device. The
+/// itself; for a system call that copies, kswapd does that when memory runs out. The
 /// access of a process that is
 /// exiting reclaims and waits only once: its memory may be what the others wait for
 /// (`task_is_dying` in `try_charge_memcg`).
@@ -573,9 +573,7 @@ pub(crate) fn demand_page(
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
     let mut reclaimed = false;
-    if user {
-        make_room_for_page(aspace, vaddr);
-    }
+    make_room_for_page(aspace, vaddr);
     let result = retry_after_pressure(
         || try_demand_page(aspace, vaddr, write),
         |ticket| {
@@ -589,6 +587,9 @@ pub(crate) fn demand_page(
     );
     if result.is_ok() {
         throttle_over_high();
+        // The page tables for it were made with locks held, whatever `memory.max` is.
+        // Past that the task waits for room here, or is killed for want of it.
+        let _ = narf_memory::kmem::make_up_for_tables();
     }
     result
 }
@@ -616,9 +617,7 @@ pub(crate) fn split_shared_page(
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
     let mut reclaimed = false;
-    if user {
-        make_room_for_page(aspace, vaddr);
-    }
+    make_room_for_page(aspace, vaddr);
     let split = retry_after_pressure(
         || {
             // SAFETY: callers are the architecture's write-fault paths: the direct
@@ -723,6 +722,51 @@ mod tests {
         "frame/reclaim_wait",
         smoke_reclaim_in_place_runs_as_the_kernel
     );
+
+    /// With the value 4 of `vm.zone_reclaim_mode` a page fault has room made first for the
+    /// page it is for, whether a program or a system call made the access.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_reclaim_makes_room_for_any_fault() -> TestResult {
+        use core::sync::atomic::AtomicU64;
+        use narf_memory::reclaim::{set_make_room_hook, set_zone_reclaim_mode, zone_reclaim_mode};
+
+        /// Nothing is mapped there.
+        const VA: u64 = 0x5e00_0000;
+        static SPACE: AtomicU64 = AtomicU64::new(0);
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn note(what: RoomFor) {
+            let space = SPACE.load(Ordering::Relaxed);
+            if what == (RoomFor::Page { space, va: VA }) {
+                ASKED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // SAFETY: the kernel page tables and the direct map are up, and no CPU loads this
+        // address space.
+        let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("no memory for an address space");
+        };
+        SPACE.store(space.identity(), Ordering::Relaxed);
+        let mode = zone_reclaim_mode();
+        let Some(before) = set_make_room_hook(note) else {
+            return TestResult::Fail("nothing makes room for a task");
+        };
+        let asked = |mode, user| {
+            set_zone_reclaim_mode(mode);
+            ASKED.store(0, Ordering::Relaxed);
+            let resolved = demand_page(&space, VirtAddr::new(VA), user).is_ok();
+            (resolved, ASKED.load(Ordering::Relaxed))
+        };
+        let seen = [asked(1, true), asked(5, true), asked(5, false)];
+        set_zone_reclaim_mode(mode);
+        set_make_room_hook(before);
+        if seen != [(false, 0), (false, 1), (false, 1)] {
+            return TestResult::Fail("no room is made first for the page of a fault");
+        }
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!("frame/reclaim_wait", smoke_reclaim_makes_room_for_any_fault);
 
     /// A refused task reclaims itself first and tries again at once if that freed
     /// something. The next time it waits, however much it could free, and it waits at

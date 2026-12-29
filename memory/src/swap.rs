@@ -128,6 +128,7 @@ use crate::frame::node_for_phys;
 #[cfg(target_arch = "x86_64")]
 use crate::vmstat::{count_event, count_node_event, VmEvent};
 use crate::zpool::{Zpool, ZpoolError, ZpoolHandle, ZPAGE_COMPRESSED_MAX, ZPAGE_SIZE};
+use crate::zspages::Spare;
 use crate::PhysAddr;
 
 /// A single swap slot — one 4 KiB page's worth of backing store.
@@ -436,6 +437,18 @@ pub trait SwapBackend: Send + Sync + 'static {
     fn shrink(&self, _ctx: &crate::reclaim::ReclaimCtx, _max_pages: usize) -> usize {
         0
     }
+
+    /// Pages that moving the compressed pages together could free (Linux zsmalloc's
+    /// shrinker `count_objects`).
+    fn compactable_pages(&self) -> usize {
+        0
+    }
+
+    /// Move compressed pages together until up to `max_pages` pages are free
+    /// (`zs_compact`). Returns how many are. Takes no lock that sleeps, and does no I/O.
+    fn compact(&self, _max_pages: usize) -> usize {
+        0
+    }
 }
 
 /// Compressed-RAM swap backend (zram-like): LZ4 into a global
@@ -486,8 +499,13 @@ impl Default for ZramBackend {
 }
 
 impl ZramInner {
-    fn store_page(&mut self, page: &[u8; ZPAGE_SIZE]) -> Result<ZpoolHandle, ZpoolError> {
-        self.pool.store_with_scratch(page, &mut self.encode_scratch)
+    fn store_page(
+        &mut self,
+        page: &[u8; ZPAGE_SIZE],
+        spare: &mut Spare,
+    ) -> Result<ZpoolHandle, ZpoolError> {
+        self.pool
+            .store_with_scratch(page, &mut self.encode_scratch, spare)
     }
 
     /// Ensure the chunk containing `slot` exists without a large contiguous
@@ -531,8 +549,18 @@ impl SwapBackend for ZramBackend {
         "zram"
     }
 
+    fn compactable_pages(&self) -> usize {
+        self.inner.lock().pool.pages().compactable() as usize
+    }
+
+    fn compact(&self, max_pages: usize) -> usize {
+        crate::zspages::compact(|f| f(self.inner.lock().pool.pages()), max_pages as u64) as usize
+    }
+
     fn write_batch(&self, slots: &[SwapSlot], pages: &[PhysAddr]) -> Result<(), SwapError> {
         debug_assert_eq!(slots.len(), pages.len());
+        // Before the lock is taken, and what is left goes after it.
+        let mut spare = Spare::new(slots.len()).ok_or(SwapError::BackendFull)?;
         let mut inner = self.inner.lock();
 
         if let Some(max_slot) = slots.iter().map(|slot| slot.raw() as usize).max() {
@@ -559,7 +587,7 @@ impl SwapBackend for ZramBackend {
             // for the duration of this batched write; `kernel_ptr`
             // yields a mapping valid for a 4 KiB read.
             let page: &[u8; ZPAGE_SIZE] = unsafe { &*(src as *const [u8; ZPAGE_SIZE]) };
-            match inner.store_page(page) {
+            match inner.store_page(page, &mut spare) {
                 Ok(h) => committed.push((idx, h)),
                 Err(_) => {
                     // Roll back: free every handle stored this batch.
@@ -1516,6 +1544,26 @@ fn swap_shrinker_scan(ctx: &crate::reclaim::ReclaimCtx, max_pages: usize) -> usi
     demoted.min(max_pages)
 }
 
+/// The pages that [`compact_backends`] could free.
+pub(crate) fn compactable_pages() -> usize {
+    (backend_snapshot().iter().flatten())
+        .map(|backend| backend.compactable_pages())
+        .fold(0, usize::saturating_add)
+}
+
+/// Have the swap areas in memory move their compressed pages together, until up to
+/// `max_pages` pages are free. Returns how many are.
+pub(crate) fn compact_backends(max_pages: usize) -> usize {
+    let mut freed = 0;
+    for backend in backend_snapshot().iter().flatten() {
+        if freed >= max_pages {
+            break;
+        }
+        freed += backend.compact(max_pages - freed);
+    }
+    freed
+}
+
 /// Register the swap-cache shrinker with reclaim (Linux registers
 /// zswap's shrinker at init). Idempotent by name in the registry, so
 /// every area-install path may call it. This is what lets kswapd /
@@ -1528,6 +1576,7 @@ fn ensure_swap_shrinker() {
         count: swap_shrinker_count,
         scan: swap_shrinker_scan,
     });
+    crate::zram::register_shrinker();
 }
 
 /// Install the primary swap area (`swap_type` 0) at priority 0, replacing any

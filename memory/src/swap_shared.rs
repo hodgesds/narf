@@ -23,7 +23,7 @@ mod tests;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use super::{vma_lock, AddressSpace, MmUser, SwapPageState};
+use super::{vma_lock, AddressSpace, LateUser, SwapPageState};
 use crate::frame::cow;
 use crate::reclaim::{AnonScan, ReclaimFlags};
 use crate::rmap::Owner;
@@ -181,7 +181,7 @@ impl AddressSpace {
 pub struct SharedSwapOut {
     /// The owners met so far, by page-table root, each kept from exiting. `None`
     /// is one that is gone or about to be.
-    spaces: BTreeMap<u64, Option<MmUser>>,
+    spaces: BTreeMap<u64, Option<LateUser>>,
     /// Roots whose pages this pass has been through.
     done: BTreeSet<u64>,
     /// How many mappings of shared pages this pass has asked.
@@ -294,7 +294,7 @@ impl SharedSwapOut {
     /// Have the address space with the page tables at `root` in `spaces`.
     fn keep(&mut self, root: PhysAddr) {
         self.spaces.entry(root.as_u64()).or_insert_with(|| {
-            crate::migrate::resolve_address_space(root).and_then(|space| space.mmget_not_zero())
+            crate::migrate::resolve_address_space(root).and_then(|space| LateUser::of(&space))
         });
     }
 }

@@ -1670,7 +1670,8 @@ narf_kernel_test::kernel_test_in!(
 
 mod node;
 pub(crate) use node::{
-    has_room, is_above_low, make_room_near, node_reclaim_enabled, reclaim_alone, Reach,
+    has_room, heap_grows, is_above_low, make_room_for_heap, make_room_near, node_reclaim_enabled,
+    reclaim_alone, Reach,
 };
 pub use node::{
     make_room_first, make_room_outside, min_slab_ratio, min_unmapped_ratio, node_reclaim_unmaps,

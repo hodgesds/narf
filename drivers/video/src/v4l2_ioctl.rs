@@ -851,6 +851,7 @@ impl PoolFrames {
         let mut pool = Self(Vec::new());
         pool.0.try_reserve_exact(pages).ok()?;
         for _ in 0..pages {
+            narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Task);
             let frame = alloc_frame_above_min().ok()?;
             // SAFETY: the frame is new and nobody else's; its direct-map
             // pointer is a writable kernel VA for the whole page.

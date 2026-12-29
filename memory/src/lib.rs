@@ -63,6 +63,7 @@ pub mod ioremap_cap;
 #[cfg(feature = "kasan")]
 pub mod kasan;
 pub mod kaslr;
+pub mod kmem;
 pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
@@ -141,13 +142,14 @@ pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_address_space_unused_hook, install_file_batch_fault_hook, install_file_fault_hook,
     install_shared_frame_hooks, install_shared_page_write_hooks, kernel_page_size,
-    kernel_phys_addr, max_map_count, pagemap, set_max_map_count, set_stack_guard_gap,
-    stack_guard_gap, with_address_space_shared_mapping_transaction,
-    with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
-    Conform, FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, LockedPage,
-    MappingReceipt, MemSizeStats, MmUser, MmapPlacement, MoveShared, MremapLimits, NofaultReader,
-    NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess,
-    RemoteBuf, SharedMremapMode, StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    kernel_phys_addr, max_map_count, pagemap, put_last_users, set_last_user_hook,
+    set_max_map_count, set_stack_guard_gap, stack_guard_gap,
+    with_address_space_shared_mapping_transaction, with_shared_mapping_transaction, AddressSpace,
+    AddressSpaceError, BrkUpdateResult, ClearRefs, Conform, FileFaultError, FixedRelocationError,
+    FutureLockPolicy, HugeRegion, LateUser, LockedPage, MappingReceipt, MemSizeStats, MmUser,
+    MmapPlacement, MoveShared, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
+    PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
+    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 

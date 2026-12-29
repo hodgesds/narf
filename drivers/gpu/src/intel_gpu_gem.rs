@@ -293,6 +293,7 @@ impl GemObject {
             return Err(err);
         }
         for _ in 0..size / PAGE {
+            narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Task);
             let frame = match alloc_frame_above_min() {
                 Ok(frame) => frame,
                 Err(_) => {

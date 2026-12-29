@@ -106,6 +106,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
+use narf_memory::kmem::KernelItem;
 use narf_memory::memcg::{FileUse, MemcgOps, MemcgUsage, ReclaimRounds};
 use narf_memory::reclaim::ReclaimFlags;
 use narf_memory::vmstat::VmEvent;
@@ -151,16 +152,22 @@ const FILE_USES: [&str; 4] = ["file_mapped", "file_dirty", "file_writeback", "sw
 /// nobody has mapped are not `anon` (`NR_ANON_MAPPED`).
 const FILE_USES_COUNTED: usize = FileUse::SwapCacheOnly as usize + 1;
 
+/// Memory of the kernel ([`MemoryState::kernel`]), in the order of [`KernelItem`].
+const KERNEL_ROWS: [&str; KernelItem::COUNT] = [
+    "kernel_stack",
+    "pagetables",
+    "sec_pagetables",
+    "percpu",
+    "vmalloc",
+    "slab_reclaimable",
+    "slab_unreclaimable",
+];
+
 /// The bytes that mlock(2) keeps in memory, by node: anonymous ones, and those of files.
 type LockedOnNodes = [[u64; 2]; MAX_NUMA_NODES];
 
 /// The keys after these, before the LRU lists. There is no huge page of a program.
 const NO_SUCH_PAGES: &[&str] = &["anon_thp", "file_thp", "shmem_thp"];
-
-/// `memory.stat` keys after the LRU lists: untracked state. `hugetlb` is a key only with
-/// the mount option `memory_hugetlb_accounting` (`memcg_accounts_hugetlb`), which there is
-/// not.
-const STAT_ZERO_TAIL: &[&str] = &["slab_reclaimable", "slab_unreclaimable", "slab"];
 
 /// A counter of what happened to pages: its key, and the event that counts there. `None`
 /// is not tracked.
@@ -233,9 +240,6 @@ const VM_EVENTS: [EventRow; 20] = [
     ("numa_pte_updates", None),
     ("numa_hint_faults", None),
 ];
-
-/// `memory.numa_stat` keys after the LRU lists, before [`NODE_EVENTS`].
-const NUMA_ZERO_TAIL: &[&str] = &["slab_reclaimable", "slab_unreclaimable", "hugetlb"];
 
 /// Guards the one-time install of the allocator charge hook. Set the
 /// first time any `memory` cgroup state is created (`new_state`), so no
@@ -781,6 +785,10 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     count_task_event,
     count_active,
     count_file_use,
+    kernel_of,
+    kernel_charge,
+    kernel_uncharge,
+    count_kernel,
 };
 
 /// `mem_cgroup_is_descendant`.
@@ -1093,8 +1101,9 @@ fn sock_put(id: u32) -> bool {
     memcg_by_id(id).is_some_and(|(_, offline)| offline)
 }
 
-/// `mem_cgroup_sk_charge`, without the stock of the CPU.
-fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
+/// Charge `bytes` of memory of the kernel to `id` and those above it, removed or not. With
+/// `force` past any `memory.max`. Returns how many levels there are.
+fn charge_levels(id: u32, bytes: u64, force: bool) -> Result<usize, u32> {
     let mut charged = 0usize;
     let mut breach = None;
     walk_levels(id, |m| {
@@ -1114,12 +1123,64 @@ fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
         undo_levels(id, charged, |m| m.uncharge(bytes));
         return Err(breach);
     }
+    Ok(charged)
+}
+
+/// `mem_cgroup_sk_charge`, without the stock of the CPU.
+fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
+    charge_levels(id, bytes, force)?;
     walk_levels(id, |m| {
         m.sock.fetch_add(bytes, Ordering::AcqRel);
         finish_charge(m, 0);
         true
     });
     Ok(())
+}
+
+/// The memory cgroup that `pid` is in, for memory of the kernel; 0 in the root cgroup.
+/// Runs with any lock held but those of who is in which cgroup.
+fn kernel_of(pid: u64) -> u32 {
+    let mut id = None;
+    super::with_existing_chain_states(pid, "memory", |state| {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            // Only the root cgroup has none above it.
+            id.get_or_insert(if m.parent.is_some() { m.memcg_id() } else { 0 });
+        }
+    });
+    id.unwrap_or(0)
+}
+
+/// `obj_cgroup_charge_pages`, without the stock of the CPU.
+fn kernel_charge(id: u32, bytes: u64, force: bool) -> Result<bool, u32> {
+    if id == 0 || charge_levels(id, bytes, force)? == 0 {
+        return Ok(false);
+    }
+    walk_levels(id, |m| {
+        finish_charge(m, 0);
+        true
+    });
+    Ok(true)
+}
+
+/// `obj_cgroup_uncharge_pages`. Runs with any lock held.
+fn kernel_uncharge(id: u32, bytes: u64) {
+    walk_levels(id, |m| {
+        m.uncharge(bytes);
+        true
+    });
+}
+
+/// `mod_lruvec_page_state` for the rows of [`KERNEL_ROWS`]. Runs with any lock held.
+fn count_kernel(id: u32, node: usize, item: KernelItem, bytes: i64) {
+    if item == KernelItem::Other {
+        return;
+    }
+    let node = node.min(MAX_NUMA_NODES - 1);
+    walk_levels(id, |m| {
+        // As in `count_file_use`.
+        m.kernel[node][item as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+        true
+    });
 }
 
 fn sock_refused(id: u32) {
@@ -1363,6 +1424,7 @@ impl Controller for MemoryController {
                 active: [const { [const { AtomicU64::new(0) }; 2] }; MAX_NUMA_NODES],
                 node_events: by_node(),
                 file_uses: by_node(),
+                kernel: by_node(),
                 vm_events: [const { AtomicU64::new(0) }; VM_EVENTS.len()],
                 changed: memory_notify::Changed::new(),
                 oom_group: AtomicBool::new(false),
@@ -1444,6 +1506,9 @@ pub struct MemoryState {
     /// Bytes of `pages` by what is done with them, by node and by the row of
     /// [`FILE_USES`].
     file_uses: TcbVec<[AtomicU64; FILE_USES_COUNTED]>,
+    /// Bytes of memory of the kernel charged here and below, by node and by the row of
+    /// [`KERNEL_ROWS`].
+    kernel: TcbVec<[AtomicU64; KERNEL_ROWS.len()]>,
     /// What happened to pages charged here and below, by node and by the row of
     /// [`NODE_EVENTS`].
     node_events: TcbVec<[AtomicU64; NODE_EVENTS.len()]>,
@@ -1965,10 +2030,16 @@ impl MemoryState {
         let file = file_only + shmem;
         let current = self.current.load(Ordering::Acquire);
         let all_sock = self.sock.load(Ordering::Acquire);
-        // What is charged but is neither a user page nor socket memory: what a
-        // `KernelCharge` holds and the pid-keyed charges (zswap payloads).
-        // Linux counts such charges as kernel memory.
-        let kernel = current.saturating_sub(anon + file + all_sock);
+        // `MEMCG_KMEM`: what is charged but is neither a user page nor socket memory, and
+        // not kept ready by a CPU: stacks, page tables, what a `KernelCharge` holds and
+        // the pid-keyed charges (zswap payloads).
+        let ready = narf_memory::kmem::stocked(self.memcg_id()) * narf_memory::PAGE_SIZE;
+        let kernel = current.saturating_sub(anon + file + all_sock + ready);
+        let of_kernel = |item: KernelItem| -> u64 {
+            (0..MAX_NUMA_NODES)
+                .map(|nid| self.node_kernel(nid, item))
+                .sum()
+        };
         // `MEMCG_SOCK`: what sockets have, without what CPUs keep for them.
         let stocked = narf_memory::sock_memcg::stocked(self.memcg_id());
         let sock = all_sock.saturating_sub(stocked * narf_memory::PAGE_SIZE);
@@ -1984,11 +2055,16 @@ impl MemoryState {
         line("anon", anon.saturating_sub(cache_only));
         line("file", file);
         line("kernel", kernel);
-        for key in ["kernel_stack", "pagetables", "sec_pagetables", "percpu"] {
-            line(key, 0);
+        for item in [
+            KernelItem::Stack,
+            KernelItem::PageTables,
+            KernelItem::SecPageTables,
+            KernelItem::Percpu,
+        ] {
+            line(KERNEL_ROWS[item as usize], of_kernel(item));
         }
         line("sock", sock);
-        line("vmalloc", 0);
+        line("vmalloc", of_kernel(KernelItem::Vmalloc));
         line("shmem", shmem);
         for key in STAT_ZERO_MID {
             line(key, 0);
@@ -2012,9 +2088,13 @@ impl MemoryState {
         // Every tmpfs is mounted with `noswap`, so shmem is unevictable, as it is on
         // Linux then.
         line("unevictable", shmem + locked_anon + locked_file);
-        for key in STAT_ZERO_TAIL {
-            line(key, 0);
-        }
+        // `hugetlb` is a key only with the mount option `memory_hugetlb_accounting`
+        // (`memcg_accounts_hugetlb`), which there is not.
+        let reclaimable = of_kernel(KernelItem::SlabReclaimable);
+        let unreclaimable = of_kernel(KernelItem::SlabUnreclaimable);
+        line("slab_reclaimable", reclaimable);
+        line("slab_unreclaimable", unreclaimable);
+        line("slab", reclaimable + unreclaimable);
         for (row, (key, _)) in NODE_EVENTS.iter().enumerate() {
             line(key, self.node_event(row));
         }
@@ -2036,6 +2116,12 @@ impl MemoryState {
     /// The bytes of the swap cache on `node` that nobody has mapped.
     fn swap_cache_only(&self, node: usize) -> u64 {
         self.file_use(node, FileUse::SwapCacheOnly as usize)
+    }
+
+    /// The bytes of `item` on `node`, as [`Self::file_use`].
+    fn node_kernel(&self, node: usize, item: KernelItem) -> u64 {
+        let bytes = self.kernel[node][item as usize].load(Ordering::Relaxed);
+        (bytes as i64).max(0) as u64
     }
 
     /// What `row` of [`NODE_EVENTS`] counts on all nodes.
@@ -2074,8 +2160,15 @@ impl MemoryState {
             anon(nid).saturating_sub(self.swap_cache_only(nid))
         });
         line("file", &|nid| file_only(nid) + shmem(nid));
-        for key in ["kernel_stack", "pagetables", "sec_pagetables"] {
-            line(key, &|_| 0);
+        for item in [
+            KernelItem::Stack,
+            KernelItem::PageTables,
+            KernelItem::SecPageTables,
+            KernelItem::Vmalloc,
+        ] {
+            line(KERNEL_ROWS[item as usize], &|nid| {
+                self.node_kernel(nid, item)
+            });
         }
         line("shmem", &shmem);
         for (row, key) in FILE_USES.iter().enumerate() {
@@ -2100,9 +2193,12 @@ impl MemoryState {
         line("unevictable", &|nid| {
             shmem(nid) + lists(nid, 0)[2] + lists(nid, 1)[2]
         });
-        for key in NUMA_ZERO_TAIL {
-            line(key, &|_| 0);
+        for item in [KernelItem::SlabReclaimable, KernelItem::SlabUnreclaimable] {
+            line(KERNEL_ROWS[item as usize], &|nid| {
+                self.node_kernel(nid, item)
+            });
         }
+        line("hugetlb", &|_| 0);
         for (row, (key, _)) in NODE_EVENTS.iter().enumerate() {
             line(key, &|nid: usize| {
                 self.node_events[nid][row].load(Ordering::Relaxed)

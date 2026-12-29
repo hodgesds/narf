@@ -430,6 +430,9 @@ unsafe fn alloc_or_request(
             break ptr;
         }
     };
+    if crate::reclaim::node_reclaim_enabled() {
+        crate::reclaim::make_room_for_heap();
+    }
     if !ptr.is_null() && !ptr_aligned(ptr, layout) {
         // A backend returning a misaligned block is corrupt;
         // handing it out is UB for the caller and freeing it is

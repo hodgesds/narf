@@ -64,6 +64,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 use core::task::{Context, Poll, Waker};
 use narf_lib::tcb_arena::{TcbArc, TcbBox};
 
+use narf_memory::kmem::{KernelItem, KernelPages};
 use narf_memory::kstack::KernelStack;
 
 #[cfg(target_arch = "aarch64")]
@@ -347,6 +348,41 @@ fn try_acquire_kernel_stack_in_domain(
             | narf_memory::kstack::KstackError::BadDomain,
         ) => try_acquire_kernel_stack(stack_bytes),
         Err(e) => Err(e),
+    }
+}
+
+/// The options of the task that a thread of a program is.
+pub(crate) fn user_task_options() -> crate::StackfulOptions {
+    crate::StackfulOptions {
+        no_preempt: true,
+        user_preempt: true,
+        // The task's kernel-side work (syscall traps, ABI ring
+        // dispatch) runs in USERSPACE_K — the same value the
+        // authority is initialized with below, so
+        // `current_domain()` and dispatch agree.
+        domain: narf_lib::id::DomainId::USERSPACE_K,
+        ..Default::default()
+    }
+}
+
+/// The kernel stack of a thread that `fork` or `clone` is to make
+/// (`alloc_thread_stack_node`). The memory cgroup of the task that makes it is charged
+/// for it until the thread is gone, or this is dropped.
+#[derive(Debug)]
+pub struct UserStack {
+    stack: KernelStack,
+    memory: KernelPages,
+}
+
+impl UserStack {
+    /// `None` when there is no memory, or no room below a `memory.max` after reclaim: the
+    /// call fails with `ENOMEM`. Call it with no lock held; it may sleep.
+    pub fn new() -> Option<Self> {
+        let opts = user_task_options();
+        let stack = try_acquire_kernel_stack_in_domain(opts.stack_bytes, opts.domain).ok()?;
+        let pages = stack.len().div_ceil(narf_memory::PAGE_SIZE as usize) as u32;
+        let memory = KernelPages::charge(KernelItem::Stack, stack.node(), pages)?;
+        Some(Self { stack, memory })
     }
 }
 
@@ -3441,6 +3477,8 @@ pub struct KernelTask {
     /// Per-task kernel stack: a guarded vmapped [`KernelStack`] (unmapped VA
     /// below and above). Size captured at `new()` time; stacks don't grow.
     stack: KernelStack,
+    /// Who is charged for the stack, until the task is gone (`exit_task_stack_account`).
+    stack_memory: KernelPages,
     /// Set only on the RCU-confirmed-dead reclaim path
     /// (`StackfulAdapter::drop`). When set, `Drop` returns `stack` to the
     /// per-CPU stack cache for reuse; when clear (a `KernelTask` freed by any
@@ -3792,6 +3830,7 @@ impl KernelTask {
             callback: crate::callback_state::CallbackState::new(),
             future: crate::tcb::ArenaFuture::new(future),
             stack,
+            stack_memory: KernelPages::NONE,
             // Default: free the stack to the buddy on drop. Set true only on
             // the RCU reclaim path, which is the sole point the stack is
             // provably unreferenced and thus safe to recycle.
@@ -6902,15 +6941,25 @@ impl StackfulAdapter {
         me
     }
 
+    /// The thread of a program for `future`, on `stack` or, if the kernel starts it by
+    /// itself, on one that nobody is charged for.
     pub(crate) fn with_user_scheduling<F>(
         future: F,
-        opts: crate::StackfulOptions,
+        stack: Option<UserStack>,
         control: TcbArc<crate::user_policy::UserControl>,
     ) -> Self
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let mut adapter = Self::with_options(future, opts);
+        let opts = user_task_options();
+        let mut adapter = match stack {
+            Some(UserStack { stack, memory }) => {
+                let mut task = KernelTask::on_stack(future, stack);
+                task.stack_memory = memory;
+                Self::configured(task, opts)
+            }
+            None => Self::with_options(future, opts),
+        };
         adapter.inner.user_scheduling = Some(control);
         adapter
     }
