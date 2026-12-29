@@ -3471,7 +3471,8 @@ fn smoke_drm_setcrtc_with_fb_succeeds() -> TestResult {
     let fb_id = {
         let ms = crate::drm_registry::mode_state(idx).unwrap();
         let card = ms.lock();
-        card.framebuffers.iter().next().map(|f| f.id).unwrap_or(0)
+        let first = card.framebuffers.iter().next().map(|f| f.id);
+        first.unwrap_or(0)
     };
     if fb_id == 0 {
         return TestResult::Fail("no framebuffer registered");
