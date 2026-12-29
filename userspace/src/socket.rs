@@ -12553,7 +12553,7 @@ impl SocketFile {
                             return SocketOpResult::Err(SockError::WouldBlock);
                         }
                         if let SocketState::UnixConnected { local_addr, .. } =
-                            &mut *server_end.state.lock()
+                            &mut *server_end.state.lock_nested(1)
                         {
                             *local_addr = Some(addr.clone());
                         }
@@ -12924,15 +12924,18 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(lid) {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        *child.options.lock() = self.options.lock().clone();
-                        child.options.lock().ext.forget_groups();
+                        let mut options = self.options.lock().clone();
+                        options.ext.forget_groups();
+                        *child.options.lock() = options;
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
-                        if let Some(namespace) = self.net_namespace.lock().clone() {
+                        let namespace = self.net_namespace.lock().clone();
+                        #[cfg(feature = "container")]
+                        if let Some(namespace) = namespace {
                             child.set_net_namespace(namespace);
                         }
                         // `inet_csk_accept` hands back the child sock whose
@@ -13991,6 +13994,9 @@ impl SocketFile {
                 // exactly `recv(fd, NULL, 0, MSG_PEEK|MSG_TRUNC)`, which
                 // `sd-device-monitor` calls before every real receive.
                 let peek = flags & MSG_PEEK != 0;
+                // Those who wait for room wake as this is dropped, after the
+                // state, which is declared after it, is unlocked.
+                let mut wake_senders = send_room::SendWaiters::default();
                 let mut state = self.state.lock();
                 if let SocketState::UnixDgram {
                     inbox,
@@ -14072,7 +14078,7 @@ impl SocketFile {
                         }
                         // `unix_dgram_recvmsg` wakes `u->peer_wait`.
                         if inbox.len() <= self.dgram_backlog as usize {
-                            send_waiters.wake();
+                            core::mem::swap(&mut wake_senders, send_waiters);
                         }
                         // Stash this record's ancillary data against the
                         // RECEIVING TASK so a concurrent receiver's dequeue
@@ -14130,6 +14136,7 @@ impl SocketFile {
                 }
                 if mask & (RCV_SHUTDOWN as u8) != 0 {
                     let mut discarded = VecDeque::new();
+                    let mut wake_senders = send_room::SendWaiters::default();
                     let mut state = self.state.lock();
                     if let SocketState::UnixDgram {
                         inbox,
@@ -14138,10 +14145,11 @@ impl SocketFile {
                     } = &mut *state
                     {
                         discarded = core::mem::take(inbox);
-                        // They find the shutdown.
-                        send_waiters.wake();
+                        wake_senders = core::mem::take(send_waiters);
                     }
                     drop(state);
+                    // They find the shutdown.
+                    drop(wake_senders);
                     // Closes the files in it, so not under the lock.
                     drop(discarded);
                     self.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -14301,8 +14309,9 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(listen_id) {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        *child.options.lock() = self.options.lock().clone();
-                        child.options.lock().ext.forget_groups();
+                        let mut options = self.options.lock().clone();
+                        options.ext.forget_groups();
+                        *child.options.lock() = options;
                         // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
@@ -14310,7 +14319,9 @@ impl SocketFile {
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
-                        if let Some(namespace) = self.net_namespace.lock().clone() {
+                        let namespace = self.net_namespace.lock().clone();
+                        #[cfg(feature = "container")]
+                        if let Some(namespace) = namespace {
                             child.set_net_namespace(namespace);
                         }
                         // v4-mapped for an IPv4 connection.
@@ -15212,7 +15223,8 @@ impl Drop for SocketFile {
                 narf_net::netlink_generic::notify_release(self.net_ns_id(), portid);
             }
         }
-        if let Some(echo) = self.icmp_echo.lock().socket.take() {
+        let echo = self.icmp_echo.lock().socket.take();
+        if let Some(echo) = echo {
             narf_net::icmp_sock::icmp_echo_close(&echo);
         }
         if let SocketState::Packet { sock } = &*self.state.lock() {

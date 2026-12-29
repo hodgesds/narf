@@ -406,14 +406,14 @@ unsafe fn alloc_once_or_request(
         // handing it out is UB for the caller and freeing it is
         // UB for the backend, so leak it and report failure.
         crate::reclaim::request_reclaim(node, background_reclaim_target(layout.size()));
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
         return core::ptr::null_mut();
     }
     if ptr.is_null() {
         crate::reclaim::request_reclaim(node, background_reclaim_target(layout.size()));
         // Most callers turn this null into a "memory allocation failed"
         // panic with nothing else on the console; say where memory was.
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
     }
     ptr
 }
@@ -878,9 +878,10 @@ unsafe impl GlobalAlloc for BumpAllocator {
             // reclaim — each can spin on a lock the interrupted
             // context holds (the `pt_lock` -> alloc -> reclaim ->
             // domain-unmap cycle is the concrete instance). A
-            // atomic miss returns null and publishes background
-            // reclaim; it never retries, grows, blocks on a lock, or
-            // reports through the console from atomic context. This
+            // atomic miss returns null, publishes background reclaim
+            // and is reported, which never waits for the console
+            // (Linux `warn_alloc` reports `GFP_ATOMIC` too); it never
+            // retries or blocks on a lock. This
             // is the backstop for every Box/Vec allocated under a
             // spinlock anywhere in the tree: no caller sweep can be
             // complete enough to replace it.
@@ -888,11 +889,13 @@ unsafe impl GlobalAlloc for BumpAllocator {
                 // A misaligned magazine block leaks and reads as a
                 // miss, exactly as on the sleepable path.
                 Some(p) if ptr_aligned(p.as_ptr(), layout) => p.as_ptr(),
-                _ => {
+                miss => {
                     crate::reclaim::request_reclaim(
                         crate::frame::current_cpu_node(),
                         background_reclaim_target(layout.size()),
                     );
+                    let block = miss.map_or(core::ptr::null_mut(), core::ptr::NonNull::as_ptr);
+                    crate::frame::report_allocation_failure(layout, block);
                     core::ptr::null_mut()
                 }
             };

@@ -13,7 +13,8 @@
 //!
 //! * [`heap`] — the module's `#[global_allocator]`, over the kernel heap.
 //! * [`console`] — whole-line console output ([`printkln!`]).
-//! * [`sync`] — a spin lock whose guard is `!Send` and an async mutex.
+//! * [`sync`] — a spin lock and a sleeping lock whose guards are `!Send`, and an
+//!   async mutex.
 //! * [`time`] — the monotonic clock, deadlines and sleep futures.
 //! * [`exec`] — an executor for the module's own futures.
 //! * [`param`] — the module's load parameters (`.narf_kparams`, overridden

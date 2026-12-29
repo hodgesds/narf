@@ -70,8 +70,8 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::spi_mem::{SpiMem, SpiMemOp};
 use crate::{
@@ -796,18 +796,19 @@ fn set_feature(mem: &mut dyn SpiMem, reg: u8, val: u8) -> Result<(), MtdError> {
 /// idle and return the last status read.
 fn wait(mem: &mut dyn SpiMem) -> Result<u8, MtdError> {
     let deadline = narf_time::Deadline::after_us(WAITRDY_TIMEOUT_US);
-    loop {
-        let timed_out = deadline.expired();
-        let status = get_feature(mem, REG_STATUS)?;
-        if status & STATUS_BUSY == 0 {
-            return Ok(status);
-        }
-        if timed_out {
-            narf_console::klog!("spi-nand: operation timed out");
-            return Err(MtdError::Io);
-        }
-        core::hint::spin_loop();
+    let mut status = Ok(STATUS_BUSY);
+    let over = narf_scheduler::responsive_spin_until(
+        || {
+            status = get_feature(mem, REG_STATUS);
+            !matches!(status, Ok(status) if status & STATUS_BUSY != 0)
+        },
+        deadline,
+    );
+    if !over {
+        narf_console::klog!("spi-nand: operation timed out");
+        return Err(MtdError::Io);
     }
+    status
 }
 
 /// `spinand_reset_op()` and the wait after it.
@@ -985,63 +986,6 @@ struct ChipState {
     bbt: Vec<Option<BbtEntry>>,
 }
 
-/// Spin lock around the chip (the `spinand->lock` mutex), with
-/// interrupts left on since programs and erases poll for
-/// milliseconds.
-struct ChipLock {
-    busy: AtomicBool,
-    state: UnsafeCell<ChipState>,
-}
-
-// SAFETY: `state` is only reached through `ChipGuard`, which `busy`
-// makes exclusive, and `ChipState` is `Send`.
-unsafe impl Sync for ChipLock {}
-
-struct ChipGuard<'a>(&'a ChipLock);
-
-impl ChipLock {
-    fn lock(&self) -> ChipGuard<'_> {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        ChipGuard(self)
-    }
-}
-
-impl core::ops::Deref for ChipGuard<'_> {
-    type Target = ChipState;
-    fn deref(&self) -> &ChipState {
-        // SAFETY: the guard holds `busy`, so no `&mut` exists.
-        unsafe { &*self.0.state.get() }
-    }
-}
-
-impl core::ops::DerefMut for ChipGuard<'_> {
-    fn deref_mut(&mut self) -> &mut ChipState {
-        // SAFETY: the guard holds `busy`, so this is the only
-        // reference to `state` while it lives.
-        unsafe { &mut *self.0.state.get() }
-    }
-}
-
-impl Drop for ChipGuard<'_> {
-    fn drop(&mut self) {
-        self.0.busy.store(false, Ordering::Release);
-    }
-}
-
-impl core::fmt::Debug for ChipLock {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ChipLock")
-            .field("busy", &self.busy.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
-    }
-}
-
 impl ChipState {
     /// `spinand_select_target()`.
     fn select_target(&mut self, info: &SpinandInfo, target: u32) -> Result<(), MtdError> {
@@ -1088,7 +1032,8 @@ impl ChipState {
 /// A SPI NAND chip as an MTD master (`struct spinand_device`).
 #[derive(Debug)]
 pub struct SpiNand {
-    chip: ChipLock,
+    /// The `spinand->lock` mutex: programs and erases poll for milliseconds.
+    chip: DeviceLock<ChipState>,
     id: [u8; SPINAND_MAX_ID_LEN],
     manufacturer: &'static Manufacturer,
     info: &'static SpinandInfo,
@@ -1941,10 +1886,7 @@ pub fn new_device_with_chip(
         bitflip_threshold: (strength * 3).div_ceil(4),
     };
     let nand = Arc::new(SpiNand {
-        chip: ChipLock {
-            busy: AtomicBool::new(false),
-            state: UnsafeCell::new(st),
-        },
+        chip: DeviceLock::new(st),
         id,
         manufacturer,
         info,

@@ -361,7 +361,9 @@ impl SocketFile {
             child.set_device_option(dev);
         }
         #[cfg(feature = "container")]
-        if let Some(namespace) = self.net_namespace.lock().clone() {
+        let namespace = self.net_namespace.lock().clone();
+        #[cfg(feature = "container")]
+        if let Some(namespace) = namespace {
             child.set_net_namespace(namespace);
         }
         child

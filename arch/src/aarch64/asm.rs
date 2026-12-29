@@ -29,6 +29,7 @@ pub unsafe fn disable_interrupts() {
 /// prepared for IRQ delivery once the I-bit clears.
 #[inline(always)]
 pub unsafe fn enable_interrupts() {
+    narf_lib::lockdep::irqs_on();
     compiler_fence(Ordering::SeqCst);
     // SAFETY: DAIFCLR with I-bit (0x2) unmasks IRQs.
     unsafe {

@@ -1149,6 +1149,7 @@ dependencies = [
  "narf-firmware-fdt",
  "narf-kernel-test",
  "narf-lib",
+ "narf-scheduler",
 ]
 
 [[package]]
@@ -3048,6 +3049,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-regulator",
+ "narf-scheduler",
  "narf-time",
 ]
 

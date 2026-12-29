@@ -4813,7 +4813,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         volume
             .view_read_only
             .store(self.view_read_only(), core::sync::atomic::Ordering::Release);
-        *volume.mount_options.lock() = self.mount_options.lock().clone();
+        let options = self.mount_options.lock().clone();
+        *volume.mount_options.lock() = options;
         volume
     }
 
