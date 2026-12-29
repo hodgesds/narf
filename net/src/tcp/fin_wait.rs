@@ -55,6 +55,7 @@ pub(super) fn fin_acked(arc: &SharedTcb, hdr: &TcpHeader, payload_len: usize) ->
     let rest = {
         let mut t = arc.lock();
         t.state = TcpState::FinWait2;
+        t.neigh.confirm();
         if !t.orphan {
             return false;
         }

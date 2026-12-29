@@ -301,11 +301,11 @@ impl CcState {
         self.mss = mss.max(1);
     }
 
-    /// The path takes segments of `mss` bytes only. Linux counts the windows
+    /// The path takes segments of `mss` bytes. Linux counts the windows
     /// in segments and leaves them alone: "we do not increase amount of _data_
     /// in network, but units changed and effective cwnd/ssthresh really reduced
     /// now" (`tcp_simple_retransmit`). In bytes that is the same share of each.
-    pub fn shrink_mss(&mut self, mss: u32) {
+    pub fn scale_mss(&mut self, mss: u32) {
         let old = self.mss;
         self.set_mss(mss);
         let new = self.mss;
