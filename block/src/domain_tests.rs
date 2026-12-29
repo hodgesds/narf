@@ -42,14 +42,12 @@ fn image() -> Vec<u8> {
     image
 }
 
-/// A read-only disk with the bytes of [`image`].
+/// A read-only disk with the bytes of [`image`]. They are shared memory, as a
+/// driver's buffers are.
 struct ImageDisk(Vec<u8>);
 
-impl ImageDisk {
-    /// In shared memory, as the driver of a disk has to make it.
-    fn new() -> Arc<Self> {
-        with_shared_alloc(|| Arc::new(Self(image())))
-    }
+fn image_disk() -> Arc<ImageDisk> {
+    with_shared_alloc(|| Arc::new(ImageDisk(image())))
 }
 
 impl BlockDeviceSync for ImageDisk {
@@ -57,21 +55,23 @@ impl BlockDeviceSync for ImageDisk {
         512
     }
     fn capacity(&self) -> u64 {
-        (self.0.len() / 512) as u64
+        self.0.len() as u64 / 512
     }
-    fn read(&self, lba: u64, n_blocks: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
-        let start = lba as usize * 512;
-        let len = usize::from(n_blocks) * 512;
-        match (self.0.get(start..start + len), out.get_mut(..len)) {
-            (Some(from), Some(to)) => {
-                to.copy_from_slice(from);
-                Ok(())
-            }
-            _ => Err(BlockIoError::OutOfRange),
-        }
+    fn read(&self, lba: u64, n: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
+        let from = lba as usize * 512;
+        let len = usize::from(n) * 512;
+        let bytes = self
+            .0
+            .get(from..from + len)
+            .ok_or(BlockIoError::OutOfRange)?;
+        out[..len].copy_from_slice(bytes);
+        Ok(())
     }
     fn write(&self, _lba: u64, _n: u16, _data: &[u8]) -> Result<(), BlockIoError> {
         Err(BlockIoError::ReadOnly)
+    }
+    fn is_read_only(&self) -> bool {
+        true
     }
 }
 
@@ -81,7 +81,7 @@ fn smoke_disk_of_a_driver() -> TestResult {
     const DISK: &str = "domsd0";
     {
         let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_1);
-        crate::register_block_device(DISK, ImageDisk::new());
+        crate::register_block_device(DISK, image_disk());
         let Some(disk) = crate::find_block_device(DISK) else {
             return TestResult::Fail("the disk is not there");
         };
@@ -268,7 +268,7 @@ kernel_test_in!("block/domains", smoke_request_is_finished_elsewhere);
 /// system call, which also drops the last reference to it.
 fn smoke_mapped_table_of_another_domain() -> TestResult {
     const DISK: &str = "domsd2";
-    crate::register_block_device(DISK, ImageDisk::new());
+    crate::register_block_device(DISK, image_disk());
     let entry = crate::block_devices()
         .into_iter()
         .find(|entry| entry.name == DISK);
