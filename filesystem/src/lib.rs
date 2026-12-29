@@ -1576,6 +1576,12 @@ pub trait IoctlContext: Sync {
     fn address_space_identity(&self) -> Option<u64> {
         None
     }
+    /// The first address in `[start, end)` where the calling process has
+    /// anything mapped (Linux `drm_gpusvm_find_vma_start`). The default has no
+    /// address space.
+    fn next_mapped(&self, _start: u64, _end: u64) -> Option<u64> {
+        None
+    }
     /// Linux `mmgrab(current->mm)` for a driver that mirrors the calling
     /// process's address space into a device (`drm_gpusvm_init`'s
     /// `gpusvm->mm`): a hold that pins and watches that address space later

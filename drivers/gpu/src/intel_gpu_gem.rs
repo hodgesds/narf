@@ -243,11 +243,24 @@ fn userptr_range_ok(user_ptr: u64, user_size: u64) -> bool {
         .is_some_and(|end| end <= USER_VA_LIMIT)
 }
 
-/// A requester mapping pins both an import and its exporter. Keeping an Arc
-/// alone does not prevent an in-place placement move from freeing old pages.
+/// Holds the pages of an object, and of the exporter of an import, in place: no
+/// move and no purge while it lives. Keeping an Arc alone does not prevent an
+/// in-place placement move from freeing old pages.
 #[derive(Debug)]
-struct DmaPlacementPin(Vec<narf_lib::tcb_arena::TcbArc<GemObject>>);
-impl Drop for DmaPlacementPin {
+pub(crate) struct PlacementPin(Vec<narf_lib::tcb_arena::TcbArc<GemObject>>);
+impl PlacementPin {
+    /// Moves and purges look at the pins with `_gate` held, too.
+    fn new(
+        owners: Vec<narf_lib::tcb_arena::TcbArc<GemObject>>,
+        _gate: &narf_lib::sync::IrqSafeSpinLockGuard<'_, ()>,
+    ) -> Self {
+        for object in &owners {
+            object.dma_pins.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(owners)
+    }
+}
+impl Drop for PlacementPin {
     fn drop(&mut self) {
         for object in &self.0 {
             object.dma_pins.fetch_sub(1, Ordering::AcqRel);
@@ -1057,6 +1070,35 @@ impl GemObject {
         Ok(list)
     }
 
+    /// `count` pages of [`Self::pages`] from the one numbered `first`, or as many
+    /// as there are.
+    pub(crate) fn page_range(&self, first: u64, count: u64) -> Result<Vec<u64>, FsError> {
+        let first = usize::try_from(first).map_err(|_| FsError::InvalidData)?;
+        let count = usize::try_from(count).map_err(|_| FsError::OutOfMemory)?;
+        let mut list = Vec::new();
+        list.try_reserve_exact(count)
+            .map_err(|_| FsError::OutOfMemory)?;
+        // No more than there is room for: the backing's lock is held.
+        list.extend(self.pages().skip(first).take(count));
+        Ok(list)
+    }
+
+    /// What a [`PlacementPin`] of this object holds.
+    fn placement_owners(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+    ) -> Vec<narf_lib::tcb_arena::TcbArc<Self>> {
+        let mut owners = alloc::vec![this.clone()];
+        if let Some(import) = &this.import {
+            owners.push(import.exporter_object().clone());
+        }
+        owners
+    }
+
+    pub(crate) fn pin_placement(this: &narf_lib::tcb_arena::TcbArc<Self>) -> PlacementPin {
+        let owners = Self::placement_owners(this);
+        PlacementPin::new(owners, &RESERVATIONS.lock())
+    }
+
     /// A private requester mapping of system/WC/USERPTR backing. The list
     /// owns this object, so failed invalidation retains the backing and pins.
     /// CPU readers continue using `pages`/the WC or USERPTR CPU view.
@@ -1067,11 +1109,13 @@ impl GemObject {
         dma: &narf_io::DmaDevice,
     ) -> Result<Arc<narf_io::sg::PageList>, FsError> {
         // The size is the caller's, so this comes before any lock.
-        let mut pages = this.page_list_buffer()?;
+        let mut pages: Vec<narf_memory::PhysAddr> = this.page_list_buffer()?;
+        let room = pages.capacity();
+        let owners = Self::placement_owners(this);
         let pin = {
             // Placement commits also take RESERVATIONS and check dma_pins.
-            // Snapshot and pin before releasing it; map/invalidate outside it.
-            let _reservation = RESERVATIONS.lock();
+            // Pin before releasing it; snapshot/map/invalidate outside it.
+            let reservation = RESERVATIONS.lock();
             if this.is_vram()
                 || (narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain
                     && this
@@ -1081,18 +1125,28 @@ impl GemObject {
             {
                 return Err(FsError::Unsupported);
             }
-            let mut owners = alloc::vec![this.clone()];
-            if let Some(import) = &this.import {
-                owners.push(import.exporter_object().clone());
-            }
-            for object in &owners {
-                object.dma_pins.fetch_add(1, Ordering::AcqRel);
-            }
-            let pin = DmaPlacementPin(owners);
-            let room = pages.capacity();
-            pages.extend(this.pages().map(narf_memory::PhysAddr::new).take(room));
-            pin
+            PlacementPin::new(owners, &reservation)
         };
+        // The pages of an import can be installed anew at any time, so they come
+        // in one go; all others stay, and the lock is not held for long.
+        let step = if this.is_imported() {
+            room
+        } else {
+            room.min(4096)
+        };
+        loop {
+            let found = pages.len();
+            let left = step.min(room - found);
+            pages.extend(
+                this.pages()
+                    .skip(found)
+                    .take(left)
+                    .map(narf_memory::PhysAddr::new),
+            );
+            if pages.len() == found || pages.len() == room {
+                break;
+            }
+        }
         if pages.len() as u64 * PAGE != this.size || pages.is_empty() {
             return Err(FsError::WouldBlock);
         }

@@ -65,6 +65,36 @@ impl Drop for SystemPages {
     }
 }
 
+/// ENOMEM where free memory is down to what the kernel keeps for itself. For work
+/// whose small allocations cannot fail while a program decides on their number.
+pub(crate) fn check_reserve() -> Result<(), FsError> {
+    let frame = alloc_frame_above_min().map_err(|_| FsError::OutOfMemory)?;
+    free_frame(frame);
+    Ok(())
+}
+
+/// Waits for memory between the tries of something that ran out of it.
+#[derive(Debug, Default)]
+pub(crate) struct Reclaim {
+    waits: u32,
+}
+
+impl Reclaim {
+    /// Come back for another try, or with ENOMEM after [`RECLAIM_WAITS`]. Call it
+    /// with no lock held that spins.
+    pub(crate) async fn wait(&mut self) -> Result<(), FsError> {
+        if self.waits == RECLAIM_WAITS {
+            return Err(FsError::OutOfMemory);
+        }
+        self.waits += 1;
+        if shrink(BATCH) == 0 {
+            // The refusal has asked for reclaim.
+            narf_time::sleep_ms(RECLAIM_WAIT_MS).await;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn free_all(frames: TcbChunks<PhysFrame>) {
     for frame in frames {
         free_frame(frame);

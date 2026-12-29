@@ -435,6 +435,12 @@ fn smoke_xe_svm_option_off_refusal_and_mirror_bind_admission() -> TestResult {
             Ok(0)
         );
         assert_eq!(user.pin_calls.load(Relaxed), 4);
+        // What follows a hole is a step away, however long the hole is, and a
+        // read-only page behind it is refused as below.
+        assert_eq!(
+            bind_ops(&file, &info, &user, fault, &[prefetch(0x5000, 0x2000)]),
+            Err(FsError::OperationNotPermitted)
+        );
         // A writable mirror over the read-only page: find_or_insert's -EPERM.
         assert_eq!(
             bind_ops(&file, &info, &user, fault, &[prefetch(0x6000, 0x1000)]),
@@ -941,7 +947,7 @@ fn smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation() -> TestResult {
         Ok(WalkOutcome::Mapped(0x2_0000_0000))
     );
     assert_eq!(
-        tables.rebind(&mut memory, 0x4000, Rebind::Null, 2, true),
+        tables.rebind_null_pages(&mut memory, 0x4000, 1, 2),
         Ok(true)
     );
     assert_eq!(tables.translate(&memory, 0x4000), Ok(WalkOutcome::Null));
@@ -1402,8 +1408,7 @@ fn smoke_xe_madvise_args_split_zap_and_autoreset() -> TestResult {
     user.space
         .map_region(cpu_vma(0x18_0000, RegionPerms::READ | RegionPerms::WRITE))
         .unwrap();
-    svm.prefetch(&vm, &state, 0x18_0000, 0x1000, 0, &user)
-        .unwrap();
+    narf_scheduler::block_on_spin(svm.prefetch(&vm, &state, 0x18_0000, 0x1000, 0, &user)).unwrap();
     assert!(svm.has_mapping(0x18_0000, 0x18_1000));
     user.space
         .punch_fixed(VirtAddr::new(0x18_0000), 4096)
@@ -1591,7 +1596,7 @@ fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
     advise(&mut state, preferred(0)).unwrap();
     assert_eq!(advise(&mut state, preferred(3)), Err(FsError::NotFound));
     // PREFETCH to region 1 (VRAM): prefetch_ranges collects system pages.
-    svm.prefetch(&vm, &state, CPU, 0x1000, 1, &user).unwrap();
+    narf_scheduler::block_on_spin(svm.prefetch(&vm, &state, CPU, 0x1000, 1, &user)).unwrap();
     let range = svm.range_mapping(CPU).expect("prefetched range");
     assert!(!range.object.as_ref().unwrap().is_vram());
     // Atomic faults: DRM_XE_ATOMIC_CPU is -EACCES on a dGPU; under DEVICE

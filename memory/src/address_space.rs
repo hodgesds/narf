@@ -12860,6 +12860,27 @@ impl AddressSpace {
         huge || self.regions.lock().overlapping(lo, hi).next().is_some()
     }
 
+    /// The first address in `[lo, hi)` that lies in a mapping, ordinary or
+    /// hugetlb (`find_vma`). `None` where there is no mapping.
+    pub fn next_mapped(&self, lo: u64, hi: u64) -> Option<u64> {
+        let huge = self
+            .huge_regions
+            .lock()
+            .iter()
+            .filter(|region| {
+                region.base.as_u64() < hi && lo < region.base.as_u64().saturating_add(region.len)
+            })
+            .map(|region| region.base.as_u64())
+            .min();
+        let regular = self
+            .regions
+            .lock()
+            .overlapping(lo, hi)
+            .next()
+            .map(|region| region.base.as_u64());
+        huge.into_iter().chain(regular).min().map(|at| at.max(lo))
+    }
+
     /// End of the contiguous mapped prefix across ordinary and explicit
     /// hugetlb VMAs. Hugetlb is a successful no-op for mlock fixup, but still
     /// fills coverage so a mixed regular/huge range is not reported as a hole.

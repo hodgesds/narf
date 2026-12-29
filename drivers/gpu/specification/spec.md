@@ -1890,8 +1890,12 @@ prepares a replacement mapping set without mutating the published VM, waits for
 its prior GPU users and then commits under an async VM mutex. Cancelled waits,
 bad vectors and failed user-fence copyout preserve the prior mapping set and
 do not publish output syncobjs. Zero-bind barriers support syncobj ordering.
-Limits are 4096 operations/mappings and 512 MiB of materialized VA per VM;
-scratch NULL intervals do not allocate one table per virtual page.
+How much a VM maps is limited by its address space and by memory. A sparse (NULL)
+range takes one page-table entry for each aligned 2 MiB or 1 GiB
+(`xe_pt_hugepte_possible`), and none in a VM with scratch pages. A job's tables are
+built in steps between which others get the CPU, and one that finds no memory for
+them waits for reclaim as a buffer does. Until the job's fence is on its buffers a
+placement pin keeps their pages where the tables say.
 
 SCRATCH_PAGE uses a private root and three shared NULL scratch levels; mapping
 a real page copies only its path. Missing VA reads zero and discards writes.
@@ -2169,8 +2173,7 @@ progress at most, and is ENOMEM after that; no process is killed for it. The
 kernel's reclaim purges such objects as well (shrinker `intel-gem`). i915's pages
 are charged to the caller's memory cgroup as shmem; Xe's, which come from TTM in
 Linux, are not. A LINUX-GAP: idle objects that are still needed are not unbound
-and swapped out, so reclaim does what Linux does without swap. One job still maps
-at most 512 MiB (ENOMEM).
+and swapped out, so reclaim does what Linux does without swap.
 Creation-copy failure publishes no handle and releases its pages/accounting.
 GEM_CREATE_EXT follows i915_gem_create_ext_ioctl: flags other than
 NEEDS_CPU_ACCESS are EINVAL before the chain; NEEDS_CPU_ACCESS is EINVAL after
