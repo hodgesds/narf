@@ -15,6 +15,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from page import link
+
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[2]
 NOTICE = ("LICEN[CS]E*", "COPYING*", "COPYRIGHT*", "NOTICE*", "UNLICENSE*", "license-*")
@@ -166,11 +168,7 @@ def stage(args):
     name = digest.hexdigest()[:12]
     page = args.output / "index.html"
     text = page.read_text()
-    for path in build.iterdir():
-        text = text.replace(f'"./{path.name}"', f'"./{name}/{path.name}"')
-    if text.count(f'"./{name}/boot.js"') != 1 or text.count("</footer>") != 1:
-        raise SystemExit("check boot.js and the footer in index.html")
-    text = text.replace("</footer>", f'  <a href="./{name}/notice.html">Licenses and source</a>\n</footer>')
+    text = link(text, build, name)
     page.write_text(text)
     with ThreadPoolExecutor() as pool:
         list(pool.map(compress, [path for path in build.iterdir()

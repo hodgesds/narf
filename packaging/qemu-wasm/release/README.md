@@ -10,6 +10,7 @@ everything from pinned source and put both beside the demo.
 | `Dockerfile` | Builds QEMU Wasm with GLib, PCRE2, pixman, zlib and libffi. |
 | `busybox.sh` | Builds the guest's static BusyBox with musl. |
 | `stage.py` | Adds notices, the kernel's source with its crates, and compressed copies, among them a Brotli kernel that is two fifths smaller. Puts all but the page and the service worker in a directory named after its contents. |
+| `page.py` | Carries the page of another copy, with its images, over to a public copy. |
 | `narf.caddy` | Serves the result at `/narf` with Caddy. |
 | `check.py` | Checks a running server: redirect, headers, types, compression and caching. |
 

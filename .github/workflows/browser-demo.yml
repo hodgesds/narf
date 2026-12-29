@@ -202,8 +202,8 @@ jobs:
           (cd target && find narf-demo -type f ! -name index.html -print0 | sort -z &&
             printf 'narf-demo/index.html\0') |
             tar --create --file target/narf-demo.tar --owner=0 --group=0 --directory target --null --files-from=-
-          cp packaging/qemu-wasm/release/narf.caddy packaging/qemu-wasm/release/check.py target/
-          (cd target && sha256sum narf-demo.tar narf.caddy check.py | tee SHA256SUMS)
+          cp packaging/qemu-wasm/release/narf.caddy packaging/qemu-wasm/release/check.py packaging/qemu-wasm/release/page.py target/
+          (cd target && sha256sum narf-demo.tar narf.caddy check.py page.py | tee SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -212,6 +212,7 @@ jobs:
             target/narf-demo.tar
             target/narf.caddy
             target/check.py
+            target/page.py
             target/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
