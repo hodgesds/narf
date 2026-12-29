@@ -122,6 +122,7 @@ const WAYS: usize = 8;
 /// The table: what [`evicted`] says in the lower half, and in the upper one a part of the
 /// hash of the page. 0 is a free place.
 static TABLE: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut());
+/// How many places the table has, and any that is made. It is set once.
 static PLACES: AtomicUsize = AtomicUsize::new(0);
 
 /// Make the table, once there are pages of files to be cached. Without memory for it no
@@ -131,7 +132,13 @@ pub fn init() {
         return;
     }
     let pages = crate::frame::stats().total.max(WAYS);
+    // Two that make one at once may find different amounts of memory. The first says for
+    // both how many places there are, so that this fits whichever table stays.
     let places = 1usize << pages.ilog2();
+    let places = match PLACES.compare_exchange(0, places, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => places,
+        Err(there) => there,
+    };
     let bytes = places * core::mem::size_of::<AtomicU64>();
     let Some(table) = crate::vmalloc::valloc(bytes) else {
         return;
@@ -140,8 +147,6 @@ pub fn init() {
     // start of a page. All zeroes are valid `AtomicU64`s.
     unsafe { core::ptr::write_bytes(table.as_ptr(), 0, bytes) };
     let made = table.as_ptr().cast::<AtomicU64>();
-    // The size is the same for all who make one.
-    PLACES.store(places, Ordering::Relaxed);
     let null = core::ptr::null_mut();
     if (TABLE.compare_exchange(null, made, Ordering::Release, Ordering::Relaxed)).is_err() {
         // SAFETY: from `valloc` above with this size, and never published.
@@ -157,8 +162,8 @@ fn places_of(hash: u64) -> Option<(&'static [AtomicU64], u32)> {
     }
     let sets = PLACES.load(Ordering::Relaxed) / WAYS;
     let first = (hash as usize & (sets - 1)) * WAYS;
-    // SAFETY: the table is never freed once it is published, and has `sets * WAYS`
-    // places, a power of two.
+    // SAFETY: the table is never freed once it is published, and has `PLACES` places, a
+    // power of two that is at least `WAYS` and was there before it.
     let places = unsafe { core::slice::from_raw_parts(table.add(first), WAYS) };
     Some((places, (hash >> 32) as u32))
 }
