@@ -1857,9 +1857,8 @@ pub unsafe fn rewrite_4kb_scatter_range(
         let flags = flags_for(index, phys);
         if cached_pt.is_null() {
             // SAFETY: missing upper levels are created under the same guard.
-            if let Err(error) =
-                unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, Leaf::InRange) }
-            {
+            let mapped = unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, Leaf::InRange) };
+            if let Err(error) = mapped {
                 result = Err(error);
                 break;
             }
