@@ -154,8 +154,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// `s_last_orphan`, through the journal when it runs.
-    async fn set_last_orphan(&self, ino: u32) -> Result<(), FsError> {
-        narf_memory::context::nofs(self.set_last_orphan_in_scope(ino)).await
+    fn set_last_orphan(
+        &self,
+        ino: u32,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.set_last_orphan_in_scope(ino))
     }
 
     /// [`Self::set_last_orphan`], with reclaim kept out of filesystems.

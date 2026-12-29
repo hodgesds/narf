@@ -2510,7 +2510,16 @@ async fn commit_batch<B: BlockDevice + 'static>(
         .map(|(&id, t)| (id, t.base_root))
         .collect();
     let silent_losses = origin.silent_losses(batch.ops);
-    let result = commit_batch_inner(vol, batch, base_roots.clone(), write_out).await;
+    // Reclaim keeps out of filesystems meanwhile, as in all that builds or writes a commit.
+    // The scope is put around the call: a function of its own for it would have a copy of
+    // the whole future on its stack.
+    let result = narf_memory::context::nofs(commit_batch_inner(
+        vol,
+        batch,
+        base_roots.clone(),
+        write_out,
+    ))
+    .await;
     if let Err(error) = &result {
         use core::fmt::Write as _;
         let _ = writeln!(
@@ -2572,16 +2581,6 @@ async fn commit_batch<B: BlockDevice + 'static>(
 }
 
 async fn commit_batch_inner<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    batch: FsBatch,
-    rollback: Vec<(u64, (u64, u8))>,
-    write_out: bool,
-) -> Result<(), FsError> {
-    narf_memory::context::nofs(commit_batch_inner_in_scope(vol, batch, rollback, write_out)).await
-}
-
-/// [`commit_batch_inner`], with reclaim kept out of filesystems.
-async fn commit_batch_inner_in_scope<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     mut batch: FsBatch,
     rollback: Vec<(u64, (u64, u8))>,
@@ -6533,7 +6532,7 @@ fn commit_txn_with<'a, B: BlockDevice + 'static>(
     Box::pin(async move {
         commit_phase(1);
         let started = narf_time::now_cycles();
-        let result = commit_txn_inner(vol, gen, alloc, end, txn).await;
+        let result = narf_memory::context::nofs(commit_txn_inner(vol, gen, alloc, end, txn)).await;
         note_commit_time(gen, narf_time::now_cycles().saturating_sub(started));
         if let Err(error) = &result {
             use core::fmt::Write as _;
@@ -6565,17 +6564,6 @@ fn commit_txn_with<'a, B: BlockDevice + 'static>(
 }
 
 async fn commit_txn_inner<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    gen: u64,
-    alloc: Allocator,
-    end: CommitEnd,
-    txn: Txn,
-) -> Result<(), FsError> {
-    narf_memory::context::nofs(commit_txn_inner_in_scope(vol, gen, alloc, end, txn)).await
-}
-
-/// [`commit_txn_inner`], with reclaim kept out of filesystems.
-async fn commit_txn_inner_in_scope<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     gen: u64,
     mut alloc: Allocator,

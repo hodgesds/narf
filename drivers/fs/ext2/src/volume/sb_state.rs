@@ -412,8 +412,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `Drop`): the lock is released before the superblock write, so a
     /// writer starting in between would strand its transaction behind
     /// the cleared `RECOVER`.
-    pub(crate) async fn mark_clean(&self) -> Result<(), FsError> {
-        narf_memory::context::nofs(self.mark_clean_in_scope()).await
+    pub(crate) fn mark_clean(
+        &self,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.mark_clean_in_scope())
     }
 
     /// [`Self::mark_clean`], with reclaim kept out of filesystems.

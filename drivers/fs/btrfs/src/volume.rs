@@ -4927,9 +4927,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// What `work` allocates does not enter a filesystem to be had, since that may want
     /// the transaction (`GFP_NOFS`).
     pub(crate) async fn exclusive<T>(&self, work: impl core::future::Future<Output = T>) -> T {
-        let work = narf_memory::context::nofs(work);
         if self.txn_gate.closed_by_current() {
-            return work.await;
+            return narf_memory::context::nofs(work).await;
         }
         let upgrade = self
             .txn_gate
@@ -4940,8 +4939,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             // previous write-out first (`commit_txn_inner`), and a second
             // await before `work` would keep a third copy of it in every
             // caller's future.
+            // The scope is made here for the same reason.
             let _closed = self.txn_gate.close().await;
-            work.await
+            narf_memory::context::nofs(work).await
         };
         if let Some(upgrade) = upgrade {
             upgrade.step_in().await;
@@ -6052,7 +6052,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         match logged {
             (Ok(Logged::Nothing), _joined) => return Ok(()),
             (Ok(Logged::InLog { gen, transid }), joined) => {
-                let synced = crate::write::tree_log::sync_log(self, gen, transid).await;
+                // Whoever waits for the log is behind this one (`btrfs_sync_log`).
+                let synced = narf_memory::context::nofs(crate::write::tree_log::sync_log(
+                    self, gen, transid,
+                ))
+                .await;
                 drop(joined);
                 match synced {
                     Ok(true) => return Ok(()),
