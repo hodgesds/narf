@@ -205,7 +205,21 @@ fn clip_to_ram_floor(memory: &mut [Reservation]) -> usize {
 }
 
 /// Maximum number of normalized memory regions handed to the framekernel.
-pub const MAX_MEM_REGIONS: usize = 16;
+pub const MAX_MEM_REGIONS: usize = 64;
+
+/// Most RAM ranges taken from the EFI memory map. Below
+/// [`MAX_MEM_REGIONS`], so that the reservations have room to split them.
+const MAX_EFI_RAM_RANGES: usize = 48;
+
+/// Most pieces one RAM range may fall into, and most entries read from
+/// each devicetree list of ranges.
+const MAX_DT_RANGES: usize = 16;
+
+/// RAM before the reservations are cut out: the EFI memory map's usable
+/// ranges, or the devicetree's `/memory`. Static, as it is too large for
+/// the boot path's stack frames.
+static mut RAM_RANGES: [Reservation; MAX_EFI_RAM_RANGES] =
+    [Reservation { addr: 0, size: 0 }; MAX_EFI_RAM_RANGES];
 
 static mut MEMORY_MAP: [MemRegion; MAX_MEM_REGIONS] = [MemRegion {
     start: PhysAddr::new(0),
@@ -214,8 +228,9 @@ static mut MEMORY_MAP: [MemRegion; MAX_MEM_REGIONS] = [MemRegion {
 }; MAX_MEM_REGIONS];
 static mut MEMORY_MAP_LEN: usize = 0;
 
-/// The usable RAM the boot handoff gave the allocator: DT `/memory` minus
-/// every reservation (memblock after `early_init_fdt_scan_reserved_mem`).
+/// The usable RAM the boot handoff gave the allocator: the EFI memory map's
+/// usable ranges, or DT `/memory` on a boot without one, minus every
+/// reservation (memblock after `early_init_fdt_scan_reserved_mem`).
 /// Empty before `parse_raw` or when it failed.
 pub fn usable_memory_map() -> impl Iterator<Item = MemRegion> {
     // SAFETY: written once by `parse_raw` on the single-threaded boot path
@@ -524,6 +539,132 @@ fn store_efi_handoff(dtb: &[u8]) {
     }
 }
 
+/// `EFI_MEMORY_TYPE` values (UEFI 2.10 §7.2) of the regions that are RAM
+/// once `ExitBootServices` has run.
+const EFI_LOADER_CODE: u32 = 1;
+const EFI_LOADER_DATA: u32 = 2;
+const EFI_BOOT_SERVICES_CODE: u32 = 3;
+const EFI_BOOT_SERVICES_DATA: u32 = 4;
+const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+const EFI_ACPI_RECLAIM_MEMORY: u32 = 9;
+const EFI_PERSISTENT_MEMORY: u32 = 14;
+
+/// `EFI_MEMORY_SP`: memory the firmware wants left to a driver.
+const EFI_MEMORY_SP: u64 = 1 << 18;
+
+/// `efi_soft_reserve_enabled`: `EFI_MEMORY_SP` regions are set aside unless
+/// the command line has `efi=nosoftreserve` (`parse_efi_cmdline`).
+fn efi_soft_reserve(cmdline: &[u8]) -> bool {
+    !cmdline
+        .split(u8::is_ascii_whitespace)
+        .filter_map(|arg| arg.strip_prefix(b"efi="))
+        .flat_map(|options| options.split(|&b| b == b','))
+        .any(|option| option == b"nosoftreserve")
+}
+
+/// Whether the allocator may own the region: `is_usable_memory` without
+/// `EFI_ACPI_RECLAIM_MEMORY`, which `reserve_regions` keeps intact.
+fn efi_region_is_free(md: &narf_efi::runtime::EfiMemoryDescriptor, soft_reserve: bool) -> bool {
+    matches!(
+        md.memory_type,
+        EFI_LOADER_CODE
+            | EFI_LOADER_DATA
+            | EFI_BOOT_SERVICES_CODE
+            | EFI_BOOT_SERVICES_DATA
+            | EFI_CONVENTIONAL_MEMORY
+            | EFI_PERSISTENT_MEMORY
+    ) && md.attribute & narf_efi::memattr::EFI_MEMORY_WB != 0
+        && !(soft_reserve && md.attribute & EFI_MEMORY_SP != 0)
+}
+
+/// Collect the EFI memory map's usable RAM into `out`, joined where it
+/// touches and in address order; returns how many ranges there are.
+///
+/// On an EFI boot the firmware's map is the only description of RAM
+/// (`reserve_regions` drops what the devicetree's `/memory` said): `/memory`
+/// also covers the runtime services and the ACPI tables, which the firmware
+/// still uses. A map with more ranges than `out` holds keeps the largest.
+fn efi_ram_ranges(
+    map: &[narf_efi::runtime::EfiMemoryDescriptor],
+    soft_reserve: bool,
+    out: &mut [Reservation],
+) -> usize {
+    let mut len = 0;
+    for md in map {
+        if !efi_region_is_free(md, soft_reserve) {
+            continue;
+        }
+        let mut start = md.physical_start;
+        let Some(mut end) = start.checked_add(md.byte_len()) else {
+            continue;
+        };
+        if start == end {
+            continue;
+        }
+        let mut i = 0;
+        while i < len {
+            let other_end = out[i].addr + out[i].size;
+            if start <= other_end && out[i].addr <= end {
+                start = start.min(out[i].addr);
+                end = end.max(other_end);
+                len -= 1;
+                out[i] = out[len];
+                // The grown range may reach one already passed.
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        let range = Reservation {
+            addr: start,
+            size: end - start,
+        };
+        if len < out.len() {
+            out[len] = range;
+            len += 1;
+        } else if let Some(smallest) = out.iter_mut().min_by_key(|r| r.size) {
+            if smallest.size < range.size {
+                *smallest = range;
+            }
+        }
+    }
+    out[..len].sort_unstable_by_key(|r| r.addr);
+    len
+}
+
+/// Add the ACPI tables' regions to the map: RAM (`memblock_add`) that no one
+/// may allocate (`memblock_reserve`). They only serve the kernel's record of
+/// what is RAM, so one that does not fit is left out.
+fn append_acpi_reclaim(
+    map: &[narf_efi::runtime::EfiMemoryDescriptor],
+    out: &mut [MemRegion],
+    out_len: &mut usize,
+) {
+    for md in map {
+        if md.memory_type != EFI_ACPI_RECLAIM_MEMORY
+            || md.attribute & narf_efi::memattr::EFI_MEMORY_WB == 0
+        {
+            continue;
+        }
+        let (start, len) = (md.physical_start, md.byte_len());
+        let Some(end) = start.checked_add(len) else {
+            continue;
+        };
+        let taken = out[..*out_len]
+            .iter()
+            .any(|r| start < r.start.raw() + r.len && r.start.raw() < end);
+        if len == 0 || taken || *out_len == out.len() {
+            continue;
+        }
+        out[*out_len] = MemRegion {
+            start: PhysAddr::new(start),
+            len,
+            kind: MemRegionKind::AcpiReclaimable,
+        };
+        *out_len += 1;
+    }
+}
+
 /// The page-rounded range of an ESRT the EFI handoff left in boot-services
 /// data ([`crate::esrt`]), read through the direct map as
 /// [`store_efi_handoff`] reads the EFI memory map.
@@ -627,15 +768,29 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
         });
 
     let regions = if let Some(blob) = dtb {
-        // Linux-compatible early scan: obtain RAM from `/memory`, then
-        // subtract both reservation mechanisms plus the DTB and initrd.
-        let mut memory = [Reservation::default(); MAX_MEM_REGIONS];
-        let memory_len = narf_firmware_fdt::copy_memory_ranges(blob, &mut memory);
+        // Linux-compatible early scan: obtain RAM from the EFI memory map
+        // (efi_init → reserve_regions), or from `/memory` on a boot without
+        // one, then subtract both reservation mechanisms plus the DTB and
+        // initrd.
+        let efi_map = crate::firmware::efi_memory_map();
+        let bootargs = narf_firmware_fdt::chosen_bootargs(blob);
+        // SAFETY: single-threaded boot path; the only reference to the
+        // static, and it does not outlive this block.
+        let memory = unsafe { &mut *core::ptr::addr_of_mut!(RAM_RANGES) };
+        let memory_len = match efi_map {
+            Some(map) => {
+                let soft_reserve = bootargs
+                    .as_ref()
+                    .is_none_or(|args| efi_soft_reserve(args.as_bytes()));
+                efi_ram_ranges(map, soft_reserve, memory)
+            }
+            None => narf_firmware_fdt::copy_memory_ranges(blob, &mut memory[..MAX_DT_RANGES]),
+        };
         // Low RAM is donated only when every spin-table release word in
         // it can be reserved below; if they do not fit, clip to the
         // floor as before (SD DMA then falls back to PIO) rather than
         // hand a parked CPU's release word to the allocator.
-        let mut spin_addrs = [0u64; MAX_MEM_REGIONS];
+        let mut spin_addrs = [0u64; MAX_DT_RANGES];
         let spin_len = if low_board {
             narf_firmware_fdt::cpus::copy_spin_table_release_addrs(blob, &mut spin_addrs)
         } else {
@@ -647,7 +802,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
         } else {
             clip_to_ram_floor(&mut memory[..memory_len])
         };
-        let mut reservations = [Reservation::default(); MAX_MEM_REGIONS * 2];
+        let mut reservations = [Reservation::default(); MAX_DT_RANGES * 2];
         let mut reservation_len =
             match narf_firmware_fdt::copy_reservations(blob, &mut reservations) {
                 Some(n) => n,
@@ -657,7 +812,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
                 // ones) in the memory map.
                 None => return Err(BootError::MalformedBootInfo),
             };
-        let mut reserved_nodes = [ReservedRegion::default(); MAX_MEM_REGIONS];
+        let mut reserved_nodes = [ReservedRegion::default(); MAX_DT_RANGES];
         let reserved_len =
             narf_firmware_fdt::copy_reserved_memory_ranges(blob, &mut reserved_nodes);
         for node in reserved_nodes[..reserved_len].iter() {
@@ -808,13 +963,23 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
                 &mut *core::ptr::addr_of_mut!(MEMORY_MAP_LEN),
             )?;
         }
-        // A present `/memory` node is not sufficient if firmware
-        // reservations consume every byte.
+        // RAM in the handoff is not sufficient if firmware reservations
+        // consume every byte.
         // SAFETY: single-threaded boot initialization owns the static map.
         if memory_len == 0 || unsafe { *core::ptr::addr_of!(MEMORY_MAP_LEN) } == 0 {
             return Err(BootError::NoUsableRam);
         }
-        if let Some(args) = narf_firmware_fdt::chosen_bootargs(blob) {
+        if let Some(map) = efi_map {
+            // SAFETY: single-threaded boot path owns the static output.
+            unsafe {
+                append_acpi_reclaim(
+                    map,
+                    &mut *core::ptr::addr_of_mut!(MEMORY_MAP),
+                    &mut *core::ptr::addr_of_mut!(MEMORY_MAP_LEN),
+                );
+            }
+        }
+        if let Some(args) = bootargs {
             // SAFETY: single-threaded boot initialization; the store
             // owns the CMDLINE statics from here on.
             unsafe { store_cmdline(args.as_bytes()) };
@@ -885,7 +1050,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
     })
 }
 
-/// Subtract reserved intervals from FDT `/memory` ranges.
+/// Subtract reserved intervals from the RAM ranges.
 ///
 /// This produces a non-overlapping usable map like Linux memblock,
 /// bounded by the boot ABI's fixed region capacity.
@@ -897,7 +1062,7 @@ fn normalize_memory_map(
 ) -> Result<(), BootError> {
     *out_len = 0;
     for range in memory {
-        let mut pieces = [Reservation::default(); MAX_MEM_REGIONS];
+        let mut pieces = [Reservation::default(); MAX_DT_RANGES];
         let mut piece_len = 1;
         pieces[0] = *range;
         for cut in reserved {
@@ -908,7 +1073,7 @@ fn normalize_memory_map(
                 .addr
                 .checked_add(cut.size)
                 .ok_or(BootError::AddressOverflow)?;
-            let mut next = [Reservation::default(); MAX_MEM_REGIONS];
+            let mut next = [Reservation::default(); MAX_DT_RANGES];
             let mut next_len = 0;
             for piece in pieces[..piece_len].iter() {
                 let end = piece
@@ -1327,6 +1492,123 @@ mod tests {
         "boot/aarch64",
         smoke_aarch64_low_memory_donated_around_reservations
     );
+
+    fn efi(kind: u32, start: u64, pages: u64) -> narf_efi::runtime::EfiMemoryDescriptor {
+        let runtime = matches!(
+            kind,
+            narf_efi::runtime::MEMORY_TYPE_RUNTIME_SERVICES_CODE
+                | narf_efi::runtime::MEMORY_TYPE_RUNTIME_SERVICES_DATA
+        );
+        narf_efi::runtime::EfiMemoryDescriptor {
+            memory_type: kind,
+            physical_start: start,
+            virtual_start: 0,
+            number_of_pages: pages,
+            attribute: narf_efi::memattr::EFI_MEMORY_WB
+                | if runtime {
+                    narf_efi::runtime::EfiMemoryDescriptor::ATTRIBUTE_RUNTIME
+                } else {
+                    0
+                },
+        }
+    }
+
+    /// The EFI memory map decides what RAM is: free regions join, in address
+    /// order; the runtime services, the ACPI tables, uncached and
+    /// special-purpose memory stay out.
+    fn smoke_aarch64_efi_map_is_the_ram() -> TestResult {
+        let r = |addr, size| Reservation { addr, size };
+        let mut uncached = efi(EFI_CONVENTIONAL_MEMORY, 0x7000_0000, 16);
+        uncached.attribute = 0;
+        let mut special = efi(EFI_CONVENTIONAL_MEMORY, 0x7100_0000, 16);
+        special.attribute |= EFI_MEMORY_SP;
+        let map = [
+            efi(EFI_BOOT_SERVICES_DATA, 0x4801_0000, 16),
+            efi(
+                narf_efi::runtime::MEMORY_TYPE_RUNTIME_SERVICES_CODE,
+                0x4802_0000,
+                16,
+            ),
+            efi(EFI_LOADER_DATA, 0x4803_0000, 16),
+            efi(EFI_ACPI_RECLAIM_MEMORY, 0x4804_0000, 16),
+            efi(EFI_CONVENTIONAL_MEMORY, 0x4000_0000, 0x8000),
+            uncached,
+            special,
+            // Joins the first and the fifth.
+            efi(EFI_LOADER_CODE, 0x4800_0000, 16),
+        ];
+        let mut out = [Reservation::default(); 8];
+        let n = efi_ram_ranges(&map, true, &mut out);
+        if out[..n] != [r(0x4000_0000, 0x802_0000), r(0x4803_0000, 0x1_0000)] {
+            return TestResult::Fail("the ranges are not the map's free regions");
+        }
+        let n = efi_ram_ranges(&map, false, &mut out);
+        if n != 3 || out[2] != r(0x7100_0000, 0x1_0000) {
+            return TestResult::Fail("special-purpose memory missing without soft reserve");
+        }
+        // Too many ranges: the largest stay.
+        let split = [
+            efi(EFI_CONVENTIONAL_MEMORY, 0x4000_0000, 1),
+            efi(EFI_CONVENTIONAL_MEMORY, 0x5000_0000, 3),
+            efi(EFI_CONVENTIONAL_MEMORY, 0x6000_0000, 2),
+        ];
+        let n = efi_ram_ranges(&split, true, &mut out[..2]);
+        if out[..n] != [r(0x5000_0000, 0x3000), r(0x6000_0000, 0x2000)] {
+            return TestResult::Fail("a full list did not keep the largest ranges");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/aarch64", smoke_aarch64_efi_map_is_the_ram);
+
+    /// The ACPI tables are recorded as RAM that no one may allocate.
+    fn smoke_aarch64_efi_acpi_tables_recorded() -> TestResult {
+        let map = [
+            efi(EFI_CONVENTIONAL_MEMORY, 0x4000_0000, 16),
+            efi(EFI_ACPI_RECLAIM_MEMORY, 0x4001_0000, 4),
+        ];
+        let mut out = [MemRegion {
+            start: PhysAddr::new(0x4000_0000),
+            len: 0x1_0000,
+            kind: MemRegionKind::Usable,
+        }; 3];
+        let mut len = 1;
+        append_acpi_reclaim(&map, &mut out, &mut len);
+        if len != 2
+            || out[1].kind != MemRegionKind::AcpiReclaimable
+            || out[1].start.raw() != 0x4001_0000
+            || out[1].len != 0x4000
+        {
+            return TestResult::Fail("ACPI tables not recorded");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/aarch64", smoke_aarch64_efi_acpi_tables_recorded);
+
+    /// `efi=nosoftreserve` is found among other options only.
+    fn smoke_aarch64_efi_soft_reserve_option() -> TestResult {
+        if !efi_soft_reserve(b"console=ttyAMA0 efi=debug xefi=nosoftreserve")
+            || efi_soft_reserve(b"quiet efi=debug,nosoftreserve panic=1")
+        {
+            return TestResult::Fail("efi=nosoftreserve misread");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/aarch64", smoke_aarch64_efi_soft_reserve_option);
+
+    /// On this boot no runtime-services region is in the allocator's RAM.
+    fn smoke_aarch64_efi_runtime_not_allocatable() -> TestResult {
+        let Some(map) = crate::firmware::efi_memory_map() else {
+            return TestResult::Skip("not an EFI boot");
+        };
+        for md in map.iter().filter(|md| md.is_runtime()) {
+            let (start, end) = (md.physical_start, md.physical_start + md.byte_len());
+            if usable_memory_map().any(|r| start < r.start.raw() + r.len && r.start.raw() < end) {
+                return TestResult::Fail("the allocator owns a runtime-services region");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/aarch64", smoke_aarch64_efi_runtime_not_allocatable);
 
     /// The early console stays inside the Device window the boot page
     /// tables map for the board's layout.

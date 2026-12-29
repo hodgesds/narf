@@ -77,6 +77,12 @@ pub const CT_PANTILT_RELATIVE_CONTROL: u8 = 0x0E;
 pub const CT_ROLL_ABSOLUTE_CONTROL: u8 = 0x0F;
 pub const CT_ROLL_RELATIVE_CONTROL: u8 = 0x10;
 pub const CT_PRIVACY_CONTROL: u8 = 0x11;
+pub const CT_REGION_OF_INTEREST_CONTROL: u8 = 0x14;
+
+// ── VC interface control selectors (UVC 1.5 §A.9.1) ─────────────────
+
+/// Why the camera refused the last request.
+pub const VC_REQUEST_ERROR_CODE_CONTROL: u8 = 0x02;
 
 // ── VS interface control selectors (UVC 1.5 §A.9.7) ─────────────────
 
@@ -152,16 +158,10 @@ impl ControlRange {
 /// Maps to the UVC processing-unit or camera-terminal selector plus
 /// the unit ID of the entity that owns the control.
 ///
-/// Only controls with a V4L2 integer/boolean/enum control ID are
-/// represented here: every selector in UVC 1.5 §A.9.4/§A.9.5 that
-/// maps to a `V4L2_CID_*` (see [`ControlId::v4l2_id`]). Selectors
-/// with no V4L2 integer mapping are deliberately absent — the
-/// white-balance *component* (one 4-byte control carrying two u16
-/// fields), the digital multiplier/limit, the analog video
-/// standard/lock status, the scanning mode, the *relative*
-/// camera-terminal controls (no absolute V4L2 CID exists for them),
-/// and pan/tilt/roll (multi-field payloads) are not single V4L2
-/// integers; see [`supported_controls`].
+/// These are the standard controls of `uvc_ctrl_mappings` in Linux v7.4. Several of
+/// them may be fields of one UVC control, like the pan and the tilt of a camera
+/// ([`ControlId::field`]). The digital multiplier and its limit, the analog video
+/// standard and its lock and the scanning mode have no V4L2 control.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ControlId {
     Brightness,
@@ -190,6 +190,159 @@ pub enum ControlId {
     IrisAbsolute,
     /// CT privacy (V4L2 boolean).
     Privacy,
+    BlueBalance,
+    RedBalance,
+    /// The automatic white balance of a camera that has it for the components.
+    WhiteBalanceComponentAuto,
+    IrisRelative,
+    ZoomContinuous,
+    PanAbsolute,
+    TiltAbsolute,
+    PanSpeed,
+    TiltSpeed,
+    /// The part of the picture that the camera adjusts itself by, a rectangle
+    /// ([`region`]).
+    RoiRect,
+    /// What it adjusts by that part.
+    RoiAuto,
+}
+
+/// Every control, those of the Processing Unit first, by their selectors.
+const CONTROLS: [ControlId; 31] = [
+    ControlId::Backlight,
+    ControlId::Brightness,
+    ControlId::Contrast,
+    ControlId::Gain,
+    ControlId::PowerLineFrequency,
+    ControlId::Hue,
+    ControlId::Saturation,
+    ControlId::Sharpness,
+    ControlId::Gamma,
+    ControlId::WhiteBalanceTemperature,
+    ControlId::WhiteBalanceAuto,
+    ControlId::BlueBalance,
+    ControlId::RedBalance,
+    ControlId::WhiteBalanceComponentAuto,
+    ControlId::HueAuto,
+    ControlId::AeMode,
+    ControlId::AePriority,
+    ControlId::ExposureTimeAbsolute,
+    ControlId::Focus,
+    ControlId::AutoFocus,
+    ControlId::IrisAbsolute,
+    ControlId::IrisRelative,
+    ControlId::Zoom,
+    ControlId::ZoomContinuous,
+    ControlId::PanAbsolute,
+    ControlId::TiltAbsolute,
+    ControlId::PanSpeed,
+    ControlId::TiltSpeed,
+    ControlId::Privacy,
+    ControlId::RoiRect,
+    ControlId::RoiAuto,
+];
+
+/// How a field of a UVC control holds a value.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Codec {
+    Unsigned(u8),
+    Signed(u8),
+    /// The lowest bits of a byte.
+    Bits(u8),
+    /// A byte that says which way, and `gap` bytes later how fast
+    /// (`uvc_ctrl_get_rel_speed`, `uvc_ctrl_get_zoom`).
+    Speed {
+        gap: u8,
+    },
+}
+
+/// Where a V4L2 control is in the data of a UVC control
+/// (`struct uvc_control_mapping`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    /// The bytes that the whole control has.
+    pub size: u8,
+    at: u8,
+    codec: Codec,
+}
+
+impl Field {
+    /// The value in `data`, the answer to `request` for the whole control.
+    /// `None` if that is too short.
+    pub fn get(self, request: u8, data: &[u8]) -> Option<i32> {
+        let data = data.get(usize::from(self.at)..)?;
+        match self.codec {
+            Codec::Bits(bits) => Some(i32::from(*data.first()? & (0xff >> (8 - bits)))),
+            Codec::Unsigned(len) => {
+                let bytes = data.get(..usize::from(len))?;
+                let value = bytes
+                    .iter()
+                    .rev()
+                    .fold(0u32, |v, b| (v << 8) | u32::from(*b));
+                Some(value as i32)
+            }
+            Codec::Signed(len) => {
+                let bytes = data.get(..usize::from(len))?;
+                let value = bytes
+                    .iter()
+                    .rev()
+                    .fold(0u32, |v, b| (v << 8) | u32::from(*b));
+                let unused = 32 - 8 * u32::from(len);
+                Some(((value << unused) as i32) >> unused)
+            }
+            Codec::Speed { gap } => {
+                let speed = i32::from(*data.get(usize::from(gap))?);
+                // Only the current value has a direction.
+                match (request, *data.first()? as i8) {
+                    (GET_CUR, 0) => Some(0),
+                    (GET_CUR, ..0) => Some(-speed),
+                    _ => Some(speed),
+                }
+            }
+        }
+    }
+
+    /// Put `value` into `data`, which is that of the whole control, and leave
+    /// the other fields. False if it is too short.
+    pub fn set(self, value: i32, data: &mut [u8]) -> bool {
+        let Some(data) = data.get_mut(usize::from(self.at)..) else {
+            return false;
+        };
+        match self.codec {
+            Codec::Bits(bits) => {
+                let mask = 0xff >> (8 - bits);
+                let Some(byte) = data.first_mut() else {
+                    return false;
+                };
+                *byte = (*byte & !mask) | (value as u8 & mask);
+            }
+            Codec::Unsigned(len) | Codec::Signed(len) => {
+                let Some(bytes) = data.get_mut(..usize::from(len)) else {
+                    return false;
+                };
+                let value = value.to_le_bytes();
+                bytes.copy_from_slice(&value[..usize::from(len)]);
+            }
+            Codec::Speed { gap } => {
+                let speed = value.unsigned_abs().min(0xff) as u8;
+                let Some(place) = data.get_mut(usize::from(gap)) else {
+                    return false;
+                };
+                *place = speed;
+                data[0] = value.signum() as u8;
+            }
+        }
+        true
+    }
+
+    /// Whether the control has nothing but this value, so that it can be set
+    /// without a look at what it is.
+    pub fn is_whole(self) -> bool {
+        match self.codec {
+            Codec::Unsigned(len) | Codec::Signed(len) => len == self.size,
+            Codec::Bits(_) | Codec::Speed { .. } => false,
+        }
+    }
 }
 
 impl ControlId {
@@ -220,36 +373,25 @@ impl ControlId {
             ControlId::AePriority => (CT_AE_PRIORITY_CONTROL, true),
             ControlId::IrisAbsolute => (CT_IRIS_ABSOLUTE_CONTROL, true),
             ControlId::Privacy => (CT_PRIVACY_CONTROL, true),
+            ControlId::BlueBalance | ControlId::RedBalance => {
+                (PU_WHITE_BALANCE_COMPONENT_CONTROL, false)
+            }
+            ControlId::WhiteBalanceComponentAuto => {
+                (PU_WHITE_BALANCE_COMPONENT_AUTO_CONTROL, false)
+            }
+            ControlId::IrisRelative => (CT_IRIS_RELATIVE_CONTROL, true),
+            ControlId::ZoomContinuous => (CT_ZOOM_RELATIVE_CONTROL, true),
+            ControlId::PanAbsolute | ControlId::TiltAbsolute => (CT_PANTILT_ABSOLUTE_CONTROL, true),
+            ControlId::PanSpeed | ControlId::TiltSpeed => (CT_PANTILT_RELATIVE_CONTROL, true),
+            ControlId::RoiRect | ControlId::RoiAuto => (CT_REGION_OF_INTEREST_CONTROL, true),
         }
     }
 
-    /// Inverse of [`ControlId::selector_and_is_ct`]: the [`ControlId`]
-    /// for a `(selector, is_camera_terminal)` pair, or `None` when
-    /// the selector has no V4L2 integer mapping (see the enum docs).
+    /// The first [`ControlId`] for a `(selector, is_camera_terminal)` pair, or
+    /// `None` when V4L2 has no control for it.
     pub fn from_selector(selector: u8, is_ct: bool) -> Option<ControlId> {
-        Some(match (selector, is_ct) {
-            (PU_BACKLIGHT_COMPENSATION_CONTROL, false) => ControlId::Backlight,
-            (PU_BRIGHTNESS_CONTROL, false) => ControlId::Brightness,
-            (PU_CONTRAST_CONTROL, false) => ControlId::Contrast,
-            (PU_GAIN_CONTROL, false) => ControlId::Gain,
-            (PU_POWER_LINE_FREQUENCY_CONTROL, false) => ControlId::PowerLineFrequency,
-            (PU_HUE_CONTROL, false) => ControlId::Hue,
-            (PU_SATURATION_CONTROL, false) => ControlId::Saturation,
-            (PU_SHARPNESS_CONTROL, false) => ControlId::Sharpness,
-            (PU_GAMMA_CONTROL, false) => ControlId::Gamma,
-            (PU_WHITE_BALANCE_TEMPERATURE_CONTROL, false) => ControlId::WhiteBalanceTemperature,
-            (PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, false) => ControlId::WhiteBalanceAuto,
-            (PU_HUE_AUTO_CONTROL, false) => ControlId::HueAuto,
-            (CT_AE_MODE_CONTROL, true) => ControlId::AeMode,
-            (CT_AE_PRIORITY_CONTROL, true) => ControlId::AePriority,
-            (CT_EXPOSURE_TIME_ABSOLUTE_CONTROL, true) => ControlId::ExposureTimeAbsolute,
-            (CT_FOCUS_ABSOLUTE_CONTROL, true) => ControlId::Focus,
-            (CT_FOCUS_AUTO_CONTROL, true) => ControlId::AutoFocus,
-            (CT_IRIS_ABSOLUTE_CONTROL, true) => ControlId::IrisAbsolute,
-            (CT_ZOOM_ABSOLUTE_CONTROL, true) => ControlId::Zoom,
-            (CT_PRIVACY_CONTROL, true) => ControlId::Privacy,
-            _ => return None,
-        })
+        let mut controls = CONTROLS.iter().copied();
+        controls.find(|id| id.selector_and_is_ct() == (selector, is_ct))
     }
 
     /// The V4L2 control ID for this control
@@ -286,34 +428,25 @@ impl ControlId {
             ControlId::Zoom => CAMERA + 13,
             ControlId::Privacy => CAMERA + 16,
             ControlId::IrisAbsolute => CAMERA + 17,
+            ControlId::WhiteBalanceComponentAuto => USER + 12,
+            ControlId::RedBalance => USER + 14,
+            ControlId::BlueBalance => USER + 15,
+            ControlId::PanAbsolute => CAMERA + 8,
+            ControlId::TiltAbsolute => CAMERA + 9,
+            ControlId::ZoomContinuous => CAMERA + 15,
+            ControlId::IrisRelative => CAMERA + 18,
+            ControlId::PanSpeed => CAMERA + 32,
+            ControlId::TiltSpeed => CAMERA + 33,
+            // `V4L2_CID_USER_UVC_BASE`
+            ControlId::RoiRect => USER + 0x11e0 + 1,
+            ControlId::RoiAuto => USER + 0x11e0 + 2,
         }
     }
 
-    /// Inverse of [`ControlId::v4l2_id`].
+    /// The first control that V4L2 calls `id`. The automatic white balance may
+    /// be [`ControlId::WhiteBalanceComponentAuto`] too.
     pub fn from_v4l2_id(id: u32) -> Option<ControlId> {
-        Some(match id {
-            0x0098_0900 => ControlId::Brightness,
-            0x0098_0901 => ControlId::Contrast,
-            0x0098_0902 => ControlId::Saturation,
-            0x0098_0903 => ControlId::Hue,
-            0x0098_090c => ControlId::WhiteBalanceAuto,
-            0x0098_0910 => ControlId::Gamma,
-            0x0098_0913 => ControlId::Gain,
-            0x0098_0918 => ControlId::PowerLineFrequency,
-            0x0098_0919 => ControlId::HueAuto,
-            0x0098_091a => ControlId::WhiteBalanceTemperature,
-            0x0098_091b => ControlId::Sharpness,
-            0x0098_091c => ControlId::Backlight,
-            0x009a_0901 => ControlId::AeMode,
-            0x009a_0902 => ControlId::ExposureTimeAbsolute,
-            0x009a_0903 => ControlId::AePriority,
-            0x009a_090a => ControlId::Focus,
-            0x009a_090c => ControlId::AutoFocus,
-            0x009a_090d => ControlId::Zoom,
-            0x009a_0910 => ControlId::Privacy,
-            0x009a_0911 => ControlId::IrisAbsolute,
-            _ => return None,
-        })
+        CONTROLS.iter().copied().find(|c| c.v4l2_id() == id)
     }
 
     /// Display name used in `v4l2_queryctrl` (matches the V4L2
@@ -325,7 +458,19 @@ impl ControlId {
             ControlId::Saturation => "Saturation",
             ControlId::Gain => "Gain",
             ControlId::WhiteBalanceTemperature => "White Balance Temperature",
-            ControlId::WhiteBalanceAuto => "White Balance, Automatic",
+            ControlId::WhiteBalanceAuto | ControlId::WhiteBalanceComponentAuto => {
+                "White Balance, Automatic"
+            }
+            ControlId::RedBalance => "Red Balance",
+            ControlId::BlueBalance => "Blue Balance",
+            ControlId::PanAbsolute => "Pan, Absolute",
+            ControlId::TiltAbsolute => "Tilt, Absolute",
+            ControlId::ZoomContinuous => "Zoom, Continuous",
+            ControlId::IrisRelative => "Iris, Relative",
+            ControlId::PanSpeed => "Pan, Speed",
+            ControlId::TiltSpeed => "Tilt, Speed",
+            ControlId::RoiRect => "Region of Interest Rectangle",
+            ControlId::RoiAuto => "Region of Interest Auto Ctrls",
             ControlId::Hue => "Hue",
             ControlId::Sharpness => "Sharpness",
             ControlId::Gamma => "Gamma",
@@ -359,71 +504,14 @@ impl ControlId {
 /// descriptor parsers pack the bitmap bytes little-endian into a `u32`.
 ///
 /// PU controls come first in selector order, then CT controls. Bitmap
-/// bits with no [`ControlId`] mapping are skipped, never advertised — a
-/// device that sets the white-balance-component, scanning-mode, or
-/// pan/tilt-absolute bit does not gain a V4L2 control for it (see the
-/// [`ControlId`] docs).
+/// bits with no [`ControlId`] mapping are skipped, never advertised.
 pub fn supported_controls(pu_bitmap: u32, ct_bitmap: u32) -> Vec<ControlId> {
-    let mut out = Vec::new();
-    for (bitmap, is_ct) in [(pu_bitmap, false), (ct_bitmap, true)] {
-        for selector in 1..=0x13u8 {
-            let Some(id) = ControlId::from_selector(selector, is_ct) else {
-                continue;
-            };
-            if bitmap & (1u32 << id.bm_controls_bit()) != 0 {
-                out.push(id);
-            }
-        }
-    }
-    out
-}
-
-/// Decode a GET_CUR/GET_MIN/GET_MAX/GET_RES/GET_DEF response payload
-/// into the V4L2 integer value.
-///
-/// The payload length comes from the device's own GET_LEN answer, so
-/// this never assumes a size: 1 byte is an unsigned byte (booleans
-/// and enums), 2 bytes are a little-endian `i16` (the in-tree
-/// [`ControlRange::parse_i16`] encoding — brightness, contrast,
-/// gain, focus, zoom, …), and 4 bytes are a little-endian `u32`
-/// clamped into `i32` (exposure-time-absolute, UVC 1.5 §4.2.2.1.4).
-/// Any other length (3-byte zoom-relative, 8-byte pan/tilt-absolute)
-/// has no single-integer mapping and returns `None`.
-pub fn decode_control_value(bytes: &[u8]) -> Option<i32> {
-    match bytes.len() {
-        1 => Some(bytes[0] as i32),
-        2 => ControlRange::parse_i16(bytes).map(|v| v as i32),
-        4 => {
-            let v = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            Some(v.min(i32::MAX as u32) as i32)
-        }
-        _ => None,
-    }
-}
-
-/// Encode a V4L2 integer value into a SET_CUR payload of `len` bytes
-/// (the length the device reported via GET_LEN). Inverse of
-/// [`decode_control_value`]; returns `false` for an unsupported
-/// length instead of writing a truncated payload.
-pub fn encode_control_value(value: i32, len: u8, out: &mut [u8]) -> bool {
-    if (out.len() as u8) < len {
-        return false;
-    }
-    match len {
-        1 => {
-            out[0] = value.clamp(0, u8::MAX as i32) as u8;
-            true
-        }
-        2 => {
-            out[..2].copy_from_slice(&(value as i16).to_le_bytes());
-            true
-        }
-        4 => {
-            out[..4].copy_from_slice(&(value.max(0) as u32).to_le_bytes());
-            true
-        }
-        _ => false,
-    }
+    let described = |id: &ControlId| {
+        let (_, is_ct) = id.selector_and_is_ct();
+        let bitmap = if is_ct { ct_bitmap } else { pu_bitmap };
+        bitmap & (1u32 << id.bm_controls_bit()) != 0
+    };
+    CONTROLS.iter().copied().filter(described).collect()
 }
 
 // ── Control routing ──────────────────────────────────────────────────
@@ -467,6 +555,9 @@ pub enum ControlKind {
     Integer,
     Boolean,
     Menu,
+    Bitmask,
+    /// A `struct v4l2_rect` in the memory of the program.
+    Rect,
 }
 
 /// `V4L2_CTRL_TYPE_INTEGER` (videodev2.h).
@@ -475,6 +566,10 @@ pub const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
 pub const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
 /// `V4L2_CTRL_TYPE_MENU`.
 pub const V4L2_CTRL_TYPE_MENU: u32 = 3;
+/// `V4L2_CTRL_TYPE_BITMASK`.
+pub const V4L2_CTRL_TYPE_BITMASK: u32 = 8;
+/// `V4L2_CTRL_TYPE_RECT`.
+pub const V4L2_CTRL_TYPE_RECT: u32 = 0x0107;
 
 impl ControlKind {
     /// The `v4l2_ctrl_type` value.
@@ -483,6 +578,8 @@ impl ControlKind {
             ControlKind::Integer => V4L2_CTRL_TYPE_INTEGER,
             ControlKind::Boolean => V4L2_CTRL_TYPE_BOOLEAN,
             ControlKind::Menu => V4L2_CTRL_TYPE_MENU,
+            ControlKind::Bitmask => V4L2_CTRL_TYPE_BITMASK,
+            ControlKind::Rect => V4L2_CTRL_TYPE_RECT,
         }
     }
 }
@@ -509,32 +606,99 @@ impl ControlId {
     pub fn kind(self) -> ControlKind {
         match self {
             ControlId::WhiteBalanceAuto
+            | ControlId::WhiteBalanceComponentAuto
             | ControlId::HueAuto
             | ControlId::AutoFocus
             | ControlId::AePriority
             | ControlId::Privacy => ControlKind::Boolean,
             ControlId::PowerLineFrequency | ControlId::AeMode => ControlKind::Menu,
+            ControlId::RoiAuto => ControlKind::Bitmask,
+            ControlId::RoiRect => ControlKind::Rect,
             _ => ControlKind::Integer,
         }
     }
 
-    /// The control's payload size in bytes from the UVC 1.5 control
-    /// tables (§4.2.2.1 camera terminal, §4.2.2.3 processing unit). Used
-    /// when a device does not answer GET_LEN, which UVC requires only for
-    /// extension units; Linux's `uvc_ctrls[]` likewise carries these sizes
-    /// instead of asking.
-    pub fn spec_len(self) -> u8 {
+    /// Where the control's value is, in the data of the UVC control that it
+    /// belongs to (`uvc_ctrl_mappings`).
+    pub fn field(self) -> Field {
+        let field = |size, at, codec| Field { size, at, codec };
         match self {
-            ControlId::ExposureTimeAbsolute => 4,
-            ControlId::WhiteBalanceAuto
-            | ControlId::HueAuto
-            | ControlId::AutoFocus
-            | ControlId::AePriority
-            | ControlId::Privacy
-            | ControlId::PowerLineFrequency
-            | ControlId::AeMode => 1,
-            _ => 2,
+            ControlId::Brightness | ControlId::Hue => field(2, 0, Codec::Signed(2)),
+            ControlId::BlueBalance => field(4, 0, Codec::Signed(2)),
+            ControlId::RedBalance => field(4, 2, Codec::Signed(2)),
+            ControlId::PanAbsolute => field(8, 0, Codec::Signed(4)),
+            ControlId::TiltAbsolute => field(8, 4, Codec::Signed(4)),
+            ControlId::PanSpeed => field(4, 0, Codec::Speed { gap: 1 }),
+            ControlId::TiltSpeed => field(4, 2, Codec::Speed { gap: 1 }),
+            // The byte between the two is for the digital zoom.
+            ControlId::ZoomContinuous => field(3, 0, Codec::Speed { gap: 2 }),
+            ControlId::IrisRelative => field(1, 0, Codec::Signed(1)),
+            ControlId::ExposureTimeAbsolute => field(4, 0, Codec::Unsigned(4)),
+            ControlId::PowerLineFrequency => field(1, 0, Codec::Bits(2)),
+            ControlId::AeMode => field(1, 0, Codec::Bits(4)),
+            // Four numbers of 16 bits, see [`region`].
+            ControlId::RoiRect => field(10, 0, Codec::Unsigned(4)),
+            ControlId::RoiAuto => field(10, 8, Codec::Unsigned(2)),
+            _ => match self.kind() {
+                ControlKind::Boolean => field(1, 0, Codec::Bits(1)),
+                _ => field(2, 0, Codec::Unsigned(2)),
+            },
         }
+    }
+
+    /// The size in bytes of the control's UVC control (`uvc_ctrls`).
+    pub fn spec_len(self) -> u8 {
+        self.field().size
+    }
+
+    /// Whether the camera tells what the control is (`UVC_CTRL_FLAG_GET_CUR`), if it does
+    /// not answer to GET_INFO.
+    /// What moves relative to where it is has no value.
+    pub fn has_value(self) -> bool {
+        !matches!(self, ControlId::IrisRelative | ControlId::ZoomContinuous)
+    }
+
+    /// Whether the camera changes the control by itself, if it does not answer to
+    /// GET_INFO (`UVC_CTRL_FLAG_AUTO_UPDATE` in `uvc_ctrls`).
+    pub fn changes_by_itself(self) -> bool {
+        matches!(
+            self,
+            ControlId::Hue
+                | ControlId::WhiteBalanceTemperature
+                | ControlId::BlueBalance
+                | ControlId::RedBalance
+                | ControlId::ExposureTimeAbsolute
+                | ControlId::Focus
+                | ControlId::IrisAbsolute
+                | ControlId::IrisRelative
+                | ControlId::Zoom
+                | ControlId::ZoomContinuous
+                | ControlId::PanAbsolute
+                | ControlId::TiltAbsolute
+                | ControlId::PanSpeed
+                | ControlId::TiltSpeed
+                | ControlId::Privacy
+                | ControlId::RoiRect
+                | ControlId::RoiAuto
+        )
+    }
+
+    /// Whether the value has a sign (`uvc_control_mapping::data_type`).
+    pub fn is_signed(self) -> bool {
+        !matches!(self.field().codec, Codec::Unsigned(_))
+    }
+
+    /// Whether a camera that forgets its controls has this one set again
+    /// (`UVC_CTRL_FLAG_RESTORE`): it says what the camera is like, not what it is to do.
+    pub fn is_restored(self) -> bool {
+        let region = matches!(self, ControlId::RoiRect | ControlId::RoiAuto);
+        self.has_value() && !self.is_speed() && !region
+    }
+
+    /// Whether the value is a speed, so that the least one is the greatest one
+    /// the other way (`uvc_ctrl_is_relative_ptz`).
+    pub fn is_speed(self) -> bool {
+        matches!(self.field().codec, Codec::Speed { .. })
     }
 
     /// The `bmControls` bit that advertises this control in its unit's
@@ -562,6 +726,13 @@ impl ControlId {
             ControlId::Zoom => 9,
             ControlId::AutoFocus => 17,
             ControlId::Privacy => 18,
+            ControlId::BlueBalance | ControlId::RedBalance => 7,
+            ControlId::WhiteBalanceComponentAuto => 13,
+            ControlId::IrisRelative => 8,
+            ControlId::ZoomContinuous => 10,
+            ControlId::PanAbsolute | ControlId::TiltAbsolute => 11,
+            ControlId::PanSpeed | ControlId::TiltSpeed => 12,
+            ControlId::RoiRect | ControlId::RoiAuto => 21,
         }
     }
 
@@ -600,6 +771,48 @@ impl ControlId {
                 .copied(),
             _ => Some(value),
         }
+    }
+
+    /// What V4L2 calls the value of this control in `data`, the UVC control that it is
+    /// in. A mode with no menu item is as the camera says it. `None` if `data` is too
+    /// short.
+    pub fn value_in(self, data: &[u8]) -> Option<i32> {
+        let raw = self.field().get(GET_CUR, data)?;
+        Some(self.uvc_to_v4l2(raw).unwrap_or(raw))
+    }
+
+    /// Put the V4L2 value `value` into `data`, the UVC control that it is in.
+    pub fn put_in(self, value: i32, data: &mut [u8]) {
+        let raw = self.v4l2_to_uvc(value).unwrap_or(value);
+        self.field().set(raw, data);
+    }
+}
+
+/// `uvc_get_rect`: the left, top, width and height of the region of interest in `data`,
+/// the UVC control, which has its first and last lines and columns. `None` if that is no
+/// rectangle.
+pub fn region(data: &[u8]) -> Option<[i32; 4]> {
+    let at = |at: usize| {
+        Some(i32::from(u16::from_le_bytes([
+            *data.get(at)?,
+            *data.get(at + 1)?,
+        ])))
+    };
+    let [top, left, bottom, right] = [at(0)?, at(2)?, at(4)?, at(6)?];
+    (left <= right && top <= bottom).then_some([left, top, right - left + 1, bottom - top + 1])
+}
+
+/// `uvc_set_rect`: put the left, top, width and height `rect` into `data`, the UVC
+/// control of the region of interest.
+pub fn set_region([left, top, width, height]: [i32; 4], data: &mut [u8]) {
+    // Without a sign, as a sum with `v4l2_rect::height` is.
+    let last = |first: i32, count: i32| {
+        let last = first.wrapping_add(count).wrapping_sub(1) as u32;
+        last.min(0xffff) as i32
+    };
+    let values = [top, left, last(top, height), last(left, width)];
+    for (place, value) in data.chunks_exact_mut(2).zip(values) {
+        place.copy_from_slice(&(value.min(0xffff) as u16).to_le_bytes());
     }
 }
 
@@ -688,14 +901,16 @@ mod tests {
                 ControlId::WhiteBalanceAuto,
             ]
         );
-        // CT D7 iris absolute, D9 zoom absolute, D17 focus auto, D18
-        // privacy; D11 pan/tilt absolute has no single-integer control.
+        // CT D7 iris absolute, D9 zoom absolute, D11 pan and tilt, D17 focus
+        // auto, D18 privacy.
         assert_eq!(
             supported_controls(0, (1 << 7) | (1 << 9) | (1 << 11) | (1 << 17) | (1 << 18)),
             [
                 ControlId::AutoFocus,
                 ControlId::IrisAbsolute,
                 ControlId::Zoom,
+                ControlId::PanAbsolute,
+                ControlId::TiltAbsolute,
                 ControlId::Privacy,
             ]
         );
