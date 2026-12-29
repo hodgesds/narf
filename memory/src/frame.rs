@@ -4872,10 +4872,7 @@ pub fn drain_compaction_gated() -> u64 {
 }
 
 /// If a higher-order allocation failed, run synchronous direct compaction on
-/// `node` and retry the allocation once. x86_64 only — migration needs the rmap
-/// and accessed-bit machinery that aarch64 lacks; other arches pass the result
-/// through unchanged.
-#[cfg(target_arch = "x86_64")]
+/// `node` and retry the allocation once.
 fn retry_after_direct_compaction(
     r: Result<PhysFrame, FrameAllocError>,
     node: usize,
@@ -4902,17 +4899,6 @@ fn retry_after_direct_compaction(
         VmEvent::Compactfail
     };
     count_event(end, 1);
-    r
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn retry_after_direct_compaction(
-    r: Result<PhysFrame, FrameAllocError>,
-    _node: usize,
-    _zone: buddy::Zone,
-    _order: u8,
-    _mt: buddy::MigrateType,
-) -> Result<PhysFrame, FrameAllocError> {
     r
 }
 

@@ -16483,6 +16483,17 @@ impl AddressSpace {
                 crate::frame::PAGE_SIZE as usize,
             );
         }
+        // The caches for instructions do not see what was stored (`__sync_icache_dcache`).
+        #[cfg(target_arch = "aarch64")]
+        if perms.contains(RegionPerms::EXEC) {
+            // SAFETY: the kernel's mapping of a live frame, which is one page.
+            unsafe {
+                narf_arch::aarch64::asm::flush_icache_range(
+                    new_phys.kernel_ptr::<u8>() as u64,
+                    crate::frame::PAGE_SIZE,
+                );
+            }
+        }
         // SAFETY: as above; the leaf slot is empty and the root is live.
         let map_result = unsafe {
             #[cfg(target_arch = "x86_64")]
@@ -16586,7 +16597,6 @@ impl AddressSpace {
     ///
     /// # Safety
     /// Same prerequisites as [`Self::relocate_page`].
-    #[cfg(target_arch = "x86_64")]
     pub unsafe fn relocate_frame_at(
         &self,
         vaddr: VirtAddr,
@@ -16596,7 +16606,6 @@ impl AddressSpace {
         unsafe { self.relocate_page_inner(vaddr, Some(expected_src), None) }
     }
 
-    #[cfg(target_arch = "x86_64")]
     unsafe fn relocate_page_inner(
         &self,
         vaddr: VirtAddr,

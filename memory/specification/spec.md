@@ -3591,8 +3591,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   boundary, but the shrinker treats the result only as a hint; reclaim safety
   continues to require every block of a frame to be present on the locked
   central list before detachment.
-- Synchronous direct compaction is permitted only for higher-order allocations
-  made with local interrupts enabled. An allocation reached while an IRQ-safe
+- Synchronous direct compaction, on both architectures, is permitted only for
+  higher-order allocations made with no spinlock held, and on x86_64 with local
+  interrupts enabled. An allocation reached while an IRQ-safe
   metadata lock is held skips compaction and follows its existing scattered or
   failure path, so migration cannot recursively acquire reverse-map or other
   allocator-adjacent metadata locks. Order-0 allocation remains non-compacting.

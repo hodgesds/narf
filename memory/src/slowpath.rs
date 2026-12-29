@@ -44,9 +44,7 @@ use crate::context::{self, AllocFlags, MemallocScope};
 use crate::direct_reclaim::{reclaim_for_kernel, Caller};
 use crate::frame::{AllocContext, FrameAllocError, PhysFrame};
 use crate::oom::ReclaimRetries;
-use crate::reclaim::{
-    could_reclaim_enough, request_reclaim_ticket, user_memory_is_short, Constraint, ReclaimTicket,
-};
+use crate::reclaim::{could_reclaim_enough, request_reclaim_ticket, Constraint, ReclaimTicket};
 
 /// The largest block that reclaim is repeated for (`PAGE_ALLOC_COSTLY_ORDER`).
 pub const COSTLY_ORDER: u8 = 3;
@@ -155,17 +153,6 @@ fn say_if_stalled(waiter: &Waiter, began: u64, order: u8) {
     }
 }
 
-/// Whether reclaim that freed pages, but no block of the size that is wanted, is worth
-/// another round (`should_compact_retry`). `rounds` have ended so.
-fn may_yet_find_a_block(order: u8, rounds: u32) -> bool {
-    if order != 0 && !cfg!(target_arch = "x86_64") {
-        // Nothing moves pages together there. "Let's give them a good hope and keep
-        // retrying while the order-0 watermarks are OK."
-        return !user_memory_is_short(Constraint::None);
-    }
-    rounds <= MAX_COMPACT_RETRIES
-}
-
 /// `__alloc_pages_slowpath`: `attempt` was refused or would be, so make room until it is
 /// not.
 #[cold]
@@ -226,8 +213,9 @@ pub(crate) fn alloc(
         has_waited = freed == 0;
         if freed != 0 {
             without_a_block += 1;
-            // For a page it is enough that others may have been faster.
-            if (order == 0 && !low) || may_yet_find_a_block(order, without_a_block) {
+            // For a page it is enough that others may have been faster. Pages were moved
+            // together for a block, which may help the next time (`should_compact_retry`).
+            if (order == 0 && !low) || without_a_block <= MAX_COMPACT_RETRIES {
                 retries.restart();
                 continue;
             }
@@ -338,7 +326,7 @@ mod tests {
 
     use super::*;
     use crate::buddy::Zone;
-    use crate::reclaim::__test_swap_watermark_min as swap_min;
+    use crate::reclaim::{__test_swap_watermark_min as swap_min, user_memory_is_short};
 
     static RECLAIMS: AtomicU32 = AtomicU32::new(0);
     static PAUSES: AtomicU32 = AtomicU32::new(0);
