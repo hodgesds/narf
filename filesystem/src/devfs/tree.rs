@@ -72,7 +72,7 @@ struct MovedDevice {
 }
 
 impl MovedDevice {
-    fn new(path: ArenaString, inode: u64, metadata: MknodMetadata) -> DynamicNode {
+    fn node(path: ArenaString, inode: u64, metadata: MknodMetadata) -> DynamicNode {
         let metadata = IrqSafeSpinLock::new(metadata);
         DynamicNode::Device(Arc::new(Self {
             path,
@@ -535,7 +535,7 @@ impl DynamicDirectory {
             uid,
             gid,
         };
-        Some(MovedDevice::new(path, inode, metadata))
+        Some(MovedDevice::node(path, inode, metadata))
     }
 
     /// Drop the symlinks whose target `leads` there, and have the view's nodes
@@ -824,7 +824,7 @@ pub(crate) fn node_added(path: &str, file_type: FileType, rdev: u64) {
     // Another directory took the place of the one that shows the node.
     let node = narf_lib::sync::with_shared_alloc(|| {
         let inode = device_inode(rdev, if file_type == FileType::Block { 2 } else { 1 });
-        MovedDevice::new(path.into(), inode, MknodMetadata::device(file_type, rdev))
+        MovedDevice::node(path.into(), inode, MknodMetadata::device(file_type, rdev))
     });
     let _ = dir.insert(name, node);
 }
