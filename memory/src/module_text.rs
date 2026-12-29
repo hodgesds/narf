@@ -673,6 +673,10 @@ unsafe fn reserve_top_slot(_root: PhysAddr, _slot: usize) -> Result<(), ModuleTe
 /// The guard page costs one VA slot and turns a module that runs off the end of
 /// its own image into a page fault with a diagnosable address, rather than a
 /// silent walk into the next module's text.
+///
+/// The pages are written through their own addresses, which carry the key of
+/// `domain`. The caller therefore holds rights to that domain
+/// (`DomainPrimitive::enter_irq_scope`), here and until the image is sealed.
 pub fn alloc(pages: usize, domain: DomainId) -> Result<ModuleImage, ModuleTextError> {
     if pages == 0 || pages >= MODULE_VA_PAGES {
         return Err(ModuleTextError::BadLen);
@@ -1340,13 +1344,26 @@ fn smoke_module_text_pages_carry_their_domain_key() -> TestResult {
     // Two different domains, so a pass cannot come from every page happening
     // to carry the same key.
     for domain in [DomainId::SCRATCH, DomainId::DRIVER_2] {
-        let mut img = match alloc(2, domain) {
-            Ok(i) => i,
-            Err(_) => return TestResult::Fail("module_text::alloc failed"),
+        // `alloc` fills the pages through their keyed addresses, which FRAME
+        // alone may not touch: the caller opens the domain, as the loader
+        // does around the whole build of an image.
+        // SAFETY: rights-only scope on this CPU, closed below on every path.
+        let rights = unsafe {
+            <narf_arch::Domain as narf_arch::DomainPrimitive>::enter_irq_scope(domain.raw())
         };
-        // Seal one page so the check also covers `protect`, which rewrites
-        // the leaf and could drop the key on the way through.
-        let sealed = protect(&mut img, 0, 1, Prot::Rx).is_ok();
+        let made = alloc(2, domain).map(|mut img| {
+            // Seal one page so the check also covers `protect`, which rewrites
+            // the leaf and could drop the key on the way through.
+            let sealed = protect(&mut img, 0, 1, Prot::Rx).is_ok();
+            (img, sealed)
+        });
+        if let Some(saved) = rights {
+            // SAFETY: the matching entry is above, on this CPU.
+            unsafe { <narf_arch::Domain as narf_arch::DomainPrimitive>::exit_domain(saved) };
+        }
+        let Ok((img, sealed)) = made else {
+            return TestResult::Fail("module_text::alloc failed");
+        };
         let Ok(root) = kernel_root() else {
             // SAFETY: never executed.
             unsafe { free(img) };
