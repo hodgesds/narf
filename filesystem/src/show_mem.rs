@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 // Linux references (v7.4): mm/show_mem.c (`__show_mem`, `show_free_areas`,
 // `show_migration_types`), mm/hugetlb.c (`hugetlb_show_meminfo_node`), mm/swap_state.c
-// (`show_swap_cache_info`), arch/x86/kernel/dumpstack.c (`show_trace_log_lvl`).
+// (`show_swap_cache_info`), mm/oom_kill.c (`should_dump_unreclaim_slab`), mm/slab_common.c
+// (`dump_unreclaimable_slab`), arch/x86/kernel/dumpstack.c (`show_trace_log_lvl`).
 
 //! The state of memory for the kernel log, when there is none to be had.
 //!
@@ -18,7 +19,7 @@ use narf_memory::frame::{node_zone_free, node_zone_total, page_set, zone_span};
 use narf_memory::hugepage::HugeSize;
 use narf_memory::hugetlb::{hstate_node_stats, hstate_present};
 use narf_memory::vmstat::{zone_pages, NodeItem};
-use narf_memory::{reclaim, MigrateType, Zone, FRAME_MAX_NUMA_NODES};
+use narf_memory::{reclaim, slab, MigrateType, Zone, FRAME_MAX_NUMA_NODES};
 
 use crate::node_stat::{Lists, NodeUse, ZONES};
 
@@ -150,7 +151,8 @@ pub fn show_mem(out: &mut dyn Write, nodes: u64, lowmem: bool) -> fmt::Result {
         .sum();
     writeln!(out, "{total} pages RAM")?;
     writeln!(out, "0 pages HighMem/MovableOnly")?;
-    writeln!(out, "{} pages reserved", total - managed)
+    // Memory can be added between the two.
+    writeln!(out, "{} pages reserved", total.saturating_sub(managed))
 }
 
 /// The line of a node.
@@ -244,6 +246,60 @@ fn show_free_blocks(out: &mut dyn Write, node: usize, zone: Zone) -> fmt::Result
         }
     }
     writeln!(out, "= {total}kB")
+}
+
+/// `dump_unreclaimable_slab`: what the kernel heap holds, by the size of its objects, if
+/// more of it cannot be given back than programs and files have (`should_dump_unreclaim_slab`).
+/// Objects of all kinds are in the same pages here, so no size is left out for what a
+/// cache could free.
+pub fn show_slab_if_large(out: &mut dyn Write) -> fmt::Result {
+    let all = NodeUse::as_known(None);
+    let lists = all.lists;
+    let others = lists.active_anon
+        + lists.inactive_anon
+        + lists.active_file
+        + lists.inactive_file
+        + lists.unevictable;
+    if all.slab - all.slab_reclaimable > others {
+        show_slab(out)?;
+    }
+    Ok(())
+}
+
+fn show_slab(out: &mut dyn Write) -> fmt::Result {
+    writeln!(out, "Unreclaimable slab info:")?;
+    writeln!(out, "Name                      Used          Total")?;
+    let classes = (0..slab::num_classes()).map(slab::class_detail);
+    for class in classes.filter(|class| class.frames != 0) {
+        let kb = |objects: usize| objects * class.block_size / 1024;
+        writeln!(
+            out,
+            "kmalloc-{:<9} {:>10}KB {:>10}KB",
+            class.block_size,
+            kb(class.live_objects),
+            kb(class.frames * class.objs_per_frame)
+        )?;
+    }
+    // Larger ones have pages of their own.
+    let large = slab::large_detail();
+    for (order, blocks) in large.live_by_order.into_iter().enumerate() {
+        if blocks != 0 {
+            let size = (KB as usize) << order;
+            let digits = size.ilog10() as usize + 1;
+            let used = blocks * size;
+            writeln!(
+                out,
+                "kmalloc-{size}{:<1$} {used:>10}KB {used:>10}KB",
+                'k',
+                9 - digits
+            )?;
+        }
+    }
+    if large.vmalloc_frames != 0 {
+        let used = large.vmalloc_frames as u64 * KB;
+        writeln!(out, "kmalloc-vmalloc   {used:>10}KB {used:>10}KB")?;
+    }
+    Ok(())
 }
 
 /// The part of `dump_stack` that says how the caller was called, innermost first. An
@@ -341,4 +397,46 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("filesystem/show_mem", smoke_show_mem_has_the_lines_of_linux);
+
+    /// The heap is listed by the size of its objects, each line in the columns of its head,
+    /// and with no more in use than there is.
+    fn smoke_show_mem_lists_the_heap() -> TestResult {
+        let mut text = String::with_capacity(16 * 1024);
+        let room = text.capacity();
+        if show_slab(&mut text).is_err() || text.capacity() != room {
+            return TestResult::Fail("the heap was not listed");
+        }
+        let mut lines = text.lines();
+        if lines.next() != Some("Unreclaimable slab info:") {
+            return TestResult::Fail("the list has no head");
+        }
+        let head = lines.next().unwrap_or_default();
+        if !head.starts_with("Name ") || !head.ends_with(" Total") {
+            return TestResult::Fail("the columns have no names");
+        }
+        let mut count = 0;
+        for line in lines {
+            let mut columns = line.split_whitespace();
+            let mut next = || columns.next().unwrap_or_default();
+            let (name, used, total) = (next(), next(), next());
+            let kb = |text: &str| {
+                text.strip_suffix("KB")
+                    .and_then(|kb| kb.parse::<u64>().ok())
+            };
+            let (Some(_), Some(used), Some(total)) =
+                (name.strip_prefix("kmalloc-"), kb(used), kb(total))
+            else {
+                return TestResult::Fail("a line of the heap is not as in Linux");
+            };
+            if used > total || line.len() < 42 {
+                return TestResult::Fail("a line of the heap does not add up");
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return TestResult::Fail("the heap is empty");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/show_mem", smoke_show_mem_lists_the_heap);
 }
