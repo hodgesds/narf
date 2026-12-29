@@ -44,6 +44,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::buddy::Zone;
 use crate::frame::MAX_NUMA_NODES;
 use crate::reclaim::{
     free_by, reclaim_alone, swappiness, watermark_min_node, ReclaimCtx, ReclaimFlags, ReclaimTicket,
@@ -82,15 +83,20 @@ fn is_throttled(node: usize) -> bool {
 pub fn direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize {
     // Linux counts by the highest zone that the allocation can use, which for user
     // memory is `ZONE_MOVABLE`.
-    reclaim_counted(ticket, caller, VmEvent::AllocstallMovable)
+    reclaim_counted(ticket, caller, Zone::Normal, VmEvent::AllocstallMovable)
 }
 
-/// [`direct_reclaim`] for memory of the kernel ([`crate::slowpath`]).
-pub(crate) fn reclaim_for_kernel(ticket: ReclaimTicket, caller: Caller) -> usize {
-    reclaim_counted(ticket, caller, VmEvent::AllocstallNormal)
+/// [`direct_reclaim`] for memory of the kernel that has to be in `zone` or below
+/// ([`crate::slowpath`]).
+pub(crate) fn reclaim_for_kernel(ticket: ReclaimTicket, caller: Caller, zone: Zone) -> usize {
+    let stall = match zone {
+        Zone::Dma32 => VmEvent::AllocstallDma32,
+        Zone::Normal => VmEvent::AllocstallNormal,
+    };
+    reclaim_counted(ticket, caller, zone, stall)
 }
 
-fn reclaim_counted(ticket: ReclaimTicket, caller: Caller, stall: VmEvent) -> usize {
+fn reclaim_counted(ticket: ReclaimTicket, caller: Caller, zone: Zone, stall: VmEvent) -> usize {
     // With what the context itself forbids: an interrupt, or a spinlock held.
     let context = crate::context::alloc_flags();
     if !context.may_reclaim() {
@@ -120,11 +126,11 @@ fn reclaim_counted(ticket: ReclaimTicket, caller: Caller, stall: VmEvent) -> usi
     if !enters_fs {
         flags = flags.union(ReclaimFlags::NO_FS);
     }
-    crate::slowpath::as_reclaim(enters_fs, || reclaim_on_nodes(ticket, flags))
+    crate::slowpath::as_reclaim(enters_fs, || reclaim_on_nodes(ticket, zone, flags))
 }
 
 /// The passes of [`direct_reclaim`], node by node until a batch is free.
-fn reclaim_on_nodes(ticket: ReclaimTicket, flags: ReclaimFlags) -> usize {
+fn reclaim_on_nodes(ticket: ReclaimTicket, zone: Zone, flags: ReclaimFlags) -> usize {
     let mut left = crate::frame::online_node_mask() | 1;
     if let Some(nodes) = ticket.constraint.nodes() {
         left &= nodes;
@@ -138,6 +144,7 @@ fn reclaim_on_nodes(ticket: ReclaimTicket, flags: ReclaimFlags) -> usize {
         left &= !(1 << node);
         let ctx = ReclaimCtx {
             flags,
+            zone,
             ..ReclaimCtx::for_node(node, BATCH - freed)
         };
         freed += shrink_node(&ctx, swappiness());
@@ -338,7 +345,6 @@ mod tests {
 
     /// Refuse no task for want of free memory while `f` runs, or all of them.
     fn with_reserve<R>(all: bool, f: impl FnOnce() -> R) -> R {
-        use crate::buddy::Zone;
         use crate::reclaim::__test_swap_watermark_min as swap_min;
 
         let zones = [Zone::Dma32, Zone::Normal];

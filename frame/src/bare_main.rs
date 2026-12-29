@@ -130,18 +130,18 @@ fn kswapd_run(node: usize) {
     narf_userspace::handlers::set_proc_comm(tid.raw(), &alloc::format!("kswapd{node}"));
 }
 
-/// Take about `pages` pages back on `node`. Returns how many went.
+/// Take about `pages` pages back on `node`, those of `zone` and below. Returns how many went.
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
     feature = "idt-selftest"
 )))]
-fn kswapd_reclaim(node: usize, pages: usize) -> usize {
+fn kswapd_reclaim(node: usize, zone: narf_memory::Zone, pages: usize) -> usize {
     // kswapd's own allocations may draw the reserve
     // and must not request reclaim/OOM, wake kswapd, or compact. What it waits for is
     // what every allocation may wait for (`balance_pgdat`).
     narf_memory::slowpath::as_reclaim(true, || {
-        let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, pages);
+        let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, pages).up_to_zone(zone);
         narf_memory::reclaim::try_to_free_ctx(&ctx)
     })
 }
@@ -163,11 +163,11 @@ fn as_kswapd<F: core::future::Future>(thread: F) -> narf_memory::context::Scoped
     feature = "boot-smoke",
     feature = "idt-selftest"
 )))]
-async fn kswapd_balance(node: usize, target: usize) -> usize {
+async fn kswapd_balance(node: usize, zone: narf_memory::Zone, target: usize) -> usize {
     const AT_ONCE: usize = 1024;
     let mut freed = 0;
     while freed < target {
-        let went = kswapd_reclaim(node, (target - freed).min(AT_ONCE));
+        let went = kswapd_reclaim(node, zone, (target - freed).min(AT_ONCE));
         if went == 0 {
             break;
         }
@@ -433,7 +433,9 @@ async fn kswapd_out_of_memory(
 async fn kswapd_kthread(node: usize) {
     use core::sync::atomic::Ordering;
     use narf_memory::memcg::MemcgStep;
-    use narf_memory::reclaim::Constraint;
+    use narf_memory::reclaim::{
+        highest_short_zone, reclaim_goal_up_to, under_low_watermark_up_to, Constraint,
+    };
     // Bound the passes per wake so a persistently-unbalanced node can't spin
     // the kthread; a still-pressured node re-wakes it on the next allocation.
     const MAX_PASSES: usize = 64;
@@ -443,9 +445,11 @@ async fn kswapd_kthread(node: usize) {
     let mut bound_retries = narf_memory::oom::ReclaimRetries::new();
     let mut bound_to = Constraint::None;
     let mut freed_nothing = false;
+    // `kswapd_highest_zoneidx`.
+    let mut zone = narf_memory::Zone::Normal;
     reclaim_wait::kswapd_runs();
     loop {
-        let settled = freed_nothing || narf_memory::reclaim::reclaim_goal_node(node) == 0;
+        let settled = freed_nothing || reclaim_goal_up_to(node, zone) == 0;
         let asleep_since = narf_time::monotonic_ns();
         // Park until the allocator signals work for THIS node. Register-then-
         // recheck closes the wake/park race (a wake between the swap and the
@@ -470,6 +474,7 @@ async fn kswapd_kthread(node: usize) {
         // failure can come from fragmentation or reclaimable slab/cache state
         // that the aggregate free-page watermark does not expose.
         let request = narf_memory::reclaim::take_reclaim_request(node);
+        zone = narf_memory::reclaim::take_wanted_zone(node, zone);
         // For CPUs that came online since the last time.
         narf_memory::lru::make_batches();
         let requested = request.target_pages;
@@ -490,9 +495,10 @@ async fn kswapd_kthread(node: usize) {
                 requests.step()
             };
             // The node's own shortage does not wait for them.
-            if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
-                let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
-                total_freed = total_freed.saturating_add(kswapd_reclaim(node, goal));
+            if step != MemcgStep::Done && under_low_watermark_up_to(node, zone) {
+                let goal = reclaim_goal_up_to(node, zone).clamp(64, 1024);
+                let short = highest_short_zone(node, zone);
+                total_freed = total_freed.saturating_add(kswapd_reclaim(node, short, goal));
                 narf_scheduler::yield_now().await;
             }
             match step {
@@ -516,25 +522,24 @@ async fn kswapd_kthread(node: usize) {
         // Once a node crosses low, keep balancing against its actual free-page
         // deficit until high. Gross eviction is not the stop condition because
         // compressed swap payload and metadata consume part of every batch.
-        let mut balance_to_high = narf_memory::reclaim::under_low_watermark_node(node);
+        let mut balance_to_high = under_low_watermark_up_to(node, zone);
         if explicit_remaining > 0 || balance_to_high {
             narf_memory::vmstat::count_event(narf_memory::vmstat::VmEvent::Pageoutrun, 1);
         }
         while pass < MAX_PASSES
-            && (explicit_remaining > 0
-                || (balance_to_high && narf_memory::reclaim::reclaim_goal_node(node) > 0))
+            && (explicit_remaining > 0 || (balance_to_high && reclaim_goal_up_to(node, zone) > 0))
         {
-            let under_low = narf_memory::reclaim::under_low_watermark_node(node);
+            let under_low = under_low_watermark_up_to(node, zone);
             balance_to_high |= under_low;
             let target = if balance_to_high {
-                narf_memory::reclaim::reclaim_goal_node(node)
+                reclaim_goal_up_to(node, zone)
                     .max(cpu_floor)
                     .max(explicit_remaining)
             } else {
                 explicit_remaining
             };
 
-            let freed = kswapd_balance(node, target).await;
+            let freed = kswapd_balance(node, highest_short_zone(node, zone), target).await;
 
             if freed == 0 {
                 // A pass may only find pages in use, which start anew with it.
@@ -551,7 +556,7 @@ async fn kswapd_kthread(node: usize) {
             zero_progress_passes = 0;
             total_freed = total_freed.saturating_add(freed);
             explicit_remaining = explicit_remaining.saturating_sub(freed);
-            balance_to_high |= narf_memory::reclaim::under_low_watermark_node(node);
+            balance_to_high |= under_low_watermark_up_to(node, zone);
             // Keep reserve-pressure fault waiters parked until this bounded
             // balancing cycle finishes. `freed` is gross reclaim progress:
             // swap metadata and compressed payload allocations can consume

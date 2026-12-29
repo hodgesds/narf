@@ -2849,6 +2849,7 @@ fn reserve_permits_zoned(
     // bit when a lock may be held, so this is safe under allocator locks.
     let low = crate::reclaim::under_low_watermark_node_zone(node, zone);
     if low {
+        crate::reclaim::want_zone(node, zone);
         crate::reclaim::wake_kswapd(node);
     }
     if flags.contains(crate::context::AllocFlags::ATOMIC) {
@@ -2882,14 +2883,14 @@ fn reserve_permits_zoned(
     if ctx.may_use_reserve() {
         note_block_failure(pages.trailing_zeros() as u8, BLOCK_FAIL_RESERVE);
         if flags.may_reclaim() && crate::reclaim::zone_is_short(zone) {
-            crate::reclaim::request_reclaim_with_oom(reclaim_node(node), pages);
+            crate::reclaim::request_reclaim_with_oom_in(reclaim_node(node), zone, pages);
         } else {
-            crate::reclaim::request_reclaim(reclaim_node(node), pages);
+            crate::reclaim::request_reclaim_in(reclaim_node(node), zone, pages);
         }
         return Err(FrameAllocError::Exhausted);
     }
     if !any_zone {
-        crate::reclaim::request_reclaim(reclaim_node(node), pages);
+        crate::reclaim::request_reclaim_in(reclaim_node(node), zone, pages);
         return Err(FrameAllocError::Exhausted);
     }
     Err(pressure_ticket(node, ctx))
@@ -2929,6 +2930,7 @@ fn reserve_permits_strict(ctx: AllocContext, node: usize) -> Result<ReserveClaim
         return Ok(ReserveClaim::INERT);
     }
     if crate::reclaim::under_low_watermark_node(node) {
+        crate::reclaim::want_zone(node, zone);
         crate::reclaim::wake_kswapd(node);
     }
     let min = crate::reclaim::watermark_min_node_zone(node, zone);

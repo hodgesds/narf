@@ -439,12 +439,18 @@ pub enum VmEvent {
     PgallocNormal,
     /// `PGFREE`: pages that came back to it.
     Pgfree,
+    /// `ALLOCSTALL_DMA32`: memory below 4 GiB ran short, and who asked for it reclaimed
+    /// itself.
+    AllocstallDma32,
     /// `ALLOCSTALL_NORMAL`: memory for the kernel ran short, and who asked for it had
     /// the heap give frames back.
     AllocstallNormal,
     /// `ALLOCSTALL_MOVABLE`: the same for a page of a program or of a file, for which
     /// the task reclaimed itself ([`crate::direct_reclaim`]).
     AllocstallMovable,
+    /// `PGSCAN_SKIP_NORMAL`: pages that a pass for memory below 4 GiB passed over, since they
+    /// are not there.
+    PgskipNormal,
     /// `PGSCAN_DIRECT_THROTTLE`: a task waited for kswapd instead of reclaiming too.
     PgscanDirectThrottle,
     /// `PGSCAN_ZONE_RECLAIM_SUCCESS`: `reclaim::node` made room.

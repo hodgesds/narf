@@ -821,6 +821,7 @@ pub(crate) fn write_out_pages(pages: &[Isolated]) -> usize {
 /// Takes pages used lately or not, and counts nothing: who took them off their lists does.
 const PASS: ReclaimCtx = ReclaimCtx {
     node: None,
+    zone: crate::buddy::Zone::Normal,
     memcg: 0,
     target_pages: usize::MAX,
     flags: ReclaimFlags::LAST_TRY,

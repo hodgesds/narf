@@ -23,7 +23,7 @@
 extern crate alloc as alloc_crate;
 
 use alloc_crate::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -461,6 +461,20 @@ pub fn reclaim_goal_node(node: usize) -> usize {
     reclaim_goal_node_zone(node, Zone::Dma32) + reclaim_goal_node_zone(node, Zone::Normal)
 }
 
+/// [`under_low_watermark_node`] for `zone` and those below it.
+pub fn under_low_watermark_up_to(node: usize, zone: Zone) -> bool {
+    under_low_watermark_node_zone(node, Zone::Dma32)
+        || (zone == Zone::Normal && under_low_watermark_node_zone(node, zone))
+}
+
+/// [`reclaim_goal_node`] for `zone` and those below it.
+pub fn reclaim_goal_up_to(node: usize, zone: Zone) -> usize {
+    match zone {
+        Zone::Dma32 => reclaim_goal_node_zone(node, zone),
+        Zone::Normal => reclaim_goal_node(node),
+    }
+}
+
 /// The first sleep of kswapd is so short (`HZ/10` in `kswapd_try_to_sleep`).
 const KSWAPD_SHORT_SLEEP_NS: u64 = 100_000_000;
 
@@ -888,19 +902,65 @@ fn publish_reclaim_work(
     })
 }
 
+/// `kswapd_highest_zoneidx` of each node: one more than the number of the highest zone that
+/// memory was wanted from since its kswapd last looked; 0 for none.
+static WANTED_ZONE: [AtomicU8; crate::frame::MAX_NUMA_NODES] =
+    [const { AtomicU8::new(0) }; crate::frame::MAX_NUMA_NODES];
+
+/// Memory of `zone` or below is wanted from the kswapd of `node`, which is about to be woken.
+pub(crate) fn want_zone(node: usize, zone: Zone) {
+    if let Some(wanted) = WANTED_ZONE.get(node) {
+        wanted.fetch_max(zone.index() as u8 + 1, Ordering::Relaxed);
+    }
+}
+
+/// The highest zone that memory of `node` was wanted from since the last call. If nobody has
+/// asked it is that of the time `before` (`kswapd_highest_zoneidx`).
+pub fn take_wanted_zone(node: usize, before: Zone) -> Zone {
+    let wanted = WANTED_ZONE.get(node);
+    match wanted.map_or(0, |wanted| wanted.swap(0, Ordering::Relaxed)) {
+        0 => before,
+        1 => Zone::Dma32,
+        _ => Zone::Normal,
+    }
+}
+
+/// The highest zone up to `zone` that is below its high mark on `node`, or `zone` if none is:
+/// pages of a zone above that one do not help.
+pub fn highest_short_zone(node: usize, zone: Zone) -> Zone {
+    let short = |zone| reclaim_goal_node_zone(node, zone) != 0;
+    if zone == Zone::Normal && !short(Zone::Normal) && short(Zone::Dma32) {
+        Zone::Dma32
+    } else {
+        zone
+    }
+}
+
+/// [`request_reclaim`] for memory of `zone` or below.
+pub(crate) fn request_reclaim_in(node: usize, zone: Zone, pages: usize) {
+    want_zone(node, zone);
+    let _ = publish_reclaim_request(node, pages, false, false);
+}
+
 /// Ask the background reclaimer for up to `pages` base pages on `node`.
 ///
 /// Requests are allocation-free, non-blocking, and coalesced by maximum rather
 /// than addition so a burst of failures cannot manufacture an unbounded debt.
 /// A zero-sized or out-of-range request is ignored.
 pub fn request_reclaim(node: usize, pages: usize) {
-    let _ = publish_reclaim_request(node, pages, false, false);
+    request_reclaim_in(node, crate::frame::default_zone(), pages);
 }
 
 /// Publish background work for a genuinely failed allocation and authorize OOM
 /// policy if its reclaim pass makes no progress. Target and authorization are
 /// one atomic update, including when an ordinary request is already pending.
 pub fn request_reclaim_with_oom(node: usize, pages: usize) {
+    request_reclaim_with_oom_in(node, crate::frame::default_zone(), pages);
+}
+
+/// [`request_reclaim_with_oom`] for memory of `zone` or below.
+pub(crate) fn request_reclaim_with_oom_in(node: usize, zone: Zone, pages: usize) {
+    want_zone(node, zone);
     let _ = publish_reclaim_request(node, pages, true, false);
 }
 
@@ -913,6 +973,17 @@ pub(crate) fn request_reclaim_ticket(
     pages: usize,
     authorize_oom: bool,
 ) -> Option<ReclaimTicket> {
+    request_reclaim_ticket_in(node, crate::frame::default_zone(), pages, authorize_oom)
+}
+
+/// [`request_reclaim_ticket`] for memory of `zone` or below.
+pub(crate) fn request_reclaim_ticket_in(
+    node: usize,
+    zone: Zone,
+    pages: usize,
+    authorize_oom: bool,
+) -> Option<ReclaimTicket> {
+    want_zone(node, zone);
     publish_reclaim_request(node, pages, authorize_oom, authorize_oom)
 }
 
@@ -1466,6 +1537,7 @@ pub fn wake_all_kswapd() {
         let node = mask.trailing_zeros() as usize;
         mask &= mask - 1;
         if node < crate::frame::MAX_NUMA_NODES {
+            want_zone(node, crate::frame::default_zone());
             wake_kswapd(node);
         }
     }
@@ -1751,6 +1823,8 @@ impl ReclaimFlags {
 pub struct ReclaimCtx {
     /// NUMA node being reclaimed for; `None` = global (any node).
     pub node: Option<usize>,
+    /// The highest zone whose pages are of use to who needs the memory (`reclaim_idx`).
+    pub zone: Zone,
     /// Memory cgroup being reclaimed for, with those below it;
     /// 0 = global.
     pub memcg: u64,
@@ -1765,6 +1839,7 @@ impl ReclaimCtx {
     pub const fn global(target_pages: usize) -> Self {
         Self {
             node: None,
+            zone: Zone::Normal,
             memcg: 0,
             target_pages,
             flags: ReclaimFlags::GLOBAL,
@@ -1775,6 +1850,7 @@ impl ReclaimCtx {
     pub const fn for_node(node: usize, target_pages: usize) -> Self {
         Self {
             node: Some(node),
+            zone: Zone::Normal,
             memcg: 0,
             target_pages,
             flags: ReclaimFlags::KSWAPD,
@@ -1785,10 +1861,18 @@ impl ReclaimCtx {
     pub const fn for_memcg(memcg: u32, target_pages: usize) -> Self {
         Self {
             node: None,
+            zone: Zone::Normal,
             memcg: memcg as u64,
             target_pages,
             flags: ReclaimFlags::empty(),
         }
+    }
+
+    /// The same, for memory that has to be in `zone` or below.
+    #[must_use]
+    pub const fn up_to_zone(mut self, zone: Zone) -> Self {
+        self.zone = zone;
+        self
     }
 
     /// Same scope, different target (swappiness shares, spill).

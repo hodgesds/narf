@@ -261,7 +261,12 @@ impl Lruvec {
 
     /// `lruvec_lru_size` over all zones.
     pub(crate) fn size(&self, lru: Lru) -> u64 {
-        (self.sizes[lru as usize].iter())
+        self.size_up_to(lru, Zone::Normal)
+    }
+
+    /// `lruvec_lru_size` over `zone` and those below it.
+    pub(crate) fn size_up_to(&self, lru: Lru, zone: Zone) -> u64 {
+        (self.sizes[lru as usize][..=zone.index()].iter())
             .map(|pages| pages.load(Ordering::Relaxed))
             .sum::<i64>()
             .max(0) as u64
@@ -517,6 +522,14 @@ pub fn pages_within(root: u32, node: usize, lru: Lru) -> u64 {
         return crate::vmstat::node_pages(Some(node), lru.item());
     }
     sum_within(root, node, |lists| lists.size(lru))
+}
+
+/// [`pages_within`] for pages in `zone` and those below it.
+pub(crate) fn pages_within_up_to(root: u32, node: usize, lru: Lru, zone: Zone) -> u64 {
+    if zone == Zone::Normal {
+        return pages_within(root, node, lru);
+    }
+    sum_within(root, node, |lists| lists.size_up_to(lru, zone))
 }
 
 /// `lruvec_page_state` of what `what` counts, likewise.
@@ -1177,24 +1190,47 @@ impl Cluster {
     }
 }
 
-/// `isolate_lru_folios`: take folios with up to `wanted` pages from the old end of list `lru`
-/// of cgroup `id` on `node`, and put them into `taken`, which is empty. Returns how many pages
-/// were looked at.
-pub(crate) fn isolate(id: u32, node: usize, lru: Lru, wanted: usize, taken: &mut Cluster) -> u64 {
+/// `SWAP_CLUSTER_MAX_SKIPPED`: so many folios of other zones are passed over under one hold of
+/// the lock. Those that come then are taken, whether they are of use or not.
+const MAX_SKIPPED: usize = CLUSTER << 10;
+
+/// `isolate_lru_folios`: take folios with up to `wanted` pages, all in `zone` or below, from
+/// the old end of list `lru` of cgroup `id` on `node`, and put them into `taken`, which is
+/// empty. Those of a higher zone go to the new end. Returns how many pages were looked at,
+/// with those.
+pub(crate) fn isolate(
+    (id, node): (u32, usize),
+    lru: Lru,
+    zone: Zone,
+    wanted: usize,
+    taken: &mut Cluster,
+) -> u64 {
     let mut held = Held::lock(id, node);
     let Held { lists, guard, .. } = &mut held;
     let mut scanned = 0u64;
     let wanted = wanted.min(CLUSTER) as u64;
+    let (mut first_skipped, mut skipped, mut skipped_pages) = (0, 0, 0);
     while scanned < wanted {
         let Some(pfn) = (guard.0.get(lru as usize))
             .map(|ends| ends.oldest)
-            .filter(|pfn| *pfn != 0)
+            // Once around: only pages that were passed over are left.
+            .filter(|pfn| *pfn != 0 && *pfn != first_skipped)
         else {
             break;
         };
         let phys = phys_of(pfn);
         let links = links_on_list(pfn);
         let pages = links.pages.load(Ordering::Relaxed);
+        if Zone::of_phys(phys.raw()).index() > zone.index() && skipped < MAX_SKIPPED {
+            lists.unlink(guard, lru, pfn, links);
+            lists.link(guard, lru, pfn, links, false);
+            if skipped == 0 {
+                first_skipped = pfn;
+            }
+            skipped += 1;
+            skipped_pages += u64::from(pages);
+            continue;
+        }
         scanned += u64::from(pages.max(1));
         let word = cow::frame_memcg_word(phys);
         lists.unlink(guard, lru, pfn, links);
@@ -1210,7 +1246,11 @@ pub(crate) fn isolate(id: u32, node: usize, lru: Lru, wanted: usize, taken: &mut
             lists.link(guard, lru, pfn, links, false);
         }
     }
-    scanned
+    drop(held);
+    if skipped_pages != 0 {
+        count_event(VmEvent::PgskipNormal, skipped_pages);
+    }
+    scanned + skipped_pages
 }
 
 /// `folio_isolate_lru`: take the page at `phys` off its list. `None` if it is on none. The

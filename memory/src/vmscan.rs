@@ -797,7 +797,7 @@ impl<'a> Pass<'a> {
         let online = lru::is_online(id);
         let lists = lru::lruvec(id, node);
         EVICTABLE.map(|lru| {
-            let size = lists.size(lru);
+            let size = lists.size_up_to(lru, self.ctx.zone);
             let mut scan = self.unprotected(id, size) >> self.priority;
             if scan == 0 && !online {
                 scan = size.min(CLUSTER as u64);
@@ -921,7 +921,7 @@ impl<'a> Pass<'a> {
         }
         lru::drain();
         let mut taken = Cluster::new();
-        let scanned = lru::isolate(id, node, lru, scan, &mut taken);
+        let scanned = lru::isolate((id, node), lru, self.ctx.zone, scan, &mut taken);
         let count = taken.count();
         let by = Reclaimer::of(self.ctx).map(Reclaimer::events);
         if let Some((scan, _)) = by {
@@ -966,7 +966,7 @@ impl<'a> Pass<'a> {
         let file = lru.is_file();
         lru::drain();
         let mut taken = Cluster::new();
-        let scanned = lru::isolate(id, node, lru, scan, &mut taken);
+        let scanned = lru::isolate((id, node), lru, self.ctx.zone, scan, &mut taken);
         lru::count_state(id, node, VmEvent::Pgrefill, scanned);
         let count = taken.count();
         if count == 0 {
@@ -1187,7 +1187,7 @@ pub fn reclaimable_pages(ctx: &ReclaimCtx) -> usize {
     let pages = |lru: Lru| -> u64 {
         (0..MAX_NUMA_NODES)
             .filter(|node| (nodes >> node) & 1 != 0)
-            .map(|node| lru::pages_within(ctx.memcg as u32, node, lru))
+            .map(|node| lru::pages_within_up_to(ctx.memcg as u32, node, lru, ctx.zone))
             .sum()
     };
     EVICTABLE

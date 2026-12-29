@@ -12,7 +12,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use super::*;
 use crate::active::mark_accessed;
 use crate::frame::{alloc_shmem_frame, alloc_user_frame, free_frame, free_pages, AllocContext};
-use crate::vmstat::MEMCG_MASK;
+use crate::vmstat::{events, MEMCG_MASK};
 use crate::PhysFrame;
 
 pub(crate) type Check = Result<(), TestResult>;
@@ -252,7 +252,13 @@ fn smoke_lru_locked_page_is_out_of_the_way() -> TestResult {
             "a locked page is among those that can go",
         )?;
         let mut taken = Cluster::new();
-        isolate(id, node, Lru::InactiveFile, CLUSTER, &mut taken);
+        isolate(
+            (id, node),
+            Lru::InactiveFile,
+            Zone::Normal,
+            CLUSTER,
+            &mut taken,
+        );
         let found = taken.pages().iter().map(|page| page.phys);
         let only_other = found.eq([other]);
         put_back(taken.pages(), 0, 0, |_| false);
@@ -265,6 +271,51 @@ fn smoke_lru_locked_page_is_out_of_the_way() -> TestResult {
     })())
 }
 kernel_test_in!("memory/lru", smoke_lru_locked_page_is_out_of_the_way);
+
+/// Who needs memory below 4 GiB gets nothing from pages above that: they are passed over, and
+/// go to the new end of their list.
+fn smoke_lru_pass_for_low_memory_skips_the_rest() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let mut pages = Pages::of_files(2, id)?;
+        let low = crate::frame::alloc_pages_zoned(Zone::Dma32, 0)
+            .map_err(|_| TestResult::Skip("no memory below 4 GiB"))?;
+        crate::frame::count_uncharged(low, 0, PageKind::File);
+        pages.0.push(low);
+        let [first, second, low] = [0, 1, 2].map(|index| pages.at(index));
+        charge_to(low, id)?;
+        let node = pages.node();
+        let zone = |phys: PhysAddr| Zone::of_phys(phys.raw());
+        if zone(first) != Zone::Normal
+            || zone(second) != Zone::Normal
+            || node_for_phys(low.raw()) != node
+        {
+            return Err(TestResult::Skip("not a node with memory on both sides"));
+        }
+        let skipped = events(VmEvent::PgskipNormal);
+        let mut taken = Cluster::new();
+        let mine = (id, node);
+        let looked = isolate(mine, Lru::InactiveFile, Zone::Dma32, CLUSTER, &mut taken);
+        let only_low = taken.pages().iter().map(|page| page.phys).eq([low]);
+        put_back(taken.pages(), 0, 0, |_| false);
+        check(only_low, "not just the page below 4 GiB was taken")?;
+        check(
+            looked == 3 && events(VmEvent::PgskipNormal) >= skipped + 2,
+            "the pages that were passed over do not count",
+        )?;
+        check(
+            on_list(id, node, Lru::InactiveFile) == [first, second, low],
+            "the pages that were passed over are not in order",
+        )?;
+        let size = |zone| pages_within_up_to(id, node, Lru::InactiveFile, zone);
+        check(
+            size(Zone::Dma32) == 1 && size(Zone::Normal) == 3,
+            "the pages of a zone are not counted",
+        )
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_pass_for_low_memory_skips_the_rest);
 
 /// Each cgroup has lists of its own. Those of one that is removed go to the one above it, as
 /// its oldest pages, also a page that was off its list just then.
