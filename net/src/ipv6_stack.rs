@@ -66,9 +66,9 @@ pub struct L4 {
     pub fragmented: bool,
 }
 
-/// Walk the next-header chain. Returns `Some` with the final L4 proto
-/// and offset of the L4 header into the original `payload`. Returns
-/// `None` on malformed extensions or an unknown next-header.
+/// Walk the next-header chain. Returns `Some` with the final L4 proto, known
+/// or not (a raw socket may be for it), and offset of the L4 header into the
+/// original `payload`. Returns `None` on malformed extensions.
 pub fn skip_extension_headers(initial_nh: u8, payload: &[u8]) -> Option<L4> {
     let mut nh = initial_nh;
     let mut off = 0usize;
@@ -100,15 +100,14 @@ pub fn skip_extension_headers(initial_nh: u8, payload: &[u8]) -> Option<L4> {
                 off += 8;
                 fragmented = true;
             }
-            // ESP (50) and AH (51) end the chain for the xfrm hook.
-            NEXT_HEADER_TCP | NEXT_HEADER_UDP | NEXT_HEADER_ICMPV6 | 50 | 51 => {
+            // ESP (50) and AH (51) end the chain too, for the xfrm hook.
+            _ => {
                 return Some(L4 {
                     proto: nh,
                     offset: off,
                     fragmented,
                 });
             }
-            _ => return None,
         }
     }
 }
