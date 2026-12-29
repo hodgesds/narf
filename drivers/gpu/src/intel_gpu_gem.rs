@@ -1572,7 +1572,8 @@ impl GemObject {
                 .and_then(|vram| vram.kernel_virt())
                 .ok_or(FsError::Busy)?;
             {
-                let staging_backing = staging.backing.lock();
+                // Nobody else has it yet.
+                let staging_backing = staging.backing.lock_nested(1);
                 for (index, frame) in staging_backing.frames.iter().enumerate() {
                     let from = (source + index as u64 * PAGE) as *const u64;
                     let to = frame.start_address().kernel_mut_ptr::<u64>();
@@ -1695,9 +1696,10 @@ impl GemObject {
             {
                 return Err(FsError::Busy);
             }
+            // Nobody else has the target yet.
             let vram = target
                 .backing
-                .lock()
+                .lock_nested(1)
                 .vram
                 .take()
                 .ok_or(FsError::InvalidData)?;

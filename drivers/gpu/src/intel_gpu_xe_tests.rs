@@ -2792,7 +2792,8 @@ fn smoke_xe_mtl_media_gt1_published_queries_queues_and_exec() -> TestResult {
         .submit_user(now, pending.context.clone(), pending.batch, None)
         .unwrap();
     *pending.reply.result.lock() = Some(Ok(fence.clone()));
-    if let Some(waker) = pending.reply.waker.lock().take() {
+    let waker = pending.reply.waker.lock().take();
+    if let Some(waker) = waker {
         waker.wake();
     }
     assert_eq!(

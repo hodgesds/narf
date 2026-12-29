@@ -2061,7 +2061,8 @@ fn smoke_measure_firmware_cross_check_matches_and_mismatches() -> TestResult {
         *outcome2.lock() = Some(cross_check_pcrs_0_7().await);
     });
     narf_scheduler::run_until_empty();
-    let check = match *outcome.lock() {
+    let ran = *outcome.lock();
+    let check = match ran {
         Some(c) => c,
         None => {
             narf_tpm::registry::__reset_for_test();
@@ -2083,7 +2084,8 @@ fn smoke_measure_firmware_cross_check_matches_and_mismatches() -> TestResult {
         *outcome2.lock() = Some(cross_check_pcrs_0_7().await);
     });
     narf_scheduler::run_until_empty();
-    let check = match *outcome.lock() {
+    let ran = *outcome.lock();
+    let check = match ran {
         Some(c) => c,
         None => {
             narf_tpm::registry::__reset_for_test();

@@ -31,13 +31,13 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
     bring_up, discover, driver_ok, fail, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
-use crate::req_gate::ReqGate;
 
 pub const VIRTIO_VIDEO_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_VIDEO_PCI_DEVICE: u16 = 0x105E;
@@ -102,7 +102,7 @@ pub struct VirtioVideoPci {
     _commandq_buf: DmaBuffer,
     commandq_notify_off: u16,
     _eventq_buf: DmaBuffer,
-    req_gate: AtomicBool,
+    req_gate: DeviceGate,
     max_caps_length: u32,
     max_resp_length: u32,
     ready: AtomicBool,
@@ -202,7 +202,7 @@ impl VirtioVideoPci {
             _commandq_buf: commandq_buf,
             commandq_notify_off,
             _eventq_buf: eventq_buf,
-            req_gate: AtomicBool::new(false),
+            req_gate: DeviceGate::new(()),
             max_caps_length,
             max_resp_length,
             ready: AtomicBool::new(true),
@@ -218,7 +218,7 @@ impl VirtioVideoPci {
         }
         let req = encode_query_capability(queue_type).ok_or(VirtioPciError::InvalidArgument)?;
         let resp_len = self.max_caps_length as usize;
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let scratch =
             narf_io::dma_alloc_coherent(&self.dma, (64 + resp_len).max(4096), DomainId::DRIVER_2)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;

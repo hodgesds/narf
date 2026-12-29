@@ -438,7 +438,9 @@ impl Drop for VirtGpuResource {
 /// Indirected so a kernel test can observe *when* it runs.
 fn host_unref(resource_id: u32) -> bool {
     #[cfg(feature = "kernel-test")]
-    if let Some(hook) = *TEST_HOST_UNREF.lock() {
+    let hook = *TEST_HOST_UNREF.lock();
+    #[cfg(feature = "kernel-test")]
+    if let Some(hook) = hook {
         return hook(resource_id);
     }
     narf_drivers_virtio::gpu_pci::probed_device()
@@ -1402,11 +1404,11 @@ fn register_card_virtgpu_resource(
     if handle != old_handle {
         state.rename_handle(old_handle, handle)?;
     }
-    if let Err(_error) =
+    let registered =
         mode_state
             .lock()
-            .register_virtgpu_import(open_id, handle, Arc::clone(&resource))
-    {
+            .register_virtgpu_import(open_id, handle, Arc::clone(&resource));
+    if let Err(_error) = registered {
         if let Some((resource, attached)) = state.take(handle) {
             release_virtgpu_resource(state.ctx_id, resource, attached);
         }
@@ -2529,7 +2531,8 @@ fn dispatch_card_for_file_inner(
             if ctx.is_render_client() {
                 return Err(FsError::PermissionDenied);
             }
-            match mode_state.lock().drop_master(open_id) {
+            let dropped = mode_state.lock().drop_master(open_id);
+            match dropped {
                 Ok(()) => Ok(0),
                 Err(_) => Err(invalid_at(line!())), // → EINVAL
             }

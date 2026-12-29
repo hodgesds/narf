@@ -542,7 +542,8 @@ impl NetXfrm {
         }
         // The device keeps the policy: `xfrm_policy_migrate` rewrites the
         // templates in place.
-        *new.xdo.lock() = old.xdo.lock().take();
+        let xdo = old.xdo.lock().take();
+        *new.xdo.lock() = xdo;
         drop(spd);
         old.kill();
         Ok(())

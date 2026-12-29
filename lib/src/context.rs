@@ -98,7 +98,13 @@ pub fn exit_irq() {
 /// (enter_irq was called more times than exit_irq).
 #[inline]
 pub fn in_irq() -> bool {
-    cpu_counter().load(Ordering::Acquire) > 0
+    in_irq_on(crate::percpu::current_cpu())
+}
+
+/// [`in_irq`] for a caller that knows its CPU and stays on it.
+#[inline]
+pub(crate) fn in_irq_on(cpu: usize) -> bool {
+    COUNTERS[cpu].load(Ordering::Acquire) > 0
 }
 
 /// Per-CPU "we're inside the trap dispatcher" flag. Set by the

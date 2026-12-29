@@ -308,7 +308,8 @@ impl Signal {
     /// the BAR.
     pub fn raise(&self) {
         self.count.fetch_add(1, Ordering::AcqRel);
-        if let Some(waker) = self.waker.lock().take() {
+        let waker = self.waker.lock().take();
+        if let Some(waker) = waker {
             waker.wake();
         }
     }

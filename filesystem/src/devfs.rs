@@ -964,14 +964,16 @@ impl FileOps for DevFb0Proxy {
     }
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        match FB0_NODE.lock().clone() {
+        let fb0_node = FB0_NODE.lock().clone();
+        match fb0_node {
             Some(n) => n.mmap_frames(offset, len),
             None => Err(FsError::Unsupported),
         }
     }
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        match FB0_NODE.lock().clone() {
+        let fb0_node = FB0_NODE.lock().clone();
+        match fb0_node {
             Some(node) => node.mmap_backing(offset, len),
             None => Err(FsError::Unsupported),
         }
@@ -2165,7 +2167,8 @@ pub(crate) fn dynamic_lookup_file(
     nodes: &IrqSafeSpinLock<DynamicMap>,
     name: &str,
 ) -> Option<Arc<dyn FileOps>> {
-    match nodes.lock().get(name).cloned()? {
+    let current_nodes = nodes.lock().get(name).cloned()?;
+    match current_nodes {
         DynamicNode::Node(node) => Some(Arc::new(MknodFile { node }) as Arc<dyn FileOps>),
         DynamicNode::Symlink { target, inode } => {
             Some(Arc::new(DevSymlink { target, inode }) as Arc<dyn FileOps>)
@@ -2269,7 +2272,7 @@ fn dynamic_rmdir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Result<(), 
     let _tree = TREE.lock();
     let mut entries = nodes.lock();
     match entries.get(name) {
-        Some(DynamicNode::Directory(dir)) if dir.entries.lock().is_empty() => {
+        Some(DynamicNode::Directory(dir)) if dir.entries.lock_nested(1).is_empty() => {
             dir.removed.store(true, Ordering::Release);
             entries.remove(name);
             Ok(())
@@ -2352,7 +2355,8 @@ fn runtime_rename(
     let _tree = TREE.lock();
     let one_map = core::ptr::eq(from.map, to.map);
     let mut source = from.map.lock();
-    let mut target = (!one_map).then(|| to.map.lock());
+    // `TREE` lets no other rename take the two the other way round.
+    let mut target = (!one_map).then(|| to.map.lock_nested(1));
     let missing = |name: &RuntimeName<'_>| {
         if name.kernel {
             FsError::OperationNotPermitted
@@ -2407,7 +2411,7 @@ fn runtime_rename(
             return Err(FsError::Busy);
         }
         if let DynamicNode::Directory(dir) = there {
-            if !dir.entries.lock().is_empty() {
+            if !dir.entries.lock_nested(2).is_empty() {
                 return Err(FsError::Busy);
             }
         }

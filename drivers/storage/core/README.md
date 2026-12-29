@@ -21,10 +21,6 @@ device itself, and per-driver crates depend on it (the
   The companion `ufs_command_upiu` / `ufs_doorbell` / `ufs_lun` /
   `ufshci_host` modules hold the builder, allocator, publication
   decision and host state machine it composes.
-- `src/req_gate.rs` — per-device request gate (`ReqGate`): mutual
-  exclusion for a synchronous transfer spins on a per-device
-  `AtomicBool` without masking interrupts, instead of holding the
-  driver's global spinlock across the whole device round-trip.
 - `src/ata_id.rs` — decoders for IDENTIFY DEVICE data (size, model, features,
   topology, cache and TRIM support) and the payloads and command choices that
   follow from it; shared by `ahci` and `ata_piix`.

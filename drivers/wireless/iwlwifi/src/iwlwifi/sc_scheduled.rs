@@ -163,9 +163,12 @@ impl Device {
                 // native owner must still resolve its UID and transport.
                 device.retire_scheduled(&mut state).await.map_err(|_| 5)
             };
-            let mut reply = completion.lock();
-            reply.result = Some(result);
-            if let Some(waker) = reply.waker.take() {
+            let waker = {
+                let mut reply = completion.lock();
+                reply.result = Some(result);
+                reply.waker.take()
+            };
+            if let Some(waker) = waker {
                 waker.wake();
             }
         }));

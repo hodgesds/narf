@@ -50,7 +50,18 @@ fn image_range(module: &Module) -> (u64, u64) {
 /// Captures of `call` must be abandonment-safe (see the arch
 /// `domain_fault` modules): on the fault path they are leaked,
 /// never dropped.
+///
+/// What the entry asked to keep of the CPU (`narf_preempt_disable`,
+/// `narf_sleep_lock_begin`) ends with it. Abandoned with a lock held, or left
+/// with one by a mistake, it would keep every other task off the CPU for good.
 pub fn run_module_code<T>(module: &Module, call: impl FnOnce() -> T) -> Result<T, ContainedFault> {
+    let before = narf_scheduler::callback_state::kept();
+    let outcome = run_guarded(module, call);
+    let _ = narf_scheduler::callback_state::give_back(before);
+    outcome
+}
+
+fn run_guarded<T>(module: &Module, call: impl FnOnce() -> T) -> Result<T, ContainedFault> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let (lo, hi) = image_range(module);

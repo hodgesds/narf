@@ -398,7 +398,8 @@ impl Drop for Ktls {
         if self.rx_conf.load(Ordering::Acquire) == TLS_CONF_SW {
             stats::dec(self.ns, Stat::CurrRxSw);
         }
-        if let Some(dev) = self.dev.lock().take() {
+        let dev = self.dev.lock().take();
+        if let Some(dev) = dev {
             dev.cleanup_tx();
             dev.cleanup_rx();
         }
@@ -1819,7 +1820,8 @@ impl SocketFile {
             // until then: a retransmission of an offloaded record still
             // needs the record list, so it is removed only once the
             // records are no longer reachable from the socket.
-            if let Some(dev) = ctx.dev.lock().take() {
+            let dev = ctx.dev.lock().take();
+            if let Some(dev) = dev {
                 if let Some(tcb) = self.kernel_tcb_id() {
                     narf_net::tcp_stack::set_tls_tx(tcb, None);
                 }

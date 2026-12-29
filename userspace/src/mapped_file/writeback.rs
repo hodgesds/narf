@@ -2143,7 +2143,8 @@ pub(crate) fn sync_all_files(device: Option<u64>) -> Result<(), FsError> {
                 first.get_or_insert(FsError::Io(narf_block::BlockError::IOError));
             }
             Some(Ok(_)) => {
-                if let Some(error) = *file.error.lock() {
+                let current_error = *file.error.lock();
+                if let Some(error) = current_error {
                     first.get_or_insert(error);
                 }
             }

@@ -2240,7 +2240,8 @@ impl FuseConnection {
             FUSE_NOTIFY_POLL => {
                 let (notify, rest) = notification_front::<FuseNotifyPollWakeupOut>(len, fetch)?;
                 sized(rest == 0)?;
-                if let Some((_, registered)) = self.poll_handles.lock().get(&notify.kh).cloned() {
+                let poll_handles = self.poll_handles.lock().get(&notify.kh).cloned();
+                if let Some((_, registered)) = poll_handles {
                     registered.store(false, Ordering::Release);
                 }
                 Ok(())
@@ -2389,7 +2390,8 @@ impl FuseConnection {
             }
             return;
         }
-        if let Some((kh, readiness, registered)) = self.poll_requests.lock().remove(&unique) {
+        let poll_requests = self.poll_requests.lock().remove(&unique);
+        if let Some((kh, readiness, registered)) = poll_requests {
             self.replies.lock().remove(&unique);
             let out = pod_from_bytes::<FusePollOut>(&body).filter(|_| error == 0);
             if let Some(out) = out {

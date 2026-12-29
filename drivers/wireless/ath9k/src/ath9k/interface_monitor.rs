@@ -72,7 +72,9 @@ impl MonitorState {
     /// End the AF_PACKET capture generation, if any.
     pub(super) fn close_capture(&self) {
         #[cfg(feature = "builtin")]
-        if let Some(token) = self.token.lock().take() {
+        let token = self.token.lock().take();
+        #[cfg(feature = "builtin")]
+        if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
         }
     }
@@ -242,7 +244,8 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         let entry = entry.unwrap();
         // A selected channel the radio has not retuned to yet is the
         // worker's transition; never capture on the wrong channel.
-        if let Some(channel) = *self.monitor.channel.lock() {
+        let channel = *self.monitor.channel.lock();
+        if let Some(channel) = channel {
             let frequency = self
                 .radio
                 .try_lock()
@@ -291,7 +294,8 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             }
         };
         let progress = !frames.is_empty();
-        if let Some(token) = *self.monitor.token.lock() {
+        let current_token = *self.monitor.token.lock();
+        if let Some(token) = current_token {
             if !self.current() {
                 self.monitor.close_capture();
                 return progress;

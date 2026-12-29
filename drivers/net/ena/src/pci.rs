@@ -179,7 +179,8 @@ impl PciFunction {
 
     /// The vectors go away; nobody waits on them any more.
     pub fn detach(&self, vectors: &[u8]) {
-        if let Some(mut table) = self.vectors.lock().table.take() {
+        let table = self.vectors.lock().table.take();
+        if let Some(mut table) = table {
             // SAFETY: the device is reset or was never started.
             unsafe { table.disable() };
         }

@@ -310,7 +310,8 @@ impl PfkeySock {
         SOCKS
             .lock()
             .retain(|w| w.strong_count() != 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(self)));
-        if let Some(mut d) = self.dump.lock().take() {
+        let d = self.dump.lock().take();
+        if let Some(mut d) = d {
             if let Some(h) = d.held.as_mut() {
                 h.zeroize();
             }

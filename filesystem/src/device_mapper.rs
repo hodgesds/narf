@@ -168,7 +168,11 @@ fn mapping(registry_name: &str) -> Option<Arc<Mapping>> {
 }
 pub fn mapping_info(name: &str) -> Option<MappingInfo> {
     let map = mapping(name)?;
-    let table = map.live.table();
+    // The table goes here, not under the metadata lock: the last reference to
+    // one closes its devices.
+    let backings = map.live.table().map_or_else(Vec::new, |t| {
+        t.devices().iter().map(|d| (d.name, d.id)).collect()
+    });
     let suspended = map.live.is_suspended();
     let backings = table.map_or_else(Vec::new, |t| {
         t.devices().iter().map(|d| (d.name, d.id)).collect()
