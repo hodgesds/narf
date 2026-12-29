@@ -81,124 +81,144 @@ pub(crate) fn has_page(word: u64) -> bool {
 
 // ── From a page to its slot ────────────────────────────────────────
 
-/// The slot of each page of the cache (`folio->swap`), by the address of the page: a hash
-/// table with linear probing. An address of 0 is a free row.
+/// Pages of memory in one [`Leaf`], and leaves in one [`Branch`]. Each of them takes a page.
+const LEAF_PAGES: usize = 512;
+const BRANCH_LEAVES: usize = 128;
+
+/// The [`SwapPte::encode`] of the slot of each page, 0 for one that is not in the cache.
+type Leaf = TcbVec<u64>;
+/// An empty leaf is one that was never needed.
+type Branch = TcbVec<Leaf>;
+
+/// The slot of each page of the cache (`folio->swap`), by the address of the page. It grows
+/// by a page at a time, for the memory that swap has been read into, and does not shrink:
+/// at most 8 bytes for each page of memory.
 #[derive(Debug)]
 pub(crate) struct FrameIndex {
-    rows: TcbVec<(u64, SwapPte)>,
-    len: usize,
+    branches: TcbVec<Branch>,
 }
 
-const NO_ROW: (u64, SwapPte) = (
-    0,
-    SwapPte {
-        swap_type: 0,
-        offset: 0,
-    },
-);
+/// What a [`FrameIndex`] lacks for a page, and then, what it is to have.
+enum Part {
+    /// So many branches, all empty. Those that are there move over.
+    Branches(TcbVec<Branch>),
+    Branch(Branch),
+    Leaf(Leaf),
+}
+
+/// The kinds of [`Part`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Lack {
+    Branches(usize),
+    Branch,
+    Leaf,
+}
+
+impl Part {
+    /// `None` if there is no memory for it.
+    fn new(lack: Lack) -> Option<Self> {
+        fn table<T>(len: usize, empty: fn() -> T) -> Option<TcbVec<T>> {
+            let mut rows = TcbVec::new();
+            rows.try_reserve(len).ok()?;
+            rows.resize_with(len, empty);
+            Some(rows)
+        }
+        match lack {
+            Lack::Branches(len) => table(len, TcbVec::new).map(Self::Branches),
+            Lack::Branch => table(BRANCH_LEAVES, TcbVec::new).map(Self::Branch),
+            Lack::Leaf => table(LEAF_PAGES, || 0).map(Self::Leaf),
+        }
+    }
+}
 
 impl FrameIndex {
     pub(crate) const fn new() -> Self {
         Self {
-            rows: TcbVec::new(),
-            len: 0,
+            branches: TcbVec::new(),
         }
     }
 
-    /// The size that the table is to have, if it is more than half full.
-    fn wants(&self) -> Option<usize> {
-        const LEAST: usize = 64;
-        ((self.len + 1) * 2 > self.rows.len()).then(|| (self.rows.len() * 2).max(LEAST))
+    /// Where the page at `phys` stands: which branch, which leaf of it, and where in that.
+    fn place(phys: PhysAddr) -> (usize, usize, usize) {
+        let page = (phys.raw() / PAGE_SIZE) as usize;
+        let leaf = page / LEAF_PAGES;
+        (
+            leaf / BRANCH_LEAVES,
+            leaf % BRANCH_LEAVES,
+            page % LEAF_PAGES,
+        )
     }
 
-    /// No room for another page, before somebody has made some ([`make_room`]).
-    fn is_full(&self) -> bool {
-        self.len + 1 >= self.rows.len()
-    }
-
-    fn home(&self, phys: u64) -> usize {
-        let hash = (phys / PAGE_SIZE).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (hash >> 32) as usize & (self.rows.len() - 1)
-    }
-
-    fn find(&self, phys: u64) -> Option<usize> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let mut at = self.home(phys);
-        loop {
-            match self.rows[at].0 {
-                0 => return None,
-                there if there == phys => return Some(at),
-                _ => at = (at + 1) & (self.rows.len() - 1),
-            }
-        }
+    fn row_mut(&mut self, phys: PhysAddr) -> Option<&mut u64> {
+        let (branch, leaf, row) = Self::place(phys);
+        (self.branches.get_mut(branch)?.get_mut(leaf)?).get_mut(row)
     }
 
     fn get(&self, phys: PhysAddr) -> Option<SwapPte> {
-        self.find(phys.raw()).map(|at| self.rows[at].1)
+        let (branch, leaf, row) = Self::place(phys);
+        SwapPte::decode(*self.branches.get(branch)?.get(leaf)?.get(row)?)
     }
 
-    /// The caller has looked that the table is not full, and that the page is not there.
-    fn insert(&mut self, phys: u64, entry: SwapPte) {
-        let mut at = self.home(phys);
-        while self.rows[at].0 != 0 {
-            at = (at + 1) & (self.rows.len() - 1);
+    /// `false` if there is no place for the page ([`make_room`]).
+    fn insert(&mut self, phys: PhysAddr, entry: SwapPte) -> bool {
+        let row = self.row_mut(phys);
+        row.map(|row| *row = entry.encode()).is_some()
+    }
+
+    fn remove(&mut self, phys: PhysAddr) {
+        if let Some(row) = self.row_mut(phys) {
+            *row = 0;
         }
-        self.rows[at] = (phys, entry);
-        self.len += 1;
     }
 
-    fn remove(&mut self, phys: u64) {
-        let Some(mut hole) = self.find(phys) else {
-            return;
-        };
-        let mask = self.rows.len() - 1;
-        let mut at = hole;
-        // Close the gap, so that a search never ends before what it looks for.
-        loop {
-            at = (at + 1) & mask;
-            let row = self.rows[at];
-            if row.0 == 0 {
-                break;
+    /// What is to be added first to have a place for the page at `phys`.
+    fn lacks(&self, phys: PhysAddr) -> Option<Lack> {
+        let (branch, leaf, _) = Self::place(phys);
+        match self.branches.get(branch) {
+            None => Some(Lack::Branches(branch + 1)),
+            Some(leaves) if leaves.is_empty() => Some(Lack::Branch),
+            Some(leaves) if leaves[leaf].is_empty() => Some(Lack::Leaf),
+            Some(_) => None,
+        }
+    }
+
+    /// Take `part`, if it is still what lacks for the page at `phys`. What is left over is
+    /// to be freed after the lock.
+    fn add(&mut self, phys: PhysAddr, part: Part) -> Option<Part> {
+        let (branch, leaf, _) = Self::place(phys);
+        match (self.lacks(phys), part) {
+            (Some(Lack::Branches(_)), Part::Branches(mut more)) => {
+                for (new, old) in more.iter_mut().zip(self.branches.iter_mut()) {
+                    core::mem::swap(new, old);
+                }
+                core::mem::swap(&mut self.branches, &mut more);
+                Some(Part::Branches(more))
             }
-            let from_home = at.wrapping_sub(self.home(row.0)) & mask;
-            if from_home >= at.wrapping_sub(hole) & mask {
-                self.rows[hole] = row;
-                hole = at;
+            (Some(Lack::Branch), Part::Branch(leaves)) => {
+                self.branches[branch] = leaves;
+                None
             }
+            (Some(Lack::Leaf), Part::Leaf(rows)) => {
+                self.branches[branch][leaf] = rows;
+                None
+            }
+            (_, part) => Some(part),
         }
-        self.rows[hole] = NO_ROW;
-        self.len -= 1;
-    }
-
-    /// Go over to `rows`, all of them free, and return the old ones, which are to be freed
-    /// after the lock. Or return `rows`, if there are as many already.
-    fn grow(&mut self, rows: TcbVec<(u64, SwapPte)>) -> TcbVec<(u64, SwapPte)> {
-        if rows.len() <= self.rows.len() {
-            return rows;
-        }
-        let old = core::mem::replace(&mut self.rows, rows);
-        self.len = 0;
-        for &(phys, entry) in old.iter().filter(|row| row.0 != 0) {
-            self.insert(phys, entry);
-        }
-        old
     }
 }
 
-/// Have room for another page. The table is allocated and freed without the lock.
-fn make_room() {
+/// Have a place for the page at `phys` in the index. What that takes is allocated and freed
+/// without the lock. `false` if there is no memory for it.
+fn make_room(phys: PhysAddr) -> bool {
     loop {
-        let wants = SWAP.lock().frames.wants();
-        let Some(size) = wants else {
-            return;
+        let Some(lack) = SWAP.lock().frames.lacks(phys) else {
+            return true;
         };
-        let mut rows = TcbVec::new();
-        rows.reserve(size);
-        rows.resize(size, NO_ROW);
-        let old = SWAP.lock().frames.grow(rows);
-        drop(old);
+        let Some(part) = Part::new(lack) else {
+            return false;
+        };
+        let rest = SWAP.lock().frames.add(phys, part);
+        drop(rest);
     }
 }
 
@@ -247,7 +267,7 @@ fn unmapped(phys: PhysAddr) {
 /// (`__swap_cache_do_add_folio`). `false` if the slot is free by now, or somebody was
 /// quicker.
 fn insert(swap: &mut SwapAreas, entry: SwapPte, phys: PhysAddr) -> bool {
-    if swap.frames.is_full() {
+    if swap.frames.lacks(phys).is_some() {
         return false;
     }
     let Some(area) = swap.area_mut(entry.swap_type) else {
@@ -261,7 +281,7 @@ fn insert(swap: &mut SwapAreas, entry: SwapPte, phys: PhysAddr) -> bool {
         _ => return false,
     }
     area.slots.count_cached(entry.offset, true);
-    swap.frames.insert(phys.raw(), entry);
+    swap.frames.insert(phys, entry);
     cow::inc_ref(phys);
     CACHED.fetch_add(1, Ordering::Relaxed);
     cow::change_frame_word(phys, |word| {
@@ -281,7 +301,7 @@ pub(crate) fn take_out(swap: &mut SwapAreas, entry: SwapPte) -> Option<PhysAddr>
     debug_assert_eq!(*word & READING, 0, "a page that is being read leaves");
     *word = 0;
     slots.count_cached(entry.offset, false);
-    swap.frames.remove(phys.raw());
+    swap.frames.remove(phys);
     CACHED.fetch_sub(1, Ordering::Relaxed);
     let clear = |word: u32| {
         (word & SWAPCACHE != 0).then_some(word & !(SWAPCACHE | SWAPCACHE_ONLY | READAHEAD))
@@ -445,7 +465,6 @@ fn look(swap: &mut SwapAreas, entry: SwapPte) -> Look {
 /// it is not worth to reclaim for.
 fn get_or_add(entry: SwapPte, ahead: usize) -> Result<(CachedPage, bool), SwapError> {
     loop {
-        make_room();
         let seen = look(&mut SWAP.lock(), entry);
         let (memcg, shadow) = match seen {
             Look::Page(page) => return Ok((page, false)),
@@ -458,6 +477,11 @@ fn get_or_add(entry: SwapPte, ahead: usize) -> Result<(CachedPage, bool), SwapEr
             _ => SwapError::MapFailed,
         })?;
         let phys = frame.start_address();
+        if !make_room(phys) {
+            // The kernel itself has no page left. The access is made again.
+            crate::frame::free_frame(frame);
+            return Err(SwapError::Busy);
+        }
         let added = insert(&mut SWAP.lock(), entry, phys);
         if added {
             crate::workingset::refault(phys, 1, shadow, false);
@@ -896,7 +920,13 @@ fn walk(
     (count, None)
 }
 
-const NOTHING: (SwapPte, PhysAddr) = (NO_ROW.1, PhysAddr::new(0));
+const NOTHING: (SwapPte, PhysAddr) = (
+    SwapPte {
+        swap_type: 0,
+        offset: 0,
+    },
+    PhysAddr::new(0),
+);
 
 /// Free up to the target of `ctx` of the pages that nobody but the cache has. They need not
 /// be written, for their slots have them. Goes once round all areas, from where the last

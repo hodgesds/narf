@@ -25,36 +25,43 @@ fn entry(offset: u64) -> SwapPte {
     }
 }
 
-/// Each page is found under its own address, also when others were taken out before it and
-/// the table has grown.
+/// Each page is found under its own address, wherever in memory it lies, also when others
+/// were taken out before it and the table has grown.
 fn smoke_swap_cache_finds_each_page() -> TestResult {
-    const PAGES: u64 = 200;
+    const PAGES: u64 = 100;
     let mut index = FrameIndex::new();
-    // Far apart, so that some of them meet in the table.
-    let phys = |page: u64| (page * page + 1) * PAGE_SIZE;
-    for page in 0..PAGES {
-        if let Some(size) = index.wants() {
-            let mut rows = TcbVec::new();
-            rows.reserve(size);
-            rows.resize(size, NO_ROW);
-            drop(index.grow(rows));
-        }
-        index.insert(phys(page), entry(page));
-    }
-    for page in (0..PAGES).step_by(3) {
-        index.remove(phys(page));
-    }
+    // Some lie close together, and the last ones far up.
+    let phys = |page: u64| PhysAddr::new((page * page * page + 1) * PAGE_SIZE);
     verdict((|| {
+        for page in 0..PAGES {
+            let at = phys(page);
+            check(index.get(at).is_none(), "a page is there before it came")?;
+            while let Some(lack) = index.lacks(at) {
+                let part = Part::new(lack).ok_or(TestResult::Skip("no memory for the table"))?;
+                drop(index.add(at, part));
+            }
+            check(index.insert(at, entry(page)), "no place for a page")?;
+        }
+        for page in (0..PAGES).step_by(3) {
+            index.remove(phys(page));
+        }
         for page in 0..PAGES {
             let wanted = (page % 3 != 0).then_some(entry(page));
             check(
-                index.get(PhysAddr::new(phys(page))) == wanted,
+                index.get(phys(page)) == wanted,
                 "a page is not under its address",
             )?;
+            let beside = PhysAddr::new(phys(page).raw() + PAGE_SIZE);
+            check(
+                page < 2 || index.get(beside).is_none(),
+                "a page is under another one's address",
+            )?;
         }
+        // One that somebody else added meanwhile is given back.
+        let leaf = Part::new(Lack::Leaf).ok_or(TestResult::Skip("no memory for the table"))?;
         check(
-            index.len as u64 == PAGES - PAGES.div_ceil(3),
-            "the pages are miscounted",
+            index.add(phys(1), leaf).is_some() && index.get(phys(1)) == Some(entry(1)),
+            "a table replaces the one that is there",
         )
     })())
 }
