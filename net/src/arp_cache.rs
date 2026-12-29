@@ -194,6 +194,11 @@ fn maybe_evict(cache: &mut TcbMap<[u8; 4], ArpEntry>) {
     if cache.len() < MAX_ENTRIES {
         return;
     }
+    // `exempt_from_gc`: permanent ones take no room of the others.
+    let learned = cache.iter().filter(|(_, e)| !e.is_permanent()).count();
+    if learned < MAX_ENTRIES {
+        return;
+    }
     // `neigh_forced_gc` reaps the entries that are worth least first, and
     // ordering matters under pressure: a Failed entry holds no usable
     // address, and a Stale one can be re-resolved, while evicting a
@@ -443,9 +448,6 @@ pub(crate) fn insert_permanent(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     let now = now_ns();
     let mut g = CACHES.lock();
     let map = get_or_create_cache(&mut g, iface_name);
-    if map.get(&ip).is_none() {
-        maybe_evict(map);
-    }
     let entry = ArpEntry {
         mac,
         state: ArpState::Reachable,

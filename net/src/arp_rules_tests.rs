@@ -217,6 +217,21 @@ fn askers_are_checked() -> Outcome {
     check(near && after, "rp_filter: no answer to who may ask")
 }
 
+/// `neigh_alloc`: as many neighbours as an administrator enters leave room for others.
+fn permanent_ones_take_no_room() -> Outcome {
+    for n in 0..arp_cache::MAX_ENTRIES as u16 {
+        let [high, low] = n.to_be_bytes();
+        arp_cache::insert_permanent(A, [10, 78, high, low], PEER);
+    }
+    let some = [[10, 77, 1, 80], [10, 77, 1, 81], [10, 77, 1, 82]];
+    for ip in some {
+        arp_cache::insert(A, ip, PEER);
+    }
+    let kept = some.into_iter().all(known) && known([10, 78, 0, 0]);
+    arp_cache::flush(A, false);
+    check(kept, "a neighbour went for a permanent one")
+}
+
 /// `arp_netdev_event`, `inetdev_event`: what a device knows when it has no carrier any more,
 /// and what it says when it is up.
 fn events() -> Outcome {
@@ -279,6 +294,7 @@ fn arp_goes_by_the_settings_of_the_device() -> TestResult {
         .and_then(|()| neighbours())
         .and_then(|()| announces())
         .and_then(|()| askers_are_checked())
+        .and_then(|()| permanent_ones_take_no_room())
         .and_then(|()| events())
         .and_then(|()| proxies());
     for name in [A, B] {
