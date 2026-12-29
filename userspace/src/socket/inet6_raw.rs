@@ -142,6 +142,11 @@ impl SocketFile {
             headers: &ipc.headers,
             checksum: self.raw6_checksum(options),
         };
+        let headers = way.labelled(ns, options.ext.ipv6_autoflowlabel.into());
+        let way = Within {
+            headers: &headers,
+            ..way
+        };
         let tstamp = TxReq::ip_append(&self.tstamp, &self.send_sockc());
         if let Err(error) = way.send(ns, buf) {
             return Some(Err(match error {

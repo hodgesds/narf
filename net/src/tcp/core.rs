@@ -60,6 +60,7 @@ use narf_memory::SockMemcg;
 
 use crate::iface;
 use crate::ipv6::addrs::AddrScope;
+use crate::ipv6::flowlabel;
 use crate::local_ports::{LocalPorts, PortSet};
 use crate::pkt::{
     self, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IPV4_HDR_LEN,
@@ -2549,7 +2550,7 @@ fn send_cookie_synack(child: &Arc<IrqSafeSpinLock<Tcb>>, flow: syncookies::Flow)
         t.iss = flow.init_sequence(t.irs, t.opts.peer_mss);
         // "Use the cookie as txhash so the SYN-ACK and the later full socket make the same
         // egress choice."
-        t.txhash = TxHash::of(t.iss);
+        t.txhash = t.txhash.with_hash(t.iss);
         // Nothing is open yet: a next hop that does not answer ends nothing.
         t.state = TcpState::Closed;
         t.opts.ts_offset = super::ts_offset::of(&t);
@@ -2579,7 +2580,7 @@ fn install_cookie_child(
 ) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     child.irs = hdr.sequence.wrapping_sub(1);
     child.rcv_nxt = hdr.sequence;
-    child.txhash = TxHash::of(child.iss);
+    child.txhash = child.txhash.with_hash(child.iss);
     // The SYN-ACK is sent and not outstanding: the ACK in hand covers it.
     child.snd_nxt = child.iss.wrapping_add(1);
     child.snd_wnd = u32::from(hdr.window) << opts.peer_wscale;
@@ -7691,10 +7692,13 @@ fn handle_unconnected6(
         accept_into_listen6(&listener, src, dst, hdr, segment, rx, isn);
         return;
     }
+    // `tcp_v6_send_reset` without a socket.
+    let reflects = flowlabel::reflects(net_ns_id, flowlabel::Reflect::TcpReset);
     let way = Way {
         net_ns_id,
         dif,
         tos: rx.tos,
+        flow_label: if reflects { rx.flow_label } else { 0 },
         ..Way::default()
     };
     let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
@@ -8026,6 +8030,11 @@ impl ListenerParams {
             way: Way {
                 dif: rx.dif,
                 tos: rx.tos,
+                flow_label: if v6 && l.ip.reflects {
+                    rx.flow_label
+                } else {
+                    0
+                },
                 ..way_of(&l)
             },
             ip: l.ip.of_child(l.net_ns_id, v6, rx.tos),
@@ -8054,6 +8063,7 @@ impl ListenerParams {
         child.route_by = self.way.by;
         child.ip = self.ip;
         child.txhash = self.txhash;
+        txhash::reflect(child, self.arrived.flow_label);
         let headers = crate::rx_headers::current();
         child.packets = Packets::of_syn(self.ip.wanted, child.is_ipv6, self.arrived, &headers);
         child.priority = self.priority;
@@ -8440,6 +8450,7 @@ fn process_in_state(
         if is_opened_by_listener(&t) {
             let v6 = t.is_ipv6;
             t.packets.open(v6, rx);
+            txhash::reflect(&mut t, rx.flow_label);
         }
         match check_req(&t, hdr, payload.len(), parsed.timestamps) {
             ReqCheck::Pass => {

@@ -331,7 +331,28 @@ pub(super) fn select_source_v6(
 /// An IPv4 address and a port.
 type Name4 = (u32, u16);
 
+/// An end of a datagram: its address and port.
+type End6<'a> = (&'a [u8; 16], u16);
+
 impl SocketFile {
+    /// `ip6_make_flowlabel`: `sent`, the headers of a datagram within the host between `ends`,
+    /// with the flow label that it gets by the options of the socket if they name none.
+    fn headers_within_host(
+        &self,
+        sent: &TxHeaders,
+        options: &super::SockOptions,
+        (from, to): (End6<'_>, End6<'_>),
+    ) -> TxHeaders {
+        narf_net::ipv6::flowlabel::labelled(
+            self.net_ns_id(),
+            sent,
+            options.ext.ipv6_autoflowlabel.into(),
+            (from.0, to.0),
+            narf_net::pkt::IP_PROTO_UDP,
+            (from.1, to.1),
+        )
+    }
+
     /// The datagrams of this socket, whose options are `options`, from `src` and
     /// `sport` to port `dport` (`udpv6_sendmsg`, `ip6_datagram_flow_key_init`).
     fn udp_flow6(
@@ -1010,6 +1031,7 @@ impl SocketFile {
                     mark: options.ext.mark,
                     uid: self.sk_uid,
                     device_hop_limit: hop_limit < 0,
+                    auto_label: options.ext.ipv6_autoflowlabel.into(),
                 },
                 tstamp.clone(),
             );
@@ -1093,6 +1115,8 @@ impl SocketFile {
         } else {
             hop_limit
         };
+        let ends = ((&source, local_port), (&dest.0, dest.1));
+        let headers = self.headers_within_host(&ipc.headers, &options, ends);
         let received = match narf_net::ipv6_stack::udp_passes_loopback(
             self.net_ns_id(),
             source,
@@ -1101,7 +1125,7 @@ impl SocketFile {
             dest.1,
             hop_limit as u8,
             options.ext.ipv6_tclass as u8,
-            &ipc.headers,
+            &headers,
             buf,
         ) {
             Ok(received) => received,
@@ -1140,7 +1164,7 @@ impl SocketFile {
                     hwtstamp_ns: None,
                     pkt_len: 0,
                     inet4_rx: None,
-                    headers: headers_of(&ipc.headers, &dest.0, &options),
+                    headers: headers_of(&headers, &dest.0, &options),
                 },
                 gso,
             );
@@ -1221,6 +1245,8 @@ impl SocketFile {
             None => local,
         };
         if options.ext.ipv6_mc_loop && super::sockopt::host_joined_v6(ns, egress, &dest.0) {
+            let ends = ((&source, local_port), (&dest.0, dest.1));
+            let headers = self.headers_within_host(&ipc.headers, &options, ends);
             let received = match narf_net::ipv6_stack::udp_copy_passes(
                 ns,
                 egress,
@@ -1230,7 +1256,7 @@ impl SocketFile {
                 dest.1,
                 hops as u8,
                 options.ext.ipv6_tclass as u8,
-                &ipc.headers,
+                &headers,
                 buf,
             ) {
                 Ok(received) => received,
@@ -1266,7 +1292,7 @@ impl SocketFile {
                         hwtstamp_ns: None,
                         pkt_len: 0,
                         inet4_rx: None,
-                        headers: headers_of(&ipc.headers, &dest.0, &options),
+                        headers: headers_of(&headers, &dest.0, &options),
                     },
                     gso,
                 );
@@ -1300,6 +1326,7 @@ impl SocketFile {
                 mark: options.ext.mark,
                 uid: self.sk_uid,
                 device_hop_limit: false,
+                auto_label: options.ext.ipv6_autoflowlabel.into(),
             },
             tstamp,
         ) {

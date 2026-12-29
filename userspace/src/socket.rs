@@ -1846,6 +1846,7 @@ impl SockOptions {
     /// `tcp_init_sock`, `mptcp_init_sock`), in namespace `net_ns_id`.
     fn of_new_socket(domain: u16, kind: u32, protocol: u32, net_ns_id: u64) -> Self {
         use narf_net::ip_sysctl;
+        use narf_net::ipv6::flowlabel;
         let ping = kind == SOCK_DGRAM
             && matches!(
                 (domain, protocol),
@@ -1866,6 +1867,8 @@ impl SockOptions {
                     0 => narf_net::ip_output::IP_PMTUDISC_WANT,
                     _ => narf_net::ip_output::IP_PMTUDISC_DONT,
                 },
+                ipv6_repflow: domain == AF_INET6
+                    && flowlabel::reflects(net_ns_id, flowlabel::Reflect::Established),
                 ..Default::default()
             },
             ..Self::default()
@@ -1904,6 +1907,7 @@ impl SockOptions {
             min_hop_limit: self.ext.ipv6_minhopcount as u8,
             flow_label: self.ext.ipv6_flow_label,
             auto_flow_label: self.ext.ipv6_autoflowlabel,
+            reflects: self.ext.ipv6_repflow,
             txrehash: self.ext.txrehash == 1,
             recverr: self.ext.ip_recverr,
             recverr6: self.ipv6_recverr,
@@ -12024,12 +12028,20 @@ impl SocketFile {
                     };
                     let whole = summed(source, buf);
                     let body = whole.as_deref().unwrap_or(buf);
+                    let headers = narf_net::ipv6::flowlabel::labelled(
+                        self.net_ns_id(),
+                        &ipc.headers,
+                        options.ext.ipv6_autoflowlabel.into(),
+                        (&source, &dest.0),
+                        next_header,
+                        (0, 0),
+                    );
                     let received = match narf_net::ipv6_stack::raw_passes_loopback(
                         self.net_ns_id(),
                         dest.0,
                         next_header,
                         fields,
-                        &ipc.headers,
+                        &headers,
                         body,
                     ) {
                         Ok(received) => received,
@@ -12038,11 +12050,18 @@ impl SocketFile {
                         }
                         Err(_) => return SocketOpResult::Err(SockError::PermDenied),
                     };
-                    self.rawv6_stamp_on_lo(next_header, fields, &ipc.headers, body);
+                    self.rawv6_stamp_on_lo(next_header, fields, &headers, body);
                     if !received {
                         // Dropped on its way in, which the sender does not see.
                         return SocketOpResult::Ok(buf.len() as u64);
                     }
+                    let headers = narf_net::rx_headers::RxHeaders::of_sent(
+                        &headers,
+                        &dest.0,
+                        next_header,
+                        fields.1,
+                    );
+                    let _headers = narf_net::rx_headers::RxHeadersScope::enter(headers);
                     let _ = inet6_raw::deliver(&narf_net::ipv6::raw::Received {
                         net_ns_id: self.net_ns_id(),
                         iface: "lo",
@@ -12146,6 +12165,7 @@ impl SocketFile {
                             options.ipv6_mtu_set.then_some(options.ipv6_mtu),
                             flow.by,
                             nexthop,
+                            options.ext.ipv6_autoflowlabel.into(),
                         )
                     },
                     &ipc.headers,

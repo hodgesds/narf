@@ -3838,6 +3838,11 @@ Each connection has a transmit hash, a random number (`net/src/tcp/txhash.rs`,
 and TIME-WAIT keeps that of the connection. Over IPv6 a segment that names no flow label
 gets one of the hash if `IPV6_AUTOFLOWLABEL` or `net.ipv6.auto_flowlabels` wants it
 (`ip6_make_flowlabel`), with the highest bit set under `net.ipv6.flowlabel_state_ranges`.
+Datagrams, raw and ICMPv6 messages that name none get one of their addresses, protocol and
+ports in the same way (`ipv6::flowlabel`), also within the host; neighbour discovery,
+messages about groups and tunnels have none. `net.ipv6.flowlabel_reflect` gives answers the
+label of what they answer: 1 the connections that a listener made afterwards accepts, 2
+resets for no socket, and 4 echo replies.
 With `net.ipv6.fib_multipath_hash_policy` 0 the hash also picks one of several equal
 routes (`Flow6::mp_hash`). A timeout that does not end the connection changes the hash
 and looks the route up again, unless `SO_TXREHASH` is 0; `tcpi_rehash` and

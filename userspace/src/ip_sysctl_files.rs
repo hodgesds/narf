@@ -34,6 +34,12 @@ pub(crate) fn install() {
             append: None,
         },
         NetSysctl {
+            path: "net/ipv6/flowlabel_reflect",
+            read: |ns| ip_sysctl::show(ns, Key::FlowLabelReflect),
+            write: |ns, s| ip_sysctl::store(ns, Key::FlowLabelReflect, s).map_err(sysctl_errno),
+            append: None,
+        },
+        NetSysctl {
             path: "net/ipv4/tcp_reflect_tos",
             read: |ns| ip_sysctl::show(ns, Key::TcpReflectTos),
             write: |ns, s| ip_sysctl::store(ns, Key::TcpReflectTos, s).map_err(sysctl_errno),

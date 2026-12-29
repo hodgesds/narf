@@ -29,6 +29,7 @@ pub mod conf;
 pub mod dhcpv6;
 pub mod echo;
 pub(crate) mod exception;
+pub mod flowlabel;
 pub mod icmp6_sock;
 mod ifid;
 pub mod mcast;

@@ -30,6 +30,9 @@ pub struct TxHash {
     pub(super) arrived: u32,
     /// `lrcv_flowlabel`: that of the last segment with data.
     last: u32,
+    /// `np->flow_label` where the socket has the labels of its peer
+    /// (`net.ipv6.flowlabel_reflect`), 0 for none.
+    pub(super) reflected: u32,
 }
 
 impl Default for TxHash {
@@ -47,12 +50,47 @@ impl TxHash {
             timeouts: 0,
             arrived: 0,
             last: 0,
+            reflected: 0,
+        }
+    }
+
+    /// The same with another hash, before the first segment.
+    pub(super) fn with_hash(self, hash: u32) -> Self {
+        Self {
+            reflected: self.reflected,
+            ..Self::of(hash)
         }
     }
 
     /// `tcp_save_lrcv_flowlabel`: the segment that is handled now has data to keep.
     pub(super) fn keep_label(&mut self) {
         self.last = self.arrived;
+    }
+}
+
+/// `np->flow_label`: the flow label that the segments of `t` have, 0 for the one that comes
+/// from its hash.
+pub(super) fn own_label(t: &Tcb) -> u32 {
+    match t.txhash.reflected {
+        0 => t.ip.flow_label,
+        reflected => reflected,
+    }
+}
+
+/// The socket of `t` has the flow labels of its peer: from now on that of the segment which
+/// arrived with `label` (`tcp_v6_syn_recv_sock`, `tcp_v6_do_rcv`).
+pub(super) fn reflect(t: &mut Tcb, label: u32) {
+    if t.is_ipv6 && t.ip.reflects {
+        t.txhash.reflected = label;
+    }
+}
+
+/// `tcp_v6_send_reset`: the label of a reset with which the socket of `t` answers the segment
+/// that is handled now, 0 for none of its own.
+pub(super) fn answer_label(t: &Tcb) -> u32 {
+    match t.ip.reflects {
+        true => t.txhash.arrived,
+        false => 0,
     }
 }
 

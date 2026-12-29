@@ -38,7 +38,7 @@ use narf_lib::sysctl::ipv6::{device_in, Key};
 
 use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::mib::{self, Icmp6, Ip6, Udp6};
-use crate::ipv6::{icmp6_sock, ndp, slaac};
+use crate::ipv6::{flowlabel, icmp6_sock, ndp, slaac};
 use crate::netfilter::HOOKS_IN;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
@@ -778,6 +778,8 @@ pub struct Udp6TxOpts {
     /// The hop limit is that of the device instead of the one that was given
     /// (`ip6_sk_dst_hoplimit` without `IPV6_UNICAST_HOPS`).
     pub device_hop_limit: bool,
+    /// Whether the datagram is given a flow label.
+    pub auto_label: flowlabel::Auto,
 }
 
 /// A UDP segment awaiting neighbor resolution.
@@ -1234,6 +1236,10 @@ pub fn send_udp_tstamped(
         }
         udps.push(udp);
     }
+    let ends = (&source, &destination);
+    let ports = (source_port, destination_port);
+    let auto = tx.auto_label;
+    let headers = &flowlabel::labelled(net_ns_id, headers, auto, ends, NEXT_HEADER_UDP, ports);
     // Before the neighbour is looked up: nobody is asked for the address of a
     // datagram that does not go out, and what waits for one has passed.
     let passes = udps.iter().all(|udp| {
@@ -1755,6 +1761,17 @@ pub enum Icmp6SendError {
     RateLimited,
 }
 
+/// Whether the message `body` of the kernel is given a flow label: neighbour discovery
+/// (`ip6_nd_hdr`) and what is about groups (`ip6_mc_hdr`) have none.
+fn kernel_label(body: &[u8]) -> flowlabel::Auto {
+    match body.first() {
+        Some(ICMPV6_ROUTER_SOLICITATION..=ICMPV6_REDIRECT | 130..=132 | 143) => {
+            flowlabel::Auto::Never
+        }
+        _ => flowlabel::Auto::Host,
+    }
+}
+
 /// Emit one ICMPv6 message on an already-resolved interface: make it
 /// ([`icmp6_out`]) and hand its frames to the device ([`xmit_icmp6`]).
 fn emit_icmp6_frame(
@@ -1765,7 +1782,14 @@ fn emit_icmp6_frame(
     hop_limit: u8,
     body: &[u8],
 ) -> Result<(), Icmp6SendError> {
-    let headers = TxHeaders::default();
+    let headers = flowlabel::labelled(
+        iface.net_ns_id,
+        &TxHeaders::default(),
+        kernel_label(body),
+        (&src_ip, &dst_ip),
+        NEXT_HEADER_ICMPV6,
+        (0, 0),
+    );
     let fields = (hop_limit, 0);
     let body = icmp6_out(iface, src_ip, dst_ip, fields, &headers, None, body)?;
     xmit_icmp6(
@@ -1918,6 +1942,8 @@ pub struct Icmp6TxOpts {
     pub nexthop: Option<[u8; 16]>,
     /// `IPV6_MTU`: the longest packet that the socket sends, 0 for any.
     pub frag_size: u32,
+    /// Whether a message whose headers name no flow label is given one.
+    pub auto_label: flowlabel::Auto,
 }
 
 impl Icmp6TxOpts {
@@ -1930,9 +1956,11 @@ impl Icmp6TxOpts {
         frag_size: Option<u32>,
         by: crate::route::RouteBy,
         nexthop: Option<[u8; 16]>,
+        auto_label: flowlabel::Auto,
     ) -> Self {
         Self {
             protocol: None,
+            auto_label,
             // `ip6_sk_ignore_df`: IPV6_PMTUDISC_DO, PROBE and INTERFACE keep a message
             // whole.
             dontfrag: dontfrag || matches!(pmtudisc, 2..=4),
@@ -2047,7 +2075,10 @@ pub fn send_icmp6_in(
         body,
         hop_limit,
         0,
-        Icmp6TxOpts::default(),
+        Icmp6TxOpts {
+            auto_label: kernel_label(body),
+            ..Icmp6TxOpts::default()
+        },
     )
 }
 
@@ -2146,9 +2177,11 @@ pub fn send_icmp6_headers_in(
     }
     let neighbor = icmp6_neighbor(net_ns_id, iface_name, src_ip, &first_hop, body, &tx);
     let fields = (hop_limit, tx.by.tos);
+    let protocol = tx.protocol.unwrap_or(NEXT_HEADER_ICMPV6);
+    let (ends, auto) = ((&src_ip, &first_hop), tx.auto_label);
+    let headers = &flowlabel::labelled(net_ns_id, headers, auto, ends, protocol, (0, 0));
     // Before the neighbour is looked up, as in `send_udp_tstamped`.
     let body = icmp6_out(&iface, src_ip, dst_ip, fields, headers, tx.protocol, body)?;
-    let protocol = tx.protocol.unwrap_or(NEXT_HEADER_ICMPV6);
     let dst_mac = if first_hop[0] == 0xff {
         // RFC 2464 §7: multicast IPv6 → 33:33:<low 32 bits>.
         [
@@ -3345,11 +3378,14 @@ fn handle_icmp6(
             } else {
                 dst_ip
             };
-            // `icmpv6_echo_reply`: with the traffic class of the request.
+            // `icmpv6_echo_reply`: with the traffic class of the request, and its flow label
+            // if `flowlabel_reflect` says so.
+            let headers = flowlabel::echo_reply(net_ns_id, flowinfo_of(ctx.invoking));
             let send_icmp6_in = |ns, dev: &str, from, to, message: &[u8], hop_limit| {
                 let mut tx = Icmp6TxOpts::default();
                 tx.by.tos = class_of(ctx.invoking);
-                send_icmp6_prio_in(ns, dev, from, to, message, hop_limit, 0, tx)
+                let headers = &headers;
+                send_icmp6_headers_in(ns, dev, from, to, message, hop_limit, 0, tx, headers, None)
             };
             // A cold neighbor cache queues the reply (NeighborPending)
             // and solicits; any other send failure drops it silently

@@ -12,6 +12,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use super::flowlabel::{self, Auto};
 use super::icmp6_sock::{self, Icmp6Rx};
 use super::tx_headers::TxHeaders;
 use crate::icmp_sock::{EchoReply, ReplyIp};
@@ -122,16 +123,24 @@ fn answer(net_ns_id: u64, device: &str, asked: &Icmp6Rx, mut message: Vec<u8>) {
     let Some(src) = source else {
         return;
     };
+    let headers = flowlabel::labelled(
+        net_ns_id,
+        &flowlabel::echo_reply(net_ns_id, asked.flowinfo),
+        Auto::Host,
+        (&src, &asked.src),
+        NEXT_HEADER_ICMPV6,
+        (0, 0),
+    );
     let rx = Icmp6Rx {
         ifindex: arrival_ifindex(net_ns_id, &asked.src),
         hop_limit: super::conf::hop_limit(net_ns_id, "lo"),
-        // With the traffic class of the request, and no label.
-        flowinfo: asked.flowinfo & 0x0ff0_0000,
+        // With the traffic class of the request.
+        flowinfo: (asked.flowinfo & 0x0ff0_0000) | headers.flow_label,
         ..Icmp6Rx::between(src, asked.src)
     };
     (message[0], message[1]) = (ICMPV6_ECHO_REPLY, 0);
     let message = stamped(&rx, &message, Some(CHECKSUM_AT));
-    let _ = deliver(net_ns_id, "lo", &rx, &TxHeaders::default(), message);
+    let _ = deliver(net_ns_id, "lo", &rx, &headers, message);
 }
 
 /// How an ICMPv6 message leaves that stays within the host.
@@ -150,6 +159,21 @@ pub struct Within<'a> {
 }
 
 impl Within<'_> {
+    /// Its headers with the flow label that it leaves with in namespace `net_ns_id`, where the
+    /// socket says `auto`.
+    #[must_use]
+    pub fn labelled(&self, net_ns_id: u64, auto: Auto) -> TxHeaders {
+        let ends = (&self.src, &self.dst);
+        flowlabel::labelled(
+            net_ns_id,
+            self.headers,
+            auto,
+            ends,
+            NEXT_HEADER_ICMPV6,
+            (0, 0),
+        )
+    }
+
     fn rx(&self, ifindex: u32) -> Icmp6Rx {
         Icmp6Rx {
             ifindex,

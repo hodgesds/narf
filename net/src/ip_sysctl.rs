@@ -36,9 +36,12 @@ pub enum Key {
     /// `net.ipv6.flowlabel_state_ranges`: the flow labels that the kernel makes have the
     /// highest bit, as those that nobody keeps a state for.
     FlowLabelStateRanges,
+    /// `net.ipv6.flowlabel_reflect`: which answers have the flow label of what they answer
+    /// ([`crate::ipv6::flowlabel::Reflect`]).
+    FlowLabelReflect,
 }
 
-const KEYS: usize = 6;
+const KEYS: usize = 7;
 
 impl Key {
     /// The largest value that a write may set.
@@ -50,6 +53,8 @@ impl Key {
             Self::TcpReflectTos => 1,
             // `IP6_AUTO_FLOW_LABEL_MAX`.
             Self::AutoFlowLabels => 3,
+            // `flowlabel_reflect_max`.
+            Self::FlowLabelReflect => 7,
         }
     }
 }
@@ -80,7 +85,10 @@ pub fn store(net_ns_id: u64, key: Key, text: &str) -> Result<(), i32> {
         _ => value,
     };
     SET.lock().entry(net_ns_id).or_default()[key as usize] = kept;
-    if matches!(key, Key::AutoFlowLabels | Key::FlowLabelStateRanges) {
+    if matches!(
+        key,
+        Key::AutoFlowLabels | Key::FlowLabelStateRanges | Key::FlowLabelReflect
+    ) {
         LABELS_SET.store(true, Ordering::Relaxed);
     }
     Ok(())
@@ -107,6 +115,14 @@ fn auto_flow_labels(net_ns_id: u64) -> u8 {
 /// What the file `auto_flowlabels` shows.
 pub fn show_auto_flow_labels(net_ns_id: u64) -> String {
     format!("{}\n", auto_flow_labels(net_ns_id))
+}
+
+/// `net.ipv6.flowlabel_reflect`.
+pub(crate) fn reflected_flow_labels(net_ns_id: u64) -> u8 {
+    match LABELS_SET.load(Ordering::Relaxed) {
+        true => get(net_ns_id, Key::FlowLabelReflect),
+        false => 0,
+    }
 }
 
 /// `ip6_autoflowlabel`: what `IPV6_AUTOFLOWLABEL` reads for a socket of namespace

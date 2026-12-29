@@ -505,6 +505,11 @@ impl SocketFile {
             if whole && 40 + message.len() > mtu as usize {
                 return Err(SockError::MsgSize);
             }
+            let headers = way.labelled(ns, options.ext.ipv6_autoflowlabel.into());
+            let way = Within {
+                headers: &headers,
+                ..*way
+            };
             let tstamp = TxReq::ip_append(&self.tstamp, &self.send_sockc());
             way.send(ns, message).map_err(error_of)?;
             // Through `lo`, which stamps it at once.
@@ -574,6 +579,11 @@ impl SocketFile {
             self.ping6_out(way, &device, None, options, message)?;
         }
         if options.ext.ipv6_mc_loop && sockopt::host_joined_v6(ns, egress, &way.dst) {
+            let headers = way.labelled(ns, options.ext.ipv6_autoflowlabel.into());
+            let way = Within {
+                headers: &headers,
+                ..*way
+            };
             way.copy(ns, egress, message).map_err(error_of)?;
         }
         Ok(())
@@ -605,6 +615,7 @@ impl SocketFile {
                 options.ipv6_mtu_set.then_some(options.ipv6_mtu),
                 self.route_by6(options),
                 nexthop,
+                options.ext.ipv6_autoflowlabel.into(),
             ),
             way.headers,
             tstamp.clone(),

@@ -86,7 +86,8 @@ fn with_another_host() -> Result<(), &'static str> {
             return Err("an Echo Request was refused");
         }
         let packet = one_left6()?;
-        if [packet[0], packet[1], packet[7]] != head || packet[24..40] != PEER6 {
+        // Without the bits of the flow label.
+        if [packet[0], packet[1] & 0xf0, packet[7]] != head || packet[24..40] != PEER6 {
             return Err("a request does not have the header that was asked for");
         }
         let sent = &packet[40..];

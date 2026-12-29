@@ -8,7 +8,7 @@
 //! of an IPv6 packet, and the size of its fragments.
 
 use super::ping6::{ping6, with_ping};
-use super::send_messages::{left6, with_nic6, NIC6, PEER6};
+use super::send_messages::{left6, with_nic6, IPV6_AUTOFLOWLABEL, NIC6, PEER6};
 use super::*;
 use narf_net::ipv6_stack::{icmp6_checksum, rx_frame};
 
@@ -255,6 +255,9 @@ fn smoke_abi_receive_headers_within_the_host() -> TestResult {
         let rx = bound(At::Inet6(LOOP6), SOCK_DGRAM, PORT)?;
         ask_for(rx, &[RECVHOPOPTS, FLOWINFO as u64])?;
         let tx = socket_for(At::Inet6(LOOP6), SOCK_DGRAM)?;
+        if sockopt_set_int(tx, so::IPPROTO_IPV6, IPV6_AUTOFLOWLABEL, 0)? != 0 {
+            return Err("IPV6_AUTOFLOWLABEL was refused");
+        }
         let to = sockaddr(At::Inet6(LOOP6), PORT);
         let label = [0, 5, 0x43, 0x21];
         let options: [(i32, i32, &[u8]); 2] =

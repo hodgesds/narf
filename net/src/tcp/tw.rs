@@ -325,7 +325,7 @@ fn start(t: &Tcb, state: TcpState, wait_ns: u64) {
         ends: timer::jiffies() + timer::ns_to_jiffies(wait_ns),
         by: t.route_by,
         tos: if t.is_ipv6 { t.ip.tclass } else { t.ip.tos },
-        flow_label: t.ip.flow_label,
+        flow_label: super::txhash::own_label(t),
         txhash: t.txhash.hash,
         inet6: t.is_inet6(),
         v6only: t.v6only,
