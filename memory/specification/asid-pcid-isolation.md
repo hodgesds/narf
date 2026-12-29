@@ -223,6 +223,9 @@ Teardown uses `ASIDE1IS`; a context switch invalidates only after a rollover. Ev
 under the ASID, and `ASIDE1IS` and `VAE1IS` reach all of them. Kernel leaves are
 global and are invalidated with `VAAE1IS`, `VAALE1IS` or `VMALLE1IS`.
 
+A task may issue a `TLBI` or cache maintenance on one CPU and its `DSB` on another.
+`kernel_switch` therefore runs a `DSB ISH`, as Linux `__switch_to`.
+
 ## 4. Cross-CPU TLB shootdown
 
 ### 4.1 Protocol

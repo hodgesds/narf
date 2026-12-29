@@ -171,6 +171,11 @@ pub unsafe extern "C" fn kernel_switch(out: *mut KernelContext, incoming: *const
         "stp d10, d11, [x0, #160]",
         "stp d12, d13, [x0, #176]",
         "stp d14, d15, [x0, #192]",
+        // Complete the TLB and cache maintenance that the outgoing context has
+        // issued on this CPU, in case it goes on elsewhere: a DSB there would
+        // not wait for it. membarrier relies on it as well (Linux
+        // `__switch_to`).
+        "dsb ish",
         "ldp x19, x20, [x1, #0]",
         "ldp x21, x22, [x1, #16]",
         "ldp x23, x24, [x1, #32]",
