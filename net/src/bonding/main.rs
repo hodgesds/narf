@@ -897,7 +897,7 @@ fn bond_enslave_dev(
     add_slave(bond, slave, vids);
     // From here on the slave is one like the others: a failure releases it.
     if let Err(e) = bond_try_sync_rx_mode(bond) {
-        let _ = bond_release_one(bond, slave.uid, None, None, false, false);
+        let _ = bond_release_one(bond, slave.uid, None, None, false);
         return Err(e);
     }
     bond_compute_features(bond);
@@ -1059,20 +1059,18 @@ pub fn release_slave(bond_name: &str, slave_name: &str) -> Result<(), i32> {
     let _rtnl = rtnl_lock();
     let bond = bond_by_name(bond_name).ok_or(ENODEV)?;
     let uid = iface::uid_of(slave_name).ok_or(ENODEV)?;
-    bond_release_one(&bond, uid, None, None, false, false)
+    bond_release_one(&bond, uid, None, None, false)
 }
 
 /// `__bond_release_one`. `slave_gone` / `bond_gone` are the devices as they
 /// were when one of them already left the registry; `all` is set while the
-/// bond is destroyed (no new active slave is chosen), `unregister` while the
-/// slave is unregistered or moves to another namespace.
+/// bond is destroyed (no new active slave is chosen).
 pub(super) fn bond_release_one(
     bond: &Arc<BondDev>,
     uid: DevUid,
     slave_gone: Option<&NetIfaceSnapshot>,
     bond_gone: Option<&NetIfaceSnapshot>,
     all: bool,
-    unregister: bool,
 ) -> Result<(), i32> {
     if bond_of_uid(uid).is_none_or(|b| !Arc::ptr_eq(&b, bond)) {
         return Err(EINVAL);
@@ -1162,10 +1160,6 @@ pub(super) fn bond_release_one(
         let _ = set_dev_mac(&slave.name, slave.perm_hwaddr);
     }
     let _ = set_dev_mtu(&slave.name, slave.original_mtu);
-    if !unregister {
-        // `rtnetlink_event` of the NETDEV_CHANGEUPPER.
-        netdev_event(&slave.name, nn::NETDEV_CHANGELOWERSTATE);
-    }
     Ok(())
 }
 

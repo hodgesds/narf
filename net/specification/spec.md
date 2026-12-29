@@ -527,6 +527,16 @@ up device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
 such as NetworkManager sees `IFF_LOWER_UP` follow the PHY. A carrier change
 on a down device is not announced; it shows when the device opens.
 
+There is one message for each change, whoever makes it: `call_netdevice_notifiers`
+calls `rtnetlink_event` for every event (`rtnetlink_dev_notifier`), `register` and
+`unregister` tell that a device came (`ifi_change` ~0), closed and went,
+`try_set_link_state` tells of `IFF_UP` and `IFF_RUNNING` (`netif_open`,
+`netif_close_many`), and `iface::netdev_state_change` of what has no event. While
+`iface::flags::Setup` is held, which takes the RTNL, the devices that register are
+quiet (`rtnl_link_initializing`): the first message about one is the `rtmsg_ifinfo`
+of whoever makes it. A driver's device registers with the flags and features of any
+Ethernet device, so its features are a message of their own.
+
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside
 queue-local recycling. `Frame::tx_timing` carries an optional hardware timestamp
@@ -1495,15 +1505,17 @@ operstate, carrier, address, MTU, queue metadata, and statistics), rather than
 echoing the caller's partial `RTM_SETLINK` request. Only sockets subscribed
 through `nl_groups` or `NETLINK_ADD_MEMBERSHIP` receive them.
 `build_replies_and_notifications_in(net_ns_id, datagram, admin, options) ->
-(replies, notifications)` builds the link ones while the mutation runs
-(`rtmsg_ifinfo`): a created device's RTM_NEWLINK names the device it made
-(also from a `"<kind>%d"` pattern), and an RTM_DELLINK is the deleted device's
+(replies, notifications)` builds the one of a create once the device is set up
+(`rtmsg_ifinfo`), which names the device it made (also from a `"<kind>%d"`
+pattern). Every other change of a link, and its end, goes to the event sink as it
+is made: a request with several changes sends a message for each, and
+`netif_state_change` at its end for a group, options of the device's kind,
+`IFLA_AF_SPEC` or `IFLA_XDP`, also where a later attribute was refused
+(`do_setlink`). An RTM_DELLINK is the deleted device's
 ifinfo, closed (`unregister_netdevice_many_notify`), not the request. The
 older `successful_mutation_notifications_in(net_ns_id, datagram, replies)`
-re-derives every notification from the requests. A SETLINK that asks for flags
-the device has already sends none. LINUX-GAP: changes that the kernel makes
-(driver MTU / feature changes, NETDEV_CHANGEUPPER, registrations by drivers) send
-none, and one request sends one message for all that it changed.
+re-derives every notification from the requests. What asks for the state that the
+device has already sends none.
 
 `iface::flags` has the flags of a device. An entry holds those that nothing else
 tells: which of `IFF_BROADCAST`, `IFF_LOOPBACK` and `IFF_POINTOPOINT` it was set up

@@ -349,17 +349,22 @@ mod kernel_smoke {
             }
             let _ = seen();
             tun_detach(id);
-            if carrier() != Some(false) || seen() != [(0, RTM_NEWLINK)] {
+            // One for the carrier and one of `netdev_state_change`, here and below.
+            if carrier() != Some(false) || seen() != [(0, RTM_NEWLINK); 2] {
                 return Err("a persistent device without a file kept its carrier");
             }
             let (again, _) = tun_set_iff(NAME, flags, &admin()).map_err(|_| "no attach")?;
-            if again != id || carrier() != Some(true) || seen() != [(0, RTM_NEWLINK)] {
+            if again != id || carrier() != Some(true) || seen() != [(0, RTM_NEWLINK); 2] {
                 return Err("attaching did not bring the carrier back");
             }
             tun_set_persist(id, false).map_err(|_| "TUNSETPERSIST(0)")?;
+            if seen() != [(0, RTM_NEWLINK)] {
+                return Err("TUNSETPERSIST: not one RTM_NEWLINK");
+            }
             tun_detach(id);
-            if carrier().is_some() || seen() != [(0, RTM_DELLINK)] {
-                return Err("removal: not one RTM_DELLINK");
+            // The device was up, and is closed first.
+            if carrier().is_some() || seen() != [(0, RTM_NEWLINK), (0, RTM_DELLINK)] {
+                return Err("removal: not one message for the close and one for the end");
             }
             Ok(())
         };
@@ -578,6 +583,7 @@ pub fn tun_set_iff(
         // Linux); the registry carries the zero address.
         TunKind::Tun => [0; 6],
     };
+    let _setup = iface::flags::Setup::begin();
     // `dev_get_valid_name`.
     let name =
         iface::try_register_with_context(caller.net_ns_id, template, mac, id, tun_xmit_ctx, 0)?;
@@ -652,6 +658,7 @@ fn tun_attach(name: &str, flags: u16, caller: &TunCaller<'_>) -> Result<(u64, St
     let name = String::from(dev.name.as_str());
     drop(g);
     update_carrier(id);
+    iface::netdev_state_change(&name);
     Ok((id, String::from(&*iface::ifname_of(&name))))
 }
 
@@ -679,14 +686,6 @@ fn update_carrier(id: u64) {
     }
 }
 
-/// `unregister_netdevice`, with the `RTM_DELLINK` it sends.
-fn unregister_device(name: &str) {
-    if let Some(dev) = iface::lookup(name) {
-        netlink_route::rtmsg_ifinfo(dev.net_ns_id, name, netlink_route::RTM_DELLINK);
-    }
-    iface::unregister(name);
-}
-
 /// `tun_detach` for a file that attached with [`tun_set_iff`] and is closed:
 /// its queue goes, and with the last one the device, or the carrier of a
 /// persistent one.
@@ -698,22 +697,26 @@ pub fn tun_detach(id: u64) {
         };
         let dev = &mut g[at];
         dev.numqueues = dev.numqueues.saturating_sub(1);
-        if dev.numqueues != 0 {
-            return;
-        }
-        if dev.persist {
-            // `tun_queue_purge`: the next file starts with an empty queue.
-            dev.queue.clear();
-            None
+        if dev.numqueues != 0 || dev.persist {
+            if dev.numqueues == 0 {
+                // `tun_queue_purge`: the next file starts with an empty queue.
+                dev.queue.clear();
+            }
+            Err(dev.name.clone())
         } else {
             let dev = g.remove(at);
             NR_DEVS.store(g.len(), Ordering::Release);
-            Some(dev.name)
+            Ok(dev.name)
         }
     };
     match gone {
-        Some(name) => unregister_device(&name),
-        None => update_carrier(id),
+        Ok(name) => {
+            iface::unregister(&name);
+        }
+        Err(name) => {
+            update_carrier(id);
+            iface::netdev_state_change(&name);
+        }
     }
 }
 
@@ -745,7 +748,7 @@ pub fn tun_delete(name: &str) -> Result<(), i32> {
         g.remove(at);
         NR_DEVS.store(g.len(), Ordering::Release);
     }
-    unregister_device(name);
+    iface::unregister(name);
     Ok(())
 }
 
@@ -755,6 +758,10 @@ pub fn tun_set_persist(id: u64, persist: bool) -> Result<(), i32> {
     let mut g = DEVS.lock();
     let dev = g.iter_mut().find(|d| d.id == id).ok_or(ENODEV)?;
     dev.persist = persist;
+    let name = String::from(dev.name.as_str());
+    drop(g);
+    // `do_notify`.
+    iface::netdev_state_change(&name);
     Ok(())
 }
 
@@ -768,6 +775,9 @@ pub fn tun_set_owner_group(id: u64, owner: Option<u32>, group: Option<u32>) -> R
     if let Some(group) = group {
         dev.group = group;
     }
+    let name = String::from(dev.name.as_str());
+    drop(g);
+    iface::netdev_state_change(&name);
     Ok(())
 }
 

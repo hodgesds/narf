@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! What `RTNLGRP_LINK` hears: one message for each change of a device, whoever makes
+//! it.
+
+use alloc::vec::Vec;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::{
+    build_replies_with_options, clear_event_sink, find_attr, frame_message, install_event_sink,
+    link_ops, push_rtattr, ReplyOptions, IFF_RUNNING, IFF_UP, IFLA_EVENT, IFLA_GROUP, IFLA_IFNAME,
+    IFLA_MTU, IFLA_TXQLEN, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, RTM_DELLINK,
+    RTM_NEWLINK, RTM_SETLINK,
+};
+use crate::iface;
+
+const DEV: &str = "lnevent0";
+const MAC: [u8; 6] = [0x02, 0, 0, 0, 0x4c, 0x45];
+const ALL: u32 = u32::MAX;
+const OPEN: u32 = IFF_UP | IFF_RUNNING;
+
+/// The message's type, whether the device is up in it, and `ifi_change`.
+type Told = (u16, bool, u32);
+
+static HEARD: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+
+fn hear(net_ns_id: u64, group_mask: u32, message: &[u8]) {
+    if net_ns_id == 0 && group_mask == 1 {
+        HEARD.lock().push(message.to_vec());
+    }
+}
+
+/// Run `f`, and what the listeners of `RTNLGRP_LINK` hear of the device `name`
+/// meanwhile.
+pub(crate) fn heard<R>(name: &str, f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
+    HEARD.lock().clear();
+    let prior = install_event_sink(hear);
+    let result = f();
+    match prior {
+        Some(sink) => {
+            install_event_sink(sink);
+        }
+        None => clear_event_sink(),
+    }
+    let mut messages = core::mem::take(&mut *HEARD.lock());
+    messages.retain(|message| {
+        let shown = find_attr(message, 16, IFLA_IFNAME).unwrap_or_default();
+        shown.strip_suffix(&[0]) == Some(name.as_bytes())
+    });
+    (result, messages)
+}
+
+fn word(message: &[u8], at: usize) -> u32 {
+    let raw = message.get(at..at + 4).and_then(|raw| raw.try_into().ok());
+    raw.map_or(0, u32::from_ne_bytes)
+}
+
+fn told(f: impl FnOnce()) -> Vec<Told> {
+    let ((), messages) = heard(DEV, f);
+    let about = |message: &Vec<u8>| {
+        let kind = u16::from_ne_bytes([message[4], message[5]]);
+        (kind, word(message, 24) & IFF_UP != 0, word(message, 28))
+    };
+    messages.iter().map(about).collect()
+}
+
+fn send(msg_type: u16, flags: u16, ifindex: u32, up: bool, attrs: &[(u16, &[u8])]) {
+    let mut body = alloc::vec![0u8; 4];
+    body.extend_from_slice(&ifindex.to_ne_bytes());
+    let up = if up { IFF_UP } else { 0 };
+    body.extend_from_slice(&up.to_ne_bytes());
+    body.extend_from_slice(&up.to_ne_bytes());
+    for (kind, payload) in attrs {
+        push_rtattr(&mut body, *kind, payload);
+    }
+    let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, 5, 0, &body);
+    let options = ReplyOptions {
+        net_admin: true,
+        ..ReplyOptions::default()
+    };
+    let _ = build_replies_with_options(&request, None, options);
+}
+
+fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+    Ok(())
+}
+
+/// `register_netdevice`, `netif_open`, `rtnetlink_event`, `netif_change_flags`,
+/// `netif_state_change` and `unregister_netdevice_many_notify`: a device that a
+/// driver has is told of when it comes and goes, and for each of its changes there
+/// is one message, whether the kernel makes it or a request with several.
+fn smoke_link_events_one_for_each_change() -> TestResult {
+    let result = (|| {
+        let new = |change| (RTM_NEWLINK, true, change);
+        if told(|| {
+            iface::register(DEV, MAC, discard);
+        }) != [(RTM_NEWLINK, false, ALL)]
+        {
+            return Err("a new device: not one message with all flags");
+        }
+        let index = iface::ifindex_of(DEV).ok_or("no device")?;
+        let down = told(|| {
+            for _ in 0..2 {
+                iface::set_mtu(DEV, 1400);
+            }
+            iface::netdev_state_change(DEV);
+        });
+        if down != [(RTM_NEWLINK, false, 0)] {
+            return Err("a closed device: not one message for one new MTU");
+        }
+        let open = told(|| {
+            iface::set_link_state(DEV, true);
+            iface::set_link_state(DEV, true);
+        });
+        if open != [new(OPEN)] {
+            return Err("dev_open: not one message with IFF_UP and IFF_RUNNING");
+        }
+        let kernel = told(|| {
+            iface::set_mac(DEV, [0x02, 0, 0, 0, 0x4c, 0x46]);
+            let _ = iface::change_tx_queue_len(DEV, 77);
+            iface::netdev_state_change(DEV);
+        });
+        if kernel != [new(0); 3] {
+            return Err("changes that the kernel makes: not a message for each");
+        }
+        // The queue's length, then the MTU and the group: the group has no event, and
+        // the end of the request tells of it. The flags are as they were.
+        let (long, mtu, group) = (
+            88u32.to_ne_bytes(),
+            1300u32.to_ne_bytes(),
+            7u32.to_ne_bytes(),
+        );
+        let attrs = [
+            (IFLA_TXQLEN, &long[..]),
+            (IFLA_MTU, &mtu[..]),
+            (IFLA_GROUP, &group[..]),
+        ];
+        if told(|| send(RTM_SETLINK, 0, index, true, &attrs)) != [new(0); 3] {
+            return Err("a request with three changes: not three messages");
+        }
+        if !told(|| send(RTM_SETLINK, 0, index, true, &attrs[..2])).is_empty() {
+            return Err("a request that changes nothing is told of");
+        }
+        // What was done before the error is told of as well.
+        let bad = [(IFLA_GROUP, &group[..]), (IFLA_TXQLEN, &[0xff; 4][..])];
+        if told(|| send(RTM_SETLINK, 0, index, true, &bad)) != [new(0)]
+            || iface::lookup(DEV).is_none_or(|dev| dev.tx_queue_len != 88)
+        {
+            return Err("a request that failed later: not one message of its group");
+        }
+        let gone = told(|| {
+            iface::unregister(DEV);
+        });
+        if gone != [(RTM_NEWLINK, false, OPEN), (RTM_DELLINK, false, ALL)] {
+            return Err("the end of a device: not that it closes and that it goes");
+        }
+        Ok(())
+    })();
+    iface::unregister(DEV);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("net/netlink_route", smoke_link_events_one_for_each_change);
+
+/// `rtnl_link_initializing`: nothing is told of a device that a request makes before
+/// it is as the request wants it. `NETDEV_FEAT_CHANGE` says so in `IFLA_EVENT`.
+fn smoke_link_events_of_a_new_link() -> TestResult {
+    const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
+    let mut info = Vec::new();
+    push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, b"dummy\0");
+    let mtu = 1280u32.to_ne_bytes();
+    let attrs = [
+        (IFLA_IFNAME, &b"lnevent0\0"[..]),
+        (IFLA_MTU, &mtu[..]),
+        (link_ops::IFLA_LINKINFO, &info[..]),
+    ];
+    let result = (|| {
+        // The request's own notification is what the caller sends.
+        if !told(|| send(RTM_NEWLINK, CREATE, 0, true, &attrs)).is_empty() {
+            return Err("a device is told of before it is set up");
+        }
+        if iface::lookup(DEV).is_none_or(|dev| dev.mtu != 1280 || !dev.link_up) {
+            return Err("the device is not as the request wants it");
+        }
+        let ((), features) = heard(DEV, || {
+            iface::set_hw_features(DEV, 1 << 39, 1 << 39);
+        });
+        // IFLA_EVENT_FEATURES.
+        let event = features.first().and_then(|m| find_attr(m, 16, IFLA_EVENT));
+        if features.len() != 1 || event != Some(&2u32.to_ne_bytes()[..]) {
+            return Err("other features: not one message with IFLA_EVENT");
+        }
+        let index = iface::ifindex_of(DEV).ok_or("no device")?;
+        let gone = told(|| send(RTM_DELLINK, 0, index, false, &[]));
+        if gone != [(RTM_NEWLINK, false, OPEN), (RTM_DELLINK, false, ALL)] {
+            return Err("RTM_DELLINK: not that the device closes and that it goes");
+        }
+        Ok(())
+    })();
+    iface::unregister(DEV);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("net/netlink_route", smoke_link_events_of_a_new_link);

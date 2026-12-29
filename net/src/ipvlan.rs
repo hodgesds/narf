@@ -38,9 +38,7 @@ use crate::macvlan::filter::{OwnMode, RxMode};
 use crate::macvlan::{attr, put, transfer_features, transfer_operstate, validate_mtu};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkNets, LinkReq, NetNsRef, RtnlLinkOps};
-use crate::netlink_route::{
-    rtmsg_ifinfo, rtmsg_ifinfo_change, rtnetlink_event, IFF_NOARP, RTM_DELLINK,
-};
+use crate::netlink_route::{rtmsg_ifinfo_change, IFF_NOARP};
 use crate::rtnl::{rtnl_is_held, rtnl_lock, rtnl_trylock};
 use crate::rx_mode;
 
@@ -493,7 +491,6 @@ fn address_changed(name: &str, mac: [u8; 6]) {
     let _ = iface::with_features(name, |entry| entry.mac = mac);
     if let Some(dev) = iface::lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_CHANGEADDR, &dev);
-        rtnetlink_event(nn::NETDEV_CHANGEADDR, &dev);
     }
 }
 
@@ -516,9 +513,6 @@ fn unregistered(dev: &NetIfaceSnapshot) {
         return;
     };
     for name in port.names() {
-        if let Some(net_ns_id) = iface::net_ns_of(&name) {
-            rtmsg_ifinfo(net_ns_id, &name, RTM_DELLINK);
-        }
         let _ = ipvlan_link_delete(&name);
     }
 }

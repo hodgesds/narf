@@ -31,7 +31,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, flags::LinkFlags};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK, RTM_NEWLINK};
+use crate::netlink_route::{rtmsg_ifinfo, RTM_NEWLINK};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -287,9 +287,6 @@ fn veth_dellink(name: &str) -> Result<(), i32> {
         NR_ENDS.store(g.len(), Ordering::Release);
         peer
     };
-    if let Some(dev) = iface::lookup(&peer) {
-        rtmsg_ifinfo(dev.net_ns_id, &peer, RTM_DELLINK);
-    }
     iface::unregister(name);
     iface::unregister(&peer);
     Ok(())

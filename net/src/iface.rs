@@ -1893,6 +1893,11 @@ fn register_inner(
             unregister(&name);
             return Err((name, -err));
         }
+        // "Prevent userspace races by waiting until the network device is fully
+        // setup before sending notifications."
+        if !flags::is_quiet(&name) {
+            crate::netlink_route::rtmsg_ifinfo(net_ns_id, &name, crate::netlink_route::RTM_NEWLINK);
+        }
     }
     Ok(name)
 }
@@ -1993,6 +1998,7 @@ fn notify_unregister(dev: &NetIfaceSnapshot) {
 pub fn unregister(name: &str) -> bool {
     // While the device is still there: `del_nbp` tells about the port.
     crate::bridge::port_unregister(name);
+    let link = crate::netlink_route::GoneLink::of(name);
     let Some(old) = unlist(name) else {
         return false;
     };
@@ -2005,7 +2011,13 @@ pub fn unregister(name: &str) -> bool {
     crate::arp_cache::remove_interface(name);
     crate::tcp_stack::neigh_del_timers_on(name);
     net_sysfs_notify(NetSysfsEvent::Removed(name));
+    if let Some(link) = &link {
+        link.tell_closed();
+    }
     notify_unregister(&old);
+    if let Some(link) = &link {
+        link.tell_gone();
+    }
     true
 }
 
@@ -2682,7 +2694,7 @@ pub(crate) fn dev_change_net_namespace_as(
     let there = names::keep_in(net_ns_id, &dev, pat, new_ifindex)?;
     // "If device is running close it first."
     if dev.link_up {
-        let _ = admin::apply_name(name, admin::Change::Link(false));
+        let _ = try_set_link_state(name, false);
     }
     // "Notify protocols, that we are about to destroy this device."
     if let Some(closed) = lookup(name) {
@@ -3078,7 +3090,10 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
             }
         }
     };
-    if changed && !matches!(change, LoopbackChange::Mtu(_)) {
+    if changed && matches!(change, LoopbackChange::Mtu(_)) {
+        // `rtnetlink_event` of the NETDEV_CHANGEMTU.
+        crate::netlink_route::rtmsg_ifinfo_change(net_ns_id, "lo", 0);
+    } else if changed {
         walk::changed(net_ns_id, walk::Counted::Ipv4);
         walk::changed(net_ns_id, walk::Counted::Ipv6);
     }
@@ -5054,14 +5069,21 @@ pub fn set_link_state(name: &str, up: bool) -> bool {
 
 /// [`set_link_state`] with Linux's result: `-ENODEV` (19) for an unknown
 /// device, else a `NETDEV_PRE_UP` veto or the fallible `ndo_open`'s errno
-/// (the device stays down).
+/// (the device stays down). `netif_open` and `netif_close`: listeners hear of a
+/// device that was not so already.
 pub fn try_set_link_state(name: &str, up: bool) -> Result<(), i32> {
+    let was = with_features(name, |entry| entry.link_up)?;
     if up {
         admin::dev_pre_open(name)?;
     }
-    admin::apply_name(name, admin::Change::Link(up))
-        .then_some(())
-        .ok_or(19)
+    if !admin::apply_name(name, admin::Change::Link(up)) {
+        return Err(19);
+    }
+    if let Some(net_ns_id) = net_ns_of(name).filter(|_| was != up) {
+        use crate::netlink_route::{rtmsg_ifinfo_change, IFF_RUNNING, IFF_UP};
+        rtmsg_ifinfo_change(net_ns_id, name, IFF_UP | IFF_RUNNING);
+    }
+    Ok(())
 }
 
 /// Publish a driver's latest physical-link sample. Administrative IFF_UP is
@@ -5332,6 +5354,19 @@ fn notify_state_change(change: Option<CarrierChange>) {
     }
 }
 
+/// `netdev_state_change`: a change that has no event of its own is NETDEV_CHANGE and
+/// an `RTM_NEWLINK`, if the device `name` is up.
+#[inline(never)]
+pub(crate) fn netdev_state_change(name: &str) {
+    if let Some(dev) = lookup(name).filter(|dev| dev.link_up) {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_CHANGE,
+            &dev,
+        );
+        crate::netlink_route::rtmsg_ifinfo_change(dev.net_ns_id, &dev.name, 0);
+    }
+}
+
 fn update_link_media(
     entry: &mut NetIfaceEntry,
     media_available: Option<bool>,
@@ -5366,25 +5401,36 @@ fn update_link_media(
 
 /// `netif_change_tx_queue_len`: a new `tx_queue_len`, NETDEV_CHANGE_TX_QUEUE_LEN,
 /// then `dev_qdisc_change_tx_queue_len` (`pfifo_fast` rings resized).
+/// `ERANGE` for one above `S16_MAX`, and what a notifier refuses is as it was.
 pub fn change_tx_queue_len(name: &str, len: u32) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    const ERANGE: i32 = 34;
+    if len > i16::MAX as u32 {
+        return Err(ERANGE);
+    }
     let old = lookup(name)
         .ok_or(crate::raw_sock::errno::ENODEV)?
         .tx_queue_len;
     if old == len {
         return Ok(());
     }
-    configure_device(
-        |e| e.name == name,
-        |e| {
-            e.tx_queue_len = len;
-            Ok(())
-        },
-    )?;
+    let set = |len: u32| {
+        configure_device(
+            |e| e.name == name,
+            |e| {
+                e.tx_queue_len = len;
+                Ok(())
+            },
+        )
+    };
+    set(len)?;
     if let Some(dev) = lookup(name) {
-        crate::netdev_notifier::call_netdevice_notifiers(
-            crate::netdev_notifier::NETDEV_CHANGE_TX_QUEUE_LEN,
-            &dev,
-        );
+        let ret = nn::call_netdevice_notifiers(nn::NETDEV_CHANGE_TX_QUEUE_LEN, &dev);
+        let errno = nn::notifier_to_errno(ret);
+        if errno != 0 {
+            let _ = set(old);
+            return Err(-errno);
+        }
         crate::txq::dev_qdisc_change_tx_queue_len(&dev);
     }
     Ok(())

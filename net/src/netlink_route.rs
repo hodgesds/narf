@@ -2640,6 +2640,7 @@ fn change_own_loopback_link(
         if mtu > i32::MAX as u32 {
             return Err(EINVAL);
         }
+        // Tells of it.
         crate::iface::change_namespace_loopback(net_ns_id, crate::iface::LoopbackChange::Mtu(mtu))?;
     }
     setlink_name("lo", net_ns_id, authority, rename)?;
@@ -2649,27 +2650,6 @@ fn change_own_loopback_link(
         rtmsg_ifinfo_change(net_ns_id, "lo", changed);
     }
     Ok(())
-}
-
-/// Whether a request about a link that exists asks for nothing but flags:
-/// `do_setlink` has then nothing to tell but those that changed.
-fn asks_only_for_flags(request: &[u8]) -> bool {
-    /// `IFLA_EXT_MASK`.
-    const IFLA_EXT_MASK: u16 = 29;
-    let mut at = NLMSG_HDRLEN + 16;
-    while at + 4 <= request.len() {
-        let len = usize::from(u16::from_ne_bytes([request[at], request[at + 1]]));
-        // `nla_type`.
-        let kind = u16::from_ne_bytes([request[at + 2], request[at + 3]]) & 0x3fff;
-        if len < 4 {
-            break;
-        }
-        if kind != IFLA_IFNAME && kind != IFLA_EXT_MASK {
-            return false;
-        }
-        at += nlmsg_align(len);
-    }
-    true
 }
 
 /// `inet6_rtm_newaddr` / `inet6_rtm_deladdr` on a namespace's own `lo`.
@@ -2845,6 +2825,7 @@ fn rtnl_newlink_create(
         return Err(EPERM);
     }
     let _ = link_ops::take_extack();
+    let _setup = crate::iface::flags::Setup::begin();
     let name = (ops.newlink)(req, data).inspect_err(|_| {
         *msg = link_ops::take_extack();
     })?;
@@ -2873,13 +2854,38 @@ fn rtnl_newlink_create(
     Ok(name)
 }
 
-/// IFLA_GROUP (`dev_set_group`).
-fn set_group(request: &[u8], name: &str) -> Result<(), i32> {
+/// IFLA_GROUP (`dev_set_group`), and whether the request has one.
+fn set_group(request: &[u8], name: &str) -> Result<bool, i32> {
     let Some(raw) = find_attr(request, 16, IFLA_GROUP) else {
-        return Ok(());
+        return Ok(false);
     };
     let group: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?;
-    crate::iface::with_features(name, |dev| dev.netdev_group = u32::from_ne_bytes(group))
+    crate::iface::with_features(name, |dev| dev.netdev_group = u32::from_ne_bytes(group))?;
+    Ok(true)
+}
+
+/// The `status` of `do_setlink`: with DO_SETLINK_NOTIFY its end, also one with an
+/// error, is `netif_state_change` for what has no event of its own.
+struct SetlinkStatus<'a> {
+    name: &'a str,
+    notify: bool,
+}
+
+impl<'a> SetlinkStatus<'a> {
+    fn of(name: &'a str) -> Self {
+        Self {
+            name,
+            notify: false,
+        }
+    }
+}
+
+impl Drop for SetlinkStatus<'_> {
+    fn drop(&mut self) {
+        if self.notify {
+            crate::iface::netdev_state_change(self.name);
+        }
+    }
 }
 
 /// `do_set_master`: a device that has another master leaves it first
@@ -3040,7 +3046,6 @@ fn rtnl_dellink(
     request: &[u8],
     authority: &MutationAuthority<'_>,
     msg: &mut Option<&'static str>,
-    events: &mut Vec<(u32, Vec<u8>)>,
 ) -> Result<(), i32> {
     if request.len() < NLMSG_HDRLEN + 16 {
         return Err(EINVAL);
@@ -3059,7 +3064,6 @@ fn rtnl_dellink(
         net_ns_id: net.net_ns_id,
         nets: authority.nets,
     });
-    let own = authority.net_ns_id;
     let authority = there.as_ref().unwrap_or(authority);
     let ifindex = i32::from_ne_bytes(request[20..24].try_into().map_err(|_| EINVAL)?);
     let net_ns_id = authority.net_ns_id;
@@ -3074,17 +3078,8 @@ fn rtnl_dellink(
             let dellink = link_ops::ops_of(&dev)
                 .and_then(|ops| ops.dellink)
                 .ok_or(EOPNOTSUPP)?;
-            // `unregister_netdevice_many_notify`'s RTM_DELLINK
-            // (`rtmsg_ifinfo_build_skb(RTM_DELLINK, dev, ~0U)`): the device as
-            // it is after `dev_close_many`, built before it goes.
-            let event = link_message(net_ns_id, &dev, RTM_DELLINK);
-            dellink(&dev)?;
-            if net_ns_id == own {
-                events.extend(event);
-            } else if let Some((group, message)) = event {
-                multicast(net_ns_id, group, &message);
-            }
-            Ok(())
+            // `unregister_netdevice_many_notify` tells of it.
+            dellink(&dev)
         }
         None if ifindex > 0 || requested_name.is_some() => Err(ENODEV),
         None => match find_attr(request, 16, IFLA_GROUP) {
@@ -3333,6 +3328,7 @@ fn apply_mutation(
             else {
                 let name = rtnl_newlink_create(request, ops, &req, info_data, authority, msg)?;
                 set_group(request, &name)?;
+                crate::iface::flags::told(&name);
                 // `register_netdevice`'s RTM_NEWLINK for the new device.
                 match target_ns {
                     Some(net_ns_id) => rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK),
@@ -3349,10 +3345,6 @@ fn apply_mutation(
                 *msg = Some("The interface netns is immutable");
                 return Err(EINVAL);
             }
-            let only_flags = (ifname.is_none() || req.ifindex <= 0) && asks_only_for_flags(request);
-            if let Some(net_ns_id) = authority.own_loopback(&iface_name)?.filter(|_| only_flags) {
-                return change_own_loopback_link(request, net_ns_id, authority, None);
-            }
             // "Interface selected by interface index but interface name provided
             // implies that a name change has been requested."
             let rename = ifname.filter(|_| req.ifindex > 0);
@@ -3366,11 +3358,14 @@ fn apply_mutation(
                 change_own_loopback_link(request, net_ns_id, authority, rename)?;
                 if let Some(inet6) = inet6 {
                     inet6_link::set_link_af(net_ns_id, "lo", inet6, msg)?;
+                    if crate::iface::namespace_loopback(net_ns_id).is_some_and(|lo| lo.up) {
+                        rtmsg_ifinfo_change(net_ns_id, "lo", 0);
+                    }
                 }
-                events.extend(link_message(net_ns_id, "lo", RTM_NEWLINK));
                 return Ok(());
             }
             let mut admin = authority.for_iface(&iface_name)?;
+            let mut status = SetlinkStatus::of(&iface_name);
             // `rtnl_changelink`: IFLA_INFO_DATA goes to the device's own kind.
             if let Some(data) = info_data {
                 let changelink = ops
@@ -3382,6 +3377,7 @@ fn apply_mutation(
                 changelink(&iface_name, Some(data)).inspect_err(|_| {
                     *msg = link_ops::take_extack();
                 })?;
+                status.notify = true;
             }
             // IFLA_INFO_SLAVE_DATA to the kind of its master.
             if let Some(data) = info.slave_data {
@@ -3392,9 +3388,11 @@ fn apply_mutation(
                 link_ops::slave_changelink(&iface_name, data).inspect_err(|_| {
                     *msg = link_ops::take_extack();
                 })?;
+                status.notify = true;
             }
             // `do_setlink`: the move comes first, and the rest changes the device
-            // where it is; address, MTU, name, flags, master, queue length, XDP.
+            // where it is; address, MTU, group, name, flags, master, queue length, XDP.
+            // Each change tells of itself.
             if let Some(net_ns_id) = target_ns {
                 with_extack(msg, || {
                     setlink_net(
@@ -3425,9 +3423,13 @@ fn apply_mutation(
                     .set_mtu(u32::from_ne_bytes(mtu.try_into().map_err(|_| EINVAL)?))
                     .map_err(admin_errno)?;
             }
+            status.notify |= set_group(request, admin.iface_name())?;
             setlink_name(&iface_name, device_ns, authority, rename)?;
             let asked = LinkFlags::of(&request[NLMSG_HDRLEN..]);
             let changed = crate::iface::flags::change(&admin, asked).map_err(admin_errno)?;
+            if changed != 0 {
+                rtmsg_ifinfo_change(device_ns, &iface_name, changed);
+            }
             // After the flags, so one request can take a device down and enslave it.
             if let Some(raw) = find_attr(request, 16, IFLA_MASTER) {
                 if !authority.net_admin {
@@ -3442,25 +3444,13 @@ fn apply_mutation(
                 let len: [u8; 4] = len.get(..4).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?;
                 crate::iface::change_tx_queue_len(admin.iface_name(), u32::from_ne_bytes(len))?;
             }
-            set_group(request, admin.iface_name())?;
             if let Some(inet6) = inet6 {
                 inet6_link::set_link_af(device_ns, admin.iface_name(), inet6, msg)?;
+                status.notify = true;
             }
             if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
                 setlink_xdp(admin.iface_name(), xdp)?;
-            }
-            // The device's ifinfo after the change, if there was one.
-            match target_ns {
-                Some(net_ns_id) => rtmsg_ifinfo_change(net_ns_id, &iface_name, changed),
-                None if changed == 0 && only_flags => {}
-                None => {
-                    events.extend(link_change_message(
-                        device_ns,
-                        &iface_name,
-                        RTM_NEWLINK,
-                        changed,
-                    ));
-                }
+                status.notify = true;
             }
             Ok(())
         }
@@ -4168,7 +4158,7 @@ fn apply_mutation(
             dump::mdb_apply(authority.net_ns_id, request, hdr.msg_type == 84)
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
-        RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
+        RTM_DELLINK => rtnl_dellink(request, authority, msg),
         // `rtnetlink_rcv_msg` asks this before it looks for a handler, and there
         // is none.
         RTM_DELNSID if !authority.net_admin => Err(EPERM),
@@ -4266,11 +4256,11 @@ pub type RepliesAndNotifications = (Vec<Vec<u8>>, Vec<(u32, Vec<u8>)>);
 
 /// [`build_replies_with_options_in`] together with the multicast
 /// notifications of the mutations that succeeded, as
-/// `(legacy group mask, message)` in request order. A link mutation's
-/// message is built from the device itself when the change is made
-/// (`rtmsg_ifinfo`): the new device of a create (also one named from a
-/// `"<kind>%d"` pattern), the device after a change, and for `RTM_DELLINK`
-/// the deleted device as it was once closed. Address, route and neighbour
+/// `(legacy group mask, message)` in request order. Of the link mutations only a
+/// create has one here, with the new device once it is set up (`rtmsg_ifinfo`; also
+/// one named from a `"<kind>%d"` pattern), and a move to another namespace, that the
+/// device is gone. Each change of a device that exists and its end go to the event
+/// sink when they are made. Address, route and neighbour
 /// notifications are the request's, as [`successful_mutation_notifications_in`]
 /// builds them.
 pub fn build_replies_and_notifications_in(
@@ -4488,6 +4478,7 @@ pub fn clear_event_sink() {
 /// current link state to `RTNLGRP_LINK` in `net_ns_id`. What a netlink request
 /// did rides the request's notifications instead.
 pub fn rtmsg_ifinfo(net_ns_id: u64, name: &str, msg_type: u16) {
+    crate::iface::flags::told(name);
     multicast_link(net_ns_id, name, msg_type, u32::MAX);
 }
 
@@ -4499,8 +4490,9 @@ pub fn rtmsg_ifinfo_change(net_ns_id: u64, name: &str, changed: u32) {
     multicast_link(net_ns_id, name, RTM_NEWLINK, changed);
 }
 
+#[inline(never)]
 fn multicast_link(net_ns_id: u64, name: &str, msg_type: u16, change: u32) {
-    if ROUTE_EVENT_SINK.lock().is_none() {
+    if ROUTE_EVENT_SINK.lock().is_none() || crate::iface::flags::is_quiet(name) {
         return;
     }
     if let Some((group_mask, message)) = link_change_message(net_ns_id, name, msg_type, change) {
@@ -4516,10 +4508,56 @@ fn multicast(net_ns_id: u64, group_mask: u32, message: &[u8]) {
     }
 }
 
-/// Linux `rtnetlink_event`: the `RTM_NEWLINK` for `event` on `dev`, a call to
-/// which goes with one of the notifier chain. Events outside its list send
+/// What `unregister_netdevice_many_notify` tells `RTNLGRP_LINK` of a device,
+/// built while that is there.
+#[derive(Debug)]
+pub(crate) struct GoneLink {
+    net_ns_id: u64,
+    was_up: bool,
+    group_mask: u32,
+    /// The `RTM_DELLINK`.
+    message: Vec<u8>,
+}
+
+impl GoneLink {
+    /// `None` for a device that nobody was told of, or if nobody can be.
+    #[inline(never)]
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        if ROUTE_EVENT_SINK.lock().is_none() || crate::iface::flags::is_quiet(name) {
+            return None;
+        }
+        let (net_ns_id, was_up) =
+            crate::iface::with_features(name, |dev| (dev.net_ns_id, dev.link_up)).ok()?;
+        let (group_mask, message) = link_message(net_ns_id, name, RTM_DELLINK)?;
+        Some(Self {
+            net_ns_id,
+            was_up,
+            group_mask,
+            message,
+        })
+    }
+
+    /// `netif_close_many`: a device that was up is closed first.
+    #[inline(never)]
+    pub(crate) fn tell_closed(&self) {
+        if self.was_up {
+            let mut message = self.message.clone();
+            message[4..6].copy_from_slice(&RTM_NEWLINK.to_ne_bytes());
+            message[28..32].copy_from_slice(&(IFF_UP | IFF_RUNNING).to_ne_bytes());
+            multicast(self.net_ns_id, self.group_mask, &message);
+        }
+    }
+
+    pub(crate) fn tell_gone(&self) {
+        multicast(self.net_ns_id, self.group_mask, &self.message);
+    }
+}
+
+/// Linux `rtnetlink_event`: the `RTM_NEWLINK` for `event` on `dev`, which the
+/// notifier chain calls for each. Events outside its list send
 /// nothing; `IFLA_EVENT` says which one it was where it has a number of its
 /// own (`rtnl_get_event`).
+#[inline(never)]
 pub(crate) fn rtnetlink_event(event: u32, dev: &crate::iface::NetIfaceSnapshot) {
     use crate::netdev_notifier as nn;
     let ifla_event: u32 = match event {
@@ -4541,6 +4579,9 @@ pub(crate) fn rtnetlink_event(event: u32, dev: &crate::iface::NetIfaceSnapshot) 
     let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
         return;
     };
+    if crate::iface::flags::is_quiet(&dev.name) {
+        return;
+    }
     let Some((group_mask, mut message)) = link_message(dev.net_ns_id, &dev.name, RTM_NEWLINK)
     else {
         return;
@@ -4841,6 +4882,9 @@ pub mod stats;
 #[path = "netlink_route/tc.rs"]
 mod tc;
 
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "netlink_route/link_event_tests.rs"]
+pub(crate) mod link_event_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "netlink_route/tests.rs"]
 mod tests;

@@ -14,7 +14,7 @@ use crate::netdev_notifier as nn;
 use crate::netlink_route::{
     IFF_BROADCAST, IFF_LOOPBACK, IFF_LOWER_UP, IFF_MULTICAST, IFF_NOARP, IFF_RUNNING, IFF_UP,
 };
-use crate::rtnl::rtnl_lock;
+use crate::rtnl::{rtnl_is_held, rtnl_lock, RtnlGuard};
 use crate::stack::{AdminError, AdminHandle};
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -46,6 +46,46 @@ pub(crate) struct DevFlags {
     /// `dev->gflags`: whether programs have set `IFF_PROMISC` and `IFF_ALLMULTI`.
     /// Each is one of the references that the device counts.
     asked: u32,
+    /// `dev->rtnl_link_initializing`: nobody is told of the device yet.
+    quiet: bool,
+}
+
+/// Whether the holder of the RTNL is making a device that it will tell of itself.
+static SETUP: AtomicBool = AtomicBool::new(false);
+
+/// `rtnl_create_link` to `rtnl_configure_link`, under the RTNL: of the devices that
+/// register meanwhile the listeners of `RTNLGRP_LINK` hear nothing before the
+/// [`rtmsg_ifinfo`](crate::netlink_route::rtmsg_ifinfo) that shows them set up.
+#[derive(Debug)]
+pub(crate) struct Setup {
+    outer: bool,
+    _rtnl: RtnlGuard,
+}
+
+impl Setup {
+    pub(crate) fn begin() -> Self {
+        let rtnl = rtnl_lock();
+        Self {
+            outer: SETUP.swap(true, Ordering::AcqRel),
+            _rtnl: rtnl,
+        }
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        SETUP.store(self.outer, Ordering::Release);
+    }
+}
+
+/// `dev->rtnl_link_initializing` of the device `name`.
+pub(crate) fn is_quiet(name: &str) -> bool {
+    with_features(name, |entry| entry.dev_flags.quiet) == Ok(true)
+}
+
+/// The device `name` is set up: its changes are told of from now on.
+pub(crate) fn told(name: &str) {
+    let _ = with_features(name, |entry| entry.dev_flags.quiet = false);
 }
 
 impl DevFlags {
@@ -60,6 +100,7 @@ impl DevFlags {
             fixed,
             own,
             asked: 0,
+            quiet: SETUP.load(Ordering::Acquire) && rtnl_is_held(),
         }
     }
 }

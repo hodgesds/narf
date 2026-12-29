@@ -10,8 +10,9 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{NetIfaceSnapshot, IFF_ALLMULTI, IFF_PROMISC};
+use crate::netlink_route::link_event_tests::heard;
 use crate::netlink_route::{
-    build_replies_and_notifications_in, ReplyOptions, IFF_BROADCAST, IFF_LOOPBACK, IFF_LOWER_UP,
+    build_replies_with_options, ReplyOptions, IFF_BROADCAST, IFF_LOOPBACK, IFF_LOWER_UP,
     IFF_MULTICAST, IFF_NOARP, IFF_RUNNING, IFF_UP,
 };
 use crate::{arp_cache, iface};
@@ -58,15 +59,16 @@ fn setlink(flags: u32, change: u32) -> Result<(i32, Vec<(u32, u32)>), &'static s
         net_admin: true,
         ..ReplyOptions::default()
     };
-    let (replies, notes) =
-        build_replies_and_notifications_in(0, &message, None, options).map_err(|()| "no reply")?;
+    let answer = || build_replies_with_options(&message, None, options);
+    let (replies, notes) = heard(DEV, answer);
+    let replies = replies.map_err(|()| "no reply")?;
     let word = |message: &[u8], at: usize| {
         let raw = message.get(at..at + 4).and_then(|raw| raw.try_into().ok());
         raw.map(u32::from_ne_bytes).ok_or("a short message")
     };
     let ack = word(replies.first().ok_or("no answer")?, 16)?;
     let mut told = Vec::new();
-    for (_, note) in &notes {
+    for note in &notes {
         told.push((word(note, 24)?, word(note, 28)?));
     }
     Ok((ack as i32, told))
