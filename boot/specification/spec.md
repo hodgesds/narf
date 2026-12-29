@@ -105,6 +105,11 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError>;
 // allocator after reserving DTB/initrd/firmware carveouts and spin-table
 // release words, so dma-ranges-windowed DMA (Pi EMMC2) can allocate;
 // otherwise /memory is clipped to RAM_FLOOR (1 GiB, Device MMIO).
+// On an EFI boot the RAM comes from the EFI memory map instead of /memory,
+// which also covers the runtime services and the ACPI tables: loader,
+// boot-services, conventional and persistent regions that are write-back
+// cacheable, without EFI_MEMORY_SP ones unless efi=nosoftreserve. ACPI
+// reclaim regions are reported as AcpiReclaimable, never as Usable.
 pub fn validate_memory_map(map: &[MemRegion]) -> Result<(), BootError>;
 #[no_mangle] pub extern "C" fn _start() -> !; // per-arch entry
 
@@ -125,7 +130,8 @@ pub fn firmware_handoff() -> FirmwareHandoff;   // EMPTY on PVH / before parse_r
 pub struct FirmwareMapEntry { pub start: u64, pub len: u64, pub e820_type: u32 }
 pub fn x86_64::firmware_memory_map() -> impl Iterator<Item = FirmwareMapEntry>;
 
-// aarch64: the usable RAM handed to the allocator (DT /memory minus every
+// aarch64: the usable RAM handed to the allocator (the EFI memory map's free
+// regions, or DT /memory on a boot without that map, minus every
 // reservation), e.g. for "is this firmware table in allocator-owned RAM".
 // There is no raw firmware map on aarch64 (Linux arm64 has no
 // CONFIG_FIRMWARE_MEMMAP populator either). Empty before parse_raw.
