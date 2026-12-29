@@ -11,6 +11,16 @@ use narf_net::sock_tstamp::TxReq;
 use narf_net::ip_options::RxOptions;
 use narf_net::pkt::EthHeader;
 
+/// The packets of `protocol` that are sent as `opts` say.
+pub(super) fn flow_of(opts: &EchoSendOpts, protocol: u8) -> narf_net::route::SocketFlow {
+    narf_net::route::SocketFlow {
+        by: opts.route_by,
+        src: opts.src.unwrap_or([0; 4]),
+        proto: protocol,
+        ..Default::default()
+    }
+}
+
 impl SocketFile {
     /// What this raw or ping socket, which is bound to `src`, 0 for no address, sends a
     /// message for `dst` with (`raw_sendmsg`, `ping_v4_sendmsg`).
@@ -64,12 +74,13 @@ impl SocketFile {
         &self,
         protocol: narf_net::icmp_sock::raw::Protocol,
         data: &[u8],
+        flags: u32,
         dst: u32,
         src: u32,
         connected: bool,
     ) -> SocketOpResult {
         use narf_net::icmp_sock::{raw, IcmpError2};
-        let ipc = match self.ip_cmsg_send(&self.take_send_ip_cmsg()) {
+        let ipc = match self.ip_cmsg_send(&self.take_send_ip_cmsg().with_flags(flags)) {
             Ok(ipc) => ipc,
             Err(e) => return SocketOpResult::Err(e),
         };
@@ -84,6 +95,12 @@ impl SocketFile {
             Err(e) => return SocketOpResult::Err(e),
         };
         let route = self.raw_send_opts(&ipc, src, dst, ip_options);
+        let sent_as = flow_of(&route, protocol.number());
+        let out = (route.oif, route.onlink);
+        let way = || self.confirm4(ipc.way, dst, out, &sent_as);
+        if ipc.way.probe {
+            return confirm::probed(way(), data.len());
+        }
         let options = {
             let o = self.options.lock();
             raw::SendOptions {
@@ -116,6 +133,9 @@ impl SocketFile {
             connected.then_some(&self.inet_id),
             tstamp.clone(),
         );
+        if ipc.way.confirm && sent.is_ok() {
+            let _ = way();
+        }
         // What has no route or is too long takes no key.
         let refused = matches!(
             sent,

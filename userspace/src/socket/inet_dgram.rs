@@ -926,14 +926,14 @@ impl SocketFile {
         flags: u32,
         addr: Option<&SockAddr>,
     ) -> SocketOpResult {
-        if let Some(result) = self.udp_cork_gate(buf, flags, addr, |sock, combined, dest| {
-            sock.inet_dgram_send(combined, 0, dest)
+        if let Some(result) = self.udp_cork_gate(buf, flags, addr, |sock, combined, flags, dest| {
+            sock.inet_dgram_send(combined, flags, dest)
         }) {
             return result;
         }
         // This send's control messages, taken before any early return so they
         // never outlive the sendmsg that carried them.
-        let cmsg = self.take_send_ip_cmsg();
+        let cmsg = self.take_send_ip_cmsg().with_flags(flags);
         // `inet_send_prepare` autobinds first; failure → EAGAIN
         // (`net/ipv4/af_inet.c:838-840`).
         {
@@ -1107,6 +1107,10 @@ impl SocketFile {
         if dest_is_broadcast && !broadcast {
             return SocketOpResult::Err(SockError::Access);
         }
+        let way = || self.confirm4(ipc.way, dest.0, (dev, dontroute), &sent);
+        if ipc.way.probe {
+            return confirm::probed(way(), buf.len());
+        }
         // `ip_make_skb` → `ip_setup_cork` (an MTU below 68 is ENETUNREACH)
         // → `__ip_append_data`: the datagram may not exceed IP_MAX_MTU, or
         // the path MTU for IP_PMTUDISC_DO / PROBE / INTERFACE; over it is
@@ -1253,6 +1257,9 @@ impl SocketFile {
             let inet_id = connected.map(|_| &self.inet_id);
             let sent =
                 narf_net::udp_sock::udp_send_from(ns, local_port, dst, buf, &udp_opts, inet_id);
+            if ipc.way.confirm && sent.is_ok() {
+                let _ = way();
+            }
             if let (Err(e), Some(req)) = (&sent, tstamp) {
                 // Failed before `__ip_append_data` queued the datagram: the
                 // key goes back (`hold_tskey`).
@@ -1499,6 +1506,9 @@ impl SocketFile {
         let Some(egress) = egress else {
             return SocketOpResult::Err(SockError::NetUnreach);
         };
+        if ipc.way.probe {
+            return SocketOpResult::Ok(buf.len() as u64);
+        }
         // `__ip_append_data` against the multicast egress device's MTU.
         let fragsize = match self.inet_dgram_append_check(
             ns,

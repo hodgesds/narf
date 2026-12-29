@@ -5425,6 +5425,13 @@ length, a value out of range, hop-by-hop options twice or an unknown message is
 `EINVAL`. `SO_MARK` as a message is the mark of the send and needs CAP_NET_RAW or
 CAP_NET_ADMIN.
 
+With `MSG_CONFIRM` such a socket says that the other end has answered
+(`dst_confirm_neigh`, `socket/confirm.rs`): the neighbour on the way there is known to be
+there, as if it had said so itself, once the message is sent. `MSG_PROBE` looks up the way
+and gives its error, but sends nothing and returns the length; with `MSG_CONFIRM` it
+confirms the neighbour. Of a datagram that is put together with `MSG_MORE` or `UDP_CORK`
+the flags of the first part count.
+
 `IP_OPTIONS` gives every packet of such a socket options (`narf_net::ip_options`:
 checked, `EINVAL`, and compiled as `ip_options_compile`), and the options with the
 names of the extension headers give it those (`ipv6_set_opt_hdr`), unless a message

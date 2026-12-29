@@ -8,6 +8,7 @@
 //! The control messages of `sendmsg(2)` at `SOL_IP` and `SOL_IPV6`, and what a
 //! datagram, a raw or a ping socket sends one message with.
 
+use super::confirm::WayFlags;
 use super::*;
 use crate::handlers::{current_task_id, CAP_NET_RAW};
 use narf_net::ip_options::{self, IpOptions};
@@ -34,6 +35,8 @@ struct Record {
 pub(crate) struct SendIpCmsg {
     records: Vec<Record>,
     pub(crate) mark: Option<u32>,
+    /// What the flags of the send say of its way ([`Self::with_flags`]).
+    way: WayFlags,
 }
 
 impl SendIpCmsg {
@@ -48,6 +51,12 @@ impl SendIpCmsg {
         }
     }
 
+    /// The same for a send with `flags`.
+    pub(super) fn with_flags(self, flags: u32) -> Self {
+        let way = WayFlags::of(flags);
+        Self { way, ..self }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.records.is_empty() && self.mark.is_none()
     }
@@ -56,6 +65,8 @@ impl SendIpCmsg {
 /// `struct ipcm_cookie`: what a message is sent with over IPv4.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Ipc4 {
+    /// What the flags of the send say of its way.
+    pub(super) way: WayFlags,
     /// `ipc->oif`, 0 where no message names a device.
     pub(super) oif: u32,
     /// `ipc->addr`: the source that a message names.
@@ -97,6 +108,8 @@ pub(super) type HeaderOptions = (Arc<IpOptions>, [u8; 4]);
 /// with over IPv6.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Ipc6 {
+    /// What the flags of the send say of its way.
+    pub(super) way: WayFlags,
     /// `fl6->flowi6_oif` as the messages leave it, 0 for none.
     pub(super) oif: u32,
     /// `fl6->saddr` where a message names it.
@@ -195,6 +208,7 @@ impl SocketFile {
         let mut ipc = Ipc4 {
             options: self.options.lock().ext.ip_options.clone(),
             mark: cmsg.mark,
+            way: cmsg.way,
             ..Ipc4::default()
         };
         for Record { level, kind, data } in &cmsg.records {
@@ -362,6 +376,7 @@ impl SocketFile {
             traffic_class: class,
             dontfrag,
             mark: cmsg.mark,
+            way: cmsg.way,
             ..Ipc6::default()
         };
         let mut flowinfo = flowinfo & FLOWINFO_MASK;

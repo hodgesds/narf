@@ -341,6 +341,8 @@ pub struct SockOptExt {
     pub udp_cork_buf: Vec<u8>,
     /// Destination captured by the first corked send.
     pub udp_cork_addr: Option<SockAddr>,
+    /// The flags of the first part that waits which count for the whole: MSG_CONFIRM.
+    pub udp_cork_flags: u32,
     /// Re-entry guard while flushing a corked datagram.
     pub udp_cork_flushing: bool,
 }
@@ -447,6 +449,7 @@ impl Default for SockOptExt {
             udp_cork: false,
             udp_cork_buf: Vec::new(),
             udp_cork_addr: None,
+            udp_cork_flags: 0,
             udp_cork_flushing: false,
         }
     }

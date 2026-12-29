@@ -76,6 +76,10 @@ impl Protocol {
     pub fn from_number(number: u32) -> Option<Self> {
         u8::try_from(number).ok().map(Self)
     }
+
+    pub fn number(self) -> u8 {
+        self.0
+    }
 }
 
 /// `raw_v4_match` for an error: whether a raw socket of the namespace and protocol may have

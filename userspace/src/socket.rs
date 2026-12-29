@@ -50,6 +50,7 @@ mod alt_addr;
 pub(crate) mod can;
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
+mod confirm;
 mod diag_attributes;
 mod flow_label;
 mod inet6_dgram;
@@ -801,7 +802,7 @@ impl SocketFile {
         buf: &[u8],
         flags: u32,
         addr: Option<&SockAddr>,
-        flush: impl FnOnce(&Arc<Self>, &[u8], Option<&SockAddr>) -> SocketOpResult,
+        flush: impl FnOnce(&Arc<Self>, &[u8], u32, Option<&SockAddr>) -> SocketOpResult,
     ) -> Option<SocketOpResult> {
         let (corked, buffered) = {
             let o = self.options.lock();
@@ -810,6 +811,10 @@ impl SocketFile {
         if self.options.lock().ext.udp_cork_flushing {
             return None;
         }
+        if confirm::WayFlags::of(flags).probe {
+            // `ip_append_data`: it adds nothing to what waits.
+            return buffered.then(|| SocketOpResult::Ok(buf.len() as u64));
+        }
         if corked || flags & MSG_MORE != 0 {
             let mut o = self.options.lock();
             if o.ext.udp_cork_buf.len() + buf.len() > narf_net::udp_cork::MAX_UDP_PAYLOAD {
@@ -817,6 +822,8 @@ impl SocketFile {
             }
             if o.ext.udp_cork_buf.is_empty() {
                 o.ext.udp_cork_addr = addr.cloned();
+                // `__ip_append_data`: only the first part says so.
+                o.ext.udp_cork_flags = flags & confirm::MSG_CONFIRM;
             }
             o.ext.udp_cork_buf.extend_from_slice(buf);
             return Some(SocketOpResult::Ok(buf.len() as u64));
@@ -824,7 +831,7 @@ impl SocketFile {
         if buffered {
             // Final send of a MSG_MORE sequence: append and flush
             // as one datagram to the captured destination.
-            let (mut combined, saved_addr) = {
+            let (mut combined, saved_addr, flags) = {
                 let mut o = self.options.lock();
                 if o.ext.udp_cork_buf.len() + buf.len() > narf_net::udp_cork::MAX_UDP_PAYLOAD {
                     return Some(SocketOpResult::Err(SockError::MsgSize));
@@ -832,10 +839,10 @@ impl SocketFile {
                 let combined = core::mem::take(&mut o.ext.udp_cork_buf);
                 let saved = o.ext.udp_cork_addr.take();
                 o.ext.udp_cork_flushing = true;
-                (combined, saved)
+                (combined, saved, o.ext.udp_cork_flags)
             };
             combined.extend_from_slice(buf);
-            let result = flush(self, &combined, saved_addr.as_ref().or(addr));
+            let result = flush(self, &combined, flags, saved_addr.as_ref().or(addr));
             self.options.lock().ext.udp_cork_flushing = false;
             return Some(match result {
                 SocketOpResult::Ok(_) => SocketOpResult::Ok(buf.len() as u64),
@@ -847,7 +854,7 @@ impl SocketFile {
 
     /// Flush any corked datagram (uncork / close), #4093.
     pub(crate) fn udp_cork_flush(self: &Arc<Self>) {
-        let (combined, saved_addr) = {
+        let (combined, saved_addr, flags) = {
             let mut o = self.options.lock();
             if o.ext.udp_cork_buf.is_empty() || o.ext.udp_cork_flushing {
                 return;
@@ -855,12 +862,12 @@ impl SocketFile {
             let combined = core::mem::take(&mut o.ext.udp_cork_buf);
             let saved = o.ext.udp_cork_addr.take();
             o.ext.udp_cork_flushing = true;
-            (combined, saved)
+            (combined, saved, o.ext.udp_cork_flags)
         };
         if self.domain == AF_INET6 {
-            let _ = self.inet6_dgram_send(&combined, 0, saved_addr.as_ref());
+            let _ = self.inet6_dgram_send(&combined, flags, saved_addr.as_ref());
         } else {
-            let _ = self.inet_dgram_send(&combined, 0, saved_addr.as_ref());
+            let _ = self.inet_dgram_send(&combined, flags, saved_addr.as_ref());
         }
         self.options.lock().ext.udp_cork_flushing = false;
     }
@@ -11673,7 +11680,7 @@ impl SocketFile {
                 // `ping_sendmsg` accepts an ICMP Echo Request including its
                 // eight-byte header. The kernel owns the checksum and echo
                 // identifier; userspace supplies the sequence and payload.
-                let cmsg = self.take_send_ip_cmsg();
+                let cmsg = self.take_send_ip_cmsg().with_flags(flags);
                 // `ping_supported`: an extended one (RFC 8335) too.
                 let probe = buf.first() == Some(&narf_net::icmp_probe::REQUEST);
                 let echo = probe || buf.first() == Some(&narf_net::pkt::ICMP_ECHO_REQUEST);
@@ -11709,6 +11716,15 @@ impl SocketFile {
                 if target == u32::MAX && !self.options.lock().broadcast {
                     return SocketOpResult::Err(SockError::Access);
                 }
+                let opts = self.raw_send_opts(&ipc, own, target, ip_options);
+                let way = {
+                    let sent = inet_raw::flow_of(&opts, narf_net::pkt::IP_PROTO_ICMP);
+                    let out = (opts.oif, opts.onlink);
+                    move || self.confirm4(ipc.way, target, out, &sent)
+                };
+                if ipc.way.probe {
+                    return confirm::probed(way(), buf.len());
+                }
                 if let Some(error) = self.take_pending_error() {
                     return SocketOpResult::Err(error);
                 }
@@ -11729,10 +11745,7 @@ impl SocketFile {
                 // `sockc`, and the key `__ip_append_data` takes.
                 let sockc = self.send_sockc();
                 let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
-                let opts = narf_net::icmp_sock::EchoSendOpts {
-                    probe,
-                    ..self.raw_send_opts(&ipc, own, target, ip_options)
-                };
+                let opts = narf_net::icmp_sock::EchoSendOpts { probe, ..opts };
                 let sent = narf_net::icmp_sock::icmp_echo_send_tstamped(
                     &echo,
                     target.to_be_bytes(),
@@ -11743,6 +11756,9 @@ impl SocketFile {
                     opts,
                     tstamp.clone(),
                 );
+                if ipc.way.confirm && sent.is_ok() {
+                    let _ = way();
+                }
                 // A request refused before `__ip_append_data` queued it gives
                 // its key back.
                 if let (Err(_), Some(req)) = (&sent, tstamp) {
@@ -11889,7 +11905,9 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::Access);
                 }
                 match narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
-                    Some(protocol) => self.send_raw_ipv4(protocol, buf, dest.0, src, connected),
+                    Some(protocol) => {
+                        self.send_raw_ipv4(protocol, buf, flags, dest.0, src, connected)
+                    }
                     // No IPv4 header has room for it.
                     None => SocketOpResult::Err(SockError::InvalidArg),
                 }
@@ -11971,7 +11989,7 @@ impl SocketFile {
                 Err(error) => SocketOpResult::Err(error),
             },
             SocketOp::Send { buf, flags, addr } => {
-                let cmsg = self.take_send_ip_cmsg();
+                let cmsg = self.take_send_ip_cmsg().with_flags(flags);
                 let flowinfo = self.flowinfo_to(addr.as_ref());
                 if buf.len() > 0xFFFF {
                     return SocketOpResult::Err(SockError::MsgSize);
@@ -12036,7 +12054,8 @@ impl SocketFile {
                     Ok(ipc) => ipc,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                if self.raw6_includes_header() {
+                let probes = ipc.way.probe;
+                if self.raw6_includes_header() && !probes {
                     // `sock_alloc_send_pskb`.
                     return match self.take_pending_error() {
                         Some(error) => SocketOpResult::Err(error),
@@ -12048,19 +12067,37 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::Stack(errno::EFAULT as i32));
                 }
                 // `sock_alloc_send_pskb`.
-                if let Some(error) = self.take_pending_error() {
+                if let Some(error) = (!probes).then(|| self.take_pending_error()).flatten() {
                     return SocketOpResult::Err(error);
                 }
                 let mut options = self.options.lock().clone();
                 ipc.apply(&mut options);
                 // `rawv6_push_pending_frames`.
                 let checksum = self.raw6_checksum(&options);
-                if checksum.is_some_and(|at| at + 1 >= buf.len()) {
+                if !probes && checksum.is_some_and(|at| at + 1 >= buf.len()) {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
                 let local_addr = ipc.source.unwrap_or(local_addr);
                 let first_hop = ipc.headers.first_hop(&dest.0);
                 let multicast = sockopt::is_multicast_v6(&first_hop);
+                let last_oif = if multicast {
+                    options.ext.ipv6_mcast_oif
+                } else {
+                    options.ext.ipv6_ucast_oif
+                };
+                let out = [ipc.oif, last_oif].into_iter().find(|dev| *dev != 0);
+                // `rawv6_sendmsg`.
+                let flow = narf_net::ipv6::route::Flow6 {
+                    by: self.route_by6(&options),
+                    src: local_addr,
+                    proto: protocol as u8,
+                    prefs: options.ext.ipv6_srcprefs,
+                    ..Default::default()
+                };
+                if probes {
+                    let way = self.confirm6(ipc.way, &first_hop, out, &flow);
+                    return confirm::probed(way, buf.len());
+                }
                 const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                 if first_hop == LOOPBACK_V6 && first_hop != dest.0 {
                     // `ipv6_rthdr_rcv`: this host does not send on what came
@@ -12131,20 +12168,6 @@ impl SocketFile {
                     return SocketOpResult::Ok(buf.len() as u64);
                 }
                 let net_ns_id = self.net_ns_id();
-                let last_oif = if multicast {
-                    options.ext.ipv6_mcast_oif
-                } else {
-                    options.ext.ipv6_ucast_oif
-                };
-                let out = [ipc.oif, last_oif].into_iter().find(|dev| *dev != 0);
-                // `rawv6_sendmsg`.
-                let flow = narf_net::ipv6::route::Flow6 {
-                    by: self.route_by6(&options),
-                    src: local_addr,
-                    proto: next_header,
-                    prefs: options.ext.ipv6_srcprefs,
-                    ..Default::default()
-                };
                 let way = match inet6_raw::way_to(net_ns_id, &first_hop, out, &flow) {
                     Ok(way) => way,
                     Err(e) => return SocketOpResult::Err(e),
@@ -12172,7 +12195,7 @@ impl SocketFile {
                 let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
                 let whole = summed(source, buf);
                 let body = whole.as_deref().unwrap_or(buf);
-                match narf_net::ipv6_stack::send_icmp6_headers_in(
+                let sent = narf_net::ipv6_stack::send_icmp6_headers_in(
                     net_ns_id,
                     &way.iface,
                     source,
@@ -12193,7 +12216,11 @@ impl SocketFile {
                     },
                     &ipc.headers,
                     tstamp.clone(),
-                ) {
+                );
+                if ipc.way.confirm && sent.is_ok() {
+                    narf_net::ipv6::ndp::neigh_confirm(net_ns_id, &way.iface, &way.nexthop);
+                }
+                match sent {
                     Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
                         SocketOpResult::Ok(buf.len() as u64)
                     }

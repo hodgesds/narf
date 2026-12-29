@@ -933,14 +933,14 @@ impl SocketFile {
         flags: u32,
         addr: Option<&SockAddr>,
     ) -> SocketOpResult {
-        if let Some(result) = self.udp_cork_gate(buf, flags, addr, |sock, combined, dest| {
-            sock.inet6_dgram_send(combined, 0, dest)
+        if let Some(result) = self.udp_cork_gate(buf, flags, addr, |sock, combined, flags, dest| {
+            sock.inet6_dgram_send(combined, flags, dest)
         }) {
             return result;
         }
         // This send's control messages, taken before any early return so they
         // never outlive the sendmsg that carried them.
-        let cmsg = self.take_send_ip_cmsg();
+        let cmsg = self.take_send_ip_cmsg().with_flags(flags);
         {
             let mut guard = INET6_DGRAM_BOUND.lock();
             let map = guard.get_or_insert_with(BTreeMap::new);
@@ -1030,6 +1030,35 @@ impl SocketFile {
             Ok(e) => e,
             Err(e) => return SocketOpResult::Err(e),
         };
+        // The way that it takes, as MSG_CONFIRM and MSG_PROBE need it.
+        let way = |ipc: &Ipc6| {
+            let (by, unicast_oif, prefs) = {
+                let o = self.options.lock();
+                (
+                    self.route_by6(&o),
+                    o.ext.ipv6_ucast_oif,
+                    o.ext.ipv6_srcprefs,
+                )
+            };
+            let flow = Flow6 {
+                by: narf_net::route::RouteBy {
+                    tos: ipc.traffic_class,
+                    mark: ipc.mark.unwrap_or(by.mark),
+                    ..by
+                },
+                src: route_src,
+                proto: narf_net::pkt::IP_PROTO_UDP,
+                sport: local_port,
+                dport: dest.1,
+                prefs,
+                ..Default::default()
+            };
+            let out = [ipc.oif, unicast_oif].into_iter().find(|dev| *dev != 0);
+            self.confirm6(ipc.way, &ipc.headers.first_hop(&dest.0), out, &flow)
+        };
+        if ipc.way.probe {
+            return confirm::probed(way(&ipc), buf.len());
+        }
         // `sock_alloc_send_pskb`: a pending error first, then EPIPE.
         if let Some(e) = self.take_pending_error() {
             return SocketOpResult::Err(e);
@@ -1097,6 +1126,9 @@ impl SocketFile {
                 },
                 tstamp.clone(),
             );
+            if ipc.way.confirm && sent.is_ok() {
+                let _ = way(&ipc);
+            }
             // A send refused before `__ip6_append_data` queued it gives its
             // key back.
             if let (Err(e), Some(req)) = (&sent, tstamp) {

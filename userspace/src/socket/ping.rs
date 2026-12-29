@@ -390,7 +390,7 @@ impl SocketFile {
         flags: u32,
         addr: Option<&SockAddr>,
     ) -> Result<(), SockError> {
-        let cmsg = self.take_send_ip_cmsg();
+        let cmsg = self.take_send_ip_cmsg().with_flags(flags);
         let echo = self.ping_autobind()?;
         // `ping_common_sendmsg`.
         if buf.len() > usize::from(u16::MAX) {
@@ -463,11 +463,27 @@ impl SocketFile {
             headers: &headers,
             checksum: Some(CHECKSUM_AT),
         };
+        let confirms = || {
+            let flow = Flow6 {
+                by: self.route_by6(&options),
+                src: local,
+                proto: IPPROTO_ICMPV6 as u8,
+                ..Flow6::default()
+            };
+            let out = Some(ipc.oif).filter(|dev| *dev != 0);
+            self.confirm6(ipc.way, &to, out, &flow)
+        };
+        if ipc.way.probe {
+            return confirms();
+        }
         let sent = if multicast {
             self.ping6_to_group(&mut way, ipc.oif, &options, &message)
         } else {
             self.ping6_to_host(&mut way, ipc.oif, &options, &message)
         };
+        if ipc.way.confirm && sent.is_ok() {
+            let _ = confirms();
+        }
         match sent {
             Err(SockError::MsgSize) => {
                 Err(self.ip6_too_long((to, port), ipc.oif, &headers, &options))

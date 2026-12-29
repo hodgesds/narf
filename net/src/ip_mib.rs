@@ -253,7 +253,7 @@ fn leaves(net_ns_id: u64, dst: [u8; 4], (packets, octets): (usize, usize)) {
 }
 
 /// There is no way for what a socket would send, by the rule or the route that says `errno`.
-pub(crate) fn no_route(net_ns_id: u64, errno: i32) {
+pub fn no_route(net_ns_id: u64, errno: i32) {
     if i64::from(errno) == narf_lib::errno::ENETUNREACH {
         count(net_ns_id, Ip::OutNoRoutes);
     }

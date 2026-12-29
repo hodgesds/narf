@@ -369,6 +369,36 @@ pub fn confirm(iface_name: &str, ip: [u8; 4]) {
     }
 }
 
+/// `dst_confirm_neigh`: the way of what a socket sends to `to` as `sent` says, out of the
+/// device `oif` if that is not 0, and only to a neighbour with `onlink`. If the socket
+/// `confirms` that the way works, the neighbour on it is there. The error is that of the
+/// route.
+pub fn confirm_way(
+    net_ns_id: u64,
+    to: [u8; 4],
+    (oif, onlink): (u32, bool),
+    sent: &crate::route::SocketFlow,
+    confirms: bool,
+) -> Result<(), i32> {
+    // RTCF_LOCAL, RTCF_MULTICAST and RTCF_BROADCAST.
+    if to[0] == 127
+        || crate::ip_local::is_multicast(to)
+        || iface::is_local_addr_in(net_ns_id, to)
+        || iface::is_broadcast_in(net_ns_id, to)
+    {
+        return Ok(());
+    }
+    let flow = crate::route::Flow4 {
+        onlink,
+        ..crate::route::Flow4::sent(net_ns_id, to, sent)
+    };
+    let way = iface::ethernet_route_for(flow, oif)?;
+    if confirms {
+        confirm(&way.dev.name, way.nexthop);
+    }
+    Ok(())
+}
+
 /// Insert or refresh an `(ip, mac)` mapping. On a new entry the state
 /// is set to `Reachable` for the reachable time of the device.
 /// On an existing entry the MAC is updated and the state is reset to
