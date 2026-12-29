@@ -187,6 +187,35 @@ kernel_test_in!(
     smoke_migrate_page_that_a_child_never_touched
 );
 
+/// Code that moves while nobody maps it is known to the instruction caches once somebody can
+/// run it.
+#[cfg(target_arch = "aarch64")]
+fn smoke_migrate_code_is_synced_when_it_is_mapped() -> TestResult {
+    use crate::icache::__is_synced_for_test;
+    run(|| {
+        let (parent, phys) = with_page_of(RegionPerms::READ | RegionPerms::EXEC, 0x7a)?;
+        let (child, sibling) = (fork(&parent)?, fork(&parent)?);
+        drop(parent);
+        let new = migrate_shared_private_page(&child, AT, phys, node_of(phys))
+            .map_err(|_| TestResult::Fail("the page did not move"))?;
+        check(frame(&sibling) == new, "it moved for one")?;
+        check(
+            leaf(&child).is_none() && !__is_synced_for_test(new),
+            "a copy that nobody can run counts as known",
+        )?;
+        touch(&child)?;
+        check(
+            leaf(&child) == Some(new) && __is_synced_for_test(new),
+            "a program can run what the instruction caches do not know",
+        )
+    })
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!(
+    "memory/migrate",
+    smoke_migrate_code_is_synced_when_it_is_mapped
+);
+
 /// Without the right to move pages of others, `migrate_pages` leaves one that a fork
 /// shares where it is for everybody, which is no failure.
 fn smoke_migrate_pages_leaves_a_shared_page() -> TestResult {

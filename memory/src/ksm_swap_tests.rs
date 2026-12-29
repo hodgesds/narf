@@ -13,7 +13,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::{AddressSpace, LateUser, SharedSwapOut};
 use crate::frame::cow;
 use crate::ksm;
-use crate::ksm_tests::{check, merge, scan, scan_until, space_with, with_ksm, Check};
+use crate::ksm_tests::{
+    check, fork_untouched, merge, scan, scan_until, space_with, with_ksm, Check,
+};
 use crate::paging::flags_at;
 use crate::reclaim::AnonScan;
 use crate::swap::{swap_entry_at, SwapPte};
@@ -89,8 +91,7 @@ fn swap_out(spaces: &[&Arc<AddressSpace>], phys: PhysAddr) -> bool {
     gone
 }
 
-/// A fork of `parent` that has touched its pages: reclaim leaves one alone that a mapping
-/// has without a leaf.
+/// A fork of `parent` that has touched its pages.
 fn fork(parent: &AddressSpace) -> Result<Arc<AddressSpace>, TestResult> {
     // SAFETY: the parent is a live, inactive address space.
     let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
@@ -183,6 +184,89 @@ fn smoke_ksm_page_comes_back_to_its_family() -> TestResult {
     })
 }
 kernel_test_in!("memory/ksm", smoke_ksm_page_comes_back_to_its_family);
+
+/// Children that have not touched a merged page have it in swap too, each at the address of
+/// its own family. One that somebody has whom nobody knows stays for all.
+fn smoke_ksm_page_that_children_never_touched() -> TestResult {
+    run(|| {
+        let one = space_with(ONE, &[0x7a])?;
+        let other = space_with(OTHER, &[0x7a])?;
+        let phys = merge(&[(&*one, ONE), (&*other, OTHER)])?;
+        let (child, cousin) = (fork_untouched(&one)?, fork_untouched(&other)?);
+        let all = [
+            (&one, ONE),
+            (&child, ONE),
+            (&other, OTHER),
+            (&cousin, OTHER),
+        ];
+        check(
+            cow::count(phys) == 4 && crate::rmap::owner_count(phys) == 2,
+            "two mappings and two children have not four references and two owners",
+        )?;
+        // SAFETY: a live, inactive address space.
+        let stray = unsafe { one.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+        let spaces = all.map(|(space, _)| space);
+        check(!swap_out(&spaces, phys), "swapped out behind a holder")?;
+        for (space, at) in all {
+            check(frame(space, at) == phys, "one of them lost the page")?;
+        }
+        drop(stray);
+        check(swap_out(&spaces, phys), "the page stayed for the children")?;
+        let slot = entry(&one, ONE);
+        for (space, at) in all {
+            check(
+                slot.is_some() && entry(space, at) == slot,
+                "one of them has not the swap entry",
+            )?;
+        }
+        check(crate::swap_stats().resident == 1, "not one slot for all")?;
+        for (space, at) in all {
+            check(reads(space, at, 0x7a), "the contents")?;
+        }
+        check(
+            frame(&one, ONE) == frame(&child, ONE) && frame(&one, ONE) != frame(&other, OTHER),
+            "not a page for the family that came first, and others for the other",
+        )
+    })
+}
+kernel_test_in!("memory/ksm", smoke_ksm_page_that_children_never_touched);
+
+/// A merged page that two families have, and that nobody maps, goes too: ksmd knows where it
+/// was, also in a parent that has ended.
+fn smoke_ksm_page_that_nobody_maps() -> TestResult {
+    run(|| {
+        let one = space_with(ONE, &[0x7b])?;
+        let other = space_with(OTHER, &[0x7b])?;
+        let phys = merge(&[(&*one, ONE), (&*other, OTHER)])?;
+        let (child, cousin) = (fork_untouched(&one)?, fork_untouched(&other)?);
+        drop((one, other));
+        // What ksmd knows of them does not go when another one comes to it.
+        let _third = space_with(THIRD, &[0x7c])?;
+        check(
+            cow::count(phys) == 2 && crate::rmap::owner_count(phys) == 0,
+            "somebody maps the page, or a child has it not",
+        )?;
+        for space in [&child, &cousin] {
+            space.scheduler_attach_user_task();
+        }
+        let scan = AnonScan {
+            used: true,
+            ..AnonScan::ALL
+        };
+        let gone = SharedSwapOut::new().swap_out_unlisted(&child, 1, scan);
+        for space in [&child, &cousin] {
+            space.scheduler_detach_user_task();
+        }
+        check(gone == 1, "one child did not lead to the other")?;
+        check(
+            entry(&child, ONE).is_some() && entry(&child, ONE) == entry(&cousin, OTHER),
+            "the children have not one swap entry",
+        )?;
+        check(reads(&child, ONE, 0x7b), "what the one child had")?;
+        check(reads(&cousin, OTHER, 0x7b), "what the other child had")
+    })
+}
+kernel_test_in!("memory/ksm", smoke_ksm_page_that_nobody_maps);
 
 /// A KSM page with one mapping left goes too, by the same way.
 fn smoke_ksm_page_of_one_is_swapped_out() -> TestResult {

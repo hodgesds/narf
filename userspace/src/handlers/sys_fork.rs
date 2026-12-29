@@ -225,8 +225,8 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // whose backing became newly shared. Repeated forks therefore do not
     // re-walk pages that were already COW read-only.
     let child_as = alloc::sync::Arc::new(child_as);
-    narf_memory::ksm::fork(&parent_as, &child_as);
     narf_memory::AddressSpace::join_fork_family(&parent_as, &child_as);
+    narf_memory::ksm::fork(&parent_as, &child_as);
     narf_memory::as_origin::note_arc(&child_as);
     // `timens_on_fork`: the child goes into the time namespace its parent has
     // for its children, and its copy of the memory gets that one's clock page.

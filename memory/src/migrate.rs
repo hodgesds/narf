@@ -17,8 +17,9 @@
 //! owning address space through this seam, and relocates via
 //! [`AddressSpace::relocate_page`](crate::address_space::AddressSpace::relocate_page).
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -77,7 +78,7 @@ pub enum MigrateError {
     /// The frame is pinned for device or kernel access (a `UserPagePin`), so
     /// it stays where it is, as Linux refuses folios that are
     /// `folio_maybe_dma_pinned` or carry extra references (`move_pages`
-    /// reports `-EBUSY`). Or the kernel keeps it, as a page of the vDSO.
+    /// reports `-EBUSY`). Or the kernel keeps it, as a page of the vDSO or the zero page.
     Pinned,
 }
 
@@ -115,7 +116,7 @@ pub fn shared_private_page(space: &AddressSpace, va: VirtAddr) -> Option<PhysAdd
 
 /// Move the page that [`shared_private_page`] gave for `va` of `space`, in frame `src`, to
 /// `node`, for everybody who has it (`MPOL_MF_MOVE_ALL`). The kernel keeps its own pages,
-/// as those of the vDSO: [`MigrateError::Pinned`] (`folio_isolate_lru`).
+/// as those of the vDSO and the zero page: [`MigrateError::Pinned`] (`folio_isolate_lru`).
 ///
 /// The caller holds no lock: a holder that has ended meanwhile may go here.
 pub fn migrate_shared_private_page(
@@ -236,7 +237,8 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 struct Families {
     /// By page-table root.
     spaces: BTreeMap<u64, Arc<AddressSpace>>,
-    met: BTreeSet<u64>,
+    /// The roots of each family.
+    members: BTreeMap<u64, Vec<u64>>,
     /// How many more may be listed.
     left: usize,
 }
@@ -244,14 +246,23 @@ struct Families {
 impl Families {
     /// Have those of `family`.
     fn meet(&mut self, family: u64) {
-        if family != 0 && self.met.insert(family) {
+        if family != 0 && !self.members.contains_key(&family) {
             let spaces = &mut self.spaces;
+            let mut roots = Vec::new();
             self.left -= fork_family::for_each_member(family, self.left, |space| {
                 if let Some(space) = space.upgrade() {
+                    roots.push(space.root.as_u64());
                     spaces.insert(space.root.as_u64(), space);
                 }
             });
+            self.members.insert(family, roots);
         }
+    }
+
+    /// Those of `family`, once it was met.
+    fn members(&self, family: u64) -> impl Iterator<Item = &AddressSpace> {
+        (self.members.get(&family).into_iter().flatten())
+            .filter_map(move |root| self.spaces.get(root).map(|space| &**space))
     }
 
     /// The address space with the page tables at `root`. One that is not in a family
@@ -264,11 +275,11 @@ impl Families {
 
 /// Migrate a COW-shared frame to a fresh shared frame, on `node` or where it is.
 ///
-/// Its holders are the rmap owners, `seen`, who is known to have it, and those of
-/// their fork families that have it without a leaf
+/// Its holders are the rmap owners, `seen`, who is known to have it, and those that have
+/// it without a leaf, in their fork families and in those that ksmd knows of a merged page
 /// ([`crate::address_space::fork_family`]; Linux `rmap_walk`), of whom it asks `most`
 /// at the most. If they are fewer than the references of the frame, it stays
-/// (`folio_migrate_mapping`).
+/// (`folio_migrate_mapping`). So does the zero page, which KSM keeps.
 ///
 /// Copies `src` into a new `dst`, pre-counts `dst`'s COW refcount to the holder
 /// count BEFORE any owner can reach it — so a write during migration faults into
@@ -296,7 +307,7 @@ fn migrate_frame_multi(
     node: Option<usize>,
     most: usize,
 ) -> Result<PhysAddr, MigrateError> {
-    if crate::frame::cow::is_pinned(src) {
+    if crate::frame::cow::is_pinned(src) || crate::ksm::is_zero_page(src) {
         return Err(MigrateError::Pinned);
     }
     // ksmd finds a page that it merged by its frame. While this has it locked ksmd maps it
@@ -304,11 +315,11 @@ fn migrate_frame_multi(
     let Some(_ksm) = crate::ksm_pages::try_lock(src) else {
         return Err(MigrateError::Raced);
     };
-    let mut owners: alloc::vec::Vec<crate::rmap::Owner> = alloc::vec::Vec::new();
+    let mut owners: Vec<crate::rmap::Owner> = Vec::new();
     crate::rmap::for_each_owner(src, |o| owners.push(o));
     let mut families = Families {
         spaces: BTreeMap::new(),
-        met: BTreeSet::new(),
+        members: BTreeMap::new(),
         left: most,
     };
     if let Some((space, va)) = seen {
@@ -333,6 +344,7 @@ fn migrate_frame_multi(
     // multi-owner path must too. Refuse the WHOLE migration (not per owner) so a
     // mixed owner set never leaves a SHARED owner mapping a freed `src`. The
     // compactor treats this as an unmovable block and moves on.
+    let mut known: Vec<(u64, VirtAddr)> = Vec::new();
     for owner in &owners {
         if let Some(aspace) = families.space(owner.root) {
             if aspace
@@ -342,14 +354,21 @@ fn migrate_frame_multi(
                 return Err(MigrateError::Failed);
             }
             families.meet(aspace.fork_family());
+            known.push((aspace.fork_family(), owner.va));
         }
     }
 
     let references = crate::frame::cow::count_beside_cache(src) as usize;
-    let spaces = families.spaces.values().map(|space| &**space);
-    let (all, _) = fork_family::find_holders(src, &mut owners, references, spaces, most);
+    if owners.len() < references {
+        let places = fork_family::places(src, known.into_iter());
+        for &family in places.keys() {
+            families.meet(family);
+        }
+        let members = |family| families.members(family);
+        fork_family::find_holders(src, &mut owners, references, &places, members, most);
+    }
     let n = owners.len();
-    if !all || n < 2 {
+    if n != references || n < 2 {
         // Somebody has the page who is neither a holder that is known nor the swap cache
         // (`folio_migrate_mapping`), or the count changed under us between the gate and
         // the snapshot.
@@ -1469,6 +1488,54 @@ mod tests {
         result
     }
     kernel_test_in!("memory/migrate", smoke_migrate_merged_page_for_all);
+
+    /// A merged page that two families have, and that nobody maps, moves for both, each at an
+    /// address of its own, and without a leaf.
+    fn smoke_migrate_merged_page_that_nobody_maps() -> TestResult {
+        use super::{migrate_shared_private_page, shared_private_page};
+        use crate::frame::cow;
+        use crate::ksm::is_merged;
+        use crate::ksm_tests::{check, fork_untouched, merge, space_with, with_ksm};
+        use crate::VirtAddr;
+
+        const ONE: u64 = 0x0000_0080_00C0_0000;
+        const OTHER: u64 = 0x0000_0080_00C4_0000;
+        with_ksm(|| {
+            let one = space_with(ONE, &[0x64])?;
+            let other = space_with(OTHER, &[0x64])?;
+            let from = merge(&[(&*one, ONE), (&*other, OTHER)])?;
+            let (child, cousin) = (fork_untouched(&one)?, fork_untouched(&other)?);
+            drop((one, other));
+            let places = [
+                (&child, VirtAddr::new(ONE)),
+                (&cousin, VirtAddr::new(OTHER)),
+            ];
+            for (space, at) in places {
+                check(
+                    shared_private_page(space, at) == Some(from),
+                    "the page does not count as shared",
+                )?;
+            }
+            // SAFETY: a live frame naming its node.
+            let node = unsafe { crate::frame::narf_phys_node(from.raw()) };
+            let to = migrate_shared_private_page(&child, VirtAddr::new(ONE), from, node)
+                .map_err(|_| TestResult::Fail("the page does not move"))?;
+            check(to != from, "it did not move")?;
+            for (space, at) in places {
+                let phys = space.page_backing(at).map(|(_, phys)| phys);
+                check(phys == Some(to), "one of them did not move")?;
+            }
+            check(
+                is_merged(to) && cow::count(to) == 2 && crate::rmap::owner_count(to) == 0,
+                "it is not the merged page of both at its new place, or somebody maps it",
+            )?;
+            check(
+                !is_merged(from) && cow::count(from) == 0,
+                "the old frame is a merged page still",
+            )
+        })
+    }
+    kernel_test_in!("memory/migrate", smoke_migrate_merged_page_that_nobody_maps);
 
     /// A COW-shared frame pinned for device access is not migrated: the
     /// frame-level refusal leaves both owners, the refcount and the leaves

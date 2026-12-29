@@ -227,11 +227,13 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
                 (result, done) = (errno_ret(EACCES), i);
                 break;
             }
-            // A private page that others have too, after a fork or because KSM merged it,
-            // where it is not there already.
-            let shared = shared_private_page(&as_ref, VirtAddr::new(va))
-                .filter(|phys| numa_node_for_phys(phys.raw()) != target as u32);
-            if vm_flags.refuses_gup() {
+            // A private page that others have too, after a fork or because KSM merged it.
+            let shared = shared_private_page(&as_ref, VirtAddr::new(va));
+            // The zero page belongs to nobody (`__add_folio_for_migration`).
+            let zero = shared.is_some_and(narf_memory::ksm::is_zero_page);
+            // Where it is not there already.
+            let shared = shared.filter(|phys| numa_node_for_phys(phys.raw()) != target as u32);
+            if vm_flags.refuses_gup() || zero {
                 -EFAULT as i32
             } else if shared.is_some() && !all {
                 -EACCES as i32

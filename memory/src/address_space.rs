@@ -3366,9 +3366,9 @@ pub enum Conform<'a> {
     /// Count it if it cannot be moved, and move none.
     CountUnmovable,
     /// Move it to where the first says, or count it if that fails. The second
-    /// is for the base pages of shared mappings. A private page that a fork shares
-    /// moves for all who have it if the third is set (`MPOL_MF_MOVE_ALL`), and else
-    /// stays, which does not count (`migrate_folio_add`).
+    /// is for the base pages of shared mappings. A private page that others have too, after
+    /// a fork or because KSM merged it, moves for all who have it if the third is set
+    /// (`MPOL_MF_MOVE_ALL`), and else stays, which does not count (`migrate_folio_add`).
     Move(&'a PlacePage<'a>, &'a MoveShared<'a>, bool),
 }
 
@@ -4184,9 +4184,12 @@ impl AddressSpace {
         }
         let index = ((page.as_u64() - region.base.as_u64()) >> 12) as usize;
         let phys = region.phys.get(index).copied().unwrap_or(PhysAddr::new(0));
-        // Nor one that a fork or KSM shares, or that is pinned
+        // Nor one that a fork shares, that KSM merged, or that is pinned
         // (`folio_can_map_prot_numa`).
-        if phys.raw() == 0 || crate::frame::cow::count_beside_cache(phys) > 1 {
+        if phys.raw() == 0
+            || crate::frame::cow::count_beside_cache(phys) > 1
+            || crate::ksm::is_merged(phys)
+        {
             return Ok(false);
         }
         let mut hints = self.numa_hints.lock();
@@ -17124,8 +17127,8 @@ impl AddressSpace {
             return Err(AddressSpaceError::NotImplemented);
         };
         // A COW-shared frame has other owners; relocating it here would leave
-        // their PTEs pointing at the freed source. Refuse — multi-owner
-        // migration (rmap-walk every owner) is a follow-up.
+        // their PTEs pointing at the freed source. Refuse: `crate::migrate` moves
+        // one for all of them.
         if crate::frame::cow::count_beside_cache(old_phys) > 1 {
             return Err(AddressSpaceError::NotImplemented);
         }
@@ -17442,7 +17445,7 @@ impl AddressSpace {
 
     /// Migrate all resident private pages whose current node is in
     /// `old_nodes` onto `new_nodes`, distributing pages round-robin across
-    /// the destination mask. A page that a fork shares moves for all who have it
+    /// the destination mask. A private page that others have too moves for all of them
     /// with `all`, and else stays, which is no failure (`migrate_folio_add`).
     /// Returns the number of pages that could not be
     /// moved, matching `migrate_pages(2)`'s success return convention.
@@ -17519,9 +17522,10 @@ impl AddressSpace {
     }
 
     /// Move the page at `va` of a private mapping to `node` because the program asked
-    /// for it. One that a fork shares moves for everybody who has it with `all`, and
-    /// else stays where it is (`migrate_folio_add`). The kernel's own pages, as those of
-    /// the vDSO, stay (`queue_folios_pte_range`). `false`: it could not be moved.
+    /// for it. One that others have too, after a fork or because KSM merged it, moves for
+    /// everybody who has it with `all`, and else stays where it is (`migrate_folio_add`).
+    /// The kernel's own pages, as those of the vDSO and the zero page, stay
+    /// (`queue_folios_pte_range`). `false`: it could not be moved.
     ///
     /// # Safety
     /// As [`Self::migrate_page_to_node`].
@@ -17530,6 +17534,7 @@ impl AddressSpace {
         if let Some(phys) = shared_private_page(self, va) {
             // SAFETY: narf-frame supplies the topology hook.
             return !all
+                || crate::ksm::is_zero_page(phys)
                 || unsafe { crate::frame::narf_phys_node(phys.raw()) } == node
                 || migrate_shared_private_page(self, va, phys, node).is_ok()
                 || self.maps_kernel_pages(va);

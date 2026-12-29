@@ -13,7 +13,12 @@
 //! So whoever needs everybody who has a page asks the reverse map, and where that names
 //! fewer than the page has references, the family of those ([`find_holders`]), at the
 //! addresses that are known. Linux finds them through the `anon_vma` of the page and its
-//! interval tree.
+//! interval tree (`rmap_walk_anon`).
+//!
+//! A page that KSM merged is at unrelated addresses in unrelated families. So each family
+//! is asked at the addresses that the page has there and at no others ([`Places`]), and
+//! ksmd knows such places too, as Linux does (`rmap_walk_ksm`): nobody may have a leaf in
+//! one of them.
 //!
 //! What is found is a hint. Who acts on it looks again under the region lock of each
 //! holder, and compares with the references of the frame: each private mapping has one.
@@ -27,7 +32,7 @@
 #[path = "fork_family_tests.rs"]
 mod tests;
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -89,19 +94,37 @@ pub(crate) fn for_each_member(
     seen
 }
 
-/// Add to `holders`, who are known to have the page in `phys`, those of `members` that
-/// have it at one of the same addresses, until there are as many as `references`. Asks
-/// `most` times at the most. Returns whether all are there, and how often it asked.
-pub(crate) fn find_holders<'a>(
+/// The addresses at which a page may be, for each family that may have it.
+pub(crate) type Places = BTreeMap<u64, BTreeSet<u64>>;
+
+/// Where to look for the page in `phys`: at the address where one of a family is `known` to
+/// have it, for all of that family, and where ksmd had it if KSM merged it.
+#[inline(never)]
+pub(crate) fn places(phys: PhysAddr, known: impl Iterator<Item = (u64, VirtAddr)>) -> Places {
+    let mut places = Places::new();
+    let known = known.map(|(family, va)| (family, va.as_u64()));
+    let all = known.chain(crate::ksm::places_of(phys));
+    for (family, va) in all.filter(|&(family, _)| family != 0) {
+        places.entry(family).or_default().insert(va);
+    }
+    places
+}
+
+/// Add to `holders`, who are known to have the page in `phys`, those of the families in
+/// `places` that have it at an address there, until there are as many as `references`.
+/// `members` gives the address spaces of a family. Asks `most` times at the most, and returns
+/// how often it did.
+pub(crate) fn find_holders<'a, M: Iterator<Item = &'a AddressSpace>>(
     phys: PhysAddr,
     holders: &mut Vec<Owner>,
     references: usize,
-    members: impl Iterator<Item = &'a AddressSpace>,
+    places: &Places,
+    members: impl Fn(u64) -> M,
     most: usize,
-) -> (bool, usize) {
+) -> usize {
     let missing = references.saturating_sub(holders.len());
     if missing > most || holders.try_reserve(missing).is_err() {
-        return (false, 0);
+        return 0;
     }
     let mut asked = 0;
     if missing != 0 {
@@ -109,28 +132,29 @@ pub(crate) fn find_holders<'a>(
             .iter()
             .map(|holder| (holder.root.as_u64(), holder.va.as_u64()))
             .collect();
-        let addresses: BTreeSet<u64> = known.iter().map(|&(_, va)| va).collect();
-        'members: for space in members {
-            for &va in &addresses {
-                if asked == most || holders.len() == references {
-                    break 'members;
-                }
-                asked += 1;
-                if space.has_private_page(va, phys) && known.insert((space.root.as_u64(), va)) {
-                    holders.push(Owner {
-                        root: space.root,
-                        va: VirtAddr::new(va),
-                    });
+        'places: for (&family, addresses) in places {
+            for space in members(family) {
+                for &va in addresses {
+                    if asked == most || holders.len() == references {
+                        break 'places;
+                    }
+                    asked += 1;
+                    if space.has_private_page(va, phys) && known.insert((space.root.as_u64(), va)) {
+                        holders.push(Owner {
+                            root: space.root,
+                            va: VirtAddr::new(va),
+                        });
+                    }
                 }
             }
         }
     }
-    (holders.len() == references, asked)
+    asked
 }
 
 impl AddressSpace {
     /// Enter `child`, which [`Self::clone_for_fork`] made of `parent`, in the family of
-    /// its parent (`anon_vma_fork`).
+    /// its parent (`anon_vma_fork`). [`crate::ksm::fork`] comes after this.
     ///
     /// Before that the pages that both have are found to have a holder more than are
     /// known, and stay where they are.

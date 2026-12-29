@@ -363,9 +363,6 @@ fn pass(space: &AddressSpace) -> usize {
 
 /// `run`, and nobody is left in the family that `body` returns.
 fn run_family(body: impl FnOnce() -> Result<u64, TestResult>) -> TestResult {
-    if !cfg!(target_arch = "x86_64") {
-        return TestResult::Skip("a page that a child never touched stays in memory here");
-    }
     run(|| {
         let family = body()?;
         check(family != 0, "a fork made no family")?;

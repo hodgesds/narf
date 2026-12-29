@@ -3118,7 +3118,7 @@ their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
 the syscall after migration. `move_pages(2)` walks the caller's page tables,
 reports physical placement, and can replace resident private backing on
 another node. What is wrong with one page is its status (`-EFAULT` without a
-mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
+mapping and for the zero page of KSM, `-ENOENT` without a page, `-EACCES` when others map it too and
 `MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
 failure of the call. A node without memory ends it with `ENODEV`, one outside
 `cpuset.mems` with `EACCES`, and a page that found no memory there with the

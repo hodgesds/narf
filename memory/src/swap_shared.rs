@@ -73,10 +73,7 @@ impl AddressSpace {
             Some(leaf) if leaf == phys => (true, 0),
             // As fork leaves it. An owner without a leaf is about to have one, or
             // waits for a NUMA hint fault.
-            // LINUX-GAP: aarch64 does not build the page tables that this can take.
-            None if cfg!(target_arch = "x86_64")
-                && !crate::rmap::contains_owner(phys, self.root, page) =>
-            {
+            None if !crate::rmap::contains_owner(phys, self.root, page) => {
                 // SAFETY: as above.
                 (false, unsafe { missing_tables(self.root, page) })
             }
@@ -318,8 +315,8 @@ impl SharedSwapOut {
     }
 
     /// What [`Self::swap_out_frames`] cannot find of `space`: the pages that it has
-    /// untouched since its fork, and that nobody maps, or only at other addresses. Looking
-    /// for them counts against what the pass may ask.
+    /// untouched since its fork, and that nobody maps, or, if KSM did not merge them, only at
+    /// other addresses. Looking for them counts against what the pass may ask.
     pub fn swap_out_unlisted(
         &mut self,
         space: &AddressSpace,
@@ -361,8 +358,11 @@ impl SharedSwapOut {
                 else {
                     continue;
                 };
-                // Not under the region lock: a page can have many owners elsewhere.
-                if untouched && crate::rmap::any_owner(phys, |owner| owner.va == va) {
+                // An owner of a merged page led to the places that ksmd knows, and any other
+                // to its family at the same address. Asked again now, a page in use would look
+                // idle. Not under the region lock: a page can have many owners elsewhere.
+                let merged = crate::ksm::is_merged(phys);
+                if untouched && crate::rmap::any_owner(phys, |owner| merged || owner.va == va) {
                     continue;
                 }
                 let gone = self.swap_out_page(phys, Some((space, va)), &scan, &mut tally);
@@ -444,8 +444,9 @@ impl SharedSwapOut {
     }
 
     /// Everybody who has the page in `phys`, `seen` among them: the owners in the
-    /// reverse map, and those of their families that have it without a leaf. `None` if
-    /// they are not as many as the references of the frame.
+    /// reverse map, and those that have it without a leaf, in the families of the owners
+    /// and in those that ksmd knows of a merged page. `None` if they are not as many as
+    /// the references of the frame.
     #[inline(never)]
     fn holders(
         &mut self,
@@ -479,20 +480,20 @@ impl SharedSwapOut {
         }
         let references = cow::count_beside_cache(phys).max(1) as usize;
         if holders.len() < references {
-            let families: BTreeSet<u64> = (holders.iter())
-                .filter_map(|holder| self.space(holder.root))
-                .map(AddressSpace::fork_family)
-                .collect();
-            for &family in &families {
+            let known = (holders.iter())
+                .filter_map(|holder| Some((self.space(holder.root)?.fork_family(), holder.va)));
+            let places = fork_family::places(phys, known);
+            for &family in places.keys() {
                 self.meet(family, scan);
             }
             let this = &*self;
-            let members = (families.iter())
-                .flat_map(|&family| this.members.range((family, 0)..=(family, u64::MAX)))
-                .filter_map(|&(_, root)| this.space(PhysAddr::new(root)));
+            let members = move |family: u64| {
+                (this.members.range((family, 0)..=(family, u64::MAX)))
+                    .filter_map(move |&(_, root)| this.space(PhysAddr::new(root)))
+            };
             let most = this.asks_left(scan);
-            let (_, asked) =
-                fork_family::find_holders(phys, &mut holders, references, members, most);
+            let asked =
+                fork_family::find_holders(phys, &mut holders, references, &places, members, most);
             self.asked = self.asked.saturating_add(asked);
         }
         (holders.len() == references).then_some(holders)

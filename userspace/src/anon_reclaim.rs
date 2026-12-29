@@ -182,8 +182,7 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
         freed += of_all.swap_out_frames(&shared, target.saturating_sub(freed), scan);
     }
     drop(of_all);
-    let unlisted = cfg!(target_arch = "x86_64") && worker == 0 && (!direct || last_try);
-    if swap && freed < target && unlisted {
+    if swap && freed < target && worker == 0 && (!direct || last_try) {
         freed += swap_out_unlisted_pages(node, target - freed, scan);
     }
     freed

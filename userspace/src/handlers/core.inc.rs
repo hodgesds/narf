@@ -13373,7 +13373,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     if misplaced {
         use narf_memory::migrate::{migrate_misplaced_shared_page, shared_private_page};
         if let Some(phys) = shared_private_page(&as_ref, page) {
-            // Shared by a fork since it was sampled: it moves for all who have it.
+            // Others have it too since it was sampled: it moves for all of them.
             let _ = migrate_misplaced_shared_page(&as_ref, page, phys, local);
         } else {
             // SAFETY: the sampled page belongs to the active address space and
@@ -17075,8 +17075,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // `clone_for_fork` has already write-protected only the present parent
         // leaves whose backing became newly shared.
         let dup = alloc::sync::Arc::new(dup);
-        narf_memory::ksm::fork(&parent_as, &dup);
         narf_memory::AddressSpace::join_fork_family(&parent_as, &dup);
+        narf_memory::ksm::fork(&parent_as, &dup);
         narf_memory::as_origin::note_arc(&dup);
         dup
     };

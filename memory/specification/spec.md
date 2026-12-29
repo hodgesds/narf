@@ -412,6 +412,8 @@ pub(crate) unsafe fn free_unique_frame_batch(frames: &[PhysFrame]);
 pub fn cow::inc_ref_batch(frames: &[PhysAddr]);
 /// Return counts in input order while locking each touched shard once.
 pub fn cow::count_batch(frames: &[PhysAddr]) -> Vec<u32>;
+/// The count of one frame without the reference of the swap cache.
+pub fn cow::count_beside_cache(phys: PhysAddr) -> u32;
 /// The count that decides whether a private page is written in place: one for
 /// a pinned page, which is a single mapping's, and `count` otherwise.
 pub(crate) fn cow::sharers(phys: PhysAddr) -> u32;
@@ -1371,6 +1373,8 @@ pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempol
 // the same contents form a chain where `max_page_sharing` leaves no room.
 /// `folio_test_ksm`.
 pub fn is_merged(phys: PhysAddr) -> bool;
+/// `is_ksm_zero_pte`: the page of `use_zero_pages`, which is KSM's own.
+pub fn is_zero_page(phys: PhysAddr) -> bool;
 /// For `mremap`, which does not move merged pages (`prep_move_vma`): whether the
 /// range has any, or the zero page of `use_zero_pages`, and to give it pages of
 /// its own. The second waits for memory; no lock may be held.
@@ -1383,7 +1387,7 @@ pub fn madvise(aspace: &Arc<AddressSpace>, base: u64, len: u64, mergeable: bool)
     -> Result<(), KsmError>;
 pub fn set_merge_any(aspace: &Arc<AddressSpace>, on: bool) -> Result<(), KsmError>; // PR_SET_MEMORY_MERGE
 pub fn merge_any(aspace: &AddressSpace) -> bool;                                    // PR_GET_MEMORY_MERGE
-pub fn fork(parent: &AddressSpace, child: &Arc<AddressSpace>);   // ksm_fork
+pub fn fork(parent: &AddressSpace, child: &Arc<AddressSpace>);   // ksm_fork, after join_fork_family
 pub fn execve(old: &AddressSpace, new: &Arc<AddressSpace>);      // ksm_execve
 /// `run_store` (Ok(true): wake ksmd); 2 unshares everything.
 pub fn set_run(flags: u32) -> Result<bool, KsmError>;
@@ -1509,8 +1513,9 @@ impl UserPagePin {
 ///     holds it, and migrate::migrate_shared_private_page moves that to another
 ///     node for all of them. A frame with more references than holders, but for
 ///     that of the swap cache, stays (MigrateError::Raced; Pinned for one that
-///     the kernel keeps, as of the vDSO). It asks 2^15 address spaces at most, and
-///     migrate_misplaced_shared_page, for the page fault of NUMA balancing, 2^10.
+///     the kernel keeps, as of the vDSO, or the zero page of KSM). It asks 2^15
+///     address spaces at most, and migrate_misplaced_shared_page, for the page
+///     fault of NUMA balancing, 2^10.
 /// All of this holds on x86_64 and aarch64 alike.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
@@ -4277,7 +4282,7 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   page stays. A pass builds as many as it frees pages, 64, and a quarter of what
   the node has above its `min` watermark, but not that for a cgroup. A page that
   needs more stays, so a program with many children cannot have reclaim take more
-  memory than it gives. On aarch64 a page with a holder that has no leaf stays.
+  memory than it gives.
 - **The holders of a private page are its owners in the reverse map and those of
   their fork family that have it without a leaf** (`fork_family`; Linux `anon_vma`
   and `rmap_walk_anon`). Fork does no work for each page of the child, so a page
@@ -4291,11 +4296,16 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   family for its region's backing at the addresses known: those of the owners, and
   the one where a walk through an address space met the page. These questions, and
   taking the members from the list, count against the same limit of a pass as the
-  questions to owners. The list is read 64 rows at a time, since its lock keeps
+  questions to owners. A page that KSM merged is at unrelated addresses in unrelated
+  families, so each family is asked at those that the page has there. Where nobody of a
+  family has a leaf, ksmd knows the address, from when it last came by (`ksm::places_of`,
+  Linux `rmap_walk_ksm`), also once the address space that it met the page in has ended:
+  its record goes with ksmd's next scan (`__ksm_exit`), which finds the page in the others.
+  The list is read 64 rows at a time, since its lock keeps
   interrupts off. The answer is a hint: every holder is checked
   again under its region lock, and the references decide. A holder that is not in
   the family yet, or came or went meanwhile, does not fit them, and the page stays.
-  A page that somebody has at an address which neither an owner nor the walk tells
+  A page that somebody has at an address which neither an owner, the walk nor ksmd tells
   stays too.
 - **A page that KSM merged goes the same way**, also with one mapping left, and
   is locked meanwhile, so that ksmd maps it nowhere else. The slot remembers that

@@ -111,6 +111,17 @@ pub(crate) fn space_with(base: u64, bytes: &[u8]) -> Result<Arc<AddressSpace>, T
     Ok(aspace)
 }
 
+/// A fork of `parent` that touches nothing, known to its family and to ksmd as that of a
+/// program is.
+pub(crate) fn fork_untouched(parent: &Arc<AddressSpace>) -> Result<Arc<AddressSpace>, TestResult> {
+    // SAFETY: the parent is a live, inactive address space.
+    let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+    let child = Arc::new(child);
+    AddressSpace::join_fork_family(parent, &child);
+    ksm::fork(parent, &child);
+    Ok(child)
+}
+
 /// Scan until the pages of `places` are one, and return its frame.
 pub(crate) fn merge(places: &[(&AddressSpace, u64)]) -> Result<PhysAddr, TestResult> {
     let frame = |&(space, va): &(&AddressSpace, u64)| mapped(space, va);
@@ -351,10 +362,7 @@ fn smoke_ksm_untouched_pages_of_a_fork_child() -> TestResult {
         let zero = ksm::stats().ksm_zero_pages;
         let parent = space_with(BASE, &[0, 0x64])?;
         let other = space_with(OTHER, &[0x64])?;
-        // SAFETY: the parent is a live, inactive address space.
-        let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
-        let child = Arc::new(child);
-        ksm::fork(&parent, &child);
+        let child = fork_untouched(&parent)?;
         let has = |va| child.page_backing(VirtAddr::new(va)).map(|(_, phys)| phys);
         let merged = || {
             let page = mapped(&other, OTHER);
