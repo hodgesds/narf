@@ -323,6 +323,7 @@ static REQUEST: IrqSafeSpinLock<Request> = IrqSafeSpinLock::new(Request {
     order: 0,
     flags: AllocFlags::NONE,
     low: false,
+    task: 0,
 });
 
 /// The allocation that somebody is to be killed for, for [`OomKiller`]'s report.

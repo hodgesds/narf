@@ -527,7 +527,7 @@ async fn kswapd_wait_for_writes(constraint: narf_memory::reclaim::Constraint, wr
 /// A round of reclaim was in vain, and tasks that can use the nodes of
 /// `constraint` alone still wait for memory: give pages time to be written, and
 /// after enough such rounds have a process killed (`__alloc_pages_may_oom`). With nobody
-/// left to kill for them the kernel panics; `waited_for` is whether there is one of them.
+/// left to kill for them the kernel panics; `waiter` is one of them, if there is any.
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
@@ -535,7 +535,7 @@ async fn kswapd_wait_for_writes(constraint: narf_memory::reclaim::Constraint, wr
 )))]
 async fn kswapd_out_of_memory(
     constraint: narf_memory::reclaim::Constraint,
-    waited_for: bool,
+    waiter: Option<u64>,
     retries: &mut narf_memory::oom::ReclaimRetries,
 ) {
     use narf_memory::slowpath::{Request, Trouble};
@@ -552,10 +552,13 @@ async fn kswapd_out_of_memory(
     // The OOM helper serializes policy across all node workers, then re-checks the
     // same predicate that refused the allocation. It reaps the selected victim
     // before another node may select one.
-    let request = Request::default();
+    let request = Request {
+        task: waiter.unwrap_or(0),
+        ..Request::default()
+    };
     let relief = narf_memory::oom::out_of_memory(constraint, request, || short(constraint));
     reclaim_wait::say_if_killed(relief);
-    if relief == narf_memory::oom::Relief::NoVictim && waited_for {
+    if relief == narf_memory::oom::Relief::NoVictim && waiter.is_some() {
         narf_userspace::alloc_report::report(Trouble::Deadlock, request);
     }
     // Give the victim time to exit before the waiters try again (Linux
@@ -753,6 +756,9 @@ async fn kswapd_kthread(node: usize) {
         } else {
             request_ticket.and_then(|ticket| reclaim_wait::shortage_of_waiters(ticket, short))
         };
+        let waiter = |constraint| {
+            request_ticket.and_then(|ticket| reclaim_wait::waiter_for(ticket, constraint))
+        };
         match shortage {
             Some(Constraint::None) => {
                 if total_freed == 0 {
@@ -763,10 +769,8 @@ async fn kswapd_kthread(node: usize) {
                     total_freed = narf_memory::reclaim::reclaim_last_try(Constraint::None, 64);
                 }
                 if total_freed == 0 && short(Constraint::None) {
-                    let waited_for = request_ticket
-                        .and_then(|ticket| reclaim_wait::shortage_of_waiters(ticket, short));
-                    kswapd_out_of_memory(Constraint::None, waited_for.is_some(), &mut retries)
-                        .await;
+                    let waiter = waiter(Constraint::None);
+                    kswapd_out_of_memory(Constraint::None, waiter, &mut retries).await;
                 } else {
                     retries.restart();
                 }
@@ -775,7 +779,7 @@ async fn kswapd_kthread(node: usize) {
                 bound_to = constraint;
                 let freed = narf_memory::reclaim::reclaim_last_try(constraint, 64);
                 if freed == 0 && short(constraint) {
-                    kswapd_out_of_memory(constraint, true, &mut bound_retries).await;
+                    kswapd_out_of_memory(constraint, waiter(constraint), &mut bound_retries).await;
                 } else {
                     bound_retries.restart();
                 }

@@ -164,12 +164,31 @@ pub fn unwritten_file_pages() -> (usize, u64) {
 static PROCESS_OOM_KILLER: ProcessOomKiller = ProcessOomKiller;
 
 impl ProcessOomKiller {
+    /// Kill the process of `task`, which asks for the memory, if it may be killed
+    /// (`vm.oom_kill_allocating_task`).
+    fn take_allocating(&self, task: u64, constraint: Constraint) -> Option<OomVictim> {
+        let mut process = None;
+        crate::task::for_each_identity(|tid, pid| {
+            if tid == task {
+                process = Some(pid);
+            }
+            process.is_none()
+        });
+        self.select_scoped(Some(&[process?]), constraint, true)
+    }
+
     /// Pick the highest-badness eligible user process and SIGKILL it, optionally
     /// RESTRICTED to `filter` (a cgroup subtree's member pids). `None` filter
     /// considers every task (global OOM); `Some(pids)` considers only listed
     /// pids (cgroup `memory.max` OOM). `constraint`: the nodes that are full, whose
-    /// memory is then what `oom_score_adj` counts in.
-    fn select_scoped(&self, filter: Option<&[u64]>, constraint: Constraint) -> Option<OomVictim> {
+    /// memory is then what `oom_score_adj` counts in. `global`: the machine is short of
+    /// memory, and not a cgroup at its limit.
+    fn select_scoped(
+        &self,
+        filter: Option<&[u64]>,
+        constraint: Constraint,
+        global: bool,
+    ) -> Option<OomVictim> {
         let total_pages = match constraint.nodes() {
             None => narf_memory::frame::stats().total,
             Some(nodes) => (0..narf_memory::FRAME_MAX_NUMA_NODES)
@@ -235,7 +254,7 @@ impl ProcessOomKiller {
 
         let (tid, pid, rss_pages, _badness, address_space) = best?;
         // `oom_kill_process`. A memory cgroup's limit says nothing of the machine's memory.
-        if filter.is_none() && may_report(&REPORTED, narf_time::monotonic_ns()) {
+        if global && may_report(&REPORTED, narf_time::monotonic_ns()) {
             crate::alloc_report::report_oom(constraint);
         }
         report_kill(tid, pid, rss_pages);
@@ -301,10 +320,17 @@ impl OomKiller for ProcessOomKiller {
     fn select_victim_on(&self, constraint: Constraint) -> Option<OomVictim> {
         check_panic_on_oom(constraint != Constraint::None, constraint);
         let now = narf_time::monotonic_ns();
+        if narf_filesystem::procfs::sys_vm::oom_kill_allocating_task() {
+            let task = crate::alloc_report::asking_task(narf_memory::oom::request());
+            if let Some(victim) = self.take_allocating(task, constraint) {
+                note_victim(&victim, now);
+                return Some(victim);
+            }
+        }
         if victim_is_exiting(now, constraint) {
             return None;
         }
-        let victim = self.select_scoped(None, constraint)?;
+        let victim = self.select_scoped(None, constraint, true)?;
         note_victim(&victim, now);
         Some(victim)
     }
@@ -319,7 +345,7 @@ impl OomKiller for ProcessOomKiller {
 
     fn select_victim_in(&self, pids: &[u64]) -> Option<OomVictim> {
         check_panic_on_oom(true, Constraint::None);
-        let victim = self.select_scoped(Some(pids), Constraint::None)?;
+        let victim = self.select_scoped(Some(pids), Constraint::None, false)?;
         let now = narf_time::monotonic_ns();
         // The machine's OOM killer waits for this one as well, unless it waits for
         // one of its own.
@@ -357,6 +383,30 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/oom", smoke_oom_badness_adj_scaling);
+
+    /// A task that asks for memory is not killed for it if it is one of the kernel, or gone.
+    fn smoke_oom_spares_an_allocating_kernel_task() -> TestResult {
+        for task in [narf_scheduler::current_task_id().raw(), u64::MAX] {
+            let mut process = 0;
+            crate::task::for_each_identity(|tid, pid| {
+                if tid == task {
+                    process = pid;
+                }
+                true
+            });
+            if process > 1 {
+                return TestResult::Skip("the tests run in a process");
+            }
+            if PROCESS_OOM_KILLER
+                .take_allocating(task, Constraint::None)
+                .is_some()
+            {
+                return TestResult::Fail("a task of the kernel was killed for memory");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/oom", smoke_oom_spares_an_allocating_kernel_task);
 
     /// The state of memory goes into the log with ten kills in five seconds, and with
     /// others only after that.

@@ -55,6 +55,8 @@ const WAKE_BATCH: usize = 16;
 
 struct Waiter {
     ticket: ReclaimTicket,
+    /// The task that waits.
+    task: u64,
     /// Read only under the node queue lock.
     waker: UnsafeCell<Option<Waker>>,
     /// The completed sequence whose pass last took this entry's waker, so a
@@ -88,6 +90,7 @@ impl ReclaimWaiter {
         Self {
             entry: Node::new(Waiter {
                 ticket,
+                task: narf_scheduler::current_task_id().raw(),
                 waker: UnsafeCell::new(Some(waker)),
                 woken_for: Cell::new(0),
                 until,
@@ -196,6 +199,27 @@ pub(crate) fn shortage_of_waiters(
                 return Some(waiting.constraint);
             }
             has_room = Some(waiting.constraint);
+        }
+        // SAFETY: as above.
+        cursor = unsafe { queue.next(entry) };
+    }
+    None
+}
+
+/// The first task that waits in `ticket`'s cycle for memory of the nodes of `constraint`:
+/// [`shortage_of_waiters`] has found that they are short of it.
+#[allow(dead_code)] // As above.
+pub(crate) fn waiter_for(ticket: ReclaimTicket, constraint: Constraint) -> Option<u64> {
+    let queue = RECLAIM_WAITERS.get(ticket.node)?.lock();
+    let mut cursor = queue.front();
+    while let Some(entry) = cursor {
+        // SAFETY: as in `shortage_of_waiters`.
+        let (waiting, task) = unsafe { (entry.as_ref().value.ticket, entry.as_ref().value.task) };
+        if !waiting.memcg
+            && waiting.constraint == constraint
+            && sequence_reached(ticket.sequence, waiting.sequence)
+        {
+            return Some(task);
         }
         // SAFETY: as above.
         cursor = unsafe { queue.next(entry) };
@@ -1135,6 +1159,7 @@ mod tests {
         let rewoken = WAKES.load(Ordering::Relaxed) - woken;
         let any_waiter = shortage_of_waiters(ticket, |_| true).is_some();
         let none_short = shortage_of_waiters(ticket, |_| false).is_none();
+        let waits = waiter_for(ticket, Constraint::None);
         drop(registrations);
         if woken != WAITERS {
             return TestResult::Fail("reclaim progress did not wake every waiter");
@@ -1147,6 +1172,11 @@ mod tests {
         }
         if !none_short {
             return TestResult::Fail("a waiter that could go on is short of memory");
+        }
+        if waits != Some(narf_scheduler::current_task_id().raw())
+            || waiter_for(ticket, Constraint::None).is_some()
+        {
+            return TestResult::Fail("the task that waits is not known, or one that does not is");
         }
         TestResult::Pass
     }

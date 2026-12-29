@@ -972,7 +972,8 @@ pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor, &mut dyn FnMut()))
 pub const slowpath::COSTLY_ORDER: u8 = 3;
 pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, is_realtime, reclaim, pause, writes,
                                  kill, now, report */ }
-pub struct slowpath::Request { pub order: u8, pub flags: AllocFlags, pub low: bool }
+pub struct slowpath::Request { pub order: u8, pub flags: AllocFlags, pub low: bool,
+                               /* 0: the task that runs */ pub task: u64 }
 pub enum slowpath::Trouble { Stall(u64), Failure, Deadlock }
 pub fn slowpath::install_waiter(waiter: Option<&'static Waiter>) -> Option<&'static Waiter>;
 /// The lock class of reclaim (`fs_reclaim_acquire`, `might_alloc`), in a kernel that checks

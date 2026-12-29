@@ -90,6 +90,9 @@ pub struct Request {
     pub flags: AllocFlags,
     /// Only memory below 4 GiB will do.
     pub low: bool,
+    /// The task whose allocation it is, if that is not the one that runs; 0 if it is, or if
+    /// nobody knows.
+    pub task: u64,
 }
 
 /// What the log is told of an allocation.
@@ -232,6 +235,7 @@ pub(crate) fn alloc(
         order: wanted.order,
         flags: context::alloc_flags(),
         low: wanted.low,
+        task: 0,
     };
     let answer = alloc_or_give_up(waiter, wanted, request, attempt);
     say_if_failed(waiter, request, answer)

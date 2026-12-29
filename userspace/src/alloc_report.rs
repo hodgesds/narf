@@ -118,13 +118,22 @@ struct Asker {
 }
 
 impl Asker {
-    fn current() -> Self {
-        let task = crate::handlers::current_task_id();
+    /// Whose allocation `request` is.
+    fn of(request: Request) -> Self {
+        let task = asking_task(request);
         Self {
             task,
             comm: Comm::of(task),
             nodes: crate::handlers::cpuset_nodes(task) & memory_nodes(),
         }
+    }
+}
+
+/// The task whose allocation `request` is: kswapd has processes killed for others.
+pub(crate) fn asking_task(request: Request) -> u64 {
+    match request.task {
+        0 => crate::handlers::current_task_id(),
+        task => task,
     }
 }
 
@@ -186,7 +195,7 @@ fn show_tasks(out: &mut dyn Write, constraint: Constraint) -> fmt::Result {
 /// `dump_header`: before the OOM killer ends a process, or the kernel, for a shortage with
 /// `constraint`.
 fn show_oom(out: &mut dyn Write, request: Request, constraint: Constraint) -> fmt::Result {
-    let asker = Asker::current();
+    let asker = Asker::of(request);
     writeln!(
         out,
         "{} invoked oom-killer: gfp_mask={}, order={}, oom_score_adj={}",
@@ -210,7 +219,7 @@ fn show_refusal(
     separator: &str,
     request: Request,
 ) -> fmt::Result {
-    let asker = Asker::current();
+    let asker = Asker::of(request);
     writeln!(
         out,
         "{}: {what} order:{}, mode:{}{separator} nodemask=(null),mems_allowed={}",
@@ -275,6 +284,7 @@ mod tests {
             order: 2,
             flags: AllocFlags::NO_FS,
             low: false,
+            task: 0,
         };
         for (trouble, says, last) in [
             (
