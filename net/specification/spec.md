@@ -2571,6 +2571,10 @@ the device (the option is not followed), and with `drop_unicast_in_l2_multicast`
 that came for a single host in a frame for many. A better first hop is told
 (`ip_forward::maybe_send_redirect`) to a sender that no gateway leads to; without
 `shared_media` only if it is in a subnet of the device with that hop.
+`/proc/sys/net/ipv4/conf/{all,default,<dev>}` has a file for each of the 33 settings of
+Linux v7.4 with its default and bounds (`sysctl::ipv4_conf::Key`), those without an
+effect here too. An RTM_NEWLINK message has IFLA_STATS beside IFLA_STATS64; with
+RTEXT_FILTER_NAME_ONLY a dump has the names of the devices alone.
 ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process`; what
 `net.ipv4.conf.{all,<dev>}` says is in `arp_rules`. `arp_ignore` (the larger value:
 1 for addresses of the device only, 2 to senders in their subnet only, 3 not for those
