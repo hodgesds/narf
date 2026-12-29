@@ -430,6 +430,35 @@ fn smoke_pump_settings_next_to_a_link() -> TestResult {
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_settings_next_to_a_link);
 
+/// ADD_ADVERTISING next to a link puts the instance on the air at once, or is
+/// refused where the controller does not do both (Linux
+/// `add_advertising_complete`).
+fn smoke_pump_instance_next_to_a_link() -> TestResult {
+    // Instance 1, connectable, without a duration, timeout or data.
+    let instance = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (states, fits) in [(STATES, true), ([0; 8], false)] {
+        let result = run_fixture(|| {
+            let radio = Obedient::with_states([0; 8], states)?;
+            radio.links(0x40, 1, PEER);
+            let _ = radio.sent();
+            if radio.set(ADD_ADVERTISING, &instance).is_ok() != fits
+                || identity::advertised(0).is_some() != fits
+            {
+                return Err("ADD_ADVERTISING did not go by what the controller does");
+            }
+            if (steps(&radio.sent()) == ADVERTISES) != fits {
+                return Err("the commands for the instance were wrong");
+            }
+            Ok(())
+        });
+        if !matches!(result, TestResult::Pass) {
+            return result;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_instance_next_to_a_link);
+
 /// With SET_ADVERTISING on, a socket that connects has its peer come by a
 /// directed advertisement. The one to everybody goes on when the socket
 /// gives up or the time is over.

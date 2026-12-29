@@ -2448,15 +2448,11 @@ fn build_instance_data(index: u16, settings: u32, inst: &AdvInstance) -> (Vec<u8
     (adv, scan_rsp)
 }
 
-/// Whether an advertising change must be recorded only (the
-/// SET_ADVERTISING conditions): unpowered, discovering, or a live
-/// LE connection. Recorded changes land on the next apply.
+/// Whether a change of the instances must be recorded only: unpowered or
+/// discovering. Recorded changes land on the next apply. Next to an LE link
+/// the controller's states decide ([`advertise::allowed`]).
 fn adv_record_only(index: u16, settings: u32) -> bool {
-    settings & SETTING_POWERED == 0
-        || DISCOVERING.lock().contains_key(&index)
-        || crate::pump::connections(index as usize)
-            .map(|conns| conns.iter().any(|c| c.le))
-            .unwrap_or(false)
+    settings & SETTING_POWERED == 0 || DISCOVERING.lock().contains_key(&index)
 }
 
 /// Reconcile SETTING_ADVERTISING with global mode + instance and
@@ -2594,7 +2590,13 @@ fn remove_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     }
     let settings = current_settings(index);
     if !adv_record_only(index, settings) {
-        if let Err(status) = apply_advertising_with(index, settings) {
+        let applied = apply_advertising_with(index, settings);
+        // What is left may have to wait for the end of a link, off the air.
+        if applied == Err(STATUS_INVALID_PARAMS) && identity::advertised(index).is_some() {
+            let _ = issue(index, op::HCI_LE_SET_ADVERTISING_ENABLE, &[0]);
+            identity::set_advertised(index, None);
+        }
+        if let Some(status) = applied.err().filter(|s| *s != STATUS_INVALID_PARAMS) {
             ADV_INSTANCE.lock().insert(index, previous);
             return cmd_status(index, OP_REMOVE_ADVERTISING, status);
         }
@@ -2809,11 +2811,8 @@ fn set_appearance(index: u16, params: &[u8]) -> Vec<u8> {
     APPEARANCE.lock().insert(index, value);
     let settings = current_settings(index);
     let live = settings & SETTING_POWERED != 0
-        && advertising_active(index)
-        && !DISCOVERING.lock().contains_key(&index)
-        && !crate::pump::connections(index as usize)
-            .map(|conns| conns.iter().any(|c| c.le))
-            .unwrap_or(false);
+        && identity::advertised(index).is_some()
+        && !DISCOVERING.lock().contains_key(&index);
     if live {
         if let Err(status) = apply_advertising_with(index, settings) {
             APPEARANCE.lock().insert(index, previous);
