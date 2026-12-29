@@ -5098,7 +5098,10 @@ then it counts against the SYN queue, with the half-open ones of other hosts. An
 overflow drops the SYN of any connection within the host or, with SYN cookies, has
 it accepted at once. Data does not establish a connection while the accept queue is
 full: `accept` does when it has made room, or with `net.ipv4.tcp_abort_on_overflow` the
-connection is reset. One that waits counts as young until its first timeout, and
+connection is reset. Each time that there is none counts as `ListenOverflows` and
+`ListenDrops`, and after as many timeouts as a SYN-ACK is sent again (`TCP_SYNCNT`,
+`tcp_synack_retries`, `SynAckTimer`) the listener forgets the connection: a client whose
+data nobody took is reset then, another one when it sends some. One that waits counts as young until its first timeout, and
 `/proc/net/tcp` shows it as `SYN_RECV`. If the listener closes first, the client learns
 of that when it sends. One that its client resets is gone, and `accept` does not return
 it.

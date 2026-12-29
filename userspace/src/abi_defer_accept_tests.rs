@@ -20,6 +20,7 @@ const AF_INET6: u64 = 10;
 /// `SOCK_STREAM | SOCK_NONBLOCK`.
 const STREAM: u64 = 1 | 0o4000;
 const IPPROTO_TCP: u64 = 6;
+const TCP_SYNCNT: u64 = 7;
 const TCP_DEFER_ACCEPT: u64 = 9;
 const TCP_INFO: u64 = 11;
 const ECONNRESET_ERR: i64 = -104;
@@ -269,6 +270,92 @@ fn smoke_abi_defer_accept_has_a_queue() -> TestResult {
 kernel_test_in!(
     "syscall_abi/defer_accept",
     smoke_abi_defer_accept_has_a_queue
+);
+
+/// A listener with the backlog 1 whose accept queue is full, and a client that waits for
+/// room in it since.
+struct Full {
+    service: u64,
+    /// Of those in the queue.
+    before: [u64; 2],
+    waits: u64,
+}
+
+impl Full {
+    fn new(port: u16) -> Result<Self, &'static str> {
+        let [(family, addr), _] = addresses(port);
+        let service = listener(family, &addr, 1, 1)?;
+        // One SYN-ACK is sent again.
+        let once = 1i32.to_ne_bytes();
+        let args = a4(service, IPPROTO_TCP, TCP_SYNCNT, once.as_ptr() as u64, 4);
+        if sys(Syscall::SocketSetSockOpt, args) != Some(0) {
+            return Err("TCP_SYNCNT was refused");
+        }
+        let before = [client(family, &addr)?, client(family, &addr)?];
+        if !send(before[0], b"1") {
+            return Err("a client could not send");
+        }
+        let waits = client(family, &addr)?;
+        if !send(before[1], b"2") || waiting(service)? != (2, 1) {
+            return Err("two connections do not fill the accept queue");
+        }
+        Ok(Self {
+            service,
+            before,
+            waits,
+        })
+    }
+
+    /// What a read of the client that waits brings within `seconds`.
+    fn ends(&self, seconds: u64) -> Result<Option<i64>, &'static str> {
+        let mut ended = Some(EAGAIN);
+        let mut buf = [0u8; 4];
+        let _ = wait_until(seconds, || {
+            ended = recv(self.waits, &mut buf);
+            Ok(ended != Some(EAGAIN))
+        })?;
+        Ok(ended)
+    }
+
+    fn close(self) {
+        for fd in self.before.into_iter().chain([self.waits, self.service]) {
+            close(fd);
+        }
+    }
+}
+
+/// `reqsk_timer_handler`, `syn_ack_recalc`: a connection that finds no room in the accept
+/// queue is forgotten after as many timeouts as a SYN-ACK is sent again. A client whose data
+/// nobody took is reset then, another one when it sends some.
+fn smoke_abi_defer_accept_full_queue_ends() -> TestResult {
+    with_setup(|| {
+        let (silent, eager) = (Full::new(31_068)?, Full::new(31_069)?);
+        if !send(eager.waits, b"data") {
+            return Err("a client could not send to a full queue");
+        }
+        // The second timeout is after three seconds.
+        if eager.ends(6)? != Some(ECONNRESET_ERR) {
+            return Err("a connection waits for room in the accept queue for ever");
+        }
+        if silent.ends(1)? != Some(EAGAIN) {
+            return Err("a client that sent nothing knows that it was forgotten");
+        }
+        for service in [silent.service, eager.service] {
+            if !accepts(service, b"1")? || !accepts(service, b"2")? || accept(service)?.is_some() {
+                return Err("a connection that was forgotten is in the queue");
+            }
+        }
+        if !send(silent.waits, b"data") || silent.ends(2)? != Some(ECONNRESET_ERR) {
+            return Err("data for a connection that was forgotten did not reset it");
+        }
+        silent.close();
+        eager.close();
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/defer_accept",
+    smoke_abi_defer_accept_full_queue_ends
 );
 
 /// `inet_csk_listen_stop`: the client of a half-open connection does not notice that the

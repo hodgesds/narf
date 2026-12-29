@@ -2411,11 +2411,8 @@ fn count_acceptq_overflow(listener: &Tcb) {
 }
 
 /// How often the unanswered SYN-ACK of the half-open child `arc` is sent again
-/// before it is given up (`reqsk_timer_handler`): what its listener has set, or
-/// `net.ipv4.tcp_synack_retries`. The more of the listener's SYN queue is old,
-/// the fewer retries a child gets, down to two, once the queue is more than
-/// half full: half of the room is for young ones. With it comes how long one
-/// waits for data. `None` for a connection that is in no SYN queue. The
+/// before it is given up (`reqsk_timer_handler`), and how long one waits for
+/// data ([`SynAckTimer::new`]). `None` for a connection that is in no SYN queue. The
 /// listener is locked before its children, so the caller must not have `arc`
 /// locked.
 #[inline(never)]
@@ -2426,22 +2423,9 @@ fn synack_retry_limit(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<SynAckTimer> {
     };
     let listener = lookup_tcb(parent?)?;
     let l = listener.lock();
-    let mut limit = match l.syn_retries {
-        0 => l.ctl.synack_retries.unsigned(),
-        retries => u32::from(retries),
-    };
     let waiting = backlog::at(&l);
-    if waiting.half_open * 2 > l.backlog.max(8) {
-        let mut young = waiting.young * 2;
-        while limit > 2 && waiting.half_open >= young {
-            limit -= 1;
-            young *= 2;
-        }
-    }
-    Some(SynAckTimer {
-        retries: limit,
-        defer_accept: l.defer_accept,
-    })
+    let timer = SynAckTimer::new(l.syn_retries, &l.ctl, l.backlog, waiting, l.defer_accept);
+    Some(timer)
 }
 
 /// `req->num_timeout++ == 0`: the first timeout of a SYN-ACK ends the child's

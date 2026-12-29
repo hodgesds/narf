@@ -16,9 +16,11 @@
 use core::ops::Add;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use narf_lib::sysctl::tcp::Tunables;
 use narf_lib::tcb_arena::TcbArc;
 
 use super::core::{lookup_tcb, Tcb};
+use super::defer::SynAckTimer;
 use super::mib::{self, Mib};
 
 /// The connections of a listener that `accept` has not returned.
@@ -84,6 +86,14 @@ impl WithinHost {
     /// `sk_acceptq_is_full`, as [`Self::all`].
     pub fn is_full(&self) -> bool {
         self.all().established > self.backlog.load(Ordering::Relaxed) as usize
+    }
+
+    /// The timer of the SYN-ACKs of a listener of namespace settings `ctl`, whose
+    /// `TCP_SYNCNT` is `syncnt` and which waits for data for `defer_accept` timeouts. As
+    /// [`Self::all`].
+    pub fn synack_timer(&self, syncnt: u8, ctl: &Tunables, defer_accept: u8) -> SynAckTimer {
+        let backlog = self.backlog.load(Ordering::Relaxed) as usize;
+        SynAckTimer::new(syncnt, ctl, backlog, self.all(), defer_accept)
     }
 
     fn waiting(&self) -> Waiting {

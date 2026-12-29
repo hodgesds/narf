@@ -20,7 +20,9 @@
 //! held back.
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::tcp::Tunables;
 
+use super::backlog::Waiting;
 use super::core::Tcb;
 use super::delack;
 use super::mib::{self, Mib};
@@ -63,7 +65,7 @@ pub fn stored_seconds(seconds: i32) -> i32 {
 
 /// What the listener has set for the SYN-ACKs of its half-open children.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SynAckTimer {
+pub struct SynAckTimer {
     /// How often one that is not answered is sent again.
     pub(crate) retries: u32,
     /// `rskq_defer_accept`: the timeouts through which a child waits for data.
@@ -71,17 +73,45 @@ pub(crate) struct SynAckTimer {
 }
 
 impl SynAckTimer {
+    /// `reqsk_timer_handler`: that of a listener with the backlog `backlog` and `waiting`
+    /// at it, whose `TCP_SYNCNT` is `own`, 0 for `net.ipv4.tcp_synack_retries`. The more of
+    /// its SYN queue is old, the fewer retries a child gets, down to two, once the queue
+    /// is more than half full: half of the room is for young ones.
+    pub(super) fn new(
+        own: u8,
+        ctl: &Tunables,
+        backlog: usize,
+        waiting: Waiting,
+        defer_accept: u8,
+    ) -> Self {
+        let mut retries = match own {
+            0 => ctl.synack_retries.unsigned(),
+            own => u32::from(own),
+        };
+        if waiting.half_open * 2 > backlog.max(8) {
+            let mut young = waiting.young * 2;
+            while retries > 2 && waiting.half_open >= young {
+                retries -= 1;
+                young *= 2;
+            }
+        }
+        Self {
+            retries,
+            defer_accept,
+        }
+    }
+
     /// `expire` of `syn_ack_recalc`: whether a child is given up at its next
     /// timeout after `num_timeout` others. `acked` says that its peer has
     /// answered.
-    pub(crate) fn expires(self, num_timeout: u32, acked: bool) -> bool {
+    pub fn expires(self, num_timeout: u32, acked: bool) -> bool {
         num_timeout >= self.retries && (!acked || num_timeout >= u32::from(self.defer_accept))
     }
 
     /// `resend` of `syn_ack_recalc`: "Do not resend while waiting for data after
     /// ACK, start to resend on end of deferring period to give last chance for
     /// data or ACK to create established socket."
-    pub(crate) fn resends(self, num_timeout: u32, acked: bool) -> bool {
+    pub fn resends(self, num_timeout: u32, acked: bool) -> bool {
         !acked || num_timeout.saturating_add(1) >= u32::from(self.defer_accept)
     }
 }

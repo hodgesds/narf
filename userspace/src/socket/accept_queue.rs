@@ -42,7 +42,7 @@ const NONE_YET: u64 = 0;
 const NOT_WAITING: u64 = 1;
 /// That of one which has been reset.
 const RESET: u64 = u64::MAX - 1;
-/// That of one whose listener is gone.
+/// That of one that its listener has forgotten, or whose listener is gone.
 const LISTENER_GONE: u64 = u64::MAX;
 
 /// Connections are accepted in the order in which they were established.
@@ -64,15 +64,18 @@ pub(super) struct HalfOpen {
     timeouts: AtomicU8,
     /// It has not timed out yet, and counts as young.
     young: AtomicBool,
-    /// The client has sent something, but the accept queue was full (`inet_rsk(req)->acked`).
+    /// The client has answered, but the accept queue was full (`inet_rsk(req)->acked`).
     answered: AtomicBool,
+    /// The client has sent data or a FIN, which nobody has acknowledged, so that it would
+    /// send that again.
+    sent: AtomicBool,
     /// Where it counts.
     within: TcbArc<WithinHost>,
     net_ns_id: u64,
     listener: Weak<SocketFile>,
     /// Where the listener waits for connections.
     readiness: Arc<Readiness>,
-    /// The socket that nobody will accept, since its listener is gone.
+    /// The socket that nobody will accept any more.
     orphan: IrqSafeSpinLock<Option<Arc<SocketFile>>>,
 }
 
@@ -96,8 +99,13 @@ fn reset_work(_: WorkRef) {
             | SocketState::Inet6Listener { pending, .. } => pending.forget(&half_open),
             _ => None,
         };
-        // Closed without the lock.
-        drop(socket);
+        // Closed without the lock, unless the client does not know yet.
+        match socket {
+            Some(socket) if half_open.turn.load(Ordering::Acquire) == LISTENER_GONE => {
+                half_open.keep(socket);
+            }
+            socket => drop(socket),
+        }
     }
 }
 
@@ -121,6 +129,7 @@ impl HalfOpen {
             timeouts: AtomicU8::new(0),
             young: AtomicBool::new(false),
             answered: AtomicBool::new(false),
+            sent: AtomicBool::new(false),
             net_ns_id: listener.net_ns_id(),
             // One that does not listen any more takes no connection.
             within: within.unwrap_or_else(|| TcbArc::new(WithinHost::default())),
@@ -181,6 +190,8 @@ impl HalfOpen {
         if self.turn.load(Ordering::Acquire) != NONE_YET || !self.within.is_full() {
             return self.establish();
         }
+        // `tcp_v4_syn_recv_sock`.
+        backlog::dropped_syn(self.net_ns_id, true);
         let ctl = narf_lib::sysctl::tcp::of(self.net_ns_id);
         if ctl.abort_on_overflow.is_on() {
             self.drop_request();
@@ -218,10 +229,16 @@ impl HalfOpen {
 
     /// The client has sent data or a FIN. The caller may hold locks of the client.
     pub(super) fn client_sent(self: &Arc<Self>) {
+        self.sent.store(true, Ordering::Release);
         if self.turn().is_some() || self.complete() != Err(LISTENER_GONE) {
             return;
         }
-        // Nobody listens at the port: a reset.
+        // No listener knows of it: a reset.
+        self.reset_orphan();
+    }
+
+    /// The socket that nobody will accept is closed, which resets the client.
+    fn reset_orphan(&self) {
         let Some(socket) = self.orphan.lock().take() else {
             return;
         };
@@ -259,12 +276,58 @@ impl HalfOpen {
         let Some(listener) = self.listener.upgrade() else {
             return;
         };
-        let seconds = listener.options.lock().tcp_defer_accept;
-        if self.is_answered() || timeouts >= secs_to_retrans(seconds.min(i32::MAX as u32) as i32) {
+        let (seconds, syncnt) = {
+            let options = listener.options.lock();
+            (options.tcp_defer_accept, options.tcp_syncnt as u8)
+        };
+        let defer = secs_to_retrans(seconds.min(i32::MAX as u32) as i32);
+        let ctl = narf_lib::sysctl::tcp::of(self.net_ns_id);
+        let timer = self.within.synack_timer(syncnt, &ctl, defer);
+        // `num_timeout` until now. The client has acknowledged the first SYN-ACK.
+        let before = u32::from(timeouts) - 1;
+        if timer.expires(before, true) {
+            self.expire();
+        } else if self.is_answered() || timer.resends(before, true) {
             let _ = self.complete();
         }
         if self.turn.load(Ordering::Acquire) == NONE_YET {
             self.arm();
+        }
+    }
+
+    /// `inet_csk_reqsk_queue_drop_and_put` in `reqsk_timer_handler`: the accept queue has
+    /// been full for as long as a SYN-ACK is sent again. The listener forgets the
+    /// connection, of which its client learns once it sends something, or sends again what
+    /// nobody has acknowledged.
+    fn expire(self: &Arc<Self>) {
+        if self.sent.load(Ordering::Acquire) {
+            self.drop_request();
+            return;
+        }
+        let was = self.turn.compare_exchange(
+            NONE_YET,
+            LISTENER_GONE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if was.is_err() {
+            return;
+        }
+        self.request_over();
+        TO_FORGET.lock().push(self.clone());
+        // SAFETY: a static work, which is never freed. One that is pending finds this
+        // connection too.
+        let _ = unsafe { schedule_work(&RESET_WORK) };
+    }
+
+    /// `socket` is the end of a connection that its listener has forgotten.
+    fn keep(&self, socket: Arc<SocketFile>) {
+        // A connection that nobody accepts holds no port.
+        socket.tcp_release_port();
+        *self.orphan.lock() = Some(socket);
+        // What the client sent before there was somebody to reset it.
+        if self.sent.load(Ordering::Acquire) {
+            self.reset_orphan();
         }
     }
 
@@ -281,16 +344,23 @@ impl HalfOpen {
             Ordering::Acquire,
         );
         match gone {
-            Ok(_) => {
-                self.request_over();
+            Ok(_) => self.request_over(),
+            // Forgotten just now.
+            Err(LISTENER_GONE) => {}
+            Err(other) => {
+                if other != RESET {
+                    // Established meanwhile, so it ends with the listener.
+                    self.within.removed();
+                }
+                let socket = self.orphan.lock().take();
+                drop(socket);
                 return;
             }
-            Err(RESET) => {}
-            // It has been established meanwhile, so it ends with the listener.
-            Err(_) => self.within.removed(),
         }
-        let socket = self.orphan.lock().take();
-        drop(socket);
+        // What the client has sent already it sends again.
+        if self.sent.load(Ordering::Acquire) {
+            self.reset_orphan();
+        }
     }
 }
 
