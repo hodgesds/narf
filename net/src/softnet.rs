@@ -31,6 +31,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::rps::NETDEV_MAX_BACKLOG;
+use crate::tun_pi::WriteCharge;
 
 /// `dev_weight` (`net.core.dev_weight`): the waiting frames one round takes.
 const DEV_WEIGHT: usize = 64;
@@ -74,6 +75,8 @@ struct Waiting {
     dev: DevUid,
     entry: Entry,
     frame: Vec<u8>,
+    /// What the frame takes of its sender's buffer until it is received.
+    charge: Option<WriteCharge>,
 }
 
 /// `softnet_data->input_pkt_queue` of one CPU.
@@ -99,7 +102,18 @@ static BACKLOG: [IrqSafeSpinLock<Backlog>; MAX_CPUS] = [const {
 ///
 /// The security path of a packet around `frame` does not carry over
 /// (`skb_scrub_packet`).
-pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry) -> bool {
+pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, frame: Vec<u8>, entry: Entry) -> bool {
+    netif_rx_charged(dev, frame, entry, None)
+}
+
+/// [`netif_rx`] of a frame that takes `charge` of its sender's buffer until the
+/// stack is done with it.
+pub(crate) fn netif_rx_charged(
+    dev: &NetIfaceSnapshot,
+    mut frame: Vec<u8>,
+    entry: Entry,
+    charge: Option<WriteCharge>,
+) -> bool {
     let _stack = crate::crossing::into_stack();
     // `local_bh_disable`: the task that receives the CPU's backlog keeps the
     // CPU until the round is over.
@@ -119,12 +133,14 @@ pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry)
                 dev: dev.uid,
                 entry,
                 frame,
+                charge,
             });
             return true;
         }
         backlog.draining = true;
     }
     deliver(dev, &mut frame, entry);
+    drop(charge);
     if !process_backlog(cpu) {
         defer(cpu);
     }
@@ -152,6 +168,7 @@ fn process_backlog(cpu: usize) -> bool {
         if let Some(dev) = dev.filter(|dev| dev.net_ns_id == waiting.net_ns_id) {
             deliver(&dev, &mut waiting.frame, waiting.entry);
         }
+        drop(waiting.charge);
     }
     let mut backlog = BACKLOG[cpu].lock();
     backlog.draining = !backlog.queue.is_empty();

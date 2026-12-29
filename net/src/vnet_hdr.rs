@@ -23,14 +23,16 @@ pub(crate) const TUNNEL_HDR_LEN: usize = 24;
 
 /// `VIRTIO_NET_HDR_F_NEEDS_CSUM` and `VIRTIO_NET_HDR_F_UDP_TUNNEL_CSUM`.
 pub(crate) const F_NEEDS_CSUM: u8 = 1;
-const F_UDP_TUNNEL_CSUM: u8 = 8;
+/// `VIRTIO_NET_HDR_F_DATA_VALID`: nobody has to look at the checksum again.
+pub(crate) const F_DATA_VALID: u8 = 2;
+pub(crate) const F_UDP_TUNNEL_CSUM: u8 = 8;
 /// `VIRTIO_NET_HDR_GSO_*`.
 const GSO_NONE: u8 = 0;
 pub(crate) const GSO_TCPV4: u8 = 1;
 const GSO_UDP: u8 = 3;
 pub(crate) const GSO_TCPV6: u8 = 4;
 pub(crate) const GSO_UDP_L4: u8 = 5;
-const GSO_UDP_TUNNEL_IPV4: u8 = 0x20;
+pub(crate) const GSO_UDP_TUNNEL_IPV4: u8 = 0x20;
 const GSO_UDP_TUNNEL_IPV6: u8 = 0x40;
 const GSO_UDP_TUNNEL: u8 = GSO_UDP_TUNNEL_IPV4 | GSO_UDP_TUNNEL_IPV6;
 pub(crate) const GSO_ECN: u8 = 0x80;
@@ -106,6 +108,17 @@ impl VnetHdr {
         raw
     }
 
+    /// `struct virtio_net_hdr_v1_hash_tunnel`. A packet with a tunnel has it in
+    /// little-endian words whatever `little` says.
+    pub(crate) fn encode_tunnel(&self, little: bool) -> [u8; TUNNEL_HDR_LEN] {
+        let mut raw = [0u8; TUNNEL_HDR_LEN];
+        let little = little || self.gso_type & GSO_UDP_TUNNEL != 0;
+        raw[..HDR_LEN].copy_from_slice(&self.encode(little));
+        raw[20..22].copy_from_slice(&self.outer_th_offset.to_le_bytes());
+        raw[22..24].copy_from_slice(&self.inner_nh_offset.to_le_bytes());
+        raw
+    }
+
     /// `__tun_vnet_hdr_get`: the bytes at the front of the packet that the
     /// header speaks of, all of which have to be there.
     pub(crate) fn header_len(&self) -> usize {
@@ -116,14 +129,12 @@ impl VnetHdr {
         hdr_len.max(usize::from(self.csum_start) + usize::from(self.csum_offset) + 2)
     }
 
-    /// `virtio_net_hdr_from_skb`: the header for a packet with this left to do.
-    /// `None` for one that a header without a tunnel's offsets cannot describe.
-    pub(crate) fn of(offload: &Offload) -> Option<Self> {
+    /// `virtio_net_hdr_tnl_from_skb`: the header for a packet with this left to
+    /// do. `None` for one that no header describes, as a tunnel without
+    /// `tunnels`.
+    pub(crate) fn of(offload: &Offload, tunnels: bool) -> Option<Self> {
         let mut hdr = Self::default();
         if let Some(gso) = &offload.gso {
-            if gso.tunnel.is_some() {
-                return None;
-            }
             hdr.gso_type = match gso.kind {
                 GsoKind::Tcp4 => GSO_TCPV4,
                 GsoKind::Tcp6 => GSO_TCPV6,
@@ -140,6 +151,23 @@ impl VnetHdr {
             hdr.flags = F_NEEDS_CSUM;
             hdr.csum_start = u16::try_from(csum.start).ok()?;
             hdr.csum_offset = u16::try_from(csum.offset).ok()?;
+        } else if offload.valid {
+            hdr.flags = F_DATA_VALID;
+        }
+        if let Some(tunnel) = offload.gso.and_then(|gso| gso.tunnel) {
+            if !tunnels {
+                return None;
+            }
+            hdr.gso_type |= if tunnel.outer_v6 {
+                GSO_UDP_TUNNEL_IPV6
+            } else {
+                GSO_UDP_TUNNEL_IPV4
+            };
+            if tunnel.csum {
+                hdr.flags |= F_UDP_TUNNEL_CSUM;
+            }
+            hdr.outer_th_offset = u16::try_from(tunnel.outer_l4).ok()?;
+            hdr.inner_nh_offset = u16::try_from(tunnel.inner_l3).ok()?;
         }
         Some(hdr)
     }

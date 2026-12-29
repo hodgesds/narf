@@ -2599,7 +2599,7 @@ fn admin_errno(error: crate::AdminError) -> i32 {
 /// `do_setlink` → `dev_set_mac_address` → `eth_prepare_mac_addr_change`
 /// rejects a multicast / all-zero address with `-EADDRNOTAVAIL`; every other
 /// admin failure keeps the shared mapping.
-fn link_admin_errno(error: crate::AdminError) -> i32 {
+pub(crate) fn link_admin_errno(error: crate::AdminError) -> i32 {
     match error {
         crate::AdminError::InvalidMac => EADDRNOTAVAIL,
         other => admin_errno(other),

@@ -619,47 +619,7 @@ fn install_procfs_net_hooks() {
     ));
     narf_net::bridge::install_port_sysfs_hook(narf_filesystem::sysfs::sync_bridge_port);
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
-    narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
-        set_iff: |name, flags, caller| {
-            narf_net::tun_pi::tun_set_iff(
-                name,
-                flags,
-                &narf_net::tun_pi::TunCaller {
-                    net_ns_id: caller.net_ns_id,
-                    net_admin: caller.net_admin,
-                    init_net_admin: caller.init_net_admin,
-                    euid: caller.euid,
-                    in_egroup: caller.in_egroup,
-                },
-            )
-        },
-        detach: narf_net::tun_pi::tun_detach,
-        name: narf_net::tun_pi::tun_name,
-        flags: narf_net::tun_pi::tun_flags,
-        features: narf_net::tun_pi::TUN_GET_FEATURES,
-        set_tx_filter: narf_net::tun_pi::tun_set_tx_filter,
-        attach_filter: narf_net::tun_pi::tun_attach_filter,
-        detach_filter: narf_net::tun_pi::tun_detach_filter,
-        get_filter: narf_net::tun_pi::tun_get_filter,
-        set_ebpf: |id, steering, program| {
-            let program = match program {
-                Some(file) => Some(narf_bpf::socket_filter_from_file(&*file).ok_or(22)?),
-                None => None,
-            };
-            narf_net::tun_pi::tun_set_ebpf(id, steering, program)
-        },
-        read: narf_net::tun_pi::tun_recv,
-        write: narf_net::tun_pi::tun_write_parts,
-        max_write: narf_net::tun_pi::TUN_MAX_WRITE,
-        set_persist: narf_net::tun_pi::tun_set_persist,
-        set_owner_group: narf_net::tun_pi::tun_set_owner_group,
-        poll: narf_net::tun_pi::tun_poll,
-        set_queue: narf_net::tun_pi::tun_set_queue,
-        set_carrier: narf_net::tun_pi::tun_set_carrier,
-        set_offload: narf_net::tun_pi::tun_set_offload,
-        get_vnet: narf_net::tun_pi::tun_get_vnet,
-        set_vnet: narf_net::tun_pi::tun_set_vnet,
-    });
+    narf_filesystem::devfs_misc::install_tun_hooks(narf_userspace::tun_dev::hooks());
     // /dev/vhost-* (#4107): chardev hooks into the vhost core.
     narf_filesystem::devfs_misc::install_vhost_hooks(narf_filesystem::devfs_misc::VhostHooks {
         open: narf_drivers_virtio::vhost_model::vhost_open,

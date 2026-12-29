@@ -12,14 +12,15 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::gso::{headers_at, headers_of};
+use crate::gso::{complete_checksum, headers_at, headers_of, PartialCsum};
 use crate::pkt::{
     ip_checksum, ones_complement_sum, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_TCP,
     IP_PROTO_UDP,
 };
 use crate::tun_pi::*;
 use crate::vnet_hdr::{
-    VnetHdr, F_NEEDS_CSUM, GSO_ECN, GSO_TCPV4, GSO_TCPV6, GSO_UDP_L4, HDR_LEN, TUNNEL_HDR_LEN,
+    VnetHdr, F_DATA_VALID, F_NEEDS_CSUM, GSO_ECN, GSO_TCPV4, GSO_TCPV6, GSO_UDP_L4, HDR_LEN,
+    TUNNEL_HDR_LEN,
 };
 use crate::{iface, raw_sock, TxMeta};
 
@@ -30,31 +31,40 @@ const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
 const EMSGSIZE: i32 = 90;
 
-const FROM: [u8; 6] = [2, 0, 0, 0, 0x76, 1];
-const TO: [u8; 6] = [2, 0, 0, 0, 0x76, 2];
-const TAP: u16 = IFF_TAP | IFF_NO_PI | IFF_VNET_HDR;
+pub(crate) const FROM: [u8; 6] = [2, 0, 0, 0, 0x76, 1];
+pub(crate) const TO: [u8; 6] = [2, 0, 0, 0, 0x76, 2];
+pub(crate) const TAP: u16 = IFF_TAP | IFF_NO_PI | IFF_VNET_HDR;
 const CWR: u8 = 0x80;
-const ACK_PSH: u8 = 0x18;
+pub(crate) const ACK_PSH: u8 = 0x18;
 /// Longer than any packet with its header.
-const ANY: usize = 70_000;
+pub(crate) const ANY: usize = 70_000;
 
-fn admin() -> TunCaller<'static> {
+pub(crate) fn admin() -> TunCaller<'static> {
     TunCaller {
         net_ns_id: 0,
         net_admin: true,
         init_net_admin: true,
         euid: 0,
         in_egroup: &|_| false,
+        ifindex: 0,
     }
 }
 
-fn attach(name: &str, flags: u16) -> Result<u64, &'static str> {
+/// `read` of the next packet into a buffer of `max` bytes.
+pub(crate) fn tun_recv(file: u64, max: usize) -> Result<Vec<u8>, i32> {
+    let mut buf = vec![0xaa; max];
+    let len = tun_read(file, &mut buf)?;
+    buf.truncate(len);
+    Ok(buf)
+}
+
+pub(crate) fn attach(name: &str, flags: u16) -> Result<u64, &'static str> {
     tun_set_iff(name, flags, &admin())
         .map(|(file, _)| file)
         .map_err(|_| "TUNSETIFF")
 }
 
-fn with(names: &[&str], case: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+pub(crate) fn with(names: &[&str], case: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     let result = case();
     for name in names {
         let _ = tun_delete(name);
@@ -65,12 +75,12 @@ fn with(names: &[&str], case: impl FnOnce() -> Result<(), &'static str>) -> Test
     }
 }
 
-fn payload(len: usize) -> Vec<u8> {
+pub(crate) fn payload(len: usize) -> Vec<u8> {
     (0..len).map(|n| (n / 3) as u8).collect()
 }
 
 /// An IP packet with `len` bytes of payload whose checksum is still to be done.
-fn ip_packet(v6: bool, proto: u8, flags: u8, len: usize) -> Vec<u8> {
+pub(crate) fn ip_packet(v6: bool, proto: u8, flags: u8, len: usize) -> Vec<u8> {
     let mut l4 = if proto == IP_PROTO_TCP {
         vec![
             3, 232, 7, 208, 1, 2, 3, 4, 0, 0, 0, 1, 0x50, flags, 4, 0, 0, 0, 0, 0,
@@ -107,17 +117,17 @@ fn ip_packet(v6: bool, proto: u8, flags: u8, len: usize) -> Vec<u8> {
     ip
 }
 
-fn ethernet(v6: bool, ip: &[u8]) -> Vec<u8> {
+pub(crate) fn ethernet(v6: bool, ip: &[u8]) -> Vec<u8> {
     let ethertype = if v6 { ETHERTYPE_IPV6 } else { ETHERTYPE_IPV4 };
     [&TO[..], &FROM, &ethertype.to_be_bytes(), ip].concat()
 }
 
-fn frame(v6: bool, proto: u8, flags: u8, len: usize) -> Vec<u8> {
+pub(crate) fn frame(v6: bool, proto: u8, flags: u8, len: usize) -> Vec<u8> {
     ethernet(v6, &ip_packet(v6, proto, flags, len))
 }
 
 /// Whether the lengths and checksums of a packet are right, and its payload.
-fn sound(packet: &[u8], l3: usize, protocol: u16) -> Option<&[u8]> {
+pub(crate) fn sound(packet: &[u8], l3: usize, protocol: u16) -> Option<&[u8]> {
     let at = headers_at(packet, l3, protocol)?;
     let (ip, l4) = (&packet[at.l3..], &packet[at.l4..]);
     let len = l4.len() as u16;
@@ -138,12 +148,25 @@ fn sound(packet: &[u8], l3: usize, protocol: u16) -> Option<&[u8]> {
     (whole && ip_checksum(&sum) == 0).then_some(&l4[header..])
 }
 
-fn sound_frame(frame: &[u8]) -> Option<&[u8]> {
+pub(crate) fn sound_frame(frame: &[u8]) -> Option<&[u8]> {
     sound(frame, ETH_HDR_LEN, raw_sock::tx_protocol(frame))
 }
 
+/// Where the frame inside a frame from [`in_vxlan`] starts: past its headers,
+/// the UDP header at 34 and VXLAN's.
+pub(crate) const INNER: usize = ETH_HDR_LEN + 20 + 8 + 8;
+
+/// `inner` in a VXLAN tunnel, whose UDP header has no checksum yet.
+pub(crate) fn in_vxlan(inner: &[u8]) -> Vec<u8> {
+    let mut outer = frame(false, IP_PROTO_UDP, 0, 8 + inner.len());
+    outer.truncate(INNER);
+    outer[40..42].fill(0);
+    outer.extend_from_slice(inner);
+    outer
+}
+
 /// The header for a frame from [`frame`] with everything left to do.
-fn header(frame: &[u8], gso_type: u8, gso_size: u16) -> VnetHdr {
+pub(crate) fn header(frame: &[u8], gso_type: u8, gso_size: u16) -> VnetHdr {
     let Some(at) = headers_of(frame) else {
         return VnetHdr::default();
     };
@@ -163,12 +186,12 @@ fn header(frame: &[u8], gso_type: u8, gso_size: u16) -> VnetHdr {
 }
 
 /// The packets that wait for the file.
-fn read_all(file: u64) -> Vec<Vec<u8>> {
+pub(crate) fn read_all(file: u64) -> Vec<Vec<u8>> {
     core::iter::from_fn(|| tun_recv(file, ANY).ok()).collect()
 }
 
 /// What `case` has the stack receive from [`FROM`] on the device `name`.
-fn received(
+pub(crate) fn received(
     name: &str,
     case: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<Vec<Vec<u8>>, &'static str> {
@@ -331,12 +354,16 @@ fn smoke_tun_header_layout() -> TestResult {
     with(&[NAME, TUN], || {
         let file = attach(NAME, TAP)?;
         let size = |size| tun_set_vnet(file, TUNSETVNETHDRSZ, size);
-        for bad in [-1, 0, HDR_LEN as i32 - 1, 4097, i32::MAX] {
+        for bad in [-1, 0, HDR_LEN as i32 - 1] {
             if size(bad) != Err(EINVAL) {
                 return Err("a header length that cannot be was taken");
             }
         }
-        if tun_get_vnet(file, TUNGETVNETHDRSZ) != Ok(HDR_LEN as i32) || size(12) != Ok(()) {
+        if tun_get_vnet(file, TUNGETVNETHDRSZ) != Ok(HDR_LEN as i32)
+            || size(i32::MAX) != Ok(())
+            || tun_get_vnet(file, TUNGETVNETHDRSZ) != Ok(i32::MAX)
+            || size(12) != Ok(())
+        {
             return Err("TUNGETVNETHDRSZ or TUNSETVNETHDRSZ");
         }
         let small = frame(false, IP_PROTO_TCP, ACK_PSH, 100);
@@ -673,17 +700,12 @@ fn header_len(ip: &[u8]) -> usize {
 /// checksum on the outside, and offsets that do not fit the frame.
 fn smoke_tun_writer_udp_tunnel() -> TestResult {
     const NAME: &str = "tunvnet7";
-    // The frame's headers, the UDP header at 34 and VXLAN's.
-    const INNER: usize = ETH_HDR_LEN + 20 + 8 + 8;
     with(&[NAME], || {
         let file = attach(NAME, TAP)?;
         tun_set_vnet(file, TUNSETVNETHDRSZ, TUNNEL_HDR_LEN as i32)
             .map_err(|_| "TUNSETVNETHDRSZ")?;
         let inner = frame(false, IP_PROTO_TCP, ACK_PSH, 2500);
-        let mut outer = frame(false, IP_PROTO_UDP, 0, 8 + inner.len());
-        outer.truncate(INNER);
-        outer[40..42].fill(0);
-        outer.extend_from_slice(&inner);
+        let outer = in_vxlan(&inner);
         let hdr = |flags: u8, outer_th: u16, inner_nh: u16| {
             let inner = header(&inner, GSO_TCPV4 | 0x20, 1000);
             let hdr = VnetHdr {
@@ -773,12 +795,16 @@ fn smoke_tun_napi() -> TestResult {
             return Err("IFF_NAPI_FRAGS without CAP_NET_ADMIN, IFF_NAPI or IFF_TAP");
         }
         let file = attach(FRAGS, frags)?;
+        let gap = tun_write_layout(file).map_err(|_| "no layout")?;
+        if gap != (HDR_LEN, 0) {
+            return Err("a header of ten bytes has a part that means nothing");
+        }
         let parts = |parts: &[usize]| {
             let len = parts.iter().sum::<usize>() - HDR_LEN;
             let mut packet = vec![0u8; HDR_LEN];
             packet.extend_from_slice(&[&TO[..], &FROM, &[0x88, 0xb5]].concat());
             packet.resize(HDR_LEN + len, 0);
-            tun_write_parts(file, &packet, parts)
+            tun_write_parts(file, gap, &packet, parts)
         };
         let mut many = vec![HDR_LEN, 60];
         many.resize(2 + 17, 1);
@@ -949,9 +975,31 @@ fn smoke_tun_packets_wake_readers() -> TestResult {
 }
 kernel_test_in!("net/tun", smoke_tun_packets_wake_readers);
 
-/// A bridge gives another tap the segments that GRO merged, one by one: its
-/// reader said nothing of TSO.
-fn smoke_tun_merged_frames_are_cut_for_a_bridge() -> TestResult {
+/// Whether `packet`, as read, is a frame that carries `len` bytes from
+/// [`payload`] whole, with a header that leaves its checksum and, for a
+/// `gso_type`, its segments of `gso_size` bytes to the reader.
+pub(crate) fn left_whole(packet: &[u8], gso_type: u8, gso_size: u16, len: usize) -> bool {
+    let (raw, frame) = packet.split_at(HDR_LEN);
+    let Some(at) = headers_of(frame) else {
+        return false;
+    };
+    let mut hdr = header(frame, gso_type, gso_size);
+    if gso_type == 0 {
+        hdr.hdr_len = 0;
+    }
+    let mut done = frame.to_vec();
+    let csum = PartialCsum {
+        start: at.l4,
+        offset: usize::from(hdr.csum_offset),
+    };
+    complete_checksum(&mut done, csum);
+    raw == hdr.encode(true) && sound_frame(&done) == Some(&payload(len)[..])
+}
+
+/// A bridge gives another tap the segments that GRO merged: one by one if its
+/// reader said nothing of TSO, and otherwise in one frame. A frame that came
+/// alone has a checksum that nobody has to look at again.
+fn smoke_tun_merged_frames_for_a_bridge() -> TestResult {
     use crate::netlink_route::link_ops::LinkReq;
     const BRIDGE: &str = "tunvnetbr0";
     const IN: &str = "tunvnetb1";
@@ -971,23 +1019,47 @@ fn smoke_tun_merged_frames_are_cut_for_a_bridge() -> TestResult {
             iface::set_link_state(name, true);
         }
         let _ = read_all(reader);
+        let forwarded = |frame: &[u8], hdr: VnetHdr| -> Result<Vec<Vec<u8>>, &'static str> {
+            let packet = [&hdr.encode(true)[..], frame].concat();
+            tun_write(writer, &packet).map_err(|_| "write")?;
+            let mut got = read_all(reader);
+            got.retain(|p| p.get(HDR_LEN + 6..HDR_LEN + 12) == Some(&FROM[..]));
+            Ok(got)
+        };
         let big = frame(false, IP_PROTO_TCP, ACK_PSH, 2500);
-        let packet = [&header(&big, GSO_TCPV4, 1000).encode(true)[..], &big].concat();
-        tun_write(writer, &packet).map_err(|_| "write")?;
-        let mut got = read_all(reader);
-        got.retain(|p| p.get(HDR_LEN + 6..HDR_LEN + 12) == Some(&FROM[..]));
+        let big_hdr = header(&big, GSO_TCPV4, 1000);
+        let got = forwarded(&big, big_hdr)?;
         let parts: Option<Vec<&[u8]>> = got.iter().map(|p| sound_frame(&p[HDR_LEN..])).collect();
         if got.len() != 3 || parts.map(|parts| parts.concat()) != Some(payload(2500)) {
             return Err("the other port did not get the three segments");
         }
-        Ok(())
+        let small = frame(false, IP_PROTO_TCP, ACK_PSH, 100);
+        let valid = VnetHdr {
+            flags: F_DATA_VALID,
+            ..VnetHdr::default()
+        };
+        match forwarded(&small, header(&small, 0, 0))?.as_slice() {
+            [got]
+                if got[..HDR_LEN] == valid.encode(true)
+                    && sound_frame(&got[HDR_LEN..]) == Some(&payload(100)[..]) => {}
+            _ => return Err("a frame that came alone is not VIRTIO_NET_HDR_F_DATA_VALID"),
+        }
+        if tun_set_offload(reader, TUN_F_CSUM | TUN_F_TSO4) != Ok(())
+            || !iface::lookup(BRIDGE).is_some_and(|dev| dev.offloads.max_tso_bytes != 0)
+        {
+            return Err("the bridge does not take what its port can do");
+        }
+        match forwarded(&big, big_hdr)?.as_slice() {
+            [got] if left_whole(got, GSO_TCPV4, 1000, 2500) => Ok(()),
+            _ => Err("a port that cuts frames did not get the merged one"),
+        }
     });
     if let Some(dellink) = crate::bridge::BRIDGE_LINK_OPS.dellink {
         let _ = dellink(BRIDGE);
     }
     result
 }
-kernel_test_in!("net/tun", smoke_tun_merged_frames_are_cut_for_a_bridge);
+kernel_test_in!("net/tun", smoke_tun_merged_frames_for_a_bridge);
 
 /// A filter that shortens a frame takes with it what no longer applies.
 fn smoke_tun_shortened_frames_keep_no_offload() -> TestResult {

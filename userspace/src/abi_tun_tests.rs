@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Related Linux source: drivers/net/tun.c (tun_set_iff, tun_not_capable,
+// Related Linux source: drivers/net/tun.c (tun_set_iff, tun_permitted,
 // tun_attach, __tun_detach, __tun_chr_ioctl, set_offload, tun_get_user,
 // tun_chr_poll) and drivers/net/tun_vnet.h (tun_vnet_ioctl).
 // Linux kernel credits: see LICENSES.md.
@@ -78,47 +78,7 @@ struct Devices;
 impl Devices {
     fn none() -> Self {
         narf_net::tun_pi::__reset_for_test();
-        narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
-            set_iff: |name, flags, caller| {
-                narf_net::tun_pi::tun_set_iff(
-                    name,
-                    flags,
-                    &narf_net::tun_pi::TunCaller {
-                        net_ns_id: caller.net_ns_id,
-                        net_admin: caller.net_admin,
-                        init_net_admin: caller.init_net_admin,
-                        euid: caller.euid,
-                        in_egroup: caller.in_egroup,
-                    },
-                )
-            },
-            detach: narf_net::tun_pi::tun_detach,
-            name: narf_net::tun_pi::tun_name,
-            flags: narf_net::tun_pi::tun_flags,
-            features: narf_net::tun_pi::TUN_GET_FEATURES,
-            set_tx_filter: narf_net::tun_pi::tun_set_tx_filter,
-            attach_filter: narf_net::tun_pi::tun_attach_filter,
-            detach_filter: narf_net::tun_pi::tun_detach_filter,
-            get_filter: narf_net::tun_pi::tun_get_filter,
-            set_ebpf: |id, steering, program| {
-                let program = match program {
-                    Some(file) => Some(narf_bpf::socket_filter_from_file(&*file).ok_or(22)?),
-                    None => None,
-                };
-                narf_net::tun_pi::tun_set_ebpf(id, steering, program)
-            },
-            read: narf_net::tun_pi::tun_recv,
-            write: narf_net::tun_pi::tun_write_parts,
-            max_write: narf_net::tun_pi::TUN_MAX_WRITE,
-            set_persist: narf_net::tun_pi::tun_set_persist,
-            set_owner_group: narf_net::tun_pi::tun_set_owner_group,
-            poll: narf_net::tun_pi::tun_poll,
-            set_queue: narf_net::tun_pi::tun_set_queue,
-            set_carrier: narf_net::tun_pi::tun_set_carrier,
-            set_offload: narf_net::tun_pi::tun_set_offload,
-            get_vnet: narf_net::tun_pi::tun_get_vnet,
-            set_vnet: narf_net::tun_pi::tun_set_vnet,
-        });
+        narf_filesystem::devfs_misc::install_tun_hooks(crate::tun_dev::hooks());
         Self
     }
 }
@@ -128,9 +88,9 @@ impl Drop for Devices {
     }
 }
 
-/// `tun_set_iff`: creating needs CAP_NET_ADMIN. `tun_not_capable`: a device
+/// `tun_set_iff`: creating needs CAP_NET_ADMIN. `tun_permitted`: a device
 /// given to a user or group is attached to by them and by CAP_NET_ADMIN only,
-/// and one given to nobody by anyone.
+/// and one given to nobody by CAP_NET_ADMIN alone.
 fn smoke_abi_tun_attach_needs_the_owner_or_net_admin() -> TestResult {
     with_setup(|| {
         let _devices = Devices::none();
@@ -167,8 +127,8 @@ fn smoke_abi_tun_attach_needs_the_owner_or_net_admin() -> TestResult {
         if try_iff("abitun0", TUN)? != EPERM || try_iff("abitun1", TUN)? != EPERM {
             return Err("attaching to another user's device is not EPERM");
         }
-        if try_iff("abitun2", TUN)? != 0 {
-            return Err("a device given to nobody could not be attached to");
+        if try_iff("abitun2", TUN)? != EPERM {
+            return Err("anyone could attach to a device given to nobody");
         }
         become_user(1000, 1000);
         if try_iff("abitun0", TUN)? != 0 {
@@ -179,8 +139,8 @@ fn smoke_abi_tun_attach_needs_the_owner_or_net_admin() -> TestResult {
             return Err("a member of the group could not attach to the device");
         }
         become_root();
-        if try_iff("abitun0", TUN)? != 0 {
-            return Err("CAP_NET_ADMIN could not attach to a user's device");
+        if try_iff("abitun0", TUN)? != 0 || try_iff("abitun2", TUN)? != 0 {
+            return Err("CAP_NET_ADMIN could not attach to a device");
         }
         Ok(())
     })
@@ -485,6 +445,272 @@ kernel_test_in!(
     "syscall_abi/tun",
     smoke_abi_tun_header_offload_carrier_and_queue
 );
+
+/// `TUNSETIFF` takes flags that it does not know, and names no file's device
+/// twice; `TUNSETIFINDEX` asks for the number of a new one.
+fn smoke_abi_tun_unknown_flags_and_ifindex() -> TestResult {
+    const TUNSETIFINDEX: u64 = 0x4004_54da;
+    /// `IFF_PERSIST`, `IFF_ONE_QUEUE` and two bits that no kind has.
+    const ODD: u16 = 0x0800 | 0x2000 | 0x000c;
+    with_setup(|| {
+        let _devices = Devices::none();
+        let fd = open()?;
+        let index = |value: i32| ioctl(fd, TUNSETIFINDEX, (&raw const value) as u64);
+        if index(-1) != EINVAL || index(98_765) != 0 {
+            return Err("TUNSETIFINDEX of a file without a device");
+        }
+        if set_iff(fd, "abiodd0", IFF_TAP | ODD) != 0 {
+            return Err("TUNSETIFF with flags that are not known");
+        }
+        if narf_net::iface::lookup("abiodd0").map(|dev| dev.ifindex) != Some(98_765) {
+            return Err("the device has another number than was asked for");
+        }
+        let mut ifr = [0u8; 40];
+        if ioctl(fd, TUNGETIFF, ifr.as_mut_ptr() as u64) != 0 || index(5) != EPERM {
+            return Err("TUNGETIFF, or TUNSETIFINDEX of a file with a device");
+        }
+        // No filter is there, so IFF_NOFILTER, the bit of IFF_NO_PI, is set.
+        if u16::from_ne_bytes([ifr[16], ifr[17]]) & !0x2000 != IFF_TAP | IFF_NO_PI {
+            return Err("a flag that means nothing was kept");
+        }
+        // The device is deleted under the file, which can have another then.
+        narf_net::tun_pi::tun_delete("abiodd0").map_err(|_| "tun_delete")?;
+        if ioctl(fd, TUNSETPERSIST, 1) != EBADFD
+            || index(0) != 0
+            || set_iff(fd, "abiodd1", IFF_TAP) != 0
+        {
+            return Err("a file whose device was deleted");
+        }
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/tun", smoke_abi_tun_unknown_flags_and_ifindex);
+
+/// `TUNSETLINK`, `SIOCGIFHWADDR`, `SIOCSIFHWADDR`, `TUNGETSNDBUF`,
+/// `TUNSETSNDBUF`, `TUNSETNOCSUM`, `TUNSETDEBUG` and `/proc/<pid>/fdinfo`.
+fn smoke_abi_tun_link_address_and_send_buffer() -> TestResult {
+    const TUNSETNOCSUM: u64 = 0x4004_54c8;
+    const TUNSETDEBUG: u64 = 0x4004_54c9;
+    const TUNSETLINK: u64 = 0x4004_54cd;
+    const TUNGETSNDBUF: u64 = 0x8004_54d3;
+    const TUNSETSNDBUF: u64 = 0x4004_54d4;
+    const SIOCSIFHWADDR: u64 = 0x8924;
+    const SIOCGIFHWADDR: u64 = 0x8927;
+    const EADDRNOTAVAIL: i64 = -99;
+    const EOPNOTSUPP: i64 = -95;
+    const ARPHRD_PPP: u64 = 512;
+    const ARPHRD_NONE: u16 = 0xfffe;
+    const MAC: [u8; 6] = [2, 0, 0, 0, 0x77, 9];
+    with_setup(|| {
+        let _devices = Devices::none();
+        // The result, the type and the address.
+        let address = |fd: u64| {
+            let mut ifr = [0u8; 40];
+            let result = ioctl(fd, SIOCGIFHWADDR, ifr.as_mut_ptr() as u64);
+            let mut addr = [0u8; 6];
+            addr.copy_from_slice(&ifr[18..24]);
+            (result, u16::from_ne_bytes([ifr[16], ifr[17]]), addr)
+        };
+        let set_address = |fd: u64, family: u16, addr: [u8; 6]| {
+            let mut ifr = [0u8; 40];
+            ifr[16..18].copy_from_slice(&family.to_ne_bytes());
+            ifr[18..24].copy_from_slice(&addr);
+            ioctl(fd, SIOCSIFHWADDR, ifr.as_ptr() as u64)
+        };
+        let get = |fd: u64, cmd: u64| {
+            let mut value = 0i32;
+            let result = ioctl(fd, cmd, (&raw mut value) as u64);
+            (result, value)
+        };
+        let set = |fd: u64, cmd: u64, value: i32| ioctl(fd, cmd, (&raw const value) as u64);
+        let fdinfo = |fd: u64| {
+            let mut out = alloc::string::String::new();
+            if let Some(file) = crate::fd::lookup(FAKE_TASK, fd as u32) {
+                file.ops.show_fdinfo(&mut out);
+            }
+            out
+        };
+
+        let tap = open()?;
+        if address(tap).0 != EBADFD
+            || get(tap, TUNGETSNDBUF).0 != EBADFD
+            || set(tap, TUNSETSNDBUF, 1) != EBADFD
+            || ioctl(tap, TUNSETNOCSUM, 1) != EBADFD
+            || ioctl(tap, TUNSETDEBUG, 1) != EBADFD
+            || ioctl(tap, TUNSETLINK, ARPHRD_PPP) != EBADFD
+            || fdinfo(tap) != "iff:\t\n"
+        {
+            return Err("a request on a file without a device");
+        }
+        if set_iff(tap, "abilink0", IFF_TAP) != 0 || fdinfo(tap) != "iff:\tabilink0\n" {
+            return Err("a tap, or its fdinfo");
+        }
+        if ioctl(tap, TUNSETNOCSUM, 1) != 0 || ioctl(tap, TUNSETDEBUG, 7) != 0 {
+            return Err("TUNSETNOCSUM or TUNSETDEBUG");
+        }
+        let level = narf_net::nic::with_control("abilink0", |nic| nic.msglevel());
+        if level != Ok(7) {
+            return Err("ethtool does not show the level of TUNSETDEBUG");
+        }
+        if get(tap, TUNGETSNDBUF) != (0, i32::MAX)
+            || set(tap, TUNSETSNDBUF, 0) != EINVAL
+            || set(tap, TUNSETSNDBUF, 3000) != 0
+            || get(tap, TUNGETSNDBUF) != (0, 3000)
+        {
+            return Err("TUNGETSNDBUF or TUNSETSNDBUF");
+        }
+        let device = |name: &str| narf_net::iface::lookup(name).ok_or("no device");
+        if address(tap) != (0, 1, device("abilink0")?.mac)
+            || set_address(tap, 512, MAC) != EINVAL
+            || set_address(tap, 1, [1, 0, 0, 0, 0, 0]) != EADDRNOTAVAIL
+            || set_address(tap, 1, MAC) != 0
+            || address(tap) != (0, 1, MAC)
+            || device("abilink0")?.mac != MAC
+        {
+            return Err("the address of a tap");
+        }
+
+        let tun = open()?;
+        if set_iff(tun, "abilink1", TUN) != 0
+            || address(tun) != (0, ARPHRD_NONE, [0; 6])
+            || set_address(tun, ARPHRD_NONE, MAC) != EOPNOTSUPP
+        {
+            return Err("the address of a tun device");
+        }
+        // `ARPHRD_INFINIBAND` is refused.
+        if ioctl(tun, TUNSETLINK, 32) != EINVAL
+            || ioctl(tun, TUNSETLINK, ARPHRD_PPP) != 0
+            || device("abilink1")?.hatype() != ARPHRD_PPP as u16
+            || address(tun).1 != ARPHRD_PPP as u16
+        {
+            return Err("TUNSETLINK");
+        }
+        // `ARPHRD_TUNNEL6` has an IPv6 address.
+        if ioctl(tun, TUNSETLINK, 769) != 0 || device("abilink1")?.addr_len() != 16 {
+            return Err("the length of another type's address");
+        }
+        if !narf_net::iface::set_link_state("abilink1", true)
+            || ioctl(tun, TUNSETLINK, ARPHRD_PPP) != EBUSY
+        {
+            return Err("TUNSETLINK of a device that is up is not EBUSY");
+        }
+        close(tun);
+        close(tap);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tun",
+    smoke_abi_tun_link_address_and_send_buffer
+);
+
+/// A virtio header may be longer than any that there is: nobody looks at what
+/// comes after the part that means something, and a reader finds zeros there.
+fn smoke_abi_tun_long_header() -> TestResult {
+    const TUNSETVNETHDRSZ: u64 = 0x4004_54d8;
+    const IFF_VNET_HDR: u16 = 0x4000;
+    const HEADER: usize = 100_000;
+    with_setup(|| {
+        let _devices = Devices::none();
+        let tap = open()?;
+        let size = HEADER as i32;
+        if set_iff(tap, "abilong0", IFF_TAP | IFF_NO_PI | IFF_VNET_HDR) != 0
+            || ioctl(tap, TUNSETVNETHDRSZ, (&raw const size) as u64) != 0
+            || !narf_net::iface::set_link_state("abilong0", true)
+        {
+            return Err("TUNSETVNETHDRSZ of a long header");
+        }
+        // In what follows the known part, 0xff would be a bad header.
+        let mut packet = alloc::vec![0xffu8; HEADER + 60];
+        packet[..24].fill(0);
+        packet[HEADER..].fill(0);
+        packet[HEADER + 6] = 2;
+        packet[HEADER + 12..HEADER + 14].copy_from_slice(&0x88b5u16.to_be_bytes());
+        let (at, len) = (packet.as_ptr() as u64, packet.len() as u64);
+        if sys(Syscall::Write, a2(tap, at, len)) != len as i64
+            || sys(Syscall::Write, a2(tap, at, HEADER as u64 - 1)) != EINVAL
+        {
+            return Err("a packet behind a long header, or less than the header");
+        }
+        // The same in buffers that begin and end inside of the header.
+        let iovecs = [at, 7, at + 7, HEADER as u64, at + 7 + HEADER as u64, 53];
+        if sys(Syscall::Writev, a2(tap, iovecs.as_ptr() as u64, 3)) != len as i64 {
+            return Err("a packet behind a long header in three buffers");
+        }
+
+        let device = narf_net::iface::lookup("abilong0").ok_or("no device")?;
+        let frame = packet[HEADER..].to_vec();
+        // What came in was not sent out again.
+        packet.fill(0xff);
+        let read = |buf: &mut [u8]| {
+            let args = a2(tap, buf.as_mut_ptr() as u64, buf.len() as u64);
+            sys(Syscall::Read, args)
+        };
+        while read(&mut packet) > 0 {}
+        packet.fill(0xff);
+        if device.xmit(&frame).is_err() || read(&mut packet) != len as i64 {
+            return Err("a packet to read behind a long header");
+        }
+        if packet[..HEADER].iter().any(|byte| *byte != 0) || packet[HEADER..] != frame[..] {
+            return Err("the long header is not zeros, or the packet not after it");
+        }
+        if device.xmit(&frame).is_err() || read(&mut packet[..HEADER - 1]) != EINVAL {
+            return Err("a buffer shorter than the header");
+        }
+        close(tap);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/tun", smoke_abi_tun_long_header);
+
+/// `SIOCGSKNS` opens the network namespace that the file was opened in and
+/// `TUNGETDEVNETNS` that of its device, for who may administer it.
+#[cfg(feature = "container")]
+fn smoke_abi_tun_opens_its_net_namespace() -> TestResult {
+    const TUNGETDEVNETNS: u64 = 0x54e3;
+    const SIOCGSKNS: u64 = 0x894c;
+    const F_GETFD: u64 = 1;
+    with_setup(|| {
+        let _devices = Devices::none();
+        let tap = open()?;
+        // The id of the namespace that `cmd` opens, or its errno.
+        let open_ns = |cmd: u64| {
+            let fd = ioctl(tap, cmd, 0);
+            if fd < 0 {
+                return Err(fd);
+            }
+            let closes = sys(Syscall::Fcntl, a2(fd as u64, F_GETFD, 0)) == 1;
+            let file = crate::fd::lookup(FAKE_TASK, fd as u32);
+            let id = file.and_then(|file| {
+                let ns = file
+                    .ops
+                    .as_any()?
+                    .downcast_ref::<crate::namespaces::NsFd>()?;
+                Some(ns.held().id())
+            });
+            close(fd as u64);
+            Ok(id.filter(|_| closes))
+        };
+        let initial = Ok(Some(crate::namespaces::initial_net_ns_id()));
+        if open_ns(SIOCGSKNS) != initial || open_ns(TUNGETDEVNETNS) != Err(EBADFD) {
+            return Err("the namespace of a file without a device");
+        }
+        if set_iff(tap, "abinetns0", IFF_TAP) != 0 || open_ns(TUNGETDEVNETNS) != initial {
+            return Err("the namespace of a device");
+        }
+        become_user(1000, 1000);
+        let refused = (open_ns(SIOCGSKNS), open_ns(TUNGETDEVNETNS));
+        become_root();
+        if refused != (Err(EPERM), Err(EPERM)) {
+            return Err("a namespace for who may not administer it");
+        }
+        close(tap);
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!("syscall_abi/tun", smoke_abi_tun_opens_its_net_namespace);
 
 /// Each `write` and `writev` is one packet, however long, or none: `EMSGSIZE`
 /// for one that is too long, `EIO` for a device that is down. `poll` says when
