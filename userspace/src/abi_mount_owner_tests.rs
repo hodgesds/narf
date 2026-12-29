@@ -1298,7 +1298,7 @@ fn smoke_abi_mount_owner_same_filesystem_is_busy() -> TestResult {
     with_setup(|| {
         root_mount_points(&["/abi-mount-owner", "/abi-mount-owner-sys"]);
         unshare(CLONE_NEWNS | CLONE_NEWNET)?;
-        for fs_type in [c"sysfs", c"devtmpfs"] {
+        for fs_type in [c"sysfs", c"devtmpfs", c"tracefs", c"configfs", c"mqueue"] {
             check(
                 mount(fs_type, c"") == Some(0) && mount(fs_type, c"") == Some(EBUSY),
                 "a filesystem was mounted on itself, or not at all",
@@ -1311,6 +1311,12 @@ fn smoke_abi_mount_owner_same_filesystem_is_busy() -> TestResult {
         check(
             mount(c"proc", c"") == Some(0) && mount(c"proc", c"") == Some(0),
             "proc has a superblock for each mount",
+        )?;
+        check(mount(c"mqueue", c"") == Some(0), "mqueue was not mounted")?;
+        unshare(CLONE_NEWIPC)?;
+        check(
+            mount(c"mqueue", c"") == Some(0),
+            "mqueue has a superblock for each IPC namespace",
         )?;
         // `move_mount` does not ask (`do_move_mount`).
         check(mount(c"sysfs", c"") == Some(0), "sysfs was not mounted")?;

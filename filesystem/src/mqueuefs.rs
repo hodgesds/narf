@@ -867,6 +867,11 @@ impl FsInstance for MqueueFs {
         crate::shared_inodes::MQUEUE
     }
 
+    /// `mqueue_get_tree`: one for each IPC namespace.
+    fn superblock_identity(&self) -> (usize, u64) {
+        (self.inode_identity(), self.namespace)
+    }
+
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         Box::pin(async move {
             let files = with_registry(|registry| {

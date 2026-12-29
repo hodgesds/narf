@@ -3844,6 +3844,10 @@ impl FsInstance for ProcFs {
     fn inode_identity(&self) -> usize {
         crate::shared_inodes::PROC
     }
+    /// `proc_get_tree`: every mount makes one.
+    fn superblock_identity(&self) -> (usize, u64) {
+        (self.backing_identity(), 0)
+    }
 }
 
 // ── Generators (system-wide) ────────────────────────────────────

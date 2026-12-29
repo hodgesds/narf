@@ -1813,6 +1813,10 @@ impl FsInstance for IdmappedFs {
         self.inner.inode_identity()
     }
 
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.inner.superblock_identity()
+    }
+
     fn always_read_only(&self) -> bool {
         self.inner.always_read_only()
     }

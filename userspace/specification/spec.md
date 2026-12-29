@@ -675,7 +675,9 @@ CAP_SYS_ADMIN over the caller's network namespace. Every mount of sysfs for one 
 namespace has the same superblock; a new one leaves its flags alone, and
 `FSCONFIG_CMD_CREATE_EXCL` is EBUSY while it is mounted.
 `mount(2)` of a filesystem is EBUSY where the same superblock is the topmost mount at the
-same place (`do_add_mount`): sysfs, devtmpfs, cgroup2, debugfs or securityfs over itself.
+same place (`do_add_mount`): sysfs, devtmpfs, cgroup2, debugfs, tracefs, securityfs,
+configfs, fusectl, pstore, efivarfs or the mqueue of one IPC namespace over itself
+(`FsInstance::superblock_identity`).
 proc has a superblock for each mount. The mounts that the kernel makes before init (/proc,
 /sys, /dev, /sys/fs/cgroup) do not count, so an init that mounts them itself succeeds once,
 as on Linux, where nothing is there yet.

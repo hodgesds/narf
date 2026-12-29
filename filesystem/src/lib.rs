@@ -4951,6 +4951,16 @@ pub mod shared_inodes {
     pub const DEBUGFS: usize = 5;
     pub const SECURITYFS: usize = 6;
     pub const MQUEUE: usize = 7;
+    pub const TRACEFS: usize = 8;
+}
+
+/// What the filesystems of types with one superblock say
+/// ([`FsInstance::superblock_identity`]) whose mounts are objects of their own here.
+pub(crate) mod single_superblock {
+    pub const EFIVARFS: (usize, u64) = (0, 1);
+    pub const PSTORE: (usize, u64) = (0, 2);
+    pub const CONFIGFS: (usize, u64) = (0, 3);
+    pub const FUSECTL: (usize, u64) = (0, 4);
 }
 
 /// One mounted filesystem.
@@ -5005,6 +5015,14 @@ pub trait FsInstance: Send + Sync + 'static {
     /// that `self` keeps from being used again, or one of those numbers.
     fn inode_identity(&self) -> usize {
         self.backing_identity()
+    }
+
+    /// What tells the superblock from others (`sget_fc`): filesystem objects that say
+    /// the same are one on Linux. Differs from [`Self::inode_identity`] for a type with
+    /// several superblocks that show the same inodes, or with one that is several
+    /// objects here.
+    fn superblock_identity(&self) -> (usize, u64) {
+        (self.inode_identity(), 0)
     }
 
     /// Whether every mount of this filesystem is read-only regardless of the
@@ -9252,14 +9270,10 @@ fn attach_index(mounts: &[Mount], path: &str, placement: Placement) -> usize {
 /// (one without a [`Mount::devname`]) does not count: an init that mounts /sys itself
 /// finds nothing there on Linux.
 fn is_same_on_top(mounts: &[Mount], path: &str, fs: &dyn FsInstance) -> bool {
-    // Every mount of proc is a superblock of its own (`proc_get_tree`), and mqueue has
-    // one for each IPC namespace.
-    let inodes = fs.inode_identity();
-    let has_many = matches!(inodes, shared_inodes::PROC | shared_inodes::MQUEUE);
-    !has_many
-        && covering_mount(mounts, path).is_some_and(|top| {
-            top.path == path && top.devname.is_some() && top.fs.inode_identity() == inodes
-        })
+    let superblock = fs.superblock_identity();
+    covering_mount(mounts, path).is_some_and(|top| {
+        top.path == path && top.devname.is_some() && top.fs.superblock_identity() == superblock
+    })
 }
 
 #[inline]
@@ -10971,6 +10985,9 @@ impl FsInstance for BindMount {
     fn inode_identity(&self) -> usize {
         self.source.inode_identity()
     }
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.source.superblock_identity()
+    }
     fn fs_type(&self) -> &str {
         self.source.fs_type()
     }
@@ -11120,6 +11137,9 @@ impl FsInstance for FileMount {
     }
     fn inode_identity(&self) -> usize {
         self.source.inode_identity()
+    }
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.source.superblock_identity()
     }
     fn root_file(&self) -> Option<Arc<dyn FileOps>> {
         Some(self.file.clone())
