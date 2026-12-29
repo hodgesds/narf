@@ -41,7 +41,7 @@ use core::future::Future;
 
 use narf_drivers_video::uvc::control::{
     ae_mode_menu_mask, power_line_menu_mask, route_control, supported_controls, ControlKind,
-    GET_CUR, GET_DEF, GET_INFO, GET_MAX, GET_MIN, GET_RES,
+    GET_CUR, GET_DEF, GET_INFO, GET_MAX, GET_MIN, GET_RES, SET_CUR,
 };
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
@@ -51,13 +51,18 @@ use narf_drivers_video::v4l2_ioctl::{
 
 const EIO: i64 = 5;
 const EACCES: i64 = 13;
+const EBUSY: i64 = 16;
 const EINVAL: i64 = 22;
+const EPIPE: i64 = 32;
+const ERANGE: i64 = 34;
+const EREMOTE: i64 = 66;
 
 /// The most bytes that a standard control has: pan and tilt.
 const MAX_SIZE: usize = 8;
 
 /// The VideoControl interface's default pipe, as the control code sees it:
-/// class requests addressed to one unit.
+/// class requests addressed to one unit. A request that fails has a positive
+/// errno, `EPIPE` if the camera refused it.
 pub trait UvcControlPipe: Sync {
     /// Class GET_* `request` for `selector` on `unit`, reading up to
     /// `buf.len()` bytes; returns the byte count read.
@@ -67,14 +72,68 @@ pub trait UvcControlPipe: Sync {
         selector: u8,
         unit: u8,
         buf: &'a mut [u8],
-    ) -> impl Future<Output = Result<usize, ()>> + Send + 'a;
+    ) -> impl Future<Output = Result<usize, i64>> + Send + 'a;
     /// SET_CUR of `data` for `selector` on `unit`.
     fn set<'a>(
         &'a self,
         selector: u8,
         unit: u8,
         data: &'a [u8],
-    ) -> impl Future<Output = Result<(), ()>> + Send + 'a;
+    ) -> impl Future<Output = Result<(), i64>> + Send + 'a;
+    /// Why the camera refused the last request: GET_CUR of
+    /// `VC_REQUEST_ERROR_CODE_CONTROL` of the interface itself (UVC 1.5
+    /// §4.2.1.2).
+    fn refusal(&self) -> impl Future<Output = Result<u8, i64>> + Send + '_;
+}
+
+/// `uvc_query_ctrl`: send the class request `request` for control `selector` of
+/// `unit`, SET_CUR with `data`, and any other for as many bytes as `data` has. An
+/// answer that is too short goes on with zeroes, but for GET_INFO, and one with
+/// nothing in it is none. What the camera says of a request that it refuses
+/// becomes the errno.
+pub async fn query_ctrl<P: UvcControlPipe>(
+    pipe: &P,
+    request: u8,
+    unit: u8,
+    selector: u8,
+    data: &mut [u8],
+) -> Result<(), i64> {
+    let error = if request == SET_CUR {
+        let sent = pipe.set(selector, unit, data).await;
+        match sent {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        }
+    } else {
+        let answer = pipe.get(request, selector, unit, data).await;
+        match answer {
+            Ok(got) if got == data.len() => return Ok(()),
+            Ok(got) if got != 0 && request != GET_INFO => {
+                data.get_mut(got..).ok_or(EPIPE)?.fill(0);
+                return Ok(());
+            }
+            Ok(_) => return Err(EPIPE),
+            Err(error) => error,
+        }
+    };
+    if error != EPIPE {
+        return Err(error);
+    }
+    Err(match pipe.refusal().await? {
+        // Not ready.
+        1 => EBUSY,
+        // Wrong state.
+        2 => EACCES,
+        // Power.
+        3 => EREMOTE,
+        // Out of range.
+        4 => ERANGE,
+        // No such unit, control or request, which its descriptors promised.
+        5..=7 => EIO,
+        // A value that is within the range, but not one of the control's.
+        8 => EINVAL,
+        _ => EPIPE,
+    })
 }
 
 /// One descriptor-advertised control with its hardware-reported
@@ -96,11 +155,22 @@ async fn query<P: UvcControlPipe>(
     unit: u8,
     len: usize,
 ) -> Option<[u8; MAX_SIZE]> {
+    let answer = read(pipe, request, selector, unit, len);
+    answer.await.ok()
+}
+
+/// [`query`], with the errno of a request that fails.
+async fn read<P: UvcControlPipe>(
+    pipe: &P,
+    request: u8,
+    selector: u8,
+    unit: u8,
+    len: usize,
+) -> Result<[u8; MAX_SIZE], i64> {
     let mut data = [0u8; MAX_SIZE];
-    let got = pipe.get(request, selector, unit, data.get_mut(..len)?);
-    let got = got.await.ok()?;
-    data.get_mut(got..)?.fill(0);
-    (got != 0).then_some(data)
+    let place = data.get_mut(..len).ok_or(EIO)?;
+    query_ctrl(pipe, request, unit, selector, place).await?;
+    Ok(data)
 }
 
 /// What one UVC control answers, while its fields are read.
@@ -305,8 +375,7 @@ pub async fn get_value<P: UvcControlPipe>(
     if !control.has_value() {
         return Err(EACCES);
     }
-    let data = query(pipe, GET_CUR, selector, unit, usize::from(len));
-    let data = data.await.ok_or(EIO)?;
+    let data = read(pipe, GET_CUR, selector, unit, usize::from(len)).await?;
     let raw = control.field().get(GET_CUR, &data).ok_or(EIO)?;
     // A mode with no menu item passes through raw, as on Linux.
     let value = control.uvc_to_v4l2(raw).unwrap_or(raw);
@@ -335,21 +404,19 @@ pub async fn set_value<P: UvcControlPipe>(
     let len = usize::from(len);
     let mut data = [0u8; MAX_SIZE];
     if !field.is_whole() && control.has_value() {
-        let now = query(pipe, GET_CUR, selector, unit, len);
-        data = now.await.ok_or(EIO)?;
+        data = read(pipe, GET_CUR, selector, unit, len).await?;
     }
     let data = data.get_mut(..len).ok_or(EIO)?;
     if !field.set(raw, data) {
         return Err(EIO);
     }
-    pipe.set(selector, unit, data).await.map_err(|_| EIO)?;
+    query_ctrl(pipe, SET_CUR, unit, selector, data).await?;
     Ok(value)
 }
 
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
-    use narf_drivers_video::uvc::control::SET_CUR;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
@@ -410,7 +477,7 @@ mod tests {
             selector: u8,
             _unit: u8,
             buf: &mut [u8],
-        ) -> Result<usize, ()> {
+        ) -> Result<usize, i64> {
             self.asked.lock().push((request, selector));
             let answer = self.answer(request, selector);
             let len = answer.len().min(buf.len());
@@ -418,18 +485,83 @@ mod tests {
             Ok(len)
         }
 
-        async fn set(&self, selector: u8, _unit: u8, data: &[u8]) -> Result<(), ()> {
+        async fn set(&self, selector: u8, _unit: u8, data: &[u8]) -> Result<(), i64> {
             self.asked.lock().push((SET_CUR, selector));
             if selector == PAN_TILT {
-                *self.place.lock() = data.try_into().map_err(|_| ())?;
+                *self.place.lock() = data.try_into().map_err(|_| EPIPE)?;
             } else if self.filters.contains(&data[0]) {
                 *self.filter.lock() = data[0];
             } else {
-                return Err(());
+                return Err(EPIPE);
             }
             Ok(())
         }
+
+        async fn refusal(&self) -> Result<u8, i64> {
+            Ok(4)
+        }
     }
+
+    /// A camera that refuses everything, and has a word for why. Without one the
+    /// request that asks for it fails too.
+    struct Refusing(Option<u8>);
+
+    impl UvcControlPipe for Refusing {
+        async fn get(&self, request: u8, _: u8, _: u8, _: &mut [u8]) -> Result<usize, i64> {
+            // This one is not refused: the answer is lost.
+            if request == GET_MAX {
+                Err(110)
+            } else {
+                Err(EPIPE)
+            }
+        }
+
+        async fn set(&self, _: u8, _: u8, _: &[u8]) -> Result<(), i64> {
+            Err(EPIPE)
+        }
+
+        async fn refusal(&self) -> Result<u8, i64> {
+            self.0.ok_or(71)
+        }
+    }
+
+    /// What the camera says of a request that it refuses becomes the errno.
+    fn smoke_uvc_refused_controls_say_why() -> TestResult {
+        let codes = [
+            (0, EPIPE),
+            (1, 16),
+            (2, 13),
+            (3, 66),
+            (4, 34),
+            (5, EIO),
+            (6, EIO),
+            (7, EIO),
+            (8, EINVAL),
+            (9, EPIPE),
+            (0xff, EPIPE),
+        ];
+        for (code, errno) in codes {
+            let camera = Refusing(Some(code));
+            let get = get_value(&camera, ControlId::Gain, 2, 2, 1);
+            let set = set_value(&camera, ControlId::Gain, 2, 2, 1, 5);
+            if narf_scheduler::block_on(get) != Err(errno)
+                || narf_scheduler::block_on(set) != Err(errno)
+            {
+                return TestResult::Fail("wrong errno for what the camera says");
+            }
+        }
+        let mut data = [0u8; 2];
+        let lost = query_ctrl(&Refusing(Some(4)), GET_MAX, 2, 4, &mut data);
+        if narf_scheduler::block_on(lost) != Err(110) {
+            return TestResult::Fail("a transfer that fails is no refusal");
+        }
+        let silent = query_ctrl(&Refusing(None), GET_CUR, 2, 4, &mut data);
+        if narf_scheduler::block_on(silent) != Err(71) {
+            return TestResult::Fail("without a reason the errno is that of the second request");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/uvc", smoke_uvc_refused_controls_say_why);
 
     /// Pan and tilt come from one answer to each request, and a set of one
     /// leaves the other. An answer that is too short goes on with zeroes.

@@ -1168,7 +1168,7 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
         selector: u8,
         unit: u8,
         buf: &'a mut [u8],
-    ) -> impl Future<Output = Result<usize, ()>> + Send + 'a {
+    ) -> impl Future<Output = Result<usize, i64>> + Send + 'a {
         use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value};
         async move {
             self.transport
@@ -1181,7 +1181,7 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
                     buf,
                 )
                 .await
-                .map_err(|_| ())
+                .map_err(transfer_errno)
         }
     }
 
@@ -1190,7 +1190,7 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
         selector: u8,
         unit: u8,
         data: &'a [u8],
-    ) -> impl Future<Output = Result<(), ()>> + Send + 'a {
+    ) -> impl Future<Output = Result<(), i64>> + Send + 'a {
         use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value, SET_CUR};
         async move {
             self.transport
@@ -1204,8 +1204,33 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
                 )
                 .await
                 .map(|_| ())
-                .map_err(|_| ())
+                .map_err(transfer_errno)
         }
+    }
+
+    async fn refusal(&self) -> Result<u8, i64> {
+        use narf_drivers_video::uvc::control::{GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL};
+        let mut code = [0u8];
+        let got = self.get(GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL, 0, &mut code);
+        match got.await? {
+            1 => Ok(code[0]),
+            _ => Err(ERRNO_EPIPE),
+        }
+    }
+}
+
+/// The status that Linux has for a URB that failed like this, as an errno.
+fn transfer_errno(error: crate::xhci::XhciError) -> i64 {
+    use crate::xhci::XhciError;
+    match error {
+        XhciError::CmdFailed(6) => ERRNO_EPIPE,
+        // A transaction error is EPROTO, and babble EOVERFLOW.
+        XhciError::CmdFailed(4) => 71,
+        XhciError::CmdFailed(3) => 75,
+        XhciError::CmdFailed(0xFD) => ERRNO_ENODEV,
+        XhciError::CmdFailed(0xFE) | XhciError::NotReady => ERRNO_EBUSY,
+        XhciError::CmdTimeout => ERRNO_ETIMEDOUT,
+        _ => ERRNO_EIO,
     }
 }
 
@@ -2631,6 +2656,8 @@ fn detach_matching_uvc(matches: impl Fn(&UvcDevice) -> bool) {
 const ERRNO_EIO: i64 = 5;
 const ERRNO_EBUSY: i64 = 16;
 const ERRNO_ENODEV: i64 = 19;
+const ERRNO_EPIPE: i64 = 32;
+const ERRNO_ETIMEDOUT: i64 = 110;
 
 fn uvc_errno(error: UvcError) -> i64 {
     match error {

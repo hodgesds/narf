@@ -1257,6 +1257,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   each request goes to the camera once for all of them, and a set leaves the
   others. The items of the power line menu are those that the camera takes
   (`uvc_ctrl_filter_plf_mapping`).
+- What the camera says of a control request that it refuses
+  (`VC_REQUEST_ERROR_CODE_CONTROL`) becomes the errno of the ioctl as in
+  `uvc_query_ctrl`, `EPIPE` without a known reason (`uvc_ctrl::query_ctrl`). The
+  module's relay names the VideoControl interface itself as unit 0x100.
 - `UVCIOC_CTRL_QUERY` asks the driver of a node for a control of an Extension
   Unit (`uvc_xu_ctrl_query`) through `v4l2_ioctl::ExtensionUnits`: only one that
   the unit's descriptor names (`ENOENT`), of the size that GET_LEN gives

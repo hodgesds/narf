@@ -3936,8 +3936,9 @@ kernel_abi! {
     /// 0x81..=0x87), control selector, unit id, length (1..=48), and for
     /// SET_CUR the first four bytes of the payload, little-endian (all of it
     /// with `narf_usb_video_ctrl_data`). Send it to the camera's VideoControl
-    /// interface, or to its VideoStreaming interface if the unit is 0 (`wValue
-    /// = selector << 8`, `wIndex = unit << 8 | interface`), and answer with
+    /// interface, for that interface itself if the unit is 0x100, or to its
+    /// VideoStreaming interface if the unit is 0 (`wValue = selector << 8`,
+    /// `wIndex = (unit & 0xff) << 8 | interface`), and answer with
     /// `narf_usb_video_ctrl_done`. The event callback runs when one is
     /// posted. `-EAGAIN` when none is waiting.
     ///

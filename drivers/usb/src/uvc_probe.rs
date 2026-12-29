@@ -45,7 +45,7 @@ impl StreamingInterface {
         control: &VsProbeCommit,
     ) -> Result<(), i64> {
         let data = control.encode_for(self.uvc_version);
-        pipe.set(selector, 0, &data).await.map_err(|()| EIO)
+        pipe.set(selector, 0, &data).await.map_err(|_| EIO)
     }
 
     /// `uvc_get_video_ctrl` of the PROBE control. `None` when the camera does

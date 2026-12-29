@@ -77,7 +77,12 @@ use crate::uvc_probe::StreamingInterface;
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EAGAIN: i32 = -11;
+const EPIPE: i32 = -32;
 const ETIMEDOUT: i32 = -110;
+
+/// The unit of a control request that goes to the VideoControl interface itself.
+/// Unit 0 is the VideoStreaming interface.
+const VC_INTERFACE: u16 = 0x100;
 
 /// `narf_usb_video_request` op: start the stream the camera is committed to.
 pub const VIDEO_OP_START: u32 = 1;
@@ -526,7 +531,7 @@ async fn relay(
     node: u32,
     request: u8,
     selector: u8,
-    unit: u8,
+    unit: u16,
     len: usize,
     data: &[u8],
 ) -> Result<([u8; CTRL_MAX], usize), RelayError> {
@@ -633,42 +638,54 @@ impl RelayPipe {
         &self,
         request: u8,
         selector: u8,
-        unit: u8,
+        unit: u16,
         len: usize,
         data: &[u8],
-    ) -> Result<([u8; CTRL_MAX], usize), ()> {
+    ) -> Result<([u8; CTRL_MAX], usize), i64> {
         if self.dead.load(Ordering::Relaxed) {
-            return Err(());
+            return Err(i64::from(-ETIMEDOUT));
         }
         relay(self.node, request, selector, unit, len, data)
             .await
-            .map_err(|e| {
-                if matches!(e, RelayError::Relay(_)) {
+            .map_err(|e| match e {
+                RelayError::Relay(errno) => {
                     self.dead.store(true, Ordering::Relaxed);
+                    errno
                 }
+                RelayError::Device(errno) => errno,
             })
     }
 }
 
 impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
-    async fn get(&self, request: u8, selector: u8, unit: u8, buf: &mut [u8]) -> Result<usize, ()> {
+    async fn get(&self, request: u8, selector: u8, unit: u8, buf: &mut [u8]) -> Result<usize, i64> {
         let len = buf.len();
         if len > CTRL_MAX {
-            return Err(());
+            return Err(i64::from(-EINVAL));
         }
-        let (bytes, n) = self.relay(request, selector, unit, len, &[]).await?;
+        let answer = self.relay(request, selector, u16::from(unit), len, &[]);
+        let (bytes, n) = answer.await?;
         let n = n.min(len);
         buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n)
     }
 
-    async fn set(&self, selector: u8, unit: u8, data: &[u8]) -> Result<(), ()> {
+    async fn set(&self, selector: u8, unit: u8, data: &[u8]) -> Result<(), i64> {
         if data.len() > CTRL_MAX {
-            return Err(());
+            return Err(i64::from(-EINVAL));
         }
         let request = narf_drivers_video::uvc::control::SET_CUR;
-        let answer = self.relay(request, selector, unit, data.len(), data);
+        let answer = self.relay(request, selector, u16::from(unit), data.len(), data);
         answer.await.map(|_| ())
+    }
+
+    async fn refusal(&self) -> Result<u8, i64> {
+        use narf_drivers_video::uvc::control::{GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL};
+        let answer = self.relay(GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL, VC_INTERFACE, 1, &[]);
+        match answer.await? {
+            (bytes, 1) => Ok(bytes[0]),
+            _ => Err(i64::from(-EPIPE)),
+        }
     }
 }
 

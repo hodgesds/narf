@@ -78,6 +78,11 @@ pub const CT_ROLL_ABSOLUTE_CONTROL: u8 = 0x0F;
 pub const CT_ROLL_RELATIVE_CONTROL: u8 = 0x10;
 pub const CT_PRIVACY_CONTROL: u8 = 0x11;
 
+// ── VC interface control selectors (UVC 1.5 §A.9.1) ─────────────────
+
+/// Why the camera refused the last request.
+pub const VC_REQUEST_ERROR_CODE_CONTROL: u8 = 0x02;
+
 // ── VS interface control selectors (UVC 1.5 §A.9.7) ─────────────────
 
 pub const VS_PROBE_CONTROL: u8 = 0x01;

@@ -453,8 +453,9 @@ pub const MAX_VIDEO_CTRL: usize = 48;
 /// `length` bytes, or a GET_* (0x81..=0x87) reading `length` bytes. `data` is
 /// the first four bytes of a SET_CUR, little-endian; [`video_ctrl_data`]
 /// copies all of them. The module sends the request to its VideoControl
-/// interface, or to its VideoStreaming interface if `unit` is 0
-/// (`wValue = selector << 8`, `wIndex = unit << 8 | interface`), and answers
+/// interface, for that interface itself if `unit` is 0x100, or to its
+/// VideoStreaming interface if `unit` is 0 (`wValue = selector << 8`, `wIndex =
+/// (unit & 0xff) << 8 | interface`), and answers
 /// with [`video_ctrl_done`]. `-EAGAIN` when none is waiting.
 pub fn video_ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
     (datapath()?.video_ctrl_request)(owner, token, node)

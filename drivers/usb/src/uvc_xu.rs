@@ -8,13 +8,10 @@
 
 use alloc::vec::Vec;
 
-use narf_drivers_video::uvc::control::SET_CUR;
 use narf_drivers_video::uvc::VC_EXTENSION_UNIT;
 use narf_drivers_video::v4l2_ioctl::ExtensionUnit;
 
-use crate::uvc_ctrl::UvcControlPipe;
-
-const EPIPE: i64 = 32;
+use crate::uvc_ctrl::{query_ctrl, UvcControlPipe};
 
 const CS_INTERFACE: u8 = 0x24;
 
@@ -50,9 +47,9 @@ pub fn units(mut descriptors: &[u8]) -> Vec<ExtensionUnit> {
     units
 }
 
-/// `uvc_query_ctrl`: send the class request `request` for control `selector` of
-/// `unit`. SET_CUR sends `data`, and a GET_* answers as many bytes. An answer that
-/// is too short goes on with zeroes, and one with nothing in it is none.
+/// Send the class request `request` for control `selector` of `unit`
+/// ([`query_ctrl`]) and answer its data: what SET_CUR sent, or what the camera
+/// answers in as many bytes.
 pub async fn query<P: UvcControlPipe>(
     pipe: &P,
     request: u8,
@@ -60,25 +57,18 @@ pub async fn query<P: UvcControlPipe>(
     selector: u8,
     mut data: Vec<u8>,
 ) -> Result<Vec<u8>, i64> {
-    if request == SET_CUR {
-        let set = pipe.set(selector, unit, &data).await;
-        return set.map(|()| data).map_err(|()| EPIPE);
-    }
-    let got = pipe.get(request, selector, unit, &mut data).await;
-    let got = got.map_err(|()| EPIPE)?;
-    if got == 0 {
-        return Err(EPIPE);
-    }
-    data.get_mut(got..).ok_or(EPIPE)?.fill(0);
+    query_ctrl(pipe, request, unit, selector, &mut data).await?;
     Ok(data)
 }
 
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
-    use narf_drivers_video::uvc::control::{GET_CUR, GET_MAX, GET_MIN};
+    use narf_drivers_video::uvc::control::{GET_CUR, GET_MAX, GET_MIN, SET_CUR};
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
+
+    const EPIPE: i64 = 32;
 
     /// A camera whose controls have three bytes.
     struct Camera(IrqSafeSpinLock<[u8; 3]>);
@@ -90,21 +80,25 @@ mod tests {
             _selector: u8,
             _unit: u8,
             buf: &mut [u8],
-        ) -> Result<usize, ()> {
+        ) -> Result<usize, i64> {
             let answer = match request {
                 GET_CUR => self.0.lock().to_vec(),
                 // Shorter than it should be.
                 GET_MAX => alloc::vec![7],
-                _ => return Err(()),
+                _ => return Err(EPIPE),
             };
             let len = answer.len().min(buf.len());
             buf[..len].copy_from_slice(&answer[..len]);
             Ok(len)
         }
 
-        async fn set(&self, _selector: u8, _unit: u8, data: &[u8]) -> Result<(), ()> {
-            *self.0.lock() = data.try_into().map_err(|_| ())?;
+        async fn set(&self, _selector: u8, _unit: u8, data: &[u8]) -> Result<(), i64> {
+            *self.0.lock() = data.try_into().map_err(|_| EPIPE)?;
             Ok(())
+        }
+
+        async fn refusal(&self) -> Result<u8, i64> {
+            Ok(0)
         }
     }
 

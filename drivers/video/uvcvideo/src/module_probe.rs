@@ -88,6 +88,9 @@ const VIDEO_START_FIXED: u32 = 1 << 8;
 const FRAME_DAMAGED: u64 = 1;
 const STREAM_ENDED: u64 = 2;
 
+/// The unit of a relayed request to the VideoControl interface itself.
+const VC_INTERFACE: u32 = 0x100;
+
 /// Largest control payload the relay carries: PROBE and COMMIT of UVC 1.5.
 const CTRL_MAX: usize = 48;
 
@@ -477,10 +480,10 @@ impl Device {
         let len = len as usize;
         let out = request == u32::from(UVC_SET_CUR);
         // Only class requests to a Processing Unit or Camera Terminal on this
-        // camera's VideoControl interface, or to its VideoStreaming interface
-        // (unit 0): SET_CUR or a GET_*.
+        // camera's VideoControl interface, to that interface itself (unit 0x100)
+        // or to its VideoStreaming interface (unit 0): SET_CUR or a GET_*.
         let mut valid = (out || (0x81..=0x87).contains(&request))
-            && unit <= 255
+            && unit <= VC_INTERFACE
             && (1..=255).contains(&selector)
             && (1..=CTRL_MAX).contains(&len);
         let mut bytes = [0u8; CTRL_MAX];
@@ -511,7 +514,7 @@ impl Device {
             },
             request as u8,
             (selector as u16) << 8,
-            ((unit as u16) << 8) | u16::from(interface),
+            ((unit as u16 & 0xff) << 8) | u16::from(interface),
             len as u16,
         );
         let submitted = if out {

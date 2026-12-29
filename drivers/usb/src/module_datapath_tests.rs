@@ -528,6 +528,10 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
     const BRIGHTNESS: u32 = 0x0098_0900;
     /// The modelled camera: `(unit, selector) -> (len, min, max, res, def, cur)`.
     fn answer(unit: u32, selector: u32, request: u32, cur: &[i32; 3]) -> Option<(usize, i32)> {
+        // Why the last request was refused: out of range.
+        if (unit, selector, request) == (0x100, 0x02, 0x81) {
+            return Some((1, 4));
+        }
         let (slot, len, min, max, res, def) = match (unit, selector) {
             (2, 0x02) => (0, 2, -10, 10, 1, 0), // brightness
             (2, 0x05) => (1, 1, 0, 2, 1, 1),    // power line, UVC 1.1 items
@@ -654,10 +658,11 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
         if get != Some(Ok(3)) {
             return TestResult::Fail("G_CTRL brightness must come through the relay");
         }
-        // A transfer the camera refuses fails the ioctl with EIO.
+        // A transfer the camera refuses fails the ioctl with what the camera
+        // says of it, which it is asked for at the interface itself.
         let refused =
             drive(node, &mut cur, (ops.set)(node as usize, BRIGHTNESS, 7)).map(|(v, _)| v);
-        if refused != Some(Err(5)) {
+        if refused != Some(Err(34)) {
             return TestResult::Fail("a refused relayed SET_CUR must fail the ioctl");
         }
         // Nothing waits once every request was answered.
