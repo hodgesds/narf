@@ -90,6 +90,7 @@ fn actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks() -> 
         let entries = alloc::vec![
             Entry {
                 name: narf_lib::tcb_arena::TcbString::copy_from_str("parent"),
+                domain: DomainId::FRAME,
                 ops: Arc::new(TargetDriver {
                     order: order.clone(),
                     target: observed.clone(),
@@ -99,10 +100,12 @@ fn actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks() -> 
             },
             Entry {
                 name: narf_lib::tcb_arena::TcbString::copy_from_str("legacy"),
+                domain: DomainId::FRAME,
                 ops: Arc::new(LegacyDriver(order.clone()))
             },
             Entry {
                 name: narf_lib::tcb_arena::TcbString::copy_from_str("child"),
+                domain: DomainId::FRAME,
                 ops: Arc::new(TargetDriver {
                     order: order.clone(),
                     target: observed.clone(),
@@ -133,6 +136,7 @@ fn actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks() -> 
     let entries = alloc::vec![
         Entry {
             name: narf_lib::tcb_arena::TcbString::copy_from_str("failing-parent"),
+            domain: DomainId::FRAME,
             ops: Arc::new(TargetDriver {
                 order: order.clone(),
                 target: target.clone(),
@@ -142,6 +146,7 @@ fn actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks() -> 
         },
         Entry {
             name: narf_lib::tcb_arena::TcbString::copy_from_str("prepared-child"),
+            domain: DomainId::FRAME,
             ops: Arc::new(TargetDriver {
                 order: order.clone(),
                 target,
