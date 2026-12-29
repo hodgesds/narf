@@ -125,7 +125,14 @@ where
 }
 
 /// `store` of an attribute, as a file keeps it.
-pub(crate) fn store<F>(store: F) -> Arc<dyn Fn(&[u8]) -> Result<(), FsError> + Send + Sync>
+pub(crate) type Store = Arc<dyn Fn(&[u8]) -> Result<(), FsError> + Send + Sync>;
+/// `read` of a binary attribute, as a file keeps it.
+pub(crate) type Read<O, R> = Arc<dyn Fn(O, &mut [u8]) -> R + Send + Sync>;
+/// `write` of a binary attribute, as a file keeps it.
+pub(crate) type Write<R> = Arc<dyn Fn(u64, &[u8]) -> R + Send + Sync>;
+
+/// A [`Store`] that runs `store` in the domain of its publisher.
+pub(crate) fn store<F>(store: F) -> Store
 where
     F: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
 {
@@ -133,8 +140,8 @@ where
     shared_arc(move |data: &[u8]| store.run(|store| store(data)))
 }
 
-/// `read` of a binary attribute, as a file keeps it.
-pub(crate) fn read<F, O, R>(read: F) -> Arc<dyn Fn(O, &mut [u8]) -> R + Send + Sync>
+/// A [`Read`] that runs `read` in the domain of its publisher.
+pub(crate) fn read<F, O, R>(read: F) -> Read<O, R>
 where
     F: Fn(O, &mut [u8]) -> R + Send + Sync + 'static,
     O: 'static,
@@ -144,8 +151,8 @@ where
     shared_arc(move |offset: O, buf: &mut [u8]| read.run(|read| read(offset, buf)))
 }
 
-/// `write` of a binary attribute, as a file keeps it.
-pub(crate) fn write<F, R>(write: F) -> Arc<dyn Fn(u64, &[u8]) -> R + Send + Sync>
+/// A [`Write`] that runs `write` in the domain of its publisher.
+pub(crate) fn write<F, R>(write: F) -> Write<R>
 where
     F: Fn(u64, &[u8]) -> R + Send + Sync + 'static,
     R: 'static,

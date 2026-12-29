@@ -18,13 +18,12 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_crypto::api::Dir;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
-use narf_lib::sync::shared_arc;
+use narf_lib::sync::{shared_arc, with_shared_alloc};
 use narf_memory::is_shared;
 use narf_scheduler::domain_scope::BuiltinDomainScope;
 
 use crate::dm::{TableBuilder, TableDevice};
 use crate::dm_crypt::{CryptEngine, CryptOptions};
-use crate::ram::RamBlockDevice;
 use crate::{
     BlockDeviceSync, BlockError, BlockIoError, BlockQueue, BlockRequest, BoxedCancel,
     BoxedCompletion, BoxedResult, CancelResult, QueueLimits,
@@ -43,13 +42,46 @@ fn image() -> Vec<u8> {
     image
 }
 
+/// A read-only disk with the bytes of [`image`]. They are shared memory, as a
+/// driver's buffers are.
+struct ImageDisk(Vec<u8>);
+
+fn image_disk() -> Arc<ImageDisk> {
+    with_shared_alloc(|| Arc::new(ImageDisk(image())))
+}
+
+impl BlockDeviceSync for ImageDisk {
+    fn lba_size(&self) -> u32 {
+        512
+    }
+    fn capacity(&self) -> u64 {
+        self.0.len() as u64 / 512
+    }
+    fn read(&self, lba: u64, n: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
+        let from = lba as usize * 512;
+        let len = usize::from(n) * 512;
+        let bytes = self
+            .0
+            .get(from..from + len)
+            .ok_or(BlockIoError::OutOfRange)?;
+        out[..len].copy_from_slice(bytes);
+        Ok(())
+    }
+    fn write(&self, _lba: u64, _n: u16, _data: &[u8]) -> Result<(), BlockIoError> {
+        Err(BlockIoError::ReadOnly)
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+}
+
 /// A disk and its partitions, registered and scanned in a driver's domain,
 /// are found, read and withdrawn by a system call.
 fn smoke_disk_of_a_driver() -> TestResult {
     const DISK: &str = "domsd0";
     {
         let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_1);
-        crate::register_block_device(DISK, RamBlockDevice::from_image(512, image()));
+        crate::register_block_device(DISK, image_disk());
         let Some(disk) = crate::find_block_device(DISK) else {
             return TestResult::Fail("the disk is not there");
         };
@@ -188,7 +220,7 @@ impl BlockDeviceSync for RecorderDisk {
 /// given up, in another. All that the driver allocates in those calls is
 /// shared.
 fn smoke_request_is_finished_elsewhere() -> TestResult {
-    use crate::disk_policy::{__set_policy_for_test, DiskPolicy};
+    use crate::disk_policy::{DiskPolicy, __set_policy_for_test};
     const DISK: &str = "domsd1";
     let own = Arc::new(AtomicUsize::new(0));
     let made = Arc::new(AtomicUsize::new(0));
@@ -236,7 +268,7 @@ kernel_test_in!("block/domains", smoke_request_is_finished_elsewhere);
 /// system call, which also drops the last reference to it.
 fn smoke_mapped_table_of_another_domain() -> TestResult {
     const DISK: &str = "domsd2";
-    crate::register_block_device(DISK, RamBlockDevice::from_image(512, image()));
+    crate::register_block_device(DISK, image_disk());
     let entry = crate::block_devices()
         .into_iter()
         .find(|entry| entry.name == DISK);
