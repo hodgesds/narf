@@ -466,6 +466,26 @@ pub unsafe fn write_ttbr0_el1(value: u64) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Read the complete `TTBR1_EL1` value, including CnP.
+///
+/// # Safety
+/// Issues a privileged `MRS` on `TTBR1_EL1`; the caller must execute at EL1.
+#[inline]
+pub unsafe fn read_ttbr1_el1() -> u64 {
+    compiler_fence(Ordering::SeqCst);
+    let value: u64;
+    // SAFETY: caller establishes EL1 and `value` is the sole output.
+    unsafe {
+        asm!(
+            "mrs {value}, ttbr1_el1",
+            value = out(reg) value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+    value
+}
+
 /// Write `TTBR1_EL1` — Translation Table Base Register 1.
 ///
 /// # Safety
@@ -631,6 +651,20 @@ pub fn asid_bits() -> u8 {
     } else {
         8
     }
+}
+
+/// `TTBRn_EL1.CnP` (Linux `TTBRx_EL1_CnP`): not part of the address of the table.
+pub const TTBR_EL1_CNP: u64 = 1;
+
+/// `ID_AA64MMFR2_EL1` of this CPU.
+#[inline]
+pub fn id_aa64mmfr2_el1() -> u64 {
+    let v: u64;
+    // SAFETY: ID_AA64MMFR2_EL1 is always readable at EL1.
+    unsafe {
+        asm!("mrs {}, id_aa64mmfr2_el1", out(reg) v, options(nomem, nostack));
+    }
+    v
 }
 
 /// Read the current TTBR0_EL1 ASID field (bits[63:48]).

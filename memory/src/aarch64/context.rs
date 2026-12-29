@@ -19,8 +19,8 @@
 //! older generation gets a new one when it is next loaded. So ASIDs need not be
 //! given back, and there may be more address spaces than ASIDs.
 //!
-//! ASIDs 0 to 16 are never given out. 0 is for the kernel's low root, which maps
-//! nothing (Linux `reserved_pg_dir`), and 1 to 16 are for the roots of domains
+//! ASIDs 0 to 16 are never given out. 0 is for the kernel's low root and for
+//! `reserved_pg_dir`, which map nothing, and 1 to 16 are for the roots of domains
 //! (`crate::asid_alloc`).
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -30,6 +30,7 @@ use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::{without_interrupts, IrqSafeSpinLock};
 
+use crate::aarch64::cnp::{reserved_ttbr, system_supports_cnp};
 use crate::asid_alloc::PROCESS_CONTEXT_FIRST;
 use crate::PhysAddr;
 
@@ -241,6 +242,13 @@ impl<const WORDS: usize, const CPUS: usize> Asids<WORDS, CPUS> {
         self.switch_slow(cpu, context)
     }
 
+    /// Whether `cpu`, which is this one and has interrupts masked, runs on `id`, and no
+    /// rollover has taken it.
+    #[inline]
+    fn is_active(&self, cpu: usize, id: u64) -> bool {
+        self.active[cpu].0.load(Ordering::Relaxed) == id
+    }
+
     #[cold]
     #[inline(never)]
     fn switch_slow(&self, cpu: usize, context: &AtomicU64) -> Switch {
@@ -293,6 +301,19 @@ pub fn verify_cpu(cpu: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// `TTBR0_EL1` for `root` under the ASID of `id`, with CnP if it is in use, but never for
+/// ASID 0 (`cpu_do_switch_mm`).
+#[inline]
+fn ttbr0_of(root: PhysAddr, id: u64, cnp: bool) -> u64 {
+    let asid = id & ASID_MASK;
+    let ttbr0 = (root.raw() & ROOT_MASK) | (asid << 48);
+    if cnp && asid != 0 {
+        ttbr0 | sysreg::TTBR_EL1_CNP
+    } else {
+        ttbr0
+    }
+}
+
 /// Load `TTBR0_EL1` (`cpu_do_switch_mm`), dropping this CPU's TLB first if `flush`. What
 /// is there already is not loaded again: the scheduler and the user-task wrapper
 /// activate the same address space.
@@ -322,21 +343,37 @@ unsafe fn load(ttbr0: u64, flush: bool) {
 pub(crate) unsafe fn activate(root: PhysAddr, context: &AtomicU64) {
     // The id and the register must change on the same CPU, and so must the flush.
     without_interrupts(|| {
-        let next = ASIDS.switch(current_cpu().min(MAX_CPUS - 1), context);
-        let ttbr0 = (root.raw() & ROOT_MASK) | ((next.id & ASID_MASK) << 48);
+        let cpu = current_cpu().min(MAX_CPUS - 1);
+        let cnp = system_supports_cnp();
+        if cnp {
+            let id = context.load(Ordering::Relaxed);
+            // SAFETY: EL1.
+            let running = unsafe { sysreg::read_ttbr0_el1() };
+            if ASIDS.is_active(cpu, id) && running == ttbr0_of(root, id, true) {
+                return;
+            }
+            // As `check_and_switch_context` does first: once another id is active, a
+            // rollover may give the ASID that is loaded to another root, and CPUs that
+            // load one ASID with CnP must have the same tables.
+            // SAFETY: a root of the kernel's own that maps nothing.
+            unsafe { sysreg::write_ttbr0_el1(reserved_ttbr()) };
+        }
+        let next = ASIDS.switch(cpu, context);
+        let ttbr0 = ttbr0_of(root, next.id, cnp);
         // SAFETY: the caller's root. The allocator gave the ASID to it alone, and has
         // told of the flush if this CPU can have older translations under it.
         unsafe { load(ttbr0, next.flush) };
     });
 }
 
-/// Run on the root of a domain, whose ASID is its own for good.
+/// Run on the root of a domain, whose ASID is its own for good. Without CnP: the domain
+/// may get another root while a CPU still runs on this one.
 ///
 /// # Safety
 /// As for [`activate`]; `asid` is what [`crate::asid_alloc::asid_for`] gave the domain.
 pub(crate) unsafe fn activate_domain(root: PhysAddr, asid: u16) {
     debug_assert!((1..PROCESS_CONTEXT_FIRST).contains(&asid));
-    let ttbr0 = (root.raw() & ROOT_MASK) | (u64::from(asid) << 48);
+    let ttbr0 = ttbr0_of(root, u64::from(asid), false);
     without_interrupts(|| {
         // SAFETY: the caller's root and ASID.
         unsafe { load(ttbr0, false) };
@@ -543,4 +580,22 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/asid", smoke_asid_resume_and_limit);
+
+    /// The bit goes with an ASID, and is no part of the root nor of the ASID.
+    fn smoke_ttbr0_has_cnp_with_an_asid_only() -> TestResult {
+        let root = PhysAddr::new(0x0000_1234_5678_9000);
+        let id = (7 * GENERATION) | FIRST;
+        let (private, common) = (ttbr0_of(root, id, false), ttbr0_of(root, id, true));
+        if private != (FIRST << 48) | root.raw() || common != private | 1 {
+            return TestResult::Fail("TTBR0_EL1 is not the root, the ASID and CnP");
+        }
+        if common & ROOT_MASK != root.raw() || common >> 48 != FIRST {
+            return TestResult::Fail("CnP changes the root or the ASID that is read");
+        }
+        if ttbr0_of(root, 0, true) != root.raw() || reserved_ttbr() & !ROOT_MASK != 0 {
+            return TestResult::Fail("ASID 0 is loaded with CnP");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/asid", smoke_ttbr0_has_cnp_with_an_asid_only);
 }

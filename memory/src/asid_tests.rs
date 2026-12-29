@@ -16,8 +16,8 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use narf_arch::aarch64::sysreg;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::aarch64::context;
 use crate::aarch64::paging::{self, PtFlags};
+use crate::aarch64::{cnp, context};
 use crate::address_space::{AddressSpace, Region, RegionPerms};
 use crate::{PhysAddr, VirtAddr};
 
@@ -412,6 +412,97 @@ fn smoke_saved_root_is_restored_with_an_asid() -> TestResult {
     })
 }
 kernel_test_in!("memory/asid", smoke_saved_root_is_restored_with_an_asid);
+
+/// What this CPU loads has CnP if the system uses it and the root has an ASID of an
+/// address space, also when the root is loaded again or restored. Reads of the roots leave
+/// the bit out.
+fn smoke_cnp_goes_with_address_spaces() -> TestResult {
+    let Some(spaces) = Spaces::new() else {
+        return TestResult::Skip("no address space");
+    };
+    let used = u64::from(cnp::system_supports_cnp());
+    spaces.run(|spaces, before| {
+        // SAFETY: EL1.
+        let raw = || unsafe { sysreg::read_ttbr0_el1() };
+        // The boot CPU turned it on for itself. Another one may still have the interrupt
+        // for it pending.
+        if narf_lib::percpu::current_cpu() != 0 {
+            cnp::catch_up();
+        }
+        // SAFETY: as above.
+        let ttbr1 = unsafe { sysreg::read_ttbr1_el1() };
+        // SAFETY: as above.
+        if ttbr1 & 1 != used || unsafe { paging::read_ttbr1_el1() }.raw() != ttbr1 & !1 {
+            return Err("the kernel's root does not have CnP as the system uses it");
+        }
+        if !runs(&spaces.first, 0x11) {
+            return Err("a program does not reach its page");
+        }
+        let first = raw();
+        let root = spaces.first.0.root;
+        // SAFETY: as above.
+        if first & 1 != used || unsafe { paging::read_ttbr0_el1() } != root {
+            return Err("an address space does not have CnP as the system uses it");
+        }
+        if !runs(&spaces.first, 0x11) || raw() != first {
+            return Err("loading the same root again changed TTBR0_EL1");
+        }
+        // SAFETY: EL1 with interrupts off, and the test holds the spaces.
+        let saved = unsafe { context::save() };
+        if !runs(&spaces.second, 0x22) || raw() & 1 != used {
+            return Err("a second address space does not have CnP as the system uses it");
+        }
+        // SAFETY: as above.
+        unsafe { context::restore(saved) };
+        // Another CPU may have begun a generation, and the root have another ASID then.
+        if (raw() ^ first) << 16 != 0
+            || ttbr0().0 < crate::asid_alloc::PROCESS_CONTEXT_FIRST
+            || reached(BASE) != Some(spaces.first.1)
+        {
+            return Err("a restored root differs from the one that was saved");
+        }
+        // SAFETY: what this CPU ran on before the test.
+        unsafe { context::restore(before) };
+        let (asid, _) = ttbr0();
+        if asid < crate::asid_alloc::PROCESS_CONTEXT_FIRST && raw() & 1 != 0 {
+            return Err("the kernel's low root has CnP");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("memory/asid", smoke_cnp_goes_with_address_spaces);
+
+/// A CPU that was not reached when CnP was turned on makes up for it, and goes on with the
+/// address space that it runs.
+fn smoke_cnp_is_made_up_for() -> TestResult {
+    if !cnp::system_supports_cnp() {
+        return TestResult::Skip("CnP is not in use");
+    }
+    let Some(spaces) = Spaces::new() else {
+        return TestResult::Skip("no address space");
+    };
+    spaces.run(|spaces, _| {
+        if !runs(&spaces.first, 0x11) {
+            return Err("a program does not reach its page");
+        }
+        // SAFETY: EL1.
+        let roots = || unsafe { (sysreg::read_ttbr0_el1(), sysreg::read_ttbr1_el1()) };
+        let goes_on = || reached(BASE) == Some(spaces.first.1) && loaded(BASE) == 0x11;
+        let (low, kernel) = roots();
+        let private = kernel & !sysreg::TTBR_EL1_CNP;
+        // SAFETY: EL1, on the root that this CPU has, and CnP is in use.
+        unsafe { cnp::replace_ttbr1(private) };
+        if roots() != (low, private) || !goes_on() {
+            return Err("a CPU does not go on after it has loaded the kernel's root again");
+        }
+        cnp::catch_up();
+        if roots() != (low, private | sysreg::TTBR_EL1_CNP) || !goes_on() {
+            return Err("a CPU does not make up for CnP");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("memory/asid", smoke_cnp_is_made_up_for);
 
 /// The CPU compares as many bits of an ASID as are given out.
 fn smoke_asid_has_all_its_bits() -> TestResult {

@@ -74,6 +74,7 @@ pub unsafe fn switch_to(root: &PerDomainRoot);
 x86_64: writes `CR3 = (root.root_phys & PML4_MASK) | (pcid_for(root) as u64) | NOFLUSH`.
 aarch64: `context::activate_domain` writes
 `(root.root_phys & BADDR_MASK) | ((asid_for(root) as u64) << 48)`: `DSB ISH`, the write, `ISB`.
+It never sets CnP (§2.4).
 
 `pcid_for(root)` / `asid_for(root)` consult the allocator
 (§2). Both paths are non-flushing — TLB entries from the
@@ -140,9 +141,9 @@ An executor that ran another task's address space goes back to the root it found
 meanwhile, the root gets a free one of the new generation. So a root may be cached
 under two ASIDs, and an ASID never names two roots in one generation.
 
-ASID 0 belongs to the kernel's low root alone, which has no leaves (Linux
-`reserved_pg_dir`), so nothing is cached under it. `TTBR0_EL1` is loaded in
-`context.rs` only, except at boot and at a resume from hibernation, which invalidate
+ASID 0 belongs to the kernel's low root and to `reserved_pg_dir`, which have no leaves,
+so nothing is cached under it. `TTBR0_EL1` is loaded in `context.rs` only, except at boot,
+at a resume from hibernation and while a CPU turns CnP on (§2.4), which invalidate
 everything themselves.
 
 Every CPU has `TCR_EL1.AS` set and so compares all 16 bits of an ASID where it has
@@ -168,7 +169,53 @@ pub mod aarch64::context {
     pub unsafe fn save() -> SavedRoot;
     pub unsafe fn restore(saved: SavedRoot);
 }
+
+pub mod aarch64::cnp {
+    pub fn start_cpu() -> Result<(), &'static str>; // on each CPU, before it is online
+    pub fn settle(kdump: bool) -> bool;        // once, when they are; whether CnP is used
+    pub fn catch_up();                         // on a CPU that `settle` may not have reached
+}
 ```
+
+### 2.4 Common translations (aarch64 CnP)
+
+`TTBRn_EL1.CnP` (FEAT_TTCNP) lets CPUs that have it set, in practice the threads of one
+core, share what they have cached of the tables there. All of them must then find the same
+tables under the same ASID. `memory/src/aarch64/cnp.rs` decides on it as Linux v7.4 does:
+
+  * It is used if every CPU that is started at boot has it (`ID_AA64MMFR2_EL1.CnP`). NVIDIA
+    Carmel and HiSilicon HIP09 count as having none (`ARM64_WORKAROUND_DISABLE_CNP`).
+  * It is not used in a kernel that is started after a crash (`linux,elfcorehdr` in
+    `/chosen`, or `elfcorehdr=`), since CPUs of the kernel before may still run.
+  * A CPU that comes later and has none does not come online if the others use it.
+
+Which roots have the bit:
+
+| root | CnP | why |
+|---|---|---|
+| kernel, `TTBR1_EL1` | yes | one root for all CPUs, whose leaves are global |
+| address space | yes | an ASID names one root in a generation (§2.2) |
+| ASID 0: the kernel's low root, `reserved_pg_dir`, the identity map | no | several roots have this ASID |
+| domain | no | its fixed ASID can get another root while a CPU runs on the old one |
+
+`TTBR1_EL1` gets the bit on each CPU once the decision is made (`__cpu_replace_ttbr1`). For
+that the CPU runs a few instructions at their physical address, with an empty kernel half
+and a flushed TLB, so that no private translation is left beside a common one. The boot
+CPU calls every other one for it. A CPU that comes online at that moment looks for itself
+afterwards, and one that has interrupts masked for too long to answer does it in the
+interrupt that it then takes (`catch_up`). Until then it goes on without the bit, which the
+architecture allows.
+
+Before a CPU takes another context id as its active one, it loads `reserved_pg_dir`
+(`check_and_switch_context`). Otherwise it would still have the old ASID loaded with CnP
+when a rollover on another CPU gives that ASID away. An address space that is active and
+loaded already is left as it is.
+
+`VMALLE1` also drops common translations that another CPU has made, for the CPU that issues
+it, so the flush after a rollover is the same with CnP. No other invalidation is local.
+
+The bit is no part of a root's address: reads of a root mask it. A resume from hibernation
+loads both registers as they were saved, the bit included.
 
 ## 3. Selective TLB invalidation
 
@@ -352,6 +399,10 @@ Linux `pmd_install`), since another thread's CPU may walk through it at once.
 | `translations_are_found_under_their_asid_alone` | switches between address spaces, and to the kernel's root |
 | `rollover_keeps_address_spaces_apart` | the same on the live allocator, across generations |
 | `saved_root_is_restored_with_an_asid` | save and restore, before and after a rollover |
+| `cnp_is_used_if_all_cpus_have_it` | the decision of §2.4 with made-up registers, and late CPUs |
+| `ttbr0_has_cnp_with_an_asid_only` | the value for `TTBR0_EL1`; root and ASID read the same with CnP |
+| `cnp_goes_with_address_spaces` | both registers of this CPU, also after a second load and a restore |
+| `cnp_is_made_up_for` | a CPU without CnP for the kernel's root turns it on and goes on with its address space |
 | `asid_has_all_its_bits` | `TCR_EL1.AS`, and `verify_cpu` of a CPU that is online |
 | `pcid_rollover_bumps_generation`   | rollover_now() bumps generation + invalidates |
 | `invpcid_single_compiles`          | INVPCID type-1 wrapper assembles cleanly |

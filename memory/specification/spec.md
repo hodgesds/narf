@@ -3713,6 +3713,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   others are free, and each CPU invalidates its TLB once before it loads the next
   process root (`aarch64::context`, `asid-pcid-isolation.md` §2.2). A switch does not
   flush otherwise.
+- `TTBR1_EL1` and process roots in `TTBR0_EL1` are loaded with CnP if every CPU that is
+  started at boot has it (`aarch64::cnp`, `asid-pcid-isolation.md` §2.4). Roots under ASID 0
+  and domain roots never are.
 - Final-owner teardown broadcasts `TLBI ASIDE1IS` for its ASID before releasing data
   backing or translation tables. It then clears all valid L0 descriptors under
   the root mutation shard, drops the shard, reports present L3 Page descriptors
