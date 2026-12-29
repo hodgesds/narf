@@ -458,8 +458,10 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
     crate::amdgpu_gem::dispatch(create, args.as_mut_ptr() as usize, &gem).unwrap();
     let handle = args[0] as u32;
     let object = gem.object(handle).unwrap();
+    // Only its address: a lease kept here would refuse the moves below, and
+    // `let` keeps what `&*object.placement()` borrows.
+    let before = narf_lib::tcb_arena::TcbArc::as_ptr(&object.placement()) as usize;
     assert!(object.system()); // no heap existed at CREATE
-    let before = &*object.placement() as *const _ as usize;
     crate::amdgpu_gem::register_vram_heap(
         CARD,
         VramHeap {

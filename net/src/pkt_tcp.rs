@@ -246,6 +246,11 @@ pub fn ipv4_pseudo_checksum_proto(src: [u8; 4], dst: [u8; 4], proto: u8, segment
 /// `ipv4_pseudo_checksum`, so the per-byte payload sum moves off the CPU.
 /// `tcp_len` is the TCP header + payload length in bytes.
 pub fn ipv4_tcp_pseudo_seed(src: [u8; 4], dst: [u8; 4], tcp_len: u16) -> u16 {
+    ipv4_pseudo_seed(src, dst, crate::pkt::IP_PROTO_TCP, tcp_len)
+}
+
+/// [`ipv4_tcp_pseudo_seed`] for protocol `proto` (`~csum_tcpudp_magic`).
+pub(crate) fn ipv4_pseudo_seed(src: [u8; 4], dst: [u8; 4], proto: u8, len: u16) -> u16 {
     let ph = [
         src[0],
         src[1],
@@ -256,9 +261,9 @@ pub fn ipv4_tcp_pseudo_seed(src: [u8; 4], dst: [u8; 4], tcp_len: u16) -> u16 {
         dst[2],
         dst[3],
         0,
-        crate::pkt::IP_PROTO_TCP,
-        (tcp_len >> 8) as u8,
-        tcp_len as u8,
+        proto,
+        (len >> 8) as u8,
+        len as u8,
     ];
     !ip_checksum(&ph)
 }

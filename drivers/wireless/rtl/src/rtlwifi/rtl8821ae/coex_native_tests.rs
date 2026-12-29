@@ -27,7 +27,7 @@ use narf_lib::sync::OnceLock;
 
 const VERSION: [u8; 8] = [0x0b, 0, 1, 0, 0xe0, 0x34, 0x12, 7];
 const CHANGED: [u8; 8] = [0x0b, 0, 1, 0, 0xe0, 0x35, 0x12, 7];
-static POLICY: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+static POLICY: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
 
 fn require(value: bool, why: &'static str) -> Result<(), &'static str> {
     if value {
@@ -37,9 +37,10 @@ fn require(value: bool, why: &'static str) -> Result<(), &'static str> {
     }
 }
 fn check(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
-    // The register model never waits for an IRQ or executor task. No
-    // block_on/interrupt-taking bridge is called while this fixture lock lives.
-    let _serial = POLICY.lock();
+    // Not a spinlock: a scan that waits for its control mutex is polled under it.
+    let Some(_serial) = POLICY.try_lock() else {
+        return TestResult::Fail("another test of this fixture runs");
+    };
     struct Restore(Option<narf_wireless::reg::RegulatoryDomain>);
     impl Drop for Restore {
         fn drop(&mut self) {

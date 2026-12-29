@@ -82,6 +82,11 @@ const RX: u64 = 1 << 40;
 const VLAN: u64 = 1 << 7;
 const GRO: u64 = 1 << 14;
 const TSO: u64 = (1 << 16) | (1 << 20);
+/// `NETIF_F_TSO6`, for a driver that switches it apart from `NETIF_F_TSO`.
+const TSO6: u64 = crate::vlan::NETIF_F_TSO6;
+const USO: u64 = crate::vlan::NETIF_F_GSO_UDP_L4;
+const TUNNEL: u64 = crate::vlan::NETIF_F_GSO_UDP_TUNNEL;
+const TUNNEL_CSUM: u64 = crate::vlan::NETIF_F_GSO_UDP_TUNNEL_CSUM;
 /// `NETIF_F_HW_VLAN_CTAG_FILTER` / `NETIF_F_HW_VLAN_STAG_FILTER`.
 const CTAG_FILTER: u64 = 1 << 9;
 const STAG_FILTER: u64 = 1 << 47;
@@ -93,14 +98,24 @@ const NEVER_CHANGE: u64 = 1 << 10;
 /// `ethtool_get_features` BUILD_BUG_ONs more than two words).
 pub(super) const ETHTOOL_DEV_FEATURE_WORDS: u32 = 2;
 
-/// Frame-contract capabilities (`OffloadCapabilities` + software GRO).
-fn contract(e: &NetIfaceEntry) -> u64 {
-    let c = e.offload_hardware;
+/// What `OffloadCapabilities` is in feature bits.
+fn capability_bits(c: &crate::OffloadCapabilities) -> u64 {
+    let tso = if c.tso6_apart {
+        (u64::from(c.max_tso_bytes > 0) * (TSO & !TSO6)) | (u64::from(c.max_tso6_bytes > 0) * TSO6)
+    } else {
+        u64::from(c.max_tso_bytes > 0) * TSO
+    };
     (u64::from(c.tx_checksum) * TX)
         | (u64::from(c.rx_checksum) * RX)
         | (u64::from(c.vlan_insert) * VLAN)
-        | (u64::from(c.max_tso_bytes > 0) * TSO)
-        | (u64::from(e.gro_supported) * GRO)
+        | tso
+        | (u64::from(c.max_uso_bytes > 0) * USO)
+        | (u64::from(c.tunnel_gso) * TUNNEL)
+        | (u64::from(c.tunnel_gso_csum) * TUNNEL_CSUM)
+}
+/// Frame-contract capabilities (`OffloadCapabilities` + software GRO).
+fn contract(e: &NetIfaceEntry) -> u64 {
+    capability_bits(&e.offload_hardware) | (u64::from(e.gro_supported) * GRO)
 }
 /// Linux `hw_features`: contract capabilities plus the driver's own bits.
 pub(super) fn hardware(e: &NetIfaceEntry) -> u64 {
@@ -108,13 +123,7 @@ pub(super) fn hardware(e: &NetIfaceEntry) -> u64 {
 }
 /// Linux `dev->features`.
 fn active(e: &NetIfaceEntry) -> u64 {
-    let c = e.offloads;
-    (u64::from(c.tx_checksum) * TX)
-        | (u64::from(c.rx_checksum) * RX)
-        | (u64::from(c.vlan_insert) * VLAN)
-        | (u64::from(c.max_tso_bytes > 0) * TSO)
-        | (u64::from(e.software_gro) * GRO)
-        | e.driver_features
+    capability_bits(&e.offloads) | (u64::from(e.software_gro) * GRO) | e.driver_features
 }
 pub(crate) fn active_bits(e: &NetIfaceEntry) -> u64 {
     active(e)
@@ -125,16 +134,18 @@ fn resolve(e: &NetIfaceEntry) -> u64 {
     let wanted = e
         .feature_wanted
         .unwrap_or((contract(e) & !GRO) | (u64::from(e.software_gro) * GRO) | e.driver_features);
-    contract_rules(wanted & hardware(e))
+    contract_rules(wanted & hardware(e), e.offload_hardware.tso6_apart)
 }
-/// The frame contract has a single IPv4/IPv6 TSO capability, and TSO
-/// requires checksum generation. Never claim a partially applied setting.
-fn contract_rules(bits: u64) -> u64 {
-    let mut bits = if bits & TSO != TSO || bits & TX == 0 {
-        bits & !TSO
-    } else {
-        bits
-    };
+/// The frame contract has a single IPv4/IPv6 TSO capability, unless the driver
+/// has them apart, and segmentation requires checksum generation. Never claim
+/// a partially applied setting.
+fn contract_rules(mut bits: u64, tso6_apart: bool) -> u64 {
+    if bits & TX == 0 || (bits & TSO != TSO && !tso6_apart) {
+        bits &= !TSO;
+    }
+    if bits & (IP_CSUM | TX) == 0 {
+        bits &= !USO;
+    }
     // `netdev_fix_features`: TLS TX offload needs IP or HW checksum
     // offload, TLS RX offload needs RX checksum offload.
     if bits & TLS_TX != 0 && bits & (IP_CSUM | TX) == 0 {
@@ -148,11 +159,20 @@ fn contract_rules(bits: u64) -> u64 {
 fn commit(e: &mut NetIfaceEntry, bits: u64) {
     e.offloads = e.offload_hardware;
     e.offloads.tx_checksum &= bits & TX != 0;
+    e.offloads.tx_udp_checksum &= bits & TX != 0;
     e.offloads.rx_checksum &= bits & RX != 0;
     e.offloads.vlan_insert &= bits & VLAN != 0;
-    if bits & TSO != TSO {
+    if bits & TSO & !TSO6 == 0 {
         e.offloads.max_tso_bytes = 0;
     }
+    if bits & TSO6 == 0 {
+        e.offloads.max_tso6_bytes = 0;
+    }
+    if bits & USO == 0 {
+        e.offloads.max_uso_bytes = 0;
+    }
+    e.offloads.tunnel_gso &= bits & TUNNEL != 0;
+    e.offloads.tunnel_gso_csum &= bits & TUNNEL_CSUM != 0;
     e.software_gro = bits & GRO != 0;
     e.driver_features = bits & e.driver_hw_features;
 }
@@ -187,18 +207,19 @@ pub(super) fn update(name: &str, valid: u64, requested: u64) -> nic::Result<u32>
     if valid & NEVER_CHANGE != 0 {
         return Err(22);
     }
-    let (old, candidate, hw, wanted) = crate::iface::with_features(name, |e| {
+    let (old, candidate, hw, wanted, tso6_apart) = crate::iface::with_features(name, |e| {
         let hw = hardware(e);
         let old = e.feature_wanted.unwrap_or_else(|| active(e));
         let mask = valid & hw;
         let wanted = (old & !mask) | (requested & mask);
         e.feature_wanted = Some(wanted);
-        (active(e), resolve(e), hw, wanted)
+        let tso6_apart = e.offload_hardware.tso6_apart;
+        (active(e), resolve(e), hw, wanted, tso6_apart)
     })?;
     let control = crate::iface::device_control(name);
     let driver = control.as_deref().and_then(|c| c.nic());
     let features = match driver {
-        Some(d) => contract_rules(d.fix_features(candidate) & hw),
+        Some(d) => contract_rules(d.fix_features(candidate) & hw, tso6_apart),
         None => candidate,
     };
     let mut current = old;

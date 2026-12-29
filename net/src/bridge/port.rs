@@ -314,6 +314,11 @@ fn br_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
                 }
             }
         }
+        nn::NETDEV_FEAT_CHANGE => {
+            if let Some((bridge, ..)) = port_names(dev.uid) {
+                super::recompute_features(&bridge);
+            }
+        }
         nn::NETDEV_CHANGEADDR if is_bridge_master(&dev.name) => {
             // `br_set_mac_address`.
             let change = |stp: &mut Stp<'_>| {

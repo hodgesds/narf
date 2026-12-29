@@ -138,6 +138,7 @@ mod task_events;
 mod tcp_sysctl;
 pub mod time_ns;
 pub mod timer_slack;
+pub mod tun_dev;
 mod txq_files;
 mod vlan_files;
 

@@ -5343,11 +5343,15 @@ mod tests {
             arena_test_teardown();
             return TestResult::Fail("growing the arena under a live mapping failed");
         }
-        // Stand in for a program's store — same kernel VA the interpreter uses.
-        // SAFETY: `populate_through(1)` just mapped this page RW in the arena
-        // window, and this test owns the arena.
-        unsafe {
-            ((arena.kva() + 4096) as *mut u64).write_volatile(0xFEED_FACE_0000_0001);
+        // Stand in for a program's store — same kernel VA the interpreter uses, and
+        // the rights of a program, which alone reach the arena there.
+        {
+            let _scope = narf_memory::bpf_scope::enter();
+            // SAFETY: `populate_through(1)` just mapped this page RW in the arena
+            // window, and this test owns the arena.
+            unsafe {
+                ((arena.kva() + 4096) as *mut u64).write_volatile(0xFEED_FACE_0000_0001);
+            }
         }
         // SAFETY: `aspace` is a live user root built by `new_for_user`; the
         // identity map is up (we are running with paging active).

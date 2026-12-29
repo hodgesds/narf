@@ -25,7 +25,7 @@ use core::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use narf_input::hid_device::{self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 use crate::hidraw::{
     hidiocgfeature, hidiocginput, hidiocgoutput, hidiocgrawname, hidiocgrawphys, hidiocgrawuniq,
@@ -90,7 +90,8 @@ impl Default for Fake {
 #[async_trait]
 impl HidTransport for Fake {
     async fn output_report(&self, data: &[u8]) -> Result<usize, HidIoError> {
-        self.outputs.lock().push(data.to_vec());
+        // This runs in the driver's domain, and the test reads it outside.
+        with_shared_alloc(|| self.outputs.lock().push(data.to_vec()));
         let scripted = *self.output_result.lock();
         scripted.unwrap_or(Ok(data.len()))
     }
@@ -102,7 +103,7 @@ impl HidTransport for Fake {
         kind: ReportType,
         set: bool,
     ) -> Result<usize, HidIoError> {
-        self.requests.lock().push((id, buf.to_vec(), kind, set));
+        with_shared_alloc(|| self.requests.lock().push((id, buf.to_vec(), kind, set)));
         let scripted = *self.raw_result.lock();
         if let Some(r) = scripted {
             return r;
