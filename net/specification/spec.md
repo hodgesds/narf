@@ -1121,10 +1121,11 @@ Admin is deliberately separate from Rx/Tx: a stack daemon needs Rx+Tx but
 usually not Admin. `AdminHandle` binds the revocable authority to exactly one
 interface; every operation checks current cap validity before mutation.
 
-`set_primary_ipv4` replaces the transmit address and prefix under RTNL.
-It preserves secondary bindings and the primary's prefix-route policy,
-updates the connected routes for the affected prefixes, and leaves the
-gateway unchanged. A non-initial namespace stores its own loopback primary
+`set_primary_ipv4` replaces the first address and its prefix under RTNL
+(`devinet_ioctl`): the old one is deleted as any other (its secondary
+addresses go with it, see below), and the new one keeps its prefix-route
+policy. It updates the connected routes for the affected prefixes, leaves the
+gateway unchanged and tells the listeners of RTNLGRP_IPV4_IFADDR. A non-initial namespace stores its own loopback primary
 through `LoopbackChange::SetPrimaryIpv4`.
 
 The legacy Linux-compatibility registry retains the `register_netdevice`
@@ -1466,9 +1467,12 @@ address removes only the kernel's own prefix route (metric 0,
 RTPROT_KERNEL), never another owner's route to the prefix
 (`fib_del_ifaddr`). For addresses sharing a prefix on one
 interface, the first address owns its kernel route and preferred source.
-Removing a secondary preserves that route. Removing the primary promotes
-the first remaining address in the same prefix, respecting its prefix-route
-flag. `RTM_NEWNEIGH`/`RTM_DELNEIGH` update IPv4 ARP or
+The others are secondary ones: they come behind all primary addresses and
+have IFA_F_SECONDARY in RTM_NEWADDR. Removing a secondary preserves the route.
+With the primary go the secondary ones of its prefix (RTM_DELADDR for each,
+theirs first), unless `net.ipv4.conf.{all,<dev>}.promote_secondaries` is set:
+then the first of them is the primary now (RTM_NEWADDR), respecting its
+prefix-route flag. `RTM_NEWNEIGH`/`RTM_DELNEIGH` update IPv4 ARP or
 IPv6 NDP state through the same interface-bound authority. IPv4 neighbours
 live in `arp_cache`, the table resolution uses: the RTM_GETNEIGH dump lists
 it with each entry's NUD state (NDA_LLADDR only for a valid entry,

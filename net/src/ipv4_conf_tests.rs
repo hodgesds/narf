@@ -363,3 +363,101 @@ fn a_namespace_starts_as_it_is_told() -> TestResult {
     }
 }
 kernel_test_in!("net/ipv4_conf", a_namespace_starts_as_it_is_told);
+
+/// `__inet_insert_ifa`, `__inet_del_ifa`: the first address of a prefix is the primary one.
+/// The others go with it, or the first of them takes its place by `promote_secondaries`,
+/// on a device and on the `lo` of a namespace. Who listens hears of each.
+fn the_secondary_addresses_follow_the_primary_one() -> TestResult {
+    const NET: u64 = 0x7636_00c1;
+    const DEV: &str = "v4conf-sec";
+    const NEW: u16 = rt::RTM_NEWADDR;
+    const DEL: u16 = rt::RTM_DELADDR;
+    const FLAG: u32 = rt::IFA_F_SECONDARY;
+    let run = |net: u64, dev: u32, iface: &str| {
+        let request = |host: u8, len: u8| {
+            let mut body = alloc::vec![AF_INET, len, 0, 0];
+            body.extend_from_slice(&dev.to_ne_bytes());
+            put(&mut body, rt::IFA_LOCAL, &[10, 78, 5, host]);
+            body
+        };
+        // The last byte of each address, and whether it is a secondary one.
+        let of = |m: &Vec<u8>| {
+            let local = attr(m, 8, rt::IFA_LOCAL)?;
+            Some((*local.last()?, word(m, 8, rt::IFA_FLAGS)? & FLAG != 0))
+        };
+        let shown = || {
+            let all = ask(
+                net,
+                rt::RTM_GETADDR,
+                rt::NLM_F_DUMP,
+                false,
+                &[AF_INET, 0, 0, 0, 0, 0, 0, 0],
+            );
+            let own = all
+                .iter()
+                .filter(|m| kind_of(m) == NEW && m[20..24] == dev.to_ne_bytes());
+            own.filter_map(of).collect::<Vec<(u8, bool)>>()
+        };
+        for (host, len) in [(1, 24), (2, 24), (3, 24), (4, 25)] {
+            if change(net, NEW, 0x600, &request(host, len)) != 0 {
+                return Err("an address was not taken");
+            }
+        }
+        if shown() != [(1, false), (4, false), (2, true), (3, true)] {
+            return Err("the primary addresses are not the first of their prefixes");
+        }
+        let _ = conf::write(net, Target::All, Key::PromoteSecondaries, 1);
+        let _ = change(net, DEL, 0, &request(1, 24));
+        let promoted = shown() == [(4, false), (2, false), (3, true)];
+        let _ = conf::write(net, Target::All, Key::PromoteSecondaries, 0);
+        if !promoted {
+            return Err("no secondary address was promoted");
+        }
+        let _ = change(net, DEL, 0, &request(2, 24));
+        if shown() != [(4, false)] {
+            return Err("a secondary address outlived the primary one");
+        }
+        let _ = change(net, DEL, 0, &request(4, 25));
+        let left = crate::ifaddr::iface_addrs(iface).len();
+        if shown().is_empty() && (iface == "lo" || left == 0) {
+            Ok(())
+        } else {
+            Err("an address is left")
+        }
+    };
+    with_devices(NET, [DEV], |net, [dev]| {
+        run(net, dev, DEV)?;
+        run(net, iface::LOOPBACK_IFINDEX, "lo")?;
+        // Of the messages of one request: the secondary ones go first.
+        for host in [1, 2, 3] {
+            iface::add_addr(DEV, [10, 78, 5, host], 24);
+        }
+        let mut body = alloc::vec![AF_INET, 24, 0, 0];
+        body.extend_from_slice(&dev.to_ne_bytes());
+        put(&mut body, rt::IFA_LOCAL, &[10, 78, 5, 1]);
+        let mut request = Vec::new();
+        request.extend_from_slice(&((16 + body.len()) as u32).to_ne_bytes());
+        request.extend_from_slice(&DEL.to_ne_bytes());
+        request.extend_from_slice(&rt::NLM_F_REQUEST.to_ne_bytes());
+        request.extend_from_slice(&[0; 8]);
+        request.extend_from_slice(&body);
+        let options = rt::ReplyOptions {
+            net_admin: true,
+            ..rt::ReplyOptions::default()
+        };
+        let result = rt::build_replies_and_notifications_in(net, &request, None, options);
+        let Ok((_, messages)) = result else {
+            return Err("the request is refused");
+        };
+        let last = |m: &(u32, Vec<u8>)| (kind_of(&m.1), attr(&m.1, 8, rt::IFA_LOCAL).map(|a| a[3]));
+        let heard: Vec<_> = messages.iter().map(last).collect();
+        if heard != [(DEL, Some(2)), (DEL, Some(3)), (DEL, Some(1))] {
+            return Err("not every address that went is told of");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv4_conf",
+    the_secondary_addresses_follow_the_primary_one
+);

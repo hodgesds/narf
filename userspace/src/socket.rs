@@ -5796,7 +5796,7 @@ impl FileOps for SocketFile {
                             .authorize_interface(&name, self.net_ns_id())
                             .map_err(map_admin_ioctl_error)?;
                         if addr == [0; 4] {
-                            admin.del_ipv4(iface.ipv4, ifreq_prefix(&iface)?)
+                            admin.clear_primary_ipv4(ifreq_prefix(&iface)?)
                         } else {
                             admin.set_primary_ipv4(addr, prefix)
                         }

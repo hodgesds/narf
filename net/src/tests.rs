@@ -6883,7 +6883,13 @@ fn smoke_iface_addr_connected_route_auto_installed() -> TestResult {
         return TestResult::Fail("removing a secondary deleted the primary's route");
     }
     iface_add_addr("eth0", secondary, 16);
-    crate::ifaddr::iface_del_addr("eth0", primary, 16);
+    {
+        use narf_lib::sysctl::ipv4_conf::{device, set_device, Key};
+        let old = device("eth0", Key::PromoteSecondaries);
+        set_device("eth0", Key::PromoteSecondaries, 1);
+        crate::ifaddr::iface_del_addr("eth0", primary, 16);
+        set_device("eth0", Key::PromoteSecondaries, old);
+    }
     if source() != Some(secondary) {
         return TestResult::Fail("retained address did not become the prefix source");
     }

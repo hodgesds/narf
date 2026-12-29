@@ -3015,7 +3015,7 @@ pub enum LoopbackChange {
     Link(bool),
     /// `__inet_insert_ifa` of `(address, prefix length)`.
     AddIpv4([u8; 4], u8),
-    /// `devinet_ioctl`: set the primary without promoting a secondary.
+    /// `devinet_ioctl`: put this one in the place of the first.
     SetPrimaryIpv4([u8; 4], u8),
     /// `inet_del_ifa` of `(address, prefix length)`.
     DelIpv4([u8; 4], u8),
@@ -3033,6 +3033,11 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
             crate::ifaddr::addr_memory()?
         }
         _ => ObjMemory::default(),
+    };
+    let promote = {
+        use narf_lib::sysctl::ipv4_conf::{all, device_in, Key};
+        let key = Key::PromoteSecondaries;
+        all(net_ns_id, key) != 0 || device_in(net_ns_id, "lo", key) != 0
     };
     let changed = {
         let mut g = NAMESPACE_LOOPBACKS.lock();
@@ -3058,21 +3063,21 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
                     return Ok(false);
                 }
                 if !lo.ipv4.is_empty() {
-                    lo.ipv4.remove(0);
+                    lo.delete_ipv4(0, promote);
                 }
                 lo.ipv4.retain(|a| a.addr != new);
                 let first = LoopbackAddr {
                     addr: new,
                     _memory: memory,
                 };
-                lo.ipv4.insert(0, first);
-                lo.entry.ipv4 = addr;
+                lo.place_ipv4(first);
+                lo.entry.ipv4 = lo.ipv4.first().map_or(addr, |a| a.addr.0);
                 true
             }
             LoopbackChange::DelIpv4(addr, prefix_len) => {
                 let at = lo.ipv4.iter().position(|a| a.addr == (addr, prefix_len));
                 if let Some(at) = at {
-                    lo.ipv4.remove(at);
+                    lo.delete_ipv4(at, promote);
                     lo.entry.ipv4 = lo.ipv4.first().map_or([0; 4], |a| a.addr.0);
                 }
                 at.is_some()
@@ -3110,14 +3115,53 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
     Ok(changed)
 }
 
+impl NamespaceLoopback {
+    /// `IFA_F_SECONDARY`: whether an address before the one at `at` is in its prefix.
+    pub(crate) fn is_secondary(&self, at: usize) -> bool {
+        let own = self.ipv4[at];
+        self.ipv4[..at].iter().any(|a| same_prefix(*a, own))
+    }
+}
+
+/// Whether two addresses with the lengths of their prefixes are in one.
+fn same_prefix(a: ([u8; 4], u8), b: ([u8; 4], u8)) -> bool {
+    let mask = crate::ifaddr::prefix_to_mask(a.1);
+    a.1 == b.1 && (u32::from_be_bytes(a.0) ^ u32::from_be_bytes(b.0)) & mask == 0
+}
+
 impl NamespaceLoopbackEntry {
-    /// `__inet_insert_ifa`: append unless the same address and prefix is
-    /// already there; the first address is the primary.
+    /// A secondary address goes to the end, a primary one behind the last primary one.
+    fn place_ipv4(&mut self, own: LoopbackAddr) {
+        let in_one = |at: usize, addr| {
+            let before = &self.ipv4[..at];
+            before.iter().any(|a| same_prefix(a.addr, addr))
+        };
+        let len = self.ipv4.len();
+        let at = if in_one(len, own.addr) {
+            len
+        } else {
+            let mut primary = (0..len).rev().filter(|&at| !in_one(at, self.ipv4[at].addr));
+            primary.next().map_or(0, |at| at + 1)
+        };
+        self.ipv4.insert(at, own);
+    }
+
+    /// `__inet_del_ifa`: the address at `at` goes, and unless `promote` is set the
+    /// secondary ones of its prefix with it.
+    fn delete_ipv4(&mut self, at: usize, promote: bool) {
+        let own = self.ipv4.remove(at).addr;
+        let primary = !self.ipv4[..at].iter().any(|a| same_prefix(a.addr, own));
+        if primary && !promote {
+            self.ipv4.retain(|a| !same_prefix(a.addr, own));
+        }
+    }
+
+    /// `__inet_insert_ifa`, unless the same address and prefix is already there.
     fn insert_ipv4(&mut self, addr: [u8; 4], prefix_len: u8, memory: ObjMemory) -> bool {
         if self.ipv4.iter().any(|a| a.addr == (addr, prefix_len)) {
             return false;
         }
-        self.ipv4.push(LoopbackAddr {
+        self.place_ipv4(LoopbackAddr {
             addr: (addr, prefix_len),
             _memory: memory,
         });
@@ -5670,27 +5714,30 @@ pub(crate) fn set_primary_ipv4(
         },
         memory,
     );
+    let first = crate::ifaddr::iface_primary_addr(&dev.name).map_or(addr, |first| first.addr.0);
     if let Some(entry) = IFACES.lock().as_mut().and_then(|ifaces| {
         ifaces
             .iter_mut()
             .find(|e| e.name == dev.name && e.net_ns_id == dev.net_ns_id)
     }) {
-        entry.ipv4 = addr;
+        entry.ipv4 = first;
     }
 }
 
-/// Remove an IPv4 address from the named interface. Removing the address
+/// Remove an IPv4 address from the named interface, and the secondary ones of its prefix
+/// with it ([`crate::ifaddr::iface_del_addr`]). Removing the address
 /// the stack sends from moves it to the next remaining address, or leaves
 /// the device with none.
 pub fn del_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
     crate::ifaddr::iface_del_addr(iface_name, crate::ipv4::Ipv4Addr(addr), prefix_len);
-    let next = crate::ifaddr::iface_primary_addr(iface_name).map_or([0; 4], |next| next.addr.0);
+    let left = crate::ifaddr::iface_addrs(iface_name);
+    let next = left.first().map_or([0; 4], |next| next.addr.0);
     let mut g = IFACES.lock();
     if let Some(entry) = g
         .as_mut()
         .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == iface_name))
     {
-        if entry.ipv4 == addr {
+        if entry.ipv4 == addr || !left.iter().any(|held| held.addr.0 == entry.ipv4) {
             entry.ipv4 = next;
         }
     }

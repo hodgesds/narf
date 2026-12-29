@@ -18,8 +18,7 @@ use super::netconf::{
 };
 use super::{
     build_newaddr, clear_multipart, frame_message, iface_name_for_index_in, ifindex_for_name_in,
-    multicast, push_rtattr, AddrInfo, AF_INET, EINVAL, ENODEV, NLMSG_HDRLEN, NLM_F_MULTI,
-    RTM_DELADDR,
+    multicast, push_rtattr, AF_INET, EINVAL, ENODEV, NLMSG_HDRLEN, NLM_F_MULTI, RTM_DELADDR,
 };
 use crate::iface::NetIfaceSnapshot;
 use crate::ip_output::IPV4_MIN_MTU;
@@ -148,17 +147,11 @@ fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
     let had_room = dev.name == "lo" || old.is_none_or(|old| old >= IPV4_MIN_MTU);
     if had_room && !has_room(dev) {
-        for address in crate::ifaddr::iface_addrs(name) {
-            let info = AddrInfo {
-                ifindex: dev.ifindex,
-                prefix_len: address.prefix_len,
-                addr: address.addr.0,
-                label: alloc::string::String::from(&*dev.ifname),
-            };
+        for info in super::addr4::held(net_ns_id, name, dev.ifindex, &dev.ifname) {
             let mut message = build_newaddr(&info, 0, 0);
             message[4..6].copy_from_slice(&RTM_DELADDR.to_ne_bytes());
             clear_multipart(&mut message);
-            crate::iface::del_addr(name, address.addr.0, address.prefix_len);
+            crate::iface::del_addr(name, info.addr, info.prefix_len);
             // `RTNLGRP_IPV4_IFADDR`.
             multicast(net_ns_id, 1 << (5 - 1), &message);
         }

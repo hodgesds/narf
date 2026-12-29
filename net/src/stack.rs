@@ -491,8 +491,20 @@ impl AdminHandle {
         self.validate_ipv4(addr, |_| true)?;
         let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         let memory = crate::ifaddr::addr_memory().map_err(AdminError::DeviceError)?;
+        let before = crate::netlink_route::addr4::Snapshot::of(&dev);
         crate::iface::set_primary_ipv4(&dev, addr, prefix_len, memory);
         crate::route::address_added(&self.iface_name);
+        crate::netlink_route::addr4::replaced(&dev, &before);
+        Ok(())
+    }
+
+    /// `devinet_ioctl`, SIOCSIFADDR of 0.0.0.0: the first address of the device goes.
+    pub fn clear_primary_ipv4(&self, prefix_len: u8) -> Result<(), AdminError> {
+        let _rtnl = crate::rtnl::rtnl_lock();
+        let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
+        let before = crate::netlink_route::addr4::Snapshot::of(&dev);
+        self.del_ipv4(dev.ipv4, prefix_len)?;
+        crate::netlink_route::addr4::replaced(&dev, &before);
         Ok(())
     }
 
