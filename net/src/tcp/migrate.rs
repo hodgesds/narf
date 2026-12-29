@@ -55,7 +55,7 @@ fn take_over(heirs: &[Shared], child: &Shared, from: u32, queue: &[u32]) -> bool
             mib::count(&l, Mib::MigrateReqFailure, 1);
             return false;
         }
-        let mut c = child.lock();
+        let mut c = child.lock_nested(1);
         if c.parent_listener != Some(from) {
             // Accepted or ended meanwhile.
             return true;

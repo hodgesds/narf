@@ -263,7 +263,8 @@ impl Signal {
     pub(crate) fn raise(&self) {
         self.count
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        if let Some(waker) = self.waker.lock().take() {
+        let waker = self.waker.lock().take();
+        if let Some(waker) = waker {
             waker.wake();
         }
     }

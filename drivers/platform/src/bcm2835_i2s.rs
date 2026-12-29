@@ -64,6 +64,7 @@ use core::fmt::Write as _;
 
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::SleepingLock;
 
 /// The devicetree compatible (BCM2835 through BCM2711).
 pub const COMPATIBLE: &str = "brcm,bcm2835-i2s";
@@ -309,7 +310,8 @@ pub struct I2s<I: I2sIo> {
     /// provider. Held unprepared until a master-mode
     /// stream starts.
     clock: Option<narf_clk::Clock>,
-    state: IrqSafeSpinLock<State>,
+    /// Held while the clock is prepared, which may sleep.
+    state: SleepingLock<State>,
 }
 
 impl<I: I2sIo> I2s<I> {
@@ -317,7 +319,7 @@ impl<I: I2sIo> I2s<I> {
         Self {
             io,
             clock,
-            state: IrqSafeSpinLock::new(State::default()),
+            state: SleepingLock::new(State::default()),
         }
     }
 

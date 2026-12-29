@@ -128,9 +128,11 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
 }
 
 /// Test code runs on the same stacks but is not shipped behaviour; it is
-/// left out of the budget.
+/// left out of the budget. So is the checker of lock orders, which only checked
+/// kernels have: every lock calls it there.
 fn is_test(name: &str) -> bool {
     name.contains("::tests::")
+        || name.contains("narf_lib::lockdep::")
         || name.contains("_tests::")
         || name.contains("::test::")
         || name.contains("smoke_")

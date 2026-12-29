@@ -2424,9 +2424,8 @@ async fn rndis_notif_pump(idx: usize) {
 /// stricter-than-spec liveness check (the spec only
 /// requires a keepalive after an idle period), safe because
 /// `KEEPALIVE` is idempotent and must be answered in
-/// RNDIS-data-initialized. Uses the async exchange directly
-/// — this task runs inside the executor, where the sync
-/// [`send_keepalive`] trampoline's `block_on` would panic.
+/// RNDIS-data-initialized. Uses the async exchange directly,
+/// so that other tasks run while it waits.
 async fn rndis_keepalive_pump(idx: usize) {
     loop {
         narf_time::sleep_ms(RNDIS_KEEPALIVE_INTERVAL_MS).await;
@@ -2510,13 +2509,13 @@ pub fn send_frame(idx: usize, eth_frame: &[u8]) -> Result<usize, RndisError> {
         (dev.slot_id, dev.bulk_out_dci, dev.max_frame_size)
     };
     let frame = rndis_tx_frame(eth_frame, max_frame_size)?;
-    // The net stack's `SendFn` is sync — bridge to the now-async
-    // bulk_out via block_on. Safe here because the trampoline is
-    // called from netstack TX paths that are not themselves inside
-    // an executor poll.
+    // The net stack's `SendFn` is sync — bridge to the async
+    // bulk_out. The caller may be a task's poll.
     let c = controller_of(idx).ok_or(RndisError::NoController)?;
     let outcome =
-        narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, &frame).await });
+        narf_scheduler::block_on_any(
+            async move { c.bulk_out(slot_id, bulk_out_dci, &frame).await },
+        );
     match outcome {
         Ok(n) => Ok(n),
         Err(_) => Err(RndisError::Transfer),
@@ -2559,7 +2558,9 @@ pub fn send_frames_batched(idx: usize, frames: &[&[u8]]) -> Result<usize, RndisE
     )?;
     let c = controller_of(idx).ok_or(RndisError::NoController)?;
     let outcome =
-        narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, &batch).await });
+        narf_scheduler::block_on_any(
+            async move { c.bulk_out(slot_id, bulk_out_dci, &batch).await },
+        );
     match outcome {
         Ok(n) => Ok(n),
         Err(_) => Err(RndisError::Transfer),
@@ -2583,7 +2584,7 @@ pub fn recv_frames(idx: usize, scratch: &mut [u8]) -> Result<Vec<&[u8]>, RndisEr
     };
     let c = controller_of(idx).ok_or(RndisError::NoController)?;
     let outcome =
-        narf_scheduler::block_on(async { c.bulk_in(slot_id, bulk_in_dci, scratch).await });
+        narf_scheduler::block_on_any(async { c.bulk_in(slot_id, bulk_in_dci, scratch).await });
     match outcome {
         Ok(n) => {
             let mut frames: Vec<&[u8]> = Vec::new();
@@ -2657,11 +2658,10 @@ async fn send_keepalive_async(idx: usize) -> Result<(), RndisError> {
 }
 
 /// Issue a `KEEPALIVE` on the control channel and wait for its
-/// completion. Called from non-executor contexts (same
-/// `block_on` contract as [`send_frame`]); the keepalive pump
-/// calls [`send_keepalive_async`] directly instead.
+/// completion. For synchronous callers; the keepalive pump
+/// awaits [`send_keepalive_async`] instead.
 pub fn send_keepalive(idx: usize) -> Result<(), RndisError> {
-    narf_scheduler::block_on(send_keepalive_async(idx))
+    narf_scheduler::block_on_any(send_keepalive_async(idx))
 }
 
 /// Detach hook for a slot: tombstone every RNDIS record bound

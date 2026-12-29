@@ -2166,8 +2166,8 @@ NETDEV_CHANGENAME (NARF has no rename) and driver rebinds
 `RtnlGuard` (`rtnl_unlock` on drop), with `rtnl_trylock`,
 `rtnl_is_locked`, `rtnl_is_held` (`lockdep_rtnl_is_held`) and
 `assert_rtnl` (`ASSERT_RTNL`). It masks no interrupts, so driver ops may
-wait on hardware under it; a waiter yields its stackful task
-(`cooperative_yield`) or runs the sleep pumps, and the holder keeps
+wait on hardware under it; a waiter lets the holder go on
+(`device_lock::wait_for_holder`), and the holder keeps
 `sleep_pumps::block_nested()` for the hold. It is re-entrant for its owner
 (the current task, else the CPU), and must not be taken under an
 `IrqSafeSpinLock` or from an interrupt handler. The MACsec core

@@ -67,7 +67,7 @@ use narf_capabilities::{Cap, Write};
 use narf_drivers_storage_core::sd_proto::Csd;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use card::{SdCardInfo, SdCmd, SdResponse, SlotState};
 use cmd::{build_sd_cmd_frame, CmdBuf};
@@ -104,8 +104,9 @@ const RTSX_BAR: u8 = 0;
 
 // ── Driver global state ───────────────────────────────────────────
 
-/// Global RTSX controller instance (first probed device).
-static RTSX: IrqSafeSpinLock<Option<RtsxController>> = IrqSafeSpinLock::new(None);
+/// Global RTSX controller instance (first probed device). Kept locked across
+/// whole commands and card identification.
+static RTSX: DeviceLock<Option<RtsxController>> = DeviceLock::new(None);
 
 /// How many RTSX devices have been successfully probed.
 static PROBE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

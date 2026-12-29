@@ -144,8 +144,11 @@ fn smoke_coredump_metadata_batches_writes_and_retries_short_writes() -> TestResu
         &notes,
     )
     .is_err()
-        || *full.bytes.lock() != *short.bytes.lock()
     {
+        return TestResult::Fail("a sink of short writes was refused");
+    }
+    let written = short.bytes.lock().clone();
+    if *full.bytes.lock() != written {
         return TestResult::Fail("short metadata writes did not preserve every byte");
     }
     TestResult::Pass

@@ -3360,7 +3360,7 @@ pub fn set_backlog(id: u32, backlog: usize) {
 fn accept_child_live(listen_id: u32, child_id: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     let child = lookup_tcb(child_id)?;
     let live = {
-        let t = child.lock();
+        let t = child.lock_nested(1);
         t.parent_listener == Some(listen_id) && t.state != TcpState::Closed
     };
     live.then_some(child)
@@ -3379,7 +3379,7 @@ pub fn accept(listen_id: u32) -> Result<Option<u32>, ()> {
         if let Some(child) = accept_child_live(listen_id, child_id) {
             // Ownership passes to the accepting socket: listener
             // teardown must no longer purge this connection.
-            child.lock().parent_listener = None;
+            child.lock_nested(1).parent_listener = None;
             return Ok(Some(child_id));
         }
     }
@@ -9052,7 +9052,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<u32> 
     };
     let mut l = listen_arc.lock();
     if l.state == TcpState::Listen && !l.listen_stopped {
-        let mut child = arc.lock();
+        let mut child = arc.lock_nested(1);
         // The SYN-queue slot is free for the next SYN. The child of a SYN
         // cookie never had one.
         if let Some(young) = child.take_syn_charge() {

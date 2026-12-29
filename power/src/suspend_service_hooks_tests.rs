@@ -832,8 +832,8 @@ fn smoke_hook_missing_blob_is_first_class() -> TestResult {
     {
         return TestResult::Fail("late hook did not receive Missing for both modes");
     }
-    let present_outcomes = present.outcomes.lock();
-    if present_outcomes[0] != "image:restored:2" {
+    drop(late_outcomes);
+    if present.outcomes.lock()[0] != "image:restored:2" {
         return TestResult::Fail("present hook did not receive its restored blob");
     }
     if report.entries.len() != 2 {
