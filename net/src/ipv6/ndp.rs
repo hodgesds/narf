@@ -30,8 +30,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::sysctl::ipv6::{all, device, device_in, Key};
 use narf_lib::sysctl::neigh6::{self, Gc, Stat, Var, ND};
 
@@ -361,7 +362,7 @@ struct NeighUpdate {
     create: bool,
 }
 
-static NEIGH: IrqSafeSpinLock<TcbVec<NamespacedNeigh>> = IrqSafeSpinLock::new(TcbVec::new());
+static NEIGH: IrqSafeSpinLock<TcbChunks<NamespacedNeigh>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 fn now_ns() -> u64 {
     narf_scheduler::narf_time::monotonic_ns()
@@ -380,15 +381,18 @@ const FLUSH_NS: u64 = 5_000_000_000;
 /// nobody entered to stay (`exempt_from_gc`). Above its `gc_thresh2` now and then, and at
 /// `gc_thresh3` always, those go that did not answer, and those that have not changed for some
 /// seconds and wait for nothing (`neigh_forced_gc`). Returns those that went, for the caller to
-/// pass to [`lost`] once the table is unlocked, or `None` if there is no room: none could go,
-/// and the new one is refused.
+/// pass to [`lost`] once the table is unlocked, or `None` if there is no room: none could go
+/// or there is no memory, and the new one is refused.
 #[must_use]
 fn make_room(
-    table: &mut narf_lib::tcb_arena::TcbVec<NamespacedNeigh>,
+    table: &mut TcbChunks<NamespacedNeigh>,
     net_ns_id: u64,
     now_ns: u64,
-) -> Option<Vec<NamespacedNeigh>> {
-    let mut gone = Vec::new();
+) -> Option<TcbChunks<NamespacedNeigh>> {
+    let mut gone = TcbChunks::new();
+    if table.try_reserve_one().is_err() {
+        return None;
+    }
     let (second, third) = (
         ND.threshold(net_ns_id, Gc::Thresh2),
         ND.threshold(net_ns_id, Gc::Thresh3),
@@ -433,7 +437,7 @@ fn make_room(
 /// `neigh_destroy`: neighbours left the table for another, and the packets
 /// that wait for them leave with them. Their senders are not told: this runs in the middle
 /// of somebody else's packet.
-fn lost(gone: Vec<NamespacedNeigh>) {
+fn lost(gone: TcbChunks<NamespacedNeigh>) {
     tell_gone(&gone);
     for e in gone {
         crate::ipv6_stack::drop_pending6(e.net_ns_id, e.neigh.iface, e.neigh.ip);
@@ -441,7 +445,7 @@ fn lost(gone: Vec<NamespacedNeigh>) {
 }
 
 /// `neigh_cleanup_and_release`: listeners are told of those that went.
-fn tell_gone(gone: &[NamespacedNeigh]) {
+fn tell_gone(gone: &TcbChunks<NamespacedNeigh>) {
     for e in gone {
         neigh_event::tell(&e.event().gone());
     }
@@ -450,7 +454,7 @@ fn tell_gone(gone: &[NamespacedNeigh]) {
 /// Take the neighbours that `goes` picks out of the table, and tell of them.
 #[inline(never)]
 fn forget_where(goes: impl Fn(&NamespacedNeigh) -> bool) {
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     NEIGH.lock().retain(|e| {
         let stays = !goes(e);
         if !stays {
@@ -500,7 +504,7 @@ pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
 /// Whether there was room for `entry`.
 fn enter(net_ns_id: u64, entry: Neigh) -> bool {
     let now = now_ns();
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     let (iface, ip, mac) = (entry.iface.clone(), entry.ip, entry.mac);
     {
         let mut g = NEIGH.lock();
@@ -547,7 +551,7 @@ fn enter(net_ns_id: u64, entry: Neigh) -> bool {
 fn neigh_update_in(net_ns_id: u64, iface: &str, ip: [u8; 16], up: NeighUpdate) -> bool {
     let now = now_ns();
     ND.add_stat(net_ns_id, Stat::Lookups, 1);
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     let mut ends = 0;
     let (resolved, event) = {
         let mut g = NEIGH.lock();
@@ -620,7 +624,7 @@ pub(crate) enum Resolution {
 /// `Incomplete` unless it is being asked for already.
 pub(crate) fn begin_resolution(net_ns_id: u64, iface: &str, ip: [u8; 16]) -> Resolution {
     let now = now_ns();
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     let begun = {
         let mut g = NEIGH.lock();
         if let Some(e) = g.iter_mut().find(|e| e.is(net_ns_id, iface, &ip)) {
@@ -718,12 +722,14 @@ pub fn neigh_list() -> Vec<Neigh> {
 /// somebody has looked since.
 pub fn neigh_list_in(net_ns_id: u64) -> Vec<Neigh> {
     let now = now_ns();
-    NEIGH
-        .lock()
-        .iter()
-        .filter(|e| e.net_ns_id == net_ns_id)
-        .map(|e| e.shown(now))
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || NEIGH.lock(),
+        |neighs| neighs.len(),
+        |neighs, listed| {
+            let here = neighs.iter().filter(|e| e.net_ns_id == net_ns_id);
+            listed.extend(here.map(|e| e.shown(now)));
+        },
+    )
 }
 
 /// The neighbours of namespace `net_ns_id`.
@@ -751,7 +757,7 @@ pub(crate) fn neigh_list_from(
     let now = now_ns();
     let neighs = NEIGH.lock();
     let from = last.map_or(0, |last| {
-        behind(&neighs, index, |e| {
+        behind(neighs.iter(), index, |e| {
             e.net_ns_id == net_ns_id && e.neigh.ip == last
         })
     });
@@ -902,7 +908,7 @@ pub(crate) fn gc_pass(now_ns: u64) -> bool {
         *held.entry(e.net_ns_id).or_insert(0) += 1;
     }
     held.retain(|net_ns_id, n| *n >= ND.threshold(*net_ns_id, Gc::Thresh1));
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     if !held.is_empty() {
         g.retain(|e| {
             let stays = match e.neigh.state {
@@ -953,22 +959,25 @@ pub fn routers() -> Vec<DefaultRouter> {
 }
 
 pub fn routers_in(net_ns_id: u64) -> Vec<DefaultRouter> {
-    ROUTERS
-        .lock()
-        .iter()
-        .filter(|e| e.net_ns_id == net_ns_id)
-        .map(|e| e.router.clone())
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || ROUTERS.lock(),
+        |routers| routers.len(),
+        |routers, listed| {
+            let here = routers.iter().filter(|e| e.net_ns_id == net_ns_id);
+            listed.extend(here.map(|e| e.router.clone()));
+        },
+    )
 }
 
 pub(super) fn router_upsert_in(net_ns_id: u64, r: DefaultRouter) {
-    let mut g = ROUTERS.lock();
+    let mut g = lock_with_spare(|| ROUTERS.lock(), 1);
     if let Some(e) = g
         .iter_mut()
         .find(|e| e.net_ns_id == net_ns_id && e.router.iface == r.iface && e.router.addr == r.addr)
     {
         e.router.deadline_ns = r.deadline_ns;
-    } else {
+    } else if g.try_reserve(1).is_ok() {
+        // Without memory for it the next advertisement brings it again.
         g.push(NamespacedRouter {
             net_ns_id,
             router: r,

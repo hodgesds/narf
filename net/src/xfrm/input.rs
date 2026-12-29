@@ -123,6 +123,42 @@ pub fn current() -> SecPath {
     unsafe { *p }
 }
 
+/// The SAs of a security path, by [`XfrmState::serial`]: what `secpath_equal`
+/// compares.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SecPathSas {
+    serials: [u64; XFRM_MAX_DEPTH],
+    len: usize,
+}
+
+/// The SAs that the packet being received on this CPU came through.
+pub(crate) fn current_sas() -> SecPathSas {
+    let mut sas = SecPathSas::default();
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    let p = CURRENT[cpu].load(Ordering::Relaxed);
+    if !p.is_null() {
+        // SAFETY: as in `current`.
+        let entries = unsafe { &*p }.entries();
+        for (serial, entry) in sas.serials.iter_mut().zip(entries) {
+            *serial = entry.serial;
+        }
+        sas.len = entries.len();
+    }
+    sas
+}
+
+/// Run `receive` for a packet that came through the SAs `serials`.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn with_sas<R>(serials: &[u64], receive: impl FnOnce() -> R) -> R {
+    let mut sp = SecPath::default();
+    for (entry, serial) in sp.xvec.iter_mut().zip(serials) {
+        entry.serial = *serial;
+        sp.len += 1;
+    }
+    let _scope = SecPathScope::enter(&mut sp);
+    receive()
+}
+
 pub(super) fn set_verified(n: usize) {
     let cpu = current_cpu().min(MAX_CPUS - 1);
     let p = CURRENT[cpu].load(Ordering::Relaxed);

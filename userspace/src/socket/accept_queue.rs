@@ -16,9 +16,7 @@
 //! The backlog of a listener is for these connections and those from other hosts together,
 //! so the listener in the stack counts them too (`narf_net::tcp::backlog`).
 
-use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::POLL_IN;
@@ -26,6 +24,7 @@ use narf_lib::readiness::Readiness;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use narf_lib::sysctl::tcp::Tunables;
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 use narf_net::netlink_diag::DiagRequest;
 use narf_net::tcp::backlog::{self, Waiting, WithinHost};
 use narf_net::tcp::defer::secs_to_retrans;
@@ -85,9 +84,11 @@ pub(super) struct HalfOpen {
 /// Those of [`HalfOpen::orphan`] whose client has sent something: it is reset, as with every
 /// connection that is closed before `accept` returned it. And the listeners that a timer has
 /// looked at.
-static TO_RESET: IrqSafeSpinLock<Vec<Arc<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
+static TO_RESET: IrqSafeSpinLock<TcbChunks<Arc<SocketFile>>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 /// Those which have been reset: they leave the queue of their listener.
-static TO_FORGET: IrqSafeSpinLock<Vec<Arc<HalfOpen>>> = IrqSafeSpinLock::new(Vec::new());
+static TO_FORGET: IrqSafeSpinLock<TcbChunks<Arc<HalfOpen>>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 static RESET_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(reset_work));
 
 /// Let go of `socket` in a work. The last reference to a socket ends it, and its network
@@ -415,7 +416,7 @@ impl Child {
 /// are established (`icsk_accept_queue`); the others wait beside.
 #[derive(Debug)]
 pub(super) struct AcceptQueue {
-    children: VecDeque<Child>,
+    children: TcbQueue<Child>,
     /// Whether there may be half-open ones.
     deferring: bool,
     /// How many there are, which the listener in the stack knows too.
@@ -425,7 +426,7 @@ pub(super) struct AcceptQueue {
 impl Default for AcceptQueue {
     fn default() -> Self {
         Self {
-            children: VecDeque::new(),
+            children: TcbQueue::new(),
             deferring: false,
             within: TcbArc::new(WithinHost::default()),
         }
@@ -535,7 +536,7 @@ impl AcceptQueue {
 
     /// `inet_csk_listen_stop`: what was not accepted is reset.
     pub(super) fn clear(&mut self) {
-        for child in self.children.drain(..) {
+        for child in core::mem::take(&mut self.children) {
             match child.half_open {
                 Some(half_open) if half_open.turn().is_none() => half_open.leave(child.socket),
                 Some(half_open) => half_open.within.removed(),

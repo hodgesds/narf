@@ -124,7 +124,8 @@ struct Reservation {
     owner: Weak<SocketFile>,
 }
 
-static RESERVATIONS: IrqSafeSpinLock<Vec<Reservation>> = IrqSafeSpinLock::new(Vec::new());
+static RESERVATIONS: IrqSafeSpinLock<TcbChunks<Reservation>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 /// Take `port` at `addr` for `sock` (`udp_lib_get_port`).
 pub(super) fn reserve(sock: &Arc<SocketFile>, port: u16, addr: BindAddr) -> Result<(), SockError> {

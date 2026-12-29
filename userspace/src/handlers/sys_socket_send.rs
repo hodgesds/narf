@@ -98,6 +98,9 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
         crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock) => {
             socket_send_would_block(ctx, fd, flags, sock.as_ref(), resumed);
         }
+        crate::socket::SocketOpResult::Err(crate::socket::SockError::Restart) => {
+            handler_sys_read::restart_read(ctx);
+        }
         crate::socket::SocketOpResult::Err(e) => {
             // A broken-pipe send raises SIGPIPE to the sender unless MSG_NOSIGNAL
             // is set, matching Linux sk_stream_error (net/core/stream.c:194) and
@@ -469,6 +472,9 @@ pub(super) fn message_write(
         crate::socket::SocketOpResult::Ok(n) => ctx.set_return(SyscallReturn::ok(n)),
         crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock) => {
             socket_send_would_block(ctx, fd, 0, sock, resumed);
+        }
+        crate::socket::SocketOpResult::Err(crate::socket::SockError::Restart) => {
+            handler_sys_read::restart_read(ctx);
         }
         crate::socket::SocketOpResult::Err(e) => {
             if e == crate::socket::SockError::Pipe && sock.epipe_raises_sigpipe() {

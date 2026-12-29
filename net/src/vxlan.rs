@@ -426,8 +426,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbSet;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
@@ -493,7 +494,7 @@ struct VxlanDev {
     local6: Option<[u8; 16]>,
     remote6: Option<[u8; 16]>,
     vnifilter: bool,
-    vni_list: TcbVec<u32>,
+    vni_list: TcbSet<u32>,
     gbp: bool,
     label: u32,
 }
@@ -692,7 +693,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     iface::set_link_metadata(&name, true, None, None);
     {
-        let mut g = DEVS.lock();
+        let mut g = lock_with_spare(|| DEVS.lock(), 1);
         g.push(VxlanDev {
             id,
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
@@ -721,11 +722,14 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
 /// moves to another namespace, goes with it (`vxlan_handle_lowerdev_unregister`).
 fn vxlan_netdevice_event(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
     if event == netdev_notifier::NETDEV_UNREGISTER && active() {
-        let names: Vec<String> = {
-            let devs = DEVS.lock();
-            let on_it = devs.iter().filter(|d| d.link == info.dev.uid);
-            on_it.map(|d| String::from(d.name.as_str())).collect()
-        };
+        let names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+            || DEVS.lock(),
+            |devs| devs.len(),
+            |devs, names| {
+                let on_it = devs.iter().filter(|d| d.link == info.dev.uid);
+                names.extend(on_it.map(|d| String::from(d.name.as_str())));
+            },
+        );
         for name in names {
             if let Some(dev) = iface::lookup(&name) {
                 rtmsg_ifinfo(dev.net_ns_id, &name, RTM_DELLINK);
@@ -768,11 +772,14 @@ fn vxlan_dellink(name: &str) -> Result<(), i32> {
 /// `vxlan_exit_rtnl`: the devices that send in network namespace `net_ns_id`
 /// go with it, wherever they are.
 pub(crate) fn netns_exit(net_ns_id: u64) {
-    let names: Vec<String> = {
-        let devs = DEVS.lock();
-        let here = devs.iter().filter(|d| d.net_ns_id == net_ns_id);
-        here.map(|d| String::from(d.name.as_str())).collect()
-    };
+    let names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, names| {
+            let here = devs.iter().filter(|d| d.net_ns_id == net_ns_id);
+            names.extend(here.map(|d| String::from(d.name.as_str())));
+        },
+    );
     for name in names {
         if let Some(dev) = iface::lookup(&name) {
             rtmsg_ifinfo(dev.net_ns_id, &name, RTM_DELLINK);
@@ -1052,9 +1059,7 @@ pub fn vxlan_fdb_dump(name: &str) -> Vec<([u8; 6], [u8; 4], bool)> {
 pub fn vxlan_vni_add(name: &str, vni: u32) -> Result<(), i32> {
     let mut g = DEVS.lock();
     let dev = g.iter_mut().find(|d| d.name == name).ok_or(ENODEV)?;
-    if !dev.vni_list.contains(&vni) {
-        dev.vni_list.push(vni);
-    }
+    dev.vni_list.insert(vni);
     Ok(())
 }
 
@@ -1064,14 +1069,17 @@ pub fn vxlan_tick(now_ms: u64) {
     if !active() {
         return;
     }
-    let tables: Vec<_> = DEVS
-        .lock()
-        .iter()
-        .map(|d| {
-            let name = String::from(d.name.as_str());
-            (name, d.fdb.clone(), u64::from(d.params.ageing) * 1000)
-        })
-        .collect();
+    let tables = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, tables| {
+            let of_each = devs.iter().map(|d| {
+                let name = String::from(d.name.as_str());
+                (name, d.fdb.clone(), u64::from(d.params.ageing) * 1000)
+            });
+            tables.extend(of_each);
+        },
+    );
     for (name, fdb, ageing_ms) in tables {
         fdb.age(now_ms, ageing_ms, |mac, entry| {
             vxlan_fdb_notify(&name, mac, entry.dst, FdbChange::Aged);

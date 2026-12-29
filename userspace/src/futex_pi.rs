@@ -50,12 +50,12 @@ use crate::handlers::{
 use crate::task::with_task_ref;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use core::task::Waker;
 use narf_lib::errno::{EAGAIN, EDEADLK, EFAULT, EINVAL, EPERM, ESRCH};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tcb_map::TcbChunks;
 
 mod requeue_tests;
 
@@ -80,7 +80,7 @@ struct Links {
     /// `futex_state == FUTEX_STATE_DEAD`: nobody may attach to this task.
     dead: bool,
     /// `pi_state_list`: the contended futexes it owns.
-    owned: Vec<Arc<PiFutex>>,
+    owned: TcbChunks<Arc<PiFutex>>,
     /// The futex that its FUTEX_LOCK_PI is attached to. While it is among the
     /// waiters there, this is `pi_blocked_on`.
     locking: Option<Arc<PiFutex>>,
@@ -93,7 +93,7 @@ impl TaskPi {
         Self {
             links: IrqSafeSpinLock::new(Links {
                 dead: false,
-                owned: Vec::new(),
+                owned: TcbChunks::new(),
                 locking: None,
                 requeue: None,
             }),
@@ -154,7 +154,8 @@ pub(crate) fn top_waiter_priority(task: u64) -> u8 {
     let futexes = with_links(task, |links| {
         // A lock that was handed to it just now is not among the owned yet.
         let locking = links.locking.iter();
-        locking.chain(&links.owned).cloned().collect::<Vec<_>>()
+        let futexes = locking.chain(&links.owned);
+        futexes.cloned().collect::<TcbChunks<_>>()
     });
     let top = |futex: &Arc<PiFutex>| {
         let state = futex.state.lock();
@@ -184,7 +185,7 @@ struct State {
     /// the first waiter to take it.
     holder: Option<u64>,
     /// By priority, and then in the order in which they came.
-    waiters: Vec<Waiter>,
+    waiters: TcbChunks<Waiter>,
 }
 
 struct Waiter {
@@ -268,7 +269,7 @@ impl Handle {
                     attached: 0,
                     owner: None,
                     holder: None,
-                    waiters: Vec::new(),
+                    waiters: TcbChunks::new(),
                 }),
             };
             (0, Arc::new(futex))

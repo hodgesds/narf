@@ -12,14 +12,14 @@ use super::{
 };
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::net::{Ipv4Addr, SocketAddr};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_net::reuseport::{self, Candidate, Packet};
+use narf_lib::tcb_map::TcbChunks;
+use narf_net::reuseport::{self, Packet};
 
 /// The listening sockets by (network namespace, address, port): several with
-/// SO_REUSEPORT, or bound to different devices.
-pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), Vec<Arc<SocketFile>>>;
+/// SO_REUSEPORT, or bound to different devices. That may be any number.
+pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), TcbChunks<Arc<SocketFile>>>;
 
 /// A connection within the host that looks for its listener.
 #[derive(Clone, Copy, Debug)]
@@ -38,7 +38,7 @@ impl Arriving {
         listeners: &IrqSafeSpinLock<Option<ListenerMap<A>>>,
         (addr, exact): (A, bool),
         serves: fn(&SockOptions) -> bool,
-        found: &mut Vec<Candidate<Arc<SocketFile>>>,
+        found: &mut Candidates,
     ) {
         let listeners = listeners.lock();
         let on_port = listeners
@@ -60,7 +60,7 @@ impl Arriving {
     }
 
     /// The one of `found` that takes it, as the SYN that it stands for.
-    fn choose(&self, found: Vec<Candidate<Arc<SocketFile>>>) -> Option<Arc<SocketFile>> {
+    fn choose(&self, found: Candidates) -> Option<Arc<SocketFile>> {
         const SYN: [u8; 2] = [5 << 4, 2];
         let (src, dst) = (self.from.ip().to_canonical(), self.to.ip().to_canonical());
         let mut header = [0; 20];
@@ -88,7 +88,7 @@ impl Arriving {
 pub(super) fn listener4(ip: u32, conn: &Arriving) -> Option<Arc<SocketFile>> {
     let mapped = |ip: u32| Ipv4Addr::from(ip).to_ipv6_mapped().octets();
     let serves4 = |options: &SockOptions| !options.ipv6_v6only;
-    let mut found = Vec::new();
+    let mut found = Candidates::new();
     for (ip, exact) in [(ip, true), (0, false)] {
         conn.look_on(&INET_LISTENERS, (ip, exact), |_| true, &mut found);
         conn.look_on(&INET6_LISTENERS, (mapped(ip), exact), serves4, &mut found);
@@ -99,7 +99,7 @@ pub(super) fn listener4(ip: u32, conn: &Arriving) -> Option<Arc<SocketFile>> {
 
 /// `inet6_lookup_listener`: the listener for an IPv6 connection to `ip`.
 pub(super) fn listener6(ip: [u8; 16], conn: &Arriving) -> Option<Arc<SocketFile>> {
-    let mut found = Vec::new();
+    let mut found = Candidates::new();
     for on in [(ip, true), ([0; 16], false)] {
         conn.look_on(&INET6_LISTENERS, on, |_| true, &mut found);
     }

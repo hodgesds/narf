@@ -31,7 +31,9 @@ use narf_filesystem::{FsError, NewDirAttrs};
 
 use super::dir::{check_dir_entry, ftype, rec_len_from_disk, splice};
 use super::htree::{self, DxRoot};
-use super::inode::{Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
+use super::inode::{
+    Inode, InodeTime, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
+};
 use super::metadata_csum;
 use super::node::Ext2Node;
 use super::superblock::compat;
@@ -55,6 +57,24 @@ fn ftype_for_mode(mode: u16) -> u8 {
 /// it, as the fake one of a `dx_node` does.
 fn first_record_fills(block: &[u8]) -> bool {
     rec_len_from_disk([block[4], block[5]]) as usize == block.len()
+}
+
+/// What a rename does besides moving the name.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RenameOpts {
+    /// `RENAME_NOREPLACE`.
+    pub(crate) noreplace: bool,
+    /// `RENAME_WHITEOUT`: the user and group of the whiteout.
+    pub(crate) whiteout: Option<(u32, u32)>,
+}
+
+/// One name of an exchange, and what it names.
+struct ExchangeSide<'a> {
+    dir_no: u32,
+    dir: Inode,
+    name: &'a [u8],
+    ino: u32,
+    inode: Inode,
 }
 
 /// `EXT4_LINK_MAX`.
@@ -1718,25 +1738,81 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         new_name: &[u8],
         noreplace: bool,
     ) -> Result<(), FsError> {
-        self.retry_alloc(|| {
-            self.try_dir_rename(
-                old_parent_inode_no,
-                old_name,
-                new_parent_inode_no,
-                new_name,
-                noreplace,
-            )
-        })
+        let opts = RenameOpts {
+            noreplace,
+            whiteout: None,
+        };
+        self.dir_rename_with(
+            (old_parent_inode_no, old_name),
+            (new_parent_inode_no, new_name),
+            opts,
+        )
         .await
+    }
+
+    /// [`Self::dir_rename`] with every flag of [`RenameOpts`]. Each name comes
+    /// with the inode number of its directory.
+    pub(crate) async fn dir_rename_with(
+        &self,
+        old: (u32, &[u8]),
+        new: (u32, &[u8]),
+        opts: RenameOpts,
+    ) -> Result<(), FsError> {
+        self.retry_alloc(|| self.try_dir_rename(old, new, opts))
+            .await
+    }
+
+    /// `ext4_whiteout_for_rename`: a whiteout `owner`'s, in the directory
+    /// `parent`, which no name leads to yet.
+    async fn new_whiteout(
+        &self,
+        parent: &Inode,
+        owner: (u32, u32),
+        now: InodeTime,
+    ) -> Result<u32, FsError> {
+        let ino = self.alloc_inode().await?;
+        let mut inode = Inode::new_whiteout();
+        (inode.uid, inode.gid) = owner;
+        inode.set_atime(now);
+        inode.touch_ctime_mtime(now);
+        self.stamp_new_inode(&mut inode, parent, now);
+        if let Err(error) = self.write_new_inode(ino, &inode).await {
+            let _ = self.abort_inode_allocation(ino).await;
+            return Err(error);
+        }
+        Ok(ino)
+    }
+
+    /// Leave `whiteout` under `name`, whose inode `moved` has another name by
+    /// now. If that fails the name goes back to `moved` (`ext4_resetent`) and
+    /// the whiteout goes. A name that cannot be written back may be of either
+    /// on disk, so both inodes stay.
+    async fn leave_whiteout(
+        &self,
+        dir_no: u32,
+        dir: &Inode,
+        name: &[u8],
+        whiteout: u32,
+        moved: (u32, u16),
+    ) -> Result<(), FsError> {
+        let left = self.dir_setent(dir_no, dir, name, whiteout, S_IFCHR).await;
+        if left.is_err() {
+            let (ino, mode) = moved;
+            if self.dir_setent(dir_no, dir, name, ino, mode).await.is_ok() {
+                self.discard_new_inode(whiteout, None).await;
+            }
+        }
+        left
     }
 
     async fn try_dir_rename(
         &self,
-        old_parent_inode_no: u32,
-        old_name: &[u8],
-        new_parent_inode_no: u32,
-        new_name: &[u8],
-        noreplace: bool,
+        (old_parent_inode_no, old_name): (u32, &[u8]),
+        (new_parent_inode_no, new_name): (u32, &[u8]),
+        RenameOpts {
+            noreplace,
+            whiteout,
+        }: RenameOpts,
     ) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = self.current_time();
@@ -1820,6 +1896,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             Err(error) => return Err(error),
         };
 
+        // "Do this before adding a new entry": what can run out runs out here.
+        let whiteout = match whiteout {
+            Some(owner) => Some(self.new_whiteout(&old_parent, owner, now).await?),
+            None => None,
+        };
+
         // Count the new name before it exists (#3586): between the
         // insert below and the old name's deletion the inode has two
         // names, and an I/O error (or a non-journaled crash) in that
@@ -1828,7 +1910,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // next unlink. Rolled back if the insert itself fails.
         target.links_count = target.links_count.saturating_add(1);
         target.touch_ctime(now);
-        self.write_inode(target_ino, &target).await?;
+        if let Err(error) = self.write_inode(target_ino, &target).await {
+            if let Some(whiteout) = whiteout {
+                self.discard_new_inode(whiteout, None).await;
+            }
+            return Err(error);
+        }
         // The new name: the victim's dirent repointed in place
         // (`ext4_setent`), so the name exists throughout and a crash leaves
         // it naming the old inode or the new one; or a new dirent.
@@ -1855,14 +1942,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if let Err(error) = inserted {
             target.links_count = target.links_count.saturating_sub(1);
             let _ = self.write_inode(target_ino, &target).await;
+            if let Some(whiteout) = whiteout {
+                self.discard_new_inode(whiteout, None).await;
+            }
             return Err(error);
         }
-        // Then the old name goes. Re-read: the insert may have changed the
-        // directory (old == new), and the write funnel kept the cached
-        // inode identical to what it wrote.
+        // Then the old name goes, or gets the whiteout. Re-read: the insert
+        // may have changed the directory (old == new), and the write funnel
+        // kept the cached inode identical to what it wrote.
         let mut old_parent = self.authoritative_inode(old_parent_inode_no).await?;
-        self.dir_delete(old_parent_inode_no, &mut old_parent, old_name)
-            .await?;
+        if let Some(whiteout) = whiteout {
+            let moved = (target_ino, target.mode);
+            self.leave_whiteout(old_parent_inode_no, &old_parent, old_name, whiteout, moved)
+                .await?;
+        } else {
+            self.dir_delete(old_parent_inode_no, &mut old_parent, old_name)
+                .await?;
+        }
         // The old name is gone: drop the count taken for the new one.
         // A failure here leaves the count one high, the safe side.
         target.links_count = target.links_count.saturating_sub(1);
@@ -1928,6 +2024,155 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         };
         let released = self.release_unlinked(victim_ino, &mut victim_inode).await;
         finished.and(released)
+    }
+
+    /// `renameat2(RENAME_EXCHANGE)` (Linux `fs/ext4/namei.c::ext4_cross_rename`):
+    /// each name, given with the inode number of its directory, comes to lead
+    /// to what the other one led to. Directories that change their parent get
+    /// their `..` rewritten, and a directory for something else moves one link
+    /// from the one parent to the other.
+    ///
+    /// All of it is in one journal transaction. Without a journal the inode
+    /// that has two names for a moment is counted with both, so a crash leaves
+    /// a count that is too high at worst.
+    pub(crate) async fn dir_exchange(
+        &self,
+        old: (u32, &[u8]),
+        new: (u32, &[u8]),
+    ) -> Result<(), FsError> {
+        let _update = self.lock_inode_updates().await?;
+        let now = self.current_time();
+        let old = self.exchange_side(old).await?;
+        let new = self.exchange_side(new).await?;
+        // `vfs_rename`: "source == target".
+        if old.ino == new.ino {
+            return Ok(());
+        }
+        for side in [&old, &new] {
+            side.dir.check_removable()?;
+            side.inode.check_removable()?;
+        }
+        let cross = old.dir_no != new.dir_no;
+        if cross {
+            self.check_exchanged_dir(&old, new.dir_no).await?;
+            self.check_exchanged_dir(&new, old.dir_no).await?;
+        }
+        // "Other than the special case of overwriting a directory, parents'
+        // nlink only needs to be modified if this is a cross directory rename."
+        let (old_is_dir, new_is_dir) = (old.inode.is_dir(), new.inode.is_dir());
+        let old_gains = cross && new_is_dir && !old_is_dir;
+        let new_gains = cross && old_is_dir && !new_is_dir;
+        if (old_gains && self.dir_link_max(&old.dir)) || (new_gains && self.dir_link_max(&new.dir))
+        {
+            return Err(FsError::TooManyLinks);
+        }
+
+        let mut moved = old.inode;
+        moved.links_count = moved.links_count.saturating_add(1);
+        moved.touch_ctime(now);
+        self.write_inode(old.ino, &moved).await?;
+        self.exchange_names(&old, &new).await?;
+        // The names are swapped. What fails from here on leaves a count that
+        // is too high, or a `..` that e2fsck corrects.
+        moved.links_count = old.inode.links_count;
+        self.write_inode(old.ino, &moved).await?;
+        let mut moved = new.inode;
+        moved.touch_ctime(now);
+        self.write_inode(new.ino, &moved).await?;
+
+        // `ext4_rename_dir_finish`, `ext4_update_dir_count`.
+        if cross && old_is_dir {
+            self.set_dotdot(old.ino, new.dir_no).await?;
+        }
+        if cross && new_is_dir {
+            self.set_dotdot(new.ino, old.dir_no).await?;
+        }
+        let mut dir = old.dir;
+        dir.touch_ctime_mtime(now);
+        if old_gains {
+            inc_count(&mut dir);
+        } else if new_gains {
+            dec_count(&mut dir);
+        }
+        self.write_inode(old.dir_no, &dir).await?;
+        if cross {
+            let mut dir = new.dir;
+            dir.touch_ctime_mtime(now);
+            if new_gains {
+                inc_count(&mut dir);
+            } else if old_gains {
+                dec_count(&mut dir);
+            }
+            self.write_inode(new.dir_no, &dir).await?;
+        }
+        Ok(())
+    }
+
+    /// Look up one name of an exchange. The caller holds the update lock.
+    async fn exchange_side<'a>(
+        &self,
+        (dir_no, name): (u32, &'a [u8]),
+    ) -> Result<ExchangeSide<'a>, FsError> {
+        let dir = self.authoritative_inode(dir_no).await?;
+        if !dir.is_dir() {
+            return Err(FsError::InvalidPath);
+        }
+        let (ino, _) = self.dir_lookup(dir_no, &dir, name).await?;
+        let inode = self.authoritative_inode(ino).await?;
+        Ok(ExchangeSide {
+            dir_no,
+            dir,
+            name,
+            ino,
+            inode,
+        })
+    }
+
+    /// Whether what `side` names may go to directory `into`: a directory not
+    /// below itself (`lock_rename`'s trap), and only with a `..` that names the
+    /// parent it has (`ext4_rename_dir_prepare`).
+    async fn check_exchanged_dir(&self, side: &ExchangeSide<'_>, into: u32) -> Result<(), FsError> {
+        if !side.inode.is_dir() {
+            return Ok(());
+        }
+        if self.is_in_subtree(into, side.ino).await? {
+            return Err(FsError::InvalidPath);
+        }
+        match self.dir_lookup(side.ino, &side.inode, b"..").await {
+            Ok((parent, _)) if parent == side.dir_no => Ok(()),
+            Ok(_) | Err(FsError::NotFound) => Err(FsError::Corrupted),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Point the two dirents at each other's inode, in place. `old`'s inode is
+    /// counted with both names on entry. If the second dirent cannot be
+    /// written the first one goes back, and with it the count.
+    async fn exchange_names(
+        &self,
+        old: &ExchangeSide<'_>,
+        new: &ExchangeSide<'_>,
+    ) -> Result<(), FsError> {
+        let first = self
+            .dir_setent(new.dir_no, &new.dir, new.name, old.ino, old.inode.mode)
+            .await;
+        let failed = match first {
+            Ok(()) => {
+                let second = self
+                    .dir_setent(old.dir_no, &old.dir, old.name, new.ino, new.inode.mode)
+                    .await;
+                let Err(error) = second else {
+                    return Ok(());
+                };
+                self.dir_setent(new.dir_no, &new.dir, new.name, new.ino, new.inode.mode)
+                    .await
+                    .map_err(|_| error)?;
+                error
+            }
+            Err(error) => error,
+        };
+        let _ = self.write_inode(old.ino, &old.inode).await;
+        Err(failed)
     }
 
     /// Whether directory `dir_no` is `top` or below it, by its chain of "..".

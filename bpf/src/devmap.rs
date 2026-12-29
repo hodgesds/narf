@@ -14,7 +14,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_net::iface::{self, DevUid};
 use narf_net::netdev_notifier as nn;
 
@@ -45,7 +45,7 @@ impl DevMap {
         let slots = crate::storage::KeyedVec::<AtomicU64>::zeroed(n)?;
         ensure_notifier();
         let map = Arc::new(Self { attr, slots });
-        let mut maps = DEV_MAPS.lock();
+        let mut maps = lock_with_spare(|| DEV_MAPS.lock(), 1);
         maps.retain(|map| map.strong_count() != 0);
         maps.try_reserve(1).map_err(|_| MapError::NoMemory)?;
         maps.push(Arc::downgrade(&map));
@@ -140,8 +140,11 @@ fn forget(slot: &AtomicU64, entry: u64) {
 fn dev_map_notification(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     if event == nn::NETDEV_UNREGISTER {
         let maps: Vec<Arc<DevMap>> = {
-            let maps = DEV_MAPS.lock();
-            maps.iter().filter_map(Weak::upgrade).collect()
+            narf_lib::sync::snapshot_pre_reserved(
+                || DEV_MAPS.lock(),
+                |maps| maps.len(),
+                |maps, live| live.extend(maps.iter().filter_map(Weak::upgrade)),
+            )
         };
         for map in maps {
             let _storage = crate::storage::enter_storage();

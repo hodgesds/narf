@@ -13,7 +13,9 @@
 //! ([`crate::rx_mode`]).
 
 use alloc::vec::Vec;
+use narf_lib::sync::lock_with_room;
 use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::tcb_map::TcbSet;
 
 use super::port::{Mac, Port};
 use super::{port_of_id, EADDRINUSE, EADDRNOTAVAIL, EBUSY, EINVAL, ENODEV, MACVLAN_FLAG_NOPROMISC};
@@ -48,24 +50,14 @@ impl McFilter {
 }
 
 /// The references a macvlan or ipvlan device holds on its lower device.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RxMode {
     /// The device's own address, on the list of unicast addresses.
     mac: Option<Mac>,
     promisc: bool,
     allmulti: bool,
-    /// The addresses of the device's lists, in order, and whether it is the
-    /// unicast one.
-    addrs: TcbVec<(Mac, bool)>,
-}
-
-impl PartialEq for RxMode {
-    fn eq(&self, other: &Self) -> bool {
-        self.mac == other.mac
-            && self.promisc == other.promisc
-            && self.allmulti == other.allmulti
-            && self.addrs.as_slice() == other.addrs.as_slice()
-    }
+    /// The addresses of the device's lists, and whether it is the unicast one.
+    addrs: TcbSet<(Mac, bool)>,
 }
 
 impl RxMode {
@@ -117,24 +109,23 @@ impl RxMode {
             }
             // `dev_uc_sync`, `dev_mc_sync`.
             self.addrs.retain(|addr| {
-                if want.addrs.binary_search(addr).is_ok() {
+                if want.addrs.contains(addr) {
                     return true;
                 }
                 let gone = step(wait, || iface::dev_hw_addr_del(ns, index, addr.0, addr.1));
                 note_result(&mut result, gone);
                 gone.is_err()
             });
-            let mut new = want.addrs.clone();
-            new.retain(|addr| {
-                if self.addrs.binary_search(addr).is_ok() {
-                    return false;
+            for addr in &want.addrs {
+                if self.addrs.contains(addr) {
+                    continue;
                 }
                 let added = step(wait, || iface::dev_hw_addr_add(ns, index, addr.0, addr.1));
                 note_result(&mut result, added);
-                added.is_ok()
-            });
-            self.addrs.append(&mut new);
-            self.addrs.sort_unstable();
+                if added.is_ok() {
+                    self.addrs.insert(*addr);
+                }
+            }
         } else {
             // The lower device is gone, and its lists with it.
             *self = Self::default();
@@ -148,15 +139,12 @@ impl RxMode {
 pub(crate) struct OwnMode {
     promisc: bool,
     allmulti: bool,
-    /// In order.
-    addrs: TcbVec<(Mac, bool)>,
+    addrs: TcbSet<(Mac, bool)>,
 }
 
-/// The addresses of `list` in order, and whether it is the unicast one.
-fn in_order(list: &[iface::HwAddr]) -> Vec<(Mac, bool)> {
-    let mut addrs: Vec<_> = list.iter().map(|a| (a.addr, a.unicast)).collect();
-    addrs.sort_unstable();
-    addrs
+/// The addresses of `list`, and whether it is the unicast one.
+fn set_of(list: &[iface::HwAddr]) -> TcbSet<(Mac, bool)> {
+    list.iter().map(|a| (a.addr, a.unicast)).collect()
 }
 
 impl OwnMode {
@@ -164,9 +152,7 @@ impl OwnMode {
         Self {
             promisc: dev.promisc,
             allmulti: dev.allmulti,
-            addrs: in_order(&iface::dev_hw_addrs(dev.net_ns_id, dev.ifindex))
-                .into_iter()
-                .collect(),
+            addrs: set_of(&iface::dev_hw_addrs(dev.net_ns_id, dev.ifindex)),
         }
     }
 
@@ -175,7 +161,7 @@ impl OwnMode {
         Self {
             promisc: config.promiscuous,
             allmulti: config.all_multicast,
-            addrs: in_order(&config.addresses).into_iter().collect(),
+            addrs: set_of(&config.addresses),
         }
     }
 
@@ -186,7 +172,7 @@ impl OwnMode {
 }
 
 /// The multicast addresses among `addrs`.
-fn groups(addrs: &[(Mac, bool)]) -> impl Iterator<Item = Mac> + '_ {
+fn groups(addrs: &TcbSet<(Mac, bool)>) -> impl Iterator<Item = Mac> + '_ {
     let multicast = addrs.iter().filter(|(_, unicast)| !unicast);
     multicast.map(|(addr, _)| *addr)
 }
@@ -208,13 +194,18 @@ impl Port {
     /// wait for the lock of the state, so it covers no more than a copy of the
     /// lists; `rtnl_lock` keeps them as they are until the filter is stored.
     fn bc_filter(&self, lower: &OwnMode) -> McFilter {
-        let (cutoff, mut joined) = {
-            let state = self.state.lock();
-            let mut joined = Vec::new();
+        let mut joined = Vec::new();
+        let cutoff = {
+            // Room for them all, made with the lock free.
+            let state = lock_with_room(
+                || self.state.lock(),
+                &mut joined,
+                |state| state.vlans.iter().map(|vlan| vlan.held.addrs.len()).sum(),
+            );
             for vlan in &state.vlans {
                 joined.extend(groups(&vlan.held.addrs));
             }
-            (state.bc_cutoff, joined)
+            state.bc_cutoff
         };
         let Ok(cutoff) = usize::try_from(cutoff) else {
             return McFilter::default();

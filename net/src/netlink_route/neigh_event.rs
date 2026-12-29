@@ -12,7 +12,8 @@
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbString, TcbVec};
+use narf_lib::tcb_arena::TcbString;
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{
@@ -166,18 +167,18 @@ pub(crate) fn tell(event: &Event) {
     multicast(event.net_ns_id, 1 << (3 - 1), &message);
 }
 
-pub(crate) fn tell_all(events: &[Event]) {
+pub(crate) fn tell_all<'a>(events: impl IntoIterator<Item = &'a Event>) {
     for event in events {
         tell(event);
     }
 }
 
 /// Those that wait for [`tell_waiting`].
-static WAITING: IrqSafeSpinLock<TcbVec<Event>> = IrqSafeSpinLock::new(TcbVec::new());
+static WAITING: IrqSafeSpinLock<TcbChunks<Event>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 /// The collecting of idle neighbours sends nothing itself: the work of the deadlines tells of
 /// `events` at once.
-pub(crate) fn tell_soon(events: Vec<Event>) {
+pub(crate) fn tell_soon(events: TcbChunks<Event>) {
     if events.is_empty() {
         return;
     }

@@ -28,6 +28,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_filesystem::FileOps;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 /// Open-file state transported by `SCM_RIGHTS`.
 ///
@@ -207,7 +208,7 @@ impl Drop for QueuedRights {
 
 /// What the task of the key still has to close. There is a list for as long as
 /// that task is in the loop of [`drop_files`].
-static CLOSING: IrqSafeSpinLock<BTreeMap<u64, Vec<Vec<ScmRightsFile>>>> =
+static CLOSING: IrqSafeSpinLock<BTreeMap<u64, TcbChunks<Vec<ScmRightsFile>>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
 /// Close `files`. If that closes a socket whose queue holds files as well,
@@ -223,13 +224,13 @@ fn drop_files(files: Vec<ScmRightsFile>) {
             later.push(files);
             return;
         }
-        closing.insert(task, Vec::new());
+        closing.insert(task, TcbChunks::new());
     }
     let mut next = Some(files);
     while let Some(files) = next {
         drop(files);
         let mut closing = CLOSING.lock();
-        next = closing.get_mut(&task).and_then(Vec::pop);
+        next = closing.get_mut(&task).and_then(TcbChunks::pop);
         if next.is_none() {
             closing.remove(&task);
         }

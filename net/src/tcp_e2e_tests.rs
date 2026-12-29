@@ -934,12 +934,17 @@ fn tcp_e2e_driver_domain() -> Result<(), &'static str> {
     reset();
     let listener = listen(SERVER_IP, SERVER_PORT, 16).map_err(|_| "listen failed")?;
     let client = connect(SERVER_IP, SERVER_PORT).map_err(|_| "connect failed")?;
-    let queue = || __with_tcb(listener, |t| t.accept_queue.as_slices().0.as_ptr_range());
-    if !run_until(BUDGET_SMALL, || queue().is_some_and(|q| !q.is_empty())) {
+    let queue = || {
+        __with_tcb(listener, |t| {
+            t.accept_queue.front().map(core::ptr::from_ref)
+        })
+        .flatten()
+    };
+    if !run_until(BUDGET_SMALL, || queue().is_some()) {
         return Err("the connection did not reach the accept queue");
     }
     // Looked at before it is read: a queue of the driver's would fault.
-    if queue().is_none_or(|q| is_drivers(q.start.cast())) {
+    if queue().is_none_or(|first| is_drivers(first.cast())) {
         return Err("the accept queue is the driver's memory");
     }
     let server = accept_one(listener)?;

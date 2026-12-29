@@ -285,7 +285,7 @@ pub(super) fn hash<A: PartialEq>(
     let on = |socket: &SocketFile| view(socket).map(|view| view.addr);
     let own = on(sock);
     sock.enter_chain(chain.iter().filter(|other| on(other) == own));
-    chain.insert(0, sock.clone());
+    chain.push_front(sock.clone());
 }
 
 /// Remove `sock` (and only `sock`) from its port's chain. `false` when it was
@@ -709,7 +709,7 @@ impl SocketFile {
         *st = SocketState::InetDgram {
             local_addr: addr,
             local_port: port,
-            inbox: VecDeque::new(),
+            inbox: TcbQueue::new(),
             peer: None,
             addr_locked,
             port_locked,

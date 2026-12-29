@@ -18,6 +18,9 @@ use narf_net::tcp::listeners::Choice;
 
 use super::*;
 
+/// The sockets that a packet may be for, found under the lock of a table.
+pub(super) type Candidates = TcbChunks<Candidate<Arc<SocketFile>>>;
+
 /// What a socket is in the hash chain of its port.
 #[derive(Debug)]
 pub(super) struct InChain {

@@ -51,8 +51,8 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_arena::{TcbDeque, TcbString};
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::tcb_map::TcbMap;
 use alloc::string::String;
@@ -219,7 +219,7 @@ struct IfaceArpCache {
     entries: TcbMap<[u8; 4], ArpEntry>,
 }
 
-static CACHES: IrqSafeSpinLock<TcbVec<IfaceArpCache>> = IrqSafeSpinLock::new(TcbVec::new());
+static CACHES: IrqSafeSpinLock<TcbChunks<IfaceArpCache>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 // ── Internal helpers ───────────────────────────────────────────────────
 
@@ -244,10 +244,10 @@ const FLUSH_NS: u64 = 5_000_000_000;
 /// caller to tell of once the caches are unlocked. If none can go, the new one is refused.
 #[must_use]
 fn make_room(
-    caches: &mut TcbVec<IfaceArpCache>,
+    caches: &mut TcbChunks<IfaceArpCache>,
     iface_name: &str,
     now: u64,
-    gone: &mut Vec<Event>,
+    gone: &mut TcbChunks<Event>,
 ) -> bool {
     let net_ns_id = ARP.namespace_of(iface_name);
     let is_ours = |cache: &IfaceArpCache| ARP.namespace_of(&cache.name) == net_ns_id;
@@ -300,7 +300,7 @@ fn make_room(
 }
 
 fn get_or_create_cache<'g>(
-    g: &'g mut TcbVec<IfaceArpCache>,
+    g: &'g mut TcbChunks<IfaceArpCache>,
     iface_name: &str,
 ) -> &'g mut TcbMap<[u8; 4], ArpEntry> {
     if let Some(pos) = g.iter().position(|c| c.name == iface_name) {
@@ -462,7 +462,7 @@ fn write_mapping(
     let mut updated_at = now;
     let mut confirmed_at = never_confirmed(iface_name, now);
     let mut usable = false;
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     if let Some(entry) = known {
         ARP.add_stat(net_ns_id, Stat::Hits, 1);
         // `__neigh_update`: without NEIGH_UPDATE_F_ADMIN a permanent entry stays as it is.
@@ -533,7 +533,7 @@ fn write_mapping(
 /// before sending the request.
 pub fn mark_incomplete(iface_name: &str, ip: [u8; 4]) {
     let now = now_ns();
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     start_probes(&mut CACHES.lock(), iface_name, ip, now, &mut gone);
     neigh_event::tell_all(&gone);
 }
@@ -560,7 +560,7 @@ pub(crate) fn begin_resolution(iface_name: &str, ip: [u8; 4]) -> Resolution {
     {
         return Resolution::UnderWay;
     }
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     let starts = start_probes(&mut caches, iface_name, ip, now, &mut gone);
     drop(caches);
     neigh_event::tell_all(&gone);
@@ -575,11 +575,11 @@ pub(crate) fn begin_resolution(iface_name: &str, ip: [u8; 4]) -> Resolution {
 /// FRESH resolution: a Stale/Reachable entry being re-probed keeps its MAC and becomes
 /// Probe; anything else restarts as Incomplete. `gone` is as for [`make_room`].
 fn start_probes(
-    caches: &mut TcbVec<IfaceArpCache>,
+    caches: &mut TcbChunks<IfaceArpCache>,
     iface_name: &str,
     ip: [u8; 4],
     now: u64,
-    gone: &mut Vec<Event>,
+    gone: &mut TcbChunks<Event>,
 ) -> bool {
     let known = get_or_create_cache(caches, iface_name).get(&ip).copied();
     if known.is_none() && !make_room(caches, iface_name, now, gone) {
@@ -683,7 +683,7 @@ pub(crate) fn insert_permanent(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
 #[inline(never)]
 pub(crate) fn flush(iface_name: &str, spare_permanent: bool) {
     let net_ns_id = ARP.namespace_of(iface_name);
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     {
         let mut g = CACHES.lock();
         let Some(cache) = g.iter_mut().find(|cache| cache.name == iface_name) else {
@@ -893,7 +893,7 @@ pub fn neigh_periodic_gc(now: u64) -> usize {
         *held.entry(ARP.namespace_of(&cache.name)).or_insert(0) += cache.entries.len();
     }
     held.retain(|net_ns_id, n| *n >= ARP.threshold(*net_ns_id, Gc::Thresh1));
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     for cache in g.iter_mut() {
         let net_ns_id = ARP.namespace_of(&cache.name);
         if !held.contains_key(&net_ns_id) {
@@ -1143,8 +1143,9 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
     pub(crate) fn remove_where(
         &mut self,
         gone: impl Fn(&NeighKey<A>) -> bool,
-    ) -> Vec<NeighQueue<T>> {
-        let keys: Vec<NeighKey<A>> = self.queues.keys().filter(|k| gone(k)).cloned().collect();
+    ) -> TcbChunks<NeighQueue<T>> {
+        let keys: TcbChunks<NeighKey<A>> =
+            self.queues.keys().filter(|k| gone(k)).cloned().collect();
         keys.iter().filter_map(|k| self.remove(k)).collect()
     }
 
@@ -1195,7 +1196,11 @@ pub fn take_pending(net_ns_id: u64, iface_name: &str, ip: [u8; 4]) -> Vec<NeighC
 
 /// The neighbours with transmits queued, once each.
 pub fn pending_neighbours() -> Vec<(u64, String, [u8; 4])> {
-    PENDING.lock().queues.keys().cloned().collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || PENDING.lock(),
+        |pending| pending.queues.len(),
+        |pending, listed| listed.extend(pending.queues.keys().cloned()),
+    )
 }
 
 /// Drop every transmit queued on `iface_name` (the interface is going away).
@@ -1274,7 +1279,8 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
         .map(|interface| interface.name)
         .collect();
     let g = CACHES.lock();
-    let mut out = Vec::new();
+    // In pieces: every device has up to `MAX_ENTRIES`.
+    let mut out = TcbChunks::new();
     let now = now_ns();
     for cache in g.iter().filter(|cache| {
         interface_names
@@ -1301,6 +1307,7 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
         }
     }
     drop(g);
+    let mut out: Vec<_> = out.into_iter().collect();
     let neighbours = out.len();
     // `arp_format_pneigh_entry`: ATF_PUBL and ATF_PERM.
     loop {
@@ -1379,7 +1386,7 @@ pub(crate) fn entries_from(
 pub fn __insert_with_expiry(iface_name: &str, ip: [u8; 4], mac: [u8; 6], expires_at: u64) {
     let now = now_ns();
     let mut g = CACHES.lock();
-    let _ = make_room(&mut g, iface_name, now, &mut Vec::new());
+    let _ = make_room(&mut g, iface_name, now, &mut TcbChunks::new());
     get_or_create_cache(&mut g, iface_name).insert(
         ip,
         ArpEntry {

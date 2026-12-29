@@ -79,7 +79,7 @@ struct TcpBind {
     peer: Option<(TcpAddr, u16)>,
 }
 
-static BINDS: IrqSafeSpinLock<Vec<TcpBind>> = IrqSafeSpinLock::new(Vec::new());
+static BINDS: IrqSafeSpinLock<TcbChunks<TcpBind>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 impl TcpBind {
     fn is_of(&self, socket: &SocketFile) -> bool {

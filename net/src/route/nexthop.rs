@@ -11,6 +11,8 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_lib::tcb_map::TcbChunks;
+
 use super::{
     key, lookup_raw, refusal, table_lookup, Fib, FibAlias, Flow4, Route, Scope, ROUTE_TABLE,
     TABLE_MAIN,
@@ -45,12 +47,12 @@ pub(super) fn default_added(table: &mut PrefixTrie<FibAlias>, place: usize) {
     }
     SEVERAL_DEFAULTS.store(true, Ordering::Release);
     let fresh = if held.len() == 2 {
-        held
+        0..2
     } else {
-        &mut held[place..=place]
+        place..place + 1
     };
-    for alias in fresh {
-        alias.silent = is_silent(alias);
+    for at in fresh {
+        held[at].silent = is_silent(&held[at]);
     }
 }
 
@@ -215,7 +217,11 @@ pub(crate) fn gateway_route(
 /// others. On Linux that is a choice for new flows, since a socket keeps the
 /// route it has (`sk_dst_cache`). Here most packets are looked up one by one,
 /// so a gateway is used until it has failed.
-pub(super) fn select_default(held: &mut [FibAlias], chosen: usize, flow: &Flow4<'_>) -> usize {
+pub(super) fn select_default(
+    held: &mut TcbChunks<FibAlias>,
+    chosen: usize,
+    flow: &Flow4<'_>,
+) -> usize {
     let scope = held[chosen].route.scope;
     let before = held[chosen].default_at;
     let (mut last_metric, mut last_tos) = (held[chosen].route.metric, 0);

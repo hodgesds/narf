@@ -29,9 +29,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_lib::errno::{EACCES, EINVAL, ENOBUFS};
+use narf_lib::sync::{lock_with_spare, snapshot_pre_reserved};
 use narf_lib::sysctl::ipv6::{self as sysctl, Key};
 use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface::walk::{changed, Counted};
@@ -283,8 +285,11 @@ impl From<Ipv6IfAddr> for Ifa {
 /// The addresses of the namespace in their order.
 pub(crate) fn shown_in(net_ns_id: u64) -> Vec<Ifa> {
     let addrs = ADDRS.of(net_ns_id);
-    let addrs = addrs.lock();
-    addrs.iter().map(NamespacedAddr::shown).collect()
+    snapshot_pre_reserved(
+        || addrs.lock(),
+        |addrs| addrs.len(),
+        |addrs, listed| listed.extend(addrs.iter().map(NamespacedAddr::shown)),
+    )
 }
 
 /// What a configured address and the route to its prefix take.
@@ -585,7 +590,7 @@ fn insert_in(net_ns_id: u64, addr: Ipv6IfAddr) {
     };
     let before = {
         let addrs = ADDRS.of_mut(net_ns_id);
-        let mut g = addrs.lock();
+        let mut g = lock_with_spare(|| addrs.lock(), 1);
         changed(net_ns_id, Counted::Ipv6);
         let same = |e: &NamespacedAddr| e.addr.iface == addr.iface && e.addr.addr == addr.addr;
         let before = g.iter().find(|e| same(e)).map(NamespacedAddr::shown);
@@ -760,7 +765,7 @@ struct Known {
 fn add_configured(mut new: NamespacedAddr, now_ns: u64) -> Result<(Ifa, Option<Known>), i32> {
     let managing = new.flags & IFA_F_MANAGETEMPADDR != 0;
     let addrs = ADDRS.of_mut(new.net_ns_id);
-    let mut g = addrs.lock();
+    let mut g = lock_with_spare(|| addrs.lock(), 1);
     changed(new.net_ns_id, Counted::Ipv6);
     let known = g
         .iter_mut()
@@ -878,8 +883,8 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     super::ndp::device_down(net_ns_id, iface);
     let keeps = sysctl::keep_addr_on_down(net_ns_id, iface);
     let dad = Dad::begin(net_ns_id, iface, true, 0);
-    let mut gone = Vec::new();
-    let mut kept = Vec::new();
+    let mut gone = TcbChunks::new();
+    let mut kept = TcbChunks::new();
     {
         let table = ADDRS.of(net_ns_id);
         let mut addrs = table.lock();
@@ -929,7 +934,7 @@ pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
         loopback::set_up(net_ns_id);
     }
     let mut restarted = false;
-    let mut kept: Vec<(Ipv6IfAddr, u32)> = Vec::new();
+    let mut kept: TcbChunks<(Ipv6IfAddr, u32)> = TcbChunks::new();
     for e in ADDRS
         .of(net_ns_id)
         .lock()
@@ -975,7 +980,7 @@ pub(super) fn add_link_local(net_ns_id: u64, iface: &str, addr: [u8; 16], flags:
 
 /// Take the addresses of `iface` away that `gone` says, and tell of it.
 fn remove_where(net_ns_id: u64, iface: &str, gone: impl Fn(&NamespacedAddr) -> bool) {
-    let mut taken = Vec::new();
+    let mut taken = TcbChunks::new();
     ADDRS.of(net_ns_id).lock().retain(|e| {
         let stays = e.addr.iface != iface || !gone(e);
         if !stays {
@@ -1054,7 +1059,7 @@ pub(super) fn autoconf_in(
     };
     let known = {
         let addrs = ADDRS.of_mut(net_ns_id);
-        let mut g = addrs.lock();
+        let mut g = lock_with_spare(|| addrs.lock(), 1);
         let known = g
             .iter_mut()
             .find(|e| e.addr.iface == addr.iface && e.addr.addr == addr.addr);
@@ -1089,6 +1094,10 @@ pub(super) fn autoconf_in(
             if max_addresses != 0 && i32::try_from(held).is_ok_and(|n| n >= max_addresses) {
                 return false;
             }
+            // Without memory for it the next advertisement brings it again.
+            if g.try_reserve(1).is_err() {
+                return false;
+            }
             changed(net_ns_id, Counted::Ipv6);
             enter(&mut g, new);
             None
@@ -1115,8 +1124,8 @@ pub(super) fn autoconf_in(
 /// those, and the ones that needed no probe. Also returns when the next step is due
 /// for an address.
 pub(crate) fn dad_pass(now_ns: u64) -> (Vec<DadProbe>, Option<u64>) {
-    let mut probes = Vec::new();
-    let mut completed = Vec::new();
+    let mut probes = TcbChunks::new();
+    let mut completed = TcbChunks::new();
     let mut next: Option<u64> = None;
     let mut pass = |e: &mut NamespacedAddr| {
         if core::mem::take(&mut e.announce) {
@@ -1152,7 +1161,7 @@ pub(crate) fn dad_pass(now_ns: u64) -> (Vec<DadProbe>, Option<u64>) {
     for done in &completed {
         dad_completed(done);
     }
-    (probes, next)
+    (probes.into_iter().collect(), next)
 }
 
 /// An address that has come into use.
@@ -1260,7 +1269,7 @@ pub(super) fn push(new: NamespacedAddr, iface: &str) {
     let due = new.dad.map_or(0, |dad| dad.next_ns);
     {
         let table = ADDRS.of_mut(net_ns_id);
-        let mut table = table.lock();
+        let mut table = lock_with_spare(|| table.lock(), 1);
         let known = |e: &NamespacedAddr| e.addr.iface == iface && e.addr.addr == addr;
         if table.iter().any(known) || super::conf::is_disabled(net_ns_id, iface) {
             return;
@@ -1398,13 +1407,15 @@ pub fn list_iface(iface: &str) -> Vec<Ipv6IfAddr> {
 }
 
 pub fn list_iface_in(net_ns_id: u64, iface: &str) -> Vec<Ipv6IfAddr> {
-    ADDRS
-        .of(net_ns_id)
-        .lock()
-        .iter()
-        .filter(|e| e.addr.iface == iface)
-        .map(|e| e.addr.clone())
-        .collect()
+    let addrs = ADDRS.of(net_ns_id);
+    snapshot_pre_reserved(
+        || addrs.lock(),
+        |addrs| addrs.iter().filter(|e| e.addr.iface == iface).count(),
+        |addrs, listed| {
+            let of_it = addrs.iter().filter(|e| e.addr.iface == iface);
+            listed.extend(of_it.map(|e| e.addr.clone()));
+        },
+    )
 }
 
 /// List every address in every interface. Boot-time / diagnostic.
@@ -1413,12 +1424,12 @@ pub fn list_all() -> Vec<Ipv6IfAddr> {
 }
 
 pub fn list_all_in(net_ns_id: u64) -> Vec<Ipv6IfAddr> {
-    ADDRS
-        .of(net_ns_id)
-        .lock()
-        .iter()
-        .map(|entry| entry.addr.clone())
-        .collect()
+    let addrs = ADDRS.of(net_ns_id);
+    snapshot_pre_reserved(
+        || addrs.lock(),
+        |addrs| addrs.len(),
+        |addrs, listed| listed.extend(addrs.iter().map(|entry| entry.addr.clone())),
+    )
 }
 
 /// The next few addresses of namespace `net_ns_id`, each with its number: behind
@@ -1427,7 +1438,9 @@ pub(crate) fn list_from(net_ns_id: u64, index: usize, last: Option<[u8; 16]>) ->
     const TAKEN: usize = 32;
     let addrs = ADDRS.of(net_ns_id);
     let addrs = addrs.lock();
-    let from = last.map_or(0, |last| behind(&addrs, index, |e| e.addr.addr == last));
+    let from = last.map_or(0, |last| {
+        behind(addrs.iter(), index, |e| e.addr.addr == last)
+    });
     let next = addrs.iter().enumerate().skip(from).take(TAKEN);
     next.map(|(at, e)| (at, e.shown())).collect()
 }
@@ -1575,13 +1588,9 @@ pub fn snapshot() -> Vec<Ipv6IfAddrSnapshot> {
 pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6IfAddrSnapshot> {
     // Copy the table out before resolving ifindexes: the interface registry
     // has its own lock, which is never taken under ADDRS.
-    let entries: Vec<Ifa> = has_built_in_loopback(net_ns_id)
-        .then(|| loopback_ifaddr().into())
-        .into_iter()
-        .chain(ADDRS.of(net_ns_id).lock().iter().map(NamespacedAddr::shown))
-        .collect();
+    let loopback = has_built_in_loopback(net_ns_id).then(|| Ifa::from(loopback_ifaddr()));
+    let entries = loopback.into_iter().chain(shown_in(net_ns_id));
     entries
-        .into_iter()
         .filter(|e| e.addr.state != AddrState::Invalid)
         .map(|Ifa { addr: e, flags, .. }| Ipv6IfAddrSnapshot {
             ifindex: crate::iface::ifindex_of(&e.iface).unwrap_or(0),
@@ -1633,16 +1642,16 @@ pub fn is_local_on_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
 /// The interfaces, in any namespace, that have `addr`, or will have it unless
 /// another node turns out to.
 pub(crate) fn holders(addr: &[u8; 16]) -> Vec<String> {
-    let mut names = Vec::new();
+    let mut names = TcbChunks::new();
     ADDRS.for_each(|table| names.extend(holders_among(table, addr)));
-    names
+    names.into_iter().collect()
 }
 
 /// [`holders`] in namespace `net_ns_id`.
 pub(crate) fn holders_in(net_ns_id: u64, addr: &[u8; 16]) -> Vec<String> {
     let table = ADDRS.of(net_ns_id);
-    let table = table.lock();
-    holders_among(&table, addr).collect()
+    let names: TcbChunks<String> = holders_among(&table.lock(), addr).collect();
+    names.into_iter().collect()
 }
 
 /// Whether an interface of namespace `net_ns_id` is one of [`holders_in`].
@@ -1668,9 +1677,9 @@ fn holders_among<'a>(
 /// (`addrconf_verify_rtnl`), and make the next temporary address before one is
 /// deprecated. The listeners are told. Returns when the next lifetime ends.
 pub fn age_tick(now_ns: u64) -> Option<u64> {
-    let mut ended: Vec<(u64, Ifa, bool)> = Vec::new();
-    let mut deprecated: Vec<(u64, Ifa)> = Vec::new();
-    let mut successors: Vec<(u64, String, [u8; 16])> = Vec::new();
+    let mut ended: TcbChunks<(u64, Ifa, bool)> = TcbChunks::new();
+    let mut deprecated: TcbChunks<(u64, Ifa)> = TcbChunks::new();
+    let mut successors: TcbChunks<(u64, String, [u8; 16])> = TcbChunks::new();
     let mut next = FOREVER_NS;
     ADDRS.for_each(|g| {
         for e in g.iter_mut() {

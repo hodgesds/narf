@@ -37,8 +37,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_arena::{TcbArc, TcbString};
+use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
@@ -220,7 +221,7 @@ struct Bridge {
     options: u32,
     vlan_filtering: u8,
     vlan_default_pvid: u16,
-    ports: TcbVec<Port>,
+    ports: TcbChunks<Port>,
     /// `br->fdb_hash_tbl`: MAC to port. Shared with the per-frame copies of this
     /// structure.
     fdb: TcbArc<Fdb<DevUid>>,
@@ -265,7 +266,7 @@ impl Bridge {
             options: 0,
             vlan_filtering: 0,
             vlan_default_pvid: 1,
-            ports: TcbVec::new(),
+            ports: TcbChunks::new(),
             fdb: TcbArc::new(Fdb::new()),
             fdb_max_learned: 0,
             gc_due: None,
@@ -302,11 +303,11 @@ pub(crate) fn has_ip(net_ns_id: u64, ip: [u8; 4]) -> bool {
     if !active() {
         return false;
     }
-    let names: Vec<String> = BRIDGES
-        .lock()
-        .iter()
-        .map(|b| String::from(b.name.as_str()))
-        .collect();
+    let names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+        || BRIDGES.lock(),
+        |bridges| bridges.len(),
+        |bridges, names| names.extend(bridges.iter().map(|b| String::from(b.name.as_str()))),
+    );
     names.iter().any(|name| {
         let mut addrs = iface::get_addrs(name).into_iter();
         addrs.any(|(addr, _)| addr.0 == ip) && iface::lookup_in(net_ns_id, name).is_some()
@@ -550,7 +551,7 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
     {
         // `br_dev_newlink`: only IFLA_ADDRESS goes into the identifier.
         let bridge = Bridge::new(id, &name, req.address.unwrap_or_default());
-        let mut g = BRIDGES.lock();
+        let mut g = lock_with_spare(|| BRIDGES.lock(), 1);
         g.push(bridge);
         NR_BRIDGES.store(g.len(), Ordering::Release);
     }
@@ -1412,12 +1413,14 @@ pub(crate) fn gc_pass(now_ns: u64) -> Option<u64> {
     }
     let now = now_ns / 1_000_000;
     let is_due = |bridge: &&Bridge| bridge.gc_due.is_some_and(|due| due <= now);
-    let due: Vec<_> = BRIDGES
-        .lock()
-        .iter()
-        .filter(is_due)
-        .map(|b| (b.id, b.name.clone(), b.fdb.clone(), b.hold_time()))
-        .collect();
+    let due = narf_lib::sync::snapshot_pre_reserved(
+        || BRIDGES.lock(),
+        |bridges| bridges.iter().filter(is_due).count(),
+        |bridges, due| {
+            let of_each = |b: &Bridge| (b.id, b.name.clone(), b.fdb.clone(), b.hold_time());
+            due.extend(bridges.iter().filter(is_due).map(of_each));
+        },
+    );
     for (id, name, fdb, hold_ms) in due {
         let aged = |mac, entry: &l2_fdb::FdbEntry<DevUid>| {
             fdb_notify(&name, mac, entry.dst, FdbChange::Aged);
@@ -1504,7 +1507,7 @@ mod kernel_smoke {
                 (dummy.newlink)(&req, None).map_err(|_| "no dummy")?;
             }
             let numbers = || -> Vec<(String, u16)> {
-                let ports = bridge_by_name(NAME).map_or_else(TcbVec::new, |bridge| bridge.ports);
+                let ports = bridge_by_name(NAME).map_or_else(TcbChunks::new, |bridge| bridge.ports);
                 ports
                     .into_iter()
                     .map(|p| (String::from(p.name.as_str()), p.port_no))

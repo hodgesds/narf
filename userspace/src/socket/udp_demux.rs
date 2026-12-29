@@ -14,12 +14,16 @@ use super::inet6_dgram::{self, INET6_DGRAM_BOUND};
 use super::inet_dgram::{self, INET_DGRAM_BOUND};
 use super::*;
 use core::net::IpAddr;
-use narf_net::reuseport::{self, Candidate, Packet};
+use narf_net::reuseport::{self, Packet};
 use narf_net::udp_sock::RxIpMeta;
 
 /// Every datagram socket of a family bound to a port, per `(net_ns_id, port)`,
-/// newest first. A lookup goes by their places in the hash chain (`InChain`).
-pub(super) type DgramMap = BTreeMap<(u64, u16), Vec<Arc<SocketFile>>>;
+/// newest first. A lookup goes by their places in the hash chain (`InChain`). Any
+/// number of them may share one, and get the copies of a datagram to a group.
+pub(super) type DgramMap = BTreeMap<(u64, u16), TcbQueue<Arc<SocketFile>>>;
+
+/// Sockets that were found under the lock of a table.
+pub(super) type Found = TcbChunks<Arc<SocketFile>>;
 
 type DgramTable = IrqSafeSpinLock<Option<DgramMap>>;
 
@@ -80,7 +84,7 @@ fn candidates_of<A: Copy + PartialEq + Default>(
     packet: &Arrival<A>,
     view: View<A>,
     score: fn(&BindView<A>) -> u32,
-    found: &mut Vec<Candidate<Arc<SocketFile>>>,
+    found: &mut Candidates,
 ) {
     let table = table.lock();
     let sockets = table
@@ -99,7 +103,7 @@ pub(super) type Datagram<'a> = (RxIpMeta, &'a [u8]);
 
 /// The one of `found` that takes a datagram `from` one end `to` the other.
 fn choose(
-    found: Vec<Candidate<Arc<SocketFile>>>,
+    found: Candidates,
     (ns, ifindex): (u64, u32),
     from: (IpAddr, u16),
     to: (IpAddr, u16),
@@ -129,7 +133,7 @@ fn copies_of<A: Copy + PartialEq + Default>(
     table: &DgramTable,
     packet: &Arrival<A>,
     view: View<A>,
-    found: &mut Vec<Arc<SocketFile>>,
+    found: &mut Found,
 ) {
     let table = table.lock();
     let sockets = table
@@ -148,7 +152,7 @@ pub(super) fn lookup4(
     packet: &Arrival<u32>,
     datagram: Option<Datagram<'_>>,
 ) -> Option<Arc<SocketFile>> {
-    let mut found = Vec::new();
+    let mut found = Candidates::new();
     let score = BindView::<u32>::score;
     let (inet, inet6): (View<u32>, View<u32>) = (inet_dgram::view_of, inet6_dgram::view4_of);
     candidates_of(&INET_DGRAM_BOUND, packet, inet, score, &mut found);
@@ -160,8 +164,8 @@ pub(super) fn lookup4(
 
 /// The sockets that get a copy of an IPv4 datagram to a group or a broadcast
 /// address (`__udp4_lib_mcast_deliver`, `ip_mc_sf_allow`).
-pub(super) fn copies4(packet: &Arrival<u32>) -> Vec<Arc<SocketFile>> {
-    let mut found = Vec::new();
+pub(super) fn copies4(packet: &Arrival<u32>) -> Found {
+    let mut found = Found::new();
     copies_of(&INET_DGRAM_BOUND, packet, inet_dgram::view_of, &mut found);
     copies_of(
         &INET6_DGRAM_BOUND,
@@ -178,7 +182,7 @@ pub(super) fn lookup6(
     packet: &Arrival<[u8; 16]>,
     datagram: Option<Datagram<'_>>,
 ) -> Option<Arc<SocketFile>> {
-    let mut found = Vec::new();
+    let mut found = Candidates::new();
     let score = BindView::<[u8; 16]>::score;
     let view: View<[u8; 16]> = inet6_dgram::view_of;
     candidates_of(&INET6_DGRAM_BOUND, packet, view, score, &mut found);
@@ -189,8 +193,8 @@ pub(super) fn lookup6(
 
 /// The sockets that get a copy of an IPv6 datagram to a group
 /// (`__udp6_lib_mcast_deliver`, `inet6_mc_check`).
-pub(super) fn copies6(packet: &Arrival<[u8; 16]>) -> Vec<Arc<SocketFile>> {
-    let mut found = Vec::new();
+pub(super) fn copies6(packet: &Arrival<[u8; 16]>) -> Found {
+    let mut found = Found::new();
     copies_of(&INET6_DGRAM_BOUND, packet, inet6_dgram::view_of, &mut found);
     found.retain(|socket| sockopt::inet6_mc_check(socket, &packet.to.0, &packet.from.0));
     found

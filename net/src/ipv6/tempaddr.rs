@@ -8,9 +8,9 @@
 //! connections, and another one before that is deprecated.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use narf_lib::sysctl::ipv6::{self as sysctl, Key};
+use narf_lib::tcb_map::TcbChunks;
 
 use super::addrs::{
     self, AddrState, Dad, Ipv6IfAddr, NamespacedAddr, ADDRS, FOREVER_NS, IFA_F_OPTIMISTIC,
@@ -63,7 +63,7 @@ pub(super) fn manage(
     // They are by age, the newest first.
     let renewed = ends.preferred_ns > now_ns;
     let mut renews = renewed;
-    let mut refreshed = Vec::new();
+    let mut refreshed = TcbChunks::new();
     for e in ADDRS
         .of(net_ns_id)
         .lock()

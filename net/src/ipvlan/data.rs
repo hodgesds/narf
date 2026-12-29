@@ -209,8 +209,11 @@ impl Port {
 
     /// The kernel's own names of the devices.
     pub(super) fn names(&self) -> Vec<Arc<str>> {
-        let state = self.state.lock();
-        state.slaves.iter().map(|s| s.name.clone()).collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.state.lock(),
+            |state| state.slaves.len(),
+            |state, names| names.extend(state.slaves.iter().map(|s| s.name.clone())),
+        )
     }
 
     /// `ipvlan_addr_busy`.
@@ -227,12 +230,14 @@ impl Port {
     fn lookup(&self, addr: Option<Addr>) -> Option<Target> {
         let addr = addr?;
         // The locks of the address tables are not taken with this one held.
-        let mut running: Vec<(u64, Target)> = {
-            let state = self.state.lock();
-            let up = state.slaves.iter().filter(|slave| slave.up);
-            up.map(|slave| (slave.net_ns_id, (slave.uid, slave.name.clone())))
-                .collect()
-        };
+        let mut running: Vec<(u64, Target)> = narf_lib::sync::snapshot_pre_reserved(
+            || self.state.lock(),
+            |state| state.slaves.iter().filter(|slave| slave.up).count(),
+            |state, running| {
+                let up = state.slaves.iter().filter(|slave| slave.up);
+                running.extend(up.map(|s| (s.net_ns_id, (s.uid, s.name.clone()))));
+            },
+        );
         let at = match &addr {
             Addr::V4(addr) => {
                 let names = running.iter().map(|(_, (_, name))| &**name);
@@ -414,14 +419,16 @@ impl Port {
     fn process(&self, queued: &Queued) {
         let dst = mac_at(&queued.frame, 0);
         let sender = queued.sent.as_ref().map(|sent| sent.dev.0);
-        let targets: Vec<Target> = {
-            let state = self.state.lock();
-            let running = state.slaves.iter().filter(|slave| slave.up);
-            running
-                .filter(|slave| Some(slave.uid) != sender && slave.mc_filter.contains(&dst))
-                .map(|slave| (slave.uid, slave.name.clone()))
-                .collect()
-        };
+        let targets: Vec<Target> = narf_lib::sync::snapshot_pre_reserved(
+            || self.state.lock(),
+            |state| state.slaves.len(),
+            |state, targets| {
+                let running = state.slaves.iter().filter(|slave| slave.up);
+                let receivers = running
+                    .filter(|slave| Some(slave.uid) != sender && slave.mc_filter.contains(&dst));
+                targets.extend(receivers.map(|slave| (slave.uid, slave.name.clone())));
+            },
+        );
         let copy = |skb: &Skb<'_>| {
             for target in &targets {
                 let success = skb.broadcast_one(target, sender.is_some());
@@ -455,7 +462,11 @@ fn ipvlan_process_multicast(_: WorkRef) {
 }
 
 fn process_backlogs() {
-    let ports: Vec<TcbArc<Port>> = PORTS.lock().values().cloned().collect();
+    let ports: Vec<TcbArc<Port>> = narf_lib::sync::snapshot_pre_reserved(
+        || PORTS.lock(),
+        |ports| ports.len(),
+        |ports, all| all.extend(ports.values().cloned()),
+    );
     for port in ports {
         let list = core::mem::take(&mut *port.backlog.lock());
         for queued in list.iter() {

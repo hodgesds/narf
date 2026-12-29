@@ -186,7 +186,11 @@ pub fn net_if_exists(net_ns_id: u64) -> Option<Arc<NetXfrm>> {
 
 /// Every namespace with tables.
 pub(crate) fn all_nets() -> Vec<Arc<NetXfrm>> {
-    NETS.lock().values().cloned().collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || NETS.lock(),
+        |nets| nets.len(),
+        |nets, all| all.extend(nets.values().cloned()),
+    )
 }
 
 /// `xfrm_net_exit`: drop the namespace's SAs (keys wiped as the last
@@ -196,14 +200,14 @@ pub fn remove_namespace(net_ns_id: u64) {
     let Some(n) = NETS.lock().remove(&net_ns_id) else {
         return;
     };
-    let states = n.sad.lock().drain(|_| true);
+    let states = n.states_drain(|_| true);
     for x in &states {
         x.kill();
         device::state_release(x);
     }
     active_sub(states.len());
     active_sub(n.spd.lock().blocked_by_default());
-    let pols = n.spd.lock().pols.drain(|_| true);
+    let pols = n.policies_drain(|_| true);
     for (_, p) in &pols {
         device::policy_release(p);
     }

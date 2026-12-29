@@ -21,7 +21,7 @@ use narf_filesystem::FsError;
 
 #[path = "intel_gpu_color_gen12.rs"]
 mod gen12;
-pub(crate) use gen12::{Profile, DISPLAY12_WORDS, MAX_COLOR_BLOB, MAX_COLOR_BLOB_TOTAL};
+pub(crate) use gen12::{Profile, DISPLAY12_WORDS};
 pub(crate) const MODE: u64 = 0x49028;
 pub(crate) const GAMMA: u64 = 0x4a480;
 const FRAME: u64 = 0x70040;

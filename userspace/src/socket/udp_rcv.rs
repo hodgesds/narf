@@ -45,7 +45,7 @@ impl Queued for DgramPacket6 {
 
 /// Take the datagram at the head of `inbox`, charged to `rmem`, if its checksum is wrong. If
 /// this gives nothing, the first one is right or the queue is empty.
-pub(super) fn take_wrong<P: Queued>(inbox: &mut VecDeque<P>, rmem: &mut UdpRmem) -> Option<P> {
+pub(super) fn take_wrong<P: Queued>(inbox: &mut TcbQueue<P>, rmem: &mut UdpRmem) -> Option<P> {
     if inbox.front_mut()?.is_right() {
         return None;
     }

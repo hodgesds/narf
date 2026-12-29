@@ -11,8 +11,8 @@
 extern crate alloc;
 
 use crate::tcb_map::TcbMap;
-use alloc::vec::Vec;
 use core::ops::Bound;
+use narf_lib::tcb_map::TcbChunks;
 
 /// The destinations one network namespace holds in one table:
 /// `FIB6_EXCEPTION_BUCKET_SIZE` (1024) buckets of `FIB6_MAX_DEPTH` (5).
@@ -84,7 +84,7 @@ impl<V> ExceptionTable<V> {
 
     /// Keep the entries `keep` picks.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Key, &mut V) -> bool) {
-        let mut gone = Vec::new();
+        let mut gone = TcbChunks::new();
         for (key, (_, value)) in &mut self.entries {
             if !keep(key, value) {
                 gone.push(*key);
@@ -113,6 +113,11 @@ impl<V> ExceptionTable<V> {
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Every destination, by its namespace, and what it has.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Key, &V)> {
+        self.entries.iter().map(|(key, (_, value))| (key, value))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
