@@ -53,6 +53,7 @@ use narf_scheduler::narf_time;
 
 use crate::iface;
 use crate::ifaddr;
+use crate::ip_mib::{self, Ip};
 use crate::ip_options::Compiled;
 use crate::ip_srr::SourceRoute;
 use crate::ipv4::Ipv4Addr;
@@ -131,6 +132,8 @@ pub(crate) fn try_forward_from(
     // been propagated into every interface when it was written.
     // A broadcast has asked `bc_forwarding` instead.
     if !to_all && !sysctl::device_forwarding(iface_in) {
+        // `ip_error`: `EHOSTUNREACH`.
+        ip_mib::count(net_ns_id, Ip::InAddrErrors);
         return false;
     }
     if packet.len() < MIN_HDR {
@@ -190,6 +193,7 @@ pub(crate) fn try_forward_from(
     // nowhere reachable. The ICMP reply carries the original header plus 8
     // bytes, which is what identifies the probe to traceroute.
     if packet[TTL_OFF] <= 1 {
+        ip_mib::count(net_ns_id, Ip::InHdrErrors);
         if icmp_ok {
             let error = build_time_exceeded(TE_TTL_EXCEEDED_IN_TRANSIT, packet);
             send_icmp_error(&tell, error);
@@ -205,7 +209,11 @@ pub(crate) fn try_forward_from(
     let route = match route::route_output(&flow) {
         Ok(route) => route,
         Err(why) => {
-            let code = unreachable_code(route::no_route_errno(why))
+            let errno = route::no_route_errno(why);
+            if i64::from(errno) == narf_lib::errno::ENETUNREACH {
+                ip_mib::count(net_ns_id, Ip::InNoRoutes);
+            }
+            let code = unreachable_code(errno)
                 .filter(|_| crate::icmp_limit::may_hear_of_no_route(net_ns_id, src.0))
                 .filter(|_| icmp_ok);
             if let Some(code) = code {
@@ -232,6 +240,7 @@ pub(crate) fn try_forward_from(
         return true;
     }
 
+    ip_mib::count(net_ns_id, Ip::ForwDatagrams);
     // Too big for the egress link. With DF set the packet must not be split,
     // so the sender is told the next-hop MTU — `ip_exceeds_mtu` gates on
     // exactly that bit, and this is the reply path-MTU discovery depends on.
@@ -247,6 +256,7 @@ pub(crate) fn try_forward_from(
     let destination = [packet[16], packet[17], packet[18], packet[19]];
     let mtu = crate::ip_pmtu::forward_mtu(net_ns_id, destination, egress.mtu, &route.metrics);
     if largest > mtu as usize && df {
+        crate::ip_output::count_frag_failure(net_ns_id);
         if icmp_ok {
             let error = build_fragmentation_needed(mtu as u16, packet);
             send_icmp_error(&tell, error);
@@ -338,6 +348,7 @@ pub(crate) fn try_forward_from(
     {
         return true;
     }
+    ip_mib::sent(net_ns_id, &owned);
     if to_all {
         // `arp_constructor`: RTN_BROADCAST.
         let sizes = (mtu, frag_max_size);

@@ -957,12 +957,8 @@ fn sock_mem_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SockMem {
 fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     use narf_lib::sysctl::ipv4_conf::{all, Key};
     use narf_lib::sysctl::tcp_mib::TcpMib;
-    // SNMP counters live in atomic globals across the net stack;
-    // until those land in narf_net, surface a baseline MIB with
-    // the static defaults RFC 1213 specifies as well-known. The reassembly
-    // counters are real (`IPSTATS_MIB_REASM*`, per network namespace), as
-    // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`), those of
-    // the `Tcp` line and the `TcpExt` ones TCP keeps.
+    use narf_net::ip_mib::{self, Ip};
+    let ip = |what: Ip| ip_mib::get(net_ns_id, what);
     let ctl = narf_lib::sysctl::tcp::of(net_ns_id);
     let tcp = |counter: TcpMib| ctl.mib.get(counter);
     // `TCP_MIB_CURRESTAB`, with the ends of connections within the host.
@@ -993,6 +989,16 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         icmp_types: icmp.types,
         icmp_out_rate_limit_global: icmp_global,
         icmp_out_rate_limit_host: icmp_host,
+        ip_in_receives: ip(Ip::InReceives),
+        ip_in_hdr_errors: ip(Ip::InHdrErrors),
+        ip_in_addr_errors: ip(Ip::InAddrErrors),
+        ip_forwd_datagrams: ip(Ip::ForwDatagrams),
+        ip_in_delivers: ip(Ip::InDelivers),
+        ip_out_requests: ip(Ip::OutRequests),
+        ip_out_discards: ip(Ip::OutDiscards),
+        ip_out_no_routes: ip(Ip::OutNoRoutes),
+        ip_out_transmits: ip(Ip::OutTransmits),
+        ip_ext: ip_mib::extended(net_ns_id),
         ip_in_unknown_protos: narf_net::ip_unknown::count_in(net_ns_id),
         ip_reasm_timeout: reasm.timeout,
         ip_reasm_reqds: reasm.reqds,

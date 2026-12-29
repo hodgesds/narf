@@ -147,6 +147,8 @@ pub(crate) fn receive(arrival: &Arrival<'_>, packet: &mut [u8]) -> Option<Receiv
     let options = match compiled {
         Ok(options) => options,
         Err(pointer) => {
+            // `ip_rcv_options`.
+            crate::ip_mib::count(arrival.net_ns_id, crate::ip_mib::Ip::InHdrErrors);
             stamp(packet, header);
             tell_of(arrival, packet, pointer, usize::from(pointer));
             return None;

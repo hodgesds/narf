@@ -259,6 +259,9 @@ pub struct SnmpMib {
     pub ip_frag_oks: u64,
     pub ip_frag_fails: u64,
     pub ip_frag_creates: u64,
+    pub ip_out_transmits: u64,
+    /// The values of [`IP_EXT_NAMES`].
+    pub ip_ext: [u64; 18],
 
     // ICMP
     pub icmp_in_msgs: u64,
@@ -999,19 +1002,51 @@ fn render_tcp_ext(counters: &[(&'static str, u64)]) -> String {
     alloc::format!("{names}\n{values}\n")
 }
 
+/// `snmp4_ipextstats_list`.
+const IP_EXT_NAMES: [&str; 18] = [
+    "InNoRoutes",
+    "InTruncatedPkts",
+    "InMcastPkts",
+    "OutMcastPkts",
+    "InBcastPkts",
+    "OutBcastPkts",
+    "InOctets",
+    "OutOctets",
+    "InMcastOctets",
+    "OutMcastOctets",
+    "InBcastOctets",
+    "OutBcastOctets",
+    "InCsumErrors",
+    "InNoECTPkts",
+    "InECT1Pkts",
+    "InECT0Pkts",
+    "InCEPkts",
+    "ReasmOverlaps",
+];
+
+/// The two `IpExt` rows.
+fn render_ip_ext(values: &[u64; 18]) -> String {
+    use core::fmt::Write as _;
+    let mut names = String::from("IpExt:");
+    let mut shown = String::from("IpExt:");
+    for (name, value) in IP_EXT_NAMES.iter().zip(values) {
+        let _ = write!(names, " {name}");
+        let _ = write!(shown, " {value}");
+    }
+    alloc::format!("{names}\n{shown}\n")
+}
+
 fn render_netstat(namespace: u64) -> Vec<u8> {
     let m = snmp_snapshot(namespace);
     // Linux emits each MIB family as a header row followed by a value row.
     // Keep the two lists positionally identical: iproute2 and procps parse
     // them by zipping fields rather than by accepting ad-hoc key/value text.
     alloc::format!(
-        "{}\
-IpExt: InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts OutBcastPkts InOctets OutOctets InNoECTPkts InECT1Pkts InECT0Pkts InCEPkts\n\
-IpExt: {} 0 0 0 0 0 0 0 0 0 0 0\n\
+        "{}{}\
 MPTcpExt: MPCapableSYNRX MPCapableSYNTX MPCapableSYNACKRX MPCapableACKRX\n\
 MPTcpExt: 0 0 0 0\n",
         render_tcp_ext(&m.tcp_ext),
-        m.ip_out_no_routes,
+        render_ip_ext(&m.ip_ext),
     )
     .into_bytes()
 }
@@ -1339,11 +1374,11 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
     // IP MIB
     let _ = writeln!(
         s,
-        "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates",
+        "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates OutTransmits",
     );
     let _ = writeln!(
         s,
-        "Ip: {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "Ip: {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
         m.ip_forwarding,
         m.ip_default_ttl,
         m.ip_in_receives,
@@ -1363,6 +1398,7 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
         m.ip_frag_oks,
         m.ip_frag_fails,
         m.ip_frag_creates,
+        m.ip_out_transmits,
     );
     icmp_put(&mut s, &m);
     icmpmsg_put(&mut s, &m.icmp_types);
@@ -2299,6 +2335,21 @@ kernel_test_in!(
     "filesystem/procfs/net",
     smoke_snmp_icmp_has_the_limits_of_its_messages
 );
+
+/// `netstat_seq_show`: every column of `IpExt`, in the order of v7.4.
+fn netstat_has_all_of_ip_ext() -> TestResult {
+    let mut values = [0; 18];
+    (values[0], values[6], values[17]) = (3, 1500, 1);
+    let wanted = "IpExt: InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts \
+                  OutBcastPkts InOctets OutOctets InMcastOctets OutMcastOctets InBcastOctets \
+                  OutBcastOctets InCsumErrors InNoECTPkts InECT1Pkts InECT0Pkts InCEPkts \
+                  ReasmOverlaps\nIpExt: 3 0 0 0 0 0 1500 0 0 0 0 0 0 0 0 0 0 1\n";
+    if render_ip_ext(&values) != wanted {
+        return TestResult::Fail("the line IpExt is not that of Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/net", netstat_has_all_of_ip_ext);
 
 /// `icmp_put`, `icmpmsg_put`: a type with a name is counted under it, and each type that there
 /// were messages of by its number, 16 of them on a line.

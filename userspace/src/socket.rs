@@ -14837,9 +14837,10 @@ impl SocketFile {
         if self.domain == AF_UNIX && flags & MSG_OOB != 0 {
             return Err(SockError::NotSupported);
         }
-        let (sndbuf, tclass) = {
+        let (sndbuf, (tclass, tos)) = {
             let options = self.options.lock();
-            (options.sndbuf as usize, options.ext.ipv6_tclass as u8)
+            let classes = (options.ext.ipv6_tclass as u8, options.ip_tos as u8);
+            (options.sndbuf as usize, classes)
         };
         let state = self.state.lock();
         // InetWired sockets route through the kernel TCP-over-NIC stack.
@@ -14969,11 +14970,19 @@ impl SocketFile {
         if let Some(flow) = loopback {
             if n > 0 {
                 self.loopback_stream_tstamps(flow, &buf[..n], tx.writer.clone());
-                if let tstamp::LoopbackFlow::V6 { dst, .. } = flow {
-                    if inet6_dgram::mapped_v4(&dst).is_none() {
-                        let ns = self.net_ns_id();
-                        narf_net::ipv6::mib::stream_within_host(ns, &dst, tclass, n);
+                let ns = self.net_ns_id();
+                let dst4 = match flow {
+                    tstamp::LoopbackFlow::V4 { dst, .. } => Some(dst.to_be_bytes()),
+                    tstamp::LoopbackFlow::V6 { dst, .. } => {
+                        let mapped = inet6_dgram::mapped_v4(&dst);
+                        if mapped.is_none() {
+                            narf_net::ipv6::mib::stream_within_host(ns, &dst, tclass, n);
+                        }
+                        mapped
                     }
+                };
+                if let Some(dst) = dst4 {
+                    narf_net::ip_mib::stream_within_host(ns, dst, tos, n);
                 }
             }
         }

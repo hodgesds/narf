@@ -573,7 +573,11 @@ pub fn icmp_echo_send_tstamped(
             onlink: opts.onlink,
             ..crate::route::Flow4::sent(sock.net_ns_id, target, &sent)
         };
-        iface::ethernet_route_for(flow, opts.oif).map_err(IcmpError2::Route)?
+        let found = iface::ethernet_route_for(flow, opts.oif);
+        if let Err(errno) = &found {
+            crate::ip_mib::no_route(sock.net_ns_id, *errno);
+        }
+        found.map_err(IcmpError2::Route)?
     };
     let src_ip = opts.src.filter(|s| *s != [0; 4]).unwrap_or(src);
     // `ip_append_data` (`ip_setup_cork` + `__ip_append_data`), before the
@@ -667,6 +671,8 @@ pub fn icmp_echo_send_tstamped(
         frame.discard(&iface);
         // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
         return if verdict == crate::netfilter::Verdict::Drop {
+            // `ip_send_skb`.
+            crate::ip_mib::count(sock.net_ns_id, crate::ip_mib::Ip::OutDiscards);
             Err(IcmpError2::NotPermitted)
         } else {
             Ok(())

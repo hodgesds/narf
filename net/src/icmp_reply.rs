@@ -171,7 +171,12 @@ impl Question<'_> {
         icmp[2..4].copy_from_slice(&sum.to_be_bytes());
 
         let packet = &mut frame[ETH_HDR_LEN..];
-        if crate::tcp_stack::nf_tx_filter_in(net_ns_id, &dev.name, packet) != Verdict::Accept {
+        let verdict = crate::tcp_stack::nf_tx_filter_in(net_ns_id, &dev.name, packet);
+        if verdict != Verdict::Accept {
+            if verdict == Verdict::Drop {
+                // `ip_send_skb`.
+                crate::ip_mib::count(net_ns_id, crate::ip_mib::Ip::OutDiscards);
+            }
             frame.discard(&dev);
             return;
         }

@@ -1644,6 +1644,13 @@ RTM_DELROUTE of an IPv4 route compares it, `/proc/net/route` marks unreachable
 and prohibit with RTF_REJECT and `*` as the device, and `/proc/net/ipv6_route`
 each with RTF_REJECT.
 
+**Counters.** Each network namespace counts its IPv4 packets where v7.4 does (`ip_mib`, the
+lines `Ip` of `/proc/net/snmp` and `IpExt` of `/proc/net/netstat`): as they come in and their
+header is looked at (`ip_rcv_core`), when no way in or on is found (`ip_error`), when they are
+passed on, given to a protocol, sent by this host (`__ip_local_out`), refused by a rule on
+their way out, and when they leave (`ip_finish_output2`), each fragment for itself. Packets
+that this host sends to itself without a frame on `lo` count as if there were one.
+
 **Policy rules.** `fib_rules` keeps the rules of a namespace, for each address
 family with its routes and under their lock. A rule names packets by source and
 destination prefix, input device (`lo` for packets of this host), output device,

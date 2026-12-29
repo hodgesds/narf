@@ -3644,7 +3644,9 @@ pub fn connect_start_in(
         mut nexthop,
         src,
         ..
-    } = ipv4_tcp_route(&way, (bound_addr, options.local_port), peer)?;
+    } = ipv4_tcp_route(&way, (bound_addr, options.local_port), peer)
+        // `tcp_v4_connect`.
+        .inspect_err(|errno| crate::ip_mib::no_route(net_ns_id, *errno))?;
     // A bound source address is kept (`inet->inet_saddr`).
     let local_addr = if bound_addr == [0; 4] {
         src
@@ -4156,15 +4158,29 @@ pub fn loopback_handshake_passes(
     passes
 }
 
-/// Count the packets of a handshake over IPv6 that the socket layer makes without
+/// Count the packets of a handshake that the socket layer makes without
 /// segments: the SYN, its answer, and the last ACK if there was a listener.
 fn count_loopback_handshake(net_ns_id: u64, from: SocketAddr, to: SocketAddr, listening: bool) {
     /// The headers of IPv6 and TCP, with the options of a SYN and of any other segment.
     const SYN: usize = 40 + 40;
     const RST: usize = 40 + 20;
     const ACK: usize = 40 + 32;
-    let (IpAddr::V6(from), IpAddr::V6(to)) = (from.ip(), to.ip()) else {
-        return;
+    let (from, to) = match (from.ip(), to.ip()) {
+        (IpAddr::V6(from), IpAddr::V6(to)) => (from, to),
+        (IpAddr::V4(from), IpAddr::V4(to)) => {
+            // Its header is half as long.
+            let count = |to: core::net::Ipv4Addr, len: usize| {
+                let packet = (1, len - 20);
+                crate::ip_mib::within_host(net_ns_id, to.octets(), packet, 0, Some(true));
+            };
+            count(to, SYN);
+            count(from, if listening { SYN } else { RST });
+            if listening {
+                count(to, ACK);
+            }
+            return;
+        }
+        _ => return,
     };
     let (from, to) = (from.octets(), to.octets());
     let count = |to: &[u8; 16], len| {
@@ -8224,7 +8240,12 @@ fn answer_syn4(
     segment: &[u8],
 ) {
     let parsed = segment_options(hdr, segment);
-    let Ok(egress) = ipv4_tcp_route(&listener.way, (dst, hdr.dst_port), (src, hdr.src_port)) else {
+    let (local, peer) = ((dst, hdr.dst_port), (src, hdr.src_port));
+    // `inet_csk_route_req`.
+    let found = ipv4_tcp_route(&listener.way, local, peer).inspect_err(|_| {
+        crate::ip_mib::count(listener.way.net_ns_id, crate::ip_mib::Ip::OutNoRoutes)
+    });
+    let Ok(egress) = found else {
         return listen_drop(listen_arc);
     };
     // "Never answer to SYNs send to broadcast or multicast".
@@ -8261,7 +8282,12 @@ fn open_cookie_child4(
     opts: OptionsState,
 ) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     let (local, peer) = ((dst, hdr.dst_port), (src, hdr.src_port));
-    let egress = ipv4_tcp_route(&listener.way, local, peer).ok()?;
+    // `inet_csk_route_child_sock`.
+    let egress = ipv4_tcp_route(&listener.way, local, peer)
+        .inspect_err(|_| {
+            crate::ip_mib::count(listener.way.net_ns_id, crate::ip_mib::Ip::OutNoRoutes)
+        })
+        .ok()?;
     let iss = hdr.acknowledgement.wrapping_sub(1);
     let mut child = passive_child4(listener, egress, src, dst, hdr, iss);
     child.parent_listener = Some(listener.id);

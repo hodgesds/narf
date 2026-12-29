@@ -436,17 +436,28 @@ pub fn udp_passes_loopback(
     tos: u8,
     payload: &[u8],
 ) -> Result<bool, UdpError> {
-    udp_copy_passes(
+    let ports = (source_port, destination_port);
+    let lo = iface::LOOPBACK_IFINDEX;
+    let passed = udp_hooks_pass(
         net_ns_id,
-        iface::LOOPBACK_IFINDEX,
-        source,
-        destination,
-        source_port,
-        destination_port,
-        ttl,
-        tos,
+        lo,
+        (source, destination),
+        ports,
+        (ttl, tos),
         payload,
-    )
+    );
+    let len = IPV4_HDR_LEN + UDP_HDR_LEN + payload.len();
+    let got = match &passed {
+        Ok(received) => Some(*received),
+        Err(UdpError::NotPermitted) => {
+            // `ip_send_skb`.
+            crate::ip_mib::count(net_ns_id, crate::ip_mib::Ip::OutDiscards);
+            None
+        }
+        Err(_) => return passed,
+    };
+    crate::ip_mib::within_host(net_ns_id, destination, (1, len), tos, got);
+    passed
 }
 
 /// [`udp_passes_loopback`] through the device `ifindex`: the copy of a
@@ -462,6 +473,26 @@ pub fn udp_copy_passes(
     destination_port: u16,
     ttl: u8,
     tos: u8,
+    payload: &[u8],
+) -> Result<bool, UdpError> {
+    let ends = (source, destination);
+    let ports = (source_port, destination_port);
+    let passed = udp_hooks_pass(net_ns_id, ifindex, ends, ports, (ttl, tos), payload);
+    if let Ok(received) = passed {
+        let len = IPV4_HDR_LEN + UDP_HDR_LEN + payload.len();
+        crate::ip_mib::copy_of_own(net_ns_id, destination, len, tos, received);
+    }
+    passed
+}
+
+/// The hooks for a datagram that this host sends to itself: out of the device `ifindex`, and
+/// back in.
+fn udp_hooks_pass(
+    net_ns_id: u64,
+    ifindex: u32,
+    (source, destination): ([u8; 4], [u8; 4]),
+    (source_port, destination_port): (u16, u16),
+    (ttl, tos): (u8, u8),
     payload: &[u8],
 ) -> Result<bool, UdpError> {
     use crate::netfilter::{ipv4_passes, HOOKS_IN, HOOKS_OUT};
@@ -755,7 +786,10 @@ fn udp_send_inner(
         },
         options.bind_to_device,
     )
-    .map_err(|_| UdpError::NoInterface)?;
+    .map_err(|errno| {
+        crate::ip_mib::no_route(net_ns_id, errno);
+        UdpError::NoInterface
+    })?;
     let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;
     let dst_port = dst.port;
@@ -944,6 +978,8 @@ fn udp_send_inner(
         }
         // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
         return if verdict == crate::netfilter::Verdict::Drop {
+            // `ip_send_skb`.
+            crate::ip_mib::count(net_ns_id, crate::ip_mib::Ip::OutDiscards);
             Err(UdpError::NotPermitted)
         } else {
             Ok(payload.len())

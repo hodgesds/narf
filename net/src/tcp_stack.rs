@@ -34,6 +34,7 @@ use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 use crate::arp_cache;
 use crate::arp_rules;
 use crate::iface;
+use crate::ip_mib::{self, Ip};
 use crate::ip_srr::SourceRoute;
 use crate::pkt::{
     self, parse_arp, parse_ipv4, ARP_OP_REPLY, ARP_OP_REQUEST, ETHERTYPE_ARP, ETHERTYPE_IPV4,
@@ -1001,7 +1002,23 @@ pub mod rx_csum {
     pub static TCP_CSUM_ERRORS: AtomicU64 = AtomicU64::new(0);
 }
 
+/// `ip_rcv`: `body` came in on `iface_in`.
 fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader, csum: RxCsum) {
+    if ip_mib::received(net_ns_id, body) {
+        ip_rcv_finish(body, net_ns_id, iface_in, eth, csum);
+    } else if body.len() >= pkt::IPV4_HDR_LEN {
+        let ihl = usize::from(body[0] & 0x0f) * 4;
+        let is_wrong = body
+            .get(..ihl)
+            .is_none_or(|header| ihl < pkt::IPV4_HDR_LEN || pkt::ip_checksum(header) != 0);
+        if is_wrong {
+            rx_csum::IP_HDR_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// `ip_rcv` behind `ip_rcv_core`: `body` begins with a whole, right header.
+fn ip_rcv_finish(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader, csum: RxCsum) {
     // ── Netfilter PRE_ROUTING + LOCAL_IN dispatch ──
     //
     // The hooks only READ the packet (conntrack parses the tuple, filter
@@ -1016,13 +1033,6 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     // Matches Linux's NF_HOOK call from `ip_rcv_core()` →
     // `ip_rcv_finish()` in `net/ipv4/ip_input.c`.
     if body.len() < crate::netfilter::IPV4_MIN_HDR_LEN {
-        return;
-    }
-    // `ip_rcv_core`: `if (unlikely(ip_fast_csum((u8 *)iph, iph->ihl)))
-    // goto csum_error;` — before any hook sees the packet.
-    let ihl = (body[0] & 0x0f) as usize * 4;
-    if ihl < pkt::IPV4_HDR_LEN || body.len() < ihl || pkt::ip_checksum(&body[..ihl]) != 0 {
-        rx_csum::IP_HDR_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
     }
     let mut ctx = crate::netfilter::PktCtx::new_ipv4_ref(
@@ -1110,6 +1120,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                     decided = ctx.packet();
                 }
             }
+            ip_mib::has_a_way_in(to_ns, dst, usize::from(ip.total_len));
             if !crate::ip_input_rules::takes(to_ns, to_dev, eth.dst, decided) {
                 return;
             }
@@ -1119,6 +1130,9 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             if to_all || !for_us || matches!(source_route, SourceRoute::Onward { .. }) {
                 // `ip_forward`: PACKET_HOST. Every router of the link has a frame for many.
                 if eth.dst[0] & 1 != 0 {
+                    if !to_all && !narf_lib::sysctl::ipv4::device_forwarding(to_dev) {
+                        ip_mib::count(to_ns, Ip::InAddrErrors);
+                    }
                     return;
                 }
                 let passing = crate::ip_forward::Passing {
@@ -1249,7 +1263,8 @@ pub(crate) fn reverse_path_ok(net_ns_id: u64, iface_in: &str, packet: &[u8], mar
 /// its transport protocol. `csum_verified` is the driver/GRO
 /// `CHECKSUM_UNNECESSARY` verdict; it never covers a reassembled datagram.
 /// Re-enter IPv4 receive with a packet IPsec decapsulated
-/// (`xfrm4_rcv_encap_finish`); `csum_unnecessary` as for a driver.
+/// (`xfrm4_rcv_encap_finish`); `csum_unnecessary` as for a driver. In transport mode it is the
+/// packet that came in, which has been counted.
 pub(crate) fn xfrm_rcv_ipv4(
     body: &[u8],
     net_ns_id: u64,
@@ -1261,7 +1276,16 @@ pub(crate) fn xfrm_rcv_ipv4(
         l4: csum_unnecessary,
         rx_queue: None,
     };
-    handle_ipv4(body, net_ns_id, iface_in, eth, csum);
+    let path = crate::xfrm::input::current();
+    let is_same = path
+        .entries()
+        .last()
+        .is_some_and(|last| last.mode == crate::xfrm::uapi::XFRM_MODE_TRANSPORT);
+    if is_same {
+        ip_rcv_finish(body, net_ns_id, iface_in, eth, csum);
+    } else {
+        handle_ipv4(body, net_ns_id, iface_in, eth, csum);
+    }
 }
 
 /// A whole packet for this host.
@@ -1271,6 +1295,22 @@ struct Local<'a> {
     frag_max_size: usize,
     /// `skb->mark`.
     mark: u32,
+}
+
+/// `inet_protos[protocol]`: whether somebody but raw sockets takes packets of `protocol`.
+fn has_receiver(net_ns_id: u64, protocol: u8) -> bool {
+    use crate::xfrm::uapi::{IPPROTO_AH, IPPROTO_COMP, IPPROTO_ESP, IPPROTO_IPIP, IPPROTO_IPV6};
+    match protocol {
+        IP_PROTO_TCP | IP_PROTO_UDP | IP_PROTO_ICMP | crate::igmp::PROTOCOL => true,
+        IPPROTO_ESP | IPPROTO_AH | IPPROTO_COMP => {
+            crate::xfrm::active() && crate::xfrm::net_if_exists(net_ns_id).is_some()
+        }
+        IPPROTO_IPIP | IPPROTO_IPV6 => {
+            crate::xfrm::active()
+                && crate::xfrm::net_if_exists(net_ns_id).is_some_and(|n| n.has_tunnel(IPPROTO_IPIP))
+        }
+        _ => false,
+    }
 }
 
 fn local_deliver_finish(
@@ -1299,6 +1339,10 @@ fn local_deliver_finish(
     // header. UDP datagram sockets still receive through handle_udp.
     let whole = &body[..usize::from(ip.total_len)];
     let raw = crate::icmp_sock::raw::deliver_rx(net_ns_id, iface_in, eth, whole);
+    // `ip_protocol_deliver_rcu` counts it whatever its receiver does about it.
+    if raw || has_receiver(net_ns_id, ip.protocol) {
+        ip_mib::count(net_ns_id, Ip::InDelivers);
+    }
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active()
         && crate::xfrm::input::local_deliver4(
@@ -1535,6 +1579,8 @@ pub(crate) fn nf_tx_filter_ct_in(
     csum_partial: bool,
     ct: Option<crate::netfilter::conntrack::CtRef>,
 ) -> crate::netfilter::Verdict {
+    // `__ip_local_out`.
+    ip_mib::count(net_ns_id, Ip::OutRequests);
     let ct = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::LocalOut,
@@ -1570,6 +1616,10 @@ pub(crate) fn nf_tx_filter_ct_in(
         {
             return crate::netfilter::Verdict::Stolen;
         }
+    }
+    if v == crate::netfilter::Verdict::Accept {
+        // Every caller goes on with `ip_finish_output`.
+        ip_mib::sent(net_ns_id, ipv4_packet);
     }
     v
 }

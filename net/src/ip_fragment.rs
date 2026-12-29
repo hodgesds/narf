@@ -305,6 +305,8 @@ pub struct ReasmStats {
     pub oks: u64,
     pub fails: u64,
     pub timeout: u64,
+    /// `ReasmOverlaps` of `/proc/net/netstat`.
+    pub overlaps: u64,
 }
 
 /// Per-namespace `struct fqdir`.
@@ -643,6 +645,7 @@ fn frag_queue(
         Insert::Dup => return None,
         // `IPFRAG_OVERLAP`: ReasmOverlaps (netstat) and the whole queue goes.
         Insert::Overlap => {
+            dir.stats.overlaps += 1;
             dir.kill(&key);
             dir.stats.fails += 1;
             return None;

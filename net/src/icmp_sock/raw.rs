@@ -248,7 +248,11 @@ pub fn send(
     match nf_tx_filter_in(ns, &route.dev.name, &mut frame[ETH_HDR_LEN..]) {
         crate::netfilter::Verdict::Accept => {}
         // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
-        crate::netfilter::Verdict::Drop => return Err(IcmpError2::NotPermitted),
+        crate::netfilter::Verdict::Drop => {
+            // `ip_send_skb`, `raw_send_hdrinc`.
+            crate::ip_mib::count(ns, crate::ip_mib::Ip::OutDiscards);
+            return Err(IcmpError2::NotPermitted);
+        }
         _ => return Ok(()),
     }
     if route.dev.name == "lo" {
