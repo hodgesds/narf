@@ -8337,6 +8337,14 @@ impl AddressSpace {
                 return Err(AddressSpaceError::AllocationFailed);
             }
 
+            if mode == SharedMremapMode::DontUnmap {
+                // `move_page_tables`: before a leaf of the source goes.
+                self.notify_invalidate(
+                    source_lo,
+                    source_hi,
+                    crate::mmu_notifier::MmuNotifierEvent::Unmap,
+                );
+            }
             if tracks_resident_leaves {
                 match mode {
                     SharedMremapMode::Duplicate => {
@@ -14216,6 +14224,10 @@ impl AddressSpace {
     ///    so the next user-mode access takes the demand-paging path
     ///    in `demand_alloc_page` and gets a freshly-zeroed frame.
     ///
+    /// A mapping of shared memory lets go of its pages too (`zap_vma_range_batched`),
+    /// and the next access finds them in the file. Other SHARED mappings keep what
+    /// they have.
+    ///
     /// Behavioural difference from Linux:
     /// - MADV_DONTNEED only: eager release + lazy zero-on-fault,
     ///   the "next access reads zero" contract. MADV_FREE takes the
@@ -14263,6 +14275,12 @@ impl AddressSpace {
         // the CPUs that wait for this one to acknowledge a shootdown.
         for (from, to) in dontneed_windows(lo, hi) {
             self.dontneed_window(from, to)?;
+            if self.root.as_u64() != 0 {
+                // As in `dontneed_window`, a LOCKED region keeps its pages.
+                self.zap_shared_window(from, to, |perms| {
+                    shmem_on_demand(perms) && !perms.contains(RegionPerms::LOCKED)
+                })?;
+            }
             narf_lib::sync::service_masked_work();
         }
         Ok(())
@@ -14323,8 +14341,8 @@ impl AddressSpace {
                 // the cross-AS double-free behind the "marginal-buddy"
                 // corruption. Every sibling teardown path
                 // (`unmap_region`, `punch_fixed`) skips SHARED for
-                // exactly this reason; MADV_DONTNEED must too — treat it
-                // as a no-op over a borrowed mapping.
+                // exactly this reason; MADV_DONTNEED must too. What it does
+                // to shared memory is up to `zap_shared_window`.
                 if r.perms.contains(RegionPerms::SHARED) {
                     return;
                 }
@@ -14547,7 +14565,8 @@ impl AddressSpace {
             // Private pages, swapped ones included.
             let mut zapped = self.dontneed_window(from, to);
             if zapped.is_ok() && self.root.as_u64() != 0 {
-                zapped = self.zap_shared_window(from, to);
+                zapped =
+                    self.zap_shared_window(from, to, |perms| perms.contains(RegionPerms::SHARED));
             }
             if let Err(error) = zapped {
                 // Never leave a marker over a page that is still mapped.
@@ -14562,14 +14581,19 @@ impl AddressSpace {
         walk
     }
 
-    /// Take the leaves of the shared pages in `[lo, hi)` and their reverse-map
-    /// owners (Linux `zap_vma_range`). The regions let go of pages of shared
-    /// memory ([`shmem_on_demand`]) and keep other borrowed frames. The root is
-    /// live and the VMA transaction is held. `AllocationFailed` has changed
-    /// nothing.
-    fn zap_shared_window(&self, lo: u64, hi: u64) -> Result<(), AddressSpaceError> {
-        let shared = |r: &Region| r.perms.contains(RegionPerms::SHARED);
-        if !self.regions.lock().overlapping_any(lo, hi, shared) {
+    /// Take the leaves of the pages in `[lo, hi)` of the shared regions that `takes`
+    /// picks by their permissions, and their reverse-map owners (Linux
+    /// `zap_vma_range`). The regions let go of pages of shared memory
+    /// ([`shmem_on_demand`]) and keep other borrowed frames. The root is live and the
+    /// VMA transaction is held. `AllocationFailed` has changed nothing.
+    fn zap_shared_window(
+        &self,
+        lo: u64,
+        hi: u64,
+        takes: fn(RegionPerms) -> bool,
+    ) -> Result<(), AddressSpaceError> {
+        let taken = |r: &Region| takes(r.perms);
+        if !self.regions.lock().overlapping_any(lo, hi, taken) {
             return Ok(());
         }
         // The pages of a region in the window, as far as they may have frames.
@@ -14585,7 +14609,7 @@ impl AddressSpace {
         let mut g = self.regions.lock();
         let leaving: usize = g
             .overlapping(lo, hi)
-            .filter(|r| shmem_on_demand(r.perms))
+            .filter(|r| taken(r) && shmem_on_demand(r.perms))
             .map(|r| {
                 let (first, last) = window(r);
                 let slots = r.phys.indexed_range(first, last);
@@ -14596,10 +14620,12 @@ impl AddressSpace {
         released
             .try_reserve(leaving)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        // Nothing below fails.
+        self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::Clear);
         let mut zapped = false;
         g.for_each_overlapping_mut(lo, hi, |r| {
             let (first, last) = window(r);
-            if !shared(r) || first == last {
+            if !taken(r) || first == last {
                 return;
             }
             // SAFETY: the region lock pins the shared region's backing; the
@@ -14623,7 +14649,7 @@ impl AddressSpace {
             });
             zapped = true;
         });
-        // They all count alike: `guard_walk` stops at a LOCK_EXEMPT mapping.
+        // They all count alike: no mapping of shared memory by demand is LOCK_EXEMPT.
         let kind = RegionPerms::SHARED | RegionPerms::SHMEM;
         g.acct.sub_resident(kind, released.len() as u64);
         // Before the region lock goes: whoever holds it next takes a page

@@ -323,6 +323,41 @@ fn smoke_abi_memfd_guard_lets_go_of_pages() -> TestResult {
 }
 kernel_test_in!("syscall_abi/memfd", smoke_abi_memfd_guard_lets_go_of_pages);
 
+/// `madvise_dontneed_single_vma` zaps its range: the mapping lets go of a page of shared
+/// memory, and the next fault finds it in the file, as it was.
+fn smoke_abi_memfd_dontneed_lets_go_of_pages() -> TestResult {
+    const MADV_DONTNEED: u64 = 4;
+    with_space(|space| {
+        let fd = memfd(2)?;
+        let base = map_touched(space, 2, 0, fd)?;
+        store(space, base, 0x46)?;
+        let (first, other) = (frame_at(space, base), frame_at(space, base + PAGE));
+        let resident = || space.memory_stats().shmem_resident_pages;
+        if call(Syscall::Madvise.raw(), a2(base, PAGE, MADV_DONTNEED)) != Some(0) {
+            return Err("MADV_DONTNEED failed");
+        }
+        if frame_at(space, base).is_some() || holders(first) != 1 || resident() != 1 {
+            return Err("the mapping still has the page");
+        }
+        if frame_at(space, base + PAGE) != other || holders(other) != 2 {
+            return Err("MADV_DONTNEED took the page beside it");
+        }
+        fault(space, base).map_err(|_| "the page did not come back")?;
+        if frame_at(space, base) != first || holders(first) != 2 || resident() != 2 {
+            return Err("the mapping has another page than the file");
+        }
+        if byte_at(space, base) != Some(0x46) {
+            return Err("a store through the mapping was lost");
+        }
+        let _ = unmap(base, 2);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/memfd",
+    smoke_abi_memfd_dontneed_lets_go_of_pages
+);
+
 /// `move_page_tables`: `MREMAP_DONTUNMAP` of shared memory leaves an empty mapping behind,
 /// also of pages behind `PROT_NONE`. The next fault there asks the file.
 fn smoke_abi_memfd_dontunmap_empties_the_source() -> TestResult {

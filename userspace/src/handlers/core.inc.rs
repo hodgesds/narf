@@ -26056,7 +26056,7 @@ struct ShmAttachment {
     offset: u64,
     fragments: ShmFragments,
     /// A destination record prepared before a shared `MREMAP_DONTUNMAP`
-    /// transaction mutates page tables. The per-address-space SysV mapping
+    /// transaction, or `shmat`, mutates page tables. The per-address-space SysV mapping
     /// transaction keeps this record private until commit; fixed-target punch
     /// accounting must preserve it while retiring the previous destination.
     pending_mremap: Option<u64>,
@@ -26434,22 +26434,29 @@ pub(crate) fn exit_shm(_pid: u64, tid: u64) {
     shm_free_backings(destroy);
 }
 
-/// What of `fragments` lies in `mapped`, which is in the order of the addresses.
-fn shm_fragments_in(fragments: &ShmFragments, mapped: &[(u64, u64)]) -> ShmFragments {
+/// What of `fragments` lies in `mapped`, which is in the order of the addresses. The error
+/// is no memory for the list.
+fn shm_fragments_in(
+    fragments: &ShmFragments,
+    mapped: &ShmFragments,
+) -> Result<ShmFragments, ()> {
     let mut kept = ShmFragments::new();
     for &(base, len) in fragments {
         let end = base.saturating_add(len);
-        let from = mapped.partition_point(|&(_, stop)| stop <= base);
-        for &(start, stop) in mapped[from..].iter().take_while(|range| range.0 < end) {
-            let (start, stop) = (start.max(base), stop.min(end));
-            match kept.last_mut() {
+        let mut next = mapped.partition_point(|&(at, size)| at.saturating_add(size) <= base);
+        while let Some(&(at, size)) = mapped.get(next).filter(|range| range.0 < end) {
+            next += 1;
+            let (start, stop) = (at.max(base), at.saturating_add(size).min(end));
+            if let Some(last) = kept.last_mut().filter(|last| last.0 + last.1 == start) {
                 // `mprotect` cut the mapping, not the attachment.
-                Some((at, size)) if *at + *size == start => *size += stop - start,
-                _ => kept.push((start, stop - start)),
+                last.1 += stop - start;
+            } else {
+                kept.try_reserve(1)?;
+                kept.push((start, stop - start));
             }
         }
     }
-    kept
+    Ok(kept)
 }
 
 /// Linux `dup_mmap` -> `shm_open`: `child` gets one logical attachment for each that it
@@ -26473,10 +26480,10 @@ pub(crate) fn fork_address_space_shm(
     if !attached {
         return Ok(());
     }
-    let mut mapped = alloc::vec::Vec::new();
-    for range in crate::mapped_file::mappings_with(child, RegionPerms::SYSV_SHM) {
-        mapped.try_reserve(1).map_err(|_| no_memory)?;
-        mapped.push(range);
+    let mut mapped = ShmFragments::new();
+    for (start, end) in crate::mapped_file::mappings_with(child, RegionPerms::SYSV_SHM) {
+        mapped.try_reserve(1).map_err(|()| no_memory)?;
+        mapped.push((start, end - start));
     }
     // `__shm_open`: the parent is the last to operate on the segment.
     let caller = current_task_id();
@@ -26488,27 +26495,37 @@ pub(crate) fn fork_address_space_shm(
     };
     // Counted before the parent can let go of its own.
     let mut segments = SHM_SEGMENTS.lock();
-    // One row at a time, as a copy of all would be made under the lock.
-    let mut row = 0;
+    // Nothing here waits for memory, as these are spinlocks: without it the fork fails, and
+    // the child's end detaches what it has by then.
+    let (mut row, mut at) = (0, 0);
     while let Some(((_, base), entries)) =
-        (map.spaces.get(&parent_key)).and_then(|rows| rows.get(row).cloned())
+        (map.spaces.get(&parent_key)).and_then(|rows| rows.get(row))
     {
-        row += 1;
-        for mut entry in entries {
-            entry.fragments = shm_fragments_in(&entry.fragments, &mapped);
-            if entry.fragments.is_empty() || entry.pending_mremap.is_some() {
-                continue;
-            }
-            let object = (entry.ipc_ns, entry.shmid);
-            let Some(seg) = segments.as_mut().and_then(|map| map.get_mut(&object)) else {
-                continue;
-            };
-            map.try_push((child_key, base), entry)
-                .map_err(|_| no_memory)?;
-            seg.nattch = seg.nattch.saturating_add(1);
-            seg.lpid = lpid;
-            seg.atime = now;
-        }
+        let Some(entry) = entries.get(at) else {
+            (row, at) = (row + 1, 0);
+            continue;
+        };
+        at += 1;
+        let fragments = shm_fragments_in(&entry.fragments, &mapped).map_err(|()| no_memory)?;
+        let object = (entry.ipc_ns, entry.shmid);
+        let segment = segments.as_mut().and_then(|map| map.get_mut(&object));
+        let there = !fragments.is_empty() && entry.pending_mremap.is_none();
+        let Some(seg) = segment.filter(|_| there) else {
+            continue;
+        };
+        let inherited = ShmAttachment {
+            ipc_ns: entry.ipc_ns,
+            shmid: entry.shmid,
+            base: entry.base,
+            offset: entry.offset,
+            fragments,
+            pending_mremap: None,
+        };
+        let key = (child_key, *base);
+        map.try_push(key, inherited).map_err(|_| no_memory)?;
+        seg.nattch = seg.nattch.saturating_add(1);
+        seg.lpid = lpid;
+        seg.atime = now;
     }
     Ok(())
 }
@@ -26711,7 +26728,8 @@ pub(crate) enum ShmMremapPrepareError {
 /// Registry transaction prepared before a shared `MREMAP_DONTUNMAP` page-table
 /// operation. A SysV source installs one hidden destination attachment up
 /// front, so commit performs no attachment allocation after memory has changed.
-/// Non-SysV shared sources still carry fixed-target punch accounting.
+/// Non-SysV shared sources still carry fixed-target punch accounting. `shmat`
+/// prepares its attachment in the same way.
 ///
 /// The caller must keep `shm_mapping_transaction(as_key)` locked from prepare
 /// through commit/abort. Dropping this value rolls back only the hidden SysV
@@ -27131,6 +27149,30 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         return Err(ShmMremapPrepareError::SegmentMissing);
     }
 
+    shm_prepare_attachment(
+        as_key,
+        object,
+        offset,
+        (new_base, new_len),
+        lpid,
+        destroy_after_punch,
+    )
+}
+
+/// Install the hidden attachment of the segment `object`, from its byte `offset` on, for the
+/// mapping `(base, length)` that `mremap` or `shmat` is about to make. So that call has
+/// nothing left to fail once the mapping is there, and a fault in it finds its segment.
+/// `destroy_after_punch` has room for the segments that go with what is replaced.
+///
+/// The caller holds `shm_mapping_transaction(as_key)` until the plan is consumed or dropped.
+fn shm_prepare_attachment(
+    as_key: u64,
+    object: ShmObjectKey,
+    offset: u64,
+    (new_base, new_len): (u64, u64),
+    lpid: u64,
+    destroy_after_punch: alloc::vec::Vec<u64>,
+) -> Result<PreparedShmMremapAlias, ShmMremapPrepareError> {
     let token = SHM_NEXT_MREMAP_PREPARATION
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(1)
@@ -27261,10 +27303,20 @@ impl PreparedShmMremapAlias {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
-        self.commit_pending();
+        self.commit_pending(1);
     }
 
-    fn commit_pending(&mut self) {
+    /// [`Self::commit`] for `shmat`, which has counted its attachment in `shm_nattch` since
+    /// it looked the segment up.
+    pub(crate) fn commit_counted(mut self, target_punched: bool) {
+        if target_punched {
+            self.apply_prepared_punch(self.new_base, self.new_base + self.len);
+        }
+        self.commit_pending(0);
+    }
+
+    /// Publish the hidden attachment, which adds `count` to `shm_nattch`.
+    fn commit_pending(&mut self, count: u64) {
         let Some((token, object)) = self.pending else {
             return;
         };
@@ -27285,7 +27337,7 @@ impl PreparedShmMremapAlias {
                 .as_mut()
                 .and_then(|segments| segments.get_mut(&object))
                 .expect("live SysV mremap source lost its backing segment");
-            segment.nattch = segment.nattch.saturating_add(1);
+            segment.nattch = segment.nattch.saturating_add(count);
             segment.lpid = self.lpid;
             segment.atime = now;
             attachment.pending_mremap = None;
@@ -27299,7 +27351,7 @@ impl PreparedShmMremapAlias {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
-        self.commit_pending();
+        self.commit_pending(1);
         self.apply_prepared_punch(old_base, old_base + old_len);
     }
 

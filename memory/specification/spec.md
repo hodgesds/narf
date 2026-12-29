@@ -1470,7 +1470,7 @@ pub fn registered_intervals() -> usize;
 /// is held and before any frame it retires is released:
 ///   Unmap         punch_fixed* (munmap, MAP_FIXED, brk shrink, mremap
 ///                 target), unmap_region, unmap_huge_region, the mremap and
-///                 MREMAP_DONTUNMAP source (relocate_*, dontunmap_*), the
+///                 MREMAP_DONTUNMAP source (relocate_*, dontunmap_*, alias_shared_*), the
 ///                 OOM reaper;
 ///   Clear         zap_mapping_range* (truncate), madvise_dontneed,
 ///                 madvise_guard_install, COW break (cow_split_mode),
@@ -1968,8 +1968,9 @@ impl AddressSpace {
     /// releases private pages as MADV_DONTNEED does; a SHARED page keeps its
     /// borrowed frame but loses its leaf and its rmap owner, and no installer
     /// (fault repair, `materialize`, mprotect, mremap) maps it until the marker
-    /// is removed. Of shared memory the region lets go of the frame too, and the
-    /// next fault finds the page in its file. No page is mapped under a marker once install returned: with
+    /// is removed. Of shared memory the region lets go of the frame too, as for
+    /// MADV_DONTNEED, and the next fault finds the page in its file. No page is
+    /// mapped under a marker once install returned: with
     /// the markers it cancels the demand claims of their pages, and it holds the
     /// VMA transaction, with swap batches kept out, until the last page is gone.
     /// Its caller holds no spinlock.

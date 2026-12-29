@@ -1199,7 +1199,9 @@ signal, `ESRCH` without such a process.
 upward, and validates complete coverage across base and hardware-huge VMAs
 before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
 same length rounding and full-coverage rule to base-page mappings before
-discarding resident private backing. Both treat a page-aligned zero-length
+discarding resident private backing. `MADV_DONTNEED` also takes the pages of
+shared memory (tmpfs, memfd, SysV, shared anonymous) from a mapping that is not
+locked; the next access finds them in the file. Both treat a page-aligned zero-length
 request as a successful no-op; failed hole validation leaves every mapped
 fragment unchanged. A private mapping that is locked and
 becomes writable gets pages of its own at once (`mprotect_fixup`), not with
@@ -2171,8 +2173,8 @@ so a first concurrent attach cannot race an unaccounted unmap. `munmap(2)`,
 later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
 logical attachment. Fork duplicates each inherited attachment and its count,
 in the VMA transaction that copies the mappings (`fork_address_space_shm`), since
-the child finds the segment's pages through its attachments; `shmat` publishes the
-mapping and the attachment in one such transaction.
+the child finds the segment's pages through its attachments; `shmat` prepares the
+attachment before the mapping and publishes both in one such transaction.
 `CLONE_VM` processes share one mm-level attachment; exec and final
 process exit close the old address space's attachments. Segment backing belongs
 to the IPC object rather than its creator process. A segment has a
