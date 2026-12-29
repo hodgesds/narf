@@ -339,6 +339,8 @@ pub fn drain_compaction_gated() -> u64;
 /// concurrent allocators cannot pass the check together and drain past the
 /// floor. A claim refusal wakes/requests reclaim (OOM-authorized only for a
 /// sleepable kernel allocation; a ticket for a user allocation).
+/// A block of several pages claims in the zone that it comes from alone, and is refused
+/// there without a ticket. An ordinary one asks Dma32 next, before its caller reclaims.
 /// A single page that may come from any node comes last from the nodes that are
 /// down to their share of `min` (`get_page_from_freelist`).
 /// A masked allocation that could be

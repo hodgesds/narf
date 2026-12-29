@@ -2791,7 +2791,7 @@ fn reserve_permits(
     node: usize,
     pages: usize,
 ) -> Result<ReserveClaim, FrameAllocError> {
-    reserve_permits_zoned(ctx, node, default_zone(), pages)
+    reserve_permits_zoned(ctx, node, default_zone(), pages, true)
 }
 
 /// Zone-aware central reserve gate. The watermarks consulted are the
@@ -2799,11 +2799,18 @@ fn reserve_permits(
 /// maps it to: while the ceiling is in force a Normal request is served
 /// from Dma32, the only mapped RAM, so the Dma32 watermarks are the ones
 /// that apply.
+///
+/// `any_zone` is for a caller that then takes the pages from whichever zone is
+/// above its mark ([`alloc_order0_by_zone`]). One that takes them from `zone`
+/// alone passes `false`: what Dma32 has to spare says nothing about `zone`
+/// (Linux `get_page_from_freelist` asks for each zone's own mark). It is
+/// refused with `Exhausted` and may ask for another zone.
 fn reserve_permits_zoned(
     ctx: AllocContext,
     node: usize,
     zone: buddy::Zone,
     pages: usize,
+    any_zone: bool,
 ) -> Result<ReserveClaim, FrameAllocError> {
     let node = node.min(MAX_NUMA_NODES - 1);
     let zone = effective_zone(zone);
@@ -2827,7 +2834,17 @@ fn reserve_permits_zoned(
     } else {
         crate::reclaim::watermark_min_zone(zone)
     };
-    if let Some(claim) = claim_zone_headroom(zone, pages, floor) {
+    let claim = if any_zone {
+        claim_zone_headroom(zone, pages, floor)
+    } else {
+        try_reserve_claim_on(
+            &RESERVE_CLAIMS[zone.index()],
+            || zone_free(zone) as u64,
+            pages,
+            floor,
+        )
+    };
+    if let Some(claim) = claim {
         return Ok(claim);
     }
     // The claim failed: this allocation would breach its floor. Ask for
@@ -2844,6 +2861,10 @@ fn reserve_permits_zoned(
         }
         return Err(FrameAllocError::Exhausted);
     }
+    if !any_zone {
+        crate::reclaim::request_reclaim(reclaim_node(node), pages);
+        return Err(FrameAllocError::Exhausted);
+    }
     Err(pressure_ticket(node))
 }
 
@@ -2854,15 +2875,16 @@ fn reserve_or_reclaim(
     node: usize,
     zone: buddy::Zone,
     pages: usize,
+    any_zone: bool,
 ) -> Result<ReserveClaim, FrameAllocError> {
     use crate::direct_reclaim::InPlaceFor;
 
-    let claim = reserve_permits_zoned(ctx, node, zone, pages);
+    let claim = reserve_permits_zoned(ctx, node, zone, pages, any_zone);
     if claim.is_err()
         && ctx == AllocContext::KernelAboveMin
         && crate::direct_reclaim::reclaim_in_place(node, InPlaceFor::Pages) != 0
     {
-        return reserve_permits_zoned(ctx, node, zone, pages);
+        return reserve_permits_zoned(ctx, node, zone, pages, any_zone);
     }
     claim
 }
@@ -4328,7 +4350,7 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
     crate::leaf_lock::assert_none_held("frame allocation");
     let flags = crate::context::alloc_flags();
     make_room_first(node, default_zone(), 1, ctx);
-    let _claim = reserve_or_reclaim(ctx, node, default_zone(), 1)?;
+    let _claim = reserve_or_reclaim(ctx, node, default_zone(), 1, true)?;
     // Memory-cgroup accounting: a user page is charged to the current task's
     // cgroup before the allocation commits, and the charge is recorded on
     // the frame so its final free uncharges the same cgroup. Kernel
@@ -4554,10 +4576,13 @@ pub fn alloc_pages_on_ctx(
     order: u8,
     ctx: AllocContext,
 ) -> Result<PhysFrame, FrameAllocError> {
-    let block = alloc_pages_on_ctx_zoned(node, default_zone(), order, ctx);
+    // Memory that is free in Dma32 comes before reclaim: `__alloc_pages_slowpath` begins
+    // once no zone of the list has any.
+    let last = !crate::reclaim::dma32_can_stand_in(order);
+    let block = alloc_block_from(node, default_zone(), order, ctx, last);
     if matches!(block, Err(FrameAllocError::Exhausted)) && crate::reclaim::dma32_can_stand_in(order)
     {
-        return alloc_pages_on_ctx_zoned(node, buddy::Zone::Dma32, order, ctx);
+        return alloc_block_from(node, buddy::Zone::Dma32, order, ctx, true);
     }
     block
 }
@@ -4572,24 +4597,42 @@ pub fn alloc_pages_on_ctx_zoned(
     order: u8,
     ctx: AllocContext,
 ) -> Result<PhysFrame, FrameAllocError> {
+    alloc_block_from(node, zone, order, ctx, true)
+}
+
+/// [`alloc_pages_on_ctx_zoned`]. `last`: the caller has no other zone to ask, so that
+/// memory which can be refused is reclaimed for in place ([`reserve_or_reclaim`]).
+fn alloc_block_from(
+    node: usize,
+    zone: buddy::Zone,
+    order: u8,
+    ctx: AllocContext,
+    last: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     crate::leaf_lock::assert_none_held("frame allocation");
     if order > MAX_ORDER {
         return Err(FrameAllocError::Exhausted);
     }
     let flags = crate::context::alloc_flags();
     make_room_first(node, zone, 1 << order, ctx);
-    // One atomic claim for the whole block against the caller's floor. A
+    // One atomic claim for the whole block against the caller's floor in
+    // `zone`, which is where the block comes from. A
     // non-kernel block that only fails the claim because slab frames are
     // parked gets the slab-reclaim retry `block_leaves_min` used to give
     // the plain check, then claims again.
-    let _claim = match reserve_or_reclaim(ctx, node, zone, 1usize << order) {
+    let claim = if last {
+        reserve_or_reclaim(ctx, node, zone, 1usize << order, false)
+    } else {
+        reserve_permits_zoned(ctx, node, zone, 1usize << order, false)
+    };
+    let _claim = match claim {
         Ok(claim) => claim,
         Err(error) => {
             if !ctx.may_use_reserve()
                 && flags.may_reclaim()
                 && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
             {
-                reserve_permits_zoned(ctx, node, zone, 1usize << order)?
+                reserve_permits_zoned(ctx, node, zone, 1usize << order, false)?
             } else {
                 return Err(error);
             }
@@ -8189,12 +8232,18 @@ fn smoke_reserve_claim_headroom_is_atomic() -> narf_kernel_test::TestResult {
     if try_reserve_claim_on(&COUNTER, || 110, 4, 100).is_some() {
         return TestResult::Fail("claims overshot the floor together");
     }
-    if try_reserve_claim_on(&COUNTER, || 110, 2, 100).is_none() {
+    // Held to the end: a claim that is not kept is given back at once.
+    let last = try_reserve_claim_on(&COUNTER, || 110, 2, 100);
+    if last.is_none() {
         return TestResult::Fail("claim exactly to the floor refused");
     }
     drop(first);
     if COUNTER.load(Ordering::Acquire) != 2 {
         return TestResult::Fail("dropping a claim did not return its headroom");
+    }
+    drop(last);
+    if COUNTER.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("the last claim left headroom behind");
     }
     TestResult::Pass
 }
@@ -8641,7 +8690,10 @@ fn smoke_dma32_helps_out_above_its_reserve() -> narf_kernel_test::TestResult {
     let saved = crate::reclaim::__test_swap_watermark_min(buddy::Zone::Normal, high);
     let short = crate::reclaim::user_alloc_would_breach_reserve();
     let page = alloc_frame_on_ctx(current_cpu_node(), AllocContext::UserUncharged);
+    let stalls = || crate::vmstat::events(VmEvent::AllocstallNormal);
+    let stalls_before = stalls();
     let block = alloc_pages_above_min(2);
+    let stalled = stalls() != stalls_before;
     // Once Dma32 has only its reserve left, the request is refused.
     let saved_reserve = crate::reclaim::lowmem_reserve_pages();
     crate::reclaim::__set_lowmem_reserve_pages_for_test(1 << 40);
@@ -8671,6 +8723,9 @@ fn smoke_dma32_helps_out_above_its_reserve() -> narf_kernel_test::TestResult {
     }
     if !block.is_ok_and(is_low) {
         return TestResult::Fail("a block was not taken from below 4 GiB");
+    }
+    if stalled {
+        return TestResult::Fail("a task reclaimed for a block that Dma32 has");
     }
     if refused.is_ok() {
         return TestResult::Fail("the reserve for 32-bit devices was used up");
