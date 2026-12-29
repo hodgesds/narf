@@ -2856,7 +2856,7 @@ static TOMBSTONES: IrqSafeSpinLock<Option<TcbMap<u32, Tombstone>>> = IrqSafeSpin
 /// `narf_lib::errno`; 0 ends the connection without one. Unread received
 /// bytes stay readable until the socket is closed.
 pub(super) fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCause) {
-    let (id, owned, done, unread, mut mem) = {
+    let (id, owned, done, unread, mut mem, on_syn) = {
         let mut t = arc.lock();
         t.sk_err = err;
         t.drop_cause = Some(cause);
@@ -2870,7 +2870,8 @@ pub(super) fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCa
         // No socket will ask about a child that was not accepted, or about a
         // connection after its `close`.
         let owned = t.parent_listener.is_none() && !t.orphan;
-        (t.id, owned, t.fin_received, unread, t.mem.take())
+        let mem = t.mem.take();
+        (t.id, owned, t.fin_received, unread, mem, t.on_syn.take())
     };
     mem.release_to(unread.capacity(), 0);
     if owned && (err != 0 || unread.has_data()) {
@@ -2890,6 +2891,9 @@ pub(super) fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCa
         );
     }
     remove_tcb(id);
+    if let Some(over) = on_syn {
+        over(id);
+    }
     // A reader or writer parked on this socket must wake to see the error.
     crate::readiness::notify(id as u64);
 }
@@ -3464,7 +3468,8 @@ pub struct ConnectOptions {
     /// For [`connect_unheard_in`]: the listener has no room yet. This is called with the
     /// connection for each SYN that is sent again, with none of it locked and perhaps in
     /// an interrupt, and ends the wait by [`super::within_host::connect_finished`] or
-    /// [`super::within_host::connect_refused`].
+    /// [`super::within_host::connect_refused`]. It is called once more when the connect has
+    /// failed ([`super::within_host::connect_waits`]).
     pub on_syn: Option<fn(u32)>,
 }
 

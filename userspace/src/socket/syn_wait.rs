@@ -31,7 +31,7 @@ use super::{errno, RingBuf, SockError, SocketFile, SocketOpResult, SocketState};
 /// until the next one comes.
 static WAITING: IrqSafeSpinLock<BTreeMap<u32, Weak<SocketFile>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
-/// Those whose SYN has gone out again.
+/// Those whose SYN has gone out again, or whose connect has failed.
 static ARRIVED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
 static WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(answer_syns));
 
@@ -56,7 +56,7 @@ fn answer_syns(_: WorkRef) {
 
 impl SocketFile {
     /// `tcp_connect`: the listener for `conn` has dropped the first SYN. The port of this
-    /// end stays with the socket.
+    /// end stays with the socket, until the connect fails.
     pub(super) fn tcp_syn_sent(self: &Arc<Self>, conn: Arriving) -> SocketOpResult {
         let options = ConnectOptions {
             on_syn: Some(syn_arrived),
@@ -88,6 +88,9 @@ impl SocketFile {
             WAITING.lock().remove(&id);
             return;
         };
+        if !within_host::connect_waits(id) {
+            return self.tcp_connect_failed(id, conn);
+        }
         let Arriving { ns, from, to, .. } = conn;
         let listener = match to.ip() {
             IpAddr::V4(ip) => listener4(ip.into(), &conn),
@@ -108,9 +111,24 @@ impl SocketFile {
             // The next SYN may find room.
             Err(SockError::AcceptQueueFull) => within_host::syn_dropped(ns),
             Err(_) => {
-                WAITING.lock().remove(&id);
                 within_host::connect_refused(id);
+                self.tcp_connect_failed(id, conn);
             }
+        }
+    }
+
+    /// `tcp_set_state` to TCP_CLOSE, `inet_put_port`: a port that the connect chose is free
+    /// at once, though the socket has the error yet. One that was bound stays.
+    fn tcp_connect_failed(&self, id: u32, conn: Arriving) {
+        WAITING.lock().remove(&id);
+        let state = self.state.lock();
+        // Another connect of this socket may have the same port.
+        if matches!(
+            &*state,
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. }
+                if *tcb_id == id
+        ) {
+            self.tcp_unclaim_port(conn.from.port());
         }
     }
 
@@ -305,9 +323,29 @@ mod tests {
         if late.connect(family) != Err(SockError::InProgress) {
             return Err("a connect to a full queue is not in progress");
         }
+        let port = {
+            let bound = late.0.local_addr().ok_or("no local address")?;
+            u16::from_be_bytes([bound.body[0], bound.body[1]])
+        };
+        let takes_the_port = || {
+            let mut ip = [0; 16];
+            ip[15] = 1;
+            Socket::new(family).does(SocketOp::Bind {
+                addr: match family {
+                    AF_INET => make_sockaddr_in(0x7f00_0001, port),
+                    _ => make_sockaddr_in6(ip, port),
+                },
+            })
+        };
+        if takes_the_port() != Err(SockError::AddrInUse) {
+            return Err("a socket in SYN_SENT does not hold its port");
+        }
         drop(listener);
         if !late.sends_again() {
             return Err("the connect ended with its listener");
+        }
+        if takes_the_port() != Ok(0) {
+            return Err("a connect that failed holds its port");
         }
         match late.connect(family) {
             Err(e) if e.errno() == errno::ECONNREFUSED as i32 => Ok(()),

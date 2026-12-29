@@ -5216,6 +5216,9 @@ fn smoke_a_listener_hears_each_syn_again() -> TestResult {
         if tcp_core::take_sock_error(id) != error {
             return TestResult::Fail("the connect ended with another error");
         }
+        if HEARD.swap(0, Ordering::Relaxed) != u32::from(refused) {
+            return TestResult::Fail("whoever asked was not told that the connect had failed");
+        }
         tcp_core::release(id);
     }
     TestResult::Pass

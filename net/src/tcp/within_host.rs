@@ -972,6 +972,11 @@ pub fn connect_refused(id: u32) {
     abort_tcb(&arc, ECONNREFUSED as i32, DropCause::PeerReset);
 }
 
+/// Whether the connect of the connection `id` still waits for a listener of this host.
+pub fn connect_waits(id: u32) -> bool {
+    lookup_tcb(id).is_some_and(|arc| arc.lock().state == TcpState::SynSent)
+}
+
 /// `tcp_finish_connect`: a listener of this host has taken the connection `id`, which
 /// waited for that, and both ends are with the socket layer from now on. Whether it was
 /// still waiting.
