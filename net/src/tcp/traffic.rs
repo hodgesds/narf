@@ -68,6 +68,8 @@ pub struct Info {
     pub dsack_dups: u32,
     pub reord_seen: u32,
     pub rcv_ooopack: u32,
+    /// How often a timeout changed the transmit hash.
+    pub rehash: u32,
     pub total_rto: u16,
     pub total_rto_recoveries: u16,
     pub total_rto_time_ms: u32,
@@ -214,6 +216,7 @@ pub(super) fn of(t: &Tcb) -> Info {
         dsack_dups: t.loss.dsack_dups,
         reord_seen: t.rack.reord_seen,
         rcv_ooopack: traffic.rcv_ooopack,
+        rehash: t.txhash.timeouts,
         total_rto: traffic.total_rto as u16,
         total_rto_recoveries: traffic.total_rto_recoveries as u16,
         total_rto_time_ms: rto_time_ms(traffic, now) as u32,

@@ -22,6 +22,18 @@ pub(crate) fn install() {
             append: None,
         },
         NetSysctl {
+            path: "net/ipv6/auto_flowlabels",
+            read: ip_sysctl::show_auto_flow_labels,
+            write: |ns, s| ip_sysctl::store(ns, Key::AutoFlowLabels, s).map_err(sysctl_errno),
+            append: None,
+        },
+        NetSysctl {
+            path: "net/ipv6/flowlabel_state_ranges",
+            read: |ns| ip_sysctl::show(ns, Key::FlowLabelStateRanges),
+            write: |ns, s| ip_sysctl::store(ns, Key::FlowLabelStateRanges, s).map_err(sysctl_errno),
+            append: None,
+        },
+        NetSysctl {
             path: "net/ipv4/tcp_reflect_tos",
             read: |ns| ip_sysctl::show(ns, Key::TcpReflectTos),
             write: |ns, s| ip_sysctl::store(ns, Key::TcpReflectTos, s).map_err(sysctl_errno),

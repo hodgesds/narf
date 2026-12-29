@@ -3653,7 +3653,7 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 
 ### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
 
-`net.ipv4.tcp_*` and `net.core.somaxconn` have a value for each network namespace
+`net.ipv4.tcp_*`, `net.core.somaxconn` and `net.core.txrehash` have a value for each network namespace
 (`struct netns_ipv4`). `narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
 a connection keeps them as `Tcb::ctl`, so that a segment takes no lock to read one:
 what a namespace changes holds for its connections at once, save what a connection
@@ -3820,6 +3820,19 @@ IPv4 segments are numbered one after another from a random start (`inet_id`), on
 number for each segment that the device makes of a large one, and only
 `IP_PMTUDISC_DO` and `IP_PMTUDISC_WANT` set DF. The SYN-ACK of a
 listener has DF and no number.
+
+Each connection has a transmit hash, a random number (`net/src/tcp/txhash.rs`,
+`sk_txhash`). A SYN-ACK and its connection have the same one, a SYN cookie is its own,
+and TIME-WAIT keeps that of the connection. Over IPv6 a segment that names no flow label
+gets one of the hash if `IPV6_AUTOFLOWLABEL` or `net.ipv6.auto_flowlabels` wants it
+(`ip6_make_flowlabel`), with the highest bit set under `net.ipv6.flowlabel_state_ranges`.
+With `net.ipv6.fib_multipath_hash_policy` 0 the hash also picks one of several equal
+routes (`Flow6::mp_hash`). A timeout that does not end the connection changes the hash
+and looks the route up again, unless `SO_TXREHASH` is 0; `tcpi_rehash` and
+`TcpTimeoutRehash` count that. A peer that sends old data again with another flow label
+has not got the ACKs, so they go another way too (`TcpDuplicateDataRehash`). The transmit
+queue goes by addresses and ports, not by the hash, to be the one that the answers come
+in on.
 
 What no socket sends has DF, no number and the default TTL or hop limit: a reset
 that answers a segment, with the segment's type of service or traffic class; an ACK

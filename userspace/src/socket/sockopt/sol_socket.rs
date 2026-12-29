@@ -84,9 +84,12 @@ impl SocketFile {
                 }
                 let mut v = val as u8;
                 if v == SOCK_TXREHASH_DEFAULT {
-                    v = SYSCTL_TXREHASH;
+                    v = self.tcp_sysctls().txrehash.get() as u8;
                 }
                 self.options.lock().ext.txrehash = v;
+                self.update_tcb(|id, opts| {
+                    narf_net::tcp::core::set_ip_fields(id, opts.ip_fields());
+                });
                 OK
             }
             SO_PEEK_OFF => return None,

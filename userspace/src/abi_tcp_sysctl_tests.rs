@@ -53,6 +53,7 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
     const U8: (i64, i64) = (0, 255);
     let keys = [
         ("core/somaxconn", (0, INT.1)),
+        ("core/txrehash", (0, 1)),
         ("ipv4/tcp_max_syn_backlog", INT),
         ("ipv4/tcp_max_tw_buckets", INT),
         ("ipv4/tcp_challenge_ack_limit", INT),
@@ -331,6 +332,7 @@ fn smoke_abi_tcp_sysctls_of_a_network_namespace() -> TestResult {
             return Err("unshare(CLONE_NEWNET) failed");
         }
         if value("core/somaxconn")? != "4096"
+            || value("core/txrehash")? != "1"
             || value("ipv4/tcp_syncookies")? != "1"
             || value("ipv4/tcp_challenge_ack_limit")? != "2147483647"
             || value("ipv4/tcp_invalid_ratelimit")? != "500"

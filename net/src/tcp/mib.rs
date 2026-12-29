@@ -199,10 +199,15 @@ pub enum Mib {
     KeepAlive,
     /// `TCPWinProbe`: probes of a closed window sent.
     WinProbe,
+    /// `TcpTimeoutRehash`: timeouts after which a connection took another transmit hash
+    /// (`tcp::txhash`).
+    TimeoutRehash,
+    /// `TcpDuplicateDataRehash`: those that it took since its ACKs did not arrive.
+    DuplicateDataRehash,
 }
 
 /// Number of counters.
-pub const COUNT: usize = Mib::WinProbe as usize + 1;
+pub const COUNT: usize = Mib::DuplicateDataRehash as usize + 1;
 
 /// Their names in `/proc/net/netstat`, in the order of [`Mib`].
 const NAMES: [&str; COUNT] = [
@@ -286,6 +291,8 @@ const NAMES: [&str; COUNT] = [
     "TCPSynRetrans",
     "TCPKeepAlive",
     "TCPWinProbe",
+    "TcpTimeoutRehash",
+    "TcpDuplicateDataRehash",
 ];
 
 /// The initial namespace's counters, without a lock: a flood of SYNs counts

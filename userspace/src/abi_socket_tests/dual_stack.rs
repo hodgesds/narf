@@ -31,6 +31,7 @@ mod reset;
 mod reuseport;
 mod send_messages;
 mod timestamps;
+mod txhash;
 mod within_host;
 
 const ANY6: [u8; 16] = [0; 16];

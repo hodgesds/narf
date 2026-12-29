@@ -112,6 +112,8 @@ struct TwSock {
     /// `tw_tos`, `tw_tclass`: the type of service, or over IPv6 the traffic class.
     tos: u8,
     flow_label: u32,
+    /// `tw_txhash`.
+    txhash: u32,
     /// It was an AF_INET6 socket's.
     inet6: bool,
     v6only: bool,
@@ -324,6 +326,7 @@ fn start(t: &Tcb, state: TcpState, wait_ns: u64) {
         by: t.route_by,
         tos: if t.is_ipv6 { t.ip.tclass } else { t.ip.tos },
         flow_label: t.ip.flow_label,
+        txhash: t.txhash.hash,
         inet6: t.is_inet6(),
         v6only: t.v6only,
     };
@@ -630,6 +633,7 @@ fn judge(flow: &Flow, dif: u32, hdr: &TcpHeader, segment: &[u8]) -> Option<Judge
             by: sock.by,
             tos: sock.tos,
             flow_label: sock.flow_label,
+            txhash: sock.txhash,
         },
         reply: sock.ack(),
     };

@@ -146,6 +146,7 @@ pub(crate) fn install() {
     }
     install! {
         "core/somaxconn", somaxconn, 0, INT_MAX;
+        "core/txrehash", txrehash, 0, 1;
         // `proc_dointvec`.
         "ipv4/tcp_max_syn_backlog", max_syn_backlog, INT_MIN, INT_MAX;
         "ipv4/tcp_max_tw_buckets", max_tw_buckets, INT_MIN, INT_MAX;

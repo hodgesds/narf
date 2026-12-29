@@ -244,6 +244,7 @@ impl SocketFile {
             (216, traffic.dsack_dups),
             (220, traffic.reord_seen),
             (224, traffic.rcv_ooopack),
+            (236, traffic.rehash),
             (244, traffic.total_rto_time_ms),
         ] {
             put(at, &value.to_ne_bytes());

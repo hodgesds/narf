@@ -19,13 +19,13 @@ use super::options::TCP_MIN_MSS;
 use super::pmtu;
 use super::state_machine::TcpState;
 use super::tunables;
-use super::window;
+use super::{txhash, window};
 
 /// `TCP_INIT_CWND`.
 const INIT_CWND: u32 = 10;
 
 /// The metrics of the route that the segments from `here` to `peer` take, out of the
-/// device `oif` alone if that is not 0.
+/// device `oif` alone if that is not 0. `hash` is the transmit hash of the connection.
 #[inline(never)]
 pub(super) fn between(
     net_ns_id: u64,
@@ -33,6 +33,7 @@ pub(super) fn between(
     oif: u32,
     here: SocketAddr,
     peer: SocketAddr,
+    hash: u32,
 ) -> Metrics {
     let bound = match oif {
         0 => None,
@@ -63,6 +64,7 @@ pub(super) fn between(
                 proto: IP_PROTO_TCP,
                 sport,
                 dport,
+                mp_hash: txhash::path(hash),
                 ..Default::default()
             };
             crate::ipv6::route::metrics_in(net_ns_id, &destination.octets(), oif, &flow)
@@ -80,7 +82,7 @@ fn of_route(t: &Tcb) -> Metrics {
     };
     let here = SocketAddr::new(here, t.local_port);
     let peer = SocketAddr::new(peer, t.remote_port);
-    between(t.net_ns_id, t.route_by, t.oif, here, peer)
+    between(t.net_ns_id, t.route_by, t.oif, here, peer, t.txhash.hash)
 }
 
 /// The headers of a segment without options.

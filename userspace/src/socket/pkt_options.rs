@@ -60,7 +60,7 @@ pub(super) fn of_accepted(
         true => Arrived {
             ttl: syn.hop_limit.unwrap_or_else(hop_limit),
             tos: syn.tclass,
-            flow_label: syn.flow_label,
+            flow_label: syn.first_flow_label(net_ns_id),
             ..Arrived::on(ifindex)
         },
         false => Arrived {

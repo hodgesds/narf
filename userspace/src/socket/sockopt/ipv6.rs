@@ -97,8 +97,7 @@ impl SocketFile {
                 OK
             }
             IPV6_AUTOFLOWLABEL => {
-                // LINUX-GAP: IPV6_AUTOFLOWLABEL — stored and reported; NARF
-                // sends flow label 0.
+                // For the packets of TCP (`narf_net::tcp::txhash`).
                 o.ext.ipv6_autoflowlabel = Some(on);
                 OK
             }
@@ -460,9 +459,10 @@ impl SocketFile {
             }
             IPV6_MINHOPCOUNT => o.ext.ipv6_minhopcount,
             super::IPV6_DONTFRAG => o.ipv6_dontfrag as i32,
-            // `ip6_autoflowlabel`: net.ipv6.auto_flowlabels defaults to
-            // IP6_AUTO_FLOW_LABEL_OPTOUT, i.e. on.
-            IPV6_AUTOFLOWLABEL => o.ext.ipv6_autoflowlabel.unwrap_or(true) as i32,
+            IPV6_AUTOFLOWLABEL => {
+                let asked = o.ext.ipv6_autoflowlabel;
+                narf_net::ip_sysctl::auto_flow_label(self.net_ns_id(), asked) as i32
+            }
             IPV6_RECVFRAGSIZE => o.ext.ipv6_recvfragsize as i32,
             IPV6_ROUTER_ALERT => o.ext.ipv6_router_alert as i32,
             IPV6_ROUTER_ALERT_ISOLATE => o.ext.ipv6_router_alert_isolate as i32,

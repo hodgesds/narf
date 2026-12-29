@@ -84,6 +84,8 @@ pub fn opt_stats(t: &Tcb) -> TcpOptStats {
         bytes_retrans: seen.bytes_retrans,
         dsack_dups: seen.dsack_dups,
         reord_seen: seen.reord_seen,
+        timeout_rehash: seen.rehash as u16,
+        rehash: seen.rehash,
         total_retrans: u64::from(t.total_retrans),
         pacing_rate: t.pacing_rate,
         snd_cwnd: t.cong.cwnd / mss,
