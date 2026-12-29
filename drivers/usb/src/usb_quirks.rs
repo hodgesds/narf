@@ -66,7 +66,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+#[cfg(feature = "kernel-test")]
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::usb_quirks_table::{
     USB_AMD_RESUME_QUIRK_LIST, USB_INTERFACE_QUIRK_LIST, USB_QUIRK_LIST,
