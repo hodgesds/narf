@@ -63,21 +63,25 @@ pub(super) fn allows_redirect(net_ns_id: u64, addr: &[u8; 16]) -> bool {
 
 /// `inet_peer_xrlim_allow`.
 pub(crate) fn peer_allows(key: (u64, [u8; 16]), wait_ns: u64, now_ns: u64) -> bool {
-    let most = BURST * wait_ns;
+    peer_pays(key, wait_ns, BURST * wait_ns, now_ns)
+}
+
+/// Whether the destination `key` has saved the time `wait_ns`, which it then gives, with
+/// `most` as the most that it saves.
+pub(crate) fn peer_pays(key: (u64, [u8; 16]), wait_ns: u64, most: u64, now_ns: u64) -> bool {
     let mut peers = PEERS.lock();
     let Some(peer) = peers.get_mut(&key) else {
+        let left = most.checked_sub(wait_ns);
         let peer = Peer {
-            tokens_ns: most - wait_ns,
+            tokens_ns: left.unwrap_or(most),
             last_ns: now_ns,
         };
         peers.insert(key, peer);
-        return true;
+        return left.is_some();
     };
     let saved = now_ns.saturating_sub(peer.last_ns);
     peer.last_ns = now_ns;
-    if saved != 0 {
-        peer.tokens_ns = peer.tokens_ns.saturating_add(saved).min(most);
-    }
+    peer.tokens_ns = peer.tokens_ns.saturating_add(saved).min(most);
     if peer.tokens_ns < wait_ns {
         return false;
     }

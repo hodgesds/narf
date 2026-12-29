@@ -13,7 +13,7 @@ use narf_lib::sysctl::ipv4_net;
 use narf_lib::sysctl::route4::{self as sysctl, Key, FILES};
 
 use super::callers_net;
-use super::net6::{is_of_host_users, there, NetFile, NetValue};
+use super::net6::{there, NetFile, NetValue};
 use super::number;
 use crate::FsError;
 
@@ -65,16 +65,20 @@ pub(super) fn register() {
     NetFile::register("net/ipv4/route/flush", Route4::Flush);
 }
 
-/// Whether the caller's namespace has the file or directory `path` of `net/ipv4/route`.
+/// Whether the caller's namespace has the file or directory `path` of `net/ipv4/route`:
+/// those of `ipv4_route_netns_table` are each namespace's (`sysctl_route_net_init`).
 pub(super) fn is_here(path: &[&str]) -> bool {
-    match path.first() {
-        None | Some(&"flush") => callers_net() == 0 || is_of_host_users(),
-        Some(_) => callers_net() == 0,
-    }
+    is_in(callers_net(), path)
 }
 
-/// `gc_timeout` is in seconds, the others are as they are, and none is in another
-/// namespace than the initial one.
+fn is_in(net_ns_id: u64, path: &[&str]) -> bool {
+    const OF_EACH: [&str; 4] = ["flush", "min_pmtu", "mtu_expires", "min_adv_mss"];
+    net_ns_id == 0 || path.first().is_none_or(|name| OF_EACH.contains(name))
+}
+
+/// `gc_timeout`, `gc_interval` and `gc_min_interval` are in seconds, the others are as they
+/// are, and only those of `ipv4_route_netns_table` are in another namespace than the initial
+/// one.
 fn route4_files_have_their_units() -> narf_kernel_test::TestResult {
     use super::super::ProcFile;
     use narf_kernel_test::TestResult;
@@ -85,13 +89,23 @@ fn route4_files_have_their_units() -> narf_kernel_test::TestResult {
         (Key::RedirectLoad, "20\n"),
         (Key::RedirectNumber, "9\n"),
         (Key::RedirectSilence, "20480\n"),
+        (Key::ErrorCost, "1000\n"),
+        (Key::ErrorBurst, "5000\n"),
+        (Key::GcThresh, "-1\n"),
+        (Key::MaxSize, "2147483647\n"),
+        (Key::GcInterval, "60\n"),
+        (Key::GcElasticity, "8\n"),
+        (Key::GcMinIntervalMs, "500\n"),
+        (Key::GcMinInterval, "0\n"),
     ];
     let right = starts
         .iter()
         .all(|(key, v)| file(0, *key).read() == v.as_bytes());
     let written = file(0, Key::GcTimeout).write(b"7\n").is_ok()
         && sysctl::get(Key::GcTimeout) == 7000
-        && file(0, Key::GcTimeout).write(b"2147484\n") == Err(FsError::InvalidData);
+        && file(0, Key::GcTimeout).write(b"2147484\n") == Err(FsError::InvalidData)
+        && file(0, Key::GcMinInterval).write(b"3\n").is_ok()
+        && file(0, Key::GcMinIntervalMs).read() == b"3000\n";
     sysctl::__reset_for_test();
     if !right || !written {
         return TestResult::Fail("a file has not the value and the unit of Linux");
@@ -102,6 +116,15 @@ fn route4_files_have_their_units() -> narf_kernel_test::TestResult {
         || NetFile::of(Route4::Flush, 0).read_at(0, &mut buf).is_ok()
     {
         return TestResult::Fail("a file is not where it is on Linux");
+    }
+    let of_each = ["flush", "min_pmtu", "mtu_expires", "min_adv_mss"];
+    if !is_in(NET, &[])
+        || !of_each.iter().all(|name| is_in(NET, &[name]))
+        || FILES
+            .iter()
+            .any(|(name, _)| is_in(NET, &[name]) || !is_in(0, &[name]))
+    {
+        return TestResult::Fail("a namespace has not the files that it has on Linux");
     }
     TestResult::Pass
 }

@@ -5893,7 +5893,9 @@ References (public-only, all IETF documents):
   `net.ipv4.route.flush` is written; this host sends `redirect_number` redirects to another
   one, `redirect_load` apart and each time twice as far, and again after
   `redirect_silence` (`narf_lib::sysctl::route4`, files of the initial namespace but for
-  `flush`). A redirect may be about a packet of a raw socket of any protocol.
+  `flush`, `min_pmtu`, `mtu_expires` and `min_adv_mss`). The sender of packets without a
+  route hears of that `error_burst / error_cost` times at once and then once for each
+  `error_cost` (`icmp_limit::may_hear_of_no_route`, `ip_error`). A redirect may be about a packet of a raw socket of any protocol.
 - `arp_pneigh` has the addresses that this host answers ARP requests for although they are
   another host's (NTF_PROXY entries, of a device or of all): on a device that forwards, if
   packets for the address leave by another one, with the delay of `proxy_arp`.

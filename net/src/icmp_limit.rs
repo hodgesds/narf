@@ -9,9 +9,10 @@
 //! ([`crate::ipv6::icmp_limit`] keeps count of the destinations of both).
 
 use narf_lib::sysctl::ipv4_net::{self as sysctl, NetKey};
+use narf_lib::sysctl::route4::{self, Key};
 use narf_scheduler::narf_time::monotonic_ns;
 
-use crate::ipv6::icmp_limit::peer_allows;
+use crate::ipv6::icmp_limit::{peer_allows, peer_pays};
 use crate::per_net::PerNet;
 
 const SECOND_NS: u64 = 1_000_000_000;
@@ -122,13 +123,9 @@ impl Limited {
         }
         let ms = sysctl::get(net_ns_id, NetKey::IcmpRatelimit);
         let wait_ns = u64::try_from(ms).unwrap_or(0) * 1_000_000;
-        // `::ffff:a.b.c.d`, which no packet of IPv6 is for.
-        let mut key = [0; 16];
-        key[10..12].fill(0xff);
-        key[12..].copy_from_slice(&to);
         let allows = wait_ns == 0
             || egress == "lo"
-            || peer_allows((net_ns_id, key), wait_ns, monotonic_ns());
+            || peer_allows((net_ns_id, mapped(to)), wait_ns, monotonic_ns());
         if allows {
             consume(net_ns_id);
         } else {
@@ -136,6 +133,26 @@ impl Limited {
         }
         allows
     }
+}
+
+/// `::ffff:a.b.c.d`, which no packet of IPv6 is for.
+fn mapped(addr: [u8; 4]) -> [u8; 16] {
+    let mut mapped = [0; 16];
+    mapped[10..12].fill(0xff);
+    mapped[12..].copy_from_slice(&addr);
+    mapped
+}
+
+/// `ip_error`: whether `sender`, whose packet has no route here, may hear of that. Each time
+/// costs it `net.ipv4.route.error_cost` of the time that it has saved, which is
+/// `error_burst` at most and the same as that of its other errors ([`Limited::allows`]).
+pub(crate) fn may_hear_of_no_route(net_ns_id: u64, sender: [u8; 4]) -> bool {
+    // As an `unsigned long`, what is below 0 is more than any time.
+    let ns = |key| {
+        u64::try_from(route4::get(key)).map_or(u64::MAX, |ms: u64| ms.saturating_mul(1_000_000))
+    };
+    let (cost, burst) = (ns(Key::ErrorCost), ns(Key::ErrorBurst));
+    peer_pays((net_ns_id, mapped(sender)), cost, burst, monotonic_ns())
 }
 
 /// `OutRateLimitGlobal` and `OutRateLimitHost` of `/proc/net/snmp`.
@@ -253,3 +270,47 @@ fn a_destination_gets_six_errors_of_ipv4() -> narf_kernel_test::TestResult {
 }
 #[cfg(any(test, feature = "kernel-test"))]
 narf_kernel_test::kernel_test_in!("net/icmp_limit", a_destination_gets_six_errors_of_ipv4);
+
+/// `ip_error`: a sender hears `error_burst / error_cost` times at once that there is no route,
+/// whatever another one hears, and nothing if that costs more than it can save.
+#[cfg(any(test, feature = "kernel-test"))]
+fn a_sender_hears_five_times_of_no_route() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const NET: u64 = 0x7636_00b3;
+    let heard = |last| {
+        (0..9)
+            .filter(|_| may_hear_of_no_route(NET, [10, 0, 1, last]))
+            .count()
+    };
+    let run = || {
+        // As on Linux, but that no time passes for one more: minutes in place of seconds.
+        let _ = route4::write(Key::ErrorCost, 360_000);
+        let _ = route4::write(Key::ErrorBurst, 1_800_000);
+        if heard(1) != 5 || heard(2) != 5 || heard(1) != 0 {
+            return Err("a sender does not hear five times that there is no route");
+        }
+        let _ = route4::write(Key::ErrorBurst, 720_000);
+        if heard(3) != 2 {
+            return Err("error_burst does not say how many a sender hears at once");
+        }
+        let _ = route4::write(Key::ErrorCost, 720_001);
+        if heard(4) != 0 {
+            return Err("a sender hears what costs more than it can save");
+        }
+        let _ = route4::write(Key::ErrorCost, 0);
+        if heard(1) != 9 {
+            return Err("error_cost 0 is a limit");
+        }
+        Ok(())
+    };
+    crate::create_network_namespace(NET);
+    let outcome = run();
+    route4::__reset_for_test();
+    crate::release_network_namespace(NET);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(any(test, feature = "kernel-test"))]
+narf_kernel_test::kernel_test_in!("net/icmp_limit", a_sender_hears_five_times_of_no_route);

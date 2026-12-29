@@ -205,7 +205,10 @@ pub(crate) fn try_forward_from(
     let route = match route::route_output(&flow) {
         Ok(route) => route,
         Err(why) => {
-            if let Some(code) = unreachable_code(route::no_route_errno(why)).filter(|_| icmp_ok) {
+            let code = unreachable_code(route::no_route_errno(why))
+                .filter(|_| crate::icmp_limit::may_hear_of_no_route(net_ns_id, src.0))
+                .filter(|_| icmp_ok);
+            if let Some(code) = code {
                 let error = build_error(ICMP_DEST_UNREACHABLE, code, 0, packet);
                 send_icmp_error(&tell, error);
             }
