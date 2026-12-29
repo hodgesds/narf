@@ -3596,6 +3596,9 @@ reordering, buffers, congestion control). A new namespace has Linux's defaults
 (`tcp_sk_init`), but the buffer sizes and the congestion control of the initial one.
 `tcp_mem` and `tcp_max_orphans` are one for the machine
 (`narf_lib::sysctl::ipv4`).
+Of the other keys of `net.core` the network namespaces but the initial one have `rmem_max`,
+`wmem_max`, `rmem_default` and `wmem_default`, to read (0444), and none of those of Linux's
+`net_core_table`.
 
 `narf_lib::sysctl::ipv4::init_memory_limits(free, all)` sets what goes by the memory
 of the machine as `tcp_init` does. Linux's table of established connections has a

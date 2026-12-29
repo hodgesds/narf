@@ -94,7 +94,7 @@ pub fn register_sysctl(entry: SysctlEntry) {
             read_fn: entry.read,
             write_fn: entry.write,
             perms: entry.perms,
-            net: path.starts_with("sys/net/"),
+            net: NetKey::of(&path),
             namespace: None,
         }),
     );
@@ -120,6 +120,34 @@ pub(super) fn callers_bits(mode: u16) -> u16 {
 
 // ── ProcFile adapter ─────────────────────────────────────────────
 
+/// What the network namespaces but the initial one have of a key that is one value for
+/// the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetKey {
+    /// It is no key below `net/`.
+    No,
+    /// They see it, and a write there is EPERM ([`super::sys_net::may_write_shared`]).
+    Shared,
+    /// `sysctl_core_net_init` takes the write bits off its mode there.
+    ReadOnly,
+    /// `net_core_table`: they have no such key.
+    InitialAlone,
+}
+
+impl NetKey {
+    /// Of the key at `path` below `/proc`.
+    fn of(path: &str) -> Self {
+        match path.strip_prefix("sys/net/") {
+            None => Self::No,
+            Some("core/rmem_max" | "core/wmem_max" | "core/rmem_default" | "core/wmem_default") => {
+                Self::ReadOnly
+            }
+            Some(key) if key.starts_with("core/") => Self::InitialAlone,
+            Some(_) => Self::Shared,
+        }
+    }
+}
+
 /// `ProcFile` adapter for a sysctl entry. Dispatches `read`/`write`
 /// through the closures supplied to `register_sysctl`.
 #[derive(Clone, Copy)]
@@ -131,8 +159,8 @@ struct SysctlProcFile {
     /// 0666 and any task could write it.
     perms: u16,
     /// A `net/` key: one value for the machine, which only the initial network
-    /// namespace changes ([`super::sys_net::may_write_shared`]).
-    net: bool,
+    /// namespace changes.
+    net: NetKey,
     /// The network namespace that a lookup bound a `net/` key to.
     namespace: Option<u64>,
 }
@@ -146,8 +174,12 @@ impl core::fmt::Debug for SysctlProcFile {
 }
 
 impl ProcFile for SysctlProcFile {
+    fn net_ns_id(&self) -> Option<u64> {
+        (self.net == NetKey::InitialAlone).then_some(0)
+    }
+
     fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
-        if !self.net || target.is_some() {
+        if self.net == NetKey::No || target.is_some() {
             return None;
         }
         let namespace = super::net::callers_net_ns_id();
@@ -163,7 +195,12 @@ impl ProcFile for SysctlProcFile {
     }
 
     fn perms(&self) -> u16 {
-        self.perms
+        let here = || self.namespace.or_else(super::net::callers_net_ns_id);
+        if self.net == NetKey::ReadOnly && here().is_some_and(|net_ns| net_ns != 0) {
+            self.perms & !0o222
+        } else {
+            self.perms
+        }
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
@@ -171,7 +208,7 @@ impl ProcFile for SysctlProcFile {
             Some(f) => f,
             None => return Err(FsError::ReadOnly),
         };
-        if self.net {
+        if self.net != NetKey::No {
             super::sys_net::may_write_shared(self.namespace)?;
         }
         // Convert the byte slice to UTF-8, stripping a trailing newline

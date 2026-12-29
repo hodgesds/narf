@@ -76,6 +76,61 @@ fn takes() -> Result<u32, &'static str> {
     Ok(taken)
 }
 
+/// Linux: `sysctl_core_init` registers `net_core_table` for the initial network
+/// namespace alone, and `sysctl_core_net_init` the four buffer sizes for the others
+/// too, where nobody writes them (`sysctl_perm`).
+fn smoke_abi_net_core_keys_of_the_initial_namespace() -> TestResult {
+    const ENOENT: i64 = -2;
+    const EACCES: i64 = -13;
+    let hosts = [
+        "core/netdev_max_backlog",
+        "core/default_qdisc",
+        "core/dev_weight",
+        "core/rps_sock_flow_entries",
+        "core/mem_pcpu_rsv",
+        "core/devconf_inherit_init_net",
+    ];
+    let sizes = [
+        "core/rmem_max",
+        "core/wmem_max",
+        "core/rmem_default",
+        "core/wmem_default",
+    ];
+    let open = |name: &str| {
+        let path = path(name);
+        let fd = call_open(path.as_ptr() as u64, 0).unwrap_or(i64::MIN);
+        if fd >= 0 {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        }
+        fd.min(0)
+    };
+    with_setup(|| {
+        if hosts.iter().chain(&sizes).any(|name| open(name) != 0) {
+            return Err("the initial namespace does not have a key");
+        }
+        let has = sizes.map(value);
+        if call(Syscall::Unshare.raw(), a0(CLONE_NEWNET)) != Some(0) {
+            return Err("unshare(CLONE_NEWNET) failed");
+        }
+        if hosts.iter().any(|name| open(name) != ENOENT) {
+            return Err("another namespace has a key of the initial one");
+        }
+        for (name, has) in sizes.into_iter().zip(has) {
+            if value(name)? != has? {
+                return Err("another namespace does not read the size of a buffer");
+            }
+            if set(name, "212992\n") != EACCES {
+                return Err("another namespace opened the size of a buffer to write it");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/net_values",
+    smoke_abi_net_core_keys_of_the_initial_namespace
+);
+
 /// The keys of a new network namespace have Linux's values, whatever the host has, and
 /// what is written there stays there. A socket goes by those of its namespace.
 fn smoke_abi_net_values_of_a_namespace() -> TestResult {
