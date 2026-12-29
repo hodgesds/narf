@@ -1077,12 +1077,13 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                 return;
             }
             let to_all = crate::ip_input_rules::passes_on_to_all(to_ns, to_dev, dst);
-            if to_all && eth.dst[0] & 1 != 0 {
-                return; // `ip_forward`: not PACKET_HOST.
-            }
             let for_us =
                 crate::ip_local::deliver_locally_in(to_ns, dst) || is_dhcp_client_datagram(decided);
             if to_all || !for_us || matches!(source_route, SourceRoute::Onward { .. }) {
+                // `ip_forward`: PACKET_HOST. Every router of the link has a frame for many.
+                if eth.dst[0] & 1 != 0 {
+                    return;
+                }
                 let passing = crate::ip_forward::Passing {
                     mark: ctx.mark,
                     rx_queue: csum.rx_queue,

@@ -64,6 +64,11 @@ fn taken(sent: &IrqSafeSpinLock<Vec<Vec<u8>>>) -> Vec<([u8; 6], Vec<u8>)> {
 /// Device A gets a datagram from [`NEAR`] to `dst` with `options`, whose length is a
 /// multiple of four. Returns what left by B.
 fn arrives(dst: [u8; 4], options: &[u8]) -> Vec<([u8; 6], Vec<u8>)> {
+    arrives_in_frame_for(MAC_A, dst, options)
+}
+
+/// The same in a frame for `mac`.
+fn arrives_in_frame_for(mac: [u8; 6], dst: [u8; 4], options: &[u8]) -> Vec<([u8; 6], Vec<u8>)> {
     let header = 20 + options.len();
     let mut packet = alloc::vec![0u8; header + 8];
     packet[0] = 0x40 | (header / 4) as u8;
@@ -77,7 +82,7 @@ fn arrives(dst: [u8; 4], options: &[u8]) -> Vec<([u8; 6], Vec<u8>)> {
     let sum = ip_checksum(&packet[..header]);
     packet[10..12].copy_from_slice(&sum.to_be_bytes());
     let mut frame = Vec::new();
-    frame.extend_from_slice(&MAC_A);
+    frame.extend_from_slice(&mac);
     frame.extend_from_slice(&PEER);
     frame.extend_from_slice(&[8, 0]);
     frame.extend_from_slice(&packet);
@@ -185,6 +190,22 @@ fn source_routes_are_followed_or_refused() -> TestResult {
 }
 kernel_test_in!("net/ip-ways", source_routes_are_followed_or_refused);
 
+/// `ip_forward`: a router passes on what came to it alone (PACKET_HOST).
+fn a_frame_for_many_is_not_passed_on() -> TestResult {
+    in_a_router(|| {
+        if arrives(FAR, &[]).len() != 1 {
+            return Err("a packet for another host is not passed on");
+        }
+        for mac in [[0xff; 6], [1, 0, 0x5e, 0, 0, 1]] {
+            if !arrives_in_frame_for(mac, FAR, &[]).is_empty() {
+                return Err("a packet in a frame for many is passed on");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ip-ways", a_frame_for_many_is_not_passed_on);
+
 /// `ip_route_input_slow`: RTN_BROADCAST with `IN_DEV_BFORWARD`.
 fn a_packet_to_all_goes_to_their_subnet() -> TestResult {
     in_a_router(|| {
@@ -197,6 +218,9 @@ fn a_packet_to_all_goes_to_their_subnet() -> TestResult {
             return Err("a packet to all goes on without bc_forwarding");
         }
         let sent = set(1, 1);
+        if !arrives_in_frame_for([0xff; 6], TO_ALL, &[]).is_empty() {
+            return Err("a packet to all in a frame for many goes on");
+        }
         if sent.len() != 1 || sent[0].0 != [0xff; 6] || sent[0].1[16..20] != TO_ALL {
             return Err("bc_forwarding has no effect");
         }

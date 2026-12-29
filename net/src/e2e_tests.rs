@@ -90,6 +90,9 @@ fn drain_captured() -> Vec<Vec<u8>> {
 // interfere with each other. Mirrors the per-test `__reset_*` calls
 // scattered through tests.rs.
 
+/// The MAC of the device that [`full_reset`] makes.
+const NIC_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x05];
+
 fn full_reset(iface_name: &'static str, local_ip: [u8; 4], gateway: [u8; 4]) {
     core::__reset_for_test();
     route::__reset_for_test();
@@ -114,11 +117,7 @@ fn full_reset(iface_name: &'static str, local_ip: [u8; 4], gateway: [u8; 4]) {
     TX_CAPTURE.lock().clear();
 
     // Register the synthetic NIC — `SendFn` captures frames.
-    iface::register(
-        iface_name,
-        [0x02, 0x00, 0x00, 0x00, 0x00, 0x05],
-        capture_send,
-    );
+    iface::register(iface_name, NIC_MAC, capture_send);
     // A device registers down (Linux `register_netdevice`); bring it up
     // as `ip link set dev <iface> up` would — a down egress forwards nothing.
     iface::set_link_state(iface_name, true);
@@ -219,7 +218,7 @@ fn build_tcp_frame(spec: TcpFrameSpec<'_>) -> Vec<u8> {
     frame
 }
 
-/// Build a minimal Ethernet + IPv4 + UDP frame.
+/// Build a minimal Ethernet + IPv4 + UDP frame, for [`NIC_MAC`].
 fn build_udp_frame(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
@@ -231,7 +230,7 @@ fn build_udp_frame(
     let ip_total = IPV4_HDR_LEN + udp_len;
     let total = ETH_HDR_LEN + ip_total;
     let mut frame = vec![0u8; total];
-    write_eth_header(&mut frame, [0xFF; 6], [0x02; 6], ETHERTYPE_IPV4);
+    write_eth_header(&mut frame, NIC_MAC, [0x02; 6], ETHERTYPE_IPV4);
     write_ipv4_header(
         &mut frame[ETH_HDR_LEN..],
         ip_total as u16,
@@ -1863,11 +1862,11 @@ fn icmp_echo_request_body(id: u16, seq: u16) -> Vec<u8> {
     b
 }
 
-/// Build an Ethernet + IPv4 + ICMP frame carrying `icmp_body`.
+/// Build an Ethernet + IPv4 + ICMP frame carrying `icmp_body`, for [`NIC_MAC`].
 fn build_icmp_frame(src_ip: [u8; 4], dst_ip: [u8; 4], icmp_body: &[u8]) -> Vec<u8> {
     let ip_total = IPV4_HDR_LEN + icmp_body.len();
     let mut frame = vec![0u8; ETH_HDR_LEN + ip_total];
-    write_eth_header(&mut frame, [0xFF; 6], [0x02; 6], ETHERTYPE_IPV4);
+    write_eth_header(&mut frame, NIC_MAC, [0x02; 6], ETHERTYPE_IPV4);
     write_ipv4_header(
         &mut frame[ETH_HDR_LEN..],
         ip_total as u16,

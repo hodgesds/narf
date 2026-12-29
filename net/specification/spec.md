@@ -2577,7 +2577,8 @@ followed as by `ip_options_rcv_srr`: from one address of this host to the next, 
 the first that is of another, where forwarding is on, with the address of this host in its
 place. A strict one takes no gateway (Source Route Failed) and does not pass through a host
 that it does not name. `ip_input_rules::takes` drops with `drop_unicast_in_l2_multicast` a
-packet that came for a single host in a frame for many. With `bc_forwarding` for all and
+packet that came for a single host in a frame for many. No packet in such a frame is
+passed on (PACKET_HOST in `ip_forward`). With `bc_forwarding` for all and
 the device a packet to all hosts of a subnet of this host goes to that subnet. Packets that
 come in by a device with `disable_policy`, and those that leave by one with `disable_xfrm`,
 meet no IPsec policy but that of their socket; `lo` has both set. A better first hop is told
