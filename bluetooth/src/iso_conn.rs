@@ -16,7 +16,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Mgmt setting bit: CIS central.
 pub const SETTING_CIS_CENTRAL: u32 = 1 << 18;
@@ -178,8 +178,8 @@ impl IsoRegistry {
 /// registered feature facts plus the live connection registry.
 /// A controller that never registers features advertises no
 /// settings bits 18-21 — the bits are earned, not assumed.
-static ISO_STATE: IrqSafeSpinLock<BTreeMap<usize, (IsoFeatures, IsoRegistry)>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static ISO_STATE: SharedRegistryLock<BTreeMap<usize, (IsoFeatures, IsoRegistry)>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Record a controller's ISO feature facts (from its LE feature
 /// read, by whichever driver/pump path learned them).

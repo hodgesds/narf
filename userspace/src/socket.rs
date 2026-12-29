@@ -35,6 +35,7 @@ use alloc::vec::Vec;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use narf_filesystem::bluetooth::{MgmtAudience, MgmtSocket};
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::byte_queue::ByteQueue;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -51,7 +52,9 @@ mod alt_addr;
 pub(crate) mod can;
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
+mod confirm;
 mod diag_attributes;
+mod flow_label;
 mod inet6_dgram;
 mod inet6_raw;
 mod inet_connect;
@@ -74,6 +77,8 @@ mod pmtu;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
 mod raw6_options;
+#[cfg(feature = "kernel-test")]
+mod raw_drops_tests;
 mod raw_err;
 #[cfg(feature = "kernel-test")]
 mod rcvlowat_tests;
@@ -87,6 +92,7 @@ mod sk_cgroup;
 mod sockmap;
 #[cfg(feature = "kernel-test")]
 mod sockmap_tests;
+pub(crate) use flow_label::FLOW_LABEL_REQUEST_MAX;
 pub(crate) use ktls::{render_tls_stat, TlsPass, TlsRecv};
 pub(crate) mod packet;
 pub(crate) mod pfkey;
@@ -100,6 +106,9 @@ mod tcp_window;
 mod tstamp;
 mod udp_demux;
 mod udp_diag;
+mod udp_rcv;
+#[cfg(feature = "kernel-test")]
+mod udp_rcv_tests;
 pub(crate) mod ulp;
 pub(crate) mod xfrm;
 use accept_queue::{AcceptQueue, HalfOpen};
@@ -119,7 +128,8 @@ pub use proc_sockets::{
 pub(crate) use recv_ctl::push_ip6_cmsgs;
 pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
 pub(crate) use send_ctl::SendIpCmsg;
-pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use sockopt::FILTER_HEADER;
 pub use sockopt::{timeo_ns, SockOptExt};
 use tcp_port::TcpAddr;
 pub(crate) use tstamp::{ErrQueueEntry, SendTsCmsg};
@@ -215,8 +225,10 @@ pub const SOL_RFCOMM: u32 = 18;
 /// `L2CAP_LM` and `RFCOMM_LM`: the link modes older programs ask for
 /// security with. Both have the same name number and mode bits.
 pub const BT_LINK_MODE: u32 = 3;
+const BT_LM_CENTRAL: u32 = 0x0001;
 const BT_LM_AUTH: u32 = 0x0002;
 const BT_LM_ENCRYPT: u32 = 0x0004;
+const BT_LM_RELIABLE: u32 = 0x0008;
 const BT_LM_SECURE: u32 = 0x0020;
 const BT_LM_FIPS: u32 = 0x0040;
 /// SOL_BLUETOOTH option names (`include/net/bluetooth/bluetooth.h`).
@@ -268,17 +280,27 @@ pub struct BtListenState {
     pub le: bool,
     /// `listen(2)` backlog, clamped to `net.core.somaxconn`.
     pub backlog: u32,
+    /// Bound to the address of the controller, not to any.
+    pub exact: bool,
 }
 
 impl BtListenState {
-    /// What the pump is told of this listener.
-    fn listener(&self, rfcomm: bool, sec_level: u8) -> narf_filesystem::bluetooth::BtListener {
+    /// What the pump is told of this listener, whose socket has `sec_level`
+    /// and the bits `link_mode`.
+    fn listener(
+        &self,
+        rfcomm: bool,
+        sec_level: u8,
+        link_mode: u32,
+    ) -> narf_filesystem::bluetooth::BtListener {
         narf_filesystem::bluetooth::BtListener {
             psm: self.psm,
             le: self.le,
             rfcomm,
             sec_level,
             backlog: self.backlog,
+            central: link_mode & BT_LM_CENTRAL != 0,
+            exact: self.exact,
         }
     }
 }
@@ -745,6 +767,7 @@ pub const IP_MULTICAST_TTL: u32 = 33;
 pub const IPV6_V6ONLY: u32 = 26;
 pub const IPV6_UNICAST_HOPS: u32 = 16;
 pub const IPV6_MTU_DISCOVER: u32 = 23;
+pub const IPV6_FLOWLABEL_MGR: u32 = 32;
 pub const IPV6_MTU: u32 = 24;
 pub const IPV6_RECVERR: u32 = 25;
 pub const IPV6_RECVPKTINFO: u32 = 49;
@@ -767,6 +790,18 @@ pub const MSG_TRUNC: u32 = 0x20;
 /// broken-pipe send would otherwise raise to the caller.
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 pub const MSG_MORE: u32 = 0x8000;
+/// Whether the mgmt frame `reply` is the Command Complete of a
+/// READ_LOCAL_OOB_EXT_DATA (0x003b) that has succeeded.
+fn has_read_oob(reply: &[u8]) -> bool {
+    matches!(reply, [0x01, 0x00, _, _, _, _, 0x3b, 0x00, 0x00, ..])
+}
+
+/// Whether the mgmt frame `reply` is the Command Complete of a READ_EXT_INFO
+/// (0x0042) that has succeeded.
+fn has_read_ext_info(reply: &[u8]) -> bool {
+    matches!(reply, [0x01, 0x00, _, _, _, _, 0x42, 0x00, 0x00, ..])
+}
+
 impl SocketFile {
     /// Whether an AF_UNIX datagram of `sender` has to wait while `queued` of
     /// them are here (`unix_recvq_full`, #4095 item 1). Those of a socket that
@@ -794,7 +829,7 @@ impl SocketFile {
         buf: &[u8],
         flags: u32,
         addr: Option<&SockAddr>,
-        flush: impl FnOnce(&Arc<Self>, &[u8], Option<&SockAddr>) -> SocketOpResult,
+        flush: impl FnOnce(&Arc<Self>, &[u8], u32, Option<&SockAddr>) -> SocketOpResult,
     ) -> Option<SocketOpResult> {
         let (corked, buffered) = {
             let o = self.options.lock();
@@ -802,6 +837,10 @@ impl SocketFile {
         };
         if self.options.lock().ext.udp_cork_flushing {
             return None;
+        }
+        if confirm::WayFlags::of(flags).probe {
+            // `ip_append_data`: it adds nothing to what waits.
+            return buffered.then(|| SocketOpResult::Ok(buf.len() as u64));
         }
         if corked || flags & MSG_MORE != 0 {
             // A longer buffer, allocated with the lock free.
@@ -826,6 +865,8 @@ impl SocketFile {
             };
             if o.ext.udp_cork_buf.is_empty() {
                 o.ext.udp_cork_addr = addr.cloned();
+                // `__ip_append_data`: only the first part says so.
+                o.ext.udp_cork_flags = flags & confirm::MSG_CONFIRM;
             }
             o.ext.udp_cork_buf.extend_from_slice(buf);
             return Some(SocketOpResult::Ok(buf.len() as u64));
@@ -833,7 +874,7 @@ impl SocketFile {
         if buffered {
             // Final send of a MSG_MORE sequence: append and flush
             // as one datagram to the captured destination.
-            let (mut combined, saved_addr) = {
+            let (mut combined, saved_addr, flags) = {
                 let mut o = self.options.lock();
                 if o.ext.udp_cork_buf.len() + buf.len() > narf_net::udp_cork::MAX_UDP_PAYLOAD {
                     return Some(SocketOpResult::Err(SockError::MsgSize));
@@ -841,10 +882,10 @@ impl SocketFile {
                 let combined = core::mem::take(&mut o.ext.udp_cork_buf);
                 let saved = o.ext.udp_cork_addr.take();
                 o.ext.udp_cork_flushing = true;
-                (combined, saved)
+                (combined, saved, o.ext.udp_cork_flags)
             };
             combined.extend_from_slice(buf);
-            let result = flush(self, &combined, saved_addr.as_ref().or(addr));
+            let result = flush(self, &combined, flags, saved_addr.as_ref().or(addr));
             self.options.lock().ext.udp_cork_flushing = false;
             return Some(match result {
                 SocketOpResult::Ok(_) => SocketOpResult::Ok(buf.len() as u64),
@@ -856,7 +897,7 @@ impl SocketFile {
 
     /// Flush any corked datagram (uncork / close), #4093.
     pub(crate) fn udp_cork_flush(self: &Arc<Self>) {
-        let (combined, saved_addr) = {
+        let (combined, saved_addr, flags) = {
             let mut o = self.options.lock();
             if o.ext.udp_cork_buf.is_empty() || o.ext.udp_cork_flushing {
                 return;
@@ -864,12 +905,12 @@ impl SocketFile {
             let combined = core::mem::take(&mut o.ext.udp_cork_buf);
             let saved = o.ext.udp_cork_addr.take();
             o.ext.udp_cork_flushing = true;
-            (combined, saved)
+            (combined, saved, o.ext.udp_cork_flags)
         };
         if self.domain == AF_INET6 {
-            let _ = self.inet6_dgram_send(&combined, 0, saved_addr.as_ref());
+            let _ = self.inet6_dgram_send(&combined, flags, saved_addr.as_ref());
         } else {
-            let _ = self.inet_dgram_send(&combined, 0, saved_addr.as_ref());
+            let _ = self.inet_dgram_send(&combined, flags, saved_addr.as_ref());
         }
         self.options.lock().ext.udp_cork_flushing = false;
     }
@@ -1605,6 +1646,8 @@ pub struct SocketFile {
     /// also `notify`s POLL_IN so a same-level refill (drain→refill before epoll
     /// observes empty) is still an epoll ready-list edge.
     dgram_readiness: narf_lib::readiness::Readiness,
+    /// `sk->sk_drops` of a UDP or a raw socket.
+    sk_drops: AtomicU32,
     /// Room to send, of a datagram AF_UNIX or an AF_NETLINK socket: what it
     /// sent and nobody received yet, and the cell that a send without room
     /// waits on. `POLL_OUT` is that cell's, not `dgram_readiness`'s.
@@ -1881,7 +1924,6 @@ impl SockOptions {
     /// `tcp_init_sock`, `mptcp_init_sock`), in namespace `net_ns_id`.
     fn of_new_socket(domain: u16, kind: u32, protocol: u32, net_ns_id: u64) -> Self {
         use narf_net::ip_sysctl;
-        use narf_net::ipv6::flowlabel;
         let ping = kind == SOCK_DGRAM
             && matches!(
                 (domain, protocol),
@@ -1902,8 +1944,6 @@ impl SockOptions {
                     0 => narf_net::ip_output::IP_PMTUDISC_WANT,
                     _ => narf_net::ip_output::IP_PMTUDISC_DONT,
                 },
-                ipv6_repflow: domain == AF_INET6
-                    && flowlabel::reflects(net_ns_id, flowlabel::Reflect::Established),
                 ..Default::default()
             },
             ..Self::default()
@@ -1940,9 +1980,7 @@ impl SockOptions {
             hop_limit: u8::try_from(self.ipv6_unicast_hops).ok(),
             tclass: self.ext.ipv6_tclass as u8,
             min_hop_limit: self.ext.ipv6_minhopcount as u8,
-            flow_label: self.ext.ipv6_flow_label,
-            auto_flow_label: self.ext.ipv6_autoflowlabel,
-            reflects: self.ext.ipv6_repflow,
+            label: flow_label::of_connection(self),
             txrehash: self.ext.txrehash == 1,
             recverr: self.ext.ip_recverr,
             recverr6: self.ipv6_recverr,
@@ -1960,8 +1998,7 @@ impl SockOptions {
     fn of_accepted(&self) -> Self {
         let mut options = self.clone();
         options.ext.cookie = 0;
-        options.ext.ip_mc_list = Vec::new();
-        options.ext.ipv6_mc_list = Vec::new();
+        options.ext.forget_groups();
         options
     }
 
@@ -2265,6 +2302,8 @@ enum SocketState {
     Bluetooth {
         dev: u16,
         channel: u16,
+        /// `bind` has succeeded (Linux `BT_BOUND`).
+        bound: bool,
         /// `HCI_SOCK_TRUSTED`: `bind` ran with `CAP_NET_ADMIN`. A mgmt socket
         /// without it may only read adapter information.
         trusted: bool,
@@ -2273,6 +2312,13 @@ enum SocketState {
         /// decides what the `RAW` channel receives. It starts out empty and
         /// lets nothing through.
         filter: [u8; HCI_FILTER_LEN],
+        /// The socket has read this side's out of band data, and is told of
+        /// new (`HCI_MGMT_OOB_DATA_EVENTS`).
+        reads_oob: bool,
+        /// The socket has used READ_EXT_INFO, and gets the event of that in
+        /// place of those for the class and the name
+        /// (`HCI_MGMT_EXT_INFO_EVENTS`).
+        reads_ext_info: bool,
     },
     /// Connection-oriented AF_BLUETOOTH protocols (L2CAP/RFCOMM/SCO; the
     /// protocol is `self.protocol`). `bound` holds the raw sockaddr body set
@@ -2297,6 +2343,10 @@ enum SocketState {
         /// `BT_SECURITY_*` level a link must have for this socket's
         /// channels (L2CAP/RFCOMM; setsockopt BT_SECURITY).
         sec_level: u8,
+        /// The bits of `L2CAP_LM` and `RFCOMM_LM` that are no level: this side
+        /// is to be the central (Linux `FLAG_ROLE_SWITCH`, `role_switch`), and
+        /// for L2CAP that the link is to be reliable, which is only reported.
+        link_mode: u32,
     },
 }
 
@@ -2385,6 +2435,8 @@ pub struct DgramPacket {
     /// What an AF_INET datagram's IPv4 receive control messages report.
     /// `None` for AF_UNIX.
     pub(crate) inet4_rx: Option<Inet4RxInfo>,
+    /// What is known of the checksum of one of UDP.
+    pub(crate) sum: narf_net::udp_rx::UdpSum,
 }
 
 /// The per-packet facts Linux's IPv4 receive control messages carry
@@ -2399,6 +2451,7 @@ pub(crate) struct Inet4RxInfo {
     pub spec_dst: u32,
     pub ttl: u8,
     pub tos: u8,
+    pub options: narf_net::ip_options::RxOptions,
     /// Segment size of a coalesced UDP GSO datagram delivered whole to a
     /// `UDP_GRO` socket (`skb_shinfo(skb)->gso_size` under
     /// `SKB_GSO_UDP_L4`); 0 for an ordinary datagram. `udp_cmsg_recv`
@@ -2414,8 +2467,9 @@ pub(crate) struct Inet4RxInfo {
     pub pkt_len: u32,
     /// `IPCB(skb)->frag_max_size`: the length of the longest fragment, 0 for none.
     pub frag_max: u32,
-    /// `IPCB(skb)->opt`.
-    pub options: narf_net::ip_options::RxOptions,
+    /// `SOCK_SKB_CB(skb)->dropcount`: how many datagrams its socket had dropped before,
+    /// if `SO_RXQ_OVFL` was set.
+    pub dropcount: u32,
 }
 
 /// `ktime_get_real()` for a datagram being queued to a socket: what Linux's
@@ -2435,9 +2489,9 @@ pub(crate) struct Inet4CmsgOptions {
     pub recvtos: bool,
     pub recvopts: bool,
     pub retopts: bool,
+    pub origdstaddr: bool,
     /// The namespace of the socket, which an answer would be from.
     pub net_ns_id: u64,
-    pub origdstaddr: bool,
     pub fragsize: bool,
 }
 
@@ -2467,6 +2521,8 @@ pub struct Udp6SocketSnapshot {
     pub rx_queue: u32,
     pub uid: u32,
     pub inode: u64,
+    /// How many datagrams the socket has dropped.
+    pub drops: u32,
     /// `sk_ipv6only`.
     pub v6only: bool,
 }
@@ -2487,6 +2543,8 @@ pub struct UdpSocketSnapshot {
     pub rx_queue: u32,
     pub uid: u32,
     pub inode: u64,
+    /// How many datagrams the socket has dropped.
+    pub drops: u32,
 }
 
 /// Bound user AF_INET datagram sockets. Kernel-internal UDP endpoints
@@ -2652,6 +2710,10 @@ struct DgramPacket6 {
     inet4_rx: Option<Inet4RxInfo>,
     /// What else control messages show of it.
     headers: narf_net::rx_headers::RxHeaders,
+    /// What is known of the checksum of one of UDP.
+    sum: narf_net::udp_rx::UdpSum,
+    /// [`Inet4RxInfo::dropcount`].
+    dropcount: u32,
 }
 
 impl DgramPacket6 {
@@ -2680,6 +2742,8 @@ pub(crate) struct Inet6RecvAncillary {
     pub inet4: Option<Inet4RxInfo>,
     /// What else control messages show of it.
     pub headers: narf_net::rx_headers::RxHeaders,
+    /// [`Inet4RxInfo::dropcount`].
+    pub dropcount: u32,
 }
 
 impl core::fmt::Debug for DgramPacket {
@@ -2763,6 +2827,7 @@ impl SocketFile {
         }
         self.update_bind();
         if self.kind != SOCK_STREAM {
+            self.router_alert_follows();
             return;
         }
         let connection = match &*self.state.lock() {
@@ -3129,6 +3194,7 @@ impl SocketFile {
                 id: narf_net::alt_proto::alt_create(alt_kind),
             }
         } else if domain == AF_INET && kind == SOCK_RAW {
+            narf_net::icmp_sock::raw::install_sender_hook(inet_raw::has_sender);
             if let Ok(protocol) = u8::try_from(protocol) {
                 narf_net::icmp_sock::raw::install_rx_hook(protocol, inet_raw::deliver);
             }
@@ -3142,7 +3208,13 @@ impl SocketFile {
             }
         } else if domain == AF_INET6 && kind == SOCK_RAW {
             let icmp6_sock_id = if protocol == IPPROTO_ICMPV6 {
-                Some(narf_net::ipv6::icmp6_sock::open_in(net_ns_id, 0))
+                let id = narf_net::ipv6::icmp6_sock::open_in(net_ns_id, 0);
+                let room = narf_net::ipv6::icmp6_sock::Room {
+                    rcvbuf: narf_filesystem::procfs::sys_net::rmem_default(),
+                    tells_drops: false,
+                };
+                narf_net::ipv6::icmp6_sock::set_room(id, room);
+                Some(id)
             } else {
                 if let Ok(protocol) = u8::try_from(protocol) {
                     narf_net::ipv6::raw::opened(protocol, inet6_raw::deliver);
@@ -3174,6 +3246,9 @@ impl SocketFile {
             // route sockets through the net crate's sink; installing it here
             // covers listen-only sockets that never send a request.
             narf_net::netlink_route::install_event_sink(SocketFile::broadcast_netlink_route_kernel);
+            narf_net::netlink_route::addr_groups::install_group_sink(
+                SocketFile::broadcast_netlink_route_group,
+            );
             SocketState::NetlinkRoute {
                 replies: TcbQueue::new(),
             }
@@ -3261,9 +3336,12 @@ impl SocketFile {
             SocketState::Bluetooth {
                 dev: HCI_DEV_NONE,
                 channel: HCI_CHANNEL_RAW,
+                bound: false,
                 trusted: false,
                 replies: TcbQueue::new(),
                 filter: [0; HCI_FILTER_LEN],
+                reads_oob: false,
+                reads_ext_info: false,
             }
         } else if domain == AF_BLUETOOTH {
             // L2CAP / RFCOMM / SCO — connection-oriented protocol family.
@@ -3277,11 +3355,13 @@ impl SocketFile {
                 sco_pending: None,
                 rx: TcbQueue::new(),
                 sec_level: narf_filesystem::bluetooth::BT_SECURITY_LOW,
+                link_mode: 0,
             }
         } else {
             SocketState::Fresh
         };
-        let options = SockOptions::of_new_socket(domain, kind, protocol, net_ns_id);
+        let mut options = SockOptions::of_new_socket(domain, kind, protocol, net_ns_id);
+        options.ext.ipv6_repflow = domain == AF_INET6 && flow_label::reflects(net_ns_id);
         let sndbuf = options.sndbuf as usize;
         let socket = Arc::new_cyclic(|self_weak| Self {
             domain,
@@ -3359,6 +3439,7 @@ impl SocketFile {
             // (readable only once a reply/monitor message is enqueued) but always
             // sendable.
             dgram_readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
+            sk_drops: AtomicU32::new(0),
             send_room: ((domain == AF_UNIX && kind == SOCK_DGRAM) || domain == AF_NETLINK)
                 .then(|| Arc::new(send_room::SendRoom::new(sndbuf))),
             listener_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
@@ -3841,6 +3922,21 @@ impl SocketFile {
                 continue;
             }
             let group = group_mask.trailing_zeros() + 1;
+            if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
+                socket.queue_netlink_multicast(origin, message);
+            }
+        }
+        narf_net::readiness::notify(0);
+    }
+
+    /// [`Self::broadcast_netlink_route_kernel`] for a group that has a number alone.
+    fn broadcast_netlink_route_group(net_ns_id: u64, group: u32, message: &[u8]) {
+        for socket in netlink_port::netlink_sockets() {
+            if socket.protocol != NETLINK_ROUTE
+                || !socket.netlink_memberships.lock().contains(&group)
+            {
+                continue;
+            }
             if let Some(origin) = socket.hear_namespace(net_ns_id, group) {
                 socket.queue_netlink_multicast(origin, message);
             }
@@ -4869,8 +4965,8 @@ impl SocketFile {
     /// when IP_RECVERR is set, queues the error for `MSG_ERRQUEUE`; it is also
     /// recorded as the socket's pending error so a connected socket observes it
     /// via SO_ERROR / its next operation.
-    pub(crate) fn deliver_udp_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
-        crate::socket::inet_dgram::deliver_icmp_error(e);
+    pub(crate) fn deliver_udp_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) -> bool {
+        crate::socket::inet_dgram::deliver_icmp_error(e)
     }
 
     /// Encode the socket's locally-bound address (if any). Honors
@@ -5790,6 +5886,7 @@ impl FileOps for SocketFile {
         if self.domain == AF_BLUETOOTH {
             const HCIDEVUP: u32 = 0x4004_48c9;
             const HCIDEVDOWN: u32 = 0x4004_48ca;
+            const HCISETLINKMODE: u32 = 0x4004_48e2;
             const HCIGETDEVLIST: u32 = 0x8004_48d2;
             const HCIGETDEVINFO: u32 = 0x8004_48d3;
             match cmd {
@@ -5797,10 +5894,36 @@ impl FileOps for SocketFile {
                     if !crate::handlers::capable(crate::handlers::CAP_NET_ADMIN) {
                         return Err(FsError::OperationNotPermitted);
                     }
+                    // The controller is on for the socket that has it.
+                    if Self::hci_user_channel_holds(arg as u16) {
+                        return Err(if cmd == HCIDEVDOWN {
+                            FsError::Busy
+                        } else {
+                            FsError::AlreadyStarted
+                        });
+                    }
                     if narf_filesystem::bluetooth::hci_dev_power(arg as u16, cmd == HCIDEVUP) {
                         return Ok(0);
                     }
                     return Err(FsError::NoDevice);
+                }
+                HCISETLINKMODE => {
+                    if !crate::handlers::capable(crate::handlers::CAP_NET_ADMIN) {
+                        return Err(FsError::OperationNotPermitted);
+                    }
+                    // struct hci_dev_req { u16 dev_id; u32 dev_opt; }.
+                    let mut req = [0u8; 8];
+                    // SAFETY: copy_from_user validates `arg` as a user address;
+                    // `req` has the size of the structure.
+                    unsafe { crate::handlers::copy_from_user(&mut req, arg as u64) }
+                        .map_err(|_| FsError::BadAddress)?;
+                    let dev = u16::from_le_bytes([req[0], req[1]]);
+                    let mode = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+                    if Self::hci_user_channel_holds(dev) {
+                        return Err(FsError::Busy);
+                    }
+                    narf_filesystem::bluetooth::hci_set_link_mode(dev, mode)?;
+                    return Ok(0);
                 }
                 HCIGETDEVLIST => {
                     // struct hci_dev_list_req { u16 dev_num; dev_req[] }; the
@@ -6031,7 +6154,7 @@ impl FileOps for SocketFile {
                             .authorize_interface(&name, self.net_ns_id())
                             .map_err(map_admin_ioctl_error)?;
                         if addr == [0; 4] {
-                            admin.del_ipv4(iface.ipv4, ifreq_prefix(&iface)?)
+                            admin.clear_primary_ipv4(ifreq_prefix(&iface)?)
                         } else {
                             admin.set_primary_ipv4(addr, prefix)
                         }
@@ -6213,6 +6336,7 @@ impl FileOps for SocketFile {
         if self.domain == AF_BLUETOOTH {
             self.collect_hci_packets();
         }
+        self.check_before_poll();
         let bits = self.readiness_bits_for_state(&self.state.lock()) | error;
         self.ktls_poll_adjust(bits)
     }
@@ -6567,7 +6691,8 @@ impl SocketFile {
             SocketState::UnixDgram { .. }
             | SocketState::InetDgram { .. }
             | SocketState::Inet6Dgram { .. }
-            | SocketState::InetRaw { .. } => Arm::Dgram,
+            | SocketState::InetRaw { .. }
+            | SocketState::Inet6Raw { .. } => Arm::Dgram,
             // `unix_dgram_sendmsg` needs neither a name nor a peer.
             SocketState::Fresh if self.is_unix_dgram() => Arm::Dgram,
             SocketState::UnixListener { .. }
@@ -7601,6 +7726,11 @@ impl SocketFile {
         if self.is_ping() {
             return self.ping_socket().next_len().unwrap_or(0);
         }
+        if self.is_inet_dgram() {
+            if let Some(len) = self.first_packet_length() {
+                return len;
+            }
+        }
         if self.domain == AF_NETLINK {
             if let Some(packet) = self.netlink_user_inbox.lock().front() {
                 return packet.payload.len();
@@ -7811,7 +7941,7 @@ impl SocketFile {
                     ));
                 }
                 return match self.peer_addr().filter(|_| !self.loopback_is_over()) {
-                    Some(a) => SocketOpResult::Addr(a),
+                    Some(a) => SocketOpResult::Addr(self.with_label(a)),
                     None => SocketOpResult::Err(SockError::NotConnected),
                 };
             }
@@ -7897,15 +8027,28 @@ impl SocketFile {
     }
 
     /// `bind(sockaddr_hci)` — select the HCI device + channel. Mirrors the
-    /// checks in `hci_sock_bind`: a malformed address or an unknown channel is
-    /// -EINVAL, then a channel the caller has no capability for is -EPERM. The
-    /// controllers belong to the host, so the checks are `capable()`.
+    /// checks in `hci_sock_bind`: a malformed address is -EINVAL and a socket
+    /// that is bound to something that is there -EALREADY, an unknown channel
+    /// is -EINVAL, then a channel the caller has no capability for is -EPERM.
+    /// The controllers belong to the host, so the checks are `capable()`. The
+    /// user channel takes the controller for this socket, or says why not.
     fn bind_bluetooth(&self, addr: &SockAddr) -> SocketOpResult {
         if addr.family != AF_BLUETOOTH || addr.body.len() < 4 {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
         let dev = u16::from_le_bytes([addr.body[0], addr.body[1]]);
         let channel = u16::from_le_bytes([addr.body[2], addr.body[3]]);
+        let before = match &*self.state.lock() {
+            SocketState::Bluetooth { dev, bound, .. } => bound.then_some(*dev),
+            _ => None,
+        };
+        // A socket may leave a controller that has gone.
+        let is_there = |dev: u16| {
+            dev == HCI_DEV_NONE || narf_filesystem::bluetooth::hci_dev_info(dev).is_some()
+        };
+        if before.is_some_and(is_there) {
+            return SocketOpResult::Err(SockError::Stack(errno::EALREADY as i32));
+        }
         let trusted = crate::handlers::capable(crate::handlers::CAP_NET_ADMIN);
         let permitted = match channel {
             // Any user may bind it; the security filter bounds what it does.
@@ -7933,6 +8076,12 @@ impl SocketFile {
         if !permitted {
             return SocketOpResult::Err(SockError::PermDenied);
         }
+        if channel == HCI_CHANNEL_USER {
+            let number = self.mgmt_number();
+            if let Err(errno) = narf_filesystem::bluetooth::hci_user_channel(dev, number, true) {
+                return SocketOpResult::Err(SockError::Stack(errno as i32));
+            }
+        }
         // Binding the monitor channel replays a NEW_INDEX packet per
         // controller (btmon's initial adapter list).
         let replay = if channel == HCI_CHANNEL_MONITOR {
@@ -7946,6 +8095,7 @@ impl SocketFile {
                 SocketState::Bluetooth {
                     dev: d,
                     channel: c,
+                    bound,
                     trusted: t,
                     replies,
                     ..
@@ -7956,6 +8106,7 @@ impl SocketFile {
                     }
                     *d = dev;
                     *c = channel;
+                    *bound = true;
                     *t = trusted;
                     replies.extend(replay);
                     SocketOpResult::Ok(0)
@@ -7969,30 +8120,79 @@ impl SocketFile {
         result
     }
 
-    /// Fan an asynchronous mgmt event (INDEX_ADDED / NEW_SETTINGS) out to every
-    /// open mgmt socket (HCI_CHANNEL_CONTROL); one that is not trusted gets
-    /// only the events meant for it. Installed into the filesystem
-    /// broker so the native stack can publish without depending on this crate.
-    fn broadcast_bluetooth_mgmt(event: &[u8]) {
-        let targets = live_sockets(&BLUETOOTH_SOCKETS);
-        let untrusted_too = matches!(
-            event,
-            [lo, hi, ..] if narf_filesystem::bluetooth::mgmt_event_untrusted(
-                u16::from_le_bytes([*lo, *hi])
+    /// This socket is closed: a controller that it has for itself is there for
+    /// everybody again (Linux `hci_sock_release`).
+    fn release_user_channel(&self) {
+        let held = match &*self.state.lock() {
+            SocketState::Bluetooth {
+                dev,
+                channel: HCI_CHANNEL_USER,
+                ..
+            } => Some(*dev),
+            _ => None,
+        };
+        if let Some(dev) = held {
+            let _ = narf_filesystem::bluetooth::hci_user_channel(dev, self.mgmt_number(), false);
+        }
+    }
+
+    /// Whether controller `dev` is there and a socket has taken it over with
+    /// the user channel (Linux `HCI_USER_CHANNEL`): the ioctls leave it alone.
+    fn hci_user_channel_holds(dev: u16) -> bool {
+        if narf_filesystem::bluetooth::hci_dev_info(dev).is_none() {
+            return false;
+        }
+        let sockets: Vec<Arc<Self>> = BLUETOOTH_SOCKETS
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        sockets.iter().any(|socket| {
+            matches!(
+                &*socket.state.lock(),
+                SocketState::Bluetooth { dev: bound, channel: HCI_CHANNEL_USER, .. } if *bound == dev
             )
-        );
+        })
+    }
+
+    /// Fan an asynchronous mgmt event (INDEX_ADDED / NEW_SETTINGS) out to every
+    /// open mgmt socket (HCI_CHANNEL_CONTROL) of `audience`; one that is not
+    /// trusted gets only the events meant for it. Installed into the filesystem
+    /// broker so the native stack can publish without depending on this crate.
+    fn broadcast_bluetooth_mgmt(event: &[u8], audience: MgmtAudience) {
+        let targets = live_sockets(&BLUETOOTH_SOCKETS);
+        let opcode = match event {
+            [lo, hi, ..] => u16::from_le_bytes([*lo, *hi]),
+            _ => return,
+        };
+        let untrusted_too = narf_filesystem::bluetooth::mgmt_event_untrusted(opcode);
+        let ext_info = narf_filesystem::bluetooth::mgmt_event_for_ext_info(opcode);
         let mut delivered = false;
         for socket in targets {
+            let number = socket.mgmt_number();
+            // The end of a command goes to whoever has sent it.
+            let (addressed, any_trust) = match audience {
+                MgmtAudience::AllBut(asker) | MgmtAudience::OobReadersBut(asker) => {
+                    (number != asker, untrusted_too)
+                }
+                MgmtAudience::Only(asker) => (number == asker, true),
+            };
+            let readers_only = matches!(audience, MgmtAudience::OobReadersBut(_));
             let mut state = socket.state.lock();
             if let SocketState::Bluetooth {
                 channel,
                 trusted,
                 replies,
+                reads_oob,
+                reads_ext_info,
                 ..
             } = &mut *state
             {
                 if *channel == HCI_CHANNEL_CONTROL
-                    && (*trusted || untrusted_too)
+                    && addressed
+                    && (*reads_oob || !readers_only)
+                    && ext_info.is_none_or(|readers| readers == *reads_ext_info)
+                    && (*trusted || any_trust)
                     && replies.len() < HCI_RX_LIMIT
                 {
                     replies.push_back(event.to_vec());
@@ -8003,6 +8203,11 @@ impl SocketFile {
         if delivered {
             narf_net::readiness::notify(0);
         }
+    }
+
+    /// What the Bluetooth stack knows this socket by.
+    fn mgmt_number(&self) -> MgmtSocket {
+        MgmtSocket(self.inode.ino)
     }
 
     /// Move what the controller of this raw or user socket has queued to the
@@ -8168,9 +8373,28 @@ impl SocketFile {
                     // The native BT stack (narf-bluetooth) installs the mgmt
                     // handler via the filesystem broker at boot; without it the
                     // channel accepts commands but produces no reply.
-                    if let Some(replies) = narf_filesystem::bluetooth::mgmt_handle(buf, trusted) {
+                    let answered =
+                        narf_filesystem::bluetooth::mgmt_handle(buf, trusted, self.mgmt_number());
+                    let replies = match answered {
+                        Ok(replies) => replies,
+                        // `add_device` of a device that is there: the write
+                        // fails, and nothing is queued.
+                        Err(error) => {
+                            let errno = crate::handlers::copy_fs_errno(error);
+                            return SocketOpResult::Err(SockError::Stack(errno as i32));
+                        }
+                    };
+                    {
                         let mut state = self.state.lock();
-                        if let SocketState::Bluetooth { replies: queue, .. } = &mut *state {
+                        if let SocketState::Bluetooth {
+                            replies: queue,
+                            reads_oob,
+                            reads_ext_info,
+                            ..
+                        } = &mut *state
+                        {
+                            *reads_oob |= replies.iter().any(|r| has_read_oob(r));
+                            *reads_ext_info |= replies.iter().any(|r| has_read_ext_info(r));
                             let room = HCI_RX_LIMIT.saturating_sub(queue.len());
                             queue.extend(replies.into_iter().take(room));
                         }
@@ -8785,6 +9009,7 @@ impl SocketFile {
         if level == SOL_BLUETOOTH && !self.bt_type_has_security() {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
+        let mut new_mode = None;
         let wanted = if level == SOL_BLUETOOTH {
             let &[wanted, _key_size, ..] = value else {
                 return SocketOpResult::Err(SockError::InvalidArg);
@@ -8806,6 +9031,8 @@ impl SocketFile {
             if mode & BT_LM_FIPS != 0 {
                 return SocketOpResult::Err(SockError::InvalidArg);
             }
+            let kept = if rfcomm { 0 } else { BT_LM_RELIABLE };
+            new_mode = Some(mode & (BT_LM_CENTRAL | kept));
             // The strongest bit counts; without one the level stays.
             if mode & BT_LM_SECURE != 0 {
                 Some(bt::BT_SECURITY_HIGH)
@@ -8817,12 +9044,10 @@ impl SocketFile {
                 None
             }
         };
-        let Some(wanted) = wanted else {
-            return SocketOpResult::Ok(0);
-        };
         let mut state = self.state.lock();
         let SocketState::BluetoothConn {
             sec_level,
+            link_mode,
             listen,
             channel,
             connect,
@@ -8831,13 +9056,14 @@ impl SocketFile {
         else {
             return SocketOpResult::Err(SockError::InvalidArg);
         };
-        *sec_level = wanted;
+        *link_mode = new_mode.unwrap_or(*link_mode);
+        *sec_level = wanted.unwrap_or(*sec_level);
         if let Some(l) = listen {
-            bt::bt_update_listener(l.dev, l.listener(rfcomm, wanted));
+            bt::bt_update_listener(l.dev, l.listener(rfcomm, *sec_level, *link_mode));
         }
-        if rfcomm {
+        let Some(wanted) = wanted.filter(|_| !rfcomm) else {
             return SocketOpResult::Ok(0);
-        }
+        };
         let ask = level == SOL_BLUETOOTH;
         let (connected, connecting) = (*channel, connect.is_some());
         // Securing a link talks to its controller, which may sleep.
@@ -8860,7 +9086,10 @@ impl SocketFile {
         }
         let state = self.state.lock();
         let SocketState::BluetoothConn {
-            sec_level, channel, ..
+            sec_level,
+            link_mode,
+            channel,
+            ..
         } = &*state
         else {
             return SocketOpResult::Err(SockError::InvalidArg);
@@ -8879,7 +9108,7 @@ impl SocketFile {
                 bt::BT_SECURITY_FIPS => BT_LM_AUTH | BT_LM_ENCRYPT | BT_LM_SECURE | BT_LM_FIPS,
                 _ => 0,
             };
-            (mode.to_ne_bytes(), 4)
+            ((mode | *link_mode).to_ne_bytes(), 4)
         };
         let n = buf.len().min(len);
         buf[..n].copy_from_slice(&value[..n]);
@@ -8901,6 +9130,7 @@ impl SocketFile {
             bound,
             listen,
             sec_level,
+            link_mode,
             ..
         } = &mut *state
         else {
@@ -8937,8 +9167,12 @@ impl SocketFile {
             psm,
             le,
             backlog: self.clamp_backlog(backlog),
+            exact: bdaddr != [0; 6],
         };
-        match narf_filesystem::bluetooth::bt_register_psm(dev, l.listener(false, *sec_level)) {
+        match narf_filesystem::bluetooth::bt_register_psm(
+            dev,
+            l.listener(false, *sec_level, *link_mode),
+        ) {
             narf_filesystem::bluetooth::BtRegisterStatus::Registered => {
                 *listen = Some(l);
                 SocketOpResult::Ok(0)
@@ -8967,6 +9201,7 @@ impl SocketFile {
             bound,
             listen,
             sec_level,
+            link_mode,
             ..
         } = &mut *state
         else {
@@ -9003,16 +9238,19 @@ impl SocketFile {
             psm: channel as u16,
             le: false,
             backlog: self.clamp_backlog(backlog),
+            exact: bdaddr != [0; 6],
         };
-        let error =
-            match narf_filesystem::bluetooth::bt_register_psm(dev, l.listener(true, *sec_level)) {
-                narf_filesystem::bluetooth::BtRegisterStatus::Registered => {
-                    *listen = Some(l);
-                    return SocketOpResult::Ok(0);
-                }
-                narf_filesystem::bluetooth::BtRegisterStatus::InUse => SockError::AddrInUse,
-                narf_filesystem::bluetooth::BtRegisterStatus::NoPump => SockError::NoDevice,
-            };
+        let error = match narf_filesystem::bluetooth::bt_register_psm(
+            dev,
+            l.listener(true, *sec_level, *link_mode),
+        ) {
+            narf_filesystem::bluetooth::BtRegisterStatus::Registered => {
+                *listen = Some(l);
+                return SocketOpResult::Ok(0);
+            }
+            narf_filesystem::bluetooth::BtRegisterStatus::InUse => SockError::AddrInUse,
+            narf_filesystem::bluetooth::BtRegisterStatus::NoPump => SockError::NoDevice,
+        };
         self.forget_rfcomm_listener();
         SocketOpResult::Err(error)
     }
@@ -9031,10 +9269,13 @@ impl SocketFile {
     /// it. No pending channel → EAGAIN (the caller parks and the
     /// channel-event sink wakes it when one arrives).
     fn bt_accept(self: &Arc<Self>) -> SocketOpResult {
-        let (dev, psm, le, parent_level) = {
+        let (dev, psm, le, parent_level, parent_mode) = {
             let state = self.state.lock();
             let SocketState::BluetoothConn {
-                listen, sec_level, ..
+                listen,
+                sec_level,
+                link_mode,
+                ..
             } = &*state
             else {
                 return SocketOpResult::Err(SockError::InvalidArg);
@@ -9042,7 +9283,7 @@ impl SocketFile {
             let Some(l) = *listen else {
                 return SocketOpResult::Err(SockError::BadFdState);
             };
-            (l.dev, l.psm, l.le, *sec_level)
+            (l.dev, l.psm, l.le, *sec_level, *link_mode)
         };
         let accepted = if self.protocol == BTPROTO_RFCOMM {
             let Some((handle, local_cid, peer_cid, dlci, peer_addr)) =
@@ -9084,6 +9325,7 @@ impl SocketFile {
                 channel,
                 bound,
                 sec_level,
+                link_mode,
                 ..
             } = &mut *state
             {
@@ -9091,6 +9333,7 @@ impl SocketFile {
                 *bound = Some(self.bt_accepted_sockaddr_body(&accepted));
                 // `l2cap_sock_init` / `rfcomm_sock_init` with a parent.
                 *sec_level = parent_level;
+                *link_mode = parent_mode;
             }
         }
         child.bt_buffers_changed();
@@ -9322,6 +9565,10 @@ impl SocketFile {
                 SocketOpResult::Err(SockError::NoDevice)
             }
             BtConnectStatus::Busy => SocketOpResult::Err(SockError::WouldBlock),
+            BtConnectStatus::Occupied => {
+                self.bt_connect_clear();
+                SocketOpResult::Err(SockError::Busy)
+            }
         }
     }
 
@@ -9574,7 +9821,7 @@ impl SocketFile {
             if rfcomm {
                 self.forget_rfcomm_listener();
             }
-            narf_filesystem::bluetooth::bt_unregister_psm(l.dev, l.listener(rfcomm, sec_level));
+            narf_filesystem::bluetooth::bt_unregister_psm(l.dev, l.listener(rfcomm, sec_level, 0));
         }
         if let Some((dev, peer)) = sco_pending {
             narf_filesystem::bluetooth::bt_sco_cancel_connect(dev, peer);
@@ -11639,8 +11886,11 @@ impl SocketFile {
                 // `ping_sendmsg` accepts an ICMP Echo Request including its
                 // eight-byte header. The kernel owns the checksum and echo
                 // identifier; userspace supplies the sequence and payload.
-                let cmsg = self.take_send_ip_cmsg();
-                if buf.len() < 8 || buf[0] != narf_net::pkt::ICMP_ECHO_REQUEST || buf[1] != 0 {
+                let cmsg = self.take_send_ip_cmsg().with_flags(flags);
+                // `ping_supported`: an extended one (RFC 8335) too.
+                let probe = buf.first() == Some(&narf_net::icmp_probe::REQUEST);
+                let echo = probe || buf.first() == Some(&narf_net::pkt::ICMP_ECHO_REQUEST);
+                if buf.len() < 8 || !echo || buf[1] != 0 {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
                 if flags & MSG_OOB != 0 {
@@ -11672,6 +11922,15 @@ impl SocketFile {
                 if target == u32::MAX && !self.options.lock().broadcast {
                     return SocketOpResult::Err(SockError::Access);
                 }
+                let opts = self.raw_send_opts(&ipc, own, target, ip_options);
+                let way = {
+                    let sent = inet_raw::flow_of(&opts, narf_net::pkt::IP_PROTO_ICMP);
+                    let out = (opts.oif, opts.onlink);
+                    move || self.confirm4(ipc.way, target, out, &sent)
+                };
+                if ipc.way.probe {
+                    return confirm::probed(way(), buf.len());
+                }
                 if let Some(error) = self.take_pending_error() {
                     return SocketOpResult::Err(error);
                 }
@@ -11692,7 +11951,7 @@ impl SocketFile {
                 // `sockc`, and the key `__ip_append_data` takes.
                 let sockc = self.send_sockc();
                 let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
-                let opts = self.raw_send_opts(&ipc, own, target, ip_options);
+                let opts = narf_net::icmp_sock::EchoSendOpts { probe, ..opts };
                 let sent = narf_net::icmp_sock::icmp_echo_send_tstamped(
                     &echo,
                     target.to_be_bytes(),
@@ -11703,6 +11962,9 @@ impl SocketFile {
                     opts,
                     tstamp.clone(),
                 );
+                if ipc.way.confirm && sent.is_ok() {
+                    let _ = way();
+                }
                 // A request refused before `__ip_append_data` queued it gives
                 // its key back.
                 if let (Err(_), Some(req)) = (&sent, tstamp) {
@@ -11849,7 +12111,9 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::Access);
                 }
                 match narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
-                    Some(protocol) => self.send_raw_ipv4(protocol, buf, dest.0, src, connected),
+                    Some(protocol) => {
+                        self.send_raw_ipv4(protocol, buf, flags, dest.0, src, connected)
+                    }
                     // No IPv4 header has room for it.
                     None => SocketOpResult::Err(SockError::InvalidArg),
                 }
@@ -11931,7 +12195,7 @@ impl SocketFile {
                 Err(error) => SocketOpResult::Err(error),
             },
             SocketOp::Send { buf, flags, addr } => {
-                let cmsg = self.take_send_ip_cmsg();
+                let cmsg = self.take_send_ip_cmsg().with_flags(flags);
                 let flowinfo = self.flowinfo_to(addr.as_ref());
                 if buf.len() > 0xFFFF {
                     return SocketOpResult::Err(SockError::MsgSize);
@@ -11989,12 +12253,15 @@ impl SocketFile {
                         _ => return SocketOpResult::Err(SockError::InvalidArg),
                     }
                 };
+                let dest = inet6_raw::or_loopback(dest);
                 let oif = self.oif6(dest.2);
-                let ipc = match self.ip6_datagram_send_ctl(&cmsg, oif, flowinfo) {
+                let ipc = flowinfo.and_then(|info| self.ip6_datagram_send_ctl(&cmsg, oif, info));
+                let ipc = match ipc {
                     Ok(ipc) => ipc,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                if self.raw6_includes_header() {
+                let probes = ipc.way.probe;
+                if self.raw6_includes_header() && !probes {
                     // `sock_alloc_send_pskb`.
                     return match self.take_pending_error() {
                         Some(error) => SocketOpResult::Err(error),
@@ -12006,19 +12273,37 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::Stack(errno::EFAULT as i32));
                 }
                 // `sock_alloc_send_pskb`.
-                if let Some(error) = self.take_pending_error() {
+                if let Some(error) = (!probes).then(|| self.take_pending_error()).flatten() {
                     return SocketOpResult::Err(error);
                 }
                 let mut options = self.options.lock().clone();
                 ipc.apply(&mut options);
                 // `rawv6_push_pending_frames`.
                 let checksum = self.raw6_checksum(&options);
-                if checksum.is_some_and(|at| at + 1 >= buf.len()) {
+                if !probes && checksum.is_some_and(|at| at + 1 >= buf.len()) {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
                 let local_addr = ipc.source.unwrap_or(local_addr);
                 let first_hop = ipc.headers.first_hop(&dest.0);
                 let multicast = sockopt::is_multicast_v6(&first_hop);
+                let last_oif = if multicast {
+                    options.ext.ipv6_mcast_oif
+                } else {
+                    options.ext.ipv6_ucast_oif
+                };
+                let out = [ipc.oif, last_oif].into_iter().find(|dev| *dev != 0);
+                // `rawv6_sendmsg`.
+                let flow = narf_net::ipv6::route::Flow6 {
+                    by: self.route_by6(&options),
+                    src: local_addr,
+                    proto: protocol as u8,
+                    prefs: options.ext.ipv6_srcprefs,
+                    ..Default::default()
+                };
+                if probes {
+                    let way = self.confirm6(ipc.way, &first_hop, out, &flow);
+                    return confirm::probed(way, buf.len());
+                }
                 const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                 if first_hop == LOOPBACK_V6 && first_hop != dest.0 {
                     // `ipv6_rthdr_rcv`: this host does not send on what came
@@ -12057,20 +12342,12 @@ impl SocketFile {
                     };
                     let whole = summed(source, buf);
                     let body = whole.as_deref().unwrap_or(buf);
-                    let headers = narf_net::ipv6::flowlabel::labelled(
-                        self.net_ns_id(),
-                        &ipc.headers,
-                        options.ext.ipv6_autoflowlabel.into(),
-                        (&source, &dest.0),
-                        next_header,
-                        (0, 0),
-                    );
                     let received = match narf_net::ipv6_stack::raw_passes_loopback(
                         self.net_ns_id(),
                         dest.0,
                         next_header,
                         fields,
-                        &headers,
+                        &ipc.headers,
                         body,
                     ) {
                         Ok(received) => received,
@@ -12079,18 +12356,11 @@ impl SocketFile {
                         }
                         Err(_) => return SocketOpResult::Err(SockError::PermDenied),
                     };
-                    self.rawv6_stamp_on_lo(next_header, fields, &headers, body);
+                    self.rawv6_stamp_on_lo(next_header, fields, &ipc.headers, body);
                     if !received {
                         // Dropped on its way in, which the sender does not see.
                         return SocketOpResult::Ok(buf.len() as u64);
                     }
-                    let headers = narf_net::rx_headers::RxHeaders::of_sent(
-                        &headers,
-                        &dest.0,
-                        next_header,
-                        fields.1,
-                    );
-                    let _headers = narf_net::rx_headers::RxHeadersScope::enter(headers);
                     let _ = inet6_raw::deliver(&narf_net::ipv6::raw::Received {
                         net_ns_id: self.net_ns_id(),
                         iface: "lo",
@@ -12104,58 +12374,11 @@ impl SocketFile {
                     return SocketOpResult::Ok(buf.len() as u64);
                 }
                 let net_ns_id = self.net_ns_id();
-                let last_oif = if multicast {
-                    options.ext.ipv6_mcast_oif
-                } else {
-                    options.ext.ipv6_ucast_oif
+                let way = match inet6_raw::way_to(net_ns_id, &first_hop, out, &flow) {
+                    Ok(way) => way,
+                    Err(e) => return SocketOpResult::Err(e),
                 };
-                let iface_name = [ipc.oif, last_oif]
-                    .into_iter()
-                    .find(|dev| *dev != 0)
-                    .and_then(|dev| sockopt::ifindex_name(net_ns_id, dev));
-                // `rawv6_sendmsg`.
-                let flow = narf_net::ipv6::route::Flow6 {
-                    by: self.route_by6(&options),
-                    src: local_addr,
-                    proto: next_header,
-                    ..Default::default()
-                };
-                let (iface_name, nexthop) = match iface_name {
-                    Some(name) => (name, None),
-                    None => {
-                        match narf_net::ipv6::route::find_in(net_ns_id, &first_hop, None, &flow) {
-                            Ok(narf_net::ipv6::route::NextHop::Direct(iface)) => {
-                                (iface, Some(first_hop))
-                            }
-                            Ok(narf_net::ipv6::route::NextHop::Gateway { iface, gateway }) => {
-                                (iface, Some(gateway))
-                            }
-                            Err(Some(errno)) => {
-                                return SocketOpResult::Err(SockError::from_stack(errno));
-                            }
-                            Ok(narf_net::ipv6::route::NextHop::Unreachable) | Err(None) => {
-                                let first = narf_net::iface::snapshot_all_in(net_ns_id)
-                                    .into_iter()
-                                    .find(|e| e.name != "lo")
-                                    .map(|e| e.name)
-                                    .unwrap_or_else(|| alloc::string::String::from("eth0"));
-                                (first, None)
-                            }
-                        }
-                    }
-                };
-                let source = if local_addr != [0u8; 16] {
-                    local_addr
-                } else if dest.0[0] == 0xff || (dest.0[0] == 0xfe && dest.0[1] & 0xc0 == 0x80) {
-                    narf_net::ipv6::addrs::list_iface_in(net_ns_id, &iface_name)
-                        .into_iter()
-                        .find(|a| a.addr[0] == 0xfe && a.addr[1] & 0xc0 == 0x80)
-                        .map(|a| a.addr)
-                        .unwrap_or([0u8; 16])
-                } else {
-                    narf_net::ipv6::addrs::source_for(net_ns_id, &iface_name, &dest.0)
-                        .unwrap_or([0u8; 16])
-                };
+                let source = way.source;
                 let hop_limit = if let Some(named) = ipc.hop_limit {
                     named
                 } else if protocol == IPPROTO_ICMPV6
@@ -12171,16 +12394,16 @@ impl SocketFile {
                     };
                     u8::try_from(own).unwrap_or_else(|_| {
                         let to = &first_hop;
-                        narf_net::ipv6::route::hop_limit_in(net_ns_id, to, &iface_name, &flow)
+                        narf_net::ipv6::route::hop_limit_in(net_ns_id, to, &way.iface, &flow)
                     })
                 };
                 let sockc = self.send_sockc();
                 let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
                 let whole = summed(source, buf);
                 let body = whole.as_deref().unwrap_or(buf);
-                match narf_net::ipv6_stack::send_icmp6_headers_in(
+                let sent = narf_net::ipv6_stack::send_icmp6_headers_in(
                     net_ns_id,
-                    &iface_name,
+                    &way.iface,
                     source,
                     dest.0,
                     body,
@@ -12193,13 +12416,17 @@ impl SocketFile {
                             options.ipv6_mtu_discover,
                             options.ipv6_mtu_set.then_some(options.ipv6_mtu),
                             flow.by,
-                            nexthop,
+                            Some(way.nexthop),
                             options.ext.ipv6_autoflowlabel.into(),
                         )
                     },
                     &ipc.headers,
                     tstamp.clone(),
-                ) {
+                );
+                if ipc.way.confirm && sent.is_ok() {
+                    narf_net::ipv6::ndp::neigh_confirm(net_ns_id, &way.iface, &way.nexthop);
+                }
+                match sent {
                     Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
                         SocketOpResult::Ok(buf.len() as u64)
                     }
@@ -14181,6 +14408,7 @@ impl SocketFile {
                     fds,
                     _wmem: wmem,
                     inet4_rx: None,
+                    sum: Default::default(),
                 };
                 if let SocketState::UnixDgram { inbox, .. } = &mut *ds {
                     inbox.push_back(pkt);
@@ -14627,7 +14855,9 @@ impl SocketFile {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                self.note_flow_label(&addr);
+                if let Err(e) = self.connect_with_label_of(&addr) {
+                    return SocketOpResult::Err(e);
+                }
                 self.tcp_connect6(ip, port, scope_id)
             }
             SocketOp::Send {
@@ -14762,13 +14992,24 @@ impl SocketFile {
                     && (!link_local || a.ifindex == device)
             })
         };
-        if !freebind && !has {
+        if !has && !self.can_bind_nonlocal_v6() {
             return Err(SockError::AddrNotAvail);
         }
         if link_local && scope_id != 0 {
             self.set_device_option(scope_id);
         }
         Ok(())
+    }
+
+    /// `ipv6_can_nonlocal_bind`: whether the socket may be bound to an IPv6 address that
+    /// this host has not (`net.ipv6.ip_nonlocal_bind`, IP_FREEBIND, IP_TRANSPARENT).
+    fn can_bind_nonlocal_v6(&self) -> bool {
+        use narf_lib::sysctl::ipv6_net::{is_on, NetKey};
+        let own = {
+            let o = self.options.lock();
+            o.ip_freebind || o.ext.ip_transparent
+        };
+        own || is_on(self.net_ns_id(), NetKey::IpNonlocalBind)
     }
 
     /// The address checks of `tcp_v6_connect`, and the device the connection
@@ -14839,7 +15080,11 @@ impl SocketFile {
         if self.domain == AF_UNIX && flags & MSG_OOB != 0 {
             return Err(SockError::NotSupported);
         }
-        let sndbuf = self.options.lock().sndbuf as usize;
+        let (sndbuf, (tclass, tos)) = {
+            let options = self.options.lock();
+            let classes = (options.ext.ipv6_tclass as u8, options.ip_tos as u8);
+            (options.sndbuf as usize, classes)
+        };
         let state = self.state.lock();
         // InetWired sockets route through the kernel TCP-over-NIC stack.
         if let SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } =
@@ -14968,6 +15213,20 @@ impl SocketFile {
         if let Some(flow) = loopback {
             if n > 0 {
                 self.loopback_stream_tstamps(flow, &buf[..n], tx.writer.clone());
+                let ns = self.net_ns_id();
+                let dst4 = match flow {
+                    tstamp::LoopbackFlow::V4 { dst, .. } => Some(dst.to_be_bytes()),
+                    tstamp::LoopbackFlow::V6 { dst, .. } => {
+                        let mapped = inet6_dgram::mapped_v4(&dst);
+                        if mapped.is_none() {
+                            narf_net::ipv6::mib::stream_within_host(ns, &dst, tclass, n);
+                        }
+                        mapped
+                    }
+                };
+                if let Some(dst) = dst4 {
+                    narf_net::ip_mib::stream_within_host(ns, dst, tos, n);
+                }
             }
         }
         // Wake any peer parked in poll/epoll/recv on the other end of this
@@ -15483,6 +15742,9 @@ impl Drop for SocketFile {
                 || self.protocol == BTPROTO_SCO)
         {
             self.bt_teardown();
+        }
+        if self.domain == AF_BLUETOOTH && self.protocol == BTPROTO_HCI {
+            self.release_user_channel();
         }
         // `tcp_close` → `inet_put_port`: a loopback connection holds its
         // local port for as long as any descriptor refers to the socket.
@@ -17509,6 +17771,7 @@ fn smoke_siocinq_unix_dgram_reports_head_len() -> TestResult {
         fds: scm::QueuedRights::default(),
         _wmem: None,
         inet4_rx: None,
+        sum: Default::default(),
     });
     inbox.push_back(DgramPacket {
         peer_unix: None,
@@ -17519,6 +17782,7 @@ fn smoke_siocinq_unix_dgram_reports_head_len() -> TestResult {
         fds: scm::QueuedRights::default(),
         _wmem: None,
         inet4_rx: None,
+        sum: Default::default(),
     });
     *sock.state.lock() = SocketState::UnixDgram {
         addr: None,
@@ -20489,6 +20753,7 @@ fn smoke_ipv6_socket_options_and_ancillary_are_per_datagram() -> TestResult {
         (IPV6_RECVPKTINFO, 1u32),
         (IPV6_RECVHOPLIMIT, 1),
         (sockopt::IPV6_RECVTCLASS, 1),
+        (sockopt::IPV6_FLOWINFO, 1),
         (IPV6_RECVERR, 1),
         (IPV6_DONTFRAG, 1),
         (IPV6_UNICAST_HOPS, 37),
@@ -20503,8 +20768,13 @@ fn smoke_ipv6_socket_options_and_ancillary_are_per_datagram() -> TestResult {
         }
     }
     let asked = socket.inet6_cmsg_options();
+    let labelled = narf_net::ipv6::tx_headers::TxHeaders {
+        flow_label: 0x12345,
+        ..Default::default()
+    };
     let ancillary = Inet6RecvAncillary {
         destination: [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4],
+        dropcount: 0,
         dport: 53,
         ifindex: 9,
         hop_limit: 37,
@@ -20514,18 +20784,20 @@ fn smoke_ipv6_socket_options_and_ancillary_are_per_datagram() -> TestResult {
         hwtstamp_ns: None,
         pkt_len: 0,
         inet4: None,
-        headers: Default::default(),
+        headers: narf_net::rx_headers::RxHeaders::of_sent(&labelled, &[0; 16], 17, 0x2e),
     };
     socket.stash_inet6_recv_ancillary(ancillary.clone());
     if asked.pktinfo
         && asked.hoplimit
         && asked.tclass
+        && asked.headers.flowinfo
         && !asked.origdstaddr
         && socket.take_inet6_recv_ancillary().is_some_and(|value| {
             value.destination == ancillary.destination
                 && value.ifindex == 9
                 && value.hop_limit == 37
                 && value.traffic_class == 0x2e
+                && value.headers.flow_label() == 0x12345
         })
         && socket.take_inet6_recv_ancillary().is_none()
     {

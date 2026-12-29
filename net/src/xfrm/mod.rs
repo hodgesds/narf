@@ -55,9 +55,11 @@ pub(crate) mod hash;
 pub mod input;
 pub mod ipcomp;
 pub mod migrate;
+pub(crate) mod mobility;
 pub mod netlink;
 pub mod output;
 pub mod policy;
+pub mod raw;
 pub mod replay;
 pub mod selector;
 pub mod sock;
@@ -78,7 +80,11 @@ mod ipcomp_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod migrate_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod mobility_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod offload_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod raw_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod subpolicy_tests;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -200,6 +206,7 @@ pub fn remove_namespace(net_ns_id: u64) {
         device::state_release(x);
     }
     active_sub(states.len());
+    active_sub(n.spd.lock().blocked_by_default());
     let pols = n.policies_drain(|_| true);
     for (_, p) in &pols {
         device::policy_release(p);

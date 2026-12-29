@@ -1387,8 +1387,10 @@ pub mod tests {
             // by bring-up.
             op::HCI_READ_LOCAL_NAME => &[0u8; 248],
             op::HCI_READ_CLASS_OF_DEVICE => &[0x0C, 0x01, 0x00],
-            // LE features (8 bytes), read last.
-            op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES => &[0u8; 8],
+            // LE features and states (8 bytes each), read last.
+            op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES | op::HCI_LE_READ_SUPPORTED_STATES => {
+                &[0u8; 8]
+            }
             _ => &[],
         };
         let mut params = Vec::with_capacity(4 + ret.len());

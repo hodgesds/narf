@@ -288,17 +288,19 @@ pub fn ipv4_send(
             .map_err(|_| SendError::DriverError);
     }
     let mut owned = frame[..total].to_vec();
-    crate::tcp_stack::neigh_output_on(
-        snap.net_ns_id,
+    let net_ns_id = snap.net_ns_id;
+    let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
+        if let Some(mac) = mac {
+            owned[..6].copy_from_slice(&mac);
+            let _ = snap.xmit(&owned);
+        }
+    });
+    crate::tcp_stack::neigh_output_for(
+        net_ns_id,
         iface_name,
         nexthop_ip.0,
-        total,
-        alloc::boxed::Box::new(move |mac| {
-            if let Some(mac) = mac {
-                owned[..6].copy_from_slice(&mac);
-                let _ = snap.xmit(&owned);
-            }
-        }),
+        binding.addr.0,
+        (total, send),
     );
     Ok(())
 }

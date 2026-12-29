@@ -38,7 +38,8 @@ use super::{
     BtRegisterStatus, Connection, OutboundKind, OutboundState, PumpCore, SmpSession,
     MAX_SERVICE_CHANNELS,
 };
-use crate::bond_store::FULL_KEY_SIZE;
+use crate::bond_store::{KeyRole, FULL_KEY_SIZE};
+use crate::classic::ClassicPhase;
 use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256};
 use crate::event::RemoteFeatures;
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
@@ -64,6 +65,9 @@ const LMP_EXTENDED_FEATURES: u8 = 0x80;
 /// LMP features page 1, byte 0: the peer's host does Secure Simple
 /// Pairing (Linux `LMP_HOST_SSP`).
 const LMP_HOST_SSP: u8 = 0x01;
+/// LMP features page 1, byte 0: the peer's host does LE (Linux
+/// `LMP_HOST_LE`).
+const LMP_HOST_LE: u8 = 0x02;
 /// Shortest encryption key a channel runs over (Linux
 /// `HCI_MIN_ENC_KEY_SIZE`).
 const MIN_ENC_KEY_SIZE: u8 = 7;
@@ -85,6 +89,9 @@ pub(super) struct LinkCipher {
     /// LE only: this side asked for encryption, and the controller has
     /// not reported the outcome.
     pub(super) starting: bool,
+    /// LE only: the link runs on the short term key of a legacy pairing
+    /// (Linux `HCI_CONN_STK_ENCRYPT`).
+    on_stk: bool,
     /// BR/EDR only: whether the peer does Secure Simple Pairing (2.1 and
     /// later), once its features have been read.
     peer_ssp: Option<bool>,
@@ -112,6 +119,11 @@ impl LinkCipher {
         self.smp_deadline = Some(Deadline::after_ms(SMP_TIMEOUT_MS));
     }
 
+    /// How long the key is, once that is known.
+    pub(super) fn key_octets(&self) -> Option<u8> {
+        self.key_size
+    }
+
     /// The LE link is asked for `level`. Returns what the next key has to
     /// give it ([`Self::pending_level`]).
     pub(super) fn ask_level(&mut self, level: u8) -> u8 {
@@ -119,8 +131,19 @@ impl LinkCipher {
         self.pending_level
     }
 
+    /// The level the link's key gives it (`BT_SECURITY_*`).
+    pub(super) fn level(&self) -> u8 {
+        self.sec_level
+    }
+
+    /// Whether the controller says that it encrypts a BR/EDR link with
+    /// AES-CCM.
+    pub(super) fn uses_ccm(&self) -> bool {
+        self.enabled == ENCRYPTED_AES_CCM
+    }
+
     /// Whether the key's length is known to be too short for any channel.
-    fn key_too_short(&self) -> bool {
+    pub(super) fn key_too_short(&self) -> bool {
         self.key_size.is_some_and(|size| size < MIN_ENC_KEY_SIZE)
     }
 
@@ -160,8 +183,9 @@ enum LinkSecurity {
     Met,
     /// Encrypted, but the key length is still being read.
     Settling,
-    /// Encrypted with a key too short, which asking again does not mend.
-    KeyTooShort,
+    /// Encrypted with a key too short, or not as the mode of the controller
+    /// asks for, which asking again does not mend.
+    Barred,
     /// Not encrypted, or with a key from too weak a pairing.
     Short,
 }
@@ -201,7 +225,9 @@ impl Connection {
     /// Whether a pairing is under way, or asked for, that
     /// [`LinkCipher::smp_deadline`] is about.
     fn awaits_smp(&self) -> bool {
-        self.cipher.asked_central.is_some() || self.smp.as_ref().is_some_and(|s| !s.is_done())
+        self.cipher.asked_central.is_some()
+            || self.cross.session.is_some()
+            || self.smp.as_ref().is_some_and(|s| !s.is_done())
     }
 
     fn security(&self, level: u8) -> LinkSecurity {
@@ -226,7 +252,7 @@ impl Connection {
             MIN_ENC_KEY_SIZE
         };
         if size < least {
-            LinkSecurity::KeyTooShort
+            LinkSecurity::Barred
         } else if level > BT_SECURITY_LOW && self.cipher.sec_level < level {
             LinkSecurity::Short
         } else {
@@ -274,6 +300,8 @@ fn listener_entry(listener: &BtListener) -> (ServiceSpace, Listener) {
         kind: ServerKind::Generic,
         sec_level: listener.sec_level,
         backlog: listener.backlog,
+        central: listener.central,
+        exact: listener.exact,
     };
     (space, entry)
 }
@@ -403,10 +431,12 @@ impl PumpCore {
         }
         // An LE link runs on the peer's bond, unless a pairing on it has
         // come as far as handing out keys over the encrypted link: then it
-        // runs on that pairing's key, which is always from P-256.
+        // runs on that pairing's key, or on the short term key of a legacy
+        // one, which is as good as the keys that it hands out.
         match conn.smp.as_ref().filter(|s| s.keys_the_link()) {
-            Some(session) if session.authenticated() => BT_SECURITY_FIPS,
-            Some(_) => BT_SECURITY_MEDIUM,
+            Some(session) if !session.authenticated() => BT_SECURITY_MEDIUM,
+            Some(session) if session.is_secure() => BT_SECURITY_FIPS,
+            Some(_) => BT_SECURITY_HIGH,
             None => self
                 .bond_of(conn_idx)
                 .map_or(BT_SECURITY_MEDIUM, crate::bond_store::Bond::sec_level),
@@ -430,14 +460,24 @@ impl PumpCore {
         let conn = &mut self.connections[conn_idx];
         conn.cipher.starting = false;
         conn.cipher.asked_central = None;
+        let mut allowed = true;
+        // The level of the key an LE link that was encrypted already ran on.
+        let before = (conn.le && conn.cipher.enabled != 0).then_some(conn.cipher.sec_level);
         if status == 0 {
             conn.cipher.enabled = enabled;
             conn.cipher.key_size = None;
             conn.cipher.sec_level = BT_SECURITY_LOW;
             if enabled == 0 {
                 self.encryption_stopped(conn_idx);
+                self.report_security_level(handle);
             } else {
+                self.note_level_due(conn_idx);
                 self.learn_key(conn_idx);
+                allowed = self.mode_allows(conn_idx);
+                let conn = &self.connections[conn_idx];
+                if conn.le && before != Some(conn.cipher.sec_level) {
+                    self.report_security_level(handle);
+                }
                 // A pairing with nothing left to hand out is over now that
                 // the link has its key.
                 let conn = &mut self.connections[conn_idx];
@@ -448,10 +488,34 @@ impl PumpCore {
             }
         }
         self.link_security_settled(handle);
-        if status != 0 || bare {
+        if status != 0 || bare || !allowed {
             // An error means that it is already on its way down.
             let _ = self.hang_up(handle, DISCONNECT_REASON_AUTH_FAILURE);
         }
+    }
+
+    /// Whether the link is encrypted as the mode of the controller asks for.
+    /// Secure Connections Only takes a BR/EDR link with AES-CCM and an
+    /// authenticated key from P-256 (Linux `hci_conn_check_link_mode`), and
+    /// an LE one with a key from P-256.
+    fn mode_allows(&self, conn_idx: usize) -> bool {
+        let index = self.index as u16;
+        if crate::mgmt::secure_connections(index) != smp::SecureConnections::Only {
+            return true;
+        }
+        let conn = &self.connections[conn_idx];
+        if conn.le {
+            return match conn.smp.as_ref().filter(|s| s.keys_the_link()) {
+                Some(session) => session.is_secure(),
+                None => self
+                    .bond_of(conn_idx)
+                    .is_none_or(|bond| bond.role == KeyRole::Both),
+            };
+        }
+        let mut bd = [0u8; 6];
+        bd.copy_from_slice(&conn.peer_addr[1..7]);
+        let key = crate::mgmt::link_key(index, &bd);
+        conn.cipher.uses_ccm() && key.is_some_and(|k| k.key_type == LK_AUTH_COMBINATION_P256)
     }
 
     /// Authentication Complete on the BR/EDR link `handle`, after its
@@ -495,7 +559,9 @@ impl PumpCore {
         conn.cipher.sec_level = level;
         if conn.le {
             let paired = conn.smp.as_ref().filter(|s| s.keys_the_link());
+            let on_stk = paired.is_some_and(|s| !s.is_secure());
             let size = paired.map(SmpSession::key_size).or(bonded_size);
+            conn.cipher.on_stk = on_stk;
             conn.cipher.key_size = Some(size.unwrap_or(FULL_KEY_SIZE));
             return;
         }
@@ -505,6 +571,7 @@ impl PumpCore {
             self.key_size_reads.push_back(Some(handle));
         } else {
             self.connections[conn_idx].cipher.key_size = Some(0);
+            self.report_due_level(handle);
         }
     }
 
@@ -539,6 +606,8 @@ impl PumpCore {
             } else {
                 self.channels_secured(conn_idx);
             }
+            self.report_due_level(handle);
+            self.start_cross_pairing(conn_idx);
         }
         self.link_security_settled(handle);
     }
@@ -556,6 +625,7 @@ impl PumpCore {
             if let Some(conn) = self.connection_mut(handle) {
                 conn.cipher.peer_ssp = Some(true);
             }
+            self.name_link(handle, false);
         }
     }
 
@@ -586,7 +656,10 @@ impl PumpCore {
         };
         if let Some(conn) = self.connection_mut(handle) {
             conn.cipher.peer_ssp = Some(ssp);
+            conn.cross.le_host =
+                (page.status, page.page) == (0, 1) && page.features[0] & LMP_HOST_LE != 0;
         }
+        self.name_link(handle, page.status == 0);
         self.link_security_settled(handle);
     }
 
@@ -609,6 +682,7 @@ impl PumpCore {
             if let Some(conn) = self.connection_mut(handle) {
                 conn.cipher.peer_ssp = Some(status != STATUS_UNKNOWN_COMMAND);
             }
+            self.name_link(handle, false);
             self.link_security_settled(handle);
         }
     }
@@ -662,11 +736,26 @@ impl PumpCore {
         }
     }
 
-    /// The controller was reset (§7.3.2) and answers none of the commands
-    /// from before.
+    /// The controller was reset (§7.3.2): it answers none of the commands
+    /// from before, and a scan, a call, an inquiry or a page is over. Calls
+    /// into nothing else, as the lock of the pumps may be held.
     pub(super) fn on_controller_reset(&mut self) {
         self.key_size_reads.clear();
         self.security_commands.clear();
+        self.name_requests.clear();
+        self.disconnecting.clear();
+        self.restart_background();
+        self.pending_inquiry_mode = None;
+        self.classic.note_inquiry_mode(0);
+        self.pending_page = None;
+        if !matches!(
+            self.classic.phase,
+            ClassicPhase::Idle | ClassicPhase::Connected
+        ) {
+            self.classic.note_idle();
+            self.fail_outbound_acl_pending(false);
+            self.classic_pairings.retain(|p| p.handle.is_some());
+        }
     }
 
     /// Remember which link a command that secures one is for: its Command
@@ -729,8 +818,11 @@ impl PumpCore {
             Some(SmpSession::Initiator(i)) if i.state == smp::PairingState::AuthComplete
         );
         if waited {
-            conn.smp = None;
+            let late = conn.smp.take().is_some_and(|s| s.leaves_keys());
             crate::mgmt::pairing_complete(self.index, peer, crate::mgmt::STATUS_AUTH_FAILED);
+            if late {
+                self.drop_late_keys(&peer);
+            }
         }
         self.link_security_settled(handle);
         // An error means that it is already on its way down.
@@ -828,6 +920,11 @@ impl PumpCore {
             })
             .flatten()
             .chain(self.next_address_change())
+            .chain(self.connect_until)
+            .chain(self.discovery.next_timeout())
+            .chain(self.advertising.next_timeout())
+            .chain(self.next_turn_end())
+            .chain(crate::mgmt::discoverable::next_timeout(self.index as u16))
             .min()
     }
 
@@ -836,6 +933,11 @@ impl PumpCore {
     /// encryption for too long (`l2cap_chan_timeout`).
     pub(super) fn run_link_timeouts(&mut self) {
         self.change_address();
+        self.run_connect_timeout();
+        self.run_directed_timeout();
+        self.run_turns();
+        self.run_discoverable_timeout();
+        self.run_discovery_timeouts();
         for conn_idx in 0..self.connections.len() {
             let conn = &mut self.connections[conn_idx];
             let handle = conn.handle;
@@ -865,10 +967,10 @@ impl PumpCore {
     /// falls short, authentication and encryption are asked for once
     /// (`asked`), and the open is held until that has ended.
     fn gate(&mut self, conn_idx: usize, level: u8, asked: &mut bool, inbound: bool) -> Gate {
-        match self.link_security(conn_idx, level) {
+        match self.link_security(conn_idx, level, inbound) {
             LinkSecurity::Met => Gate::Open,
             LinkSecurity::Settling => Gate::Hold,
-            LinkSecurity::KeyTooShort => Gate::Refuse,
+            LinkSecurity::Barred => Gate::Refuse,
             LinkSecurity::Short if *asked => {
                 if self.securing(conn_idx) {
                     Gate::Hold
@@ -890,15 +992,28 @@ impl PumpCore {
     /// How the link compares with `level`. A BR/EDR link without
     /// encryption depends on its peer (Linux `hci_conn_security`): one
     /// older than Bluetooth 2.1 gives LOW without a key, any other does
-    /// not.
-    fn link_security(&self, conn_idx: usize, level: u8) -> LinkSecurity {
+    /// not. An LE link that still runs on a short term key changes to the
+    /// long term key before this side opens anything, if the legacy pairing
+    /// has left one (`smp_sufficient_security` with `SMP_USE_LTK`); the peer
+    /// need not do that (`SMP_ALLOW_STK`). Secure Connections Only mode
+    /// holds for every channel over BR/EDR but SDP's (`l2cap_connect`).
+    fn link_security(&self, conn_idx: usize, level: u8, inbound: bool) -> LinkSecurity {
         let conn = &self.connections[conn_idx];
+        let short_term = conn.le && conn.encrypted && conn.cipher.on_stk && conn.smp.is_none();
+        let changes_key = short_term && !inbound && self.bond_of(conn_idx).is_some();
+        if changes_key && level > BT_SECURITY_LOW {
+            return LinkSecurity::Short;
+        }
+        let allowed = conn.le || level == BT_SECURITY_SDP || self.mode_allows(conn_idx);
         if !conn.le && !conn.encrypted && level > BT_SECURITY_SDP {
             match self.simple_pairing(conn_idx) {
                 None => return LinkSecurity::Settling,
-                Some(false) if level == BT_SECURITY_LOW => return LinkSecurity::Met,
-                Some(_) => {}
+                Some(false) if allowed && level == BT_SECURITY_LOW => return LinkSecurity::Met,
+                Some(_) => return LinkSecurity::Short,
             }
+        }
+        if !allowed {
+            return LinkSecurity::Barred;
         }
         conn.security(level)
     }
@@ -960,8 +1075,14 @@ impl PumpCore {
     fn ask_central(&mut self, conn_idx: usize, level: u8) -> bool {
         let mitm = level >= BT_SECURITY_HIGH
             || self.smp_io_capability() != smp::IoCapability::NoInputNoOutput;
-        let mut auth_req = smp::AUTH_BONDING | smp::AUTH_SC;
-        if mitm {
+        let mut auth_req = smp::AUTH_BONDING;
+        if crate::mgmt::secure_connections(self.index as u16) != smp::SecureConnections::Off {
+            auth_req |= smp::AUTH_SC;
+            if crate::mgmt::simple_pairing(self.index as u16) {
+                auth_req |= smp::AUTH_CT2;
+            }
+        }
+        if mitm && !crate::mgmt::leaves_out_mitm(self.index as u16) {
             auth_req |= smp::AUTH_MITM;
         }
         let request = smp::Pdu {
@@ -982,12 +1103,15 @@ impl PumpCore {
     }
 
     /// The central will not do what this side asked it for, or cannot:
-    /// Pairing Failed came or went while no pairing was under way.
-    pub(super) fn central_refused(&mut self, conn_idx: usize) {
-        if self.central_answered(conn_idx).is_some() {
+    /// Pairing Failed came or went while no pairing was under way. True when
+    /// it had been asked.
+    pub(super) fn central_refused(&mut self, conn_idx: usize) -> bool {
+        let asked = self.central_answered(conn_idx).is_some();
+        if asked {
             let handle = self.connections[conn_idx].handle;
             self.link_security_settled(handle);
         }
+        asked
     }
 
     /// The socket on channel `local_cid` of the link `handle` asks for
@@ -1372,6 +1496,7 @@ impl PumpCore {
         match self.gate(conn_idx, listener.sec_level, &mut asked, true) {
             Gate::Open => {
                 self.note_dlc_level(conn_idx, local_cid, frame.dlci, listener.sec_level);
+                self.role_for_dlc(conn_idx, frame.dlci);
                 true
             }
             Gate::Hold => {
@@ -1395,6 +1520,7 @@ impl PumpCore {
     fn answer_held_dlc(&mut self, conn_idx: usize, dlc: &HeldDlc, accept: bool) {
         if accept {
             self.note_dlc_level(conn_idx, dlc.local_cid, dlc.sabm.dlci, dlc.sec_level);
+            self.role_for_dlc(conn_idx, dlc.sabm.dlci);
         }
         let conn = &mut self.connections[conn_idx];
         let handle = conn.handle;

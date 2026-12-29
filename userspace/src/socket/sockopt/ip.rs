@@ -18,9 +18,19 @@ impl SocketFile {
             if self.kind != SOCK_RAW || self.protocol == IPPROTO_RAW {
                 return Some(EINVAL_R);
             }
-            // LINUX-GAP: ip_ra_control — recorded; router-alert packets are
-            // not queued to the socket.
-            self.options.lock().ext.ip_router_alert = on;
+            let mut o = self.options.lock();
+            if o.ext.ip_router_alert == on {
+                let errno = if on {
+                    errno::EADDRINUSE
+                } else {
+                    errno::ENOBUFS
+                };
+                return Some(SocketOpResult::Err(SockError::from_stack(errno as i32)));
+            }
+            o.ext.ip_router_alert = on;
+            if on {
+                narf_net::icmp_sock::raw::install_alert_hook(crate::socket::inet_raw::on_alert);
+            }
             return Some(OK);
         }
         if (MRT_BASE..=MRT_MAX).contains(&name) {
@@ -31,6 +41,9 @@ impl SocketFile {
             // LINUX-GAP: ip_mroute_setsockopt — NARF has no multicast
             // routing table.
             return Some(ENOPROTOOPT_R);
+        }
+        if let Some(result) = self.ip_set_groups(name, value) {
+            return Some(result);
         }
         let mut o = self.options.lock();
         let r = match name {
@@ -50,9 +63,11 @@ impl SocketFile {
                 OK
             }
             IP_RECVOPTS | IP_RETOPTS | IP_PASSSEC | IP_RECVORIGDSTADDR => {
-                // recvmsg returns IP_ORIGDSTADDR for every datagram, IP_RECVOPTS /
-                // IP_RETOPTS for a packet carrying IP options, and IP_PASSSEC only
-                // with an LSM peer label, which no packet has here.
+                // recvmsg returns IP_ORIGDSTADDR for every datagram. Linux
+                // writes IP_RECVOPTS / IP_RETOPTS only for a packet carrying
+                // IP options and IP_PASSSEC only with an LSM peer label —
+                // neither of which NARF's IPv4 receive path produces — so
+                // like Linux for such packets they yield no cmsg.
                 match name {
                     IP_RECVOPTS => o.ext.ip_recvopts = on,
                     IP_RETOPTS => o.ext.ip_retopts = on,
@@ -240,37 +255,6 @@ impl SocketFile {
                 o.ext.ip_mc_addr = addr;
                 OK
             }
-            IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP => {
-                if self.is_tcp() {
-                    return Some(errno_err(errno::EPROTO));
-                }
-                if value.len() < 8 {
-                    return Some(EINVAL_R);
-                }
-                let group = read_be_u32_at(value, 0);
-                let addr = read_be_u32_at(value, 4);
-                let ifindex = if value.len() >= 12 {
-                    read_u32_at(value, 8)
-                } else {
-                    0
-                };
-                drop(o);
-                self.ip_mc_join_leave(name == IP_ADD_MEMBERSHIP, group, addr, ifindex)
-            }
-            MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP => {
-                // `ip_mcast_join_leave` (no IS_ICSK check on this path).
-                if value.len() < GROUP_REQ_LEN {
-                    return Some(EINVAL_R);
-                }
-                let ifindex = read_u32_at(value, 0);
-                let family = u16::from_ne_bytes([value[8], value[9]]);
-                if family != AF_INET {
-                    return Some(EINVAL_R);
-                }
-                let group = read_be_u32_at(value, 12);
-                drop(o);
-                self.ip_mc_join_leave(name == MCAST_JOIN_GROUP, group, 0, ifindex)
-            }
             IP_IPSEC_POLICY | IP_XFRM_POLICY => {
                 if !capable(crate::handlers::CAP_NET_ADMIN) {
                     return Some(EPERM_R);
@@ -282,73 +266,6 @@ impl SocketFile {
             _ => return None,
         };
         Some(r)
-    }
-
-    /// `__ip_mc_join_group` / `ip_mc_leave_group`.
-    fn ip_mc_join_leave(
-        &self,
-        join: bool,
-        group: u32,
-        addr: u32,
-        mut ifindex: u32,
-    ) -> SocketOpResult {
-        let ns = self.net_ns_id();
-        let given_ifindex = ifindex;
-        if join {
-            if !is_multicast_v4(group) {
-                return EINVAL_R;
-            }
-            if !ip_mc_find_dev(ns, group, addr, &mut ifindex) {
-                return SocketOpResult::Err(SockError::NoDevice);
-            }
-            let mut o = self.options.lock();
-            let list = &o.ext.ip_mc_list;
-            if list
-                .iter()
-                .any(|m| m.group == group && m.ifindex == ifindex)
-            {
-                return SocketOpResult::Err(SockError::AddrInUse);
-            }
-            if list.len() >= IGMP_MAX_MEMBERSHIPS
-                || !self.optmem_has_room(&o, optmem::IP_MC_SOCKLIST)
-            {
-                return SocketOpResult::Err(SockError::NoBufs);
-            }
-            o.ext.ip_mc_list.insert(
-                0,
-                IpMcMembership {
-                    group,
-                    ifindex,
-                    addr,
-                },
-            );
-            drop(o);
-            mc_inc_v4(ns, ifindex, group);
-            return OK;
-        }
-        let found_dev = ip_mc_find_dev(ns, group, addr, &mut ifindex);
-        if given_ifindex == 0 && addr == 0 && !found_dev {
-            return SocketOpResult::Err(SockError::NoDevice);
-        }
-        let mut o = self.options.lock();
-        let list = &mut o.ext.ip_mc_list;
-        let pos = list.iter().position(|m| {
-            m.group == group
-                && if ifindex != 0 {
-                    m.ifindex == ifindex
-                } else {
-                    addr == 0 || m.addr == addr
-                }
-        });
-        match pos {
-            Some(i) => {
-                let m = list.remove(i);
-                drop(o);
-                mc_dec_v4(ns, m.ifindex, m.group);
-                OK
-            }
-            None => SocketOpResult::Err(SockError::AddrNotAvail),
-        }
     }
 
     pub(super) fn ip_get(&self, name: u32, buf: &mut [u8]) -> Option<SocketOpResult> {

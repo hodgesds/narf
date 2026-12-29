@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Temporary addresses (RFC 8981; `ipv6_create_tempaddr`, `manage_tempaddrs`,
-//! net/ipv6/addrconf.c of v6.17): beside a public address that has
+//! net/ipv6/addrconf.c of v7.4): beside a public address that has
 //! [`IFA_F_MANAGETEMPADDR`] the device has one with a random identifier for its own
 //! connections, and another one before that is deprecated.
 
@@ -29,7 +29,7 @@ fn seconds(net_ns_id: u64, iface: &str, key: Key) -> u64 {
 /// one is made: every attempt at one may take its duplicate address detection.
 pub(super) fn regen_advance_ns(net_ns_id: u64, iface: &str) -> u64 {
     let count = |key| u64::try_from(sysctl::device_in(net_ns_id, iface, key)).unwrap_or(0);
-    let probe_ms = u64::from(conf::get(net_ns_id, iface).retrans_ms.max(10));
+    let probe_ms = super::ndp::retrans_ns(net_ns_id, iface) / 1_000_000;
     let attempts = count(Key::RegenMaxRetry).saturating_mul(count(Key::DadTransmits));
     (count(Key::RegenMinAdvance) + attempts.saturating_mul(probe_ms) / 1000)
         .saturating_mul(SECOND_NS)
@@ -44,8 +44,9 @@ pub(super) struct Ends {
 
 /// `manage_tempaddrs`: the public address `public` lives until `ends` now, and so do the
 /// temporary ones that were made for it, but none longer than `temp_valid_lft` and
-/// `temp_prefered_lft` after it was made. One is made for a new public address
-/// (`create`), and where the device has none.
+/// `temp_prefered_lft` after it was made. The newest one may have a successor again while
+/// the public one is preferred. One is made for a new public address (`create`), and where
+/// the device has none.
 #[inline(never)]
 pub(super) fn manage(
     net_ns_id: u64,
@@ -59,6 +60,9 @@ pub(super) fn manage(
     let desync = u64::from(conf::get(net_ns_id, iface).desync_s) * SECOND_NS;
     let longest_preferred = seconds(net_ns_id, iface, Key::TempPreferedLft).saturating_sub(desync);
     let mut has_one = false;
+    // They are by age, the newest first.
+    let renewed = ends.preferred_ns > now_ns;
+    let mut renews = renewed;
     let mut refreshed = TcbChunks::new();
     for e in ADDRS
         .of(net_ns_id)
@@ -69,6 +73,9 @@ pub(super) fn manage(
         has_one = true;
         if e.public.as_ref() != Some(public) {
             continue;
+        }
+        if core::mem::take(&mut renews) {
+            e.regen_count = 0;
         }
         let a = &mut e.addr;
         a.valid_deadline_ns = ends.valid_ns.min(e.cstamp_ns.saturating_add(longest_valid));
@@ -94,6 +101,10 @@ pub(super) fn manage(
     let first = ends.preferred_ns.min(ends.valid_ns);
     if first < FOREVER_NS {
         timer::arm_at(first);
+    }
+    if renewed && has_one {
+        // `addrconf_verify`: its successor may be due.
+        timer::arm_tick();
     }
 }
 

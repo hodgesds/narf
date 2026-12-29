@@ -5306,9 +5306,14 @@ administers the namespace the owner's mode bits (`net_ctl_permissions`).
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
-selected namespace, including implicit all-hosts and all-nodes groups, and in `igmp6`
-the solicited-node groups of the addresses and those of all routers. `mcfilter6` has its
-heading alone.
+selected namespace, including implicit all-hosts and all-nodes groups. `igmp6` lists
+those of each device from the newest on, the solicited-node groups of the addresses and
+those of all routers among them, with their `MAF_*` flags and the time until the next
+report; `mcfilter6` has the sources that sockets want or exclude there, and `anycast6`
+the anycast addresses with their users (`install_ipv6_groups`). `igmp` and `mcfilter`
+are the like for IPv4, with the version of IGMP that each device speaks
+(`install_ipv4_groups`). `/proc/sys/net/ipv4/igmp_link_local_mcast_reports`,
+`igmp_max_memberships`, `igmp_max_msf` and `igmp_qrv` belong to the namespace.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
 congestion-window and slow-start-threshold tail, and `/proc/net/tcp6` rows are the
@@ -5345,7 +5350,8 @@ does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavai
 extended statistics at zero. `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>` use
 Linux's one-counter-per-line format; `procfs::net::install_snmp6(fn(ns,
 Option<device>) -> String)` installs what they show. A program sees in `dev_snmp6` the
-devices of its network namespace, by their names there.
+devices of its network namespace, by their names there. `/proc/net/ip6_flowlabel` lists
+the flow labels that programs hold in the namespace.
 The supported surface and known partial projections are tracked in
 `filesystem/PROCFS_LINUX_COMPAT_AUDIT.md`.
 
@@ -5634,23 +5640,29 @@ coverage are recorded in
 
 ### 3.12a Network sysctls
 
-`procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
-device's, and those that the socket layer registers for itself
+`procfs::sys_net` serves `/proc/sys/net`. Those that the socket layer registers for itself
 (`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
 `net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
 `net/vsock/child_ns_mode`) are its reader's network
-namespace's; the others hold for the machine, where Linux has them once for each
-network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:
-its `all`, `default` and `lo` too, which a new namespace starts with as
-`net/core/devconf_inherit_init_net` says, and which its root may write
-(`narf_lib::sysctl::ipv6`). Of the rest the initial namespace may write everything,
-another one the keys of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+namespace's. `net/ipv4/conf`, `net/ipv4/neigh`, `net/ipv4/ip_forward` and `net/ipv6` are those of the
+namespace whose task opens a file, and its root may write them: `conf`
+(`narf_lib::sysctl::{ipv4_conf, ipv6}`) with `all`, `default` and `lo`, which a new
+namespace starts with as `net/core/devconf_inherit_init_net` says, `ipv4/neigh` and
+`ipv6/neigh` (`narf_lib::sysctl::{neigh4, neigh6}`), whose `default`, with `gc_*`, starts
+with that of the initial one unless `net/core/neigh_inherit_init_net` is 0, and the values
+of the namespace (`narf_lib::sysctl::ipv6_net`), of which those of `ipv6/route` are for
+namespaces of the host's users. The others hold for the machine, where Linux has them
+once for each network namespace, and only the initial namespace writes them. Any other
+write is `EPERM`, and one to a
 device that is gone is `ENOENT`; reads are not restricted. `conf` has the
 directories of the devices of the reader's namespace, `all`, `default` and `lo`
 only: `install_device_names(DeviceNames { net, key, shown })` tells the namespace of a
 device, its key from its name, and its name from its key. A
 device's file in `/proc/net/bonding`, `/proc/net/vlan` and `/proc/net/dev_snmp6` is in that of its
 namespace only (`ProcFile::net_ns_id`).
+The numbers of `net/ipv4/conf` and `net/ipv6` are read as `proc_get_long` reads them, in
+base 16 or 8 too, up to white space; a time in seconds has to fit an int in jiffies (HZ
+1000).
 
 ### 3.13 Pid sysctls
 

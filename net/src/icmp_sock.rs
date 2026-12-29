@@ -39,10 +39,11 @@ use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::{lock_with_spare, vec_snapshot_pre_reserved, IrqSafeSpinLock};
-use narf_lib::sysctl::ipv4 as sysctl;
+use narf_lib::sysctl::ipv4_net::{is_on, NetKey};
 use narf_lib::tcb_map::TcbQueue;
 
 use crate::icmp_err::ErrorRx;
+use crate::icmp_mib::{count, Count};
 use crate::iface;
 use crate::pkt::{
     ip_checksum, set_ipv4_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4,
@@ -50,8 +51,8 @@ use crate::pkt::{
     IP_PROTO_UDP,
 };
 use crate::pkt_icmp_extra::{
-    ICMP_DEST_UNREACHABLE, ICMP_PARAMETER_PROBLEM, ICMP_REDIRECT, ICMP_SOURCE_QUENCH,
-    ICMP_TIME_EXCEEDED,
+    ICMP_ADDRESS, ICMP_ADDRESS_REPLY, ICMP_DEST_UNREACHABLE, ICMP_PARAMETER_PROBLEM, ICMP_REDIRECT,
+    ICMP_SOURCE_QUENCH, ICMP_TIMESTAMP, ICMP_TIME_EXCEEDED,
 };
 use crate::tcp_stack::nf_tx_filter_in;
 use crate::udp_sock::{deliver_icmp_error_in, SockError};
@@ -143,7 +144,7 @@ const NR_ICMP_UNREACH: u8 = 15;
 /// The Echo header in front of the payload.
 const ICMP_ECHO_HDR_LEN: usize = 8;
 /// `sysctl_rmem_default`: `sk_rcvbuf` of a new socket.
-const RMEM_DEFAULT: usize = 212_992;
+pub(crate) const RMEM_DEFAULT: usize = 212_992;
 
 /// What `ping_recvmsg` → `ip_cmsg_recv` reports about an Echo Reply: its IP
 /// header's TTL and TOS (IP_TTL / IP_TOS), the device it arrived on and the
@@ -154,6 +155,10 @@ pub struct EchoRxMeta {
     pub tos: u8,
     pub ifindex: u32,
     pub dst: [u8; 4],
+    /// `skb->mark`.
+    pub mark: u32,
+    /// The options of its IP header.
+    pub options: crate::ip_options::RxOptions,
     /// `skb->tstamp` (CLOCK_REALTIME nanoseconds) and the driver's
     /// `skb_hwtstamps`, set when the reply is queued (`sock_recv_cmsgs`).
     pub tstamp_ns: i64,
@@ -174,6 +179,8 @@ pub struct EchoSendOpts {
     /// `sk_mark`, `sk_uid` and `ipc.tos`, by which the rules route the message. The
     /// header has that type of service.
     pub route_by: crate::route::RouteBy,
+    /// An extended echo request (`ICMP_EXT_ECHO`) instead of an echo request.
+    pub probe: bool,
     /// `ipc.ttl` (`IP_TTL`), else that of the route or `net.ipv4.ip_default_ttl`.
     pub ttl: Option<u8>,
     /// `RT_SCOPE_LINK` (`SO_DONTROUTE`): only a route without a gateway.
@@ -190,7 +197,7 @@ impl EchoSendOpts {
     }
 
     /// The packets of `proto` that are sent so.
-    fn flow(&self, proto: u8) -> crate::route::SocketFlow {
+    pub(crate) fn flow(&self, proto: u8) -> crate::route::SocketFlow {
         crate::route::SocketFlow {
             by: self.route_by,
             src: self.src.unwrap_or([0; 4]),
@@ -567,7 +574,11 @@ pub fn icmp_echo_send_tstamped(
             onlink: opts.onlink,
             ..crate::route::Flow4::sent(sock.net_ns_id, target, &sent)
         };
-        iface::ethernet_route_for(flow, opts.oif).map_err(IcmpError2::Route)?
+        let found = iface::ethernet_route_for(flow, opts.oif);
+        if let Err(errno) = &found {
+            crate::ip_mib::no_route(sock.net_ns_id, *errno);
+        }
+        found.map_err(IcmpError2::Route)?
     };
     let src_ip = opts.src.filter(|s| *s != [0; 4]).unwrap_or(src);
     // `ip_append_data` (`ip_setup_cork` + `__ip_append_data`), before the
@@ -636,7 +647,11 @@ pub fn icmp_echo_send_tstamped(
     set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
 
     let icmp_off = ETH_HDR_LEN + IPV4_HDR_LEN;
-    frame[icmp_off] = ICMP_ECHO_REQUEST;
+    frame[icmp_off] = if opts.probe {
+        crate::icmp_probe::REQUEST
+    } else {
+        ICMP_ECHO_REQUEST
+    };
     frame[icmp_off + 1] = 0; // code
     frame[icmp_off + 2] = 0; // checksum placeholder
     frame[icmp_off + 3] = 0;
@@ -647,6 +662,7 @@ pub fn icmp_echo_send_tstamped(
     }
     let cs = ip_checksum(&frame[icmp_off..icmp_off + icmp_len]);
     frame[icmp_off + 2..icmp_off + 4].copy_from_slice(&cs.to_be_bytes());
+    crate::icmp_mib::sent(sock.net_ns_id, frame[icmp_off]);
     if let Some((opt, destination)) = &opts.ip_options {
         frame = iface::TxBuf::Mem(opt.insert(&frame, ETH_HDR_LEN, *destination));
     }
@@ -656,6 +672,8 @@ pub fn icmp_echo_send_tstamped(
         frame.discard(&iface);
         // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
         return if verdict == crate::netfilter::Verdict::Drop {
+            // `ip_send_skb`.
+            crate::ip_mib::count(sock.net_ns_id, crate::ip_mib::Ip::OutDiscards);
             Err(IcmpError2::NotPermitted)
         } else {
             Ok(())
@@ -667,6 +685,7 @@ pub fn icmp_echo_send_tstamped(
         let net_ns_id = sock.net_ns_id;
         let ignore_df = crate::ip_output::ip_sk_ignore_df(pmtudisc);
         let len = frame.len();
+        let source = crate::pkt::source_of(&frame);
         let on_device = iface.name.clone();
         let tstamp = tstamp.clone();
         let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
@@ -691,7 +710,7 @@ pub fn icmp_echo_send_tstamped(
                 );
             }
         });
-        crate::tcp_stack::neigh_output_on(net_ns_id, &on_device, nexthop, len, send);
+        crate::tcp_stack::neigh_output_for(net_ns_id, &on_device, nexthop, source, (len, send));
         return Ok(());
     }
     // `ip_finish_output`: a request that fits leaves as it was built (a
@@ -726,7 +745,7 @@ pub fn icmp_echo_send_tstamped(
             },
         )
     };
-    sent.map_err(|e| match e {
+    crate::ip_mib::sent_or_discarded(sock.net_ns_id, sent).map_err(|e| match e {
         crate::ip_output::OutputError::MsgSize => IcmpError2::MsgTooLong,
         crate::ip_output::OutputError::Output => IcmpError2::NoInterface,
     })
@@ -877,197 +896,81 @@ pub fn on_icmp_rx_csum(
     meta: EchoRxMeta,
     csum_unnecessary: bool,
 ) {
-    if icmp_body.len() < 4 {
-        return;
-    }
-    let icmp_type = icmp_body[0];
-    let icmp_code = icmp_body[1];
-
-    // Verify checksum.
+    count(net_ns_id, Count::InMsgs);
     if !csum_unnecessary && ip_checksum(icmp_body) != 0 {
+        count(net_ns_id, Count::InCsumErrors);
+        count(net_ns_id, Count::InErrors);
         return;
     }
+    let Some(&[icmp_type, icmp_code, ..]) = icmp_body.first_chunk::<ICMP_ECHO_HDR_LEN>() else {
+        count(net_ns_id, Count::InErrors);
+        return;
+    };
+    crate::icmp_mib::received(net_ns_id, icmp_type);
+    // Raw sockets have it whatever is made of it here.
+    deliver_to_raw(net_ns_id, src_ip, icmp_type, icmp_code, icmp_body);
 
-    match icmp_type {
-        ICMP_ECHO_REQUEST => {
-            // Answer ping requests addressed to us.
-            handle_echo_request(net_ns_id, src_ip, dst_ip, icmp_body, meta.tos);
+    let question = crate::icmp_reply::Question {
+        net_ns_id,
+        src: src_ip,
+        dst: dst_ip,
+        meta: &meta,
+    };
+    if icmp_type == crate::icmp_probe::REQUEST {
+        question.echo(icmp_body);
+        return;
+    }
+    // RFC 1122, 3.2.2.6 and 3.2.2.8: what is sent to many hosts at once may be left without
+    // an answer, and an error or an answer is for one.
+    if is_for_many(net_ns_id, dst_ip) {
+        let asks = matches!(icmp_type, ICMP_ECHO_REQUEST | ICMP_TIMESTAMP);
+        let taken = if asks {
+            !is_on(net_ns_id, NetKey::IcmpEchoIgnoreBroadcasts)
+        } else {
+            matches!(icmp_type, ICMP_ADDRESS | ICMP_ADDRESS_REPLY)
+        };
+        if !taken {
+            count(net_ns_id, Count::InErrors);
+            return;
         }
-        ICMP_ECHO_REPLY => {
-            // Deliver to waiting echo sockets.
+    }
+    match icmp_type {
+        ICMP_ECHO_REQUEST => question.echo(icmp_body),
+        ICMP_TIMESTAMP => question.timestamp(icmp_body),
+        // Deliver to waiting echo sockets.
+        ICMP_ECHO_REPLY | crate::icmp_probe::REPLY => {
             handle_echo_reply(net_ns_id, src_ip, icmp_body, meta);
         }
         // `icmp_rcv` hands Parameter Problem to `icmp_unreach` as well, so
         // the originating socket sees EPROTO (`udp_err` / `tcp_v4_err`).
+        // `icmp_redirect` hands a Redirect to the protocol of the packet too.
         ICMP_DEST_UNREACHABLE
+        | ICMP_SOURCE_QUENCH
         | ICMP_TIME_EXCEEDED
         | ICMP_PARAMETER_PROBLEM
-        | ICMP_SOURCE_QUENCH
         | ICMP_REDIRECT => {
             // Route the error back to the originating socket.
             let rx = ErrorRx::now(meta.dst, meta.ifindex, meta.ttl, meta.tos);
             deliver_error_rx(net_ns_id, src_ip, (icmp_type, icmp_code), icmp_body, rx);
         }
+        // `NR_ICMP_TYPES`: nobody knows what it is.
+        _ if icmp_type > ICMP_ADDRESS_REPLY => count(net_ns_id, Count::InErrors),
+        // `icmp_discard`.
         _ => {}
     }
-
-    // Feed all raw ICMP sockets.
-    deliver_to_raw(net_ns_id, src_ip, icmp_type, icmp_code, icmp_body);
 }
 
-fn handle_echo_request(
-    net_ns_id: u64,
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    icmp_body: &[u8],
-    tos: u8,
-) {
-    if icmp_body.len() < 8 {
-        return;
-    }
-
-    // net.ipv4.icmp_echo_ignore_all — drop before doing any reply work, as
-    // `icmp_echo()` does in net/ipv4/icmp.c.
-    if sysctl::icmp_echo_ignore_all() {
-        return;
-    }
-    let identifier = u16::from_be_bytes([icmp_body[4], icmp_body[5]]);
-    let seq = u16::from_be_bytes([icmp_body[6], icmp_body[7]]);
-    let payload = &icmp_body[8..];
-
-    // Wave-47: reply via the iface that owns the route to the requester.
-    let iface::Ipv4Egress {
-        dev: iface,
-        nexthop,
-        src,
-        metrics: route,
-    } = {
-        // `icmp_reply`: from the address that was asked, with the type of service
-        // of the request and no mark (`fwmark_reflect` is off).
-        let asked = EchoSendOpts {
-            src: Some(dst_ip).filter(|ip| iface::is_local_addr_in(net_ns_id, *ip)),
-            route_by: crate::route::RouteBy {
-                tos,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        match raw::route(net_ns_id, src_ip, 0, false, &asked.flow(IP_PROTO_ICMP)) {
-            Ok(route) => route,
-            Err(_) => return,
-        }
-    };
-
-    // net.ipv4.icmp_echo_ignore_broadcasts — the Smurf-amplification guard,
-    // on by default. Checked before the neighbour lookup below, which may
-    // emit an ARP request: a dropped packet must cost nothing, or the drop
-    // becomes its own amplifier.
-    if sysctl::icmp_echo_ignore_broadcasts()
-        && crate::ip_local::is_broadcast_or_multicast_on(&iface.name, dst_ip)
-    {
-        return;
-    }
-    // `icmp_reply` runs in the RX path: an unresolved neighbour queues the
-    // reply rather than waiting for it.
-    let dst_mac = if iface.name == "lo" {
-        Some(iface.mac)
-    } else {
-        crate::arp_cache::lookup(&iface.name, nexthop)
-    };
-    let reply_src = if iface::is_local_addr_in(net_ns_id, dst_ip) {
-        dst_ip
-    } else {
-        src
-    };
-
-    let icmp_len = 8 + payload.len();
-    let ip_total = IPV4_HDR_LEN + icmp_len;
-    let frame_len = ETH_HDR_LEN + ip_total;
-    // A reply to a resolved neighbour that leaves whole is built straight in
-    // a buffer of the zero-copy pool of the queue the driver picks.
-    let mut frame = if dst_mac.is_some() && ip_total <= iface.mtu as usize {
-        let probe = crate::rss::flow_probe_ipv4(iface.ipv4, src_ip, IP_PROTO_ICMP, identifier, 0);
-        iface.tx_buf(frame_len, &probe, iface::TxSkbInfo::default())
-    } else {
-        iface::TxBuf::mem(frame_len)
-    };
-
-    write_eth_header(
-        &mut frame,
-        dst_mac.unwrap_or([0u8; 6]),
-        iface.mac,
-        ETHERTYPE_IPV4,
-    );
-    write_ipv4_header(
-        &mut frame[ETH_HDR_LEN..],
-        ip_total as u16,
-        IP_PROTO_ICMP,
-        reply_src,
-        src_ip,
-    );
-    frame[ETH_HDR_LEN + 1] = tos;
-    frame[ETH_HDR_LEN + 8] = route.ttl(net_ns_id);
-    // `icmp_reply` sends through the per-CPU ICMP control socket, which
-    // `icmp_sk_init` sets to IP_PMTUDISC_DONT: no DF, an ID from
-    // `__ip_select_ident`, and fragmented when the echoed payload exceeds
-    // the MTU (a reassembled large request).
-    let (mtu, _) = crate::ip_output::fragsize(
-        net_ns_id,
-        src_ip,
-        crate::ip_output::IP_PMTUDISC_DONT,
-        iface.mtu,
-        &route,
-    );
-    if crate::ip_output::append_check(crate::ip_output::IP_PMTUDISC_DONT, mtu, icmp_len).is_err() {
-        frame.discard(&iface);
-        return;
-    }
-    crate::ip_output::make_header(
-        net_ns_id,
-        &mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN],
-        crate::ip_output::IP_PMTUDISC_DONT,
-        mtu,
-        None,
-    );
-    set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
-
-    let icmp_off = ETH_HDR_LEN + IPV4_HDR_LEN;
-    frame[icmp_off] = ICMP_ECHO_REPLY;
-    frame[icmp_off + 1] = 0;
-    frame[icmp_off + 2] = 0;
-    frame[icmp_off + 3] = 0;
-    frame[icmp_off + 4..icmp_off + 6].copy_from_slice(&identifier.to_be_bytes());
-    frame[icmp_off + 6..icmp_off + 8].copy_from_slice(&seq.to_be_bytes());
-    if !payload.is_empty() {
-        frame[icmp_off + 8..icmp_off + 8 + payload.len()].copy_from_slice(payload);
-    }
-    let cs = ip_checksum(&frame[icmp_off..icmp_off + icmp_len]);
-    frame[icmp_off + 2..icmp_off + 4].copy_from_slice(&cs.to_be_bytes());
-
-    if nf_tx_filter_in(net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..])
-        != crate::netfilter::Verdict::Accept
-    {
-        frame.discard(&iface);
-        return;
-    }
-    let _ = finish_output(
-        net_ns_id,
-        frame,
-        iface,
-        nexthop,
-        dst_mac,
-        mtu,
-        true,
-        iface::TxSkbInfo::default(),
-        None,
-    );
+/// `RTCF_BROADCAST | RTCF_MULTICAST`: a message to `dst` is for other hosts too.
+fn is_for_many(net_ns_id: u64, dst: [u8; 4]) -> bool {
+    crate::ip_local::is_multicast(dst)
+        || (!iface::is_local_addr_in(net_ns_id, dst) && iface::is_broadcast_in(net_ns_id, dst))
 }
 
 /// Submit through the route's Ethernet device; queue unresolved next hops
 /// on that same device until their ARP reply arrives. The first frame that
 /// leaves has the request `tstamp`.
 #[allow(clippy::too_many_arguments)]
-fn finish_output(
+pub(crate) fn finish_output(
     ns: u64,
     mut frame: iface::TxBuf,
     iface: iface::NetIfaceSnapshot,
@@ -1099,18 +1002,14 @@ fn finish_output(
     let mut frame = frame.into_vec(&iface);
     let name = iface.name.clone();
     let len = frame.len();
-    crate::tcp_stack::neigh_output_on(
-        ns,
-        &name,
-        nexthop,
-        len,
-        alloc::boxed::Box::new(move |mac| {
-            if let Some(mac) = mac {
-                frame[..6].copy_from_slice(&mac);
-                let _ = transmit(&iface, &frame, tstamp.as_ref());
-            }
-        }),
-    );
+    let source = crate::pkt::source_of(&frame);
+    let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
+        if let Some(mac) = mac {
+            frame[..6].copy_from_slice(&mac);
+            let _ = transmit(&iface, &frame, tstamp.as_ref());
+        }
+    });
+    crate::tcp_stack::neigh_output_for(ns, &name, nexthop, source, (len, send));
     Ok(())
 }
 
@@ -1173,7 +1072,8 @@ pub(crate) fn deliver_error_rx(
     let dif = rx.ifindex;
     // ICMP error body: [type code csum(2) rest(4) origIP+8bytes…]
     // The original IP header starts at offset 8.
-    if icmp_body.len() < 8 + IPV4_HDR_LEN + 8 {
+    if icmp_body.len() < 8 + IPV4_HDR_LEN {
+        count(net_ns_id, Count::InErrors);
         return;
     }
     // The quoted header is parsed leniently, as Linux does: `icmp_unreach`
@@ -1184,14 +1084,18 @@ pub(crate) fn deliver_error_rx(
     // datagram) rejected every error quoting the minimum for a datagram
     // over 28 bytes — the error never reached the socket.
     let orig_ip_body = &icmp_body[8..];
-    if orig_ip_body[0] >> 4 != 4 {
-        return;
-    }
     let ihl = ((orig_ip_body[0] & 0x0f) as usize) * 4;
-    if ihl < IPV4_HDR_LEN || orig_ip_body.len() < ihl + 8 {
+    if ihl < IPV4_HDR_LEN && icmp_type != ICMP_REDIRECT {
+        count(net_ns_id, Count::InErrors);
         return;
     }
-    let orig_protocol = orig_ip_body[9];
+    // `NR_ICMP_UNREACH`, `ICMP_EXC_FRAGTIME`: sockets hear neither of codes that there are
+    // not, nor of a datagram that lost a fragment.
+    if (icmp_type == ICMP_DEST_UNREACHABLE && icmp_code > NR_ICMP_UNREACH)
+        || (icmp_type == ICMP_TIME_EXCEEDED && icmp_code == 1)
+    {
+        return;
+    }
     let orig_src_ip = [
         orig_ip_body[12],
         orig_ip_body[13],
@@ -1204,16 +1108,27 @@ pub(crate) fn deliver_error_rx(
         orig_ip_body[18],
         orig_ip_body[19],
     ];
+
+    // "Some routers send bogus responses to broadcast frames."
+    if icmp_type != ICMP_REDIRECT
+        && !is_on(net_ns_id, NetKey::IcmpIgnoreBogusErrorResponses)
+        && !iface::is_local_addr_in(net_ns_id, orig_dst_ip)
+        && iface::is_broadcast_in(net_ns_id, orig_dst_ip)
+    {
+        let kind = (icmp_type, icmp_code);
+        crate::ip_local::bogus_error((net_ns_id, dif), from_ip, kind, orig_dst_ip);
+        return;
+    }
+
+    // `icmp_socket_deliver`: IPPROTO_RAW is for sending alone.
+    let orig_protocol = orig_ip_body[9];
+    if ihl < IPV4_HDR_LEN || orig_ip_body.len() < ihl + 8 || orig_protocol == 255 {
+        count(net_ns_id, Count::InErrors);
+        return;
+    }
     let orig_l4 = &orig_ip_body[ihl..];
     let orig_src_port = u16::from_be_bytes([orig_l4[0], orig_l4[1]]);
 
-    // `icmp_unreach` tells nobody of a code that it does not know, nor that a packet was
-    // not put together in time (`ICMP_EXC_FRAGTIME`).
-    if (icmp_type == ICMP_DEST_UNREACHABLE && icmp_code > NR_ICMP_UNREACH)
-        || (icmp_type == ICMP_TIME_EXCEEDED && icmp_code == 1)
-    {
-        return;
-    }
     // `info` is the MTU of the link that a packet was too long for, or the pointer of a
     // parameter problem.
     let too_long = icmp_type == ICMP_DEST_UNREACHABLE && icmp_code == ICMP_FRAG_NEEDED;
@@ -1250,8 +1165,17 @@ pub(crate) fn deliver_error_rx(
         rx,
     };
     crate::icmp_err::tell4(&quoted);
-    if matches!(icmp_type, ICMP_SOURCE_QUENCH | ICMP_REDIRECT) {
-        // No news for UDP and TCP.
+    if icmp_type == ICMP_REDIRECT {
+        let Some(dev) = crate::iface::by_index_in(net_ns_id, dif) else {
+            return;
+        };
+        let said = crate::route::redirect::Redirect {
+            dev: &dev.name,
+            code: icmp_code,
+            from: from_ip,
+            gateway: [icmp_body[4], icmp_body[5], icmp_body[6], icmp_body[7]],
+        };
+        redirected(net_ns_id, dif, orig_ip_body, ihl, &said);
         return;
     }
 
@@ -1263,34 +1187,39 @@ pub(crate) fn deliver_error_rx(
 
     match orig_protocol {
         IP_PROTO_UDP => {
+            // Nobody hears of a source quench.
+            let errno = crate::udp_sock::icmp_err_convert(icmp_type, icmp_code)
+                .map_or(0, |(errno, _hard)| errno as u32);
             // Deliver to the in-kernel UDP socket that sent the triggering
             // datagram.
-            if deliver_icmp_error_in(net_ns_id, orig_src_ip, orig_src_port, err) && too_long {
+            if errno != 0
+                && deliver_icmp_error_in(net_ns_id, orig_src_ip, orig_src_port, err)
+                && too_long
+            {
                 crate::ip_pmtu::update(net_ns_id, orig_dst_ip, info);
             }
             // Also hand it to the userspace datagram-socket layer (the
             // registry Firefox/QUIC use) for IP_RECVERR / MSG_ERRQUEUE.
             let orig_dst_port = u16::from_be_bytes([orig_l4[2], orig_l4[3]]);
-            // Only errors `udp_err` would report (skip source-quench/redirect,
-            // which map to None).
-            if let Some((errno, _hard)) = crate::udp_sock::icmp_err_convert(icmp_type, icmp_code) {
-                crate::udp_sock::notify_udp_icmp_error(&crate::udp_sock::UdpIcmpError {
-                    net_ns_id,
-                    local_ip: orig_src_ip,
-                    local_port: orig_src_port,
-                    peer_ip: orig_dst_ip,
-                    peer_port: orig_dst_port,
-                    icmp_type,
-                    icmp_code,
-                    errno: errno as u32,
-                    info,
-                    offender_ip: from_ip,
-                    payload: orig_l4[8..].to_vec(),
-                    rx: ErrorRx {
-                        headers: ihl as u16 + 8,
-                        ..rx
-                    },
-                });
+            let heard = crate::udp_sock::notify_udp_icmp_error(&crate::udp_sock::UdpIcmpError {
+                net_ns_id,
+                local_ip: orig_src_ip,
+                local_port: orig_src_port,
+                peer_ip: orig_dst_ip,
+                peer_port: orig_dst_port,
+                icmp_type,
+                icmp_code,
+                errno,
+                info,
+                offender_ip: from_ip,
+                payload: orig_l4[8..].to_vec(),
+                rx: ErrorRx {
+                    headers: ihl as u16 + 8,
+                    ..rx
+                },
+            });
+            if !heard && !crate::udp_sock::has_sender(net_ns_id, orig_src_ip, orig_src_port) {
+                count(net_ns_id, Count::InErrors);
             }
         }
         IP_PROTO_TCP => {
@@ -1313,11 +1242,12 @@ pub(crate) fn deliver_error_rx(
                 crate::tcp::pmtu::fragmentation_needed(net_ns_id, dif, (local, peer), seq, info);
                 return;
             }
-            let opening = crate::tcp::icmp_error::opening4(net_ns_id, dif, local, peer, seq);
-            if let Some(id) = opening {
+            let opening = (icmp_type != ICMP_SOURCE_QUENCH)
+                .then(|| crate::tcp::icmp_error::opening4(net_ns_id, dif, local, peer, seq));
+            if let Some(id) = opening.flatten() {
                 crate::icmp_err::tell_opening4(id, &quoted);
             }
-            crate::tcp_stack::signal_icmp_error_in(
+            let heard = crate::tcp_stack::signal_icmp_error_in(
                 net_ns_id,
                 dif,
                 orig_src_ip,
@@ -1328,8 +1258,66 @@ pub(crate) fn deliver_error_rx(
                 icmp_code,
                 seq,
             );
+            if !heard {
+                count(net_ns_id, Count::InErrors);
+            }
         }
         _ => {}
+    }
+}
+
+/// `tcp_v4_err`, `__udp4_lib_err` and `icmp_err` for ICMP_REDIRECT: a gateway tells of a
+/// better one for the packet that `quoted` begins with, whose header has `ihl` bytes. For
+/// other protocols than ICMP a socket has to have sent it, which may be a raw one
+/// (`raw_err`).
+fn redirected(
+    net_ns_id: u64,
+    dif: u32,
+    quoted: &[u8],
+    ihl: usize,
+    said: &crate::route::redirect::Redirect<'_>,
+) {
+    let address = |at: usize| [quoted[at], quoted[at + 1], quoted[at + 2], quoted[at + 3]];
+    let port = |at: usize| u16::from_be_bytes([quoted[ihl + at], quoted[ihl + at + 1]]);
+    let (own, peer) = (address(12), address(16));
+    if quoted[9] != IP_PROTO_ICMP && raw::has_sender(net_ns_id, dif, quoted) {
+        crate::route::redirect::heard_of_datagram(net_ns_id, quoted, said);
+    }
+    let has_sender = match quoted[9] {
+        IP_PROTO_TCP => {
+            let seq = u32::from_be_bytes(address(ihl + 4));
+            let ends = ((own, port(0)), (peer, port(2)));
+            if !crate::tcp::core::redirected(net_ns_id, dif, ends, seq, said) {
+                count(net_ns_id, Count::InErrors);
+            }
+            return;
+        }
+        IP_PROTO_UDP => {
+            let has_sender = crate::udp_sock::has_sender(net_ns_id, own, port(0))
+                || crate::udp_sock::notify_udp_icmp_error(&crate::udp_sock::UdpIcmpError {
+                    net_ns_id,
+                    local_ip: own,
+                    local_port: port(0),
+                    peer_ip: peer,
+                    peer_port: port(2),
+                    icmp_type: ICMP_REDIRECT,
+                    icmp_code: said.code,
+                    errno: 0,
+                    info: 0,
+                    offender_ip: said.from,
+                    payload: Vec::new(),
+                    rx: Default::default(),
+                });
+            if !has_sender {
+                count(net_ns_id, Count::InErrors);
+            }
+            has_sender
+        }
+        IP_PROTO_ICMP => true,
+        _ => false,
+    };
+    if has_sender {
+        crate::route::redirect::heard_of_datagram(net_ns_id, quoted, said);
     }
 }
 

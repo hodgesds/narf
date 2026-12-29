@@ -989,7 +989,7 @@ fn smoke_i40e_rx_mode_reaches_firmware() -> TestResult {
         };
         control.configure(&config).is_ok()
     };
-    let quiet = if ALWAYS_ALL_MULTICAST { MULTICAST } else { 0 };
+    let quiet = 0;
     let nine: Vec<[u8; 6]> = (1..=9).map(other).collect();
     for (promiscuous, all_multicast, addrs, want) in [
         (true, false, &nine[..1], UNICAST | MULTICAST),
