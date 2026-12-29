@@ -2570,6 +2570,10 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
+A packet for this host of a protocol that has neither a receiver here nor a raw socket is
+answered with Protocol Unreachable (`ip_unknown`, `ip_protocol_deliver_rcu`), or over IPv6
+with a Parameter Problem, and counted (`InUnknownProtos`).
+
 The options of an IPv4 packet that comes in are looked at before anything else is done with
 it (`ip_options`, `__ip_options_compile`): each has to be as long as it says and to have room
 where its pointer leads. The host writes its address into a record of the route, and the time

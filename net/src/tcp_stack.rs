@@ -1232,6 +1232,9 @@ pub(crate) fn xfrm_rcv_ipv4(
     handle_ipv4(body, net_ns_id, iface_in, eth, csum);
 }
 
+/// `IPPROTO_IGMP`.
+const IP_PROTO_IGMP: u8 = 2;
+
 /// A whole packet for this host.
 struct Local<'a> {
     body: &'a [u8],
@@ -1254,7 +1257,7 @@ fn local_deliver_finish(
     // Linux raw_local_deliver runs before the transport validates its
     // header. UDP datagram sockets still receive through handle_udp.
     let whole = &body[..usize::from(ip.total_len)];
-    crate::icmp_sock::raw::deliver_rx(net_ns_id, iface_in, eth, whole);
+    let raw = crate::icmp_sock::raw::deliver_rx(net_ns_id, iface_in, eth, whole);
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active()
         && crate::xfrm::input::local_deliver4(
@@ -1323,6 +1326,13 @@ fn local_deliver_finish(
             },
             csum_verified,
         ),
+        // `igmp_protocol` is there whether a group is or not.
+        IP_PROTO_IGMP => {}
+        // `ip_protocol_deliver_rcu`: neither a protocol nor a raw socket wants it.
+        _ if !raw => {
+            let for_us = eth.dst[0] & 1 == 0;
+            crate::ip_unknown::tell_sender(net_ns_id, iface_in, (&ip, whole), mark, for_us);
+        }
         _ => {}
     }
 }

@@ -941,6 +941,7 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         icmp_types: icmp.types,
         icmp_out_rate_limit_global: icmp_global,
         icmp_out_rate_limit_host: icmp_host,
+        ip_in_unknown_protos: narf_net::ip_unknown::count_in(net_ns_id),
         ip_reasm_timeout: reasm.timeout,
         ip_reasm_reqds: reasm.reqds,
         ip_reasm_oks: reasm.oks,

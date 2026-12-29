@@ -323,3 +323,33 @@ fn an_answer_has_the_options_of_the_question() -> TestResult {
     })
 }
 kernel_test_in!("net/icmp", an_answer_has_the_options_of_the_question);
+
+/// `ip_protocol_deliver_rcu`: the sender of a packet of a protocol that nobody wants is told
+/// so, but not of one to all, and not for IGMP.
+fn an_unknown_protocol_is_told_of() -> TestResult {
+    const NET: u64 = 0x7636_0106;
+    const DEV: &str = "icmpans-f";
+    on_a_host(NET, DEV, || {
+        let told = |dst, protocol| {
+            arrives(DEV, dst, protocol, &[], b"unknown.");
+            answer()
+        };
+        let Some(error) = told(OWN, 253) else {
+            return Err("nobody is told of a protocol that is not there");
+        };
+        if error[..8] != [3, 2, error[2], error[3], 0, 0, 0, 0]
+            || error.get(17) != Some(&253)
+            || error.len() != 8 + 28
+        {
+            return Err("the error is not that the protocol is unreachable");
+        }
+        if told(TO_ALL, 253).is_some() || told(OWN, 2).is_some() {
+            return Err("an error is sent that should not be");
+        }
+        if crate::ip_unknown::count_in(NET) != 2 {
+            return Err("packets of an unknown protocol are not counted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", an_unknown_protocol_is_told_of);
