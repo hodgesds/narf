@@ -12,9 +12,9 @@ permissions:
   actions: read
 jobs:
   rates:
-    name: programs at 1000, 250 and 100 Hz on one machine
+    name: the smoke test at 1000 and 250 Hz on one machine
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -26,4 +26,7 @@ jobs:
           pip install -q playwright
           python3 -m playwright install --with-deps chromium >/dev/null 2>&1
           python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --output site
-          for hz in 1000 250 100 1000; do python3 -u demo-probe/speed.py site 1 170 hz=$hz; done
+          for hz in 1000 250 1000 250; do
+            rm -rf s; cp -r site s; sed -i "s/console=ttyS0 /console=ttyS0 hz=$hz /" s/boot.js; grep -c "hz=$hz" s/boot.js
+            timeout 400 python3 -u packaging/qemu-wasm/smoke.py s --timeout 200 2>&1 | sed "s/^/### $hz: /" || true
+          done
