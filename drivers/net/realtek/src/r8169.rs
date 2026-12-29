@@ -64,6 +64,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use crate::features::RegFile as _;
@@ -445,7 +446,7 @@ pub struct RtlNic {
     /// as a wedged ring. Stamped by `transmit` /
     /// `transmit_irq_async` after the doorbell, cleared when the
     /// slot's OWN bit clears.
-    tx_posted_at: IrqSafeSpinLock<[u64; RING_LEN]>,
+    tx_posted_at: IrqSafeSpinLock<Box<[u64; RING_LEN]>>,
     /// TX stall recoveries (Linux `tx_timeout_count`): incremented
     /// by the watchdog supervisor when it fires `recover()` on a
     /// ring stalled 5 s, mirroring igc's `tx_timeouts`.
@@ -700,7 +701,7 @@ impl RtlNic {
             tx_ring,
             tx_pool,
             tx_head: IrqSafeSpinLock::new(TxCursor::default()),
-            tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
+            tx_posted_at: IrqSafeSpinLock::new(Box::new([0; RING_LEN])),
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
             rx_errors: AtomicU64::new(0),
@@ -3307,7 +3308,7 @@ mod tests {
                 tx_ring,
                 tx_pool,
                 tx_head: IrqSafeSpinLock::new(super::TxCursor::default()),
-                tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
+                tx_posted_at: IrqSafeSpinLock::new(alloc::boxed::Box::new([0; RING_LEN])),
                 tx_timeouts: AtomicU64::new(0),
                 tx_resets: AtomicU64::new(0),
                 rx_errors: AtomicU64::new(0),
@@ -3634,7 +3635,7 @@ mod tests {
             return TestResult::Fail("r8169 accepted TX while suspended");
         }
         // `dev_watchdog` leaves a stopped device alone, whatever is posted.
-        *d.tx_posted_at.lock() = [1; super::RING_LEN];
+        d.tx_posted_at.lock().fill(1);
         if narf_net::watchdog::NetdevWatchdog::tx_timed_out(d, u64::MAX) {
             return TestResult::Fail("r8169 watchdog fired while suspended");
         }
