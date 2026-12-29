@@ -822,7 +822,7 @@ impl Device {
                     }
                 }
                 Err(ENODEV) => {
-                    state.phase = Phase::Failed;
+                    self.fail(state);
                     return;
                 }
                 Err(_) => {
@@ -854,7 +854,7 @@ impl Device {
         }
         if let Err(error) = self.refill(state) {
             if error == ENODEV {
-                state.phase = Phase::Failed;
+                self.fail(state);
             }
         }
     }
@@ -893,7 +893,7 @@ impl Device {
             match collect(self.token, urb, &mut []) {
                 None => return,
                 Some(Err(ENODEV)) => {
-                    state.phase = Phase::Failed;
+                    self.fail(state);
                     return;
                 }
                 Some(_) => {
@@ -940,8 +940,8 @@ impl Device {
         self.answer(state, state.seq, status);
     }
 
-    /// Stop for good: cancel the streaming transfers. The kernel withdraws
-    /// the node when it retires the USB context.
+    /// Stop for good: cancel the streaming transfers and leave EP0 to the other
+    /// streams. The kernel withdraws the node when it retires the USB context.
     fn fail(&self, state: &mut State) {
         for &urb in &state.tds {
             // SAFETY: this module's own pending request on `token`.
